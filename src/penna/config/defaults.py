@@ -142,7 +142,7 @@ _ENTRIES: tuple[Constant, ...] = (
     _c("MAX_PARALLEL_TOOLS", 8, 1, 256, "concurrency", "同一回合同時執行的工具呼叫數", True),
     _c("MAX_CONCURRENT_SUBAGENTS", 4, 1, 64, "concurrency", "同時執行的子代理數", True),
     _c("MAX_TOTAL_SUBAGENTS", 16, 1, 1_000, "concurrency", "一次請求最多啟動的子代理總數", True),
-    _c("DEFAULT_MAX_DEPTH", 3, 1, 10, "concurrency", "子代理巢狀層數上限", True),
+    _c("DEFAULT_MAX_DEPTH", 1, 1, 10, "concurrency", "子代理巢狀層數上限", True),
     _c("MAX_BACKGROUND_TASKS", 8, 1, 256, "concurrency", "同時存在的背景任務（子代理）上限", True),
     _c("MAX_BACKGROUND_JOBS", 8, 1, 256, "concurrency", "同時存在的背景 Bash 工作上限", True),
     _c("IO_FANOUT", 8, 1, 64, "concurrency", "探測節點、關閉連線時的並行度"),
@@ -156,6 +156,7 @@ _ENTRIES: tuple[Constant, ...] = (
     # 這段文字進的是使用者訊息，每輪都要重送；本機單槽伺服器每秒約處理 110 個 token，
     # 中文約一字一 token，最壞要多等一百秒上下，英文約三分之一。最多選 5 則，平均每則還有 2,400 字。
     _c("MEMORY_RECALL_MAX_CHARS", 12_000, 500, 1_000_000, "memory", "一次回想最多放進上下文的記憶字元數"),
+    _c("MEMORY_EXTRACTION_TIMEOUT_S", 60.0, 1.0, 600.0, "memory", "背景記憶萃取單次模型請求的逾時上限（秒）；若目標節點設定較大 timeout_s 則取較大者"),
     _c("RECAP_TRANSCRIPT_BUDGET", 48_000, 1_000, 10_000_000, "memory", "回顧時給模型的對話稿字元上限"),
     # Classifier & duplicate / repetition detection
     _c("CLASSIFIER_MAX_ARG_CHARS", 2_000, 100, 1_000_000, "classifier", "權限分類器看到的工具參數字元上限"),

@@ -126,7 +126,7 @@ def subagent_brain(fan_out: dict[str, int], leaf: Peak | None = None, leaf_secon
 
 @pytest.mark.asyncio
 async def test_four_subagents_that_each_spawn_a_child_all_finish(tmp_path):
-    agent = make_agent(tmp_path, subagent_brain({"lead": 4, "mid": 1}))
+    agent = make_agent(tmp_path, subagent_brain({"lead": 4, "mid": 1}), max_depth=3)
     agent.enable_subagents()
     events = await asyncio.wait_for(run_all(agent, "[lead] start"), 20)   # 用每個 agent 自己的名額：不會互等
     lead_results = [r for r in results(events, "Agent") if r.agent == "lead"]
@@ -147,7 +147,7 @@ async def test_a_parent_runs_at_most_four_foreground_subagents_at_once(tmp_path)
 
 @pytest.mark.asyncio
 async def test_one_request_starts_at_most_sixteen_subagents_across_the_tree(tmp_path):
-    agent = make_agent(tmp_path, subagent_brain({"lead": 6, "mid": 3}))
+    agent = make_agent(tmp_path, subagent_brain({"lead": 6, "mid": 3}), max_depth=3)
     agent.enable_subagents()
     events = await run_all(agent, "[lead] start")
     assert agent.scope.run.subagents_started == 16                # 6 個中層 + 10 個葉子；其餘 8 個被拒絕

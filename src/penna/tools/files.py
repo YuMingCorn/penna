@@ -383,7 +383,9 @@ def _write(args: dict, ctx: ToolContext) -> str:
     if store is not None and topic_rel is not None:
         expected = _seen_memory_hash(ctx, p)
         try:
-            new_digest = write_memory_checked(store, topic_rel, text_out, expected_sha256=expected)
+            new_digest = write_memory_checked(
+                store, topic_rel, text_out, expected_sha256=expected, reject_injection=True
+            )
         except MemoryConflictError:
             return (
                 "Error: memory file was modified externally since last Read (SHA-256 mismatch); "
@@ -802,7 +804,9 @@ def _edit(args: dict, ctx: ToolContext, *, reindent: bool = True) -> str:
     if store is not None and topic_rel is not None:
         expected = _seen_memory_hash(ctx, p) or content_sha256(raw_bytes)
         try:
-            new_digest = write_memory_checked(store, topic_rel, result, expected_sha256=expected)
+            new_digest = write_memory_checked(
+                store, topic_rel, result, expected_sha256=expected, reject_injection=True
+            )
         except MemoryConflictError:
             return (
                 "Error: memory file was modified externally since last Read (SHA-256 mismatch); "
@@ -1149,16 +1153,3 @@ def file_tools(edit_reindent: bool = True) -> list[Tool]:
                  ["pattern"]),
              _async(_grep), kind="read", read_only=True, path_arg="path"),
     ]
-
-
-def delete_memory_tool() -> Tool:
-    return Tool(
-        "DeleteMemory",
-        ("Delete an outdated memory topic file inside a configured memory directory and immediately update MEMORY.md. "
-         "Cannot delete MEMORY.md or files outside configured memory directories."),
-        obj({"file_path": {"type": "string", "description": "Path to the memory topic file to delete."}},
-            ["file_path"]),
-        _async(_delete_memory),
-        kind="edit",
-        path_arg="file_path",
-    )

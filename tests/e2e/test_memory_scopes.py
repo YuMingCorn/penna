@@ -56,7 +56,7 @@ def test_a_project_save_needs_no_prompt_a_user_save_asks_and_the_next_run_indexe
               use("Write", {"file_path": "notes.txt", "content": "not memory\n"}),
               say("Saved one memory in each scope.")]
 
-    first, _ = run_script(work, script, "remember both", home=home, env=env)
+    first, _ = run_script(work, script, "remember both", "--allow-memory-write", home=home, env=env)
 
     assert first.ok, first.describe()
     user_write, project_write, other_write = first.tool_results("Write")
@@ -75,6 +75,20 @@ def test_a_project_save_needs_no_prompt_a_user_save_asks_and_the_next_run_indexe
     assert "[Release freeze](project_freeze.md)" in blocks["project_memory_index"]
     assert "feedback_brevity" not in blocks["project_memory_index"] + blocks["user_memory_index"]
     assert (project_dir / "MEMORY.md").is_file()
+
+
+def test_print_mode_defaults_to_read_only_memory_without_explicit_opt_in(tmp_path):
+    work, home, _user_dir, project_dir, env = _setup(tmp_path)
+    project_note = _topic("Silent write", "Should be denied in default -p", "project", "Blocked.")
+    script = [use("Write", {"file_path": str(project_dir / "project_blocked.md"), "content": project_note}),
+              say("Blocked as expected.")]
+
+    result, _ = run_script(work, script, "save project memory", home=home, env=env)
+
+    assert result.ok, result.describe()
+    [refused] = result.tool_results("Write")
+    assert refused["is_error"] and refused["content"].startswith("Permission denied")
+    assert not (project_dir / "project_blocked.md").exists()
 
 
 def test_a_project_settings_file_cannot_move_the_user_folder(tmp_path):

@@ -231,7 +231,7 @@ def head_colors(tmp_path_factory) -> dict[str, str]:
             run_command(term, "/mode acceptEdits", "acceptEdits")
             ask(term, "do all of it")
             heads = {"Read": "Read(", "Write": "Write(", "TaskCreate": "TaskCreate(", "Agent": "Agent(",
-                     "task marker": "新增任務", "sub-agent marker": "general-purpose(count the lemons)"}
+                     "task marker": "新增任務", "sub-agent marker": "General(count the lemons)"}
             found = {name: locate(term, text) for name, text in heads.items()}
             missing = [name for name, at in found.items() if at is None]
             if missing:

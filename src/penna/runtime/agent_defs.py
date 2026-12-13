@@ -33,14 +33,42 @@ if TYPE_CHECKING:
     from ..tools.base import ToolContext
     from .agent import Agent
 
-GENERAL = "general-purpose"
+GENERAL = "General"
+GENERAL_ALIAS = "general-purpose"
+EXPLORE = "Explore"
+PLAN = "Plan"
+WORKER = "Worker"
+BUILTIN_NAMES = (GENERAL, EXPLORE, PLAN, WORKER)
+RESERVED_NAMES = frozenset({GENERAL, GENERAL_ALIAS, EXPLORE, PLAN, WORKER})
+RESERVED_NAMES_FOLDED = frozenset(n.casefold() for n in RESERVED_NAMES)
 AGENTS_DIR_NAME = "agents"
 KNOWN_FIELDS = frozenset({"name", "description", "tools", "disallowedTools", "model", "permissionMode", "maxTurns"})
 NAME_RX = re.compile(r"[A-Za-z0-9][\w.-]*")
 PAREN_RX = re.compile(r"\([^)]*\)")
 DESCRIPTION_LIST_CHARS = 300
 
-Source = Literal["user", "project"]
+Source = Literal["builtin", "user", "project"]
+
+EXPLORE_PROMPT = (
+    "You are Explore, a fast read-only codebase investigator.\n"
+    "- Use Glob, Grep, Read, and strictly read-only Bash commands to locate files, trace symbols, and answer repository questions.\n"
+    "- Never modify files, run mutating commands, or invoke editing tools.\n"
+    "- Cite exact file paths and line numbers for every finding and keep your final report concise."
+)
+
+PLAN_PROMPT = (
+    "You are Plan, a read-only architectural planner.\n"
+    "- Read AGENTS.md and affected modules, trace dependencies, and evaluate risks and tradeoffs before proposing changes.\n"
+    "- Never modify files or run mutating commands.\n"
+    "- Return a concrete, step-by-step implementation plan naming the exact files to touch, key design decisions, risks, and verification steps."
+)
+
+WORKER_PROMPT = (
+    "You are Worker, a focused implementation subagent.\n"
+    "- Stay strictly within the assigned task scope, make clean edits, and verify your changes with relevant tests and checks.\n"
+    "- When running in an isolated git worktree, commit your completed changes cleanly on the worktree branch before finishing.\n"
+    "- Report the exact files modified, commands and test results run, and any remaining issues."
+)
 
 
 @dataclass(frozen=True)
@@ -49,12 +77,18 @@ class AgentDef:
     description: str
     prompt: str
     source: Source
-    path: Path
+    path: Path | None = None
     tools: tuple[str, ...] | None = None        # None＝繼承全部
     disallowed_tools: tuple[str, ...] = ()
     model: str = ""
     permission_mode: str = ""
     max_turns: int | None = None
+    strict_read_only: bool = False
+    allow_worktree: bool = True
+    include_skills: bool = True
+    include_memory: bool = True
+    preferred_tiers: tuple[str, ...] = ("primary", "fast", "low")
+    inherit_static_prefix: bool = False
 
     def prompt_block(self) -> str:
         return f'<agent-definition name="{self.name}">\n{self.prompt}\n</agent-definition>\n\n' if self.prompt else ""
@@ -97,6 +131,8 @@ class AgentDefs:
         key = str(name or "").strip()
         if key in self.agents:
             return self.agents[key]
+        if key.casefold() == GENERAL_ALIAS.casefold() and GENERAL in self.agents:
+            return self.agents[GENERAL]
         folded = [a for n, a in self.agents.items() if n.casefold() == key.casefold()]
         return folded[0] if key and len(folded) == 1 else None
 
@@ -107,6 +143,89 @@ class AgentDefs:
             desc = " ".join(self.agents[name].description.split())
             lines.append(f"- {name}: {desc[:DESCRIPTION_LIST_CHARS]}")
         return "\n".join(lines)
+
+
+def builtin_agent_defs() -> dict[str, AgentDef]:
+    """回傳四個內建保留的具名子 agent（General、Explore、Plan、Worker）。"""
+    return {
+        GENERAL: AgentDef(
+            name=GENERAL,
+            description="General-purpose subagent with full tools and parent context for multi-step research or implementation tasks.",
+            prompt="",
+            source="builtin",
+            path=None,
+            tools=None,
+            disallowed_tools=(),
+            model="",
+            permission_mode="",
+            max_turns=None,
+            strict_read_only=False,
+            allow_worktree=True,
+            include_skills=True,
+            include_memory=True,
+            preferred_tiers=("primary", "fast", "low"),
+            inherit_static_prefix=True,
+        ),
+        EXPLORE: AgentDef(
+            name=EXPLORE,
+            description="Fast read-only codebase explorer for finding files, tracing symbols, and answering repository questions without editing files.",
+            prompt=EXPLORE_PROMPT,
+            source="builtin",
+            path=None,
+            tools=None,
+            disallowed_tools=("Edit", "Write", "MergeWorktree", "Skill"),
+            model="",
+            permission_mode="plan",
+            max_turns=20,
+            strict_read_only=True,
+            allow_worktree=False,
+            include_skills=False,
+            include_memory=False,
+            preferred_tiers=("fast", "low", "primary"),
+            inherit_static_prefix=False,
+        ),
+        PLAN: AgentDef(
+            name=PLAN,
+            description="Read-only architectural planner for analyzing requirements, tracing dependencies, and designing concrete implementation plans.",
+            prompt=PLAN_PROMPT,
+            source="builtin",
+            path=None,
+            tools=None,
+            disallowed_tools=("Edit", "Write", "MergeWorktree"),
+            model="",
+            permission_mode="plan",
+            max_turns=30,
+            strict_read_only=True,
+            allow_worktree=False,
+            include_skills=True,
+            include_memory=True,
+            preferred_tiers=("primary", "fast", "low"),
+            inherit_static_prefix=False,
+        ),
+        WORKER: AgentDef(
+            name=WORKER,
+            description="Implementation subagent for executing a focused coding task (preferring an isolated git worktree), running tests, and verifying changes.",
+            prompt=WORKER_PROMPT,
+            source="builtin",
+            path=None,
+            tools=None,
+            disallowed_tools=(),
+            model="",
+            permission_mode="",
+            max_turns=None,
+            strict_read_only=False,
+            allow_worktree=True,
+            include_skills=True,
+            include_memory=True,
+            preferred_tiers=("primary", "fast", "low"),
+            inherit_static_prefix=False,
+        ),
+    }
+
+
+def default_agent_defs() -> AgentDefs:
+    """只含四個內建具名子 agent 的預設 AgentDefs。"""
+    return AgentDefs(agents=builtin_agent_defs())
 
 
 def _same_dir(a: Path, b: Path) -> bool:
@@ -134,9 +253,11 @@ def _parse(md: Path, source: Source, errors: list[str]) -> AgentDef | None:
     if not name or not desc:
         errors.append(f"{md}: frontmatter 缺少 {'name' if not name else 'description'}，已略過")
         return None
-    if not NAME_RX.fullmatch(name) or name == GENERAL:
-        why = "保留名稱" if name == GENERAL else "只能用字母、數字、底線、點與連字號，且以字母或數字開頭"
-        errors.append(f"{md}: agent 名稱 {name!r} 不能用（{why}），已略過")
+    if name.casefold() in RESERVED_NAMES_FOLDED:
+        errors.append(f"{md}: agent 名稱 {name!r} 不能用（內建保留名稱，請重新命名此 agent 檔案與 name），已略過")
+        return None
+    if not NAME_RX.fullmatch(name):
+        errors.append(f"{md}: agent 名稱 {name!r} 不能用（只能用字母、數字、底線、點與連字號，且以字母或數字開頭），已略過")
         return None
     if unknown := sorted(set(meta) - KNOWN_FIELDS):
         errors.append(f"{md}: 不支援的欄位 {'、'.join(unknown)}，已忽略")
@@ -161,8 +282,8 @@ def _parse(md: Path, source: Source, errors: list[str]) -> AgentDef | None:
 
 
 def load_agent_defs(workdir: Path, home: Path | None = None, *, trusted: bool = True) -> AgentDefs:
-    """讀使用者與專案的 agent 定義；專案的同名定義勝出。trusted=False 時略過專案的定義並記一則說明。"""
-    defs = AgentDefs()
+    """讀使用者與專案的 agent 定義（內建保留名稱不可覆寫）；專案的同名定義勝過使用者。trusted=False 時略過專案的定義並記一則說明。"""
+    defs = default_agent_defs()
     user_dir, proj_dir = penna_home(home) / AGENTS_DIR_NAME, project_dir(workdir) / AGENTS_DIR_NAME
     roots: list[tuple[Path, Source]] = [(user_dir, "user")]
     if not _same_dir(user_dir, proj_dir):               # 工作目錄就是家目錄時兩個位置是同一個資料夾：只讀一次
@@ -187,10 +308,14 @@ def load_agent_defs(workdir: Path, home: Path | None = None, *, trusted: bool = 
 
 def resolve_agent_type(defs: AgentDefs | None, requested: Any, available_tools: Iterable[str]
                        ) -> tuple[AgentDef | None, set[str], str]:
-    """Agent 工具的 subagent_type：回傳 (定義, 要從子 agent 拿掉的工具, 附註)。沒給 subagent_type 時回 (None, 空, "")。
+    """Agent 工具的 subagent_type：回傳 (定義, 要從子 agent 拿掉的工具, 附註)。沒給 subagent_type 時若 defs 含 General 則回 General，否則 (None, 空, "")。
     名稱不認得或允許清單對不上任何工具時丟 ValueError（訊息給模型看）。"""
     wanted = str(requested or "").strip()
     if not wanted:
+        if defs and (gen := defs.get(GENERAL)) is not None:
+            return gen, set(), ""
+        return None, set(), ""
+    if wanted.casefold() == GENERAL_ALIAS.casefold() and (defs is None or defs.get(GENERAL) is None):
         return None, set(), ""
     adef = defs.get(wanted) if defs else None
     if adef is None:

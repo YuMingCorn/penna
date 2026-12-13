@@ -423,6 +423,7 @@ _MIN_PARTIALLY_SHOWN_KEY_CHARS = 16
 PROJECT_ENV_DENIED_NAMES = frozenset({
     "AGENT_TRUST", "AGENT_WORKDIR", "AGENT_MODE", "PENNA_HOME", "PENNA_SHELL", "PENNA_BROWSER_PATH",
     "PENNA_MEMORY_PATH_OVERRIDE", "PENNA_DISABLE_AUTO_MEMORY",
+    "AGENT_MEMORY_RECALL", "AGENT_MEMORY_EXTRACTION", "AGENT_MEMORY_EXTRACTION_SKIP_EXTERNAL",
     "BASH_ENV", "ENV", "PROMPT_COMMAND", "PS4", "SHELLOPTS", "BASHOPTS", "ZDOTDIR",
     "NODE_OPTIONS", "NODE_PATH", "PERL5OPT", "PERL5LIB", "RUBYOPT", "RUBYLIB",
     "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS", "RIPGREP_CONFIG_PATH",
@@ -565,6 +566,8 @@ _ENV_NAMES = {
     "task_list": "AGENT_TASK_LIST",
     "subagent_max_turns": "AGENT_SUBAGENT_MAX_TURNS", "browser": "AGENT_BROWSER", "browser_headless": "AGENT_BROWSER_HEADLESS",
     "worktrees": "AGENT_WORKTREES", "classifier_model": "AGENT_CLASSIFIER_MODEL",
+    "memory_recall": "AGENT_MEMORY_RECALL", "memory_extraction": "AGENT_MEMORY_EXTRACTION",
+    "memory_extraction_skip_external": "AGENT_MEMORY_EXTRACTION_SKIP_EXTERNAL",
     "classifier_timeout": "AGENT_CLASSIFIER_TIMEOUT", "classifier_fail_limit": "AGENT_CLASSIFIER_FAIL_LIMIT",
     "classifier_retry_after": "AGENT_CLASSIFIER_RETRY_AFTER", "compact_keep_recent": "AGENT_COMPACT_KEEP_RECENT",
     "compact_threshold": "AGENT_COMPACT_THRESHOLD", "compact_clear_ratio": "AGENT_COMPACT_CLEAR_RATIO",
@@ -619,6 +622,9 @@ class Config:
     compact_shard_min_tokens: int = field(default_factory=lambda: int_constant("COMPACT_SHARD_MIN_TOKENS"))
     compact_user_messages_budget: int = field(default_factory=lambda: int_constant("COMPACT_USER_MESSAGES_BUDGET"))
     memory_select: bool = True
+    memory_recall: str = "index_only"
+    memory_extraction: bool = True
+    memory_extraction_skip_external: bool = True
     auto_memory: bool = True
     repetition_guard: bool = True
     inline_tool_calls: bool = True
@@ -679,7 +685,13 @@ class Config:
                                                           if resolved[k].source == "flag" or _written_in_settings(resolved[k])))
         cfg = cls(**values)
         cfg.resolved_values = {key: resolved[key].value for key in CONFIG_SPECS}
-        apply_model_profile(cfg, str(resolved["model_profile"].value), explicit_profile_fields(resolved))
+        explicit_profile = explicit_profile_fields(resolved)
+        apply_model_profile(cfg, str(resolved["model_profile"].value), explicit_profile)
+        recall_resolved = resolved.get("memory_recall")
+        if recall_resolved is not None and recall_resolved.source == "default" and "memory_select" in explicit_profile:
+            cfg.memory_recall = "llm" if cfg.memory_select else "index_only"
+        else:
+            cfg.memory_select = cfg.memory_recall != "index_only"
         return cfg
 
 
@@ -790,7 +802,7 @@ class ConfigSpec:
             return normalize_base_url(val)
         if self.key == "permission_mode":
             return normalize_mode(val)
-        if self.key in ("provider", "effort", "theme"):
+        if self.key in ("provider", "effort", "theme", "memory_recall"):
             val = val.lower()
         if self.choices and val not in self.choices:
             raise ValueError(f"{self.key} 必須是 {', '.join(self.choices)} 之一，收到 {val!r}")
@@ -852,7 +864,11 @@ CONFIG_SPECS: dict[str, ConfigSpec] = {key: spec for key, spec in [
     _spec("compact_user_messages_budget", "int", "precompute 策略：摘要裡「所有使用者訊息」一節的 token 預算", min_value=500),
     _spec("language", "str", "回覆語言（留空＝關閉語言指示）"),
     _spec("permission_mode", "str", "權限模式（default、acceptEdits、plan、bypassPermissions、dontAsk、auto）"),
-    _spec("memory_select", "bool", "每則訊息先請模型從記憶挑出相關的幾則放進上下文（預設關：挑選請求多一次冷的提示處理）"),
+    _spec("memory_select", "bool", "相容開關：啟用記憶動態召回（建議改用 memory_recall）"),
+    _spec("memory_recall", "str", "記憶召回模式：index_only（預設，僅靜態索引與豐富通知）、keyword（零模型成本關鍵字召回）、llm（分類器挑選）",
+          choices=("index_only", "keyword", "llm"), allow_empty=False),
+    _spec("memory_extraction", "bool", "在受信任互動會話中啟用背景記憶萃取（只寫入專案記憶層；預設開）"),
+    _spec("memory_extraction_skip_external", "bool", "背景萃取遇到含 WebFetch、Browser 或 MCP 外部輸出的對話片段時自動跳過以防汙染（預設開）"),
     _spec("repetition_guard", "bool", "偵測並中止模型的重複迴圈輸出"),
     _spec("repetition_max_repeats", "int", "同一片段連續重複幾次視為迴圈", min_value=2, max_value=100),
     _spec("repetition_max_chars", "int", "單一頻道輸出字元上限（超過即中止）", min_value=1000),

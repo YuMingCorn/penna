@@ -352,7 +352,7 @@ def test_prop_memory_extractor_zero_tools_scope_isolation_and_idempotency(projec
                 seen_tools.append(list(tools))
                 yield ev.TextDelta(text=json.dumps(payload))
 
-        extractor = MemoryExtractor(enabled=True, turn_batch_messages=2)
+        extractor = MemoryExtractor(enabled=True, turn_batch_turns=1)
         msgs = [{"role": "user", "content": "we decided X"}, {"role": "assistant", "content": "recorded X"}]
 
         async def _run():
@@ -371,10 +371,11 @@ def test_prop_memory_extractor_zero_tools_scope_isolation_and_idempotency(projec
         if expected_project:
             assert (proj_store.root / HASH_MANIFEST_NAME).is_file()
         assert not (root / "escape.md").exists()
-        # User scope NEVER silently written to topic files; queued for confirmation only
-        assert len(r1.pending_user) == len(user_titles)
+        # User scope NEVER written or queued by background extraction (ADR 0007 amendment)
+        assert len(r1.skipped_non_project) == len(user_titles)
         for t in user_titles:
             assert not (user_store.root / f"u_{t}.md").exists()
+        assert not (user_store.root / ".pending-user-memories.json").exists()
         # Watermark idempotency: second call on unchanged messages makes zero model calls
         assert r2.skipped_reason == "below_watermark"
         assert len(seen_tools) == 1

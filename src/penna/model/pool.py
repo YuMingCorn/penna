@@ -4,7 +4,7 @@ import asyncio
 from functools import partial
 import os
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, AsyncIterator, cast
 
@@ -691,12 +691,7 @@ class ModelPool:
             raise KeyError(f"Unknown model node {name!r}; available: {', '.join(self.models)}")
         return self.models[name]
 
-    def for_role(self, role: str) -> OpenAIModel | RoleModel:
-        """角色的模型；這個角色有取樣覆寫時回傳快取的 RoleModel（同一角色與節點永遠是同一個物件）。
-        模型池為空或該角色沒有可用節點時丟出 NoModelConfiguredError。"""
-        node = self.role_node_name(role)
-        if not node or node not in self.models:
-            raise NoModelConfiguredError(role=role)
+    def _role_model(self, role: str, node: str) -> OpenAIModel | RoleModel:
         overrides = self.role_sampling.get(role)
         if overrides is None:
             return self.models[node]
@@ -704,6 +699,67 @@ class ModelPool:
         if view is None:
             view = self._role_views[(role, node)] = RoleModel(self.models[node], overrides)
         return view
+
+    def for_role(self, role: str) -> OpenAIModel | RoleModel:
+        """角色的模型；這個角色有取樣覆寫時回傳快取的 RoleModel（同一角色與節點永遠是同一個物件）。
+        模型池為空或該角色沒有可用節點時丟出 NoModelConfiguredError。"""
+        node = self.role_node_name(role)
+        if not node or node not in self.models:
+            raise NoModelConfiguredError(role=role)
+        return self._role_model(role, node)
+
+    def for_subagent(
+        self,
+        *,
+        explicit: str = "",
+        preferred_tiers: Sequence[str] = ("primary", "fast", "low"),
+        background: bool = False,
+    ) -> OpenAIModel | RoleModel:
+        """三層自動子代理派發：
+        Tier 1（explicit 指定節點名或 tier）> Tier 2（settings 明確指派 routing.subagent）> Tier 3（依可用性、空閒槽位、偏好 tier 自動選擇）。"""
+        if not self.models:
+            raise NoModelConfiguredError(role="subagent")
+
+        lead_model = self.models.get(self.lead_node_name())
+        lead_ep = getattr(getattr(lead_model, "base", lead_model), "endpoint", None)
+        tier_order = tuple(t.strip().lower() for t in preferred_tiers)
+        order_map = {n: idx for idx, n in enumerate(self.models)}
+
+        def _score(n: str) -> tuple[int, int, int, int, int]:
+            m = self.models[n]
+            last_probe = getattr(m, "last_probe", None)
+            usable = self.breaker(n).usable() and not (last_probe is not None and not last_probe.healthy)
+            ep = getattr(getattr(m, "base", m), "endpoint", None)
+            free = (
+                ep.free_subagent_slots(shared_with_lead=(ep is not None and ep is lead_ep), background=background)
+                if ep is not None
+                else 1
+            )
+            tier_str = self.configs[n].tier.lower()
+            tier_rank = tier_order.index(tier_str) if tier_str in tier_order else len(tier_order)
+            return (0 if usable else 1, 0 if free > 0 else 1, tier_rank, -free, order_map[n])
+
+        target = (explicit or "").strip()
+        if target:
+            if target in self.models:
+                return self.models[target]
+            target_lower = target.lower()
+            for name in self.models:
+                if name.lower() == target_lower:
+                    return self.models[name]
+            tier_matches = [n for n in self.models if self.configs[n].tier.lower() == target_lower]
+            if tier_matches:
+                return self.models[min(tier_matches, key=_score)]
+            return self.for_role("lead")
+
+        if self.routing.subagent and self.routing.subagent in self.models:
+            return self.for_role("subagent")
+
+        if len(self.models) == 1:
+            return self.for_role("subagent")
+
+        chosen = min(self.models, key=_score)
+        return self._role_model("subagent", chosen)
 
     def for_tier(self, tier: str) -> OpenAIModel | RoleModel:
         t = (tier or "").strip().lower()
@@ -975,7 +1031,7 @@ class ModelPool:
                     raise
                 outcome_recorded = True
                 if br.failure():
-                    for n in say(f"節點 {node_name} 連續 {int_constant("MODEL_BREAKER_FAILURES")} 次連線失敗，暫停使用 {float_constant("MODEL_BREAKER_COOLDOWN_S"):.0f} 秒"
+                    for n in say(f"節點 {node_name} 連續 {int_constant('MODEL_BREAKER_FAILURES')} 次連線失敗，暫停使用 {float_constant('MODEL_BREAKER_COOLDOWN_S'):.0f} 秒"
                                  "（之後會試探一次）"):
                         yield n
                 untried = [n for n in chain if n in self.models and n not in tried]

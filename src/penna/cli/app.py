@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import os
 import signal
 import sys
@@ -215,6 +214,9 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
         session = Session.create(cfg.workdir, traces_root=trace_root)
     run_config = RunConfig(mode=mode, max_turns=cfg.max_turns, compaction=compaction_for(cfg), language=cfg.language,
                            guards=profile_guards(cfg), memory_select=cfg.memory_select,
+                           memory_recall=cfg.memory_recall,
+                           memory_read_only=bool(cfg.restrict_project),
+                           memory_extraction_skip_external=cfg.memory_extraction_skip_external,
                            llm_judges_enabled=cfg.llm_judges_enabled,
                            token_budget=cfg.max_query_tokens or "auto")
     services = RuntimeServices(permissions=perms, hooks=HookDispatcher(cfg.workdir, child_env=child_env),
@@ -625,7 +627,6 @@ def _read_piped_stdin(max_chars: int = PRINT_STDIN_MAX_CHARS) -> str:
 def _prepare_main(argv=None, *, boot: BootstrapState | None = None, args: argparse.Namespace | None = None,
                   decision: TrustDecision | None = None) -> int | tuple[argparse.Namespace, BootstrapState, Console]:
     from rich.console import Console
-    from rich.text import Text
 
     boot = boot if boot is not None else BootstrapState.start()
     args = args if args is not None else parse_args(argv)
@@ -747,7 +748,12 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
             out.handle(ran)
 
         if print_mode:
-            agent.reconfigure(default_subagent_background=False, memory_extraction=False)
+            allow_print_mem_write = bool(getattr(args, "allow_memory_write", False)) and not cfg.restrict_project
+            agent.reconfigure(
+                default_subagent_background=False,
+                memory_extraction=False,
+                memory_read_only=not allow_print_mem_write,
+            )
             if agent.services.mcp is not None and agent.services.mcp.configs:
                 await agent.services.mcp.start_all(agent.scope.tools)
             raw_cli_prompt = str(args.prompt or "")
@@ -809,7 +815,10 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
             warn_trace_failure(agent.scope.session, console)
             return 0 if done and done.stop_reason == "end_turn" else 1
 
-        agent.reconfigure(memory_extraction=bool(cfg.auto_memory))
+        agent.reconfigure(
+            memory_extraction=bool(cfg.auto_memory and cfg.memory_extraction and not cfg.restrict_project),
+            memory_read_only=bool(cfg.restrict_project),
+        )
         from ..runtime import events as ev
         from ..tools.shell import current_shell
         from .banner import print_welcome

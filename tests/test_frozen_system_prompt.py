@@ -38,9 +38,11 @@ async def _run(gen) -> list[ev.Event]:
 @pytest.mark.asyncio
 async def test_a_memory_written_by_a_tool_call_does_not_change_the_next_requests_system_prompt(tmp_path):
     home, repo, index = _tree(tmp_path)
-    write = call("Write", {"file_path": str(index), "content": f"{OLD_LINE}\n{NEW_LINE}"}, "w1")
+    new_topic = index.parent / "new.md"
+    write = call("Write", {"file_path": str(new_topic),
+                           "content": "---\nname: new\ndescription: 剛存下來的記憶\ntype: project\n---\n\nbody\n"}, "w1")
     model = FakeModel(call("Glob", {"pattern": "*"}, "g1"), write, text("存好了"), text("第二個問題的回答"))
-    agent = _agent(repo, home, model)
+    agent = _agent(repo, home, model, memory_select=False)
 
     await _run(query("先看一下", agent))
     await _run(query("再問一個", agent))               # 同一段對話的下一個請求
@@ -57,7 +59,7 @@ async def test_a_memory_written_by_a_tool_call_does_not_change_the_next_requests
 async def test_a_new_conversation_lists_the_memory_written_in_the_old_one(tmp_path):
     home, repo, index = _tree(tmp_path)
     model = FakeModel(text("好"), text("新對話的回答"))
-    agent = _agent(repo, home, model)
+    agent = _agent(repo, home, model, memory_select=False)
     await _run(query("你好", agent))
     _save_memory(index)
     assert NEW_LINE not in agent.system_prompt()
@@ -91,7 +93,7 @@ async def test_clear_lists_the_memory_written_earlier(tmp_path):
 async def test_a_summary_compaction_keeps_the_old_prompt_for_the_summary_request_then_swaps_it(tmp_path):
     home, repo, index = _tree(tmp_path)
     model = FakeModel(text("嗨"), text("手動摘要"), text("摘要之後的回答"))
-    agent = _agent(repo, home, model)
+    agent = _agent(repo, home, model, memory_select=False)
     await _run(query("hello " + "x" * 8000, agent))   # 對話要比摘要長，摘要才會取代它
     _save_memory(index)
 
@@ -107,11 +109,13 @@ async def test_a_summary_compaction_keeps_the_old_prompt_for_the_summary_request
 async def test_clearing_old_tool_outputs_swaps_in_the_new_prompt(tmp_path):
     home, repo, index = _tree(tmp_path)
     (repo / "big.txt").write_text("y" * 3000, encoding="utf-8")
+    new_topic = index.parent / "new.md"
     model = FakeModel(call("Read", {"file_path": "big.txt"}, "c1"),
-                      call("Write", {"file_path": str(index), "content": f"{OLD_LINE}\n{NEW_LINE}"}, "c2"),
+                      call("Write", {"file_path": str(new_topic),
+                                     "content": "---\nname: new\ndescription: 剛存下來的記憶\ntype: project\n---\n\nbody\n"}, "c2"),
                       call("Read", {"file_path": "big.txt"}, "c3"),
                       text("讀完了"))
-    agent = _agent(repo, home, model)
+    agent = _agent(repo, home, model, memory_select=False)
     base = estimate_tokens([{"role": "system", "content": agent.system_prompt()}])
     agent.reconfigure(compaction=CompactionConfig(clear_at=base + 1100, summarize_at=10**9, keep_tool_results=1))
 
@@ -131,7 +135,7 @@ async def test_clearing_old_tool_outputs_swaps_in_the_new_prompt(tmp_path):
 async def test_a_compaction_that_clears_nothing_leaves_the_prompt_alone(tmp_path):
     home, repo, index = _tree(tmp_path)
     model = FakeModel(call("Glob", {"pattern": "*"}, "g1"), text("好"))
-    agent = _agent(repo, home, model)
+    agent = _agent(repo, home, model, memory_select=False)
     base = estimate_tokens([{"role": "system", "content": agent.system_prompt()}])
     agent.reconfigure(compaction=CompactionConfig(clear_at=base, summarize_at=10**9, keep_tool_results=5))
     _save_memory(index)
@@ -145,7 +149,7 @@ async def test_a_compaction_that_clears_nothing_leaves_the_prompt_alone(tmp_path
 async def test_switching_the_permission_mode_rebuilds_the_prompt(tmp_path):
     home, repo, index = _tree(tmp_path)
     model = FakeModel(text("一"), text("二"))
-    agent = _agent(repo, home, model)
+    agent = _agent(repo, home, model, memory_select=False)
     await _run(query("先問", agent))
     _save_memory(index)
 

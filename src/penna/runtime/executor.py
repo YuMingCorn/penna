@@ -306,6 +306,15 @@ def _read_only(tool: Tool | None, args: dict[str, Any] | None) -> bool:
         return False
 
 
+def _parallel_safe(tool: Tool | None, args: dict[str, Any] | None) -> bool:
+    if tool is None or args is None:
+        return False
+    try:
+        return bool(tool.is_parallel_safe(args))
+    except Exception:  # noqa: BLE001
+        return False
+
+
 @dataclass
 class _Prepared:
     index: int
@@ -597,7 +606,7 @@ class StreamingToolExecutor:
         batches: list[list[ToolCallState]] = []
         last_parallel = False
         for c in calls:
-            parallel = c.error is None and c.allowed and _read_only(self.registry.get(c.name), c.args)
+            parallel = c.error is None and c.allowed and _parallel_safe(self.registry.get(c.name), c.args)
             if parallel and last_parallel and batches:
                 batches[-1].append(c)
             else:

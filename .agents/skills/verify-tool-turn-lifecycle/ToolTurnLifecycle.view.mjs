@@ -10,7 +10,7 @@ export const colors = {
 
 export const group = (v) => {
   if (v.phase === "streaming") return "Stream";
-  if (v.phase === "finish_claim" || v.phase === "finish_resolve" || v.phase === "finish_checkpoint") return "Finish";
+  if (v.phase === "finish_claim" || v.phase === "finish_resolve" || v.phase === "finish_settle" || v.phase === "finish_checkpoint") return "Finish";
   if (v.phase === "finish_batch") return "Run";
   if (v.phase === "committed") return "Done";
   return "Stopped";
@@ -27,11 +27,14 @@ export const state = (v) => {
       : v.earlyPrep[1] === "running" ? ", early prep"
       : "";
     const old = v.abandonedRunning ? ", old task active" : "";
-    const mutated = v.streamed[1] === "args_mutated" ? ", call 1 args changed" : "";
+    const mutated = v.streamed[1] === "args_invalid" ? ", call 1 args invalid"
+      : v.streamed[1] === "args_same_parsed" ? ", call 1 late delta (same args)"
+      : "";
     return `Streaming${restarted}${early}${mutated}${old}`;
   }
   if (v.phase === "finish_claim") return "Claiming early launches";
   if (v.phase === "finish_resolve") return "Checking permissions";
+  if (v.phase === "finish_settle") return "Settling unclaimed early tasks";
   if (v.phase === "finish_checkpoint") return "Taking checkpoint";
   if (v.phase === "finish_batch") {
     const writeActive = (v.fgTask[1] === "running" && v.callEffKind[1] === "write")
@@ -59,7 +62,9 @@ export const step = (action, from, to) => {
         ? "stream starts call 2 and early-launches call 1"
         : "stream starts call 2";
     case "StreamLateArgsDeltaCall1":
-      return "late args delta mutates call 1";
+      return to.streamed[1] === "args_invalid"
+        ? "late args delta makes call 1 invalid"
+        : "late args delta keeps call 1 args equivalent";
     case "StreamRestart":
       return to.abandonedRunning
         ? "stream restarts while old early task is still running"
@@ -87,6 +92,8 @@ export const step = (action, from, to) => {
       return "finish resolves claimed call";
     case "FinishResolveFresh":
       return "finish prepares and resolves unclaimed call";
+    case "FinishSettleUnclaimed":
+      return "finish cancels and settles unclaimed early tasks";
     case "FinishCheckpoint":
       return to.checkpointTaken ? "checkpoint snapshot taken" : "checkpoint skipped (read-only)";
     case "FgStart":

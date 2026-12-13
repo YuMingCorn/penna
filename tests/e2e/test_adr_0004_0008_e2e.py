@@ -195,7 +195,7 @@ def test_e2e_write_delete_true_deletes_project_memory_and_rejects_workspace_file
         say("cleaned"),
     ]
     with ScriptedModelServer(script) as server:
-        res = run_penna(work, server, "clean memory", home=home)
+        res = run_penna(work, server, "clean memory", "--allow-memory-write", home=home, trust=True)
     assert res.ok, res.describe()
     results = res.tool_results("Write")
     assert results[0]["is_error"]

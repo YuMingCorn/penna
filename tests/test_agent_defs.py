@@ -31,10 +31,11 @@ def test_user_and_project_agents_load_and_the_project_one_wins_on_the_same_name(
     write_agent(user, "scout", desc="user scout")
     write_agent(proj, "reviewer", desc="project reviewer", body="project body")
     defs = load_agent_defs(work, home)
-    assert defs.names() == ["reviewer", "scout"] and not defs.errors
+    assert defs.names() == ["Explore", "General", "Plan", "reviewer", "scout", "Worker"] and not defs.errors
     assert (defs.agents["reviewer"].source, defs.agents["reviewer"].prompt) == ("project", "project body")
     assert defs.agents["scout"].source == "user"
     assert defs.get("REVIEWER") is defs.agents["reviewer"] and defs.get("nope") is None
+    assert defs.get("general-purpose") is defs.agents["General"]
 
 
 def test_every_claude_code_field_is_read_and_tool_lists_accept_commas_yaml_lists_and_parentheses(dirs):
@@ -67,13 +68,20 @@ def test_missing_name_or_description_bad_names_and_bad_values_are_reported(dirs)
     (folder / "nodesc.md").write_text("---\nname: nodesc\n---\nbody\n", encoding="utf-8")
     (folder / "nofront.md").write_text("just text\n", encoding="utf-8")
     write_agent(proj, "general-purpose", desc="reserved")
+    write_agent(proj, "General", desc="reserved upper", fname="reserved_general")
+    write_agent(proj, "explore", desc="reserved lower", fname="reserved_explore")
+    write_agent(proj, "PLAN", desc="reserved caps", fname="reserved_plan")
+    write_agent(proj, "wOrKeR", desc="reserved mixed", fname="reserved_worker")
     write_agent(proj, "bad name!", desc="spaces", fname="badname")
     write_agent(proj, "ok", extra="permissionMode: godmode\nmaxTurns: lots\n")
     defs = load_agent_defs(work, home)
-    assert defs.names() == ["ok"]                       # 其他的檔案整個略過
+    assert defs.names() == ["Explore", "General", "ok", "Plan", "Worker"]       # 其他的檔案整個略過，內建不受覆寫
+    assert all(defs.agents[n].source == "builtin" for n in ("Explore", "General", "Plan", "Worker"))
     assert (defs.agents["ok"].permission_mode, defs.agents["ok"].max_turns) == ("", None)
     text = "\n".join(defs.errors)
-    for needle in ("noname.md", "nodesc.md", "nofront.md", "保留名稱", "badname.md", "permissionMode", "maxTurns"):
+    for needle in ("noname.md", "nodesc.md", "nofront.md", "保留名稱", "重新命名",
+                   "general-purpose", "reserved_general.md", "reserved_explore.md",
+                   "reserved_plan.md", "reserved_worker.md", "badname.md", "permissionMode", "maxTurns"):
         assert needle in text, needle
 
 
@@ -82,21 +90,24 @@ def test_project_agents_are_skipped_in_an_untrusted_folder_but_user_agents_still
     write_agent(user, "mine")
     write_agent(proj, "theirs")
     defs = load_agent_defs(work, home, trusted=False)
-    assert defs.names() == ["mine"]
+    assert defs.names() == ["Explore", "General", "mine", "Plan", "Worker"]
     assert len(defs.errors) == 1 and "尚未受信任" in defs.errors[0]
-    assert load_agent_defs(work, home, trusted=True).names() == ["mine", "theirs"]
+    assert load_agent_defs(work, home, trusted=True).names() == ["Explore", "General", "mine", "Plan", "theirs", "Worker"]
 
 
 def test_a_workdir_that_is_the_home_folder_reads_the_agents_once(tmp_path):
     write_agent(tmp_path / ".penna", "solo")
     defs = load_agent_defs(tmp_path, tmp_path)
-    assert defs.names() == ["solo"] and not defs.errors and defs.agents["solo"].source == "user"
+    assert defs.names() == ["Explore", "General", "Plan", "solo", "Worker"] and not defs.errors
+    assert defs.agents["solo"].source == "user"
 
 
 def test_no_agents_folder_means_no_agents_and_no_errors(dirs):
     work, home, _, _ = dirs
     defs = load_agent_defs(work, home)
-    assert not defs and not defs.errors and defs.listing() == ""
+    assert defs.names() == ["Explore", "General", "Plan", "Worker"] and not defs.errors
+    assert all(defs.agents[n].source == "builtin" for n in defs.names())
+    assert "general-purpose" not in defs.names() and "general-purpose" not in defs.listing()
 
 
 # ---- Agent 工具：subagent_type ------------------------------------------------------
@@ -155,28 +166,40 @@ async def test_subagent_type_gives_the_child_the_definition_prompt_and_only_the_
 
 def test_the_agent_tool_lists_named_agents_and_is_unchanged_without_any(dirs):
     work, home, proj, _ = dirs
-    plain = agent_tool()
-    assert "subagent_type" not in plain.parameters["properties"] and "Named agents" not in plain.description
-    assert agent_tool(defs=AgentDefs()).description == plain.description          # 空的清單等於沒有
-    assert agent_tool(defs=AgentDefs()).parameters == plain.parameters
+    empty = agent_tool(defs=AgentDefs())
+    assert "subagent_type" not in empty.parameters["properties"] and "Named agents" not in empty.description
+    default_tool = agent_tool()
+    assert default_tool.parameters["properties"]["subagent_type"]["enum"] == ["Explore", "General", "Plan", "Worker"]
+    assert "general-purpose" not in default_tool.parameters["properties"]["subagent_type"]["enum"]
+    assert "Named agents" in default_tool.description and default_tool.description.startswith(empty.description)
     write_agent(proj, "reviewer", desc="reviews diffs")
     write_agent(proj, "scout", desc="finds things\n")
     named = agent_tool(defs=load_agent_defs(work, home))
     prop = named.parameters["properties"]["subagent_type"]
-    assert prop["enum"] == ["reviewer", "scout"]
+    assert prop["enum"] == ["Explore", "General", "Plan", "reviewer", "scout", "Worker"]
+    assert "general-purpose" not in prop["enum"]
     assert "- reviewer: reviews diffs" in named.description and "- scout: finds things" in named.description
-    assert named.description.startswith(plain.description)
+    assert named.description.startswith(empty.description)
 
 
 @pytest.mark.asyncio
 async def test_without_subagent_type_the_child_is_the_general_subagent_with_all_tools(tmp_path, dirs):
     work, home, proj, _ = dirs
     write_agent(proj, "reviewer", extra="tools: Read\n")
-    model = FakeModel(call("Agent", {"description": "d", "prompt": "p", "background": False}), text("ok"), text("done"))
+    model = FakeModel(
+        call("Agent", {"description": "d", "prompt": "p", "background": False}),
+        text("ok"),
+        call("Agent", {"description": "alias", "prompt": "p2", "subagent_type": "general-purpose", "background": False}, "c2"),
+        text("ok2"),
+        text("done"),
+    )
     ctx = agent_setup(tmp_path, model, load_agent_defs(work, home))
-    await run_all(ctx)
+    events = await run_all(ctx)
+    assert [e.title for e in events if isinstance(e, ev.SubagentSpawned)] == ["General", "General"]
     assert {"Read", "Write", "Bash"} <= tool_names(model.tools[1])
     assert "agent-definition" not in model.requests[1][0]["content"]
+    assert {"Read", "Write", "Bash"} <= tool_names(model.tools[3])
+    assert "agent-definition" not in model.requests[3][0]["content"]
 
 
 @pytest.mark.asyncio
@@ -192,8 +215,10 @@ async def test_an_unknown_subagent_type_is_a_tool_error_listing_the_names_and_co
     none = await tool.run({"description": "x", "prompt": "y", "subagent_type": "scout"}, tctx)
     assert none.is_error and "none of the tools listed by agent 'scout' exist" in none.content
     assert ctx.scope.run.subagents_started == 0
-    empty = await agent_tool().run({"description": "x", "prompt": "y", "subagent_type": "ghost"}, tctx)
+    empty = await agent_tool(defs=AgentDefs()).run({"description": "x", "prompt": "y", "subagent_type": "ghost"}, tctx)
     assert empty.is_error and "no named agents are defined" in empty.content
+    default_bad = await agent_tool().run({"description": "x", "prompt": "y", "subagent_type": "ghost"}, tctx)
+    assert default_bad.is_error and "Explore, General, Plan, Worker" in default_bad.content
 
 
 @pytest.mark.asyncio
@@ -341,17 +366,25 @@ async def test_start_fires_before_the_child_runs_and_stop_after_with_the_named_a
 async def test_the_hook_matcher_matches_agent_type_and_an_unnamed_subagent_is_general(tmp_path, dirs):
     work, home, proj, _ = dirs
     write_agent(proj, "reviewer")
-    model = FakeModel(call("Agent", {"description": "a", "prompt": "p", "background": False}),
-                      call("Agent", {"description": "b", "prompt": "q", "subagent_type": "reviewer", "background": False}, "c2"),
-                      text("child 1"), text("child 2"), text("lead done"))
+    model = FakeModel(
+        call("Agent", {"description": "a", "prompt": "p", "background": False}, "c1"),
+        text("child 1"),
+        call("Agent", {"description": "b", "prompt": "q", "subagent_type": "reviewer", "background": False}, "c2"),
+        text("child 2"),
+        text("lead done"),
+    )
     ctx = agent_setup(tmp_path, model, load_agent_defs(work, home))
-    only_reviewer, only_general, others = [], [], []
+    only_reviewer, only_general, legacy_general, others = [], [], [], []
     hooks = ctx.services.hooks
     hooks.add("subagent_start", lambda p: only_reviewer.append(p["agent_type"]), matcher="review.*")
-    hooks.add("subagent_start", lambda p: only_general.append(p["agent_type"]), matcher="general-purpose")
+    hooks.add("subagent_start", lambda p: only_general.append(p["agent_type"]), matcher="General")
+    hooks.add("subagent_start", lambda p: legacy_general.append(p["agent_type"]), matcher="general-purpose")
     hooks.add("subagent_stop", lambda p: others.append(p["agent_type"]), matcher="nobody")
     await run_all(ctx)
-    assert only_reviewer == ["reviewer"] and only_general == ["general-purpose"] and others == []
+    assert only_reviewer == ["reviewer"]
+    assert only_general == ["General"]
+    assert legacy_general == ["General"]
+    assert others == []
 
 
 @pytest.mark.asyncio
@@ -396,7 +429,7 @@ async def test_a_killed_background_subagent_gets_no_stop_hook(tmp_path, dirs):
         if seen:
             break
         await asyncio.sleep(0.01)
-    assert [e for e, _ in seen] == ["subagent_start"] and seen[0][1]["agent_type"] == "general-purpose"
+    assert [e for e, _ in seen] == ["subagent_start"] and seen[0][1]["agent_type"] == "General"
     await ctx.services.background_tasks.shutdown()                # 取消子 agent
     assert [e for e, _ in seen] == ["subagent_start"]
 
@@ -420,9 +453,11 @@ async def test_the_agents_command_lists_names_sources_descriptions_and_load_prob
     app.agent.services.agent_defs = load_agent_defs(work, home)
     await dispatch("/agents", app)
     text = squash(out(console))
-    for needle in ("具名agent（3個）", "scout", "使用者", "findsfilesfast", "reviewer", "專案", "reviewsdiffs",
+    for needle in ("具名agent（7個）", "Explore", "General", "Plan", "Worker", "內建",
+                   "scout", "使用者", "findsfilesfast", "reviewer", "專案", "reviewsdiffs",
                    "載入問題", "hooks", "已忽略"):
         assert needle in text, needle
+    assert "general-purpose" not in text
 
 
 # ---- 啟動：build() 載入定義並遵守信任閘門 ---------------------------------------------
@@ -454,7 +489,10 @@ def launch_dirs(tmp_path, monkeypatch):
     return work
 
 
-@pytest.mark.parametrize("restricted, names", [(False, ["mine", "theirs"]), (True, ["mine"])])
+@pytest.mark.parametrize("restricted, names", [
+    (False, ["Explore", "General", "mine", "Plan", "theirs", "Worker"]),
+    (True, ["Explore", "General", "mine", "Plan", "Worker"]),
+])
 def test_build_loads_agents_and_an_untrusted_folder_keeps_its_project_agents_out(launch_dirs, restricted, names):
     args = parse_args(["--workdir", str(launch_dirs)])
     args.restricted = restricted

@@ -553,7 +553,12 @@ class HookDispatcher:
                    payload: dict[str, Any]) -> tuple[HookResults, list[ev.HookRan]]:
         field_name = MATCH_FIELD.get(event)
         target = payload.get(field_name) if field_name else None
-        specs = [s for s in self.specs if s.event == event and s.matches(None if target is None else str(target))]
+        target_str = None if target is None else str(target)
+        if event in ("subagent_start", "subagent_stop") and target_str == "General":
+            specs = [s for s in self.specs if s.event == event
+                     and (s.matches("General") or s.matches("general-purpose"))]
+        else:
+            specs = [s for s in self.specs if s.event == event and s.matches(target_str)]
         if not specs:
             return HookResults(), []
         full = {"session_id": getattr(origin.session, "id", ""),

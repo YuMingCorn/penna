@@ -1,6 +1,6 @@
 # Penna
 
-Penna is a general-purpose local terminal agent that connects user sessions to configured model endpoints, tools, skills, hooks, memory, and background subagents.
+Penna is a general-purpose local terminal agent that connects user sessions to configured model endpoints, tools, skills, hooks, memory, and subagents.
 
 ## Language
 
@@ -21,12 +21,24 @@ _Avoid_: Stubbed health check, zero-millisecond OK
 ### Execution and monitoring
 
 **Task**:
-A tracked unit of planned work with status, dependencies, and an owning agent inside a session. A lead agent may assign or hand off a **Task** to a **Background Subagent**.
+A tracked unit of planned work with status, dependencies, and an owning agent inside a session. A lead agent may assign or hand off a **Task** to a **Subagent**.
 _Avoid_: Background job, subagent handle
 
+**Subagent**:
+A child agent spawned by a parent agent with an isolated context window and tool loop. It runs as either a **Foreground Subagent** or a **Background Subagent**, optionally configured by a **Named Agent**.
+_Avoid_: Shell job, helper thread
+
+**Foreground Subagent**:
+A **Subagent** that pauses the parent's tool call until it finishes or is promoted into a **Background Subagent**.
+_Avoid_: Blocking-only subagent, synchronous shell job
+
 **Background Subagent**:
-A child agent that runs outside the main conversation turn while the user continues typing. It submits approval requests to the **Permission Queue** and delivers its result when finished.
-_Avoid_: Blocking subagent, shell job
+A **Subagent** that runs outside the main conversation turn while the user and parent continue working. It submits approval requests to the **Permission Queue** and delivers its result when finished.
+_Avoid_: Shell job, background job
+
+**Named Agent**:
+A reusable role definition for a **Subagent** that specifies its name, instructions, tool scope, model hint, and permission ceiling.
+_Avoid_: Domain profile, runtime plugin
 
 **Background Shell Job**:
 A detached shell process running outside the active turn and managed separately from a **Background Subagent**. Its live output can be attached to a **Monitor Stream**.
@@ -37,7 +49,7 @@ An ordered queue of pending tool approval requests from a **Background Subagent*
 _Avoid_: Silent non-interactive denial
 
 **Worktree Isolation**:
-A dedicated git working tree and branch assigned to a **Background Subagent** or **Task** so concurrent file edits stay isolated from the main workspace until merged.
+A dedicated git working tree and branch assigned to a **Subagent** or **Task** so concurrent file edits stay isolated from the main workspace until merged.
 _Avoid_: Shared dirty workspace, separate agent vs task worktree
 
 **Monitor Stream**:
@@ -49,7 +61,7 @@ A registered tool whose schema stays out of the model's initial action space unt
 _Avoid_: Lazy plugin, hidden built-in
 
 **Plan Mode**:
-A strict read-only permission mode that blocks state-mutating actions and restricts spawned **Background Subagents** to the same read-only boundary.
+A strict read-only permission mode that blocks state-mutating actions and restricts spawned **Subagents** to the same read-only boundary.
 _Avoid_: Dry-run mode, advisory planning
 
 **Lifecycle Hook**:
@@ -63,6 +75,14 @@ _Avoid_: Git commit, stash, backup branch
 **Rewind**:
 A session rollback to an earlier user turn that branches **Conversation History**, restores workspace files from a **Checkpoint**, or both, while saving an undo **Checkpoint** first.
 _Avoid_: File-only undo, draft clear
+
+**Turn Queue**:
+The single ordered queue that holds follow-up user input submitted during an active turn and delivers it at the next turn boundary without aborting in-flight work.
+_Avoid_: Steer queue, dual input queue, mid-turn abort
+
+**Local Shell Escape**:
+A user-owned shell command invoked directly from the prompt that bypasses **Plan Mode** and injects redacted, bounded output into the next turn's **Conversation History**.
+_Avoid_: Model bash tool, unguarded shell bypass
 
 ### Context and reuse
 
@@ -91,13 +111,21 @@ The user's cross-session record of submitted prompt lines recalled from the inpu
 _Avoid_: Conversation history, session turns, last conversation history
 
 **Memory Store**:
-A scoped directory of persistent markdown topic notes, an index file, and a **Memory Hash Manifest**. Penna keeps one store per project and one user store shared across all projects.
-_Avoid_: Context cache, session log
+A scoped directory of persistent markdown topic notes, an automatically maintained index file, and a **Memory Hash Manifest**. Penna keeps one project store per repository and one user store shared across all repositories. Shared stores are read-only to **Subagents**, untrusted workspaces, and single-shot print runs unless explicitly enabled.
+_Avoid_: Auto memory, context cache, session log
 
 **Memory Hash Manifest**:
 A store-local SHA-256 manifest that records expected digests for every topic file. Penna checks it before writes to catch conflicts and warn about external edits.
 _Avoid_: Content cache
 
+**Memory Recall**:
+The mechanism that surfaces relevant entries from a **Memory Store** into an active turn through static startup index loading, deterministic local matching, or model-assisted selection without mutating the frozen system prompt prefix.
+_Avoid_: Auto memory, memory summary, context dump
+
 **Memory Extraction**:
-An automated background distillation pass that captures durable facts and preferences from session transcripts into a **Memory Store** without running tools.
-_Avoid_: Manual note copy, unconstrained memory agent
+An automated background distillation pass that captures durable repository facts from trusted interactive session transcripts into the current project's **Memory Store** with zero tool access, deterministic secret redaction, external-context taint protection, and merge-aware writes. Cross-project user memories are written only through explicit interactive confirmation.
+_Avoid_: Auto memory, pending memory inbox, unconstrained memory agent
+
+**Memory Consolidation**:
+A maintenance pass over a project **Memory Store** that merges overlapping topic notes, resolves contradictions, and prunes stale entries to keep the index within budget.
+_Avoid_: Blind overwrite, live prompt rewrite

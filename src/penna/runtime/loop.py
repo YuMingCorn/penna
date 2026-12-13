@@ -166,11 +166,12 @@ def _render_memories(picked: list[Any], stores: Sequence[Any]) -> tuple[str, lis
 
 
 async def _select_memories(agent: Agent, prompt: str) -> tuple[str, list[ev.Event]]:
-    """有記憶時才挑出和這次輸入相關的幾則，回傳 <selected-memories> 區塊與 MemorySelected 事件。
+    """有記憶時依 memory_recall 模式（index_only / keyword / llm）挑出相關記憶並回傳 <selected-memories> 區塊與事件。
     只對 lead agent 執行（子 agent 不改動共用的 project.memories，也不額外呼叫分類器）。
-    同一段對話已注入過的 (scope, rel) 不會重複附加進 session.messages（adopt_session／/clear 會清空）。"""
+    同一段對話已注入過的 (scope, rel) 不會重複附加進 session.messages（adopt_session／/clear／/rewind 會清空）。"""
     project = agent.services.project
-    if not agent.scope.is_lead or not agent.config.memory_select or project is None or not project.memory_stores:
+    recall_mode = agent.config.effective_memory_recall()
+    if not agent.scope.is_lead or recall_mode == "index_only" or project is None or not project.memory_stores:
         return "", []
     headers = await asyncio.to_thread(project.rescan_memories)
     if not headers or not prompt.strip():
@@ -180,13 +181,14 @@ async def _select_memories(agent: Agent, prompt: str) -> tuple[str, list[ev.Even
     if not candidates:
         return "", []
     from ..context.memory import display_path, select_relevant_memories
-    pool = agent.services.model_pool
     model: Any = None
-    if pool is not None and pool.is_configured:
-        try:
-            model = pool.failover(pool.for_role("classifier"), role="classifier")
-        except NoModelConfiguredError:
-            model = None
+    if recall_mode == "llm":
+        pool = agent.services.model_pool
+        if pool is not None and pool.is_configured:
+            try:
+                model = pool.failover(pool.for_role("classifier"), role="classifier")
+            except NoModelConfiguredError:
+                model = None
     selection = await select_relevant_memories(list(candidates), prompt,
                                                traced(model, agent.scope.session, "memory_select", agent.scope.name)
                                                if model is not None else None,

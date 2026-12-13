@@ -1015,6 +1015,8 @@ class CheckScope:
     workdir: Path
     trace_outputs: Path | None = None   # 這個對話的 trace outputs/：被清掉的工具結果全文放這裡，模型可以讀回
     deny_asks: bool = False             # 從不詢問，不跟著模式走：dontAsk 父 agent 的 plan 子 agent 本來會問的呼叫也直接拒絕
+    is_lead: bool = True                # False 時為子代理：共用 Memory Store 一律唯讀
+    memory_read_only: bool = False      # 未信任工作區與 -p 預設對記憶嚴格唯讀，除非顯式授權
     # 這個範圍內已解析過的路徑。鍵是解析前的路徑文字，所以 PENNA_HOME、HOME 改了就會重新解析
     _resolved: dict[tuple[str, str], Path] = field(default_factory=dict, init=False, repr=False,
                                                    compare=False, hash=False)
@@ -1238,7 +1240,7 @@ class PermissionEngine:
         return not any(at.resolved(guarded).is_relative_to(root) for guarded in guarded_dirs)
 
     def _memory_decision(self, at: CheckScope, tool: Tool, args: dict) -> Decision | None:
-        is_delete_memory = tool.name == "DeleteMemory" or (tool.name == "Write" and bool(args.get("delete")))
+        is_delete_memory = tool.name == "Write" and bool(args.get("delete"))
         if not self.memory_stores:
             return Decision("deny", "自動記憶已關閉，無法刪除記憶檔案", "memory") if is_delete_memory else None
         if (tool.kind not in ("read", "edit")
@@ -1272,20 +1274,25 @@ class PermissionEngine:
         except ValueError:
             return None
         is_hash_manifest = len(parts) == 1 and parts[0] == HASH_MANIFEST_NAME.lower()
-        if tool.name == "DeleteMemory" or (tool.name == "Write" and bool(args.get("delete"))):
+        is_managed_meta = len(parts) == 1 and parts[0] in (INDEX_NAME.lower(), INDEX_LOCK_NAME.lower())
+        is_delete = tool.name == "Write" and bool(args.get("delete"))
+        if tool.kind == "edit":
+            if not at.is_lead:
+                return Decision("deny", "子代理對共用記憶資料夾為唯讀；請將持久性發現回報給主代理", "memory")
+            if at.memory_read_only:
+                return Decision("deny", "目前模式對記憶為唯讀（未信任工作區或 -p 預設不寫入記憶）", "memory")
+            if is_hash_manifest:
+                return Decision("deny", f"不能直接修改或刪除 {HASH_MANIFEST_NAME}；雜湊清單由 penna 自動維護", "memory")
+            if is_managed_meta:
+                return Decision("deny", f"不能直接修改或刪除 {INDEX_NAME}；索引由 penna 自動維護", "memory")
+        if is_delete:
             if not parts:
                 return Decision("deny", "不能刪除記憶資料夾本身", "memory")
-            if is_hash_manifest:
-                return Decision("deny", f"不能刪除 {HASH_MANIFEST_NAME}；雜湊清單由 penna 自動維護", "memory")
-            if len(parts) == 1 and parts[0] in (INDEX_NAME.lower(), INDEX_LOCK_NAME.lower()):
-                return Decision("deny", f"不能刪除 {INDEX_NAME}；索引由 penna 自動維護", "memory")
             if _protected_parts(parts) or _is_key_file(parts) or is_secret_env_name(parts[-1]):
-                return Decision("deny", "DeleteMemory 不能刪除受保護或金鑰檔案", "memory")
+                return Decision("deny", "不能刪除受保護或金鑰檔案", "memory")
             if store.scope == "user":
                 return Decision("ask", "刪除使用者層記憶：每個專案都會載入這份記憶", "memory")
             return Decision("allow", "自動記憶資料夾", "memory")
-        if is_hash_manifest and tool.kind == "edit":
-            return Decision("deny", f"不能直接修改 {HASH_MANIFEST_NAME}；雜湊清單由 penna 自動維護", "memory")
         if _protected_parts(parts) or _is_key_file(parts) or (parts and is_secret_env_name(parts[-1])):
             return None
         if store.scope == "user" and tool.kind == "edit":

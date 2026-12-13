@@ -150,6 +150,6 @@ def test_agent_segment_is_dropped_first_on_a_narrow_terminal():
 
 def test_the_panel_prints_the_agent_type_not_the_internal_id():
     from dataclasses import replace
-    rows = [replace(row("sub1"), title="general-purpose")]
+    rows = [replace(row("sub1"), title="General")]
     text = "\n".join(ln.plain for ln in agent_panel_lines(rows, 100))
-    assert "general-purpose" in text and "sub1" not in text
+    assert "General" in text and "sub1" not in text

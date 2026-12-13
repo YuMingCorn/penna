@@ -20,6 +20,37 @@
 
 ## Unreleased
 
+## 0.4.0, 2026-12-13
+
+進版依據：依 0.x.y 階段 Semantic Versioning 2.0.0 規範，本次包含記憶架構三層拆分與權限收緊（ADR 0007 修訂）、四個內建子代理與槽位感知調度（ADR 0011）以及探索工具引導與誠實 TUI 摘要（ADR 0012），含破壞性設定與權限行為變更，故進版至 `MINOR` `0.4.0`。
+
+### 破壞性變更
+
+- 記憶權限邊界全面收緊：未信任工作區、未指定 `--allow-memory-write` 的 `-p` 單次列印模式，以及所有子代理對共用 `Memory Store` 一律改為嚴格唯讀；權限引擎對直接 `Write` 或 `Edit` `MEMORY.md` 改採硬性拒絕，並移除未註冊的 `DeleteMemory` 殘留定義。
+- 背景 `Memory Extraction` 改為嚴格只寫入目前專案的 `Memory Store`，移除 `.pending-user-memories.json` 待審佇列與 `/memory pending`、`/memory approve` 子指令；跨專案 `user` 層記憶僅於使用者互動確認時寫入。
+- 移除未接線的 `idle` 萃取邊界與 `MemoryExtractor.turn_batch_messages`，改以使用者對話輪次 `turn_batch_turns` 計數。
+- 內建子代理名稱 `General`、`Explore`、`Plan`、`Worker` 與別名 `general-purpose` 列為保留名稱，使用者或專案 `.penna/agents/*.md` 同名檔案會略過並提示改名；預設子代理巢狀層數上限 `DEFAULT_MAX_DEPTH` 由 `3` 降為 `1`。
+
+### 新增
+
+- 記憶架構三層拆分與新指令（ADR 0007 修訂）：
+  - 保留 `auto_memory` 總開關預設開啟，新增 `memory_recall`（`index_only`、`keyword`、`llm`，預設 `index_only` 保護本機 KV 快取）、`memory_extraction` 與 `memory_extraction_skip_external` 三項獨立設定，並維持與 `memory_select` 同步相容。
+  - 新增 `-p` 顯式寫入記憶旗標 `--allow-memory-write`（僅在受信任工作區生效）。
+  - 背景萃取命中既有主題檔時先讀舊檔全文合併並附確定性追加備援，避免盲目覆寫；轉錄切片優先保留尾端最新對話，並於下一輪輸出包含檔名、標題與一行摘要的豐富通知。
+  - 寫入邊界新增確定性秘密遮罩、隱形 Unicode 清理與提示詞注入攔截（`sanitize_memory_content`、`MemorySafetyError`），並偵測含 `WebFetch`、`Browser` 或 `mcp__*` 的外部汙染片段自動跳過。
+  - 新增 `/memory status` 顯示召回模式、權限與萃取路由診斷，以及 `/memory consolidate` 執行專案記憶去重與修剪。
+- 內建四種工作流子代理與槽位感知調度（ADR 0011）：
+  - 內建 `General`、`Explore`、`Plan`、`Worker` 四種 `Named Agent` 角色，支援前景 `isolation="worktree"` 並行派發與 `Agent(action="spawn", task_id=...)` 任務移交。
+  - 擴充靜態平行槽位探測至 `llama.cpp`、`SGLang` 與 `LM Studio` 0.4+，導入三級自動模型調度與每端點槽位感知子代理併發節流。
+- 探索工具引導與 TUI 語意摘要（ADR 0012）：強化唯讀探索工具優先引導，並於終端卡片呈現更誠實的語意摘要。
+
+### 修復與驗證
+
+- 修補 `/clear`、`/rewind` 與壓縮完成後未清空 `injected_memories` 或未對齊 `MemoryExtractor` 水位線的問題，並明定 `/rewind` 不回滾跨會話 `Memory Store`。
+- 統一 `memory.py` 與 `memory_extract.py` 共用三層子目錄掃描函式 `iter_topic_files`。
+- 修復 `/config set llm_judges_enabled` 呼叫未定義 `_sync_model_pool` 的錯誤，以及 `model/pool.py` 與 `tools/web.py` 在 Python 3.11 下的 f-string 引號語法相容性。
+- 通過 `uvx ruff check`（`F821,F401,F811,F841,F823`）、`uv run mypy --strict`、TLA+ `ToolTurnLifecycle.tla` TLC 模型檢查（6,960 個獨立狀態零錯誤）與完整 `pytest` 驗證。
+
 ## 0.3.0, 2026-12-12
 
 進版依據：依 0.x.y 階段 Semantic Versioning 2.0.0 規範，本次包含 ADRs 0004 至 0010 的破壞性設定與行為變更、統一 TUI 互動流程與 Forge v3 安全性與效能強化，故進版至 `MINOR` `0.3.0`。

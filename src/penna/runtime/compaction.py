@@ -613,7 +613,7 @@ async def compact_context(agent: Agent, tokens: Tokens, prompt: str,
     trigger = "manual" if force_reason == "manual" else "auto"
     first_before: int | None = None
     last_after: int | None = None
-    if agent.config.memory_extraction:
+    if agent.config.memory_extraction and not agent.config.memory_read_only:
         await agent.run_memory_extraction("pre_compact")
     async for e in _compact_pass(agent, tokens, prompt, force_reason, extra):
         yield e
@@ -624,6 +624,7 @@ async def compact_context(agent: Agent, tokens: Tokens, prompt: str,
         elif isinstance(e, ev.CompactionDone):
             last_after = e.tokens_after
     if first_before is not None and last_after is not None:
+        agent.services.memory_extractor.reset(len(agent.scope.session.messages))
         for ran in await hooks.after_compact(origin, trigger=trigger, tokens_before=first_before,
                                              tokens_after=last_after):
             yield ran

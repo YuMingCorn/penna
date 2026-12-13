@@ -780,7 +780,7 @@ async def test_inv_p7a_reset_during_inflight_extract_watermark_monotonicity(tmp_
             yield ev.TextDelta(text='{"memories": []}')
 
     proj_store = FileMemoryStore(tmp_path / ".penna" / "memory", scope="project")
-    extractor = MemoryExtractor(turn_batch_messages=2)
+    extractor = MemoryExtractor(turn_batch_turns=1)
     messages = [
         {"role": "user" if i % 2 == 0 else "assistant", "content": f"msg {i}"}
         for i in range(6)

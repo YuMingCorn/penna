@@ -125,9 +125,12 @@ class RunConfig:
     language: str = _policy(Inherit.INHERIT, default_factory=_default_language)
     guards: Mapping[str, Any] = _policy(Inherit.INHERIT, default_factory=lambda: MappingProxyType({}))
     memory_select: bool = _policy(Inherit.INHERIT, default=True)
+    memory_recall: Literal["index_only", "keyword", "llm"] | None = _policy(Inherit.INHERIT, default=None)
+    memory_read_only: bool = _policy(Inherit.INHERIT, default=False)
     llm_judges_enabled: bool = _policy(Inherit.INHERIT, default=False)
     default_subagent_background: bool = _policy(Inherit.INHERIT, default=True)
     memory_extraction: bool = _policy(Inherit.RESET, default=False)
+    memory_extraction_skip_external: bool = _policy(Inherit.INHERIT, default=True)
     max_depth: int = _policy(Inherit.INHERIT, default_factory=lambda: _int_constant("DEFAULT_MAX_DEPTH"))
     event_queue_maxsize: int = _policy(Inherit.INHERIT, default_factory=lambda: _int_constant("EVENT_QUEUE_MAXSIZE"))
     token_budget: int | Literal["auto"] = _policy(Inherit.INHERIT, default="auto")
@@ -139,6 +142,11 @@ class RunConfig:
     max_background_tasks: int = _policy(Inherit.INHERIT, default_factory=lambda: _int_constant("MAX_BACKGROUND_TASKS"))
     max_background_jobs: int = _policy(Inherit.INHERIT, default_factory=lambda: _int_constant("MAX_BACKGROUND_JOBS"))
     max_concurrent_in_progress_tasks: int = _policy(Inherit.INHERIT, default_factory=lambda: _int_constant("MAX_CONCURRENT_IN_PROGRESS_TASKS"))
+
+    def effective_memory_recall(self) -> Literal["index_only", "keyword", "llm"]:
+        if self.memory_recall is not None:
+            return self.memory_recall
+        return "llm" if self.memory_select else "index_only"
 
     def __post_init__(self) -> None:
         from ..config.defaults import float_constant
@@ -437,6 +445,9 @@ class AgentScope:
     read_mtimes: dict[Path, float] = _policy(Inherit.DERIVE, default_factory=dict)
     # 這個對話已經透過 memory_select 注入過的記憶 (scope, rel)：避免每輪重複貼進 session.messages（adopt_session 會清空）
     injected_memories: set[tuple[str, str]] = _policy(Inherit.DERIVE, default_factory=set)
+    include_skills: bool = _policy(Inherit.DERIVE, default=True)
+    include_memory: bool = _policy(Inherit.DERIVE, default=True)
+    inherited_static_prefix: tuple[Block, ...] | None = _policy(Inherit.DERIVE, default=None)
 
     @property
     def is_lead(self) -> bool:
@@ -454,6 +465,9 @@ class ChildSpec:
     system_prompt_extra: str = ""
     can_ask: bool = True
     workdir: Path | None = None
+    include_skills: bool = True
+    include_memory: bool = True
+    inherited_static_prefix: tuple[Block, ...] | None = None
 
 
 # 系統提示會顯示的 RunConfig 欄位：權限模式、回覆語言、助理類型。換了值就要重組系統提示（Agent.reconfigure）
@@ -491,6 +505,9 @@ SCOPE_DERIVATIONS: Mapping[str, Derivation] = MappingProxyType({
     "ask_user": lambda parent, spec: parent.scope.ask_user if spec.can_ask else None,
     "read_mtimes": lambda parent, spec: {},   # 子 agent 沒看過上層讀到的內容，自己從頭記
     "injected_memories": lambda parent, spec: set(),
+    "include_skills": lambda parent, spec: spec.include_skills,
+    "include_memory": lambda parent, spec: spec.include_memory,
+    "inherited_static_prefix": lambda parent, spec: spec.inherited_static_prefix,
 })
 
 D = TypeVar("D", bound="DataclassInstance")
@@ -645,10 +662,11 @@ class Agent:
         return self.services.permissions.memory_stores, ()
 
     async def run_memory_extraction(self, boundary: ExtractionBoundary) -> ExtractionResult | None:
-        if not (self.scope.is_lead and self.config.memory_extraction):
+        if not (self.scope.is_lead and self.config.memory_extraction and not self.config.memory_read_only):
             return None
         stores, headers = self._memory_stores_and_headers()
         self.services.memory_extractor.enabled = True
+        self.services.memory_extractor.skip_external_taint = self.config.memory_extraction_skip_external
         return await self.services.memory_extractor.extract(
             messages=self.scope.session.messages,
             stores=stores,
@@ -658,10 +676,11 @@ class Agent:
         )
 
     def schedule_memory_extraction(self, boundary: ExtractionBoundary) -> None:
-        if not (self.scope.is_lead and self.config.memory_extraction):
+        if not (self.scope.is_lead and self.config.memory_extraction and not self.config.memory_read_only):
             return
         stores, headers = self._memory_stores_and_headers()
         self.services.memory_extractor.enabled = True
+        self.services.memory_extractor.skip_external_taint = self.config.memory_extraction_skip_external
         self.services.memory_extractor.schedule(
             messages=self.scope.session.messages,
             stores=stores,
@@ -676,6 +695,10 @@ class Agent:
         return events
 
     def reconfigure(self, **changes: Any) -> None:
+        if "memory_recall" in changes and "memory_select" not in changes:
+            changes["memory_select"] = changes["memory_recall"] != "index_only"
+        elif "memory_select" in changes and "memory_recall" not in changes:
+            changes["memory_recall"] = "llm" if changes["memory_select"] else "index_only"
         shown = any(k in PROMPT_CONFIG_FIELDS and getattr(self.config, k) != v for k, v in changes.items())
         strategy = self.config.compaction.strategy
         before = {k: getattr(self.config, k) for k in changes if k in PROMPT_CONFIG_FIELDS}
@@ -692,7 +715,8 @@ class Agent:
         from ..permission.engine import CheckScope
         trace = self.scope.session.trace
         return CheckScope(self.config.mode, self.scope.workdir, trace.root / "outputs" if trace is not None else None,
-                          self.config.deny_asks)
+                          self.config.deny_asks, is_lead=self.scope.is_lead,
+                          memory_read_only=self.config.memory_read_only)
 
     def window_tokens(self) -> int:
         from ..model.dialect import WindowFact
@@ -764,26 +788,48 @@ class Agent:
         self.scope.tools.add(skill_tool(project))
 
     def enable_subagents(self, max_turns: int = 50, defs: AgentDefs | None = None) -> None:
+        from .agent_defs import default_agent_defs
         from .subagent import agent_tool
+        if defs is None:
+            defs = default_agent_defs()
         self.services.agent_defs = defs
         self.scope.tools.add(agent_tool(max_turns, defs))
 
     def spawn_child(self, name: str, *, model: ModelClient | None = None, tools: ToolRegistry | None = None,
                     exclude_tools: Collection[str] = (), session: Session | None = None, mode: str | None = None,
                     max_turns: int | None = None, system_prompt_extra: str = "", can_ask: bool = True,
-                    workdir: Path | None = None) -> Agent:
+                    workdir: Path | None = None, include_skills: bool = True, include_memory: bool = True,
+                    inherit_static_prefix: bool = False) -> Agent:
         if tools is None:
             if exclude_tools:
                 from ..tools import ToolRegistry
                 tools = ToolRegistry().add(*(t for t in self.scope.tools.tools.values() if t.name not in exclude_tools))
             else:
                 tools = self.scope.tools
-        spec = ChildSpec(name=name, model=model if model is not None else self.scope.model, tools=tools,
+        child_model = model if model is not None else self.scope.model
+        inherited_prefix: tuple[Block, ...] | None = None
+        if inherit_static_prefix and include_skills and include_memory:
+            from ..model.dialect import WindowFact
+            child_workdir = Path(workdir).resolve() if workdir is not None else self.scope.workdir
+            effective_model = child_model
+            if effective_model is None and self.services.model_pool is not None and self.services.model_pool.is_configured:
+                from ..model.pool import NoModelConfiguredError
+                try:
+                    effective_model = self.services.model_pool.for_role("subagent")
+                except NoModelConfiguredError:
+                    effective_model = None
+            fact = getattr(effective_model, "window", None)
+            child_window = fact.tokens if isinstance(fact, WindowFact) else 0
+            if child_workdir == self.scope.workdir and child_window == self.window_tokens():
+                inherited_prefix = self.static_prefix_blocks()
+        spec = ChildSpec(name=name, model=child_model, tools=tools,
                          session=session if session is not None else child_session(self.scope.session, name),
                          mode=mode if mode is not None else self.config.mode,
                          max_turns=max_turns if max_turns is not None else self.config.max_turns,
                          system_prompt_extra=system_prompt_extra, can_ask=can_ask,
-                         workdir=Path(workdir).resolve() if workdir is not None else None)
+                         workdir=Path(workdir).resolve() if workdir is not None else None,
+                         include_skills=include_skills, include_memory=include_memory,
+                         inherited_static_prefix=inherited_prefix)
         return Agent(config=derive(RunConfig, self.config, CONFIG_DERIVATIONS, self, spec), services=self.services,
                      scope=derive(AgentScope, self.scope, SCOPE_DERIVATIONS, self, spec))
 
@@ -812,6 +858,15 @@ class Agent:
         """丟掉凍結的系統提示：下一次需要時才重組（這裡不組，連續多個重組的原因只會組一次）。"""
         self._frozen_prompt = None
 
+    def static_prefix_blocks(self) -> tuple[Block, ...]:
+        dynamic = ("額外上下文（system_prompt_extra）", "延遲載入工具目錄", "權限模式", "plan 模式提示", "auto 模式提示")
+        prefix: list[Block] = []
+        for block in self.system_prompt_blocks():
+            if block.name in dynamic:
+                break
+            prefix.append(block)
+        return tuple(prefix)
+
     def _build_system_prompt_blocks(self) -> list[Block]:
         """現組一份系統提示的區塊。
 
@@ -821,10 +876,17 @@ class Agent:
         from ..context.project import Block
         from ..context.prompt import mode_blocks, static_system_blocks
         cfg, scope = self.config, self.scope
-        blocks = static_system_blocks(scope.workdir, language=cfg.language)
-        if self.services.project:
-            blocks += self.services.project.section_texts(tool_names=scope.tools.names(),
-                                                          context_tokens=self.window_tokens())
+        if scope.inherited_static_prefix is not None:
+            blocks = list(scope.inherited_static_prefix)
+        else:
+            blocks = static_system_blocks(scope.workdir, language=cfg.language)
+            if self.services.project:
+                blocks += self.services.project.section_texts(
+                    tool_names=scope.tools.names(),
+                    context_tokens=self.window_tokens(),
+                    include_skills=scope.include_skills,
+                    include_memory=scope.include_memory,
+                )
         if scope.system_prompt_extra.strip():
             blocks.append(Block("額外上下文（system_prompt_extra）", scope.system_prompt_extra.strip()))
         catalog = scope.tools.render_deferred_catalog(self.hides_tool)

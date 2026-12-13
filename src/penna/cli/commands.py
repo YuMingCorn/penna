@@ -603,6 +603,8 @@ async def cmd_clear(app: App, args: str) -> Result | None:
     for e in await app.agent.end_session("clear"):      # 清掉之前跑：舊的上下文就要沒了
         app.renderer.handle(e)
     app.agent.scope.session.replace([])
+    app.agent.scope.injected_memories.clear()
+    app.agent.services.memory_extractor.reset(0)
     app.agent.discard_sidecar("/clear")   # 背景摘要寫的是剛清掉的那段
     app.agent.refresh_system_prompt()   # 訊息清空：前綴快取本來就要重來，下一次請求換新的系統提示（新的記憶索引）
     app.agent.scope.usage.reset()
@@ -2031,7 +2033,7 @@ def cmd_context(app: App, args: str) -> Result | None:
     _print_all(app, parts)
 
 
-_MEMORY_USAGE = "用法：/memory [list | show <檔案或名稱> [--scope project|user] | delete <檔案或名稱> [--scope project|user] | verify | rehash]"
+_MEMORY_USAGE = "用法：/memory [list | status | show <檔案或名稱> [--scope project|user] | delete <檔案或名稱> [--scope project|user] | verify | rehash | consolidate]"
 _MEMORY_SCOPE_LABELS = {"project": "專案記憶（project）", "user": "使用者記憶（user）"}
 
 
@@ -2094,9 +2096,38 @@ def _find_memory_targets(stores: list[Any], target: str, scope: str | None = Non
     return matches
 
 
-@command("/memory", "[list|show|delete|verify|rehash|pending|approve]",
-         "檢視與管理專案／使用者記憶（含 SHA-256 完整性驗證、重建雜湊與審查使用者層候選記憶）", "info")
-def cmd_memory(app: App, args: str) -> Result | None:
+def _memory_status_rows(app: App) -> list[tuple[str, str]]:
+    agent = app.agent
+    recall = agent.config.effective_memory_recall()
+    st = agent.services.memory_extractor.status(
+        agent.services.model_pool,
+        enabled=agent.config.memory_extraction,
+        read_only=agent.config.memory_read_only,
+    )
+    if st.read_only:
+        ext_label = "停用（唯讀模式：未信任工作區或 -p 預設）"
+    elif not st.enabled:
+        ext_label = "停用（memory_extraction=false）"
+    elif st.route and st.node_name:
+        ext_label = f"啟用（路由 {st.route} → 節點 {st.node_name}）"
+    else:
+        ext_label = "待機（未綁定 classifier 或 compact 路由；不自動搶佔 lead）"
+    rows: list[tuple[str, str]] = [
+        ("召回模式", recall),
+        ("寫入權限", "唯讀" if st.read_only else "專案自動寫入／使用者需確認（子代理一律唯讀）"),
+        ("背景萃取", ext_label),
+        ("外部汙染防護", "開啟（跳過含 WebFetch / Browser / MCP 的片段）" if st.skip_external_taint else "關閉"),
+        ("萃取水位線", f"第 {st.watermark} 則訊息（每 {st.turn_batch_turns} 輪批次觸發）"),
+    ]
+    if st.last_boundary:
+        outcome = st.last_skipped_reason or "已執行"
+        rows.append(("最近一次萃取", f"{st.last_boundary}：{outcome}"))
+    return rows
+
+
+@command("/memory", "[list|status|show|delete|verify|rehash|consolidate]",
+         "檢視與管理專案／使用者記憶（含狀態診斷、SHA-256 完整性驗證、重建雜湊與專案記憶整併）", "info")
+async def cmd_memory(app: App, args: str) -> Result | None:
     from ..context.memory import (PathTraversalError, delete_memory, file_sha256, rehash_store,
                                   validate_memory_path, verify_memory_hashes)
 
@@ -2111,47 +2142,42 @@ def cmd_memory(app: App, args: str) -> Result | None:
     sub, _, rest = raw.partition(" ")
     sub_l = sub.lower() if sub else "list"
 
-    if sub_l == "pending":
-        from ..context.memory_extract import load_pending_user_candidates
-
-        user_store = next((s for s in stores if s.scope == "user"), None)
-        cands = load_pending_user_candidates(user_store) if user_store is not None else []
-        if not cands:
-            c.print("目前沒有待確認的使用者層記憶候選。")
-            return Result()
-        rows = [[cand.filename, cand.kind, cand.name, cand.description] for cand in cands]
-        c.print(section(c, f"待確認的使用者層記憶（{len(cands)} 筆）",
-                        data_table(["檔案", "類型", "名稱", "摘要"], rows, align="left", wrap_columns=(3,))))
-        c.print("使用 /memory approve <檔名|all> 確認寫入使用者層記憶。")
+    if sub_l == "status":
+        c.print(section(c, "記憶運作狀態", kv_table(_memory_status_rows(app))))
         return Result()
 
-    if sub_l == "approve":
-        from ..context.memory_extract import (confirm_user_candidate, load_pending_user_candidates,
-                                              remove_pending_user_candidate)
+    if sub_l == "consolidate":
+        from ..context.memory_extract import consolidate_project_store, resolve_extraction_route
 
-        user_store = next((s for s in stores if s.scope == "user"), None)
-        if user_store is None:
-            c.print("找不到使用者層記憶資料夾。")
+        if app.agent.config.memory_read_only:
+            c.print(Text("目前模式對記憶為唯讀，無法執行整併。", style="yellow"))
             return Result(error=True)
-        cands = load_pending_user_candidates(user_store)
-        target = rest.strip()
-        if not target:
-            c.print("請指定檔名或 all：/memory approve <檔名|all>")
+        proj_store = next((s for s in stores if s.scope == "project"), None)
+        if proj_store is None:
+            c.print(Text("找不到專案記憶資料夾。", style="red"))
             return Result(error=True)
-        chosen = cands if target.lower() == "all" else [x for x in cands if x.filename.lower() == target.lower()]
-        if not chosen:
-            c.print(f"找不到待確認的使用者層記憶候選：{target}")
+        role, node, model = resolve_extraction_route(app.agent.services.model_pool)
+        if model is None:
+            c.print(Text("尚未綁定 classifier 或 compact 路由，無法執行專案記憶整併（請先用 /model route 設定）。",
+                         style="yellow"), soft_wrap=True)
             return Result(error=True)
-        approved = []
-        for cand in chosen:
-            confirm_user_candidate(user_store, cand)
-            remove_pending_user_candidate(user_store, cand.filename)
-            approved.append(cand.filename)
-        c.print(f"已確認寫入使用者層記憶：{'、'.join(approved)}")
+        c.print(Text(f"正在使用 {role} 路由（{node}）整併專案記憶…", style="dim"), soft_wrap=True)
+        res = await consolidate_project_store(proj_store, model)
+        if res.skipped_reason:
+            c.print(Text(f"未執行整併：{res.skipped_reason}", style="yellow"))
+            return Result()
+        if hasattr(p, "rescan_memories"):
+            p.rescan_memories()
+        summary = f"整併完成：更新 {len(res.updated)} 個、刪除 {len(res.deleted)} 個"
+        if res.skipped_conflicts:
+            summary += f"、衝突略過 {len(res.skipped_conflicts)} 個"
+        if res.skipped_unsafe:
+            summary += f"、安全攔截 {len(res.skipped_unsafe)} 個"
+        c.print(Text(summary, style="green"), soft_wrap=True)
         return Result()
 
     if sub_l == "list":
-        parts = []
+        parts = [section(c, "記憶運作狀態", kv_table(_memory_status_rows(app)))]
         for store in stores:
             label = _MEMORY_SCOPE_LABELS.get(store.scope, store.scope)
             headers = store.headers()
@@ -2553,7 +2579,7 @@ def cmd_agents(app: App, args: str) -> Result | None:
                 "frontmatter 要有 name 與 description）")
         return Result()
     if defs.agents:
-        labels = {"user": "使用者", "project": "專案"}
+        labels = {"builtin": "內建", "user": "使用者", "project": "專案"}
         rows = [[a.name, labels[a.source], a.description] for a in (defs.agents[n] for n in defs.names())]
         c.print(section(c, f"具名 agent（{len(rows)} 個）",
                         data_table(["名稱", "來源", "說明"], rows, align="left", wrap_columns=(2,)),
@@ -2743,7 +2769,15 @@ def apply_config(app: App, key: str, value: Any) -> str:
     if key in PROFILE_REGISTRY:
         agent.reconfigure(guards=profile_guards(cfg))
         if key == "memory_select":
-            agent.reconfigure(memory_select=bool(value))
+            cfg.memory_recall = "llm" if value else "index_only"
+            agent.reconfigure(memory_select=bool(value), memory_recall=cfg.memory_recall)
+    if key == "memory_recall":
+        cfg.memory_select = value != "index_only"
+        agent.reconfigure(memory_recall=value, memory_select=cfg.memory_select)
+    elif key == "memory_extraction":
+        agent.reconfigure(memory_extraction=bool(cfg.auto_memory and value and not cfg.restrict_project))
+    elif key == "memory_extraction_skip_external":
+        agent.reconfigure(memory_extraction_skip_external=bool(value))
     if key in ("model", "base_url", "api_key"):
         if hasattr(model, "reconfigure"):
             model.reconfigure(**{key: value})
@@ -2784,7 +2818,7 @@ def apply_config(app: App, key: str, value: Any) -> str:
         else:
             from ..runtime.loop import install_hook_runners
             install_hook_runners(agent)
-        _sync_model_pool(app, "llm_judges_enabled changed")
+        _sync_agent_models(app, "llm_judges_enabled changed")
     elif key.startswith("repetition_"):
         pool = agent.services.model_pool
         pool.set_repetition_config(repetition_config(cfg, pool.repetition_config))
@@ -3529,6 +3563,8 @@ async def cmd_rewind(app: App, args: str) -> Result | None:
                     return Result()
             if scope in ("b", "c") and target.msg_index is not None:
                 restored = session.rewind(target.msg_index)
+                app.agent.scope.injected_memories.clear()
+                app.agent.services.memory_extractor.reset(len(session.messages))
                 discard = getattr(app.agent, "discard_sidecar", None)
                 if callable(discard):
                     discard("/rewind")

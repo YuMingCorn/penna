@@ -532,25 +532,28 @@ class ProjectContext:
         return counts
 
     def section_texts(self, tool_names: Iterable[str] | None = None,
-                      *, context_tokens: int = 0) -> list[Block]:
+                      *, context_tokens: int = 0,
+                      include_skills: bool = True,
+                      include_memory: bool = True) -> list[Block]:
         out: list[Block] = []
         n = len(self.instructions)
         block = render_instructions(self.instructions, self.max_instruction_chars)
         if block:
             out.append(Block(f"專案說明檔（{n} 個）", block))
-        names = None if tool_names is None else list(tool_names)
-        usage: dict[str, SkillUse] = {}
-        for src in ("personal", "project"):
-            for sname, suse in self.skill_usage(src).items():
-                prev = usage.get(sname)
-                if prev is None:
-                    usage[sname] = suse
-                else:
-                    usage[sname] = SkillUse(count=prev.count + suse.count, last_used=max(prev.last_used, suse.last_used))
-        skills = render_skills(self.skills, tool_names=names, context_tokens=context_tokens, usage=usage)
-        if skills:
-            out.append(Block(f"Skill 清單（{len(listed_skills(self.skills, tool_names=names))} 個）", skills))
-        if self.memory_stores:
+        if include_skills:
+            names = None if tool_names is None else list(tool_names)
+            usage: dict[str, SkillUse] = {}
+            for src in ("personal", "project"):
+                for sname, suse in self.skill_usage(src).items():
+                    prev = usage.get(sname)
+                    if prev is None:
+                        usage[sname] = suse
+                    else:
+                        usage[sname] = SkillUse(count=prev.count + suse.count, last_used=max(prev.last_used, suse.last_used))
+            skills = render_skills(self.skills, tool_names=names, context_tokens=context_tokens, usage=usage)
+            if skills:
+                out.append(Block(f"Skill 清單（{len(listed_skills(self.skills, tool_names=names))} 個）", skills))
+        if include_memory and self.memory_stores:
             for store in self.memory_stores:
                 sync_index(store)
             out.append(Block("記憶", memory_prompt_section(self.memory_stores)))

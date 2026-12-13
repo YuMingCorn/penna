@@ -8,12 +8,13 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable, cast
 
 from ..runtime import events as ev
 from ..runtime.agent_registry import DONE, FAILED, STOPPED
-from .agent_defs import (GENERAL, AgentDef, AgentDefs, announce_start, announce_stop, definition_model_hint,
-                         resolve_agent_type)
+from .agent_defs import (GENERAL, AgentDef, AgentDefs, announce_start, announce_stop, default_agent_defs,
+                         definition_model_hint, resolve_agent_type)
 from ..model.pool import NoModelConfiguredError
 from ..permission.engine import MODE_ORDER
 from ..permission.modes import MODES, never_asks, normalize_mode
 from ..task.runner import TaskLimitError
+from ..task.store import TERMINAL_STATUSES, Task, TaskError
 from ..task.worktree import Worktree, WorktreeError, WorktreeManager
 from ..config.defaults import float_constant, int_constant
 from ..tools.base import Tool, ToolContext, ToolOutput, obj
@@ -73,6 +74,17 @@ def child_permission_mode(parent_mode: str, requested: Any) -> tuple[str | None,
 
 def _child_mode(parent_mode: str, args: dict[str, Any], adef: AgentDef | None) -> tuple[str | None, str]:
     """呼叫的 permission_mode 與定義檔的 permissionMode 都先經 child_permission_mode；兩者都有時取較嚴格的。"""
+    if adef is not None and adef.strict_read_only:
+        raw = str(args.get("permission_mode") or "").strip()
+        if raw:
+            try:
+                req_mode = normalize_mode(raw)
+            except ValueError as e:
+                return None, str(e)
+            if req_mode != "plan":
+                return "plan", (f"{adef.name} is strictly read-only and always runs in 'plan' mode; "
+                                f"permission_mode {req_mode!r} is ignored")
+        return "plan", ""
     mode, note = child_permission_mode(parent_mode, args.get("permission_mode"))
     if mode is None or adef is None or not adef.permission_mode:
         return mode, note
@@ -301,8 +313,26 @@ def _subagent_stop(parent: Agent, target: str) -> ToolOutput:
     return ToolOutput(f"Error: no running subagent matches {target!r}. Call Agent(action='status') to list active subagents.", True)
 
 
+def _format_assigned_task(task: Task, *, read_only: bool) -> str:
+    lines = [f'<assigned-task id="{task.id}">', f"subject: {task.subject}", f"status: {task.status}"]
+    if task.description.strip():
+        lines.append(f"description:\n{task.description.strip()}")
+    if task.verification_criteria.strip():
+        lines.append(f"verification_criteria:\n{task.verification_criteria.strip()}")
+    if task.blockedBy:
+        lines.append(f"blockedBy: {', '.join(f'#{b}' for b in task.blockedBy)}")
+    if not read_only:
+        lines.append(
+            f'Use TaskUpdate(taskId="{task.id}", status="completed", ...) when finished, '
+            "or update its status/result if blocked."
+        )
+    lines.append("</assigned-task>")
+    return "\n".join(lines)
+
+
 def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
     counter = itertools.count(1)
+    active_defs = default_agent_defs() if defs is None else defs
 
     async def run(args: dict[str, Any], tctx: ToolContext) -> ToolOutput:
         parent = tctx.agent
@@ -326,7 +356,7 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
             return ToolOutput(f"Error: subagent depth limit reached (this agent is at depth {scope.depth}, "
                               f"max_depth {parent.config.max_depth}); do this task yourself", True)
         try:
-            adef, dropped_tools, def_note = resolve_agent_type(defs, args.get("subagent_type"), parent.scope.tools.names())
+            adef, dropped_tools, def_note = resolve_agent_type(active_defs, args.get("subagent_type"), parent.scope.tools.names())
         except ValueError as e:
             return ToolOutput(f"Error: {e}", True)
         mode, note = _child_mode(parent.config.mode, args, adef)
@@ -344,6 +374,9 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
             iso_mode = "worktree" if _truthy(raw_wt) else "none"
         else:
             iso_mode = "auto"
+        worktree_disallowed = mode == "plan" or (adef is not None and not adef.allow_worktree)
+        if iso_mode == "worktree" and worktree_disallowed:
+            return ToolOutput("Error: isolation='worktree' is not allowed in plan mode (read-only boundary)", True)
         raw_bg = args.get("background")
         background = bool(parent.config.default_subagent_background) if raw_bg is None else _truthy(raw_bg)
         runner, cfg = parent.services.background_tasks, parent.config
@@ -351,6 +384,21 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
             return ToolOutput(f"Error: {runner.live_count()} background tasks are already running "
                               f"(max_background_tasks {cfg.max_background_tasks}); wait for one to finish, "
                               "or run this subagent in the foreground (background=false)", True)
+        spawn_task_id = str(args.get("task_id") or "").strip().lstrip("#")
+        bound_task: Task | None = None
+        if spawn_task_id:
+            if parent.services.tasks is None:
+                return ToolOutput("Error: task_id was provided, but task tracking is not enabled", True)
+            try:
+                bound_task = parent.services.tasks.get(spawn_task_id)
+            except TaskError as e:
+                return ToolOutput(f"Error: {e}", True)
+            if mode != "plan":
+                if bound_task.status in TERMINAL_STATUSES:
+                    return ToolOutput(f"Error: task #{bound_task.id} is already {bound_task.status}", True)
+                if (bound_task.status == "in_progress" and bound_task.owner and bound_task.owner != scope.name
+                        and parent.services.tasks.holds_live_claim(bound_task, bound_task.owner)):
+                    return ToolOutput(f"Error: task #{bound_task.id} is already claimed by {bound_task.owner}", True)
         if not scope.run.claim_subagent():   # 檢查與記帳之間沒有 await：同一批並行的 Agent 呼叫也不會超過
             return ToolOutput(f"Error: this request already started {scope.run.subagents_started} subagents "
                               f"(max_total_subagents {cfg.max_total_subagents}); do the remaining work yourself", True)
@@ -363,8 +411,16 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
         if adef is not None and not node_hint:      # 呼叫明確給的 node 優先於定義檔的 model
             node_hint, model_note = definition_model_hint(pool, adef)
             note = _append_note(note, model_note) if model_note else note
+        preferred_tiers = adef.preferred_tiers if adef is not None else ("primary", "fast", "low")
         try:
-            child_model: ModelClient = pool.for_tier(node_hint) if node_hint else pool.for_role("subagent")
+            if hasattr(pool, "for_subagent"):
+                child_model: ModelClient = pool.for_subagent(
+                    explicit=node_hint,
+                    preferred_tiers=preferred_tiers,
+                    background=background,
+                )
+            else:
+                child_model = pool.for_tier(node_hint) if node_hint else pool.for_role("subagent")
         except NoModelConfiguredError as e:
             return ToolOutput(f"Error: {e}", True)
 
@@ -372,8 +428,6 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
         wt: Worktree | None = None
         wt_id = ""
         if iso_mode == "worktree":
-            if mode == "plan":
-                return ToolOutput("Error: isolation='worktree' is not allowed in plan mode (read-only boundary)", True)
             wt_mgr = parent.services.worktrees or WorktreeManager(scope.workdir)
             wt_id = f"{name.replace('.', '-')}-{uuid.uuid4().hex[:8]}"
             try:
@@ -382,7 +436,7 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
                 return ToolOutput(f"Error: {e}", True)
             if wt.created:
                 tctx.send(ev.WorktreeCreated(task_id=wt_id, path=str(wt.path), branch=wt.branch))
-        elif iso_mode == "auto" and mode != "plan" and parent.services.worktrees is not None:
+        elif iso_mode == "auto" and not worktree_disallowed and parent.services.worktrees is not None:
             candidate = parent.services.worktrees
             if await asyncio.to_thread(candidate.is_git):
                 try:
@@ -409,6 +463,61 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
                         if wt.created:
                             tctx.send(ev.WorktreeCreated(task_id=wt_id, path=str(wt.path), branch=wt.branch))
 
+        handed_task_id = ""
+        if bound_task is not None:
+            if mode != "plan":
+                assert parent.services.tasks is not None
+                try:
+                    bound_task, _ = parent.services.tasks.update(
+                        bound_task.id,
+                        agent=name,
+                        status="in_progress",
+                        owner=name,
+                    )
+                except TaskError as e:
+                    await _finalize_worktree(wt_mgr, wt, wt_id, tctx)
+                    return ToolOutput(f"Error: {e}", True)
+                handed_task_id = bound_task.id
+            else:
+                note = _append_note(
+                    note,
+                    f"task #{bound_task.id} context injected read-only in plan mode (ownership unchanged)",
+                )
+        effective_prompt = (
+            f"{_format_assigned_task(bound_task, read_only=(mode == 'plan'))}\n\n{prompt}"
+            if bound_task is not None
+            else prompt
+        )
+
+        def _release_task_on_exit() -> None:
+            if not handed_task_id or parent.services.tasks is None:
+                return
+            try:
+                cur = parent.services.tasks.get(handed_task_id)
+                if cur.status == "in_progress" and cur.owner == name:
+                    parent.services.tasks.update(handed_task_id, agent=name, owner=scope.name)
+            except TaskError:
+                pass
+
+        lead_ep = getattr(getattr(parent.lead_model, "base", parent.lead_model), "endpoint", None)
+        child_ep = getattr(getattr(child_model, "base", child_model), "endpoint", None)
+        shared_with_lead = lead_ep is not None and child_ep is not None and lead_ep is child_ep
+
+        async def _drive_with_endpoint_slot(
+            child_agent: Agent,
+            child_prompt: str,
+            can_use_tool: Any,
+            forward: Forward | None,
+            progress: Callable[[Any], None] | None,
+            *,
+            is_background: bool,
+        ) -> ev.Done | None:
+            slot_fn = getattr(child_ep, "subagent_slot", None)
+            if callable(slot_fn):
+                async with slot_fn(shared_with_lead=shared_with_lead, background=is_background):
+                    return await _drive(child_agent, child_prompt, can_use_tool, forward, progress)
+            return await _drive(child_agent, child_prompt, can_use_tool, forward, progress)
+
         excluded = child_excluded_tools(parent) | dropped_tools
         # 從不詢問的子 agent（dontAsk，或 dontAsk 父 agent 底下的）問不到人：不給 AskUser，提示也不說能問
         can_ask = (not background and scope.ask_user is not None and "AskUser" not in excluded
@@ -426,6 +535,9 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
             system_prompt_extra=(adef.prompt_block() + extra) if adef is not None else extra,
             can_ask=can_ask,
             workdir=wt.workdir if wt is not None else None,
+            include_skills=adef.include_skills if adef is not None else True,
+            include_memory=adef.include_memory if adef is not None else True,
+            inherit_static_prefix=adef.inherit_static_prefix if adef is not None else True,
         )
 
         jobs = parent.services.jobs
@@ -446,12 +558,15 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
                 done = None
                 try:
                     await announce_start(parent, bg_tctx, agent_type, desc, prompt)
-                    done = await _drive(child, prompt, bg_can_use_tool, None, observe)
+                    done = await _drive_with_endpoint_slot(
+                        child, effective_prompt, bg_can_use_tool, None, observe, is_background=True
+                    )
                     state = "completed" if done is not None and done.stop_reason == "end_turn" else "failed"
                 except asyncio.CancelledError:
                     state = "killed"
                     raise
                 finally:
+                    _release_task_on_exit()
                     registry.finish(name, DONE if state == "completed" else STOPPED if state == "killed" else FAILED)
                     m = _metrics(child, model_name, started)
                     wal.log("subagent_finished", name=name, stop_reason=state, background=True, **m)
@@ -479,6 +594,7 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
                     agent_name=name, worktree_id=wt_id if wt is not None else "",
                     worktree_branch=wt.branch if wt is not None else "")
             except TaskLimitError as e:
+                _release_task_on_exit()
                 registry.finish(name, FAILED)
                 registry.clear(name)
                 await _finalize_worktree(wt_mgr, wt, wt_id, tctx)
@@ -495,6 +611,7 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
             if note:
                 lines.append(f"[note: {note}]")
             if rec.state == "killed":
+                _release_task_on_exit()
                 registry.finish(name, FAILED)
                 lines.append(rec.error)
                 return ToolOutput("\n".join(lines), True)
@@ -525,124 +642,134 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
                 report(e)
             observe(e)
 
-        async with scope.subagent_slots:
-            tctx.send(ev.SubagentSpawned(name=name, title=title, description=desc, model=model_name, label=desc))
-            wal.log("subagent_started", name=name, tool_call_id=tctx.tool_call_id, mode=mode, background=False,
-                    session=child.scope.session.id)
-            entry = registry.start(name, title=title, description=desc, model=model_name, usage=child.scope.usage)
-            await announce_start(parent, tctx, agent_type, desc, prompt)
-            child_task = asyncio.create_task(
-                _drive(child, prompt, dynamic_can_use_tool, dynamic_forward, dynamic_on_event)
-            )
-
-            def stop_child() -> bool:
-                nonlocal individually_stopped
-                if child_task.done() or in_background:
-                    return False
-                individually_stopped = True
-                child_task.cancel()
-                return True
-
-            entry.stop = stop_child
-
-            def promote_to_bg() -> str | None:
-                nonlocal in_background
-                if child_task.done() or in_background:
-                    return None
-                if not runner.has_room(cfg.max_background_tasks):
-                    return None
-
-                async def promoted_job() -> str:
-                    state = "failed"
-                    done_bg: ev.Done | None = None
-                    try:
-                        done_bg = await child_task
-                        state = "completed" if done_bg is not None and done_bg.stop_reason == "end_turn" else "failed"
-                    except asyncio.CancelledError:
-                        state = "killed"
-                        if not child_task.done():
-                            child_task.cancel()
-                            await settle([child_task])
-                        raise
-                    finally:
-                        registry.finish(name, DONE if state == "completed" else STOPPED if state == "killed" else FAILED)
-                        m_bg = _metrics(child, model_name, started)
-                        wal.log("subagent_finished", name=name, stop_reason=state, background=True, **m_bg)
-                        handed_bg = runner.reassign(child.scope.task_owner, rec.owner)
-                        stopped_bg = jobs.kill_owned_by(child.scope.name)
-                    wt_note_bg = await _finalize_worktree(wt_mgr, wt, wt_id, bg_tctx)
-                    full_note_bg = _with_stopped_jobs(_with_handover(note, handed_bg), stopped_bg)
-                    if wt_note_bg:
-                        full_note_bg = _append_note(full_note_bg, wt_note_bg)
-                    text_bg, stop_bg, turns_bg, final_bg = _report(name, done_bg, full_note_bg)
-                    registry.note(name, f"■ 結束（{stop_bg}）：{final_bg[:300]}")
-                    bg_tctx.send(ev.SubagentFinished(
-                        name=name, title=title, stop_reason=stop_bg, turns=turns_bg, result_preview=final_bg[:200],
-                        description=desc, background=True, stopped_jobs=list(stopped_bg), **m_bg))
-                    await announce_stop(parent, bg_tctx, agent_type, desc, stop_bg, final_bg)
-                    text_bg += "\n" + _footer(name, stop_bg, turns_bg, m_bg)
-                    if stop_bg != "end_turn":
-                        raise RuntimeError(text_bg)
-                    return text_bg
-
-                in_background = True
-                prev_ask_user = child.scope.ask_user
-                child.scope.ask_user = None
-                try:
-                    rec = runner.submit_nowait(
-                        f"Agent {name}: {desc}", promoted_job, description=prompt[:500], depth=child.scope.depth,
-                        permission_mode=mode, owner=scope.task_owner, limit=cfg.max_background_tasks, wal=wal.log,
-                        agent_name=name, worktree_id=wt_id if wt is not None else "",
-                        worktree_branch=wt.branch if wt is not None else "")
-                except TaskLimitError:
-                    in_background = False
-                    child.scope.ask_user = prev_ask_user
-                    return None
-                entry.background = True
-                entry.stop = lambda: runner.kill(rec.id)
-                entry.ended = lambda: (None if not rec.done else STOPPED if rec.state == "killed" else FAILED)
-                promoted_rec.append(rec)
-                promote_event.set()
-                return rec.id
-
-            parent.services.register_foreground_subagent(name, promote_to_bg)
-            done = None
-            status = FAILED
-            promote_waiter = asyncio.create_task(promote_event.wait())
-            try:
-                await asyncio.wait({child_task, promote_waiter}, return_when=asyncio.FIRST_COMPLETED)
-                if promoted_rec:
-                    rec = promoted_rec[0]
-                    wt_msg = f" (worktree={wt.workdir}, branch={wt.branch})" if wt is not None else ""
-                    return ToolOutput(
-                        f"Subagent moved to background as task {rec.id}{wt_msg}. "
-                        "Its final report will be delivered to you at the start of a later turn when it finishes."
+        try:
+            async with scope.subagent_slots:
+                tctx.send(ev.SubagentSpawned(name=name, title=title, description=desc, model=model_name, label=desc))
+                wal.log("subagent_started", name=name, tool_call_id=tctx.tool_call_id, mode=mode, background=False,
+                        session=child.scope.session.id)
+                entry = registry.start(name, title=title, description=desc, model=model_name, usage=child.scope.usage)
+                await announce_start(parent, tctx, agent_type, desc, prompt)
+                child_task = asyncio.create_task(
+                    _drive_with_endpoint_slot(
+                        child, effective_prompt, dynamic_can_use_tool, dynamic_forward, dynamic_on_event,
+                        is_background=False,
                     )
+                )
+
+                def stop_child() -> bool:
+                    nonlocal individually_stopped
+                    if child_task.done() or in_background:
+                        return False
+                    individually_stopped = True
+                    child_task.cancel()
+                    return True
+
+                entry.stop = stop_child
+
+                def promote_to_bg() -> str | None:
+                    nonlocal in_background
+                    if child_task.done() or in_background:
+                        return None
+                    if not runner.has_room(cfg.max_background_tasks):
+                        return None
+
+                    async def promoted_job() -> str:
+                        state = "failed"
+                        done_bg: ev.Done | None = None
+                        try:
+                            done_bg = await child_task
+                            state = "completed" if done_bg is not None and done_bg.stop_reason == "end_turn" else "failed"
+                        except asyncio.CancelledError:
+                            state = "killed"
+                            if not child_task.done():
+                                child_task.cancel()
+                                await settle([child_task])
+                            raise
+                        finally:
+                            _release_task_on_exit()
+                            registry.finish(name, DONE if state == "completed" else STOPPED if state == "killed" else FAILED)
+                            m_bg = _metrics(child, model_name, started)
+                            wal.log("subagent_finished", name=name, stop_reason=state, background=True, **m_bg)
+                            handed_bg = runner.reassign(child.scope.task_owner, rec.owner)
+                            stopped_bg = jobs.kill_owned_by(child.scope.name)
+                        wt_note_bg = await _finalize_worktree(wt_mgr, wt, wt_id, bg_tctx)
+                        full_note_bg = _with_stopped_jobs(_with_handover(note, handed_bg), stopped_bg)
+                        if wt_note_bg:
+                            full_note_bg = _append_note(full_note_bg, wt_note_bg)
+                        text_bg, stop_bg, turns_bg, final_bg = _report(name, done_bg, full_note_bg)
+                        registry.note(name, f"■ 結束（{stop_bg}）：{final_bg[:300]}")
+                        bg_tctx.send(ev.SubagentFinished(
+                            name=name, title=title, stop_reason=stop_bg, turns=turns_bg, result_preview=final_bg[:200],
+                            description=desc, background=True, stopped_jobs=list(stopped_bg), **m_bg))
+                        await announce_stop(parent, bg_tctx, agent_type, desc, stop_bg, final_bg)
+                        text_bg += "\n" + _footer(name, stop_bg, turns_bg, m_bg)
+                        if stop_bg != "end_turn":
+                            raise RuntimeError(text_bg)
+                        return text_bg
+
+                    in_background = True
+                    prev_ask_user = child.scope.ask_user
+                    child.scope.ask_user = None
+                    try:
+                        rec = runner.submit_nowait(
+                            f"Agent {name}: {desc}", promoted_job, description=prompt[:500], depth=child.scope.depth,
+                            permission_mode=mode, owner=scope.task_owner, limit=cfg.max_background_tasks, wal=wal.log,
+                            agent_name=name, worktree_id=wt_id if wt is not None else "",
+                            worktree_branch=wt.branch if wt is not None else "")
+                    except TaskLimitError:
+                        in_background = False
+                        child.scope.ask_user = prev_ask_user
+                        return None
+                    entry.background = True
+                    entry.stop = lambda: runner.kill(rec.id)
+                    entry.ended = lambda: (None if not rec.done else STOPPED if rec.state == "killed" else FAILED)
+                    promoted_rec.append(rec)
+                    promote_event.set()
+                    return rec.id
+
+                parent.services.register_foreground_subagent(name, promote_to_bg)
+                done = None
+                status = FAILED
+                promote_waiter = asyncio.create_task(promote_event.wait())
                 try:
-                    done = child_task.result()
-                    status = DONE if done is not None and done.stop_reason == "end_turn" else FAILED
+                    await asyncio.wait({child_task, promote_waiter}, return_when=asyncio.FIRST_COMPLETED)
+                    if promoted_rec:
+                        rec = promoted_rec[0]
+                        wt_msg = f" (worktree={wt.workdir}, branch={wt.branch})" if wt is not None else ""
+                        return ToolOutput(
+                            f"Subagent moved to background as task {rec.id}{wt_msg}. "
+                            "Its final report will be delivered to you at the start of a later turn when it finishes."
+                        )
+                    try:
+                        done = child_task.result()
+                        status = DONE if done is not None and done.stop_reason == "end_turn" else FAILED
+                    except asyncio.CancelledError:
+                        status = STOPPED
+                        if not individually_stopped:
+                            raise
                 except asyncio.CancelledError:
                     status = STOPPED
-                    if not individually_stopped:
-                        raise
-            except asyncio.CancelledError:
-                status = STOPPED
-                if not child_task.done():
-                    child_task.cancel()
-                    await settle([child_task])
-                raise
-            finally:
-                parent.services.unregister_foreground_subagent(name)
-                if not promote_waiter.done():
-                    promote_waiter.cancel()
-                    await asyncio.gather(promote_waiter, return_exceptions=True)
-                if not promoted_rec:
-                    registry.finish(name, status)
-                    m = _metrics(child, model_name, started)
-                    stop_for_wal = "stopped" if individually_stopped else (done.stop_reason if done else "interrupted")
-                    wal.log("subagent_finished", name=name, stop_reason=stop_for_wal, background=False, **m)
-                    handed = runner.reassign(child.scope.task_owner, scope.task_owner)
-                    stopped = jobs.kill_owned_by(child.scope.name)
+                    if not child_task.done():
+                        child_task.cancel()
+                        await settle([child_task])
+                    raise
+                finally:
+                    parent.services.unregister_foreground_subagent(name)
+                    if not promote_waiter.done():
+                        promote_waiter.cancel()
+                        await asyncio.gather(promote_waiter, return_exceptions=True)
+                    if not promoted_rec:
+                        _release_task_on_exit()
+                        registry.finish(name, status)
+                        m = _metrics(child, model_name, started)
+                        stop_for_wal = "stopped" if individually_stopped else (done.stop_reason if done else "interrupted")
+                        wal.log("subagent_finished", name=name, stop_reason=stop_for_wal, background=False, **m)
+                        handed = runner.reassign(child.scope.task_owner, scope.task_owner)
+                        stopped = jobs.kill_owned_by(child.scope.name)
+        except BaseException:
+            if not promoted_rec:
+                _release_task_on_exit()
+            raise
         wt_note = await _finalize_worktree(wt_mgr, wt, wt_id, tctx)
         final_note = _with_stopped_jobs(_with_handover(note, handed), stopped)
         if wt_note:
@@ -660,11 +787,21 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
         await announce_stop(parent, tctx, agent_type, desc, stop, final)
         return ToolOutput(f"{text}\n{_footer(name, stop, turns, m)}", stop != "end_turn")
 
-    named = {"subagent_type": {"type": "string", "enum": defs.names(),
+    def _normalize_agent_args(raw: dict[str, Any]) -> dict[str, Any]:
+        val = raw.get("subagent_type")
+        if isinstance(val, str) and active_defs:
+            stripped = val.strip()
+            if stripped:
+                adef = active_defs.get(stripped)
+                if adef is not None and adef.name != val:
+                    return {**raw, "subagent_type": adef.name}
+        return raw
+
+    named = {"subagent_type": {"type": "string", "enum": active_defs.names(),
                                "description": "Optional named agent to run; its definition sets the system prompt, tools, "
-                                              "model and permission mode"}} if defs else {}
+                                              "model and permission mode"}} if active_defs else {}
     named_note = ("\n\nNamed agents (set subagent_type to run one; without it you get a general subagent):\n"
-                  + defs.listing()) if defs else ""
+                  + active_defs.listing()) if active_defs else ""
     return Tool(
         "Agent",
         "Spawn, inspect, or stop subagents (action='spawn' default, 'status', or 'stop'). "
@@ -672,7 +809,8 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
         "Use action='status' or action='stop' with task_id instead of KillShell." + named_note,
         obj({"action": {"type": "string", "enum": ["spawn", "status", "stop"],
                         "description": "spawn (default), status, or stop"},
-             "task_id": {"type": "string", "description": "Subagent task_id or name for status/stop"},
+             "task_id": {"type": "string",
+                         "description": "On spawn: optional TaskStore task_id to inject task context and hand off ownership; on status/stop: subagent task_id or name"},
              "description": {"type": "string", "description": "3-6 word summary (for spawn)"},
              "prompt": {"type": "string", "description": "Self-contained task prompt (for spawn)"},
              "node": {"type": "string", "description": "Optional model node name or tier"},
@@ -688,12 +826,14 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
             []),
         run, kind="other", read_only=True, auto_allow=True, max_output_constant="SUBAGENT_RESULT_LIMIT",
         timeout_s=float_constant("MAX_TOOL_TIMEOUT"),
+        normalize_args=_normalize_agent_args,
         read_only_fn=lambda args: (
             str(args.get("action") or "spawn").strip().lower() != "stop"
             and str(args.get("isolation") or "").strip().lower() != "worktree"
             and not _truthy(args.get("worktree"))
         ),
+        parallel_safe_fn=lambda args: str(args.get("action") or "spawn").strip().lower() != "stop",
         changes_files_fn=lambda args, mode: (
             str(args.get("action") or "spawn").strip().lower() == "spawn"
-            and _child_mode(mode, args, defs.get(args.get("subagent_type")) if defs else None)[0] != "plan"
+            and _child_mode(mode, args, active_defs.get(args.get("subagent_type")) if active_defs else None)[0] != "plan"
         ))

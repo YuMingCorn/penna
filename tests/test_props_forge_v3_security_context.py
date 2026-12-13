@@ -88,9 +88,9 @@ from penna.permission.bash_policy import _split_redirects, file_targets
 from penna.permission.engine import CheckScope, PermissionEngine, _file_deny_views
 from penna.permission.trust import TRUST_FILE_NAME, scan_workspace_risks
 from penna.runtime import events as ev
-from penna.runtime.agent_defs import GENERAL, load_agent_defs, resolve_agent_type
+from penna.runtime.agent_defs import BUILTIN_NAMES, GENERAL, GENERAL_ALIAS, load_agent_defs, resolve_agent_type
 from penna.tools.base import Tool, ToolContext
-from penna.tools.files import _glob_split, _glob_target, delete_memory_tool, file_tools
+from penna.tools.files import _glob_split, _glob_target, file_tools
 from penna.tools.web import html_to_text
 
 PROPS = settings(
@@ -109,7 +109,6 @@ _TOOLS_BY_NAME = {t.name: t for t in file_tools()}
 _READ_TOOL = _TOOLS_BY_NAME["Read"]
 _WRITE_TOOL = _TOOLS_BY_NAME["Write"]
 _GLOB_TOOL = _TOOLS_BY_NAME["Glob"]
-_DELETE_MEM_TOOL = delete_memory_tool()
 
 
 async def _noop_run(_args: dict, _ctx: ToolContext) -> str:
@@ -459,7 +458,7 @@ def test_prop_auto_mode_classifier_cannot_approve_user_memory_write(topic: str, 
         if action == "write":
             tool, args = _WRITE_TOOL, {"file_path": str(target), "content": "user note"}
         else:
-            tool, args = _DELETE_MEM_TOOL, {"file_path": str(target)}
+            tool, args = _WRITE_TOOL, {"file_path": str(target), "delete": True}
 
         decision = asyncio.run(engine.decide_async(scope, tool, args))
         assert decision.verdict == "ask"
@@ -919,11 +918,11 @@ def test_prop_project_agent_defs_flagged_as_workspace_risk_and_blocked_when_untr
         assert f"{len(names)} 個" in agent_risks[0].detail
 
         untrusted = load_agent_defs(workdir, home=home, trusted=False)
-        assert untrusted.agents == {}
+        assert set(untrusted.agents) == set(BUILTIN_NAMES)
         assert untrusted.errors
 
         trusted = load_agent_defs(workdir, home=home, trusted=True)
-        assert set(trusted.agents) == set(names)
+        assert set(trusted.agents) == set(BUILTIN_NAMES) | set(names)
 
         # When workdir IS home, user-level agents are not flagged as untrusted project risks
         home_agents = home / ".penna" / "agents"
@@ -946,9 +945,10 @@ def test_prop_project_agent_defs_flagged_as_workspace_risk_and_blocked_when_untr
 def test_prop_resolve_agent_type_canonicalization_and_general_purpose_reserved(
     name: str, pad_left: str, pad_right: str, upper_variant: bool, unknown_name: str
 ) -> None:
-    """Commit 210b9a1: general-purpose is reserved; resolve_agent_type canonicalizes case/whitespace & validates tools."""
+    """Commit 210b9a1 + ADR 0011: General/general-purpose reserved; resolve_agent_type canonicalizes case/whitespace & aliases."""
     assume(name.casefold() != unknown_name.casefold())
-    assert GENERAL == "general-purpose"
+    assert GENERAL == "General"
+    assert GENERAL_ALIAS == "general-purpose"
     with tempfile.TemporaryDirectory() as td:
         base = Path(td)
         home = base / "home"
@@ -957,9 +957,12 @@ def test_prop_resolve_agent_type_canonicalization_and_general_purpose_reserved(
         agents_dir.mkdir(parents=True)
         home.mkdir()
 
-        # Reserved name must be rejected
-        (agents_dir / "reserved.md").write_text(
-            f"---\nname: {GENERAL}\ndescription: tries to hijack default\n---\nNope.\n", encoding="utf-8"
+        # Reserved names (both canonical General and silent alias general-purpose) must be rejected
+        (agents_dir / "reserved_alias.md").write_text(
+            f"---\nname: {GENERAL_ALIAS}\ndescription: tries to hijack alias\n---\nNope.\n", encoding="utf-8"
+        )
+        (agents_dir / "reserved_general.md").write_text(
+            f"---\nname: {GENERAL}\ndescription: tries to hijack builtin\n---\nNope.\n", encoding="utf-8"
         )
         # Valid agent with explicit tool subset
         (agents_dir / f"{name}.md").write_text(
@@ -967,13 +970,17 @@ def test_prop_resolve_agent_type_canonicalization_and_general_purpose_reserved(
             encoding="utf-8",
         )
         defs = load_agent_defs(workdir, home=home, trusted=True)
-        assert GENERAL not in defs.agents
+        assert GENERAL_ALIAS not in defs.agents
+        assert defs.agents[GENERAL].source == "builtin"
+        assert any(GENERAL_ALIAS in err for err in defs.errors)
         assert any(GENERAL in err for err in defs.errors)
         assert name in defs.agents
 
-        # Empty / whitespace requested -> unnamed (None, empty, "")
-        assert resolve_agent_type(defs, None, ["Read", "Write", "Grep"]) == (None, set(), "")
-        assert resolve_agent_type(defs, f"{pad_left}{pad_right}", ["Read", "Write", "Grep"]) == (None, set(), "")
+        # Empty / whitespace / legacy alias -> resolves to built-in General
+        gen_def = defs.agents[GENERAL]
+        assert resolve_agent_type(defs, None, ["Read", "Write", "Grep"]) == (gen_def, set(), "")
+        assert resolve_agent_type(defs, f"{pad_left}{pad_right}", ["Read", "Write", "Grep"]) == (gen_def, set(), "")
+        assert resolve_agent_type(defs, f"{pad_left}{GENERAL_ALIAS}{pad_right}", ["Read", "Write", "Grep"]) == (gen_def, set(), "")
 
         # Case / whitespace variant resolves to canonical AgentDef.name and computes tool removals
         variant = f"{pad_left}{name.upper() if upper_variant else name}{pad_right}"

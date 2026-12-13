@@ -12,7 +12,7 @@ import os
 from pathlib import Path
 
 from penna.context.memory import FileMemoryStore, MemoryConflictError, write_memory_checked
-from penna.context.memory_extract import MemoryExtractor, confirm_user_candidate, parse_extraction_ops
+from penna.context.memory_extract import MemoryExtractor, parse_extraction_ops
 from penna.context.project import PROJECT_SKILL_SOURCES, discover_skills
 from penna.context.settings import load_settings
 from penna.permission.engine import CheckScope, MODE_ORDER, MODES, PermissionEngine
@@ -154,8 +154,8 @@ def test_prove_memory_extractor_preserves_concurrent_external_edits(tmp_path):
                 ]
             }))
 
-    # Verify parse + confirm_user_candidate works strictly after explicit confirmation
-    extractor = MemoryExtractor(enabled=True, turn_batch_messages=2)
+    # Verify concurrent SHA-256 edit detection and strict project-only extraction (user-scope dropped)
+    extractor = MemoryExtractor(enabled=True, turn_batch_turns=1)
     msgs = [{"role": "user", "content": "a"}, {"role": "assistant", "content": "b"}]
     res = asyncio.run(extractor.extract(messages=msgs, stores=(proj_store, user_store), pool=None,
                                         boundary="turn_batch", model_override=_RacingModel()))
@@ -163,20 +163,19 @@ def test_prove_memory_extractor_preserves_concurrent_external_edits(tmp_path):
     assert res.skipped_conflicts == ("arch.md",)
     assert res.written_project == ()
     assert "external edit" in (proj_store.root / "arch.md").read_text(encoding="utf-8")
-    assert len(res.pending_user) == 1
+    assert res.skipped_non_project == ("pref.md",)
     assert not (user_store.root / "pref.md").exists()
-    digest = confirm_user_candidate(user_store, res.pending_user[0])
-    assert len(digest) == 64 and (user_store.root / "pref.md").is_file()
+    assert not (user_store.root / ".pending-user-memories.json").exists()
 
 
 def test_prove_memory_extractor_schedule_recovers_after_compaction(tmp_path):
     import asyncio
 
     proj_store = FileMemoryStore(tmp_path / "proj_mem", scope="project")
-    extractor = MemoryExtractor(enabled=True, turn_batch_messages=4, watermark=40)
-    # After compaction, message list shrank to 6 (< watermark 40)
+    extractor = MemoryExtractor(enabled=True, turn_batch_turns=2, watermark=40)
+    # After compaction, message list shrank to 6 (3 user turns, < watermark 40)
     short_msgs = [{"role": "user" if i % 2 == 0 else "assistant", "content": f"m{i}"} for i in range(6)]
-    assert extractor.should_extract(len(short_msgs), "turn_batch") is True
+    assert extractor.should_extract(short_msgs, "turn_batch") is True
 
     class _NoopModel:
         async def stream(self, messages, tools):
@@ -214,3 +213,40 @@ def test_prove_default_tools_adheres_to_adr_0004_and_0008():
     skills, _ = discover_skills(Path.cwd(), trusted=False)
     assert "office-documents" in skills and "skill-creator" in skills
     assert not any(s.source in PROJECT_SKILL_SOURCES for s in skills.values())
+
+
+def test_prove_memory_extractor_timeout_uses_registry_and_node_timeout(tmp_path):
+    import asyncio
+    from types import SimpleNamespace
+    from penna.config.defaults import DEFAULTS_REGISTRY, constant_overrides, set_constant_overrides
+
+    assert DEFAULTS_REGISTRY["MEMORY_EXTRACTION_TIMEOUT_S"] == 60.0
+    extractor = MemoryExtractor(enabled=True)
+    assert extractor._effective_timeout_s(SimpleNamespace(timeout_s=None)) == 60.0
+    assert extractor._effective_timeout_s(SimpleNamespace(timeout_s=120.0)) == 120.0
+    assert extractor._effective_timeout_s(SimpleNamespace(timeout_s=10.0)) == 60.0
+
+    saved = constant_overrides()
+    try:
+        set_constant_overrides({"MEMORY_EXTRACTION_TIMEOUT_S": 45.0})
+        assert extractor._effective_timeout_s(SimpleNamespace(timeout_s=None)) == 45.0
+        assert extractor._effective_timeout_s(SimpleNamespace(timeout_s=90.0)) == 90.0
+    finally:
+        set_constant_overrides(saved)
+
+    # Explicit timeout_s on MemoryExtractor is honored and bounds slow model calls without advancing watermark
+    proj_store = FileMemoryStore(tmp_path / "proj_mem", scope="project")
+    msgs = [{"role": "user", "content": "remember this"}, {"role": "assistant", "content": "noted"}]
+
+    class _SlowModel:
+        timeout_s = 120.0
+
+        async def stream(self, messages, tools):
+            await asyncio.sleep(5.0)
+            yield None
+
+    fast_timeout = MemoryExtractor(enabled=True, timeout_s=0.05)
+    res = asyncio.run(fast_timeout.extract(messages=msgs, stores=(proj_store,), pool=None,
+                                           boundary="session_end", model_override=_SlowModel()))
+    assert res.skipped_reason == "model_error"
+    assert res.watermark_after == 0

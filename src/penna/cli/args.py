@@ -44,6 +44,8 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--tui", action=argparse.BooleanOptionalAction,
                    help="全螢幕介面（預設）：對話紀錄可捲動，輸入框固定在下方；--no-tui 或 AGENT_TUI=0 改用行內介面")
     p.add_argument("--trust", action="store_true", help="直接信任目標工作目錄（非互動模式與 CI 使用）")
+    p.add_argument("--allow-memory-write", action="store_true",
+                   help="允許 -p 單次列印模式寫入或刪除受信任專案記憶（預設為嚴格唯讀）")
     if raw and raw[0].lower() in SUBCOMMANDS:
         ns, rest, it = p.parse_args([]), [], iter(raw[1:])
         for a in it:

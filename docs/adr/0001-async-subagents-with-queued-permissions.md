@@ -1,6 +1,6 @@
 # Run subagents in the background by default with queued permissions
 
-Status: Implemented (extended by ADR 0008; single-shot `-p` rules completed with ADR 0006)
+Status: Implemented (extended by ADR 0008 and ADR 0011; single-shot `-p` rules completed with ADR 0006)
 Date: 2026-12-11
 
 Penna previously ran subagents in the foreground by default and denied ask-gated tools inside background subagents without prompting the user. Worktree isolation existed only on task records. We changed the `Agent` tool to default to `background=True`, route ask-gated background tool calls into an interactive permission queue, allow promoting running foreground subagents to the background, and accept `isolation="worktree"` directly on the `Agent` tool. Users can keep chatting while subagents work, approve each mutating tool call interactively, and isolate parallel edits in separate git worktrees.

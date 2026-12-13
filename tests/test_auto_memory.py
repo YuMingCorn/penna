@@ -533,7 +533,8 @@ async def test_a_model_saves_a_memory_with_the_ordinary_file_tools_and_a_new_con
 
     events = [e async for e in query("remember: always use pytest -q", ctx, can_use_tool=allow)]
     assert topic.is_file() and (d / "MEMORY.md").is_file()
-    assert [e.is_error for e in events if isinstance(e, ev.ToolResult)] == [False, False]
+    # 主題檔免詢問寫入成功並自動同步 MEMORY.md；直接 Write MEMORY.md 則被權限引擎硬性拒絕
+    assert [e.is_error for e in events if isinstance(e, ev.ToolResult)] == [False, True]
     assert "use pytest -q" not in model.requests[0][0]["content"]
     # 系統提示每段對話只組一次（本機引擎的前綴快取）：同一段對話裡剛存的索引不會改動它，新對話才列出來
     assert model.requests[2][0]["content"] == model.requests[0][0]["content"]

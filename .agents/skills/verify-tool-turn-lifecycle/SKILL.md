@@ -19,7 +19,7 @@ This skill checks six safety properties and deadlock freedom across Penna's stre
 
 ## Coverage Record
 
-Last verified sync commit: `0292305f0882fe4b67d6162173a4d61b400d1a9f`
+Last verified sync commit: `319a4abf54e6693358bc2ebc619ea4bf6cc38902`
 
 Covered files and functions:
 - `src/penna/runtime/loop.py`:
@@ -33,6 +33,7 @@ Covered files and functions:
   - `StreamingToolExecutor._prepare_early`, `_prepare` -> `EarlyPrepareFinish`
   - `StreamingToolExecutor.adopt_finished_early_results`, `cancel_nowait`, `cancel` -> `UserInterrupt`, `StreamRestart`, `StreamAbortOrError`, `EarlyTaskUnwind`, `AbandonedTaskFinish`
   - `StreamingToolExecutor._claim`, `finish`, `_finish` -> `FinishClaim`, `FinishResolveClaimed`, `FinishResolveFresh`
+  - `StreamingToolExecutor._settle_unclaimed` -> `FinishSettleUnclaimed`
   - `StreamingToolExecutor._checkpoint` -> `FinishCheckpoint`
   - `StreamingToolExecutor._run_call`, `_execute`, `_run_tool` -> `FgStart`, `FgFinish`, `EarlyTaskFinish`
 - `src/penna/context/session.py`:
@@ -47,7 +48,7 @@ Covered files and functions:
 Run this diff against the last verified sync commit:
 
 ```powershell
-git diff 0292305f0882fe4b67d6162173a4d61b400d1a9f -- src/penna/runtime/executor.py src/penna/runtime/loop.py src/penna/context/session.py src/penna/model/client.py src/penna/model/pool.py
+git diff 319a4abf54e6693358bc2ebc619ea4bf6cc38902 -- src/penna/runtime/executor.py src/penna/runtime/loop.py src/penna/context/session.py src/penna/model/client.py src/penna/model/pool.py
 ```
 
 Also inspect uncommitted edits in those files (`git diff -- ...`). If any covered function changed shape (split/merged `await` points, new cancellation/claim/batching guard, changed `StreamRestart` settlement, or changed `repair()` behavior), update `.agents/skills/verify-tool-turn-lifecycle/ToolTurnLifecycle.tla` from the code BEFORE running TLC.
@@ -91,11 +92,11 @@ When you intentionally change covered product code:
 3. Rerun `/statechart`. If an invariant that previously failed now passes because you fixed a product bug, verify the check can still fail by briefly breaking the fix in a scratch copy of the model and confirming TLC catches it.
 4. Update the Coverage Record and move the `Last verified sync commit` hash forward ONLY after you have confirmed that `ToolTurnLifecycle.tla` accurately describes the code at the new commit and `/statechart` produces the expected result.
 
-## Known Baseline Findings (verified at `0292305f0882fe4b67d6162173a4d61b400d1a9f`)
+## Known Baseline Findings (verified at `319a4abf54e6693358bc2ebc619ea4bf6cc38902`, updated for ADR 0011 `_parallel_safe` batching)
 
-TLC checks 3,588 distinct reachable states (6,271 states generated, depth 19, <1 second):
+TLC checks 6,960 distinct reachable states (12,032 states generated, depth 20, <1 second), covering `read`, `write`, and `isolated_parallel` (`Agent(action="spawn", isolation="worktree")`) calls:
 - **Hold**: `NoUnapprovedToolRun`, `NoEarlyWriteRun`, `NoConcurrentWithWrite`, `NoDuplicateExecution`, `CheckpointBeforeMutation`, `SessionPairingExact`, `NoDeadlock`.
-- **Fail**: None. Both baseline bugs from `e781deed4691d792a43ebba22d725324a4560909` remain resolved, and legacy mid-turn abort steering (`SteerMidStream`, `SteerMidBatch`) has been retired per ADR 0010 in favor of soft turn-boundary injection:
+- **Fail**: None. Both baseline bugs from `e781deed4691d792a43ebba22d725324a4560909` remain resolved, legacy mid-turn abort steering (`SteerMidStream`, `SteerMidBatch`) remains retired per ADR 0010, and ADR 0011 `_parallel_safe` batching preserves `NoEarlyWriteRun`, `NoConcurrentWithWrite` (workspace writes still serialize alone), and `CheckpointBeforeMutation` (lead snapshots before both `write` and `isolated_parallel` calls):
   1. Late `ToolCallArgsDelta` / unclaimed early launches: `_finish` parses and validates `c.raw_args` first, `_claim(c, args)` matches on `(id, name)` and validated canonical `args` (reusing identical parsed args without duplicate execution, while invalid late deltas set `c.error`), and `_settle_unclaimed(claimed)` cancels and settles all unclaimed early `prep`/`task` futures before `_checkpoint` and foreground batches.
   2. `StreamRestart`: `TurnRunner.stream_model_turn` awaits `turn.executor.cancel()` before `_take` swaps to the fresh executor, settling any thread-backed early tasks before the restarted stream can run a write tool.
 
@@ -105,6 +106,6 @@ TLC checks 3,588 distinct reachable states (6,271 states generated, depth 19, <1
 - Assumptions: `Session.append` and `Session.repair` complete atomically in-process without disk failure; `PermissionEngine` rules and `bash_policy` classification are verified separately in `tests/test_prove_permission.py` and `tests/test_prove_bash_policy.py`.
 - Not covered:
   - Soft turn-boundary steering that injects queued user messages after a turn completes (`evaluate_termination` -> `NextTurn` or `prepare_turn`): active streams and tool batches complete naturally before injection, so this is tested in `tests/test_mid_turn_injection.py` and `tests/test_steering.py` instead of modeled inside a single turn.
-  - `prev.prep` chaining between two early-launched calls (`executor.py:286-287`), which requires at least 3 tool calls in one turn because `maybe_launch(k)` only fires when a higher-index `ToolCallStart` arrives.
+  - `prev.prep` chaining between two early-launched calls (`executor.py:398-399`), which requires at least 3 tool calls in one turn because `maybe_launch(k)` only fires when a higher-index `ToolCallStart` arrives.
   - The precompute compaction strategy's background Sidecar (`context/precompute.py`, `loop._precompute_phase`): it sends model requests only, runs no tool and appends no message, so it cannot reach the modelled turn lifecycle; its Swap replaces messages between turns like the synchronous compaction (not modeled; tested in `tests/test_compact_precompute.py`).
-  - Multi-turn `CallBreaker` streak/denial memory across turns, `EventQueue` overflow/backpressure, `_post` (`after_call`) hook output rewriting, compaction between turns, and subagent/worktree concurrency (`task/store.py`, `tools/worktree.py`).
+  - Multi-turn `CallBreaker` and `LoopGuard` streak/denial memory across turns, `EventQueue` overflow/backpressure, `_post` (`after_call`) hook output rewriting, compaction and `Session.rewind` (`session.py:432-445`) between turns, and subagent/worktree concurrency (`task/store.py`, `tools/worktree.py`).

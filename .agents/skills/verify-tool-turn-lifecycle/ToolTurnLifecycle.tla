@@ -39,7 +39,7 @@ VARIABLES
                         \* "committed" | "aborted_stream" | "interrupted"
     streamGen,          \* 1 | 2  (incremented by StreamRestart)
     streamed,           \* [Calls -> {"none", "started", "args_same_parsed", "args_invalid"}]
-    callKind,           \* [Calls -> {"read", "write"}]  initial tool kind
+    callKind,           \* [Calls -> {"read", "write", "isolated_parallel"}]  initial tool kind
     prefixOk,           \* BOOLEAN: StreamingToolExecutor._prefix_ok
     execClosed,         \* BOOLEAN: StreamingToolExecutor._closed
     earlyPrep,          \* [Calls -> {"none", "running", "wait_prev", "done_true", "done_false"}]
@@ -49,7 +49,7 @@ VARIABLES
     claimed,            \* [Calls -> BOOLEAN]: matched by _claim(c) in _finish Loop 1
     resolveIdx,         \* 1..3: cursor in _finish Loop 2
     callAllowed,        \* [Calls -> {"unset", "allow", "deny"}]
-    callEffKind,        \* [Calls -> {"read", "write"}]: kind after before_tool hook
+    callEffKind,        \* [Calls -> {"read", "write", "isolated_parallel"}]: kind after before_tool hook
     checkpointTaken,    \* BOOLEAN: cp_taken[0]
     fgTask,             \* [Calls -> {"none", "running", "done"}]
     execCount,          \* [Calls -> 0..2]: times _run_tool started for call i in current streamGen
@@ -71,7 +71,7 @@ vars == <<
 StreamedCalls == {i \in Calls : streamed[i] /= "none"}
 
 IsParallelCall(i) ==
-    callAllowed[i] = "allow" /\ callEffKind[i] = "read"
+    callAllowed[i] = "allow" /\ callEffKind[i] \in {"read", "isolated_parallel"}
 
 InSameParallelBatch ==
     committedCalls = {1, 2} /\ IsParallelCall(1) /\ IsParallelCall(2)
@@ -89,7 +89,10 @@ ClaimMatches(i) ==
 \* An early task for call i is executing (running or unawaited cancelling)
 EarlyActive(i) == earlyTask[i] \in {"running", "cancelling"}
 
-\* Any write tool is currently executing in the foreground
+\* Any call that may mutate files (workspace write or isolated worktree spawn)
+MutatingRunning(i) == fgTask[i] = "running" /\ callEffKind[i] \in {"write", "isolated_parallel"}
+
+\* Any workspace-mutating write tool is currently executing in the foreground
 WriteRunning(i) == fgTask[i] = "running" /\ callEffKind[i] = "write"
 
 \* Another tool (foreground, unclaimed early, or abandoned from StreamRestart) is executing
@@ -126,11 +129,11 @@ Init ==
 \* Streaming Phase (loop.py: stream_model_turn, _take) ---------------------
 
 \* Stream emits ToolCallStart(0) + initial valid args.
-\* loop.py:695-703
+\* loop.py:740-745
 StreamStartCall1 ==
     /\ phase = "streaming"
     /\ streamed[1] = "none"
-    /\ \E k \in {"read", "write"} :
+    /\ \E k \in {"read", "write", "isolated_parallel"} :
         /\ streamed' = [streamed EXCEPT ![1] = "started"]
         /\ callKind' = [callKind EXCEPT ![1] = k]
         /\ callEffKind' = [callEffKind EXCEPT ![1] = k]
@@ -141,12 +144,12 @@ StreamStartCall1 ==
 
 \* Stream emits ToolCallStart(1): first calls maybe_launch(0) on call 1,
 \* then registers call 2.
-\* loop.py:695-700, executor.py:261-279
+\* loop.py:740-745, executor.py:367-391
 StreamStartCall2 ==
     /\ phase = "streaming"
     /\ streamed[1] = "started"
     /\ streamed[2] = "none"
-    /\ \E k \in {"read", "write"} :
+    /\ \E k \in {"read", "write", "isolated_parallel"} :
         /\ streamed' = [streamed EXCEPT ![2] = "started"]
         /\ callKind' = [callKind EXCEPT ![2] = k]
         /\ callEffKind' = [callEffKind EXCEPT ![2] = k]
@@ -167,7 +170,7 @@ StreamStartCall2 ==
 \*     validated args (trailing whitespace or salvaged suffix) -> _claim matches
 \*   - "args_invalid": parse/validation fails -> _finish Loop 1 sets c.error
 \*     so foreground never calls _run_tool a second time.
-\* client.py:646-654, loop.py:729-731, executor.py:390-436
+\* client.py:817-825, loop.py:746-748, executor.py:484-538
 StreamLateArgsDeltaCall1 ==
     /\ phase = "streaming"
     /\ streamed[1] = "started"
@@ -183,7 +186,7 @@ StreamLateArgsDeltaCall1 ==
 \* ModelPool emits StreamRestart mid-stream: stream_model_turn awaits
 \* turn.executor.cancel() (settling all old early prep/tasks) BEFORE _take
 \* swaps to a fresh executor.
-\* pool.py:838-845, loop.py:676-679, 737-745, executor.py:368-374
+\* pool.py:999-1000, loop.py:684-686, 754-762, executor.py:452-464
 StreamRestart ==
     /\ phase = "streaming"
     /\ streamGen = 1
@@ -205,7 +208,7 @@ StreamRestart ==
 
 \* Model stream finishes normally with at least one tool call:
 \* appends assistant message and sets self.pending = ordered.
-\* loop.py:664-676
+\* loop.py:705-717
 StreamFinishWithCalls ==
     /\ phase = "streaming"
     /\ StreamedCalls /= {}
@@ -220,7 +223,7 @@ StreamFinishWithCalls ==
 \* Model stream raises an exception or hits REPETITION_ABORT:
 \* awaits turn.executor.cancel() (waits for current executor's tasks to settle),
 \* does not commit assistant tool_calls.
-\* loop.py:655-663, 729-744, executor.py:331-337
+\* loop.py:692-704, 776-793, executor.py:452-464
 StreamAbortOrError ==
     /\ phase = "streaming"
     /\ StreamedCalls /= {}
@@ -238,7 +241,7 @@ StreamAbortOrError ==
 \* Background Early-Launch Tasks (executor.py: _prepare_early, _run_tool) --
 
 \* _prepare(p) finishes inside _prepare_early(p, prev).
-\* executor.py:281-309
+\* executor.py:393-425
 EarlyPrepareFinish(i) ==
     /\ phase \in {"streaming", "finish_claim", "finish_resolve", "finish_settle", "finish_checkpoint", "finish_batch"}
     /\ earlyPrep[i] = "running"
@@ -284,11 +287,11 @@ AbandonedTaskFinish ==
                    callAllowed, callEffKind, checkpointTaken, fgTask, execCount,
                    resultReady, assistantCommitted, committedCalls, toolMsgCount>>
 
-\* Foreground _finish (executor.py:352-455) --------------------------------
+\* Foreground _finish (executor.py:513-618) --------------------------------
 
 \* Loop 1: parse/validate args and claim matching prepared early launches.
 \* Invalid args set c.error (modeled as callAllowed[i] = "deny").
-\* executor.py:415-436
+\* executor.py:515-539
 FinishClaim ==
     /\ phase = "finish_claim"
     /\ claimed' = [i \in Calls |-> i \in committedCalls /\ ClaimMatches(i)]
@@ -304,7 +307,7 @@ FinishClaim ==
 
 \* Loop 2 (step A): resolve a call that was claimed from early launch
 \* (awaits p.prep, then runs _resolve).
-\* executor.py:438-481
+\* executor.py:541-592, 654-715
 FinishResolveClaimed(i) ==
     /\ phase = "finish_resolve"
     /\ resolveIdx = i
@@ -333,7 +336,7 @@ FinishResolveClaimed(i) ==
 
 \* Loop 2 (step B): resolve a call not claimed from early launch
 \* (skips if Loop 1 already set c.error; otherwise runs fresh _prepare + _resolve).
-\* executor.py:438-481
+\* executor.py:541-592, 654-715
 FinishResolveFresh(i) ==
     /\ phase = "finish_resolve"
     /\ resolveIdx = i
@@ -342,7 +345,9 @@ FinishResolveFresh(i) ==
     /\ IF streamed[i] = "args_invalid"
        THEN UNCHANGED <<callAllowed, callEffKind>>
        ELSE \E ans \in {"allow", "deny"} :
-                \E eff \in (IF callKind[i] = "write" THEN {"write"} ELSE {"read", "write"}) :
+                \E eff \in (IF callKind[i] = "write" THEN {"write"}
+                            ELSE IF callKind[i] = "isolated_parallel" THEN {"isolated_parallel", "write"}
+                            ELSE {"read", "write"}) :
                     /\ callAllowed' = [callAllowed EXCEPT ![i] = ans]
                     /\ callEffKind' = [callEffKind EXCEPT ![i] = eff]
     /\ resolveIdx' = i + 1
@@ -354,7 +359,7 @@ FinishResolveFresh(i) ==
 
 \* _settle_unclaimed(claimed): cancels and settles any unclaimed early prep/task
 \* before _checkpoint(calls) and foreground batch execution.
-\* executor.py:376-389, 483
+\* executor.py:466-482, 594
 FinishSettleUnclaimed ==
     /\ phase = "finish_settle"
     /\ earlyPrep' = [i \in Calls |->
@@ -371,11 +376,11 @@ FinishSettleUnclaimed ==
                    committedCalls, toolMsgCount>>
 
 \* _checkpoint(calls): takes a snapshot if any allowed call may mutate files.
-\* executor.py:414, 500-512
+\* executor.py:595, 717-734
 FinishCheckpoint ==
     /\ phase = "finish_checkpoint"
     /\ checkpointTaken' = (checkpointTaken \/
-           \E i \in committedCalls : callAllowed[i] = "allow" /\ callEffKind[i] = "write")
+           \E i \in committedCalls : callAllowed[i] = "allow" /\ callEffKind[i] \in {"write", "isolated_parallel"})
     /\ phase' = "finish_batch"
     /\ UNCHANGED <<streamGen, streamed, callKind, prefixOk, execClosed,
                    earlyPrep, earlyDec, earlyTask, abandonedRunning, claimed,
@@ -385,7 +390,7 @@ FinishCheckpoint ==
 \* Loop 3: start foreground execution of call i in its batch.
 \* Batch ordering: call 2 can start before call 1 finishes ONLY if both are
 \* allowed read-only calls (same parallel batch).
-\* executor.py:416-455
+\* executor.py:597-618, 648-652
 FgStart(i) ==
     /\ phase = "finish_batch"
     /\ i \in committedCalls
@@ -412,7 +417,7 @@ FgStart(i) ==
 
 \* Loop 3: foreground execution of call i completes (sets c.result).
 \* If reusing an early task, waits until earlyTask[i] = "done".
-\* executor.py:451-455
+\* executor.py:648-652, 790-826
 FgFinish(i) ==
     /\ phase = "finish_batch"
     /\ fgTask[i] = "running"
@@ -426,7 +431,7 @@ FgFinish(i) ==
 
 \* All batches finished: finish() exits (finally calls cancel_nowait()),
 \* execute_tool_batch appends all tool messages and clears self.pending.
-\* executor.py:345-350, loop.py:765-767
+\* executor.py:506-511, loop.py:820-822
 CommitTurn ==
     /\ phase = "finish_batch"
     /\ \A i \in committedCalls : fgTask[i] = "done" /\ resultReady[i]
@@ -443,7 +448,7 @@ CommitTurn ==
                    callEffKind, checkpointTaken, fgTask, execCount, resultReady,
                    assistantCommitted, committedCalls>>
 
-\* External User Interrupt (loop.py:781-799, 828-830; session.py:303-311) --
+\* External User Interrupt (loop.py:849-870, 907-910; session.py:225-235, 464-472) --
 
 \* CancelledError hits at any active phase:
 \*   1. adopt_finished_early_results(self.pending)
@@ -528,7 +533,7 @@ NoDuplicateExecution ==
 
 \* 5. On a lead agent, no mutating tool starts before a checkpoint is taken.
 CheckpointBeforeMutation ==
-    \A i \in Calls : WriteRunning(i) => checkpointTaken
+    \A i \in Calls : MutatingRunning(i) => checkpointTaken
 
 \* 6. At every terminal phase, every committed assistant tool_call has exactly
 \*    one matching tool message, and uncommitted turns have zero tool messages.

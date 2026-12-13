@@ -83,6 +83,7 @@ class Tool:
     path_arg: str | None = None
     read_path_arg: str | None = None
     read_only_fn: Callable[[dict], bool] | None = None
+    parallel_safe_fn: Callable[[dict], bool] | None = None
     target_host: Callable[[dict], str] | None = None
     defer: bool = False
     needs: str | None = None
@@ -112,6 +113,9 @@ class Tool:
 
     def is_read_only(self, args: dict) -> bool:
         return self.read_only_fn(args) if self.read_only_fn else self.read_only
+
+    def is_parallel_safe(self, args: dict) -> bool:
+        return bool(self.parallel_safe_fn(args)) if self.parallel_safe_fn is not None else self.is_read_only(args)
 
     def changes_files(self, args: dict, mode: str = "default") -> bool:
         if self.changes_files_fn is not None:

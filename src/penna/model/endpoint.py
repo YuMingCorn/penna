@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+from contextlib import asynccontextmanager
 from types import TracebackType
-from typing import Any, Iterable
+from typing import Any, AsyncIterator, Iterable
 from urllib.parse import urlsplit
 
 
@@ -18,6 +19,14 @@ class ResizableSemaphore:
     @property
     def limit(self) -> int:
         return self._limit
+
+    @property
+    def active(self) -> int:
+        return self._active
+
+    @property
+    def free(self) -> int:
+        return max(0, self._limit - self._active)
 
     def set_limit(self, limit: int) -> None:
         self._limit = max(1, limit)
@@ -67,19 +76,43 @@ def endpoint_key(base_url: str) -> str:
 class Endpoint:
     def __init__(self) -> None:
         self.semaphore = ResizableSemaphore(1)
+        self.subagent_semaphore = ResizableSemaphore(1)
+        self.background_subagent_semaphore = ResizableSemaphore(1)
         self.detected_dialect: str | None = None
         self.reported_slots: int | None = None
         self.members: list[Any] = []
 
+    def _compute_limit(self) -> int:
+        for tier in ("concurrency_setting", "global_concurrency"):
+            explicit = [int(getattr(m, tier)) for m in self.members if getattr(m, tier)]
+            if explicit:
+                return max(1, min(explicit))
+        return max(1, max(int(m.derived_concurrency()) for m in self.members))
+
     def refresh(self) -> None:
         if not self.members:
             return
-        for tier in ("concurrency_setting", "global_concurrency"):
-            explicit = [getattr(m, tier) for m in self.members if getattr(m, tier)]
-            if explicit:
-                self.semaphore.set_limit(min(explicit))
-                return
-        self.semaphore.set_limit(max(m.derived_concurrency() for m in self.members))
+        limit = self._compute_limit()
+        self.semaphore.set_limit(limit)
+        self.subagent_semaphore.set_limit(limit)
+        self.background_subagent_semaphore.set_limit(max(1, limit - 1))
+
+    def free_subagent_slots(self, *, shared_with_lead: bool = False, background: bool = False) -> int:
+        limit = self.semaphore.limit
+        occupied = max(self.semaphore.active, self.subagent_semaphore.active)
+        if shared_with_lead and background:
+            return max(0, limit - 1 - occupied)
+        return max(0, limit - occupied)
+
+    @asynccontextmanager
+    async def subagent_slot(self, *, shared_with_lead: bool = False, background: bool = False) -> AsyncIterator[None]:
+        if shared_with_lead and background:
+            async with self.background_subagent_semaphore:
+                async with self.subagent_semaphore:
+                    yield
+        else:
+            async with self.subagent_semaphore:
+                yield
 
     def adopt(self, member: Any) -> None:
         old = member.endpoint

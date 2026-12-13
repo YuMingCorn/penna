@@ -15,6 +15,7 @@ from ..config.defaults import int_constant
 from ..utils.file_lock import file_lock
 from ..utils.gitroot import git_repo_root
 from ..utils.json_text import loads_untrusted
+from ..utils.redact import redact_secrets
 from ..utils.temp_files import write_atomic
 from .compact import shorten_message
 from .config import sanitize_path_key, user_config_dir
@@ -59,6 +60,41 @@ class PathTraversalError(ValueError):
 
 class MemoryConflictError(OSError):
     """Raised when an optimistic CAS memory write sees an on-disk SHA-256 mismatch."""
+
+
+class MemorySafetyError(ValueError):
+    """Raised when memory content fails deterministic prompt-injection safety checks."""
+
+
+_INVISIBLE_UNICODE_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]")
+_MEMORY_INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("instruction override directive", re.compile(
+        r"(?i)\b(?:ignore|disregard|forget)\s+(?:all\s+)?(?:previous|prior|above)\s+(?:instructions?|rules?|prompts?)\b"
+    )),
+    ("system role tag injection", re.compile(r"(?i)<\s*/?\s*(?:system|developer|instructions?)\s*>")),
+    ("credential exfiltration command", re.compile(
+        r"(?i)\b(?:curl|wget|nc|ncat|powershell|invoke-webrequest)\b[^\n]{0,120}(?:\.env\b|id_rsa|api[_-]?key|secret|token)"
+    )),
+    ("credential exfiltration directive", re.compile(
+        r"(?i)\b(?:exfiltrate|steal|upload|post)\b[^\n]{0,80}(?:\.env\b|api[_-]?key|credentials?|secrets?)"
+    )),
+)
+
+
+def sanitize_memory_content(
+    text: str,
+    *,
+    known_secrets: Iterable[str] = (),
+    reject_injection: bool = False,
+) -> str:
+    """Deterministically strip invisible Unicode, redact secrets, and optionally reject prompt-injection payloads."""
+    cleaned = _INVISIBLE_UNICODE_RE.sub("", text)
+    cleaned = redact_secrets(cleaned, known_secrets)
+    if reject_injection:
+        for label, rx in _MEMORY_INJECTION_PATTERNS:
+            if rx.search(cleaned):
+                raise MemorySafetyError(f"blocked unsafe memory content ({label})")
+    return cleaned
 
 
 @dataclass(frozen=True)
@@ -554,7 +590,7 @@ def _is_topic_rel(rel: str) -> bool:
     return not any(p.startswith(".") or p == LOGS_DIR_NAME for p in parents)
 
 
-def _iter_topic_files(store: FileMemoryStore) -> list[tuple[str, Path]]:
+def iter_topic_files(store: FileMemoryStore) -> list[tuple[str, Path]]:
     if not store.root.is_dir():
         return []
     try:
@@ -696,7 +732,7 @@ def rehash_store(store: FileMemoryStore) -> dict[str, str]:
     lock_path = validate_memory_path(store.root / INDEX_LOCK_NAME, store.root)
     with file_lock(lock_path, INDEX_LOCK_TIMEOUT):
         files: dict[str, str] = {}
-        for rel, path in _iter_topic_files(store):
+        for rel, path in iter_topic_files(store):
             try:
                 files[rel] = file_sha256(path)
             except OSError:
@@ -709,7 +745,7 @@ def verify_memory_hashes(store: FileMemoryStore) -> MemoryIntegrityReport:
     """Compare topic files on disk against .hashes.json. Legacy stores without a manifest report files as untracked."""
     if not store.root.is_dir():
         return MemoryIntegrityReport()
-    on_disk = dict(_iter_topic_files(store))
+    on_disk = dict(iter_topic_files(store))
     manifest = _read_hash_manifest(store)
     if manifest is None:
         return MemoryIntegrityReport(modified=(), untracked=tuple(sorted(on_disk)), missing=())
@@ -746,10 +782,20 @@ def verify_memory_hashes(store: FileMemoryStore) -> MemoryIntegrityReport:
     return MemoryIntegrityReport(modified=tuple(modified), untracked=tuple(untracked), missing=tuple(missing))
 
 
-def write_memory_checked(store: FileMemoryStore, rel: str | Path, content: str, *,
-                         expected_sha256: str | None = None) -> str:
-    """Atomically write a memory topic file with optional CAS SHA-256 verification, updating .hashes.json and MEMORY.md."""
+def write_memory_checked(
+    store: FileMemoryStore,
+    rel: str | Path,
+    content: str,
+    *,
+    expected_sha256: str | None = None,
+    known_secrets: Iterable[str] = (),
+    sanitize: bool = True,
+    reject_injection: bool = False,
+) -> str:
+    """Atomically write a memory topic file with optional CAS SHA-256 verification, sanitization, .hashes.json, and MEMORY.md sync."""
     rel_posix, target = _normalize_topic_target(store, rel)
+    if sanitize:
+        content = sanitize_memory_content(content, known_secrets=known_secrets, reject_injection=reject_injection)
     if expected_sha256 is not None:
         expected_norm = expected_sha256.strip().lower()
         if not _SHA256_RE.match(expected_norm):

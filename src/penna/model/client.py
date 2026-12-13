@@ -18,8 +18,9 @@ from ..context.config import FALLBACK_MODEL, mask_url_password, scrub_error_text
 from ..runtime.events import (Event, Notice, StreamDone, TextDelta, ThinkingDelta, ToolCallArgsDelta,
                               ToolCallStart, Usage)
 from ..model.dialect import (AUTO, DIALECTS, EngineDialect, EngineProbe, ProbeSource, WindowFact,
-                             context_from_listing, context_from_props, context_from_ps, context_from_show, detect,
-                             native_paths, ps_lists_models, resolve_window)
+                             context_from_listing, context_from_lmstudio, context_from_props, context_from_ps,
+                             context_from_show, detect, native_paths, ps_lists_models, resolve_window,
+                             slots_from_probe, slots_from_sglang)
 from ..model.endpoint import Endpoint, ResizableSemaphore
 from ..model.repetition import Channel, RepetitionAlert, RepetitionConfig, RepetitionDetector
 from ..model.sampling import Sampling
@@ -554,12 +555,19 @@ class OpenAIModel:
             raw_items = listing.get("data")
             items = [i for i in raw_items if isinstance(i, dict)] if isinstance(raw_items, list) else []
             models = [mid for mid in (str(i.get("id") or "").strip() for i in items) if mid]
-            for body in native.values():   # 原生端點的 models 清單（Ollama /api/tags）也算可用模型
+            for body in native.values():   # 原生端點的 models 清單（Ollama /api/tags、LM Studio /api/v1/models）也算可用模型
                 native_models = body.get("models")
                 for item in native_models if isinstance(native_models, list) else []:
-                    mname = str(item.get("name") or "").strip() if isinstance(item, dict) else ""
-                    if mname and mname not in models:
-                        models.append(mname)
+                    if not isinstance(item, dict):
+                        continue
+                    candidates = [item.get("name"), item.get("key")]
+                    loaded = item.get("loaded_instances")
+                    if isinstance(loaded, list):
+                        candidates.extend(inst.get("id") for inst in loaded if isinstance(inst, dict))
+                    for raw in candidates:
+                        mname = str(raw or "").strip()
+                        if mname and mname not in models:
+                            models.append(mname)
             source: ProbeSource
             if fixed:
                 name, source = self.engine, "setting"
@@ -581,6 +589,8 @@ class OpenAIModel:
                 elif src == "props":
                     ctx_tokens = context_from_props(native.get("/props", {}))
                     exact = ctx_tokens is not None
+                elif src == "lmstudio_models":
+                    ctx_tokens, exact = context_from_lmstudio(native.get("/api/v1/models", {}), target)
                 elif src == "ps" and target and remaining > 0:
                     try:
                         r = await c.get(root + "/api/ps", timeout=max(0.2, remaining))
@@ -599,8 +609,26 @@ class OpenAIModel:
                             ctx_tokens, exact = context_from_show(loads_untrusted(r.content))
                     except (httpx.HTTPError, ValueError, AttributeError) as e:
                         last_err = last_err or str(e)
-            slots = native.get(dialect.native_path, {}).get(dialect.slots_key) if dialect.slots_key else None
-            slots = int(slots) if isinstance(slots, int) and not isinstance(slots, bool) and slots > 0 else None
+            if name == "sglang":
+                for sglang_path in ("/server_info", "/get_server_info"):
+                    remaining = t0 + effective_timeout - time.perf_counter()
+                    if remaining <= 0:
+                        break
+                    try:
+                        r = await c.get(root + sglang_path, timeout=max(0.2, remaining))
+                    except httpx.HTTPError as e:
+                        last_err = last_err or str(e)
+                        continue
+                    if 200 <= r.status_code < 300:
+                        try:
+                            body = loads_untrusted(r.content)
+                        except ValueError:
+                            continue
+                        if isinstance(body, dict):
+                            native[sglang_path] = body
+                            if slots_from_sglang(body) is not None:
+                                break
+            slots = slots_from_probe(name, native, target)
         latency_ms = max(1.0, round((time.perf_counter() - t0) * 1000.0, 1))
         return EngineProbe(dialect=name, source=source, context_tokens=ctx_tokens, context_exact=exact, slots=slots,
                            models=tuple(models), latency_ms=latency_ms,

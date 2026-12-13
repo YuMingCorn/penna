@@ -104,9 +104,9 @@ async def test_a_subagent_is_shown_by_its_type_not_its_internal_id(tmp_path):
     ctx = _agent(tmp_path, lead, _sub_script())
     from penna.runtime.loop import query
     spawned = [e async for e in query("go", ctx) if isinstance(e, ev.SubagentSpawned)]
-    assert [e.title for e in spawned] == ["general-purpose"]
+    assert [e.title for e in spawned] == ["General"]
     sub = ctx.services.agent_registry.snapshot(_now())[1]
-    assert sub.title == "general-purpose" and sub.title != sub.name
+    assert sub.title == "General" and sub.title != sub.name
 
 
 @pytest.mark.asyncio
@@ -124,4 +124,4 @@ async def test_plain_mode_names_the_agent_type_at_spawn_and_at_finish(tmp_path):
         if isinstance(e, (ev.SubagentSpawned, ev.SubagentFinished)):
             r.handle(e)
     lines = [ln for ln in out.getvalue().splitlines() if "子 agent" in ln]
-    assert len(lines) == 2 and all("general-purpose" in ln and "sub1" not in ln for ln in lines), lines
+    assert len(lines) == 2 and all("General" in ln and "sub1" not in ln for ln in lines), lines

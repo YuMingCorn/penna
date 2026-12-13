@@ -15,8 +15,8 @@ import re
 from .agent_helpers import all_text, run_script, seed_live_task, tool_texts, write_files
 from .harness import fail, message_text, say, use
 
-SMALL_WINDOW = 8192           # tokens; penna starts compacting at about 5,500 of them (the window minus an output reserve)
-NEARLY_FULL = 7000            # the prompt size a scripted reply reports: well over that line, well under the window
+SMALL_WINDOW = 10_000         # tokens; leaves headroom above the base system prompt before Read triggers summary
+NEARLY_FULL = 8_500           # the prompt size a scripted reply reports: well over that line, well under the window
 CONFIGURED_WINDOW = {"AGENT_CONTEXT_TOKENS": str(SMALL_WINDOW)}
 
 
@@ -59,7 +59,7 @@ def test_a_memory_the_model_writes_in_one_run_is_in_the_system_prompt_of_the_nex
     save = use("Write", {"file_path": str(memory / "user_colour.md"), "content": note})
 
     first, server = run_script(work, [save, say("Saved to memory.")], "Remember that my favourite colour is teal.",
-                               "--mode", "acceptEdits", env=env)
+                               "--mode", "acceptEdits", "--allow-memory-write", env=env)
     assert first.ok, first.describe()
     assert (memory / "user_colour.md").read_text(encoding="utf-8") == note
     assert str(memory) in message_text(server.requests[0].messages[0])          # the model was told where memory lives

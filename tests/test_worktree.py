@@ -176,3 +176,14 @@ def test_workdir_in_repo_subdirectory(tmp_path):
     assert wt.path == (sub / ".penna/worktrees/task-3").resolve()
     assert wt.workdir == wt.path / "pkg" and (wt.workdir / "m.py").is_file()
     assert [w.task_id for w in mgr.list()] == ["3"]
+
+
+def test_agent_worktree_spawn_is_parallel_safe_yet_denied_in_plan_mode(tmp_path):
+    from penna.runtime.subagent import agent_tool
+
+    tool = agent_tool()
+    wt_args = {"description": "edit", "prompt": "fix", "isolation": "worktree", "background": False}
+    assert tool.is_parallel_safe(wt_args) is True
+    assert tool.is_read_only(wt_args) is False
+    assert tool.is_parallel_safe({"action": "stop", "task_id": "task_1"}) is False
+    assert scoped_engine(tmp_path, "plan").check(tool, wt_args).verdict == "deny"
