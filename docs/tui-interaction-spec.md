@@ -3,7 +3,7 @@
 狀態：已實作並通過驗證
 基準架構：Penna 現有 Python + `prompt_toolkit` + `rich` 全螢幕 TUI（`src/penna/cli/`）與 `--no-tui` 行內後備模式
 一級相容環境：Windows Terminal、tmux、SSH、80 欄窄終端視窗（含 CJK 全形字）
-相關文件：`GLOSSARY.md`、`docs/adr/0001-async-subagents-with-queued-permissions.md`、`docs/adr/0009-unix-tui-panel-interaction-contract.md`、`docs/adr/0010-inline-turn-flow-and-single-queue-tui.md`
+相關文件：`GLOSSARY.md`、`docs/adr/0001-async-subagents-with-queued-permissions.md`、`docs/adr/0009-unix-tui-panel-interaction-contract.md`、`docs/adr/0010-inline-turn-flow-and-single-queue-tui.md`、`docs/adr/0012-dedicated-exploration-tools-and-honest-tui-display.md`
 
 ---
 
@@ -141,6 +141,10 @@
 - 思考卡片（`ThinkingCard`）串流中僅顯示 `思考中… N 字`，完成後收為單行；子代理卡片（`AgentCard`）維持 2 行標題與狀態摘要，子工具收於內層。
 - 按 `Ctrl+O`：在「精簡對話流」與「全域詳情模式」之間切換（對齊 Claude Code），切換前後透過 `Transcript.hold_top()` 鎖定畫面頂端列位置不跳動。
 - 單卡展開上限維持 `CARD_EXPANDED_LINES = 400` 行；超過上限時自動落盤至本機暫存檔，卡片底部顯示暫存檔路徑與開啟分頁器（`PagerPanel`）的提示。
+- `Glob`、`Grep`、`Read` 卡片使用精簡標題（樣式、路徑、行號範圍）與單行語意摘要收合（`Glob` 顯示符合檔案數與截斷加號；`Grep` 依 `output_mode` 顯示檔案與符合數；`Read` 區分一般檔案行數與分頁剩餘行數、目錄項目數、空檔、圖片、`already in context` 與 `loop breaker`）；任何錯誤狀態（`error` 或 `Error:` 開頭）一律維持紅色原文，不得用語意摘要遮蔽。
+- 處於語意摘要收合且隱藏原文的卡片，即使原文僅 1 至 3 行仍視為可展開卡片，按 `Ctrl+O` 展開原文（上限 `CARD_EXPANDED_LINES = 400` 並沿用落盤與 `/pager` 機制）並可再次收合。
+- `--no-tui` 行內模式不顯示 `Ctrl+O` 提示，輸出單行語意摘要並照常保留最多 `RESULT_PREVIEW_LINES` 行預覽或錯誤原文。
+- `Bash` 維持誠實顯示原始指令與輸出，不做搜尋或讀檔轉譯偽裝；不做連續多卡探索群組折疊；展開 `AgentCard` 內層子卡片時維持現有展開契約，僅套用精簡標題。
 
 ### 7.2 狀態列 80 欄四級裁切預算
 狀態列維持單行，窄終端機（<= 80 欄，含 CJK 全形寬度換算）依以下優先序由低到高依序裁切，**高優先級永不被低優先級擠掉**：
