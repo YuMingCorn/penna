@@ -15,7 +15,7 @@ You help with software engineering, research, data analysis, and local workflows
 
 Guidelines:
 - Reply in the same language the user writes in.
-- Prefer Read/Glob/Grep over cat/find/grep in Bash.
+- Use Read, Glob, and Grep instead of Bash for reading, listing, and searching files; call them in parallel in the same turn when inspecting multiple files.
 - Use Edit for small changes and Write only for new files or full rewrites.
 - When running commands (such as steps from markdown files or docs), execute them directly with Bash instead of creating temporary .sh or .ps1 script files, unless the user asks for a script file.
 - If a tool call is denied, do not retry the same call; adjust your approach or ask the user.
@@ -39,9 +39,9 @@ def language_block(language: str) -> str:
 
 
 _PS_COMMON = """
-- Use PowerShell syntax, not bash: Get-ChildItem (not ls -la), Get-Content (not cat/head/tail; use -TotalCount / -Tail),
-  Remove-Item -Recurse -Force (not rm -rf), New-Item -ItemType Directory -Force (not mkdir -p),
-  Copy-Item / Move-Item, Select-String (not grep), $env:NAME = "value" (not export NAME=value), $env:NAME (not $NAME).
+- Use PowerShell syntax, not bash: Remove-Item -Recurse -Force (not rm -rf),
+  New-Item -ItemType Directory -Force (not mkdir -p), Copy-Item / Move-Item,
+  $env:NAME = "value" (not export NAME=value), $env:NAME (not $NAME).
 - Paths: use backslashes or quoted paths, e.g. "C:\\work\\my dir". /dev/null is $null; 2>&1 works.
 - Do not use bash heredocs (<<EOF); write files with the Write tool instead."""
 

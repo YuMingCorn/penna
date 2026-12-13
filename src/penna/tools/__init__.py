@@ -18,7 +18,7 @@ def default_tools(*, edit_reindent: bool = True) -> ToolRegistry:
 
     reg = ToolRegistry()
     deferred_symbols = [replace(t, defer=True) for t in symbol_tools()]
-    reg.add(*bash_tools(), *file_tools(edit_reindent), *spreadsheet_tools(), *spreadsheet_update_tools(), *spreadsheet_calc_tools(),
+    reg.add(*file_tools(edit_reindent), *bash_tools(), *spreadsheet_tools(), *spreadsheet_update_tools(), *spreadsheet_calc_tools(),
             *document_write_tools(), *web_tools(), *ask_user_tools(), *deferred_symbols,
             tool_search_tool(reg))
     reg.set_deferred(DEFERRED_DOCUMENT_TOOLS, True)

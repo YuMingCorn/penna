@@ -534,6 +534,10 @@ def bash_tools() -> list[Tool]:
     return [
         Tool("Bash", f"Run a shell command in the workspace directory and return stdout+stderr. "
                      f"The shell is {current_shell().label}; use its syntax. "
+                     "Reserve Bash for git, running tests, builds, scripts, and legitimate shell pipelines. "
+                     "Do NOT use Bash for file search, directory listing, or file reading "
+                     "(avoid grep, rg, find, cat, head, tail, sed -n, ls, Select-String, Get-ChildItem, Get-Content): "
+                     "use Grep, Glob, and Read instead, and call them in parallel in the same turn when inspecting multiple files. "
                      "Set run_in_background=true for long-running commands (dev servers, long test suites); "
                      "processes a foreground command leaves running are stopped when it ends.",
              obj({"command": {"type": "string"},

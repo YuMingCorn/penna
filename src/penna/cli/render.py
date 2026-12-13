@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 import json
 import os
+import re
 import secrets
 import tempfile
 import time
@@ -26,7 +27,7 @@ from ..utils.temp_files import PRIVATE_TEMP_MODE
 from .theme import current_theme
 from .agent_panel import fmt_clock, fmt_tokens
 from .tui_state import (Activity, AgentCard, AppState, AppStateStore, Card, RunningTool, ThinkingCard, ToolCard,
-                        cancel_running, idle, put_card, toggle_expand_all)
+                        ToolMeta, cancel_running, idle, put_card, toggle_expand_all)
 
 THINKING_PUT_INTERVAL_S = 0.1
 UNPARSEABLE_ARGS_LABEL = "格式錯誤的參數"
@@ -420,6 +421,233 @@ def fmt_args(args: dict) -> str:
     return s if len(s) <= limit else s[: limit - 1] + "…"
 
 
+_GREP_OUTPUT_MODES = ("content", "files_with_matches", "count")
+_GLOB_TRUNC_RX = re.compile(r"^\.\.\. \((\d+) more; narrow the pattern\)$")
+_GREP_TRUNC_RX = re.compile(r"^\.\.\. \((\d+) more matches; continue with offset=\d+\)$")
+_GREP_CONTENT_MATCH_RX = re.compile(r"^(.+?):(\d+):")
+_GREP_CONTEXT_RX = re.compile(r"^(.+?)-(\d+)-")
+_GREP_COUNT_RX = re.compile(r"^(.+):(\d+)$")
+_READ_IMAGE_RX = re.compile(r"^\[Image:\s*.+\((image/[^,]+),\s*\d+\s*bytes(?:,\s*(\d+x\d+))?")
+_READ_DIR_PAST_RX = re.compile(r"^\(offset \d+ is past the end: the directory has (\d+) entries\)")
+_READ_FILE_PAST_RX = re.compile(r"^\(offset \d+ is past the end: the file has (\d+) lines\)")
+_READ_PAGING_RX = re.compile(r"^\.\.\. \((\d+) more lines; continue with offset=\d+(?:, limit=\d+)?\)$")
+_READ_NUMBERED_RX = re.compile(r"^\s*\d+\t")
+
+
+def _clip_arg(s: str) -> str:
+    s = s.replace("\n", "\\n")
+    limit = int_constant("ARG_PREVIEW_CHARS")
+    return s if len(s) <= limit else s[: limit - 1] + "…"
+
+
+def _pos_int(val: Any) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val if val > 0 else None
+    if isinstance(val, str):
+        s = val.strip()
+        if s.isascii() and s.isdigit():
+            n = int(s)
+            return n if n > 0 else None
+    return None
+
+
+def extract_tool_meta(name: str, args: dict[str, Any]) -> ToolMeta | None:
+    if "_raw" in args:
+        return None
+    if name == "Grep":
+        raw_mode = args.get("output_mode")
+        if isinstance(raw_mode, str) and raw_mode.strip():
+            mode = raw_mode.strip()
+            if mode not in _GREP_OUTPUT_MODES:
+                mode = ""
+        else:
+            mode = "files_with_matches" if args.get("files_only") else "content"
+        return ToolMeta(output_mode=mode)
+    if name == "Read":
+        file_path = str(args.get("file_path") or "")
+        offset = _pos_int(args.get("offset"))
+        limit = _pos_int(args.get("limit"))
+        return ToolMeta(file_path=file_path, offset=offset, limit=limit)
+    return None
+
+
+def fmt_tool_args(name: str, args: dict[str, Any]) -> str:
+    if "_raw" in args:
+        return UNPARSEABLE_ARGS_LABEL
+    if name == "AskUser":
+        return call_headers(args) or fmt_args(args)
+    if name == "Glob":
+        pattern = str(args.get("pattern") or "").strip()
+        path = str(args.get("path") or "").strip()
+        if not pattern:
+            return fmt_args(args)
+        return _clip_arg(f"{pattern} in {path}" if path and path != "." else pattern)
+    if name == "Grep":
+        pattern = str(args.get("pattern") or "")
+        path = str(args.get("path") or "").strip()
+        file_glob = str(args.get("glob") or "").strip()
+        if not pattern:
+            return fmt_args(args)
+        result = pattern
+        if path and path != ".":
+            result += f" in {path}"
+        if file_glob:
+            result += f" ({file_glob})"
+        return _clip_arg(result)
+    if name == "Read":
+        file_path = str(args.get("file_path") or "").strip()
+        if not file_path:
+            return fmt_args(args)
+        offset = _pos_int(args.get("offset"))
+        limit = _pos_int(args.get("limit"))
+        if offset is not None and limit is not None:
+            suffix = f":{offset}-{offset + limit - 1}"
+        elif offset is not None:
+            suffix = f":{offset}+"
+        elif limit is not None:
+            suffix = f":1-{limit}"
+        else:
+            suffix = ""
+        return _clip_arg(file_path + suffix)
+    return fmt_args(args)
+
+
+def _summarize_glob(content: str, _meta: ToolMeta | None) -> str | None:
+    lines = [ln for ln in content.strip().splitlines() if ln.strip()]
+    if not lines or lines[0] == "(no matches)":
+        return "無符合檔案"
+    if lines[0].startswith("(no matches;"):
+        return "無符合檔案（目標位於忽略目錄）"
+    if _GLOB_TRUNC_RX.match(lines[-1]):
+        shown = len(lines) - 1
+        return f"找到 {shown}+ 個檔案" if shown > 0 else "無符合檔案"
+    return f"找到 {len(lines)} 個檔案"
+
+
+def _summarize_grep(content: str, meta: ToolMeta | None) -> str | None:
+    raw_lines = content.strip().splitlines()
+    if not raw_lines or raw_lines[0] == "(no matches)":
+        return "無符合結果"
+    if raw_lines[0].startswith("(no more matches:"):
+        return "無更多符合結果"
+    truncated = _GREP_TRUNC_RX.match(raw_lines[-1]) is not None
+    body = raw_lines[:-1] if truncated else raw_lines
+    if meta is not None and meta.output_mode in _GREP_OUTPUT_MODES:
+        mode = meta.output_mode
+    else:
+        non_sep = [ln for ln in body if ln != "--"]
+        if (non_sep and all(_GREP_COUNT_RX.match(ln) for ln in non_sep)
+                and not any(_GREP_CONTENT_MATCH_RX.match(ln) for ln in non_sep)):
+            mode = "count"
+        elif (any(_GREP_CONTENT_MATCH_RX.match(ln) for ln in non_sep)
+              or ((truncated or any(ln == "--" for ln in body))
+                  and any(_GREP_CONTEXT_RX.match(ln) for ln in non_sep))):
+            mode = "content"
+        else:
+            mode = "files_with_matches"
+    if mode == "files_with_matches":
+        count = sum(1 for ln in body if ln.strip())
+        if count == 0:
+            return "無符合結果"
+        return f"找到 {count}+ 個符合檔案" if truncated else f"找到 {count} 個符合檔案"
+    if mode == "count":
+        files = 0
+        total = 0
+        for ln in body:
+            if m := _GREP_COUNT_RX.match(ln):
+                files += 1
+                total += int(m.group(2))
+        if files == 0:
+            return "無符合結果"
+        return f"{files}+ 個檔案共 {total}+ 處符合" if truncated else f"{files} 個檔案共 {total} 處符合"
+    matched_files: set[str] = set()
+    context_files: set[str] = set()
+    match_count = 0
+    for ln in body:
+        if ln == "--":
+            continue
+        if m := _GREP_CONTENT_MATCH_RX.match(ln):
+            matched_files.add(m.group(1))
+            match_count += 1
+        elif m := _GREP_CONTEXT_RX.match(ln):
+            context_files.add(m.group(1))
+    if match_count > 0:
+        return (f"在 {len(matched_files)} 個檔案找到 {match_count}+ 處符合" if truncated
+                else f"在 {len(matched_files)} 個檔案找到 {match_count} 處符合")
+    if context_files:
+        return f"顯示 {len(context_files)} 個檔案的上下文" + ("（另有更多符合）" if truncated else "")
+    return "無符合結果"
+
+
+def _summarize_read(content: str, _meta: ToolMeta | None) -> str | None:
+    if not content.strip():
+        return "空檔案"
+    lines = content.splitlines()
+    while lines and not lines[-1].strip():
+        lines.pop()
+    first = lines[0].strip() if lines else ""
+    if not lines or first == "(empty file)":
+        return "空檔案"
+    if first == "(empty directory)":
+        return "空目錄"
+    if first.startswith("[Image:"):
+        if m := _READ_IMAGE_RX.match(first):
+            media = m.group(1).strip()
+            dims = m.group(2)
+            if dims:
+                return f"讀取圖片（{media}，{dims}）"
+            if media:
+                return f"讀取圖片（{media}）"
+        return "讀取圖片"
+    if first.startswith("[already in context:"):
+        return "已在上下文中（未重讀）"
+    if first.startswith("[loop breaker:"):
+        return "重複讀取保護（僅顯示節錄）"
+    if m := _READ_DIR_PAST_RX.match(first):
+        return f"超出目錄範圍（共 {m.group(1)} 個項目）"
+    if m := _READ_FILE_PAST_RX.match(first):
+        return f"超出檔案範圍（共 {m.group(1)} 行）"
+    body = list(lines)
+    rest = 0
+    if body and (m := _READ_PAGING_RX.match(body[-1])):
+        rest = int(m.group(1))
+        body.pop()
+    while body and (body[-1].startswith("(decoded as ") or body[-1].startswith("(text extracted from ")):
+        body.pop()
+    if body and _READ_NUMBERED_RX.match(body[0]):
+        n = sum(1 for ln in body if _READ_NUMBERED_RX.match(ln))
+        return f"讀取 {n} 行（另 {rest} 行）" if rest > 0 else f"讀取 {n} 行"
+    n = sum(1 for ln in body if ln.strip())
+    if n == 0:
+        return "空目錄"
+    return f"列出 {n} 個項目（另 {rest} 個）" if rest > 0 else f"列出 {n} 個項目"
+
+
+_SUMMARY_BUILDERS: dict[str, Callable[[str, ToolMeta | None], str | None]] = {
+    "Glob": _summarize_glob,
+    "Grep": _summarize_grep,
+    "Read": _summarize_read,
+}
+
+
+def semantic_summary_for(name: str, content: str, *, is_error: bool = False,
+                         meta: ToolMeta | None = None) -> str | None:
+    if is_error or content.lstrip().startswith("Error:"):
+        return None
+    builder = _SUMMARY_BUILDERS.get(name)
+    if builder is None:
+        return None
+    return builder(content, meta)
+
+
+def semantic_summary(card: ToolCard) -> str | None:
+    if card.state != "success":
+        return None
+    return semantic_summary_for(card.name, card.content, is_error=False, meta=card.meta)
+
+
 def render_approval_preview(console: Console, req: ev.PermissionRequest, workdir: Path | None = None) -> None:
     """在權限確認選項之前，輸出可審視的變更影響預覽（Edit/Write 彩色 diff、Bash 完整指令、memory 完整鍵值）。"""
     who = "" if req.agent == "lead" else f"[{req.agent}] "
@@ -493,6 +721,8 @@ def is_cut(card: ToolCard, preview_lines: int | None = None, diff_lines: int | N
     diff_lines = int_constant("DIFF_PREVIEW_LINES") if diff_lines is None else diff_lines
     if card.state not in ("success", "error"):
         return False
+    if card.state == "success" and semantic_summary(card) is not None:
+        return True
     return len(output_lines(card.content, card.is_diff)) > (diff_lines if card.is_diff else preview_lines)
 
 
@@ -537,7 +767,8 @@ def card_text(console: Console, card: ToolCard, expanded: bool, *, preview_lines
         body.append((f"  {glyph(console, '⎿')} 已中斷", "dim"))
     else:
         lines = output_lines(card.content, card.is_diff)
-        cut = len(lines) > (diff_lines if card.is_diff else preview_lines)
+        summary = semantic_summary(card)
+        cut = summary is not None or len(lines) > (diff_lines if card.is_diff else preview_lines)
         error = card.state == "error"
         if expanded and cut:
             cap = int_constant("CARD_EXPANDED_LINES")
@@ -547,6 +778,9 @@ def card_text(console: Console, card: ToolCard, expanded: bool, *, preview_lines
             body, more = result_rows(console, lines, is_diff=card.is_diff, is_error=error, limit=cap,
                                      chars=len(card.content), left_out="另 {n} 行未顯示", hint=hint)
             more = more or (f"    {glyph(console, '…')} 已全部展開（共 {fmt_n(len(card.content))} 字）（Ctrl+O 收合）", "dim")
+        elif summary is not None:
+            body = [(f"  {glyph(console, '⎿')} {summary}（Ctrl+O 展開）", "dim")]
+            more = None
         else:
             body, more = result_rows(console, lines, is_diff=card.is_diff, is_error=error, chars=len(card.content),
                                      limit=diff_lines if card.is_diff else preview_lines, hint="（Ctrl+O 展開）")
@@ -721,6 +955,7 @@ class Renderer:
         self.card_sink: Callable[[str, Text], None] | None = None
         self._card_seq = 0
         self._card_id_by_call_id: dict[str, str] = {}
+        self._inline_meta_by_call_id: dict[str, ToolMeta] = {}
         self._agent_cards: dict[str, str] = {}          # 子 agent 名稱 → 它的區塊卡片 id
         self._child_calls: dict[str, tuple[str, str]] = {}   # 子 agent 的 tool call id → (子 agent 名稱, 子卡片 id)
         self.agent_log_fn: Callable[[str], list[str]] | None = None   # 登記表的逐字稿：背景 agent 沒有轉送工具卡時展開用
@@ -880,9 +1115,10 @@ class Renderer:
         parent = self._agent_card(e.agent) if self.card_sink is not None and e.agent != "lead" else None
         if parent is None:
             return False
-        summary = (UNPARSEABLE_ARGS_LABEL if "_raw" in e.args else fmt_args(e.args))
+        summary = fmt_tool_args(e.name, e.args)
+        meta = extract_tool_meta(e.name, e.args)
         self._card_seq += 1
-        kid = ToolCard(f"tool{self._card_seq}", e.name, "lead", summary)   # 區塊標題已經是 agent 名，不再加 [name]
+        kid = ToolCard(f"tool{self._card_seq}", e.name, "lead", summary, meta=meta)   # 區塊標題已經是 agent 名，不再加 [name]
         self._child_calls[e.id] = (e.agent, kid.id)
         self._set_card(replace(parent, activity=f"執行 {e.name}", children=(*parent.children, kid)))
         return True
@@ -946,6 +1182,7 @@ class Renderer:
 
     def _cancel_running_cards(self) -> None:
         self._card_id_by_call_id.clear()
+        self._inline_meta_by_call_id.clear()
         if self.card_sink is None:
             return
         before = self.ui_store.get().cards
@@ -1031,14 +1268,16 @@ class Renderer:
             tool = RunningTool(e.id, e.name, e.agent, started=started)
             update(lambda s: _doing(replace(s, tools=(*(t for t in s.tools if t.id != e.id), tool)),
                                     f"執行 {self._prefix(e.agent)}{e.name}", started))
-            summary = (UNPARSEABLE_ARGS_LABEL if "_raw" in e.args
-                       else (call_headers(e.args) if e.name == "AskUser" else "") or fmt_args(e.args))
+            summary = fmt_tool_args(e.name, e.args)
+            tool_meta = extract_tool_meta(e.name, e.args)
             if self.card_sink is not None:
                 self._card_seq += 1
-                card = ToolCard(f"tool{self._card_seq}", e.name, e.agent, summary)
+                card = ToolCard(f"tool{self._card_seq}", e.name, e.agent, summary, meta=tool_meta)
                 self._card_id_by_call_id[e.id] = card.id
                 self._set_card(card)
             else:
+                if tool_meta is not None:
+                    self._inline_meta_by_call_id[e.id] = tool_meta
                 self.console.print(tool_head(self.console, e.name, e.agent, summary), soft_wrap=True)
             if self.console.is_terminal:
                 self.print_status(inline=True)
@@ -1061,15 +1300,29 @@ class Renderer:
                                        duration_s=e.duration_s, spill_path=spill_path))
             else:
                 self.end_stream()
+                tool_meta = self._inline_meta_by_call_id.pop(e.tool_call_id, None)
                 spill_path = self._maybe_spill(f"{self._prefix(e.agent)}{e.name}", content, is_diff)
                 limit = self.diff_preview_lines if is_diff else self.result_preview_lines
                 hint = f" · 完整輸出已存至 {spill_path}（/pager 檢視）" if spill_path else ""
-                rows, more = result_rows(self.console, output_lines(content, is_diff), is_diff=is_diff,
-                                         is_error=e.is_error, limit=limit, chars=len(e.content), hint=hint)
-                for text, style in rows:
-                    self.console.print(Text(text, style=style), soft_wrap=True)
-                if more is not None:
-                    self.console.print(Text(more[0], style=more[1]))
+                lines = output_lines(content, is_diff)
+                sem = semantic_summary_for(e.name, content, is_error=e.is_error, meta=tool_meta)
+                if sem is not None:
+                    preview_limit = self.result_preview_lines
+                    self.console.print(Text(f"  {self._g('⎿')} {sem}", style="dim"), soft_wrap=True)
+                    for ln in lines[:preview_limit]:
+                        self.console.print(Text(f"    {ln}", style="dim"), soft_wrap=True)
+                    if len(lines) > preview_limit:
+                        self.console.print(
+                            Text(f"    {self._g('…')} 另 {len(lines) - preview_limit} 行（共 {fmt_n(len(e.content))} 字）{hint}",
+                                 style="dim")
+                        )
+                else:
+                    rows, more = result_rows(self.console, lines, is_diff=is_diff,
+                                             is_error=e.is_error, limit=limit, chars=len(e.content), hint=hint)
+                    for text, style in rows:
+                        self.console.print(Text(text, style=style), soft_wrap=True)
+                    if more is not None:
+                        self.console.print(Text(more[0], style=more[1]))
         elif isinstance(e, ev.PermissionRequest):
             parent = self._agent_card(e.agent) if self.card_sink is not None and e.agent != "lead" else None
             if parent is not None:

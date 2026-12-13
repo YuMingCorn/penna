@@ -125,3 +125,46 @@ async def test_a_cut_memory_index_tells_the_model_how_to_shorten_it(tmp_path):
                                           encoding="utf-8")
     section = memory_prompt_section([store])
     assert INDEX_TRUNCATED in section and "delete memory files" in INDEX_TRUNCATED
+
+
+async def test_file_tools_appear_before_bash_in_default_tool_schemas():
+    from penna.tools.files import file_tools
+
+    names = [s["function"]["name"] for s in default_tools().schemas(include_deferred=False)]
+    bash_idx = names.index("Bash")
+    for tool_name in [t.name for t in file_tools()]:
+        assert tool_name in names
+        assert names.index(tool_name) < bash_idx
+    for name in ("Read", "Glob", "Grep"):
+        assert names.index(name) < bash_idx
+
+
+async def test_bash_description_directs_file_exploration_to_dedicated_tools(tmp_path):
+    desc = sent(coding_agent(tmp_path))["Bash"]["description"]
+    assert "run_in_background=true for long-running commands" in desc
+    assert "Do NOT use Bash" in desc
+    for cmd in ("grep", "rg", "find", "cat", "head", "tail", "sed -n", "ls",
+                "Select-String", "Get-ChildItem", "Get-Content"):
+        assert cmd in desc
+    for tool in ("Grep", "Glob", "Read"):
+        assert tool in desc
+    assert "parallel" in desc
+    for allowed in ("git", "tests", "builds", "scripts", "pipelines"):
+        assert allowed in desc
+
+
+async def test_base_and_powershell_guidance_avoid_shell_file_exploration():
+    from penna.context.prompt import BASE, shell_guidance
+    from penna.tools.shell import Shell
+
+    for phrase in ("Read", "Glob", "Grep", "instead of Bash", "parallel"):
+        assert phrase in BASE
+
+    for sh in (Shell("powershell", r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"),
+               Shell("powershell", "pwsh.exe")):
+        guide = shell_guidance(sh)
+        for forbidden in ("Get-ChildItem", "Get-Content", "Select-String"):
+            assert forbidden not in guide
+        for kept in ("Remove-Item -Recurse -Force", "New-Item -ItemType Directory -Force",
+                     "Copy-Item / Move-Item", "$env:NAME", "heredocs"):
+            assert kept in guide

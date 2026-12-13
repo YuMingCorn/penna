@@ -184,7 +184,9 @@ def test_shell_guidance_for_windows_shells():
     from .prompt_helpers import build_system_prompt
     from penna.tools.shell import Shell
     ps5 = shell_guidance(Shell("powershell", r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"))
-    assert "5.1" in ps5 and "&& and || are NOT supported" in ps5 and "Get-Content" in ps5
+    assert "5.1" in ps5 and "&& and || are NOT supported" in ps5 and "Remove-Item" in ps5
+    for forbidden in ("Get-ChildItem", "Get-Content", "Select-String"):
+        assert forbidden not in ps5
     assert "&&" in shell_guidance(Shell("powershell", "pwsh.exe")) and "5.1" not in shell_guidance(Shell("powershell", "pwsh.exe"))
     assert "; is NOT a separator" in shell_guidance(Shell("cmd", "cmd.exe"))
     assert shell_guidance(Shell("sh", "/bin/sh")) == ""

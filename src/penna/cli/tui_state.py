@@ -30,6 +30,14 @@ MAX_CARDS = 200
 
 
 @dataclass(frozen=True)
+class ToolMeta:
+    output_mode: str = ""
+    file_path: str = ""
+    offset: int | None = None
+    limit: int | None = None
+
+
+@dataclass(frozen=True)
 class ToolCard:
     id: str
     name: str
@@ -41,6 +49,7 @@ class ToolCard:
     progress: str = ""
     duration_s: float | None = None   # 工具執行花的秒數；完成後才有
     spill_path: str = ""
+    meta: ToolMeta | None = None
 
 
 @dataclass(frozen=True)
