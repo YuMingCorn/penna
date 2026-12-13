@@ -135,9 +135,22 @@ def shadowing_warning(folder: Path, path_value: str) -> str:
 
 def _broadcast_environment_change() -> None:
     import ctypes
+    from ctypes import wintypes
+
     HWND_BROADCAST, WM_SETTINGCHANGE, SMTO_ABORTIFHUNG = 0xFFFF, 0x1A, 0x2
-    ctypes.windll.user32.SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, "Environment",
-                                             SMTO_ABORTIFHUNG, 5000, ctypes.byref(ctypes.c_ulong()))
+    send_msg = ctypes.windll.user32.SendMessageTimeoutW
+    send_msg.argtypes = [
+        wintypes.HWND,
+        wintypes.UINT,
+        wintypes.WPARAM,
+        wintypes.LPCWSTR,
+        wintypes.UINT,
+        wintypes.UINT,
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    send_msg.restype = ctypes.c_ssize_t
+    result = ctypes.c_size_t()
+    send_msg(HWND_BROADCAST, WM_SETTINGCHANGE, 0, "Environment", SMTO_ABORTIFHUNG, 5000, ctypes.byref(result))
 
 
 def _edit_user_path(change) -> None:
@@ -219,23 +232,56 @@ def read_state(folder: Path) -> dict:
 
 def write_state(folder: Path, **fields: object) -> None:
     state = {**read_state(folder), **fields}
-    (folder / STATE).write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+    tmp = folder / (STATE + ".new")
+    tmp.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(folder / STATE)
+
+
+def _swap_staged(staged: list[tuple[Path, Path]], *, previous_version: str, retry_hint: str) -> None:
+    done: list[Path] = []
+    try:
+        for new, target in staged:
+            replace_file(new, target)
+            done.append(target)
+    except OSError as e:
+        for new, _ in staged:
+            if new.exists():
+                try:
+                    new.unlink()
+                except OSError:
+                    pass
+        stuck = []
+        for target in reversed(done):
+            try:
+                _restore(target)
+            except OSError:
+                stuck.append(target.name)
+        if stuck:
+            raise SystemExit(f"換檔失敗（{e}），這些檔案沒能還原：{', '.join(stuck)}。{retry_hint}") from e
+        restored = f"已還原成 {previous_version}" if previous_version else "已還原"
+        raise SystemExit(f"換檔失敗（{e}），{restored}") from e
 
 
 def install(payload: Path, folder: Path, *, source: str, registry: bool) -> str:
     manifest = json.loads((payload / MANIFEST).read_text(encoding="utf-8"))
     folder.mkdir(parents=True, exist_ok=True)
     _clear_old(folder)
+    previous = read_state(folder).get("version", "")
+    staged: list[tuple[Path, Path]] = []
     for name, digest in manifest["files"].items():
-        staged = folder / (name + ".new")
-        shutil.copyfile(payload / name, staged)
-        if sha256(staged) != digest:
-            staged.unlink()
+        new = folder / (name + ".new")
+        shutil.copyfile(payload / name, new)
+        if sha256(new) != digest:
+            for path, _ in staged:
+                path.unlink(missing_ok=True)
+            new.unlink(missing_ok=True)
             raise SystemExit(f"{name} 的 SHA-256 不符，安裝檔可能損壞")
-        replace_file(staged, folder / name)
+        staged.append((new, folder / name))
+    _swap_staged(staged, previous_version=previous, retry_hint="請重新執行 penna-setup.exe")
     write_state(folder, version=manifest["version"], source=source, files=list(manifest["files"]))
     if registry:
         register(folder, manifest["version"])
+    _clear_old(folder)
     return manifest["version"]
 
 
@@ -274,25 +320,12 @@ def update(folder: Path, source: str, *, check_only: bool = False, force: bool =
             new.unlink()
             raise SystemExit(f"{name} 的 SHA-256 不符，沒有換掉任何檔案")
         staged.append((new, folder / name))
-    done: list[Path] = []
-    try:
-        for new, target in staged:               # 全部下載並核對完才開始換
-            replace_file(new, target)
-            done.append(target)
-    except OSError as e:
-        stuck = []
-        for target in reversed(done):
-            try:
-                _restore(target)
-            except OSError:
-                stuck.append(target.name)
-        if stuck:
-            raise SystemExit(f"換檔失敗（{e}），這些檔案沒能還原：{', '.join(stuck)}。重新執行 update.exe") from e
-        raise SystemExit(f"換檔失敗（{e}），已還原成 {have}") from e
+    _swap_staged(staged, previous_version=have, retry_hint="重新執行 update.exe")
     files = sorted({*read_state(folder).get("files", OWNED), *manifest["files"]})
     write_state(folder, version=latest, source=source, files=files)
     if registry:
         register(folder, latest)
+    _clear_old(folder)
     return f"已更新：{have} → {latest}"
 
 
@@ -374,7 +407,9 @@ def run(mode: str, argv: list[str]) -> int:
     if mode == "install":
         version = install(_payload(), folder, source=a.source, registry=registry)
         print(f"penna {version} 已安裝到 {folder}")
-        print("開一個新的終端機，輸入 penna --version 確認。")
+        print("請開一個新的獨立終端機，或完全重開 VS Code / 編輯器後輸入 penna --version 確認。")
+        print("若要在目前 PowerShell 立即生效，可執行：")
+        print('  $env:Path = [Environment]::GetEnvironmentVariable("Path","Machine") + ";" + [Environment]::GetEnvironmentVariable("Path","User")')
     elif mode == "update":
         source = a.source or os.environ.get("PENNA_UPDATE_SOURCE") or read_state(folder).get("source", "")
         print(update(folder, source, check_only=a.check, force=a.force, registry=registry))
@@ -419,7 +454,7 @@ def main() -> None:
         if isinstance(e.code, str):
             print(e.code)
         code = 1 if e.code else 0
-    except Exception as e:                    # 點兩下開的視窗要看得到錯誤再關
+    except Exception as e:  # noqa: BLE001 — 點兩下開的視窗要看得到錯誤再關
         print(f"失敗：{type(e).__name__}: {e}")
         code = 1
     if pause:

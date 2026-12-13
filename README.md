@@ -241,7 +241,7 @@ uv build --out-dir dist
 Build the Windows standalone installer bundle in `dist/release/` with PyInstaller:
 
 ```bash
-uv run --no-project --with pyinstaller --with-editable . python packaging/build_exe.py
+uv run --python 3.12 --no-project --with pyinstaller --with . python packaging/build_exe.py
 ```
 
 Pushing a version tag such as `v0.2.0` triggers `.github/workflows/release.yml`, which builds the wheel, sdist, and Windows and Linux executables from `packaging/penna.spec` and publishes them to the GitHub release.

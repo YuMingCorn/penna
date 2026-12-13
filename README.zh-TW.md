@@ -241,7 +241,7 @@ uv build --out-dir dist
 使用 PyInstaller 在 `dist/release/` 建置 Windows 獨立安裝程式套件：
 
 ```bash
-uv run --no-project --with pyinstaller --with-editable . python packaging/build_exe.py
+uv run --python 3.12 --no-project --with pyinstaller --with . python packaging/build_exe.py
 ```
 
 推送版本標籤例如 `v0.2.0` 會觸發 `.github/workflows/release.yml`，自動依 `packaging/penna.spec` 建置 wheel、sdist 與 Windows、Linux 執行檔並發佈到 GitHub Release。

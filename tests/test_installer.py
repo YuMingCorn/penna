@@ -95,3 +95,80 @@ def test_a_failed_swap_midway_restores_the_files_already_replaced(tmp_path, monk
     assert inst.read_state(target)["version"] == "1.0.0"
 
 
+def test_reinstall_and_update_clean_up_unlocked_old_files(tmp_path):
+    target = tmp_path / "app"
+    r1 = _release(tmp_path / "r1", "1.0.0", {"penna.exe": b"v1", "update.exe": b"u1", "uninstall.exe": b"x1"})
+    r2 = _release(tmp_path / "r2", "2.0.0", {"penna.exe": b"v2", "update.exe": b"u2", "uninstall.exe": b"x2"})
+    inst.install(r1, target, source=str(r1), registry=False)
+    inst.install(r1, target, source=str(r1), registry=False)
+    assert sorted(p.name for p in target.iterdir()) == ["install.json", "penna.exe", "uninstall.exe", "update.exe"]
+    inst.update(target, str(r2), registry=False)
+    assert sorted(p.name for p in target.iterdir()) == ["install.json", "penna.exe", "uninstall.exe", "update.exe"]
+    assert (target / "penna.exe").read_bytes() == b"v2"
+
+
+def test_install_stages_all_hashes_before_replacing_and_rolls_back_on_error(tmp_path, monkeypatch):
+    target = tmp_path / "app"
+    r1 = _release(tmp_path / "r1", "1.0.0", {"penna.exe": b"v1", "update.exe": b"u1"})
+    inst.install(r1, target, source=str(r1), registry=False)
+
+    bad = _release(tmp_path / "bad", "2.0.0", {"penna.exe": b"v2", "update.exe": b"u2"}, lie="update.exe")
+    with pytest.raises(SystemExit, match="SHA-256"):
+        inst.install(bad, target, source=str(bad), registry=False)
+    assert (target / "penna.exe").read_bytes() == b"v1"
+    assert (target / "update.exe").read_bytes() == b"u1"
+    assert inst.read_state(target)["version"] == "1.0.0"
+    assert not list(target.glob("*.new")) and not list(target.glob("*.old"))
+
+    r2 = _release(tmp_path / "r2", "2.0.0", {"penna.exe": b"v2", "update.exe": b"u2"})
+    real = inst.replace_file
+
+    def flaky(new, dest):
+        if dest.name == "update.exe":
+            raise PermissionError("locked")
+        real(new, dest)
+
+    monkeypatch.setattr(inst, "replace_file", flaky)
+    with pytest.raises(SystemExit, match="已還原"):
+        inst.install(r2, target, source=str(r2), registry=False)
+    assert (target / "penna.exe").read_bytes() == b"v1"
+    assert (target / "update.exe").read_bytes() == b"u1"
+    assert inst.read_state(target)["version"] == "1.0.0"
+
+
+def test_broadcast_environment_change_uses_pointer_sized_result_arg(monkeypatch):
+    import ctypes
+    import sys
+
+    if sys.platform != "win32":
+        pytest.skip("Windows-only API")
+
+    captured = {}
+
+    class FakeSendMessageTimeoutW:
+        argtypes = None
+        restype = None
+
+        def __call__(self, *args):
+            captured["argtypes"] = self.argtypes
+            captured["restype"] = self.restype
+            captured["args"] = args
+            return 1
+
+    fake_fn = FakeSendMessageTimeoutW()
+    monkeypatch.setattr(ctypes.windll.user32, "SendMessageTimeoutW", fake_fn)
+    inst._broadcast_environment_change()
+    assert captured["argtypes"] is not None and len(captured["argtypes"]) == 7
+    result_ptr = captured["args"][6]
+    assert ctypes.sizeof(result_ptr._obj) == ctypes.sizeof(ctypes.c_void_p)
+
+
+def test_penna_spec_bundles_all_package_skills_and_env_example():
+    spec_text = (ROOT / "packaging" / "penna.spec").read_text(encoding="utf-8")
+    assert ".env.example" in spec_text
+    assert '"skills"' in spec_text or "'skills'" in spec_text
+    bundled_skills = sorted(p.parent.name for p in (ROOT / "src" / "penna" / "skills").glob("*/SKILL.md"))
+    assert bundled_skills == ["office-documents", "skill-creator"]
+
+
+
