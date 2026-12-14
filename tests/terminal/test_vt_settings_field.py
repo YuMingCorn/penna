@@ -135,3 +135,112 @@ async def test_bracketed_paste_into_the_field_turns_newlines_into_spaces_and_nev
         await page.wait(lambda: "c" in (page.field() or ""))
         assert page.editing and page.panel.field.text == "ax y zc"
         assert not page.panel.closed
+
+
+@pytest.mark.asyncio
+async def test_vt_tab_into_models_picker_commit_node_form_dirty_esc_delete_confirm_and_q_step_back(tmp_path):
+    import asyncio
+    from prompt_toolkit.application import create_app_session
+    from prompt_toolkit.input import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+
+    from penna.cli.input_layer import InputRouter
+    from penna.cli.panel import ModelNodeRow, ModelsCallbacks, ModelsSnapshot, SettingsPanel
+    from penna.model.pool import VALID_ROLES, ModelNodeConfig
+
+    from .keys import DOWN, RIGHT
+    from .vt import wait_until
+
+    nodes: dict[str, ModelNodeConfig] = {
+        "n1": ModelNodeConfig("n1", "http://127.0.0.1:8001/v1", model="m1", tier="tier1"),
+        "n2": ModelNodeConfig("n2", "http://127.0.0.1:8002/v1", model="m2", tier="tier2"),
+    }
+    routes: dict[str, str] = {"lead": "n1", "subagent": "", "classifier": "", "compact": ""}
+
+    def snap() -> ModelsSnapshot:
+        return ModelsSnapshot(
+            nodes=tuple(
+                ModelNodeRow(k, c.provider, c.tier, c.model, c.base_url,
+                             tuple(r for r in VALID_ROLES if routes.get(r) == k), scope="user", config=c)
+                for k, c in nodes.items()
+            ),
+            routes=tuple((r, routes[r]) for r in VALID_ROLES),
+        )
+
+    def on_route(role: str, node: str, scope: str):
+        routes[role] = node
+        return True, f"{role} -> {node}", "green"
+
+    def on_delete(name: str):
+        nodes.pop(name, None)
+        for r in VALID_ROLES:
+            if routes[r] == name:
+                routes[r] = ""
+        return True, f"deleted {name}", "green"
+
+    panel = SettingsPanel(
+        tab="Config",
+        views={"Status": lambda w: [], "Usage": lambda w: [], "Stats": lambda w: []},
+        rows=lambda: [],
+        on_set=lambda k, v: (True, "ok", "green"),
+        models=ModelsCallbacks(
+            snapshot=snap,
+            on_save_node=lambda c, s, o: (True, "ok", "green"),
+            on_delete_node=on_delete,
+            on_set_route=on_route,
+        ),
+    )
+
+    with create_pipe_input() as pipe:
+        class PipeRouter(InputRouter):
+            is_interactive_tty = True
+
+            def _tty_panel_sync(self, p):
+                with create_app_session(input=pipe, output=DummyOutput()):
+                    return super()._tty_panel_sync(p)
+
+        router = PipeRouter(None, workdir=tmp_path)
+        router._loop, router._started = asyncio.get_running_loop(), True
+        router._tty_session = object()
+        opened = asyncio.create_task(router.open_panel(panel))
+        try:
+            # Tab from Config into Models
+            pipe.send_text("\t")
+            assert await wait_until(lambda: panel.tab == "Models")
+
+            # Move down to subagent role (n1 -> n2 -> lead -> subagent = 3 DOWN) and commit picker on Enter
+            pipe.send_text(DOWN * 3)
+            assert await wait_until(lambda: panel.current_model_row() == ("role", "subagent"))
+            pipe.send_text(ENTER + RIGHT + ENTER)      # "" -> n1 -> commit immediately
+            assert await wait_until(lambda: routes["subagent"] == "n1" and panel.model_picking is None)
+
+            # Open inline NodeForm via `a`, dirty a field, press Esc -> dirty confirm -> y returns to Models
+            pipe.send_text("a")
+            assert await wait_until(lambda: panel.subview == "form" and panel.form is not None)
+            pipe.send_text(ENTER + "dirty-node" + ENTER)
+            assert await wait_until(lambda: panel.form is not None and panel.form.draft.name == "dirty-node")
+            pipe.send_text(ESC)
+            assert await wait_until(lambda: panel.form is not None and panel.form.confirm_discard is True, 3.0)
+            pipe.send_text("y")
+            assert await wait_until(lambda: panel.subview == "main")
+            assert not panel.closed
+
+            # Delete n2: d -> n cancels -> d -> y deletes
+            pipe.send_text("g" + DOWN)                 # top (n1) -> n2
+            assert await wait_until(lambda: panel.current_model_row() == ("node", "n2"))
+            pipe.send_text("d")
+            assert await wait_until(lambda: panel.confirm_delete == "n2")
+            pipe.send_text("n")
+            assert await wait_until(lambda: panel.confirm_delete is None)
+            assert "n2" in nodes
+            pipe.send_text("d")
+            assert await wait_until(lambda: panel.confirm_delete == "n2")
+            pipe.send_text("y")
+            assert await wait_until(lambda: "n2" not in nodes)
+
+            # q closes panel cleanly
+            pipe.send_text("q")
+            assert await asyncio.wait_for(opened, 5.0) is True
+            assert panel.closed is True
+        finally:
+            router.close()

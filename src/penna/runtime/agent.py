@@ -365,6 +365,12 @@ class RuntimeServices:
     _foreground_promoters: dict[str, Callable[[], str | None]] = _policy(Inherit.INHERIT, default_factory=dict, repr=False)
     _background_event_sink: Callable[[ev.Event], None] | None = _policy(Inherit.INHERIT, default=None, repr=False)
 
+    def __post_init__(self) -> None:
+        if getattr(self.memory_extractor, "activity_registry", None) is None:
+            self.memory_extractor.activity_registry = self.agent_registry
+        if getattr(self.hooks, "activity_registry", None) is None:
+            self.hooks.activity_registry = self.agent_registry
+
     @classmethod
     def minimal(cls, workdir: Path, model: ModelClient | None = None,
                 model_pool: ModelPool | None = None) -> RuntimeServices:
@@ -757,11 +763,35 @@ class Agent:
         """Every Sidecar state change: one record in the conversation log and a debug copy in the trace directory."""
         from ..context.precompute import SidecarState, write_sidecar_json
         from ..utils.redact import redact
+        from .agent_registry import DONE, FAILED, STOPPED
         session = self.scope.session
         session.log("sidecar", agent=self.scope.name, state=sidecar.state.value, snapshot=sidecar.snapshot,
                     error=redact(sidecar.error), reason=sidecar.reason)
         if session.trace is not None and sidecar.state is not SidecarState.PENDING:
             write_sidecar_json(session.trace.root, sidecar)
+        reg = self.services.agent_registry
+        if sidecar.state is SidecarState.PENDING:
+            if not sidecar.activity_id:
+                sidecar.activity_id = f"summary-{id(sidecar)}"
+            def _cancel_sidecar() -> None:
+                sidecar.discard("cancelled by user")
+
+            reg.register_activity(
+                sidecar.activity_id,
+                kind="summary",
+                model=sidecar.model,
+                summary=f"預先摘要 ({sidecar.snapshot} 則)",
+                cancel_fn=_cancel_sidecar,
+            )
+        elif sidecar.activity_id:
+            if sidecar.state is SidecarState.READY:
+                reg.finish_activity(sidecar.activity_id, status=DONE, summary="背景摘要就緒")
+            elif sidecar.state is SidecarState.FAILED:
+                err = redact(sidecar.error).strip().splitlines()[0][:80] if sidecar.error else "摘要失敗"
+                reg.finish_activity(sidecar.activity_id, status=FAILED, summary=err)
+            elif sidecar.state is SidecarState.DISCARDED:
+                reason = sidecar.reason.strip()[:80] if sidecar.reason else "已取消"
+                reg.finish_activity(sidecar.activity_id, status=STOPPED, summary=reason)
 
     def use_tasks(self, store: TaskStore, reminder_every: int = 3) -> None:
         from ..tools.tasks import task_reminder_hook, task_tools

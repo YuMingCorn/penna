@@ -71,17 +71,92 @@ class Result:
     error: bool = False
 
 
+def _reload_agent_defs(app: App, project: Any) -> None:
+    """重新載入 AgentDefs（含 Plugin Pack 具名代理）並同步 Agent 工具；僅在代理已啟用子代理時更新工具。"""
+    from ..runtime.agent_defs import load_agent_defs
+
+    agent = app.agent
+    services = getattr(agent, "services", None)
+    if services is None:
+        return
+    tools = getattr(getattr(agent, "scope", None), "tools", None)
+    has_subagents = (
+        getattr(services, "agent_defs", None) is not None
+        or (tools is not None and tools.get("Agent") is not None)
+    )
+    if not has_subagents:
+        return
+    trusted = getattr(project, "trusted", not bool(getattr(app.cfg, "restrict_project", False)))
+    defs = load_agent_defs(
+        project.workdir,
+        project.home,
+        trusted=trusted,
+        plugin_paths=getattr(project, "plugin_paths", ()),
+        disabled_plugins=getattr(project, "disabled_plugins", ()),
+        include_plugins=getattr(project, "include_plugins", True),
+        plugin_discovery=getattr(project, "plugin_discovery", None),
+    )
+    max_turns = int(getattr(app.cfg, "subagent_max_turns", 50) or 50)
+    if callable(getattr(agent, "enable_subagents", None)):
+        agent.enable_subagents(max_turns, defs)
+    else:
+        services.agent_defs = defs
+
+
+def _settings_reload_inputs(project: Any) -> tuple[tuple[Path, ...], tuple[str, ...], tuple[str, ...]] | None:
+    """設定檔目前的 skillPaths / pluginPaths / disabledPlugins。設定檔無法讀取時回 None：沿用原設定。"""
+    workdir = getattr(project, "workdir", None)
+    if workdir is None:
+        return None
+    try:
+        settings = load_settings(workdir, getattr(project, "home", None))
+    except (OSError, ValueError):
+        return None
+    if settings.unreadable:
+        return None
+    skill_paths = (
+        tuple(Path(p).expanduser() for p in settings.skill_paths)
+        if not settings.errors
+        else tuple(getattr(project, "skill_paths", ()))
+    )
+    return skill_paths, settings.plugin_paths, settings.disabled_plugins
+
+
+def _settings_skill_paths(project: Any) -> tuple[Path, ...] | None:
+    """設定檔目前的 skillPaths（和啟動時一樣展開 ~）。設定檔讀不了或有錯時回 None：沿用專案載入時的位置，
+    不會因為一個寫到一半的設定檔就把額外的 Skill 丟掉。"""
+    loaded = _settings_reload_inputs(project)
+    return None if loaded is None else loaded[0]
+
+
 def refresh_project(app: App) -> bool:
-    """說明檔、SKILL.md 或設定檔的 skillPaths 有變就重新載入專案，新的 Skill 馬上能用；只印出這次新出現的讀取問題。
+    """說明檔、SKILL.md、Plugin Packs 或設定檔有變就重新載入專案，新的 Skill 與 Agent 馬上能用；只印出這次新出現的讀取問題。
     也把內建指令加上 /<skill> 同步到輸入框的補全清單。回傳是否重新載入。"""
     project = app.agent.services.project
     if project is None:
         return False
-    wanted = _settings_skill_paths(project)
-    stale = project.is_stale() if wanted is None else project.is_stale(skill_paths=wanted)
+    loaded = _settings_reload_inputs(project)
+    if loaded is None:
+        stale = project.is_stale()
+    else:
+        skill_paths, plugin_paths, disabled_plugins = loaded
+        stale = project.is_stale(
+            skill_paths=skill_paths,
+            plugin_paths=plugin_paths,
+            disabled_plugins=disabled_plugins,
+        )
     if stale:
-        fresh = project.reloaded() if wanted is None else project.reloaded(skill_paths=wanted)
+        if loaded is None:
+            fresh = project.reloaded()
+        else:
+            skill_paths, plugin_paths, disabled_plugins = loaded
+            fresh = project.reloaded(
+                skill_paths=skill_paths,
+                plugin_paths=plugin_paths,
+                disabled_plugins=disabled_plugins,
+            )
         app.agent.use_project(fresh)
+        _reload_agent_defs(app, fresh)
         console = getattr(app, "console", None)
         if console is not None:
             for err in fresh.errors:
@@ -90,21 +165,6 @@ def refresh_project(app: App) -> bool:
         project = fresh
     sync_slash_commands(app, project)
     return stale
-
-
-def _settings_skill_paths(project: Any) -> tuple[Path, ...] | None:
-    """設定檔目前的 skillPaths（和啟動時一樣展開 ~）。設定檔讀不了或有錯時回 None：沿用專案載入時的位置，
-    不會因為一個寫到一半的設定檔就把額外的 Skill 丟掉。"""
-    workdir = getattr(project, "workdir", None)
-    if workdir is None:
-        return None
-    try:
-        settings = load_settings(workdir, getattr(project, "home", None))
-    except (OSError, ValueError):
-        return None
-    if settings.errors:
-        return None
-    return tuple(Path(p).expanduser() for p in settings.skill_paths)
 
 
 def all_slash_commands(project: ProjectContext | None) -> list[tuple[str, str]]:
@@ -985,15 +1045,15 @@ async def _reprobe_node(app: App, model: Any) -> None:
                           soft_wrap=True)
 
 
-_MODEL_ADD_USAGE = ("用法：/model add <節點名稱> <位址> [模型名稱] [primary|fast|low] "
+_MODEL_ADD_USAGE = ("用法：/model add <節點名稱> <位址> [模型名稱] [tier1|tier2] "
                     "[--provider openai|anthropic|gemini|codex] [--key-env 環境變數名稱 | --api-key 金鑰] [--ctx 視窗tokens] "
                     "[--engine 引擎] [--timeout 秒] [--scope user|project|local]\n"
                     "寫入哪一層：預設 user（~/.penna/settings.json，每個專案都用得到）；project 是專案共用的設定，local 只在這台機器的這個專案。\n"
-                    "互動模式下只打 /model add（不帶參數）會一步步問。\n"
+                    "互動模式下只打 /model add（不帶參數）會開啟節點表單（或逐步提問）。\n"
                     "本機範例：\n"
                     "  Ollama：/model add ollama http://127.0.0.1:11434/v1 qwen2.5-coder:32b\n"
                     "  vLLM / LM Studio / llama.cpp：/model add local http://127.0.0.1:8000/v1 "
-                    "Qwen/Qwen2.5-Coder-32B-Instruct primary\n"
+                    "Qwen/Qwen2.5-Coder-32B-Instruct tier1\n"
                     "雲端範例（位址寫 - 表示用官方端點）：\n"
                     "  Anthropic：/model add claude - claude-sonnet-4-5 --provider anthropic --key-env ANTHROPIC_API_KEY\n"
                     "  Gemini：/model add gemini - gemini-2.5-pro --provider gemini --key-env GEMINI_API_KEY\n"
@@ -1070,9 +1130,65 @@ def _key_label(ncfg: Any) -> str:
     return mask_api_key(ncfg.api_key) or "—"
 
 
+CLASSIFIER_DISABLED_JUDGES_REASON = "auto 模式：llm_judges_enabled 未啟用（請至使用者設定開啟），改回詢問"
+CLASSIFIER_UNAVAILABLE_ROUTE_REASON = "auto 模式：未設定或無可用的分類器路由，改回詢問"
+
+
+def _classifier_timeout(app: App) -> float:
+    from ..context.config import Config
+
+    val = getattr(app.cfg, "classifier_timeout", None)
+    if val is None:
+        val = getattr(getattr(app.agent, "config", None), "classifier_timeout", None)
+    return float(val) if val is not None else float(Config.classifier_timeout)
+
+
+def resolve_classifier_model(pool: Any, cfg: Any, *, rep_cfg: Any = None) -> Any | None:
+    """Resolve the runtime classifier model.
+
+    Precedence: explicit `models.routing.classifier` Role Route > legacy `cfg.classifier_model` > pool fallback.
+    """
+    if pool is None or not getattr(pool, "is_configured", False):
+        return None
+    explicit = (pool.routing.get("classifier") or "").strip() if hasattr(pool, "routing") else ""
+    if explicit and explicit in getattr(pool, "models", {}):
+        return pool.for_role("classifier")
+    legacy = (getattr(cfg, "classifier_model", "") or "").strip() if cfg is not None else ""
+    lead_model = pool.for_role("lead")
+    lead_name = getattr(lead_model, "name", "") or (getattr(cfg, "model", "") if cfg is not None else "")
+    if legacy and legacy != lead_name:
+        from ..model.providers import make_model
+
+        base_lead = getattr(lead_model, "base", lead_model)
+        target_base_url = getattr(base_lead, "base_url", "") or (getattr(cfg, "base_url", "") if cfg is not None else "")
+        for attached in getattr(pool, "attached", ()):
+            if getattr(attached, "name", "") == legacy and getattr(attached, "base_url", "") == target_base_url:
+                return attached
+        effective_rep = rep_cfg if rep_cfg is not None else getattr(pool, "repetition_config", None)
+        inline_tc = (getattr(cfg, "inline_tool_calls", getattr(pool, "inline_tool_calls", True))
+                     if cfg is not None else getattr(pool, "inline_tool_calls", True))
+        clf_model = make_model(
+            getattr(base_lead, "provider", "") or (getattr(cfg, "provider", "") if cfg is not None else ""),
+            base_url=target_base_url,
+            api_key=getattr(base_lead, "api_key", "") or (getattr(cfg, "api_key", "") if cfg is not None else ""),
+            model=legacy,
+            temperature=0.0,
+            max_concurrency=getattr(base_lead, "concurrency_setting", None),
+            engine=getattr(base_lead, "engine", getattr(cfg, "engine", "auto") if cfg is not None else "auto"),
+            repetition_config=effective_rep,
+            inline_tool_calls=inline_tc,
+        )
+        pool.attach(clf_model)
+        return clf_model
+    return pool.for_role("classifier")
+
+
 def _sync_agent_models(app: App, reason: str = "/model") -> None:
     """同步 agent.scope.model、classifier、sidecar 與 cfg，支援從空池新增第一個節點或刪光全部節點。"""
     pool = app.agent.services.model_pool
+    perms = getattr(app.agent.services, "permissions", None)
+    judges_on = bool(getattr(app.cfg, "llm_judges_enabled", False)
+                     or getattr(getattr(app.agent, "config", None), "llm_judges_enabled", False))
     if pool.is_configured:
         new_lead = pool.for_role("lead")
         if app.agent.scope.model is not new_lead:
@@ -1081,21 +1197,27 @@ def _sync_agent_models(app: App, reason: str = "/model") -> None:
         if app.cfg is not None:
             app.cfg.base_url = getattr(new_lead, "base_url", "") or getattr(app.cfg, "base_url", "")
             app.cfg.model = getattr(new_lead, "name", "") or getattr(app.cfg, "model", "")
-        perms = getattr(app.agent.services, "permissions", None)
         if perms is not None:
-            judges_on = bool(getattr(app.cfg, "llm_judges_enabled", False))
             if not judges_on:
                 perms.classifier = None
+                perms.classifier_disabled_reason = CLASSIFIER_DISABLED_JUDGES_REASON
             else:
-                clf_model = pool.for_role("classifier")
-                if perms.classifier is not None:
+                clf_model = resolve_classifier_model(pool, app.cfg)
+                timeout = _classifier_timeout(app)
+                if clf_model is None:
+                    perms.classifier = None
+                    perms.classifier_disabled_reason = CLASSIFIER_UNAVAILABLE_ROUTE_REASON
+                elif perms.classifier is not None:
                     perms.classifier.model = clf_model
+                    perms.classifier.timeout = timeout
+                    perms.classifier_disabled_reason = ""
                 else:
                     from ..model.classifier import PermissionClassifier
 
-                    timeout = getattr(app.cfg, "classifier_timeout", 20.0) if app.cfg is not None else 20.0
                     perms.classifier = PermissionClassifier(clf_model, timeout=timeout, pool=pool)
                     perms.classifier.on_usage = lambda p, c: app.agent.scope.usage.root().child("classifier").call(p, c)
+                    perms.classifier.activity_registry = app.agent.services.agent_registry
+                    perms.classifier_disabled_reason = ""
     else:
         if app.agent.scope.model is not None:
             app.agent.discard_sidecar(reason)
@@ -1103,9 +1225,11 @@ def _sync_agent_models(app: App, reason: str = "/model") -> None:
         if app.cfg is not None:
             app.cfg.base_url = ""
             app.cfg.model = ""
-        perms = getattr(app.agent.services, "permissions", None)
-        if perms is not None and perms.classifier is not None:
+        if perms is not None:
             perms.classifier = None
+            perms.classifier_disabled_reason = (
+                CLASSIFIER_DISABLED_JUDGES_REASON if not judges_on else CLASSIFIER_UNAVAILABLE_ROUTE_REASON
+            )
     refresh_screen(app)
 
 
@@ -1165,7 +1289,7 @@ async def _probe_infos(app: App, names: list[str]) -> dict[str, Any]:
 
 async def _probe_nodes(app: App, names: list[str]) -> Result:
     """/model test（或 probe）：不給名稱就探測全部節點，給了名稱只探測那幾個。"""
-    from .model_manager import probe_status
+    from .panel import probe_status
 
     pool, c = app.agent.services.model_pool, app.console
     if not pool.models and not names:
@@ -1387,7 +1511,7 @@ def _node_presets() -> tuple[Any, ...]:
             provider=LOCAL_PROVIDER,
             base_url="",
             model="",
-            tier="fast",
+            tier="tier2",
             auth_mode="none",
             api_key_env="",
             default_name="custom",
@@ -1395,7 +1519,7 @@ def _node_presets() -> tuple[Any, ...]:
     )
 
 
-_TIER_CHOICES = (("primary", "主模型"), ("fast", "快速模型"), ("low", "輕量備用"))
+_TIER_CHOICES = (("tier1", "主力模型（優先）"), ("tier2", "輕量／輔助溢流模型"))
 
 
 class _AddCancelled(Exception):
@@ -1502,7 +1626,7 @@ async def _guided_model_add(app: App, scope: str) -> None:
                 else "留空自動偵測")
         model = await _ask_step(layer.ask_text, f"模型名稱（{example}{hint}）", default="")
         tier = await _ask_step(layer.ask_choice, f"層級（{_ADD_KEYS_HINT}）",
-                               [Choice(t, t, d) for t, d in _TIER_CHOICES], default="fast")
+                               [Choice(t, t, d) for t, d in _TIER_CHOICES], default="tier1")
         if tier not in {t for t, _ in _TIER_CHOICES}:
             raise _AddCancelled
         key_env = await _ask_key_env(app, preset)
@@ -1547,6 +1671,10 @@ async def _panel_model_add(app: App, scope: str, edit: str = "") -> bool:
         return False
     c, pool = app.console, app.agent.services.model_pool
     targets = {s: str(_scope_path(app, s)) for s in SCOPES}
+    try:
+        loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
     if edit and edit in pool.configs:
         panel = NodeForm(
             draft_from_node(pool.configs[edit]),
@@ -1555,6 +1683,8 @@ async def _panel_model_add(app: App, scope: str, edit: str = "") -> bool:
             existing=set(pool.configs),
             scope=scope,
             targets=targets,
+            probe_config=lambda ncfg: _probe_node_config(app, ncfg),
+            loop=loop,
         )
     else:
         panel = NodeForm(
@@ -1563,6 +1693,8 @@ async def _panel_model_add(app: App, scope: str, edit: str = "") -> bool:
             existing=set(pool.configs),
             scope=scope,
             targets=targets,
+            probe_config=lambda ncfg: _probe_node_config(app, ncfg),
+            loop=loop,
         )
     if not await opener(panel):
         return False
@@ -1575,44 +1707,62 @@ async def _panel_model_add(app: App, scope: str, edit: str = "") -> bool:
     return True
 
 
-def _model_snapshot(app: App) -> Any:
+def _scope_paths_map(app: App) -> dict[str, Path]:
+    return {s: _scope_path(app, s) for s in SCOPES}
+
+
+def _models_snapshot(app: App) -> Any:
+    from ..context.settings import node_owning_scope
     from ..model.pool import VALID_ROLES
-    from .model_manager import NodeRow, Snapshot
+    from .panel import ModelNodeRow, ModelsSnapshot, probe_status
 
     pool = app.agent.services.model_pool
-    nodes = tuple(
-        NodeRow(
+    scope_paths = _scope_paths_map(app)
+    workdir = app.agent.scope.workdir
+    lead_name = pool.lead_node_name()
+    nodes = []
+    for nname, ncfg in pool.configs.items():
+        if nname not in pool.models:
+            continue
+        m = pool.models[nname]
+        slots, slot_source = pool.node_slot_info(nname)
+        last_probe = getattr(m, "last_probe", None)
+        status = probe_status(last_probe) if last_probe is not None else pool.circuit_label(nname)
+        roles = tuple(
+            r for r in VALID_ROLES
+            if (r == "lead" and lead_name == nname) or (r != "lead" and (pool.routing.get(r) or "") == nname)
+        )
+        owning = node_owning_scope(nname, workdir, scope_paths=scope_paths) or ""
+        nodes.append(ModelNodeRow(
             name=nname,
             provider=ncfg.provider,
             tier=ncfg.tier,
-            model=pool.models[nname].name or ncfg.model or "",
-            url=mask_url_password(pool.models[nname].base_url or ncfg.base_url),
-            roles=tuple(r for r in VALID_ROLES if pool.role_node_name(r) == nname),
-            status=pool.circuit_label(nname),
+            model=getattr(m, "name", "") or ncfg.model or "",
+            url=mask_url_password(getattr(m, "base_url", "") or ncfg.base_url),
+            roles=roles,
+            status=status,
+            slots=slots,
+            slot_source=slot_source,
+            scope=owning,
             config=ncfg,
-        )
-        for nname, ncfg in pool.configs.items()
-        if nname in pool.models
-    )
+        ))
     routes = tuple(
-        (r, (pool.lead_node_name() if r == "lead" else pool.routing.get(r)))
+        (r, (lead_name if r == "lead" else (pool.routing.get(r) or "")))
         for r in VALID_ROLES
     )
-    return Snapshot(nodes=nodes, routes=routes)
+    return ModelsSnapshot(nodes=tuple(nodes), routes=routes)
 
 
 async def _probe_node_config(app: App, ncfg: Any) -> Any:
-    """探測面板草稿中的單一節點：未變更的既有節點直接刷新，新增或修改中的節點建立暫時客戶端探測後關閉。"""
+    """唯讀探測單一節點設定（絕不先修改 live ModelPool，由呼叫端驗證 generation 後才套用）。"""
     from ..model.pool import node_base_url, resolve_api_key
     from ..model.providers import make_model
+    from .panel import config_fingerprint
 
     pool = app.agent.services.model_pool
     existing_cfg = pool.configs.get(ncfg.name)
     existing_model = pool.models.get(ncfg.name)
-    if existing_cfg == ncfg and existing_model is not None:
-        refresh = getattr(existing_model, "refresh_probe", None)
-        if refresh is not None:
-            return await refresh()
+    if existing_cfg is not None and config_fingerprint(existing_cfg) == config_fingerprint(ncfg) and existing_model is not None:
         probe_fn = getattr(existing_model, "probe_engine", None)
         if probe_fn is not None:
             return await probe_fn()
@@ -1641,103 +1791,193 @@ async def _probe_node_config(app: App, ncfg: Any) -> Any:
             await aclose()
 
 
-def _apply_model_draft_changes(app: App, changes: Any) -> None:
-    """一次原子套用 ModelManagerPanel 回傳的 ModelDraftChanges 到指定範圍與執行中的 ModelPool。"""
-    from ..context.settings import remove_local_node, save_local_node, save_local_routing
+def _apply_node_probe(app: App, name: str, ncfg: Any, info: Any) -> None:
+    """Apply a fresh probe result to live ModelPool only if the node config still matches."""
+    from ..model.dialect import EngineProbe
+    from .panel import config_fingerprint
+
+    pool = app.agent.services.model_pool
+    cur_cfg = pool.configs.get(name)
+    if cur_cfg is None or config_fingerprint(cur_cfg) != config_fingerprint(ncfg):
+        return
+    model = pool.models.get(name)
+    if model is None:
+        return
+    apply_fn = getattr(model, "apply_probe", None)
+    if callable(apply_fn) and isinstance(info, EngineProbe):
+        apply_fn(info)
+    if getattr(info, "healthy", False):
+        pool.breaker(name).success()
+
+
+def _save_model_node_instant(app: App, ncfg: Any, scope: str, original_name: str = "") -> tuple[bool, str, str]:
+    """Validate, atomically persist one node to `scope`, and sync live ModelPool (rollback-safe on disk failure)."""
+    from ..context.settings import rename_node_across_scopes, save_local_node
     from ..model.pool import VALID_ROLES
 
-    pool, c = app.agent.services.model_pool, app.console
-    scope = changes.scope
+    pool = app.agent.services.model_pool
+    clean_cfg, key_err, key_warn = _store_node_key(app, ncfg)
+    if key_err:
+        return False, key_err, "red"
     path = _scope_path(app, scope)
+    scope_paths = _scope_paths_map(app)
+    node_dict = clean_cfg.to_dict()
+    shadow = _node_shadow(app, clean_cfg.name, scope, node_dict)
 
-    # 先處理所有新增／修改節點的 API key（只進 ~/.penna/.env），任一失敗先停下避免半套寫入
-    prepared: dict[str, Any] = {}
-    key_warnings: list[str] = []
-    for name in (*changes.added, *changes.updated):
-        ncfg = changes.nodes[name]
-        clean_cfg, key_err, key_warn = _store_node_key(app, ncfg)
-        if key_err:
-            c.print(Text(key_err, style="red"), soft_wrap=True)
-            return
-        prepared[name] = clean_cfg
-        if key_warn:
-            key_warnings.append(key_warn)
+    if original_name and original_name != clean_cfg.name:
+        ok, err = rename_node_across_scopes(
+            original_name, clean_cfg.name, node_dict, scope, app.agent.scope.workdir, scope_paths=scope_paths,
+        )
+        if not ok:
+            return False, f"儲存節點失敗：{err}", "red"
+    else:
+        if not save_local_node(path, clean_cfg.name, node_dict):
+            return False, f"無法寫入 {scope} 設定檔：{path}", "red"
 
-    # 1. 套用刪除
-    removed_key_vars: list[tuple[str, str]] = []
-    for name in changes.deleted:
-        old_cfg = pool.configs.get(name)
-        if old_cfg is not None and old_cfg.api_key_env:
-            removed_key_vars.append((name, old_cfg.api_key_env))
-        remove_local_node(path, name)
-        pool.remove_node(name)
+    if shadow:
+        return True, f"已寫入 {scope}；{shadow}（本次對話沿用生效的設定）", "yellow"
 
-    # 2. 套用新增與更新
-    warned = len(pool.warnings)
-    for name in (*changes.added, *changes.updated):
-        pool.add_node(prepared[name])
-        save_local_node(path, name, pool.configs[name].to_dict())
-    for warning in pool.warnings[warned:]:
-        c.print(Text(warning, style="yellow"), soft_wrap=True)
+    if original_name and original_name != clean_cfg.name:
+        repointed = [r for r in VALID_ROLES if pool.routing.get(r) == original_name]
+        pool.add_node(clean_cfg)
+        for r in repointed:
+            pool.routing.set(r, clean_cfg.name)
+        if not _node_still_defined(app, original_name, scope):
+            pool.remove_node(original_name)
+    else:
+        pool.add_node(clean_cfg)
+        if not pool.routing.lead:
+            pool.routing.set("lead", clean_cfg.name)
 
-    # 3. 清理已不再使用的節點金鑰變數
-    for name, key_var in removed_key_vars:
-        if key_var == node_key_env_name(name):
-            c.print(Text(_forget_node_key(app, key_var), style="dim"), soft_wrap=True)
+    _sync_agent_models(app, "/settings models")
+    if key_warn:
+        return True, f"已儲存節點 {clean_cfg.name}（{scope}）；{key_warn}", "yellow"
+    return True, f"已儲存節點 {clean_cfg.name}（{scope}）", "green"
 
-    # 4. 套用角色分流
+
+def _inspect_model_delete(app: App, name: str) -> tuple[str, list[tuple[str, str]]]:
+    """Inspect owning scope and all `(scope, role)` routes across all scopes & live pool referencing `name`."""
+    from ..context.settings import find_node_route_references, node_owning_scopes
+    from ..model.pool import VALID_ROLES
+
+    scope_paths = _scope_paths_map(app)
+    workdir = app.agent.scope.workdir
+    owners = node_owning_scopes(name, workdir, scope_paths=scope_paths)
+    owning_scope = owners[-1] if owners else ""
+    if len(owners) > 1:
+        # Deleting the highest-precedence override reveals a lower-scope node; routes stay valid
+        return owning_scope, []
+    refs: list[tuple[str, str]] = list(find_node_route_references(name, workdir, scope_paths=scope_paths))
+    seen_roles = {role for _, role in refs}
+    pool = app.agent.services.model_pool
     for role in VALID_ROLES:
-        target = (changes.routes.get(role) or "").strip()
-        if target and target not in pool.models:
-            target = ""
-        pool.routing.set(role, target)
-        save_local_routing(path, role, target)
-
-    # 5. 同步執行中的主模型與分類器
-    _sync_agent_models(app, "/model")
-    for warn in key_warnings:
-        c.print(Text(warn, style="yellow"), soft_wrap=True)
-
-    summary_bits: list[str] = []
-    if changes.added:
-        summary_bits.append(f"新增 {', '.join(changes.added)}")
-    if changes.updated:
-        summary_bits.append(f"更新 {', '.join(changes.updated)}")
-    if changes.deleted:
-        summary_bits.append(f"移除 {', '.join(changes.deleted)}")
-    route_desc = "、".join(f"{r}→{changes.routes.get(r) or '未指派'}" for r in VALID_ROLES)
-    summary_bits.append(f"分流（{route_desc}）")
-    c.print(Text(f"已套用模型設定（{scope}：{path}）：{'；'.join(summary_bits)}", style="green"), soft_wrap=True)
-    if not pool.is_configured:
-        c.print(Text("目前沒有設定任何模型節點；輸入 /model 可再新增節點。", style="dim"))
+        if (pool.routing.get(role) or "") == name and role not in seen_roles:
+            refs.append((owning_scope or "session", role))
+    return owning_scope, refs
 
 
-async def _panel_model_manage(app: App) -> bool:
-    """不帶參數的 /model：開啟單一面板草稿編輯器（不中途關閉重開），按 Ctrl+S 後一次原子套用變更。"""
-    from .model_manager import ModelDraftChanges, ModelManagerPanel
+def _delete_model_node_instant(app: App, name: str) -> tuple[bool, str, str]:
+    """Atomically delete `name` from its owning scope, sweep dangling routes across all scopes, and sync ModelPool."""
+    from ..context.settings import delete_node_across_scopes
+    from ..model.pool import ModelPool
 
-    opener = getattr(app.input_layer, "open_panel", None)
-    if opener is None:
-        return False
-    panel = ModelManagerPanel(
-        lambda: _model_snapshot(app),
-        lambda names: _probe_infos(app, names),
-        asyncio.get_running_loop(),
-        scope=MODEL_SCOPE_DEFAULT,
-        targets={s: str(_scope_path(app, s)) for s in SCOPES},
-        probe_config=lambda ncfg: _probe_node_config(app, ncfg),
+    pool = app.agent.services.model_pool
+    scope_paths = _scope_paths_map(app)
+    workdir = app.agent.scope.workdir
+    res = delete_node_across_scopes(name, workdir, scope_paths=scope_paths)
+    if not res.ok:
+        return False, f"刪除節點 {name} 失敗：{res.error}", "red"
+
+    if res.still_defined_in is not None:
+        fresh_settings = load_settings(workdir, restrict_project=bool(getattr(app.cfg, "restrict_project", False)))
+        if app.cfg is not None:
+            rebuilt = ModelPool.from_settings(fresh_settings, app.cfg)
+            if name in rebuilt.configs:
+                pool.add_node(rebuilt.configs[name])
+        _sync_agent_models(app, "/settings models delete")
+        return True, f"已從 {res.deleted_from} 移除 {name}（改由 {res.still_defined_in} 範圍的同名節點生效）", "yellow"
+
+    old_cfg = pool.configs.get(name)
+    key_var = old_cfg.api_key_env if old_cfg is not None else ""
+    pool.remove_node(name)
+    _sync_agent_models(app, "/settings models delete")
+    if key_var and key_var == node_key_env_name(name):
+        _forget_node_key(app, key_var)
+
+    cleared_text = (
+        f"（已清除懸空路由：{'、'.join(f'{sc}:{r}' for sc, r in res.cleared_routes)}）"
+        if res.cleared_routes else ""
     )
-    if not await opener(panel):
-        return False
-    if isinstance(panel.result, ModelDraftChanges):
-        _apply_model_draft_changes(app, panel.result)
-    return True
+    where = f"（{res.deleted_from}）" if res.deleted_from else ""
+    if not pool.is_configured or not pool.routing.lead:
+        return True, f"已刪除節點 {name}{where}{cleared_text}；注意：lead 目前未指派", "yellow"
+    return True, f"已刪除節點 {name}{where}{cleared_text}", "green"
+
+
+CLASSIFIER_FAIL_CLOSED_REMINDER = (
+    "提醒：llm_judges_enabled 目前關閉，請至使用者層 Config 分頁開啟後才啟用 auto 模式與 prompt hook"
+)
+
+
+def _set_model_route_instant(app: App, role: str, node_name: str, scope: str) -> tuple[bool, str, str]:
+    """Atomically save one Role Route to `scope` and sync live ModelPool (strict ADR 0005 fail-closed)."""
+    from ..context.settings import save_local_routing
+    from ..model.pool import VALID_ROLES
+    from .panel import AUTO_ROUTE_LABEL, UNASSIGNED
+
+    if role not in VALID_ROLES:
+        return False, f"未知角色 {role!r}", "red"
+    pool = app.agent.services.model_pool
+    target = (node_name or "").strip()
+    if target and target not in pool.models:
+        return False, f"找不到節點 {target!r}", "red"
+    path = _scope_path(app, scope)
+    if not save_local_routing(path, role, target):
+        return False, f"無法寫入 {scope} 設定檔：{path}", "red"
+    if target:
+        shadow = _route_shadow(app, role, scope, target)
+        if shadow:
+            return True, f"已寫入 {scope}；{shadow}（本次對話分流未變）", "yellow"
+
+    pool.routing.set(role, target)
+    if role in ("lead", "compact"):
+        app.agent.discard_sidecar(f"/settings route {role}")
+    _sync_agent_models(app, f"/settings route {role}")
+
+    shown = target or (UNASSIGNED if role == "lead" else AUTO_ROUTE_LABEL)
+    judges_on = bool(getattr(app.cfg, "llm_judges_enabled", False)
+                     or getattr(getattr(app.agent, "config", None), "llm_judges_enabled", False))
+    if role == "classifier" and target and not judges_on:
+        return True, f"已將 classifier 設為 {shown}（{scope}）；{CLASSIFIER_FAIL_CLOSED_REMINDER}", "yellow"
+    return True, f"已將 {role} 設為 {shown}（{scope}）", "green"
+
+
+def _build_models_callbacks(app: App) -> Any:
+    from .panel import ModelsCallbacks
+
+    try:
+        loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+    return ModelsCallbacks(
+        snapshot=lambda: _models_snapshot(app),
+        on_save_node=lambda cfg, scope, orig: _save_model_node_instant(app, cfg, scope, orig),
+        on_delete_node=lambda name: _delete_model_node_instant(app, name),
+        on_set_route=lambda role, node, scope: _set_model_route_instant(app, role, node, scope),
+        inspect_delete=lambda name: _inspect_model_delete(app, name),
+        probe_node=lambda _name, cfg: _probe_node_config(app, cfg),
+        apply_probe=lambda name, cfg, info: _apply_node_probe(app, name, cfg, info),
+        probe_config=lambda cfg: _probe_node_config(app, cfg),
+        targets={s: str(_scope_path(app, s)) for s in SCOPES},
+        loop=loop,
+        default_scope=MODEL_SCOPE_DEFAULT,
+    )
 
 
 @command("/model", "[名稱]", "顯示或切換模型", "config")
 async def cmd_model(app: App, args: str) -> Result | None:
     from ..context.config import LOCAL_PROVIDER
-    from ..model.pool import ModelNodeConfig, VALID_ROLES
+    from ..model.pool import ModelNodeConfig, VALID_ROLES, parse_tier_hint
     from ..context.settings import save_local_routing
 
     raw = args.strip()
@@ -1754,7 +1994,7 @@ async def cmd_model(app: App, args: str) -> Result | None:
             return Result(error=True)
         parts = [parts[0], *words]
 
-    if sub == "" and _can_prompt(app) and await _panel_model_manage(app):
+    if sub == "" and _can_prompt(app) and await open_settings(app, "Models"):
         return Result()
     if sub in ("", "list"):
         _print_model_table(app)
@@ -1785,7 +2025,14 @@ async def cmd_model(app: App, args: str) -> Result | None:
                 return Result()
             nurl = ""
         nmodel = positional[2] if len(positional) >= 3 else ""
-        ntier = positional[3] if len(positional) >= 4 else "fast"
+        if len(positional) >= 4:
+            parsed_tier = parse_tier_hint(positional[3])
+            if parsed_tier is None:
+                c.print(Text(f"未知層級 {positional[3]!r}；可用 tier1、tier2（相容 primary、fast、low）", style="yellow"))
+                return Result()
+            ntier = parsed_tier
+        else:
+            ntier = "tier1"
         await _register_node(app, scope, ModelNodeConfig(name=nname, base_url=nurl, model=nmodel, tier=ntier, **opts))
         return Result()
 
@@ -1818,14 +2065,13 @@ async def cmd_model(app: App, args: str) -> Result | None:
         node_name, new_model = pool.switch_role(role, target)
         if role in ("lead", "compact"):   # 背景摘要用的是這兩個角色的模型
             app.agent.discard_sidecar(f"/model route {role}")
-        if role == "lead":
-            app.agent.scope.model = new_model
-        elif role == "classifier" and app.agent.services.permissions.classifier is not None:
-            app.agent.services.permissions.classifier.model = new_model
+        _sync_agent_models(app, f"/model route {role}")
         saved = save_local_routing(path, role, node_name)
         note = f"（已寫入 {scope}：{path}）" if saved else "（僅本次對話有效）"
         c.print(Text(f"已將角色 {role} 分流至節點 {node_name}（{new_model.name or mask_url_password(new_model.base_url)}）{note}",
                      style="green"))
+        if role == "classifier" and not bool(getattr(app.cfg, "llm_judges_enabled", False)):
+            c.print(Text(CLASSIFIER_FAIL_CLOSED_REMINDER, style="yellow"), soft_wrap=True)
         await _reprobe_node(app, new_model)
         return Result()
 
@@ -2378,6 +2624,7 @@ _SOURCE_LABELS = {
     "gemini_project": "專案 (.gemini)",
     "gemini_personal": "個人 (.gemini)",
     "extra": "skillPaths",
+    "plugin": "外掛套件",
     "bundled": "內建",
 }
 
@@ -2561,6 +2808,232 @@ def cmd_skills(app: App, args: str) -> Result | None:
     _print_all(app, parts)
 
 
+PLUGINS_USAGE = "用法：/plugins [list | add <git 網址|owner/repo|本機資料夾> [--force] | remove <前綴>]"
+_PLUGIN_SOURCE_LABELS = {
+    "penna_plugins": "penna",
+    "plugin_paths": "path",
+    "claude_installed": "claude",
+}
+
+
+def _parse_plugin_tokens(rest: str) -> tuple[list[str], bool]:
+    import shlex
+
+    tokens = [t[1:-1] if len(t) >= 2 and t[0] == t[-1] and t[0] in "\"'" else t
+              for t in shlex.split(rest, posix=False)]
+    force = "--force" in tokens
+    words = [t for t in tokens if t != "--force"]
+    return words, force
+
+
+def _reload_plugins_live(app: App) -> Any:
+    """強制重新讀取使用者設定、ProjectContext、AgentDefs 與斜線補全，回傳最新 PluginDiscoveryResult。"""
+    from ..context.plugins import PluginDiscoveryResult, discover_plugins
+
+    project = app.agent.services.project
+    home = getattr(project, "home", None) if project is not None else None
+    workdir = getattr(project, "workdir", None) or app.agent.scope.workdir
+    restricted = bool(getattr(app.cfg, "restrict_project", False))
+    settings = load_settings(workdir, home=home, restrict_project=restricted)
+    if project is not None:
+        fresh = project.reloaded(
+            skill_paths=settings.skill_paths if not settings.unreadable else None,
+            plugin_paths=settings.plugin_paths,
+            disabled_plugins=settings.disabled_plugins,
+        )
+        app.agent.use_project(fresh)
+        _reload_agent_defs(app, fresh)
+        sync_slash_commands(app, fresh)
+        return fresh.plugin_discovery or PluginDiscoveryResult()
+    return discover_plugins(
+        home=home,
+        plugin_paths=settings.plugin_paths,
+        disabled_plugins=settings.disabled_plugins,
+    )
+
+
+def _print_plugins_summary(console: Console, discovery: Any) -> None:
+    packs = getattr(discovery, "packs", ())
+    notices = getattr(discovery, "notices", ())
+    if not packs:
+        console.print(
+            "尚未載入任何 Plugin Pack（可放在 ~/.penna/plugins/、使用者 settings.json 的 pluginPaths，"
+            "或用 penna plugin add <git 網址|本機資料夾> 安裝）"
+        )
+    else:
+        enabled_n = sum(1 for p in packs if p.enabled)
+        rows = []
+        for p in packs:
+            status = Text("啟用", style="green") if p.enabled else Text("停用", style="dim")
+            src = _PLUGIN_SOURCE_LABELS.get(p.source, p.source)
+            codes = sorted({n.code for n in p.notices if n.code})
+            rows.append([
+                p.prefix,
+                status,
+                src,
+                str(len(p.skills)),
+                str(len(p.agents)),
+                ", ".join(codes) if codes else "—",
+            ])
+        console.print(section(
+            console,
+            f"Plugin Packs（{len(packs)} 套，{enabled_n} 啟用）",
+            data_table(["前綴", "狀態", "來源", "Skills", "Agents", "通知"], rows, align="left", wrap_columns=(5,)),
+            subtitle=PLUGINS_USAGE,
+        ))
+    for n in notices:
+        if n.code in ("skipped:hooks", "skipped:mcpServers", "skipped:scope", "collision") or n.code.startswith("security:") or n.severity == "error":
+            style = "red" if n.severity == "error" else ("yellow" if n.severity == "warning" else "dim")
+            console.print(Text(f"· [{n.code}] {n.message}", style=style), soft_wrap=True)
+
+
+def _plugins_add_core(console: Console, rest: str, *, home: Path | None = None) -> tuple[Any | None, bool]:
+    from ..context.plugins import PluginInstallError, default_plugins_dir, install_plugin_pack
+
+    try:
+        words, force = _parse_plugin_tokens(rest)
+        if len(words) != 1:
+            console.print(Text(PLUGINS_USAGE, style="yellow"))
+            return None, True
+        dest = default_plugins_dir(home)
+        pack = install_plugin_pack(words[0], dest, force=force)
+    except (ValueError, PluginInstallError, OSError) as e:
+        console.print(Text(str(e), style="red"), soft_wrap=True)
+        return None, True
+    console.print(
+        Text(
+            f"已安裝 Plugin Pack {pack.prefix} → {pack.root}（{len(pack.skills)} 個 skill、{len(pack.agents)} 個 agent）",
+            style="green",
+        ),
+        soft_wrap=True,
+    )
+    for n in pack.notices:
+        if n.code in ("skipped:hooks", "skipped:mcpServers") or n.code.startswith("security:") or n.severity == "error":
+            style = "red" if n.severity == "error" else "yellow"
+            console.print(Text(f"· [{n.code}] {n.message}", style=style), soft_wrap=True)
+    return pack, False
+
+
+def _plugins_remove_core(console: Console, rest: str, *, home: Path | None = None) -> tuple[str | None, bool]:
+    from ..context.plugins import PluginInstallError, default_plugins_dir, remove_plugin_pack
+
+    try:
+        words, _ = _parse_plugin_tokens(rest)
+        if len(words) != 1:
+            console.print(Text(PLUGINS_USAGE, style="yellow"))
+            return None, True
+        dest = default_plugins_dir(home)
+        removed = remove_plugin_pack(words[0], dest)
+    except (ValueError, PluginInstallError, OSError) as e:
+        console.print(Text(str(e), style="red"), soft_wrap=True)
+        return None, True
+    if not removed:
+        console.print(Text(f"{dest} 裡沒有本機安裝的 Plugin Pack {words[0]!r}", style="yellow"), soft_wrap=True)
+        return None, True
+    console.print(Text(f"已移除 Plugin Pack {words[0]}（{dest}）", style="green"), soft_wrap=True)
+    return words[0], False
+
+
+def run_plugin_subcommand(
+    sub: str,
+    rest: str,
+    console: Console,
+    *,
+    home: Path | None = None,
+    workdir: Path | None = None,
+) -> int:
+    """Headless CLI entrypoint for `penna plugin [list|add|remove]` without model node or TUI."""
+    from ..context.plugins import discover_plugins
+
+    sub_l = (sub or "").strip().lower()
+    if sub_l in ("", "list"):
+        settings = load_settings(workdir if workdir is not None else Path.cwd(), home=home, restrict_project=True)
+        discovery = discover_plugins(
+            home=home,
+            plugin_paths=settings.plugin_paths,
+            disabled_plugins=settings.disabled_plugins,
+        )
+        _print_plugins_summary(console, discovery)
+        return 0
+    if sub_l == "add":
+        _, err = _plugins_add_core(console, rest, home=home)
+        return 1 if err else 0
+    if sub_l in ("remove", "rm"):
+        _, err = _plugins_remove_core(console, rest, home=home)
+        return 1 if err else 0
+    if sub_l in ("-h", "--help", "help"):
+        console.print("用法：penna plugin [list | add <git 網址|owner/repo|本機資料夾> [--force] | remove <前綴>]")
+        return 0
+    console.print(Text(f"未知子指令 {sub!r}。用法：penna plugin [list | add <來源> [--force] | remove <前綴>]", style="yellow"))
+    return 1
+
+
+@command("/plugins", "[list|add|remove]",
+         "檢視與管理全域 Plugin Packs（互動模式開啟面板；支援 list/add/remove）", "config")
+async def cmd_plugins(app: App, args: str) -> Result:
+    from ..context.plugins import PluginPack, default_plugins_dir, remove_plugin_pack
+    from ..context.settings import set_plugin_disabled
+
+    raw = args.strip()
+    sub, _, rest = raw.partition(" ")
+    sub_l = sub.lower()
+    project = app.agent.services.project
+    home = getattr(project, "home", None) if project is not None else None
+
+    if not raw:
+        opener = getattr(app.input_layer, "open_panel", None) or getattr(_active_screen(app), "open_panel", None)
+        if opener is not None and (_can_prompt(app) or getattr(app, "screen", None) is not None):
+            from .plugins_panel import PluginsPanel
+
+            def _on_toggle(pack: PluginPack | str, enabled: bool) -> tuple[bool, str]:
+                prefix = pack.prefix if isinstance(pack, PluginPack) else str(pack)
+                set_plugin_disabled(prefix, not enabled, home=home)
+                _reload_plugins_live(app)
+                verb = "啟用" if enabled else "停用"
+                return True, f"已{verb} Plugin Pack {prefix}"
+
+            def _on_remove(pack: PluginPack | str) -> tuple[bool, str]:
+                prefix = pack.prefix if isinstance(pack, PluginPack) else str(pack)
+                removed = remove_plugin_pack(prefix, default_plugins_dir(home))
+                if not removed:
+                    return False, f"找不到本機 Plugin Pack {prefix}"
+                _reload_plugins_live(app)
+                return True, f"已移除 Plugin Pack {prefix}"
+
+            panel = PluginsPanel(
+                fetch_discovery=lambda: _reload_plugins_live(app),
+                on_toggle=_on_toggle,
+                on_remove=_on_remove,
+            )
+            if await opener(panel):
+                return Result()
+        discovery = _reload_plugins_live(app)
+        _print_plugins_summary(app.console, discovery)
+        return Result()
+
+    if sub_l == "list":
+        discovery = _reload_plugins_live(app)
+        _print_plugins_summary(app.console, discovery)
+        return Result()
+
+    if sub_l == "add":
+        _, err = _plugins_add_core(app.console, rest, home=home)
+        if err:
+            return Result(error=True)
+        _reload_plugins_live(app)
+        return Result()
+
+    if sub_l in ("remove", "rm"):
+        _, err = _plugins_remove_core(app.console, rest, home=home)
+        if err:
+            return Result(error=True)
+        _reload_plugins_live(app)
+        return Result()
+
+    app.console.print(Text(f"未知子指令 {sub!r}。{PLUGINS_USAGE}", style="yellow"))
+    return Result(error=True)
+
+
 @command("/hooks", "", "列出已載入的 hooks", "config")
 def cmd_hooks(app: App, args: str) -> Result | None:
     c = app.console
@@ -2579,8 +3052,8 @@ def cmd_agents(app: App, args: str) -> Result | None:
                 "frontmatter 要有 name 與 description）")
         return Result()
     if defs.agents:
-        labels = {"builtin": "內建", "user": "使用者", "project": "專案"}
-        rows = [[a.name, labels[a.source], a.description] for a in (defs.agents[n] for n in defs.names())]
+        labels = {"builtin": "內建", "user": "使用者", "project": "專案", "plugin": "外掛套件"}
+        rows = [[a.name, labels.get(a.source, a.source), a.description] for a in (defs.agents[n] for n in defs.names())]
         c.print(section(c, f"具名 agent（{len(rows)} 個）",
                         data_table(["名稱", "來源", "說明"], rows, align="left", wrap_columns=(2,)),
                         subtitle="Agent 工具的 subagent_type 參數用名稱呼叫 · 改了檔案要重新啟動 penna"))
@@ -3022,12 +3495,17 @@ def _config_reset(app: App, rest: str) -> Result:
     return Result()
 
 
+HIDDEN_CONFIG_UI_KEYS: frozenset[str] = frozenset({"model", "base_url", "api_key", "provider", "classifier_model"})
+
+
 def config_rows(app: App) -> list[ConfigRow]:
     from .panel import ConfigRow
 
     sources = effective_sources(app)
     rows = []
     for key, spec in CONFIG_SPECS.items():
+        if key in HIDDEN_CONFIG_UI_KEYS:
+            continue
         live = live_config_value(app, key)
         choices = tuple(MODES) if key == "permission_mode" else spec.choices
         kind = "bool" if spec.kind == "bool" else ("choice" if choices else "text")
@@ -3173,25 +3651,25 @@ async def open_settings(app: App, tab: str) -> bool:
 
     changes: list[tuple[str, Any]] = []
 
-    def on_set(key: str, raw: Any) -> tuple[bool, str]:
+    def on_set(key: str, raw: Any) -> tuple[bool, str, str]:
         ch = change_config(app, key, raw, "user", "settings_panel")
         if ch.changed:
             changes.append((key, ch.value))
-        return not ch.error, ch.message
+        return not ch.error, ch.message, ch.style
 
     def view(builder):
         return lambda width: rich_lines(builder(app, _measure_console(app, width)), width)
 
     constant_changes: list[tuple[str, str, Any, bool]] = []
 
-    def on_constant(name: str, raw: str | None, scope: str) -> tuple[bool, str]:
+    def on_constant(name: str, raw: str | None, scope: str) -> tuple[bool, str, str]:
         ch = change_constant(app, name, raw, scope)
         if ch.changed:
             constant_changes.append((scope, name, ch.value, raw is None))
-        return not ch.error, ch.message
+        return not ch.error, ch.message, ch.style
 
     panel = SettingsPanel(tab=tab, rows=lambda: config_rows(app), on_set=on_set, constants=lambda: constant_rows(app),
-                          on_constant=on_constant,
+                          on_constant=on_constant, models=_build_models_callbacks(app),
                           views={"Status": view(status_view), "Usage": view(usage_view), "Stats": view(stats_view)})
     if not await opener(panel):
         return False

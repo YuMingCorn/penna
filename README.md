@@ -1,16 +1,13 @@
 <p align="center"><img src="assets/penna-icon.svg" width="128" alt="penna quill icon"></p>
 <h1 align="center">penna</h1>
-<p align="center">A local terminal coding and office agent for OpenAI-compatible, Anthropic, Gemini, and OpenAI Codex models. It edits code, reads and writes Office documents, and runs on your own machine against your own model server.</p>
+<p align="center">A general-purpose local terminal agent for OpenAI-compatible, Anthropic, Gemini, and OpenAI Codex models. It edits files, runs shell commands, inspects text, images, and common documents, and runs on your own machine against your own model server.</p>
 <p align="center"><a href="README.zh-TW.md">繁體中文 README</a> · <a href="docs/release-0.2.0.md">Release 0.2.0</a> · <a href="GLOSSARY.md">Glossary</a> · <a href="CHANGELOG.md">Changelog</a></p>
 
 ## Overview
 
 penna connects local terminal sessions to any OpenAI-compatible chat completions endpoint, including vLLM, SGLang, Ollama, llama.cpp, LM Studio, and cloud APIs. It also supports native Anthropic, Gemini, and OpenAI Codex APIs. After you add a Model Node in `/model`, penna sends prompts to that server, runs model-requested tools, asks before mutating files, and streams live progress.
 
-penna serves two user groups:
-
-- Local coding developers who edit code, run shell commands, search symbols, and isolate parallel work with Background Subagents and Worktree Isolation.
-- Accounting and administrative staff who read Excel, Word, PowerPoint, and PDF files and generate Excel and Word documents.
+penna is a general-purpose local terminal agent for editing files, running shell commands, searching codebases and AST symbols, inspecting text, images, and common document formats (PDF, DOCX, XLSX, PPTX) read-only through `Read`, and isolating parallel work with Background Subagents and Worktree Isolation.
 
 Each person installs penna on their own computer and connects it to their own model server. Do not run penna as a shared multi-user service. A shared service runs under one account and exposes every user's files to that account.
 
@@ -107,12 +104,12 @@ src/penna/                  Installable Python package
 ├── __init__.py __main__.py Public library API and CLI entry
 ├── cli/                    CLI, slash commands, InputRouter, Rich renderer, full-screen TUI, themes
 ├── config/                 Layered setting sources and tunable constants
-├── context/                Config, prompt profiles, AGENTS.md, skills, memory, compaction, sessions
+├── context/                Config, prompts, AGENTS.md, skills, memory, compaction, sessions
 ├── model/                  httpx SSE client, native providers, ModelPool, sampling, thinking, classifier
 ├── permission/             Six-mode rule engine, protected files, Bash policy, trust gate, checkpoints
 ├── runtime/                TurnRunner, Agent, typed events, limits, hooks, usage ledger, traces
 ├── task/                   File-locked task graph, background runner, git worktree isolation
-├── tools/                  Files, Bash, Monitor, web, browser, AST symbols, Office tools, tasks, MCP
+├── tools/                  Files, document reading, Bash, Monitor, web, browser, AST symbols, tasks, MCP
 └── utils/                  File locks, JSON parsing, secret redaction, pricing, observability
 
 tests/                      Offline unit, property, cassette, terminal, e2e, and architecture tests
@@ -139,7 +136,7 @@ CHANGELOG.md                Version history in Traditional Chinese
 | Area | Behavior | Key modules |
 |---|---|---|
 | Model pool and probes | Fresh starts begin with an empty pool and unassigned Role Routes. The single-panel `/model` draft editor edits nodes and routes in memory, runs live 5-second `GET /models` Health Probes, and saves atomically on `Ctrl+S`. Default chat calls use a 15-second connect retry budget and a 60-second first-byte read timeout with live retry progress and `Esc` cancel. Multi-node setups fail over across `fallback_order` and map reasoning effort per provider. | `src/penna/model/pool.py`, `src/penna/model/client.py`, `src/penna/cli/model_panel.py` |
-| Tools and Office support | The default `coding` profile registers 26 built-in tools plus optional Playwright `Browser`, and defers heavy tools through `ToolSearch`. MCP over stdio and Streamable HTTP requires `"trust": true` before trusting `readOnlyHint`. The coding prompt directs the model to run commands directly via `Bash` instead of creating temporary `.sh` or `.ps1` scripts. The `office` profile loads Excel, Word, PowerPoint, and PDF tools on every turn. | `src/penna/tools/`, `src/penna/tools/mcp.py`, `src/penna/context/prompt.py` |
+| Tools and document reading | A single general-purpose core registers built-in file, shell, web, task, and subagent tools plus optional Playwright `Browser`, and defers specialized tools through `ToolSearch`. `Read` inspects text, images, and common document formats (PDF, DOCX, XLSX, PPTX) read-only, while `Write` and `Edit` refuse to overwrite binary document formats with raw text. MCP over stdio and Streamable HTTP requires `"trust": true` before trusting `readOnlyHint`. The system prompt directs the model to run commands directly via `Bash` instead of creating temporary `.sh` or `.ps1` scripts. | `src/penna/tools/`, `src/penna/tools/mcp.py`, `src/penna/context/prompt.py` |
 | Full-screen TUI and shortcuts | The default terminal UI keeps turn-level actions inline (ADR 0010) and uses ADR 0009 modal panels for `/model`, `/config`, `/jobs`, and `PagerPanel`. Approvals show a bounded colored diff for `Edit`/`Write` or the full command and working directory for `Bash` before prompting, and background Permission Queue items defer behind a status badge while you type (`Alt+A` or `/approve` opens them). Press `Enter` while running to queue input for the next turn boundary without aborting active tools, `Esc` to cancel immediately (never clearing typed text), double `Esc` on an empty prompt or `/rewind` to branch conversation and restore checkpoints, `!` to run a local shell command that bypasses Plan Mode and injects redacted output, `Ctrl+A` for start-of-line, `F2`/`/select` for native drag-select, `F3`/`/copy [last|code]` for clipboard copy with OSC 52 fallback, `F4`/`Ctrl+B`/`/bg` to background subagents, `Ctrl+O` to toggle expanded cards, and `/pager` to inspect spilled outputs over 400 lines. `/context` renders a themed rounded panel with a segmented horizontal token bar and a category breakdown table across all four themes. Cross-session Input History keeps up to 100 entries, showing `N/N history` at rest and `↑ pos/N history` while browsing. An 80-column four-tier status bar protects safety indicators, and exit guards confirm before stopping live background work. | `src/penna/cli/screen.py`, `src/penna/cli/views.py`, `src/penna/cli/shell_escape.py`, `src/penna/cli/clipboard.py`, `src/penna/cli/keymap.py`, `src/penna/cli/theme.py` |
 | Background subagents and Monitor | The `Agent` tool starts a Background Subagent by default with `background=True`, queues ask-gated calls in the interactive Permission Queue, and accepts `isolation="worktree"` for Worktree Isolation. You can stop individual foreground subagents from the agent panel and define named agents in `.penna/agents/` and `~/.penna/agents/`. `Monitor` attaches a Monitor Stream to a new command or an existing background `job_id`, `/jobs` opens a live viewer supporting `u` detach and `x`/`d` kill, and idle wake runs up to 5 turns. | `src/penna/runtime/subagent.py`, `src/penna/runtime/agent_defs.py`, `src/penna/tools/bash.py`, `src/penna/cli/jobs_panel.py`, `src/penna/cli/idle_wake.py` |
 | Skills, project rules, and `/resume` | Layered `AGENTS.md` files support `@import`, and `/init` manages `AGENTS.md` only with no project-level system prompt override. Skills load on demand across ranked Skill Sources ordered across project and personal `.penna`, `.agents`, `.claude`, `.gemini`, and `skillPaths`, with source labels in `/skills`. `/resume` computes active message counts, marks `/clear` sessions, clears the screen on switch, replays the last 4 turns, and prints a `/recap` hint for a Session Recap without spending model tokens. | `src/penna/context/project.py`, `src/penna/context/session.py`, `src/penna/context/recap.py`, `src/penna/cli/commands.py` |
@@ -250,7 +247,6 @@ Pushing a version tag such as `v0.2.0` triggers `.github/workflows/release.yml`,
 
 | Document | Purpose |
 |---|---|
-| [docs/release-0.2.0.md](docs/release-0.2.0.md) | 0.2.0 release notes, breaking changes, shortcut reference, and verification results. |
 | [GLOSSARY.md](GLOSSARY.md) | Canonical domain terms for model routing, background execution, context, and memory. |
 | [docs/adr/0001-async-subagents-with-queued-permissions.md](docs/adr/0001-async-subagents-with-queued-permissions.md) | Decision record for running subagents in the background by default with queued permissions. |
 | [docs/adr/0002-no-project-level-system-prompt-override.md](docs/adr/0002-no-project-level-system-prompt-override.md) | Decision record for keeping `/init` scoped to `AGENTS.md` without project system prompt overrides. |
@@ -262,5 +258,8 @@ Pushing a version tag such as `v0.2.0` triggers `.github/workflows/release.yml`,
 | [docs/adr/0008-unified-task-subagent-worktree-lifecycle.md](docs/adr/0008-unified-task-subagent-worktree-lifecycle.md) | Decision record for unified task, subagent, and worktree lifecycle management. |
 | [docs/adr/0009-unix-tui-panel-interaction-contract.md](docs/adr/0009-unix-tui-panel-interaction-contract.md) | Decision record for the Unix TUI panel keyboard and confirmation contract. |
 | [docs/adr/0010-inline-turn-flow-and-single-queue-tui.md](docs/adr/0010-inline-turn-flow-and-single-queue-tui.md) | Decision record for inline turn flow, single-queue input, unified rewind, and `!` shell escape. |
-| [docs/tui-interaction-spec.md](docs/tui-interaction-spec.md) | Full TUI interaction specification for focus priority, approvals, rewind, and 80-column status layout. |
+| [docs/adr/0011-builtin-subagents-depth-and-slot-aware-dispatch.md](docs/adr/0011-builtin-subagents-depth-and-slot-aware-dispatch.md) | Decision record for built-in workflow subagents, nesting depth cap, and slot-aware concurrency. |
+| [docs/adr/0012-dedicated-exploration-tools-and-honest-tui-display.md](docs/adr/0012-dedicated-exploration-tools-and-honest-tui-display.md) | Decision record for exploration tool guidance and honest TUI semantic summaries. |
+| [docs/adr/0013-global-declarative-plugin-packs.md](docs/adr/0013-global-declarative-plugin-packs.md) | Decision record for user-global declarative Plugin Packs with `<Prefix>:<name>` namespacing. |
+| [docs/adr/0014-unified-tier1-tier2-slot-aware-dispatch.md](docs/adr/0014-unified-tier1-tier2-slot-aware-dispatch.md) | Decision record for unified tier1/tier2 slot-aware auxiliary model dispatch and `llama.cpp` `/slots` caching. |
 | [CHANGELOG.md](CHANGELOG.md) | Release-gated Semantic Versioning 2.0.0 policy and version history in Traditional Chinese. |

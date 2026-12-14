@@ -1,4 +1,4 @@
-"""被 deny 規則整個擋掉的工具不送給模型；office 類型不送寫程式用的任務與 worktree 工具。"""
+"""被 deny 規則整個擋掉的工具不送給模型；一般通用代理核心始終包含任務與 worktree 工具。"""
 
 from __future__ import annotations
 
@@ -69,5 +69,5 @@ async def test_hidden_deferred_tools_are_not_offered_or_activated(tmp_path):
     out = await search.run({"query": "select:SymbolOutline"}, ToolContext(tmp_path, "lead", JobManager(), agent=ctx))
     offered = out.content.partition("Deferred tools:")[2]
     assert out.content.startswith("No deferred tools match") and "SymbolOutline" not in offered
-    assert "RepoMap" not in offered                   # 目錄裡只剩 coding 助理類型延遲載入的辦公室工具
+    assert "RepoMap" not in offered                   # Read 類延遲工具不應出現在目錄裡
     assert "SymbolOutline" not in names(ctx.scope.tools.schemas(include_deferred=False, hide=perms.engine.hidden_from_model))

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import itertools
 import json
 import logging
 import os
@@ -1189,17 +1191,46 @@ class MemorySelection:
     method: Literal["model", "keyword", "none"]
 
 
+_RECALL_ACTIVITY_IDS = itertools.count(1)
+
+
 async def select_relevant_memories(headers: list[MemoryHeader], user_prompt: str, model: Any = None,
-                                   max_selected: int = 5, recent_tools: Iterable[str] = ()) -> MemorySelection:
+                                   max_selected: int = 5, recent_tools: Iterable[str] = (),
+                                   *, activity_registry: Any = None) -> MemorySelection:
     """recent_tools：這段對話最近用過的工具名稱（去重、保留順序），讓模型不挑只在說明這些工具用法的記憶。"""
     if max_selected <= 0 or not headers:
         return MemorySelection([], "none")
     if model is not None:
+        act_id = ""
+        if activity_registry is not None and hasattr(activity_registry, "register_activity"):
+            act_id = f"recall-{next(_RECALL_ACTIVITY_IDS)}"
+            cur_task = asyncio.current_task()
+
+            def _cancel_recall(t: asyncio.Task[Any] | None = cur_task) -> None:
+                if t is not None and not t.done():
+                    t.cancel()
+
+            activity_registry.register_activity(
+                act_id,
+                kind="recall",
+                model=str(getattr(model, "name", "") or ""),
+                summary=f"記憶召回 ({len(headers)} 則候選)",
+                cancel_fn=_cancel_recall,
+            )
         try:
             reply = await _ask_model(model, headers, user_prompt, max_selected, list(dict.fromkeys(recent_tools)))
-            return MemorySelection(_parse_selection(reply, headers, max_selected), "model")
-        except Exception:  # noqa: BLE001
-            pass
+            picked = _parse_selection(reply, headers, max_selected)
+        except asyncio.CancelledError:
+            if activity_registry is not None and act_id:
+                activity_registry.finish_activity(act_id, status="stopped", summary="已取消")
+            raise
+        except Exception as exc:  # noqa: BLE001
+            if activity_registry is not None and act_id:
+                activity_registry.finish_activity(act_id, status="failed", summary=f"{type(exc).__name__}: {exc}"[:80])
+        else:
+            if activity_registry is not None and act_id:
+                activity_registry.finish_activity(act_id, status="done", summary=f"召回 {len(picked)} 則記憶")
+            return MemorySelection(picked, "model")
     return MemorySelection(keyword_select(headers, user_prompt, max_selected), "keyword")
 
 

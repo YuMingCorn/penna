@@ -80,7 +80,8 @@ def test_clear_leaves_no_old_transcript_card_or_scrollback_on_screen_or_in_the_e
         assert not leftovers, f"{when}: {leftovers} still on screen\n{term.dump()}"
 
     with TuiModelServer([use("Read", {"file_path": "notes.txt"}), say(long_reply), say("Fresh start.")]) as server:
-        with open_tui(work, server) as term:
+        # Disable background memory extraction so /clear's session_end boundary does not consume scripted turns.
+        with open_tui(work, server, memory_extraction=False) as term:
             ask(term, "go read it")                                        # a tool card, then a long reply
             term.send(PGUP)
             term.send(PGUP)
@@ -287,7 +288,8 @@ def run_two_compactions(base: Path, second_summary: list[Turn], finish: dict[int
     script = [use("TaskCreate", {"subject": "Squeeze the lemons"}), *(say(filler(f"R{i}")) for i in (1, 2, 3, 4)),
               say(SUMMARY_ONE), *(say(filler(f"R{i}")) for i in (5, 6, 7)), *second_summary, say("Reply FINAL.")]
     with TuiModelServer(script, finish=finish) as server:
-        with open_tui(base / "work", server) as term:
+        # Disable automatic background memory extraction so its auxiliary requests do not consume scripted compaction turns.
+        with open_tui(base / "work", server, memory_extraction=False) as term:
             for text in ("question one about lemons", "question two about oranges", "question three about pears",
                          "question four about plums"):
                 ask(term, text)

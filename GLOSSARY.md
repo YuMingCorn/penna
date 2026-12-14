@@ -11,8 +11,12 @@ A user-configured language model endpoint with its provider identity, connection
 _Avoid_: Default node, synthetic fallback endpoint
 
 **Role Route**:
-A binding that assigns an agent role such as lead, subagent, classifier, or compact to a **Model Node**. A role stays unassigned until a user binds a node.
+A binding that pins a runtime role such as lead, subagent, classifier, or compaction to a **Model Node**, or leaves an auxiliary role unassigned for automatic **Model Tier** overflow dispatch.
 _Avoid_: Model preset, hardwired route
+
+**Model Tier**:
+A priority class (primary quality tier or overflow lightweight tier) assigned to a **Model Node** so auxiliary work uses primary capacity while free slots remain beyond the lead reservation and spills over to lightweight capacity under saturation.
+_Avoid_: Hardcoded fallback model, role-specific pool, tier key
 
 **Health Probe**:
 A live network GET request to a **Model Node** that checks reachability and records actual latency in milliseconds or a failure reason.
@@ -37,12 +41,16 @@ A **Subagent** that runs outside the main conversation turn while the user and p
 _Avoid_: Shell job, background job
 
 **Named Agent**:
-A reusable role definition for a **Subagent** that specifies its name, instructions, tool scope, model hint, and permission ceiling.
+A reusable role definition for a **Subagent** that specifies its name, instructions, tool scope, model hint, and permission ceiling, provided as a built-in role, a user or project agent file, or a namespaced entry inside a **Plugin Pack**.
 _Avoid_: Domain profile, runtime plugin
 
 **Background Shell Job**:
 A detached shell process running outside the active turn and managed separately from a **Background Subagent**. Its live output can be attached to a **Monitor Stream**.
 _Avoid_: Background task, subagent task, foreground command
+
+**Background Activity**:
+An observable non-foreground operation tracked in the terminal activity panel, covering both long-lived work (**Background Subagent** and **Background Shell Job**) and transient system work (**Memory Extraction**, precomputed context summaries, and auxiliary model calls) with its activity kind and assigned **Model Node**.
+_Avoid_: Hidden job, silent worker, unnamed process
 
 **Permission Queue**:
 An ordered queue of pending tool approval requests from a **Background Subagent**. The main interface displays each request without blocking user input.
@@ -87,15 +95,19 @@ _Avoid_: Model bash tool, unguarded shell bypass
 ### Context and reuse
 
 **Skill**:
-An on-demand procedural instruction package stored in a **Skill Source** and loaded with optional arguments, sibling references, and bounded context budgets.
+An on-demand procedural instruction package stored in a **Skill Source** or a **Plugin Pack** and loaded with optional arguments, sibling references, and bounded context budgets.
 _Avoid_: Static prompt snippet, runtime plugin
 
 **Skill Source**:
-A ranked directory family that holds on-demand **Skills**, ordered across Penna, Agents, Claude, Gemini, and configured extra paths. Higher-ranked sources override lower-ranked sources with the same skill name.
+A ranked directory family that holds unprefixed on-demand **Skills**, ordered across Penna, Agents, Claude, Gemini, configured extra paths, and bundled defaults. Higher-ranked sources override lower-ranked sources with the same skill name, whereas namespaced **Skills** from a **Plugin Pack** stay isolated in their pack namespace.
 _Avoid_: Flat skill folder
 
+**Plugin Pack**:
+A user-global declarative distribution bundle of **Skills** and **Named Agents** registered under a mandatory pack namespace without executing bundled runtime code, **Lifecycle Hooks**, or external tool servers.
+_Avoid_: Runtime plugin, executable extension, project plugin
+
 **Meta-Skill**:
-An on-demand skill stored in a **Skill Source** that drafts, evaluates, trims, and tunes trigger descriptions for other skills using progressive disclosure without adding new runtime tools.
+An on-demand **Skill** stored in a **Skill Source** that drafts, evaluates, trims, and tunes trigger descriptions for other skills using progressive disclosure without adding new runtime tools.
 _Avoid_: Tool generator, built-in skill wizard
 
 **Session Recap**:

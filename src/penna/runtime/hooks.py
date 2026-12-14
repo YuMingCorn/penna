@@ -63,6 +63,7 @@ import asyncio
 from functools import partial
 import contextvars
 import inspect
+import itertools
 import json
 import re
 import threading
@@ -366,6 +367,8 @@ class HookDispatcher:
     prompt_hooks_enabled: bool | None = None
     http_transport: httpx.AsyncBaseTransport | None = None
     child_env: ChildEnv = field(default_factory=ChildEnv)
+    activity_registry: Any = field(default=None, repr=False)
+    prompt_model_name: Callable[[], str] | None = field(default=None, repr=False)
     _output_warned: bool = field(default=False, repr=False)
 
     def _register(self, spec: HookSpec) -> HookSpec:
@@ -664,6 +667,7 @@ async def ask_model(model: Any, prompt: str, on_usage: Callable[[ev.Usage], None
 
 
 _FAIL_CLOSED_PROMPT_EVENTS = frozenset({"before_tool", "user_prompt_submit"})
+_HOOK_ACTIVITY_IDS = itertools.count(1)
 
 
 async def _run_prompt(manager: HookDispatcher, spec: HookSpec,
@@ -679,8 +683,46 @@ async def _run_prompt(manager: HookDispatcher, spec: HookSpec,
             return HookOutcome(block=True, reason=msg, error=msg), None
         return HookOutcome(error=msg), None
     prompt = hook_prompt(str(spec.config["prompt"]), payload)
-    reply = await asyncio.wait_for(manager.prompt_runner(prompt), spec.timeout)
-    return _with_code(decision_outcome(spec.event, reply))
+    act_reg = manager.activity_registry
+    act_id = ""
+    if act_reg is not None and hasattr(act_reg, "register_activity"):
+        act_id = f"hook-{next(_HOOK_ACTIVITY_IDS)}"
+        model_name = ""
+        if callable(manager.prompt_model_name):
+            try:
+                model_name = str(manager.prompt_model_name() or "")
+            except Exception:  # noqa: BLE001
+                model_name = ""
+        cur_task = asyncio.current_task()
+
+        def _cancel_hook(t: asyncio.Task[Any] | None = cur_task) -> None:
+            if t is not None and not t.done():
+                t.cancel()
+
+        act_reg.register_activity(
+            act_id,
+            kind="hook",
+            model=model_name,
+            summary=f"{spec.event} ({spec.name[:30]})",
+            cancel_fn=_cancel_hook,
+        )
+    try:
+        reply = await asyncio.wait_for(manager.prompt_runner(prompt), spec.timeout)
+    except asyncio.CancelledError:
+        if act_reg is not None and act_id:
+            act_reg.finish_activity(act_id, status="stopped", summary="已取消")
+        raise
+    except Exception as exc:  # noqa: BLE001
+        if act_reg is not None and act_id:
+            act_reg.finish_activity(act_id, status="failed", summary=f"{type(exc).__name__}: {exc}"[:80])
+        raise
+    outcome = decision_outcome(spec.event, reply)
+    if act_reg is not None and act_id:
+        if outcome.error:
+            act_reg.finish_activity(act_id, status="failed", summary=outcome.error[:80])
+        else:
+            act_reg.finish_activity(act_id, status="done", summary="阻擋" if outcome.block else "通過")
+    return _with_code(outcome)
 
 
 async def _run_http(manager: HookDispatcher, spec: HookSpec,

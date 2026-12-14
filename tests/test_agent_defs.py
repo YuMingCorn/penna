@@ -276,7 +276,8 @@ def two_node_pool(main, edge):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model_field, node_arg, runs_on, note", [
     ("edge", None, "edge", ""),                        # 節點名稱
-    ("fast", None, "edge", ""),                        # 階層
+    ("fast", None, "edge", ""),                        # 舊版階層別名（對應 tier2）
+    ("tier2", None, "edge", ""),                       # 新版階層名稱
     ("edge", "main", "main", ""),                      # 呼叫明確給的 node 優先
     ("inherit", None, "main", ""),                     # inherit ＝ 預設的子 agent 模型
     ("sonnet", None, "main", "not a model node or tier"),   # 對不上：用預設模型，並說明

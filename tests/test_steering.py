@@ -134,3 +134,22 @@ def test_drain_steer_holds_slash_commands():
 
 def test_drain_steer_is_non_blocking():
     assert InputRouter(Console(quiet=True)).drain_steer() == []
+
+
+def test_drain_pending_on_interrupt_clears_prompts_and_held_in_submission_order_keeping_eof():
+    r = InputRouter(Console(quiet=True))
+    r._deliver("/early")
+    r._deliver("msg1")
+    # /early 進 _held，msg1 被取出後又 return_steers
+    steers = r.drain_steer()
+    assert steers == ["msg1"]
+    r._deliver("!git diff")
+    r.prompts.put_nowait(None)  # EOF
+    r.return_steers(steers)
+
+    drained = r.drain_pending_on_interrupt()
+    assert drained == ["/early", "msg1", "!git diff"]
+    assert r.waiting() == ([], [])
+    assert r.take_held() == []
+    assert r.prompts.qsize() == 1 and r.prompts.get_nowait() is None
+

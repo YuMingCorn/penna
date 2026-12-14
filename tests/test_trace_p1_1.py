@@ -279,9 +279,10 @@ async def test_a_value_hidden_by_a_higher_scope_is_not_recorded_as_a_change(tmp_
 
 @pytest.mark.asyncio
 async def test_settings_tab_edit_is_recorded(tmp_path):
+    from penna.cli.commands import HIDDEN_CONFIG_UI_KEYS
     from penna.context.config import CONFIG_SPECS
 
-    rows = list(CONFIG_SPECS)
+    rows = [k for k in CONFIG_SPECS if k not in HIDDEN_CONFIG_UI_KEYS]
     layer = PanelLayer(["home"] + ["down"] * rows.index("repetition_guard") + ["enter", "escape"])
     app = _app(tmp_path, layer)
     assert app.cfg.repetition_guard is True

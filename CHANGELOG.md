@@ -20,6 +20,37 @@
 
 ## Unreleased
 
+## 0.5.0, 2026-12-14
+
+進版依據：依 0.x.y 階段 Semantic Versioning 2.0.0 規範，本次新增使用者全域宣告式 Plugin Packs（ADR 0013）、統一 `tier1`/`tier2` 槽位感知輔助模型調度（ADR 0014）、`/settings` `Models` 分頁整併（ADR 0009 修訂）、統一底部背景活動面板與 `PagerPanel`、全狀態 `Ctrl+C` 快速退出防護，並依 ADR 0004 移除舊版專用 Office 寫入工具與內建 `office-documents` Skill，同時包含多項執行期、排隊中斷與打包安裝修復，故進版至 `MINOR` `0.5.0`。
+
+### 破壞性變更
+
+- 依 ADR 0004 單一通用核心收斂，移除內建專用 Office 寫入與試算表工具（`WriteSpreadsheet`、`UpdateSpreadsheet`、`AggregateCells`、`WriteDocument`）及內建 `office-documents` Skill；保留 `Read` 唯讀檢視 PDF、DOCX、XLSX、PPTX 以及 `Write`/`Edit` 拒絕以純文字覆寫二進位文件之防護。
+- 依 ADR 0009（2026-12-14 修訂）淘汰獨立草稿式 `model_manager.py`，`/model` 直接開啟 `/settings` 的 `Models` 分頁並改為編輯後即時原子儲存；設定介面隱藏舊版遺留鍵（`model`、`base_url`、`api_key`、`provider`、`classifier_model`），同時維持既有設定檔向下相容讀取。
+- 模型分層收斂為兩級 `tier1`（主力品質）與 `tier2`（溢位輕量），載入設定時自動相容正規化舊值（`primary` → `tier1`、`fast`/`low` → `tier2`）。
+
+### 新增
+
+- 使用者全域宣告式 Plugin Packs（ADR 0013）：
+  - 支援自 `~/.penna/plugins/`、使用者層 `pluginPaths` 與 `~/.claude/plugins/installed_plugins.json`（v1/v2，僅接受 `scope == "user"` 並尊重 `enabledPlugins`）載入 `skills/*/SKILL.md`、`commands/*.md` 與 `agents/*.md`，一律註冊於 `<Prefix>:<name>` 命名空間並禁止專案層偽造含冒號名稱。
+  - 強制執行符號連結與路徑穿越隔離、`casefold` 確定性衝突處理、低於專案與個人來源之 `<available-skills>` 2% 預算順位，且永不自動執行隨附 `hooks`、`mcpServers` 或腳本並顯示可見略過提示。
+  - 新增 `/plugins` 互動管理面板（符合 ADR 0009 鍵盤規約）與 `penna plugin add`／`remove` CLI 指令。
+- 統一 `tier1`/`tier2` 槽位感知輔助模型調度（ADR 0014）：
+  - 將 `subagent`、`summary`（`/compact`、預先摘要 `Sidecar`、`/recap`）、`memory`（背景記憶萃取與整併）與 `classifier` 統一接入 `ModelPool.dispatch_auxiliary`；未釘選之輔助角色自動走 `tier1 -> tier2` 溢位調度，透過同步 `active` 預留與 `lead_reserve = 1` 防止併發超賣，並維持 ADR 0005 `llm_judges_enabled` 預設關閉 fail-closed。
+  - 新增 `llama.cpp` `GET /slots` 單飛短快取探測（2 秒 TTL、300ms 逾時與 30 秒冷卻、404/405/501 工作階段級負快取）以及 `NodeForm` 手動 `slots`（`max_concurrency`）設定與 `探測`／`預設`／`手動` 來源標示。
+- 統一底部背景活動面板與長文檢視器 `PagerPanel`：
+  - 底部活動面板同時呈現長生命週期背景子代理／Shell 作業與短促系統活動（`summary`、`memory`、`classifier`、`recall`、`hook`），顯示 `<kind>:<model>` 與耗時、成功短促活動 3 秒自動收合、`x` 鍵分級取消／清除，並支援按 `Enter` 以 `PagerPanel` 檢視背景 Shell 輸出與長文內容。
+- 全狀態 `Ctrl+C` 快速退出防護：統一 TUI／CLI 各狀態 `Ctrl+C` 回應並確保 1.5 秒內完成終端還原、WAL fsync、子行程樹中止與強制退出（退出碼 130）。
+- 新增系統架構與主迴圈流程圖（`docs/diagrams/`）與自動化規格一致性檢查（`tests/test_spec_consistency.py`）。
+
+### 修復與驗證
+
+- 修復 `compact_context` 中 `pre_compact` 記憶萃取在未達壓縮門檻時每輪誤觸發的問題，移至 `CompactionStarted` 發生時才於壓縮前執行一次。
+- 修復分類器路由優先序（明確 Role Route 優先於遺留 `classifier_model`）並區分裁判停用與無可用路由診斷；修補回合中排隊注入、斜線指令中斷狀態、過期非同步探測競態與跨範圍節點刪除邊界。
+- 強化封裝與安裝程式（PyInstaller 打包內建 Skill、硬化安裝檔原子替換與環境廣播 ABI、加入 `packaging/build_exe.py` 發布驗證閘門並更新 `.github/workflows/release.yml` 動態驗證內建 Skill）。
+- 通過 `uv run mypy`（46 個原始檔零錯誤）、`uvx ruff check`（`F821,F401,F811,F841,F823` 零錯誤）、TLA+ `ToolTurnLifecycle.tla` TLC 模型檢查（6,960 個獨立狀態零錯誤）與完整 `pytest` 驗證。
+
 ## 0.4.0, 2026-12-13
 
 進版依據：依 0.x.y 階段 Semantic Versioning 2.0.0 規範，本次包含記憶架構三層拆分與權限收緊（ADR 0007 修訂）、四個內建子代理與槽位感知調度（ADR 0011）以及探索工具引導與誠實 TUI 摘要（ADR 0012），含破壞性設定與權限行為變更，故進版至 `MINOR` `0.4.0`。

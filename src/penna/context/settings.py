@@ -17,7 +17,7 @@ from .user_file import (builtin_defaults, constant_names, generated_slots, read_
                         record_generated, setting_keys, slot_for_setting)
 
 Scope = Literal["user", "project", "local"]
-SCOPES: tuple[str, ...] = ("user", "project", "local")
+SCOPES: tuple[Scope, ...] = ("user", "project", "local")
 UNTRUSTED_SCOPES: tuple[str, ...] = ("project", "local")
 _MODEL_BLOCK_KEYS = {"model": ("name", "model"), "base_url": ("base_url", "baseUrl", "url", "ip", "host", "port"),
                      "api_key": ("api_key", "apiKey", "api_key_env"), "context_tokens": ("context_tokens", "contextTokens"),
@@ -65,6 +65,8 @@ class Settings:
     fallback_order: list[str] = field(default_factory=list)
     role_sampling: dict[str, dict[str, Any]] = field(default_factory=dict)
     skill_paths: list[Path] = field(default_factory=list)
+    plugin_paths: tuple[str, ...] = ()
+    disabled_plugins: tuple[str, ...] = ()
     post_edit_checks: list[tuple[str, Any]] = field(default_factory=list)
     mcp_servers: dict[str, dict[str, Any]] = field(default_factory=dict)
     hooks: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
@@ -84,6 +86,10 @@ class Settings:
     generated: frozenset[str] = frozenset()                                 # User 檔裡仍是自動產生預設值的欄位（block.name），見 user_file
     node_layers: dict[str, dict[str, Any]] = field(default_factory=dict)    # 節點名稱 → {範圍: 該範圍寫的節點設定}；最高範圍的那份生效
     routing_layers: dict[str, dict[str, str]] = field(default_factory=dict)  # 角色 → {範圍: 該範圍分流到的節點}
+
+    @classmethod
+    def load(cls, workdir: Path, home: Path | None = None, restrict_project: bool = False) -> Settings:
+        return load_settings(workdir, home=home, restrict_project=restrict_project)
 
     def generated_settings(self) -> frozenset[str]:
         """The /config keys whose User Scope value is a Generated Default (the resolver reads them as the default)."""
@@ -204,6 +210,35 @@ def _read_memory_directory(s: Settings, raw: Any, path: Path, scope: str, key: s
         s.errors.append(f"{path}: {key} 必須是路徑字串")
 
 
+def _read_user_plugin_list(
+    s: Settings,
+    raw: Any,
+    path: Path,
+    scope: str,
+    key: str,
+    *,
+    casefold_dedup: bool = False,
+) -> tuple[str, ...] | None:
+    if scope in UNTRUSTED_SCOPES:
+        s.errors.append(f"{path}: {key} 只在使用者的設定檔有效，{scope} 設定檔裡的這一項已忽略")
+        return None
+    if not isinstance(raw, list):
+        s.errors.append(f"{path}: {key} 必須是字串清單")
+        return None
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            s.errors.append(f"{path}: {key} 裡有無效項目 {item!r}，已略過")
+            continue
+        val = item.strip()
+        dedup_key = val.casefold() if casefold_dedup else val
+        if dedup_key not in seen:
+            seen.add(dedup_key)
+            out.append(val)
+    return tuple(out)
+
+
 def _set_model_field(s: Settings, key: str, value: Any, scope: str) -> None:
     """層由低到高讀（user、project、local）。這層 model 區塊寫的鍵蓋過較低層 config 區塊的同名鍵；
     同一層 config 區塊比 model 區塊晚讀，所以同層仍是 config 區塊優先。"""
@@ -241,6 +276,14 @@ def _read_layer(s: Settings, data: dict[str, Any], path: Path, scope: str, workd
     for key in _MEMORY_DIRECTORY_KEYS:
         if key in data:
             _read_memory_directory(s, data[key], path, scope, key)
+    if "pluginPaths" in data:
+        parsed_pp = _read_user_plugin_list(s, data["pluginPaths"], path, scope, "pluginPaths")
+        if parsed_pp is not None:
+            s.plugin_paths = parsed_pp
+    if "disabledPlugins" in data:
+        parsed_dp = _read_user_plugin_list(s, data["disabledPlugins"], path, scope, "disabledPlugins", casefold_dedup=True)
+        if parsed_dp is not None:
+            s.disabled_plugins = parsed_dp
     raw_skill_paths = data.get("skillPaths")
     if isinstance(raw_skill_paths, list):
         for raw in raw_skill_paths:
@@ -650,6 +693,284 @@ def save_local_routing(path: Path, role: str, node_name: str) -> bool:
     return _write_local_json(path, _mutate)
 
 
+@dataclass(frozen=True)
+class NodeDeleteResult:
+    ok: bool
+    deleted_from: Scope | None = None
+    cleared_routes: tuple[tuple[Scope, str], ...] = ()
+    still_defined_in: Scope | None = None
+    error: str = ""
+
+
+def _scope_path_pairs(
+    workdir: Path,
+    home: Path | None = None,
+    *,
+    scope_paths: dict[str, Path] | None = None,
+) -> list[tuple[Scope, Path]]:
+    seen: set[str] = set()
+    out: list[tuple[Scope, Path]] = []
+    defaults = dict(zip(SCOPES, settings_files(Path(workdir), home)))
+    for scope in SCOPES:
+        path = Path(scope_paths[scope]) if (scope_paths and scope in scope_paths) else defaults[scope]
+        key = os.path.normcase(os.path.realpath(path))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append((scope, path))
+    return out
+
+
+def _read_scope_dict(path: Path) -> dict[str, Any] | None:
+    if not path.is_file():
+        return None
+    try:
+        data = _read_json(path)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def node_owning_scopes(
+    name: str,
+    workdir: Path,
+    home: Path | None = None,
+    *,
+    scope_paths: dict[str, Path] | None = None,
+) -> tuple[Scope, ...]:
+    """Return every scope (ascending precedence) whose settings file defines `models.nodes[name]`."""
+    target = name.strip()
+    if not target:
+        return ()
+    owners: list[Scope] = []
+    for scope, path in _scope_path_pairs(workdir, home, scope_paths=scope_paths):
+        data = _read_scope_dict(path)
+        if data is None:
+            continue
+        models = data.get("models")
+        nodes = models.get("nodes") if isinstance(models, dict) else None
+        if isinstance(nodes, dict) and target in nodes:
+            owners.append(scope)
+    return tuple(owners)
+
+
+def node_owning_scope(
+    name: str,
+    workdir: Path,
+    home: Path | None = None,
+    *,
+    scope_paths: dict[str, Path] | None = None,
+) -> Scope | None:
+    """Return the highest-precedence scope owning `models.nodes[name]`, or None if not on disk."""
+    owners = node_owning_scopes(name, workdir, home, scope_paths=scope_paths)
+    return owners[-1] if owners else None
+
+
+def find_node_route_references(
+    name: str,
+    workdir: Path,
+    home: Path | None = None,
+    *,
+    scope_paths: dict[str, Path] | None = None,
+) -> list[tuple[Scope, str]]:
+    """Return all `(scope, role)` pairs across `user`, `project`, `local` referencing `name`."""
+    target = name.strip()
+    if not target:
+        return []
+    refs: list[tuple[Scope, str]] = []
+    for scope, path in _scope_path_pairs(workdir, home, scope_paths=scope_paths):
+        data = _read_scope_dict(path)
+        if data is None:
+            continue
+        models = data.get("models")
+        routing = models.get("routing") if isinstance(models, dict) else None
+        if isinstance(routing, dict):
+            for role, val in routing.items():
+                if str(val or "").strip() == target:
+                    refs.append((scope, str(role).strip()))
+    return refs
+
+
+def _atomic_multi_scope_write(
+    plans: list[tuple[Scope, Path, Callable[[dict[str, Any]], bool]]],
+) -> tuple[bool, str]:
+    """Pre-validate and apply per-file mutations with best-effort raw-byte rollback on any write failure."""
+    backups: list[tuple[Path, bytes | None]] = []
+    for scope, path, _ in plans:
+        if path.is_file():
+            try:
+                raw = path.read_bytes()
+                parsed = json.loads(raw.decode("utf-8-sig") or "{}")
+            except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
+                return False, f"{scope} 設定檔無法讀取或格式異常（{path}：{exc}）"
+            if not isinstance(parsed, dict):
+                return False, f"{scope} 設定檔根節點必須是 JSON 物件（{path}）"
+            backups.append((path, raw))
+        else:
+            backups.append((path, None))
+
+    written: list[tuple[Path, bytes | None]] = []
+    for (scope, path, mutate), (_, orig_bytes) in zip(plans, backups):
+        ok = _write_local_json(path, mutate)
+        if not ok:
+            for prev_path, prev_bytes in reversed(written):
+                try:
+                    if prev_bytes is None:
+                        prev_path.unlink(missing_ok=True)
+                    else:
+                        _replace_with_text(prev_path, prev_bytes.decode("utf-8"))
+                except OSError:
+                    pass
+            return False, f"無法寫入 {scope} 設定檔（{path}）"
+        written.append((path, orig_bytes))
+    return True, ""
+
+
+def delete_node_across_scopes(
+    name: str,
+    workdir: Path,
+    home: Path | None = None,
+    *,
+    target_scope: Scope | None = None,
+    scope_paths: dict[str, Path] | None = None,
+) -> NodeDeleteResult:
+    """Atomically delete `name` from its owning scope and sweep all dangling routes across affected scopes."""
+    target = name.strip()
+    if not target:
+        return NodeDeleteResult(ok=False, error="節點名稱不能空白")
+    pairs = dict(_scope_path_pairs(workdir, home, scope_paths=scope_paths))
+    owners = node_owning_scopes(target, workdir, home, scope_paths=scope_paths)
+    delete_scope: Scope | None = target_scope if target_scope is not None else (owners[-1] if owners else None)
+    remaining = [s for s in owners if s != delete_scope]
+    sweep_routes = not remaining
+
+    cleared: list[tuple[Scope, str]] = []
+    plans: list[tuple[Scope, Path, Callable[[dict[str, Any]], bool]]] = []
+    for scope, path in pairs.items():
+        need_del_node = scope == delete_scope and scope in owners
+        data = _read_scope_dict(path) if path.is_file() else None
+        models = data.get("models") if isinstance(data, dict) else None
+        routing = models.get("routing") if isinstance(models, dict) else None
+        fb = models.get("fallback_order") if isinstance(models, dict) else None
+        scope_roles = (
+            [str(r).strip() for r, v in routing.items() if str(v or "").strip() == target]
+            if (sweep_routes and isinstance(routing, dict)) else []
+        )
+        need_fb_clean = sweep_routes and isinstance(fb, list) and any(str(n or "").strip() == target for n in fb)
+        if not (need_del_node or scope_roles or need_fb_clean):
+            continue
+        for role in scope_roles:
+            cleared.append((scope, role))
+
+        def _make_mutator(drop_node: bool, clean_refs: bool) -> Callable[[dict[str, Any]], bool]:
+            def _mutate(doc: dict[str, Any]) -> bool:
+                m_block = doc.get("models")
+                if not isinstance(m_block, dict):
+                    return False
+                changed = False
+                if drop_node:
+                    nodes = m_block.get("nodes")
+                    if isinstance(nodes, dict) and target in nodes:
+                        del nodes[target]
+                        changed = True
+                if clean_refs:
+                    r_block = m_block.get("routing")
+                    if isinstance(r_block, dict):
+                        for r_key, r_val in list(r_block.items()):
+                            if str(r_val or "").strip() == target:
+                                r_block[r_key] = ""
+                                changed = True
+                    fb_list = m_block.get("fallback_order")
+                    if isinstance(fb_list, list):
+                        filtered = [n for n in fb_list if str(n or "").strip() != target]
+                        if len(filtered) != len(fb_list):
+                            m_block["fallback_order"] = filtered
+                            changed = True
+                return changed
+            return _mutate
+
+        plans.append((scope, path, _make_mutator(need_del_node, sweep_routes)))
+
+    if plans:
+        ok, err = _atomic_multi_scope_write(plans)
+        if not ok:
+            return NodeDeleteResult(ok=False, error=err)
+    return NodeDeleteResult(
+        ok=True,
+        deleted_from=delete_scope if (delete_scope in owners) else None,
+        cleared_routes=tuple(cleared),
+        still_defined_in=remaining[-1] if remaining else None,
+    )
+
+
+def rename_node_across_scopes(
+    old_name: str,
+    new_name: str,
+    node_dict: dict[str, Any],
+    scope: str,
+    workdir: Path,
+    home: Path | None = None,
+    *,
+    scope_paths: dict[str, Path] | None = None,
+) -> tuple[bool, str]:
+    """Atomically write `new_name` into `scope`, drop `old_name` from `scope`, and repoint affected routes."""
+    if scope not in SCOPES:
+        return False, f"未知範圍 {scope!r}"
+    typed_scope: Scope = "user" if scope == "user" else ("project" if scope == "project" else "local")
+    if mask_api_key(str(node_dict.get("api_key") or node_dict.get("apiKey") or "")):
+        raise ValueError(f"節點 {new_name} 帶著金鑰本身；金鑰只能放在 ~/.penna/.env，節點只記 api_key_env")
+    old_n, new_n = old_name.strip(), new_name.strip()
+    pairs = dict(_scope_path_pairs(workdir, home, scope_paths=scope_paths))
+    scope = typed_scope
+    owners = node_owning_scopes(old_n, workdir, home, scope_paths=scope_paths)
+    repoint_routes = old_n != new_n and not [s for s in owners if s != scope]
+
+    plans: list[tuple[Scope, Path, Callable[[dict[str, Any]], bool]]] = []
+    for sc, path in pairs.items():
+        is_target = sc == scope
+        data = _read_scope_dict(path) if path.is_file() else None
+        models = data.get("models") if isinstance(data, dict) else None
+        routing = models.get("routing") if isinstance(models, dict) else None
+        fb = models.get("fallback_order") if isinstance(models, dict) else None
+        has_ref = repoint_routes and (
+            (isinstance(routing, dict) and any(str(v or "").strip() == old_n for v in routing.values()))
+            or (isinstance(fb, list) and any(str(n or "").strip() == old_n for n in fb))
+        )
+        if not (is_target or has_ref):
+            continue
+
+        def _make_mutator(write_here: bool, update_refs: bool) -> Callable[[dict[str, Any]], bool]:
+            def _mutate(doc: dict[str, Any]) -> bool:
+                changed = False
+                if write_here:
+                    nodes = _dict_block(_dict_block(doc, "models"), "nodes")
+                    if old_n != new_n and old_n in nodes:
+                        del nodes[old_n]
+                    nodes[new_n] = dict(node_dict)
+                    changed = True
+                if update_refs:
+                    m_block = doc.get("models")
+                    if isinstance(m_block, dict):
+                        r_block = m_block.get("routing")
+                        if isinstance(r_block, dict):
+                            for r_key, r_val in list(r_block.items()):
+                                if str(r_val or "").strip() == old_n:
+                                    r_block[r_key] = new_n
+                                    changed = True
+                        fb_list = m_block.get("fallback_order")
+                        if isinstance(fb_list, list):
+                            replaced = [new_n if str(n or "").strip() == old_n else n for n in fb_list]
+                            if replaced != fb_list:
+                                m_block["fallback_order"] = replaced
+                                changed = True
+                return changed
+            return _mutate
+
+        plans.append((sc, path, _make_mutator(is_target, repoint_routes)))
+
+    return _atomic_multi_scope_write(plans)
+
+
 DEFAULT_NODE = "default"
 _LITERAL_KEY_NAMES = ("api_key", "apiKey")
 
@@ -808,3 +1129,51 @@ def reset_constant(name: str, scope: Scope = "local", workdir: Path | None = Non
 
     user_slot = (f"constants.{name}", spec.default) if scope == "user" else None
     return _reset_in_scope(path, user_slot=user_slot, mutate=_mutate)
+
+
+def set_plugin_disabled(prefix: str, disabled: bool, *, home: Path | None = None) -> list[str]:
+    """Atomically update user-scope `disabledPlugins` in `~/.penna/settings.json` and return the updated list."""
+    cleaned = str(prefix or "").strip()
+    if not cleaned:
+        raise ValueError("plugin prefix cannot be empty")
+    path = penna_home(home) / "settings.json"
+    result: list[str] = []
+
+    def _mutate(data: dict[str, Any]) -> bool:
+        nonlocal result
+        raw = data.get("disabledPlugins")
+        existing: list[str] = []
+        seen: set[str] = set()
+        if isinstance(raw, list):
+            for item in raw:
+                if isinstance(item, str) and item.strip():
+                    val = item.strip()
+                    fold = val.casefold()
+                    if fold not in seen:
+                        seen.add(fold)
+                        existing.append(val)
+        target_fold = cleaned.casefold()
+        if disabled:
+            if target_fold not in seen:
+                existing.append(cleaned)
+            updated = sorted(existing, key=str.casefold)
+            result = list(updated)
+            if raw == updated:
+                return False
+            data["disabledPlugins"] = updated
+            return True
+        updated = [x for x in existing if x.casefold() != target_fold]
+        result = list(updated)
+        if updated:
+            if raw == updated:
+                return False
+            data["disabledPlugins"] = updated
+            return True
+        if "disabledPlugins" in data:
+            del data["disabledPlugins"]
+            return True
+        return False
+
+    if not _write_local_json(path, _mutate):
+        raise OSError(f"無法寫入使用者設定檔：{path}")
+    return result

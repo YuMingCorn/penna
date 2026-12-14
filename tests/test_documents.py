@@ -159,9 +159,23 @@ def test_unsupported_office_formats_get_save_as_message(tmp_path):
 
 
 def test_sheet_after_the_line_cap_is_not_reported_empty(tmp_path, monkeypatch):
-    from penna.tools.spreadsheet import build_xlsx
-    build_xlsx(tmp_path / "two.xlsx", [{"name": "A", "rows": [[1], [2], [3]]}, {"name": "B", "rows": [[9]]}],
-               header=False)
+    ns = 'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"'
+    rel = 'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"'
+    pkg = "http://schemas.openxmlformats.org/package/2006/relationships"
+    sheet_a = f'<worksheet {ns}><sheetData>' + "".join(
+        f'<row r="{i}"><c r="A{i}"><v>{i}</v></c></row>' for i in (1, 2, 3)
+    ) + "</sheetData></worksheet>"
+    sheet_b = f'<worksheet {ns}><sheetData><row r="1"><c r="A1"><v>9</v></c></row></sheetData></worksheet>'
+    with zipfile.ZipFile(tmp_path / "two.xlsx", "w") as zf:
+        zf.writestr("xl/workbook.xml", f'<workbook {ns} {rel}><sheets>'
+                                       '<sheet name="A" sheetId="1" r:id="rId1"/>'
+                                       '<sheet name="B" sheetId="2" r:id="rId2"/></sheets></workbook>')
+        zf.writestr("xl/_rels/workbook.xml.rels",
+                    f'<Relationships xmlns="{pkg}">'
+                    '<Relationship Id="rId1" Target="worksheets/sheet1.xml"/>'
+                    '<Relationship Id="rId2" Target="worksheets/sheet2.xml"/></Relationships>')
+        zf.writestr("xl/worksheets/sheet1.xml", sheet_a)
+        zf.writestr("xl/worksheets/sheet2.xml", sheet_b)
     monkeypatch.setattr("penna.tools.documents.MAX_LINES", 6)
     out = read(tmp_path, "two.xlsx")
     assert '"B" (empty' not in out and "stopped after 6 lines" in out

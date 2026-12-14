@@ -18,8 +18,9 @@ from ..context.compact import (MessageTokenMemo, clear_old_tool_outputs, collect
                                progressive_hard_truncate, select_recent_tail, shorten_message, shrink_for_summary,
                                summarize, summarize_on_main_prefix, summary_instruction, summary_message)
 from ..context.compact import CompactionConfig, SummaryCut, precompute_instruction, recovery_header, tool_names_used
-from ..context.precompute import (USER_MESSAGES_REBUILT_NOTE, Sidecar, SidecarState, carry_forward, parse_user_messages,
-                                  prefix_hash, run_shards, snapshot_boundary, text_hash)
+from ..context.precompute import (USER_MESSAGES_REBUILT_NOTE, Sidecar, SidecarState, adapt_summary_messages,
+                                  carry_forward, parse_user_messages, prefix_hash, run_shards, snapshot_boundary,
+                                  text_hash)
 from ..model.pool import NoModelConfiguredError
 from ..runtime import events as ev
 from ..runtime.executor import _workdir_relative_path
@@ -129,18 +130,75 @@ def _compact_model(agent: Agent) -> Any:
     return traced(model, agent.scope.session, "compact", agent.scope.name)
 
 
-def _shares_server(agent: Agent) -> bool:
-    """The compact model runs on the main model's server, so a request that repeats the main prefix hits its cache."""
+def _model_window_tokens(model: Any, fallback: int = 0) -> int:
+    fact = getattr(model, "window", None)
+    tokens = getattr(fact, "tokens", 0)
+    if isinstance(tokens, int) and tokens > 0:
+        return tokens
+    return fallback
+
+
+def _shared_with_lead_ep(pool: Any, reservation: Any) -> bool:
+    if pool is None or reservation is None:
+        return False
+    lead_ep = pool._lead_endpoint() if hasattr(pool, "_lead_endpoint") else None
+    return lead_ep is not None and reservation.endpoint is lead_ep
+
+
+@dataclass(frozen=True)
+class _SummaryDispatch:
+    model: Any
+    reservation: Any
+    shares_for_prefix: bool
+    worker_window: int
+    overflowed: bool
+    shared_with_lead_ep: bool
+
+
+async def _dispatch_summary(
+    agent: Agent,
+    *,
+    deferrable: bool,
+    background: bool,
+    min_context_tokens: int = 0,
+    explicit: str = "",
+) -> _SummaryDispatch | None:
+    """Resolve a summary worker via unified slot-aware dispatch (ADR 0014), with safe fallback for minimal stubs."""
     pool = agent.services.model_pool
-    if pool is None:
-        return True
     lead = agent.lead_model
-    if lead is None:
-        return False
-    try:
-        return pool.shares_server(pool.for_role("compact"), lead)
-    except NoModelConfiguredError:
-        return False
+    lead_window = agent.window_tokens()
+    if pool is not None and hasattr(pool, "dispatch_auxiliary"):
+        decision = await pool.dispatch_auxiliary(
+            "summary",
+            explicit=explicit,
+            deferrable=deferrable,
+            min_context_tokens=min_context_tokens,
+            background=background,
+        )
+        if decision is None:
+            return None
+        raw_model = decision.model
+        worker_window = _model_window_tokens(raw_model, fallback=lead_window)
+        shares_srv = pool.shares_server(raw_model, lead) if lead is not None else False
+        window_matches = (worker_window == lead_window) or (worker_window <= 0) or (lead_window <= 0)
+        traced_model = traced(pool.failover(raw_model, role="compact"), agent.scope.session, "compact", agent.scope.name)
+        return _SummaryDispatch(
+            model=traced_model,
+            reservation=decision.reservation,
+            shares_for_prefix=(shares_srv and window_matches),
+            worker_window=worker_window,
+            overflowed=decision.overflowed,
+            shared_with_lead_ep=_shared_with_lead_ep(pool, decision.reservation),
+        )
+    model = _compact_model(agent)
+    return _SummaryDispatch(
+        model=model,
+        reservation=None,
+        shares_for_prefix=_shares_server(agent),
+        worker_window=lead_window,
+        overflowed=False,
+        shared_with_lead_ep=False,
+    )
 
 
 def _rebased(agent: Agent, tokens: Tokens) -> int:
@@ -204,14 +262,30 @@ def _unchanged(agent: Agent, tokens: Tokens, cfg: CompactionConfig, before: int,
     return ev.CompactionDone(kind=kind, tokens_before=before, tokens_after=before, detail=_NOT_SHORTER[kind])
 
 
+def _shares_server(agent: Agent) -> bool:
+    """The compact model runs on the main model's server, so a request that repeats the main prefix hits its cache."""
+    pool = agent.services.model_pool
+    if pool is None:
+        return True
+    lead = agent.lead_model
+    if lead is None:
+        return False
+    try:
+        return pool.shares_server(pool.for_role("compact"), lead)
+    except NoModelConfiguredError:
+        return False
+
+
 async def _summary_on_main_prefix(agent: Agent, model: Any, system: str, used: int, extra: str,
-                                  first_kept: dict[str, Any] | None, kept: int, nine: bool = False) -> str | None:
+                                  first_kept: dict[str, Any] | None, kept: int, nine: bool = False,
+                                  *, shares_for_prefix: bool | None = None, window: int | None = None) -> str | None:
     """門檻與手動壓縮的摘要請求：沿用主對話的請求（同樣的系統提示、訊息、工具清單），本機伺服器的前綴快取整段吃得到，
     只有最新幾則訊息與摘要指示要重算。壓縮模型和主模型不是同一個伺服器、視窗不明、整段放不進視窗，或模型沒給出摘要
     （回了工具呼叫、空白、請求出錯）時回傳 None，呼叫端退回冷請求（清除、截短、不帶工具）。"""
     import httpx
-    window = agent.window_tokens()
-    if window <= 0 or not _shares_server(agent):
+    eff_window = agent.window_tokens() if window is None else window
+    eff_shares = _shares_server(agent) if shares_for_prefix is None else shares_for_prefix
+    if eff_window <= 0 or not eff_shares:
         return None
     messages, schemas = agent.main_request()
     messages[0] = {"role": "system", "content": system}   # 清除階段之後 agent 的系統提示已換新，伺服器快取的還是壓縮前那份
@@ -219,7 +293,7 @@ async def _summary_on_main_prefix(agent: Agent, model: Any, system: str, used: i
     reserve = int_constant("COMPACT_SUMMARY_OUTPUT_BUDGET") + (agent.effective_compaction().user_messages_budget if nine else 0)
     # used 是 Tokens.upper_bound：字元估計的部分已加餘量。伺服器回報的數字已含工具清單，這裡再算一次，偏保守。
     needed = used + estimate_text(json.dumps(schemas, ensure_ascii=False)) + estimate_text(instruction) + reserve
-    if needed > window:
+    if needed > eff_window:
         return None
     try:
         return await summarize_on_main_prefix(model, messages, schemas, instruction, on_usage=agent.record_model_call)
@@ -258,7 +332,7 @@ def _sidecar_news(agent: Agent) -> list[ev.Event]:
     return [ev.SidecarFailed(error=sc.error)]
 
 
-def _start_sidecar(agent: Agent, cfg: CompactionConfig, system: str, before: int) -> list[ev.Event]:
+async def _start_sidecar(agent: Agent, cfg: CompactionConfig, system: str, before: int) -> list[ev.Event]:
     """Start writing the Summary in the background. The Agent owns the task: it outlives this request (Q16)."""
     session, name = agent.scope.session, agent.scope.name
     view = session.model_messages()
@@ -267,31 +341,58 @@ def _start_sidecar(agent: Agent, cfg: CompactionConfig, system: str, before: int
         return []
     main, schemas = agent.main_request()
     try:
-        compact_model = _compact_model(agent)
+        dispatched = await _dispatch_summary(agent, deferrable=True, background=True)
     except NoModelConfiguredError:
         return []
-    shares = _shares_server(agent)
+    if dispatched is None:
+        return []
+    compact_model = dispatched.model
+    reservation = dispatched.reservation
+    shares = dispatched.shares_for_prefix
+    worker_window = dispatched.worker_window
     previous = parse_user_messages(view[:snapshot])
+    if not shares and worker_window > 0:
+        instruction = precompute_instruction(local=_is_local_model(agent), carries_previous=previous is not None,
+                                             wrap_user_messages=True)
+        output_reserve = int_constant("COMPACT_SUMMARY_OUTPUT_BUDGET") + cfg.user_messages_budget
+        available = worker_window - estimate_tokens([main[0]]) - estimate_text(instruction) - output_reserve
+        if adapt_summary_messages(main[1:snapshot + 1], available) is None:
+            if reservation is not None:
+                reservation.release()
+            return []
     sidecar = Sidecar(snapshot, prefix_hash(view, snapshot), text_hash(agent.system_prompt_without_mode()),
-                      on_change=agent.sidecar_changed)
+                      on_change=agent.sidecar_changed, model=str(getattr(compact_model, "name", "") or ""))
 
     def on_usage(prompt_tokens: int, completion_tokens: int, cached_tokens: int) -> None:
         agent.record_model_call(prompt_tokens, completion_tokens, cached_tokens, update_context=False)
 
     async def write() -> str:
-        text = await run_shards(compact_model, main, schemas, snapshot, cfg, on_usage, shares_server=shares,
-                                window=agent.window_tokens(), cold_budget=cfg.summarize_at - estimate_text(system),
-                                explicit_cache=getattr(compact_model, "provider", "") == "anthropic",
-                                local=_is_local_model(agent), carries_previous=previous is not None)
-        text, rebuilt = carry_forward(text, previous, cfg.user_messages_budget, view[:snapshot])
-        if rebuilt:   # the reply left out the tag: the code wrote section 6; _swap tells the user when it swaps
-            sidecar.user_messages_rebuilt = True
-            session.log("carry_forward_rebuilt", agent=name, snapshot=snapshot)
-        return text
+        async def _call() -> str:
+            text = await run_shards(compact_model, main, schemas, snapshot, cfg, on_usage, shares_server=shares,
+                                    window=worker_window, cold_budget=cfg.summarize_at - estimate_text(system),
+                                    explicit_cache=getattr(compact_model, "provider", "") == "anthropic",
+                                    local=_is_local_model(agent), carries_previous=previous is not None,
+                                    window_matches_lead=shares)
+            text, rebuilt = carry_forward(text, previous, cfg.user_messages_budget, view[:snapshot])
+            if rebuilt:   # the reply left out the tag: the code wrote section 6; _swap tells the user when it swaps
+                sidecar.user_messages_rebuilt = True
+                session.log("carry_forward_rebuilt", agent=name, snapshot=snapshot)
+            return text
+
+        try:
+            if reservation is not None:
+                async with reservation.hold(shared_with_lead=dispatched.shared_with_lead_ep, background=True):
+                    return await _call()
+            return await _call()
+        finally:
+            if reservation is not None:
+                reservation.release()
 
     agent.sidecar = sidecar
     agent.sidecar_changed(sidecar)
     sidecar.start(write)
+    if reservation is not None and sidecar.task is not None:
+        sidecar.task.add_done_callback(lambda _t: reservation.release())
     return [ev.SidecarStarted(snapshot=snapshot, tokens_before=before)]
 
 
@@ -449,7 +550,7 @@ class SidecarSummarizer:
                 return
             if before < cfg.summarize_at:
                 if agent.sidecar is None or agent.sidecar.state is SidecarState.DISCARDED:
-                    for e in _start_sidecar(agent, cfg, p.system, before):
+                    for e in await _start_sidecar(agent, cfg, p.system, before):
                         yield e
                 p.done = True
                 return
@@ -502,7 +603,8 @@ class LLMSummarizer:
         detail = ""
         overflow = reason == "overflow"
         try:
-            compact_model = _compact_model(agent)
+            dispatched = await _dispatch_summary(agent, deferrable=False, background=False)
+            assert dispatched is not None
         except NoModelConfiguredError as e:
             session.log("summary_failed", agent=name, error=redact(f"{type(e).__name__}: {e}"))
             tokens.low_yield_clears = 0
@@ -510,65 +612,105 @@ class LLMSummarizer:
             done.detail = str(e)
             yield done
             return
-        if overflow:   # 原本的內容放不進上下文：過長的訊息先截成頭尾，尾段才放得進較小的預算
-            msgs = [shorten_message(m) for m in msgs]
-        tail: list[dict[str, Any]] = []
-        to_summarize = msgs
-        if cfg.keep_recent_turns > 0:
-            # 溢位時尾段也要留（摘要失敗時它是唯一的近況），但預算較小，重試的請求才放得進上下文
-            tail_budget = max(2_000, cfg.summarize_at // 8) if overflow else max(4_000, cfg.summarize_at // 4)
-            if not overflow:   # 最新一批還沒讀的結果放不進尾段預算：換成頭尾預覽留給主模型，別整批只進摘要請求
-                fit_tool_results(msgs, tail_budget, _output_path_for(agent))
-            tail = select_recent_tail(msgs, cfg.keep_recent_turns, max_tokens=tail_budget)
-            if tail and len(tail) < len(msgs):
-                to_summarize = msgs[:-len(tail)]
-        # 要摘要的內容本身可能就放不進上下文（溢位時一定如此）：先截短再送
-        summary_budget = (cfg.summarize_at // 2 if overflow else cfg.summarize_at) - estimate_text(system)
-        to_summarize = shrink_for_summary(to_summarize, max(2_000, summary_budget))
-        # 連空白的摘要都換不出較短的對話（尾段已涵蓋幾乎全部，例如剛壓縮完）：摘要請求只是白花，直接當作沒變短
-        floor = _header_then_tail(_recovery_header(agent, "", originals, tail, len(originals) - len(tail), prompt, cfg,
-                                                   overflow=overflow, nine=self.nine), tail)
-        if _shorter(agent, floor)[0] is None:
-            tokens.low_yield_clears = 0
-            yield _unchanged(agent, tokens, cfg, before, shown_before, "summary")
-            return
-        # 尾段之後留給主模型逐字看的訊息：兩種摘要請求都要告訴摘要模型，它只摘要在這之前的內容
-        cut = bool(tail) and len(tail) < len(msgs)
-        first_kept, kept = (originals[-len(tail)], len(tail)) if cut else (None, 0)
-        import httpx
+        compact_model = dispatched.model
+        reservation = dispatched.reservation
+        shares_for_prefix = dispatched.shares_for_prefix
+        worker_window = dispatched.worker_window
+        shared_with_lead_ep = dispatched.shared_with_lead_ep
+
+        def _release_res() -> None:
+            if reservation is not None:
+                reservation.release()
+
         try:
-            text = None
-            if not overflow:   # 溢位時原本的內容放不進視窗，只能走截短的冷請求
-                upper = tokens.upper_bound(system, session.messages)   # 送的是清除之後的主對話：在這裡算才對得上
-                text = await _summary_on_main_prefix(agent, compact_model, system, upper, extra, first_kept, kept,
-                                                     nine=self.nine)
-            if text is None:
-                text = await summarize(compact_model, system, to_summarize, extra, on_usage=agent.record_model_call,
-                                       instruction=_summary_request_text(agent, originals, extra, first_kept, kept,
-                                                                         nine=self.nine, tools_listed=False))
-            if self.nine:   # section 6 of the previous Recovery Header comes first, word for word (Q14)
-                previous = parse_user_messages(originals)
-                end = len(originals) - len(tail)
-                text, rebuilt = carry_forward(text, previous, cfg.user_messages_budget, originals[:end])
-                if rebuilt:   # the reply left out the tag: the code wrote section 6
-                    detail = USER_MESSAGES_REBUILT_NOTE
-                    session.log("carry_forward_rebuilt", agent=name, snapshot=end)
-        except asyncio.CancelledError:
-            tokens.low_yield_clears = 0
-            raise
-        except (httpx.HTTPError, OSError, RuntimeError, ValueError) as e:
-            session.log("summary_failed", agent=name, error=redact(f"{type(e).__name__}: {e}"))
-            if not overflow:   # a manual or threshold compaction must not throw the conversation away: the context still fits
+            if overflow:   # 原本的內容放不進上下文：過長的訊息先截成頭尾，尾段才放得進較小的預算
+                msgs = [shorten_message(m) for m in msgs]
+            tail: list[dict[str, Any]] = []
+            to_summarize = msgs
+            if cfg.keep_recent_turns > 0:
+                # 溢位時尾段也要留（摘要失敗時它是唯一的近況），但預算較小，重試的請求才放得進上下文
+                tail_budget = max(2_000, cfg.summarize_at // 8) if overflow else max(4_000, cfg.summarize_at // 4)
+                if not overflow:   # 最新一批還沒讀的結果放不進尾段預算：換成頭尾預覽留給主模型，別整批只進摘要請求
+                    fit_tool_results(msgs, tail_budget, _output_path_for(agent))
+                tail = select_recent_tail(msgs, cfg.keep_recent_turns, max_tokens=tail_budget)
+                if tail and len(tail) < len(msgs):
+                    to_summarize = msgs[:-len(tail)]
+            # 要摘要的內容本身可能就放不進上下文（溢位時一定如此）：先截短再送
+            summary_budget = (cfg.summarize_at // 2 if overflow else cfg.summarize_at) - estimate_text(system)
+            to_summarize = shrink_for_summary(to_summarize, max(2_000, summary_budget))
+            # 連空白的摘要都換不出較短的對話（尾段已涵蓋幾乎全部，例如剛壓縮完）：摘要請求只是白花，直接當作沒變短
+            floor = _header_then_tail(_recovery_header(agent, "", originals, tail, len(originals) - len(tail), prompt, cfg,
+                                                       overflow=overflow, nine=self.nine), tail)
+            if _shorter(agent, floor)[0] is None:
                 tokens.low_yield_clears = 0
-                done = _unchanged(agent, tokens, cfg, before, shown_before, "summary")
-                done.detail = (f"摘要失敗：{e if isinstance(e, SummaryCut) else type(e).__name__}；對話保持原樣，下次門檻或再執行 /compact 會重試")
-                yield done
+                yield _unchanged(agent, tokens, cfg, before, shown_before, "summary")
                 return
-            text = "(摘要失敗，較早的對話已捨棄；最近幾輪保留在下面。完整紀錄在下面列出的檔案，需要時可以讀取)"
-            if self.nine:   # no summary, but the user's messages do not go with it: the code writes section 6 alone
-                text, _ = carry_forward(text, parse_user_messages(originals), cfg.user_messages_budget,
-                                        originals[:len(originals) - len(tail)])
-            detail = f"摘要失敗，已捨棄較早的對話（保留最近 {len(tail)} 則訊息）：{e if isinstance(e, SummaryCut) else type(e).__name__}"
+            # 尾段之後留給主模型逐字看的訊息：兩種摘要請求都要告訴摘要模型，它只摘要在這之前的內容
+            cut = bool(tail) and len(tail) < len(msgs)
+            first_kept, kept = (originals[-len(tail)], len(tail)) if cut else (None, 0)
+            cold_instruction = _summary_request_text(agent, originals, extra, first_kept, kept,
+                                                     nine=self.nine, tools_listed=False)
+            if (dispatched.overflowed or not shares_for_prefix) and worker_window > 0:
+                output_reserve = int_constant("COMPACT_SUMMARY_OUTPUT_BUDGET") + (cfg.user_messages_budget if self.nine else 0)
+                available = worker_window - estimate_tokens([{"role": "system", "content": system}]) - estimate_text(cold_instruction) - output_reserve
+                adapted = adapt_summary_messages(to_summarize, available)
+                if adapted is not None:
+                    to_summarize = adapted
+                elif dispatched.overflowed:
+                    # Indivisible unit still exceeds tier2's window: reject overflow and queue on tier1.
+                    _release_res()
+                    fallback_dispatch = await _dispatch_summary(agent, deferrable=False, background=False, explicit="tier1")
+                    assert fallback_dispatch is not None
+                    compact_model = fallback_dispatch.model
+                    reservation = fallback_dispatch.reservation
+                    shares_for_prefix = fallback_dispatch.shares_for_prefix
+                    worker_window = fallback_dispatch.worker_window
+                    shared_with_lead_ep = fallback_dispatch.shared_with_lead_ep
+            import httpx
+
+            async def _run_summary() -> str:
+                text = None
+                if not overflow and shares_for_prefix:   # 溢位時原本的內容放不進視窗，只能走截短的冷請求
+                    upper = tokens.upper_bound(system, session.messages)   # 送的是清除之後的主對話：在這裡算才對得上
+                    text = await _summary_on_main_prefix(agent, compact_model, system, upper, extra, first_kept, kept,
+                                                         nine=self.nine, shares_for_prefix=shares_for_prefix,
+                                                         window=worker_window)
+                if text is None:
+                    text = await summarize(compact_model, system, to_summarize, extra, on_usage=agent.record_model_call,
+                                           instruction=cold_instruction)
+                return text
+
+            try:
+                if reservation is not None:
+                    async with reservation.hold(shared_with_lead=shared_with_lead_ep, background=False):
+                        text = await _run_summary()
+                else:
+                    text = await _run_summary()
+                if self.nine:   # section 6 of the previous Recovery Header comes first, word for word (Q14)
+                    previous = parse_user_messages(originals)
+                    end = len(originals) - len(tail)
+                    text, rebuilt = carry_forward(text, previous, cfg.user_messages_budget, originals[:end])
+                    if rebuilt:   # the reply left out the tag: the code wrote section 6
+                        detail = USER_MESSAGES_REBUILT_NOTE
+                        session.log("carry_forward_rebuilt", agent=name, snapshot=end)
+            except asyncio.CancelledError:
+                tokens.low_yield_clears = 0
+                raise
+            except (httpx.HTTPError, OSError, RuntimeError, ValueError) as e:
+                session.log("summary_failed", agent=name, error=redact(f"{type(e).__name__}: {e}"))
+                if not overflow:   # a manual or threshold compaction must not throw the conversation away: the context still fits
+                    tokens.low_yield_clears = 0
+                    done = _unchanged(agent, tokens, cfg, before, shown_before, "summary")
+                    done.detail = (f"摘要失敗：{e if isinstance(e, SummaryCut) else type(e).__name__}；對話保持原樣，下次門檻或再執行 /compact 會重試")
+                    yield done
+                    return
+                text = "(摘要失敗，較早的對話已捨棄；最近幾輪保留在下面。完整紀錄在下面列出的檔案，需要時可以讀取)"
+                if self.nine:   # no summary, but the user's messages do not go with it: the code writes section 6 alone
+                    text, _ = carry_forward(text, parse_user_messages(originals), cfg.user_messages_budget,
+                                            originals[:len(originals) - len(tail)])
+                detail = f"摘要失敗，已捨棄較早的對話（保留最近 {len(tail)} 則訊息）：{e if isinstance(e, SummaryCut) else type(e).__name__}"
+        finally:
+            _release_res()
         header = _recovery_header(agent, text, originals, tail, len(originals) - len(tail), prompt, cfg,
                                   overflow=overflow, nine=self.nine)
         new = _header_then_tail(header, tail)
@@ -613,12 +755,12 @@ async def compact_context(agent: Agent, tokens: Tokens, prompt: str,
     trigger = "manual" if force_reason == "manual" else "auto"
     first_before: int | None = None
     last_after: int | None = None
-    if agent.config.memory_extraction and not agent.config.memory_read_only:
-        await agent.run_memory_extraction("pre_compact")
     async for e in _compact_pass(agent, tokens, prompt, force_reason, extra):
         yield e
         if isinstance(e, ev.CompactionStarted) and first_before is None:
             first_before = e.tokens_before
+            if agent.config.memory_extraction and not agent.config.memory_read_only:
+                await agent.run_memory_extraction("pre_compact")
             for ran in await hooks.before_compact(origin, trigger=trigger):
                 yield ran
         elif isinstance(e, ev.CompactionDone):

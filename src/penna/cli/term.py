@@ -58,6 +58,13 @@ class SyncOutput:
             self.inner.write_raw(ESU)
         self.inner.flush()
 
+    def disable(self) -> None:
+        was_active = self.enabled or self._open
+        self.enabled = False
+        self._open = False
+        if was_active:
+            self.inner.write_raw(ESU)
+
     def __getattr__(self, name: str) -> Any:
         if name == "inner":                 # 還沒設 inner（copy／pickle 先建空物件再查屬性）：不要自己呼叫自己
             raise AttributeError(name)
@@ -191,6 +198,17 @@ def setup_windows_console() -> None:
         try:
             stream.reconfigure(encoding="utf-8", errors="replace")
         except (OSError, AttributeError):
+            pass
+
+
+def flush_stdio() -> None:
+    """安全 flush stdout 與 stderr（os._exit 前呼叫，避免緩衝區遺失）。"""
+    for stream in (sys.stdout, sys.stderr):
+        if stream is None:
+            continue
+        try:
+            stream.flush()
+        except (OSError, ValueError):
             pass
 
 

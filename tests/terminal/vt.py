@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any
@@ -80,19 +81,28 @@ class MainPrompt:
 @contextlib.asynccontextmanager
 async def main_prompt(workdir: Path, history: tuple[str, ...] = ()) -> AsyncIterator[MainPrompt]:
     """history：提示開起來之前，先以主提示送出的方式記進輸入歷史的字串（舊的在前）。"""
-    with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
-        session = InputRouter(None, workdir=workdir)._build_prompt_session()
-        for entry in history:
-            session.history.record(entry)
-        task = asyncio.create_task(session.prompt_async("> "))
-        try:
-            require(await wait_until(lambda: session.app.is_running, 5), "主提示沒有啟動")
-            yield MainPrompt(session, pipe, task)
-        finally:
-            if not task.done():
-                session.app.exit(result="")
-            with contextlib.suppress(BaseException):
-                await task
+    prev_term = os.environ.get("TERM")
+    if not prev_term or prev_term.lower() == "dumb":
+        os.environ["TERM"] = "xterm-256color"
+    try:
+        with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+            session = InputRouter(None, workdir=workdir)._build_prompt_session()
+            for entry in history:
+                session.history.record(entry)
+            task = asyncio.create_task(session.prompt_async("> "))
+            try:
+                require(await wait_until(lambda: session.app.is_running, 5), "主提示沒有啟動")
+                yield MainPrompt(session, pipe, task)
+            finally:
+                if not task.done():
+                    session.app.exit(result="")
+                with contextlib.suppress(BaseException):
+                    await task
+    finally:
+        if prev_term is None:
+            os.environ.pop("TERM", None)
+        else:
+            os.environ["TERM"] = prev_term
 
 
 # ---- Settings 頁 ----

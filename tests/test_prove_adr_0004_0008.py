@@ -200,18 +200,15 @@ def test_prove_default_tools_adheres_to_adr_0004_and_0008():
     names = set(reg.names())
     assert "DeleteMemory" not in names
     assert "MergeTaskWorktree" not in names
-    # Office tools remain registered and unconditionally deferred
-    for office_tool in ("WriteSpreadsheet", "UpdateSpreadsheet", "AggregateCells", "WriteDocument"):
-        t = reg.get(office_tool)
+    # Specialized AST symbol tools and BashOutput remain deferred; Monitor stays active
+    for deferred_tool in ("BashOutput", "SymbolOutline", "RepoMap"):
+        t = reg.get(deferred_tool)
         assert t is not None and t.defer is True
-    # BashOutput is deferred while Monitor remains active
-    bash_out = reg.get("BashOutput")
     monitor = reg.get("Monitor")
-    assert bash_out is not None and bash_out.defer is True
     assert monitor is not None and monitor.defer is False
-    # Bundled skills include office-documents and skill-creator even on untrusted workspaces
+    # Bundled skills include skill-creator even on untrusted workspaces
     skills, _ = discover_skills(Path.cwd(), trusted=False)
-    assert "office-documents" in skills and "skill-creator" in skills
+    assert "skill-creator" in skills
     assert not any(s.source in PROJECT_SKILL_SOURCES for s in skills.values())
 
 

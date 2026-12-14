@@ -55,7 +55,11 @@ jobs:
           PENNA_HOME="$PWD/smoke_home" ./exe/penna setup
           test -s smoke_home/.env
           test -s smoke_home/settings.json
-          for skill in office-documents skill-creator; do
+          shopt -s nullglob
+          skill_files=(src/penna/skills/*/SKILL.md)
+          test "${#skill_files[@]}" -gt 0
+          for skill_file in "${skill_files[@]}"; do
+            skill="$(basename "$(dirname "$skill_file")")"
             out="$(PENNA_HOME="$PWD/smoke_home" ./exe/penna skills "$skill")"
             test -n "$out"
             if echo "$out" | grep -q "找不到 Skill"; then

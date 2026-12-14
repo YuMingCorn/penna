@@ -13,10 +13,13 @@ from . import events as ev
 from .usage import UsageTracker
 
 DONE_VISIBLE_S = 30.0
+SYSTEM_DONE_VISIBLE_S = 3.0
 KEEP_FINISHED = 20             # 完成／停止的 agent 最多留這麼多筆（給 Ctrl+O 展開）；更舊的整筆刪掉，不會越積越多
 LOG_LIMIT = 400                 # 每個 agent 最多留這麼多行逐字稿（Enter 全螢幕看）
 RUNNING, DONE, FAILED, STOPPED = "running", "done", "failed", "stopped"
 MAIN = "main"
+SYSTEM_ACTIVITY_KINDS = frozenset({"summary", "memory", "classifier", "recall", "hook"})
+LONG_LIVED_KINDS = frozenset({"agent", "shell"})
 
 
 def _args_summary(args: dict[str, Any]) -> str:
@@ -40,6 +43,8 @@ class AgentEntry:
     status: str = RUNNING
     finished: float | None = None  # time.monotonic()
     activity: str = ""            # 例如「執行 Read」
+    kind: str = "agent"           # "main" | "agent" | "shell" | "summary" | "memory" | "classifier" | "recall" | "hook"
+    long_lived: bool = True
     usage: UsageTracker | None = field(default=None, repr=False)
     stop: Callable[[], bool] | None = field(default=None, repr=False)
     ended: Callable[[], str | None] | None = field(default=None, repr=False)   # 背景任務已結束時回傳狀態；開始前就被停掉時靠它收尾
@@ -62,6 +67,9 @@ class AgentRow:
     prompt_tokens: int
     completion_tokens: int
     stoppable: bool
+    kind: str = "agent"
+    long_lived: bool = True
+    finished_at: float | None = None
 
 
 class AgentRegistry:
@@ -73,18 +81,109 @@ class AgentRegistry:
         """登記 lead；重複呼叫不會重置開始時間。"""
         entry = self._entries.get(MAIN)
         if entry is None:
-            self._entries[MAIN] = AgentEntry(MAIN, MAIN, model=model, started=self._born[0],
-                                             started_wall=self._born[1], usage=usage)
+            self._entries[MAIN] = AgentEntry(
+                MAIN, MAIN, model=model, started=self._born[0],
+                started_wall=self._born[1], kind=MAIN, long_lived=True, usage=usage,
+            )
         else:
             entry.usage = usage
             entry.model = model or entry.model
+            entry.kind = MAIN
+            entry.long_lived = True
 
     def start(self, name: str, *, title: str = "", description: str = "", model: str = "", background: bool = False,
-              usage: UsageTracker | None = None, stop: Callable[[], bool] | None = None) -> AgentEntry:
-        entry = AgentEntry(name, name, title=title, description=description, model=model, background=background,
-                           started=time.monotonic(), started_wall=time.time(), usage=usage, stop=stop)
+              usage: UsageTracker | None = None, stop: Callable[[], bool] | None = None,
+              kind: str = "agent", long_lived: bool | None = None) -> AgentEntry:
+        is_long_lived = (kind not in SYSTEM_ACTIVITY_KINDS) if long_lived is None else bool(long_lived)
+        entry = AgentEntry(
+            name, name, title=title, description=description, model=model, background=background,
+            started=time.monotonic(), started_wall=time.time(), kind=kind, long_lived=is_long_lived,
+            usage=usage, stop=stop,
+        )
         self._entries[name] = entry
         return entry
+
+    def register_activity(
+        self,
+        activity_id: str,
+        *,
+        kind: str,
+        model: str = "",
+        summary: str = "",
+        cancel_fn: Callable[[], None] | None = None,
+        long_lived: bool | None = None,
+    ) -> str:
+        """登記短促系統活動或背景活動（summary/memory/classifier/recall/hook/shell）。"""
+        is_long_lived = (kind not in SYSTEM_ACTIVITY_KINDS) if long_lived is None else bool(long_lived)
+        stop_cb: Callable[[], bool] | None = None
+        if cancel_fn is not None:
+            def _stop(fn: Callable[[], None] = cancel_fn) -> bool:
+                fn()
+                return True
+            stop_cb = _stop
+        entry = AgentEntry(
+            id=activity_id,
+            name=activity_id,
+            title=kind,
+            description="",
+            model=model,
+            background=True,
+            started=time.monotonic(),
+            started_wall=time.time(),
+            status=RUNNING,
+            activity=summary,
+            kind=kind,
+            long_lived=is_long_lived,
+            stop=stop_cb,
+        )
+        label = f"{kind}:{model}" if model else kind
+        self._log(entry, f"● {label}" + (f"  {summary}" if summary else ""))
+        self._entries[activity_id] = entry
+        return activity_id
+
+    def update_activity(self, activity_id: str, *, summary: str | None = None, model: str | None = None) -> None:
+        entry = self._entries.get(activity_id)
+        if entry is None or entry.status != RUNNING:
+            return
+        if summary is not None:
+            entry.activity = summary
+        if model is not None:
+            entry.model = model
+
+    def finish_activity(self, activity_id: str, *, status: str = DONE, summary: str = "") -> None:
+        entry = self._entries.get(activity_id)
+        if entry is None or entry.status != RUNNING:
+            return
+        entry.status = status
+        entry.finished = time.monotonic()
+        entry.activity = summary
+        entry.stop = None
+        entry.ended = None
+        if summary:
+            self._log(entry, f"  ⎿ {'✗ ' if status == FAILED else ''}{summary}")
+        self._evict_finished()
+
+    def cancel_activity(self, activity_id: str) -> bool:
+        """取消執行中的系統活動並立即收斂至 STOPPED；若為長任務則轉呼叫其 stop handle。"""
+        entry = self._entries.get(activity_id)
+        if entry is None or entry.status != RUNNING:
+            return False
+        stop_cb = entry.stop
+        if entry.long_lived:
+            return bool(stop_cb is not None and stop_cb())
+        if stop_cb is not None:
+            stop_cb()
+        if entry.status == RUNNING:
+            self.finish_activity(activity_id, status=STOPPED, summary="已取消")
+        return True
+
+    def clear_failed_system_activities(self) -> None:
+        """下一輪使用者送出新回合時，清除保留中的失敗短促系統活動列。"""
+        for name in [
+            k for k, e in self._entries.items()
+            if k != MAIN and not e.long_lived and e.status == FAILED
+        ]:
+            del self._entries[name]
 
     def observe(self, name: str, e: Any) -> None:
         """把子 agent 的事件轉成目前活動：ToolCall → 「執行 <工具>」，新一輪 → 清空。"""
@@ -116,15 +215,20 @@ class AgentRegistry:
         entry = self._entries.get(name)
         return list(entry.log) if entry is not None else []
 
+    def _evict_finished(self) -> None:
+        old = sorted(
+            (e for e in self._entries.values() if e.status in (DONE, STOPPED) and e.finished is not None),
+            key=lambda e: (e.long_lived, e.finished or 0.0),
+        )
+        for e in old[:max(0, len(old) - KEEP_FINISHED)]:
+            del self._entries[e.name]
+
     def finish(self, name: str, status: str) -> None:
         entry = self._entries.get(name)
         if entry is None or entry.status != RUNNING:
             return
         entry.status, entry.finished, entry.activity, entry.stop, entry.ended = status, time.monotonic(), "", None, None
-        old = sorted((e for e in self._entries.values() if e.status in (DONE, STOPPED) and e.finished is not None),
-                     key=lambda e: e.finished or 0.0)
-        for e in old[:max(0, len(old) - KEEP_FINISHED)]:
-            del self._entries[e.name]
+        self._evict_finished()
 
     def stop(self, name: str) -> bool:
         entry = self._entries.get(name)
@@ -136,15 +240,21 @@ class AgentRegistry:
         if entry is not None and name != MAIN and entry.status != RUNNING:
             del self._entries[name]
 
-    def snapshot(self, now: float) -> list[AgentRow]:
-        """now 是 time.monotonic()。main 在最前面，其餘依開始時間排序；完成／停止超過 30 秒的列不回傳，失敗的列留著。"""
+    def snapshot(self, now: float | None = None) -> list[AgentRow]:
+        """now 是 time.monotonic()。main 在最前面，其餘依開始時間排序；
+        長任務完成／停止超過 30 秒不回傳，短促系統活動超過 3 秒不回傳，失敗列持續保留至清除或下一回合。"""
+        now = time.monotonic() if now is None else now
         for entry in list(self._entries.values()):
             if entry.status == RUNNING and entry.ended is not None and (status := entry.ended()) is not None:
                 self.finish(entry.name, status)
         rows: list[AgentRow] = []
         for entry in sorted(self._entries.values(), key=lambda x: (x.name != MAIN, x.started)):
-            if entry.status in (DONE, STOPPED) and entry.finished is not None and now - entry.finished > DONE_VISIBLE_S:
-                continue
+            if entry.status in (DONE, STOPPED) and entry.finished is not None:
+                if entry.long_lived:
+                    if now - entry.finished > DONE_VISIBLE_S:
+                        continue
+                elif now - entry.finished >= SYSTEM_DONE_VISIBLE_S:
+                    continue
             end = entry.finished if entry.finished is not None else now
             own = entry.usage.total if entry.usage is not None else None
             rows.append(AgentRow(
@@ -152,5 +262,7 @@ class AgentRegistry:
                 background=entry.background, status=entry.status, activity=entry.activity,
                 since_wall=entry.started_wall, elapsed_s=max(0.0, end - entry.started),
                 prompt_tokens=own.prompt_tokens if own else 0, completion_tokens=own.completion_tokens if own else 0,
-                stoppable=entry.status == RUNNING and entry.stop is not None))
+                stoppable=entry.status == RUNNING and entry.stop is not None,
+                kind=entry.kind, long_lived=entry.long_lived, finished_at=entry.finished,
+            ))
         return rows

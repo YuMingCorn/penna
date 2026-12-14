@@ -75,6 +75,8 @@ class Sidecar:
     task: asyncio.Task[None] | None = field(default=None, repr=False)
     announced: SidecarState | None = None   # the last state the lead reported to the UI
     on_change: Callable[["Sidecar"], None] | None = field(default=None, repr=False)
+    model: str = ""
+    activity_id: str = ""
 
     def _move(self, to: SidecarState, *, summary: str = "", error: str = "", reason: str = "") -> bool:
         """The only place the state changes. An illegal move (for example a finished task reporting after a discard)
@@ -353,6 +355,43 @@ class ShardFailed(RuntimeError):
     pass
 
 
+class WindowTooSmallError(ShardFailed):
+    """Raised when even an indivisible summary unit exceeds the target model's effective context window."""
+
+
+def adapt_summary_messages(messages: list[dict[str, Any]], max_tokens: int) -> list[dict[str, Any]] | None:
+    """Adapt conversation messages to fit a target summary window; return None if an indivisible unit still overflows."""
+    if max_tokens <= 0:
+        return None
+    if not messages:
+        return []
+    if estimate_tokens(messages) <= max_tokens:
+        return messages
+    shrunk = shrink_for_summary(messages, max_tokens)
+    if estimate_tokens(shrunk) <= max_tokens:
+        return shrunk
+    if len(shrunk) > 1:
+        kept_rev: list[dict[str, Any]] = []
+        note_budget = 60
+        used = 0
+        for msg in reversed(shrunk):
+            cost = estimate_tokens([msg])
+            if used + cost + note_budget > max_tokens:
+                break
+            kept_rev.append(msg)
+            used += cost
+        if kept_rev:
+            kept_rev.reverse()
+            omitted = len(shrunk) - len(kept_rev)
+            note = {"role": "user", "content": f"[較早的 {omitted} 則訊息因目標視窗較小省略，僅保留近期片段供摘要]"}
+            candidate = [note, *kept_rev] if omitted > 0 else kept_rev
+            if estimate_tokens(candidate) <= max_tokens:
+                return candidate
+            if estimate_tokens(kept_rev) <= max_tokens:
+                return kept_rev
+    return None
+
+
 async def _shard(model: SummaryModel, request: list[dict[str, Any]], tools: list[dict[str, Any]], wanted: tuple[int, ...],
                  on_usage: UsageFn | None, started: asyncio.Event | None) -> dict[int, str]:
     """One shard, with one retry: a tool call, an empty or unparsable reply, or a request error counts as a failure."""
@@ -402,17 +441,19 @@ async def _single(model: SummaryModel, request: list[dict[str, Any]], tools: lis
 async def run_shards(model: SummaryModel, main_messages: list[dict[str, Any]], tools: list[dict[str, Any]],
                      snapshot: int, cfg: CompactionConfig, on_usage: UsageFn | None = None, *,
                      shares_server: bool, window: int, cold_budget: int, explicit_cache: bool = False,
-                     local: bool = False, carries_previous: bool = False, extra: str = "") -> str:
+                     local: bool = False, carries_previous: bool = False, extra: str = "",
+                     window_matches_lead: bool = True) -> str:
     """Write the nine-section Summary of main_messages[1:snapshot + 1] (main_messages[0] is the system message).
 
-    - Staggered shards (the compact model is on the main model's server and the prefix is at least
+    - Staggered shards (the compact model is on the main model's server, windows match, and the prefix is at least
       cfg.shard_min_tokens): shard A first; once A's stream gives its first event, B and C together. Each is one
       request on the same prefix and tool list, so the server's cache entry written by A is read by B and C.
     - Otherwise one request with all nine sections: on the main prefix when the compact model shares the server and it
-      fits the window, else a cold request (no tools, long messages shortened to cold_budget tokens).
+      fits the window, else a cold request (no tools, adapted to fit the worker window; raises WindowTooSmallError if
+      an indivisible unit still exceeds the worker window).
     A shard that fails twice fails the whole call; a summary with missing shards is never returned (Q12)."""
     prefix_tokens = estimate_tokens(main_messages[:snapshot + 1]) + estimate_text(json.dumps(tools, ensure_ascii=False))
-    fits = window > 0 and shares_server
+    fits = window > 0 and shares_server and window_matches_lead
     if fits and prefix_tokens >= cfg.shard_min_tokens:
         longest = max(int_constant("COMPACT_SUMMARY_OUTPUT_BUDGET"), cfg.user_messages_budget)
         biggest = max(estimate_text(shard_instruction(k, local=local, carries_previous=carries_previous)) for k in "ABC")
@@ -421,9 +462,18 @@ async def run_shards(model: SummaryModel, main_messages: list[dict[str, Any]], t
                                     carries_previous)
     instruction = precompute_instruction(extra=extra, local=local, carries_previous=carries_previous,
                                          wrap_user_messages=True)
-    if fits and prefix_tokens + estimate_text(instruction) + int_constant("COMPACT_SUMMARY_OUTPUT_BUDGET") + cfg.user_messages_budget <= window:
+    output_reserve = int_constant("COMPACT_SUMMARY_OUTPUT_BUDGET") + cfg.user_messages_budget
+    if fits and prefix_tokens + estimate_text(instruction) + output_reserve <= window:
         request = shard_request(main_messages, snapshot, instruction, explicit_cache=explicit_cache)
         return await _single(model, request, tools, on_usage)
+    if window > 0 and not fits:
+        overhead = estimate_tokens([main_messages[0]]) + estimate_text(instruction) + output_reserve
+        available = window - overhead
+        target_budget = min(max(256, cold_budget), available) if available > 0 else 0
+        adapted = adapt_summary_messages(main_messages[1:snapshot + 1], target_budget)
+        if adapted is None:
+            raise WindowTooSmallError(f"summary input exceeds target model window ({window} tokens)")
+        return await _single(model, [main_messages[0], *join_instruction(adapted, instruction)], [], on_usage)
     cold = shrink_for_summary(main_messages[1:snapshot + 1], max(2_000, cold_budget))
     return await _single(model, [main_messages[0], *join_instruction(cold, instruction)], [], on_usage)
 

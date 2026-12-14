@@ -110,9 +110,92 @@ async def test_an_askuser_form_arriving_mid_line_is_not_answered_by_the_keys_bei
             assert router.steer_draft == "補充2"
 
 
-# ---- 狀態列與補全 ----------------------------------------------------------------
+# ---- Wave 4: --no-tui SteerInput ↑ LIFO 拉回與中斷退隊草稿還原 -----------------------
 
 
-# ---- 防誤觸 ---------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_steer_input_up_arrow_pulls_back_lifo_when_empty_and_preserves_queue_when_non_empty():
+    """--no-tui SteerInput：
+    - 輸入框空白時按 ↑ 依 LIFO 拉回最新一筆排隊項目（含待送、/cmd、!cmd 與 _held）到輸入框，游標在尾端。
+    - 輸入框有草稿時按 ↑ 不動佇列。
+    """
+    with create_pipe_input() as pipe:
+        router = tty_router(pipe)
+        async with router.steering():
+            await live(router)
+
+            # 模擬有一筆已進 _held 的 /held，再排入普通訊息與 !git status
+            router._deliver("/held")
+            assert router.drain_steer() == []
+            router._deliver("第二則訊息")
+            router._deliver("!git status")
+
+            # 輸入框有文字時按 ↑：不拉回排隊項目
+            keys(pipe, "草稿中")
+            await until(lambda: router.steer_draft == "草稿中")
+            keys(pipe, "\x1b[A")
+            await asyncio.sleep(0.06)
+            assert router.waiting_ordered() == [
+                ("待執行", "/held"),
+                ("待送", "第二則訊息"),
+                ("待執行", "!git status"),
+            ]
+
+            # 清空草稿（Ctrl+U）後按 ↑：依 LIFO 拉回 !git status（游標在尾端）
+            keys(pipe, "\x15")
+            await until(lambda: router.steer_draft == "")
+            keys(pipe, "\x1b[A")
+            await until(lambda: router.steer_draft == "!git status")
+            assert router._steer._session.default_buffer.cursor_position == len("!git status")
+
+            # 編輯後按 Enter 重排至尾端
+            keys(pipe, " -s\r")
+            await until(lambda: router.steer_draft == "" and ("待執行", "!git status -s") in router.waiting_ordered())
+
+            # 連續清空並按 ↑：依序拉回 !git status -s -> 第二則訊息 -> /held（含 _held！）
+            for expected in ("!git status -s", "第二則訊息", "/held"):
+                keys(pipe, "\x1b[A")
+                await until(lambda exp=expected: router.steer_draft == exp)
+                keys(pipe, "\x15")
+                await until(lambda: router.steer_draft == "")
+
+            assert router.waiting() == ([], [])
+
+
+@pytest.mark.asyncio
+async def test_steer_input_interrupt_restores_last_drained_to_carry_or_keeps_existing_draft():
+    notices: list[str] = []
+    with create_pipe_input() as pipe:
+        router = tty_router(pipe)
+        router.on_notice = notices.append
+
+        # 情境 A：中斷時輸入框空白 -> 抑制「接著依序處理」訊息，最後一筆退隊項目寫入 carry
+        async with router.steering():
+            await live(router)
+            router._deliver("msg1")
+            router._deliver("/status")
+            router.mark_interrupted()
+        assert not any("接著依序處理" in n for n in notices)
+        drained = router.drain_pending_on_interrupt()
+        assert drained == ["msg1", "/status"]
+        router.restore_draft_or_notice(drained)
+        assert router._steer.take_carry() == "/status"
+        assert any("已退隊 2 筆待處理項目（最後一筆已回填）" in n for n in notices)
+
+        # 情境 B：中斷時輸入框已有草稿 -> 完整保留草稿，僅提示退隊筆數
+        notices.clear()
+        async with router.steering():
+            await live(router)
+            keys(pipe, "未送出的草稿")
+            await until(lambda: router.steer_draft == "未送出的草稿")
+            router._deliver("later-msg")
+            router.mark_interrupted()
+        assert not any("接著依序處理" in n for n in notices)
+        drained2 = router.drain_pending_on_interrupt()
+        assert drained2 == ["later-msg"]
+        router.restore_draft_or_notice(drained2)
+        assert router._steer.take_carry() == "未送出的草稿"
+        assert any("已退隊 1 筆待處理項目" in n for n in notices)
+
 
 

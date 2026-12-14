@@ -1,6 +1,6 @@
 # Run project-only background memory extraction with zero tool access, merge-aware writes, and strict read-only boundaries
 
-Status: Implemented (amended 2026-12-13; builds on ADR 0004 and ADR 0005)
+Status: Implemented (amended 2026-12-13; builds on ADR 0004 and ADR 0005; routing extended by ADR 0014)
 Date: 2026-12-11 (amended 2026-12-13)
 
 Penna previously relied entirely on model-initiated `Write` and `Edit` calls to populate its `Memory Store`, which caused durable workflow decisions and project state to be dropped unless the user manually asked the agent to consolidate memories at session end. We decided to separate persistent memory into three explicit layers under a single out-of-the-box master switch (`Memory Store`, `Memory Recall`, and `Memory Extraction`), keep generic file tools (`Read`, `Write`, `Edit`, `Grep`, `Glob`) as the model tool surface while hard-denying direct writes to `MEMORY.md`, and run an automated background `Memory Extraction` pass triggered strictly at deterministic boundaries (`turn_batch`, `pre_compact`, and `session_end`) on an existing `classifier` or `compact` `Role Route` with zero tool-execution capability.
@@ -20,3 +20,4 @@ Background `Memory Extraction` writes exclusively to the current project's `Memo
 - Automated extraction counts user turns rather than raw tool-heavy message counts, preserves the most recent transcript tail within the character budget, aligns watermarks across `pre_compact` compaction, `/clear`, and `/rewind`, and surfaces newly written memories via rich turn notices (filename, title, and summary) without mutating the active session's frozen system prompt prefix.
 - Single-shot `-p` scripts, untrusted workspaces, and all `Subagents` remain strictly read-only with respect to shared `Memory Stores` unless explicitly opted in (`--allow-memory-write` on trusted `-p` runs).
 - Cross-project user-scope memory retains its interactive confirmation boundary without an accumulating background pending queue, while `/memory consolidate` provides explicit deduplication and pruning for project stores.
+- Routing amendment (see `docs/adr/0014-unified-tier1-tier2-slot-aware-dispatch.md`): **Memory Extraction** and **Memory Consolidation** use unified slot-aware `tier1`/`tier2` overflow dispatch while keeping single-slot `lead` contention protection and ADR 0007's `index_only` **Memory Recall** default intact.

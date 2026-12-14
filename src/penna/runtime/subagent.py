@@ -259,7 +259,7 @@ async def _finalize_worktree(wt_mgr: WorktreeManager | None, wt: Worktree | None
 def _subagent_status(parent: Agent, target: str) -> ToolOutput:
     runner = parent.services.background_tasks
     registry = parent.services.agent_registry
-    rows = {r.name: r for r in registry.snapshot(time.monotonic()) if r.name != "main"}
+    rows = {r.name: r for r in registry.snapshot(time.monotonic()) if r.name != "main" and r.kind == "agent"}
     if target:
         rec = runner.find(target)
         row = rows.get(rec.agent_name if rec is not None else target)
@@ -308,7 +308,8 @@ def _subagent_stop(parent: Agent, target: str) -> ToolOutput:
         if stopped:
             return ToolOutput(f"Stopped subagent {rec.id} ({rec.agent_name or rec.name}).")
         return ToolOutput(f"Error: could not stop subagent {rec.id}.", True)
-    if parent.services.agent_registry.stop(target):
+    snap = {r.name: r for r in parent.services.agent_registry.snapshot(time.monotonic()) if r.kind == "agent"}
+    if target in snap and parent.services.agent_registry.stop(target):
         return ToolOutput(f"Stopped subagent {target}.")
     return ToolOutput(f"Error: no running subagent matches {target!r}. Call Agent(action='status') to list active subagents.", True)
 
@@ -411,10 +412,21 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
         if adef is not None and not node_hint:      # 呼叫明確給的 node 優先於定義檔的 model
             node_hint, model_note = definition_model_hint(pool, adef)
             note = _append_note(note, model_note) if model_note else note
-        preferred_tiers = adef.preferred_tiers if adef is not None else ("primary", "fast", "low")
+        preferred_tiers = adef.preferred_tiers if adef is not None else ("tier1", "tier2")
+        reservation: Any = None
         try:
-            if hasattr(pool, "for_subagent"):
-                child_model: ModelClient = pool.for_subagent(
+            if hasattr(pool, "dispatch_auxiliary"):
+                decision = await pool.dispatch_auxiliary(
+                    "subagent",
+                    explicit=node_hint,
+                    deferrable=False,
+                    background=background,
+                )
+                assert decision is not None
+                child_model: ModelClient = decision.model
+                reservation = decision.reservation
+            elif hasattr(pool, "for_subagent"):
+                child_model = pool.for_subagent(
                     explicit=node_hint,
                     preferred_tiers=preferred_tiers,
                     background=background,
@@ -423,6 +435,10 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
                 child_model = pool.for_tier(node_hint) if node_hint else pool.for_role("subagent")
         except NoModelConfiguredError as e:
             return ToolOutput(f"Error: {e}", True)
+
+        def _release_reservation() -> None:
+            if reservation is not None:
+                reservation.release()
 
         wt_mgr: WorktreeManager | None = None
         wt: Worktree | None = None
@@ -433,6 +449,7 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
             try:
                 wt = await asyncio.to_thread(wt_mgr.ensure, wt_id)
             except WorktreeError as e:
+                _release_reservation()
                 return ToolOutput(f"Error: {e}", True)
             if wt.created:
                 tctx.send(ev.WorktreeCreated(task_id=wt_id, path=str(wt.path), branch=wt.branch))
@@ -475,6 +492,7 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
                         owner=name,
                     )
                 except TaskError as e:
+                    _release_reservation()
                     await _finalize_worktree(wt_mgr, wt, wt_id, tctx)
                     return ToolOutput(f"Error: {e}", True)
                 handed_task_id = bound_task.id
@@ -512,6 +530,9 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
             *,
             is_background: bool,
         ) -> ev.Done | None:
+            if reservation is not None:
+                async with reservation.hold(shared_with_lead=shared_with_lead, background=is_background):
+                    return await _drive(child_agent, child_prompt, can_use_tool, forward, progress)
             slot_fn = getattr(child_ep, "subagent_slot", None)
             if callable(slot_fn):
                 async with slot_fn(shared_with_lead=shared_with_lead, background=is_background):
@@ -566,6 +587,7 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
                     state = "killed"
                     raise
                 finally:
+                    _release_reservation()
                     _release_task_on_exit()
                     registry.finish(name, DONE if state == "completed" else STOPPED if state == "killed" else FAILED)
                     m = _metrics(child, model_name, started)
@@ -594,14 +616,25 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
                     agent_name=name, worktree_id=wt_id if wt is not None else "",
                     worktree_branch=wt.branch if wt is not None else "")
             except TaskLimitError as e:
+                _release_reservation()
                 _release_task_on_exit()
                 registry.finish(name, FAILED)
                 registry.clear(name)
                 await _finalize_worktree(wt_mgr, wt, wt_id, tctx)
                 return ToolOutput(f"Error: {e}", True)
-            entry.stop = lambda: runner.kill(rec.id)
+            def _stop_bg() -> bool:
+                _release_reservation()
+                return runner.kill(rec.id)
+
+            entry.stop = _stop_bg
             # 任務在開始前就被停掉時 job() 的 finally 不會跑：由登記表在下一次刷新時照任務狀態收尾
-            entry.ended = lambda: (None if not rec.done else STOPPED if rec.state == "killed" else FAILED)
+            def _ended() -> str | None:
+                if not rec.done:
+                    return None
+                _release_reservation()
+                return STOPPED if rec.state == "killed" else FAILED
+
+            entry.ended = _ended
             wal.log("subagent_started", name=name, tool_call_id=tctx.tool_call_id, mode=mode, background=True,
                     session=child.scope.session.id)
             tctx.send(ev.SubagentSpawned(name=name, title=title, description=f"{desc} (background {rec.id})",
@@ -611,6 +644,7 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
             if note:
                 lines.append(f"[note: {note}]")
             if rec.state == "killed":
+                _release_reservation()
                 _release_task_on_exit()
                 registry.finish(name, FAILED)
                 lines.append(rec.error)
@@ -759,6 +793,7 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
                         promote_waiter.cancel()
                         await asyncio.gather(promote_waiter, return_exceptions=True)
                     if not promoted_rec:
+                        _release_reservation()
                         _release_task_on_exit()
                         registry.finish(name, status)
                         m = _metrics(child, model_name, started)
@@ -768,6 +803,7 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
                         stopped = jobs.kill_owned_by(child.scope.name)
         except BaseException:
             if not promoted_rec:
+                _release_reservation()
                 _release_task_on_exit()
             raise
         wt_note = await _finalize_worktree(wt_mgr, wt, wt_id, tctx)

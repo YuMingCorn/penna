@@ -15,7 +15,7 @@ import pytest
 from penna.cli.commands import dispatch
 from penna.cli.history import is_secret, mask_command_secrets
 from penna.cli.keymap import caret_point
-from penna.cli.model_panel import DISCARD_FORM_PROMPT, SECRET_DOT, NodeForm, blank_node_draft
+from penna.cli.model_panel import DISCARD_FORM_PROMPT, SAVE, SECRET_DOT, NodeForm, blank_node_draft
 from penna.cli.panel import split_lines
 
 from .helpers.node_config import fake_engine_nodes, isolated, make_app, out  # noqa: F401 - fixtures
@@ -156,7 +156,8 @@ async def test_model_add_command_opens_unified_node_form(tmp_path):
         panel.handle("enter")
         panel.insert("l")                           # user -> project
         panel.handle("enter")
-        panel.handle("c-s")
+        panel.cursor = panel.row_index(SAVE)
+        panel.handle("enter")
         return True
 
     app.input_layer = SimpleNamespace(is_interactive_tty=True, open_panel=fake_open)

@@ -13,6 +13,7 @@ frozen system prompt prefix.
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import re
 from dataclasses import dataclass, field
@@ -22,6 +23,7 @@ from ..config.defaults import float_constant
 from ..model.pool import ModelPool, NoModelConfiguredError
 from ..runtime import events as ev
 from ..utils.json_text import loads_untrusted
+from .compact import estimate_tokens
 from .frontmatter import strip_frontmatter
 from .memory import (
     HASH_MANIFEST_NAME,
@@ -50,7 +52,9 @@ MAX_EXISTING_BODY_CHARS = 12_000
 MAX_CANDIDATES_PER_PASS = 8
 MAX_CONSOLIDATION_FILES = 40
 MAX_CONSOLIDATION_CHARS = 32_000
+MEMORY_OUTPUT_RESERVE_TOKENS = 1024
 EXTRACTION_TIMEOUT_S = 60.0
+_MEMORY_ACTIVITY_IDS = itertools.count(1)
 
 EXTERNAL_TAINT_TOOLS = frozenset({"WebFetch", "Browser"})
 
@@ -422,10 +426,42 @@ async def _merge_with_existing(
     return merged if merged is not None else _fallback_merge_candidate(existing_markdown, candidate)
 
 
-def resolve_extraction_route(pool: ModelPool | None) -> tuple[str | None, str | None, Any | None]:
-    """Resolve an explicitly routed `classifier` or `compact` Role Route without hijacking lead (ADR 0007)."""
+def _shared_with_lead(pool: ModelPool | None, reservation: Any) -> bool:
+    if pool is None or reservation is None:
+        return False
+    lead_ep = pool._lead_endpoint() if hasattr(pool, "_lead_endpoint") else None
+    return lead_ep is not None and reservation.endpoint is lead_ep
+
+
+def _memory_skip_reason(pool: ModelPool | None, min_context_tokens: int) -> str:
+    if pool is None or not pool.is_configured:
+        return "no_model"
+    if hasattr(pool, "preview_auxiliary"):
+        if min_context_tokens > 0 and pool.preview_auxiliary(
+            "memory", deferrable=True, min_context_tokens=0, background=True
+        ) is not None:
+            return "context_too_small"
+        return "no_free_slot"
+    return "no_model"
+
+
+def resolve_extraction_route(
+    pool: ModelPool | None, *, min_context_tokens: int = 0
+) -> tuple[str | None, str | None, Any | None]:
+    """Resolve an automatic `tier1 -> tier2` route for memory extraction without contending with lead (ADR 0014)."""
     if pool is None or not pool.is_configured:
         return None, None, None
+    if hasattr(pool, "preview_auxiliary"):
+        decision = pool.preview_auxiliary(
+            "memory",
+            deferrable=True,
+            min_context_tokens=min_context_tokens,
+            background=True,
+        )
+        if decision is None:
+            return None, None, None
+        tier_label = "tier2" if decision.overflowed else "tier1"
+        return tier_label, decision.node_name, decision.model
     for role in ("classifier", "compact"):
         if not pool.routing.get(role):
             continue
@@ -438,9 +474,9 @@ def resolve_extraction_route(pool: ModelPool | None) -> tuple[str | None, str | 
     return None, None, None
 
 
-def resolve_extraction_model(pool: ModelPool | None) -> Any | None:
-    """Resolve the model client for background memory extraction (`classifier` or `compact`)."""
-    _, _, model = resolve_extraction_route(pool)
+def resolve_extraction_model(pool: ModelPool | None, *, min_context_tokens: int = 0) -> Any | None:
+    """Resolve the model client for background memory extraction (`tier1 -> tier2`)."""
+    _, _, model = resolve_extraction_route(pool, min_context_tokens=min_context_tokens)
     return model
 
 
@@ -468,6 +504,7 @@ class MemoryExtractor:
     _generation: int = field(default=0, repr=False)
     _last_boundary: ExtractionBoundary | None = field(default=None, repr=False)
     _last_skipped_reason: str = field(default="", repr=False)
+    activity_registry: Any = field(default=None, repr=False)
 
     def reset(self, message_count: int = 0) -> None:
         self._generation += 1
@@ -543,8 +580,7 @@ class MemoryExtractor:
         if not self.should_extract(messages, boundary):
             self._record_outcome(boundary, "below_watermark")
             return ExtractionResult(boundary, self.watermark, self.watermark, skipped_reason="below_watermark")
-        model = model_override if model_override is not None else resolve_extraction_model(pool)
-        if model is None:
+        if model_override is None and (pool is None or not pool.is_configured):
             self._record_outcome(boundary, "no_model")
             return ExtractionResult(boundary, self.watermark, self.watermark, skipped_reason="no_model")
 
@@ -575,6 +611,30 @@ class MemoryExtractor:
                 self._record_outcome(boundary, "empty_transcript")
                 return ExtractionResult(boundary, start, self.watermark, skipped_reason="empty_transcript")
 
+            min_context_tokens = estimate_tokens(prompt_messages) + MEMORY_OUTPUT_RESERVE_TOKENS
+            reservation: Any = None
+            if model_override is not None:
+                model = model_override
+            elif pool is not None and hasattr(pool, "dispatch_auxiliary"):
+                decision = await pool.dispatch_auxiliary(
+                    "memory",
+                    deferrable=True,
+                    min_context_tokens=min_context_tokens,
+                    background=True,
+                )
+                if decision is None:
+                    reason = _memory_skip_reason(pool, min_context_tokens)
+                    self._record_outcome(boundary, reason)
+                    return ExtractionResult(boundary, start, start, skipped_reason=reason)
+                model = decision.model
+                reservation = decision.reservation
+            else:
+                model = resolve_extraction_model(pool, min_context_tokens=min_context_tokens)
+                if model is None:
+                    reason = _memory_skip_reason(pool, min_context_tokens)
+                    self._record_outcome(boundary, reason)
+                    return ExtractionResult(boundary, start, start, skipped_reason=reason)
+
             # Snapshot existing project topic SHA-256 digests and bodies BEFORE the async LLM call
             # so concurrent external edits are caught as conflicts and updates merge instead of clobbering.
             pre_hashes: dict[str, str] = {}
@@ -588,49 +648,96 @@ class MemoryExtractor:
                     continue
 
             timeout_s = self._effective_timeout_s(model)
-            try:
-                # Zero tool access: tools=[] is mandatory (ADR 0007 + ADR 0005).
-                reply = await asyncio.wait_for(
-                    ev.stream_text(model.stream(prompt_messages, [])),
-                    timeout=timeout_s,
-                )
-            except Exception:  # noqa: BLE001
-                self._record_outcome(boundary, "model_error")
-                return ExtractionResult(boundary, start, start, skipped_reason="model_error")
+            shared = _shared_with_lead(pool, reservation)
+            act_reg = self.activity_registry
+            act_id = ""
+            if act_reg is not None and hasattr(act_reg, "register_activity"):
+                act_id = f"memory-{next(_MEMORY_ACTIVITY_IDS)}"
+                cur_task = asyncio.current_task()
+                in_flight = self._in_flight
 
-            candidates, non_project = _parse_extraction_ops_detailed(reply)
-            written_cands: list[MemoryCandidate] = []
-            conflicts: list[str] = []
-            unsafe: list[str] = []
-            for cand in candidates:
-                target = project_store.root / cand.filename
-                key = cand.filename.lower()
-                if key in pre_hashes:
-                    expected: str | None = pre_hashes[key]
-                    cand = await _merge_with_existing(
-                        model, existing_texts.get(key, ""), cand, timeout_s=timeout_s
-                    )
-                elif target.is_file():
-                    conflicts.append(cand.filename)
-                    continue
-                else:
-                    expected = None
+                def _cancel_memory(t: asyncio.Task[Any] | None = in_flight or cur_task) -> None:
+                    if t is not None and not t.done():
+                        t.cancel()
+
+                act_reg.register_activity(
+                    act_id,
+                    kind="memory",
+                    model=str(getattr(model, "name", "") or ""),
+                    summary=f"記憶萃取 ({boundary})",
+                    cancel_fn=_cancel_memory,
+                )
+
+            async def _run_llm() -> tuple[str | None, list[MemoryCandidate], list[str], list[str], list[str]]:
                 try:
-                    write_memory_checked(
-                        project_store,
-                        cand.filename,
-                        format_topic_markdown(cand),
-                        expected_sha256=expected,
-                        reject_injection=True,
+                    # Zero tool access: tools=[] is mandatory (ADR 0007 + ADR 0005).
+                    reply = await asyncio.wait_for(
+                        ev.stream_text(model.stream(prompt_messages, [])),
+                        timeout=timeout_s,
                     )
-                except MemoryConflictError:
-                    conflicts.append(cand.filename)
-                except MemorySafetyError:
-                    unsafe.append(cand.filename)
-                except (PathTraversalError, ValueError, OSError):
-                    continue
+                except asyncio.CancelledError:
+                    raise
+                except Exception:  # noqa: BLE001
+                    return "model_error", [], [], [], []
+
+                candidates, non_project = _parse_extraction_ops_detailed(reply)
+                written_cands: list[MemoryCandidate] = []
+                conflicts: list[str] = []
+                unsafe: list[str] = []
+                for cand in candidates:
+                    target = project_store.root / cand.filename
+                    key = cand.filename.lower()
+                    if key in pre_hashes:
+                        expected: str | None = pre_hashes[key]
+                        cand = await _merge_with_existing(
+                            model, existing_texts.get(key, ""), cand, timeout_s=timeout_s
+                        )
+                    elif target.is_file():
+                        conflicts.append(cand.filename)
+                        continue
+                    else:
+                        expected = None
+                    try:
+                        write_memory_checked(
+                            project_store,
+                            cand.filename,
+                            format_topic_markdown(cand),
+                            expected_sha256=expected,
+                            reject_injection=True,
+                        )
+                    except MemoryConflictError:
+                        conflicts.append(cand.filename)
+                    except MemorySafetyError:
+                        unsafe.append(cand.filename)
+                    except (PathTraversalError, ValueError, OSError):
+                        continue
+                    else:
+                        written_cands.append(cand)
+                return None, written_cands, conflicts, unsafe, non_project
+
+            try:
+                if reservation is not None:
+                    async with reservation.hold(shared_with_lead=shared, background=True):
+                        err_reason, written_cands, conflicts, unsafe, non_project = await _run_llm()
                 else:
-                    written_cands.append(cand)
+                    err_reason, written_cands, conflicts, unsafe, non_project = await _run_llm()
+            except asyncio.CancelledError:
+                if act_reg is not None and act_id:
+                    act_reg.finish_activity(act_id, status="stopped", summary="已取消")
+                raise
+            finally:
+                if reservation is not None:
+                    reservation.release()
+
+            if err_reason is not None:
+                if act_reg is not None and act_id:
+                    act_reg.finish_activity(act_id, status="failed", summary=err_reason)
+                self._record_outcome(boundary, err_reason)
+                return ExtractionResult(boundary, start, start, skipped_reason=err_reason)
+
+            if act_reg is not None and act_id:
+                done_summary = f"已更新 {len(written_cands)} 則記憶" if written_cands else "無新增記憶"
+                act_reg.finish_activity(act_id, status="done", summary=done_summary)
 
             if self._generation == gen_before:
                 self.watermark = max(self.watermark, end)
@@ -690,14 +797,15 @@ class MemoryExtractor:
 
 async def consolidate_project_store(
     store: FileMemoryStore,
-    model: Any,
+    model: Any = None,
     *,
+    pool: ModelPool | None = None,
     timeout_s: float | None = None,
 ) -> ConsolidationResult:
     """Run a zero-tool consolidation pass over a project Memory Store to merge duplicates and prune stale notes."""
     if store.scope != "project":
         raise ValueError("consolidate_project_store only accepts project-scope stores")
-    if model is None:
+    if model is None and (pool is None or not pool.is_configured):
         return ConsolidationResult(skipped_reason="no_model")
     topic_files = iter_topic_files(store)
     if len(topic_files) < 2:
@@ -724,15 +832,40 @@ async def consolidate_project_store(
     if len(blocks) < 2:
         return ConsolidationResult(skipped_reason="too_few_topics")
 
-    effective_timeout = float(timeout_s) if timeout_s is not None else float_constant("MEMORY_EXTRACTION_TIMEOUT_S")
     prompt_messages = [
         {"role": "system", "content": CONSOLIDATION_SYSTEM_PROMPT},
         {"role": "user", "content": "<memory-store>\n" + "\n\n".join(blocks) + "\n</memory-store>"},
     ]
+    reservation: Any = None
+    if model is None:
+        min_context_tokens = estimate_tokens(prompt_messages) + MEMORY_OUTPUT_RESERVE_TOKENS
+        if pool is not None and hasattr(pool, "dispatch_auxiliary"):
+            decision = await pool.dispatch_auxiliary(
+                "memory",
+                deferrable=True,
+                min_context_tokens=min_context_tokens,
+                background=True,
+            )
+            if decision is None:
+                return ConsolidationResult(skipped_reason=_memory_skip_reason(pool, min_context_tokens))
+            model = decision.model
+            reservation = decision.reservation
+        else:
+            return ConsolidationResult(skipped_reason="no_model")
+
+    effective_timeout = float(timeout_s) if timeout_s is not None else float_constant("MEMORY_EXTRACTION_TIMEOUT_S")
+    shared = _shared_with_lead(pool, reservation)
     try:
-        reply = await asyncio.wait_for(ev.stream_text(model.stream(prompt_messages, [])), timeout=effective_timeout)
+        if reservation is not None:
+            async with reservation.hold(shared_with_lead=shared, background=True):
+                reply = await asyncio.wait_for(ev.stream_text(model.stream(prompt_messages, [])), timeout=effective_timeout)
+        else:
+            reply = await asyncio.wait_for(ev.stream_text(model.stream(prompt_messages, [])), timeout=effective_timeout)
     except Exception:  # noqa: BLE001
         return ConsolidationResult(skipped_reason="model_error")
+    finally:
+        if reservation is not None:
+            reservation.release()
 
     data = _extract_json(reply)
     if data is None:

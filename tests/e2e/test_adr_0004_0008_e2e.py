@@ -152,7 +152,7 @@ def test_e2e_prompt_hook_fails_closed_when_project_tries_to_enable_llm_judges(tm
 
 # ---- Phase 2: ADR 0004 (General Agent Core & Tool Admission) ----
 
-def test_e2e_default_active_tools_exclude_delete_memory_and_defer_office_and_bash_output(tmp_path):
+def test_e2e_default_active_tools_exclude_delete_memory_and_defer_symbols_and_bash_output(tmp_path):
     work = tmp_path / "work"
     with ScriptedModelServer([say("OK")]) as server:
         res = run_penna(work, server, "hi")
@@ -160,21 +160,21 @@ def test_e2e_default_active_tools_exclude_delete_memory_and_defer_office_and_bas
     active = set(server.requests[0].tool_names)
     assert "DeleteMemory" not in active
     assert "BashOutput" not in active
-    assert "WriteSpreadsheet" not in active
-    assert "WriteDocument" not in active
+    assert "SymbolOutline" not in active
+    assert "RepoMap" not in active
     assert "Monitor" in active
     sys_prompt = message_text(server.requests[0].messages[0])
-    assert "<deferred-tools>" in sys_prompt and "WriteSpreadsheet" in sys_prompt and "BashOutput" in sys_prompt
+    assert "<deferred-tools>" in sys_prompt and "SymbolOutline" in sys_prompt and "BashOutput" in sys_prompt
 
 
-def test_e2e_tool_search_activates_deferred_spreadsheet_tool_on_next_turn(tmp_path):
+def test_e2e_tool_search_activates_deferred_tools_on_next_turn(tmp_path):
     work = tmp_path / "work"
-    script = [use("ToolSearch", {"query": "select:WriteSpreadsheet,BashOutput"}), say("loaded")]
+    script = [use("ToolSearch", {"query": "select:SymbolOutline,BashOutput"}), say("loaded")]
     with ScriptedModelServer(script) as server:
         res = run_penna(work, server, "load tools")
     assert res.ok, res.describe()
-    assert "WriteSpreadsheet" not in server.requests[0].tool_names
-    assert "WriteSpreadsheet" in server.requests[1].tool_names
+    assert "SymbolOutline" not in server.requests[0].tool_names
+    assert "SymbolOutline" in server.requests[1].tool_names
     assert "BashOutput" in server.requests[1].tool_names
 
 
@@ -204,14 +204,14 @@ def test_e2e_write_delete_true_deletes_project_memory_and_rejects_workspace_file
     assert not topic.exists()
 
 
-def test_e2e_bundled_office_documents_skill_loads_on_demand(tmp_path):
+def test_e2e_bundled_skill_creator_loads_on_demand(tmp_path):
     work = tmp_path / "work"
-    script = [use("Skill", {"name": "office-documents"}), say("loaded")]
+    script = [use("Skill", {"name": "skill-creator"}), say("loaded")]
     with ScriptedModelServer(script) as server:
-        res = run_penna(work, server, "help with excel")
+        res = run_penna(work, server, "help create a skill")
     assert res.ok, res.describe()
     tr = res.tool_results("Skill")[0]
-    assert not tr["is_error"] and "AggregateCells" in tr["content"]
+    assert not tr["is_error"] and "SKILL.md" in tr["content"]
 
 
 def test_e2e_system_prompt_is_general_purpose_core(tmp_path):

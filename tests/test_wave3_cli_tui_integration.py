@@ -1,6 +1,6 @@
 """Wave 3 CLI & FullScreen TUI integration tests:
 - Empty ModelPool startup, welcome banner, non-blocking /model hint, slash commands unblocked
-- Unified single-panel /model wiring (ModelManagerPanel + atomic ModelDraftChanges + delete last/default)
+- Unified single-panel /model wiring (SettingsPanel Models tab + instant atomic save + delete last/default)
 - Live ModelRetry progress rendering in Renderer & FullScreen
 - FullScreen F2 native select mode toggle, F3 copy last response, /copy [last|code]
 - Background subagent promotion (F4 / Ctrl+B), permission queue handler, and background event sink
@@ -29,7 +29,8 @@ from penna.cli import clipboard as cli_clipboard
 from penna.cli.args import parse_args
 from penna.cli.commands import App, RECAP_RESUME_HINT, dispatch, last_assistant_text
 from penna.cli.jobs_panel import JobsPanel
-from penna.cli.model_manager import ModelDraftChanges, ModelManagerPanel
+from penna.cli.model_panel import SAVE
+from penna.cli.panel import SettingsPanel
 from penna.cli.render import Renderer
 from penna.cli.screen import FullScreen
 from penna.config.sources import SourceInputs
@@ -211,7 +212,7 @@ async def test_run_session_repl_starts_with_empty_pool_and_handles_chat_and_slas
 
 
 @pytest.mark.asyncio
-async def test_unified_model_panel_opens_once_preserves_config_and_applies_draft_atomically(tmp_path: Path, monkeypatch):
+async def test_unified_model_panel_opens_once_preserves_config_and_applies_instantly(tmp_path: Path, monkeypatch):
     home = tmp_path / "home"
     monkeypatch.setenv("PENNA_HOME", str(home / ".penna"))
     app, buf = _make_empty_app(tmp_path, home=home)
@@ -219,52 +220,51 @@ async def test_unified_model_panel_opens_once_preserves_config_and_applies_draft
     # Start with a 'default' node having custom engine & timeout_s to verify inline Edit preserves full ModelNodeConfig
     pool = app.agent.services.model_pool
     pool.add_node(ModelNodeConfig(name="default", base_url="http://127.0.0.1:8000/v1", model="orig-m",
-                                  engine="vllm", timeout_s=95.0, tier="primary"))
+                                  engine="vllm", timeout_s=95.0, tier="tier1"))
     pool.routing.set("lead", "default")
     app.agent.scope.model = pool.for_role("lead")
 
-    open_calls: list[ModelManagerPanel] = []
+    open_calls: list[SettingsPanel] = []
 
-    async def fake_open_panel(panel: ModelManagerPanel) -> bool:
+    async def fake_open_panel(panel: SettingsPanel) -> bool:
         open_calls.append(panel)
-        # Verify NodeRow.config carried the full ModelNodeConfig (engine + timeout_s)
-        row = next(r for r in panel.snap.nodes if r.name == "default")
+        assert isinstance(panel, SettingsPanel)
+        assert panel.tab == "Models"
+        # Verify ModelNodeRow.config carried the full ModelNodeConfig (engine + timeout_s)
+        row = next(r for r in panel.models_snap.nodes if r.name == "default")
         assert isinstance(row.config, ModelNodeConfig)
         assert row.config.engine == "vllm" and row.config.timeout_s == 95.0
 
-        # Inline edit 'default' model, add 'fast-gpu', route subagent -> fast-gpu, then Ctrl+S once
+        # Inline edit 'default' model, add 'fast-gpu', route subagent -> fast-gpu (all instant atomic save, no Ctrl+S)
         panel.open_edit_form("default")
         assert panel.form is not None
         panel.form.draft.model = "edited-m"
-        assert panel.form.submit() is True
-        panel.handle("enter")  # finish_form already triggers on handle; call _finish_form via handle if still in form
-        if panel.subview == "form":
-            panel.form.done = True
-            panel.handle("enter")
+        panel.form.cursor = panel.form.row_index(SAVE)
+        panel.handle("enter")
+        assert panel.subview == "main"
 
         panel.open_add_form()
         assert panel.form is not None
         panel.form.draft.name = "fast-gpu"
         panel.form.draft.base_url = "http://127.0.0.1:11434/v1"
         panel.form.draft.model = "qwen-fast"
-        panel.form.draft.tier = "fast"
-        assert panel.form.submit() is True
-        if panel.subview == "form":
-            panel.handle("enter")
+        panel.form.draft.tier = "tier2"
+        panel.form.cursor = panel.form.row_index(SAVE)
+        panel.handle("enter")
+        assert panel.subview == "main"
 
-        panel.move_to("role", "subagent")
+        panel.move_model_to("role", "subagent")
         panel.handle("enter")  # 進入選取模式
         panel.handle("right")  # "" -> default
         panel.handle("right")  # default -> fast-gpu
-        panel.handle("enter")  # 確認並退出選取模式
-        panel.handle("c-s")
+        panel.handle("enter")  # 立即原子儲存並退出選取模式
+        panel.insert("q")      # 關閉面板
         return True
 
     app.input_layer = SimpleNamespace(is_interactive_tty=True, open_panel=fake_open_panel)
     await dispatch("/model", app)
 
-    assert len(open_calls) == 1, "ModelManagerPanel must open ONCE (no close-reopen loop)"
-    assert isinstance(open_calls[0].result, ModelDraftChanges)
+    assert len(open_calls) == 1, "SettingsPanel Models tab must open ONCE (no close-reopen loop)"
     assert set(pool.configs) == {"default", "fast-gpu"}
     assert pool.configs["default"].model == "edited-m"
     assert pool.configs["default"].engine == "vllm" and pool.configs["default"].timeout_s == 95.0
@@ -272,12 +272,12 @@ async def test_unified_model_panel_opens_once_preserves_config_and_applies_draft
     assert app.agent.scope.model is pool.for_role("lead")
 
     # Now delete BOTH nodes inside one panel open -> pool becomes unconfigured and agent.scope.model becomes None
-    async def delete_all_panel(panel: ModelManagerPanel) -> bool:
+    async def delete_all_panel(panel: SettingsPanel) -> bool:
         for target in ("default", "fast-gpu"):
-            panel.move_to("node", target)
+            panel.move_model_to("node", target)
             panel.insert("d")
             panel.insert("y")
-        panel.handle("c-s")
+        panel.insert("q")
         return True
 
     app.input_layer = SimpleNamespace(is_interactive_tty=True, open_panel=delete_all_panel)

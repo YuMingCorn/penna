@@ -128,11 +128,14 @@ SYNC_TEXT = "SYNC SUMMARY"
 
 class PModel(ShardModel):
     """ShardModel that also answers main-conversation requests from a script and the four-section sync prompt."""
+    concurrency_setting: int | None = 2
 
-    def __init__(self, *main_turns, window: int = 200_000, replies: dict[str, list] | None = None, **kw) -> None:
+    def __init__(self, *main_turns, window: int = 200_000, replies: dict[str, list] | None = None,
+                 concurrency_setting: int | None = 2, **kw) -> None:
         defaults = {"A": [A_TEXT] * 5, "B": [B_TEXT] * 5, "C": [C_TEXT] * 5, "full": [FULL_TEXT] * 5,
                     "sync": [SYNC_TEXT] * 5}
         super().__init__({**defaults, **(replies or {})}, **kw)
+        self.concurrency_setting = concurrency_setting
         self.window = WindowFact(window, "setting", None, window)
         self.main = list(main_turns)
         self.kinds: list[str] = []

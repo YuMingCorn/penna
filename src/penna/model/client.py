@@ -503,6 +503,7 @@ class OpenAIModel:
             self.name = model
         if engine is not None:
             self.engine = _validated_engine(engine)
+            self.endpoint.clear_slots_cache()
             self.endpoint.refresh()
 
     def _retire_http(self) -> None:
@@ -635,12 +636,49 @@ class OpenAIModel:
                            healthy=any_ok, error="" if any_ok else (mask_url_password(last_err) or "探測失敗"),
                            window_pending=pending)
 
+    async def probe_live_slots(self, *, timeout_s: float = 0.3) -> tuple[int | None, bool]:
+        """Query llama.cpp GET <root>/slots for currently idle slots.
+
+        Returns (free_count, unsupported):
+        - (free_count, False) on HTTP 200 with a JSON list of slot objects
+        - (None, True) on HTTP 404 / 405 / 501 (server has /slots disabled)
+        - (None, False) on timeout, network error, non-200 error, or parse failure
+        """
+        if self.dialect.name != "llamacpp":
+            return (None, False)
+        url = f"{self._root_url()}/slots"
+        effective_timeout = max(0.05, float(timeout_s))
+        try:
+            resp = await self.http.get(url, timeout=effective_timeout)
+        except (httpx.HTTPError, OSError, asyncio.TimeoutError):
+            return (None, False)
+        if resp.status_code in (404, 405, 501):
+            return (None, True)
+        if resp.status_code != 200:
+            return (None, False)
+        try:
+            body = loads_untrusted(resp.content)
+        except ValueError:
+            return (None, False)
+        if not isinstance(body, list) or not all(isinstance(item, dict) for item in body):
+            return (None, False)
+        free_count = 0
+        for item in body:
+            if "is_processing" in item:
+                if not bool(item["is_processing"]):
+                    free_count += 1
+            elif "state" in item:
+                if item["state"] == 0:
+                    free_count += 1
+        return (free_count, False)
+
     async def probe_context_window(self) -> int | None:
         info = await self.refresh_probe()
         return info.context_tokens
 
     async def refresh_probe(self, timeout: float = DEFAULT_PROBE_TIMEOUT_S) -> EngineProbe:
         """探測並套用結果；換了節點或模型之後呼叫，視窗（window）就是新的。探測失敗不丟例外，結果記在 last_probe。"""
+        self.endpoint.clear_slots_cache()
         info = await self.probe_engine(timeout=timeout)
         self.apply_probe(info)
         return info

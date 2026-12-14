@@ -146,7 +146,7 @@ async def test_cmd_model_add_route_and_probe(tmp_path: Path):
 
     await dispatch("/model add edge http://127.0.0.1:11434 qwen2.5:7b low", app)
     assert "edge" in pool.configs
-    assert pool.configs["edge"].tier == "low"
+    assert pool.configs["edge"].tier == "tier2"
 
     await dispatch("/model route compact edge", app)
     assert pool.role_node_name("compact") == "edge"
@@ -303,12 +303,13 @@ async def test_for_subagent_three_tier_dispatch():
         empty_pool.for_subagent()
     assert exc_info.value.role == "subagent"
 
-    # Build multi-node pool
+    # Build multi-node pool (legacy primary->tier1, fast/low->tier2)
     nodes = {
         "lead": ModelNodeConfig("lead", "http://127.0.0.1:8080/v1", model="big-32b", tier="primary", max_concurrency=1),
-        "fast": ModelNodeConfig("fast", "http://127.0.0.1:8081/v1", model="small-8b", tier="fast", max_concurrency=2),
-        "dedicated": ModelNodeConfig("dedicated", "http://127.0.0.1:8082/v1", model="sub-14b", tier="low", max_concurrency=4),
+        "fast": ModelNodeConfig("fast", "http://127.0.0.1:8081/v1", model="small-8b", tier="fast", max_concurrency=4),
+        "dedicated": ModelNodeConfig("dedicated", "http://127.0.0.1:8082/v1", model="sub-14b", tier="low", max_concurrency=2),
     }
+    assert (nodes["lead"].tier, nodes["fast"].tier, nodes["dedicated"].tier) == ("tier1", "tier2", "tier2")
     sub_sampling = Sampling(temperature=0.3)
     pool = ModelPool(
         nodes,
@@ -316,45 +317,47 @@ async def test_for_subagent_three_tier_dispatch():
         role_sampling={"subagent": sub_sampling},
     )
 
-    # Tier 1: explicit node name (exact and case-insensitive) beats Tier 2 routing.subagent
+    # Tier 1: explicit node name (exact and case-insensitive) beats pinned routing.subagent
     assert pool.for_subagent(explicit="fast") is pool.for_node("fast")
     assert pool.for_subagent(explicit="FAST") is pool.for_node("fast")
-    # Tier 1: explicit tier name beats Tier 2 routing.subagent
+    # Tier 1: explicit tier name (both canonical and legacy aliases) beats pinned routing.subagent
     assert pool.for_subagent(explicit="primary") is pool.for_node("lead")
+    assert pool.for_subagent(explicit="tier1") is pool.for_node("lead")
+    assert pool.for_subagent(explicit="tier2") is pool.for_node("fast")
     # Tier 1: unknown explicit falls back to lead
     assert pool.for_subagent(explicit="unknown-node") is pool.for_role("lead")
 
-    # Tier 2: explicit routing.subagent beats Tier 3 auto selection and applies role_sampling
-    tier2 = pool.for_subagent(preferred_tiers=("fast", "low", "primary"))
-    assert getattr(tier2, "base", tier2) is pool.for_node("dedicated")
-    assert tier2.sampling.temperature == 0.3
+    # Tier 2: explicit routing.subagent beats auto selection and applies role_sampling
+    pinned = pool.for_subagent(preferred_tiers=("tier2", "tier1"))
+    assert getattr(pinned, "base", pinned) is pool.for_node("dedicated")
+    assert pinned.sampling.temperature == 0.3
 
-    # Clear routing.subagent to test Tier 3 automatic selection
+    # Clear routing.subagent to test automatic tier1 -> tier2 selection
     pool.routing.subagent = ""
 
-    # Tier 3a: Explore prefers fast tier
-    explore = pool.for_subagent(preferred_tiers=("fast", "low", "primary"))
-    assert getattr(explore, "base", explore) is pool.for_node("fast")
+    # Tier 3a: explicit tier2 preference picks highest-free tier2 node
+    prefer_t2 = pool.for_subagent(preferred_tiers=("tier2", "tier1"))
+    assert getattr(prefer_t2, "base", prefer_t2) is pool.for_node("fast")
 
-    # Tier 3b: Saturated single-slot lead offloads foreground subagent even when primary is preferred
+    # Tier 3b: Saturated single-slot lead offloads foreground subagent even when tier1 is preferred
     async with pool.for_node("lead").semaphore:
-        offloaded = pool.for_subagent(preferred_tiers=("primary", "fast", "low"))
+        offloaded = pool.for_subagent(preferred_tiers=("tier1", "tier2"))
         assert getattr(offloaded, "base", offloaded) is pool.for_node("fast")
 
     # Tier 3c: Background subagent on 1-slot lead sees 0 free slots and offloads even when lead is idle
-    bg_offloaded = pool.for_subagent(preferred_tiers=("primary", "fast", "low"), background=True)
+    bg_offloaded = pool.for_subagent(preferred_tiers=("tier1", "tier2"), background=True)
     assert getattr(bg_offloaded, "base", bg_offloaded) is pool.for_node("fast")
 
     # Tier 3d: Circuit breaker open avoids broken fast node
     br = pool.breaker("fast")
     while br.usable():
         br.failure()
-    avoid_broken = pool.for_subagent(preferred_tiers=("fast", "low", "primary"))
+    avoid_broken = pool.for_subagent(preferred_tiers=("tier2", "tier1"))
     assert getattr(avoid_broken, "base", avoid_broken) is pool.for_node("dedicated")
 
     # Tier 3e: Unhealthy last_probe avoids unhealthy node
     pool.for_node("dedicated").last_probe = EngineProbe(healthy=False, error="down")
-    avoid_unhealthy = pool.for_subagent(preferred_tiers=("fast", "low", "primary"))
+    avoid_unhealthy = pool.for_subagent(preferred_tiers=("tier2", "tier1"))
     assert getattr(avoid_unhealthy, "base", avoid_unhealthy) is pool.for_node("lead")
 
 

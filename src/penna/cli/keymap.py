@@ -39,8 +39,11 @@ SCREEN_ACTION_SHORTCUTS: tuple[tuple[str, str], ...] = (
     ("F3", "複製最後一則助理回覆"),
     ("F4 / Ctrl+B", "前景子代理轉背景（Ctrl+B 僅輸入框空白時）"),
 )
-_LEGACY_OVERRIDES = {"\x1b[27;2;13~": "c-j",
-                     "\x1b[27;6;97~": SELECT_ALL_KEY, "\x1b[27;6;65~": SELECT_ALL_KEY}
+_LEGACY_OVERRIDES = {
+    "\x1b[27;2;13~": "c-j",
+    "\x1b[27;6;97~": SELECT_ALL_KEY, "\x1b[27;6;65~": SELECT_ALL_KEY,
+    "\x1b[27;5;99~": "c-c", "\x1b[27;5;67~": "c-c",
+}
 _CTRL_PUNCT = {32: "c-@", 91: "escape", 92: "c-\\", 93: "c-]", 94: "c-^", 54: "c-^", 95: "c-_", 47: "c-_"}
 # 開了旗標 1 之後，小鍵盤「不產生文字」的鍵改送私用區碼位（規格的 functional key 表）：Enter 照一般 Enter，
 # 數字與運算符號照它的字元，方向鍵等照一般的導覽鍵（Num Lock 關掉時的方向鍵就是這些）。
@@ -93,6 +96,8 @@ def kitty_key(sequence: str) -> Any:
         return Keys(SELECT_ALL_KEY)
     elif ctrl and 97 <= code <= 122:
         key = Keys("c-" + chr(code))
+    elif ctrl and not shift and 65 <= code <= 90:
+        key = Keys("c-" + chr(code + 32))
     elif ctrl and 48 <= code <= 57 and code != 54:
         key = Keys("c-" + chr(code))
     elif ctrl and code in _CTRL_PUNCT:

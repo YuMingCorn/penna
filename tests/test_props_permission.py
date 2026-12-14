@@ -18,7 +18,7 @@ from penna.permission.bash_policy import bash_outside_paths, is_read_only_bash
 from penna.permission.engine import MODES
 from penna.permission.rules import parse_rule
 from penna.tools import default_tools
-from penna.tools.base import resolve_path
+from penna.tools.base import Tool, resolve_path
 
 from .agent_factory import scoped_engine
 
@@ -270,25 +270,37 @@ def test_bash_writes_to_a_protected_file_through_a_stream_name_get_no_always_rul
     assert scoped_engine(WORK, "default").suggest_rules(TOOLS.get("Bash"), {"command": command}) == []
 
 
-UPDATE = TOOLS.get("UpdateSpreadsheet")
-SOURCES = {"in.xlsx": True, "sub/in.xlsx": True, "./in.xlsx": True, "../in.xlsx": False, "sub/../../in.xlsx": False,
-           "~/in.xlsx": False, "{outside}": False, "{inside}": True}
-TARGETS = {"out.xlsx": True, "../out.xlsx": False}
-ALLOW_SETS = [(), ("UpdateSpreadsheet",), ("Edit",), ("Edit(./**)",), ("Read",), ("Read(//**)",), ("Edit", "Read"),
-              ("Edit(./**)", "Read(//**)"), ("UpdateSpreadsheet", "Read")]
+async def _noop_tool(_args, _ctx):
+    return "ok"
+
+
+DUAL_PATH_EDIT = Tool(
+    name="CopyEdit",
+    description="Synthetic dual-path edit tool for testing read_path_arg permission invariants.",
+    parameters={"type": "object", "properties": {}},
+    run=_noop_tool,
+    kind="edit",
+    path_arg="file_path",
+    read_path_arg="source",
+)
+SOURCES = {"in.txt": True, "sub/in.txt": True, "./in.txt": True, "../in.txt": False, "sub/../../in.txt": False,
+           "~/in.txt": False, "{outside}": False, "{inside}": True}
+TARGETS = {"out.txt": True, "../out.txt": False}
+ALLOW_SETS = [(), ("CopyEdit",), ("Edit",), ("Edit(./**)",), ("Read",), ("Read(//**)",), ("Edit", "Read"),
+              ("Edit(./**)", "Read(//**)"), ("CopyEdit", "Read")]
 
 
 @PROPS
 @given(st.sampled_from(sorted(SOURCES)), st.sampled_from(sorted(TARGETS)), st.sampled_from(ALLOW_SETS),
        st.sampled_from(["default", "acceptEdits"]))
-def test_an_edit_allow_rule_never_covers_reading_a_source_workbook_outside_the_folder(source, target, allow, mode):
-    shown = source.replace("{outside}", str(WORK.parent / "in.xlsx")).replace("{inside}", str(WORK / "in.xlsx"))
-    args = {"file_path": target, "source": shown, "cells": []}
+def test_an_edit_allow_rule_never_covers_reading_a_source_file_outside_the_folder(source, target, allow, mode):
+    shown = source.replace("{outside}", str(WORK.parent / "in.txt")).replace("{inside}", str(WORK / "in.txt"))
+    args = {"file_path": target, "source": shown}
     source_inside, target_inside = SOURCES[source], TARGETS[target]
-    covers_write = any(r in ("UpdateSpreadsheet", "Edit") or (r == "Edit(./**)" and target_inside) for r in allow)
+    covers_write = any(r in ("CopyEdit", "Edit") or (r == "Edit(./**)" and target_inside) for r in allow)
     covers_read = source_inside or any(r in ("Read", "Read(//**)") for r in allow)
     with mock.patch.dict(os.environ, {"HOME": str(HOME), "USERPROFILE": str(HOME)}):
-        got = scoped_engine(WORK, mode, allow=allow).check(UPDATE, args).verdict
+        got = scoped_engine(WORK, mode, allow=allow).check(DUAL_PATH_EDIT, args).verdict
     if covers_write:
         expected = "allow" if covers_read else "ask"
     else:
@@ -296,9 +308,9 @@ def test_an_edit_allow_rule_never_covers_reading_a_source_workbook_outside_the_f
     assert got == expected, (source, target, allow, mode)
     engine = scoped_engine(WORK, "default")
     with mock.patch.dict(os.environ, {"HOME": str(HOME), "USERPROFILE": str(HOME)}):
-        offered = engine.suggest_rules(UPDATE, args)
-        engine.remember(UPDATE, args)
-        after = engine.check(UPDATE, args).verdict
+        offered = engine.suggest_rules(DUAL_PATH_EDIT, args)
+        engine.remember(DUAL_PATH_EDIT, args)
+        after = engine.check(DUAL_PATH_EDIT, args).verdict
     assert bool(offered) == (source_inside and target_inside)
     assert (after == "allow") == bool(offered)
 
@@ -463,7 +475,7 @@ def test_bash_expands_a_tilde_name_like_a_shell_so_it_is_outside_the_folder(tail
 
 
 HIDING_RULES = ["Bash", "Read", "Edit", "WebFetch", "Write", "Bash(rm *)", "Read(src/**)", "SymbolOutline", "RepoMap",
-                "UpdateSpreadsheet", "Glob", "Grep"]
+                "BashOutput", "Glob", "Grep"]
 
 
 @PROPS

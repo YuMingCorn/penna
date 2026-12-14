@@ -1090,6 +1090,7 @@ class PermissionEngine:
     session_allow: list[Rule] = field(default_factory=list)
     local_settings: Path | None = None
     classifier: "Classifier | None" = None
+    classifier_disabled_reason: str = ""
     classifier_fail_limit: int = 2
     classifier_retry_after: float = 60.0
     memory_stores: Sequence[FileMemoryStore] = ()      # 空的＝記憶關閉，沒有記憶資料夾的免詢問通道
@@ -1459,7 +1460,8 @@ class PermissionEngine:
 
     async def _classify(self, tool: Tool, args: dict, context: list[dict]) -> Decision:
         if self.classifier is None:
-            return Decision("ask", "auto 模式：未設定分類器，改回詢問", "classifier")
+            reason = self.classifier_disabled_reason or "auto 模式：未設定分類器，改回詢問"
+            return Decision("ask", reason, "classifier")
         if self._classifier_paused_until and self._clock() < self._classifier_paused_until:
             left = int(self._classifier_paused_until - self._clock()) + 1
             return Decision("ask", f"auto 模式：分類器暫停中（{left}s 後重試），改回詢問", "classifier")

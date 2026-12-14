@@ -13,6 +13,7 @@ import json
 import pytest
 from wcwidth import wcswidth
 
+from penna.cli.commands import HIDDEN_CONFIG_UI_KEYS
 from penna.context.config import CONFIG_SPECS
 
 from .keys import CTRL_LEFT, CTRL_RIGHT, CTRL_U, DOWN, ENTER, UNKNOWN_CSI, UP, bracketed
@@ -66,7 +67,10 @@ def test_ctrl_left_and_right_jump_by_word_in_the_main_prompt(penna):
 def test_ctrl_left_moves_the_cursor_in_a_settings_field(penna):
     penna.send("/config" + ENTER)
     penna.wait_until(lambda: panel_open(penna), 10, "Settings 頁打開")
-    penna.send(DOWN * list(CONFIG_SPECS).index("temperature"))
+    visible_keys = [k for k in CONFIG_SPECS if k not in HIDDEN_CONFIG_UI_KEYS]
+    steps = visible_keys.index("temperature")
+    if steps:
+        penna.send(DOWN * steps)
     penna.wait_for("❯ temperature")
     penna.send(ENTER + CTRL_U + "0.5")          # 進入編輯、清空、打 0.5
     penna.wait_until(lambda: settings_value(penna, "temperature") == "0.5", 10, "欄位顯示 0.5")

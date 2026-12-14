@@ -14,13 +14,13 @@ WALL = time.mktime((2026, 12, 10, 14, 2, 0, 0, 0, -1))
 
 
 def row(name="a", *, status="running", activity="執行 Read", desc="survey auth", elapsed=63.0, up=12000, down=1100,
-        wall=WALL) -> AgentRow:
-    return AgentRow(id=name, name=name, title=name, description=desc, model="m", background=True, status=status, activity=activity,
-                    since_wall=wall, elapsed_s=elapsed, prompt_tokens=up, completion_tokens=down, stoppable=True)
+        wall=WALL, model="", kind="agent") -> AgentRow:
+    return AgentRow(id=name, name=name, title=name, description=desc, model=model, background=True, status=status, activity=activity,
+                    since_wall=wall, elapsed_s=elapsed, prompt_tokens=up, completion_tokens=down, stoppable=True, kind=kind)
 
 
 def main_row() -> AgentRow:
-    return row("main", activity="", desc="", elapsed=121.0, up=40000, down=3000)
+    return row("main", activity="", desc="", elapsed=121.0, up=40000, down=3000, kind="main")
 
 
 def plain(rows, width=100, **kw) -> list[str]:
@@ -46,17 +46,17 @@ def test_only_main_hides_the_panel():
 def test_rows_show_name_activity_description_since_elapsed_and_arrows():
     lines = plain([main_row(), row("a"), row("b", activity="執行 Grep", desc="scan tests", elapsed=12, up=3000, down=400)])
     assert lines[0].startswith("  ● main") and lines[0].endswith("2m 1s · ↑40.0k ↓3.0k")
-    assert "◯ a" in lines[1] and "執行 Read · survey auth · 自 14:02" in lines[1]
+    assert "◯ agent:a" in lines[1] and "執行 Read · survey auth · 自 14:02" in lines[1]
     assert lines[1].endswith("1m 3s · ↑12.0k ↓1.1k")
-    assert "執行 Grep · scan tests" in lines[2] and lines[2].endswith("12s · ↑3.0k ↓400")
+    assert "◯ agent:b" in lines[2] and "執行 Grep · scan tests" in lines[2] and lines[2].endswith("12s · ↑3.0k ↓400")
     cells = {t.cell_len for t in agent_panel_lines([main_row(), row("a")], 100)}
     assert cells == {100}                              # 右邊那塊都貼齊右緣
 
 
 def test_done_is_green_check_and_failed_red_cross():
-    texts = agent_panel_lines([main_row(), row("ok", status="done"), row("bad", status="failed")], 100)
-    assert "✓ ok" in texts[1].plain and "完成" in texts[1].plain
-    assert "✗ bad" in texts[2].plain and "失敗" in texts[2].plain
+    texts = agent_panel_lines([main_row(), row("ok", status="done", activity=""), row("bad", status="failed", activity="")], 100)
+    assert "✓ agent:ok" in texts[1].plain and "完成" in texts[1].plain
+    assert "✗ agent:bad" in texts[2].plain and "失敗" in texts[2].plain
     assert any(s.style and "green" in str(s.style) for s in texts[1].spans)
     assert any(s.style and "red" in str(s.style) for s in texts[2].spans)
 
@@ -126,11 +126,20 @@ def seg(agents, shells, width, **kw) -> str:
 
 def test_status_row_shows_agents_and_background_tasks():
     text = seg(3, 5, 160)
-    assert "← 3 agents · 5 個背景任務 · ↓ 管理" in text
+    assert "← 3 agents · 5 個背景 shell · ↓ 管理" in text
+    no_shells = seg(3, 0, 160)
+    assert "← 3 agents · ↓ 管理" in no_shells
+    assert "0 個背景任務" not in no_shells
 
 
-def test_status_row_has_no_agent_segment_without_agents():
-    assert "agents" not in seg(0, 4, 160)
+def test_status_row_shows_shells_when_agents_zero_and_hides_when_empty():
+    only_shells = seg(0, 4, 160)
+    assert "agents" not in only_shells
+    assert "← 4 個背景 shell · ↓ 管理" in only_shells
+    empty = seg(0, 0, 160)
+    assert "↓ 管理" not in empty
+    assert "agents" not in empty
+    assert "背景" not in empty
 
 
 def test_agent_segment_is_dropped_first_on_a_narrow_terminal():

@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 import re
 import sys
-from collections.abc import Iterable, Sequence
+from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple
@@ -12,6 +12,7 @@ from ..utils.gitroot import git_repo_root
 from .config import PROJECT_DIR_NAME, penna_home, project_dir
 from .frontmatter import parse_simple_frontmatter, strip_frontmatter
 from .memory import FileMemoryStore, MemoryHeader, memory_prompt_section, merge_headers, resolve_stores, sync_index
+from .plugins import PluginDiscoveryResult, discover_plugins, plugin_stamp_paths
 
 if TYPE_CHECKING:
     from .skill_usage import SkillUse
@@ -152,6 +153,7 @@ SkillSource = Literal[
     "gemini_personal",
     "gemini_project",
     "extra",
+    "plugin",
     "bundled",
 ]
 
@@ -212,6 +214,7 @@ EXTERNAL_SKILL_FAMILIES: tuple[tuple[str, SkillSource, SkillSource], ...] = (
 PROJECT_SKILL_SOURCES: frozenset[SkillSource] = frozenset({"project", "agents_project", "claude_project", "gemini_project"})
 
 
+PLUGIN_SKILL_SOURCE: SkillSource = "plugin"
 BUNDLED_SKILL_SOURCE: SkillSource = "bundled"
 
 
@@ -267,7 +270,11 @@ def skill_files(directory: Path) -> list[Path]:
 
 
 def discover_skills(workdir: Path, home: Path | None = None, extra: Iterable[Path] = (),
-                    *, trusted: bool = True, include_bundled: bool | None = None) -> tuple[dict[str, Skill], list[str]]:
+                    *, trusted: bool = True, include_bundled: bool | None = None,
+                    plugin_paths: Iterable[Path | str] = (),
+                    disabled_plugins: Collection[str] = (),
+                    include_plugins: bool = True,
+                    plugin_discovery: PluginDiscoveryResult | None = None) -> tuple[dict[str, Skill], list[str]]:
     skills: dict[str, Skill] = {}
     errors: list[str] = []
     for d, source in skill_roots(workdir, home, extra, trusted=trusted, include_bundled=include_bundled):
@@ -291,6 +298,23 @@ def discover_skills(workdir: Path, home: Path | None = None, extra: Iterable[Pat
                 platforms += [x for x in known if x not in platforms]
             tools = frontmatter_list(meta.get("requires-tools") or meta.get("requires_tools", ""))
             skills[name] = Skill(name, desc, md, source, skills.get(name), tuple(platforms), tuple(tools))
+    if include_plugins:
+        discovery = (
+            plugin_discovery
+            if plugin_discovery is not None
+            else discover_plugins(home=home, plugin_paths=tuple(plugin_paths), disabled_plugins=disabled_plugins)
+        )
+        for asset in discovery.skills.values():
+            if asset.qualified_name not in skills:
+                skills[asset.qualified_name] = Skill(
+                    asset.qualified_name,
+                    asset.description,
+                    asset.path,
+                    PLUGIN_SKILL_SOURCE,
+                    None,
+                    asset.platforms,
+                    asset.requires_tools,
+                )
     return skills, errors
 
 
@@ -313,7 +337,8 @@ _SKILL_SOURCE_PRIORITY: dict[SkillSource, int] = {
     "gemini_project": 6,
     "gemini_personal": 7,
     "extra": 8,
-    "bundled": 9,
+    "plugin": 9,
+    "bundled": 10,
 }
 
 
@@ -459,34 +484,63 @@ class ProjectContext:
     memory_stores: Sequence[FileMemoryStore] = ()      # 空的＝記憶關閉
     trusted: bool = True
     include_bundled: bool | None = None
+    plugin_paths: tuple[Path, ...] = ()
+    disabled_plugins: tuple[str, ...] = ()
+    include_plugins: bool = True
+    plugin_discovery: PluginDiscoveryResult | None = None
 
     @classmethod
     def load(cls, workdir: Path, home: Path | None = None, max_instruction_chars: int = 12_000,
              skill_paths: Iterable[Path | str] = (), memory_stores: Sequence[FileMemoryStore] | None = None,
-             *, trusted: bool = True, include_bundled: bool | None = None) -> "ProjectContext":
+             *, trusted: bool = True, include_bundled: bool | None = None,
+             plugin_paths: Iterable[Path | str] = (),
+             disabled_plugins: Collection[str] = (),
+             include_plugins: bool = True) -> "ProjectContext":
         workdir, home = Path(workdir).resolve(), ((safe_resolve(home) or Path(home)) if home is not None else None)
         extra = tuple(Path(p).expanduser() for p in skill_paths)
-        skills, errors = discover_skills(workdir, home, extra, trusted=trusted, include_bundled=include_bundled)
+        p_paths = tuple(Path(p).expanduser() for p in plugin_paths)
+        disabled = tuple(sorted({str(d).strip() for d in disabled_plugins if str(d).strip()}, key=str.casefold))
+        discovery = (
+            discover_plugins(home=home, plugin_paths=p_paths, disabled_plugins=disabled)
+            if include_plugins else None
+        )
+        skills, errors = discover_skills(
+            workdir, home, extra, trusted=trusted, include_bundled=include_bundled,
+            plugin_paths=p_paths, disabled_plugins=disabled,
+            include_plugins=include_plugins, plugin_discovery=discovery,
+        )
         stores = resolve_stores(workdir) if memory_stores is None else memory_stores     # 沒給就用預設位置；給 [] 是關閉
         ctx = cls(workdir, home, max_instruction_chars, load_instructions(workdir, home), skills, errors,
-                  merge_headers(stores), extra, memory_stores=stores, trusted=trusted, include_bundled=include_bundled)
+                  merge_headers(stores), extra, memory_stores=stores, trusted=trusted, include_bundled=include_bundled,
+                  plugin_paths=p_paths, disabled_plugins=disabled, include_plugins=include_plugins,
+                  plugin_discovery=discovery)
         ctx.stamp = ctx.source_stamp()
         return ctx
 
-    def reloaded(self, skill_paths: Iterable[Path | str] | None = None) -> "ProjectContext":
+    def reloaded(self, skill_paths: Iterable[Path | str] | None = None,
+                 *, plugin_paths: Iterable[Path | str] | None = None,
+                 disabled_plugins: Collection[str] | None = None) -> "ProjectContext":
         """重新讀一次；skill_paths 有給就換成新的額外 Skill 位置（設定檔的 skillPaths 改了）。"""
         paths = self.skill_paths if skill_paths is None else skill_paths
+        p_paths = self.plugin_paths if plugin_paths is None else plugin_paths
+        disabled = self.disabled_plugins if disabled_plugins is None else disabled_plugins
         return ProjectContext.load(self.workdir, self.home, self.max_instruction_chars, paths, self.memory_stores,
-                                   trusted=self.trusted, include_bundled=self.include_bundled)
+                                   trusted=self.trusted, include_bundled=self.include_bundled,
+                                   plugin_paths=p_paths, disabled_plugins=disabled,
+                                   include_plugins=self.include_plugins)
 
-    def source_stamp(self, skill_paths: Iterable[Path | str] | None = None
+    def source_stamp(self, skill_paths: Iterable[Path | str] | None = None,
+                     *, plugin_paths: Iterable[Path | str] | None = None
                      ) -> tuple[tuple[str, ...], tuple[tuple[str, int, int], ...]]:
         """額外 Skill 位置的清單，加上每個說明檔與 SKILL.md 的（路徑, mtime_ns, 大小）。
         新增或刪除 Skill 時檔案清單會變；大小也要比，因為 Windows 上很快的連續寫入可能留下相同的 mtime。"""
         extra = self.skill_paths if skill_paths is None else tuple(Path(p).expanduser() for p in skill_paths)
+        p_paths = self.plugin_paths if plugin_paths is None else tuple(Path(p).expanduser() for p in plugin_paths)
         files = [*instruction_paths(self.workdir, self.home),
                  *(md for d, _ in skill_roots(self.workdir, self.home, extra, trusted=self.trusted,
                                               include_bundled=self.include_bundled) for md in skill_files(d))]
+        if self.include_plugins:
+            files.extend(plugin_stamp_paths(home=self.home, plugin_paths=p_paths))
         out = []
         for p in files:
             try:
@@ -494,11 +548,21 @@ class ProjectContext:
             except OSError:
                 continue
             out.append((str(p), st.st_mtime_ns, st.st_size))
-        return tuple(str(root) for root in extra), tuple(out)
+        return tuple(str(root) for root in (*extra, *p_paths)), tuple(out)
 
-    def is_stale(self, skill_paths: Iterable[Path | str] | None = None) -> bool:
-        """skill_paths 有給時，也比對設定檔裡目前的額外 Skill 位置。"""
-        return self.source_stamp(skill_paths) != self.stamp
+    def is_stale(
+        self,
+        skill_paths: Iterable[Path | str] | None = None,
+        *,
+        plugin_paths: Iterable[Path | str] | None = None,
+        disabled_plugins: Collection[str] | None = None,
+    ) -> bool:
+        """skill_paths / plugin_paths / disabled_plugins 有給時，一併比對設定檔裡的變動。"""
+        if disabled_plugins is not None:
+            wanted = tuple(sorted({str(d).strip() for d in disabled_plugins if str(d).strip()}, key=str.casefold))
+            if wanted != self.disabled_plugins:
+                return True
+        return self.source_stamp(skill_paths, plugin_paths=plugin_paths) != self.stamp
 
     def find_skill(self, name: str) -> Skill | None:
         if name in self.skills:

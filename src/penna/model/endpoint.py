@@ -2,9 +2,13 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
+import inspect
+import time
 from types import TracebackType
-from typing import Any, AsyncIterator, Iterable
+from typing import Any, AsyncIterator, Iterable, Literal
 from urllib.parse import urlsplit
 
 
@@ -73,6 +77,96 @@ def endpoint_key(base_url: str) -> str:
     return f"{parts.scheme.lower()}://{parts.netloc.lower()}{parts.path.rstrip('/')}"
 
 
+@dataclass
+class SlotsProbeCache:
+    """Short-lived live slot snapshot cache for llama.cpp GET /slots with single-flight dedupe."""
+    server_free: int | None = None
+    fetched_at: float | None = None
+    unsupported: bool = False
+    cooldown_until: float = 0.0
+    in_flight: asyncio.Task[int | None] | None = None
+    reserved_since_snapshot: int = 0
+    generation: int = 0
+
+
+def _invoke_probe(probe_fn: Callable[..., Awaitable[tuple[int | None, bool]]],
+                  timeout_s: float) -> Awaitable[tuple[int | None, bool]]:
+    try:
+        sig = inspect.signature(probe_fn)
+    except (TypeError, ValueError):
+        return probe_fn()
+    required_pos = [
+        p for p in sig.parameters.values()
+        if p.default is inspect.Parameter.empty
+        and p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    if required_pos:
+        return probe_fn(timeout_s)
+    if "timeout_s" in sig.parameters:
+        return probe_fn(timeout_s=timeout_s)
+    return probe_fn()
+
+
+class SlotReservation:
+    """Synchronous pre-reservation handle preventing concurrent oversell before semaphore acquisition."""
+
+    def __init__(self, endpoint: Endpoint, snapshot_generation: int) -> None:
+        self._endpoint = endpoint
+        self._snapshot_generation = snapshot_generation
+        self._state: Literal["reserved", "held", "released"] = "reserved"
+
+    @property
+    def endpoint(self) -> Endpoint:
+        return self._endpoint
+
+    @property
+    def active(self) -> bool:
+        return self._state != "released"
+
+    def release(self) -> None:
+        """Idempotently release an untransferred reservation."""
+        if self._state != "reserved":
+            return
+        self._state = "released"
+        self._endpoint._release_reserved(self._snapshot_generation, release_snapshot=True)
+
+    @asynccontextmanager
+    async def hold(self, *, shared_with_lead: bool = False, background: bool = False) -> AsyncIterator[None]:
+        """Acquire the endpoint semaphore, transferring `reserved` into semaphore active cleanly."""
+        if self._state == "held":
+            raise RuntimeError("SlotReservation.hold() is already active")
+        was_reserved = self._state == "reserved"
+        gen = self._snapshot_generation
+        try:
+            if shared_with_lead and background:
+                async with self._endpoint.background_subagent_semaphore:
+                    async with self._endpoint.subagent_semaphore:
+                        if was_reserved and self._state == "reserved":
+                            self._state = "held"
+                            self._endpoint._release_reserved(gen, release_snapshot=False)
+                        try:
+                            yield
+                        finally:
+                            if self._state == "held":
+                                self._state = "released"
+                                self._endpoint._release_snapshot_reservation(gen)
+            else:
+                async with self._endpoint.subagent_semaphore:
+                    if was_reserved and self._state == "reserved":
+                        self._state = "held"
+                        self._endpoint._release_reserved(gen, release_snapshot=False)
+                    try:
+                        yield
+                    finally:
+                        if self._state == "held":
+                            self._state = "released"
+                            self._endpoint._release_snapshot_reservation(gen)
+        except BaseException:
+            if self._state == "reserved":
+                self.release()
+            raise
+
+
 class Endpoint:
     def __init__(self) -> None:
         self.semaphore = ResizableSemaphore(1)
@@ -81,6 +175,12 @@ class Endpoint:
         self.detected_dialect: str | None = None
         self.reported_slots: int | None = None
         self.members: list[Any] = []
+        self._reserved: int = 0
+        self.slots_cache: SlotsProbeCache = SlotsProbeCache()
+
+    @property
+    def reserved(self) -> int:
+        return self._reserved
 
     def _compute_limit(self) -> int:
         for tier in ("concurrency_setting", "global_concurrency"):
@@ -88,6 +188,16 @@ class Endpoint:
             if explicit:
                 return max(1, min(explicit))
         return max(1, max(int(m.derived_concurrency()) for m in self.members))
+
+    def slot_source(self) -> tuple[int, str]:
+        """Return (effective_slots, source_badge) where source_badge is '手動' / '探測' / '預設'."""
+        limit = self.semaphore.limit
+        for tier in ("concurrency_setting", "global_concurrency"):
+            if any(getattr(m, tier, None) for m in self.members):
+                return (limit, "手動")
+        if self.reported_slots:
+            return (limit, "探測")
+        return (limit, "預設")
 
     def refresh(self) -> None:
         if not self.members:
@@ -97,12 +207,119 @@ class Endpoint:
         self.subagent_semaphore.set_limit(limit)
         self.background_subagent_semaphore.set_limit(max(1, limit - 1))
 
+    def reserve(self) -> SlotReservation:
+        """Synchronously pre-reserve one slot (must run with zero awaits after capacity check)."""
+        self._reserved += 1
+        self.slots_cache.reserved_since_snapshot += 1
+        return SlotReservation(self, self.slots_cache.generation)
+
+    def _release_reserved(self, snapshot_generation: int, *, release_snapshot: bool) -> None:
+        self._reserved = max(0, self._reserved - 1)
+        if release_snapshot:
+            self._release_snapshot_reservation(snapshot_generation)
+
+    def _release_snapshot_reservation(self, snapshot_generation: int) -> None:
+        if self.slots_cache.generation == snapshot_generation:
+            self.slots_cache.reserved_since_snapshot = max(0, self.slots_cache.reserved_since_snapshot - 1)
+
+    def clear_slots_cache(self) -> None:
+        """Reset live /slots cache, negative cache, and cooldown (on explicit probe or node edit)."""
+        in_flight = self.slots_cache.in_flight
+        if in_flight is not None and not in_flight.done():
+            in_flight.cancel()
+        self.slots_cache = SlotsProbeCache()
+
+    def free_slots_for_bg(
+        self,
+        *,
+        shared_with_lead: bool = False,
+        server_free: int | None = None,
+        now: float | None = None,
+        ttl_s: float = 2.0,
+    ) -> int:
+        """Effective free capacity accounting for active, pre-reserved, lead_reserve, and fresh server_free."""
+        limit = self.semaphore.limit
+        occupied = max(self.semaphore.active, self.subagent_semaphore.active)
+        lead_reserve = 1 if shared_with_lead else 0
+        local_free = max(0, limit - occupied - self._reserved - lead_reserve)
+        effective_server_free = server_free
+        if effective_server_free is None:
+            cache = self.slots_cache
+            if cache.server_free is not None and cache.fetched_at is not None:
+                cur = time.monotonic() if now is None else now
+                if (cur - cache.fetched_at) < ttl_s:
+                    effective_server_free = cache.server_free
+        if effective_server_free is not None:
+            server_cap = max(0, int(effective_server_free) - lead_reserve - self.slots_cache.reserved_since_snapshot)
+            return min(local_free, server_cap)
+        return local_free
+
+    async def refresh_live_slots(
+        self,
+        probe_fn: Callable[..., Awaitable[tuple[int | None, bool]]],
+        *,
+        ttl_s: float = 2.0,
+        timeout_s: float = 0.3,
+        cooldown_s: float = 30.0,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> int | None:
+        """Single-flight live /slots refresh with short TTL, error cooldown, and negative caching."""
+        cache = self.slots_cache
+        now = clock()
+        if cache.unsupported:
+            return None
+        if cache.cooldown_until > now:
+            return None
+        if cache.server_free is not None and cache.fetched_at is not None and (now - cache.fetched_at) < ttl_s:
+            return cache.server_free
+        if cache.in_flight is not None and not cache.in_flight.done():
+            return await asyncio.shield(cache.in_flight)
+
+        async def _run() -> int | None:
+            try:
+                coro = _invoke_probe(probe_fn, timeout_s)
+                free_count, unsupported = await asyncio.wait_for(coro, timeout=timeout_s)
+            except asyncio.CancelledError:
+                raise
+            except (asyncio.TimeoutError, Exception):  # noqa: BLE001
+                cache.server_free = None
+                cache.fetched_at = None
+                cache.cooldown_until = clock() + cooldown_s
+                return None
+            if unsupported:
+                cache.unsupported = True
+                cache.server_free = None
+                cache.fetched_at = None
+                return None
+            if free_count is None:
+                cache.server_free = None
+                cache.fetched_at = None
+                cache.cooldown_until = clock() + cooldown_s
+                return None
+            cache.server_free = max(0, int(free_count))
+            cache.fetched_at = clock()
+            cache.cooldown_until = 0.0
+            cache.reserved_since_snapshot = 0
+            cache.generation += 1
+            return cache.server_free
+
+        task = asyncio.create_task(_run())
+        cache.in_flight = task
+
+        def _cleanup(done_task: asyncio.Task[int | None]) -> None:
+            if cache.in_flight is done_task:
+                cache.in_flight = None
+            if not done_task.cancelled():
+                done_task.exception()
+
+        task.add_done_callback(_cleanup)
+        return await asyncio.shield(task)
+
     def free_subagent_slots(self, *, shared_with_lead: bool = False, background: bool = False) -> int:
         limit = self.semaphore.limit
         occupied = max(self.semaphore.active, self.subagent_semaphore.active)
-        if shared_with_lead and background:
-            return max(0, limit - 1 - occupied)
-        return max(0, limit - occupied)
+        lead_reserve = 1 if (shared_with_lead and background) else 0
+        return max(0, limit - occupied - self._reserved - lead_reserve)
 
     @asynccontextmanager
     async def subagent_slot(self, *, shared_with_lead: bool = False, background: bool = False) -> AsyncIterator[None]:

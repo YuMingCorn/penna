@@ -1,4 +1,5 @@
-"""/model 鍵盤管理面板整合與全螢幕按鍵測試：單一面板內管理草稿、背景探測、範圍切換、全螢幕真按鍵操作。"""
+"""/settings Models 分頁（由 /model 開啟）鍵盤管理面板整合與全螢幕按鍵測試：
+逐操作即時原子儲存、背景探測重繪、範圍切換、全螢幕真按鍵操作。"""
 
 from __future__ import annotations
 
@@ -8,14 +9,16 @@ from types import SimpleNamespace
 import pytest
 
 from penna.cli.commands import dispatch
-from penna.cli.model_manager import (
+from penna.cli.panel import (
+    MODEL_SCOPE_ROW,
     PROBING,
     UNPROBED,
-    ModelDraftChanges,
-    ModelManagerPanel,
-    NodeRow,
-    Snapshot,
+    ModelNodeRow,
+    ModelsCallbacks,
+    ModelsSnapshot,
+    SettingsPanel,
 )
+from penna.model.pool import VALID_ROLES, ModelNodeConfig
 
 from .helpers.node_config import fake_engine_nodes, isolated, make_app, out  # noqa: F401 - fixtures
 from .helpers.screen import Harness, until
@@ -23,13 +26,68 @@ from .helpers.screen import Harness, until
 pytestmark = pytest.mark.usefixtures("fake_engine_nodes")
 
 
-def snap(*names: str) -> Snapshot:
-    nodes = tuple(
-        NodeRow(n, "openai", "fast", "m", f"http://{n}/v1", ("lead",) if i == 0 else (), UNPROBED)
-        for i, n in enumerate(names)
-    )
+def _make_models_panel(
+    *names: str,
+    probe_node=None,
+    loop=None,
+) -> tuple[SettingsPanel, dict[str, ModelNodeConfig], dict[str, str]]:
+    nodes: dict[str, ModelNodeConfig] = {
+        n: ModelNodeConfig(name=n, provider="openai", tier="tier2", model="m", base_url=f"http://{n}/v1")
+        for n in names
+    }
     first = names[0] if names else ""
-    return Snapshot(nodes, (("lead", first), ("subagent", ""), ("classifier", ""), ("compact", first)))
+    routes: dict[str, str] = {"lead": first, "subagent": "", "classifier": "", "compact": first}
+
+    def snapshot() -> ModelsSnapshot:
+        rows = tuple(
+            ModelNodeRow(
+                name=n,
+                provider=cfg.provider,
+                tier=cfg.tier,
+                model=cfg.model,
+                url=cfg.base_url,
+                roles=tuple(r for r in VALID_ROLES if routes.get(r) == n),
+                status=UNPROBED,
+                scope="user",
+                config=cfg,
+            )
+            for n, cfg in nodes.items()
+        )
+        return ModelsSnapshot(rows, tuple((r, routes.get(r, "")) for r in VALID_ROLES))
+
+    def on_save(cfg: ModelNodeConfig, scope: str, orig: str):
+        if orig and orig != cfg.name:
+            nodes.pop(orig, None)
+        nodes[cfg.name] = cfg
+        return True, f"saved {cfg.name}", "green"
+
+    def on_delete(name: str):
+        nodes.pop(name, None)
+        for r in VALID_ROLES:
+            if routes.get(r) == name:
+                routes[r] = ""
+        return True, f"deleted {name}", "green"
+
+    def on_route(role: str, target: str, scope: str):
+        routes[role] = target
+        return True, f"{role} -> {target}", "green"
+
+    cb = ModelsCallbacks(
+        snapshot=snapshot,
+        on_save_node=on_save,
+        on_delete_node=on_delete,
+        on_set_route=on_route,
+        probe_node=probe_node,
+        loop=loop,
+    )
+    panel = SettingsPanel(
+        tab="Models",
+        views={"Status": lambda w: [], "Usage": lambda w: [], "Stats": lambda w: []},
+        rows=lambda: [],
+        on_set=lambda k, v: (True, "ok", "green"),
+        models=cb,
+    )
+    return panel, nodes, routes
 
 
 @pytest.mark.asyncio
@@ -45,15 +103,13 @@ async def test_without_an_interactive_terminal_bare_model_prints_the_table(tmp_p
 async def test_probe_runs_in_the_background_and_redraws_when_it_finishes():
     gate = asyncio.Event()
 
-    async def probe(names):
+    async def probe(name, cfg):
         await gate.wait()
-        return {
-            "b": SimpleNamespace(
-                healthy=True, latency_ms=12.0, error="", context_tokens=32768, dialect="vllm", models=["m"]
-            )
-        }
+        return SimpleNamespace(
+            healthy=True, latency_ms=12.0, error="", context_tokens=32768, dialect="vllm", models=["m"], slots=4
+        )
 
-    panel = ModelManagerPanel(lambda: snap("a", "b"), probe, asyncio.get_running_loop())
+    panel, _, _ = _make_models_panel("a", "b", probe_node=probe, loop=asyncio.get_running_loop())
     redraws = []
     panel.redraw = lambda: redraws.append(1)
     panel.handle("down")
@@ -62,57 +118,54 @@ async def test_probe_runs_in_the_background_and_redraws_when_it_finishes():
     panel.handle("up")
     gate.set()
     await until(lambda: redraws)
-    assert panel.status("b") == ("OK (12ms)", "fg:#22c55e")
+    assert panel.model_status("b") == ("OK (12ms)", "fg:#22c55e")
     panel.handle("down")
-    assert "32,768 tokens" in "".join(t for _, t in panel._detail(120))
+    assert "32,768 tokens" in "".join(t for _, t in panel._models_detail(120))
 
 
 @pytest.mark.asyncio
-async def test_scope_row_and_u_open_picker_and_single_node_role_picks_unassigned():
-    panel = ModelManagerPanel(lambda: snap("a"), None, asyncio.get_running_loop())
-    panel.move_to("role", "lead")
-    # 導覽模式下按右鍵不直接改值
-    panel.handle("right")
-    assert panel.draft_routes["lead"] == "a"
-    # Enter 進入選取模式，右鍵切到未指派，再按 Enter 確認
+async def test_scope_row_and_u_open_picker_and_single_node_role_commits_immediately():
+    panel, _, routes = _make_models_panel("a", loop=asyncio.get_running_loop())
+    panel.move_model_to("role", "lead")
+    # Enter 進入選取模式，右鍵切到未指派，再按 Enter 立即儲存
     panel.handle("enter")
     panel.handle("right")                        # a -> "" (未指派)
     panel.handle("enter")
     assert not panel.closed
-    assert panel.draft_routes["lead"] == ""
-    panel.move_to("scope", "寫入範圍")
+    assert routes["lead"] == ""
+    panel.move_model_to("scope", MODEL_SCOPE_ROW)
     panel.handle("enter")
     panel.handle("right")
     panel.handle("enter")
-    assert panel.scope == "project"
+    assert panel.model_scope == "project"
     panel.insert("u")
     panel.handle("right")
     panel.handle("enter")
-    assert panel.scope == "local"
+    assert panel.model_scope == "local"
 
 
 @pytest.mark.asyncio
-async def test_full_screen_letters_delete_and_inline_add_stay_in_single_panel(tmp_path):
+async def test_full_screen_letters_delete_and_inline_add_stay_in_settings_panel(tmp_path):
     async with Harness(tmp_path) as h:
-        panel = ModelManagerPanel(lambda: snap("a", "b"), None, asyncio.get_running_loop())
+        panel, nodes, _ = _make_models_panel("a", "b", loop=asyncio.get_running_loop())
         task = asyncio.create_task(h.screen.open_panel(panel))
         await until(lambda: h.screen.panel is panel)
 
-        # ↓ 到 b，Delete 進入確認，按 n 取消，再 Delete 後按 y 從草稿移除（面板不關閉）
+        # ↓ 到 b，Delete 進入確認，按 n 取消，再 Delete 後按 y 立即刪除（面板不關閉）
         h.keys("\x1b[B")
         h.keys("\x1b[3~")
-        await until(lambda: panel.confirm == ("delete", "b"))
+        await until(lambda: panel.confirm_delete == "b")
         h.keys("n")
-        await until(lambda: panel.confirm is None)
-        assert "b" in panel.draft_nodes
+        await until(lambda: panel.confirm_delete is None)
+        assert "b" in nodes
 
         h.keys("\x1b[3~")
-        await until(lambda: panel.confirm == ("delete", "b"))
+        await until(lambda: panel.confirm_delete == "b")
         h.keys("y")
-        await until(lambda: "b" not in panel.draft_nodes)
+        await until(lambda: "b" not in nodes)
         assert not panel.closed and h.screen.panel is panel
 
-        # 按 a 開啟同一個面板內的空白新增子畫面，按 Esc 回到主畫面（面板不關閉）
+        # 按 a 開啟同一個面板內的空白新增子畫面，按 Esc 回到 Models 分頁（面板不關閉）
         h.keys("a")
         await until(lambda: panel.subview == "form")
         assert panel.form is not None and panel.form.draft.name == "" and panel.form.draft.base_url == ""
@@ -120,10 +173,8 @@ async def test_full_screen_letters_delete_and_inline_add_stay_in_single_panel(tm
         await until(lambda: panel.subview == "main")
         assert not panel.closed and h.screen.panel is panel
 
-        # Ctrl+S 一次儲存並關閉，回傳精確的 ModelDraftChanges
-        h.keys("\x13")
+        # 乾淨狀態下 q 直接關閉面板（不需要 Ctrl+S）
+        h.keys("q")
         await task
         assert panel.closed is True
-        assert isinstance(panel.result, ModelDraftChanges)
-        assert panel.result.deleted == ("b",)
-        assert list(panel.result.nodes) == ["a"]
+        assert list(nodes) == ["a"]

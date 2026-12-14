@@ -1,12 +1,13 @@
-"""/model 與 /model add 共用的節點表單（NodeForm）、NodeDraft 與供應商範本。
+"""/settings Models 分頁與 /model add 共用的節點表單（NodeForm）、NodeDraft 與供應商範本。
 
 字面的 API key 在畫面上一律只顯示遮罩（sk-***1234），編輯時顯示成圓點。
 新增節點的預設表單一律保持 100% 空白，供應商範本只在使用者主動開啟範本選單並選取時才套用。
-所有可編輯欄位（文字與選項）統一採兩段式 Enter 進出編輯，Esc/q 逐層返回。"""
+所有可編輯欄位（文字與選項）統一採兩段式 Enter 進出編輯，Esc/q 逐層返回，[儲存] 驗證後立即原子儲存。"""
 
 from __future__ import annotations
 
-from collections.abc import Collection
+import asyncio
+from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -14,11 +15,13 @@ from prompt_toolkit.utils import get_cwidth
 
 from ..context.config import LOCAL_PROVIDER, PROVIDER_NAMES, mask_api_key, mask_url_password, parse_token_count, \
     valid_env_name
+from ..model.pool import MODEL_TIERS, normalize_tier
 from .keymap import CURSOR_MARK, delete_selection, paste_as_one_line, selection_span
-from .panel import DIM, MUTED, NAV_CHAR_KEYS, PICK_CHAR_KEYS, Fragments, clip, cursor_view, fit, selected_view
+from .panel import (DIM, ERROR, MUTED, NAV_CHAR_KEYS, OK, PICK_CHAR_KEYS, PROBING, WARN, Fragments, clip,
+                    config_fingerprint, cursor_view, fit, probe_detail, probe_status, selected_view)
 from .theme import current_theme
 
-TIERS = ("primary", "fast", "low")
+TIERS = MODEL_TIERS
 AUTH_MODES = ("env", "api_key", "none")
 CTX_PRESETS = (("auto", 0), ("32k", 32 * 1024), ("64k", 64 * 1024), ("128k", 128 * 1024), ("256k", 256 * 1024),
                ("1M", 1024 * 1024))
@@ -28,31 +31,33 @@ SCOPE_ROW = "scope"
 SCOPES = ("user", "project", "local")
 CHOICES: dict[str, tuple[str, ...]] = {"provider": PROVIDER_NAMES, "tier": TIERS, "auth_mode": AUTH_MODES,
                                        "context_tokens": CTX_LABELS, SCOPE_ROW: SCOPES}
-SAVE = "[確認儲存]"
-APPLY_ACTION = "[套用到草稿]"
+SAVE = "[儲存]"
+TEST_ACTION = "[測試]"
 TEMPLATE_ACTION = "[從範本填入…]"
 SECRET_DOT = "•"
-HINT_EDIT = "輸入後按 Enter 確認並退出 · Esc 放棄修改 · Ctrl+A 全選 · Ctrl+S 確認並送出"
+HINT_EDIT = "輸入後按 Enter 確認並退出 · Esc 放棄修改 · Ctrl+Shift+A 全選"
 HINT_PICK = "←/→ 或 h/l 選擇 · Enter 確認並退出 · Esc/q 取消"
-HINT_FORM = "↑/↓/j/k 移動 · Enter 進入編輯/選取 · t 範本 · Ctrl+S 套用 · Esc/q 返回"
-HINT_FORM_STANDALONE = "↑/↓/j/k 移動 · Enter 進入編輯/選取 · t 範本 · Ctrl+S 儲存 · Esc/q 關閉"
+HINT_FORM = "↑/↓/j/k 移動 · Enter 進入編輯/選取 · t 範本 · Esc/q 返回"
+HINT_FORM_STANDALONE = "↑/↓/j/k 移動 · Enter 進入編輯/選取 · t 範本 · Esc/q 關閉"
 HINT_TEMPLATE = "↑/↓/j/k 選擇供應商範本 · Enter 套用範本 · Esc/q 返回表單"
-DISCARD_FORM_PROMPT = "表單有未套用變更，按 y 放棄，按 n 或 Esc 繼續編輯"
-ERROR, OK, WARN = "fg:#ef4444", "fg:#22c55e", "fg:#eab308"
+DISCARD_FORM_PROMPT = "表單有未儲存變更，按 y 放棄，按 n 或 Esc 繼續編輯"
+
+ProbeConfig = Callable[[Any], Awaitable[Any]]
 
 PARAM_HELP = {
     "name": "節點名稱：/model use 和 /model route 用它來指定；不能有空白或冒號",
     "provider": "openai＝本機或 OpenAI 相容端點；anthropic、gemini、codex＝雲端原生 API",
     "base_url": "服務位址；雲端留空就用官方端點",
     "model": "模型名稱；留空時本機自動偵測，雲端用供應商的預設模型",
-    "tier": "層級：primary 主模型、fast 快速模型、low 輕量備用",
+    "tier": "層級：tier1 主力優先節點、tier2 輕量／輔助溢流節點（舊稱 primary/fast/low 會自動轉換）",
+    "slots": "並行槽數（max_concurrency）：填大於等於 1 的整數，留空或 auto 表示自動（依探測或預設）",
     SCOPE_ROW: "寫入哪一層：user 是 ~/.penna/settings.json（每個專案都用得到，預設）；project 是專案共用；local 只在這台機器的這個專案",
     "auth_mode": "金鑰來源：env 從環境變數讀（建議）、api_key 直接給金鑰（只存進 ~/.penna/.env，設定檔只記變數名稱）、none 不需要金鑰",
     "api_key_env": "放金鑰的環境變數名稱（例如 OPENAI_API_KEY），不是金鑰本身",
     "api_key": "金鑰本身；只會存進 ~/.penna/.env 的 PENNA_KEY_<節點名稱>，不進任何設定檔，畫面上只顯示遮罩",
     "context_tokens": "上下文視窗：按 Enter 選取預設值；選 custom 後按 Enter 直接輸入 tokens 數（例如 200k）",
-    SAVE: "按 Enter 或 Ctrl+S 儲存這個節點；同名的節點會被取代",
-    APPLY_ACTION: "按 Enter 或 Ctrl+S 把這個節點套用到草稿並返回主清單（還沒寫入磁碟）",
+    TEST_ACTION: "按 Enter 先探測目前表單設定的連線與可用模型（不寫入磁碟）",
+    SAVE: "按 Enter 驗證並立即原子儲存這個節點；同名的節點會被取代",
     TEMPLATE_ACTION: "選用常見供應商範本快速填入欄位（Ollama、vLLM、Anthropic、Gemini、OpenAI/Codex）",
 }
 
@@ -85,7 +90,7 @@ PROVIDER_TEMPLATES: tuple[ProviderTemplate, ...] = (
         provider=LOCAL_PROVIDER,
         base_url="http://127.0.0.1:11434/v1",
         model="",
-        tier="fast",
+        tier="tier2",
         auth_mode="none",
         api_key_env="",
         default_name="ollama",
@@ -98,7 +103,7 @@ PROVIDER_TEMPLATES: tuple[ProviderTemplate, ...] = (
         provider=LOCAL_PROVIDER,
         base_url="http://127.0.0.1:8000/v1",
         model="",
-        tier="primary",
+        tier="tier1",
         auth_mode="none",
         api_key_env="",
         default_name="local",
@@ -111,7 +116,7 @@ PROVIDER_TEMPLATES: tuple[ProviderTemplate, ...] = (
         provider="anthropic",
         base_url="",
         model="",
-        tier="primary",
+        tier="tier1",
         auth_mode="env",
         api_key_env="ANTHROPIC_API_KEY",
         default_name="claude",
@@ -124,7 +129,7 @@ PROVIDER_TEMPLATES: tuple[ProviderTemplate, ...] = (
         provider="gemini",
         base_url="",
         model="",
-        tier="primary",
+        tier="tier1",
         auth_mode="env",
         api_key_env="GEMINI_API_KEY",
         default_name="gemini",
@@ -137,7 +142,7 @@ PROVIDER_TEMPLATES: tuple[ProviderTemplate, ...] = (
         provider="codex",
         base_url="",
         model="",
-        tier="primary",
+        tier="tier1",
         auth_mode="env",
         api_key_env="OPENAI_API_KEY",
         default_name="openai",
@@ -153,13 +158,17 @@ class NodeDraft:
     provider: str = LOCAL_PROVIDER
     base_url: str = ""
     model: str = ""
-    tier: str = "fast"
+    tier: str = "tier1"
     auth_mode: str = "none"
     api_key_env: str = ""
     api_key: str = ""
     context_tokens: int = 0
     custom_ctx: bool = False
+    max_concurrency: int | None = None
     base: Any = None
+
+    def __post_init__(self) -> None:
+        self.tier = normalize_tier(self.tier)
 
 
 def blank_node_draft() -> NodeDraft:
@@ -169,12 +178,13 @@ def blank_node_draft() -> NodeDraft:
         provider=LOCAL_PROVIDER,
         base_url="",
         model="",
-        tier="primary",
+        tier="tier1",
         auth_mode="none",
         api_key_env="",
         api_key="",
         context_tokens=0,
         custom_ctx=False,
+        max_concurrency=None,
         base=None,
     )
 
@@ -194,7 +204,7 @@ def apply_template(draft: NodeDraft, template: ProviderTemplate, *, existing: Co
         provider=template.provider,
         base_url=template.base_url,
         model=template.model,
-        tier=template.tier,
+        tier=normalize_tier(template.tier),
         auth_mode=template.auth_mode,
         api_key_env=template.api_key_env,
         api_key="" if template.auth_mode != "api_key" else draft.api_key,
@@ -206,17 +216,20 @@ def draft_from_node(cfg: Any) -> NodeDraft:
     env = getattr(cfg, "api_key_env", "") or ""
     mode = "env" if env else ("api_key" if literal else "none")
     ctx = int(getattr(cfg, "context_tokens", 0) or 0)
+    raw_slots = getattr(cfg, "max_concurrency", None)
+    slots = int(raw_slots) if isinstance(raw_slots, int) and not isinstance(raw_slots, bool) and raw_slots >= 1 else None
     return NodeDraft(
         name=cfg.name,
         provider=cfg.provider,
         base_url=cfg.base_url,
         model=cfg.model,
-        tier=cfg.tier,
+        tier=normalize_tier(getattr(cfg, "tier", "tier1")),
         auth_mode=mode,
         api_key_env=env,
         api_key=cfg.api_key if literal else "",
         context_tokens=ctx,
         custom_ctx=ctx not in dict(CTX_PRESETS).values(),
+        max_concurrency=slots,
         base=cfg,
     )
 
@@ -234,7 +247,22 @@ def param_keys(d: NodeDraft) -> list[str]:
     elif d.auth_mode == "api_key":
         keys.append("api_key")
     keys.append("context_tokens")
+    keys.append("slots")
     return keys
+
+
+def parse_slots(raw: str) -> tuple[bool, int | None]:
+    """Parse `slots` (`max_concurrency`): blank or `auto` -> `(True, None)`, integer >= 1 -> `(True, n)`."""
+    text = raw.strip().lower()
+    if text in ("", "auto", "-"):
+        return True, None
+    try:
+        n = int(text)
+    except ValueError:
+        return False, None
+    if n < 1:
+        return False, None
+    return True, n
 
 
 def build_node_config(d: NodeDraft) -> tuple[Any, str, str]:
@@ -251,15 +279,20 @@ def build_node_config(d: NodeDraft) -> tuple[Any, str, str]:
         return None, "請輸入 API key，或把 auth_mode 改成 env 或 none", "api_key"
     if d.custom_ctx and not d.context_tokens:
         return None, "請輸入上下文視窗的 tokens 數（例如 200k），或改回 auto", "context_tokens"
+    if d.max_concurrency is not None and (
+        isinstance(d.max_concurrency, bool) or not isinstance(d.max_concurrency, int) or d.max_concurrency < 1
+    ):
+        return None, "slots 必須是大於等於 1 的整數，或留空 / auto 表示自動", "slots"
     fields: dict[str, Any] = {
         "name": d.name,
         "provider": d.provider,
         "base_url": d.base_url,
         "model": d.model,
-        "tier": d.tier,
+        "tier": normalize_tier(d.tier),
         "api_key_env": d.api_key_env if d.auth_mode == "env" else "",
         "api_key": d.api_key if d.auth_mode == "api_key" else "local",
         "context_tokens": d.context_tokens,
+        "max_concurrency": d.max_concurrency,
     }
     cfg = replace(d.base, **fields) if d.base is not None else ModelNodeConfig(**fields)
     return cfg, "", ""
@@ -315,15 +348,18 @@ def _shown_param(d: NodeDraft, key: str, existing: set[str], *, original_name: s
         return (f"(預設 {names})" if names else "(必填)"), DIM if names else ERROR
     if key == "api_key":
         return (mask_api_key(d.api_key), "") if d.api_key else ("(必填，按 Enter 輸入)", ERROR)
+    if key == "slots":
+        return (str(d.max_concurrency), "") if d.max_concurrency is not None else ("(auto)", DIM)
     return str(getattr(d, key, "")), ""
 
 
 class NodeForm:
-    """/model 內嵌與 /model add 獨立模式共用的單節點新增／編輯表單。
+    """/settings Models 分頁內嵌與 /model add 獨立模式共用的單節點新增／編輯表單。
 
-    - 內嵌於 ModelManagerPanel 時（scope=""），確認後套用到記憶體草稿並返回主清單。
-    - 獨立開啟於 /model add 時（scope 非空），提供寫入範圍列並在確認後直接關閉回傳 result。
+    - 內嵌於 SettingsPanel Models 分頁時（scope=""），[儲存] 驗證後立即原子儲存至 target_scope 並返回。
+    - 獨立開啟於 /model add 時（scope 非空），提供可編輯的寫入範圍列並在 [儲存] 後關閉回傳 result。
     - 文字與選項欄位皆採兩段式 Enter：Enter 進入編輯或選取模式，再按 Enter 確認並退出，Esc 取消還原。
+    - 提供儲存前 [測試] 非同步探測與髒表單離開確認（y 放棄、n/Enter/Esc 繼續編輯）。
     """
 
     def __init__(
@@ -336,20 +372,31 @@ class NodeForm:
         field: Any = None,
         templates: tuple[ProviderTemplate, ...] = PROVIDER_TEMPLATES,
         scope: str = "",
+        target_scope: str = "",
         targets: dict[str, str] | None = None,
+        probe_config: ProbeConfig | None = None,
+        loop: asyncio.AbstractEventLoop | None = None,
+        redraw: Callable[[], None] | None = None,
     ) -> None:
         from prompt_toolkit.buffer import Buffer
 
         self.draft = replace(draft) if draft is not None else blank_node_draft()
+        self.draft.tier = normalize_tier(self.draft.tier)
         self._initial_draft = replace(self.draft)
         self.mode = mode
         self.original_name = original_name
         self.existing = set(existing)
         self.scope = scope if scope in SCOPES else ("" if not scope else SCOPES[0])
+        self.target_scope = target_scope if target_scope in SCOPES else self.scope
         self._initial_scope = self.scope
         self.targets = dict(targets or {})
         self.field = field if field is not None else Buffer(multiline=False)
         self.templates = templates
+        self.probe_config = probe_config
+        self.loop = loop
+        self.redraw: Callable[[], None] = redraw if redraw is not None else (lambda: None)
+        self._probe_gen = 0
+        self._probe_task: Any = None
         self.cursor = 0
         self.editing = False
         self.editing_key = ""
@@ -375,16 +422,26 @@ class NodeForm:
     def is_dirty(self) -> bool:
         return self.draft != self._initial_draft or self.scope != self._initial_scope
 
+    def cancel_probe(self) -> None:
+        self._probe_gen += 1
+        task, self._probe_task = self._probe_task, None
+        if task is not None:
+            try:
+                task.cancel()
+            except Exception:  # noqa: BLE001
+                pass
+
     def _keys(self) -> list[str]:
         return param_keys(self.draft) + ([SCOPE_ROW] if self.scope else [])
 
     def _submit_label(self) -> str:
-        return SAVE if self.scope else APPLY_ACTION
+        return SAVE
 
     def rows(self) -> list[tuple[str, str]]:
         out = [("param", k) for k in self._keys()]
         if self.templates:
             out.append(("action", TEMPLATE_ACTION))
+        out.append(("action", TEST_ACTION))
         out.append(("action", self._submit_label()))
         return out
 
@@ -405,6 +462,7 @@ class NodeForm:
         if self.confirm_discard:
             self.confirm_discard = False
             if key in ("c-c", "c-d"):
+                self.cancel_probe()
                 self.cancelled = self.done = True
             else:
                 self.message = (MUTED, "繼續編輯表單")
@@ -421,8 +479,6 @@ class NodeForm:
         self.message = None
         if key in ("escape", "c-c", "c-d"):
             self._request_cancel()
-        elif key == "c-s":
-            self.submit()
         elif key in ("up", "down", "pageup", "pagedown"):
             step = {"up": -1, "down": 1, "pageup": -5, "pagedown": 5}[key]
             self.cursor = max(0, min(self.cursor + step, len(self.rows()) - 1))
@@ -453,6 +509,7 @@ class NodeForm:
         if self.confirm_discard:
             self.confirm_discard = False
             if text.lower() == "y":
+                self.cancel_probe()
                 self.cancelled = self.done = True
             else:
                 self.message = (MUTED, "繼續編輯表單")
@@ -488,6 +545,7 @@ class NodeForm:
             self.confirm_discard = True
             self.message = (WARN, DISCARD_FORM_PROMPT)
         else:
+            self.cancel_probe()
             self.cancelled = self.done = True
 
     def _handle_template_pick(self, key: str) -> None:
@@ -504,6 +562,7 @@ class NodeForm:
         elif key == "enter":
             tpl = self.templates[self.template_cursor]
             self.draft = apply_template(self.draft, tpl, existing=self.existing)
+            self.cancel_probe()
             self.picking_template = False
             self.cursor = 0
             self.message = (OK, f"已套用範本：{tpl.label}")
@@ -526,11 +585,12 @@ class NodeForm:
             self.picking_choice = (field_key, (idx - 1) % len(options))
         elif key in ("right", "down", "tab"):
             self.picking_choice = (field_key, (idx + 1) % len(options))
-        elif key in ("enter", "c-s"):
+        elif key == "enter":
             chosen = options[idx]
             self.picking_choice = None
             if field_key == SCOPE_ROW:
                 self.scope = chosen
+                self.target_scope = chosen
                 self.message = (OK, f"寫入範圍已切換為 {chosen}")
             elif field_key == "context_tokens":
                 if chosen == CTX_CUSTOM:
@@ -538,13 +598,13 @@ class NodeForm:
                     return
                 self.draft.custom_ctx = False
                 self.draft.context_tokens = dict(CTX_PRESETS)[chosen]
+                self.cancel_probe()
                 self.message = (OK, f"context_tokens 已更新為 {chosen}")
             else:
                 setattr(self.draft, field_key, chosen)
+                self.cancel_probe()
                 self.cursor = min(self.cursor, len(self.rows()) - 1)
                 self.message = (OK, f"{field_key} 已更新為 {chosen}")
-            if key == "c-s":
-                self.submit()
 
     def _activate(self) -> None:
         kind, key = self.current_row()
@@ -553,6 +613,8 @@ class NodeForm:
                 self.picking_template = True
                 self.template_cursor = 0
                 self.message = None
+            elif key == TEST_ACTION:
+                self.run_test_probe()
             else:
                 self.submit()
             return
@@ -567,6 +629,8 @@ class NodeForm:
         if key == "context_tokens":
             preset = self.draft.context_tokens in dict(CTX_PRESETS).values()
             return "" if preset or not self.draft.context_tokens else str(self.draft.context_tokens)
+        if key == "slots":
+            return "" if self.draft.max_concurrency is None else str(self.draft.max_concurrency)
         return str(getattr(self.draft, key))
 
     def _start_edit(self, key: str) -> None:
@@ -580,10 +644,8 @@ class NodeForm:
         if key in ("escape", "c-c", "c-d"):
             self.editing = False
             self.message = (MUTED, f"{self.editing_key} 沒有修改")
-        elif key in ("enter", "c-s"):
-            ok = self._apply_field()
-            if ok and key == "c-s":
-                self.submit()
+        elif key == "enter":
+            self._apply_field()
 
     def _apply_field(self) -> bool:
         key, value = self.editing_key, self.field.text.strip()
@@ -606,6 +668,7 @@ class NodeForm:
                 self.message = (MUTED, "api_key 沒有修改（留空視為取消）")
                 return True
             d.api_key = value
+            self.cancel_probe()
             self.message = (OK, "api_key 已更新")
             return True
         elif key == "context_tokens":
@@ -614,7 +677,13 @@ class NodeForm:
                 return self._fail("上下文視窗要填 1024 以上的 tokens 數（例如 200000 或 200k）", key, keep_editing=True)
             d.context_tokens = n
             d.custom_ctx = n not in dict(CTX_PRESETS).values()
+        elif key == "slots":
+            ok, parsed = parse_slots(value)
+            if not ok:
+                return self._fail("slots 必須是大於等於 1 的整數，或留空 / auto 表示自動", key, keep_editing=True)
+            d.max_concurrency = parsed
         self.editing = False
+        self.cancel_probe()
         self.message = (OK, f"{key} 已更新")
         return True
 
@@ -626,11 +695,62 @@ class NodeForm:
             self.cursor = self.row_index(key)
         return False
 
+    def run_test_probe(self) -> None:
+        cfg, error, key = build_node_config(self.draft)
+        if error:
+            self._fail(error, key)
+            return
+        if self.probe_config is None:
+            self.message = (MUTED, "目前未設定探測函式")
+            return
+        loop = self.loop
+        if loop is None:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                self.message = (MUTED, "沒有執行中的事件迴圈，無法探測")
+                return
+        self.cancel_probe()
+        gen = self._probe_gen
+        fp = config_fingerprint(cfg)
+        self.message = (WARN, f"{PROBING}（{cfg.name}）")
+        coro = self._execute_test_probe(cfg, gen, fp)
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is loop:
+            self._probe_task = loop.create_task(coro)
+        else:
+            self._probe_task = asyncio.run_coroutine_threadsafe(coro, loop)
+
+    async def _execute_test_probe(self, cfg: Any, gen: int, fp: tuple[Any, ...]) -> None:
+        assert self.probe_config is not None
+        try:
+            info = await self.probe_config(cfg)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            info = exc
+        if self.done or self._probe_gen != gen:
+            return
+        cur_cfg, err, _ = build_node_config(self.draft)
+        if err or config_fingerprint(cur_cfg) != fp:
+            return
+        if isinstance(info, Exception):
+            self.message = (ERROR, f"探測失敗：{str(info)[:60]}")
+        elif getattr(info, "healthy", False):
+            self.message = (OK, f"探測成功：{probe_status(info)} · {probe_detail(info)}")
+        else:
+            self.message = (ERROR, f"探測失敗：{probe_status(info)}")
+        self.redraw()
+
     def submit(self) -> bool:
         cfg, error, key = build_node_config(self.draft)
         if error:
             self._fail(error, key)
             return False
+        self.cancel_probe()
         self.submitted = cfg
         self.done = True
         return True
@@ -647,11 +767,12 @@ class NodeForm:
             body, cursor_line = self._template_body(width)
         else:
             label = f" 編輯模型節點 · {self.original_name} " if self.mode == "edit" else " 新增模型節點（空白表單） "
-            if self.scope:
-                target = self.targets.get(self.scope, "")
-                note = f" 寫入 {self.scope}" + (f"：{target}" if target else "") + "；按 t 可選範本"
+            active_scope = self.scope or self.target_scope
+            if active_scope:
+                target = self.targets.get(active_scope, "")
+                note = f" 寫入 {active_scope}" + (f"：{target}" if target else "") + "；按 [儲存] 立即寫入，按 t 可選範本"
             else:
-                note = " 確認後套用到草稿，回主畫面按 Ctrl+S 才寫入磁碟；按 t 可選範本"
+                note = " 按 [儲存] 驗證並立即寫入；按 t 可選範本"
             title = [
                 (f"bold fg:{accent}", label),
                 (DIM, note),

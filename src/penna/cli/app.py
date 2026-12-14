@@ -1,17 +1,19 @@
 from __future__ import annotations
 
+from enum import Enum
+import inspect
 import os
 import signal
 import sys
 import threading
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable
 
 from .. import __version__
 from .args import parse_args
 from .bootstrap import BootstrapState
-from .term import restore_windows_console, setup_windows_console
+from .term import flush_stdio, restore_windows_console, setup_windows_console
 from .trust_gate import ensure_workspace_trust
 
 if TYPE_CHECKING:
@@ -179,28 +181,19 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
     for warning in dict.fromkeys([*node_warnings, *pool.warnings]):
         console.print(Text(warning, style="yellow"))
     lead_model = pool.for_role("lead") if pool.is_configured else None
-    if lead_model is not None and cfg.classifier_model and cfg.classifier_model != (getattr(lead_model, "name", "") or cfg.model):
-        from ..model.providers import make_model
+    from .commands import (CLASSIFIER_DISABLED_JUDGES_REASON, CLASSIFIER_UNAVAILABLE_ROUTE_REASON,
+                           resolve_classifier_model)
 
-        base_lead = getattr(lead_model, "base", lead_model)
-        classifier_model = make_model(
-            getattr(base_lead, "provider", "") or cfg.provider,
-            base_url=getattr(base_lead, "base_url", "") or cfg.base_url,
-            api_key=getattr(base_lead, "api_key", "") or cfg.api_key,
-            model=cfg.classifier_model,
-            temperature=0.0,
-            max_concurrency=getattr(base_lead, "concurrency_setting", None),
-            engine=getattr(base_lead, "engine", cfg.engine),
-            repetition_config=rep_cfg,
-            inline_tool_calls=cfg.inline_tool_calls,
-        )
-        pool.attach(classifier_model)
-    elif pool.is_configured:
-        classifier_model = pool.for_role("classifier")
+    classifier_model = resolve_classifier_model(pool, cfg, rep_cfg=rep_cfg)
+    if not cfg.llm_judges_enabled:
+        perms.classifier = None
+        perms.classifier_disabled_reason = CLASSIFIER_DISABLED_JUDGES_REASON
+    elif classifier_model is None:
+        perms.classifier = None
+        perms.classifier_disabled_reason = CLASSIFIER_UNAVAILABLE_ROUTE_REASON
     else:
-        classifier_model = None
-    perms.classifier = (PermissionClassifier(classifier_model, timeout=cfg.classifier_timeout, pool=pool)
-                        if (cfg.llm_judges_enabled and classifier_model is not None) else None)
+        perms.classifier = PermissionClassifier(classifier_model, timeout=cfg.classifier_timeout, pool=pool)
+        perms.classifier_disabled_reason = ""
     perms.classifier_fail_limit = cfg.classifier_fail_limit
     perms.classifier_retry_after = cfg.classifier_retry_after
     for line in migrate_legacy_project_folders(cfg.workdir):     # 要在第一次用到新鍵的資料夾之前
@@ -234,11 +227,24 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
         home = None if os.environ.get(USER_CONFIG_DIR_ENV) else Path.home()
     except RuntimeError:        # 找不到家目錄
         home = None
-    agent.use_project(ProjectContext.load(cfg.workdir, home=home, max_instruction_chars=cfg.instruction_max_chars,
-                                          skill_paths=settings.skill_paths, memory_stores=stores,
-                                          trusted=not cfg.restrict_project, include_bundled=True))
-    for err in agent.services.project.errors:
+    project = ProjectContext.load(
+        cfg.workdir,
+        home=home,
+        max_instruction_chars=cfg.instruction_max_chars,
+        skill_paths=settings.skill_paths,
+        memory_stores=stores,
+        trusted=not cfg.restrict_project,
+        include_bundled=True,
+        plugin_paths=settings.plugin_paths,
+        disabled_plugins=settings.disabled_plugins,
+    )
+    agent.use_project(project)
+    for err in project.errors:
         console.print(Text(f"Skill 讀取問題：{err}", style="yellow"))
+    if project.plugin_discovery is not None:
+        for notice in project.plugin_discovery.notices:
+            if notice.code in ("skipped:hooks", "skipped:mcpServers") or notice.code.startswith("security:"):
+                console.print(Text(f"· Plugin Pack 通知 [{notice.code}]：{notice.message}", style="yellow"), soft_wrap=True)
     if loaded.ignored_names:
         console.print(Text(f"· 專案 .env 裡的 {'、'.join(sorted(loaded.ignored_names))} 已忽略（控制程式行為的名稱只信任你自己的環境）",
                            style="yellow"), soft_wrap=True)
@@ -258,7 +264,15 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
     agent.use_tasks(tasks, cfg.task_reminder_turns)
     if perms.classifier is not None:
         perms.classifier.on_usage = lambda p, c: agent.scope.usage.root().child("classifier").call(p, c)
-    agent_defs = load_agent_defs(cfg.workdir, home, trusted=not cfg.restrict_project)
+        perms.classifier.activity_registry = agent.services.agent_registry
+    agent_defs = load_agent_defs(
+        cfg.workdir,
+        home,
+        trusted=not cfg.restrict_project,
+        plugin_paths=settings.plugin_paths,
+        disabled_plugins=settings.disabled_plugins,
+        plugin_discovery=project.plugin_discovery,
+    )
     _print_errors(console, agent_defs.errors, "Agent 定義問題")
     agent.enable_subagents(cfg.subagent_max_turns, agent_defs)
     if cfg.worktrees:
@@ -280,12 +294,201 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
     return agent, cfg
 
 
+class ShutdownMode(Enum):
+    NORMAL = "normal"
+    FORCED_CTRL_C = "forced_ctrl_c"
+
+
+SHUTDOWN_NOTICE = "正在收尾…再按 Ctrl+C 立即強制結束"
+NORMAL_END_SESSION_TIMEOUT_S = 5.0
+NORMAL_ACLOSE_TIMEOUT_S = 2.5
+FORCED_ACLOSE_TIMEOUT_S = 1.0
+
+
+def live_background_count(agent: Agent) -> int:
+    """只計存活的長任務（Background Subagent + Background Shell Job），不計短促系統活動。"""
+    return agent.services.background_tasks.live_count() + agent.services.jobs.live_count()
+
+
+def project_shell_rows(
+    jobs: Any,
+    now: float,
+    *,
+    dismissed: Any = (),
+    mono_times: dict[str, tuple[float, float | None]] | None = None,
+    wall_now: float | None = None,
+) -> list[Any]:
+    """將 JobManager.jobs 投影為統一底部活動面板的 AgentRow（kind='shell'，long_lived=True）。"""
+    import time
+
+    from ..runtime.agent_registry import DONE, DONE_VISIBLE_S, FAILED, RUNNING, STOPPED, AgentRow
+
+    wnow = time.time() if wall_now is None else wall_now
+    dismissed_set = set(dismissed)
+    out: list[AgentRow] = []
+    for job in sorted(jobs.values(), key=lambda j: getattr(j, "started_at", 0.0)):
+        jid = str(getattr(job, "id", ""))
+        if not jid:
+            continue
+        done = bool(getattr(job, "done", False))
+        if done and jid in dismissed_set:
+            continue
+        started_wall = float(getattr(job, "started_at", wnow) or wnow)
+        finished_wall = getattr(job, "finished_at", None)
+        if mono_times is not None:
+            cached = mono_times.get(jid)
+            if cached is None:
+                start_m = now - max(0.0, wnow - started_wall)
+                fin_m = (
+                    now - max(0.0, wnow - float(finished_wall))
+                    if (done and finished_wall is not None)
+                    else (now if done else None)
+                )
+                mono_times[jid] = (start_m, fin_m)
+            else:
+                start_m, fin_m = cached
+                if done and fin_m is None:
+                    fin_m = (
+                        now - max(0.0, wnow - float(finished_wall))
+                        if finished_wall is not None
+                        else now
+                    )
+                    mono_times[jid] = (start_m, fin_m)
+        else:
+            start_m = now - max(0.0, wnow - started_wall)
+            fin_m = (
+                now - max(0.0, wnow - float(finished_wall))
+                if (done and finished_wall is not None)
+                else (now if done else None)
+            )
+
+        monitor = getattr(job, "monitor", None)
+        stop_reason = str(getattr(monitor, "stop_reason", "") or "") if monitor is not None else ""
+        proc = getattr(job, "proc", None)
+        rc = getattr(proc, "returncode", None) if proc is not None else None
+        if not done:
+            status = RUNNING
+        elif stop_reason:
+            status = STOPPED
+        elif rc == 0:
+            status = DONE
+        elif rc is None:
+            status = STOPPED
+        else:
+            status = FAILED
+
+        if status in (DONE, STOPPED) and fin_m is not None and now - fin_m > DONE_VISIBLE_S:
+            continue
+
+        elapsed = max(0.0, (fin_m if fin_m is not None else now) - start_m)
+        cmd_text = str(getattr(monitor, "description", "") if monitor is not None else getattr(job, "command", ""))
+        summary = " ".join(cmd_text.split())[:80]
+        if not done:
+            act = f"監控中 · {summary}" if monitor is not None and summary else ("監控中" if monitor is not None else summary)
+            desc = ""
+        else:
+            act = f"exit {rc}" if status == FAILED and rc is not None else stop_reason
+            desc = summary
+        out.append(AgentRow(
+            id=jid,
+            name=jid,
+            title=jid,
+            description=desc,
+            model="",
+            background=True,
+            status=status,
+            activity=act,
+            since_wall=started_wall,
+            elapsed_s=elapsed,
+            prompt_tokens=0,
+            completion_tokens=0,
+            stoppable=not done,
+            kind="shell",
+            long_lived=True,
+            finished_at=fin_m,
+        ))
+    return out
+
+
+def has_blocking_non_daemon_threads() -> bool:
+    """回報是否有存活中的非 daemon 執行緒（例如 penna-tty-input 或阻塞中的 asyncio.to_thread 工作執行緒）。"""
+    main_t = threading.main_thread()
+    return any(t is not main_t and t.is_alive() and not t.daemon for t in threading.enumerate())
+
+
+async def _drain_default_executor(loop: asyncio.AbstractEventLoop, timeout_s: float = 0.1) -> None:
+    """嘗試在極短時限內收掉閒置的 asyncio 預設執行緒池，區分閒置與真正阻塞中的工作執行緒。"""
+    import asyncio
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        try:
+            await loop.shutdown_default_executor(timeout=timeout_s)
+        except TypeError:
+            try:
+                await asyncio.wait_for(loop.shutdown_default_executor(), timeout=timeout_s)
+            except TimeoutError:
+                pass
+        except RuntimeError:
+            pass
+
+
+def _hard_exit(code: int) -> None:
+    """繞過 Python atexit 對阻塞中非 daemon 執行緒的等待，確保強制退出在 1.5s 內完成。"""
+    flush_stdio()
+    os._exit(code)
+
+
+def _fsync_session_wal(session: Any) -> None:
+    """確保 append-only JSONL 會話 WAL 的作業系統緩衝區已刷入磁碟。"""
+    if session is None or not getattr(session, "persist", False):
+        return
+    path = getattr(session, "path", None)
+    if path is None:
+        return
+    try:
+        p = Path(path)
+        if not p.is_file():
+            return
+        flags = os.O_RDWR | getattr(os, "O_BINARY", 0)
+        try:
+            fd = os.open(p, flags)
+        except OSError:
+            fd = os.open(p, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+async def _call_aclose(services: Any, *, closer_timeout_s: float) -> None:
+    import asyncio
+
+    aclose = services.aclose
+    try:
+        params = inspect.signature(aclose).parameters
+        accepts_kw = "closer_timeout_s" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+    except (TypeError, ValueError):
+        accepts_kw = False
+    async with asyncio.timeout(closer_timeout_s):
+        if accepts_kw:
+            await aclose(closer_timeout_s=closer_timeout_s)
+        else:
+            await aclose()
+
+
 class RequestInterrupter:
     """REPL 自己接管 SIGINT（serve），不借用 asyncio.run 為單次執行設計的處理方式（第二次 SIGINT 會取消所有 task）。"""
 
     def __init__(self) -> None:
         self.request: asyncio.Task | None = None
         self.quit_requested = False
+        self.forced_exit = False
         self._restore = None
 
     def interrupt(self) -> bool:
@@ -296,7 +499,8 @@ class RequestInterrupter:
             task.cancel()
         return True
 
-    def serve(self, loop: asyncio.AbstractEventLoop, main_task: asyncio.Task) -> None:
+    def serve(self, loop: asyncio.AbstractEventLoop, main_task: asyncio.Task, *,
+              on_quit: Callable[[], None] | None = None) -> None:
         if threading.current_thread() is not threading.main_thread():
             return
         previous = signal.getsignal(signal.SIGINT)
@@ -305,8 +509,15 @@ class RequestInterrupter:
         active = True
 
         def on_loop() -> None:
-            if active and not self.interrupt():
-                self.quit_requested = True
+            if not active:
+                return
+            if self.interrupt():
+                return
+            self.quit_requested = True
+            self.forced_exit = True
+            if on_quit is not None:
+                on_quit()
+            else:
                 main_task.cancel()
 
         def handler(signum, frame) -> None:
@@ -508,6 +719,28 @@ def _parse_fast_config(subcommand: str) -> tuple[str, str] | None:
     return (sub_l, rest) if sub_l in _FAST_CONFIG_SUBCOMMANDS else None
 
 
+def _parse_fast_plugin(subcommand: str) -> tuple[str, str] | None:
+    if not subcommand:
+        return None
+    head, _, tail = subcommand.strip().partition(" ")
+    if head.lower() != "/plugins":
+        return None
+    sub, _, rest = tail.strip().partition(" ")
+    return sub.lower(), rest
+
+
+def _try_plugin_subcommand(args: argparse.Namespace, boot: BootstrapState, console: Console) -> int | None:
+    parsed = _parse_fast_plugin(args.subcommand)
+    if parsed is None:
+        return None
+    sub, rest = parsed
+    from .commands import run_plugin_subcommand
+
+    workdir = Path(args.workdir).expanduser().resolve() if args.workdir else Path.cwd()
+    boot.mark("agent_built")
+    return run_plugin_subcommand(sub, rest, console, workdir=workdir)
+
+
 class _ConfigOnlyAgent:
     """輕量代理物件：只給 penna config list/get/set/reset 子指令用，避免建構整個 Agent 與 ModelPool。"""
 
@@ -637,6 +870,10 @@ def _prepare_main(argv=None, *, boot: BootstrapState | None = None, args: argpar
         boot.mark("args_parsed")
     if args.init:
         return run_init(args, console)
+    if args.subcommand:
+        plugin_rc = _try_plugin_subcommand(args, boot, console)
+        if plugin_rc is not None:
+            return plugin_rc
     target_workdir = Path(args.workdir or os.environ.get("AGENT_WORKDIR") or os.getcwd()).expanduser().resolve()
     non_interactive = print_mode or not sys.stdin.isatty()
     boot.workdir = target_workdir
@@ -728,8 +965,41 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
     else:
         out = renderer
     exit_code = 0
+    shutdown_mode = ShutdownMode.NORMAL
+    in_shutdown = False
+    main_cancel_sent = False
+    normal_end_task: asyncio.Task | None = None
+    main_task = asyncio.current_task()
+    loop = asyncio.get_running_loop()
+    interactive_tty = screen is not None or sys.stdin.isatty()
+
+    def _request_forced_exit(*, from_screen: bool = False) -> None:
+        nonlocal shutdown_mode, exit_code, main_cancel_sent
+        shutdown_mode = ShutdownMode.FORCED_CTRL_C
+        exit_code = 130
+        interrupter.quit_requested = True
+        interrupter.forced_exit = True
+        if in_shutdown:
+            if normal_end_task is not None and not normal_end_task.done():
+                normal_end_task.cancel()
+            return
+        if from_screen and router is not None and getattr(router, "_waiters", None):
+            return
+        if not main_cancel_sent and main_task is not None and not main_task.done():
+            main_cancel_sent = True
+            main_task.cancel()
+
+    if screen is not None:
+        screen.starting_up = True
+        screen.on_force_exit = lambda: _request_forced_exit(from_screen=True)
+    if main_task is not None:
+        interrupter.serve(loop, main_task, on_quit=lambda: _request_forced_exit(from_screen=False))
     agent.services.set_background_event_sink(out.handle)
     try:
+        if screen is not None and screen.forced_exit_requested:
+            shutdown_mode = ShutdownMode.FORCED_CTRL_C
+            exit_code = 130
+            return 130
         lead = agent.lead_model
         if lead is not None:
             name, _, _ = await asyncio.gather(lead.resolve_name(), lead.probe_context_window(),
@@ -845,8 +1115,13 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
                       session_id=agent.scope.session.id, resumed_messages=len(agent.scope.session.messages),
                       shell=current_shell().label,
                       model_configured=pool.is_configured)
+        plugin_packs = (
+            agent.services.project.plugin_discovery.packs
+            if agent.services.project.plugin_discovery is not None else ()
+        )
         loaded = [f"{len(agent.services.project.instructions)} 個專案說明檔" if agent.services.project.instructions else "",
                   f"{len(agent.services.project.skills)} 個 Skill" if agent.services.project.skills else "",
+                  f"{len(plugin_packs)} 個 Plugin Pack" if plugin_packs else "",
                   f"{agent.services.hooks.count()} 個 hook" if agent.services.hooks.count() else ""]
         if any(loaded):
             console.print(Text(f"· 已載入 {'、'.join(x for x in loaded if x)}（/context 查看）", style="dim"))
@@ -881,11 +1156,7 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
         if screen is not None:
             screen.on_background_agent = agent.background_foreground_subagents
             screen.get_last_assistant_text = lambda: last_assistant_text(agent.scope.session.messages)
-            screen.live_background_count = (
-                lambda: app.agent.services.background_tasks.live_count() + app.agent.services.jobs.live_count()
-            )
-
-        interactive_tty = screen is not None or sys.stdin.isatty()
+            screen.live_background_count = lambda: live_background_count(app.agent)
 
         if interactive_tty:
             task_cache: list | None = None
@@ -911,12 +1182,34 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
 
             renderer.on_event = _on_renderer_event
 
+            dismissed_shells: set[str] = set()
+            shell_mono_times: dict[str, tuple[float, float | None]] = {}
+
+            def _unified_rows(now: float | None = None) -> list:
+                ts = time.monotonic() if now is None else now
+                registry = app.agent.services.agent_registry
+                lead_m = app.agent.lead_model
+                registry.attach_main(app.agent.scope.usage.root(), model=str(getattr(lead_m, "name", "") or ""))
+                reg_rows = registry.snapshot(ts)
+                sh_rows = project_shell_rows(
+                    app.agent.services.jobs.jobs,
+                    ts,
+                    dismissed=dismissed_shells,
+                    mono_times=shell_mono_times,
+                )
+                return [*reg_rows, *sh_rows]
+
             def _build_status() -> Text | None:
+                from ..runtime.agent_registry import MAIN, RUNNING
+
                 tasks = _get_tasks()
                 bits = task_status_bits(console, tasks) if tasks is not None else None
                 comp = app.agent.effective_compaction()
-                sub = [r for r in app.agent.services.agent_registry.snapshot(time.monotonic())
-                       if r.name != "main" and r.status == "running"]
+                rows = _unified_rows()
+                non_main = [r for r in rows if r.name != MAIN]
+                running_agents = sum(1 for r in non_main if r.kind == "agent" and r.status == RUNNING)
+                running_shells = app.agent.services.jobs.live_count()
+                running_activities = sum(1 for r in non_main if not r.long_lived and r.status == RUNNING)
                 return status_line(
                     console,
                     task_bits=bits,
@@ -927,8 +1220,10 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
                     summarize_at=comp.summarize_at,
                     mode=app.agent.config.mode,
                     background=background_summary_label(app.agent),
-                    agents=len(sub),
-                    shells=app.agent.services.jobs.live_count(),
+                    agents=running_agents,
+                    shells=running_shells,
+                    activities=running_activities,
+                    panel_rows=len(non_main),
                     reserved_cells=screen.status_reserved_cells if screen is not None else 0,
                 )
 
@@ -941,13 +1236,35 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
                 return shells
 
             def _build_panel(width: int, selected: str | None = None) -> list[Text]:
-                registry = app.agent.services.agent_registry
-                return agent_panel_lines(registry.snapshot(time.monotonic()), width, shells=_shells_by_agent(),
-                                         selected=selected)
+                return agent_panel_lines(_unified_rows(), width, shells=_shells_by_agent(), selected=selected)
 
             def _panel_rows() -> list:
-                registry = app.agent.services.agent_registry
-                return selectable_rows(registry.snapshot(time.monotonic()), _shells_by_agent())
+                return selectable_rows(_unified_rows(), _shells_by_agent())
+
+            def _stop_bg_row(name: str) -> bool:
+                job = app.agent.services.jobs.jobs.get(name)
+                if job is not None:
+                    if job.done:
+                        return False
+                    job.notify = False
+                    job.tree.kill()
+                    return True
+                return app.agent.services.agent_registry.stop(name)
+
+            def _clear_bg_row(name: str) -> None:
+                job = app.agent.services.jobs.jobs.get(name)
+                if job is not None:
+                    if job.done:
+                        dismissed_shells.add(name)
+                    return
+                app.agent.services.agent_registry.clear(name)
+
+            def _log_bg_row(name: str) -> list[str]:
+                job = app.agent.services.jobs.jobs.get(name)
+                if job is not None:
+                    raw = job.output.replace("\r\n", "\n").replace("\r", "\n")
+                    return raw.splitlines() if raw else ["（尚無輸出內容）"]
+                return app.agent.services.agent_registry.transcript(name)
 
             def _build_tasks(width: int) -> list[Text]:
                 return task_list_lines(_get_tasks(), width)
@@ -957,11 +1274,33 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
             else:
                 screen.status_fn = _build_status
                 screen.panel_fn = _build_panel
+                screen.panel_snapshot_fn = lambda: (_unified_rows(), _shells_by_agent())
                 screen.agents_fn = _panel_rows
-                screen.agent_stop = app.agent.services.agent_registry.stop
-                screen.agent_clear = app.agent.services.agent_registry.clear
-                screen.agent_log = app.agent.services.agent_registry.transcript
+                screen.agent_stop = _stop_bg_row
+                screen.activity_cancel = app.agent.services.agent_registry.cancel_activity
+                screen.agent_clear = _clear_bg_row
+                screen.agent_log = _log_bg_row
                 screen.task_fn = _build_tasks
+
+        def _task_was_interrupted(task: asyncio.Task) -> bool:
+            if task.cancelled():
+                return True
+            if task.done() and task.exception() is None:
+                res = task.result()
+                return isinstance(getattr(res, "terminal", None), ev.TerminalInterrupted)
+            return False
+
+        def _handle_interrupt_dequeue() -> None:
+            drain = getattr(router, "drain_pending_on_interrupt", None)
+            drained = drain() if callable(drain) else []
+            if not drained:
+                return
+            if screen is not None:
+                screen.restore_draft_or_notice(drained)
+            else:
+                restore = getattr(router, "restore_draft_or_notice", None)
+                if callable(restore):
+                    restore(drained)
 
         async def run_interruptible(work) -> asyncio.Task:
             """跑 work（一次請求或一個斜線指令），讓 Esc、Ctrl-C、SIGINT 能取消它：回傳結束的 task，被取消時 task.cancelled()。"""
@@ -970,65 +1309,94 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
             try:
                 async with router.steering():
                     await asyncio.wait({task})
+                    if _task_was_interrupted(task):
+                        mark = getattr(router, "mark_interrupted", None)
+                        if callable(mark):
+                            mark()
             except asyncio.CancelledError:
                 task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
+                if interrupter.forced_exit:
+                    try:
+                        async with asyncio.timeout(0.15):
+                            await asyncio.gather(task, return_exceptions=True)
+                    except TimeoutError:
+                        pass
+                else:
+                    await asyncio.gather(task, return_exceptions=True)
                 raise
             finally:
                 interrupter.request = None
+                if screen is not None:
+                    screen.reset_cancel_state()
             return task
 
-        async def run_prompt(text: str) -> None:
+        async def run_prompt(text: str) -> bool:
             if agent.lead_model is None and not agent.services.model_pool.is_configured:
                 console.print(Text(NO_MODEL_HINT, style="yellow"), soft_wrap=True)
-                return
+                return False
+            if text.strip():
+                agent.services.agent_registry.clear_failed_system_activities()
+                if screen is not None:
+                    screen.invalidate_panel()
+                    screen.invalidate_status()
             task = await run_interruptible(run_once(text, agent, renderer, can_use_tool))
-            if task.cancelled():
+            interrupted = task.cancelled()
+            if interrupted:
                 console.print(Text("· 已中斷", style="dim"))
+                _handle_interrupt_dequeue()
             else:
-                task.result()
+                done = task.result()
+                if done is not None and isinstance(done.terminal, ev.TerminalInterrupted):
+                    interrupted = True
+                    _handle_interrupt_dequeue()
             warn_trace_failure(agent.scope.session, console)
             if refresh_project(app):
                 console.print(Text("· 專案說明檔或 Skill 有變動，已重新載入", style="dim"))
+            return interrupted
 
-        async def run_command(text: str) -> bool:
+        async def run_command(text: str) -> tuple[bool, bool]:
             task = await run_interruptible(dispatch(text, app))
             if task.cancelled():
                 renderer.end_stream()           # 被中斷的指令（/compact、/recap）可能留下串流到一半的行與活動列
                 renderer.end_request()
                 console.print(Text("· 已中斷", style="dim"))
+                _handle_interrupt_dequeue()
                 warn_trace_failure(agent.scope.session, console)
-                return False
+                return False, True
             res = task.result()
             warn_trace_failure(agent.scope.session, console)
             if res.exit:
-                return True
+                return True, False
             if res.run_prompt:
-                await run_prompt(res.run_prompt)
-            return False
+                return False, await run_prompt(res.run_prompt)
+            return False, False
 
-        async def run_shell_escape(text: str) -> None:
+        async def run_shell_escape(text: str) -> bool:
             from .shell_escape import USER_SHELL_USAGE, run_user_shell
 
             cmd = text[1:].strip()
             if not cmd:
                 console.print(Text(USER_SHELL_USAGE, style="dim"), soft_wrap=True)
-                return
+                return False
             task = await run_interruptible(run_user_shell(cmd, app))
-            if task.cancelled():
+            interrupted = task.cancelled()
+            if interrupted:
                 renderer.end_stream()
                 renderer.end_request()
                 console.print(Text("· 已中斷", style="dim"))
+                _handle_interrupt_dequeue()
             else:
                 task.result()
             warn_trace_failure(agent.scope.session, console)
+            return interrupted
 
         boot.mark("ready")
+        if screen is not None:
+            screen.starting_up = False
         if trace is not None:
             boot.flush_to(trace)
             trace.lifecycle("ready")
             trace.lifecycle("running", detail="repl")
-        interrupter.serve(asyncio.get_running_loop(), asyncio.current_task())
         wake = IdleWake(
             has_notices=lambda: agent.services.jobs.has_notices(agent.scope.name)
             or agent.services.background_tasks.has_notices(agent.scope.task_owner),
@@ -1052,15 +1420,26 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
             if not line and not woken:
                 continue
             if line.startswith("/"):
-                if await run_command(line):
+                should_exit, _ = await run_command(line)
+                if should_exit:
                     break
                 continue
             if line.startswith("!"):
                 await run_shell_escape(line)
                 continue
-            await run_prompt(line)
+            if await run_prompt(line):
+                continue
             quitting = False
-            for held in router.take_held():
+            take_next_held = getattr(router, "take_next_held", None)
+            if callable(take_next_held):
+                def _next_held() -> str | None:
+                    return take_next_held()
+            else:
+                held_iter = iter(router.take_held())
+
+                def _next_held() -> str | None:
+                    return next(held_iter, None)
+            while (held := _next_held()) is not None:
                 if screen is None:
                     from ..utils.redact import redact
                     from .history import mask_command_secrets
@@ -1069,37 +1448,72 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
                 else:
                     router.show_consumed(held)
                 if held.startswith("!"):
-                    await run_shell_escape(held)
-                elif await run_command(held):
-                    quitting = True
-                    break
+                    if await run_shell_escape(held):
+                        break
+                else:
+                    should_exit, held_interrupted = await run_command(held)
+                    if should_exit:
+                        quitting = True
+                        break
+                    if held_interrupted:
+                        break
             if quitting:
                 break
     except asyncio.CancelledError:
         if not interrupter.quit_requested:
             raise
-        asyncio.current_task().uncancel()
+        if main_task is not None:
+            main_task.uncancel()
+        shutdown_mode = ShutdownMode.FORCED_CTRL_C
         exit_code = 130
-        return 130
     except Exception as exc:
         exit_code = 1
         if trace is not None:
             trace.record_error(exc, component="cli", operation="run_session", fatal=True)
         raise
     finally:
+        in_shutdown = True
+        if screen is not None:
+            screen.starting_up = False
+        if shutdown_mode is ShutdownMode.NORMAL and not print_mode:
+            if screen is not None:
+                screen.begin_shutdown(SHUTDOWN_NOTICE)
+            elif interactive_tty:
+                console.print(Text(f"· {SHUTDOWN_NOTICE}", style="dim"))
+        if shutdown_mode is ShutdownMode.NORMAL:
+            async def _run_end_session() -> None:
+                try:
+                    async with asyncio.timeout(NORMAL_END_SESSION_TIMEOUT_S):
+                        for ran in await agent.end_session("exit"):
+                            out.handle(ran)
+                except TimeoutError:
+                    pass
+                except Exception as exc:
+                    if trace is not None:
+                        trace.record_error(exc, component="cli", operation="end_session", fatal=False)
+
+            normal_end_task = asyncio.create_task(_run_end_session())
+            try:
+                await normal_end_task
+            except asyncio.CancelledError:
+                shutdown_mode = ShutdownMode.FORCED_CTRL_C
+                exit_code = 130
+                if not normal_end_task.done():
+                    normal_end_task.cancel()
+                try:
+                    async with asyncio.timeout(0.1):
+                        await asyncio.gather(normal_end_task, return_exceptions=True)
+                except TimeoutError:
+                    pass
+            finally:
+                normal_end_task = None
         try:
-            try:   # 結束時的 hook 出錯，不改變這次結束的結果
-                for ran in await agent.end_session("exit"):
-                    out.handle(ran)
-            except Exception as exc:
-                if trace is not None:
-                    trace.record_error(exc, component="cli", operation="end_session", fatal=False)
-        finally:   # 在 hook 裡再按一次 Ctrl-C（取消）也一樣要清理
+            forced = shutdown_mode is ShutdownMode.FORCED_CTRL_C
             if trace is not None:
                 trace.lifecycle("shutdown_start")
                 trace.sample_resources(active_children=agent.services.jobs.live_count(),
                                        active_tasks=agent.services.background_tasks.live_count(), phase="shutdown")
-            if not print_mode:
+            if forced or not print_mode:
                 running_subs = [r for r in agent.services.background_tasks.list_records() if not r.done]
                 running_jobs = [j for j in agent.services.jobs.jobs.values() if not j.done]
                 stopped_labels: list[str] = []
@@ -1110,7 +1524,7 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
                     j.notify = False
                     j.tree.kill()
                     stopped_labels.append(f"{j.id} ({j.command[:40]})")
-                if stopped_labels:
+                if stopped_labels and not print_mode:
                     console.print(
                         Text(f"· 已中止 {len(stopped_labels)} 個背景工作：{'、'.join(stopped_labels)}", style="dim"),
                         soft_wrap=True,
@@ -1119,13 +1533,33 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
             agent.services.permission_queue.set_handler(None)
             agent.services.set_background_event_sink(None)
             _close_router(router)
-            if screen is not None:
-                screen.close()
             agent.discard_sidecar("shutdown")   # 還在背景跑的摘要請求隨程式結束取消
-            await agent.services.aclose()
+            closer_timeout = FORCED_ACLOSE_TIMEOUT_S if forced else NORMAL_ACLOSE_TIMEOUT_S
+            try:
+                await _call_aclose(agent.services, closer_timeout_s=closer_timeout)
+            except TimeoutError:
+                if trace is not None:
+                    trace.record_error(TimeoutError("aclose timeout"), component="cli", operation="aclose", fatal=False)
+            except Exception as exc:
+                if not forced:
+                    raise
+                if trace is not None:
+                    trace.record_error(exc, component="cli", operation="aclose", fatal=False)
+            _fsync_session_wal(agent.scope.session)
             if trace is not None:
                 trace.lifecycle("shutdown_complete", status="error" if exit_code else "ok", exit_code=exit_code)
-    return 0
+        finally:
+            if screen is not None:
+                if shutdown_mode is ShutdownMode.FORCED_CTRL_C:
+                    screen.restore_terminal_now(replay=True)
+                screen.close()
+            if shutdown_mode is ShutdownMode.FORCED_CTRL_C:
+                restore_windows_console()
+                flush_stdio()
+                await _drain_default_executor(loop, timeout_s=0.1)
+                if has_blocking_non_daemon_threads():
+                    _hard_exit(130)
+    return exit_code
 
 
 def _close_router(router) -> None:
@@ -1145,14 +1579,21 @@ def main(argv=None, *, boot: BootstrapState | None = None, args: argparse.Namesp
          decision: TrustDecision | None = None) -> None:
     try:
         parsed = args if args is not None else parse_args(argv)
-        if parsed.init or _parse_fast_config(parsed.subcommand) is not None:
+        if parsed.init or _parse_fast_config(parsed.subcommand) is not None or _parse_fast_plugin(parsed.subcommand) is not None:
             result = _prepare_main(argv, boot=boot, args=parsed, decision=decision)
             if isinstance(result, int):
                 sys.exit(result)
         import asyncio
 
-        sys.exit(asyncio.run(amain(argv, boot=boot, args=parsed, decision=decision)))
+        rc = asyncio.run(amain(argv, boot=boot, args=parsed, decision=decision))
+        if rc == 130 and has_blocking_non_daemon_threads():
+            restore_windows_console()
+            _hard_exit(130)
+        sys.exit(rc)
     except KeyboardInterrupt:
+        restore_windows_console()
+        if has_blocking_non_daemon_threads():
+            _hard_exit(130)
         sys.exit(130)
     finally:
         restore_windows_console()

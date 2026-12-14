@@ -30,11 +30,18 @@ HISTORY_TALLY = re.compile(r"(?:↑ )?(\d[\d,]*)/(\d[\d,]*) history")
 
 # ---- starting the program -----------------------------------------------------------------------------------------
 
-def open_tui(workdir: Path, server: ScriptedModelServer, *, home: Path | None = None, timeout: float = 60.0) -> TerminalSession:
+def open_tui(workdir: Path, server: ScriptedModelServer, *, home: Path | None = None,
+             memory_extraction: bool = True, timeout: float = 60.0) -> TerminalSession:
     """Start the full-screen penna in a pseudo terminal against `server`, like `harness.start_tui`, and return when the
     welcome banner and an empty prompt show."""
     home = home or workdir.with_name(workdir.name + "-home")
     workdir.mkdir(parents=True, exist_ok=True)
+    if not memory_extraction:
+        penna_dir = home / ".penna"
+        penna_dir.mkdir(parents=True, exist_ok=True)
+        settings_path = penna_dir / "settings.json"
+        if not settings_path.exists():
+            settings_path.write_text('{"config": {"memory_extraction": false}}\n', encoding="utf-8")
     argv = [sys.executable, "-m", "penna", "--trust", "--workdir", str(workdir), "--base-url", server.base_url,
             "--api-key", API_KEY, "--model", server.model]
     term = TerminalSession.start(argv, isolated_env(home, server, tui=True), workdir)

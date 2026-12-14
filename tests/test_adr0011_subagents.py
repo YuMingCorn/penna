@@ -972,9 +972,11 @@ async def test_three_tier_model_dispatch_through_agent_tool(tmp_path: Path) -> N
             chunk(finish="tool_calls"),
         ]
 
-    # Case A (Tier 3): No routing.subagent -> Explore auto-selects fast_node, Worker selects main (primary)
+    # Case A (ADR 0014 unified tier1 -> tier2): No routing.subagent -> Explore & Worker both select tier1 (main)
+    # while spare slots exist, and explicit tier2 hint routes to fast_node
     main_a = make_node_model("main", [
         spawn_turn({"description": "exp", "prompt": "search", "subagent_type": "Explore", "background": False}, "c1"),
+        spawn_turn({"description": "exp-t2", "prompt": "search", "subagent_type": "Explore", "node": "tier2", "background": False}, "c1b"),
         spawn_turn({"description": "wrk", "prompt": "code", "subagent_type": "Worker", "isolation": "none", "background": False}, "c2"),
         [chunk("done a"), chunk(finish="stop")],
     ])
@@ -994,7 +996,7 @@ async def test_three_tier_model_dispatch_through_agent_tool(tmp_path: Path) -> N
     ctx_a.enable_subagents()
     try:
         _ = [e async for e in query("tier 3", ctx_a, can_use_tool=_allow_all)]
-        assert calls_by_node == ["fast_node", "main"]
+        assert calls_by_node == ["main", "fast_node", "main"]
     finally:
         await pool_a.aclose()
 

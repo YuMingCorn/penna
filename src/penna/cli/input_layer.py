@@ -5,6 +5,7 @@ import concurrent.futures
 import importlib.util
 import sys
 import threading
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -80,35 +81,107 @@ class DeferredEchoLine(str):
     ...
 
 
+_UNSET = object()
+
+
+@dataclass(frozen=True)
+class _HeldItem:
+    seq: int
+    line: str
+
+
+@dataclass(frozen=True)
+class _DrainedMeta:
+    seq: int
+    key: str
+    raw: str
+    deferred: bool
+
+
 class WaitingLines(asyncio.Queue):
-    def __init__(self, on_change: Callable[[], None] | None = None) -> None:
+    def __init__(
+        self,
+        on_change: Callable[[], None] | None = None,
+        alloc_seq: Callable[[], int] | None = None,
+    ) -> None:
         super().__init__()
         self._on_change = on_change
+        self._local_seq = 0
+        self._alloc_seq = alloc_seq or self._next_local_seq
+        self._seqs: deque[int | None] = deque()
+        self._pending_seq: Any = _UNSET
+        self._last_get_seq: int | None = None
+
+    def _next_local_seq(self) -> int:
+        self._local_seq += 1
+        return self._local_seq
 
     def _changed(self) -> None:
         if self._on_change is not None:
             self._on_change()
 
     def _put(self, item: str | None) -> None:
+        seq = self._pending_seq
+        if seq is _UNSET:
+            seq = None if item is None else self._alloc_seq()
         super()._put(item)
+        self._seqs.append(seq)
         self._changed()
 
     def _get(self) -> str | None:
         item = super()._get()
+        self._last_get_seq = self._seqs.popleft() if self._seqs else None
         self._changed()
         return item
+
+    def put_with_seq(self, item: str | None, seq: int | None) -> None:
+        self._pending_seq = seq
+        try:
+            self.put_nowait(item)
+        finally:
+            self._pending_seq = _UNSET
+
+    def get_nowait_with_seq(self) -> tuple[str | None, int | None]:
+        item = self.get_nowait()
+        return item, self._last_get_seq
 
     def snapshot(self) -> list[str]:
         return [line for line in self._queue if line is not None]
 
-    def pop_last(self, accept: Callable[[str], bool] = lambda line: True) -> str | None:
-        for i in range(len(self._queue) - 1, -1, -1):
-            line = self._queue[i]
+    def snapshot_with_seq(self) -> list[tuple[int, str]]:
+        return [
+            (seq if seq is not None else 0, line)
+            for line, seq in zip(self._queue, self._seqs)
+            if line is not None
+        ]
+
+    def earliest_seq(self) -> int | None:
+        seqs = [seq for line, seq in zip(self._queue, self._seqs) if line is not None and seq is not None]
+        return min(seqs) if seqs else None
+
+    def peek_highest(self, accept: Callable[[str], bool] = lambda line: True) -> tuple[int, int] | None:
+        best_i: int | None = None
+        best_seq = -1
+        for i, (line, seq) in enumerate(zip(self._queue, self._seqs)):
             if line is not None and accept(line):
-                del self._queue[i]
-                self._changed()
-                return line
-        return None
+                s = seq if seq is not None else -1
+                if best_i is None or s >= best_seq:
+                    best_i = i
+                    best_seq = s
+        return None if best_i is None else (best_seq, best_i)
+
+    def pop_at(self, index: int) -> str:
+        line = self._queue[index]
+        del self._queue[index]
+        del self._seqs[index]
+        self._changed()
+        return line
+
+    def pop_last(self, accept: Callable[[str], bool] = lambda line: True) -> str | None:
+        found = self.peek_highest(accept)
+        if found is None:
+            return None
+        return self.pop_at(found[1])
 
 
 class InputRouter:
@@ -131,10 +204,11 @@ class InputRouter:
         self.workdir = Path(workdir) if workdir is not None else Path.cwd()
         self.on_cycle_mode: Callable[[], str] | None = None
         self._toolbar_text = ""
-        self.prompts = WaitingLines(self._waiting_changed)     # 單一佇列：執行中 Enter 排入，於下個回合邊界溫和注入
+        self._seq = 0
+        self.prompts = WaitingLines(self._waiting_changed, alloc_seq=self._next_seq)  # 單一佇列：執行中 Enter 排入，於下個回合邊界溫和注入
         self._waiters: list[asyncio.Future[str]] = []
-        self._held: list[str] = []
-        self._drained_quiet: list[str] = []   # drain_steer 交出的「用到才回顯」行，交還時再包回 DeferredEchoLine
+        self._held: list[_HeldItem] = []
+        self._drained_meta: list[_DrainedMeta] = []   # drain_steer 交出項目的原序號與回顯屬性，交還時還原 FIFO 順序與 DeferredEchoLine
         self._loop: asyncio.AbstractEventLoop | None = None
         self.eof = False
         self.on_interrupt: Callable[[], Any] | None = None
@@ -152,7 +226,17 @@ class InputRouter:
         self.on_notice: Callable[[str], None] | None = None
         self.on_status_flush: Callable[[], None] | None = None
         self._active_guard: InputGuard | None = None
-        self._steer = SteerInput(self)
+        self._steer = SteerInput(self, on_take_back=self.take_back)
+
+    def _next_seq(self) -> int:
+        self._seq += 1
+        return self._seq
+
+    def mark_interrupted(self) -> None:
+        self._steer.mark_interrupted()
+
+    def restore_draft_or_notice(self, drained: list[str]) -> None:
+        self._steer.restore_draft_or_notice(drained)
 
     def steering(self):
         return self._steer.scope()
@@ -177,6 +261,8 @@ class InputRouter:
         screen.on_interrupt = lambda: bool(self.on_interrupt is not None and self.on_interrupt())
         screen.on_cycle_mode = lambda: str(self.on_cycle_mode() or "") if self.on_cycle_mode is not None else ""
         screen.waiting = self.waiting
+        screen._default_waiting = self.waiting
+        screen.waiting_ordered = self.waiting_ordered
         screen.take_back = self.take_back
         screen.read_denied = self.read_denied
         for line in screen.take_pending():
@@ -685,14 +771,25 @@ class InputRouter:
             return await self.screen.open_panel(panel)
         if not (self.is_interactive_tty and self._started):
             return False
-        on_set = getattr(panel, "on_set", None)          # 新增模型的面板沒有 on_set：關掉之後才在迴圈上儲存
-        if on_set is not None:
-            panel.on_set = lambda key, value: self._call_on_loop(on_set, key, value)
+        wrapped: list[tuple[Any, str, Any]] = []
+
+        def _marshal(obj: Any, attr: str) -> None:
+            fn = getattr(obj, attr, None)
+            if callable(fn):
+                wrapped.append((obj, attr, fn))
+                setattr(obj, attr, lambda *args, _fn=fn: self._call_on_loop(_fn, *args))
+
+        _marshal(panel, "on_set")
+        _marshal(panel, "on_constant")
+        models_cb = getattr(panel, "_models", None)
+        if models_cb is not None:
+            for attr in ("snapshot", "on_save_node", "on_delete_node", "on_set_route", "inspect_delete"):
+                _marshal(models_cb, attr)
         try:
             await self._run_tty(lambda: self._tty_panel_sync(panel))
         finally:
-            if on_set is not None:
-                panel.on_set = on_set
+            for obj, attr, orig in wrapped:
+                setattr(obj, attr, orig)
         return True
 
     def _call_on_loop(self, fn: Callable[..., Any], *args: Any, timeout: float = 30.0) -> Any:
@@ -754,7 +851,7 @@ class InputRouter:
             return ""
 
     async def next_prompt(self) -> str:
-        self._drained_quiet.clear()
+        self._drained_meta.clear()
         if not self.prompts.empty():
             line = self.prompts.get_nowait()
             if line is None:
@@ -778,54 +875,120 @@ class InputRouter:
             self.screen.echo_prompt(line)
         return str(line)
 
-    def return_steers(self, lines: list[str]) -> None:
-        """請求停了但沒注入的待送訊息放回單一佇列最前面（比之後才打的行早），請求結束後 next_prompt 先處理它們。"""
-        later: list[str | None] = []
+    def _drain_prompts_raw(self) -> tuple[list[tuple[int, str]], int]:
+        items: list[tuple[int, str]] = []
+        eof_count = 0
         while not self.prompts.empty():
-            later.append(self.prompts.get_nowait())
-        quiet, self._drained_quiet = self._drained_quiet, []
-        returned: list[str] = []
-        for line in lines:
-            if line in quiet:
-                quiet.remove(line)
-                returned.append(DeferredEchoLine(line))
+            line, seq = self.prompts.get_nowait_with_seq()
+            if line is None:
+                eof_count += 1
             else:
-                returned.append(line)
-        for item in [*returned, *later]:
-            self.prompts.put_nowait(item)
+                items.append((seq if seq is not None else self._next_seq(), line))
+        return items, eof_count
+
+    def _rebuild_prompts(self, items: list[tuple[int, str]], eof_count: int) -> None:
+        items.sort(key=lambda pair: pair[0])
+        for seq, line in items:
+            self.prompts.put_with_seq(line, seq)
+        for _ in range(eof_count):
+            self.prompts.put_with_seq(None, None)
+
+    def _requeue_later_held(self) -> None:
+        """若有更早提交的一般訊息仍在 prompts，將其後的暫留指令歸回 prompts 保持嚴格 FIFO。"""
+        earliest = self.prompts.earliest_seq()
+        if earliest is None or not self._held:
+            return
+        earlier = [h for h in self._held if h.seq < earliest]
+        later = [h for h in self._held if h.seq >= earliest]
+        if not later:
+            return
+        self._held = earlier
+        existing, eof_count = self._drain_prompts_raw()
+        existing.extend((h.seq, h.line) for h in later)
+        self._rebuild_prompts(existing, eof_count)
+
+    def return_steers(self, lines: list[str]) -> None:
+        """請求停了但沒注入的待送訊息依原提交序號放回單一佇列，並將其後暫留指令併回保持 FIFO。"""
+        existing, eof_count = self._drain_prompts_raw()
+        meta, self._drained_meta = self._drained_meta, []
+        matched: list[tuple[int | None, str]] = [(None, "") for _ in lines]
+        for idx in range(len(lines) - 1, -1, -1):
+            line = lines[idx]
+            key = line.strip()
+            hit = next((m_i for m_i in range(len(meta) - 1, -1, -1) if meta[m_i].key == key), None)
+            if hit is not None:
+                m = meta.pop(hit)
+                restored: str = DeferredEchoLine(m.raw) if m.deferred else m.raw
+                matched[idx] = (m.seq, restored)
+            else:
+                matched[idx] = (None, line)
+        min_existing = min((s for s, _ in existing), default=1)
+        unmatched_count = sum(1 for seq, _ in matched if seq is None)
+        next_synth = min_existing - unmatched_count
+        returned: list[tuple[int, str]] = []
+        for seq, line in matched:
+            if seq is None:
+                returned.append((next_synth, line))
+                next_synth += 1
+            else:
+                returned.append((seq, line))
+        combined = [*returned, *existing]
+        earliest = min((s for s, _ in combined), default=None)
+        if earliest is not None and self._held:
+            earlier = [h for h in self._held if h.seq < earliest]
+            later = [h for h in self._held if h.seq >= earliest]
+            if later:
+                self._held = earlier
+                combined.extend((h.seq, h.line) for h in later)
+        self._rebuild_prompts(combined, eof_count)
+        self._waiting_changed()
 
     def drain_steer(self) -> list[str]:
         """從單一佇列取出待注入的一般訊息；斜線與 ! 本機指令移至 _held，EOF 記號（None）留在佇列。"""
         out: list[str] = []
-        eof = False
+        eof_count = 0
         while True:
             try:
-                line = self.prompts.get_nowait()
+                line, seq = self.prompts.get_nowait_with_seq()
             except asyncio.QueueEmpty:
                 break
             if line is None:
-                eof = True
+                eof_count += 1
                 continue
             quiet = isinstance(line, DeferredEchoLine)
             stripped = line.strip()
             if not stripped:
                 continue
+            item_seq = seq if seq is not None else self._next_seq()
             if _is_command(stripped):
-                self._held.append(DeferredEchoLine(stripped) if quiet else stripped)
+                cmd: str = DeferredEchoLine(stripped) if quiet else stripped
+                self._held.append(_HeldItem(item_seq, cmd))
                 continue
-            if quiet:
-                self._drained_quiet.append(str(stripped))
+            self._drained_meta.append(_DrainedMeta(item_seq, str(stripped), str(line), quiet))
             out.append(str(stripped))
-        if eof:
-            self.prompts.put_nowait(None)
+        for _ in range(eof_count):
+            self.prompts.put_with_seq(None, None)
         if self._held:
+            self._held.sort(key=lambda h: h.seq)
             self._waiting_changed()
         return out
 
     def take_held(self) -> list[str]:
-        out, self._held = self._held, []
+        self._requeue_later_held()
+        self._held.sort(key=lambda h: h.seq)
+        out = [h.line for h in self._held]
+        self._held = []
         self._waiting_changed()
         return out
+
+    def take_next_held(self) -> str | None:
+        self._requeue_later_held()
+        if not self._held:
+            return None
+        self._held.sort(key=lambda h: h.seq)
+        item = self._held.pop(0)
+        self._waiting_changed()
+        return item.line
 
     pop_held = take_held
 
@@ -833,23 +996,60 @@ class InputRouter:
         """The user has typed text in the input box that is not sent yet."""
         return self.screen is not None and self.screen.has_draft()
 
+    def waiting_ordered(self) -> list[tuple[str, str]]:
+        combined: list[tuple[int, str]] = [
+            (h.seq, h.line.strip()) for h in self._held if h.line.strip()
+        ]
+        for seq, line in self.prompts.snapshot_with_seq():
+            stripped = line.strip()
+            if stripped:
+                combined.append((seq, stripped))
+        combined.sort(key=lambda pair: pair[0])
+        return [("待執行" if _is_command(text) else "待送", text) for _, text in combined]
+
     def waiting(self) -> tuple[list[str], list[str]]:
         lines: list[str] = []
-        commands = [str(cmd) for cmd in self._held]
-        for line in self.prompts.snapshot():
-            stripped = line.strip()
-            if _is_command(stripped):
-                commands.append(stripped)
-            elif stripped:
-                lines.append(stripped)
+        commands: list[str] = []
+        for label, text in self.waiting_ordered():
+            if label == "待執行":
+                commands.append(text)
+            else:
+                lines.append(text)
         return lines, commands
 
     def take_back(self) -> str | None:
-        def accept(line: str) -> bool:
-            return bool(line.strip()) and not _is_command(line)
+        p = self.prompts.peek_highest(lambda line: bool(line.strip()))
+        h_idx: int | None = None
+        h_seq = -1
+        for i, item in enumerate(self._held):
+            if item.line.strip() and (h_idx is None or item.seq >= h_seq):
+                h_idx = i
+                h_seq = item.seq
+        if p is None and h_idx is None:
+            return None
+        if p is not None and (h_idx is None or p[0] >= h_seq):
+            return str(self.prompts.pop_at(p[1]))
+        assert h_idx is not None
+        item = self._held.pop(h_idx)
+        self._waiting_changed()
+        return str(item.line)
 
-        line = self.prompts.pop_last(accept)
-        return None if line is None else str(line)
+    def drain_pending_on_interrupt(self) -> list[str]:
+        """中斷時原子退隊所有待送訊息、待執行指令與暫留指令（依原提交序回傳），保留 EOF 記號。"""
+        raw_prompts, eof_count = self._drain_prompts_raw()
+        collected: list[tuple[int, str]] = [
+            (seq, str(line)) for seq, line in raw_prompts if line.strip()
+        ]
+        for item in self._held:
+            if item.line.strip():
+                collected.append((item.seq, str(item.line)))
+        self._held.clear()
+        self._drained_meta.clear()
+        for _ in range(eof_count):
+            self.prompts.put_with_seq(None, None)
+        collected.sort(key=lambda pair: pair[0])
+        self._waiting_changed()
+        return [text for _, text in collected]
 
     def _waiting_changed(self) -> None:
         if self.screen is not None:

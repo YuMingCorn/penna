@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ..config.defaults import int_constant
-from .compact import content_text as _text
+from .compact import content_text as _text, estimate_text, estimate_tokens
 
 # 讀完模型串流、回傳文字的函式（cli 層傳 runtime.events.stream_text 進來；context 層不往上 import runtime）
 ReadText = Callable[[AsyncIterator[Any]], Awaitable[str]]
@@ -152,19 +152,48 @@ def _facts_block(facts: RecapFacts) -> str:
     return "\n".join(lines)
 
 
-def recap_request(messages: Sequence[dict[str, Any]], facts: RecapFacts, focus: str = "") -> list[dict[str, Any]]:
+def recap_request(messages: Sequence[dict[str, Any]], facts: RecapFacts, focus: str = "", *,
+                  budget: int | None = None) -> list[dict[str, Any]]:
     """新建的請求訊息；不含原本的訊息物件。"""
     ask = "Write the recap now."
     if focus.strip():
         ask = (f"Write the recap now, centred on this focus: {focus.strip()}. Put what relates to it first in each "
                "section and keep unrelated details short.")
-    body = (f"<transcript>\n{transcript(messages)}\n</transcript>\n\n<facts>\n{_facts_block(facts)}\n</facts>\n\n{ask}")
+    body = (f"<transcript>\n{transcript(messages, budget=budget)}\n</transcript>\n\n"
+            f"<facts>\n{_facts_block(facts)}\n</facts>\n\n{ask}")
     return [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": body}]
+
+
+def _recap_window_tokens(model: Any) -> int:
+    fact = getattr(model, "window", None)
+    tokens = getattr(fact, "tokens", 0)
+    return tokens if isinstance(tokens, int) and tokens > 0 else 0
+
+
+def _fit_recap_request(model: Any, messages: Sequence[dict[str, Any]], facts: RecapFacts,
+                       focus: str = "") -> list[dict[str, Any]]:
+    window = _recap_window_tokens(model)
+    if window <= 0:
+        return recap_request(messages, facts, focus)
+    output_reserve = 512
+    overhead = estimate_text(SYSTEM_PROMPT) + estimate_text(_facts_block(facts)) + estimate_text(focus) + output_reserve + 64
+    available = window - overhead
+    if available < 128:
+        raise ValueError(f"模型視窗（{window} tokens）小於 recap 最小需求")
+    char_budget = min(int_constant("RECAP_TRANSCRIPT_BUDGET"), available * 3)
+    req = recap_request(messages, facts, focus, budget=char_budget)
+    if estimate_tokens(req) + output_reserve > window:
+        char_budget = max(200, char_budget // 2)
+        req = recap_request(messages, facts, focus, budget=char_budget)
+        if estimate_tokens(req) + output_reserve > window:
+            raise ValueError(f"recap 請求超過目標模型視窗（{window} tokens）")
+    return req
 
 
 async def model_recap(model: Any, messages: Sequence[dict[str, Any]], facts: RecapFacts, read_text: ReadText,
                       focus: str = "") -> str:
-    text = (await read_text(model.stream(recap_request(messages, facts, focus), []))).strip()
+    req = _fit_recap_request(model, messages, facts, focus)
+    text = (await read_text(model.stream(req, []))).strip()
     if not text:
         raise RuntimeError("模型回傳空白摘要")
     return text
@@ -202,17 +231,84 @@ def local_recap(facts: RecapFacts, focus: str = "") -> str:
 
 
 def pick_models(pool: Any, current: Any) -> list[Any]:
-    """先用層級為 fast 的節點，再用目前的模型；同一個物件只出現一次。"""
+    """依統一 summary 派發規則挑選 recap 模型（固定 compact 優先，否則自動 tier1 -> tier2）；失敗或視窗不足時退回 lead／目前模型。"""
     out: list[Any] = []
-    configs = getattr(pool, "configs", None) or {}
-    models = getattr(pool, "models", None) or {}
-    for name, cfg in configs.items():
-        if str(getattr(cfg, "tier", "")).lower() == "fast" and name in models:
-            out.append(models[name])
-            break
+    if pool is not None and hasattr(pool, "preview_auxiliary"):
+        decision = pool.preview_auxiliary("summary", deferrable=False, background=False)
+        if decision is not None:
+            out.append(decision.model)
+            if decision.overflowed:
+                lead_name = pool.lead_node_name() if hasattr(pool, "lead_node_name") else ""
+                lead_model = (getattr(pool, "models", None) or {}).get(lead_name)
+                if lead_model is not None and all(m is not lead_model for m in out):
+                    out.append(lead_model)
+    else:
+        configs = getattr(pool, "configs", None) or {}
+        models = getattr(pool, "models", None) or {}
+        for name, cfg in configs.items():
+            if str(getattr(cfg, "tier", "")).lower() in ("tier1", "primary") and name in models:
+                out.append(models[name])
+                break
+        for name, cfg in configs.items():
+            if str(getattr(cfg, "tier", "")).lower() in ("tier2", "fast", "low") and name in models:
+                if all(m is not models[name] for m in out):
+                    out.append(models[name])
+                break
     if current is not None and all(m is not current for m in out):
         out.append(current)
     return out
+
+
+async def dispatch_recap(
+    pool: Any,
+    messages: Sequence[dict[str, Any]],
+    tasks: Iterable[Any],
+    read_text: ReadText,
+    focus: str = "",
+    *,
+    edit_tools: Collection[str],
+    current: Any = None,
+) -> Recap:
+    """Async slot-aware /recap runner using pool.dispatch_auxiliary('summary', deferrable=False, background=False)."""
+    facts = gather(messages, tasks, focus, edit_tools=edit_tools)
+    if pool is None or not hasattr(pool, "dispatch_auxiliary") or not getattr(pool, "is_configured", False):
+        return await build_recap(messages, tasks, pick_models(pool, current), read_text, focus, edit_tools=edit_tools)
+
+    async def _run_decision(decision: Any) -> Recap:
+        res = decision.reservation
+        lead_ep = pool._lead_endpoint() if hasattr(pool, "_lead_endpoint") else None
+        shared = lead_ep is not None and res is not None and res.endpoint is lead_ep
+        try:
+            if res is not None:
+                async with res.hold(shared_with_lead=shared, background=False):
+                    text = await model_recap(decision.model, messages, facts, read_text, focus)
+            else:
+                text = await model_recap(decision.model, messages, facts, read_text, focus)
+            return Recap(text, str(getattr(decision.model, "name", "") or "model"))
+        finally:
+            if res is not None:
+                res.release()
+
+    reason = "沒有可用的模型"
+    try:
+        decision = await pool.dispatch_auxiliary("summary", deferrable=False, background=False)
+    except Exception as e:  # noqa: BLE001
+        return Recap(local_recap(facts, focus), "", _one_line(f"{type(e).__name__}: {e}", 160))
+    if decision is not None:
+        try:
+            return await _run_decision(decision)
+        except Exception as e:  # noqa: BLE001
+            reason = _one_line(f"{type(e).__name__}: {e}", 160)
+            if decision.overflowed:
+                try:
+                    t1_decision = await pool.dispatch_auxiliary(
+                        "summary", explicit="tier1", deferrable=False, background=False
+                    )
+                    if t1_decision is not None:
+                        return await _run_decision(t1_decision)
+                except Exception as e2:  # noqa: BLE001
+                    reason = _one_line(f"{type(e2).__name__}: {e2}", 160)
+    return Recap(local_recap(facts, focus), "", reason)
 
 
 @dataclass(frozen=True)

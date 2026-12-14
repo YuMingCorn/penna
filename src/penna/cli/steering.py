@@ -170,11 +170,13 @@ class AboveInputWriter:
 
 class SteerInput:
     def __init__(self, router: InputRouter, *, guard_s: float = GUARD_S,
-                 clock: Callable[[], float] = time.monotonic, gap_s: float = EMIT_GAP_S) -> None:
+                 clock: Callable[[], float] = time.monotonic, gap_s: float = EMIT_GAP_S,
+                 on_take_back: Callable[[], str | None] | None = None) -> None:
         self.router = router
         self.guard_s = guard_s
         self.clock = clock
         self.gap_s = gap_s
+        self.on_take_back = on_take_back
         self.direct: Callable[[str], None] = self._write_terminal
         self.hint = ""
         self.active = False
@@ -185,6 +187,7 @@ class SteerInput:
         self._session: Any = None
         self._idle: asyncio.Event | None = None
         self._yield_flag = False
+        self._suppress_leftover = False
         self._task: asyncio.Task | None = None
         self._writer: AboveInputWriter | None = None
         self._out: Any = None
@@ -213,6 +216,24 @@ class SteerInput:
     def take_carry(self) -> str:
         text, self._draft_text, self._draft_cursor = self._draft_text, "", 0
         return text
+
+    def set_carry(self, text: str) -> None:
+        self._draft_text = text
+        self._draft_cursor = len(text)
+
+    def mark_interrupted(self) -> None:
+        self._suppress_leftover = True
+
+    def restore_draft_or_notice(self, drained: list[str]) -> None:
+        """中斷退隊後：草稿空白則回填最後一筆到 carry；已有草稿則保留原草稿並提示退隊筆數。"""
+        if not drained:
+            return
+        if not self.draft_text.strip():
+            self.set_carry(drained[-1])
+            if len(drained) > 1:
+                self._say(f"· 已退隊 {len(drained)} 筆待處理項目（最後一筆已回填）")
+        else:
+            self._say(f"· 已退隊 {len(drained)} 筆待處理項目")
 
     def _usable(self) -> bool:
         r = self.router
@@ -272,7 +293,8 @@ class SteerInput:
                     self._writer = None
                     if kitty:
                         self._write_terminal(KITTY_KEYS_OFF)
-                    left = 0 if r.eof else r.prompts.qsize()
+                    suppress, self._suppress_leftover = self._suppress_leftover, False
+                    left = 0 if r.eof or suppress else r.prompts.qsize()
                     if left:
                         self._say(f"· 有 {left} 則排入的輸入沒趕上這次請求，接著依序處理")
                     if self._status is not None and r.on_status_flush is not None:
@@ -476,6 +498,8 @@ class SteerInput:
 
         kb = KeyBindings()
         blank = Condition(lambda: not get_app().current_buffer.text.strip())
+        empty = Condition(lambda: not get_app().current_buffer.text)
+        not_menu = Condition(lambda: not menu_open(get_app().current_buffer))
 
         def _cycle_mode(event):
             hook = self.router.on_cycle_mode
@@ -485,6 +509,18 @@ class SteerInput:
 
         add_prompt_bindings(kb, on_cycle_mode=_cycle_mode)
         add_ignore_alt_chords(kb)   # 沒綁定的 Alt+鍵不能拆成 Esc（中斷）加那個鍵
+
+        @kb.add("up", filter=empty & not_menu)
+        def _pull_back(event):
+            from prompt_toolkit.document import Document
+
+            buf = event.current_buffer
+            hook = self.on_take_back
+            line = hook() if hook is not None else None
+            if line is None:
+                buf.auto_up(count=event.arg)
+                return
+            buf.document = Document(line, cursor_position=len(line))
 
         @kb.add("escape")
         def _escape(event):

@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
 from typing import TYPE_CHECKING
 
 from ..context.config import env_bool
-from .term import restore_windows_console, setup_windows_console
+from .term import flush_stdio, restore_windows_console, setup_windows_console
 from .trust_gate import ensure_workspace_trust
 
 if TYPE_CHECKING:
@@ -69,6 +70,34 @@ def open_screen(workdir: Path, boot: BootstrapState | None = None) -> FullScreen
     return FullScreen(workdir=workdir, defer_completion=True, boot=boot)
 
 
+def _has_blocking_non_daemon_threads() -> bool:
+    main_t = threading.main_thread()
+    return any(t is not main_t and t.is_alive() and not t.daemon for t in threading.enumerate())
+
+
+async def _drain_default_executor(loop, timeout_s: float = 0.1) -> None:
+    import asyncio
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        try:
+            await loop.shutdown_default_executor(timeout=timeout_s)
+        except TypeError:
+            try:
+                await asyncio.wait_for(loop.shutdown_default_executor(), timeout=timeout_s)
+            except TimeoutError:
+                pass
+        except RuntimeError:
+            pass
+
+
+def _hard_exit(code: int) -> None:
+    """繞過 Python atexit 對阻塞中非 daemon 執行緒的等待，確保強制退出在 1.5s 內完成。"""
+    flush_stdio()
+    os._exit(code)
+
+
 def main(argv: list[str], *, boot: BootstrapState) -> None:
     from .args import parse_args
 
@@ -95,10 +124,16 @@ def main(argv: list[str], *, boot: BootstrapState) -> None:
 
                 workdir = Path(args.workdir or os.environ.get("AGENT_WORKDIR") or os.getcwd()).expanduser().resolve()
                 try:
-                    sys.exit(asyncio.run(run_fullscreen(args, boot, workdir)))
+                    rc = asyncio.run(run_fullscreen(args, boot, workdir))
                 finally:
                     restore_windows_console()
+                if rc == 130:
+                    _hard_exit(130)
+                sys.exit(rc)
     except KeyboardInterrupt:
+        restore_windows_console()
+        if _has_blocking_non_daemon_threads():
+            _hard_exit(130)
         sys.exit(130)
     from .app import main as run_app
 
@@ -115,15 +150,28 @@ async def run_fullscreen(args: argparse.Namespace, boot: BootstrapState, workdir
     import asyncio
 
     screen = open_screen(workdir, boot=boot)
+    screen.starting_up = True
     boot.mark("screen_opened")
     boot.mark_first_frame(screen.app.after_render)
     drawn: asyncio.Future[None] = asyncio.get_running_loop().create_future()
     screen.app.after_render.add_handler(lambda _app: drawn.done() or drawn.set_result(None))
+    main_task = asyncio.current_task()
+    startup_aborted = False
+
+    def _abort_startup() -> None:
+        nonlocal startup_aborted
+        if startup_aborted:
+            return
+        startup_aborted = True
+        if main_task is not None and not main_task.done():
+            main_task.cancel()
+
+    screen.on_force_exit = _abort_startup
     screen_task = asyncio.create_task(screen.run())
     try:
         await asyncio.wait({drawn, screen_task}, return_when=asyncio.FIRST_COMPLETED)
         if not drawn.done():
-            return 1
+            return 130 if startup_aborted or screen.forced_exit_requested else 1
         app = await asyncio.to_thread(_import_app)
         boot.mark("app_imported")
         from .commands import COMMANDS
@@ -141,6 +189,26 @@ async def run_fullscreen(args: argparse.Namespace, boot: BootstrapState, workdir
         screen.set_commands(all_slash_commands(agent.services.project))
         screen.set_history(make_history())
         return await app.run_session(args, boot, console, agent, cfg, screen=screen)
+    except asyncio.CancelledError:
+        if not (startup_aborted or screen.forced_exit_requested):
+            raise
+        if main_task is not None:
+            main_task.uncancel()
+        return 130
     finally:
-        screen.close()
-        await screen_task
+        if startup_aborted or screen.forced_exit_requested:
+            screen.restore_terminal_now(replay=True)
+            screen.close()
+            try:
+                async with asyncio.timeout(0.15):
+                    await screen_task
+            except (TimeoutError, asyncio.CancelledError):
+                screen_task.cancel()
+            restore_windows_console()
+            flush_stdio()
+            await _drain_default_executor(asyncio.get_running_loop(), timeout_s=0.1)
+            if _has_blocking_non_daemon_threads():
+                _hard_exit(130)
+        else:
+            screen.close()
+            await screen_task

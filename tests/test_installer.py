@@ -168,7 +168,7 @@ def test_penna_spec_bundles_all_package_skills_and_env_example():
     assert ".env.example" in spec_text
     assert '"skills"' in spec_text or "'skills'" in spec_text
     bundled_skills = sorted(p.parent.name for p in (ROOT / "src" / "penna" / "skills").glob("*/SKILL.md"))
-    assert bundled_skills == ["office-documents", "skill-creator"]
+    assert bundled_skills == ["skill-creator"]
 
 
 

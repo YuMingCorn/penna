@@ -3,8 +3,9 @@
 不變式：
 - 不中止進行中的模型串流或執行中的工具批次：串流與工具自然完成後，於下一輪開始前注入。
 - 回答（Answered）結束時若有排隊訊息，觸發 NextTurn 並帶入 <user-steering>。
-- Esc 立刻中斷目前串流／工具，同時保留尚未消費的排隊訊息；↑ 在空白輸入框取回最後一筆排隊訊息；
-  執行中輸入的斜線指令不注入模型，移至 _held 待請求結束後執行。
+- Esc 立刻中斷目前串流／工具並退隊所有待送、待執行與暫留項目（零自動續跑）；空草稿回填最後一筆，非空草稿保留原草稿並提示退隊筆數。
+- ↑ 在空白輸入框依 LIFO 拉回最新一筆排隊項目（同時涵蓋待送訊息、待執行 `/`、`!` 指令與回合中 `_held` 暫留指令），並保留貼上收合標記。
+- 正常或 max_turns 結束時，未消費訊息與 `_held` 指令依原始提交序維持嚴格 FIFO，不發生指令搶跑於早先訊息之前。
 - 舊雙佇列快捷鍵（Ctrl+Enter、Alt+S、Ctrl+X Ctrl+S）與 steer_signal 均已退場。
 """
 
@@ -17,11 +18,18 @@ import pytest
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.keys import Keys
 
+from penna.cli import app as cli_app
+from penna.cli.args import parse_args
+from penna.cli.bootstrap import BootstrapState
 from penna.cli.input_layer import DeferredEchoLine, InputRouter
 from penna.cli.keymap import kitty_key
-from penna.cli.screen import HINTS, SECOND_PRESS_S, SHORTCUTS
+from penna.cli.screen import HINTS, SECOND_PRESS_S, SHORTCUTS, waiting_rows
 from penna.cli.steering import HINT as STEERING_HINT
 from penna.cli.tui_state import Focus
+from penna.context.config import Config, resolve_config_settings
+from penna.config.sources import SourceInputs
+from penna.context.project import ProjectContext
+from penna.context.session import Session
 from penna.runtime import events as ev
 from penna.runtime.loop import query
 from penna.tools.base import Tool, obj
@@ -324,12 +332,18 @@ async def test_enter_while_running_queues_and_up_arrow_pulls_back_in_fullscreen(
         assert h.screen.input_area.text == "還沒送出"
         assert interrupted == []
 
-        # 清空草稿後按 ↑：取回佇列最後一筆非斜線訊息回輸入框編輯
+        # 清空草稿後按 ↑：依 LIFO 先取回最後送出的 /status，再按一次取回「第一則排隊」
+        h.keys("\x03")
+        await until(lambda: h.screen.input_area.text == "")
+        h.keys("\x1b[A")
+        await until(lambda: h.screen.input_area.text == "/status")
+        assert router.waiting() == (["第一則排隊"], [])
+
         h.keys("\x03")
         await until(lambda: h.screen.input_area.text == "")
         h.keys("\x1b[A")
         await until(lambda: h.screen.input_area.text == "第一則排隊")
-        assert router.waiting() == ([], ["/status"])
+        assert router.waiting() == ([], [])
 
         # Ctrl+X Ctrl+S 不再中斷（Ctrl-S 回歸 prompt_toolkit 向前搜尋）
         h.keys("\x03")
@@ -377,3 +391,270 @@ def test_legacy_steering_keys_and_hints_retired():
 
 async def _drain(gen) -> list[ev.Event]:
     return [e async for e in gen]
+
+
+# ---- Wave 4: 全覆蓋 LIFO ↑ 拉回、FIFO 保真、waiting_rows 顯示、中斷全退隊與草稿保護 -----
+
+
+def test_take_back_lifo_across_messages_commands_and_held_skipping_eof():
+    router = InputRouter(None)
+    router._deliver("msg1")
+    router._deliver("/status")
+    # 模擬回合中 drain_steer：msg1 被取出注入，/status 進入 _held
+    assert router.drain_steer() == ["msg1"]
+    assert router.waiting() == ([], ["/status"])
+
+    router._deliver("!git diff")
+    router._deliver("msg2")
+    router.prompts.put_nowait(None)  # EOF 記號不可被 take_back 吃掉
+
+    assert router.waiting_ordered() == [
+        ("待執行", "/status"),
+        ("待執行", "!git diff"),
+        ("待送", "msg2"),
+    ]
+    assert router.take_back() == "msg2"
+    assert router.take_back() == "!git diff"
+    assert router.take_back() == "/status"
+    assert router.take_back() is None
+    assert router.waiting() == ([], [])
+    assert router.prompts.qsize() == 1 and router.prompts.get_nowait() is None
+
+
+@pytest.mark.asyncio
+async def test_fullscreen_up_arrow_pulls_back_held_command_and_preserves_paste_markers(tmp_path):
+    async with Harness(tmp_path) as h:
+        router = InputRouter(None, workdir=tmp_path)
+        router.attach_screen(h.screen)
+        h.screen.is_idle = lambda: False
+
+        big_paste = "\n".join(f"line-{i}" for i in range(15))
+        mark = h.screen._collapse_paste(big_paste)
+        assert mark.startswith("[貼上的文字 #1")
+
+        # 排入一段含大段貼上的訊息，再排入一個 /usage 與 !echo hi
+        router._deliver(DeferredEchoLine(f"請看 {big_paste}"))
+        router._deliver(DeferredEchoLine("/usage"))
+        # 模擬回合中已將 /usage 移入 _held，且還有一則較新的 !echo hi
+        assert router.drain_steer() == [f"請看 {big_paste}"]
+        router.return_steers([f"請看 {big_paste}"])
+        router._deliver(DeferredEchoLine("!echo hi"))
+
+        # 依 LIFO 拉回：!echo hi -> /usage -> 含貼上標記的訊息（維持收合標記）
+        h.keys("\x1b[A")
+        await until(lambda: h.screen.input_area.text == "!echo hi")
+        assert h.screen.input_area.buffer.cursor_position == len("!echo hi")
+
+        h.keys("\x03")
+        await until(lambda: h.screen.input_area.text == "")
+        h.keys("\x1b[A")
+        await until(lambda: h.screen.input_area.text == "/usage")
+
+        h.keys("\x03")
+        await until(lambda: h.screen.input_area.text == "")
+        h.keys("\x1b[A")
+        await until(lambda: h.screen.input_area.text == f"請看 {mark}")
+        assert router.waiting() == ([], [])
+
+
+def test_waiting_rows_shows_pending_overflow_label_and_exact_submission_order():
+    router = InputRouter(None)
+    router._deliver("/status")
+    router._deliver("先跑測試")
+    router._deliver("!git status")
+    router._deliver("最後看日誌")
+
+    rows = waiting_rows([], [], 80, ordered=router.waiting_ordered())
+    texts = ["".join(seg for _, seg in row) for row in rows]
+    assert len(texts) == 3
+    assert texts[0].startswith("↳ 待執行：/status") and "（↑ 編輯）" in texts[0]
+    assert texts[1].startswith("↳ 待送：先跑測試") and "（↑ 編輯）" in texts[1]
+    assert texts[2] == "↳ +2 則待處理"
+    assert "則待送" not in texts[2]
+
+
+@pytest.mark.asyncio
+async def test_fifo_preserved_between_earlier_message_and_later_command_on_max_turns(tmp_path):
+    """msg1 先於 /status 排入，回合在 max_turns 停止並退回 msg1 時，/status 不可搶跑於 msg1 之前。"""
+    log: list[str] = []
+    model = LoggingModel(log, text("turn-0"))
+    router = InputRouter(None, workdir=tmp_path)
+    perms = scoped_engine(tmp_path, "bypass", (), (), ())
+    agent = make_agent(tmp_path, model, mode="bypass", permissions=perms,
+                       steer=router.drain_steer, max_turns=1)
+    agent.scope.steer_return = router.return_steers
+
+    async for e in query("go", agent):
+        if isinstance(e, ev.TurnEnd) and e.turn == 0:
+            router._deliver(DeferredEchoLine("msg1"))
+            router._deliver(DeferredEchoLine("/status"))
+            router._deliver(DeferredEchoLine("msg2"))
+            router._deliver(DeferredEchoLine("!echo hi"))
+
+    # 沒有更早於 msg1 的指令，因此 take_held() 必須為空，全部依原提交序留在 prompts
+    assert router.take_held() == []
+    assert router.prompts.snapshot() == ["msg1", "/status", "msg2", "!echo hi"]
+    assert all(isinstance(x, DeferredEchoLine) for x in router.prompts.snapshot())
+    assert await router.next_prompt() == "msg1"
+    assert await router.next_prompt() == "/status"
+    assert await router.next_prompt() == "msg2"
+    assert await router.next_prompt() == "!echo hi"
+
+
+@pytest.mark.asyncio
+async def test_fifo_early_command_runs_before_later_returned_message_and_later_command():
+    router = InputRouter(None)
+    router._deliver("/early")
+    router._deliver("msg1")
+    router._deliver("/later")
+    router._deliver("msg2")
+    router.prompts.put_nowait(None)
+
+    steers = router.drain_steer()
+    assert steers == ["msg1", "msg2"]
+    router.return_steers(steers)
+
+    # /early 早於 msg1，take_held 先執行它；/later 晚於 msg1，留待 msg1 之後
+    assert router.take_held() == ["/early"]
+    assert await router.next_prompt() == "msg1"
+    assert await router.next_prompt() == "/later"
+    assert await router.next_prompt() == "msg2"
+    with pytest.raises(EOFError):
+        await router.next_prompt()
+
+
+@pytest.mark.asyncio
+async def test_fullscreen_restore_draft_or_notice_empty_vs_non_empty(tmp_path):
+    async with Harness(tmp_path) as h:
+        big_paste = "\n".join(f"row-{i}" for i in range(15))
+        mark = h.screen._collapse_paste(big_paste)
+
+        # 空退隊列表：無操作
+        h.screen.notice = "keep"
+        h.screen.restore_draft_or_notice([])
+        assert h.screen.input_area.text == ""
+        assert h.screen.notice == "keep"
+
+        # 空白輸入框 + 單筆：回填且收合貼上標記
+        h.screen.restore_draft_or_notice([f"看 {big_paste}"])
+        assert h.screen.input_area.text == f"看 {mark}"
+        assert h.screen.input_area.buffer.cursor_position == len(f"看 {mark}")
+
+        # 空白輸入框 + 多筆：回填最後一筆並顯示退隊筆數
+        h.screen.input_area.text = ""
+        h.screen.restore_draft_or_notice(["msg1", "/status", "!git diff"])
+        assert h.screen.input_area.text == "!git diff"
+        assert h.screen.input_area.buffer.cursor_position == len("!git diff")
+        assert h.screen.notice == "已退隊 3 筆待處理項目（最後一筆已回填）"
+
+        # 非空輸入框：完整保留使用者原草稿，僅顯示退隊提示
+        h.screen.input_area.text = "我正在打的草稿"
+        h.screen.input_area.buffer.cursor_position = 3
+        h.screen.restore_draft_or_notice(["msg1", "/status"])
+        assert h.screen.input_area.text == "我正在打的草稿"
+        assert h.screen.input_area.buffer.cursor_position == 3
+        assert h.screen.notice == "已退隊 2 筆待處理項目"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("existing_draft", ["", "保留我的草稿"])
+async def test_run_session_hard_interrupt_drains_all_queued_items_and_repairs_session(
+    tmp_path, monkeypatch, existing_draft
+):
+    """硬中斷（Esc）時：
+    1. 所有待送訊息、/cmd、!cmd 與 _held 全部退隊，中斷返回後零自動執行。
+    2. 空草稿回填最後一筆退隊項目；非空草稿保留原草稿並顯示「已退隊 N 筆待處理項目」。
+    3. session.repair() 維持 100% tool-call / tool-result 配對完整性。
+    """
+    log: list[str] = []
+    tool_gate = Gate()
+    dispatched_cmds: list[str] = []
+
+    class SessionModel(LoggingModel):
+        async def resolve_name(self) -> str:
+            return self.name
+
+        async def probe_context_window(self) -> int:
+            return 32_768
+
+    model = SessionModel(log, [*call("slow", {}, id_="tc_1", index=0)], text("never-run"))
+    perms = scoped_engine(tmp_path, "bypass", (), (), ())
+    agent = make_agent(tmp_path, model, tools=[logged_tool("slow", log, tool_gate)],
+                       mode="bypassPermissions", permissions=perms,
+                       session=Session.create(tmp_path, persist=False))
+    agent.use_project(ProjectContext.load(tmp_path, memory_stores=()))
+    cfg = Config.from_resolved(resolve_config_settings(SourceInputs()))
+    cfg.workdir = tmp_path
+    cfg.auto_memory = False
+    args = parse_args(["--workdir", str(tmp_path)])
+
+    from penna.cli import commands as cli_commands
+    orig_dispatch = cli_commands.dispatch
+
+    async def spy_dispatch(line: str, app_obj):
+        dispatched_cmds.append(line)
+        return await orig_dispatch(line, app_obj)
+
+    monkeypatch.setattr(cli_commands, "dispatch", spy_dispatch)
+
+    async with Harness(tmp_path) as h:
+        session_task = asyncio.create_task(
+            cli_app.run_session(args, BootstrapState.start(), h.screen.console, agent, cfg, screen=h.screen)
+        )
+        try:
+            await until(
+                lambda: h.screen.on_submit is not None
+                and h.screen.on_submit.__self__ is not h.router
+                and h.screen.on_submit.__self__._started
+                and not h.screen.starting_up
+            )
+            # 取得 run_session 綁定的 router（透過 bound method __self__）
+            router = h.screen.on_submit.__self__
+            assert isinstance(router, InputRouter)
+
+            # 送出第一個請求，等慢工具啟動
+            router._deliver("執行慢工具")
+            await asyncio.wait_for(tool_gate.reached.wait(), 5)
+
+            # 排入：先有一筆已進 _held 的 /held_cmd，再排入待送訊息與 !echo 與 /status
+            router._deliver("/held_cmd")
+            assert router.drain_steer() == []
+            assert router.waiting() == ([], ["/held_cmd"])
+            router._deliver("不該自動跑的訊息")
+            router._deliver("!echo should_not_run")
+            router._deliver("/status")
+
+            if existing_draft:
+                h.screen.input_area.text = existing_draft
+
+            # 觸發硬中斷（模擬 Esc）
+            assert h.screen.on_interrupt is not None
+            assert h.screen.on_interrupt() is True
+
+            # 等請求結束回到 idle（is_idle() 為真）且佇列完全清空
+            await until(lambda: h.screen.is_idle() and router.waiting() == ([], []))
+            # 稍微讓事件迴圈轉幾圈，確認沒有任何退隊項目自動續跑
+            await asyncio.sleep(0.1)
+
+            assert len(model.requests) == 1
+            assert dispatched_cmds == []
+            assert "cancelled slow" in log
+            assert_valid_history(agent.scope.session.messages)
+            tool_results = [m for m in agent.scope.session.messages if m.get("role") == "tool"]
+            assert [m["tool_call_id"] for m in tool_results] == ["tc_1"]
+
+            if existing_draft:
+                assert h.screen.input_area.text == existing_draft
+                assert h.screen.notice == "已退隊 4 筆待處理項目"
+            else:
+                assert h.screen.input_area.text == "/status"
+                assert h.screen.notice == "已退隊 4 筆待處理項目（最後一筆已回填）"
+
+            # 乾淨結束 session
+            router._deliver(None)
+            rc = await asyncio.wait_for(session_task, 5)
+            assert rc == 0
+        finally:
+            if not session_task.done():
+                session_task.cancel()
+                await asyncio.gather(session_task, return_exceptions=True)

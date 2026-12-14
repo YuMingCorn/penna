@@ -1,16 +1,13 @@
 <p align="center"><img src="assets/penna-icon.svg" width="128" alt="penna 羽毛筆圖示"></p>
 <h1 align="center">penna</h1>
-<p align="center">執行於本機終端機的程式開發與辦公代理，支援 OpenAI 相容端點與 Anthropic、Gemini、OpenAI Codex 原生 API。它可編輯程式碼、讀寫 Office 文件，並由每位使用者在個人電腦連線自選的模型伺服器。</p>
+<p align="center">執行於本機終端機的通用代理，支援 OpenAI 相容端點與 Anthropic、Gemini、OpenAI Codex 原生 API。它可編輯檔案、執行指令、唯讀檢視文字、圖片與常見文件，並由每位使用者在個人電腦連線自選的模型伺服器。</p>
 <p align="center"><a href="README.md">English README</a> · <a href="docs/release-0.2.0.md">0.2.0 釋出說明</a> · <a href="GLOSSARY.md">術語表</a> · <a href="CHANGELOG.md">更新紀錄</a></p>
 
 ## 概念
 
 penna 將本機終端機對話連線到任何 OpenAI 相容的 chat completions 端點，包含 vLLM、SGLang、Ollama、llama.cpp、LM Studio 與雲端 API。penna 也直接支援 Anthropic、Gemini 與 OpenAI Codex 原生 API。使用者透過 `/model` 新增模型節點後，penna 會送出對話、執行模型呼叫的工具、在改動檔案前先詢問確認，並即時顯示進度。
 
-penna 服務兩類使用者：
-
-- 使用本機或自架模型的開發者，可編輯程式碼、執行指令、搜尋符號，並透過背景子代理與 Worktree 隔離處理平行工作。
-- 會計與行政人員，可讀取 Excel、Word、PowerPoint 與 PDF，並產生 Excel 與 Word 文件。
+penna 是單一核心的本機終端機通用代理，適合編輯檔案、執行指令、搜尋程式碼與 AST 符號、透過 `Read` 唯讀檢視文字、圖片與常見文件格式（PDF、DOCX、XLSX、PPTX），並透過背景子代理與 Worktree 隔離處理平行工作。
 
 每位使用者須在個人電腦安裝 penna 並連線自己的模型伺服器。不要將 penna 部署為多人共用的服務。多人共用會讓代理以同一服務帳號權限存取所有人的檔案。
 
@@ -107,12 +104,12 @@ src/penna/                  可安裝的 Python 套件
 ├── __init__.py __main__.py 公開程式庫介面與 CLI 進入點
 ├── cli/                    CLI、斜線指令、InputRouter、Rich 算繪、全螢幕 TUI、配色主題
 ├── config/                 分層設定來源與可調常數
-├── context/                組態、提示詞類型、AGENTS.md、Skill、記憶庫、壓縮、對話紀錄
+├── context/                組態、提示詞、AGENTS.md、Skill、記憶庫、壓縮、對話紀錄
 ├── model/                  httpx SSE 用戶端、原生供應商、ModelPool、取樣、思考解析、分類器
 ├── permission/             六模式規則引擎、受保護檔案、Bash 政策、資料夾信任、檢查點
 ├── runtime/                TurnRunner、Agent、型別化事件、上限、hook、用量帳本、trace
 ├── task/                   檔案鎖定任務圖、背景執行器、git worktree 隔離
-├── tools/                  檔案、Bash、Monitor、網頁、瀏覽器、AST 符號、Office 工具、任務、MCP
+├── tools/                  檔案、文件讀取、Bash、Monitor、網頁、瀏覽器、AST 符號、任務、MCP
 └── utils/                  檔案鎖、JSON 解析、密鑰遮罩、計費、可觀測紀錄
 
 tests/                      離線單元、性質、cassette、終端機、e2e 與架構分層測試
@@ -139,7 +136,7 @@ CHANGELOG.md                繁體中文版本更新紀錄
 | 模組領域 | 行為摘要 | 主要檔案 |
 |---|---|---|
 | 模型池與健康探測 | 全新啟動時模型池為空且角色路由未指派。單一面板 `/model` 草稿編輯器於記憶體修改節點與路由，支援 5 秒真實 `GET /models` 健康探測，按 `Ctrl+S` 一次原子儲存。預設聊天連線重試預算為 15 秒、首位元組讀取逾時為 60 秒，重試期間即時顯示進度並可按 `Esc` 取消。多節點設定依 `fallback_order` 自動備援，並依供應商對應推論程度參數。 | `src/penna/model/pool.py`、`src/penna/model/client.py`、`src/penna/cli/model_panel.py` |
-| 工具與 Office 支援 | 預設 `coding` 類型註冊 26 個內建工具並可選裝 Playwright `Browser`，重量工具透過 `ToolSearch` 按需載入。MCP 支援 stdio 與 Streamable HTTP，須在設定中標記 `"trust": true` 才採信 `readOnlyHint`。編碼提示詞要求模型直接經由 `Bash` 執行指令，不主動建立暫存 `.sh` 或 `.ps1` 腳本。`office` 類型每輪都會載入 Excel、Word、PowerPoint 與 PDF 工具。 | `src/penna/tools/`、`src/penna/tools/mcp.py`、`src/penna/context/prompt.py` |
+| 工具與文件讀取 | 單一通用核心註冊內建檔案、Shell、網頁、任務與子代理工具並可選裝 Playwright `Browser`，進階工具透過 `ToolSearch` 按需載入。`Read` 支援唯讀檢視文字、圖片與常見文件格式（PDF、DOCX、XLSX、PPTX），`Write` 與 `Edit` 會拒絕以純文字覆寫二進位文件。MCP 支援 stdio 與 Streamable HTTP，須在設定中標記 `"trust": true` 才採信 `readOnlyHint`。系統提示詞要求模型直接經由 `Bash` 執行指令，不主動建立暫存 `.sh` 或 `.ps1` 腳本。 | `src/penna/tools/`、`src/penna/tools/mcp.py`、`src/penna/context/prompt.py` |
 | 全螢幕 TUI 與快捷鍵 | 預設終端機介面將回合內決策留在主對話流（ADR 0010），低頻管理與長文檢視沿用 ADR 0009 面板契約。權限確認前會先顯示 `Edit`/`Write` 有限行數彩色 diff 或 `Bash` 完整指令與工作目錄，輸入草稿期間背景權限佇列不搶焦點並以徽章提示（按 `Alt+A` 或 `/approve` 處理）。執行中按 `Enter` 排入單一回合邊界佇列而不中止進行中工具，`Esc` 立即中斷且永不清空草稿，閒置空白連按兩下 `Esc` 或 `/rewind` 開啟統一回溯，行首 `!` 直接執行繞過 Plan Mode 的本機 Shell 並將遮罩截斷輸出併入上下文，`Ctrl+A` 回到行首，`F2`/`/select` 切換原生拖曳選取，`F3`/`/copy [last|code]` 複製回覆並支援 OSC 52 退回，`F4`/`Ctrl+B`/`/bg` 將前景子代理轉背景，`Ctrl+O` 切換卡片展開，超過 400 行自動落盤並可用 `/pager` 檢視。`/context` 以四套主題配色呈現圓角面板、單條分段水平條與分類明細表。跨對話 Input History 上限固定為 100 筆，草稿狀態顯示 `N/N history`，按上下鍵瀏覽時顯示 `↑ pos/N history`。狀態列在 80 欄採四級裁切保底安全訊號，退出前若有存活背景工作會先確認。 | `src/penna/cli/screen.py`、`src/penna/cli/views.py`、`src/penna/cli/shell_escape.py`、`src/penna/cli/clipboard.py`、`src/penna/cli/keymap.py`、`src/penna/cli/theme.py` |
 | 背景子代理與 Monitor | `Agent` 工具預設以 `background=True` 啟動背景子代理，需確認的工具呼叫進入互動式權限佇列，並支援 `isolation="worktree"` 建立 Worktree 隔離。使用者可於代理面板個別中止前景子代理，並在 `.penna/agents/` 與 `~/.penna/agents/` 定義具名代理。`Monitor` 可對新指令或既有背景作業 `job_id` 建立監控串流，`/jobs` 提供即時檢視、按 `u` 解除掛載監看與按 `x`/`d` 中止行程，主代理閒置時最多自動喚醒 5 輪。 | `src/penna/runtime/subagent.py`、`src/penna/runtime/agent_defs.py`、`src/penna/tools/bash.py`、`src/penna/cli/jobs_panel.py`、`src/penna/cli/idle_wake.py` |
 | Skill、專案規則與 `/resume` | 分層 `AGENTS.md` 支援 `@import`，`/init` 僅管理 `AGENTS.md` 且不提供專案層系統提示詞覆寫。Skill 依 Skill 來源優先序自動探索專案與個人層 `.penna`、`.agents`、`.claude`、`.gemini` 以及 `skillPaths`，`/skills` 會標示確切來源。`/resume` 計算有效訊息數並標記 `/clear` 對話，切換時清除舊畫面、回放最近 4 輪內容，並提示執行 `/recap` 產生對話摘要而不自動消耗 token。 | `src/penna/context/project.py`、`src/penna/context/session.py`、`src/penna/context/recap.py`、`src/penna/cli/commands.py` |
@@ -250,7 +247,6 @@ uv run --python 3.12 --no-project --with pyinstaller --with . python packaging/b
 
 | 文件 | 說明 |
 |---|---|
-| [docs/release-0.2.0.md](docs/release-0.2.0.md) | 0.2.0 釋出說明、破壞性變更、快捷鍵速查表與驗證證據。 |
 | [GLOSSARY.md](GLOSSARY.md) | 模型路由、背景執行、上下文與記憶庫的統一術語表。 |
 | [docs/adr/0001-async-subagents-with-queued-permissions.md](docs/adr/0001-async-subagents-with-queued-permissions.md) | 預設執行背景子代理並導入互動式權限佇列的架構決策紀錄。 |
 | [docs/adr/0002-no-project-level-system-prompt-override.md](docs/adr/0002-no-project-level-system-prompt-override.md) | `/init` 僅管理 `AGENTS.md` 且禁止專案層系統提示詞覆寫的架構決策紀錄。 |
@@ -262,5 +258,8 @@ uv run --python 3.12 --no-project --with pyinstaller --with . python packaging/b
 | [docs/adr/0008-unified-task-subagent-worktree-lifecycle.md](docs/adr/0008-unified-task-subagent-worktree-lifecycle.md) | 統一任務、子代理與 worktree 生命週期的架構決策紀錄。 |
 | [docs/adr/0009-unix-tui-panel-interaction-contract.md](docs/adr/0009-unix-tui-panel-interaction-contract.md) | 統一 TUI 互動面板 UNIX 鍵盤與確認規約的架構決策紀錄。 |
 | [docs/adr/0010-inline-turn-flow-and-single-queue-tui.md](docs/adr/0010-inline-turn-flow-and-single-queue-tui.md) | 行內回合互動、單佇列輸入、統一回溯與 `!` 本機 Shell 捷徑的架構決策紀錄。 |
-| [docs/tui-interaction-spec.md](docs/tui-interaction-spec.md) | 涵蓋焦點優先序、權限確認、統一回溯與 80 欄狀態列的完整 TUI 互動規格書。 |
+| [docs/adr/0011-builtin-subagents-depth-and-slot-aware-dispatch.md](docs/adr/0011-builtin-subagents-depth-and-slot-aware-dispatch.md) | 四個內建工作流子代理、巢狀深度上限與槽位感知併發的架構決策紀錄。 |
+| [docs/adr/0012-dedicated-exploration-tools-and-honest-tui-display.md](docs/adr/0012-dedicated-exploration-tools-and-honest-tui-display.md) | 唯讀探索工具引導與誠實 TUI 語意摘要的架構決策紀錄。 |
+| [docs/adr/0013-global-declarative-plugin-packs.md](docs/adr/0013-global-declarative-plugin-packs.md) | 使用者全域宣告式 Plugin Packs 與 `<Prefix>:<name>` 命名空間的架構決策紀錄。 |
+| [docs/adr/0014-unified-tier1-tier2-slot-aware-dispatch.md](docs/adr/0014-unified-tier1-tier2-slot-aware-dispatch.md) | 統一 tier1/tier2 槽位感知輔助模型調度與 `llama.cpp` `/slots` 快取的架構決策紀錄。 |
 | [CHANGELOG.md](CHANGELOG.md) | Semantic Versioning 2.0.0 進版規範與精簡版本歷史紀錄。 |

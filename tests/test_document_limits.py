@@ -1,19 +1,15 @@
 from __future__ import annotations
 
-import asyncio
 import io
-import shutil
 import struct
 import zipfile
 from pathlib import Path
 
 import pytest
 
-from penna.tools import ToolContext, default_tools, documents, spreadsheet_calc, spreadsheet_update
-from penna.tools.bash import JobManager
+from penna.tools import documents
 from penna.tools.documents import DocumentError, document_lines
 
-REPORT = Path(__file__).parent / "fixtures" / "documents" / "report.xlsx"
 WORKBOOK = (
     '<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
     'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
@@ -24,11 +20,6 @@ WORKBOOK_RELS = (
     '<Relationship Id="rId1" Type="worksheet" Target="worksheets/sheet1.xml"/></Relationships>'
 )
 WORDPROCESSING = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
-
-
-def run_tool(workdir: Path, name: str, **args) -> str:
-    result = asyncio.run(default_tools().get(name).run(args, ToolContext(workdir, "lead", JobManager())))
-    return result if isinstance(result, str) else result.content
 
 
 def write_sheet_with_cells_at(path: Path, column: str, rows: int) -> None:
@@ -117,17 +108,6 @@ def test_an_external_entity_is_not_read_from_disk(tmp_path):
     assert "TOP-SECRET-VALUE" not in "\n".join(lines)
 
 
-def test_a_workbook_whose_parts_add_up_to_too_much_is_not_patched(tmp_path, monkeypatch):
-    shutil.copy(REPORT, tmp_path / "report.xlsx")
-    monkeypatch.setattr(spreadsheet_update, "MAX_PACKAGE_BYTES", 1_000)
-
-    result = run_tool(tmp_path, "UpdateSpreadsheet", source="report.xlsx", file_path="out.xlsx",
-                      cells=[{"sheet": "Sales", "cell": "A1", "value": "x"}])
-
-    assert result == "Error: this workbook is too large to patch"
-    assert not (tmp_path / "out.xlsx").exists()
-
-
 def test_a_tall_sheet_of_last_column_cells_stops_at_the_cell_budget(tmp_path):
     path = tmp_path / "tall.xlsx"
     write_sheet_with_cells_at(path, "XFD", rows=300)
@@ -136,12 +116,3 @@ def test_a_tall_sheet_of_last_column_cells_stops_at_the_cell_budget(tmp_path):
 
     assert lines[-1] == f"... (stopped after {documents.MAX_SHEET_CELLS:,} cells)"
     assert sum(len(line) for line in lines) < 5 * documents.MAX_SHEET_CELLS
-
-
-def test_a_csv_over_the_size_cap_is_not_read_for_totals(tmp_path, monkeypatch):
-    (tmp_path / "big.csv").write_text("a,b\n1,2\n3,4\n", encoding="utf-8")
-    monkeypatch.setattr(spreadsheet_calc, "MAX_TEXT_FILE_BYTES", 5)
-
-    out = run_tool(tmp_path, "AggregateCells", file_path="big.csv", range="B2:B3")
-
-    assert out.startswith("Error: big.csv is larger than 5 bytes")

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable, Literal
@@ -26,7 +27,9 @@ from typing import TYPE_CHECKING, Any, Iterable, Literal
 from .hooks import HookOrigin
 from ..context.config import penna_home, project_dir
 from ..context.frontmatter import parse_simple_frontmatter, strip_frontmatter
+from ..context.plugins import PLUGIN_QUALIFIED_RX, PluginDiscoveryResult, discover_plugins
 from ..context.project import frontmatter_list
+from ..model.pool import normalize_tier, parse_tier_hint
 from ..permission.modes import normalize_mode
 
 if TYPE_CHECKING:
@@ -46,8 +49,9 @@ KNOWN_FIELDS = frozenset({"name", "description", "tools", "disallowedTools", "mo
 NAME_RX = re.compile(r"[A-Za-z0-9][\w.-]*")
 PAREN_RX = re.compile(r"\([^)]*\)")
 DESCRIPTION_LIST_CHARS = 300
+MAX_PLUGIN_AGENTS_IN_LISTING = 16
 
-Source = Literal["builtin", "user", "project"]
+Source = Literal["builtin", "user", "project", "plugin"]
 
 EXPLORE_PROMPT = (
     "You are Explore, a fast read-only codebase investigator.\n"
@@ -87,7 +91,7 @@ class AgentDef:
     allow_worktree: bool = True
     include_skills: bool = True
     include_memory: bool = True
-    preferred_tiers: tuple[str, ...] = ("primary", "fast", "low")
+    preferred_tiers: tuple[str, ...] = ("tier1", "tier2")
     inherit_static_prefix: bool = False
 
     def prompt_block(self) -> str:
@@ -136,12 +140,24 @@ class AgentDefs:
         folded = [a for n, a in self.agents.items() if n.casefold() == key.casefold()]
         return folded[0] if key and len(folded) == 1 else None
 
-    def listing(self) -> str:
-        """Agent 工具說明裡的「名稱: 說明」清單。"""
+    def listing(self, *, max_plugin_agents: int = MAX_PLUGIN_AGENTS_IN_LISTING) -> str:
+        """Agent 工具說明裡的「名稱: 說明」清單。限制 plugin 來源的列舉數量，避免工具定義膨脹（ADR 0004／ADR 0013）。"""
+        all_names = self.names()
+        non_plugin = [n for n in all_names if self.agents[n].source != "plugin"]
+        plugin_names = [n for n in all_names if self.agents[n].source == "plugin"]
+        cap = max(0, int(max_plugin_agents))
+        if len(plugin_names) <= cap:
+            shown = all_names
+            omitted = 0
+        else:
+            shown = [*non_plugin, *plugin_names[:cap]]
+            omitted = len(plugin_names) - cap
         lines = []
-        for name in self.names():
+        for name in shown:
             desc = " ".join(self.agents[name].description.split())
             lines.append(f"- {name}: {desc[:DESCRIPTION_LIST_CHARS]}")
+        if omitted > 0:
+            lines.append(f"- ... (+{omitted} more plugin agents; invoke by exact <Prefix>:<name>)")
         return "\n".join(lines)
 
 
@@ -163,7 +179,7 @@ def builtin_agent_defs() -> dict[str, AgentDef]:
             allow_worktree=True,
             include_skills=True,
             include_memory=True,
-            preferred_tiers=("primary", "fast", "low"),
+            preferred_tiers=("tier1", "tier2"),
             inherit_static_prefix=True,
         ),
         EXPLORE: AgentDef(
@@ -181,7 +197,7 @@ def builtin_agent_defs() -> dict[str, AgentDef]:
             allow_worktree=False,
             include_skills=False,
             include_memory=False,
-            preferred_tiers=("fast", "low", "primary"),
+            preferred_tiers=("tier1", "tier2"),
             inherit_static_prefix=False,
         ),
         PLAN: AgentDef(
@@ -199,7 +215,7 @@ def builtin_agent_defs() -> dict[str, AgentDef]:
             allow_worktree=False,
             include_skills=True,
             include_memory=True,
-            preferred_tiers=("primary", "fast", "low"),
+            preferred_tiers=("tier1", "tier2"),
             inherit_static_prefix=False,
         ),
         WORKER: AgentDef(
@@ -217,7 +233,7 @@ def builtin_agent_defs() -> dict[str, AgentDef]:
             allow_worktree=True,
             include_skills=True,
             include_memory=True,
-            preferred_tiers=("primary", "fast", "low"),
+            preferred_tiers=("tier1", "tier2"),
             inherit_static_prefix=False,
         ),
     }
@@ -281,7 +297,47 @@ def _parse(md: Path, source: Source, errors: list[str]) -> AgentDef | None:
                     _tool_list(meta.get("disallowedTools", "")), meta.get("model", "").strip(), mode, turns)
 
 
-def load_agent_defs(workdir: Path, home: Path | None = None, *, trusted: bool = True) -> AgentDefs:
+def merge_plugin_agents(defs: AgentDefs, discovery: PluginDiscoveryResult) -> AgentDefs:
+    """將 Plugin Pack 的具名子 agent 合併進 AgentDefs（強制驗證 <Prefix>:<name>，絕不覆寫內建或使用者／專案定義）。"""
+    existing_folds = {n.casefold() for n in defs.agents}
+    for asset in discovery.agents.values():
+        if not PLUGIN_QUALIFIED_RX.fullmatch(asset.qualified_name):
+            defs.errors.append(f"{asset.path}: plugin agent 名稱 {asset.qualified_name!r} 不符合 <Prefix>:<name>，已略過")
+            continue
+        fold = asset.qualified_name.casefold()
+        if fold in RESERVED_NAMES_FOLDED or fold in existing_folds:
+            defs.errors.append(f"{asset.path}: plugin agent 名稱 {asset.qualified_name!r} 與既有定義衝突，已略過")
+            continue
+        existing_folds.add(fold)
+        defs.agents[asset.qualified_name] = AgentDef(
+            name=asset.qualified_name,
+            description=asset.description,
+            prompt=asset.prompt,
+            source="plugin",
+            path=asset.path,
+            tools=asset.tools,
+            disallowed_tools=asset.disallowed_tools,
+            model=asset.model,
+            permission_mode=asset.permission_mode,
+            max_turns=asset.max_turns,
+            strict_read_only=False,
+        )
+    for notice in discovery.notices:
+        if notice.path is not None and "agents" in notice.path.parts and notice.severity in ("warning", "error"):
+            defs.errors.append(notice.message)
+    return defs
+
+
+def load_agent_defs(
+    workdir: Path,
+    home: Path | None = None,
+    *,
+    trusted: bool = True,
+    plugin_paths: Iterable[Path | str] = (),
+    disabled_plugins: Collection[str] = (),
+    include_plugins: bool = True,
+    plugin_discovery: PluginDiscoveryResult | None = None,
+) -> AgentDefs:
     """讀使用者與專案的 agent 定義（內建保留名稱不可覆寫）；專案的同名定義勝過使用者。trusted=False 時略過專案的定義並記一則說明。"""
     defs = default_agent_defs()
     user_dir, proj_dir = penna_home(home) / AGENTS_DIR_NAME, project_dir(workdir) / AGENTS_DIR_NAME
@@ -303,6 +359,13 @@ def load_agent_defs(workdir: Path, home: Path | None = None, *, trusted: bool = 
                 continue
             seen.add(adef.name)
             defs.agents[adef.name] = adef
+    if include_plugins:
+        discovery = (
+            plugin_discovery
+            if plugin_discovery is not None
+            else discover_plugins(home=home, plugin_paths=tuple(plugin_paths), disabled_plugins=disabled_plugins)
+        )
+        merge_plugin_agents(defs, discovery)
     return defs
 
 
@@ -327,15 +390,20 @@ def resolve_agent_type(defs: AgentDefs | None, requested: Any, available_tools: 
 
 
 def definition_model_hint(pool: Any, adef: AgentDef) -> tuple[str, str]:
-    """(給 pool.for_tier 的名稱, 附註)。for_tier 對不認得的名稱會默默回到主模型，所以這裡先確認名稱存在；
+    """(給 pool 派發的節點名稱或階層提示, 附註)。支援節點名稱、tier1/tier2 與舊版 primary/fast/low；
     inherit 或對不上時回 ("", …)，呼叫端改用預設的子 agent 模型。"""
     wanted = adef.model.strip()
     if not wanted or wanted.lower() == "inherit":
         return "", ""
     low = wanted.lower()
     models, configs = getattr(pool, "models", None), getattr(pool, "configs", None)
-    if models is None or configs is None or low in models or any(c.tier.lower() == low for c in configs.values()):
+    if models is None or configs is None:
         return wanted, ""
+    if low in models or any(n.lower() == low for n in models):
+        return wanted, ""
+    tier_hint = parse_tier_hint(low)
+    if tier_hint is not None and any(normalize_tier(c.tier) == tier_hint for c in configs.values()):
+        return tier_hint, ""
     return "", f"model {wanted!r} of agent {adef.name!r} is not a model node or tier; using the default subagent model"
 
 

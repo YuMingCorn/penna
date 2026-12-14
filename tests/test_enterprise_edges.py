@@ -13,7 +13,6 @@ from penna.tools import ToolContext
 from penna.tools.bash import JobManager
 from penna.tools.documents import decode_text
 from penna.tools.files import _read
-from penna.tools.spreadsheet import MAX_CELLS, _write_spreadsheet
 
 from .helpers.documents import _xlsx
 
@@ -119,24 +118,6 @@ def test_undecodable_text_falls_back_to_replacement():
     assert encoding.startswith("utf-8 (invalid") and "ok" in text
 
 
-def test_spreadsheet_rejects_bad_sheet_objects_and_too_many_cells(tmp_path, monkeypatch):
-    ctx = ToolContext(tmp_path, "lead", JobManager())
-    out = _write_spreadsheet({"file_path": "a.xlsx", "sheets": ["x"]}, ctx)
-    assert out == "Error: sheet 1 must be an object with name and rows"
-    monkeypatch.setattr("penna.tools.spreadsheet.MAX_CELLS", 3)
-    out = _write_spreadsheet({"file_path": "a.xlsx", "sheets": [{"name": "A", "rows": [[1, 2], [3, 4]]}]}, ctx)
-    assert out == "Error: too many cells (limit 3)" and MAX_CELLS > 3
-
-
-def test_spreadsheet_write_failure_leaves_no_temp_file(tmp_path, monkeypatch):
-    def boom(src, dst):
-        raise PermissionError("locked by Excel")
-    monkeypatch.setattr("penna.tools.spreadsheet.os.replace", boom)
-    out = _write_spreadsheet({"file_path": "a.xlsx", "sheets": [{"name": "A", "rows": [[1]]}]},
-                             ToolContext(tmp_path, "lead", JobManager()))
-    assert "open in another program" in out and "a.xlsx" in out and list(tmp_path.iterdir()) == []
-
-
 def test_docx_line_breaks_split_lines(tmp_path):
     _docx(tmp_path / "br.docx", "<w:p><w:r><w:t>第一行</w:t><w:br/><w:t>第二行</w:t></w:r></w:p>")
     out = read(tmp_path, "br.docx")
@@ -216,12 +197,3 @@ def test_bash_policy_still_treats_another_users_home_as_outside(tmp_path, monkey
     monkeypatch.setattr("penna.permission.bash_policy.Path.expanduser", no_such_user)
     assert _shell_path("~nobody/x") is None   # 認不出的使用者：當成工作目錄外，先詢問
     assert bash_outside_paths("cat ~nobody/x", tmp_path) == ["~nobody/x"]
-
-
-def test_a_folder_with_a_spreadsheet_name_is_named_as_a_folder(tmp_path):
-    from penna.tools.spreadsheet import write_zip_atomic
-
-    (tmp_path / "a.xlsx").mkdir()
-    with pytest.raises(IsADirectoryError, match="is a folder"):
-        write_zip_atomic(tmp_path / "a.xlsx", [("x.txt", "1")])
-    assert [p.name for p in tmp_path.iterdir()] == ["a.xlsx"]   # 沒有留下暫存檔

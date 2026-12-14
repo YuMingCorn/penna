@@ -222,9 +222,9 @@ def _loop_breaker(body: str, file_path: str) -> str:
 
 DOCUMENT_WRITER_HINTS = (
     (frozenset({".xlsx", ".xlsm", ".xltx", ".xltm", ".xls", ".xlsb", ".ods"}),
-     "For a spreadsheet use WriteSpreadsheet (.xlsx); otherwise write a .csv or .md file instead."),
+     "Write a .csv or .md file instead, or generate the binary file with a script via Bash."),
     (frozenset({".docx", ".docm", ".dotx", ".doc", ".odt"}),
-     "For a Word document use WriteDocument (.docx); otherwise write a .md file instead."),
+     "Write a .md or .txt file instead, or generate the binary file with a script via Bash."),
 )
 
 

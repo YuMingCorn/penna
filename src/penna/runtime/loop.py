@@ -124,10 +124,36 @@ def install_hook_runners(agent: Agent) -> None:
         hooks.prompt_runner = None
         return
     if hooks.prompt_runner is None:
+        def _prompt_model_name() -> str:
+            pool = agent.services.model_pool
+            if pool is None or not pool.is_configured:
+                return ""
+            try:
+                return str(getattr(pool.for_role("classifier"), "name", "") or "")
+            except NoModelConfiguredError:
+                return ""
+
+        hooks.prompt_model_name = _prompt_model_name
         async def prompt_runner(prompt: str) -> str:
             usage = agent.scope.usage.root().child("hook")
-            return await ask_model(_hook_model(agent), prompt,
-                                   lambda u: usage.call(u.prompt_tokens, u.completion_tokens, u.cached_tokens))
+            on_usage = lambda u: usage.call(u.prompt_tokens, u.completion_tokens, u.cached_tokens)
+            pool = agent.services.model_pool
+            if pool is not None and hasattr(pool, "dispatch_auxiliary") and pool.is_configured:
+                decision = await pool.dispatch_auxiliary("classifier", deferrable=False, background=False)
+                assert decision is not None
+                res = decision.reservation
+                lead_ep = pool._lead_endpoint() if hasattr(pool, "_lead_endpoint") else None
+                shared = lead_ep is not None and res is not None and res.endpoint is lead_ep
+                model = pool.failover(decision.model, role="classifier")
+                try:
+                    if res is not None:
+                        async with res.hold(shared_with_lead=shared, background=False):
+                            return await ask_model(model, prompt, on_usage)
+                    return await ask_model(model, prompt, on_usage)
+                finally:
+                    if res is not None:
+                        res.release()
+            return await ask_model(_hook_model(agent), prompt, on_usage)
         hooks.prompt_runner = prompt_runner
 
 
@@ -182,17 +208,41 @@ async def _select_memories(agent: Agent, prompt: str) -> tuple[str, list[ev.Even
         return "", []
     from ..context.memory import display_path, select_relevant_memories
     model: Any = None
+    reservation: Any = None
+    shared_ep = False
     if recall_mode == "llm":
         pool = agent.services.model_pool
         if pool is not None and pool.is_configured:
             try:
-                model = pool.failover(pool.for_role("classifier"), role="classifier")
+                if hasattr(pool, "dispatch_auxiliary"):
+                    decision = await pool.dispatch_auxiliary("classifier", deferrable=False, background=False)
+                    if decision is not None:
+                        model = pool.failover(decision.model, role="classifier")
+                        reservation = decision.reservation
+                        lead_ep = pool._lead_endpoint() if hasattr(pool, "_lead_endpoint") else None
+                        shared_ep = lead_ep is not None and reservation is not None and reservation.endpoint is lead_ep
+                else:
+                    model = pool.failover(pool.for_role("classifier"), role="classifier")
             except NoModelConfiguredError:
                 model = None
-    selection = await select_relevant_memories(list(candidates), prompt,
-                                               traced(model, agent.scope.session, "memory_select", agent.scope.name)
-                                               if model is not None else None,
-                                               recent_tools=_recent_tool_names(agent.scope.session.messages))
+    try:
+        traced_model = traced(model, agent.scope.session, "memory_select", agent.scope.name) if model is not None else None
+        if reservation is not None:
+            async with reservation.hold(shared_with_lead=shared_ep, background=False):
+                selection = await select_relevant_memories(
+                    list(candidates), prompt, traced_model,
+                    recent_tools=_recent_tool_names(agent.scope.session.messages),
+                    activity_registry=agent.services.agent_registry,
+                )
+        else:
+            selection = await select_relevant_memories(
+                list(candidates), prompt, traced_model,
+                recent_tools=_recent_tool_names(agent.scope.session.messages),
+                activity_registry=agent.services.agent_registry,
+            )
+    finally:
+        if reservation is not None:
+            reservation.release()
     picked = [m for m in selection.headers if (m.scope, m.rel) not in injected]
     method = selection.method
     if not picked or method == "none":

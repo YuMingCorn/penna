@@ -92,7 +92,7 @@ def test_bare_model_opens_the_keyboard_panel_probes_in_place_and_esc_closes_it(t
         with open_tui(tmp_path / "work", server) as term:
             submit(term, "/model", echo=False)
             term.wait_for("e/Enter 編輯", 15)                              # the panel's key hint row
-            assert locate(term, "Ctrl+S 儲存") is not None, term.dump()
+            assert locate(term, "Models 模型") is not None, term.dump()
             assert locate(term, "角色分流") is not None, term.dump()
             term.send("p")
             term.wait_until(lambda: any("OK (" in row for row in term.screen_lines()), 20,

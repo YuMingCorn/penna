@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import re
 from dataclasses import dataclass, field
@@ -21,6 +22,7 @@ ASK <short reason>     -- you cannot tell; a human should decide
 Be conservative: when in doubt answer ASK. Never answer ALLOW just because the agent seems to need it."""
 
 VERDICT_RX = re.compile(r"\b(ALLOW|DENY|ASK)\b", re.I)
+_CLASSIFIER_ACTIVITY_IDS = itertools.count(1)
 
 
 def _clip(text: str, limit: int) -> str:
@@ -69,6 +71,7 @@ class PermissionClassifier:
     timeout: float = 20.0
     on_usage: Callable[[int, int], None] | None = None
     pool: ModelPool | None = None
+    activity_registry: Any = field(default=None, repr=False)
     _sem: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(1), repr=False)
 
     async def classify(self, tool: Tool, args: dict[str, Any], context: list[dict[str, Any]]) -> tuple[str, str]:
@@ -81,14 +84,42 @@ class PermissionClassifier:
         record = None if on_usage is None else lambda u: on_usage(u.prompt_tokens, u.completion_tokens)
         async with self._sem:
             model = self.pool.failover(self.model, role="classifier") if self.pool is not None else self.model
+            act_reg = self.activity_registry
+            act_id = ""
+            if act_reg is not None and hasattr(act_reg, "register_activity"):
+                act_id = f"classifier-{next(_CLASSIFIER_ACTIVITY_IDS)}"
+                cur_task = asyncio.current_task()
+
+                def _cancel_clf(t: asyncio.Task[Any] | None = cur_task) -> None:
+                    if t is not None and not t.done():
+                        t.cancel()
+
+                act_reg.register_activity(
+                    act_id,
+                    kind="classifier",
+                    model=str(getattr(model, "name", "") or ""),
+                    summary=f"審查 {tool.name}",
+                    cancel_fn=_cancel_clf,
+                )
             stream = traced_when_in_judge_scope(model, "classifier").stream(req, [])
             try:
                 reply = await asyncio.wait_for(ev.stream_text(stream, record), timeout=self.timeout)
+                verdict, reason = parse_verdict(reply)
             except asyncio.CancelledError:
+                if act_reg is not None and act_id:
+                    act_reg.finish_activity(act_id, status="stopped", summary="已取消")
                 raise
+            except Exception as exc:  # noqa: BLE001
+                if act_reg is not None and act_id:
+                    act_reg.finish_activity(act_id, status="failed", summary=f"{type(exc).__name__}: {exc}"[:80])
+                raise
+            else:
+                if act_reg is not None and act_id:
+                    done_summary = f"{verdict.upper()} · {reason[:40]}" if reason else verdict.upper()
+                    act_reg.finish_activity(act_id, status="done", summary=done_summary)
             finally:
                 try:
                     await stream.aclose()
                 except Exception:  # noqa: BLE001
                     pass
-        return parse_verdict(reply)
+        return verdict, reason

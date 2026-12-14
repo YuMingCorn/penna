@@ -16,7 +16,7 @@ from ..context.config import LOCAL_PROVIDER, ChildEnv, is_placeholder_api_key, n
 from ..model.client import (DEFAULT_PROBE_TIMEOUT_S, ModelClient, OpenAIModel, RetryCallback, RetryStatus,
                             bind_retry_callback)
 from ..model.dialect import AUTO, EngineProbe, parse_engine
-from ..model.endpoint import wire
+from ..model.endpoint import SlotReservation, wire
 from ..model.providers import PROVIDERS, make_model, provider_key_from_env, validated_provider
 from ..model.repetition import RepetitionConfig
 from ..model.sampling import Sampling
@@ -28,6 +28,42 @@ if TYPE_CHECKING:
     from ..context.settings import Settings
 
 VALID_ROLES = ("lead", "subagent", "classifier", "compact")
+MODEL_TIERS = ("tier1", "tier2")
+_TIER_ALIASES: dict[str, str] = {
+    "tier1": "tier1",
+    "primary": "tier1",
+    "tier2": "tier2",
+    "fast": "tier2",
+    "low": "tier2",
+}
+_WORKLOAD_ROLES: dict[str, str] = {
+    "subagent": "subagent",
+    "summary": "compact",
+    "classifier": "classifier",
+    "memory": "",
+}
+
+
+def parse_tier_hint(raw: Any) -> str | None:
+    """Parse a canonical or legacy tier name (`tier1`/`primary`, `tier2`/`fast`/`low`); None if not a tier."""
+    key = str(raw or "").strip().lower()
+    return _TIER_ALIASES.get(key)
+
+
+def normalize_tier(raw: Any) -> str:
+    """Normalize any configured or legacy tier value to `tier1` or `tier2` (default `tier1`)."""
+    return parse_tier_hint(raw) or "tier1"
+
+
+@dataclass(frozen=True)
+class DispatchDecision:
+    """Result of unified auxiliary slot-aware dispatch (ADR 0014)."""
+    node_name: str
+    model: OpenAIModel | RoleModel
+    reservation: SlotReservation | None = None
+    pinned: bool = False
+    overflowed: bool = False
+    reason: str = ""
 
 
 class NoModelConfiguredError(RuntimeError):
@@ -75,12 +111,15 @@ class ModelNodeConfig:
     api_key_env: str = ""
     timeout_s: float | None = None
     engine: str = AUTO
-    tier: str = "primary"
+    tier: str = "tier1"
     context_tokens: int = 0
     max_concurrency: int | None = None
     temperature: float = 0.0
     sampling: Sampling = Sampling()
     provider: str = LOCAL_PROVIDER      # openai＝OpenAI 相容端點（地端）；anthropic、gemini、codex＝雲端原生 API
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "tier", normalize_tier(self.tier))
 
     def to_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {
@@ -257,7 +296,7 @@ def _node_from_entry(nname: str, entry: dict[str, Any], cfg: "Config", errors: l
         api_key_env=api_key_env,
         timeout_s=_parse_timeout(where, entry.get("timeout_s"), errors),
         engine=engine,
-        tier=str(entry.get("tier") or "primary").strip(),
+        tier=normalize_tier(entry.get("tier") or "tier1"),
         context_tokens=_parse_context_tokens(where, entry.get("context_tokens"), errors),
         max_concurrency=_parse_limit(where, entry.get("max_concurrency"), errors),
         temperature=_node_temperature(entry.get("temperature"), cfg.temperature),
@@ -708,51 +747,334 @@ class ModelPool:
             raise NoModelConfiguredError(role=role)
         return self._role_model(role, node)
 
+    def node_slot_info(self, name: str) -> tuple[int, str]:
+        """Return (effective_slots, source_badge) for a node ('手動' / '探測' / '預設')."""
+        m = self.models.get(name)
+        if m is None:
+            return (1, "預設")
+        ep = getattr(getattr(m, "base", m), "endpoint", None)
+        if ep is not None and hasattr(ep, "slot_source"):
+            slots, badge = ep.slot_source()
+            return (int(slots), str(badge))
+        cfg = self.configs.get(name)
+        if cfg is not None and cfg.max_concurrency:
+            return (max(1, cfg.max_concurrency), "手動")
+        return (1, "預設")
+
+    def _node_usable(self, name: str) -> bool:
+        if name not in self.models:
+            return False
+        m = self.models[name]
+        last_probe = getattr(m, "last_probe", None)
+        return self.breaker(name).usable() and not (last_probe is not None and not last_probe.healthy)
+
+    def _node_context_tokens(self, name: str) -> int:
+        m = self.models.get(name)
+        if m is not None:
+            fact = getattr(m, "window", None)
+            tokens = getattr(fact, "tokens", 0)
+            if isinstance(tokens, int) and tokens > 0:
+                return tokens
+        cfg = self.configs.get(name)
+        return cfg.context_tokens if cfg is not None and cfg.context_tokens > 0 else 0
+
+    def _fits_context(self, name: str, min_context_tokens: int) -> bool:
+        if min_context_tokens <= 0:
+            return True
+        win = self._node_context_tokens(name)
+        return win <= 0 or win >= min_context_tokens
+
+    def _lead_endpoint(self) -> Any:
+        lead_model = self.models.get(self.lead_node_name())
+        return getattr(getattr(lead_model, "base", lead_model), "endpoint", None) if lead_model is not None else None
+
+    def _free_slots(self, name: str, *, lead_ep: Any, background: bool) -> int:
+        m = self.models[name]
+        base = getattr(m, "base", m)
+        ep = getattr(base, "endpoint", None)
+        if ep is not None:
+            shared_with_lead = lead_ep is not None and ep is lead_ep
+            return int(ep.free_slots_for_bg(shared_with_lead=(shared_with_lead and background), now=self.clock()))
+        lead_name = self.lead_node_name()
+        shared_with_lead = (name == lead_name)
+        cfg = self.configs.get(name)
+        limit = max(1, cfg.max_concurrency) if (cfg is not None and cfg.max_concurrency) else 1
+        lead_reserve = 1 if (shared_with_lead and background) else 0
+        return max(0, limit - lead_reserve)
+
+    def _match_node_name(self, raw: str) -> str | None:
+        if raw in self.models:
+            return raw
+        low = raw.lower()
+        for name in self.models:
+            if name.lower() == low:
+                return name
+        return None
+
+    def _needs_live_slot_probe(self, workload: str, *, explicit: str) -> bool:
+        target = (explicit or "").strip()
+        if workload == "subagent" and target:
+            matched = self._match_node_name(target)
+            if matched is not None and self._node_usable(matched):
+                return False
+            tier_hint = parse_tier_hint(target)
+            if tier_hint == "tier2":
+                return False
+        role = _WORKLOAD_ROLES.get(workload, "")
+        if role:
+            pinned = self.routing.get(role)
+            if pinned and pinned in self.models and self._node_usable(pinned):
+                return False
+        return True
+
+    def _select_and_reserve_auxiliary(
+        self,
+        workload: str,
+        *,
+        explicit: str = "",
+        deferrable: bool = False,
+        min_context_tokens: int = 0,
+        background: bool = True,
+        reserve: bool = True,
+    ) -> DispatchDecision | None:
+        """Phase 2 (strictly synchronous, zero awaits): select node and atomically pre-reserve its slot."""
+        role = _WORKLOAD_ROLES.get(workload, "")
+        if not self.models:
+            if deferrable:
+                return None
+            raise NoModelConfiguredError(role=role or workload)
+
+        lead_name = self.lead_node_name()
+        lead_ep = self._lead_endpoint()
+        order_map = {n: idx for idx, n in enumerate(self.models)}
+
+        def make_decision(
+            node_name: str,
+            *,
+            pinned: bool,
+            overflowed: bool,
+            reason: str,
+            apply_role_sampling: bool = True,
+        ) -> DispatchDecision:
+            model = self._role_model(role, node_name) if (apply_role_sampling and role) else self.models[node_name]
+            ep = getattr(getattr(model, "base", model), "endpoint", None)
+            reservation = ep.reserve() if (reserve and ep is not None) else None
+            return DispatchDecision(
+                node_name=node_name,
+                model=model,
+                reservation=reservation,
+                pinned=pinned,
+                overflowed=overflowed,
+                reason=reason,
+            )
+
+        def pick_best(candidates: list[str], *, prefer_lead: bool = False) -> str:
+            return min(
+                candidates,
+                key=lambda n: (
+                    0 if self._free_slots(n, lead_ep=lead_ep, background=background) > 0 else 1,
+                    0 if (prefer_lead and n == lead_name) else 1,
+                    -self._free_slots(n, lead_ep=lead_ep, background=background),
+                    order_map[n],
+                ),
+            )
+
+        # 1. Explicit hint (subagent node name or tier hint)
+        target = (explicit or "").strip()
+        if target:
+            matched = self._match_node_name(target)
+            if matched is not None:
+                if self._node_usable(matched) or len(self.models) == 1:
+                    if deferrable and self._free_slots(matched, lead_ep=lead_ep, background=background) <= 0:
+                        return None
+                    return make_decision(matched, pinned=True, overflowed=False, reason="explicit_node",
+                                         apply_role_sampling=False)
+            elif (tier_hint := parse_tier_hint(target)) is not None:
+                tier_nodes = [
+                    n for n in self.models
+                    if self.configs[n].tier == tier_hint and self._node_usable(n)
+                    and self._fits_context(n, min_context_tokens)
+                ]
+                if tier_nodes:
+                    free_matches = [n for n in tier_nodes if self._free_slots(n, lead_ep=lead_ep, background=background) > 0]
+                    if free_matches:
+                        return make_decision(pick_best(free_matches), pinned=True, overflowed=False,
+                                             reason=f"explicit:{tier_hint}", apply_role_sampling=False)
+                    if not deferrable:
+                        return make_decision(pick_best(tier_nodes), pinned=True, overflowed=False,
+                                             reason=f"explicit:{tier_hint}:queue", apply_role_sampling=False)
+                    return None
+            else:
+                if lead_name and self._node_usable(lead_name):
+                    if deferrable and self._free_slots(lead_name, lead_ep=lead_ep, background=background) <= 0:
+                        return None
+                    return make_decision(lead_name, pinned=False, overflowed=False, reason="explicit_unknown_lead",
+                                         apply_role_sampling=False)
+
+        # 2. Pinned Role Route (subagent / compact / classifier; never overflows unless breaker open/unhealthy)
+        if role:
+            pinned_name = self.routing.get(role)
+            if pinned_name and pinned_name in self.models and self._node_usable(pinned_name):
+                if not self._fits_context(pinned_name, min_context_tokens) and deferrable:
+                    return None
+                if deferrable and self._free_slots(pinned_name, lead_ep=lead_ep, background=background) <= 0:
+                    return None
+                return make_decision(pinned_name, pinned=True, overflowed=False, reason=f"pinned:{role}")
+
+        # 3. Automatic tier1 -> tier2 overflow dispatch
+        usable_t1 = [
+            n for n in self.models
+            if self.configs[n].tier == "tier1" and self._node_usable(n)
+            and self._fits_context(n, min_context_tokens)
+        ]
+        free_t1 = [n for n in usable_t1 if self._free_slots(n, lead_ep=lead_ep, background=background) > 0]
+        if free_t1:
+            chosen = pick_best(free_t1, prefer_lead=(workload == "summary"))
+            return make_decision(chosen, pinned=False, overflowed=False, reason="tier1_free")
+
+        usable_t2 = [
+            n for n in self.models
+            if self.configs[n].tier == "tier2" and self._node_usable(n)
+            and self._fits_context(n, min_context_tokens)
+        ]
+        free_t2 = [n for n in usable_t2 if self._free_slots(n, lead_ep=lead_ep, background=background) > 0]
+        if free_t2:
+            chosen = pick_best(free_t2)
+            return make_decision(chosen, pinned=False, overflowed=True, reason="tier2_overflow")
+
+        if deferrable:
+            return None
+
+        # Non-deferrable fallback: queue on best usable tier1/lead (or fallback usable node)
+        usable_t1_any = [n for n in self.models if self.configs[n].tier == "tier1" and self._node_usable(n)]
+        if usable_t1_any:
+            chosen = lead_name if lead_name in usable_t1_any else usable_t1_any[0]
+            return make_decision(chosen, pinned=False, overflowed=False, reason="tier1_queue")
+        if usable_t2:
+            return make_decision(usable_t2[0], pinned=False, overflowed=True, reason="tier2_queue")
+        usable_any = [n for n in self.models if self._node_usable(n)]
+        chosen = usable_any[0] if usable_any else lead_name
+        return make_decision(
+            chosen,
+            pinned=False,
+            overflowed=(self.configs[chosen].tier == "tier2"),
+            reason="fallback_queue",
+        )
+
+    def preview_auxiliary(
+        self,
+        workload: str,
+        *,
+        explicit: str = "",
+        deferrable: bool = False,
+        min_context_tokens: int = 0,
+        background: bool = True,
+    ) -> DispatchDecision | None:
+        """Read-only preview of auxiliary dispatch without mutating endpoint reservations."""
+        if not self.models:
+            return None
+        return self._select_and_reserve_auxiliary(
+            workload,
+            explicit=explicit,
+            deferrable=deferrable,
+            min_context_tokens=min_context_tokens,
+            background=background,
+            reserve=False,
+        )
+
+    async def dispatch_auxiliary(
+        self,
+        workload: str,
+        *,
+        explicit: str = "",
+        deferrable: bool = False,
+        min_context_tokens: int = 0,
+        background: bool = True,
+        probe_slots: bool = True,
+    ) -> DispatchDecision | None:
+        """Unified two-phase slot-aware auxiliary dispatcher (ADR 0014).
+
+        Phase 1 (async): single-flight GET /slots refresh on healthy usable llama.cpp tier1 endpoints.
+        Phase 2 (strictly synchronous, zero awaits): capacity check and atomic slot pre-reservation.
+        """
+        role = _WORKLOAD_ROLES.get(workload, "")
+        if not self.models:
+            if deferrable:
+                return None
+            raise NoModelConfiguredError(role=role or workload)
+
+        if probe_slots and self._needs_live_slot_probe(workload, explicit=explicit):
+            seen_eps: set[int] = set()
+            probes: list[Awaitable[int | None]] = []
+            for name, cfg in self.configs.items():
+                if cfg.tier != "tier1" or not self._node_usable(name):
+                    continue
+                m = self.models[name]
+                base = getattr(m, "base", m)
+                ep = getattr(base, "endpoint", None)
+                dialect = getattr(base, "dialect", None)
+                probe_fn = getattr(base, "probe_live_slots", None)
+                if (ep is None or id(ep) in seen_eps or getattr(dialect, "name", "") != "llamacpp"
+                        or not callable(probe_fn)):
+                    continue
+                seen_eps.add(id(ep))
+                probes.append(
+                    ep.refresh_live_slots(
+                        probe_fn,
+                        ttl_s=2.0,
+                        timeout_s=0.3,
+                        cooldown_s=30.0,
+                        clock=self.clock,
+                    )
+                )
+            if probes:
+                await asyncio.gather(*probes, return_exceptions=True)
+
+        return self._select_and_reserve_auxiliary(
+            workload,
+            explicit=explicit,
+            deferrable=deferrable,
+            min_context_tokens=min_context_tokens,
+            background=background,
+            reserve=True,
+        )
+
     def for_subagent(
         self,
         *,
         explicit: str = "",
-        preferred_tiers: Sequence[str] = ("primary", "fast", "low"),
+        preferred_tiers: Sequence[str] = ("tier1", "tier2"),
         background: bool = False,
     ) -> OpenAIModel | RoleModel:
-        """三層自動子代理派發：
-        Tier 1（explicit 指定節點名或 tier）> Tier 2（settings 明確指派 routing.subagent）> Tier 3（依可用性、空閒槽位、偏好 tier 自動選擇）。"""
+        """統一 tier1/tier2 子代理派發（同步入口）：
+        explicit（指定節點名或 tier）> settings 明確指派 routing.subagent（健康時固定）> 依可用性、空閒槽位與偏好 tier 自動選擇。"""
         if not self.models:
             raise NoModelConfiguredError(role="subagent")
 
-        lead_model = self.models.get(self.lead_node_name())
-        lead_ep = getattr(getattr(lead_model, "base", lead_model), "endpoint", None)
-        tier_order = tuple(t.strip().lower() for t in preferred_tiers)
+        lead_ep = self._lead_endpoint()
+        tier_order = tuple(dict.fromkeys(normalize_tier(t) for t in preferred_tiers))
         order_map = {n: idx for idx, n in enumerate(self.models)}
 
         def _score(n: str) -> tuple[int, int, int, int, int]:
-            m = self.models[n]
-            last_probe = getattr(m, "last_probe", None)
-            usable = self.breaker(n).usable() and not (last_probe is not None and not last_probe.healthy)
-            ep = getattr(getattr(m, "base", m), "endpoint", None)
-            free = (
-                ep.free_subagent_slots(shared_with_lead=(ep is not None and ep is lead_ep), background=background)
-                if ep is not None
-                else 1
-            )
-            tier_str = self.configs[n].tier.lower()
+            usable = self._node_usable(n)
+            free = self._free_slots(n, lead_ep=lead_ep, background=background)
+            tier_str = self.configs[n].tier
             tier_rank = tier_order.index(tier_str) if tier_str in tier_order else len(tier_order)
             return (0 if usable else 1, 0 if free > 0 else 1, tier_rank, -free, order_map[n])
 
         target = (explicit or "").strip()
         if target:
-            if target in self.models:
-                return self.models[target]
-            target_lower = target.lower()
-            for name in self.models:
-                if name.lower() == target_lower:
-                    return self.models[name]
-            tier_matches = [n for n in self.models if self.configs[n].tier.lower() == target_lower]
-            if tier_matches:
-                return self.models[min(tier_matches, key=_score)]
+            matched = self._match_node_name(target)
+            if matched is not None:
+                return self.models[matched]
+            tier_hint = parse_tier_hint(target)
+            if tier_hint is not None:
+                tier_matches = [n for n in self.models if self.configs[n].tier == tier_hint]
+                if tier_matches:
+                    return self.models[min(tier_matches, key=_score)]
             return self.for_role("lead")
 
-        if self.routing.subagent and self.routing.subagent in self.models:
+        if self.routing.subagent and self.routing.subagent in self.models and self._node_usable(self.routing.subagent):
             return self.for_role("subagent")
 
         if len(self.models) == 1:
@@ -762,12 +1084,15 @@ class ModelPool:
         return self._role_model("subagent", chosen)
 
     def for_tier(self, tier: str) -> OpenAIModel | RoleModel:
-        t = (tier or "").strip().lower()
-        if t in self.models:
-            return self.models[t]
-        for name, cfg in self.configs.items():
-            if cfg.tier.lower() == t:
-                return self.models[name]
+        raw = (tier or "").strip()
+        matched = self._match_node_name(raw)
+        if matched is not None:
+            return self.models[matched]
+        tier_hint = parse_tier_hint(raw)
+        if tier_hint is not None:
+            for name, cfg in self.configs.items():
+                if cfg.tier == tier_hint:
+                    return self.models[name]
         return self.for_role("lead")
 
     def add_node(self, cfg: ModelNodeConfig) -> OpenAIModel:
@@ -779,7 +1104,7 @@ class ModelPool:
             api_key_env=cfg.api_key_env.strip(),
             timeout_s=cfg.timeout_s,
             engine=cfg.engine or AUTO,
-            tier=cfg.tier or "primary",
+            tier=normalize_tier(cfg.tier or "tier1"),
             context_tokens=cfg.context_tokens,
             max_concurrency=max(1, cfg.max_concurrency) if cfg.max_concurrency else None,
             temperature=cfg.temperature,
@@ -790,6 +1115,8 @@ class ModelPool:
         m = self._build_model(norm)
         self.models[norm.name] = m
         self.wire()
+        if isinstance(m, OpenAIModel):
+            m.endpoint.clear_slots_cache()
         self.apply_window_settings()
         self.register_credentials()
         return m
@@ -881,6 +1208,12 @@ class ModelPool:
         node_name = self._set_role_model(role, current, raw)
         return node_name, self.for_role(role)
 
+    async def probe_node(self, name: str, timeout: float = DEFAULT_PROBE_TIMEOUT_S) -> EngineProbe:
+        """Probe a single node explicitly, clearing any cached /slots negative cache or cooldown."""
+        if name not in self.models:
+            raise KeyError(f"Unknown model node {name!r}; available: {', '.join(self.models)}")
+        return (await self._probe([name], timeout))[name]
+
     async def probe_all(self, timeout: float = DEFAULT_PROBE_TIMEOUT_S) -> dict[str, EngineProbe]:
         return await self._probe(list(self.models), timeout) if self.models else {}
 
@@ -891,6 +1224,10 @@ class ModelPool:
         return await self._probe(names, timeout) if names else {}
 
     async def _probe(self, names: list[str], timeout: float) -> dict[str, EngineProbe]:
+        for n in names:
+            ep = getattr(self.models[n], "endpoint", None)
+            if ep is not None and hasattr(ep, "clear_slots_cache"):
+                ep.clear_slots_cache()
         infos = await bounded_gather(int_constant("IO_FANOUT"), [partial(self.models[n].probe_engine, timeout=timeout) for n in names])
         for n, info in zip(names, infos):
             apply = getattr(self.models[n], "apply_probe", None)

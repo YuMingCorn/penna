@@ -267,7 +267,7 @@ async def test_exit_guard_ctrl_c_and_ctrl_d_with_live_background_work(tmp_path: 
         now += 0.2
         h.keys("\x03")
         await until(lambda: h.screen._confirm_exit_count == 2)
-        assert "尚有 2 個背景工作執行中，按 y 強制中止並離開，其他鍵返回" in h.screen.notice
+        assert "尚有 2 個背景工作執行中，按 y 或 Ctrl+C 強制中止並離開，其他鍵返回" in h.screen.notice
         assert delivered == []
 
         # Pressing Enter cancels exit and stays alive

@@ -49,26 +49,17 @@ async def test_edit_and_bash_descriptions_carry_the_read_first_and_background_ru
     assert tools["Bash"]["parameters"]["properties"]["run_in_background"]["type"] == "boolean"
 
 
-async def test_office_tool_descriptions_carry_the_file_format_rules(tmp_path):
-    reg = default_tools()
-    reg.activate(["WriteSpreadsheet", "UpdateSpreadsheet", "WriteDocument"])
-    tools = sent(make_agent(tmp_path, FakeModel(), registry=reg))
+async def test_read_tool_description_carries_document_format_rules(tmp_path):
+    tools = sent(make_agent(tmp_path, FakeModel(), registry=default_tools()))
     assert "Excel (.xlsx), Word (.docx), PowerPoint (.pptx) or PDF" in tools["Read"]["description"]
     assert "column letters" in tools["Read"]["description"]
-    update = tools["UpdateSpreadsheet"]["description"]
-    assert "add a total row" in update and "never edit .xlsx files with scripts" in update
-    assert "Formatting, formulas, charts" in update and "the source is never changed" in update
-    write = tools["WriteSpreadsheet"]["description"]
-    assert "JSON numbers" in write and '"YYYY-MM-DD"' in write
-    assert "always do this for text copied from files, e-mails or web pages" in write
-    assert "(memo, letter, report, meeting notes)" in tools["WriteDocument"]["description"]
 
 
-async def test_office_guidelines_live_in_bundled_skill_rather_than_hardcoded_profile(tmp_path):
+async def test_bundled_skill_creator_is_discovered(tmp_path):
     from penna.context.project import discover_skills
     skills, _ = discover_skills(tmp_path, include_bundled=True)
-    assert "office-documents" in skills
-    assert "AggregateCells" in skills["office-documents"].body()
+    assert "skill-creator" in skills
+    assert "SKILL.md" in skills["skill-creator"].body()
 
 
 async def test_starting_a_background_command_says_the_model_will_be_notified(tmp_path):

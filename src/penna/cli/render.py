@@ -214,6 +214,7 @@ def status_line(console: Console, *, task_bits: list[Text] | None, usage: dict,
                 ctx_tokens: int, window: int, bar_width: int = 12,
                 clear_at: int = 0, summarize_at: int = 0, mode: str | None = None,
                 background: str | None = None, agents: int = 0, shells: int = 0,
+                activities: int = 0, panel_rows: int = 0,
                 reserved_cells: int = 0) -> Text:
     sep = f" {safe(console, '·')} "
     theme = current_theme()
@@ -243,8 +244,17 @@ def status_line(console: Console, *, task_bits: list[Text] | None, usage: dict,
         if non_default_mode:
             compact_hint_seg = Text(f"{safe(console, '⏵⏵')} {mode}", style="yellow", no_wrap=True)
 
-    if agents > 0:   # 照 Claude Code：「← 3 agents · 5 個背景任務 · ↓ 管理」
-        segs["agents"] = Text(safe(console, f"← {agents} agents{sep}{shells} 個背景任務{sep}↓ 管理"), style="dim", no_wrap=True)
+    bg_parts: list[str] = []
+    if agents > 0:
+        bg_parts.append(f"{agents} agents")
+    if shells > 0:
+        bg_parts.append(f"{shells} 個背景 shell")
+    if activities > 0:
+        bg_parts.append(f"{activities} 項背景活動")
+    if bg_parts:
+        segs["agents"] = Text(safe(console, f"← {sep.join(bg_parts)}{sep}↓ 管理"), style="dim", no_wrap=True)
+    elif panel_rows > 0:
+        segs["agents"] = Text(safe(console, f"← {panel_rows} 項背景活動{sep}↓ 管理"), style="dim", no_wrap=True)
     if background:   # precompute 策略：背景摘要的狀態（由 agent.sidecar.state 即時讀）
         segs["bg"] = Text(background, style=theme.info, no_wrap=True)
     level = context_level(ctx_tokens, window, clear_at, summarize_at) if window > 0 else ""

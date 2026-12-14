@@ -245,29 +245,39 @@ def test_inv_p2a_single_queue_fifo_commands_eof_conservation(
     expected_prompts: list[str] = []
     expected_cmds: list[str] = []
 
+    expected_all: list[tuple[str, str]] = []
     for kind, body in items:
         if kind == "prompt":
             router.prompts.put_nowait(body)
             expected_prompts.append(body)
+            expected_all.append(("prompt", body))
         elif kind == "deferred":
             router.prompts.put_nowait(DeferredEchoLine(body))
             expected_prompts.append(body)
+            expected_all.append(("prompt", body))
         elif kind == "slash":
             cmd = f"/{body}"
             router.prompts.put_nowait(cmd)
             expected_cmds.append(cmd)
+            expected_all.append(("cmd", cmd))
         else:
             cmd = f"!{body}"
             router.prompts.put_nowait(cmd)
             expected_cmds.append(cmd)
+            expected_all.append(("cmd", cmd))
 
     if with_eof:
         router.prompts.put_nowait(None)
 
-    # take_back pops the last normal prompt (if any) without dropping commands or EOF.
-    if expected_prompts:
+    # Wave 4: take_back pops the newest non-EOF item LIFO (prompts, /cmd, or !cmd) while preserving EOF.
+    if expected_all:
         popped = router.take_back()
-        assert popped == expected_prompts.pop()
+        last_kind, last_val = expected_all.pop()
+        assert popped == last_val
+        if last_kind == "prompt":
+            expected_prompts.pop()
+        else:
+            expected_cmds.pop()
 
     # Single drain_steer separates prompts (FIFO) from commands (FIFO) while preserving EOF.
     drained = router.drain_steer()

@@ -24,28 +24,28 @@ async def _refusal(tool: str, tmp_path, name: str) -> str:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("tool", ["Write", "Edit"])
 @pytest.mark.parametrize("name", ["memo.docx", "memo.docm", "memo.dotx", "memo.doc", "memo.odt"])
-async def test_a_word_document_refusal_points_to_write_document(tool, name, tmp_path):
+async def test_a_word_document_refusal_suggests_text_or_script(tool, name, tmp_path):
     message = await _refusal(tool, tmp_path, name)
-    assert message.startswith("Error:") and "WriteDocument" in message
-    assert "WriteSpreadsheet" not in message
+    assert message.startswith("Error:") and "binary document" in message
+    assert ".md" in message and "Bash" in message
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("tool", ["Write", "Edit"])
 @pytest.mark.parametrize("name", ["sheet.xlsx", "sheet.xlsm", "sheet.xls", "sheet.ods"])
-async def test_a_spreadsheet_refusal_points_to_write_spreadsheet(tool, name, tmp_path):
+async def test_a_spreadsheet_refusal_suggests_csv_or_script(tool, name, tmp_path):
     message = await _refusal(tool, tmp_path, name)
-    assert message.startswith("Error:") and "WriteSpreadsheet" in message
-    assert "WriteDocument" not in message
+    assert message.startswith("Error:") and "binary document" in message
+    assert ".csv" in message and "Bash" in message
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("tool", ["Write", "Edit"])
 @pytest.mark.parametrize("name", ["deck.pptx", "paper.pdf"])
-async def test_a_refusal_for_other_binary_documents_names_neither_office_writer(tool, name, tmp_path):
+async def test_a_refusal_for_other_binary_documents_suggests_plain_text(tool, name, tmp_path):
     message = await _refusal(tool, tmp_path, name)
     assert message.startswith("Error:") and "binary document" in message
-    assert "WriteSpreadsheet" not in message and "WriteDocument" not in message
+    assert ".md" in message or ".txt" in message
 
 
 @pytest.mark.asyncio

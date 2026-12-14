@@ -9,7 +9,7 @@ TYPE_CHECKING = False   # 型別檢查器認得這個名稱
 if TYPE_CHECKING:
     import argparse
 
-SUBCOMMANDS = {"config": "/config", "skills": "/skills"}
+SUBCOMMANDS = {"config": "/config", "skills": "/skills", "plugin": "/plugins", "plugins": "/plugins"}
 OUTPUT_FORMATS = ("text", "json", "stream-json")
 
 
@@ -23,6 +23,7 @@ def parse_args(argv=None) -> argparse.Namespace:
         prog="penna", description="penna 本地通用終端 agent（在目前目錄工作）",
         epilog="子指令（不連線模型）：penna setup　penna config [list|get|set|reset] …　"
                "penna skills [名稱|add <來源> [名稱…]|remove <名稱>]　"
+               "penna plugin [list|add <來源>|remove <前綴>]　"
                "penna trace export <目錄> -o out.jsonl（trace 轉訓練資料）")
     p.set_defaults(subcommand="")
     p.add_argument("--version", action="version", version=f"penna {__version__}")

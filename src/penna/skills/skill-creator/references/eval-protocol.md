@@ -11,7 +11,7 @@ Create a JSONL file (outside the repo or in a temporary folder) with equal count
 {"id": "neg-1", "expected": false, "prompt": "..."}
 ```
 
-Good negative cases share vocabulary with the skill but ask for a different workflow (for example, asking to read a CSV when the skill targets Excel financial reconciliation).
+Good negative cases share vocabulary with the skill but ask for a different workflow (for example, asking to read a migration file when the skill targets writing and applying schema migrations).
 
 ## Running evaluations
 

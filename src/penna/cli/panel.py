@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import asyncio
 import io
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
 from typing import Any
 
 from rich.console import Console, RenderableType
 
+from ..config.defaults import int_constant
+from ..context.config import mask_url_password
+from ..model.pool import VALID_ROLES
 from .keymap import (CURSOR_MARK, add_edit_bindings, add_ignore_alt_chords, delete_selection, paste_as_one_line,
                      selection_span, with_caret)
 from .theme import current_theme
@@ -18,8 +22,8 @@ def _cwidth(text: str) -> int:
     return get_cwidth(text)
 
 Fragments = list[tuple[str, str]]
-TABS = ("Status", "Config", "Usage", "Stats", "Constants")
-TAB_LABELS = {"Status": "狀態", "Config": "設定", "Usage": "用量", "Stats": "統計", "Constants": "常數"}
+TABS = ("Status", "Config", "Models", "Usage", "Stats", "Constants")
+TAB_LABELS = {"Status": "狀態", "Config": "設定", "Models": "模型", "Usage": "用量", "Stats": "統計", "Constants": "常數"}
 SCOPE_CYCLE = ("user", "project", "local")
 NAV_CHAR_KEYS: dict[str, str] = {"j": "down", "k": "up", "g": "home", "G": "end"}
 PICK_CHAR_KEYS: dict[str, str] = {"h": "left", "l": "right", "j": "down", "k": "up"}
@@ -29,7 +33,128 @@ HINT_EDIT = "輸入新值後按 Enter 儲存 · Esc 取消 · 可選的設定留
 HINT_CONSTANTS = "↑/↓/j/k 選擇 · Enter 修改 · / 篩選 · s 換範圍 · r 還原 · ←/→ 分頁 · Esc/q 關閉"
 HINT_FILTER = "輸入名稱或說明的關鍵字 · Enter 套用 · Esc 取消 · 留空＝清除篩選"
 HINT_PICK = "←/→ 或 h/l 選擇 · Enter 確定 · Esc/q 取消"
+HINT_MODELS_NODES = "↑/↓/j/k 移動 · a 新增 · e/Enter 編輯 · d 刪除 · p 探測 · P 全部探測 · u 範圍 · ←/→ 分頁 · Esc/q 關閉"
+HINT_MODELS_ROLES = "↑/↓/j/k 移動 · Enter 選取並立即儲存 · a 新增 · u 範圍 · ←/→ 分頁 · Esc/q 關閉"
+HINT_MODELS_SCOPE = "Enter 或 u 切換寫入範圍 · ←/→ 分頁 · Esc/q 關閉"
 DIM, MUTED = "fg:#6b7280", "fg:#9ca3af"
+ERROR, OK, WARN = "fg:#ef4444", "fg:#22c55e", "fg:#eab308"
+UNPROBED = "未探測"
+PROBING = "探測中…"
+UNASSIGNED = "未指派"
+AUTO_ROUTE_LABEL = "自動 (tier1→tier2)"
+MODEL_SCOPE_ROW = "寫入範圍"
+
+
+@dataclass(frozen=True)
+class ModelNodeRow:
+    name: str
+    provider: str
+    tier: str
+    model: str
+    url: str
+    roles: tuple[str, ...]
+    status: str = ""
+    slots: int = 1
+    slot_source: str = "預設"
+    scope: str = ""
+    config: Any = None
+
+
+@dataclass(frozen=True)
+class ModelsSnapshot:
+    nodes: tuple[ModelNodeRow, ...]
+    routes: tuple[tuple[str, str], ...]       # (role, node_name or "")
+
+
+@dataclass
+class ModelsCallbacks:
+    snapshot: Callable[[], ModelsSnapshot]
+    on_save_node: Callable[[Any, str, str], Any]
+    on_delete_node: Callable[[str], Any]
+    on_set_route: Callable[[str, str, str], Any]
+    inspect_delete: Callable[[str], tuple[str, list[tuple[str, str]]]] | None = None
+    probe_node: Callable[[str, Any], Awaitable[Any]] | None = None
+    apply_probe: Callable[[str, Any, Any], None] | None = None
+    probe_config: Callable[[Any], Awaitable[Any]] | None = None
+    targets: dict[str, str] = field(default_factory=dict)
+    loop: asyncio.AbstractEventLoop | None = None
+    default_scope: str = "user"
+
+
+def probe_status(info: Any) -> str:
+    """Format a probe result into status text without ever faking `OK (0ms)`."""
+    if info is None:
+        return UNPROBED
+    if getattr(info, "healthy", False):
+        latency = getattr(info, "latency_ms", None)
+        if isinstance(latency, (int, float)) and latency > 0:
+            ms = int(round(latency))
+            return "OK (<1ms)" if ms < 1 else f"OK ({ms}ms)"
+        return "OK"
+    reason = str(getattr(info, "error", "") or "沒有回應").strip()[:40]
+    return f"ERR {reason}"
+
+
+def probe_detail(info: Any) -> str:
+    ctx = f"{info.context_tokens:,} tokens" if getattr(info, "context_tokens", 0) else "視窗未知"
+    raw_models = getattr(info, "models", None) or ()
+    models = ", ".join(raw_models[:3]) + ("…" if len(raw_models) > 3 else "")
+    slots = getattr(info, "slots", None)
+    slot_part = f" · 槽數 {slots}" if isinstance(slots, int) and slots > 0 else ""
+    return f"引擎 {getattr(info, 'dialect', '') or '—'} · {ctx}{slot_part} · 可用模型 {models or '(無)'}"
+
+
+def config_fingerprint(cfg: Any) -> tuple[Any, ...]:
+    """Stable hashable fingerprint of a node configuration for stale async probe rejection."""
+    if cfg is None:
+        return ()
+    return (
+        str(getattr(cfg, "name", "") or ""),
+        str(getattr(cfg, "provider", "") or ""),
+        str(getattr(cfg, "base_url", "") or ""),
+        str(getattr(cfg, "model", "") or ""),
+        str(getattr(cfg, "api_key_env", "") or ""),
+        str(getattr(cfg, "api_key", "") or ""),
+        str(getattr(cfg, "engine", "") or ""),
+        getattr(cfg, "timeout_s", None),
+        int(getattr(cfg, "context_tokens", 0) or 0),
+        getattr(cfg, "max_concurrency", None),
+        str(getattr(cfg, "tier", "") or ""),
+    )
+
+
+def _normalize_initial_status(raw: str) -> str:
+    text = (raw or "").strip()
+    low = text.lower()
+    if not text or text in ("正常", "ok", "OK") or "0ms" in low:
+        return UNPROBED
+    return text
+
+
+_STYLE_MAP = {
+    "ok": OK,
+    "green": OK,
+    "warn": WARN,
+    "warning": WARN,
+    "yellow": WARN,
+    "error": ERROR,
+    "red": ERROR,
+    "muted": MUTED,
+    "dim": DIM,
+}
+
+
+def _message_from_result(result: Any) -> tuple[bool, tuple[str, str]]:
+    """Normalize `(ok, text)` or `(ok, text, level)` callback results into `(ok, (style, text))`."""
+    if isinstance(result, tuple) and len(result) >= 3:
+        ok, text, raw_style = bool(result[0]), str(result[1]), str(result[2] or "")
+        if raw_style.startswith("fg:"):
+            style = raw_style
+        else:
+            style = _STYLE_MAP.get(raw_style.lower(), OK if ok else ERROR)
+        return ok, (style, text)
+    ok, text = bool(result[0]), str(result[1])
+    return ok, (OK if ok else ERROR, text)
 
 
 @dataclass(frozen=True)
@@ -108,9 +233,10 @@ def fit(text: str, width: int) -> str:
 
 class SettingsPanel:
     def __init__(self, *, tab: str, views: dict[str, Callable[[int], list[Fragments]]],
-                 rows: Callable[[], list[ConfigRow]], on_set: Callable[[str, Any], tuple[bool, str]],
+                 rows: Callable[[], list[ConfigRow]], on_set: Callable[[str, Any], Any],
                  constants: Callable[[], list[ConstantRow]] | None = None,
-                 on_constant: Callable[[str, str | None, str], tuple[bool, str]] | None = None) -> None:
+                 on_constant: Callable[[str, str | None, str], Any] | None = None,
+                 models: ModelsCallbacks | None = None) -> None:
         from prompt_toolkit.buffer import Buffer
 
         self.tab = tab if tab in TABS else "Config"
@@ -127,7 +253,7 @@ class SettingsPanel:
         self.filter = ""                    # 常數頁的篩選字（名稱與說明）
         self.filtering = False              # 編輯欄正在輸入篩選字（不是常數的值）
         self.offsets: dict[str, int] = {t: 0 for t in TABS}
-        self.editing = False
+        self._editing = False
         self.field = Buffer(multiline=False)
         self.picking: int | None = None
         self.confirm_reset: str | None = None
@@ -135,8 +261,62 @@ class SettingsPanel:
         self.closed = False
         self._cache: dict[tuple[str, int], list[Fragments]] = {}
         self._page = 10
+        self.redraw: Callable[[], None] = lambda: None
+
+        # Models 分頁狀態（逐操作即時原子儲存，無草稿與 Ctrl+S）
+        self._models = models
+        self.model_scope = (models.default_scope if models and models.default_scope in SCOPE_CYCLE else SCOPE_CYCLE[0])
+        self.model_cursor = 0
+        self.subview = "main"               # "main" | "form"
+        self.form: Any = None
+        self.model_picking: tuple[str, str, int] | None = None   # ("role" | "scope", key, candidate_idx)
+        self.confirm_delete: str | None = None
+        self.probes: dict[str, Any] = {}
+        self._probe_gen: dict[str, int] = {}
+        self._probe_tasks: set[Any] = set()
+        self.models_snap: ModelsSnapshot = ModelsSnapshot((), ())
+        if models is not None:
+            self._refresh_models()
+
+    @property
+    def editing(self) -> bool:
+        if self.tab == "Models" and self.subview == "form" and self.form is not None:
+            return bool(self.form.editing)
+        return self._editing
+
+    @editing.setter
+    def editing(self, value: bool) -> None:
+        self._editing = bool(value)
+
+    def _cancel_probes(self) -> None:
+        if self.form is not None and hasattr(self.form, "cancel_probe"):
+            self.form.cancel_probe()
+        tasks = list(self._probe_tasks)
+        self._probe_tasks.clear()
+        for task in tasks:
+            try:
+                task.cancel()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _close(self) -> None:
+        self._cancel_probes()
+        self.form = None
+        self.subview = "main"
+        self.model_picking = None
+        self.confirm_delete = None
+        self.closed = True
 
     def handle(self, key: str) -> None:
+        if self.tab == "Models" and self.subview == "form" and self.form is not None:
+            self.form.handle(key)
+            if self.form.done:
+                self._finish_form()
+            return
+        if self.confirm_delete is not None:
+            self.confirm_delete = None
+            self.message = (MUTED, "已取消刪除")
+            return
         if self.confirm_reset is not None:
             self.confirm_reset = None
             self.message = (MUTED, "已取消還原預設值")
@@ -144,19 +324,24 @@ class SettingsPanel:
         if self.editing:
             self._handle_edit(key)
             return
+        if self.model_picking is not None:
+            self._handle_model_pick(key)
+            return
         if self.picking is not None:
             self._handle_pick(key)
             return
         if key != "enter":
             self.message = None
         if key in ("escape", "c-c", "c-d"):
-            self.closed = True
+            self._close()
         elif key in ("right", "tab"):
             self._switch(1)
         elif key in ("left", "s-tab"):
             self._switch(-1)
         elif self.tab == "Config":
             self._handle_config(key)
+        elif self.tab == "Models":
+            self._handle_models(key)
         elif self.tab == "Constants":
             self._handle_constants(key)
         else:
@@ -166,6 +351,11 @@ class SettingsPanel:
                 self.offsets[self.tab] = max(0, self.offsets[self.tab] + step)
 
     def insert(self, text: str, *, pasted: bool = False) -> None:
+        if self.tab == "Models" and self.subview == "form" and self.form is not None:
+            self.form.insert(text, pasted=pasted)
+            if self.form.done:
+                self._finish_form()
+            return
         text = paste_as_one_line(text)
         if not text:
             return
@@ -175,12 +365,26 @@ class SettingsPanel:
             return
         if pasted:
             return
+        if self.confirm_delete is not None:
+            target, self.confirm_delete = self.confirm_delete, None
+            if text.lower() == "y":
+                self._delete_model_node(target)
+            else:
+                self.message = (MUTED, "已取消刪除")
+            return
         if self.confirm_reset is not None:
             name, self.confirm_reset = self.confirm_reset, None
             if text.lower() == "y":
                 self._commit_constant(name, None)
             else:
                 self.message = (MUTED, "已取消還原預設值")
+            return
+        if self.model_picking is not None:
+            if text == "q":
+                self.model_picking = None
+                self.message = (MUTED, "已取消修改")
+            elif text in PICK_CHAR_KEYS:
+                self._handle_model_pick(PICK_CHAR_KEYS[text])
             return
         if self.picking is not None:
             if text == "q":
@@ -189,17 +393,21 @@ class SettingsPanel:
                 self._handle_pick(PICK_CHAR_KEYS[text])
             return
         if text == "q":
-            self.closed = True
+            self._close()
         elif text in NAV_CHAR_KEYS:
             self.handle(NAV_CHAR_KEYS[text])
         elif text == " " and self.tab == "Config" and self.rows:
             self._activate(self.rows[self.cursor])
+        elif self.tab == "Models":
+            self._models_text(text)
         elif self.tab == "Constants":
             self._constants_text(text)
 
     def _switch(self, delta: int) -> None:
         self.tab = TABS[(TABS.index(self.tab) + delta) % len(TABS)]
         self.message = None
+        if self.tab == "Models" and self._models is not None:
+            self._refresh_models()
 
     def _handle_config(self, key: str) -> None:
         n = len(self.rows)
@@ -260,6 +468,350 @@ class SettingsPanel:
             else:
                 self._commit(row.key, value)
 
+    # ---- Models 分頁 ----
+
+    def _refresh_models(self) -> None:
+        if self._models is None:
+            return
+        self.models_snap = self._models.snapshot()
+        all_rows = self.model_rows()
+        if all_rows:
+            self.model_cursor = max(0, min(self.model_cursor, len(all_rows) - 1))
+
+    def _node_row(self, name: str) -> ModelNodeRow | None:
+        return next((n for n in self.models_snap.nodes if n.name == name), None)
+
+    def _routes_dict(self) -> dict[str, str]:
+        by_role = dict(self.models_snap.routes)
+        return {role: str(by_role.get(role) or "") for role in VALID_ROLES}
+
+    def model_rows(self) -> list[tuple[str, str]]:
+        out: list[tuple[str, str]] = [("node", n.name) for n in self.models_snap.nodes]
+        out += [("role", role) for role in VALID_ROLES]
+        out.append(("scope", MODEL_SCOPE_ROW))
+        return out
+
+    def current_model_row(self) -> tuple[str, str]:
+        rows = self.model_rows()
+        self.model_cursor = max(0, min(self.model_cursor, len(rows) - 1))
+        return rows[self.model_cursor]
+
+    def selected_model_node(self) -> str | None:
+        kind, value = self.current_model_row()
+        return value if kind == "node" else None
+
+    def move_model_to(self, kind: str, value: str) -> None:
+        rows = self.model_rows()
+        self.model_cursor = next(i for i, r in enumerate(rows) if r == (kind, value))
+
+    def _bump_probe_gen(self, name: str) -> int:
+        nxt = self._probe_gen.get(name, 0) + 1
+        self._probe_gen[name] = nxt
+        return nxt
+
+    def model_status(self, name: str) -> tuple[str, str]:
+        info = self.probes.get(name)
+        if info is None:
+            row = self._node_row(name)
+            initial = _normalize_initial_status(row.status if row is not None else "")
+            if initial.startswith("ERR"):
+                return initial, ERROR
+            if initial.startswith("OK"):
+                return initial, OK
+            return initial, MUTED
+        if info is PROBING:
+            return PROBING, WARN
+        if isinstance(info, Exception):
+            return f"ERR {str(info)[:40]}", ERROR
+        return probe_status(info), OK if getattr(info, "healthy", False) else ERROR
+
+    def open_add_form(self) -> None:
+        if self._models is None:
+            return
+        from .model_panel import NodeForm, blank_node_draft
+
+        self.model_picking = None
+        self.confirm_delete = None
+        self.message = None
+        self.form = NodeForm(
+            blank_node_draft(),
+            mode="add",
+            existing={n.name for n in self.models_snap.nodes},
+            field=self.field,
+            target_scope=self.model_scope,
+            targets=self._models.targets,
+            probe_config=self._models.probe_config,
+            loop=self._models.loop,
+            redraw=lambda: self.redraw(),
+        )
+        self.subview = "form"
+
+    def open_edit_form(self, name: str) -> None:
+        if self._models is None:
+            return
+        row = self._node_row(name)
+        if row is None or row.config is None:
+            return
+        from .model_panel import NodeForm, draft_from_node
+
+        self.model_picking = None
+        self.confirm_delete = None
+        self.message = None
+        owning = row.scope if row.scope in SCOPE_CYCLE else self.model_scope
+        self.form = NodeForm(
+            draft_from_node(row.config),
+            mode="edit",
+            original_name=name,
+            existing={n.name for n in self.models_snap.nodes},
+            field=self.field,
+            target_scope=owning,
+            targets=self._models.targets,
+            probe_config=self._models.probe_config,
+            loop=self._models.loop,
+            redraw=lambda: self.redraw(),
+        )
+        self.subview = "form"
+
+    def _finish_form(self) -> None:
+        form = self.form
+        if form is None or not form.done:
+            return
+        if hasattr(form, "cancel_probe"):
+            form.cancel_probe()
+        self.form = None
+        self.subview = "main"
+        if form.cancelled or form.submitted is None or self._models is None:
+            self.message = (MUTED, "已返回模型清單（未儲存表單）")
+            return
+        cfg = form.submitted
+        target_scope = form.target_scope if getattr(form, "target_scope", "") in SCOPE_CYCLE else self.model_scope
+        orig_name = form.original_name if form.mode == "edit" else ""
+        ok, msg = _message_from_result(self._models.on_save_node(cfg, target_scope, orig_name))
+        self.message = msg
+        self._refresh_models()
+        self.rows = self._rows_fn()
+        self._cache.clear()
+        if not ok:
+            return
+        if orig_name and orig_name != cfg.name:
+            self._bump_probe_gen(orig_name)
+            self.probes.pop(orig_name, None)
+        self._bump_probe_gen(cfg.name)
+        self.probes.pop(cfg.name, None)
+        if self._node_row(cfg.name) is not None:
+            self.move_model_to("node", cfg.name)
+            if self._models.probe_node is not None:
+                self._start_probes([cfg.name])
+
+    def _handle_models(self, key: str) -> None:
+        if self._models is None:
+            return
+        rows = self.model_rows()
+        if not rows:
+            return
+        moves = {"up": -1, "down": 1, "pageup": -self._page, "pagedown": self._page}
+        if key in moves:
+            self.model_cursor = min(len(rows) - 1, max(0, self.model_cursor + moves[key]))
+        elif key == "home":
+            self.model_cursor = 0
+        elif key == "end":
+            self.model_cursor = len(rows) - 1
+        elif key == "enter":
+            self._activate_model_row()
+        elif key == "delete":
+            self._ask_delete_model_node()
+
+    def _models_text(self, text: str) -> None:
+        if self._models is None:
+            return
+        if text == "a":
+            self.open_add_form()
+        elif text == "e":
+            name = self.selected_model_node()
+            if name is not None:
+                self.open_edit_form(name)
+            else:
+                self.message = (MUTED, "先移到要編輯的節點列")
+        elif text == "d":
+            self._ask_delete_model_node()
+        elif text == "p":
+            self.probe_selected()
+        elif text == "P":
+            self.probe_all()
+        elif text == "u":
+            self.move_model_to("scope", MODEL_SCOPE_ROW)
+            self._start_model_pick("scope", MODEL_SCOPE_ROW)
+        elif text == " ":
+            kind, value = self.current_model_row()
+            if kind in ("role", "scope"):
+                self._start_model_pick(kind, value)
+
+    def _activate_model_row(self) -> None:
+        kind, value = self.current_model_row()
+        if kind == "node":
+            self.open_edit_form(value)
+        elif kind in ("role", "scope"):
+            self._start_model_pick(kind, value)
+
+    def _model_pick_options(self, kind: str) -> list[str]:
+        if kind == "scope":
+            return list(SCOPE_CYCLE)
+        return ["", *(n.name for n in self.models_snap.nodes)]
+
+    def _start_model_pick(self, kind: str, target: str) -> None:
+        if kind == "role" and not self.models_snap.nodes:
+            self.message = (MUTED, "尚未新增節點，請先按 a 新增")
+            return
+        options = self._model_pick_options(kind)
+        now = self.model_scope if kind == "scope" else self._routes_dict().get(target, "")
+        idx = options.index(now) if now in options else 0
+        self.model_picking = (kind, target, idx)
+        self.message = None
+
+    def _handle_model_pick(self, key: str) -> None:
+        assert self.model_picking is not None
+        kind, target, idx = self.model_picking
+        options = self._model_pick_options(kind)
+        if key in ("escape", "c-c", "c-d"):
+            self.model_picking = None
+            self.message = (MUTED, "已取消修改")
+        elif key in ("left", "up", "s-tab"):
+            self.model_picking = (kind, target, (idx - 1) % len(options))
+        elif key in ("right", "down", "tab"):
+            self.model_picking = (kind, target, (idx + 1) % len(options))
+        elif key == "enter":
+            chosen = options[idx]
+            self.model_picking = None
+            if kind == "scope":
+                self.model_scope = chosen
+                self.message = (MUTED, f"寫入範圍已切換為 {chosen}")
+            elif self._models is not None:
+                _, msg = _message_from_result(self._models.on_set_route(target, chosen, self.model_scope))
+                self.message = msg
+                self._refresh_models()
+                self.rows = self._rows_fn()
+                self._cache.clear()
+
+    def _ask_delete_model_node(self) -> None:
+        if self._models is None:
+            return
+        name = self.selected_model_node()
+        if name is None:
+            self.message = (MUTED, "先移到要刪除的節點列")
+            return
+        row = self._node_row(name)
+        owning = row.scope if (row is not None and row.scope) else self.model_scope
+        affected: list[tuple[str, str]] = []
+        if self._models.inspect_delete is not None:
+            inspected_scope, affected = self._models.inspect_delete(name)
+            if inspected_scope:
+                owning = inspected_scope
+        else:
+            routes = self._routes_dict()
+            affected = [(owning or "session", r) for r in VALID_ROLES if routes.get(r) == name]
+        self.confirm_delete = name
+        scope_tag = f"{owning} " if owning else ""
+        if affected:
+            refs = "、".join(f"{sc}:{role}" for sc, role in affected)
+            extra = f"（將同時清除受影響路由：{refs}）"
+        else:
+            extra = ""
+        self.message = (WARN, f"刪除 {scope_tag}節點 {name}{extra}？按 y 確認，按 n 或 Esc 取消")
+
+    def _delete_model_node(self, name: str) -> None:
+        if self._models is None:
+            return
+        ok, msg = _message_from_result(self._models.on_delete_node(name))
+        self.message = msg
+        if ok:
+            self._bump_probe_gen(name)
+            self.probes.pop(name, None)
+        self._refresh_models()
+        self.rows = self._rows_fn()
+        self._cache.clear()
+
+    def probe_selected(self) -> None:
+        name = self.selected_model_node()
+        if name is None:
+            self.message = (MUTED, "先移到要探測的節點列，或按 P 探測全部節點")
+            return
+        self._start_probes([name])
+
+    def probe_all(self) -> None:
+        names = [n.name for n in self.models_snap.nodes]
+        if not names:
+            self.message = (MUTED, "沒有可探測的節點")
+            return
+        self._start_probes(names)
+
+    def _start_probes(self, names: list[str]) -> None:
+        if self._models is None or self._models.probe_node is None:
+            self.message = (MUTED, "目前未設定探測函式")
+            return
+        items: list[tuple[str, Any, int, tuple[Any, ...]]] = []
+        for n in names:
+            row = self._node_row(n)
+            if row is None:
+                continue
+            gen = self._bump_probe_gen(n)
+            fp = config_fingerprint(row.config)
+            self.probes[n] = PROBING
+            items.append((n, row.config, gen, fp))
+        if not items:
+            return
+        loop = self._models.loop
+        if loop is None:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                for n, _, gen, _ in items:
+                    if self._probe_gen.get(n) == gen and self.probes.get(n) is PROBING:
+                        self.probes.pop(n, None)
+                self.message = (MUTED, "沒有執行中的事件迴圈，無法探測")
+                return
+        coro = self._run_probes_concurrent(items)
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is loop:
+            handle: Any = loop.create_task(coro)
+        else:
+            handle = asyncio.run_coroutine_threadsafe(coro, loop)
+        self._probe_tasks.add(handle)
+        handle.add_done_callback(self._probe_tasks.discard)
+
+    async def _run_probes_concurrent(self, items: list[tuple[str, Any, int, tuple[Any, ...]]]) -> None:
+        assert self._models is not None and self._models.probe_node is not None
+        probe_fn = self._models.probe_node
+        fanout = max(1, int_constant("IO_FANOUT"))
+        sem = asyncio.Semaphore(fanout)
+
+        async def _probe_one(name: str, cfg: Any, gen: int, fp: tuple[Any, ...]) -> None:
+            try:
+                async with sem:
+                    result: Any = await probe_fn(name, cfg)
+            except asyncio.CancelledError:
+                if self._probe_gen.get(name) == gen and self.probes.get(name) is PROBING:
+                    self.probes.pop(name, None)
+                raise
+            except Exception as exc:  # noqa: BLE001
+                result = exc
+            if self.closed:
+                return
+            if self._probe_gen.get(name) != gen:
+                return
+            cur = self._node_row(name)
+            if cur is None or config_fingerprint(cur.config) != fp:
+                return
+            self.probes[name] = result
+            if not isinstance(result, Exception) and self._models is not None and self._models.apply_probe is not None:
+                self._models.apply_probe(name, cfg, result)
+                self._refresh_models()
+            self.redraw()
+
+        await asyncio.gather(*(_probe_one(name, cfg, gen, fp) for name, cfg, gen, fp in items))
+
     # ---- Constants 分頁 ----
 
     def visible_constants(self) -> list[ConstantRow]:
@@ -304,7 +856,7 @@ class SettingsPanel:
             row = self._constant_row()
             if row is not None and self.on_constant is not None:
                 self.confirm_reset = row.name
-                self.message = ("fg:#eab308", f"還原 {row.name} 為預設值？按 y 確認，按 n 或 Esc 取消")
+                self.message = (WARN, f"還原 {row.name} 為預設值？按 y 確認，按 n 或 Esc 取消")
 
     def _edit_constant(self) -> None:
         row = self._constant_row()
@@ -340,15 +892,15 @@ class SettingsPanel:
 
     def _commit_constant(self, name: str, raw: str | None) -> None:
         assert self.on_constant is not None
-        ok, text = self.on_constant(name, raw, self.scope)
-        self.message = ("fg:#22c55e" if ok else "fg:#ef4444", text)
+        _, msg = _message_from_result(self.on_constant(name, raw, self.scope))
+        self.message = msg
         if self._constants_fn is not None:
             self.constant_rows = self._constants_fn()
         self._cache.clear()
 
     def _commit(self, key: str, value: Any) -> None:
-        ok, text = self.on_set(key, value)
-        self.message = ("fg:#22c55e" if ok else "fg:#ef4444", text)
+        _, msg = _message_from_result(self.on_set(key, value))
+        self.message = msg
         self.rows = self._rows_fn()
         self._cache.clear()
 
@@ -358,16 +910,20 @@ class SettingsPanel:
             try:
                 self._cache[key] = self._views[tab](width)
             except Exception as e:  # noqa: BLE001
-                self._cache[key] = [[("fg:#ef4444", f"無法顯示這個分頁：{e}")]]
+                self._cache[key] = [[(ERROR, f"無法顯示這個分頁：{e}")]]
         return self._cache[key]
 
     def render(self, width: int, height: int) -> Fragments:
+        if self.tab == "Models" and self.subview == "form" and self.form is not None:
+            return self.form.render(width, height)
         width, height = max(30, width), max(8, height)
         body_h = height - 4
         self._page = max(1, body_h - 1)
         lines: list[Fragments] = [clip(self._tab_bar(width), width), [(DIM, "─" * width)]]
         if self.tab == "Config":
             body, foot = self._config_lines(width, body_h)
+        elif self.tab == "Models":
+            body, foot = self._models_lines(width, body_h)
         elif self.tab == "Constants":
             body, foot = self._constants_lines(width, body_h)
         else:
@@ -405,9 +961,121 @@ class SettingsPanel:
             return [(DIM, f"輸入新值後按 Enter 儲存 · Esc 取消 · 範圍 {row.bounds}" if row else HINT_EDIT)]
         if self.editing:
             return [(DIM, HINT_EDIT)]
-        if self.picking is not None:
+        if self.picking is not None or self.model_picking is not None:
             return [(DIM, HINT_PICK)]
+        if self.tab == "Models" and self._models is not None:
+            kind, _ = self.current_model_row()
+            if kind == "node":
+                return [(DIM, HINT_MODELS_NODES)]
+            if kind == "role":
+                return [(DIM, HINT_MODELS_ROLES)]
+            return [(DIM, HINT_MODELS_SCOPE)]
         return [(DIM, {"Config": HINT_CONFIG, "Constants": HINT_CONSTANTS}.get(self.tab, HINT_VIEW))]
+
+    def _models_lines(self, width: int, height: int) -> tuple[list[Fragments], Fragments]:
+        if self._models is None:
+            return [[(DIM, "尚未掛載模型管理")]], []
+        accent = current_theme().accent
+        cur_kind, cur_val = self.current_model_row()
+        nodes = self.models_snap.nodes
+        routes = self._routes_dict()
+        name_w = min(22, max([_cwidth(n.name) for n in nodes] + [4]) + 2)
+        lines: list[Fragments] = [[(DIM, " 節點（Enter 編輯 · a 新增 · d 刪除 · p/P 探測 · 編輯後立即原子儲存）")]]
+        cursor_line = 0
+        for row in nodes:
+            on = cur_kind == "node" and cur_val == row.name
+            status_text, status_style = self.model_status(row.name)
+            lead = "lead" in row.roles
+            line: Fragments = [(
+                f"bold fg:{accent}" if on else ("bold" if lead else ""),
+                ("❯ " if on else "  ") + fit(row.name, name_w),
+            )]
+            scope_tag = f"[{row.scope}]" if row.scope else ""
+            slot_tag = f"{row.slots}槽({row.slot_source})"
+            facts = f"{row.provider} · {row.tier} · {row.model or '(自動)'} · {slot_tag}" + (f" · {scope_tag}" if scope_tag else "")
+            roles_text = ", ".join(row.roles) or "—"
+            status_w = max(12, _cwidth(status_text) + 1)
+            rest = max(0, width - 2 - name_w - status_w - 1)
+            text_w = (rest * 3) // 4
+            line += [
+                ("", fit(facts, text_w)),
+                (DIM, fit(roles_text, max(0, rest - text_w))),
+                ("", " "),
+                (status_style, fit(status_text, status_w)),
+            ]
+            if on:
+                cursor_line = len(lines)
+            lines.append(clip(line, width))
+        if not nodes:
+            lines.append([(MUTED, "  （沒有節點，按 a 新增）")])
+
+        lines += [[], [(DIM, " 角色分流（Enter 選取並立即原子儲存）")]]
+        role_w = max(_cwidth(r) for r in (*VALID_ROLES, MODEL_SCOPE_ROW)) + 2
+        for role in VALID_ROLES:
+            on = cur_kind == "role" and cur_val == role
+            picking_role = on and self.model_picking is not None and self.model_picking[0] == "role" and self.model_picking[1] == role
+            if picking_role and self.model_picking is not None:
+                opts = self._model_pick_options("role")
+                assigned = opts[self.model_picking[2]] if self.model_picking[2] < len(opts) else ""
+            else:
+                assigned = routes.get(role, "")
+            empty_label = UNASSIGNED if role == "lead" else AUTO_ROUTE_LABEL
+            shown_val = assigned if assigned else empty_label
+            line = [(f"bold fg:{accent}" if on else "", ("❯ " if on else "  ") + fit(role, role_w))]
+            if picking_role:
+                val_style = f"reverse bold fg:{accent}"
+                val_text = f" ‹ {shown_val} › "
+            elif on:
+                val_style = f"bold fg:{accent}" if assigned else DIM
+                val_text = f"   {shown_val}   "
+            else:
+                val_style = "" if assigned else DIM
+                val_text = f"   {shown_val}   "
+            line.append((val_style, val_text))
+            if on:
+                cursor_line = len(lines)
+            lines.append(clip(line, width))
+
+        on_scope = cur_kind == "scope"
+        picking_scope = on_scope and self.model_picking is not None and self.model_picking[0] == "scope"
+        active_scope = SCOPE_CYCLE[self.model_picking[2]] if picking_scope and self.model_picking is not None else self.model_scope
+        scope_line: Fragments = [(f"bold fg:{accent}" if on_scope else "", ("❯ " if on_scope else "  ") + fit(MODEL_SCOPE_ROW, role_w))]
+        for sc in SCOPE_CYCLE:
+            chosen = sc == active_scope
+            style = (f"reverse bold fg:{accent}" if picking_scope else f"bold fg:{accent}") if chosen else MUTED
+            scope_line.append((style, f" {sc} "))
+        if on_scope:
+            cursor_line = len(lines)
+        lines.append(clip(scope_line, width))
+
+        top = self.offsets["Models"]
+        top = min(max(top, cursor_line - height + 1), max(0, cursor_line - 1))
+        top = max(0, min(top, max(0, len(lines) - height)))
+        self.offsets["Models"] = top
+        shown = lines[top:top + height]
+        return shown, self._models_detail(width)
+
+    def _models_detail(self, width: int) -> Fragments:
+        kind, value = self.current_model_row()
+        if kind == "node":
+            row = self._node_row(value)
+            if row is not None:
+                info = self.probes.get(value)
+                if info is not None and info is not PROBING and not isinstance(info, Exception):
+                    text = probe_detail(info)
+                else:
+                    url = mask_url_password(row.url) or "(官方端點)"
+                    scope_note = f" · 範圍 {row.scope}" if row.scope else ""
+                    text = f"位址 {url} · {row.slots} 槽（{row.slot_source}）{scope_note}"
+                return [(MUTED, fit(f"{value}：{text}", width))]
+        if kind == "role":
+            if value == "classifier":
+                return [(MUTED, fit(f"classifier：按 Enter 選取並立即儲存（可設為 {AUTO_ROUTE_LABEL}）；綁定不會自動開啟 llm_judges_enabled", width))]
+            empty_label = UNASSIGNED if value == "lead" else AUTO_ROUTE_LABEL
+            return [(MUTED, fit(f"{value}：按 Enter 選取此角色分流並立即儲存（可設為 {empty_label}）", width))]
+        target_path = self._models.targets.get(self.model_scope, "") if self._models else ""
+        tail = f"：{target_path}" if target_path else ""
+        return [(MUTED, fit(f"寫入範圍 {self.model_scope}{tail}（新增節點與角色分流的目標設定檔）", width))]
 
     def _config_lines(self, width: int, height: int) -> tuple[list[Fragments], Fragments]:
         rows = self.rows
