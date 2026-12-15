@@ -21,6 +21,7 @@ from ..context.compact import CompactionConfig, SummaryCut, precompute_instructi
 from ..context.precompute import (USER_MESSAGES_REBUILT_NOTE, Sidecar, SidecarState, adapt_summary_messages,
                                   carry_forward, parse_user_messages, prefix_hash, run_shards, snapshot_boundary,
                                   text_hash)
+from ..model.client import ModelHTTPError
 from ..model.pool import NoModelConfiguredError
 from ..runtime import events as ev
 from ..runtime.executor import _workdir_relative_path
@@ -307,12 +308,25 @@ def _shares_server(agent: Agent) -> bool:
         return False
 
 
+def _is_endpoint_failure(exc: BaseException) -> bool:
+    """Return True when an error reflects an unhealthy/unreachable/throttled endpoint rather than a prefix/prompt issue."""
+    import httpx
+    if isinstance(exc, ModelHTTPError):
+        code = exc.status_code
+        return code in (401, 403, 404, 408, 409, 429) or code >= 500
+    if isinstance(exc, (httpx.HTTPError, OSError)):
+        return True
+    status = getattr(exc, "status_code", None)
+    return isinstance(status, int) and (status in (401, 403, 404, 408, 409, 429) or status >= 500)
+
+
 async def _summary_on_main_prefix(agent: Agent, model: Any, system: str, used: int, extra: str,
                                   first_kept: dict[str, Any] | None, kept: int, nine: bool = False,
                                   *, shares_for_prefix: bool | None = None, window: int | None = None) -> str | None:
     """門檻與手動壓縮的摘要請求：沿用主對話的請求（同樣的系統提示、訊息、工具清單），本機伺服器的前綴快取整段吃得到，
     只有最新幾則訊息與摘要指示要重算。壓縮模型和主模型不是同一個伺服器、視窗不明、整段放不進視窗，或模型沒給出摘要
-    （回了工具呼叫、空白、請求出錯）時回傳 None，呼叫端退回冷請求（清除、截短、不帶工具）。"""
+    （回了工具呼叫、空白、400/前綴不相容錯誤）時回傳 None，呼叫端退回冷請求（清除、截短、不帶工具）；
+    若是端點連線/認證/限流/5xx 錯誤則直接拋出，避免對同一掛掉端點重複冷請求重試。"""
     import httpx
     eff_window = agent.window_tokens() if window is None else window
     eff_shares = _shares_server(agent) if shares_for_prefix is None else shares_for_prefix
@@ -330,7 +344,9 @@ async def _summary_on_main_prefix(agent: Agent, model: Any, system: str, used: i
         return await summarize_on_main_prefix(model, messages, schemas, instruction, on_usage=agent.record_model_call)
     except asyncio.CancelledError:
         raise
-    except (httpx.HTTPError, OSError, RuntimeError, ValueError):
+    except (httpx.HTTPError, OSError, RuntimeError, ValueError) as exc:
+        if _is_endpoint_failure(exc):
+            raise
         return None
 
 
@@ -659,16 +675,25 @@ class LLMSummarizer:
             tail: list[dict[str, Any]] = []
             to_summarize = msgs
             if cfg.keep_recent_turns > 0:
-                # 溢位時尾段也要留（摘要失敗時它是唯一的近況），但預算較小，重試的請求才放得進上下文
-                tail_budget = max(2_000, cfg.summarize_at // 8) if overflow else max(4_000, cfg.summarize_at // 4)
+                # 溢位時尾段也要留（摘要失敗時它是唯一的近況），大視窗維持原有 2000/4000 下限，小視窗（如 4096）上限依 summarize_at 比例縮放
+                tail_budget = (
+                    min(max(2_000, cfg.summarize_at // 8), max(256, cfg.summarize_at // 3))
+                    if overflow
+                    else min(max(4_000, cfg.summarize_at // 4), max(512, cfg.summarize_at // 2))
+                )
                 if not overflow:   # 最新一批還沒讀的結果放不進尾段預算：換成頭尾預覽留給主模型，別整批只進摘要請求
                     fit_tool_results(msgs, tail_budget, _output_path_for(agent))
                 tail = select_recent_tail(msgs, cfg.keep_recent_turns, max_tokens=tail_budget)
                 if tail and len(tail) < len(msgs):
                     to_summarize = msgs[:-len(tail)]
-            # 要摘要的內容本身可能就放不進上下文（溢位時一定如此）：先截短再送
+            # 要摘要的內容本身可能就放不進上下文（溢位時一定如此）：先截短再送，小視窗依比例縮小上限
             summary_budget = (cfg.summarize_at // 2 if overflow else cfg.summarize_at) - estimate_text(system)
-            to_summarize = shrink_for_summary(to_summarize, max(2_000, summary_budget), session_path=_session_path_str(agent))
+            summary_limit = (
+                min(max(256, summary_budget), max(256, cfg.summarize_at // 2))
+                if overflow
+                else max(min(2_000, max(256, cfg.summarize_at // 4)), summary_budget)
+            )
+            to_summarize = shrink_for_summary(to_summarize, summary_limit, session_path=_session_path_str(agent))
             # 連空白的摘要都換不出較短的對話（尾段已涵蓋幾乎全部，例如剛壓縮完）：摘要請求只是白花，直接當作沒變短
             floor = _header_then_tail(_recovery_header(agent, "", originals, tail, len(originals) - len(tail), prompt, cfg,
                                                        overflow=overflow, nine=self.nine), tail)

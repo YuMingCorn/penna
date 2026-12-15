@@ -749,7 +749,7 @@ def _try_plugin_subcommand(args: argparse.Namespace, boot: BootstrapState, conso
 
     workdir = Path(args.workdir).expanduser().resolve() if args.workdir else Path.cwd()
     boot.mark("agent_built")
-    return run_plugin_subcommand(sub, rest, console, workdir=workdir)
+    return run_plugin_subcommand(sub, rest, console, workdir=workdir, trusted=bool(args.trust))
 
 
 class _ConfigOnlyAgent:
@@ -765,6 +765,7 @@ class _ConfigOnlyAgent:
         self.config = SimpleNamespace(mode=mode, language=cfg.language, max_turns=cfg.max_turns)
         self.services = SimpleNamespace(
             child_env=SimpleNamespace(register_credential=lambda _v: None),
+            hooks=SimpleNamespace(prompt_hooks_enabled=False, prompt_runner=None),
             model_pool=SimpleNamespace(
                 wire=lambda: None,
                 set_base_sampling=lambda _s: None,

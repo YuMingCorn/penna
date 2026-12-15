@@ -72,10 +72,84 @@ def _positive(width: int, height: int) -> tuple[int | None, int | None]:
     return (width, height) if width > 0 and height > 0 else (None, None)
 
 
+def _png_chunks_valid(data: bytes) -> bool:
+    """Verify PNG signature, 13-byte IHDR, complete chunk framing, at least one non-empty IDAT, and 0-byte IEND."""
+    n = len(data)
+    if n < 33 or not data.startswith(_PNG_SIGNATURE):
+        return False
+    pos = 8
+    first = True
+    saw_idat = False
+    while pos + 12 <= n:
+        length = int.from_bytes(data[pos:pos + 4], "big")
+        ctype = data[pos + 4:pos + 8]
+        end = pos + 12 + length
+        if end > n:
+            return False
+        if first:
+            if ctype != b"IHDR" or length != 13:
+                return False
+            first = False
+        elif ctype == b"IDAT" and length > 0:
+            saw_idat = True
+        elif ctype == b"IEND":
+            return length == 0 and saw_idat
+        pos = end
+    return False
+
+
 def _png_size(data: bytes) -> tuple[int | None, int | None]:
-    if len(data) < 24 or data[12:16] != b"IHDR":
+    if not _png_chunks_valid(data):
         return None, None
     return _positive(int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big"))
+
+
+def _gif_valid(data: bytes) -> bool:
+    return len(data) >= 14 and data[:6] in (b"GIF87a", b"GIF89a") and data.rstrip(b"\x00").endswith(b"\x3b")
+
+
+def _webp_valid(data: bytes) -> bool:
+    if len(data) < 20 or data[:4] != b"RIFF" or data[8:12] != b"WEBP":
+        return False
+    riff_size = _u32le(data, 4)
+    return riff_size >= 12 and len(data) >= 8 + riff_size
+
+
+def _jpeg_valid(data: bytes) -> bool:
+    return len(data) >= 4 and data.startswith(b"\xff\xd8\xff") and data.rstrip(b"\x00\r\n ").endswith(b"\xff\xd9")
+
+
+def _bmp_valid(data: bytes) -> bool:
+    if len(data) < 26 or data[:2] != b"BM":
+        return False
+    dib_size = _u32le(data, 14)
+    if dib_size not in _BMP_DIB_SIZES:
+        return False
+    file_size = _u32le(data, 2)
+    pixel_offset = _u32le(data, 10)
+    if pixel_offset < 14 + dib_size or len(data) < pixel_offset:
+        return False
+    return file_size == 0 or len(data) >= file_size
+
+
+_STRUCTURE_VALIDATORS = {
+    "image/png": _png_chunks_valid,
+    "image/gif": _gif_valid,
+    "image/webp": _webp_valid,
+    "image/jpeg": _jpeg_valid,
+    "image/bmp": _bmp_valid,
+}
+
+
+def is_valid_image(data: bytes, media_type: str) -> bool:
+    """Validate basic structural completeness (chunks/trailers/sizes) to reject truncated or corrupted images."""
+    validator = _STRUCTURE_VALIDATORS.get(media_type)
+    if validator is None:
+        return False
+    try:
+        return validator(data)
+    except (IndexError, ValueError):
+        return False
 
 
 def _gif_size(data: bytes) -> tuple[int | None, int | None]:
@@ -172,9 +246,11 @@ def oversize_message(label: str, size: int) -> str:
 
 
 def load_image(path: Path, media_type: str) -> ImageAttachment | None:
-    """讀整個檔案並做成附件；讀不出寬高（標頭損壞、被截斷）就回 None。大小上限由呼叫端先用 st_size 檢查。"""
+    """讀整個檔案並做成附件；結構損毀、被截斷或讀不出寬高就回 None。大小上限由呼叫端先用 st_size 檢查。"""
     data = path.read_bytes()
     if len(data) > int_constant("MAX_IMAGE_BYTES"):      # 檢查後檔案又變大
+        return None
+    if not is_valid_image(data, media_type):
         return None
     width, height = image_dimensions(data, media_type)
     if width is None or height is None:

@@ -1265,9 +1265,12 @@ class PermissionEngine:
     def _scope_memory_decision(self, at: CheckScope, tool: Tool, args: dict, store: FileMemoryStore,
                                raw: str) -> Decision | None:
         """一層記憶資料夾（專案層或使用者層）各自判斷：資料夾本身要受信任，路徑要在資料夾裡，受保護的檔案與金鑰檔不放行。"""
+        trusted_root = self._memory_root_trusted(at, store)
         try:
             target = memory_target(raw, at.workdir, store.root)
         except PathTraversalError as e:
+            if not trusted_root:
+                return None
             return Decision("deny", f"記憶資料夾的路徑不合格：{e}", "memory")
         if target is None:
             return None
@@ -1287,7 +1290,7 @@ class PermissionEngine:
                 return Decision("deny", f"不能直接修改或刪除 {HASH_MANIFEST_NAME}；雜湊清單由 penna 自動維護", "memory")
             if is_managed_meta:
                 return Decision("deny", f"不能直接修改或刪除 {INDEX_NAME}；索引由 penna 自動維護", "memory")
-        if not self._memory_root_trusted(at, store):
+        if not trusted_root:
             return None
         if tool.kind == "read" and _search_args_have_parent_segment(args):
             return None
@@ -1411,7 +1414,15 @@ class PermissionEngine:
           之後每個對話的 deny 規則和專案信任都跟著變
         - Bash 刪改關鍵路徑：控制檔所在的資料夾和它們的上層（工作區、家目錄、磁碟根目錄）、工作區的 .git、系統資料夾
         只看指令文字，盡力而為（同 _bash_file_deny）。"""
-        controls = [at.resolved(f) for f in (*settings_files(at.workdir), user_config_dir() / TRUST_FILE_NAME)]
+        controls = [
+            at.resolved(f)
+            for f in (
+                *settings_files(at.workdir),
+                at.workdir / PROJECT_DIR_NAME / "mcp.json",
+                user_config_dir() / ".env",
+                user_config_dir() / TRUST_FILE_NAME,
+            )
+        ]
         if tool.kind == "edit":
             target = self._target(at, tool, args)
             return "修改 penna 的設定或信任檔" if target is not None and at.resolved(target) in controls else None

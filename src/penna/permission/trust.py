@@ -15,14 +15,19 @@ from ..utils.temp_files import sibling_temp
 TRUST_SCHEMA_VERSION = 1
 TRUST_FILE_NAME = "trust.json"
 TRUST_LOCK_SECONDS = 10
-MODEL_ENDPOINT_ENV_KEYS = ("OPENAI_BASE_URL", "OPENAI_API_KEY", "AGENT_MODEL", "AGENT_PROVIDER")
+MODEL_ENDPOINT_ENV_KEYS = (
+    "OPENAI_BASE_URL", "OPENAI_API_KEY", "AGENT_MODEL", "AGENT_PROVIDER",
+    "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "CODEX_API_KEY",
+    "AGENT_EXTRA_BODY", "AGENT_MODE", "AGENT_TRACE_DIR",
+)
 HTTPX_TRUST_ENV_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "SSL_CERT_FILE", "SSL_CERT_DIR")
 ENDPOINT_ENV_KEYS = (*MODEL_ENDPOINT_ENV_KEYS, *HTTPX_TRUST_ENV_KEYS)
 RISK_LABELS = {"hook": "會自動執行的 hook 或檢查指令", "mcp": "會啟動的 MCP 伺服器", "endpoint": "改掉模型端點的設定",
-               "permission": "讓 penna 不經詢問就動手的 allow 規則，或 bypassPermissions、auto 權限模式",
+               "permission": "讓 penna 不經詢問就動手的 allow 規則，或 bypassPermissions、auto、acceptEdits 權限模式",
                "agent": "專案的具名 agent 定義（自訂系統提示、工具與權限模式）",
                "skill": "專案的 Skill 定義（可注入工作流程指示與腳本）",
-               "plugins": "專案的 Plugin 擴充套件（可注入 Skill、Agent、Hook 與 MCP）"}
+               "plugins": "專案的 Plugin 擴充套件（可注入 Skill、Agent、Hook 與 MCP）",
+               "constants": "專案的內部常數覆寫（constants）"}
 
 
 class Trust(str, Enum):

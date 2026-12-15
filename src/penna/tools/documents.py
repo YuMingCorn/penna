@@ -405,7 +405,10 @@ def read_pptx(path: Path) -> list[str]:
         return lines
 
 
-def read_pdf(path: Path) -> list[str]:
+def read_pdf(path: Path, *, max_lines: int = MAX_LINES) -> list[str]:
+    size = path.stat().st_size
+    if size > MAX_PACKAGE_BYTES:
+        raise DocumentError(f"PDF is too large ({size:,} bytes; limit {MAX_PACKAGE_BYTES:,} bytes)")
     try:
         from pypdf import PdfReader
     except ImportError as e:
@@ -416,16 +419,28 @@ def read_pdf(path: Path) -> list[str]:
             raise DocumentError("the PDF is password-protected")
         lines: list[str] = []
         found_text = False
+        truncated = False
         for n, page in enumerate(reader.pages, 1):
+            if len(lines) >= max_lines:
+                truncated = True
+                break
             text = page.extract_text() or ""
             found_text = found_text or bool(text.strip())
             lines.append(f"=== Page {n} ===")
-            lines.extend(text.splitlines())
+            page_lines = text.splitlines()
+            remaining = max_lines - len(lines)
+            if len(page_lines) > remaining:
+                lines.extend(page_lines[:remaining])
+                truncated = True
+                break
+            lines.extend(page_lines)
+        if truncated:
+            lines.append(f"... (stopped after {max_lines} lines)")
     except DocumentError:
         raise
     except Exception as e:   # pypdf 對壞檔會丟各種例外（PdfReadError、DependencyError、KeyError…）
         raise DocumentError(f"cannot read PDF: {e}") from e
-    if not found_text:
+    if not found_text and not truncated:
         lines.append("(no text layer: this looks like a scanned PDF; text recognition (OCR) is not available)")
     return lines
 
@@ -448,6 +463,9 @@ def document_lines(path: Path) -> list[str] | None:
     reader = READERS.get(suffix)
     if reader is None:
         return None
+    size = path.stat().st_size
+    if size > MAX_PACKAGE_BYTES:
+        raise DocumentError(f"{suffix} file is too large ({size:,} bytes; limit {MAX_PACKAGE_BYTES:,} bytes)")
     try:
         return reader(path)
     except zipfile.BadZipFile as e:

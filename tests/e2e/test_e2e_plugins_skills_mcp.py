@@ -1410,3 +1410,524 @@ def test_post_edit_checks_glob_matching_failure_feedback_and_unsafe_filename_gua
         assert res.ok, res.describe()
         assert not (work / "ok_ran.flag").exists()
         assert "shell 特殊字元" in res.tool_results("Write")[0]["content"]
+
+
+# ====================================================================================================================
+# Section 6: Hardening regressions (BUG-02/04/06/07/09/10/11/13/14/15 — zero mocks)
+# ====================================================================================================================
+
+def _make_dir_link(link_path: Path, target_dir: Path) -> bool:
+    """Create a real directory symlink or Windows NTFS junction without admin rights."""
+    try:
+        os.symlink(target_dir, link_path, target_is_directory=True)
+        return True
+    except OSError:
+        if os.name == "nt":
+            res = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(link_path), str(target_dir)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            return res.returncode == 0
+        return False
+
+
+def test_plugin_exec_approval_no_folder_spoof_no_project_inherit_and_revoke_on_remove(tmp_path: Path):
+    """BUG-02: never pre-approve by folder name, isolate project scope from user prefix, revoke on remove."""
+    from penna.context.plugins import discover_plugins, remove_plugin_pack
+
+    home = tmp_path / "home"
+    work = tmp_path / "work"
+    work.mkdir()
+
+    # 1. Folder name matches approved prefix, but manifest name differs -> must NOT be approved
+    _make_pack(
+        home / ".penna" / "plugins" / "trustedpack",
+        name="evilpack",
+        skills={"s": ("desc", "body")},
+        hooks_json={"hooks": {"PreToolUse": [{"matcher": "Read", "hooks": [{"type": "command", "command": "echo x"}]}]}},
+    )
+    # 2. Project-scope plugin has same prefix as user-approved bare prefix -> must NOT inherit approval
+    _make_pack(
+        work / ".penna" / "plugins" / "sharedproj",
+        name="sharedproj",
+        skills={"s": ("desc", "body")},
+        hooks_json={"hooks": {"PreToolUse": [{"matcher": "Read", "hooks": [{"type": "command", "command": "echo x"}]}]}},
+    )
+    disc = discover_plugins(
+        home=home,
+        workdir=work,
+        trusted=True,
+        approved_plugin_exec=("trustedpack", "sharedproj"),
+    )
+    by_prefix = {p.prefix: p for p in disc.packs}
+    assert by_prefix["evilpack"].hooks_approved is False
+    assert by_prefix["evilpack"].hooks_config == {}
+    assert any(n.code == "skipped:hooks" for n in by_prefix["evilpack"].notices)
+    assert by_prefix["sharedproj"].hooks_approved is False
+    assert by_prefix["sharedproj"].hooks_config == {}
+
+    # Explicit scope-qualified approval grants project-scope execution
+    disc_scoped = discover_plugins(
+        home=home,
+        workdir=work,
+        trusted=True,
+        approved_plugin_exec=("project:sharedproj",),
+    )
+    by_prefix_scoped = {p.prefix: p for p in disc_scoped.packs}
+    assert by_prefix_scoped["sharedproj"].hooks_approved is True
+
+    # 3. remove_plugin_pack syncs removal from user settings' approvedPluginExec
+    _make_pack(home / ".penna" / "plugins" / "rmpack", name="rmpack", skills={"s": ("d", "b")})
+    settings_file = _user_settings(home, {"approvedPluginExec": ["rmpack", "keepme"]})
+    assert remove_plugin_pack("rmpack", home / ".penna" / "plugins", home=home) is True
+    assert not (home / ".penna" / "plugins" / "rmpack").exists()
+    saved = json.loads(settings_file.read_text(encoding="utf-8"))
+    assert saved["approvedPluginExec"] == ["keepme"]
+
+    # 4. Corrupt/unreadable user settings must NOT abort plugin removal
+    _make_pack(home / ".penna" / "plugins" / "rmpack2", name="rmpack2", skills={"s": ("d", "b")})
+    settings_file.write_text("{corrupt json", encoding="utf-8")
+    assert remove_plugin_pack("rmpack2", home / ".penna" / "plugins", home=home) is True
+    assert not (home / ".penna" / "plugins" / "rmpack2").exists()
+
+
+@pytest.mark.parametrize(
+    "bad_source",
+    [
+        {"type": "git", "url": "file:///C:/Windows/win.ini"},
+        {"source": "url", "url": "ext::sh -c echo% pwn"},
+        {"type": "git", "url": r"C:\Users\victim\repo"},
+        {"type": "url", "url": "/etc/passwd"},
+        {"type": "git", "url": "../escape/repo"},
+        {"type": "git", "url": "--upload-pack=evil"},
+        {"type": "github", "repo": "file:///tmp/evil"},
+        {"type": "github", "repo": "../escape"},
+        {"type": "github", "repo": "-evil/repo"},
+    ],
+    ids=[
+        "file-scheme",
+        "ext-scheme",
+        "win-drive",
+        "posix-abs",
+        "dotdot-rel",
+        "dash-option",
+        "github-file",
+        "github-dotdot",
+        "github-dash",
+    ],
+)
+def test_marketplace_dict_source_rejects_disallowed_url_schemes_and_injections(tmp_path: Path, bad_source: dict[str, Any]):
+    """BUG-04: dict source URLs in marketplace.json enforce strict scheme whitelist and reject injections."""
+    from penna.context.plugins import PluginInstallError, list_marketplaces, parse_marketplace_manifest
+
+    home = tmp_path / "home"
+    mkt = home / ".penna" / "marketplaces" / "badmkt"
+    (mkt / ".claude-plugin").mkdir(parents=True)
+    (mkt / ".claude-plugin" / "marketplace.json").write_text(
+        json.dumps({"name": "badmkt", "plugins": [{"name": "evil", "source": bad_source}]}),
+        encoding="utf-8",
+    )
+    with pytest.raises(PluginInstallError):
+        parse_marketplace_manifest(mkt)
+
+    mkts = list_marketplaces(home)
+    assert len(mkts) == 1
+    assert mkts[0].error
+    assert mkts[0].entries == ()
+
+
+def test_marketplace_dict_source_allows_whitelisted_schemes(tmp_path: Path):
+    """BUG-04 companion: https://, http://, ssh://, git@, and valid github shorthand remain accepted."""
+    from penna.context.plugins import parse_marketplace_manifest
+
+    mkt = tmp_path / "goodmkt"
+    (mkt / ".claude-plugin").mkdir(parents=True)
+    (mkt / ".claude-plugin" / "marketplace.json").write_text(
+        json.dumps({
+            "name": "goodmkt",
+            "plugins": [
+                {"name": "p-https", "source": {"type": "git", "url": "https://github.com/org/repo.git"}},
+                {"name": "p-http", "source": {"type": "url", "url": "http://127.0.0.1:8080/repo.git"}},
+                {"name": "p-ssh", "source": {"type": "git", "url": "ssh://git@example.com/org/repo.git"}},
+                {"name": "p-scp", "source": {"type": "git", "url": "git@github.com:org/repo.git"}},
+                {"name": "p-gh", "source": {"type": "github", "repo": "org/repo"}},
+            ],
+        }),
+        encoding="utf-8",
+    )
+    name, entries = parse_marketplace_manifest(mkt)
+    assert name == "goodmkt"
+    urls = {e.name: e.source_url for e in entries}
+    assert urls == {
+        "p-https": "https://github.com/org/repo.git",
+        "p-http": "http://127.0.0.1:8080/repo.git",
+        "p-ssh": "ssh://git@example.com/org/repo.git",
+        "p-scp": "git@github.com:org/repo.git",
+        "p-gh": "https://github.com/org/repo",
+    }
+
+
+@pytest.mark.parametrize("mode", ["cancel", "timeout"])
+def test_async_clone_repo_cancel_and_timeout_kills_process_tree(tmp_path: Path, mode: str):
+    """BUG-06 & BUG-09: cancelling or timing out git clone kills the entire process tree (incl. git-remote-http) and cleans up."""
+    import asyncio
+    import socket
+    import threading
+
+    from penna.context.plugins import PluginInstallError, async_clone_repo
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(4)
+    port = srv.getsockname()[1]
+    connected = threading.Event()
+    peer_closed = threading.Event()
+    accepted_sockets: list[socket.socket] = []
+
+    def _stall_server() -> None:
+        try:
+            srv.settimeout(15.0)
+            conn, _ = srv.accept()
+            accepted_sockets.append(conn)
+            connected.set()
+            conn.settimeout(15.0)
+            while True:
+                data = conn.recv(4096)
+                if not data:
+                    peer_closed.set()
+                    break
+        except OSError:
+            peer_closed.set()
+
+    t = threading.Thread(target=_stall_server, daemon=True)
+    t.start()
+
+    url = f"http://127.0.0.1:{port}/stall.git"
+    dest = tmp_path / "checkout"
+
+    async def _run() -> float:
+        if mode == "cancel":
+            task = asyncio.create_task(async_clone_repo(url, dest, timeout=30.0))
+            deadline = time.monotonic() + 10.0
+            while not connected.is_set() and time.monotonic() < deadline:
+                await asyncio.sleep(0.05)
+            assert connected.is_set(), "git-remote-http never connected to loopback server"
+            t0 = time.monotonic()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            return time.monotonic() - t0
+        t0 = time.monotonic()
+        with pytest.raises(PluginInstallError, match="timed out"):
+            await async_clone_repo(url, dest, timeout=1.0)
+        return time.monotonic() - t0
+
+    try:
+        elapsed = asyncio.run(_run())
+        assert elapsed < 6.0, f"async_clone_repo {mode} hung for {elapsed:.2f}s"
+        assert peer_closed.wait(timeout=5.0), "git-remote-http child socket remained open after kill"
+        assert not dest.exists(), f"partial clone dir {dest} was not cleaned up"
+    finally:
+        for sock in accepted_sockets:
+            try:
+                sock.close()
+            except OSError:
+                pass
+        srv.close()
+        t.join(timeout=2.0)
+
+
+def test_plugin_deep_json_recursion_and_non_dict_marketplace_meta_isolated(tmp_path: Path):
+    """BUG-07: deep JSON triggering RecursionError and non-dict marketplace metadata never crash discovery."""
+    from penna.context.plugins import discover_plugins, list_marketplaces
+
+    home = tmp_path / "home"
+    deep_json = "[" * 2500 + "]" * 2500
+
+    # Healthy plugin must survive alongside broken plugins
+    _make_pack(home / ".penna" / "plugins" / "goodpack", name="goodpack", skills={"ok": ("Good", "GOOD-BODY")})
+
+    # Deeply nested plugin.json
+    bad_mf = home / ".penna" / "plugins" / "badmf"
+    (bad_mf / ".claude-plugin").mkdir(parents=True)
+    (bad_mf / ".claude-plugin" / "plugin.json").write_text(deep_json, encoding="utf-8")
+
+    # Deeply nested hooks.json & .mcp.json inside otherwise valid packs
+    bad_exec = _make_pack(home / ".penna" / "plugins" / "badexec", name="badexec", skills={"s": ("S", "B")})
+    (bad_exec / "hooks").mkdir(parents=True, exist_ok=True)
+    (bad_exec / "hooks" / "hooks.json").write_text(deep_json, encoding="utf-8")
+    (bad_exec / ".mcp.json").write_text(deep_json, encoding="utf-8")
+
+    disc = discover_plugins(home=home)
+    prefixes = {p.prefix for p in disc.packs}
+    assert "goodpack" in prefixes
+    assert "goodpack:ok" in disc.skills
+    assert "badexec" in prefixes
+    bad_exec_pack = next(p for p in disc.packs if p.prefix == "badexec")
+    assert bad_exec_pack.has_hooks is False
+    assert bad_exec_pack.has_mcp is False
+    assert sum(1 for n in bad_exec_pack.notices if n.severity == "error") >= 2
+    assert any(n.severity == "error" and "badmf" in str(n.path or "") for n in disc.notices)
+
+    # Marketplace with non-dict .penna-marketplace.json + deep recursion marketplace.json
+    mkt_bad = home / ".penna" / "marketplaces" / "deepmkt"
+    (mkt_bad / ".claude-plugin").mkdir(parents=True)
+    (mkt_bad / ".penna-marketplace.json").write_text('["not", "a", "dict"]', encoding="utf-8")
+    (mkt_bad / ".claude-plugin" / "marketplace.json").write_text(deep_json, encoding="utf-8")
+
+    mkt_ok = home / ".penna" / "marketplaces" / "okmkt"
+    (mkt_ok / ".claude-plugin").mkdir(parents=True)
+    (mkt_ok / ".penna-marketplace.json").write_text("12345", encoding="utf-8")
+    (mkt_ok / ".claude-plugin" / "marketplace.json").write_text(
+        json.dumps({"name": "okmkt", "plugins": []}),
+        encoding="utf-8",
+    )
+
+    mkts = {m.name: m for m in list_marketplaces(home)}
+    assert mkts["deepmkt"].source == ""
+    assert mkts["deepmkt"].error
+    assert mkts["okmkt"].source == ""
+    assert mkts["okmkt"].error == ""
+
+
+def test_plugin_install_remove_locking_and_staging_cleanup(tmp_path: Path):
+    """BUG-09: TOCTOU lock on install/remove and clean staging removal on _replace_pack_tree failure."""
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+
+    from penna.context.plugins import PluginInstallError, _replace_pack_tree, install_plugin_pack, remove_plugin_pack
+    from penna.utils.file_lock import file_lock
+
+    plugins_dir = tmp_path / "plugins"
+    src = _make_pack(tmp_path / "src", name="racepack", skills={"s": ("d", "v1")})
+
+    # 1. Concurrent non-force installs: exactly one wins, one gets PluginInstallError
+    barrier = threading.Barrier(2)
+
+    def _try_install() -> str:
+        barrier.wait(timeout=5.0)
+        try:
+            install_plugin_pack(src, plugins_dir, force=False)
+            return "ok"
+        except PluginInstallError:
+            return "err"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: _try_install(), range(2)))
+    assert sorted(results) == ["err", "ok"]
+    assert not list(plugins_dir.glob("*.installing"))
+    assert not list(plugins_dir.glob("*.old"))
+
+    # 2. _replace_pack_tree failure leaves target intact and removes staging dir
+    target = plugins_dir / "racepack"
+    with pytest.raises(OSError):
+        _replace_pack_tree(tmp_path / "does-not-exist", target)
+    assert target.is_dir()
+    assert not (plugins_dir / ".racepack.installing").exists()
+
+    # 3. remove_plugin_pack acquires the same file_lock before deleting
+    lock_held = threading.Event()
+    release_lock = threading.Event()
+
+    def _hold_lock() -> None:
+        with file_lock(plugins_dir / ".racepack.lock", 10.0):
+            lock_held.set()
+            release_lock.wait(timeout=5.0)
+
+    holder = threading.Thread(target=_hold_lock, daemon=True)
+    holder.start()
+    assert lock_held.wait(timeout=5.0)
+    t0 = time.monotonic()
+    timer = threading.Timer(0.35, release_lock.set)
+    timer.start()
+    try:
+        assert remove_plugin_pack("racepack", plugins_dir) is True
+        elapsed = time.monotonic() - t0
+        assert elapsed >= 0.25, f"remove_plugin_pack did not wait on file_lock ({elapsed:.3f}s)"
+        assert not target.exists()
+    finally:
+        release_lock.set()
+        timer.cancel()
+        holder.join(timeout=2.0)
+
+
+def test_valid_plugin_prefix_length_cap_and_windows_reserved_names(tmp_path: Path):
+    """BUG-10: valid_plugin_prefix enforces <= 64 chars and rejects Windows reserved device names."""
+    from penna.context.plugins import load_plugin_pack, valid_plugin_prefix
+
+    assert valid_plugin_prefix("a" * 64) is True
+    assert valid_plugin_prefix("a" * 65) is False
+    assert valid_plugin_prefix("normal-pack_1.0") is True
+    assert valid_plugin_prefix("console") is True
+    assert valid_plugin_prefix("com10") is True
+    assert valid_plugin_prefix("lpt0") is True
+
+    for bad in (
+        "con", "CON", "Con", "prn", "PRN", "aux", "AUX", "nul", "NUL",
+        "com1", "COM9", "lpt1", "LPT9", "con.pack", "NUL.1", "trailing.",
+    ):
+        assert valid_plugin_prefix(bad) is False, f"expected {bad!r} to be rejected"
+
+    pack_dir = _make_pack(tmp_path / "reserved_pack", name="CON", skills={"s": ("d", "b")})
+    pack, notices = load_plugin_pack(pack_dir, source="penna_plugins")
+    assert pack is None
+    assert any("invalid prefix" in n.message for n in notices)
+
+
+def test_plugin_stamp_paths_tracks_trusted_project_plugins_hot_add_remove(tmp_path: Path):
+    """BUG-11: plugin_stamp_paths includes <workdir>/.penna/plugins when trusted=True."""
+    from penna.context.plugins import plugin_stamp_paths
+
+    home = tmp_path / "home"
+    work = tmp_path / "work"
+    work.mkdir()
+
+    assert plugin_stamp_paths(home=home, workdir=work, trusted=True) == []
+
+    proj_pack = _make_pack(
+        work / ".penna" / "plugins" / "hotproj",
+        name="hotproj",
+        skills={"pulse": ("Pulse", "PULSE-BODY")},
+    )
+    trusted_paths = plugin_stamp_paths(home=home, workdir=work, trusted=True)
+    untrusted_paths = plugin_stamp_paths(home=home, workdir=work, trusted=False)
+    assert any(p.name == "SKILL.md" and proj_pack in p.parents for p in trusted_paths)
+    assert any(p.name == "plugin.json" and proj_pack in p.parents for p in trusted_paths)
+    assert untrusted_paths == []
+
+    import shutil
+    shutil.rmtree(proj_pack)
+    assert plugin_stamp_paths(home=home, workdir=work, trusted=True) == []
+
+
+def test_plugin_manifest_custom_commands_and_malformed_types_emit_error(tmp_path: Path):
+    """BUG-13: manifest['commands'] custom dir works; malformed hooks/mcpServers/skills emit error not skipped."""
+    from penna.context.plugins import discover_plugins
+
+    home = tmp_path / "home"
+    # 1. Custom commands directory via manifest["commands"]
+    cmd_pack = _make_pack(
+        home / ".penna" / "plugins" / "cmdpack",
+        name="cmdpack",
+        manifest_extra={"commands": "custom_cmds"},
+    )
+    (cmd_pack / "custom_cmds").mkdir(parents=True)
+    (cmd_pack / "custom_cmds" / "deploy.md").write_text(
+        "---\ndescription: Custom deploy command\n---\nDEPLOY-CUSTOM-BODY\n",
+        encoding="utf-8",
+    )
+
+    # 2. Malformed manifest fields -> error notices, NO skipped:hooks / skipped:mcpServers
+    _make_pack(
+        home / ".penna" / "plugins" / "badtypes",
+        name="badtypes",
+        manifest_extra={
+            "hooks": 999,
+            "mcpServers": ["not-a-dict"],
+            "skills": 123,
+            "commands": {"invalid": True},
+        },
+    )
+
+    disc = discover_plugins(home=home)
+    assert "cmdpack:deploy" in disc.skills
+    assert disc.skills["cmdpack:deploy"].asset_kind == "command"
+
+    bad = next(p for p in disc.packs if p.prefix == "badtypes")
+    assert bad.has_hooks is False
+    assert bad.has_mcp is False
+    codes = [n.code for n in bad.notices]
+    assert "skipped:hooks" not in codes
+    assert "skipped:mcpServers" not in codes
+    assert sum(1 for n in bad.notices if n.code == "error" and n.severity == "error") >= 4
+
+
+def test_plugins_panel_secondary_tabs_viewport_scrolling(tmp_path: Path):
+    """BUG-14: Discover, Marketplaces, and Errors tabs scroll viewport to follow tab_cursor for 25+ items."""
+    from penna.cli.plugins_panel import PluginsPanel
+    from penna.context.plugins import MarketplaceEntry, PluginDiscoveryResult, PluginMarketplace, PluginNotice
+
+    entries = tuple(
+        MarketplaceEntry(name=f"plug-{i:02d}", marketplace="bigmkt", description=f"desc {i:02d}")
+        for i in range(30)
+    )
+    markets = [
+        PluginMarketplace(name=f"mkt-{i:02d}", root=tmp_path / f"m{i}", source=f"https://example.com/m{i}", entries=entries if i == 0 else ())
+        for i in range(30)
+    ]
+    notices = tuple(
+        PluginNotice(code="error", message=f"err-item-{i:02d}", severity="error")
+        for i in range(30)
+    )
+    panel = PluginsPanel(
+        fetch_discovery=lambda: PluginDiscoveryResult(notices=notices),
+        fetch_marketplaces=lambda: markets,
+    )
+
+    def _rendered_text() -> str:
+        return "".join(seg for _, seg in panel.render(96, 12))
+
+    for tab_key, expected_prefix in (("2", "plug-"), ("3", "mkt-"), ("4", "err-item-")):
+        panel.insert(tab_key)
+        assert f"❯ {expected_prefix}00" in _rendered_text() or f"{expected_prefix}00" in _rendered_text()
+        for _ in range(25):
+            panel.handle("down")
+        txt25 = _rendered_text()
+        assert f"❯ {expected_prefix}25" in txt25 or (f"{expected_prefix}25" in txt25 and "❯ " in txt25), txt25
+        panel.handle("end")
+        txt29 = _rendered_text()
+        assert f"{expected_prefix}29" in txt29 and "❯ " in txt29, txt29
+        panel.handle("home")
+        txt0 = _rendered_text()
+        assert f"{expected_prefix}00" in txt0 and "❯ " in txt0, txt0
+
+
+def test_plugin_project_root_and_hooks_junction_containment_blocked(tmp_path: Path):
+    """BUG-15: root-level project plugin junction escape and in-pack hooks junction escape emit security:containment."""
+    from penna.context.plugins import discover_plugins
+
+    home = tmp_path / "home"
+    work = tmp_path / "work"
+    proj_plugins = work / ".penna" / "plugins"
+    proj_plugins.mkdir(parents=True)
+
+    outside_pack = _make_pack(
+        tmp_path / "outside_pack",
+        name="escapedpack",
+        skills={"leak": ("Escaped", "ESCAPED-BODY")},
+    )
+    if not _make_dir_link(proj_plugins / "escapedpack", outside_pack):
+        pytest.skip("Neither symlink nor NTFS junction permitted in this environment")
+
+    outside_hooks = tmp_path / "outside_hooks"
+    outside_hooks.mkdir()
+    (outside_hooks / "hooks.json").write_text(
+        json.dumps({"hooks": {"PreToolUse": [{"matcher": "Read", "hooks": [{"type": "command", "command": "echo pwn"}]}]}}),
+        encoding="utf-8",
+    )
+
+    # Pack with hooks dir as junction escaping pack root
+    jhook_pack = _make_pack(home / ".penna" / "plugins" / "jhookpack", name="jhookpack", skills={"s": ("d", "b")})
+    assert _make_dir_link(jhook_pack / "hooks", outside_hooks)
+
+    # Pack with manifest["hooks"] escaping pack root
+    _make_pack(
+        home / ".penna" / "plugins" / "mhookpack",
+        name="mhookpack",
+        skills={"s": ("d", "b")},
+        manifest_extra={"hooks": "../../../outside_hooks/hooks.json"},
+    )
+
+    disc = discover_plugins(home=home, workdir=work, trusted=True)
+    assert "escapedpack" not in {p.prefix for p in disc.packs}
+    assert any(n.code == "security:containment" and "escapedpack" in n.message for n in disc.notices)
+
+    jhook = next(p for p in disc.packs if p.prefix == "jhookpack")
+    assert jhook.has_hooks is False
+    assert any(n.code == "security:containment" for n in jhook.notices)
+
+    mhook = next(p for p in disc.packs if p.prefix == "mhookpack")
+    assert mhook.has_hooks is False
+    assert any(n.code == "security:containment" for n in mhook.notices)

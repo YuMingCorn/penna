@@ -114,6 +114,8 @@ class PluginsPanel:
 
         self._selected_prefix: str | None = None
         self._list_top = 0
+        self._tab_top = 0
+        self._tab_page = 10
         self._detail_top = 0
         self._detail_last_max = 0
         self._detail_page = 10
@@ -182,6 +184,7 @@ class PluginsPanel:
             if self.active_tab != "installed":
                 self.active_tab = "installed"
                 self.tab_cursor = 0
+                self._tab_top = 0
             elif self.focus_area == "detail":
                 self.focus_area = "list"
             else:
@@ -194,6 +197,7 @@ class PluginsPanel:
             idx = _TABS.index(self.active_tab)
             self.active_tab = _TABS[(idx + (1 if key == "right" else -1)) % len(_TABS)]
             self.tab_cursor = 0
+            self._tab_top = 0
             return
         if self.active_tab != "installed":
             items_len = (
@@ -201,7 +205,14 @@ class PluginsPanel:
                 else len(self.marketplaces) if self.active_tab == "marketplaces"
                 else len(self._all_error_notices())
             )
-            step = {"up": -1, "down": 1, "home": -10 ** 9, "end": 10 ** 9}.get(key)
+            step = {
+                "up": -1,
+                "down": 1,
+                "pageup": -self._tab_page,
+                "pagedown": self._tab_page,
+                "home": -10 ** 9,
+                "end": 10 ** 9,
+            }.get(key)
             if step is not None and items_len:
                 self.tab_cursor = max(0, min(self.tab_cursor + step, items_len - 1))
             elif key == "enter" and self.active_tab == "discover" and self.discover_entries and self._on_install is not None:
@@ -266,11 +277,13 @@ class PluginsPanel:
         if text in ("1", "2", "3", "4"):
             self.active_tab = _TABS[int(text) - 1]
             self.tab_cursor = 0
+            self._tab_top = 0
             return
         if text == "q":
             if self.active_tab != "installed":
                 self.active_tab = "installed"
                 self.tab_cursor = 0
+                self._tab_top = 0
             elif self.focus_area == "detail":
                 self.focus_area = "list"
             else:
@@ -443,14 +456,30 @@ class PluginsPanel:
             out.extend(line)
         return out
 
+    def _secondary_window(self, total: int, height: int) -> tuple[int, int]:
+        rows_h = max(1, height)
+        self._tab_page = max(1, rows_h - 1)
+        if total <= 0:
+            self.tab_cursor = 0
+            self._tab_top = 0
+            return 0, 0
+        self.tab_cursor = max(0, min(self.tab_cursor, total - 1))
+        top = min(max(self._tab_top, self.tab_cursor - rows_h + 1), self.tab_cursor)
+        top = max(0, min(top, max(0, total - rows_h)))
+        self._tab_top = top
+        return top, min(total, top + rows_h)
+
     def _render_secondary_tab(self, width: int, height: int) -> list[Fragments]:
         accent = current_theme().accent
         out: list[Fragments] = []
         if self.active_tab == "discover":
             if not self.discover_entries:
+                self._secondary_window(0, height)
                 out.append([(MUTED, "  （尚無可探索的 Marketplace 外掛；請先執行 /plugins marketplace add <owner/repo>）")])
             else:
-                for idx, entry in enumerate(self.discover_entries[:height]):
+                start, end = self._secondary_window(len(self.discover_entries), height)
+                for idx in range(start, end):
+                    entry = self.discover_entries[idx]
                     on = idx == self.tab_cursor
                     ptr = "❯ " if on else "  "
                     style = f"bold fg:{accent}" if on else ""
@@ -458,9 +487,12 @@ class PluginsPanel:
                     out.append(clip([(style, f"{ptr}{entry.name}@{entry.marketplace}{ver}  {entry.description}")], width))
         elif self.active_tab == "marketplaces":
             if not self.marketplaces:
+                self._secondary_window(0, height)
                 out.append([(MUTED, "  （尚未加入任何 Marketplace；執行 /plugins marketplace add <owner/repo|本機路徑>）")])
             else:
-                for idx, m in enumerate(self.marketplaces[:height]):
+                start, end = self._secondary_window(len(self.marketplaces), height)
+                for idx in range(start, end):
+                    m = self.marketplaces[idx]
                     on = idx == self.tab_cursor
                     ptr = "❯ " if on else "  "
                     style = ERROR if m.error else (f"bold fg:{accent}" if on else "")
@@ -469,9 +501,12 @@ class PluginsPanel:
         else:
             errs = self._all_error_notices()
             if not errs:
+                self._secondary_window(0, height)
                 out.append([(OK, "  （無警告或錯誤）")])
             else:
-                for idx, n in enumerate(errs[:height]):
+                start, end = self._secondary_window(len(errs), height)
+                for idx in range(start, end):
+                    n = errs[idx]
                     on = idx == self.tab_cursor
                     ptr = "❯ " if on else "  "
                     out.append(clip([(_notice_style(n), f"{ptr}[{n.code}] {n.message}")], width))

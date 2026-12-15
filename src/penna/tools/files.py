@@ -28,7 +28,6 @@ from ..context.memory import (
     find_store_for_path,
     memory_target,
     store_topic_rel,
-    sync_store_for_path,
     write_memory_checked,
 )
 from .base import Tool, ToolContext, ToolOutput, _async, _rel, is_secret_env_name, obj, resolve_path, validate_path_input
@@ -63,8 +62,12 @@ def _whole_lines(rows, budget: int, token_budget: int = 0) -> list[str]:
 
 
 def read_token_budget(window: int) -> int:
-    """單頁 Read 的 token 上限：依模型視窗縮放，一頁永遠放得進壓縮時的尾段預算（64k 視窗也一樣）。視窗不明時 0（只限字數）。"""
-    return min(8_000, max(2_500, window // 10)) if window > 0 else 0
+    """單頁 Read 的 token 上限：大視窗維持 2,500–8,000，小視窗（< 16,000，如 4096）依 window // 10 縮放不塞爆上下文。"""
+    if window <= 0:
+        return 0
+    if window < 16_000:
+        return max(256, window // 10)
+    return min(8_000, max(2_500, window // 10))
 
 
 def _window_of(ctx: ToolContext) -> int:
@@ -109,7 +112,7 @@ def _too_large(p: Path, label: str) -> str:
 
 
 def _read_image(p: Path, label: str) -> ToolOutput | str | None:
-    """檔頭是 PNG/JPEG/WebP/GIF/BMP 就回附件（或超過大小上限的錯誤）；不是圖片、或標頭讀不出寬高就回 None 走一般流程。"""
+    """檔頭是 PNG/JPEG/WebP/GIF/BMP 就回附件（或超過大小上限／損毀截斷的錯誤）；不是圖片就回 None 走一般流程。"""
     media = sniff_image_file(p)
     if media is None:
         return None
@@ -118,7 +121,7 @@ def _read_image(p: Path, label: str) -> ToolOutput | str | None:
         return oversize_message(label, size)
     image = load_image(p, media)
     if image is None:
-        return None
+        return f"Error: corrupted or truncated image {label} ({media}, binary file, {size} bytes); cannot attach as image."
     return ToolOutput(image.summary(extension_note(p, media)), images=(image,))
 
 
@@ -430,8 +433,13 @@ def _write(args: dict, ctx: ToolContext) -> str:
         return stale
     text_out = _to_eol(content, _existing_eol(p))
     store = _memory_store_for(ctx, p)
-    topic_rel = store_topic_rel(p, store) if store is not None else None
-    if store is not None and topic_rel is not None:
+    if store is not None:
+        topic_rel = store_topic_rel(p, store)
+        if topic_rel is None:
+            return (
+                "Error: memory topic files must be .md files within max depth 3 inside the memory directory "
+                "(reserved metadata files, hidden/logs subdirectories, and non-.md files cannot be written directly)."
+            )
         expected = _seen_memory_hash(ctx, p)
         try:
             new_digest = write_memory_checked(
@@ -454,9 +462,6 @@ def _write(args: dict, ctx: ToolContext) -> str:
         except OSError as e:
             return f"Error: {e}"
         _remember_mtime(ctx, p)
-        if store is not None:
-            _set_memory_hash(ctx, p, content_sha256(encoded))
-            sync_store_for_path(p, (store,))
     diag = _syntax_diagnostic(p, content)
     out = f"Wrote {len(content)} chars to {args['file_path']}"
     return f"{out}\n{diag}" if diag else out
@@ -861,8 +866,13 @@ def _edit(args: dict, ctx: ToolContext, *, reindent: bool = True) -> str:
         return computed
     result, n_rep, note = computed
     store = _memory_store_for(ctx, p)
-    topic_rel = store_topic_rel(p, store) if store is not None else None
-    if store is not None and topic_rel is not None:
+    if store is not None:
+        topic_rel = store_topic_rel(p, store)
+        if topic_rel is None:
+            return (
+                "Error: memory topic files must be .md files within max depth 3 inside the memory directory "
+                "(reserved metadata files, hidden/logs subdirectories, and non-.md files cannot be edited directly)."
+            )
         expected = _seen_memory_hash(ctx, p) or content_sha256(raw_bytes)
         try:
             new_digest = write_memory_checked(
@@ -884,9 +894,6 @@ def _edit(args: dict, ctx: ToolContext, *, reindent: bool = True) -> str:
         except OSError as e:
             return f"Error: {e}"
         _remember_mtime(ctx, p)
-        if store is not None:
-            _set_memory_hash(ctx, p, content_sha256(encoded))
-            sync_store_for_path(p, (store,))
     out = f"Edited {path_s} ({n_rep} replacement(s))"
     if note:
         out += f"\n({note})"

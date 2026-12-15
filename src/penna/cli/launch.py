@@ -57,7 +57,7 @@ def apply_startup_theme() -> None:
 
     saved: object = ""
     try:
-        data = json.loads((penna_home() / "settings.json").read_text(encoding="utf-8"))
+        data = json.loads((penna_home() / "settings.json").read_text(encoding="utf-8-sig"))
         block = data.get("config") if isinstance(data, dict) else None
         saved = block.get("theme", "") if isinstance(block, dict) else ""
     except (OSError, ValueError, RecursionError):

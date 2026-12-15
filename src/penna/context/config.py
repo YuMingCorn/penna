@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
@@ -749,6 +750,40 @@ THEME_NAMES = ("nebula", "sunset", "forest", "sakura")      # 和 penna.cli.them
 USER_SCOPE_KEYS = ("theme", "llm_judges_enabled")
 
 
+_SECRET_BODY_KEYS = ("key", "token", "secret", "password", "passwd", "auth", "authorization", "credential")
+
+
+def _reject_non_finite_json(obj: Any) -> None:
+    if isinstance(obj, float):
+        if not math.isfinite(obj):
+            raise ValueError(f"JSON 不可包含非有限浮點數 {obj!r}")
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            _reject_non_finite_json(v)
+    elif isinstance(obj, list):
+        for v in obj:
+            _reject_non_finite_json(v)
+
+
+def mask_extra_body(value: Any) -> Any:
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            kl = str(k).lower()
+            if any(tok in kl for tok in _SECRET_BODY_KEYS) and isinstance(v, str) and v:
+                out[k] = mask_api_key(v)
+            else:
+                out[k] = mask_extra_body(v)
+        return out
+    if isinstance(value, list):
+        return [mask_extra_body(v) for v in value]
+    return value
+
+
+def _strict_json_constant(const: str) -> Any:
+    raise ValueError(f"不允許非標準 JSON 常數 {const!r}")
+
+
 @dataclass(frozen=True)
 class ConfigSpec:
     key: str
@@ -766,12 +801,13 @@ class ConfigSpec:
             return None
         if self.kind == "json":
             try:
-                val = json.loads(raw) if isinstance(raw, str) else raw
-            except json.JSONDecodeError as e:
-                raise ValueError(f"{self.key} 需要 JSON 物件：{e}；收到 {raw!r}"
+                val = json.loads(raw, parse_constant=_strict_json_constant) if isinstance(raw, str) else raw
+            except (json.JSONDecodeError, ValueError) as e:
+                raise ValueError(f"{self.key} 需要合法 JSON 物件：{e}；收到 {raw!r}"
                                  "（Windows PowerShell 5.1 會去掉引號內的 \"，請寫成 '{\\\"mirostat\\\": 2}'）") from None
             if not isinstance(val, dict):
                 raise ValueError(f"{self.key} 需要 JSON 物件，例如 {{\"mirostat\": 2}}，收到 {raw!r}")
+            _reject_non_finite_json(val)
             return val
         if self.kind == "bool":
             if isinstance(raw, bool):
@@ -785,23 +821,40 @@ class ConfigSpec:
         if self.kind in ("int", "float"):
             if isinstance(raw, bool):
                 raise ValueError(f"{self.key} 需要數字，收到 {raw!r}")
-            try:
-                num: float = int(str(raw).strip().replace("_", "")) if self.kind == "int" \
-                    else float(str(raw).strip())
-            except ValueError:
-                raise ValueError(f"{self.key} 需要{'整數' if self.kind == 'int' else '數字'}，收到 {raw!r}") from None
+            raw_str = str(raw).strip()
+            if self.kind == "int":
+                cleaned = raw_str.replace("_", "")
+                if len(cleaned.lstrip("+-")) > 18:
+                    raise ValueError(f"{self.key} 整數位數過長，收到 {raw!r}")
+                try:
+                    num: float = int(cleaned)
+                except ValueError:
+                    raise ValueError(f"{self.key} 需要整數，收到 {raw!r}") from None
+            else:
+                try:
+                    num = float(raw_str)
+                except ValueError:
+                    raise ValueError(f"{self.key} 需要數字，收到 {raw!r}") from None
+                if not math.isfinite(num):
+                    raise ValueError(f"{self.key} 必須是有限數字，收到 {raw!r}")
             if self.min_value is not None and num < self.min_value:
                 raise ValueError(f"{self.key} 不可小於 {self.min_value:g}")
             if self.max_value is not None and num > self.max_value:
                 raise ValueError(f"{self.key} 不可大於 {self.max_value:g}")
             return num
         val = "" if raw is None else str(raw).strip()
+        if "\x00" in val:
+            raise ValueError(f"{self.key} 不可包含 NUL 字元")
         if not val and not self.allow_empty:
             raise ValueError(f"{self.key} 不可為空")
         if self.key == "base_url":
             return normalize_base_url(val)
         if self.key == "permission_mode":
             return normalize_mode(val)
+        if self.key == "trace_dir" and val:
+            norm_td = val.replace("\\", "/")
+            if ".." in norm_td.split("/"):
+                raise ValueError(f"{self.key} 不可包含上層目錄穿越 '..'")
         if self.key in ("provider", "effort", "theme", "memory_recall"):
             val = val.lower()
         if self.choices and val not in self.choices:
@@ -819,7 +872,7 @@ class ConfigSpec:
         if value == "" or value is None:
             return "(未設定)"
         if self.kind == "json":
-            return json.dumps(value, ensure_ascii=False)
+            return json.dumps(mask_extra_body(value) if self.key == "extra_body" else value, ensure_ascii=False)
         if self.key == "base_url":
             return mask_url_password(str(value))
         return str(value)
@@ -954,28 +1007,32 @@ def _build_setting_defs() -> dict[str, SettingDef]:
     def add(key: str, env: str, parse: Callable[[str], Any], default: Callable[[], Any], **kw: Any) -> None:
         defs[key] = SettingDef(key, env, parse, default, **kw)
 
+    def _spec_parse(key: str, fallback: Callable[[str], Any]) -> Callable[[str], Any]:
+        spec = CONFIG_SPECS.get(key)
+        return spec.coerce if spec is not None else fallback
+
     add("base_url", "OPENAI_BASE_URL", lambda raw: normalize_base_url(raw.strip()), _constant(DEFAULT_BASE_URL),
         local_only=True)
     add("api_key", "OPENAI_API_KEY", _text, _constant("local"), local_only=True)
     add("model", "AGENT_MODEL", _text, _constant(""))
-    add("provider", "AGENT_PROVIDER", _lower, _constant(LOCAL_PROVIDER))
-    add("temperature", "AGENT_TEMPERATURE", _float, _constant(0.0))
-    add("permission_mode", "AGENT_MODE", _text, _constant("default"), field="mode")
-    add("context_tokens", "AGENT_CONTEXT_TOKENS", _int, lambda: int_constant("DEFAULT_CONTEXT_WINDOW"))
-    add("max_turns", "AGENT_MAX_TURNS", _int, lambda: int_constant("DEFAULT_MAX_TURNS"))
+    add("provider", "AGENT_PROVIDER", _spec_parse("provider", _lower), _constant(LOCAL_PROVIDER))
+    add("temperature", "AGENT_TEMPERATURE", _spec_parse("temperature", _float), _constant(0.0))
+    add("permission_mode", "AGENT_MODE", _spec_parse("permission_mode", _text), _constant("default"), field="mode")
+    add("context_tokens", "AGENT_CONTEXT_TOKENS", _spec_parse("context_tokens", _int), lambda: int_constant("DEFAULT_CONTEXT_WINDOW"))
+    add("max_turns", "AGENT_MAX_TURNS", _spec_parse("max_turns", _int), lambda: int_constant("DEFAULT_MAX_TURNS"))
     add("language", "AGENT_LANGUAGE", _text, _constant(DEFAULT_LANGUAGE), empty_ok=True)
-    add("engine", "AGENT_ENGINE", _text, _constant("auto"))
-    add("model_profile", "AGENT_MODEL_PROFILE", _text, _constant("auto"))
-    add("max_concurrent_model_calls", "AGENT_MAX_CONCURRENT_MODEL_CALLS", _int, _constant(0))
+    add("engine", "AGENT_ENGINE", _spec_parse("engine", _text), _constant("auto"))
+    add("model_profile", "AGENT_MODEL_PROFILE", _spec_parse("model_profile", _text), _constant("auto"))
+    add("max_concurrent_model_calls", "AGENT_MAX_CONCURRENT_MODEL_CALLS", _spec_parse("max_concurrent_model_calls", _int), _constant(0))
     add("disable_auto_memory", "PENNA_DISABLE_AUTO_MEMORY", _bool, _constant(False))
     add("theme", "PENNA_THEME", _theme_name, _constant(None))
     add("llm_judges_enabled", "", _bool, _constant(False))
     for key, env in _ENV_NAMES.items():
-        add(key, env, _by_type(_field_default(key)), _default_of(key))
+        add(key, env, _spec_parse(key, _by_type(_field_default(key))), _default_of(key))
     for key in SAMPLING_ENV_KEYS:
         add(key, f"AGENT_{key.upper()}", CONFIG_SPECS[key].coerce, _constant(None))
     for key, row in PROFILE_REGISTRY.items():
-        add(key, row.env, _bool if isinstance(row.local, bool) else _int, _constant(row.local))
+        add(key, row.env, _spec_parse(key, _bool if isinstance(row.local, bool) else _int), _constant(row.local))
     return defs
 
 

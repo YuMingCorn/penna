@@ -19,8 +19,9 @@ from ..config.sources import (JSON_SOURCES, RANK, Candidate, effective_rank, Res
                               short_label, visible_shadowed, written_value_notice)
 from ..context.config import (CONFIG_FIELD, CONFIG_SPECS, LOCAL_PROVIDER, PROFILE_REGISTRY, SAMPLING_ENV_KEYS,
                               USER_SCOPE_KEYS, activate_user_env_var, compaction_for, config_value, mask_api_key,
-                              legacy_memory_hints, mask_url_password, node_key_env_name, parse_token_count, profile_guards, project_dir,
-                              remove_user_env_var, resolve_config_settings, set_user_env_var, valid_env_name)
+                              mask_extra_body, legacy_memory_hints, mask_url_password, node_key_env_name, parse_token_count,
+                              profile_guards, project_dir, remove_user_env_var, resolve_config_settings,
+                              set_user_env_var, valid_env_name)
 from ..context.settings import (SCOPES, load_settings, reset_constant, reset_setting, save_constant, save_setting,
                                 settings_path_for_scope)
 from ..context.user_file import slot_for_setting
@@ -110,7 +111,8 @@ def _settings_reload_inputs(project: Any) -> tuple[tuple[Path, ...], tuple[str, 
     if workdir is None:
         return None
     try:
-        settings = load_settings(workdir, getattr(project, "home", None))
+        trusted = bool(getattr(project, "trusted", True))
+        settings = load_settings(workdir, getattr(project, "home", None), restrict_project=not trusted)
     except (OSError, ValueError):
         return None
     if settings.unreadable:
@@ -209,6 +211,8 @@ def _masked(key: str, value: Any) -> Any:
         return spec.format(value)
     if key == "base_url" and isinstance(value, str):
         return mask_url_password(value)
+    if key == "extra_body":
+        return mask_extra_body(value)
     return value
 
 
@@ -2476,6 +2480,9 @@ async def cmd_memory(app: App, args: str) -> Result | None:
         return Result()
 
     if sub_l == "rehash":
+        if bool(getattr(app.agent.config, "memory_read_only", False)):
+            c.print(Text("目前模式對記憶為唯讀（未信任工作區或 -p 預設），無法執行 /memory rehash。", style="yellow"))
+            return Result(error=True)
         for store in stores:
             label = _MEMORY_SCOPE_LABELS.get(store.scope, store.scope)
             where = _short(store.root, app.agent.scope.workdir)
@@ -2485,6 +2492,9 @@ async def cmd_memory(app: App, args: str) -> Result | None:
         return Result()
 
     if sub_l in ("show", "delete"):
+        if sub_l == "delete" and bool(getattr(app.agent.config, "memory_read_only", False)):
+            c.print(Text("目前模式對記憶為唯讀（未信任工作區或 -p 預設），無法執行 /memory delete。", style="yellow"))
+            return Result(error=True)
         try:
             words, scope = _parse_memory_scope_args(rest)
         except ValueError as e:
@@ -2853,13 +2863,40 @@ def _reload_plugins_live(app: App) -> Any:
         sync_slash_commands(app, fresh)
         if fresh.plugin_discovery is not None:
             merged_hooks = [*settings.hooks, *approved_plugin_hooks(fresh.plugin_discovery)]
-            app.agent.services.hooks.load_settings(merged_hooks)
-            if app.agent.services.mcp is not None:
+            hooks_mgr = getattr(app.agent.services, "hooks", None)
+            if hooks_mgr is not None:
+                if hasattr(hooks_mgr, "specs") and isinstance(hooks_mgr.specs, list):
+                    hooks_mgr.specs.clear()
+                if hasattr(hooks_mgr, "errors") and isinstance(hooks_mgr.errors, list):
+                    hooks_mgr.errors.clear()
+                hooks_mgr.load_settings(merged_hooks)
+            mcp_mgr = getattr(app.agent.services, "mcp", None)
+            if mcp_mgr is not None:
                 mcp_configs = dict(settings.mcp_servers)
                 for mname, mcfg in approved_plugin_mcp(fresh.plugin_discovery).items():
                     if mname not in mcp_configs:
                         mcp_configs[mname] = mcfg
-                app.agent.services.mcp.configs = mcp_configs
+                removed_servers = [name for name in list(mcp_mgr.clients) if name not in mcp_configs]
+                tools_reg = getattr(getattr(app.agent, "scope", None), "tools", None)
+                for name in removed_servers:
+                    client = mcp_mgr.clients.pop(name, None)
+                    mcp_mgr.statuses.pop(name, None)
+                    if tools_reg is not None and hasattr(tools_reg, "tools"):
+                        prefix = f"mcp__{name}__"
+                        for tname in [k for k in tools_reg.tools if k.startswith(prefix)]:
+                            tools_reg.tools.pop(tname, None)
+                    if client is not None:
+                        try:
+                            loop = asyncio.get_running_loop()
+                            loop.create_task(client.close())
+                        except RuntimeError:
+                            proc = getattr(client, "_proc", None)
+                            if proc is not None and proc.returncode is None:
+                                try:
+                                    proc.kill()
+                                except OSError:
+                                    pass
+                mcp_mgr.configs = mcp_configs
         return fresh.plugin_discovery or PluginDiscoveryResult()
     return discover_plugins(
         home=home,
@@ -2957,12 +2994,12 @@ def _plugins_remove_core(
         project_dir = (Path(workdir) / ".penna" / "plugins") if workdir is not None else None
         if scope == "project" and project_dir is not None:
             dest = project_dir
-            removed = remove_plugin_pack(words[0], dest)
+            removed = remove_plugin_pack(words[0], dest, home=home)
         else:
             dest = user_dir
-            removed = remove_plugin_pack(words[0], dest)
+            removed = remove_plugin_pack(words[0], dest, home=home)
             if not removed and project_dir is not None:
-                if remove_plugin_pack(words[0], project_dir):
+                if remove_plugin_pack(words[0], project_dir, home=home):
                     dest = project_dir
                     removed = True
     except (ValueError, PluginInstallError, OSError) as e:
@@ -2982,32 +3019,107 @@ def run_plugin_subcommand(
     *,
     home: Path | None = None,
     workdir: Path | None = None,
+    trusted: bool = False,
 ) -> int:
-    """Headless CLI entrypoint for `penna plugin [list|add|remove]` without model node or TUI."""
-    from ..context.plugins import discover_plugins
+    """Headless CLI entrypoint for `penna plugin [list|add|remove|disable|enable|trust|untrust|marketplace]`."""
+    from ..context.plugins import (
+        PluginInstallError,
+        add_marketplace,
+        discover_plugins,
+        list_marketplaces,
+        remove_marketplace,
+        set_plugin_enabled,
+        set_plugin_exec_approved,
+    )
 
     sub_l = (sub or "").strip().lower()
+    wd = workdir if workdir is not None else Path.cwd()
     if sub_l in ("", "list"):
-        wd = workdir if workdir is not None else Path.cwd()
-        settings = load_settings(wd, home=home, restrict_project=True)
+        settings = load_settings(wd, home=home, restrict_project=not trusted)
         discovery = discover_plugins(
             home=home,
             plugin_paths=settings.plugin_paths,
             disabled_plugins=settings.disabled_plugins,
             workdir=wd,
+            trusted=trusted,
+            approved_plugin_exec=settings.approved_plugin_exec,
         )
         _print_plugins_summary(console, discovery)
         return 0
     if sub_l in ("add", "install"):
-        _, err = _plugins_add_core(console, rest, home=home, workdir=workdir)
+        _, err = _plugins_add_core(console, rest, home=home, workdir=wd)
         return 1 if err else 0
     if sub_l in ("remove", "rm", "uninstall"):
-        _, err = _plugins_remove_core(console, rest, home=home, workdir=workdir)
+        _, err = _plugins_remove_core(console, rest, home=home, workdir=wd)
         return 1 if err else 0
-    if sub_l in ("-h", "--help", "help"):
-        console.print("用法：penna plugin [list | add <git 網址|owner/repo|本機資料夾> [--force] | remove <前綴>]")
+    if sub_l in ("enable", "disable"):
+        prefix = rest.strip()
+        if not prefix:
+            console.print(Text(f"用法：penna plugin {sub_l} <前綴>", style="yellow"))
+            return 1
+        set_plugin_enabled(prefix, sub_l == "enable", home=home)
+        console.print(Text(f"已{'啟用' if sub_l == 'enable' else '停用'} Plugin Pack {prefix}。", style="green"))
         return 0
-    console.print(Text(f"未知子指令 {sub!r}。用法：penna plugin [list | add <來源> [--force] | remove <前綴>]", style="yellow"))
+    if sub_l in ("trust", "untrust"):
+        prefix = rest.strip()
+        if not prefix:
+            console.print(Text(f"用法：penna plugin {sub_l} <前綴>", style="yellow"))
+            return 1
+        set_plugin_exec_approved(prefix, sub_l == "trust", home=home)
+        verb = "授權啟用" if sub_l == "trust" else "撤銷授權"
+        console.print(Text(f"已{verb} Plugin Pack {prefix} 的 bundled hooks/MCP。", style="green"))
+        return 0
+    if sub_l in ("marketplace", "mkt"):
+        msub, _, mrest = rest.strip().partition(" ")
+        msub_l = msub.lower()
+        if msub_l in ("", "list"):
+            mkts = list_marketplaces(home)
+            if not mkts:
+                console.print("尚未加入任何 Marketplace")
+            else:
+                for m in mkts:
+                    detail = f"錯誤：{m.error}" if m.error else f"{len(m.entries)} 套外掛（{m.source or m.root}）"
+                    console.print(f"· {m.name}：{detail}")
+            return 0
+        if msub_l == "add":
+            words, force = _parse_plugin_tokens(mrest)
+            if len(words) != 1:
+                console.print(Text("用法：penna plugin marketplace add <來源> [--force]", style="yellow"))
+                return 1
+            try:
+                mkt = add_marketplace(words[0], home=home, force=force)
+            except (PluginInstallError, ValueError, OSError) as exc:
+                console.print(Text(str(exc), style="red"), soft_wrap=True)
+                return 1
+            console.print(Text(f"已加入 Marketplace {mkt.name}（收錄 {len(mkt.entries)} 套外掛）", style="green"))
+            return 0
+        if msub_l in ("remove", "rm"):
+            target = mrest.strip()
+            try:
+                removed = bool(target) and remove_marketplace(target, home=home)
+            except (PluginInstallError, ValueError, OSError) as exc:
+                console.print(Text(str(exc), style="red"), soft_wrap=True)
+                return 1
+            if not removed:
+                console.print(Text(f"找不到 Marketplace {target!r}", style="yellow"))
+                return 1
+            console.print(Text(f"已移除 Marketplace {target}", style="green"))
+            return 0
+        console.print(Text(f"未知 marketplace 子指令 {msub!r}（支援 list/add/remove）", style="yellow"))
+        return 1
+    if sub_l in ("-h", "--help", "help"):
+        console.print(
+            "用法：penna plugin [list | add <來源> [--scope user|project] [--force] | remove <前綴> | "
+            "enable <前綴> | disable <前綴> | trust <前綴> | untrust <前綴> | marketplace <list|add|remove>]"
+        )
+        return 0
+    console.print(
+        Text(
+            f"未知子指令 {sub!r}。用法：penna plugin [list | add <來源> [--force] | remove <前綴> | "
+            "enable/disable/trust/untrust | marketplace]",
+            style="yellow",
+        )
+    )
     return 1
 
 
@@ -3024,7 +3136,9 @@ def _parse_plugin_install_args(rest: str) -> tuple[list[str], bool, str]:
         tok = tokens[i]
         if tok == "--force":
             force = True
-        elif tok == "--scope" and i + 1 < len(tokens):
+        elif tok == "--scope":
+            if i + 1 >= len(tokens):
+                raise ValueError("--scope 需要指定 user 或 project")
             scope = tokens[i + 1].strip().lower()
             i += 1
         elif tok.startswith("--scope="):
@@ -3160,9 +3274,12 @@ async def cmd_plugins(app: App, args: str) -> Result:
         _print_plugins_summary(app.console, discovery)
         return Result()
 
-    if sub_l == "list":
+    if sub_l in ("list", "reload"):
         discovery = _reload_plugins_live(app)
-        _print_plugins_summary(app.console, discovery)
+        if sub_l == "reload":
+            app.console.print(Text(f"已重新載入 Plugin Packs（{len(discovery.packs)} 套）。", style="green"))
+        else:
+            _print_plugins_summary(app.console, discovery)
         return Result()
 
     if sub_l in ("add", "install"):
@@ -3218,7 +3335,12 @@ async def cmd_plugins(app: App, args: str) -> Result:
             return Result()
         if msub_l in ("remove", "rm"):
             target = mrest.strip()
-            if not target or not remove_marketplace(target, home=home):
+            try:
+                removed = bool(target) and remove_marketplace(target, home=home)
+            except (PluginInstallError, ValueError, OSError) as exc:
+                app.console.print(Text(str(exc), style="red"), soft_wrap=True)
+                return Result(error=True)
+            if not removed:
                 app.console.print(Text(f"找不到 Marketplace {target!r}", style="yellow"))
                 return Result(error=True)
             app.console.print(Text(f"已移除 Marketplace {target}", style="green"))
@@ -3489,13 +3611,16 @@ def apply_config(app: App, key: str, value: Any) -> str:
     elif key == "llm_judges_enabled":
         enabled = bool(value)
         agent.reconfigure(llm_judges_enabled=enabled)
-        agent.services.hooks.prompt_hooks_enabled = enabled
-        if not enabled:
-            agent.services.hooks.prompt_runner = None
-        else:
-            from ..runtime.loop import install_hook_runners
-            install_hook_runners(agent)
-        _sync_agent_models(app, "llm_judges_enabled changed")
+        hooks_mgr = getattr(agent.services, "hooks", None)
+        if hooks_mgr is not None:
+            hooks_mgr.prompt_hooks_enabled = enabled
+            if not enabled:
+                hooks_mgr.prompt_runner = None
+            elif getattr(getattr(agent, "scope", None), "tools", None) is not None:
+                from ..runtime.loop import install_hook_runners
+                install_hook_runners(agent)
+        if getattr(getattr(agent, "scope", None), "tools", None) is not None:
+            _sync_agent_models(app, "llm_judges_enabled changed")
     elif key.startswith("repetition_"):
         pool = agent.services.model_pool
         pool.set_repetition_config(repetition_config(cfg, pool.repetition_config))
@@ -3521,7 +3646,11 @@ def _apply_and_record(app: App, key: str, value: Any, scope: str, source: str) -
 
 
 def _parse_scope(rest: str, default: str = "user") -> tuple[list[str], str]:
-    words, scope, it = [], default, iter(rest.split())
+    try:
+        tokens = shlex.split(rest, posix=False)
+    except ValueError:
+        tokens = rest.split()
+    words, scope, it = [], default, iter(tokens)
     for w in it:
         if w == "--scope":
             scope = next(it, "")
@@ -3621,8 +3750,11 @@ def change_config(app: App, key: str, raw: Any, scope: str = "user", source: str
         return ConfigChange(str(e), "red", error=True)
     workdir = app.agent.scope.workdir
     user_only = key in USER_SCOPE_KEYS
-    if user_only:
-        scope = "user"                  # 主題跟著使用者走：啟動時只讀使用者層
+    if user_only and scope != "user":
+        if key == "llm_judges_enabled" and not value:
+            pass  # 專案/本機設定允許明確關閉 llm_judges_enabled
+        else:
+            return ConfigChange(f"{key} 只能寫入使用者設定檔（--scope user），不可設定於 {scope}", "red", error=True)
     path = _scope_path(app, scope)
     try:
         saved = save_setting(key, value, scope, workdir, path=path)
@@ -3630,8 +3762,8 @@ def change_config(app: App, key: str, raw: Any, scope: str = "user", source: str
         return ConfigChange(str(e), "red", error=True)
     if not saved:
         note = _apply_and_record(app, key, value, "session", source)
-        return ConfigChange(f"{key} = {spec.format(value)}（設定檔格式異常，僅本次對話有效：{path}）{note}", "yellow",
-                            changed=True, value=value, head=f"設定檔格式異常，僅本次對話有效：{path}", live=note)
+        return ConfigChange(f"{key} = {spec.format(value)}（無法寫入設定檔，僅本次對話有效：{path}）{note}", "yellow",
+                            error=True, changed=True, value=value, head=f"無法寫入設定檔，僅本次對話有效：{path}", live=note)
     blocked = "" if user_only else written_value_notice(effective_sources(app)[key], scope,
                                                         lambda _v: spec.format(live_config_value(app, key)))
     if blocked:
@@ -3655,8 +3787,9 @@ def _config_set(app: App, rest: str) -> Result:
     if len(words) < 2:
         c.print(Text(f"請提供 {key} 的值（空字串請寫 \"\"）", style="yellow"))
         return Result(error=True)
-    raw = re.sub(r"(?:^|\s)--scope(?:=|\s+)\S*", " ", rest).strip().split(None, 1)[1]
-    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in "\"'":
+    val_tokens = words[1:]
+    raw = " ".join(val_tokens)
+    if len(val_tokens) == 1 and len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in "\"'":
         raw = raw[1:-1]
     ch = change_config(app, key, raw, scope)
     c.print(Text(ch.message, style=ch.style), soft_wrap=True)
@@ -4363,7 +4496,7 @@ def expand_inline_skills(
     # Multi-skill or mid-prompt skill expansion: render each unique skill block in order, then remaining user prompt
     blocks: list[str] = []
     for _, _, tok, sk in matched_spans:
-        key = sk.name.casefold()
+        key = sk.name
         if key in seen_names:
             continue
         seen_names.add(key)
@@ -4374,11 +4507,15 @@ def expand_inline_skills(
         project.record_skill_use(sk, via="slash")
         session.record(ev.SkillLoaded(name=sk.name, source=sk.source, path=str(sk.path), via="slash"))
 
-    # Strip matched leading /skill tokens while keeping remaining text verbatim
+    # Strip matched /skill tokens while preserving remaining newlines and leading indentation;
+    # consume one adjacent horizontal space when removing a mid-line token between two words.
     out_chars = list(line)
     for start, end, _, _ in reversed(matched_spans):
-        out_chars[start:end] = []
-    remainder = " ".join("".join(out_chars).split())
+        rm_start, rm_end = start, end
+        if rm_start > 0 and rm_end < len(out_chars) and out_chars[rm_start - 1] in (" ", "\t") and out_chars[rm_end] in (" ", "\t"):
+            rm_end += 1
+        out_chars[rm_start:rm_end] = []
+    remainder = "".join(out_chars).strip(" \t\r\n")
     if remainder:
         blocks.append(remainder)
     return "\n\n".join(blocks)

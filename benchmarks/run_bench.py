@@ -229,7 +229,8 @@ def _summarize_harness(records: list[RunMetrics]) -> dict[str, Any]:
     timeouts = sum(1 for r in records if r.timed_out)
     latencies = [r.elapsed_s for r in records]
     turns_list = [r.turns for r in records]
-    kv_pct = (100.0 * cached_toks / prompt_toks) if prompt_toks > 0 else 0.0
+    kv_denom = prompt_toks if prompt_toks >= cached_toks else (prompt_toks + cached_toks)
+    kv_pct = (100.0 * cached_toks / kv_denom) if kv_denom > 0 else 0.0
     return {
         "total": total,
         "passed": passed,

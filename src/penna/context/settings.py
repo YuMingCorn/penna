@@ -12,7 +12,8 @@ from ..permission.modes import MODE_ALIASES, UNPROMPTED_MODES
 from ..permission.rules import parse_rule
 from ..utils.file_lock import file_lock
 from ..utils.temp_files import sibling_temp
-from .config import CONFIG_SPECS, activate_user_env_var, mask_api_key, mask_url_password, node_key_env_name, penna_home, project_dir, set_user_env_var
+from .config import (CONFIG_SPECS, USER_SCOPE_KEYS, activate_user_env_var, mask_api_key, mask_url_password,
+                     node_key_env_name, penna_home, project_dir, set_user_env_var)
 from .user_file import (builtin_defaults, constant_names, generated_slots, read_baseline, read_json, record_explicit,
                         record_generated, setting_keys, slot_for_setting)
 
@@ -47,7 +48,7 @@ class ModelSettings:
 
 @dataclass(frozen=True)
 class RiskItem:
-    kind: Literal["mcp", "hook", "endpoint", "permission", "agent", "skill"]
+    kind: Literal["mcp", "hook", "endpoint", "permission", "agent", "skill", "plugins", "constants"]
     detail: str
     source: str
 
@@ -129,6 +130,9 @@ def _read_config_block(s: Settings, block: Any, path: Path, scope: str) -> None:
                 s.errors.append(f"{path}: llm_judges_enabled 只能在使用者設定檔開啟，專案設定只能關閉；已忽略")
                 continue
             s.llm_judges_enabled = bool(coerced)
+        elif key in USER_SCOPE_KEYS and scope in UNTRUSTED_SCOPES:
+            s.errors.append(f"{path}: {key} 只能在使用者設定檔設定；已忽略")
+            continue
         s.config[key] = coerced
         if key == "permission_mode" and s.config_scopes.get(key) != scope:
             s.default_mode = None       # 較低層的 permissions.defaultMode 不再生效；同一層仍是 defaultMode 優先
@@ -258,8 +262,10 @@ def _read_layer(s: Settings, data: dict[str, Any], path: Path, scope: str, workd
         if not isinstance(rules, list):
             raise SettingsFormatError(f"permissions.{key} 必須是規則清單")
         for rule in rules:
+            if not isinstance(rule, str):
+                raise SettingsFormatError(f"permissions.{key} 裡的 {rule!r} 必須是字串規則")
             try:
-                parse_rule(str(rule))
+                parse_rule(rule)
             except ValueError as e:
                 raise SettingsFormatError(f"permissions.{key} 裡的 {rule!r} 不是有效的規則（{e}）") from e
     for key, rules in lists.items():
@@ -317,7 +323,7 @@ def _read_layer(s: Settings, data: dict[str, Any], path: Path, scope: str, workd
             else:
                 s.errors.append(f"{path}: model.api_key_env 指到的環境變數 {key_env} 沒有設定")
         ctx_tok = src.get("context_tokens") or src.get("contextTokens")
-        if isinstance(ctx_tok, int) and ctx_tok > 0:
+        if isinstance(ctx_tok, int) and not isinstance(ctx_tok, bool) and ctx_tok > 0:
             _set_model_field(s, "context_tokens", ctx_tok, scope)
     m_name = model_block.get("name") or model_block.get("model") or (raw_model if isinstance(raw_model, str) else "")
     if str(m_name or "").strip():
@@ -434,7 +440,9 @@ def _strip_endpoint(block: dict[str, Any], source: str, items: list[RiskItem],
 
 
 def _is_unprompted_mode(value: Any) -> bool:
-    mode = str(value)
+    if value is None:
+        return False
+    mode = str(value).strip()
     return MODE_ALIASES.get(mode, mode) in UNPROMPTED_MODES
 
 
@@ -489,10 +497,14 @@ def _strip_project_risks(data: dict[str, Any], path: Path) -> tuple[dict[str, An
         models = dict(safe["models"])
         nodes = models.pop("nodes", None)
         for name, node in (nodes.items() if isinstance(nodes, dict) else []):
-            if isinstance(node, dict) and (url := next((node[k] for k in ("base_url", "url", "ip") if node.get(k)), "")):
-                items.append(RiskItem("endpoint", clean_detail(f"models.nodes.{name}：{url}"), source))
+            if isinstance(node, dict) and node:
+                detail = next((str(node[k]) for k in ("base_url", "url", "ip", "provider", "model") if node.get(k)), "custom")
+                items.append(RiskItem("endpoint", clean_detail(f"models.nodes.{name}：{detail}"), source))
         models.pop("routing", None)
         models.pop("fallback_order", None)
+        sampling = models.pop("sampling", None)
+        if isinstance(sampling, dict) and sampling:
+            items.append(RiskItem("endpoint", clean_detail("models.sampling"), source))
         safe["models"] = models
     return _strip_unprompted_mode(_strip_project_allow(safe, source, items), source, items), items
 
@@ -520,11 +532,12 @@ def load_settings(workdir: Path, home: Path | None = None, restrict_project: boo
                 data, skipped = _strip_project_risks(data, path)
             _read_layer(s, data, path, scope, Path(workdir))
             if restrict_project and scope in UNTRUSTED_SCOPES and raw_constants is not None:
+                skipped.append(RiskItem("constants", clean_detail("constants"), str(path)))
                 s.errors.append(f"{path}: 專案尚未受信任，constants 區塊已忽略")
             else:
                 _read_constants_block(s, raw_constants, path, scope, constant_names(generated))
             s.generated |= generated
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError, SettingsFormatError, RecursionError) as e:
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, SettingsFormatError, RecursionError, ValueError) as e:
             if isinstance(e, RecursionError):
                 e = SettingsFormatError("JSON 巢狀層數太深")
             s.errors.append(f"{path}: {e}")
@@ -542,7 +555,9 @@ def load_settings(workdir: Path, home: Path | None = None, restrict_project: boo
                 s.skipped.extend(_mcp_items(raw_mcp, str(mcp_file)))
             else:
                 _merge_mcp_servers(s, raw_mcp)
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as e:
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError) as e:
+            if isinstance(e, RecursionError):
+                e = SettingsFormatError("JSON 巢狀層數太深")
             s.errors.append(f"{mcp_file}: {e}")
     return s
 
@@ -1022,7 +1037,9 @@ def save_setting(key: str, value: Any, scope: Scope = "local", workdir: Path | N
     path = path or settings_path_for_scope(scope, workdir if workdir is not None else Path.cwd(), home)
     if key == "api_key":
         return save_endpoint_key(path, str(val), home)          # 金鑰不進任何 JSON（Q21）
-    slot = slot_for_setting(key) if scope == "user" else None
+    user_path = settings_path_for_scope("user", workdir if workdir is not None else Path.cwd(), home)
+    is_user_file = os.path.normcase(os.path.realpath(path)) == os.path.normcase(os.path.realpath(user_path))
+    slot = slot_for_setting(key) if is_user_file else None
     after = (lambda: record_explicit(path.parent, [slot.id])) if slot is not None else None   # 你選的值，升級時不動
     if key in _MODEL_BLOCK_KEYS:
         return save_local_model_settings(path, after=after, **{key: val})
@@ -1058,7 +1075,9 @@ def reset_setting(key: str, scope: Scope = "local", workdir: Path | None = None,
     if key not in CONFIG_SPECS:
         raise KeyError(key)
     path = settings_path_for_scope(scope, workdir if workdir is not None else Path.cwd(), home)
-    slot = slot_for_setting(key) if scope == "user" else None
+    user_path = settings_path_for_scope("user", workdir if workdir is not None else Path.cwd(), home)
+    is_user_file = os.path.normcase(os.path.realpath(path)) == os.path.normcase(os.path.realpath(user_path))
+    slot = slot_for_setting(key) if is_user_file else None
     default = builtin_defaults()[slot.id] if slot is not None else None
 
     def _mutate(data: dict[str, Any]) -> bool:

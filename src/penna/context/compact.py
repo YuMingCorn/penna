@@ -593,7 +593,11 @@ def _with_instruction(messages: list[dict[str, Any]], instruction: str) -> list[
     """把摘要指示接在對話後面。最後一則是 user 訊息時併進去，避免連續兩則 user 讓嚴格的 chat template（Llama/Mistral/Qwen）報錯。"""
     if messages and messages[-1].get("role") == "user":
         merged = dict(messages[-1])
-        merged["content"] = f"{merged.get('content') or ''}\n\n{instruction}"
+        content = merged.get("content")
+        if isinstance(content, list):
+            merged["content"] = [*content, {"type": "text", "text": instruction}]
+        else:
+            merged["content"] = f"{content or ''}\n\n{instruction}"
         return [*messages[:-1], merged]
     return [*messages, {"role": "user", "content": instruction}]
 
@@ -806,6 +810,13 @@ def shorten_message(message: dict[str, Any], head: int | None = None) -> dict[st
         m["content"] = without_images(m["content"])
     if isinstance(m.get("content"), str):
         m["content"] = _shorten_text(m["content"], head, head // 2)
+    elif isinstance(m.get("content"), list):
+        m["content"] = [
+            {**part, "text": _shorten_text(part["text"], head, head // 2)}
+            if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str)
+            else part
+            for part in m["content"]
+        ]
     if m.get("tool_calls"):
         calls = []
         for c in m["tool_calls"]:
@@ -840,7 +851,12 @@ def shrink_for_summary(messages: list[dict[str, Any]], max_tokens: int, *, sessi
             break
         rest = [shorten_message(m, head) for m in messages[start:]]
     if rest and rest[0].get("role") == "user":   # 不產生兩則連續的 user 訊息（嚴格的 chat template 會報錯）
-        return [{**rest[0], "content": f"{note}\n\n{rest[0].get('content') or ''}"}, *rest[1:]]
+        first_content = rest[0].get("content")
+        if isinstance(first_content, list):
+            merged_content: Any = [{"type": "text", "text": note}, *first_content]
+        else:
+            merged_content = f"{note}\n\n{first_content or ''}"
+        return [{**rest[0], "content": merged_content}, *rest[1:]]
     return [{"role": "user", "content": note}, *rest]
 
 

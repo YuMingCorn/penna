@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from functools import partial
+import math
 import os
 import time
 from collections.abc import Awaitable, Callable, Sequence
@@ -252,18 +253,24 @@ def _parse_provider(where: str, raw: Any, errors: list[str]) -> str:
 def _parse_timeout(where: str, raw: Any, errors: list[str]) -> float | None:
     if raw in (None, ""):
         return None
+    if isinstance(raw, bool):
+        errors.append(f"{where}：timeout_s 需要大於 0 的秒數，收到 {raw!r}")
+        return None
     try:
         value = float(raw)
     except (TypeError, ValueError):
         value = 0.0
-    if value <= 0:
-        errors.append(f"{where}：timeout_s 需要大於 0 的秒數，收到 {raw!r}")
+    if not math.isfinite(value) or value <= 0:
+        errors.append(f"{where}：timeout_s 需要大於 0 的有限秒數，收到 {raw!r}")
         return None
     return value
 
 
 def _parse_context_tokens(where: str, raw: Any, errors: list[str]) -> int:
     if raw in (None, ""):
+        return 0
+    if isinstance(raw, bool):
+        errors.append(f"{where}：context_tokens 需要整數，收到 {raw!r}；視為未設定")
         return 0
     try:
         return int(raw)
@@ -273,9 +280,12 @@ def _parse_context_tokens(where: str, raw: Any, errors: list[str]) -> int:
 
 
 def _node_temperature(raw: Any, default: float) -> float:
-    """節點的 temperature；不是數字就用預設值。錯誤訊息由 _parse_sampling 報（它用 /config 同一套規則驗證 temperature）。"""
+    """節點的 temperature；不是有限數字就用預設值。錯誤訊息由 _parse_sampling 報（它用 /config 同一套規則驗證 temperature）。"""
+    if isinstance(raw, bool):
+        return float(default)
     try:
-        return float(default if raw is None else raw)
+        val = float(default if raw is None else raw)
+        return val if math.isfinite(val) else float(default)
     except (TypeError, ValueError):
         return float(default)
 

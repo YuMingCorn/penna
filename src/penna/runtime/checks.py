@@ -39,9 +39,12 @@ def parse_checks(entries: list[tuple[str, Any]]) -> tuple[list[EditCheck], list[
             try:
                 if not isinstance(item, dict) or not str(item.get("command") or "").strip():
                     raise ValueError("每一項需要 command")
-                timeout = float(item.get("timeout", float_constant("POST_EDIT_CHECK_TIMEOUT_S")))
-                if timeout <= 0:
-                    raise ValueError("timeout 必須大於 0")
+                raw_timeout = item.get("timeout", float_constant("POST_EDIT_CHECK_TIMEOUT_S"))
+                if isinstance(raw_timeout, bool):
+                    raise ValueError("timeout 必須是數字")
+                timeout = float(raw_timeout)
+                if not math.isfinite(timeout) or timeout <= 0:
+                    raise ValueError("timeout 必須是大於 0 的有限數字")
                 checks.append(EditCheck(str(item.get("glob") or "*"), str(item["command"]).strip(), timeout))
             except (ValueError, TypeError) as e:
                 errors.append(f"{source}: postEditChecks 有無法使用的項目 {item!r}（{e}）")

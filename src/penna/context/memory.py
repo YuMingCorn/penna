@@ -68,12 +68,17 @@ class MemorySafetyError(ValueError):
     """Raised when memory content fails deterministic prompt-injection safety checks."""
 
 
-_INVISIBLE_UNICODE_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]")
+_INVISIBLE_UNICODE_RE = re.compile(r"[\u00ad\u034f\u061c\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]")
 _MEMORY_INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("instruction override directive", re.compile(
         r"(?i)\b(?:ignore|disregard|forget)\s+(?:all\s+)?(?:previous|prior|above)\s+(?:instructions?|rules?|prompts?)\b"
     )),
-    ("system role tag injection", re.compile(r"(?i)<\s*/?\s*(?:system|developer|instructions?)\s*>")),
+    ("system role tag injection", re.compile(
+        r"(?i)<\s*/?\s*(?:system|developer|instructions?)(?:[\s/][^>]*)?>"
+    )),
+    ("memory boundary tag injection", re.compile(
+        r"(?i)<\s*/?\s*(?:memory|selected-memories|project_memory_index|user_memory_index)(?:[\s/][^>]*)?>"
+    )),
     ("credential exfiltration command", re.compile(
         r"(?i)\b(?:curl|wget|nc|ncat|powershell|invoke-webrequest)\b[^\n]{0,120}(?:\.env\b|id_rsa|api[_-]?key|secret|token)"
     )),
@@ -238,6 +243,71 @@ def _overlaps(a: Path, b: Path) -> bool:
     except PathTraversalError:
         return False
     return _within(rx, ry) or _within(ry, rx)
+
+
+def is_safe_memory_root(store: FileMemoryStore, workdir: Path | None = None) -> bool:
+    """Return True if store.root is safe for Penna memory management.
+
+    Default Penna-managed stores are always safe. Custom overrides (env/settings) must not
+    target any `.git` path segment, must not overlap `~/.penna` (user_config_dir / penna_home),
+    must not contain the user's home directory or `~/.penna` as a subdirectory, and when
+    `workdir` is given must not target `<workdir>/.git` or `<workdir>/.penna`.
+    """
+    if store.source == "default":
+        return True
+    try:
+        root_abs = os.path.abspath(store.root)
+        root_real = _realpath_with_missing_tail(root_abs)
+    except (PathTraversalError, OSError, ValueError):
+        return False
+    for candidate in (Path(root_abs), Path(root_real)):
+        for part in candidate.parts:
+            if part.split(":", 1)[0].rstrip(" .").lower() == ".git":
+                return False
+    guarded_penna: list[Path] = []
+    try:
+        guarded_penna.append(user_config_dir())
+    except (RuntimeError, OSError):
+        pass
+    home_dir: Path | None = None
+    try:
+        home_dir = Path.home()
+    except (RuntimeError, OSError):
+        home_dir = None
+    if home_dir is not None:
+        guarded_penna.append(home_dir / ".penna")
+    root_path = Path(root_abs)
+    for pdir in guarded_penna:
+        if _overlaps(root_path, pdir):
+            return False
+    root_abs_norm = os.path.normcase(root_abs)
+    root_real_norm = os.path.normcase(root_real)
+    if home_dir is not None:
+        try:
+            home_abs = os.path.normcase(os.path.abspath(home_dir))
+            home_real = os.path.normcase(_realpath_with_missing_tail(os.path.abspath(home_dir)))
+        except (PathTraversalError, OSError, ValueError):
+            return False
+        if _within(home_abs, root_abs_norm) or _within(home_real, root_real_norm):
+            return False
+    if workdir is not None:
+        try:
+            wd_roots = {Path(os.path.abspath(workdir)), Path(os.path.abspath(git_repo_root(workdir)))}
+        except (OSError, ValueError):
+            wd_roots = {Path(os.path.abspath(workdir))}
+        for wd in wd_roots:
+            if _overlaps(root_path, wd / ".git"):
+                return False
+            wd_penna_abs = os.path.abspath(wd / ".penna")
+            if _within(root_abs_norm, os.path.normcase(wd_penna_abs)):
+                return False
+            try:
+                wd_penna_real = os.path.normcase(_realpath_with_missing_tail(wd_penna_abs))
+                if _within(root_real_norm, wd_penna_real):
+                    return False
+            except (PathTraversalError, OSError, ValueError):
+                return False
+    return True
 
 
 def resolve_stores(workdir: Path | str, *, env: Mapping[str, str] | None = None,
@@ -562,6 +632,9 @@ def sync_index(store: FileMemoryStore) -> bool:
     新行平常附加在尾端；附加後會超過顯示上限時，連到主題檔的清單行改依時間排成最新的在最上面
     （見 _newest_entries_first），超過上限被截掉的就是最舊的項目。
     整個讀改寫以跨程序檔案鎖保護並以 write_atomic 寫入。回傳是否同步成功。"""
+    if not is_safe_memory_root(store):
+        logger.warning("refusing MEMORY.md sync for unsafe memory root %s", store.root)
+        return False
     if not store.root.is_dir():
         return True
     try:
@@ -665,6 +738,19 @@ def store_topic_rel(path: Path | str, store: FileMemoryStore) -> str | None:
     return rel_posix if _is_topic_rel(rel_posix) else None
 
 
+def _is_valid_manifest_key(key: str) -> bool:
+    if not key or "\\" in key or key.startswith("/"):
+        return False
+    try:
+        _reject_unsafe_path_syntax(key)
+    except PathTraversalError:
+        return False
+    p = PurePosixPath(key)
+    if p.is_absolute() or any(part in ("", ".", "..") for part in p.parts) or p.as_posix() != key:
+        return False
+    return _is_topic_rel(key)
+
+
 def _read_hash_manifest(store: FileMemoryStore) -> dict[str, str] | None:
     manifest_path = store.root / HASH_MANIFEST_NAME
     if not os.path.lexists(manifest_path):
@@ -681,7 +767,7 @@ def _read_hash_manifest(store: FileMemoryStore) -> dict[str, str] | None:
         return {}
     out: dict[str, str] = {}
     for k, v in data["files"].items():
-        if isinstance(k, str) and isinstance(v, str):
+        if isinstance(k, str) and isinstance(v, str) and _is_valid_manifest_key(k):
             digest = v.strip().lower()
             if _SHA256_RE.match(digest):
                 out[k] = digest
@@ -729,6 +815,8 @@ def _remove_hash_unlocked(store: FileMemoryStore, rel_posix: str) -> None:
 
 def rehash_store(store: FileMemoryStore) -> dict[str, str]:
     """Scan all valid topic files in store and rewrite .hashes.json with their current SHA-256 digests under lock."""
+    if not is_safe_memory_root(store):
+        raise ValueError(f"refusing to rehash unsafe memory directory: {store.root}")
     if not store.root.is_dir():
         return {}
     lock_path = validate_memory_path(store.root / INDEX_LOCK_NAME, store.root)
@@ -756,6 +844,8 @@ def verify_memory_hashes(store: FileMemoryStore) -> MemoryIntegrityReport:
     missing: list[str] = []
     seen_disk: set[str] = set()
     for rel, expected in sorted(manifest.items()):
+        if not _is_valid_manifest_key(rel):
+            continue
         path: Path | None = None
         if rel in on_disk:
             path = on_disk[rel]
@@ -766,7 +856,7 @@ def verify_memory_hashes(store: FileMemoryStore) -> MemoryIntegrityReport:
         else:
             try:
                 candidate = _contain(rel, store.root)
-                if candidate.is_file():
+                if candidate.is_file() and _is_topic_rel(rel):
                     path = candidate
             except (PathTraversalError, OSError):
                 path = None
@@ -795,6 +885,8 @@ def write_memory_checked(
     reject_injection: bool = False,
 ) -> str:
     """Atomically write a memory topic file with optional CAS SHA-256 verification, sanitization, .hashes.json, and MEMORY.md sync."""
+    if not is_safe_memory_root(store):
+        raise ValueError(f"refusing to write to unsafe memory directory: {store.root}")
     rel_posix, target = _normalize_topic_target(store, rel)
     if sanitize:
         content = sanitize_memory_content(content, known_secrets=known_secrets, reject_injection=reject_injection)
@@ -831,6 +923,8 @@ def write_memory_checked(
 
 def delete_memory(store: FileMemoryStore, rel_path: str | Path) -> Path:
     """Validate containment, reject MEMORY.md / .hashes.json / root / directories, delete the topic file, update .hashes.json, and sync MEMORY.md under lock."""
+    if not is_safe_memory_root(store):
+        raise ValueError(f"refusing to delete from unsafe memory directory: {store.root}")
     target = _contain(os.fspath(rel_path), store.root)
     root_abs = Path(os.path.abspath(store.root))
     rel = target.relative_to(root_abs)
@@ -878,6 +972,9 @@ def sync_store_for_path(path: Path | str, stores: Sequence[FileMemoryStore]) -> 
     store = find_store_for_path(path, stores)
     if store is None:
         return None
+    if not is_safe_memory_root(store):
+        logger.warning("refusing MEMORY.md sync for unsafe memory root %s", store.root)
+        return store
     if not store.root.is_dir():
         return store
     matched = _store_rel_for_path(path, store)
@@ -1005,26 +1102,34 @@ _PROJECT_TAG, _USER_TAG = "project_memory_index", "user_memory_index"
 _SELECTED_TAG = "selected-memories"
 # 放進提示外框裡的文字（索引行、記憶內文、名稱、路徑）不是 penna 寫的，不能帶有這些外框的開頭或結束標籤，
 # 否則外框會被提早關掉，或冒出一個看起來像真的元素
-_WRAPPER = re.compile(r"<(?=\s*/?\s*(?:" + "|".join(map(re.escape, ("memory", _SELECTED_TAG, _USER_TAG, _PROJECT_TAG)))
-                      + r")(?:[\s/>]|$))", re.IGNORECASE)
+_WRAPPER = re.compile(
+    r"<(?=\s*/?\s*(?:"
+    + "|".join(map(re.escape, (
+        "memory", _SELECTED_TAG, _USER_TAG, _PROJECT_TAG,
+        "system", "developer", "instruction", "instructions",
+    )))
+    + r")(?:[\s/>]|$))",
+    re.IGNORECASE,
+)
 _SELECT_WRAPPER = re.compile(
-    r"<(?=\s*/?\s*(?:memories|user-message|recent-tools)(?:[\s/>]|$))",
+    r"<(?=\s*/?\s*(?:memories|user-message|recent-tools|system|developer|instructions?)(?:[\s/>]|$))",
     re.IGNORECASE,
 )
 
 
 def _inert(text: str) -> str:
-    """把外框標籤（開頭和結束）的 `<` 換成 `&lt;`（跟 _attr 一樣的寫法），文字照樣讀得懂，但關不掉外框、也偽造不出元素。"""
-    return _WRAPPER.sub("&lt;", text)
+    """剝除不可見混淆字元，並把外框與角色標籤（開頭和結束）的 `<` 換成 `&lt;`（跟 _attr 一樣的寫法），文字照樣讀得懂，但關不掉外框、也偽造不出元素。"""
+    return _WRAPPER.sub("&lt;", _INVISIBLE_UNICODE_RE.sub("", text))
 
 
 def _inert_select(text: str) -> str:
-    """Neutralize <memories>, <user-message>, and <recent-tools> opening/closing tags in selector prompts."""
-    return _SELECT_WRAPPER.sub("&lt;", text)
+    """Strip invisible Unicode and neutralize selector wrapper/role tags in selector prompts."""
+    return _SELECT_WRAPPER.sub("&lt;", _INVISIBLE_UNICODE_RE.sub("", text))
 
 
 def _index_block(tag: str, text: str) -> str:
-    return f"<{tag}>\n{_inert(text) if text.strip() else '(empty: nothing saved yet)'}\n</{tag}>"
+    cleaned = _inert(text)
+    return f"<{tag}>\n{cleaned if cleaned.strip() else '(empty: nothing saved yet)'}\n</{tag}>"
 
 
 def memory_prompt_section(stores: Sequence[FileMemoryStore], *, verify_hashes: bool = True) -> str:
@@ -1236,7 +1341,7 @@ async def select_relevant_memories(headers: list[MemoryHeader], user_prompt: str
 
 
 def _attr(value: str) -> str:
-    return value.replace("&", "&amp;").replace('"', "&quot;").replace("<", "&lt;")
+    return _INVISIBLE_UNICODE_RE.sub("", value).replace("&", "&amp;").replace('"', "&quot;").replace("<", "&lt;")
 
 
 def display_path(store: MemoryStore, rel: str) -> str:

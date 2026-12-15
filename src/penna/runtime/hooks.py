@@ -431,7 +431,13 @@ class HookDispatcher:
                         self.errors.append(f"{source}: {event} 的群組必須是物件，收到 {group!r}")
                         continue
                     matcher = str(group.get("matcher") or "")
-                    for h in group.get("hooks") or []:
+                    raw_hooks = group.get("hooks")
+                    if raw_hooks is None:
+                        continue
+                    if not isinstance(raw_hooks, list):
+                        self.errors.append(f"{source}: {event} 的 hooks 欄位必須是清單，收到 {type(raw_hooks).__name__}")
+                        continue
+                    for h in raw_hooks:
                         try:
                             if not isinstance(h, dict):
                                 raise ValueError("hook 條目必須是物件")

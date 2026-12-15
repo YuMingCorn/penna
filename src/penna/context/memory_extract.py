@@ -38,6 +38,7 @@ from .memory import (
     _inert,
     delete_memory,
     file_sha256,
+    is_safe_memory_root,
     iter_topic_files,
     write_memory_checked,
 )
@@ -574,6 +575,9 @@ class MemoryExtractor:
         if project_store is None:
             self._record_outcome(boundary, "no_project_store")
             return ExtractionResult(boundary, self.watermark, self.watermark, skipped_reason="no_project_store")
+        if not is_safe_memory_root(project_store):
+            self._record_outcome(boundary, "unsafe_memory_root")
+            return ExtractionResult(boundary, self.watermark, self.watermark, skipped_reason="unsafe_memory_root")
         if total < self.watermark:
             self._generation += 1
             self.watermark = 0
@@ -805,6 +809,8 @@ async def consolidate_project_store(
     """Run a zero-tool consolidation pass over a project Memory Store to merge duplicates and prune stale notes."""
     if store.scope != "project":
         raise ValueError("consolidate_project_store only accepts project-scope stores")
+    if not is_safe_memory_root(store):
+        return ConsolidationResult(skipped_reason="unsafe_memory_root")
     if model is None and (pool is None or not pool.is_configured):
         return ConsolidationResult(skipped_reason="no_model")
     topic_files = iter_topic_files(store)

@@ -257,11 +257,11 @@ def reference_risk_kinds(doc: dict) -> set[str]:
     if any((doc.get("config") or {}).get(key) for key in ("base_url", "api_key", "model")):
         kinds.add("endpoint")
     if (doc.get("permissions") or {}).get("allow") or any(
-            str((doc.get(block) or {}).get(key)) in ("bypassPermissions", "bypass", "auto")
+            str((doc.get(block) or {}).get(key) or "").strip() in ("bypassPermissions", "bypass", "auto", "acceptEdits")
             for block, key in (("permissions", "defaultMode"), ("config", "permission_mode"))):
         kinds.add("permission")
     nodes = (doc.get("models") or {}).get("nodes") or {}
-    if any(next((node[k] for k in ("base_url", "url", "ip") if node.get(k)), "") for node in nodes.values()):
+    if any(isinstance(node, dict) and node for node in nodes.values()) or bool((doc.get("models") or {}).get("sampling")):
         kinds.add("endpoint")
     return kinds
 

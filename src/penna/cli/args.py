@@ -75,11 +75,16 @@ def parse_args(argv=None) -> argparse.Namespace:
         ns = p.parse_args(raw[:sub_idx])
         rest, it = [], iter(raw[sub_idx + 1:])
         for a in it:
-            if a == "--trust":
+            is_config_set_value = (
+                sub_name in ("config", "settings")
+                and len(rest) == 2
+                and rest[0].lower() == "set"
+            )
+            if not is_config_set_value and a == "--trust":
                 ns.trust = True
-            elif a == "--workdir":
+            elif not is_config_set_value and a == "--workdir":
                 ns.workdir = next(it, None)
-            elif a.startswith("--workdir="):
+            elif not is_config_set_value and a.startswith("--workdir="):
                 ns.workdir = a.split("=", 1)[1]
             else:
                 rest.append(a)

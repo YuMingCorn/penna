@@ -313,6 +313,11 @@ def discover_skills(workdir: Path, home: Path | None = None, extra: Iterable[Pat
                 name = f"{group}:{leaf_name}" if ":" not in leaf_name else leaf_name
             else:
                 name = leaf_name
+            if is_project_source and ":" in name:
+                prefix_part = name.split(":", 1)[0].strip()
+                if prefix_part.casefold() in plugin_prefixes_folded:
+                    errors.append(f"{md}: 專案 Skill 名稱 {name!r} 不可冒用已安裝外掛前綴 {prefix_part!r}，已略過")
+                    continue
             desc = meta.get("description", "")
             if not desc:
                 errors.append(f"{md}: frontmatter 缺少 description，已略過")
@@ -577,7 +582,7 @@ class ProjectContext:
                  *(md for d, _ in skill_roots(self.workdir, self.home, extra, trusted=self.trusted,
                                               include_bundled=self.include_bundled) for md in skill_files(d))]
         if self.include_plugins:
-            files.extend(plugin_stamp_paths(home=self.home, plugin_paths=p_paths))
+            files.extend(plugin_stamp_paths(home=self.home, plugin_paths=p_paths, workdir=self.workdir, trusted=self.trusted))
         out = []
         for p in files:
             try:
@@ -656,10 +661,13 @@ class ProjectContext:
                 out.append(Block(f"Skill 清單（{len(listed_skills(self.skills, tool_names=names))} 個）", skills))
         if include_memory and self.memory_stores:
             # Read-only snapshot when MEMORY.md already exists to avoid cross-process lock contention at startup.
-            for store in self.memory_stores:
+            from .memory import is_safe_memory_root
+            safe_stores = tuple(s for s in self.memory_stores if is_safe_memory_root(s, self.workdir))
+            for store in safe_stores:
                 if store.root.is_dir() and not (store.root / "MEMORY.md").is_file():
                     sync_index(store)
-            out.append(Block("記憶", memory_prompt_section(self.memory_stores, verify_hashes=False)))
+            if safe_stores:
+                out.append(Block("記憶", memory_prompt_section(safe_stores, verify_hashes=True)))
         return out
 
     def instruction_sizes(self) -> list[tuple[str, str]]:
