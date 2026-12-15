@@ -198,7 +198,7 @@ def test_project_shell_rows_maps_running_done_failed_and_dismissed():
     failed_job = SimpleNamespace(
         id="bg_3", command="make build", agent="lead", done=True,
         proc=SimpleNamespace(returncode=2), monitor=None,
-        started_at=t_wall - 50.0, finished_at=t_wall - 45.0, output="err\n",
+        started_at=t_wall - 12.0, finished_at=t_wall - 4.0, output="err\n",
     )
     jobs = {"bg_1": running_job, "bg_2": done_job, "bg_3": failed_job}
     cache: dict[str, tuple[float, float | None]] = {}
@@ -210,15 +210,15 @@ def test_project_shell_rows_maps_running_done_failed_and_dismissed():
     assert by_id["bg_2"].status == DONE and by_id["bg_2"].stoppable is False
     assert by_id["bg_3"].status == FAILED and "exit 2" in by_id["bg_3"].activity
 
-    # After DONE_VISIBLE_S, done_job expires while failed_job persists
-    later = project_shell_rows(jobs, t_mono + DONE_VISIBLE_S + 2.0, mono_times=cache, wall_now=t_wall + DONE_VISIBLE_S + 2.0)
-    assert {r.name for r in later} == {"bg_1", "bg_3"}
-
-    # Dismissing failed_job removes it
+    # Dismissing failed_job before expiry removes it immediately
     after_dismiss = project_shell_rows(
-        jobs, t_mono + DONE_VISIBLE_S + 2.0, dismissed={"bg_3"}, mono_times=cache, wall_now=t_wall + DONE_VISIBLE_S + 2.0,
+        jobs, t_mono, dismissed={"bg_3"}, mono_times=cache, wall_now=t_wall,
     )
-    assert {r.name for r in after_dismiss} == {"bg_1"}
+    assert {r.name for r in after_dismiss} == {"bg_1", "bg_2"}
+
+    # After DONE_VISIBLE_S, both done_job and failed_job auto-fade
+    later = project_shell_rows(jobs, t_mono + DONE_VISIBLE_S + 2.0, mono_times=cache, wall_now=t_wall + DONE_VISIBLE_S + 2.0)
+    assert {r.name for r in later} == {"bg_1"}
 
 
 # ---- 2. <kind>:<model> format & 80-col narrow truncation -------------------
@@ -274,18 +274,13 @@ def test_system_activity_3s_auto_collapse_and_failure_retention_until_next_turn_
     names_3s = {r.name for r in reg.snapshot(t0 + SYSTEM_DONE_VISIBLE_S + 0.1)}
     assert names_3s == {"main", "mem-1", "sub1", "sub2"}
 
-    # Even far in the future (100s): FAILED system activity and FAILED subagent stay, DONE subagent expired after 30s
-    names_100s = {r.name for r in reg.snapshot(t0 + 100.0)}
-    assert names_100s == {"main", "mem-1", "sub2"}
+    # Past DONE_VISIBLE_S (10s): both DONE and FAILED long-lived subagents auto-fade; FAILED system activity stays until next turn
+    names_after_fade = {r.name for r in reg.snapshot(t0 + DONE_VISIBLE_S + 1.0)}
+    assert names_after_fade == {"main", "mem-1"}
 
-    # Next user turn clears FAILED system activities ONLY (long-lived FAILED subagent remains until manual clear)
+    # Next user turn clears FAILED system activities
     reg.clear_failed_system_activities()
-    names_after_turn = {r.name for r in reg.snapshot(t0 + 100.0)}
-    assert names_after_turn == {"main", "sub2"}
-
-    # Manual clear removes FAILED subagent too
-    reg.clear("sub2")
-    assert {r.name for r in reg.snapshot(t0 + 100.0)} == {"main"}
+    assert {r.name for r in reg.snapshot(t0 + DONE_VISIBLE_S + 1.0)} == {"main"}
 
 
 def test_cancel_activity_invokes_cancel_fn_and_transitions_cleanly():

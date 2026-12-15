@@ -386,7 +386,7 @@ def project_shell_rows(
         else:
             status = FAILED
 
-        if status in (DONE, STOPPED) and fin_m is not None and now - fin_m > DONE_VISIBLE_S:
+        if status in (DONE, STOPPED, FAILED) and fin_m is not None and now - fin_m > DONE_VISIBLE_S:
             continue
 
         elapsed = max(0.0, (fin_m if fin_m is not None else now) - start_m)
@@ -1288,8 +1288,28 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
                     return raw.splitlines() if raw else ["（尚無輸出內容）"]
                 return app.agent.services.agent_registry.transcript(name)
 
+            tasks_all_done_since: float | None = None
+            tasks_done_dismissed = False
+
+            def _mark_tasks_turn_boundary() -> None:
+                nonlocal tasks_done_dismissed
+                if tasks_all_done_since is not None:
+                    tasks_done_dismissed = True
+
             def _build_tasks(width: int) -> list[Text]:
-                return task_list_lines(_get_tasks(), width)
+                nonlocal tasks_all_done_since, tasks_done_dismissed
+                from .task_list import TASK_DONE_GRACE_S, all_tasks_completed
+
+                tasks = _get_tasks()
+                if all_tasks_completed(tasks):
+                    now_m = time.monotonic()
+                    if tasks_all_done_since is None:
+                        tasks_all_done_since = now_m
+                    hide = tasks_done_dismissed or (now_m - tasks_all_done_since >= TASK_DONE_GRACE_S)
+                    return task_list_lines(tasks, width, hide_completed=hide)
+                tasks_all_done_since = None
+                tasks_done_dismissed = False
+                return task_list_lines(tasks, width)
 
             if screen is None:
                 renderer.status_fn = _build_status
@@ -1441,6 +1461,8 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
             line = (line or "").strip()
             if not line and not woken:
                 continue
+            if interactive_tty and not woken:
+                _mark_tasks_turn_boundary()
             if line.startswith("/"):
                 should_exit, _ = await run_command(line)
                 if should_exit:

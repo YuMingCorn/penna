@@ -12,7 +12,7 @@ from typing import Any, Callable
 from . import events as ev
 from .usage import UsageTracker
 
-DONE_VISIBLE_S = 30.0
+DONE_VISIBLE_S = 10.0
 SYSTEM_DONE_VISIBLE_S = 3.0
 KEEP_FINISHED = 20             # 完成／停止的 agent 最多留這麼多筆（給 Ctrl+O 展開）；更舊的整筆刪掉，不會越積越多
 LOG_LIMIT = 400                 # 每個 agent 最多留這麼多行逐字稿（Enter 全螢幕看）
@@ -249,12 +249,13 @@ class AgentRegistry:
                 self.finish(entry.name, status)
         rows: list[AgentRow] = []
         for entry in sorted(self._entries.values(), key=lambda x: (x.name != MAIN, x.started)):
-            if entry.status in (DONE, STOPPED) and entry.finished is not None:
-                if entry.long_lived:
+            if entry.finished is not None:
+                if entry.long_lived and entry.status in (DONE, STOPPED, FAILED):
                     if now - entry.finished > DONE_VISIBLE_S:
                         continue
-                elif now - entry.finished >= SYSTEM_DONE_VISIBLE_S:
-                    continue
+                elif not entry.long_lived and entry.status in (DONE, STOPPED):
+                    if now - entry.finished >= SYSTEM_DONE_VISIBLE_S:
+                        continue
             end = entry.finished if entry.finished is not None else now
             own = entry.usage.total if entry.usage is not None else None
             rows.append(AgentRow(

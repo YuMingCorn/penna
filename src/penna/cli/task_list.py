@@ -10,10 +10,17 @@ from rich.cells import cell_len
 from rich.text import Text
 
 MAX_TASKS = 5
+TASK_DONE_GRACE_S = 5.0
 INDENT = "  "
 _DONE, _ACTIVE = "completed", "in_progress"
 _SKIP = frozenset({"cancelled"})        # 取消的任務不列
 _PRIORITY = {_ACTIVE: 0, "completed": 2}  # 其餘（待辦、阻塞、需處理）排中間
+
+
+def all_tasks_completed(tasks: Sequence[Any] | None) -> bool:
+    """True when at least one non-cancelled task exists and every non-cancelled task is completed."""
+    live = [t for t in (tasks or []) if getattr(t, "status", "") not in _SKIP]
+    return bool(live) and all(getattr(t, "status", "") == _DONE for t in live)
 
 
 def _order(task: Any) -> tuple[int, int]:
@@ -42,11 +49,13 @@ def _line(task: Any, width: int) -> Text:
     return line
 
 
-def task_list_lines(tasks: Sequence[Any] | None, width: int) -> list[Text]:
-    """沒有任務（或只有已取消的）回傳 []，整個清單隱藏。顯示時依「進行中、待辦、完成」挑前 5 項，再照 id 排；
-    其餘收成最後一行「… +N」。"""
+def task_list_lines(tasks: Sequence[Any] | None, width: int, *, hide_completed: bool = False) -> list[Text]:
+    """沒有任務（或只有已取消的）回傳 []，整個清單隱藏。全數完成且 hide_completed=True 時自動收合。
+    顯示時依「進行中、待辦、完成」挑前 5 項，再照 id 排；其餘收成最後一行「… +N」。"""
     live = [t for t in (tasks or []) if getattr(t, "status", "") not in _SKIP]
     if not live:
+        return []
+    if hide_completed and all(getattr(t, "status", "") == _DONE for t in live):
         return []
     picked = sorted(live, key=_order)[:MAX_TASKS]
     picked.sort(key=lambda t: (int(str(t.id)) if str(t.id).isdigit() else 10 ** 9))
