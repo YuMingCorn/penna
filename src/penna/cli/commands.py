@@ -2906,16 +2906,22 @@ def _print_plugins_summary(console: Console, discovery: Any) -> None:
             console.print(Text(f"· [{n.code}] {n.message}", style=style), soft_wrap=True)
 
 
-def _plugins_add_core(console: Console, rest: str, *, home: Path | None = None) -> tuple[Any | None, bool]:
+def _plugins_add_core(
+    console: Console,
+    rest: str,
+    *,
+    home: Path | None = None,
+    workdir: Path | None = None,
+) -> tuple[Any | None, bool]:
     from ..context.plugins import PluginInstallError, default_plugins_dir, install_plugin_pack
 
     try:
-        words, force = _parse_plugin_tokens(rest)
+        words, force, scope = _parse_plugin_install_args(rest)
         if len(words) != 1:
             console.print(Text(PLUGINS_USAGE, style="yellow"))
             return None, True
-        dest = default_plugins_dir(home)
-        pack = install_plugin_pack(words[0], dest, force=force)
+        dest = (Path(workdir) / ".penna" / "plugins") if (scope == "project" and workdir is not None) else default_plugins_dir(home)
+        pack = install_plugin_pack(words[0], dest, force=force, home=home)
     except (ValueError, PluginInstallError, OSError) as e:
         console.print(Text(str(e), style="red"), soft_wrap=True)
         return None, True
@@ -2982,19 +2988,21 @@ def run_plugin_subcommand(
 
     sub_l = (sub or "").strip().lower()
     if sub_l in ("", "list"):
-        settings = load_settings(workdir if workdir is not None else Path.cwd(), home=home, restrict_project=True)
+        wd = workdir if workdir is not None else Path.cwd()
+        settings = load_settings(wd, home=home, restrict_project=True)
         discovery = discover_plugins(
             home=home,
             plugin_paths=settings.plugin_paths,
             disabled_plugins=settings.disabled_plugins,
+            workdir=wd,
         )
         _print_plugins_summary(console, discovery)
         return 0
-    if sub_l == "add":
-        _, err = _plugins_add_core(console, rest, home=home)
+    if sub_l in ("add", "install"):
+        _, err = _plugins_add_core(console, rest, home=home, workdir=workdir)
         return 1 if err else 0
-    if sub_l in ("remove", "rm"):
-        _, err = _plugins_remove_core(console, rest, home=home)
+    if sub_l in ("remove", "rm", "uninstall"):
+        _, err = _plugins_remove_core(console, rest, home=home, workdir=workdir)
         return 1 if err else 0
     if sub_l in ("-h", "--help", "help"):
         console.print("用法：penna plugin [list | add <git 網址|owner/repo|本機資料夾> [--force] | remove <前綴>]")

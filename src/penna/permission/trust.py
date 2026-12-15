@@ -21,7 +21,8 @@ ENDPOINT_ENV_KEYS = (*MODEL_ENDPOINT_ENV_KEYS, *HTTPX_TRUST_ENV_KEYS)
 RISK_LABELS = {"hook": "會自動執行的 hook 或檢查指令", "mcp": "會啟動的 MCP 伺服器", "endpoint": "改掉模型端點的設定",
                "permission": "讓 penna 不經詢問就動手的 allow 規則，或 bypassPermissions、auto 權限模式",
                "agent": "專案的具名 agent 定義（自訂系統提示、工具與權限模式）",
-               "skill": "專案的 Skill 定義（可注入工作流程指示與腳本）"}
+               "skill": "專案的 Skill 定義（可注入工作流程指示與腳本）",
+               "plugins": "專案的 Plugin 擴充套件（可注入 Skill、Agent、Hook 與 MCP）"}
 
 
 class Trust(str, Enum):
@@ -105,7 +106,28 @@ def scan_workspace_risks(workdir: Path | str, *, home: Path | None = None,
         items.extend(_env_endpoint_items(env_file))
     items.extend(_agent_def_items(root, home))
     items.extend(_skill_items(root, home))
+    items.extend(_plugin_items(root, home))
     return WorkspaceRiskSummary(root, tuple(items))
+
+
+def _plugin_items(root: Path, home: Path | None) -> list[RiskItem]:
+    """專案的 .penna/plugins/ 包含可注入的 skill、agent、hooks 或 MCP，必須經過工作區信任閘門。"""
+    proj_plugins = project_dir(root) / "plugins"
+    if not proj_plugins.is_dir():
+        return []
+    try:
+        if _resolved_key(proj_plugins) == _resolved_key(penna_home(home) / "plugins"):
+            return []
+    except OSError:
+        pass
+    items: list[RiskItem] = []
+    try:
+        entries = sorted(p for p in proj_plugins.iterdir() if p.is_dir() and not p.name.startswith("."))
+    except OSError:
+        return []
+    for pack_dir in entries:
+        items.append(RiskItem("plugins", clean_detail(pack_dir.name), str(pack_dir)))
+    return items
 
 
 def _skill_items(root: Path, home: Path | None) -> list[RiskItem]:

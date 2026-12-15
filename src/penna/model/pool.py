@@ -435,7 +435,7 @@ def _entry_field(entry: dict[str, Any], field: str) -> bool:
 
 def _is_failover_error(exc: BaseException) -> bool:
     status = getattr(exc, "status_code", None)
-    if status in (502, 503, 504):
+    if status in (500, 502, 503, 504):
         return True
     if isinstance(exc, (httpx.RemoteProtocolError, httpx.ReadError)):   # 串流中途對方斷線或連線被重設
         return True

@@ -530,6 +530,10 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
             *,
             is_background: bool,
         ) -> ev.Done | None:
+            # A nested foreground child spawned by a foreground subagent on the same endpoint inherits
+            # its suspended parent's slot rather than re-acquiring a second slot (prevents depth>=concurrency deadlock).
+            if not is_background and parent.scope.depth > 0 and shared_with_lead:
+                return await _drive(child_agent, child_prompt, can_use_tool, forward, progress)
             if reservation is not None:
                 async with reservation.hold(shared_with_lead=shared_with_lead, background=is_background):
                     return await _drive(child_agent, child_prompt, can_use_tool, forward, progress)

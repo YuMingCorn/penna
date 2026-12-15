@@ -1076,7 +1076,14 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
             out.handle(ran)
 
         if print_mode:
-            allow_print_mem_write = bool(getattr(args, "allow_memory_write", False)) and not cfg.restrict_project
+            from ..permission.trust import TrustStore
+
+            explicitly_trusted = bool(getattr(args, "trust", False)) or TrustStore.load().is_trusted(cfg.workdir)
+            allow_print_mem_write = (
+                bool(getattr(args, "allow_memory_write", False))
+                and explicitly_trusted
+                and not cfg.restrict_project
+            )
             agent.reconfigure(
                 default_subagent_background=False,
                 memory_extraction=False,
@@ -1095,17 +1102,25 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
                     console.print(Text(msg, style="red"))
                 return 2
             expanded_skill = False
-            if prompt.lstrip().startswith("/"):
-                from .commands import skill_command_prompt
+            if "/" in prompt:
+                from .commands import expand_inline_skills, skill_command_prompt
 
                 proj = agent.services.project
                 if proj is not None and proj.is_stale():
                     agent.use_project(proj.reloaded())
                 try:
-                    replaced = skill_command_prompt(
-                        prompt, agent.services.project, agent.scope.session,
-                        tool_names=agent.scope.tools.names(),
-                        notify=lambda msg: console.print(Text(msg, style="yellow"), soft_wrap=True))
+                    replaced = (
+                        skill_command_prompt(
+                            prompt, agent.services.project, agent.scope.session,
+                            tool_names=agent.scope.tools.names(),
+                            notify=lambda msg: console.print(Text(msg, style="yellow"), soft_wrap=True))
+                        if prompt.lstrip().startswith("/") else None
+                    )
+                    if not replaced:
+                        replaced = expand_inline_skills(
+                            prompt, agent.services.project, agent.scope.session,
+                            tool_names=agent.scope.tools.names(),
+                            notify=lambda msg: console.print(Text(msg, style="yellow"), soft_wrap=True))
                 except OSError as e:
                     msg = f"無法讀取 skill：{e}"
                     if json_out:

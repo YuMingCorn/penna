@@ -326,6 +326,10 @@ class LoopGuard:
                     or fp.tool_name == "Bash"
                 )
             ]
+        elif tool_name == "Bash":
+            # Keep prior Bash calls in window so alternating Bash(A)/Bash(B) ping-pong is still detected;
+            # only evict read-like entries whose file contents may have changed.
+            kept = [fp for fp in self._window if fp.tool_name not in _READ_LIKE_TOOLS]
         else:
             kept = []
         self._window = deque(kept, maxlen=self.window_size)
