@@ -618,9 +618,11 @@ class ProjectContext:
             if skills:
                 out.append(Block(f"Skill 清單（{len(listed_skills(self.skills, tool_names=names))} 個）", skills))
         if include_memory and self.memory_stores:
+            # Read-only snapshot when MEMORY.md already exists to avoid cross-process lock contention at startup.
             for store in self.memory_stores:
-                sync_index(store)
-            out.append(Block("記憶", memory_prompt_section(self.memory_stores)))
+                if store.root.is_dir() and not (store.root / "MEMORY.md").is_file():
+                    sync_index(store)
+            out.append(Block("記憶", memory_prompt_section(self.memory_stores, verify_hashes=False)))
         return out
 
     def instruction_sizes(self) -> list[tuple[str, str]]:

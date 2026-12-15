@@ -1027,7 +1027,7 @@ def _index_block(tag: str, text: str) -> str:
     return f"<{tag}>\n{_inert(text) if text.strip() else '(empty: nothing saved yet)'}\n</{tag}>"
 
 
-def memory_prompt_section(stores: Sequence[FileMemoryStore]) -> str:
+def memory_prompt_section(stores: Sequence[FileMemoryStore], *, verify_hashes: bool = True) -> str:
     """系統提示裡的記憶段落：每個 store 的資料夾與索引。這段文字教模型用檔案工具存記憶，所以只收檔案後端的 store。
     沒有 store（記憶關閉）時是空字串。"""
     if not stores:
@@ -1056,11 +1056,12 @@ def memory_prompt_section(stores: Sequence[FileMemoryStore]) -> str:
         [_index_block(_PROJECT_TAG, project.index_text())] if project else [])
     parts.append("## MEMORY.md (the index)\n" + _INDEX_TRUST_NOTICE + "\n" + "\n".join(blocks))
     modified_notes: list[str] = []
-    for s in stores:
-        report = verify_memory_hashes(s)
-        if report.modified:
-            paths = ", ".join(f"`{_inert(rel)}`" for rel in report.modified)
-            modified_notes.append(f"- {s.scope}: {paths}")
+    if verify_hashes:
+        for s in stores:
+            report = verify_memory_hashes(s)
+            if report.modified:
+                paths = ", ".join(f"`{_inert(rel)}`" for rel in report.modified)
+                modified_notes.append(f"- {s.scope}: {paths}")
     if modified_notes:
         parts.append(
             "## Integrity notice\n"

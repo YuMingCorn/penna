@@ -742,7 +742,12 @@ class FullScreen:
         def render_if_live(*args: Any, **kwargs: Any) -> None:
             if self._terminal_restored:
                 return
-            renderer_render(*args, **kwargs)
+            try:
+                renderer_render(*args, **kwargs)
+            except Exception:  # noqa: BLE001
+                if self.sync is not None:
+                    self.sync.flush()
+                raise
 
         def reset_then_leave(*args: Any, **kwargs: Any) -> None:
             """renderer.reset() 會離開另一個螢幕（結束時，以及 Ctrl+L 的 clear()）。kitty 協定是在另一個螢幕上開的，
@@ -1550,12 +1555,15 @@ class FullScreen:
         if reserved_cells is None:
             _, reserved_cells = self._status_prefix()
         self.status_reserved_cells = reserved_cells
+        failed = False
         try:
             text = self._status_fn() if self._status_fn is not None else None
-        except (RuntimeError, ValueError, TypeError, OSError):
+        except Exception:  # noqa: BLE001
             text = None
+            failed = True
         frags = self._rich_fragments(text) if text is not None else []
-        self._status_cache = (now, self._writes, reserved_cells, frags)
+        cache_at = (now + STATUS_IDLE_S) if failed else now
+        self._status_cache = (cache_at, self._writes, reserved_cells, frags)
         return frags
 
     @property

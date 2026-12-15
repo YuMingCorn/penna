@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import errno
 import os
 import sys
 import time
 from contextlib import contextmanager
 from pathlib import Path
+
+_WIN_RETRY_WINERRORS = frozenset({32, 33})   # ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION
+_RETRY_ERRNOS = frozenset({errno.EACCES, errno.EAGAIN, errno.EDEADLK, getattr(errno, "EWOULDBLOCK", errno.EAGAIN)})
 
 if sys.platform == "win32":
     import msvcrt
@@ -13,8 +17,10 @@ if sys.platform == "win32":
         os.lseek(fd, 0, os.SEEK_SET)
         try:
             msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-        except OSError:
-            return False
+        except OSError as exc:
+            if exc.errno in _RETRY_ERRNOS or getattr(exc, "winerror", None) in _WIN_RETRY_WINERRORS:
+                return False
+            raise
         return True
 
     def _unlock(fd: int) -> None:
@@ -26,8 +32,10 @@ else:
     def _try_lock(fd: int) -> bool:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            return False
+        except OSError as exc:
+            if exc.errno in _RETRY_ERRNOS:
+                return False
+            raise
         return True
 
     def _unlock(fd: int) -> None:

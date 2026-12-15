@@ -1159,7 +1159,20 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
             screen.live_background_count = lambda: live_background_count(app.agent)
 
         if interactive_tty:
+            # Pre-warm frozen system prompt and initial task snapshot off the event loop so first status render never blocks UI.
+            try:
+                await asyncio.to_thread(app.agent.system_prompt)
+            except OSError:
+                pass
+            if screen is not None:
+                await asyncio.sleep(0)
+
             task_cache: list | None = None
+            if app.agent.services.tasks is not None:
+                try:
+                    task_cache = await asyncio.to_thread(app.agent.services.tasks.list)
+                except (OSError, ValueError):
+                    task_cache = []
 
             def _get_tasks() -> list | None:
                 nonlocal task_cache
