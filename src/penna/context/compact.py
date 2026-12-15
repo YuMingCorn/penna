@@ -464,24 +464,39 @@ def _result_calls(messages: list[dict[str, Any]], *, include_all_args: bool = Fa
     return out
 
 
-def read_cleared_placeholder(args: dict[str, Any], content: str, brief: bool = False) -> str:
-    """清掉的 Read 輸出：留下讀了哪個檔、哪幾行與第一行的開頭（合計不超過 COMPACT_READ_DIGEST_CHARS 字），並明說不要整檔重讀。
-    brief：原輸出很短、完整說明反而更貴時，只留檔名與行號。"""
+def read_cleared_placeholder(
+    args: dict[str, Any],
+    content: str,
+    brief: bool = False,
+) -> str:
+    """清掉的 Read 輸出：回傳指向原始檔案的結構化 <context-pointer>（不指向 traces/），保留行號範圍與精簡摘錄。"""
     rows = _READ_ROW.findall(content)
-    path = str(args.get("file_path") or "?")
+    file_path = str(args.get("file_path") or "?")
     if rows:
-        span = f"lines {rows[0][0]}-{rows[-1][0]}"
+        span_nums = f"{rows[0][0]}-{rows[-1][0]}"
+        span = f"lines {span_nums}"
         first = next((" ".join(t.split()) for _, t in rows if t.strip()), "")
     else:
+        span_nums = ""
         span = f"offset={args.get('offset') or 1} limit={args.get('limit') or 'default'}"
         first = " ".join(content.split())
-    digest = f"{path} {span}"
     limit = int_constant("COMPACT_READ_DIGEST_CHARS")
+    digest = f"{file_path} {span}"
+    if not brief:
+        room = limit - len(digest) - 3
+        if room > 10 and first:
+            digest += f"：{first[:room]}"
+    if file_path and file_path != "?":
+        byte_len = len(content.encode("utf-8", errors="replace"))
+        return context_pointer(
+            file_path,
+            kind="file_read",
+            lines=span_nums,
+            bytes_count=byte_len,
+            preview="" if brief else digest[:limit],
+        )
     if brief:
         return f"{_CLEARED_HEAD}；已讀過 {digest[:limit]}]"
-    room = limit - len(digest) - 3
-    if room > 10 and first:
-        digest += f"：{first[:room]}"
     return f"{_CLEARED_HEAD}；{digest[:limit]}；{READ_CLEARED_NOTE}]"
 
 

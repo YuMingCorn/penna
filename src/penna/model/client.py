@@ -9,6 +9,7 @@ from functools import partial
 import json
 import re
 import time
+from urllib.parse import urlparse
 import uuid
 from typing import Any, AsyncIterator, NamedTuple, Protocol
 
@@ -391,6 +392,7 @@ class OpenAIModel:
         self.window_setting: int | None = None
         self.window_default = int_constant("DEFAULT_CONTEXT_WINDOW")
         self._last_healthy_probe: EngineProbe | None = None
+        self._ever_connected = False
         self._reprobe_pending = False
         self._reprobed = False
         self._background: set[asyncio.Task[None]] = set()    # 背景的再探測任務：強引用，結束時才不會被回收；收尾時要取消
@@ -750,6 +752,15 @@ class OpenAIModel:
                 wait = min(_CONNECT_BACKOFF_FIRST_S * 2 ** connect_failures, _CONNECT_BACKOFF_CAP_S)
                 budget = (float_constant("MODEL_CONNECT_RETRY_BUDGET_S") if self.connect_retry_budget_s is None
                           else self.connect_retry_budget_s)
+                if (
+                    isinstance(exc, httpx.ConnectError)
+                    and not self._ever_connected
+                    and self.last_probe is not None
+                    and self._last_healthy_probe is None
+                    and bool(self.last_probe.error)
+                    and (urlparse(self.base_url).hostname or "").lower() in ("127.0.0.1", "localhost", "::1")
+                ):
+                    budget = min(budget, 0.0)
                 if connect_waited + wait > budget:
                     raise
                 connect_failures += 1
@@ -773,6 +784,7 @@ class OpenAIModel:
                 await asyncio.sleep(wait)
                 continue
             if resp.status_code < 400:
+                self._ever_connected = True
                 return resp
             await resp.aread()
             await resp.aclose()

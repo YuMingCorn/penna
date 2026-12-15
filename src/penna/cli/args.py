@@ -13,6 +13,28 @@ SUBCOMMANDS = {"config": "/config", "skills": "/skills", "plugin": "/plugins", "
 OUTPUT_FORMATS = ("text", "json", "stream-json")
 
 
+_GLOBAL_VALUE_FLAGS = frozenset({
+    "--workdir", "--mode", "--base-url", "--model", "--effort",
+    "--api-key", "--resume", "--output-format", "-p", "--print",
+})
+
+
+def _find_subcommand_index(raw: list[str]) -> int | None:
+    i = 0
+    while i < len(raw):
+        tok = raw[i]
+        if tok == "--":
+            return None
+        if tok in _GLOBAL_VALUE_FLAGS:
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        return i if tok.lower() in SUBCOMMANDS else None
+    return None
+
+
 def parse_args(argv=None) -> argparse.Namespace:
     import argparse
 
@@ -47,8 +69,11 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--trust", action="store_true", help="直接信任目標工作目錄（非互動模式與 CI 使用）")
     p.add_argument("--allow-memory-write", action="store_true",
                    help="允許 -p 單次列印模式寫入或刪除受信任專案記憶（預設為嚴格唯讀）")
-    if raw and raw[0].lower() in SUBCOMMANDS:
-        ns, rest, it = p.parse_args([]), [], iter(raw[1:])
+    sub_idx = _find_subcommand_index(raw)
+    if sub_idx is not None:
+        sub_name = raw[sub_idx].lower()
+        ns = p.parse_args(raw[:sub_idx])
+        rest, it = [], iter(raw[sub_idx + 1:])
         for a in it:
             if a == "--trust":
                 ns.trust = True
@@ -58,7 +83,7 @@ def parse_args(argv=None) -> argparse.Namespace:
                 ns.workdir = a.split("=", 1)[1]
             else:
                 rest.append(a)
-        ns.subcommand = " ".join([SUBCOMMANDS[raw[0].lower()],
+        ns.subcommand = " ".join([SUBCOMMANDS[sub_name],
                                   *(f'"{a}"' if a == "" or any(ch.isspace() for ch in a) else a for a in rest)])
         return ns
     return p.parse_args(raw)

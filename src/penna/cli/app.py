@@ -856,12 +856,59 @@ def compose_print_prompt(cli_prompt: str, stdin_text: str) -> str:
     return head
 
 
-def _read_piped_stdin(max_chars: int = PRINT_STDIN_MAX_CHARS) -> str:
+def _stdin_pipe_has_data(stream: Any, wait_s: float = 0.05) -> bool:
+    """Return True if a non-TTY stdin stream has immediate data or is a regular file/in-memory stream.
+    Returns False when stdin is an idle open pipe (e.g. parent subprocess.PIPE left open without EOF)."""
+    import stat
+    import time
+
+    try:
+        fd = stream.fileno()
+        mode = os.fstat(fd).st_mode
+    except (OSError, ValueError, AttributeError):
+        return True  # StringIO or custom test stream: read normally
+    if stat.S_ISREG(mode):
+        return True
+    if os.name == "nt":
+        if not stat.S_ISFIFO(mode):
+            return True
+        try:
+            import ctypes
+            import msvcrt
+
+            handle = msvcrt.get_osfhandle(fd)
+            avail = ctypes.c_ulong(0)
+            kernel32 = ctypes.windll.kernel32
+            deadline = time.monotonic() + max(0.0, wait_s)
+            while True:
+                ok = kernel32.PeekNamedPipe(ctypes.c_void_p(handle), None, 0, None, ctypes.byref(avail), None)
+                if avail.value > 0:
+                    return True
+                if not ok:
+                    # ERROR_BROKEN_PIPE (109) means writer closed EOF with no unread bytes.
+                    return kernel32.GetLastError() != 109
+                if time.monotonic() >= deadline:
+                    return False
+                time.sleep(0.01)
+        except (OSError, ValueError, AttributeError):
+            return True
+    try:
+        import select
+
+        ready, _, _ = select.select([fd], [], [], max(0.0, wait_s))
+        return bool(ready)
+    except (OSError, ValueError):
+        return True
+
+
+def _read_piped_stdin(max_chars: int = PRINT_STDIN_MAX_CHARS, *, has_cli_prompt: bool = False) -> str:
     stream = sys.stdin
     if stream is None:
         return ""
     try:
         if stream.isatty():
+            return ""
+        if has_cli_prompt and not _stdin_pipe_has_data(stream):
             return ""
         return stream.read(max_chars)
     except (OSError, ValueError):
@@ -1038,7 +1085,7 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
             if agent.services.mcp is not None and agent.services.mcp.configs:
                 await agent.services.mcp.start_all(agent.scope.tools)
             raw_cli_prompt = str(args.prompt or "")
-            piped_stdin = _read_piped_stdin()
+            piped_stdin = _read_piped_stdin(has_cli_prompt=bool(raw_cli_prompt.strip()))
             prompt = compose_print_prompt(raw_cli_prompt, piped_stdin)
             if not prompt:
                 msg = "-p 需要提供提示文字或從標準輸入管線傳入內容。"
@@ -1228,6 +1275,8 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
 
                 tasks = _get_tasks()
                 bits = task_status_bits(console, tasks) if tasks is not None else None
+                if interrupter.request is not None and bits and len(bits) == 1 and bits[0].plain == "idle":
+                    bits = [Text("處理中", style="cyan")]
                 comp = app.agent.effective_compaction()
                 rows = _unified_rows()
                 non_main = [r for r in rows if r.name != MAIN]
@@ -1350,6 +1399,8 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
             """跑 work（一次請求或一個斜線指令），讓 Esc、Ctrl-C、SIGINT 能取消它：回傳結束的 task，被取消時 task.cancelled()。"""
             task = asyncio.create_task(work)
             interrupter.request = task
+            if screen is not None:
+                screen.invalidate_status()
             try:
                 async with router.steering():
                     await asyncio.wait({task})
@@ -1372,6 +1423,7 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
                 interrupter.request = None
                 if screen is not None:
                     screen.reset_cancel_state()
+                    screen.invalidate_status()
             return task
 
         async def run_prompt(text: str) -> bool:
