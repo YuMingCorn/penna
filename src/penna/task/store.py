@@ -232,7 +232,12 @@ class TaskStore:
         p = self._path(str(task_id).lstrip("#"))
         if not p.is_file():
             raise TaskError(f"找不到任務 #{task_id}")
-        data = json.loads(p.read_text(encoding="utf-8"))
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            raise TaskError(f"任務檔損毀 #{task_id}：{exc}") from exc
+        if not isinstance(data, dict):
+            raise TaskError(f"任務檔格式錯誤 #{task_id}（必須是 JSON 物件）")
         fields = {k: v for k, v in data.items() if k in Task.__dataclass_fields__}
         if not fields.get("created_at") and isinstance(fields.get("createdAt"), (int, float)):
             fields["created_at"] = _float_to_iso(float(fields["createdAt"]))

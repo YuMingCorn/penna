@@ -161,11 +161,14 @@ class Tool:
             "name": self.name, "description": self.description, "parameters": self.parameters}}
 
     def target_path(self, args: dict, workdir: Path) -> Path | None:
-        if self.target_path_fn is not None:
-            return self.target_path_fn(args, workdir)
-        if not self.path_arg:
+        try:
+            if self.target_path_fn is not None:
+                return self.target_path_fn(args, workdir)
+            if not self.path_arg:
+                return None
+            return resolve_path(workdir, str(args.get(self.path_arg) or "."))
+        except (OSError, ValueError):
             return None
-        return resolve_path(workdir, str(args.get(self.path_arg) or "."))
 
 
 def expand_home(path: str) -> Path:
