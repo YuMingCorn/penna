@@ -1,6 +1,6 @@
 # Replace overlapping loop patches with orthogonal structural invariants
 
-Status: Proposed (extends ADR 0004, ADR 0005, and ADR 0011)
+Status: Implemented (extends ADR 0004, ADR 0005, and ADR 0011)
 Date: 2026-12-15
 
 Dogfooding traces on real coding and data-analysis sessions exposed severe infinite loops caused by five overlapping reactive guards fighting each other: `CallBreaker` (`src/penna/runtime/executor.py`) returned identical `[circuit_open]` strings up to 64 consecutive turns without escalating and kept dead `is_looping` SHA-1 hashing; `Read`'s `_read_ledger` (`src/penna/tools/files.py`) returned 2,000-char `_loop_breaker` excerpts whose changing hashes fooled `LoopGuard` into resetting intercept and compaction counters; `LoopGuard` (`src/penna/runtime/loop_guard.py`) never invalidated entries on compaction and embedded mutation-biased heuristics (`_bash_since_edit`, `MAX_COMPACTIONS_WITHOUT_MUTATION`) that aborted read-only analysis workflows; and **Plan Mode** left write tools exposed in the model schema, causing 21-turn denial loops patched by exact-arg `policy_denials`.
