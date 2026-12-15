@@ -155,7 +155,7 @@ async def test_cleared_tool_result_points_at_its_full_output_and_read_may_open_i
     assert len(cleared) == 2
     read = default_tools().get("Read")
     for content in cleared:
-        path = re.search(r"完整輸出存在 (\S+)，", content).group(1)
+        path = re.search(r'path="([^"]+)"', content).group(1)
         assert not Path(path).is_absolute() and path.startswith(".penna/traces/")
         assert (tmp_path / path).read_text(encoding="utf-8") == BIG + TAIL_MARK       # 指向它自己的完整輸出
         assert scoped_engine(tmp_path).check(read, {"file_path": path}).verdict == "allow"
@@ -213,12 +213,16 @@ def test_output_lookup_never_points_at_another_calls_output(tmp_path):
     lead = t.tool_output("call_0", "Bash", "lead out", agent="lead")
     sub = t.tool_output("call_0", "Bash", "sub out", agent="sub1")          # 父子都用 call_0
     assert (t.output_path("lead", "call_0"), t.output_path("sub1", "call_0")) == (str(lead), str(sub))
-    t.tool_output("call_0", "Bash", "lead again", agent="lead")             # 同一個 agent 重用 id
-    assert t.output_path("lead", "call_0") == ""                             # 寧可不給，也不給錯
+    lead2 = t.tool_output("call_0", "Bash", "lead again", agent="lead")             # 同一個 agent 重用 id
+    assert t.output_paths("lead", "call_0") == [str(lead), str(lead2)]
+    assert t.output_path("lead", "call_0", occurrence=0) == str(lead)
+    assert t.output_path("lead", "call_0", occurrence=1) == str(lead2)
+    assert t.output_path("lead", "call_0") == str(lead2)
     from penna.runtime import trace as trace_mod
     trace_mod._OPEN.pop(t.root)
     again = Trace.for_session(Session(s.path))                               # 新行程：從 events.jsonl 接回對照表
-    assert (again.output_path("lead", "call_0"), again.output_path("sub1", "call_0")) == ("", str(sub))
+    assert again.output_paths("lead", "call_0") == [str(lead), str(lead2)]
+    assert again.output_path("sub1", "call_0") == str(sub)
 
 
 def test_clearing_never_makes_a_message_longer():
@@ -278,8 +282,9 @@ async def test_session_without_persistence_has_no_trace(tmp_path):
     s = ctx.scope.session
     events = await _run(query("run it", ctx))
     result = next(e for e in events if isinstance(e, ev.ToolResult))
-    assert s.trace is None and result.output_path == ""
-    assert "the full output was not saved" in result.content and result.content.endswith(TAIL_MARK)
+    assert s.trace is None and result.output_path != ""
+    assert Path(result.output_path).read_text(encoding="utf-8") == BIG + TAIL_MARK
+    assert "<context-pointer " in result.content and result.content.endswith(TAIL_MARK)
     assert not (tmp_path / ".penna").exists()
 
 

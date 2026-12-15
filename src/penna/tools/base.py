@@ -219,8 +219,17 @@ def limit_output(text: str, limit: int | None = None, full_path: str = "") -> st
         return text
     head = limit * 2 // 3
     tail = limit - head
-    where = f"full output ({len(text)} chars): {full_path}" if full_path else "the full output was not saved"
-    return f"{text[:head]}\n\n... [{len(text) - limit} chars omitted; {where}] ...\n\n{text[-tail:]}"
+    omitted = len(text) - limit
+    if full_path:
+        byte_len = len(text.encode("utf-8", errors="replace"))
+        marker = (
+            f'<context-pointer path="{full_path}" kind="tool_output" bytes="{byte_len}">'
+            f"{omitted} chars omitted; Read(offset, limit) or Grep."
+            "</context-pointer>"
+        )
+    else:
+        marker = f"... [{omitted} chars omitted; the full output was not saved] ..."
+    return f"{text[:head]}\n\n{marker}\n\n{text[-tail:]}"
 
 
 def obj(properties: dict, required: list[str] | None = None) -> dict:

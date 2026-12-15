@@ -82,6 +82,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import time
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
@@ -95,9 +96,40 @@ from ..utils.observability import OBS_TYPE, ObservabilityLog, ResourceMonitor, s
 from ..utils.private_files import PRIVATE_DIR_MODE
 
 SCHEMA = 2
+MAX_SPILL_BYTES = 500 * 1024 * 1024
 _OPEN: dict[Path, "Trace"] = {}
 _SAFE = re.compile(r"[^A-Za-z0-9_.-]+")
 _JUDGE: ContextVar[tuple[Any, str] | None] = ContextVar("trace_judge", default=None)
+
+
+def spill_ephemeral_output(session: Any, tool_call_id: str, tool: str, text: str, agent: str = "") -> Path | None:
+    """Persist oversized tool output to a session-scoped temp dir when session.persist is False."""
+    raw = text.encode("utf-8", errors="surrogatepass")
+    used = int(getattr(session, "_ephemeral_bytes", 0) or 0)
+    if used + len(raw) > MAX_SPILL_BYTES:
+        return None
+    root = getattr(session, "_ephemeral_root", None)
+    if not isinstance(root, Path):
+        sid = _SAFE.sub("_", str(getattr(session, "id", "") or "ephemeral"))[:48]
+        root = Path(tempfile.gettempdir()) / "penna-artifacts" / sid
+        setattr(session, "_ephemeral_root", root)
+    seq = int(getattr(session, "_ephemeral_seq", 0) or 0) + 1
+    setattr(session, "_ephemeral_seq", seq)
+    name = _SAFE.sub("_", tool)[:40]
+    path = root / f"{seq:06d}-{name}.txt"
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(raw)
+    except OSError:
+        return None
+    setattr(session, "_ephemeral_bytes", used + len(raw))
+    store: dict[tuple[str, str], list[str]] | None = getattr(session, "_ephemeral_outputs", None)
+    if not isinstance(store, dict):
+        store = {}
+        setattr(session, "_ephemeral_outputs", store)
+    if tool_call_id:
+        store.setdefault((agent, tool_call_id), []).append(str(path))
+    return path
 
 
 def _sha(text: str) -> str:
@@ -182,7 +214,8 @@ class Trace:
         self._events_file_size = 0
         self._files_known_to_exist: set[str] = set()
         self._last_messages: dict[str, tuple[list[dict[str, Any]], list[str]]] = {}
-        self._output_paths: dict[tuple[str, str], str] = {}
+        self._output_paths: dict[tuple[str, str], list[str]] = {}
+        self._spilled_bytes: int = 0
         self.write_errors: list[str] = []
         self.obs = ObservabilityLog(sink=self._obs_sink)
         self.resources = ResourceMonitor()
@@ -333,7 +366,10 @@ class Trace:
         seq = self.record("tool_output", "outputs/{seq:06d}-" + name + ".txt",
                           agent=agent, tool=tool, tool_call_id=tool_call_id, chars=len(text))
         rel = f"outputs/{seq:06d}-{name}.txt"
-        self._put(rel, text)
+        raw_bytes = len(text.encode("utf-8", errors="surrogatepass"))
+        if self._spilled_bytes + raw_bytes <= MAX_SPILL_BYTES:
+            if self._put(rel, text):
+                self._spilled_bytes += raw_bytes
         path = self.root / rel
         self._remember(agent, tool_call_id, str(path))
         self.obs.dataflow("tool", "trace", "tool_output", size_before=len(text), agent=agent, tool=tool,
@@ -341,13 +377,23 @@ class Trace:
         return path
 
     def _remember(self, agent: str, tool_call_id: str, path: str) -> None:
-        if not tool_call_id:
+        if not tool_call_id or not path:
             return
         key = (agent, tool_call_id)
-        self._output_paths[key] = path if self._output_paths.get(key, path) == path else ""
+        entries = self._output_paths.setdefault(key, [])
+        if not entries or entries[-1] != path:
+            entries.append(path)
 
-    def output_path(self, agent: str, tool_call_id: str) -> str:
-        return self._output_paths.get((agent, tool_call_id), "")
+    def output_paths(self, agent: str, tool_call_id: str) -> list[str]:
+        return list(self._output_paths.get((agent, tool_call_id), ()))
+
+    def output_path(self, agent: str, tool_call_id: str, occurrence: int = -1) -> str:
+        entries = self._output_paths.get((agent, tool_call_id))
+        if not entries:
+            return ""
+        if 0 <= occurrence < len(entries):
+            return entries[occurrence]
+        return entries[-1]
 
     def prompt(self, text: str) -> str:
         sha = _sha(text)

@@ -20,20 +20,43 @@ if TYPE_CHECKING:
 
 CLEARED = "[舊的工具輸出已清除以節省上下文；需要的話請重新執行工具取得]"
 _CLEARED_HEAD = "[舊的工具輸出已清除以節省上下文"
+_POINTER_HEAD = "<context-pointer"
 
 
 def _full_output_pointer(path: str) -> str:
     return f"完整輸出存在 {path}，需要時用 Read 讀取（可用 offset/limit 分段）"
 
 
-def cleared_placeholder(path: str = "") -> str:
+def context_pointer(
+    path: str,
+    *,
+    kind: str = "tool_output",
+    lines: str = "",
+    bytes_count: int = 0,
+    messages: str = "",
+    preview: str = "",
+) -> str:
+    """Unified structured Context Pointer retrievable via Read(offset, limit) or Grep."""
+    attrs = [f'path="{path}"', f'kind="{kind}"']
+    if lines:
+        attrs.append(f'lines="{lines}"')
+    if bytes_count > 0:
+        attrs.append(f'bytes="{bytes_count}"')
+    if messages:
+        attrs.append(f'messages="{messages}"')
+    hint = "Use Read(offset, limit) or Grep on path to inspect."
+    body = f"{preview}\n{hint}" if preview else hint
+    return f"<context-pointer {' '.join(attrs)}>\n{body}\n</context-pointer>"
+
+
+def cleared_placeholder(path: str = "", *, lines: str = "", bytes_count: int = 0) -> str:
     if not path:
         return CLEARED
-    return f"{_CLEARED_HEAD}；{_full_output_pointer(path)}]"
+    return context_pointer(path, kind="tool_output", lines=lines, bytes_count=bytes_count)
 
 
 def is_cleared(content: str | list[Any] | None) -> bool:
-    return isinstance(content, str) and content.startswith(_CLEARED_HEAD)
+    return isinstance(content, str) and (content.startswith(_CLEARED_HEAD) or content.startswith(_POINTER_HEAD))
 
 FOCUS_HINT_SLOT = "{{OPTIONAL_FOCUS_HINT}}"
 SUMMARY_PROMPT = """## Context Compaction
@@ -468,10 +491,32 @@ def _unread_results(messages: list[dict[str, Any]]) -> list[int]:
     return [i for i in range(last + 1, len(messages)) if messages[i].get("role") == "tool"]
 
 
+def _tool_occurrences(messages: list[dict[str, Any]]) -> dict[int, int]:
+    """Map each tool message index to the 0-based occurrence count of its tool_call_id."""
+    counts: dict[str, int] = {}
+    out: dict[int, int] = {}
+    for i, m in enumerate(messages):
+        if m.get("role") == "tool":
+            cid = str(m.get("tool_call_id") or "")
+            occ = counts.get(cid, 0)
+            counts[cid] = occ + 1
+            out[i] = occ
+    return out
+
+
+def _resolve_path(path_for: Callable[..., str] | None, call_id: str, occurrence: int) -> str:
+    if path_for is None or not call_id:
+        return ""
+    if getattr(path_for, "_supports_occurrence", False):
+        return path_for(call_id, occurrence)
+    return path_for(call_id)
+
+
 def clear_old_tool_outputs(messages: list[dict[str, Any]], keep: int,
-                           path_for: Callable[[str], str] | None = None,
+                           path_for: Callable[..., str] | None = None,
                            protect: tuple[str, ...] = KEPT_TOOLS) -> list[str]:
     tool_idx = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
+    occ_by_idx = _tool_occurrences(messages)
     # 保留「最後 keep 筆」與「還沒讀的一批」兩者較大的那段；keep=0（溢位）是內容本來就放不進去，全清
     kept = max(keep, len(_unread_results(messages))) if keep > 0 else 0
     old = tool_idx[:-kept] if kept > 0 else tool_idx
@@ -480,6 +525,7 @@ def clear_old_tool_outputs(messages: list[dict[str, Any]], keep: int,
     for i in old:
         content = messages[i].get("content") or ""
         call_id = str(messages[i].get("tool_call_id") or "")
+        occ = occ_by_idx.get(i, 0)
         name, args = calls.get(i, ("", {}))
         images = image_count(content)
         if images and isinstance(content, list):   # 舊結果裡的圖片一律拿掉（每張約 1k token）；文字也太長時再換成佔位字
@@ -488,7 +534,7 @@ def clear_old_tool_outputs(messages: list[dict[str, Any]], keep: int,
             text = _list_text(content)
             if len(text) > int_constant("COMPACT_MIN_CLEAR_CONTENT_CHARS"):
                 placeholder = (read_cleared_placeholder(args, text, brief=True) if name == "Read"
-                               else cleared_placeholder(path_for(call_id) if path_for is not None and call_id else ""))
+                               else cleared_placeholder(_resolve_path(path_for, call_id, occ)))
                 text = placeholder if len(placeholder) < len(text) else text
             messages[i] = {**messages[i], "content": _with_image_markers(text, images)}
             cleared.append(call_id)
@@ -502,7 +548,9 @@ def clear_old_tool_outputs(messages: list[dict[str, Any]], keep: int,
             if estimate_text(placeholder) >= estimate_text(content):   # 中文說明比短的 ASCII 輸出還貴：用短版
                 placeholder = read_cleared_placeholder(args, content, brief=True)
         else:
-            placeholder = cleared_placeholder(path_for(call_id) if path_for is not None and call_id else "")
+            path = _resolve_path(path_for, call_id, occ)
+            line_count = content.count("\n") + 1
+            placeholder = cleared_placeholder(path, lines=f"1-{line_count}", bytes_count=len(content.encode("utf-8", "replace")))
         if len(placeholder) < len(content) and estimate_text(placeholder) < estimate_text(content):
             messages[i] = {**messages[i], "content": placeholder}
             cleared.append(call_id)
@@ -697,11 +745,12 @@ def _preview(text: str, head: int, path: str) -> str:
     short = _shorten_text(text, head, head // 2)
     if short == text or not path:
         return short
-    return f"{short}\n[輸出過長，只留頭尾；{_full_output_pointer(path)}]"
+    ptr = context_pointer(path, kind="tool_output", bytes_count=len(text.encode("utf-8", "replace")))
+    return f"{short}\n{ptr}"
 
 
 def fit_tool_results(messages: list[dict[str, Any]], max_tokens: int,
-                     path_for: Callable[[str], str] | None = None) -> list[str]:
+                     path_for: Callable[..., str] | None = None) -> list[str]:
     """最新一輪（最後一則 assistant、它發出的工具結果，與其後的訊息）放進 max_tokens：太大時把還沒讀的那批結果
     由大到小換成頭尾預覽加完整輸出的路徑，直到放得進；一輪預覽還不夠就逐級縮短，最後才換成只剩路徑的佔位字。
     只動最新這一輪，更早的訊息不變。回傳被縮短的 call id。"""
@@ -709,10 +758,11 @@ def fit_tool_results(messages: list[dict[str, Any]], max_tokens: int,
               if isinstance(messages[i].get("content"), str) or image_count(messages[i].get("content"))]
     if not unread:
         return []
+    occ_by_idx = _tool_occurrences(messages)
     start = max(i for i, m in enumerate(messages) if m.get("role") == "assistant")
     original = {i: str(without_images(messages[i]["content"])) for i in unread}
     weight = {i: len(original[i]) + image_count(messages[i]["content"]) * int_constant("COMPACT_IMAGE_TOKEN_ESTIMATE") * 4 for i in unread}
-    paths = {i: path_for(str(messages[i].get("tool_call_id") or "")) if path_for is not None else "" for i in unread}
+    paths = {i: _resolve_path(path_for, str(messages[i].get("tool_call_id") or ""), occ_by_idx.get(i, 0)) for i in unread}
     names = _result_names(messages)
     shortened: list[str] = []
     shrink_head = int_constant("COMPACT_SHRINK_HEAD_CHARS")
@@ -753,7 +803,7 @@ def shorten_message(message: dict[str, Any], head: int | None = None) -> dict[st
     return m
 
 
-def shrink_for_summary(messages: list[dict[str, Any]], max_tokens: int) -> list[dict[str, Any]]:
+def shrink_for_summary(messages: list[dict[str, Any]], max_tokens: int, *, session_path: str = "") -> list[dict[str, Any]]:
     if max_tokens <= 0 or estimate_tokens(messages) <= max_tokens:
         return messages
     out = [shorten_message(m) for m in messages]
@@ -763,7 +813,11 @@ def shrink_for_summary(messages: list[dict[str, Any]], max_tokens: int) -> list[
     starts = _turn_starts(out)
     note_cost = 60
     start = next((i for i in starts if suffix[i] + note_cost <= max_tokens), starts[-1] if starts else 0)
-    note = f"[較早的 {start} 則訊息太長，摘要時省略；完整內容在對話存檔]"
+    if session_path:
+        note = context_pointer(session_path, kind="conversation_history", messages=f"1-{start}",
+                               preview=f"Omitted {start} earlier message(s) during summary compaction.")
+    else:
+        note = f"[較早的 {start} 則訊息太長，摘要時省略；完整內容在對話存檔]"
     rest = out[start:]
     shrink_head = int_constant("COMPACT_SHRINK_HEAD_CHARS")
     for head in (shrink_head // 4, shrink_head // 20):
@@ -1052,7 +1106,7 @@ def extract_structured_state(
     )
 
 
-def _truncate_with_budget(orig: str, head: int, tail: int, placeholder: str) -> str:
+def _truncate_with_budget(orig: str, head: int, tail: int, placeholder: str, *, pointer: str = "") -> str:
     err = _error_excerpt(orig)
     if head == 0 and tail == 0:
         return f"{err}\n{placeholder}" if err else placeholder
@@ -1060,6 +1114,8 @@ def _truncate_with_budget(orig: str, head: int, tail: int, placeholder: str) -> 
         return orig
     cut = len(orig) - head - tail
     body = f"{orig[:head]}\n…[省略 {cut} 字]…\n{orig[-tail:]}"
+    if pointer:
+        body = f"{body}\n{pointer}"
     return f"{err}\n{body}" if err and err not in body else body
 
 
@@ -1067,7 +1123,8 @@ def progressive_hard_truncate(
     messages: list[dict[str, Any]],
     target_tokens: int,
     *,
-    path_for: Callable[[str], str] | None = None,
+    path_for: Callable[..., str] | None = None,
+    session_path: str = "",
 ) -> tuple[list[dict[str, Any]], int]:
     """Progressively shrink oldest tool payloads then non-header messages until <= target_tokens."""
     out = [dict(m) for m in messages]
@@ -1075,17 +1132,23 @@ def progressive_hard_truncate(
         return out, 0
 
     truncated: set[int] = set()
+    occ_by_idx = _tool_occurrences(out)
     tool_indices = [i for i, m in enumerate(out) if m.get("role") == "tool"
                     and (isinstance(m.get("content"), str) or image_count(m.get("content")))]
     tool_orig = {i: str(without_images(out[i]["content"])) for i in tool_indices}
+    tool_paths = {
+        i: _resolve_path(path_for, str(out[i].get("tool_call_id") or ""), occ_by_idx.get(i, 0))
+        for i in tool_indices
+    }
 
     for head, tail in _TRUNCATION_BUDGETS:
         for i in tool_indices:
             if estimate_tokens(out) <= target_tokens:
                 return out, len(truncated)
-            call_id = str(out[i].get("tool_call_id") or "")
-            path = path_for(call_id) if path_for is not None and call_id else ""
-            candidate = _truncate_with_budget(tool_orig[i], head, tail, cleared_placeholder(path))
+            path = tool_paths[i]
+            orig = tool_orig[i]
+            ptr = context_pointer(path, kind="tool_output", bytes_count=len(orig.encode("utf-8", "replace"))) if path else ""
+            candidate = _truncate_with_budget(orig, head, tail, cleared_placeholder(path), pointer=ptr)
             raw = out[i].get("content")
             if not isinstance(raw, str):   # 還帶圖片：先只拿掉圖片，文字留給下一輪預算再截
                 out[i] = {**out[i], "content": tool_orig[i]}
@@ -1110,11 +1173,12 @@ def progressive_hard_truncate(
         and isinstance(m.get("content"), str)
     ]
     msg_orig = {i: str(out[i]["content"]) for i in msg_indices}
+    msg_ptr = context_pointer(session_path, kind="conversation_history") if session_path else ""
     for head, tail in _TRUNCATION_BUDGETS[:-1]:
         for i in msg_indices:
             if estimate_tokens(out) <= target_tokens:
                 return out, len(truncated)
-            candidate = _truncate_with_budget(msg_orig[i], head, tail, "")
+            candidate = _truncate_with_budget(msg_orig[i], head, tail, "", pointer=msg_ptr)
             current = str(out[i].get("content") or "")
             if len(candidate) < len(current) and estimate_text(candidate) < estimate_text(current):
                 out[i] = {**out[i], "content": candidate}

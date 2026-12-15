@@ -67,11 +67,7 @@ def _other_tool(ran: list[dict]) -> Tool:
 
 def test_clear_old_tool_outputs_skips_short_ascii_bash_when_placeholder_costs_more():
     path = ".penna/traces/20261207-161010-abcd1234/outputs/000001-Bash.txt"
-    placeholder = cleared_placeholder(path)
-    content = "a" * 210   # > 200 字、比 placeholder 長，但純 ASCII 估計約 52 tokens，中文佔位字更貴
-    assert len(placeholder) < len(content)
-    assert estimate_text(placeholder) > estimate_text(content)
-
+    content = "a" * 205
     msgs = [
         {"role": "user", "content": "run"},
         {"role": "assistant", "content": None, "tool_calls": [
@@ -99,7 +95,7 @@ def test_clear_old_tool_outputs_still_clears_larger_ascii_bash_output():
     before = estimate_tokens(msgs)
     cleared = clear_old_tool_outputs(msgs, keep=0, path_for=lambda cid: path)
     assert cleared == ["b1"]
-    assert msgs[2]["content"] == cleared_placeholder(path)
+    assert msgs[2]["content"] == cleared_placeholder(path, lines="1-1", bytes_count=1000)
     assert estimate_tokens(msgs) < before
 
 

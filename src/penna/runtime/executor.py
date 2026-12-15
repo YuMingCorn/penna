@@ -14,7 +14,7 @@ from . import events as ev
 from .hooks import HookDispatcher, HookOrigin, ToolGate
 from .limits import bounded_gather, settle
 from .loop_guard import LoopGuard
-from .trace import judge_scope
+from .trace import judge_scope, spill_ephemeral_output
 from ..model.client import repair_tool_json
 from ..permission.engine import Decision
 from ..tools.base import Tool, ToolContext, ToolOutput, ToolRegistry, limit_output
@@ -762,7 +762,15 @@ class StreamingToolExecutor:
         content = c.result.content
         if fb.updated_output is not None:
             if tool is not None and tool.is_mcp:
-                content = limit_output(fb.updated_output, tool.output_limit())
+                updated_path = ""
+                trace = getattr(self.session, "trace", None)
+                if trace is not None:
+                    full = trace.tool_output(c.id, tool.name, fb.updated_output, agent=self.agent_name)
+                    updated_path = _workdir_relative_path(full, self.agent.scope.workdir)
+                elif len(fb.updated_output) > tool.output_limit():
+                    spilled = spill_ephemeral_output(self.session, c.id, tool.name, fb.updated_output, agent=self.agent_name)
+                    updated_path = spilled.as_posix() if spilled is not None else ""
+                content = limit_output(fb.updated_output, tool.output_limit(), updated_path)
             elif warning := self.hooks.warn_ignored_output(c.name):
                 yield ev.Notice(text=warning)
         if c.hook_context:
@@ -804,10 +812,14 @@ class StreamingToolExecutor:
                                  True)
         shown = ""
         trace = getattr(tctx.session, "trace", None)
+        raw = res.content if res.untruncated is None else res.untruncated
         if trace is not None:
-            raw = res.content if res.untruncated is None else res.untruncated
             full = trace.tool_output(tctx.tool_call_id, tool.name, raw, agent=tctx.agent_name)
             shown = _workdir_relative_path(full, tctx.workdir)
+        elif tctx.session is not None and len(raw) > min(tool.output_limit(), int_constant("COMPACT_MIN_CLEAR_CONTENT_CHARS")):
+            spilled = spill_ephemeral_output(tctx.session, tctx.tool_call_id, tool.name, raw, agent=tctx.agent_name)
+            if spilled is not None:
+                shown = spilled.as_posix()
         return replace(res, content=limit_output(res.content, tool.output_limit(), shown), output_path=shown,
                        duration_s=round(time.perf_counter() - started, 3), untruncated=None)
 

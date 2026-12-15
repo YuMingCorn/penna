@@ -92,16 +92,34 @@ def _cooldown(after: int, threshold: int) -> int:
     return after + max(int_constant("COMPACT_COOLDOWN_FLOOR_TOKENS"), threshold // int_constant("COMPACT_COOLDOWN_DIVISOR"))
 
 
-def _output_path_for(agent: Agent) -> Callable[[str], str] | None:
-    trace = agent.scope.session.trace
-    if trace is None:
+def _output_path_for(agent: Agent) -> Callable[..., str] | None:
+    session = agent.scope.session
+    trace = session.trace
+    ephemeral: dict[tuple[str, str], list[str]] = getattr(session, "_ephemeral_outputs", None) or {}
+    if trace is None and not ephemeral:
         return None
     name, workdir = agent.scope.name, agent.scope.workdir
 
-    def path_for(call_id: str) -> str:
-        full = trace.output_path(name, call_id)
+    def path_for(call_id: str, occurrence: int = -1) -> str:
+        if not call_id:
+            return ""
+        entries = trace.output_paths(name, call_id) if trace is not None else list(ephemeral.get((name, call_id), ()))
+        if not entries:
+            entries = list(ephemeral.get((name, call_id), ()))
+        if not entries:
+            return ""
+        full = entries[occurrence] if 0 <= occurrence < len(entries) else entries[-1]
         return _workdir_relative_path(Path(full), workdir) if full else ""
+
+    setattr(path_for, "_supports_occurrence", True)
     return path_for
+
+
+def _session_path_str(agent: Agent) -> str:
+    session = agent.scope.session
+    if not session.persist or not getattr(session, "path", None):
+        return ""
+    return _workdir_relative_path(Path(session.path), agent.scope.workdir)
 
 
 def _record_sources(agent: Agent) -> str:
@@ -252,8 +270,12 @@ def _shorter(agent: Agent, new: list[dict[str, Any]]) -> tuple[list[dict[str, An
     min_ratio = float_constant("COMPACT_MIN_REDUCTION_RATIO")
     note = ""
     if before_msgs > 0 and (before_msgs - estimate_tokens(new)) / before_msgs < min_ratio:
-        new, shortened = progressive_hard_truncate(new, max(1, int(before_msgs * (1.0 - min_ratio))),
-                                                   path_for=_output_path_for(agent))
+        new, shortened = progressive_hard_truncate(
+            new,
+            max(1, int(before_msgs * (1.0 - min_ratio))),
+            path_for=_output_path_for(agent),
+            session_path=_session_path_str(agent),
+        )
         if shortened > 0:
             note = f"已漸進截短 {shortened} 則過長訊息"
     return (new if estimate_tokens(new) < before_msgs else None), note
@@ -646,7 +668,7 @@ class LLMSummarizer:
                     to_summarize = msgs[:-len(tail)]
             # 要摘要的內容本身可能就放不進上下文（溢位時一定如此）：先截短再送
             summary_budget = (cfg.summarize_at // 2 if overflow else cfg.summarize_at) - estimate_text(system)
-            to_summarize = shrink_for_summary(to_summarize, max(2_000, summary_budget))
+            to_summarize = shrink_for_summary(to_summarize, max(2_000, summary_budget), session_path=_session_path_str(agent))
             # 連空白的摘要都換不出較短的對話（尾段已涵蓋幾乎全部，例如剛壓縮完）：摘要請求只是白花，直接當作沒變短
             floor = _header_then_tail(_recovery_header(agent, "", originals, tail, len(originals) - len(tail), prompt, cfg,
                                                        overflow=overflow, nine=self.nine), tail)
