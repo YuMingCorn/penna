@@ -240,40 +240,21 @@ def test_prop_call_breaker_key_canonicalizes_argument_order(name: str, args: dic
 @PROPS
 @given(
     limit=st.integers(1, 6),
-    repeat_loop_limit=st.integers(0, 7),
     output_a=st.text(alphabet="abcdef012345 \n", min_size=1, max_size=40),
-    output_b=st.text(alphabet="abcdef012345 \n", min_size=1, max_size=40),
 )
-def test_prop_call_breaker_repeat_loop_bound_and_resets(
+def test_prop_call_breaker_failure_circuit_and_resets(
     limit: int,
-    repeat_loop_limit: int,
     output_a: str,
-    output_b: str,
 ) -> None:
-    br = CallBreaker(limit=limit, repeat_loop_limit=repeat_loop_limit)
-    eff_loop = repeat_loop_limit if repeat_loop_limit > 0 else max(4, limit + 1)
+    br = CallBreaker(limit=limit)
     k1 = CallBreaker.key("Bash", {"command": "git status"}, "")
     k2 = CallBreaker.key("Bash", {"command": "git diff"}, "")
 
-    for i in range(eff_loop):
-        assert not br.is_looping(k1)
-        br.record(k1, False, changed_state=False, output_text=output_a)
-        assert br.is_looping(k1) == (i + 1 >= eff_loop)
-        assert not br.is_looping(k2)
-
-    assert "[repeat_loop]" in br.loop_refusal(k1)
-    assert f"tool={k1[0]}" in br.loop_refusal(k1)
-
-    if output_b != output_a:
-        br.record(k1, False, changed_state=False, output_text=output_b)
-        assert br.is_looping(k1) == (1 >= eff_loop)
-    br.record(k2, False, changed_state=False, output_text=output_b)
-    assert not br.is_looping(k1)
-
     for i in range(limit):
         assert not br.is_open(k1)
-        br.record(k1, True, changed_state=False)
+        br.record(k1, True, changed_state=False, output_text=output_a)
         assert br.is_open(k1) == (i + 1 >= limit)
+        assert not br.is_open(k2)
     assert "[circuit_open]" in br.refusal(k1)
 
     # A state-changing success on another key clears all failure streaks and policy denials.

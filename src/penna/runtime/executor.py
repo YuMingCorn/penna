@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import time
 from collections import deque
@@ -40,11 +39,7 @@ class CallBreaker:
     limit: int
     streaks: dict[CallKey, int] = field(default_factory=dict)
     denied: dict[CallKey, str] = field(default_factory=dict)
-    policy_denials: dict[CallKey, tuple[str, int]] = field(default_factory=dict)   # 呼叫 → (模式, 被模式或規則拒絕的次數)
-    last_ok_key: CallKey | None = None
-    last_ok_digest: str = ""
-    same_ok_streak: int = 0
-    repeat_loop_limit: int = field(default=0)
+    policy_denials: dict[CallKey, tuple[str, int]] = field(default_factory=dict)
 
     @staticmethod
     def key(name: str, args: dict[str, Any] | None, raw_args: str) -> CallKey:
@@ -55,54 +50,31 @@ class CallBreaker:
     def is_open(self, key: CallKey) -> bool:
         return self.streaks.get(key, 0) >= self.limit
 
-    def is_looping(self, key: CallKey) -> bool:
-        eff_limit = self.repeat_loop_limit if self.repeat_loop_limit > 0 else max(4, self.limit + 1)
-        return key == self.last_ok_key and self.same_ok_streak >= eff_limit
-
     def record(self, key: CallKey, failed: bool, *, changed_state: bool, output_text: str = "") -> None:
+        _ = output_text
         if failed:
             self.streaks[key] = self.streaks.get(key, 0) + 1
-            self.last_ok_key = None
-            self.last_ok_digest = ""
-            self.same_ok_streak = 0
+        elif changed_state:
+            self.streaks.clear()
+            self.policy_denials.clear()
         else:
-            if changed_state:
-                self.streaks.clear()
-                self.policy_denials.clear()     # 有進展（改了東西）：被拒絕的呼叫夾在成功的修改之間，不算空轉
-            else:
-                self.streaks.pop(key, None)
-            digest = hashlib.sha1(output_text.encode("utf-8", "replace"), usedforsecurity=False).hexdigest()
-            if key == self.last_ok_key and digest == self.last_ok_digest:
-                self.same_ok_streak += 1
-            else:
-                self.last_ok_key = key
-                self.last_ok_digest = digest
-                self.same_ok_streak = 1
+            self.streaks.pop(key, None)
 
     def refusal(self, key: CallKey) -> str:
         return (f"Error: [circuit_open] tool={key[0]} consecutive_failures={self.streaks.get(key, 0)}. "
                 "The same call with exactly these arguments failed every time, so this call was not run. "
                 "Do not repeat it: change the arguments, use a different tool or approach, or ask the user.")
 
-    def loop_refusal(self, key: CallKey) -> str:
-        return (f"Error: [repeat_loop] tool={key[0]} consecutive_identical_runs={self.same_ok_streak}. "
-                "The exact same call with these arguments already succeeded with identical output "
-                f"{self.same_ok_streak} times in a row, so this call was not run. "
-                "Stop repeating the same command and output: try a different approach, change the arguments, "
-                "or report the blocker.")
-
     def note_denied(self, key: CallKey, mode: str) -> None:
         self.denied[key] = mode
 
     def note_policy_denial(self, key: CallKey, mode: str) -> int:
-        """模式或規則又拒絕了這個呼叫，回傳這個模式下已拒絕幾次。換了模式從頭數：同一個呼叫換一個判定。"""
         seen_mode, count = self.policy_denials.get(key, (mode, 0))
         count = count + 1 if seen_mode == mode else 1
         self.policy_denials[key] = (mode, count)
         return count
 
     def policy_denial_stops_at(self) -> int:
-        """第幾次相同的拒絕就停下這次請求：repeat_failure_limit，但至少 2，單次拒絕不能停掉整個請求。"""
         return max(2, self.limit)
 
     def policy_denial_refusal(self, key: CallKey, count: int) -> str:
@@ -113,9 +85,7 @@ class CallBreaker:
     def forget_denials(self) -> None:
         self.denied.clear()
         self.policy_denials.clear()
-        self.last_ok_key = None
-        self.last_ok_digest = ""
-        self.same_ok_streak = 0
+        self.streaks.clear()
 
     def repeats_denied(self, key: CallKey, mode: str) -> bool:
         return self.denied.get(key) == mode
@@ -159,6 +129,7 @@ class ToolCallState:
     hook_context: str = ""
     decision: CallDecision = CallDecision("", "", "")
     circuit_key: CallKey | None = None
+    guard_args: dict[str, Any] | None = None
 
 
 class EventQueue:
@@ -387,9 +358,7 @@ class StreamingToolExecutor:
             self._prefix_ok = False
             return False
         key = CallBreaker.key(name, args, raw_args)
-        # 重複迴圈只有一個主人：有 LoopGuard 時由它判定，沒有時才用 CallBreaker 的 is_looping
-        looping = (self.loop_guard.check_before_call(name, args) is not None if self.loop_guard is not None
-                   else self.breaker.is_looping(key))
+        looping = self.loop_guard is not None and self.loop_guard.check_before_call(name, args) is not None
         if self.breaker.is_open(key) or looping:
             self._prefix_ok = False
             return False
@@ -551,12 +520,20 @@ class StreamingToolExecutor:
             if c.error:
                 continue
             key = CallBreaker.key(c.name, c.args, c.raw_args)   # 模型給的參數（before_tool 改寫之前）
+            c.guard_args = dict(c.args or {})
             if self.breaker.is_open(key):
                 c.error = self.breaker.refusal(key)
+                if self.loop_guard is not None:
+                    brk = self.loop_guard.record_circuit_open(c.name, self.breaker.streaks.get(key, 0))
+                    if brk.should_stop:
+                        if self.loop_break_stop is None:
+                            self.loop_break_stop = brk.notice
+                    elif brk.strategy_note:
+                        c.error = f"{c.error}\n{brk.strategy_note}"
                 claimed.pop(pos, None)
                 continue
             if self.loop_guard is not None:
-                intercept = self.loop_guard.check_before_call(c.name, c.args or {})
+                intercept = self.loop_guard.check_before_call(c.name, c.guard_args)
                 if intercept is not None:
                     brk = self.loop_guard.record_intercept(intercept)
                     c.error = intercept.message
@@ -567,10 +544,6 @@ class StreamingToolExecutor:
                         c.error = f"{c.error}\n{brk.strategy_note}"
                     claimed.pop(pos, None)
                     continue
-            elif self.breaker.is_looping(key):
-                c.error = self.breaker.loop_refusal(key)
-                claimed.pop(pos, None)
-                continue
             tool = self.registry.get(c.name)
             p = claimed.get(pos)
             if p is not None and p.prep is not None:
@@ -638,13 +611,11 @@ class StreamingToolExecutor:
             if self.loop_guard is not None:
                 self.loop_guard.record_call(
                     c.name,
-                    c.args or {},
+                    c.guard_args if c.guard_args is not None else (c.args or {}),
                     result.content,
                     is_error=result.is_error,
                     mutates=changed_state,
                 )
-                if (nudge := self.loop_guard.take_nudge()) is not None:
-                    result.content = f"{result.content}\n\n{nudge}"
         if (asked := self.registry.get(c.name)) is not None and asked.needs_user and not result.is_error:
             self.breaker.forget_denials()
         async for e in self._post(c):

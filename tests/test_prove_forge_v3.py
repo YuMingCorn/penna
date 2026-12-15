@@ -1138,15 +1138,12 @@ def test_inv_p10b_repeated_calls_and_non_shrinking_compactions_terminate(
     assert stopped
 
     # 2. Non-shrinking compactions -> bounded CompactionBreak(should_stop=True) even with novel reads interleaved
-    cguard = LoopGuard(
-        max_compactions_without_progress=max_no_prog,
-        max_compactions_without_mutation=max_no_mut,
-    )
+    cguard = LoopGuard(max_compactions_without_progress=max_no_prog)
     c_stopped = False
-    c_bound = min(max_no_prog, max_no_mut) + 2
+    c_bound = max_no_prog + 2
     for i in range(c_bound):
         cguard.record_call("Read", {"file_path": f"f{i}.py"}, f"ok-{i}", mutates=False)
-        cbrk = cguard.record_compaction("auto", tokens_before, tokens_before + extra_tokens)
+        cbrk = cguard.record_compaction("summary", tokens_before, tokens_before + extra_tokens)
         if cbrk is not None and cbrk.should_stop:
             c_stopped = True
             break

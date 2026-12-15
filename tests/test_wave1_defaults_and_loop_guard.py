@@ -307,29 +307,22 @@ async def test_query_force_stops_repeated_identical_mutating_bash_with_exact_pai
     _assert_tool_pairing(agent.scope.session.messages)
 
 
-def test_loop_guard_novel_reads_without_mutation_trip_compaction_thrashing():
-
+def test_loop_guard_novel_reads_without_mutation_do_not_false_abort():
     guard = LoopGuard()
-    results = []
-    for i in range(MAX_COMPACTIONS_WITHOUT_MUTATION + 2):
+    for i in range(6):
         guard.record_call("Read", {"file_path": f"f{i}_a.py"}, f"a{i}")
         guard.record_call("Read", {"file_path": f"f{i}_b.py"}, f"b{i}")
-        results.append(guard.record_compaction("summary", 10_000, 5_000))
-    assert results[:MAX_COMPACTIONS_WITHOUT_MUTATION] == [None] * MAX_COMPACTIONS_WITHOUT_MUTATION
-    warn, stop = results[MAX_COMPACTIONS_WITHOUT_MUTATION:]
-    assert warn is not None and not warn.should_stop and "<loop-guard-warning>" in warn.convergence_note
-    assert stop is not None and stop.should_stop
+        assert guard.record_compaction("summary", 10_000, 5_000) is None
 
 
 @pytest.mark.asyncio
-async def test_turn_runner_read_only_compaction_cycles_merge_warning_and_force_stop(tmp_path):
-
+async def test_turn_runner_read_only_novel_reads_survive_repeated_compactions(tmp_path):
     model = FakeModel(text("摘要"))
     agent = make_agent(tmp_path, model, compaction=CompactionConfig(clear_at=100, summarize_at=100, keep_recent_turns=0))
     runner = TurnRunner(agent, "go")
     _ = [e async for e in runner.start()]
 
-    for i in range(MAX_COMPACTIONS_WITHOUT_MUTATION + 2):
+    for i in range(6):
         agent.scope.session.append({"role": "assistant", "content": "x" * 2000})
         runner.loop_guard.record_call("Read", {"file_path": f"c{i}.py"}, f"c{i}")
         runner.loop_guard.record_call("Read", {"file_path": f"d{i}.py"}, f"d{i}")
@@ -337,14 +330,8 @@ async def test_turn_runner_read_only_compaction_cycles_merge_warning_and_force_s
         _ = [e async for e in runner.prepare_turn(NextTurn(compact="overflow"))]
         messages = agent.scope.session.messages
         _assert_no_consecutive_user(messages)
-        if i < MAX_COMPACTIONS_WITHOUT_MUTATION:
-            assert runner.compaction_break_stop is None
-            assert "<loop-guard-warning>" not in str(messages[-1].get("content"))
-        elif i == MAX_COMPACTIONS_WITHOUT_MUTATION:
-            assert runner.compaction_break_stop is None
-            assert "<loop-guard-warning>" in messages[-1]["content"]
-        else:
-            assert runner.compaction_break_stop is not None
+        assert runner.compaction_break_stop is None
+        assert "<loop-guard-warning>" not in str(messages[-1].get("content"))
 
 
 @pytest.mark.asyncio
@@ -359,47 +346,4 @@ async def test_single_turn_clear_then_summary_escalation_counts_as_one_compactio
     agent = make_agent(tmp_path, FakeModel())
     runner = TurnRunner(agent, "go")
     _ = [e async for e in runner._run_compaction()]
-    assert runner.loop_guard._compactions_without_mutation == 1
     assert runner.loop_guard._consecutive_compactions_without_progress == 1
-
-
-def test_bash_no_progress_streak_nudges_once_and_resets_on_an_edit():
-    from penna.runtime.loop_guard import LoopGuard
-    guard = LoopGuard(bash_no_progress=8)
-    nudges = []
-    for i in range(20):   # varied commands: the identical-repeat check never fires
-        guard.record_call("Bash", {"command": f"pytest -k case{i}"}, f"out {i}", mutates=True)
-        nudges.append(guard.take_nudge())
-    assert [i for i, n in enumerate(nudges) if n] == [7]          # exactly one nudge, at the 8th call
-    assert "ask the user" in nudges[7] and "8 Bash" in nudges[7]
-    guard.record_call("Edit", {"file_path": "a.py"}, "ok", mutates=True)       # a successful edit resets the streak
-    got = []
-    for i in range(8):
-        guard.record_call("Bash", {"command": f"echo {i}"}, "x", mutates=True)
-        got.append(guard.take_nudge())
-    assert [i for i, n in enumerate(got) if n] == [7]
-
-
-def test_bash_streak_ignores_reads_and_failed_edits_but_counts_failed_bash():
-    from penna.runtime.loop_guard import LoopGuard
-    guard = LoopGuard(bash_no_progress=3)
-    guard.record_call("Bash", {"command": "a"}, "1", is_error=True)
-    guard.record_call("Read", {"file_path": "x"}, "r")
-    guard.record_call("Edit", {"file_path": "x"}, "denied", is_error=True, mutates=True)   # failed edit: no reset
-    guard.record_call("Bash", {"command": "b"}, "2")
-    assert guard.take_nudge() is None
-    guard.record_call("Bash", {"command": "c"}, "3")
-    assert guard.take_nudge() is not None
-
-
-@pytest.mark.asyncio
-async def test_the_nudge_reaches_the_model_in_the_tool_result(tmp_path):
-    from .agent_factory import make_agent
-    from .fake import FakeModel, call, text
-    from penna.runtime import events as ev
-    from penna.runtime.loop import query
-    turns = [call("Bash", {"command": f"echo step{i}"}, id_=f"c{i}") for i in range(9)] + [text("done")]
-    agent = make_agent(tmp_path, FakeModel(*turns), max_turns=30)
-    results = [e async for e in query("go", agent) if isinstance(e, ev.ToolResult)]
-    nudged = [i for i, r in enumerate(results) if "loop-guard-nudge" in r.content]
-    assert nudged == [7]

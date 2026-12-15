@@ -86,11 +86,11 @@ def test_unchanged_reread_is_deduplicated_then_bounded_after_compactions(tmp_pat
     first = _read(args, ctx)
     show(first, "c1")
     assert _read(args, ctx).startswith("[already in context: ascii.py lines 1-")
-    for _ in range(2):   # 被壓縮清掉後又整檔重讀
+    for idx in range(2):
         clear_old_tool_outputs(s.messages, 0)
         again = _read(args, ctx)
-        show(again, "c2")
-    assert again.startswith("[loop breaker:") and len(again) <= LOOP_BREAK_CHARS + 300
+        show(again, f"c{idx + 2}")
+    assert not again.startswith("[loop breaker:") and "def f0(" in again
     (tmp_path / "work" / "ascii.py").write_text("changed\n", encoding="utf-8")
     assert _read(args, ctx).strip().endswith("changed")
 

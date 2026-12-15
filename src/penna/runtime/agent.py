@@ -866,6 +866,8 @@ class Agent:
     def hides_tool(self, tool: Tool) -> bool:
         if tool.needs_user and self.scope.ask_user is None:
             return True
+        if self.config.mode == "plan" and self.services.permissions.hidden_in_plan(tool):
+            return True
         return self.services.permissions.hidden_from_model(tool)
 
     def system_prompt_blocks(self) -> list[Block]:

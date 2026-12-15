@@ -103,35 +103,26 @@ def test_clear_old_tool_outputs_still_clears_larger_ascii_bash_output():
     assert estimate_tokens(msgs) < before
 
 
-# ---- 2. CallBreaker + query() repeat-loop detection --------------------------------------------
+# ---- 2. LoopGuard + query() repeat-loop detection ----------------------------------------------
 
 
-def test_call_breaker_tracks_identical_ok_streak_and_resets():
-    br = CallBreaker(limit=3)   # 預設有效門檻 max(4, 3 + 1) == 4
+def test_call_breaker_tracks_failure_circuit_and_resets():
+    br = CallBreaker(limit=3)
     k1 = CallBreaker.key("Bash", {"command": "git status"}, "")
     k2 = CallBreaker.key("Bash", {"command": "git diff"}, "")
 
-    for _ in range(3):
-        br.record(k1, False, changed_state=True, output_text="clean")
-        assert not br.is_looping(k1)
-    br.record(k1, False, changed_state=True, output_text="clean")
-    assert br.is_looping(k1)
-    assert not br.is_looping(k2)
-    refusal = br.loop_refusal(k1)
-    assert refusal.startswith("Error: [repeat_loop]") and "Bash" in refusal
-
-    # 失敗會重置成功連擊
+    for _ in range(2):
+        br.record(k1, True, changed_state=True, output_text="err")
+        assert not br.is_open(k1)
     br.record(k1, True, changed_state=True, output_text="err")
-    assert not br.is_looping(k1) and br.same_ok_streak == 0 and br.last_ok_key is None
+    assert br.is_open(k1)
+    assert not br.is_open(k2)
+    assert br.refusal(k1).startswith("Error: [circuit_open]")
 
-    # 省略 output_text 的舊呼叫簽章保持相容；forget_denials 也會重置連擊
-    br2 = CallBreaker(limit=3, repeat_loop_limit=2)
-    br2.record(k1, False, changed_state=False)
-    assert not br2.is_looping(k1)
-    br2.record(k1, False, changed_state=False)
-    assert br2.is_looping(k1)
-    br2.forget_denials()
-    assert not br2.is_looping(k1) and br2.same_ok_streak == 0 and br2.last_ok_key is None
+    br.record(k1, False, changed_state=False, output_text="ok")
+    assert not br.is_open(k1)
+    br.forget_denials()
+    assert br.streaks == {}
 
 
 @pytest.mark.asyncio
@@ -212,21 +203,22 @@ async def test_query_resets_repeat_loop_on_steering_injected(tmp_path: Path):
 
 @pytest.mark.asyncio
 async def test_maybe_launch_and_finish_refuse_looping_read_only_call(tmp_path: Path):
+    from penna.runtime.loop_guard import LoopGuard
+
     ran: list[dict] = []
     tool = _bash_tool("same", ran, read_only=True)
     agent = make_agent(tmp_path, FakeModel(), tools=[tool])
-    br = CallBreaker(limit=3)
-    key = CallBreaker.key("Bash", {"command": "echo hi"}, "")
-    for _ in range(4):
-        br.record(key, False, changed_state=False, output_text="same")
-    ex = StreamingToolExecutor(agent.scope.tools, agent, agent.services.hooks, breaker=br)
+    guard = LoopGuard()
+    for _ in range(MAX_IDENTICAL_TOOL_CALLS):
+        guard.record_call("Bash", {"command": "echo hi"}, "same", mutates=False)
+    ex = StreamingToolExecutor(agent.scope.tools, agent, agent.services.hooks, loop_guard=guard)
 
     assert not ex.maybe_launch(0, "c5", "Bash", '{"command": "echo hi"}')
     call_state = ToolCallState(id="c5", name="Bash", raw_args='{"command": "echo hi"}', index=0)
     events = [e async for e in ex.finish([call_state])]
     results = [e for e in events if isinstance(e, ev.ToolResult)]
     assert ran == []
-    assert len(results) == 1 and results[0].is_error and results[0].content.startswith("Error: [repeat_loop]")
+    assert len(results) == 1 and results[0].is_error and results[0].content.startswith("Error: [loop_guard]")
 
 
 # ---- 3. compact_context() low-yield clear escalation ---------------------------------------------------

@@ -201,20 +201,26 @@ async def test_one_repetition_cut_is_rescued_with_a_warning_to_the_model(tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_a_thinking_runaway_is_a_truncation_and_never_ends_the_run(tmp_path):
+async def test_a_thinking_runaway_recovers_within_limit_and_bounds_infinite_loops(tmp_path):
     from penna.model import RepetitionAlert
 
     def runaway() -> list[ev.Event]:
         alert = RepetitionAlert(channel="thinking", pattern="p", repeat_count=0, reason="runaway: 40000 chars > 32000")
         return [ev.ThinkingDelta(text="deliberating " * 50), ev.StreamDone(finish_reason=REPETITION_ABORT, alert=alert)]
 
-    n = MAX_REPETITION_RESCUES + 2     # more than the loop-rescue limit: still never fatal
-    model = FakeModel(*[runaway() for _ in range(n)], text("fine"))
+    # Within MAX_REPETITION_RESCUES: drops runaway thought and recovers cleanly
+    model = FakeModel(*[runaway() for _ in range(MAX_REPETITION_RESCUES)], text("fine"))
     agent = make_agent(tmp_path, model, max_turns=20)
     events = await _events(agent)
     assert events[-1].stop_reason == "end_turn" and events[-1].final_text == "fine"
     assert model.requests[1][-1] == {"role": "user", "content": THINKING_RUNAWAY_NOTE}
-    assert not any("_thinking" in m for m in agent.scope.session.messages)    # the runaway thought is dropped
+    assert not any("_thinking" in m for m in agent.scope.session.messages)
+
+    # Beyond MAX_REPETITION_RESCUES: stops boundedly instead of spinning to max_turns
+    model2 = FakeModel(*[runaway() for _ in range(MAX_REPETITION_RESCUES + 2)], text("never"))
+    agent2 = make_agent(tmp_path, model2, max_turns=20)
+    events2 = await _events(agent2)
+    assert events2[-1].stop_reason == "error" and events2[-1].turns == MAX_REPETITION_RESCUES + 1
 
 
 @pytest.mark.asyncio

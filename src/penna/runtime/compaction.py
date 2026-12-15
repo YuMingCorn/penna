@@ -40,12 +40,21 @@ def _task_state(agent: Agent) -> str:
         return ""
 
 
+MAX_CONSECUTIVE_SUMMARY_FAILURES = 3
+MAX_IMMEDIATE_REFILL_THRASH = 3
+
+
 class Tokens:
     def __init__(self) -> None:
         self.reported = 0
         self.count_at_report = 0
         self.next_compact_at = 0   # 壓縮後的冷卻門檻：token 沒長到這裡之前，門檻壓縮不再觸發（reset 不清它）
         self.low_yield_clears = 0  # 連續低效益清除的次數（reset 不清它）
+        self.summary_failures = 0
+        self.auto_compact_disabled = False
+        self.refill_thrash_streak = 0
+        self.last_summary_msg_count = 0
+        self.compaction_thrash_stop: str | None = None
         self._messages = MessageTokenMemo()
         self._system_text = ""
         self._system_estimate = 0
@@ -700,6 +709,13 @@ class LLMSummarizer:
                 session.log("summary_failed", agent=name, error=redact(f"{type(e).__name__}: {e}"))
                 if not overflow:   # a manual or threshold compaction must not throw the conversation away: the context still fits
                     tokens.low_yield_clears = 0
+                    tokens.summary_failures += 1
+                    if not p.forced and tokens.summary_failures >= MAX_CONSECUTIVE_SUMMARY_FAILURES:
+                        tokens.auto_compact_disabled = True
+                        yield ev.Notice(
+                            text=f"自動摘要壓縮連續失敗 {tokens.summary_failures} 次，本次請求已暫停自動壓縮；"
+                                 "可修復摘要模型或手動執行 /compact。"
+                        )
                     done = _unchanged(agent, tokens, cfg, before, shown_before, "summary")
                     done.detail = (f"摘要失敗：{e if isinstance(e, SummaryCut) else type(e).__name__}；對話保持原樣，下次門檻或再執行 /compact 會重試")
                     yield done
@@ -724,9 +740,32 @@ class LLMSummarizer:
             return
         session.replace(shortened)
         tokens.low_yield_clears = 0
+        tokens.summary_failures = 0
+        tokens.auto_compact_disabled = False
         after = _rebased(agent, tokens)   # 整段訊息換成摘要：前綴快取全空，這時才換新的系統提示（摘要請求用的是壓縮前的 system）
         tokens.next_compact_at = _cooldown(after, cfg.summarize_at)
         usage.set_context_tokens(after)
+        if not p.forced:
+            if tokens.last_summary_msg_count > 0 and (len(originals) - tokens.last_summary_msg_count) <= 4:
+                tokens.refill_thrash_streak += 1
+            else:
+                tokens.refill_thrash_streak = 0
+            tokens.last_summary_msg_count = len(shortened)
+            if tokens.refill_thrash_streak >= MAX_IMMEDIATE_REFILL_THRASH:
+                sys_tok = estimate_tokens([{"role": "system", "content": system}])
+                tool_tok = estimate_tokens([m for m in originals if m.get("role") == "tool"])
+                msg_tok = max(0, before - sys_tok - tool_tok)
+                biggest = max(
+                    (("system_prompt", sys_tok), ("tool_results", tool_tok), ("messages", msg_tok)),
+                    key=lambda kv: kv[1],
+                )
+                tokens.compaction_thrash_stop = (
+                    f"連續 {tokens.refill_thrash_streak} 次摘要壓縮後立即再次填滿上下文（refill thrash），"
+                    f"最大佔用來源為 {biggest[0]}（約 {biggest[1]} tokens）；已停止以避免空轉。"
+                )
+        else:
+            tokens.refill_thrash_streak = 0
+            tokens.last_summary_msg_count = len(shortened)
         yield ev.CompactionDone(kind="summary", tokens_before=before, tokens_after=after, detail=detail)
 
 
@@ -774,6 +813,13 @@ async def compact_context(agent: Agent, tokens: Tokens, prompt: str,
 
 async def _compact_pass(agent: Agent, tokens: Tokens, prompt: str,
                         force_reason: str | None = None, extra: str = "") -> AsyncIterator[ev.Event]:
+    if force_reason is None and tokens.auto_compact_disabled:
+        return
+    if force_reason == "manual":
+        tokens.summary_failures = 0
+        tokens.auto_compact_disabled = False
+        tokens.refill_thrash_streak = 0
+        tokens.compaction_thrash_stop = None
     cfg = agent.effective_compaction()
     system = agent.system_prompt()
     p = Pass(before=tokens.current(system, agent.scope.session.messages), cfg=cfg, system=system,

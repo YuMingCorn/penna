@@ -477,6 +477,7 @@ class TurnRunner:
         self.final_text = ""
         self.overflow_retried = False
         self.repetition_rescues = 0
+        self.thinking_runaways = 0
         self.stop_continuations = 0
         self.breaker = CallBreaker(agent.config.repeat_failure_limit)
         self.loop_guard = LoopGuard()
@@ -535,6 +536,7 @@ class TurnRunner:
         cfg = self.agent.config
         if not isinstance(outcome, RepetitionCut):
             self.repetition_rescues = 0
+            self.thinking_runaways = 0
         if not isinstance(outcome, ModelFailed):
             self.overflow_retried = False   # 中間有一輪模型有回應：下一次溢位再給一次壓縮重試的機會
         match outcome:
@@ -542,7 +544,30 @@ class TurnRunner:
                 return Stop(ev.TerminalHookStop(reason=reason),
                             (ev.Notice(text=f"hook 要求停止：{reason or '（未提供理由）'}"),))
             case ToolsRan() if self.loop_break_stop is not None:
-                return Stop(ev.TerminalError(message=self.loop_break_stop), (ev.Notice(text=self.loop_break_stop),))
+                stop_reason = self.loop_break_stop
+                if self.can_use_tool is not None and self.agent.scope.is_lead:
+                    req = ev.PermissionRequest(
+                        tool_call_id="doom_loop",
+                        tool="LoopGuard",
+                        args={"reason": stop_reason},
+                        reason=stop_reason,
+                        source="doom_loop",
+                    )
+                    ans = await self.can_use_tool(req)
+                    if ans.allow:
+                        self.loop_break_stop = None
+                        self.loop_guard.reset_progress_on_steering()
+                        self.breaker.forget_denials()
+                        self._clear_read_ledger()
+                        note = (
+                            "<loop-guard-strategy>\n"
+                            "The user explicitly approved continuing past the doom-loop warning. "
+                            "Do NOT repeat the previous failed or identical tool call; take a new approach.\n"
+                            "</loop-guard-strategy>"
+                        )
+                        return self._within_limits(NextTurn((req,), user_note=note))
+                    return Stop(ev.TerminalError(message=stop_reason), (req, ev.Notice(text=stop_reason)))
+                return Stop(ev.TerminalError(message=stop_reason), (ev.Notice(text=stop_reason),))
             case FirstTurn() | ToolsRan():
                 return self._within_limits(NextTurn())
             case Answered() if self._take_steers():
@@ -569,8 +594,15 @@ class TurnRunner:
                     return self._within_limits(NextTurn(compact="overflow"))
                 return await self._failed(message, (ev.Error(message=message),))
             case RepetitionCut(message=message, thinking_runaway=True):
-                # a long thought is truncation, never fatal: go on without it (max_turns still bounds the run)
-                notice = ev.Notice(text=f"思考過長（{message}）：已丟掉這段思考，提醒模型直接決定後繼續")
+                if self.thinking_runaways >= MAX_REPETITION_RESCUES:
+                    return await self._failed(
+                        f"思考過長連續發生 {self.thinking_runaways} 次（{message}），已停止以避免空轉。", ()
+                    )
+                self.thinking_runaways += 1
+                notice = ev.Notice(
+                    text=f"思考過長（{message}）：已丟掉這段思考，提醒模型直接決定後繼續"
+                         f"（第 {self.thinking_runaways}/{MAX_REPETITION_RESCUES} 次）"
+                )
                 return self._within_limits(NextTurn((notice,), user_note=THINKING_RUNAWAY_NOTE))
             case RepetitionCut(message=message):
                 if self.repetition_rescues >= MAX_REPETITION_RESCUES:
@@ -597,6 +629,11 @@ class TurnRunner:
                         (*nxt.events, notice))
         return nxt
 
+    def _clear_read_ledger(self) -> None:
+        ledger = getattr(self.session, "read_ledger", None)
+        if isinstance(ledger, dict):
+            ledger.clear()
+
     async def _run_compaction(self, *, force_reason: str | None = None) -> AsyncIterator[ev.Event]:
         # 一次 compact_context 可能先清除再升級成摘要：整次做完才算一次壓縮，交給 LoopGuard 判斷有沒有空轉
         first_before = last_after = 0
@@ -610,6 +647,11 @@ class TurnRunner:
                 saw_done = True
                 last_after, last_kind = e.tokens_after, e.kind
         if not saw_done:
+            return
+        self._clear_read_ledger()
+        if self.tokens.compaction_thrash_stop is not None:
+            self.compaction_break_stop = self.tokens.compaction_thrash_stop
+            yield self.out(ev.Notice(text=self.compaction_break_stop))
             return
         brk = self.loop_guard.record_compaction(last_kind, first_before, last_after)
         if brk is None:
@@ -635,6 +677,7 @@ class TurnRunner:
                 if isinstance(e, ev.SteeringInjected):
                     self.breaker.forget_denials()
                     self.loop_guard.reset_progress_on_steering()
+                    self._clear_read_ledger()
                 yield self.out(e)
         for e in _late_notices(agent):
             yield self.out(e)

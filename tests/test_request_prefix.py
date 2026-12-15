@@ -72,11 +72,13 @@ async def test_mode_switch_only_changes_the_tail_of_the_serialized_request(tmp_p
     assert common.endswith("Permission mode: ")        # 第一個不同的位元組就是模式名稱本身
     for mode in MODES:
         assert system[mode].startswith(common + mode) and "Permission mode: " + mode in system[mode]
-    # 其餘送出去的東西逐位元組相同：訊息（除了系統訊息）與 tools 陣列
-    dumps = {m: json.dumps({"rest": b["messages"][1:], "tools": b["tools"]}, ensure_ascii=False)
-             for m, b in bodies.items()}
-    assert len(set(dumps.values())) == 1
-    assert bodies["default"]["tools"] == bodies["plan"]["tools"] == bodies["auto"]["tools"]
+    # 非 plan 模式之間逐位元組相同；plan 模式依 ADR 0015 遮蔽寫入工具，但靜態系統前綴仍完全一致
+    non_plan_dumps = {m: json.dumps({"rest": b["messages"][1:], "tools": b["tools"]}, ensure_ascii=False)
+                      for m, b in bodies.items() if m != "plan"}
+    assert len(set(non_plan_dumps.values())) == 1
+    assert bodies["default"]["tools"] == bodies["auto"]["tools"]
+    plan_names = {t["function"]["name"] for t in bodies["plan"]["tools"]}
+    assert "Write" not in plan_names and "Edit" not in plan_names and "Read" in plan_names
 
 
 def test_system_blocks_end_with_deferred_catalog_then_mode_blocks(tmp_path):

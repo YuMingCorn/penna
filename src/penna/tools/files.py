@@ -163,21 +163,19 @@ def _read(args: dict, ctx: ToolContext) -> str | ToolOutput:
     seen = ledger.get(key) if ledger is not None else None
     same_content = cur_hash is None or (seen is not None and seen.get("sha256") == cur_hash)
     if seen is not None and seen["mtime_ns"] == mtime_ns and same_content:
-        if len(seen["body"]) >= 500 and _still_visible(ctx, seen["body"]):
+        if len(seen["body"]) >= 500 and _still_visible(ctx, seen):
             return (f"[already in context: {args['file_path']} lines {start + 1}-{seen['end']} is unchanged and still "
                     "visible above; continue without re-reading]")
-        if not _still_visible(ctx, seen["body"]):
-            seen["repeats"] += 1
-    else:
-        seen = {"mtime_ns": mtime_ns, "sha256": cur_hash, "repeats": 0, "body": "", "end": end}
     body = _page(rows, len(lines), start, note, read_token_budget(_window_of(ctx)))
-    seen["body"] = body
-    seen["sha256"] = cur_hash
-    seen["end"] = start + sum(1 for row in body.split("\n") if row[:6].strip().isdigit())
+    seen = {
+        "mtime_ns": mtime_ns,
+        "sha256": cur_hash,
+        "body": body,
+        "call_id": ctx.tool_call_id,
+        "end": start + sum(1 for row in body.split("\n") if row[:6].strip().isdigit()),
+    }
     if ledger is not None:
         ledger[key] = seen
-    if seen["repeats"] >= int_constant("READ_REPEAT_BREAK_REPEATS"):
-        return _loop_breaker(body, args["file_path"])
     return body
 
 
@@ -189,7 +187,7 @@ def _mtime_ns(p: Path) -> int:
 
 
 def _read_ledger(ctx: ToolContext) -> dict | None:
-    """這個對話讀過的 (路徑, offset, limit) -> 讀到時的 mtime、輸出與壓縮後重讀次數；掛在 Session 物件上（不是模組全域）。"""
+    """Per-session ledger mapping (resolved_path, offset, limit) to mtime, call_id, and rendered body."""
     session = ctx.session
     if session is None or not hasattr(session, "messages"):
         return None
@@ -200,24 +198,39 @@ def _read_ledger(ctx: ToolContext) -> dict | None:
     return ledger
 
 
-def _tool_text(content: object) -> object:
-    """tool 訊息的文字：帶圖片的 content 是 parts 清單，只取 text 部分接起來比對。"""
-    if not isinstance(content, list):
+def _tool_text(content: object) -> str:
+    """Extract text from a tool message (joining text parts when images are attached)."""
+    if isinstance(content, str):
         return content
+    if not isinstance(content, list):
+        return ""
     return "".join(str(p.get("text") or "") for p in content if isinstance(p, dict) and p.get("type") == "text")
 
 
-def _still_visible(ctx: ToolContext, body: str) -> bool:
+_CLEARED_PREFIXES = ("[舊的工具輸出已清除", "<context-pointer")
+
+
+def _still_visible(ctx: ToolContext, seen: dict | str) -> bool:
     messages = getattr(ctx.session, "messages", None) or []
-    return bool(body) and any(m.get("role") == "tool" and _tool_text(m.get("content")) == body for m in messages)
-
-
-def _loop_breaker(body: str, file_path: str) -> str:
-    limit = int_constant("READ_REPEAT_BREAK_CHARS")
-    half = limit // 2
-    short = body if len(body) <= limit else f"{body[:half]}\n…\n{body[-half:]}"
-    return (f"[loop breaker: {file_path} was already read in full and cleared by compaction more than once; "
-            "only a short excerpt is shown. Use Grep, or Read with a narrow offset/limit (at most 80 lines).]\n" + short)
+    if isinstance(seen, str):
+        body = seen
+        call_id = ""
+    else:
+        call_id = str(seen.get("call_id") or "")
+        body = str(seen.get("body") or "")
+    if call_id:
+        for m in messages:
+            if m.get("role") == "tool" and m.get("tool_call_id") == call_id:
+                txt = _tool_text(m.get("content"))
+                return bool(txt) and not txt.startswith(_CLEARED_PREFIXES)
+        return False
+    if not body:
+        return False
+    probe = body[:256]
+    return any(
+        m.get("role") == "tool" and _tool_text(m.get("content")).startswith(probe)
+        for m in messages
+    )
 
 
 DOCUMENT_WRITER_HINTS = (

@@ -93,33 +93,22 @@ class CallBreakerStateMachine(RuleBasedStateMachine):
         super().__init__()
         self.breaker = CallBreaker(limit=3)
         self.limit = 3
-        self.repeat_loop_limit = 0
         self.streaks: dict[CallKey, int] = {}
         self.denied: dict[CallKey, str] = {}
         self.policy_denials: dict[CallKey, tuple[str, int]] = {}
-        self.last_ok_key: CallKey | None = None
-        self.last_ok_output: str | None = None
-        self.same_ok_streak = 0
 
-    @initialize(limit=st.integers(1, 5), repeat_loop_limit=st.integers(0, 6))
-    def init_breaker(self, limit: int, repeat_loop_limit: int) -> None:
+    @initialize(limit=st.integers(1, 5))
+    def init_breaker(self, limit: int) -> None:
         self.limit = limit
-        self.repeat_loop_limit = repeat_loop_limit
-        self.breaker = CallBreaker(limit=limit, repeat_loop_limit=repeat_loop_limit)
+        self.breaker = CallBreaker(limit=limit)
         self.streaks = {}
         self.denied = {}
         self.policy_denials = {}
-        self.last_ok_key = None
-        self.last_ok_output = None
-        self.same_ok_streak = 0
 
     @rule(key=st.sampled_from(_CB_KEYS), changed_state=st.booleans())
     def record_failure(self, key: CallKey, changed_state: bool) -> None:
         self.breaker.record(key, failed=True, changed_state=changed_state, output_text="err")
         self.streaks[key] = self.streaks.get(key, 0) + 1
-        self.last_ok_key = None
-        self.last_ok_output = None
-        self.same_ok_streak = 0
         if self.streaks[key] >= self.limit:
             assert "[circuit_open]" in self.breaker.refusal(key)
 
@@ -135,12 +124,6 @@ class CallBreakerStateMachine(RuleBasedStateMachine):
             self.policy_denials.clear()
         else:
             self.streaks.pop(key, None)
-        if key == self.last_ok_key and output == self.last_ok_output:
-            self.same_ok_streak += 1
-        else:
-            self.last_ok_key = key
-            self.last_ok_output = output
-            self.same_ok_streak = 1
 
     @rule(key=st.sampled_from(_CB_KEYS), mode=st.sampled_from(_CB_MODES))
     def note_user_denial(self, key: CallKey, mode: str) -> None:
@@ -170,17 +153,13 @@ class CallBreakerStateMachine(RuleBasedStateMachine):
         self.breaker.forget_denials()
         self.denied.clear()
         self.policy_denials.clear()
-        self.last_ok_key = None
-        self.last_ok_output = None
-        self.same_ok_streak = 0
+        self.streaks.clear()
 
     @invariant()
     def check_predicates_match_model(self) -> None:
-        eff_loop = self.repeat_loop_limit if self.repeat_loop_limit > 0 else max(4, self.limit + 1)
         assert self.breaker.policy_denial_stops_at() == max(2, self.limit) >= 2
         for k in _CB_KEYS:
             assert self.breaker.is_open(k) == (self.streaks.get(k, 0) >= self.limit)
-            assert self.breaker.is_looping(k) == (k == self.last_ok_key and self.same_ok_streak >= eff_loop)
             for m in _CB_MODES:
                 assert self.breaker.repeats_denied(k, m) == (self.denied.get(k) == m)
 

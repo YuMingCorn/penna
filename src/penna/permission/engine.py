@@ -1150,6 +1150,11 @@ class PermissionEngine:
     def hidden_from_model(self, tool: Tool) -> bool:
         return any(r.spec is None and self._rule_applies(r, tool) for r in self.deny)
 
+    @staticmethod
+    def hidden_in_plan(tool: Tool) -> bool:
+        """Mask strictly mutating tools from the model schema in plan mode (ADR 0015)."""
+        return not tool.read_only and tool.read_only_fn is None and tool.kind != "bash" and not tool.needs_user
+
     def _any(self, at: CheckScope, rules: list[Rule], tool: Tool, args: dict) -> Rule | None:
         if not rules:
             return None
