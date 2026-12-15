@@ -19,7 +19,7 @@ This skill checks six safety properties and deadlock freedom across Penna's stre
 
 ## Coverage Record
 
-Last verified sync commit: `319a4abf54e6693358bc2ebc619ea4bf6cc38902`
+Last verified sync commit: `473e18bb7364c60634a14bebf4068bdefda9d0cb`
 
 Covered files and functions:
 - `src/penna/runtime/loop.py`:
