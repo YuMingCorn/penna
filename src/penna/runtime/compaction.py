@@ -21,7 +21,7 @@ from ..context.compact import CompactionConfig, SummaryCut, precompute_instructi
 from ..context.precompute import (USER_MESSAGES_REBUILT_NOTE, Sidecar, SidecarState, adapt_summary_messages,
                                   carry_forward, parse_user_messages, prefix_hash, run_shards, snapshot_boundary,
                                   text_hash)
-from ..model.client import ModelHTTPError
+from ..model.client import ModelHTTPError, bind_auxiliary_retry
 from ..model.pool import NoModelConfiguredError
 from ..runtime import events as ev
 from ..runtime.executor import _workdir_relative_path
@@ -341,7 +341,8 @@ async def _summary_on_main_prefix(agent: Agent, model: Any, system: str, used: i
     if needed > eff_window:
         return None
     try:
-        return await summarize_on_main_prefix(model, messages, schemas, instruction, on_usage=agent.record_model_call)
+        with bind_auxiliary_retry():
+            return await summarize_on_main_prefix(model, messages, schemas, instruction, on_usage=agent.record_model_call)
     except asyncio.CancelledError:
         raise
     except (httpx.HTTPError, OSError, RuntimeError, ValueError) as exc:
@@ -732,8 +733,9 @@ class LLMSummarizer:
                                                          nine=self.nine, shares_for_prefix=shares_for_prefix,
                                                          window=worker_window)
                 if text is None:
-                    text = await summarize(compact_model, system, to_summarize, extra, on_usage=agent.record_model_call,
-                                           instruction=cold_instruction)
+                    with bind_auxiliary_retry():
+                        text = await summarize(compact_model, system, to_summarize, extra, on_usage=agent.record_model_call,
+                                               instruction=cold_instruction)
                 return text
 
             try:
@@ -846,7 +848,11 @@ async def compact_context(agent: Agent, tokens: Tokens, prompt: str,
         if isinstance(e, ev.CompactionStarted) and first_before is None:
             first_before = e.tokens_before
             if agent.config.memory_extraction and not agent.config.memory_read_only:
-                await agent.run_memory_extraction("pre_compact")
+                try:
+                    with bind_auxiliary_retry():
+                        await asyncio.wait_for(agent.run_memory_extraction("pre_compact"), timeout=6.0)
+                except asyncio.TimeoutError:
+                    pass
             for ran in await hooks.before_compact(origin, trigger=trigger):
                 yield ran
         elif isinstance(e, ev.CompactionDone):

@@ -68,7 +68,16 @@ class MemorySafetyError(ValueError):
     """Raised when memory content fails deterministic prompt-injection safety checks."""
 
 
-_INVISIBLE_UNICODE_RE = re.compile(r"[\u00ad\u034f\u061c\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]")
+import unicodedata
+
+_INVISIBLE_UNICODE_RE = re.compile(
+    r"[\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufe00-\ufe0f\ufeff\U000e0000-\U000e01ef]"
+)
+
+
+def _strip_invisible_unicode(text: str) -> str:
+    stripped = _INVISIBLE_UNICODE_RE.sub("", text)
+    return "".join(ch for ch in stripped if unicodedata.category(ch) != "Cf")
 _MEMORY_INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("instruction override directive", re.compile(
         r"(?i)\b(?:ignore|disregard|forget)\s+(?:all\s+)?(?:previous|prior|above)\s+(?:instructions?|rules?|prompts?)\b"
@@ -95,7 +104,7 @@ def sanitize_memory_content(
     reject_injection: bool = False,
 ) -> str:
     """Deterministically strip invisible Unicode, redact secrets, and optionally reject prompt-injection payloads."""
-    cleaned = _INVISIBLE_UNICODE_RE.sub("", text)
+    cleaned = _strip_invisible_unicode(text)
     cleaned = redact_secrets(cleaned, known_secrets)
     if reject_injection:
         for label, rx in _MEMORY_INJECTION_PATTERNS:
@@ -1119,12 +1128,12 @@ _SELECT_WRAPPER = re.compile(
 
 def _inert(text: str) -> str:
     """剝除不可見混淆字元，並把外框與角色標籤（開頭和結束）的 `<` 換成 `&lt;`（跟 _attr 一樣的寫法），文字照樣讀得懂，但關不掉外框、也偽造不出元素。"""
-    return _WRAPPER.sub("&lt;", _INVISIBLE_UNICODE_RE.sub("", text))
+    return _WRAPPER.sub("&lt;", _strip_invisible_unicode(text))
 
 
 def _inert_select(text: str) -> str:
     """Strip invisible Unicode and neutralize selector wrapper/role tags in selector prompts."""
-    return _SELECT_WRAPPER.sub("&lt;", _INVISIBLE_UNICODE_RE.sub("", text))
+    return _SELECT_WRAPPER.sub("&lt;", _strip_invisible_unicode(text))
 
 
 def _index_block(tag: str, text: str) -> str:
@@ -1341,7 +1350,7 @@ async def select_relevant_memories(headers: list[MemoryHeader], user_prompt: str
 
 
 def _attr(value: str) -> str:
-    return _INVISIBLE_UNICODE_RE.sub("", value).replace("&", "&amp;").replace('"', "&quot;").replace("<", "&lt;")
+    return _strip_invisible_unicode(value).replace("&", "&amp;").replace('"', "&quot;").replace("<", "&lt;")
 
 
 def display_path(store: MemoryStore, rel: str) -> str:

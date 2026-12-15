@@ -14,8 +14,8 @@ import httpx
 from ..runtime import events as ev
 from ..config.sources import ENV_SOURCES
 from ..context.config import LOCAL_PROVIDER, ChildEnv, is_placeholder_api_key, normalize_base_url
-from ..model.client import (DEFAULT_PROBE_TIMEOUT_S, ModelClient, OpenAIModel, RetryCallback, RetryStatus,
-                            bind_retry_callback)
+from ..model.client import (DEFAULT_PROBE_TIMEOUT_S, ModelClient, ModelHTTPError, OpenAIModel, RetryCallback,
+                            RetryStatus, bind_retry_callback)
 from ..model.dialect import AUTO, EngineProbe, parse_engine
 from ..model.endpoint import SlotReservation, wire
 from ..model.providers import PROVIDERS, make_model, provider_key_from_env, validated_provider
@@ -1388,12 +1388,14 @@ class ModelPool:
                     node_name = untried[0]
                     continue
                 if (len(chain) == 1 and not emitted
-                        and isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout))
                         and isinstance(model, OpenAIModel)):
-                    budget = (float_constant("MODEL_CONNECT_RETRY_BUDGET_S")
-                              if model.connect_retry_budget_s is None else model.connect_retry_budget_s)
-                    if budget > 0:
-                        raise       # _open_stream 已在這個單一節點上用完連線重試預算，不再放大 3 倍
+                    if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
+                        budget = (float_constant("MODEL_CONNECT_RETRY_BUDGET_S")
+                                  if model.connect_retry_budget_s is None else model.connect_retry_budget_s)
+                        if budget > 0:
+                            raise       # _open_stream 已在這個單一節點上用完連線重試預算，不再放大 3 倍
+                    if isinstance(exc, ModelHTTPError) and exc.status_code in (429, 500, 502, 503, 504):
+                        raise           # _open_stream 已在這個單一節點上用完 HTTP 429/5xx 重試，不再放大 3 倍
                 if retries >= self.stream_retries:
                     raise
                 retries += 1

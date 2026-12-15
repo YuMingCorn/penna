@@ -76,6 +76,18 @@ def explain_model_error(e: Exception, base_url: str = "") -> str:
 
 
 _RATE_LIMIT_BACKOFF = (4.0, 8.0, 16.0, 30.0)
+_AUX_RATE_LIMIT_BACKOFF = (1.0, 2.0)
+_AUXILIARY_RETRY_MODE: ContextVar[bool] = ContextVar("penna_auxiliary_retry_mode", default=False)
+
+
+@contextmanager
+def bind_auxiliary_retry(enabled: bool = True) -> Iterator[None]:
+    """Use bounded fast-fail retry backoff for auxiliary calls (compaction summary, memory extraction)."""
+    token = _AUXILIARY_RETRY_MODE.set(enabled)
+    try:
+        yield
+    finally:
+        _AUXILIARY_RETRY_MODE.reset(token)
 _CONNECT_BACKOFF_FIRST_S = 0.5   # connection errors: waits 0.5, 1, 2, 4, 4, ... s, until MODEL_CONNECT_RETRY_BUDGET_S is spent
 _CONNECT_BACKOFF_CAP_S = 4.0
 _TRANSIENT_STATUS = frozenset({408, 409, 500, 502, 503, 504})
@@ -817,19 +829,23 @@ class OpenAIModel:
                     self.pending_notices.append(Notice(
                         text=f"模型 {self.name} 不接受 {rejected} 參數，已略過；之後送給這個模型的請求都不帶它（設定值沒有改）。"))
                 continue
-            if status == 429 and rate_limited < len(_RATE_LIMIT_BACKOFF):
-                wait = _RATE_LIMIT_BACKOFF[rate_limited]
+            aux_mode = _AUXILIARY_RETRY_MODE.get()
+            rl_backoff = _AUX_RATE_LIMIT_BACKOFF if aux_mode else _RATE_LIMIT_BACKOFF
+            max_transient_cfg = min(1, int_constant("MODEL_TRANSIENT_RETRIES")) if aux_mode else int_constant("MODEL_TRANSIENT_RETRIES")
+            if status == 429 and rate_limited < len(rl_backoff):
+                wait = rl_backoff[rate_limited]
                 rate_limited += 1
                 try:
-                    wait = max(wait, min(float(resp.headers.get("retry-after", "")), 60.0))
+                    cap = 3.0 if aux_mode else 60.0
+                    wait = max(wait, min(float(resp.headers.get("retry-after", "")), cap))
                 except ValueError:
                     pass
                 emit_retry_status(RetryStatus(
-                    attempt=rate_limited, max_attempts=len(_RATE_LIMIT_BACKOFF), wait_s=wait,
+                    attempt=rate_limited, max_attempts=len(rl_backoff), wait_s=wait,
                     reason=f"HTTP {status}",
                 ), fallback=retry_fallback)
-            elif status in _TRANSIENT_STATUS and transient < int_constant("MODEL_TRANSIENT_RETRIES"):
-                max_transient = int_constant("MODEL_TRANSIENT_RETRIES")
+            elif status in _TRANSIENT_STATUS and transient < max_transient_cfg:
+                max_transient = max_transient_cfg
                 transient += 1
                 wait = 0.5 * transient
                 emit_retry_status(RetryStatus(

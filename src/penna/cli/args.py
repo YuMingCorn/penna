@@ -88,7 +88,16 @@ def parse_args(argv=None) -> argparse.Namespace:
                 ns.workdir = a.split("=", 1)[1]
             else:
                 rest.append(a)
-        ns.subcommand = " ".join([SUBCOMMANDS[sub_name],
-                                  *(f'"{a}"' if a == "" or any(ch.isspace() for ch in a) else a for a in rest)])
+        def _q(a: str) -> str:
+            if a == "":
+                return '""'
+            if any(ch.isspace() for ch in a) or '"' in a or "'" in a:
+                if "'" not in a:
+                    return f"'{a}'"
+                escaped = a.replace("\\", "\\\\").replace('"', '\\"')
+                return f'"{escaped}"'
+            return a
+
+        ns.subcommand = " ".join([SUBCOMMANDS[sub_name], *(_q(a) for a in rest)])
         return ns
     return p.parse_args(raw)
