@@ -84,8 +84,6 @@ def test_loop_guard_stops_a_model_that_rewrites_the_same_file_and_rereads_it_for
     assert any("[loop_guard]" in text for text in tool_texts(server.requests[-1]))     # the model was told why
 
 
-@pytest.mark.xfail(strict=True, reason="Q12: loop guard window reset by mutating tools (Bash and TaskUpdate without a "
-                                       "target path clear the whole repeat window, so trace C's spin is never seen)")
 def test_loop_guard_stops_trace_c_spin_of_bash_and_taskupdate_completed_to_completed(tmp_path):
     """Trace C ran 232 model turns: Bash (lint), TaskUpdate completed->completed, Bash, TaskUpdate ... until Esc."""
     work = write_files(tmp_path / "work", {"lint.py": "print('lint ok')\n"})
