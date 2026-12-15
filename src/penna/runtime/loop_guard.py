@@ -317,11 +317,14 @@ class LoopGuard:
     def _invalidate_on_mutation(self, tool_name: str, target_path: str) -> None:
         if target_path and tool_name != "Bash":
             norm_target = _norm_path(target_path)
+            # Keep prior mutating calls (Edit/Write) in window so edit/revert ping-pong cycles are detected;
+            # evict only read/search/Bash entries whose observed file state changed.
             kept = [
                 fp for fp in self._window
                 if not (
-                    (fp.target_path and _norm_path(fp.target_path) == norm_target)
-                    or (fp.tool_name == "Read" and not fp.target_path)
+                    (fp.tool_name in _READ_LIKE_TOOLS and (
+                        not fp.target_path or _norm_path(fp.target_path) == norm_target
+                    ))
                     or fp.tool_name in _SEARCH_TOOLS
                     or fp.tool_name == "Bash"
                 )

@@ -239,13 +239,38 @@ class TaskStore:
         if not isinstance(data, dict):
             raise TaskError(f"任務檔格式錯誤 #{task_id}（必須是 JSON 物件）")
         fields = {k: v for k, v in data.items() if k in Task.__dataclass_fields__}
+        raw_id = fields.get("id")
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            raise TaskError(f"任務檔格式錯誤 #{task_id}（id 必須是非空字串）")
+        if not isinstance(fields.get("subject"), str):
+            raise TaskError(f"任務檔格式錯誤 #{task_id}（subject 必須是字串）")
+        for str_key in ("description", "activeForm", "status", "owner", "created_at", "updated_at"):
+            if str_key in fields and not isinstance(fields[str_key], str):
+                raise TaskError(f"任務檔格式錯誤 #{task_id}（{str_key} 必須是字串）")
+        for list_key in ("blocks", "blockedBy"):
+            if list_key in fields:
+                val = fields[list_key]
+                if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
+                    raise TaskError(f"任務檔格式錯誤 #{task_id}（{list_key} 必須是字串清單）")
+        if "ownerPid" in fields and fields["ownerPid"] is not None:
+            pid = fields["ownerPid"]
+            if isinstance(pid, bool) or not isinstance(pid, int):
+                raise TaskError(f"任務檔格式錯誤 #{task_id}（ownerPid 必須是整數或 null）")
+        for num_key in ("createdAt", "updatedAt"):
+            if num_key in fields:
+                num = fields[num_key]
+                if isinstance(num, bool) or not isinstance(num, (int, float)):
+                    raise TaskError(f"任務檔格式錯誤 #{task_id}（{num_key} 必須是數值）")
         if not fields.get("created_at") and isinstance(fields.get("createdAt"), (int, float)):
             fields["created_at"] = _float_to_iso(float(fields["createdAt"]))
         if not fields.get("updated_at") and isinstance(fields.get("updatedAt"), (int, float)):
             fields["updated_at"] = _float_to_iso(float(fields["updatedAt"]))
         if not isinstance(fields.get("metadata", {}), dict):   # 舊檔沒有 metadata；壞掉的值當成空的
             fields["metadata"] = {}
-        return Task(**fields)
+        try:
+            return Task(**fields)
+        except TypeError as exc:
+            raise TaskError(f"任務檔格式錯誤 #{task_id}：{exc}") from exc
 
     def _all(self) -> list[Task]:
         if not self.root.is_dir():

@@ -519,7 +519,7 @@ def load_settings(workdir: Path, home: Path | None = None, restrict_project: boo
             if restrict_project and scope in UNTRUSTED_SCOPES:
                 data, skipped = _strip_project_risks(data, path)
             _read_layer(s, data, path, scope, Path(workdir))
-            if restrict_project and scope == "project" and raw_constants is not None:
+            if restrict_project and scope in UNTRUSTED_SCOPES and raw_constants is not None:
                 s.errors.append(f"{path}: 專案尚未受信任，constants 區塊已忽略")
             else:
                 _read_constants_block(s, raw_constants, path, scope, constant_names(generated))

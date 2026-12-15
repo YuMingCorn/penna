@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 
 
 def wants_fullscreen(args: argparse.Namespace) -> bool:
-    if args.prompt:
+    if args.prompt is not None:
         return False
     tui = env_bool("AGENT_TUI", True) if args.tui is None else args.tui
     return tui and sys.stdin.isatty() and sys.stdout.isatty()

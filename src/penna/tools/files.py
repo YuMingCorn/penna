@@ -372,14 +372,38 @@ def _memory_hash_conflict(ctx: ToolContext, p: Path, action: str, raw_bytes: byt
     return ""
 
 
+_STALE_HASH_MAX_BYTES = 16 * 1024 * 1024
+
+
+def _file_read_digests(ctx: ToolContext) -> dict[Path, str]:
+    holder = ctx.session if ctx.session is not None else (getattr(ctx.agent, "scope", None) or ctx.agent or ctx)
+    digests = getattr(holder, "read_file_digests", None)
+    if not isinstance(digests, dict):
+        digests = {}
+        try:
+            setattr(holder, "read_file_digests", digests)
+        except (AttributeError, TypeError):
+            digests = getattr(ctx, "read_file_digests", None)
+            if not isinstance(digests, dict):
+                digests = {}
+                setattr(ctx, "read_file_digests", digests)
+    return digests
+
+
 def _stale_read(ctx: ToolContext, p: Path, action: str) -> str:
     """讀過的檔案在 Read 之後被別處改過就回錯誤訊息；沒讀過的檔案不檢查。"""
-    seen = ctx.read_mtimes.get(p.resolve())
+    resolved = p.resolve()
+    seen = ctx.read_mtimes.get(resolved)
     if seen is None:
         return ""
     try:
-        if p.stat().st_mtime > seen + 1e-6:
+        st = p.stat()
+        if st.st_mtime > seen + 1e-6:
             return f"Error: file was modified externally since last Read; please Read it again before {action}."
+        seen_digest = _file_read_digests(ctx).get(resolved)
+        if seen_digest is not None and st.st_size <= _STALE_HASH_MAX_BYTES:
+            if file_sha256(p) != seen_digest:
+                return f"Error: file was modified externally since last Read; please Read it again before {action}."
     except OSError:
         pass
     return ""
@@ -477,6 +501,7 @@ def _delete_memory(args: dict, ctx: ToolContext) -> str:
         resolved = removed.resolve()
         ctx.read_mtimes.pop(resolved, None)
         _read_hashes(ctx).pop(resolved, None)
+        _file_read_digests(ctx).pop(resolved, None)
     except OSError:
         pass
     return f"Deleted memory file {args['file_path']} and updated {INDEX_NAME}"
@@ -484,7 +509,11 @@ def _delete_memory(args: dict, ctx: ToolContext) -> str:
 
 def _remember_mtime(ctx: ToolContext, p: Path) -> None:
     try:
-        ctx.read_mtimes[p.resolve()] = p.stat().st_mtime
+        resolved = p.resolve()
+        st = p.stat()
+        ctx.read_mtimes[resolved] = st.st_mtime
+        if p.is_file() and st.st_size <= _STALE_HASH_MAX_BYTES:
+            _file_read_digests(ctx)[resolved] = file_sha256(p)
     except OSError:
         pass
 

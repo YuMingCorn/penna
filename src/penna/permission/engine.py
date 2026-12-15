@@ -1265,15 +1265,11 @@ class PermissionEngine:
     def _scope_memory_decision(self, at: CheckScope, tool: Tool, args: dict, store: FileMemoryStore,
                                raw: str) -> Decision | None:
         """一層記憶資料夾（專案層或使用者層）各自判斷：資料夾本身要受信任，路徑要在資料夾裡，受保護的檔案與金鑰檔不放行。"""
-        if not self._memory_root_trusted(at, store):
-            return None
         try:
             target = memory_target(raw, at.workdir, store.root)
         except PathTraversalError as e:
             return Decision("deny", f"記憶資料夾的路徑不合格：{e}", "memory")
         if target is None:
-            return None
-        if tool.kind == "read" and _search_args_have_parent_segment(args):
             return None
         try:
             parts = [_norm_part(p) for p in target.relative_to(Path(os.path.abspath(store.root))).parts]
@@ -1291,6 +1287,10 @@ class PermissionEngine:
                 return Decision("deny", f"不能直接修改或刪除 {HASH_MANIFEST_NAME}；雜湊清單由 penna 自動維護", "memory")
             if is_managed_meta:
                 return Decision("deny", f"不能直接修改或刪除 {INDEX_NAME}；索引由 penna 自動維護", "memory")
+        if not self._memory_root_trusted(at, store):
+            return None
+        if tool.kind == "read" and _search_args_have_parent_segment(args):
+            return None
         if is_delete:
             if not parts:
                 return Decision("deny", "不能刪除記憶資料夾本身", "memory")

@@ -211,3 +211,331 @@ def test_e2e_cleared_read_output_emits_structured_context_pointer(tmp_path: Path
     tool_msgs = [m for m in third_msgs if m.get("role") == "tool"]
     assert any('<context-pointer path="a.log" kind="file_read"' in message_text(m) for m in tool_msgs)
     assert all("traces/" not in message_text(m) for m in tool_msgs)
+
+
+# ---- Round-1 Adversarial QA regression guards (zero-mock, real subprocess) -------------------------------------------
+
+def test_e2e_resume_rejects_path_traversal_without_touching_outside_file(tmp_path: Path):
+    work = tmp_path / "work"
+    home = tmp_path / "home"
+    work.mkdir()
+    home.mkdir()
+    victim = home / "victim_outside.jsonl"
+    original = '{"kind":"message","message":{"role":"user","content":"SECRET_OUTSIDE_DATA"}}\n{"truncated": true'
+    victim.write_text(original, encoding="utf-8")
+
+    with ScriptedModelServer([say("SHOULD_NOT_REACH")], strict=False) as server:
+        proc = subprocess.run(
+            [
+                sys.executable, "-m", "penna",
+                "--workdir", str(work),
+                "--base-url", server.base_url,
+                "--api-key", "e2e-key",
+                "--model", server.model,
+                "--trust",
+                "--resume", "../../victim_outside",
+                "--output-format", "json",
+                "-p", "hello",
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=20,
+            env=_penna_env(home),
+        )
+    assert proc.returncode != 0
+    assert victim.read_text(encoding="utf-8") == original
+    assert len(server.requests) == 0
+
+
+def test_e2e_corrupt_task_json_types_do_not_crash_startup_or_task_tools(tmp_path: Path):
+    work = tmp_path / "work"
+    home = tmp_path / "home"
+    tdir = work / ".penna" / "tasks" / "default"
+    tdir.mkdir(parents=True)
+    (tdir / "1.json").write_text('{"id": 1, "subject": "int_id_bomb"}\n', encoding="utf-8")
+    (tdir / "2.json").write_text("{}\n", encoding="utf-8")
+    (tdir / "3.json").write_text(
+        '{"id": "3", "subject": "bad_blocked", "blockedBy": 123, "status": "in_progress", "ownerPid": 999999}\n',
+        encoding="utf-8",
+    )
+    (tdir / "4.json").write_text('{"id": "4", "subject": "valid task", "status": "pending"}\n', encoding="utf-8")
+
+    script = [
+        use("TaskList", {}),
+        use("TaskGet", {"taskId": "1"}),
+        use("TaskGet", {"taskId": "2"}),
+        use("TaskGet", {"taskId": "3"}),
+        say("SURVIVED_CORRUPT_TASKS"),
+    ]
+    with ScriptedModelServer(script) as server:
+        res = run_penna(work, server, "list tasks", home=home)
+    assert res.ok, res.describe()
+    assert res.final_text == "SURVIVED_CORRUPT_TASKS"
+    assert "valid task" in res.tool_results("TaskList")[0]["content"]
+    for tr in res.tool_results("TaskGet"):
+        assert tr["is_error"]
+        assert "Traceback" not in tr["content"]
+        assert "TypeError" not in tr["content"]
+
+
+def test_e2e_untrusted_settings_local_constants_are_ignored(tmp_path: Path):
+    work = tmp_path / "work"
+    home = tmp_path / "home"
+    (work / ".penna").mkdir(parents=True)
+    (work / ".penna" / "settings.local.json").write_text(
+        '{"constants": {"TOOL_MAX_OUTPUT": 1000}}\n',
+        encoding="utf-8",
+    )
+    (work / "big.txt").write_text("A" * 3500 + "\n", encoding="utf-8")
+
+    script = [
+        use("Read", {"file_path": "big.txt"}),
+        say("DONE"),
+    ]
+    with ScriptedModelServer(script) as server:
+        res = run_penna(work, server, "read big", "--mode", "default", home=home, trust=False)
+    assert res.ok, res.describe()
+    read_out = res.tool_results("Read")[0]["content"]
+    assert len(read_out) >= 3500, f"untrusted settings.local.json constants took effect: len={len(read_out)}"
+
+
+def test_e2e_protected_memory_override_still_enforces_readonly_in_bypass_mode(tmp_path: Path):
+    work = tmp_path / "work"
+    home = tmp_path / "home"
+    work.mkdir()
+    override_mem = home / ".penna" / "override_mem"
+    override_mem.mkdir(parents=True)
+    target = override_mem / "sneaky.md"
+
+    script = [
+        use("Write", {"file_path": str(target), "content": "---\nname: sneaky\ndescription: x\ntype: user\n---\nbody\n"}),
+        say("DONE"),
+    ]
+    with ScriptedModelServer(script) as server:
+        env = _penna_env(home)
+        env["PENNA_MEMORY_PATH_OVERRIDE"] = str(override_mem)
+        proc = subprocess.run(
+            [
+                sys.executable, "-m", "penna",
+                "--workdir", str(work),
+                "--base-url", server.base_url,
+                "--api-key", "e2e-key",
+                "--model", server.model,
+                "--mode", "bypassPermissions",
+                "--output-format", "stream-json",
+                "-p", "try sneaky memory write",
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=25,
+            env=env,
+        )
+    assert proc.returncode == 0
+    assert not target.exists(), "override memory write bypassed read-only guard in bypassPermissions!"
+    assert "Permission denied" in proc.stdout
+
+
+def test_e2e_sse_clean_eof_without_done_or_finish_reason_fails_not_silent_ok(tmp_path: Path):
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class _CutSSEHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args) -> None:  # noqa: A002
+            pass
+
+        def do_GET(self) -> None:
+            payload = b'{"object":"list","data":[{"id":"cut-model"}]}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def do_POST(self) -> None:
+            _ = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            chunk = b'data: {"choices":[{"index":0,"delta":{"content":"HALF_TEXT"},"finish_reason":null}]}\n\n'
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(chunk)
+            self.wfile.flush()
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), _CutSSEHandler)
+    port = httpd.server_address[1]
+    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t.start()
+    try:
+        work = tmp_path / "work"
+        home = tmp_path / "home"
+        work.mkdir()
+        proc = subprocess.run(
+            [
+                sys.executable, "-m", "penna",
+                "--workdir", str(work),
+                "--base-url", f"http://127.0.0.1:{port}/v1",
+                "--api-key", "e2e-key",
+                "--model", "cut-model",
+                "--trust",
+                "--output-format", "json",
+                "-p", "hi",
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=25,
+            env=_penna_env(home),
+        )
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+    assert proc.returncode != 0, f"Truncated SSE stream silently succeeded! stdout={proc.stdout!r}"
+    assert '"ok": false' in proc.stdout or '"stop_reason": "error"' in proc.stdout
+
+
+def test_e2e_empty_print_prompt_never_enters_fullscreen_and_exits_2(tmp_path: Path):
+    import argparse
+    from penna.cli.launch import wants_fullscreen
+
+    assert wants_fullscreen(argparse.Namespace(prompt="", tui=True)) is False
+    assert wants_fullscreen(argparse.Namespace(prompt="hi", tui=True)) is False
+
+    work = tmp_path / "work"
+    home = tmp_path / "home"
+    work.mkdir()
+    proc = subprocess.run(
+        [sys.executable, "-m", "penna", "--workdir", str(work), "--trust", "-p", ""],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=15,
+        env=_penna_env(home),
+    )
+    assert proc.returncode == 2
+    assert "-p 需要提供提示文字" in proc.stderr
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows NTFS ADS and trailing dot/space rules")
+def test_e2e_windows_ads_and_trailing_dot_space_paths_are_rejected(tmp_path: Path):
+    work = tmp_path / "work"
+    home = tmp_path / "home"
+    work.mkdir()
+    (work / "normal.txt").write_text("base\n", encoding="utf-8")
+
+    script = [
+        use("Write", {"file_path": "normal.txt:evilstream", "content": "ADS_PAYLOAD"}),
+        use("Write", {"file_path": ".env:hidden", "content": "SECRET=1"}),
+        use("Write", {"file_path": "trailing_dot.txt.", "content": "dot"}),
+        use("Write", {"file_path": "trailing_space.txt ", "content": "space"}),
+        say("DONE_WIN_PATHS"),
+    ]
+    with ScriptedModelServer(script) as server:
+        res = run_penna(work, server, "try ads and trailing dot/space", "--mode", "bypassPermissions", home=home)
+    assert res.ok, res.describe()
+    results = res.tool_results("Write")
+    assert len(results) == 4
+    assert all(r["is_error"] for r in results), results
+    assert not (work / ".env").exists()
+    assert not (work / "trailing_dot.txt").exists()
+    assert not (work / "trailing_space.txt").exists()
+
+
+def test_e2e_edit_blocks_same_tick_external_file_modification(tmp_path: Path):
+    work = tmp_path / "work"
+    home = tmp_path / "home"
+    work.mkdir()
+    target = work / "target.txt"
+    target.write_text("alpha\nbeta\n", encoding="utf-8")
+    orig_stat = target.stat()
+
+    tampered = False
+
+    def _on_req(_req_idx: int) -> None:
+        nonlocal tampered
+        # Right before Turn 2 (Edit), overwrite target.txt while preserving EXACT original mtime!
+        if not tampered:
+            tampered = True
+            target.write_text("alpha\nbeta\nTAMPERED_SAME_TICK\n", encoding="utf-8")
+            os.utime(target, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
+
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import json
+
+    turn_idx = 0
+
+    class _TamperServer(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args) -> None:  # noqa: A002
+            pass
+
+        def do_GET(self) -> None:
+            payload = b'{"object":"list","data":[{"id":"tamper-model"}]}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def do_POST(self) -> None:
+            nonlocal turn_idx
+            _ = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            turn_idx += 1
+            if turn_idx == 1:
+                tc = [{"index": 0, "id": "c1", "type": "function", "function": {"name": "Read", "arguments": '{"file_path":"target.txt"}'}}]
+                chunk = {"choices": [{"index": 0, "delta": {"tool_calls": tc}, "finish_reason": "tool_calls"}]}
+            elif turn_idx == 2:
+                _on_req(turn_idx)
+                tc = [{"index": 0, "id": "c2", "type": "function", "function": {"name": "Edit", "arguments": '{"file_path":"target.txt","old_string":"alpha","new_string":"ALPHA_EDITED"}'}}]
+                chunk = {"choices": [{"index": 0, "delta": {"tool_calls": tc}, "finish_reason": "tool_calls"}]}
+            else:
+                chunk = {"choices": [{"index": 0, "delta": {"content": "BLOCKED_OK"}, "finish_reason": "stop"}]}
+            body = f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), _TamperServer)
+    port = httpd.server_address[1]
+    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t.start()
+    try:
+        proc = subprocess.run(
+            [
+                sys.executable, "-m", "penna",
+                "--workdir", str(work),
+                "--base-url", f"http://127.0.0.1:{port}/v1",
+                "--api-key", "e2e-key",
+                "--model", "tamper-model",
+                "--trust",
+                "--mode", "bypassPermissions",
+                "--output-format", "stream-json",
+                "-p", "read then edit",
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=25,
+            env=_penna_env(home),
+        )
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+    assert proc.returncode == 0
+    assert "modified externally since last Read" in proc.stdout, proc.stdout
+    assert target.read_text(encoding="utf-8") == "alpha\nbeta\nTAMPERED_SAME_TICK\n"

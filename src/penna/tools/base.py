@@ -187,16 +187,29 @@ _WIN_RESERVED_DEVICE_NAMES = frozenset({
 
 
 def validate_path_input(path: str) -> str | None:
-    """Reject paths that crash or hang file tools (embedded NUL bytes, Windows reserved device names)."""
+    """Reject paths that crash, hang, or alias unsafely (NUL bytes, Windows reserved devices, ADS, trailing dots/spaces)."""
     if "\x00" in path:
         return "path contains an embedded NUL character"
     if os.name == "nt":
-        for seg in path.replace("\\", "/").split("/"):
+        norm = path.replace("\\", "/")
+        segs = norm.split("/")
+        for idx, seg in enumerate(segs):
             if not seg or seg in (".", ".."):
                 continue
-            # Strip Windows alternate data streams (:stream), trailing dots/spaces, and extension.
-            cleaned = seg.split(":", 1)[0].rstrip(" .")
-            stem = cleaned.split(".", 1)[0].lower()
+            # Allow Windows drive letter (e.g., C:) at index 0, or after extended prefix //?/C:
+            is_drive = (
+                len(seg) == 2
+                and seg[0].isalpha()
+                and seg[1] == ":"
+                and (idx == 0 or (idx == 3 and segs[:3] == ["", "", "?"]))
+            )
+            if is_drive:
+                continue
+            if ":" in seg:
+                return f"path contains a Windows Alternate Data Stream colon in {seg!r} and is not allowed"
+            if seg.endswith((".", " ")):
+                return f"path segment {seg!r} ends with a trailing dot or space which is unsafe on Windows"
+            stem = seg.split(".", 1)[0].lower()
             if stem in _WIN_RESERVED_DEVICE_NAMES:
                 return f"path refers to Windows reserved device name {seg!r} and cannot be opened safely"
     return None

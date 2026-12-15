@@ -197,12 +197,19 @@ async def _protocol_lines(resp: httpx.Response) -> AsyncIterator[str]:
             yield line
 
 
-async def _sse_chunks(resp: httpx.Response, secrets: tuple[str, ...] = ()) -> AsyncIterator[dict[str, Any]]:
+async def _sse_chunks(
+    resp: httpx.Response,
+    secrets: tuple[str, ...] = (),
+    *,
+    done_flag: list[bool] | None = None,
+) -> AsyncIterator[dict[str, Any]]:
     async for line in _protocol_lines(resp):
         if not line.startswith("data:"):
             continue
         data = line[5:].strip()
         if data == "[DONE]":
+            if done_flag is not None:
+                done_flag[0] = True
             return
         if not data:
             continue
@@ -869,7 +876,8 @@ class OpenAIModel:
         usage: dict[str, Any] | None = None   # 最後一個 usage 物件；cache_n（llama.cpp）可能在別的 chunk，所以串流結束才送出
         cache_n: int | None = None
         finish_reason: str = ""
-        async for chunk in _sse_chunks(resp, (self.api_key,)):
+        done_flag = [False]
+        async for chunk in _sse_chunks(resp, (self.api_key,), done_flag=done_flag):
             pending: list[Event] = []
             if u := chunk.get("usage"):
                 usage = u
@@ -937,6 +945,10 @@ class OpenAIModel:
                 cid = f"call_{uuid.uuid4().hex[:12]}"
                 yield ToolCallStart(index=idx, id=cid, name=cname)
                 yield ToolCallArgsDelta(index=idx, text=cargs)
+        if alert is None and not done_flag[0] and not finish_reason:
+            raise httpx.RemoteProtocolError(
+                "SSE stream closed unexpectedly before finish_reason or [DONE]"
+            )
         if finish_reason:
             yield StreamDone(finish_reason=finish_reason)
 

@@ -282,7 +282,13 @@ class Session:
 
     @classmethod
     def load(cls, workdir: Path, session_id: str, traces_root: Path | None = None) -> "Session":
-        path = sessions_dir(workdir) / f"{session_id.removesuffix('.jsonl')}.jsonl"
+        stem = session_id.removesuffix(".jsonl")
+        if not stem or "/" in stem or "\\" in stem or ".." in stem or "\x00" in stem or ":" in stem:
+            raise FileNotFoundError(f"無效的對話存檔編號：{session_id!r}")
+        base = sessions_dir(workdir).resolve()
+        path = (base / f"{stem}.jsonl").resolve()
+        if not path.is_relative_to(base):
+            raise FileNotFoundError(f"無效的對話存檔編號：{session_id!r}")
         if not path.is_file():
             raise FileNotFoundError(f"找不到對話存檔 {path}")
         warnings: list[str] = []
