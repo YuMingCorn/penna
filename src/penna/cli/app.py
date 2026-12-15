@@ -1449,6 +1449,18 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
             if line.startswith("!"):
                 await run_shell_escape(line)
                 continue
+            if "/" in line and agent.services.project is not None:
+                from .commands import expand_inline_skills
+
+                expanded = expand_inline_skills(
+                    line,
+                    agent.services.project,
+                    agent.scope.session,
+                    tool_names=agent.scope.tools.names(),
+                    notify=lambda msg: console.print(Text(msg, style="yellow"), soft_wrap=True),
+                )
+                if expanded:
+                    line = expanded
             if await run_prompt(line):
                 continue
             quitting = False

@@ -4254,32 +4254,97 @@ def _unmet_warning(name: str, unmet: list[str]) -> str:
     return f"Skill「{name}」的條件目前不符（{'；'.join(bits)}）；仍照你的指令載入，需要這些條件的步驟可能做不到。"
 
 
-def skill_command_prompt(line: str, project: Any, session: Session, *, tool_names: Iterable[str] | None = None,
-                         notify: Callable[[str], None] | None = None) -> str | None:
-    """「/名稱 參數」載入同名 Skill，回傳要送給模型的訊息；不是 Skill 時回 None。
-    專案過期（Skill 剛新增、修改或刪除）就先重新讀一次，-p 和其他直接呼叫的路徑也看得到新的 Skill。
-    Skill 的條件（平台、所需工具）不符時照樣載入，但用 notify 提醒使用者，訊息裡也告訴模型。"""
-    parts = line.strip().split(None, 1)
-    head, rest = (parts + ["", ""])[:2]
-    if project is None or len(head) < 2 or not head.startswith("/"):
+_INLINE_SLASH_RX = re.compile(r"(?:^|(?<=\s))(/[^\s]+)")
+
+
+def expand_inline_skills(
+    line: str,
+    project: Any,
+    session: Session,
+    *,
+    tool_names: Iterable[str] | None = None,
+    notify: Callable[[str], None] | None = None,
+) -> str | None:
+    """Expand one or more known `/<skill>` tokens anywhere in a prompt (Q16).
+
+    Built-in control commands stay single leading commands and are ignored here.
+    Unknown `/foo` tokens and filesystem paths like `/usr/bin/python` remain untouched plain text.
+    """
+    if project is None or "/" not in line:
         return None
-    if ALIASES.get(head.lower(), head.lower()) in HANDLERS:
+    stripped = line.strip()
+    if not stripped:
+        return None
+    first = stripped.split(None, 1)[0]
+    if first.startswith("/") and ALIASES.get(first.lower(), first.lower()) in HANDLERS:
         return None
     if project.is_stale():
         project = project.reloaded()
-    skill = project.find_skill(head[1:])
-    if skill is None:
+
+    matched_spans: list[tuple[int, int, str, Any]] = []
+    seen_names: set[str] = set()
+    for m in _INLINE_SLASH_RX.finditer(line):
+        tok = m.group(1)
+        if len(tok) < 2:
+            continue
+        if ALIASES.get(tok.lower(), tok.lower()) in HANDLERS:
+            continue
+        sk = project.find_skill(tok[1:])
+        if sk is None:
+            continue
+        matched_spans.append((m.start(1), m.end(1), tok, sk))
+
+    if not matched_spans:
         return None
+
     from ..context.project import skill_command_message, skill_unmet
     from ..runtime import events as ev
 
-    unmet = skill_unmet(skill, tool_names=None if tool_names is None else list(tool_names))
-    if unmet and notify is not None:
-        notify(_unmet_warning(skill.name, unmet))
-    message = skill_command_message(skill, head, rest.strip(), unmet)
-    project.record_skill_use(skill, via="slash")
-    session.record(ev.SkillLoaded(name=skill.name, source=skill.source, path=str(skill.path), via="slash"))
-    return message
+    tool_list = None if tool_names is None else list(tool_names)
+
+    # Single leading skill preserves exact legacy skill_command_message format
+    if len(matched_spans) == 1 and stripped.startswith(matched_spans[0][2]):
+        _, _, tok, sk = matched_spans[0]
+        rest = stripped[len(tok):].strip()
+        unmet = skill_unmet(sk, tool_names=tool_list)
+        if unmet and notify is not None:
+            notify(_unmet_warning(sk.name, unmet))
+        msg = skill_command_message(sk, tok, rest, unmet)
+        project.record_skill_use(sk, via="slash")
+        session.record(ev.SkillLoaded(name=sk.name, source=sk.source, path=str(sk.path), via="slash"))
+        return msg
+
+    # Multi-skill or mid-prompt skill expansion: render each unique skill block in order, then remaining user prompt
+    blocks: list[str] = []
+    for _, _, tok, sk in matched_spans:
+        key = sk.name.casefold()
+        if key in seen_names:
+            continue
+        seen_names.add(key)
+        unmet = skill_unmet(sk, tool_names=tool_list)
+        if unmet and notify is not None:
+            notify(_unmet_warning(sk.name, unmet))
+        blocks.append(skill_command_message(sk, tok, "", unmet))
+        project.record_skill_use(sk, via="slash")
+        session.record(ev.SkillLoaded(name=sk.name, source=sk.source, path=str(sk.path), via="slash"))
+
+    # Strip matched leading /skill tokens while keeping remaining text verbatim
+    out_chars = list(line)
+    for start, end, _, _ in reversed(matched_spans):
+        out_chars[start:end] = []
+    remainder = " ".join("".join(out_chars).split())
+    if remainder:
+        blocks.append(remainder)
+    return "\n\n".join(blocks)
+
+
+def skill_command_prompt(line: str, project: Any, session: Session, *, tool_names: Iterable[str] | None = None,
+                         notify: Callable[[str], None] | None = None) -> str | None:
+    """「/名稱 參數」或多 Skill 行內載入，回傳要送給模型的訊息；不是 Skill 時回 None。"""
+    stripped = line.strip()
+    if project is None or not stripped.startswith("/"):
+        return None
+    return expand_inline_skills(stripped, project, session, tool_names=tool_names, notify=notify)
 
 
 async def dispatch(line: str, app: App) -> Result:

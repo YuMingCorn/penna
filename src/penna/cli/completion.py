@@ -27,12 +27,18 @@ MODEL_SUBCOMMANDS: tuple[tuple[str, str], ...] = (
 
 
 def fuzzy_rank(query: str, text: str) -> float | None:
-    """越小越前面；None 是不符合。檔名開頭 < 檔名包含 < 路徑開頭 < 路徑包含 < 依序出現（字母間隔越小越前面）。"""
+    """越小越前面；None 是不符合。檔名/冒號項目開頭 < 包含 < 全名開頭 < 全名包含 < 依序出現。"""
     q, t = query.lower(), text.lower()
     if not q:
         return 0.0
     base = t.rstrip("/").rsplit("/", 1)[-1]
-    for rank, hit in enumerate((base.startswith(q), q in base, t.startswith(q), q in t)):
+    leaf = base.rsplit(":", 1)[-1] if ":" in base else base
+    for rank, hit in enumerate((
+        base.startswith(q) or leaf.startswith(q),
+        q in base,
+        t.startswith(q),
+        q in t,
+    )):
         if hit:
             return float(rank)
     pos, gaps = -1, 0
@@ -209,6 +215,13 @@ def make_completer(commands: SlashCommands, workdir: Path,
                 partial = text.partition(" ")[2]
                 for name, desc in subs:
                     yield Completion(name, start_position=-len(partial), display_meta=desc)
+                return
+            if word.startswith("/") and (" " in text or not text.startswith("/")):
+                # Mid-prompt slash completion: surface Skill commands only so users can compose multiple skills.
+                from .commands import HANDLERS
+                skill_cmds = [(n, d) for n, d in current_commands() if n.lower() not in HANDLERS]
+                for name, desc in slash_matches(skill_cmds, word):
+                    yield Completion(name + " ", start_position=-len(word), display=name, display_meta=desc)
                 return
             if not text.startswith("/") or " " in text:
                 return

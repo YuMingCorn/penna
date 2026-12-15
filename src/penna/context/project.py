@@ -266,7 +266,17 @@ def skill_roots(workdir: Path, home: Path | None = None, extra: Iterable[Path] =
 def skill_files(directory: Path) -> list[Path]:
     if not directory.is_dir():
         return []
-    return sorted(md for md in directory.glob("*/SKILL.md") if not md.parent.name.startswith("."))
+    found: list[Path] = []
+    seen: set[Path] = set()
+    for pattern in ("*/SKILL.md", "*/*/SKILL.md"):
+        for md in sorted(directory.glob(pattern)):
+            rel = md.relative_to(directory)
+            if any(part.startswith(".") for part in rel.parts[:-1]):
+                continue
+            if md not in seen:
+                seen.add(md)
+                found.append(md)
+    return found
 
 
 def discover_skills(workdir: Path, home: Path | None = None, extra: Iterable[Path] = (),
@@ -277,14 +287,33 @@ def discover_skills(workdir: Path, home: Path | None = None, extra: Iterable[Pat
                     plugin_discovery: PluginDiscoveryResult | None = None) -> tuple[dict[str, Skill], list[str]]:
     skills: dict[str, Skill] = {}
     errors: list[str] = []
+    discovery = (
+        plugin_discovery
+        if (include_plugins and plugin_discovery is not None)
+        else (discover_plugins(home=home, plugin_paths=tuple(plugin_paths), disabled_plugins=disabled_plugins)
+              if include_plugins else None)
+    )
+    plugin_prefixes_folded = {p.prefix.casefold() for p in discovery.packs} if discovery is not None else set()
+
     for d, source in skill_roots(workdir, home, extra, trusted=trusted, include_bundled=include_bundled):
+        is_project_source = source.endswith("_project") or source == "project"
         for md in skill_files(d):
             try:
                 meta = parse_simple_frontmatter(md.read_text(encoding="utf-8-sig", errors="replace"))
             except OSError as e:
                 errors.append(f"{md}: {e}")
                 continue
-            name, desc = meta.get("name") or md.parent.name, meta.get("description", "")
+            rel_parts = md.relative_to(d).parts[:-1]
+            leaf_name = (meta.get("name") or md.parent.name).strip()
+            if len(rel_parts) >= 2:
+                group = rel_parts[0]
+                if is_project_source and group.casefold() in plugin_prefixes_folded:
+                    errors.append(f"{md}: 專案巢狀 Skill 前綴 {group!r} 與已安裝外掛衝突，已略過")
+                    continue
+                name = f"{group}:{leaf_name}" if ":" not in leaf_name else leaf_name
+            else:
+                name = leaf_name
+            desc = meta.get("description", "")
             if not desc:
                 errors.append(f"{md}: frontmatter 缺少 description，已略過")
                 continue
@@ -298,12 +327,7 @@ def discover_skills(workdir: Path, home: Path | None = None, extra: Iterable[Pat
                 platforms += [x for x in known if x not in platforms]
             tools = frontmatter_list(meta.get("requires-tools") or meta.get("requires_tools", ""))
             skills[name] = Skill(name, desc, md, source, skills.get(name), tuple(platforms), tuple(tools))
-    if include_plugins:
-        discovery = (
-            plugin_discovery
-            if plugin_discovery is not None
-            else discover_plugins(home=home, plugin_paths=tuple(plugin_paths), disabled_plugins=disabled_plugins)
-        )
+    if include_plugins and discovery is not None:
         for asset in discovery.skills.values():
             if asset.qualified_name not in skills:
                 skills[asset.qualified_name] = Skill(

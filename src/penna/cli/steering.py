@@ -464,7 +464,7 @@ class SteerInput:
             return False
         text = app.current_buffer.document.text_before_cursor
         word = text.rsplit(None, 1)[-1] if text.strip() and not text[-1].isspace() else ""
-        return text.startswith("/") or word.startswith("@")
+        return text.startswith("/") or word.startswith("/") or word.startswith("@")
 
     def _build_session(self) -> Any:
         from prompt_toolkit import PromptSession

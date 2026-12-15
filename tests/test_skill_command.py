@@ -72,8 +72,10 @@ async def test_slash_loaded_body_survives_tool_output_clearing(dirs):
     app.agent.reconfigure(compaction=CompactionConfig(clear_at=10, summarize_at=10**9, keep_tool_results=1))
     res = await dispatch("/release", app)
     await run_once(res.run_prompt, app.agent, app.renderer, None)
+    from penna.context.compact import is_cleared
+
     last = model.requests[-1]
-    assert any(m.get("role") == "tool" and m.get("content") == CLEARED for m in last), "清除層沒有跑到"
+    assert any(m.get("role") == "tool" and is_cleared(m.get("content")) for m in last), "清除層沒有跑到"
     assert any(BODY in t for t in _user_texts(last))
     assert_valid_history(app.agent.scope.session.messages)
 
@@ -88,8 +90,10 @@ async def test_body_loaded_by_the_skill_tool_also_survives_tool_output_clearing(
     app.agent.scope.tools.add(gated_tool("Big", result="x" * 500, read_only=True))
     app.agent.reconfigure(compaction=CompactionConfig(clear_at=10, summarize_at=10**9, keep_tool_results=1))
     await run_once("做發版", app.agent, app.renderer, None)
+    from penna.context.compact import is_cleared
+
     last = model.requests[-1]
-    assert any(m.get("role") == "tool" and m.get("content") == CLEARED for m in last), "清除層沒有跑到"
+    assert any(m.get("role") == "tool" and is_cleared(m.get("content")) for m in last), "清除層沒有跑到"
     assert any(m.get("role") == "tool" and BODY in (m.get("content") or "") for m in last)
     assert_valid_history(app.agent.scope.session.messages)
 

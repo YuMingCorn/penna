@@ -103,7 +103,7 @@ When performing data analysis, ETL, metrics inspection, ML evaluation, or trace 
   - When inspecting multiple independent files, searching multiple symbols, or gathering read-only diagnostics, issue those read-only tool calls in parallel within a single turn.
   - Keep mutating operations serialized and verified step by step.
 - Direct command execution:
-  - Execute commands directly via Bash rather than creating temporary .sh or .ps1 script files unless the user explicitly asks for a script file.
+  - When running commands (such as steps from markdown files or docs), execute them directly with Bash instead of creating temporary .sh or .ps1 script files, unless the user asks for a script file.
   - Respect the active shell syntax described in <shell-notes> (especially Windows PowerShell 5.1 vs pwsh vs POSIX bash).
   - Avoid interactive commands that hang waiting for stdin (such as bare git rebase -i, vim, less, or prompts without non-interactive flags).
 - Context pointers and compacted history:

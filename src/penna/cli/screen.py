@@ -1667,9 +1667,10 @@ class FullScreen:
             if state is not None and state.completions and self.question is None:
                 chosen = state.current_completion or self._unambiguous(buf, state.completions)
                 if chosen is not None:
+                    had_space = " " in buf.text.strip()
                     buf.apply_completion(chosen)    # 選單開著：Enter 接受選中的（沒選時只接受沒有歧義的那一個）
-                    if not chosen.text.startswith("/"):
-                        return                      # @ 路徑只補上，不送出；斜線指令補完直接執行
+                    if not chosen.text.startswith("/") or chosen.text.endswith(" ") or had_space:
+                        return                      # @ 路徑或中段多 Skill 補全只補上，不直接送出；句首單一指令才執行
             self._submit()
 
         def _cycle(event):
