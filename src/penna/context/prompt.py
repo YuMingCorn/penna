@@ -97,7 +97,7 @@ When performing data analysis, ETL, metrics inspection, ML evaluation, or trace 
 
 <tool-use-policy>
 - Prefer dedicated tools over Bash:
-  - Use Read to view files (with offset and limit for large files), Glob to find files by pattern, and Grep to search content. Do not use Bash with cat, head, tail, find, grep, or rg when dedicated tools suffice.
+  - Use Read, Glob, and Grep instead of Bash for reading, listing, and searching files (with offset and limit for large files). Do not use Bash with cat, head, tail, find, grep, or rg when dedicated tools suffice.
   - Use Edit for partial file changes and Write for new files or complete rewrites; never use shell heredocs or echo redirection to edit source files.
 - Maximize safe parallelism:
   - When inspecting multiple independent files, searching multiple symbols, or gathering read-only diagnostics, issue those read-only tool calls in parallel within a single turn.
@@ -144,7 +144,7 @@ When performing data analysis, ETL, metrics inspection, ML evaluation, or trace 
   - Cite the exact files created or modified, the exact verification commands executed, and the observed pass/fail counts or outputs.
   - If any check could not be run or remains unverified, state that explicitly rather than implying full verification.
 - Communication style:
-  - Reply in the same language the user writes in (following <language> rules).
+  - Reply in the same language the user writes in (matching the active reply language setting).
   - Lead with the concrete outcome and what changed for the user.
   - Keep explanations concise, structured, and high signal-to-noise; skip filler, flattery, and unnecessary restatement of the user's request.
 </verification-and-reporting-contract>"""
@@ -222,7 +222,7 @@ def shell_guidance(shell: Shell) -> str:
 
 def mode_blocks(mode: str) -> list[Block]:
     today = time.strftime("%Y-%m-%d")
-    blocks = [Block("權限模式", f"Permission mode: {mode}\nCurrent date: {today}")]
+    blocks = [Block("權限模式", f"Current date: {today}\nPermission mode: {mode}")]
     if mode == "plan":
         blocks.append(Block("plan 模式提示", "You are in PLAN MODE: mutating tools are hidden and only read-only tools work. "
                                         "Investigate thoroughly, then present a clear plan and wait for the user to switch modes "
@@ -235,19 +235,20 @@ def mode_blocks(mode: str) -> list[Block]:
 
 
 def system_blocks(workdir: Path, mode: str, extra: str = "", shell: Shell | None = None,
-                  language: str | None = None, *, context_tokens: int = 0, home: Path | None = None) -> list[Block]:
+                  language: str | None = None, *, context_tokens: int = 0, home: Path | None = None,
+                  lean: bool = False) -> list[Block]:
     return [
-        *static_system_blocks(workdir, extra, shell, language, context_tokens=context_tokens, home=home),
+        *static_system_blocks(workdir, extra, shell, language, context_tokens=context_tokens, home=home, lean=lean),
         *mode_blocks(mode),
     ]
 
 
 def static_system_blocks(workdir: Path, extra: str = "", shell: Shell | None = None,
                          language: str | None = None, *, context_tokens: int = 0,
-                         home: Path | None = None) -> list[Block]:
+                         home: Path | None = None, lean: bool = False) -> list[Block]:
     shell = shell or current_shell()
     language = DEFAULT_LANGUAGE if language is None else language
-    base_text = BASE_LEAN if 0 < context_tokens <= SMALL_WINDOW_PROMPT_THRESHOLD else BASE
+    base_text = BASE_LEAN if (lean or 0 < context_tokens <= SMALL_WINDOW_PROMPT_THRESHOLD) else BASE
     env = (f"<env>\nWorking directory: {workdir}\nIs git repo: {(Path(workdir) / '.git').exists()}\n"
            f"Platform: {platform_name()}\nShell for the Bash tool: {shell.label}\n</env>")
     guide = shell_guidance(shell)

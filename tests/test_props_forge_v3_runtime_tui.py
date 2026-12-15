@@ -988,11 +988,11 @@ class AgentRegistryStateMachine(RuleBasedStateMachine):
                 assert by_name[name].stoppable is False
         self.stopped_before_start.clear()
 
-        # 5. Failed agents remain visible even past DONE_VISIBLE_S, while DONE/STOPPED hide.
+        # 5. Finished (DONE/STOPPED/FAILED) long-lived agents auto-fade past DONE_VISIBLE_S; running stay.
         future_rows = self.registry.snapshot(now + DONE_VISIBLE_S + 5.0)
-        assert all(r.status not in (DONE, STOPPED) for r in future_rows)
+        assert all(r.status not in (DONE, STOPPED, FAILED) for r in future_rows)
         future_names = {r.name for r in future_rows}
-        for name in self.running | self.failed:
+        for name in self.running:
             assert name in future_names
 
 

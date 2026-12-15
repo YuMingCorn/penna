@@ -217,17 +217,26 @@ def limit_output(text: str, limit: int | None = None, full_path: str = "") -> st
     limit = int_constant("TOOL_MAX_OUTPUT") if limit is None else limit
     if limit <= 0 or len(text) <= limit:
         return text
-    head = limit * 2 // 3
-    tail = limit - head
-    omitted = len(text) - limit
     if full_path:
         byte_len = len(text.encode("utf-8", errors="replace"))
+        probe_marker = (
+            f'<context-pointer path="{full_path}" kind="tool_output" bytes="{byte_len}">'
+            f"{len(text)} chars omitted; Read(offset, limit) or Grep."
+            "</context-pointer>"
+        )
+        budget = max(120, limit - len(probe_marker) - 4) if limit > len(probe_marker) + 124 else limit
+        head = budget * 2 // 3
+        tail = budget - head
+        omitted = max(0, len(text) - budget)
         marker = (
             f'<context-pointer path="{full_path}" kind="tool_output" bytes="{byte_len}">'
             f"{omitted} chars omitted; Read(offset, limit) or Grep."
             "</context-pointer>"
         )
     else:
+        head = limit * 2 // 3
+        tail = limit - head
+        omitted = len(text) - limit
         marker = f"... [{omitted} chars omitted; the full output was not saved] ..."
     return f"{text[:head]}\n\n{marker}\n\n{text[-tail:]}"
 

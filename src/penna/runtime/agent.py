@@ -915,6 +915,7 @@ class Agent:
                 scope.workdir,
                 language=cfg.language,
                 context_tokens=self.window_tokens(),
+                lean=not scope.include_skills and not scope.include_memory,
             )
             if self.services.project:
                 blocks += self.services.project.section_texts(

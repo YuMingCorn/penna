@@ -224,14 +224,14 @@ async def test_the_cache_safe_summary_request_keeps_the_pre_compaction_system_pr
 async def test_a_request_whose_rough_estimate_barely_fits_stays_cold(tmp_path):
     """手動壓縮沒有伺服器回報的 token 數，只有字元估計，而字元估計比伺服器實際算的少（實測約少兩成）。
     估計剛好塞得進視窗的對話，真的送出去會溢位，所以要留餘量、走冷請求。"""
-    probe = WindowedModel(text("好的，" + "x" * 40_000))
+    probe = WindowedModel(text("好的，" + "x" * 120_000))
     ctx, s = make(tmp_path, probe)
     await collect(query("hello", ctx))
     messages, schemas = ctx.main_request()
     used = estimate_tokens(messages)
     fits_unpadded = (used + estimate_text(json.dumps(schemas, ensure_ascii=False)) + estimate_text(SUMMARY_PROMPT)
                      + SUMMARY_OUTPUT_BUDGET + used * 12 // 100)   # 不加餘量時剛好放得下（多留的 12% 給指示裡的尾段說明）
-    model = WindowedModel(text("好的，" + "x" * 40_000), text("摘要"), window=fits_unpadded)
+    model = WindowedModel(text("好的，" + "x" * 120_000), text("摘要"), window=fits_unpadded)
     (tmp_path / "run").mkdir()
     ctx, s = make(tmp_path / "run", model)
     await collect(query("hello", ctx))

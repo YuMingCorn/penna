@@ -61,7 +61,7 @@ def test_observe_sets_activity_and_new_turn_clears_it():
     assert reg.snapshot(_now())[0].activity == ""
 
 
-def test_failed_stays_until_cleared_and_done_hides_after_30s():
+def test_done_and_failed_hide_after_10s_and_clear_skips_running():
     reg = AgentRegistry()
     reg.start("ok")
     reg.start("bad")
@@ -69,11 +69,11 @@ def test_failed_stays_until_cleared_and_done_hides_after_30s():
     reg.finish("ok", DONE)
     reg.finish("bad", FAILED)
     t = _now()
-    assert {r.name for r in reg.snapshot(t + 29)} == {"ok", "bad", "live"}
-    assert {r.name for r in reg.snapshot(t + 31)} == {"bad", "live"}
-    assert {r.name for r in reg.snapshot(t + 9999)} == {"bad", "live"}
+    assert {r.name for r in reg.snapshot(t + 9)} == {"ok", "bad", "live"}
+    assert {r.name for r in reg.snapshot(t + 11)} == {"live"}
+    assert {r.name for r in reg.snapshot(t + 9999)} == {"live"}
     reg.clear("live")                      # 執行中不能清
-    reg.clear("bad")
+    reg.clear("bad")                       # 已結束清掉是無動作
     assert {r.name for r in reg.snapshot(t + 9999)} == {"live"}
 
 
@@ -82,7 +82,7 @@ def test_elapsed_stops_at_finish_and_main_is_first():
     reg.start("a")
     reg.attach_main(UsageTracker("lead"))
     reg.finish("a", STOPPED)
-    row = [r for r in reg.snapshot(_now() + 10) if r.name == "a"][0]
+    row = [r for r in reg.snapshot(_now() + 5) if r.name == "a"][0]
     assert row.elapsed_s < 1 and row.status == STOPPED
     assert reg.snapshot(_now())[0].name == MAIN
 
