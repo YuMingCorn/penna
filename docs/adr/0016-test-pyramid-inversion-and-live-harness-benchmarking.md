@@ -1,6 +1,6 @@
 # Invert the test pyramid and mandate zero-trust live harness benchmarking
 
-Status: Accepted (extends ADR 0005, ADR 0012, and ADR 0015)
+Status: Implemented (extends ADR 0005, ADR 0012, and ADR 0015)
 Date: 2026-12-15
 
 Dogfooding and adversarial red-team runs against a real local model endpoint exposed a severe blind spot in Penna's testing structure. The repository accumulated 227 unit test files (2,866 collected tests, 52,440 lines of code) heavily reliant on in-process mocks and private-attribute assertions, alongside only 13 end-to-end files (108 tests, 2,127 lines). Despite 2,883 passing mocked unit tests, real-world testing immediately uncovered eight concrete failures: Windows console device hangs (`Read("CON")`), unhandled NUL-byte path errors, infinite open-stdin pipe blocking in print mode, 20-second retries against dead localhost ports, contradictory TUI status indicators (`idle` during active turns), CLI subcommand argument ordering failures, and cleared `Read` outputs omitting structured `<context-pointer>` tags.

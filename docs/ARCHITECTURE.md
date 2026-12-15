@@ -33,9 +33,12 @@ User Input -> Slash / Multi-Skill Expansion -> TurnRunner.prepare_turn
 3. **KV-Cache Prefix Stability & Context Pointers (ADR 0002, ADR 0004)**: System prompts order slow-changing blocks first (`BASE`, `<env>` without volatile date, `<shell-notes>`, `<language>`, `~/.penna/system-append.md`, project context) and volatile mode blocks last. Truncated or compacted outputs persist under user-side session storage and leave a structured `<context-pointer>` readable via `Read(offset, limit)` or `Grep`.
 4. **Non-Blocking Terminal & Isolated Concurrency (ADR 0007, ADR 0009, ADR 0010, ADR 0013)**: The TUI asyncio event loop never runs blocking disk locks, full-directory hashes, or `git clone` subprocesses. Startup memory and task status snapshots are read-only and off-thread. **Plugin Packs** load declarative **Skills** and **Named Agents** immediately under `<Prefix>:<name>`, while bundled `hooks` and `mcpServers` remain disabled until explicit user approval.
 
-## Verification Pyramid
+## Verification Pyramid (ADR 0016)
 
-1. **Static & Layer Gates**: `uv run mypy` (strict on `runtime`, `context`, `model`) and `tests/test_architecture_layers.py` + `tests/test_spec_consistency.py`.
-2. **Unit, Property & Terminal Tests**: `uv run pytest` (including Hypothesis property/prove tests and PTY `tests/terminal`).
-3. **Formal Turn-Lifecycle Model**: `.agents/skills/verify-tool-turn-lifecycle/ToolTurnLifecycle.tla` checked exhaustively by TLC whenever `executor.py`, `loop.py`, `session.py`, `client.py`, or `pool.py` changes.
-4. **Behavioral Eval Gate**: `tests/test_behavioral_eval_gate.py` verifying zero-loop convergence, compaction pointer recovery, plan-mode compliance, and data-analysis discipline end-to-end.
+Detailed submodule architecture, decision flowcharts, and sequence diagrams live in [internal/README.md](../internal/README.md).
+
+1. **Static & Layer Gates**: `uv run mypy` (strict on `runtime`, `context`, `model`) and `tests/test_architecture_layers.py` (enforcing zero mocks in `tests/e2e/test_*.py`) + `tests/test_spec_consistency.py`.
+2. **Core Invariant Floor (`tests/test_*.py`, 38 suites)**: Hypothesis property tests, formal policy/compaction/stream/persistence proofs, security containment boundaries, OS process-tree cleanup, WAL crash recovery, and the behavioral eval gate (`tests/test_behavioral_eval_gate.py`).
+3. **Aggressive Zero-Mock Offline E2E & Terminal Suites (`tests/e2e/`, `tests/terminal/`)**: 1,100+ real subprocess, loopback HTTP, NTFS/git, and ConPTY E2E tests covering wire chaos, Windows filesystem chaos, process/signal recovery, security red-teaming, compaction/loop torture, plugins/skills/MCP, failover routing, and multi-instance concurrency.
+4. **Formal Turn-Lifecycle Model**: `.agents/skills/verify-tool-turn-lifecycle/ToolTurnLifecycle.tla` checked exhaustively by TLC whenever `executor.py`, `loop.py`, `session.py`, `client.py`, or `pool.py` changes.
+5. **Live Harness Benchmark (`benchmarks/`)**: Objective zero-auth public datasets (Aider Polyglot Python, DABench, DABstep, FinanceBench, RepoQA, Security IPI, BFCL) run sequentially against local model endpoints with head-to-head `mcode` A/B scorecards.

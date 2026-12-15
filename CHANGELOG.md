@@ -20,6 +20,40 @@
 
 ## Unreleased
 
+## 0.6.0, 2026-12-16
+
+進版依據：依 0.x.y 階段 Semantic Versioning 2.0.0 規範，本次實作正交迴圈控制與工具遮蔽（ADR 0015）、測試金字塔倒轉與零信任實機基準評測（ADR 0016）、統一可檢索 `<context-pointer>` 佔位符與多斜線 Skill 行內展開、非同步 Plugin Marketplace 安裝與專案層 Plugin 管理強化、7 大子模組高解析架構／流程／時序圖（`internal/diagrams/`），並完成兩輪深度敵對拷問修復全數 48 項安全、穩定性、壓縮、記憶與設定邊界缺陷，故進版至 `MINOR` `0.6.0`。
+
+### 新增
+
+- 正交迴圈控制與工具遮蔽（ADR 0015）：
+  - `plan` 模式與唯讀子代理於工具 schema 層直接遮蔽變更工具，消除寫入拒絕迴圈。
+  - 統一確定性 `LoopGuard`（偵測重複呼叫、`Bash`/`TaskUpdate` 與 `Edit`/revert ping-pong 震盪、`thinking_runaway`、壓縮清除讀取指紋與 `doom_loop` 升級），並獨立隔離壓縮連續失敗（3 次停用）與即時重填（3 次 thrash 止血）斷路器。
+  - 清除過時死碼（`CallBreaker.is_looping`、`Read._loop_breaker`、`_bash_since_edit`、`BASH_NO_PROGRESS_STREAK`、`MAX_COMPACTIONS_WITHOUT_MUTATION`）。
+- 測試金字塔倒轉、零 Mock 契約與實機基準評測（ADR 0016）：
+  - 精簡單元測試至 38 套核心不變量套件（567 項，-80.2%），同步擴張零 Mock 真實子行程／Loopback／ConPTY E2E 測試逾 10 倍至 1,150+ 項，並由 `tests/test_architecture_layers.py` 強制禁止 `tests/e2e/test_*.py` 使用任何 Mock。
+  - 新增 `benchmarks/` 客觀公開資料集基準執行器與 `penna` vs `MiniMax-AI/minimax-code` (`mcode`) 同模型 A/B 計分板（本地 `qwen4-35b-a3b-compact` Tier 1 實測：`penna` Pass@1 66.7% [10/15]、平均 132.1s、KV 快取命中 83.0%、Security IPI 2/2 vs `mcode` 53.3% [8/15]、平均 188.3s、Security IPI 0/2）。
+- 統一可檢索 `<context-pointer>` 與多斜線 Skill 展開：
+  - 工具輸出溢位、Layer-1 `Read` 清除與摘要壓縮全面輸出結構化 `<context-pointer>`，可直接以 `Read(offset, limit)` 或 `Grep` 精準檢索；支援 `-p` 與互動模式多 `/skill` 行內展開且完整保留多行換行、縮排與大小寫獨立名稱。
+- 強化 `penna plugin` CLI（支援 `--trust`、`--scope user|project`、`enable`/`disable`/`trust`/`untrust`/`marketplace` 與 `/plugins reload`）及 `PluginsPanel` 次分頁捲動視窗。
+- 新增 `internal/diagrams/` 10 張 Clean SaaS 4K PNG + 無損 SVG（系統全景、7 大子模組架構圖、核心決策流程圖與 2 張關鍵時序圖）與 [internal/README.md](internal/README.md)。
+
+### 安全性與穩定性修復（兩輪敵對拷問全數歸零）
+
+- **權限與信任邊界**：
+  - 修復 `--resume` 路徑穿越漏洞（嚴格限制於 `sessions_dir` 內）；修復未信任工作區以空白字元（`" bypassPermissions "`／`" auto "`／`" acceptEdits "`）、單獨 `constants`、`settings.local.json`、無 URL 雲端 `models.nodes`、`models.sampling`、`.env` 雲端金鑰及 `refresh_project()` 漏傳 `restrict_project=True` 繞過信任閘門之問題。
+  - 收緊 `bypassPermissions` `_bypass_still_asks` 納入 `.penna/mcp.json` 與 `~/.penna/.env`；修復受保護記憶覆寫路徑在 `bypassPermissions` 繞過唯讀防護、專案 Skill 冒充全域外掛前綴、`USER_SCOPE_KEYS` 跨 scope 靜默越權與 `approvedPluginExec` 移除未清理／比對 `root.name` 劫持。
+  - 阻擋 Windows 保留裝置名、NTFS Alternate Data Streams (`:`)、尾端點／空白、`.penna/plugins/` 根目錄 NTFS Junction 逃逸與 `marketplace.json` `file://`/本機路徑逃逸。
+- **記憶（M3）、壓縮與檔案安全**：
+  - 新增 `is_safe_memory_root` 禁止 `autoMemoryDirectory` 指向 `.git` 或 `~/.penna`（徹底杜絕啟動污染與 `/memory consolidate` 誤刪 `~/.penna/AGENTS.md`）；啟用系統提示 `verify_hashes=True` 完整性警示；禁止記憶深度 >3 或非 `.md` 繞過寫入防護；強化不可見 Unicode（全 `Cf` 類別、Variation Selectors `U+FE00–U+FE0F`、`U+180E`、軟連字號）與標籤注入攔截及召回淨化；過濾 `.hashes.json` 汙染鍵；未信任唯讀模式同步封鎖 `/memory rehash` 與 `/memory delete`。
+  - 修復 `context_window=4096` 小視窗壓縮與 `read_token_budget` 縮放、`compact._with_instruction` 保留多模態 `list` 內容、`/compact` 遇 HTTP 429/500 雙層重試放大與 `pre_compact` 阻塞、24-byte 截斷損毀 PNG 毒化歷史、`read_pdf` 大小與行數上限，以及 `Edit` 同 tick 外部竄改 SHA-256 防覆寫檢查。
+- **執行期、串流、Plugin 與設定韌性**：
+  - 修復 SSE 中途無 `finish_reason`／`[DONE]` 乾淨斷線被靜默視為正常完成、Windows ConPTY 下 `/plugins install` 與 `marketplace add` 按 `Esc` 未終止 `git-remote-http.exe` 行程樹導致凍結、`/plugins marketplace remove ../bad` 閃退 TUI、`_reload_plugins_live` 倍增 hooks 且移除外掛未關閉 MCP 行程與工具、並發 `plugin add` TOCTOU 競態、10,000+ 層巢狀 JSON `RecursionError` DoS、畸形任務檔／設定檔啟動崩潰、`NaN`/`Infinity` 非標準 JSON 與環境變數驗證繞過、`penna config set llm_judges_enabled` `AttributeError`、`extra_body` 機密遮罩、`penna -p ""` 在 TTY 誤進全螢幕與 CLI 含空白 JSON 引號解析。
+
+### 驗證與打包
+
+- 通過 `uv run mypy`（46 個原始檔零錯誤）、TLA+ `ToolTurnLifecycle.tla` TLC 模型檢查（12,032 狀態／6,960 獨立狀態零違規）、完整倒轉測試金字塔（38 套核心不變量單元測試 + 1,150+ 項零 Mock E2E + 53 項 VT 終端測試全綠），以及 `uv build` 與 `packaging/build_exe.py` 打包煙霧驗證。
+
 ## 0.5.0, 2026-12-14
 
 進版依據：依 0.x.y 階段 Semantic Versioning 2.0.0 規範，本次新增使用者全域宣告式 Plugin Packs（ADR 0013）、統一 `tier1`/`tier2` 槽位感知輔助模型調度（ADR 0014）、`/settings` `Models` 分頁整併（ADR 0009 修訂）、統一底部背景活動面板與 `PagerPanel`、全狀態 `Ctrl+C` 快速退出防護，並依 ADR 0004 移除舊版專用 Office 寫入工具與內建 `office-documents` Skill，同時包含多項執行期、排隊中斷與打包安裝修復，故進版至 `MINOR` `0.5.0`。
