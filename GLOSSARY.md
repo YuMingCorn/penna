@@ -103,8 +103,12 @@ A ranked directory family that holds unprefixed on-demand **Skills**, ordered ac
 _Avoid_: Flat skill folder
 
 **Plugin Pack**:
-A user-global declarative distribution bundle of **Skills** and **Named Agents** registered under a mandatory pack namespace without executing bundled runtime code, **Lifecycle Hooks**, or external tool servers.
-_Avoid_: Runtime plugin, executable extension, project plugin
+A distribution bundle of **Skills**, **Named Agents**, and optional trust-gated **Lifecycle Hooks** or MCP tool servers installed from a **Plugin Marketplace** or repository under a mandatory pack namespace. Declarative assets load immediately, while executable hooks and tool servers stay inactive until explicitly approved by the user, and project-scoped packs require workspace trust.
+_Avoid_: Auto-executing plugin, unguarded extension
+
+**Plugin Marketplace**:
+A curated catalog repository that indexes installable **Plugin Packs** and their sources for discovery, installation, and updates.
+_Avoid_: App store, remote registry daemon
 
 **Meta-Skill**:
 An on-demand **Skill** stored in a **Skill Source** that drafts, evaluates, trims, and tunes trigger descriptions for other skills using progressive disclosure without adding new runtime tools.
@@ -117,6 +121,10 @@ _Avoid_: Transcript replay
 **Conversation History**:
 The ordered sequence of user, assistant, and tool messages belonging to a single session.
 _Avoid_: Input history, prompt recall
+
+**Context Pointer**:
+A compact structured reference placed in **Conversation History** when a tool output or message span is truncated or compacted, pointing to its persisted full content on disk with span metadata and a brief preview for on-demand retrieval.
+_Avoid_: Bare ellipsis, dead placeholder, lossy truncation notice
 
 **Input History**:
 The user's cross-session record of submitted prompt lines recalled from the input box with arrow navigation or search, separate from **Conversation History**.
