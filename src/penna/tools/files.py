@@ -222,7 +222,7 @@ def _still_visible(ctx: ToolContext, seen: dict | str) -> bool:
         for m in messages:
             if m.get("role") == "tool" and m.get("tool_call_id") == call_id:
                 txt = _tool_text(m.get("content"))
-                return bool(txt) and not txt.startswith(_CLEARED_PREFIXES)
+                return bool(txt) and not txt.startswith(_CLEARED_PREFIXES) and "<context-pointer " not in txt
         return False
     if not body:
         return False

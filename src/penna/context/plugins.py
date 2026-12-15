@@ -1425,12 +1425,42 @@ async def async_clone_repo(url: str, into: Path, *, timeout: float = 120.0) -> N
         raise PluginInstallError(f"git clone {url} failed: {msg}")
 
 
+_CLAUDE_HOOK_EVENT_MAP: dict[str, str] = {
+    "PreToolUse": "before_tool",
+    "PostToolUse": "after_tool",
+    "PostToolUseFailure": "on_error",
+    "Stop": "on_stop",
+    "SubagentStart": "subagent_start",
+    "SubagentStop": "subagent_stop",
+    "SessionStart": "session_start",
+    "SessionEnd": "session_end",
+    "UserPromptSubmit": "user_prompt_submit",
+    "PreCompact": "before_compact",
+    "PostCompact": "after_compact",
+}
+
+
+def _normalize_plugin_hooks_dict(raw: dict[str, Any]) -> dict[str, Any]:
+    raw_inner = raw.get("hooks")
+    inner: dict[str, Any] = raw_inner if isinstance(raw_inner, dict) else raw
+    normalized: dict[str, Any] = {}
+    for event_name, groups in inner.items():
+        if not isinstance(event_name, str):
+            continue
+        mapped = _CLAUDE_HOOK_EVENT_MAP.get(event_name, event_name)
+        if mapped in normalized and isinstance(normalized[mapped], list) and isinstance(groups, list):
+            normalized[mapped] = [*normalized[mapped], *groups]
+        else:
+            normalized[mapped] = groups
+    return normalized
+
+
 def approved_plugin_hooks(discovery: PluginDiscoveryResult) -> list[tuple[str, dict[str, Any]]]:
     """Return approved bundled hook configs as (source_label, hooks_dict) pairs."""
     out: list[tuple[str, dict[str, Any]]] = []
     for p in discovery.packs:
         if p.enabled and p.hooks_approved and p.hooks_config:
-            out.append((f"plugin:{p.prefix}", dict(p.hooks_config)))
+            out.append((f"plugin:{p.prefix}", _normalize_plugin_hooks_dict(p.hooks_config)))
     return out
 
 

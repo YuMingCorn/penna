@@ -2814,7 +2814,7 @@ async def cmd_skills(app: App, args: str) -> Result | None:
     _print_all(app, parts)
 
 
-PLUGINS_USAGE = "用法：/plugins [list | add <git 網址|owner/repo|本機資料夾> [--force] | remove <前綴>]"
+PLUGINS_USAGE = "用法：/plugins [list | install <來源> [--scope user|project] [--force] | remove <前綴> | trust|untrust <前綴> | marketplace <add|list|remove|update>]"
 _PLUGIN_SOURCE_LABELS = {
     "penna_plugins": "penna",
     "plugin_paths": "path",
@@ -2833,8 +2833,8 @@ def _parse_plugin_tokens(rest: str) -> tuple[list[str], bool]:
 
 
 def _reload_plugins_live(app: App) -> Any:
-    """強制重新讀取使用者設定、ProjectContext、AgentDefs、Hooks 與斜線補全，回傳最新 PluginDiscoveryResult。"""
-    from ..context.plugins import PluginDiscoveryResult, approved_plugin_hooks, discover_plugins
+    """強制重新讀取使用者設定、ProjectContext、AgentDefs、Hooks、MCP 與斜線補全，回傳最新 PluginDiscoveryResult。"""
+    from ..context.plugins import PluginDiscoveryResult, approved_plugin_hooks, approved_plugin_mcp, discover_plugins
 
     project = app.agent.services.project
     home = getattr(project, "home", None) if project is not None else None
@@ -2854,6 +2854,12 @@ def _reload_plugins_live(app: App) -> Any:
         if fresh.plugin_discovery is not None:
             merged_hooks = [*settings.hooks, *approved_plugin_hooks(fresh.plugin_discovery)]
             app.agent.services.hooks.load_settings(merged_hooks)
+            if app.agent.services.mcp is not None:
+                mcp_configs = dict(settings.mcp_servers)
+                for mname, mcfg in approved_plugin_mcp(fresh.plugin_discovery).items():
+                    if mname not in mcp_configs:
+                        mcp_configs[mname] = mcfg
+                app.agent.services.mcp.configs = mcp_configs
         return fresh.plugin_discovery or PluginDiscoveryResult()
     return discover_plugins(
         home=home,
@@ -2927,16 +2933,32 @@ def _plugins_add_core(console: Console, rest: str, *, home: Path | None = None) 
     return pack, False
 
 
-def _plugins_remove_core(console: Console, rest: str, *, home: Path | None = None) -> tuple[str | None, bool]:
+def _plugins_remove_core(
+    console: Console,
+    rest: str,
+    *,
+    home: Path | None = None,
+    workdir: Path | None = None,
+) -> tuple[str | None, bool]:
     from ..context.plugins import PluginInstallError, default_plugins_dir, remove_plugin_pack
 
     try:
-        words, _ = _parse_plugin_tokens(rest)
+        words, _, scope = _parse_plugin_install_args(rest)
         if len(words) != 1:
             console.print(Text(PLUGINS_USAGE, style="yellow"))
             return None, True
-        dest = default_plugins_dir(home)
-        removed = remove_plugin_pack(words[0], dest)
+        user_dir = default_plugins_dir(home)
+        project_dir = (Path(workdir) / ".penna" / "plugins") if workdir is not None else None
+        if scope == "project" and project_dir is not None:
+            dest = project_dir
+            removed = remove_plugin_pack(words[0], dest)
+        else:
+            dest = user_dir
+            removed = remove_plugin_pack(words[0], dest)
+            if not removed and project_dir is not None:
+                if remove_plugin_pack(words[0], project_dir):
+                    dest = project_dir
+                    removed = True
     except (ValueError, PluginInstallError, OSError) as e:
         console.print(Text(str(e), style="red"), soft_wrap=True)
         return None, True
@@ -2982,7 +3004,10 @@ def run_plugin_subcommand(
 
 
 def _parse_plugin_install_args(rest: str) -> tuple[list[str], bool, str]:
-    tokens = shlex.split(rest)
+    tokens = [
+        t[1:-1] if len(t) >= 2 and t[0] == t[-1] and t[0] in "\"'" else t
+        for t in shlex.split(rest, posix=False)
+    ]
     force = False
     scope = "user"
     words: list[str] = []
@@ -3096,10 +3121,12 @@ async def cmd_plugins(app: App, args: str) -> Result:
                 verb = "授權啟用" if approved else "撤銷授權"
                 return True, f"已{verb} {prefix} 的 hooks/MCP"
 
+            pending_install: list[str] = []
+
             def _on_install(spec: str) -> tuple[bool, str]:
-                pack = install_plugin_pack(spec, default_plugins_dir(home), force=True, home=home)
-                _reload_plugins_live(app)
-                return True, f"已安裝 {pack.prefix}（{len(pack.skills)} skills, {len(pack.agents)} agents）"
+                pending_install.append(spec)
+                panel.closed = True
+                return True, f"已排入非同步安裝：{spec}"
 
             panel = PluginsPanel(
                 fetch_discovery=lambda: _reload_plugins_live(app),
@@ -3110,6 +3137,16 @@ async def cmd_plugins(app: App, args: str) -> Result:
                 fetch_marketplaces=lambda: list_marketplaces(home),
             )
             if await opener(panel):
+                if pending_install:
+                    _, err = await _plugins_add_async(
+                        app.console,
+                        f"{pending_install[0]} --force",
+                        home=home,
+                        workdir=workdir,
+                    )
+                    if not err:
+                        _reload_plugins_live(app)
+                    return Result(error=err)
                 return Result()
         discovery = _reload_plugins_live(app)
         _print_plugins_summary(app.console, discovery)
@@ -3128,7 +3165,7 @@ async def cmd_plugins(app: App, args: str) -> Result:
         return Result()
 
     if sub_l in ("remove", "rm", "uninstall"):
-        _, err = _plugins_remove_core(app.console, rest, home=home)
+        _, err = _plugins_remove_core(app.console, rest, home=home, workdir=workdir)
         if err:
             return Result(error=True)
         _reload_plugins_live(app)

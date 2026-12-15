@@ -163,3 +163,50 @@ def test_plugins_panel_tabs_discover_and_trust_confirmation(tmp_path: Path):
     assert panel.active_tab == "installed" and not panel.closed
     panel.handle("escape")
     assert panel.closed
+
+
+def test_claude_code_hook_events_translate_cleanly_into_hook_dispatcher(tmp_path: Path):
+    from penna.runtime.hooks import HookDispatcher
+
+    home = tmp_path / "home"
+    pack_dir = default_plugins_dir(home) / "claudepack"
+    _make_sample_pack(pack_dir, "claudepack")
+    (pack_dir / "hooks").mkdir(parents=True, exist_ok=True)
+    (pack_dir / "hooks" / "hooks.json").write_text(
+        json.dumps({
+            "hooks": {
+                "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "echo pre"}]}],
+                "PostToolUse": [{"matcher": "Edit", "hooks": [{"type": "command", "command": "echo post"}]}],
+            }
+        }),
+        encoding="utf-8",
+    )
+    disc = discover_plugins(home=home, approved_plugin_exec=frozenset({"claudepack"}))
+    dispatcher = HookDispatcher(tmp_path)
+    dispatcher.load_settings(approved_plugin_hooks(disc))
+    assert dispatcher.errors == []
+    assert dispatcher.count("before_tool") == 1
+    assert dispatcher.count("after_tool") == 1
+
+
+def test_parse_plugin_install_args_preserves_windows_backslashes_and_still_visible_detects_mid_pointer(tmp_path: Path):
+    from types import SimpleNamespace
+
+    from penna.cli.commands import _parse_plugin_install_args
+    from penna.tools.files import _still_visible
+
+    words, force, scope = _parse_plugin_install_args(r"C:\Users\dev\my-pack --scope project --force")
+    assert words == [r"C:\Users\dev\my-pack"] and force is True and scope == "project"
+
+    ctx = SimpleNamespace(
+        session=SimpleNamespace(
+            messages=[
+                {
+                    "role": "tool",
+                    "tool_call_id": "c1",
+                    "content": 'line 1\n\n<context-pointer path="out.txt" kind="tool_output">omitted</context-pointer>\n\nline 99',
+                }
+            ]
+        )
+    )
+    assert _still_visible(ctx, {"call_id": "c1", "body": "line 1"}) is False

@@ -293,6 +293,8 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
         for mname, mcfg in approved_plugin_mcp(project.plugin_discovery).items():
             if mname not in settings.mcp_servers:
                 settings.mcp_servers[mname] = mcfg
+            if agent.services.mcp is not None and mname not in agent.services.mcp.configs:
+                agent.services.mcp.configs[mname] = mcfg
     agent.services.hooks.load_settings(merged_hooks)
 
     checks, check_errors = parse_checks(settings.post_edit_checks)

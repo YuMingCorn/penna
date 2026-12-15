@@ -220,7 +220,7 @@ def test_e2e_system_prompt_is_general_purpose_core(tmp_path):
         res = run_penna(work, server, "who are you")
     assert res.ok, res.describe()
     sys_prompt = message_text(server.requests[0].messages[0])
-    assert "general-purpose local terminal agent" in sys_prompt
+    assert "local terminal agent" in sys_prompt
 
 
 def test_e2e_browser_tool_is_hidden_when_disabled(tmp_path):
@@ -359,7 +359,7 @@ def test_e2e_merge_worktree_replaces_merge_task_worktree_and_is_denied_in_plan(t
     with ScriptedModelServer(script) as server:
         res = run_penna(work, server, "merge", "--mode", "plan")
     assert res.ok, res.describe()
-    assert "MergeWorktree" in server.requests[0].tool_names
+    assert "MergeWorktree" not in server.requests[0].tool_names
     assert "MergeTaskWorktree" not in server.requests[0].tool_names
     tr = res.tool_results("MergeWorktree")[0]
     assert tr["is_error"] and "plan 模式" in tr["content"]

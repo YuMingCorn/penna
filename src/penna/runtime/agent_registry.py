@@ -217,7 +217,7 @@ class AgentRegistry:
 
     def _evict_finished(self) -> None:
         old = sorted(
-            (e for e in self._entries.values() if e.status in (DONE, STOPPED) and e.finished is not None),
+            (e for e in self._entries.values() if e.status in (DONE, STOPPED, FAILED) and e.finished is not None),
             key=lambda e: (e.long_lived, e.finished or 0.0),
         )
         for e in old[:max(0, len(old) - KEEP_FINISHED)]:
@@ -235,14 +235,14 @@ class AgentRegistry:
         return bool(entry and entry.status == RUNNING and entry.stop is not None and entry.stop())
 
     def clear(self, name: str) -> None:
-        """使用者按 x 清除一列（失敗的列只能這樣離開）；執行中的列不會被清掉。"""
+        """使用者按 x 提早清除已結束列；執行中的列不會被清掉。"""
         entry = self._entries.get(name)
         if entry is not None and name != MAIN and entry.status != RUNNING:
             del self._entries[name]
 
     def snapshot(self, now: float | None = None) -> list[AgentRow]:
         """now 是 time.monotonic()。main 在最前面，其餘依開始時間排序；
-        長任務完成／停止超過 30 秒不回傳，短促系統活動超過 3 秒不回傳，失敗列持續保留至清除或下一回合。"""
+        長任務完成／停止／失敗超過 DONE_VISIBLE_S（10 秒）自動淡出，短促系統活動超過 3 秒不回傳。"""
         now = time.monotonic() if now is None else now
         for entry in list(self._entries.values()):
             if entry.status == RUNNING and entry.ended is not None and (status := entry.ended()) is not None:
