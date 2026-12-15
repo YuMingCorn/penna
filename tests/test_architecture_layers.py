@@ -39,3 +39,16 @@ def test_no_raw_control_characters_in_python_sources():
     offenders = [f"{py.relative_to(PKG)}:{n}" for py in sorted(PKG.rglob("*.py"))
                  for n, line in enumerate(py.read_text(encoding="utf-8").splitlines(), 1) if bad.search(line)]
     assert offenders == []
+
+
+def test_e2e_suite_forbids_mocks_and_fake_models():
+    """ADR 0016: tests/e2e/test_*.py must exercise real processes/servers/tools with zero mocks."""
+    e2e_dir = Path(__file__).resolve().parent / "e2e"
+    forbidden = re.compile(r"\b(FakeModel|SimpleNamespace|MagicMock|AsyncMock|unittest\.mock|monkeypatch)\b")
+    offenders: list[str] = []
+    for py in sorted(e2e_dir.glob("test_*.py")):
+        for n, line in enumerate(py.read_text(encoding="utf-8").splitlines(), 1):
+            m = forbidden.search(line)
+            if m:
+                offenders.append(f"{py.name}:{n} forbidden token {m.group(0)!r}")
+    assert not offenders, "ADR 0016 violation — mocks forbidden in tests/e2e/:\n" + "\n".join(offenders)
