@@ -3041,8 +3041,8 @@ async def _plugins_add_async(
     return pack, False
 
 
-@command("/plugins", "[list|install|add|remove|trust|untrust|marketplace]",
-         "檢視與管理 Plugin Packs 與 Marketplace（互動面板／非同步安裝／trust-gated hooks+MCP）", "config")
+@command("/plugins", "[list|install|remove|…]",
+         "管理 Plugin Packs 與 Marketplace（面板／安裝／信任）", "config")
 async def cmd_plugins(app: App, args: str) -> Result:
     from ..context.plugins import (
         PluginInstallError,
