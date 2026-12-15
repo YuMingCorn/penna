@@ -911,7 +911,11 @@ class Agent:
         if scope.inherited_static_prefix is not None:
             blocks = list(scope.inherited_static_prefix)
         else:
-            blocks = static_system_blocks(scope.workdir, language=cfg.language)
+            blocks = static_system_blocks(
+                scope.workdir,
+                language=cfg.language,
+                context_tokens=self.window_tokens(),
+            )
             if self.services.project:
                 blocks += self.services.project.section_texts(
                     tool_names=scope.tools.names(),

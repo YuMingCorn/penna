@@ -1,6 +1,6 @@
 # Keep /init scoped to AGENTS.md, forbid project SYSTEM.md overrides, and allow user system-append
 
-Status: Implemented (2026-12-11 baseline; 2026-12-15 amendment Proposed; extended by ADR 0006)
+Status: Implemented (2026-12-11 baseline and 2026-12-15 amendment; extended by ADR 0006)
 Date: 2026-12-11 (amended 2026-12-15)
 
 We evaluated having `/init` generate both `SYSTEM.md` and `AGENTS.md` in project repositories for per-project system prompt customization. We decided to keep `/init` scoped to `AGENTS.md` and keep core system prompt rules in code, forbidding project-level `SYSTEM.md` override files so untrusted repositories cannot rewrite tool or permission boundaries.
