@@ -237,6 +237,7 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
         include_bundled=True,
         plugin_paths=settings.plugin_paths,
         disabled_plugins=settings.disabled_plugins,
+        approved_plugin_exec=settings.approved_plugin_exec,
     )
     agent.use_project(project)
     for err in project.errors:
@@ -284,7 +285,15 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
 
         if playwright_available():
             agent.use_browser(BrowserSession(PlaywrightBackend(headless=cfg.browser_headless)))
-    agent.services.hooks.load_settings(settings.hooks)
+    from ..context.plugins import approved_plugin_hooks, approved_plugin_mcp
+
+    merged_hooks = list(settings.hooks)
+    if project.plugin_discovery is not None:
+        merged_hooks.extend(approved_plugin_hooks(project.plugin_discovery))
+        for mname, mcfg in approved_plugin_mcp(project.plugin_discovery).items():
+            if mname not in settings.mcp_servers:
+                settings.mcp_servers[mname] = mcfg
+    agent.services.hooks.load_settings(merged_hooks)
 
     checks, check_errors = parse_checks(settings.post_edit_checks)
     if checks:

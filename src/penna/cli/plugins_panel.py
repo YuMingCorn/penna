@@ -15,11 +15,20 @@ from .panel import DIM, MUTED, NAV_CHAR_KEYS, Fragments, clip, fit
 from .theme import current_theme
 
 OK, WARN, ERROR, INFO = "fg:#22c55e", "fg:#eab308", "fg:#ef4444", "fg:#38bdf8"
-HINT_LIST = "↑/↓/j/k 選擇 · g/G 頂端/尾端 · Enter 啟用/停用 · Tab 檢視詳情 · x/d 移除本機套件 · r 更新 · Esc/q 關閉"
-HINT_DETAIL = "↑/↓/j/k 捲動詳情 · g/G 頂端/尾端 · Tab/Esc/q 回清單 · Enter 啟用/停用 · x/d 移除本機套件"
+_TABS = ("installed", "discover", "marketplaces", "errors")
+_TAB_LABELS = {
+    "installed": "1 Installed",
+    "discover": "2 Discover",
+    "marketplaces": "3 Marketplaces",
+    "errors": "4 Errors",
+}
+
+HINT_LIST = "↑/↓/j/k 選擇 · 1-4/←/→ 頁籤 · Enter 啟用/停用 · Tab 詳情 · t 授權 hooks/MCP · x/d 移除 · r 更新 · Esc/q 關閉"
+HINT_DETAIL = "↑/↓/j/k 捲動詳情 · g/G 頂端/尾端 · Tab/Esc/q 回清單 · Enter 啟用/停用 · t 授權 · x/d 移除"
 
 _SOURCE_LABELS: dict[str, str] = {
     "penna_plugins": "penna",
+    "project_plugins": "project",
     "plugin_paths": "path",
     "claude_installed": "claude",
 }
@@ -74,22 +83,33 @@ class PluginsPanel:
         *,
         on_toggle: Callable[[PluginPack, bool], bool | tuple[bool, str]] | None = None,
         on_remove: Callable[[PluginPack], bool | tuple[bool, str]] | None = None,
+        on_trust: Callable[[PluginPack, bool], bool | tuple[bool, str]] | None = None,
+        on_install: Callable[[str], bool | tuple[bool, str]] | None = None,
+        fetch_marketplaces: Callable[[], Sequence[Any]] | None = None,
     ) -> None:
         from prompt_toolkit.buffer import Buffer
 
         self._fetch_discovery = fetch_discovery
         self._on_toggle = on_toggle
         self._on_remove = on_remove
+        self._on_trust = on_trust
+        self._on_install = on_install
+        self._fetch_marketplaces = fetch_marketplaces
         self.field = Buffer(multiline=False)
         self.editing = False
         self.closed = False
         self.redraw: Callable[[], None] = lambda: None
 
+        self.active_tab: str = "installed"
         self.packs: list[PluginPack] = []
+        self.marketplaces: list[Any] = []
+        self.discover_entries: list[Any] = []
         self.global_notices: list[PluginNotice] = []
         self.cursor = 0
+        self.tab_cursor = 0
         self.focus_area = "list"                 # "list" | "detail"
         self.confirm_remove: PluginPack | None = None
+        self.confirm_trust: PluginPack | None = None
         self.message: tuple[str, str] | None = None
 
         self._selected_prefix: str | None = None
@@ -115,6 +135,13 @@ class PluginsPanel:
         else:
             self.packs = list(raw)
             self.global_notices = []
+        if self._fetch_marketplaces is not None:
+            try:
+                self.marketplaces = list(self._fetch_marketplaces())
+                self.discover_entries = [e for m in self.marketplaces for e in getattr(m, "entries", ())]
+            except Exception:  # noqa: BLE001
+                self.marketplaces = []
+                self.discover_entries = []
 
         if not self.packs:
             self.cursor = 0
@@ -146,15 +173,47 @@ class PluginsPanel:
             self.confirm_remove = None
             self.message = (MUTED, "已取消移除")
             return
+        if self.confirm_trust is not None:
+            self.confirm_trust = None
+            self.message = (MUTED, "已取消授權變更")
+            return
         self.message = None
         if key == "escape":
-            if self.focus_area == "detail":
+            if self.active_tab != "installed":
+                self.active_tab = "installed"
+                self.tab_cursor = 0
+            elif self.focus_area == "detail":
                 self.focus_area = "list"
             else:
                 self.closed = True
             return
         if key in ("c-c", "c-d"):
             self.closed = True
+            return
+        if key in ("left", "right"):
+            idx = _TABS.index(self.active_tab)
+            self.active_tab = _TABS[(idx + (1 if key == "right" else -1)) % len(_TABS)]
+            self.tab_cursor = 0
+            return
+        if self.active_tab != "installed":
+            items_len = (
+                len(self.discover_entries) if self.active_tab == "discover"
+                else len(self.marketplaces) if self.active_tab == "marketplaces"
+                else len(self._all_error_notices())
+            )
+            step = {"up": -1, "down": 1, "home": -10 ** 9, "end": 10 ** 9}.get(key)
+            if step is not None and items_len:
+                self.tab_cursor = max(0, min(self.tab_cursor + step, items_len - 1))
+            elif key == "enter" and self.active_tab == "discover" and self.discover_entries and self._on_install is not None:
+                entry = self.discover_entries[min(self.tab_cursor, len(self.discover_entries) - 1)]
+                spec = f"{entry.name}@{entry.marketplace}"
+                self._run_action(
+                    self._on_install,
+                    (spec,),
+                    error_prefix=f"安裝 {spec}",
+                    ok_msg=f"已安裝 {spec}",
+                    fail_msg=f"無法安裝 {spec}",
+                )
             return
         if key in ("tab", "s-tab"):
             self.focus_area = "detail" if self.focus_area == "list" else "list"
@@ -196,9 +255,23 @@ class PluginsPanel:
             else:
                 self.message = (MUTED, "已取消移除")
             return
+        if self.confirm_trust is not None:
+            target, self.confirm_trust = self.confirm_trust, None
+            if text.lower() == "y":
+                self._execute_trust(target)
+            else:
+                self.message = (MUTED, "已取消授權變更")
+            return
         self.message = None
+        if text in ("1", "2", "3", "4"):
+            self.active_tab = _TABS[int(text) - 1]
+            self.tab_cursor = 0
+            return
         if text == "q":
-            if self.focus_area == "detail":
+            if self.active_tab != "installed":
+                self.active_tab = "installed"
+                self.tab_cursor = 0
+            elif self.focus_area == "detail":
                 self.focus_area = "list"
             else:
                 self.closed = True
@@ -207,7 +280,9 @@ class PluginsPanel:
         elif text == "r":
             self.refresh()
             self.message = (MUTED, "已重新整理 Plugin Packs")
-        elif text in ("x", "d"):
+        elif text == "t" and self.active_tab == "installed":
+            self._ask_trust()
+        elif text in ("x", "d") and self.active_tab == "installed":
             self._ask_remove()
         elif text == " ":
             if self.focus_area == "detail":
@@ -269,6 +344,40 @@ class PluginsPanel:
         self.confirm_remove = pack
         self.message = (WARN, f"確定移除本機 Plugin Pack {pack.prefix}？按 y 確認，按 n / Enter / Esc 取消")
 
+    def _ask_trust(self) -> None:
+        pack = self.selected_pack()
+        if pack is None:
+            self.message = (MUTED, "沒有可授權的 Plugin Pack")
+            return
+        if not (pack.has_hooks or pack.has_mcp):
+            self.message = (MUTED, f"{pack.prefix} 不包含 bundled hooks 或 MCP servers")
+            return
+        if self._on_trust is None:
+            self.message = (MUTED, "目前未提供信任授權回呼")
+            return
+        self.confirm_trust = pack
+        approved_now = pack.hooks_approved or pack.mcp_approved
+        action = "撤銷授權" if approved_now else "授權啟用"
+        self.message = (WARN, f"確定{action} {pack.prefix} 的 hooks/MCP？按 y 確認，其他鍵取消")
+
+    def _execute_trust(self, pack: PluginPack) -> None:
+        if self._on_trust is None:
+            return
+        new_approved = not (pack.hooks_approved or pack.mcp_approved)
+        verb = "授權啟用" if new_approved else "撤銷授權"
+        self._run_action(
+            self._on_trust,
+            (pack, new_approved),
+            error_prefix=f"{verb} {pack.prefix}",
+            ok_msg=f"已{verb} {pack.prefix} 的 hooks/MCP",
+            fail_msg=f"無法{verb} {pack.prefix}",
+        )
+
+    def _all_error_notices(self) -> list[PluginNotice]:
+        out = [n for p in self.packs for n in p.notices if n.severity in ("warning", "error")]
+        out.extend(n for n in self.global_notices if n.severity in ("warning", "error"))
+        return out
+
     def _execute_remove(self, pack: PluginPack) -> None:
         if self._on_remove is not None:
             self._run_action(
@@ -289,36 +398,85 @@ class PluginsPanel:
         enabled_n = sum(1 for p in self.packs if p.enabled)
         skills_n = sum(len(p.skills) for p in self.packs if p.enabled)
         agents_n = sum(len(p.agents) for p in self.packs if p.enabled)
+        tab_bits: Fragments = []
+        for t in _TABS:
+            lbl = f" [{_TAB_LABELS[t]}] " if t == self.active_tab else f" {_TAB_LABELS[t]} "
+            tab_bits.append((f"bold fg:{accent}" if t == self.active_tab else DIM, lbl))
+
         title: Fragments = [
             (f"bold fg:{accent}", " Plugin Packs "),
+            *tab_bits,
             (
                 DIM,
-                f" 共 {len(self.packs)} 套 · {enabled_n} 啟用 · {skills_n} skills · {agents_n} agents"
-                f" · 焦點：{'清單' if self.focus_area == 'list' else '詳情'}",
+                f" · {len(self.packs)} 套 ({enabled_n} 啟用 · {skills_n} skills · {agents_n} agents)",
             ),
         ]
 
-        list_h = max(4, min(10, body_h // 3 + 1))
-        detail_h = max(3, body_h - list_h - 1)
-        self._detail_page = max(1, detail_h - 1)
+        if self.active_tab != "installed":
+            body_lines = self._render_secondary_tab(width, body_h)
+            all_lines: list[Fragments] = [
+                clip(title, width),
+                [(DIM, "─" * width)],
+                *body_lines,
+                self._hint(width),
+            ]
+        else:
+            list_h = max(4, min(10, body_h // 3 + 1))
+            detail_h = max(3, body_h - list_h - 1)
+            self._detail_page = max(1, detail_h - 1)
 
-        list_lines = self._render_list(width, list_h)
-        mid_bar, detail_lines = self._render_detail(width, detail_h)
+            list_lines = self._render_list(width, list_h)
+            mid_bar, detail_lines = self._render_detail(width, detail_h)
 
-        all_lines: list[Fragments] = [
-            clip(title, width),
-            [(DIM, "─" * width)],
-            *list_lines,
-            clip(mid_bar, width),
-            *detail_lines,
-            self._hint(width),
-        ]
+            all_lines = [
+                clip(title, width),
+                [(DIM, "─" * width)],
+                *list_lines,
+                clip(mid_bar, width),
+                *detail_lines,
+                self._hint(width),
+            ]
         out: Fragments = []
         for i, line in enumerate(all_lines):
             if i:
                 out.append(("", "\n"))
             out.extend(line)
         return out
+
+    def _render_secondary_tab(self, width: int, height: int) -> list[Fragments]:
+        accent = current_theme().accent
+        out: list[Fragments] = []
+        if self.active_tab == "discover":
+            if not self.discover_entries:
+                out.append([(MUTED, "  （尚無可探索的 Marketplace 外掛；請先執行 /plugins marketplace add <owner/repo>）")])
+            else:
+                for idx, entry in enumerate(self.discover_entries[:height]):
+                    on = idx == self.tab_cursor
+                    ptr = "❯ " if on else "  "
+                    style = f"bold fg:{accent}" if on else ""
+                    ver = f" v{entry.version}" if entry.version else ""
+                    out.append(clip([(style, f"{ptr}{entry.name}@{entry.marketplace}{ver}  {entry.description}")], width))
+        elif self.active_tab == "marketplaces":
+            if not self.marketplaces:
+                out.append([(MUTED, "  （尚未加入任何 Marketplace；執行 /plugins marketplace add <owner/repo|本機路徑>）")])
+            else:
+                for idx, m in enumerate(self.marketplaces[:height]):
+                    on = idx == self.tab_cursor
+                    ptr = "❯ " if on else "  "
+                    style = ERROR if m.error else (f"bold fg:{accent}" if on else "")
+                    info = f"錯誤：{m.error}" if m.error else f"{len(m.entries)} 套外掛 · {m.source or m.root}"
+                    out.append(clip([(style, f"{ptr}{m.name}  ({info})")], width))
+        else:
+            errs = self._all_error_notices()
+            if not errs:
+                out.append([(OK, "  （無警告或錯誤）")])
+            else:
+                for idx, n in enumerate(errs[:height]):
+                    on = idx == self.tab_cursor
+                    ptr = "❯ " if on else "  "
+                    out.append(clip([(_notice_style(n), f"{ptr}[{n.code}] {n.message}")], width))
+        out += [[] for _ in range(max(0, height - len(out)))]
+        return out[:height]
 
     def _render_list(self, width: int, height: int) -> list[Fragments]:
         accent = current_theme().accent

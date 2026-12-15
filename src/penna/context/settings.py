@@ -67,6 +67,7 @@ class Settings:
     skill_paths: list[Path] = field(default_factory=list)
     plugin_paths: tuple[str, ...] = ()
     disabled_plugins: tuple[str, ...] = ()
+    approved_plugin_exec: tuple[str, ...] = ()
     post_edit_checks: list[tuple[str, Any]] = field(default_factory=list)
     mcp_servers: dict[str, dict[str, Any]] = field(default_factory=dict)
     hooks: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
@@ -284,6 +285,10 @@ def _read_layer(s: Settings, data: dict[str, Any], path: Path, scope: str, workd
         parsed_dp = _read_user_plugin_list(s, data["disabledPlugins"], path, scope, "disabledPlugins", casefold_dedup=True)
         if parsed_dp is not None:
             s.disabled_plugins = parsed_dp
+    if "approvedPluginExec" in data:
+        parsed_ap = _read_user_plugin_list(s, data["approvedPluginExec"], path, scope, "approvedPluginExec", casefold_dedup=True)
+        if parsed_ap is not None:
+            s.approved_plugin_exec = parsed_ap
     raw_skill_paths = data.get("skillPaths")
     if isinstance(raw_skill_paths, list):
         for raw in raw_skill_paths:
@@ -1171,6 +1176,52 @@ def set_plugin_disabled(prefix: str, disabled: bool, *, home: Path | None = None
             return True
         if "disabledPlugins" in data:
             del data["disabledPlugins"]
+            return True
+        return False
+
+    if not _write_local_json(path, _mutate):
+        raise OSError(f"無法寫入使用者設定檔：{path}")
+    return result
+
+
+def set_plugin_exec_approved(prefix: str, approved: bool, *, home: Path | None = None) -> list[str]:
+    """Atomically update user-scope `approvedPluginExec` in `~/.penna/settings.json` (ADR 0013)."""
+    cleaned = str(prefix or "").strip()
+    if not cleaned:
+        raise ValueError("plugin prefix cannot be empty")
+    path = penna_home(home) / "settings.json"
+    result: list[str] = []
+
+    def _mutate(data: dict[str, Any]) -> bool:
+        nonlocal result
+        raw = data.get("approvedPluginExec")
+        existing: list[str] = []
+        seen: set[str] = set()
+        if isinstance(raw, list):
+            for item in raw:
+                if isinstance(item, str) and item.strip():
+                    val = item.strip()
+                    fold = val.casefold()
+                    if fold not in seen:
+                        seen.add(fold)
+                        existing.append(val)
+        target_fold = cleaned.casefold()
+        if approved:
+            updated = existing if target_fold in seen else [*existing, cleaned]
+            result = list(updated)
+            if raw == updated:
+                return False
+            data["approvedPluginExec"] = updated
+            return True
+        updated = [x for x in existing if x.casefold() != target_fold]
+        result = list(updated)
+        if updated:
+            if raw == updated:
+                return False
+            data["approvedPluginExec"] = updated
+            return True
+        if "approvedPluginExec" in data:
+            del data["approvedPluginExec"]
             return True
         return False
 

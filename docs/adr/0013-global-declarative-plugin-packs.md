@@ -1,6 +1,6 @@
 # Load Plugin Packs via Marketplaces with trust-gated hooks and MCP servers
 
-Status: Implemented (2026-12-14 baseline; 2026-12-15 amendment Proposed; extends ADR 0005, ADR 0006, and ADR 0011)
+Status: Implemented (2026-12-14 baseline and 2026-12-15 amendment; extends ADR 0005, ADR 0006, and ADR 0011)
 Date: 2026-12-14 (amended 2026-12-15)
 
 Users want to adopt open-source Claude Code style skill, agent, hook, and MCP plugin repositories across projects without copying folders by hand or risking collisions with built-in roles and project skills. Preserving ADR 0006's five bounded extension surfaces, **Plugin Packs** feed existing surfaces (**Skills**, **Subagents**, **Lifecycle Hooks**, and **MCP**) rather than adding a sixth runtime surface. Every loaded **Skill** and **Named Agent** registers under a mandatory `<Prefix>:<name>` namespace.

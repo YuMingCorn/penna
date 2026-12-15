@@ -486,6 +486,7 @@ class ProjectContext:
     include_bundled: bool | None = None
     plugin_paths: tuple[Path, ...] = ()
     disabled_plugins: tuple[str, ...] = ()
+    approved_plugin_exec: tuple[str, ...] = ()
     include_plugins: bool = True
     plugin_discovery: PluginDiscoveryResult | None = None
 
@@ -495,13 +496,22 @@ class ProjectContext:
              *, trusted: bool = True, include_bundled: bool | None = None,
              plugin_paths: Iterable[Path | str] = (),
              disabled_plugins: Collection[str] = (),
+             approved_plugin_exec: Collection[str] = (),
              include_plugins: bool = True) -> "ProjectContext":
         workdir, home = Path(workdir).resolve(), ((safe_resolve(home) or Path(home)) if home is not None else None)
         extra = tuple(Path(p).expanduser() for p in skill_paths)
         p_paths = tuple(Path(p).expanduser() for p in plugin_paths)
         disabled = tuple(sorted({str(d).strip() for d in disabled_plugins if str(d).strip()}, key=str.casefold))
+        approved = tuple(sorted({str(a).strip() for a in approved_plugin_exec if str(a).strip()}, key=str.casefold))
         discovery = (
-            discover_plugins(home=home, plugin_paths=p_paths, disabled_plugins=disabled)
+            discover_plugins(
+                home=home,
+                plugin_paths=p_paths,
+                disabled_plugins=disabled,
+                workdir=workdir,
+                trusted=trusted,
+                approved_plugin_exec=approved,
+            )
             if include_plugins else None
         )
         skills, errors = discover_skills(
@@ -512,21 +522,24 @@ class ProjectContext:
         stores = resolve_stores(workdir) if memory_stores is None else memory_stores     # 沒給就用預設位置；給 [] 是關閉
         ctx = cls(workdir, home, max_instruction_chars, load_instructions(workdir, home), skills, errors,
                   merge_headers(stores), extra, memory_stores=stores, trusted=trusted, include_bundled=include_bundled,
-                  plugin_paths=p_paths, disabled_plugins=disabled, include_plugins=include_plugins,
-                  plugin_discovery=discovery)
+                  plugin_paths=p_paths, disabled_plugins=disabled, approved_plugin_exec=approved,
+                  include_plugins=include_plugins, plugin_discovery=discovery)
         ctx.stamp = ctx.source_stamp()
         return ctx
 
     def reloaded(self, skill_paths: Iterable[Path | str] | None = None,
                  *, plugin_paths: Iterable[Path | str] | None = None,
-                 disabled_plugins: Collection[str] | None = None) -> "ProjectContext":
+                 disabled_plugins: Collection[str] | None = None,
+                 approved_plugin_exec: Collection[str] | None = None) -> "ProjectContext":
         """重新讀一次；skill_paths 有給就換成新的額外 Skill 位置（設定檔的 skillPaths 改了）。"""
         paths = self.skill_paths if skill_paths is None else skill_paths
         p_paths = self.plugin_paths if plugin_paths is None else plugin_paths
         disabled = self.disabled_plugins if disabled_plugins is None else disabled_plugins
+        approved = self.approved_plugin_exec if approved_plugin_exec is None else approved_plugin_exec
         return ProjectContext.load(self.workdir, self.home, self.max_instruction_chars, paths, self.memory_stores,
                                    trusted=self.trusted, include_bundled=self.include_bundled,
                                    plugin_paths=p_paths, disabled_plugins=disabled,
+                                   approved_plugin_exec=approved,
                                    include_plugins=self.include_plugins)
 
     def source_stamp(self, skill_paths: Iterable[Path | str] | None = None,

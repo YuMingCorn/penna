@@ -7,6 +7,7 @@ Executable surfaces (`hooks`, `mcpServers`) are never executed and always emit v
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -15,17 +16,20 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Callable, Collection, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Literal
 
 from ..permission.modes import normalize_mode
+from ..utils.file_lock import file_lock
 from .config import penna_home
 from .frontmatter import parse_simple_frontmatter, strip_frontmatter
 
-PluginSource = Literal["penna_plugins", "plugin_paths", "claude_installed"]
+PluginSource = Literal["penna_plugins", "project_plugins", "plugin_paths", "claude_installed"]
+PluginScope = Literal["user", "project"]
 NoticeSeverity = Literal["info", "warning", "error"]
 SkillAssetKind = Literal["skill", "command"]
 
@@ -106,9 +110,36 @@ class PluginPack:
     manifest_path: Path | None = None
     enabled: bool = True
     removable: bool = False
+    scope: PluginScope = "user"
     skills: tuple[PluginSkillAsset, ...] = ()
     agents: tuple[PluginAgentAsset, ...] = ()
     notices: tuple[PluginNotice, ...] = ()
+    has_hooks: bool = False
+    has_mcp: bool = False
+    hooks_approved: bool = False
+    mcp_approved: bool = False
+    hooks_config: dict[str, Any] = field(default_factory=dict)
+    mcp_servers: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class MarketplaceEntry:
+    name: str
+    marketplace: str
+    description: str = ""
+    version: str = ""
+    source_url: str = ""
+    source_path: str = ""
+    local_root: Path | None = None
+
+
+@dataclass(frozen=True)
+class PluginMarketplace:
+    name: str
+    root: Path
+    source: str = ""
+    entries: tuple[MarketplaceEntry, ...] = ()
+    error: str = ""
 
 
 @dataclass(frozen=True)
@@ -428,34 +459,90 @@ def _check_manifest_declared_paths(pack_root: Path, prefix: str, manifest: dict[
     return notices
 
 
-def _detect_executable_surfaces(pack_root: Path, prefix: str, manifest: dict[str, Any]) -> list[PluginNotice]:
+def _load_json_contained(pack_root: Path, candidate: Path) -> dict[str, Any] | None:
+    resolved = resolve_contained(pack_root, candidate)
+    if resolved is None or not resolved.is_file():
+        return None
+    try:
+        raw = json.loads(resolved.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    return raw if isinstance(raw, dict) else None
+
+
+def _detect_executable_surfaces(
+    pack_root: Path,
+    prefix: str,
+    manifest: dict[str, Any],
+    *,
+    approved: bool = False,
+) -> tuple[list[PluginNotice], bool, bool, dict[str, Any], dict[str, Any]]:
     notices: list[PluginNotice] = []
+    hooks_cfg: dict[str, Any] = {}
+    mcp_cfg: dict[str, Any] = {}
+
     hooks_file = pack_root / "hooks" / "hooks.json"
     has_hooks_file = os.path.lexists(hooks_file)
-    has_manifest_hooks = bool(manifest.get("hooks"))
-    if has_hooks_file or has_manifest_hooks:
-        src = str(hooks_file) if has_hooks_file else "manifest.hooks"
-        notices.append(PluginNotice(
-            code="skipped:hooks",
-            pack=prefix,
-            path=hooks_file if has_hooks_file else None,
-            message=f"Skipped executable hooks in plugin pack {prefix!r} ({src}); hooks are never auto-loaded.",
-            severity="warning",
-        ))
+    manifest_hooks = manifest.get("hooks")
+    has_manifest_hooks = bool(manifest_hooks)
+    has_hooks = has_hooks_file or has_manifest_hooks
+    if has_hooks:
+        if has_hooks_file:
+            parsed = _load_json_contained(pack_root, hooks_file)
+            if parsed is not None:
+                inner = parsed.get("hooks")
+                hooks_cfg = inner if isinstance(inner, dict) else parsed
+        elif isinstance(manifest_hooks, dict):
+            hooks_cfg = dict(manifest_hooks)
+        elif isinstance(manifest_hooks, str) and manifest_hooks.strip():
+            parsed = _load_json_contained(pack_root, pack_root / manifest_hooks.strip())
+            if parsed is not None:
+                inner = parsed.get("hooks")
+                hooks_cfg = inner if isinstance(inner, dict) else parsed
+        if not approved:
+            src = str(hooks_file) if has_hooks_file else "manifest.hooks"
+            notices.append(PluginNotice(
+                code="skipped:hooks",
+                pack=prefix,
+                path=hooks_file if has_hooks_file else None,
+                message=(
+                    f"Skipped executable hooks in plugin pack {prefix!r} ({src}); "
+                    f"hooks require explicit approval (/plugins trust {prefix})."
+                ),
+                severity="warning",
+            ))
 
     mcp_file = pack_root / ".mcp.json"
     has_mcp_file = os.path.lexists(mcp_file)
-    has_manifest_mcp = bool(manifest.get("mcpServers"))
-    if has_mcp_file or has_manifest_mcp:
-        src = str(mcp_file) if has_mcp_file else "manifest.mcpServers"
-        notices.append(PluginNotice(
-            code="skipped:mcpServers",
-            pack=prefix,
-            path=mcp_file if has_mcp_file else None,
-            message=f"Skipped executable mcpServers in plugin pack {prefix!r} ({src}); MCP servers are never auto-loaded.",
-            severity="warning",
-        ))
-    return notices
+    manifest_mcp = manifest.get("mcpServers")
+    has_manifest_mcp = bool(manifest_mcp)
+    has_mcp = has_mcp_file or has_manifest_mcp
+    if has_mcp:
+        if has_mcp_file:
+            parsed = _load_json_contained(pack_root, mcp_file)
+            if parsed is not None:
+                inner = parsed.get("mcpServers")
+                mcp_cfg = inner if isinstance(inner, dict) else parsed
+        elif isinstance(manifest_mcp, dict):
+            mcp_cfg = dict(manifest_mcp)
+        elif isinstance(manifest_mcp, str) and manifest_mcp.strip():
+            parsed = _load_json_contained(pack_root, pack_root / manifest_mcp.strip())
+            if parsed is not None:
+                inner = parsed.get("mcpServers")
+                mcp_cfg = inner if isinstance(inner, dict) else parsed
+        if not approved:
+            src = str(mcp_file) if has_mcp_file else "manifest.mcpServers"
+            notices.append(PluginNotice(
+                code="skipped:mcpServers",
+                pack=prefix,
+                path=mcp_file if has_mcp_file else None,
+                message=(
+                    f"Skipped executable mcpServers in plugin pack {prefix!r} ({src}); "
+                    f"MCP servers require explicit approval (/plugins trust {prefix})."
+                ),
+                severity="warning",
+            ))
+    return notices, has_hooks, has_mcp, hooks_cfg, mcp_cfg
 
 
 def _scan_skill_siblings(
@@ -538,16 +625,41 @@ def _fallback_command_description(body: str) -> str:
     return ""
 
 
+def _declared_dirs(pack_root: Path, manifest: dict[str, Any], key: str, defaults: tuple[str, ...]) -> list[Path]:
+    raw = manifest.get(key)
+    rels: list[str] = []
+    if isinstance(raw, str) and raw.strip():
+        rels.append(raw.strip())
+    elif isinstance(raw, list):
+        rels.extend(v.strip() for v in raw if isinstance(v, str) and v.strip())
+    for d in defaults:
+        if d not in rels:
+            rels.append(d)
+    out: list[Path] = []
+    seen: set[str] = set()
+    for rel in rels:
+        cand = Path(rel) if Path(rel).is_absolute() else (pack_root / rel)
+        k = os.path.normcase(str(cand))
+        if k not in seen:
+            seen.add(k)
+            out.append(cand)
+    return out
+
+
 def _load_pack_skills(
     pack_root: Path,
     prefix: str,
     notices: list[PluginNotice],
+    manifest: dict[str, Any] | None = None,
 ) -> tuple[PluginSkillAsset, ...]:
     assets: list[PluginSkillAsset] = []
     seen_folds: dict[str, PluginSkillAsset] = {}
+    manifest = manifest or {}
 
-    skills_dir = pack_root / "skills"
-    if os.path.lexists(skills_dir):
+    skill_roots = _declared_dirs(pack_root, manifest, "skills", ("skills", ".agents/skills", ".claude/skills"))
+    for skills_dir in skill_roots:
+        if not os.path.lexists(skills_dir):
+            continue
         resolved_skills = resolve_contained(pack_root, skills_dir)
         if resolved_skills is None:
             notices.append(PluginNotice(
@@ -558,9 +670,14 @@ def _load_pack_skills(
                 severity="error",
             ))
         elif resolved_skills.is_dir():
+            candidates: list[Path] = []
+            if os.path.lexists(skills_dir / "SKILL.md"):
+                candidates.append(skills_dir)
             for entry in sorted(skills_dir.iterdir(), key=lambda p: p.name.casefold()):
                 if entry.name.startswith("."):
                     continue
+                candidates.append(entry)
+            for entry in candidates:
                 resolved_entry = resolve_contained(pack_root, entry)
                 if resolved_entry is None:
                     notices.append(PluginNotice(
@@ -744,27 +861,32 @@ def _load_pack_agents(
     pack_root: Path,
     prefix: str,
     notices: list[PluginNotice],
+    manifest: dict[str, Any] | None = None,
 ) -> tuple[PluginAgentAsset, ...]:
     assets: list[PluginAgentAsset] = []
     seen_folds: dict[str, PluginAgentAsset] = {}
+    manifest = manifest or {}
 
-    agents_dir = pack_root / "agents"
-    if not os.path.lexists(agents_dir):
-        return ()
-    resolved_agents = resolve_contained(pack_root, agents_dir)
-    if resolved_agents is None:
-        notices.append(PluginNotice(
-            code="security:containment",
-            pack=prefix,
-            path=agents_dir,
-            message=f"Rejected agents directory {agents_dir}: escapes pack root {pack_root}.",
-            severity="error",
-        ))
-        return ()
-    if not resolved_agents.is_dir():
-        return ()
+    agent_dirs = _declared_dirs(pack_root, manifest, "agents", ("agents", ".claude/agents"))
+    entries: list[Path] = []
+    for agents_dir in agent_dirs:
+        if not os.path.lexists(agents_dir):
+            continue
+        resolved_agents = resolve_contained(pack_root, agents_dir)
+        if resolved_agents is None:
+            notices.append(PluginNotice(
+                code="security:containment",
+                pack=prefix,
+                path=agents_dir,
+                message=f"Rejected agents directory {agents_dir}: escapes pack root {pack_root}.",
+                severity="error",
+            ))
+            continue
+        if not resolved_agents.is_dir():
+            continue
+        entries.extend(sorted(agents_dir.iterdir(), key=lambda p: p.name.casefold()))
 
-    for entry in sorted(agents_dir.iterdir(), key=lambda p: p.name.casefold()):
+    for entry in entries:
         if entry.name.startswith(".") or entry.suffix.lower() != ".md":
             continue
         resolved_md = resolve_contained(pack_root, entry)
@@ -886,8 +1008,10 @@ def load_plugin_pack(
     plugin_id: str = "",
     enabled: bool = True,
     removable: bool = False,
+    scope: PluginScope = "user",
+    exec_approved: bool = False,
 ) -> tuple[PluginPack | None, list[PluginNotice]]:
-    """Load a single Plugin Pack directory with strict containment and non-executable guarantees."""
+    """Load a single Plugin Pack directory with strict containment and trust-gated hooks/MCP."""
     notices: list[PluginNotice] = []
     if not pack_root.is_dir():
         notices.append(PluginNotice(
@@ -925,9 +1049,12 @@ def load_plugin_pack(
         return None, notices
 
     notices.extend(_check_manifest_declared_paths(resolved_root, prefix, manifest))
-    notices.extend(_detect_executable_surfaces(resolved_root, prefix, manifest))
-    skills = _load_pack_skills(resolved_root, prefix, notices)
-    agents = _load_pack_agents(resolved_root, prefix, notices)
+    exec_notices, has_hooks, has_mcp, hooks_cfg, mcp_cfg = _detect_executable_surfaces(
+        resolved_root, prefix, manifest, approved=exec_approved
+    )
+    notices.extend(exec_notices)
+    skills = _load_pack_skills(resolved_root, prefix, notices, manifest=manifest)
+    agents = _load_pack_agents(resolved_root, prefix, notices, manifest=manifest)
 
     if not enabled:
         notices.append(PluginNotice(
@@ -949,9 +1076,16 @@ def load_plugin_pack(
         manifest_path=manifest_path,
         enabled=enabled,
         removable=removable,
+        scope=scope,
         skills=skills,
         agents=agents,
         notices=tuple(notices),
+        has_hooks=has_hooks,
+        has_mcp=has_mcp,
+        hooks_approved=has_hooks and exec_approved,
+        mcp_approved=has_mcp and exec_approved,
+        hooks_config=hooks_cfg if (has_hooks and exec_approved) else {},
+        mcp_servers=mcp_cfg if (has_mcp and exec_approved) else {},
     )
     return pack, notices
 
@@ -962,22 +1096,27 @@ def discover_plugins(
     plugin_paths: Sequence[str | Path] = (),
     disabled_plugins: Collection[str] = (),
     rejected_scope_paths: Sequence[tuple[str, Any]] = (),
+    workdir: Path | None = None,
+    trusted: bool = False,
+    approved_plugin_exec: Collection[str] = (),
 ) -> PluginDiscoveryResult:
-    """Discover all user-global Plugin Packs in deterministic precedence order.
+    """Discover Plugin Packs in deterministic precedence order.
 
     Precedence (highest to lowest):
-      1. ~/.penna/plugins/<dir>/
-      2. User-scope `plugin_paths`
-      3. ~/.claude/plugins/installed_plugins.json (user-scope records only)
+      1. ~/.penna/plugins/<dir>/ (user scope)
+      2. <workdir>/.penna/plugins/<dir>/ (project scope, only when workspace is trusted)
+      3. User-scope `plugin_paths`
+      4. ~/.claude/plugins/installed_plugins.json (user-scope records only)
     """
     all_notices: list[PluginNotice] = []
     disabled_folds = {d.strip().casefold() for d in disabled_plugins if isinstance(d, str) and d.strip()}
+    approved_folds = {a.strip().casefold() for a in approved_plugin_exec if isinstance(a, str) and a.strip()}
 
     for bad_scope, bad_raw in rejected_scope_paths:
         _, scope_notices = filter_plugin_paths_by_scope(bad_raw, scope=bad_scope, home=home)
         all_notices.extend(scope_notices)
 
-    raw_candidates: list[tuple[Path, PluginSource, str, bool]] = []
+    raw_candidates: list[tuple[Path, PluginSource, str, bool, PluginScope]] = []
 
     # 1. ~/.penna/plugins/<dir>/
     local_dir = default_plugins_dir(home)
@@ -986,19 +1125,37 @@ def discover_plugins(
             if entry.name.startswith("."):
                 continue
             if entry.is_dir():
-                raw_candidates.append((entry, "penna_plugins", entry.name, True))
+                raw_candidates.append((entry, "penna_plugins", entry.name, True, "user"))
 
-    # 2. User-scope plugin_paths
+    # 2. <workdir>/.penna/plugins/<dir>/ (workspace-trust gated)
+    if workdir is not None:
+        proj_dir = Path(workdir) / ".penna" / "plugins"
+        if proj_dir.is_dir():
+            if trusted:
+                for entry in sorted(proj_dir.iterdir(), key=lambda p: p.name.casefold()):
+                    if entry.name.startswith("."):
+                        continue
+                    if entry.is_dir():
+                        raw_candidates.append((entry, "project_plugins", entry.name, True, "project"))
+            else:
+                all_notices.append(PluginNotice(
+                    code="skipped:untrusted",
+                    path=proj_dir,
+                    message=f"Skipped project plugins in {proj_dir}: workspace is not trusted.",
+                    severity="warning",
+                ))
+
+    # 3. User-scope plugin_paths
     norm_paths, path_notices = filter_plugin_paths_by_scope(list(plugin_paths), scope="user", home=home)
     all_notices.extend(path_notices)
     for p in norm_paths:
-        raw_candidates.append((p, "plugin_paths", p.name, False))
+        raw_candidates.append((p, "plugin_paths", p.name, False, "user"))
 
-    # 3. ~/.claude/plugins/installed_plugins.json
+    # 4. ~/.claude/plugins/installed_plugins.json
     claude_candidates, claude_notices = _iter_claude_installed_candidates(home)
     all_notices.extend(claude_notices)
     for p, plugin_id in claude_candidates:
-        raw_candidates.append((p, "claude_installed", plugin_id, False))
+        raw_candidates.append((p, "claude_installed", plugin_id, False, "user"))
 
     packs: list[PluginPack] = []
     seen_roots: set[str] = set()
@@ -1008,7 +1165,7 @@ def discover_plugins(
     agents: dict[str, PluginAgentAsset] = {}
     agent_folds: dict[str, PluginAgentAsset] = {}
 
-    for root, source, plugin_id, removable in raw_candidates:
+    for root, source, plugin_id, removable, scope in raw_candidates:
         try:
             root_key = os.path.normcase(str(root.resolve(strict=True)))
         except (OSError, RuntimeError):
@@ -1024,16 +1181,33 @@ def discover_plugins(
             continue
         seen_roots.add(root_key)
 
+        # Check approval against both folder/plugin_id and manifest prefix
+        pre_approved = plugin_id.casefold() in approved_folds or root.name.casefold() in approved_folds
         pack, pack_notices = load_plugin_pack(
             root,
             source=source,
             plugin_id=plugin_id,
             enabled=True,
             removable=removable,
+            scope=scope,
+            exec_approved=pre_approved,
         )
         if pack is None:
             all_notices.extend(pack_notices)
             continue
+        if not pre_approved and pack.prefix.casefold() in approved_folds:
+            pack, pack_notices = load_plugin_pack(
+                root,
+                source=source,
+                plugin_id=plugin_id,
+                enabled=True,
+                removable=removable,
+                scope=scope,
+                exec_approved=True,
+            )
+            if pack is None:
+                all_notices.extend(pack_notices)
+                continue
 
         is_disabled = (
             pack.prefix.casefold() in disabled_folds
@@ -1047,19 +1221,13 @@ def discover_plugins(
                 message=f"Plugin pack {pack.prefix!r} is disabled in user settings.",
                 severity="info",
             )
-            pack = PluginPack(
-                prefix=pack.prefix,
-                root=pack.root,
-                source=pack.source,
-                plugin_id=pack.plugin_id,
-                name=pack.name,
-                version=pack.version,
-                description=pack.description,
-                manifest_path=pack.manifest_path,
+            pack = replace(
+                pack,
                 enabled=False,
-                removable=pack.removable,
-                skills=pack.skills,
-                agents=pack.agents,
+                hooks_approved=False,
+                mcp_approved=False,
+                hooks_config={},
+                mcp_servers={},
                 notices=(*pack.notices, disabled_notice),
             )
             pack_notices = [*pack_notices, disabled_notice]
@@ -1207,23 +1375,287 @@ def _clear_readonly(
 
 
 def _remove_path(path: Path) -> None:
-    if _is_link(path):
+    delays = (0.05, 0.1, 0.2, 0.25, 0.3)
+    for attempt in range(len(delays) + 1):
         try:
-            path.unlink()
+            if _is_link(path):
+                try:
+                    path.unlink()
+                except OSError:
+                    os.rmdir(path)
+            elif path.is_dir():
+                if sys.version_info >= (3, 12):
+                    shutil.rmtree(path, onexc=_clear_readonly)
+                else:
+                    shutil.rmtree(path, onerror=_clear_readonly)
+            elif path.exists():
+                path.unlink()
+            return
         except OSError:
-            os.rmdir(path)
-    elif path.is_dir():
-        try:
-            if sys.version_info >= (3, 12):
-                shutil.rmtree(path, onexc=_clear_readonly)
-            else:
-                shutil.rmtree(path, onerror=_clear_readonly)
-        except OSError:
-            if not path.exists():
+            if not path.exists() and not _is_link(path):
+                return
+            if attempt >= len(delays):
                 raise
-            os.rmdir(path)
-    elif path.exists():
-        path.unlink()
+            time.sleep(delays[attempt])
+
+
+async def async_clone_repo(url: str, into: Path, *, timeout: float = 120.0) -> None:
+    """Non-blocking, cancellable git clone with bounded timeout (ADR 0009/0013)."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "git", "clone", "--depth", "1", "--quiet", "--", url, str(into),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+    except FileNotFoundError:
+        raise PluginInstallError("git is required to install a Plugin Pack from a git URL") from None
+    try:
+        async with asyncio.timeout(timeout):
+            out_b, err_b = await proc.communicate()
+    except asyncio.CancelledError:
+        proc.kill()
+        await proc.wait()
+        raise
+    except TimeoutError:
+        proc.kill()
+        await proc.wait()
+        raise PluginInstallError(f"git clone {url} timed out after {int(timeout)}s") from None
+    if proc.returncode != 0:
+        msg = (err_b or out_b).decode("utf-8", errors="replace").strip()
+        raise PluginInstallError(f"git clone {url} failed: {msg}")
+
+
+def approved_plugin_hooks(discovery: PluginDiscoveryResult) -> list[tuple[str, dict[str, Any]]]:
+    """Return approved bundled hook configs as (source_label, hooks_dict) pairs."""
+    out: list[tuple[str, dict[str, Any]]] = []
+    for p in discovery.packs:
+        if p.enabled and p.hooks_approved and p.hooks_config:
+            out.append((f"plugin:{p.prefix}", dict(p.hooks_config)))
+    return out
+
+
+def approved_plugin_mcp(discovery: PluginDiscoveryResult) -> dict[str, dict[str, Any]]:
+    """Return approved bundled MCP server configs keyed by `<prefix>:<server_name>`."""
+    out: dict[str, dict[str, Any]] = {}
+    for p in discovery.packs:
+        if p.enabled and p.mcp_approved and p.mcp_servers:
+            for sname, cfg in p.mcp_servers.items():
+                if isinstance(cfg, dict):
+                    out[f"{p.prefix}:{sname}"] = dict(cfg)
+    return out
+
+
+# ---- Plugin Marketplaces (.claude-plugin/marketplace.json) -------------------------
+
+def default_marketplaces_dir(home: Path | None = None) -> Path:
+    return penna_home(home) / "marketplaces"
+
+
+def _normalize_git_url(raw: str) -> str:
+    cleaned = raw.strip()
+    if _GITHUB_SHORTHAND_RX.fullmatch(cleaned):
+        return f"https://github.com/{cleaned}"
+    return cleaned
+
+
+def parse_marketplace_manifest(root: Path) -> tuple[str, tuple[MarketplaceEntry, ...]]:
+    """Parse `.claude-plugin/marketplace.json` or `marketplace.json` inside a marketplace directory."""
+    resolved = root.resolve(strict=True)
+    manifest_path = next(
+        (p for p in (resolved / ".claude-plugin" / "marketplace.json", resolved / "marketplace.json") if p.is_file()),
+        None,
+    )
+    if manifest_path is None:
+        raise PluginInstallError(f"No .claude-plugin/marketplace.json found in {root}")
+    if resolve_contained(resolved, manifest_path) is None:
+        raise PluginInstallError(f"Marketplace manifest escapes root: {manifest_path}")
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as exc:
+        raise PluginInstallError(f"Invalid marketplace.json in {root}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise PluginInstallError(f"marketplace.json must be a JSON object in {root}")
+    mname = str(data.get("name") or resolved.name).strip()
+    if not valid_plugin_prefix(mname):
+        raise PluginInstallError(f"Invalid marketplace name {mname!r}")
+    raw_plugins = data.get("plugins") or []
+    if not isinstance(raw_plugins, list):
+        raise PluginInstallError(f"marketplace.json 'plugins' must be a list in {root}")
+    entries: list[MarketplaceEntry] = []
+    for item in raw_plugins:
+        if not isinstance(item, dict):
+            continue
+        pname = str(item.get("name") or "").strip()
+        if not valid_plugin_prefix(pname):
+            continue
+        desc = str(item.get("description") or "").strip()
+        ver = str(item.get("version") or "").strip()
+        src = item.get("source")
+        src_url = ""
+        src_path = ""
+        local_root: Path | None = None
+        if isinstance(src, str) and src.strip():
+            s = src.strip()
+            if s.startswith(("http://", "https://", "git@", "ssh://")):
+                src_url = s
+            else:
+                cand = resolve_contained(resolved, resolved / s)
+                if cand is not None and cand.is_dir():
+                    local_root = cand
+                    src_path = s
+        elif isinstance(src, dict):
+            stype = str(src.get("type") or src.get("source") or "").strip().lower()
+            if stype == "github" and isinstance(src.get("repo"), str):
+                src_url = _normalize_git_url(src["repo"])
+            elif isinstance(src.get("url"), str) and src["url"].strip():
+                src_url = src["url"].strip()
+            if isinstance(src.get("path"), str) and src["path"].strip():
+                src_path = src["path"].strip()
+                if not src_url:
+                    cand = resolve_contained(resolved, resolved / src_path)
+                    if cand is not None and cand.is_dir():
+                        local_root = cand
+        entries.append(MarketplaceEntry(
+            name=pname,
+            marketplace=mname,
+            description=desc,
+            version=ver,
+            source_url=src_url,
+            source_path=src_path,
+            local_root=local_root,
+        ))
+    return mname, tuple(entries)
+
+
+def list_marketplaces(home: Path | None = None) -> tuple[PluginMarketplace, ...]:
+    """Cached-first read of installed local marketplaces under `~/.penna/marketplaces/`."""
+    mdir = default_marketplaces_dir(home)
+    if not mdir.is_dir():
+        return ()
+    out: list[PluginMarketplace] = []
+    for entry in sorted(mdir.iterdir(), key=lambda p: p.name.casefold()):
+        if entry.name.startswith(".") or not entry.is_dir():
+            continue
+        meta_file = entry / ".penna-marketplace.json"
+        source = ""
+        if meta_file.is_file():
+            try:
+                source = str(json.loads(meta_file.read_text(encoding="utf-8")).get("source") or "")
+            except (OSError, ValueError):
+                source = ""
+        try:
+            mname, items = parse_marketplace_manifest(entry)
+            out.append(PluginMarketplace(name=mname, root=entry, source=source, entries=items))
+        except PluginInstallError as exc:
+            out.append(PluginMarketplace(name=entry.name, root=entry, source=source, error=str(exc)))
+    return tuple(out)
+
+
+def _install_marketplace_from_dir(src_dir: Path, source_label: str, *, home: Path | None, force: bool) -> PluginMarketplace:
+    mname, _ = parse_marketplace_manifest(src_dir)
+    mdir = default_marketplaces_dir(home)
+    mdir.mkdir(parents=True, exist_ok=True)
+    target = mdir / mname
+    if (target.exists() or _is_link(target)) and not force:
+        raise PluginInstallError(f"Marketplace {mname!r} is already installed (use --force to update)")
+    with file_lock(mdir / f".{mname}.lock", 15.0):
+        _replace_pack_tree(src_dir.resolve(), target)
+        try:
+            (target / ".penna-marketplace.json").write_text(
+                json.dumps({"source": source_label, "updated_at": time.time()}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
+    mname2, entries = parse_marketplace_manifest(target)
+    return PluginMarketplace(name=mname2, root=target, source=source_label, entries=entries)
+
+
+def add_marketplace(source: str | Path, *, home: Path | None = None, force: bool = False) -> PluginMarketplace:
+    raw = str(source).strip()
+    if not raw:
+        raise PluginInstallError("Marketplace source path or URL cannot be empty")
+    local = Path(raw).expanduser()
+    if local.is_dir():
+        return _install_marketplace_from_dir(local.resolve(), str(local.resolve()), home=home, force=force)
+    url = _normalize_git_url(raw)
+    with tempfile.TemporaryDirectory(prefix="penna-mkt-", ignore_cleanup_errors=True) as tmp:
+        checkout = Path(tmp) / "marketplace"
+        _clone_repo(url, checkout)
+        return _install_marketplace_from_dir(checkout, url, home=home, force=force)
+
+
+async def async_add_marketplace(
+    source: str | Path,
+    *,
+    home: Path | None = None,
+    force: bool = False,
+    timeout: float = 120.0,
+) -> PluginMarketplace:
+    raw = str(source).strip()
+    if not raw:
+        raise PluginInstallError("Marketplace source path or URL cannot be empty")
+    local = Path(raw).expanduser()
+    if local.is_dir():
+        return await asyncio.to_thread(_install_marketplace_from_dir, local.resolve(), str(local.resolve()), home=home, force=force)
+    url = _normalize_git_url(raw)
+    with tempfile.TemporaryDirectory(prefix="penna-mkt-", ignore_cleanup_errors=True) as tmp:
+        checkout = Path(tmp) / "marketplace"
+        await async_clone_repo(url, checkout, timeout=timeout)
+        return await asyncio.to_thread(_install_marketplace_from_dir, checkout, url, home=home, force=force)
+
+
+def remove_marketplace(name: str, *, home: Path | None = None) -> bool:
+    cleaned = name.strip()
+    if not valid_plugin_prefix(cleaned):
+        raise PluginInstallError(f"Invalid marketplace name: {name!r}")
+    mdir = default_marketplaces_dir(home)
+    if not mdir.is_dir():
+        return False
+    match = next((e for e in mdir.iterdir() if not e.name.startswith(".") and e.name.casefold() == cleaned.casefold()), None)
+    if match is None:
+        return False
+    _remove_path(match)
+    return True
+
+
+async def async_refresh_marketplaces(home: Path | None = None, *, timeout: float = 60.0) -> tuple[list[str], list[str]]:
+    """Refresh all installed marketplaces in background without blocking the TUI."""
+    refreshed: list[str] = []
+    errors: list[str] = []
+    for mkt in list_marketplaces(home):
+        if not mkt.source:
+            continue
+        try:
+            await async_add_marketplace(mkt.source, home=home, force=True, timeout=timeout)
+            refreshed.append(mkt.name)
+        except (PluginInstallError, OSError) as exc:
+            errors.append(f"{mkt.name}: {exc}")
+    return refreshed, errors
+
+
+def resolve_marketplace_entry(spec: str, *, home: Path | None = None) -> MarketplaceEntry | None:
+    """Resolve `<plugin>@<marketplace>` or an unambiguous `<plugin>` across cached marketplaces."""
+    raw = spec.strip()
+    if not raw or "://" in raw or raw.startswith(("/", ".", "~")):
+        return None
+    marketplaces = list_marketplaces(home)
+    if "@" in raw and "/" not in raw:
+        pname, _, mname = raw.partition("@")
+        for m in marketplaces:
+            if m.name.casefold() == mname.casefold():
+                for e in m.entries:
+                    if e.name.casefold() == pname.casefold():
+                        return e
+        raise PluginInstallError(f"Plugin {pname!r} not found in marketplace {mname!r}")
+    if "/" not in raw and valid_plugin_prefix(raw):
+        matches = [e for m in marketplaces for e in m.entries if e.name.casefold() == raw.casefold()]
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            names = ", ".join(f"{e.name}@{e.marketplace}" for e in matches)
+            raise PluginInstallError(f"Ambiguous plugin {raw!r}; specify one of: {names}")
+    return None
 
 
 def _replace_pack_tree(src: Path, target: Path) -> None:
@@ -1280,7 +1712,8 @@ def _install_from_dir(src_root: Path, plugins_dir: Path, *, force: bool) -> Plug
     if (target.exists() or _is_link(target)) and not force:
         raise PluginInstallError(f"Plugin pack {pack.prefix!r} is already installed at {target} (use force=True to replace)")
 
-    _replace_pack_tree(resolved_src, target)
+    with file_lock(plugins_dir / f".{pack.prefix.casefold()}.lock", 15.0):
+        _replace_pack_tree(resolved_src, target)
     installed, installed_notices = load_plugin_pack(target, source="penna_plugins", removable=True)
     if installed is None:
         detail = "; ".join(n.message for n in installed_notices) or "installed pack failed validation"
@@ -1288,22 +1721,73 @@ def _install_from_dir(src_root: Path, plugins_dir: Path, *, force: bool) -> Plug
     return installed
 
 
-def install_plugin_pack(source: str | Path, plugins_dir: Path, *, force: bool = False) -> PluginPack:
-    """Install a declarative Plugin Pack from a local folder or git URL into `plugins_dir`."""
+def install_plugin_pack(source: str | Path, plugins_dir: Path, *, force: bool = False, home: Path | None = None) -> PluginPack:
+    """Install a Plugin Pack from a marketplace spec, local folder, or git URL into `plugins_dir`."""
     raw = str(source).strip()
     if not raw:
         raise PluginInstallError("Plugin source path or URL cannot be empty")
+    entry = resolve_marketplace_entry(raw, home=home)
+    if entry is not None:
+        if entry.local_root is not None:
+            return _install_from_dir(entry.local_root, plugins_dir, force=force)
+        if entry.source_url:
+            with tempfile.TemporaryDirectory(prefix="penna-plugin-", ignore_cleanup_errors=True) as tmp:
+                checkout = Path(tmp) / (entry.name if valid_plugin_prefix(entry.name) else "plugin")
+                _clone_repo(entry.source_url, checkout)
+                sub = (checkout / entry.source_path) if entry.source_path else checkout
+                if resolve_contained(checkout, sub) is None or not sub.is_dir():
+                    raise PluginInstallError(f"Marketplace entry {entry.name!r} path {entry.source_path!r} is invalid")
+                return _install_from_dir(sub, plugins_dir, force=force)
+        raise PluginInstallError(f"Marketplace entry {entry.name!r} has no installable source")
     local = Path(raw).expanduser()
     if local.is_dir():
         return _install_from_dir(local.resolve(), plugins_dir, force=force)
     with tempfile.TemporaryDirectory(prefix="penna-plugin-", ignore_cleanup_errors=True) as tmp:
-        url = f"https://github.com/{raw}" if _GITHUB_SHORTHAND_RX.fullmatch(raw) else raw
+        url = _normalize_git_url(raw)
         tail = url.rstrip("/").rsplit("/", 1)[-1]
         repo_name = tail[:-4] if tail.endswith(".git") else tail
         checkout_name = repo_name if valid_plugin_prefix(repo_name) else "plugin"
         checkout = Path(tmp) / checkout_name
         _clone_repo(url, checkout)
         return _install_from_dir(checkout, plugins_dir, force=force)
+
+
+async def async_install_plugin_pack(
+    source: str | Path,
+    plugins_dir: Path,
+    *,
+    force: bool = False,
+    home: Path | None = None,
+    timeout: float = 120.0,
+) -> PluginPack:
+    """Non-blocking, cancellable Plugin Pack installation supporting marketplace specs and git URLs."""
+    raw = str(source).strip()
+    if not raw:
+        raise PluginInstallError("Plugin source path or URL cannot be empty")
+    entry = resolve_marketplace_entry(raw, home=home)
+    if entry is not None:
+        if entry.local_root is not None:
+            return await asyncio.to_thread(_install_from_dir, entry.local_root, plugins_dir, force=force)
+        if entry.source_url:
+            with tempfile.TemporaryDirectory(prefix="penna-plugin-", ignore_cleanup_errors=True) as tmp:
+                checkout = Path(tmp) / (entry.name if valid_plugin_prefix(entry.name) else "plugin")
+                await async_clone_repo(entry.source_url, checkout, timeout=timeout)
+                sub = (checkout / entry.source_path) if entry.source_path else checkout
+                if resolve_contained(checkout, sub) is None or not sub.is_dir():
+                    raise PluginInstallError(f"Marketplace entry {entry.name!r} path {entry.source_path!r} is invalid")
+                return await asyncio.to_thread(_install_from_dir, sub, plugins_dir, force=force)
+        raise PluginInstallError(f"Marketplace entry {entry.name!r} has no installable source")
+    local = Path(raw).expanduser()
+    if local.is_dir():
+        return await asyncio.to_thread(_install_from_dir, local.resolve(), plugins_dir, force=force)
+    with tempfile.TemporaryDirectory(prefix="penna-plugin-", ignore_cleanup_errors=True) as tmp:
+        url = _normalize_git_url(raw)
+        tail = url.rstrip("/").rsplit("/", 1)[-1]
+        repo_name = tail[:-4] if tail.endswith(".git") else tail
+        checkout_name = repo_name if valid_plugin_prefix(repo_name) else "plugin"
+        checkout = Path(tmp) / checkout_name
+        await async_clone_repo(url, checkout, timeout=timeout)
+        return await asyncio.to_thread(_install_from_dir, checkout, plugins_dir, force=force)
 
 
 def remove_plugin_pack(prefix: str, plugins_dir: Path) -> bool:
