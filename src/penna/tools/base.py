@@ -176,7 +176,32 @@ def expand_home(path: str) -> Path:
     return Path(path)
 
 
+_WIN_RESERVED_DEVICE_NAMES = frozenset({
+    "con", "prn", "aux", "nul",
+    *(f"com{i}" for i in range(1, 10)),
+    *(f"lpt{i}" for i in range(1, 10)),
+})
+
+
+def validate_path_input(path: str) -> str | None:
+    """Reject paths that crash or hang file tools (embedded NUL bytes, Windows reserved device names)."""
+    if "\x00" in path:
+        return "path contains an embedded NUL character"
+    if os.name == "nt":
+        for seg in path.replace("\\", "/").split("/"):
+            if not seg or seg in (".", ".."):
+                continue
+            # Strip Windows alternate data streams (:stream), trailing dots/spaces, and extension.
+            cleaned = seg.split(":", 1)[0].rstrip(" .")
+            stem = cleaned.split(".", 1)[0].lower()
+            if stem in _WIN_RESERVED_DEVICE_NAMES:
+                return f"path refers to Windows reserved device name {seg!r} and cannot be opened safely"
+    return None
+
+
 def resolve_path(workdir: Path, path: str) -> Path:
+    if "\x00" in path:
+        raise ValueError("path contains an embedded NUL character")
     p = expand_home(path)
     return (p if p.is_absolute() else workdir / p).resolve()
 

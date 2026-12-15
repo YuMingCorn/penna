@@ -31,7 +31,7 @@ from ..context.memory import (
     sync_store_for_path,
     write_memory_checked,
 )
-from .base import Tool, ToolContext, ToolOutput, _async, _rel, is_secret_env_name, obj, resolve_path
+from .base import Tool, ToolContext, ToolOutput, _async, _rel, is_secret_env_name, obj, resolve_path, validate_path_input
 from .images import extension_note, load_image, oversize_message, sniff_image_file
 from .documents import (BINARY_DOCUMENTS, MAX_TEXT_FILE_BYTES, DocumentError, decode_text, document_lines,
                         document_suffix, looks_binary)
@@ -78,6 +78,8 @@ def _page(rows, total: int, start: int, note: str = "", token_budget: int = 0) -
     rest = total - (start + len(shown))
     if rest > 0:
         more = f", limit={len(shown)}" if token_budget > 0 else ""
+        if token_budget > 0:
+            body += f"\n[TRUNCATED: showing lines {start + 1}-{start + len(shown)} of {total} total lines; NOT end of file]"
         body += f"\n... ({rest} more lines; continue with offset={start + len(shown) + 1}{more})"
     return body
 
@@ -121,10 +123,16 @@ def _read_image(p: Path, label: str) -> ToolOutput | str | None:
 
 
 def _read(args: dict, ctx: ToolContext) -> str | ToolOutput:
-    p = resolve_path(ctx.workdir, args["file_path"])
-    offset, limit = int(args.get("offset") or 1), int(args.get("limit") or 2000)
-    if p.is_dir():
-        return _list_dir(p, offset, limit)
+    raw_path = str(args["file_path"])
+    if bad := validate_path_input(raw_path):
+        return f"Error: {bad}"
+    try:
+        p = resolve_path(ctx.workdir, raw_path)
+        offset, limit = int(args.get("offset") or 1), int(args.get("limit") or 2000)
+        if p.is_dir():
+            return _list_dir(p, offset, limit)
+    except (OSError, ValueError) as e:
+        return f"Error: {e}"
     note = ""
     raw_bytes: bytes | None = None
     try:
@@ -382,7 +390,13 @@ def _write(args: dict, ctx: ToolContext) -> str:
         return _delete_memory(args, ctx)
     if "content" not in args or args.get("content") is None:
         return "Error: content is required unless delete=true"
-    p = resolve_path(ctx.workdir, args["file_path"])
+    raw_path = str(args["file_path"])
+    if bad := validate_path_input(raw_path):
+        return f"Error: {bad}"
+    try:
+        p = resolve_path(ctx.workdir, raw_path)
+    except (OSError, ValueError) as e:
+        return f"Error: {e}"
     content = args["content"]
     if refusal := _refuse_document(p):
         return refusal
@@ -791,8 +805,13 @@ def preview_file_change(
 
 
 def _edit(args: dict, ctx: ToolContext, *, reindent: bool = True) -> str:
-    p = resolve_path(ctx.workdir, args["file_path"])
-    path_s = args["file_path"]
+    path_s = str(args["file_path"])
+    if bad := validate_path_input(path_s):
+        return f"Error: {bad}"
+    try:
+        p = resolve_path(ctx.workdir, path_s)
+    except (OSError, ValueError) as e:
+        return f"Error: {e}"
     old, new = args.get("old_string", ""), args.get("new_string", "")
     replace_all = bool(args.get("replace_all"))
     if refusal := _refuse_document(p):
@@ -953,7 +972,13 @@ def _glob_target(args: dict, workdir: Path) -> Path:
 
 
 def _glob(args: dict, ctx: ToolContext) -> str:
-    base = resolve_path(ctx.workdir, args.get("path") or ".")
+    raw_base = str(args.get("path") or ".")
+    if bad := validate_path_input(raw_base):
+        return f"Error: {bad}"
+    try:
+        base = resolve_path(ctx.workdir, raw_base)
+    except (OSError, ValueError) as e:
+        return f"Error: {e}"
     pattern = args["pattern"].replace("\\", "/")
     if pattern.startswith("/") or re.match(r"^[A-Za-z]:", pattern):
         return "Error: pattern must be relative; put the directory in path"
@@ -992,7 +1017,13 @@ def _glob(args: dict, ctx: ToolContext) -> str:
 
 def _grep(args: dict, ctx: ToolContext) -> str:
     workdir = ctx.workdir
-    base = resolve_path(workdir, args.get("path") or ".")
+    raw_base = str(args.get("path") or ".")
+    if bad := validate_path_input(raw_base):
+        return f"Error: {bad}"
+    try:
+        base = resolve_path(workdir, raw_base)
+    except (OSError, ValueError) as e:
+        return f"Error: {e}"
     pattern, file_glob = args["pattern"], args.get("glob")
     ignore_case = bool(args.get("ignore_case"))
     mode = args.get("output_mode") or ("files_with_matches" if args.get("files_only") else "content")
