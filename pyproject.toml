@@ -53,6 +53,8 @@ asyncio_default_fixture_loop_scope = "function"
 markers = [
     "terminal: 在真的偽終端機（Windows ConPTY／POSIX pty）裡啟動 penna，用 pyte 讀畫面（tests/terminal）",
     "e2e: 用真的 penna 行程對腳本化的模型伺服器跑完一個請求（tests/e2e；伺服器會記錄每個請求，工具是真的）",
+    "e2e_tui: 在真的偽終端機裡執行的全螢幕互動 E2E 測試（建議以較低並行數 -n 6 執行）",
+    "live_llm: 連接真實本地或遠端模型端點的實機基準與對抗測試（預設不隨離線 CI 執行）",
 ]
 
 [tool.mypy]

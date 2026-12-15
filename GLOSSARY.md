@@ -149,3 +149,17 @@ _Avoid_: Auto memory, pending memory inbox, unconstrained memory agent
 **Memory Consolidation**:
 A maintenance pass over a project **Memory Store** that merges overlapping topic notes, resolves contradictions, and prunes stale entries to keep the index within budget.
 _Avoid_: Blind overwrite, live prompt rewrite
+
+### Verification and benchmarking
+
+**Offline E2E Suite**:
+The deterministic end-to-end verification suite that launches real agent processes against scripted local loopback servers, real filesystems, real git repositories, and real pseudo-terminals without mock tool or model stand-ins.
+_Avoid_: Mocked integration test, fake-model E2E
+
+**Live Harness Benchmark**:
+A repeatable evaluation run against a real language model endpoint over public objective tasks spanning coding, data analysis, long documents, tool reliability, and security boundaries, graded strictly without speculation and scored on both task success and token efficiency.
+_Avoid_: Vibe check, manual demo, base-model-only leaderboard
+
+**Peer Harness Comparison**:
+A controlled head-to-head evaluation that pins the exact same language model endpoint, task sandboxes, timeouts, and objective grader across Penna and a peer coding harness to separate model limits from harness overhead.
+_Avoid_: Anecdotal comparison, uncalibrated score chart
