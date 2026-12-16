@@ -235,6 +235,8 @@ def _strict_args(tool: Tool, raw_args: str) -> dict[str, Any] | None:
     fitted, problems = validate_args(tool.parameters, normalized)
     if problems or _canonical(fitted) != _canonical(args):
         return None
+    if tool.validate_args is not None and tool.validate_args(fitted) is not None:
+        return None
     return fitted
 
 
@@ -297,6 +299,7 @@ class _Prepared:
     gate: ToolGate | None = None
     hook_events: list[ev.HookRan] = field(default_factory=list)
     decision: Decision | None = None
+    validation_error: str | None = None
     prep: asyncio.Future[bool] | None = None
     task: asyncio.Future[ToolOutput] | None = None
     thread_task: asyncio.Future[Any] | None = None
@@ -339,6 +342,10 @@ class StreamingToolExecutor:
         self._running: set[asyncio.Future[Any]] = set()
         # 一般（非提前啟動）同步工具的執行緒：cancel() 時要等它結束
         self._threads: set[asyncio.Future[Any]] = set()
+
+    @property
+    def is_lead(self) -> bool:
+        return bool(self.agent.scope.is_lead)
 
     async def _check_permission(self, tool: Tool, args: dict[str, Any], messages: list[dict[str, Any]]) -> Decision:
         agent = self.agent
@@ -386,10 +393,16 @@ class StreamingToolExecutor:
         tool = self.registry.get(p.name)
         if tool is None:
             raise RuntimeError(f"cannot prepare unknown tool {p.name!r}")
+        if tool.validate_args is not None and (val_err := tool.validate_args(p.args)) is not None:
+            p.validation_error = val_err
+            return
         gate, events = await self.hooks.before_tool(self.origin, p.name, p.args)
         p.gate, p.hook_events = gate, events
         run_args = {**p.args, **(gate.updated_input or {})}
         p.run_args = run_args
+        if gate.updated_input and tool.validate_args is not None and (val_err := tool.validate_args(run_args)) is not None:
+            p.validation_error = val_err
+            return
         with judge_scope(self.session, self.agent_name):
             d = await self.check_permission(tool, run_args, self.session.messages)   # 還沒套 dontAsk 的轉換
         perms, at = self.agent.services.permissions, self.agent.check_scope()
@@ -477,9 +490,24 @@ class StreamingToolExecutor:
         if tool.normalize_args is not None:
             parsed = tool.normalize_args(parsed)
         fitted, problems = validate_args(tool.parameters, parsed)
-        if not problems and p.args == fitted and _canonical(p.args) == _canonical(fitted):
+        if (not problems
+                and (tool.validate_args is None or tool.validate_args(fitted) is None)
+                and p.args == fitted and _canonical(p.args) == _canonical(fitted)):
             return p
         return None
+
+    def _record_format_error(self, c: ToolCallState) -> None:
+        if self.loop_guard is None or not c.error:
+            return
+        brk = self.loop_guard.record_format_error(c.name, c.error)
+        if brk is None:
+            return
+        if brk.should_stop:
+            c.error = f"{c.error}\n{brk.notice}"
+            if self.loop_break_stop is None:
+                self.loop_break_stop = brk.notice
+        elif brk.strategy_note:
+            c.error = f"{c.error}\n{brk.strategy_note}"
 
     async def finish(self, calls: list[ToolCallState]) -> AsyncIterator[Any]:
         try:
@@ -510,10 +538,17 @@ class StreamingToolExecutor:
                     c.error = _invalid_arguments(tool, problems, self.registry)
                 else:
                     c.args = args
-                    p = self._claim(c, args)
-                    if p is not None:
-                        claimed[pos] = p
-                        c.args = dict(p.args)
+                    if tool.validate_args is not None and (val_err := tool.validate_args(args)) is not None:
+                        c.error = val_err
+                    else:
+                        p = self._claim(c, args)
+                        if p is not None:
+                            claimed[pos] = p
+                            c.args = dict(p.args)
+            if c.error:
+                self._record_format_error(c)
+            elif self.loop_guard is not None:
+                self.loop_guard.reset_format_errors()
             yield ev.ToolCall(id=c.id, name=c.name, args=c.args if c.args is not None else {"_raw": c.raw_args})
 
         for pos, c in enumerate(calls):
@@ -556,6 +591,11 @@ class StreamingToolExecutor:
                 await self._prepare(p)
             for e in p.hook_events:
                 yield e
+            if p.validation_error is not None:
+                c.error = p.validation_error
+                self._record_format_error(c)
+                claimed.pop(pos, None)
+                continue
             gate, d = p.gate, p.decision
             if tool is None or d is None:   # 第一個迴圈已把未知工具標成錯誤；_prepare 一定填好判定
                 raise RuntimeError(f"tool call {c.id} reached permission without a tool or a decision")
@@ -631,47 +671,92 @@ class StreamingToolExecutor:
         else:
             c.result = await self._execute(c)
 
-    async def _resolve(self, c: ToolCallState, tool: Tool, d: Decision, key: CallKey) -> AsyncIterator[ev.Event]:
+    async def _ask_user_permission(
+        self,
+        c: ToolCallState,
+        tool: Tool,
+        args: dict[str, Any],
+        key: CallKey,
+        *,
+        reason: str,
+        source: str,
+    ) -> AsyncIterator[ev.Event]:
         perms = self.agent.services.permissions
+        at = self.agent.check_scope()
+        req = ev.PermissionRequest(tool_call_id=c.id, tool=c.name, args=args, reason=reason,
+                                   suggestion=[str(r) for r in perms.suggest_rules(at, tool, args)],
+                                   persist=perms.persists(tool), source=source)
+        yield req
+        if self.can_use_tool is None:
+            ans = PermissionResult(False, "非互動模式，無法向使用者確認")
+            decided_source = "non_interactive"
+        else:
+            ans = await self.can_use_tool(req)
+            decided_source = ans.source or "user"
+        rules: list[str] = []
+        if ans.allow and ans.remember and req.suggestion:
+            rules = [str(r) for r in perms.remember(at, tool, args) or []]
+        c.allowed = ans.allow
+        decided_reason = ans.message or ("" if ans.allow else "使用者拒絕")
+        c.decision = CallDecision("allow" if ans.allow else "deny", decided_source, decided_reason)
+        yield ev.PermissionDecision(tool_call_id=c.id, tool=c.name,
+                                    verdict="allow" if ans.allow else "deny", reason=decided_reason,
+                                    source=decided_source, remember=bool(ans.allow and ans.remember), rules=rules)
+        if ans.allow:
+            if self.loop_guard is not None:
+                self.loop_guard.record_allowed()
+            return
+        c.error = f"Permission denied ({decided_source}): {decided_reason}"
+        if decided_source == "user":
+            self.breaker.note_denied(key, at.mode)
+        elif decided_source == "non_interactive":
+            count = self.breaker.note_policy_denial(key, at.mode)
+            if count >= self.breaker.policy_denial_stops_at():
+                c.error += "\n" + self.breaker.policy_denial_refusal(key, count)
+                if self.loop_break_stop is None:
+                    self.loop_break_stop = (
+                        f"工具 {c.name} 的同一個呼叫在非互動模式下被拒絕了 {count} 次，已停止這次請求以避免空轉；"
+                        "請調整權限（例如 /allow）或改用互動模式。"
+                    )
+
+    async def _resolve(self, c: ToolCallState, tool: Tool, d: Decision, key: CallKey) -> AsyncIterator[ev.Event]:
         at = self.agent.check_scope()
         args = c.args if c.args is not None else {}
         if d.verdict == "ask":
             if self.breaker.repeats_denied(key, at.mode):
                 c.error = self.breaker.denied_refusal(key)
                 return
-            req = ev.PermissionRequest(tool_call_id=c.id, tool=c.name, args=args, reason=d.reason,
-                                       suggestion=[str(r) for r in perms.suggest_rules(at, tool, args)],
-                                       persist=perms.persists(tool), source=d.source)
-            yield req
-            if self.can_use_tool is None:
-                ans = PermissionResult(False, "非互動模式，無法向使用者確認")
-                source = "non_interactive"
-            else:
-                ans = await self.can_use_tool(req)
-                source = ans.source or "user"
-            rules: list[str] = []
-            if ans.allow and ans.remember and req.suggestion:
-                rules = [str(r) for r in perms.remember(at, tool, args) or []]
-            c.allowed = ans.allow
-            reason = ans.message or ("" if ans.allow else "使用者拒絕")
-            c.decision = CallDecision("allow" if ans.allow else "deny", source, reason)
-            yield ev.PermissionDecision(tool_call_id=c.id, tool=c.name,
-                                        verdict="allow" if ans.allow else "deny", reason=reason, source=source,
-                                        remember=bool(ans.allow and ans.remember), rules=rules)
-            if not ans.allow:
-                c.error = f"Permission denied ({source}): {reason}"
-                if source == "user":
-                    self.breaker.note_denied(key, at.mode)
-                elif source == "non_interactive":
-                    count = self.breaker.note_policy_denial(key, at.mode)
-                    if count >= self.breaker.policy_denial_stops_at():
-                        c.error += "\n" + self.breaker.policy_denial_refusal(key, count)
-                        if self.loop_break_stop is None:
-                            self.loop_break_stop = (
-                                f"工具 {c.name} 的同一個呼叫在非互動模式下被拒絕了 {count} 次，已停止這次請求以避免空轉；"
-                                "請調整權限（例如 /allow）或改用互動模式。"
-                            )
+            async for event in self._ask_user_permission(c, tool, args, key, reason=d.reason, source=d.source):
+                yield event
         elif d.verdict == "deny":
+            if self.loop_guard is not None and d.source in ("classifier", "hook"):
+                action = self.loop_guard.record_permission_denial(
+                    c.name,
+                    d.source,
+                    is_interactive_lead=bool(self.is_lead and self.can_use_tool is not None),
+                )
+                if action.action == "escalate_ask":
+                    escalate_reason = (
+                        f"{action.notice}\n原分類器拒絕理由：{d.reason}" if d.reason else action.notice
+                    )
+                    async for event in self._ask_user_permission(
+                        c, tool, args, key, reason=escalate_reason, source="classifier_escalation"
+                    ):
+                        yield event
+                    return
+                if action.action == "stop":
+                    c.decision = CallDecision("deny", d.source, d.reason)
+                    c.error = f"Permission denied: {d.reason}" if d.source != "hook" else d.reason
+                    if d.asked:
+                        c.error += "\n" + DONT_ASK_NOTE
+                        if d.rules:
+                            c.error += " The user can permit it with: " + ", ".join(f"/allow {r}" for r in d.rules)
+                    c.error += f"\n{action.notice}"
+                    if self.loop_break_stop is None:
+                        self.loop_break_stop = action.notice
+                    yield ev.PermissionDecision(tool_call_id=c.id, tool=c.name, verdict="deny",
+                                                reason=d.reason, source=d.source, rules=list(d.rules))
+                    return
             c.decision = CallDecision("deny", d.source, d.reason)
             c.error = f"Permission denied: {d.reason}" if d.source != "hook" else d.reason
             if d.asked:
@@ -690,6 +775,8 @@ class StreamingToolExecutor:
         else:
             c.allowed = True
             c.decision = CallDecision("allow", d.source, d.reason)
+            if self.loop_guard is not None:
+                self.loop_guard.record_allowed()
             if d.record:
                 yield ev.PermissionDecision(tool_call_id=c.id, tool=c.name, verdict="allow",
                                             reason=d.reason, source=d.source)

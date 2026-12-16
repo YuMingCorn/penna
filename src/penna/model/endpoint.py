@@ -189,6 +189,14 @@ class Endpoint:
                 return max(1, min(explicit))
         return max(1, max(int(m.derived_concurrency()) for m in self.members))
 
+    @property
+    def has_known_slots(self) -> bool:
+        return bool(self.reported_slots) or any(
+            getattr(m, tier, None)
+            for tier in ("concurrency_setting", "global_concurrency")
+            for m in self.members
+        )
+
     def slot_source(self) -> tuple[int, str]:
         """Return (effective_slots, source_badge) where source_badge is '手動' / '探測' / '預設'."""
         limit = self.semaphore.limit

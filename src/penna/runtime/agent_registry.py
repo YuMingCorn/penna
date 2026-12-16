@@ -16,7 +16,8 @@ DONE_VISIBLE_S = 10.0
 SYSTEM_DONE_VISIBLE_S = 3.0
 KEEP_FINISHED = 20             # 完成／停止的 agent 最多留這麼多筆（給 Ctrl+O 展開）；更舊的整筆刪掉，不會越積越多
 LOG_LIMIT = 400                 # 每個 agent 最多留這麼多行逐字稿（Enter 全螢幕看）
-RUNNING, DONE, FAILED, STOPPED = "running", "done", "failed", "stopped"
+RUNNING, QUEUED, DONE, FAILED, STOPPED = "running", "queued", "done", "failed", "stopped"
+ACTIVE_STATUSES = frozenset({RUNNING, QUEUED})
 MAIN = "main"
 SYSTEM_ACTIVITY_KINDS = frozenset({"summary", "memory", "classifier", "recall", "hook"})
 LONG_LIVED_KINDS = frozenset({"agent", "shell"})
@@ -149,16 +150,31 @@ class AgentRegistry:
 
     def update_activity(self, activity_id: str, *, summary: str | None = None, model: str | None = None) -> None:
         entry = self._entries.get(activity_id)
-        if entry is None or entry.status != RUNNING:
+        if entry is None or entry.status not in ACTIVE_STATUSES:
             return
         if summary is not None:
             entry.activity = summary
         if model is not None:
             entry.model = model
 
+    def set_status(self, name: str, status: str, *, activity: str | None = None) -> None:
+        entry = self._entries.get(name)
+        if entry is None or entry.status not in ACTIVE_STATUSES:
+            return
+        entry.status = status
+        if activity is not None:
+            entry.activity = activity
+            if status == QUEUED and activity:
+                self._log(entry, f"· {activity}")
+
+    def set_model(self, name: str, model: str) -> None:
+        entry = self._entries.get(name)
+        if entry is not None and model:
+            entry.model = model
+
     def finish_activity(self, activity_id: str, *, status: str = DONE, summary: str = "") -> None:
         entry = self._entries.get(activity_id)
-        if entry is None or entry.status != RUNNING:
+        if entry is None or entry.status not in ACTIVE_STATUSES:
             return
         entry.status = status
         entry.finished = time.monotonic()
@@ -172,14 +188,14 @@ class AgentRegistry:
     def cancel_activity(self, activity_id: str) -> bool:
         """取消執行中的系統活動並立即收斂至 STOPPED；若為長任務則轉呼叫其 stop handle。"""
         entry = self._entries.get(activity_id)
-        if entry is None or entry.status != RUNNING:
+        if entry is None or entry.status not in ACTIVE_STATUSES:
             return False
         stop_cb = entry.stop
         if entry.long_lived:
             return bool(stop_cb is not None and stop_cb())
         if stop_cb is not None:
             stop_cb()
-        if entry.status == RUNNING:
+        if entry.status in ACTIVE_STATUSES:
             self.finish_activity(activity_id, status=STOPPED, summary="已取消")
         return True
 
@@ -194,7 +210,7 @@ class AgentRegistry:
     def observe(self, name: str, e: Any) -> None:
         """把子 agent 的事件轉成目前活動：ToolCall → 「執行 <工具>」，新一輪 → 「思考中」，壓縮／核准同步更新與寫入逐字稿。"""
         entry = self._entries.get(name)
-        if entry is None or entry.status != RUNNING:
+        if entry is None or entry.status not in ACTIVE_STATUSES:
             return
         if isinstance(e, ev.ToolCall):
             entry.activity = f"執行 {e.name}"
@@ -241,19 +257,19 @@ class AgentRegistry:
 
     def finish(self, name: str, status: str) -> None:
         entry = self._entries.get(name)
-        if entry is None or entry.status != RUNNING:
+        if entry is None or entry.status not in ACTIVE_STATUSES:
             return
         entry.status, entry.finished, entry.activity, entry.stop, entry.ended = status, time.monotonic(), "", None, None
         self._evict_finished()
 
     def stop(self, name: str) -> bool:
         entry = self._entries.get(name)
-        return bool(entry and entry.status == RUNNING and entry.stop is not None and entry.stop())
+        return bool(entry and entry.status in ACTIVE_STATUSES and entry.stop is not None and entry.stop())
 
     def clear(self, name: str) -> None:
         """使用者按 x 提早清除已結束列；執行中的列不會被清掉。"""
         entry = self._entries.get(name)
-        if entry is not None and name != MAIN and entry.status != RUNNING:
+        if entry is not None and name != MAIN and entry.status not in ACTIVE_STATUSES:
             del self._entries[name]
 
     def snapshot(self, now: float | None = None, *, pause_eviction: bool = False) -> list[AgentRow]:
@@ -262,7 +278,7 @@ class AgentRegistry:
         pause_eviction=True 時（例如 Ctrl+G 檢視器開啟中）暫停自動淡出。"""
         now = time.monotonic() if now is None else now
         for entry in list(self._entries.values()):
-            if entry.status == RUNNING and entry.ended is not None and (status := entry.ended()) is not None:
+            if entry.status in ACTIVE_STATUSES and entry.ended is not None and (status := entry.ended()) is not None:
                 self.finish(entry.name, status)
         rows: list[AgentRow] = []
         for entry in sorted(self._entries.values(), key=lambda x: (x.name != MAIN, x.started)):
@@ -280,7 +296,7 @@ class AgentRegistry:
                 background=entry.background, status=entry.status, activity=entry.activity,
                 since_wall=entry.started_wall, elapsed_s=max(0.0, end - entry.started),
                 prompt_tokens=own.prompt_tokens if own else 0, completion_tokens=own.completion_tokens if own else 0,
-                stoppable=entry.status == RUNNING and entry.stop is not None,
+                stoppable=entry.status in ACTIVE_STATUSES and entry.stop is not None,
                 kind=entry.kind, long_lived=entry.long_lived, finished_at=entry.finished,
             ))
         return rows

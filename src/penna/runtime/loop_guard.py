@@ -10,7 +10,7 @@ import re
 from collections import Counter, deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Any, Literal
 
 from ..config.defaults import float_constant, int_constant
 from ..tools.files import READ_DEDUP_PREFIX
@@ -221,6 +221,12 @@ class LoopBreak:
 
 
 @dataclass(frozen=True)
+class PermissionDenialAction:
+    action: Literal["none", "escalate_ask", "stop"]
+    notice: str = ""
+
+
+@dataclass(frozen=True)
 class CompactionBreak:
     consecutive_compactions: int
     should_stop: bool
@@ -412,6 +418,9 @@ class LoopGuard:
         self._turns_without_progress: int = 0
         self._turns_since_llm_judge: int = 0
         self._has_run_llm_judge: bool = False
+
+        self.consecutive_classifier_denials: int = 0
+        self.consecutive_format_errors: int = 0
 
     def update_toggles(self, guards: Mapping[str, Any] | None) -> None:
         """Refresh the 3 peelable layer toggles from live runtime config."""
@@ -613,6 +622,108 @@ class LoopGuard:
                 tier="rule",
             )
         return None
+
+    def record_permission_denial(
+        self,
+        tool_name: str,
+        source: str,
+        *,
+        is_interactive_lead: bool,
+    ) -> PermissionDenialAction:
+        """Count consecutive classifier/hook denials regardless of arguments; escalate or stop at 3."""
+        if not self.config.rules or source not in ("classifier", "hook"):
+            return PermissionDenialAction("none")
+        self.consecutive_classifier_denials += 1
+        count = self.consecutive_classifier_denials
+        self._recent_steps.append(
+            StepDigest(
+                step=self._step + 1,
+                tool_name=tool_name,
+                args_brief=f"denied:{source}",
+                status="denied",
+                digest=f"permission denied by {source} ({count} consecutive)",
+                novel=False,
+                redundant=True,
+                mutates=False,
+                target_path="",
+                search_key=None,
+                result_hash="",
+            )
+        )
+        if count < 3:
+            return PermissionDenialAction("none")
+        if is_interactive_lead and source == "classifier":
+            self.consecutive_classifier_denials = 0
+            notice = (
+                f"分類器連續拒絕了 {count} 次工具呼叫（最新：{tool_name}），"
+                "改由使用者手動決定是否允許或拒絕。"
+            )
+            return PermissionDenialAction("escalate_ask", notice=notice)
+        who = "before_tool hook" if source == "hook" else "分類器"
+        notice = (
+            f"{who} 連續拒絕了 {count} 次工具呼叫（最後一次：{tool_name}），"
+            "已停止執行以避免空轉；請調整權限設定、hook 或指示下一步。"
+        )
+        return PermissionDenialAction("stop", notice=notice)
+
+    def record_allowed(self) -> None:
+        """Reset consecutive classifier/hook denial streak once any tool call is allowed."""
+        self.consecutive_classifier_denials = 0
+
+    def record_format_error(self, tool_name: str, reason: str) -> LoopBreak | None:
+        """Count consecutive argument parse/schema/validate_args errors regardless of payload."""
+        if not self.config.rules:
+            return None
+        self.consecutive_format_errors += 1
+        count = self.consecutive_format_errors
+        self._recent_steps.append(
+            StepDigest(
+                step=self._step + 1,
+                tool_name=tool_name,
+                args_brief="format_error",
+                status="format_error",
+                digest=_summarize_output(reason, 120),
+                novel=False,
+                redundant=True,
+                mutates=False,
+                target_path="",
+                search_key=None,
+                result_hash="",
+            )
+        )
+        if count < 2:
+            return None
+        if count == 2:
+            notice = f"工具 {tool_name} 連續 {count} 次參數解析／驗證失敗，已提醒模型簡化並修正格式。"
+            strategy_note = (
+                "<loop-guard-strategy>\n"
+                f"Your tool arguments failed parsing or validation {count} times in a row (latest: {tool_name}). "
+                "Simplify the JSON payload, verify required parameter names/types, and ensure argument values are valid. "
+                "Another consecutive format/validation error will stop the run.\n"
+                "</loop-guard-strategy>"
+            )
+            return LoopBreak(
+                tool_name=tool_name,
+                consecutive_intercepts=count,
+                should_stop=False,
+                notice=notice,
+                strategy_note=strategy_note,
+            )
+        notice = (
+            f"工具呼叫連續 {count} 次發生參數解析／驗證失敗（最後一次：{tool_name}），"
+            "已停止執行以避免空轉；請調整指示或參數後再試。"
+        )
+        return LoopBreak(
+            tool_name=tool_name,
+            consecutive_intercepts=count,
+            should_stop=True,
+            notice=notice,
+            strategy_note="",
+        )
+
+    def reset_format_errors(self) -> None:
+        """Reset consecutive format/validation error streak once a call passes parse + schema + validate_args."""
+        self.consecutive_format_errors = 0
 
     # ---- Tier 2: State-layer read/search saturation ----------------------------------------------
 
@@ -908,6 +1019,8 @@ class LoopGuard:
         mutates: bool = False,
     ) -> None:
         """Record a completed tool call across Rule, State, and LLM history ledgers."""
+        self.consecutive_classifier_denials = 0
+        self.consecutive_format_errors = 0
         self._step += 1
         norm = self.normalize_args(args, tool_name)
         args_hash = _sha256(norm)
@@ -1176,6 +1289,8 @@ class LoopGuard:
         self._turns_without_progress = 0
         self._turns_since_llm_judge = 0
         self._has_run_llm_judge = False
+        self.consecutive_classifier_denials = 0
+        self.consecutive_format_errors = 0
 
 
 StuckDetector = LoopGuard

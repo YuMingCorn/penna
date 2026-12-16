@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import asyncio
-import itertools
+import json
+import re
 import time
 import uuid
+from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, cast
 
 from ..runtime import events as ev
-from ..runtime.agent_registry import DONE, FAILED, STOPPED
+from ..runtime.agent_registry import DONE, FAILED, QUEUED, RUNNING, STOPPED
 from .agent_defs import (GENERAL, AgentDef, AgentDefs, announce_start, announce_stop, default_agent_defs,
                          definition_model_hint, resolve_agent_type)
 from ..model.pool import NoModelConfiguredError
@@ -163,7 +166,6 @@ def _with_stopped_jobs(note: str, stopped: list[str]) -> str:
 
 
 def _metrics(child: Agent, model: str, started: float) -> dict[str, Any]:
-    """子 agent 自己（含它的子孫）的用量、費用與耗時；用來填 SubagentFinished 與回報尾註。"""
     snap = child.scope.usage.totals()
     prompt_t, comp_t, cached_t = snap["prompt_tokens"], snap["completion_tokens"], snap["cached_tokens"]
     return {"tool_calls": snap["tool_calls"], "prompt_tokens": prompt_t, "completion_tokens": comp_t,
@@ -171,26 +173,317 @@ def _metrics(child: Agent, model: str, started: float) -> dict[str, Any]:
             "duration_s": round(time.perf_counter() - started, 3), "model": model}
 
 
-def _footer(name: str, stop: str, turns: int, m: dict[str, Any]) -> str:
-    return (f"[subagent {name} finished: {stop}, {turns} turns, {m['tool_calls']} tools, "
-            f"{m['prompt_tokens']} in / {m['completion_tokens']} out tokens, {format_cost_usd(m['cost_usd'])}, "
-            f"{m['duration_s']:.1f}s]")
+def _resolved_model_name(child: Agent, child_model: Any, fallback: str = "") -> str:
+    for candidate in (child.scope.model, child_model):
+        name = str(getattr(candidate, "name", "") or "").strip()
+        if name:
+            return name
+    return fallback
 
 
-def _report(name: str, done: ev.Done | None, note: str) -> tuple[str, str, int, str]:
-    """回傳 (完整回報文字, stop_reason, 輪數, 最終文字)。"""
+_CONTROL_TAG_RE = re.compile(
+    r"<(/?(?:system-reminder|task-reminder|after-tool-hook)\b[^>]*)>",
+    re.IGNORECASE,
+)
+
+
+def escape_subagent_control_tags(text: str) -> str:
+    """Neutralize internal control tags in subagent output before injecting into parent context."""
+    if not text:
+        return text
+    return _CONTROL_TAG_RE.sub(r"&lt;\1>", text)
+
+
+_FILE_MUTATION_TOOLS = frozenset({"Write", "Edit", "MultiEdit"})
+_TOOL_ERROR_PREFIXES = (
+    "error:", "error ", "denied", "permission denied", "blocked",
+    "interrupted:", "process crashed", "拒絕", "錯誤", "權限被拒",
+)
+_SYNTHETIC_ASSISTANT_NOTES = frozenset({
+    "Interrupted: the user stopped this answer before it finished. Do not continue it unless the user asks.",
+    "Error: this answer stopped on an error before it finished. Do not continue it unless the user asks.",
+    "Wrap-up turn produced no text.",
+})
+
+
+def _message_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(str(p.get("text") or "") for p in content if isinstance(p, dict))
+    return ""
+
+
+def _is_tool_error_text(text: str) -> bool:
+    low = text.lstrip().lower()
+    return any(low.startswith(prefix) for prefix in _TOOL_ERROR_PREFIXES)
+
+
+def _extract_tool_paths(tool_name: str, args: Mapping[str, Any]) -> list[str]:
+    paths: list[str] = []
+    fp = args.get("file_path")
+    if isinstance(fp, str) and fp.strip():
+        paths.append(fp.strip())
+    if tool_name == "MultiEdit":
+        edits = args.get("edits")
+        if isinstance(edits, list):
+            for item in edits:
+                if isinstance(item, Mapping):
+                    efp = item.get("file_path")
+                    if isinstance(efp, str) and efp.strip():
+                        paths.append(efp.strip())
+    return paths
+
+
+def _compact_arg_hint(args: Mapping[str, Any]) -> str:
+    for key in ("file_path", "path", "pattern", "command", "query", "task_id", "url"):
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            one = " ".join(val.split())
+            return one[:60] + ("…" if len(one) > 60 else "")
+    return ""
+
+
+def build_partial_handoff(
+    messages: Sequence[Mapping[str, Any]],
+    *,
+    stop_reason: str,
+    turns: int,
+    transcript_path: Path | str | None = None,
+) -> str:
+    """Synthesize a zero-LLM deterministic Partial Handoff from a child session's messages."""
+    calls_by_id: dict[str, tuple[str, dict[str, Any]]] = {}
+    modified_files: list[str] = []
+    modified_seen: set[str] = set()
+    outcomes: list[str] = []
+    last_assistant = ""
+
+    for msg in messages:
+        role = msg.get("role")
+        if role == "assistant":
+            text = _message_text(msg.get("content")).strip()
+            if text and text not in _SYNTHETIC_ASSISTANT_NOTES:
+                last_assistant = text
+            for tc in msg.get("tool_calls") or ():
+                if not isinstance(tc, Mapping):
+                    continue
+                tc_id = str(tc.get("id") or "")
+                fn = tc.get("function") or {}
+                if not isinstance(fn, Mapping):
+                    continue
+                tname = str(fn.get("name") or "")
+                raw_args = fn.get("arguments")
+                parsed: dict[str, Any] = {}
+                if isinstance(raw_args, Mapping):
+                    parsed = dict(raw_args)
+                elif isinstance(raw_args, str) and raw_args.strip():
+                    try:
+                        loaded = json.loads(raw_args)
+                        if isinstance(loaded, dict):
+                            parsed = loaded
+                    except ValueError:
+                        parsed = {}
+                if tc_id:
+                    calls_by_id[tc_id] = (tname, parsed)
+        elif role == "tool":
+            tc_id = str(msg.get("tool_call_id") or "")
+            tname, parsed = calls_by_id.get(tc_id, ("tool", {}))
+            content = _message_text(msg.get("content")).strip()
+            is_err = _is_tool_error_text(content)
+            if tname in _FILE_MUTATION_TOOLS and not is_err:
+                for path_s in _extract_tool_paths(tname, parsed):
+                    if path_s not in modified_seen:
+                        modified_seen.add(path_s)
+                        modified_files.append(path_s)
+            first_line = next((ln.strip() for ln in content.splitlines() if ln.strip()), "(no output)")
+            if len(first_line) > 140:
+                first_line = first_line[:139] + "…"
+            hint = _compact_arg_hint(parsed)
+            call_label = f"{tname}({hint})" if hint else tname
+            outcomes.append(f"- {call_label}: {first_line}")
+
+    lines: list[str] = [f"[Partial Handoff: stopped on {stop_reason} after {turns} turns]"]
+    if modified_files:
+        lines.append("Modified files:")
+        lines.extend(f"- {p}" for p in modified_files)
+    else:
+        lines.append("Modified files: none")
+    if outcomes:
+        lines.append("Recent tool outcomes (last 3):")
+        lines.extend(outcomes[-3:])
+    if last_assistant:
+        snippet = last_assistant if len(last_assistant) <= 500 else last_assistant[:499] + "…"
+        lines.append("Last assistant note:")
+        lines.append(snippet)
+    if transcript_path is not None and str(transcript_path):
+        lines.append(f"Transcript: {transcript_path}")
+    return "\n".join(lines)
+
+
+class SubagentReport(str):
+    """Structured background subagent report preserving failure state without RuntimeError wrapping."""
+
+    stop_reason: str
+    failed: bool
+
+    def __new__(cls, text: str, *, stop_reason: str = "end_turn", failed: bool = False) -> SubagentReport:
+        instance = super().__new__(cls, text)
+        instance.stop_reason = stop_reason
+        instance.failed = failed
+        return instance
+
+
+def _header(name: str, stop: str, turns: int, m: Mapping[str, Any] | None = None) -> str:
+    if m is None:
+        return f"[subagent {name} finished: {stop}, {turns} turns]"
+    return (
+        f"[subagent {name} finished: {stop}, {turns} turns, {m['tool_calls']} tools, "
+        f"{m['prompt_tokens']} in / {m['completion_tokens']} out tokens, {format_cost_usd(m['cost_usd'])}, "
+        f"{m['duration_s']:.1f}s]"
+    )
+
+
+def _report(
+    name: str,
+    done: ev.Done | None,
+    note: str,
+    *,
+    metrics: Mapping[str, Any] | None = None,
+    child_session: Any = None,
+) -> tuple[str, str, int, str]:
     final = (done.final_text if done else "").strip()
     stop = done.stop_reason if done else "error"
     turns = done.turns if done else 0
-    body = final
+    unrecoverable = stop in ("token_budget", "doom_loop", "error")
+    if stop == "end_turn":
+        body = final or "(empty report)"
+    elif stop == "max_turns" and final:
+        body = final
+    elif child_session is not None and (unrecoverable or not final):
+        body = build_partial_handoff(
+            getattr(child_session, "messages", ()),
+            stop_reason=stop,
+            turns=turns,
+            transcript_path=getattr(child_session, "path", None),
+        )
+    else:
+        body = final or "(no final report)"
+    body = escape_subagent_control_tags(body)
     result_limit = int_constant("SUBAGENT_RESULT_LIMIT")
     if len(body) > result_limit:
         body = body[:result_limit] + "\n…(truncated)"
-    header = f"[subagent {name} finished: {stop}, {turns} turns]"
+    header = _header(name, stop, turns, metrics)
     if note:
         header += f"\n[note: {note}]"
-    empty = "(empty report)" if stop == "end_turn" else "(no final report)"
-    return f"{header}\n{body or empty}", stop, turns, final
+    preview_text = escape_subagent_control_tags(final) if (stop in ("end_turn", "max_turns") and final) else body
+    return f"{header}\n{body}", stop, turns, preview_text
+
+
+def effective_max_background_tasks(pool: Any, configured_limit: int, *, explicit: bool = False) -> int:
+    """Compute effective background subagent cap from healthy tier1/tier2 endpoint slots clamped to [2, 8]."""
+    limit = max(1, int(configured_limit))
+    if explicit:
+        return limit
+    models = getattr(pool, "models", None)
+    if not isinstance(models, Mapping) or not models:
+        return min(4, limit)
+    configs = getattr(pool, "configs", {}) or {}
+    lead_ep = pool._lead_endpoint() if callable(getattr(pool, "_lead_endpoint", None)) else None
+    node_usable = getattr(pool, "_node_usable", None)
+
+    seen_eps: set[int] = set()
+    total_bg_slots = 0
+    any_known_slots = False
+    for node_name, model in models.items():
+        cfg = configs.get(node_name)
+        tier = str(getattr(cfg, "tier", "tier1") or "tier1")
+        if tier not in ("tier1", "tier2"):
+            continue
+        if callable(node_usable):
+            if not node_usable(node_name):
+                continue
+        else:
+            last_probe = getattr(model, "last_probe", None)
+            if last_probe is not None and not getattr(last_probe, "healthy", True):
+                continue
+        base = getattr(model, "base", model)
+        ep = getattr(base, "endpoint", None)
+        if ep is None:
+            continue
+        ep_id = id(ep)
+        if ep_id in seen_eps:
+            continue
+        seen_eps.add(ep_id)
+        slot_source = getattr(ep, "slot_source", None)
+        if not callable(slot_source):
+            continue
+        slots, _ = slot_source()
+        if bool(getattr(ep, "has_known_slots", False)):
+            any_known_slots = True
+        lead_reserve = 1 if (lead_ep is not None and ep is lead_ep) else 0
+        total_bg_slots += max(0, int(slots) - lead_reserve)
+
+    if not any_known_slots:
+        return min(4, limit)
+    return max(2, min(8, total_bg_slots))
+
+
+def _bg_limit_error(live: int, limit: int) -> ToolOutput:
+    return ToolOutput(
+        f"Error: {live} background tasks are already running "
+        f"(max_background_tasks {limit}); wait for one to finish, "
+        "or run this subagent in the foreground (background=false)",
+        True,
+    )
+
+
+def next_subagent_id(parent: Agent) -> str:
+    """Allocate a monotonic, collision-free subagent ID backed by parent.session and existing .sub*.jsonl files."""
+    session = parent.scope.session
+    scope_name = parent.scope.name
+    prefix = f"{scope_name}." if scope_name != "lead" else ""
+    counters: dict[str, int] | None = getattr(session, "_subagent_counters", None)
+    if counters is None:
+        counters = {}
+        setattr(session, "_subagent_counters", counters)
+
+    if prefix not in counters:
+        max_n = 0
+        file_rx = re.compile(rf"^{re.escape(session.id)}\.{re.escape(prefix)}sub(\d+)\.jsonl$")
+        parent_dir = getattr(session.path, "parent", None)
+        if parent_dir is not None and parent_dir.is_dir():
+            try:
+                for p in parent_dir.iterdir():
+                    m = file_rx.match(p.name)
+                    if m is not None:
+                        max_n = max(max_n, int(m.group(1)))
+            except OSError:
+                pass
+        name_rx = re.compile(rf"^{re.escape(prefix)}sub(\d+)$")
+        for row in parent.services.agent_registry.snapshot(pause_eviction=True):
+            m = name_rx.match(str(row.name))
+            if m is not None:
+                max_n = max(max_n, int(m.group(1)))
+        for rec in parent.services.background_tasks.list_records():
+            m = name_rx.match(str(rec.agent_name or ""))
+            if m is not None:
+                max_n = max(max_n, int(m.group(1)))
+        counters[prefix] = max_n
+
+    counters[prefix] += 1
+    return f"{prefix}sub{counters[prefix]}"
+
+
+def release_subagent_id(parent: Agent, name: str) -> None:
+    """Release an unused subagent ID when pre-launch setup fails before the child starts."""
+    session = parent.scope.session
+    scope_name = parent.scope.name
+    prefix = f"{scope_name}." if scope_name != "lead" else ""
+    counters: dict[str, int] | None = getattr(session, "_subagent_counters", None)
+    if counters is None or prefix not in counters:
+        return
+    if name == f"{prefix}sub{counters[prefix]}" and counters[prefix] > 0:
+        counters[prefix] -= 1
 
 
 def _bg_tool_context(parent: Agent, tool_call_id: str) -> ToolContext:
@@ -267,8 +560,10 @@ def _subagent_status(parent: Agent, target: str) -> ToolOutput:
             return ToolOutput(f"Error: unknown subagent {target!r}. Call Agent(action='status') to list subagents.", True)
         parts: list[str] = []
         if rec is not None:
+            eff_state = "failed" if getattr(rec.result, "failed", False) else rec.state
+            disp_state = "queued" if (row is not None and row.status == QUEUED and not rec.done) else eff_state
             wt_part = f", worktree_id={rec.worktree_id}, branch={rec.worktree_branch}" if rec.worktree_id else ""
-            parts.append(f"{rec.id} ({rec.agent_name or rec.name}): state={rec.state}, mode={rec.permission_mode or 'default'}{wt_part}")
+            parts.append(f"{rec.id} ({rec.agent_name or rec.name}): state={disp_state}, mode={rec.permission_mode or 'default'}{wt_part}")
             if rec.error:
                 parts.append(f"error: {rec.error[:300]}")
             elif rec.result:
@@ -285,9 +580,11 @@ def _subagent_status(parent: Agent, target: str) -> ToolOutput:
     for rec in records:
         seen_names.add(rec.agent_name)
         row = rows.get(rec.agent_name)
+        eff_state = "failed" if getattr(rec.result, "failed", False) else rec.state
+        disp_state = "queued" if (row is not None and row.status == QUEUED and not rec.done) else eff_state
         act = f", activity={row.activity}" if row is not None and row.activity else ""
         wt_part = f", worktree={rec.worktree_id} ({rec.worktree_branch})" if rec.worktree_id else ""
-        lines.append(f"- {rec.id} [{rec.agent_name or rec.name}]: {rec.state}{act}{wt_part}")
+        lines.append(f"- {rec.id} [{rec.agent_name or rec.name}]: {disp_state}{act}{wt_part}")
     for name, row in rows.items():
         if name not in seen_names:
             lines.append(f"- {name}: {row.status} ({'background' if row.background else 'foreground'}, {row.elapsed_s:.1f}s)")
@@ -332,7 +629,6 @@ def _format_assigned_task(task: Task, *, read_only: bool) -> str:
 
 
 def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
-    counter = itertools.count(1)
     active_defs = default_agent_defs() if defs is None else defs
 
     async def run(args: dict[str, Any], tctx: ToolContext) -> ToolOutput:
@@ -366,8 +662,11 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
         if def_note:
             note = _append_note(note, def_note)
         raw_iso = str(args.get("isolation") or "").strip().lower()
-        if raw_iso and raw_iso not in ("auto", "worktree", "none"):
-            return ToolOutput(f"Error: unsupported isolation mode {raw_iso!r}; use 'auto', 'worktree', or 'none'", True)
+        if raw_iso and raw_iso not in ("auto", "worktree", "none", "shared"):
+            return ToolOutput(
+                f"Error: unsupported isolation mode {raw_iso!r}; use 'auto', 'worktree', 'none', or 'shared'",
+                True,
+            )
         raw_wt = args.get("worktree")
         if raw_iso:
             iso_mode = raw_iso
@@ -378,13 +677,29 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
         worktree_disallowed = mode == "plan" or (adef is not None and not adef.allow_worktree)
         if iso_mode == "worktree" and worktree_disallowed:
             return ToolOutput("Error: isolation='worktree' is not allowed in plan mode (read-only boundary)", True)
+        if scope.run.ledger.exhausted:
+            return ToolOutput(
+                f"Error: token budget exhausted ({scope.run.ledger.used}/{scope.run.ledger.budget} tokens); "
+                "cannot spawn new subagents — finish with current results",
+                True,
+            )
+        if scope.run.hard_outer_budget and scope.run.outer_ledger is not None and scope.run.outer_ledger.exhausted:
+            return ToolOutput(
+                f"Error: hard token budget exhausted ({scope.run.outer_ledger.used}/{scope.run.outer_ledger.budget} tokens); "
+                "cannot spawn new subagents",
+                True,
+            )
         raw_bg = args.get("background")
         background = bool(parent.config.default_subagent_background) if raw_bg is None else _truthy(raw_bg)
         runner, cfg = parent.services.background_tasks, parent.config
-        if background and not runner.has_room(cfg.max_background_tasks):
-            return ToolOutput(f"Error: {runner.live_count()} background tasks are already running "
-                              f"(max_background_tasks {cfg.max_background_tasks}); wait for one to finish, "
-                              "or run this subagent in the foreground (background=false)", True)
+        pool = parent.services.model_pool
+        bg_limit = effective_max_background_tasks(
+            pool,
+            cfg.max_background_tasks,
+            explicit=bool(cfg.max_background_tasks_explicit),
+        )
+        if background and not runner.has_room(bg_limit):
+            return _bg_limit_error(runner.live_count(), bg_limit)
         spawn_task_id = str(args.get("task_id") or "").strip().lstrip("#")
         bound_task: Task | None = None
         if spawn_task_id:
@@ -401,14 +716,12 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
                         and parent.services.tasks.holds_live_claim(bound_task, bound_task.owner)):
                     return ToolOutput(f"Error: task #{bound_task.id} is already claimed by {bound_task.owner}", True)
         if not scope.run.claim_subagent():   # 檢查與記帳之間沒有 await：同一批並行的 Agent 呼叫也不會超過
-            return ToolOutput(f"Error: this request already started {scope.run.subagents_started} subagents "
+            return ToolOutput(f"Error: this request already started {scope.run.total_subagents_started} subagents "
                               f"(max_total_subagents {cfg.max_total_subagents}); do the remaining work yourself", True)
-        name = f"{scope.name}.sub{next(counter)}" if scope.name != "lead" else f"sub{next(counter)}"
         agent_type = adef.name if adef is not None else GENERAL
         title = agent_type   # 畫面與 hook 都用 agent 類型（同 Claude Code）；name 只當內部 ID
 
         node_hint = str(args.get("node") or args.get("tier") or "").strip()
-        pool = parent.services.model_pool
         if adef is not None and not node_hint:      # 呼叫明確給的 node 優先於定義檔的 model
             node_hint, model_note = definition_model_hint(pool, adef)
             note = _append_note(note, model_note) if model_note else note
@@ -434,22 +747,33 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
             else:
                 child_model = pool.for_tier(node_hint) if node_hint else pool.for_role("subagent")
         except NoModelConfiguredError as e:
+            scope.run.release_subagent()
             return ToolOutput(f"Error: {e}", True)
 
         def _release_reservation() -> None:
             if reservation is not None:
                 reservation.release()
 
+        if background and not runner.has_room(bg_limit):
+            _release_reservation()
+            scope.run.release_subagent()
+            return _bg_limit_error(runner.live_count(), bg_limit)
+
+        name = next_subagent_id(parent)
+
         wt_mgr: WorktreeManager | None = None
         wt: Worktree | None = None
         wt_id = ""
+        wt_prefix = name.replace(".", "-")
         if iso_mode == "worktree":
             wt_mgr = parent.services.worktrees or WorktreeManager(scope.workdir)
-            wt_id = f"{name.replace('.', '-')}-{uuid.uuid4().hex[:8]}"
+            wt_id = f"{wt_prefix}-{uuid.uuid4().hex[:8]}"
             try:
                 wt = await asyncio.to_thread(wt_mgr.ensure, wt_id)
             except WorktreeError as e:
                 _release_reservation()
+                scope.run.release_subagent()
+                release_subagent_id(parent, name)
                 return ToolOutput(f"Error: {e}", True)
             if wt.created:
                 tctx.send(ev.WorktreeCreated(task_id=wt_id, path=str(wt.path), branch=wt.branch))
@@ -469,7 +793,7 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
                     )
                 else:
                     wt_mgr = candidate
-                    wt_id = f"{name.replace('.', '-')}-{uuid.uuid4().hex[:8]}"
+                    wt_id = f"{wt_prefix}-{uuid.uuid4().hex[:8]}"
                     try:
                         wt = await asyncio.to_thread(wt_mgr.ensure, wt_id)
                     except WorktreeError as e:
@@ -479,6 +803,13 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
                     else:
                         if wt.created:
                             tctx.send(ev.WorktreeCreated(task_id=wt_id, path=str(wt.path), branch=wt.branch))
+
+        if background and not runner.has_room(bg_limit):
+            _release_reservation()
+            scope.run.release_subagent()
+            release_subagent_id(parent, name)
+            await _finalize_worktree(wt_mgr, wt, wt_id, tctx)
+            return _bg_limit_error(runner.live_count(), bg_limit)
 
         handed_task_id = ""
         if bound_task is not None:
@@ -493,6 +824,8 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
                     )
                 except TaskError as e:
                     _release_reservation()
+                    scope.run.release_subagent()
+                    release_subagent_id(parent, name)
                     await _finalize_worktree(wt_mgr, wt, wt_id, tctx)
                     return ToolOutput(f"Error: {e}", True)
                 handed_task_id = bound_task.id
@@ -565,6 +898,9 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
             inherit_static_prefix=adef.inherit_static_prefix if adef is not None else True,
         )
 
+        is_read_only = (mode == "plan") or (adef is not None and adef.strict_read_only)
+        needs_shared_write_lock = background and (not is_read_only) and (wt is None) and (iso_mode != "shared")
+
         jobs = parent.services.jobs
         wal = scope.session
         model_name = str(getattr(child_model, "name", "") or "")
@@ -573,15 +909,58 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
         registry.attach_main(scope.usage.root(), model=str(getattr(scope.model, "name", "") or ""))
         bg_tctx = _bg_tool_context(parent, tctx.tool_call_id)
         bg_can_use_tool = _make_bg_can_use_tool(parent, name)
+        turns_seen = 0
+        finished_emitted = False
+
+        def emit_finished(
+            emitter: ToolContext,
+            *,
+            stop_reason: str,
+            turns: int,
+            result_preview: str,
+            is_bg: bool,
+            stopped_jobs: Sequence[str],
+            metrics: Mapping[str, Any],
+        ) -> None:
+            nonlocal finished_emitted
+            if finished_emitted:
+                return
+            finished_emitted = True
+            emitter.send(ev.SubagentFinished(
+                name=name,
+                title=title,
+                stop_reason=stop_reason,
+                turns=turns,
+                result_preview=result_preview,
+                description=desc,
+                background=is_bg,
+                stopped_jobs=list(stopped_jobs),
+                **metrics,
+            ))
 
         def observe(e: Any) -> None:
+            nonlocal turns_seen
+            if isinstance(e, ev.TurnStart):
+                turns_seen = max(turns_seen, e.turn + 1)
+            resolved_now = _resolved_model_name(child, child_model, "")
+            if resolved_now:
+                registry.set_model(name, resolved_now)
             registry.observe(name, e)
 
         if background:
+            write_lock = parent.services.shared_workspace_lock(child.scope.workdir) if needs_shared_write_lock else None
+
             async def job() -> str:
                 state = "failed"
                 done = None
+                acquired_write_lock = False
                 try:
+                    if write_lock is not None:
+                        if write_lock.locked():
+                            registry.set_status(name, QUEUED, activity="queued (shared workspace)")
+                        await write_lock.acquire()
+                        acquired_write_lock = True
+                        registry.set_status(name, RUNNING, activity="思考中")
                     await announce_start(parent, bg_tctx, agent_type, desc, prompt)
                     done = await _drive_with_endpoint_slot(
                         child, effective_prompt, bg_can_use_tool, None, observe, is_background=True
@@ -591,41 +970,66 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
                     state = "killed"
                     raise
                 finally:
+                    if acquired_write_lock and write_lock is not None:
+                        write_lock.release()
                     _release_reservation()
                     _release_task_on_exit()
+                    final_model = _resolved_model_name(child, child_model, model_name)
+                    if final_model:
+                        registry.set_model(name, final_model)
                     registry.finish(name, DONE if state == "completed" else STOPPED if state == "killed" else FAILED)
-                    m = _metrics(child, model_name, started)
-                    wal.log("subagent_finished", name=name, stop_reason=state, background=True, **m)
+                    m = _metrics(child, final_model, started)
+                    wal_stop = "killed" if state == "killed" else (done.stop_reason if done is not None else state)
+                    wal.log("subagent_finished", name=name, stop_reason=wal_stop, background=True, **m)
                     handed = runner.reassign(child.scope.task_owner, rec.owner)
                     stopped = jobs.kill_owned_by(child.scope.name)
+                    if state == "killed":
+                        emit_finished(
+                            bg_tctx,
+                            stop_reason="killed",
+                            turns=turns_seen,
+                            result_preview="",
+                            is_bg=True,
+                            stopped_jobs=stopped,
+                            metrics=m,
+                        )
                 wt_note = await _finalize_worktree(wt_mgr, wt, wt_id, bg_tctx)
                 final_note = _with_stopped_jobs(_with_handover(note, handed), stopped)
                 if wt_note:
                     final_note = _append_note(final_note, wt_note)
-                text, stop, turns, final = _report(name, done, final_note)
+                text, stop, turns, final = _report(
+                    name, done, final_note, metrics=m, child_session=child.scope.session
+                )
                 registry.note(name, f"■ 結束（{stop}）：{final[:300]}")
-                bg_tctx.send(ev.SubagentFinished(name=name, title=title, stop_reason=stop, turns=turns, result_preview=final[:200],
-                                                 description=desc, background=True, stopped_jobs=list(stopped), **m))
+                emit_finished(
+                    bg_tctx,
+                    stop_reason=stop,
+                    turns=turns,
+                    result_preview=final[:200],
+                    is_bg=True,
+                    stopped_jobs=stopped,
+                    metrics=m,
+                )
                 await announce_stop(parent, bg_tctx, agent_type, desc, stop, final)
-                text += "\n" + _footer(name, stop, turns, m)
-                if stop != "end_turn":
-                    raise RuntimeError(text)
-                return text
+                return SubagentReport(text, stop_reason=stop, failed=(stop != "end_turn"))
 
             entry = registry.start(name, title=title, description=desc, model=model_name, background=True, usage=child.scope.usage)
+            if write_lock is not None and write_lock.locked():
+                registry.set_status(name, QUEUED, activity="queued (shared workspace)")
             try:
                 rec = await runner.submit(
                     f"Agent {name}: {desc}", job, description=prompt[:500], depth=child.scope.depth,
-                    permission_mode=mode, owner=scope.task_owner, limit=cfg.max_background_tasks, wal=wal.log,
+                    permission_mode=mode, owner=scope.task_owner, limit=bg_limit, wal=wal.log,
                     agent_name=name, worktree_id=wt_id if wt is not None else "",
                     worktree_branch=wt.branch if wt is not None else "")
-            except TaskLimitError as e:
+            except TaskLimitError:
                 _release_reservation()
+                scope.run.release_subagent()
                 _release_task_on_exit()
                 registry.finish(name, FAILED)
                 registry.clear(name)
                 await _finalize_worktree(wt_mgr, wt, wt_id, tctx)
-                return ToolOutput(f"Error: {e}", True)
+                return _bg_limit_error(runner.live_count(), bg_limit)
             def _stop_bg() -> bool:
                 _release_reservation()
                 return runner.kill(rec.id)
@@ -636,7 +1040,20 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
                 if not rec.done:
                     return None
                 _release_reservation()
-                return STOPPED if rec.state == "killed" else FAILED
+                if rec.state == "killed":
+                    final_model = _resolved_model_name(child, child_model, model_name)
+                    m_kill = _metrics(child, final_model, started)
+                    emit_finished(
+                        bg_tctx,
+                        stop_reason="killed",
+                        turns=turns_seen,
+                        result_preview="",
+                        is_bg=True,
+                        stopped_jobs=(),
+                        metrics=m_kill,
+                    )
+                    return STOPPED
+                return FAILED
 
             entry.ended = _ended
             wal.log("subagent_started", name=name, tool_call_id=tctx.tool_call_id, mode=mode, background=True,
@@ -645,13 +1062,28 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
                                             model=model_name, background=True, label=desc,
                                             tool_call_id=tctx.tool_call_id))
             wt_info = f", worktree={wt.workdir}, branch={wt.branch}" if wt is not None else ""
-            lines = [f"[subagent {name} started in background: task_id={rec.id}, state={rec.state}{wt_info}]"]
+            cur_row_status = entry.status
+            state_label = "queued" if (cur_row_status == QUEUED and not rec.done) else rec.state
+            lines = [f"[subagent {name} started in background: task_id={rec.id}, state={state_label}{wt_info}]"]
+            if cur_row_status == QUEUED and not rec.done:
+                lines.append("[note: queued (shared workspace) — waiting for active shared-workspace writer to finish]")
             if note:
                 lines.append(f"[note: {note}]")
             if rec.state == "killed":
                 _release_reservation()
                 _release_task_on_exit()
-                registry.finish(name, FAILED)
+                final_model = _resolved_model_name(child, child_model, model_name)
+                m_kill = _metrics(child, final_model, started)
+                registry.finish(name, STOPPED)
+                emit_finished(
+                    bg_tctx,
+                    stop_reason="killed",
+                    turns=turns_seen,
+                    result_preview="",
+                    is_bg=True,
+                    stopped_jobs=(),
+                    metrics=m_kill,
+                )
                 lines.append(rec.error)
                 return ToolOutput("\n".join(lines), True)
             lines.append("Its final report will be delivered to you at the start of a later turn when it finishes. "
@@ -710,7 +1142,7 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
                     nonlocal in_background
                     if child_task.done() or in_background:
                         return None
-                    if not runner.has_room(cfg.max_background_tasks):
+                    if not runner.has_room(bg_limit):
                         return None
 
                     async def promoted_job() -> str:
@@ -727,25 +1159,44 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
                             raise
                         finally:
                             _release_task_on_exit()
+                            final_model = _resolved_model_name(child, child_model, model_name)
+                            if final_model:
+                                registry.set_model(name, final_model)
                             registry.finish(name, DONE if state == "completed" else STOPPED if state == "killed" else FAILED)
-                            m_bg = _metrics(child, model_name, started)
-                            wal.log("subagent_finished", name=name, stop_reason=state, background=True, **m_bg)
+                            m_bg = _metrics(child, final_model, started)
+                            wal_stop = "killed" if state == "killed" else (done_bg.stop_reason if done_bg is not None else state)
+                            wal.log("subagent_finished", name=name, stop_reason=wal_stop, background=True, **m_bg)
                             handed_bg = runner.reassign(child.scope.task_owner, rec.owner)
                             stopped_bg = jobs.kill_owned_by(child.scope.name)
+                            if state == "killed":
+                                emit_finished(
+                                    bg_tctx,
+                                    stop_reason="killed",
+                                    turns=turns_seen,
+                                    result_preview="",
+                                    is_bg=True,
+                                    stopped_jobs=stopped_bg,
+                                    metrics=m_bg,
+                                )
                         wt_note_bg = await _finalize_worktree(wt_mgr, wt, wt_id, bg_tctx)
                         full_note_bg = _with_stopped_jobs(_with_handover(note, handed_bg), stopped_bg)
                         if wt_note_bg:
                             full_note_bg = _append_note(full_note_bg, wt_note_bg)
-                        text_bg, stop_bg, turns_bg, final_bg = _report(name, done_bg, full_note_bg)
+                        text_bg, stop_bg, turns_bg, final_bg = _report(
+                            name, done_bg, full_note_bg, metrics=m_bg, child_session=child.scope.session
+                        )
                         registry.note(name, f"■ 結束（{stop_bg}）：{final_bg[:300]}")
-                        bg_tctx.send(ev.SubagentFinished(
-                            name=name, title=title, stop_reason=stop_bg, turns=turns_bg, result_preview=final_bg[:200],
-                            description=desc, background=True, stopped_jobs=list(stopped_bg), **m_bg))
+                        emit_finished(
+                            bg_tctx,
+                            stop_reason=stop_bg,
+                            turns=turns_bg,
+                            result_preview=final_bg[:200],
+                            is_bg=True,
+                            stopped_jobs=stopped_bg,
+                            metrics=m_bg,
+                        )
                         await announce_stop(parent, bg_tctx, agent_type, desc, stop_bg, final_bg)
-                        text_bg += "\n" + _footer(name, stop_bg, turns_bg, m_bg)
-                        if stop_bg != "end_turn":
-                            raise RuntimeError(text_bg)
-                        return text_bg
+                        return SubagentReport(text_bg, stop_reason=stop_bg, failed=(stop_bg != "end_turn"))
 
                     in_background = True
                     prev_ask_user = child.scope.ask_user
@@ -753,7 +1204,7 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
                     try:
                         rec = runner.submit_nowait(
                             f"Agent {name}: {desc}", promoted_job, description=prompt[:500], depth=child.scope.depth,
-                            permission_mode=mode, owner=scope.task_owner, limit=cfg.max_background_tasks, wal=wal.log,
+                            permission_mode=mode, owner=scope.task_owner, limit=bg_limit, wal=wal.log,
                             agent_name=name, worktree_id=wt_id if wt is not None else "",
                             worktree_branch=wt.branch if wt is not None else "")
                     except TaskLimitError:
@@ -802,12 +1253,25 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
                     if not promoted_rec:
                         _release_reservation()
                         _release_task_on_exit()
+                        final_model = _resolved_model_name(child, child_model, model_name)
+                        if final_model:
+                            registry.set_model(name, final_model)
                         registry.finish(name, status)
-                        m = _metrics(child, model_name, started)
-                        stop_for_wal = "stopped" if individually_stopped else (done.stop_reason if done else "interrupted")
+                        m = _metrics(child, final_model, started)
+                        stop_for_wal = "stopped" if individually_stopped else (done.stop_reason if done else "killed")
                         wal.log("subagent_finished", name=name, stop_reason=stop_for_wal, background=False, **m)
                         handed = runner.reassign(child.scope.task_owner, scope.task_owner)
                         stopped = jobs.kill_owned_by(child.scope.name)
+                        if status == STOPPED and not individually_stopped:
+                            emit_finished(
+                                tctx,
+                                stop_reason="killed",
+                                turns=turns_seen,
+                                result_preview="",
+                                is_bg=False,
+                                stopped_jobs=stopped,
+                                metrics=m,
+                            )
         except BaseException:
             if not promoted_rec:
                 _release_reservation()
@@ -818,17 +1282,26 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
         if wt_note:
             final_note = _append_note(final_note, wt_note)
         if individually_stopped:
-            header = f"[subagent {name} finished: stopped, 0 turns]"
+            header = _header(name, "stopped", turns_seen, m)
             if final_note:
                 header += f"\n[note: {final_note}]"
-            text, stop, turns, final = f"{header}\n(stopped by user)", "stopped", 0, ""
+            text, stop, turns, final = f"{header}\n(stopped by user)", "stopped", turns_seen, ""
         else:
-            text, stop, turns, final = _report(name, done, final_note)
+            text, stop, turns, final = _report(
+                name, done, final_note, metrics=m, child_session=child.scope.session
+            )
         registry.note(name, f"■ 結束（{stop}）：{final[:300]}")
-        tctx.send(ev.SubagentFinished(name=name, title=title, stop_reason=stop, turns=turns, result_preview=final[:200],
-                                      description=desc, stopped_jobs=list(stopped), **m))
+        emit_finished(
+            tctx,
+            stop_reason=stop,
+            turns=turns,
+            result_preview=final[:200],
+            is_bg=False,
+            stopped_jobs=stopped,
+            metrics=m,
+        )
         await announce_stop(parent, tctx, agent_type, desc, stop, final)
-        return ToolOutput(f"{text}\n{_footer(name, stop, turns, m)}", stop != "end_turn")
+        return ToolOutput(text, stop != "end_turn")
 
     def _normalize_agent_args(raw: dict[str, Any]) -> dict[str, Any]:
         val = raw.get("subagent_type")
@@ -861,8 +1334,8 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
                                  "description": "Optional stricter permission mode for this subagent"},
              "background": {"type": "boolean",
                             "description": "Run in background and report on a later turn (default true; false waits in foreground)"},
-             "isolation": {"type": "string", "enum": ["auto", "worktree", "none"],
-                           "description": "Worktree isolation: auto (default), worktree, or none"},
+             "isolation": {"type": "string", "enum": ["auto", "worktree", "none", "shared"],
+                           "description": "Worktree isolation: auto (default; uses git worktree when clean, else serializes shared-workspace writers), worktree, none (serializes shared-workspace writers), or shared (opt-in concurrent shared-workspace writes)"},
              "worktree": {"type": "boolean",
                           "description": "Shortcut for isolation='worktree' (true) or 'none' (false)"},
              **named},

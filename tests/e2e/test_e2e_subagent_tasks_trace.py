@@ -222,12 +222,15 @@ def test_subagent_permission_mode_ceiling_and_max_turns(tmp_path: Path, case: st
         script = [
             use("Agent", {"description": "short", "prompt": "read repeatedly", "subagent_type": "short"}),
             use("Read", {"file_path": "a.txt"}),
+            say("wrapped up after reading a.txt"),
             say("lead done"),
         ]
-        res, _ = run_script(work, script, "spawn short", "--mode", "bypassPermissions")
+        res, server = run_script(work, script, "spawn short", "--mode", "bypassPermissions")
         assert res.ok
         fin = res.events_of("subagent_finished")[0]
         assert fin["stop_reason"] == "max_turns" and fin["turns"] == 1
+        assert server.requests[2].tools == []
+        assert "wrapped up after reading a.txt" in res.tool_results("Agent")[0]["content"]
     else:
         script = [use("Agent", {"description": "bad", "prompt": "hi", "subagent_type": "NoSuchAgent99"}), say("handled")]
         res, _ = run_script(work, script, "spawn unknown")

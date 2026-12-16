@@ -6,6 +6,8 @@ import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable, Sequence, TypeVar, assert_never
 
+import httpx
+
 from ..context.compact import estimate_text, estimate_tokens, is_context_overflow
 from ..context.session import Session
 from ..model.client import (REPETITION_ABORT, ModelClient, RetryCallback, RetryStatus, bind_retry_callback,
@@ -35,6 +37,11 @@ THINKING_RUNAWAY_NOTE = (
 MAX_REPETITION_RESCUES = 3   # consecutive repetition rescues (real loops) before the run stops
 INTERRUPTED_NOTE = "Interrupted: the user stopped this answer before it finished. Do not continue it unless the user asks."
 ERROR_NOTE = "Error: this answer stopped on an error before it finished. Do not continue it unless the user asks."
+SUBAGENT_WRAPUP_PROMPT = (
+    "You have reached the turn limit. Tools are now disabled. "
+    "Summarize your completed work, files modified, key findings, and any remaining items concisely."
+)
+WRAPUP_EMPTY_NOTE = "Wrap-up turn produced no text."
 
 
 def _close_with_note(session: Session, note: str) -> None:
@@ -84,8 +91,9 @@ def _notice_text(notices: list[JobNotice]) -> str:
 def _background_task_text(records: list[TaskRecord]) -> str:
     parts = []
     for r in records:
+        state = "failed" if getattr(r.result, "failed", False) else r.state
         body = str(r.result) if r.state == "completed" and r.result is not None else r.error
-        parts.append(f'<background-task-done id="{r.id}" state="{r.state}">\nname: {r.name}\n'
+        parts.append(f'<background-task-done id="{r.id}" state="{state}">\nname: {r.name}\n'
                      f"{(body or '').strip() or '(no output)'}\n</background-task-done>")
     return "\n".join(parts)
 
@@ -302,7 +310,8 @@ def inject_turn_inputs(
             events.append(ev.BackgroundJobDone(job_id=n.job_id, command=n.command, exit_code=n.exit_code))
     finished = services.background_tasks.drain(scope.task_owner)
     for r in finished:
-        events.append(ev.Notice(text=f"背景任務 {r.id} {r.state}：{r.name}"))
+        r_state = "failed" if getattr(r.result, "failed", False) else r.state
+        events.append(ev.Notice(text=f"背景任務 {r.id} {r_state}：{r.name}"))
     steers: list[str] = []
     if turn > 0:
         steers = [*pending_steers, *_drain_steer(agent)]
@@ -731,10 +740,20 @@ class TurnRunner:
         if self.turns >= cfg.max_turns:
             notice = ev.Notice(text=f"已達輪數上限 {cfg.max_turns}，停止。")
             return Stop(ev.TerminalMaxTurns(max_turns=cfg.max_turns), (*nxt.events, notice))
-        ledger = self.agent.scope.run.ledger
+        run_limits = self.agent.scope.run
+        ledger = run_limits.ledger
         if ledger.exhausted:
-            notice = ev.Notice(text=f"這次請求（含子 agent）已用掉 {ledger.used} tokens，達到預算上限 {ledger.budget}，停止。")
+            if self.agent.scope.is_lead:
+                notice = ev.Notice(text=f"這次請求（含子 agent）已用掉 {ledger.used} tokens，達到預算上限 {ledger.budget}，停止。")
+            else:
+                notice = ev.Notice(text=f"子 agent {self.name} 已用掉 {ledger.used} tokens，達到子代理預算上限 {ledger.budget}，停止。")
             return Stop(ev.TerminalTokenBudget(used_tokens=ledger.used, budget_tokens=ledger.budget),
+                        (*nxt.events, notice))
+        outer = run_limits.outer_ledger
+        if (not self.agent.scope.is_lead and run_limits.hard_outer_budget
+                and outer is not None and outer.exhausted):
+            notice = ev.Notice(text=f"請求硬性預算上限已達（{outer.used}/{outer.budget} tokens），停止子 agent {self.name}。")
+            return Stop(ev.TerminalTokenBudget(used_tokens=outer.used, budget_tokens=outer.budget),
                         (*nxt.events, notice))
         return nxt
 
@@ -944,6 +963,80 @@ class TurnRunner:
         self.pending = ordered
         yield self._turn_end(turn, "tool_use" if ordered else "end_turn", len(ordered))
 
+    async def run_wrapup_turn(self) -> AsyncIterator[ev.Event]:
+        """Run one bounded tool-less wrap-up call for a non-lead agent that hit max_turns (strictly after CommitTurn)."""
+        agent, session = self.agent, self.session
+        self.final_text = ""
+        run_limits = agent.scope.run
+        if run_limits.ledger.exhausted or (
+            run_limits.hard_outer_budget and run_limits.outer_ledger is not None and run_limits.outer_ledger.exhausted
+        ):
+            return
+        _inject_user_note(session, SUBAGENT_WRAPUP_PROMPT)
+        messages = [{"role": "system", "content": agent.system_prompt()}, *session.model_messages()]
+        schemas: list[dict[str, Any]] = []
+        served: dict[str, Any] = {}
+        retry_q: asyncio.Queue[Any] = asyncio.Queue()
+
+        def on_retry(status: RetryStatus) -> None:
+            retry_q.put_nowait(ev.ModelRetry(
+                attempt=status.attempt,
+                max_attempts=status.max_attempts,
+                delay_s=status.wait_s,
+                reason=status.reason,
+                node=status.node,
+                role=status.role or "subagent",
+            ))
+
+        text_parts: list[str] = []
+        thinking_parts: list[str] = []
+        aborted = False
+        try:
+            raw_source = self._model_stream(messages, schemas, served, on_retry=on_retry)
+            source = self._pump_stream(raw_source, retry_q, on_retry)
+            async for event in source:
+                if isinstance(event, ev.ModelRetry):
+                    yield self.out(event)
+                    continue
+                if isinstance(event, ev.StreamRestart):
+                    text_parts.clear()
+                    thinking_parts.clear()
+                    aborted = False
+                    yield self.out(event)
+                    continue
+                if isinstance(event, ev.TextDelta):
+                    text_parts.append(event.text)
+                elif isinstance(event, ev.ThinkingDelta):
+                    thinking_parts.append(event.text)
+                elif isinstance(event, ev.StreamDone) and event.finish_reason == REPETITION_ABORT:
+                    aborted = True
+                elif isinstance(event, ev.Usage):
+                    total = self.usage_total
+                    total["prompt_tokens"] += event.prompt_tokens
+                    total["completion_tokens"] += event.completion_tokens
+                    total["last_prompt_tokens"] = event.prompt_tokens
+                    agent.record_model_call(event.prompt_tokens, event.completion_tokens, event.cached_tokens)
+                elif isinstance(event, (ev.ToolCallStart, ev.ToolCallArgsDelta)):
+                    continue
+                yield self.out(event)
+        except asyncio.CancelledError:
+            raise
+        except (httpx.HTTPError, OSError, RuntimeError, ValueError, NoModelConfiguredError) as exc:
+            session.log("wrapup_failed", agent=self.name, error=f"{type(exc).__name__}: {exc}")
+            _close_with_note(session, WRAPUP_EMPTY_NOTE)
+            self.final_text = ""
+            return
+        wrapup_text = "" if aborted else "".join(text_parts).strip()
+        if wrapup_text:
+            self.final_text = wrapup_text
+            msg: dict[str, Any] = {"role": "assistant", "content": wrapup_text}
+            if thinking_parts:
+                msg["_thinking"] = "".join(thinking_parts)
+            session.append(msg)
+        else:
+            self.final_text = ""
+            _close_with_note(session, WRAPUP_EMPTY_NOTE)
+
     def _model_stream(self, messages: list[dict[str, Any]], schemas: list[dict[str, Any]],
                       served: dict[str, Any], *,
                       on_retry: RetryCallback | None = None) -> AsyncIterator[ev.Event]:
@@ -1137,6 +1230,9 @@ async def query(prompt: str, agent: Agent, *, can_use_tool: CanUseTool | None = 
         run.return_steers()
         for e in decision.events:
             yield run.out(e)
+        if isinstance(decision.terminal, ev.TerminalMaxTurns) and not agent.scope.is_lead:
+            async for e in run.run_wrapup_turn():
+                yield e
     except (asyncio.CancelledError, GeneratorExit):
         run.return_steers()
         run.interrupt()

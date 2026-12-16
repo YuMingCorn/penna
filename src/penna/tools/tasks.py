@@ -480,7 +480,14 @@ def task_reminder_hook(store: TaskStore, every: int = 3):
     last_reminded: dict[str, int] = {}
 
     def hook(payload: dict) -> str | None:
-        agent, turn = payload.get("agent_name", "lead"), int(payload.get("turn", 0))
+        if (
+            int(payload.get("depth", 0) or 0) > 0
+            or payload.get("agent") not in (None, "", "lead")
+            or payload.get("agent_name") not in (None, "", "lead")
+        ):
+            return None
+        agent = payload.get("agent_name") or payload.get("agent") or "lead"
+        turn = int(payload.get("turn", 0))
         if str(payload.get("tool_name", "")).startswith("Task"):
             last_task_turn[agent] = turn
             return None

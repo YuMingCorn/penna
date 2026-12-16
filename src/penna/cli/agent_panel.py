@@ -12,10 +12,12 @@ from rich.cells import cell_len
 from rich.text import Text
 
 from ..runtime.agent_registry import (
+    ACTIVE_STATUSES,
     DONE,
     FAILED,
     LONG_LIVED_KINDS,
     MAIN,
+    QUEUED,
     RUNNING,
     STOPPED,
     SYSTEM_ACTIVITY_KINDS,
@@ -30,7 +32,7 @@ INDENT = "  "
 POINTER = "❯ "
 GAP = 2                 # 左右兩塊之間至少留的空格
 SEP = " · "
-_GLYPH = {RUNNING: ("◯", ""), DONE: ("✓", "green"), FAILED: ("✗", "red"), STOPPED: ("✗", "yellow")}
+_GLYPH = {RUNNING: ("◯", ""), QUEUED: ("◌", "yellow"), DONE: ("✓", "green"), FAILED: ("✗", "red"), STOPPED: ("✗", "yellow")}
 # 窄螢幕依序丟的欄位：0 全部、1 去掉「自 <時刻>」、2 再去掉描述、3 再去掉 ↑、4 再去掉 ↓（只留耗時）
 LEVELS = 5
 
@@ -98,6 +100,8 @@ def _since(row: AgentRow) -> str:
 
 
 def _activity(row: AgentRow, shells: int) -> str:
+    if row.status == QUEUED:
+        return row.activity or "queued (shared workspace)"
     if row.status != RUNNING:
         base = {DONE: "完成", FAILED: "失敗", STOPPED: "已停止"}.get(row.status, "")
         if row.activity:
@@ -155,23 +159,24 @@ def _line(row: AgentRow, shells: int, name_w: int, width: int, level: int,
     glyph, style = ("●", "bold") if is_main else _GLYPH.get(row.status, ("◯", ""))
     label = _row_label(row)
 
+    is_active = row.status in ACTIVE_STATUSES
     prefix = Text(no_wrap=True)
     prefix.append(POINTER if selected else INDENT, style=f"bold {theme.accent}")
     prefix.append(glyph, style=style)
     prefix.append(" ")
-    prefix.append(label, style="bold" if is_main else ("" if row.status == RUNNING else "dim"))
+    prefix.append(label, style="bold" if is_main else ("" if is_active else "dim"))
 
     extra: list[str] = []
     if not is_main and _row_kind(row) == "agent" and row.model and row.title and row.title != row.name and row.title != row.model:
         extra.append(row.title)
     act = _activity(row, shells)
-    if act and row.status == RUNNING:
+    if act and is_active:
         extra.append(act)
     if level < 2 and row.description and not is_main:
         extra.append(row.description)
     if level < 1 and not is_main:
         extra.append(_since(row))
-    if act and row.status != RUNNING:
+    if act and not is_active:
         extra.append(act)
 
     right = Text(_stats(row, level), style=theme.muted, no_wrap=True)
@@ -180,7 +185,7 @@ def _line(row: AgentRow, shells: int, name_w: int, width: int, level: int,
     left = prefix.copy()
     cut = False
     if extra:
-        body = Text(SEP.join(extra), no_wrap=True, style="" if row.status == RUNNING else "dim")
+        body = Text(SEP.join(extra), no_wrap=True, style="" if is_active else "dim")
         align_pad = max(0, name_w - cell_len(label))
         if prefix.cell_len + align_pad + 2 + body.cell_len <= room:
             left.append(" " * (align_pad + 2))
@@ -229,7 +234,7 @@ def _overflow_priority(row: Any, idx: int, *, selected: str | None) -> tuple[int
         return (0, 0, 0.0, idx)
     if row.status == FAILED:
         return (1, 0, 0.0, idx)
-    if row.status == RUNNING:
+    if row.status in ACTIVE_STATUSES:
         kind = _row_kind(row)
         is_long = kind in LONG_LIVED_KINDS or (_row_long_lived(row) and kind not in SYSTEM_ACTIVITY_KINDS)
         return (2 if is_long else 3, 0, 0.0, idx)
@@ -392,7 +397,7 @@ class FooterHysteresis:
                 if not main_rows:
                     main_rows.append(r)
                 continue
-            if r.status == RUNNING:
+            if r.status in ACTIVE_STATUSES:
                 self._done_seen_at.pop(r.name, None)
                 self._faded.discard(r.name)
                 non_main.append(r)

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, TypeVar
 
 T = TypeVar("T")
@@ -63,10 +63,34 @@ class RunLimits:
     ledger: BudgetLedger
     max_subagents: int
     subagents_started: int = 0
+    outer_ledger: BudgetLedger | None = None
+    hard_outer_budget: bool = False
+    _parent: RunLimits | None = field(default=None, repr=False)
+
+    def charge(self, tokens: int) -> None:
+        self.ledger.charge(tokens)
+        if self.outer_ledger is not None and self.outer_ledger is not self.ledger:
+            self.outer_ledger.charge(tokens)
+
+    @property
+    def total_subagents_started(self) -> int:
+        if self._parent is not None:
+            return self._parent.total_subagents_started
+        return self.subagents_started
 
     def claim_subagent(self) -> bool:
         """要派生一個子 agent：還沒到總數上限就記一個並回傳 True。檢查與記帳之間沒有 await，所以不會超過上限。"""
+        if self._parent is not None:
+            return self._parent.claim_subagent()
         if self.subagents_started >= self.max_subagents:
             return False
         self.subagents_started += 1
         return True
+
+    def release_subagent(self) -> None:
+        """派生在前置步驟失敗（未啟動）時退還先前保留的名額。"""
+        if self._parent is not None:
+            self._parent.release_subagent()
+            return
+        if self.subagents_started > 0:
+            self.subagents_started -= 1

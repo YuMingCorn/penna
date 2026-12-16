@@ -15,9 +15,11 @@ from typing import Any, Literal
 from prompt_toolkit.utils import get_cwidth
 
 from ..runtime.agent_registry import (
+    ACTIVE_STATUSES,
     DONE,
     FAILED,
     MAIN,
+    QUEUED,
     RUNNING,
     STOPPED,
     SYSTEM_ACTIVITY_KINDS,
@@ -132,6 +134,8 @@ def _kind_badge(item: ActivityItem) -> tuple[str, str]:
 
 def _display_status(item: ActivityItem) -> tuple[str, str]:
     """Never reports false '閒置' for a running activity."""
+    if item.status == QUEUED:
+        return (item.activity.strip() or "queued (shared workspace)"), WARN
     if item.status == RUNNING:
         act = item.activity.strip()
         if act:
@@ -161,6 +165,8 @@ def _display_status(item: ActivityItem) -> tuple[str, str]:
 
 
 def _glyph(item: ActivityItem) -> tuple[str, str]:
+    if item.status == QUEUED:
+        return "○", WARN
     if item.status == RUNNING:
         return "●", OK if "等待核准" not in item.activity else WARN
     if item.status == DONE:
@@ -399,7 +405,7 @@ class ActivityPanel:
         if item is None:
             self.message = (MUTED, "沒有可操作的背景活動")
             return
-        if item.status != RUNNING:
+        if item.status not in ACTIVE_STATUSES:
             if self._clear_item is not None:
                 self._run_action(
                     self._clear_item,
@@ -498,7 +504,7 @@ class ActivityPanel:
         body_h = max(3, height - 3)
         self._detail_page = max(1, body_h - 2)
 
-        running_n = sum(1 for it in self.items if it.status == RUNNING)
+        running_n = sum(1 for it in self.items if it.status in ACTIVE_STATUSES)
         if self.subview == "detail" and self.items:
             view_note = f"詳情 {self.cursor + 1}/{len(self.items)}"
         else:
@@ -531,7 +537,7 @@ class ActivityPanel:
         narrow = width < 90
         kind_w = 11
         name_w = 18 if narrow else 22
-        status_w = 15 if narrow else 20
+        status_w = 15 if narrow else 26
         time_w = 8
         tok_w = 0 if narrow else 14
         desc_w = max(8, width - 4 - kind_w - name_w - status_w - time_w - tok_w)

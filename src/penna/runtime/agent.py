@@ -140,6 +140,7 @@ class RunConfig:
     max_concurrent_subagents: int = _policy(Inherit.INHERIT, default_factory=lambda: _int_constant("MAX_CONCURRENT_SUBAGENTS"))
     max_total_subagents: int = _policy(Inherit.INHERIT, default_factory=lambda: _int_constant("MAX_TOTAL_SUBAGENTS"))
     max_background_tasks: int = _policy(Inherit.INHERIT, default_factory=lambda: _int_constant("MAX_BACKGROUND_TASKS"))
+    max_background_tasks_explicit: bool | None = _policy(Inherit.INHERIT, default=None)
     max_background_jobs: int = _policy(Inherit.INHERIT, default_factory=lambda: _int_constant("MAX_BACKGROUND_JOBS"))
     max_concurrent_in_progress_tasks: int = _policy(Inherit.INHERIT, default_factory=lambda: _int_constant("MAX_CONCURRENT_IN_PROGRESS_TASKS"))
 
@@ -149,7 +150,7 @@ class RunConfig:
         return "llm" if self.memory_select else "index_only"
 
     def __post_init__(self) -> None:
-        from ..config.defaults import float_constant
+        from ..config.defaults import CONSTANTS, constant_overrides, float_constant
         if not isinstance(self.guards, MappingProxyType):
             object.__setattr__(self, "guards", MappingProxyType(dict(self.guards)))
         for name in POSITIVE_LIMITS:
@@ -160,6 +161,12 @@ class RunConfig:
             raise ValueError(f"tool_timeout_s must be in (0, {max_timeout:g}], got {self.tool_timeout_s}")
         if self.token_budget != "auto" and self.token_budget < 1:
             raise ValueError(f"token_budget must be >= 1 or 'auto', got {self.token_budget}")
+        if self.max_background_tasks_explicit is None:
+            explicit = (
+                "MAX_BACKGROUND_TASKS" in constant_overrides()
+                or self.max_background_tasks != int(CONSTANTS["MAX_BACKGROUND_TASKS"].default)
+            )
+            object.__setattr__(self, "max_background_tasks_explicit", explicit)
 
 
 def _most_urgent_failure(failures: list[BaseException]) -> BaseException:
@@ -364,6 +371,7 @@ class RuntimeServices:
     owner_ids: Iterator[int] = _policy(Inherit.INHERIT, default_factory=lambda: itertools.count(1), repr=False)
     _foreground_promoters: dict[str, Callable[[], str | None]] = _policy(Inherit.INHERIT, default_factory=dict, repr=False)
     _background_event_sink: Callable[[ev.Event], None] | None = _policy(Inherit.INHERIT, default=None, repr=False)
+    _shared_workspace_locks: dict[str, asyncio.Lock] = _policy(Inherit.INHERIT, default_factory=dict, repr=False)
 
     def __post_init__(self) -> None:
         if getattr(self.memory_extractor, "activity_registry", None) is None:
@@ -387,6 +395,16 @@ class RuntimeServices:
 
     def next_owner_id(self) -> int:
         return next(self.owner_ids)
+
+    def shared_workspace_lock(self, workdir: Path) -> asyncio.Lock:
+        import asyncio
+        import os
+        key = os.path.normcase(str(Path(workdir).resolve()))
+        lock = self._shared_workspace_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._shared_workspace_locks[key] = lock
+        return lock
 
     def set_background_event_sink(self, sink: Callable[[ev.Event], None] | None) -> None:
         self._background_event_sink = sink
@@ -437,7 +455,7 @@ class AgentScope:
     tools: ToolRegistry = _policy(Inherit.DERIVE)
     session: Session = _policy(Inherit.DERIVE)
     usage: UsageTracker = _policy(Inherit.DERIVE)
-    run: RunLimits = _policy(Inherit.INHERIT)
+    run: RunLimits = _policy(Inherit.DERIVE)
     subagent_slots: asyncio.Semaphore = _policy(Inherit.DERIVE)
     name: str = _policy(Inherit.DERIVE, default="lead")
     depth: int = _policy(Inherit.DERIVE, default=0)
@@ -491,6 +509,20 @@ def _derive_subagent_slots(parent: Agent, _spec: ChildSpec) -> asyncio.Semaphore
     return asyncio.Semaphore(parent.config.max_concurrent_subagents)
 
 
+def _derive_run_limits(parent: Agent, spec: ChildSpec) -> RunLimits:
+    from ..model.dialect import WindowFact
+    child_model = spec.model
+    if child_model is None and parent.services.model_pool is not None and parent.services.model_pool.is_configured:
+        from ..model.pool import NoModelConfiguredError
+        try:
+            child_model = parent.services.model_pool.for_role("subagent")
+        except NoModelConfiguredError:
+            child_model = None
+    fact = getattr(child_model, "window", None)
+    window_tokens = fact.tokens if isinstance(fact, WindowFact) else 0
+    return new_subagent_run_limits(parent.config, parent.scope.run, window_tokens)
+
+
 CONFIG_DERIVATIONS: Mapping[str, Derivation] = MappingProxyType({
     "mode": lambda parent, spec: spec.mode,
     "deny_asks": _derive_deny_asks,
@@ -503,6 +535,7 @@ SCOPE_DERIVATIONS: Mapping[str, Derivation] = MappingProxyType({
     "tools": lambda parent, spec: spec.tools,
     "session": lambda parent, spec: spec.session,
     "usage": lambda parent, spec: parent.scope.usage.child(spec.name),
+    "run": _derive_run_limits,
     "subagent_slots": _derive_subagent_slots,
     "name": lambda parent, spec: spec.name,
     "depth": lambda parent, spec: parent.scope.depth + 1,
@@ -540,6 +573,10 @@ def derive(cls: type[D], current: D, derivations: Mapping[str, Derivation], pare
     return cls(**values)
 
 
+SUBAGENT_AUTO_BUDGET_WINDOW_MULTIPLE = 25
+SUBAGENT_FALLBACK_TOKEN_BUDGET = 2_000_000
+
+
 def resolve_token_budget(config: RunConfig, window_tokens: int) -> int:
     from ..config.defaults import int_constant
     if config.token_budget != "auto":
@@ -549,9 +586,32 @@ def resolve_token_budget(config: RunConfig, window_tokens: int) -> int:
     return int_constant("FALLBACK_TOKEN_BUDGET")
 
 
+def resolve_subagent_token_budget(config: RunConfig, window_tokens: int) -> int:
+    base = window_tokens * SUBAGENT_AUTO_BUDGET_WINDOW_MULTIPLE if window_tokens > 0 else SUBAGENT_FALLBACK_TOKEN_BUDGET
+    if config.token_budget != "auto":
+        return min(base, config.token_budget)
+    return base
+
+
 def new_run_limits(config: RunConfig, window_tokens: int) -> RunLimits:
     from .limits import BudgetLedger, RunLimits
-    return RunLimits(BudgetLedger(resolve_token_budget(config, window_tokens)), config.max_total_subagents)
+    return RunLimits(
+        BudgetLedger(resolve_token_budget(config, window_tokens)),
+        config.max_total_subagents,
+        hard_outer_budget=(config.token_budget != "auto"),
+    )
+
+
+def new_subagent_run_limits(config: RunConfig, parent_run: RunLimits, window_tokens: int) -> RunLimits:
+    from .limits import BudgetLedger, RunLimits
+    outer = parent_run.outer_ledger if parent_run.outer_ledger is not None else parent_run.ledger
+    return RunLimits(
+        ledger=BudgetLedger(resolve_subagent_token_budget(config, window_tokens)),
+        max_subagents=parent_run.max_subagents,
+        outer_ledger=outer,
+        hard_outer_budget=parent_run.hard_outer_budget or (config.token_budget != "auto"),
+        _parent=parent_run,
+    )
 
 
 def child_session(parent: Session, name: str) -> Session:
@@ -742,7 +802,7 @@ class Agent:
         cost = estimate_cost_usd(model_name, prompt_tokens or 0, completion_tokens or 0, cached_tokens or 0)
         self.scope.usage.call(prompt_tokens, completion_tokens, cached_tokens, cost_usd=cost,
                               update_context=update_context)
-        self.scope.run.ledger.charge((prompt_tokens or 0) + (completion_tokens or 0))
+        self.scope.run.charge((prompt_tokens or 0) + (completion_tokens or 0))
         self.scope.session.log("usage_delta", agent=self.scope.name, prompt_tokens=prompt_tokens or 0,
                                completion_tokens=completion_tokens or 0, cached_tokens=cached_tokens or 0,
                                cost_usd=cost)

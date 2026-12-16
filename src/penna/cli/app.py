@@ -305,6 +305,33 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
     return agent, cfg
 
 
+def _schedule_startup_memory_consolidation(
+    proj_store: Any,
+    pool: Any,
+    *,
+    workspace_root: Path,
+    session: Any = None,
+) -> Any:
+    import asyncio
+    from ..context.memory import record_session_for_consolidation
+    from ..context.memory_extract import maybe_consolidate_project_store
+
+    async def _run() -> None:
+        try:
+            await asyncio.to_thread(record_session_for_consolidation, proj_store)
+            await maybe_consolidate_project_store(proj_store, pool, workspace_root=workspace_root)
+        except asyncio.CancelledError:
+            raise
+        except (OSError, TimeoutError, RuntimeError, ValueError) as exc:
+            if session is not None:
+                try:
+                    session.log("memory_consolidation_error", error=f"{type(exc).__name__}: {exc}")
+                except OSError:
+                    pass
+
+    return asyncio.create_task(_run())
+
+
 class ShutdownMode(Enum):
     NORMAL = "normal"
     FORCED_CTRL_C = "forced_ctrl_c"
@@ -1059,6 +1086,7 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
     if main_task is not None:
         interrupter.serve(loop, main_task, on_quit=lambda: _request_forced_exit(from_screen=False))
     agent.services.set_background_event_sink(out.handle)
+    consolidation_task: asyncio.Task[Any] | None = None
     try:
         if screen is not None and screen.forced_exit_requested:
             shutdown_mode = ShutdownMode.FORCED_CTRL_C
@@ -1168,6 +1196,15 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
             memory_extraction=bool(cfg.auto_memory and cfg.memory_extraction and not cfg.restrict_project),
             memory_read_only=bool(cfg.restrict_project),
         )
+        if cfg.auto_memory and not cfg.restrict_project and agent.services.project is not None:
+            proj_store = next((s for s in agent.services.project.memory_stores if s.scope == "project"), None)
+            if proj_store is not None:
+                consolidation_task = _schedule_startup_memory_consolidation(
+                    proj_store,
+                    agent.services.model_pool,
+                    workspace_root=cfg.workdir,
+                    session=agent.scope.session,
+                )
         from ..runtime import events as ev
         from ..tools.shell import current_shell
         from .banner import print_welcome
@@ -1755,6 +1792,8 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
             agent.services.set_background_event_sink(None)
             _close_router(router)
             agent.discard_sidecar("shutdown")   # 還在背景跑的摘要請求隨程式結束取消
+            if consolidation_task is not None and not consolidation_task.done():
+                consolidation_task.cancel()
             closer_timeout = FORCED_ACLOSE_TIMEOUT_S if forced else NORMAL_ACLOSE_TIMEOUT_S
             try:
                 await _call_aclose(agent.services, closer_timeout_s=closer_timeout)

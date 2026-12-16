@@ -1212,6 +1212,14 @@ def resolve_classifier_model(pool: Any, cfg: Any, *, rep_cfg: Any = None) -> Any
     return pool.for_role("classifier")
 
 
+def _model_setting_value(node_name: str, model: Any) -> str:
+    name = str(getattr(model, "name", "") or "")
+    node = (node_name or "").strip()
+    if node and name and node != name:
+        return f"{node}:{name}"
+    return name or node or ""
+
+
 def _sync_agent_models(app: App, reason: str = "/model") -> None:
     """同步 agent.scope.model、classifier、sidecar 與 cfg，支援從空池新增第一個節點或刪光全部節點。"""
     pool = app.agent.services.model_pool
@@ -1451,6 +1459,8 @@ async def _register_node(app: App, scope: str, ncfg: Any) -> None:
         head = f"已寫入 {where}" if saved else f"寫不進 {path}（設定檔格式異常）"
         c.print(Text(f"{head}；{shadow}。這次對話沿用生效的那份，新設定下次啟動才換。", style="yellow"), soft_wrap=True)
         return
+    old_lead = pool.lead_node_name()
+    old_lead_value = _model_setting_value(old_lead, app.agent.scope.model)
     warned = len(pool.warnings)
     pool.add_node(ncfg)
     for warning in pool.warnings[warned:]:
@@ -1459,6 +1469,10 @@ async def _register_node(app: App, scope: str, ncfg: Any) -> None:
         pool.routing.set("lead", nname)
     _sync_agent_models(app, "/model add")
     saved = save_local_node(path, nname, pool.configs[nname].to_dict())
+    new_lead = pool.lead_node_name()
+    new_lead_value = _model_setting_value(new_lead, app.agent.scope.model)
+    if new_lead_value != old_lead_value:
+        record_setting(app, scope if saved else "session", "model", old_lead_value, new_lead_value, "/model add")
     note = f"（已寫入 {where}）" if saved else "（僅本次對話有效）"
     key_note = ""
     if ncfg.api_key_env:
@@ -1508,9 +1522,15 @@ def _remove_node(app: App, scope: str, args: list[str]) -> Result:
         c.print(Text(f"{head}；但 {elsewhere} 範圍仍有同名節點，它還是生效的，沒有從這次對話拿掉。"
                      f"要連它一起移除請加 --scope {elsewhere}（Penna 不會自己改動那個檔案）", style="yellow"), soft_wrap=True)
         return Result()
+    old_lead = pool.lead_node_name()
+    old_lead_value = _model_setting_value(old_lead, app.agent.scope.model)
     key_var = pool.configs[name].api_key_env
     pool.remove_node(name)
     _sync_agent_models(app, "/model remove")
+    new_lead = pool.lead_node_name()
+    new_lead_value = _model_setting_value(new_lead, app.agent.scope.model)
+    if new_lead_value != old_lead_value:
+        record_setting(app, scope if dropped else "session", "model", old_lead_value, new_lead_value, "/model remove")
     if key_var and key_var == node_key_env_name(name):
         c.print(Text(_forget_node_key(app, key_var), style="dim"), soft_wrap=True)
     if dropped:
@@ -1866,6 +1886,8 @@ def _save_model_node_instant(app: App, ncfg: Any, scope: str, original_name: str
     if shadow:
         return True, f"已寫入 {scope}；{shadow}（本次對話沿用生效的設定）", "yellow"
 
+    old_lead = pool.lead_node_name()
+    old_lead_value = _model_setting_value(old_lead, app.agent.scope.model)
     if original_name and original_name != clean_cfg.name:
         repointed = [r for r in VALID_ROLES if pool.routing.get(r) == original_name]
         pool.add_node(clean_cfg)
@@ -1879,6 +1901,10 @@ def _save_model_node_instant(app: App, ncfg: Any, scope: str, original_name: str
             pool.routing.set("lead", clean_cfg.name)
 
     _sync_agent_models(app, "/settings models")
+    new_lead = pool.lead_node_name()
+    new_lead_value = _model_setting_value(new_lead, app.agent.scope.model)
+    if new_lead_value != old_lead_value:
+        record_setting(app, scope, "model", old_lead_value, new_lead_value, "model_panel")
     if key_warn:
         return True, f"已儲存節點 {clean_cfg.name}（{scope}）；{key_warn}", "yellow"
     return True, f"已儲存節點 {clean_cfg.name}（{scope}）", "green"
@@ -1917,6 +1943,8 @@ def _delete_model_node_instant(app: App, name: str) -> tuple[bool, str, str]:
     if not res.ok:
         return False, f"刪除節點 {name} 失敗：{res.error}", "red"
 
+    old_lead = pool.lead_node_name()
+    old_lead_value = _model_setting_value(old_lead, app.agent.scope.model)
     if res.still_defined_in is not None:
         fresh_settings = load_settings(workdir, restrict_project=bool(getattr(app.cfg, "restrict_project", False)))
         if app.cfg is not None:
@@ -1924,12 +1952,20 @@ def _delete_model_node_instant(app: App, name: str) -> tuple[bool, str, str]:
             if name in rebuilt.configs:
                 pool.add_node(rebuilt.configs[name])
         _sync_agent_models(app, "/settings models delete")
+        new_lead = pool.lead_node_name()
+        new_lead_value = _model_setting_value(new_lead, app.agent.scope.model)
+        if new_lead_value != old_lead_value:
+            record_setting(app, res.deleted_from or "session", "model", old_lead_value, new_lead_value, "model_panel")
         return True, f"已從 {res.deleted_from} 移除 {name}（改由 {res.still_defined_in} 範圍的同名節點生效）", "yellow"
 
     old_cfg = pool.configs.get(name)
     key_var = old_cfg.api_key_env if old_cfg is not None else ""
     pool.remove_node(name)
     _sync_agent_models(app, "/settings models delete")
+    new_lead = pool.lead_node_name()
+    new_lead_value = _model_setting_value(new_lead, app.agent.scope.model)
+    if new_lead_value != old_lead_value:
+        record_setting(app, res.deleted_from or "session", "model", old_lead_value, new_lead_value, "model_panel")
     if key_var and key_var == node_key_env_name(name):
         _forget_node_key(app, key_var)
 
@@ -1968,10 +2004,15 @@ def _set_model_route_instant(app: App, role: str, node_name: str, scope: str) ->
         if shadow:
             return True, f"已寫入 {scope}；{shadow}（本次對話分流未變）", "yellow"
 
+    old_target = pool.lead_node_name() if role == "lead" else (pool.routing.get(role) or "")
+    old_value = _model_setting_value(old_target, pool.models.get(old_target) if old_target else None)
     pool.routing.set(role, target)
     if role in ("lead", "compact"):
         app.agent.discard_sidecar(f"/settings route {role}")
     _sync_agent_models(app, f"/settings route {role}")
+    setting_key = "model" if role == "lead" else f"model.{role}"
+    new_value = _model_setting_value(target, pool.models.get(target) if target else None)
+    record_setting(app, scope, setting_key, old_value, new_value, "model_panel")
 
     shown = target or (UNASSIGNED if role == "lead" else AUTO_ROUTE_LABEL)
     judges_on = bool(getattr(app.cfg, "llm_judges_enabled", False)
@@ -2091,11 +2132,22 @@ async def cmd_model(app: App, args: str) -> Result | None:
             head = f"已寫入 {scope}：{path}" if saved else f"寫不進 {path}（設定檔格式異常）"
             c.print(Text(f"{head}；{shadow}。這次對話的分流沒有改，新設定下次啟動才換。", style="yellow"), soft_wrap=True)
             return Result()
+        old_target = pool.lead_node_name() if role == "lead" else (pool.routing.get(role) or "")
+        old_value = _model_setting_value(old_target, pool.models.get(old_target) if old_target else None)
         node_name, new_model = pool.switch_role(role, target)
         if role in ("lead", "compact"):   # 背景摘要用的是這兩個角色的模型
             app.agent.discard_sidecar(f"/model route {role}")
         _sync_agent_models(app, f"/model route {role}")
         saved = save_local_routing(path, role, node_name)
+        setting_key = "model" if role == "lead" else f"model.{role}"
+        record_setting(
+            app,
+            scope if saved else "session",
+            setting_key,
+            old_value,
+            _model_setting_value(node_name, new_model),
+            "/model route",
+        )
         note = f"（已寫入 {scope}：{path}）" if saved else "（僅本次對話有效）"
         c.print(Text(f"已將角色 {role} 分流至節點 {node_name}（{new_model.name or mask_url_password(new_model.base_url)}）{note}",
                      style="green"))
@@ -2125,6 +2177,8 @@ async def cmd_model(app: App, args: str) -> Result | None:
     known = set(pool.configs)
     from ..model.pool import NoModelConfiguredError
 
+    old_node = pool.role_node_name("lead")
+    old_value = _model_setting_value(old_node, app.agent.scope.model)
     try:
         node_name, new_model = pool.switch_role("lead", raw)
     except NoModelConfiguredError as e:
@@ -2135,6 +2189,7 @@ async def cmd_model(app: App, args: str) -> Result | None:
     classifier = getattr(app.agent.services.permissions, "classifier", None)
     if classifier is not None and getattr(app.cfg, "classifier_model", "") == "" and not pool.routing.classifier:
         classifier.model = pool.for_role("classifier")
+    record_setting(app, "session", "model", old_value, _model_setting_value(node_name, new_model), "/model")
     # 狀態全部改完才等網路：Esc 落在這裡時，lead 與分類器已經一致，只少了確認訊息
     resolve = getattr(new_model, "resolve_name", None)
     name = await resolve() if resolve else new_model.name
