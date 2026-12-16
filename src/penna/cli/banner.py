@@ -56,7 +56,7 @@ UNCONFIGURED_MODEL_LABEL = "未設定（輸入 /model 新增節點）"
 def welcome(*, encoding: str | None = "utf-8", version: str, model: str = "", base_url: str = "",
             context_tokens: int = 0, workdir: str, mode: str, shell: str = "", session_id: str,
             resumed_messages: int = 0, context_source: str = "",
-            model_configured: bool | None = None) -> Panel:
+            model_configured: bool | None = None, restricted: bool = False) -> Panel:
     # 框裡的符號（✻ 與 ·）也要降級：cp950 / ascii 終端機印不出 ✻，
     # 不處理的話 console.print 會直接 UnicodeEncodeError，整個啟動畫面崩掉。
     t = current_theme()
@@ -94,6 +94,8 @@ def welcome(*, encoding: str | None = "utf-8", version: str, model: str = "", ba
         ("權限模式", Text(mode, style=_MODE_STYLES.get(mode, f"bold {border}"))),
         ("對話", sess_val),
     ]
+    if restricted:
+        rows.append(("信任狀態", Text("受限模式（專案設定/Skill/Agent 未載入，用 /trust add 信任）", style="yellow")))
     info = Group(head, Text(""), kv_table(rows))
     grid = Table.grid(padding=(0, 3))
     grid.add_column(no_wrap=True)

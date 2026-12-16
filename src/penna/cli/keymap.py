@@ -34,10 +34,12 @@ SELECT_MODE_KEY = "f2"
 COPY_LAST_KEY = "f3"
 BACKGROUND_AGENT_KEY = "f4"
 BACKGROUND_AGENT_CTRL_KEY = "c-b"
+ACTIVITY_VIEWER_KEY = "c-g"
 SCREEN_ACTION_SHORTCUTS: tuple[tuple[str, str], ...] = (
     ("F2", "切換原生選取模式（滑鼠拖曳複製）"),
     ("F3", "複製最後一則助理回覆"),
     ("F4 / Ctrl+B", "前景子代理轉背景（Ctrl+B 僅輸入框空白時）"),
+    ("Ctrl+G", "背景活動檢視（子代理／Shell／系統活動）"),
 )
 _LEGACY_OVERRIDES = {
     "\x1b[27;2;13~": "c-j",

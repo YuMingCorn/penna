@@ -76,8 +76,11 @@ class AgentCard:
     activity: str = ""               # 例如「執行 Read」「等待確認 Bash」
     summary: str = ""                # 結束後的「完成（12 次工具 · 34.5k tokens · 1m 3s）」括號內文字
     label: str = ""                  # 結束狀態的字（完成、已中斷…）
-    result: str = ""                 # 結束時的報告預覽，展開才看得到
+    result: str = ""                 # 結束時的完整報告文字，展開才看得到
     children: tuple[ToolCard, ...] = ()
+    compaction_note: str = ""        # 折疊在卡片狀態列裡的子代理壓縮狀態
+    meta_note: str = ""              # 附加資訊（[note: ...] / worktree=... 等）
+    spill_path: str = ""             # 完整報告超過展開上限時的暫存檔路徑（供 /pager 檢視）
 
 
 Card = ToolCard | ThinkingCard | AgentCard

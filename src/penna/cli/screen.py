@@ -36,7 +36,7 @@ from ..config.defaults import int_constant
 from ..utils.humanize import format_duration
 from . import keymap as _keymap
 from .history import mask_command_secrets
-from .keymap import (ESC_TIMEOUT_S, KITTY_KEYS_OFF, KITTY_KEYS_ON, SCREEN_ACTION_SHORTCUTS,
+from .keymap import (ACTIVITY_VIEWER_KEY, ESC_TIMEOUT_S, KITTY_KEYS_OFF, KITTY_KEYS_ON, SCREEN_ACTION_SHORTCUTS,
                      add_ignore_alt_chords, add_prompt_bindings, add_screen_action_bindings, caret_point, caret_window,
                      delete_selection, focus_window, hidden_field, install_vt_parser_guard, menu_open,
                      set_unhandled_key_hook, strip_continuation)
@@ -82,7 +82,6 @@ HINTS: dict[Focus, tuple[tuple[str, str], ...]] = {
     Focus.COMPOSER: (("Enter", " 送出"), ("Alt+Enter", " 換行"), _SCROLL, ("Shift+Tab", " 模式"), ("?", " 快捷鍵")),
 }
 INTERRUPT_HINT = "Esc 中斷"
-PANEL_HINT = (("↑↓", " 選擇"), ("Enter", " 查看輸出"), ("x", " 取消／停止／清除"), ("Esc", " 返回"))
 # ? 打開的快捷鍵說明（輸入框空白時）：兩欄排，再按 ? 或 Esc 關閉，打字也會關掉
 SHORTCUTS: tuple[tuple[str, str], ...] = (
     ("Enter", "送出（執行中：排入下個回合邊界）"), ("Alt+Enter / Ctrl+J", "換行（支援的終端機也可用 Shift+Enter）"),
@@ -90,7 +89,6 @@ SHORTCUTS: tuple[tuple[str, str], ...] = (
     ("↑ / ↓", "歷史 · 取回排隊的訊息"), ("Ctrl+R", "搜尋歷史"),
     ("Shift+Tab", "切換模式"), ("Ctrl+O", "展開/收合全部工具輸出"), ("Ctrl+T", "顯示/隱藏任務清單"),
     ("Alt+A", "處理待核准背景權限"),
-    ("↓（輸入框空白）", "選 agent 面板：Enter 查看 · x 停止/清除 · Esc 返回"),
     ("/", "斜線指令"), ("@", "插入檔案路徑"),
     ("!", "行首 ! 直接執行本機 Shell（輸出注入上下文）"),
     ("PgUp / PgDn", "捲動對話"), ("Ctrl+End", "回到底部"),
@@ -568,6 +566,7 @@ class _Question:
     quiet_since: float = 0.0
     future: asyncio.Future | None = None
     on_highlight: Callable[[Choice], None] | None = None     # 上下移到另一個選項時呼叫（即時預覽）
+    scroll_top: int = 0
 
     def highlight(self) -> None:
         if self.on_highlight is not None and self.choices and not self.free_mode:
@@ -619,6 +618,9 @@ class FullScreen:
         self.on_toggle_expand: Callable[[], Any] | None = None
         self.get_last_assistant_text: Callable[[], str | None] | None = None
         self.on_background_agent: Callable[[], list[str]] | None = None
+        self.on_open_activity_viewer: Callable[..., Any] | None = None
+        self.on_clear_transcript: Callable[[], None] | None = None
+        self.on_reset_footer: Callable[[], None] | None = None
         self.on_rewind: Callable[[], None] | None = None
         self.on_force_exit: Callable[[], None] | None = None
         self.live_background_count: Callable[[], int] | None = None
@@ -658,19 +660,16 @@ class FullScreen:
         self._saved_draft_nonempty = False
         self._writes = 0
         self._status_cache: tuple[float, int, int, Fragments] = (-1e9, -1, 0, [])
-        self.panel_fn: Callable[[int, str | None], list[Text]] | None = None    # 背景活動面板：（寬度, 選中的名稱）→ 各列；沒有列就整個隱藏
-        self.panel_snapshot_fn: Callable[[], tuple[list[Any], dict[str, int]]] | None = None
-        self.agents_fn: Callable[[], list[Any]] | None = None       # 面板上選得到的列（AgentRow）
-        self.agent_stop: Callable[[str], bool] | None = None
-        self.activity_cancel: Callable[[str], bool] | None = None   # 執行中的短促系統活動直接取消（不進 y/n）
-        self.agent_clear: Callable[[str], None] | None = None
-        self.agent_log: Callable[[str], list[str]] | None = None
+        self.activity_digest_fn: Callable[[], Any] | None = None    # 閒置時每 0.5 秒檢查背景活動是否變動（更新狀態列與底部面板）
+        self._last_activity_digest: Any = None
+        self.footer_fn: Callable[[int, str | None, bool], list[Text]] | None = None
+        self.footer_selectable_fn: Callable[[str | None, bool], list[Any]] | None = None
+        self._footer_sel: str | None = None
+        self._footer_order: list[str] = []
+        self._footer_cache: tuple[int, str | None, bool, tuple[Any, ...], Fragments] | None = None
+        self._footer_visible_rows: int = 0
         self.task_fn: Callable[[int], list[Text]] | None = None     # 任務清單：寬度 → 各列；沒有任務就整個隱藏
         self.show_tasks = True                                      # Ctrl+T
-        self._agent_sel: str | None = None                          # 鍵盤選中的穩定活動 ID；None＝焦點在輸入框
-        self._agent_order: list[str] = []                           # 上一次可選活動 ID 順序（焦點消失時決定性退移）
-        self._agent_confirm_stop: str | None = None                 # 等待 y/n 確認中止的長任務 ID（子代理／背景 Shell）
-        self._panel_cache: tuple[int, int, Fragments] = (-1, -1, [])   # (秒, 寬度, 片段)
         self._task_cache: tuple[int, tuple[Any, ...], Fragments] | None = None
         self._status_drawn: Fragments | None = None
         self._last_write = -1e9
@@ -728,8 +727,8 @@ class FullScreen:
             ConditionalContainer(Window(FormattedTextControl(self._shortcut_fragments), dont_extend_height=True),
                                  filter=Condition(lambda: self.show_shortcuts)),
             Window(FormattedTextControl(self._status_fragments), height=1),
-            ConditionalContainer(Window(FormattedTextControl(self._panel_fragments), dont_extend_height=True),
-                                 filter=Condition(lambda: bool(self._panel_fragments()))),
+            ConditionalContainer(Window(FormattedTextControl(self._footer_fragments), dont_extend_height=True),
+                                 filter=Condition(lambda: bool(self._footer_fragments()))),
         ])
         root = FloatContainer(body, floats=[Float(xcursor=True, ycursor=True,
                                                   content=CompletionsMenu(max_height=8, scroll_offset=1))])
@@ -884,6 +883,17 @@ class FullScreen:
             return
         self.transcript.clear()
         self.ui.store.update(lambda state: replace(state, cards=(), unseen_output=False))
+        was_in_footer = self._footer_sel is not None
+        self._footer_sel = None
+        self._footer_order = []
+        self._footer_cache = None
+        self._footer_visible_rows = 0
+        if self.on_reset_footer is not None:
+            self.on_reset_footer()
+        if was_in_footer:
+            self._wake_deferred_approvals()
+        if self.on_clear_transcript is not None:
+            self.on_clear_transcript()
         self._writes += 1
         self._last_write = time.monotonic()
         self._request_frame()
@@ -1049,182 +1059,119 @@ class FullScreen:
         self._task_cache = (width, key, frags)
         return frags
 
-    def _raw_panel_state(self) -> tuple[list[Any], dict[str, int]]:
-        if self.panel_snapshot_fn is not None:
-            try:
-                rows, shells = self.panel_snapshot_fn()
-                return list(rows), dict(shells or {})
-            except (RuntimeError, ValueError, TypeError, OSError, AttributeError):
-                return [], {}
-        if self.agents_fn is not None:
-            try:
-                return list(self.agents_fn()), {}
-            except (RuntimeError, ValueError, TypeError, OSError, AttributeError):
-                return [], {}
-        return [], {}
+    @property
+    def in_footer(self) -> bool:
+        return self._footer_sel is not None
 
-    def _selectable(self) -> list[Any]:
-        from .agent_panel import selectable_rows
+    def _footer_pause_fade(self) -> bool:
+        return self._footer_sel is not None or self.panel is not None
 
-        rows, shells = self._raw_panel_state()
-        if not rows:
+    def _footer_selectable(self) -> list[Any]:
+        if self.footer_selectable_fn is None:
             return []
-        return selectable_rows(rows, shells, selected=self._agent_sel)
-
-    def _sync_agent_sel(self) -> list[Any]:
-        from .agent_panel import resolve_focus, selectable_rows
-
-        rows, shells = self._raw_panel_state()
-        if self._agent_sel is not None:
-            resolved = resolve_focus(self._agent_sel, rows, shells, prev_order=self._agent_order)
-            if resolved != self._agent_sel:
-                self._agent_sel = resolved
-                if self._agent_confirm_stop is not None and self._agent_confirm_stop != resolved:
-                    self._agent_confirm_stop = None
-        visible = selectable_rows(rows, shells, selected=self._agent_sel) if rows else []
-        self._agent_order = [r.name for r in visible]
-        return visible
-
-    def invalidate_panel(self) -> None:
-        self._panel_cache = (-1, -1, [])
-        self._sync_agent_sel()
-        self.app.invalidate()
-
-    def _select(self, name: str | None) -> None:
-        self._agent_sel = name
-        self._agent_confirm_stop = None
-        self._panel_cache = (-1, -1, [])
-        if name is not None:
-            self._agent_order = [r.name for r in self._selectable()]
-        self.app.invalidate()
-
-    def _move_sel(self, step: int) -> None:
-        names = [r.name for r in self._sync_agent_sel()]
-        if not names:
-            self._select(None)
-            return
-        at = names.index(self._agent_sel) if self._agent_sel in names else 0
-        self._select(names[max(0, min(len(names) - 1, at + step))])
-
-    def _act_on_sel(self) -> None:
-        """x：執行中的短促系統活動直接取消；執行中的長任務（子代理／背景 Shell）先進 y/n 確認；已完成或失敗列立即清除。"""
-        from ..runtime.agent_registry import SYSTEM_ACTIVITY_KINDS
-
-        rows = self._sync_agent_sel()
-        row = next((r for r in rows if r.name == self._agent_sel), None)
-        if row is None:
-            self._select(None)
-            return
-        kind = str(getattr(row, "kind", "agent") or "agent")
-        long_lived = bool(getattr(row, "long_lived", kind not in SYSTEM_ACTIVITY_KINDS))
-        label = getattr(row, "title", "") or row.name
-        if row.status == "running":
-            if not long_lived:
-                cancel = self.activity_cancel or self.agent_stop
-                model = str(getattr(row, "model", "") or "")
-                shown = f"{kind}:{model}" if model else label
-                if cancel is not None and cancel(row.name):
-                    self.notice = f"已取消 {shown}"
-                else:
-                    self.notice = f"無法取消 {shown}（可能已結束）"
-                self._panel_cache = (-1, -1, [])
-                self._sync_agent_sel()
-                self.invalidate_status()
-                self.app.invalidate()
-                return
-            if kind == "agent" and not getattr(row, "background", True):
-                self.notice = f"{label} 在前景執行，不能單獨停止（Esc 中斷整個請求）"
-                self._select(self._agent_sel)
-                return
-            if row.stoppable and self.agent_stop is not None:
-                self._agent_confirm_stop = row.name
-                what = "背景 Shell" if kind == "shell" else "背景子代理"
-                self.notice = f"中止{what} {label}？按 y 確認，按 n 或 Esc 取消"
-                self.app.invalidate()
-            else:
-                self.notice = f"{label} 在前景執行，不能單獨停止（Esc 中斷整個請求）"
-                self._select(self._agent_sel)
-            return
-        prev_order = [r.name for r in rows]
-        if self.agent_clear is not None:
-            self.agent_clear(row.name)
-        self._agent_order = prev_order
-        self._panel_cache = (-1, -1, [])
-        after_rows = self._sync_agent_sel()
-        if self._agent_sel == row.name:
-            from .agent_panel import resolve_focus
-
-            self._agent_sel = resolve_focus(
-                row.name, [r for r in after_rows if r.name != row.name], prev_order=prev_order,
-            )
-        self.invalidate_status()
-        self.app.invalidate()
-
-    def _confirm_agent_stop(self, confirm: bool) -> None:
-        target = self._agent_confirm_stop
-        self._agent_confirm_stop = None
-        if target is None:
-            return
-        rows = self._selectable()
-        row = next((r for r in rows if r.name == target), None)
-        title = row.title if row is not None else target
-        if confirm and self.agent_stop is not None and self.agent_stop(target):
-            self.notice = f"已停止 {title}"
-        elif confirm:
-            self.notice = f"無法停止 {title}（可能已結束）"
-        else:
-            self.notice = "已取消中止"
-        self._panel_cache = (-1, -1, [])
-        self._sync_agent_sel()
-        self.invalidate_status()
-        self.app.invalidate()
-
-    def _open_agent_transcript(self) -> None:
-        from ..runtime.agent_registry import SYSTEM_ACTIVITY_KINDS
-        from .pager import PagerPanel
-
-        name = self._agent_sel
-        row = next((r for r in self._sync_agent_sel() if r.name == name), None)
-        if name is None or row is None:
-            return
-        kind = str(getattr(row, "kind", "agent") or "agent")
-        model = str(getattr(row, "model", "") or "")
-        if kind == "shell":
-            head = row.title if row.title.startswith("shell:") else f"shell:{row.title}"
-            title = f"{head}（{row.description}）" if row.description else head
-        elif kind in SYSTEM_ACTIVITY_KINDS:
-            head = f"{kind}:{model}" if model else f"{kind}:{row.title}"
-            title = f"{head}（{row.description}）" if row.description else head
-        else:
-            title = f"{row.title}（{row.description}）" if row.description else row.title
-
-        def status() -> str:
-            now = next((r for r in self._selectable() if r.name == name), None)
-            return "" if now is None else f"{now.status}{' · ' + now.activity if now.activity else ''}"
-
-        log = self.agent_log
-        pager = PagerPanel(title, lambda: log(name) if log is not None else [], status)
-        self.app.create_background_task(self.open_panel(pager))
-
-    def _panel_fragments(self) -> Fragments:
-        """背景活動面板的片段，每 0.5 秒重算一次（沿用時脈，不另開計時器）。多行用 "\n" 片段分開。"""
-        if self.panel_fn is None:
+        try:
+            return list(self.footer_selectable_fn(self._footer_sel, self._footer_pause_fade()))
+        except (RuntimeError, ValueError, TypeError, OSError, AttributeError):
             return []
-        tick_slot, width = int(self.clock() * 2), max(1, self.transcript.width)
-        at, w, frags = self._panel_cache
-        if at != tick_slot or w != width:
-            self._sync_agent_sel()
-            try:
-                lines = self.panel_fn(width, self._agent_sel)
-            except (RuntimeError, ValueError, TypeError, OSError, AttributeError):
-                lines = []
-            frags = []
-            for i, line in enumerate(lines):
-                if i:
-                    frags.append(("", "\n"))
-                frags.extend(self._rich_fragments(line))
-            self._panel_cache = (tick_slot, width, frags)
+
+    def _resolve_footer_sel(self) -> str | None:
+        if self._footer_sel is None:
+            return None
+        rows = self._footer_selectable()
+        ids = [str(getattr(r, "name", r)) for r in rows]
+        if not ids:
+            self._select_footer(None)
+            return None
+        if self._footer_sel in ids:
+            self._footer_order = ids
+            return self._footer_sel
+        id_set = set(ids)
+        if self._footer_sel in self._footer_order:
+            idx = self._footer_order.index(self._footer_sel)
+            for nxt in self._footer_order[idx + 1:]:
+                if nxt in id_set:
+                    self._footer_sel = nxt
+                    self._footer_order = ids
+                    return nxt
+            for prev in reversed(self._footer_order[:idx]):
+                if prev in id_set:
+                    self._footer_sel = prev
+                    self._footer_order = ids
+                    return prev
+        self._footer_sel = ids[0]
+        self._footer_order = ids
+        return self._footer_sel
+
+    def _select_footer(self, sel: str | None) -> None:
+        was_in = self._footer_sel is not None
+        self._footer_sel = sel
+        if sel is None:
+            self._footer_order = []
+            if was_in:
+                self._wake_deferred_approvals()
+        self._footer_cache = None
+        self.app.invalidate()
+
+    def _footer_fragments(self) -> Fragments:
+        """狀態列下方的長任務即時面板（Background Subagent / Background Shell Job）。"""
+        if self.footer_fn is None:
+            self._footer_visible_rows = 0
+            return []
+        sel = self._resolve_footer_sel()
+        pause_fade = self._footer_pause_fade()
+        width = max(1, self.transcript.width)
+        try:
+            lines = self.footer_fn(width, sel, pause_fade)
+        except (RuntimeError, ValueError, TypeError, OSError, AttributeError):
+            self._footer_visible_rows = 0
+            return []
+        if not lines:
+            self._footer_visible_rows = 0
+            self._footer_cache = None
+            return []
+        self._footer_visible_rows = len(lines)
+        key = tuple(
+            (line.plain, str(line.style), tuple((s.start, s.end, str(s.style)) for s in line.spans))
+            if hasattr(line, "plain") and hasattr(line, "spans") else str(line)
+            for line in lines
+        )
+        cached = self._footer_cache
+        if cached is not None and cached[0] == width and cached[1] == sel and cached[2] == pause_fade and cached[3] == key:
+            return cached[4]
+        frags: Fragments = []
+        for i, line in enumerate(lines):
+            if i:
+                frags.append(("", "\n"))
+            line_frags = self._rich_fragments(line)
+            frags.extend(line_frags if line_frags else [("", "")])
+        self._footer_cache = (width, sel, pause_fade, key, frags)
         return frags
+
+    def open_activity_viewer(
+        self,
+        *,
+        initial_id: str | None = None,
+        initial_subview: str = "list",
+    ) -> bool:
+        """Ctrl+G（或底部面板 Enter/→）：開啟背景活動檢視器（單一模態，內建清單／詳情子檢視，不巢狀開面板）。"""
+        if self.panel is not None or self.on_open_activity_viewer is None:
+            return False
+        cb = self.on_open_activity_viewer
+        if initial_id is not None or initial_subview != "list":
+            try:
+                panel = cb(initial_id=initial_id, initial_subview=initial_subview)
+            except TypeError:
+                panel = cb()
+        else:
+            panel = cb()
+        if panel is None:
+            return False
+        if self._footer_sel is not None:
+            self._footer_sel = None
+            self._footer_order = []
+            self._footer_cache = None
+        self.app.create_background_task(self.open_panel(panel))
+        return True
 
     async def _tick(self) -> None:
         busy = False
@@ -1239,9 +1186,17 @@ class FullScreen:
                 if self._activity_visible():
                     self._spin += 1
                     self._request_frame()
-                elif self.panel_fn is not None:
-                    old = self._panel_cache
-                    if self._panel_fragments() != old[2] or old[0] < 0:
+                if self.footer_fn is not None and self._footer_visible_rows > 0:
+                    if self.activity_digest_fn is not None:
+                        self._last_activity_digest = self.activity_digest_fn()
+                    self._footer_cache = None
+                    self._refresh_status(force=True)
+                    self._request_frame()
+                elif self.activity_digest_fn is not None:
+                    digest = self.activity_digest_fn()
+                    if digest != self._last_activity_digest:
+                        self._last_activity_digest = digest
+                        self._footer_cache = None
                         self._refresh_status(force=True)
                         self._request_frame()
             except Exception:
@@ -1312,9 +1267,15 @@ class FullScreen:
         if self._approval_ready is not None:
             self._approval_ready.set()
 
+    def _should_defer_approval(self, *, defer_when_drafting: bool) -> bool:
+        if self.panel is not None or self._footer_sel is not None:
+            return True
+        return bool(defer_when_drafting and self._has_composer_draft())
+
     async def wait_for_approval_slot(self, *, defer_when_drafting: bool = False) -> None:
-        """背景子代理權限請求在輸入框有草稿時暫緩，避免搶佔打字焦點；草稿清空、按 Alt+A 或畫面關閉時放行。"""
-        if not defer_when_drafting or self.closed or self._exit_requested or not self._has_composer_draft():
+        """模態面板開啟中、底部面板選取中或輸入框有草稿時暫緩權限請求，避免搶佔焦點或與 _ask_lock 死結；
+        面板關閉、退出底部選取、草稿清空、按 Alt+A 或畫面關閉時放行。"""
+        if self.closed or self._exit_requested or not self._should_defer_approval(defer_when_drafting=defer_when_drafting):
             return
         if self._approval_ready is None:
             self._approval_ready = asyncio.Event()
@@ -1326,12 +1287,12 @@ class FullScreen:
             while True:
                 if self.closed or self._exit_requested:
                     break
-                if self._approval_grants > 0:
+                if self.panel is None and self._footer_sel is None and self._approval_grants > 0:
                     self._approval_grants -= 1
-                    if self._approval_grants == 0 and self._has_composer_draft():
+                    if self._approval_grants == 0 and self._should_defer_approval(defer_when_drafting=defer_when_drafting):
                         self._approval_ready.clear()
                     break
-                if not self._has_composer_draft():
+                if not self._should_defer_approval(defer_when_drafting=defer_when_drafting):
                     break
                 self._approval_ready.clear()
                 await self._approval_ready.wait()
@@ -1453,8 +1414,11 @@ class FullScreen:
         if self.notice:
             return [(f"bold fg:{t.highlight_fg}", f"  {self.notice}")]
         frags: Fragments = [("", "  ")]
-        focus = self.focus()
-        hints = PANEL_HINT if self._agent_sel is not None and focus in _INTERRUPTIBLE else HINTS[focus]
+        if self._footer_sel is not None:
+            hints: tuple[tuple[str, str], ...] = (("↑/↓/j/k", " 選擇"), ("Enter/→", " 詳情"), ("Esc/q", " 返回"))
+        else:
+            focus = self.focus()
+            hints = HINTS[focus]
         for idx, (key, desc) in enumerate(hints):
             if idx:
                 frags.append(("fg:#475569", " · "))
@@ -1483,37 +1447,46 @@ class FullScreen:
         return out
 
     def _choice_fragments(self) -> Fragments:
+        from .input_layer import format_choice_prefix
+
         q = self.question
         if q is None:
             return []
         t = current_theme()
         out: Fragments = [(f"bold fg:{t.highlight_fg}", q.prompt.strip() + "\n")]
-        for i, ch in enumerate(q.choices):
+        total = len(q.choices)
+        max_visible = max(3, self.output.get_size().rows - 9)
+        if total > max_visible:
+            top = min(max(q.scroll_top, q.index - max_visible + 1), q.index)
+            q.scroll_top = top = max(0, min(top, total - max_visible))
+            end = min(total, top + max_visible)
+            if top > 0:
+                out.append(("fg:#64748b", f"  ↑ 還有 {top} 項\n"))
+        else:
+            q.scroll_top = 0
+            top, end = 0, total
+
+        for i in range(top, end):
+            ch = q.choices[i]
             on = i == q.index and not q.free_mode
             desc = f" — {ch.description}" if ch.description else ""
+            prefix = format_choice_prefix(i + 1, ch.key)
             if on:
                 out.append((f"bold bg:{t.highlight_bg} fg:{t.highlight_fg}", "❯ "))
-                out.append((f"bold bg:{t.highlight_bg} fg:#fde047", f"{i + 1}. [{ch.key}]"))
+                out.append((f"bold bg:{t.highlight_bg} fg:#fde047", prefix))
                 out.append((f"bold bg:{t.highlight_bg} fg:#f8fafc", f" {ch.label}"))
                 if desc:
                     out.append((f"bg:{t.highlight_bg} fg:{t.secondary}", desc))
                 out.append(("", "\n"))
             else:
                 out.append(("", "  "))
-                out.append((f"fg:{t.secondary}", f"{i + 1}. [{ch.key}]"))
+                out.append((f"fg:{t.secondary}", prefix))
                 out.append(("", f" {ch.label}"))
                 if desc:
                     out.append(("fg:#64748b", desc))
                 out.append(("", "\n"))
-        if q.allow_free_text:           # 最後一個選項下面就是自由輸入列：↓ 或直接打字就到，不用按 Tab
-            typed = self.input_area.text
-            if q.free_mode:
-                out.append((f"bold bg:{t.highlight_bg} fg:{t.highlight_fg}", "❯ "))
-                out.append(("bold", typed) if typed else ("fg:#64748b", CHOICE_PLACEHOLDER))
-            else:
-                out.append(("", "  "))
-                out.append(("", typed) if typed else ("fg:#64748b", CHOICE_PLACEHOLDER))
-            out.append(("", "\n"))
+        if end < total:
+            out.append(("fg:#64748b", f"  ↓ 還有 {total - end} 項\n"))
         hint = "↑↓ 選擇或直接輸入 · Enter 確認 · Esc 取消" if q.allow_free_text else "↑↓ 選擇 · Enter 確認 · Esc 取消"
         out.append(("fg:#64748b", hint))
         return out
@@ -1617,7 +1590,7 @@ class FullScreen:
             from rich.text import Text
 
             ids = "、".join(promoted)
-            self.notice = f"已將前景子代理轉為背景：{ids}（↓ 開啟面板檢視）"
+            self.notice = f"已將前景子代理轉為背景：{ids}（Ctrl+G 開啟背景活動檢視）"
             self.console.print(Text(f"· 已將前景子代理轉為背景：{ids}", style="cyan"), soft_wrap=True)
         else:
             self.notice = "目前沒有執行中的前景子代理"
@@ -1650,11 +1623,9 @@ class FullScreen:
         asking = at(Focus.APPROVAL)
         paneling = at(Focus.MODAL)
         composing = at(Focus.AUTOCOMPLETE, Focus.RUNNING, Focus.COMPOSER) & ~confirming_exit & ~shutting_down
+        in_footer = Condition(lambda: self._footer_sel is not None) & composing
         formless = Condition(lambda: self.form is None)     # AskUser 表單的按鍵由 add_form_bindings 處理
-        editing = (composing | asking) & ~picking & formless & ~confirming_exit & ~shutting_down
-        in_panel = composing & Condition(lambda: self._agent_sel is not None)
-        confirming_stop = in_panel & Condition(lambda: self._agent_confirm_stop is not None)
-        in_panel_nav = in_panel & ~confirming_stop
+        editing = ((composing & ~in_footer) | asking) & ~picking & formless & ~confirming_exit & ~shutting_down
         empty_box = Condition(lambda: not self.input_area.text)
         questioning = Condition(lambda: self.question is not None)
         free_typing = Condition(lambda: self.question is not None and bool(self.question.choices)
@@ -1721,7 +1692,7 @@ class FullScreen:
             event.app.renderer.clear()      # 終端機被別的程式寫亂時，整個畫面重畫一次
             event.app.invalidate()
 
-        @kb.add("?", filter=composing & Condition(lambda: not self.input_area.text))
+        @kb.add("?", filter=composing & ~in_footer & Condition(lambda: not self.input_area.text))
         def _shortcuts(event):
             self.show_shortcuts = not self.show_shortcuts
 
@@ -1764,7 +1735,7 @@ class FullScreen:
             else:
                 self._deliver("/rewind")
 
-        @kb.add("escape", filter=composing)
+        @kb.add("escape", filter=composing & ~in_footer)
         def _escape_composer(event):
             buf = self.input_area.buffer
             if self.show_shortcuts:
@@ -1773,18 +1744,16 @@ class FullScreen:
                 buf.cancel_completion()
             elif self._request_running:
                 interrupt()
-            elif not buf.text and self._agent_sel is None:
+            elif not buf.text:
                 if second("escape"):
                     _trigger_rewind()
                 else:
                     self.notice = "再按一次 Esc 進入回溯"
 
-        @kb.add("escape", "escape", filter=composing)
+        @kb.add("escape", "escape", filter=composing & ~in_footer)
         def _double_escape_composer(event):
             buf = self.input_area.buffer
-            if self._agent_sel is not None:
-                self._select(None)
-            elif self.show_shortcuts:
+            if self.show_shortcuts:
                 self.show_shortcuts = False
             elif menu_open(buf):
                 buf.cancel_completion()
@@ -1825,13 +1794,15 @@ class FullScreen:
             self.notice = ""
             self.app.invalidate()
 
-        @kb.add("c-c", filter=~is_searching & ~confirming_exit & ~confirming_stop & ~shutting_down)
+        @kb.add("c-c", filter=~is_searching & ~confirming_exit & ~shutting_down)
         def _ctrl_c(event):
             buf = self.input_area.buffer
             if not self._request_running:
                 self.reset_cancel_state()
             if self.question is not None:
                 self._fail_question()
+            elif self._footer_sel is not None:
+                self._select_footer(None)
             elif menu_open(buf):
                 buf.cancel_completion()
             elif buf.text:
@@ -1858,7 +1829,7 @@ class FullScreen:
             else:
                 self.notice = "再按一次 Ctrl-C 離開"
 
-        @kb.add("c-d", filter=~confirming_exit & ~confirming_stop & ~shutting_down)
+        @kb.add("c-d", filter=~confirming_exit & ~shutting_down)
         def _ctrl_d(event):
             buf = self.input_area.buffer
             if self.question is not None:
@@ -1870,7 +1841,7 @@ class FullScreen:
             else:
                 self.notice = "再按一次 Ctrl-D 離開"
 
-        @kb.add("up", filter=composing & ~in_panel & Condition(lambda: not self.input_area.text))
+        @kb.add("up", filter=composing & ~in_footer & Condition(lambda: not self.input_area.text))
         def _pull_back(event):
             buf = self.input_area.buffer
             line = self.take_back()
@@ -1880,6 +1851,90 @@ class FullScreen:
             shown = self.collapse_known_pastes(line)
             buf.document = Document(shown, cursor_position=len(shown))
 
+        @kb.add("down", filter=composing & empty_box & ~in_footer & Condition(lambda: bool(self._footer_selectable())))
+        def _enter_footer(event):
+            rows = self._footer_selectable()
+            if rows:
+                self._footer_order = [str(getattr(r, "name", r)) for r in rows]
+                self._select_footer(self._footer_order[0])
+
+        @kb.add("up", filter=in_footer)
+        @kb.add("k", filter=in_footer)
+        def _footer_up(event):
+            rows = self._footer_selectable()
+            if not rows:
+                self._select_footer(None)
+                return
+            ids = [str(getattr(r, "name", r)) for r in rows]
+            self._footer_order = ids
+            if self._footer_sel not in ids:
+                self._select_footer(ids[0])
+                return
+            idx = ids.index(self._footer_sel)
+            self._select_footer(None if idx <= 0 else ids[idx - 1])
+
+        @kb.add("down", filter=in_footer)
+        @kb.add("j", filter=in_footer)
+        def _footer_down(event):
+            rows = self._footer_selectable()
+            if not rows:
+                self._select_footer(None)
+                return
+            ids = [str(getattr(r, "name", r)) for r in rows]
+            self._footer_order = ids
+            if self._footer_sel not in ids:
+                self._select_footer(ids[0])
+                return
+            idx = ids.index(self._footer_sel)
+            if idx + 1 < len(ids):
+                self._select_footer(ids[idx + 1])
+
+        @kb.add("g", filter=in_footer)
+        @kb.add("home", filter=in_footer)
+        def _footer_first(event):
+            rows = self._footer_selectable()
+            if rows:
+                ids = [str(getattr(r, "name", r)) for r in rows]
+                self._footer_order = ids
+                self._select_footer(ids[0])
+
+        @kb.add("G", filter=in_footer)
+        @kb.add("end", filter=in_footer)
+        def _footer_last(event):
+            rows = self._footer_selectable()
+            if rows:
+                ids = [str(getattr(r, "name", r)) for r in rows]
+                self._footer_order = ids
+                self._select_footer(ids[-1])
+
+        @kb.add("enter", filter=in_footer)
+        @kb.add("right", filter=in_footer)
+        def _footer_open_detail(event):
+            sel = self._resolve_footer_sel()
+            if sel is None:
+                return
+            self.open_activity_viewer(initial_id=sel, initial_subview="detail")
+
+        @kb.add("escape", filter=in_footer, eager=True)
+        @kb.add("q", filter=in_footer)
+        def _footer_exit(event):
+            self._select_footer(None)
+
+        for _ignored in ("left", "tab", "s-tab", "space", "backspace", "delete", "insert"):
+            @kb.add(_ignored, filter=in_footer)
+            def _footer_ignore(event):
+                pass
+
+        @kb.add("<any>", filter=in_footer)
+        def _footer_any(event):
+            data = event.data or ""
+            if len(data) != 1 or ord(data) <= 32 or not data.isprintable():
+                return
+            self._select_footer(None)
+            buf = self.input_area.buffer
+            delete_selection(buf)
+            buf.insert_text(data)
+
         add_screen_action_bindings(
             kb,
             on_toggle_select_mode=lambda event: self.toggle_select_mode(),
@@ -1887,63 +1942,12 @@ class FullScreen:
             on_background_agent=lambda event: self._background_foreground_agents(),
             filter=~paneling,
             can_background=Condition(lambda: self._request_running),
-            empty_input=empty_box,
+            empty_input=empty_box & ~in_footer,
         )
 
-        @kb.add("down", filter=composing & empty_box & ~in_panel & Condition(lambda: bool(self._selectable())))
-        def _enter_panel(event):
-            self._select(self._selectable()[0].name)
-
-        @kb.add("up", filter=in_panel_nav)
-        @kb.add("k", filter=in_panel_nav)
-        def _panel_up(event):
-            self._move_sel(-1)
-
-        @kb.add("down", filter=in_panel_nav)
-        @kb.add("j", filter=in_panel_nav)
-        def _panel_down(event):
-            self._move_sel(1)
-
-        @kb.add("g", filter=in_panel_nav)
-        def _panel_top(event):
-            rows = self._selectable()
-            self._select(rows[0].name if rows else None)
-
-        @kb.add("G", filter=in_panel_nav)
-        def _panel_bottom(event):
-            rows = self._selectable()
-            self._select(rows[-1].name if rows else None)
-
-        @kb.add("enter", filter=in_panel_nav)
-        def _panel_open(event):
-            self._open_agent_transcript()
-
-        @kb.add("x", filter=in_panel_nav)
-        def _panel_x(event):
-            self._act_on_sel()
-
-        @kb.add("escape", filter=in_panel_nav)
-        @kb.add("q", filter=in_panel_nav)
-        def _panel_escape(event):
-            self._select(None)
-
-        @kb.add("<any>", filter=in_panel_nav)
-        def _panel_other(event):
-            """面板選中時打其他字：回到輸入框，這個字照常打進去。"""
-            self._select(None)
-            data = event.data.replace("\r\n", "\n").replace("\r", "\n")
-            if data and (len(data) > 1 or data.isprintable()):   # 一般字元與貼上的整段文字都照打進去
-                self.input_area.buffer.insert_text(data)
-
-        for cancel_key in ("escape", "enter", "c-c", "c-d", "up", "down", "left", "right", "tab", "s-tab"):
-            @kb.add(cancel_key, filter=confirming_stop, eager=cancel_key in ("c-c", "c-d"))
-            def _panel_stop_cancel(event):
-                self._confirm_agent_stop(False)
-
-        @kb.add("<any>", filter=confirming_stop)
-        def _panel_stop_confirm(event):
-            data = event.data or ""
-            self._confirm_agent_stop(len(data) == 1 and data.lower() == "y")
+        @kb.add(ACTIVITY_VIEWER_KEY, filter=composing)
+        def _open_activity_viewer(event):
+            self.open_activity_viewer()
 
         @kb.add("c-t", filter=composing)
         def _toggle_tasks(event):
@@ -2000,13 +2004,20 @@ class FullScreen:
             if q.allow_free_text and ch == ":":
                 q.free_mode = True              # 和 Tab 一樣只是跳過去，: 不算進文字
                 return
+            if ch.isdigit():
+                if len(q.choices) <= 9 and 1 <= int(ch) <= len(q.choices):
+                    self._pick(int(ch) - 1)
+                elif q.allow_free_text:
+                    q.free_mode = True
+                    buf = self.input_area.buffer
+                    delete_selection(buf)
+                    buf.insert_text(ch)
+                return
             for i, c in enumerate(q.choices):
                 if c.key.lower() == ch.lower():
                     self._pick(i)
                     return
-            if ch.isdigit() and 1 <= int(ch) <= len(q.choices):
-                self._pick(int(ch) - 1)
-            elif q.allow_free_text and ch.isprintable():
+            if q.allow_free_text and ch.isprintable():
                 q.free_mode = True              # 不是選項鍵：直接跳到自由輸入列，這個字就是開頭
                 buf = self.input_area.buffer
                 delete_selection(buf)
@@ -2029,7 +2040,7 @@ class FullScreen:
 
         for cancel_key in ("escape", "enter", "c-d", "up", "down", "left", "right",
                            "tab", "s-tab", "pageup", "pagedown", "c-home", "c-end",
-                           "backspace", "delete", "c-o", "c-t", "c-l", "c-b", "f2", "f3", "f4"):
+                           "backspace", "delete", "c-o", "c-t", "c-l", "c-b", "c-g", "f2", "f3", "f4"):
             @kb.add(cancel_key, filter=confirming_exit & ~shutting_down, eager=True)
             def _confirm_exit_cancel(event):
                 _cancel_exit()
@@ -2256,8 +2267,12 @@ class FullScreen:
                     panel.redraw = lambda: None
                 self.panel = None
                 self._panel_done = None
+                self._footer_sel = None
+                self._footer_order = []
+                self._footer_cache = None
                 focus_window(self.app, self.input_area.window)
                 self._panel_field = None
+                self._wake_deferred_approvals()
                 self.app.invalidate()
         return True
 

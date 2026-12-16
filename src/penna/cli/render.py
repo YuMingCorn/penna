@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -215,6 +215,7 @@ def status_line(console: Console, *, task_bits: list[Text] | None, usage: dict,
                 clear_at: int = 0, summarize_at: int = 0, mode: str | None = None,
                 background: str | None = None, agents: int = 0, shells: int = 0,
                 activities: int = 0, panel_rows: int = 0,
+                activity_tags: Sequence[str] = (),
                 reserved_cells: int = 0) -> Text:
     sep = f" {safe(console, '·')} "
     theme = current_theme()
@@ -244,17 +245,29 @@ def status_line(console: Console, *, task_bits: list[Text] | None, usage: dict,
         if non_default_mode:
             compact_hint_seg = Text(f"{safe(console, '⏵⏵')} {mode}", style="yellow", no_wrap=True)
 
+    clean_tags = [str(t).strip() for t in activity_tags if str(t).strip()]
     bg_parts: list[str] = []
+    compact_bg_parts: list[str] = []
     if agents > 0:
-        bg_parts.append(f"{agents} agents")
+        bg_parts.append(f"{agents} agent" if agents == 1 else f"{agents} agents")
+        compact_bg_parts.append(f"{agents}a")
     if shells > 0:
-        bg_parts.append(f"{shells} 個背景 shell")
-    if activities > 0:
-        bg_parts.append(f"{activities} 項背景活動")
+        bg_parts.append(f"{shells} shell" if shells == 1 else f"{shells} shells")
+        compact_bg_parts.append(f"{shells}s")
+    if clean_tags:
+        bg_parts.extend(clean_tags)
+        compact_bg_parts.append(clean_tags[0] if len(clean_tags) == 1 else f"{clean_tags[0]}+{len(clean_tags) - 1}")
+    elif activities > 0:
+        bg_parts.append(f"{activities} bg")
+        compact_bg_parts.append(f"{activities}bg")
+
+    compact_agents_seg: Text | None = None
     if bg_parts:
-        segs["agents"] = Text(safe(console, f"← {sep.join(bg_parts)}{sep}↓ 管理"), style="dim", no_wrap=True)
+        segs["agents"] = Text(safe(console, f"{sep.join(bg_parts)}{sep}Ctrl+G"), style=theme.info, no_wrap=True)
+        compact_agents_seg = Text(safe(console, f"{' '.join(compact_bg_parts)}{sep}Ctrl+G"), style=theme.info, no_wrap=True)
     elif panel_rows > 0:
-        segs["agents"] = Text(safe(console, f"← {panel_rows} 項背景活動{sep}↓ 管理"), style="dim", no_wrap=True)
+        segs["agents"] = Text(safe(console, f"{panel_rows} bg{sep}Ctrl+G"), style="dim", no_wrap=True)
+        compact_agents_seg = Text(safe(console, f"{panel_rows}bg{sep}Ctrl+G"), style="dim", no_wrap=True)
     if background:   # precompute 策略：背景摘要的狀態（由 agent.sidecar.state 即時讀）
         segs["bg"] = Text(background, style=theme.info, no_wrap=True)
     level = context_level(ctx_tokens, window, clear_at, summarize_at) if window > 0 else ""
@@ -275,12 +288,15 @@ def status_line(console: Console, *, task_bits: list[Text] | None, usage: dict,
     compact_ctx = avail <= 80
     cur_bar_w = 0 if compact_ctx else bar_width
     compact_hint = False
+    compact_agents = False
 
     def compose(ns: list[str], bar_w: int | None = None, task_cells: int | None = None, *,
-                ctx_compact: bool | None = None, hint_compact: bool | None = None) -> Text:
+                ctx_compact: bool | None = None, hint_compact: bool | None = None,
+                agents_compact: bool | None = None) -> Text:
         bw = cur_bar_w if bar_w is None else bar_w
         cc = compact_ctx if ctx_compact is None else ctx_compact
         hc = compact_hint if hint_compact is None else hint_compact
+        ac = compact_agents if agents_compact is None else agents_compact
         line = Text(no_wrap=True)
         line.append(safe(console, "⏺") + " ", style=theme.highlight_fg)
         for i, name in enumerate(ns):
@@ -290,6 +306,8 @@ def status_line(console: Console, *, task_bits: list[Text] | None, usage: dict,
                 seg = ctx_seg(bw, compact=cc)
             elif name == "hint" and hc and compact_hint_seg is not None:
                 seg = compact_hint_seg
+            elif name == "agents" and ac and compact_agents_seg is not None:
+                seg = compact_agents_seg
             else:
                 seg = segs[name]
             if name == "task" and task_cells is not None:
@@ -309,7 +327,7 @@ def status_line(console: Console, *, task_bits: list[Text] | None, usage: dict,
         if drop in names:
             names.remove(drop)
 
-    # Tier 1/2 緊湊化：在動到 Tier 3（agents/task）之前，先精簡非預設模式副提示與 ctx 進度條／分子分母
+    # Tier 1/2/badge 緊湊化：先精簡非預設模式副提示、ctx 進度條／分子分母、以及背景活動徽章（1a 1s · Ctrl+G）
     if compose(names).cell_len > avail and non_default_mode and "hint" in names and not compact_hint:
         compact_hint = True
     if compose(names).cell_len > avail and "ctx" in names and not compact_ctx:
@@ -320,8 +338,10 @@ def status_line(console: Console, *, task_bits: list[Text] | None, usage: dict,
         if compose(names).cell_len > avail:
             compact_ctx = True
             cur_bar_w = 0
+    if compose(names).cell_len > avail and "agents" in names and compact_agents_seg is not None and not compact_agents:
+        compact_agents = True
 
-    # Tier 3（agents / task）：先將 task 截短至最少 MIN_TASK_CELLS，仍放不下再依空間裁切 Tier 3
+    # Tier 3（agents / task）：先將 task 截短至最少 MIN_TASK_CELLS，仍放不下再依空間裁切 Tier 3（優先保留背景活動徽章）
     line = compose(names)
     if line.cell_len > avail:
         if "task" in names:
@@ -830,15 +850,20 @@ def agent_status_text(card: AgentCard) -> str:
     """區塊第二行（⎿ 之後）：執行中是目前活動；背景是管理提示；結束是「完成（12 次工具 · 34.5k tokens · 1m 3s）」。"""
     if card.status == "running":
         if card.background:
-            return "背景 agent（↓ 管理 · Ctrl+O 展開）"
-        return card.activity or "執行中…"
-    label = card.label or {"done": "完成", "failed": "失敗", "stopped": "已停止"}[card.status]
-    return f"{label}（{card.summary}）" if card.summary else label
+            act = card.activity or "思考中"
+            base = f"背景執行中 · {act}（Ctrl+G 管理 · Ctrl+O 展開）"
+        else:
+            base = card.activity or "思考中"
+    else:
+        label = card.label or {"done": "完成", "failed": "失敗", "stopped": "已停止"}[card.status]
+        base = f"{label}（{card.summary}）" if card.summary else label
+    extras = [x for x in (card.compaction_note, card.meta_note) if x]
+    return " · ".join([base, *extras]) if extras else base
 
 
 def agent_text(console: Console, card: AgentCard, expanded: bool, *, log: list[str] | None = None,
                preview_lines: int | None = None, diff_lines: int | None = None) -> Text:
-    """● <name>(<描述>) <model> ＋ ⎿ <狀態>。收合時子 agent 的工具卡不印；展開時縮排列在下面。"""
+    """● <name>(<描述>) <model> ＋ ⎿ <狀態>。收合時子 agent 的工具卡不印；展開時縮排列在下面並限制總行數上限。"""
     t = Text()
     t.append(glyph(console, "●") + " ", style=AGENT_DOT_STYLE[card.status])
     t.append(card.title or card.name, style="bold")
@@ -852,14 +877,58 @@ def agent_text(console: Console, card: AgentCard, expanded: bool, *, log: list[s
     t.append(agent_status_text(card), style="" if card.status == "running" else "dim")
     if not expanded:
         return t
+
+    total_budget = max(20, int_constant("CARD_EXPANDED_LINES"))
+    result_lines = card.result.strip().splitlines() if card.result.strip() else []
+    has_children = bool(card.children) or bool(log)
+    if result_lines and has_children:
+        result_budget = min(len(result_lines), max(10, total_budget // 2))
+        child_budget = max(10, total_budget - result_budget)
+    elif result_lines:
+        result_budget = total_budget
+        child_budget = 0
+    else:
+        result_budget = 0
+        child_budget = total_budget
+
     out_lines: list[Text] = []
-    for k in card.children:
-        for ln in card_text(console, k, True, preview_lines=preview_lines, diff_lines=diff_lines).split("\n"):
-            out_lines.append(Text("    ") + ln)
-    if not out_lines and log:
-        out_lines = [Text("    " + ln, style="dim") for ln in log]
-    elif card.result:
-        out_lines.append(Text("    ■ " + card.result, style="dim"))
+    if card.children:
+        child_lines: list[Text] = []
+        omitted_children = 0
+        for idx, k in enumerate(card.children):
+            rendered = card_text(console, k, True, preview_lines=preview_lines, diff_lines=diff_lines).split("\n")
+            for ln in rendered:
+                if len(child_lines) < child_budget:
+                    child_lines.append(Text("    ") + ln)
+                else:
+                    omitted_children += 1
+        out_lines.extend(child_lines)
+        if omitted_children > 0:
+            out_lines.append(
+                Text(
+                    f"    {glyph(console, '…')} 另 {omitted_children} 行子工具輸出未顯示（共 {len(card.children)} 個工具呼叫）",
+                    style="dim",
+                )
+            )
+    elif log:
+        shown_log = log[:child_budget]
+        out_lines.extend(Text("    " + ln, style="dim") for ln in shown_log)
+        if len(log) > child_budget:
+            out_lines.append(Text(f"    {glyph(console, '…')} 另 {len(log) - child_budget} 行紀錄未顯示", style="dim"))
+
+    if result_lines:
+        for i, ln in enumerate(result_lines[:result_budget]):
+            prefix = "    ■ " if i == 0 else "      "
+            out_lines.append(Text(prefix + ln, style="dim"))
+        if len(result_lines) > result_budget:
+            spill_hint = f" · 完整輸出已存至 {card.spill_path}（/pager 檢視）" if card.spill_path else ""
+            out_lines.append(
+                Text(
+                    f"    {glyph(console, '…')} 另 {len(result_lines) - result_budget} 行報告未顯示（共 {fmt_n(len(card.result))} 字）{spill_hint}",
+                    style="dim",
+                )
+            )
+
     if not out_lines:
         out_lines = [Text("    （還沒有工具呼叫）", style="dim")]
     for ln in out_lines:
@@ -965,6 +1034,7 @@ class Renderer:
         self.card_sink: Callable[[str, Text], None] | None = None
         self._card_seq = 0
         self._card_id_by_call_id: dict[str, str] = {}
+        self._agent_name_by_call_id: dict[str, str] = {}
         self._inline_meta_by_call_id: dict[str, ToolMeta] = {}
         self._agent_cards: dict[str, str] = {}          # 子 agent 名稱 → 它的區塊卡片 id
         self._child_calls: dict[str, tuple[str, str]] = {}   # 子 agent 的 tool call id → (子 agent 名稱, 子卡片 id)
@@ -1157,6 +1227,42 @@ class Renderer:
         self._set_card(replace(parent, children=kids))
         return True
 
+    def reset_cards(self) -> None:
+        """/clear 時清空所有卡片對照表與暫存串流狀態，避免殘留舊子代理或工具映射。"""
+        self._agent_cards.clear()
+        self._card_id_by_call_id.clear()
+        self._agent_name_by_call_id.clear()
+        self._child_calls.clear()
+        self._inline_meta_by_call_id.clear()
+        self._kind = None
+        self._thinking_chars = 0
+        self._thinking_id = None
+        self._thinking_parts = []
+
+    @staticmethod
+    def _extract_agent_meta_note(content: str) -> str:
+        notes: list[str] = []
+        for raw_ln in content.splitlines():
+            ln = raw_ln.strip()
+            if ln.startswith("[note:") and ln.endswith("]"):
+                notes.append(ln[6:-1].strip())
+            elif "worktree=" in ln and ln.startswith("[subagent "):
+                idx = ln.find("worktree=")
+                notes.append(ln[idx:].rstrip("]"))
+            elif "worktree=" in ln and ln.startswith("Subagent moved to background"):
+                idx = ln.find("worktree=")
+                notes.append(ln[idx:].split(")", 1)[0])
+        return " · ".join(n for n in notes if n)
+
+    @staticmethod
+    def _extract_agent_report_body(content: str) -> str:
+        lines = content.splitlines()
+        while lines and (lines[0].startswith("[subagent ") or lines[0].startswith("[note:")):
+            lines.pop(0)
+        while lines and lines[-1].startswith("[subagent ") and "finished:" in lines[-1]:
+            lines.pop()
+        return "\n".join(lines).strip()
+
     def _finish_agent_card(self, e: ev.SubagentFinished) -> None:
         card = self._agent_card(e.name)
         if card is None:
@@ -1174,8 +1280,12 @@ class Renderer:
         ok = e.stop_reason == "end_turn"
         status = "done" if ok else "stopped" if e.stop_reason in ("interrupted", "killed") else "failed"
         label = STOP_LABELS.get(e.stop_reason, e.stop_reason) if not ok else "完成"
+        result = card.result or e.result_preview
+        spill_path = card.spill_path
+        if result and not spill_path:
+            spill_path = self._maybe_spill(card.title or card.name, result, False)
         self._set_card(replace(card, status=status, activity="", summary=" · ".join(meta), label=label,
-                               result=e.result_preview.replace("\n", " ")[:200]))
+                               result=result, spill_path=spill_path))
 
     def toggle_all_cards(self) -> bool:
         """Ctrl+O：全部可展開的卡片一起展開或收合；沒有可展開的卡片就什麼都不做。"""
@@ -1192,6 +1302,7 @@ class Renderer:
 
     def _cancel_running_cards(self) -> None:
         self._card_id_by_call_id.clear()
+        self._agent_name_by_call_id.clear()
         self._inline_meta_by_call_id.clear()
         if self.card_sink is None:
             return
@@ -1295,6 +1406,31 @@ class Renderer:
             if self._child_result(e):
                 return
             update(lambda s: replace(s, tools=tuple(t for t in s.tools if t.id != e.tool_call_id)))
+            if self.card_sink is not None and e.tool_call_id in self._agent_name_by_call_id:
+                agent_name = self._agent_name_by_call_id.pop(e.tool_call_id)
+                self._card_id_by_call_id.pop(e.tool_call_id, None)
+                acard = self._agent_card(agent_name)
+                if acard is not None:
+                    meta_note = self._extract_agent_meta_note(e.content) or acard.meta_note
+                    if acard.background:
+                        if e.is_error:
+                            spill_path = self._maybe_spill(acard.title or acard.name, e.content, False)
+                            self._set_card(replace(
+                                acard, status="failed", activity="", label="失敗",
+                                result=e.content, spill_path=spill_path, meta_note=meta_note,
+                            ))
+                        elif meta_note != acard.meta_note:
+                            self._set_card(replace(acard, meta_note=meta_note))
+                    else:
+                        full_body = self._extract_agent_report_body(e.content) or e.content
+                        spill_path = self._maybe_spill(acard.title or acard.name, full_body, False) or acard.spill_path
+                        updates: dict[str, Any] = {"result": full_body, "spill_path": spill_path, "meta_note": meta_note}
+                        if acard.status == "running":
+                            updates["status"] = "failed" if e.is_error else "done"
+                            updates["activity"] = ""
+                            updates["label"] = "失敗" if e.is_error else "完成"
+                        self._set_card(replace(acard, **updates))
+                return
             content, is_diff = classify_result(e)
             state = "error" if e.is_error else "success"
             if self.card_sink is not None:
@@ -1376,10 +1512,18 @@ class Renderer:
             self._line(f"· 監看 {e.job_id}（{e.description}）{'結束' if e.final else ''}：{first}{more}",
                        "#fbbf24" if e.final else "#38bdf8")
         elif isinstance(e, ev.CompactionStarted):
+            if e.agent != "lead":
+                if self.card_sink is not None and (parent := self._agent_card(e.agent)) is not None:
+                    self._set_card(replace(parent, compaction_note="壓縮中..."))
+                return
             what = {"clear": "清除舊的工具輸出", "swap": "換上背景寫好的摘要"}.get(e.kind, "摘要對話")
             why = "伺服器回報上下文超長，" if e.reason == "overflow" else ""
             self._line(f"· {why}上下文約 {fmt_k(e.tokens_before)} tokens，{what}中…", "#a78bfa")
         elif isinstance(e, ev.CompactionDone):
+            if e.agent != "lead":
+                if self.card_sink is not None and (parent := self._agent_card(e.agent)) is not None:
+                    self._set_card(replace(parent, compaction_note=f"壓縮 {fmt_k(e.tokens_before)} → {fmt_k(e.tokens_after)}"))
+                return
             self._line(f"· 上下文已壓縮：{fmt_k(e.tokens_before)} → {fmt_k(e.tokens_after)} tokens"
                        + (f"（{e.detail}）" if e.detail else ""), "#a78bfa")
             if self.on_status_stale is not None:
@@ -1387,15 +1531,31 @@ class Renderer:
             else:
                 self.print_status(inline=True)
         elif isinstance(e, ev.SidecarStarted):
+            if e.agent != "lead":
+                if self.card_sink is not None and (parent := self._agent_card(e.agent)) is not None:
+                    self._set_card(replace(parent, compaction_note="背景摘要中..."))
+                return
             self._line(f"· 上下文約 {fmt_k(e.tokens_before)} tokens，背景開始寫摘要（涵蓋前 {e.snapshot} 則訊息），對話照常進行", "#a78bfa")
             self._status_stale()
         elif isinstance(e, ev.SidecarReady):
+            if e.agent != "lead":
+                if self.card_sink is not None and (parent := self._agent_card(e.agent)) is not None:
+                    self._set_card(replace(parent, compaction_note="背景摘要已就緒"))
+                return
             self._line(f"· 背景摘要已就緒（寫了 {e.seconds:.0f} 秒）：到換手點時直接換上", "#a78bfa")
             self._status_stale()
         elif isinstance(e, ev.SidecarFailed):
+            if e.agent != "lead":
+                if self.card_sink is not None and (parent := self._agent_card(e.agent)) is not None:
+                    self._set_card(replace(parent, compaction_note="背景摘要失敗"))
+                return
             self._line(f"⚠ 背景摘要失敗：{e.error}；到換手點時改為同步摘要", "yellow")
             self._status_stale()
         elif isinstance(e, ev.SidecarWaiting):
+            if e.agent != "lead":
+                if self.card_sink is not None and (parent := self._agent_card(e.agent)) is not None:
+                    self._set_card(replace(parent, compaction_note="等待背景摘要..."))
+                return
             update(lambda s: _doing(s, "等待背景摘要完成", self._clock()))
             self._line(f"· 上下文約 {fmt_k(e.tokens_before)} tokens，等待背景摘要完成…", "#a78bfa")
         elif isinstance(e, ev.HookRan):
@@ -1430,11 +1590,26 @@ class Renderer:
                 self.print_status(inline=True)
         elif isinstance(e, ev.SubagentSpawned) and self.card_sink is not None:
             self.end_stream()
-            self._card_seq += 1
-            card = AgentCard(f"agent{self._card_seq}", e.name, e.label or e.description, e.model, e.background,
-                             title=e.title)
+            existing_id = self._card_id_by_call_id.get(e.tool_call_id) if e.tool_call_id else None
+            if existing_id is not None:
+                card_id = existing_id
+                self._agent_name_by_call_id[e.tool_call_id] = e.name
+            else:
+                self._card_seq += 1
+                card_id = f"agent{self._card_seq}"
+            card = AgentCard(card_id, e.name, e.label or e.description, e.model, e.background,
+                             title=e.title, activity="思考中")
             self._agent_cards[e.name] = card.id
             self._set_card(card)
+            if self.on_status_stale is not None:
+                self.on_status_stale()
+        elif isinstance(e, ev.SubagentBackgrounded) and self.card_sink is not None:
+            name = e.name or self._agent_name_by_call_id.get(e.tool_call_id, "")
+            card = self._agent_card(name) if name else None
+            if card is not None and not card.background:
+                self._set_card(replace(card, background=True))
+            if self.on_status_stale is not None:
+                self.on_status_stale()
         elif isinstance(e, ev.SubagentFinished) and self.card_sink is not None and self._agent_card(e.name) is not None:
             self._finish_agent_card(e)
             if self.on_status_stale is not None:

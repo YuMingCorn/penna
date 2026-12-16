@@ -22,6 +22,11 @@ SYSTEM_ACTIVITY_KINDS = frozenset({"summary", "memory", "classifier", "recall", 
 LONG_LIVED_KINDS = frozenset({"agent", "shell"})
 
 
+def _fmt_k(n: int) -> str:
+    n = int(n or 0)
+    return f"{n / 1000:.1f}k" if n >= 1000 else str(n)
+
+
 def _args_summary(args: dict[str, Any]) -> str:
     if not args:
         return ""
@@ -95,10 +100,11 @@ class AgentRegistry:
               usage: UsageTracker | None = None, stop: Callable[[], bool] | None = None,
               kind: str = "agent", long_lived: bool | None = None) -> AgentEntry:
         is_long_lived = (kind not in SYSTEM_ACTIVITY_KINDS) if long_lived is None else bool(long_lived)
+        initial_activity = "思考中" if kind == "agent" else ""
         entry = AgentEntry(
             name, name, title=title, description=description, model=model, background=background,
-            started=time.monotonic(), started_wall=time.time(), kind=kind, long_lived=is_long_lived,
-            usage=usage, stop=stop,
+            started=time.monotonic(), started_wall=time.time(), activity=initial_activity,
+            kind=kind, long_lived=is_long_lived, usage=usage, stop=stop,
         )
         self._entries[name] = entry
         return entry
@@ -186,7 +192,7 @@ class AgentRegistry:
             del self._entries[name]
 
     def observe(self, name: str, e: Any) -> None:
-        """把子 agent 的事件轉成目前活動：ToolCall → 「執行 <工具>」，新一輪 → 清空。"""
+        """把子 agent 的事件轉成目前活動：ToolCall → 「執行 <工具>」，新一輪 → 「思考中」，壓縮／核准同步更新與寫入逐字稿。"""
         entry = self._entries.get(name)
         if entry is None or entry.status != RUNNING:
             return
@@ -197,7 +203,17 @@ class AgentRegistry:
             first = next((ln for ln in e.content.strip().splitlines() if ln.strip()), "(no output)")
             self._log(entry, f"  ⎿ {'✗ ' if e.is_error else ''}{first[:160]}")
         elif isinstance(e, ev.TurnStart):
-            entry.activity = ""
+            entry.activity = "思考中"
+        elif isinstance(e, ev.CompactionStarted):
+            entry.activity = "壓縮中..."
+            self._log(entry, f"· 上下文壓縮中…（約 {_fmt_k(e.tokens_before)} tokens）")
+        elif isinstance(e, ev.CompactionDone):
+            note = f"壓縮 {_fmt_k(e.tokens_before)} → {_fmt_k(e.tokens_after)}"
+            entry.activity = note
+            self._log(entry, f"· {note}" + (f"（{e.detail}）" if e.detail else ""))
+        elif isinstance(e, ev.PermissionRequest):
+            entry.activity = f"等待核准 {e.tool}" if e.tool else "等待核准"
+            self._log(entry, f"? 等待核准 {e.tool}：{e.reason}")
 
     @staticmethod
     def _log(entry: AgentEntry, line: str) -> None:
@@ -240,16 +256,17 @@ class AgentRegistry:
         if entry is not None and name != MAIN and entry.status != RUNNING:
             del self._entries[name]
 
-    def snapshot(self, now: float | None = None) -> list[AgentRow]:
+    def snapshot(self, now: float | None = None, *, pause_eviction: bool = False) -> list[AgentRow]:
         """now 是 time.monotonic()。main 在最前面，其餘依開始時間排序；
-        長任務完成／停止／失敗超過 DONE_VISIBLE_S（10 秒）自動淡出，短促系統活動超過 3 秒不回傳。"""
+        長任務完成／停止／失敗超過 DONE_VISIBLE_S（10 秒）自動淡出，短促系統活動超過 3 秒不回傳；
+        pause_eviction=True 時（例如 Ctrl+G 檢視器開啟中）暫停自動淡出。"""
         now = time.monotonic() if now is None else now
         for entry in list(self._entries.values()):
             if entry.status == RUNNING and entry.ended is not None and (status := entry.ended()) is not None:
                 self.finish(entry.name, status)
         rows: list[AgentRow] = []
         for entry in sorted(self._entries.values(), key=lambda x: (x.name != MAIN, x.started)):
-            if entry.finished is not None:
+            if entry.finished is not None and not pause_eviction:
                 if entry.long_lived and entry.status in (DONE, STOPPED, FAILED):
                     if now - entry.finished > DONE_VISIBLE_S:
                         continue

@@ -858,7 +858,7 @@ def test_monitor_tool_start_attach_and_validation(tmp_path: Path, case: str):
             say("DONE"),
         ]
         res, _ = run_script(work, script, "monitor", "--mode", "bypassPermissions")
-        assert res.ok and "Started monitor bg_1" in res.tool_results("Monitor")[0]["content"]
+        assert res.ok and "Started Monitor stream on Background Shell Job bg_1" in res.tool_results("Monitor")[0]["content"]
     elif case == "monitor_attach_existing_job":
         script = [
             use("Bash", {"command": _py_sleep_cmd(20, "BOOT"), "run_in_background": True}),
@@ -867,7 +867,7 @@ def test_monitor_tool_start_attach_and_validation(tmp_path: Path, case: str):
             say("DONE"),
         ]
         res, _ = run_script(work, script, "attach", "--mode", "bypassPermissions")
-        assert res.ok and "Attached monitor to background job bg_1" in res.tool_results("Monitor")[0]["content"]
+        assert res.ok and "Attached Monitor stream to Background Shell Job bg_1" in res.tool_results("Monitor")[0]["content"]
     elif case == "monitor_missing_both_errors":
         res, _ = run_script(work, [use("Monitor", {"description": "bad"}), say("OK")], "bad", "--mode", "bypassPermissions")
         assert res.ok and res.tool_results("Monitor")[0]["is_error"]

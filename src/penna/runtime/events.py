@@ -232,6 +232,14 @@ class SubagentSpawned(Event):
     background: bool = False
     label: str = ""             # 不含「(background task_N)」的乾淨描述；空字串時用 description
     title: str = ""             # 畫面上的名字（agent 類型，例如 general-purpose）；空字串時用 name
+    tool_call_id: str = ""      # 對應的 Agent(action="spawn") tool_call_id（供就地合併卡片）
+
+
+@dataclass(kw_only=True)
+class SubagentBackgrounded(Event):
+    """前景子 agent 被 F4 / Ctrl+B 轉為背景執行時送出，讓就地合併卡片改標為背景而不被回合結束誤判中斷。"""
+    name: str
+    tool_call_id: str = ""
 
 
 @dataclass(kw_only=True)

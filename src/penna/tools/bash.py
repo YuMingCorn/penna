@@ -247,9 +247,9 @@ class JobManager:
         if job.monitor is None:
             return False, f"{job_id} 目前沒有掛載 Monitor"
         if not job.monitor.attached:
-            return False, f"{job_id} 是獨立 Monitor，請用 x 或 d 中止行程"
+            return False, f"{job_id} 是獨立 Monitor，請用 x 中止行程"
         self._detach_monitor(job, emit_notice=False)
-        return True, f"已解除掛載監看 {job_id}，原背景作業持續執行"
+        return True, f"已解除掛載監看 {job_id}，原背景 Shell 作業持續執行"
 
     def _final_notice(self, job: Job) -> JobNotice:
         m = job.monitor
@@ -441,25 +441,32 @@ async def _monitor(args: dict, ctx: ToolContext) -> ToolOutput:
     if command and job_id:
         return ToolOutput("Error: Monitor accepts either 'command' or 'job_id', not both.", True)
     if job_id:
+        if job_id.startswith("task_"):
+            return ToolOutput(
+                f"Error: {job_id} is a Background Subagent handle, not a Background Shell Job (bg_N). "
+                "Monitor only watches Background Shell Job stdout streams; "
+                f'use Agent(action="status", task_id="{job_id}") to check a subagent.',
+                True,
+            )
         job = ctx.jobs.jobs.get(job_id)
         if job is None:
-            return ToolOutput(f"Error: no background job {job_id}", True)
+            return ToolOutput(f"Error: no background shell job {job_id}", True)
         if job.done:
             tail = job.output[-2000:].strip() or "(no output)"
-            return ToolOutput(f"Background job {job_id} already exited with code {job.proc.returncode}.\n"
+            return ToolOutput(f"Background shell job {job_id} already exited with code {job.proc.returncode}.\n"
                               f"Recent output:\n{tail}")
         try:
             ctx.jobs.attach_monitor(job_id, description, timeout_ms / 1000, agent=ctx.agent_name)
         except (KeyError, ValueError) as e:
             return ToolOutput(f"Error: {e}", True)
-        return ToolOutput(f"Attached monitor to background job {job.id} ({description}). Each new line printed arrives as a "
-                          f"<monitor-event> notice; it stops when the job exits, after {timeout_ms // 1000}s, or "
+        return ToolOutput(f"Attached Monitor stream to Background Shell Job {job.id} ({description}). Each new stdout line arrives as a "
+                          f"<monitor-event> notice; it stops when the shell job exits, after {timeout_ms // 1000}s, or "
                           f"with KillShell(job_id=\"{job.id}\").")
     try:
         job = await _start_job(command, ctx, Monitor(description, timeout_ms / 1000))
     except JobLimitError as e:
         return ToolOutput(f"Error: {e}", True)
-    return ToolOutput(f"Started monitor {job.id} ({description}). Each line the command prints to stdout arrives as a "
+    return ToolOutput(f"Started Monitor stream on Background Shell Job {job.id} ({description}). Each line the shell command prints to stdout arrives as a "
                       f"<monitor-event> notice; it stops when the command exits, after {timeout_ms // 1000}s, or "
                       f"with KillShell(job_id=\"{job.id}\"). stderr is not an event: read it with "
                       f"BashOutput(job_id=\"{job.id}\").")
@@ -515,13 +522,15 @@ async def _kill_shell(args: dict, ctx: ToolContext) -> str:
 
 
 _MONITOR_DESCRIPTION = (
-    "Start a command in the background (or attach to an existing running background Bash job via job_id) and get each "
-    "line it prints to stdout as an event (a <monitor-event> notice) while you keep working. Use it to be told every "
-    "time something happens: errors in a log, a file or PR changing state, build progress. Provide either 'command' or "
-    "'job_id' (not both). If you need only ONE notification when something finishes, use Bash with run_in_background "
-    "and a loop that exits when the condition is true; you are notified when that job exits. "
-    "Lines that arrive within 200 ms come in one notice. Only stdout lines are events; stderr is kept for BashOutput. "
-    f"The monitor stops when the command exits, after timeout_ms (default {MONITOR_DEFAULT_TIMEOUT_MS}, max "
+    "Watch a Background Shell Job stdout event stream: either start a shell command in the background or attach to an "
+    "existing running Background Shell Job via job_id (bg_N), and receive each stdout line as a <monitor-event> notice "
+    "while you keep working. Strictly for Background Shell Jobs (do NOT pass a subagent task_id; use Agent(action='status') "
+    "or Agent(action='stop') for Background Subagents). Use it to be told every time something happens in shell output: "
+    "errors in a log, a file or PR changing state, build progress. Provide either 'command' or 'job_id' (not both). "
+    "If you need only ONE notification when a shell job finishes, use Bash with run_in_background and a loop that exits "
+    "when the condition is true; you are notified when that job exits. Lines that arrive within 200 ms come in one notice. "
+    "Only stdout lines are events; stderr is kept for BashOutput. "
+    f"The monitor stops when the shell command exits, after timeout_ms (default {MONITOR_DEFAULT_TIMEOUT_MS}, max "
     f"{MONITOR_MAX_TIMEOUT_MS}), when it prints more than {MONITOR_RATE_LIMIT} lines in a minute, or when you stop it "
     "with KillShell. Make the command line-buffered (grep --line-buffered) and make its filter match the failure "
     "states too (errors, crashes, the process exiting), or silence will look like success. Example: "
@@ -549,9 +558,9 @@ def bash_tools() -> list[Tool]:
              obj({"job_id": {"type": "string"}}, ["job_id"]),
              _bash_output, read_only=True, auto_allow=True, defer=True, needs="Bash"),
         Tool("Monitor", _MONITOR_DESCRIPTION,
-             obj({"command": {"type": "string", "description": "Shell command; each line it prints to stdout is an event (omit when attaching via job_id)."},
-                  "job_id": {"type": "string", "description": "Existing running background Bash job id to attach this monitor to (omit when passing command)."},
-                  "description": {"type": "string", "description": "What is being watched; shown with every event."},
+             obj({"command": {"type": "string", "description": "Shell command to run as a Background Shell Job; each stdout line is an event (omit when attaching via job_id)."},
+                  "job_id": {"type": "string", "description": "Existing running Background Shell Job id (bg_N) to attach this stdout monitor stream to (omit when passing command)."},
+                  "description": {"type": "string", "description": "What is being watched in the shell stdout stream; shown with every event."},
                   "timeout_ms": {"type": "integer", "description":
                                  f"Milliseconds before the monitor is stopped (default {MONITOR_DEFAULT_TIMEOUT_MS}, "
                                  f"max {MONITOR_MAX_TIMEOUT_MS})."}}, ["description"]),

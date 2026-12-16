@@ -328,6 +328,7 @@ def project_shell_rows(
     dismissed: Any = (),
     mono_times: dict[str, tuple[float, float | None]] | None = None,
     wall_now: float | None = None,
+    pause_eviction: bool = False,
 ) -> list[Any]:
     """將 JobManager.jobs 投影為統一底部活動面板的 AgentRow（kind='shell'，long_lived=True）。"""
     import time
@@ -388,7 +389,7 @@ def project_shell_rows(
         else:
             status = FAILED
 
-        if status in (DONE, STOPPED, FAILED) and fin_m is not None and now - fin_m > DONE_VISIBLE_S:
+        if not pause_eviction and status in (DONE, STOPPED, FAILED) and fin_m is not None and now - fin_m > DONE_VISIBLE_S:
             continue
 
         elapsed = max(0.0, (fin_m if fin_m is not None else now) - start_m)
@@ -745,11 +746,14 @@ def _try_plugin_subcommand(args: argparse.Namespace, boot: BootstrapState, conso
     if parsed is None:
         return None
     sub, rest = parsed
+    from ..permission.trust import TrustStore
     from .commands import run_plugin_subcommand
 
     workdir = Path(args.workdir).expanduser().resolve() if args.workdir else Path.cwd()
+    env_trust = os.environ.get("AGENT_TRUST", "").strip().lower() in ("1", "true", "yes", "on")
+    trusted = bool(args.trust) or env_trust or TrustStore.load().is_trusted(workdir)
     boot.mark("agent_built")
-    return run_plugin_subcommand(sub, rest, console, workdir=workdir, trusted=bool(args.trust))
+    return run_plugin_subcommand(sub, rest, console, workdir=workdir, trusted=trusted)
 
 
 class _ConfigOnlyAgent:
@@ -999,6 +1003,7 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
         renderer.card_sink = screen.put_card
         renderer.on_status_stale = screen.invalidate_status
         screen.on_toggle_expand = renderer.toggle_all_cards
+        screen.on_clear_transcript = renderer.reset_cards
         renderer.agent_log_fn = agent.services.agent_registry.transcript
     interrupter = RequestInterrupter()
     router = None
@@ -1169,7 +1174,8 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
         from .commands import App, all_slash_commands, dispatch, last_assistant_text, refresh_project
         import time
 
-        from .agent_panel import agent_panel_lines, selectable_rows
+        from .activity_panel import ActivityItem, ActivityPanel, coerce_activity_item
+        from .agent_panel import FooterHysteresis
         from .task_list import task_list_lines
         from .render import status_line, task_status_bits
         from .views import window_fact
@@ -1188,7 +1194,8 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
                       workdir=str(agent.scope.workdir), mode=agent.config.mode,
                       session_id=agent.scope.session.id, resumed_messages=len(agent.scope.session.messages),
                       shell=current_shell().label,
-                      model_configured=pool.is_configured)
+                      model_configured=pool.is_configured,
+                      restricted=bool(cfg.restrict_project))
         plugin_packs = (
             agent.services.project.plugin_discovery.packs
             if agent.services.project.plugin_discovery is not None else ()
@@ -1271,34 +1278,115 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
 
             dismissed_shells: set[str] = set()
             shell_mono_times: dict[str, tuple[float, float | None]] = {}
+            footer_hysteresis = FooterHysteresis()
 
-            def _unified_rows(now: float | None = None) -> list:
+            def _unified_rows(now: float | None = None, *, pause_eviction: bool = False) -> list:
                 ts = time.monotonic() if now is None else now
                 registry = app.agent.services.agent_registry
                 lead_m = app.agent.lead_model
                 registry.attach_main(app.agent.scope.usage.root(), model=str(getattr(lead_m, "name", "") or ""))
-                reg_rows = registry.snapshot(ts)
+                reg_rows = registry.snapshot(ts, pause_eviction=pause_eviction)
                 sh_rows = project_shell_rows(
                     app.agent.services.jobs.jobs,
                     ts,
                     dismissed=dismissed_shells,
                     mono_times=shell_mono_times,
+                    pause_eviction=pause_eviction,
                 )
                 return [*reg_rows, *sh_rows]
+
+            def _activity_items(*, pause_eviction: bool = True) -> list[ActivityItem]:
+                from ..runtime.agent_registry import MAIN
+
+                rows = _unified_rows(pause_eviction=pause_eviction)
+                raw_jobs = app.agent.services.jobs.jobs
+                items: list[ActivityItem] = []
+                for row in rows:
+                    if row.name == MAIN or row.kind == MAIN:
+                        continue
+                    if row.kind == "shell":
+                        job = raw_jobs.get(row.name)
+                        monitor = getattr(job, "monitor", None) if job is not None else None
+                        proc = getattr(job, "proc", None) if job is not None else None
+                        is_mon = monitor is not None
+                        attached = bool(monitor.attached) if monitor is not None else False
+                        events_n = int(getattr(monitor, "events", 0) or 0) if monitor is not None else 0
+                        stop_reason = str(getattr(monitor, "stop_reason", "") or "") if monitor is not None else ""
+                        rc = getattr(proc, "returncode", None) if (job is not None and job.done and proc is not None) else None
+                        desc = row.description or (str(getattr(job, "command", ""))[:80] if job is not None else "")
+                        items.append(ActivityItem(
+                            id=row.id,
+                            kind="monitor" if is_mon else "shell",
+                            title=row.title,
+                            description=desc,
+                            model="",
+                            status=row.status,
+                            activity=row.activity,
+                            elapsed_s=row.elapsed_s,
+                            stoppable=row.stoppable,
+                            long_lived=True,
+                            background=True,
+                            attached_monitor=attached,
+                            is_monitor=is_mon,
+                            monitor_events=events_n,
+                            exit_code=rc,
+                            stop_reason=stop_reason,
+                        ))
+                    else:
+                        items.append(coerce_activity_item(row))
+                return items
+
+            def _activity_digest() -> tuple[int, int, tuple[str, ...], int, int]:
+                from ..runtime.agent_registry import MAIN, RUNNING
+
+                rows = _unified_rows()
+                non_main = [r for r in rows if r.name != MAIN]
+                running_agents = sum(1 for r in non_main if r.kind == "agent" and r.status == RUNNING)
+                running_shells = app.agent.services.jobs.live_count()
+                transient_tags = tuple(sorted({r.kind for r in non_main if not r.long_lived and r.status == RUNNING}))
+                return (running_agents, running_shells, transient_tags, len(non_main), footer_hysteresis.held_rows)
+
+            def _build_footer(width: int, selected: str | None, pause_fade: bool) -> list[Text]:
+                now = time.monotonic()
+                rows = _unified_rows(now, pause_eviction=pause_fade)
+                return footer_hysteresis.render(
+                    rows,
+                    width,
+                    now=now,
+                    selected=selected,
+                    pause_fade=pause_fade,
+                )
+
+            def _footer_selectable(selected: str | None, pause_fade: bool) -> list:
+                now = time.monotonic()
+                rows = _unified_rows(now, pause_eviction=pause_fade)
+                return footer_hysteresis.selectable_rows(
+                    rows,
+                    now,
+                    selected=selected,
+                    pause_fade=pause_fade,
+                )
+
+            def _reset_footer() -> None:
+                footer_hysteresis.reset()
 
             def _build_status() -> Text | None:
                 from ..runtime.agent_registry import MAIN, RUNNING
 
                 tasks = _get_tasks()
                 bits = task_status_bits(console, tasks) if tasks is not None else None
-                if interrupter.request is not None and bits and len(bits) == 1 and bits[0].plain == "idle":
-                    bits = [Text("處理中", style="cyan")]
                 comp = app.agent.effective_compaction()
                 rows = _unified_rows()
                 non_main = [r for r in rows if r.name != MAIN]
                 running_agents = sum(1 for r in non_main if r.kind == "agent" and r.status == RUNNING)
                 running_shells = app.agent.services.jobs.live_count()
                 running_activities = sum(1 for r in non_main if not r.long_lived and r.status == RUNNING)
+                transient_tags = sorted({r.kind for r in non_main if not r.long_lived and r.status == RUNNING})
+                if bits and len(bits) == 1 and bits[0].plain == "idle":
+                    if interrupter.request is not None:
+                        bits = [Text("處理中", style="cyan")]
+                    elif running_agents > 0 or running_shells > 0:
+                        bits = [Text("背景執行中", style="cyan")]
                 return status_line(
                     console,
                     task_bits=bits,
@@ -1313,32 +1401,24 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
                     shells=running_shells,
                     activities=running_activities,
                     panel_rows=len(non_main),
+                    activity_tags=transient_tags,
                     reserved_cells=screen.status_reserved_cells if screen is not None else 0,
                 )
 
-            def _shells_by_agent() -> dict[str, int]:
-                shells: dict[str, int] = {}
-                for job in app.agent.services.jobs.jobs.values():
-                    if not job.done:
-                        key = "main" if job.agent == "lead" else job.agent
-                        shells[key] = shells.get(key, 0) + 1
-                return shells
-
-            def _build_panel(width: int, selected: str | None = None) -> list[Text]:
-                return agent_panel_lines(_unified_rows(), width, shells=_shells_by_agent(), selected=selected)
-
-            def _panel_rows() -> list:
-                return selectable_rows(_unified_rows(), _shells_by_agent())
-
-            def _stop_bg_row(name: str) -> bool:
+            def _stop_bg_row(name: str) -> tuple[bool, str]:
                 job = app.agent.services.jobs.jobs.get(name)
                 if job is not None:
                     if job.done:
-                        return False
+                        return False, f"{name} 已經結束"
                     job.notify = False
                     job.tree.kill()
-                    return True
-                return app.agent.services.agent_registry.stop(name)
+                    return True, f"已中止背景 Shell {name}"
+                reg = app.agent.services.agent_registry
+                if reg.cancel_activity(name):
+                    return True, f"已停止 {name}"
+                if reg.stop(name):
+                    return True, f"已停止 {name}"
+                return False, f"無法停止 {name}（可能已結束）"
 
             def _clear_bg_row(name: str) -> None:
                 job = app.agent.services.jobs.jobs.get(name)
@@ -1354,6 +1434,21 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
                     raw = job.output.replace("\r\n", "\n").replace("\r", "\n")
                     return raw.splitlines() if raw else ["（尚無輸出內容）"]
                 return app.agent.services.agent_registry.transcript(name)
+
+            def _open_activity_viewer(
+                initial_id: str | None = None,
+                initial_subview: str = "list",
+            ) -> ActivityPanel:
+                subview = "detail" if initial_subview == "detail" else "list"
+                return ActivityPanel(
+                    fetch_items=lambda: _activity_items(pause_eviction=True),
+                    fetch_log=_log_bg_row,
+                    stop_item=_stop_bg_row,
+                    clear_item=_clear_bg_row,
+                    detach_monitor=app.agent.services.jobs.detach_monitor,
+                    initial_id=initial_id,
+                    initial_subview=subview,
+                )
 
             tasks_all_done_since: float | None = None
             tasks_done_dismissed = False
@@ -1382,13 +1477,11 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
                 renderer.status_fn = _build_status
             else:
                 screen.status_fn = _build_status
-                screen.panel_fn = _build_panel
-                screen.panel_snapshot_fn = lambda: (_unified_rows(), _shells_by_agent())
-                screen.agents_fn = _panel_rows
-                screen.agent_stop = _stop_bg_row
-                screen.activity_cancel = app.agent.services.agent_registry.cancel_activity
-                screen.agent_clear = _clear_bg_row
-                screen.agent_log = _log_bg_row
+                screen.activity_digest_fn = _activity_digest
+                screen.footer_fn = _build_footer
+                screen.footer_selectable_fn = _footer_selectable
+                screen.on_reset_footer = _reset_footer
+                screen.on_open_activity_viewer = _open_activity_viewer
                 screen.task_fn = _build_tasks
 
         def _task_was_interrupted(task: asyncio.Task) -> bool:
@@ -1449,7 +1542,6 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
             if text.strip():
                 agent.services.agent_registry.clear_failed_system_activities()
                 if screen is not None:
-                    screen.invalidate_panel()
                     screen.invalidate_status()
             task = await run_interruptible(run_once(text, agent, renderer, can_use_tool))
             interrupted = task.cancelled()
@@ -1512,7 +1604,10 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
         wake = IdleWake(
             has_notices=lambda: agent.services.jobs.has_notices(agent.scope.name)
             or agent.services.background_tasks.has_notices(agent.scope.task_owner),
-            has_draft=router.has_draft, notify=lambda msg: console.print(Text(msg, style="dim")))
+            has_draft=router.has_draft,
+            notify=lambda msg: console.print(Text(msg, style="dim")),
+            is_blocked=(lambda: screen.panel is not None or screen.in_footer) if screen is not None else None,
+        )
         while True:
             if interactive_tty:
                 _invalidate_tasks()

@@ -46,6 +46,11 @@ def _has_prompt_toolkit() -> bool:
     return importlib.util.find_spec("prompt_toolkit") is not None
 
 
+def format_choice_prefix(index_1based: int, key: str) -> str:
+    """Avoid duplicate `1. [1]` when a choice's key already matches its 1-based ordinal."""
+    return f"{index_1based}." if key == str(index_1based) else f"{index_1based}. [{key}]"
+
+
 def _match_choice(raw: str, choices: list[Choice], *, default: str | None, allow_free_text: bool) -> str | None:
     ans = raw.strip()
     if not ans:
@@ -526,7 +531,8 @@ class InputRouter:
                 pointer = "❯ " if i == state["idx"] and not state["free_mode"] else "  "
                 style = "reverse" if i == state["idx"] and not state["free_mode"] else ""
                 desc = f" — {ch.description}" if ch.description else ""
-                frags.append((style, f"{pointer}{i + 1}. [{ch.key}] {ch.label}{desc}\n"))
+                prefix = format_choice_prefix(i + 1, ch.key)
+                frags.append((style, f"{pointer}{prefix} {ch.label}{desc}\n"))
             if allow_free_text:
                 if state["free_mode"]:
                     frags += [("bold", "❯ "), *field_fragments(free, CHOICE_PLACEHOLDER, caret=True)]
@@ -620,6 +626,10 @@ class InputRouter:
             if allow_free_text and data == ":":
                 enter_free(event)                 # 和 Tab 一樣只是跳過去，: 不算進文字
                 return
+            if data.isdigit() and len(choices) > 9:
+                if allow_free_text:
+                    enter_free(event, data)
+                return
             matched = _match_choice(data, choices, default=None, allow_free_text=False)
             if matched is not None:
                 state["result"] = matched
@@ -679,7 +689,8 @@ class InputRouter:
             if prompt:
                 self.console.print(Text(prompt))
             for i, ch in enumerate(choices, 1):
-                line = Text(f"  {i}. [{ch.key}] {ch.label}")
+                prefix = format_choice_prefix(i, ch.key)
+                line = Text(f"  {prefix} {ch.label}")
                 if ch.description:
                     line.append(f" — {ch.description}", style="dim")
                 if default is not None and (

@@ -1,6 +1,7 @@
-"""輸入框下面的統一 Background Activity 面板：子代理、背景 Shell 與短促系統活動共用同一檢視。
+"""輸入框下方（狀態列之下）的長任務即時面板：只顯示主代理與長駐背景工作（Background Subagent、Background Shell Job）。
 
-agent_panel_lines 與 resolve_focus 是純函式：畫面、時脈、取資料都在呼叫端。"""
+短促系統活動（memory、classifier、recall、hook、summary）留在單行狀態列與 Ctrl+G 檢視器，不進入底部面板。
+FooterHysteresis 採兩階段防抖動狀態機（完成列 5 秒淡出 + 高度延後 10 秒收縮），純函式與狀態皆由呼叫端注入時脈。"""
 from __future__ import annotations
 
 import time
@@ -22,8 +23,9 @@ from ..runtime.agent_registry import (
 )
 from .theme import current_theme
 
+DONE_FADE_S = 5.0       # 已結束長任務列淡出延遲（秒）
+HEIGHT_HOLD_S = 10.0    # 列數減少後保留空白高度的延遲（秒），避免連續子代理造成畫面跳動
 MAX_ROWS = 5            # 含 main；超過的列收成「+N」
-IDLE_COLLAPSE_OVER = 3  # 閒置 agent 超過這個數就收成一列
 INDENT = "  "
 POINTER = "❯ "
 GAP = 2                 # 左右兩塊之間至少留的空格
@@ -61,6 +63,14 @@ def _row_long_lived(row: Any) -> bool:
     return bool(getattr(row, "long_lived", kind not in SYSTEM_ACTIVITY_KINDS))
 
 
+def _is_footer_row(row: Any) -> bool:
+    """底部即時面板只顯示 main 與長任務（agent、shell），排除所有短促系統活動。"""
+    kind = _row_kind(row)
+    if row.name == MAIN or kind == MAIN:
+        return True
+    return kind in LONG_LIVED_KINDS and kind not in SYSTEM_ACTIVITY_KINDS
+
+
 def _row_finished_at(row: Any) -> float | None:
     return getattr(row, "finished_at", None)
 
@@ -91,15 +101,18 @@ def _activity(row: AgentRow, shells: int) -> str:
     if row.status != RUNNING:
         base = {DONE: "完成", FAILED: "失敗", STOPPED: "已停止"}.get(row.status, "")
         if row.activity:
-            return row.activity if not base or row.activity.startswith(base) else f"{base}{SEP}{row.activity}"
+            return row.activity if not base or row.activity.startswith(base) else f"{base}（{row.activity}）"
         return base
-    if shells and _row_kind(row) == "agent" and row.activity in ("", "執行 Bash"):
+    kind = _row_kind(row)
+    if shells and kind == "agent" and row.activity in ("", "執行 Bash"):
         return f"等待 {shells} 個 shell"
-    return row.activity
-
-
-def _is_idle(row: Any, shells: int) -> bool:
-    return _row_kind(row) == "agent" and row.status == RUNNING and row.name != MAIN and not _activity(row, shells)
+    if row.activity:
+        return row.activity
+    if row.name != MAIN and kind == "agent":
+        return "思考中"
+    if row.name != MAIN and kind == "shell":
+        return "執行中"
+    return ""
 
 
 def _stats(row: AgentRow, level: int) -> str:
@@ -146,18 +159,20 @@ def _line(row: AgentRow, shells: int, name_w: int, width: int, level: int,
     prefix.append(POINTER if selected else INDENT, style=f"bold {theme.accent}")
     prefix.append(glyph, style=style)
     prefix.append(" ")
-    prefix.append(label, style="bold" if is_main else "")
+    prefix.append(label, style="bold" if is_main else ("" if row.status == RUNNING else "dim"))
 
     extra: list[str] = []
     if not is_main and _row_kind(row) == "agent" and row.model and row.title and row.title != row.name and row.title != row.model:
         extra.append(row.title)
     act = _activity(row, shells)
-    if act:
+    if act and row.status == RUNNING:
         extra.append(act)
     if level < 2 and row.description and not is_main:
         extra.append(row.description)
     if level < 1 and not is_main:
         extra.append(_since(row))
+    if act and row.status != RUNNING:
+        extra.append(act)
 
     right = Text(_stats(row, level), style=theme.muted, no_wrap=True)
     room = max(1, width - right.cell_len - GAP)
@@ -229,31 +244,25 @@ def _plan(
     shells: Mapping[str, int],
     *,
     selected: str | None = None,
-) -> tuple[list[AgentRow], list[AgentRow], bool, int]:
-    """（顯示的列含 main, 被收成「N 個閒置 agent」的列, 有沒有收, 被 +N 擠掉的數量）。"""
-    main = [r for r in rows if r.name == MAIN][:1]
-    others = [r for r in rows if r.name != MAIN]
-    idle = [r for r in others if _is_idle(r, shells.get(r.name, 0)) and r.name != selected]
-    want_collapse = len(idle) > IDLE_COLLAPSE_OVER
-    idle_set = {r.name for r in idle} if want_collapse else set()
-    candidates = [r for r in others if r.name not in idle_set]
+) -> tuple[list[AgentRow], int]:
+    """回傳（顯示的列含 main, 被 +N 擠掉的數量）。只保留 main 與長任務（agent、shell）。"""
+    del shells
+    filtered = [r for r in rows if _is_footer_row(r)]
+    main = [r for r in filtered if r.name == MAIN or _row_kind(r) == MAIN][:1]
+    others = [r for r in filtered if r.name != MAIN and _row_kind(r) != MAIN]
 
     budget = max(0, MAX_ROWS - len(main))
-    entries: list[tuple[tuple[int, int, float, int], str, int]] = [
-        (_overflow_priority(r, idx, selected=selected), "row", idx)
-        for idx, r in enumerate(candidates)
+    entries: list[tuple[tuple[int, int, float, int], int]] = [
+        (_overflow_priority(r, idx, selected=selected), idx)
+        for idx, r in enumerate(others)
     ]
-    if want_collapse:
-        entries.append(((2, 1, 0.0, len(candidates)), "idle", -1))
-
     entries.sort(key=lambda item: item[0])
     chosen = entries[:budget]
-    picked_indices = {idx for _, tag, idx in chosen if tag == "row"}
-    collapsed = any(tag == "idle" for _, tag, _ in chosen)
+    picked_indices = {idx for _, idx in chosen}
 
-    shown = main + [r for idx, r in enumerate(candidates) if idx in picked_indices]
-    hidden = (len(candidates) - len(picked_indices)) + (0 if collapsed else len(idle_set))
-    return shown, (idle if collapsed else []), collapsed, hidden
+    shown = main + [r for idx, r in enumerate(others) if idx in picked_indices]
+    hidden = len(others) - len(picked_indices)
+    return shown, hidden
 
 
 def selectable_rows(
@@ -262,8 +271,8 @@ def selectable_rows(
     *,
     selected: str | None = None,
 ) -> list[AgentRow]:
-    """面板上看得到、鍵盤選得到的列（不含 main，也不含被收起來的）。"""
-    return [r for r in _plan(rows, shells or {}, selected=selected)[0] if r.name != MAIN]
+    """面板上看得到、鍵盤選得到的長任務列（不含 main，也不含短促系統活動）。"""
+    return [r for r in _plan(rows, shells or {}, selected=selected)[0] if r.name != MAIN and _row_kind(r) != MAIN]
 
 
 def resolve_focus(
@@ -274,7 +283,7 @@ def resolve_focus(
     prev_order: Sequence[str] = (),
 ) -> str | None:
     """穩定 ID 焦點解析：
-    - selected 仍在可選清單時鎖定原 ID（不受無關列插入或 3s 自動收起影響）。
+    - selected 仍在可選清單時鎖定原 ID。
     - selected 消失時依 prev_order 決定性移往下一個可選 ID（沒有則往前，最後退回首列或 None）。"""
     if selected is None:
         return None
@@ -298,12 +307,13 @@ def resolve_focus(
 
 def agent_panel_lines(rows: Sequence[AgentRow], width: int, *, shells: Mapping[str, int] | None = None,
                       selected: str | None = None) -> list[Text]:
-    """rows 是統一背景活動快照（main 在最前）。只要有任何非 main 列（子代理、背景 Shell、系統活動）即顯示，
-    完全沒有非 main 列時才回傳 []（整個面板隱藏）。"""
-    if not any(r.name != MAIN for r in rows):
+    """rows 是背景活動快照（main 在最前）。只顯示長任務（agent、shell）；
+    完全沒有非 main 長任務列時回傳 []。"""
+    filtered = [r for r in rows if _is_footer_row(r)]
+    if not any(r.name != MAIN and _row_kind(r) != MAIN for r in filtered):
         return []
     shells = shells or {}
-    shown, idle, collapsed, hidden = _plan(rows, shells, selected=selected)
+    shown, hidden = _plan(filtered, shells, selected=selected)
     width = max(20, width)
 
     def build(level: int) -> tuple[list[Text], bool]:
@@ -313,10 +323,6 @@ def agent_panel_lines(rows: Sequence[AgentRow], width: int, *, shells: Mapping[s
             line, cut = _line(r, shells.get(r.name, 0), name_w, width, level, selected=r.name == selected)
             out.append(line)
             cuts = cuts or cut
-        if collapsed:
-            idle_line = Text(f"{INDENT}◯ {len(idle)} 個閒置 agent", style="dim", no_wrap=True)
-            _truncate_text(idle_line, width)
-            out.append(idle_line)
         if hidden > 0:
             more_line = Text(f"{INDENT}+{hidden}", style="dim", no_wrap=True)
             _truncate_text(more_line, width)
@@ -328,3 +334,126 @@ def agent_panel_lines(rows: Sequence[AgentRow], width: int, *, shells: Mapping[s
         if not cut:
             return lines
     return build(LEVELS - 1)[0]
+
+
+class FooterHysteresis:
+    """底部即時長任務面板的兩階段防抖動狀態機（純狀態機，時脈由呼叫端傳入）。
+
+    Stage 1（DONE_FADE_S = 5.0s）：已結束的長任務列保持暗色顯示 5 秒後淡出。
+    Stage 2（HEIGHT_HOLD_S = 10.0s）：實際列數減少時保留原本高度並以空白列補齊 10 秒，
+    若期間有新子代理啟動直接沿用原高度零抖動，逾時後才平滑收縮。"""
+
+    def __init__(
+        self,
+        *,
+        done_fade_s: float = DONE_FADE_S,
+        height_hold_s: float = HEIGHT_HOLD_S,
+    ) -> None:
+        self._done_fade_s = max(0.0, float(done_fade_s))
+        self._height_hold_s = max(0.0, float(height_hold_s))
+        self.held_rows: int = 0
+        self._shrink_due_at: float | None = None
+        self._done_seen_at: dict[str, float] = {}
+        self._faded: set[str] = set()
+
+    def reset(self) -> None:
+        """立即清除保留高度與淡出計時（例如 /clear 時呼叫）。"""
+        self.held_rows = 0
+        self._shrink_due_at = None
+        self._done_seen_at.clear()
+        self._faded.clear()
+
+    def _finished_at(self, row: Any, now: float) -> float:
+        fin = _row_finished_at(row)
+        if fin is not None:
+            return float(fin)
+        seen = self._done_seen_at.get(row.name)
+        if seen is None:
+            self._done_seen_at[row.name] = now
+            return now
+        return seen
+
+    def visible_rows(
+        self,
+        rows: Sequence[AgentRow],
+        now: float,
+        *,
+        selected: str | None = None,
+        pause_fade: bool = False,
+    ) -> list[AgentRow]:
+        """保留 main 與符合條件的長任務列：執行中、被鍵盤選中、暫停淡出，或結束未滿 DONE_FADE_S。"""
+        present_done: set[str] = set()
+        main_rows: list[AgentRow] = []
+        non_main: list[AgentRow] = []
+        for r in rows:
+            if not _is_footer_row(r):
+                continue
+            if r.name == MAIN or _row_kind(r) == MAIN:
+                if not main_rows:
+                    main_rows.append(r)
+                continue
+            if r.status == RUNNING:
+                self._done_seen_at.pop(r.name, None)
+                self._faded.discard(r.name)
+                non_main.append(r)
+                continue
+            present_done.add(r.name)
+            fin = self._finished_at(r, now)
+            if r.name in self._faded and r.name != selected:
+                continue
+            if r.name == selected or pause_fade or (now - fin) < self._done_fade_s:
+                non_main.append(r)
+            else:
+                self._faded.add(r.name)
+        for stale in [k for k in self._done_seen_at if k not in present_done]:
+            del self._done_seen_at[stale]
+        self._faded &= present_done
+        return [*main_rows, *non_main]
+
+    def selectable_rows(
+        self,
+        rows: Sequence[AgentRow],
+        now: float,
+        *,
+        shells: Mapping[str, int] | None = None,
+        selected: str | None = None,
+        pause_fade: bool = False,
+    ) -> list[AgentRow]:
+        """回傳目前底部面板可見且可由鍵盤選取的長任務列（不含 main、不含已淡出列、不含短促系統活動）。"""
+        vis = self.visible_rows(rows, now, selected=selected, pause_fade=pause_fade)
+        if not any(r.name != MAIN and _row_kind(r) != MAIN for r in vis):
+            return []
+        shown, _ = _plan(vis, shells or {}, selected=selected)
+        return [r for r in shown if r.name != MAIN and _row_kind(r) != MAIN]
+
+    def render(
+        self,
+        rows: Sequence[AgentRow],
+        width: int,
+        *,
+        now: float,
+        shells: Mapping[str, int] | None = None,
+        selected: str | None = None,
+        pause_fade: bool = False,
+    ) -> list[Text]:
+        """產出底部面板各列，並套用 Stage 2 高度保留（不足 held_rows 時補空 Text("") 列）。"""
+        vis = self.visible_rows(rows, now, selected=selected, pause_fade=pause_fade)
+        if any(r.name != MAIN and _row_kind(r) != MAIN for r in vis):
+            content_lines = agent_panel_lines(vis, width, shells=shells, selected=selected)
+        else:
+            content_lines = []
+
+        if len(content_lines) >= self.held_rows:
+            self.held_rows = len(content_lines)
+            self._shrink_due_at = None
+        elif not pause_fade:
+            if self._shrink_due_at is None:
+                self._shrink_due_at = now + self._height_hold_s
+            if now >= self._shrink_due_at:
+                self.held_rows = len(content_lines)
+                self._shrink_due_at = None
+
+        pad_count = max(0, self.held_rows - len(content_lines))
+        if pad_count:
+            return [*content_lines, *(Text("") for _ in range(pad_count))]
+        return content_lines

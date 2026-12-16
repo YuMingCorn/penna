@@ -72,7 +72,7 @@ def test_clear_leaves_no_old_transcript_card_or_scrollback_on_screen_or_in_the_e
     work.mkdir()
     (work / "notes.txt").write_text("alpha\nbeta\n" * 12, encoding="utf-8")
     long_reply = "\n".join(f"ALPHA line {i:02d} of the long reply" for i in range(60))      # taller than the screen
-    old_text = ("ALPHA", "Read(", "go read it", "Welcome to penna", "已載入")
+    old_text = ("ALPHA", "Read(", "go read it", "已載入")
 
     def assert_old_content_is_gone(term, when: str) -> None:
         screen = term.screen_text()
@@ -90,11 +90,13 @@ def test_clear_leaves_no_old_transcript_card_or_scrollback_on_screen_or_in_the_e
             run_command(term, "/clear", "已清空畫面與對話上下文", echo=False)       # typed while the view is scrolled up
             term.wait_stable(0.5)
             assert_old_content_is_gone(term, "right after /clear")
+            assert "Welcome to penna" in term.screen_text(), f"welcome banner missing right after /clear\n{term.dump()}"
             assert not any("↑ 第" in row for row in term.screen_lines()), "the view is still scrolled"
             term.send(CTRL_O)                                              # Ctrl+O would draw old cards again
             term.send(PGUP)
             term.wait_stable(0.5)
             assert_old_content_is_gone(term, "after Ctrl+O and PgUp")
+            assert "Welcome to penna" in term.screen_text(), f"welcome banner missing after Ctrl+O/PgUp\n{term.dump()}"
 
             ask(term, "second question")
             assert locate(term, "Fresh start.") is not None, term.dump()
@@ -103,6 +105,7 @@ def test_clear_leaves_no_old_transcript_card_or_scrollback_on_screen_or_in_the_e
             term.send(CTRL_D * 2)
             assert term.wait_exit(30) == 0
             replay = ANSI.sub("", term.raw[term.raw.rfind(ALT_SCREEN_OFF):])
+            assert "Welcome to penna" in replay
             assert "Fresh start." in replay
             assert not [piece for piece in old_text if piece in replay], "the exit replay prints the cleared transcript"
 
@@ -224,8 +227,9 @@ def head_colors(tmp_path_factory) -> dict[str, str]:
     script = [use("Read", {"file_path": "notes.txt"}),
               use("Write", {"file_path": "out.txt", "content": "hello"}),
               use("TaskCreate", {"subject": "Squeeze the lemons"}),
-              use("Agent", {"description": "count the lemons", "prompt": "Count the lemons in notes.txt."}),
+              use("Agent", {"description": "count the lemons", "prompt": "Count the lemons in notes.txt.", "background": False}),
               say("There are no lemons in notes.txt."),                      # the sub-agent's own reply
+              use("Agent", {"action": "status"}),
               say("Everything is done.")]
     with TuiModelServer(script) as server:
         with open_tui(work, server) as term:

@@ -642,7 +642,8 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
             wal.log("subagent_started", name=name, tool_call_id=tctx.tool_call_id, mode=mode, background=True,
                     session=child.scope.session.id)
             tctx.send(ev.SubagentSpawned(name=name, title=title, description=f"{desc} (background {rec.id})",
-                                            model=model_name, background=True, label=desc))
+                                            model=model_name, background=True, label=desc,
+                                            tool_call_id=tctx.tool_call_id))
             wt_info = f", worktree={wt.workdir}, branch={wt.branch}" if wt is not None else ""
             lines = [f"[subagent {name} started in background: task_id={rec.id}, state={rec.state}{wt_info}]"]
             if note:
@@ -682,7 +683,8 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
 
         try:
             async with scope.subagent_slots:
-                tctx.send(ev.SubagentSpawned(name=name, title=title, description=desc, model=model_name, label=desc))
+                tctx.send(ev.SubagentSpawned(name=name, title=title, description=desc, model=model_name, label=desc,
+                                             tool_call_id=tctx.tool_call_id))
                 wal.log("subagent_started", name=name, tool_call_id=tctx.tool_call_id, mode=mode, background=False,
                         session=child.scope.session.id)
                 entry = registry.start(name, title=title, description=desc, model=model_name, usage=child.scope.usage)
@@ -761,6 +763,7 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
                     entry.background = True
                     entry.stop = lambda: runner.kill(rec.id)
                     entry.ended = lambda: (None if not rec.done else STOPPED if rec.state == "killed" else FAILED)
+                    tctx.send(ev.SubagentBackgrounded(name=name, tool_call_id=tctx.tool_call_id))
                     promoted_rec.append(rec)
                     promote_event.set()
                     return rec.id

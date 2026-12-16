@@ -16,6 +16,7 @@ class IdleWake:
     has_notices: Callable[[], bool]
     has_draft: Callable[[], bool]
     notify: Callable[[str], None]
+    is_blocked: Callable[[], bool] | None = None
     limit: int = MAX_AUTO_WAKES
     poll_s: float = POLL_S
     streak: int = 0
@@ -23,6 +24,8 @@ class IdleWake:
 
     def ready(self) -> bool:
         if not self.has_notices() or self.has_draft():
+            return False
+        if self.is_blocked is not None and self.is_blocked():
             return False
         if self.streak >= self.limit:
             if not self.capped:   # tell the user once; they keep the notices until they type something

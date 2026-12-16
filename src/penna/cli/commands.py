@@ -406,18 +406,6 @@ def cmd_select(app: App, args: str) -> Result:
     return Result()
 
 
-@command("/bg", "", "將前景執行中的子代理轉入背景（同 F4 / Ctrl+B）", "general")
-def cmd_bg(app: App, args: str) -> Result:
-    bg_fn = getattr(app.agent, "background_foreground_subagents", None)
-    promoted = list(bg_fn() or ()) if callable(bg_fn) else []
-    if promoted:
-        ids = "、".join(promoted)
-        app.console.print(Text(f"已將前景子代理轉為背景：{ids}", style="cyan"), soft_wrap=True)
-    else:
-        app.console.print(Text("目前沒有執行中的前景子代理", style="dim"))
-    return Result()
-
-
 @command("/approve", "", "展開待核准的背景子代理權限請求（同 Alt+A）", "perm")
 def cmd_approve(app: App, args: str) -> Result:
     screen = _active_screen(app)
@@ -673,11 +661,47 @@ async def cmd_clear(app: App, args: str) -> Result | None:
     app.agent.discard_sidecar("/clear")   # 背景摘要寫的是剛清掉的那段
     app.agent.refresh_system_prompt()   # 訊息清空：前綴快取本來就要重來，下一次請求換新的系統提示（新的記憶索引）
     app.agent.scope.usage.reset()
+    reset_cards = getattr(app.renderer, "reset_cards", None)
+    if callable(reset_cards):
+        reset_cards()
     screen = getattr(app.input_layer, "screen", None)
     if screen is not None:
-        screen.clear_transcript()            # 全螢幕：畫面上的舊內容一起清掉，只留下面這一行
+        screen.clear_transcript()            # 全螢幕：畫面上的舊內容一起清掉，再重繪歡迎畫面
     else:
         app.console.rule(style="dim")        # 一般終端機清不掉捲動紀錄：畫一條分隔線，線以上是已經清掉的對話
+    from .. import __version__
+    from ..tools.shell import current_shell
+    from .banner import print_welcome
+    from .views import effective_window, window_fact
+
+    pool = getattr(app.agent.services, "model_pool", None)
+    configured = bool(getattr(pool, "is_configured", True)) if pool is not None else True
+    active_lead = getattr(app.agent, "lead_model", None) or getattr(app.agent.scope, "model", None)
+    model_name = str(getattr(active_lead, "name", "") or getattr(app.cfg, "model", "") or "")
+    base_url = str(getattr(active_lead, "base_url", "") or getattr(app.cfg, "base_url", "") or "")
+    try:
+        fact = window_fact(app.agent)
+    except Exception:  # noqa: BLE001
+        fact = None
+    try:
+        ctx_tokens = effective_window(app.agent, app.cfg) if configured else 0
+    except Exception:  # noqa: BLE001
+        ctx_tokens = 0
+    print_welcome(
+        app.console,
+        version=__version__,
+        model=model_name,
+        base_url=base_url,
+        context_tokens=ctx_tokens,
+        context_source=fact.label if fact else "",
+        workdir=str(app.agent.scope.workdir),
+        mode=app.agent.config.mode,
+        session_id=app.agent.scope.session.id,
+        resumed_messages=0,
+        shell=current_shell().label,
+        model_configured=configured,
+        restricted=bool(getattr(app.cfg, "restrict_project", False)),
+    )
     app.console.print("已清空畫面與對話上下文")
     for e in await app.agent.begin_session("clear"):
         app.renderer.handle(e)
@@ -2546,85 +2570,6 @@ async def cmd_memory(app: App, args: str) -> Result | None:
     return Result(error=True)
 
 
-def _job_panel_snapshots(jobs_mgr: Any) -> list[Any]:
-    from .jobs_panel import JobSnapshot as PanelJobSnapshot
-
-    now = time.time()
-    raw_jobs = getattr(jobs_mgr, "jobs", {}) or {}
-    out = []
-    for snap in jobs_mgr.list_jobs(include_finished=True, tail_lines=200):
-        job = raw_jobs.get(snap.job_id)
-        monitor = getattr(job, "monitor", None) if job is not None else None
-        end = snap.finished_at if snap.finished_at is not None else now
-        elapsed_s = max(0.0, float(end - snap.started_at)) if snap.started_at else 0.0
-        output = str(getattr(job, "output", "")) if job is not None else "\n".join(snap.tail_lines)
-        out.append(PanelJobSnapshot(
-            job_id=snap.job_id,
-            kind="monitor" if snap.is_monitor else "shell",
-            command=snap.command,
-            description=snap.description,
-            running=snap.running,
-            exit_code=snap.exit_code,
-            elapsed_s=elapsed_s,
-            output=output,
-            events=int(getattr(monitor, "events", 0) or 0),
-            stop_reason=str(getattr(monitor, "stop_reason", "") or ""),
-            agent=snap.agent,
-            attached=snap.attached,
-        ))
-    return out
-
-
-@command("/jobs", "", "即時檢視與管理背景作業與 Monitor 串流", "info")
-async def cmd_jobs(app: App, args: str) -> Result | None:
-    from ..utils.humanize import format_duration
-
-    jobs_mgr = app.agent.services.jobs
-    opener = getattr(app.input_layer, "open_panel", None)
-    if opener is not None and _can_prompt(app):
-        from .jobs_panel import JobsPanel
-
-        def _kill(job_id: str) -> tuple[bool, str]:
-            msg = jobs_mgr.kill(job_id)
-            ok = msg.startswith("Killed ")
-            return ok, (f"已中止背景作業 {job_id}" if ok else msg)
-
-        panel = JobsPanel(
-            fetch_jobs=lambda: _job_panel_snapshots(jobs_mgr),
-            kill_job=_kill,
-            detach_monitor=jobs_mgr.detach_monitor,
-        )
-        if await opener(panel):
-            return Result()
-
-    c = app.console
-    snaps = _job_panel_snapshots(jobs_mgr)
-    if not snaps:
-        c.print("目前沒有背景作業或監控串流")
-        return Result()
-    rows = []
-    for s in snaps:
-        kind = "Monitor" if s.kind == "monitor" else "Shell"
-        if s.running:
-            status = Text("執行中", style="green")
-        elif s.stop_reason:
-            status = Text(f"已停止 ({s.stop_reason})", style="yellow")
-        elif s.exit_code == 0:
-            status = Text("已結束 (0)", style="dim")
-        elif s.exit_code is not None:
-            status = Text(f"已結束 ({s.exit_code})", style="red")
-        else:
-            status = Text("已結束", style="dim")
-        tail_lines = [ln.strip() for ln in s.output.splitlines() if ln.strip()]
-        tail = _one_line_snippet(tail_lines[-1], 60) if tail_lines else "—"
-        summary = _one_line_snippet(s.description or s.command or "(無指令)", 48)
-        rows.append([s.job_id, kind, status, format_duration(s.elapsed_s), summary, tail])
-    c.print(section(c, f"背景作業與監控（{len(snaps)} 項）",
-                    data_table(["ID", "類型", "狀態", "時間", "指令／說明", "最新輸出"], rows,
-                               align="left", wrap_columns=(4, 5))))
-    return Result()
-
-
 _SOURCE_LABELS = {
     "project": "專案端",
     "personal": "個人端",
@@ -3372,17 +3317,18 @@ def cmd_hooks(app: App, args: str) -> Result | None:
 
 @command("/agents", "", "列出已載入的具名子 agent（名稱、來源、說明）與載入問題", "config")
 def cmd_agents(app: App, args: str) -> Result | None:
+    refresh_project(app)
     c, defs = app.console, app.agent.services.agent_defs
     if defs is None or not (defs.agents or defs.errors):
         c.print("沒有任何具名 agent（放在 ~/.penna/agents 或 <專案>/.penna/agents 的 <名稱>.md，"
-                "frontmatter 要有 name 與 description）")
+                "frontmatter 要有 description，name 缺省時使用檔名）")
         return Result()
     if defs.agents:
         labels = {"builtin": "內建", "user": "使用者", "project": "專案", "plugin": "外掛套件"}
         rows = [[a.name, labels.get(a.source, a.source), a.description] for a in (defs.agents[n] for n in defs.names())]
         c.print(section(c, f"具名 agent（{len(rows)} 個）",
                         data_table(["名稱", "來源", "說明"], rows, align="left", wrap_columns=(2,)),
-                        subtitle="Agent 工具的 subagent_type 參數用名稱呼叫 · 改了檔案要重新啟動 penna"))
+                        subtitle="Agent 工具的 subagent_type 參數用名稱呼叫 · 已自動熱重載"))
     for err in defs.errors:
         c.print(Text(f"載入問題：{err}", style="yellow"), soft_wrap=True)
     return Result()
@@ -3466,49 +3412,6 @@ async def cmd_theme(app: App, args: str) -> Result | None:
     app.console.print(Text(f"已切換 TUI 主題為 {th.name}（{th.label}）", style=f"bold {th.accent}"))
     app.console.print(Text(ch.message, style="dim" if ch.style == "green" else ch.style), soft_wrap=True)
     return Result()
-
-
-@command("/menu", "", "開啟互動指令選單", "general")
-async def cmd_menu(app: App, args: str) -> Result:
-    grouped: list[tuple[str, list[Cmd]]] = []
-    seen: dict[str, list[Cmd]] = {}
-    for c in COMMANDS:
-        if c.name == "/menu":
-            continue
-        if c.group not in seen:
-            seen[c.group] = []
-            grouped.append((c.group, seen[c.group]))
-        seen[c.group].append(c)
-
-    if app.input_layer is None:
-        for group, cmds in grouped:
-            label = GROUP_LABELS.get(group, group)
-            app.console.print(Text(f"[{label}]", style="bold"))
-            for c in cmds:
-                cmd_str = f"{c.name} {c.args}".strip()
-                app.console.print(f"  {cmd_str:<20} {c.desc}", soft_wrap=True)
-        return Result()
-
-    from .input_layer import Choice
-
-    choices: list[Choice] = []
-    idx = 1
-    for group, cmds in grouped:
-        label = GROUP_LABELS.get(group, group)
-        for c in cmds:
-            cmd_label = f"[{label}] {c.name}" + (f" {c.args}" if c.args else "")
-            choices.append(Choice(str(idx), cmd_label, c.desc, value=c.name))
-            idx += 1
-    picked = await _ask(app.input_layer.ask_choice, "選擇要執行的指令：", choices)
-    if not picked:
-        return Result()
-    cmd_obj = next((c for c in COMMANDS if c.name == picked), None)
-    if cmd_obj and cmd_obj.args.startswith("<") and not cmd_obj.interactive_empty:
-        arg = await _ask(app.input_layer.ask_text, f"{cmd_obj.name} {cmd_obj.args}：")
-        if not arg:
-            return Result()
-        picked = f"{cmd_obj.name} {arg}"
-    return await dispatch(picked, app)
 
 
 _LIVE_VALUES: dict[str, Callable[[App], Any]] = {
@@ -4155,18 +4058,46 @@ async def cmd_settings(app: App, args: str) -> Result | None:
 
 @command("/trust", "[add|remove]", "檢視或管理本專案資料夾的信任狀態（使用者層的 trust.json）", "perm")
 def cmd_trust(app: App, args: str) -> Result | None:
-    from ..permission.trust import TrustStore, normalize_dir
+    from ..permission.trust import TrustStore, normalize_dir, project_trust_root, scan_workspace_risks
 
     sub = args.strip().lower()
     store = TrustStore.load()
+    workdir = app.agent.scope.workdir
+    trust_root = project_trust_root(workdir)
     if sub in ("add", "yes", "on"):
-        ok = store.trust(app.agent.scope.workdir)
-        msg = (f"已信任並寫入 {store.path}。專案的 hook、MCP 伺服器與端點設定要重新啟動 penna 才會載入。"
-               if ok else "寫入失敗")
-        app.console.print(Text(msg, style="green" if ok else "red"))
+        ok = store.trust(trust_root)
+        if not ok:
+            app.console.print(Text("寫入失敗", style="red"))
+            return Result()
+        app.cfg.restrict_project = False
+        if callable(getattr(app.agent, "reconfigure", None)):
+            app.agent.reconfigure(memory_read_only=False)
+        project = app.agent.services.project
+        if project is not None:
+            loaded = _settings_reload_inputs(project)
+            if loaded is None:
+                fresh = project.reloaded(trusted=True)
+            else:
+                skill_paths, plugin_paths, disabled_plugins = loaded
+                fresh = project.reloaded(
+                    skill_paths=skill_paths,
+                    plugin_paths=plugin_paths,
+                    disabled_plugins=disabled_plugins,
+                    trusted=True,
+                )
+            app.agent.use_project(fresh)
+            _reload_agent_defs(app, fresh)
+            sync_slash_commands(app, fresh)
+        risks = scan_workspace_risks(workdir, cwd=workdir)
+        restart_kinds = {item.kind for item in risks.items} & {"hook", "hooks", "mcp", "endpoint", "env", "permissions", "constants"}
+        tail = "專案的 .env、hook、MCP 或端點設定要重新啟動 penna 才會載入。" if restart_kinds else ""
+        msg = f"已信任 {normalize_dir(trust_root)} 並寫入 {store.path}；專案 Skill、Agent 與記憶已即時重載。{tail}"
+        app.console.print(Text(msg, style="green"), soft_wrap=True)
         return Result()
     if sub in ("remove", "rm", "revoke", "off"):
-        ok = store.untrust(app.agent.scope.workdir)
+        ok = store.untrust(trust_root)
+        if normalize_dir(workdir) != normalize_dir(trust_root):
+            ok = store.untrust(workdir) and ok
         msg = f"已移除信任記錄（{store.path}）" if ok else "更新失敗"
         app.console.print(Text(msg, style="yellow" if ok else "red"))
         return Result()
@@ -4174,10 +4105,11 @@ def cmd_trust(app: App, args: str) -> Result | None:
         app.console.print(Text("用法：/trust [add|remove]", style="yellow"))
         return Result()
 
-    trusted = store.is_trusted(app.agent.scope.workdir)
+    trusted = store.is_trusted(workdir)
     rows = [
-        ("目前工作區", normalize_dir(app.agent.scope.workdir)),
-        ("信任狀態", "已信任（持久化）" if trusted else "未持久化（沒有信任記錄；專案有 hook、MCP 或端點設定時受限）"),
+        ("目前工作區", normalize_dir(workdir)),
+        ("信任根目錄", normalize_dir(trust_root)),
+        ("信任狀態", "已信任（持久化）" if trusted else "未持久化（沒有信任記錄；專案有風險資產時受限）"),
         ("狀態檔位置", str(store.path)),
     ]
     app.console.print(section(app.console, "工作區信任狀態", kv_table(rows)))
