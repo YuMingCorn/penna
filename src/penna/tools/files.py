@@ -36,6 +36,19 @@ from .documents import (BINARY_DOCUMENTS, MAX_TEXT_FILE_BYTES, DocumentError, de
                         document_suffix, looks_binary)
 from ..utils.temp_files import write_atomic
 
+_UTF32_BOMS = (b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")
+
+
+def _decode_read_text(raw_bytes: bytes) -> tuple[str, str, int]:
+    if raw_bytes.startswith(_UTF32_BOMS):
+        text, encoding = raw_bytes.decode("utf-32", errors="replace"), "utf-32"
+    else:
+        text, encoding = decode_text(raw_bytes)
+    nul_count = text.count("\x00")
+    if nul_count:
+        text = text.replace("\x00", "")
+    return text, encoding, nul_count
+
 
 
 READ_FOOTER_RESERVE = 400
@@ -152,10 +165,15 @@ def _read(args: dict, ctx: ToolContext) -> str | ToolOutput:
             raw_bytes = p.read_bytes()
             if looks_binary(raw_bytes):
                 return f"Error: {args['file_path']} is a binary file ({len(raw_bytes)} bytes); Read shows text only."
-            text, encoding = decode_text(raw_bytes)
+            text, encoding, nul_count = _decode_read_text(raw_bytes)
             lines = text.splitlines()
+            notes: list[str] = []
             if encoding not in ("utf-8", "utf-8-sig"):
-                note = f"\n(decoded as {encoding}; Edit only works on UTF-8 files)"
+                notes.append(f"(decoded as {encoding}; Edit only works on UTF-8 files)")
+            if nul_count:
+                notes.append(f"(stripped {nul_count} stray NUL byte(s) while reading)")
+            if notes:
+                note = "\n" + "\n".join(notes)
         else:
             note = f"\n(text extracted from {p.suffix.lower()}; Write/Edit cannot change this file)"
     except (OSError, DocumentError) as e:
@@ -712,6 +730,14 @@ def _diff_snippet(before: str, after: str, label: str, max_lines: int | None = N
     return "\n".join(lines)
 
 
+def _validate_edit_args(args: dict[str, Any]) -> str | None:
+    old = args.get("old_string")
+    new = args.get("new_string")
+    if isinstance(old, str) and isinstance(new, str) and old == new:
+        return "Error: old_string and new_string are identical; no changes to make."
+    return None
+
+
 def _compute_edit(
     text: str,
     old: str,
@@ -722,7 +748,7 @@ def _compute_edit(
     reindent: bool = True,
 ) -> tuple[str, int, str] | str:
     if old == new:
-        return "Error: old_string and new_string are identical"
+        return "Error: old_string and new_string are identical; no changes to make."
     if not old:
         return f"Error: old_string not found in {path_s}"
     eol = _eol_of(text)
@@ -848,6 +874,8 @@ def _edit(args: dict, ctx: ToolContext, *, reindent: bool = True) -> str:
     path_s = str(args["file_path"])
     if bad := validate_path_input(path_s):
         return f"Error: {bad}"
+    if invalid := _validate_edit_args(args):
+        return invalid
     try:
         p = resolve_path(ctx.workdir, path_s)
     except (OSError, ValueError) as e:
@@ -1152,9 +1180,9 @@ def _py_grep(workdir, base, pattern, file_glob, ignore_case, files_only, *, coun
             if f.stat().st_size > MAX_TEXT_FILE_BYTES:
                 continue
             data = f.read_bytes()
-            if b"\0" in data[:8192]:
+            if looks_binary(data):
                 continue
-            text = data.decode("utf-8")
+            text = data.replace(b"\x00", b"").decode("utf-8")
         except (UnicodeDecodeError, OSError):
             continue
         if whole is not None and not whole.search(text):
@@ -1214,7 +1242,8 @@ def file_tools(edit_reindent: bool = True) -> list[Tool]:
              obj({"file_path": {"type": "string"}, "old_string": {"type": "string"},
                   "new_string": {"type": "string"}, "replace_all": {"type": "boolean"}},
                  ["file_path", "old_string", "new_string"]),
-             _async(partial(_edit, reindent=edit_reindent)), kind="edit", path_arg="file_path"),
+             _async(partial(_edit, reindent=edit_reindent)), kind="edit", path_arg="file_path",
+             validate_args=_validate_edit_args),
         Tool("Glob", ('Find files by glob pattern (e.g. "**/*.py"), newest first. Skips .git, .venv, '
                       "node_modules, caches and directories named in .gitignore unless path points inside one. "
                       "Skips .env and .env.* files (templates such as .env.example are listed)."),

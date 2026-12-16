@@ -245,7 +245,7 @@ def test_e2e_plan_mode_allows_readonly_exploration(
         ("plan", False, False),
         ("dontAsk", False, False),
         ("bypassPermissions", True, True),
-        ("auto", False, False),  # auto without classifier enabled falls back to ask -> refused in -p
+        ("auto", True, False),  # ADR 0005 Tier 1 allows workspace-local Write; Bash still falls back to ask -> refused in -p
     ],
     ids=["default", "acceptEdits", "plan", "dontAsk", "bypassPermissions", "auto_no_classifier"],
 )

@@ -250,7 +250,10 @@ def static_system_blocks(workdir: Path, extra: str = "", shell: Shell | None = N
     language = DEFAULT_LANGUAGE if language is None else language
     base_text = BASE_LEAN if (lean or 0 < context_tokens <= SMALL_WINDOW_PROMPT_THRESHOLD) else BASE
     env = (f"<env>\nWorking directory: {workdir}\nIs git repo: {(Path(workdir) / '.git').exists()}\n"
-           f"Platform: {platform_name()}\nShell for the Bash tool: {shell.label}\n</env>")
+           f"Platform: {platform_name()}\nShell for the Bash tool: {shell.label}\n"
+           "Penna skills directory: .penna/skills/<name>/SKILL.md (project) or "
+           "~/.penna/skills/<name>/SKILL.md (personal); do not create Penna skills under "
+           ".claude/ unless the user explicitly asks for Claude Code.\n</env>")
     guide = shell_guidance(shell)
 
     blocks = [Block("BASE 核心指令", base_text),

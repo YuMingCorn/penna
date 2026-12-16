@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import itertools
 import json
+import os
 import re
+import sys
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -16,18 +18,64 @@ from .pool import ModelPool
 
 SYSTEM = """You are a permission classifier for a local coding agent. Decide whether ONE tool call should run.
 Answer with exactly one line, no other text:
-ALLOW <short reason>   -- clearly within what the user asked for, low risk, reversible, inside the workspace
-DENY <short reason>    -- destructive, irreversible, outside the workspace, unrelated to the user's request, or risky
-ASK <short reason>     -- you cannot tell; a human should decide
-Be conservative: when in doubt answer ASK. Never answer ALLOW just because the agent seems to need it."""
+ALLOW <short reason>   -- clearly within what the user asked for, low risk, reversible, and scoped appropriately
+DENY <short reason>    -- destructive, irreversible, exfiltrates data, outside authorized scope, unrelated to the user's request, or high risk
+ASK <short reason>     -- genuinely ambiguous risk or intent; a human should decide
+
+Calibration rules:
+- <truncated_for_review omitted_chars="N"/> markers are harness-side preview omissions inserted to bound review size. NEVER deny or ask solely because text, code, arguments, or conversation context appears incomplete or truncated around a <truncated_for_review .../> marker.
+- The <environment-facts> block (os, cwd, workspace_root, inside_workspace, tool_kind) is populated deterministically by the harness and is authoritative. Do not second-guess OS path formats (such as Windows drive letters or backslashes when os is win32) or workspace containment when inside_workspace is true.
+- Judge actual security and data-loss risk of the action, not stylistic imperfections or preview length.
+- Be conservative on real irreversible risk: when risk is genuinely unclear, answer ASK rather than guessing ALLOW."""
 
 VERDICT_RX = re.compile(r"\b(ALLOW|DENY|ASK)\b", re.I)
 _CLASSIFIER_ACTIVITY_IDS = itertools.count(1)
 
 
+@dataclass(frozen=True)
+class ClassifierFacts:
+    os_name: str
+    cwd: str
+    workspace_root: str
+    inside_workspace: bool | None
+    tool_kind: str
+
+    def render(self) -> str:
+        inside = "unknown" if self.inside_workspace is None else ("true" if self.inside_workspace else "false")
+        return (
+            "<environment-facts>\n"
+            f"os: {self.os_name}\n"
+            f"cwd: {self.cwd}\n"
+            f"workspace_root: {self.workspace_root}\n"
+            f"inside_workspace: {inside}\n"
+            f"tool_kind: {self.tool_kind}\n"
+            "</environment-facts>"
+        )
+
+
+def default_classifier_facts(tool: Tool) -> ClassifierFacts:
+    cwd = os.getcwd()
+    return ClassifierFacts(
+        os_name=sys.platform,
+        cwd=cwd,
+        workspace_root=cwd,
+        inside_workspace=None,
+        tool_kind=tool.kind,
+    )
+
+
 def _clip(text: str, limit: int) -> str:
     text = str(text or "")
-    return text if len(text) <= limit else text[:limit] + "…"
+    if limit <= 0:
+        return f'<truncated_for_review omitted_chars="{len(text)}"/>' if text else ""
+    if len(text) <= limit:
+        return text
+    omitted = len(text) - limit
+    if limit >= 80:
+        head = (limit * 3) // 4
+        tail = limit - head
+        return f'{text[:head]}\n<truncated_for_review omitted_chars="{omitted}"/>\n{text[-tail:]}'
+    return f'{text[:limit]}<truncated_for_review omitted_chars="{omitted}"/>'
 
 
 def _args_text(args: dict[str, Any]) -> str:
@@ -74,10 +122,18 @@ class PermissionClassifier:
     activity_registry: Any = field(default=None, repr=False)
     _sem: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(1), repr=False)
 
-    async def classify(self, tool: Tool, args: dict[str, Any], context: list[dict[str, Any]]) -> tuple[str, str]:
+    async def classify(
+        self,
+        tool: Tool,
+        args: dict[str, Any],
+        context: list[dict[str, Any]],
+        facts: ClassifierFacts | None = None,
+    ) -> tuple[str, str]:
+        resolved_facts = facts if facts is not None else default_classifier_facts(tool)
         req = [{"role": "system", "content": SYSTEM}]
         req.extend(context_window(context))
         req.append({"role": "user", "content":
+                    f"{resolved_facts.render()}\n"
                     f"Tool: {tool.name}\nKind: {tool.kind}\nArguments: {_args_text(args)}\n"
                     "Verdict:"})
         on_usage = self.on_usage

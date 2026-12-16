@@ -46,14 +46,17 @@ def context_pointer(
     preview: str = "",
 ) -> str:
     """Unified structured Context Pointer retrievable via Read(offset, limit) or Grep."""
-    attrs = [f'path="{path}"', f'kind="{kind}"']
+    attrs: list[str] = []
+    if path:
+        attrs.append(f'path="{path}"')
+    attrs.append(f'kind="{kind}"')
     if lines:
         attrs.append(f'lines="{lines}"')
     if bytes_count > 0:
         attrs.append(f'bytes="{bytes_count}"')
     if messages:
         attrs.append(f'messages="{messages}"')
-    hint = "Use Read(offset, limit) or Grep on path to inspect."
+    hint = "Use Read(offset, limit) or Grep on path to inspect." if path else "Original content omitted from context."
     body = f"{preview}\n{hint}" if preview else hint
     return f"<context-pointer {' '.join(attrs)}>\n{body}\n</context-pointer>"
 
@@ -275,6 +278,7 @@ class WindowPolicy:
 class CompactionConfig:
     clear_at: int = field(default_factory=_default_clear_at)
     summarize_at: int = field(default_factory=_default_summarize_at)
+    clear_at_least: int = 0
     keep_tool_results: int = field(default_factory=lambda: int_constant("COMPACT_KEEP_TOOL_RESULTS"))
     keep_recent_turns: int = field(default_factory=lambda: int_constant("COMPACT_KEEP_RECENT_TURNS"))
     policy: WindowPolicy | None = None
@@ -319,12 +323,16 @@ class CompactionConfig:
         eff_precompute = _valid_ratio(default_precompute if precompute_ratio is None else precompute_ratio,
                                       default_precompute)
         precompute_at = 0
-        if strategy == "precompute":   # the clear layer is off, so it never runs before the Swap Point
+        if strategy == "precompute":
             if swap_cap > 0:
                 summarize_at = min(summarize_at, swap_cap)
-            clear_at = summarize_at
+            if clear_at >= summarize_at and eff_clear < eff_summary and summarize_at > 1:
+                clear_at = min(summarize_at - 1, max(1, int(summarize_at * (eff_clear / eff_summary))))
             precompute_at = max(1, int(summarize_at * eff_precompute))
-        return cls(clear_at=clear_at, summarize_at=summarize_at,
+        eff_window = context_tokens if context_tokens > 0 else int_constant("DEFAULT_CONTEXT_WINDOW")
+        raw_min_reclaim = max(4_000, eff_window // 10)
+        clear_at_least = min(raw_min_reclaim, max(1, clear_at // 3)) if clear_at > 0 else raw_min_reclaim
+        return cls(clear_at=clear_at, summarize_at=summarize_at, clear_at_least=clear_at_least,
                    policy=WindowPolicy(eff_clear, eff_summary, clear_cap, summary_cap, reserve_output_tokens,
                                        eff_precompute, max(0, swap_cap)),
                    strategy=strategy, precompute_at=precompute_at, shard_min_tokens=shard_min_tokens,
@@ -342,7 +350,8 @@ class CompactionConfig:
             return plain
         fresh = CompactionConfig.for_window(context_tokens, p.clear_cap, p.summary_cap, clear_ratio=p.clear_ratio,
                                             summary_ratio=p.summary_ratio, reserve_output_tokens=p.reserve_output_tokens)
-        return replace(plain, clear_at=fresh.clear_at, summarize_at=fresh.summarize_at)
+        return replace(plain, clear_at=fresh.clear_at, summarize_at=fresh.summarize_at,
+                       clear_at_least=fresh.clear_at_least)
 
     def at_window(self, context_tokens: int) -> "CompactionConfig":
         if self.policy is None or context_tokens <= 0:
@@ -353,7 +362,7 @@ class CompactionConfig:
                                             reserve_output_tokens=p.reserve_output_tokens, strategy=self.strategy,
                                             precompute_ratio=p.precompute_ratio, swap_cap=p.swap_cap)
         return replace(self, clear_at=fresh.clear_at, summarize_at=fresh.summarize_at,
-                       precompute_at=fresh.precompute_at)
+                       clear_at_least=fresh.clear_at_least, precompute_at=fresh.precompute_at)
 
 
 _DIGITS = b"0123456789"
@@ -539,9 +548,232 @@ def _resolve_path(path_for: Callable[..., str] | None, call_id: str, occurrence:
     return path_for(call_id)
 
 
+OVERSIZED_TOOL_INPUT_CHARS = 4_096
+EXTERNALIZABLE_INPUT_TOOLS = frozenset({"Write", "Edit", "MultiEdit", "Bash"})
+MAX_TAIL_TOOL_ROUNDS = 6
+_SAFE_SPILL_NAME = re.compile(r"[^A-Za-z0-9_.-]+")
+_TOOL_ERROR_PREFIXES = (
+    "error:",
+    "error(",
+    "error ",
+    "permission denied",
+    "invalid arguments",
+    "json parse error",
+    "parse error",
+    "jsondecodeerror",
+    "failed:",
+)
+_DEDUP_STUB_PREFIX = "[already in context:"
+_SUMMARY_CONTROL_TAG_RX = re.compile(r"</?\s*(?:conversation-summary|end-of-recovery-header)\s*/?>", re.IGNORECASE)
+
+
+def sanitize_summary_tags(text: str) -> str:
+    """Strip model-emitted summary/recovery boundary tags so wrapping never produces nested or duplicate tags."""
+    if not text:
+        return text
+    cleaned = _SUMMARY_CONTROL_TAG_RX.sub("", text)
+    return re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+
+
+def _is_tool_error_result(content: Any) -> bool:
+    text = content_text(content).lstrip()
+    if not text:
+        return False
+    low = text.lower()
+    return low.startswith(_TOOL_ERROR_PREFIXES)
+
+
+def _is_permission_denial_result(content: Any) -> bool:
+    low = content_text(content).lstrip().lower()
+    return low.startswith("permission denied") or low.startswith("error: [denied_repeat]")
+
+
+def _is_dedup_stub_result(content: Any) -> bool:
+    return content_text(content).lstrip().startswith(_DEDUP_STUB_PREFIX)
+
+
+def _is_valid_json_object(raw: str) -> bool:
+    try:
+        parsed = loads_untrusted(raw)
+    except ValueError:
+        return False
+    return isinstance(parsed, dict)
+
+
+def _pair_tool_calls(messages: Sequence[dict[str, Any]]) -> dict[tuple[int, int], int]:
+    """Map (assistant_msg_index, tool_call_index) -> matching tool_result_index sequentially."""
+    pairs: dict[tuple[int, int], int] = {}
+    open_calls: dict[str, list[tuple[int, int]]] = {}
+    for i, m in enumerate(messages):
+        role = m.get("role")
+        if role == "assistant":
+            for j, tc in enumerate(m.get("tool_calls") or ()):
+                cid = str(tc.get("id") or "")
+                open_calls.setdefault(cid, []).append((i, j))
+        elif role == "tool":
+            cid = str(m.get("tool_call_id") or "")
+            queue = open_calls.get(cid)
+            if queue:
+                pairs[queue.pop(0)] = i
+    return pairs
+
+
+def _display_spill_path(path: Path, workdir: Path | None) -> str:
+    if workdir is not None:
+        try:
+            rel = path.resolve().relative_to(workdir.resolve())
+            return rel.as_posix()
+        except (OSError, ValueError):
+            pass
+    return path.as_posix()
+
+
+def _spill_tool_input(
+    raw_args: str,
+    *,
+    call_id: str,
+    tool_name: str,
+    spill_dir: Path | None,
+    workdir: Path | None,
+) -> str:
+    if spill_dir is None:
+        return ""
+    digest = hashlib.sha256(raw_args.encode("utf-8", errors="replace")).hexdigest()[:12]
+    safe_tool = _SAFE_SPILL_NAME.sub("_", tool_name or "tool")[:32]
+    safe_id = _SAFE_SPILL_NAME.sub("_", call_id or "call")[:32]
+    target = spill_dir / f"tool_input-{safe_tool}-{safe_id}-{digest}.txt"
+    try:
+        spill_dir.mkdir(parents=True, exist_ok=True)
+        if not target.exists():
+            target.write_text(raw_args, encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    return _display_spill_path(target, workdir)
+
+
+def _build_externalized_input_stub(
+    raw_args: str,
+    *,
+    tool_name: str,
+    reason: str,
+    spill_path: str,
+    session_path: str,
+) -> str:
+    byte_len = len(raw_args.encode("utf-8", errors="replace"))
+    preview = " ".join(raw_args[:240].split())[:200]
+    ptr_path = spill_path or session_path
+    ptr = context_pointer(
+        ptr_path,
+        kind="tool_input",
+        bytes_count=byte_len,
+        preview=f"{tool_name} args preview: {preview}" if preview else f"{tool_name} oversized args",
+    )
+    stub: dict[str, Any] = {
+        "_externalized": True,
+        "tool": tool_name,
+        "reason": reason,
+        "original_chars": len(raw_args),
+        "original_bytes": byte_len,
+        "context_pointer": ptr,
+    }
+    parsed = _tool_args(raw_args)
+    target_file = str(parsed.get("file_path") or parsed.get("path") or "").strip()
+    if target_file:
+        stub["file_path"] = target_file
+    return json.dumps(stub, ensure_ascii=False)
+
+
+def externalize_tool_call_inputs(
+    messages: Sequence[dict[str, Any]],
+    *,
+    max_chars: int = OVERSIZED_TOOL_INPUT_CHARS,
+    keep_recent_tool_results: int = 0,
+    old_input_tools: Collection[str] = EXTERNALIZABLE_INPUT_TOOLS,
+    spill_dir: Path | None = None,
+    workdir: Path | None = None,
+    session_path: str = "",
+    failed_only: bool = False,
+) -> tuple[list[dict[str, Any]], int]:
+    """Rewrite oversized failed/malformed or old Write/Edit/Bash assistant tool_calls arguments into valid JSON stubs
+    with a <context-pointer>, preserving exact assistant.tool_calls <-> tool pairing."""
+    out = list(messages)
+    if not out:
+        return out, 0
+    pairs = _pair_tool_calls(out)
+    tool_idx = [i for i, m in enumerate(out) if m.get("role") == "tool"]
+    kept = max(keep_recent_tool_results, len(_unread_results(out))) if keep_recent_tool_results > 0 else 0
+    protected_tools = set(tool_idx[-kept:]) if kept > 0 else set()
+    changed = 0
+
+    for i, msg in enumerate(out):
+        if msg.get("role") != "assistant":
+            continue
+        raw_calls = msg.get("tool_calls")
+        if not raw_calls:
+            continue
+        new_calls: list[dict[str, Any]] | None = None
+        for j, tc in enumerate(raw_calls):
+            fn = tc.get("function") or {}
+            raw_args = fn.get("arguments")
+            if not isinstance(raw_args, str) or len(raw_args) <= max_chars:
+                if new_calls is not None:
+                    new_calls.append(tc)
+                continue
+            existing = _tool_args(raw_args)
+            if existing.get("_externalized") is True:
+                if new_calls is not None:
+                    new_calls.append(tc)
+                continue
+            tool_name = str(fn.get("name") or "")
+            call_id = str(tc.get("id") or "")
+            res_idx = pairs.get((i, j))
+            res_content = out[res_idx].get("content") if res_idx is not None else None
+            is_failed = (res_content is not None and _is_tool_error_result(res_content)) or not _is_valid_json_object(raw_args)
+            is_old_write = (
+                not failed_only
+                and tool_name in old_input_tools
+                and res_idx is not None
+                and res_idx not in protected_tools
+            )
+            if not (is_failed or is_old_write):
+                if new_calls is not None:
+                    new_calls.append(tc)
+                continue
+            reason = "failed_oversized_input" if is_failed else "cleared_old_input"
+            spilled = _spill_tool_input(
+                raw_args,
+                call_id=call_id,
+                tool_name=tool_name,
+                spill_dir=spill_dir,
+                workdir=workdir,
+            )
+            stub = _build_externalized_input_stub(
+                raw_args,
+                tool_name=tool_name,
+                reason=reason,
+                spill_path=spilled,
+                session_path=session_path,
+            )
+            if len(stub) < len(raw_args) and estimate_text(stub) < estimate_text(raw_args):
+                if new_calls is None:
+                    new_calls = list(raw_calls[:j])
+                new_calls.append({**tc, "function": {**fn, "arguments": stub}})
+                changed += 1
+            elif new_calls is not None:
+                new_calls.append(tc)
+        if new_calls is not None:
+            out[i] = {**msg, "tool_calls": new_calls}
+    return out, changed
+
+
 def clear_old_tool_outputs(messages: list[dict[str, Any]], keep: int,
                            path_for: Callable[..., str] | None = None,
-                           protect: tuple[str, ...] = KEPT_TOOLS) -> list[str]:
+                           protect: tuple[str, ...] = KEPT_TOOLS,
+                           *,
+                           spill_dir: Path | None = None,
+                           workdir: Path | None = None,
+                           session_path: str = "",
+                           externalize_inputs: bool = True) -> list[str]:
     tool_idx = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
     occ_by_idx = _tool_occurrences(messages)
     # 保留「最後 keep 筆」與「還沒讀的一批」兩者較大的那段；keep=0（溢位）是內容本來就放不進去，全清
@@ -581,6 +813,21 @@ def clear_old_tool_outputs(messages: list[dict[str, Any]], keep: int,
         if len(placeholder) < len(content) and estimate_text(placeholder) < estimate_text(content):
             messages[i] = {**messages[i], "content": placeholder}
             cleared.append(call_id)
+    if externalize_inputs:
+        ext_msgs, ext_count = externalize_tool_call_inputs(
+            messages,
+            keep_recent_tool_results=keep,
+            spill_dir=spill_dir,
+            workdir=workdir,
+            session_path=session_path,
+        )
+        if ext_count > 0:
+            for idx, (old_m, new_m) in enumerate(zip(messages, ext_msgs)):
+                if new_m is not old_m:
+                    messages[idx] = new_m
+                    for old_tc, new_tc in zip(old_m.get("tool_calls") or (), new_m.get("tool_calls") or ()):
+                        if new_tc is not old_tc:
+                            cleared.append(str(new_tc.get("id") or ""))
     return cleared
 
 
@@ -740,18 +987,39 @@ def _suffix_tokens(messages: list[dict[str, Any]]) -> list[int]:
     return suffix
 
 
-def select_recent_tail(messages: list[dict[str, Any]], keep_turns: int, max_tokens: int = 0) -> list[dict[str, Any]]:
+def _tool_round_count(messages: Sequence[dict[str, Any]], start: int) -> int:
+    return sum(1 for m in islice(messages, start, None)
+               if m.get("role") == "assistant" and m.get("tool_calls"))
+
+
+def select_recent_tail(
+    messages: list[dict[str, Any]],
+    keep_turns: int,
+    max_tokens: int = 0,
+    *,
+    max_tail_rounds: int = MAX_TAIL_TOOL_ROUNDS,
+) -> list[dict[str, Any]]:
     if keep_turns <= 0 or not messages:
         return []
     suffix = _suffix_tokens(messages)
 
     def fits(start: int) -> bool:
-        return max_tokens <= 0 or suffix[start] <= max_tokens
+        if max_tokens > 0 and suffix[start] > max_tokens:
+            return False
+        if max_tail_rounds > 0 and _tool_round_count(messages, start) > max_tail_rounds:
+            return False
+        return True
 
     user_starts = [i for i in _turn_starts(messages) if messages[i].get("role") == "user"]
     turn_starts = [i for i in _turn_starts(messages)
                    if messages[i].get("role") == "user" or messages[i].get("tool_calls")]
-    candidates = user_starts[-keep_turns:] + (turn_starts if max_tokens > 0 else turn_starts[-keep_turns:])
+    if max_tokens > 0:
+        fallback_starts = turn_starts
+    elif max_tail_rounds > 0 and user_starts:
+        fallback_starts = turn_starts[-max(keep_turns, max_tail_rounds):]
+    else:
+        fallback_starts = turn_starts[-keep_turns:]
+    candidates = list(dict.fromkeys(user_starts[-keep_turns:] + fallback_starts))
     # 還沒讀的那一輪（最後一則 assistant 與它的結果）一定要在尾段裡：後面接的插話或背景通知不能讓尾段從它之後開始；
     # 這一輪自己就放不進預算時寧可超出預算，也不丟掉（一般壓縮已先用 fit_tool_results 縮過；溢位時沒有，那時只靠截短與清除）。
     last_assistant = max((i for i, m in enumerate(messages) if m.get("role") == "assistant"), default=None)
@@ -760,6 +1028,76 @@ def select_recent_tail(messages: list[dict[str, Any]], keep_turns: int, max_toke
         candidates = [i for i in candidates if i <= unread_round]
     start = next((i for i in candidates if fits(i)), unread_round)
     return [] if start is None else [dict(m) for m in messages[start:]]
+
+
+def _denial_signature(tc: dict[str, Any], result_content: Any) -> tuple[str, str, str]:
+    fn = tc.get("function") or {}
+    name = str(fn.get("name") or "")
+    raw_args = str(fn.get("arguments") or "")
+    parsed = _tool_args(raw_args)
+    canon_args = json.dumps(parsed, sort_keys=True, separators=(",", ":"), ensure_ascii=False) if parsed else raw_args.strip()
+    first_line = (content_text(result_content).strip().splitlines() or [""])[0][:160].lower()
+    return name, canon_args, first_line
+
+
+def strip_tail_noise(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Strip redundant [already in context:...] dedup-stub pairs and repeated identical permission-denial pairs
+    from a kept compaction tail while preserving strict assistant.tool_calls <-> tool pairing and never introducing
+    adjacent user messages."""
+    if not messages:
+        return []
+    seen_denials: set[tuple[str, str, str]] = set()
+    kept_blocks: list[list[dict[str, Any]]] = []
+    i = 0
+    n = len(messages)
+    while i < n:
+        msg = messages[i]
+        raw_calls = msg.get("tool_calls") if msg.get("role") == "assistant" else None
+        if not raw_calls:
+            kept_blocks.append([dict(msg)])
+            i += 1
+            continue
+        call_ids = [str(tc.get("id") or "") for tc in raw_calls]
+        end = i + 1 + len(call_ids)
+        following = messages[i + 1 : end]
+        if (
+            len(following) != len(call_ids)
+            or any(m.get("role") != "tool" for m in following)
+            or [str(m.get("tool_call_id") or "") for m in following] != call_ids
+        ):
+            kept_blocks.append([dict(msg)])
+            i += 1
+            continue
+
+        kept_calls: list[dict[str, Any]] = []
+        kept_tools: list[dict[str, Any]] = []
+        for tc, tool_msg in zip(raw_calls, following):
+            res = tool_msg.get("content")
+            if _is_dedup_stub_result(res):
+                continue
+            if _is_permission_denial_result(res):
+                sig = _denial_signature(tc, res)
+                if sig in seen_denials:
+                    continue
+                seen_denials.add(sig)
+            kept_calls.append(dict(tc))
+            kept_tools.append(dict(tool_msg))
+
+        if kept_calls:
+            kept_blocks.append([{**msg, "tool_calls": kept_calls}, *kept_tools])
+        else:
+            has_text = bool(content_text(msg.get("content")).strip())
+            if has_text:
+                plain = {k: v for k, v in msg.items() if k != "tool_calls"}
+                kept_blocks.append([plain])
+            else:
+                prev_is_user = bool(kept_blocks) and kept_blocks[-1][-1].get("role") == "user"
+                next_is_user = end < n and messages[end].get("role") == "user"
+                if prev_is_user and next_is_user:
+                    kept_blocks.append([dict(msg), *(dict(t) for t in following)])
+        i = end
+
+    return [m for block in kept_blocks for m in block]
 
 
 
@@ -781,21 +1119,42 @@ def _preview(text: str, head: int, path: str) -> str:
 
 
 def fit_tool_results(messages: list[dict[str, Any]], max_tokens: int,
-                     path_for: Callable[..., str] | None = None) -> list[str]:
+                     path_for: Callable[..., str] | None = None,
+                     *,
+                     spill_dir: Path | None = None,
+                     workdir: Path | None = None,
+                     session_path: str = "") -> list[str]:
     """最新一輪（最後一則 assistant、它發出的工具結果，與其後的訊息）放進 max_tokens：太大時把還沒讀的那批結果
     由大到小換成頭尾預覽加完整輸出的路徑，直到放得進；一輪預覽還不夠就逐級縮短，最後才換成只剩路徑的佔位字。
-    只動最新這一輪，更早的訊息不變。回傳被縮短的 call id。"""
+    同時先將任何過大且失敗／格式毀損的 assistant.tool_calls 參數外部化為合法 JSON 佔位。回傳被縮短的 call id。"""
+    shortened: list[str] = []
+    ext_msgs, ext_count = externalize_tool_call_inputs(
+        messages,
+        failed_only=True,
+        spill_dir=spill_dir,
+        workdir=workdir,
+        session_path=session_path,
+    )
+    if ext_count > 0:
+        for idx, (old_m, new_m) in enumerate(zip(messages, ext_msgs)):
+            if new_m is not old_m:
+                messages[idx] = new_m
+                for old_tc, new_tc in zip(old_m.get("tool_calls") or (), new_m.get("tool_calls") or ()):
+                    if new_tc is not old_tc:
+                        cid = str(new_tc.get("id") or "")
+                        if cid and cid not in shortened:
+                            shortened.append(cid)
+
     unread = [i for i in _unread_results(messages)
               if isinstance(messages[i].get("content"), str) or image_count(messages[i].get("content"))]
     if not unread:
-        return []
+        return shortened
     occ_by_idx = _tool_occurrences(messages)
     start = max(i for i, m in enumerate(messages) if m.get("role") == "assistant")
     original = {i: str(without_images(messages[i]["content"])) for i in unread}
     weight = {i: len(original[i]) + image_count(messages[i]["content"]) * int_constant("COMPACT_IMAGE_TOKEN_ESTIMATE") * 4 for i in unread}
     paths = {i: _resolve_path(path_for, str(messages[i].get("tool_call_id") or ""), occ_by_idx.get(i, 0)) for i in unread}
     names = _result_names(messages)
-    shortened: list[str] = []
     shrink_head = int_constant("COMPACT_SHRINK_HEAD_CHARS")
     for head in (shrink_head, shrink_head // 4, shrink_head // 20, 0):
         for i in sorted(unread, key=lambda n: weight[n], reverse=True):
@@ -810,6 +1169,23 @@ def fit_tool_results(messages: list[dict[str, Any]], max_tokens: int,
                 call_id = str(messages[i].get("tool_call_id") or "")
                 if call_id not in shortened:
                     shortened.append(call_id)
+    if estimate_tokens(messages[start:]) > max_tokens:
+        tail_ext, tail_ext_count = externalize_tool_call_inputs(
+            messages[start:],
+            keep_recent_tool_results=0,
+            spill_dir=spill_dir,
+            workdir=workdir,
+            session_path=session_path,
+        )
+        if tail_ext_count > 0:
+            for offset, (old_m, new_m) in enumerate(zip(messages[start:], tail_ext)):
+                if new_m is not old_m:
+                    messages[start + offset] = new_m
+                    for old_tc, new_tc in zip(old_m.get("tool_calls") or (), new_m.get("tool_calls") or ()):
+                        if new_tc is not old_tc:
+                            cid = str(new_tc.get("id") or "")
+                            if cid and cid not in shortened:
+                                shortened.append(cid)
     return shortened
 
 
@@ -1654,13 +2030,29 @@ def progressive_hard_truncate(
     *,
     path_for: Callable[..., str] | None = None,
     session_path: str = "",
+    spill_dir: Path | None = None,
+    workdir: Path | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
-    """Progressively shrink oldest tool payloads then non-header messages until <= target_tokens."""
+    """Progressively shrink oversized tool inputs, oldest tool payloads, then non-header messages until <= target_tokens."""
     out = [dict(m) for m in messages]
     if estimate_tokens(out) <= target_tokens:
         return out, 0
 
     truncated: set[int] = set()
+    ext_out, ext_count = externalize_tool_call_inputs(
+        out,
+        keep_recent_tool_results=0,
+        spill_dir=spill_dir,
+        workdir=workdir,
+        session_path=session_path,
+    )
+    if ext_count > 0:
+        for idx, (old_m, new_m) in enumerate(zip(out, ext_out)):
+            if new_m is not old_m:
+                out[idx] = new_m
+                truncated.add(idx)
+    if estimate_tokens(out) <= target_tokens:
+        return out, len(truncated)
     occ_by_idx = _tool_occurrences(out)
     tool_indices = [i for i, m in enumerate(out) if m.get("role") == "tool"
                     and (isinstance(m.get("content"), str) or image_count(m.get("content")))]
@@ -1717,6 +2109,7 @@ def progressive_hard_truncate(
 
 def summary_message(summary: str, current_request: str, tasks: str = "", sources: str = "",
                     kept: str = "", structured_state: str = "", rehydrated: str = "") -> dict[str, Any]:
+    clean_summary = sanitize_summary_tags(summary)
     structured_block = f"{structured_state}\n\n" if structured_state else ""
     rehydrated_block = f"{rehydrated}\n\n" if rehydrated else ""
     kept_block = f"{kept}\n\n" if kept else ""
@@ -1725,7 +2118,7 @@ def summary_message(summary: str, current_request: str, tasks: str = "", sources
     request = f"\nCurrent user request (verbatim):\n<current-request>\n{current_request}\n</current-request>" \
         if current_request else ""
     return {"role": "user", "content":
-            f"<conversation-summary>\n{summary}\n</conversation-summary>\n\n{structured_block}{rehydrated_block}"
+            f"<conversation-summary>\n{clean_summary}\n</conversation-summary>\n\n{structured_block}{rehydrated_block}"
             f"{kept_block}{task_block}"
             "The earlier conversation was compacted into the summary above to save context."
             f"{source_note} Continue the current task from where it left off.{request}"}
@@ -1757,6 +2150,7 @@ def recovery_header(summary: str, current_request: str, tasks: str = "", sources
     tag (parse_kept and progressive_hard_truncate look for it). Order: the tools used before the summary, the Summary,
     where the full record is, the boundary notes; then the state blocks computed at swap time, the current request,
     the instruction to continue, and the end marker (text after it in the same message is the user's own)."""
+    clean_summary = sanitize_summary_tags(summary)
     names = ", ".join(tools_used)
     tools_block = f"<tools-used-before-summary>\n{names}\n</tools-used-before-summary>\n\n" if names else ""
     record = f"\n\n{sources}" if sources else ""
@@ -1766,6 +2160,6 @@ def recovery_header(summary: str, current_request: str, tasks: str = "", sources
     request = (f"Current user request (verbatim):\n<current-request>\n{current_request}\n</current-request>\n\n"
                if current_request else "")
     return {"role": "user", "content":
-            f"<conversation-summary>\n{tools_block}{summary}{record}\n\n{notes}\n</conversation-summary>\n\n"
+            f"<conversation-summary>\n{tools_block}{clean_summary}{record}\n\n{notes}\n</conversation-summary>\n\n"
             f"{blocks}{task_block}The earlier conversation was compacted into the summary above to save context.\n"
             f"{request}{RECOVERY_CONTINUE}\n{RECOVERY_HEADER_END}"}

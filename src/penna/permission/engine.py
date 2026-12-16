@@ -12,13 +12,17 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path, PurePath, PurePosixPath
-from typing import Callable, Literal, NamedTuple, Protocol
+from typing import TYPE_CHECKING, Callable, Literal, NamedTuple, Protocol
+
+if TYPE_CHECKING:
+    from ..model.classifier import ClassifierFacts
 
 from ..context.config import PROJECT_DIR_NAME, USER_CONFIG_DIR_ENV, USER_CONFIG_DIR_NAME, user_config_dir
 from ..context.memory import (
     HASH_MANIFEST_NAME,
     INDEX_LOCK_NAME,
     INDEX_NAME,
+    RESERVED_MEMORY_FILES,
     FileMemoryStore,
     PathTraversalError,
     memory_target,
@@ -66,7 +70,7 @@ MODE_LABELS: dict[str, str] = {
     "plan": "唯讀。所有變更操作被阻擋。",
     "bypassPermissions": "一般操作一律允許、不提示。deny 規則仍會拒絕；ask 規則、看不出內容的 Bash 指令（bash -c、xargs、eval）、合併 worktree 仍會提示。僅內部/測試用。",
     "dontAsk": "不詢問：本來要詢問的操作一律拒絕，不提示使用者。allow 規則或 before_tool hook 放行的與唯讀操作照常執行；ask 規則、看不出內容的 Bash 指令（bash -c、xargs、eval）、受保護的檔案、合併 worktree 也一律拒絕，hook 的 allow 放不過這些。",
-    "auto": "對話分類器（LLM）決定允許/拒絕。",
+    "auto": "工作區內一般檔案編輯自動批准（受保護路徑除外）；Bash、網路、MCP 與工作區外操作由分類器（LLM）審查。",
 }
 # 由寬鬆到嚴格。dontAsk 把要詢問的操作改成拒絕，比會詢問的 default 窄，所以排在 default 後面、plan 前面。
 MODE_ORDER = ("bypassPermissions", "auto", "acceptEdits", "default", "dontAsk", "plan")
@@ -1078,7 +1082,13 @@ class CheckScope:
 
 
 class Classifier(Protocol):
-    async def classify(self, tool: Tool, args: dict, context: list[dict]) -> tuple[str, str]:
+    async def classify(
+        self,
+        tool: Tool,
+        args: dict,
+        context: list[dict],
+        facts: ClassifierFacts | None = None,
+    ) -> tuple[str, str]:
         ...
 
 
@@ -1196,7 +1206,7 @@ class PermissionEngine:
 
     def _inside(self, at: CheckScope, tool: Tool, args: dict) -> bool:
         p = self._target(at, tool, args)
-        return p is None or p.is_relative_to(at.workdir)
+        return p is None or p.is_relative_to(canonical_target(at.resolved(at.workdir)))
 
     def _is_read_only_call(self, tool: Tool, args: dict) -> bool:
         if tool.kind == "bash":
@@ -1279,7 +1289,7 @@ class PermissionEngine:
         except ValueError:
             return None
         is_hash_manifest = len(parts) == 1 and parts[0] == HASH_MANIFEST_NAME.lower()
-        is_managed_meta = len(parts) == 1 and parts[0] in (INDEX_NAME.lower(), INDEX_LOCK_NAME.lower())
+        is_managed_meta = len(parts) == 1 and parts[0] in {name.lower() for name in RESERVED_MEMORY_FILES}
         is_delete = tool.name == "Write" and bool(args.get("delete"))
         if tool.kind == "edit":
             if not at.is_lead:
@@ -1289,7 +1299,7 @@ class PermissionEngine:
             if is_hash_manifest:
                 return Decision("deny", f"不能直接修改或刪除 {HASH_MANIFEST_NAME}；雜湊清單由 penna 自動維護", "memory")
             if is_managed_meta:
-                return Decision("deny", f"不能直接修改或刪除 {INDEX_NAME}；索引由 penna 自動維護", "memory")
+                return Decision("deny", f"不能直接修改或刪除 {target.name}；此系統中繼檔由 penna 自動維護", "memory")
         if not trusted_root:
             return None
         if tool.kind == "read" and _search_args_have_parent_segment(args):
@@ -1468,21 +1478,48 @@ class PermissionEngine:
         """decide()，加上 auto 模式的分類器；還沒套 dontAsk 的轉換。"""
         d = self.decide(at, tool, args)
         if at.mode == "auto" and self.mode_default_ask(at, tool, args, d):
-            return await self._classify(tool, args, context or [])
+            return await self._classify(at, tool, args, context or [])
         return d
 
     async def check_async(self, at: CheckScope, tool: Tool, args: dict, context: list[dict] | None = None) -> Decision:
         return self.convert_ask(at, tool, args, await self.decide_async(at, tool, args, context))
 
-    async def _classify(self, tool: Tool, args: dict, context: list[dict]) -> Decision:
+    def _classifier_facts(self, at: CheckScope, tool: Tool, args: dict) -> ClassifierFacts:
+        from ..model.classifier import ClassifierFacts
+
+        cwd = at.resolved(at.workdir)
+        workspace_root = at.resolved(guard_root(at.workdir))
+        inside_workspace: bool | None
+        if tool.kind in ("read", "edit"):
+            target = self._target(at, tool, args)
+            if target is None:
+                inside_workspace = None
+            else:
+                inside_workspace = target.is_relative_to(canonical_target(cwd))
+                if tool.kind == "edit" and (source := self._read_source(tool, args)) is not None:
+                    inside_workspace = inside_workspace and self._inside(at, READ_PROBE, source)
+        elif tool.kind == "bash":
+            inside_workspace = not bool(at.bash_outside(str(args.get("command", ""))))
+        else:
+            inside_workspace = None
+        return ClassifierFacts(
+            os_name=sys.platform,
+            cwd=str(cwd),
+            workspace_root=str(workspace_root),
+            inside_workspace=inside_workspace,
+            tool_kind=tool.kind,
+        )
+
+    async def _classify(self, at: CheckScope, tool: Tool, args: dict, context: list[dict]) -> Decision:
         if self.classifier is None:
             reason = self.classifier_disabled_reason or "auto 模式：未設定分類器，改回詢問"
             return Decision("ask", reason, "classifier")
         if self._classifier_paused_until and self._clock() < self._classifier_paused_until:
             left = int(self._classifier_paused_until - self._clock()) + 1
             return Decision("ask", f"auto 模式：分類器暫停中（{left}s 後重試），改回詢問", "classifier")
+        facts = self._classifier_facts(at, tool, args)
         try:
-            verdict, reason = await self.classifier.classify(tool, args, context)
+            verdict, reason = await self.classifier.classify(tool, args, context, facts=facts)
         except Exception as e:  # noqa: BLE001
             self._classifier_failures += 1
             note = ""
@@ -1522,6 +1559,8 @@ class PermissionEngine:
                 return Decision("ask", PROTECTED_REASON, "default")
             if at.mode == "acceptEdits":
                 return Decision("allow", "acceptEdits 模式", "mode")
+            if at.mode == "auto" and self._target(at, tool, args) is not None and not self._guarded(at, tool, args):
+                return Decision("allow", "auto 模式：工作區內一般檔案寫入", "mode")
             return Decision("ask", "修改檔案", "default")
         if tool.kind == "web":
             return Decision("ask", f"連線到 {url_host(args) or '外部網址'}", "default")

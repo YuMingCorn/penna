@@ -428,15 +428,15 @@ SKILL_BODY_HARD_MAX_CHARS = 32_000
 _SKILL_SOURCE_PRIORITY: dict[SkillSource, int] = {
     "project": 0,
     "personal": 1,
-    "agents_project": 2,
-    "agents_personal": 3,
-    "claude_project": 4,
-    "claude_personal": 5,
-    "gemini_project": 6,
-    "gemini_personal": 7,
-    "extra": 8,
-    "plugin": 9,
-    "bundled": 10,
+    "bundled": 2,
+    "agents_project": 3,
+    "agents_personal": 4,
+    "claude_project": 5,
+    "claude_personal": 6,
+    "gemini_project": 7,
+    "gemini_personal": 8,
+    "extra": 9,
+    "plugin": 10,
 }
 
 

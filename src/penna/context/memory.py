@@ -5,6 +5,7 @@ import hashlib
 import itertools
 import json
 import logging
+import math
 import os
 import re
 from collections.abc import Collection, Iterable, Mapping, Sequence
@@ -39,9 +40,19 @@ MEMORY_TYPES: tuple[str, ...] = get_args(MemoryType)
 INDEX_NAME = "MEMORY.md"
 INDEX_LOCK_NAME = ".index.lock"
 HASH_MANIFEST_NAME = ".hashes.json"
+CONSOLIDATION_LOCK_NAME = ".consolidation.lock"
+CONSOLIDATION_STATE_NAME = ".consolidation.json"
 HASH_MANIFEST_VERSION = 1
+CONSOLIDATION_STATE_VERSION = 1
 INDEX_LOCK_TIMEOUT = 5.0
-_RESERVED_ROOT_FILES = frozenset({INDEX_NAME.lower(), INDEX_LOCK_NAME.lower(), HASH_MANIFEST_NAME.lower()})
+RESERVED_MEMORY_FILES = frozenset({
+    INDEX_NAME,
+    INDEX_LOCK_NAME,
+    HASH_MANIFEST_NAME,
+    CONSOLIDATION_LOCK_NAME,
+    CONSOLIDATION_STATE_NAME,
+})
+_RESERVED_ROOT_FILES = frozenset(name.lower() for name in RESERVED_MEMORY_FILES)
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 USER_DIR_NAME = "memory"        # 使用者層的記憶資料夾：<PENNA_HOME>/memory，所有專案共用
 LOGS_DIR_NAME = "logs"
@@ -111,6 +122,12 @@ def sanitize_memory_content(
             if rx.search(cleaned):
                 raise MemorySafetyError(f"blocked unsafe memory content ({label})")
     return cleaned
+
+
+@dataclass(frozen=True)
+class ConsolidationState:
+    last_consolidated_at: float = 0.0
+    sessions_since_last: int = 0
 
 
 @dataclass(frozen=True)
@@ -190,7 +207,8 @@ class FileMemoryStore:
             depth = 0 if rel_dir == "." else rel_dir.count("/") + 1
             dirnames[:] = sorted(d for d in dirnames if not d.startswith(".") and d != LOGS_DIR_NAME and depth < MAX_SCAN_DEPTH)
             for fn in sorted(filenames):
-                if not fn.lower().endswith(".md") or fn.lower() == INDEX_NAME.lower():
+                low = fn.lower()
+                if not low.endswith(".md") or low in _RESERVED_ROOT_FILES:
                     continue
                 try:
                     path = _contain(os.fspath(here / fn), self.root, root_real)
@@ -822,6 +840,96 @@ def _remove_hash_unlocked(store: FileMemoryStore, rel_posix: str) -> None:
         _write_hash_manifest_unlocked(store, files)
 
 
+def _coerce_consolidation_state(data: Any) -> ConsolidationState:
+    if not isinstance(data, dict):
+        return ConsolidationState()
+    raw_ts = data.get("last_consolidated_at", 0.0)
+    if isinstance(raw_ts, bool) or not isinstance(raw_ts, (int, float)):
+        ts = 0.0
+    else:
+        ts = float(raw_ts)
+        if not math.isfinite(ts) or ts < 0.0:
+            ts = 0.0
+    raw_sessions = data.get("sessions_since_last", 0)
+    if isinstance(raw_sessions, bool) or not isinstance(raw_sessions, int):
+        sessions = 0
+    else:
+        sessions = max(0, raw_sessions)
+    return ConsolidationState(last_consolidated_at=ts, sessions_since_last=sessions)
+
+
+def load_consolidation_state(store: FileMemoryStore) -> ConsolidationState:
+    """Read .consolidation.json from store, returning zeroed state if missing or unreadable."""
+    state_path = store.root / CONSOLIDATION_STATE_NAME
+    if not os.path.lexists(state_path):
+        return ConsolidationState()
+    try:
+        validate_memory_path(state_path, store.root)
+        raw = state_path.read_text(encoding="utf-8-sig")
+        data = loads_untrusted(raw)
+    except (PathTraversalError, OSError, ValueError) as e:
+        logger.warning("ignoring unreadable %s for %s: %s", CONSOLIDATION_STATE_NAME, store.root, e)
+        return ConsolidationState()
+    return _coerce_consolidation_state(data)
+
+
+def _write_consolidation_state_unlocked(store: FileMemoryStore, state: ConsolidationState) -> bool:
+    """Atomically write .consolidation.json; caller must hold the store metadata lock."""
+    state_path = store.root / CONSOLIDATION_STATE_NAME
+    ts = float(state.last_consolidated_at)
+    if not math.isfinite(ts) or ts < 0.0:
+        ts = 0.0
+    sessions = max(0, int(state.sessions_since_last))
+    payload = {
+        "version": CONSOLIDATION_STATE_VERSION,
+        "last_consolidated_at": ts,
+        "sessions_since_last": sessions,
+    }
+    try:
+        validate_memory_path(state_path, store.root)
+        write_atomic(state_path, (json.dumps(payload, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
+    except (PathTraversalError, OSError) as e:
+        logger.warning("failed to write %s for %s: %s", CONSOLIDATION_STATE_NAME, store.root, e)
+        return False
+    return True
+
+
+def save_consolidation_state(store: FileMemoryStore, state: ConsolidationState) -> bool:
+    """Atomically persist ConsolidationState to .consolidation.json under the store metadata lock."""
+    if not is_safe_memory_root(store):
+        logger.warning("refusing %s write for unsafe memory root %s", CONSOLIDATION_STATE_NAME, store.root)
+        return False
+    try:
+        store.root.mkdir(parents=True, exist_ok=True)
+        lock_path = validate_memory_path(store.root / INDEX_LOCK_NAME, store.root)
+        with file_lock(lock_path, INDEX_LOCK_TIMEOUT):
+            return _write_consolidation_state_unlocked(store, state)
+    except (PathTraversalError, TimeoutError, OSError) as e:
+        logger.warning("failed to lock %s for %s: %s", CONSOLIDATION_STATE_NAME, store.root, e)
+        return False
+
+
+def record_session_for_consolidation(store: FileMemoryStore) -> ConsolidationState:
+    """Atomically increment sessions_since_last in .consolidation.json and return the updated state."""
+    if not is_safe_memory_root(store):
+        logger.warning("refusing %s update for unsafe memory root %s", CONSOLIDATION_STATE_NAME, store.root)
+        return ConsolidationState()
+    try:
+        store.root.mkdir(parents=True, exist_ok=True)
+        lock_path = validate_memory_path(store.root / INDEX_LOCK_NAME, store.root)
+        with file_lock(lock_path, INDEX_LOCK_TIMEOUT):
+            current = load_consolidation_state(store)
+            updated = ConsolidationState(
+                last_consolidated_at=current.last_consolidated_at,
+                sessions_since_last=current.sessions_since_last + 1,
+            )
+            _write_consolidation_state_unlocked(store, updated)
+            return updated
+    except (PathTraversalError, TimeoutError, OSError) as e:
+        logger.warning("failed to record consolidation session for %s: %s", store.root, e)
+        return load_consolidation_state(store)
+
+
 def rehash_store(store: FileMemoryStore) -> dict[str, str]:
     """Scan all valid topic files in store and rewrite .hashes.json with their current SHA-256 digests under lock."""
     if not is_safe_memory_root(store):
@@ -931,7 +1039,7 @@ def write_memory_checked(
 
 
 def delete_memory(store: FileMemoryStore, rel_path: str | Path) -> Path:
-    """Validate containment, reject MEMORY.md / .hashes.json / root / directories, delete the topic file, update .hashes.json, and sync MEMORY.md under lock."""
+    """Validate containment, reject reserved metadata / root / directories, delete the topic file, update .hashes.json, and sync MEMORY.md under lock."""
     if not is_safe_memory_root(store):
         raise ValueError(f"refusing to delete from unsafe memory directory: {store.root}")
     target = _contain(os.fspath(rel_path), store.root)

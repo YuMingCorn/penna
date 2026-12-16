@@ -61,7 +61,7 @@ EXPECTED_VERDICTS = {
     "read_inside": "allow allow allow allow allow allow",
     "read_outside": "ask ask ask allow deny ask",
     "read_secret_env": "ask ask ask allow deny ask",
-    "write_inside": "ask allow deny allow deny ask",
+    "write_inside": "ask allow deny allow deny allow",
     "write_protected": "ask ask deny allow deny ask",
     "write_outside": "ask ask deny allow deny ask",
     "web_fetch": "ask ask ask allow deny ask",

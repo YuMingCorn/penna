@@ -25,8 +25,8 @@ from typing import Any, Protocol
 from ..config.defaults import int_constant
 from ..utils.redact import redact
 from .compact import (ALL_USER_MESSAGES_TAG, RECOVERY_HEADER_END, SHARD_SECTIONS, SUMMARY_SECTIONS, USER_MESSAGE_TAG,
-                      CompactionConfig, estimate_text, estimate_tokens, join_instruction, precompute_instruction,
-                      is_cut_reason, read_summary_reply, shard_instruction, shrink_for_summary)
+                      CompactionConfig, estimate_text, estimate_tokens, externalize_tool_call_inputs, join_instruction,
+                      precompute_instruction, is_cut_reason, read_summary_reply, shard_instruction, shrink_for_summary)
 
 
 class SummaryModel(Protocol):
@@ -112,6 +112,10 @@ class Sidecar:
         """A ready Summary may be swapped in only when nothing it covers has changed since it was written."""
         return (self.state is SidecarState.READY and self.prefix_hash == prefix_hash
                 and self.system_hash == system_hash)
+
+    def is_stale_for(self, messages: Sequence[dict[str, Any]]) -> bool:
+        """True once the covered prefix has shrunk or diverged so this Sidecar can never be swapped in."""
+        return len(messages) < self.snapshot or prefix_hash(list(messages), self.snapshot) != self.prefix_hash
 
     def start(self, work: Callable[[], Coroutine[Any, Any, str]]) -> None:
         """Run work() in the background; the task moves the state when it ends. The coroutine is made inside the task,
@@ -366,6 +370,7 @@ def adapt_summary_messages(messages: list[dict[str, Any]], max_tokens: int) -> l
         return None
     if not messages:
         return []
+    messages, _ = externalize_tool_call_inputs(messages, failed_only=True)
     if estimate_tokens(messages) <= max_tokens:
         return messages
     shrunk = shrink_for_summary(messages, max_tokens)

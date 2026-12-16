@@ -122,7 +122,7 @@ class SpyClassifier:
     def __init__(self) -> None:
         self.calls = 0
 
-    async def classify(self, tool, args, context):
+    async def classify(self, tool, args, context, facts=None):
         self.calls += 1
         return "allow", "spy"
 
@@ -138,7 +138,7 @@ def classifier_calls(engine, tool, args) -> tuple[str, int]:
     return verdict, spy.calls
 
 
-EXPECTED_EDIT_VERDICT = {"default": "ask", "plan": "deny", "dontAsk": "deny", "bypassPermissions": "allow", "auto": "ask"}
+EXPECTED_EDIT_VERDICT = {"default": "ask", "plan": "deny", "dontAsk": "deny", "bypassPermissions": "allow"}
 
 
 @PROPS
@@ -150,7 +150,7 @@ def test_every_mode_treats_a_protected_file_the_same_whatever_its_spelling(drawn
     protected = edit_protected(parts)
     for mode in MODES:
         got = scoped_engine(WORK, mode).check(tool, args).verdict
-        expected = ("ask" if protected else "allow") if mode == "acceptEdits" else EXPECTED_EDIT_VERDICT[mode]
+        expected = ("ask" if protected else "allow") if mode in ("acceptEdits", "auto") else EXPECTED_EDIT_VERDICT[mode]
         assert got == expected, (mode, args["file_path"])
 
 
@@ -180,7 +180,7 @@ def test_the_auto_classifier_sees_exactly_the_unprotected_files(drawn, absolute_
     if edit_protected(parts):
         assert (verdict, calls) == ("ask", 0)
     else:
-        assert (verdict, calls) == ("allow", 1)
+        assert (verdict, calls) == ("allow", 0)
 
 
 @PROPS

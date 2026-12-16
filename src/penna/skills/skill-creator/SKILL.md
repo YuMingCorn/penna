@@ -28,6 +28,7 @@ Follow these four steps in order:
 
 ## Hard rules
 
+- Always create new Penna skills in `.penna/skills/<name>/SKILL.md` (project) or `~/.penna/skills/<name>/SKILL.md` (personal), never under `.claude/` unless the user explicitly requests Claude Code compatibility.
 - Never create a new built-in tool or runtime plugin when a skill plus standard scripts suffices.
 - Never place secrets or hardcoded machine paths inside a project skill.
 - Verify the final `SKILL.md` line count is at or below 500 lines before finishing.
