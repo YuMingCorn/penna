@@ -13,8 +13,8 @@ Penna is a local terminal coding and data-analysis agent harness. This document 
 - `permission/`: deterministic `PermissionEngine`, lexical `Bash` policy, workspace trust gate, **Checkpoint** snapshots, and policy-driven tool visibility.
 - `task/`: session **Task** DAG store with owner handoff and **Worktree Isolation** metadata (ADR 0008).
 - `tools/`: built-in tool registry (`Read`, `Glob`, `Grep`, `Edit`, `Write`, `Bash`, `Agent`, `Task*`, `Skill`, `ToolSearch`, `Monitor`, `AskUser`, `MergeWorktree`, optional `Browser`) governed by ADR 0004.
-- `runtime/`: `Agent` state container (`RunConfig`, `RuntimeServices`, `AgentScope`), `TurnRunner` loop, `StreamingToolExecutor`, unified Stuck Detector (ADR 0015), `CompactionManager`, `AgentRegistry`, subagent runner, and trace recorder.
-- `cli/`: `prompt_toolkit` fullscreen TUI (`FullScreen`), inline turn renderer, modal panels (`SettingsPanel`, `PluginsPanel`, `JobsPanel`, `PagerPanel`, ADR 0009/0010), slash command dispatcher, and completion.
+- `runtime/`: `Agent` state container (`RunConfig`, `RuntimeServices`, `AgentScope`), `TurnRunner` loop, `StreamingToolExecutor`, **Tiered Loop Guard** (ADR 0017), `CompactionManager`, `AgentRegistry`, subagent runner, and trace recorder.
+- `cli/`: `prompt_toolkit` fullscreen TUI (`FullScreen`), inline turn renderer, fixed single-line status bar, modal panels (`SettingsPanel`, `PluginsPanel`, `ActivityPanel` via `Ctrl+G`, `PagerPanel`, ADR 0009, ADR 0010, and ADR 0018), slash command dispatcher, and completion.
 
 ## Core Turn Flow
 
@@ -29,9 +29,9 @@ User Input -> Slash / Multi-Skill Expansion -> TurnRunner.prepare_turn
 ## Four Orthogonal Runtime Invariants
 
 1. **Deterministic Control Plane (ADR 0005)**: Safety boundaries, permissions, workspace trust, **Checkpoint** before mutation, and loop control live in deterministic Python code, not model compliance.
-2. **Policy-Driven Tool Masking & Unified Loop Control (ADR 0015)**: Read-only modes (`plan`, `Explore`/`Plan` subagents) omit mutating tool schemas at source. One canonical Stuck Detector tracks normalized tool outcomes and `thinking_runaway`, invalidates read state on compaction, and escalates via `doom_loop` (user confirmation or tool-masked synthesis) instead of repeating identical error strings. Compaction owns its own failure and refill-thrash breakers.
+2. **Policy-Driven Tool Masking and Tiered Loop Guard (ADR 0017)**: Read-only modes (**Plan Mode**, `Explore` and `Plan` subagents) omit mutating tool schemas at source. A peelable three-layer **Tiered Loop Guard** (`Rule`, `State`, and `LLM`, with independent default-on toggles) tracks normalized tool outcomes, range-aware read progress, and `thinking_runaway`, invalidates read state on compaction, escalates via `doom_loop` (user confirmation or bounded `TerminalError`) instead of repeating identical error strings, and runs Tier 3 fail-open inside `TurnRunner.evaluate_termination()` after `CommitTurn`. Compaction owns its own failure and refill-thrash breakers.
 3. **KV-Cache Prefix Stability & Context Pointers (ADR 0002, ADR 0004)**: System prompts order slow-changing blocks first (`BASE`, `<env>` without volatile date, `<shell-notes>`, `<language>`, `~/.penna/system-append.md`, project context) and volatile mode blocks last. Truncated or compacted outputs persist under user-side session storage and leave a structured `<context-pointer>` readable via `Read(offset, limit)` or `Grep`.
-4. **Non-Blocking Terminal & Isolated Concurrency (ADR 0007, ADR 0009, ADR 0010, ADR 0013)**: The TUI asyncio event loop never runs blocking disk locks, full-directory hashes, or `git clone` subprocesses. Startup memory and task status snapshots are read-only and off-thread. **Plugin Packs** load declarative **Skills** and **Named Agents** immediately under `<Prefix>:<name>`, while bundled `hooks` and `mcpServers` remain disabled until explicit user approval.
+4. **Non-Blocking Terminal & Isolated Concurrency (ADR 0007, ADR 0009, ADR 0010, ADR 0013, ADR 0018)**: The TUI asyncio event loop never runs blocking disk locks, full-directory hashes, or `git clone` subprocesses. Startup memory and task status snapshots are read-only and off-thread. **Plugin Packs** load declarative **Skills** and **Named Agents** immediately under `<Prefix>:<name>`, while bundled `hooks` and `mcpServers` remain disabled until explicit user approval.
 
 ## Verification Pyramid (ADR 0016)
 

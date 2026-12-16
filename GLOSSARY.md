@@ -49,7 +49,7 @@ A detached shell process running outside the active turn and managed separately 
 _Avoid_: Background task, subagent task, foreground command
 
 **Background Activity**:
-An observable non-foreground operation tracked in the terminal activity panel, covering both long-lived work (**Background Subagent** and **Background Shell Job**) and transient system work (**Memory Extraction**, precomputed context summaries, and auxiliary model calls) with its activity kind and assigned **Model Node**.
+An observable non-foreground operation surfaced in the status bar, tracked live in the hysteresis-stabilized bottom view for long-lived work (**Background Subagent** and **Background Shell Job**), and inspectable in the on-demand activity viewer alongside transient system work (**Memory Extraction**, precomputed context summaries, and auxiliary model calls) with its activity kind and assigned **Model Node**.
 _Avoid_: Hidden job, silent worker, unnamed process
 
 **Permission Queue**:
@@ -75,6 +75,10 @@ _Avoid_: Dry-run mode, advisory planning
 **Lifecycle Hook**:
 A deterministic interception point in the agent loop that runs outside the model to enforce checks, block completion, or inject feedback.
 _Avoid_: Prompt reminder, soft guardrail
+
+**Tiered Loop Guard**:
+A three-layer, independently peelable loop-detection pipeline progressing from rule-based cycle matching, to state-level zero-progress tracking, to an advisory LLM semantic check dispatched via **Model Tier**. All three layers start enabled by default and can be retired from the bottom up as model capability improves.
+_Avoid_: Hardcoded single-layer breaker, deterministic-only loop guard
 
 **Checkpoint**:
 An immutable snapshot of workspace files captured before mutating work without altering git commit history.
@@ -125,6 +129,10 @@ _Avoid_: Input history, prompt recall
 **Context Pointer**:
 A compact structured reference placed in **Conversation History** when a tool output or message span is truncated or compacted, pointing to its persisted full content on disk with span metadata and a brief preview for on-demand retrieval.
 _Avoid_: Bare ellipsis, dead placeholder, lossy truncation notice
+
+**Post-Compaction File Rehydration**:
+The deterministic re-injection of current disk state for recently modified files immediately after **Conversation History** is compacted, falling back to a **Context Pointer** when a file exceeds budget.
+_Avoid_: Chronological edit log, summary-only file state
 
 **Input History**:
 The user's cross-session record of submitted prompt lines recalled from the input box with arrow navigation or search, separate from **Conversation History**.
