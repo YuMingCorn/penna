@@ -12,12 +12,15 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, AsyncIterator, Callable, Literal, Protocol
 
 from ..config.defaults import float_constant, int_constant
-from ..context.compact import (MessageTokenMemo, clear_old_tool_outputs, collect_kept,
-                               estimate_text, estimate_tokens, extract_structured_state, fit_tool_results,
+from ..context.compact import (MessageTokenMemo, RehydrationResult, clear_old_tool_outputs, collect_kept,
+                               compute_rehydration_budget, estimate_text, estimate_tokens, extract_modified_files,
+                               extract_structured_state, extract_tail_file_paths, fit_tool_results,
                                kept_context, kept_tail_note, merge_kept, parse_kept,
-                               progressive_hard_truncate, select_recent_tail, shorten_message, shrink_for_summary,
+                               progressive_hard_truncate, rehydrate_modified_files, render_rehydrated_files,
+                               select_recent_tail, shorten_message, shrink_for_summary,
                                summarize, summarize_on_main_prefix, summary_instruction, summary_message)
 from ..context.compact import CompactionConfig, SummaryCut, precompute_instruction, recovery_header, tool_names_used
+from ..context.config import is_placeholder_api_key
 from ..context.precompute import (USER_MESSAGES_REBUILT_NOTE, Sidecar, SidecarState, adapt_summary_messages,
                                   carry_forward, parse_user_messages, prefix_hash, run_shards, snapshot_boundary,
                                   text_hash)
@@ -27,7 +30,7 @@ from ..runtime import events as ev
 from ..runtime.executor import _workdir_relative_path
 from ..runtime.hooks import HookOrigin
 from ..runtime.trace import traced
-from ..utils.redact import redact
+from ..utils.redact import MIN_LITERAL_SECRET_CHARS, redact
 
 if TYPE_CHECKING:
     from ..runtime.agent import Agent
@@ -237,8 +240,69 @@ def _rebased(agent: Agent, tokens: Tokens) -> int:
     return tokens.current(agent.system_prompt(), agent.scope.session.messages)
 
 
+def _read_deny_filter(agent: Agent) -> Callable[[Path], bool] | None:
+    perms = getattr(agent.services, "permissions", None)
+    factory = getattr(perms, "read_deny_filter", None)
+    if not callable(factory):
+        return None
+    raw = factory(agent.check_scope())
+    if not callable(raw):
+        return None
+    return lambda path: bool(raw(path))
+
+
+def _known_secrets(agent: Agent) -> tuple[str, ...]:
+    secrets: list[str] = []
+    child_env = getattr(agent.services, "child_env", None)
+    if child_env is not None:
+        for cred in getattr(child_env, "credentials", ()) or ():
+            if isinstance(cred, str) and len(cred) >= MIN_LITERAL_SECRET_CHARS:
+                secrets.append(cred)
+    for holder in (getattr(agent, "lead_model", None), getattr(agent.scope, "model", None)):
+        key = getattr(holder, "api_key", None)
+        if isinstance(key, str) and not is_placeholder_api_key(key) and len(key.strip()) >= MIN_LITERAL_SECRET_CHARS:
+            secrets.append(key.strip())
+    return tuple(dict.fromkeys(secrets))
+
+
+async def _compute_rehydration(
+    agent: Agent,
+    originals: list[dict[str, Any]],
+    tail: list[dict[str, Any]],
+    cfg: CompactionConfig,
+    *,
+    overflow: bool,
+) -> RehydrationResult:
+    before_msgs = estimate_tokens(agent.scope.session.messages)
+    budget = compute_rehydration_budget(
+        window=agent.window_tokens(),
+        summarize_at=cfg.summarize_at,
+        before_msgs=before_msgs,
+        overflow=overflow,
+    )
+    if budget <= 0:
+        return RehydrationResult(files=(), total_tokens=0, skipped=())
+    workdir = agent.scope.workdir
+    modified = extract_modified_files(originals, workdir=workdir)
+    if not modified:
+        return RehydrationResult(files=(), total_tokens=0, skipped=())
+    exclude = extract_tail_file_paths(tail, workdir=workdir)
+    deny_filter = _read_deny_filter(agent)
+    known_secrets = _known_secrets(agent)
+    return await asyncio.to_thread(
+        rehydrate_modified_files,
+        modified,
+        workdir,
+        budget_tokens=budget,
+        exclude_paths=exclude,
+        deny_filter=deny_filter,
+        known_secrets=known_secrets,
+    )
+
+
 def _recovery_header(agent: Agent, summary: str, originals: list[dict[str, Any]], tail: list[dict[str, Any]], cut: int,
-                     prompt: str, cfg: CompactionConfig, *, overflow: bool, nine: bool) -> dict[str, Any]:
+                     prompt: str, cfg: CompactionConfig, *, overflow: bool, nine: bool,
+                     rehydrated: str = "") -> dict[str, Any]:
     """The first message of a compacted conversation: the Summary and what lets the model go on without the old
     messages. cut = how many of `originals` the Summary covers; `tail` is what stays after them."""
     # 目前的請求原文一定要留著：尾段裡沒有它（例如尾段從背景通知或 stop hook 回饋開始）就寫進摘要標頭
@@ -256,11 +320,54 @@ def _recovery_header(agent: Agent, summary: str, originals: list[dict[str, Any]]
     task_text = _task_state(agent)
     # 請求原文還在尾段時不再寫進標頭（request 為空），目標欄只指向最近的訊息，避免同一段請求出現兩次
     structured = extract_structured_state(originals, active_goal=request, tasks=task_text,
-                                          fallback_goal_from_messages=bool(request))
+                                          fallback_goal_from_messages=bool(request),
+                                          workdir=agent.scope.workdir)
     if nine:
         return recovery_header(summary, request, task_text, sources, kept, structured_state=structured,
-                               tools_used=tool_names_used(originals[:cut]))
-    return summary_message(summary, request, task_text, sources, kept, structured_state=structured)
+                               tools_used=tool_names_used(originals[:cut]), rehydrated=rehydrated)
+    return summary_message(summary, request, task_text, sources, kept, structured_state=structured,
+                           rehydrated=rehydrated)
+
+
+def _build_shortened_compacted(
+    agent: Agent,
+    summary: str,
+    originals: list[dict[str, Any]],
+    tail: list[dict[str, Any]],
+    cut: int,
+    prompt: str,
+    cfg: CompactionConfig,
+    *,
+    overflow: bool,
+    nine: bool,
+    rehydration: RehydrationResult,
+) -> tuple[list[dict[str, Any]] | None, str]:
+    """Assemble compacted messages with rehydration, gracefully trimming rehydrated files before ever truncating tail."""
+    before_msgs = estimate_tokens(agent.scope.session.messages)
+    min_ratio = float_constant("COMPACT_MIN_REDUCTION_RATIO")
+    target = max(1, int(before_msgs * (1.0 - min_ratio))) if before_msgs > 0 else 0
+
+    if rehydration.files and before_msgs > 0:
+        for keep_n in range(len(rehydration.files), 0, -1):
+            trimmed = RehydrationResult(
+                files=rehydration.files[:keep_n],
+                total_tokens=sum(f.tokens for f in rehydration.files[:keep_n]),
+                skipped=rehydration.skipped,
+            )
+            header = _recovery_header(
+                agent, summary, originals, tail, cut, prompt, cfg,
+                overflow=overflow, nine=nine, rehydrated=render_rehydrated_files(trimmed),
+            )
+            candidate = _header_then_tail(header, tail)
+            cand_tokens = estimate_tokens(candidate)
+            if cand_tokens <= target and cand_tokens < before_msgs:
+                return candidate, ""
+
+    base_header = _recovery_header(
+        agent, summary, originals, tail, cut, prompt, cfg,
+        overflow=overflow, nine=nine, rehydrated="",
+    )
+    return _shorter(agent, _header_then_tail(base_header, tail))
 
 
 def _shorter(agent: Agent, new: list[dict[str, Any]]) -> tuple[list[dict[str, Any]] | None, str]:
@@ -470,9 +577,11 @@ async def _swap(agent: Agent, tokens: Tokens, prompt: str, cfg: CompactionConfig
     overflow = reason == "overflow"
     originals = session.model_messages()
     tail = [dict(m) for m in session.messages[sidecar.snapshot:]]
-    header = _recovery_header(agent, sidecar.summary, originals, tail, sidecar.snapshot, prompt, cfg,
-                              overflow=overflow, nine=True)
-    shortened, detail = _shorter(agent, _header_then_tail(header, tail))
+    rehydration = await _compute_rehydration(agent, originals, tail, cfg, overflow=overflow)
+    shortened, detail = _build_shortened_compacted(
+        agent, sidecar.summary, originals, tail, sidecar.snapshot, prompt, cfg,
+        overflow=overflow, nine=True, rehydration=rehydration,
+    )
     if shortened is None:
         agent.discard_sidecar("the swap would not shorten the conversation")
         yield _unchanged(agent, tokens, cfg, before, shown_before, "swap")
@@ -697,7 +806,7 @@ class LLMSummarizer:
             to_summarize = shrink_for_summary(to_summarize, summary_limit, session_path=_session_path_str(agent))
             # 連空白的摘要都換不出較短的對話（尾段已涵蓋幾乎全部，例如剛壓縮完）：摘要請求只是白花，直接當作沒變短
             floor = _header_then_tail(_recovery_header(agent, "", originals, tail, len(originals) - len(tail), prompt, cfg,
-                                                       overflow=overflow, nine=self.nine), tail)
+                                                       overflow=overflow, nine=self.nine, rehydrated=""), tail)
             if _shorter(agent, floor)[0] is None:
                 tokens.low_yield_clears = 0
                 yield _unchanged(agent, tokens, cfg, before, shown_before, "summary")
@@ -776,10 +885,11 @@ class LLMSummarizer:
                 detail = f"摘要失敗，已捨棄較早的對話（保留最近 {len(tail)} 則訊息）：{e if isinstance(e, SummaryCut) else type(e).__name__}"
         finally:
             _release_res()
-        header = _recovery_header(agent, text, originals, tail, len(originals) - len(tail), prompt, cfg,
-                                  overflow=overflow, nine=self.nine)
-        new = _header_then_tail(header, tail)
-        shortened, trunc_note = _shorter(agent, new)
+        cached_rehydration = await _compute_rehydration(agent, originals, tail, cfg, overflow=overflow)
+        shortened, trunc_note = _build_shortened_compacted(
+            agent, text, originals, tail, len(originals) - len(tail), prompt, cfg,
+            overflow=overflow, nine=self.nine, rehydration=cached_rehydration,
+        )
         if trunc_note:
             detail = f"{detail}；{trunc_note}" if detail else trunc_note
         if shortened is None:

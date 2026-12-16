@@ -5,7 +5,14 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from ..permission.trust import Trust, TrustDecision, TrustStore, WorkspaceRiskSummary, scan_workspace_risks
+from ..permission.trust import (
+    Trust,
+    TrustDecision,
+    TrustStore,
+    WorkspaceRiskSummary,
+    project_trust_root,
+    scan_workspace_risks,
+)
 
 if TYPE_CHECKING:
     from rich.console import Console
@@ -63,27 +70,28 @@ def _ask_trust(console: Console, root: Path, risks: WorkspaceRiskSummary, input_
 
 def ensure_workspace_trust(workdir: Path, console: Console, *, store=None,
                            explicit_trust: bool = False, interactive: bool | None = None,
-                           input_fn=None) -> TrustDecision:
+                           input_fn=None, home: Path | None = None) -> TrustDecision:
     root = Path(workdir).expanduser().resolve()
+    trust_target = project_trust_root(root, home=home)
     env_trust = os.environ.get("AGENT_TRUST", "").strip().lower() in ("1", "true", "yes", "on")
     if explicit_trust or env_trust:
         return TrustDecision(Trust.SESSION, WorkspaceRiskSummary(root))
     store = store or TrustStore.load()
-    if store.is_trusted(root):
+    if store.is_trusted(root, home=home):
         return TrustDecision(Trust.REMEMBERED, WorkspaceRiskSummary(root))
 
-    risks = scan_workspace_risks(root)
+    risks = scan_workspace_risks(root, home=home, cwd=root)
     if not risks.has_risks:
         return TrustDecision(Trust.OPEN, risks)
     if not (sys.stdin.isatty() if interactive is None else interactive):
-        _restricted_notice(console, root, risks, "要載入這些設定，請加上 --trust 或設定 AGENT_TRUST=1。")
+        _restricted_notice(console, trust_target, risks, "要載入這些設定，請加上 --trust 或設定 AGENT_TRUST=1。")
         return TrustDecision(Trust.RESTRICTED, risks)
 
     from rich.text import Text
 
-    answer = _ask_trust(console, root, risks, input_fn)
+    answer = _ask_trust(console, trust_target, risks, input_fn)
     if answer in ("1", "y", "yes"):
-        if store.trust(root):
+        if store.trust(trust_target):
             console.print(Text(f"· 已信任並記錄至 {store.path}", style="green"))
             return TrustDecision(Trust.REMEMBERED, risks)
         console.print(Text(f"· 無法寫入 {store.path}，只有這次對話信任這個資料夾。", style="yellow"))
@@ -91,5 +99,5 @@ def ensure_workspace_trust(workdir: Path, console: Console, *, store=None,
     if answer in ("2", "s", "session"):
         console.print(Text("· 僅本次對話信任此資料夾。", style="dim"))
         return TrustDecision(Trust.SESSION, risks)
-    _restricted_notice(console, root, risks, "之後要信任這個資料夾，請輸入 /trust add 後重新啟動 penna。")
+    _restricted_notice(console, trust_target, risks, "之後要信任這個資料夾，請輸入 /trust add 後重新啟動 penna。")
     return TrustDecision(Trust.RESTRICTED, risks)

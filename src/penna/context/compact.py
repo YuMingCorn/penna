@@ -2,17 +2,26 @@ from __future__ import annotations
 
 import hashlib
 import html
+import itertools
 import json
 import math
+import os
+import posixpath
 import re
-from collections.abc import Callable, Iterable
+import stat
+import subprocess
+from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from itertools import islice
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 from ..config.defaults import float_constant, int_constant
 from ..runtime import events as ev
+from ..tools.base import is_secret_env_name, validate_path_input
+from ..tools.documents import BINARY_DOCUMENTS, MAX_TEXT_FILE_BYTES, decode_text, document_suffix, looks_binary
 from ..utils.json_text import loads_untrusted
+from ..utils.redact import redact_secrets
 from ..utils.stream_flags import without_runaway_cap
 
 if TYPE_CHECKING:
@@ -66,13 +75,14 @@ Do NOT execute tools or answer the user — output ONLY the structured summary b
 
 ### Strict Rules
 - **Preserve verbatim**: exact file paths, symbol/function names, error codes, CLI commands, and key constraints from user messages. Never paraphrase identifiers.
+- **Final state only**: for every modified file, record its **current final state** (key behavior, interfaces, invariants). NEVER list superseded intermediate edit-by-edit history.
 - **Drop noise**: omit superseded attempts, verbose logs, and raw file contents that can be re-read.
 - **Separate facts from guesses**: mark what is verified (e.g., tests passed) vs. still hypotheses.
 
 ### Required Sections
 1. **User Goal & Constraints**: Core request plus all key user corrections/preferences in chronological order.
 2. **Verified Decisions & Architecture**: Key technical choices made and why.
-3. **Touched Files & Exact Symbols**: `path:line` + symbol names + what changed (keep critical short snippets verbatim).
+3. **Touched Files & Exact Symbols**: `path:line` + symbol names + each modified file's **current final state** (key behavior, interfaces, invariants; do NOT list superseded edit-by-edit chronology; keep critical short snippets verbatim).
 4. **Errors & Resolutions**: Root causes hit and confirmed fixes (prevent repeating dead ends).
 5. **Task State**: `[x]` completed (outcomes only) / `[ ]` pending / current blocker.
 6. **Immediate Next Step**: Exact action to resume right now, grounded in the latest user intent."""
@@ -105,8 +115,9 @@ SUMMARY_SECTIONS: tuple[SummarySection, ...] = (
     SummarySection(2, "Key Technical Concepts",
                    "The technologies, frameworks, APIs and design decisions that matter for continuing."),
     SummarySection(3, "Files and Code Sections",
-                   "Every file read, created or changed: full path, why it matters, what changed. Keep file paths, "
-                   "function signatures and the short code excerpts that are needed to continue."),
+                   "Every file read, created or changed: full path, why it matters, and its **current final state** "
+                   "(key behavior, interfaces, invariants). Do NOT list superseded intermediate edit-by-edit history. "
+                   "Keep file paths, function signatures and the short code excerpts that are needed to continue."),
     SummarySection(4, "Errors and fixes",
                    "Each error met (exact message) and how it was fixed or why it is still open, including any "
                    "feedback the user gave about a fix."),
@@ -140,8 +151,9 @@ USER_MESSAGE_EXCLUSIONS = (
     f"with <conversation-summary>, up to and including the line {RECOVERY_HEADER_END}; text after that line in the "
     "same message is the user's own), hook feedback (<stop-hook-feedback>, <completion-gate-feedback>), background "
     "notices (<background-job-done>, <background-task-done>, <monitor-event>, <session-recovered>), loop warnings "
-    "(<loop-guard-warning>, <repetition-warning>), <selected-memories> blocks, skill bodies loaded by the /skill "
-    "command (<skill name=...>), and tool results. Keep the user's typed text and the text inside <user-steering>.")
+    "(<loop-guard-warning>, <repetition-warning>), <selected-memories> and <rehydrated-files> blocks, skill bodies "
+    "loaded by the /skill command (<skill name=...>), and tool results. Keep the user's typed text and the text inside "
+    "<user-steering>.")
 
 _CARRY_FORWARD_RULE = (
     "The conversation starts with a Recovery Header from an earlier compaction, and the system carries its section 6 "
@@ -1024,7 +1036,497 @@ def kept_context(items: list[KeptItem], budget: int, path_for: Callable[[str], s
 
 _ERROR_KEYWORDS = ("error", "traceback", "exception", "failed")
 _TRUNCATION_BUDGETS = ((600, 300), (200, 120), (80, 60), (0, 0))
-_MUTATING_FILE_TOOLS = frozenset({"Write", "Edit", "DocumentWrite"})
+_MUTATING_FILE_TOOLS = frozenset({"Write", "Edit", "MultiEdit", "DocumentWrite"})
+_STRUCTURED_STATE_RX = re.compile(r"<structured-state>\n?(.*?)\n?</structured-state>", re.S)
+_KEY_FILE_SUFFIXES = frozenset({".pem", ".key", ".p12", ".pfx"})
+_SSH_KEY_PREFIXES = ("id_rsa", "id_ed25519", "id_ecdsa", "id_dsa")
+_REHYDRATED_ESC = re.compile(r"<(\\*)/(rehydrated-files|rehydrated-file)>")
+_OUTLINE_LINE_RX = re.compile(
+    r"^(?:"
+    r"[ \t]{0,4}(?:async\s+)?def\s+\w+"
+    r"|[ \t]{0,4}class\s+\w+"
+    r"|(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s+\w+"
+    r"|(?:export\s+)?(?:const|let|var|type|interface|enum)\s+\w+"
+    r"|(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:fn|struct|enum|trait|impl|mod)\s+\w+"
+    r"|func\s+(?:\([^)]+\)\s+)?\w+"
+    r"|#{1,4}\s+\S"
+    r")"
+)
+_REHYDRATE_MAX_OUTLINE_LINES = 30
+_REHYDRATE_MAX_DIFF_CHARS = 400
+_REHYDRATE_GIT_TIMEOUT_S = 2.0
+
+
+def _norm_segment(name: str) -> str:
+    return name.split(":", 1)[0].rstrip(" .").lower()
+
+
+def normalize_modified_path(raw: str, workdir: Path | None = None) -> str:
+    """Normalize a tool file_path for deduplication (POSIX slashes, no leading './')."""
+    s = str(raw or "").strip()
+    if not s or s.lower() == "none":
+        return ""
+    if workdir is not None:
+        raw_p = Path(s)
+        if raw_p.is_absolute():
+            for base in (workdir, workdir.resolve()):
+                try:
+                    s = Path(os.path.normpath(s)).relative_to(Path(os.path.normpath(str(base)))).as_posix()
+                    break
+                except ValueError:
+                    continue
+    s = s.replace("\\", "/")
+    norm = posixpath.normpath(s)
+    if norm == ".":
+        return ""
+    return norm
+
+
+def _parse_prior_modified_files(messages: Sequence[dict[str, Any]], workdir: Path | None = None) -> list[str]:
+    """Extract modified_files lists from prior compaction <structured-state> headers (most-recent-first)."""
+    prior: list[str] = []
+    for m in messages:
+        if m.get("role") != "user":
+            continue
+        text = content_text(m.get("content")).lstrip()
+        if not text.startswith(("<conversation-summary>", "<structured-state>")):
+            continue
+        if RECOVERY_HEADER_END in text:
+            text, _, _ = text.partition(RECOVERY_HEADER_END)
+        hit = _STRUCTURED_STATE_RX.search(text)
+        if hit is None:
+            continue
+        in_mod = False
+        for line in hit.group(1).splitlines():
+            stripped = line.strip()
+            if stripped == "modified_files:":
+                in_mod = True
+                continue
+            if in_mod:
+                if stripped.endswith(":") and not stripped.startswith("-"):
+                    break
+                if stripped.startswith("- "):
+                    entry = stripped[2:].strip()
+                    if entry and entry.lower() != "none":
+                        norm = normalize_modified_path(entry, workdir)
+                        if norm:
+                            prior.append(norm)
+    return prior
+
+
+def extract_modified_files(
+    messages: Sequence[dict[str, Any]],
+    *,
+    extra: Iterable[str] = (),
+    workdir: Path | None = None,
+) -> list[str]:
+    """Return deduplicated normalized modified file paths ordered most-recently-modified first.
+
+    Carries forward modified_files from prior <structured-state> compaction headers.
+    """
+    ordered: dict[str, None] = {}
+
+    def touch(raw: str) -> None:
+        norm = normalize_modified_path(raw, workdir)
+        if norm:
+            ordered.pop(norm, None)
+            ordered[norm] = None
+
+    for item in reversed(list(extra)):
+        touch(item)
+
+    msg_list = list(messages)
+    calls = _result_calls(msg_list, include_all_args=True)
+    for i, m in enumerate(msg_list):
+        role = m.get("role")
+        if role == "user":
+            for prior_path in reversed(_parse_prior_modified_files([m], workdir)):
+                touch(prior_path)
+            continue
+        if role != "tool":
+            continue
+        content = content_text(m.get("content"))
+        if content.startswith("Error"):
+            continue
+        name, args = calls.get(i, ("", {}))
+        if name in _MUTATING_FILE_TOOLS:
+            target = str(args.get("file_path") or args.get("path") or "").strip()
+            if target:
+                touch(target)
+
+    return list(reversed(ordered))
+
+
+def extract_tail_file_paths(tail: Sequence[dict[str, Any]], *, workdir: Path | None = None) -> set[str]:
+    """Paths already read verbatim or modified inside recent_tail (used to dedup post-compaction rehydration)."""
+    if not tail:
+        return set()
+    msg_list = list(tail)
+    calls = _result_calls(msg_list, include_all_args=True)
+    answered_ids: set[str] = set()
+    paths: set[str] = set()
+    for i, m in enumerate(msg_list):
+        if m.get("role") != "tool":
+            continue
+        answered_ids.add(str(m.get("tool_call_id") or ""))
+        content = content_text(m.get("content"))
+        if content.startswith("Error"):
+            continue
+        name, args = calls.get(i, ("", {}))
+        if name in _MUTATING_FILE_TOOLS:
+            target = str(args.get("file_path") or args.get("path") or "").strip()
+            norm = normalize_modified_path(target, workdir)
+            if norm:
+                paths.add(norm)
+        elif name == "Read" and not is_cleared(content) and "[TRUNCATED:" not in content:
+            target = str(args.get("file_path") or args.get("path") or "").strip()
+            norm = normalize_modified_path(target, workdir)
+            if norm:
+                paths.add(norm)
+    for m in msg_list:
+        if m.get("role") != "assistant":
+            continue
+        for tc in m.get("tool_calls") or []:
+            cid = str(tc.get("id") or "")
+            if cid in answered_ids:
+                continue
+            fn = tc.get("function") or {}
+            if str(fn.get("name") or "") in _MUTATING_FILE_TOOLS:
+                args = _tool_args(fn.get("arguments"))
+                target = str(args.get("file_path") or args.get("path") or "").strip()
+                norm = normalize_modified_path(target, workdir)
+                if norm:
+                    paths.add(norm)
+    return paths
+
+
+@dataclass(frozen=True)
+class RehydratedFile:
+    path: str
+    mode: Literal["full", "diff", "outline_pointer"]
+    line_count: int
+    content: str
+    tokens: int
+
+
+@dataclass(frozen=True)
+class RehydrationResult:
+    files: tuple[RehydratedFile, ...]
+    total_tokens: int
+    skipped: tuple[str, ...]
+
+
+def compute_rehydration_budget(*, window: int, summarize_at: int, before_msgs: int, overflow: bool) -> int:
+    """Adaptive token budget for post-compaction file rehydration (0 on overflow or unknown window)."""
+    if overflow or window <= 0:
+        return 0
+    return max(0, min(int(window * 0.10), int(summarize_at * 0.10), int(before_msgs * 0.15)))
+
+
+def _is_sensitive_filename(name: str) -> bool:
+    if is_secret_env_name(name):
+        return True
+    norm = _norm_segment(name)
+    if not norm:
+        return False
+    suffix = Path(norm).suffix
+    if suffix in _KEY_FILE_SUFFIXES:
+        return True
+    if norm.startswith(_SSH_KEY_PREFIXES):
+        return True
+    if "credentials" in norm or "secret" in norm:
+        return True
+    return False
+
+
+def _is_sensitive_rehydration_path(candidate: Path, resolved: Path, rel_path: Path) -> bool:
+    if _is_sensitive_filename(candidate.name) or _is_sensitive_filename(resolved.name):
+        return True
+    rel_parts = [_norm_segment(p) for p in rel_path.parts]
+    if ".git" in rel_parts:
+        return True
+    if any(a == ".penna" and b == "settings.local.json" for a, b in itertools.pairwise(rel_parts)):
+        return True
+    cand_parts = [_norm_segment(p) for p in candidate.parts]
+    if any(a == ".penna" and b == "settings.local.json" for a, b in itertools.pairwise(cand_parts)):
+        return True
+    return False
+
+
+def _cap_oversized_lines(lines: list[str], max_line_chars: int) -> str:
+    cap = max(80, max_line_chars)
+    out: list[str] = []
+    for line in lines:
+        if len(line) > cap:
+            out.append(f"{line[:max(cap - 80, 40)]} ... [line cut: it has {len(line)} chars; the rest is not shown]")
+        else:
+            out.append(line)
+    return "\n".join(out)
+
+
+def _extract_outline(lines: list[str], *, max_lines: int = _REHYDRATE_MAX_OUTLINE_LINES) -> list[str]:
+    out: list[str] = []
+    for lineno, line in enumerate(lines, 1):
+        if _OUTLINE_LINE_RX.match(line):
+            out.append(f"L{lineno}: {line.rstrip()[:120]}")
+            if len(out) >= max_lines:
+                break
+    return out
+
+
+def _in_git_repo(root: Path) -> bool:
+    for d in (root, *root.parents):
+        dotgit = d / ".git"
+        try:
+            if dotgit.exists():
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _git_diff_stat(root: Path, rel_posix: str, known_secrets: Iterable[str] = ()) -> str:
+    if not _in_git_repo(root):
+        return ""
+    for args in (
+        ["git", "-C", str(root), "diff", "--stat", "HEAD", "--", rel_posix],
+        ["git", "-C", str(root), "diff", "--stat", "--", rel_posix],
+    ):
+        try:
+            proc = subprocess.run(
+                args,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=_REHYDRATE_GIT_TIMEOUT_S,
+            )
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return ""
+        if proc.returncode == 0:
+            stat_text = proc.stdout.strip()
+            if not stat_text:
+                return ""
+            stat_lines = stat_text.splitlines()[:5]
+            bounded = "\n".join(stat_lines)[:_REHYDRATE_MAX_DIFF_CHARS]
+            return redact_secrets(bounded, known_secrets)
+    return ""
+
+
+def _esc_rehydrated(text: str) -> str:
+    return _REHYDRATED_ESC.sub(lambda m: f"<\\{m.group(1)}/{m.group(2)}>", text)
+
+
+def _render_rehydrated_file(item: RehydratedFile) -> str:
+    safe_path = html.escape(item.path, quote=True)
+    body = _esc_rehydrated(item.content)
+    return (
+        f'<rehydrated-file path="{safe_path}" mode="{item.mode}" lines="{item.line_count}">\n'
+        f"{body}\n"
+        "</rehydrated-file>"
+    )
+
+
+def render_rehydrated_files(result: RehydrationResult) -> str:
+    if not result.files:
+        return ""
+    intro = (
+        "Current on-disk state of recently modified files (rehydrated after compaction; "
+        "this is the ground truth, superseding any earlier edit history):"
+    )
+    blocks = [_render_rehydrated_file(f) for f in result.files]
+    return "<rehydrated-files>\n" + intro + "\n" + "\n".join(blocks) + "\n</rehydrated-files>"
+
+
+def rehydrate_modified_files(
+    modified_paths: Sequence[str],
+    workdir: Path,
+    *,
+    budget_tokens: int,
+    max_files: int = 5,
+    exclude_paths: Collection[str] = (),
+    deny_filter: Callable[[Path], bool] | None = None,
+    known_secrets: Iterable[str] = (),
+) -> RehydrationResult:
+    """Read live on-disk final state of top-N recently modified files under strict security and token budgets."""
+    if budget_tokens <= 0 or max_files <= 0 or not modified_paths:
+        return RehydrationResult(files=(), total_tokens=0, skipped=())
+    try:
+        root = Path(workdir).resolve(strict=True)
+    except OSError:
+        return RehydrationResult(files=(), total_tokens=0, skipped=tuple(str(p) for p in modified_paths))
+
+    secrets = tuple(known_secrets)
+    excluded_norms: set[str] = set()
+    excluded_resolved: set[str] = set()
+    for ep in exclude_paths:
+        norm = normalize_modified_path(str(ep), root)
+        if norm:
+            excluded_norms.add(os.path.normcase(norm))
+        try:
+            cand = Path(ep) if Path(ep).is_absolute() else (root / ep)
+            excluded_resolved.add(os.path.normcase(str(cand.resolve(strict=True))))
+        except OSError:
+            pass
+
+    wrapper_overhead = 35
+    if budget_tokens <= wrapper_overhead:
+        return RehydrationResult(files=(), total_tokens=0, skipped=tuple(str(p) for p in modified_paths))
+
+    per_file_cap = min(2000, max(400, budget_tokens // 2))
+    used_tokens = wrapper_overhead
+    files: list[RehydratedFile] = []
+    skipped: list[str] = []
+    seen_norms: set[str] = set()
+    seen_resolved: set[str] = set()
+    is_git: bool | None = None
+
+    for raw in modified_paths:
+        raw_str = str(raw or "").strip()
+        if not raw_str:
+            continue
+        norm_key = normalize_modified_path(raw_str, root)
+        display = norm_key or raw_str
+        norm_cmp = os.path.normcase(display)
+        if norm_cmp in seen_norms:
+            continue
+        seen_norms.add(norm_cmp)
+
+        if len(files) >= max_files:
+            skipped.append(display)
+            continue
+
+        if validate_path_input(raw_str) is not None:
+            skipped.append(display)
+            continue
+
+        raw_p = Path(raw_str)
+        candidate = raw_p if raw_p.is_absolute() else (root / raw_p)
+        try:
+            resolved = candidate.resolve(strict=True)
+        except OSError:
+            skipped.append(display)
+            continue
+
+        try:
+            rel_path = resolved.relative_to(root)
+        except ValueError:
+            skipped.append(display)
+            continue
+
+        rel_posix = rel_path.as_posix()
+        resolved_cmp = os.path.normcase(str(resolved))
+        if resolved_cmp in seen_resolved:
+            continue
+        seen_resolved.add(resolved_cmp)
+
+        if os.path.normcase(rel_posix) in excluded_norms or resolved_cmp in excluded_resolved:
+            skipped.append(rel_posix)
+            continue
+
+        try:
+            st = resolved.stat()
+        except OSError:
+            skipped.append(rel_posix)
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            skipped.append(rel_posix)
+            continue
+
+        if _is_sensitive_rehydration_path(candidate, resolved, rel_path):
+            skipped.append(rel_posix)
+            continue
+
+        if deny_filter is not None and (deny_filter(resolved) or deny_filter(candidate)):
+            skipped.append(rel_posix)
+            continue
+
+        if st.st_size > MAX_TEXT_FILE_BYTES or document_suffix(resolved) in BINARY_DOCUMENTS:
+            skipped.append(rel_posix)
+            continue
+
+        try:
+            with resolved.open("rb") as fh:
+                head_bytes = fh.read(8192)
+                if looks_binary(head_bytes):
+                    skipped.append(rel_posix)
+                    continue
+                raw_bytes = head_bytes + fh.read()
+        except OSError:
+            skipped.append(rel_posix)
+            continue
+
+        remaining = budget_tokens - used_tokens
+        if remaining <= 24:
+            skipped.append(rel_posix)
+            continue
+        file_budget = min(per_file_cap, remaining)
+
+        decoded, _ = decode_text(raw_bytes)
+        text = redact_secrets(decoded.replace("\r\n", "\n").replace("\r", "\n"), secrets)
+        lines = text.splitlines()
+        line_count = len(lines)
+        max_line_chars = min(1200, max(240, file_budget * 2))
+        capped_full = _cap_oversized_lines(lines, max_line_chars)
+
+        full_item = RehydratedFile(path=rel_posix, mode="full", line_count=line_count, content=capped_full, tokens=0)
+        full_cost = estimate_text(_render_rehydrated_file(full_item))
+        if full_cost <= file_budget:
+            files.append(replace(full_item, tokens=full_cost))
+            used_tokens += full_cost
+            continue
+
+        outline = _extract_outline(lines)
+        if is_git is None:
+            is_git = _in_git_repo(root)
+        diff_stat = _git_diff_stat(root, rel_posix, secrets) if is_git else ""
+        pointer = context_pointer(
+            rel_posix,
+            kind="file_read",
+            lines=f"1-{line_count}" if line_count > 0 else "0",
+            bytes_count=st.st_size,
+        )
+
+        def _compose_outline(outline_slice: list[str], include_diff: bool) -> str:
+            parts = [f"Lines: {line_count} ({st.st_size} bytes)"]
+            if outline_slice:
+                parts.append("Outline:\n" + "\n".join(outline_slice))
+            if include_diff and diff_stat:
+                parts.append("Git diff stat:\n" + diff_stat)
+            parts.append(pointer)
+            return "\n".join(parts)
+
+        chosen_content = ""
+        chosen_cost = 0
+        for include_diff in (True, False):
+            hi = len(outline)
+            for count in (hi, min(hi, 15), min(hi, 8), min(hi, 3), 0):
+                body = _compose_outline(outline[:count], include_diff)
+                probe = RehydratedFile(path=rel_posix, mode="outline_pointer", line_count=line_count, content=body, tokens=0)
+                cost = estimate_text(_render_rehydrated_file(probe))
+                if cost <= file_budget:
+                    chosen_content = body
+                    chosen_cost = cost
+                    break
+            if chosen_content:
+                break
+
+        if not chosen_content:
+            skipped.append(rel_posix)
+            continue
+
+        files.append(RehydratedFile(
+            path=rel_posix,
+            mode="outline_pointer",
+            line_count=line_count,
+            content=chosen_content,
+            tokens=chosen_cost,
+        ))
+        used_tokens += chosen_cost
+
+    total_tokens = sum(f.tokens for f in files)
+    return RehydrationResult(files=tuple(files), total_tokens=total_tokens, skipped=tuple(skipped))
 
 
 def content_text(content: Any) -> str:
@@ -1064,6 +1566,7 @@ def extract_structured_state(
     modified_files: Iterable[str] = (),
     tasks: str = "",
     fallback_goal_from_messages: bool = True,
+    workdir: Path | None = None,
 ) -> str:
     """Extract deterministic anti-amnesia structured state from conversation messages.
 
@@ -1085,7 +1588,6 @@ def extract_structured_state(
     calls = _result_calls(messages, include_all_args=True)
     read_entries: dict[tuple[str, str], str] = {}
     other_entries: list[str] = []
-    modified: set[str] = {str(p).strip() for p in modified_files if str(p).strip()}
 
     for i, m in enumerate(messages):
         if m.get("role") != "tool":
@@ -1095,10 +1597,6 @@ def extract_structured_state(
         if not name:
             continue
         is_err = content.startswith("Error")
-        if name in _MUTATING_FILE_TOOLS and not is_err:
-            target = str(args.get("file_path") or args.get("path") or "").strip()
-            if target:
-                modified.add(target)
         if name == "Read":
             path = str(args.get("file_path") or args.get("path") or "?").strip()
             span = _read_span(args, content)
@@ -1120,9 +1618,9 @@ def extract_structured_state(
             other_entries.append(entry)
 
     evidence = list(dict.fromkeys([*read_entries.values(), *other_entries]))[-30:]
-    mod_sorted = sorted(modified)
+    mod_ordered = extract_modified_files(messages, extra=modified_files, workdir=workdir)
     evidence_block = "\n".join(f"- {item}" for item in evidence) if evidence else "- none"
-    mod_block = "\n".join(f"- {path}" for path in mod_sorted) if mod_sorted else "- none"
+    mod_block = "\n".join(f"- {path}" for path in mod_ordered) if mod_ordered else "- none"
     tasks_block = tasks.strip() or "none"
     return (
         "<structured-state>\n"
@@ -1218,15 +1716,17 @@ def progressive_hard_truncate(
 
 
 def summary_message(summary: str, current_request: str, tasks: str = "", sources: str = "",
-                    kept: str = "", structured_state: str = "") -> dict[str, Any]:
+                    kept: str = "", structured_state: str = "", rehydrated: str = "") -> dict[str, Any]:
     structured_block = f"{structured_state}\n\n" if structured_state else ""
+    rehydrated_block = f"{rehydrated}\n\n" if rehydrated else ""
     kept_block = f"{kept}\n\n" if kept else ""
     task_block = f"<current-tasks>\n{tasks}\n</current-tasks>\n\n" if tasks else ""
     source_note = f" {sources}" if sources else ""
     request = f"\nCurrent user request (verbatim):\n<current-request>\n{current_request}\n</current-request>" \
         if current_request else ""
     return {"role": "user", "content":
-            f"<conversation-summary>\n{summary}\n</conversation-summary>\n\n{structured_block}{kept_block}{task_block}"
+            f"<conversation-summary>\n{summary}\n</conversation-summary>\n\n{structured_block}{rehydrated_block}"
+            f"{kept_block}{task_block}"
             "The earlier conversation was compacted into the summary above to save context."
             f"{source_note} Continue the current task from where it left off.{request}"}
 
@@ -1252,7 +1752,7 @@ def tool_names_used(messages: list[dict[str, Any]]) -> list[str]:
 
 
 def recovery_header(summary: str, current_request: str, tasks: str = "", sources: str = "", kept: str = "",
-                    structured_state: str = "", tools_used: Iterable[str] = ()) -> dict[str, Any]:
+                    structured_state: str = "", tools_used: Iterable[str] = (), rehydrated: str = "") -> dict[str, Any]:
     """The first message of a conversation compacted by the precompute strategy. <conversation-summary> stays the first
     tag (parse_kept and progressive_hard_truncate look for it). Order: the tools used before the summary, the Summary,
     where the full record is, the boundary notes; then the state blocks computed at swap time, the current request,
@@ -1261,7 +1761,7 @@ def recovery_header(summary: str, current_request: str, tasks: str = "", sources
     tools_block = f"<tools-used-before-summary>\n{names}\n</tools-used-before-summary>\n\n" if names else ""
     record = f"\n\n{sources}" if sources else ""
     notes = "\n".join(f"- {n}" for n in RECOVERY_BOUNDARY_NOTES)
-    blocks = "".join(f"{b}\n\n" for b in (structured_state, kept) if b)
+    blocks = "".join(f"{b}\n\n" for b in (structured_state, rehydrated, kept) if b)
     task_block = f"<current-tasks>\n{tasks}\n</current-tasks>\n\n" if tasks else ""
     request = (f"Current user request (verbatim):\n<current-request>\n{current_request}\n</current-request>\n\n"
                if current_request else "")

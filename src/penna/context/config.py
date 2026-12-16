@@ -628,6 +628,9 @@ class Config:
     memory_extraction_skip_external: bool = True
     auto_memory: bool = True
     repetition_guard: bool = True
+    loop_guard_rules: bool = True
+    loop_guard_state: bool = True
+    loop_guard_llm: bool = True
     inline_tool_calls: bool = True
     edit_reindent: bool = True
     repetition_max_repeats: int = 4
@@ -704,6 +707,9 @@ class ProfileRow(NamedTuple):
 
 PROFILE_REGISTRY: dict[str, ProfileRow] = {
     "repetition_guard": ProfileRow(True, False, "AGENT_REPETITION_GUARD"),
+    "loop_guard_rules": ProfileRow(True, True, "AGENT_LOOP_GUARD_RULES"),
+    "loop_guard_state": ProfileRow(True, True, "AGENT_LOOP_GUARD_STATE"),
+    "loop_guard_llm": ProfileRow(True, True, "AGENT_LOOP_GUARD_LLM"),
     "task_reminder_turns": ProfileRow(3, 0, "AGENT_TASK_REMINDER_TURNS"),
     "inline_tool_calls": ProfileRow(True, False, "AGENT_INLINE_TOOL_CALLS"),
     "edit_reindent": ProfileRow(True, False, "AGENT_EDIT_REINDENT"),
@@ -923,6 +929,9 @@ CONFIG_SPECS: dict[str, ConfigSpec] = {key: spec for key, spec in [
     _spec("memory_extraction", "bool", "在受信任互動會話中啟用背景記憶萃取（只寫入專案記憶層；預設開）"),
     _spec("memory_extraction_skip_external", "bool", "背景萃取遇到含 WebFetch、Browser 或 MCP 外部輸出的對話片段時自動跳過以防汙染（預設開）"),
     _spec("repetition_guard", "bool", "偵測並中止模型的重複迴圈輸出"),
+    _spec("loop_guard_rules", "bool", "啟用迴圈守衛規則層（重複呼叫、週期循環與連續錯誤偵測；預設開）"),
+    _spec("loop_guard_state", "bool", "啟用迴圈守衛狀態層（範圍感知讀檔帳本與交錯搜尋飽和偵測；預設開）"),
+    _spec("loop_guard_llm", "bool", "啟用迴圈守衛語意層（長時間無進展時呼叫輔助 LLM 引導轉向，逾時放行；與 llm_judges_enabled 獨立；預設開）"),
     _spec("repetition_max_repeats", "int", "同一片段連續重複幾次視為迴圈", min_value=2, max_value=100),
     _spec("repetition_max_chars", "int", "單一頻道輸出字元上限（超過即中止）", min_value=1000),
     _spec("browser", "bool", "啟用瀏覽器工具（下次啟動生效）"),

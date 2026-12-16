@@ -17,7 +17,7 @@ from ..runtime.compaction import Tokens, compact_context
 from ..runtime.executor import CallBreaker, EventQueue, Forwarded, PermissionResult, StreamingToolExecutor, ToolCallState
 from ..runtime.hooks import HookOrigin, ask_model
 from ..runtime.limits import settle
-from ..runtime.loop_guard import LoopGuard
+from ..runtime.loop_guard import LoopGuard, LoopGuardConfig, LoopJudgeVerdict, parse_llm_judge_verdict
 from ..runtime.trace import engine_label, model_label, repetition_label, trace_stream, traced
 
 if TYPE_CHECKING:
@@ -480,7 +480,7 @@ class TurnRunner:
         self.thinking_runaways = 0
         self.stop_continuations = 0
         self.breaker = CallBreaker(agent.config.repeat_failure_limit)
-        self.loop_guard = LoopGuard()
+        self.loop_guard = LoopGuard(LoopGuardConfig.from_guards(agent.config.guards))
         self.compaction_break_stop: str | None = None
         self.loop_break_stop: str | None = None
         self.started = time.perf_counter()
@@ -544,32 +544,11 @@ class TurnRunner:
                 return Stop(ev.TerminalHookStop(reason=reason),
                             (ev.Notice(text=f"hook 要求停止：{reason or '（未提供理由）'}"),))
             case ToolsRan() if self.loop_break_stop is not None:
-                stop_reason = self.loop_break_stop
-                if self.can_use_tool is not None and self.agent.scope.is_lead:
-                    req = ev.PermissionRequest(
-                        tool_call_id="doom_loop",
-                        tool="LoopGuard",
-                        args={"reason": stop_reason},
-                        reason=stop_reason,
-                        source="doom_loop",
-                    )
-                    ans = await self.can_use_tool(req)
-                    if ans.allow:
-                        self.loop_break_stop = None
-                        self.loop_guard.reset_progress_on_steering()
-                        self.breaker.forget_denials()
-                        self._clear_read_ledger()
-                        note = (
-                            "<loop-guard-strategy>\n"
-                            "The user explicitly approved continuing past the doom-loop warning. "
-                            "Do NOT repeat the previous failed or identical tool call; take a new approach.\n"
-                            "</loop-guard-strategy>"
-                        )
-                        return self._within_limits(NextTurn((req,), user_note=note))
-                    return Stop(ev.TerminalError(message=stop_reason), (req, ev.Notice(text=stop_reason)))
-                return Stop(ev.TerminalError(message=stop_reason), (ev.Notice(text=stop_reason),))
-            case FirstTurn() | ToolsRan():
+                return await self._handle_doom_loop(self.loop_break_stop)
+            case FirstTurn():
                 return self._within_limits(NextTurn())
+            case ToolsRan():
+                return await self._evaluate_post_tool_guards()
             case Answered() if self._take_steers():
                 # 回答剛結束時已有排隊輸入：同一個請求接著跑下一輪，於下個回合邊界注入 <user-steering>
                 return self._within_limits(NextTurn())
@@ -612,6 +591,136 @@ class TurnRunner:
                                         f"（第 {self.repetition_rescues}/{MAX_REPETITION_RESCUES} 次）")
                 return self._within_limits(NextTurn((notice,), user_note=REPETITION_RESCUE_NOTE))
         assert_never(outcome)
+
+    async def _handle_doom_loop(self, stop_reason: str) -> TurnDecision:
+        if self.can_use_tool is not None and self.agent.scope.is_lead:
+            req = ev.PermissionRequest(
+                tool_call_id="doom_loop",
+                tool="LoopGuard",
+                args={"reason": stop_reason},
+                reason=stop_reason,
+                source="doom_loop",
+            )
+            ans = await self.can_use_tool(req)
+            if ans.allow:
+                self.loop_break_stop = None
+                self.loop_guard.reset_progress_on_steering()
+                self.breaker.forget_denials()
+                self._clear_read_ledger()
+                note = (
+                    "<loop-guard-strategy>\n"
+                    "The user explicitly approved continuing past the doom-loop warning. "
+                    "Do NOT repeat the previous failed or identical tool call; take a new approach.\n"
+                    "</loop-guard-strategy>"
+                )
+                return self._within_limits(NextTurn((req,), user_note=note))
+            return Stop(ev.TerminalError(message=stop_reason), (req, ev.Notice(text=stop_reason)))
+        return Stop(ev.TerminalError(message=stop_reason), (ev.Notice(text=stop_reason),))
+
+    async def _evaluate_post_tool_guards(self) -> TurnDecision:
+        """Run Tier 2 state saturation and Tier 3 advisory LLM judge strictly after CommitTurn."""
+        self.loop_guard.update_toggles(self.agent.config.guards)
+        self.loop_guard.on_turn_completed()
+
+        state_brk = self.loop_guard.consume_state_steer()
+        if state_brk is not None:
+            if state_brk.should_stop:
+                self.loop_break_stop = state_brk.notice
+                return await self._handle_doom_loop(state_brk.notice)
+            return self._within_limits(
+                NextTurn((ev.Notice(text=state_brk.notice),), user_note=state_brk.strategy_note)
+            )
+
+        if self.loop_guard.config.llm:
+            verdict = await self._maybe_run_llm_loop_judge()
+            if verdict is not None:
+                llm_brk = self.loop_guard.record_llm_verdict(verdict)
+                if llm_brk is not None:
+                    if llm_brk.should_stop:
+                        self.loop_break_stop = llm_brk.notice
+                        return await self._handle_doom_loop(llm_brk.notice)
+                    return self._within_limits(
+                        NextTurn((ev.Notice(text=llm_brk.notice),), user_note=llm_brk.strategy_note)
+                    )
+
+        return self._within_limits(NextTurn())
+
+    async def _maybe_run_llm_loop_judge(self) -> LoopJudgeVerdict | None:
+        """Dispatch Tier 3 semantic loop judge without ever acquiring subagent_semaphore; fail-open on error."""
+        pool = self.agent.services.model_pool
+        if pool is None or not getattr(pool, "is_configured", False):
+            return None
+
+        own_model = self.agent.scope.model or self.agent.lead_model
+        own_ep = getattr(getattr(own_model, "base", own_model), "endpoint", None)
+        preview = (
+            pool.preview_auxiliary("classifier", deferrable=True, background=True)
+            if hasattr(pool, "preview_auxiliary")
+            else None
+        )
+
+        if not self.agent.scope.is_lead:
+            if preview is None:
+                return None
+            cand_ep = getattr(getattr(preview.model, "base", preview.model), "endpoint", None)
+            if own_ep is not None and (cand_ep is None or cand_ep is own_ep):
+                return None
+            single_slot = False
+        else:
+            single_slot = preview is None
+
+        if not self.loop_guard.should_run_llm_judge(single_slot=single_slot):
+            return None
+
+        decision: Any = None
+        try:
+            if hasattr(pool, "dispatch_auxiliary"):
+                if not self.agent.scope.is_lead:
+                    decision = await pool.dispatch_auxiliary(
+                        "classifier", deferrable=True, background=True, probe_slots=False
+                    )
+                    if decision is None:
+                        return None
+                    cand_ep = getattr(getattr(decision.model, "base", decision.model), "endpoint", None)
+                    if own_ep is not None and (cand_ep is None or cand_ep is own_ep):
+                        return None
+                    model = pool.failover(decision.model, role="classifier")
+                elif not single_slot:
+                    decision = await pool.dispatch_auxiliary("classifier", deferrable=True, background=True)
+                    if decision is None:
+                        if not self.loop_guard.should_run_llm_judge(single_slot=True):
+                            return None
+                        decision = await pool.dispatch_auxiliary("classifier", deferrable=False, background=False)
+                    if decision is None:
+                        return None
+                    model = pool.failover(decision.model, role="classifier")
+                else:
+                    decision = await pool.dispatch_auxiliary("classifier", deferrable=False, background=False)
+                    if decision is None:
+                        return None
+                    model = pool.failover(decision.model, role="classifier")
+            else:
+                if not self.agent.scope.is_lead:
+                    return None
+                model = pool.failover(pool.for_role("classifier"), role="classifier")
+
+            self.loop_guard.record_llm_judge_run()
+            messages = self.loop_guard.build_llm_judge_prompt(self.prompt)
+            usage = self.agent.scope.usage.root().child("loop_judge")
+            on_usage = lambda u: usage.call(u.prompt_tokens, u.completion_tokens, u.cached_tokens)
+            traced_model = traced(model, self.session, "loop_judge", self.name)
+            async with asyncio.timeout(self.loop_guard.llm_timeout_s):
+                reply = await ev.stream_text(traced_model.stream(messages, []), on_usage)
+            return parse_llm_judge_verdict(reply)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            self.session.log("loop_judge_failed", error=f"{type(exc).__name__}: {exc}")
+            return None
+        finally:
+            res = getattr(decision, "reservation", None)
+            if res is not None:
+                res.release()
 
     async def _failed(self, message: str, events: tuple[ev.Event, ...]) -> Stop:
         hook_events = await self.agent.services.hooks.on_model_error(self.origin, message)
@@ -687,6 +796,7 @@ class TurnRunner:
     def begin_turn(self) -> ModelTurn:
         index = self.turns
         self.turns += 1
+        self.loop_guard.update_toggles(self.agent.config.guards)
         self.executor = self._new_executor()
         return ModelTurn(index, self.executor, time.perf_counter(),
                          (self.usage_total["prompt_tokens"], self.usage_total["completion_tokens"]))

@@ -814,6 +814,7 @@ class Agent:
         from ..tools.project import skill_tool
         self.services.project = project
         self.refresh_system_prompt()
+        self.discard_sidecar("project_reloaded")
         self.services.permissions.memory_stores = project.memory_stores
         self.scope.tools.add(skill_tool(project))
 

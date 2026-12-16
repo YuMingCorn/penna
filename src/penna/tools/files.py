@@ -40,6 +40,7 @@ from ..utils.temp_files import write_atomic
 
 READ_FOOTER_RESERVE = 400
 SYNTAX_CHECK_MAX_CHARS = 100_000
+READ_DEDUP_PREFIX = "[already in context:"
 
 
 def _cut_oversized_first_line(row: str, budget: int) -> str:
@@ -172,15 +173,20 @@ def _read(args: dict, ctx: ToolContext) -> str | ToolOutput:
     ledger = _read_ledger(ctx)
     mtime_ns = _mtime_ns(p)
     seen = ledger.get(key) if ledger is not None else None
-    same_content = cur_hash is None or (seen is not None and seen.get("sha256") == cur_hash)
+    file_digest = content_sha256(raw_bytes) if raw_bytes is not None else cur_hash
+    same_content = (
+        (cur_hash is None or (seen is not None and seen.get("sha256") == cur_hash))
+        and (file_digest is None or (seen is not None and seen.get("content_sha256") == file_digest))
+    )
     if seen is not None and seen["mtime_ns"] == mtime_ns and same_content:
         if len(seen["body"]) >= 500 and _still_visible(ctx, seen):
-            return (f"[already in context: {args['file_path']} lines {start + 1}-{seen['end']} is unchanged and still "
+            return (f"{READ_DEDUP_PREFIX} {args['file_path']} lines {start + 1}-{seen['end']} is unchanged and still "
                     "visible above; continue without re-reading]")
     body = _page(rows, len(lines), start, note, read_token_budget(_window_of(ctx)))
     seen = {
         "mtime_ns": mtime_ns,
         "sha256": cur_hash,
+        "content_sha256": file_digest,
         "body": body,
         "call_id": ctx.tool_call_id,
         "end": start + sum(1 for row in body.split("\n") if row[:6].strip().isdigit()),

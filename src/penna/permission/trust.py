@@ -79,6 +79,56 @@ def _resolved_key(path: Path) -> str:
     return os.path.normcase(str(path.resolve()))
 
 
+def _safe_home_keys(home: Path | None = None) -> set[str]:
+    keys: set[str] = set()
+    candidates: list[Path | str | None] = [home]
+    try:
+        candidates.append(Path.home())
+    except (RuntimeError, KeyError, OSError):
+        pass
+    for raw in candidates:
+        if raw is None:
+            continue
+        try:
+            keys.add(_resolved_key(Path(raw).expanduser()))
+        except (OSError, RuntimeError, ValueError):
+            continue
+    return keys
+
+
+def project_trust_root(workdir: Path | str, *, home: Path | None = None) -> Path:
+    """Return the project trust and discovery root for `workdir`.
+
+    Walks upward to the nearest directory containing `.git` (file or directory),
+    stopping at submodule/worktree boundaries and never returning or crossing `$HOME`.
+    Falls back to resolved `workdir` when not inside a qualifying git checkout.
+    """
+    start = Path(workdir).expanduser().resolve()
+    home_keys = _safe_home_keys(home)
+    for d in (start, *start.parents):
+        try:
+            if _resolved_key(d) in home_keys:
+                return start
+        except (OSError, RuntimeError):
+            return start
+        dotgit = d / ".git"
+        try:
+            if dotgit.is_dir() or dotgit.is_file():
+                return d
+        except OSError:
+            continue
+    return start
+
+
+def project_scan_roots(workdir: Path | str, *, home: Path | None = None) -> tuple[Path, ...]:
+    """Return deduplicated project roots ordered from repo root to workdir (lowest to highest priority)."""
+    work = Path(workdir).expanduser().resolve()
+    trust_root = project_trust_root(work, home=home)
+    if _resolved_key(trust_root) == _resolved_key(work):
+        return (work,)
+    return (trust_root, work)
+
+
 def project_env_file(cwd: Path | str | None = None) -> Path | None:
     start = Path(cwd if cwd is not None else Path.cwd()).resolve()
     for folder in (start, *start.parents):
@@ -106,39 +156,61 @@ def _env_endpoint_items(env_file: Path) -> list[RiskItem]:
 def scan_workspace_risks(workdir: Path | str, *, home: Path | None = None,
                          cwd: Path | str | None = None) -> WorkspaceRiskSummary:
     root = Path(workdir).expanduser().resolve()
-    items = list(load_settings(root, home=home, restrict_project=True).skipped)
-    if env_file := project_env_file(cwd):
-        items.extend(_env_endpoint_items(env_file))
-    items.extend(_agent_def_items(root, home))
-    items.extend(_skill_items(root, home))
-    items.extend(_plugin_items(root, home))
+    scan_roots = project_scan_roots(root, home=home)
+    items: list[RiskItem] = []
+    seen_items: set[tuple[str, str, str]] = set()
+
+    def _add(found: list[RiskItem]) -> None:
+        for item in found:
+            key = (item.kind, item.detail, item.source)
+            if key not in seen_items:
+                seen_items.add(key)
+                items.append(item)
+
+    for scan_root in scan_roots:
+        _add(list(load_settings(scan_root, home=home, restrict_project=True).skipped))
+    if env_file := project_env_file(cwd if cwd is not None else root):
+        _add(_env_endpoint_items(env_file))
+    _add(_agent_def_items(scan_roots, home))
+    _add(_skill_items(scan_roots, home))
+    _add(_plugin_items(scan_roots, home))
     return WorkspaceRiskSummary(root, tuple(items))
 
 
-def _plugin_items(root: Path, home: Path | None) -> list[RiskItem]:
+def _plugin_items(roots: Path | tuple[Path, ...], home: Path | None) -> list[RiskItem]:
     """專案的 .penna/plugins/ 包含可注入的 skill、agent、hooks 或 MCP，必須經過工作區信任閘門。"""
-    proj_plugins = project_dir(root) / "plugins"
-    if not proj_plugins.is_dir():
-        return []
+    scan_roots = (roots,) if isinstance(roots, Path) else roots
     try:
-        if _resolved_key(proj_plugins) == _resolved_key(penna_home(home) / "plugins"):
-            return []
+        user_plugins_key = _resolved_key(penna_home(home) / "plugins")
     except OSError:
-        pass
+        user_plugins_key = ""
     items: list[RiskItem] = []
-    try:
-        entries = sorted(p for p in proj_plugins.iterdir() if p.is_dir() and not p.name.startswith("."))
-    except OSError:
-        return []
-    for pack_dir in entries:
-        items.append(RiskItem("plugins", clean_detail(pack_dir.name), str(pack_dir)))
+    seen: set[str] = set()
+    for root in scan_roots:
+        proj_plugins = project_dir(root) / "plugins"
+        if not proj_plugins.is_dir():
+            continue
+        try:
+            key = _resolved_key(proj_plugins)
+        except OSError:
+            continue
+        if (user_plugins_key and key == user_plugins_key) or key in seen:
+            continue
+        seen.add(key)
+        try:
+            entries = sorted(p for p in proj_plugins.iterdir() if p.is_dir() and not p.name.startswith("."))
+        except OSError:
+            continue
+        for pack_dir in entries:
+            items.append(RiskItem("plugins", clean_detail(pack_dir.name), str(pack_dir)))
     return items
 
 
-def _skill_items(root: Path, home: Path | None) -> list[RiskItem]:
+def _skill_items(roots: Path | tuple[Path, ...], home: Path | None) -> list[RiskItem]:
     """專案的 .penna/.agents/.claude/.gemini/skills/*/SKILL.md 會在未信任前注入指示，必須先經過工作區信任閘門。"""
     from ..context.project import EXTERNAL_SKILL_FAMILIES, skill_files, user_home
 
+    scan_roots = (roots,) if isinstance(roots, Path) else roots
     personal_home = Path(home) if home is not None else user_home()
     personal_roots: set[str] = set()
     try:
@@ -151,7 +223,11 @@ def _skill_items(root: Path, home: Path | None) -> list[RiskItem]:
                 personal_roots.add(_resolved_key(personal_home / dotdir / "skills"))
             except OSError:
                 pass
-    candidate_dirs = [project_dir(root) / "skills", *(root / dotdir / "skills" for dotdir, _, _ in EXTERNAL_SKILL_FAMILIES)]
+    candidate_dirs = [
+        folder
+        for root in scan_roots
+        for folder in (project_dir(root) / "skills", *(root / dotdir / "skills" for dotdir, _, _ in EXTERNAL_SKILL_FAMILIES))
+    ]
     items: list[RiskItem] = []
     seen: set[str] = set()
     for folder in candidate_dirs:
@@ -169,19 +245,31 @@ def _skill_items(root: Path, home: Path | None) -> list[RiskItem]:
     return items
 
 
-def _agent_def_items(root: Path, home: Path | None) -> list[RiskItem]:
+def _agent_def_items(roots: Path | tuple[Path, ...], home: Path | None) -> list[RiskItem]:
     """專案的 .penna/agents/*.md 會改子 agent 的系統提示與權限，跟 hook 一樣要先信任。家目錄本身就是使用者層，不算。"""
-    folder = project_dir(root) / "agents"
+    from ..context.project import contained_agent_files
+
+    scan_roots = (roots,) if isinstance(roots, Path) else roots
     try:
-        if folder.resolve() == (penna_home(home) / "agents").resolve():
-            return []
-        names = sorted(f.stem for f in folder.glob("*.md") if f.is_file())
+        user_agents_key = _resolved_key(penna_home(home) / "agents")
     except OSError:
-        return []
-    if not names:
-        return []
-    return [RiskItem("agent", clean_detail(f"{len(names)} 個：{', '.join(names[:5])}{' …' if len(names) > 5 else ''}"),
-                     str(folder))]
+        user_agents_key = ""
+    items: list[RiskItem] = []
+    seen: set[str] = set()
+    for root in scan_roots:
+        folder = project_dir(root) / "agents"
+        try:
+            key = _resolved_key(folder)
+        except OSError:
+            continue
+        if (user_agents_key and key == user_agents_key) or key in seen:
+            continue
+        seen.add(key)
+        names = sorted(f.stem for f in contained_agent_files(folder))
+        if names:
+            items.append(RiskItem("agent", clean_detail(f"{len(names)} 個：{', '.join(names[:5])}{' …' if len(names) > 5 else ''}"),
+                                  str(folder)))
+    return items
 
 
 @contextmanager
@@ -225,8 +313,11 @@ class TrustStore:
             return []
         return [x for x in data["trusted"] if isinstance(x, str) and x.strip()]
 
-    def is_trusted(self, workdir: Path | str) -> bool:
-        return normalize_dir(workdir) in self._trusted
+    def is_trusted(self, workdir: Path | str, *, home: Path | None = None) -> bool:
+        norm = normalize_dir(workdir)
+        if norm in self._trusted:
+            return True
+        return normalize_dir(project_trust_root(workdir, home=home)) in self._trusted
 
     def _write(self, trusted: list[str]) -> bool:
         tmp: Path | None = None

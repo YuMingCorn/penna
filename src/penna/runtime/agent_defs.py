@@ -28,9 +28,10 @@ from .hooks import HookOrigin
 from ..context.config import penna_home, project_dir
 from ..context.frontmatter import parse_simple_frontmatter, strip_frontmatter
 from ..context.plugins import PLUGIN_QUALIFIED_RX, PluginDiscoveryResult, discover_plugins
-from ..context.project import frontmatter_list
+from ..context.project import contained_agent_files, frontmatter_list
 from ..model.pool import normalize_tier, parse_tier_hint
 from ..permission.modes import normalize_mode
+from ..permission.trust import project_scan_roots, project_trust_root
 
 if TYPE_CHECKING:
     from ..tools.base import ToolContext
@@ -249,9 +250,7 @@ def _same_dir(a: Path, b: Path) -> bool:
 
 
 def _agent_files(directory: Path) -> list[Path]:
-    if not directory.is_dir():
-        return []
-    return sorted(p for p in directory.glob("*.md") if p.is_file() and not p.name.startswith("."))
+    return contained_agent_files(directory)
 
 
 def _tool_list(raw: str) -> tuple[str, ...]:
@@ -265,9 +264,13 @@ def _parse(md: Path, source: Source, errors: list[str]) -> AgentDef | None:
         errors.append(f"{md}: {e}")
         return None
     meta = parse_simple_frontmatter(text)
-    name, desc = meta.get("name", "").strip(), meta.get("description", "").strip()
-    if not name or not desc:
-        errors.append(f"{md}: frontmatter 缺少 {'name' if not name else 'description'}，已略過")
+    desc = meta.get("description", "").strip()
+    if not desc:
+        errors.append(f"{md}: frontmatter 缺少 description，已略過")
+        return None
+    name = meta.get("name", "").strip() or md.stem.strip()
+    if not name:
+        errors.append(f"{md}: frontmatter 缺少 name，已略過")
         return None
     if name.casefold() in RESERVED_NAMES_FOLDED:
         errors.append(f"{md}: agent 名稱 {name!r} 不能用（內建保留名稱，請重新命名此 agent 檔案與 name），已略過")
@@ -340,9 +343,15 @@ def load_agent_defs(
 ) -> AgentDefs:
     """讀使用者與專案的 agent 定義（內建保留名稱不可覆寫）；專案的同名定義勝過使用者。trusted=False 時略過專案的定義並記一則說明。"""
     defs = default_agent_defs()
-    user_dir, proj_dir = penna_home(home) / AGENTS_DIR_NAME, project_dir(workdir) / AGENTS_DIR_NAME
+    user_dir = penna_home(home) / AGENTS_DIR_NAME
+    trust_root = project_trust_root(workdir, home=home)
     roots: list[tuple[Path, Source]] = [(user_dir, "user")]
-    if not _same_dir(user_dir, proj_dir):               # 工作目錄就是家目錄時兩個位置是同一個資料夾：只讀一次
+    seen_dirs: list[Path] = [user_dir]
+    for sr in project_scan_roots(workdir, home=home):
+        proj_dir = project_dir(sr) / AGENTS_DIR_NAME
+        if any(_same_dir(existing, proj_dir) for existing in seen_dirs):
+            continue
+        seen_dirs.append(proj_dir)
         if trusted:
             roots.append((proj_dir, "project"))
         elif files := _agent_files(proj_dir):
@@ -363,7 +372,13 @@ def load_agent_defs(
         discovery = (
             plugin_discovery
             if plugin_discovery is not None
-            else discover_plugins(home=home, plugin_paths=tuple(plugin_paths), disabled_plugins=disabled_plugins)
+            else discover_plugins(
+                home=home,
+                plugin_paths=tuple(plugin_paths),
+                disabled_plugins=disabled_plugins,
+                workdir=trust_root,
+                trusted=trusted,
+            )
         )
         merge_plugin_agents(defs, discovery)
     return defs

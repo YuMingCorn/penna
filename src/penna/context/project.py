@@ -8,11 +8,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
+from ..permission.trust import project_scan_roots, project_trust_root
 from ..utils.gitroot import git_repo_root
 from .config import PROJECT_DIR_NAME, penna_home, project_dir
 from .frontmatter import parse_simple_frontmatter, strip_frontmatter
 from .memory import FileMemoryStore, MemoryHeader, memory_prompt_section, merge_headers, resolve_stores, sync_index
-from .plugins import PluginDiscoveryResult, discover_plugins, plugin_stamp_paths
+from .plugins import PluginDiscoveryResult, discover_plugins, plugin_stamp_paths, resolve_contained
 
 if TYPE_CHECKING:
     from .skill_usage import SkillUse
@@ -235,6 +236,7 @@ def skill_roots(workdir: Path, home: Path | None = None, extra: Iterable[Path] =
     include_bundled 為 None 時，只有真實環境（home=None）自動載入內建 Skill，隔離測試傳入自訂 home 時不混入。"""
     personal_home = Path(home) if home is not None else user_home()
     work = Path(workdir)
+    scan_roots = project_scan_roots(work, home=home)
     load_bundled = (home is None) if include_bundled is None else bool(include_bundled)
     candidates: list[tuple[Path, SkillSource]] = []
     if load_bundled:
@@ -244,11 +246,12 @@ def skill_roots(workdir: Path, home: Path | None = None, extra: Iterable[Path] =
         if personal_home is not None:
             candidates.append((personal_home / dotdir / "skills", personal_src))
         if trusted:
-            candidates.append((work / dotdir / "skills", project_src))
-    personal_dir, proj_dir = skill_dirs(work, home)
-    candidates.append((personal_dir, "personal"))
+            for sr in scan_roots:
+                candidates.append((sr / dotdir / "skills", project_src))
+    candidates.append((penna_home(home) / "skills", "personal"))
     if trusted:
-        candidates.append((proj_dir, "project"))
+        for sr in scan_roots:
+            candidates.append((project_dir(sr) / "skills", "project"))
 
     seen: set[str] = set()
     high_to_low: list[tuple[Path, SkillSource]] = []
@@ -266,6 +269,10 @@ def skill_roots(workdir: Path, home: Path | None = None, extra: Iterable[Path] =
 def skill_files(directory: Path) -> list[Path]:
     if not directory.is_dir():
         return []
+    try:
+        resolved_root = directory.resolve(strict=True)
+    except (OSError, RuntimeError, ValueError):
+        return []
     found: list[Path] = []
     seen: set[Path] = set()
     for pattern in ("*/SKILL.md", "*/*/SKILL.md"):
@@ -273,10 +280,46 @@ def skill_files(directory: Path) -> list[Path]:
             rel = md.relative_to(directory)
             if any(part.startswith(".") for part in rel.parts[:-1]):
                 continue
+            resolved = resolve_contained(resolved_root, md)
+            if resolved is None or not resolved.is_file():
+                continue
             if md not in seen:
                 seen.add(md)
                 found.append(md)
     return found
+
+
+def contained_agent_files(directory: Path) -> list[Path]:
+    if not directory.is_dir():
+        return []
+    try:
+        resolved_root = directory.resolve(strict=True)
+    except (OSError, RuntimeError, ValueError):
+        return []
+    found: list[Path] = []
+    for md in sorted(directory.glob("*.md")):
+        if md.name.startswith("."):
+            continue
+        resolved = resolve_contained(resolved_root, md)
+        if resolved is not None and resolved.is_file():
+            found.append(md)
+    return found
+
+
+def _agent_stamp_paths(workdir: Path, home: Path | None = None, *, trusted: bool = True) -> list[Path]:
+    dirs = [penna_home(home) / "agents"]
+    if trusted:
+        dirs.extend(project_dir(sr) / "agents" for sr in project_scan_roots(workdir, home=home))
+    seen: set[str] = set()
+    out: list[Path] = []
+    for folder in dirs:
+        resolved = safe_resolve(folder)
+        key = os.path.normcase(str(resolved if resolved is not None else folder))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.extend(contained_agent_files(folder))
+    return out
 
 
 def discover_skills(workdir: Path, home: Path | None = None, extra: Iterable[Path] = (),
@@ -287,13 +330,39 @@ def discover_skills(workdir: Path, home: Path | None = None, extra: Iterable[Pat
                     plugin_discovery: PluginDiscoveryResult | None = None) -> tuple[dict[str, Skill], list[str]]:
     skills: dict[str, Skill] = {}
     errors: list[str] = []
+    trust_root = project_trust_root(workdir, home=home)
     discovery = (
         plugin_discovery
         if (include_plugins and plugin_discovery is not None)
-        else (discover_plugins(home=home, plugin_paths=tuple(plugin_paths), disabled_plugins=disabled_plugins)
+        else (discover_plugins(home=home, plugin_paths=tuple(plugin_paths), disabled_plugins=disabled_plugins,
+                               workdir=trust_root, trusted=trusted)
               if include_plugins else None)
     )
     plugin_prefixes_folded = {p.prefix.casefold() for p in discovery.packs} if discovery is not None else set()
+
+    if not trusted:
+        personal_home = Path(home) if home is not None else user_home()
+        personal_roots: set[str] = set()
+        personal_candidates = [penna_home(home) / "skills"]
+        if personal_home is not None:
+            personal_candidates.extend(personal_home / dotdir / "skills" for dotdir, _, _ in EXTERNAL_SKILL_FAMILIES)
+        for pdir in personal_candidates:
+            resolved_p = safe_resolve(pdir)
+            personal_roots.add(os.path.normcase(str(resolved_p if resolved_p is not None else pdir)))
+        seen_skipped: set[str] = set()
+        for sr in project_scan_roots(workdir, home=home):
+            cand_dirs = [project_dir(sr) / "skills", *(sr / dotdir / "skills" for dotdir, _, _ in EXTERNAL_SKILL_FAMILIES)]
+            for folder in cand_dirs:
+                resolved_f = safe_resolve(folder)
+                key = os.path.normcase(str(resolved_f if resolved_f is not None else folder))
+                if key in personal_roots or key in seen_skipped:
+                    continue
+                seen_skipped.add(key)
+                if skipped := skill_files(folder):
+                    errors.append(
+                        f"{folder}: 專案尚未受信任，{len(skipped)} 個專案 Skill 已略過"
+                        "（信任這個資料夾後才會載入，見 /trust）"
+                    )
 
     for d, source in skill_roots(workdir, home, extra, trusted=trusted, include_bundled=include_bundled):
         is_project_source = source.endswith("_project") or source == "project"
@@ -532,12 +601,13 @@ class ProjectContext:
         p_paths = tuple(Path(p).expanduser() for p in plugin_paths)
         disabled = tuple(sorted({str(d).strip() for d in disabled_plugins if str(d).strip()}, key=str.casefold))
         approved = tuple(sorted({str(a).strip() for a in approved_plugin_exec if str(a).strip()}, key=str.casefold))
+        trust_root = project_trust_root(workdir, home=home)
         discovery = (
             discover_plugins(
                 home=home,
                 plugin_paths=p_paths,
                 disabled_plugins=disabled,
-                workdir=workdir,
+                workdir=trust_root,
                 trusted=trusted,
                 approved_plugin_exec=approved,
             )
@@ -559,14 +629,16 @@ class ProjectContext:
     def reloaded(self, skill_paths: Iterable[Path | str] | None = None,
                  *, plugin_paths: Iterable[Path | str] | None = None,
                  disabled_plugins: Collection[str] | None = None,
-                 approved_plugin_exec: Collection[str] | None = None) -> "ProjectContext":
+                 approved_plugin_exec: Collection[str] | None = None,
+                 trusted: bool | None = None) -> "ProjectContext":
         """重新讀一次；skill_paths 有給就換成新的額外 Skill 位置（設定檔的 skillPaths 改了）。"""
         paths = self.skill_paths if skill_paths is None else skill_paths
         p_paths = self.plugin_paths if plugin_paths is None else plugin_paths
         disabled = self.disabled_plugins if disabled_plugins is None else disabled_plugins
         approved = self.approved_plugin_exec if approved_plugin_exec is None else approved_plugin_exec
+        is_trusted = self.trusted if trusted is None else bool(trusted)
         return ProjectContext.load(self.workdir, self.home, self.max_instruction_chars, paths, self.memory_stores,
-                                   trusted=self.trusted, include_bundled=self.include_bundled,
+                                   trusted=is_trusted, include_bundled=self.include_bundled,
                                    plugin_paths=p_paths, disabled_plugins=disabled,
                                    approved_plugin_exec=approved,
                                    include_plugins=self.include_plugins)
@@ -574,15 +646,18 @@ class ProjectContext:
     def source_stamp(self, skill_paths: Iterable[Path | str] | None = None,
                      *, plugin_paths: Iterable[Path | str] | None = None
                      ) -> tuple[tuple[str, ...], tuple[tuple[str, int, int], ...]]:
-        """額外 Skill 位置的清單，加上每個說明檔與 SKILL.md 的（路徑, mtime_ns, 大小）。
-        新增或刪除 Skill 時檔案清單會變；大小也要比，因為 Windows 上很快的連續寫入可能留下相同的 mtime。"""
+        """額外 Skill 位置的清單，加上每個說明檔、SKILL.md 與 agent 定義檔的（路徑, mtime_ns, 大小）。
+        新增或刪除檔案時清單會變；大小也要比，因為 Windows 上很快的連續寫入可能留下相同的 mtime。"""
         extra = self.skill_paths if skill_paths is None else tuple(Path(p).expanduser() for p in skill_paths)
         p_paths = self.plugin_paths if plugin_paths is None else tuple(Path(p).expanduser() for p in plugin_paths)
         files = [*instruction_paths(self.workdir, self.home),
                  *(md for d, _ in skill_roots(self.workdir, self.home, extra, trusted=self.trusted,
-                                              include_bundled=self.include_bundled) for md in skill_files(d))]
+                                              include_bundled=self.include_bundled) for md in skill_files(d)),
+                 *_agent_stamp_paths(self.workdir, self.home, trusted=self.trusted)]
         if self.include_plugins:
-            files.extend(plugin_stamp_paths(home=self.home, plugin_paths=p_paths, workdir=self.workdir, trusted=self.trusted))
+            files.extend(plugin_stamp_paths(home=self.home, plugin_paths=p_paths,
+                                            workdir=project_trust_root(self.workdir, home=self.home),
+                                            trusted=self.trusted))
         out = []
         for p in files:
             try:
