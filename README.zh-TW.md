@@ -1,7 +1,7 @@
 <p align="center"><img src="assets/penna-icon.svg" width="128" alt="penna 羽毛筆圖示"></p>
 <h1 align="center">penna</h1>
 <p align="center">執行於本機終端機的通用代理，支援 OpenAI 相容端點與 Anthropic、Gemini、OpenAI Codex 原生 API。它可編輯檔案、執行指令、唯讀檢視文字、圖片與常見文件，並由每位使用者在個人電腦連線自選的模型伺服器。</p>
-<p align="center"><a href="README.md">English README</a> · <a href="docs/release-0.2.0.md">0.2.0 釋出說明</a> · <a href="GLOSSARY.md">術語表</a> · <a href="CHANGELOG.md">更新紀錄</a></p>
+<p align="center"><a href="README.md">English README</a> · <a href="docs/ARCHITECTURE.md">系統架構</a> · <a href="GLOSSARY.md">術語表</a> · <a href="CHANGELOG.md">更新紀錄 (0.6.0)</a></p>
 
 ## 概念
 
@@ -23,7 +23,7 @@ penna 是單一核心的本機終端機通用代理，適合編輯檔案、執�
 
    全新啟動時模型池為空，系統包含零個模型節點，且 `lead`、`subagent`、`classifier` 與 `compact` 四個角色路由皆未指派。斜線指令可立即使用。若未設定模型節點就直接送出對話，畫面會印出開啟 `/model` 的提示。
 
-3. 輸入 `/model` 新增第一個模型節點。按 `a` 開啟空白內嵌表單，填入端點資訊或選取供應商範本，再按 `p` 執行 5 秒真實 `GET /models` 健康探測。使用方向鍵指派角色路由後，按 `Ctrl+S` 一次原子儲存。API 金鑰只存在 `~/.penna/.env`，不會寫入 `settings.json`。
+3. 輸入 `/model` 開啟 `/settings` 內的 **Models** 分頁。按 `a` 新增模型節點，填入端點資訊或選取供應商範本，再按 `p` 執行 5 秒 `GET /models` 健康探測。指派角色路由（`lead`、`subagent`、`classifier`、`compact`）或 `tier1`/`tier2` 分層後即時原子儲存。API 金鑰只存在 `~/.penna/.env`，不會寫入 `settings.json`。
 4. 你也可以先執行 `penna setup` 建立 `~/.penna/settings.json` 與 `~/.penna/.env`，或在啟動時直接傳入旗標：
 
    ```bash
@@ -112,8 +112,9 @@ src/penna/                  可安裝的 Python 套件
 ├── tools/                  檔案、文件讀取、Bash、Monitor、網頁、瀏覽器、AST 符號、任務、MCP
 └── utils/                  檔案鎖、JSON 解析、密鑰遮罩、計費、可觀測紀錄
 
-tests/                      離線單元、性質、cassette、終端機、e2e 與架構分層測試
-docs/                       釋出說明與架構決策紀錄
+tests/                      38 套核心不變量單元測試、1,162 項零 Mock E2E、53 項 VT 終端測試
+benchmarks/                 公開客觀基準資料集與 penna vs mcode A/B 評測執行器（ADR 0016）
+docs/                       系統架構總覽（ARCHITECTURE.md）、釋出說明與 ADR 0001 至 0016
 packaging/                  PyInstaller 規格、進入點與 Windows 安裝程式建置腳本
 assets/                     羽毛筆 SVG 圖示
 GLOSSARY.md                 專案領域術語表
@@ -135,22 +136,23 @@ CHANGELOG.md                繁體中文版本更新紀錄
 
 | 模組領域 | 行為摘要 | 主要檔案 |
 |---|---|---|
-| 模型池與健康探測 | 全新啟動時模型池為空且角色路由未指派。單一面板 `/model` 草稿編輯器於記憶體修改節點與路由，支援 5 秒真實 `GET /models` 健康探測，按 `Ctrl+S` 一次原子儲存。預設聊天連線重試預算為 15 秒、首位元組讀取逾時為 60 秒，重試期間即時顯示進度並可按 `Esc` 取消。多節點設定依 `fallback_order` 自動備援，並依供應商對應推論程度參數。 | `src/penna/model/pool.py`、`src/penna/model/client.py`、`src/penna/cli/model_panel.py` |
-| 工具與文件讀取 | 單一通用核心註冊內建檔案、Shell、網頁、任務與子代理工具並可選裝 Playwright `Browser`，進階工具透過 `ToolSearch` 按需載入。`Read` 支援唯讀檢視文字、圖片與常見文件格式（PDF、DOCX、XLSX、PPTX），`Write` 與 `Edit` 會拒絕以純文字覆寫二進位文件。MCP 支援 stdio 與 Streamable HTTP，須在設定中標記 `"trust": true` 才採信 `readOnlyHint`。系統提示詞要求模型直接經由 `Bash` 執行指令，不主動建立暫存 `.sh` 或 `.ps1` 腳本。 | `src/penna/tools/`、`src/penna/tools/mcp.py`、`src/penna/context/prompt.py` |
-| 全螢幕 TUI 與快捷鍵 | 預設終端機介面將回合內決策留在主對話流（ADR 0010），低頻管理與長文檢視沿用 ADR 0009 面板契約。權限確認前會先顯示 `Edit`/`Write` 有限行數彩色 diff 或 `Bash` 完整指令與工作目錄，輸入草稿期間背景權限佇列不搶焦點並以徽章提示（按 `Alt+A` 或 `/approve` 處理）。執行中按 `Enter` 排入單一回合邊界佇列而不中止進行中工具，`Esc` 立即中斷且永不清空草稿，閒置空白連按兩下 `Esc` 或 `/rewind` 開啟統一回溯，行首 `!` 直接執行繞過 Plan Mode 的本機 Shell 並將遮罩截斷輸出併入上下文，`Ctrl+A` 回到行首，`F2`/`/select` 切換原生拖曳選取，`F3`/`/copy [last|code]` 複製回覆並支援 OSC 52 退回，`F4`/`Ctrl+B`/`/bg` 將前景子代理轉背景，`Ctrl+O` 切換卡片展開，超過 400 行自動落盤並可用 `/pager` 檢視。`/context` 以四套主題配色呈現圓角面板、單條分段水平條與分類明細表。跨對話 Input History 上限固定為 100 筆，草稿狀態顯示 `N/N history`，按上下鍵瀏覽時顯示 `↑ pos/N history`。狀態列在 80 欄採四級裁切保底安全訊號，退出前若有存活背景工作會先確認。 | `src/penna/cli/screen.py`、`src/penna/cli/views.py`、`src/penna/cli/shell_escape.py`、`src/penna/cli/clipboard.py`、`src/penna/cli/keymap.py`、`src/penna/cli/theme.py` |
-| 背景子代理與 Monitor | `Agent` 工具預設以 `background=True` 啟動背景子代理，需確認的工具呼叫進入互動式權限佇列，並支援 `isolation="worktree"` 建立 Worktree 隔離。使用者可於代理面板個別中止前景子代理，並在 `.penna/agents/` 與 `~/.penna/agents/` 定義具名代理。`Monitor` 可對新指令或既有背景作業 `job_id` 建立監控串流，`/jobs` 提供即時檢視、按 `u` 解除掛載監看與按 `x`/`d` 中止行程，主代理閒置時最多自動喚醒 5 輪。 | `src/penna/runtime/subagent.py`、`src/penna/runtime/agent_defs.py`、`src/penna/tools/bash.py`、`src/penna/cli/jobs_panel.py`、`src/penna/cli/idle_wake.py` |
-| Skill、專案規則與 `/resume` | 分層 `AGENTS.md` 支援 `@import`，`/init` 僅管理 `AGENTS.md` 且不提供專案層系統提示詞覆寫。Skill 依 Skill 來源優先序自動探索專案與個人層 `.penna`、`.agents`、`.claude`、`.gemini` 以及 `skillPaths`，`/skills` 會標示確切來源。`/resume` 計算有效訊息數並標記 `/clear` 對話，切換時清除舊畫面、回放最近 4 輪內容，並提示執行 `/recap` 產生對話摘要而不自動消耗 token。 | `src/penna/context/project.py`、`src/penna/context/session.py`、`src/penna/context/recap.py`、`src/penna/cli/commands.py` |
-| 記憶庫與 SHA-256 完整性 | `~/.penna/memory` 使用者記憶庫與每座版本庫的專案記憶庫皆由 `FileMemoryStore` 管理，具備鎖定原子寫入 `sync_index` 與編輯後即時同步 `MEMORY.md`。每座記憶庫維護 `.hashes.json` 記憶雜湊清冊，寫入前核對 SHA-256 攔截衝突並警告外部修改。系統提供 `DeleteMemory`、`/memory [list|show|delete|verify|rehash]`，並阻擋專案 `.env` 設定 `PENNA_MEMORY_PATH_OVERRIDE` 與 `PENNA_DISABLE_AUTO_MEMORY`。 | `src/penna/context/memory.py`、`src/penna/tools/files.py`、`src/penna/cli/commands.py` |
-| 權限、檢查點、壓縮與 Hook | 結合六種權限模式、deny 與 ask 與 allow 規則、受保護檔案清單與資料夾信任檢查，在核准前封鎖專案 hook、MCP 伺服器與端點覆寫。`before_tool` hook 僅能預先放行模式預設詢問，無法覆寫 `guard`、`rule` 或 `memory` 保護。`TaskStore` 與 `WorktreeManager` 強制執行 `task_id` 嚴格白名單，行首 `!` 本機 Shell 跳脫不分大小寫中和開與閉包裝標籤並嚴守 `max_chars` 上限，`MemoryExtractor` 跨平台拒絕 Windows 保留裝置檔名並於併發重置期間維持浮水印單調性。統一 `/rewind` 與閒置雙擊 `Esc` 透過 rewind epoch 隔離目前有效分支的檢查點，在磁碟保留歷史紀錄並於還原前自動建立安全還原點。上下文壓縮分三層運作並支援選用的背景 `precompute` 摘要，提供 13 個生命週期 hook 事件，並可用 `penna trace export` 將 JSONL 紀錄轉成 OpenAI 對話格式。 | `src/penna/permission/engine.py`、`src/penna/permission/checkpoint.py`、`src/penna/context/memory_extract.py`、`src/penna/runtime/compaction.py`、`src/penna/runtime/hooks.py`、`src/penna/runtime/trace_export.py` |
+| 模型池與槽位調度 | 全新啟動時模型池為空。`/model` 開啟 `/settings` 的 Models 分頁，提供 5 秒 `GET /models` 健康探測、`llama.cpp` `/slots` 槽位探測與即時原子儲存。`ModelPool.dispatch_auxiliary` 在 `tier1` 與 `tier2` 間依可用槽位調度輔助角色並保留主對話槽位（ADR 0014）。單節點 429 與 5xx 不再多層放大重試，無 `[DONE]` 或 `finish_reason` 的截斷 SSE 串流明確報錯。 | `src/penna/model/pool.py`、`src/penna/model/client.py`、`src/penna/cli/model_panel.py` |
+| 工具、文件與檔案防護 | 單一通用核心註冊內建檔案、Shell、網頁、任務與子代理工具並可選裝 Playwright `Browser`，進階工具透過 `ToolSearch` 按需載入（ADR 0004）。`Read` 唯讀檢視文字、經 chunk/標頭校驗的圖片與文件（PDF、DOCX、XLSX、PPTX，含大小與行數上限）。`Write` 與 `Edit` 強制 SHA-256 防過期覆寫檢查，拒絕 Windows 保留裝置名、NTFS Alternate Data Streams (`:`) 與尾端點空白，且禁止純文字覆寫二進位文件。 | `src/penna/tools/`、`src/penna/tools/mcp.py`、`src/penna/context/prompt.py` |
+| 全螢幕 TUI 與統一面板 | 回合內確認留在主對話流（ADR 0010），`/settings`、`/model`、`/plugins`、`/jobs` 與 `/pager` 統一遵守 Unix 鍵盤面板契約（ADR 0009）。權限確認先顯示彩色 diff 或完整指令與工作目錄；背景權限佇列在輸入草稿時改以徽章提示（`Alt+A` 或 `/approve`）。執行中按 `Enter` 排入下一回合邊界，`Esc` 立即中斷並終止 Windows 子行程樹，雙擊 `Esc` 或 `/rewind` 雙軸還原對話與檔案，`!` 執行本機 Shell 指令，結束子代理於 10 秒後自動淡出。 | `src/penna/cli/screen.py`、`src/penna/cli/views.py`、`src/penna/cli/panel.py`、`src/penna/cli/plugins_panel.py`、`src/penna/cli/jobs_panel.py`、`src/penna/cli/pager.py` |
+| Plugin Packs 與多 Skill 展開 | 宣告式 Plugin Packs 依序從 `~/.penna/plugins/`、受信任 `.penna/plugins/` 與 `pluginPaths` 載入並強制 `<Prefix>:<name>` 命名空間（ADR 0013），禁止專案 Skill 冒充已安裝外掛前綴。Marketplace 強制 git URL 白名單與 `spawn_tree` 非同步安裝（ConPTY 按 `Esc` 立即終止 `git-remote-http.exe`），隨附 `hooks` 與 `mcpServers` 須明確授權才啟用，`/plugins reload` 重建 hooks 並關閉已移除 MCP 行程。多 `/skill` 行內展開保留多行換行、縮排與大小寫獨立名稱。 | `src/penna/context/plugins.py`、`src/penna/context/project.py`、`src/penna/cli/plugins_panel.py`、`src/penna/cli/commands.py` |
+| 記憶 M3 與 SHA-256 完整性 | `FileMemoryStore` 管理 `~/.penna/memory` 使用者記憶與專案記憶，具備鎖定原子 `MEMORY.md` 同步與 `.hashes.json` SHA-256 CAS 衝突攔截（啟動 `verify_hashes=True` 警示外部修改）。`is_safe_memory_root` 禁止自訂記憶路徑指向 `.git` 或 `~/.penna`。寫入限制深度 `<= 3` 的 `.md` 檔，剝除不可見 Unicode（全 `Cf` 類別、Variation Selectors、軟連字號）並攔截注入標籤。支援 `Write(delete=true)`、背景零工具 `MemoryExtractor` 與 `/memory [list|status|show|delete|verify|rehash|consolidate]`。 | `src/penna/context/memory.py`、`src/penna/context/memory_extract.py`、`src/penna/tools/files.py` |
+| 上下文壓縮與 `<context-pointer>` | 工具輸出溢位、Layer-1 `ToolOutputClearer` 與 Layer-2 `LLMSummarizer` 統一輸出結構化 `<context-pointer>`，可用 `Read(offset, limit)` 或 `Grep` 回讀。`WindowPolicy` 支援低至 4096-token 小視窗縮放，可選 `precompute` 執行三路分片背景 `Sidecar` 摘要與 `carry_forward`，並獨立維護 3-Fail 停用與 3-Refill Thrash 斷路器與快速失敗重試（`bind_auxiliary_retry`）。 | `src/penna/runtime/compaction.py`、`src/penna/context/compact.py`、`src/penna/context/precompute.py` |
+| 信任閘門、權限與 LoopGuard | Workspace Trust Gate 掃描 `.env`、`settings.json`、`settings.local.json`、`mcp.json`、外掛、Skill、代理與 `constants`，未信任前全部阻擋。`plan` 模式與唯讀子代理從 schema 源頭隱藏寫入工具（ADR 0015）。單一確定性 `LoopGuard` 攔截重複呼叫、`Bash`/`TaskUpdate` 與 `Edit`/revert 震盪及 `thinking_runaway` 並以 `doom_loop` 升級。`_bypass_still_asks` 即使在 `bypassPermissions` 下仍保護 `settings.json`、`settings.local.json`、`mcp.json`、`trust.json` 與 `~/.penna/.env`。 | `src/penna/permission/trust.py`、`src/penna/permission/engine.py`、`src/penna/runtime/loop_guard.py`、`src/penna/permission/checkpoint.py` |
 
 ## CLI 旗標、子指令與權限模式
 
-支援的旗標包含 `--init`、`-p`、`--print`、`--output-format text|json|stream-json`、`--workdir`、`--mode`、`--base-url`、`--model`、`--effort`、`--api-key`、`--continue`、`--resume ID`、`--tui`、`--no-tui`、`--trust` 與 `--version`。使用 `--mode` 時可傳入 `bypass` 作為 `bypassPermissions` 的簡稱。
+支援的旗標包含 `--init`、`-p`、`--print`、`--output-format text|json|stream-json`、`--workdir`、`--mode`、`--base-url`、`--model`、`--effort`、`--api-key`、`--continue`、`--resume ID`、`--tui`、`--no-tui`、`--trust`、`--allow-memory-write` 與 `--version`。使用 `--mode` 時可傳入 `bypass` 作為 `bypassPermissions` 的簡稱。
 
 | 子指令 | 作用 |
 |---|---|
 | `penna setup` | 建立或補齊 `~/.penna/settings.json` 與只存金鑰的 `~/.penna/.env` 後結束。可搭配 `--base-url`、`--model` 與 `--api-key`。別名為 `--init`。 |
-| `penna config [list|get|set|reset]` | 透過快速路徑讀取或寫入分層設定，不載入完整代理也不連線模型。 |
+| `penna config [list|get|set|reset]` | 透過快速路徑讀寫 `user`、`project`、`local` 分層設定，不載入完整代理也不連線模型。 |
+| `penna plugin [list|add|remove|enable|disable|trust|untrust|marketplace]` | 管理 `user` 與 `project` 層級的 Plugin Packs 與 Marketplace（加上 `--trust` 納入已信任專案外掛）。 |
 | `penna skills [name|add <source> [name...]|remove <name>]` | 列出、檢視、安裝或移除 Skill。 |
 | `penna trace export <traces dir> -o train.jsonl` | 將紀錄的 JSONL trace 主代理回合匯出為 OpenAI 對話格式。 |
 
@@ -201,33 +203,40 @@ asyncio.run(main())
 
 若要調整 `agent.config` 中的不可變設定，請呼叫 `agent.reconfigure(...)`。選用功能可透過 `use_project`、`use_tasks`、`enable_subagents`、`use_browser` 與 `use_worktrees` 掛載。
 
-## 升級至 0.2.0
+## 0.6.0 重要更新
 
-- **預設空模型池。** 全新啟動時包含零個模型節點，`lead`、`subagent`、`classifier` 與 `compact` 四個角色路由皆未指派。缺少 `models.nodes` 的舊版頂層 `model.base_url` 不再自動沿用。請透過 `/model` 或明確的啟動旗標設定節點。
-- **單一面板 `/model` 與真實探測。** 模型節點、角色路由與空白內嵌表單整併為單一草稿面板，按 `Ctrl+S` 一次原子儲存。健康探測改為 5 秒真實 `GET /models` 請求，聊天連線重試預算為 15 秒，首位元組讀取逾時為 60 秒。
-- **預設啟動背景子代理。** `Agent` 預設 `background=True`，需確認的呼叫改進入互動式權限佇列，並直接支援 `isolation="worktree"`。需要前景等待時改傳 `background=False`，也可於空白輸入框按 `F4` 或 `Ctrl+B` 將執行中的前景子代理轉為背景。
-- **選取、複製、`/jobs` 與 `/resume`。** 按 `F2` 切換終端機原生拖曳選取，按 `F3` 或 `/copy [last|code]` 寫入系統剪貼簿或 OSC 52，`/jobs` 與 `/monitor` 提供即時工作檢視與中止。`/resume` 計算有效訊息數、標記 `/clear` 對話、切換時回放最近 4 輪並提示 `/recap`。
-- **SHA-256 記憶完整性與多來源 Skill。** 每座記憶庫建立 `.hashes.json` 記憶雜湊清冊，鎖定 `sync_index`，新增 `DeleteMemory` 與 `/memory [list|show|delete|verify|rehash]`，並封鎖不受信任專案 `.env` 覆寫記憶路徑。Skill 依專案優先於個人的順序探索 `.penna`、`.agents`、`.claude`、`.gemini` 與 `skillPaths`。
+- **正交迴圈控制與 `plan` 工具遮蔽（ADR 0015）。** 唯讀模式從 schema 源頭隱藏寫入工具；單一 `LoopGuard` 攔截重複呼叫、`Bash`/`TaskUpdate` 與 `Edit`/revert 震盪及 `thinking_runaway`；壓縮獨立維護 3-Fail 與 3-Refill Thrash 斷路器。
+- **測試金字塔倒轉與實機基準評測（ADR 0016）。** 單元測試縮減 80.2% 至 38 套核心不變量檔案（567 項），零 Mock 真實 E2E 擴充 10.8 倍至 1,162 項；新增 `benchmarks/` 公開題庫基準與 `penna` vs `mcode` 同模型 A/B 計分板。
+- **可檢索 `<context-pointer>` 與安全邊界硬化。** 工具溢位、Layer-1 清除與摘要統一產出 `<context-pointer>`；兩輪敵對 QA 共修復 48 項安全、信任閘門、記憶、壓縮、外掛與設定缺陷。
 
-較舊的 0.1.0 與 0.0.x 版本遷移說明請見 [CHANGELOG.md](CHANGELOG.md)。
+完整版本歷史請見 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 開發、測試、形式驗證與打包
 
-全部測試皆於離線狀態執行，不需連線真實模型伺服器。在非 UTF-8 語系的 Windows 終端機執行 `pytest` 前，請先設定 `PYTHONUTF8=1`。
+全部離線測試皆不需連線真實模型伺服器。在非 UTF-8 語系的 Windows 終端機執行 `pytest` 前，請先設定 `PYTHONUTF8=1`。
 
 ```bash
-uv run pytest
-uv run pytest tests/test_architecture_layers.py
 uv run mypy
+uv run pytest -n auto -m "not e2e and not terminal and not live_llm"
+uv run pytest -n auto tests/e2e -m "not e2e_tui and not terminal"
+uv run pytest -n 6 tests/e2e -m "e2e_tui or terminal"
+uv run pytest -n auto tests/terminal
 ```
 
-`uv run mypy` 依據 `pyproject.toml` 對 `src/penna/runtime`、`src/penna/context` 與 `src/penna/model` 執行嚴格型別檢查。`.github/workflows/ci.yml` 在 Ubuntu 與 Windows 上跨 Python 3.11、3.12 與 3.13 執行測試。由於 Python 3.11 的 `asyncio` 行為略有差異，修改非同步程式時請以 `uv sync --python 3.11 --extra test` 補測。
+連線本地 OpenAI 相容端點執行客觀基準評測：
+
+```bash
+uv run python benchmarks/fetch_datasets.py --core
+uv run python benchmarks/run_bench.py --tier 1 --harnesses penna,mcode --base-url http://127.0.0.1:8080/v1 --model <model-id> --timeout 300
+```
+
+`uv run mypy` 依據 `pyproject.toml` 對 `src/penna/runtime`、`src/penna/context` 與 `src/penna/model` 執行嚴格型別檢查。`.github/workflows/ci.yml` 在 Ubuntu 與 Windows 上跨 Python 3.11、3.12 與 3.13 執行測試。
 
 ### 形式驗證與本機效能最佳化
 
-- **性質與不變量測試套件。** 透過 Hypothesis 性質測試與狀態機（`tests/test_props_*.py`）以及有界與窮舉不變量驗證（`tests/test_prove_*.py`），鎖定權限格點、Shell 密鑰遮罩、WAL 重播、rewind 分支隔離、壓縮單調性、記憶邊界與並發上限。
-- **TLA+ 與 TLC 工具回合生命週期模型。** `.agents/skills/verify-tool-turn-lifecycle/ToolTurnLifecycle.tla` 針對串流工具執行、唯讀提早準備、`StreamRestart`、使用者中斷、檢查點與對話工具配對建立模型，由 TLC 窮舉 3,588 個相異狀態驗證 7 條安全與無死結性質。
-- **本機執行期效能最佳化。** 無樣式純文字串流繞過 Rich 排版管線直接寫入、`RepetitionDetector` 改以 C 層 `str.rfind` 尾端掃描、`PermissionEngine` 預編譯危險指令正則並快取單次 `CheckScope` 路徑解析與純字串 Bash 詞法結果、`RepoMap` 依 `(path, mtime_ns, size)` 快取 AST 符號大綱、TUI 任務列片段與凍結系統提示 token 估算導入快取，且 `penna.runtime.agent` 延遲載入執行期重量級模組。逐事件 WAL 檔案鎖定持久性與拒絕讀取檔案隔離維持不變。
+- **核心不變量與零 Mock E2E 套件。** Hypothesis 性質測試（`tests/test_props_*.py`）、形式證明（`tests/test_prove_*.py`）、架構分層閘門（`tests/test_architecture_layers.py` 禁止 `tests/e2e/test_*.py` 使用 Mock）與 1,162 項真實 E2E 測試驗證權限、Shell 遮罩、WAL 重播、rewind 隔離、壓縮、記憶完整性、外掛與設定邊界。
+- **TLA+ 與 TLC 工具回合生命週期模型。** `.agents/skills/verify-tool-turn-lifecycle/ToolTurnLifecycle.tla` 針對串流工具執行、唯讀提早準備、`StreamRestart`、中斷、檢查點與對話工具配對建立模型，由 TLC 窮舉 12,032 個狀態（6,960 個相異狀態）驗證 7 條安全與無死結性質。
+- **本機執行期效能最佳化。** 無樣式純文字串流直接寫出、`RepetitionDetector` 採 C 層 `str.rfind` 尾端掃描、`PermissionEngine` 預編譯正則與快取路徑解析及純 Bash 詞法、`RepoMap` 依 `(path, mtime_ns, size)` 快取 AST 符號大綱，且啟動記憶與任務快照採非阻塞載入。
 
 使用 `uv` 建置跨平台純 Python wheel 與原始碼封裝：
 
@@ -235,19 +244,20 @@ uv run mypy
 uv build --out-dir dist
 ```
 
-使用 PyInstaller 在 `dist/release/` 建置 Windows 獨立安裝程式套件：
+使用 PyInstaller 在 `dist/release/` 建置並煙霧驗證 Windows 獨立安裝程式套件：
 
 ```bash
 uv run --python 3.12 --no-project --with pyinstaller --with . python packaging/build_exe.py
 ```
 
-推送版本標籤例如 `v0.2.0` 會觸發 `.github/workflows/release.yml`，自動依 `packaging/penna.spec` 建置 wheel、sdist 與 Windows、Linux 執行檔並發佈到 GitHub Release。
+推送版本標籤例如 `v0.6.0` 會觸發 `.github/workflows/release.yml`，自動依 `packaging/penna.spec` 建置 wheel、sdist 與 Windows、Linux 執行檔並發佈到 GitHub Release。
 
 ## 文件導覽
 
 | 文件 | 說明 |
 |---|---|
-| [GLOSSARY.md](GLOSSARY.md) | 模型路由、背景執行、上下文與記憶庫的統一術語表。 |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 高階套件邊界、回合流程、四大不變量與測試金字塔說明。 |
+| [GLOSSARY.md](GLOSSARY.md) | 模型路由、背景執行、上下文、記憶庫與基準評測的統一術語表。 |
 | [docs/adr/0001-async-subagents-with-queued-permissions.md](docs/adr/0001-async-subagents-with-queued-permissions.md) | 預設執行背景子代理並導入互動式權限佇列的架構決策紀錄。 |
 | [docs/adr/0002-no-project-level-system-prompt-override.md](docs/adr/0002-no-project-level-system-prompt-override.md) | `/init` 僅管理 `AGENTS.md` 且禁止專案層系統提示詞覆寫的架構決策紀錄。 |
 | [docs/adr/0003-semver-release-gated-versioning.md](docs/adr/0003-semver-release-gated-versioning.md) | 改採釋出門檻 Semantic Versioning 2.0.0 版本規範的架構決策紀錄。 |
@@ -262,4 +272,6 @@ uv run --python 3.12 --no-project --with pyinstaller --with . python packaging/b
 | [docs/adr/0012-dedicated-exploration-tools-and-honest-tui-display.md](docs/adr/0012-dedicated-exploration-tools-and-honest-tui-display.md) | 唯讀探索工具引導與誠實 TUI 語意摘要的架構決策紀錄。 |
 | [docs/adr/0013-global-declarative-plugin-packs.md](docs/adr/0013-global-declarative-plugin-packs.md) | 使用者全域宣告式 Plugin Packs 與 `<Prefix>:<name>` 命名空間的架構決策紀錄。 |
 | [docs/adr/0014-unified-tier1-tier2-slot-aware-dispatch.md](docs/adr/0014-unified-tier1-tier2-slot-aware-dispatch.md) | 統一 tier1/tier2 槽位感知輔助模型調度與 `llama.cpp` `/slots` 快取的架構決策紀錄。 |
+| [docs/adr/0015-orthogonal-loop-control-and-tool-masking.md](docs/adr/0015-orthogonal-loop-control-and-tool-masking.md) | 正交 `LoopGuard` 控制、`plan` 工具遮蔽與獨立壓縮斷路器的架構決策紀錄。 |
+| [docs/adr/0016-test-pyramid-inversion-and-live-harness-benchmarking.md](docs/adr/0016-test-pyramid-inversion-and-live-harness-benchmarking.md) | 80% 單元測試精簡、10 倍零 Mock E2E 擴張、零信任 QA 契約與實機基準評測的架構決策紀錄。 |
 | [CHANGELOG.md](CHANGELOG.md) | Semantic Versioning 2.0.0 進版規範與精簡版本歷史紀錄。 |

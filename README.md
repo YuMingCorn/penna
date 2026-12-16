@@ -1,7 +1,7 @@
 <p align="center"><img src="assets/penna-icon.svg" width="128" alt="penna quill icon"></p>
 <h1 align="center">penna</h1>
 <p align="center">A general-purpose local terminal agent for OpenAI-compatible, Anthropic, Gemini, and OpenAI Codex models. It edits files, runs shell commands, inspects text, images, and common documents, and runs on your own machine against your own model server.</p>
-<p align="center"><a href="README.zh-TW.md">繁體中文 README</a> · <a href="docs/release-0.2.0.md">Release 0.2.0</a> · <a href="GLOSSARY.md">Glossary</a> · <a href="CHANGELOG.md">Changelog</a></p>
+<p align="center"><a href="README.zh-TW.md">繁體中文 README</a> · <a href="docs/ARCHITECTURE.md">Architecture</a> · <a href="GLOSSARY.md">Glossary</a> · <a href="CHANGELOG.md">Changelog (0.6.0)</a></p>
 
 ## Overview
 
@@ -23,7 +23,7 @@ Each person installs penna on their own computer and connects it to their own mo
 
    A fresh start opens with an empty model pool, zero Model Nodes, and unassigned Role Routes for `lead`, `subagent`, `classifier`, and `compact`. Slash commands work immediately. Sending chat text without a configured Model Node prints a hint to open `/model`.
 
-3. Run `/model` to add your first Model Node. Press `a` to open the blank inline form, enter your endpoint details or select a provider template, and press `p` to run a 5-second live `GET /models` Health Probe. Assign Role Routes with arrow keys and press `Ctrl+S` to save atomically. API keys live only in `~/.penna/.env` and never enter `settings.json`.
+3. Run `/model` to open the **Models** tab inside `/settings`. Press `a` to add a Model Node, enter your endpoint details or select a provider template, and press `p` to run a 5-second `GET /models` Health Probe. Assign Role Routes (`lead`, `subagent`, `classifier`, `compact`) or `tier1`/`tier2` tiers; edits save atomically. API keys live only in `~/.penna/.env` and never enter `settings.json`.
 4. You can also initialize `~/.penna/settings.json` and `~/.penna/.env` with `penna setup`, or pass explicit flags at launch:
 
    ```bash
@@ -112,8 +112,9 @@ src/penna/                  Installable Python package
 ├── tools/                  Files, document reading, Bash, Monitor, web, browser, AST symbols, tasks, MCP
 └── utils/                  File locks, JSON parsing, secret redaction, pricing, observability
 
-tests/                      Offline unit, property, cassette, terminal, e2e, and architecture tests
-docs/                       Release notes and architecture decision records
+tests/                      38 core invariant unit suites, 1,162 zero-mock E2E tests, 53 VT terminal tests
+benchmarks/                 Objective public datasets and penna vs mcode A/B benchmark runner (ADR 0016)
+docs/                       Architecture overview (ARCHITECTURE.md), release notes, and ADR 0001 to 0016
 packaging/                  PyInstaller spec, entry script, and Windows installer builder
 assets/                     Quill icon SVG
 GLOSSARY.md                 Project domain language
@@ -135,22 +136,23 @@ CHANGELOG.md                Version history in Traditional Chinese
 
 | Area | Behavior | Key modules |
 |---|---|---|
-| Model pool and probes | Fresh starts begin with an empty pool and unassigned Role Routes. The single-panel `/model` draft editor edits nodes and routes in memory, runs live 5-second `GET /models` Health Probes, and saves atomically on `Ctrl+S`. Default chat calls use a 15-second connect retry budget and a 60-second first-byte read timeout with live retry progress and `Esc` cancel. Multi-node setups fail over across `fallback_order` and map reasoning effort per provider. | `src/penna/model/pool.py`, `src/penna/model/client.py`, `src/penna/cli/model_panel.py` |
-| Tools and document reading | A single general-purpose core registers built-in file, shell, web, task, and subagent tools plus optional Playwright `Browser`, and defers specialized tools through `ToolSearch`. `Read` inspects text, images, and common document formats (PDF, DOCX, XLSX, PPTX) read-only, while `Write` and `Edit` refuse to overwrite binary document formats with raw text. MCP over stdio and Streamable HTTP requires `"trust": true` before trusting `readOnlyHint`. The system prompt directs the model to run commands directly via `Bash` instead of creating temporary `.sh` or `.ps1` scripts. | `src/penna/tools/`, `src/penna/tools/mcp.py`, `src/penna/context/prompt.py` |
-| Full-screen TUI and shortcuts | The default terminal UI keeps turn-level actions inline (ADR 0010) and uses ADR 0009 modal panels for `/model`, `/config`, `/jobs`, and `PagerPanel`. Approvals show a bounded colored diff for `Edit`/`Write` or the full command and working directory for `Bash` before prompting, and background Permission Queue items defer behind a status badge while you type (`Alt+A` or `/approve` opens them). Press `Enter` while running to queue input for the next turn boundary without aborting active tools, `Esc` to cancel immediately (never clearing typed text), double `Esc` on an empty prompt or `/rewind` to branch conversation and restore checkpoints, `!` to run a local shell command that bypasses Plan Mode and injects redacted output, `Ctrl+A` for start-of-line, `F2`/`/select` for native drag-select, `F3`/`/copy [last|code]` for clipboard copy with OSC 52 fallback, `F4`/`Ctrl+B`/`/bg` to background subagents, `Ctrl+O` to toggle expanded cards, and `/pager` to inspect spilled outputs over 400 lines. `/context` renders a themed rounded panel with a segmented horizontal token bar and a category breakdown table across all four themes. Cross-session Input History keeps up to 100 entries, showing `N/N history` at rest and `↑ pos/N history` while browsing. An 80-column four-tier status bar protects safety indicators, and exit guards confirm before stopping live background work. | `src/penna/cli/screen.py`, `src/penna/cli/views.py`, `src/penna/cli/shell_escape.py`, `src/penna/cli/clipboard.py`, `src/penna/cli/keymap.py`, `src/penna/cli/theme.py` |
-| Background subagents and Monitor | The `Agent` tool starts a Background Subagent by default with `background=True`, queues ask-gated calls in the interactive Permission Queue, and accepts `isolation="worktree"` for Worktree Isolation. You can stop individual foreground subagents from the agent panel and define named agents in `.penna/agents/` and `~/.penna/agents/`. `Monitor` attaches a Monitor Stream to a new command or an existing background `job_id`, `/jobs` opens a live viewer supporting `u` detach and `x`/`d` kill, and idle wake runs up to 5 turns. | `src/penna/runtime/subagent.py`, `src/penna/runtime/agent_defs.py`, `src/penna/tools/bash.py`, `src/penna/cli/jobs_panel.py`, `src/penna/cli/idle_wake.py` |
-| Skills, project rules, and `/resume` | Layered `AGENTS.md` files support `@import`, and `/init` manages `AGENTS.md` only with no project-level system prompt override. Skills load on demand across ranked Skill Sources ordered across project and personal `.penna`, `.agents`, `.claude`, `.gemini`, and `skillPaths`, with source labels in `/skills`. `/resume` computes active message counts, marks `/clear` sessions, clears the screen on switch, replays the last 4 turns, and prints a `/recap` hint for a Session Recap without spending model tokens. | `src/penna/context/project.py`, `src/penna/context/session.py`, `src/penna/context/recap.py`, `src/penna/cli/commands.py` |
-| Memory and SHA-256 integrity | User Memory in `~/.penna/memory` and per-repository Project Memory use `FileMemoryStore` with locked atomic `sync_index` and immediate `MEMORY.md` refresh. Each Memory Store keeps a `.hashes.json` Memory Hash Manifest that checks SHA-256 digests before writes to reject conflicts and warns about external edits. Includes `DeleteMemory`, `/memory [list|show|delete|verify|rehash]`, and project `.env` blocks on `PENNA_MEMORY_PATH_OVERRIDE` and `PENNA_DISABLE_AUTO_MEMORY`. | `src/penna/context/memory.py`, `src/penna/tools/files.py`, `src/penna/cli/commands.py` |
-| Permissions, checkpoints, compaction, and hooks | Six permission modes, deny, ask, and allow rules, protected file checks, and a folder trust gate guard project hooks, MCP servers, and overrides. `before_tool` hooks only pre-approve mode-default asks and never override `guard`, `rule`, or `memory` checks. `TaskStore` and `WorktreeManager` enforce a strict `task_id` allowlist, local `!` shell escape neutralizes opening and closing wrapper tags case-insensitively within `max_chars`, and `MemoryExtractor` rejects Windows reserved device names while preserving watermark monotonicity across concurrent resets. Unified `/rewind` and idle double `Esc` track rewind epochs to isolate active branch checkpoints while preserving history on disk and saving an automatic undo checkpoint first. Context compaction runs in three layers with optional background `precompute`, 13 hook events support `command`, `http`, and `prompt` handlers, and `penna trace export` exports JSONL traces into OpenAI chat format. | `src/penna/permission/engine.py`, `src/penna/permission/checkpoint.py`, `src/penna/context/memory_extract.py`, `src/penna/runtime/compaction.py`, `src/penna/runtime/hooks.py`, `src/penna/runtime/trace_export.py` |
+| Model pool and slot routing | Fresh starts begin with an empty pool. `/model` opens the `/settings` Models tab with live 5-second `GET /models` Health Probes, `llama.cpp` `/slots` probing, and atomic saves. `ModelPool.dispatch_auxiliary` routes auxiliary roles (`subagent`, `compact`, `memory`, `classifier`) across `tier1` and `tier2` while reserving one lead slot (ADR 0014). Single-node 429 and 5xx failures fail fast without multi-layer retry amplification, and truncated SSE streams without `[DONE]` or `finish_reason` fail explicitly. | `src/penna/model/pool.py`, `src/penna/model/client.py`, `src/penna/cli/model_panel.py` |
+| Tools, documents, and safety | Built-in file, shell, web, task, and subagent tools plus optional Playwright `Browser` register under a single core, with specialized tools deferred via `ToolSearch` (ADR 0004). `Read` inspects text, validated images (PNG chunk/JPEG/GIF/WebP/BMP checks), and documents (PDF, DOCX, XLSX, PPTX with size and line caps). `Write` and `Edit` enforce SHA-256 stale-read checks, block Windows reserved device names, NTFS Alternate Data Streams (`:`), and trailing dots or spaces, and refuse to overwrite binary documents. | `src/penna/tools/`, `src/penna/tools/mcp.py`, `src/penna/context/prompt.py` |
+| Full-screen TUI and panels | Turn-level actions stay inline (ADR 0010), while `/settings`, `/model`, `/plugins`, `/jobs`, and `/pager` use the unified Unix keyboard panel contract (ADR 0009). Approvals show a colored diff or full command before prompting. Background Permission Queue items wait behind a status badge (`Alt+A` or `/approve`). `Enter` queues input for the next turn boundary, `Esc` interrupts immediately (terminating Windows child process trees), double `Esc` or `/rewind` restores conversation and checkpoints, `!` runs local shell commands, and finished subagents auto-fade after 10 seconds. | `src/penna/cli/screen.py`, `src/penna/cli/views.py`, `src/penna/cli/panel.py`, `src/penna/cli/plugins_panel.py`, `src/penna/cli/jobs_panel.py`, `src/penna/cli/pager.py` |
+| Plugin Packs and multi-skill expansion | Declarative Plugin Packs load from `~/.penna/plugins/`, trusted `.penna/plugins/`, and `pluginPaths` under `<Prefix>:<name>` namespaces (ADR 0013). Project skills cannot hijack installed plugin prefixes. Marketplace installs enforce a strict git URL allowlist, run asynchronously via `spawn_tree` with `Esc` cancel, and keep bundled `hooks` and `mcpServers` disabled until explicit per-scope trust approval. `/plugins reload` refreshes hooks and shuts down removed MCP servers. Multi-skill inline prompts preserve newlines, indentation, and case-sensitive names. | `src/penna/context/plugins.py`, `src/penna/context/project.py`, `src/penna/cli/plugins_panel.py`, `src/penna/cli/commands.py` |
+| Memory M3 and SHA-256 integrity | `FileMemoryStore` manages User Memory (`~/.penna/memory`) and per-repository Project Memory with locked atomic `MEMORY.md` sync and `.hashes.json` SHA-256 CAS verification (`verify_hashes=True` alerts on external tampering). `is_safe_memory_root` blocks custom memory directories targeting `.git` or `~/.penna`. Writes enforce depth `<= 3` `.md` scope, strip invisible Unicode (`Cf`, variation selectors, soft hyphens), and block prompt-injection tags. Includes `Write(delete=true)`, background zero-tool `MemoryExtractor`, and `/memory [list|status|show|delete|verify|rehash|consolidate]`. | `src/penna/context/memory.py`, `src/penna/context/memory_extract.py`, `src/penna/tools/files.py` |
+| Context compaction and `<context-pointer>` | Truncated outputs, Layer-1 `ToolOutputClearer`, and Layer-2 `LLMSummarizer` emit structured `<context-pointer>` tags readable via `Read(offset, limit)` or `Grep`. `WindowPolicy` scales cleanly down to 4096-token windows, optional `precompute` runs 3-shard background `Sidecar` summaries with `carry_forward`, and compaction isolates its own 3-fail auto-disable and 3-refill thrash breakers with bounded fast-fail retries (`bind_auxiliary_retry`). | `src/penna/runtime/compaction.py`, `src/penna/context/compact.py`, `src/penna/context/precompute.py` |
+| Trust gate, permissions, and LoopGuard | Workspace Trust Gate scans `.env`, `settings.json`, `settings.local.json`, `mcp.json`, plugins, skills, agents, and `constants` before loading untrusted project overrides. `plan` mode and read-only subagents hide mutating tools from the model schema (ADR 0015). One deterministic `LoopGuard` stops repeated calls, `Bash`/`TaskUpdate` and `Edit`/revert ping-pong cycles, and `thinking_runaway` via `doom_loop`. `_bypass_still_asks` guards `settings.json`, `settings.local.json`, `mcp.json`, `trust.json`, and `~/.penna/.env` even under `bypassPermissions`. | `src/penna/permission/trust.py`, `src/penna/permission/engine.py`, `src/penna/runtime/loop_guard.py`, `src/penna/permission/checkpoint.py` |
 
 ## CLI flags, subcommands, and permission modes
 
-Supported flags are `--init`, `-p`, `--print`, `--output-format text|json|stream-json`, `--workdir`, `--mode`, `--base-url`, `--model`, `--effort`, `--api-key`, `--continue`, `--resume ID`, `--tui`, `--no-tui`, `--trust`, and `--version`. Pass `bypass` as a shorthand for `bypassPermissions` with `--mode`.
+Supported flags are `--init`, `-p`, `--print`, `--output-format text|json|stream-json`, `--workdir`, `--mode`, `--base-url`, `--model`, `--effort`, `--api-key`, `--continue`, `--resume ID`, `--tui`, `--no-tui`, `--trust`, `--allow-memory-write`, and `--version`. Pass `bypass` as a shorthand for `bypassPermissions` with `--mode`.
 
 | Subcommand | Effect |
 |---|---|
 | `penna setup` | Creates or completes `~/.penna/settings.json` and key-only `~/.penna/.env`, then exits. Accepts `--base-url`, `--model`, and `--api-key`. Alias is `--init`. |
-| `penna config [list|get|set|reset]` | Reads or writes layered settings through a fast path without loading the full agent or connecting to a model. |
+| `penna config [list|get|set|reset]` | Reads or writes layered settings (`user`, `project`, `local`) without loading the full agent or connecting to a model. |
+| `penna plugin [list|add|remove|enable|disable|trust|untrust|marketplace]` | Manages Plugin Packs and Marketplaces across `user` and `project` scopes (`--trust` includes trusted project plugins). |
 | `penna skills [name|add <source> [name...]|remove <name>]` | Lists, inspects, installs, or removes skills. |
 | `penna trace export <traces dir> -o train.jsonl` | Exports lead turns from recorded JSONL traces into OpenAI chat format. |
 
@@ -201,33 +203,40 @@ asyncio.run(main())
 
 Update frozen settings on `agent.config` with `agent.reconfigure(...)`. Attach optional modules with `use_project`, `use_tasks`, `enable_subagents`, `use_browser`, and `use_worktrees`.
 
-## Upgrading to 0.2.0
+## Highlights in 0.6.0
 
-- **Empty default model pool.** Fresh starts create zero Model Nodes and leave `lead`, `subagent`, `classifier`, and `compact` Role Routes unassigned. Legacy top-level `model.base_url` without `models.nodes` is no longer auto-adopted. Open `/model` or pass explicit launch flags.
-- **Single-panel `/model` editor and live probes.** Model Nodes, Role Routes, and blank inline forms live inside one draft panel saved atomically on `Ctrl+S`. Health Probes run live 5-second `GET /models` requests, and chat calls use a 15-second connect retry budget with a 60-second read timeout.
-- **Background subagents by default.** `Agent` defaults to `background=True`, queues ask-gated tool calls in the interactive Permission Queue, and accepts `isolation="worktree"`. Pass `background=False` to wait in the foreground, or press `F4` or `Ctrl+B` on empty input to move a foreground subagent to the background.
-- **Terminal selection, copy, `/jobs`, and `/resume`.** Press `F2` to toggle native drag-select, `F3` or `/copy [last|code]` to copy to the OS clipboard or OSC 52, and `/jobs` or `/monitor` to inspect and kill background work. `/resume` replays active message counts, marks `/clear` sessions, replays the last 4 turns on switch, and prints a `/recap` hint.
-- **SHA-256 memory integrity and multi-source Skills.** Each Memory Store keeps a `.hashes.json` Memory Hash Manifest, locks `sync_index`, adds `DeleteMemory` and `/memory [list|show|delete|verify|rehash]`, and blocks memory path overrides in untrusted project `.env` files. Skills discover automatically across ranked `.penna`, `.agents`, `.claude`, `.gemini`, and `skillPaths` sources.
+- **Orthogonal loop control and `plan` tool masking (ADR 0015).** Read-only modes omit mutating tool schemas at source. One canonical `LoopGuard` stops repeated calls, `Bash`/`TaskUpdate` and `Edit`/revert ping-pong cycles, and `thinking_runaway`. Compaction owns isolated 3-fail and 3-refill thrash breakers.
+- **Inverted test pyramid and live benchmarking (ADR 0016).** Core unit suites dropped by 80.2% to 38 pure-invariant files (567 tests) while zero-mock real subprocess, loopback HTTP, NTFS, and ConPTY E2E suites grew 10.8x to 1,162 tests. `benchmarks/` runs public objective datasets sequentially against local endpoints with head-to-head `mcode` scorecards.
+- **Retrievable `<context-pointer>` placeholders and hardened boundaries.** Output spills, Layer-1 `Read` clears, and summaries emit structured `<context-pointer>` tags. Two adversarial QA rounds closed 48 security, trust-gate, memory, compaction, plugin, and settings defects with zero-mock regression tests.
 
-See [CHANGELOG.md](CHANGELOG.md) for older 0.1.0 and 0.0.x migration notes.
+See [CHANGELOG.md](CHANGELOG.md) for the full release history.
 
 ## Development, testing, verification, and packaging
 
-All tests run offline without a live model server. On Windows consoles with non-UTF-8 locales, set `PYTHONUTF8=1` before running `pytest`.
+All offline tests run without a live model server. On Windows consoles with non-UTF-8 locales, set `PYTHONUTF8=1` before running `pytest`.
 
 ```bash
-uv run pytest
-uv run pytest tests/test_architecture_layers.py
 uv run mypy
+uv run pytest -n auto -m "not e2e and not terminal and not live_llm"
+uv run pytest -n auto tests/e2e -m "not e2e_tui and not terminal"
+uv run pytest -n 6 tests/e2e -m "e2e_tui or terminal"
+uv run pytest -n auto tests/terminal
 ```
 
-`uv run mypy` checks `src/penna/runtime`, `src/penna/context`, and `src/penna/model` in strict mode according to `pyproject.toml`. CI in `.github/workflows/ci.yml` runs on Ubuntu and Windows across Python 3.11, 3.12, and 3.13. Because Python 3.11 has minor `asyncio` differences, test async changes under Python 3.11 with `uv sync --python 3.11 --extra test`.
+Run the live objective benchmark suite against a local OpenAI-compatible server:
+
+```bash
+uv run python benchmarks/fetch_datasets.py --core
+uv run python benchmarks/run_bench.py --tier 1 --harnesses penna,mcode --base-url http://127.0.0.1:8080/v1 --model <model-id> --timeout 300
+```
+
+`uv run mypy` checks `src/penna/runtime`, `src/penna/context`, and `src/penna/model` in strict mode according to `pyproject.toml`. CI in `.github/workflows/ci.yml` runs on Ubuntu and Windows across Python 3.11, 3.12, and 3.13.
 
 ### Formal verification and local performance
 
-- **Property and invariant suites.** Hypothesis property tests and stateful models (`tests/test_props_*.py`) plus bounded and exhaustive invariant proofs (`tests/test_prove_*.py`) lock permission lattices, shell redaction, WAL replay, rewind branch isolation, compaction monotonicity, memory boundaries, and concurrency limits.
-- **TLA+ and TLC turn-lifecycle model.** `.agents/skills/verify-tool-turn-lifecycle/ToolTurnLifecycle.tla` models streaming tool execution, early read preparation, `StreamRestart`, interruption, checkpoints, and session pairing across 3,588 distinct states with 7 checked safety and deadlock-freedom properties.
-- **Local runtime optimizations.** Unstyled streaming text writes directly without Rich layout overhead, `RepetitionDetector` uses C-level `str.rfind` suffix scanning, `PermissionEngine` precompiles deny regexes and caches per-scope path resolution and pure Bash parses, `RepoMap` caches AST symbol outlines by `(path, mtime_ns, size)`, TUI task fragments and frozen system prompt token estimates are memoized, and `penna.runtime.agent` defers heavy runtime imports. Per-event WAL file locking and denied-file read isolation remain strict.
+- **Core invariant and zero-mock E2E suites.** Hypothesis property models (`tests/test_props_*.py`), formal proofs (`tests/test_prove_*.py`), architecture layer gates (`tests/test_architecture_layers.py` forbidding mocks in `tests/e2e/test_*.py`), and 1,162 real E2E tests verify permissions, shell redaction, WAL replay, rewind isolation, compaction, memory integrity, plugins, and settings.
+- **TLA+ and TLC turn-lifecycle model.** `.agents/skills/verify-tool-turn-lifecycle/ToolTurnLifecycle.tla` models streaming tool execution, early read preparation, `StreamRestart`, interruption, checkpoints, and session pairing across 12,032 generated states (6,960 distinct states) with 7 checked safety and deadlock-freedom properties.
+- **Local runtime optimizations.** Unstyled streaming text writes directly without Rich layout overhead, `RepetitionDetector` uses C-level `str.rfind` suffix scanning, `PermissionEngine` precompiles deny regexes and caches per-scope path resolution and pure Bash parses, `RepoMap` caches AST symbol outlines by `(path, mtime_ns, size)`, and startup memory and task snapshots run non-blocking.
 
 Build a cross-platform pure-Python wheel and source archive with `uv`:
 
@@ -235,19 +244,20 @@ Build a cross-platform pure-Python wheel and source archive with `uv`:
 uv build --out-dir dist
 ```
 
-Build the Windows standalone installer bundle in `dist/release/` with PyInstaller:
+Build and smoke-verify the Windows standalone installer bundle in `dist/release/` with PyInstaller:
 
 ```bash
 uv run --python 3.12 --no-project --with pyinstaller --with . python packaging/build_exe.py
 ```
 
-Pushing a version tag such as `v0.2.0` triggers `.github/workflows/release.yml`, which builds the wheel, sdist, and Windows and Linux executables from `packaging/penna.spec` and publishes them to the GitHub release.
+Pushing a version tag such as `v0.6.0` triggers `.github/workflows/release.yml`, which builds the wheel, sdist, and Windows and Linux executables from `packaging/penna.spec` and publishes them to the GitHub release.
 
 ## Documentation map
 
 | Document | Purpose |
 |---|---|
-| [GLOSSARY.md](GLOSSARY.md) | Canonical domain terms for model routing, background execution, context, and memory. |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | High-level package boundaries, turn flow, invariants, and verification pyramid. |
+| [GLOSSARY.md](GLOSSARY.md) | Canonical domain terms for model routing, background execution, context, memory, and benchmarks. |
 | [docs/adr/0001-async-subagents-with-queued-permissions.md](docs/adr/0001-async-subagents-with-queued-permissions.md) | Decision record for running subagents in the background by default with queued permissions. |
 | [docs/adr/0002-no-project-level-system-prompt-override.md](docs/adr/0002-no-project-level-system-prompt-override.md) | Decision record for keeping `/init` scoped to `AGENTS.md` without project system prompt overrides. |
 | [docs/adr/0003-semver-release-gated-versioning.md](docs/adr/0003-semver-release-gated-versioning.md) | Decision record for adopting release-gated Semantic Versioning 2.0.0. |
@@ -262,4 +272,6 @@ Pushing a version tag such as `v0.2.0` triggers `.github/workflows/release.yml`,
 | [docs/adr/0012-dedicated-exploration-tools-and-honest-tui-display.md](docs/adr/0012-dedicated-exploration-tools-and-honest-tui-display.md) | Decision record for exploration tool guidance and honest TUI semantic summaries. |
 | [docs/adr/0013-global-declarative-plugin-packs.md](docs/adr/0013-global-declarative-plugin-packs.md) | Decision record for user-global declarative Plugin Packs with `<Prefix>:<name>` namespacing. |
 | [docs/adr/0014-unified-tier1-tier2-slot-aware-dispatch.md](docs/adr/0014-unified-tier1-tier2-slot-aware-dispatch.md) | Decision record for unified tier1/tier2 slot-aware auxiliary model dispatch and `llama.cpp` `/slots` caching. |
+| [docs/adr/0015-orthogonal-loop-control-and-tool-masking.md](docs/adr/0015-orthogonal-loop-control-and-tool-masking.md) | Decision record for orthogonal `LoopGuard` control, `plan` tool masking, and isolated compaction breakers. |
+| [docs/adr/0016-test-pyramid-inversion-and-live-harness-benchmarking.md](docs/adr/0016-test-pyramid-inversion-and-live-harness-benchmarking.md) | Decision record for the 80% unit-test cut, 10x zero-mock E2E expansion, zero-trust QA contract, and live benchmarks. |
 | [CHANGELOG.md](CHANGELOG.md) | Release-gated Semantic Versioning 2.0.0 policy and version history in Traditional Chinese. |
