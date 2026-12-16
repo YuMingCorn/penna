@@ -20,6 +20,30 @@
 
 ## Unreleased
 
+## 0.7.0, 2026-12-17
+
+進版依據：依 0.x.y 階段 Semantic Versioning 2.0.0 規範，本次實作可剝離三層 **Tiered Loop Guard**（ADR 0017 與參數無關拒絕／格式錯誤斷路器）、零抖動單行狀態列與 `Ctrl+G` `ActivityPanel`（ADR 0018）、子代理強制無工具收尾、確定性 **Partial Handoff**、兩層 token budget 隔離與共享工作區寫入序列化（ADR 0019）、`auto` 模式三級分流（ADR 0005 修訂）、防污染記憶萃取與門檻觸發背景 **Memory Consolidation**（ADR 0007 修訂）、壓縮 `splitTurn` 硬化與原生 `.penna/skills/` 路徑保護，故進版至 `MINOR` `0.7.0`。
+
+### 新增與架構演進
+
+- **子代理韌性、兩層預算與共享工作區序列化（ADR 0019）**：
+  - 子代理達 `max_turns` 時於 `CommitTurn` 後執行一次強制無工具（`tools=[]`）使用者提示收尾回合；達 `token_budget`、`doom_loop`、例外或空收尾時零成本合成確定性 **Partial Handoff**（列出修改檔案、最近 3 筆工具結果、最後助理摘要與子對話 transcript 路徑），並跳脫 `<system-reminder>`／`<task-reminder>`／`<after-tool-hook>` 控制標籤。
+  - 導入兩層混合 token budget 隔離：子代理各自享有獨立預算（`window * 25`，fallback `2,000,000`）並上捲計入外層帳本；外層自動上限（`window * 100`）只停止主對話並阻擋新派生而不誤殺執行中健康子代理；明確設定 `max_query_tokens > 0` 維持全域硬停。
+  - 無 **Worktree Isolation** 時唯讀子代理（`Explore`、`Plan`、`plan` 模式）照常並行，具寫入能力之背景子代理自動排隊於共享工作區單一寫入鎖並於 `Agent(action="status")`、頁尾與 `Ctrl+G` 視窗顯示 `queued (shared workspace)`；新增 `isolation="shared"` 明確並發寫入選項；未手動覆寫 `MAX_BACKGROUND_TASKS` 時依健康 `tier1`/`tier2` 可用背景槽位自動收斂至 `[2, 8]`。
+  - 修正子代理編號改由 `parent.session` 與既有 `.sub*.jsonl` 單調遞增防覆寫、移除 `<background-task-done>` 重複標頭與 `RuntimeError` 包裝、補齊取消路徑 `SubagentFinished(stop_reason="killed")` 與延遲 `model` 名稱解析。
+- **可剝離三層 Tiered Loop Guard 與 `auto` 三級權限分流（ADR 0017、ADR 0005）**：
+  - 以可獨立開關的 `Rule`、`State`、`LLM` 三層取代 ADR 0015，納入區間感知讀取帳本、壓縮後檔案回填、同步權限前 `Tool.validate_args`（提早攔截無效 `Edit`），以及 Tier-1 參數無關連續拒絕斷路器（互動 Lead 連續 3 次分類器拒絕升級人工詢問，非互動與子代理止損停止）與格式錯誤斷路器（2 次引導、3 次停止）。
+  - `auto` 模式採三級分流：工作區內非敏感 `Write`/`Edit` 採確定性快速放行（由 Checkpoint 與 Git 兜底），受保護檔案直接詢問，`Bash`/網路/MCP/工作區外送 fail-closed `PermissionClassifier` 並附帶確定性環境事實（`OS`、`cwd`、`workspace_root`、`inside_workspace`）與 `<truncated_for_review omitted_chars="N"/>` 標記。
+- **零抖動狀態列、`Ctrl+G` 互動視窗與觀測性（ADR 0018）**：
+  - 固定單行狀態列搭配遲滯子代理頁尾、`Ctrl+G` 模態 `ActivityPanel`（支援 `queued (shared workspace)` 狀態顯示）、合併卡片與 `scripts/tui_storybook.py` 視覺回歸工具。
+  - `<task-reminder>` 嚴格限定主代理（`depth == 0`），`/model` 與模型面板切換路由統一寫入 `SettingChanged` 事件至對話 JSONL。
+- **壓縮硬化、記憶整併與原生 Skill 路徑保護（ADR 0007）**：
+  - 壓縮輸入剝除暫時提示詞、支援超大單回合 `splitTurn` 切分與多路 `Sidecar` 預先摘要強化；`Read` 的 `looks_binary` 正確處理 UTF-8 BOM 與零散 NUL 位元組。
+  - 記憶萃取明確排除框架繞道與暫時批次進度並注入權威日期；於受信任互動啟動非同步排程門檻觸發之零工具 **Memory Consolidation**（附 `[MISSING ON DISK]` 預檢與受保護 `.consolidation.lock`/`.consolidation.json`）。
+  - 提升內建 `skill-creator` 在 `<available-skills>` 的目錄順位至外掛之前防止遭 2% 預算裁切，並於 `<env>` 明確宣告 `.penna/skills/<name>/SKILL.md` 為 Penna 原生 Skill 路徑。
+- **架構圖與文件整理**：
+  - 更新 `docs/ARCHITECTURE.md`、`README.md`、`README.zh-TW.md` 與 `docs/diagrams/` 8 張高解析 4K PNG + 無損 SVG 架構／流程／時序圖，清除過時 `internal/README.md` 失效連結與舊版暫存檔案。
+
 ## 0.6.0, 2026-12-16
 
 進版依據：依 0.x.y 階段 Semantic Versioning 2.0.0 規範，本次實作正交迴圈控制與工具遮蔽（ADR 0015）、測試金字塔倒轉與零信任實機基準評測（ADR 0016）、統一可檢索 `<context-pointer>` 佔位符與多斜線 Skill 行內展開、非同步 Plugin Marketplace 安裝與專案層 Plugin 管理強化、7 大子模組高解析架構／流程／時序圖（`internal/diagrams/`），並完成兩輪深度敵對拷問修復全數 48 項安全、穩定性、壓縮、記憶與設定邊界缺陷，故進版至 `MINOR` `0.6.0`。

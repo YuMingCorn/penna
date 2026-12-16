@@ -43,8 +43,10 @@ study/raw/*.jsonl
 study/raw/chunks/
 study/ledgers/checkpoints/
 
-# 本機匯出的 dogfooding trace 資料
+# 本機匯出的 dogfooding trace 與暫存檢視產物
 export_trace/
+trace/
+.scratch/
 
 # Benchmark 外部下載題庫、隔離工具與執行結果（不進版控）
 benchmarks/.cache/

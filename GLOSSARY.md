@@ -44,6 +44,10 @@ _Avoid_: Shell job, background job
 A reusable role definition for a **Subagent** that specifies its name, instructions, tool scope, model hint, and permission ceiling, provided as a built-in role, a user or project agent file, or a namespaced entry inside a **Plugin Pack**.
 _Avoid_: Domain profile, runtime plugin
 
+**Partial Handoff**:
+A bounded wrap-up report or deterministic workspace-change summary returned by a **Subagent** when it stops before completing its assignment, replacing empty failure notices.
+_Avoid_: Empty error stub, silent partial exit
+
 **Background Shell Job**:
 A detached shell process running outside the active turn and managed separately from a **Background Subagent**. Its live output can be attached to a **Monitor Stream**.
 _Avoid_: Background task, subagent task, foreground command
@@ -57,7 +61,7 @@ An ordered queue of pending tool approval requests from a **Background Subagent*
 _Avoid_: Silent non-interactive denial
 
 **Worktree Isolation**:
-A dedicated git working tree and branch assigned to a **Subagent** or **Task** so concurrent file edits stay isolated from the main workspace until merged.
+A dedicated git working tree and branch assigned to a **Subagent** or **Task** so concurrent file edits stay isolated from the main workspace until merged. When unavailable, mutating **Background Subagents** serialize by default unless explicitly opted into shared-workspace execution.
 _Avoid_: Shared dirty workspace, separate agent vs task worktree
 
 **Monitor Stream**:
@@ -151,11 +155,11 @@ The mechanism that surfaces relevant entries from a **Memory Store** into an act
 _Avoid_: Auto memory, memory summary, context dump
 
 **Memory Extraction**:
-An automated background distillation pass that captures durable repository facts from trusted interactive session transcripts into the current project's **Memory Store** with zero tool access, deterministic secret redaction, external-context taint protection, and merge-aware writes. Cross-project user memories are written only through explicit interactive confirmation.
+An automated background distillation pass that captures durable repository facts from trusted interactive session transcripts into the current project's **Memory Store** with zero tool access, deterministic secret redaction, external-context taint protection, merge-aware writes, and explicit exclusion of transient progress snapshots and harness-internal workarounds. Cross-project user memories are written only through explicit interactive confirmation.
 _Avoid_: Auto memory, pending memory inbox, unconstrained memory agent
 
 **Memory Consolidation**:
-A maintenance pass over a project **Memory Store** that merges overlapping topic notes, resolves contradictions, and prunes stale entries to keep the index within budget.
+A manual or threshold-gated background maintenance pass over a project **Memory Store** that uses deterministic disk-path checks to merge overlapping topic notes, resolve contradictions, and prune stale entries within index budget.
 _Avoid_: Blind overwrite, live prompt rewrite
 
 ### Verification and benchmarking
