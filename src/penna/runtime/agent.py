@@ -700,13 +700,18 @@ class Agent:
         self._session_open = True
         return self._recorded(events)
 
-    async def end_session(self, reason: str) -> list[ev.HookRan]:
+    async def end_session(
+        self,
+        reason: str,
+        *,
+        snapshot_messages: Sequence[dict[str, Any]] | None = None,
+    ) -> list[ev.HookRan]:
         """一段對話結束時跑 session_end hook（reason：exit／clear／other），要在換掉或清掉對話之前呼叫。
         沒有 begin_session 過（啟動就失敗）的對話不跑；同一段對話只跑一次。"""
         if not self._session_open:
             return []
         if self.scope.is_lead and self.config.memory_extraction:
-            await self.run_memory_extraction("session_end")
+            await self.run_memory_extraction("session_end", messages=snapshot_messages)
         self._session_open = False
         self.session_context = ""
         from .hooks import HookOrigin
@@ -727,14 +732,19 @@ class Agent:
             return proj.memory_stores, proj.memories
         return self.services.permissions.memory_stores, ()
 
-    async def run_memory_extraction(self, boundary: ExtractionBoundary) -> ExtractionResult | None:
+    async def run_memory_extraction(
+        self,
+        boundary: ExtractionBoundary,
+        *,
+        messages: Sequence[dict[str, Any]] | None = None,
+    ) -> ExtractionResult | None:
         if not (self.scope.is_lead and self.config.memory_extraction and not self.config.memory_read_only):
             return None
         stores, headers = self._memory_stores_and_headers()
         self.services.memory_extractor.enabled = True
         self.services.memory_extractor.skip_external_taint = self.config.memory_extraction_skip_external
         return await self.services.memory_extractor.extract(
-            messages=self.scope.session.messages,
+            messages=self.scope.session.messages if messages is None else messages,
             stores=stores,
             pool=self.services.model_pool,
             boundary=boundary,

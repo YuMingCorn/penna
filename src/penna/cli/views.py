@@ -3,6 +3,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 from collections import Counter
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -492,3 +493,73 @@ def context_panel(
             rows.append([Text.assemble((g_buf, t.muted), " 自動摘要保留區"), fmt_tokens(buffer), fmt_share(buffer, window)])
     body.append(data_table(["類別", "tokens", "佔比"], rows))
     return section(c, CONTEXT_TITLE, Group(*body))
+
+
+UNGROUPED_SKILL_LABEL = "未分組"
+
+
+@dataclass(frozen=True)
+class SkillPrefixGroup:
+    prefix: str
+    skills: tuple[Any, ...]
+
+    @property
+    def label(self) -> str:
+        return self.prefix or UNGROUPED_SKILL_LABEL
+
+
+def skill_prefix(name: str) -> str:
+    prefix, sep, _ = str(name).partition(":")
+    return prefix.strip() if sep else ""
+
+
+def group_skills_by_prefix(skills: Iterable[Any]) -> list[SkillPrefixGroup]:
+    buckets: dict[str, list[Any]] = {}
+    for sk in skills:
+        buckets.setdefault(skill_prefix(sk.name), []).append(sk)
+    ordered = sorted((p for p in buckets if p), key=lambda p: (p.casefold(), p))
+    if "" in buckets:
+        ordered.append("")
+    return [
+        SkillPrefixGroup(
+            prefix=prefix,
+            skills=tuple(sorted(buckets[prefix], key=lambda s: (str(s.name).casefold(), str(s.name)))),
+        )
+        for prefix in ordered
+    ]
+
+
+def build_context_skill_rows(
+    skills: Iterable[Any],
+    *,
+    show_all: bool = False,
+    max_per_prefix: int = 3,
+) -> tuple[list[list[Any]], int]:
+    groups = group_skills_by_prefix(skills)
+    if not groups:
+        return [], 0
+
+    limit = max(1, int(max_per_prefix))
+    show_headers = (
+        len(groups) > 1
+        or groups[0].prefix != ""
+        or (not show_all and len(groups[0].skills) > limit)
+    )
+    rows: list[list[Any]] = []
+    hidden_count = 0
+
+    for group in groups:
+        count = len(group.skills)
+        if show_headers:
+            unit = "skill" if count == 1 else "skills"
+            rows.append([Text(f"{group.label} ({count} {unit})", style="bold"), Text("", style="dim")])
+        visible = group.skills if show_all else group.skills[:limit]
+        indent = "  " if show_headers else ""
+        for sk in visible:
+            rows.append([f"{indent}{sk.name}", sk.description])
+        if not show_all and count > limit:
+            overflow = count - limit
+            hidden_count += overflow
+            rows.append([Text(f"{indent}... +{overflow} more", style="dim"), Text("", style="dim")])
+
+    return rows, hidden_count

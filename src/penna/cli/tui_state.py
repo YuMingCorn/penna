@@ -50,6 +50,7 @@ class ToolCard:
     duration_s: float | None = None   # 工具執行花的秒數；完成後才有
     spill_path: str = ""
     meta: ToolMeta | None = None
+    coalesced: tuple[ToolCard, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -58,6 +59,8 @@ class ThinkingCard:
     chars: int = 0
     text: str = ""
     done: bool = False
+    duration_s: float = 0.0
+    omitted: bool = False
 
 
 AgentState = Literal["running", "done", "failed", "stopped"]
@@ -122,7 +125,10 @@ def cancel_running(state: AppState) -> AppState:
         if isinstance(c, AgentCard) and orphan(c):     # 前景子 agent 被中斷：不會再有結束事件
             kids = tuple(replace(k, state="canceled") if running(k) else k for k in c.children)
             return replace(c, status="stopped", activity="", label="已中斷", children=kids)
-        return replace(c, state="canceled") if running(c) else c
+        if isinstance(c, ToolCard) and running(c):
+            subs = tuple(replace(s, state="canceled") if running(s) else s for s in c.coalesced) if c.coalesced else ()
+            return replace(c, state="canceled", coalesced=subs)
+        return c
 
     if not any(running(c) or orphan(c) for c in state.cards):
         return state

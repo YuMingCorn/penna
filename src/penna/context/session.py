@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 import os
 import re
+import threading
 import time
 import uuid
 from dataclasses import dataclass
@@ -253,6 +254,8 @@ class Session:
         self._unreported: list[Orphan] = []
         self._pending_user_shell: list[str] = []
         self._folder_made: Path | None = None
+        self._io_lock = threading.Lock()
+        self._pending_disk: list[dict[str, Any]] = []
         self.rewind_epoch: int = 0
         self._branch_cuts: list[tuple[int, int]] = []
 
@@ -402,17 +405,33 @@ class Session:
     def checkpoint_records(self) -> list[dict[str, Any]]:
         return list(self._checkpoints)
 
+    def _write_record_locked(self, rec: dict[str, Any]) -> None:
+        folder = self.path.parent
+        if self._folder_made != folder:   # 每筆紀錄都 mkdir 很慢；建過一次就只在資料夾被刪掉時再建
+            folder.mkdir(parents=True, exist_ok=True)
+            self._folder_made = folder
+        try:
+            _append_record(self.path, rec)
+        except FileNotFoundError:
+            folder.mkdir(parents=True, exist_ok=True)
+            _append_record(self.path, rec)
+
+    def _flush_pending_locked(self) -> None:
+        while self._pending_disk:
+            self._write_record_locked(self._pending_disk[0])
+            del self._pending_disk[0]
+
+    def flush_pending_disk(self) -> None:
+        if not self.persist:
+            return
+        with self._io_lock:
+            self._flush_pending_locked()
+
     def _commit(self, rec: dict[str, Any]) -> None:
         if self.persist:
-            folder = self.path.parent
-            if self._folder_made != folder:   # 每筆紀錄都 mkdir 很慢；建過一次就只在資料夾被刪掉時再建
-                folder.mkdir(parents=True, exist_ok=True)
-                self._folder_made = folder
-            try:
-                _append_record(self.path, rec)
-            except FileNotFoundError:
-                folder.mkdir(parents=True, exist_ok=True)
-                _append_record(self.path, rec)
+            with self._io_lock:
+                self._flush_pending_locked()
+                self._write_record_locked(rec)
         self._apply(rec)
 
     def log(self, kind: str, **fields: Any) -> None:
@@ -424,8 +443,15 @@ class Session:
     def append(self, message: dict[str, Any]) -> None:
         self._commit({"kind": "message", "message": message})
 
-    def replace(self, messages: list[dict[str, Any]]) -> None:
-        self._commit({"kind": "compact", "messages": list(messages)})
+    def replace(self, messages: list[dict[str, Any]], *, defer_disk: bool = False) -> None:
+        rec: dict[str, Any] = {"kind": "compact", "messages": list(messages)}
+        if not defer_disk:
+            self._commit(rec)
+            return
+        if self.persist:
+            with self._io_lock:
+                self._pending_disk.append(rec)
+        self._apply(rec)
 
     def record_user_shell(self, block: str) -> None:
         text = (block or "").strip()

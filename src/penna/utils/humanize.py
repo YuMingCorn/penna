@@ -1,5 +1,22 @@
-"""給人看的數字格式：時間長度與位元組數。"""
+"""給人看的數字格式：時間長度、位元組數與緊湊 SI token 數。"""
 from __future__ import annotations
+
+
+def fmt_tokens_si(n: int | None) -> str:
+    """將 token 數格式化為緊湊小寫 SI 單位（1 位小數）：
+    < 1,000 顯示整數原值，1,000..999,949 顯示 k，>= 999,950 進位為 m（避免 1000.0k）。"""
+    val = int(n or 0)
+    sign = "-" if val < 0 else ""
+    mag = abs(val)
+    if mag < 1_000:
+        return f"{sign}{mag}"
+    k_tenths = (mag + 50) // 100
+    if k_tenths < 10_000:
+        whole, frac = divmod(k_tenths, 10)
+        return f"{sign}{whole}.{frac}k"
+    m_tenths = (mag + 50_000) // 100_000
+    whole, frac = divmod(m_tenths, 10)
+    return f"{sign}{whole}.{frac}m"
 
 
 def format_duration(sec: float) -> str:

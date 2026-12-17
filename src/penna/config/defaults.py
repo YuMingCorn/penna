@@ -181,6 +181,7 @@ _ENTRIES: tuple[Constant, ...] = (
     _c("PASTE_COLLAPSE_CHARS", 1_000, 100, 10_000_000, "tui", "貼上超過此字數就收合成一個佔位"),
     _c("PASTE_KEEP", 20, 1, 1_000, "tui", "最多記住幾段收合的貼上"),
     _c("USER_SHELL_CONTEXT_CHARS", 8_000, 500, 200_000, "tui", "行首 ! 本機 Shell 注入上下文的字元上限"),
+    _c("SKILL_LISTING_MAX_PER_PREFIX", 3, 1, 1_000, "tui", "/context 預設每個 Skill 前綴最多顯示幾項"),
 )
 
 CONSTANTS: Mapping[str, Constant] = MappingProxyType({c.name: c for c in _ENTRIES})

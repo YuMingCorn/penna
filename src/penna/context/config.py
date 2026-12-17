@@ -292,6 +292,7 @@ def migrate_legacy_project_folders(workdir: Path | str, *, config_dir: Path | No
 
 
 TRACE_DIR_CHOICES = ("user", "project")
+THINKING_DISPLAY_CHOICES: tuple[str, ...] = ("hidden", "collapsed", "summary", "full")
 
 
 def traces_root(workdir: Path | str, trace_dir: str) -> Path:
@@ -577,6 +578,8 @@ _ENV_NAMES = {
     "compact_swap_cap_tokens": "AGENT_COMPACT_SWAP_CAP_TOKENS", "compact_shard_min_tokens": "AGENT_COMPACT_SHARD_MIN_TOKENS",
     "compact_user_messages_budget": "AGENT_COMPACT_USER_MESSAGES_BUDGET",
     "trace_dir": "AGENT_TRACE_DIR",
+    "show_turn_telemetry": "AGENT_SHOW_TURN_TELEMETRY",
+    "thinking_display": "AGENT_THINKING_DISPLAY",
 }
 
 
@@ -601,6 +604,8 @@ class Config:
     instruction_max_chars: int = 12_000
     task_list: str = "default"
     trace_dir: str = "user"
+    show_turn_telemetry: bool = False
+    thinking_display: str = "collapsed"
     theme: str | None = None            # /theme 存的主題；生效中的主題看 penna.cli.theme.current_theme()
     task_reminder_turns: int = 3
     subagent_max_turns: int = 50
@@ -861,7 +866,7 @@ class ConfigSpec:
             norm_td = val.replace("\\", "/")
             if ".." in norm_td.split("/"):
                 raise ValueError(f"{self.key} 不可包含上層目錄穿越 '..'")
-        if self.key in ("provider", "effort", "theme", "memory_recall"):
+        if self.key in ("provider", "effort", "theme", "memory_recall", "thinking_display"):
             val = val.lower()
         if self.choices and val not in self.choices:
             raise ValueError(f"{self.key} 必須是 {', '.join(self.choices)} 之一，收到 {val!r}")
@@ -942,6 +947,10 @@ CONFIG_SPECS: dict[str, ConfigSpec] = {key: spec for key, spec in [
           choices=THEME_NAMES, optional=True),
     _spec("trace_dir", "str", "trace 放哪裡：user（~/.penna/projects/<專案>/traces）或 project（<專案>/.penna/traces）；"
           "下個對話生效", choices=TRACE_DIR_CHOICES),
+    _spec("show_turn_telemetry", "bool", "主對話逐字稿每輪顯示耗時與 token 標頭（預設關，平時看底部狀態列）"),
+    _spec("thinking_display", "str",
+          "思考／推理顯示模式：hidden（隱藏）、collapsed（預設，單行折疊）、summary（精簡摘要）、full（完整展開）",
+          choices=THINKING_DISPLAY_CHOICES, allow_empty=False),
 ]}
 
 CONFIG_FIELD = {"permission_mode": "mode"}

@@ -428,9 +428,12 @@ class _Reader:
             self.before.append(held)               # 同一個 dict：之後的 thinking_delta／signature_delta 直接補在上面
             if initial:
                 out.append(ThinkingDelta(text=initial))
+            else:
+                out.append(ThinkingDelta(text="", omitted=True))
         elif kind == "redacted_thinking":
             self.blocks[index] = {"type": kind}
             self.before.append({"type": kind, "data": str(block.get("data") or "")})
+            out.append(ThinkingDelta(text="", omitted=True))
         elif kind == "tool_use":
             n = self.tool_count
             self.tool_count += 1

@@ -1,7 +1,7 @@
-"""輸入框下方（狀態列之下）的長任務即時面板：只顯示主代理與長駐背景工作（Background Subagent、Background Shell Job）。
+"""輸入框下方（狀態列之下）的長任務即時面板：只顯示主代理與長駐背景工作（Background Subagent、Background Shell Job、Monitor）。
 
 短促系統活動（memory、classifier、recall、hook、summary）留在單行狀態列與 Ctrl+G 檢視器，不進入底部面板。
-FooterHysteresis 採兩階段防抖動狀態機（完成列 5 秒淡出 + 高度延後 10 秒收縮），純函式與狀態皆由呼叫端注入時脈。"""
+FooterHysteresis 管理終態 5 秒 TTL 退場與可選高度保留（預設 0 秒直接移除並自動收合），純函式與狀態皆由呼叫端注入時脈。"""
 from __future__ import annotations
 
 import time
@@ -23,10 +23,11 @@ from ..runtime.agent_registry import (
     SYSTEM_ACTIVITY_KINDS,
     AgentRow,
 )
+from ..utils.humanize import fmt_tokens_si
 from .theme import current_theme
 
-DONE_FADE_S = 5.0       # 已結束長任務列淡出延遲（秒）
-HEIGHT_HOLD_S = 10.0    # 列數減少後保留空白高度的延遲（秒），避免連續子代理造成畫面跳動
+DONE_FADE_S = 5.0       # 終態長任務列停留 TTL（秒），期滿直接移除
+HEIGHT_HOLD_S = 0.0     # 預設 0 秒直接收合不補空白列；呼叫端可明確傳入 > 0 啟用高度保留
 MAX_ROWS = 5            # 含 main；超過的列收成「+N」
 INDENT = "  "
 POINTER = "❯ "
@@ -38,10 +39,7 @@ LEVELS = 5
 
 
 def fmt_tokens(n: int) -> str:
-    n = int(n or 0)
-    if n >= 1_000_000:
-        return f"{n / 1_000_000:.1f}M"
-    return f"{n / 1000:.1f}k" if n >= 1000 else str(n)
+    return fmt_tokens_si(n)
 
 
 def fmt_clock(seconds: float) -> str:
@@ -66,7 +64,7 @@ def _row_long_lived(row: Any) -> bool:
 
 
 def _is_footer_row(row: Any) -> bool:
-    """底部即時面板只顯示 main 與長任務（agent、shell），排除所有短促系統活動。"""
+    """底部即時面板只顯示 main 與長任務（agent、shell、monitor），排除所有短促系統活動。"""
     kind = _row_kind(row)
     if row.name == MAIN or kind == MAIN:
         return True
@@ -81,9 +79,11 @@ def _row_label(row: AgentRow) -> str:
     kind = _row_kind(row)
     if row.name == MAIN or kind == MAIN:
         return row.title or MAIN
-    if kind == "shell":
+    if kind in ("shell", "monitor"):
         suffix = row.title or row.model or row.name
-        return suffix if suffix.startswith("shell:") else f"shell:{suffix}"
+        if suffix.startswith(f"{kind}:"):
+            return suffix
+        return f"{kind}:{suffix}" if suffix else kind
     if kind in SYSTEM_ACTIVITY_KINDS:
         suffix = row.model or (row.title if row.title and row.title != kind else "") or row.name
         if suffix.startswith(f"{kind}:"):
@@ -116,6 +116,8 @@ def _activity(row: AgentRow, shells: int) -> str:
         return "思考中"
     if row.name != MAIN and kind == "shell":
         return "執行中"
+    if row.name != MAIN and kind == "monitor":
+        return "監控中"
     return ""
 
 
@@ -223,25 +225,22 @@ def _line(row: AgentRow, shells: int, name_w: int, width: int, level: int,
 
 
 def _overflow_priority(row: Any, idx: int, *, selected: str | None) -> tuple[int, int, float, int]:
-    """嚴格 6 級滿溢優先序（Tier 1 main 錨點列恆置頂，其餘依 Tier 2 → Tier 6 排序）：
-    Tier 2 (0): 目前鍵盤焦點所在列
-    Tier 3 (1): FAILED 失敗列
-    Tier 4 (2): RUNNING 長任務（agent、shell）
-    Tier 5 (3): RUNNING 短促系統活動（summary、memory、classifier、recall、hook）
-    Tier 6 (4): DONE／STOPPED 保留列（依 finished_at 由新到舊）
+    """嚴格滿溢優先序（main 錨點列恆置頂，其餘依優先序 0 → 3 保留至 MAX_ROWS 上限）：
+    0: 目前鍵盤焦點所在列
+    1: 執行中／排隊中（ACTIVE_STATUSES）長任務（agent、shell、monitor）
+    2: 執行中／排隊中（ACTIVE_STATUSES）短促系統活動
+    3: 所有終態列（done、stopped、failed），依 finished_at 由新到舊（最早完成者 FIFO 優先淘汰）
     """
     if selected is not None and row.name == selected:
         return (0, 0, 0.0, idx)
-    if row.status == FAILED:
-        return (1, 0, 0.0, idx)
     if row.status in ACTIVE_STATUSES:
         kind = _row_kind(row)
         is_long = kind in LONG_LIVED_KINDS or (_row_long_lived(row) and kind not in SYSTEM_ACTIVITY_KINDS)
-        return (2 if is_long else 3, 0, 0.0, idx)
+        return (1 if is_long else 2, 0, 0.0, idx)
     finished = _row_finished_at(row)
     if finished is not None:
-        return (4, 0, -float(finished), idx)
-    return (4, 1, 0.0, idx)
+        return (3, 0, -float(finished), idx)
+    return (3, 1, 0.0, idx)
 
 
 def _plan(
@@ -250,7 +249,7 @@ def _plan(
     *,
     selected: str | None = None,
 ) -> tuple[list[AgentRow], int]:
-    """回傳（顯示的列含 main, 被 +N 擠掉的數量）。只保留 main 與長任務（agent、shell）。"""
+    """回傳（顯示的列含 main, 被 +N 擠掉的數量）。只保留 main 與長任務（agent、shell、monitor）。"""
     del shells
     filtered = [r for r in rows if _is_footer_row(r)]
     main = [r for r in filtered if r.name == MAIN or _row_kind(r) == MAIN][:1]
@@ -312,7 +311,7 @@ def resolve_focus(
 
 def agent_panel_lines(rows: Sequence[AgentRow], width: int, *, shells: Mapping[str, int] | None = None,
                       selected: str | None = None) -> list[Text]:
-    """rows 是背景活動快照（main 在最前）。只顯示長任務（agent、shell）；
+    """rows 是背景活動快照（main 在最前）。只顯示長任務（agent、shell、monitor）；
     完全沒有非 main 長任務列時回傳 []。"""
     filtered = [r for r in rows if _is_footer_row(r)]
     if not any(r.name != MAIN and _row_kind(r) != MAIN for r in filtered):
@@ -342,11 +341,11 @@ def agent_panel_lines(rows: Sequence[AgentRow], width: int, *, shells: Mapping[s
 
 
 class FooterHysteresis:
-    """底部即時長任務面板的兩階段防抖動狀態機（純狀態機，時脈由呼叫端傳入）。
+    """底部即時長任務面板的生命週期狀態機（純狀態機，時脈由呼叫端傳入）。
 
-    Stage 1（DONE_FADE_S = 5.0s）：已結束的長任務列保持暗色顯示 5 秒後淡出。
-    Stage 2（HEIGHT_HOLD_S = 10.0s）：實際列數減少時保留原本高度並以空白列補齊 10 秒，
-    若期間有新子代理啟動直接沿用原高度零抖動，逾時後才平滑收縮。"""
+    Stage 1（DONE_FADE_S = 5.0s）：所有終態列（done、stopped、failed）停留 5 秒後直接移除。
+    Stage 2（HEIGHT_HOLD_S = 0.0s）：預設立即收合為空不補空白列；若明確傳入 height_hold_s > 0
+    則在列數減少時保留原高度並補空白列至逾時後再收縮。"""
 
     def __init__(
         self,
@@ -448,7 +447,7 @@ class FooterHysteresis:
         else:
             content_lines = []
 
-        if len(content_lines) >= self.held_rows:
+        if len(content_lines) >= self.held_rows or self._height_hold_s <= 0.0:
             self.held_rows = len(content_lines)
             self._shrink_due_at = None
         elif not pause_fade:

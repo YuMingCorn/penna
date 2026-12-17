@@ -2,12 +2,13 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 import asyncio
+import inspect
 import json
 import os
 import re
 import shlex
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -44,6 +45,18 @@ class App:
     cfg: Any = None
     input_layer: Any = None
     slash_commands: list[tuple[str, str]] | None = None    # 上次送給輸入框補全的指令清單（含 /<skill>）
+    _bg_tasks: set[asyncio.Task[Any]] = field(default_factory=set, repr=False)
+
+    def spawn_background_task(self, coro: Any) -> asyncio.Task[Any]:
+        task = asyncio.create_task(coro)
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+        return task
+
+    async def drain_background_tasks(self) -> None:
+        while self._bg_tasks:
+            pending = tuple(self._bg_tasks)
+            await asyncio.gather(*pending, return_exceptions=True)
 
 
 def repetition_config(cfg: Any, base: RepetitionConfig | None = None) -> RepetitionConfig:
@@ -651,11 +664,23 @@ async def cmd_new(app: App, args: str) -> Result:
                                                      traces_root=old.traces_root))
 
 
+def _accepts_kwarg(fn: Any, kw: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return kw in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
 @command("/clear", "", "清空目前對話的上下文", "session")
 async def cmd_clear(app: App, args: str) -> Result | None:
-    for e in await app.agent.end_session("clear"):      # 清掉之前跑：舊的上下文就要沒了
-        app.renderer.handle(e)
-    app.agent.scope.session.replace([])
+    session = app.agent.scope.session
+    old_messages = list(getattr(session, "messages", ()))
+
+    if _accepts_kwarg(session.replace, "defer_disk"):
+        session.replace([], defer_disk=True)
+    else:
+        session.replace([])
     app.agent.scope.injected_memories.clear()
     app.agent.services.memory_extractor.reset(0)
     app.agent.discard_sidecar("/clear")   # 背景摘要寫的是剛清掉的那段
@@ -664,11 +689,21 @@ async def cmd_clear(app: App, args: str) -> Result | None:
     reset_cards = getattr(app.renderer, "reset_cards", None)
     if callable(reset_cards):
         reset_cards()
-    screen = getattr(app.input_layer, "screen", None)
+
+    screen = _active_screen(app)
     if screen is not None:
         screen.clear_transcript()            # 全螢幕：畫面上的舊內容一起清掉，再重繪歡迎畫面
+    elif getattr(app.console, "is_terminal", False):
+        stream = getattr(app.console, "file", None)
+        if stream is not None and callable(getattr(stream, "write", None)):
+            stream.write("\x1b[2J\x1b[H")
+            flush = getattr(stream, "flush", None)
+            if callable(flush):
+                flush()
+        else:
+            app.console.rule(style="dim")
     else:
-        app.console.rule(style="dim")        # 一般終端機清不掉捲動紀錄：畫一條分隔線，線以上是已經清掉的對話
+        app.console.rule(style="dim")        # 非 TTY：畫一條分隔線，線以上是已經清掉的對話
     from .. import __version__
     from ..tools.shell import current_shell
     from .banner import print_welcome
@@ -696,15 +731,42 @@ async def cmd_clear(app: App, args: str) -> Result | None:
         context_source=fact.label if fact else "",
         workdir=str(app.agent.scope.workdir),
         mode=app.agent.config.mode,
-        session_id=app.agent.scope.session.id,
+        session_id=session.id,
         resumed_messages=0,
         shell=current_shell().label,
         model_configured=configured,
         restricted=bool(getattr(app.cfg, "restrict_project", False)),
     )
     app.console.print("已清空畫面與對話上下文")
-    for e in await app.agent.begin_session("clear"):
-        app.renderer.handle(e)
+    if screen is not None:
+        flush_now = getattr(screen, "flush_now", None)
+        if callable(flush_now):
+            flush_now()
+
+    prev_tasks = tuple(app._bg_tasks)
+
+    async def _teardown() -> None:
+        if prev_tasks:
+            await asyncio.gather(*prev_tasks, return_exceptions=True)
+        try:
+            flush_pending = getattr(session, "flush_pending_disk", None)
+            if callable(flush_pending):
+                await asyncio.to_thread(flush_pending)
+            if _accepts_kwarg(app.agent.end_session, "snapshot_messages"):
+                end_events = await app.agent.end_session("clear", snapshot_messages=old_messages)
+            else:
+                end_events = await app.agent.end_session("clear")
+            for e in end_events or ():
+                app.renderer.handle(e)
+            begin_events = await app.agent.begin_session("clear")
+            for e in begin_events or ():
+                app.renderer.handle(e)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001
+            pass
+
+    app.spawn_background_task(_teardown())
 
 
 @command("/resume", "<id>", "接續指定的對話存檔", "session", interactive_empty=True)
@@ -2298,10 +2360,13 @@ def _short(path, workdir) -> str:
     return "\\".join(parts[-2:]) if len(parts) > 2 else s
 
 
-@command("/context", "", "上下文用量分布：各來源佔多少 token，以及專案說明檔、Skill、記憶", "info")
+@command("/context", "[--all]", "上下文用量分布：各來源佔多少 token，以及專案說明檔、Skill、記憶（--all 展開全部 Skill）", "info")
 def cmd_context(app: App, args: str) -> Result | None:
     from ..context.compact import estimate_text, estimate_tokens
-    from .views import context_panel, context_parts, effective_window, window_fact
+    from .views import build_context_skill_rows, context_panel, context_parts, effective_window, window_fact
+
+    flags = {tok.lower() for tok in args.split()}
+    show_all = bool(flags & {"--all", "-a", "--verbose", "-v"})
 
     refresh_project(app)
     agent, session, c = app.agent, app.agent.scope.session, app.console
@@ -2342,10 +2407,19 @@ def cmd_context(app: App, args: str) -> Result | None:
     if detail:
         parts.append(section(c, f"專案說明檔（{len(p.instructions)} 個，依優先度由低到高）",
                              data_table(["檔案", "tokens"], detail)))
-    skill_rows = [[sk.name, sk.description] for sk in p.skills.values()]
-    if skill_rows:
-        parts.append(section(c, f"Skill（{len(skill_rows)} 個，只送名稱與說明）",
-                             data_table(["名稱", "說明"], skill_rows, align="left")))
+    total_skills = len(p.skills)
+    if total_skills:
+        skill_rows, hidden_skills = build_context_skill_rows(
+            p.skills.values(),
+            show_all=show_all,
+            max_per_prefix=int_constant("SKILL_LISTING_MAX_PER_PREFIX"),
+        )
+        skill_title = (
+            f"Skill（{total_skills} 個，只送名稱與說明；尚有 {hidden_skills} 個已摺疊，輸入 /context --all 展開）"
+            if hidden_skills > 0
+            else f"Skill（{total_skills} 個，只送名稱與說明）"
+        )
+        parts.append(section(c, skill_title, data_table(["名稱", "說明"], skill_rows, align="left")))
     if p.memory_stores:
         counts = (p.memory_counts_by_scope() if hasattr(p, "memory_counts_by_scope")
                   else {store.scope: len(store.headers()) for store in p.memory_stores})
@@ -3584,6 +3658,16 @@ def apply_config(app: App, key: str, value: Any) -> str:
         pool.set_repetition_config(repetition_config(cfg, pool.repetition_config))
         if hasattr(model, "repetition_config"):
             model.repetition_config = repetition_config(cfg, model.repetition_config)
+    elif key == "show_turn_telemetry":
+        enabled = bool(value)
+        cfg.show_turn_telemetry = enabled
+        if app.renderer is not None:
+            setattr(app.renderer, "show_turn_telemetry", enabled)
+    elif key == "thinking_display":
+        mode = str(value)
+        cfg.thinking_display = mode
+        if app.renderer is not None:
+            setattr(app.renderer, "thinking_display", mode)
     elif key in _NEXT_START_KEYS:
         return "（下次啟動生效）"
     return ""

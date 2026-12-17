@@ -21,13 +21,13 @@ from rich.text import Text
 from ..config.defaults import float_constant, int_constant
 from ..runtime import events as ev
 from ..tools.ask_user import call_headers, result_summary
-from ..utils.humanize import format_duration
+from ..utils.humanize import fmt_tokens_si, format_duration
 from ..utils.pricing import format_cost_usd
 from ..utils.temp_files import PRIVATE_TEMP_MODE
 from .theme import current_theme
 from .agent_panel import fmt_clock, fmt_tokens
-from .tui_state import (Activity, AgentCard, AppState, AppStateStore, Card, RunningTool, ThinkingCard, ToolCard,
-                        ToolMeta, cancel_running, idle, put_card, toggle_expand_all)
+from .tui_state import (Activity, AgentCard, AppState, AppStateStore, Card, CardState, RunningTool, ThinkingCard,
+                        ToolCard, ToolMeta, cancel_running, idle, put_card, toggle_expand_all)
 
 THINKING_PUT_INTERVAL_S = 0.1
 UNPARSEABLE_ARGS_LABEL = "格式錯誤的參數"
@@ -37,7 +37,7 @@ _GLYPH_FALLBACK = {
     "·": ".", "…": "...", "≥": ">=", "≤": "<=", "→": "->", "█": "#", "░": ":", "─": "-",
     "═": "=", "╭": "+", "╮": "+", "╰": "+", "╯": "+", "│": "|", "—": "-",
     "●": "#", "◎": "-", "■": "#", "❯": ">", "✔": "+", "☐": "o", "⊘": "-", "←": "<-",
-    "↑": "^", "↓": "v", "⏵": ">",
+    "↑": "^", "↓": "v", "⏵": ">", "⚠": "!",
 }
 
 
@@ -81,8 +81,7 @@ def safe(target: str | Console | None, text: str) -> str:
 
 
 def fmt_k(n: int) -> str:
-    n = int(n or 0)
-    return f"{n / 1000:.1f}k" if n >= 1000 else str(n)
+    return fmt_tokens_si(n)
 
 
 def fmt_n(n: int) -> str:
@@ -503,20 +502,90 @@ def extract_tool_meta(name: str, args: dict[str, Any]) -> ToolMeta | None:
     return None
 
 
-def fmt_tool_args(name: str, args: dict[str, Any]) -> str:
+def _rel_if_inside(target: Path, base: Path) -> str | None:
+    try:
+        rel = target.relative_to(base)
+        return "." if str(rel) == "." else rel.as_posix()
+    except ValueError:
+        pass
+    if os.name == "nt":
+        t_parts = target.parts
+        b_parts = base.parts
+        if (len(t_parts) >= len(b_parts)
+                and tuple(p.casefold() for p in t_parts[:len(b_parts)]) == tuple(p.casefold() for p in b_parts)):
+            tail = t_parts[len(b_parts):]
+            return "." if not tail else "/".join(tail)
+    return None
+
+
+def shorten_path(raw: str, workdir: Path | None = None) -> str:
+    if not raw or not raw.strip():
+        return raw
+    candidate = Path(raw)
+    if not candidate.is_absolute():
+        return raw
+    try:
+        target = candidate.resolve(strict=False)
+    except OSError:
+        target = Path(os.path.normpath(raw))
+    if workdir is not None:
+        try:
+            base = Path(workdir).resolve(strict=False)
+        except OSError:
+            base = Path(os.path.normpath(str(workdir)))
+        rel = _rel_if_inside(target, base)
+        if rel is not None:
+            return rel
+    try:
+        home = Path.home().resolve(strict=False)
+    except (RuntimeError, OSError):
+        home = None
+    if home is not None:
+        rel = _rel_if_inside(target, home)
+        if rel is not None:
+            return "~" if rel == "." else f"~/{rel}"
+    return raw
+
+
+_MODEL_QUANT_SUFFIX_RX = re.compile(
+    r"(?:[-_.:](?:gguf|gptq|awq|exl2|fp16|fp8|bf16|f16|f32|int4|int8|"
+    r"iq\d(?:_[a-z0-9]+)*|q\d(?:_[a-z0-9]+)*|mxfp\d))$",
+    re.IGNORECASE,
+)
+
+
+def short_model_label(model: str) -> str:
+    s = model.strip()
+    if not s:
+        return ""
+    if len(s) > 28 and "/" in s:
+        s = s.rsplit("/", 1)[-1]
+    while True:
+        stripped = _MODEL_QUANT_SUFFIX_RX.sub("", s)
+        if not stripped or stripped == s:
+            break
+        s = stripped
+    if len(s) > 28:
+        return s[:27] + "…"
+    return s
+
+
+def fmt_tool_args(name: str, args: dict[str, Any], *, workdir: Path | None = None) -> str:
     if "_raw" in args:
         return UNPARSEABLE_ARGS_LABEL
     if name == "AskUser":
         return call_headers(args) or fmt_args(args)
     if name == "Glob":
         pattern = str(args.get("pattern") or "").strip()
-        path = str(args.get("path") or "").strip()
+        raw_path = str(args.get("path") or "").strip()
+        path = shorten_path(raw_path, workdir) if raw_path else ""
         if not pattern:
             return fmt_args(args)
         return _clip_arg(f"{pattern} in {path}" if path and path != "." else pattern)
     if name == "Grep":
         pattern = str(args.get("pattern") or "")
-        path = str(args.get("path") or "").strip()
+        raw_path = str(args.get("path") or "").strip()
+        path = shorten_path(raw_path, workdir) if raw_path else ""
         file_glob = str(args.get("glob") or "").strip()
         if not pattern:
             return fmt_args(args)
@@ -527,9 +596,10 @@ def fmt_tool_args(name: str, args: dict[str, Any]) -> str:
             result += f" ({file_glob})"
         return _clip_arg(result)
     if name == "Read":
-        file_path = str(args.get("file_path") or "").strip()
-        if not file_path:
+        raw_path = str(args.get("file_path") or "").strip()
+        if not raw_path:
             return fmt_args(args)
+        file_path = shorten_path(raw_path, workdir)
         offset = _pos_int(args.get("offset"))
         limit = _pos_int(args.get("limit"))
         if offset is not None and limit is not None:
@@ -541,6 +611,10 @@ def fmt_tool_args(name: str, args: dict[str, Any]) -> str:
         else:
             suffix = ""
         return _clip_arg(file_path + suffix)
+    if name in ("Write", "Edit"):
+        raw_path = str(args.get("file_path") or "").strip()
+        if raw_path:
+            return _clip_arg(shorten_path(raw_path, workdir))
     return fmt_args(args)
 
 
@@ -782,10 +856,65 @@ def _spill_output(content: str) -> str:
     return ""
 
 
+def _coalesced_card_text(console: Console, card: ToolCard, expanded: bool, *, preview_lines: int | None,
+                         diff_lines: int | None) -> Text:
+    subs = card.coalesced
+    _, name_style = tool_style(card.name)
+    t = Text()
+    t.append(glyph(console, "⏺") + " ", style=CARD_STATE_STYLE[card.state])
+    who = "" if card.agent == "lead" else f"[{card.agent}] "
+    t.append(f"{who}{card.name} {len(subs)} files", style=name_style)
+    if card.state in ("success", "error") and card.duration_s and card.duration_s > 0:
+        t.append(f" ({fmt_s(card.duration_s)})", style="dim")
+
+    if not expanded:
+        paths = [s.args_summary or (s.meta.file_path if s.meta else "") for s in subs]
+        paths = [p for p in paths if p]
+        preview = ", ".join(paths[:3]) + (f" +{len(paths) - 3}" if len(paths) > 3 else "")
+        running_n = sum(1 for s in subs if s.state == "running")
+        error_n = sum(1 for s in subs if s.state == "error")
+        lead = f"  {glyph(console, '⎿')} "
+        if running_n > 0:
+            detail = f"{preview} · 執行中 {running_n}/{len(subs)}" if preview else f"執行中 {running_n}/{len(subs)}"
+            style = "dim"
+        elif error_n > 0:
+            detail = f"{safe(console, '✗ ')}{error_n} 個失敗" + (f" · {preview}" if preview else "")
+            style = "red"
+        elif card.state == "canceled":
+            detail = f"已中斷 · {preview}" if preview else "已中斷"
+            style = "dim"
+        else:
+            detail = preview or f"已讀取 {len(subs)} 個檔案"
+            style = "dim"
+        t.append("\n")
+        t.append(f"{lead}{detail}（Ctrl+O 展開）", style=style)
+        return t
+
+    budget = max(20, int_constant("CARD_EXPANDED_LINES"))
+    sub_lines: list[Text] = []
+    omitted = 0
+    for sub in subs:
+        rendered = card_text(console, sub, True, preview_lines=preview_lines, diff_lines=diff_lines).split("\n")
+        for ln in rendered:
+            if len(sub_lines) < budget:
+                sub_lines.append(Text("  ") + ln)
+            else:
+                omitted += 1
+    for ln in sub_lines:
+        t.append("\n")
+        t.append_text(ln)
+    if omitted > 0:
+        t.append(f"\n  {glyph(console, '…')} 另 {omitted} 行未顯示（共 {len(subs)} 個檔案）", style="dim")
+    t.append("\n  （Ctrl+O 收合）", style="dim")
+    return t
+
+
 def card_text(console: Console, card: ToolCard, expanded: bool, *, preview_lines: int | None = None,
               diff_lines: int | None = None) -> Text:
     preview_lines = int_constant("RESULT_PREVIEW_LINES") if preview_lines is None else preview_lines
     diff_lines = int_constant("DIFF_PREVIEW_LINES") if diff_lines is None else diff_lines
+    if len(card.coalesced) >= 2:
+        return _coalesced_card_text(console, card, expanded, preview_lines=preview_lines, diff_lines=diff_lines)
     t = tool_head(console, card.name, card.agent, card.args_summary, CARD_STATE_STYLE[card.state])
     if card.state in ("success", "error") and card.duration_s and card.duration_s > 0:
         t.append(f" ({fmt_s(card.duration_s)})", style="dim")
@@ -822,25 +951,50 @@ def card_text(console: Console, card: ToolCard, expanded: bool, *, preview_lines
     return t
 
 
-def thinking_text(console: Console, card: ThinkingCard, expanded: bool) -> Text:
+def thinking_text(console: Console, card: ThinkingCard, expanded: bool, *, mode: str = "collapsed") -> Text:
+    if mode == "hidden":
+        return Text("")
+
     def head(label: str) -> Text:
         t = Text()
         t.append(glyph(console, "✻"), style=current_theme().thinking_star)
         t.append(f" {label}", style=THINKING_STYLE)
         return t
 
+    dur = f" ({fmt_s(card.duration_s)})" if card.duration_s and card.duration_s >= 0.05 else ""
+
     if not card.done:
-        return head(f"思考中{glyph(console, '…')} {card.chars} 字")
-    if not expanded:
-        return head(f"思考 {card.chars} 字（Ctrl+O 展開）")
-    lines = card.text.strip().splitlines()
-    t = head(f"思考 {card.chars} 字（Ctrl+O 收合）")
-    cap = int_constant("CARD_EXPANDED_LINES")
-    for ln in lines[:cap]:
-        t.append("\n  " + ln, style=THINKING_STYLE)
-    if len(lines) > cap:
-        t.append(f"\n  {glyph(console, '…')} 另 {len(lines) - cap} 行未顯示", style=THINKING_STYLE)
-    return t
+        if card.omitted and card.chars == 0:
+            return head(f"思考中{glyph(console, '…')}{dur}")
+        return head(f"思考中{glyph(console, '…')} {card.chars} 字{dur}")
+
+    if card.omitted or not card.text.strip():
+        return head(f"思考完成{dur}")
+
+    if expanded or mode == "full":
+        hint = "（Ctrl+O 收合）" if expanded and mode != "full" else ""
+        t = head(f"思考 {card.chars} 字{dur}{hint}")
+        lines = card.text.strip().splitlines()
+        cap = int_constant("CARD_EXPANDED_LINES")
+        for ln in lines[:cap]:
+            t.append("\n  " + ln, style=THINKING_STYLE)
+        if len(lines) > cap:
+            t.append(f"\n  {glyph(console, '…')} 另 {len(lines) - cap} 行未顯示", style=THINKING_STYLE)
+        return t
+
+    if mode == "summary":
+        t = head(f"思考 {card.chars} 字{dur}（Ctrl+O 展開）")
+        raw_lines = [ln.strip() for ln in card.text.strip().splitlines() if ln.strip()]
+        ell = glyph(console, "…")
+        excerpt = raw_lines[:2]
+        for i, ln in enumerate(excerpt):
+            clipped = ln if len(ln) <= 160 else ln[:159] + ell
+            if i == len(excerpt) - 1 and len(raw_lines) > 2 and not clipped.endswith(ell):
+                clipped += ell
+            t.append("\n  " + clipped, style=THINKING_STYLE)
+        return t
+
+    return head(f"思考 {card.chars} 字{dur}（Ctrl+O 展開）")
 
 
 AGENT_DOT_STYLE = {"running": "yellow", "done": "green", "failed": "red", "stopped": "yellow"}
@@ -857,8 +1011,7 @@ def agent_status_text(card: AgentCard) -> str:
     else:
         label = card.label or {"done": "完成", "failed": "失敗", "stopped": "已停止"}[card.status]
         base = f"{label}（{card.summary}）" if card.summary else label
-    extras = [x for x in (card.compaction_note, card.meta_note) if x]
-    return " · ".join([base, *extras]) if extras else base
+    return f"{base} · {card.compaction_note}" if card.compaction_note else base
 
 
 def agent_text(console: Console, card: AgentCard, expanded: bool, *, log: list[str] | None = None,
@@ -872,9 +1025,12 @@ def agent_text(console: Console, card: AgentCard, expanded: bool, *, log: list[s
         t.append(card.description, style="#cbd5e1")
         t.append(")", style="dim")
     if card.model:
-        t.append(" " + card.model, style="dim")
+        model_label = card.model if expanded else safe(console, short_model_label(card.model))
+        t.append(" " + model_label, style="dim")
     t.append(f"\n  {glyph(console, '⎿')} ", style="dim")
     t.append(agent_status_text(card), style="" if card.status == "running" else "dim")
+    if card.meta_note:
+        t.append(f"\n  {glyph(console, '⚠')} {card.meta_note}", style="dim yellow")
     if not expanded:
         return t
 
@@ -942,7 +1098,9 @@ def is_collapsible(card: Card, preview_lines: int | None = None, diff_lines: int
     if isinstance(card, AgentCard):
         return True
     if isinstance(card, ThinkingCard):
-        return card.done and card.chars > 0
+        return card.done and bool(card.text.strip()) and not card.omitted
+    if len(card.coalesced) >= 2:
+        return True
     return is_cut(card, preview_lines, diff_lines)
 
 
@@ -1020,7 +1178,11 @@ class Renderer:
                  ui_store: AppStateStore | None = None,
                  result_preview_lines: int | None = None,
                  diff_preview_lines: int | None = None,
-                 clock: Callable[[], float] = time.monotonic):
+                 clock: Callable[[], float] = time.monotonic,
+                 workdir: Path | None = None,
+                 show_turn_telemetry: bool = False,
+                 thinking_display: str = "collapsed",
+                 coalesce_consecutive_reads: bool = True):
         self.console = console or Console(highlight=False)
         self.answer_console: Console | None = None      # 有值：模型的回覆文字寫到這裡（-p 的 stdout），其餘照常寫 console
         self.thresholds_fn = thresholds_fn
@@ -1029,11 +1191,17 @@ class Renderer:
         self._window = window
         self.context_fn = context_fn
         self.status_fn = status_fn
+        self.workdir = Path(workdir) if workdir is not None else None
+        self.show_turn_telemetry = bool(show_turn_telemetry)
+        self.thinking_display = thinking_display
+        self.coalesce_consecutive_reads = bool(coalesce_consecutive_reads)
         self.draw_status_elsewhere: Callable[[Text], bool] | None = None
         self.on_status_stale: Callable[[], None] | None = None     # 全螢幕：狀態列快取作廢、馬上重算
         self.card_sink: Callable[[str, Text], None] | None = None
         self._card_seq = 0
         self._card_id_by_call_id: dict[str, str] = {}
+        self._last_read_card_id: str | None = None
+        self._read_call_sub_id: dict[str, tuple[str, str]] = {}
         self._agent_name_by_call_id: dict[str, str] = {}
         self._inline_meta_by_call_id: dict[str, ToolMeta] = {}
         self._agent_cards: dict[str, str] = {}          # 子 agent 名稱 → 它的區塊卡片 id
@@ -1048,6 +1216,8 @@ class Renderer:
         self._thinking_parts: list[str] = []
         self._thinking_id: str | None = None
         self._thinking_put_at = 0.0
+        self._thinking_started_at: float | None = None
+        self._thinking_omitted = False
         self._clock = clock
         self.last_spill: tuple[str, str] | None = None
 
@@ -1154,6 +1324,7 @@ class Renderer:
             self._mid_line = not text.endswith("\n")
 
     def _line(self, text: str, style: str = "") -> None:
+        self._last_read_card_id = None
         self.end_stream()
         self.console.print(Text(safe(self.console, text), style=style), soft_wrap=True)
 
@@ -1166,7 +1337,7 @@ class Renderer:
     def _show_card(self, card: Card) -> None:
         expanded = self.ui_store.get().expand_all
         if isinstance(card, ThinkingCard):
-            text = thinking_text(self.console, card, expanded)
+            text = thinking_text(self.console, card, expanded, mode=self.thinking_display)
         elif isinstance(card, AgentCard):
             log = self.agent_log_fn(card.name) if expanded and self.agent_log_fn is not None else None
             text = agent_text(self.console, card, expanded, log=log, preview_lines=self.result_preview_lines,
@@ -1180,10 +1351,75 @@ class Renderer:
         self.ui_store.update(put_card(card))
         self._show_card(card)
 
+    def _tool_card_by_id(self, card_id: str) -> ToolCard | None:
+        card = next((c for c in reversed(self.ui_store.get().cards) if c.id == card_id), None)
+        return card if isinstance(card, ToolCard) else None
+
+    @staticmethod
+    def _coalesced_group_card(group: ToolCard, subs: tuple[ToolCard, ...]) -> ToolCard:
+        if any(s.state == "running" for s in subs):
+            state: CardState = "running"
+        elif any(s.state == "error" for s in subs):
+            state = "error"
+        elif all(s.state == "canceled" for s in subs):
+            state = "canceled"
+        else:
+            state = "success"
+        total_dur = sum((s.duration_s or 0.0) for s in subs if s.state in ("success", "error") and s.duration_s)
+        duration_s = total_dur if state in ("success", "error") and total_dur > 0 else None
+        return replace(group, state=state, duration_s=duration_s, coalesced=subs)
+
+    def _coalesce_read_call(self, e: ev.ToolCall, summary: str, tool_meta: ToolMeta | None) -> bool:
+        if not (self.card_sink is not None and self.coalesce_consecutive_reads
+                and e.name == "Read" and e.agent == "lead"):
+            return False
+        prev = self._tool_card_by_id(self._last_read_card_id) if self._last_read_card_id else None
+        if prev is None or prev.name != "Read" or prev.state == "canceled":
+            return False
+        self._card_seq += 1
+        new_sub = ToolCard(f"tool{self._card_seq}", e.name, e.agent, summary, meta=tool_meta)
+        if not prev.coalesced:
+            prev_sub = replace(prev, id=f"{prev.id}:0", coalesced=())
+            for call_id, mapped_id in list(self._card_id_by_call_id.items()):
+                if mapped_id == prev.id:
+                    self._card_id_by_call_id.pop(call_id, None)
+                    self._read_call_sub_id[call_id] = (prev.id, prev_sub.id)
+            subs = (prev_sub, new_sub)
+        else:
+            subs = (*prev.coalesced, new_sub)
+        self._read_call_sub_id[e.id] = (prev.id, new_sub.id)
+        self._set_card(self._coalesced_group_card(prev, subs))
+        return True
+
+    def _coalesced_read_result(self, e: ev.ToolResult, content: str, is_diff: bool, state: CardState) -> bool:
+        found = self._read_call_sub_id.pop(e.tool_call_id, None)
+        if found is None:
+            return False
+        group_id, sub_id = found
+        group = self._tool_card_by_id(group_id)
+        if group is None or not group.coalesced:
+            return False
+        updated_subs: list[ToolCard] = []
+        matched = False
+        for sub in group.coalesced:
+            if sub.id == sub_id:
+                matched = True
+                title = f"{self._prefix(e.agent)}{e.name}" + (f"({sub.args_summary})" if sub.args_summary else "")
+                spill_path = self._maybe_spill(title, content, is_diff)
+                updated_subs.append(replace(
+                    sub, state=state, content=content, is_diff=is_diff, progress="",
+                    duration_s=e.duration_s, spill_path=spill_path,
+                ))
+            else:
+                updated_subs.append(sub)
+        if not matched:
+            return False
+        self._set_card(self._coalesced_group_card(group, tuple(updated_subs)))
+        return True
+
     def _card_for(self, tool_call_id: str) -> ToolCard | None:
         card_id = self._card_id_by_call_id.get(tool_call_id)
-        card = next((c for c in reversed(self.ui_store.get().cards) if c.id == card_id), None) if card_id else None
-        return card if isinstance(card, ToolCard) else None
+        return self._tool_card_by_id(card_id) if card_id else None
 
     def _agent_card(self, name: str) -> AgentCard | None:
         card_id = self._agent_cards.get(name)
@@ -1195,7 +1431,7 @@ class Renderer:
         parent = self._agent_card(e.agent) if self.card_sink is not None and e.agent != "lead" else None
         if parent is None:
             return False
-        summary = fmt_tool_args(e.name, e.args)
+        summary = fmt_tool_args(e.name, e.args, workdir=self.workdir)
         meta = extract_tool_meta(e.name, e.args)
         self._card_seq += 1
         kid = ToolCard(f"tool{self._card_seq}", e.name, "lead", summary, meta=meta)   # 區塊標題已經是 agent 名，不再加 [name]
@@ -1231,6 +1467,8 @@ class Renderer:
         """/clear 時清空所有卡片對照表與暫存串流狀態，避免殘留舊子代理或工具映射。"""
         self._agent_cards.clear()
         self._card_id_by_call_id.clear()
+        self._last_read_card_id = None
+        self._read_call_sub_id.clear()
         self._agent_name_by_call_id.clear()
         self._child_calls.clear()
         self._inline_meta_by_call_id.clear()
@@ -1238,6 +1476,8 @@ class Renderer:
         self._thinking_chars = 0
         self._thinking_id = None
         self._thinking_parts = []
+        self._thinking_started_at = None
+        self._thinking_omitted = False
 
     @staticmethod
     def _extract_agent_meta_note(content: str) -> str:
@@ -1302,6 +1542,8 @@ class Renderer:
 
     def _cancel_running_cards(self) -> None:
         self._card_id_by_call_id.clear()
+        self._last_read_card_id = None
+        self._read_call_sub_id.clear()
         self._agent_name_by_call_id.clear()
         self._inline_meta_by_call_id.clear()
         if self.card_sink is None:
@@ -1314,15 +1556,16 @@ class Renderer:
                 self._show_card(card)
 
     def end_stream(self) -> None:
-        chars = self._thinking_chars if self._kind == "thinking" else 0
+        was_thinking = self._kind == "thinking"
+        chars = self._thinking_chars if was_thinking else 0
+        omitted = self._thinking_omitted if was_thinking else False
+        started_at = self._thinking_started_at if was_thinking else None
         card_id, parts = self._thinking_id, self._thinking_parts
         self._kind = None
         self._thinking_chars = 0
         self._thinking_id, self._thinking_parts = None, []
-        if chars and card_id is not None and self.card_sink is not None:
-            self._set_card(ThinkingCard(card_id, chars, "".join(parts), done=True))
-        elif chars:
-            self._line(f"✻ 思考 {chars} 字", "dim italic")
+        self._thinking_started_at = None
+        self._thinking_omitted = False
         if self._mid_line:
             (self.answer_console or self.console).print()
             self._mid_line = False
@@ -1330,6 +1573,17 @@ class Renderer:
             if self.console.is_terminal:
                 self.console.file.write("\x1b[2K\r")
             self._on_status_line = False
+        if was_thinking and self.thinking_display != "hidden" and (chars > 0 or omitted):
+            elapsed = max(0.0, self._clock() - started_at) if started_at is not None else 0.0
+            final_omitted = omitted and chars == 0
+            card = ThinkingCard(card_id or "think", chars, "".join(parts), done=True,
+                                duration_s=elapsed, omitted=final_omitted)
+            if card_id is not None and self.card_sink is not None:
+                self._set_card(card)
+            else:
+                rendered = thinking_text(self.console, card, expanded=False, mode=self.thinking_display)
+                if rendered.plain:
+                    self.console.print(rendered, soft_wrap=True)
 
     def begin_request(self) -> None:
         now = self._clock()
@@ -1360,22 +1614,43 @@ class Renderer:
             return
         update = self.ui_store.update
         if isinstance(e, ev.ThinkingDelta):
+            self._last_read_card_id = None
             if self._kind != "thinking":
                 self.end_stream()
                 self._kind = "thinking"
-                update(lambda s: _doing(s, "思考中", self._clock()))
-                if self.card_sink is not None:
-                    self._card_seq += 1
-                    self._thinking_id = f"think{self._card_seq}"
-                    self._thinking_put_at = float("-inf")
-            self._thinking_chars += len(e.text)
-            if self._thinking_id is not None:
-                self._thinking_parts.append(e.text)
                 now = self._clock()
-                if self._thinking_chars and now - self._thinking_put_at >= THINKING_PUT_INTERVAL_S:
+                update(lambda s: _doing(s, "思考中", now))
+                if self.thinking_display != "hidden":
+                    self._thinking_started_at = now
+                    self._thinking_omitted = False
+                    if self.card_sink is not None:
+                        self._card_seq += 1
+                        self._thinking_id = f"think{self._card_seq}"
+                        self._thinking_put_at = float("-inf")
+            if self.thinking_display == "hidden":
+                return
+            now = self._clock()
+            if self._thinking_started_at is None:
+                self._thinking_started_at = now
+            elapsed = max(0.0, now - self._thinking_started_at)
+            if e.text:
+                self._thinking_omitted = False
+                self._thinking_chars += len(e.text)
+                self._thinking_parts.append(e.text)
+                if self._thinking_id is not None and now - self._thinking_put_at >= THINKING_PUT_INTERVAL_S:
                     self._thinking_put_at = now
-                    self._set_card(ThinkingCard(self._thinking_id, self._thinking_chars))
+                    self._set_card(ThinkingCard(
+                        self._thinking_id, self._thinking_chars, done=False, duration_s=elapsed, omitted=False,
+                    ))
+            elif e.omitted and self._thinking_chars == 0:
+                self._thinking_omitted = True
+                if self._thinking_id is not None and now - self._thinking_put_at >= THINKING_PUT_INTERVAL_S:
+                    self._thinking_put_at = now
+                    self._set_card(ThinkingCard(
+                        self._thinking_id, chars=0, done=False, duration_s=elapsed, omitted=True,
+                    ))
         elif isinstance(e, ev.TextDelta):
+            self._last_read_card_id = None
             if self._kind != "text":
                 self.end_stream()
                 self._kind = "text"
@@ -1389,14 +1664,20 @@ class Renderer:
             tool = RunningTool(e.id, e.name, e.agent, started=started)
             update(lambda s: _doing(replace(s, tools=(*(t for t in s.tools if t.id != e.id), tool)),
                                     f"執行 {self._prefix(e.agent)}{e.name}", started))
-            summary = fmt_tool_args(e.name, e.args)
+            summary = fmt_tool_args(e.name, e.args, workdir=self.workdir)
             tool_meta = extract_tool_meta(e.name, e.args)
             if self.card_sink is not None:
-                self._card_seq += 1
-                card = ToolCard(f"tool{self._card_seq}", e.name, e.agent, summary, meta=tool_meta)
-                self._card_id_by_call_id[e.id] = card.id
-                self._set_card(card)
+                if not self._coalesce_read_call(e, summary, tool_meta):
+                    self._card_seq += 1
+                    card = ToolCard(f"tool{self._card_seq}", e.name, e.agent, summary, meta=tool_meta)
+                    self._card_id_by_call_id[e.id] = card.id
+                    self._last_read_card_id = (
+                        card.id if (self.coalesce_consecutive_reads and e.name == "Read" and e.agent == "lead")
+                        else None
+                    )
+                    self._set_card(card)
             else:
+                self._last_read_card_id = None
                 if tool_meta is not None:
                     self._inline_meta_by_call_id[e.id] = tool_meta
                 self.console.print(tool_head(self.console, e.name, e.agent, summary), soft_wrap=True)
@@ -1432,8 +1713,10 @@ class Renderer:
                         self._set_card(replace(acard, **updates))
                 return
             content, is_diff = classify_result(e)
-            state = "error" if e.is_error else "success"
+            state: CardState = "error" if e.is_error else "success"
             if self.card_sink is not None:
+                if self._coalesced_read_result(e, content, is_diff, state):
+                    return
                 card = self._card_for(e.tool_call_id)
                 if card is None:
                     self.end_stream()
@@ -1490,9 +1773,14 @@ class Renderer:
                 return _doing(replace(s, tools=tools), label, self._clock())
 
             update(progress)
-            if self.card_sink is not None and (card := self._card_for(e.tool_call_id)) is not None \
-                    and card.progress != text:
-                self._set_card(replace(card, progress=text))
+            if self.card_sink is not None:
+                if (card := self._card_for(e.tool_call_id)) is not None and card.progress != text:
+                    self._set_card(replace(card, progress=text))
+                elif (found := self._read_call_sub_id.get(e.tool_call_id)) is not None:
+                    group = self._tool_card_by_id(found[0])
+                    if group is not None and group.coalesced:
+                        subs = tuple(replace(s, progress=text) if s.id == found[1] else s for s in group.coalesced)
+                        self._set_card(replace(group, coalesced=subs))
             if self.console.is_terminal:
                 self.print_status(inline=True)
         elif isinstance(e, ev.RepetitionWarning):
@@ -1589,6 +1877,7 @@ class Renderer:
             if self.console.is_terminal:
                 self.print_status(inline=True)
         elif isinstance(e, ev.SubagentSpawned) and self.card_sink is not None:
+            self._last_read_card_id = None
             self.end_stream()
             existing_id = self._card_id_by_call_id.get(e.tool_call_id) if e.tool_call_id else None
             if existing_id is not None:
@@ -1658,30 +1947,34 @@ class Renderer:
         elif isinstance(e, ev.Notice):
             self._line(f"· {e.text}", "dim")
         elif isinstance(e, ev.TurnStart):
+            self._last_read_card_id = None
             update(lambda s: _doing(s, "處理中", self._clock()))
         elif isinstance(e, ev.TurnEnd):
-            bits = []
-            if e.prompt_tokens or e.completion_tokens:
-                bits.append(f"{fmt_k(e.prompt_tokens)} in / {fmt_k(e.completion_tokens)} out")
-            if e.tool_calls:
-                bits.append(f"{e.tool_calls} 次工具")
-            dur = fmt_s(e.duration_s)
-            if dur:
-                bits.append(dur)
-            if bits:
-                self.end_stream()
-                tline = Text()
-                tline.append(safe(self.console, f"{self._g('·')} "), style="#64748b")
-                tline.append(f"第 {e.turn + 1} 輪", style="#818cf8")
-                tline.append(safe(self.console, " · " + " · ".join(bits)), style="#64748b")
-                self.console.print(tline, soft_wrap=True)
+            if self.show_turn_telemetry:
+                bits = []
+                if e.prompt_tokens or e.completion_tokens:
+                    bits.append(f"{fmt_k(e.prompt_tokens)} in / {fmt_k(e.completion_tokens)} out")
+                if e.tool_calls:
+                    bits.append(f"{e.tool_calls} 次工具")
+                dur = fmt_s(e.duration_s)
+                if dur:
+                    bits.append(dur)
+                if bits:
+                    self.end_stream()
+                    tline = Text()
+                    tline.append(safe(self.console, f"{self._g('·')} "), style="#64748b")
+                    tline.append(f"第 {e.turn + 1} 輪", style="#818cf8")
+                    tline.append(safe(self.console, " · " + " · ".join(bits)), style="#64748b")
+                    self.console.print(tline, soft_wrap=True)
             if self.console.is_terminal:
                 self.print_status(inline=True)
         elif isinstance(e, ev.Error):
+            self._last_read_card_id = None
             self.end_stream()
             self._line(f"✗ {e.message}", "bold red")
             self._line("· 已保留已收到的內容與輸入草稿，可直接重送或輸入新指示", "dim")
         elif isinstance(e, ev.Done):
+            self._last_read_card_id = None
             self.end_stream()
             update(idle)
             self._cancel_running_cards()

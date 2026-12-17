@@ -9,6 +9,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
+from ..utils.humanize import fmt_tokens_si
 from . import events as ev
 from .usage import UsageTracker
 
@@ -20,12 +21,11 @@ RUNNING, QUEUED, DONE, FAILED, STOPPED = "running", "queued", "done", "failed", 
 ACTIVE_STATUSES = frozenset({RUNNING, QUEUED})
 MAIN = "main"
 SYSTEM_ACTIVITY_KINDS = frozenset({"summary", "memory", "classifier", "recall", "hook"})
-LONG_LIVED_KINDS = frozenset({"agent", "shell"})
+LONG_LIVED_KINDS = frozenset({"agent", "shell", "monitor"})
 
 
 def _fmt_k(n: int) -> str:
-    n = int(n or 0)
-    return f"{n / 1000:.1f}k" if n >= 1000 else str(n)
+    return fmt_tokens_si(n)
 
 
 def _args_summary(args: dict[str, Any]) -> str:

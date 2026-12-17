@@ -896,7 +896,7 @@ class FullScreen:
             self.on_clear_transcript()
         self._writes += 1
         self._last_write = time.monotonic()
-        self._request_frame()
+        self.flush_now()
 
     def prefill_draft(self, text: str) -> None:
         """回溯後把該回合原始使用者輸入填回輸入框供編輯重送（不觸發自動送出）。"""
@@ -947,6 +947,20 @@ class FullScreen:
     @property
     def _request_running(self) -> bool:
         return not self.is_idle()
+
+    def flush_now(self) -> None:
+        """立即取消節流計時器並要求立刻重繪下一幀（供 /clear 樂觀清屏使用）。"""
+        if self._loop is not None and threading.get_ident() != self._thread_id:
+            try:
+                self._loop.call_soon_threadsafe(self.flush_now)
+            except RuntimeError:
+                pass
+            return
+        timer, self._frame_timer = self._frame_timer, None
+        if timer is not None:
+            timer.cancel()
+        if self._loop is not None and not self.closed and self.app.is_running:
+            self.app.invalidate()
 
     def _request_frame(self) -> None:
         if self._frame_timer is not None or self._loop is None or self.closed or not self.app.is_running:

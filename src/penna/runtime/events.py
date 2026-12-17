@@ -24,6 +24,7 @@ class Event:
 @dataclass(kw_only=True)
 class ThinkingDelta(Event):
     text: str
+    omitted: bool = False
     is_delta: ClassVar[bool] = True
 
 

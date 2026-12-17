@@ -1007,7 +1007,8 @@ class TurnRunner:
                 if isinstance(event, ev.TextDelta):
                     text_parts.append(event.text)
                 elif isinstance(event, ev.ThinkingDelta):
-                    thinking_parts.append(event.text)
+                    if event.text:
+                        thinking_parts.append(event.text)
                 elif isinstance(event, ev.StreamDone) and event.finish_reason == REPETITION_ABORT:
                     aborted = True
                 elif isinstance(event, ev.Usage):
@@ -1057,7 +1058,8 @@ class TurnRunner:
         if isinstance(e, ev.TextDelta):
             turn.text.append(e.text)
         elif isinstance(e, ev.ThinkingDelta):
-            turn.thinking.append(e.text)
+            if e.text:
+                turn.thinking.append(e.text)
         elif isinstance(e, ev.ToolCallStart):
             for k in sorted(turn.calls):
                 if k < e.index:

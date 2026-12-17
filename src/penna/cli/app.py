@@ -483,6 +483,12 @@ def _fsync_session_wal(session: Any) -> None:
     """確保 append-only JSONL 會話 WAL 的作業系統緩衝區已刷入磁碟。"""
     if session is None or not getattr(session, "persist", False):
         return
+    flush_pending = getattr(session, "flush_pending_disk", None)
+    if callable(flush_pending):
+        try:
+            flush_pending()
+        except OSError:
+            pass
     path = getattr(session, "path", None)
     if path is None:
         return
@@ -995,7 +1001,17 @@ async def amain(argv=None, *, boot: BootstrapState | None = None, args: argparse
         from .commands import App, dispatch
 
         agent.scope.session.persist = False
-        app = App(console=console, agent=agent, renderer=_attr("Renderer")(console), cfg=cfg)
+        app = App(
+            console=console,
+            agent=agent,
+            renderer=_attr("Renderer")(
+                console,
+                workdir=cfg.workdir,
+                show_turn_telemetry=cfg.show_turn_telemetry,
+                thinking_display=cfg.thinking_display,
+            ),
+            cfg=cfg,
+        )
         try:
             return 1 if (await dispatch(args.subcommand, app)).error else 0
         finally:
@@ -1023,7 +1039,10 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
     renderer = _attr("Renderer")(console, window=lambda: effective_window(agent, cfg),
                                  context_fn=lambda: context_estimate(agent),
                                  thresholds_fn=compaction_thresholds,
-                                 ui_store=screen.ui.store if screen is not None else None)
+                                 ui_store=screen.ui.store if screen is not None else None,
+                                 workdir=cfg.workdir,
+                                 show_turn_telemetry=cfg.show_turn_telemetry,
+                                 thinking_display=cfg.thinking_display)
     if print_mode and not json_out:
         renderer.answer_console = Console(highlight=False)       # 模型的回覆文字走 stdout；工具卡、狀態列留在 stderr
     if screen is not None:
@@ -1086,6 +1105,7 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
     if main_task is not None:
         interrupter.serve(loop, main_task, on_quit=lambda: _request_forced_exit(from_screen=False))
     agent.services.set_background_event_sink(out.handle)
+    app: Any = None
     consolidation_task: asyncio.Task[Any] | None = None
     try:
         if screen is not None and screen.forced_exit_requested:
@@ -1580,7 +1600,11 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
                 agent.services.agent_registry.clear_failed_system_activities()
                 if screen is not None:
                     screen.invalidate_status()
-            task = await run_interruptible(run_once(text, agent, renderer, can_use_tool))
+            async def _turn() -> ev.Done | None:
+                await app.drain_background_tasks()
+                return await run_once(text, agent, renderer, can_use_tool)
+
+            task = await run_interruptible(_turn())
             interrupted = task.cancelled()
             if interrupted:
                 console.print(Text("· 已中斷", style="dim"))
@@ -1596,7 +1620,14 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
             return interrupted
 
         async def run_command(text: str) -> tuple[bool, bool]:
-            task = await run_interruptible(dispatch(text, app))
+            head = text.strip().split(None, 1)[0].lower() if text.strip() else ""
+
+            async def _dispatch() -> Any:
+                if head not in ("/clear", "/exit", "/quit", "/q"):
+                    await app.drain_background_tasks()
+                return await dispatch(text, app)
+
+            task = await run_interruptible(_dispatch())
             if task.cancelled():
                 renderer.end_stream()           # 被中斷的指令（/compact、/recap）可能留下串流到一半的行與活動列
                 renderer.end_request()
@@ -1742,6 +1773,8 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
             async def _run_end_session() -> None:
                 try:
                     async with asyncio.timeout(NORMAL_END_SESSION_TIMEOUT_S):
+                        if app is not None:
+                            await app.drain_background_tasks()
                         for ran in await agent.end_session("exit"):
                             out.handle(ran)
                 except TimeoutError:
@@ -1792,6 +1825,10 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
             agent.services.set_background_event_sink(None)
             _close_router(router)
             agent.discard_sidecar("shutdown")   # 還在背景跑的摘要請求隨程式結束取消
+            if app is not None:
+                for bg_task in list(getattr(app, "_bg_tasks", ())):
+                    if not bg_task.done():
+                        bg_task.cancel()
             if consolidation_task is not None and not consolidation_task.done():
                 consolidation_task.cancel()
             closer_timeout = FORCED_ACLOSE_TIMEOUT_S if forced else NORMAL_ACLOSE_TIMEOUT_S

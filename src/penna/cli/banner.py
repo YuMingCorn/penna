@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from functools import lru_cache
+
 from rich.console import Console, Group
 from rich.panel import Panel
 from rich.table import Table
@@ -53,15 +55,28 @@ def _tips_line(encoding: str | None) -> Text:
 UNCONFIGURED_MODEL_LABEL = "未設定（輸入 /model 新增節點）"
 
 
-def welcome(*, encoding: str | None = "utf-8", version: str, model: str = "", base_url: str = "",
-            context_tokens: int = 0, workdir: str, mode: str, shell: str = "", session_id: str,
-            resumed_messages: int = 0, context_source: str = "",
-            model_configured: bool | None = None, restricted: bool = False) -> Panel:
+@lru_cache(maxsize=16)
+def _welcome_cached(
+    theme_name: str,
+    encoding: str | None,
+    version: str,
+    model: str,
+    base_url: str,
+    context_tokens: int,
+    workdir: str,
+    mode: str,
+    shell: str,
+    session_id: str,
+    resumed_messages: int,
+    context_source: str,
+    configured: bool,
+    restricted: bool,
+) -> Panel:
     # 框裡的符號（✻ 與 ·）也要降級：cp950 / ascii 終端機印不出 ✻，
     # 不處理的話 console.print 會直接 UnicodeEncodeError，整個啟動畫面崩掉。
+    _ = theme_name
     t = current_theme()
     border = t.accent
-    configured = bool((model or "").strip() or (base_url or "").strip()) if model_configured is None else bool(model_configured)
     head = Text()
     head.append(safe(encoding, "✻ "), style=f"bold {t.highlight_fg}")
     head.append("Welcome to ", style="bold")
@@ -102,6 +117,34 @@ def welcome(*, encoding: str | None = "utf-8", version: str, model: str = "", ba
     grid.add_column(overflow="fold")
     grid.add_row(quill(encoding, ascii_style=f"bold {border}"), info)
     return Panel(Group(grid, Text(""), _tips_line(encoding)), border_style=border, padding=(1, 2), expand=False)
+
+
+def clear_welcome_cache() -> None:
+    _welcome_cached.cache_clear()
+
+
+def welcome(*, encoding: str | None = "utf-8", version: str, model: str = "", base_url: str = "",
+            context_tokens: int = 0, workdir: str, mode: str, shell: str = "", session_id: str,
+            resumed_messages: int = 0, context_source: str = "",
+            model_configured: bool | None = None, restricted: bool = False) -> Panel:
+    theme_name = current_theme().name
+    configured = bool((model or "").strip() or (base_url or "").strip()) if model_configured is None else bool(model_configured)
+    return _welcome_cached(
+        theme_name,
+        encoding,
+        version,
+        model,
+        base_url,
+        context_tokens,
+        workdir,
+        mode,
+        shell,
+        session_id,
+        resumed_messages,
+        context_source,
+        configured,
+        bool(restricted),
+    )
 
 
 def print_welcome(console: Console, **kw) -> None:
