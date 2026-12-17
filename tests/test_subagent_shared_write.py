@@ -333,3 +333,118 @@ def test_run_config_tracks_explicit_max_background_tasks_override():
         assert cfg.max_background_tasks_explicit is True
     finally:
         set_constant_overrides({})
+
+
+@pytest.mark.asyncio
+async def test_excess_background_subagents_queue_in_background_instead_of_overflowing_to_foreground(tmp_path: Path):
+    """When probed slot concurrency (bg_limit=2) is full, excess default-background subagents queue in background."""
+    ep = Endpoint()
+    ep.reported_slots = 2
+
+    class _SlottedCoordinatedModel(_CoordinatedModel):
+        def __init__(self):
+            super().__init__()
+            self.endpoint = ep
+            self.concurrency_setting = None
+            self.global_concurrency = None
+            self.last_probe = _StubProbe(healthy=True)
+            ep.members.append(self)
+
+        def derived_concurrency(self) -> int:
+            return ep.reported_slots or 1
+
+    model = _SlottedCoordinatedModel()
+    ep.refresh()
+    # Configure endpoint background_subagent_semaphore to allow 2 here so we isolate bg_exec_slots=2 concurrency cap
+    ep.background_subagent_semaphore.set_limit(2)
+    ep.subagent_semaphore.set_limit(2)
+
+    e1, g1 = model.expect("EXP1")
+    e2, g2 = model.expect("EXP2")
+    e3, g3 = model.expect("EXP3")
+    e4, g4 = model.expect("EXP4")
+
+    pool = ModelPool.single(model)
+    parent = make_agent(
+        tmp_path,
+        model,
+        registry=default_tools(),
+        mode="plan",
+        model_pool=pool,
+    )
+    parent.enable_subagents(max_turns=3)
+    assert effective_max_background_tasks(pool, parent.config.max_background_tasks, explicit=False) == 2
+
+    events_out: list[ev.Event] = []
+    tool = parent.scope.tools.get("Agent")
+
+    out1 = await tool.run({"description": "exp 1", "prompt": "EXP1 scan", "subagent_type": "Explore"}, _tool_ctx(parent, events_out, "c1"))
+    out2 = await tool.run({"description": "exp 2", "prompt": "EXP2 scan", "subagent_type": "Explore"}, _tool_ctx(parent, events_out, "c2"))
+    await asyncio.wait_for(asyncio.gather(e1.wait(), e2.wait()), timeout=2.0)
+
+    # 3rd and 4th default-background spawns must NOT fail or suggest background=false; they queue cleanly in background
+    out3 = await tool.run({"description": "exp 3", "prompt": "EXP3 scan", "subagent_type": "Explore"}, _tool_ctx(parent, events_out, "c3"))
+    out4 = await tool.run({"description": "exp 4", "prompt": "EXP4 scan", "subagent_type": "Explore"}, _tool_ctx(parent, events_out, "c4"))
+
+    assert not out1.is_error and not out2.is_error
+    assert not out3.is_error, out3.content
+    assert not out4.is_error, out4.content
+    assert "background=false" not in out3.content and "background=false" not in out4.content
+    assert "queued (slot limit)" in out3.content and "queued (slot limit)" in out4.content
+
+    for _ in range(5):
+        await asyncio.sleep(0.01)
+    assert model.peak_active == 2
+    assert not e3.is_set() and not e4.is_set()
+
+    rows = {r.name: r for r in parent.services.agent_registry.snapshot()}
+    assert rows["sub3"].status == QUEUED and "queued (slot limit)" in rows["sub3"].activity
+    assert rows["sub4"].status == QUEUED and "queued (slot limit)" in rows["sub4"].activity
+
+    g1.set()
+    g2.set()
+    await asyncio.wait_for(asyncio.gather(e3.wait(), e4.wait()), timeout=2.0)
+    assert model.peak_active == 2
+    g3.set()
+    g4.set()
+    for _ in range(50):
+        if parent.services.background_tasks.live_count() == 0:
+            break
+        await asyncio.sleep(0.02)
+    assert parent.services.background_tasks.live_count() == 0
+
+
+@pytest.mark.asyncio
+async def test_explicit_background_cap_error_never_suggests_foreground_overflow(tmp_path: Path):
+    model = _CoordinatedModel()
+    e1, g1 = model.expect("T1")
+    e2, g2 = model.expect("T2")
+
+    parent = make_agent(
+        tmp_path,
+        model,
+        registry=default_tools(),
+        mode="plan",
+        model_pool=ModelPool.single(model),
+    )
+    parent.reconfigure(max_background_tasks=2, max_background_tasks_explicit=True)
+    parent.enable_subagents(max_turns=3)
+    events_out: list[ev.Event] = []
+    tool = parent.scope.tools.get("Agent")
+
+    r1 = await tool.run({"description": "t1", "prompt": "T1", "subagent_type": "Explore"}, _tool_ctx(parent, events_out, "c1"))
+    r2 = await tool.run({"description": "t2", "prompt": "T2", "subagent_type": "Explore"}, _tool_ctx(parent, events_out, "c2"))
+    await asyncio.wait_for(asyncio.gather(e1.wait(), e2.wait()), timeout=2.0)
+    assert not r1.is_error and not r2.is_error
+
+    r3 = await tool.run({"description": "t3", "prompt": "T3", "subagent_type": "Explore"}, _tool_ctx(parent, events_out, "c3"))
+    assert r3.is_error
+    assert "or run this subagent in the foreground" not in r3.content
+    assert "Do not retry with background=false" in r3.content
+
+    g1.set()
+    g2.set()
+    for _ in range(50):
+        if parent.services.background_tasks.live_count() == 0:
+            break
+        await asyncio.sleep(0.02)

@@ -430,9 +430,10 @@ def effective_max_background_tasks(pool: Any, configured_limit: int, *, explicit
 
 def _bg_limit_error(live: int, limit: int) -> ToolOutput:
     return ToolOutput(
-        f"Error: {live} background tasks are already running "
-        f"(max_background_tasks {limit}); wait for one to finish, "
-        "or run this subagent in the foreground (background=false)",
+        f"Error: {live} background tasks are already active or queued "
+        f"(max_background_tasks {limit}); wait for one to finish (its report arrives automatically "
+        "on a later turn) or stop one with Agent(action='stop'). "
+        "Do not retry with background=false to bypass the background limit.",
         True,
     )
 
@@ -693,11 +694,12 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
         background = bool(parent.config.default_subagent_background) if raw_bg is None else _truthy(raw_bg)
         runner, cfg = parent.services.background_tasks, parent.config
         pool = parent.services.model_pool
-        bg_limit = effective_max_background_tasks(
+        bg_concurrency = effective_max_background_tasks(
             pool,
             cfg.max_background_tasks,
             explicit=bool(cfg.max_background_tasks_explicit),
         )
+        bg_limit = bg_concurrency if cfg.max_background_tasks_explicit else max(cfg.max_background_tasks, bg_concurrency)
         if background and not runner.has_room(bg_limit):
             return _bg_limit_error(runner.live_count(), bg_limit)
         spawn_task_id = str(args.get("task_id") or "").strip().lstrip("#")
@@ -949,18 +951,24 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
 
         if background:
             write_lock = parent.services.shared_workspace_lock(child.scope.workdir) if needs_shared_write_lock else None
+            bg_slots = parent.services.bg_subagent_slots(bg_concurrency)
 
             async def job() -> str:
                 state = "failed"
                 done = None
                 acquired_write_lock = False
+                acquired_bg_slot = False
                 try:
                     if write_lock is not None:
                         if write_lock.locked():
                             registry.set_status(name, QUEUED, activity="queued (shared workspace)")
                         await write_lock.acquire()
                         acquired_write_lock = True
-                        registry.set_status(name, RUNNING, activity="思考中")
+                    if bg_slots.active >= bg_slots.limit:
+                        registry.set_status(name, QUEUED, activity="queued (slot limit)")
+                    await bg_slots.acquire()
+                    acquired_bg_slot = True
+                    registry.set_status(name, RUNNING, activity="思考中")
                     await announce_start(parent, bg_tctx, agent_type, desc, prompt)
                     done = await _drive_with_endpoint_slot(
                         child, effective_prompt, bg_can_use_tool, None, observe, is_background=True
@@ -970,6 +978,8 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
                     state = "killed"
                     raise
                 finally:
+                    if acquired_bg_slot:
+                        bg_slots.release()
                     if acquired_write_lock and write_lock is not None:
                         write_lock.release()
                     _release_reservation()
@@ -1013,9 +1023,14 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
                 await announce_stop(parent, bg_tctx, agent_type, desc, stop, final)
                 return SubagentReport(text, stop_reason=stop, failed=(stop != "end_turn"))
 
+            queued_reason = ""
             entry = registry.start(name, title=title, description=desc, model=model_name, background=True, usage=child.scope.usage)
             if write_lock is not None and write_lock.locked():
+                queued_reason = "shared_workspace"
                 registry.set_status(name, QUEUED, activity="queued (shared workspace)")
+            elif bg_slots.active >= bg_slots.limit or runner.live_count() >= bg_concurrency:
+                queued_reason = "slot_limit"
+                registry.set_status(name, QUEUED, activity="queued (slot limit)")
             try:
                 rec = await runner.submit(
                     f"Agent {name}: {desc}", job, description=prompt[:500], depth=child.scope.depth,
@@ -1066,7 +1081,12 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
             state_label = "queued" if (cur_row_status == QUEUED and not rec.done) else rec.state
             lines = [f"[subagent {name} started in background: task_id={rec.id}, state={state_label}{wt_info}]"]
             if cur_row_status == QUEUED and not rec.done:
-                lines.append("[note: queued (shared workspace) — waiting for active shared-workspace writer to finish]")
+                if queued_reason == "slot_limit":
+                    lines.append(
+                        f"[note: queued (slot limit) — waiting for an active background slot ({bg_concurrency} concurrent max)]"
+                    )
+                else:
+                    lines.append("[note: queued (shared workspace) — waiting for active shared-workspace writer to finish]")
             if note:
                 lines.append(f"[note: {note}]")
             if rec.state == "killed":

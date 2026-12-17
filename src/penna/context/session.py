@@ -188,7 +188,7 @@ def _sanitize_message(m: dict[str, Any]) -> dict[str, Any]:
 
 _SYNTHETIC_USER_BLOCK_RX = re.compile(
     r"<(session-recovered|background-job-done|background-task-done|monitor-event|selected-memories|"
-    r"memory-extracted|session-start-hook|user-prompt-submit-hook|"
+    r"memory-extracted|session-start-hook|user-prompt-submit-hook|system-reminder|"
     r"user-shell-command|stop-hook-feedback|completion-gate-feedback|loop-guard-warning|loop-guard-strategy|"
     r"repetition-warning|convergence-mode|task-reminder)\b[^>]*>.*?</\1>",
     re.S,

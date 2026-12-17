@@ -8,16 +8,19 @@ from .base import Tool, ToolContext, ToolOutput, obj
 
 
 def _current_project(project: Any, ctx: ToolContext) -> Any:
-    """agent 目前用的專案；沒有 agent 時用建立工具時的那個。說明檔或 SKILL.md 有變就重新載入並換到 agent 上：
-    對話中途（甚至同一輪）新增或修改的 Skill 馬上找得到，系統提示詞的 Skill 清單也跟著更新。"""
+    """agent 目前用的專案；沒有 agent 時用建立工具時的那個。說明檔或 SKILL.md 有變就重新載入：
+    對話中途（甚至同一輪）新增或修改的 Skill 馬上找得到，但不刷新已凍結的系統提示詞以保住 KV cache。"""
     agent = getattr(ctx, "agent", None)
     live = getattr(getattr(agent, "services", None), "project", None) or project
     if not live.is_stale():
         return live
     fresh = live.reloaded()
-    use_project = getattr(agent, "use_project", None)
-    if use_project is not None:
-        use_project(fresh)
+    services = getattr(agent, "services", None)
+    if services is not None:
+        services.project = fresh
+        perms = getattr(services, "permissions", None)
+        if perms is not None:
+            perms.memory_stores = fresh.memory_stores
     return fresh
 
 

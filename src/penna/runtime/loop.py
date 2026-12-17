@@ -322,9 +322,11 @@ def inject_turn_inputs(
     mem_notices = agent.take_memory_notices() if turn == 0 else []
     mem_notice_block = ("\n".join(f"<memory-extracted>{n}</memory-extracted>" for n in mem_notices)
                         if mem_notices else "")
+    sys_reminder = agent.take_system_reminder()
     content = "\n\n".join(x for x in (recovered, _notice_text(notices), _background_task_text(finished),
                                       mem_notice_block, user_shell_ctx,
-                                      _steer_text(steers), _hook_block("session-start-hook", session_context), prompt,
+                                      _steer_text(steers), _hook_block("session-start-hook", session_context),
+                                      sys_reminder, prompt,
                                       memory_context, _hook_block("user-prompt-submit-hook", prompt_context)) if x)
     if turn == 0:
         scope.session.append({"role": "user", "content": content})

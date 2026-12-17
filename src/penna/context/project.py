@@ -419,8 +419,9 @@ def discover_skills(workdir: Path, home: Path | None = None, extra: Iterable[Pat
 SKILL_CATALOG_WINDOW_FRACTION = 0.02
 SKILL_CATALOG_CHARS_PER_TOKEN = 4
 SKILL_CATALOG_MIN_CHARS = 1_000
-SKILL_CATALOG_MAX_CHARS = 16_000
+SKILL_CATALOG_MAX_CHARS = 6_000
 SKILL_CATALOG_DEFAULT_CHARS = 4_000
+SKILL_DESC_MAX_CHARS = 120
 SKILL_BODY_WARN_LINES = 500
 SKILL_BODY_HARD_MAX_LINES = 800
 SKILL_BODY_HARD_MAX_CHARS = 32_000
@@ -498,21 +499,26 @@ def listed_skills(skills: dict[str, Skill], platform: str | None = None,
     return [s for s in skills.values() if not skill_unmet(s, platform, names)]
 
 
+def _compact_skill_desc(description: str, max_chars: int = SKILL_DESC_MAX_CHARS) -> str:
+    one_line = " ".join(description.split())
+    if max_chars > 0 and len(one_line) > max_chars:
+        return one_line[:max(1, max_chars - 1)].rstrip() + "…"
+    return one_line
+
+
 def render_skills(skills: dict[str, Skill], *, platform: str | None = None,
                   tool_names: Iterable[str] | None = None,
                   context_tokens: int = 0,
                   max_chars: int | None = None,
                   usage: dict[str, "SkillUse"] | None = None) -> str:
+    del usage   # kept for signature compatibility; ordering stays strictly deterministic for KV-cache reuse
     listed = listed_skills(skills, platform, tool_names)
     if not listed:
         return ""
     budget = skill_catalog_budget_chars(context_tokens) if max_chars is None else max(128, int(max_chars))
-    stats = usage or {}
 
-    def _rank(s: Skill) -> tuple[int, int, float, str]:
-        use = stats.get(s.name)
-        return (_SKILL_SOURCE_PRIORITY.get(s.source, 99), -(use.count if use else 0),
-                -(use.last_used if use else 0.0), s.name.casefold())
+    def _rank(s: Skill) -> tuple[int, str]:
+        return (_SKILL_SOURCE_PRIORITY.get(s.source, 99), s.name.casefold())
 
     ordered = sorted(listed, key=_rank)
     header = "<available-skills>"
@@ -521,7 +527,7 @@ def render_skills(skills: dict[str, Skill], *, platform: str | None = None,
     chosen: list[str] = []
     used = 0
     for idx, s in enumerate(ordered):
-        entry = f"- {s.name}: {s.description}"
+        entry = f"- {s.name}: {_compact_skill_desc(s.description)}"
         rem_after = len(ordered) - (idx + 1)
         note = (f"\n- ... (+{rem_after} more skills omitted by context budget; "
                 "invoke by exact name with Skill or /<name>)") if rem_after > 0 else ""
@@ -723,15 +729,7 @@ class ProjectContext:
             out.append(Block(f"專案說明檔（{n} 個）", block))
         if include_skills:
             names = None if tool_names is None else list(tool_names)
-            usage: dict[str, SkillUse] = {}
-            for src in ("personal", "project"):
-                for sname, suse in self.skill_usage(src).items():
-                    prev = usage.get(sname)
-                    if prev is None:
-                        usage[sname] = suse
-                    else:
-                        usage[sname] = SkillUse(count=prev.count + suse.count, last_used=max(prev.last_used, suse.last_used))
-            skills = render_skills(self.skills, tool_names=names, context_tokens=context_tokens, usage=usage)
+            skills = render_skills(self.skills, tool_names=names, context_tokens=context_tokens)
             if skills:
                 out.append(Block(f"Skill 清單（{len(listed_skills(self.skills, tool_names=names))} 個）", skills))
         if include_memory and self.memory_stores:

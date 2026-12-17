@@ -102,6 +102,14 @@ _Avoid_: Model bash tool, unguarded shell bypass
 
 ### Context and reuse
 
+**Frozen System Prefix**:
+The immutable static system prompt assembled once per session with deterministic **Skill** and **Deferred Tool** ordering so local inference engines retain prefix KV-cache hits across turns, calendar days, and permission mode switches.
+_Avoid_: Dynamic system prompt, mutable prefix
+
+**System Reminder**:
+A late-bound status note appended to the active turn outside the **Frozen System Prefix** to deliver volatile runtime state such as the current calendar date and active permission mode without invalidating **Conversation History** cache.
+_Avoid_: System tail block, per-turn system rewrite
+
 **Skill**:
 An on-demand procedural instruction package stored in a **Skill Source** or a **Plugin Pack** and loaded with optional arguments, sibling references, and bounded context budgets.
 _Avoid_: Static prompt snippet, runtime plugin

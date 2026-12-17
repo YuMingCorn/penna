@@ -336,15 +336,32 @@ class ToolRegistry:
             if t is not None and t.defer != deferred:
                 self.tools[n] = replace(t, defer=deferred)
 
-    def deferred_catalog(self, hide: Callable[["Tool"], bool] | None = None) -> list[tuple[str, str]]:
-        return [(t.name, t.description) for t in self.tools.values()
-                if t.defer and t.name not in self._activated and not (hide is not None and hide(t))]
+    def deferred_catalog(
+        self,
+        hide: Callable[["Tool"], bool] | None = None,
+        *,
+        include_activated: bool = False,
+    ) -> list[tuple[str, str]]:
+        return sorted(
+            (
+                (t.name, t.description)
+                for t in self.tools.values()
+                if t.defer
+                and (include_activated or t.name not in self._activated)
+                and not (hide is not None and hide(t))
+            ),
+            key=lambda item: item[0].casefold(),
+        )
 
     def render_deferred_catalog(self, hide: Callable[["Tool"], bool] | None = None, *,
                                 max_entries: int = DEFERRED_CATALOG_MAX_ENTRIES,
                                 max_chars: int = DEFERRED_CATALOG_MAX_CHARS) -> str:
-        """Render `<deferred-tools>` under deterministic entry and character caps (ADR 0004)."""
-        catalog = self.deferred_catalog(hide)
+        """Render `<deferred-tools>` under deterministic ordering and entry/character caps (ADR 0004).
+
+        Includes all non-hidden deferred tools (even after ToolSearch activation) so the frozen
+        system prefix never mutates if rebuilt later in the session.
+        """
+        catalog = self.deferred_catalog(hide, include_activated=True)
         if not catalog:
             return ""
         prefix = "<deferred-tools>Load via ToolSearch: "
@@ -372,9 +389,13 @@ class ToolRegistry:
 
     def schemas(self, include_deferred: bool = True, hide: Callable[["Tool"], bool] | None = None) -> list[dict]:
         hidden = {t.name for t in self.tools.values() if hide is not None and hide(t)}
-        return [t.schema() for t in self.tools.values()
-                if (include_deferred or not t.defer or t.name in self._activated)
-                and t.name not in hidden and t.needs not in hidden]
+        active = [
+            t for t in self.tools.values()
+            if (include_deferred or not t.defer or t.name in self._activated)
+            and t.name not in hidden and t.needs not in hidden
+        ]
+        active.sort(key=lambda t: t.name.casefold())
+        return [t.schema() for t in active]
 
     def names(self) -> list[str]:
         return list(self.tools)

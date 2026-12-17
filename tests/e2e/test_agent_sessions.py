@@ -37,14 +37,17 @@ def test_resume_and_continue_carry_the_earlier_conversation_into_the_next_run(tm
     assert resumed.ok and resumed.final_text == "It is teal."
     messages = server.requests[0].messages
     assert [m["role"] for m in messages] == ["system", "user", "assistant", "user"]
-    assert [message_text(m) for m in messages[1:]] == [
-        "Remember: my favourite colour is teal.", "Noted: your favourite colour is teal.",
-        "What is my favourite colour?"]
+    sent_texts = [message_text(m) for m in messages[1:]]
+    assert sent_texts[0].endswith("Remember: my favourite colour is teal.")
+    assert "<system-reminder>" in sent_texts[0]
+    assert sent_texts[1] == "Noted: your favourite colour is teal."
+    assert sent_texts[2].endswith("What is my favourite colour?")
+    assert "<system-reminder>" in sent_texts[2]
 
     continued, server = run_script(work, [say("Still teal.")], "And now?", "--continue")
     assert continued.ok
     texts = [message_text(m) for m in server.requests[0].messages[1:]]
-    assert texts[0] == "Remember: my favourite colour is teal." and texts[-1] == "And now?"
+    assert texts[0].endswith("Remember: my favourite colour is teal.") and texts[-1].endswith("And now?")
     assert "It is teal." in texts and len(texts) == 5
 
 

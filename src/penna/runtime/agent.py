@@ -372,6 +372,7 @@ class RuntimeServices:
     _foreground_promoters: dict[str, Callable[[], str | None]] = _policy(Inherit.INHERIT, default_factory=dict, repr=False)
     _background_event_sink: Callable[[ev.Event], None] | None = _policy(Inherit.INHERIT, default=None, repr=False)
     _shared_workspace_locks: dict[str, asyncio.Lock] = _policy(Inherit.INHERIT, default_factory=dict, repr=False)
+    _bg_subagent_slots: Any = _policy(Inherit.INHERIT, default=None, repr=False)
 
     def __post_init__(self) -> None:
         if getattr(self.memory_extractor, "activity_registry", None) is None:
@@ -405,6 +406,17 @@ class RuntimeServices:
             lock = asyncio.Lock()
             self._shared_workspace_locks[key] = lock
         return lock
+
+    def bg_subagent_slots(self, limit: int) -> Any:
+        from ..model.endpoint import ResizableSemaphore
+        cap = max(1, int(limit))
+        sem = self._bg_subagent_slots
+        if sem is None:
+            sem = ResizableSemaphore(cap)
+            self._bg_subagent_slots = sem
+        else:
+            sem.set_limit(cap)
+        return sem
 
     def set_background_event_sink(self, sink: Callable[[ev.Event], None] | None) -> None:
         self._background_event_sink = sink
@@ -494,8 +506,9 @@ class ChildSpec:
     inherited_static_prefix: tuple[Block, ...] | None = None
 
 
-# 系統提示會顯示的 RunConfig 欄位：權限模式、回覆語言、助理類型。換了值就要重組系統提示（Agent.reconfigure）
-PROMPT_CONFIG_FIELDS = frozenset({"mode", "language"})
+# 系統提示會顯示的 RunConfig 欄位：回覆語言。換了值就要重組系統提示（Agent.reconfigure）；
+# 權限模式與日期改由每輪尾端的 <system-reminder> 動態注入，不再改動凍結的系統前綴。
+PROMPT_CONFIG_FIELDS = frozenset({"language"})
 
 Derivation = Callable[["Agent", ChildSpec], Any]
 
@@ -627,6 +640,8 @@ class Agent:
     scope: AgentScope
     # 凍結的系統提示（區塊, 凍結當下的工具名稱）；None = 下次要用時重組。見 system_prompt_blocks / refresh_system_prompt
     _frozen_prompt: tuple[list[Block], list[str]] | None = field(default=None, init=False, repr=False)
+    # 最近一次已透過 <system-reminder> 注入的 (YYYY-MM-DD, mode)；adopt_session 重置，僅首輪或狀態變更時再注入
+    _last_reminded_state: tuple[str, str] | None = field(default=None, init=False, repr=False)
     # precompute 策略的背景摘要：要比單次 query（TurnRunner）活得久，所以由 Agent 持有。只有 lead 會用到
     sidecar: Sidecar | None = field(default=None, init=False, repr=False)
     # session_start hook 給模型的上下文：下一則沒被擋下的使用者訊息帶一次（TurnRunner.start 取走）；_session_open：begin_session 之後、end_session 之前
@@ -686,10 +701,21 @@ class Agent:
         self.scope.session = session
         self.scope.injected_memories.clear()
         self.services.memory_extractor.reset(len(session.messages))
+        self._last_reminded_state = None
         self.refresh_system_prompt()   # 新的對話：訊息從頭開始，前綴快取本來就是空的，這時才換新的系統提示
         self.scope.usage.reset()
         if self.services.checkpoints is not None:
             self.services.checkpoints.adopt(session.checkpoint_records())
+
+    def take_system_reminder(self, *, today: str | None = None) -> str:
+        """Return a late-bound <system-reminder> on first turn or whenever date/permission mode changes."""
+        from ..context.prompt import system_reminder
+        date_str = today or time.strftime("%Y-%m-%d")
+        state = (date_str, self.config.mode)
+        if self._last_reminded_state == state:
+            return ""
+        self._last_reminded_state = state
+        return system_reminder(self.config.mode, today=date_str)
 
     async def begin_session(self, source: str) -> list[ev.HookRan]:
         """一段對話開始時跑 session_start hook（source：startup／resume／clear）。hook 的上下文留在 session_context，
@@ -971,13 +997,12 @@ class Agent:
         return tuple(prefix)
 
     def _build_system_prompt_blocks(self) -> list[Block]:
-        """現組一份系統提示的區塊。
+        """現組一份系統提示的區塊（100% 凍結靜態前綴；日期與權限模式改由 <system-reminder> 延後注入）。
 
         順序照「多久變一次」由慢到快排，本機伺服器的 KV cache 靠前綴比對：
-        固定的指令與環境 → 專案說明檔、Skill、記憶索引 → 額外上下文
-        → 延遲載入工具目錄 → 權限模式（/mode 會改，所以放最尾端）。"""
+        固定的指令與環境 → 專案說明檔、Skill、記憶索引 → 額外上下文 → 延遲載入工具目錄。"""
         from ..context.project import Block
-        from ..context.prompt import mode_blocks, static_system_blocks
+        from ..context.prompt import static_system_blocks
         cfg, scope = self.config, self.scope
         if scope.inherited_static_prefix is not None:
             blocks = list(scope.inherited_static_prefix)
@@ -1000,7 +1025,7 @@ class Agent:
         catalog = scope.tools.render_deferred_catalog(self.hides_tool)
         if catalog:
             blocks.append(Block("延遲載入工具目錄", catalog))
-        return blocks + mode_blocks(cfg.mode)
+        return blocks
 
     def system_prompt(self) -> str:
         return "\n\n".join(text for _, text in self.system_prompt_blocks())
@@ -1011,8 +1036,5 @@ class Agent:
         return messages, self.scope.tools.schemas(include_deferred=False, hide=self.hides_tool)
 
     def system_prompt_without_mode(self) -> str:
-        """The system prompt minus the permission-mode blocks at its end. A background Summary stays valid across a
-        mode switch, so the Sidecar compares this text, not the full prompt."""
-        from ..context.prompt import mode_blocks
-        blocks = self.system_prompt_blocks()
-        return "\n\n".join(text for _, text in blocks[:len(blocks) - len(mode_blocks(self.config.mode))])
+        """The frozen system prompt (mode and date now live in late-bound <system-reminder> blocks)."""
+        return self.system_prompt()

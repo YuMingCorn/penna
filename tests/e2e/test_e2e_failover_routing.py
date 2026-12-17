@@ -1472,19 +1472,21 @@ def test_e2e_current_date_and_permission_mode_sit_in_tail_mode_blocks(tmp_path: 
     (home / ".penna" / "system-append.md").write_text("USER_STATIC_ANCHOR\n", encoding="utf-8")
 
     with ScriptedModelServer([say("TAIL_OK")]) as server:
-        res = run_penna(work, server, "check mode_blocks tail", "--mode", mode, home=home)
+        res = run_penna(work, server, "check system reminder", "--mode", mode, home=home)
 
     assert res.ok, res.describe()
     sys_prompt = message_text(server.requests[0].messages[0])
+    user_msg = message_text(server.requests[0].messages[1])
     idx_env = sys_prompt.index("<env>")
     idx_user_append = sys_prompt.index("USER_STATIC_ANCHOR")
     idx_proj = sys_prompt.index("PROJECT_STATIC_ANCHOR")
-    idx_date = sys_prompt.index("Current date:")
-    idx_mode = sys_prompt.index(f"Permission mode: {mode}")
-    assert idx_env < idx_user_append < idx_proj < idx_date < idx_mode, (
-        f"Dynamic date/mode must sit in tail after static prefix! "
-        f"positions: env={idx_env}, append={idx_user_append}, proj={idx_proj}, date={idx_date}, mode={idx_mode}"
-    )
+    assert idx_env < idx_user_append < idx_proj
+    # Volatile date and permission mode must stay out of the frozen system prefix (ADR 0002, 2026-12-17)
+    assert "Current date:" not in sys_prompt
+    assert f"Permission mode: {mode}" not in sys_prompt
+    assert "<system-reminder>" in user_msg and "</system-reminder>" in user_msg
+    assert "Current date:" in user_msg
+    assert f"Permission mode: {mode}" in user_msg
 
 
 @pytest.mark.parametrize("turns", [2, 3, 4, 5])

@@ -101,8 +101,8 @@ def test_subagent_builtin_types_prompts_and_tool_filtering(tmp_path: Path, agent
 
     if agent_type == "Explore":
         # Explore uses BASE_LEAN, strips Edit/Write/MergeWorktree/Skill, and excludes skills catalog
-        assert "<engineering-and-verification>" in child_sys
-        assert "<software-engineering-workflow>" not in child_sys
+        assert "local terminal engineering and data-analysis agent" in child_sys
+        assert "high-rigor local terminal agent" not in child_sys
         assert "You are Explore" in child_sys
         assert not ({"Edit", "Write", "MergeWorktree", "Skill"} & child_tools)
         assert "demo: Demo skill" not in child_sys
@@ -1018,7 +1018,8 @@ def test_trace_export_corrupted_tail_and_unicode_resilience(tmp_path: Path, case
         out = tmp_path / "unicode.jsonl"
         assert _run_cli(["trace", "export", str(tdir), "-o", str(out)], cwd=work, home=home).returncode == 0
         row = json.loads(out.read_text(encoding="utf-8").splitlines()[0])
-        assert row["messages"][1]["content"] == prompt
+        assert row["messages"][1]["content"].endswith(prompt)
+        assert "<system-reminder>" in row["messages"][1]["content"]
         assert row["messages"][-1]["content"] == "回覆 🎯"
     elif case == "nested_output_parent_created":
         assert run_script(work, [say("OK")], "hi", home=home, env=env)[0].ok

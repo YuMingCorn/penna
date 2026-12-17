@@ -440,7 +440,8 @@ def test_session_wal_checkpoint_records_and_corrupted_tail_recovery(tmp_path: Pa
         sid = r1.events[-1]["session_id"]
         r2, srv2 = run_script(repo, [say("Still intact")], "verify", "--resume", sid, home=home)
         assert r2.ok
-        assert message_text(srv2.requests[0].messages[1]) == tricky
+        assert message_text(srv2.requests[0].messages[1]).endswith(tricky)
+        assert "<system-reminder>" in message_text(srv2.requests[0].messages[1])
 
 
 @pytest.mark.parametrize(
