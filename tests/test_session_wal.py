@@ -17,7 +17,7 @@ from penna.context.session import (CRASHED, CUT_OFF_NOTE, INTERRUPTED, PROCESS_I
 from penna.context import session as session_module
 from penna.permission.checkpoint import CheckpointManager
 from penna.runtime import events as ev
-from penna.runtime.loop import TurnRunner, query
+from penna.runtime.loop import query
 from penna.tools.base import Tool, ToolContext, obj
 
 from .agent_factory import make_agent
@@ -144,20 +144,18 @@ def test_a_read_only_agent_call_counts_as_writing_when_its_subagent_could_write(
 
 
 @pytest.mark.asyncio
-async def test_an_internal_error_marks_unfinished_calls_as_a_crash_not_a_user_stop(tmp_path, monkeypatch):
-    async def broken(self, decision):
+async def test_an_internal_error_marks_unfinished_calls_as_a_crash_not_a_user_stop(tmp_path):
+    async def broken_permission_check(_req: Any) -> Any:
         raise RuntimeError("bug in a stage")
-        yield  # pragma: no cover
 
     async def edit(args: dict[str, Any], ctx: ToolContext) -> str:
         return "edited"
 
-    monkeypatch.setattr(TurnRunner, "execute_tool_batch", broken)
-    tool = Tool("Edit2", "edit", obj({}), edit, kind="other", read_only=False, auto_allow=True)
+    tool = Tool("Edit2", "edit", obj({}), edit, kind="other", read_only=False, auto_allow=False)
     agent = make_agent(tmp_path, FakeModel(call("Edit2", {}, "e1"), text("never")), tools=[tool],
-                       session=new_session(tmp_path), mode="bypassPermissions")
+                       session=new_session(tmp_path), mode="default")
     with pytest.raises(RuntimeError, match="bug in a stage"):
-        async for _ in query("go", agent):
+        async for _ in query("go", agent, can_use_tool=broken_permission_check):
             pass
     assert tool_text(agent.scope.session, "e1") == f"{CRASHED} {SIDE_EFFECTS_UNKNOWN}"
     assert Session.load(tmp_path, "s1").recovery.unfinished == ()   # 收尾時已補上，也寫了 done

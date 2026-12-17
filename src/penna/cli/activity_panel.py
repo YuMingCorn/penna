@@ -1,4 +1,4 @@
-"""On-demand Ctrl+G Modal Background Activity Viewer (ADR 0018).
+"""On-demand Alt+J Modal Background Activity Viewer (ADR 0018).
 
 Unifies Background Subagents, Background Shell Jobs / Monitor Streams, and transient
 system activities in a single ADR 0009 keyboard-driven modal with internal list and
@@ -51,7 +51,7 @@ def _col(text: str, width: int) -> str:
 
 @dataclass(frozen=True)
 class ActivityItem:
-    """Read-only snapshot of one Background Activity for the Ctrl+G modal viewer."""
+    """Read-only snapshot of one Background Activity for the Alt+J modal viewer."""
 
     id: str
     kind: str = "agent"                 # "agent" | "shell" | "monitor" | "summary" | "memory" | ...
@@ -194,7 +194,7 @@ def _item_summary(item: ActivityItem) -> str:
 
 
 class ActivityPanel:
-    """On-demand Ctrl+G modal viewer for Background Subagents, Shell Jobs, Monitors, and System Activities."""
+    """On-demand Alt+J modal viewer for Background Subagents, Shell Jobs, Monitors, and System Activities."""
 
     live = True
 

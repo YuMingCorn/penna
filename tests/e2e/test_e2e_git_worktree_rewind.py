@@ -390,14 +390,14 @@ def test_session_branching_and_multi_turn_chain(tmp_path: Path, case: str):
         r3, srv3 = run_script(work, [say("Turn 3 reply.")], "Turn 3 prompt", "--resume", sid, home=home)
         assert r3.ok
         texts = [message_text(m) for m in srv3.requests[0].messages[1:]]
-        assert "Base prompt" in texts and "Turn 2 prompt" in texts and texts[-1] == "Turn 3 prompt"
+        assert any("Base prompt" in t for t in texts) and any("Turn 2 prompt" in t for t in texts) and texts[-1].endswith("Turn 3 prompt")
     else:
         for i in range(2, 5):
             ri, srvi = run_script(work, [say(f"Reply {i}")], f"Prompt {i}", "--continue", home=home)
             assert ri.ok
             if i == 4:
                 texts = [message_text(m) for m in srvi.requests[0].messages[1:]]
-                assert "Base prompt" in texts and "Prompt 2" in texts and "Prompt 3" in texts and texts[-1] == "Prompt 4"
+                assert any("Base prompt" in t for t in texts) and any("Prompt 2" in t for t in texts) and any("Prompt 3" in t for t in texts) and texts[-1].endswith("Prompt 4")
 
 
 @pytest.mark.parametrize(

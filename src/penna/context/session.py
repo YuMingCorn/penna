@@ -3,9 +3,11 @@ from __future__ import annotations
 import io
 import os
 import re
+import sys
 import threading
 import time
 import uuid
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import cached_property, lru_cache
 from pathlib import Path
@@ -14,6 +16,7 @@ from typing import Any, Iterator, Literal
 from ..runtime.events import Event
 from .config import user_project_dir
 from ..runtime.trace import Trace
+from ..utils.file_lock import file_lock
 from ..utils.json_text import dumps_utf8_safe, loads_untrusted
 from ..utils.private_files import PRIVATE_FILE_MODE
 
@@ -85,6 +88,67 @@ _RECORD_KIND_PREFIX = '{"kind": "'
 _EVENT_RECORD_PREFIX = (_RECORD_KIND_PREFIX + 'event"').encode()
 _DONE_EVENT_MARK = b'"type": "done"'
 _LIFECYCLE_RECORD_PREFIXES = tuple((_RECORD_KIND_PREFIX + kind + '"').encode() for kind in sorted(LIFECYCLE_KINDS))
+SESSION_LOCK_SECONDS = 10.0
+_SESSION_LOCK_STATE = threading.local()
+_WARNED_IO_LOCK = threading.Lock()
+_WARNED_IO_PATHS: set[str] = set()
+
+
+def _warn_session_io(path: Path, exc: OSError) -> None:
+    key = os.path.normcase(os.path.abspath(str(path)))
+    with _WARNED_IO_LOCK:
+        if key in _WARNED_IO_PATHS:
+            return
+        _WARNED_IO_PATHS.add(key)
+    detail = exc.strerror or type(exc).__name__
+    try:
+        sys.stderr.write(f"警告：無法寫入對話存檔 {path}（{detail}），改以記憶體暫存模式繼續。\n")
+    except OSError:
+        pass
+
+
+@contextmanager
+def _session_file_lock(session_path: Path, timeout_s: float = SESSION_LOCK_SECONDS) -> Iterator[None]:
+    """Cross-process lock (`<session_id>.lock`), re-entrant within the same thread."""
+    lock_path = session_path.with_name(f"{session_path.stem}.lock")
+    held: dict[str, int] | None = getattr(_SESSION_LOCK_STATE, "held", None)
+    if held is None:
+        held = {}
+        _SESSION_LOCK_STATE.held = held
+    key = os.path.normcase(os.path.abspath(str(lock_path)))
+    depth = held.get(key, 0)
+    if depth > 0:
+        held[key] = depth + 1
+        try:
+            yield
+        finally:
+            held[key] = depth
+        return
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    held[key] = 1
+    try:
+        with file_lock(lock_path, timeout_s):
+            yield
+    finally:
+        if held[key] <= 1:
+            held.pop(key, None)
+        else:
+            held[key] -= 1
+
+
+@contextmanager
+def session_turn_lock(session_path: Path, timeout_s: float = 120.0) -> Iterator[None]:
+    """Serialize headless --continue/--resume turns across processes sharing one session file."""
+    try:
+        cm = _session_file_lock(session_path, timeout_s=timeout_s)
+        cm.__enter__()
+    except OSError:
+        yield
+        return
+    try:
+        yield
+    finally:
+        cm.__exit__(None, None, None)
 
 
 def _read_records(path: Path, warnings: list[str],
@@ -93,14 +157,25 @@ def _read_records(path: Path, warnings: list[str],
 
 
 def _read_complete_lines(path: Path, warnings: list[str]) -> bytes:
-    data = path.read_bytes()
-    if data and not data.endswith(b"\n"):
-        keep = data.rfind(b"\n") + 1
-        with path.open("r+b") as f:
-            f.truncate(keep)
-        warnings.append(f"{path.name}：最後一筆紀錄只寫了一半（{len(data) - keep} bytes），已截掉。")
-        data = data[:keep]
-    return data
+    def _read_and_heal() -> bytes:
+        data = path.read_bytes()
+        if data and not data.endswith(b"\n"):
+            keep = data.rfind(b"\n") + 1
+            try:
+                with path.open("r+b") as f:
+                    f.truncate(keep)
+                warnings.append(f"{path.name}：最後一筆紀錄只寫了一半（{len(data) - keep} bytes），已截掉。")
+            except OSError as exc:
+                detail = exc.strerror or type(exc).__name__
+                warnings.append(f"{path.name}：最後一筆紀錄只寫了一半（無法寫回截斷：{detail}），已略過。")
+            data = data[:keep]
+        return data
+
+    try:
+        with _session_file_lock(path):
+            return _read_and_heal()
+    except OSError:
+        return _read_and_heal()
 
 
 def _parse_records(data: bytes, name: str, warnings: list[str],
@@ -123,13 +198,23 @@ def _is_unneeded(line: bytes, only_prefixes: tuple[bytes, ...] | None) -> bool:
     return line.startswith(_EVENT_RECORD_PREFIX) and _DONE_EVENT_MARK not in line
 
 
-def _append_record(path: Path, rec: dict[str, Any]) -> None:
+def _append_record_raw(path: Path, rec: dict[str, Any]) -> None:
     flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0)
-    with os.fdopen(os.open(path, flags, PRIVATE_FILE_MODE), "a", encoding="utf-8") as f:
-        f.write(dumps_utf8_safe(rec) + "\n")
-        if rec.get("kind") in DURABLE_KINDS:
-            f.flush()
-            os.fsync(f.fileno())
+    with _session_file_lock(path):
+        with os.fdopen(os.open(path, flags, PRIVATE_FILE_MODE), "a", encoding="utf-8") as f:
+            f.write(dumps_utf8_safe(rec) + "\n")
+            if rec.get("kind") in DURABLE_KINDS:
+                f.flush()
+                os.fsync(f.fileno())
+
+
+def _append_record(path: Path, rec: dict[str, Any]) -> bool:
+    try:
+        _append_record_raw(path, rec)
+        return True
+    except OSError as exc:
+        _warn_session_io(path, exc)
+        return False
 
 
 _CACHED_ARGUMENTS_MAX_CHARS = 4096   # 比這長的參數（Write 的檔案內容）不進快取，免得快取留住大量文字
@@ -254,6 +339,7 @@ class Session:
         self._unreported: list[Orphan] = []
         self._pending_user_shell: list[str] = []
         self._folder_made: Path | None = None
+        self._persist_warned: bool = False
         self._io_lock = threading.Lock()
         self._pending_disk: list[dict[str, Any]] = []
         self.rewind_epoch: int = 0
@@ -276,29 +362,46 @@ class Session:
             s._apply(rec)
         return s
 
+    def reload_from_disk(self) -> None:
+        """Reload persisted records from disk under the active session lock so sequential --continue turns stay ordered."""
+        if not self.persist or not self.path.exists():
+            return
+        warnings: list[str] = []
+        try:
+            fresh = Session._replay(self.path, warnings)
+        except OSError:
+            return
+        self.messages = fresh.messages
+        self._read_only = fresh._read_only
+        self._cancelled = fresh._cancelled
+        self._checkpoints = fresh._checkpoints
+        self._live = fresh._live
+        self._request_unfinished = fresh._request_unfinished
+        self.rewind_epoch = fresh.rewind_epoch
+        self._branch_cuts = fresh._branch_cuts
+        if _unanswered(self.messages):
+            self.repair()
+
     @classmethod
     def _live_work_in(cls, path: Path, warnings: list[str]) -> list[Orphan]:
         s = cls(path)
-        for rec in _read_records(path, warnings, only_prefixes=_LIFECYCLE_RECORD_PREFIXES):
-            s._apply(rec)
+        try:
+            for rec in _read_records(path, warnings, only_prefixes=_LIFECYCLE_RECORD_PREFIXES):
+                s._apply(rec)
+        except OSError as exc:
+            warnings.append(f"{path.name}：無法讀取子工作紀錄（{exc.strerror or type(exc).__name__}），已略過。")
+            return []
         return s._orphans()
 
     @classmethod
-    def load(cls, workdir: Path, session_id: str, traces_root: Path | None = None) -> "Session":
-        stem = session_id.removesuffix(".jsonl")
-        if not stem or "/" in stem or "\\" in stem or ".." in stem or "\x00" in stem or ":" in stem:
-            raise FileNotFoundError(f"無效的對話存檔編號：{session_id!r}")
-        base = sessions_dir(workdir).resolve()
-        path = (base / f"{stem}.jsonl").resolve()
-        if not path.is_relative_to(base):
-            raise FileNotFoundError(f"無效的對話存檔編號：{session_id!r}")
-        if not path.is_file():
-            raise FileNotFoundError(f"找不到對話存檔 {path}")
-        warnings: list[str] = []
+    def _load_unlocked(cls, workdir: Path, path: Path, traces_root: Path | None,
+                     warnings: list[str], *, read_only: bool = False) -> "Session":
         s = cls._replay(path, warnings)
         s.workdir = Path(workdir)
         if traces_root is not None:
             s.traces_root = traces_root
+        if read_only:
+            s.persist = False
         unfinished = s.repair()
         cut_off = s._request_unfinished and bool(s.messages)
         if cut_off:
@@ -314,12 +417,35 @@ class Session:
         return s
 
     @classmethod
+    def load(cls, workdir: Path, session_id: str, traces_root: Path | None = None) -> "Session":
+        stem = session_id.removesuffix(".jsonl")
+        if not stem or "/" in stem or "\\" in stem or ".." in stem or "\x00" in stem or ":" in stem:
+            raise FileNotFoundError(f"無效的對話存檔編號：{session_id!r}")
+        base = sessions_dir(workdir).resolve()
+        path = (base / f"{stem}.jsonl").resolve()
+        if not path.is_relative_to(base):
+            raise FileNotFoundError(f"無效的對話存檔編號：{session_id!r}")
+        if not path.is_file():
+            raise FileNotFoundError(f"找不到對話存檔 {path}")
+        warnings: list[str] = []
+        try:
+            with _session_file_lock(path):
+                return cls._load_unlocked(workdir, path, traces_root, warnings)
+        except OSError as exc:
+            warnings.append(f"{path.name}：無法取得存檔鎖定（{exc.strerror or type(exc).__name__}），改以唯讀模式載入。")
+            return cls._load_unlocked(workdir, path, traces_root, warnings, read_only=True)
+
+    @classmethod
     def latest(cls, workdir: Path, traces_root: Path | None = None) -> "Session":
-        files = sorted((p for p in sessions_dir(workdir).glob("*.jsonl") if not is_subagent_session(p)),
-                       key=lambda p: p.stat().st_mtime)
-        if not files:
+        try:
+            candidates = [(p.stat().st_mtime, p) for p in sessions_dir(workdir).glob("*.jsonl")
+                          if not is_subagent_session(p)]
+        except OSError as exc:
+            raise FileNotFoundError(f"無法讀取對話存檔目錄：{exc}") from exc
+        if not candidates:
             raise FileNotFoundError("這個工作目錄還沒有對話存檔")
-        return cls.load(workdir, files[-1].stem, traces_root)
+        candidates.sort(key=lambda item: item[0])
+        return cls.load(workdir, candidates[-1][1].stem, traces_root)
 
     def _apply(self, rec: dict[str, Any]) -> None:
         kind = rec.get("kind")
@@ -405,33 +531,55 @@ class Session:
     def checkpoint_records(self) -> list[dict[str, Any]]:
         return list(self._checkpoints)
 
-    def _write_record_locked(self, rec: dict[str, Any]) -> None:
+    def _disable_persistence(self, exc: OSError) -> None:
+        self.persist = False
+        self._pending_disk.clear()
+        if not self._persist_warned:
+            self._persist_warned = True
+            _warn_session_io(self.path, exc)
+
+    def _write_record_locked(self, rec: dict[str, Any]) -> bool:
         folder = self.path.parent
-        if self._folder_made != folder:   # 每筆紀錄都 mkdir 很慢；建過一次就只在資料夾被刪掉時再建
-            folder.mkdir(parents=True, exist_ok=True)
-            self._folder_made = folder
         try:
-            _append_record(self.path, rec)
-        except FileNotFoundError:
-            folder.mkdir(parents=True, exist_ok=True)
-            _append_record(self.path, rec)
+            if self._folder_made != folder:   # 每筆紀錄都 mkdir 很慢；建過一次就只在資料夾被刪掉時再建
+                folder.mkdir(parents=True, exist_ok=True)
+                self._folder_made = folder
+            try:
+                _append_record_raw(self.path, rec)
+            except FileNotFoundError:
+                folder.mkdir(parents=True, exist_ok=True)
+                _append_record_raw(self.path, rec)
+            return True
+        except OSError as exc:
+            self._disable_persistence(exc)
+            return False
 
     def _flush_pending_locked(self) -> None:
-        while self._pending_disk:
-            self._write_record_locked(self._pending_disk[0])
+        while self.persist and self._pending_disk:
+            if not self._write_record_locked(self._pending_disk[0]):
+                break
             del self._pending_disk[0]
 
     def flush_pending_disk(self) -> None:
         if not self.persist:
             return
-        with self._io_lock:
-            self._flush_pending_locked()
+        try:
+            with _session_file_lock(self.path):
+                with self._io_lock:
+                    self._flush_pending_locked()
+        except OSError as exc:
+            self._disable_persistence(exc)
 
     def _commit(self, rec: dict[str, Any]) -> None:
         if self.persist:
-            with self._io_lock:
-                self._flush_pending_locked()
-                self._write_record_locked(rec)
+            try:
+                with _session_file_lock(self.path):
+                    with self._io_lock:
+                        self._flush_pending_locked()
+                        if self.persist:
+                            self._write_record_locked(rec)
+            except OSError as exc:
+                self._disable_persistence(exc)
         self._apply(rec)
 
     def log(self, kind: str, **fields: Any) -> None:
@@ -487,10 +635,22 @@ class Session:
             prompt = _extract_user_text(self.messages[msg_index])
         kept = list(self.messages[:msg_index])
         new_epoch = self.rewind_epoch + 1
-        self._commit({"kind": "rewind", "messages": kept, "cut_at": msg_index, "epoch": new_epoch})
-        if _unanswered(self.messages):
-            self.repair()
-            self._commit({"kind": "rewind", "messages": list(self.messages), "cut_at": msg_index, "epoch": new_epoch})
+        rewound = False
+        lock_ctx = _session_file_lock(self.path) if self.persist else nullcontext()
+        try:
+            with lock_ctx:
+                self._commit({"kind": "rewind", "messages": kept, "cut_at": msg_index, "epoch": new_epoch})
+                rewound = True
+                if _unanswered(self.messages):
+                    self.repair()
+                    self._commit({"kind": "rewind", "messages": list(self.messages), "cut_at": msg_index, "epoch": new_epoch})
+        except OSError as exc:
+            self._disable_persistence(exc)
+            if not rewound:
+                self._apply({"kind": "rewind", "messages": kept, "cut_at": msg_index, "epoch": new_epoch})
+            if _unanswered(self.messages):
+                self.repair()
+                self._apply({"kind": "rewind", "messages": list(self.messages), "cut_at": msg_index, "epoch": new_epoch})
         return prompt
 
     def clear_outputs(self, updates: list[dict[str, Any]]) -> None:
@@ -512,12 +672,26 @@ class Session:
 
     def repair(self) -> list[UnfinishedTool]:
         out: list[UnfinishedTool] = []
-        for tc_id, name in _unanswered(self.messages):
-            stopped = tc_id in self._cancelled
-            writes = not self._read_only.get(tc_id, False)
-            content = INTERRUPTED if stopped else f"{CRASHED} {SIDE_EFFECTS_UNKNOWN}" if writes else CRASHED
-            self.append({"role": "tool", "tool_call_id": tc_id, "content": content})
-            out.append(UnfinishedTool(tc_id, name, stopped, writes))
+        unanswered = _unanswered(self.messages)
+        if not unanswered:
+            return out
+        lock_ctx = _session_file_lock(self.path) if self.persist else nullcontext()
+        try:
+            with lock_ctx:
+                for tc_id, name in unanswered:
+                    stopped = tc_id in self._cancelled
+                    writes = not self._read_only.get(tc_id, False)
+                    content = INTERRUPTED if stopped else f"{CRASHED} {SIDE_EFFECTS_UNKNOWN}" if writes else CRASHED
+                    self.append({"role": "tool", "tool_call_id": tc_id, "content": content})
+                    out.append(UnfinishedTool(tc_id, name, stopped, writes))
+        except OSError as exc:
+            self._disable_persistence(exc)
+            for tc_id, name in unanswered[len(out):]:
+                stopped = tc_id in self._cancelled
+                writes = not self._read_only.get(tc_id, False)
+                content = INTERRUPTED if stopped else f"{CRASHED} {SIDE_EFFECTS_UNKNOWN}" if writes else CRASHED
+                self._apply({"kind": "message", "message": {"role": "tool", "tool_call_id": tc_id, "content": content}})
+                out.append(UnfinishedTool(tc_id, name, stopped, writes))
         return out
 
     def take_recovery_note(self) -> str:

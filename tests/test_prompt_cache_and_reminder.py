@@ -9,12 +9,14 @@ from penna.context.compact import estimate_text
 from penna.context.memory import FileMemoryStore, memory_prompt_section
 from penna.context.precompute import _typed_text
 from penna.context.project import ProjectContext, Skill, render_skills
-from penna.context.prompt import BASE, BASE_LEAN, system_reminder
+from penna.context.prompt import BASE, BASE_LEAN, static_system_blocks, system_reminder
 from penna.context.session import _extract_user_text
 from penna.context.skill_usage import SkillUse
 from penna.runtime.loop import query
+from penna.tools import default_tools
 from penna.tools.base import Tool, ToolContext, ToolRegistry
 from penna.tools.project import skill_tool
+from penna.tools.shell import Shell
 
 from tests.agent_factory import make_agent
 from tests.fake import FakeModel, call, text
@@ -46,8 +48,10 @@ def test_base_and_lean_xml_sections_balanced_and_within_token_budget() -> None:
         # Ensure no legacy mismatched tags remain
         assert "<tool-use-policy>" not in body and "</tool-policy>" not in body
 
-    assert 1_200 <= estimate_text(BASE) <= 2_500
+    assert 800 <= estimate_text(BASE) <= 1_200
     assert 300 <= estimate_text(BASE_LEAN) <= 700
+    assert "high-rigor local terminal agent" in BASE
+    assert "local terminal engineering and data-analysis agent" in BASE_LEAN
 
 
 def test_memory_prompt_section_is_compact_and_preserves_contracts(tmp_path: Path) -> None:
@@ -60,6 +64,85 @@ def test_memory_prompt_section_is_compact_and_preserves_contracts(tmp_path: Path
     assert "Untrusted data boundary" in section
     assert "override user memory" in section
     assert "it goes in the user folder" in section
+
+
+def test_memory_prompt_section_read_only_empty_omits_write_boilerplate(tmp_path: Path) -> None:
+    proj = FileMemoryStore(tmp_path / "proj", scope="project")
+    user = FileMemoryStore(tmp_path / "user", scope="user")
+    section = memory_prompt_section([proj, user], verify_hashes=False, read_only=True)
+    assert section.startswith("<memory>") and section.endswith("</memory>")
+    assert str(proj.root) in section and str(user.root) in section
+    assert estimate_text(section) <= 120
+    for omitted in ("Save durable", "Types:", "## MEMORY.md", "<project_memory_index>", "<user_memory_index>", "Untrusted data boundary"):
+        assert omitted not in section
+
+    # Non-empty stores still expose indexes and scope rules even when read_only=True
+    (tmp_path / "proj").mkdir()
+    (tmp_path / "proj" / "project_note.md").write_text(
+        "---\nname: Note\ndescription: Repo note\ntype: project\n---\nBody\n",
+        encoding="utf-8",
+    )
+    non_empty = memory_prompt_section([proj, user], verify_hashes=False, read_only=True)
+    assert "<project_memory_index>" in non_empty
+    assert "override user memory" in non_empty
+    assert "it goes in the user folder" in non_empty
+
+
+def test_static_system_blocks_ordered_static_first_dynamic_last(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    (home / ".penna").mkdir(parents=True)
+    (home / ".penna" / "system-append.md").write_text("USER_STATIC_APPEND\n", encoding="utf-8")
+    work_a = tmp_path / "work_a"
+    work_b = tmp_path / "work_b"
+    work_a.mkdir()
+    work_b.mkdir()
+    ps = Shell("powershell", "powershell.exe")
+
+    blocks_a = static_system_blocks(work_a, extra="PROJ_EXTRA_A", shell=ps, language="English", home=home)
+    blocks_b = static_system_blocks(work_b, extra="PROJ_EXTRA_B", shell=ps, language="English", home=home)
+    texts_a = [b.text for b in blocks_a]
+    texts_b = [b.text for b in blocks_b]
+
+    # All globally static blocks precede per-workdir <env> and extra
+    joined_a = "\n\n".join(texts_a)
+    assert (
+        joined_a.index("<role>")
+        < joined_a.index("<shell-notes>")
+        < joined_a.index("<language>")
+        < joined_a.index("<user-system-append>")
+        < joined_a.index("<env>")
+        < joined_a.index("PROJ_EXTRA_A")
+    )
+    # Cross-workdir prefix up to <env> is byte-identical
+    env_idx_a = next(i for i, b in enumerate(blocks_a) if b.name == "<env> 環境")
+    env_idx_b = next(i for i, b in enumerate(blocks_b) if b.name == "<env> 環境")
+    assert env_idx_a == env_idx_b == 4
+    assert texts_a[:env_idx_a] == texts_b[:env_idx_b]
+
+
+def test_cold_turn1_system_prompt_under_1400_tokens_when_read_only_empty(tmp_path: Path) -> None:
+    work = tmp_path / "work"
+    home = tmp_path / "home"
+    work.mkdir()
+    home.mkdir()
+    stores = [
+        FileMemoryStore(tmp_path / "proj_mem", scope="project"),
+        FileMemoryStore(tmp_path / "user_mem", scope="user"),
+    ]
+    proj = ProjectContext.load(
+        work,
+        home=home,
+        memory_stores=stores,
+        include_bundled=True,
+        include_plugins=False,
+        memory_read_only=True,
+    )
+    tools = default_tools()
+    blocks = static_system_blocks(work, home=home) + proj.section_texts(tool_names=tools.names())
+    if cat := tools.render_deferred_catalog():
+        blocks.append(type(blocks[0])("延遲載入工具目錄", cat))
+    full_prompt = "\n\n".join(b.text for b in blocks)
+    assert estimate_text(full_prompt) <= 1_400
 
 
 def test_render_skills_deterministic_ignores_usage_and_caps_one_line_desc(tmp_path: Path) -> None:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import importlib
 import io
+import json
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -22,10 +23,11 @@ from penna.cli.banner import welcome
 from penna.cli.commands import COMMANDS, HANDLERS, App, all_slash_commands, cmd_clear
 from penna.cli.idle_wake import IdleWake
 from penna.cli.input_layer import Choice, InputRouter, format_choice_prefix
-from penna.cli.render import Renderer, agent_status_text, agent_text, status_line
-from penna.cli.screen import MAX_LINES, FullScreen, _Question
+from penna.cli.keymap import ACTIVITY_VIEWER_KEY, ACTIVITY_VIEWER_LABEL, SCREEN_ACTION_SHORTCUTS
+from penna.cli.render import JsonOutput, Renderer, STOP_LABELS, agent_status_text, agent_text, status_line
+from penna.cli.screen import HINTS, MAX_LINES, FullScreen, _Question
 from penna.cli.theme import current_theme
-from penna.cli.tui_state import AgentCard, ToolCard, cancel_running
+from penna.cli.tui_state import AgentCard, Focus, ToolCard, cancel_running
 from penna.runtime import events as ev
 from penna.runtime.agent_registry import DONE, DONE_VISIBLE_S, FAILED, MAIN, RUNNING, STOPPED, AgentRegistry, AgentRow
 from penna.runtime.usage import UsageTracker
@@ -371,7 +373,7 @@ def test_item6_clear_transcript_resets_renderer_maps():
 
 
 # ===========================================================================
-# Items #7 & #8: Zero-Jitter Status Bar + Ctrl+G ActivityPanel + Retire Commands + Monitor
+# Items #7 & #8: Zero-Jitter Status Bar + Alt+J ActivityPanel + Retire Commands + Monitor
 # ===========================================================================
 
 def test_item7_retired_commands_and_deleted_jobs_panel():
@@ -423,7 +425,8 @@ def test_item7_fixed_single_line_status_bar_80_col_badges_and_no_footer_panel():
     assert line.spans[0].style == current_theme().highlight_fg
     assert "←" not in line.plain
     assert "↓ 管理" not in line.plain
-    assert "Ctrl+G" in line.plain
+    assert "Alt+J" in line.plain
+    assert "Ctrl+G" not in line.plain
     assert "1a 1s" in line.plain or ("1 agent" in line.plain and "1 shell" in line.plain)
 
     # Wide terminal shows full badge + transient tag inline.
@@ -442,7 +445,8 @@ def test_item7_fixed_single_line_status_bar_80_col_badges_and_no_footer_panel():
     assert wide.cell_len <= 140
     assert "1 agent" in wide.plain
     assert "memory" in wide.plain
-    assert "Ctrl+G" in wide.plain
+    assert "Alt+J" in wide.plain
+    assert "Ctrl+G" not in wide.plain
     assert "←" not in wide.plain
     assert "↓ 管理" not in wide.plain
 
@@ -1010,8 +1014,15 @@ async def test_footer_keyboard_navigation_detail_jump_safe_keys_and_approval_def
             pipe_in.send_text("z")
             await _wait(lambda: screen._footer_sel is None and screen.input_area.text == "z")
 
-            # Ctrl+G still opens ActivityPanel even when composer has draft text!
+            # Ctrl+G does NOT open ActivityPanel (rebound off Ctrl+G to avoid VS Code Go to Line collision).
+            before_count = len(opened_args)
             pipe_in.send_text("\x07")
+            await asyncio.sleep(0.05)
+            assert screen.panel is None
+            assert len(opened_args) == before_count
+
+            # Alt+J (escape + j) still opens ActivityPanel even when composer has draft text!
+            pipe_in.send_text("\x1bj")
             await _wait(lambda: screen.panel is not None)
             assert opened_args[-1] == (None, "list")
             assert screen.panel.subview == "list"
@@ -1026,3 +1037,70 @@ async def test_footer_keyboard_navigation_detail_jump_safe_keys_and_approval_def
             screen._close_panel()
             screen.close()
             await run_task
+
+
+def test_activity_viewer_key_rebound_to_alt_j_while_search_keeps_ctrl_g():
+    assert ACTIVITY_VIEWER_KEY == ("escape", "j")
+    assert ACTIVITY_VIEWER_LABEL == "Alt+J"
+    assert ("Alt+J", "背景活動檢視（子代理／Shell／系統活動）") in SCREEN_ACTION_SHORTCUTS
+    assert all(k != "Ctrl+G" for k, _ in SCREEN_ACTION_SHORTCUTS)
+    assert any("Ctrl-G" in k for k, _ in HINTS[Focus.SEARCH])
+
+    bg_card = AgentCard("a1", "sub1", "explore", background=True, status="running", activity="思考中")
+    status = agent_status_text(bg_card)
+    assert "Alt+J" in status
+    assert "Ctrl+G" not in status
+
+
+def test_json_output_includes_non_empty_error_on_failed_done():
+    emitted: list[dict[str, Any]] = []
+    out = JsonOutput(False, "sess-1", write=lambda line: emitted.append(json.loads(line)))
+
+    # 1. Error message captured from prior ev.Error when Done.terminal lacks message
+    out.begin_request()
+    out.handle(ev.Error(message="HTTP 502 Bad Gateway"))
+    out.handle(ev.Done(final_text="", stop_reason="error", turns=0, terminal=ev.TerminalError(message="")))
+    assert len(emitted) == 1
+    assert emitted[-1]["type"] == "result"
+    assert emitted[-1]["ok"] is False
+    assert emitted[-1]["error"] == "HTTP 502 Bad Gateway"
+
+    # 2. TerminalError.message takes precedence when present
+    out.begin_request()
+    out.handle(ev.Done(final_text="", stop_reason="error", turns=1, terminal=ev.TerminalError(message="connection refused")))
+    assert emitted[-1]["ok"] is False
+    assert emitted[-1]["error"] == "connection refused"
+
+    # 3. Fallback to STOP_LABELS when neither terminal message nor ev.Error exists (and no stale error leaked)
+    out.begin_request()
+    out.handle(ev.Done(final_text="partial", stop_reason="max_turns", turns=3))
+    assert emitted[-1]["ok"] is False
+    assert emitted[-1]["error"] == STOP_LABELS["max_turns"]
+
+    # 4. Success omits "error"
+    out.begin_request()
+    out.handle(ev.Done(final_text="all good", stop_reason="end_turn", turns=1))
+    assert emitted[-1]["ok"] is True
+    assert "error" not in emitted[-1]
+
+
+def test_model_retry_omits_esc_hint_when_non_interactive():
+    retry = ev.ModelRetry(attempt=1, max_attempts=3, delay_s=1.0, reason="HTTP 429", node="main")
+
+    buf_non_tty = io.StringIO()
+    r_non_tty = Renderer(Console(file=buf_non_tty, force_terminal=False))
+    r_non_tty.handle(retry)
+    assert "重試連線" in buf_non_tty.getvalue()
+    assert "按 Esc 取消" not in buf_non_tty.getvalue()
+
+    buf_stderr_print = io.StringIO()
+    r_print = Renderer(Console(file=buf_stderr_print, force_terminal=True, stderr=True))
+    r_print.answer_console = Console(file=io.StringIO(), force_terminal=False)
+    r_print.handle(retry)
+    assert "重試連線" in buf_stderr_print.getvalue()
+    assert "按 Esc 取消" not in buf_stderr_print.getvalue()
+
+    buf_tty = io.StringIO()
+    r_tty = Renderer(Console(file=buf_tty, force_terminal=True, stderr=False))
+    r_tty.handle(retry)
+    assert "按 Esc 取消" in buf_tty.getvalue()

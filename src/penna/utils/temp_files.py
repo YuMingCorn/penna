@@ -24,6 +24,14 @@ def sibling_temp(folder: Path, suffix: str = ".tmp") -> Path:
 REPLACE_RETRIES = (0.05, 0.1, 0.2)
 
 
+def _cleanup_temp(tmp: Path) -> None:
+    try:
+        os.chmod(tmp, PRIVATE_TEMP_MODE)
+    except OSError:
+        pass
+    tmp.unlink(missing_ok=True)
+
+
 def write_atomic(path: Path, data: bytes) -> None:
     """既有檔案先寫同目錄暫存檔再 os.replace，寫到一半失敗時原檔不變。新檔、多重硬連結的檔案，以及 Windows 上
     改名一直被拒（檔案被別的程式開著）時，退回原地覆寫。符號連結寫到它指向的檔案。"""
@@ -52,7 +60,7 @@ def write_atomic(path: Path, data: bytes) -> None:
                     break
                 time.sleep(delay)
     except BaseException:
-        tmp.unlink(missing_ok=True)
+        _cleanup_temp(tmp)
         raise
-    tmp.unlink(missing_ok=True)
+    _cleanup_temp(tmp)
     target.write_bytes(data)

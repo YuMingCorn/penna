@@ -159,7 +159,7 @@ class JobManager:
 
         async def read() -> None:
             while chunk := await stdout.read(4096):
-                text = dec.decode(chunk)
+                text = dec.decode(chunk).replace("\x00", "")
                 job.append_output(text)
                 if job.monitor is not None:
                     self._monitor_text(job, text)
@@ -167,7 +167,7 @@ class JobManager:
         async def read_stderr(stream: asyncio.StreamReader) -> None:   # a monitor's stderr: output only, no events
             err_dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
             while chunk := await stream.read(4096):
-                job.append_output(err_dec.decode(chunk))
+                job.append_output(err_dec.decode(chunk).replace("\x00", ""))
 
         reader = asyncio.ensure_future(read())
         readers = {reader}
@@ -187,7 +187,7 @@ class JobManager:
             job.tree.kill()
             for r in readers:
                 r.cancel()
-            tail = dec.decode(b"", final=True)
+            tail = dec.decode(b"", final=True).replace("\x00", "")
             job.append_output(tail)
             if job.monitor is not None:
                 self._monitor_end(job, tail)
@@ -484,7 +484,9 @@ async def _run_bash(args: dict, ctx: ToolContext) -> ToolOutput:
     timeout = max(1, min(int(args.get("timeout") or 120), int_constant("BASH_MAX_TIMEOUT")))
     proc, tree = await spawn(command, ctx.workdir, env=ctx.child_env.environ_without_secrets())
     res = await collect(proc, tree, timeout, on_progress=lambda n: ctx.report_progress(f"已讀取 {fmt_bytes(n)}"))
-    output = decode(res.stdout).strip()
+    raw_output = decode(res.stdout)
+    nul_count = raw_output.count("\x00")
+    output = (raw_output.replace("\x00", "") if nul_count else raw_output).strip()
     if res.timed_out:
         if not output:
             return ToolOutput(f"Error: command timed out after {timeout}s and was killed. It printed no output "
@@ -494,7 +496,7 @@ async def _run_bash(args: dict, ctx: ToolContext) -> ToolOutput:
                               "run_in_background=true and check the job with BashOutput.", True)
         return ToolOutput(f"Error: command timed out after {timeout}s and was killed. "
                           f"Output before the timeout:\n{output}\n{_BACKGROUND_HINT}", True)
-    text = output or "(no output)"
+    text = output or (f"(binary output: stripped {nul_count} NUL byte(s))" if nul_count else "(no output)")
     if res.killed_background_descendants:
         text += ("\n(Processes still running when the command ended were stopped. "
                  "Use run_in_background=true for servers and other long-running commands.)")

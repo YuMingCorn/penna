@@ -9,6 +9,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 from collections.abc import Sequence
 from functools import partial
@@ -955,8 +956,47 @@ def ignored_dirs(workdir: Path) -> frozenset[str]:
     return PRUNE_DIRS | {n for n in names if n and n[0] not in "#!" and not any(c in n for c in "*?[]/\\")}
 
 
+def _is_junction_path(path: str | Path) -> bool:
+    isj = getattr(os.path, "isjunction", None)
+    if isj is not None:
+        try:
+            return bool(isj(path))
+        except OSError:
+            return False
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    tag = getattr(st, "st_reparse_tag", 0)
+    return bool(tag) and tag == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", None)
+
+
+def _is_link_path(path: Path) -> bool:
+    try:
+        if path.is_symlink():
+            return True
+    except OSError:
+        return True
+    return _is_junction_path(path)
+
+
+def _is_link_entry(entry: os.DirEntry) -> bool:
+    try:
+        if entry.is_symlink():
+            return True
+    except OSError:
+        return True
+    isj = getattr(entry, "is_junction", None)
+    if isj is not None:
+        try:
+            return bool(isj())
+        except OSError:
+            return True
+    return _is_junction_path(entry.path)
+
+
 def _real_path(entry: os.DirEntry) -> Path:
-    return Path(os.path.realpath(entry.path)) if entry.is_symlink() else Path(entry.path)
+    return Path(os.path.realpath(entry.path))
 
 
 def denied_reads(ctx: ToolContext) -> Callable[[Path], bool] | None:
@@ -966,6 +1006,15 @@ def denied_reads(ctx: ToolContext) -> Callable[[Path], bool] | None:
 
 def walk_files(root: Path, skip: frozenset[str], *, hidden: bool = True, max_depth: int | None = None,
                denied: Callable[[Path], bool] | None = None):
+    try:
+        root_resolved = Path(os.path.realpath(root))
+        root_st = os.stat(root_resolved)
+    except OSError:
+        return
+    visited_inodes: set[tuple[int, int]] = set()
+    if root_st.st_ino:
+        visited_inodes.add((root_st.st_dev, root_st.st_ino))
+    visited_paths: set[str] = {os.path.normcase(str(root_resolved))}
     stack = [(str(root), 0)]
     while stack:
         d, depth = stack.pop()
@@ -978,12 +1027,32 @@ def walk_files(root: Path, skip: frozenset[str], *, hidden: bool = True, max_dep
                 if not hidden and e.name.startswith("."):
                     continue
                 try:
+                    if _is_link_entry(e):
+                        continue
                     if e.is_dir(follow_symlinks=False):
                         if e.name in AGENT_RECORD_DIRS and os.path.basename(d) == ".penna":
                             continue
                         if e.name not in skip and (max_depth is None or depth < max_depth):
+                            dir_real = Path(os.path.realpath(e.path))
+                            if not dir_real.is_relative_to(root_resolved):
+                                continue
+                            norm_dir = os.path.normcase(str(dir_real))
+                            if norm_dir in visited_paths:
+                                continue
+                            st = os.stat(dir_real)
+                            ino_key = (st.st_dev, st.st_ino) if st.st_ino else None
+                            if ino_key is not None and ino_key in visited_inodes:
+                                continue
+                            visited_paths.add(norm_dir)
+                            if ino_key is not None:
+                                visited_inodes.add(ino_key)
                             stack.append((e.path, depth + 1))
-                    elif e.is_file() and not is_secret_env_name(e.name) and not (denied and denied(_real_path(e))):
+                    elif e.is_file(follow_symlinks=False) and not is_secret_env_name(e.name):
+                        resolved = _real_path(e)
+                        if not resolved.is_relative_to(root_resolved):
+                            continue
+                        if denied and denied(resolved):
+                            continue
                         yield e
                 except OSError:
                     continue
@@ -1041,6 +1110,17 @@ def _glob_target(args: dict, workdir: Path) -> Path:
     return root.resolve()
 
 
+def _prefix_crosses_link(base: Path, parts: list[str]) -> bool:
+    cur = base
+    for seg in parts[:-1]:
+        if _MAGIC.search(seg):
+            break
+        cur = cur / seg
+        if seg != ".." and _is_link_path(cur):
+            return True
+    return False
+
+
 def _glob(args: dict, ctx: ToolContext) -> str:
     raw_base = str(args.get("path") or ".")
     if bad := validate_path_input(raw_base):
@@ -1054,6 +1134,8 @@ def _glob(args: dict, ctx: ToolContext) -> str:
         return "Error: pattern must be relative; put the directory in path"
     parts = [p for p in pattern.split("/") if p not in ("", ".")]
     if not parts:
+        return "(no matches)"
+    if _prefix_crosses_link(base, parts):
         return "(no matches)"
     root, rest = _glob_split(base, parts)
     if not root.is_dir():
@@ -1128,7 +1210,18 @@ def _grep(args: dict, ctx: ToolContext) -> str:
         if r.returncode != 0:
             return f"Error: {r.stderr.strip()}"
         prefix = workdir.as_posix().rstrip("/") + "/"
-        lines = [ln[len(prefix):] if ln.startswith(prefix) else ln for ln in r.stdout.splitlines()]
+        resolved_prefix = Path(os.path.realpath(workdir)).as_posix().rstrip("/") + "/"
+        raw_lines: list[str] = []
+        for ln in r.stdout.splitlines():
+            if ln.startswith(prefix):
+                raw_lines.append(ln[len(prefix):])
+            elif ln.startswith(resolved_prefix):
+                raw_lines.append(ln[len(resolved_prefix):])
+            else:
+                raw_lines.append(ln)
+        lines = _filter_rg_lines(
+            raw_lines, workdir, base, files_only=files_only, count=count, context=context, denied=denied
+        )
     else:
         lines = _py_grep(workdir, base, pattern, file_glob, ignore_case, files_only, count=count, context=context,
                          denied=denied)
@@ -1158,9 +1251,108 @@ def _ripgrep_available(which) -> bool:
     return _ripgrep_found(which, os.environ.get("PATH"))
 
 
+def _resolve_rg_candidate(raw_file: str, workdir: Path, workdir_resolved: Path) -> Path:
+    p = Path(raw_file)
+    if p.is_absolute():
+        return p
+    cand = workdir_resolved / p
+    return cand if cand.exists() or _is_link_path(cand) else (workdir / p)
+
+
+def _has_link_between(base: Path, cand: Path) -> bool:
+    try:
+        rel = cand.relative_to(base)
+    except ValueError:
+        return _is_link_path(cand)
+    cur = base
+    for part in rel.parts:
+        cur = cur / part
+        if _is_link_path(cur):
+            return True
+    return False
+
+
+def _extract_rg_file(ln: str, *, files_only: bool, count: bool, context: int,
+                     workdir: Path, workdir_resolved: Path) -> str | None:
+    if files_only:
+        return ln
+    if count:
+        head, sep, tail = ln.rpartition(":")
+        return head if sep and tail.isdigit() else None
+    if not context:
+        m = re.match(r"^((?:[A-Za-z]:)?[^:]+):(\d+):", ln)
+        return m.group(1) if m else None
+    first: str | None = None
+    for m in re.finditer(r"([:-])(\d+)\1", ln):
+        cand = ln[:m.start()]
+        if first is None:
+            first = cand
+        if _resolve_rg_candidate(cand, workdir, workdir_resolved).exists():
+            return cand
+    return first
+
+
+def _filter_rg_lines(
+    raw_lines: list[str],
+    workdir: Path,
+    base: Path,
+    *,
+    files_only: bool,
+    count: bool,
+    context: int,
+    denied: Callable[[Path], bool] | None,
+) -> list[str]:
+    if not base.is_dir():
+        return raw_lines
+    root_resolved = Path(os.path.realpath(base))
+    workdir_resolved = Path(os.path.realpath(workdir))
+    cache: dict[str, bool] = {}
+
+    def allowed_file(raw_file: str) -> bool:
+        cached = cache.get(raw_file)
+        if cached is not None:
+            return cached
+        cand = _resolve_rg_candidate(raw_file, workdir, workdir_resolved)
+        ok = True
+        try:
+            if is_secret_env_name(cand.name) or _has_link_between(base, cand):
+                ok = False
+            else:
+                resolved = Path(os.path.realpath(cand))
+                if not resolved.is_relative_to(root_resolved) or is_secret_env_name(resolved.name):
+                    ok = False
+                elif denied and denied(resolved):
+                    ok = False
+        except OSError:
+            ok = False
+        cache[raw_file] = ok
+        return ok
+
+    out: list[str] = []
+    pending_sep = False
+    for ln in raw_lines:
+        if ln == "--":
+            if out:
+                pending_sep = True
+            continue
+        raw_file = _extract_rg_file(
+            ln, files_only=files_only, count=count, context=context, workdir=workdir, workdir_resolved=workdir_resolved
+        )
+        if raw_file is None or not allowed_file(raw_file):
+            continue
+        if pending_sep:
+            out.append("--")
+            pending_sep = False
+        out.append(ln)
+    return out
+
+
 def _grep_targets(workdir: Path, base: Path, file_glob: str | None,
                   denied: Callable[[Path], bool] | None = None) -> list[Path]:
     if base.is_file():
+        resolved = Path(os.path.realpath(base))
+        if denied and denied(resolved):
+            return []
         return [base]
     paths = [e.path for e in walk_files(base, ignored_dirs(workdir), hidden=False, denied=denied)
              if not file_glob or fnmatch.fnmatch(e.name, file_glob)]

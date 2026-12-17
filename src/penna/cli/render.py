@@ -26,6 +26,7 @@ from ..utils.pricing import format_cost_usd
 from ..utils.temp_files import PRIVATE_TEMP_MODE
 from .theme import current_theme
 from .agent_panel import fmt_clock, fmt_tokens
+from .keymap import ACTIVITY_VIEWER_LABEL
 from .tui_state import (Activity, AgentCard, AppState, AppStateStore, Card, CardState, RunningTool, ThinkingCard,
                         ToolCard, ToolMeta, cancel_running, idle, put_card, toggle_expand_all)
 
@@ -262,11 +263,11 @@ def status_line(console: Console, *, task_bits: list[Text] | None, usage: dict,
 
     compact_agents_seg: Text | None = None
     if bg_parts:
-        segs["agents"] = Text(safe(console, f"{sep.join(bg_parts)}{sep}Ctrl+G"), style=theme.info, no_wrap=True)
-        compact_agents_seg = Text(safe(console, f"{' '.join(compact_bg_parts)}{sep}Ctrl+G"), style=theme.info, no_wrap=True)
+        segs["agents"] = Text(safe(console, f"{sep.join(bg_parts)}{sep}{ACTIVITY_VIEWER_LABEL}"), style=theme.info, no_wrap=True)
+        compact_agents_seg = Text(safe(console, f"{' '.join(compact_bg_parts)}{sep}{ACTIVITY_VIEWER_LABEL}"), style=theme.info, no_wrap=True)
     elif panel_rows > 0:
-        segs["agents"] = Text(safe(console, f"{panel_rows} bg{sep}Ctrl+G"), style="dim", no_wrap=True)
-        compact_agents_seg = Text(safe(console, f"{panel_rows}bg{sep}Ctrl+G"), style="dim", no_wrap=True)
+        segs["agents"] = Text(safe(console, f"{panel_rows} bg{sep}{ACTIVITY_VIEWER_LABEL}"), style="dim", no_wrap=True)
+        compact_agents_seg = Text(safe(console, f"{panel_rows}bg{sep}{ACTIVITY_VIEWER_LABEL}"), style="dim", no_wrap=True)
     if background:   # precompute 策略：背景摘要的狀態（由 agent.sidecar.state 即時讀）
         segs["bg"] = Text(background, style=theme.info, no_wrap=True)
     level = context_level(ctx_tokens, window, clear_at, summarize_at) if window > 0 else ""
@@ -326,7 +327,7 @@ def status_line(console: Console, *, task_bits: list[Text] | None, usage: dict,
         if drop in names:
             names.remove(drop)
 
-    # Tier 1/2/badge 緊湊化：先精簡非預設模式副提示、ctx 進度條／分子分母、以及背景活動徽章（1a 1s · Ctrl+G）
+    # Tier 1/2/badge 緊湊化：先精簡非預設模式副提示、ctx 進度條／分子分母、以及背景活動徽章（1a 1s · Alt+J）
     if compose(names).cell_len > avail and non_default_mode and "hint" in names and not compact_hint:
         compact_hint = True
     if compose(names).cell_len > avail and "ctx" in names and not compact_ctx:
@@ -1005,7 +1006,7 @@ def agent_status_text(card: AgentCard) -> str:
     if card.status == "running":
         if card.background:
             act = card.activity or "思考中"
-            base = f"背景執行中 · {act}（Ctrl+G 管理 · Ctrl+O 展開）"
+            base = f"背景執行中 · {act}（{ACTIVITY_VIEWER_LABEL} 管理 · Ctrl+O 展開）"
         else:
             base = card.activity or "思考中"
     else:
@@ -1108,6 +1109,7 @@ class JsonOutput:
     def __init__(self, stream: bool, session_id: str, write: Callable[[str], Any] | None = None):
         self.stream, self.session_id = stream, session_id
         self.write = write or (lambda line: print(line, flush=True))
+        self._last_error: str = ""
 
     def _emit(self, data: dict) -> None:
         self.write(json.dumps(data, ensure_ascii=False, default=str))
@@ -1115,10 +1117,27 @@ class JsonOutput:
     def handle(self, e: ev.Event) -> None:
         if self.stream:
             self._emit(e.to_dict())
+            return
+        if isinstance(e, ev.Error):
+            if e.message:
+                self._last_error = e.message
         elif isinstance(e, ev.Done):
-            self._emit({"type": "result", "ok": e.stop_reason == "end_turn", "result": e.final_text,
-                        "stop_reason": e.stop_reason, "turns": e.turns, "usage": e.usage,
-                        "duration_s": e.duration_s, "session_id": self.session_id})
+            ok = e.stop_reason == "end_turn"
+            payload: dict[str, Any] = {
+                "type": "result",
+                "ok": ok,
+                "result": e.final_text,
+                "stop_reason": e.stop_reason,
+                "turns": e.turns,
+                "usage": e.usage,
+                "duration_s": e.duration_s,
+                "session_id": self.session_id,
+            }
+            if not ok:
+                term_msg = getattr(e.terminal, "message", "") or getattr(e.terminal, "reason", "")
+                err_msg = str(term_msg or self._last_error or STOP_LABELS.get(e.stop_reason, e.stop_reason) or "error")
+                payload["error"] = err_msg
+            self._emit(payload)
 
     def emit_error(self, message: str, *, stop_reason: str = "error") -> None:
         if self.stream:
@@ -1133,7 +1152,7 @@ class JsonOutput:
         pass
 
     def begin_request(self) -> None:
-        pass
+        self._last_error = ""
 
     def end_request(self) -> None:
         pass
@@ -1935,7 +1954,9 @@ class Renderer:
             retry_until = (now + e.delay_s) if e.delay_s > 0 else None
             update(lambda s: _doing(s, label, now, retry_until=retry_until))
             if self.card_sink is None:
-                self._line(f"· {label}（按 Esc 取消）", "yellow")
+                interactive = self.console.is_terminal and not self.console.stderr and self.answer_console is None
+                suffix = "（按 Esc 取消）" if interactive else ""
+                self._line(f"· {label}{suffix}", "yellow")
             if self.console.is_terminal:
                 self.print_status(inline=True)
         elif isinstance(e, ev.StreamRestart):

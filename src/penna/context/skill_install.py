@@ -17,6 +17,12 @@ from .frontmatter import parse_simple_frontmatter
 _NAME_RX = re.compile(r"[\w][\w.-]*")
 _GITHUB_SHORTHAND_RX = re.compile(r"[\w.-]+/[\w.-]+")
 _IGNORED_NAMES = shutil.ignore_patterns(".git", "__pycache__")
+MAX_SKILL_NAME_LEN = 64
+_WIN_RESERVED_NAMES = frozenset({
+    "con", "prn", "aux", "nul",
+    *(f"com{i}" for i in range(1, 10)),
+    *(f"lpt{i}" for i in range(1, 10)),
+})
 
 
 class SkillInstallError(RuntimeError):
@@ -30,19 +36,73 @@ class InstallReport:
 
 
 def valid_skill_name(name: str) -> bool:
-    return bool(_NAME_RX.fullmatch(name)) and name not in (".", "..")
+    if not name or len(name) > MAX_SKILL_NAME_LEN or name in (".", ".."):
+        return False
+    if name.endswith((".", " ")):
+        return False
+    if not _NAME_RX.fullmatch(name):
+        return False
+    stem = name.split(".", 1)[0].lower()
+    return stem not in _WIN_RESERVED_NAMES
 
 
 def find_skill_dirs(root: Path) -> list[Path]:
-    if (root / "SKILL.md").is_file():
+    root_md = root / "SKILL.md"
+    if not _is_link(root) and not _is_link(root_md) and root_md.is_file():
         return [root]
+    try:
+        root_resolved = Path(os.path.realpath(root))
+    except OSError:
+        return []
     found: list[Path] = []
-    for md in sorted(root.rglob("SKILL.md")):
-        d = md.parent
-        if ".git" in d.relative_to(root).parts or any(p in d.parents for p in found):
+    visited: set[str] = {os.path.normcase(str(root_resolved))}
+    stack: list[Path] = [root]
+    while stack:
+        current = stack.pop()
+        if _is_link(current):
             continue
-        found.append(d)
-    return found
+        try:
+            it = os.scandir(current)
+        except OSError:
+            continue
+        subdirs: list[Path] = []
+        has_skill = False
+        with it:
+            for e in it:
+                p = Path(e.path)
+                if _is_link(p):
+                    continue
+                if e.name == "SKILL.md":
+                    try:
+                        if e.is_file(follow_symlinks=False) and Path(os.path.realpath(p)).is_relative_to(root_resolved):
+                            has_skill = True
+                    except OSError:
+                        pass
+                elif e.name != ".git":
+                    try:
+                        if e.is_dir(follow_symlinks=False):
+                            subdirs.append(p)
+                    except OSError:
+                        pass
+        if has_skill:
+            try:
+                if Path(os.path.realpath(current)).is_relative_to(root_resolved):
+                    found.append(current)
+            except OSError:
+                pass
+            continue
+        for sub in subdirs:
+            try:
+                sub_real = Path(os.path.realpath(sub))
+            except OSError:
+                continue
+            if not sub_real.is_relative_to(root_resolved):
+                continue
+            key = os.path.normcase(str(sub_real))
+            if key not in visited:
+                visited.add(key)
+                stack.append(sub)
+    return sorted(found)
 
 
 def _clone(url: str, into: Path) -> None:
@@ -98,11 +158,34 @@ def _remove(path: Path) -> None:
 
 
 def _replace_tree(src: Path, target: Path) -> None:
+    if _is_link(src):
+        raise SkillInstallError(f"來源不能是符號連結或 junction：{src}")
+    src_resolved = Path(os.path.realpath(src))
+    dest_resolved = Path(os.path.realpath(target.parent))
+    if _is_link(target.parent) or not target.name or target.name in (".", ".."):
+        raise SkillInstallError(f"目標路徑不安全：{target}")
     staging = target.with_name(f".{target.name}.installing")
     retired = target.with_name(f".{target.name}.old")
     _remove(staging)
-    shutil.copytree(src, staging, ignore=lambda directory, names: (     # 略過 .git、__pycache__ 與 symlink
-        set(_IGNORED_NAMES(directory, names)) | {n for n in names if Path(directory, n).is_symlink()}))
+
+    def _ignore(directory: str, names: list[str]) -> set[str]:
+        ignored = set(_IGNORED_NAMES(directory, names))
+        for n in names:
+            p = Path(directory, n)
+            if _is_link(p):
+                ignored.add(n)
+                continue
+            try:
+                if not Path(os.path.realpath(p)).is_relative_to(src_resolved):
+                    ignored.add(n)
+            except OSError:
+                ignored.add(n)
+        return ignored
+
+    shutil.copytree(src, staging, ignore=_ignore)
+    if not Path(os.path.realpath(staging)).is_relative_to(dest_resolved):
+        _remove(staging)
+        raise SkillInstallError(f"安裝路徑超出目的地範圍：{target}")
     if target.exists() or _is_link(target):
         _remove(retired)
         target.rename(retired)
@@ -120,6 +203,7 @@ def _install_from(root: Path, dest: Path, only: set[str], force: bool) -> Instal
     candidates = find_skill_dirs(root)
     if not candidates:
         raise SkillInstallError(f"{root} 裡沒有任何 SKILL.md")
+    root_resolved = Path(os.path.realpath(root))
     for d in candidates:
         meta = parse_simple_frontmatter((d / "SKILL.md").read_text(encoding="utf-8-sig", errors="replace"))
         name = (meta.get("name") or d.name).strip()
@@ -131,14 +215,17 @@ def _install_from(root: Path, dest: Path, only: set[str], force: bool) -> Instal
         if not meta.get("description"):
             report.skipped.append((name, "frontmatter 缺少 description，penna 不會載入"))
             continue
+        if _is_link(d) or not Path(os.path.realpath(d)).is_relative_to(root_resolved):
+            report.skipped.append((name, "來源包含不安全的連結或超出來源目錄"))
+            continue
         target = dest / name
-        if target.exists() and target.resolve() == d.resolve():
+        if not _is_link(target) and target.exists() and target.resolve() == d.resolve():
             report.skipped.append((name, "來源就是已安裝的位置"))
             continue
         if dest.resolve().is_relative_to(d.resolve()):
             report.skipped.append((name, f"安裝位置 {dest} 在這個 Skill 的資料夾裡面，無法複製"))
             continue
-        if target.exists() and not force:
+        if (target.exists() or _is_link(target)) and not force:
             report.skipped.append((name, f"{target} 已存在（加 --force 覆蓋）"))
             continue
         _replace_tree(d, target)

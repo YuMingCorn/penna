@@ -7,6 +7,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import partial
 import json
+import math
 import re
 import time
 from urllib.parse import urlparse
@@ -77,6 +78,8 @@ def explain_model_error(e: Exception, base_url: str = "") -> str:
 
 _RATE_LIMIT_BACKOFF = (4.0, 8.0, 16.0, 30.0)
 _AUX_RATE_LIMIT_BACKOFF = (1.0, 2.0)
+_RATE_LIMIT_TOTAL_BUDGET_S = 60.0
+_AUX_RATE_LIMIT_TOTAL_BUDGET_S = 3.0
 _AUXILIARY_RETRY_MODE: ContextVar[bool] = ContextVar("penna_auxiliary_retry_mode", default=False)
 
 
@@ -214,8 +217,26 @@ async def _sse_chunks(
     secrets: tuple[str, ...] = (),
     *,
     done_flag: list[bool] | None = None,
+    idle_timeout_s: float | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
-    async for line in _protocol_lines(resp):
+    timeout = float_constant("MODEL_REQUEST_TIMEOUT_S") if idle_timeout_s is None else float(idle_timeout_s)
+    enforce_idle = math.isfinite(timeout) and timeout > 0
+    deadline = time.monotonic() + timeout if enforce_idle else 0.0
+    lines = _protocol_lines(resp).__aiter__()
+    while True:
+        try:
+            if enforce_idle:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise httpx.ReadTimeout(f"SSE idle timeout ({timeout:g}s) without data frames")
+                async with asyncio.timeout(remaining):
+                    line = await lines.__anext__()
+            else:
+                line = await lines.__anext__()
+        except StopAsyncIteration:
+            return
+        except TimeoutError as exc:
+            raise httpx.ReadTimeout(f"SSE idle timeout ({timeout:g}s) without data frames") from exc
         if not line.startswith("data:"):
             continue
         data = line[5:].strip()
@@ -226,7 +247,11 @@ async def _sse_chunks(
         if not data:
             continue
         chunk = loads_untrusted(data)
-        if isinstance(chunk, dict) and chunk.get("error"):
+        if not isinstance(chunk, dict):
+            raise ModelHTTPError(0, "Invalid SSE data frame: expected JSON object")
+        if enforce_idle:
+            deadline = time.monotonic() + timeout
+        if chunk.get("error"):
             err = chunk["error"]
             message = str(err.get("message") or err) if isinstance(err, dict) else str(err)
             raise ModelHTTPError(0, scrub_error_text(message, secrets))
@@ -762,6 +787,7 @@ class OpenAIModel:
         url = self._url(path)
         rate_limited = transient = connect_failures = 0
         connect_waited = 0.0
+        rate_limit_waited = 0.0
         retry_fallback = on_retry or self.on_retry
         while True:
             try:
@@ -833,15 +859,26 @@ class OpenAIModel:
             rl_backoff = _AUX_RATE_LIMIT_BACKOFF if aux_mode else _RATE_LIMIT_BACKOFF
             max_transient_cfg = min(1, int_constant("MODEL_TRANSIENT_RETRIES")) if aux_mode else int_constant("MODEL_TRANSIENT_RETRIES")
             if status == 429 and rate_limited < len(rl_backoff):
+                budget = _AUX_RATE_LIMIT_TOTAL_BUDGET_S if aux_mode else _RATE_LIMIT_TOTAL_BUDGET_S
+                remaining = budget - rate_limit_waited
+                if remaining <= 0:
+                    raise ModelHTTPError(status, self._without_key(message), resp.headers)
+                cap = 3.0 if aux_mode else 60.0
                 wait = rl_backoff[rate_limited]
+                raw_ra = resp.headers.get("retry-after", "").strip()
+                if raw_ra:
+                    try:
+                        ra = float(raw_ra)
+                    except ValueError:
+                        ra = -1.0
+                    if math.isfinite(ra) and ra >= 0:
+                        wait = min(ra, cap)
+                wait = min(wait, remaining)
                 rate_limited += 1
-                try:
-                    cap = 3.0 if aux_mode else 60.0
-                    wait = max(wait, min(float(resp.headers.get("retry-after", "")), cap))
-                except ValueError:
-                    pass
+                rate_limit_waited += wait
                 emit_retry_status(RetryStatus(
                     attempt=rate_limited, max_attempts=len(rl_backoff), wait_s=wait,
+                    elapsed_s=rate_limit_waited, budget_s=budget,
                     reason=f"HTTP {status}",
                 ), fallback=retry_fallback)
             elif status in _TRANSIENT_STATUS and transient < max_transient_cfg:
@@ -893,38 +930,70 @@ class OpenAIModel:
         cache_n: int | None = None
         finish_reason: str = ""
         done_flag = [False]
-        async for chunk in _sse_chunks(resp, (self.api_key,), done_flag=done_flag):
+        idle_timeout_s = (self.timeout_s if self.timeout_s and self.timeout_s > 0
+                          else float_constant("MODEL_REQUEST_TIMEOUT_S"))
+        async for chunk in _sse_chunks(resp, (self.api_key,), done_flag=done_flag, idle_timeout_s=idle_timeout_s):
             pending: list[Event] = []
-            if u := chunk.get("usage"):
+            u = chunk.get("usage")
+            if isinstance(u, dict):
                 usage = u
             timings = chunk.get("timings")
-            if isinstance(timings, dict) and isinstance(timings.get("cache_n"), int):
+            if (isinstance(timings, dict) and isinstance(timings.get("cache_n"), int)
+                    and not isinstance(timings.get("cache_n"), bool)):
                 cache_n = timings["cache_n"]
-            choice = (chunk.get("choices") or [None])[0]
+            raw_choices = chunk.get("choices")
+            if raw_choices is not None and not isinstance(raw_choices, list):
+                raise ModelHTTPError(0, "Invalid SSE chunk: 'choices' must be a list")
+            choice = raw_choices[0] if raw_choices else None
+            if choice is not None and not isinstance(choice, dict):
+                raise ModelHTTPError(0, "Invalid SSE chunk: choice entry must be an object")
             if isinstance(choice, dict) and choice.get("finish_reason"):
                 finish_reason = str(choice["finish_reason"])
             delta = choice.get("delta") if choice else None
-            if delta:
+            if delta is not None and not isinstance(delta, dict):
+                raise ModelHTTPError(0, "Invalid SSE chunk: 'delta' must be an object")
+            if isinstance(delta, dict):
                 reasoning = delta.get("reasoning_content") or delta.get("reasoning")
-                if reasoning:
+                if isinstance(reasoning, str) and reasoning:
                     pending.append(ThinkingDelta(text=reasoning))
-                if delta.get("content"):
-                    for kind, text in splitter.feed(delta["content"]):
+                content = delta.get("content")
+                if isinstance(content, str) and content:
+                    for kind, text in splitter.feed(content):
                         if kind == "thinking":
                             pending.append(ThinkingDelta(text=text))
                         else:
                             if not seen:
                                 text_buf.append(text)
                             pending.append(TextDelta(text=text))
-                for tc in delta.get("tool_calls") or []:
-                    idx = tc["index"] if tc.get("index") is not None else len(seen)
-                    fn = tc.get("function") or {}
+                raw_tool_calls = delta.get("tool_calls")
+                if raw_tool_calls is not None and not isinstance(raw_tool_calls, list):
+                    raise ModelHTTPError(0, "Invalid SSE chunk: 'tool_calls' must be a list")
+                for tc in raw_tool_calls or []:
+                    if not isinstance(tc, dict):
+                        raise ModelHTTPError(0, "Invalid SSE tool_call delta: entry must be an object")
+                    raw_idx = tc.get("index")
+                    if raw_idx is not None and (not isinstance(raw_idx, int) or isinstance(raw_idx, bool) or raw_idx < 0):
+                        raise ModelHTTPError(0, "Invalid SSE tool_call delta: 'index' must be a non-negative integer")
+                    idx = raw_idx if raw_idx is not None else len(seen)
+                    raw_id = tc.get("id")
+                    if raw_id is not None and not isinstance(raw_id, str):
+                        raise ModelHTTPError(0, "Invalid SSE tool_call delta: 'id' must be a string")
+                    fn = tc.get("function")
+                    if not isinstance(fn, dict):
+                        raise ModelHTTPError(0, "Invalid SSE tool_call delta: 'function' must be an object")
+                    raw_name = fn.get("name")
+                    if raw_name is not None and not isinstance(raw_name, str):
+                        raise ModelHTTPError(0, "Invalid SSE tool_call delta: 'function.name' must be a string")
+                    raw_args = fn.get("arguments")
+                    if raw_args is not None and not isinstance(raw_args, str):
+                        raise ModelHTTPError(0, "Invalid SSE tool_call delta: 'function.arguments' must be a string")
                     if idx not in seen:
-                        seen[idx] = tc.get("id") or f"call_{uuid.uuid4().hex[:12]}"
-                        pending.append(ToolCallStart(index=idx, id=seen[idx], name=fn.get("name") or "",
-                                                     extra_content=tc.get("extra_content")))
-                    if fn.get("arguments"):
-                        pending.append(ToolCallArgsDelta(index=idx, text=fn["arguments"]))
+                        seen[idx] = raw_id or f"call_{uuid.uuid4().hex[:12]}"
+                        extra = tc.get("extra_content")
+                        pending.append(ToolCallStart(index=idx, id=seen[idx], name=raw_name or "",
+                                                     extra_content=extra if isinstance(extra, dict) else None))
+                    if raw_args:
+                        pending.append(ToolCallArgsDelta(index=idx, text=raw_args))
             for event in pending:
                 alert = _guard_event(detector, event)
                 if alert is not None:

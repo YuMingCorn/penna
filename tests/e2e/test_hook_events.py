@@ -43,7 +43,7 @@ def test_a_user_prompt_hook_can_add_context_to_the_message(tmp_path):
 
     assert result.ok, result.describe()
     sent = last_user_text(server.requests[0])
-    assert sent.startswith("hello there") and "CONTEXT-FROM-HOOK" in sent
+    assert "hello there" in sent and "CONTEXT-FROM-HOOK" in sent
 
 
 def test_session_start_runs_before_the_first_message_and_session_end_after_the_last(tmp_path):

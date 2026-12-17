@@ -135,7 +135,7 @@ async def test_mutating_background_subagents_serialize_and_surface_queued_status
     assert not w2_entered.is_set()
     assert model.peak_active == 1
 
-    # Observable status in AgentRegistry, Agent(action="status"), footer panel, and Ctrl+G ActivityPanel.
+    # Observable status in AgentRegistry, Agent(action="status"), footer panel, and Alt+J ActivityPanel.
     rows = parent.services.agent_registry.snapshot()
     by_name = {r.name: r for r in rows}
     assert by_name["sub2"].status == QUEUED

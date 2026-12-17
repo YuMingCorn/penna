@@ -327,24 +327,36 @@ def _default_entry_rank(settings: "Settings") -> float:
 
 
 def _endpoint_cli_or_env(cfg: "Config") -> tuple[bool, bool]:
-    """回傳 (base_url 是否來自 CLI 旗標或環境變數, 雲端 provider 是否來自 CLI 旗標或環境變數)。
-    首次啟動時 sync_user_file 會把 ~/.penna/.env 的值搬進 ~/.penna/settings.json（來源變成 user、同時遮住 user_env），
-    此時 base_url_explicit / provider_explicit 為 True，仍視為明確的環境變數設定。"""
+    """回傳 (base_url 是否已明確設定, 雲端 provider 是否已明確設定)。
+    包含 CLI 旗標、環境變數與明確寫入 settings.json 的值（不含內建／自動產生的預設值）；
+    restricted 模式下仍拒絕任何來自 project／local／project_env 的端點覆寫。"""
     sources: dict[str, str] = getattr(cfg, "endpoint_sources", None) or {}
+    above_env: frozenset[str] = getattr(cfg, "endpoint_fields_above_env", frozenset())
+    restricted = bool(getattr(cfg, "restrict_project", False))
     cli_or_env = ("flag", *ENV_SOURCES)
     provider = (getattr(cfg, "provider", LOCAL_PROVIDER) or LOCAL_PROVIDER).strip().lower()
     if sources:
-        url_explicit = bool(getattr(cfg, "base_url", "")) and (
-            sources.get("base_url") in cli_or_env
-            or (sources.get("base_url") == "user" and bool(getattr(cfg, "base_url_explicit", False)))
+        url_src = sources.get("base_url", "")
+        url_trusted = not (restricted and url_src in ("project", "local", "project_env"))
+        url_explicit = bool(getattr(cfg, "base_url", "")) and url_trusted and (
+            url_src in cli_or_env
+            or "base_url" in above_env
+            or "model" in above_env
+            or (url_src == "user" and bool(getattr(cfg, "base_url_explicit", False)))
         )
-        cloud_explicit = provider != LOCAL_PROVIDER and (
-            sources.get("provider") in cli_or_env
-            or (sources.get("provider") == "user" and bool(getattr(cfg, "provider_explicit", False)))
+        prov_src = sources.get("provider", "")
+        prov_trusted = not (restricted and prov_src in ("project", "local", "project_env"))
+        cloud_explicit = provider != LOCAL_PROVIDER and prov_trusted and (
+            prov_src in cli_or_env
+            or bool(getattr(cfg, "provider_from_settings", False))
+            or (prov_src == "user" and bool(getattr(cfg, "provider_explicit", False)))
         )
         return url_explicit, cloud_explicit
     url_explicit = bool(getattr(cfg, "base_url", "")) and (
-        bool(getattr(cfg, "base_url_from_flag", False)) or bool(getattr(cfg, "base_url_explicit", False))
+        bool(getattr(cfg, "base_url_from_flag", False))
+        or bool(getattr(cfg, "base_url_explicit", False))
+        or "base_url" in above_env
+        or "model" in above_env
     )
     cloud_explicit = provider != LOCAL_PROVIDER and not bool(getattr(cfg, "provider_from_settings", False))
     return url_explicit, cloud_explicit

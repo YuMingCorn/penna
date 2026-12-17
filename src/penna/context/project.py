@@ -593,6 +593,7 @@ class ProjectContext:
     approved_plugin_exec: tuple[str, ...] = ()
     include_plugins: bool = True
     plugin_discovery: PluginDiscoveryResult | None = None
+    memory_read_only: bool = False
 
     @classmethod
     def load(cls, workdir: Path, home: Path | None = None, max_instruction_chars: int = 12_000,
@@ -601,7 +602,8 @@ class ProjectContext:
              plugin_paths: Iterable[Path | str] = (),
              disabled_plugins: Collection[str] = (),
              approved_plugin_exec: Collection[str] = (),
-             include_plugins: bool = True) -> "ProjectContext":
+             include_plugins: bool = True,
+             memory_read_only: bool = False) -> "ProjectContext":
         workdir, home = Path(workdir).resolve(), ((safe_resolve(home) or Path(home)) if home is not None else None)
         extra = tuple(Path(p).expanduser() for p in skill_paths)
         p_paths = tuple(Path(p).expanduser() for p in plugin_paths)
@@ -628,7 +630,7 @@ class ProjectContext:
         ctx = cls(workdir, home, max_instruction_chars, load_instructions(workdir, home), skills, errors,
                   merge_headers(stores), extra, memory_stores=stores, trusted=trusted, include_bundled=include_bundled,
                   plugin_paths=p_paths, disabled_plugins=disabled, approved_plugin_exec=approved,
-                  include_plugins=include_plugins, plugin_discovery=discovery)
+                  include_plugins=include_plugins, plugin_discovery=discovery, memory_read_only=memory_read_only)
         ctx.stamp = ctx.source_stamp()
         return ctx
 
@@ -636,18 +638,21 @@ class ProjectContext:
                  *, plugin_paths: Iterable[Path | str] | None = None,
                  disabled_plugins: Collection[str] | None = None,
                  approved_plugin_exec: Collection[str] | None = None,
-                 trusted: bool | None = None) -> "ProjectContext":
+                 trusted: bool | None = None,
+                 memory_read_only: bool | None = None) -> "ProjectContext":
         """重新讀一次；skill_paths 有給就換成新的額外 Skill 位置（設定檔的 skillPaths 改了）。"""
         paths = self.skill_paths if skill_paths is None else skill_paths
         p_paths = self.plugin_paths if plugin_paths is None else plugin_paths
         disabled = self.disabled_plugins if disabled_plugins is None else disabled_plugins
         approved = self.approved_plugin_exec if approved_plugin_exec is None else approved_plugin_exec
         is_trusted = self.trusted if trusted is None else bool(trusted)
+        is_mem_ro = self.memory_read_only if memory_read_only is None else bool(memory_read_only)
         return ProjectContext.load(self.workdir, self.home, self.max_instruction_chars, paths, self.memory_stores,
                                    trusted=is_trusted, include_bundled=self.include_bundled,
                                    plugin_paths=p_paths, disabled_plugins=disabled,
                                    approved_plugin_exec=approved,
-                                   include_plugins=self.include_plugins)
+                                   include_plugins=self.include_plugins,
+                                   memory_read_only=is_mem_ro)
 
     def source_stamp(self, skill_paths: Iterable[Path | str] | None = None,
                      *, plugin_paths: Iterable[Path | str] | None = None
@@ -721,7 +726,8 @@ class ProjectContext:
     def section_texts(self, tool_names: Iterable[str] | None = None,
                       *, context_tokens: int = 0,
                       include_skills: bool = True,
-                      include_memory: bool = True) -> list[Block]:
+                      include_memory: bool = True,
+                      memory_read_only: bool | None = None) -> list[Block]:
         out: list[Block] = []
         n = len(self.instructions)
         block = render_instructions(self.instructions, self.max_instruction_chars)
@@ -740,7 +746,8 @@ class ProjectContext:
                 if store.root.is_dir() and not (store.root / "MEMORY.md").is_file():
                     sync_index(store)
             if safe_stores:
-                out.append(Block("記憶", memory_prompt_section(safe_stores, verify_hashes=True)))
+                effective_ro = self.memory_read_only if memory_read_only is None else bool(memory_read_only)
+                out.append(Block("記憶", memory_prompt_section(safe_stores, verify_hashes=True, read_only=effective_ro)))
         return out
 
     def instruction_sizes(self) -> list[tuple[str, str]]:

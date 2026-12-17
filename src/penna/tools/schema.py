@@ -39,8 +39,6 @@ def _coerce_lossless(kind: str, value: Any) -> tuple[bool, Any]:
     if kind == "string":
         if isinstance(value, str):
             return True, value
-        if _is_number(value) and math.isfinite(value):
-            return True, str(value)
     elif kind == "integer":
         if isinstance(value, bool):
             return False, value

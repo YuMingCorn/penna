@@ -10,6 +10,8 @@ import asyncio
 import json
 import os
 import subprocess
+import os
+import subprocess
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -358,17 +360,24 @@ def test_hard_security_exclusions_binary_missing_denied_and_redaction(tmp_path: 
     (work / "aws_credentials.json").write_text('{"secret":"xyz"}\n', encoding="utf-8")
     (work / "app_secret.yaml").write_text("token: abc\n", encoding="utf-8")
 
-    # Outside file + path traversal + optional real symlink escaping workdir
+    # Outside file + path traversal + real link escaping workdir (NTFS junction on Windows, symlink on POSIX)
     outside_file = outside / "escape_secret.txt"
     outside_file.write_text("OUTSIDE_WORKSPACE_SECRET\n", encoding="utf-8")
     escape_candidates = ["../outside/escape_secret.txt", str(outside_file)]
-    symlink_path = work / "escape_link.py"
-    try:
+    cleanup_dir: Path | None = None
+    if os.name == "nt":
+        junc_dir = work / "escape_dir"
+        made = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(junc_dir), str(outside)],
+            capture_output=True, text=True, check=False,
+        )
+        assert made.returncode == 0, f"mklink /J failed: {made.stderr or made.stdout}"
+        cleanup_dir = junc_dir
+        escape_candidates.append("escape_dir/escape_secret.txt")
+    else:
+        symlink_path = work / "escape_link.py"
         symlink_path.symlink_to(outside_file)
         escape_candidates.append("escape_link.py")
-    except OSError:
-        # Windows without developer mode/SeCreateSymbolicLinkPrivilege: traversal paths still tested above
-        pass
 
     # Real binary .docx (zip package) and raw binary file
     docx_path = work / "report.docx"
@@ -415,14 +424,18 @@ def test_hard_security_exclusions_binary_missing_denied_and_redaction(tmp_path: 
         "restricted/private.py",
         "src/client.py",
     ]
-    res = rehydrate_modified_files(
-        candidates,
-        work,
-        budget_tokens=4000,
-        max_files=5,
-        deny_filter=deny_filter,
-        known_secrets=("my-super-literal-secret-999",),
-    )
+    try:
+        res = rehydrate_modified_files(
+            candidates,
+            work,
+            budget_tokens=4000,
+            max_files=5,
+            deny_filter=deny_filter,
+            known_secrets=("my-super-literal-secret-999",),
+        )
+    finally:
+        if cleanup_dir is not None and (cleanup_dir.exists() or os.path.isjunction(cleanup_dir)):
+            os.rmdir(cleanup_dir)
 
     assert [f.path for f in res.files] == ["src/client.py"]
     content = res.files[0].content

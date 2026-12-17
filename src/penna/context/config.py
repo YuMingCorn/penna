@@ -1,15 +1,18 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import math
 import os
 import re
 import shlex
 import sys
+import tempfile
 from dataclasses import MISSING, dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Collection, Iterable, Literal, Mapping, NamedTuple, cast
+from urllib.parse import urlsplit, urlunsplit
 
 from ..config.defaults import float_constant, int_constant
 from ..config.sources import (ENV_SOURCES, JSON_SOURCES, DotenvFile, Resolved, effective_rank, SettingDef, SourceInputs,
@@ -106,22 +109,66 @@ def resolve_model_profile(requested: str, base_url: str, api_key: str, model: st
     return "local" if ip.is_private or ip.is_loopback or ip.is_link_local or shared else "frontier"
 
 
+_BASE_URL_HOST_LABEL = re.compile(r"^[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?$")
+_EXPLICIT_NON_PORT_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:(?!\d+(?:/|$))")
+
+
+def _valid_base_url_host(host: str) -> bool:
+    if not host:
+        return False
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        pass
+    trimmed = host[:-1] if host.endswith(".") and len(host) > 1 else host
+    labels = trimmed.split(".")
+    if any(not lbl for lbl in labels):
+        return False
+    for lbl in labels:
+        try:
+            ascii_lbl = lbl.encode("idna").decode("ascii")
+        except UnicodeError:
+            return False
+        if not _BASE_URL_HOST_LABEL.fullmatch(ascii_lbl):
+            return False
+    return True
+
+
 def normalize_base_url(url: str) -> str:
     """OpenAI 相容服務的位址通常要以 /v1 結尾；只填主機和埠（例如 http://10.0.0.5:8080）時自動補上。"""
-    from urllib.parse import urlsplit, urlunsplit
-
     url = url.replace("\r", "").replace("\n", "").strip().rstrip("/")
     if not url:
         return DEFAULT_BASE_URL
-    if "://" not in url:
+    if "\x00" in url or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in url):
+        raise ValueError(f"base_url 不可包含空白或控制字元：{url!r}")
+    if "://" in url:
+        scheme = url.split("://", 1)[0].lower()
+        if scheme not in ("http", "https"):
+            raise ValueError(f"base_url 必須使用 http:// 或 https://，收到 {url!r}")
+    else:
+        if _EXPLICIT_NON_PORT_SCHEME.match(url):
+            raise ValueError(f"base_url 必須使用 http:// 或 https://，收到 {url!r}")
         url = "http://" + url
-    parts = urlsplit(url)
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError as exc:
+        raise ValueError(f"base_url 格式不正確：{url!r}（{exc}）") from None
+    if parts.scheme.lower() not in ("http", "https"):
+        raise ValueError(f"base_url 必須使用 http:// 或 https://，收到 {url!r}")
+    if port is not None and port < 1:
+        raise ValueError(f"base_url 埠號無效：{url!r}")
+    if not _valid_base_url_host(parts.hostname or ""):
+        raise ValueError(f"base_url 缺少有效主機名稱：{url!r}")
     path = parts.path.rstrip("/")
     if path == "":
         path = "/v1"
     parts = parts._replace(path=path)
     out = urlunsplit(parts).rstrip("/")
-    return out if out not in ("http:", "https:") else DEFAULT_BASE_URL
+    if out in ("http:", "https:"):
+        raise ValueError(f"base_url 缺少有效主機名稱：{url!r}")
+    return out
 
 
 USER_CONFIG_DIR_NAME = ".penna"
@@ -132,8 +179,27 @@ PROJECT_KEY_HASH_CHARS = 16     # 專案鍵尾端的雜湊長度（十六進位�
 PROJECT_MIGRATION_LOCK_SECONDS = 10.0
 
 
+def _safe_home() -> Path | None:
+    try:
+        return Path.home()
+    except (RuntimeError, KeyError, OSError):
+        return None
+
+
 def user_config_dir() -> Path:
-    return Path(os.environ.get(USER_CONFIG_DIR_ENV) or Path.home() / USER_CONFIG_DIR_NAME).expanduser()
+    explicit = os.environ.get(USER_CONFIG_DIR_ENV)
+    if explicit:
+        try:
+            return Path(explicit).expanduser()
+        except (RuntimeError, KeyError, OSError):
+            return Path(explicit)
+    home = _safe_home()
+    if home is not None:
+        return home / USER_CONFIG_DIR_NAME
+    fallback = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA") or os.environ.get("XDG_CONFIG_HOME")
+    if fallback:
+        return Path(fallback) / USER_CONFIG_DIR_NAME
+    return Path(tempfile.gettempdir()) / USER_CONFIG_DIR_NAME
 
 
 def legacy_dirs(workdir: Path) -> list[Path]:
@@ -141,7 +207,9 @@ def legacy_dirs(workdir: Path) -> list[Path]:
     設了 PENNA_HOME 就是你自己指定了位置，不再看 ~/.agent。"""
     found = [Path(workdir) / ".agent"]
     if not os.environ.get(USER_CONFIG_DIR_ENV):
-        found.insert(0, Path.home() / ".agent")
+        home = _safe_home()
+        if home is not None:
+            found.insert(0, home / ".agent")
     return [d for d in dict.fromkeys(found) if d.is_dir()]
 
 
@@ -331,10 +399,19 @@ def dotenv_line(name: str, value: str) -> str:
 def init_user_env(api_key: str = "") -> tuple[Path, bool]:
     """Create ~/.penna/.env holding only the key (private file). An existing file is never touched."""
     path = user_env_path()
-    if path.exists():
+    try:
+        if path.exists():
+            return path, False
+        path.parent.mkdir(parents=True, exist_ok=True, mode=PRIVATE_DIR_MODE)
+    except OSError as exc:
+        raise ValueError(f"無法建立使用者設定目錄 {path.parent}：{exc.strerror or type(exc).__name__}") from exc
+    content = USER_ENV_HEADER + dotenv_line("OPENAI_API_KEY", api_key.strip())
+    try:
+        create_private_text(path, content)
+    except FileExistsError:
         return path, False
-    path.parent.mkdir(parents=True, exist_ok=True, mode=PRIVATE_DIR_MODE)
-    create_private_text(path, USER_ENV_HEADER + dotenv_line("OPENAI_API_KEY", api_key.strip()))
+    except OSError as exc:
+        raise ValueError(f"無法建立使用者金鑰檔 {path}：{exc.strerror or type(exc).__name__}") from exc
     return path, True
 
 
@@ -413,7 +490,7 @@ def user_dotenv_file() -> DotenvFile | None:
     path = user_env_path()
     try:
         return DotenvFile("user_env", str(path), _dotenv_values(str(path))) if path.is_file() else None
-    except UnicodeDecodeError:          # 不是 UTF-8：當作沒有這個檔（load_env 會告訴使用者）
+    except (UnicodeDecodeError, OSError, ValueError):          # 無法讀取或不是 UTF-8：當作沒有這個檔
         return None
 
 
@@ -445,6 +522,7 @@ class LoadedEnv(NamedTuple):
     ignored_names: frozenset[str] = frozenset()
     dotenv: tuple[DotenvFile, ...] = ()
     unreadable: tuple[str, ...] = ()        # 不是 UTF-8、讀不進來而被略過的 .env 檔
+    warnings: tuple[str, ...] = ()          # 個別變數超出環境限制或讀取異常而被略過的警告
 
 
 def _same_file(a: str, b: str) -> bool:
@@ -455,24 +533,46 @@ def _env_name(name: str) -> str:
     return name.upper() if os.name == "nt" else name        # Windows 的環境變數名稱不分大小寫（os.environ 一律大寫）
 
 
+def _warn_env_issue(message: str, warnings_out: list[str] | None = None) -> None:
+    if warnings_out is not None:
+        warnings_out.append(message)
+    try:
+        sys.stderr.write(f"警告：{message}\n")
+    except OSError:
+        pass
+
+
 def _dotenv_values(path: str, *, interpolate: bool = True) -> dict[str, str]:
     from dotenv import dotenv_values
 
     return {_env_name(n): v for n, v in dotenv_values(path, interpolate=interpolate).items() if v is not None}
 
 
-def _load_project_env(path: str) -> frozenset[str]:
-    from dotenv import dotenv_values
-
+def _apply_env_entries(
+    path: str,
+    entries: Iterable[tuple[str, str | None]],
+    warnings_out: list[str] | None = None,
+    *,
+    check_denied: bool = False,
+) -> frozenset[str]:
     ignored: set[str] = set()
-    for name, value in dotenv_values(path, interpolate=False).items():
+    for name, value in entries:
         if value is None or name in os.environ:
             continue
-        if is_project_env_denied(name):
+        if check_denied and is_project_env_denied(name):
             ignored.add(name)
-        else:
+            continue
+        try:
             os.environ[name] = value
+        except (ValueError, OSError) as exc:
+            _warn_env_issue(f"略過 {path} 的環境變數 {name}（{exc}）", warnings_out)
     return frozenset(ignored)
+
+
+def _load_project_env(path: str, warnings_out: list[str] | None = None) -> frozenset[str]:
+    from dotenv import dotenv_values
+
+    return _apply_env_entries(path, dotenv_values(path, interpolate=False).items(), warnings_out, check_denied=True)
 
 
 _INJECTED_ENV: dict[str, str] = {}      # load_env 從 .env 檔複製進 os.environ 的名稱與值（行程內的紀錄）
@@ -499,7 +599,7 @@ def load_env() -> LoadedEnv:
     """Copy .env values into os.environ (project .env first, then ~/.penna/.env, then the packaged one; a real
     variable always stays), and also return each file's own values so each can take its place in the source order."""
     try:
-        from dotenv import find_dotenv, load_dotenv
+        from dotenv import dotenv_values, find_dotenv
     except ImportError:
         return LoadedEnv([], set())
     before = set(os.environ)
@@ -507,31 +607,46 @@ def load_env() -> LoadedEnv:
     project: set[str] = set()
     ignored: frozenset[str] = frozenset()
     unreadable: list[str] = []
+    env_warnings: list[str] = []
     files: list[DotenvFile] = []
     package_env = str(Path(__file__).resolve().parents[1] / ".env")
-    first = find_dotenv(usecwd=True)
-    for path in (first, str(user_env_path()), package_env):
-        if path and Path(path).is_file() and path not in loaded:
-            try:
-                _dotenv_values(path, interpolate=False)
-            except UnicodeDecodeError:           # 不是 UTF-8：整個檔略過，不讓啟動當掉（啟動訊息會點名這個檔）
-                unreadable.append(path)
+    try:
+        first = find_dotenv(usecwd=True)
+    except OSError:
+        first = ""
+    user_env = str(user_env_path())
+    for path in (first, user_env, package_env):
+        if not path or path in loaded:
+            continue
+        try:
+            if not Path(path).is_file():
                 continue
-            seen = set(os.environ)
-            if path == first and not _same_file(path, str(user_env_path())) and not _same_file(path, package_env):
-                ignored = _load_project_env(path)
+            raw_no_interp = _dotenv_values(path, interpolate=False)
+        except (UnicodeDecodeError, OSError, ValueError) as exc:
+            unreadable.append(path)
+            _warn_env_issue(f"略過無法讀取的 .env 檔 {path}（{exc}）", env_warnings)
+            continue
+        seen = set(os.environ)
+        try:
+            if path == first and not _same_file(path, user_env) and not _same_file(path, package_env):
+                ignored = _load_project_env(path, env_warnings)
                 project |= set(os.environ) - seen
-                values = {n: v for n, v in _dotenv_values(path, interpolate=False).items() if not is_project_env_denied(n)}
+                values = {n: v for n, v in raw_no_interp.items() if not is_project_env_denied(n)}
                 files.append(DotenvFile("project_env", path, values))
             else:
-                load_dotenv(path, override=False)
+                entries = dotenv_values(path, interpolate=True).items()
+                _apply_env_entries(path, entries, env_warnings, check_denied=False)
                 if not any(_same_file(path, f.path) for f in files):
-                    files.append(DotenvFile("user_env" if _same_file(path, str(user_env_path())) else "packaged_env",
+                    files.append(DotenvFile("user_env" if _same_file(path, user_env) else "packaged_env",
                                             path, _dotenv_values(path)))
-            loaded.append(path)
+        except (UnicodeDecodeError, OSError, ValueError) as exc:
+            unreadable.append(path)
+            _warn_env_issue(f"略過無法讀取的 .env 檔 {path}（{exc}）", env_warnings)
+            continue
+        loaded.append(path)
     names = set(os.environ) - before
     _INJECTED_ENV.update({n: os.environ[n] for n in names})
-    return LoadedEnv(loaded, names, frozenset(project), ignored, tuple(files), tuple(unreadable))
+    return LoadedEnv(loaded, names, frozenset(project), ignored, tuple(files), tuple(unreadable), tuple(env_warnings))
 
 
 @dataclass

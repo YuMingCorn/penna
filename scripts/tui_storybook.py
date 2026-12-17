@@ -737,7 +737,7 @@ async def _scene_clear_screen(ctx: StoryContext) -> None:
 
 
 async def _scene_activity_modal(ctx: StoryContext) -> None:
-    ctx.screen.echo_prompt("幫我背景跑探索與監控測試，讓我按 Ctrl+G 檢視進度")
+    ctx.screen.echo_prompt("幫我背景跑探索與監控測試，讓我按 Alt+J 檢視進度")
     _wire_idle_status(
         ctx,
         task_bits=[Text("背景執行中", style="cyan")],
@@ -958,8 +958,8 @@ SCENES: tuple[SceneSpec, ...] = (
     ),
     SceneSpec(
         name="activity_modal",
-        title="Item #7/#8: Ctrl+G Modal Background Activity Viewer",
-        description="On-demand Ctrl+G ActivityPanel listing running subagent ('思考中'), shell with attached Monitor Stream, and transient system activities.",
+        title="Item #7/#8: Alt+J Modal Background Activity Viewer",
+        description="On-demand Alt+J ActivityPanel listing running subagent ('思考中'), shell with attached Monitor Stream, and transient system activities.",
         setup=_scene_activity_modal,
     ),
     SceneSpec(

@@ -1225,6 +1225,14 @@ def load_plugin_pack(
         return None, notices
 
     raw_prefix = manifest.get("name")
+    if "name" in manifest and raw_prefix is not None and (not isinstance(raw_prefix, str) or not raw_prefix.strip()):
+        notices.append(PluginNotice(
+            code="error",
+            pack=resolved_root.name,
+            path=manifest_path or resolved_root,
+            message=f"Invalid manifest 'name': expected non-empty string, got {type(raw_prefix).__name__}.",
+            severity="error",
+        ))
     prefix = raw_prefix.strip() if isinstance(raw_prefix, str) and raw_prefix.strip() else resolved_root.name
     if not valid_plugin_prefix(prefix):
         notices.append(PluginNotice(
@@ -1235,6 +1243,24 @@ def load_plugin_pack(
             severity="warning",
         ))
         return None, notices
+
+    for str_field in ("version", "description"):
+        if str_field in manifest and manifest[str_field] is not None and not isinstance(manifest[str_field], str):
+            notices.append(PluginNotice(
+                code="error",
+                pack=prefix,
+                path=manifest_path or resolved_root,
+                message=f"Invalid manifest {str_field!r}: expected string, got {type(manifest[str_field]).__name__}.",
+                severity="error",
+            ))
+    if "author" in manifest and manifest["author"] is not None and not isinstance(manifest["author"], (str, dict)):
+        notices.append(PluginNotice(
+            code="error",
+            pack=prefix,
+            path=manifest_path or resolved_root,
+            message=f"Invalid manifest 'author': expected string or object, got {type(manifest['author']).__name__}.",
+            severity="error",
+        ))
 
     notices.extend(_check_manifest_declared_paths(resolved_root, prefix, manifest))
     exec_notices, has_hooks, has_mcp, hooks_cfg, mcp_cfg = _detect_executable_surfaces(
@@ -1258,9 +1284,9 @@ def load_plugin_pack(
         root=resolved_root,
         source=source,
         plugin_id=plugin_id or prefix,
-        name=str(manifest.get("name") or prefix),
-        version=str(manifest.get("version") or ""),
-        description=str(manifest.get("description") or ""),
+        name=raw_prefix.strip() if isinstance(raw_prefix, str) and raw_prefix.strip() else prefix,
+        version=manifest["version"] if isinstance(manifest.get("version"), str) else "",
+        description=manifest["description"] if isinstance(manifest.get("description"), str) else "",
         manifest_path=manifest_path,
         enabled=enabled,
         removable=removable,
@@ -2117,6 +2143,9 @@ def _install_from_dir(src_root: Path, plugins_dir: Path, *, force: bool) -> Plug
     if pack is None:
         detail = "; ".join(n.message for n in notices) or f"invalid plugin pack at {src_root}"
         raise PluginInstallError(detail)
+    error_notices = [n for n in notices if n.severity == "error"]
+    if error_notices:
+        raise PluginInstallError("; ".join(n.message for n in error_notices))
     if not pack.skills and not pack.agents and pack.manifest_path is None:
         raise PluginInstallError(f"{src_root} does not contain a plugin manifest, skills, commands, or agents")
 
@@ -2317,14 +2346,20 @@ def set_plugin_enabled(prefix: str, enabled: bool, *, home: Path | None = None) 
     """Enable or disable a Plugin Pack in user settings' `disabledPlugins`."""
     from .settings import set_plugin_disabled
 
-    return set_plugin_disabled(prefix, not enabled, home=home)
+    cleaned = str(prefix or "").strip()
+    if not valid_plugin_prefix(cleaned):
+        raise ValueError(f"Invalid plugin prefix: {prefix!r}")
+    return set_plugin_disabled(cleaned, not enabled, home=home)
 
 
 def set_plugin_exec_approved(prefix: str, approved: bool, *, home: Path | None = None) -> list[str]:
     """Approve or revoke bundled hooks/MCP execution for a Plugin Pack in user settings."""
     from .settings import set_plugin_exec_approved as _set_exec_approved
 
-    return _set_exec_approved(prefix, approved, home=home)
+    cleaned = str(prefix or "").strip()
+    if not valid_plugin_prefix(cleaned):
+        raise ValueError(f"Invalid plugin prefix: {prefix!r}")
+    return _set_exec_approved(cleaned, approved, home=home)
 
 
 def remove_plugin_pack(prefix: str, plugins_dir: Path, *, home: Path | None = None) -> bool:

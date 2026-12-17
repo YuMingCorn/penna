@@ -28,7 +28,7 @@ def test_single_question_prints_the_answer_and_sends_exactly_one_request(tmp_pat
     assert request.headers["authorization"] == "Bearer e2e-key"
     assert request.body["model"] == server.model and request.body["stream"] is True
     assert [m["role"] for m in request.messages] == ["system", "user"]
-    assert message_text(request.messages[-1]) == "What is the answer to the ultimate question?"
+    assert message_text(request.messages[-1]).endswith("What is the answer to the ultimate question?")
     assert {"Read", "Write", "Edit", "Bash"} <= set(request.tool_names)
 
 
@@ -81,5 +81,5 @@ def test_full_screen_ui_sends_a_typed_line_to_the_model_and_shows_the_reply(tmp_
             term.wait_for("The scripted reply is rainbow.", 30)
 
             assert len(server.requests) == 1
-            assert message_text(server.requests[0].messages[-1]) == "hello model"
+            assert message_text(server.requests[0].messages[-1]).endswith("hello model")
             assert any("hello model" in line for line in term.screen_lines())

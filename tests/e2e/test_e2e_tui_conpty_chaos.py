@@ -370,7 +370,7 @@ def test_tui_session_history_and_mode_recovery(tmp_path: Path, case: str):
             with open_tui(tmp_path / "work", server, home=home, memory_extraction=False) as term:
                 ask(term, tricky)
                 assert locate(term, "ECHO-OK") is not None, term.dump()
-                assert message_text(server.requests[0].messages_of("user")[-1]) == tricky
+                assert message_text(server.requests[0].messages_of("user")[-1]).endswith(tricky)
 
 
 # ====================================================================================================================

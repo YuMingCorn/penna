@@ -407,13 +407,23 @@ def _with_image_markers(text: str, images: int) -> str:
     return "\n".join(([text] if text else []) + [IMAGE_OMITTED_MARKER] * images)
 
 
+_JSON_CONTROL_ESCAPE_RX = re.compile(r"(?<!\\)((?:\\\\)*)\\u00[0-9a-fA-F]{2}")
+
+
+def _estimate_json(payload: Any) -> int:
+    dumped = json.dumps(payload, ensure_ascii=False)
+    if "\\u00" in dumped:
+        dumped = _JSON_CONTROL_ESCAPE_RX.sub(r"\1?", dumped)
+    return estimate_text(dumped)
+
+
 def _estimate_message(message: dict[str, Any]) -> int:
     content = message.get("content")
     n = image_count(content)
     if n and isinstance(content, list):
         rest = [p for p in content if not _is_image_part(p)]
-        return estimate_text(json.dumps({**message, "content": rest}, ensure_ascii=False)) + 4 + n * int_constant("COMPACT_IMAGE_TOKEN_ESTIMATE")
-    return estimate_text(json.dumps(message, ensure_ascii=False)) + 4
+        return _estimate_json({**message, "content": rest}) + 4 + n * int_constant("COMPACT_IMAGE_TOKEN_ESTIMATE")
+    return _estimate_json(message) + 4
 
 
 def _without_private_keys(message: dict[str, Any]) -> dict[str, Any]:

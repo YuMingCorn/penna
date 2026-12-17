@@ -446,6 +446,12 @@ class _NamedFakeModel(FakeModel):
 
 @pytest.mark.asyncio
 async def test_model_switches_record_setting_changed_in_session_jsonl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+    monkeypatch.setenv("PENNA_HOME", str(fake_home / ".penna"))
+
     session = Session.create(tmp_path, persist=True)
     alpha = _NamedFakeModel("model-alpha", "http://127.0.0.1:8001/v1")
     beta = _NamedFakeModel("model-beta", "http://127.0.0.1:8002/v1")
@@ -460,13 +466,6 @@ async def test_model_switches_record_setting_changed_in_session_jsonl(tmp_path: 
     agent = make_agent(tmp_path, alpha, session=session, model_pool=pool)
     console = Console(file=StringIO(), force_terminal=False)
     app = App(console=console, agent=agent, renderer=Renderer(console))
-
-    # Avoid real network probes in /model use and /model route
-    async def _noop_reprobe(*_args: Any, **_kwargs: Any) -> None:
-        return None
-
-    monkeypatch.setattr("penna.cli.commands._reprobe_node", _noop_reprobe)
-    monkeypatch.setattr("penna.cli.commands._scope_path", lambda _app, scope: tmp_path / f"settings.{scope}.json")
 
     res_use = await cmd_model(app, "use beta")
     assert res_use is not None and not res_use.error

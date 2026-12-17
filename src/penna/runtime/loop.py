@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable, Sequence, TypeVar, assert_never
 
 import httpx
@@ -494,6 +494,7 @@ class TurnRunner:
         self.loop_guard = LoopGuard(LoopGuardConfig.from_guards(agent.config.guards))
         self.compaction_break_stop: str | None = None
         self.loop_break_stop: str | None = None
+        self._unknown_tool_streak: int = 0
         self.started = time.perf_counter()
         self.cp_taken = [False]
         self.cp_label = prompt.strip().splitlines()[0][:60] if prompt.strip() else "turn"
@@ -615,6 +616,7 @@ class TurnRunner:
             ans = await self.can_use_tool(req)
             if ans.allow:
                 self.loop_break_stop = None
+                self._unknown_tool_streak = 0
                 self.loop_guard.reset_progress_on_steering()
                 self.breaker.forget_denials()
                 self._clear_read_ledger()
@@ -1148,6 +1150,20 @@ class TurnRunner:
                 yield self.out(e)
         turn.hook_stop = turn.executor.hook_stop[0] if turn.executor.hook_stop else None
         for c in calls:
+            if self.agent.scope.tools.get(c.name) is None:
+                self._unknown_tool_streak += 1
+                limit = max(3, self.agent.config.repeat_failure_limit)
+                if self._unknown_tool_streak >= limit:
+                    notice = (
+                        f"工具呼叫連續 {self._unknown_tool_streak} 次指定未知工具（最後一次：{c.name!r}），"
+                        "已停止執行以避免空轉。"
+                    )
+                    if c.result is not None:
+                        c.result = replace(c.result, content=f"{c.result.content}\n{notice}")
+                    if self.loop_break_stop is None:
+                        self.loop_break_stop = notice
+            else:
+                self._unknown_tool_streak = 0
             self.session.append(self._tool_message(c))
         self.pending = []
         if turn.executor.loop_break_stop is not None:   # 每個呼叫都已有對應的 tool 訊息，這時才停

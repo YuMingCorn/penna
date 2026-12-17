@@ -60,7 +60,7 @@ def apply_startup_theme() -> None:
         data = json.loads((penna_home() / "settings.json").read_text(encoding="utf-8-sig"))
         block = data.get("config") if isinstance(data, dict) else None
         saved = block.get("theme", "") if isinstance(block, dict) else ""
-    except (OSError, ValueError, RecursionError):
+    except (OSError, RuntimeError, ValueError, RecursionError):
         pass
     startup_theme(saved if isinstance(saved, str) else "")
 
@@ -98,11 +98,28 @@ def _hard_exit(code: int) -> None:
     os._exit(code)
 
 
-def main(argv: list[str], *, boot: BootstrapState) -> None:
-    from .args import parse_args
+def _emit_launch_error(args: argparse.Namespace | None, message: str, *, stop_reason: str = "error") -> None:
+    if args is not None and getattr(args, "prompt", None) is not None and getattr(args, "output_format", "text") != "text":
+        from .render import JsonOutput
 
+        JsonOutput(args.output_format == "stream-json", "").emit_error(message, stop_reason=stop_reason)
+        return
+    from rich.console import Console
+    from rich.text import Text
+
+    Console(highlight=False, stderr=True).print(Text(message, style="red"), soft_wrap=True)
+
+
+def main(argv: list[str], *, boot: BootstrapState) -> None:
+    from .args import parse_args, validate_cli_args
+
+    args: argparse.Namespace | None = None
     try:
         args = parse_args(argv)
+        if (arg_err := validate_cli_args(args)) is not None:
+            code, msg, stop_reason = arg_err
+            _emit_launch_error(args, msg, stop_reason=stop_reason)
+            sys.exit(code)
         apply_startup_theme()
         decision = None
         if not (args.subcommand or args.init) and wants_fullscreen(args):
@@ -135,6 +152,10 @@ def main(argv: list[str], *, boot: BootstrapState) -> None:
         if _has_blocking_non_daemon_threads():
             _hard_exit(130)
         sys.exit(130)
+    except (RuntimeError, OSError) as exc:
+        restore_windows_console()
+        _emit_launch_error(args, f"啟動失敗：{exc}", stop_reason="error")
+        sys.exit(1)
     from .app import main as run_app
 
     boot.mark("app_imported")
@@ -168,19 +189,29 @@ async def run_fullscreen(args: argparse.Namespace, boot: BootstrapState, workdir
 
     screen.on_force_exit = _abort_startup
     screen_task = asyncio.create_task(screen.run())
+    rc = 1
     try:
         await asyncio.wait({drawn, screen_task}, return_when=asyncio.FIRST_COMPLETED)
         if not drawn.done():
-            return 130 if startup_aborted or screen.forced_exit_requested else 1
+            rc = 130 if startup_aborted or screen.forced_exit_requested else 1
+            return rc
         app = await asyncio.to_thread(_import_app)
         boot.mark("app_imported")
         from .commands import COMMANDS
 
         screen.set_commands([(c.name, c.desc) for c in COMMANDS])
         console = screen.console
-        built = await asyncio.to_thread(app.try_build, args, console)
+        try:
+            built = await asyncio.to_thread(app.try_build, args, console)
+        except (RuntimeError, OSError) as exc:
+            from rich.text import Text
+
+            console.print(Text(f"啟動失敗：{exc}", style="red"), soft_wrap=True)
+            rc = 1
+            return rc
         if built is None:
-            return 2
+            rc = 2
+            return rc
         boot.mark("agent_built")
         agent, cfg = built
         from .commands import all_slash_commands
@@ -188,15 +219,17 @@ async def run_fullscreen(args: argparse.Namespace, boot: BootstrapState, workdir
 
         screen.set_commands(all_slash_commands(agent.services.project))
         screen.set_history(make_history())
-        return await app.run_session(args, boot, console, agent, cfg, screen=screen)
+        rc = await app.run_session(args, boot, console, agent, cfg, screen=screen)
+        return rc
     except asyncio.CancelledError:
         if not (startup_aborted or screen.forced_exit_requested):
             raise
         if main_task is not None:
             main_task.uncancel()
-        return 130
+        rc = 130
+        return rc
     finally:
-        if startup_aborted or screen.forced_exit_requested:
+        if startup_aborted or screen.forced_exit_requested or rc == 130:
             screen.restore_terminal_now(replay=True)
             screen.close()
             try:

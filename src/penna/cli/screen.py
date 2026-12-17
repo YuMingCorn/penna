@@ -36,10 +36,10 @@ from ..config.defaults import int_constant
 from ..utils.humanize import format_duration
 from . import keymap as _keymap
 from .history import mask_command_secrets
-from .keymap import (ACTIVITY_VIEWER_KEY, ESC_TIMEOUT_S, KITTY_KEYS_OFF, KITTY_KEYS_ON, SCREEN_ACTION_SHORTCUTS,
-                     add_ignore_alt_chords, add_prompt_bindings, add_screen_action_bindings, caret_point, caret_window,
-                     delete_selection, focus_window, hidden_field, install_vt_parser_guard, menu_open,
-                     set_unhandled_key_hook, strip_continuation)
+from .keymap import (ACTIVITY_VIEWER_KEY, ACTIVITY_VIEWER_LABEL, ESC_TIMEOUT_S, KITTY_KEYS_OFF, KITTY_KEYS_ON,
+                     SCREEN_ACTION_SHORTCUTS, add_ignore_alt_chords, add_prompt_bindings, add_screen_action_bindings,
+                     caret_point, caret_window, delete_selection, focus_window, hidden_field, install_vt_parser_guard,
+                     menu_open, set_unhandled_key_hook, strip_continuation)
 from .term import (DECRQM_SYNC, SyncOutput, flag_cells, flush_stdio, is_vt_output, parse_sync_reply,
                    replay_text, set_flag_cells, split_raw_lines, supports_sync, sync_override)
 from .theme import current_theme
@@ -1167,7 +1167,7 @@ class FullScreen:
         initial_id: str | None = None,
         initial_subview: str = "list",
     ) -> bool:
-        """Ctrl+G（或底部面板 Enter/→）：開啟背景活動檢視器（單一模態，內建清單／詳情子檢視，不巢狀開面板）。"""
+        """Alt+J（或底部面板 Enter/→）：開啟背景活動檢視器（單一模態，內建清單／詳情子檢視，不巢狀開面板）。"""
         if self.panel is not None or self.on_open_activity_viewer is None:
             return False
         cb = self.on_open_activity_viewer
@@ -1604,7 +1604,7 @@ class FullScreen:
             from rich.text import Text
 
             ids = "、".join(promoted)
-            self.notice = f"已將前景子代理轉為背景：{ids}（Ctrl+G 開啟背景活動檢視）"
+            self.notice = f"已將前景子代理轉為背景：{ids}（{ACTIVITY_VIEWER_LABEL} 開啟背景活動檢視）"
             self.console.print(Text(f"· 已將前景子代理轉為背景：{ids}", style="cyan"), soft_wrap=True)
         else:
             self.notice = "目前沒有執行中的前景子代理"
@@ -1959,7 +1959,7 @@ class FullScreen:
             empty_input=empty_box & ~in_footer,
         )
 
-        @kb.add(ACTIVITY_VIEWER_KEY, filter=composing)
+        @kb.add(*ACTIVITY_VIEWER_KEY, filter=composing)
         def _open_activity_viewer(event):
             self.open_activity_viewer()
 
@@ -2054,8 +2054,9 @@ class FullScreen:
 
         for cancel_key in ("escape", "enter", "c-d", "up", "down", "left", "right",
                            "tab", "s-tab", "pageup", "pagedown", "c-home", "c-end",
-                           "backspace", "delete", "c-o", "c-t", "c-l", "c-b", "c-g", "f2", "f3", "f4"):
-            @kb.add(cancel_key, filter=confirming_exit & ~shutting_down, eager=True)
+                           "backspace", "delete", "c-o", "c-t", "c-l", "c-b", ACTIVITY_VIEWER_KEY, "f2", "f3", "f4"):
+            keys = cancel_key if isinstance(cancel_key, tuple) else (cancel_key,)
+            @kb.add(*keys, filter=confirming_exit & ~shutting_down, eager=True)
             def _confirm_exit_cancel(event):
                 _cancel_exit()
 

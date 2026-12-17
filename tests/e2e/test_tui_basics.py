@@ -25,7 +25,8 @@ def test_a_prompt_reaches_the_model_and_the_reply_and_history_count_show_on_scre
             ask(term, "hello model")
 
             assert locate(term, "The scripted reply is rainbow.") is not None, term.dump()
-            assert [message_text(m) for m in server.requests[0].messages_of("user")] == ["hello model"]
+            user_texts = [message_text(m) for m in server.requests[0].messages_of("user")]
+            assert len(user_texts) == 1 and user_texts[0].endswith("hello model")
             assert history_tally(term) == "1/1 history", term.dump()      # the prompt joined the ↑ history
 
 

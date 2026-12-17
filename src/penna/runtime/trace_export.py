@@ -11,12 +11,42 @@ messages 是那次實際送出的請求（系統提示 + 訊息）再加上模�
 from __future__ import annotations
 
 import json
+import re
+import sys
 from pathlib import Path
 from typing import Any, Iterator
 
+from ..utils.redact import redact
+
+_SHA_RE = re.compile(r"^[0-9a-fA-F]{8,64}$")
+
+
+def _valid_sha(raw: Any) -> str:
+    if not isinstance(raw, str) or not _SHA_RE.fullmatch(raw):
+        raise ValueError(f"invalid trace sha: {raw!r}")
+    return raw
+
+
+def _safe_path(root: Path, rel: str) -> Path:
+    root_resolved = root.resolve()
+    target = (root_resolved / rel).resolve()
+    if not target.is_relative_to(root_resolved):
+        raise ValueError(f"trace path escapes root: {rel!r}")
+    return target
+
+
+def _redact_value(value: Any) -> Any:
+    if isinstance(value, str):
+        return redact(value)
+    if isinstance(value, list):
+        return [_redact_value(item) for item in value]
+    if isinstance(value, dict):
+        return {(_redact_value(k) if isinstance(k, str) else k): _redact_value(v) for k, v in value.items()}
+    return value
+
 
 def _load(root: Path, rel: str) -> Any:
-    return json.loads((root / rel).read_text(encoding="utf-8", errors="surrogatepass"))
+    return json.loads(_safe_path(root, rel).read_text(encoding="utf-8", errors="surrogatepass"))
 
 
 def run_dirs(path: Path) -> list[Path]:
@@ -29,12 +59,28 @@ def run_dirs(path: Path) -> list[Path]:
 
 def samples(root: Path, *, agents: str = "lead", include_errors: bool = False) -> Iterator[dict[str, Any]]:
     """一個 run 目錄裡的訓練樣本。agents：lead（只要主 agent）或 all（子 agent 也要）。"""
-    manifest = _load(root, "manifest.json") if (root / "manifest.json").is_file() else {}
-    for line in (root / "events.jsonl").read_bytes().split(b"\n"):
+    root_resolved = root.resolve()
+    manifest: dict[str, Any] = {}
+    if (root_resolved / "manifest.json").is_file():
+        try:
+            loaded_manifest = _load(root_resolved, "manifest.json")
+            if isinstance(loaded_manifest, dict):
+                manifest = loaded_manifest
+        except (OSError, ValueError, RecursionError):
+            manifest = {}
+    try:
+        raw_events = _safe_path(root_resolved, "events.jsonl").read_bytes()
+    except (OSError, ValueError):
+        return
+    for line in raw_events.split(b"\n"):
+        if not line.strip():
+            continue
         try:
             row = json.loads(line)
         except (ValueError, RecursionError):
             continue                                    # 行程當掉時寫一半的那行
+        if not isinstance(row, dict):
+            continue
         if row.get("type") != "model_call" or row.get("role") != "turn":
             continue
         if agents == "lead" and row.get("agent") != "lead":
@@ -42,20 +88,35 @@ def samples(root: Path, *, agents: str = "lead", include_errors: bool = False) -
         failed = row.get("error", "") != ""
         if not isinstance(row.get("response_sha"), str) or (failed and not include_errors):
             continue
+        msg_shas = row.get("message_shas")
+        if not isinstance(msg_shas, list):
+            continue
         try:
-            system = (root / "prompts" / f"{row['prompt_sha']}.txt").read_text(encoding="utf-8", errors="surrogatepass")
-            messages = [{"role": "system", "content": system}] if system else []
-            messages += [{k: v for k, v in _load(root, f"messages/{sha}.json").items() if not k.startswith("_")}
-                         for sha in row["message_shas"]]
-            messages.append(_load(root, f"messages/{row['response_sha']}.json"))
-            tools = _load(root, f"tools/{row['tools_sha']}.json")
-        except (OSError, ValueError, KeyError, RecursionError):
+            prompt_sha = _valid_sha(row.get("prompt_sha"))
+            valid_msg_shas = [_valid_sha(sha) for sha in msg_shas]
+            response_sha = _valid_sha(row.get("response_sha"))
+            tools_sha = _valid_sha(row.get("tools_sha"))
+            system = _safe_path(root_resolved, f"prompts/{prompt_sha}.txt").read_text(
+                encoding="utf-8", errors="surrogatepass"
+            )
+            messages: list[dict[str, Any]] = [{"role": "system", "content": system}] if system else []
+            for sha in valid_msg_shas:
+                msg = _load(root_resolved, f"messages/{sha}.json")
+                if not isinstance(msg, dict):
+                    raise ValueError("trace message must be a JSON object")
+                messages.append({k: v for k, v in msg.items() if not k.startswith("_")})
+            resp_msg = _load(root_resolved, f"messages/{response_sha}.json")
+            if not isinstance(resp_msg, dict):
+                raise ValueError("trace response must be a JSON object")
+            messages.append(resp_msg)
+            tools = _load(root_resolved, f"tools/{tools_sha}.json")
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
             continue
         meta = {"run_id": manifest.get("run_id", root.name), "seq": row.get("seq"), "agent": row.get("agent"),
                 "model": row.get("model"), "node": row.get("node", ""), "finish": row.get("finish"),
                 "usage": row.get("usage") or {}, "restarts": row.get("restarts", 0), "error": row.get("error", ""),
                 "sampling": row.get("sampling") or {}, "harness_version": manifest.get("harness_version", "")}
-        yield {"messages": messages, "tools": tools, "meta": meta}
+        yield _redact_value({"messages": messages, "tools": tools, "meta": meta})
 
 
 def export(path: Path, out: Path, *, agents: str = "lead", include_errors: bool = False) -> int:
@@ -80,9 +141,13 @@ def main(argv: list[str]) -> int:
     p.add_argument("--agents", choices=("lead", "all"), default="lead", help="lead：只要主 agent；all：子 agent 也要")
     p.add_argument("--include-errors", action="store_true", help="連出錯的呼叫也匯出（meta.error 標出）")
     a = p.parse_args(argv)
-    if not run_dirs(Path(a.path)):
-        print(f"找不到 trace：{a.path}（要有 events.jsonl 的目錄，或它的上一層）")
+    try:
+        if not run_dirs(Path(a.path)):
+            print(f"找不到 trace：{a.path}（要有 events.jsonl 的目錄，或它的上一層）")
+            return 1
+        n = export(Path(a.path), Path(a.output), agents=a.agents, include_errors=a.include_errors)
+    except OSError as exc:
+        print(f"無法匯出 trace 到 {a.output}：{exc}", file=sys.stderr)
         return 1
-    n = export(Path(a.path), Path(a.output), agents=a.agents, include_errors=a.include_errors)
     print(f"已匯出 {n} 筆到 {a.output}")
     return 0

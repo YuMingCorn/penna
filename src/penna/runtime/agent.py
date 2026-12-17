@@ -1019,6 +1019,7 @@ class Agent:
                     context_tokens=self.window_tokens(),
                     include_skills=scope.include_skills,
                     include_memory=scope.include_memory,
+                    memory_read_only=cfg.memory_read_only,
                 )
         if scope.system_prompt_extra.strip():
             blocks.append(Block("額外上下文（system_prompt_extra）", scope.system_prompt_extra.strip()))

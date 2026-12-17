@@ -275,7 +275,7 @@ class AgentRegistry:
     def snapshot(self, now: float | None = None, *, pause_eviction: bool = False) -> list[AgentRow]:
         """now 是 time.monotonic()。main 在最前面，其餘依開始時間排序；
         長任務完成／停止／失敗超過 DONE_VISIBLE_S（10 秒）自動淡出，短促系統活動超過 3 秒不回傳；
-        pause_eviction=True 時（例如 Ctrl+G 檢視器開啟中）暫停自動淡出。"""
+        pause_eviction=True 時（例如 Alt+J 檢視器開啟中）暫停自動淡出。"""
         now = time.monotonic() if now is None else now
         for entry in list(self._entries.values()):
             if entry.status in ACTIVE_STATUSES and entry.ended is not None and (status := entry.ended()) is not None:

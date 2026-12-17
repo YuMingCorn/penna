@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+from pathlib import Path
 import sys
 
 from .. import __version__
@@ -11,12 +13,92 @@ if TYPE_CHECKING:
 
 SUBCOMMANDS = {"config": "/config", "skills": "/skills", "plugin": "/plugins", "plugins": "/plugins"}
 OUTPUT_FORMATS = ("text", "json", "stream-json")
+_EFFORT_VALUES = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+_MAX_FLAG_ECHO_CHARS = 80
 
 
 _GLOBAL_VALUE_FLAGS = frozenset({
     "--workdir", "--mode", "--base-url", "--model", "--effort",
     "--api-key", "--resume", "--output-format", "-p", "--print",
 })
+
+
+def truncate_flag_value(value: str, limit: int = _MAX_FLAG_ECHO_CHARS) -> str:
+    if len(value) <= limit:
+        return value
+    return value[: max(1, limit - 3)] + "..."
+
+
+def _before_double_dash(tokens: list[str]) -> list[str]:
+    try:
+        return tokens[:tokens.index("--")]
+    except ValueError:
+        return tokens
+
+
+def _subcommand_help_text(name: str) -> str:
+    if name == "config":
+        return (
+            "用法：penna [--workdir 目錄] [--trust] config [list | get <鍵> | set <鍵> <值> [--scope user|project|local] "
+            "| reset <鍵> [--scope user|project|local] | reload]\n\n"
+            "說明：檢視或修改 Penna 設定（不連線模型）。\n"
+            "子指令：\n"
+            "  list              列出所有可調整的設定與目前來源\n"
+            "  get <鍵>          檢視單一設定的值與被覆寫的來源\n"
+            "  set <鍵> <值>     寫入設定（預設 --scope user；可選 user/project/local）\n"
+            "  reset <鍵>        還原設定為預設值或從指定範圍移除\n"
+            "  reload            重新讀取設定檔\n"
+        )
+    if name == "skills":
+        return (
+            "用法：penna [--workdir 目錄] [--trust] skills [名稱 | add <來源> [名稱…] [--scope user|project] [--force] "
+            "| remove <名稱> [--scope user|project]]\n\n"
+            "說明：列出、檢視、安裝或移除 Skill（不連線模型）。\n"
+        )
+    if name in ("plugin", "plugins"):
+        prog = f"penna {name}"
+        return (
+            f"用法：{prog} [--workdir 目錄] [--trust] [list | add|install <來源> [--scope user|project] [--force] "
+            "| remove|rm|uninstall <前綴> | enable <前綴> | disable <前綴> | trust <前綴> | untrust <前綴> "
+            "| marketplace <list|add|remove>]\n\n"
+            "說明：管理 Plugin Packs 與 Marketplace（不連線模型；penna plugin 與 penna plugins 完全等價）。\n"
+        )
+    if name == "setup":
+        return (
+            "用法：penna setup [--base-url 網址] [--model 名稱] [--api-key 金鑰]\n"
+            "      penna --init [--base-url 網址] [--model 名稱] [--api-key 金鑰]\n\n"
+            "說明：建立或更新 ~/.penna/settings.json（含預設值與 default 模型節點）與 ~/.penna/.env 後結束。\n"
+        )
+    if name == "trace":
+        return (
+            "用法：penna trace export <目錄> -o <out.jsonl> [--agents lead|all] [--include-errors]\n\n"
+            "說明：將對話與模型呼叫 trace 匯出為訓練用 JSONL。\n"
+        )
+    return ""
+
+
+def _maybe_exit_subcommand_help(raw: list[str]) -> None:
+    head_tokens = _before_double_dash(raw)
+    if head_tokens and head_tokens[0].lower() in ("setup", "trace"):
+        if "-h" in head_tokens[1:] or "--help" in head_tokens[1:]:
+            print(_subcommand_help_text(head_tokens[0].lower()), end="", flush=True)
+            raise SystemExit(0)
+    sub_idx = _find_subcommand_index(raw)
+    if sub_idx is None:
+        return
+    sub_name = raw[sub_idx].lower()
+    tail = _before_double_dash(raw[sub_idx + 1:])
+    is_set_value_help = (
+        sub_name == "config"
+        and len(tail) >= 3
+        and tail[0].lower() == "set"
+        and tail[2] in ("-h", "--help")
+        and "-h" not in tail[:2]
+        and "--help" not in tail[:2]
+    )
+    if ("-h" in tail or "--help" in tail) and not is_set_value_help:
+        print(_subcommand_help_text(sub_name), end="", flush=True)
+        raise SystemExit(0)
 
 
 def _find_subcommand_index(raw: list[str]) -> int | None:
@@ -35,19 +117,80 @@ def _find_subcommand_index(raw: list[str]) -> int | None:
     return None
 
 
+def _has_tui_conflict(tokens: list[str]) -> bool:
+    seen_tui = False
+    seen_no_tui = False
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "--":
+            break
+        if tok in _GLOBAL_VALUE_FLAGS:
+            i += 2
+            continue
+        if tok == "--tui":
+            seen_tui = True
+        elif tok == "--no-tui":
+            seen_no_tui = True
+        i += 1
+    return seen_tui and seen_no_tui
+
+
+def validate_cli_args(args: argparse.Namespace) -> tuple[int, str, str] | None:
+    """Validate CLI flag conflicts, --workdir existence/type, and --effort before startup side effects."""
+    if getattr(args, "_tui_conflict", False):
+        return 2, "--tui 與 --no-tui 不能同時使用。", "invalid_input"
+    if getattr(args, "cont", False) and getattr(args, "resume", None) is not None:
+        return 2, "--continue 與 --resume 不能同時使用。", "invalid_input"
+    if getattr(args, "init", False) and (
+        getattr(args, "prompt", None) is not None
+        or getattr(args, "cont", False)
+        or getattr(args, "resume", None) is not None
+    ):
+        return 2, "--init / setup 不能與 -p、--continue 或 --resume 同時使用。", "invalid_input"
+    raw_wd = getattr(args, "workdir", None)
+    if raw_wd is not None:
+        raw_wd_s = str(raw_wd)
+        if not raw_wd_s.strip() or "\x00" in raw_wd_s:
+            return 2, "工作目錄（--workdir）不可為空或包含無效字元。", "invalid_input"
+        try:
+            wd = Path(raw_wd_s).expanduser()
+            exists = wd.exists()
+            is_dir = wd.is_dir() if exists else False
+        except RuntimeError as exc:
+            return 1, f"無法解析工作目錄 {truncate_flag_value(raw_wd_s)!r}：{exc}", "error"
+        except OSError as exc:
+            return 2, f"工作目錄路徑無效 {truncate_flag_value(raw_wd_s)!r}：{exc}", "invalid_input"
+        if not exists:
+            return 2, f"工作目錄不存在：{wd}", "invalid_input"
+        if not is_dir:
+            return 2, f"工作目錄必須是資料夾，不能是檔案：{wd}", "invalid_input"
+    raw_eff = getattr(args, "effort", None)
+    if raw_eff is not None:
+        raw_eff_s = str(raw_eff)
+        if "\x00" in raw_eff_s:
+            return 2, "effort 不可包含 NUL 字元", "invalid_input"
+        eff = raw_eff_s.strip().lower()
+        if eff and eff not in _EFFORT_VALUES:
+            preview = truncate_flag_value(raw_eff_s.strip())
+            return 2, f"effort 必須是 {', '.join(_EFFORT_VALUES)} 之一，收到 {preview!r}", "invalid_input"
+    return None
+
+
 def parse_args(argv=None) -> argparse.Namespace:
     import argparse
 
     raw = list(sys.argv[1:] if argv is None else argv)
+    _maybe_exit_subcommand_help(raw)
     if raw and raw[0].lower() == "setup":
         raw = ["--init", *raw[1:]]
     p = argparse.ArgumentParser(
         prog="penna", description="penna 本地通用終端 agent（在目前目錄工作）",
         epilog="子指令（不連線模型）：penna setup　penna config [list|get|set|reset] …　"
                "penna skills [名稱|add <來源> [名稱…]|remove <名稱>]　"
-               "penna plugin [list|add <來源>|remove <前綴>]　"
+               "penna plugin|plugins [list|add|install <來源>|remove <前綴>]　"
                "penna trace export <目錄> -o out.jsonl（trace 轉訓練資料）")
-    p.set_defaults(subcommand="")
+    p.set_defaults(subcommand="", _tui_conflict=False)
     p.add_argument("--version", action="version", version=f"penna {__version__}")
     p.add_argument("--init", action="store_true",
                    help="同 penna setup：建立使用者設定檔 ~/.penna/settings.json（每個設定與常數的預設值）與金鑰檔 ~/.penna/.env 後結束；"
@@ -73,6 +216,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     if sub_idx is not None:
         sub_name = raw[sub_idx].lower()
         ns = p.parse_args(raw[:sub_idx])
+        ns._tui_conflict = _has_tui_conflict(raw[:sub_idx])
         rest, it = [], iter(raw[sub_idx + 1:])
         for a in it:
             is_config_set_value = (
@@ -83,7 +227,10 @@ def parse_args(argv=None) -> argparse.Namespace:
             if not is_config_set_value and a == "--trust":
                 ns.trust = True
             elif not is_config_set_value and a == "--workdir":
-                ns.workdir = next(it, None)
+                try:
+                    ns.workdir = next(it)
+                except StopIteration:
+                    p.error("argument --workdir: expected one argument")
             elif not is_config_set_value and a.startswith("--workdir="):
                 ns.workdir = a.split("=", 1)[1]
             else:
@@ -100,4 +247,6 @@ def parse_args(argv=None) -> argparse.Namespace:
 
         ns.subcommand = " ".join([SUBCOMMANDS[sub_name], *(_q(a) for a in rest)])
         return ns
-    return p.parse_args(raw)
+    ns = p.parse_args(raw)
+    ns._tui_conflict = _has_tui_conflict(raw)
+    return ns

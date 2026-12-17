@@ -1,6 +1,6 @@
 """輸入框下方（狀態列之下）的長任務即時面板：只顯示主代理與長駐背景工作（Background Subagent、Background Shell Job、Monitor）。
 
-短促系統活動（memory、classifier、recall、hook、summary）留在單行狀態列與 Ctrl+G 檢視器，不進入底部面板。
+短促系統活動（memory、classifier、recall、hook、summary）留在單行狀態列與 Alt+J 檢視器，不進入底部面板。
 FooterHysteresis 管理終態 5 秒 TTL 退場與可選高度保留（預設 0 秒直接移除並自動收合），純函式與狀態皆由呼叫端注入時脈。"""
 from __future__ import annotations
 

@@ -155,8 +155,8 @@ def _endpoint_from_dict(d: dict[str, Any], problems: list[str]) -> str:
         return ""
     port = d.get("port")
     if port:
-        parts = urlsplit(raw if "://" in raw else f"http://{raw}")
         try:
+            parts = urlsplit(raw if "://" in raw else f"http://{raw}")
             want, have = int(str(port).strip()), parts.port
         except ValueError:
             problems.append(f"port {port!r} 或 base_url 裡的埠不是有效的埠號，port 已忽略")
@@ -165,7 +165,11 @@ def _endpoint_from_dict(d: dict[str, Any], problems: list[str]) -> str:
                 raw = parts._replace(netloc=f"{parts.netloc.rstrip(':')}:{want}").geturl()
             elif have != want:
                 problems.append(f"port {want} 與 base_url 裡的埠 {have} 不一致，採用 base_url 裡的 {have}")
-    return normalize_base_url(raw)
+    try:
+        return normalize_base_url(raw)
+    except ValueError as e:
+        problems.append(str(e))
+        return ""
 
 
 def _merge_mcp_servers(s: Settings, raw: Any) -> None:
@@ -276,10 +280,18 @@ def _read_layer(s: Settings, data: dict[str, Any], path: Path, scope: str, workd
         s.config.pop("permission_mode", None)       # 較低層 config 區塊的 permission_mode 不再生效
         s.config_scopes["permission_mode"] = scope
         s.layers.setdefault(scope, {})["permission_mode"] = s.default_mode
-    if data.get("hooks"):
-        s.hooks.append((str(path), data["hooks"]))
-    if "postEditChecks" in data:
-        s.post_edit_checks.append((str(path), data["postEditChecks"]))
+    raw_hooks = data.get("hooks")
+    if raw_hooks is not None:
+        if isinstance(raw_hooks, dict):
+            if raw_hooks:
+                s.hooks.append((str(path), raw_hooks))
+        else:
+            s.errors.append(f"{path}: hooks 必須是 JSON 物件")
+    if "postEditChecks" in data and data["postEditChecks"] is not None:
+        if isinstance(data["postEditChecks"], list):
+            s.post_edit_checks.append((str(path), data["postEditChecks"]))
+        else:
+            s.errors.append(f"{path}: postEditChecks 必須是清單")
     for key in _MEMORY_DIRECTORY_KEYS:
         if key in data:
             _read_memory_directory(s, data[key], path, scope, key)
@@ -305,6 +317,8 @@ def _read_layer(s: Settings, data: dict[str, Any], path: Path, scope: str, workd
     elif raw_skill_paths is not None:
         s.errors.append(f"{path}: skillPaths 必須是路徑清單")
     raw_model = data.get("model")
+    if raw_model is not None and not isinstance(raw_model, (dict, str)):
+        s.errors.append(f"{path}: model 必須是 JSON 物件或模型名稱字串")
     model_block = raw_model if isinstance(raw_model, dict) else {}
     for src in (data, model_block):
         problems: list[str] = []
@@ -344,6 +358,8 @@ def _read_layer(s: Settings, data: dict[str, Any], path: Path, scope: str, workd
         else:
             s.errors.append(f"{path}: llmJudgesEnabled 必須是布林值")
     raw_models = data.get("models")
+    if raw_models is not None and not isinstance(raw_models, dict):
+        s.errors.append(f"{path}: models 必須是 JSON 物件")
     models_block = raw_models if isinstance(raw_models, dict) else {}
     raw_nodes = models_block.get("nodes")
     if isinstance(raw_nodes, dict):
@@ -365,6 +381,9 @@ def _read_layer(s: Settings, data: dict[str, Any], path: Path, scope: str, workd
     raw_fb = models_block.get("fallback_order")
     if isinstance(raw_fb, list):
         s.fallback_order = [str(x).strip() for x in raw_fb if str(x or "").strip()]
+    for mcp_key in ("mcpServers", "mcp_servers"):
+        if mcp_key in data and data[mcp_key] is not None and not isinstance(data[mcp_key], dict):
+            s.errors.append(f"{path}: {mcp_key} 必須是 JSON 物件")
     _merge_mcp_servers(s, data.get("mcpServers") or data.get("mcp_servers"))
 
 
@@ -569,28 +588,94 @@ def local_settings_path(workdir: Path) -> Path:
 LOCAL_SETTINGS_LOCK_SECONDS = 10
 
 
+_DICT_TOP_LEVEL_KEYS = ("config", "constants", "hooks", "models", "mcpServers", "mcp_servers")
+_LIST_TOP_LEVEL_KEYS = ("postEditChecks", "skillPaths", "pluginPaths", "disabledPlugins", "approvedPluginExec")
+_STR_TOP_LEVEL_KEYS = ("autoMemoryDirectory", "userMemoryDirectory")
+
+
+def _validate_settings_schema(data: dict[str, Any], path: Path) -> None:
+    perms = data.get("permissions")
+    if perms is not None:
+        if not isinstance(perms, dict):
+            raise SettingsFormatError(f"{path}: permissions 必須是 JSON 物件")
+        for key in ("allow", "ask", "deny"):
+            val = perms.get(key)
+            if val is not None:
+                if not isinstance(val, list) or any(not isinstance(item, str) for item in val):
+                    raise SettingsFormatError(f"{path}: permissions.{key} 必須是字串清單")
+        default_mode = perms.get("defaultMode")
+        if default_mode is not None and not isinstance(default_mode, str):
+            raise SettingsFormatError(f"{path}: permissions.defaultMode 必須是字串")
+    for key in _DICT_TOP_LEVEL_KEYS:
+        val = data.get(key)
+        if val is not None and not isinstance(val, dict):
+            raise SettingsFormatError(f"{path}: {key} 必須是 JSON 物件")
+    for key in _LIST_TOP_LEVEL_KEYS:
+        val = data.get(key)
+        if val is not None and not isinstance(val, list):
+            raise SettingsFormatError(f"{path}: {key} 必須是清單")
+    for key in _STR_TOP_LEVEL_KEYS:
+        val = data.get(key)
+        if val is not None and not isinstance(val, str):
+            raise SettingsFormatError(f"{path}: {key} 必須是字串")
+    model = data.get("model")
+    if model is not None and not isinstance(model, (dict, str)):
+        raise SettingsFormatError(f"{path}: model 必須是 JSON 物件或字串")
+    models = data.get("models")
+    if isinstance(models, dict):
+        for subkey in ("nodes", "routing", "sampling"):
+            subval = models.get(subkey)
+            if subval is not None and not isinstance(subval, dict):
+                raise SettingsFormatError(f"{path}: models.{subkey} 必須是 JSON 物件")
+        fb = models.get("fallback_order")
+        if fb is not None and not isinstance(fb, list):
+            raise SettingsFormatError(f"{path}: models.fallback_order 必須是清單")
+    judges = data.get("llmJudgesEnabled")
+    if judges is not None and not isinstance(judges, bool):
+        raise SettingsFormatError(f"{path}: llmJudgesEnabled 必須是布林值")
+
+
+def _read_strict_settings_dict(path: Path) -> dict[str, Any]:
+    try:
+        data = _read_json(path)
+    except RecursionError as exc:
+        raise SettingsFormatError(f"{path}: JSON 巢狀層數太深") from exc
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise SettingsFormatError(f"{path}: 不是有效的 JSON 設定檔（{exc}）") from exc
+    if not isinstance(data, dict):
+        raise SettingsFormatError(f"{path}: 設定檔根節點必須是 JSON 物件")
+    _validate_settings_schema(data, path)
+    return data
+
+
 def _write_local_json(path: Path, mutate: Callable[[dict[str, Any]], bool],
-                      after: Callable[[], None] | None = None) -> bool:
+                      after: Callable[[], None] | None = None,
+                      *, strict_existing: bool = False) -> bool:
     """Locked read-modify-write of one settings file. `after` runs inside the lock once the file was written (the
     User file uses it to update its baseline)."""
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         with file_lock(path.with_name(f"{path.name}.lock"), LOCAL_SETTINGS_LOCK_SECONDS):
-            return _mutate_json_file(path, mutate, after)
+            return _mutate_json_file(path, mutate, after, strict_existing=strict_existing)
     except OSError:
         return False
 
 
 def _mutate_json_file(path: Path, mutate: Callable[[dict[str, Any]], bool],
-                      after: Callable[[], None] | None = None) -> bool:
+                      after: Callable[[], None] | None = None,
+                      *, strict_existing: bool = False) -> bool:
     data: dict[str, Any] = {}
     if path.is_file():
-        try:
-            data = json.loads(path.read_text(encoding="utf-8-sig") or "{}")
-        except (OSError, ValueError, RecursionError):
-            return False
-        if not isinstance(data, dict):
-            return False
+        if strict_existing:
+            data = _read_strict_settings_dict(path)
+        else:
+            try:
+                parsed = _read_json(path)
+            except (OSError, ValueError, RecursionError):
+                return False
+            if not isinstance(parsed, dict):
+                return False
+            data = parsed
     if not mutate(data):
         return True
     _replace_with_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
@@ -634,8 +719,11 @@ def add_local_allow(path: Path, rules: list[str]) -> bool:
 
 def save_local_model_settings(path: Path, *, base_url: str | None = None,
                               model: str | None = None, context_tokens: int | None = None,
-                              provider: str | None = None, after: Callable[[], None] | None = None) -> bool:
+                              provider: str | None = None, after: Callable[[], None] | None = None,
+                              strict_existing: bool = False) -> bool:
     from ..context.config import normalize_base_url
+
+    normalized_url = normalize_base_url(base_url) if base_url is not None else None
 
     def _mutate(data: dict[str, Any]) -> bool:
         block = data.get("model")
@@ -643,8 +731,8 @@ def save_local_model_settings(path: Path, *, base_url: str | None = None,
             block = {"name": block} if isinstance(block, str) and block else {}
             data["model"] = block
         changed: list[str] = []
-        if base_url is not None:
-            block["base_url"] = normalize_base_url(base_url)
+        if normalized_url is not None:
+            block["base_url"] = normalized_url
             changed.append("base_url")
         if model is not None:
             block["name"] = model.strip()
@@ -662,7 +750,7 @@ def save_local_model_settings(path: Path, *, base_url: str | None = None,
             if not config:
                 del data["config"]
         return bool(changed)
-    return _write_local_json(path, _mutate, after)
+    return _write_local_json(path, _mutate, after, strict_existing=strict_existing)
 
 
 def save_local_node(path: Path, name: str, node_dict: dict[str, Any]) -> bool:
@@ -995,13 +1083,19 @@ DEFAULT_NODE = "default"
 _LITERAL_KEY_NAMES = ("api_key", "apiKey")
 
 
-def save_endpoint_key(path: Path, key: str, home: Path | None = None) -> bool:
+def save_endpoint_key(path: Path, key: str, home: Path | None = None, *,
+                      strict_existing: bool = False) -> bool:
     """The key of the main endpoint (`/config set api_key`, `/settings api-key`): into ~/.penna/.env as
     PENNA_KEY_DEFAULT, and the `model` block of `path` holds `api_key_env` naming it; the loader turns that into the
     `api_key` of that scope, so the one resolver ranks it. A literal key an older version left in the same file is
     removed. ValueError (never quoting the key) when .env cannot hold the key; False when `path` could not be written."""
     if not key.strip():
         raise ValueError("金鑰不可以是空的；要移除請用 /config reset api_key")
+    if strict_existing and path.is_file():
+        try:
+            _read_strict_settings_dict(path)
+        except OSError:
+            return False
     env_name = node_key_env_name(DEFAULT_NODE)
     try:
         set_user_env_var(env_name, key, home)
@@ -1022,7 +1116,7 @@ def save_endpoint_key(path: Path, key: str, home: Path | None = None) -> bool:
         if data.get("config") == {}:
             del data["config"]
         return True
-    return _write_local_json(path, _mutate)
+    return _write_local_json(path, _mutate, strict_existing=strict_existing)
 
 
 def save_setting(key: str, value: Any, scope: Scope = "local", workdir: Path | None = None,
@@ -1036,13 +1130,13 @@ def save_setting(key: str, value: Any, scope: Scope = "local", workdir: Path | N
         raise ValueError("llm_judges_enabled 只能在使用者設定檔開啟，專案設定只能關閉")
     path = path or settings_path_for_scope(scope, workdir if workdir is not None else Path.cwd(), home)
     if key == "api_key":
-        return save_endpoint_key(path, str(val), home)          # 金鑰不進任何 JSON（Q21）
+        return save_endpoint_key(path, str(val), home, strict_existing=True)  # 金鑰不進任何 JSON（Q21）
     user_path = settings_path_for_scope("user", workdir if workdir is not None else Path.cwd(), home)
     is_user_file = os.path.normcase(os.path.realpath(path)) == os.path.normcase(os.path.realpath(user_path))
     slot = slot_for_setting(key) if is_user_file else None
     after = (lambda: record_explicit(path.parent, [slot.id])) if slot is not None else None   # 你選的值，升級時不動
     if key in _MODEL_BLOCK_KEYS:
-        return save_local_model_settings(path, after=after, **{key: val})
+        return save_local_model_settings(path, after=after, strict_existing=True, **{key: val})
 
     def _mutate(data: dict[str, Any]) -> bool:
         if key == "permission_mode":
@@ -1050,7 +1144,7 @@ def save_setting(key: str, value: Any, scope: Scope = "local", workdir: Path | N
         else:
             _dict_block(data, "config")[key] = val
         return True
-    return _write_local_json(path, _mutate, after)
+    return _write_local_json(path, _mutate, after, strict_existing=True)
 
 
 def _reset_in_scope(path: Path, *, user_slot: tuple[str, Any] | None,
@@ -1155,17 +1249,32 @@ def reset_constant(name: str, scope: Scope = "local", workdir: Path | None = Non
     return _reset_in_scope(path, user_slot=user_slot, mutate=_mutate)
 
 
-def set_plugin_disabled(prefix: str, disabled: bool, *, home: Path | None = None) -> list[str]:
-    """Atomically update user-scope `disabledPlugins` in `~/.penna/settings.json` and return the updated list."""
+def _require_valid_plugin_prefix(prefix: str) -> str:
+    from .plugins import valid_plugin_prefix
+
     cleaned = str(prefix or "").strip()
     if not cleaned:
         raise ValueError("plugin prefix cannot be empty")
+    if not valid_plugin_prefix(cleaned):
+        raise ValueError(f"Invalid plugin prefix: {prefix!r}")
+    return cleaned
+
+
+def _update_user_plugin_list(
+    key: str,
+    prefix: str,
+    add: bool,
+    *,
+    sort_items: bool,
+    home: Path | None = None,
+) -> list[str]:
+    cleaned = _require_valid_plugin_prefix(prefix)
     path = penna_home(home) / "settings.json"
     result: list[str] = []
 
     def _mutate(data: dict[str, Any]) -> bool:
         nonlocal result
-        raw = data.get("disabledPlugins")
+        raw = data.get(key)
         existing: list[str] = []
         seen: set[str] = set()
         if isinstance(raw, list):
@@ -1177,73 +1286,37 @@ def set_plugin_disabled(prefix: str, disabled: bool, *, home: Path | None = None
                         seen.add(fold)
                         existing.append(val)
         target_fold = cleaned.casefold()
-        if disabled:
-            if target_fold not in seen:
-                existing.append(cleaned)
-            updated = sorted(existing, key=str.casefold)
+        if add:
+            updated = existing if target_fold in seen else [*existing, cleaned]
+            if sort_items:
+                updated = sorted(updated, key=str.casefold)
             result = list(updated)
             if raw == updated:
                 return False
-            data["disabledPlugins"] = updated
+            data[key] = updated
             return True
         updated = [x for x in existing if x.casefold() != target_fold]
         result = list(updated)
         if updated:
             if raw == updated:
                 return False
-            data["disabledPlugins"] = updated
+            data[key] = updated
             return True
-        if "disabledPlugins" in data:
-            del data["disabledPlugins"]
+        if key in data:
+            del data[key]
             return True
         return False
 
     if not _write_local_json(path, _mutate):
         raise OSError(f"無法寫入使用者設定檔：{path}")
     return result
+
+
+def set_plugin_disabled(prefix: str, disabled: bool, *, home: Path | None = None) -> list[str]:
+    """Atomically update user-scope `disabledPlugins` in `~/.penna/settings.json` and return the updated list."""
+    return _update_user_plugin_list("disabledPlugins", prefix, disabled, sort_items=True, home=home)
 
 
 def set_plugin_exec_approved(prefix: str, approved: bool, *, home: Path | None = None) -> list[str]:
     """Atomically update user-scope `approvedPluginExec` in `~/.penna/settings.json` (ADR 0013)."""
-    cleaned = str(prefix or "").strip()
-    if not cleaned:
-        raise ValueError("plugin prefix cannot be empty")
-    path = penna_home(home) / "settings.json"
-    result: list[str] = []
-
-    def _mutate(data: dict[str, Any]) -> bool:
-        nonlocal result
-        raw = data.get("approvedPluginExec")
-        existing: list[str] = []
-        seen: set[str] = set()
-        if isinstance(raw, list):
-            for item in raw:
-                if isinstance(item, str) and item.strip():
-                    val = item.strip()
-                    fold = val.casefold()
-                    if fold not in seen:
-                        seen.add(fold)
-                        existing.append(val)
-        target_fold = cleaned.casefold()
-        if approved:
-            updated = existing if target_fold in seen else [*existing, cleaned]
-            result = list(updated)
-            if raw == updated:
-                return False
-            data["approvedPluginExec"] = updated
-            return True
-        updated = [x for x in existing if x.casefold() != target_fold]
-        result = list(updated)
-        if updated:
-            if raw == updated:
-                return False
-            data["approvedPluginExec"] = updated
-            return True
-        if "approvedPluginExec" in data:
-            del data["approvedPluginExec"]
-            return True
-        return False
-
-    if not _write_local_json(path, _mutate):
-        raise OSError(f"無法寫入使用者設定檔：{path}")
-    return result
+    return _update_user_plugin_list("approvedPluginExec", prefix, approved, sort_items=False, home=home)

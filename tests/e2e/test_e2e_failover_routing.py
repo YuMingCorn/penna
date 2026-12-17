@@ -1480,7 +1480,7 @@ def test_e2e_current_date_and_permission_mode_sit_in_tail_mode_blocks(tmp_path: 
     idx_env = sys_prompt.index("<env>")
     idx_user_append = sys_prompt.index("USER_STATIC_ANCHOR")
     idx_proj = sys_prompt.index("PROJECT_STATIC_ANCHOR")
-    assert idx_env < idx_user_append < idx_proj
+    assert idx_user_append < idx_env < idx_proj
     # Volatile date and permission mode must stay out of the frozen system prefix (ADR 0002, 2026-12-17)
     assert "Current date:" not in sys_prompt
     assert f"Permission mode: {mode}" not in sys_prompt

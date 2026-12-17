@@ -138,7 +138,7 @@ CHANGELOG.md                繁體中文版本更新紀錄
 |---|---|---|
 | 模型池與槽位調度 | 全新啟動時模型池為空。`/model` 開啟 `/settings` 的 Models 分頁，提供 5 秒 `GET /models` 健康探測、`llama.cpp` `/slots` 槽位探測與即時原子儲存。`ModelPool.dispatch_auxiliary` 在 `tier1` 與 `tier2` 間依可用槽位調度輔助角色並保留主對話槽位（ADR 0014）。單節點 429 與 5xx 不再多層放大重試，無 `[DONE]` 或 `finish_reason` 的截斷 SSE 串流明確報錯。 | `src/penna/model/pool.py`、`src/penna/model/client.py`、`src/penna/cli/model_panel.py` |
 | 工具、文件與檔案防護 | 單一通用核心註冊內建檔案、Shell、網頁、任務與子代理工具並可選裝 Playwright `Browser`，進階工具透過 `ToolSearch` 按需載入（ADR 0004）。`Read` 唯讀檢視文字、經 chunk/標頭校驗的圖片與文件（PDF、DOCX、XLSX、PPTX，含大小與行數上限）。`Write` 與 `Edit` 強制 SHA-256 防過期覆寫檢查，拒絕 Windows 保留裝置名、NTFS Alternate Data Streams (`:`) 與尾端點空白，且禁止純文字覆寫二進位文件。 | `src/penna/tools/`、`src/penna/tools/mcp.py`、`src/penna/context/prompt.py` |
-| 全螢幕 TUI 與統一面板 | 回合內確認留在主對話流（ADR 0010），`/settings`、`/model`、`/plugins` 與 `/pager` 統一遵守 Unix 鍵盤面板契約（ADR 0009），並導入零抖動固定單行狀態列、遲滯頁尾與按需 `Ctrl+G` `ActivityPanel` 互動視窗（ADR 0018）。權限確認先顯示彩色 diff 或完整指令與工作目錄；背景權限佇列在輸入草稿時改以徽章提示（`Alt+A` 或 `/approve`）。執行中按 `Enter` 排入下一回合邊界，`Esc` 立即中斷並終止 Windows 子行程樹，雙擊 `Esc` 或 `/rewind` 雙軸還原對話與檔案，`!` 執行本機 Shell 指令。 | `src/penna/cli/screen.py`、`src/penna/cli/activity_panel.py`、`src/penna/cli/agent_panel.py`、`src/penna/cli/panel.py`、`src/penna/cli/plugins_panel.py`、`src/penna/cli/pager.py` |
+| 全螢幕 TUI 與統一面板 | 回合內確認留在主對話流（ADR 0010），`/settings`、`/model`、`/plugins`（`/plugin`）與 `/pager` 統一遵守 Unix 鍵盤面板契約（ADR 0009），並導入零抖動固定單行狀態列、遲滯頁尾與按需 `Alt+J` `ActivityPanel` 互動視窗（ADR 0018）。權限確認先顯示彩色 diff 或完整指令與工作目錄；背景權限佇列在輸入草稿時改以徽章提示（`Alt+A` 或 `/approve`）。執行中按 `Enter` 排入下一回合邊界，`Esc` 立即中斷並終止 Windows 子行程樹，雙擊 `Esc` 或 `/rewind` 雙軸還原對話與檔案，`!` 執行本機 Shell 指令。 | `src/penna/cli/screen.py`、`src/penna/cli/activity_panel.py`、`src/penna/cli/agent_panel.py`、`src/penna/cli/panel.py`、`src/penna/cli/plugins_panel.py`、`src/penna/cli/pager.py` |
 | Plugin Packs、Skill 與多 Skill 展開 | 宣告式 Plugin Packs 依序從 `~/.penna/plugins/`、受信任 `.penna/plugins/` 與 `pluginPaths` 載入並強制 `<Prefix>:<name>` 命名空間（ADR 0013），禁止專案 Skill 冒充已安裝外掛前綴；內建 `skill-creator` 在 `<available-skills>` 優先於外掛避免遭預算裁切，`<env>` 明確宣告 `.penna/skills/` 原生路徑。Marketplace 強制 git URL 白名單與 `spawn_tree` 非同步安裝，隨附 `hooks` 與 `mcpServers` 須明確授權才啟用。多 `/skill` 行內展開保留多行換行、縮排與大小寫獨立名稱。 | `src/penna/context/plugins.py`、`src/penna/context/project.py`、`src/penna/cli/plugins_panel.py`、`src/penna/cli/commands.py` |
 | 記憶 M3、防污染與自動整併 | `FileMemoryStore` 管理 `~/.penna/memory` 使用者記憶與專案記憶，具備鎖定原子 `MEMORY.md` 同步與 `.hashes.json` SHA-256 CAS 衝突攔截。零工具 `MemoryExtractor` 排除框架繞道與暫時進度並注入權威日期；除了手動 `/memory consolidate` 外，受信任互動啟動亦會依門檻與冷卻非同步執行背景 **Memory Consolidation** 並標記 `[MISSING ON DISK]` 失效路徑（ADR 0007）。 | `src/penna/context/memory.py`、`src/penna/context/memory_extract.py`、`src/penna/cli/app.py`、`src/penna/tools/files.py` |
 | 上下文壓縮與 `<context-pointer>` | 工具輸出溢位、Layer-1 `ToolOutputClearer` 與 Layer-2 `LLMSummarizer` 統一輸出結構化 `<context-pointer>`，可用 `Read(offset, limit)` 或 `Grep` 回讀。壓縮前剝除暫時提示詞、支援 `splitTurn` 尾段切分與壓縮後檔案回填、低至 4096-token 小視窗縮放、可選 `precompute` 三路分片 `Sidecar` 摘要與獨立 3-Fail／3-Refill Thrash 斷路器。 | `src/penna/runtime/compaction.py`、`src/penna/context/compact.py`、`src/penna/context/precompute.py` |
@@ -152,7 +152,7 @@ CHANGELOG.md                繁體中文版本更新紀錄
 |---|---|
 | `penna setup` | 建立或補齊 `~/.penna/settings.json` 與只存金鑰的 `~/.penna/.env` 後結束。可搭配 `--base-url`、`--model` 與 `--api-key`。別名為 `--init`。 |
 | `penna config [list|get|set|reset]` | 透過快速路徑讀寫 `user`、`project`、`local` 分層設定，不載入完整代理也不連線模型。 |
-| `penna plugin [list|add|remove|enable|disable|trust|untrust|marketplace]` | 管理 `user` 與 `project` 層級的 Plugin Packs 與 Marketplace（加上 `--trust` 納入已信任專案外掛）。 |
+| `penna plugin\|plugins [list\|add\|install\|remove\|enable\|disable\|trust\|untrust\|marketplace]` | 管理 `user` 與 `project` 層級的 Plugin Packs 與 Marketplace（加上 `--trust` 納入已信任專案外掛）。 |
 | `penna skills [name|add <source> [name...]|remove <name>]` | 列出、檢視、安裝或移除 Skill。 |
 | `penna trace export <traces dir> -o train.jsonl` | 將紀錄的 JSONL trace 主代理回合匯出為 OpenAI 對話格式。 |
 
@@ -207,7 +207,7 @@ asyncio.run(main())
 
 - **子代理韌性、兩層預算隔離與共享工作區寫入序列化（ADR 0019）。** 子代理觸及 `max_turns` 執行一次強制無工具（`tools=[]`）使用者提示收尾回合；觸及 `token_budget`、`doom_loop` 或例外時零成本合成確定性 **Partial Handoff** 並跳脫內部控制標籤；每個子代理擁有獨立預算（`window * 25`），外層自動上限（`window * 100`）只停止主對話並阻擋新派生而不誤殺健康背景子代理（明確設定 `max_query_tokens > 0` 則全域硬停）；無 worktree 時自動序列化具寫入能力之背景子代理並顯示 `queued (shared workspace)`（亦支援明確 `isolation="shared"`），預設 `max_background_tasks` 依可用槽位自動收斂於 `[2, 8]`。
 - **可剝離三層 LoopGuard 與 `auto` 三級權限分流（ADR 0017、ADR 0005）。** 以獨立可開關的 `Rule`／`State`／`LLM` 三層 **Tiered Loop Guard** 取代 ADR 0015，新增區間感知讀取追蹤、壓縮後檔案回填、權限前 `Tool.validate_args` 與 Tier-1 參數無關拒絕／格式錯誤斷路器（互動 Lead 連續 3 次分類器拒絕升級人工詢問）；`auto` 模式改採三級分流並向分類器提供確定性環境事實與截斷校準標記。
-- **零抖動狀態列、`Ctrl+G` 活動視窗、壓縮硬化與自動記憶整併（ADR 0018、ADR 0007）。** 導入固定單行狀態列、遲滯頁尾與 `Ctrl+G` `ActivityPanel`；壓縮支援 `splitTurn` 尾段切分、暫時提示詞剝除與 `Read` 零散 NUL／UTF-8 BOM 相容；記憶萃取排除框架繞道並於受信任啟動依門檻非同步觸發背景 **Memory Consolidation**；修復內建 `skill-creator` 遭外掛擠出與 Skill 建置誤入 `.claude/` 的問題。
+- **零抖動狀態列、`Alt+J` 活動視窗、壓縮硬化與自動記憶整併（ADR 0018、ADR 0007）。** 導入固定單行狀態列、遲滯頁尾與 `Alt+J` `ActivityPanel`；壓縮支援 `splitTurn` 尾段切分、暫時提示詞剝除與 `Read` 零散 NUL／UTF-8 BOM 相容；記憶萃取排除框架繞道並於受信任啟動依門檻非同步觸發背景 **Memory Consolidation**；修復內建 `skill-creator` 遭外掛擠出與 Skill 建置誤入 `.claude/` 的問題。
 
 完整版本歷史請見 [CHANGELOG.md](CHANGELOG.md)。
 
@@ -275,6 +275,6 @@ uv run --python 3.12 --no-project --with pyinstaller --with . python packaging/b
 | [docs/adr/0015-orthogonal-loop-control-and-tool-masking.md](docs/adr/0015-orthogonal-loop-control-and-tool-masking.md) | 已被 ADR 0017 取代之歷史紀錄（原確定性 `LoopGuard`、`plan` 工具遮蔽與獨立壓縮斷路器）。 |
 | [docs/adr/0016-test-pyramid-inversion-and-live-harness-benchmarking.md](docs/adr/0016-test-pyramid-inversion-and-live-harness-benchmarking.md) | 80% 單元測試精簡、10 倍零 Mock E2E 擴張、零信任 QA 契約與實機基準評測的架構決策紀錄。 |
 | [docs/adr/0017-tiered-peelable-loop-guard.md](docs/adr/0017-tiered-peelable-loop-guard.md) | 可剝離三層 **Tiered Loop Guard**（`Rule`/`State`/`LLM`）與 Tier-1 參數無關拒絕／格式錯誤斷路器的架構決策紀錄。 |
-| [docs/adr/0018-zero-jitter-status-bar-and-modal-activity-viewer.md](docs/adr/0018-zero-jitter-status-bar-and-modal-activity-viewer.md) | 零抖動固定單行狀態列、遲滯頁尾與 `Ctrl+G` 互動式背景活動視窗的架構決策紀錄。 |
+| [docs/adr/0018-zero-jitter-status-bar-and-modal-activity-viewer.md](docs/adr/0018-zero-jitter-status-bar-and-modal-activity-viewer.md) | 零抖動固定單行狀態列、遲滯頁尾與 `Alt+J` 互動式背景活動視窗的架構決策紀錄。 |
 | [docs/adr/0019-subagent-resilience-budget-isolation-and-shared-write-serialization.md](docs/adr/0019-subagent-resilience-budget-isolation-and-shared-write-serialization.md) | 子代理強制無工具收尾、確定性 **Partial Handoff**、兩層預算隔離與共享工作區寫入序列化的架構決策紀錄。 |
 | [CHANGELOG.md](CHANGELOG.md) | Semantic Versioning 2.0.0 進版規範與精簡版本歷史紀錄。 |

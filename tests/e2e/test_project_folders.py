@@ -46,7 +46,7 @@ def test_a_conversation_saved_under_the_old_folder_name_is_found_again_after_the
     resumed, server = run_script(work, [say("It is teal.")], "What is my favourite colour?", "--continue", home=home)
     assert resumed.ok, resumed.describe()
     texts = [message_text(m) for m in server.requests[0].messages[1:]]
-    assert texts[0] == "Remember: my favourite colour is teal." and texts[-1] == "What is my favourite colour?"
+    assert texts[0].endswith("Remember: my favourite colour is teal.") and texts[-1].endswith("What is my favourite colour?")
     assert not old.exists() and [d.name for d in _projects(home).iterdir() if d.is_dir()] == [new.name]
     assert re.search(r"改名為", resumed.stdout + resumed.stderr), resumed.describe()
     assert len(list(new.glob("*.jsonl"))) == 1                     # the resumed run appended to the same conversation

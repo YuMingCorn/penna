@@ -2898,7 +2898,7 @@ async def cmd_skills(app: App, args: str) -> Result | None:
     _print_all(app, parts)
 
 
-PLUGINS_USAGE = "用法：/plugins [list | install <來源> [--scope user|project] [--force] | remove <前綴> | trust|untrust <前綴> | marketplace <add|list|remove|update>]"
+PLUGINS_USAGE = "用法：/plugin(s) [list | add|install <來源> [--scope user|project] [--force] | remove <前綴> | enable|disable <前綴> | trust|untrust <前綴> | marketplace <add|list|remove|update>]"
 _PLUGIN_SOURCE_LABELS = {
     "penna_plugins": "penna",
     "plugin_paths": "path",
@@ -2988,7 +2988,7 @@ def _print_plugins_summary(console: Console, discovery: Any) -> None:
     if not packs:
         console.print(
             "尚未載入任何 Plugin Pack（可放在 ~/.penna/plugins/、使用者 settings.json 的 pluginPaths，"
-            "或用 penna plugin add <git 網址|本機資料夾> 安裝）"
+            "或用 penna plugin|plugins add <git 網址|本機資料夾> 安裝）"
         )
     else:
         enabled_n = sum(1 for p in packs if p.enabled)
@@ -3104,6 +3104,7 @@ def run_plugin_subcommand(
         remove_marketplace,
         set_plugin_enabled,
         set_plugin_exec_approved,
+        valid_plugin_prefix,
     )
 
     sub_l = (sub or "").strip().lower()
@@ -3131,7 +3132,14 @@ def run_plugin_subcommand(
         if not prefix:
             console.print(Text(f"用法：penna plugin {sub_l} <前綴>", style="yellow"))
             return 1
-        set_plugin_enabled(prefix, sub_l == "enable", home=home)
+        if not valid_plugin_prefix(prefix):
+            console.print(Text(f"無效的 Plugin Pack 前綴：{prefix!r}", style="red"), soft_wrap=True)
+            return 1
+        try:
+            set_plugin_enabled(prefix, sub_l == "enable", home=home)
+        except (ValueError, OSError) as exc:
+            console.print(Text(str(exc), style="red"), soft_wrap=True)
+            return 1
         console.print(Text(f"已{'啟用' if sub_l == 'enable' else '停用'} Plugin Pack {prefix}。", style="green"))
         return 0
     if sub_l in ("trust", "untrust"):
@@ -3139,7 +3147,14 @@ def run_plugin_subcommand(
         if not prefix:
             console.print(Text(f"用法：penna plugin {sub_l} <前綴>", style="yellow"))
             return 1
-        set_plugin_exec_approved(prefix, sub_l == "trust", home=home)
+        if not valid_plugin_prefix(prefix):
+            console.print(Text(f"無效的 Plugin Pack 前綴：{prefix!r}", style="red"), soft_wrap=True)
+            return 1
+        try:
+            set_plugin_exec_approved(prefix, sub_l == "trust", home=home)
+        except (ValueError, OSError) as exc:
+            console.print(Text(str(exc), style="red"), soft_wrap=True)
+            return 1
         verb = "授權啟用" if sub_l == "trust" else "撤銷授權"
         console.print(Text(f"已{verb} Plugin Pack {prefix} 的 bundled hooks/MCP。", style="green"))
         return 0
@@ -3183,14 +3198,15 @@ def run_plugin_subcommand(
         return 1
     if sub_l in ("-h", "--help", "help"):
         console.print(
-            "用法：penna plugin [list | add <來源> [--scope user|project] [--force] | remove <前綴> | "
-            "enable <前綴> | disable <前綴> | trust <前綴> | untrust <前綴> | marketplace <list|add|remove>]"
+            "用法：penna plugin|plugins [list | add|install <來源> [--scope user|project] [--force] | "
+            "remove|rm|uninstall <前綴> | enable <前綴> | disable <前綴> | trust <前綴> | untrust <前綴> | "
+            "marketplace <list|add|remove>]"
         )
         return 0
     console.print(
         Text(
-            f"未知子指令 {sub!r}。用法：penna plugin [list | add <來源> [--force] | remove <前綴> | "
-            "enable/disable/trust/untrust | marketplace]",
+            f"未知子指令 {sub!r}。用法：penna plugin|plugins [list | add|install <來源> [--force] | "
+            "remove <前綴> | enable/disable/trust/untrust | marketplace]",
             style="yellow",
         )
     )
@@ -3262,8 +3278,8 @@ async def _plugins_add_async(
     return pack, False
 
 
-@command("/plugins", "[list|install|remove|…]",
-         "管理 Plugin Packs 與 Marketplace（面板／安裝／信任）", "config")
+@command("/plugins", "[list|add|install|remove|…]",
+         "管理 Plugin Packs 與 Marketplace（別名 /plugin）", "config", aliases=("/plugin",))
 async def cmd_plugins(app: App, args: str) -> Result:
     from ..context.plugins import (
         PluginInstallError,
@@ -3275,6 +3291,7 @@ async def cmd_plugins(app: App, args: str) -> Result:
         list_marketplaces,
         remove_marketplace,
         remove_plugin_pack,
+        valid_plugin_prefix,
     )
     from ..context.settings import set_plugin_disabled, set_plugin_exec_approved
 
@@ -3348,6 +3365,10 @@ async def cmd_plugins(app: App, args: str) -> Result:
         _print_plugins_summary(app.console, discovery)
         return Result()
 
+    if sub_l in ("-h", "--help", "help"):
+        app.console.print(Text(PLUGINS_USAGE, style="dim"))
+        return Result()
+
     if sub_l in ("list", "reload"):
         discovery = _reload_plugins_live(app)
         if sub_l == "reload":
@@ -3370,13 +3391,38 @@ async def cmd_plugins(app: App, args: str) -> Result:
         _reload_plugins_live(app)
         return Result()
 
+    if sub_l in ("enable", "disable"):
+        prefix = rest.strip()
+        if not prefix:
+            app.console.print(Text(f"用法：/plugin {sub_l} <前綴>", style="yellow"))
+            return Result(error=True)
+        if not valid_plugin_prefix(prefix):
+            app.console.print(Text(f"無效的 Plugin Pack 前綴：{prefix!r}", style="red"), soft_wrap=True)
+            return Result(error=True)
+        try:
+            set_plugin_disabled(prefix, sub_l == "disable", home=home)
+        except (ValueError, OSError) as exc:
+            app.console.print(Text(str(exc), style="red"), soft_wrap=True)
+            return Result(error=True)
+        _reload_plugins_live(app)
+        verb = "啟用" if sub_l == "enable" else "停用"
+        app.console.print(Text(f"已{verb} Plugin Pack {prefix}。", style="green"))
+        return Result()
+
     if sub_l in ("trust", "untrust"):
         prefix = rest.strip()
         if not prefix:
             app.console.print(Text("用法：/plugins trust <前綴> 或 /plugins untrust <前綴>", style="yellow"))
             return Result(error=True)
+        if not valid_plugin_prefix(prefix):
+            app.console.print(Text(f"無效的 Plugin Pack 前綴：{prefix!r}", style="red"), soft_wrap=True)
+            return Result(error=True)
         approved = sub_l == "trust"
-        set_plugin_exec_approved(prefix, approved, home=home)
+        try:
+            set_plugin_exec_approved(prefix, approved, home=home)
+        except (ValueError, OSError) as exc:
+            app.console.print(Text(str(exc), style="red"), soft_wrap=True)
+            return Result(error=True)
         _reload_plugins_live(app)
         verb = "授權啟用" if approved else "撤銷授權"
         app.console.print(Text(f"已{verb} Plugin Pack {prefix} 的 bundled hooks/MCP。", style="green"))
@@ -3787,7 +3833,12 @@ class ConfigChange:
 def change_config(app: App, key: str, raw: Any, scope: str = "user", source: str = "/config set") -> ConfigChange:
     spec = CONFIG_SPECS[key]
     try:
-        value = spec.coerce(raw)
+        if key == "base_url":
+            from .app import validate_base_url
+
+            value = validate_base_url(str(raw or ""))
+        else:
+            value = spec.coerce(raw)
     except ValueError as e:
         return ConfigChange(str(e), "red", error=True)
     workdir = app.agent.scope.workdir
@@ -3800,7 +3851,7 @@ def change_config(app: App, key: str, raw: Any, scope: str = "user", source: str
     path = _scope_path(app, scope)
     try:
         saved = save_setting(key, value, scope, workdir, path=path)
-    except ValueError as e:                     # 金鑰存不進 ~/.penna/.env（訊息不含金鑰）
+    except (ValueError, OSError) as e:                     # 金鑰存不進 ~/.penna/.env（訊息不含金鑰）或設定檔不可寫
         return ConfigChange(str(e), "red", error=True)
     if not saved:
         note = _apply_and_record(app, key, value, "session", source)

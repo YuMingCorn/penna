@@ -20,6 +20,24 @@
 
 ## Unreleased
 
+## 0.8.0, 2026-12-18
+
+進版依據：依 0.x.y 階段 Semantic Versioning 2.0.0 規範，本次整合凍結系統前綴與 KV Cache 優化（實機 Tier 1 命中率自 85.51% 提升至 93.9%）、`/context` 與 `thinking_display` 介面改善、新增 `plugin`／`plugins` CLI 與 `/plugin`／`/plugins` 斜線指令完整雙支援、將背景活動檢視快捷鍵自 `Ctrl+G` 調整為不與 VS Code 衝突的 `Alt+J`，並完成對抗式 QA 全數 23 項安全／穩定性／並發／CLI 契約缺陷與 Gate 1 測試清理，故進版至 `MINOR` `0.8.0`。
+
+### 新增與行為變更
+
+- **外掛指令雙名支援（`plugin`／`plugins`）**：CLI（`penna plugin`／`penna plugins`）與互動斜線指令（`/plugin`／`/plugins`）皆支援 `add`、`install`、`list`、`remove`、`enable`、`disable`、`trust`、`untrust` 與 `marketplace` 管理。
+- **背景活動檢視快捷鍵改為 `Alt+J`（ADR 0018 修訂）**：為避免與 VS Code 的 Go to Line（`Ctrl+G`）相撞，統一於 `src/penna/cli/keymap.py` 以 `ACTIVITY_VIEWER_KEY = ("escape", "j")` 與 `ACTIVITY_VIEWER_LABEL = "Alt+J"` 作為單一來源（`Focus.SEARCH` 的 Emacs `Ctrl-G` 取消鍵維持不變）。
+- **凍結系統前綴、靜態優先排序與背景子代理排隊**：系統提示改為靜態區塊優先、動態 `<env>` 與專案上下文置底；無寫入權且為空的唯讀記憶省略寫入規範樣板；冷啟動 Turn 1 系統提示縮減 40.4%，本機實測 Tier 1 聚合 KV Cache 命中率達 `93.9%`。
+
+### 安全性與穩定性修復（Adversarial QA Fix-Loop 全數驗證通過）
+
+- **Windows NTFS Junction 沙盒逃逸與 DoS 修復**：`Glob`、`Grep`（含 ripgrep 輸出過濾）與 `penna skills add` 全面跳過 NTFS 目錄連接點與符號連結、以 `os.path.realpath()` 驗證工作目錄邊界與 `Read(...)` 拒絕規則並追蹤已走訪目錄，阻斷外部讀檔、拒絕規則繞過與雙循環連接點無限卡死；補齊 `skills add` 的 Windows 保留字、尾端點號與長度驗證。
+- **Trace 匯出與網路工具硬化**：`penna trace export` 嚴格驗證 SHA 格式與目錄邊界、遞迴呼叫 `redact()` 遮罩 API Key，並安全處理損毀 `manifest.json`、非物件列與輸出路徑錯誤；`WebFetch` 改為比對完整 `(scheme, host, port)` 轉址來源、加入整體牆鐘 `asyncio.timeout` 防 Slowloris 並阻擋二進位輸出；`Bash`／`WebFetch`／`compact.py` 清除 `\x00` 避免 4.5 倍 token 估算膨脹。
+- **串流協議、未知工具斷路與模型初始化**：SSE 解析加入僅於有效 JSON `data:` 重置的閒置逾時（防 `: keepalive` 永久卡死）與非物件幀型別檢查；HTTP 429 尊重短 `Retry-After` 並限制累計重試等待預算（上限 60 秒）；連續未知／空工具名於 3 輪內熔斷；工具字串參數拒絕數值隱性轉型；`penna setup`／`--init` 與 `ModelPool.from_settings` 寫入並啟用 `default` 主節點。
+- **TUI、並發鎖、設定與 CLI 契約**：修復全螢幕 `--tui` 連按兩次 `Ctrl+C` 與啟動中 `Ctrl+C` 的 `RuntimeError: Executor shutdown has been called` 崩潰；`Session` 加入跨行程檔案鎖與 `--continue`/`--resume` 完整輪次序列化防對話亂序；`init_user_env()` 處理並發 `FileExistsError`；`load_env()` 容錯超長 `.env` 項目；`write_atomic()` 於唯讀檔寫入失敗時清理 `.penna-*.tmp`；`settings.json` 寫入拒絕 0-byte／損毀檔不覆寫；`plugin trust`/`enable`/`disable` 驗證前綴合法性；`--output-format json` 於所有錯誤路徑皆回傳含 `"error"` 欄位之合法 JSON；子指令 `--help` 零寫入並以 exit 0 結束；驗證 `--workdir` 與衝突旗標；關閉 `memory_extraction` 時不再於啟動背景觸發 LLM 記憶整併。
+- **測試套件品質（Gate 1）**：移除 `tests/test_compaction_rehydration.py` 的 `except OSError: pass` 並補上真實 Windows NTFS Junction 測試，移除 `tests/test_loop_guard_denial_format.py` 與 `tests/test_session_wal.py` 的私有實作 monkeypatch，通過 `audit_test_slop.py --strict` 與 TLA+/TLC（6,960 個可達狀態，0 錯誤）。
+
 ## 0.7.0, 2026-12-17
 
 進版依據：依 0.x.y 階段 Semantic Versioning 2.0.0 規範，本次實作可剝離三層 **Tiered Loop Guard**（ADR 0017 與參數無關拒絕／格式錯誤斷路器）、零抖動單行狀態列與 `Ctrl+G` `ActivityPanel`（ADR 0018）、子代理強制無工具收尾、確定性 **Partial Handoff**、兩層 token budget 隔離與共享工作區寫入序列化（ADR 0019）、`auto` 模式三級分流（ADR 0005 修訂）、防污染記憶萃取與門檻觸發背景 **Memory Consolidation**（ADR 0007 修訂）、壓縮 `splitTurn` 硬化與原生 `.penna/skills/` 路徑保護，故進版至 `MINOR` `0.7.0`。

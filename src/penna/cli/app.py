@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Callable
 
 from .. import __version__
-from .args import parse_args
+from .args import parse_args, truncate_flag_value, validate_cli_args
 from .bootstrap import BootstrapState
 from .term import flush_stdio, restore_windows_console, setup_windows_console
 from .trust_gate import ensure_workspace_trust
@@ -85,7 +85,8 @@ def _repetition_config(cfg: Any):
                             max_channel_chars=int(cfg.repetition_max_chars))
 
 
-def _load_config_and_settings(args: argparse.Namespace, console: Console, *, resolve_node: bool = True):
+def _load_config_and_settings(args: argparse.Namespace, console: Console, *, resolve_node: bool = True,
+                               sync_user: bool = True):
     from rich.text import Text
 
     from ..config.defaults import set_constant_overrides
@@ -111,7 +112,8 @@ def _load_config_and_settings(args: argparse.Namespace, console: Console, *, res
     child_env.dotenv_names |= loaded.names | set(getattr(args, "dotenv_names", ()))
     project_env_names = loaded.project_dotenv_names | frozenset(getattr(args, "dotenv_project_names", ()))
     workdir = Path(args.workdir).expanduser().resolve() if args.workdir else env_workdir()
-    _sync_user_file(console, loaded)
+    if sync_user:
+        _sync_user_file(console, loaded)
     settings = _attr("load_settings")(workdir, restrict_project=restricted)
     set_constant_overrides(settings.constants)      # 設定值的預設值要看得到覆寫，所以放在解析之前
     inputs = collect_sources(loaded, child_env.dotenv_names, flags_from_args(args))
@@ -702,12 +704,14 @@ NO_MODEL_HINT = "尚未設定主模型節點。請先輸入 /model 新增一個�
 def _emit_no_model_hint(renderer: Renderer | JsonOutput) -> None:
     from rich.text import Text
 
-    from ..runtime import events as ev
-
     console = getattr(renderer, "console", None)
     if console is not None:
         console.print(Text(NO_MODEL_HINT, style="yellow"), soft_wrap=True)
+    elif callable(getattr(renderer, "emit_error", None)):
+        renderer.emit_error(NO_MODEL_HINT)
     else:
+        from ..runtime import events as ev
+
         renderer.handle(ev.Error(message=NO_MODEL_HINT))
 
 
@@ -743,13 +747,89 @@ async def settle_other_nodes(agent: Agent) -> None:
         await pool.probe_non_lead(lead=agent.lead_model)
 
 
+def _is_json_output(args: argparse.Namespace | None) -> bool:
+    return (
+        args is not None
+        and getattr(args, "prompt", None) is not None
+        and getattr(args, "output_format", "text") != "text"
+    )
+
+
+def _emit_cli_error(
+    args: argparse.Namespace | None,
+    console: Console | None,
+    message: str,
+    *,
+    stop_reason: str = "error",
+) -> None:
+    if _is_json_output(args):
+        from .render import JsonOutput
+
+        JsonOutput(args.output_format == "stream-json", "").emit_error(message, stop_reason=stop_reason)
+        if console is not None and console.stderr:
+            from rich.text import Text
+
+            console.print(Text(message, style="red"), soft_wrap=True)
+        else:
+            print(message, file=sys.stderr)
+        return
+    if console is not None:
+        from rich.text import Text
+
+        console.print(Text(message, style="red"), soft_wrap=True)
+        return
+    from rich.console import Console as RichConsole
+    from rich.text import Text
+
+    RichConsole(highlight=False, stderr=True).print(Text(message, style="red"), soft_wrap=True)
+
+
+def _truncate_error_echo(message: str, args: argparse.Namespace | None) -> str:
+    raw_eff = getattr(args, "effort", None) if args is not None else None
+    if raw_eff is not None:
+        cleaned = str(raw_eff).strip()
+        if len(cleaned) > 80:
+            short = truncate_flag_value(cleaned)
+            for candidate in (cleaned, cleaned.lower()):
+                if repr(candidate) in message:
+                    message = message.replace(repr(candidate), repr(short))
+                elif candidate in message:
+                    message = message.replace(candidate, short)
+    return message
+
+
+def validate_base_url(raw: str) -> str:
+    from urllib.parse import urlsplit
+
+    from ..context.config import normalize_base_url
+
+    cleaned = str(raw or "").strip()
+    if not cleaned or any(ch in cleaned for ch in ("\r", "\n", "\x00")) or any(ch.isspace() for ch in cleaned):
+        raise ValueError("無效的 base_url：不可為空或包含空白、換行或 NUL 字元")
+    if "://" in cleaned:
+        parts = urlsplit(cleaned)
+        if parts.scheme.lower() not in ("http", "https"):
+            raise ValueError(f"無效的 base_url {truncate_flag_value(cleaned)!r}：僅支援 http:// 或 https://")
+    else:
+        parts = urlsplit(f"http://{cleaned}")
+    try:
+        _ = parts.port
+    except ValueError:
+        raise ValueError(f"無效的 base_url {truncate_flag_value(cleaned)!r}：通訊埠或主機格式不正確") from None
+    if not parts.hostname:
+        raise ValueError(f"無效的 base_url {truncate_flag_value(cleaned)!r}：缺少有效的主機名稱")
+    normalized = normalize_base_url(cleaned)
+    norm_parts = urlsplit(normalized)
+    if norm_parts.scheme.lower() not in ("http", "https") or not norm_parts.hostname:
+        raise ValueError(f"無效的 base_url {truncate_flag_value(cleaned)!r}：僅支援 http:// 或 https://")
+    return normalized
+
+
 def try_build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config] | None:
     try:
         return build(args, console)
     except (FileNotFoundError, ValueError) as e:
-        from rich.text import Text
-
-        console.print(Text(str(e), style="red"))
+        _emit_cli_error(args, console, _truncate_error_echo(str(e), args), stop_reason="invalid_input")
         return None
 
 
@@ -768,7 +848,7 @@ def _parse_fast_plugin(subcommand: str) -> tuple[str, str] | None:
     if not subcommand:
         return None
     head, _, tail = subcommand.strip().partition(" ")
-    if head.lower() != "/plugins":
+    if head.lower() not in ("/plugin", "/plugins"):
         return None
     sub, _, rest = tail.strip().partition(" ")
     return sub.lower(), rest
@@ -824,7 +904,7 @@ def _try_config_subcommand(args: argparse.Namespace, boot: BootstrapState, conso
         return None
     sub, rest = parsed
     try:
-        cfg, _settings, mode, *_ = _load_config_and_settings(args, console, resolve_node=False)
+        cfg, _settings, mode, *_ = _load_config_and_settings(args, console, resolve_node=False, sync_user=False)
     except (FileNotFoundError, ValueError) as e:
         from rich.text import Text
 
@@ -841,32 +921,59 @@ def _try_config_subcommand(args: argparse.Namespace, boot: BootstrapState, conso
 def run_init(args: argparse.Namespace, console: Console) -> int:
     """`penna --init` / `penna setup`: write the complete User file, put endpoint and model from the flags into it as
     Explicit Values, and put only the key into ~/.penna/.env (an existing .env is never touched)."""
+    import json
     from rich.text import Text
 
-    from ..context.config import init_user_env, mask_url_password, normalize_base_url, user_config_dir, user_dotenv_file
-    from ..context.settings import save_setting
+    from ..context.config import init_user_env, mask_url_password, user_config_dir, user_dotenv_file
+    from ..context.settings import save_local_node, save_setting
     from ..context.user_file import sync_user_file
     from ..utils.redact import redact
 
-    folder = user_config_dir()
     for flag, value in (("--base-url", args.base_url), ("--model", args.model)):
         if value and (mask_url_password(value) != value or redact(value) != value):
             console.print(Text(f"{flag} 的值含密碼或金鑰，不能寫進 settings.json（金鑰只放 .env 或環境變數）", style="red"))
             return 1
+    normalized_base_url = ""
+    if getattr(args, "base_url", None) is not None:
+        try:
+            normalized_base_url = validate_base_url(str(args.base_url))
+        except ValueError as e:
+            console.print(Text(str(e), style="red"), soft_wrap=True)
+            return 1
     try:
+        folder = user_config_dir()
         env_path, env_created = init_user_env(args.api_key or "")
-    except ValueError as e:
-        console.print(Text(str(e), style="red"))
-        return 1
-    report = sync_user_file(folder, user_dotenv_file())
-    _print_errors(console, report.errors, "使用者設定檔")
-    if report.errors:
-        return 1
-    given = {key: value for key, value in (("base_url", normalize_base_url(args.base_url) if args.base_url else ""),
-                                           ("model", args.model or "")) if value}
-    written = [key for key, value in given.items() if save_setting(key, value, "user", Path.cwd())]
-    if failed := [key for key in given if key not in written]:
-        console.print(Text(f"{'、'.join(failed)} 沒有寫進 {report.path}（檔案寫入失敗）", style="red"), soft_wrap=True)
+        report = sync_user_file(folder, user_dotenv_file())
+        _print_errors(console, report.errors, "使用者設定檔")
+        if report.errors:
+            return 1
+        settings_path = Path(report.path)
+        given = {key: value for key, value in (("base_url", normalized_base_url),
+                                               ("model", (args.model or "").strip())) if value}
+        written = [key for key, value in given.items() if save_setting(key, value, "user", Path.cwd(), path=settings_path)]
+        if failed := [key for key in given if key not in written]:
+            console.print(Text(f"{'、'.join(failed)} 沒有寫進 {report.path}（檔案寫入失敗）", style="red"), soft_wrap=True)
+            return 1
+        existing_default: dict[str, Any] | None = None
+        try:
+            raw_settings = json.loads(settings_path.read_text(encoding="utf-8-sig"))
+            nodes = raw_settings.get("models", {}).get("nodes", {}) if isinstance(raw_settings, dict) else {}
+            if isinstance(nodes, dict) and isinstance(nodes.get("default"), dict):
+                existing_default = dict(nodes["default"])
+        except (OSError, ValueError):
+            existing_default = None
+        if "base_url" in given or ("model" in given and existing_default is not None):
+            node_dict = dict(existing_default) if existing_default is not None else {"tier": "tier1"}
+            node_dict.setdefault("tier", "tier1")
+            if "base_url" in given:
+                node_dict["base_url"] = given["base_url"]
+            if "model" in given:
+                node_dict["model"] = given["model"]
+            if not save_local_node(settings_path, "default", node_dict):
+                console.print(Text(f"default 模型節點沒有寫進 {report.path}（檔案寫入失敗）", style="red"), soft_wrap=True)
+                return 1
+    except (ValueError, RuntimeError, OSError) as e:
+        console.print(Text(f"初始化失敗：{e}", style="red"), soft_wrap=True)
         return 1
     console.print(f"{'已建立' if report.created else '已更新' if report.changed else '已存在，沒有變動'}：{report.path}"
                   + ("（每個設定與常數都寫出內建預設值）" if report.created else ""), soft_wrap=True)
@@ -962,27 +1069,40 @@ def _prepare_main(argv=None, *, boot: BootstrapState | None = None, args: argpar
     setup_windows_console()
     print_mode = args.prompt is not None
     console = Console(highlight=False, stderr=print_mode)            # -p：stdout 只留答案（或 json），其餘一律走 stderr
+    if (arg_err := validate_cli_args(args)) is not None:
+        code, msg, stop_reason = arg_err
+        _emit_cli_error(args, console, msg, stop_reason=stop_reason)
+        return code
     if decision is None:
         boot.mark("args_parsed")
-    if args.init:
-        return run_init(args, console)
-    if args.subcommand:
-        plugin_rc = _try_plugin_subcommand(args, boot, console)
-        if plugin_rc is not None:
-            return plugin_rc
-    target_workdir = Path(args.workdir or os.environ.get("AGENT_WORKDIR") or os.getcwd()).expanduser().resolve()
-    non_interactive = print_mode or not sys.stdin.isatty()
-    boot.workdir = target_workdir
-    if decision is None:
-        decision = ensure_workspace_trust(target_workdir, Console(highlight=False, stderr=True) if non_interactive
-                                          else console, explicit_trust=bool(args.trust),
-                                          interactive=not non_interactive)
-        boot.mark("trust_checked")
-    args.restricted = decision.restricted
-    if args.subcommand:
-        fast_rc = _try_config_subcommand(args, boot, console)
-        if fast_rc is not None:
-            return fast_rc
+    try:
+        from ..context.config import user_config_dir
+
+        cfg_dir = user_config_dir()
+        if cfg_dir.exists() and not cfg_dir.is_dir():
+            raise FileExistsError(f"PENNA_HOME 必須是資料夾，不能是檔案：{cfg_dir}")
+        if args.init:
+            return run_init(args, console)
+        if args.subcommand:
+            plugin_rc = _try_plugin_subcommand(args, boot, console)
+            if plugin_rc is not None:
+                return plugin_rc
+        target_workdir = Path(args.workdir or os.environ.get("AGENT_WORKDIR") or os.getcwd()).expanduser().resolve()
+        non_interactive = print_mode or not sys.stdin.isatty()
+        boot.workdir = target_workdir
+        if decision is None:
+            decision = ensure_workspace_trust(target_workdir, Console(highlight=False, stderr=True) if non_interactive
+                                              else console, explicit_trust=bool(args.trust),
+                                              interactive=not non_interactive)
+            boot.mark("trust_checked")
+        args.restricted = decision.restricted
+        if args.subcommand:
+            fast_rc = _try_config_subcommand(args, boot, console)
+            if fast_rc is not None:
+                return fast_rc
+    except (RuntimeError, OSError) as exc:
+        _emit_cli_error(args, console, f"啟動失敗：{exc}", stop_reason="error")
+        return 1
     return args, boot, console
 
 
@@ -992,7 +1112,11 @@ async def amain(argv=None, *, boot: BootstrapState | None = None, args: argparse
     if isinstance(prepared, int):
         return prepared
     args, boot, console = prepared
-    built = try_build(args, console)
+    try:
+        built = try_build(args, console)
+    except (RuntimeError, OSError) as exc:
+        _emit_cli_error(args, console, f"啟動失敗：{exc}", stop_reason="error")
+        return 1
     if built is None:
         return 2
     agent, cfg = built
@@ -1195,7 +1319,14 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
                     else:
                         console.print(Text(msg, style="red"))
                     return 2
-            done = await run_once(prompt, agent, out, None)
+            if (args.cont or args.resume) and agent.scope.session.persist:
+                from ..context.session import session_turn_lock
+
+                with session_turn_lock(agent.scope.session.path):
+                    agent.scope.session.reload_from_disk()
+                    done = await run_once(prompt, agent, out, None)
+            else:
+                done = await run_once(prompt, agent, out, None)
             if running_jobs := [j for j in agent.services.jobs.jobs.values() if not j.done]:   # -p does not wait for them
                 from ..runtime import events as ev
 
@@ -1216,7 +1347,7 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
             memory_extraction=bool(cfg.auto_memory and cfg.memory_extraction and not cfg.restrict_project),
             memory_read_only=bool(cfg.restrict_project),
         )
-        if cfg.auto_memory and not cfg.restrict_project and agent.services.project is not None:
+        if cfg.auto_memory and cfg.memory_extraction and not cfg.restrict_project and agent.services.project is not None:
             proj_store = next((s for s in agent.services.project.memory_stores if s.scope == "project"), None)
             if proj_store is not None:
                 consolidation_task = _schedule_startup_memory_consolidation(
@@ -1850,7 +1981,7 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
                 if shutdown_mode is ShutdownMode.FORCED_CTRL_C:
                     screen.restore_terminal_now(replay=True)
                 screen.close()
-            if shutdown_mode is ShutdownMode.FORCED_CTRL_C:
+            if shutdown_mode is ShutdownMode.FORCED_CTRL_C and screen is None:
                 restore_windows_console()
                 flush_stdio()
                 await _drain_default_executor(loop, timeout_s=0.1)
@@ -1874,6 +2005,7 @@ def _close_router(router) -> None:
 
 def main(argv=None, *, boot: BootstrapState | None = None, args: argparse.Namespace | None = None,
          decision: TrustDecision | None = None) -> None:
+    parsed: argparse.Namespace | None = args
     try:
         parsed = args if args is not None else parse_args(argv)
         if parsed.init or _parse_fast_config(parsed.subcommand) is not None or _parse_fast_plugin(parsed.subcommand) is not None:
@@ -1892,5 +2024,9 @@ def main(argv=None, *, boot: BootstrapState | None = None, args: argparse.Namesp
         if has_blocking_non_daemon_threads():
             _hard_exit(130)
         sys.exit(130)
+    except (RuntimeError, OSError) as exc:
+        restore_windows_console()
+        _emit_cli_error(parsed, None, f"啟動失敗：{exc}", stop_reason="error")
+        sys.exit(1)
     finally:
         restore_windows_console()

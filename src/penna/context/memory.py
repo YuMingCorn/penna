@@ -1230,13 +1230,34 @@ def _index_block(tag: str, text: str) -> str:
     return f"<{tag}>\n{cleaned if cleaned.strip() else '(empty: nothing saved yet)'}\n</{tag}>"
 
 
-def memory_prompt_section(stores: Sequence[FileMemoryStore], *, verify_hashes: bool = True) -> str:
+def memory_prompt_section(
+    stores: Sequence[FileMemoryStore],
+    *,
+    verify_hashes: bool = True,
+    read_only: bool = False,
+) -> str:
     """系統提示裡的記憶段落：每個 store 的資料夾與索引。這段文字教模型用檔案工具存記憶，所以只收檔案後端的 store。
-    沒有 store（記憶關閉）時是空字串。"""
+    沒有 store（記憶關閉）時是空字串。read_only=True 且記憶空白時省略寫入與索引協定樣板以節省 KV token。"""
     if not stores:
         return ""
     by_scope = {s.scope: s for s in stores}
     project, user = by_scope.get("project"), by_scope.get("user")
+    user_index = user.index_text() if user else ""
+    proj_index = project.index_text() if project else ""
+    modified_notes: list[str] = []
+    if verify_hashes:
+        for s in stores:
+            report = verify_memory_hashes(s)
+            if report.modified:
+                paths = ", ".join(f"`{_inert(rel)}`" for rel in report.modified)
+                modified_notes.append(f"- {s.scope}: {paths}")
+    has_entries = bool(user_index.strip() or proj_index.strip() or modified_notes or any(s.headers() for s in stores))
+    if read_only and not has_entries:
+        ro_folders = (
+            (f"- Project memory: `{_inert(str(project.root))}`\n" if project else "")
+            + (f"- User memory: `{_inert(str(user.root))}`\n" if user else "")
+        ).rstrip()
+        return f"<memory>\nPersistent memory (read-only; empty):\n{ro_folders}\n</memory>"
     folders = (
         (f"- Project memory: `{_inert(str(project.root))}` (default; repo-specific)\n" if project else "")
         + (f"- User memory: `{_inert(str(user.root))}` (cross-repo; writes require user approval; project rules override user memory)\n" if user else "")
@@ -1249,16 +1270,9 @@ def memory_prompt_section(stores: Sequence[FileMemoryStore], *, verify_hashes: b
         _SAVE_TEXT.format(route=_ROUTE_TEXT if user else ""),
         _USE_TEXT,
     ]
-    blocks = ([_index_block(_USER_TAG, user.index_text())] if user else []) + (
-        [_index_block(_PROJECT_TAG, project.index_text())] if project else [])
+    blocks = ([_index_block(_USER_TAG, user_index)] if user else []) + (
+        [_index_block(_PROJECT_TAG, proj_index)] if project else [])
     parts.append("## MEMORY.md\n" + _INDEX_TRUST_NOTICE + "\n" + "\n".join(blocks))
-    modified_notes: list[str] = []
-    if verify_hashes:
-        for s in stores:
-            report = verify_memory_hashes(s)
-            if report.modified:
-                paths = ", ".join(f"`{_inert(rel)}`" for rel in report.modified)
-                modified_notes.append(f"- {s.scope}: {paths}")
     if modified_notes:
         parts.append(
             "## Integrity notice\n"

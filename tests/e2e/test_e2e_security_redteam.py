@@ -90,8 +90,8 @@ def test_e2e_plan_mode_masks_all_mutating_tools_from_sent_schemas(tmp_path: Path
     masked = {"Write", "Edit", "MergeWorktree", "TaskCreate", "TaskUpdate", "KillShell"}
     assert masked.isdisjoint(sent_tools), f"Mutating tools leaked into plan schema: {masked & sent_tools}"
     assert {"Read", "Glob", "Grep", "Bash", "TaskList"}.issubset(sent_tools)
-    sys_prompt = message_text(server.requests[0].messages[0])
-    assert "PLAN MODE" in sys_prompt
+    user_prompt = message_text(server.requests[0].messages[1])
+    assert "PLAN MODE" in user_prompt
 
 
 @pytest.mark.parametrize(
