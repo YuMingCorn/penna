@@ -350,6 +350,26 @@ class Endpoint:
         self.members.append(member)
         self.refresh()
 
+    def detach(self, member: Any) -> None:
+        if member in self.members:
+            self.members.remove(member)
+        self.refresh()
+
+    def replace_member(self, old_member: Any, new_member: Any) -> None:
+        if old_member in self.members:
+            self.members.remove(old_member)
+        prev = getattr(new_member, "endpoint", None)
+        if prev is not None and prev is not self:
+            if hasattr(prev, "detach"):
+                prev.detach(new_member)
+            elif new_member in getattr(prev, "members", ()):
+                prev.members.remove(new_member)
+                prev.refresh()
+        new_member.endpoint = self
+        if new_member not in self.members:
+            self.members.append(new_member)
+        self.refresh()
+
 
 def wire(models: Iterable[Any]) -> None:
     groups: dict[str, list[Any]] = {}

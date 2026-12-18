@@ -13,8 +13,8 @@ import time
 
 from rich import box
 from rich.cells import cell_len
-from rich.console import Console
-from rich.panel import Panel
+from rich.console import Console, Group, RenderableType
+from rich.padding import Padding
 from rich.table import Table
 from rich.text import Text
 
@@ -38,7 +38,7 @@ _GLYPH_FALLBACK = {
     "·": ".", "…": "...", "≥": ">=", "≤": "<=", "→": "->", "█": "#", "░": ":", "─": "-",
     "═": "=", "╭": "+", "╮": "+", "╰": "+", "╯": "+", "│": "|", "—": "-",
     "●": "#", "◎": "-", "■": "#", "❯": ">", "✔": "+", "☐": "o", "⊘": "-", "←": "<-",
-    "↑": "^", "↓": "v", "⏵": ">", "⚠": "!",
+    "↑": "^", "↓": "v", "⏵": ">", "⚠": "!", "▸": ">", "▾": "v",
 }
 
 
@@ -100,9 +100,9 @@ def fmt_s(sec: float | None) -> str:
 
 
 def bar_style(ratio: float) -> str:
-    if ratio >= float_constant("COMPACT_HARD_RATIO"):
+    if ratio >= 0.85:
         return "red"
-    if ratio >= float_constant("COMPACT_SOFT_RATIO"):
+    if ratio >= 0.70:
         return "yellow"
     return "green"
 
@@ -122,7 +122,7 @@ def context_level(tokens: int, window: int, clear_at: int = 0, summarize_at: int
 def usage_bar(console: Console, cur: int, window: int, width: int | None = None, *, style: str | None = None) -> Text:
     if window <= 0:
         return Text("", style="dim")
-    avail = width if width is not None else max(12, min(32, (console.width or 80) - 44))
+    avail = width if width is not None else 12
     filled = min(avail, max(0, round(cur * avail / window)))
     full, empty = ("█", "·") if can_print(console, "█") else ("#", ".")
     t = Text()
@@ -151,9 +151,52 @@ def data_table(columns: list[str], rows: list[list], *, align: str = "right",
     return t
 
 
-def section(console: Console, title: str, renderable, *, subtitle: str = "") -> Panel:
-    return Panel(renderable, title=safe(console, title), subtitle=safe(console, subtitle),
-                 border_style=current_theme().accent, padding=(0, 1), expand=False)
+def section(console: Console, title: str, renderable, *, subtitle: str = "") -> Group:
+    t = current_theme()
+    items: list[RenderableType] = [
+        Text(""),
+        Text(safe(console, title), style=f"bold {t.accent}"),
+        Padding(renderable, (0, 0, 0, 2)),
+    ]
+    if subtitle:
+        items.append(Padding(Text(safe(console, subtitle), style="dim"), (0, 0, 0, 2)))
+    return Group(*items)
+
+
+_DIAGNOSTIC_WARNING_TOKENS = (
+    "fallback",
+    "降級",
+    "備援",
+    "連線異常",
+    "暫停使用",
+    "熔斷",
+    "改由",
+    "逾時",
+    "失敗",
+    "警告",
+    "無法",
+    "blocked",
+    "unavailable",
+    "timeout",
+    "error",
+    "circuit",
+)
+
+
+def _is_diagnostic_warning(text: str) -> bool:
+    low = str(text or "").lower()
+    return "⚠" in low or any(tok in low for tok in _DIAGNOSTIC_WARNING_TOKENS)
+
+
+def diagnostic_warning(message: str, *, console: Console | None = None) -> Text:
+    icon = glyph(console, "⚠") if console is not None else "⚠"
+    msg = str(message or "").strip()
+    if msg.startswith("⚠"):
+        msg = msg[1:].lstrip()
+    elif msg.startswith("·"):
+        msg = msg[1:].lstrip()
+    body = safe(console, msg) if console is not None else msg
+    return Text(f"  {icon} {body}", style="yellow")
 
 
 def task_status_bits(console: Console, tasks: list) -> list[Text]:
@@ -177,11 +220,12 @@ def task_status_bits(console: Console, tasks: list) -> list[Text]:
         return bits
     pending = [t for t in tasks if getattr(t, "status", None) == "pending"]
     if pending:
+        theme = current_theme()
         bit = Text()
-        bit.append(safe(console, "○") + " ", style="#facc15")
-        bit.append(f"{len(pending)} 待辦", style="#cbd5e1")
+        bit.append(safe(console, "○") + " ", style=theme.status_warn)
+        bit.append(f"{len(pending)} 待辦", style=theme.fg_secondary)
         return [bit]
-    return [Text("idle", style="#64748b")]
+    return [Text("閒置", style=current_theme().fg_secondary)]
 
 
 def _crop_cells(line: Text, cells: int) -> None:
@@ -206,7 +250,6 @@ def _clip(console: Console, line: Text, width: int) -> None:
         _crop_cells(line, width)
 
 
-MIN_BAR_CELLS = 4
 MIN_TASK_CELLS = 8
 
 
@@ -216,7 +259,9 @@ def status_line(console: Console, *, task_bits: list[Text] | None, usage: dict,
                 background: str | None = None, agents: int = 0, shells: int = 0,
                 activities: int = 0, panel_rows: int = 0,
                 activity_tags: Sequence[str] = (),
+                keybind_hint: str | None = None,
                 reserved_cells: int = 0) -> Text:
+    _ = (clear_at, summarize_at)
     sep = f" {safe(console, '·')} "
     theme = current_theme()
     segs: dict[str, Text] = {}
@@ -227,23 +272,35 @@ def status_line(console: Console, *, task_bits: list[Text] | None, usage: dict,
                 task.append(" ")
             task.append_text(bit)
         segs["task"] = task
+    else:
+        segs["task"] = Text("閒置", style=theme.fg_secondary, no_wrap=True)
+
     tokens = Text(no_wrap=True)
     tokens.append(safe(console, f"↑{fmt_k(usage.get('prompt_tokens', 0) or 0)}"), style=theme.info)
     tokens.append(" ")
     tokens.append(safe(console, f"↓{fmt_k(usage.get('completion_tokens', 0) or 0)}"), style=theme.info_alt)
-    if (usage.get("turns", 0) or 0) > 0:
-        tokens.append(sep, style="dim")
-        tokens.append(f"{usage['turns']} 輪", style=theme.secondary)
     segs["tokens"] = tokens
+
+    if (usage.get("turns", 0) or 0) > 0:
+        segs["turns"] = Text(f"{usage['turns']} 輪", style=theme.secondary, no_wrap=True)
     if dur := fmt_s(usage.get("last_request_s")):
         segs["last"] = Text(f"上次 {dur}", style="dim", no_wrap=True)
+    if keybind_hint and str(keybind_hint).strip():
+        segs["keybind_hint"] = Text(safe(console, str(keybind_hint).strip()), style="dim", no_wrap=True)
+
     non_default_mode = mode not in (None, "default")
     compact_hint_seg: Text | None = None
     if mode is not None:
+        mode_styles = {
+            "plan": theme.mode_plan,
+            "auto": theme.mode_auto,
+            "acceptEdits": theme.mode_accept_edits,
+        }
+        mode_style = mode_styles.get(mode, theme.status_warn)
         hint = f"{safe(console, '⏵⏵')} {mode}（Shift+Tab 切換）" if mode != "default" else "Shift+Tab 切換模式"
-        segs["hint"] = Text(hint, style="dim" if mode == "default" else "yellow", no_wrap=True)
+        segs["hint"] = Text(hint, style="dim" if mode == "default" else mode_style, no_wrap=True)
         if non_default_mode:
-            compact_hint_seg = Text(f"{safe(console, '⏵⏵')} {mode}", style="yellow", no_wrap=True)
+            compact_hint_seg = Text(f"{safe(console, '⏵⏵')} {mode}", style=mode_style, no_wrap=True)
 
     clean_tags = [str(t).strip() for t in activity_tags if str(t).strip()]
     bg_parts: list[str] = []
@@ -270,43 +327,37 @@ def status_line(console: Console, *, task_bits: list[Text] | None, usage: dict,
         compact_agents_seg = Text(safe(console, f"{panel_rows}bg{sep}{ACTIVITY_VIEWER_LABEL}"), style="dim", no_wrap=True)
     if background:   # precompute 策略：背景摘要的狀態（由 agent.sidecar.state 即時讀）
         segs["bg"] = Text(background, style=theme.info, no_wrap=True)
-    level = context_level(ctx_tokens, window, clear_at, summarize_at) if window > 0 else ""
 
-    def ctx_seg(bar_w: int, *, compact: bool = False) -> Text:
+    level = bar_style(ctx_tokens / window) if window > 0 else ""
+
+    def ctx_seg(show_bar: bool, show_ratio: bool) -> Text:
         t = Text(no_wrap=True)
         t.append("ctx ", style="dim")
         t.append(fmt_pct(ctx_tokens, window), style=level)
-        if compact:
-            return t
-        if bar_w > 0:
+        if show_bar and bar_width > 0:
             t.append(" ")
-            t.append_text(usage_bar(console, ctx_tokens, window, width=bar_w, style=level))
-        t.append(f" {fmt_k(ctx_tokens)}/{fmt_k(window)}", style=theme.muted)
+            t.append_text(usage_bar(console, ctx_tokens, window, width=bar_width, style=level))
+        if show_ratio:
+            t.append(f" {fmt_k(ctx_tokens)}/{fmt_k(window)}", style=theme.muted)
         return t
 
     avail = max(1, (console.width or 80) - reserved_cells)
-    compact_ctx = avail <= 80
-    cur_bar_w = 0 if compact_ctx else bar_width
+    show_ctx_bar = window > 0 and bar_width > 0
+    show_ctx_ratio = window > 0
     compact_hint = False
     compact_agents = False
 
-    def compose(ns: list[str], bar_w: int | None = None, task_cells: int | None = None, *,
-                ctx_compact: bool | None = None, hint_compact: bool | None = None,
-                agents_compact: bool | None = None) -> Text:
-        bw = cur_bar_w if bar_w is None else bar_w
-        cc = compact_ctx if ctx_compact is None else ctx_compact
-        hc = compact_hint if hint_compact is None else hint_compact
-        ac = compact_agents if agents_compact is None else agents_compact
+    def compose(ns: list[str], task_cells: int | None = None) -> Text:
         line = Text(no_wrap=True)
         line.append(safe(console, "⏺") + " ", style=theme.highlight_fg)
         for i, name in enumerate(ns):
             if i:
                 line.append(sep, style="dim")
             if name == "ctx":
-                seg = ctx_seg(bw, compact=cc)
-            elif name == "hint" and hc and compact_hint_seg is not None:
+                seg = ctx_seg(show_ctx_bar, show_ctx_ratio)
+            elif name == "hint" and compact_hint and compact_hint_seg is not None:
                 seg = compact_hint_seg
-            elif name == "agents" and ac and compact_agents_seg is not None:
+            elif name == "agents" and compact_agents and compact_agents_seg is not None:
                 seg = compact_agents_seg
             else:
                 seg = segs[name]
@@ -316,72 +367,53 @@ def status_line(console: Console, *, task_bits: list[Text] | None, usage: dict,
             line.append_text(seg)
         return line
 
-    names = [n for n in ("task", "ctx", "bg", "tokens", "last", "hint", "agents") if n in segs or (n == "ctx" and window > 0)]
+    names = [
+        n for n in ("task", "ctx", "bg", "tokens", "turns", "last", "hint", "keybind_hint", "agents")
+        if n in segs or (n == "ctx" and window > 0)
+    ]
 
-    # 四級 80 欄裁切優先序：
-    # Tier 4（最先丟）：預設模式提示、last、bg、tokens
-    tier4 = ("hint", "last", "bg", "tokens") if not non_default_mode else ("last", "bg", "tokens")
-    for drop in tier4:
+    # P3: turns / last, secondary keybind hints (and default-mode Shift+Tab hint)
+    p3_drops = ["last", "turns", "keybind_hint"]
+    if not non_default_mode:
+        p3_drops.append("hint")
+    for drop in p3_drops:
         if compose(names).cell_len <= avail:
             break
         if drop in names:
             names.remove(drop)
 
-    # Tier 1/2/badge 緊湊化：先精簡非預設模式副提示、ctx 進度條／分子分母、以及背景活動徽章（1a 1s · Alt+J）
-    if compose(names).cell_len > avail and non_default_mode and "hint" in names and not compact_hint:
-        compact_hint = True
-    if compose(names).cell_len > avail and "ctx" in names and not compact_ctx:
-        for w in (*range(bar_width, MIN_BAR_CELLS - 1, -1), 0):
-            cur_bar_w = w
-            if compose(names).cell_len <= avail:
-                break
-        if compose(names).cell_len > avail:
-            compact_ctx = True
-            cur_bar_w = 0
+    # P2: tokens (↑in ↓out), ctx budget ratio (69.5k/131.1k)
+    if compose(names).cell_len > avail and "tokens" in names:
+        names.remove("tokens")
+    if compose(names).cell_len > avail and show_ctx_ratio:
+        show_ctx_ratio = False
+
+    # P1: compact agents badge, shed whole fixed 12-cell Inline Gauge (12 -> 0), shed bg, shed agents
     if compose(names).cell_len > avail and "agents" in names and compact_agents_seg is not None and not compact_agents:
         compact_agents = True
+    if compose(names).cell_len > avail and show_ctx_bar:
+        show_ctx_bar = False
+    if compose(names).cell_len > avail and "bg" in names:
+        names.remove("bg")
+    if compose(names).cell_len > avail and "agents" in names:
+        names.remove("agents")
 
-    # Tier 3（agents / task）：先將 task 截短至最少 MIN_TASK_CELLS，仍放不下再依空間裁切 Tier 3（優先保留背景活動徽章）
+    # Compactify P0 mode suffix (drop parenthetical Shift+Tab hint while keeping ⏵⏵ mode)
+    if compose(names).cell_len > avail and non_default_mode and "hint" in names and not compact_hint:
+        compact_hint = True
+
+    # Preserve all P0 segments down to narrow widths, clipping task if needed
     line = compose(names)
-    if line.cell_len > avail:
-        if "task" in names:
-            over = line.cell_len - avail
-            task_len = segs["task"].cell_len
-            if task_len - over >= MIN_TASK_CELLS:
-                line = compose(names, task_cells=task_len - over)
-        if line.cell_len > avail and "task" in names and "agents" in names:
-            without_task = [n for n in names if n != "task"]
-            if compose(without_task).cell_len <= avail:
-                names = without_task
-                line = compose(names)
-            else:
-                without_agents = [n for n in names if n != "agents"]
-                line_no_agents = compose(without_agents)
-                if line_no_agents.cell_len <= avail:
-                    names = without_agents
-                    line = line_no_agents
-                else:
-                    over = line_no_agents.cell_len - avail
-                    task_len = segs["task"].cell_len
-                    if task_len - over >= MIN_TASK_CELLS:
-                        names = without_agents
-                        line = compose(names, task_cells=task_len - over)
-                    else:
-                        names = [n for n in names if n not in ("task", "agents")]
-                        line = compose(names)
-        elif line.cell_len > avail and "task" in names:
-            names = [n for n in names if n != "task"]
-            line = compose(names)
-        elif line.cell_len > avail and "agents" in names:
-            names = [n for n in names if n != "agents"]
-            line = compose(names)
-
-    # 極窄視窗保底 Tier 1（非預設權限模式優先於 Tier 2）
-    if line.cell_len > avail and "ctx" in names and non_default_mode and "hint" in names:
-        names = [n for n in names if n != "ctx"]
-        line = compose(names)
+    if line.cell_len > avail and "task" in names:
+        over = line.cell_len - avail
+        task_len = segs["task"].cell_len
+        if task_len - over >= 4:
+            line = compose(names, task_cells=task_len - over)
+        elif task_len > 4:
+            line = compose(names, task_cells=min(MIN_TASK_CELLS, 4))
 
     _clip(console, line, avail)
+    line.no_wrap = True
     return line
 
 
@@ -433,7 +465,7 @@ def tool_head(console: Console, name: str, agent: str, summary: str, dot_style: 
         t.append(f"({UNPARSEABLE_ARGS_LABEL})", style="red")
     else:
         t.append("(", style="dim")
-        t.append(summary, style="#cbd5e1")
+        t.append(summary, style=current_theme().fg_secondary)
         t.append(")", style="dim")
     return t
 
@@ -1023,7 +1055,7 @@ def agent_text(console: Console, card: AgentCard, expanded: bool, *, log: list[s
     t.append(card.title or card.name, style="bold")
     if card.description:
         t.append("(", style="dim")
-        t.append(card.description, style="#cbd5e1")
+        t.append(card.description, style=current_theme().fg_secondary)
         t.append(")", style="dim")
     if card.model:
         model_label = card.model if expanded else safe(console, short_model_label(card.model))
@@ -1966,7 +1998,12 @@ class Renderer:
             preview = e.text.replace("\n", " ")[:80]
             self._line(f"· 已注入你的中途指示：{preview}", "cyan")
         elif isinstance(e, ev.Notice):
-            self._line(f"· {e.text}", "dim")
+            if _is_diagnostic_warning(e.text):
+                self._last_read_card_id = None
+                self.end_stream()
+                self.console.print(diagnostic_warning(e.text, console=self.console), soft_wrap=True)
+            else:
+                self._line(f"· {e.text}", "dim")
         elif isinstance(e, ev.TurnStart):
             self._last_read_card_id = None
             update(lambda s: _doing(s, "處理中", self._clock()))

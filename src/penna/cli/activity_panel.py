@@ -71,6 +71,7 @@ class ActivityItem:
     monitor_events: int = 0
     exit_code: int | None = None
     stop_reason: str = ""
+    blocked_reason: str = ""
 
 
 def coerce_activity_item(raw: Any) -> ActivityItem:
@@ -100,13 +101,21 @@ def coerce_activity_item(raw: Any) -> ActivityItem:
         monitor_events=int(getattr(raw, "monitor_events", getattr(raw, "events", 0)) or 0),
         exit_code=getattr(raw, "exit_code", None),
         stop_reason=str(getattr(raw, "stop_reason", "") or ""),
+        blocked_reason=str(getattr(raw, "blocked_reason", "") or ""),
     )
+
+
+DETAIL_WRAP_MAX_CHARS = 65_536
 
 
 def _wrap_line(text: str, width: int) -> list[str]:
     if not text:
         return [""]
     width = max(1, width)
+    if text.isascii() and text.isprintable():
+        if len(text) <= width:
+            return [text]
+        return [text[i:i + width] for i in range(0, len(text), width)]
     rows: list[str] = []
     cur: list[str] = []
     used = 0
@@ -119,6 +128,29 @@ def _wrap_line(text: str, width: int) -> list[str]:
         used += cw
     rows.append("".join(cur))
     return rows
+
+
+def _bounded_tail_lines(raw_lines: Sequence[str], max_chars: int = DETAIL_WRAP_MAX_CHARS) -> tuple[list[str], bool]:
+    """Slice raw log lines to a bounded tail character budget without copying megabytes."""
+    if not raw_lines:
+        return [], False
+    total = sum(len(ln) for ln in raw_lines)
+    if total <= max_chars:
+        return [str(ln) for ln in raw_lines], False
+    kept: list[str] = []
+    used = 0
+    for raw in reversed(raw_lines):
+        s = str(raw)
+        if used + len(s) <= max_chars:
+            kept.append(s)
+            used += len(s)
+        else:
+            rem = max(0, max_chars - used)
+            if rem > 0 or not kept:
+                kept.append(s[-(rem or max_chars):])
+            break
+    kept.reverse()
+    return kept, True
 
 
 def _kind_badge(item: ActivityItem) -> tuple[str, str]:
@@ -135,7 +167,10 @@ def _kind_badge(item: ActivityItem) -> tuple[str, str]:
 def _display_status(item: ActivityItem) -> tuple[str, str]:
     """Never reports false '閒置' for a running activity."""
     if item.status == QUEUED:
-        return (item.activity.strip() or "queued (shared workspace)"), WARN
+        act = item.activity.strip()
+        if act:
+            return act, WARN
+        return (f"queued ({item.blocked_reason})" if item.blocked_reason else "queued"), WARN
     if item.status == RUNNING:
         act = item.activity.strip()
         if act:
@@ -206,6 +241,7 @@ class ActivityPanel:
         stop_item: Callable[[str], bool | tuple[bool, str]] | None = None,
         clear_item: Callable[[str], bool | tuple[bool, str] | None] | None = None,
         detach_monitor: Callable[[str], bool | tuple[bool, str]] | None = None,
+        slot_summary_fn: Callable[[], tuple[int, int, int]] | None = None,
         refresh_interval_s: float = 0.5,
         clock: Callable[[], float] = time.monotonic,
         initial_id: str | None = None,
@@ -218,6 +254,7 @@ class ActivityPanel:
         self._stop_item = stop_item
         self._clear_item = clear_item
         self._detach_monitor = detach_monitor
+        self._slot_summary_fn = slot_summary_fn
         self._refresh_interval_s = max(0.0, refresh_interval_s)
         self._clock = clock
 
@@ -238,6 +275,7 @@ class ActivityPanel:
         self._detail_last_top = 0
         self._detail_last_max = 0
         self._detail_page = 10
+        self._detail_wrap_cache: tuple[str, int, int, tuple[Any, ...], list[str]] | None = None
         self._last_refresh = -1e9
         self.refresh()
         if initial_id is not None:
@@ -509,9 +547,16 @@ class ActivityPanel:
             view_note = f"詳情 {self.cursor + 1}/{len(self.items)}"
         else:
             view_note = "清單"
+        slot_note = ""
+        if self._slot_summary_fn is not None:
+            try:
+                active_bg, max_bg, _total = self._slot_summary_fn()
+                slot_note = f" · slots {active_bg}/{max_bg}"
+            except Exception:  # noqa: BLE001
+                slot_note = ""
         title: Fragments = [
             (f"bold fg:{accent}", " 背景活動檢視 "),
-            (DIM, f" 共 {len(self.items)} 項 · {running_n} 執行中 · {view_note}"),
+            (DIM, f" 共 {len(self.items)} 項 · {running_n} 執行中{slot_note} · {view_note}"),
         ]
 
         if self.subview == "detail":
@@ -608,6 +653,8 @@ class ActivityPanel:
             (status_style, status_text),
             (DIM, f" · {elapsed}"),
         ]
+        if item.status == QUEUED and item.blocked_reason and item.blocked_reason not in status_text:
+            meta.append((WARN, f" · {item.blocked_reason}"))
         if item.model:
             meta.append((DIM, f" · {item.model}"))
         if item.kind == "agent" or item.prompt_tokens or item.completion_tokens:
@@ -619,18 +666,40 @@ class ActivityPanel:
         if len(self.items) > 1:
             meta.append((DIM, f" · ←/→ 切換 ({self.cursor + 1}/{len(self.items)})"))
 
-        log_lines: list[str] = []
+        raw_lines: Sequence[str] = ()
         if self._fetch_log is not None:
             try:
-                log_lines = [str(ln) for ln in self._fetch_log(item.id)]
+                fetched = self._fetch_log(item.id)
+                raw_lines = fetched if isinstance(fetched, Sequence) and not isinstance(fetched, (str, bytes)) else list(fetched)
             except Exception as exc:  # noqa: BLE001
-                log_lines = [f"（讀取輸出失敗：{exc}）"]
-        wrapped: list[str] = []
-        for raw_line in log_lines:
-            for sub in raw_line.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
-                wrapped.extend(_wrap_line(sub, max(1, width - 2)))
-        if not wrapped:
-            wrapped = ["（尚無輸出或工具紀錄）"]
+                raw_lines = (f"（讀取輸出失敗：{exc}）",)
+
+        wrap_w = max(1, width - 2)
+        n_raw = len(raw_lines)
+        text_len = sum(len(ln) for ln in raw_lines) if n_raw else 0
+        tail_fp: tuple[Any, ...] = (
+            n_raw,
+            str(raw_lines[0])[:64] if n_raw else "",
+            str(raw_lines[-1])[-128:] if n_raw else "",
+        )
+        cached = self._detail_wrap_cache
+        if (
+            cached is not None
+            and cached[0] == item.id
+            and cached[1] == wrap_w
+            and cached[2] == text_len
+            and cached[3] == tail_fp
+        ):
+            wrapped = cached[4]
+        else:
+            sliced, truncated = _bounded_tail_lines(raw_lines)
+            wrapped = ["…（已略過較早輸出，僅顯示最後部分）"] if truncated else []
+            for raw_line in sliced:
+                for sub in raw_line.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+                    wrapped.extend(_wrap_line(sub, wrap_w))
+            if not wrapped:
+                wrapped = ["（尚無輸出或工具紀錄）"]
+            self._detail_wrap_cache = (item.id, wrap_w, text_len, tail_fp, wrapped)
 
         content_h = max(1, height - 2)
         top_max = max(0, len(wrapped) - content_h)

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 from enum import Enum
 import inspect
 import os
@@ -587,10 +588,10 @@ class RequestInterrupter:
             restore()
 
 
-CYCLE_MODES = ("default", "acceptEdits", "plan")
+CYCLE_MODES = ("default", "acceptEdits", "auto", "plan")
 
 
-def cycle_permission_mode(agent: Agent) -> str:
+def cycle_permission_mode(agent: Agent, *, console: Console | None = None) -> str:
     from ..runtime import events as ev
     from .commands import mode_changes
 
@@ -599,6 +600,13 @@ def cycle_permission_mode(agent: Agent) -> str:
     agent.reconfigure(mode=nxt, **mode_changes(current, nxt))
     agent.scope.session.record(ev.SettingChanged(scope="session", key="permission_mode", old=current, new=nxt,
                                                  source="shift_tab"))
+    if nxt == "auto" and not bool(getattr(agent.config, "llm_judges_enabled", False)):
+        warn = "auto 模式需在使用者設定啟用 llm_judges_enabled（/config set llm_judges_enabled true）；目前依 ADR 0005 維持 fail-closed"
+        if console is not None:
+            from .render import diagnostic_warning
+
+            console.print(diagnostic_warning(warn, console=console), soft_wrap=True)
+        return "權限模式：auto（llm_judges_enabled 未啟用，維持 fail-closed；Shift+Tab 切換）"
     return f"權限模式：{nxt}（Shift+Tab 切換）"
 
 
@@ -823,6 +831,25 @@ def validate_base_url(raw: str) -> str:
     if norm_parts.scheme.lower() not in ("http", "https") or not norm_parts.hostname:
         raise ValueError(f"無效的 base_url {truncate_flag_value(cleaned)!r}：僅支援 http:// 或 https://")
     return normalized
+
+
+class _StartupBufferConsole:
+    """Buffers Rich Console.print() calls during startup build so notices render below the welcome banner."""
+
+    def __init__(self, console: Console) -> None:
+        self._console = console
+        self._buffer: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+
+    def print(self, *args: Any, **kwargs: Any) -> None:
+        self._buffer.append((args, kwargs))
+
+    def flush(self) -> None:
+        pending, self._buffer = self._buffer, []
+        for args, kwargs in pending:
+            self._console.print(*args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._console, name)
 
 
 def try_build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config] | None:
@@ -1112,12 +1139,22 @@ async def amain(argv=None, *, boot: BootstrapState | None = None, args: argparse
     if isinstance(prepared, int):
         return prepared
     args, boot, console = prepared
+    interactive = not args.prompt and not args.subcommand
+    startup_buf = _StartupBufferConsole(console) if interactive else None
     try:
-        built = try_build(args, console)
+        built = try_build(args, startup_buf if startup_buf is not None else console)
     except (RuntimeError, OSError) as exc:
+        if startup_buf is not None:
+            startup_buf.flush()
         _emit_cli_error(args, console, f"啟動失敗：{exc}", stop_reason="error")
         return 1
+    except BaseException:
+        if startup_buf is not None:
+            startup_buf.flush()
+        raise
     if built is None:
+        if startup_buf is not None:
+            startup_buf.flush()
         return 2
     agent, cfg = built
     boot.mark("agent_built")
@@ -1141,17 +1178,18 @@ async def amain(argv=None, *, boot: BootstrapState | None = None, args: argparse
         finally:
             agent.discard_sidecar("shutdown")
             await agent.services.aclose()
-    return await run_session(args, boot, console, agent, cfg)
+    return await run_session(args, boot, console, agent, cfg, startup_notices=startup_buf)
 
 
 async def run_session(args: argparse.Namespace, boot: BootstrapState, console: Console, agent: Agent, cfg: Config, *,
-                      screen=None) -> int:
+                      screen=None, startup_notices: _StartupBufferConsole | None = None) -> int:
     import asyncio
     from rich.console import Console
     from rich.text import Text
 
     from ..runtime.loop import install_hook_runners
     from .idle_wake import IdleWake
+    from .render import diagnostic_warning
     from .views import background_summary_label, context_estimate, effective_window, single_slot_notice, window_warnings
 
     print_mode = args.prompt is not None
@@ -1170,10 +1208,13 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
     if print_mode and not json_out:
         renderer.answer_console = Console(highlight=False)       # 模型的回覆文字走 stdout；工具卡、狀態列留在 stderr
     if screen is not None:
+        from .spinner import spinner_spec_from_config
+
         renderer.card_sink = screen.put_card
         renderer.on_status_stale = screen.invalidate_status
         screen.on_toggle_expand = renderer.toggle_all_cards
         screen.on_clear_transcript = renderer.reset_cards
+        screen.set_spinner_spec(spinner_spec_from_config(cfg))
         renderer.agent_log_fn = agent.services.agent_registry.transcript
     interrupter = RequestInterrupter()
     router = None
@@ -1231,6 +1272,7 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
     agent.services.set_background_event_sink(out.handle)
     app: Any = None
     consolidation_task: asyncio.Task[Any] | None = None
+    unsub_ui_listeners: list[Callable[[], None]] = []
     try:
         if screen is not None and screen.forced_exit_requested:
             shutdown_mode = ShutdownMode.FORCED_CTRL_C
@@ -1244,16 +1286,15 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
                 agent.scope.model = lead
         else:
             name = ""
-        for note in window_warnings(agent):
-            console.print(Text(note, style="yellow"))
-        if (slot_note := single_slot_notice(agent)) is not None:
-            console.print(Text(slot_note, style="dim"))
-
-        install_hook_runners(agent)   # prompt 型 hook 在第一次 query 之前（session_start、/compact）就可能被叫到
-        for ran in await agent.begin_session("resume" if agent.scope.session.messages else "startup"):
-            out.handle(ran)
-
         if print_mode:
+            for note in window_warnings(agent):
+                console.print(diagnostic_warning(note, console=console), soft_wrap=True)
+            if (slot_note := single_slot_notice(agent)) is not None:
+                console.print(Text(slot_note, style="dim"))
+
+            install_hook_runners(agent)   # prompt 型 hook 在第一次 query 之前（session_start、/compact）就可能被叫到
+            for ran in await agent.begin_session("resume" if agent.scope.session.messages else "startup"):
+                out.handle(ran)
             from ..permission.trust import TrustStore
 
             explicitly_trusted = bool(getattr(args, "trust", False)) or TrustStore.load().is_trusted(cfg.workdir)
@@ -1343,6 +1384,11 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
             warn_trace_failure(agent.scope.session, console)
             return 0 if done and done.stop_reason == "end_turn" else 1
 
+        startup_window_notes = list(window_warnings(agent))
+        startup_slot_note = single_slot_notice(agent)
+        install_hook_runners(agent)   # prompt 型 hook 在第一次 query 之前（session_start、/compact）就可能被叫到
+        startup_hook_events = await agent.begin_session("resume" if agent.scope.session.messages else "startup")
+
         agent.reconfigure(
             memory_extraction=bool(cfg.auto_memory and cfg.memory_extraction and not cfg.restrict_project),
             memory_read_only=bool(cfg.restrict_project),
@@ -1372,42 +1418,9 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
             router = _attr("InputRouter")(
                 console, commands=all_slash_commands(agent.services.project), workdir=agent.scope.workdir,
                 read_denied=lambda: agent.services.permissions.read_deny_filter(agent.check_scope()))
-        fact = window_fact(agent)
-        pool = agent.services.model_pool
-        active_lead = agent.lead_model
-        print_welcome(console, version=__version__, model=name,
-                      base_url=getattr(active_lead, "base_url", "") if active_lead is not None else "",
-                      context_tokens=effective_window(agent, cfg) if pool.is_configured else 0,
-                      context_source=fact.label if fact else "",
-                      workdir=str(agent.scope.workdir), mode=agent.config.mode,
-                      session_id=agent.scope.session.id, resumed_messages=len(agent.scope.session.messages),
-                      shell=current_shell().label,
-                      model_configured=pool.is_configured,
-                      restricted=bool(cfg.restrict_project))
-        plugin_packs = (
-            agent.services.project.plugin_discovery.packs
-            if agent.services.project.plugin_discovery is not None else ()
-        )
-        loaded = [f"{len(agent.services.project.instructions)} 個專案說明檔" if agent.services.project.instructions else "",
-                  f"{len(agent.services.project.skills)} 個 Skill" if agent.services.project.skills else "",
-                  f"{len(plugin_packs)} 個 Plugin Pack" if plugin_packs else "",
-                  f"{agent.services.hooks.count()} 個 hook" if agent.services.hooks.count() else ""]
-        if any(loaded):
-            console.print(Text(f"· 已載入 {'、'.join(x for x in loaded if x)}（/context 查看）", style="dim"))
-        if agent.services.mcp is not None and agent.services.mcp.configs:
-            statuses = await agent.services.mcp.start_all(agent.scope.tools)
-            ok_n = sum(1 for s in statuses if s.connected)
-            tool_n = sum(s.tool_count for s in statuses if s.connected)
-            if ok_n:
-                console.print(Text(f"· 已連線 {ok_n} 個 MCP 伺服器（{tool_n} 個延遲工具，可用 /mcp 查看）", style="dim"))
-            for s in statuses:
-                if not s.connected and s.error != "disabled":
-                    console.print(Text(f"· MCP 伺服器 {s.name} 連線失敗：{s.error}", style="yellow"))
-        if router.fallback_notice:
-            console.print(Text(f"· {router.fallback_notice}", style="dim"))
         router.start()
         router.on_interrupt = interrupter.interrupt
-        router.on_cycle_mode = lambda: cycle_permission_mode(agent)
+        router.on_cycle_mode = lambda: cycle_permission_mode(agent, console=console)
         prompt_lock = asyncio.Lock()
         router.prompt_lock = prompt_lock
         router.on_notice = renderer.note
@@ -1427,6 +1440,7 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
             screen.get_last_assistant_text = lambda: last_assistant_text(agent.scope.session.messages)
             screen.live_background_count = lambda: live_background_count(app.agent)
 
+        attach_ui_callbacks: Callable[[], None] | None = None
         if interactive_tty:
             # Pre-warm frozen system prompt and initial task snapshot off the event loop so first status render never blocks UI.
             try:
@@ -1437,11 +1451,47 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
                 await asyncio.sleep(0)
 
             task_cache: list | None = None
+            task_cache_dirty = False
+            task_refresh_inflight = False
+            task_refresh_needed = False
+            ui_thread_id = threading.get_ident()
             if app.agent.services.tasks is not None:
                 try:
                     task_cache = await asyncio.to_thread(app.agent.services.tasks.list)
                 except (OSError, ValueError):
                     task_cache = []
+
+            async def _refresh_tasks_bg() -> None:
+                nonlocal task_cache, task_cache_dirty, task_refresh_inflight, task_refresh_needed
+                store = app.agent.services.tasks
+                try:
+                    while task_refresh_needed and store is not None:
+                        task_refresh_needed = False
+                        try:
+                            fresh = await asyncio.to_thread(store.list)
+                        except (OSError, ValueError):
+                            fresh = [] if task_cache is None else task_cache
+                        task_cache = fresh
+                        task_cache_dirty = False
+                        if screen is not None:
+                            screen.mark_dirty("tasks", "status")
+                finally:
+                    task_refresh_inflight = False
+
+            def _schedule_task_refresh() -> None:
+                nonlocal task_refresh_inflight, task_refresh_needed
+                if app.agent.services.tasks is None:
+                    return
+                if threading.get_ident() != ui_thread_id:
+                    try:
+                        loop.call_soon_threadsafe(_schedule_task_refresh)
+                    except RuntimeError:
+                        pass
+                    return
+                task_refresh_needed = True
+                if not task_refresh_inflight and not loop.is_closed():
+                    task_refresh_inflight = True
+                    loop.create_task(_refresh_tasks_bg())
 
             def _get_tasks() -> list | None:
                 nonlocal task_cache
@@ -1449,14 +1499,36 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
                     return None
                 if task_cache is None:
                     try:
-                        task_cache = app.agent.services.tasks.list()
-                    except (OSError, ValueError):
-                        task_cache = []
+                        asyncio.get_running_loop()
+                        _schedule_task_refresh()
+                        return []
+                    except RuntimeError:
+                        try:
+                            task_cache = app.agent.services.tasks.list()
+                        except (OSError, ValueError):
+                            task_cache = []
+                elif task_cache_dirty:
+                    try:
+                        asyncio.get_running_loop()
+                        _schedule_task_refresh()
+                    except RuntimeError:
+                        pass
                 return task_cache
 
             def _invalidate_tasks() -> None:
-                nonlocal task_cache
-                task_cache = None
+                nonlocal task_cache, task_cache_dirty
+                task_cache_dirty = True
+                if loop.is_closed():
+                    task_cache = None
+                    return
+                try:
+                    asyncio.get_running_loop()
+                    _schedule_task_refresh()
+                except RuntimeError:
+                    if threading.get_ident() != ui_thread_id:
+                        _schedule_task_refresh()
+                    else:
+                        task_cache = None
 
             def _on_renderer_event(e: ev.Event) -> None:
                 if isinstance(e, ev.TaskChanged):
@@ -1524,15 +1596,17 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
                         items.append(coerce_activity_item(row))
                 return items
 
-            def _activity_digest() -> tuple[int, int, tuple[str, ...], int, int]:
-                from ..runtime.agent_registry import MAIN, RUNNING
+            def _activity_digest() -> tuple[Any, ...]:
+                from ..runtime.agent_registry import MAIN, QUEUED, RUNNING
 
                 rows = _unified_rows()
                 non_main = [r for r in rows if r.name != MAIN]
                 running_agents = sum(1 for r in non_main if r.kind == "agent" and r.status == RUNNING)
+                queued_agents = sum(1 for r in non_main if r.kind == "agent" and r.status == QUEUED)
                 running_shells = app.agent.services.jobs.live_count()
                 transient_tags = tuple(sorted({r.kind for r in non_main if not r.long_lived and r.status == RUNNING}))
-                return (running_agents, running_shells, transient_tags, len(non_main), footer_hysteresis.held_rows)
+                row_states = tuple((r.name, r.status, r.blocked_reason, r.activity) for r in non_main)
+                return (running_agents, queued_agents, running_shells, transient_tags, row_states, footer_hysteresis.held_rows)
 
             def _build_footer(width: int, selected: str | None, pause_fade: bool) -> list[Text]:
                 now = time.monotonic()
@@ -1559,21 +1633,22 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
                 footer_hysteresis.reset()
 
             def _build_status() -> Text | None:
-                from ..runtime.agent_registry import MAIN, RUNNING
+                from ..runtime.agent_registry import ACTIVE_STATUSES, MAIN, RUNNING
 
                 tasks = _get_tasks()
-                bits = task_status_bits(console, tasks) if tasks is not None else None
+                bits = task_status_bits(console, tasks) if tasks is not None else [Text("閒置", style="#64748b")]
                 comp = app.agent.effective_compaction()
                 rows = _unified_rows()
                 non_main = [r for r in rows if r.name != MAIN]
                 running_agents = sum(1 for r in non_main if r.kind == "agent" and r.status == RUNNING)
+                active_agents = sum(1 for r in non_main if r.kind == "agent" and r.status in ACTIVE_STATUSES)
                 running_shells = app.agent.services.jobs.live_count()
                 running_activities = sum(1 for r in non_main if not r.long_lived and r.status == RUNNING)
                 transient_tags = sorted({r.kind for r in non_main if not r.long_lived and r.status == RUNNING})
-                if bits and len(bits) == 1 and bits[0].plain == "idle":
+                if bits and len(bits) == 1 and bits[0].plain in ("閒置", "idle"):
                     if interrupter.request is not None:
                         bits = [Text("處理中", style="cyan")]
-                    elif running_agents > 0 or running_shells > 0:
+                    elif active_agents > 0 or running_shells > 0:
                         bits = [Text("背景執行中", style="cyan")]
                 return status_line(
                     console,
@@ -1590,6 +1665,7 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
                     activities=running_activities,
                     panel_rows=len(non_main),
                     activity_tags=transient_tags,
+                    keybind_hint="Ctrl+G 編輯" if screen is not None else None,
                     reserved_cells=screen.status_reserved_cells if screen is not None else 0,
                 )
 
@@ -1619,8 +1695,16 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
             def _log_bg_row(name: str) -> list[str]:
                 job = app.agent.services.jobs.jobs.get(name)
                 if job is not None:
-                    raw = job.output.replace("\r\n", "\n").replace("\r", "\n")
-                    return raw.splitlines() if raw else ["（尚無輸出內容）"]
+                    raw = job.output
+                    if not raw:
+                        return ["（尚無輸出內容）"]
+                    truncated = len(raw) > 65_536
+                    if truncated:
+                        raw = raw[-65_536:]
+                    lines = raw.replace("\r\n", "\n").replace("\r", "\n").splitlines()
+                    if truncated:
+                        return ["…（已略過較早輸出，僅顯示最後部分）", *lines]
+                    return lines
                 return app.agent.services.agent_registry.transcript(name)
 
             def _open_activity_viewer(
@@ -1628,12 +1712,15 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
                 initial_subview: str = "list",
             ) -> ActivityPanel:
                 subview = "detail" if initial_subview == "detail" else "list"
+                pool = getattr(app.agent.services, "model_pool", None)
+                slot_fn = getattr(pool, "slot_summary", None)
                 return ActivityPanel(
                     fetch_items=lambda: _activity_items(pause_eviction=True),
                     fetch_log=_log_bg_row,
                     stop_item=_stop_bg_row,
                     clear_item=_clear_bg_row,
                     detach_monitor=app.agent.services.jobs.detach_monitor,
+                    slot_summary_fn=slot_fn if callable(slot_fn) else None,
                     initial_id=initial_id,
                     initial_subview=subview,
                 )
@@ -1655,22 +1742,106 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
                     now_m = time.monotonic()
                     if tasks_all_done_since is None:
                         tasks_all_done_since = now_m
-                    hide = tasks_done_dismissed or (now_m - tasks_all_done_since >= TASK_DONE_GRACE_S)
-                    return task_list_lines(tasks, width, hide_completed=hide)
+                    expired = now_m - tasks_all_done_since >= TASK_DONE_GRACE_S
+                    if expired:
+                        tasks_done_dismissed = True
+                    return task_list_lines(tasks, width, hide_completed=(tasks_done_dismissed or expired))
                 tasks_all_done_since = None
                 tasks_done_dismissed = False
                 return task_list_lines(tasks, width)
 
-            if screen is None:
-                renderer.status_fn = _build_status
-            else:
-                screen.status_fn = _build_status
-                screen.activity_digest_fn = _activity_digest
-                screen.footer_fn = _build_footer
-                screen.footer_selectable_fn = _footer_selectable
-                screen.on_reset_footer = _reset_footer
-                screen.on_open_activity_viewer = _open_activity_viewer
-                screen.task_fn = _build_tasks
+            def _footer_next_expiry() -> float | None:
+                if screen is None:
+                    return None
+                now_m = time.monotonic()
+                pause = screen._footer_pause_fade()
+                return footer_hysteresis.next_expiry(
+                    _unified_rows(now_m, pause_eviction=pause),
+                    now_m,
+                    selected=screen._footer_sel,
+                    pause_fade=pause,
+                )
+
+            def _task_collapse_due() -> float | None:
+                from .task_list import TASK_DONE_GRACE_S
+
+                if tasks_all_done_since is not None and not tasks_done_dismissed:
+                    return tasks_all_done_since + TASK_DONE_GRACE_S
+                return None
+
+            def _attach_ui_callbacks() -> None:
+                if screen is None:
+                    renderer.status_fn = _build_status
+                else:
+                    screen.status_fn = _build_status
+                    screen.activity_digest_fn = _activity_digest
+                    screen.footer_fn = _build_footer
+                    screen.footer_selectable_fn = _footer_selectable
+                    screen.footer_next_expiry_fn = _footer_next_expiry
+                    screen.on_reset_footer = _reset_footer
+                    screen.on_open_activity_viewer = _open_activity_viewer
+                    screen.task_fn = _build_tasks
+                    screen.task_collapse_due_fn = _task_collapse_due
+                    unsub_ui_listeners.append(
+                        app.agent.services.agent_registry.add_listener(lambda: screen.mark_dirty("footer", "status"))
+                    )
+                    unsub_ui_listeners.append(
+                        app.agent.services.jobs.add_listener(lambda: screen.mark_dirty("footer", "status"))
+                    )
+                    if app.agent.services.tasks is not None:
+                        unsub_ui_listeners.append(app.agent.services.tasks.add_listener(_invalidate_tasks))
+
+            attach_ui_callbacks = _attach_ui_callbacks
+
+        fact = window_fact(agent)
+        pool = agent.services.model_pool
+        active_lead = agent.lead_model
+        with (screen.suspend_frames() if screen is not None else nullcontext()):
+            if attach_ui_callbacks is not None:
+                attach_ui_callbacks()
+            print_welcome(console, version=__version__, model=name,
+                          base_url=getattr(active_lead, "base_url", "") if active_lead is not None else "",
+                          context_tokens=effective_window(agent, cfg) if pool.is_configured else 0,
+                          context_source=fact.label if fact else "",
+                          workdir=str(agent.scope.workdir), mode=agent.config.mode,
+                          session_id=agent.scope.session.id, resumed_messages=len(agent.scope.session.messages),
+                          shell=current_shell().label,
+                          model_configured=pool.is_configured,
+                          restricted=bool(cfg.restrict_project))
+            plugin_packs = (
+                agent.services.project.plugin_discovery.packs
+                if agent.services.project.plugin_discovery is not None else ()
+            )
+            loaded = [f"{len(agent.services.project.instructions)} 個專案說明檔" if agent.services.project.instructions else "",
+                      f"{len(agent.services.project.skills)} 個 Skill" if agent.services.project.skills else "",
+                      f"{len(plugin_packs)} 個 Plugin Pack" if plugin_packs else "",
+                      f"{agent.services.hooks.count()} 個 hook" if agent.services.hooks.count() else ""]
+            if any(loaded):
+                console.print(Text(f"· 已載入 {'、'.join(x for x in loaded if x)}（/context 查看）", style="dim"))
+            if startup_notices is not None:
+                startup_notices.flush()
+            for note in startup_window_notes:
+                console.print(diagnostic_warning(note, console=console), soft_wrap=True)
+            if startup_slot_note is not None:
+                console.print(Text(startup_slot_note, style="dim"))
+            for ran in startup_hook_events:
+                out.handle(ran)
+            if screen is not None:
+                screen.starting_up = False
+                screen.mark_dirty("status", "footer", "tasks", "transcript")
+        if screen is not None:
+            screen.flush_now()
+        if agent.services.mcp is not None and agent.services.mcp.configs:
+            statuses = await agent.services.mcp.start_all(agent.scope.tools)
+            ok_n = sum(1 for s in statuses if s.connected)
+            tool_n = sum(s.tool_count for s in statuses if s.connected)
+            if ok_n:
+                console.print(Text(f"· 已連線 {ok_n} 個 MCP 伺服器（{tool_n} 個延遲工具，可用 /mcp 查看）", style="dim"))
+            for s in statuses:
+                if not s.connected and s.error != "disabled":
+                    console.print(Text(f"· MCP 伺服器 {s.name} 連線失敗：{s.error}", style="yellow"))
+        if router.fallback_notice:
+            console.print(Text(f"· {router.fallback_notice}", style="dim"))
 
         def _task_was_interrupted(task: asyncio.Task) -> bool:
             if task.cancelled():
@@ -1794,8 +1965,6 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
             return interrupted
 
         boot.mark("ready")
-        if screen is not None:
-            screen.starting_up = False
         if trace is not None:
             boot.flush_to(trace)
             trace.lifecycle("ready")
@@ -1893,6 +2062,8 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
         raise
     finally:
         in_shutdown = True
+        if startup_notices is not None:
+            startup_notices.flush()
         if screen is not None:
             screen.starting_up = False
         if shutdown_mode is ShutdownMode.NORMAL and not print_mode:
@@ -1976,7 +2147,13 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
             _fsync_session_wal(agent.scope.session)
             if trace is not None:
                 trace.lifecycle("shutdown_complete", status="error" if exit_code else "ok", exit_code=exit_code)
+                trace.close()
         finally:
+            for unsub in unsub_ui_listeners:
+                try:
+                    unsub()
+                except Exception:  # noqa: BLE001
+                    pass
             if screen is not None:
                 if shutdown_mode is ShutdownMode.FORCED_CTRL_C:
                     screen.restore_terminal_now(replay=True)

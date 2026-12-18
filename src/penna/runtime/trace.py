@@ -77,13 +77,18 @@ model_call.engine 是回答那次呼叫的節點的方言名稱（走備援時�
 
 from __future__ import annotations
 
+import asyncio
+import atexit
+from collections import deque
 import hashlib
 import json
 import os
 import re
 import sys
 import tempfile
+import threading
 import time
+import weakref
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from pathlib import Path
@@ -98,8 +103,28 @@ from ..utils.private_files import PRIVATE_DIR_MODE
 SCHEMA = 2
 MAX_SPILL_BYTES = 500 * 1024 * 1024
 _OPEN: dict[Path, "Trace"] = {}
+_ALL_TRACES: "weakref.WeakSet[Trace]" = weakref.WeakSet()
 _SAFE = re.compile(r"[^A-Za-z0-9_.-]+")
 _JUDGE: ContextVar[tuple[Any, str] | None] = ContextVar("trace_judge", default=None)
+
+
+def _has_running_loop() -> bool:
+    try:
+        asyncio.get_running_loop()
+        return True
+    except RuntimeError:
+        return False
+
+
+def _flush_all_traces() -> None:
+    for t in list({*list(_OPEN.values()), *list(_ALL_TRACES)}):
+        try:
+            t.close(timeout=5.0)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+atexit.register(_flush_all_traces)
 
 
 def spill_ephemeral_output(session: Any, tool_call_id: str, tool: str, text: str, agent: str = "") -> Path | None:
@@ -217,13 +242,77 @@ class Trace:
         self._output_paths: dict[tuple[str, str], list[str]] = {}
         self._spilled_bytes: int = 0
         self.write_errors: list[str] = []
+        self._pending_lock = threading.Lock()
+        self._pending_cond = threading.Condition(self._pending_lock)
+        self._write_lock = threading.Lock()
+        self._queue: deque[tuple[int, str, str, dict[str, Any], float]] = deque()
+        self._writing = False
+        self._stop_requested = False
+        self._closed = False
+        self._writer_thread: threading.Thread | None = None
         self.obs = ObservabilityLog(sink=self._obs_sink)
         self.resources = ResourceMonitor()
+        _ALL_TRACES.add(self)
 
     def _fail(self, e: BaseException) -> None:
         msg = f"{type(e).__name__}: {e}"
-        self.failed = self.failed or msg
-        self.write_errors.append(scrub_error_text(msg))
+        with self._pending_lock:
+            self.failed = self.failed or msg
+            self.write_errors.append(scrub_error_text(msg))
+
+    def _ensure_writer_locked(self) -> None:
+        if self._writer_thread is not None and self._writer_thread.is_alive():
+            return
+        self._stop_requested = False
+        t = threading.Thread(
+            target=self._writer_loop,
+            name=f"penna-trace-{self.root.name[:24]}",
+            daemon=True,
+        )
+        self._writer_thread = t
+        t.start()
+
+    def _writer_loop(self) -> None:
+        while True:
+            with self._pending_cond:
+                while not self._queue and not self._stop_requested:
+                    self._pending_cond.wait()
+                if not self._queue and self._stop_requested:
+                    return
+                seq, type_, file_template, fields, ts = self._queue.popleft()
+                self._writing = True
+            try:
+                self._write_locked(type_, file_template, fields, seq=seq, ts=ts)
+            except Exception as exc:  # noqa: BLE001
+                self._fail(exc)
+            finally:
+                with self._pending_cond:
+                    self._writing = False
+                    if not self._queue:
+                        self._pending_cond.notify_all()
+
+    def flush(self, timeout: float = 5.0) -> bool:
+        """Wait for any background trace writes to complete within timeout seconds."""
+        deadline = time.monotonic() + max(0.0, timeout)
+        with self._pending_cond:
+            while self._queue or self._writing:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return False
+                self._pending_cond.wait(timeout=rem)
+            return True
+
+    def close(self, timeout: float = 5.0) -> None:
+        """Flush pending trace writes and stop the single-writer background thread."""
+        self.flush(timeout=timeout)
+        with self._pending_cond:
+            self._closed = True
+            self._stop_requested = True
+            self._pending_cond.notify_all()
+            t = self._writer_thread
+            self._writer_thread = None
+        if t is not None and t is not threading.current_thread():
+            t.join(timeout=min(1.0, max(0.0, timeout)))
 
     def _obs_sink(self, record: dict[str, Any]) -> None:
         self.record(OBS_TYPE, **record)
@@ -289,20 +378,54 @@ class Trace:
         self.record("process_start", pid=os.getpid(), session_file=str(session.path),
                     harness_version=_harness_version(), harness_source_sha=_source_sha())
 
+    def _write_locked(
+        self,
+        type_: str,
+        file_template: str,
+        fields: dict[str, Any],
+        *,
+        seq: int | None = None,
+        ts: float | None = None,
+    ) -> int:
+        with self._write_lock:
+            lock: Any = file_lock(self._lock_path, 2)   # 每個事件都要寫：不建 ExitStack，直接進出鎖
+            try:
+                lock.__enter__()
+            except (TimeoutError, OSError):
+                lock = None   # 拿不到鎖照樣寫（與舊行為相同）
+            try:
+                return self._append(type_, file_template, fields, seq=seq, ts=ts)
+            finally:
+                if lock is not None:
+                    lock.__exit__(None, None, None)
+
     def record(self, type_: str, file_template: str = "", **fields: Any) -> int:
         """寫一行紀錄；回傳它的序號。每個序號只有一行，序號嚴格遞增。
         file_template（例如 "outputs/{seq:06d}-Bash.txt"）：用拿到的序號填出這筆紀錄的 file 欄位。
         兩個行程可能接續同一個對話、寫同一個 trace：取序號與寫入都在跨行程的檔案鎖內，並先讀進別人寫的新紀錄。"""
-        lock: Any = file_lock(self._lock_path, 2)   # 每個事件都要寫：不建 ExitStack，直接進出鎖
-        try:
-            lock.__enter__()
-        except (TimeoutError, OSError):
-            lock = None   # 拿不到鎖照樣寫（與舊行為相同）
-        try:
-            seq = self._append(type_, file_template, fields)
-        finally:
-            if lock is not None:
-                lock.__exit__(None, None, None)
+        if _has_running_loop():
+            with self._pending_cond:
+                if not self._closed:
+                    self._ensure_writer_locked()
+                    self._seq += 1
+                    seq = self._seq
+                    fields_copy = dict(fields)
+                    if file_template:
+                        fields_copy["file"] = file_template.format(seq=seq)
+                    ts = round(time.time(), 3)
+                    self._queue.append((seq, type_, file_template, fields_copy, ts))
+                    self._pending_cond.notify_all()
+                else:
+                    seq = -1
+            if seq >= 0:
+                if type_ == "model_call":
+                    usage = fields.get("usage") or {}
+                    self.obs.dataflow("model", "session", "model_response", size_before=usage.get("prompt_tokens"),
+                                      size_after=usage.get("completion_tokens"), agent=fields.get("agent", ""),
+                                      role=fields.get("role", ""), model_seq=seq)
+                return seq
+        self.flush(timeout=5.0)
+        seq = self._write_locked(type_, file_template, fields)
         if type_ == "model_call":
             usage = fields.get("usage") or {}
             self.obs.dataflow("model", "session", "model_response", size_before=usage.get("prompt_tokens"),
@@ -310,20 +433,46 @@ class Trace:
                               role=fields.get("role", ""), model_seq=seq)
         return seq
 
-    def _append(self, type_: str, file_template: str, fields: dict[str, Any]) -> int:
+    def _append(
+        self,
+        type_: str,
+        file_template: str,
+        fields: dict[str, Any],
+        *,
+        seq: int | None = None,
+        ts: float | None = None,
+    ) -> int:
         events = self._events_path
         try:
             size = events.stat().st_size if events.is_file() else 0
             if size != self._events_file_size:
                 from_offset = self._events_file_size if size > self._events_file_size else 0
-                self._seq, _, self._events_file_size = _read_from(events, from_offset, self._seq)
+                with self._pending_lock:
+                    cur_seq = self._seq
+                ext_top, _, self._events_file_size = _read_from(events, from_offset, cur_seq)
+                with self._pending_lock:
+                    if ext_top > self._seq:
+                        self._seq = ext_top
+                    if seq is None:
+                        self._seq += 1
+                        seq = self._seq
+                    elif seq <= ext_top:
+                        self._seq = max(self._seq, ext_top) + 1
+                        seq = self._seq
+            elif seq is None:
+                with self._pending_lock:
+                    self._seq += 1
+                    seq = self._seq
         except OSError as e:
             self._fail(e)
-        self._seq += 1
-        seq = self._seq
+            if seq is None:
+                with self._pending_lock:
+                    self._seq += 1
+                    seq = self._seq
         if file_template:
             fields["file"] = file_template.format(seq=seq)
-        line = dumps_utf8_safe({"seq": seq, "ts": round(time.time(), 3), "type": type_, **fields}, default=str)
+        ts_val = round(time.time(), 3) if ts is None else ts
+        line = dumps_utf8_safe({"seq": seq, "ts": ts_val, "type": type_, **fields}, default=str)
         try:
             with events.open("ab") as f:
                 f.write((line + "\n").encode("utf-8", errors="replace"))
@@ -339,10 +488,12 @@ class Trace:
     def take_failure(self) -> str:
         """還沒告訴使用者的寫入失敗訊息；每個失敗只回傳一次，之後回 ""。寫入失敗不會中斷執行，
         但事後追查會缺紀錄，所以請求結束時由 CLI 呼叫它，把這件事講出來。"""
-        if self.failed and self.failed != self._failure_already_reported:
-            self._failure_already_reported = self.failed
-            return self.failed
-        return ""
+        self.flush(timeout=5.0)
+        with self._pending_lock:
+            if self.failed and self.failed != self._failure_already_reported:
+                self._failure_already_reported = self.failed
+                return self.failed
+            return ""
 
     def _put(self, rel: str, text: str) -> bool:
         path = self.root / rel
@@ -385,9 +536,11 @@ class Trace:
             entries.append(path)
 
     def output_paths(self, agent: str, tool_call_id: str) -> list[str]:
+        self.flush(timeout=5.0)
         return list(self._output_paths.get((agent, tool_call_id), ()))
 
     def output_path(self, agent: str, tool_call_id: str, occurrence: int = -1) -> str:
+        self.flush(timeout=5.0)
         entries = self._output_paths.get((agent, tool_call_id))
         if not entries:
             return ""
@@ -498,6 +651,7 @@ async def trace_stream(trace: Trace, stream: AsyncIterator[Any], *, agent: str, 
     calls: dict[int, dict[str, Any]] = {}
     usage: dict[str, int] = {}
     error = finish = ""
+    non_cancel_error = False
     tool_calls = restarts = 0
     try:
         async for e in stream:
@@ -524,6 +678,7 @@ async def trace_stream(trace: Trace, stream: AsyncIterator[Any], *, agent: str, 
             yield e
     except BaseException as e:
         error = scrub_error_text(f"{type(e).__name__}: {e}")
+        non_cancel_error = not isinstance(e, asyncio.CancelledError)
         raise
     finally:
         duration = round(time.perf_counter() - started, 3)
@@ -546,6 +701,8 @@ async def trace_stream(trace: Trace, stream: AsyncIterator[Any], *, agent: str, 
         if not full_request:
             fields["response_sha"] = trace.response(_response_message("".join(text), "".join(reasoning), calls))
         trace.record("model_call", **fields)
+        if non_cancel_error:
+            trace.flush(timeout=2.0)
 
 
 class TracedAuxModel:

@@ -17,6 +17,7 @@ from ..context.compact import MessageTokenMemo, estimate_text, estimate_tokens
 from ..context.config import mask_url_password
 from ..context.session import Session, is_subagent_session, sessions_dir
 from ..model.dialect import WindowFact
+from ..utils.humanize import fmt_tokens_si
 from ..utils.pricing import format_cost_usd
 from .render import can_print, context_level, data_table, fmt_k, fmt_n, fmt_pct, fmt_s, kv_table, safe, section, usage_bar
 from .theme import current_theme
@@ -403,9 +404,8 @@ def _allocate(sizes: list[int], cells: int) -> list[int]:
     return out
 
 
-def fmt_tokens(n: int) -> str:
-    n = int(n or 0)
-    return f"{n / 1000:.1f}".rstrip("0").rstrip(".") + "k" if n >= 1000 else str(n)
+def fmt_tokens(n: int | None) -> str:
+    return fmt_tokens_si(n)
 
 
 def fmt_share(n: int, base: int) -> str:
@@ -552,7 +552,8 @@ def build_context_skill_rows(
         count = len(group.skills)
         if show_headers:
             unit = "skill" if count == 1 else "skills"
-            rows.append([Text(f"{group.label} ({count} {unit})", style="bold"), Text("", style="dim")])
+            arrow = "▾ " if show_all else "▸ "
+            rows.append([Text(f"{arrow}{group.label} ({count} {unit})", style="bold"), Text("", style="dim")])
         visible = group.skills if show_all else group.skills[:limit]
         indent = "  " if show_headers else ""
         for sk in visible:

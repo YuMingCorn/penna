@@ -101,7 +101,10 @@ def _since(row: AgentRow) -> str:
 
 def _activity(row: AgentRow, shells: int) -> str:
     if row.status == QUEUED:
-        return row.activity or "queued (shared workspace)"
+        if row.activity:
+            return row.activity
+        reason = getattr(row, "blocked_reason", "")
+        return f"queued ({reason})" if reason else "queued"
     if row.status != RUNNING:
         base = {DONE: "完成", FAILED: "失敗", STOPPED: "已停止"}.get(row.status, "")
         if row.activity:
@@ -225,22 +228,25 @@ def _line(row: AgentRow, shells: int, name_w: int, width: int, level: int,
 
 
 def _overflow_priority(row: Any, idx: int, *, selected: str | None) -> tuple[int, int, float, int]:
-    """嚴格滿溢優先序（main 錨點列恆置頂，其餘依優先序 0 → 3 保留至 MAX_ROWS 上限）：
+    """嚴格滿溢優先序（main 錨點列恆置頂，其餘依優先序 0 → 4 保留至 MAX_ROWS 上限）：
     0: 目前鍵盤焦點所在列
-    1: 執行中／排隊中（ACTIVE_STATUSES）長任務（agent、shell、monitor）
-    2: 執行中／排隊中（ACTIVE_STATUSES）短促系統活動
-    3: 所有終態列（done、stopped、failed），依 finished_at 由新到舊（最早完成者 FIFO 優先淘汰）
+    1: 執行中（RUNNING）長任務（agent、shell、monitor）— 嚴格高於 QUEUED，絕不餓死
+    2: 排隊中（QUEUED）長任務
+    3: 執行中／排隊中（ACTIVE_STATUSES）短促系統活動
+    4: 所有終態列（done、stopped、failed），依 finished_at 由新到舊（最早完成者 FIFO 優先淘汰）
     """
     if selected is not None and row.name == selected:
         return (0, 0, 0.0, idx)
     if row.status in ACTIVE_STATUSES:
         kind = _row_kind(row)
         is_long = kind in LONG_LIVED_KINDS or (_row_long_lived(row) and kind not in SYSTEM_ACTIVITY_KINDS)
-        return (1 if is_long else 2, 0, 0.0, idx)
+        if not is_long:
+            return (3, 0, 0.0, idx)
+        return (1 if row.status == RUNNING else 2, 0, 0.0, idx)
     finished = _row_finished_at(row)
     if finished is not None:
-        return (3, 0, -float(finished), idx)
-    return (3, 1, 0.0, idx)
+        return (4, 0, -float(finished), idx)
+    return (4, 1, 0.0, idx)
 
 
 def _plan(
@@ -248,6 +254,7 @@ def _plan(
     shells: Mapping[str, int],
     *,
     selected: str | None = None,
+    allow_terminal_grace: bool = False,
 ) -> tuple[list[AgentRow], int]:
     """回傳（顯示的列含 main, 被 +N 擠掉的數量）。只保留 main 與長任務（agent、shell、monitor）。"""
     del shells
@@ -264,6 +271,20 @@ def _plan(
     chosen = entries[:budget]
     picked_indices = {idx for _, idx in chosen}
 
+    if allow_terminal_grace and budget > 0 and len(chosen) == budget:
+        all_active = all(
+            others[idx].status in ACTIVE_STATUSES or (selected is not None and others[idx].name == selected)
+            for _, idx in chosen
+        )
+        if all_active:
+            pushed_terminal = [
+                (prio, idx)
+                for prio, idx in entries[budget:]
+                if others[idx].status not in ACTIVE_STATUSES
+            ]
+            if pushed_terminal:
+                picked_indices.add(pushed_terminal[0][1])
+
     shown = main + [r for idx, r in enumerate(others) if idx in picked_indices]
     hidden = len(others) - len(picked_indices)
     return shown, hidden
@@ -274,9 +295,13 @@ def selectable_rows(
     shells: Mapping[str, int] | None = None,
     *,
     selected: str | None = None,
+    allow_terminal_grace: bool = False,
 ) -> list[AgentRow]:
     """面板上看得到、鍵盤選得到的長任務列（不含 main，也不含短促系統活動）。"""
-    return [r for r in _plan(rows, shells or {}, selected=selected)[0] if r.name != MAIN and _row_kind(r) != MAIN]
+    return [
+        r for r in _plan(rows, shells or {}, selected=selected, allow_terminal_grace=allow_terminal_grace)[0]
+        if r.name != MAIN and _row_kind(r) != MAIN
+    ]
 
 
 def resolve_focus(
@@ -310,14 +335,14 @@ def resolve_focus(
 
 
 def agent_panel_lines(rows: Sequence[AgentRow], width: int, *, shells: Mapping[str, int] | None = None,
-                      selected: str | None = None) -> list[Text]:
+                      selected: str | None = None, allow_terminal_grace: bool = False) -> list[Text]:
     """rows 是背景活動快照（main 在最前）。只顯示長任務（agent、shell、monitor）；
     完全沒有非 main 長任務列時回傳 []。"""
     filtered = [r for r in rows if _is_footer_row(r)]
     if not any(r.name != MAIN and _row_kind(r) != MAIN for r in filtered):
         return []
     shells = shells or {}
-    shown, hidden = _plan(filtered, shells, selected=selected)
+    shown, hidden = _plan(filtered, shells, selected=selected, allow_terminal_grace=allow_terminal_grace)
     width = max(20, width)
 
     def build(level: int) -> tuple[list[Text], bool]:
@@ -427,8 +452,31 @@ class FooterHysteresis:
         vis = self.visible_rows(rows, now, selected=selected, pause_fade=pause_fade)
         if not any(r.name != MAIN and _row_kind(r) != MAIN for r in vis):
             return []
-        shown, _ = _plan(vis, shells or {}, selected=selected)
+        shown, _ = _plan(vis, shells or {}, selected=selected, allow_terminal_grace=True)
         return [r for r in shown if r.name != MAIN and _row_kind(r) != MAIN]
+
+    def next_expiry(
+        self,
+        rows: Sequence[AgentRow],
+        now: float,
+        *,
+        selected: str | None = None,
+        pause_fade: bool = False,
+    ) -> float | None:
+        """回傳目前可見終態列中最早到期的 monotonic 時刻（用於精準喚醒 TTL 退場）。"""
+        if pause_fade or self._done_fade_s <= 0.0:
+            return None
+        earliest: float | None = None
+        for r in rows:
+            if not _is_footer_row(r) or r.name == MAIN or _row_kind(r) == MAIN:
+                continue
+            if r.status in ACTIVE_STATUSES or r.name == selected or r.name in self._faded:
+                continue
+            fin = self._finished_at(r, now)
+            exp = fin + self._done_fade_s
+            if earliest is None or exp < earliest:
+                earliest = exp
+        return earliest
 
     def render(
         self,
@@ -443,7 +491,7 @@ class FooterHysteresis:
         """產出底部面板各列，並套用 Stage 2 高度保留（不足 held_rows 時補空 Text("") 列）。"""
         vis = self.visible_rows(rows, now, selected=selected, pause_fade=pause_fade)
         if any(r.name != MAIN and _row_kind(r) != MAIN for r in vis):
-            content_lines = agent_panel_lines(vis, width, shells=shells, selected=selected)
+            content_lines = agent_panel_lines(vis, width, shells=shells, selected=selected, allow_terminal_grace=True)
         else:
             content_lines = []
 

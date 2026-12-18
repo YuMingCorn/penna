@@ -1,7 +1,7 @@
 # Keep turn interaction inline with a single turn queue and unified rewind
 
-Status: Implemented (extends ADR 0001 and ADR 0009; `/jobs` modal superseded by ADR 0018)
-Date: 2026-12-11
+Status: Implemented (extends ADR 0001 and ADR 0009; `/jobs` modal superseded by ADR 0018; 2026-12-18 keybinding amendment)
+Date: 2026-12-11 (amended 2026-12-18)
 
 Penna's interactive TUI accumulated conflicting interaction contracts as features landed. Approval prompts ask before showing a file diff or a full Bash command. Pending approvals from a **Background Subagent** steal keyboard focus while the user types a draft. Running turns split follow-up input across an `Enter` post-request queue and a `Ctrl+Enter` or `Alt+S` mid-turn steer queue, and `Ctrl+Enter` degrades in plain tmux and SSH sessions. Idle double `Esc` clears typed text, and `/rewind` restores workspace files without rewinding conversation history.
 
@@ -22,5 +22,6 @@ We adopt one inline turn contract for the main conversation and keep ADR 0009 mo
 - `src/penna/cli/input_layer.py`, `src/penna/runtime/loop.py`, and `src/penna/runtime/executor.py` retire `Ctrl+Enter`, `Alt+S`, and `Ctrl+X Ctrl+S`. Any `Enter` submission while running queues for soft injection at the next turn boundary after active tools finish, and runtime changes must pass the TLA+ tool-turn lifecycle check.
 - `Esc` never clears typed text, and `Ctrl+A` returns to Readline start-of-line in `src/penna/cli/keymap.py`. `Ctrl+C` first clears a non-empty draft, then interrupts an active run, and requires an inline `y` confirmation before exiting if any **Background Subagent** or **Background Shell Job** is still alive.
 - `src/penna/context/session.py` and `src/penna/permission/checkpoint.py` must support combined conversation branching and workspace **Checkpoint** restoration with an automatic undo **Checkpoint** while preserving tool-call and tool-result pairing across `/resume`.
-- ADR 0018 (`docs/adr/0018-zero-jitter-status-bar-and-modal-activity-viewer.md`) supersedes the `/jobs` modal reference in this document with the fixed single-line status bar and on-demand `Ctrl+G` modal **Background Activity** viewer while keeping the inline turn contract intact.
+- ADR 0018 (`docs/adr/0018-zero-jitter-status-bar-and-modal-activity-viewer.md`) supersedes the `/jobs` modal reference in this document with the fixed single-line status bar and on-demand `Alt+J` / `/agents` modal **Background Activity** viewer while keeping the inline turn contract intact.
 - Detailed keybinding fallbacks for tmux and SSH, default folding limits, 80-column status bar drop order, and implementation phases live in `docs/tui-interaction-spec.md`.
+- **2026-12-18 keybinding amendment (aligned with `docs/TUI_DESIGN_SYSTEM.md` §7):** `Esc` follows strict single-key precedence: interrupt active turn -> close active overlay -> clear a non-empty composer draft, while idle double-`Esc` on an empty input still opens `/rewind`. `Ctrl+G` is bound to open an external `$EDITOR` for editing long prompts back into the composer, and the modal **Background Activity** viewer (**History Inspector**, `ActivityPanel`) is invoked via `Alt+J` or `/agents`.

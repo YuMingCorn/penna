@@ -49,6 +49,7 @@ class AgentEntry:
     status: str = RUNNING
     finished: float | None = None  # time.monotonic()
     activity: str = ""            # 例如「執行 Read」
+    blocked_reason: str = ""      # "" | "waiting_slot" | "waiting_shared_workspace" | "queued"
     kind: str = "agent"           # "main" | "agent" | "shell" | "summary" | "memory" | "classifier" | "recall" | "hook"
     long_lived: bool = True
     usage: UsageTracker | None = field(default=None, repr=False)
@@ -76,12 +77,26 @@ class AgentRow:
     kind: str = "agent"
     long_lived: bool = True
     finished_at: float | None = None
+    blocked_reason: str = ""
 
 
 class AgentRegistry:
     def __init__(self) -> None:
         self._entries: dict[str, AgentEntry] = {}
         self._born = (time.monotonic(), time.time())    # 登記表隨 session 建立：main 的「自 …」與時間從這裡算
+        self._listeners: list[Callable[[], None]] = []
+
+    def add_listener(self, cb: Callable[[], None]) -> Callable[[], None]:
+        if cb not in self._listeners:
+            self._listeners.append(cb)
+        return lambda: self._listeners.remove(cb) if cb in self._listeners else None
+
+    def _notify(self) -> None:
+        for cb in list(self._listeners):
+            try:
+                cb()
+            except Exception:  # noqa: BLE001
+                pass
 
     def attach_main(self, usage: UsageTracker, *, model: str = "") -> None:
         """登記 lead；重複呼叫不會重置開始時間。"""
@@ -108,6 +123,7 @@ class AgentRegistry:
             kind=kind, long_lived=is_long_lived, usage=usage, stop=stop,
         )
         self._entries[name] = entry
+        self._notify()
         return entry
 
     def register_activity(
@@ -146,31 +162,52 @@ class AgentRegistry:
         label = f"{kind}:{model}" if model else kind
         self._log(entry, f"● {label}" + (f"  {summary}" if summary else ""))
         self._entries[activity_id] = entry
+        self._notify()
         return activity_id
 
     def update_activity(self, activity_id: str, *, summary: str | None = None, model: str | None = None) -> None:
         entry = self._entries.get(activity_id)
         if entry is None or entry.status not in ACTIVE_STATUSES:
             return
-        if summary is not None:
+        changed = False
+        if summary is not None and entry.activity != summary:
             entry.activity = summary
-        if model is not None:
+            changed = True
+        if model is not None and entry.model != model:
             entry.model = model
+            changed = True
+        if changed:
+            self._notify()
 
-    def set_status(self, name: str, status: str, *, activity: str | None = None) -> None:
+    def set_status(
+        self,
+        name: str,
+        status: str,
+        *,
+        activity: str | None = None,
+        blocked_reason: str | None = None,
+    ) -> None:
         entry = self._entries.get(name)
         if entry is None or entry.status not in ACTIVE_STATUSES:
             return
+        prev = (entry.status, entry.blocked_reason, entry.activity)
         entry.status = status
+        if blocked_reason is not None:
+            entry.blocked_reason = blocked_reason
+        elif status == RUNNING or status in (DONE, FAILED, STOPPED):
+            entry.blocked_reason = ""
         if activity is not None:
             entry.activity = activity
             if status == QUEUED and activity:
                 self._log(entry, f"· {activity}")
+        if (entry.status, entry.blocked_reason, entry.activity) != prev:
+            self._notify()
 
     def set_model(self, name: str, model: str) -> None:
         entry = self._entries.get(name)
-        if entry is not None and model:
+        if entry is not None and model and entry.model != model:
             entry.model = model
+            self._notify()
 
     def finish_activity(self, activity_id: str, *, status: str = DONE, summary: str = "") -> None:
         entry = self._entries.get(activity_id)
@@ -179,11 +216,13 @@ class AgentRegistry:
         entry.status = status
         entry.finished = time.monotonic()
         entry.activity = summary
+        entry.blocked_reason = ""
         entry.stop = None
         entry.ended = None
         if summary:
             self._log(entry, f"  ⎿ {'✗ ' if status == FAILED else ''}{summary}")
         self._evict_finished()
+        self._notify()
 
     def cancel_activity(self, activity_id: str) -> bool:
         """取消執行中的系統活動並立即收斂至 STOPPED；若為長任務則轉呼叫其 stop handle。"""
@@ -201,17 +240,22 @@ class AgentRegistry:
 
     def clear_failed_system_activities(self) -> None:
         """下一輪使用者送出新回合時，清除保留中的失敗短促系統活動列。"""
+        removed = False
         for name in [
             k for k, e in self._entries.items()
             if k != MAIN and not e.long_lived and e.status == FAILED
         ]:
             del self._entries[name]
+            removed = True
+        if removed:
+            self._notify()
 
     def observe(self, name: str, e: Any) -> None:
         """把子 agent 的事件轉成目前活動：ToolCall → 「執行 <工具>」，新一輪 → 「思考中」，壓縮／核准同步更新與寫入逐字稿。"""
         entry = self._entries.get(name)
         if entry is None or entry.status not in ACTIVE_STATUSES:
             return
+        prev_activity = entry.activity
         if isinstance(e, ev.ToolCall):
             entry.activity = f"執行 {e.name}"
             self._log(entry, f"● {e.name}({_args_summary(e.args)})")
@@ -230,6 +274,8 @@ class AgentRegistry:
         elif isinstance(e, ev.PermissionRequest):
             entry.activity = f"等待核准 {e.tool}" if e.tool else "等待核准"
             self._log(entry, f"? 等待核准 {e.tool}：{e.reason}")
+        if entry.activity != prev_activity:
+            self._notify()
 
     @staticmethod
     def _log(entry: AgentEntry, line: str) -> None:
@@ -259,8 +305,11 @@ class AgentRegistry:
         entry = self._entries.get(name)
         if entry is None or entry.status not in ACTIVE_STATUSES:
             return
-        entry.status, entry.finished, entry.activity, entry.stop, entry.ended = status, time.monotonic(), "", None, None
+        entry.status, entry.finished, entry.activity, entry.blocked_reason, entry.stop, entry.ended = (
+            status, time.monotonic(), "", "", None, None
+        )
         self._evict_finished()
+        self._notify()
 
     def stop(self, name: str) -> bool:
         entry = self._entries.get(name)
@@ -271,6 +320,7 @@ class AgentRegistry:
         entry = self._entries.get(name)
         if entry is not None and name != MAIN and entry.status not in ACTIVE_STATUSES:
             del self._entries[name]
+            self._notify()
 
     def snapshot(self, now: float | None = None, *, pause_eviction: bool = False) -> list[AgentRow]:
         """now 是 time.monotonic()。main 在最前面，其餘依開始時間排序；
@@ -298,5 +348,6 @@ class AgentRegistry:
                 prompt_tokens=own.prompt_tokens if own else 0, completion_tokens=own.completion_tokens if own else 0,
                 stoppable=entry.status in ACTIVE_STATUSES and entry.stop is not None,
                 kind=entry.kind, long_lived=entry.long_lived, finished_at=entry.finished,
+                blocked_reason=entry.blocked_reason,
             ))
         return rows

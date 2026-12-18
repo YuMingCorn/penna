@@ -53,7 +53,7 @@ A detached shell process running outside the active turn and managed separately 
 _Avoid_: Background task, subagent task, foreground command
 
 **Background Activity**:
-An observable non-foreground operation surfaced in the status bar, tracked live in the hysteresis-stabilized bottom view for long-lived work (**Background Subagent** and **Background Shell Job**), and inspectable in the on-demand activity viewer alongside transient system work (**Memory Extraction**, precomputed context summaries, and auxiliary model calls) with its activity kind and assigned **Model Node**.
+An observable non-foreground operation surfaced in the status bar, tracked live in the **Live Task Dock** for long-lived work (**Background Subagent** and **Background Shell Job**) with a 5-second post-teardown retention window and direct unmount with zero blank height-hold padding, and inspectable in the on-demand **History Inspector** alongside transient system work (**Memory Extraction**, precomputed context summaries, and auxiliary model calls) with its activity kind and assigned **Model Node**.
 _Avoid_: Hidden job, silent worker, unnamed process
 
 **Permission Queue**:
@@ -99,6 +99,36 @@ _Avoid_: Steer queue, dual input queue, mid-turn abort
 **Local Shell Escape**:
 A user-owned shell command invoked directly from the prompt that bypasses **Plan Mode** and injects redacted, bounded output into the next turn's **Conversation History**.
 _Avoid_: Model bash tool, unguarded shell bypass
+
+### Terminal UI and scheduling
+
+**Live Task Dock**:
+The ephemeral bottom-most live panel below the status bar that tracks only queued, running, and recently finished long-lived **Background Activity** entries (**Background Subagent** and **Background Shell Job**), prioritizing active work ahead of a 5-second post-teardown retention window with direct unmount and zero blank height-hold padding.
+_Avoid_: Persistent footer, fade-out tray, system-activity log
+
+**History Inspector**:
+The on-demand modal viewer that surfaces completed, failed, cancelled, and active **Background Activity** entries (including transient system work) with decoupled detail views, separate from the **Live Task Dock** and planned **Tasks**.
+_Avoid_: Live dock, nested detail modal, task plan viewer
+
+**Diagnostic Warning Sub-row**:
+A standalone indented warning line emitted in the transcript stream for non-fatal runtime notices such as missing model judges or endpoint fallback, never mixed into dim status prose or appended to the single-line status bar.
+_Avoid_: Inline status-bar error, dim transcript notice
+
+**Resizable Slot Pool**:
+A hot-reloadable concurrency quota pool that dynamically resizes active execution permits and immediately drains queued work when **Model Node** or slot settings change, while preserving lead reservations and **Worktree Isolation** locks.
+_Avoid_: Static startup semaphore, stale slot snapshot
+
+**Blocked Reason**:
+A structured scheduling state surfaced on queued **Background Activity** entries explaining why execution has not started, distinguishing concurrency slot exhaustion, shared-workspace serialization, and queue ordering.
+_Avoid_: Generic pending state, silent stall
+
+**Single Coalesced Render Tick**:
+A bounded fixed-cadence screen repaint cycle driven by dirty-flag signaling that batches concurrent stream and timer updates into one synchronized frame write instead of redrawing per token.
+_Avoid_: Per-token redraw, unthrottled render loop
+
+**Optimistic Clear**:
+A perceptually instant viewport reset that immediately clears the screen and restores cached initial chrome while offloading session archival and history teardown asynchronously without cold-restarting runtime services.
+_Avoid_: Synchronous clear, cold runtime re-init
 
 ### Context and reuse
 

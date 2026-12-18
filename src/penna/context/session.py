@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import io
 import os
 import re
@@ -198,12 +199,34 @@ def _is_unneeded(line: bytes, only_prefixes: tuple[bytes, ...] | None) -> bool:
     return line.startswith(_EVENT_RECORD_PREFIX) and _DONE_EVENT_MARK not in line
 
 
-def _append_record_raw(path: Path, rec: dict[str, Any]) -> None:
+def _has_running_loop() -> bool:
+    try:
+        asyncio.get_running_loop()
+        return True
+    except RuntimeError:
+        return False
+
+
+def _fsync_path(path: Path) -> None:
+    if not path.is_file():
+        return
+    flags = os.O_RDWR | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _append_record_raw(path: Path, rec: dict[str, Any], *, fsync: bool = True) -> None:
     flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0)
     with _session_file_lock(path):
         with os.fdopen(os.open(path, flags, PRIVATE_FILE_MODE), "a", encoding="utf-8") as f:
             f.write(dumps_utf8_safe(rec) + "\n")
-            if rec.get("kind") in DURABLE_KINDS:
+            if fsync and rec.get("kind") in DURABLE_KINDS:
                 f.flush()
                 os.fsync(f.fileno())
 
@@ -342,6 +365,11 @@ class Session:
         self._persist_warned: bool = False
         self._io_lock = threading.Lock()
         self._pending_disk: list[dict[str, Any]] = []
+        self._fsync_lock = threading.Lock()
+        self._fsync_cond = threading.Condition(self._fsync_lock)
+        self._fsync_dirty = False
+        self._fsync_in_flight = False
+        self._fsync_thread: threading.Thread | None = None
         self.rewind_epoch: int = 0
         self._branch_cuts: list[tuple[int, int]] = []
 
@@ -538,25 +566,73 @@ class Session:
             self._persist_warned = True
             _warn_session_io(self.path, exc)
 
-    def _write_record_locked(self, rec: dict[str, Any]) -> bool:
+    def _schedule_bg_fsync(self) -> None:
+        with self._fsync_cond:
+            self._fsync_dirty = True
+            if self._fsync_thread is None or not self._fsync_thread.is_alive():
+                t = threading.Thread(
+                    target=self._bg_fsync_worker,
+                    name=f"penna-wal-fsync-{self.id[:24]}",
+                    daemon=True,
+                )
+                self._fsync_thread = t
+                t.start()
+            self._fsync_cond.notify_all()
+
+    def _bg_fsync_worker(self) -> None:
+        while True:
+            with self._fsync_cond:
+                if not self._fsync_dirty:
+                    self._fsync_thread = None
+                    self._fsync_cond.notify_all()
+                    return
+                self._fsync_dirty = False
+                self._fsync_in_flight = True
+            try:
+                _fsync_path(self.path)
+            except OSError:
+                pass
+            done = False
+            with self._fsync_cond:
+                self._fsync_in_flight = False
+                if not self._fsync_dirty:
+                    self._fsync_thread = None
+                    self._fsync_cond.notify_all()
+                    done = True
+            if done:
+                return
+
+    def _wait_bg_fsync(self, timeout: float = 5.0) -> None:
+        deadline = time.monotonic() + max(0.0, timeout)
+        with self._fsync_cond:
+            while self._fsync_dirty or self._fsync_in_flight:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                self._fsync_cond.wait(timeout=rem)
+
+    def _write_record_locked(self, rec: dict[str, Any], *, force_sync: bool = False) -> bool:
         folder = self.path.parent
+        defer_fsync = (not force_sync) and _has_running_loop()
         try:
             if self._folder_made != folder:   # 每筆紀錄都 mkdir 很慢；建過一次就只在資料夾被刪掉時再建
                 folder.mkdir(parents=True, exist_ok=True)
                 self._folder_made = folder
             try:
-                _append_record_raw(self.path, rec)
+                _append_record_raw(self.path, rec, fsync=not defer_fsync)
             except FileNotFoundError:
                 folder.mkdir(parents=True, exist_ok=True)
-                _append_record_raw(self.path, rec)
+                _append_record_raw(self.path, rec, fsync=not defer_fsync)
+            if defer_fsync and rec.get("kind") in DURABLE_KINDS:
+                self._schedule_bg_fsync()
             return True
         except OSError as exc:
             self._disable_persistence(exc)
             return False
 
-    def _flush_pending_locked(self) -> None:
+    def _flush_pending_locked(self, *, force_sync: bool = False) -> None:
         while self.persist and self._pending_disk:
-            if not self._write_record_locked(self._pending_disk[0]):
+            if not self._write_record_locked(self._pending_disk[0], force_sync=force_sync):
                 break
             del self._pending_disk[0]
 
@@ -566,9 +642,10 @@ class Session:
         try:
             with _session_file_lock(self.path):
                 with self._io_lock:
-                    self._flush_pending_locked()
+                    self._flush_pending_locked(force_sync=True)
         except OSError as exc:
             self._disable_persistence(exc)
+        self._wait_bg_fsync(timeout=5.0)
 
     def _commit(self, rec: dict[str, Any]) -> None:
         if self.persist:
@@ -582,11 +659,17 @@ class Session:
                 self._disable_persistence(exc)
         self._apply(rec)
 
-    def log(self, kind: str, **fields: Any) -> None:
+    def log(self, kind: str, *, defer_disk: bool = False, **fields: Any) -> None:
         rec: dict[str, Any] = {"kind": kind, **fields}
         if kind in LIFECYCLE_KINDS:
             rec["proc"] = PROCESS_ID
-        self._commit(rec)
+        if not defer_disk:
+            self._commit(rec)
+            return
+        if self.persist:
+            with self._io_lock:
+                self._pending_disk.append(rec)
+        self._apply(rec)
 
     def append(self, message: dict[str, Any]) -> None:
         self._commit({"kind": "message", "message": message})

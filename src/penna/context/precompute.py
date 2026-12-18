@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import enum
 import hashlib
+import inspect
 import json
 import logging
 import re
@@ -59,6 +60,14 @@ _MOVES: dict[SidecarState, frozenset[SidecarState]] = {
 }
 
 
+def _accepts_kwarg(fn: Any, kw: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return kw in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
 @dataclass(eq=False)
 class Sidecar:
     """One background attempt to write a Summary of the conversation as it stood at its Snapshot."""
@@ -74,11 +83,12 @@ class Sidecar:
     reason: str = ""           # why it was discarded
     task: asyncio.Task[None] | None = field(default=None, repr=False)
     announced: SidecarState | None = None   # the last state the lead reported to the UI
-    on_change: Callable[["Sidecar"], None] | None = field(default=None, repr=False)
+    on_change: Callable[..., Any] | None = field(default=None, repr=False)
     model: str = ""
     activity_id: str = ""
 
-    def _move(self, to: SidecarState, *, summary: str = "", error: str = "", reason: str = "") -> bool:
+    def _move(self, to: SidecarState, *, summary: str = "", error: str = "", reason: str = "",
+              defer_disk: bool = False) -> bool:
         """The only place the state changes. An illegal move (for example a finished task reporting after a discard)
         does nothing and returns False, so callers never need to check the state first."""
         if to not in _MOVES[self.state]:
@@ -90,7 +100,10 @@ class Sidecar:
             self.task.cancel()
         if self.on_change is not None:
             try:
-                self.on_change(self)
+                if defer_disk and _accepts_kwarg(self.on_change, "defer_disk"):
+                    self.on_change(self, defer_disk=True)
+                else:
+                    self.on_change(self)
             except Exception:   # a logging callback must not undo a state move or escape a background task
                 logging.getLogger(__name__).exception("sidecar on_change failed")
         return True
@@ -101,8 +114,8 @@ class Sidecar:
     def fail(self, error: str) -> bool:
         return self._move(SidecarState.FAILED, error=error)
 
-    def discard(self, reason: str) -> bool:
-        return self._move(SidecarState.DISCARDED, reason=reason)
+    def discard(self, reason: str, *, defer_disk: bool = False) -> bool:
+        return self._move(SidecarState.DISCARDED, reason=reason, defer_disk=defer_disk)
 
     @property
     def pending(self) -> bool:

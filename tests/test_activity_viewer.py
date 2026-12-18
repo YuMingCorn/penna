@@ -1014,12 +1014,14 @@ async def test_footer_keyboard_navigation_detail_jump_safe_keys_and_approval_def
             pipe_in.send_text("z")
             await _wait(lambda: screen._footer_sel is None and screen.input_area.text == "z")
 
-            # Ctrl+G does NOT open ActivityPanel (rebound off Ctrl+G to avoid VS Code Go to Line collision).
+            # Ctrl+G opens external editor (not ActivityPanel); keep ActivityPanel closed.
             before_count = len(opened_args)
+            screen.editor_runner = lambda _argv: None
             pipe_in.send_text("\x07")
             await asyncio.sleep(0.05)
             assert screen.panel is None
             assert len(opened_args) == before_count
+            screen.editor_runner = None
 
             # Alt+J (escape + j) still opens ActivityPanel even when composer has draft text!
             pipe_in.send_text("\x1bj")

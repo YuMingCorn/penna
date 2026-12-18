@@ -2,13 +2,14 @@ from __future__ import annotations
 
 from functools import lru_cache
 
-from rich.console import Console, Group
-from rich.panel import Panel
+from rich.console import Console, Group, RenderableType
+from rich.padding import Padding
 from rich.table import Table
 from rich.text import Text
 
 from ..cli.render import kv_table, safe
 from ..context.config import mask_url_password
+from ..utils.humanize import fmt_tokens_si
 from .quill import quill
 from .theme import current_theme
 
@@ -29,7 +30,7 @@ _TIPS = (
 
 
 def _fmt_tokens(n: int) -> str:
-    return f"{n // 1024}k" if n >= 1024 and n % 1024 == 0 else f"{n:,}"
+    return fmt_tokens_si(n)
 
 
 def _brand_text(name: str = "penna") -> Text:
@@ -71,7 +72,7 @@ def _welcome_cached(
     context_source: str,
     configured: bool,
     restricted: bool,
-) -> Panel:
+) -> RenderableType:
     # 框裡的符號（✻ 與 ·）也要降級：cp950 / ascii 終端機印不出 ✻，
     # 不處理的話 console.print 會直接 UnicodeEncodeError，整個啟動畫面崩掉。
     _ = theme_name
@@ -91,14 +92,24 @@ def _welcome_cached(
     else:
         ctx_val = Text("—", style="dim")
 
-    sess_val = Text(session_id, style="#cbd5e1")
+    sess_val = Text(session_id, style=t.fg_secondary)
     if resumed_messages:
-        sess_val.append(f"（接續，{resumed_messages} 則訊息）", style="#f472b6")
+        sess_val.append(f"（接續，{resumed_messages} 則訊息）", style=t.info_alt)
 
     model_val = (Text(model or "(自動偵測)", style="bold") if configured
-                 else Text(UNCONFIGURED_MODEL_LABEL, style="yellow"))
-    service_val = (Text(mask_url_password(base_url), style="#94a3b8") if configured and base_url
+                 else Text(UNCONFIGURED_MODEL_LABEL, style=t.status_warn))
+    service_val = (Text(mask_url_password(base_url), style=t.fg_secondary) if configured and base_url
                    else Text("—", style="dim"))
+
+    mode_styles = {
+        "plan": f"bold {t.mode_plan}",
+        "acceptEdits": f"bold {t.mode_accept_edits}",
+        "accept_edits": f"bold {t.mode_accept_edits}",
+        "auto": f"bold {t.mode_auto}",
+        "bypassPermissions": f"bold {t.status_warn}",
+        "bypass": f"bold {t.status_warn}",
+        "dontAsk": f"bold {t.status_warn}",
+    }
 
     rows: list[tuple[str, str | Text]] = [
         ("模型", model_val),
@@ -106,7 +117,7 @@ def _welcome_cached(
         ("服務", service_val),
         ("上下文", ctx_val),
         ("工作目錄", Text(workdir, style=t.secondary)),
-        ("權限模式", Text(mode, style=_MODE_STYLES.get(mode, f"bold {border}"))),
+        ("權限模式", Text(mode, style=mode_styles.get(mode, f"bold {border}"))),
         ("對話", sess_val),
     ]
     if restricted:
@@ -116,7 +127,8 @@ def _welcome_cached(
     grid.add_column(no_wrap=True)
     grid.add_column(overflow="fold")
     grid.add_row(quill(encoding, ascii_style=f"bold {border}"), info)
-    return Panel(Group(grid, Text(""), _tips_line(encoding)), border_style=border, padding=(1, 2), expand=False)
+    hairline = Text(safe(encoding, "─") * 48, style=t.rule)
+    return Padding(Group(grid, Text(""), _tips_line(encoding), hairline), (1, 1, 0, 1))
 
 
 def clear_welcome_cache() -> None:
@@ -126,7 +138,7 @@ def clear_welcome_cache() -> None:
 def welcome(*, encoding: str | None = "utf-8", version: str, model: str = "", base_url: str = "",
             context_tokens: int = 0, workdir: str, mode: str, shell: str = "", session_id: str,
             resumed_messages: int = 0, context_source: str = "",
-            model_configured: bool | None = None, restricted: bool = False) -> Panel:
+            model_configured: bool | None = None, restricted: bool = False) -> RenderableType:
     theme_name = current_theme().name
     configured = bool((model or "").strip() or (base_url or "").strip()) if model_configured is None else bool(model_configured)
     return _welcome_cached(

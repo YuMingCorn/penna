@@ -116,7 +116,7 @@ def chrome_colors(term: TerminalSession) -> dict[str, str]:
     the `>` of the prompt line, and the dot at the start of the status bar (the last row)."""
     rule = rule_row(term)
     lines = term.screen_lines()
-    prompt = next(row for row in range(rule + 1, len(lines)) if lines[row].startswith(">"))
+    prompt = next(row for row in range(rule + 1, len(lines)) if lines[row].startswith((">", "❯")))
     return {"rule": cell_fg(term, rule, 3), "prompt": cell_fg(term, prompt, 0), "status": cell_fg(term, len(lines) - 1, 0)}
 
 
@@ -144,19 +144,19 @@ def history_tally(term: TerminalSession) -> str | None:
 
 def submit(term: TerminalSession, text: str, *, echo: bool = True, timeout: float = 10.0) -> None:
     """Type `text` into the prompt, wait until the prompt line holds exactly that, press Enter, then (when `echo`)
-    wait until the transcript shows the submitted line (`▎> text`). `/clear` removes its own echo: use echo=False."""
+    wait until the transcript shows the submitted line (`❯ text`). `/clear` removes its own echo: use echo=False."""
     term.send(text)
     term.wait_until(lambda: prompt_text(term) == text, timeout, f"{text!r} on the prompt line")
     term.send("\r")
     if echo:
-        term.wait_for(f"▎> {text}", timeout)
+        term.wait_for(f"❯ {text}", timeout)
 
 
 def rows_after(term: TerminalSession, text: str) -> list[str]:
     """The screen rows below the last echo of the submitted line `text`. When the echo has scrolled off the top
     (a long reply), nothing from an earlier request is on screen either, so all rows count."""
     rows = term.screen_lines()
-    at = locate(term, f"▎> {text}", last=True)
+    at = locate(term, f"❯ {text}", last=True)
     return rows if at is None else rows[at[0] + 1:]
 
 

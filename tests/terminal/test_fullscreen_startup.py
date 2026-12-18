@@ -64,7 +64,8 @@ def test_a_slash_typed_right_after_spawn_gets_its_command_menu_once_startup_is_d
     with start(["-m", "penna", "--trust", "--workdir", str(work)], home, work) as term:
         term.send("/h")                          # 第一幀之前：指令清單還沒有，補全要等 cli.app 匯入之後
         term.wait_for("列出已載入的 hooks", 60)   # /hooks 的說明在選單裡：不必再打一個字，選單就出現
-        assert "> /h" in "\n".join(term.screen_lines())
+        screen_text = "\n".join(term.screen_lines())
+        assert "❯ /h" in screen_text or "> /h" in screen_text
         term.send(CTRL_U)                        # 輸入框有字時 Ctrl-D 不離開：先清掉草稿
         term.send(CTRL_D * 2)                    # 空白時 Ctrl-D 要按兩次才離開
         assert term.wait_exit(60) == 0

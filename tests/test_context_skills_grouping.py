@@ -133,17 +133,17 @@ def test_build_context_skill_rows_compact_truncates_per_prefix():
 
     assert hidden == 4
     assert left_col == [
-        "gdrive (4 skills)",
+        "▸ gdrive (4 skills)",
         "  gdrive:copy",
         "  gdrive:list",
         "  gdrive:read",
         "  ... +1 more",
-        "pstack (6 skills)",
+        "▸ pstack (6 skills)",
         "  pstack:arena",
         "  pstack:babysit",
         "  pstack:interrogate",
         "  ... +3 more",
-        f"{UNGROUPED_SKILL_LABEL} (2 skills)",
+        f"▸ {UNGROUPED_SKILL_LABEL} (2 skills)",
         "  deploy-check",
         "  triage",
     ]
@@ -160,6 +160,9 @@ def test_build_context_skill_rows_show_all_expands_every_skill():
 
     assert hidden == 0
     assert not any("... +" in cell for cell in left_col)
+    assert "▾ gdrive (4 skills)" in left_col
+    assert "▾ pstack (6 skills)" in left_col
+    assert f"▾ {UNGROUPED_SKILL_LABEL} (2 skills)" in left_col
     for name, _ in _sample_multi_prefix_skills():
         assert f"  {name}" in left_col
 
@@ -177,10 +180,10 @@ def test_build_context_skill_rows_small_lists_have_zero_truncation():
     assert hidden == 0
     assert not any("... +" in cell for cell in left_col)
     assert left_col == [
-        "gdrive (2 skills)",
+        "▸ gdrive (2 skills)",
         "  gdrive:list",
         "  gdrive:read",
-        "pstack (3 skills)",
+        "▸ pstack (3 skills)",
         "  pstack:arena",
         "  pstack:swarm",
         "  pstack:unslop",
@@ -199,7 +202,7 @@ def test_build_context_skill_rows_single_unprefixed_overflow_truncates_and_expan
     compact_rows, compact_hidden = build_context_skill_rows(skills, show_all=False, max_per_prefix=3)
     assert compact_hidden == 2
     assert [left for left, _ in _row_texts(compact_rows)] == [
-        f"{UNGROUPED_SKILL_LABEL} (5 skills)",
+        f"▸ {UNGROUPED_SKILL_LABEL} (5 skills)",
         "  local-1",
         "  local-2",
         "  local-3",
@@ -233,9 +236,9 @@ def test_cmd_context_default_compact_vs_expanded_flags(tmp_path: Path):
     rendered_compact = out(console_compact)
     compact_sq = squash(rendered_compact)
 
-    assert "gdrive (4 skills)" in rendered_compact
-    assert "pstack (6 skills)" in rendered_compact
-    assert f"{UNGROUPED_SKILL_LABEL} (2 skills)" in rendered_compact
+    assert "▸ gdrive (4 skills)" in rendered_compact
+    assert "▸ pstack (6 skills)" in rendered_compact
+    assert f"▸ {UNGROUPED_SKILL_LABEL} (2 skills)" in rendered_compact
     assert "... +1 more" in rendered_compact
     assert "... +3 more" in rendered_compact
     assert "gdrive:copy" in rendered_compact
@@ -258,6 +261,9 @@ def test_cmd_context_default_compact_vs_expanded_flags(tmp_path: Path):
 
         assert "... +" not in rendered_full
         assert "已摺疊" not in full_sq
+        assert "▾ gdrive (4 skills)" in rendered_full
+        assert "▾ pstack (6 skills)" in rendered_full
+        assert f"▾ {UNGROUPED_SKILL_LABEL} (2 skills)" in rendered_full
         for name, _ in specs:
             assert name in rendered_full
 

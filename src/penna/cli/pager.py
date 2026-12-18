@@ -21,7 +21,6 @@ HINT = "↑/↓/j/k 捲動 · g/G 頂端/尾端 · PgUp/PgDn 翻頁 · Esc/q 返
 _OK_STYLE = "fg:#22c55e"
 _ERROR_STYLE = "fg:#ef4444"
 _ERROR_BOLD_STYLE = "bold fg:#ef4444"
-_ARGS_STYLE = "fg:#cbd5e1"
 
 _ANSI_RE = re.compile(
     r"\x1b(?:"
@@ -139,7 +138,7 @@ def style_transcript_line(line: str) -> Fragments:
         out.append((_rich_to_ptk(name_raw), (agent_prefix or "") + name))
         out.append((muted, "("))
         if args:
-            out.append((_ARGS_STYLE, args))
+            out.append((f"fg:{current_theme().fg_secondary}", args))
         out.append((muted, ")"))
         return out
 

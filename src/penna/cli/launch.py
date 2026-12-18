@@ -201,15 +201,21 @@ async def run_fullscreen(args: argparse.Namespace, boot: BootstrapState, workdir
 
         screen.set_commands([(c.name, c.desc) for c in COMMANDS])
         console = screen.console
+        startup_buf = app._StartupBufferConsole(console)
         try:
-            built = await asyncio.to_thread(app.try_build, args, console)
+            built = await asyncio.to_thread(app.try_build, args, startup_buf)
         except (RuntimeError, OSError) as exc:
             from rich.text import Text
 
+            startup_buf.flush()
             console.print(Text(f"啟動失敗：{exc}", style="red"), soft_wrap=True)
             rc = 1
             return rc
+        except BaseException:
+            startup_buf.flush()
+            raise
         if built is None:
+            startup_buf.flush()
             rc = 2
             return rc
         boot.mark("agent_built")
@@ -219,7 +225,7 @@ async def run_fullscreen(args: argparse.Namespace, boot: BootstrapState, workdir
 
         screen.set_commands(all_slash_commands(agent.services.project))
         screen.set_history(make_history())
-        rc = await app.run_session(args, boot, console, agent, cfg, screen=screen)
+        rc = await app.run_session(args, boot, console, agent, cfg, screen=screen, startup_notices=startup_buf)
         return rc
     except asyncio.CancelledError:
         if not (startup_aborted or screen.forced_exit_requested):

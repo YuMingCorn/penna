@@ -1,7 +1,7 @@
 # Keep dedicated exploration tools and honest Bash display in TUI
 
-Status: Implemented (extends ADR 0004 and ADR 0010)
-Date: 2026-12-13
+Status: Implemented (extends ADR 0004 and ADR 0010; 2026-12-18 `Read` coalescing amendment)
+Date: 2026-12-13 (amended 2026-12-18)
 
 Local and frontier models frequently fall back to `Bash` commands such as `cat`, `head`, `find`, `grep`, `Get-Content`, `Get-ChildItem`, and `Select-String` when exploring a repository, especially when `bash_tools()` is registered before `file_tools()` and the PowerShell prompt snippet teaches shell read/search equivalents. Meanwhile, raw `Read`, `Glob`, and `Grep` cards in the TUI showed truncated raw lines rather than compact semantic summaries.
 
@@ -22,3 +22,4 @@ We keep `Read`, `Glob`, and `Grep` as dedicated first-class tools rather than co
 - `src/penna/cli/tui_state.py` and `src/penna/cli/render.py` add compact headers and single-line semantic summaries for `Glob`, `Grep`, and `Read` cards (keeping raw red error output whenever a call fails), mark semantic-collapsed cards as expandable on `Ctrl+O` even for 1 to 3 raw lines, keep `Bash` rendering honest, and omit `Ctrl+O` hints in `--no-tui` inline mode while printing the semantic summary plus bounded preview.
 - `docs/tui-interaction-spec.md` documents the single-card semantic summary, `Ctrl+O` expansion, `--no-tui`, honest `Bash`, and `AgentCard` child rules in section 7.1.
 - `src/penna/permission/bash_policy.py`, raw model-facing tool output strings, `JsonOutput` event schemas, and `GLOSSARY.md` stay untouched.
+- **2026-12-18 amendment (aligned with `docs/TUI_DESIGN_SYSTEM.md` §4.1):** Consecutive lead `Read` calls are coalesced by default (`coalesce_consecutive_reads = True`) in fullscreen card mode (`src/penna/cli/render.py`) to reduce vertical transcript noise while preserving `Ctrl+O` expansion, honest `Bash` rendering, and ungrouped single-card semantic summaries for `Glob` and `Grep`.

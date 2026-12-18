@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import inspect
 import itertools
+import threading
 import time
 from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import MISSING, Field, dataclass, field, fields, replace
@@ -26,6 +28,7 @@ if TYPE_CHECKING:
     from ..context.project import Block, ProjectContext
     from ..context.session import Session
     from ..model.client import ModelClient
+    from ..model.endpoint import ResizableSemaphore
     from ..model.pool import ModelPool
     from ..permission.checkpoint import CheckpointManager
     from ..permission.engine import CheckScope, PermissionEngine
@@ -57,6 +60,14 @@ def _int_constant(name: str) -> int:
 def _default_tool_timeout_s() -> float:
     from ..config.defaults import float_constant
     return min(float_constant("DEFAULT_TOOL_TIMEOUT_S"), float_constant("MAX_TOOL_TIMEOUT"))
+
+
+def _accepts_kwarg(fn: Any, kw: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return kw in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
 def _default_compaction() -> CompactionConfig:
@@ -418,6 +429,31 @@ class RuntimeServices:
             sem.set_limit(cap)
         return sem
 
+    def sync_concurrency(
+        self,
+        *,
+        pool: Any,
+        cfg: Any,
+        fg_slots: ResizableSemaphore | None = None,
+    ) -> int:
+        from ..config.defaults import int_constant
+        from .subagent import effective_max_background_tasks
+
+        active_pool = self.model_pool if pool is None else pool
+        bg_configured = getattr(cfg, "max_background_tasks", None)
+        if bg_configured is None:
+            bg_configured = int_constant("MAX_BACKGROUND_TASKS")
+        explicit = bool(getattr(cfg, "max_background_tasks_explicit", False))
+        cap = effective_max_background_tasks(active_pool, int(bg_configured), explicit=explicit)
+        if self._bg_subagent_slots is not None:
+            self._bg_subagent_slots.set_limit(cap)
+        if fg_slots is not None:
+            fg_limit = getattr(cfg, "max_concurrent_subagents", None)
+            if fg_limit is None:
+                fg_limit = int_constant("MAX_CONCURRENT_SUBAGENTS")
+            fg_slots.set_limit(max(1, int(fg_limit)))
+        return cap
+
     def set_background_event_sink(self, sink: Callable[[ev.Event], None] | None) -> None:
         self._background_event_sink = sink
 
@@ -468,7 +504,7 @@ class AgentScope:
     session: Session = _policy(Inherit.DERIVE)
     usage: UsageTracker = _policy(Inherit.DERIVE)
     run: RunLimits = _policy(Inherit.DERIVE)
-    subagent_slots: asyncio.Semaphore = _policy(Inherit.DERIVE)
+    subagent_slots: ResizableSemaphore = _policy(Inherit.DERIVE)
     name: str = _policy(Inherit.DERIVE, default="lead")
     depth: int = _policy(Inherit.DERIVE, default=0)
     task_owner: str = _policy(Inherit.DERIVE, default="lead")
@@ -517,9 +553,9 @@ def _derive_deny_asks(parent: Agent, _spec: ChildSpec) -> bool:
     return never_asks(parent.config.mode, parent.config.deny_asks)
 
 
-def _derive_subagent_slots(parent: Agent, _spec: ChildSpec) -> asyncio.Semaphore:
-    import asyncio
-    return asyncio.Semaphore(parent.config.max_concurrent_subagents)
+def _derive_subagent_slots(parent: Agent, _spec: ChildSpec) -> ResizableSemaphore:
+    from ..model.endpoint import ResizableSemaphore
+    return ResizableSemaphore(parent.config.max_concurrent_subagents)
 
 
 def _derive_run_limits(parent: Agent, spec: ChildSpec) -> RunLimits:
@@ -647,13 +683,16 @@ class Agent:
     # session_start hook 給模型的上下文：下一則沒被擋下的使用者訊息帶一次（TurnRunner.start 取走）；_session_open：begin_session 之後、end_session 之前
     session_context: str = field(default="", init=False, repr=False)
     _session_open: bool = field(default=False, init=False, repr=False)
+    _pending_sidecar_writes: list[Callable[[], Any]] = field(default_factory=list, init=False, repr=False)
+    _sidecar_disk_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
 
     @classmethod
     def create(cls, workdir: Path, model: ModelClient | None, session: Session, *, config: RunConfig | None = None,
                services: RuntimeServices | None = None, tools: ToolRegistry | None = None, name: str = "lead",
                ask_user: AskUserFn | None = None, steer: SteerFn | None = None,
                system_prompt_extra: str = "") -> Agent:
-        import asyncio
+        import weakref
+        from ..model.endpoint import ResizableSemaphore
         from ..model.pool import NoModelConfiguredError
         from ..tools import default_tools
         from .usage import UsageTracker
@@ -668,10 +707,23 @@ class Agent:
             except NoModelConfiguredError:
                 resolved_model = None
         scope = AgentScope(workdir=root, model=resolved_model, tools=registry, session=session, usage=UsageTracker(name),
-                           run=new_run_limits(cfg, 0), subagent_slots=asyncio.Semaphore(cfg.max_concurrent_subagents),
+                           run=new_run_limits(cfg, 0), subagent_slots=ResizableSemaphore(cfg.max_concurrent_subagents),
                            name=name, task_owner=name, system_prompt_extra=system_prompt_extra, ask_user=ask_user,
                            steer=steer)
         agent = cls(cfg, svc, scope)
+        if scope.is_lead and hasattr(svc.model_pool, "add_slot_listener"):
+            agent_ref = weakref.ref(agent)
+
+            def _on_slots_changed() -> None:
+                live = agent_ref()
+                if live is not None:
+                    live.services.sync_concurrency(
+                        pool=live.services.model_pool,
+                        cfg=live.config,
+                        fg_slots=live.scope.subagent_slots,
+                    )
+
+            svc.model_pool.add_slot_listener(_on_slots_changed)
         agent.adopt_session(session)
         return agent
 
@@ -812,6 +864,13 @@ class Agent:
                 self.discard_sidecar("system prompt changed")
         if self.config.compaction.strategy != strategy:
             self.discard_sidecar("compaction strategy changed")
+        if ("max_concurrent_subagents" in changes or "max_background_tasks" in changes
+                or "max_background_tasks_explicit" in changes):
+            self.services.sync_concurrency(
+                pool=self.services.model_pool,
+                cfg=self.config,
+                fg_slots=self.scope.subagent_slots,
+            )
 
     def check_scope(self) -> CheckScope:
         from ..permission.engine import CheckScope
@@ -849,22 +908,78 @@ class Agent:
             comp = comp.as_sync(self.window_tokens())
         return comp.at_window(self.window_tokens())
 
-    def discard_sidecar(self, reason: str) -> None:
+    def discard_sidecar(self, reason: str, *, defer_disk: bool = False) -> Callable[[], None] | None:
         """Cancel and drop the background Summary, pending or ready: what it describes is gone or has changed."""
         sidecar, self.sidecar = self.sidecar, None
-        if sidecar is not None:
+        if sidecar is None:
+            return None
+        with self._sidecar_disk_lock:
+            before = len(self._pending_sidecar_writes)
+        if defer_disk and _accepts_kwarg(sidecar.discard, "defer_disk"):
+            sidecar.discard(reason, defer_disk=True)
+        else:
             sidecar.discard(reason)
+        if not defer_disk:
+            return None
+        with self._sidecar_disk_lock:
+            queued = list(self._pending_sidecar_writes[before:])
+        if not queued:
+            return None
 
-    def sidecar_changed(self, sidecar: Sidecar) -> None:
+        def _flush() -> None:
+            to_run: list[Callable[[], Any]] = []
+            with self._sidecar_disk_lock:
+                for fn in queued:
+                    if fn in self._pending_sidecar_writes:
+                        self._pending_sidecar_writes.remove(fn)
+                        to_run.append(fn)
+            for fn in to_run:
+                fn()
+
+        return _flush
+
+    def flush_pending_sidecar_disk(self) -> None:
+        """Flush any sidecar trace JSON / log writes deferred by optimistic clear."""
+        with self._sidecar_disk_lock:
+            pending = list(self._pending_sidecar_writes)
+            self._pending_sidecar_writes.clear()
+        for fn in pending:
+            fn()
+
+    def sidecar_changed(self, sidecar: Sidecar, *, defer_disk: bool = False) -> Callable[[], None] | None:
         """Every Sidecar state change: one record in the conversation log and a debug copy in the trace directory."""
-        from ..context.precompute import SidecarState, write_sidecar_json
+        from ..context import precompute as _precompute
+        from ..context.precompute import SidecarState
         from ..utils.redact import redact
         from .agent_registry import DONE, FAILED, STOPPED
         session = self.scope.session
-        session.log("sidecar", agent=self.scope.name, state=sidecar.state.value, snapshot=sidecar.snapshot,
-                    error=redact(sidecar.error), reason=sidecar.reason)
-        if session.trace is not None and sidecar.state is not SidecarState.PENDING:
-            write_sidecar_json(session.trace.root, sidecar)
+        log_fields: dict[str, Any] = {
+            "agent": self.scope.name,
+            "state": sidecar.state.value,
+            "snapshot": sidecar.snapshot,
+            "error": redact(sidecar.error),
+            "reason": sidecar.reason,
+        }
+        deferred: list[Callable[[], Any]] = []
+        if defer_disk:
+            if _accepts_kwarg(session.log, "defer_disk"):
+                session.log("sidecar", defer_disk=True, **log_fields)
+            else:
+                deferred.append(lambda: session.log("sidecar", **log_fields))
+            if session.trace is not None and sidecar.state is not SidecarState.PENDING:
+                trace_root = session.trace.root
+                deferred.append(lambda: _precompute.write_sidecar_json(trace_root, sidecar))
+            if deferred:
+                def _write_deferred() -> None:
+                    for fn in deferred:
+                        fn()
+
+                with self._sidecar_disk_lock:
+                    self._pending_sidecar_writes.append(_write_deferred)
+        else:
+            session.log("sidecar", **log_fields)
+            if session.trace is not None and sidecar.state is not SidecarState.PENDING:
+                _precompute.write_sidecar_json(session.trace.root, sidecar)
         reg = self.services.agent_registry
         if sidecar.state is SidecarState.PENDING:
             if not sidecar.activity_id:
@@ -888,6 +1003,9 @@ class Agent:
             elif sidecar.state is SidecarState.DISCARDED:
                 reason = sidecar.reason.strip()[:80] if sidecar.reason else "已取消"
                 reg.finish_activity(sidecar.activity_id, status=STOPPED, summary=reason)
+        if defer_disk and deferred:
+            return self._pending_sidecar_writes[-1]
+        return None
 
     def use_tasks(self, store: TaskStore, reminder_every: int = 3) -> None:
         from ..tools.tasks import task_reminder_hook, task_tools

@@ -14,8 +14,8 @@ from pathlib import Path
 from .driver import TerminalSession
 from .keys import BACKSPACE, CTRL_E, CTRL_U, ESC
 
-# 主提示是「\n> 」；列尾的空白已被 screen_lines() 去掉，所以空的提示列是單獨一個 ">"
-_PROMPT_LINE = re.compile(r"^>(?: (.*))?$")
+# 主提示是「\n> 」或全螢幕「❯ 」；列尾的空白已被 screen_lines() 去掉，所以空的提示列是單獨一個 ">" 或 "❯"
+_PROMPT_LINE = re.compile(r"^[>❯](?: (.*))?$")
 _PANEL_TAB_BAR = re.compile(r"Settings\s+.*Status")
 
 

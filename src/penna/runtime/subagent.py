@@ -570,7 +570,8 @@ def _subagent_status(parent: Agent, target: str) -> ToolOutput:
             elif rec.result:
                 parts.append(f"result preview: {str(rec.result).splitlines()[0][:200]}")
         if row is not None:
-            parts.append(f"activity: {row.activity or row.status}, elapsed={row.elapsed_s:.1f}s, "
+            reason_note = f", blocked_reason={row.blocked_reason}" if (row.status == QUEUED and row.blocked_reason) else ""
+            parts.append(f"activity: {row.activity or row.status}{reason_note}, elapsed={row.elapsed_s:.1f}s, "
                          f"tokens={row.prompt_tokens}/{row.completion_tokens}")
         return ToolOutput("\n".join(parts))
     records = runner.list_records()
@@ -584,8 +585,9 @@ def _subagent_status(parent: Agent, target: str) -> ToolOutput:
         eff_state = "failed" if getattr(rec.result, "failed", False) else rec.state
         disp_state = "queued" if (row is not None and row.status == QUEUED and not rec.done) else eff_state
         act = f", activity={row.activity}" if row is not None and row.activity else ""
+        reason_part = f", blocked_reason={row.blocked_reason}" if (row is not None and row.status == QUEUED and row.blocked_reason) else ""
         wt_part = f", worktree={rec.worktree_id} ({rec.worktree_branch})" if rec.worktree_id else ""
-        lines.append(f"- {rec.id} [{rec.agent_name or rec.name}]: {disp_state}{act}{wt_part}")
+        lines.append(f"- {rec.id} [{rec.agent_name or rec.name}]: {disp_state}{act}{reason_part}{wt_part}")
     for name, row in rows.items():
         if name not in seen_names:
             lines.append(f"- {name}: {row.status} ({'background' if row.background else 'foreground'}, {row.elapsed_s:.1f}s)")
@@ -856,6 +858,22 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
         child_ep = getattr(getattr(child_model, "base", child_model), "endpoint", None)
         shared_with_lead = lead_ep is not None and child_ep is not None and lead_ep is child_ep
 
+        def _endpoint_sem_busy(ep: Any, *, is_bg: bool) -> bool:
+            if ep is None:
+                return False
+            sub_sem = getattr(ep, "subagent_semaphore", None)
+            bg_sem = getattr(ep, "background_subagent_semaphore", None)
+            if sub_sem is not None:
+                if sub_sem.free <= 0:
+                    return True
+                if shared_with_lead and is_bg and bg_sem is not None and bg_sem.free <= 0:
+                    return True
+                return False
+            free_fn = getattr(ep, "free_subagent_slots", None)
+            if callable(free_fn):
+                return int(free_fn(shared_with_lead=shared_with_lead, background=is_bg)) <= 0
+            return False
+
         async def _drive_with_endpoint_slot(
             child_agent: Agent,
             child_prompt: str,
@@ -864,18 +882,32 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
             progress: Callable[[Any], None] | None,
             *,
             is_background: bool,
+            on_waiting: Callable[[], None] | None = None,
+            on_acquired: Callable[[], None] | None = None,
         ) -> ev.Done | None:
             # A nested foreground child spawned by a foreground subagent on the same endpoint inherits
             # its suspended parent's slot rather than re-acquiring a second slot (prevents depth>=concurrency deadlock).
             if not is_background and parent.scope.depth > 0 and shared_with_lead:
+                if on_acquired is not None:
+                    on_acquired()
                 return await _drive(child_agent, child_prompt, can_use_tool, forward, progress)
             if reservation is not None:
+                if on_waiting is not None and _endpoint_sem_busy(reservation.endpoint, is_bg=is_background):
+                    on_waiting()
                 async with reservation.hold(shared_with_lead=shared_with_lead, background=is_background):
+                    if on_acquired is not None:
+                        on_acquired()
                     return await _drive(child_agent, child_prompt, can_use_tool, forward, progress)
             slot_fn = getattr(child_ep, "subagent_slot", None)
             if callable(slot_fn):
+                if on_waiting is not None and _endpoint_sem_busy(child_ep, is_bg=is_background):
+                    on_waiting()
                 async with slot_fn(shared_with_lead=shared_with_lead, background=is_background):
+                    if on_acquired is not None:
+                        on_acquired()
                     return await _drive(child_agent, child_prompt, can_use_tool, forward, progress)
+            if on_acquired is not None:
+                on_acquired()
             return await _drive(child_agent, child_prompt, can_use_tool, forward, progress)
 
         excluded = child_excluded_tools(parent) | dropped_tools
@@ -958,52 +990,91 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
                 done = None
                 acquired_write_lock = False
                 acquired_bg_slot = False
+                finished_in_registry = False
+
+                def _finish_registry() -> None:
+                    nonlocal finished_in_registry
+                    if not finished_in_registry:
+                        finished_in_registry = True
+                        registry.finish(name, DONE if state == "completed" else STOPPED if state == "killed" else FAILED)
+
                 try:
-                    if write_lock is not None:
-                        if write_lock.locked():
-                            registry.set_status(name, QUEUED, activity="queued (shared workspace)")
-                        await write_lock.acquire()
-                        acquired_write_lock = True
-                    if bg_slots.active >= bg_slots.limit:
-                        registry.set_status(name, QUEUED, activity="queued (slot limit)")
-                    await bg_slots.acquire()
-                    acquired_bg_slot = True
-                    registry.set_status(name, RUNNING, activity="思考中")
-                    await announce_start(parent, bg_tctx, agent_type, desc, prompt)
-                    done = await _drive_with_endpoint_slot(
-                        child, effective_prompt, bg_can_use_tool, None, observe, is_background=True
-                    )
-                    state = "completed" if done is not None and done.stop_reason == "end_turn" else "failed"
-                except asyncio.CancelledError:
-                    state = "killed"
-                    raise
-                finally:
-                    if acquired_bg_slot:
-                        bg_slots.release()
-                    if acquired_write_lock and write_lock is not None:
-                        write_lock.release()
-                    _release_reservation()
-                    _release_task_on_exit()
-                    final_model = _resolved_model_name(child, child_model, model_name)
-                    if final_model:
-                        registry.set_model(name, final_model)
-                    registry.finish(name, DONE if state == "completed" else STOPPED if state == "killed" else FAILED)
-                    m = _metrics(child, final_model, started)
-                    wal_stop = "killed" if state == "killed" else (done.stop_reason if done is not None else state)
-                    wal.log("subagent_finished", name=name, stop_reason=wal_stop, background=True, **m)
-                    handed = runner.reassign(child.scope.task_owner, rec.owner)
-                    stopped = jobs.kill_owned_by(child.scope.name)
-                    if state == "killed":
-                        emit_finished(
-                            bg_tctx,
-                            stop_reason="killed",
-                            turns=turns_seen,
-                            result_preview="",
-                            is_bg=True,
-                            stopped_jobs=stopped,
-                            metrics=m,
+                    try:
+                        if write_lock is not None:
+                            if write_lock.locked():
+                                registry.set_status(
+                                    name,
+                                    QUEUED,
+                                    activity="queued (shared workspace)",
+                                    blocked_reason="waiting_shared_workspace",
+                                )
+                            await write_lock.acquire()
+                            acquired_write_lock = True
+                        if bg_slots.active >= bg_slots.limit:
+                            registry.set_status(
+                                name,
+                                QUEUED,
+                                activity="queued (slot limit)",
+                                blocked_reason="waiting_slot",
+                            )
+                        await bg_slots.acquire()
+                        acquired_bg_slot = True
+                        await announce_start(parent, bg_tctx, agent_type, desc, prompt)
+                        done = await _drive_with_endpoint_slot(
+                            child,
+                            effective_prompt,
+                            bg_can_use_tool,
+                            None,
+                            observe,
+                            is_background=True,
+                            on_waiting=lambda: registry.set_status(
+                                name,
+                                QUEUED,
+                                activity="queued (slot limit)",
+                                blocked_reason="waiting_slot",
+                            ),
+                            on_acquired=lambda: registry.set_status(
+                                name,
+                                RUNNING,
+                                activity="思考中",
+                                blocked_reason="",
+                            ),
                         )
-                wt_note = await _finalize_worktree(wt_mgr, wt, wt_id, bg_tctx)
+                        state = "completed" if done is not None and done.stop_reason == "end_turn" else "failed"
+                    except asyncio.CancelledError:
+                        state = "killed"
+                        raise
+                    finally:
+                        if acquired_bg_slot:
+                            bg_slots.release()
+                        if acquired_write_lock and write_lock is not None:
+                            write_lock.release()
+                        _release_reservation()
+                        _release_task_on_exit()
+                        final_model = _resolved_model_name(child, child_model, model_name)
+                        if final_model:
+                            registry.set_model(name, final_model)
+                        m = _metrics(child, final_model, started)
+                        wal_stop = "killed" if state == "killed" else (done.stop_reason if done is not None else state)
+                        wal.log("subagent_finished", name=name, stop_reason=wal_stop, background=True, **m)
+                        handed = runner.reassign(child.scope.task_owner, rec.owner)
+                        stopped = jobs.kill_owned_by(child.scope.name)
+                        if state == "killed":
+                            _finish_registry()
+                            emit_finished(
+                                bg_tctx,
+                                stop_reason="killed",
+                                turns=turns_seen,
+                                result_preview="",
+                                is_bg=True,
+                                stopped_jobs=stopped,
+                                metrics=m,
+                            )
+                    if wt_mgr is not None and wt is not None:
+                        registry.set_status(name, RUNNING, activity="清理工作樹…", blocked_reason="")
+                    wt_note = await _finalize_worktree(wt_mgr, wt, wt_id, bg_tctx)
+                finally:
+                    _finish_registry()
                 final_note = _with_stopped_jobs(_with_handover(note, handed), stopped)
                 if wt_note:
                     final_note = _append_note(final_note, wt_note)
@@ -1027,10 +1098,24 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
             entry = registry.start(name, title=title, description=desc, model=model_name, background=True, usage=child.scope.usage)
             if write_lock is not None and write_lock.locked():
                 queued_reason = "shared_workspace"
-                registry.set_status(name, QUEUED, activity="queued (shared workspace)")
-            elif bg_slots.active >= bg_slots.limit or runner.live_count() >= bg_concurrency:
+                registry.set_status(
+                    name,
+                    QUEUED,
+                    activity="queued (shared workspace)",
+                    blocked_reason="waiting_shared_workspace",
+                )
+            elif (
+                bg_slots.active >= bg_slots.limit
+                or runner.live_count() >= bg_concurrency
+                or _endpoint_sem_busy(child_ep, is_bg=True)
+            ):
                 queued_reason = "slot_limit"
-                registry.set_status(name, QUEUED, activity="queued (slot limit)")
+                registry.set_status(
+                    name,
+                    QUEUED,
+                    activity="queued (slot limit)",
+                    blocked_reason="waiting_slot",
+                )
             try:
                 rec = await runner.submit(
                     f"Agent {name}: {desc}", job, description=prompt[:500], depth=child.scope.depth,
@@ -1145,6 +1230,18 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
                     _drive_with_endpoint_slot(
                         child, effective_prompt, dynamic_can_use_tool, dynamic_forward, dynamic_on_event,
                         is_background=False,
+                        on_waiting=lambda: registry.set_status(
+                            name,
+                            QUEUED,
+                            activity="queued (slot limit)",
+                            blocked_reason="waiting_slot",
+                        ),
+                        on_acquired=lambda: registry.set_status(
+                            name,
+                            RUNNING,
+                            activity="思考中",
+                            blocked_reason="",
+                        ),
                     )
                 )
 
@@ -1168,37 +1265,50 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
                     async def promoted_job() -> str:
                         state = "failed"
                         done_bg: ev.Done | None = None
+                        finished_in_registry = False
+
+                        def _finish_promoted() -> None:
+                            nonlocal finished_in_registry
+                            if not finished_in_registry:
+                                finished_in_registry = True
+                                registry.finish(name, DONE if state == "completed" else STOPPED if state == "killed" else FAILED)
+
                         try:
-                            done_bg = await child_task
-                            state = "completed" if done_bg is not None and done_bg.stop_reason == "end_turn" else "failed"
-                        except asyncio.CancelledError:
-                            state = "killed"
-                            if not child_task.done():
-                                child_task.cancel()
-                                await settle([child_task])
-                            raise
+                            try:
+                                done_bg = await child_task
+                                state = "completed" if done_bg is not None and done_bg.stop_reason == "end_turn" else "failed"
+                            except asyncio.CancelledError:
+                                state = "killed"
+                                if not child_task.done():
+                                    child_task.cancel()
+                                    await settle([child_task])
+                                raise
+                            finally:
+                                _release_task_on_exit()
+                                final_model = _resolved_model_name(child, child_model, model_name)
+                                if final_model:
+                                    registry.set_model(name, final_model)
+                                m_bg = _metrics(child, final_model, started)
+                                wal_stop = "killed" if state == "killed" else (done_bg.stop_reason if done_bg is not None else state)
+                                wal.log("subagent_finished", name=name, stop_reason=wal_stop, background=True, **m_bg)
+                                handed_bg = runner.reassign(child.scope.task_owner, rec.owner)
+                                stopped_bg = jobs.kill_owned_by(child.scope.name)
+                                if state == "killed":
+                                    _finish_promoted()
+                                    emit_finished(
+                                        bg_tctx,
+                                        stop_reason="killed",
+                                        turns=turns_seen,
+                                        result_preview="",
+                                        is_bg=True,
+                                        stopped_jobs=stopped_bg,
+                                        metrics=m_bg,
+                                    )
+                            if wt_mgr is not None and wt is not None:
+                                registry.set_status(name, RUNNING, activity="清理工作樹…", blocked_reason="")
+                            wt_note_bg = await _finalize_worktree(wt_mgr, wt, wt_id, bg_tctx)
                         finally:
-                            _release_task_on_exit()
-                            final_model = _resolved_model_name(child, child_model, model_name)
-                            if final_model:
-                                registry.set_model(name, final_model)
-                            registry.finish(name, DONE if state == "completed" else STOPPED if state == "killed" else FAILED)
-                            m_bg = _metrics(child, final_model, started)
-                            wal_stop = "killed" if state == "killed" else (done_bg.stop_reason if done_bg is not None else state)
-                            wal.log("subagent_finished", name=name, stop_reason=wal_stop, background=True, **m_bg)
-                            handed_bg = runner.reassign(child.scope.task_owner, rec.owner)
-                            stopped_bg = jobs.kill_owned_by(child.scope.name)
-                            if state == "killed":
-                                emit_finished(
-                                    bg_tctx,
-                                    stop_reason="killed",
-                                    turns=turns_seen,
-                                    result_preview="",
-                                    is_bg=True,
-                                    stopped_jobs=stopped_bg,
-                                    metrics=m_bg,
-                                )
-                        wt_note_bg = await _finalize_worktree(wt_mgr, wt, wt_id, bg_tctx)
+                            _finish_promoted()
                         full_note_bg = _with_stopped_jobs(_with_handover(note, handed_bg), stopped_bg)
                         if wt_note_bg:
                             full_note_bg = _append_note(full_note_bg, wt_note_bg)
@@ -1243,6 +1353,14 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
                 done = None
                 status = FAILED
                 promote_waiter = asyncio.create_task(promote_event.wait())
+                fg_finished_in_registry = False
+
+                def _finish_fg_registry() -> None:
+                    nonlocal fg_finished_in_registry
+                    if not fg_finished_in_registry:
+                        fg_finished_in_registry = True
+                        registry.finish(name, status)
+
                 try:
                     await asyncio.wait({child_task, promote_waiter}, return_when=asyncio.FIRST_COMPLETED)
                     if promoted_rec:
@@ -1276,13 +1394,13 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
                         final_model = _resolved_model_name(child, child_model, model_name)
                         if final_model:
                             registry.set_model(name, final_model)
-                        registry.finish(name, status)
                         m = _metrics(child, final_model, started)
                         stop_for_wal = "stopped" if individually_stopped else (done.stop_reason if done else "killed")
                         wal.log("subagent_finished", name=name, stop_reason=stop_for_wal, background=False, **m)
                         handed = runner.reassign(child.scope.task_owner, scope.task_owner)
                         stopped = jobs.kill_owned_by(child.scope.name)
                         if status == STOPPED and not individually_stopped:
+                            _finish_fg_registry()
                             emit_finished(
                                 tctx,
                                 stop_reason="killed",
@@ -1296,8 +1414,14 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
             if not promoted_rec:
                 _release_reservation()
                 _release_task_on_exit()
+                registry.finish(name, status if "status" in locals() else FAILED)
             raise
-        wt_note = await _finalize_worktree(wt_mgr, wt, wt_id, tctx)
+        try:
+            if wt_mgr is not None and wt is not None:
+                registry.set_status(name, RUNNING, activity="清理工作樹…", blocked_reason="")
+            wt_note = await _finalize_worktree(wt_mgr, wt, wt_id, tctx)
+        finally:
+            registry.finish(name, status)
         final_note = _with_stopped_jobs(_with_handover(note, handed), stopped)
         if wt_note:
             final_note = _append_note(final_note, wt_note)

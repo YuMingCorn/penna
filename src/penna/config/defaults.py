@@ -148,10 +148,10 @@ _ENTRIES: tuple[Constant, ...] = (
     _c("EDIT_DIFF_MAX_LINES", 40, 1, 10_000, "tools", "Edit／Write 回傳的差異預覽行數上限"),
     # Concurrency & background tasks
     _c("MAX_PARALLEL_TOOLS", 8, 1, 256, "concurrency", "同一回合同時執行的工具呼叫數", True),
-    _c("MAX_CONCURRENT_SUBAGENTS", 4, 1, 64, "concurrency", "同時執行的子代理數", True),
+    _c("MAX_CONCURRENT_SUBAGENTS", 4, 1, 64, "concurrency", "同時執行的子代理數", False),
     _c("MAX_TOTAL_SUBAGENTS", 16, 1, 1_000, "concurrency", "一次請求最多啟動的子代理總數", True),
     _c("DEFAULT_MAX_DEPTH", 1, 1, 10, "concurrency", "子代理巢狀層數上限", True),
-    _c("MAX_BACKGROUND_TASKS", 8, 1, 256, "concurrency", "同時存在的背景任務（子代理）上限", True),
+    _c("MAX_BACKGROUND_TASKS", 8, 1, 256, "concurrency", "同時存在的背景任務（子代理）上限", False),
     _c("MAX_BACKGROUND_JOBS", 8, 1, 256, "concurrency", "同時存在的背景 Bash 工作上限", True),
     _c("IO_FANOUT", 8, 1, 64, "concurrency", "探測節點、關閉連線時的並行度"),
     _c("EVENT_QUEUE_MAXSIZE", 256, 1, 100_000, "concurrency", "事件佇列容量；滿了就讓產生者等待", True),

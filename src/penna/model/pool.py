@@ -17,7 +17,7 @@ from ..context.config import LOCAL_PROVIDER, ChildEnv, is_placeholder_api_key, n
 from ..model.client import (DEFAULT_PROBE_TIMEOUT_S, ModelClient, ModelHTTPError, OpenAIModel, RetryCallback,
                             RetryStatus, bind_retry_callback)
 from ..model.dialect import AUTO, EngineProbe, parse_engine
-from ..model.endpoint import SlotReservation, wire
+from ..model.endpoint import SlotReservation, endpoint_key, wire
 from ..model.providers import PROVIDERS, make_model, provider_key_from_env, validated_provider
 from ..model.repetition import RepetitionConfig
 from ..model.sampling import Sampling
@@ -558,6 +558,7 @@ class ModelPool:
         self.on_retry: RetryCallback | None = on_retry
         self._breakers: dict[str, CircuitBreaker] = {}
         self.late_notices: list[ev.Notice] = []
+        self._slot_listeners: list[Callable[[], None]] = []
         self.global_concurrency = global_concurrency
         self.window_setting = window_setting
         self.repetition_config = repetition_config
@@ -597,6 +598,17 @@ class ModelPool:
     def register_credentials(self) -> None:
         for m in [*self.models.values(), *self.attached]:
             self.child_env.register_credential(getattr(m, "api_key", None))
+
+    def add_slot_listener(self, cb: Callable[[], None]) -> None:
+        if cb not in self._slot_listeners:
+            self._slot_listeners.append(cb)
+
+    def _notify_slots_changed(self) -> None:
+        for cb in list(self._slot_listeners):
+            try:
+                cb()
+            except Exception:  # noqa: BLE001
+                pass
 
     def apply_window_settings(self) -> None:
         for name, m in self.models.items():
@@ -1117,8 +1129,8 @@ class ModelPool:
                     return self.models[name]
         return self.for_role("lead")
 
-    def add_node(self, cfg: ModelNodeConfig) -> OpenAIModel:
-        norm = ModelNodeConfig(
+    def _normalize_node_config(self, cfg: ModelNodeConfig) -> ModelNodeConfig:
+        return ModelNodeConfig(
             name=cfg.name.strip(),
             base_url=node_base_url(cfg.provider, cfg.base_url),
             model=cfg.model.strip(),
@@ -1133,14 +1145,34 @@ class ModelPool:
             sampling=cfg.sampling,
             provider=cfg.provider,
         )
+
+    def add_node(self, cfg: ModelNodeConfig) -> OpenAIModel:
+        norm = self._normalize_node_config(cfg)
+        old_m = self.models.get(norm.name)
+        for key in [k for k in self._role_views if k[1] == norm.name]:
+            del self._role_views[key]
         self.configs[norm.name] = norm
         m = self._build_model(norm)
         self.models[norm.name] = m
+        if isinstance(old_m, OpenAIModel):
+            if isinstance(m, OpenAIModel) and endpoint_key(old_m.base_url) == endpoint_key(m.base_url):
+                old_m.endpoint.replace_member(old_m, m)
+            else:
+                old_m.endpoint.detach(old_m)
+        if isinstance(m, OpenAIModel):
+            m_key = endpoint_key(m.base_url)
+            old_conc = getattr(old_m, "concurrency_setting", None) if old_m is not None else None
+            for att in self.attached:
+                if isinstance(att, OpenAIModel) and endpoint_key(att.base_url) == m_key:
+                    att_conc = getattr(att, "concurrency_setting", None)
+                    if att_conc == old_conc or att_conc is None:
+                        att.concurrency_setting = m.concurrency_setting
         self.wire()
         if isinstance(m, OpenAIModel):
             m.endpoint.clear_slots_cache()
         self.apply_window_settings()
         self.register_credentials()
+        self._notify_slots_changed()
         return m
 
     def remove_node(self, name: str) -> ModelNodeConfig | None:
@@ -1148,7 +1180,9 @@ class ModelPool:
         cfg = self.configs.pop(name, None)
         if cfg is None:
             return None
-        self.models.pop(name, None)
+        old_m = self.models.pop(name, None)
+        if isinstance(old_m, OpenAIModel):
+            old_m.endpoint.detach(old_m)
         self._breakers.pop(name, None)
         for key in [k for k in self._role_views if k[1] == name]:
             del self._role_views[key]
@@ -1159,7 +1193,163 @@ class ModelPool:
         if self.configs and self.routing.lead not in self.configs:
             self.routing.lead = next(iter(self.configs))
         self.wire()
+        self._notify_slots_changed()
         return cfg
+
+    def reload_from_settings(
+        self,
+        settings: Any,
+        *,
+        global_concurrency: int | None = None,
+        cfg: Any = None,
+    ) -> list[str]:
+        """從重讀後的 Settings 增量同步節點、分流、備援順序與並行上限，保留未變更節點的即時狀態。"""
+        changes: list[str] = []
+        if global_concurrency is not None:
+            norm_gc = max(1, int(global_concurrency)) if global_concurrency > 0 else None
+            if norm_gc != self.global_concurrency:
+                changes.append(f"全域並行上限：{self.global_concurrency or '無'} → {norm_gc or '無'}")
+                self.global_concurrency = norm_gc
+
+        parse_errors: list[str] = []
+        parse_notes: list[str] = []
+        raw_nodes = getattr(settings, "nodes", None) or {}
+        target_nodes: dict[str, ModelNodeConfig] = {}
+
+        class _TempCfg:
+            def __init__(self, temperature: float) -> None:
+                self.temperature = temperature
+
+        base_temp = (
+            float(getattr(cfg, "temperature", 0.0))
+            if cfg is not None
+            else (float(self.base_sampling.temperature) if self.base_sampling.temperature is not None else 0.0)
+        )
+
+        for raw_name, raw_entry in raw_nodes.items():
+            nname = str(raw_name).strip()
+            if not nname:
+                continue
+            if isinstance(raw_entry, ModelNodeConfig):
+                target_nodes[nname] = self._normalize_node_config(replace(raw_entry, name=nname))
+                continue
+            if not isinstance(raw_entry, dict):
+                continue
+            if nname == "default" and cfg is not None:
+                cand = default_node_config(settings, cfg, parse_errors, parse_notes)
+                if cand.provider != LOCAL_PROVIDER or bool(cand.base_url):
+                    target_nodes["default"] = self._normalize_node_config(cand)
+                continue
+            where = f"models.nodes.{nname}"
+            raw_url = _entry_url(raw_entry)
+            provider = _parse_provider(where, raw_entry.get("provider"), parse_errors)
+            if not raw_url and provider == LOCAL_PROVIDER:
+                continue
+            node_temp = (
+                base_temp
+                if cfg is not None or nname not in self.configs
+                else self.configs[nname].temperature
+            )
+            target_nodes[nname] = self._normalize_node_config(
+                _node_from_entry(
+                    nname,
+                    raw_entry,
+                    cast(Any, _TempCfg(node_temp)),
+                    parse_errors,
+                    base_url=node_base_url(provider, raw_url),
+                    model=str(raw_entry.get("model") or raw_entry.get("name") or "").strip(),
+                    api_key=str(raw_entry.get("api_key") or raw_entry.get("apiKey") or "local").strip(),
+                    api_key_env=str(raw_entry.get("api_key_env") or "").strip(),
+                    engine=_parse_engine_setting(where, raw_entry, parse_errors),
+                    provider=provider,
+                )
+            )
+
+        for err in parse_errors:
+            if err not in self.errors:
+                self.errors.append(err)
+        for note in parse_notes:
+            if note not in self.warnings:
+                self.warnings.append(note)
+
+        for stale_name in [n for n in list(self.configs) if n not in target_nodes]:
+            self.remove_node(stale_name)
+            changes.append(f"移除模型節點 {stale_name}")
+
+        for nname, ncfg in target_nodes.items():
+            old_cfg = self.configs.get(nname)
+            if old_cfg is None:
+                self.add_node(ncfg)
+                changes.append(f"新增模型節點 {nname}")
+            elif old_cfg != ncfg:
+                self.add_node(ncfg)
+                if old_cfg.max_concurrency != ncfg.max_concurrency:
+                    changes.append(
+                        f"更新模型節點 {nname}（max_concurrency：{old_cfg.max_concurrency or '自動'} → {ncfg.max_concurrency or '自動'}）"
+                    )
+                else:
+                    changes.append(f"更新模型節點 {nname}")
+
+        raw_routing = getattr(settings, "routing", None) or {}
+        new_routing = RoleRouting(
+            lead=str(raw_routing.get("lead") or "").strip(),
+            subagent=str(raw_routing.get("subagent") or "").strip(),
+            classifier=str(raw_routing.get("classifier") or "").strip(),
+            compact=str(raw_routing.get("compact") or "").strip(),
+        )
+        if self.configs and new_routing.lead not in self.configs:
+            new_routing.lead = next(iter(self.configs))
+        elif not self.configs:
+            new_routing.lead = ""
+        if new_routing != self.routing:
+            self.routing = new_routing
+            changes.append(f"更新角色分流：{new_routing.to_dict() or '預設'}")
+
+        new_fb = [str(n).strip() for n in (getattr(settings, "fallback_order", None) or []) if str(n or "").strip()]
+        if new_fb != self.fallback_order:
+            self.fallback_order = new_fb
+            changes.append(f"更新備援順序：{', '.join(new_fb) or '無'}")
+
+        self.wire()
+        self._notify_slots_changed()
+        return changes
+
+    def slot_summary(self) -> tuple[int, int, int]:
+        """Return (active_bg_slots, max_bg_slots, total_slots) across unique healthy tier1/tier2 endpoints."""
+        if not self.models:
+            return (0, 0, 0)
+        lead_ep = self._lead_endpoint()
+        seen_eps: set[int] = set()
+        active_bg = 0
+        max_bg = 0
+        total = 0
+        for node_name, model in self.models.items():
+            cfg = self.configs.get(node_name)
+            tier = str(getattr(cfg, "tier", "tier1") or "tier1")
+            if tier not in ("tier1", "tier2"):
+                continue
+            if not self._node_usable(node_name):
+                continue
+            base = getattr(model, "base", model)
+            ep = getattr(base, "endpoint", None)
+            if ep is None:
+                continue
+            ep_id = id(ep)
+            if ep_id in seen_eps:
+                continue
+            seen_eps.add(ep_id)
+            slots, _ = ep.slot_source()
+            slots_i = max(0, int(slots))
+            lead_reserve = 1 if (lead_ep is not None and ep is lead_ep) else 0
+            total += slots_i
+            max_bg += max(0, slots_i - lead_reserve)
+            sub_sem = getattr(ep, "subagent_semaphore", None)
+            bg_sem = getattr(ep, "background_subagent_semaphore", None)
+            active_bg += max(
+                int(getattr(sub_sem, "active", 0) or 0),
+                int(getattr(bg_sem, "active", 0) or 0),
+            )
+        return (active_bg, max_bg, total)
 
     def _roles_sharing(self, role: str, node_name: str) -> list[str]:
         follow = {r for r in VALID_ROLES if not self.routing.get(r)} if role == "lead" else set()

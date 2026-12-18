@@ -1,7 +1,7 @@
 # Adopt a fixed status bar, hysteresis-stabilized subagent footer, and modal activity viewer
 
-Status: Implemented (supersedes /jobs modal in ADR 0009 and ADR 0010; extends ADR 0001, ADR 0004, and ADR 0012)
-Date: 2026-12-16
+Status: Implemented (supersedes /jobs modal in ADR 0009 and ADR 0010; extends ADR 0001, ADR 0004, and ADR 0012; 2026-12-18 Live Task Dock & `/agents` amendment)
+Date: 2026-12-16 (amended 2026-12-18)
 
 Penna's interactive TUI accumulated overlapping status displays and control commands. An unguarded multi-row footer shifted the composer up and down whenever a transient system pass started or ended or whenever idle-agent collapse toggled. Separate `/jobs`, `/bg`, and `/menu` slash commands duplicated shortcut keys and `/` completion, while spawning a subagent emitted both an `Agent(action="spawn")` `ToolCard` and a separate `AgentCard` that doubled vertical transcript height.
 
@@ -47,3 +47,7 @@ ADR 0018 moves from `Proposed` to `Implemented` only when all checks below pass:
 - **Command retirement and `Monitor` scope (`tests/test_activity_viewer.py`, `tests/test_props_forge_v3_runtime_tui.py`, `tests/e2e/test_e2e_subagent_tasks_trace.py`).** `/jobs`, `/bg`, and `/menu` are absent from command dispatch and completion; `Monitor` attaches only to **Background Shell Jobs**; `/clear` redraws the welcome banner.
 - **Merged `Agent(action="spawn")` card (`tests/test_activity_viewer.py`, `tests/e2e/test_tui_report.py`).** Spawning a subagent renders one merged card with folded compaction status while preserving the full report and `spill_path` for `Ctrl+O` and `/pager`.
 - **Visual storybook check (`scripts/tui_storybook.py`, `tests/e2e/test_tui_report.py`).** Rendered terminal snapshots confirm 80-column badge truncation, calm live long-lived footer rendering without transient rows, two-stage fade-and-hold height stability, `Alt+J` list and detail layouts, merged subagent card rendering, and `/clear` welcome banner output.
+- **2026-12-18 amendment (`Live Task Dock` direct unmount & `/agents` alignment, `docs/TUI_DESIGN_SYSTEM.md` §4.3 / §7):**
+  - `HEIGHT_HOLD_S` is updated from `10s` to `0.0s`: because the **Live Task Dock** sits below the **Segmented Status Bar** and **Sticky Composer** (producing zero composer layout shift), completed rows stay visible for `5s` (`DONE_FADE_S = 5.0s`, TTL stamped after async teardown completes) and then unmount directly with no fade-out animation and zero blank height-hold padding.
+  - Row ordering enforces strict `running > queued > terminal` (FIFO by completion timestamp) priority, plus up to 1 transient `terminal` grace row so `5s TTL` visibility survives even when 4 or more active tasks fill the row budget without causing slot starvation.
+  - `/agents` opens `ActivityPanel` (**History Inspector**) alongside `Alt+J`, while the static named agent listing moves to `/agents list`.

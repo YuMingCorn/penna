@@ -17,6 +17,7 @@ from urllib.parse import urlsplit, urlunsplit
 from ..config.defaults import float_constant, int_constant
 from ..config.sources import (ENV_SOURCES, JSON_SOURCES, DotenvFile, Resolved, effective_rank, SettingDef, SourceInputs,
                               resolve_settings)
+from ..cli.spinner import SPINNER_PRESET_CHOICES, THINKING_VISUAL_CHOICES, validate_custom_frames
 from ..permission.modes import normalize_mode
 from ..utils.file_lock import file_lock
 from ..utils.gitroot import git_repo_root
@@ -695,6 +696,13 @@ _ENV_NAMES = {
     "trace_dir": "AGENT_TRACE_DIR",
     "show_turn_telemetry": "AGENT_SHOW_TURN_TELEMETRY",
     "thinking_display": "AGENT_THINKING_DISPLAY",
+    "thinking_visual": "AGENT_THINKING_VISUAL",
+    "spinner_preset": "AGENT_SPINNER_PRESET",
+    "spinner_custom_frames": "AGENT_SPINNER_CUSTOM_FRAMES",
+    "spinner_interval_ms": "AGENT_SPINNER_INTERVAL_MS",
+    "spinner_ping_pong": "AGENT_SPINNER_PING_PONG",
+    "spinner_shimmer": "AGENT_SPINNER_SHIMMER",
+    "prefers_reduced_motion": "AGENT_PREFERS_REDUCED_MOTION",
 }
 
 
@@ -721,6 +729,13 @@ class Config:
     trace_dir: str = "user"
     show_turn_telemetry: bool = False
     thinking_display: str = "collapsed"
+    thinking_visual: str = "spinner"
+    spinner_preset: str = "star"
+    spinner_custom_frames: str = ""
+    spinner_interval_ms: int = 100
+    spinner_ping_pong: bool = True
+    spinner_shimmer: bool = True
+    prefers_reduced_motion: bool = False
     theme: str | None = None            # /theme 存的主題；生效中的主題看 penna.cli.theme.current_theme()
     task_reminder_turns: int = 3
     subagent_max_turns: int = 50
@@ -968,6 +983,9 @@ class ConfigSpec:
             if self.max_value is not None and num > self.max_value:
                 raise ValueError(f"{self.key} 不可大於 {self.max_value:g}")
             return num
+        if self.key == "spinner_custom_frames":
+            frames = validate_custom_frames(raw if isinstance(raw, (list, tuple)) else str(raw or ""))
+            return ",".join(frames)
         val = "" if raw is None else str(raw).strip()
         if "\x00" in val:
             raise ValueError(f"{self.key} 不可包含 NUL 字元")
@@ -981,7 +999,8 @@ class ConfigSpec:
             norm_td = val.replace("\\", "/")
             if ".." in norm_td.split("/"):
                 raise ValueError(f"{self.key} 不可包含上層目錄穿越 '..'")
-        if self.key in ("provider", "effort", "theme", "memory_recall", "thinking_display"):
+        if self.key in ("provider", "effort", "theme", "memory_recall", "thinking_display",
+                        "thinking_visual", "spinner_preset"):
             val = val.lower()
         if self.choices and val not in self.choices:
             raise ValueError(f"{self.key} 必須是 {', '.join(self.choices)} 之一，收到 {val!r}")
@@ -1066,6 +1085,23 @@ CONFIG_SPECS: dict[str, ConfigSpec] = {key: spec for key, spec in [
     _spec("thinking_display", "str",
           "思考／推理顯示模式：hidden（隱藏）、collapsed（預設，單行折疊）、summary（精簡摘要）、full（完整展開）",
           choices=THINKING_DISPLAY_CHOICES, allow_empty=False),
+    _spec("thinking_visual", "str",
+          "思考動態樣式：spinner（預設，動態轉輪）或 minimal（靜態指示）",
+          choices=THINKING_VISUAL_CHOICES, allow_empty=False),
+    _spec("spinner_preset", "str",
+          "思考轉輪預設集：star（預設）、braille、pulse 或 ascii",
+          choices=SPINNER_PRESET_CHOICES, allow_empty=False),
+    _spec("spinner_custom_frames", "str",
+          "自訂轉輪影格（逗號分隔，顯示寬度必須一致且不可含變體選擇符；留空＝使用預設集）"),
+    _spec("spinner_interval_ms", "int",
+          "轉輪影格間隔毫秒（60..500，預設 100）",
+          min_value=60, max_value=500),
+    _spec("spinner_ping_pong", "bool",
+          "轉輪影格來回擺盪（ping-pong；預設開）"),
+    _spec("spinner_shimmer", "bool",
+          "思考文字微光掃描效果（預設開；受 reduced motion 與 NO_COLOR 關閉）"),
+    _spec("prefers_reduced_motion", "bool",
+          "偏好減少動態效果（停用轉輪動畫與微光掃描；預設關）"),
 ]}
 
 CONFIG_FIELD = {"permission_mode": "mode"}

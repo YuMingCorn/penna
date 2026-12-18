@@ -11,7 +11,7 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any
+from typing import Any, Callable
 
 from ..utils.file_lock import file_lock
 from ..utils.temp_files import sibling_temp
@@ -202,6 +202,19 @@ def _handoff_allowed(t: Task, agent: str) -> bool:
 @dataclass
 class TaskStore:
     root: Path
+    _listeners: list[Callable[[], None]] = field(default_factory=list, init=False, repr=False, compare=False)
+
+    def add_listener(self, cb: Callable[[], None]) -> Callable[[], None]:
+        if cb not in self._listeners:
+            self._listeners.append(cb)
+        return lambda: self._listeners.remove(cb) if cb in self._listeners else None
+
+    def _notify(self) -> None:
+        for cb in list(self._listeners):
+            try:
+                cb()
+            except Exception:  # noqa: BLE001
+                pass
 
     @classmethod
     def for_workdir(cls, workdir: Path, list_name: str = "default") -> "TaskStore":
@@ -339,7 +352,8 @@ class TaskStore:
             self._check_graph("__new__", blocked, tasks)
             task.id = self._next_id()
             self._write(task)
-            return task
+        self._notify()
+        return task
 
     def update(self, task_id: str, *, agent: str = "lead", status: str | None = None, owner: str | None = None,
                subject: str | None = None, description: str | None = None, active_form: str | None = None,
@@ -419,7 +433,8 @@ class TaskStore:
             if patch:
                 t.metadata = merge_metadata(t.metadata, patch)
             self._write(t)
-            return t, old
+        self._notify()
+        return t, old
 
     @staticmethod
     def _claimer_is_gone(t: Task) -> bool:
@@ -455,7 +470,8 @@ class TaskStore:
                     o.blockedBy = [b for b in o.blockedBy if b != task_id]
                     self._write(o)
             self._path(task_id).unlink(missing_ok=True)
-            return gone
+        self._notify()
+        return gone
 
     def get(self, task_id: str) -> Task:
         tid = _check_task_id(str(task_id).lstrip("#"))

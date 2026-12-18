@@ -683,8 +683,10 @@ async def cmd_clear(app: App, args: str) -> Result | None:
         session.replace([])
     app.agent.scope.injected_memories.clear()
     app.agent.services.memory_extractor.reset(0)
-    app.agent.discard_sidecar("/clear")   # 背景摘要寫的是剛清掉的那段
-    app.agent.refresh_system_prompt()   # 訊息清空：前綴快取本來就要重來，下一次請求換新的系統提示（新的記憶索引）
+    if _accepts_kwarg(app.agent.discard_sidecar, "defer_disk"):
+        pending_sidecar_write = app.agent.discard_sidecar("/clear", defer_disk=True)   # 背景摘要寫的是剛清掉的那段
+    else:
+        pending_sidecar_write = app.agent.discard_sidecar("/clear")
     app.agent.scope.usage.reset()
     reset_cards = getattr(app.renderer, "reset_cards", None)
     if callable(reset_cards):
@@ -749,6 +751,11 @@ async def cmd_clear(app: App, args: str) -> Result | None:
         if prev_tasks:
             await asyncio.gather(*prev_tasks, return_exceptions=True)
         try:
+            if callable(pending_sidecar_write):
+                await asyncio.to_thread(pending_sidecar_write)
+            flush_sidecar = getattr(app.agent, "flush_pending_sidecar_disk", None)
+            if callable(flush_sidecar):
+                await asyncio.to_thread(flush_sidecar)
             flush_pending = getattr(session, "flush_pending_disk", None)
             if callable(flush_pending):
                 await asyncio.to_thread(flush_pending)
@@ -761,6 +768,14 @@ async def cmd_clear(app: App, args: str) -> Result | None:
             begin_events = await app.agent.begin_session("clear")
             for e in begin_events or ():
                 app.renderer.handle(e)
+            app.agent.refresh_system_prompt()
+            sys_prompt_fn = getattr(app.agent, "system_prompt", None)
+            if callable(sys_prompt_fn):
+                await asyncio.to_thread(sys_prompt_fn)
+            if screen is not None:
+                mark_dirty = getattr(screen, "mark_dirty", None)
+                if callable(mark_dirty):
+                    mark_dirty("status")
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001
@@ -1248,12 +1263,21 @@ def resolve_classifier_model(pool: Any, cfg: Any, *, rep_cfg: Any = None) -> Any
     lead_model = pool.for_role("lead")
     lead_name = getattr(lead_model, "name", "") or (getattr(cfg, "model", "") if cfg is not None else "")
     if legacy and legacy != lead_name:
+        from ..model.endpoint import endpoint_key
         from ..model.providers import make_model
 
         base_lead = getattr(lead_model, "base", lead_model)
         target_base_url = getattr(base_lead, "base_url", "") or (getattr(cfg, "base_url", "") if cfg is not None else "")
+        target_key = endpoint_key(target_base_url)
         for attached in getattr(pool, "attached", ()):
-            if getattr(attached, "name", "") == legacy and getattr(attached, "base_url", "") == target_base_url:
+            if (
+                getattr(attached, "name", "") == legacy
+                and endpoint_key(getattr(attached, "base_url", "")) == target_key
+            ):
+                attached.concurrency_setting = getattr(base_lead, "concurrency_setting", None)
+                ep = getattr(attached, "endpoint", None)
+                if ep is not None and hasattr(ep, "refresh"):
+                    ep.refresh()
                 return attached
         effective_rep = rep_cfg if rep_cfg is not None else getattr(pool, "repetition_config", None)
         inline_tc = (getattr(cfg, "inline_tool_calls", getattr(pool, "inline_tool_calls", True))
@@ -1284,6 +1308,8 @@ def _model_setting_value(node_name: str, model: Any) -> str:
 
 def _sync_agent_models(app: App, reason: str = "/model") -> None:
     """同步 agent.scope.model、classifier、sidecar 與 cfg，支援從空池新增第一個節點或刪光全部節點。"""
+    from ..model.endpoint import endpoint_key
+
     pool = app.agent.services.model_pool
     perms = getattr(app.agent.services, "permissions", None)
     judges_on = bool(getattr(app.cfg, "llm_judges_enabled", False)
@@ -1293,6 +1319,12 @@ def _sync_agent_models(app: App, reason: str = "/model") -> None:
         if app.agent.scope.model is not new_lead:
             app.agent.discard_sidecar(reason)
         app.agent.scope.model = new_lead
+        base_lead = getattr(new_lead, "base", new_lead)
+        lead_key = endpoint_key(getattr(base_lead, "base_url", ""))
+        lead_conc = getattr(base_lead, "concurrency_setting", None)
+        for att in getattr(pool, "attached", ()):
+            if endpoint_key(getattr(att, "base_url", "")) == lead_key:
+                att.concurrency_setting = lead_conc
         if app.cfg is not None:
             app.cfg.base_url = getattr(new_lead, "base_url", "") or getattr(app.cfg, "base_url", "")
             app.cfg.model = getattr(new_lead, "name", "") or getattr(app.cfg, "model", "")
@@ -1317,6 +1349,8 @@ def _sync_agent_models(app: App, reason: str = "/model") -> None:
                     perms.classifier.on_usage = lambda p, c: app.agent.scope.usage.root().child("classifier").call(p, c)
                     perms.classifier.activity_registry = app.agent.services.agent_registry
                     perms.classifier_disabled_reason = ""
+        if hasattr(pool, "wire"):
+            pool.wire()
     else:
         if app.agent.scope.model is not None:
             app.agent.discard_sidecar(reason)
@@ -1329,6 +1363,14 @@ def _sync_agent_models(app: App, reason: str = "/model") -> None:
             perms.classifier_disabled_reason = (
                 CLASSIFIER_DISABLED_JUDGES_REASON if not judges_on else CLASSIFIER_UNAVAILABLE_ROUTE_REASON
             )
+    services = getattr(app.agent, "services", None)
+    if services is not None and hasattr(services, "sync_concurrency"):
+        sync_cfg = app.cfg if hasattr(app.cfg, "max_background_tasks") else getattr(app.agent, "config", app.cfg)
+        services.sync_concurrency(
+            pool=pool,
+            cfg=sync_cfg,
+            fg_slots=getattr(getattr(app.agent, "scope", None), "subagent_slots", None),
+        )
     refresh_screen(app)
 
 
@@ -1919,6 +1961,16 @@ def _apply_node_probe(app: App, name: str, ncfg: Any, info: Any) -> None:
         apply_fn(info)
     if getattr(info, "healthy", False):
         pool.breaker(name).success()
+    if hasattr(pool, "wire"):
+        pool.wire()
+    services = getattr(app.agent, "services", None)
+    if services is not None and hasattr(services, "sync_concurrency"):
+        sync_cfg = app.cfg if hasattr(app.cfg, "max_background_tasks") else getattr(app.agent, "config", app.cfg)
+        services.sync_concurrency(
+            pool=pool,
+            cfg=sync_cfg,
+            fg_slots=getattr(getattr(app.agent, "scope", None), "subagent_slots", None),
+        )
 
 
 def _save_model_node_instant(app: App, ncfg: Any, scope: str, original_name: str = "") -> tuple[bool, str, str]:
@@ -3490,10 +3542,40 @@ def cmd_hooks(app: App, args: str) -> Result | None:
         c.print(f"  {spec.event:<17} {m}{spec.name}  ({spec.source})", soft_wrap=True)
 
 
-@command("/agents", "", "列出已載入的具名子 agent（名稱、來源、說明）與載入問題", "config")
+@command("/agents", "[list|--defs]", "開啟背景活動檢視器（History Inspector）；/agents list 列出具名 agent 定義", "config")
 def cmd_agents(app: App, args: str) -> Result | None:
+    arg = args.strip().lower()
+    c = app.console
+    if not arg:
+        screen = getattr(getattr(app, "input_layer", None), "screen", None)
+        open_viewer = getattr(screen, "open_activity_viewer", None)
+        if callable(open_viewer) and open_viewer():
+            return Result()
+        from ..runtime.agent_registry import MAIN
+        from .app import project_shell_rows
+
+        now = time.monotonic()
+        reg = getattr(app.agent.services, "agent_registry", None)
+        jobs_mgr = getattr(app.agent.services, "jobs", None)
+        reg_rows = [r for r in (reg.snapshot(now) if reg is not None else ()) if r.name != MAIN]
+        sh_rows = project_shell_rows(jobs_mgr.jobs, now) if jobs_mgr is not None else []
+        rows_all = [*reg_rows, *sh_rows]
+        if not rows_all:
+            c.print(Text("目前沒有背景活動紀錄（用 /agents list 查看具名 agent 定義）", style="dim"))
+            return Result()
+        table_rows = [
+            [r.title or r.name, r.kind, r.status, r.activity or "—"]
+            for r in rows_all
+        ]
+        c.print(section(c, f"背景活動摘要（{len(table_rows)} 項）",
+                        data_table(["名稱", "類型", "狀態", "活動"], table_rows, align="left", wrap_columns=(3,)),
+                        subtitle="用 /agents list 查看具名 agent 定義"))
+        return Result()
+    if arg not in ("list", "--defs"):
+        c.print(Text("用法：/agents（開啟背景活動檢視）或 /agents list（列出具名 agent 定義）", style="yellow"))
+        return Result(error=True)
     refresh_project(app)
-    c, defs = app.console, app.agent.services.agent_defs
+    defs = app.agent.services.agent_defs
     if defs is None or not (defs.agents or defs.errors):
         c.print("沒有任何具名 agent（放在 ~/.penna/agents 或 <專案>/.penna/agents 的 <名稱>.md，"
                 "frontmatter 要有 description，name 缺省時使用檔名）")
@@ -3714,6 +3796,15 @@ def apply_config(app: App, key: str, value: Any) -> str:
         cfg.thinking_display = mode
         if app.renderer is not None:
             setattr(app.renderer, "thinking_display", mode)
+    elif key in ("thinking_visual", "spinner_preset", "spinner_custom_frames",
+                 "spinner_interval_ms", "spinner_ping_pong", "spinner_shimmer",
+                 "prefers_reduced_motion"):
+        from .spinner import spinner_spec_from_config
+
+        screen = getattr(app.input_layer, "screen", None)
+        if screen is not None and hasattr(screen, "set_spinner_spec"):
+            screen.set_spinner_spec(spinner_spec_from_config(cfg))
+        refresh_screen(app)
     elif key in _NEXT_START_KEYS:
         return "（下次啟動生效）"
     return ""
@@ -4143,6 +4234,14 @@ def _config_reload(app: App, rest: str) -> Result:
     set_constant_overrides(applied)         # 重啟才生效的常數維持執行中的值；檔案裡的新值只報告，不套用
     resolved = resolve_config_settings(getattr(cfg, "source_inputs", None) or SourceInputs(), settings.layers,
                                        settings.generated_settings())
+    old_global_conc = getattr(cfg, "max_concurrent_model_calls", None) if cfg is not None else None
+    new_global_conc = (
+        (resolved["max_concurrent_model_calls"].value or None)
+        if "max_concurrent_model_calls" in resolved
+        else old_global_conc
+    )
+    if cfg is not None:
+        cfg.max_concurrent_model_calls = new_global_conc
     remembered = getattr(cfg, "resolved_values", None)
     if not isinstance(remembered, dict):
         remembered = {}
@@ -4151,6 +4250,9 @@ def _config_reload(app: App, rest: str) -> Result:
         new = resolved[key].value
         old = live_config_value(app, key)
         if remembered.get(key, old) == new:
+            remembered[key] = new
+            continue
+        if settings.nodes and key in ("base_url", "model", "api_key") and resolved[key].source == "default":
             remembered[key] = new
             continue
         try:
@@ -4162,7 +4264,8 @@ def _config_reload(app: App, rest: str) -> Result:
                        "/config reload")
         remembered[key] = new
         lines.append(f"{key}：{spec.format(old)} → {spec.format(new)}{note}")
-    cfg.resolved_values = remembered
+    if cfg is not None:
+        cfg.resolved_values = remembered
     for name, spec in CONSTANTS.items():
         now = constant(name)
         if now != constants_before[name]:
@@ -4171,6 +4274,35 @@ def _config_reload(app: App, rest: str) -> Result:
             wanted = settings.constants.get(name, spec.default)
             if wanted != now:
                 lines.append(f"常數 {name}：檔案裡是 {wanted}，執行中仍是 {now}（下次啟動才生效，這次沒有套用）")
+
+    new_fg_sub = int_constant("MAX_CONCURRENT_SUBAGENTS")
+    new_bg_tasks = int_constant("MAX_BACKGROUND_TASKS")
+    new_bg_explicit = "MAX_BACKGROUND_TASKS" in constant_overrides()
+    if cfg is not None:
+        cfg.max_concurrent_subagents = new_fg_sub
+        cfg.max_background_tasks = new_bg_tasks
+        cfg.max_background_tasks_explicit = new_bg_explicit
+    if hasattr(app.agent, "reconfigure"):
+        app.agent.reconfigure(
+            max_concurrent_subagents=new_fg_sub,
+            max_background_tasks=new_bg_tasks,
+            max_background_tasks_explicit=new_bg_explicit,
+        )
+
+    pool = getattr(getattr(app.agent, "services", None), "model_pool", None)
+    node_changes: list[str] = []
+    if pool is not None and hasattr(pool, "reload_from_settings"):
+        gc_arg = (new_global_conc or 0) if new_global_conc != old_global_conc else None
+        node_changes = pool.reload_from_settings(settings, global_concurrency=gc_arg, cfg=cfg)
+        lines.extend(node_changes)
+
+    concurrency_changed = (
+        constant("MAX_CONCURRENT_SUBAGENTS") != constants_before["MAX_CONCURRENT_SUBAGENTS"]
+        or constant("MAX_BACKGROUND_TASKS") != constants_before["MAX_BACKGROUND_TASKS"]
+        or new_global_conc != old_global_conc
+    )
+    if node_changes or concurrency_changed:
+        _sync_agent_models(app, "/config reload")
     if lines:
         c.print(Text("已重新讀取設定檔，有變動的項目：", style="green"))
         for line in lines:

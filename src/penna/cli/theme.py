@@ -29,6 +29,21 @@ class Theme(NamedTuple):
     context_colors: tuple[str, str, str, str, str, str, str] = (
         "#a78bfa", "#38bdf8", "#22d3ee", "#6366f1", "#67e8f9", "#ec4899", "#34d399",
     )
+    accent_soft: str = "#7dd3fc"
+    fg_secondary: str = "#64748b"
+    status_running: str = "#38bdf8"
+    status_success: str = "#16a34a"
+    status_warn: str = "#d97706"
+    status_error: str = "#dc2626"
+    diff_add: str = "#16a34a"
+    diff_del: str = "#dc2626"
+    mode_plan: str = "#a855f7"
+    mode_auto: str = "#d97706"
+    mode_accept_edits: str = "#10b981"
+
+
+def no_color_enabled() -> bool:
+    return bool(os.environ.get("NO_COLOR"))
 
 
 THEMES: dict[str, Theme] = {
@@ -67,6 +82,9 @@ THEMES: dict[str, Theme] = {
             (1.00, (221, 214, 254)),
         ),
         context_colors=("#a78bfa", "#38bdf8", "#22d3ee", "#6366f1", "#67e8f9", "#ec4899", "#34d399"),
+        accent_soft="#7dd3fc",
+        fg_secondary="#64748b",
+        status_running="#38bdf8",
     ),
     "sunset": Theme(
         name="sunset",
@@ -107,6 +125,9 @@ THEMES: dict[str, Theme] = {
         info="#fdba74",
         info_alt="#f9a8d4",
         context_colors=("#fb923c", "#fbbf24", "#fde047", "#f43f5e", "#fdba74", "#d946ef", "#fda4af"),
+        accent_soft="#fdba74",
+        fg_secondary="#78716c",
+        status_running="#fb923c",
     ),
     "forest": Theme(
         name="forest",
@@ -147,6 +168,9 @@ THEMES: dict[str, Theme] = {
         info="#6ee7b7",
         info_alt="#7dd3fc",
         context_colors=("#34d399", "#14b8a6", "#38bdf8", "#a7f3d0", "#5eead4", "#818cf8", "#6ee7b7"),
+        accent_soft="#6ee7b7",
+        fg_secondary="#5f746f",
+        status_running="#34d399",
     ),
     "sakura": Theme(
         name="sakura",
@@ -187,6 +211,9 @@ THEMES: dict[str, Theme] = {
         info="#f9a8d4",
         info_alt="#c4b5fd",
         context_colors=("#f472b6", "#e879f9", "#c084fc", "#818cf8", "#fbcfe8", "#f9a8d4", "#e9d5ff"),
+        accent_soft="#f9a8d4",
+        fg_secondary="#73687a",
+        status_running="#f472b6",
     ),
 }
 

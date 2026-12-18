@@ -108,6 +108,19 @@ class JobManager:
     notices: list[JobNotice] = field(default_factory=list)
     _ids: itertools.count = field(default_factory=lambda: itertools.count(1))
     _reserved_slots: int = 0
+    _listeners: list[Callable[[], None]] = field(default_factory=list, init=False, repr=False, compare=False)
+
+    def add_listener(self, cb: Callable[[], None]) -> Callable[[], None]:
+        if cb not in self._listeners:
+            self._listeners.append(cb)
+        return lambda: self._listeners.remove(cb) if cb in self._listeners else None
+
+    def _notify(self) -> None:
+        for cb in list(self._listeners):
+            try:
+                cb()
+            except Exception:  # noqa: BLE001
+                pass
 
     def live_count(self) -> int:
         return sum(1 for j in self.jobs.values() if not j.done) + self._reserved_slots
@@ -137,6 +150,7 @@ class JobManager:
             tree.kill()
             raise
         self.jobs[job.id] = job
+        self._notify()
         return job
 
     def kill_owned_by(self, agent: str) -> list[str]:
@@ -145,6 +159,8 @@ class JobManager:
             self.jobs[job_id].notify = False
             self.jobs[job_id].tree.kill()
         self.notices = [n for n in self.notices if n.agent != agent]
+        if ids:
+            self._notify()
         return ids
 
     def _evict_finished(self) -> None:
@@ -203,6 +219,7 @@ class JobManager:
         if job.notify:
             self.notices.append(self._final_notice(job))
         self._evict_finished()
+        self._notify()
 
     def attach_monitor(self, job_id: str, description: str, timeout_s: float, *, agent: str = "") -> Job:
         """Attach a Monitor watcher to an already-running background job without restarting it."""
@@ -216,6 +233,7 @@ class JobManager:
         monitor = Monitor(description=description, timeout_s=timeout_s, attached=True, agent=agent or job.agent)
         job.monitor = monitor
         monitor.timeout_timer = asyncio.get_running_loop().call_later(timeout_s, self._monitor_timeout, job)
+        self._notify()
         return job
 
     def _detach_monitor(self, job: Job, *, emit_notice: bool = True) -> None:
@@ -236,6 +254,7 @@ class JobManager:
         else:
             m.pending = []
         job.monitor = None
+        self._notify()
 
     def detach_monitor(self, job_id: str) -> tuple[bool, str]:
         """Detach an attached Monitor Stream from a running background job without killing the process."""
@@ -394,6 +413,7 @@ class JobManager:
         if job.monitor is not None:
             job.notify = False     # the model asked for this stop: no "monitor ended" notice (it would wake an idle TUI)
         job.tree.kill()
+        self._notify()
         return f"Killed {job_id}"
 
     async def shutdown(self) -> None:

@@ -13,7 +13,7 @@ from ..context.config import mask_url_password
 from ..model.pool import VALID_ROLES
 from .keymap import (CURSOR_MARK, add_edit_bindings, add_ignore_alt_chords, delete_selection, paste_as_one_line,
                      selection_span, with_caret)
-from .theme import current_theme
+from .theme import current_theme, no_color_enabled
 
 
 def _cwidth(text: str) -> int:
@@ -194,7 +194,10 @@ class ConstantRow:
 def rich_lines(renderables: list[RenderableType], width: int) -> list[Fragments]:
     from prompt_toolkit.formatted_text import ANSI, to_formatted_text
 
-    console = Console(file=io.StringIO(), force_terminal=True, color_system="truecolor", legacy_windows=False,
+    no_color = no_color_enabled()
+    console = Console(file=io.StringIO(), force_terminal=True,
+                      color_system=None if no_color else "truecolor",
+                      no_color=no_color, legacy_windows=False,
                       highlight=False, width=max(20, width))
     with console.capture() as cap:
         for r in renderables:
