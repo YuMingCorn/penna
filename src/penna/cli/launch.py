@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import os
 import sys
-import threading
 from typing import TYPE_CHECKING
 
 from ..config.primitives import env_raw
@@ -71,34 +70,6 @@ def open_screen(workdir: Path, boot: BootstrapState | None = None) -> FullScreen
     return FullScreen(workdir=workdir, defer_completion=True, boot=boot)
 
 
-def _has_blocking_non_daemon_threads() -> bool:
-    main_t = threading.main_thread()
-    return any(t is not main_t and t.is_alive() and not t.daemon for t in threading.enumerate())
-
-
-async def _drain_default_executor(loop, timeout_s: float = 0.1) -> None:
-    import asyncio
-    import warnings
-
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", RuntimeWarning)
-        try:
-            await loop.shutdown_default_executor(timeout=timeout_s)
-        except TypeError:
-            try:
-                await asyncio.wait_for(loop.shutdown_default_executor(), timeout=timeout_s)
-            except TimeoutError:
-                pass
-        except RuntimeError:
-            pass
-
-
-def _hard_exit(code: int) -> None:
-    """繞過 Python atexit 對阻塞中非 daemon 執行緒的等待，確保強制退出在 1.5s 內完成。"""
-    flush_stdio()
-    os._exit(code)
-
-
 def _emit_launch_error(args: argparse.Namespace | None, message: str, *, stop_reason: str = "error") -> None:
     if args is not None and getattr(args, "prompt", None) is not None and getattr(args, "output_format", "text") != "text":
         from .render import JsonOutput
@@ -146,12 +117,16 @@ def main(argv: list[str], *, boot: BootstrapState) -> None:
                 finally:
                     restore_windows_console()
                 if rc == 130:
-                    _hard_exit(130)
+                    from .lifecycle import hard_exit
+
+                    hard_exit(130)
                 sys.exit(rc)
     except KeyboardInterrupt:
         restore_windows_console()
-        if _has_blocking_non_daemon_threads():
-            _hard_exit(130)
+        from .lifecycle import hard_exit, has_blocking_non_daemon_threads
+
+        if has_blocking_non_daemon_threads():
+            hard_exit(130)
         sys.exit(130)
     except (RuntimeError, OSError) as exc:
         restore_windows_console()
@@ -257,9 +232,11 @@ async def run_fullscreen(args: argparse.Namespace, boot: BootstrapState, workdir
                 screen_task.cancel()
             restore_windows_console()
             flush_stdio()
-            await _drain_default_executor(asyncio.get_running_loop(), timeout_s=0.1)
-            if _has_blocking_non_daemon_threads():
-                _hard_exit(130)
+            from .lifecycle import drain_default_executor, hard_exit, has_blocking_non_daemon_threads
+
+            await drain_default_executor(asyncio.get_running_loop(), timeout_s=0.1)
+            if has_blocking_non_daemon_threads():
+                hard_exit(130)
         else:
             screen.close()
             await screen_task

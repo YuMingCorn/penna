@@ -26,6 +26,7 @@ from ..runtime.agent_registry import (
 )
 from .agent_panel import fmt_clock, fmt_tokens
 from .panel import DIM, MUTED, NAV_CHAR_KEYS, Fragments, clip, fit
+from .panel_common import wrap_line
 from .theme import current_theme
 
 OK, WARN, ERROR, MONITOR_COLOR, AGENT_COLOR = (
@@ -115,28 +116,6 @@ def coerce_activity_item(raw: Any) -> ActivityItem:
 
 
 DETAIL_WRAP_MAX_CHARS = 65_536
-
-
-def _wrap_line(text: str, width: int) -> list[str]:
-    if not text:
-        return [""]
-    width = max(1, width)
-    if text.isascii() and text.isprintable():
-        if len(text) <= width:
-            return [text]
-        return [text[i:i + width] for i in range(0, len(text), width)]
-    rows: list[str] = []
-    cur: list[str] = []
-    used = 0
-    for ch in text:
-        cw = get_cwidth(ch)
-        if used + cw > width and cur:
-            rows.append("".join(cur))
-            cur, used = [], 0
-        cur.append(ch)
-        used += cw
-    rows.append("".join(cur))
-    return rows
 
 
 def _bounded_tail_lines(raw_lines: Sequence[str], max_chars: int = DETAIL_WRAP_MAX_CHARS) -> tuple[list[str], bool]:
@@ -755,7 +734,7 @@ class ActivityPanel:
             wrapped = ["…（已略過較早輸出，僅顯示最後部分）"] if truncated else []
             for raw_line in sliced:
                 for sub in raw_line.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
-                    wrapped.extend(_wrap_line(sub, wrap_w))
+                    wrapped.extend(wrap_line(sub, wrap_w))
             if not wrapped:
                 wrapped = ["（尚無輸出或工具紀錄）"]
             self._detail_wrap_cache = (item.id, wrap_w, text_len, tail_fp, wrapped)

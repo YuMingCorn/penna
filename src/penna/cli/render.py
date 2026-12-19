@@ -1600,7 +1600,7 @@ class Renderer:
             if sub.id == sub_id:
                 matched = True
                 title = f"{self._prefix(e.agent)}{e.name}" + (f"({sub.args_summary})" if sub.args_summary else "")
-                spill_path = self._maybe_spill(title, content, is_diff)
+                spill_path = self.maybe_spill(title, content, is_diff)
                 updated_subs.append(replace(
                     sub, state=state, content=content, is_diff=is_diff, progress="",
                     duration_s=e.duration_s, spill_path=spill_path,
@@ -1642,16 +1642,13 @@ class Renderer:
             self.last_spill = (title, path)
         return path
 
-    def _maybe_spill(self, title: str, content: str, is_diff: bool) -> str:
-        return self.maybe_spill(title, content, is_diff)
-
     def _child_result(self, e: ev.ToolResult) -> bool:
         found = self._child_calls.pop(e.tool_call_id, None)
         parent = self._agent_card(found[0]) if found is not None else None
         if found is None or parent is None:
             return False
         content, is_diff = classify_result(e)
-        spill_path = self._maybe_spill(f"[{found[0]}] {e.name}", content, is_diff)
+        spill_path = self.maybe_spill(f"[{found[0]}] {e.name}", content, is_diff)
         kids = tuple(replace(k, state="error" if e.is_error else "success", content=content, is_diff=is_diff,
                              progress="", duration_s=e.duration_s, spill_path=spill_path) if k.id == found[1] else k
                      for k in parent.children)
@@ -1718,7 +1715,7 @@ class Renderer:
         result = card.result or e.result_preview
         spill_path = card.spill_path
         if result and not spill_path:
-            spill_path = self._maybe_spill(card.title or card.name, result, False)
+            spill_path = self.maybe_spill(card.title or card.name, result, False)
         self._set_card(replace(card, status=status, activity="", summary=" · ".join(meta), label=label,
                                result=result, spill_path=spill_path))
 
@@ -1896,7 +1893,7 @@ class Renderer:
                 meta_note = self._extract_agent_meta_note(e.content) or acard.meta_note
                 if acard.background:
                     if e.is_error:
-                        spill_path = self._maybe_spill(acard.title or acard.name, e.content, False)
+                        spill_path = self.maybe_spill(acard.title or acard.name, e.content, False)
                         self._set_card(replace(
                             acard, status="failed", activity="", label="失敗",
                             result=e.content, spill_path=spill_path, meta_note=meta_note,
@@ -1905,7 +1902,7 @@ class Renderer:
                         self._set_card(replace(acard, meta_note=meta_note))
                 else:
                     full_body = self._extract_agent_report_body(e.content) or e.content
-                    spill_path = self._maybe_spill(acard.title or acard.name, full_body, False) or acard.spill_path
+                    spill_path = self.maybe_spill(acard.title or acard.name, full_body, False) or acard.spill_path
                     updates: dict[str, Any] = {"result": full_body, "spill_path": spill_path, "meta_note": meta_note}
                     if acard.status == "running":
                         updates["status"] = "failed" if e.is_error else "done"
@@ -1925,13 +1922,13 @@ class Renderer:
                 card = ToolCard(f"tool{self._card_seq}", e.name, e.agent, "")
             self._card_id_by_call_id.pop(e.tool_call_id, None)
             title = f"{self._prefix(e.agent)}{e.name}" + (f"({card.args_summary})" if card.args_summary else "")
-            spill_path = self._maybe_spill(title, content, is_diff)
+            spill_path = self.maybe_spill(title, content, is_diff)
             self._set_card(replace(card, state=state, content=content, is_diff=is_diff, progress="",
                                    duration_s=e.duration_s, spill_path=spill_path))
         else:
             self.end_stream()
             tool_meta = self._inline_meta_by_call_id.pop(e.tool_call_id, None)
-            spill_path = self._maybe_spill(f"{self._prefix(e.agent)}{e.name}", content, is_diff)
+            spill_path = self.maybe_spill(f"{self._prefix(e.agent)}{e.name}", content, is_diff)
             limit = self.diff_preview_lines if is_diff else self.result_preview_lines
             hint = f" · 完整輸出已存至 {spill_path}（/pager 檢視）" if spill_path else ""
             lines = output_lines(content, is_diff)
@@ -2007,10 +2004,13 @@ class Renderer:
         self._line(f"· 監看 {e.job_id}（{e.description}）{'結束' if e.final else ''}：{first}{more}",
                    "#fbbf24" if e.final else "#38bdf8")
 
+    def _set_agent_compaction_note(self, agent: str, note: str) -> None:
+        if self.card_sink is not None and (parent := self._agent_card(agent)) is not None:
+            self._set_card(replace(parent, compaction_note=note))
+
     def _on_compaction_started(self, e: ev.CompactionStarted) -> None:
         if e.agent != "lead":
-            if self.card_sink is not None and (parent := self._agent_card(e.agent)) is not None:
-                self._set_card(replace(parent, compaction_note="壓縮中..."))
+            self._set_agent_compaction_note(e.agent, "壓縮中...")
             return
         what = {"clear": "清除舊的工具輸出", "swap": "換上背景寫好的摘要"}.get(e.kind, "摘要對話")
         why = "伺服器回報上下文超長，" if e.reason == "overflow" else ""
@@ -2018,8 +2018,7 @@ class Renderer:
 
     def _on_compaction_done(self, e: ev.CompactionDone) -> None:
         if e.agent != "lead":
-            if self.card_sink is not None and (parent := self._agent_card(e.agent)) is not None:
-                self._set_card(replace(parent, compaction_note=f"壓縮 {fmt_k(e.tokens_before)} → {fmt_k(e.tokens_after)}"))
+            self._set_agent_compaction_note(e.agent, f"壓縮 {fmt_k(e.tokens_before)} → {fmt_k(e.tokens_after)}")
             return
         self._line(f"· 上下文已壓縮：{fmt_k(e.tokens_before)} → {fmt_k(e.tokens_after)} tokens"
                    + (f"（{e.detail}）" if e.detail else ""), "#a78bfa")
@@ -2030,32 +2029,28 @@ class Renderer:
 
     def _on_sidecar_started(self, e: ev.SidecarStarted) -> None:
         if e.agent != "lead":
-            if self.card_sink is not None and (parent := self._agent_card(e.agent)) is not None:
-                self._set_card(replace(parent, compaction_note="背景摘要中..."))
+            self._set_agent_compaction_note(e.agent, "背景摘要中...")
             return
         self._line(f"· 上下文約 {fmt_k(e.tokens_before)} tokens，背景開始寫摘要（涵蓋前 {e.snapshot} 則訊息），對話照常進行", "#a78bfa")
         self._status_stale()
 
     def _on_sidecar_ready(self, e: ev.SidecarReady) -> None:
         if e.agent != "lead":
-            if self.card_sink is not None and (parent := self._agent_card(e.agent)) is not None:
-                self._set_card(replace(parent, compaction_note="背景摘要已就緒"))
+            self._set_agent_compaction_note(e.agent, "背景摘要已就緒")
             return
         self._line(f"· 背景摘要已就緒（寫了 {e.seconds:.0f} 秒）：到換手點時直接換上", "#a78bfa")
         self._status_stale()
 
     def _on_sidecar_failed(self, e: ev.SidecarFailed) -> None:
         if e.agent != "lead":
-            if self.card_sink is not None and (parent := self._agent_card(e.agent)) is not None:
-                self._set_card(replace(parent, compaction_note="背景摘要失敗"))
+            self._set_agent_compaction_note(e.agent, "背景摘要失敗")
             return
         self._line(f"⚠ 背景摘要失敗：{e.error}；到換手點時改為同步摘要", "yellow")
         self._status_stale()
 
     def _on_sidecar_waiting(self, e: ev.SidecarWaiting) -> None:
         if e.agent != "lead":
-            if self.card_sink is not None and (parent := self._agent_card(e.agent)) is not None:
-                self._set_card(replace(parent, compaction_note="等待背景摘要..."))
+            self._set_agent_compaction_note(e.agent, "等待背景摘要...")
             return
         self.ui_store.update(lambda s: _doing(s, "等待背景摘要完成", self._clock()))
         self._line(f"· 上下文約 {fmt_k(e.tokens_before)} tokens，等待背景摘要完成…", "#a78bfa")

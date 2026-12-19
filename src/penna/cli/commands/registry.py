@@ -116,12 +116,6 @@ def settings_reload_inputs(project: Any) -> tuple[tuple[Path, ...], tuple[str, .
     )
     return skill_paths, settings.plugin_paths, settings.disabled_plugins
 
-def _settings_skill_paths(project: Any) -> tuple[Path, ...] | None:
-    """設定檔目前的 skillPaths（和啟動時一樣展開 ~）。設定檔讀不了或有錯時回 None：沿用專案載入時的位置，
-    不會因為一個寫到一半的設定檔就把額外的 Skill 丟掉。"""
-    loaded = settings_reload_inputs(project)
-    return None if loaded is None else loaded[0]
-
 def refresh_project(app: App) -> bool:
     """說明檔、SKILL.md、Plugin Packs 或設定檔有變就重新載入專案，新的 Skill 與 Agent 馬上能用；只印出這次新出現的讀取問題。
     也把內建指令加上 /<skill> 同步到輸入框的補全清單。回傳是否重新載入。"""

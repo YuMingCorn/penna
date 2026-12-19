@@ -906,27 +906,23 @@ def _delete_model_node_instant(app: App, name: str) -> tuple[bool, str, str]:
 
     old_lead = pool.lead_node_name()
     old_lead_value = model_setting_value(old_lead, app.agent.scope.model)
+    old_cfg = pool.configs.get(name)
+    key_var = old_cfg.api_key_env if old_cfg is not None else ""
     if res.still_defined_in is not None:
         fresh_settings = load_settings(workdir, restrict_project=bool(getattr(app.cfg, "restrict_project", False)))
         if app.cfg is not None:
             rebuilt = ModelPool.from_settings(fresh_settings, app.cfg)
             if name in rebuilt.configs:
                 pool.add_node(rebuilt.configs[name])
-        sync_agent_models(app, "/settings models delete")
-        new_lead = pool.lead_node_name()
-        new_lead_value = model_setting_value(new_lead, app.agent.scope.model)
-        if new_lead_value != old_lead_value:
-            record_setting(app, res.deleted_from or "session", "model", old_lead_value, new_lead_value, "model_panel")
-        return True, f"已從 {res.deleted_from} 移除 {name}（改由 {res.still_defined_in} 範圍的同名節點生效）", "yellow"
-
-    old_cfg = pool.configs.get(name)
-    key_var = old_cfg.api_key_env if old_cfg is not None else ""
-    pool.remove_node(name)
+    else:
+        pool.remove_node(name)
     sync_agent_models(app, "/settings models delete")
     new_lead = pool.lead_node_name()
     new_lead_value = model_setting_value(new_lead, app.agent.scope.model)
     if new_lead_value != old_lead_value:
         record_setting(app, res.deleted_from or "session", "model", old_lead_value, new_lead_value, "model_panel")
+    if res.still_defined_in is not None:
+        return True, f"已從 {res.deleted_from} 移除 {name}（改由 {res.still_defined_in} 範圍的同名節點生效）", "yellow"
     if key_var and key_var == node_key_env_name(name):
         _forget_node_key(app, key_var)
 

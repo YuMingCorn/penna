@@ -180,8 +180,7 @@ def bind_composer_keys(screen: FullScreen, kb: KeyBindings, filters: dict[str, A
         else:
             screen._deliver("/rewind")
 
-    @kb.add("escape", filter=composing & ~in_footer)
-    def _escape_composer(event):
+    def _handle_escape(*, double: bool) -> None:
         buf = screen.input_area.buffer
         if screen.show_shortcuts:
             screen.show_shortcuts = False
@@ -195,32 +194,20 @@ def bind_composer_keys(screen: FullScreen, kb: KeyBindings, filters: dict[str, A
             screen._last_esc = 0.0
             screen._on_draft_changed(buf)
             screen.notice = "已清空輸入"
+        elif double or second("escape"):
+            screen._last_esc = 0.0
+            _trigger_rewind()
         else:
-            if second("escape"):
-                screen._last_esc = 0.0
-                _trigger_rewind()
-            else:
-                screen._last_esc = screen.clock()
-                screen.notice = "再按一次 Esc 進入回溯"
+            screen._last_esc = screen.clock()
+            screen.notice = "再按一次 Esc 進入回溯"
+
+    @kb.add("escape", filter=composing & ~in_footer)
+    def _escape_composer(event):
+        _handle_escape(double=False)
 
     @kb.add("escape", "escape", filter=composing & ~in_footer)
     def _double_escape_composer(event):
-        buf = screen.input_area.buffer
-        if screen.show_shortcuts:
-            screen.show_shortcuts = False
-        elif menu_open(buf):
-            buf.cancel_completion()
-        elif screen._request_running:
-            interrupt()
-        elif buf.text:
-            buf.reset()
-            screen._armed = None
-            screen._last_esc = 0.0
-            screen._on_draft_changed(buf)
-            screen.notice = "已清空輸入"
-        else:
-            screen._last_esc = 0.0
-            _trigger_rewind()
+        _handle_escape(double=True)
 
     @kb.add("c-g", filter=composing & ~in_footer & ~is_searching)
     async def _open_external_editor(event):
@@ -333,61 +320,56 @@ def bind_footer_keys(screen: FullScreen, kb: KeyBindings, filters: dict[str, Any
     in_footer = filters["in_footer"]
     empty_box = filters["empty_box"]
 
+    def _footer_ids() -> list[str]:
+        rows = screen._footer_selectable()
+        if not rows:
+            return []
+        ids = [str(getattr(r, "name", r)) for r in rows]
+        screen._footer_order = ids
+        return ids
+
+    def _footer_step(delta: int) -> None:
+        ids = _footer_ids()
+        if not ids:
+            screen._select_footer(None)
+            return
+        if screen._footer_sel not in ids:
+            screen._select_footer(ids[0])
+            return
+        idx = ids.index(screen._footer_sel)
+        if delta < 0:
+            screen._select_footer(None if idx <= 0 else ids[idx - 1])
+        elif idx + 1 < len(ids):
+            screen._select_footer(ids[idx + 1])
+
+    def _footer_jump(pos: int) -> None:
+        ids = _footer_ids()
+        if ids:
+            screen._select_footer(ids[pos])
+
     @kb.add("down", filter=composing & empty_box & ~in_footer & Condition(lambda: bool(screen._footer_selectable())))
     def _enter_footer(event):
-        rows = screen._footer_selectable()
-        if rows:
-            screen._footer_order = [str(getattr(r, "name", r)) for r in rows]
-            screen._select_footer(screen._footer_order[0])
+        _footer_jump(0)
 
     @kb.add("up", filter=in_footer)
     @kb.add("k", filter=in_footer)
     def _footer_up(event):
-        rows = screen._footer_selectable()
-        if not rows:
-            screen._select_footer(None)
-            return
-        ids = [str(getattr(r, "name", r)) for r in rows]
-        screen._footer_order = ids
-        if screen._footer_sel not in ids:
-            screen._select_footer(ids[0])
-            return
-        idx = ids.index(screen._footer_sel)
-        screen._select_footer(None if idx <= 0 else ids[idx - 1])
+        _footer_step(-1)
 
     @kb.add("down", filter=in_footer)
     @kb.add("j", filter=in_footer)
     def _footer_down(event):
-        rows = screen._footer_selectable()
-        if not rows:
-            screen._select_footer(None)
-            return
-        ids = [str(getattr(r, "name", r)) for r in rows]
-        screen._footer_order = ids
-        if screen._footer_sel not in ids:
-            screen._select_footer(ids[0])
-            return
-        idx = ids.index(screen._footer_sel)
-        if idx + 1 < len(ids):
-            screen._select_footer(ids[idx + 1])
+        _footer_step(1)
 
     @kb.add("g", filter=in_footer)
     @kb.add("home", filter=in_footer)
     def _footer_first(event):
-        rows = screen._footer_selectable()
-        if rows:
-            ids = [str(getattr(r, "name", r)) for r in rows]
-            screen._footer_order = ids
-            screen._select_footer(ids[0])
+        _footer_jump(0)
 
     @kb.add("G", filter=in_footer)
     @kb.add("end", filter=in_footer)
     def _footer_last(event):
-        rows = screen._footer_selectable()
-        if rows:
-            ids = [str(getattr(r, "name", r)) for r in rows]
-            screen._footer_order = ids
-            screen._select_footer(ids[-1])
+        _footer_jump(-1)
 
     @kb.add("enter", filter=in_footer)
     @kb.add("right", filter=in_footer)

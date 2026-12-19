@@ -90,6 +90,26 @@ def head_fit(text: str, width: int) -> str:
     return "".join(out)
 
 
+def wrap_line(text: str, width: int) -> list[str]:
+    if not text:
+        return [""]
+    width = max(1, width)
+    if text.isascii() and text.isprintable():
+        return [text] if len(text) <= width else [text[i:i + width] for i in range(0, len(text), width)]
+    rows: list[str] = []
+    cur: list[str] = []
+    used = 0
+    for ch in text:
+        cw = cwidth(ch)
+        if used + cw > width and cur:
+            rows.append("".join(cur))
+            cur, used = [], 0
+        cur.append(ch)
+        used += cw
+    rows.append("".join(cur))
+    return rows
+
+
 def tail_fit(text: str, width: int) -> str:
     out, used = [], 0
     for ch in reversed(text):

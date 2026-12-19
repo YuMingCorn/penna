@@ -30,6 +30,7 @@ from .commands import (
     dispatch,
     expand_inline_skills,
     mode_changes,
+    repetition_config,
     resolve_classifier_model,
     run_config_subcommand,
     run_plugin_subcommand,
@@ -115,14 +116,6 @@ def _sync_user_file(console: Console, loaded: Any) -> None:
     for line in report.notices():
         console.print(Text(line, style="yellow" if line.startswith("· 內建預設值有更新") else "dim"), soft_wrap=True)
     _print_errors(console, report.errors, "使用者設定檔")
-
-
-def _repetition_config(cfg: Any):
-    from ..model.repetition import RepetitionConfig
-
-    return RepetitionConfig(enabled=bool(cfg.repetition_guard),
-                            max_repeats=int(cfg.repetition_max_repeats),
-                            max_channel_chars=int(cfg.repetition_max_chars))
 
 
 def _load_config_and_settings(args: argparse.Namespace, console: Console, *, resolve_node: bool = True,
@@ -212,7 +205,7 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
     perms = PermissionEngine.from_strings(settings.allow, settings.ask, settings.deny, settings.rule_sources)
     perms.local_settings = local_settings_path(cfg.workdir)
 
-    rep_cfg = _repetition_config(cfg)
+    rep_cfg = repetition_config(cfg)
     pool = ModelPool.from_settings(settings, cfg, default_node=default_node, repetition_config=rep_cfg,
                                    inline_tool_calls=cfg.inline_tool_calls, child_env=child_env)
     _print_errors(console, [*node_errors, *pool.errors])
@@ -471,14 +464,6 @@ async def settle_other_nodes(agent: Agent) -> None:
         await pool.probe_non_lead(lead=agent.lead_model)
 
 
-def _is_json_output(args: argparse.Namespace | None) -> bool:
-    return (
-        args is not None
-        and getattr(args, "prompt", None) is not None
-        and getattr(args, "output_format", "text") != "text"
-    )
-
-
 def _emit_cli_error(
     args: argparse.Namespace | None,
     console: Console | None,
@@ -486,7 +471,11 @@ def _emit_cli_error(
     *,
     stop_reason: str = "error",
 ) -> None:
-    if _is_json_output(args):
+    if (
+        args is not None
+        and getattr(args, "prompt", None) is not None
+        and getattr(args, "output_format", "text") != "text"
+    ):
         JsonOutput(args.output_format == "stream-json", "").emit_error(message, stop_reason=stop_reason)
         if console is not None and console.stderr:
             console.print(Text(message, style="red"), soft_wrap=True)
@@ -955,30 +944,6 @@ async def _setup_interactive_ui(
     )
 
 
-async def _run_interactive_loop(
-    app: Any, console: Console, agent: Agent, renderer: Any, router: Any, screen: Any,
-    interrupter: RequestInterrupter, can_use_tool: Any, boot: BootstrapState, trace: Any, *,
-    interactive_tty: bool,
-    invalidate_tasks: Callable[[], None] | None,
-    mark_tasks_turn_boundary: Callable[[], None] | None,
-) -> None:
-    await run_interactive_loop(
-        app,
-        console,
-        agent,
-        renderer,
-        router,
-        screen,
-        interrupter,
-        can_use_tool,
-        boot,
-        trace,
-        interactive_tty=interactive_tty,
-        invalidate_tasks=invalidate_tasks,
-        mark_tasks_turn_boundary=mark_tasks_turn_boundary,
-    )
-
-
 async def run_session(args: argparse.Namespace, boot: BootstrapState, console: Console, agent: Agent, cfg: Config, *,
                       screen=None, startup_notices: _StartupBufferConsole | None = None,
                       on_ready_to_render: Callable[[], Any] | None = None) -> int:
@@ -1089,7 +1054,7 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
         elif screen is not None:
             screen.flush_now()
         await start_mcp_and_notices(console, agent, router)
-        await _run_interactive_loop(
+        await run_interactive_loop(
             app, console, agent, renderer, router, screen, interrupter, can_use_tool, boot, trace,
             interactive_tty=interactive_tty,
             invalidate_tasks=invalidate_tasks,

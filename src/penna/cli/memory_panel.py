@@ -14,6 +14,7 @@ from typing import Any
 from prompt_toolkit.utils import get_cwidth
 
 from .panel import DIM, ERROR, MUTED, NAV_CHAR_KEYS, OK, WARN, Fragments, clip, fit
+from .panel_common import wrap_line
 from .theme import current_theme
 
 HINT_LIST = "↑/↓/j/k 選擇 · g/G 頂端/尾端 · Enter 預覽 · d 刪除 · v 驗證 · r 重建雜湊 · c 整併 · Esc/q 關閉"
@@ -49,24 +50,6 @@ class MemorySnapshot:
     status: MemoryStatusSummary
     entries: tuple[MemoryEntry, ...]
     missing: tuple[tuple[str, str], ...] = ()
-
-
-def _wrap_line(text: str, width: int) -> list[str]:
-    if not text:
-        return [""]
-    width = max(1, width)
-    rows: list[str] = []
-    cur: list[str] = []
-    used = 0
-    for ch in text:
-        cw = get_cwidth(ch)
-        if used + cw > width and cur:
-            rows.append("".join(cur))
-            cur, used = [], 0
-        cur.append(ch)
-        used += cw
-    rows.append("".join(cur))
-    return rows
 
 
 def _integrity_badge(integrity: str) -> tuple[str, str]:
@@ -542,7 +525,7 @@ class MemoryPanel:
         rows: list[tuple[str, str]] = []
 
         def add(style: str, text: str) -> None:
-            for ln in _wrap_line(text, inner_w):
+            for ln in wrap_line(text, inner_w):
                 rows.append((style, ln))
 
         if entry is None:

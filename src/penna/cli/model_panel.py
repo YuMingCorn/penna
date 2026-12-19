@@ -34,7 +34,6 @@ AUTH_MODES = ("env", "api_key", "none")
 CTX_PRESETS = (("auto", 0), ("32k", 32 * 1024), ("64k", 64 * 1024), ("128k", 128 * 1024), ("256k", 256 * 1024),
                ("1M", 1024 * 1024))
 CTX_CUSTOM = "custom"
-CTX_LABELS = (*(label for label, _ in CTX_PRESETS), CTX_CUSTOM)
 DECODING_TOGGLE = "decoding_toggle"
 TIMEOUT_KEY = "timeout_s"
 EXTRA_BODY_KEY = "extra_body"

@@ -12,6 +12,7 @@ from prompt_toolkit.utils import get_cwidth
 
 from ..context.plugins import PluginDiscoveryResult, PluginNotice, PluginPack
 from .panel import DIM, MUTED, NAV_CHAR_KEYS, Fragments, clip, fit
+from .panel_common import wrap_line
 from .theme import current_theme
 
 OK, WARN, ERROR, INFO = "fg:#22c55e", "fg:#eab308", "fg:#ef4444", "fg:#38bdf8"
@@ -32,24 +33,6 @@ _SOURCE_LABELS: dict[str, str] = {
     "plugin_paths": "path",
     "claude_installed": "claude",
 }
-
-
-def _wrap_line(text: str, width: int) -> list[str]:
-    if not text:
-        return [""]
-    width = max(1, width)
-    rows: list[str] = []
-    cur: list[str] = []
-    used = 0
-    for ch in text:
-        cw = get_cwidth(ch)
-        if used + cw > width and cur:
-            rows.append("".join(cur))
-            cur, used = [], 0
-        cur.append(ch)
-        used += cw
-    rows.append("".join(cur))
-    return rows
 
 
 def _status_badge(pack: PluginPack) -> tuple[str, str]:
@@ -563,7 +546,7 @@ class PluginsPanel:
         rows: list[tuple[str, str]] = []
 
         def add(style: str, text: str) -> None:
-            for line in _wrap_line(text, inner_w):
+            for line in wrap_line(text, inner_w):
                 rows.append((style, line))
 
         if pack is not None:
