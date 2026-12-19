@@ -1,12 +1,9 @@
 from __future__ import annotations
 
-import json
 
-from dataclasses import replace
 from typing import Any
 from rich.console import Group
 from rich.text import Text
-from ...config.sources import resolve
 from ...cli.render import data_table, kv_table, section
 
 from .registry import (

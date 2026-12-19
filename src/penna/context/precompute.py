@@ -13,7 +13,6 @@ from __future__ import annotations
 import asyncio
 import enum
 import hashlib
-import inspect
 import json
 import logging
 import re

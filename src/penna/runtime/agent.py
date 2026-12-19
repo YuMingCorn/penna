@@ -309,7 +309,6 @@ class BackgroundPermissionQueue:
         if handler is None:
             return None
         import asyncio
-        import inspect
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[BackgroundPermissionDecision] = loop.create_future()
         req_id = f"perm_{next(self._ids)}"

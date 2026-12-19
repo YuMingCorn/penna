@@ -8,11 +8,10 @@ import os
 import re
 import shlex
 import sys
-import tempfile
 from dataclasses import MISSING, dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Collection, Iterable, Literal, Mapping, NamedTuple, cast
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urlsplit
 
 from ..config.defaults import float_constant, int_constant
 from ..config.primitives import (
@@ -22,10 +21,8 @@ from ..config.primitives import (
     FALLBACK_MODEL as FALLBACK_MODEL,
     FALSE_VALUES as _FALSE,
     LOCAL_PROVIDER as LOCAL_PROVIDER,
-    MIN_CREDENTIAL_CHARS as _MIN_CREDENTIAL_CHARS,
     PROJECT_DIR_NAME as PROJECT_DIR_NAME,
     PROVIDER_NAMES as PROVIDER_NAMES,
-    SECRET_NAME_PATTERN as _SECRET_NAME,
     TRUE_VALUES as _TRUE,
     USER_CONFIG_DIR_ENV as USER_CONFIG_DIR_ENV,
     USER_CONFIG_DIR_NAME as USER_CONFIG_DIR_NAME,
@@ -52,7 +49,7 @@ from ..utils.file_lock import file_lock
 from ..utils.gitroot import git_repo_root
 from ..utils.private_files import PRIVATE_DIR_MODE, create_private_text
 from ..utils.temp_files import sibling_temp
-from ..utils.redact import redact_secrets, scrub_error_text as scrub_error_text
+from ..utils.redact import scrub_error_text as scrub_error_text
 
 if TYPE_CHECKING:
     from .compact import CompactionConfig
@@ -70,8 +67,6 @@ def resolve_model_profile(requested: str, base_url: str, api_key: str, model: st
         return "local"
     if not _FRONTIER_MODEL.match((model or "").strip().rsplit("/", 1)[-1]):
         return "local"
-    import ipaddress
-    from urllib.parse import urlsplit
     host = (urlsplit(base_url or "").hostname or "").lower().rstrip(".")   # 完整網域名稱結尾的點不算
     try:
         ip = ipaddress.ip_address(host)

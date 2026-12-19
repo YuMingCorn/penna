@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 import asyncio
-import json
 import shlex
 import time
 
@@ -10,7 +9,6 @@ from pathlib import Path
 from typing import Any
 from rich.console import Console, Group
 from rich.text import Text
-from ...context.config import project_dir
 from ...context.settings import load_settings
 from ...cli.render import data_table, kv_table, section
 
@@ -27,7 +25,7 @@ from .registry import (
 )
 
 if TYPE_CHECKING:
-    from ...context.project import ProjectContext
+    pass
 
 
 _SOURCE_LABELS = {
@@ -599,7 +597,6 @@ async def cmd_plugins(app: App, args: str) -> Result:
         async_add_marketplace,
         async_refresh_marketplaces,
         default_plugins_dir,
-        install_plugin_pack,
         list_marketplaces,
         remove_marketplace,
         remove_plugin_pack,

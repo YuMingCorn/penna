@@ -9,8 +9,7 @@ import sys
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from types import TracebackType
-from typing import Any, Callable, Iterable
+from typing import Iterable
 
 from .frontmatter import parse_simple_frontmatter
 

@@ -11,7 +11,7 @@ import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
-from pathlib import Path, PurePath, PurePosixPath
+from pathlib import Path, PurePath
 from typing import TYPE_CHECKING, Callable, Literal, NamedTuple, Protocol
 
 if TYPE_CHECKING:
@@ -20,8 +20,6 @@ if TYPE_CHECKING:
 from ..config.primitives import PROJECT_DIR_NAME, USER_CONFIG_DIR_ENV, USER_CONFIG_DIR_NAME, env_raw, user_config_dir
 from ..context.memory import (
     HASH_MANIFEST_NAME,
-    INDEX_LOCK_NAME,
-    INDEX_NAME,
     RESERVED_MEMORY_FILES,
     FileMemoryStore,
     PathTraversalError,

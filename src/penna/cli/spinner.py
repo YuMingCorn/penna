@@ -8,7 +8,6 @@ from typing import Any
 from ..config.spinner import (
     DEFAULT_SPINNER_PRESET,
     SPINNER_PRESETS,
-    SPINNER_PRESET_CHOICES,
     THINKING_VISUAL_CHOICES,
     validate_custom_frames,
 )

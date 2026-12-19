@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -10,13 +9,12 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable, Iterable, Literal
 from ..config.defaults import float_constant, int_constant
 from ..config.primitives import ChildEnv
 from ..utils.path_safety import (
-    ENV_TEMPLATE_NAMES,
     async_handler,
-    expand_home,
-    is_secret_env_name,
+    expand_home as expand_home,
+    is_secret_env_name as is_secret_env_name,
     rel_path,
     resolve_path,
-    validate_path_input,
+    validate_path_input as validate_path_input,
 )
 from .images import ImageAttachment
 

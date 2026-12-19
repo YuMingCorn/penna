@@ -18,7 +18,7 @@ from rich.padding import Padding
 from rich.table import Table
 from rich.text import Text
 
-from ..config.defaults import float_constant, int_constant
+from ..config.defaults import int_constant
 from ..runtime import events as ev
 from ..tools.ask_user import call_headers, result_summary
 from ..utils.humanize import fmt_tokens_si, format_duration

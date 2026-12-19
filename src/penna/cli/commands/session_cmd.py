@@ -2,13 +2,11 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 import asyncio
-import inspect
 import json
 import re
 import time
 
 from collections.abc import Iterable, Sequence
-from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from rich.console import Console
@@ -45,7 +43,6 @@ from .settings_cmd import open_settings
 
 if TYPE_CHECKING:
     from ...context.session import Session
-    from ...runtime.agent import Agent
 
 
 def print_help(console: Console) -> None:

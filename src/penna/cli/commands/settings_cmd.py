@@ -5,7 +5,7 @@ import json
 import shlex
 
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from rich.console import Console

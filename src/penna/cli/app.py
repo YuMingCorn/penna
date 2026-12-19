@@ -1635,9 +1635,8 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
     from rich.text import Text
 
     from ..runtime.loop import install_hook_runners
-    from .idle_wake import IdleWake
     from .render import diagnostic_warning
-    from .views import background_summary_label, context_estimate, effective_window, single_slot_notice, window_warnings
+    from .views import context_estimate, effective_window, single_slot_notice, window_warnings
 
     print_mode = args.prompt is not None
     json_out = print_mode and args.output_format != "text"
