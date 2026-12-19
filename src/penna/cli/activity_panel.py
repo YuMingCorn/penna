@@ -36,10 +36,19 @@ OK, WARN, ERROR, MONITOR_COLOR, AGENT_COLOR = (
     "fg:#f472b6",
 )
 
-HINT_LIST = "↑/↓/j/k 選擇 · Enter/→ 詳情 · u 解除監看 · x 停止 · g/G 首尾 · r 更新 · Esc/q 關閉"
-HINT_LIST_NARROW = "↑↓/jk 選 · Enter/→ 詳情 · u 解監看 · x 停 · Esc/q 關"
+HINT_LIST = "Tab/←/→ 切換分頁 · ↑/↓/j/k 選擇 · Enter 詳情 · u 解除監看 · x 停止 · r 更新 · Esc/q 關閉"
+HINT_LIST_NARROW = "Tab/←→ 分頁 · ↑↓/jk 選 · Enter 詳情 · x 停 · Esc/q 關"
+HINT_AGENTS = "Tab/←/→ 切換分頁 · ↑/↓/j/k 選擇 · g/G 首尾 · r 更新 · Esc/q 關閉"
+HINT_AGENTS_NARROW = "Tab/←→ 分頁 · ↑↓/jk 選 · r 更新 · Esc/q 關"
 HINT_DETAIL = "↑/↓/j/k 捲動 · ←/→ 切換項目 · g/G 首尾 · u 解除監看 · x 停止 · Esc/q 回清單"
 HINT_DETAIL_NARROW = "↑↓/jk 捲動 · ←→ 切換 · u 解監看 · x 停 · Esc/q 返回"
+
+_AGENT_SOURCE_LABELS = {
+    "builtin": "內建",
+    "user": "使用者",
+    "project": "專案",
+    "plugin": "外掛套件",
+}
 
 
 def _col(text: str, width: int) -> str:
@@ -242,6 +251,7 @@ class ActivityPanel:
         clear_item: Callable[[str], bool | tuple[bool, str] | None] | None = None,
         detach_monitor: Callable[[str], bool | tuple[bool, str]] | None = None,
         slot_summary_fn: Callable[[], tuple[int, int, int]] | None = None,
+        fetch_named_agents: Callable[[], Sequence[Any]] | None = None,
         refresh_interval_s: float = 0.5,
         clock: Callable[[], float] = time.monotonic,
         initial_id: str | None = None,
@@ -255,6 +265,7 @@ class ActivityPanel:
         self._clear_item = clear_item
         self._detach_monitor = detach_monitor
         self._slot_summary_fn = slot_summary_fn
+        self._fetch_named_agents = fetch_named_agents
         self._refresh_interval_s = max(0.0, refresh_interval_s)
         self._clock = clock
 
@@ -264,13 +275,17 @@ class ActivityPanel:
         self.redraw: Callable[[], None] = lambda: None
 
         self.items: list[ActivityItem] = []
+        self.named_agents: list[Any] = []
         self.cursor = 0
+        self.agent_cursor = 0
+        self.tab: Literal["activity", "agents"] = "activity"
         self.subview: Literal["list", "detail"] = "list"
         self.confirm_stop: str | None = None
         self.message: tuple[str, str] | None = None
 
         self._selected_id: str | None = None
         self._list_top = 0
+        self._agent_list_top = 0
         self._detail_top: int | None = None      # None = follow live tail
         self._detail_last_top = 0
         self._detail_last_max = 0
@@ -302,6 +317,15 @@ class ActivityPanel:
             and str(getattr(raw, "kind", "") or "") != MAIN
         ]
         self._last_refresh = self._clock()
+        if self._fetch_named_agents is not None:
+            try:
+                self.named_agents = list(self._fetch_named_agents())
+            except Exception as exc:  # noqa: BLE001
+                self.message = (ERROR, f"無法讀取具名代理清單：{exc}")
+            if self.named_agents:
+                self.agent_cursor = min(self.agent_cursor, len(self.named_agents) - 1)
+            else:
+                self.agent_cursor = 0
         if not self.items:
             self.cursor = 0
             self._selected_id = None
@@ -369,7 +393,22 @@ class ActivityPanel:
             return
 
         # List subview
-        if key in ("enter", "right"):
+        if key in ("tab", "left", "right"):
+            self.tab = "agents" if self.tab == "activity" else "activity"
+            return
+        if self.tab == "agents":
+            step = {
+                "up": -1,
+                "down": 1,
+                "pageup": -self._detail_page,
+                "pagedown": self._detail_page,
+                "home": -10 ** 9,
+                "end": 10 ** 9,
+            }.get(key)
+            if step is not None and self.named_agents:
+                self.agent_cursor = max(0, min(self.agent_cursor + step, len(self.named_agents) - 1))
+            return
+        if key == "enter":
             if self.items:
                 self.subview = "detail"
                 self._detail_top = None
@@ -411,14 +450,20 @@ class ActivityPanel:
             self._cycle_item(-1)
         elif self.subview == "detail" and text == "l":
             self._cycle_item(1)
+        elif self.subview == "list" and text == "h":
+            self.handle("left")
         elif self.subview == "list" and text == "l":
             self.handle("right")
         elif text == "r":
             self.refresh()
-            self.message = (MUTED, "已重新整理背景活動")
+            self.message = (MUTED, "已重新整理具名代理清單" if self.tab == "agents" and self.subview == "list" else "已重新整理背景活動")
         elif text == "u":
+            if self.tab == "agents" and self.subview == "list":
+                return
             self._execute_detach()
         elif text == "x":
+            if self.tab == "agents" and self.subview == "list":
+                return
             self._ask_stop()
         elif text == " " and self.subview == "detail":
             self._scroll_detail(self._detail_page)
@@ -554,13 +599,27 @@ class ActivityPanel:
                 slot_note = f" · slots {active_bg}/{max_bg}"
             except Exception:  # noqa: BLE001
                 slot_note = ""
+        act_tab_style = f"bold fg:{accent}" if self.tab == "activity" else DIM
+        ag_tab_style = f"bold fg:{accent}" if self.tab == "agents" else DIM
+        act_tab_label = f"[活動 {len(self.items)}]" if self.tab == "activity" else f"活動 {len(self.items)}"
+        ag_tab_label = f"[具名代理 {len(self.named_agents)}]" if self.tab == "agents" else f"具名代理 {len(self.named_agents)}"
+        count_note = (
+            f" · {running_n} 執行中{slot_note} · {view_note}"
+            if self.tab == "activity"
+            else f" · {len(self.named_agents)} 個定義"
+        )
         title: Fragments = [
             (f"bold fg:{accent}", " 背景活動檢視 "),
-            (DIM, f" 共 {len(self.items)} 項 · {running_n} 執行中{slot_note} · {view_note}"),
+            (act_tab_style, f" {act_tab_label} "),
+            (DIM, "|"),
+            (ag_tab_style, f" {ag_tab_label} "),
+            (DIM, count_note),
         ]
 
         if self.subview == "detail":
             body_lines = self._render_detail(width, body_h)
+        elif self.tab == "agents":
+            body_lines = self._render_named_agents(width, body_h)
         else:
             body_lines = self._render_list(width, body_h)
 
@@ -717,12 +776,59 @@ class ActivityPanel:
         out += [[] for _ in range(height - len(out))]
         return out
 
+    def _render_named_agents(self, width: int, height: int) -> list[Fragments]:
+        accent = current_theme().accent
+        narrow = width < 90
+        name_w = 18 if narrow else 24
+        src_w = 10
+        model_w = 0 if narrow else 18
+        desc_w = max(8, width - 2 - name_w - src_w - model_w)
+
+        header_str = (
+            "  "
+            + _col("名稱", name_w)
+            + _col("來源", src_w)
+            + (_col("模型", model_w) if model_w else "")
+            + fit("說明", desc_w)
+        )
+        out: list[Fragments] = [clip([(DIM, header_str)], width)]
+        rows_h = max(1, height - 1)
+        if not self.named_agents:
+            out.append([(MUTED, "  （目前沒有具名代理定義）")])
+            out += [[] for _ in range(height - len(out))]
+            return out
+
+        top = min(max(self._agent_list_top, self.agent_cursor - rows_h + 1), self.agent_cursor)
+        self._agent_list_top = top = max(0, min(top, max(0, len(self.named_agents) - rows_h)))
+        for idx in range(top, min(len(self.named_agents), top + rows_h)):
+            ag = self.named_agents[idx]
+            on = idx == self.agent_cursor
+            pointer = "❯ " if on else "  "
+            name = str(getattr(ag, "name", "") or "")
+            raw_src = str(getattr(ag, "source", "") or "")
+            src_label = _AGENT_SOURCE_LABELS.get(raw_src, raw_src or "—")
+            model = str(getattr(ag, "model", "") or "—")
+            desc = " ".join(str(getattr(ag, "description", "") or "").split())
+            line: Fragments = [
+                (f"bold fg:{accent}" if on else "", pointer),
+                ("bold" if on else "", _col(name, name_w)),
+                (AGENT_COLOR + (" bold" if on else ""), _col(src_label, src_w)),
+            ]
+            if model_w:
+                line.append((DIM, _col(model, model_w)))
+            line.append(("bold" if on else MUTED, fit(desc, desc_w)))
+            out.append(clip(line, width))
+        out += [[] for _ in range(height - len(out))]
+        return out
+
     def _hint(self, width: int) -> Fragments:
         if self.message is not None:
             style, text = self.message
             return [(style, fit(text, width))]
         if self.subview == "detail":
             hint = HINT_DETAIL if get_cwidth(HINT_DETAIL) <= width else HINT_DETAIL_NARROW
+        elif self.tab == "agents":
+            hint = HINT_AGENTS if get_cwidth(HINT_AGENTS) <= width else HINT_AGENTS_NARROW
         else:
             hint = HINT_LIST if get_cwidth(HINT_LIST) <= width else HINT_LIST_NARROW
         return [(DIM, fit(hint, width))]

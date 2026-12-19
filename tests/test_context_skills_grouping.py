@@ -223,9 +223,10 @@ def test_skill_listing_max_per_prefix_constant_defaults_and_bounds():
         assert int_constant("SKILL_LISTING_MAX_PER_PREFIX") == 3
 
 
-def test_context_command_usage_advertises_all_flag():
+def test_context_command_usage_omits_cli_flag_hint():
     ctx_cmd = next(c for c in COMMANDS if c.name == "/context")
-    assert "--all" in ctx_cmd.args
+    assert ctx_cmd.args == ""
+    assert "--all" not in ctx_cmd.desc
 
 
 def test_cmd_context_default_compact_vs_expanded_flags(tmp_path: Path):
@@ -250,8 +251,8 @@ def test_cmd_context_default_compact_vs_expanded_flags(tmp_path: Path):
     assert "pstack:unslop" not in rendered_compact
     assert "deploy-check" in rendered_compact
     assert "triage" in rendered_compact
-    assert "尚有4個已摺疊" in compact_sq
-    assert "/context--all" in compact_sq
+    assert "…+4more" in compact_sq
+    assert "--all" not in rendered_compact
 
     for flag in ("--all", "-a", "--verbose", "-v"):
         app_full, console_full = _make_context_app(tmp_path / f"full_{flag.strip('-')}", specs)
@@ -297,4 +298,5 @@ def test_cmd_context_respects_constant_override(tmp_path: Path):
     assert "... +3 more" in rendered
     assert "... +5 more" in rendered
     assert "... +1 more" in rendered
-    assert "尚有9個已摺疊" in squash(rendered)
+    assert "…+9more" in squash(rendered)
+    assert "--all" not in rendered

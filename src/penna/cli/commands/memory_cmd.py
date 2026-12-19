@@ -232,7 +232,7 @@ def _build_memory_panel(app: App, project: Any) -> Any:
         loop=loop,
     )
 
-@command("/memory", "[list|status|show|delete|verify|rehash|consolidate]",
+@command("/memory", "",
          "檢視與管理專案／使用者記憶（含狀態診斷、SHA-256 完整性驗證、重建雜湊與專案記憶整併）", "info")
 async def cmd_memory(app: App, args: str) -> Result | None:
     from ...context.memory import (PathTraversalError, delete_memory, file_sha256, rehash_store,
@@ -273,7 +273,7 @@ async def cmd_memory(app: App, args: str) -> Result | None:
             return Result(error=True)
         role, node, model = resolve_extraction_route(app.agent.services.model_pool)
         if model is None:
-            c.print(Text("目前沒有可用的 tier1 / tier2 輔助節點，無法執行專案記憶整併（請先用 /model add 或 /model tier 設定）。",
+            c.print(Text("目前沒有可用的 tier1 / tier2 輔助節點，無法執行專案記憶整併（請先開啟 /model 設定輔助節點）。",
                          style="yellow"), soft_wrap=True)
             return Result(error=True)
         c.print(Text(f"正在使用 {role} 路由（{node}）整併專案記憶…", style="dim"), soft_wrap=True)
@@ -318,7 +318,6 @@ async def cmd_memory(app: App, args: str) -> Result | None:
                                   wrap_columns=(1, 3))
             parts.append(section(c, f"{label}（{len(headers)} 個主題）", body, subtitle=sub_text))
         _print_all(app, parts)
-        c.print(Text(_MEMORY_USAGE, style="dim"))
         return Result()
 
     if sub_l == "verify":
@@ -340,12 +339,12 @@ async def cmd_memory(app: App, args: str) -> Result | None:
                 rows.append(("遺失 (missing)", Text(", ".join(report.missing), style="red")))
             c.print(section(c, f"{label}（{where}）", kv_table(rows)))
         if any_issue:
-            c.print(Text("提示：確認手動編輯無誤後，可執行 /memory rehash 更新 .hashes.json。", style="dim"))
+            c.print(Text("提示：確認手動編輯無誤後，可開啟 /memory 面板重建雜湊。", style="dim"))
         return Result()
 
     if sub_l == "rehash":
         if bool(getattr(app.agent.config, "memory_read_only", False)):
-            c.print(Text("目前模式對記憶為唯讀（未信任工作區或 -p 預設），無法執行 /memory rehash。", style="yellow"))
+            c.print(Text("目前模式對記憶為唯讀（未信任工作區或 -p 預設），無法重建雜湊。", style="yellow"))
             return Result(error=True)
         for store in stores:
             label = _MEMORY_SCOPE_LABELS.get(store.scope, store.scope)
@@ -357,7 +356,7 @@ async def cmd_memory(app: App, args: str) -> Result | None:
 
     if sub_l in ("show", "delete"):
         if sub_l == "delete" and bool(getattr(app.agent.config, "memory_read_only", False)):
-            c.print(Text("目前模式對記憶為唯讀（未信任工作區或 -p 預設），無法執行 /memory delete。", style="yellow"))
+            c.print(Text("目前模式對記憶為唯讀（未信任工作區或 -p 預設），無法刪除記憶。", style="yellow"))
             return Result(error=True)
         try:
             words, scope = _parse_memory_scope_args(rest)
@@ -365,12 +364,12 @@ async def cmd_memory(app: App, args: str) -> Result | None:
             c.print(Text(str(e), style="red"))
             return Result(error=True)
         if not words:
-            c.print(Text(_MEMORY_USAGE, style="yellow"))
+            c.print(Text("請指定記憶主題名稱或檔案，或直接輸入 /memory 開啟面板", style="yellow"))
             return Result(error=True)
         target = " ".join(words)
         matches = _find_memory_targets(stores, target, scope=scope)
         if not matches:
-            c.print(Text(f"找不到記憶主題 {target!r}（用 /memory list 查看現有主題）", style="red"))
+            c.print(Text(f"找不到記憶主題 {target!r}", style="red"))
             return Result(error=True)
         if sub_l == "delete" and len(matches) > 1 and scope is None:
             scopes_found = "、".join(m[0].scope for m in matches)

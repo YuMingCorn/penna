@@ -105,7 +105,7 @@ async def cmd_exit(app: App, args: str) -> Result:
         return Result()
     return Result(exit=True)
 
-@command("/pager", "[路徑]", "以分頁器檢視超長工具輸出（預設開啟最近一次落盤的輸出檔）", "general")
+@command("/pager", "", "以分頁器檢視超長工具輸出（預設開啟最近一次落盤的輸出檔）", "general")
 async def cmd_pager(app: App, args: str) -> Result:
     from ..pager import PagerPanel
 
@@ -119,7 +119,7 @@ async def cmd_pager(app: App, args: str) -> Result:
     else:
         last_spill = getattr(app.renderer, "last_spill", None)
         if not last_spill:
-            app.console.print(Text("目前沒有落盤的超長工具輸出可檢視；也可指定檔案路徑：/pager <路徑>", style="dim"))
+            app.console.print(Text("目前沒有落盤的超長工具輸出可檢視", style="dim"))
             return Result()
         title, raw_path = last_spill
         path = Path(raw_path)
@@ -220,7 +220,7 @@ def cmd_sessions(app: App, args: str) -> Result | None:
         c.print(f"  {p.stem:<28} {when}  {size / 1024:.0f} KB  {mark}", soft_wrap=True)
     if len(files) > 20:
         c.print(Text(f"  … 只列最近 20 個（共 {len(files)} 個）", style="dim"))
-    c.print(Text("接續：/resume <id>", style="dim"))
+    c.print(Text("輸入 /resume 可選擇並接續對話", style="dim"))
 
 def _message_text(content: Any) -> str:
     if isinstance(content, str):
@@ -486,14 +486,14 @@ async def cmd_clear(app: App, args: str) -> Result | None:
 
     app.spawn_background_task(_teardown())
 
-@command("/resume", "<id>", "接續指定的對話存檔", "session", interactive_empty=True)
+@command("/resume", "", "選擇並接續對話存檔", "session", interactive_empty=True)
 async def cmd_resume(app: App, args: str) -> Result:
     from ...context.session import Session
 
     target = args.strip()
     if not target:
         if not _can_prompt(app):
-            app.console.print(Text("用法：/resume <id>（/sessions 看清單）", style="red"))
+            app.console.print(Text("請指定對話存檔 ID，或在互動模式直接輸入 /resume 選擇", style="red"))
             return Result()
         files = _list_sessions(app.agent.scope.workdir)[:20]
         if not files:
@@ -522,14 +522,26 @@ async def cmd_resume(app: App, args: str) -> Result:
         return Result()
     return await _switch_session(app, s)
 
-@command("/copy", "[last|code]", "複製最後一則助理回覆（/copy code 複製最後一段程式碼區塊）", "session")
-def cmd_copy(app: App, args: str) -> Result | None:
+@command("/copy", "", "複製最後一則助理回覆或最後一段程式碼區塊", "session")
+async def cmd_copy(app: App, args: str) -> Result | None:
     from ..clipboard import copy_text
 
     c = app.console
-    mode = args.strip().lower() or "last"
+    raw = args.strip().lower()
+    if not raw and _can_prompt(app):
+        from ..input_layer import Choice
+
+        choices = [
+            Choice("last", "複製最後回覆", value="last"),
+            Choice("code", "複製最後程式碼區塊", value="code"),
+        ]
+        mode = (await _ask(app.input_layer.ask_choice, "選擇要複製的內容：", choices, default="last")).lower()
+        if not mode:
+            return Result()
+    else:
+        mode = raw or "last"
     if mode not in ("last", "code"):
-        c.print(Text("用法：/copy [last|code]", style="yellow"))
+        c.print(Text("無效的複製選項，請直接輸入 /copy 開啟選單", style="yellow"))
         return Result(error=True)
     msgs = app.agent.scope.session.messages
     text = last_assistant_code_block(msgs) if mode == "code" else last_assistant_text(msgs)
@@ -748,7 +760,7 @@ def cmd_init(app: App, args: str) -> Result:
         prompt = f"(/init) Scan the project, then create {target} with the Write tool. {guide}"
     return Result(run_prompt=prompt + extra)
 
-@command("/build", "[指示]", "離開 plan 模式，自動建立檢查點並照計畫實作", "plan")
+@command("/build", "", "離開 plan 模式，自動建立檢查點並照計畫實作", "plan")
 async def cmd_build(app: App, args: str) -> Result:
     import asyncio
 
@@ -759,7 +771,7 @@ async def cmd_build(app: App, args: str) -> Result:
         cp = await asyncio.to_thread(mgr.snapshot, "pre-build", len(app.agent.scope.session.messages))
         if cp is not None:
             app.agent.scope.session.log("checkpoint", **cp.record())
-            app.console.print(Text(f"· 已建立 pre-build 檢查點 #{cp.id}（可用 /rewind {cp.id} 還原）", style="dim"))
+            app.console.print(Text(f"· 已建立 pre-build 檢查點 #{cp.id}（可用 /rewind 還原）", style="dim"))
     if was_plan:
         back = cfg.pre_plan_mode or "default"
         _set_mode(app, back, "/build")
@@ -785,13 +797,26 @@ async def cmd_build(app: App, args: str) -> Result:
     ask = args.strip() or "照你剛才提出的計畫實作，做完一步就簡短回報一次。"
     return Result(run_prompt=ask + plan_note)
 
-@command("/diff", "[stat]", "檢視目前工作區尚未 commit 的 git diff", "plan")
-def cmd_diff(app: App, args: str) -> Result | None:
+@command("/diff", "", "檢視目前工作區尚未 commit 的 git diff", "plan")
+async def cmd_diff(app: App, args: str) -> Result | None:
     import subprocess
     from rich.syntax import Syntax
 
     c = app.console
-    stat_only = args.strip().lower() in ("stat", "--stat", "-s")
+    raw = args.strip().lower()
+    if not raw and _can_prompt(app):
+        from ..input_layer import Choice
+
+        choices = [
+            Choice("full", "完整 diff", value="full"),
+            Choice("stat", "變更摘要 (stat)", value="stat"),
+        ]
+        picked = (await _ask(app.input_layer.ask_choice, "選擇 diff 檢視方式：", choices, default="full")).lower()
+        if not picked:
+            return Result()
+        stat_only = picked == "stat"
+    else:
+        stat_only = raw in ("stat", "--stat", "-s")
     cmd = ["git", "diff", "--stat"] if stat_only else ["git", "diff"]
     try:
         r = subprocess.run(cmd, cwd=str(app.agent.scope.workdir), capture_output=True, text=True,
@@ -808,13 +833,13 @@ def cmd_diff(app: App, args: str) -> Result | None:
         return Result()
     lines = out.splitlines()
     if len(lines) > 200 and not stat_only:
-        out = "\n".join(lines[:200]) + f"\n... ({len(lines) - 200} more lines; use /diff stat)"
+        out = "\n".join(lines[:200]) + f"\n... ({len(lines) - 200} more lines)"
     if stat_only:
         c.print(section(c, "工作區變更統計（git diff --stat）", Text(out)))
     else:
         c.print(section(c, "工作區變更（git diff）", Syntax(out, "diff", theme="ansi_dark", word_wrap=False)))
 
-@command("/mcp", "[status|reconnect|reload|restart] [名稱]", "檢視或重新連線設定好的 MCP 伺服器", "config")
+@command("/mcp", "", "檢視或重新連線設定好的 MCP 伺服器", "config")
 async def cmd_mcp(app: App, args: str) -> Result | None:
     c = app.console
     mgr = app.agent.services.mcp
@@ -823,6 +848,24 @@ async def cmd_mcp(app: App, args: str) -> Result | None:
         return Result()
     raw = args.strip()
     parts = raw.split()
+    if not parts and _can_prompt(app):
+        from ..input_layer import Choice
+
+        choices = [
+            Choice("status", "查看伺服器狀態", value="status"),
+            Choice("reload", "全部重載", "重新連線所有 MCP 伺服器", value="reload"),
+        ]
+        for sname in mgr.configs:
+            choices.append(Choice(f"reconnect:{sname}", f"重連 {sname}", value=f"reconnect:{sname}"))
+        picked = await _ask(app.input_layer.ask_choice, "選擇 MCP 操作：", choices, default="status")
+        if not picked:
+            return Result()
+        if picked == "reload":
+            parts = ["reload"]
+        elif picked.startswith("reconnect:"):
+            parts = ["reconnect", picked.split(":", 1)[1]]
+        else:
+            parts = ["status"]
     if parts and parts[0].lower() in ("reconnect", "reload", "restart"):
         target = parts[1] if len(parts) > 1 else None
         statuses = await mgr.reconnect(app.agent.scope.tools, name=target)
@@ -842,9 +885,8 @@ async def cmd_mcp(app: App, args: str) -> Result | None:
         ])
     c.print(section(c, "MCP 伺服器狀態",
                     data_table(["名稱", "狀態", "工具數", "備註"], rows, align="left")))
-    c.print(Text("用法：/mcp | /mcp reconnect|reload|restart [名稱]", style="dim"))
 
-@command("/mode", "[模式]", "切換權限模式（不給參數＝列出六種模式）", "perm")
+@command("/mode", "", "切換權限模式", "perm")
 async def cmd_mode(app: App, args: str) -> Result | None:
     from ...permission.engine import MODE_LABELS, mode_table
 
@@ -889,7 +931,6 @@ def cmd_permissions(app: App, args: str) -> Result | None:
         c.print((Text("、".join(r.with_source_label() for r in rules)) if rules else Text("無", style="dim")), soft_wrap=True)
     if p.local_settings:
         c.print(Text(f"「一律允許」寫入：{p.local_settings}", style="dim"))
-    c.print(Text("新增規則：/allow Bash(git *) 或 /deny Edit(src/**)", style="dim"))
 
 def _add_permission_rule(app: App, raw: str, target: list, label: str, key: str, source: str) -> Result:
     from ...permission.rules import parse_rule
@@ -923,7 +964,7 @@ def cmd_tools(app: App, args: str) -> Result | None:
                                [[r[0], r[1], Text(r[2], style="dim")] for r in rows],
                                align="left", wrap_columns=(2,))))
 
-@command("/context", "[--all]", "上下文用量分布：各來源佔多少 token，以及專案說明檔、Skill、記憶（--all 展開全部 Skill）", "info")
+@command("/context", "", "上下文用量分布：各來源佔多少 token，以及專案說明檔、Skill、記憶", "info")
 def cmd_context(app: App, args: str) -> Result | None:
     from ...context.compact import estimate_text, estimate_tokens
     from ..views import build_context_skill_rows, context_panel, context_parts, effective_window, window_fact
@@ -978,7 +1019,7 @@ def cmd_context(app: App, args: str) -> Result | None:
             max_per_prefix=int_constant("SKILL_LISTING_MAX_PER_PREFIX"),
         )
         skill_title = (
-            f"Skill（{total_skills} 個，只送名稱與說明；尚有 {hidden_skills} 個已摺疊，輸入 /context --all 展開）"
+            f"Skill（{total_skills} 個，只送名稱與說明；… +{hidden_skills} more）"
             if hidden_skills > 0
             else f"Skill（{total_skills} 個，只送名稱與說明）"
         )
@@ -1008,7 +1049,7 @@ def cmd_hooks(app: App, args: str) -> Result | None:
         m = f"[{spec.matcher}] " if spec.matcher else ""
         c.print(f"  {spec.event:<17} {m}{spec.name}  ({spec.source})", soft_wrap=True)
 
-@command("/agents", "[list|--defs]", "開啟背景活動檢視器（History Inspector）；/agents list 列出具名 agent 定義", "config")
+@command("/agents", "", "開啟背景活動檢視器（含活動與具名代理分頁）", "config")
 def cmd_agents(app: App, args: str) -> Result | None:
     arg = args.strip().lower()
     c = app.console
@@ -1027,18 +1068,17 @@ def cmd_agents(app: App, args: str) -> Result | None:
         sh_rows = project_shell_rows(jobs_mgr.jobs, now) if jobs_mgr is not None else []
         rows_all = [*reg_rows, *sh_rows]
         if not rows_all:
-            c.print(Text("目前沒有背景活動紀錄（用 /agents list 查看具名 agent 定義）", style="dim"))
+            c.print(Text("目前沒有背景活動紀錄", style="dim"))
             return Result()
         table_rows = [
             [r.title or r.name, r.kind, r.status, r.activity or "—"]
             for r in rows_all
         ]
         c.print(section(c, f"背景活動摘要（{len(table_rows)} 項）",
-                        data_table(["名稱", "類型", "狀態", "活動"], table_rows, align="left", wrap_columns=(3,)),
-                        subtitle="用 /agents list 查看具名 agent 定義"))
+                        data_table(["名稱", "類型", "狀態", "活動"], table_rows, align="left", wrap_columns=(3,))))
         return Result()
     if arg not in ("list", "--defs"):
-        c.print(Text("用法：/agents（開啟背景活動檢視）或 /agents list（列出具名 agent 定義）", style="yellow"))
+        c.print(Text("未知的選項，請直接輸入 /agents 開啟檢視器", style="yellow"))
         return Result(error=True)
     refresh_project(app)
     defs = app.agent.services.agent_defs
@@ -1081,14 +1121,32 @@ def cmd_tasks(app: App, args: str) -> Result | None:
 def cmd_session(app: App, args: str) -> Result | None:
     app.console.print(str(app.agent.scope.session.path), soft_wrap=True)
 
-@command("/trust", "[add|remove]", "檢視或管理本專案資料夾的信任狀態（使用者層的 trust.json）", "perm")
-def cmd_trust(app: App, args: str) -> Result | None:
+@command("/trust", "", "檢視或管理本專案資料夾的信任狀態（使用者層的 trust.json）", "perm")
+async def cmd_trust(app: App, args: str) -> Result | None:
     from ...permission.trust import TrustStore, normalize_dir, project_trust_root, scan_workspace_risks
 
     sub = args.strip().lower()
     store = TrustStore.load()
     workdir = app.agent.scope.workdir
     trust_root = project_trust_root(workdir)
+    if not sub and _can_prompt(app):
+        from ..input_layer import Choice
+
+        trusted = store.is_trusted(workdir)
+        state_label = "已信任" if trusted else "未信任"
+        choices = [
+            Choice("trust", "信任此工作區", f"寫入 {normalize_dir(trust_root)}", value="add"),
+            Choice("untrust", "撤銷信任", f"移除 {normalize_dir(trust_root)} 信任記錄", value="remove"),
+            Choice("cancel", "取消", value="cancel"),
+        ]
+        sub = (await _ask(
+            app.input_layer.ask_choice,
+            f"工作區信任狀態：{state_label}（{normalize_dir(trust_root)}）",
+            choices,
+            default="cancel" if trusted else "trust",
+        )).lower()
+        if not sub or sub == "cancel":
+            return Result()
     if sub in ("add", "yes", "on"):
         ok = store.trust(trust_root)
         if not ok:
@@ -1127,7 +1185,7 @@ def cmd_trust(app: App, args: str) -> Result | None:
         app.console.print(Text(msg, style="yellow" if ok else "red"))
         return Result()
     if sub:
-        app.console.print(Text("用法：/trust [add|remove]", style="yellow"))
+        app.console.print(Text("無效的選項，請直接輸入 /trust 開啟選單", style="yellow"))
         return Result()
 
     trusted = store.is_trusted(workdir)
@@ -1138,4 +1196,3 @@ def cmd_trust(app: App, args: str) -> Result | None:
         ("狀態檔位置", str(store.path)),
     ]
     app.console.print(section(app.console, "工作區信任狀態", kv_table(rows)))
-    app.console.print(Text("用法：/trust add 寫入信任 | /trust remove 移除信任", style="dim"))

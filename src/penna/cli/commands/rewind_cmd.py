@@ -123,17 +123,17 @@ def _restore_checkpoint(app: App, mgr: Any, target_id: int | None, raw_label: st
         else:
             c.print(Text(f"找不到檢查點快照：{raw_label}（用 /rewind 查看清單）", style="red"))
         if res.undo is not None:
-            c.print(Text(f"回溯沒有完成，檔案可能只還原了一部分；回溯前的狀態在檢查點 #{res.undo.id}，用 /rewind {res.undo.id} 還原", style="yellow"),
+            c.print(Text(f"回溯沒有完成，檔案可能只還原了一部分；回溯前的狀態在檢查點 #{res.undo.id}，可開啟 /rewind 還原", style="yellow"),
                     soft_wrap=True)
         return False
     session.record(ev.WorkspaceRewound(checkpoint_id=cp.id, label=cp.label, tree_sha=cp.tree_sha, turn=cp.turn))
     label = f"「{cp.label}」" if cp.label else ""
     c.print(Text(f"已回溯工作區至檢查點 #{cp.id} {label}（tree {cp.tree_sha[:8]}，git HEAD 未更動）", style="green"))
     if res.undo is not None:
-        c.print(Text(f"· 回溯前的狀態已存成檢查點 #{res.undo.id}，用 /rewind {res.undo.id} 可以取消這次回溯", style="dim"), soft_wrap=True)
+        c.print(Text(f"· 回溯前的狀態已存成檢查點 #{res.undo.id}，可開啟 /rewind 取消這次回溯", style="dim"), soft_wrap=True)
     return True
 
-@command("/rewind", "[id]", "回溯對話與工作區檔案到先前回合或檢查點（閒置空白連按兩下 Esc 亦可開啟；不動 git 歷史）", "session")
+@command("/rewind", "", "回溯對話與工作區檔案到先前回合或檢查點（閒置空白連按兩下 Esc 亦可開啟；不動 git 歷史）", "session")
 async def cmd_rewind(app: App, args: str) -> Result | None:
     from ...permission.checkpoint import CheckpointManager
 
@@ -227,7 +227,6 @@ async def cmd_rewind(app: App, args: str) -> Result | None:
         rows = [[f"#{cp.id}", str(cp.turn), cp.tree_sha[:8], cp.label or "（無標籤）"] for cp in cps]
         c.print(section(c, f"檢查點快照（{len(cps)} 個）",
                         data_table(["ID", "輪次", "Tree", "說明"], rows, align="left")))
-        c.print(Text("用法：/rewind <id> 或 /rewind latest（不動 git 歷史）", style="dim"))
         return Result()
 
     if raw.lower() in ("latest", "last"):

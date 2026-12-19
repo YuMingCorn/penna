@@ -285,10 +285,8 @@ def _print_model_table(app: App) -> None:
 
     pool, c = app.agent.services.model_pool, app.console
     if not pool.configs:
-        c.print(Text("尚未設定任何模型節點。請輸入 /model 開啟管理面板新增節點，或使用 /model add <名稱> <位址> [模型]。",
+        c.print(Text("尚未設定任何模型節點。請輸入 /model 開啟管理面板新增節點。",
                      style="yellow"), soft_wrap=True)
-        c.print(Text("用法：/model | /model add <名稱> <位址> [模型] [層級] [--provider openai|anthropic|gemini|codex] "
-                     "[--key-env 變數 | --api-key 金鑰] [--scope user|project|local]", style="dim"))
         return
     rows = []
     any_cloud = any(n.provider != LOCAL_PROVIDER for n in pool.configs.values())      # 有雲端節點才多一欄供應商
@@ -313,11 +311,6 @@ def _print_model_table(app: App) -> None:
     headers = ["節點", *(["供應商"] if any_cloud else []), "引擎", "層級", "模型", "位址", *(["金鑰"] if any_key else []),
                "角色", "狀態"]
     c.print(section(c, "模型節點與角色分流", data_table(headers, rows, align="left")))
-    c.print(Text("用法：/model <節點或模型> | /model use <節點或模型> | /model test [節點] | "
-                 "/model add（互動模式不帶參數會一步步問）| /model add <名稱> <位址> [模型] [層級] "
-                 "[--provider openai|anthropic|gemini|codex] [--key-env 變數 | --api-key 金鑰] [--ctx N] [--engine 名稱] "
-                 "[--timeout 秒] | /model remove <節點> | /model route <角色> <節點>（add、remove、route 可加 "
-                 "--scope user|project|local，預設 user）", style="dim"))
 
 async def _probe_infos(app: App, names: list[str]) -> dict[str, Any]:
     """探測這幾個節點（空清單＝全部），回傳 節點 → 探測結果；不支援探測的節點不在結果裡。什麼都不印。"""
@@ -341,7 +334,7 @@ async def _probe_nodes(app: App, names: list[str]) -> Result:
         return Result()
     unknown = [n for n in names if n not in pool.models]
     if unknown:
-        c.print(Text(f"找不到節點 {unknown[0]!r}；用 /model list 看有哪些節點", style="red"))
+        c.print(Text(f"找不到節點 {unknown[0]!r}", style="red"))
         return Result(error=True)
     found = await _probe_infos(app, names)
     rows = []
@@ -492,11 +485,11 @@ def _remove_node(app: App, scope: str, args: list[str]) -> Result:
 
     pool, c = app.agent.services.model_pool, app.console
     if len(args) != 1:
-        c.print(Text("用法：/model remove <節點名稱>（/model list 看有哪些節點）", style="yellow"))
+        c.print(Text("請指定要移除的節點名稱", style="yellow"))
         return Result()
     name = args[0]
     if name not in pool.configs:
-        c.print(Text(f"找不到節點 {name!r}；用 /model list 看有哪些節點", style="red"))
+        c.print(Text(f"找不到節點 {name!r}", style="red"))
         return Result(error=True)
     path = _scope_path(app, scope)
     dropped = remove_local_node(path, name)
@@ -684,7 +677,7 @@ async def _guided_model_add(app: App, scope: str) -> None:
     if window:
         opts["context_tokens"] = window
     await _register_node(app, scope, ModelNodeConfig(name=name, base_url=url, model=model, tier=tier, **opts))
-    c.print(Text(f"要讓主模型改用這個節點：/model use {name}；指定給某個角色：/model route <角色> {name}", style="dim"))
+    c.print(Text("可輸入 /model 在面板中指派主模型或角色路由。", style="dim"))
 
 async def _panel_model_add(app: App, scope: str, edit: str = "") -> bool:
     """互動的 /model add：統一開啟 NodeForm（全螢幕與行內 TTY 皆可）。開不了面板就回傳 False，改走逐步提問。
@@ -727,8 +720,7 @@ async def _panel_model_add(app: App, scope: str, edit: str = "") -> bool:
         c.print(Text("已取消新增模型", style="yellow"))
         return True
     await _register_node(app, panel.scope or scope, panel.result)
-    name = panel.result.name
-    c.print(Text(f"要讓主模型改用這個節點：/model use {name}；指定給某個角色：/model route <角色> {name}", style="dim"))
+    c.print(Text("可輸入 /model 在面板中指派主模型或角色路由。", style="dim"))
     return True
 
 def _scope_paths_map(app: App) -> dict[str, Path]:
@@ -1020,7 +1012,7 @@ def _build_models_callbacks(app: App) -> Any:
         model_pool=app.agent.services.model_pool,
     )
 
-@command("/model", "[名稱]", "顯示或切換模型", "config")
+@command("/model", "", "顯示或切換模型", "config")
 async def cmd_model(app: App, args: str) -> Result | None:
     from ...context.config import LOCAL_PROVIDER
     from ...model.pool import ModelNodeConfig, VALID_ROLES, parse_tier_hint
@@ -1133,7 +1125,7 @@ async def cmd_model(app: App, args: str) -> Result | None:
         return Result()
 
     if not pool.is_configured:
-        c.print(Text("尚未設定任何模型節點；請先用 /model 或 /model add 新增節點。", style="yellow"))
+        c.print(Text("尚未設定任何模型節點；請先輸入 /model 新增節點。", style="yellow"))
         return Result(error=True)
 
     if raw not in pool.models:
@@ -1175,7 +1167,7 @@ async def cmd_model(app: App, args: str) -> Result | None:
     await _reprobe_node(app, new_model)
     return Result()
 
-@command("/effort", "[程度]", "檢視或切換模型推論程度（若目前 provider 支援）", "config")
+@command("/effort", "", "檢視或切換模型推論程度（若目前 provider 支援）", "config")
 async def cmd_effort(app: App, args: str) -> Result | None:
     from ..views import model_effort_levels
 
@@ -1215,7 +1207,7 @@ async def cmd_effort(app: App, args: str) -> Result | None:
     c.print(Text(f"不支援的推論程度 {want!r}；目前模型支援：{', '.join(levels)}（或 default 回復預設）", style="red"))
     return Result(error=True)
 
-@command("/language", "[語言]", "顯示或切換回覆語言（留空 = 關閉）", "config")
+@command("/language", "", "顯示或切換回覆語言", "config")
 async def cmd_language(app: App, args: str) -> Result | None:
     raw = args.strip()
     if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in "\"'":
@@ -1247,10 +1239,10 @@ async def cmd_language(app: App, args: str) -> Result | None:
                     return Result()
             app.agent.reconfigure(language=picked)
             app.console.print(
-                f"回覆語言：{app.agent.config.language or '（未設定，用模型預設）'}（下一輪起生效；/language '' 關閉）"
+                f"回覆語言：{app.agent.config.language or '（未設定，用模型預設）'}（下一輪起生效）"
             )
             return Result()
         app.console.print(f"回覆語言：{app.agent.config.language or '（未設定，用模型預設）'}")
         return Result()
     app.agent.reconfigure(language=raw)
-    app.console.print(f"回覆語言：{app.agent.config.language}（下一輪起生效；/language '' 關閉）")
+    app.console.print(f"回覆語言：{app.agent.config.language}（下一輪起生效）")

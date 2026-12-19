@@ -312,7 +312,7 @@ def test_memory_cmd_adr_0014_routing_copy(monkeypatch: Any) -> None:
     assert res_consolidate.error
     consolidate_out = buf.getvalue()
     assert (
-        "目前沒有可用的 tier1 / tier2 輔助節點，無法執行專案記憶整併（請先用 /model add 或 /model tier 設定）。"
+        "目前沒有可用的 tier1 / tier2 輔助節點，無法執行專案記憶整併（請先開啟 /model 設定輔助節點）。"
         in consolidate_out
     )
     assert "classifier 或 compact 路由" not in consolidate_out

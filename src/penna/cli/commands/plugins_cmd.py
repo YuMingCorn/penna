@@ -328,7 +328,6 @@ def _print_plugins_summary(console: Console, discovery: Any) -> None:
             console,
             f"Plugin Packs（{len(packs)} 套，{enabled_n} 啟用）",
             data_table(["前綴", "狀態", "來源", "Skills", "Agents", "通知"], rows, align="left", wrap_columns=(5,)),
-            subtitle=PLUGINS_USAGE,
         ))
     for n in notices:
         if n.code in ("skipped:hooks", "skipped:mcpServers", "skipped:scope", "collision") or n.code.startswith("security:") or n.severity == "error":
@@ -591,7 +590,7 @@ async def _plugins_add_async(
             console.print(Text(f"· [{n.code}] {n.message}", style=style), soft_wrap=True)
     return pack, False
 
-@command("/plugins", "[list|add|install|remove|…]",
+@command("/plugins", "",
          "管理 Plugin Packs 與 Marketplace（別名 /plugin）", "config", aliases=("/plugin",))
 async def cmd_plugins(app: App, args: str) -> Result:
     from ...context.plugins import (
