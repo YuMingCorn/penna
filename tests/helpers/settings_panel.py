@@ -81,8 +81,8 @@ def make_panel(tab="Config", rows=None):
     rows = rows or [row("repetition_guard", "bool", True), row("profile", "choice", "coding", ("coding", "office")),
                     row("model", "text", "a")]
 
-    def on_set(key, value):
-        calls.append((key, value))
+    def on_set(key, value, scope):
+        calls.append((key, value, scope))
         return True, f"{key} 已更新"
 
     views = {t: (lambda width, t=t: [[("", f"{t} 內容")]]) for t in TABS}

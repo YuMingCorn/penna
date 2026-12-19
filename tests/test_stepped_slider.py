@@ -26,11 +26,11 @@ def _plain(frags: list[tuple[str, str]]) -> str:
     return "".join(text for _, text in frags)
 
 
-def _make_panel(rows: list[ConfigRow], commits: list[tuple[str, Any]]) -> SettingsPanel:
+def _make_panel(rows: list[ConfigRow], commits: list[tuple[str, Any, str]]) -> SettingsPanel:
     state = list(rows)
 
-    def on_set(key: str, val: Any) -> tuple[bool, str, str]:
-        commits.append((key, val))
+    def on_set(key: str, val: Any, scope: str) -> tuple[bool, str, str]:
+        commits.append((key, val, scope))
         for i, r in enumerate(state):
             if r.key == key:
                 state[i] = ConfigRow(
@@ -113,8 +113,9 @@ def test_settings_panel_slider_commit_and_cancel() -> None:
             slider=spec,
         )
     ]
-    commits: list[tuple[str, Any]] = []
+    commits: list[tuple[str, Any, str]] = []
     panel = _make_panel(rows, commits)
+    panel.handle("down")
 
     # Inactive row displays slider_value_label
     assert "折疊" in _plain(panel.render(80, 10))
@@ -132,7 +133,7 @@ def test_settings_panel_slider_commit_and_cancel() -> None:
     panel.handle("enter")
     assert panel.sliding is None
     assert not panel.closed
-    assert commits == [("thinking_display", "full")]
+    assert commits == [("thinking_display", "full", "user")]
 
     # Enter -> left -> h -> home -> Esc cancels without committing or closing
     panel.handle("enter")
@@ -146,7 +147,7 @@ def test_settings_panel_slider_commit_and_cancel() -> None:
     panel.handle("escape")
     assert panel.sliding is None
     assert not panel.closed
-    assert commits == [("thinking_display", "full")]
+    assert commits == [("thinking_display", "full", "user")]
 
     # q cancels slider mode without closing panel
     panel.handle("enter")
@@ -154,7 +155,7 @@ def test_settings_panel_slider_commit_and_cancel() -> None:
     panel.insert("q")
     assert panel.sliding is None
     assert not panel.closed
-    assert commits == [("thinking_display", "full")]
+    assert commits == [("thinking_display", "full", "user")]
 
 
 def test_settings_panel_slider_custom_sentinel_enters_text_edit() -> None:
@@ -170,8 +171,9 @@ def test_settings_panel_slider_custom_sentinel_enters_text_edit() -> None:
             slider=spec,
         )
     ]
-    commits: list[tuple[str, Any]] = []
+    commits: list[tuple[str, Any, str]] = []
     panel = _make_panel(rows, commits)
+    panel.handle("down")
 
     panel.handle("enter")
     assert panel.sliding == 1
@@ -186,7 +188,7 @@ def test_settings_panel_slider_custom_sentinel_enters_text_edit() -> None:
     panel.field.text = "75"
     panel.handle("enter")
     assert panel.editing is False
-    assert commits == [("max_turns", "75")]
+    assert commits == [("max_turns", "75", "user")]
 
 
 def test_all_audited_config_rows_use_constrained_controls(tmp_path: Path) -> None:

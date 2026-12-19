@@ -22,8 +22,8 @@ from ..model.capabilities import ServerCapabilities, capabilities_for_node
 from ..model.pool import MODEL_TIERS, normalize_tier
 from ..model.sampling import Sampling
 from .keymap import CURSOR_MARK, delete_selection, paste_as_one_line, selection_span
-from .panel import (DIM, ERROR, MUTED, NAV_CHAR_KEYS, OK, PICK_CHAR_KEYS, PROBING, WARN, Fragments, clip,
-                    config_fingerprint, cursor_view, fit, probe_detail, probe_status, selected_view)
+from .panel import (DIM, ERROR, MUTED, NAV_CHAR_KEYS, OK, PICK_CHAR_KEYS, PROBING, UI_SCOPE_CYCLE, WARN, Fragments,
+                    clip, config_fingerprint, cursor_view, fit, probe_detail, probe_status, selected_view)
 from .slider import (CUSTOM_SENTINEL, SliderSpec, numeric_slider, preset_slider, render_slider_bar, slider_index,
                      slider_value_label, step_slider)
 from .theme import current_theme
@@ -49,7 +49,7 @@ DECODING_PARAM_ORDER: tuple[str, ...] = (
     "seed",
 )
 SCOPE_ROW = "scope"
-SCOPES = ("user", "project", "local")
+SCOPES = UI_SCOPE_CYCLE
 CHOICES: dict[str, tuple[str, ...]] = {"provider": PROVIDER_NAMES, "tier": TIERS, "auth_mode": AUTH_MODES,
                                        SCOPE_ROW: SCOPES}
 
@@ -118,7 +118,7 @@ PARAM_HELP = {
     "model": "模型名稱；若已探測到模型可用選單選取或選自訂…輸入，留空則自動偵測或用預設",
     "tier": "層級：tier1 主力優先節點、tier2 輕量／輔助溢流節點（舊稱 primary/fast/low 會自動轉換）",
     "slots": "並行槽數（max_concurrency）：按 Enter 用步進器選擇或自訂，auto 表示自動",
-    SCOPE_ROW: "寫入哪一層：user 是 ~/.penna/settings.json（每個專案都用得到，預設）；project 是專案共用；local 只在這台機器的這個專案",
+    SCOPE_ROW: "寫入哪一層：user 是 ~/.penna/settings.json（每個專案都用得到，預設）；project 是專案共用（local 範圍由執行期與 CLI 管理）",
     "auth_mode": "金鑰來源：env 從環境變數讀（建議）、api_key 直接給金鑰（只存進 ~/.penna/.env，設定檔只記變數名稱）、none 不需要金鑰",
     "api_key_env": "放金鑰的環境變數名稱（例如 OPENAI_API_KEY），不是金鑰本身",
     "api_key": "金鑰本身；只會存進 ~/.penna/.env 的 PENNA_KEY_<節點名稱>，不進任何設定檔，畫面上只顯示遮罩",

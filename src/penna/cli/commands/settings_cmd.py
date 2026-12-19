@@ -74,7 +74,7 @@ if TYPE_CHECKING:
     from ...cli.panel import ConfigRow, ConstantRow
 
 
-@command("/theme", "[名稱]", "檢視或切換 TUI 配色主題（nebula / sunset / forest / sakura；存到使用者設定）", "config")
+@command("/theme", "", "檢視或切換 TUI 配色主題", "config")
 async def cmd_theme(app: App, args: str) -> Result | None:
     from ..quill import quill
     from ..theme import THEMES, current_theme, list_themes, set_theme
@@ -108,7 +108,7 @@ async def cmd_theme(app: App, args: str) -> Result | None:
                 row.append(safe(app.console, "█"), style=col)
             row.append(f"  {th.label}", style="dim")
             app.console.print(row)
-        app.console.print(Text("用 /theme <名稱> 切換並存到使用者設定（~/.penna/settings.json）；"
+        app.console.print(Text("主題會存到使用者設定（~/.penna/settings.json）；"
                                "環境變數 PENNA_THEME 優先。", style="dim"))
         return Result()
     if name not in THEMES:
@@ -328,17 +328,20 @@ def _source_cell(source: Resolved) -> str:
     """The short source label. A Generated Default reads as 「user（自動產生）」."""
     return short_label(source) + ("*" if visible_shadowed(source) else "")
 
-def _config_list(app: App, rest: str = "") -> Result:
+def _config_list(app: App, rest: str = "", *, show_usage: bool = True) -> Result:
     c = app.console
     sources = effective_sources(app)
     rows = [[key, spec.format(live_config_value(app, key)), _source_cell(sources[key]),
              Text(spec.description, style="dim")] for key, spec in CONFIG_SPECS.items()]
+    subtitle = ("來源由高到低：flag 命令列 > env 環境變數 > local > proj.env 專案 .env > project > user > "
+                "user.env ~/.penna/.env > user（自動產生）> pkg.env > —（內建預設）；* ＝ 有較低來源的值被蓋過")
+    if show_usage:
+        subtitle += "，用 /config get <鍵> 看細節"
     c.print(section(c, f"可調整的設定（{len(rows)} 個）",
                     data_table(["設定鍵", "目前值", "來源", "說明"], rows, align="left", wrap_columns=(3,)),
-                    subtitle="來源由高到低：flag 命令列 > env 環境變數 > local > proj.env 專案 .env > project > user > "
-                             "user.env ~/.penna/.env > user（自動產生）> pkg.env > —（內建預設）；* ＝ 有較低來源的值被蓋過，"
-                             "用 /config get <鍵> 看細節"))
-    c.print(Text(CONFIG_USAGE, style="dim"))
+                    subtitle=subtitle))
+    if show_usage:
+        c.print(Text(CONFIG_USAGE, style="dim"))
     return Result()
 
 def _config_get(app: App, rest: str) -> Result:
@@ -659,15 +662,15 @@ async def open_settings(app: App, tab: str) -> bool:
     opener = getattr(app.input_layer, "open_panel", None)
     if opener is None or not _can_prompt(app):
         return False
-    from ..panel import SettingsPanel, rich_lines
+    from ..panel import SettingsPanel, UI_SCOPE_CYCLE, rich_lines
     from ..views import stats_view, status_view, usage_view
 
-    changes: list[tuple[str, Any]] = []
+    changes: list[tuple[str, str, Any]] = []
 
-    def on_set(key: str, raw: Any) -> tuple[bool, str, str]:
-        ch = change_config(app, key, raw, "user", "settings_panel")
+    def on_set(key: str, raw: Any, scope: str) -> tuple[bool, str, str]:
+        ch = change_config(app, key, raw, scope, "settings_panel")
         if ch.changed:
-            changes.append((key, ch.value))
+            changes.append((scope, key, ch.value))
         return not ch.error, ch.message, ch.style
 
     def view(builder):
@@ -689,9 +692,11 @@ async def open_settings(app: App, tab: str) -> bool:
     if not await opener(panel):
         return False
     if changes:
-        latest = {k: v for k, v in changes}
-        shown = "、".join(f"{k} = {CONFIG_SPECS[k].format(v)}" for k, v in latest.items())
-        app.console.print(Text(f"已修改設定（user）：{shown}", style="green"), soft_wrap=True)
+        latest = {(scope, k): v for scope, k, v in changes}
+        for scope in UI_SCOPE_CYCLE:
+            shown = "、".join(f"{k} = {CONFIG_SPECS[k].format(v)}" for (sc, k), v in latest.items() if sc == scope)
+            if shown:
+                app.console.print(Text(f"已修改設定（{scope}）：{shown}", style="green"), soft_wrap=True)
     if constant_changes:
         latest_constant = {(scope, name, reset): v for scope, name, v, reset in constant_changes}
         for scope in SCOPES:
@@ -814,8 +819,8 @@ def run_config_subcommand(sub: str, rest: str, app: App) -> Result | None:
     handler = _CONFIG_SUBCOMMANDS.get(sub.lower())
     return handler(app, rest) if handler is not None else None
 
-@command("/settings", "[list|get|set|reset|reload] …",
-         "開啟 Settings 頁，用方向鍵選設定、Enter 修改；也可用 list/get/set/reset/reload 子指令（別名 /config）", "config", aliases=("/config",))
+@command("/settings", "",
+         "開啟 Settings 頁，用方向鍵選設定、Enter 修改（別名 /config）", "config", aliases=("/config",))
 async def cmd_settings(app: App, args: str) -> Result | None:
     raw = args.strip()
     path = _scope_path(app, MODEL_SCOPE_DEFAULT)
@@ -836,9 +841,8 @@ async def cmd_settings(app: App, args: str) -> Result | None:
             ("寫入位置（預設 user）", str(path)),
         ]
         app.console.print(section(app.console, "模型與端點設定", kv_table(rows)))
-        app.console.print(Text("用法：/settings ip <主機:埠或網址> | /settings api-key <金鑰> | /settings model <名稱>"
-                               "（都可加 --scope user|project|local，預設 user；金鑰只寫進 ~/.penna/.env）", style="dim"))
-        return _config_list(app)
+        app.console.print(Text("於互動終端執行 /settings 可用面板調整；金鑰只寫進 ~/.penna/.env。", style="dim"))
+        return _config_list(app, show_usage=False)
 
     sub, _, val = raw.partition(" ")
     sub_l = sub.lower()

@@ -122,6 +122,10 @@ _Avoid_: Model bash tool, unguarded shell bypass
 The ephemeral bottom-most live panel below the status bar that tracks only queued, running, and recently finished long-lived **Background Activity** entries (**Background Subagent** and **Background Shell Job**), prioritizing active work ahead of a 5-second post-teardown retention window with direct unmount and zero blank height-hold padding.
 _Avoid_: Persistent footer, fade-out tray, system-activity log
 
+**Task List**:
+The ephemeral live checklist anchored above the composer that displays active planned **Tasks** and auto-collapses after all non-cancelled tasks complete, separate from the **Live Task Dock** and `/tasks` full history view.
+_Avoid_: Background task list, live dock, task history panel
+
 **History Inspector**:
 The on-demand modal viewer that surfaces completed, failed, cancelled, and active **Background Activity** entries (including transient system work) with decoupled detail views, separate from the **Live Task Dock** and planned **Tasks**.
 _Avoid_: Live dock, nested detail modal, task plan viewer
@@ -151,6 +155,10 @@ The inline suggestion list anchored directly below the composer for `/` slash co
 _Avoid_: Combobox, floating autocomplete popup, inline choice picker
 
 ### Context and reuse
+
+**Settings Scope**:
+The persistence boundary for user configuration and operational constants, separated into user-global defaults, repository-shared project settings, and machine-local personal overrides. Interactive settings panels expose only user and project scopes, while the local scope stays reserved for runtime-managed personal overrides such as remembered permission approvals.
+_Avoid_: Local UI scope, config tier, workspace settings file
 
 **Frozen System Prefix**:
 The immutable static system prompt assembled once per session with deterministic **Skill** and **Deferred Tool** ordering so local inference engines retain prefix KV-cache hits across turns, calendar days, and permission mode switches.

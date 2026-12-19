@@ -1,7 +1,7 @@
 # Enforce a unified Unix TUI panel interaction contract
 
-Status: Implemented (2026-12-11 baseline and 2026-12-14 amendment; extends ADR 0005, ADR 0006, ADR 0013, and ADR 0014; `/jobs` modal superseded by ADR 0018)
-Date: 2026-12-11 (amended 2026-12-14)
+Status: Implemented (2026-12-11 baseline, 2026-12-14 amendment, and 2026-12-19 scope amendment; extends ADR 0005, ADR 0006, ADR 0013, and ADR 0014; `/jobs` modal superseded by ADR 0018)
+Date: 2026-12-11 (amended 2026-12-14, 2026-12-19)
 
 Penna's interactive TUI panels evolved independently across `/model`, `/model add`, `/config`, `/jobs`, and the transcript pager, creating conflicting mental models where Left/Right arrows mutated model routes directly while `/config` required Enter to enter a picker, `ModelAddPanel` duplicated `NodeForm` without `q` close support, and destructive keys ran without uniform confirmation. Extending ADR 0006's terminal-first principle, the implemented 2026-12-11 baseline standardized all interactive panels on one Unix-inspired modal interaction contract: two-step `Enter` editing for both text and choice rows, non-destructive navigation with `j`/`k` and `g`/`G`, strict single-level step-back on `Esc`/`q`, inline `y`/`n` confirmation for every destructive action (where `Enter` never confirms destruction), and retiring `ModelAddPanel` and `ModelEntry` so `/model add` reuses `NodeForm` directly.
 
@@ -11,6 +11,7 @@ In the 2026-12-14 amendment, we integrate model management as a `Models` tab ins
 
 - **2026-12-11 baseline (Implemented)**: `SettingsPanel` (`src/penna/cli/panel.py`), `NodeForm` (`src/penna/cli/model_panel.py`, retired `ModelAddPanel`), `ActivityPanel` (`src/penna/cli/activity_panel.py`, replacing retired `JobsPanel` per `docs/adr/0018-zero-jitter-status-bar-and-modal-activity-viewer.md`), and `PagerPanel` (`src/penna/cli/pager.py`).
 - **2026-12-14 amendment (Implemented)**: `Models` tab embedded inside `SettingsPanel` (`src/penna/cli/panel.py`), retired standalone `ModelManagerPanel` and draft plus `Ctrl+S`, cross-scope node deletion sweep (`src/penna/context/settings.py`), concurrent `P` probing with generation-guarded async writeback, legacy keys hidden from `Config` UI, `Role Route > classifier_model` runtime precedence fix (`src/penna/cli/app.py`, `src/penna/cli/commands/__init__.py`), and `PluginsPanel` (`src/penna/cli/plugins_panel.py`, ADR 0013) under the same contract.
+- **2026-12-19 amendment (Implemented)**: Unified interactive scope selection across all three editable `/settings` tabs (`Config`, `Models`, `Constants`) and `NodeForm` (`src/penna/cli/model_panel.py`) on `UI_SCOPE_CYCLE = ("user", "project")`, while `local` remains runtime and CLI-managed in `src/penna/context/settings.py` (`SCOPES = ("user", "project", "local")`). Every editable tab places `寫入範圍` as a focusable Row-1 two-step `Enter` picker; bare `s` and `u` scope shortcuts are removed. In `Config`, `USER_SCOPE_KEYS` (`theme`, `llm_judges_enabled`) render dimmed with `僅 user` when `project` is selected and refuse edit entry with a muted status message. CLI argument and subcommand usage hints are removed from `/settings`, `/config`, and `/theme` TUI help descriptions and empty-arg hints in `src/penna/cli/commands/settings_cmd.py` while keeping CLI subcommands working for backward compatibility.
 
 ## Considered options
 

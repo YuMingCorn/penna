@@ -137,7 +137,7 @@ class PanelHarness:
 
     async def edit_model_field(self) -> None:
         """移到 model 那一列、按 Enter 進入編輯：欄位預填目前的值 a。"""
-        await self.send(DOWN * 2)
+        await self.send(DOWN * 3)
         require(await self.wait(lambda: self.field() is not None), "游標沒有移到 model 列")
         await self.send(ENTER)
         require(await self.wait(lambda: self.editing), "沒有進入編輯")

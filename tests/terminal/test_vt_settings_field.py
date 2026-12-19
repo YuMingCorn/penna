@@ -182,7 +182,7 @@ async def test_vt_tab_into_models_picker_commit_node_form_dirty_esc_delete_confi
         tab="Config",
         views={"Status": lambda w: [], "Usage": lambda w: [], "Stats": lambda w: []},
         rows=lambda: [],
-        on_set=lambda k, v: (True, "ok", "green"),
+        on_set=lambda k, v, s: (True, "ok", "green"),
         models=ModelsCallbacks(
             snapshot=snap,
             on_save_node=lambda c, s, o: (True, "ok", "green"),
@@ -208,8 +208,8 @@ async def test_vt_tab_into_models_picker_commit_node_form_dirty_esc_delete_confi
             pipe.send_text("\t")
             assert await wait_until(lambda: panel.tab == "Models")
 
-            # Move down to subagent role (n1 -> n2 -> lead -> subagent = 3 DOWN) and commit picker on Enter
-            pipe.send_text(DOWN * 3)
+            # Move down to subagent role (scope -> n1 -> n2 -> lead -> subagent = 4 DOWN) and commit picker on Enter
+            pipe.send_text(DOWN * 4)
             assert await wait_until(lambda: panel.current_model_row() == ("role", "subagent"))
             pipe.send_text(ENTER + RIGHT + ENTER)      # "" -> n1 -> commit immediately
             assert await wait_until(lambda: routes["subagent"] == "n1" and panel.model_picking is None)
@@ -226,7 +226,7 @@ async def test_vt_tab_into_models_picker_commit_node_form_dirty_esc_delete_confi
             assert not panel.closed
 
             # Delete n2: d -> n cancels -> d -> y deletes
-            pipe.send_text("g" + DOWN)                 # top (n1) -> n2
+            pipe.send_text("g" + DOWN * 2)             # top (scope) -> n1 -> n2
             assert await wait_until(lambda: panel.current_model_row() == ("node", "n2"))
             pipe.send_text("d")
             assert await wait_until(lambda: panel.confirm_delete == "n2")
