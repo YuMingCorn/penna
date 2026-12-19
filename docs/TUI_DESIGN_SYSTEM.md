@@ -230,6 +230,7 @@ Penna 維持 `Alternate Screen Buffer`（`full_screen=True`）全螢幕互動架
 
 1. **`spinner` Mode（預設）**：單行可客製化 Spinner，支援資料驅動設定：
    - **Built-in Presets（`spinner_preset`）**：
+     - `nib`（預設）: `["·", "◇", "◈", "◆", "❖"]`
      - `star`: `["·", "✢", "✳", "✶", "✻", "✽"]`
      - `braille`: `["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]`
      - `pulse`: `["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]`
@@ -299,7 +300,7 @@ Penna 維持 `~/.penna/settings.json` 與專案層 `.penna/settings.json` 既有
     "show_turn_telemetry": false,
     "thinking_display": "collapsed",
     "thinking_visual": "spinner",
-    "spinner_preset": "star",
+    "spinner_preset": "nib",
     "spinner_custom_frames": [],
     "spinner_interval_ms": 100,
     "spinner_ping_pong": true,
@@ -319,7 +320,7 @@ Penna 維持 `~/.penna/settings.json` 與專案層 `.penna/settings.json` 既有
   - `show_turn_telemetry`：`bool`，預設 `false`
   - `thinking_display`：`"hidden" | "collapsed" | "summary" | "full"`，預設 `"collapsed"`
   - `thinking_visual`：`"spinner" | "minimal"`，預設 `"spinner"`
-  - `spinner_preset`：`"star" | "braille" | "pulse" | "ascii"`，預設 `"star"`
+  - `spinner_preset`：`"nib" | "star" | "braille" | "pulse" | "ascii"`，預設 `"nib"`
   - `spinner_custom_frames`：`list[str]`，預設 `[]`（非空時驗證全影格 `wcwidth` 一致性）
   - `spinner_interval_ms`：`int`，預設 `100`
   - `spinner_ping_pong`：`bool`，預設 `true`

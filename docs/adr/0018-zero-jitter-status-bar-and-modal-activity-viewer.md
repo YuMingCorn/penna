@@ -31,11 +31,11 @@ We organize the interactive TUI around three coordinated surfaces: a fixed singl
 
 ## Consequences
 
-- `src/penna/cli/jobs_panel.py` and the `/jobs`, `/bg`, and `/menu` handlers in `src/penna/cli/commands.py` are retired. `Alt+J` (`src/penna/cli/activity_panel.py`) is the single modal entry point for inspecting and managing all **Background Activities**, and supports direct jump to an item's detail subview (`initial_id`, `initial_subview`).
+- `src/penna/cli/jobs_panel.py` and the `/jobs`, `/bg`, and `/menu` handlers in `src/penna/cli/commands/__init__.py` are retired. `Alt+J` (`src/penna/cli/activity_panel.py`) is the single modal entry point for inspecting and managing all **Background Activities**, and supports direct jump to an item's detail subview (`initial_id`, `initial_subview`).
 - `src/penna/cli/agent_panel.py` provides the pure `FooterHysteresis` state machine (5-second fade-out, 10-second height hold, strict long-lived filtering, zero idle collapse).
 - `src/penna/cli/screen.py`, `src/penna/cli/app.py`, and `src/penna/cli/keymap.py` maintain the 1-row status bar (with inline transient badges), render the hysteresis-stabilized footer below it when long-lived work is active or holding height, bind `Alt+J` to the modal viewer, hold `wait_for_approval_slot` and `IdleWake` while the modal is open or a footer row is highlighted, and never bind bare Down arrow to modal opening.
 - `src/penna/cli/render.py` and `src/penna/cli/tui_state.py` merge `Agent(action="spawn")` `ToolCard` and `AgentCard` state in place, display folded compaction status inside the card, and retain the complete report text and `spill_path`.
-- `src/penna/cli/banner.py`, `src/penna/cli/screen.py`, and the `/clear` handler in `src/penna/cli/commands.py` redraw the welcome banner and reset held footer height after clearing **Conversation History**.
+- `src/penna/cli/banner.py`, `src/penna/cli/screen.py`, and the `/clear` handler in `src/penna/cli/commands/__init__.py` redraw the welcome banner and reset held footer height after clearing **Conversation History**.
 - `docs/adr/0009-unix-tui-panel-interaction-contract.md` and `docs/adr/0010-inline-turn-flow-and-single-queue-tui.md` remain in effect for all other modal panels and inline turn interaction rules; only their `/jobs` modal reference is superseded by this ADR.
 
 ## Verification and acceptance criteria

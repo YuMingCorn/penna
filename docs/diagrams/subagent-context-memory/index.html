@@ -1,0 +1,1070 @@
+<!DOCTYPE html>
+<html lang="zh-Hant" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Diagram Suite Viewer</title>
+<style>
+  :root {
+    --bg: #f1f5f9;
+    --canvas-dot: #cbd5e1;
+    --panel: #ffffff;
+    --panel-alt: #f8fafc;
+    --border: #e2e8f0;
+    --text: #0f172a;
+    --muted: #64748b;
+    --accent: #2563eb;
+    --accent-soft: #eff6ff;
+    --chip-bg: #f1f5f9;
+    --shadow: 0 8px 24px rgba(15, 23, 42, 0.08);
+    --font-sans: 'Inter', 'Noto Sans TC', 'Microsoft JhengHei', 'PingFang TC', -apple-system, BlinkMacSystemFont, sans-serif;
+    --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+  html[data-theme="dark"] {
+    --bg: #0b0f14;
+    --canvas-dot: #1e293b;
+    --panel: #111827;
+    --panel-alt: #161e2e;
+    --border: #263244;
+    --text: #f1f5f9;
+    --muted: #94a3b8;
+    --accent: #60a5fa;
+    --accent-soft: #172554;
+    --chip-bg: #1e293b;
+    --shadow: 0 12px 32px rgba(2, 6, 23, 0.55);
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
+    font-family: var(--font-sans); background: var(--bg); color: var(--text);
+  }
+  .app { display: flex; flex-direction: column; width: 100%; height: 100%; }
+  .toolbar {
+    display: flex; align-items: center; gap: 12px; padding: 10px 16px;
+    background: var(--panel); border-bottom: 1px solid var(--border);
+    z-index: 30; flex-wrap: wrap;
+  }
+  .brand { display: flex; flex-direction: column; min-width: 180px; max-width: 360px; }
+  .brand-title { font-size: 14px; font-weight: 800; line-height: 1.25; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .brand-sub { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .search-wrap { position: relative; flex: 1; min-width: 210px; max-width: 420px; }
+  .search-input {
+    width: 100%; padding: 7px 64px 7px 11px; border-radius: 8px;
+    border: 1px solid var(--border); background: var(--panel-alt); color: var(--text);
+    font-size: 13px; outline: none; font-family: var(--font-sans);
+  }
+  .search-input:focus { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.22); }
+  .search-count {
+    position: absolute; right: 10px; top: 50%; transform: translateY(-50%);
+    font-size: 11px; color: var(--muted); pointer-events: none;
+  }
+  .search-dropdown {
+    position: absolute; top: calc(100% + 6px); left: 0; right: 0;
+    max-height: 320px; overflow-y: auto; background: var(--panel);
+    border: 1px solid var(--border); border-radius: 10px; box-shadow: var(--shadow);
+    z-index: 60; display: none;
+  }
+  .search-dropdown.is-open { display: block; }
+  .search-item {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 8px 12px; cursor: pointer; border-bottom: 1px solid var(--border);
+    font-size: 12.5px;
+  }
+  .search-item:last-child { border-bottom: none; }
+  .search-item:hover { background: var(--accent-soft); }
+  .search-item-title { font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .search-item-kind {
+    font-size: 10.5px; padding: 2px 7px; border-radius: 999px;
+    background: var(--chip-bg); color: var(--muted); flex-shrink: 0;
+  }
+  .controls { display: flex; align-items: center; gap: 6px; margin-left: auto; flex-wrap: wrap; }
+  .btn {
+    padding: 6px 10px; border-radius: 7px; border: 1px solid var(--border);
+    background: var(--panel-alt); color: var(--text); font-size: 12px; font-weight: 600;
+    cursor: pointer; font-family: var(--font-sans); transition: background 0.12s, border-color 0.12s;
+  }
+  .btn:hover { border-color: var(--accent); background: var(--accent-soft); }
+  .zoom-label { font-size: 12px; font-weight: 700; min-width: 44px; text-align: center; color: var(--muted); }
+  .tab-bar {
+    display: flex; align-items: center; gap: 6px; padding: 6px 16px;
+    background: var(--panel-alt); border-bottom: 1px solid var(--border);
+    overflow-x: auto; z-index: 25;
+  }
+  .tab-btn {
+    padding: 6px 12px; border-radius: 8px; border: 1px solid transparent;
+    background: transparent; color: var(--muted); font-size: 12.5px; font-weight: 700;
+    cursor: pointer; white-space: nowrap; font-family: var(--font-sans);
+  }
+  .tab-btn:hover { color: var(--text); background: var(--chip-bg); }
+  .tab-btn.is-active {
+    background: var(--panel); color: var(--accent); border-color: var(--border);
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+  }
+  .workspace { display: flex; flex: 1; min-height: 0; position: relative; }
+  .viewport {
+    flex: 1; position: relative; overflow: hidden; cursor: grab; user-select: none;
+    background-color: var(--bg);
+    background-image: radial-gradient(var(--canvas-dot) 1px, transparent 1px);
+    background-size: 20px 20px;
+  }
+  .viewport.is-dragging { cursor: grabbing; }
+  .panzoom-world {
+    position: absolute; top: 0; left: 0; transform-origin: 0 0;
+    will-change: transform;
+  }
+  .panzoom-world svg { display: block; box-shadow: var(--shadow); border-radius: 12px; }
+  .diagram-el { cursor: pointer; transition: opacity 0.15s ease, filter 0.15s ease; }
+  .diagram-el:hover { filter: drop-shadow(0 0 6px rgba(59, 130, 246, 0.6)); }
+  .diagram-el.is-selected { filter: drop-shadow(0 0 10px rgba(37, 99, 235, 0.95)); }
+  .diagram-el.is-match { filter: drop-shadow(0 0 10px rgba(245, 158, 11, 0.95)); }
+  .diagram-el.is-dimmed { opacity: 0.2; }
+
+  .inspector {
+    width: 370px; max-width: 92vw; background: var(--panel); border-left: 1px solid var(--border);
+    display: flex; flex-direction: column; z-index: 40;
+    transition: margin-right 0.18s ease;
+  }
+  .inspector.is-closed { display: none; }
+  .insp-head {
+    display: flex; align-items: flex-start; justify-content: space-between; gap: 10px;
+    padding: 14px 16px; border-bottom: 1px solid var(--border);
+  }
+  .insp-pills { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 6px; }
+  .pill {
+    font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 999px;
+    background: var(--chip-bg); color: var(--muted);
+  }
+  .pill.accent { background: var(--accent-soft); color: var(--accent); }
+  .insp-title { font-size: 15px; font-weight: 800; line-height: 1.35; white-space: pre-wrap; margin: 0; }
+  .insp-sub { font-size: 12.5px; color: var(--muted); white-space: pre-wrap; margin-top: 4px; }
+  .insp-body { flex: 1; overflow-y: auto; padding: 14px 16px; display: flex; flex-direction: column; gap: 14px; }
+  .sec-label { font-size: 11px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); margin-bottom: 6px; }
+  .conn-list { display: flex; flex-direction: column; gap: 5px; }
+  .conn-btn {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    width: 100%; text-align: left; padding: 6px 9px; border-radius: 7px;
+    border: 1px solid var(--border); background: var(--panel-alt); color: var(--text);
+    font-size: 12px; cursor: pointer; font-family: var(--font-sans);
+  }
+  .conn-btn:hover { border-color: var(--accent); background: var(--accent-soft); }
+  .conn-meta { font-size: 11px; color: var(--muted); flex-shrink: 0; }
+  .src-list { display: flex; flex-direction: column; gap: 6px; }
+  .src-card {
+    display: flex; flex-direction: column; gap: 6px; padding: 8px 10px;
+    border-radius: 8px; border: 1px solid var(--border); background: var(--panel-alt);
+  }
+  .src-path { font-family: var(--font-mono); font-size: 11.5px; word-break: break-all; }
+  .src-actions { display: flex; align-items: center; gap: 8px; }
+  .link-btn {
+    font-size: 11px; font-weight: 700; color: var(--accent); background: none;
+    border: none; padding: 0; cursor: pointer; text-decoration: none; font-family: var(--font-sans);
+  }
+  .link-btn:hover { text-decoration: underline; }
+  .notes-box {
+    padding: 9px 11px; border-radius: 8px; border: 1px solid var(--border);
+    background: var(--panel-alt); font-size: 12.5px; line-height: 1.5; white-space: pre-wrap;
+  }
+  .insp-foot {
+    padding: 10px 16px; border-top: 1px solid var(--border); background: var(--panel-alt);
+    display: flex; flex-direction: column; gap: 5px;
+  }
+  .insp-foot label { font-size: 11px; font-weight: 700; color: var(--muted); }
+  .root-input {
+    width: 100%; padding: 6px 8px; border-radius: 6px; border: 1px solid var(--border);
+    background: var(--panel); color: var(--text); font-family: var(--font-mono); font-size: 11.5px;
+  }
+  .hint-bar {
+    position: absolute; bottom: 12px; left: 12px; padding: 5px 10px; border-radius: 8px;
+    background: var(--panel); border: 1px solid var(--border); color: var(--muted);
+    font-size: 11px; opacity: 0.9; pointer-events: none;
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="toolbar">
+    <div class="brand">
+      <div id="brand-title" class="brand-title">Penna 子代理前景 vs 背景執行與回傳機制</div>
+      <div id="brand-sub" class="brand-sub">Agent Tool・spawn_child() 隔離・Foreground 同步串流 vs Background 非同步通知</div>
+    </div>
+    <div class="search-wrap">
+      <input id="search-input" class="search-input" type="search" placeholder="Search elements, sources, notes... (/)" autocomplete="off">
+      <span id="search-count" class="search-count"></span>
+      <div id="search-dropdown" class="search-dropdown"></div>
+    </div>
+    <div class="controls">
+      <button type="button" id="btn-fit" class="btn" title="Fit diagram (0)">Fit</button>
+      <button type="button" id="btn-100" class="btn" title="100% zoom">100%</button>
+      <button type="button" id="btn-zoom-out" class="btn" title="Zoom out (-)">-</button>
+      <span id="zoom-label" class="zoom-label">100%</span>
+      <button type="button" id="btn-zoom-in" class="btn" title="Zoom in (+)">+</button>
+      <button type="button" id="btn-theme" class="btn" title="Toggle Light/Dark theme"></button>
+      <button type="button" id="btn-dl-svg" class="btn">Download SVG</button>
+      <button type="button" id="btn-dl-png" class="btn">Download PNG</button>
+    </div>
+  </header>
+  <nav id="tab-bar" class="tab-bar" role="tablist"><button type="button" class="tab-btn is-active" data-tab-idx="0">Penna 子代理前景 vs 背景執行與回傳機制</button><button type="button" class="tab-btn" data-tab-idx="1">Penna Context 壓縮管線與 Memory 讀寫生命週期</button></nav>
+  <main class="workspace">
+    <div id="viewport" class="viewport">
+      <div id="panzoom-world" class="panzoom-world"></div>
+      <div class="hint-bar">Scroll: zoom · Drag: pan · Click element: inspect · / search · 0 fit · Esc clear</div>
+    </div>
+    <aside id="inspector" class="inspector is-closed">
+      <div class="insp-head">
+        <div style="min-width:0;flex:1;">
+          <div id="insp-pills" class="insp-pills"></div>
+          <h2 id="insp-title" class="insp-title"></h2>
+          <div id="insp-sub" class="insp-sub"></div>
+        </div>
+        <button type="button" id="insp-close" class="btn" aria-label="Close">×</button>
+      </div>
+      <div id="insp-body" class="insp-body"></div>
+      <div class="insp-foot">
+        <label for="repo-root-input">Local repo root for VS Code links (stored in browser only)</label>
+        <input id="repo-root-input" class="root-input" type="text" placeholder="e.g. D:/Projects/my-repo or /Users/me/repo">
+      </div>
+    </aside>
+  </main>
+</div>
+
+<template id="tpl-0-light"><svg xmlns="http://www.w3.org/2000/svg" width="1920" height="1168" viewBox="0 0 1920 1168">
+  <style>
+    text { font-family: 'Inter', 'Noto Sans TC', 'Microsoft JhengHei', 'PingFang TC', -apple-system, BlinkMacSystemFont, sans-serif; }
+  </style>
+  <defs>
+    <filter id="card-shadow" x="-8%" y="-8%" width="116%" height="124%">
+      <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#020617" flood-opacity="0.06"/>
+    </filter>
+    <filter id="hub-shadow" x="-6%" y="-6%" width="112%" height="116%">
+      <feDropShadow dx="0" dy="4" stdDeviation="8" flood-color="#2563EB" flood-opacity="0.12"/>
+    </filter>
+    <marker id="arr-sync" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#64748B"/></marker><marker id="arr-async" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#EA580C"/></marker><marker id="arr-infer" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#2563EB"/></marker><marker id="arr-dispatch" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#059669"/></marker><marker id="arr-artifact" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#B91C1C"/></marker><marker id="arr-return" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#475569"/></marker>
+  </defs>
+  <rect width="1920" height="1168" fill="#FFFFFF"/>
+  <g id="header">
+    <rect x="32" y="24" width="44" height="44" rx="12" fill="#EFF6FF" stroke="#BFDBFE" stroke-width="1.2"/><g transform="translate(42,34)"><circle cx="12" cy="6" r="2.6" stroke="#2563EB" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/><circle cx="6" cy="18" r="2.4" stroke="#2563EB" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/><circle cx="18" cy="18" r="2.4" stroke="#2563EB" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M10.8 8.4L7.2 15.6M13.2 8.4l3.6 7.2M8.4 18h7.2" stroke="#2563EB" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g>
+    <text x="90" y="45" font-size="22" font-weight="800" fill="#0F172A">Penna 子代理前景 vs 背景執行與回傳機制</text>
+    <text x="90" y="69" font-size="12.5" font-weight="500" fill="#64748B">Agent Tool・spawn_child() 隔離・Foreground 同步串流 vs Background 非同步通知</text>
+    <rect x="1239" y="18" width="649" height="62" rx="16" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1.2"/>
+    <rect x="1255" y="30" width="156" height="38" rx="19" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.5"/><circle cx="1275" cy="49" r="11" fill="#2563EB"/><text x="1275" y="53.2" text-anchor="middle" font-size="11.2" font-weight="800" fill="#FFFFFF">1</text><text x="1292" y="53.3" font-size="12.2" font-weight="700" fill="#1E293B">Agent 觸發與隔離</text>
+    <line x1="1413" y1="49" x2="1424" y2="49" stroke="#94A3B8" stroke-width="1.6" marker-end="url(#arr-sync)"/>
+    <rect x="1427" y="30" width="125" height="38" rx="19" fill="#FFFFFF" stroke="#4F46E5" stroke-width="1.5"/><circle cx="1447" cy="49" r="11" fill="#4F46E5"/><text x="1447" y="53.2" text-anchor="middle" font-size="11.2" font-weight="800" fill="#FFFFFF">2</text><text x="1464" y="53.3" font-size="12.2" font-weight="700" fill="#1E293B">前景同步執行</text>
+    <line x1="1554" y1="49" x2="1565" y2="49" stroke="#94A3B8" stroke-width="1.6" marker-end="url(#arr-sync)"/>
+    <rect x="1568" y="30" width="138" height="38" rx="19" fill="#FFFFFF" stroke="#C2410C" stroke-width="1.5"/><circle cx="1588" cy="49" r="11" fill="#C2410C"/><text x="1588" y="53.2" text-anchor="middle" font-size="11.2" font-weight="800" fill="#FFFFFF">3</text><text x="1605" y="53.3" font-size="12.2" font-weight="700" fill="#1E293B">背景非同步執行</text>
+    <line x1="1708" y1="49" x2="1719" y2="49" stroke="#94A3B8" stroke-width="1.6" marker-end="url(#arr-sync)"/>
+    <rect x="1722" y="30" width="150" height="38" rx="19" fill="#FFFFFF" stroke="#0F766E" stroke-width="1.5"/><circle cx="1742" cy="49" r="11" fill="#0F766E"/><text x="1742" y="53.2" text-anchor="middle" font-size="11.2" font-weight="800" fill="#FFFFFF">4</text><text x="1759" y="53.3" font-size="12.2" font-weight="700" fill="#1E293B">收尾與回傳主對話</text>
+  </g>
+  <g id="lane-L1" class="diagram-el" data-el-id="L1"><rect x="56" y="110" width="1800" height="216" rx="18" fill="#F3F7FF" stroke="#93C5FD" stroke-width="1.4"/><rect x="56" y="110" width="7" height="216" rx="3.5" fill="#2563EB" opacity="0.85"/><text x="78" y="137" font-size="14" font-weight="800" fill="#1E40AF">主代理觸發與隔離建構</text><text x="1838" y="136" text-anchor="end" font-size="11" font-weight="600" fill="#2563EB" opacity="0.82">Agent Tool / spawn_child()</text></g>
+  <g id="lane-L2" class="diagram-el" data-el-id="L2"><rect x="56" y="354" width="1800" height="216" rx="18" fill="#F5F7FF" stroke="#A5B4FC" stroke-width="1.4"/><rect x="56" y="354" width="7" height="216" rx="3.5" fill="#4F46E5" opacity="0.85"/><text x="78" y="381" font-size="14" font-weight="800" fill="#3730A3">前景同步路徑 (Foreground)</text><text x="1838" y="380" text-anchor="end" font-size="11" font-weight="600" fill="#4F46E5" opacity="0.82">background=False・主代理等待結果</text></g>
+  <g id="lane-L3" class="diagram-el" data-el-id="L3"><rect x="56" y="598" width="1800" height="222" rx="18" fill="#FFF1E6" stroke="#C2410C" stroke-width="1.6" stroke-dasharray="7,5"/><rect x="56" y="598" width="7" height="222" rx="3.5" fill="#C2410C" opacity="0.85"/><text x="78" y="625" font-size="14" font-weight="800" fill="#9A3412">背景非同步路徑 (Background・預設)</text><text x="1838" y="624" text-anchor="end" font-size="11" font-weight="600" fill="#C2410C" opacity="0.82">background=True・主代理不阻塞</text></g>
+  <g id="lane-L4" class="diagram-el" data-el-id="L4"><rect x="56" y="848" width="1800" height="216" rx="18" fill="#ECFDF5" stroke="#0F766E" stroke-width="1.6" stroke-dasharray="7,5"/><rect x="56" y="848" width="7" height="216" rx="3.5" fill="#0F766E" opacity="0.85"/><text x="78" y="875" font-size="14" font-weight="800" fill="#0F766E">收尾、清理與回傳主對話</text><text x="1838" y="874" text-anchor="end" font-size="11" font-weight="600" fill="#0F766E" opacity="0.82">Wrap-Up / Partial Handoff / Inject</text></g>
+  <g id="edge-edge-0" class="diagram-el" data-el-id="edge-0"><path d="M 300,210 L 360,210" fill="none" stroke="#64748B" stroke-width="1.9" stroke-linejoin="round" marker-end="url(#arr-sync)"/></g>
+  <g id="edge-edge-1" class="diagram-el" data-el-id="edge-1"><path d="M 720,210 L 810,210" fill="none" stroke="#64748B" stroke-width="1.9" stroke-linejoin="round" marker-end="url(#arr-sync)"/></g>
+  <g id="edge-edge-2" class="diagram-el" data-el-id="edge-2"><path d="M 920,262 L 920,338 L 320,338 L 320,418" fill="none" stroke="#64748B" stroke-width="1.9" stroke-linejoin="round" marker-end="url(#arr-sync)"/><rect x="561.0" y="327.0" width="118" height="20" rx="7" fill="#FFFFFF" fill-opacity="0.98" stroke="#CBD5E1" stroke-width="1.3"/><text x="620" y="341.8" text-anchor="middle" font-size="10.6" font-weight="700" fill="#64748B">False（前景同步）</text></g>
+  <g id="edge-edge-3" class="diagram-el" data-el-id="edge-3"><path d="M 920,262 L 920,304 L 24,304 L 24,706 L 150,706" fill="none" stroke="#059669" stroke-width="1.9" stroke-linejoin="round" stroke-dasharray="6,4" marker-end="url(#arr-dispatch)"/><rect x="424.0" y="293.0" width="112" height="20" rx="7" fill="#ECFDF5" fill-opacity="0.98" stroke="#059669" stroke-width="1.3"/><text x="480" y="307.8" text-anchor="middle" font-size="10.6" font-weight="700" fill="#059669">True（背景預設）</text></g>
+  <g id="edge-edge-4" class="diagram-el" data-el-id="edge-4"><path d="M 490,460 L 580,460" fill="none" stroke="#64748B" stroke-width="1.9" stroke-linejoin="round" marker-end="url(#arr-sync)"/></g>
+  <g id="edge-edge-5" class="diagram-el" data-el-id="edge-5"><path d="M 800,460 L 900,460" fill="none" stroke="#64748B" stroke-width="1.9" stroke-linejoin="round" marker-end="url(#arr-sync)"/><rect x="828.0" y="449.0" width="44" height="20" rx="7" fill="#FFFFFF" fill-opacity="0.98" stroke="#CBD5E1" stroke-width="1.3"/><text x="850" y="463.8" text-anchor="middle" font-size="10.6" font-weight="700" fill="#64748B">No</text></g>
+  <g id="edge-edge-6" class="diagram-el" data-el-id="edge-6"><path d="M 690,512 L 690,664" fill="none" stroke="#EA580C" stroke-width="1.9" stroke-linejoin="round" stroke-dasharray="6,4" marker-end="url(#arr-async)"/><rect x="701.0" y="573.0" width="146" height="20" rx="7" fill="#FFF7ED" fill-opacity="0.98" stroke="#EA580C" stroke-width="1.3"/><text x="774" y="587.8" text-anchor="middle" font-size="10.6" font-weight="700" fill="#EA580C">Yes（promote_to_bg）</text></g>
+  <g id="edge-edge-7" class="diagram-el" data-el-id="edge-7"><path d="M 1240,460 L 1655,460 L 1655,922" fill="none" stroke="#475569" stroke-width="1.9" stroke-linejoin="round" stroke-dasharray="5,4" marker-end="url(#arr-return)"/><rect x="1372.0" y="437.0" width="176" height="20" rx="7" fill="#FFFFFF" fill-opacity="0.98" stroke="#CBD5E1" stroke-width="1.3"/><text x="1460" y="451.8" text-anchor="middle" font-size="10.6" font-weight="700" fill="#475569">role=&quot;tool&quot; 直接送回主回合</text></g>
+  <g id="edge-edge-8" class="diagram-el" data-el-id="edge-8"><path d="M 490,706 L 580,706" fill="none" stroke="#059669" stroke-width="1.9" stroke-linejoin="round" stroke-dasharray="6,4" marker-end="url(#arr-dispatch)"/></g>
+  <g id="edge-edge-9" class="diagram-el" data-el-id="edge-9"><path d="M 960,706 L 1060,706" fill="none" stroke="#EA580C" stroke-width="1.9" stroke-linejoin="round" stroke-dasharray="6,4" marker-end="url(#arr-async)"/></g>
+  <g id="edge-edge-10" class="diagram-el" data-el-id="edge-10"><path d="M 1210,748 L 1210,831 L 1240,831 L 1240,914" fill="none" stroke="#EA580C" stroke-width="1.9" stroke-linejoin="round" stroke-dasharray="6,4" marker-end="url(#arr-async)"/><rect x="1221.5" y="823.0" width="117" height="20" rx="7" fill="#FFF7ED" fill-opacity="0.98" stroke="#EA580C" stroke-width="1.3"/><text x="1280" y="837.8" text-anchor="middle" font-size="10.6" font-weight="700" fill="#EA580C">drain(_notices)</text></g>
+  <g id="edge-edge-11" class="diagram-el" data-el-id="edge-11"><path d="M 500,956 L 600,956" fill="none" stroke="#64748B" stroke-width="1.9" stroke-linejoin="round" marker-end="url(#arr-sync)"/></g>
+  <g id="edge-edge-12" class="diagram-el" data-el-id="edge-12"><path d="M 960,956 L 1060,956" fill="none" stroke="#64748B" stroke-width="1.9" stroke-linejoin="round" marker-end="url(#arr-sync)"/><rect x="978.5" y="945.0" width="63" height="20" rx="7" fill="#FFFFFF" fill-opacity="0.98" stroke="#CBD5E1" stroke-width="1.3"/><text x="1010" y="959.8" text-anchor="middle" font-size="10.6" font-weight="700" fill="#64748B">完成封裝</text></g>
+  <g id="edge-edge-13" class="diagram-el" data-el-id="edge-13"><path d="M 1420,956 L 1510,956" fill="none" stroke="#475569" stroke-width="1.9" stroke-linejoin="round" stroke-dasharray="5,4" marker-end="url(#arr-return)"/></g>
+  <g id="node-S_START" class="diagram-el" data-el-id="S_START"><rect x="80" y="176" width="220" height="68" rx="34.0" fill="#2563EB" stroke="#2563EB" stroke-width="2" filter="url(#card-shadow)"/><g transform="translate(98,198)"><circle cx="12" cy="6" r="2.6" stroke="#FFFFFF" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/><circle cx="6" cy="18" r="2.4" stroke="#FFFFFF" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/><circle cx="18" cy="18" r="2.4" stroke="#FFFFFF" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M10.8 8.4L7.2 15.6M13.2 8.4l3.6 7.2M8.4 18h7.2" stroke="#FFFFFF" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g><text x="200.0" y="207.4" text-anchor="middle" font-size="13.2" font-weight="800" fill="#FFFFFF">呼叫 Agent 工具</text><text x="200.0" y="222.2" text-anchor="middle" font-size="10.4" font-weight="500" fill="#DBEAFE">禁止 Early-Launch</text></g>
+  <g id="node-S_SPAWN" class="diagram-el" data-el-id="S_SPAWN"><rect x="360" y="168" width="360" height="84" rx="12" fill="#FFFFFF" stroke="#2563EB" stroke-width="2" filter="url(#card-shadow)"/><rect x="372" y="193" width="34" height="34" rx="8" fill="#F3F7FF"/><g transform="translate(377,198)"><path d="M12 3l7 3v5c0 4.8-3 8.4-7 10-4-1.6-7-5.2-7-10V6l7-3z" stroke="#2563EB" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M9.5 12l1.8 1.8 3.5-3.8" stroke="#2563EB" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g><text x="414.0" y="200.6" font-size="13.0" font-weight="700" fill="#0F172A">spawn_child() 建立隔離子代理</text><text x="414.0" y="215.4" font-size="10.4" font-weight="500" fill="#64748B">獨立子 WAL・權限天花板・強制 sync</text><text x="414.0" y="228.9" font-size="10.4" font-weight="500" fill="#64748B">共享根預算・可選 Git Worktree</text></g>
+  <g id="node-D_MODE" class="diagram-el" data-el-id="D_MODE"><polygon points="920.0,158 1030,210.0 920.0,262 810,210.0" fill="#FFFBEB" stroke="#D97706" stroke-width="2.1" stroke-linejoin="round" filter="url(#card-shadow)"/><text x="920.0" y="206.8" text-anchor="middle" font-size="12.2" font-weight="800" fill="#78350F">background</text><text x="920.0" y="221.8" text-anchor="middle" font-size="12.2" font-weight="800" fill="#78350F">模式？</text></g>
+  <g id="node-S_NOTE_ISO" class="diagram-el" data-el-id="S_NOTE_ISO"><rect x="1140" y="170" width="680" height="80" rx="12" fill="#F8FAFC" stroke="#2563EB" stroke-width="1.5" stroke-dasharray="5,3.5" filter="url(#card-shadow)"/><text x="1480.0" y="206.6" text-anchor="middle" font-size="13.0" font-weight="700" fill="#0F172A">無論前景或背景：皆跑同一套 query() / TurnRunner 並向 AgentRegistry 報備狀態</text><text x="1480.0" y="222.6" text-anchor="middle" font-size="13.0" font-weight="700" fill="#0F172A">差別在於「主代理是否等待」、「事件/權限怎麼送」、「結果如何回到主對話」</text></g>
+  <g id="node-FG_RUN" class="diagram-el" data-el-id="FG_RUN"><rect x="150" y="418" width="340" height="84" rx="12" fill="#FFFFFF" stroke="#4F46E5" stroke-width="2" filter="url(#card-shadow)"/><rect x="162" y="443" width="34" height="34" rx="8" fill="#F5F7FF"/><g transform="translate(167,448)"><path d="M20 11a8 8 0 0 0-14.5-4.5L4 8.5M4 13a8 8 0 0 0 14.5 4.5L20 15.5" stroke="#4F46E5" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M4 4v4.5h4.5M20 20v-4.5h-4.5" stroke="#4F46E5" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g><text x="204.0" y="450.6" font-size="13.0" font-weight="700" fill="#0F172A">主回合阻塞等待子代理執行</text><text x="204.0" y="465.4" font-size="10.4" font-weight="500" fill="#64748B">EventQueue / Forwarded 即時串流進度</text><text x="204.0" y="478.9" font-size="10.4" font-weight="500" fill="#64748B">直接複用主對話 can_use_tool() 詢問權限</text></g>
+  <g id="node-D_PROMOTE" class="diagram-el" data-el-id="D_PROMOTE"><polygon points="690.0,408 800,460.0 690.0,512 580,460.0" fill="#FFFBEB" stroke="#D97706" stroke-width="2.1" stroke-linejoin="round" filter="url(#card-shadow)"/><text x="690.0" y="456.8" text-anchor="middle" font-size="12.2" font-weight="800" fill="#78350F">中途切換至</text><text x="690.0" y="471.8" text-anchor="middle" font-size="12.2" font-weight="800" fill="#78350F">背景執行？</text></g>
+  <g id="node-FG_RET" class="diagram-el" data-el-id="FG_RET"><rect x="900" y="418" width="340" height="84" rx="12" fill="#FFFFFF" stroke="#4F46E5" stroke-width="2" filter="url(#card-shadow)"/><rect x="912" y="443" width="34" height="34" rx="8" fill="#F5F7FF"/><g transform="translate(917,448)"><circle cx="12" cy="12" r="8.5" stroke="#4F46E5" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M8.5 12.3l2.3 2.3 4.7-5" stroke="#4F46E5" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g><text x="954.0" y="450.6" font-size="13.0" font-weight="700" fill="#0F172A">即時回傳 ToolOutput</text><text x="954.0" y="465.4" font-size="10.4" font-weight="500" fill="#64748B">直接寫入主 Session role=&quot;tool&quot;</text><text x="954.0" y="478.9" font-size="10.4" font-weight="500" fill="#64748B">主代理同一輪立刻接著思考</text></g>
+  <g id="node-BG_LAUNCH" class="diagram-el" data-el-id="BG_LAUNCH"><rect x="150" y="664" width="340" height="84" rx="12" fill="#FFFFFF" stroke="#C2410C" stroke-width="2" filter="url(#card-shadow)"/><rect x="162" y="689" width="34" height="34" rx="8" fill="#FFF1E6"/><g transform="translate(167,694)"><path d="M14.5 9.5l-5 5M19 5c-4.5 0-8 1.5-10.5 4.5L6 12l6 6 2.5-2.5C17.5 13 19 9.5 19 5zM6 12l-2.5 1.5L5 16M12 18l-1.5 2.5L8 19" stroke="#C2410C" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g><text x="204.0" y="696.6" font-size="13.0" font-weight="700" fill="#0F172A">交給 BackgroundTaskRunner</text><text x="204.0" y="711.4" font-size="10.4" font-weight="500" fill="#64748B">立刻回傳 task_id（主代理不卡住）</text><text x="204.0" y="724.9" font-size="10.4" font-weight="500" fill="#64748B">背景獨立排程執行 job()</text></g>
+  <g id="node-BG_EXEC" class="diagram-el" data-el-id="BG_EXEC"><rect x="580" y="664" width="380" height="84" rx="12" fill="#FFFFFF" stroke="#C2410C" stroke-width="2" filter="url(#card-shadow)"/><rect x="592" y="689" width="34" height="34" rx="8" fill="#FFF1E6"/><g transform="translate(597,694)"><rect x="5" y="11" width="14" height="9" rx="2" stroke="#C2410C" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M8 11V7.5a4 4 0 0 1 8 0V11" stroke="#C2410C" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g><text x="634.0" y="696.6" font-size="13.0" font-weight="700" fill="#0F172A">解耦執行與背景安全防護</text><text x="634.0" y="711.4" font-size="10.4" font-weight="500" fill="#64748B">ask 權限進 BackgroundPermissionQueue</text><text x="634.0" y="724.9" font-size="10.4" font-weight="500" fill="#64748B">未隔離寫入以 shared_workspace_lock() 互斥</text></g>
+  <g id="node-BG_QUEUE" class="diagram-el" data-el-id="BG_QUEUE"><path d="M 1060,675 L 1060,737 A 150.0,11 0 0 0 1360,737 L 1360,675 Z" fill="#ECFDF5" stroke="#C2410C" stroke-width="2" filter="url(#card-shadow)"/><ellipse cx="1210.0" cy="675" rx="150.0" ry="11" fill="#D1FAE5" stroke="#C2410C" stroke-width="2"/><text x="1210.0" y="712.3" text-anchor="middle" font-size="12.8" font-weight="800" fill="#0F172A">存入結果並排入通知佇列</text><text x="1210.0" y="727.0" text-anchor="middle" font-size="10.4" font-weight="500" fill="#475569">_notices[owner] 等待主對話領取</text></g>
+  <g id="node-END_WRAP" class="diagram-el" data-el-id="END_WRAP"><rect x="150" y="914" width="350" height="84" rx="10" fill="#FFFFFF" stroke="#0F766E" stroke-width="2" filter="url(#card-shadow)"/><line x1="162" y1="914" x2="162" y2="998" stroke="#0F766E" stroke-width="1.6"/><line x1="488" y1="914" x2="488" y2="998" stroke="#0F766E" stroke-width="1.6"/><rect x="170" y="940" width="32" height="32" rx="8" fill="#ECFDF5"/><g transform="translate(174,944)"><path d="M4 5a2 2 0 0 1 2-2h5v17H6a2 2 0 0 0-2 2zM20 5a2 2 0 0 0-2-2h-5v17h5a2 2 0 0 1 2 2z" stroke="#0F766E" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g><text x="208.0" y="946.5" font-size="12.8" font-weight="700" fill="#0F172A">報告封裝與防呆收尾</text><text x="208.0" y="961.3" font-size="10.4" font-weight="500" fill="#64748B">max_turns 補跑無工具 run_wrapup_turn()</text><text x="208.0" y="974.8" font-size="10.4" font-weight="500" fill="#64748B">異常／超預算自動產出 Partial Handoff</text></g>
+  <g id="node-END_CLEAN" class="diagram-el" data-el-id="END_CLEAN"><rect x="600" y="914" width="360" height="84" rx="12" fill="#FFFFFF" stroke="#0F766E" stroke-width="2" filter="url(#card-shadow)"/><rect x="612" y="939" width="34" height="34" rx="8" fill="#ECFDF5"/><g transform="translate(617,944)"><circle cx="7" cy="6" r="2.3" stroke="#0F766E" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/><circle cx="7" cy="18" r="2.3" stroke="#0F766E" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/><circle cx="17" cy="10" r="2.3" stroke="#0F766E" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M7 8.3v7.4M17 12.3c0 3-2 4.7-7.7 5.4" stroke="#0F766E" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g><text x="654.0" y="946.6" font-size="13.0" font-weight="700" fill="#0F172A">釋放鎖與 Worktree 清理</text><text x="654.0" y="961.4" font-size="10.4" font-weight="500" fill="#64748B">歸還 slot／任務所有權・關閉子背景 shell</text><text x="654.0" y="974.9" font-size="10.4" font-weight="500" fill="#64748B">乾淨且 0 commit 之 Worktree 自動刪除</text></g>
+  <g id="node-END_INJECT" class="diagram-el" data-el-id="END_INJECT"><rect x="1060" y="914" width="360" height="84" rx="12" fill="#FFFFFF" stroke="#0F766E" stroke-width="2" filter="url(#card-shadow)"/><rect x="1072" y="939" width="34" height="34" rx="8" fill="#ECFDF5"/><g transform="translate(1077,944)"><path d="M18 15H6l1.5-2.5V9.5a4.5 4.5 0 0 1 9 0v3L18 15zM10 18a2 2 0 0 0 4 0" stroke="#0F766E" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g><text x="1114.0" y="946.6" font-size="13.0" font-weight="700" fill="#0F172A">注入主對話 (Background 回流)</text><text x="1114.0" y="961.4" font-size="10.4" font-weight="500" fill="#64748B">下輪 inject_turn_inputs() 或 IdleWake</text><text x="1114.0" y="974.9" font-size="10.4" font-weight="500" fill="#64748B">包成 &lt;background-task-done&gt; 寫入 user 訊息</text></g>
+  <g id="node-END_DONE" class="diagram-el" data-el-id="END_DONE"><rect x="1510" y="922" width="290" height="68" rx="34.0" fill="#0F766E" stroke="#0F766E" stroke-width="2" filter="url(#card-shadow)"/><g transform="translate(1528,944)"><circle cx="12" cy="12" r="8.5" stroke="#FFFFFF" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M8.5 12.3l2.3 2.3 4.7-5" stroke="#FFFFFF" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g><text x="1665.0" y="953.4" text-anchor="middle" font-size="13.2" font-weight="800" fill="#FFFFFF">主對話吸收子代理成果</text><text x="1665.0" y="968.2" text-anchor="middle" font-size="10.4" font-weight="500" fill="#DBEAFE">繼續規劃或回覆使用者</text></g>
+  <g id="footer-legend">
+    <rect x="32" y="1092" width="1856" height="54" rx="14" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1.2"/>
+    <text x="52" y="1123.5" font-size="12" font-weight="800" fill="#0F172A">節點語意：</text>
+    <rect x="132" y="1108" width="44" height="22" rx="11" fill="#2563EB" stroke="#2563EB" stroke-width="1.2"/><text x="154.0" y="1123" text-anchor="middle" font-size="10.2" font-weight="800" fill="#FFFFFF">起訖</text><text x="184" y="1123.5" font-size="11.2" font-weight="600" fill="#475569">入口／終止節點</text><rect x="289" y="1108" width="44" height="22" rx="11" fill="#FEF3C7" stroke="#D97706" stroke-width="1.2"/><text x="311.0" y="1123" text-anchor="middle" font-size="10.2" font-weight="800" fill="#92400E">判斷</text><text x="341" y="1123.5" font-size="11.2" font-weight="600" fill="#475569">條件分支菱形</text><rect x="434" y="1108" width="44" height="22" rx="11" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.2"/><text x="456.0" y="1123" text-anchor="middle" font-size="10.2" font-weight="800" fill="#1E40AF">處理</text><text x="486" y="1123.5" font-size="11.2" font-weight="600" fill="#475569">處理步驟／子模組</text><rect x="603" y="1108" width="44" height="22" rx="11" fill="#ECFDF5" stroke="#0F766E" stroke-width="1.2"/><text x="625.0" y="1123" text-anchor="middle" font-size="10.2" font-weight="800" fill="#0F766E">儲存</text><text x="655" y="1123.5" font-size="11.2" font-weight="600" fill="#475569">持久化／外部狀態</text>
+    <line x1="780" y1="1104" x2="780" y2="1134" stroke="#CBD5E1" stroke-width="1.2"/>
+    <text x="796" y="1123.5" font-size="12" font-weight="800" fill="#0F172A">連線語意：</text>
+    <line x1="870" y1="1119" x2="900" y2="1119" stroke="#64748B" stroke-width="2.2" marker-end="url(#arr-sync)"/><text x="908" y="1123.5" font-size="11.2" font-weight="700" fill="#64748B">同步 API／讀寫／人工操作</text><line x1="1070" y1="1119" x2="1100" y2="1119" stroke="#EA580C" stroke-width="2.2" stroke-dasharray="6,4" marker-end="url(#arr-async)"/><text x="1108" y="1123.5" font-size="11.2" font-weight="700" fill="#EA580C">非同步資料流／萃取傳輸</text><line x1="1270" y1="1119" x2="1300" y2="1119" stroke="#2563EB" stroke-width="2.2" marker-end="url(#arr-infer)"/><text x="1308" y="1123.5" font-size="11.2" font-weight="700" fill="#2563EB">即時推論／核心輸出結果</text><line x1="1470" y1="1119" x2="1500" y2="1119" stroke="#059669" stroke-width="2.2" stroke-dasharray="6,4" marker-end="url(#arr-dispatch)"/><text x="1508" y="1123.5" font-size="11.2" font-weight="700" fill="#059669">任務派工／快照／版本部署</text><line x1="1670" y1="1119" x2="1700" y2="1119" stroke="#B91C1C" stroke-width="2.2" marker-end="url(#arr-artifact)"/><text x="1708" y="1123.5" font-size="11.2" font-weight="700" fill="#B91C1C">拒絕／錯誤／建置交付</text>
+  </g>
+</svg>
+</template>
+<template id="tpl-0-dark"><svg xmlns="http://www.w3.org/2000/svg" width="1920" height="1168" viewBox="0 0 1920 1168">
+  <style>
+    text { font-family: 'Inter', 'Noto Sans TC', 'Microsoft JhengHei', 'PingFang TC', -apple-system, BlinkMacSystemFont, sans-serif; }
+  </style>
+  <defs>
+    <filter id="card-shadow" x="-8%" y="-8%" width="116%" height="124%">
+      <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#020617" flood-opacity="0.42"/>
+    </filter>
+    <filter id="hub-shadow" x="-6%" y="-6%" width="112%" height="116%">
+      <feDropShadow dx="0" dy="4" stdDeviation="8" flood-color="#3B82F6" flood-opacity="0.28"/>
+    </filter>
+    <marker id="arr-sync" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#CBD5E1"/></marker><marker id="arr-async" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#FB923C"/></marker><marker id="arr-infer" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#60A5FA"/></marker><marker id="arr-dispatch" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#34D399"/></marker><marker id="arr-artifact" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#F87171"/></marker><marker id="arr-return" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#94A3B8"/></marker>
+  </defs>
+  <rect width="1920" height="1168" fill="#0F1419"/>
+  <g id="header">
+    <rect x="32" y="24" width="44" height="44" rx="12" fill="#172554" stroke="#60A5FA" stroke-width="1.2"/><g transform="translate(42,34)"><circle cx="12" cy="6" r="2.6" stroke="#60A5FA" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/><circle cx="6" cy="18" r="2.4" stroke="#60A5FA" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/><circle cx="18" cy="18" r="2.4" stroke="#60A5FA" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M10.8 8.4L7.2 15.6M13.2 8.4l3.6 7.2M8.4 18h7.2" stroke="#60A5FA" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g>
+    <text x="90" y="45" font-size="24" font-weight="800" fill="#F8FAFC">Penna 子代理前景 vs 背景執行與回傳機制</text>
+    <text x="90" y="69" font-size="13.8" font-weight="600" fill="#CBD5E1">Agent Tool・spawn_child() 隔離・Foreground 同步串流 vs Background 非同步通知</text>
+    <rect x="1239" y="18" width="649" height="62" rx="16" fill="#111827" stroke="#334155" stroke-width="1.2"/>
+    <rect x="1255" y="30" width="156" height="38" rx="19" fill="#1E293B" stroke="#2563EB" stroke-width="1.5"/><circle cx="1275" cy="49" r="11" fill="#2563EB"/><text x="1275" y="53.2" text-anchor="middle" font-size="11.2" font-weight="800" fill="#FFFFFF">1</text><text x="1292" y="53.3" font-size="12.2" font-weight="700" fill="#F8FAFC">Agent 觸發與隔離</text>
+    <line x1="1413" y1="49" x2="1424" y2="49" stroke="#94A3B8" stroke-width="1.6" marker-end="url(#arr-sync)"/>
+    <rect x="1427" y="30" width="125" height="38" rx="19" fill="#1E293B" stroke="#4F46E5" stroke-width="1.5"/><circle cx="1447" cy="49" r="11" fill="#4F46E5"/><text x="1447" y="53.2" text-anchor="middle" font-size="11.2" font-weight="800" fill="#FFFFFF">2</text><text x="1464" y="53.3" font-size="12.2" font-weight="700" fill="#F8FAFC">前景同步執行</text>
+    <line x1="1554" y1="49" x2="1565" y2="49" stroke="#94A3B8" stroke-width="1.6" marker-end="url(#arr-sync)"/>
+    <rect x="1568" y="30" width="138" height="38" rx="19" fill="#1E293B" stroke="#C2410C" stroke-width="1.5"/><circle cx="1588" cy="49" r="11" fill="#C2410C"/><text x="1588" y="53.2" text-anchor="middle" font-size="11.2" font-weight="800" fill="#FFFFFF">3</text><text x="1605" y="53.3" font-size="12.2" font-weight="700" fill="#F8FAFC">背景非同步執行</text>
+    <line x1="1708" y1="49" x2="1719" y2="49" stroke="#94A3B8" stroke-width="1.6" marker-end="url(#arr-sync)"/>
+    <rect x="1722" y="30" width="150" height="38" rx="19" fill="#1E293B" stroke="#0F766E" stroke-width="1.5"/><circle cx="1742" cy="49" r="11" fill="#0F766E"/><text x="1742" y="53.2" text-anchor="middle" font-size="11.2" font-weight="800" fill="#FFFFFF">4</text><text x="1759" y="53.3" font-size="12.2" font-weight="700" fill="#F8FAFC">收尾與回傳主對話</text>
+  </g>
+  <g id="lane-L1" class="diagram-el" data-el-id="L1"><rect x="56" y="110" width="1800" height="216" rx="18" fill="#142038" stroke="#3B82F6" stroke-width="1.4"/><rect x="56" y="110" width="7" height="216" rx="3.5" fill="#60A5FA" opacity="0.85"/><text x="78" y="137" font-size="14" font-weight="800" fill="#FFFFFF">主代理觸發與隔離建構</text><text x="1838" y="136" text-anchor="end" font-size="11" font-weight="600" fill="#CBD5E1" opacity="0.92">Agent Tool / spawn_child()</text></g>
+  <g id="lane-L2" class="diagram-el" data-el-id="L2"><rect x="56" y="354" width="1800" height="216" rx="18" fill="#171B2E" stroke="#6366F1" stroke-width="1.4"/><rect x="56" y="354" width="7" height="216" rx="3.5" fill="#818CF8" opacity="0.85"/><text x="78" y="381" font-size="14" font-weight="800" fill="#FFFFFF">前景同步路徑 (Foreground)</text><text x="1838" y="380" text-anchor="end" font-size="11" font-weight="600" fill="#CBD5E1" opacity="0.92">background=False・主代理等待結果</text></g>
+  <g id="lane-L3" class="diagram-el" data-el-id="L3"><rect x="56" y="598" width="1800" height="222" rx="18" fill="#241A15" stroke="#D97706" stroke-width="1.6" stroke-dasharray="7,5"/><rect x="56" y="598" width="7" height="222" rx="3.5" fill="#F59E0B" opacity="0.85"/><text x="78" y="625" font-size="14" font-weight="800" fill="#FFFFFF">背景非同步路徑 (Background・預設)</text><text x="1838" y="624" text-anchor="end" font-size="11" font-weight="600" fill="#CBD5E1" opacity="0.92">background=True・主代理不阻塞</text></g>
+  <g id="lane-L4" class="diagram-el" data-el-id="L4"><rect x="56" y="848" width="1800" height="216" rx="18" fill="#122328" stroke="#14B8A6" stroke-width="1.6" stroke-dasharray="7,5"/><rect x="56" y="848" width="7" height="216" rx="3.5" fill="#2DD4BF" opacity="0.85"/><text x="78" y="875" font-size="14" font-weight="800" fill="#FFFFFF">收尾、清理與回傳主對話</text><text x="1838" y="874" text-anchor="end" font-size="11" font-weight="600" fill="#CBD5E1" opacity="0.92">Wrap-Up / Partial Handoff / Inject</text></g>
+  <g id="edge-edge-0" class="diagram-el" data-el-id="edge-0"><path d="M 300,210 L 360,210" fill="none" stroke="#CBD5E1" stroke-width="2.2" stroke-linejoin="round" marker-end="url(#arr-sync)"/></g>
+  <g id="edge-edge-1" class="diagram-el" data-el-id="edge-1"><path d="M 720,210 L 810,210" fill="none" stroke="#CBD5E1" stroke-width="2.2" stroke-linejoin="round" marker-end="url(#arr-sync)"/></g>
+  <g id="edge-edge-2" class="diagram-el" data-el-id="edge-2"><path d="M 920,262 L 920,338 L 320,338 L 320,418" fill="none" stroke="#CBD5E1" stroke-width="2.2" stroke-linejoin="round" marker-end="url(#arr-sync)"/><rect x="556.5" y="325.0" width="127" height="24" rx="7" fill="#161E2E" fill-opacity="0.98" stroke="#334155" stroke-width="1.3"/><text x="620" y="341.8" text-anchor="middle" font-size="11.8" font-weight="700" fill="#F1F5F9">False（前景同步）</text></g>
+  <g id="edge-edge-3" class="diagram-el" data-el-id="edge-3"><path d="M 920,262 L 920,304 L 24,304 L 24,706 L 150,706" fill="none" stroke="#34D399" stroke-width="2.2" stroke-linejoin="round" stroke-dasharray="6,4" marker-end="url(#arr-dispatch)"/><rect x="420.0" y="291.0" width="120" height="24" rx="7" fill="#064E3B" fill-opacity="0.98" stroke="#34D399" stroke-width="1.3"/><text x="480" y="307.8" text-anchor="middle" font-size="11.8" font-weight="700" fill="#F1F5F9">True（背景預設）</text></g>
+  <g id="edge-edge-4" class="diagram-el" data-el-id="edge-4"><path d="M 490,460 L 580,460" fill="none" stroke="#CBD5E1" stroke-width="2.2" stroke-linejoin="round" marker-end="url(#arr-sync)"/></g>
+  <g id="edge-edge-5" class="diagram-el" data-el-id="edge-5"><path d="M 800,460 L 900,460" fill="none" stroke="#CBD5E1" stroke-width="2.2" stroke-linejoin="round" marker-end="url(#arr-sync)"/><rect x="828.0" y="447.0" width="44" height="24" rx="7" fill="#161E2E" fill-opacity="0.98" stroke="#334155" stroke-width="1.3"/><text x="850" y="463.8" text-anchor="middle" font-size="11.8" font-weight="700" fill="#F1F5F9">No</text></g>
+  <g id="edge-edge-6" class="diagram-el" data-el-id="edge-6"><path d="M 690,512 L 690,664" fill="none" stroke="#FB923C" stroke-width="2.2" stroke-linejoin="round" stroke-dasharray="6,4" marker-end="url(#arr-async)"/><rect x="695.5" y="571.0" width="157" height="24" rx="7" fill="#431407" fill-opacity="0.98" stroke="#FB923C" stroke-width="1.3"/><text x="774" y="587.8" text-anchor="middle" font-size="11.8" font-weight="700" fill="#F1F5F9">Yes（promote_to_bg）</text></g>
+  <g id="edge-edge-7" class="diagram-el" data-el-id="edge-7"><path d="M 1240,460 L 1655,460 L 1655,922" fill="none" stroke="#94A3B8" stroke-width="2.2" stroke-linejoin="round" stroke-dasharray="5,4" marker-end="url(#arr-return)"/><rect x="1365.5" y="435.0" width="189" height="24" rx="7" fill="#161E2E" fill-opacity="0.98" stroke="#334155" stroke-width="1.3"/><text x="1460" y="451.8" text-anchor="middle" font-size="11.8" font-weight="700" fill="#F1F5F9">role=&quot;tool&quot; 直接送回主回合</text></g>
+  <g id="edge-edge-8" class="diagram-el" data-el-id="edge-8"><path d="M 490,706 L 580,706" fill="none" stroke="#34D399" stroke-width="2.2" stroke-linejoin="round" stroke-dasharray="6,4" marker-end="url(#arr-dispatch)"/></g>
+  <g id="edge-edge-9" class="diagram-el" data-el-id="edge-9"><path d="M 960,706 L 1060,706" fill="none" stroke="#FB923C" stroke-width="2.2" stroke-linejoin="round" stroke-dasharray="6,4" marker-end="url(#arr-async)"/></g>
+  <g id="edge-edge-10" class="diagram-el" data-el-id="edge-10"><path d="M 1210,748 L 1210,831 L 1240,831 L 1240,914" fill="none" stroke="#FB923C" stroke-width="2.2" stroke-linejoin="round" stroke-dasharray="6,4" marker-end="url(#arr-async)"/><rect x="1217.0" y="821.0" width="126" height="24" rx="7" fill="#431407" fill-opacity="0.98" stroke="#FB923C" stroke-width="1.3"/><text x="1280" y="837.8" text-anchor="middle" font-size="11.8" font-weight="700" fill="#F1F5F9">drain(_notices)</text></g>
+  <g id="edge-edge-11" class="diagram-el" data-el-id="edge-11"><path d="M 500,956 L 600,956" fill="none" stroke="#CBD5E1" stroke-width="2.2" stroke-linejoin="round" marker-end="url(#arr-sync)"/></g>
+  <g id="edge-edge-12" class="diagram-el" data-el-id="edge-12"><path d="M 960,956 L 1060,956" fill="none" stroke="#CBD5E1" stroke-width="2.2" stroke-linejoin="round" marker-end="url(#arr-sync)"/><rect x="977.0" y="943.0" width="66" height="24" rx="7" fill="#161E2E" fill-opacity="0.98" stroke="#334155" stroke-width="1.3"/><text x="1010" y="959.8" text-anchor="middle" font-size="11.8" font-weight="700" fill="#F1F5F9">完成封裝</text></g>
+  <g id="edge-edge-13" class="diagram-el" data-el-id="edge-13"><path d="M 1420,956 L 1510,956" fill="none" stroke="#94A3B8" stroke-width="2.2" stroke-linejoin="round" stroke-dasharray="5,4" marker-end="url(#arr-return)"/></g>
+  <g id="node-S_START" class="diagram-el" data-el-id="S_START"><rect x="80" y="176" width="220" height="68" rx="34.0" fill="#3B82F6" stroke="#60A5FA" stroke-width="2" filter="url(#card-shadow)"/><g transform="translate(98,198)"><circle cx="12" cy="6" r="2.6" stroke="#FFFFFF" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/><circle cx="6" cy="18" r="2.4" stroke="#FFFFFF" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/><circle cx="18" cy="18" r="2.4" stroke="#FFFFFF" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M10.8 8.4L7.2 15.6M13.2 8.4l3.6 7.2M8.4 18h7.2" stroke="#FFFFFF" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g><text x="200.0" y="207.4" text-anchor="middle" font-size="13.2" font-weight="800" fill="#FFFFFF">呼叫 Agent 工具</text><text x="200.0" y="222.2" text-anchor="middle" font-size="10.4" font-weight="500" fill="#DBEAFE">禁止 Early-Launch</text></g>
+  <g id="node-S_SPAWN" class="diagram-el" data-el-id="S_SPAWN"><rect x="360" y="168" width="360" height="84" rx="12" fill="#1E293B" stroke="#60A5FA" stroke-width="2" filter="url(#card-shadow)"/><rect x="372" y="193" width="34" height="34" rx="8" fill="#0F172A"/><g transform="translate(377,198)"><path d="M12 3l7 3v5c0 4.8-3 8.4-7 10-4-1.6-7-5.2-7-10V6l7-3z" stroke="#60A5FA" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M9.5 12l1.8 1.8 3.5-3.8" stroke="#60A5FA" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g><text x="414.0" y="200.6" font-size="13.0" font-weight="700" fill="#F1F5F9">spawn_child() 建立隔離子代理</text><text x="414.0" y="215.4" font-size="10.4" font-weight="500" fill="#94A3B8">獨立子 WAL・權限天花板・強制 sync</text><text x="414.0" y="228.9" font-size="10.4" font-weight="500" fill="#94A3B8">共享根預算・可選 Git Worktree</text></g>
+  <g id="node-D_MODE" class="diagram-el" data-el-id="D_MODE"><polygon points="920.0,158 1030,210.0 920.0,262 810,210.0" fill="#261E10" stroke="#FBBF24" stroke-width="2.1" stroke-linejoin="round" filter="url(#card-shadow)"/><text x="920.0" y="206.8" text-anchor="middle" font-size="12.2" font-weight="800" fill="#FEF3C7">background</text><text x="920.0" y="221.8" text-anchor="middle" font-size="12.2" font-weight="800" fill="#FEF3C7">模式？</text></g>
+  <g id="node-S_NOTE_ISO" class="diagram-el" data-el-id="S_NOTE_ISO"><rect x="1140" y="170" width="680" height="80" rx="12" fill="#161E2E" stroke="#334155" stroke-width="1.5" stroke-dasharray="5,3.5" filter="url(#card-shadow)"/><text x="1480.0" y="206.6" text-anchor="middle" font-size="13.0" font-weight="700" fill="#F1F5F9">無論前景或背景：皆跑同一套 query() / TurnRunner 並向 AgentRegistry 報備狀態</text><text x="1480.0" y="222.6" text-anchor="middle" font-size="13.0" font-weight="700" fill="#F1F5F9">差別在於「主代理是否等待」、「事件/權限怎麼送」、「結果如何回到主對話」</text></g>
+  <g id="node-FG_RUN" class="diagram-el" data-el-id="FG_RUN"><rect x="150" y="418" width="340" height="84" rx="12" fill="#1E293B" stroke="#818CF8" stroke-width="2" filter="url(#card-shadow)"/><rect x="162" y="443" width="34" height="34" rx="8" fill="#0F172A"/><g transform="translate(167,448)"><path d="M20 11a8 8 0 0 0-14.5-4.5L4 8.5M4 13a8 8 0 0 0 14.5 4.5L20 15.5" stroke="#818CF8" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M4 4v4.5h4.5M20 20v-4.5h-4.5" stroke="#818CF8" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g><text x="204.0" y="450.6" font-size="13.0" font-weight="700" fill="#F1F5F9">主回合阻塞等待子代理執行</text><text x="204.0" y="465.4" font-size="10.4" font-weight="500" fill="#94A3B8">EventQueue / Forwarded 即時串流進度</text><text x="204.0" y="478.9" font-size="10.4" font-weight="500" fill="#94A3B8">直接複用主對話 can_use_tool() 詢問權限</text></g>
+  <g id="node-D_PROMOTE" class="diagram-el" data-el-id="D_PROMOTE"><polygon points="690.0,408 800,460.0 690.0,512 580,460.0" fill="#261E10" stroke="#FBBF24" stroke-width="2.1" stroke-linejoin="round" filter="url(#card-shadow)"/><text x="690.0" y="456.8" text-anchor="middle" font-size="12.2" font-weight="800" fill="#FEF3C7">中途切換至</text><text x="690.0" y="471.8" text-anchor="middle" font-size="12.2" font-weight="800" fill="#FEF3C7">背景執行？</text></g>
+  <g id="node-FG_RET" class="diagram-el" data-el-id="FG_RET"><rect x="900" y="418" width="340" height="84" rx="12" fill="#1E293B" stroke="#818CF8" stroke-width="2" filter="url(#card-shadow)"/><rect x="912" y="443" width="34" height="34" rx="8" fill="#0F172A"/><g transform="translate(917,448)"><circle cx="12" cy="12" r="8.5" stroke="#818CF8" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M8.5 12.3l2.3 2.3 4.7-5" stroke="#818CF8" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g><text x="954.0" y="450.6" font-size="13.0" font-weight="700" fill="#F1F5F9">即時回傳 ToolOutput</text><text x="954.0" y="465.4" font-size="10.4" font-weight="500" fill="#94A3B8">直接寫入主 Session role=&quot;tool&quot;</text><text x="954.0" y="478.9" font-size="10.4" font-weight="500" fill="#94A3B8">主代理同一輪立刻接著思考</text></g>
+  <g id="node-BG_LAUNCH" class="diagram-el" data-el-id="BG_LAUNCH"><rect x="150" y="664" width="340" height="84" rx="12" fill="#1E293B" stroke="#F59E0B" stroke-width="2" filter="url(#card-shadow)"/><rect x="162" y="689" width="34" height="34" rx="8" fill="#0F172A"/><g transform="translate(167,694)"><path d="M14.5 9.5l-5 5M19 5c-4.5 0-8 1.5-10.5 4.5L6 12l6 6 2.5-2.5C17.5 13 19 9.5 19 5zM6 12l-2.5 1.5L5 16M12 18l-1.5 2.5L8 19" stroke="#F59E0B" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g><text x="204.0" y="696.6" font-size="13.0" font-weight="700" fill="#F1F5F9">交給 BackgroundTaskRunner</text><text x="204.0" y="711.4" font-size="10.4" font-weight="500" fill="#94A3B8">立刻回傳 task_id（主代理不卡住）</text><text x="204.0" y="724.9" font-size="10.4" font-weight="500" fill="#94A3B8">背景獨立排程執行 job()</text></g>
+  <g id="node-BG_EXEC" class="diagram-el" data-el-id="BG_EXEC"><rect x="580" y="664" width="380" height="84" rx="12" fill="#1E293B" stroke="#F59E0B" stroke-width="2" filter="url(#card-shadow)"/><rect x="592" y="689" width="34" height="34" rx="8" fill="#0F172A"/><g transform="translate(597,694)"><rect x="5" y="11" width="14" height="9" rx="2" stroke="#F59E0B" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M8 11V7.5a4 4 0 0 1 8 0V11" stroke="#F59E0B" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g><text x="634.0" y="696.6" font-size="13.0" font-weight="700" fill="#F1F5F9">解耦執行與背景安全防護</text><text x="634.0" y="711.4" font-size="10.4" font-weight="500" fill="#94A3B8">ask 權限進 BackgroundPermissionQueue</text><text x="634.0" y="724.9" font-size="10.4" font-weight="500" fill="#94A3B8">未隔離寫入以 shared_workspace_lock() 互斥</text></g>
+  <g id="node-BG_QUEUE" class="diagram-el" data-el-id="BG_QUEUE"><path d="M 1060,675 L 1060,737 A 150.0,11 0 0 0 1360,737 L 1360,675 Z" fill="#122328" stroke="#F59E0B" stroke-width="2" filter="url(#card-shadow)"/><ellipse cx="1210.0" cy="675" rx="150.0" ry="11" fill="#164E63" stroke="#F59E0B" stroke-width="2"/><text x="1210.0" y="712.3" text-anchor="middle" font-size="12.8" font-weight="800" fill="#F1F5F9">存入結果並排入通知佇列</text><text x="1210.0" y="727.0" text-anchor="middle" font-size="10.4" font-weight="500" fill="#94A3B8">_notices[owner] 等待主對話領取</text></g>
+  <g id="node-END_WRAP" class="diagram-el" data-el-id="END_WRAP"><rect x="150" y="914" width="350" height="84" rx="10" fill="#161E2E" stroke="#2DD4BF" stroke-width="2" filter="url(#card-shadow)"/><line x1="162" y1="914" x2="162" y2="998" stroke="#2DD4BF" stroke-width="1.6"/><line x1="488" y1="914" x2="488" y2="998" stroke="#2DD4BF" stroke-width="1.6"/><rect x="170" y="940" width="32" height="32" rx="8" fill="#0F172A"/><g transform="translate(174,944)"><path d="M4 5a2 2 0 0 1 2-2h5v17H6a2 2 0 0 0-2 2zM20 5a2 2 0 0 0-2-2h-5v17h5a2 2 0 0 1 2 2z" stroke="#2DD4BF" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g><text x="208.0" y="946.5" font-size="12.8" font-weight="700" fill="#F1F5F9">報告封裝與防呆收尾</text><text x="208.0" y="961.3" font-size="10.4" font-weight="500" fill="#94A3B8">max_turns 補跑無工具 run_wrapup_turn()</text><text x="208.0" y="974.8" font-size="10.4" font-weight="500" fill="#94A3B8">異常／超預算自動產出 Partial Handoff</text></g>
+  <g id="node-END_CLEAN" class="diagram-el" data-el-id="END_CLEAN"><rect x="600" y="914" width="360" height="84" rx="12" fill="#1E293B" stroke="#2DD4BF" stroke-width="2" filter="url(#card-shadow)"/><rect x="612" y="939" width="34" height="34" rx="8" fill="#0F172A"/><g transform="translate(617,944)"><circle cx="7" cy="6" r="2.3" stroke="#2DD4BF" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/><circle cx="7" cy="18" r="2.3" stroke="#2DD4BF" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/><circle cx="17" cy="10" r="2.3" stroke="#2DD4BF" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M7 8.3v7.4M17 12.3c0 3-2 4.7-7.7 5.4" stroke="#2DD4BF" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g><text x="654.0" y="946.6" font-size="13.0" font-weight="700" fill="#F1F5F9">釋放鎖與 Worktree 清理</text><text x="654.0" y="961.4" font-size="10.4" font-weight="500" fill="#94A3B8">歸還 slot／任務所有權・關閉子背景 shell</text><text x="654.0" y="974.9" font-size="10.4" font-weight="500" fill="#94A3B8">乾淨且 0 commit 之 Worktree 自動刪除</text></g>
+  <g id="node-END_INJECT" class="diagram-el" data-el-id="END_INJECT"><rect x="1060" y="914" width="360" height="84" rx="12" fill="#1E293B" stroke="#2DD4BF" stroke-width="2" filter="url(#card-shadow)"/><rect x="1072" y="939" width="34" height="34" rx="8" fill="#0F172A"/><g transform="translate(1077,944)"><path d="M18 15H6l1.5-2.5V9.5a4.5 4.5 0 0 1 9 0v3L18 15zM10 18a2 2 0 0 0 4 0" stroke="#2DD4BF" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g><text x="1114.0" y="946.6" font-size="13.0" font-weight="700" fill="#F1F5F9">注入主對話 (Background 回流)</text><text x="1114.0" y="961.4" font-size="10.4" font-weight="500" fill="#94A3B8">下輪 inject_turn_inputs() 或 IdleWake</text><text x="1114.0" y="974.9" font-size="10.4" font-weight="500" fill="#94A3B8">包成 &lt;background-task-done&gt; 寫入 user 訊息</text></g>
+  <g id="node-END_DONE" class="diagram-el" data-el-id="END_DONE"><rect x="1510" y="922" width="290" height="68" rx="34.0" fill="#14B8A6" stroke="#2DD4BF" stroke-width="2" filter="url(#card-shadow)"/><g transform="translate(1528,944)"><circle cx="12" cy="12" r="8.5" stroke="#FFFFFF" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M8.5 12.3l2.3 2.3 4.7-5" stroke="#FFFFFF" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g><text x="1665.0" y="953.4" text-anchor="middle" font-size="13.2" font-weight="800" fill="#FFFFFF">主對話吸收子代理成果</text><text x="1665.0" y="968.2" text-anchor="middle" font-size="10.4" font-weight="500" fill="#DBEAFE">繼續規劃或回覆使用者</text></g>
+  <g id="footer-legend">
+    <rect x="32" y="1092" width="1856" height="54" rx="14" fill="#161C26" stroke="#3B4C66" stroke-width="1.2"/>
+    <text x="52" y="1123.5" font-size="13" font-weight="800" fill="#FFFFFF">節點語意：</text>
+    <rect x="136" y="1108" width="44" height="22" rx="11" fill="#2563EB" stroke="#60A5FA" stroke-width="1.2"/><text x="158.0" y="1123" text-anchor="middle" font-size="10.8" font-weight="800" fill="#FFFFFF">起訖</text><text x="188" y="1123.5" font-size="12.2" font-weight="600" fill="#F1F5F9">入口／終止節點</text><rect x="293" y="1108" width="44" height="22" rx="11" fill="#261E10" stroke="#FBBF24" stroke-width="1.2"/><text x="315.0" y="1123" text-anchor="middle" font-size="10.8" font-weight="800" fill="#FDE68A">判斷</text><text x="345" y="1123.5" font-size="12.2" font-weight="600" fill="#F1F5F9">條件分支菱形</text><rect x="438" y="1108" width="44" height="22" rx="11" fill="#1E293B" stroke="#60A5FA" stroke-width="1.2"/><text x="460.0" y="1123" text-anchor="middle" font-size="10.8" font-weight="800" fill="#F1F5F9">處理</text><text x="490" y="1123.5" font-size="12.2" font-weight="600" fill="#F1F5F9">處理步驟／子模組</text><rect x="607" y="1108" width="44" height="22" rx="11" fill="#122328" stroke="#2DD4BF" stroke-width="1.2"/><text x="629.0" y="1123" text-anchor="middle" font-size="10.8" font-weight="800" fill="#99F6E4">儲存</text><text x="659" y="1123.5" font-size="12.2" font-weight="600" fill="#F1F5F9">持久化／外部狀態</text>
+    <line x1="782" y1="1104" x2="782" y2="1134" stroke="#475569" stroke-width="1.2"/>
+    <text x="798" y="1123.5" font-size="13" font-weight="800" fill="#FFFFFF">連線語意：</text>
+    <line x1="877" y1="1119" x2="907" y2="1119" stroke="#CBD5E1" stroke-width="2.6" marker-end="url(#arr-sync)"/><text x="915" y="1123.5" font-size="12.2" font-weight="700" fill="#F8FAFC">Sync API / Read-Write</text><line x1="1076" y1="1119" x2="1106" y2="1119" stroke="#FB923C" stroke-width="2.6" stroke-dasharray="6,4" marker-end="url(#arr-async)"/><text x="1114" y="1123.5" font-size="12.2" font-weight="700" fill="#F8FAFC">Async Stream / Lazy Load</text><line x1="1275" y1="1119" x2="1305" y2="1119" stroke="#60A5FA" stroke-width="2.6" marker-end="url(#arr-infer)"/><text x="1313" y="1123.5" font-size="12.2" font-weight="700" fill="#F8FAFC">Core Routing / Inference</text><line x1="1474" y1="1119" x2="1504" y2="1119" stroke="#34D399" stroke-width="2.6" stroke-dasharray="6,4" marker-end="url(#arr-dispatch)"/><text x="1512" y="1123.5" font-size="12.2" font-weight="700" fill="#F8FAFC">Dispatch / Subagent Call</text><line x1="1673" y1="1119" x2="1703" y2="1119" stroke="#F87171" stroke-width="2.6" marker-end="url(#arr-artifact)"/><text x="1711" y="1123.5" font-size="12.2" font-weight="700" fill="#F8FAFC">Error / Reject / Artifact</text>
+  </g>
+</svg>
+</template>
+<template id="tpl-1-light"><svg xmlns="http://www.w3.org/2000/svg" width="1920" height="1172" viewBox="0 0 1920 1172">
+  <style>
+    text { font-family: 'Inter', 'Noto Sans TC', 'Microsoft JhengHei', 'PingFang TC', -apple-system, BlinkMacSystemFont, sans-serif; }
+  </style>
+  <defs>
+    <filter id="card-shadow" x="-8%" y="-8%" width="116%" height="124%">
+      <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#020617" flood-opacity="0.06"/>
+    </filter>
+    <filter id="hub-shadow" x="-6%" y="-6%" width="112%" height="116%">
+      <feDropShadow dx="0" dy="4" stdDeviation="8" flood-color="#2563EB" flood-opacity="0.12"/>
+    </filter>
+    <marker id="arr-sync" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#64748B"/></marker><marker id="arr-async" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#EA580C"/></marker><marker id="arr-infer" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#2563EB"/></marker><marker id="arr-dispatch" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#059669"/></marker><marker id="arr-artifact" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#B91C1C"/></marker><marker id="arr-return" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#475569"/></marker>
+  </defs>
+  <rect width="1920" height="1172" fill="#FFFFFF"/>
+  <g id="header">
+    <rect x="32" y="24" width="44" height="44" rx="12" fill="#EFF6FF" stroke="#BFDBFE" stroke-width="1.2"/><g transform="translate(42,34)"><path d="M4 14h6v6M20 10h-6V4M14 10l6-6M10 14l-6 6" stroke="#2563EB" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g>
+    <text x="90" y="45" font-size="22" font-weight="800" fill="#0F172A">Penna Context 壓縮管線與 Memory 讀寫生命週期</text>
+    <text x="90" y="69" font-size="12.5" font-weight="500" fill="#64748B">Turn 0 記憶召回・3 階段壓縮（KV Cache 保護＋Sidecar 熱切換）・CAS 萃取與整併</text>
+    <rect x="1242" y="18" width="646" height="62" rx="16" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1.2"/>
+    <rect x="1258" y="30" width="150" height="38" rx="19" fill="#FFFFFF" stroke="#4F46E5" stroke-width="1.5"/><circle cx="1278" cy="49" r="11" fill="#4F46E5"/><text x="1278" y="53.2" text-anchor="middle" font-size="11.2" font-weight="800" fill="#FFFFFF">1</text><text x="1295" y="53.3" font-size="12.2" font-weight="700" fill="#1E293B">Memory 讀取召回</text>
+    <line x1="1410" y1="49" x2="1421" y2="49" stroke="#94A3B8" stroke-width="1.6" marker-end="url(#arr-sync)"/>
+    <rect x="1424" y="30" width="138" height="38" rx="19" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.5"/><circle cx="1444" cy="49" r="11" fill="#2563EB"/><text x="1444" y="53.2" text-anchor="middle" font-size="11.2" font-weight="800" fill="#FFFFFF">2</text><text x="1461" y="53.3" font-size="12.2" font-weight="700" fill="#1E293B">壓縮觸發與熔斷</text>
+    <line x1="1564" y1="49" x2="1575" y2="49" stroke="#94A3B8" stroke-width="1.6" marker-end="url(#arr-sync)"/>
+    <rect x="1578" y="30" width="140" height="38" rx="19" fill="#FFFFFF" stroke="#7C3AED" stroke-width="1.5"/><circle cx="1598" cy="49" r="11" fill="#7C3AED"/><text x="1598" y="53.2" text-anchor="middle" font-size="11.2" font-weight="800" fill="#FFFFFF">3</text><text x="1615" y="53.3" font-size="12.2" font-weight="700" fill="#1E293B">3 階段壓縮管線</text>
+    <line x1="1720" y1="49" x2="1731" y2="49" stroke="#94A3B8" stroke-width="1.6" marker-end="url(#arr-sync)"/>
+    <rect x="1734" y="30" width="138" height="38" rx="19" fill="#FFFFFF" stroke="#0F766E" stroke-width="1.5"/><circle cx="1754" cy="49" r="11" fill="#0F766E"/><text x="1754" y="53.2" text-anchor="middle" font-size="11.2" font-weight="800" fill="#FFFFFF">4</text><text x="1771" y="53.3" font-size="12.2" font-weight="700" fill="#1E293B">記憶萃取與整併</text>
+  </g>
+  <g id="lane-M1" class="diagram-el" data-el-id="M1"><rect x="32" y="110" width="1824" height="210" rx="18" fill="#F5F7FF" stroke="#A5B4FC" stroke-width="1.4"/><rect x="32" y="110" width="7" height="210" rx="3.5" fill="#4F46E5" opacity="0.85"/><text x="54" y="137" font-size="14" font-weight="800" fill="#3730A3">Memory 讀取路徑 (Recall)</text><text x="1838" y="136" text-anchor="end" font-size="11" font-weight="600" fill="#4F46E5" opacity="0.82">System Prompt + Turn 0 動態召回</text></g>
+  <g id="lane-M2" class="diagram-el" data-el-id="M2"><rect x="32" y="348" width="1824" height="216" rx="18" fill="#F3F7FF" stroke="#93C5FD" stroke-width="1.4"/><rect x="32" y="348" width="7" height="216" rx="3.5" fill="#2563EB" opacity="0.85"/><text x="54" y="375" font-size="14" font-weight="800" fill="#1E40AF">Context 壓縮觸發與前處理</text><text x="1838" y="374" text-anchor="end" font-size="11" font-weight="600" fill="#2563EB" opacity="0.82">prepare_turn / Overflow / /compact</text></g>
+  <g id="lane-M3" class="diagram-el" data-el-id="M3"><rect x="32" y="592" width="1824" height="230" rx="18" fill="#FAF7FF" stroke="#C4B5FD" stroke-width="1.4"/><rect x="32" y="592" width="7" height="230" rx="3.5" fill="#7C3AED" opacity="0.85"/><text x="54" y="619" font-size="14" font-weight="800" fill="#5B21B6">3 階段壓縮管線 (Compaction Pipeline)</text><text x="1838" y="618" text-anchor="end" font-size="11" font-weight="600" fill="#7C3AED" opacity="0.82">ToolOutputClearer → Sidecar → LLMSummarizer</text></g>
+  <g id="lane-M4" class="diagram-el" data-el-id="M4"><rect x="32" y="850" width="1824" height="218" rx="18" fill="#ECFDF5" stroke="#0F766E" stroke-width="1.6" stroke-dasharray="7,5"/><rect x="32" y="850" width="7" height="218" rx="3.5" fill="#0F766E" opacity="0.85"/><text x="54" y="877" font-size="14" font-weight="800" fill="#0F766E">Memory 寫入與定期整併 (Extract &amp; Consolidate)</text><text x="1838" y="876" text-anchor="end" font-size="11" font-weight="600" fill="#0F766E" opacity="0.82">memory_extract.py・CAS .hashes.json・防注入</text></g>
+  <g id="edge-edge-0" class="diagram-el" data-el-id="edge-0"><path d="M 364,213 L 450,213" fill="none" stroke="#64748B" stroke-width="1.9" stroke-linejoin="round" marker-end="url(#arr-sync)"/></g>
+  <g id="edge-edge-1" class="diagram-el" data-el-id="edge-1"><path d="M 670,213 L 770,213" fill="none" stroke="#2563EB" stroke-width="1.9" stroke-linejoin="round" marker-end="url(#arr-infer)"/><rect x="668.5" y="183.0" width="103" height="20" rx="7" fill="#EFF6FF" fill-opacity="0.98" stroke="#2563EB" stroke-width="1.3"/><text x="720" y="197.8" text-anchor="middle" font-size="10.6" font-weight="700" fill="#2563EB">keyword / llm</text></g>
+  <g id="edge-edge-2" class="diagram-el" data-el-id="edge-2"><path d="M 1130,213 L 1230,213" fill="none" stroke="#64748B" stroke-width="1.9" stroke-linejoin="round" marker-end="url(#arr-sync)"/></g>
+  <g id="edge-edge-3" class="diagram-el" data-el-id="edge-3"><path d="M 560,265 L 560,292 L 1410,292 L 1410,254" fill="none" stroke="#64748B" stroke-width="1.9" stroke-linejoin="round" marker-end="url(#arr-sync)"/><rect x="876.0" y="281.0" width="208" height="20" rx="7" fill="#FFFFFF" fill-opacity="0.98" stroke="#CBD5E1" stroke-width="1.3"/><text x="980" y="295.8" text-anchor="middle" font-size="10.6" font-weight="700" fill="#64748B">index_only（預設：僅用靜態索引）</text></g>
+  <g id="edge-edge-4" class="diagram-el" data-el-id="edge-4"><path d="M 354,452 L 440,452" fill="none" stroke="#64748B" stroke-width="1.9" stroke-linejoin="round" marker-end="url(#arr-sync)"/></g>
+  <g id="edge-edge-5" class="diagram-el" data-el-id="edge-5"><path d="M 680,452 L 780,452" fill="none" stroke="#059669" stroke-width="1.9" stroke-linejoin="round" stroke-dasharray="6,4" marker-end="url(#arr-dispatch)"/><rect x="708.0" y="441.0" width="44" height="20" rx="7" fill="#ECFDF5" fill-opacity="0.98" stroke="#059669" stroke-width="1.3"/><text x="730" y="455.8" text-anchor="middle" font-size="10.6" font-weight="700" fill="#059669">No</text></g>
+  <g id="edge-edge-6" class="diagram-el" data-el-id="edge-6"><path d="M 560,504 L 560,532 L 1400,532 L 1400,486" fill="none" stroke="#B91C1C" stroke-width="1.9" stroke-linejoin="round" marker-end="url(#arr-artifact)"/><rect x="679.0" y="521.0" width="162" height="20" rx="7" fill="#FEF2F2" fill-opacity="0.98" stroke="#DC2626" stroke-width="1.3"/><text x="760" y="535.8" text-anchor="middle" font-size="10.6" font-weight="700" fill="#B91C1C">Yes（非強制壓縮直接跳過）</text></g>
+  <g id="edge-edge-7" class="diagram-el" data-el-id="edge-7"><path d="M 970,494 L 970,578 L 380,578 L 380,656" fill="none" stroke="#2563EB" stroke-width="1.9" stroke-linejoin="round" marker-end="url(#arr-infer)"/><rect x="627.5" y="567.0" width="85" height="20" rx="7" fill="#EFF6FF" fill-opacity="0.98" stroke="#2563EB" stroke-width="1.3"/><text x="670" y="581.8" text-anchor="middle" font-size="10.6" font-weight="700" fill="#2563EB">進入壓縮管線</text></g>
+  <g id="edge-edge-8" class="diagram-el" data-el-id="edge-8"><path d="M 424,700 L 510,700" fill="none" stroke="#059669" stroke-width="1.9" stroke-linejoin="round" stroke-dasharray="6,4" marker-end="url(#arr-dispatch)"/><rect x="432.0" y="669.0" width="70" height="20" rx="7" fill="#ECFDF5" fill-opacity="0.98" stroke="#059669" stroke-width="1.3"/><text x="467" y="683.8" text-anchor="middle" font-size="10.6" font-weight="700" fill="#059669">escalate</text></g>
+  <g id="edge-edge-9" class="diagram-el" data-el-id="edge-9"><path d="M 890,700 L 980,700" fill="none" stroke="#2563EB" stroke-width="1.9" stroke-linejoin="round" marker-end="url(#arr-infer)"/><rect x="893.0" y="669.0" width="84" height="20" rx="7" fill="#EFF6FF" fill-opacity="0.98" stroke="#2563EB" stroke-width="1.3"/><text x="935" y="683.8" text-anchor="middle" font-size="10.6" font-weight="700" fill="#2563EB">未命中/sync</text></g>
+  <g id="edge-edge-10" class="diagram-el" data-el-id="edge-10"><path d="M 1370,700 L 1460,700" fill="none" stroke="#64748B" stroke-width="1.9" stroke-linejoin="round" marker-end="url(#arr-sync)"/></g>
+  <g id="edge-edge-11" class="diagram-el" data-el-id="edge-11"><path d="M 424,956 L 510,956" fill="none" stroke="#EA580C" stroke-width="1.9" stroke-linejoin="round" stroke-dasharray="6,4" marker-end="url(#arr-async)"/></g>
+  <g id="edge-edge-12" class="diagram-el" data-el-id="edge-12"><path d="M 910,956 L 1000,956" fill="none" stroke="#64748B" stroke-width="1.9" stroke-linejoin="round" marker-end="url(#arr-sync)"/><rect x="923.5" y="945.0" width="63" height="20" rx="7" fill="#FFFFFF" fill-opacity="0.98" stroke="#CBD5E1" stroke-width="1.3"/><text x="955" y="959.8" text-anchor="middle" font-size="10.6" font-weight="700" fill="#64748B">累積主題</text></g>
+  <g id="edge-edge-13" class="diagram-el" data-el-id="edge-13"><path d="M 1400,956 L 1490,956" fill="none" stroke="#475569" stroke-width="1.9" stroke-linejoin="round" stroke-dasharray="5,4" marker-end="url(#arr-return)"/></g>
+  <g id="edge-edge-14" class="diagram-el" data-el-id="edge-14"><path d="M 970,410 L 970,392 L 1876,392 L 1876,836 L 48,836 L 48,956 L 64,956" fill="none" stroke="#EA580C" stroke-width="1.9" stroke-linejoin="round" stroke-dasharray="6,4" marker-end="url(#arr-async)"/><rect x="877.5" y="825.0" width="165" height="20" rx="7" fill="#FFF7ED" fill-opacity="0.98" stroke="#EA580C" stroke-width="1.3"/><text x="960" y="839.8" text-anchor="middle" font-size="10.6" font-weight="700" fill="#EA580C">pre_compact 觸發搶救萃取</text></g>
+  <g id="node-MR_IDX" class="diagram-el" data-el-id="MR_IDX"><path d="M 64,183 L 64,243 A 150.0,11 0 0 0 364,243 L 364,183 Z" fill="#ECFDF5" stroke="#4F46E5" stroke-width="2" filter="url(#card-shadow)"/><ellipse cx="214.0" cy="183" rx="150.0" ry="11" fill="#D1FAE5" stroke="#4F46E5" stroke-width="2"/><text x="214.0" y="212.5" text-anchor="middle" font-size="12.8" font-weight="800" fill="#0F172A">MEMORY.md 靜態索引</text><text x="214.0" y="227.3" text-anchor="middle" font-size="10.4" font-weight="500" fill="#475569">project &gt; user・上限 200 行 / 25KB</text><text x="214.0" y="240.8" text-anchor="middle" font-size="10.4" font-weight="500" fill="#475569">驗證 .hashes.json 防外部竄改</text></g>
+  <g id="node-MR_MODE" class="diagram-el" data-el-id="MR_MODE"><polygon points="560.0,161 670,213.0 560.0,265 450,213.0" fill="#FFFBEB" stroke="#D97706" stroke-width="2.1" stroke-linejoin="round" filter="url(#card-shadow)"/><text x="560.0" y="209.8" text-anchor="middle" font-size="12.2" font-weight="800" fill="#78350F">memory_recall</text><text x="560.0" y="224.8" text-anchor="middle" font-size="12.2" font-weight="800" fill="#78350F">模式？</text></g>
+  <g id="node-MR_SEL" class="diagram-el" data-el-id="MR_SEL"><rect x="770" y="172" width="360" height="82" rx="12" fill="#FFFFFF" stroke="#4F46E5" stroke-width="2" filter="url(#card-shadow)"/><rect x="782" y="196" width="34" height="34" rx="8" fill="#F5F7FF"/><g transform="translate(787,201)"><circle cx="11" cy="11" r="6.5" stroke="#4F46E5" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M16 16l4.5 4.5" stroke="#4F46E5" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g><text x="824.0" y="203.6" font-size="13.0" font-weight="700" fill="#0F172A">動態挑選相關主題記憶</text><text x="824.0" y="218.4" font-size="10.4" font-weight="500" fill="#64748B">keyword：零 LLM 關鍵字比對</text><text x="824.0" y="231.9" font-size="10.4" font-weight="500" fill="#64748B">llm：classifier 輔助模型（失敗退回 keyword）</text></g>
+  <g id="node-MR_INJ" class="diagram-el" data-el-id="MR_INJ"><rect x="1230" y="172" width="360" height="82" rx="12" fill="#FFFFFF" stroke="#4F46E5" stroke-width="2" filter="url(#card-shadow)"/><rect x="1242" y="196" width="34" height="34" rx="8" fill="#F5F7FF"/><g transform="translate(1247,201)"><path d="M9.5 4a3.5 3.5 0 0 0-3.5 3.5c0 .7.2 1.3.5 1.8A3 3 0 0 0 6 15a3.5 3.5 0 0 0 3.5 3.5h1V4h-1zM14.5 4a3.5 3.5 0 0 1 3.5 3.5c0 .7-.2 1.3-.5 1.8A3 3 0 0 1 18 15a3.5 3.5 0 0 1-3.5 3.5h-1V4h1z" stroke="#4F46E5" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g><text x="1284.0" y="203.6" font-size="13.0" font-weight="700" fill="#0F172A">注入 Turn 0 使用者訊息</text><text x="1284.0" y="218.4" font-size="10.4" font-weight="500" fill="#64748B">&lt;selected-memories&gt;（上限 12K 字元）</text><text x="1284.0" y="231.9" font-size="10.4" font-weight="500" fill="#64748B">去重已注入主題 + 中和 XML 標籤</text></g>
+  <g id="node-CP_TRIG" class="diagram-el" data-el-id="CP_TRIG"><rect x="64" y="416" width="290" height="72" rx="36.0" fill="#2563EB" stroke="#2563EB" stroke-width="2" filter="url(#card-shadow)"/><g transform="translate(82,440)"><path d="M13 2L4.5 13.5H12L11 22l8.5-11.5H12L13 2z" stroke="#FFFFFF" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g><text x="219.0" y="449.4" text-anchor="middle" font-size="13.2" font-weight="800" fill="#FFFFFF">觸發壓縮檢查</text><text x="219.0" y="464.2" text-anchor="middle" font-size="10.4" font-weight="500" fill="#DBEAFE">回合前 / Overflow(413) / /compact</text></g>
+  <g id="node-CP_BRK" class="diagram-el" data-el-id="CP_BRK"><polygon points="560.0,400 680,452.0 560.0,504 440,452.0" fill="#FFFBEB" stroke="#D97706" stroke-width="2.1" stroke-linejoin="round" filter="url(#card-shadow)"/><text x="560.0" y="448.8" text-anchor="middle" font-size="12.2" font-weight="800" fill="#78350F">自動熔斷停用？</text><text x="560.0" y="463.8" text-anchor="middle" font-size="12.2" font-weight="800" fill="#78350F">（連敗 3 次）</text></g>
+  <g id="node-CP_PRE" class="diagram-el" data-el-id="CP_PRE"><rect x="780" y="410" width="380" height="84" rx="12" fill="#FFFFFF" stroke="#2563EB" stroke-width="2" filter="url(#card-shadow)"/><rect x="792" y="435" width="34" height="34" rx="8" fill="#F3F7FF"/><g transform="translate(797,440)"><circle cx="12" cy="6" r="2.5" stroke="#2563EB" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M12 8.5V16a3 3 0 1 1-6 0v-1M12 12h6M16 10l2 2-2 2" stroke="#2563EB" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g><text x="834.0" y="442.6" font-size="13.0" font-weight="700" fill="#0F172A">壓縮前記憶搶救與 Hook</text><text x="834.0" y="457.4" font-size="10.4" font-weight="500" fill="#64748B">6s timeout 跑 pre_compact 萃取</text><text x="834.0" y="470.9" font-size="10.4" font-weight="500" fill="#64748B">接著執行 before_compact Hook</text></g>
+  <g id="node-CP_SKIP" class="diagram-el" data-el-id="CP_SKIP"><rect x="1270" y="418" width="260" height="68" rx="34.0" fill="#EFF6FF" stroke="#64748B" stroke-width="2" filter="url(#card-shadow)"/><g transform="translate(1288,440)"><circle cx="12" cy="12" r="8.5" stroke="#64748B" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M9 9l6 6M15 9l-6 6" stroke="#64748B" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g><text x="1410.0" y="449.4" text-anchor="middle" font-size="13.2" font-weight="800" fill="#0F172A">略過自動壓縮</text><text x="1410.0" y="464.2" text-anchor="middle" font-size="10.4" font-weight="500" fill="#64748B">待手動 /compact 重置</text></g>
+  <g id="node-ST1_CLR" class="diagram-el" data-el-id="ST1_CLR"><rect x="64" y="656" width="360" height="88" rx="12" fill="#FFFFFF" stroke="#7C3AED" stroke-width="2" filter="url(#card-shadow)"/><rect x="76" y="683" width="34" height="34" rx="8" fill="#FAF7FF"/><g transform="translate(81,688)"><path d="M4 5h16l-6.2 7.2V19l-3.6-1.8v-5L4 5z" stroke="#7C3AED" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g><text x="118.0" y="690.6" font-size="13.0" font-weight="700" fill="#0F172A">Stage 1：ToolOutputClearer</text><text x="118.0" y="705.4" font-size="10.4" font-weight="500" fill="#64748B">72%~85% 清除舊輸出為 Context Pointer</text><text x="118.0" y="718.9" font-size="10.4" font-weight="500" fill="#64748B">回收不足則放棄修改，保護 KV Cache</text></g>
+  <g id="node-ST2_SIDE" class="diagram-el" data-el-id="ST2_SIDE"><rect x="510" y="656" width="380" height="88" rx="10" fill="#FFFFFF" stroke="#7C3AED" stroke-width="2" filter="url(#card-shadow)"/><line x1="522" y1="656" x2="522" y2="744" stroke="#7C3AED" stroke-width="1.6"/><line x1="878" y1="656" x2="878" y2="744" stroke="#7C3AED" stroke-width="1.6"/><rect x="530" y="684" width="32" height="32" rx="8" fill="#FAF7FF"/><g transform="translate(534,688)"><path d="M12 3l2.2 6.2L20.5 11.5l-6.3 2.3L12 20l-2.2-6.2L3.5 11.5l6.3-2.3L12 3z" stroke="#7C3AED" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g><text x="568.0" y="690.5" font-size="12.8" font-weight="700" fill="#0F172A">Stage 2：SidecarSummarizer</text><text x="568.0" y="705.3" font-size="10.4" font-weight="500" fill="#64748B">precompute_at 背景預算 9 段摘要</text><text x="568.0" y="718.8" font-size="10.4" font-weight="500" fill="#64748B">達門檻核對雜湊直接 _swap 熱切換</text></g>
+  <g id="node-ST3_LLM" class="diagram-el" data-el-id="ST3_LLM"><rect x="980" y="656" width="390" height="88" rx="12" fill="#FFFFFF" stroke="#7C3AED" stroke-width="2" filter="url(#card-shadow)"/><rect x="992" y="683" width="34" height="34" rx="8" fill="#FAF7FF"/><g transform="translate(997,688)"><path d="M4 14h6v6M20 10h-6V4M14 10l6-6M10 14l-6 6" stroke="#7C3AED" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g><text x="1034.0" y="690.6" font-size="13.0" font-weight="700" fill="#0F172A">Stage 3：LLMSummarizer</text><text x="1034.0" y="705.4" font-size="10.4" font-weight="500" fill="#64748B">優先主前綴摘要命中 KV Cache</text><text x="1034.0" y="718.9" font-size="10.4" font-weight="500" fill="#64748B">失敗降級冷摘要；Overflow 保留 tail</text></g>
+  <g id="node-ST_GUARD" class="diagram-el" data-el-id="ST_GUARD"><polygon points="1580.0,648 1700,700.0 1580.0,752 1460,700.0" fill="#FFFBEB" stroke="#D97706" stroke-width="2.1" stroke-linejoin="round" filter="url(#card-shadow)"/><text x="1580.0" y="696.8" text-anchor="middle" font-size="12.2" font-weight="800" fill="#78350F">Refill Thrash</text><text x="1580.0" y="711.8" text-anchor="middle" font-size="12.2" font-weight="800" fill="#78350F">連續 ≥ 3 次？</text></g>
+  <g id="node-MW_TRIG" class="diagram-el" data-el-id="MW_TRIG"><rect x="64" y="914" width="360" height="84" rx="12" fill="#FFFFFF" stroke="#0F766E" stroke-width="2" filter="url(#card-shadow)"/><rect x="76" y="939" width="34" height="34" rx="8" fill="#ECFDF5"/><g transform="translate(81,944)"><path d="M13 2L4.5 13.5H12L11 22l8.5-11.5H12L13 2z" stroke="#0F766E" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g><text x="118.0" y="946.6" font-size="13.0" font-weight="700" fill="#0F172A">自動記憶萃取觸發</text><text x="118.0" y="961.4" font-size="10.4" font-weight="500" fill="#64748B">turn_batch (≥3 輪背景) / pre_compact</text><text x="118.0" y="974.9" font-size="10.4" font-weight="500" fill="#64748B">session_end・略過外部工具污染片段</text></g>
+  <g id="node-MW_WRITE" class="diagram-el" data-el-id="MW_WRITE"><path d="M 510,925 L 510,987 A 200.0,11 0 0 0 910,987 L 910,925 Z" fill="#ECFDF5" stroke="#0F766E" stroke-width="2" filter="url(#card-shadow)"/><ellipse cx="710.0" cy="925" rx="200.0" ry="11" fill="#D1FAE5" stroke="#0F766E" stroke-width="2"/><text x="710.0" y="955.5" text-anchor="middle" font-size="12.8" font-weight="800" fill="#0F172A">背景 Worker 合併與 CAS 寫入</text><text x="710.0" y="970.3" text-anchor="middle" font-size="10.4" font-weight="500" fill="#475569">零工具 memory worker・防注入檢查</text><text x="710.0" y="983.8" text-anchor="middle" font-size="10.4" font-weight="500" fill="#475569">write_memory_checked() 更新 .hashes.json</text></g>
+  <g id="node-MW_CONS" class="diagram-el" data-el-id="MW_CONS"><rect x="1000" y="914" width="400" height="84" rx="10" fill="#FFFFFF" stroke="#0F766E" stroke-width="2" filter="url(#card-shadow)"/><line x1="1012" y1="914" x2="1012" y2="998" stroke="#0F766E" stroke-width="1.6"/><line x1="1388" y1="914" x2="1388" y2="998" stroke="#0F766E" stroke-width="1.6"/><rect x="1020" y="940" width="32" height="32" rx="8" fill="#ECFDF5"/><g transform="translate(1024,944)"><path d="M12 3L3 8l9 5 9-5-9-5zM3 13l9 5 9-5M3 17.5l9 5 9-5" stroke="#0F766E" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g><text x="1058.0" y="946.5" font-size="12.8" font-weight="700" fill="#0F172A">啟動期定期整併 (Consolidation)</text><text x="1058.0" y="961.3" font-size="10.4" font-weight="500" fill="#64748B">≥20 主題或索引 ≥60% 且 ≥24h / 5 sessions</text><text x="1058.0" y="974.8" font-size="10.4" font-weight="500" fill="#64748B">.consolidation.lock 跨程序去重與清理</text></g>
+  <g id="node-MW_NOTICE" class="diagram-el" data-el-id="MW_NOTICE"><rect x="1490" y="922" width="310" height="68" rx="34.0" fill="#0F766E" stroke="#0F766E" stroke-width="2" filter="url(#card-shadow)"/><g transform="translate(1508,944)"><circle cx="12" cy="12" r="8.5" stroke="#FFFFFF" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M8.5 12.3l2.3 2.3 4.7-5" stroke="#FFFFFF" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g><text x="1655.0" y="953.4" text-anchor="middle" font-size="13.2" font-weight="800" fill="#FFFFFF">寫入完成並通知下輪</text><text x="1655.0" y="968.2" text-anchor="middle" font-size="10.4" font-weight="500" fill="#DBEAFE">下輪 Turn 0 注入 &lt;memory-extracted&gt;</text></g>
+  <g id="footer-legend">
+    <rect x="32" y="1096" width="1856" height="54" rx="14" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1.2"/>
+    <text x="52" y="1127.5" font-size="12" font-weight="800" fill="#0F172A">節點語意：</text>
+    <rect x="132" y="1112" width="44" height="22" rx="11" fill="#2563EB" stroke="#2563EB" stroke-width="1.2"/><text x="154.0" y="1127" text-anchor="middle" font-size="10.2" font-weight="800" fill="#FFFFFF">起訖</text><text x="184" y="1127.5" font-size="11.2" font-weight="600" fill="#475569">入口／終止節點</text><rect x="289" y="1112" width="44" height="22" rx="11" fill="#FEF3C7" stroke="#D97706" stroke-width="1.2"/><text x="311.0" y="1127" text-anchor="middle" font-size="10.2" font-weight="800" fill="#92400E">判斷</text><text x="341" y="1127.5" font-size="11.2" font-weight="600" fill="#475569">條件分支菱形</text><rect x="434" y="1112" width="44" height="22" rx="11" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.2"/><text x="456.0" y="1127" text-anchor="middle" font-size="10.2" font-weight="800" fill="#1E40AF">處理</text><text x="486" y="1127.5" font-size="11.2" font-weight="600" fill="#475569">處理步驟／子模組</text><rect x="603" y="1112" width="44" height="22" rx="11" fill="#ECFDF5" stroke="#0F766E" stroke-width="1.2"/><text x="625.0" y="1127" text-anchor="middle" font-size="10.2" font-weight="800" fill="#0F766E">儲存</text><text x="655" y="1127.5" font-size="11.2" font-weight="600" fill="#475569">持久化／外部狀態</text>
+    <line x1="780" y1="1108" x2="780" y2="1138" stroke="#CBD5E1" stroke-width="1.2"/>
+    <text x="796" y="1127.5" font-size="12" font-weight="800" fill="#0F172A">連線語意：</text>
+    <line x1="870" y1="1123" x2="900" y2="1123" stroke="#64748B" stroke-width="2.2" marker-end="url(#arr-sync)"/><text x="908" y="1127.5" font-size="11.2" font-weight="700" fill="#64748B">同步 API／讀寫／人工操作</text><line x1="1070" y1="1123" x2="1100" y2="1123" stroke="#EA580C" stroke-width="2.2" stroke-dasharray="6,4" marker-end="url(#arr-async)"/><text x="1108" y="1127.5" font-size="11.2" font-weight="700" fill="#EA580C">非同步資料流／萃取傳輸</text><line x1="1270" y1="1123" x2="1300" y2="1123" stroke="#2563EB" stroke-width="2.2" marker-end="url(#arr-infer)"/><text x="1308" y="1127.5" font-size="11.2" font-weight="700" fill="#2563EB">即時推論／核心輸出結果</text><line x1="1470" y1="1123" x2="1500" y2="1123" stroke="#059669" stroke-width="2.2" stroke-dasharray="6,4" marker-end="url(#arr-dispatch)"/><text x="1508" y="1127.5" font-size="11.2" font-weight="700" fill="#059669">任務派工／快照／版本部署</text><line x1="1670" y1="1123" x2="1700" y2="1123" stroke="#B91C1C" stroke-width="2.2" marker-end="url(#arr-artifact)"/><text x="1708" y="1127.5" font-size="11.2" font-weight="700" fill="#B91C1C">拒絕／錯誤／建置交付</text>
+  </g>
+</svg>
+</template>
+<template id="tpl-1-dark"><svg xmlns="http://www.w3.org/2000/svg" width="1920" height="1172" viewBox="0 0 1920 1172">
+  <style>
+    text { font-family: 'Inter', 'Noto Sans TC', 'Microsoft JhengHei', 'PingFang TC', -apple-system, BlinkMacSystemFont, sans-serif; }
+  </style>
+  <defs>
+    <filter id="card-shadow" x="-8%" y="-8%" width="116%" height="124%">
+      <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#020617" flood-opacity="0.42"/>
+    </filter>
+    <filter id="hub-shadow" x="-6%" y="-6%" width="112%" height="116%">
+      <feDropShadow dx="0" dy="4" stdDeviation="8" flood-color="#3B82F6" flood-opacity="0.28"/>
+    </filter>
+    <marker id="arr-sync" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#CBD5E1"/></marker><marker id="arr-async" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#FB923C"/></marker><marker id="arr-infer" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#60A5FA"/></marker><marker id="arr-dispatch" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#34D399"/></marker><marker id="arr-artifact" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#F87171"/></marker><marker id="arr-return" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#94A3B8"/></marker>
+  </defs>
+  <rect width="1920" height="1172" fill="#0F1419"/>
+  <g id="header">
+    <rect x="32" y="24" width="44" height="44" rx="12" fill="#172554" stroke="#60A5FA" stroke-width="1.2"/><g transform="translate(42,34)"><path d="M4 14h6v6M20 10h-6V4M14 10l6-6M10 14l-6 6" stroke="#60A5FA" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g>
+    <text x="90" y="45" font-size="24" font-weight="800" fill="#F8FAFC">Penna Context 壓縮管線與 Memory 讀寫生命週期</text>
+    <text x="90" y="69" font-size="13.8" font-weight="600" fill="#CBD5E1">Turn 0 記憶召回・3 階段壓縮（KV Cache 保護＋Sidecar 熱切換）・CAS 萃取與整併</text>
+    <rect x="1242" y="18" width="646" height="62" rx="16" fill="#111827" stroke="#334155" stroke-width="1.2"/>
+    <rect x="1258" y="30" width="150" height="38" rx="19" fill="#1E293B" stroke="#4F46E5" stroke-width="1.5"/><circle cx="1278" cy="49" r="11" fill="#4F46E5"/><text x="1278" y="53.2" text-anchor="middle" font-size="11.2" font-weight="800" fill="#FFFFFF">1</text><text x="1295" y="53.3" font-size="12.2" font-weight="700" fill="#F8FAFC">Memory 讀取召回</text>
+    <line x1="1410" y1="49" x2="1421" y2="49" stroke="#94A3B8" stroke-width="1.6" marker-end="url(#arr-sync)"/>
+    <rect x="1424" y="30" width="138" height="38" rx="19" fill="#1E293B" stroke="#2563EB" stroke-width="1.5"/><circle cx="1444" cy="49" r="11" fill="#2563EB"/><text x="1444" y="53.2" text-anchor="middle" font-size="11.2" font-weight="800" fill="#FFFFFF">2</text><text x="1461" y="53.3" font-size="12.2" font-weight="700" fill="#F8FAFC">壓縮觸發與熔斷</text>
+    <line x1="1564" y1="49" x2="1575" y2="49" stroke="#94A3B8" stroke-width="1.6" marker-end="url(#arr-sync)"/>
+    <rect x="1578" y="30" width="140" height="38" rx="19" fill="#1E293B" stroke="#7C3AED" stroke-width="1.5"/><circle cx="1598" cy="49" r="11" fill="#7C3AED"/><text x="1598" y="53.2" text-anchor="middle" font-size="11.2" font-weight="800" fill="#FFFFFF">3</text><text x="1615" y="53.3" font-size="12.2" font-weight="700" fill="#F8FAFC">3 階段壓縮管線</text>
+    <line x1="1720" y1="49" x2="1731" y2="49" stroke="#94A3B8" stroke-width="1.6" marker-end="url(#arr-sync)"/>
+    <rect x="1734" y="30" width="138" height="38" rx="19" fill="#1E293B" stroke="#0F766E" stroke-width="1.5"/><circle cx="1754" cy="49" r="11" fill="#0F766E"/><text x="1754" y="53.2" text-anchor="middle" font-size="11.2" font-weight="800" fill="#FFFFFF">4</text><text x="1771" y="53.3" font-size="12.2" font-weight="700" fill="#F8FAFC">記憶萃取與整併</text>
+  </g>
+  <g id="lane-M1" class="diagram-el" data-el-id="M1"><rect x="32" y="110" width="1824" height="210" rx="18" fill="#171B2E" stroke="#6366F1" stroke-width="1.4"/><rect x="32" y="110" width="7" height="210" rx="3.5" fill="#818CF8" opacity="0.85"/><text x="54" y="137" font-size="14" font-weight="800" fill="#FFFFFF">Memory 讀取路徑 (Recall)</text><text x="1838" y="136" text-anchor="end" font-size="11" font-weight="600" fill="#CBD5E1" opacity="0.92">System Prompt + Turn 0 動態召回</text></g>
+  <g id="lane-M2" class="diagram-el" data-el-id="M2"><rect x="32" y="348" width="1824" height="216" rx="18" fill="#142038" stroke="#3B82F6" stroke-width="1.4"/><rect x="32" y="348" width="7" height="216" rx="3.5" fill="#60A5FA" opacity="0.85"/><text x="54" y="375" font-size="14" font-weight="800" fill="#FFFFFF">Context 壓縮觸發與前處理</text><text x="1838" y="374" text-anchor="end" font-size="11" font-weight="600" fill="#CBD5E1" opacity="0.92">prepare_turn / Overflow / /compact</text></g>
+  <g id="lane-M3" class="diagram-el" data-el-id="M3"><rect x="32" y="592" width="1824" height="230" rx="18" fill="#1D1830" stroke="#8B5CF6" stroke-width="1.4"/><rect x="32" y="592" width="7" height="230" rx="3.5" fill="#A78BFA" opacity="0.85"/><text x="54" y="619" font-size="14" font-weight="800" fill="#FFFFFF">3 階段壓縮管線 (Compaction Pipeline)</text><text x="1838" y="618" text-anchor="end" font-size="11" font-weight="600" fill="#CBD5E1" opacity="0.92">ToolOutputClearer → Sidecar → LLMSummarizer</text></g>
+  <g id="lane-M4" class="diagram-el" data-el-id="M4"><rect x="32" y="850" width="1824" height="218" rx="18" fill="#122328" stroke="#14B8A6" stroke-width="1.6" stroke-dasharray="7,5"/><rect x="32" y="850" width="7" height="218" rx="3.5" fill="#2DD4BF" opacity="0.85"/><text x="54" y="877" font-size="14" font-weight="800" fill="#FFFFFF">Memory 寫入與定期整併 (Extract &amp; Consolidate)</text><text x="1838" y="876" text-anchor="end" font-size="11" font-weight="600" fill="#CBD5E1" opacity="0.92">memory_extract.py・CAS .hashes.json・防注入</text></g>
+  <g id="edge-edge-0" class="diagram-el" data-el-id="edge-0"><path d="M 364,213 L 450,213" fill="none" stroke="#CBD5E1" stroke-width="2.2" stroke-linejoin="round" marker-end="url(#arr-sync)"/></g>
+  <g id="edge-edge-1" class="diagram-el" data-el-id="edge-1"><path d="M 670,213 L 770,213" fill="none" stroke="#60A5FA" stroke-width="2.2" stroke-linejoin="round" marker-end="url(#arr-infer)"/><rect x="664.5" y="181.0" width="111" height="24" rx="7" fill="#172554" fill-opacity="0.98" stroke="#60A5FA" stroke-width="1.3"/><text x="720" y="197.8" text-anchor="middle" font-size="11.8" font-weight="700" fill="#F1F5F9">keyword / llm</text></g>
+  <g id="edge-edge-2" class="diagram-el" data-el-id="edge-2"><path d="M 1130,213 L 1230,213" fill="none" stroke="#CBD5E1" stroke-width="2.2" stroke-linejoin="round" marker-end="url(#arr-sync)"/></g>
+  <g id="edge-edge-3" class="diagram-el" data-el-id="edge-3"><path d="M 560,265 L 560,292 L 1410,292 L 1410,254" fill="none" stroke="#CBD5E1" stroke-width="2.2" stroke-linejoin="round" marker-end="url(#arr-sync)"/><rect x="868.0" y="279.0" width="224" height="24" rx="7" fill="#161E2E" fill-opacity="0.98" stroke="#334155" stroke-width="1.3"/><text x="980" y="295.8" text-anchor="middle" font-size="11.8" font-weight="700" fill="#F1F5F9">index_only（預設：僅用靜態索引）</text></g>
+  <g id="edge-edge-4" class="diagram-el" data-el-id="edge-4"><path d="M 354,452 L 440,452" fill="none" stroke="#CBD5E1" stroke-width="2.2" stroke-linejoin="round" marker-end="url(#arr-sync)"/></g>
+  <g id="edge-edge-5" class="diagram-el" data-el-id="edge-5"><path d="M 680,452 L 780,452" fill="none" stroke="#34D399" stroke-width="2.2" stroke-linejoin="round" stroke-dasharray="6,4" marker-end="url(#arr-dispatch)"/><rect x="708.0" y="439.0" width="44" height="24" rx="7" fill="#064E3B" fill-opacity="0.98" stroke="#34D399" stroke-width="1.3"/><text x="730" y="455.8" text-anchor="middle" font-size="11.8" font-weight="700" fill="#F1F5F9">No</text></g>
+  <g id="edge-edge-6" class="diagram-el" data-el-id="edge-6"><path d="M 560,504 L 560,532 L 1400,532 L 1400,486" fill="none" stroke="#F87171" stroke-width="2.2" stroke-linejoin="round" marker-end="url(#arr-artifact)"/><rect x="673.5" y="519.0" width="173" height="24" rx="7" fill="#450A0A" fill-opacity="0.98" stroke="#F87171" stroke-width="1.3"/><text x="760" y="535.8" text-anchor="middle" font-size="11.8" font-weight="700" fill="#F1F5F9">Yes（非強制壓縮直接跳過）</text></g>
+  <g id="edge-edge-7" class="diagram-el" data-el-id="edge-7"><path d="M 970,494 L 970,578 L 380,578 L 380,656" fill="none" stroke="#60A5FA" stroke-width="2.2" stroke-linejoin="round" marker-end="url(#arr-infer)"/><rect x="624.5" y="565.0" width="91" height="24" rx="7" fill="#172554" fill-opacity="0.98" stroke="#60A5FA" stroke-width="1.3"/><text x="670" y="581.8" text-anchor="middle" font-size="11.8" font-weight="700" fill="#F1F5F9">進入壓縮管線</text></g>
+  <g id="edge-edge-8" class="diagram-el" data-el-id="edge-8"><path d="M 424,700 L 510,700" fill="none" stroke="#34D399" stroke-width="2.2" stroke-linejoin="round" stroke-dasharray="6,4" marker-end="url(#arr-dispatch)"/><rect x="429.5" y="667.0" width="75" height="24" rx="7" fill="#064E3B" fill-opacity="0.98" stroke="#34D399" stroke-width="1.3"/><text x="467" y="683.8" text-anchor="middle" font-size="11.8" font-weight="700" fill="#F1F5F9">escalate</text></g>
+  <g id="edge-edge-9" class="diagram-el" data-el-id="edge-9"><path d="M 890,700 L 980,700" fill="none" stroke="#60A5FA" stroke-width="2.2" stroke-linejoin="round" marker-end="url(#arr-infer)"/><rect x="890.0" y="667.0" width="90" height="24" rx="7" fill="#172554" fill-opacity="0.98" stroke="#60A5FA" stroke-width="1.3"/><text x="935" y="683.8" text-anchor="middle" font-size="11.8" font-weight="700" fill="#F1F5F9">未命中/sync</text></g>
+  <g id="edge-edge-10" class="diagram-el" data-el-id="edge-10"><path d="M 1370,700 L 1460,700" fill="none" stroke="#CBD5E1" stroke-width="2.2" stroke-linejoin="round" marker-end="url(#arr-sync)"/></g>
+  <g id="edge-edge-11" class="diagram-el" data-el-id="edge-11"><path d="M 424,956 L 510,956" fill="none" stroke="#FB923C" stroke-width="2.2" stroke-linejoin="round" stroke-dasharray="6,4" marker-end="url(#arr-async)"/></g>
+  <g id="edge-edge-12" class="diagram-el" data-el-id="edge-12"><path d="M 910,956 L 1000,956" fill="none" stroke="#CBD5E1" stroke-width="2.2" stroke-linejoin="round" marker-end="url(#arr-sync)"/><rect x="922.0" y="943.0" width="66" height="24" rx="7" fill="#161E2E" fill-opacity="0.98" stroke="#334155" stroke-width="1.3"/><text x="955" y="959.8" text-anchor="middle" font-size="11.8" font-weight="700" fill="#F1F5F9">累積主題</text></g>
+  <g id="edge-edge-13" class="diagram-el" data-el-id="edge-13"><path d="M 1400,956 L 1490,956" fill="none" stroke="#94A3B8" stroke-width="2.2" stroke-linejoin="round" stroke-dasharray="5,4" marker-end="url(#arr-return)"/></g>
+  <g id="edge-edge-14" class="diagram-el" data-el-id="edge-14"><path d="M 970,410 L 970,392 L 1876,392 L 1876,836 L 48,836 L 48,956 L 64,956" fill="none" stroke="#FB923C" stroke-width="2.2" stroke-linejoin="round" stroke-dasharray="6,4" marker-end="url(#arr-async)"/><rect x="871.5" y="823.0" width="177" height="24" rx="7" fill="#431407" fill-opacity="0.98" stroke="#FB923C" stroke-width="1.3"/><text x="960" y="839.8" text-anchor="middle" font-size="11.8" font-weight="700" fill="#F1F5F9">pre_compact 觸發搶救萃取</text></g>
+  <g id="node-MR_IDX" class="diagram-el" data-el-id="MR_IDX"><path d="M 64,183 L 64,243 A 150.0,11 0 0 0 364,243 L 364,183 Z" fill="#122328" stroke="#818CF8" stroke-width="2" filter="url(#card-shadow)"/><ellipse cx="214.0" cy="183" rx="150.0" ry="11" fill="#164E63" stroke="#818CF8" stroke-width="2"/><text x="214.0" y="212.5" text-anchor="middle" font-size="12.8" font-weight="800" fill="#F1F5F9">MEMORY.md 靜態索引</text><text x="214.0" y="227.3" text-anchor="middle" font-size="10.4" font-weight="500" fill="#94A3B8">project &gt; user・上限 200 行 / 25KB</text><text x="214.0" y="240.8" text-anchor="middle" font-size="10.4" font-weight="500" fill="#94A3B8">驗證 .hashes.json 防外部竄改</text></g>
+  <g id="node-MR_MODE" class="diagram-el" data-el-id="MR_MODE"><polygon points="560.0,161 670,213.0 560.0,265 450,213.0" fill="#261E10" stroke="#FBBF24" stroke-width="2.1" stroke-linejoin="round" filter="url(#card-shadow)"/><text x="560.0" y="209.8" text-anchor="middle" font-size="12.2" font-weight="800" fill="#FEF3C7">memory_recall</text><text x="560.0" y="224.8" text-anchor="middle" font-size="12.2" font-weight="800" fill="#FEF3C7">模式？</text></g>
+  <g id="node-MR_SEL" class="diagram-el" data-el-id="MR_SEL"><rect x="770" y="172" width="360" height="82" rx="12" fill="#1E293B" stroke="#818CF8" stroke-width="2" filter="url(#card-shadow)"/><rect x="782" y="196" width="34" height="34" rx="8" fill="#0F172A"/><g transform="translate(787,201)"><circle cx="11" cy="11" r="6.5" stroke="#818CF8" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M16 16l4.5 4.5" stroke="#818CF8" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g><text x="824.0" y="203.6" font-size="13.0" font-weight="700" fill="#F1F5F9">動態挑選相關主題記憶</text><text x="824.0" y="218.4" font-size="10.4" font-weight="500" fill="#94A3B8">keyword：零 LLM 關鍵字比對</text><text x="824.0" y="231.9" font-size="10.4" font-weight="500" fill="#94A3B8">llm：classifier 輔助模型（失敗退回 keyword）</text></g>
+  <g id="node-MR_INJ" class="diagram-el" data-el-id="MR_INJ"><rect x="1230" y="172" width="360" height="82" rx="12" fill="#1E293B" stroke="#818CF8" stroke-width="2" filter="url(#card-shadow)"/><rect x="1242" y="196" width="34" height="34" rx="8" fill="#0F172A"/><g transform="translate(1247,201)"><path d="M9.5 4a3.5 3.5 0 0 0-3.5 3.5c0 .7.2 1.3.5 1.8A3 3 0 0 0 6 15a3.5 3.5 0 0 0 3.5 3.5h1V4h-1zM14.5 4a3.5 3.5 0 0 1 3.5 3.5c0 .7-.2 1.3-.5 1.8A3 3 0 0 1 18 15a3.5 3.5 0 0 1-3.5 3.5h-1V4h1z" stroke="#818CF8" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g><text x="1284.0" y="203.6" font-size="13.0" font-weight="700" fill="#F1F5F9">注入 Turn 0 使用者訊息</text><text x="1284.0" y="218.4" font-size="10.4" font-weight="500" fill="#94A3B8">&lt;selected-memories&gt;（上限 12K 字元）</text><text x="1284.0" y="231.9" font-size="10.4" font-weight="500" fill="#94A3B8">去重已注入主題 + 中和 XML 標籤</text></g>
+  <g id="node-CP_TRIG" class="diagram-el" data-el-id="CP_TRIG"><rect x="64" y="416" width="290" height="72" rx="36.0" fill="#3B82F6" stroke="#60A5FA" stroke-width="2" filter="url(#card-shadow)"/><g transform="translate(82,440)"><path d="M13 2L4.5 13.5H12L11 22l8.5-11.5H12L13 2z" stroke="#FFFFFF" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g><text x="219.0" y="449.4" text-anchor="middle" font-size="13.2" font-weight="800" fill="#FFFFFF">觸發壓縮檢查</text><text x="219.0" y="464.2" text-anchor="middle" font-size="10.4" font-weight="500" fill="#DBEAFE">回合前 / Overflow(413) / /compact</text></g>
+  <g id="node-CP_BRK" class="diagram-el" data-el-id="CP_BRK"><polygon points="560.0,400 680,452.0 560.0,504 440,452.0" fill="#261E10" stroke="#FBBF24" stroke-width="2.1" stroke-linejoin="round" filter="url(#card-shadow)"/><text x="560.0" y="448.8" text-anchor="middle" font-size="12.2" font-weight="800" fill="#FEF3C7">自動熔斷停用？</text><text x="560.0" y="463.8" text-anchor="middle" font-size="12.2" font-weight="800" fill="#FEF3C7">（連敗 3 次）</text></g>
+  <g id="node-CP_PRE" class="diagram-el" data-el-id="CP_PRE"><rect x="780" y="410" width="380" height="84" rx="12" fill="#1E293B" stroke="#60A5FA" stroke-width="2" filter="url(#card-shadow)"/><rect x="792" y="435" width="34" height="34" rx="8" fill="#0F172A"/><g transform="translate(797,440)"><circle cx="12" cy="6" r="2.5" stroke="#60A5FA" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M12 8.5V16a3 3 0 1 1-6 0v-1M12 12h6M16 10l2 2-2 2" stroke="#60A5FA" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g><text x="834.0" y="442.6" font-size="13.0" font-weight="700" fill="#F1F5F9">壓縮前記憶搶救與 Hook</text><text x="834.0" y="457.4" font-size="10.4" font-weight="500" fill="#94A3B8">6s timeout 跑 pre_compact 萃取</text><text x="834.0" y="470.9" font-size="10.4" font-weight="500" fill="#94A3B8">接著執行 before_compact Hook</text></g>
+  <g id="node-CP_SKIP" class="diagram-el" data-el-id="CP_SKIP"><rect x="1270" y="418" width="260" height="68" rx="34.0" fill="#1E293B" stroke="#94A3B8" stroke-width="2" filter="url(#card-shadow)"/><g transform="translate(1288,440)"><circle cx="12" cy="12" r="8.5" stroke="#94A3B8" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M9 9l6 6M15 9l-6 6" stroke="#94A3B8" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g><text x="1410.0" y="449.4" text-anchor="middle" font-size="13.2" font-weight="800" fill="#F1F5F9">略過自動壓縮</text><text x="1410.0" y="464.2" text-anchor="middle" font-size="10.4" font-weight="500" fill="#94A3B8">待手動 /compact 重置</text></g>
+  <g id="node-ST1_CLR" class="diagram-el" data-el-id="ST1_CLR"><rect x="64" y="656" width="360" height="88" rx="12" fill="#1E293B" stroke="#A78BFA" stroke-width="2" filter="url(#card-shadow)"/><rect x="76" y="683" width="34" height="34" rx="8" fill="#0F172A"/><g transform="translate(81,688)"><path d="M4 5h16l-6.2 7.2V19l-3.6-1.8v-5L4 5z" stroke="#A78BFA" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g><text x="118.0" y="690.6" font-size="13.0" font-weight="700" fill="#F1F5F9">Stage 1：ToolOutputClearer</text><text x="118.0" y="705.4" font-size="10.4" font-weight="500" fill="#94A3B8">72%~85% 清除舊輸出為 Context Pointer</text><text x="118.0" y="718.9" font-size="10.4" font-weight="500" fill="#94A3B8">回收不足則放棄修改，保護 KV Cache</text></g>
+  <g id="node-ST2_SIDE" class="diagram-el" data-el-id="ST2_SIDE"><rect x="510" y="656" width="380" height="88" rx="10" fill="#161E2E" stroke="#A78BFA" stroke-width="2" filter="url(#card-shadow)"/><line x1="522" y1="656" x2="522" y2="744" stroke="#A78BFA" stroke-width="1.6"/><line x1="878" y1="656" x2="878" y2="744" stroke="#A78BFA" stroke-width="1.6"/><rect x="530" y="684" width="32" height="32" rx="8" fill="#0F172A"/><g transform="translate(534,688)"><path d="M12 3l2.2 6.2L20.5 11.5l-6.3 2.3L12 20l-2.2-6.2L3.5 11.5l6.3-2.3L12 3z" stroke="#A78BFA" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g><text x="568.0" y="690.5" font-size="12.8" font-weight="700" fill="#F1F5F9">Stage 2：SidecarSummarizer</text><text x="568.0" y="705.3" font-size="10.4" font-weight="500" fill="#94A3B8">precompute_at 背景預算 9 段摘要</text><text x="568.0" y="718.8" font-size="10.4" font-weight="500" fill="#94A3B8">達門檻核對雜湊直接 _swap 熱切換</text></g>
+  <g id="node-ST3_LLM" class="diagram-el" data-el-id="ST3_LLM"><rect x="980" y="656" width="390" height="88" rx="12" fill="#1E293B" stroke="#A78BFA" stroke-width="2" filter="url(#card-shadow)"/><rect x="992" y="683" width="34" height="34" rx="8" fill="#0F172A"/><g transform="translate(997,688)"><path d="M4 14h6v6M20 10h-6V4M14 10l6-6M10 14l-6 6" stroke="#A78BFA" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g><text x="1034.0" y="690.6" font-size="13.0" font-weight="700" fill="#F1F5F9">Stage 3：LLMSummarizer</text><text x="1034.0" y="705.4" font-size="10.4" font-weight="500" fill="#94A3B8">優先主前綴摘要命中 KV Cache</text><text x="1034.0" y="718.9" font-size="10.4" font-weight="500" fill="#94A3B8">失敗降級冷摘要；Overflow 保留 tail</text></g>
+  <g id="node-ST_GUARD" class="diagram-el" data-el-id="ST_GUARD"><polygon points="1580.0,648 1700,700.0 1580.0,752 1460,700.0" fill="#261E10" stroke="#FBBF24" stroke-width="2.1" stroke-linejoin="round" filter="url(#card-shadow)"/><text x="1580.0" y="696.8" text-anchor="middle" font-size="12.2" font-weight="800" fill="#FEF3C7">Refill Thrash</text><text x="1580.0" y="711.8" text-anchor="middle" font-size="12.2" font-weight="800" fill="#FEF3C7">連續 ≥ 3 次？</text></g>
+  <g id="node-MW_TRIG" class="diagram-el" data-el-id="MW_TRIG"><rect x="64" y="914" width="360" height="84" rx="12" fill="#1E293B" stroke="#2DD4BF" stroke-width="2" filter="url(#card-shadow)"/><rect x="76" y="939" width="34" height="34" rx="8" fill="#0F172A"/><g transform="translate(81,944)"><path d="M13 2L4.5 13.5H12L11 22l8.5-11.5H12L13 2z" stroke="#2DD4BF" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g><text x="118.0" y="946.6" font-size="13.0" font-weight="700" fill="#F1F5F9">自動記憶萃取觸發</text><text x="118.0" y="961.4" font-size="10.4" font-weight="500" fill="#94A3B8">turn_batch (≥3 輪背景) / pre_compact</text><text x="118.0" y="974.9" font-size="10.4" font-weight="500" fill="#94A3B8">session_end・略過外部工具污染片段</text></g>
+  <g id="node-MW_WRITE" class="diagram-el" data-el-id="MW_WRITE"><path d="M 510,925 L 510,987 A 200.0,11 0 0 0 910,987 L 910,925 Z" fill="#122328" stroke="#2DD4BF" stroke-width="2" filter="url(#card-shadow)"/><ellipse cx="710.0" cy="925" rx="200.0" ry="11" fill="#164E63" stroke="#2DD4BF" stroke-width="2"/><text x="710.0" y="955.5" text-anchor="middle" font-size="12.8" font-weight="800" fill="#F1F5F9">背景 Worker 合併與 CAS 寫入</text><text x="710.0" y="970.3" text-anchor="middle" font-size="10.4" font-weight="500" fill="#94A3B8">零工具 memory worker・防注入檢查</text><text x="710.0" y="983.8" text-anchor="middle" font-size="10.4" font-weight="500" fill="#94A3B8">write_memory_checked() 更新 .hashes.json</text></g>
+  <g id="node-MW_CONS" class="diagram-el" data-el-id="MW_CONS"><rect x="1000" y="914" width="400" height="84" rx="10" fill="#161E2E" stroke="#2DD4BF" stroke-width="2" filter="url(#card-shadow)"/><line x1="1012" y1="914" x2="1012" y2="998" stroke="#2DD4BF" stroke-width="1.6"/><line x1="1388" y1="914" x2="1388" y2="998" stroke="#2DD4BF" stroke-width="1.6"/><rect x="1020" y="940" width="32" height="32" rx="8" fill="#0F172A"/><g transform="translate(1024,944)"><path d="M12 3L3 8l9 5 9-5-9-5zM3 13l9 5 9-5M3 17.5l9 5 9-5" stroke="#2DD4BF" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g><text x="1058.0" y="946.5" font-size="12.8" font-weight="700" fill="#F1F5F9">啟動期定期整併 (Consolidation)</text><text x="1058.0" y="961.3" font-size="10.4" font-weight="500" fill="#94A3B8">≥20 主題或索引 ≥60% 且 ≥24h / 5 sessions</text><text x="1058.0" y="974.8" font-size="10.4" font-weight="500" fill="#94A3B8">.consolidation.lock 跨程序去重與清理</text></g>
+  <g id="node-MW_NOTICE" class="diagram-el" data-el-id="MW_NOTICE"><rect x="1490" y="922" width="310" height="68" rx="34.0" fill="#14B8A6" stroke="#2DD4BF" stroke-width="2" filter="url(#card-shadow)"/><g transform="translate(1508,944)"><circle cx="12" cy="12" r="8.5" stroke="#FFFFFF" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M8.5 12.3l2.3 2.3 4.7-5" stroke="#FFFFFF" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g><text x="1655.0" y="953.4" text-anchor="middle" font-size="13.2" font-weight="800" fill="#FFFFFF">寫入完成並通知下輪</text><text x="1655.0" y="968.2" text-anchor="middle" font-size="10.4" font-weight="500" fill="#DBEAFE">下輪 Turn 0 注入 &lt;memory-extracted&gt;</text></g>
+  <g id="footer-legend">
+    <rect x="32" y="1096" width="1856" height="54" rx="14" fill="#161C26" stroke="#3B4C66" stroke-width="1.2"/>
+    <text x="52" y="1127.5" font-size="13" font-weight="800" fill="#FFFFFF">節點語意：</text>
+    <rect x="136" y="1112" width="44" height="22" rx="11" fill="#2563EB" stroke="#60A5FA" stroke-width="1.2"/><text x="158.0" y="1127" text-anchor="middle" font-size="10.8" font-weight="800" fill="#FFFFFF">起訖</text><text x="188" y="1127.5" font-size="12.2" font-weight="600" fill="#F1F5F9">入口／終止節點</text><rect x="293" y="1112" width="44" height="22" rx="11" fill="#261E10" stroke="#FBBF24" stroke-width="1.2"/><text x="315.0" y="1127" text-anchor="middle" font-size="10.8" font-weight="800" fill="#FDE68A">判斷</text><text x="345" y="1127.5" font-size="12.2" font-weight="600" fill="#F1F5F9">條件分支菱形</text><rect x="438" y="1112" width="44" height="22" rx="11" fill="#1E293B" stroke="#60A5FA" stroke-width="1.2"/><text x="460.0" y="1127" text-anchor="middle" font-size="10.8" font-weight="800" fill="#F1F5F9">處理</text><text x="490" y="1127.5" font-size="12.2" font-weight="600" fill="#F1F5F9">處理步驟／子模組</text><rect x="607" y="1112" width="44" height="22" rx="11" fill="#122328" stroke="#2DD4BF" stroke-width="1.2"/><text x="629.0" y="1127" text-anchor="middle" font-size="10.8" font-weight="800" fill="#99F6E4">儲存</text><text x="659" y="1127.5" font-size="12.2" font-weight="600" fill="#F1F5F9">持久化／外部狀態</text>
+    <line x1="782" y1="1108" x2="782" y2="1138" stroke="#475569" stroke-width="1.2"/>
+    <text x="798" y="1127.5" font-size="13" font-weight="800" fill="#FFFFFF">連線語意：</text>
+    <line x1="877" y1="1123" x2="907" y2="1123" stroke="#CBD5E1" stroke-width="2.6" marker-end="url(#arr-sync)"/><text x="915" y="1127.5" font-size="12.2" font-weight="700" fill="#F8FAFC">Sync API / Read-Write</text><line x1="1076" y1="1123" x2="1106" y2="1123" stroke="#FB923C" stroke-width="2.6" stroke-dasharray="6,4" marker-end="url(#arr-async)"/><text x="1114" y="1127.5" font-size="12.2" font-weight="700" fill="#F8FAFC">Async Stream / Lazy Load</text><line x1="1275" y1="1123" x2="1305" y2="1123" stroke="#60A5FA" stroke-width="2.6" marker-end="url(#arr-infer)"/><text x="1313" y="1127.5" font-size="12.2" font-weight="700" fill="#F8FAFC">Core Routing / Inference</text><line x1="1474" y1="1123" x2="1504" y2="1123" stroke="#34D399" stroke-width="2.6" stroke-dasharray="6,4" marker-end="url(#arr-dispatch)"/><text x="1512" y="1127.5" font-size="12.2" font-weight="700" fill="#F8FAFC">Dispatch / Subagent Call</text><line x1="1673" y1="1123" x2="1703" y2="1123" stroke="#F87171" stroke-width="2.6" marker-end="url(#arr-artifact)"/><text x="1711" y="1127.5" font-size="12.2" font-weight="700" fill="#F8FAFC">Error / Reject / Artifact</text>
+  </g>
+</svg>
+</template>
+<script id="suite-meta" type="application/json">[{"id": "sub-01-fg-bg", "tabLabel": "Penna 子代理前景 vs 背景執行與回傳機制", "title": "Penna 子代理前景 vs 背景執行與回傳機制", "subtitle": "Agent Tool・spawn_child() 隔離・Foreground 同步串流 vs Background 非同步通知", "diagramType": "flowchart", "defaultTheme": "light", "w": 1920, "h": 1168, "slug": "sub-01-fg-bg", "elements": [{"id": "L1", "kind": "lane", "subkind": "", "title": "主代理觸發與隔離建構", "sub": "Agent Tool / spawn_child()", "badge": "", "parent": "", "source": ["src/penna/runtime/subagent.py:1140", "src/penna/runtime/agent.py:1038"], "notes": "Agent 工具禁止串流搶跑（NO_EARLY_LAUNCH），並依 subagent_type 解析內建或自訂代理定義。", "connections": {"in": [], "out": []}}, {"id": "L2", "kind": "lane", "subkind": "", "title": "前景同步路徑 (Foreground)", "sub": "background=False・主代理等待結果", "badge": "", "parent": "", "source": ["src/penna/runtime/subagent.py:1014", "src/penna/runtime/executor.py:811"], "notes": "主對話卡住等子代理跑完，事件即時串流到 TUI，但可中途 promote_to_bg() 轉背景。", "connections": {"in": [], "out": []}}, {"id": "L3", "kind": "lane", "subkind": "", "title": "背景非同步路徑 (Background・預設)", "sub": "background=True・主代理不阻塞", "badge": "", "parent": "", "source": ["src/penna/runtime/subagent.py:884", "src/penna/task/runner.py:202"], "notes": "立即回傳 task_id 讓主代理繼續工作；遇 ask 權限排入 BackgroundPermissionQueue。", "connections": {"in": [], "out": []}}, {"id": "L4", "kind": "lane", "subkind": "", "title": "收尾、清理與回傳主對話", "sub": "Wrap-Up / Partial Handoff / Inject", "badge": "", "parent": "", "source": ["src/penna/runtime/subagent.py:310", "src/penna/runtime/loop.py:311"], "notes": "前景直接回傳 role=tool；背景透過下輪 inject_turn_inputs() 或 IdleWake 注入主對話。", "connections": {"in": [], "out": []}}, {"id": "S_START", "kind": "node", "subkind": "start", "title": "呼叫 Agent 工具", "sub": "禁止 Early-Launch", "badge": "", "parent": "L1", "source": ["src/penna/runtime/executor.py:27", "src/penna/runtime/subagent.py:1582"], "notes": "", "connections": {"in": [], "out": [{"id": "S_SPAWN", "label": "sync", "via": "edge-0"}]}}, {"id": "S_SPAWN", "kind": "node", "subkind": "process", "title": "spawn_child() 建立隔離子代理", "sub": "獨立子 WAL・權限天花板・強制 sync\n共享根預算・可選 Git Worktree", "badge": "", "parent": "L1", "source": ["src/penna/runtime/agent.py:1038", "src/penna/runtime/subagent.py:53", "src/penna/runtime/agent.py:900"], "notes": "子代理權限不可寬於父代理，用量與 Token 預算透過 outer_ledger 即時上捲。", "connections": {"in": [{"id": "S_START", "label": "sync", "via": "edge-0"}], "out": [{"id": "D_MODE", "label": "sync", "via": "edge-1"}]}}, {"id": "D_MODE", "kind": "node", "subkind": "decision", "title": "background\n模式？", "sub": "", "badge": "", "parent": "L1", "source": ["src/penna/runtime/subagent.py:1266"], "notes": "預設為 True（背景）；顯式指定 background=False 才走前景。", "connections": {"in": [{"id": "S_SPAWN", "label": "sync", "via": "edge-1"}], "out": [{"id": "FG_RUN", "label": "False（前景同步）", "via": "edge-2"}, {"id": "BG_LAUNCH", "label": "True（背景預設）", "via": "edge-3"}]}}, {"id": "S_NOTE_ISO", "kind": "node", "subkind": "note", "title": "無論前景或背景：皆跑同一套 query() / TurnRunner 並向 AgentRegistry 報備狀態\n差別在於「主代理是否等待」、「事件/權限怎麼送」、「結果如何回到主對話」", "sub": "", "badge": "", "parent": "L1", "source": ["src/penna/runtime/subagent.py:131", "src/penna/runtime/agent_registry.py:67"], "notes": "", "connections": {"in": [], "out": []}}, {"id": "FG_RUN", "kind": "node", "subkind": "process", "title": "主回合阻塞等待子代理執行", "sub": "EventQueue / Forwarded 即時串流進度\n直接複用主對話 can_use_tool() 詢問權限", "badge": "", "parent": "L2", "source": ["src/penna/runtime/executor.py:811", "src/penna/runtime/loop.py:1145"], "notes": "", "connections": {"in": [{"id": "D_MODE", "label": "False（前景同步）", "via": "edge-2"}], "out": [{"id": "D_PROMOTE", "label": "sync", "via": "edge-4"}]}}, {"id": "D_PROMOTE", "kind": "node", "subkind": "decision", "title": "中途切換至\n背景執行？", "sub": "", "badge": "", "parent": "L2", "source": ["src/penna/runtime/subagent.py:1014"], "notes": "", "connections": {"in": [{"id": "FG_RUN", "label": "sync", "via": "edge-4"}], "out": [{"id": "FG_RET", "label": "No", "via": "edge-5"}, {"id": "BG_EXEC", "label": "Yes（promote_to_bg）", "via": "edge-6"}]}}, {"id": "FG_RET", "kind": "node", "subkind": "process", "title": "即時回傳 ToolOutput", "sub": "直接寫入主 Session role=\"tool\"\n主代理同一輪立刻接著思考", "badge": "", "parent": "L2", "source": ["src/penna/runtime/subagent.py:1137", "src/penna/runtime/loop.py:1168"], "notes": "", "connections": {"in": [{"id": "D_PROMOTE", "label": "No", "via": "edge-5"}], "out": [{"id": "END_DONE", "label": "role=\"tool\" 直接送回主回合", "via": "edge-7"}]}}, {"id": "BG_LAUNCH", "kind": "node", "subkind": "process", "title": "交給 BackgroundTaskRunner", "sub": "立刻回傳 task_id（主代理不卡住）\n背景獨立排程執行 job()", "badge": "", "parent": "L3", "source": ["src/penna/runtime/subagent.py:884", "src/penna/task/runner.py:136"], "notes": "", "connections": {"in": [{"id": "D_MODE", "label": "True（背景預設）", "via": "edge-3"}], "out": [{"id": "BG_EXEC", "label": "dispatch", "via": "edge-8"}]}}, {"id": "BG_EXEC", "kind": "node", "subkind": "process", "title": "解耦執行與背景安全防護", "sub": "ask 權限進 BackgroundPermissionQueue\n未隔離寫入以 shared_workspace_lock() 互斥", "badge": "", "parent": "L3", "source": ["src/penna/runtime/subagent.py:468", "src/penna/runtime/subagent.py:726"], "notes": "背景子代理無法直接寫入已關閉的主回合 EventQueue，改以 emit_background_event() 上報。", "connections": {"in": [{"id": "D_PROMOTE", "label": "Yes（promote_to_bg）", "via": "edge-6"}, {"id": "BG_LAUNCH", "label": "dispatch", "via": "edge-8"}], "out": [{"id": "BG_QUEUE", "label": "async", "via": "edge-9"}]}}, {"id": "BG_QUEUE", "kind": "node", "subkind": "database", "title": "存入結果並排入通知佇列", "sub": "_notices[owner] 等待主對話領取", "badge": "", "parent": "L3", "source": ["src/penna/task/runner.py:202"], "notes": "", "connections": {"in": [{"id": "BG_EXEC", "label": "async", "via": "edge-9"}], "out": [{"id": "END_INJECT", "label": "drain(_notices)", "via": "edge-10"}]}}, {"id": "END_WRAP", "kind": "node", "subkind": "subroutine", "title": "報告封裝與防呆收尾", "sub": "max_turns 補跑無工具 run_wrapup_turn()\n異常／超預算自動產出 Partial Handoff", "badge": "", "parent": "L4", "source": ["src/penna/runtime/loop.py:970", "src/penna/runtime/subagent.py:216"], "notes": "", "connections": {"in": [], "out": [{"id": "END_CLEAN", "label": "sync", "via": "edge-11"}]}}, {"id": "END_CLEAN", "kind": "node", "subkind": "process", "title": "釋放鎖與 Worktree 清理", "sub": "歸還 slot／任務所有權・關閉子背景 shell\n乾淨且 0 commit 之 Worktree 自動刪除", "badge": "", "parent": "L4", "source": ["src/penna/runtime/subagent.py:513", "src/penna/runtime/subagent.py:776"], "notes": "", "connections": {"in": [{"id": "END_WRAP", "label": "sync", "via": "edge-11"}], "out": [{"id": "END_INJECT", "label": "完成封裝", "via": "edge-12"}]}}, {"id": "END_INJECT", "kind": "node", "subkind": "process", "title": "注入主對話 (Background 回流)", "sub": "下輪 inject_turn_inputs() 或 IdleWake\n包成 <background-task-done> 寫入 user 訊息", "badge": "", "parent": "L4", "source": ["src/penna/runtime/loop.py:311", "src/penna/cli/idle_wake.py:12"], "notes": "", "connections": {"in": [{"id": "BG_QUEUE", "label": "drain(_notices)", "via": "edge-10"}, {"id": "END_CLEAN", "label": "完成封裝", "via": "edge-12"}], "out": [{"id": "END_DONE", "label": "return", "via": "edge-13"}]}}, {"id": "END_DONE", "kind": "node", "subkind": "end", "title": "主對話吸收子代理成果", "sub": "繼續規劃或回覆使用者", "badge": "", "parent": "L4", "source": ["src/penna/runtime/loop.py:1168"], "notes": "", "connections": {"in": [{"id": "FG_RET", "label": "role=\"tool\" 直接送回主回合", "via": "edge-7"}, {"id": "END_INJECT", "label": "return", "via": "edge-13"}], "out": []}}, {"id": "edge-0", "kind": "edge", "subkind": "sync", "title": "S_START -> S_SPAWN", "sub": "sync", "badge": "", "parent": "", "source": [], "notes": "", "connections": {"in": [{"id": "S_START", "label": "from", "via": "edge-0"}], "out": [{"id": "S_SPAWN", "label": "to", "via": "edge-0"}]}}, {"id": "edge-1", "kind": "edge", "subkind": "sync", "title": "S_SPAWN -> D_MODE", "sub": "sync", "badge": "", "parent": "", "source": [], "notes": "", "connections": {"in": [{"id": "S_SPAWN", "label": "from", "via": "edge-1"}], "out": [{"id": "D_MODE", "label": "to", "via": "edge-1"}]}}, {"id": "edge-2", "kind": "edge", "subkind": "sync", "title": "False（前景同步）", "sub": "sync", "badge": "", "parent": "", "source": ["src/penna/runtime/subagent.py:1266"], "notes": "", "connections": {"in": [{"id": "D_MODE", "label": "from", "via": "edge-2"}], "out": [{"id": "FG_RUN", "label": "to", "via": "edge-2"}]}}, {"id": "edge-3", "kind": "edge", "subkind": "dispatch", "title": "True（背景預設）", "sub": "dispatch", "badge": "", "parent": "", "source": ["src/penna/runtime/subagent.py:1266"], "notes": "", "connections": {"in": [{"id": "D_MODE", "label": "from", "via": "edge-3"}], "out": [{"id": "BG_LAUNCH", "label": "to", "via": "edge-3"}]}}, {"id": "edge-4", "kind": "edge", "subkind": "sync", "title": "FG_RUN -> D_PROMOTE", "sub": "sync", "badge": "", "parent": "", "source": [], "notes": "", "connections": {"in": [{"id": "FG_RUN", "label": "from", "via": "edge-4"}], "out": [{"id": "D_PROMOTE", "label": "to", "via": "edge-4"}]}}, {"id": "edge-5", "kind": "edge", "subkind": "sync", "title": "No", "sub": "sync", "badge": "", "parent": "", "source": [], "notes": "", "connections": {"in": [{"id": "D_PROMOTE", "label": "from", "via": "edge-5"}], "out": [{"id": "FG_RET", "label": "to", "via": "edge-5"}]}}, {"id": "edge-6", "kind": "edge", "subkind": "async", "title": "Yes（promote_to_bg）", "sub": "async", "badge": "", "parent": "", "source": ["src/penna/runtime/subagent.py:1014"], "notes": "", "connections": {"in": [{"id": "D_PROMOTE", "label": "from", "via": "edge-6"}], "out": [{"id": "BG_EXEC", "label": "to", "via": "edge-6"}]}}, {"id": "edge-7", "kind": "edge", "subkind": "return", "title": "role=\"tool\" 直接送回主回合", "sub": "return", "badge": "", "parent": "", "source": ["src/penna/runtime/loop.py:1168"], "notes": "", "connections": {"in": [{"id": "FG_RET", "label": "from", "via": "edge-7"}], "out": [{"id": "END_DONE", "label": "to", "via": "edge-7"}]}}, {"id": "edge-8", "kind": "edge", "subkind": "dispatch", "title": "BG_LAUNCH -> BG_EXEC", "sub": "dispatch", "badge": "", "parent": "", "source": [], "notes": "", "connections": {"in": [{"id": "BG_LAUNCH", "label": "from", "via": "edge-8"}], "out": [{"id": "BG_EXEC", "label": "to", "via": "edge-8"}]}}, {"id": "edge-9", "kind": "edge", "subkind": "async", "title": "BG_EXEC -> BG_QUEUE", "sub": "async", "badge": "", "parent": "", "source": [], "notes": "", "connections": {"in": [{"id": "BG_EXEC", "label": "from", "via": "edge-9"}], "out": [{"id": "BG_QUEUE", "label": "to", "via": "edge-9"}]}}, {"id": "edge-10", "kind": "edge", "subkind": "async", "title": "drain(_notices)", "sub": "async", "badge": "", "parent": "", "source": ["src/penna/runtime/loop.py:311"], "notes": "", "connections": {"in": [{"id": "BG_QUEUE", "label": "from", "via": "edge-10"}], "out": [{"id": "END_INJECT", "label": "to", "via": "edge-10"}]}}, {"id": "edge-11", "kind": "edge", "subkind": "sync", "title": "END_WRAP -> END_CLEAN", "sub": "sync", "badge": "", "parent": "", "source": [], "notes": "", "connections": {"in": [{"id": "END_WRAP", "label": "from", "via": "edge-11"}], "out": [{"id": "END_CLEAN", "label": "to", "via": "edge-11"}]}}, {"id": "edge-12", "kind": "edge", "subkind": "sync", "title": "完成封裝", "sub": "sync", "badge": "", "parent": "", "source": [], "notes": "", "connections": {"in": [{"id": "END_CLEAN", "label": "from", "via": "edge-12"}], "out": [{"id": "END_INJECT", "label": "to", "via": "edge-12"}]}}, {"id": "edge-13", "kind": "edge", "subkind": "return", "title": "END_INJECT -> END_DONE", "sub": "return", "badge": "", "parent": "", "source": [], "notes": "", "connections": {"in": [{"id": "END_INJECT", "label": "from", "via": "edge-13"}], "out": [{"id": "END_DONE", "label": "to", "via": "edge-13"}]}}]}, {"id": "sub-02-compaction-memory", "tabLabel": "Penna Context 壓縮管線與 Memory 讀寫生命週期", "title": "Penna Context 壓縮管線與 Memory 讀寫生命週期", "subtitle": "Turn 0 記憶召回・3 階段壓縮（KV Cache 保護＋Sidecar 熱切換）・CAS 萃取與整併", "diagramType": "flowchart", "defaultTheme": "light", "w": 1920, "h": 1172, "slug": "sub-02-compaction-memory", "elements": [{"id": "M1", "kind": "lane", "subkind": "", "title": "Memory 讀取路徑 (Recall)", "sub": "System Prompt + Turn 0 動態召回", "badge": "", "parent": "", "source": ["src/penna/context/project.py:740", "src/penna/runtime/loop.py:202"], "notes": "靜態 MEMORY.md 索引常駐系統提示；Turn 0 依 memory_recall 模式動態挑選相關主題。", "connections": {"in": [], "out": []}}, {"id": "M2", "kind": "lane", "subkind": "", "title": "Context 壓縮觸發與前處理", "sub": "prepare_turn / Overflow / /compact", "badge": "", "parent": "", "source": ["src/penna/runtime/compaction.py:1060", "src/penna/runtime/loop.py:582"], "notes": "連續 3 次摘要失敗觸發自動熔斷；壓縮前 6 秒搶救 pre_compact 記憶並跑 before_compact Hook。", "connections": {"in": [], "out": []}}, {"id": "M3", "kind": "lane", "subkind": "", "title": "3 階段壓縮管線 (Compaction Pipeline)", "sub": "ToolOutputClearer → Sidecar → LLMSummarizer", "badge": "", "parent": "", "source": ["src/penna/runtime/compaction.py:716", "src/penna/context/precompute.py:428"], "notes": "子代理強制採 sync（略過 Stage 2 Sidecar）；每階段皆優先保護 KV Prefix Cache。", "connections": {"in": [], "out": []}}, {"id": "M4", "kind": "lane", "subkind": "", "title": "Memory 寫入與定期整併 (Extract & Consolidate)", "sub": "memory_extract.py・CAS .hashes.json・防注入", "badge": "", "parent": "", "source": ["src/penna/context/memory_extract.py:624", "src/penna/context/memory.py:986"], "notes": "project store 採 CAS SHA-256 防衝突與 Prompt Injection 攔截；啟動時達門檻執行跨程序整併。", "connections": {"in": [], "out": []}}, {"id": "MR_IDX", "kind": "node", "subkind": "database", "title": "MEMORY.md 靜態索引", "sub": "project > user・上限 200 行 / 25KB\n驗證 .hashes.json 防外部竄改", "badge": "", "parent": "M1", "source": ["src/penna/context/memory.py:287", "src/penna/context/memory.py:946"], "notes": "", "connections": {"in": [], "out": [{"id": "MR_MODE", "label": "sync", "via": "edge-0"}]}}, {"id": "MR_MODE", "kind": "node", "subkind": "decision", "title": "memory_recall\n模式？", "sub": "", "badge": "", "parent": "M1", "source": ["src/penna/runtime/loop.py:202"], "notes": "", "connections": {"in": [{"id": "MR_IDX", "label": "sync", "via": "edge-0"}], "out": [{"id": "MR_SEL", "label": "keyword / llm", "via": "edge-1"}, {"id": "MR_INJ", "label": "index_only（預設：僅用靜態索引）", "via": "edge-3"}]}}, {"id": "MR_SEL", "kind": "node", "subkind": "process", "title": "動態挑選相關主題記憶", "sub": "keyword：零 LLM 關鍵字比對\nllm：classifier 輔助模型（失敗退回 keyword）", "badge": "", "parent": "M1", "source": ["src/penna/runtime/loop.py:222", "src/penna/context/memory.py:1408"], "notes": "", "connections": {"in": [{"id": "MR_MODE", "label": "keyword / llm", "via": "edge-1"}], "out": [{"id": "MR_INJ", "label": "sync", "via": "edge-2"}]}}, {"id": "MR_INJ", "kind": "node", "subkind": "process", "title": "注入 Turn 0 使用者訊息", "sub": "<selected-memories>（上限 12K 字元）\n去重已注入主題 + 中和 XML 標籤", "badge": "", "parent": "M1", "source": ["src/penna/runtime/loop.py:322", "src/penna/context/memory.py:1491"], "notes": "", "connections": {"in": [{"id": "MR_SEL", "label": "sync", "via": "edge-2"}, {"id": "MR_MODE", "label": "index_only（預設：僅用靜態索引）", "via": "edge-3"}], "out": []}}, {"id": "CP_TRIG", "kind": "node", "subkind": "start", "title": "觸發壓縮檢查", "sub": "回合前 / Overflow(413) / /compact", "badge": "", "parent": "M2", "source": ["src/penna/runtime/loop.py:818", "src/penna/runtime/loop.py:582"], "notes": "", "connections": {"in": [], "out": [{"id": "CP_BRK", "label": "sync", "via": "edge-4"}]}}, {"id": "CP_BRK", "kind": "node", "subkind": "decision", "title": "自動熔斷停用？\n（連敗 3 次）", "sub": "", "badge": "", "parent": "M2", "source": ["src/penna/runtime/compaction.py:689"], "notes": "", "connections": {"in": [{"id": "CP_TRIG", "label": "sync", "via": "edge-4"}], "out": [{"id": "CP_PRE", "label": "No", "via": "edge-5"}, {"id": "CP_SKIP", "label": "Yes（非強制壓縮直接跳過）", "via": "edge-6"}]}}, {"id": "CP_PRE", "kind": "node", "subkind": "process", "title": "壓縮前記憶搶救與 Hook", "sub": "6s timeout 跑 pre_compact 萃取\n接著執行 before_compact Hook", "badge": "", "parent": "M2", "source": ["src/penna/runtime/compaction.py:1080"], "notes": "", "connections": {"in": [{"id": "CP_BRK", "label": "No", "via": "edge-5"}], "out": [{"id": "ST1_CLR", "label": "進入壓縮管線", "via": "edge-7"}, {"id": "MW_TRIG", "label": "pre_compact 觸發搶救萃取", "via": "edge-14"}]}}, {"id": "CP_SKIP", "kind": "node", "subkind": "end", "title": "略過自動壓縮", "sub": "待手動 /compact 重置", "badge": "", "parent": "M2", "source": ["src/penna/runtime/compaction.py:1100"], "notes": "", "connections": {"in": [{"id": "CP_BRK", "label": "Yes（非強制壓縮直接跳過）", "via": "edge-6"}], "out": []}}, {"id": "ST1_CLR", "kind": "node", "subkind": "process", "title": "Stage 1：ToolOutputClearer", "sub": "72%~85% 清除舊輸出為 Context Pointer\n回收不足則放棄修改，保護 KV Cache", "badge": "", "parent": "M3", "source": ["src/penna/runtime/compaction.py:716", "src/penna/context/compact.py:777"], "notes": "", "connections": {"in": [{"id": "CP_PRE", "label": "進入壓縮管線", "via": "edge-7"}], "out": [{"id": "ST2_SIDE", "label": "escalate", "via": "edge-8"}]}}, {"id": "ST2_SIDE", "kind": "node", "subkind": "subroutine", "title": "Stage 2：SidecarSummarizer", "sub": "precompute_at 背景預算 9 段摘要\n達門檻核對雜湊直接 _swap 熱切換", "badge": "", "parent": "M3", "source": ["src/penna/runtime/compaction.py:792", "src/penna/context/precompute.py:428"], "notes": "", "connections": {"in": [{"id": "ST1_CLR", "label": "escalate", "via": "edge-8"}], "out": [{"id": "ST3_LLM", "label": "未命中/sync", "via": "edge-9"}]}}, {"id": "ST3_LLM", "kind": "node", "subkind": "process", "title": "Stage 3：LLMSummarizer", "sub": "優先主前綴摘要命中 KV Cache\n失敗降級冷摘要；Overflow 保留 tail", "badge": "", "parent": "M3", "source": ["src/penna/runtime/compaction.py:841", "src/penna/runtime/compaction.py:951"], "notes": "", "connections": {"in": [{"id": "ST2_SIDE", "label": "未命中/sync", "via": "edge-9"}], "out": [{"id": "ST_GUARD", "label": "sync", "via": "edge-10"}]}}, {"id": "ST_GUARD", "kind": "node", "subkind": "decision", "title": "Refill Thrash\n連續 ≥ 3 次？", "sub": "", "badge": "", "parent": "M3", "source": ["src/penna/runtime/compaction.py:1032"], "notes": "壓完 4 則訊息內又爆滿連 3 次即以 TerminalError 止損；正常則 session.replace() 並跑 after_compact。", "connections": {"in": [{"id": "ST3_LLM", "label": "sync", "via": "edge-10"}], "out": []}}, {"id": "MW_TRIG", "kind": "node", "subkind": "process", "title": "自動記憶萃取觸發", "sub": "turn_batch (≥3 輪背景) / pre_compact\nsession_end・略過外部工具污染片段", "badge": "", "parent": "M4", "source": ["src/penna/context/memory_extract.py:661", "src/penna/context/memory_extract.py:729"], "notes": "", "connections": {"in": [{"id": "CP_PRE", "label": "pre_compact 觸發搶救萃取", "via": "edge-14"}], "out": [{"id": "MW_WRITE", "label": "async", "via": "edge-11"}]}}, {"id": "MW_WRITE", "kind": "node", "subkind": "database", "title": "背景 Worker 合併與 CAS 寫入", "sub": "零工具 memory worker・防注入檢查\nwrite_memory_checked() 更新 .hashes.json", "badge": "", "parent": "M4", "source": ["src/penna/context/memory_extract.py:751", "src/penna/context/memory.py:986"], "notes": "", "connections": {"in": [{"id": "MW_TRIG", "label": "async", "via": "edge-11"}], "out": [{"id": "MW_CONS", "label": "累積主題", "via": "edge-12"}]}}, {"id": "MW_CONS", "kind": "node", "subkind": "subroutine", "title": "啟動期定期整併 (Consolidation)", "sub": "≥20 主題或索引 ≥60% 且 ≥24h / 5 sessions\n.consolidation.lock 跨程序去重與清理", "badge": "", "parent": "M4", "source": ["src/penna/cli/app.py:311", "src/penna/context/memory_extract.py:1103"], "notes": "", "connections": {"in": [{"id": "MW_WRITE", "label": "累積主題", "via": "edge-12"}], "out": [{"id": "MW_NOTICE", "label": "return", "via": "edge-13"}]}}, {"id": "MW_NOTICE", "kind": "node", "subkind": "end", "title": "寫入完成並通知下輪", "sub": "下輪 Turn 0 注入 <memory-extracted>", "badge": "", "parent": "M4", "source": ["src/penna/runtime/loop.py:322"], "notes": "", "connections": {"in": [{"id": "MW_CONS", "label": "return", "via": "edge-13"}], "out": []}}, {"id": "edge-0", "kind": "edge", "subkind": "sync", "title": "MR_IDX -> MR_MODE", "sub": "sync", "badge": "", "parent": "", "source": [], "notes": "", "connections": {"in": [{"id": "MR_IDX", "label": "from", "via": "edge-0"}], "out": [{"id": "MR_MODE", "label": "to", "via": "edge-0"}]}}, {"id": "edge-1", "kind": "edge", "subkind": "infer", "title": "keyword / llm", "sub": "infer", "badge": "", "parent": "", "source": [], "notes": "", "connections": {"in": [{"id": "MR_MODE", "label": "from", "via": "edge-1"}], "out": [{"id": "MR_SEL", "label": "to", "via": "edge-1"}]}}, {"id": "edge-2", "kind": "edge", "subkind": "sync", "title": "MR_SEL -> MR_INJ", "sub": "sync", "badge": "", "parent": "", "source": [], "notes": "", "connections": {"in": [{"id": "MR_SEL", "label": "from", "via": "edge-2"}], "out": [{"id": "MR_INJ", "label": "to", "via": "edge-2"}]}}, {"id": "edge-3", "kind": "edge", "subkind": "sync", "title": "index_only（預設：僅用靜態索引）", "sub": "sync", "badge": "", "parent": "", "source": [], "notes": "", "connections": {"in": [{"id": "MR_MODE", "label": "from", "via": "edge-3"}], "out": [{"id": "MR_INJ", "label": "to", "via": "edge-3"}]}}, {"id": "edge-4", "kind": "edge", "subkind": "sync", "title": "CP_TRIG -> CP_BRK", "sub": "sync", "badge": "", "parent": "", "source": [], "notes": "", "connections": {"in": [{"id": "CP_TRIG", "label": "from", "via": "edge-4"}], "out": [{"id": "CP_BRK", "label": "to", "via": "edge-4"}]}}, {"id": "edge-5", "kind": "edge", "subkind": "dispatch", "title": "No", "sub": "dispatch", "badge": "", "parent": "", "source": [], "notes": "", "connections": {"in": [{"id": "CP_BRK", "label": "from", "via": "edge-5"}], "out": [{"id": "CP_PRE", "label": "to", "via": "edge-5"}]}}, {"id": "edge-6", "kind": "edge", "subkind": "artifact", "title": "Yes（非強制壓縮直接跳過）", "sub": "artifact", "badge": "", "parent": "", "source": [], "notes": "", "connections": {"in": [{"id": "CP_BRK", "label": "from", "via": "edge-6"}], "out": [{"id": "CP_SKIP", "label": "to", "via": "edge-6"}]}}, {"id": "edge-7", "kind": "edge", "subkind": "infer", "title": "進入壓縮管線", "sub": "infer", "badge": "", "parent": "", "source": [], "notes": "", "connections": {"in": [{"id": "CP_PRE", "label": "from", "via": "edge-7"}], "out": [{"id": "ST1_CLR", "label": "to", "via": "edge-7"}]}}, {"id": "edge-8", "kind": "edge", "subkind": "dispatch", "title": "escalate", "sub": "dispatch", "badge": "", "parent": "", "source": [], "notes": "", "connections": {"in": [{"id": "ST1_CLR", "label": "from", "via": "edge-8"}], "out": [{"id": "ST2_SIDE", "label": "to", "via": "edge-8"}]}}, {"id": "edge-9", "kind": "edge", "subkind": "infer", "title": "未命中/sync", "sub": "infer", "badge": "", "parent": "", "source": [], "notes": "", "connections": {"in": [{"id": "ST2_SIDE", "label": "from", "via": "edge-9"}], "out": [{"id": "ST3_LLM", "label": "to", "via": "edge-9"}]}}, {"id": "edge-10", "kind": "edge", "subkind": "sync", "title": "ST3_LLM -> ST_GUARD", "sub": "sync", "badge": "", "parent": "", "source": [], "notes": "", "connections": {"in": [{"id": "ST3_LLM", "label": "from", "via": "edge-10"}], "out": [{"id": "ST_GUARD", "label": "to", "via": "edge-10"}]}}, {"id": "edge-11", "kind": "edge", "subkind": "async", "title": "MW_TRIG -> MW_WRITE", "sub": "async", "badge": "", "parent": "", "source": [], "notes": "", "connections": {"in": [{"id": "MW_TRIG", "label": "from", "via": "edge-11"}], "out": [{"id": "MW_WRITE", "label": "to", "via": "edge-11"}]}}, {"id": "edge-12", "kind": "edge", "subkind": "sync", "title": "累積主題", "sub": "sync", "badge": "", "parent": "", "source": [], "notes": "", "connections": {"in": [{"id": "MW_WRITE", "label": "from", "via": "edge-12"}], "out": [{"id": "MW_CONS", "label": "to", "via": "edge-12"}]}}, {"id": "edge-13", "kind": "edge", "subkind": "return", "title": "MW_CONS -> MW_NOTICE", "sub": "return", "badge": "", "parent": "", "source": [], "notes": "", "connections": {"in": [{"id": "MW_CONS", "label": "from", "via": "edge-13"}], "out": [{"id": "MW_NOTICE", "label": "to", "via": "edge-13"}]}}, {"id": "edge-14", "kind": "edge", "subkind": "async", "title": "pre_compact 觸發搶救萃取", "sub": "async", "badge": "", "parent": "", "source": ["src/penna/runtime/compaction.py:1080"], "notes": "", "connections": {"in": [{"id": "CP_PRE", "label": "from", "via": "edge-14"}], "out": [{"id": "MW_TRIG", "label": "to", "via": "edge-14"}]}}]}]</script>
+<script>
+(function() {
+  const TABS = JSON.parse(document.getElementById('suite-meta').textContent || '[]');
+  const htmlEl = document.documentElement;
+  const viewport = document.getElementById('viewport');
+  const world = document.getElementById('panzoom-world');
+  const brandTitle = document.getElementById('brand-title');
+  const brandSub = document.getElementById('brand-sub');
+  const zoomLabel = document.getElementById('zoom-label');
+  const searchInput = document.getElementById('search-input');
+  const searchCount = document.getElementById('search-count');
+  const searchDropdown = document.getElementById('search-dropdown');
+  const btnTheme = document.getElementById('btn-theme');
+  const inspector = document.getElementById('inspector');
+  const inspPills = document.getElementById('insp-pills');
+  const inspTitle = document.getElementById('insp-title');
+  const inspSub = document.getElementById('insp-sub');
+  const inspBody = document.getElementById('insp-body');
+  const repoRootInput = document.getElementById('repo-root-input');
+
+  const STORAGE_KEY = 'arch_diagram_repo_root';
+  let activeIdx = 0;
+  let theme = htmlEl.getAttribute('data-theme') || 'light';
+  const tabStates = TABS.map(() => ({
+    tx: 0, ty: 0, scale: 1, fitted: false, selectedId: null, query: ''
+  }));
+
+  function readRepoRoot() {
+    try { return localStorage.getItem(STORAGE_KEY) || ''; } catch (_) { return ''; }
+  }
+  function writeRepoRoot(val) {
+    try { localStorage.setItem(STORAGE_KEY, val); } catch (_) {}
+  }
+  repoRootInput.value = readRepoRoot();
+  repoRootInput.addEventListener('input', () => {
+    writeRepoRoot(repoRootInput.value.trim());
+    const st = tabStates[activeIdx];
+    if (st && st.selectedId) renderInspector(st.selectedId);
+  });
+
+  function currentTab() { return TABS[activeIdx]; }
+  function currentState() { return tabStates[activeIdx]; }
+  function currentMetaMap() {
+    const map = new Map();
+    for (const el of currentTab().elements || []) {
+      if (!map.has(el.id)) map.set(el.id, el);
+    }
+    return map;
+  }
+
+  function applyTransform() {
+    const st = currentState();
+    world.style.transform = `translate(${st.tx}px, ${st.ty}px) scale(${st.scale})`;
+    zoomLabel.textContent = Math.round(st.scale * 100) + '%';
+  }
+
+  function fitView() {
+    const t = currentTab();
+    const st = currentState();
+    const vw = viewport.clientWidth || 1200;
+    const vh = viewport.clientHeight || 800;
+    const pad = 32;
+    const s = Math.min((vw - pad) / t.w, (vh - pad) / t.h, 1.5);
+    st.scale = Math.max(0.1, s);
+    st.tx = (vw - t.w * st.scale) / 2;
+    st.ty = (vh - t.h * st.scale) / 2;
+    st.fitted = true;
+    applyTransform();
+  }
+
+  function zoomAt(factor, clientX, clientY) {
+    const st = currentState();
+    const rect = viewport.getBoundingClientRect();
+    const mx = (clientX ?? (rect.left + rect.width / 2)) - rect.left;
+    const my = (clientY ?? (rect.top + rect.height / 2)) - rect.top;
+    const wx = (mx - st.tx) / st.scale;
+    const wy = (my - st.ty) / st.scale;
+    const next = Math.min(8, Math.max(0.1, st.scale * factor));
+    st.tx = mx - wx * next;
+    st.ty = my - wy * next;
+    st.scale = next;
+    applyTransform();
+  }
+
+  function zoomTo100() {
+    const t = currentTab();
+    const st = currentState();
+    const vw = viewport.clientWidth || 1200;
+    const vh = viewport.clientHeight || 800;
+    st.scale = 1;
+    st.tx = (vw - t.w) / 2;
+    st.ty = (vh - t.h) / 2;
+    applyTransform();
+  }
+
+  function mountSvg() {
+    const tpl = document.getElementById(`tpl-${activeIdx}-${theme}`);
+    world.innerHTML = '';
+    if (tpl) world.appendChild(tpl.content.cloneNode(true));
+    updateThemeButton();
+    applySearchHighlight();
+    applySelectionHighlight();
+  }
+
+  function updateThemeButton() {
+    htmlEl.setAttribute('data-theme', theme);
+    btnTheme.textContent = theme === 'dark' ? 'Light Mode' : 'Dark Mode';
+  }
+
+  function switchTab(idx) {
+    if (idx < 0 || idx >= TABS.length) return;
+    activeIdx = idx;
+    document.querySelectorAll('.tab-btn').forEach((b, i) => b.classList.toggle('is-active', i === idx));
+    const t = currentTab();
+    const st = currentState();
+    brandTitle.textContent = t.title;
+    brandSub.textContent = t.subtitle || '';
+    searchInput.value = st.query || '';
+    mountSvg();
+    if (!st.fitted) fitView();
+    else applyTransform();
+    if (st.selectedId) renderInspector(st.selectedId);
+    else closeInspector(false);
+    updateSearchDropdown();
+  }
+
+  function applySelectionHighlight() {
+    const sid = currentState().selectedId;
+    world.querySelectorAll('.diagram-el').forEach((g) => {
+      g.classList.toggle('is-selected', sid !== null && g.getAttribute('data-el-id') === sid);
+    });
+  }
+
+  function matchesQuery(el, q) {
+    if (!q) return true;
+    const hay = [
+      el.id, el.kind, el.subkind, el.title, el.sub, el.badge, el.notes, ...(el.source || [])
+    ].join('\n').toLowerCase();
+    return hay.includes(q);
+  }
+
+  function applySearchHighlight() {
+    const q = (currentState().query || '').trim().toLowerCase();
+    const map = currentMetaMap();
+    const els = world.querySelectorAll('.diagram-el');
+    if (!q) {
+      els.forEach((g) => g.classList.remove('is-match', 'is-dimmed'));
+      searchCount.textContent = '';
+      return;
+    }
+    let count = 0;
+    const matchedIds = new Set();
+    for (const el of currentTab().elements || []) {
+      if (matchesQuery(el, q)) {
+        matchedIds.add(el.id);
+        count += 1;
+      }
+    }
+    searchCount.textContent = count + ' match' + (count === 1 ? '' : 'es');
+    els.forEach((g) => {
+      const id = g.getAttribute('data-el-id');
+      const hit = matchedIds.has(id) || (map.has(id) && matchesQuery(map.get(id), q));
+      g.classList.toggle('is-match', hit);
+      g.classList.toggle('is-dimmed', !hit);
+    });
+  }
+
+  function updateSearchDropdown() {
+    const q = (currentState().query || '').trim().toLowerCase();
+    searchDropdown.innerHTML = '';
+    if (!q) {
+      searchDropdown.classList.remove('is-open');
+      return;
+    }
+    const matches = (currentTab().elements || []).filter((el) => matchesQuery(el, q)).slice(0, 40);
+    if (!matches.length) {
+      const empty = document.createElement('div');
+      empty.className = 'search-item';
+      empty.innerHTML = '<span style="color:var(--muted)">No matching elements</span>';
+      searchDropdown.appendChild(empty);
+      searchDropdown.classList.add('is-open');
+      return;
+    }
+    for (const el of matches) {
+      const row = document.createElement('div');
+      row.className = 'search-item';
+      const titleSpan = document.createElement('span');
+      titleSpan.className = 'search-item-title';
+      titleSpan.textContent = (el.title || el.id).replace(/\n/g, ' ');
+      const kindSpan = document.createElement('span');
+      kindSpan.className = 'search-item-kind';
+      kindSpan.textContent = el.badge ? `${el.kind} · ${el.badge}` : el.kind;
+      row.appendChild(titleSpan);
+      row.appendChild(kindSpan);
+      row.addEventListener('mousedown', (e) => {
+        e.preventDefault();
+        focusElement(el.id);
+        searchDropdown.classList.remove('is-open');
+      });
+      searchDropdown.appendChild(row);
+    }
+    searchDropdown.classList.add('is-open');
+  }
+
+  function focusElement(elId) {
+    selectElement(elId);
+    const g = Array.from(world.querySelectorAll('.diagram-el')).find((n) => n.getAttribute('data-el-id') === elId);
+    if (!g || typeof g.getBBox !== 'function') return;
+    const bbox = g.getBBox();
+    if (!bbox || (bbox.width === 0 && bbox.height === 0)) return;
+    const st = currentState();
+    const vw = viewport.clientWidth || 1200;
+    const vh = viewport.clientHeight || 800;
+    let targetScale = Math.max(st.scale, 0.9);
+    if (bbox.width * targetScale > vw * 0.78 || bbox.height * targetScale > vh * 0.78) {
+      targetScale = Math.min((vw * 0.72) / bbox.width, (vh * 0.72) / bbox.height);
+    }
+    st.scale = Math.min(4, Math.max(0.15, targetScale));
+    const cx = bbox.x + bbox.width / 2;
+    const cy = bbox.y + bbox.height / 2;
+    st.tx = vw / 2 - cx * st.scale;
+    st.ty = vh / 2 - cy * st.scale;
+    applyTransform();
+  }
+
+  function selectElement(elId) {
+    currentState().selectedId = elId;
+    applySelectionHighlight();
+    renderInspector(elId);
+  }
+
+  function closeInspector(clearSel = true) {
+    inspector.classList.add('is-closed');
+    if (clearSel) {
+      currentState().selectedId = null;
+      applySelectionHighlight();
+    }
+  }
+
+  function copyText(text, btn) {
+    const done = () => {
+      const prev = btn.textContent;
+      btn.textContent = 'Copied!';
+      setTimeout(() => { btn.textContent = prev; }, 1100);
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done).catch(() => fallbackCopy(text, done));
+    } else {
+      fallbackCopy(text, done);
+    }
+  }
+
+  function fallbackCopy(text, done) {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand('copy'); done(); } catch (_) {}
+    ta.remove();
+  }
+
+  function vscodeHref(root, relSource) {
+    const cleanRoot = root.replace(/\\/g, '/').replace(/\/+$/, '');
+    const m = relSource.match(/^(.+?):(\d+)(?:-\d+)?$/);
+    const relPath = (m ? m[1] : relSource).replace(/\\/g, '/').replace(/^\/+/, '');
+    const line = m ? ':' + m[2] : '';
+    const prefix = cleanRoot.startsWith('/') ? 'vscode://file' : 'vscode://file/';
+    return `${prefix}${cleanRoot}/${relPath}${line}`;
+  }
+
+  function renderInspector(elId) {
+    const map = currentMetaMap();
+    const el = map.get(elId);
+    if (!el) { closeInspector(false); return; }
+    inspector.classList.remove('is-closed');
+    inspPills.innerHTML = '';
+    const kindPill = document.createElement('span');
+    kindPill.className = 'pill accent';
+    kindPill.textContent = el.subkind ? `${el.kind} · ${el.subkind}` : el.kind;
+    inspPills.appendChild(kindPill);
+    if (el.badge) {
+      const bPill = document.createElement('span');
+      bPill.className = 'pill';
+      bPill.textContent = el.badge;
+      inspPills.appendChild(bPill);
+    }
+    const idPill = document.createElement('span');
+    idPill.className = 'pill';
+    idPill.textContent = '#' + el.id;
+    inspPills.appendChild(idPill);
+
+    inspTitle.textContent = el.title || el.id;
+    inspSub.textContent = el.sub || '';
+    inspSub.style.display = el.sub ? 'block' : 'none';
+    inspBody.innerHTML = '';
+
+    if (el.parent && map.has(el.parent)) {
+      const sec = document.createElement('div');
+      sec.innerHTML = '<div class="sec-label">Container</div>';
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'conn-btn';
+      btn.innerHTML = `<span>${escapeHtml(map.get(el.parent).title || el.parent)}</span><span class="conn-meta">${escapeHtml(map.get(el.parent).kind)}</span>`;
+      btn.addEventListener('click', () => focusElement(el.parent));
+      sec.appendChild(btn);
+      inspBody.appendChild(sec);
+    }
+
+    const renderConnGroup = (label, list, arrow) => {
+      if (!list || !list.length) return;
+      const sec = document.createElement('div');
+      const h = document.createElement('div');
+      h.className = 'sec-label';
+      h.textContent = label;
+      sec.appendChild(h);
+      const wrap = document.createElement('div');
+      wrap.className = 'conn-list';
+      for (const c of list) {
+        const target = map.get(c.id);
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'conn-btn';
+        const tLabel = target ? (target.title || target.id).replace(/\n/g, ' ') : c.id;
+        btn.innerHTML = `<span>${arrow} ${escapeHtml(tLabel)}</span><span class="conn-meta">${escapeHtml(c.label || '')}</span>`;
+        if (target) btn.addEventListener('click', () => focusElement(c.id));
+        wrap.appendChild(btn);
+      }
+      sec.appendChild(wrap);
+      inspBody.appendChild(sec);
+    };
+    renderConnGroup('Incoming', el.connections && el.connections.in, '←');
+    renderConnGroup('Outgoing', el.connections && el.connections.out, '→');
+
+    const srcSec = document.createElement('div');
+    srcSec.innerHTML = '<div class="sec-label">Static Grounding Source</div>';
+    if (el.source && el.source.length) {
+      const list = document.createElement('div');
+      list.className = 'src-list';
+      const root = repoRootInput.value.trim();
+      for (const s of el.source) {
+        const card = document.createElement('div');
+        card.className = 'src-card';
+        const pathEl = document.createElement('div');
+        pathEl.className = 'src-path';
+        pathEl.textContent = s;
+        const acts = document.createElement('div');
+        acts.className = 'src-actions';
+        const copyBtn = document.createElement('button');
+        copyBtn.type = 'button';
+        copyBtn.className = 'link-btn';
+        copyBtn.textContent = 'Copy path';
+        copyBtn.addEventListener('click', () => copyText(s, copyBtn));
+        acts.appendChild(copyBtn);
+        if (root) {
+          const vsLink = document.createElement('a');
+          vsLink.className = 'link-btn';
+          vsLink.href = vscodeHref(root, s);
+          vsLink.textContent = 'Open in VS Code';
+          acts.appendChild(vsLink);
+        }
+        card.appendChild(pathEl);
+        card.appendChild(acts);
+        list.appendChild(card);
+      }
+      srcSec.appendChild(list);
+    } else {
+      const empty = document.createElement('div');
+      empty.style.cssText = 'font-size:12px;color:var(--muted);';
+      empty.textContent = 'No source path attached.';
+      srcSec.appendChild(empty);
+    }
+    inspBody.appendChild(srcSec);
+
+    const noteSec = document.createElement('div');
+    noteSec.innerHTML = '<div class="sec-label">Notes</div>';
+    const noteBox = document.createElement('div');
+    noteBox.className = 'notes-box';
+    noteBox.textContent = el.notes || 'No grounding notes.';
+    if (!el.notes) noteBox.style.color = 'var(--muted)';
+    noteSec.appendChild(noteBox);
+    inspBody.appendChild(noteSec);
+  }
+
+  function escapeHtml(str) {
+    return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  }
+
+  // Pan & Drag vs Click selection
+  let dragging = false;
+  let moved = false;
+  let startX = 0, startY = 0, startTx = 0, startTy = 0;
+
+  viewport.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    dragging = true;
+    moved = false;
+    startX = e.clientX;
+    startY = e.clientY;
+    const st = currentState();
+    startTx = st.tx;
+    startTy = st.ty;
+    viewport.classList.add('is-dragging');
+  });
+
+  window.addEventListener('pointermove', (e) => {
+    if (!dragging) return;
+    const dx = e.clientX - startX;
+    const dy = e.clientY - startY;
+    if (Math.abs(dx) > 4 || Math.abs(dy) > 4) moved = true;
+    if (moved) {
+      const st = currentState();
+      st.tx = startTx + dx;
+      st.ty = startTy + dy;
+      applyTransform();
+    }
+  });
+
+  window.addEventListener('pointerup', (e) => {
+    if (!dragging) return;
+    dragging = false;
+    viewport.classList.remove('is-dragging');
+    if (!moved) {
+      const target = e.target.closest('.diagram-el');
+      if (target) {
+        const eid = target.getAttribute('data-el-id');
+        if (eid) selectElement(eid);
+      } else if (viewport.contains(e.target)) {
+        closeInspector(true);
+      }
+    }
+  });
+
+  viewport.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12;
+    zoomAt(factor, e.clientX, e.clientY);
+  }, { passive: false });
+
+  // Search events
+  searchInput.addEventListener('input', () => {
+    currentState().query = searchInput.value;
+    applySearchHighlight();
+    updateSearchDropdown();
+  });
+  searchInput.addEventListener('focus', () => updateSearchDropdown());
+  document.addEventListener('click', (e) => {
+    if (!e.target.closest('.search-wrap')) searchDropdown.classList.remove('is-open');
+  });
+
+  // Toolbar & Tabs
+  document.getElementById('btn-fit').addEventListener('click', fitView);
+  document.getElementById('btn-100').addEventListener('click', zoomTo100);
+  document.getElementById('btn-zoom-in').addEventListener('click', () => zoomAt(1.2));
+  document.getElementById('btn-zoom-out').addEventListener('click', () => zoomAt(1 / 1.2));
+  document.getElementById('insp-close').addEventListener('click', () => closeInspector(true));
+  btnTheme.addEventListener('click', () => {
+    theme = theme === 'dark' ? 'light' : 'dark';
+    mountSvg();
+  });
+
+  document.querySelectorAll('.tab-btn').forEach((btn) => {
+    btn.addEventListener('click', () => switchTab(Number(btn.getAttribute('data-tab-idx'))));
+  });
+
+  // Exports
+  function cleanSvgString() {
+    const svg = world.querySelector('svg');
+    if (!svg) return '';
+    const clone = svg.cloneNode(true);
+    clone.querySelectorAll('.diagram-el').forEach((g) => g.classList.remove('is-selected', 'is-match', 'is-dimmed'));
+    return new XMLSerializer().serializeToString(clone);
+  }
+
+  function triggerDownload(url, filename) {
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  }
+
+  document.getElementById('btn-dl-svg').addEventListener('click', () => {
+    const xml = cleanSvgString();
+    if (!xml) return;
+    const blob = new Blob([xml], { type: 'image/svg+xml;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    triggerDownload(url, `${currentTab().slug}-${theme}.svg`);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  });
+
+  document.getElementById('btn-dl-png').addEventListener('click', () => {
+    const xml = cleanSvgString();
+    if (!xml) return;
+    const t = currentTab();
+    const scale = 2;
+    const canvas = document.createElement('canvas');
+    canvas.width = t.w * scale;
+    canvas.height = t.h * scale;
+    const ctx = canvas.getContext('2d');
+    const img = new Image();
+    img.onload = () => {
+      ctx.fillStyle = theme === 'dark' ? '#0F1419' : '#FFFFFF';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      canvas.toBlob((blob) => {
+        if (blob) {
+          const url = URL.createObjectURL(blob);
+          triggerDownload(url, `${t.slug}-${theme}.png`);
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+        } else {
+          triggerDownload(canvas.toDataURL('image/png'), `${t.slug}-${theme}.png`);
+        }
+      }, 'image/png');
+    };
+    img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(xml);
+  });
+
+  // Keyboard shortcuts
+  window.addEventListener('keydown', (e) => {
+    const inInput = document.activeElement && (document.activeElement.tagName === 'INPUT' || document.activeElement.tagName === 'TEXTAREA');
+    if (e.key === 'Escape') {
+      if (searchInput.value || document.activeElement === searchInput) {
+        searchInput.value = '';
+        currentState().query = '';
+        applySearchHighlight();
+        searchDropdown.classList.remove('is-open');
+        searchInput.blur();
+      } else {
+        closeInspector(true);
+      }
+      return;
+    }
+    if (inInput) return;
+    if (e.key === '/') {
+      e.preventDefault();
+      searchInput.focus();
+      searchInput.select();
+    } else if (e.key === '0') {
+      fitView();
+    } else if (e.key === '+' || e.key === '=') {
+      zoomAt(1.2);
+    } else if (e.key === '-') {
+      zoomAt(1 / 1.2);
+    }
+  });
+
+  window.addEventListener('resize', () => {
+    if (currentState().fitted) fitView();
+  });
+
+  switchTab(0);
+})();
+</script>
+</body>
+</html>
