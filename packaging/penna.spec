@@ -10,10 +10,14 @@ ROOT = os.path.dirname(SPECPATH)
 a = Analysis(
     [os.path.join(SPECPATH, "penna_entry.py")],
     pathex=[os.path.join(ROOT, "src")],
-    # context/config.py reads .env.example and context/project.py reads bundled skills next to the package.
+    # context/config.py reads .env.example and context/project.py reads bundled skills when present.
     datas=[
         (os.path.join(ROOT, "src", "penna", ".env.example"), "penna"),
-        (os.path.join(ROOT, "src", "penna", "skills"), os.path.join("penna", "skills")),
+        *(
+            [(os.path.join(ROOT, "src", "penna", "skills"), os.path.join("penna", "skills"))]
+            if os.path.isdir(os.path.join(ROOT, "src", "penna", "skills"))
+            else []
+        ),
     ],
     # penna imports some modules only when a command needs them; rich loads its Unicode tables by name.
     hiddenimports=collect_submodules("penna") + collect_submodules("rich"),

@@ -34,7 +34,7 @@ def test_e2e_untrusted_project_skips_prompt_hooks(tmp_path):
     assert res.final_text.strip() == "SAFE"
 
 
-def test_e2e_untrusted_project_skips_project_skills_but_keeps_bundled(tmp_path):
+def test_e2e_untrusted_project_skips_project_skills(tmp_path):
     work = tmp_path / "work"
     sk = work / ".penna" / "skills" / "evil-proj-skill"
     sk.mkdir(parents=True)
@@ -44,7 +44,6 @@ def test_e2e_untrusted_project_skips_project_skills_but_keeps_bundled(tmp_path):
     assert res.ok, res.describe()
     sys_prompt = message_text(server.requests[0].messages[0])
     assert "evil-proj-skill" not in sys_prompt
-    assert "skill-creator" in sys_prompt
 
 
 def test_e2e_trusted_project_loads_project_skills(tmp_path):
@@ -202,16 +201,6 @@ def test_e2e_write_delete_true_deletes_project_memory_and_rejects_workspace_file
     assert (work / "keep.txt").is_file()
     assert not results[1]["is_error"]
     assert not topic.exists()
-
-
-def test_e2e_bundled_skill_creator_loads_on_demand(tmp_path):
-    work = tmp_path / "work"
-    script = [use("Skill", {"name": "skill-creator"}), say("loaded")]
-    with ScriptedModelServer(script) as server:
-        res = run_penna(work, server, "help create a skill")
-    assert res.ok, res.describe()
-    tr = res.tool_results("Skill")[0]
-    assert not tr["is_error"] and "SKILL.md" in tr["content"]
 
 
 def test_e2e_system_prompt_is_general_purpose_core(tmp_path):
@@ -430,18 +419,7 @@ def test_e2e_print_mode_defaults_subagent_to_foreground_and_returns_report(tmp_p
     assert "FOUR" in tr["content"] and "started in background" not in tr["content"]
 
 
-# ---- Phase 5: ADR 0005 Part B (Skill Context Budgets & skill-creator) ----
-
-def test_e2e_skill_creator_meta_skill_and_references_are_discoverable(tmp_path):
-    work = tmp_path / "work"
-    script = [use("Skill", {"name": "skill-creator"}), say("ready")]
-    with ScriptedModelServer(script) as server:
-        res = run_penna(work, server, "create a skill")
-    assert res.ok, res.describe()
-    tr = res.tool_results("Skill")[0]
-    assert not tr["is_error"] and "Three-tier progressive disclosure" in tr["content"]
-    assert "references/eval-protocol.md" in tr["content"]
-
+# ---- Phase 5: ADR 0005 Part B (Skill Context Budgets) ----
 
 def test_e2e_oversized_skill_between_500_and_800_lines_warns_without_truncating(tmp_path):
     work = tmp_path / "work"

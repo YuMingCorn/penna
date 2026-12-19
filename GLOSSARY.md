@@ -184,10 +184,6 @@ _Avoid_: Auto-executing plugin, unguarded extension
 A curated catalog repository that indexes installable **Plugin Packs** and their sources for discovery, installation, and updates.
 _Avoid_: App store, remote registry daemon
 
-**Meta-Skill**:
-An on-demand **Skill** stored in a **Skill Source** that drafts, evaluates, trims, and tunes trigger descriptions for other skills using progressive disclosure without adding new runtime tools.
-_Avoid_: Tool generator, built-in skill wizard
-
 **Session Recap**:
 A read-only summary of an active or resumed conversation. It lists the goal, completed work, decisions, and next steps.
 _Avoid_: Transcript replay

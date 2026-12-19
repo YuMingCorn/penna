@@ -115,7 +115,7 @@ def test_tui_help_renders_and_scrolls_across_40_row_viewport(tmp_path: Path):
                 assert cmd in combined, f"{cmd} missing from /help\n{term.dump()}"
 
 
-@pytest.mark.parametrize("case", ["lists_bundled_skill_creator", "lists_project_skill", "show_single_skill_body", "unknown_skill_recovers"])
+@pytest.mark.parametrize("case", ["lists_project_skill", "show_single_skill_body", "unknown_skill_recovers"])
 def test_tui_skills_command_matrix(tmp_path: Path, case: str):
     work = tmp_path / "work"
     sk = work / ".penna" / "skills" / "house-style"
@@ -124,9 +124,7 @@ def test_tui_skills_command_matrix(tmp_path: Path, case: str):
 
     with TuiModelServer([say("ALIVE-AFTER-SKILLS")] if case == "unknown_skill_recovers" else []) as server:
         with open_tui(work, server, memory_extraction=False) as term:
-            if case == "lists_bundled_skill_creator":
-                run_command(term, "/skills", "skill-creator", echo=False)
-            elif case == "lists_project_skill":
+            if case == "lists_project_skill":
                 run_command(term, "/skills", "house-style", echo=False)
             elif case == "show_single_skill_body":
                 run_command(term, "/skills house-style", "HOUSE-STYLE-SECRET-LINE", echo=False)
