@@ -324,8 +324,6 @@ class GeminiModel(ProviderModel):
         finish = ""
         failure = ""
         async for chunk in _sse_chunks(resp, (self.api_key,)):
-            if not isinstance(chunk, dict):
-                continue
             meta = chunk.get("usageMetadata")
             if isinstance(meta, dict):
                 usage = meta

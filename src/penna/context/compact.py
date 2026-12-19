@@ -1900,13 +1900,21 @@ def rehydrate_modified_files(
             bytes_count=st.st_size,
         )
 
-        def _compose_outline(outline_slice: list[str], include_diff: bool) -> str:
-            parts = [f"Lines: {line_count} ({st.st_size} bytes)"]
+        def _compose_outline(
+            outline_slice: list[str],
+            include_diff: bool,
+            *,
+            _line_count: int = line_count,
+            _file_size: int = st.st_size,
+            _diff_stat: str = diff_stat,
+            _pointer: str = pointer,
+        ) -> str:
+            parts = [f"Lines: {_line_count} ({_file_size} bytes)"]
             if outline_slice:
                 parts.append("Outline:\n" + "\n".join(outline_slice))
-            if include_diff and diff_stat:
-                parts.append("Git diff stat:\n" + diff_stat)
-            parts.append(pointer)
+            if include_diff and _diff_stat:
+                parts.append("Git diff stat:\n" + _diff_stat)
+            parts.append(_pointer)
             return "\n".join(parts)
 
         chosen_content = ""

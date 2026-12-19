@@ -1792,7 +1792,7 @@ class ModelPool:
                 retries += 1
                 live_chain = [n for n in chain if n in self.models]
                 if not live_chain:
-                    raise NoModelConfiguredError(role=role)
+                    raise NoModelConfiguredError(role=role) from exc
                 if untried:
                     nxt = untried[0]
                 elif node_name in live_chain:

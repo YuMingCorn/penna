@@ -63,9 +63,9 @@ def expand_imports(text: str, base: Path, home: Path | None, seen: set[Path], de
             continue
         spans: list[str] = []
 
-        def mask(m: re.Match[str]) -> str:
-            spans.append(m.group(0))
-            return f"\0{len(spans) - 1}\0"
+        def mask(m: re.Match[str], _spans: list[str] = spans) -> str:
+            _spans.append(m.group(0))
+            return f"\0{len(_spans) - 1}\0"
 
         masked = re.sub(r"`[^`]*`", mask, line)
 
@@ -86,8 +86,11 @@ def expand_imports(text: str, base: Path, home: Path | None, seen: set[Path], de
             inner = expand_imports(body, target.parent, home, seen, depth + 1)
             return f"\n<!-- imported from {target} -->\n{inner}\n<!-- end import -->\n"
 
+        def unmask(m: re.Match[str], _spans: list[str] = spans) -> str:
+            return _spans[int(m.group(1))]
+
         masked = IMPORT_RX.sub(repl, masked)
-        out.append(re.sub(r"\0(\d+)\0", lambda m: spans[int(m.group(1))], masked))
+        out.append(re.sub(r"\0(\d+)\0", unmask, masked))
     return "\n".join(out)
 
 

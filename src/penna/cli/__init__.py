@@ -35,7 +35,7 @@ def main(argv=None) -> None:
             )
         except (OSError, ValueError) as exc:
             print(f"無法匯出 trace 到 {ns.output}：{exc}", file=sys.stderr)
-            raise SystemExit(1)
+            raise SystemExit(1) from exc
         print(f"已匯出 {n} 筆到 {ns.output}")
         raise SystemExit(0)
     if {"-h", "--help", "--version"} & set(args):

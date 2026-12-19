@@ -152,7 +152,7 @@ def install_vt_parser_guard() -> bool:
         original = parser._get_match
         original_call = parser._call_handler
         base_cache = vp._IsPrefixOfLongerMatchCache
-        vp._IS_PREFIX_OF_LONGER_MATCH_CACHE
+        _ = vp._IS_PREFIX_OF_LONGER_MATCH_CACHE
     except (ImportError, AttributeError) as exc:
         warnings.warn(f"prompt_toolkit 的內部名稱變了，無法擋掉未知的按鍵序列：{exc!r}；"
                       "請更新 penna.cli.keymap.install_vt_parser_guard", RuntimeWarning, stacklevel=2)

@@ -92,8 +92,6 @@ class CodexModel(ProviderModel):
     async def parse_stream(self, resp: httpx.Response) -> AsyncIterator[Event]:
         reader = _ResponseReader((self.api_key,))
         async for chunk in _sse_chunks(resp, (self.api_key,)):
-            if not isinstance(chunk, dict):     # 合法的 JSON 但不是物件（例如 [1,2]）：不是事件，略過
-                continue
             for event in reader.feed(chunk):
                 yield event
             if reader.failure is not None:

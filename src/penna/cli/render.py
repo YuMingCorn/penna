@@ -1228,7 +1228,7 @@ def agent_text(console: Console, card: AgentCard, expanded: bool, *, log: list[s
     if card.children:
         child_lines: list[Text] = []
         omitted_children = 0
-        for idx, k in enumerate(card.children):
+        for k in card.children:
             rendered = card_text(console, k, True, preview_lines=preview_lines, diff_lines=diff_lines).split("\n")
             for ln in rendered:
                 if len(child_lines) < child_budget:

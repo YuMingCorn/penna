@@ -116,11 +116,12 @@ _PS_COMMON = """
 def platform_name() -> str:
     if sys.platform == "win32":
         return "windows"
-    if sys.platform == "darwin":
+    elif sys.platform == "darwin":
         return "darwin"
-    if sys.platform.startswith("linux"):
+    elif sys.platform.startswith("linux"):
         return "linux"
-    return platform.system().lower()
+    else:
+        return platform.system().lower()
 
 
 def shell_guidance(shell: Shell) -> str:

@@ -218,8 +218,9 @@ def _platform_label() -> str:
     if sys.platform == "win32":
         version = sys.getwindowsversion()
         return f"Windows-{version.major}.{version.minor}.{version.build}"
-    system = os.uname()
-    return f"{system.sysname}-{system.release}-{system.machine}"
+    else:
+        system = os.uname()
+        return f"{system.sysname}-{system.release}-{system.machine}"
 
 
 class Trace:

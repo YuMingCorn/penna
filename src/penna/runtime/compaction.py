@@ -35,6 +35,7 @@ from ..runtime.trace import traced
 from ..utils.redact import MIN_LITERAL_SECRET_CHARS, redact
 
 if TYPE_CHECKING:
+    from ..model.pool import ModelPool
     from ..runtime.agent import Agent
 
 
@@ -183,7 +184,7 @@ def _contains_text(messages: list[dict[str, Any]], text: str) -> bool:
 
 def _compact_model(agent: Agent) -> Any:
     """The model that writes Summaries: the pool's compact role with failover, traced under the session."""
-    pool = agent.services.model_pool
+    pool: ModelPool | None = agent.services.model_pool
     if pool is not None:
         model = pool.failover(pool.for_role("compact"), role="compact")
     elif agent.scope.model is not None:
@@ -438,7 +439,7 @@ def _unchanged(agent: Agent, tokens: Tokens, cfg: CompactionConfig, before: int,
 
 def _shares_server(agent: Agent) -> bool:
     """The compact model runs on the main model's server, so a request that repeats the main prefix hits its cache."""
-    pool = agent.services.model_pool
+    pool: ModelPool | None = agent.services.model_pool
     if pool is None:
         return True
     lead = agent.lead_model

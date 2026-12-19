@@ -463,7 +463,7 @@ def validate_memory_path(candidate: str | Path, root: Path) -> Path:
     return _contain(os.fspath(candidate), root)
 
 
-def memory_target(raw: str, base: Path | str, root: Path) -> Path | None:
+def memory_target(raw: object, base: Path | str, root: Path) -> Path | None:
     if not isinstance(raw, str):
         return None
     text = raw
@@ -1518,7 +1518,7 @@ def render_selected_memories(headers: list[MemoryHeader], stores: Sequence[Memor
         return "\n".join([*head, *whole_elements, tail])
     shown: list[str] = []
     path_only: list[tuple[MemoryHeader, str]] = []
-    for idx, (h, body, path, shown_path, open_tag) in enumerate(items):
+    for idx, (_h, body, _path, shown_path, open_tag) in enumerate(items):
         rest_items = [(rh, rp) for rh, _, rp, _, _ in items[idx + 1:]]
         rest_footer = (1 + len(_path_only_block(rest_items))) if rest_items else 0
         avail = left - rest_footer

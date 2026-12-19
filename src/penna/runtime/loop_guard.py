@@ -281,7 +281,7 @@ def build_llm_judge_prompt(
     ]
 
 
-def parse_llm_judge_verdict(text: str) -> LoopJudgeVerdict | None:
+def parse_llm_judge_verdict(text: object) -> LoopJudgeVerdict | None:
     """Strictly parse a Tier 3 JSON verdict; return None on malformed or invalid output (fail-open)."""
     if not isinstance(text, str):
         return None

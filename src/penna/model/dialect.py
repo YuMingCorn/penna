@@ -201,7 +201,7 @@ def context_from_listing(items: Sequence[Mapping[str, Any]], name: str) -> int |
     return found
 
 
-def context_from_props(body: Mapping[str, Any]) -> int | None:
+def context_from_props(body: object) -> int | None:
     """llama.cpp /props 的 n_ctx：每個槽位實際能用的視窗。"""
     if not isinstance(body, Mapping):
         return None
@@ -228,7 +228,7 @@ def _finite_number(value: Any) -> int | float | None:
     return value
 
 
-def default_sampling_from_props(body: Mapping[str, Any]) -> dict[str, Any]:
+def default_sampling_from_props(body: object) -> dict[str, Any]:
     """從 llama.cpp /props 的 default_generation_settings 擷取唯讀預設取樣參數。
 
     支援新版（巢狀在 default_generation_settings.params）與舊版（直接放在 default_generation_settings）兩種格式；
@@ -251,7 +251,7 @@ def default_sampling_from_props(body: Mapping[str, Any]) -> dict[str, Any]:
     return out
 
 
-def context_from_ps(body: Mapping[str, Any], name: str) -> int | None:
+def context_from_ps(body: object, name: str) -> int | None:
     """Ollama /api/ps：已載入的模型裡，名稱對得上的那一項的 context_length，這是伺服器實際使用的視窗。
     沒有這一項（模型還沒載入，清單是空的）回 None：那是「未知」，不是 0。
     名稱可以省略 :latest；沒指定模型名時取第一個已載入的模型。"""
@@ -275,7 +275,7 @@ def ps_lists_models(body: Mapping[str, Any]) -> bool:
     return isinstance(body, Mapping) and isinstance(body.get("models"), list)
 
 
-def context_from_show(data: Mapping[str, Any]) -> tuple[int | None, bool]:
+def context_from_show(data: object) -> tuple[int | None, bool]:
     """Ollama /api/show：(視窗, 是不是實際設定值)。parameters 裡的 num_ctx 是實際設定；
     model_info 的 context_length 只是模型的訓練上限，伺服器實際用的視窗可能小很多。"""
     if not isinstance(data, Mapping):
@@ -291,14 +291,14 @@ def context_from_show(data: Mapping[str, Any]) -> tuple[int | None, bool]:
     return None, False
 
 
-def slots_from_props(body: Mapping[str, Any]) -> int | None:
+def slots_from_props(body: object) -> int | None:
     """llama.cpp /props 的 total_slots。"""
     if not isinstance(body, Mapping):
         return None
     return _positive_slot(body.get("total_slots"))
 
 
-def slots_from_sglang(body: Mapping[str, Any]) -> int | None:
+def slots_from_sglang(body: object) -> int | None:
     """SGLang /server_info 或 /get_server_info 的並發槽位上限。"""
     if not isinstance(body, Mapping):
         return None
@@ -312,7 +312,7 @@ def slots_from_sglang(body: Mapping[str, Any]) -> int | None:
     return None
 
 
-def slots_from_lmstudio(body: Mapping[str, Any], name: str = "") -> int | None:
+def slots_from_lmstudio(body: object, name: str = "") -> int | None:
     """LM Studio 0.4+ /api/v1/models 的 loaded_instances[].config.parallel。"""
     if not isinstance(body, Mapping):
         return None
@@ -343,7 +343,7 @@ def slots_from_lmstudio(body: Mapping[str, Any], name: str = "") -> int | None:
     return None
 
 
-def context_from_lmstudio(body: Mapping[str, Any], name: str = "") -> tuple[int | None, bool]:
+def context_from_lmstudio(body: object, name: str = "") -> tuple[int | None, bool]:
     """LM Studio 0.4+ /api/v1/models 的上下文視窗：優先讀已載入實例的 config.context_length（exact=True），
     退回 entry 的 max_context_length（exact=False）。"""
     if not isinstance(body, Mapping):
@@ -379,7 +379,7 @@ def context_from_lmstudio(body: Mapping[str, Any], name: str = "") -> tuple[int 
     return (fallback, False) if fallback is not None else (None, False)
 
 
-def slots_from_probe(dialect_name: str, native: Mapping[str, Any], model_name: str = "") -> int | None:
+def slots_from_probe(dialect_name: str, native: object, model_name: str = "") -> int | None:
     """從各引擎的原生探測回應取出並發槽位數；無法探測的引擎（Ollama、vLLM、generic）回傳 None。"""
     if not isinstance(native, Mapping):
         return None
