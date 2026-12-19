@@ -355,6 +355,98 @@ class TaskStore:
         self._notify()
         return task
 
+    def _apply_dependency_patch(
+        self,
+        t: Task,
+        tasks: dict[str, Task],
+        *,
+        old: str,
+        status: str | None,
+        add_blocked_by: list[str] | None,
+        remove_blocked_by: list[str] | None,
+    ) -> None:
+        if not (add_blocked_by or remove_blocked_by):
+            return
+        removed = {str(x).lstrip("#") for x in remove_blocked_by or []}
+        new_blocked = [b for b in t.blockedBy if b not in removed]
+        new_blocked = list(dict.fromkeys(new_blocked + [str(b).lstrip("#") for b in add_blocked_by or []]))
+        self._check_graph(t.id, new_blocked, tasks)
+        effective_status = status if status is not None else old
+        if effective_status == "in_progress":
+            open_ = _open_blockers(new_blocked, tasks)
+            if open_:
+                raise TaskError(f"任務 #{t.id} 正在進行中，不能加入未完成的前置 #{', #'.join(open_)}")
+        t.blockedBy = new_blocked
+
+    def _check_live_claim_conflict(
+        self,
+        t: Task,
+        *,
+        old: str,
+        old_owner: str,
+        agent: str,
+        status: str | None,
+        owner: str | None,
+    ) -> None:
+        stays_in_progress = (status if status is not None else old) == "in_progress"
+        takes_over = (owner is not None and owner != old_owner) or status == "in_progress"
+        delegated = _handoff_allowed(t, agent)
+        if (old == "in_progress" and old_owner and old_owner != agent and stays_in_progress and takes_over
+                and not self._claimer_is_gone(t) and not delegated):
+            raise TaskError(f"任務 #{t.id} 已由 {old_owner} 認領。若確定對方已停手：先把 status 設成 pending，再帶 owner 重新認領")
+        if (status == "completed" and old == "in_progress" and old_owner and old_owner != agent
+                and not self._claimer_is_gone(t) and not delegated):
+            raise TaskError(f"任務 #{t.id} 正由 {old_owner} 進行中（對方還在跑），{agent} 不能把它標成 completed。"
+                            f"請 owner 自己完成；若確定對方已停手（或 owner 名字打錯了）：先把 status 設成 pending，"
+                            f"再用 status=in_progress、owner=\"{agent}\" 重新認領")
+
+    @staticmethod
+    def _assign_owner_on_start(t: Task, *, agent: str, owner: str | None) -> None:
+        if t.owner and t.owner != agent and owner is None and not is_delegated_child(t.owner, agent):
+            raise TaskError(f"任務 #{t.id} 已由 {t.owner} 認領。若確定對方已停手：先把 status 設成 pending，再帶 owner 重新認領")
+        if t.owner and t.owner != agent and owner is None and is_delegated_child(t.owner, agent):
+            t.owner = agent
+        else:
+            t.owner = t.owner or agent
+
+    @classmethod
+    def _apply_status_transition(
+        cls,
+        t: Task,
+        tasks: dict[str, Task],
+        *,
+        old: str,
+        status: str,
+        agent: str,
+        owner: str | None,
+    ) -> None:
+        check_transition(t.id, old, status)
+        if old in TERMINAL_STATUSES and status != old:
+            active_deps = [o.id for o in tasks.values() if t.id in o.blockedBy and o.status == "in_progress"]
+            if active_deps:
+                raise TaskError(f"任務 #{t.id} 無法改為 {status}，因為 #{', #'.join(active_deps)} 正在進行中")
+        if status == "in_progress" and old == "in_progress" and t.owner and t.owner != agent and owner is None:
+            t.owner = agent
+        if status == "completed" and old != "completed":
+            open_ = _open_blockers(t.blockedBy, tasks)
+            if open_:
+                raise TaskError(f"任務 #{t.id} 還被 #{', #'.join(open_)} 擋住，不能完成")
+        if status == "in_progress" and old != "in_progress":
+            open_ = _open_blockers(t.blockedBy, tasks)
+            if open_:
+                raise TaskError(f"任務 #{t.id} 還被 #{', #'.join(open_)} 擋住，不能開始")
+            cls._assign_owner_on_start(t, agent=agent, owner=owner)
+        t.status = status
+
+    @staticmethod
+    def _update_claim_identity(t: Task, *, old_owner: str, status: str | None) -> None:
+        if t.status == "in_progress" and not t.owner:
+            raise TaskError(f"任務 #{t.id} 正在進行中，一定要有持有者；要放回待辦請把 status 改成 pending")
+        if t.status != "in_progress":
+            t.ownerPid, t.ownerHost = 0, ""
+        elif status == "in_progress" or t.owner != old_owner:
+            t.ownerPid, t.ownerHost = os.getpid(), socket.gethostname()
+
     def update(self, task_id: str, *, agent: str = "lead", status: str | None = None, owner: str | None = None,
                subject: str | None = None, description: str | None = None, active_form: str | None = None,
                result: str | None = None, verification_criteria: str | None = None,
@@ -372,58 +464,18 @@ class TaskStore:
                 raise TaskError(f"找不到任務 #{task_id}")
             t = tasks[task_id]
             old, old_owner = t.status, t.owner
-            if add_blocked_by or remove_blocked_by:
-                new_blocked = [b for b in t.blockedBy if b not in {str(x).lstrip("#") for x in remove_blocked_by or []}]
-                new_blocked = list(dict.fromkeys(new_blocked + [str(b).lstrip("#") for b in add_blocked_by or []]))
-                self._check_graph(task_id, new_blocked, tasks)
-                effective_status = status if status is not None else old
-                if effective_status == "in_progress":
-                    open_ = _open_blockers(new_blocked, tasks)
-                    if open_:
-                        raise TaskError(f"任務 #{task_id} 正在進行中，不能加入未完成的前置 #{', #'.join(open_)}")
-                t.blockedBy = new_blocked
-            stays_in_progress = (status if status is not None else old) == "in_progress"
-            takes_over = (owner is not None and owner != old_owner) or status == "in_progress"
-            delegated = _handoff_allowed(t, agent)
-            if (old == "in_progress" and old_owner and old_owner != agent and stays_in_progress and takes_over
-                    and not self._claimer_is_gone(t) and not delegated):
-                raise TaskError(f"任務 #{task_id} 已由 {old_owner} 認領。若確定對方已停手：先把 status 設成 pending，再帶 owner 重新認領")
-            if status == "completed" and old == "in_progress" and old_owner and old_owner != agent \
-                    and not self._claimer_is_gone(t) and not delegated:
-                raise TaskError(f"任務 #{task_id} 正由 {old_owner} 進行中（對方還在跑），{agent} 不能把它標成 completed。"
-                                f"請 owner 自己完成；若確定對方已停手（或 owner 名字打錯了）：先把 status 設成 pending，"
-                                f"再用 status=in_progress、owner=\"{agent}\" 重新認領")
+            self._apply_dependency_patch(
+                t, tasks, old=old, status=status,
+                add_blocked_by=add_blocked_by, remove_blocked_by=remove_blocked_by,
+            )
+            self._check_live_claim_conflict(
+                t, old=old, old_owner=old_owner, agent=agent, status=status, owner=owner,
+            )
             if owner is not None:
                 t.owner = owner
             if status is not None:
-                check_transition(task_id, old, status)
-                if old in TERMINAL_STATUSES and status != old:
-                    active_deps = [o.id for o in tasks.values() if task_id in o.blockedBy and o.status == "in_progress"]
-                    if active_deps:
-                        raise TaskError(f"任務 #{task_id} 無法改為 {status}，因為 #{', #'.join(active_deps)} 正在進行中")
-                if status == "in_progress" and old == "in_progress" and t.owner and t.owner != agent and owner is None:
-                    t.owner = agent
-                if status == "completed" and old != "completed":
-                    open_ = _open_blockers(t.blockedBy, tasks)
-                    if open_:
-                        raise TaskError(f"任務 #{task_id} 還被 #{', #'.join(open_)} 擋住，不能完成")
-                if status == "in_progress" and old != "in_progress":
-                    open_ = _open_blockers(t.blockedBy, tasks)
-                    if open_:
-                        raise TaskError(f"任務 #{task_id} 還被 #{', #'.join(open_)} 擋住，不能開始")
-                    if t.owner and t.owner != agent and owner is None and not is_delegated_child(t.owner, agent):
-                        raise TaskError(f"任務 #{task_id} 已由 {t.owner} 認領。若確定對方已停手：先把 status 設成 pending，再帶 owner 重新認領")
-                    if t.owner and t.owner != agent and owner is None and is_delegated_child(t.owner, agent):
-                        t.owner = agent
-                    else:
-                        t.owner = t.owner or agent
-                t.status = status
-            if t.status == "in_progress" and not t.owner:
-                raise TaskError(f"任務 #{task_id} 正在進行中，一定要有持有者；要放回待辦請把 status 改成 pending")
-            if t.status != "in_progress":
-                t.ownerPid, t.ownerHost = 0, ""
-            elif status == "in_progress" or t.owner != old_owner:
-                t.ownerPid, t.ownerHost = os.getpid(), socket.gethostname()
+                self._apply_status_transition(t, tasks, old=old, status=status, agent=agent, owner=owner)
+            self._update_claim_identity(t, old_owner=old_owner, status=status)
             for attr, val in (("subject", subject), ("description", description),
                               ("activeForm", active_form), ("result", result),
                               ("verification_criteria", verification_criteria),

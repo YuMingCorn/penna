@@ -221,6 +221,194 @@ def samples(
         yield _maybe_redact({"messages": messages, "tools": tools, "meta": meta}, redact=redact, known_secrets=secrets)
 
 
+def _compaction_boundary_step(row: dict[str, Any], rtype: str, ts: Any) -> dict[str, Any]:
+    boundary: dict[str, Any] = {
+        "kind": row.get("kind") or rtype,
+        "seq": row.get("seq"),
+    }
+    for key in ("tokens_before", "tokens_after", "tool_call_ids", "detail"):
+        if key in row and row[key] is not None:
+            boundary[key] = row[key]
+    return {
+        "timestamp": ts,
+        "source": "system",
+        "message": str(row.get("detail") or f"Compaction ({boundary['kind']})"),
+        "compaction_boundary": boundary,
+    }
+
+
+def _rewind_boundary_step(row: dict[str, Any], ts: Any) -> dict[str, Any]:
+    rewind: dict[str, Any] = {
+        "checkpoint_id": row.get("checkpoint_id"),
+        "label": row.get("label", ""),
+        "tree_sha": row.get("tree_sha", ""),
+        "turn": row.get("turn"),
+        "seq": row.get("seq"),
+    }
+    return {
+        "timestamp": ts,
+        "source": "system",
+        "message": f"Workspace rewound to checkpoint #{rewind['checkpoint_id']} ({rewind['label']})",
+        "rewind_boundary": rewind,
+    }
+
+
+def _append_tool_result(
+    row: dict[str, Any],
+    ts: Any,
+    steps: list[dict[str, Any]],
+    call_id_to_step: dict[str, dict[str, Any]],
+    last_agent_step: dict[str, Any] | None,
+) -> None:
+    tc_id = str(row.get("tool_call_id") or "")
+    obs_entry: dict[str, Any] = {
+        "tool_call_id": tc_id,
+        "name": str(row.get("name") or ""),
+        "content": row.get("content", ""),
+        "is_error": bool(row.get("is_error", False)),
+        "exit_code": row.get("exit_code"),
+    }
+    if row.get("duration_s") is not None:
+        obs_entry["duration_s"] = row.get("duration_s")
+    if row.get("output_path"):
+        obs_entry["output_path"] = row.get("output_path")
+    target = call_id_to_step.get(tc_id) or last_agent_step
+    if target is not None:
+        target.setdefault("observation", {"results": []})["results"].append(obs_entry)
+    else:
+        steps.append({
+            "timestamp": ts,
+            "source": "system",
+            "message": "",
+            "observation": {"results": [obs_entry]},
+        })
+
+
+def _load_system_prompt_step(root_resolved: Path, raw_prompt_sha: Any, ts: Any) -> dict[str, Any] | None:
+    if not isinstance(raw_prompt_sha, str):
+        return None
+    try:
+        prompt_sha = _valid_sha(raw_prompt_sha)
+        system_text = _safe_path(root_resolved, f"prompts/{prompt_sha}.txt").read_text(
+            encoding="utf-8", errors="surrogatepass"
+        )
+    except (OSError, ValueError):
+        return None
+    if not system_text:
+        return None
+    return {
+        "timestamp": ts,
+        "source": "system",
+        "message": system_text,
+    }
+
+
+def _load_tools_payload(root_resolved: Path, raw_tools_sha: Any) -> Any:
+    if not isinstance(raw_tools_sha, str):
+        return None
+    try:
+        tools_sha = _valid_sha(raw_tools_sha)
+        return _load(root_resolved, f"tools/{tools_sha}.json")
+    except (OSError, ValueError, RecursionError):
+        return None
+
+
+def _append_new_user_steps(
+    root_resolved: Path,
+    raw_msg_shas: Any,
+    prev_msg_shas: list[str],
+    ts: Any,
+    steps: list[dict[str, Any]],
+) -> list[str]:
+    if not isinstance(raw_msg_shas, list):
+        return prev_msg_shas
+    valid_shas: list[str] = []
+    for s in raw_msg_shas:
+        try:
+            valid_shas.append(_valid_sha(s))
+        except ValueError:
+            return prev_msg_shas
+    if not valid_shas:
+        return prev_msg_shas
+    shared = 0
+    limit = min(len(prev_msg_shas), len(valid_shas))
+    while shared < limit and prev_msg_shas[shared] == valid_shas[shared]:
+        shared += 1
+    for sha in valid_shas[shared:]:
+        try:
+            msg = _load(root_resolved, f"messages/{sha}.json")
+        except (OSError, ValueError, RecursionError):
+            continue
+        if not isinstance(msg, dict) or msg.get("role") != "user":
+            continue
+        content = msg.get("content")
+        steps.append({
+            "timestamp": ts,
+            "source": "user",
+            "message": "" if content is None else content,
+        })
+    return valid_shas
+
+
+def _load_response_message(root_resolved: Path, raw_resp_sha: Any, *, failed: bool) -> dict[str, Any] | None:
+    if isinstance(raw_resp_sha, str):
+        try:
+            resp_sha = _valid_sha(raw_resp_sha)
+            loaded_resp = _load(root_resolved, f"messages/{resp_sha}.json")
+            if isinstance(loaded_resp, dict):
+                return loaded_resp
+        except (OSError, ValueError, RecursionError):
+            return {}
+        return {}
+    if not failed:
+        return None
+    return {}
+
+
+def _build_agent_step(
+    row: dict[str, Any],
+    resp_msg: dict[str, Any],
+    ts: Any,
+    *,
+    failed: bool,
+    call_id_to_step: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    raw_usage = row.get("usage")
+    usage: dict[str, Any] = raw_usage if isinstance(raw_usage, dict) else {}
+    metrics: dict[str, Any] = {
+        "prompt_tokens": int(usage.get("prompt_tokens") or 0),
+        "completion_tokens": int(usage.get("completion_tokens") or 0),
+        "cached_tokens": int(usage.get("cached_tokens") or 0),
+        "finish_reason": str(row.get("finish") or row.get("finish_reason") or ""),
+        "sampling": row.get("sampling") if isinstance(row.get("sampling"), dict) else {},
+    }
+    tito = _extract_tito(row)
+    if tito:
+        metrics.update(tito)
+
+    resp_content = resp_msg.get("content")
+    step: dict[str, Any] = {
+        "timestamp": ts,
+        "source": "agent",
+        "message": "" if resp_content is None else resp_content,
+        "metrics": metrics,
+    }
+    reasoning = resp_msg.get("reasoning_content")
+    if reasoning:
+        step["reasoning_content"] = reasoning
+    formatted_calls = _format_tool_calls(resp_msg.get("tool_calls"))
+    if formatted_calls:
+        step["tool_calls"] = formatted_calls
+        for fc in formatted_calls:
+            if fc["id"]:
+                call_id_to_step[fc["id"]] = step
+    if row.get("restarts"):
+        step["restarts"] = row["restarts"]
+    if failed:
+        step["error"] = row.get("error", "")
+    return step
+
+
 def _build_agent_trajectory(
     root_resolved: Path,
     manifest: dict[str, Any],
@@ -251,60 +439,15 @@ def _build_agent_trajectory(
             parent_tool_call_id = str(row["parent_tool_call_id"])
 
         if rtype in ("compaction_done", "compaction_cleared", "compaction_boundary"):
-            boundary: dict[str, Any] = {
-                "kind": row.get("kind") or rtype,
-                "seq": row.get("seq"),
-            }
-            for key in ("tokens_before", "tokens_after", "tool_call_ids", "detail"):
-                if key in row and row[key] is not None:
-                    boundary[key] = row[key]
-            steps.append({
-                "timestamp": ts,
-                "source": "system",
-                "message": str(row.get("detail") or f"Compaction ({boundary['kind']})"),
-                "compaction_boundary": boundary,
-            })
+            steps.append(_compaction_boundary_step(row, str(rtype), ts))
             continue
 
         if rtype == "workspace_rewound":
-            rewind: dict[str, Any] = {
-                "checkpoint_id": row.get("checkpoint_id"),
-                "label": row.get("label", ""),
-                "tree_sha": row.get("tree_sha", ""),
-                "turn": row.get("turn"),
-                "seq": row.get("seq"),
-            }
-            steps.append({
-                "timestamp": ts,
-                "source": "system",
-                "message": f"Workspace rewound to checkpoint #{rewind['checkpoint_id']} ({rewind['label']})",
-                "rewind_boundary": rewind,
-            })
+            steps.append(_rewind_boundary_step(row, ts))
             continue
 
         if rtype == "tool_result":
-            tc_id = str(row.get("tool_call_id") or "")
-            obs_entry: dict[str, Any] = {
-                "tool_call_id": tc_id,
-                "name": str(row.get("name") or ""),
-                "content": row.get("content", ""),
-                "is_error": bool(row.get("is_error", False)),
-                "exit_code": row.get("exit_code"),
-            }
-            if row.get("duration_s") is not None:
-                obs_entry["duration_s"] = row.get("duration_s")
-            if row.get("output_path"):
-                obs_entry["output_path"] = row.get("output_path")
-            target = call_id_to_step.get(tc_id) or last_agent_step
-            if target is not None:
-                target.setdefault("observation", {"results": []})["results"].append(obs_entry)
-            else:
-                steps.append({
-                    "timestamp": ts,
-                    "source": "system",
-                    "message": "",
-                    "observation": {"results": [obs_entry]},
-                })
+            _append_tool_result(row, ts, steps, call_id_to_step, last_agent_step)
             continue
 
         if rtype != "model_call" or row.get("role") != "turn":
@@ -317,107 +460,22 @@ def _build_agent_trajectory(
         if not primary_model and row.get("model"):
             primary_model = str(row["model"])
 
-        raw_prompt_sha = row.get("prompt_sha")
-        if not emitted_system_prompt and isinstance(raw_prompt_sha, str):
-            try:
-                prompt_sha = _valid_sha(raw_prompt_sha)
-                system_text = _safe_path(root_resolved, f"prompts/{prompt_sha}.txt").read_text(
-                    encoding="utf-8", errors="surrogatepass"
-                )
-                if system_text:
-                    steps.append({
-                        "timestamp": ts,
-                        "source": "system",
-                        "message": system_text,
-                    })
-                    emitted_system_prompt = True
-            except (OSError, ValueError):
-                pass
+        if not emitted_system_prompt:
+            prompt_step = _load_system_prompt_step(root_resolved, row.get("prompt_sha"), ts)
+            if prompt_step is not None:
+                steps.append(prompt_step)
+                emitted_system_prompt = True
 
-        raw_tools_sha = row.get("tools_sha")
-        if tools_payload is None and isinstance(raw_tools_sha, str):
-            try:
-                tools_sha = _valid_sha(raw_tools_sha)
-                tools_payload = _load(root_resolved, f"tools/{tools_sha}.json")
-            except (OSError, ValueError, RecursionError):
-                pass
+        if tools_payload is None:
+            tools_payload = _load_tools_payload(root_resolved, row.get("tools_sha"))
 
-        msg_shas = row.get("message_shas")
-        if isinstance(msg_shas, list):
-            valid_shas: list[str] = []
-            for s in msg_shas:
-                try:
-                    valid_shas.append(_valid_sha(s))
-                except ValueError:
-                    valid_shas = []
-                    break
-            if valid_shas:
-                shared = 0
-                limit = min(len(prev_msg_shas), len(valid_shas))
-                while shared < limit and prev_msg_shas[shared] == valid_shas[shared]:
-                    shared += 1
-                for sha in valid_shas[shared:]:
-                    try:
-                        msg = _load(root_resolved, f"messages/{sha}.json")
-                    except (OSError, ValueError, RecursionError):
-                        continue
-                    if not isinstance(msg, dict) or msg.get("role") != "user":
-                        continue
-                    content = msg.get("content")
-                    steps.append({
-                        "timestamp": ts,
-                        "source": "user",
-                        "message": "" if content is None else content,
-                    })
-                prev_msg_shas = valid_shas
+        prev_msg_shas = _append_new_user_steps(root_resolved, row.get("message_shas"), prev_msg_shas, ts, steps)
 
-        resp_msg: dict[str, Any] = {}
-        raw_resp_sha = row.get("response_sha")
-        if isinstance(raw_resp_sha, str):
-            try:
-                resp_sha = _valid_sha(raw_resp_sha)
-                loaded_resp = _load(root_resolved, f"messages/{resp_sha}.json")
-                if isinstance(loaded_resp, dict):
-                    resp_msg = loaded_resp
-            except (OSError, ValueError, RecursionError):
-                resp_msg = {}
-        elif not failed:
+        resp_msg = _load_response_message(root_resolved, row.get("response_sha"), failed=failed)
+        if resp_msg is None:
             continue
 
-        raw_usage = row.get("usage")
-        usage: dict[str, Any] = raw_usage if isinstance(raw_usage, dict) else {}
-        metrics: dict[str, Any] = {
-            "prompt_tokens": int(usage.get("prompt_tokens") or 0),
-            "completion_tokens": int(usage.get("completion_tokens") or 0),
-            "cached_tokens": int(usage.get("cached_tokens") or 0),
-            "finish_reason": str(row.get("finish") or row.get("finish_reason") or ""),
-            "sampling": row.get("sampling") if isinstance(row.get("sampling"), dict) else {},
-        }
-        tito = _extract_tito(row)
-        if tito:
-            metrics.update(tito)
-
-        resp_content = resp_msg.get("content")
-        step: dict[str, Any] = {
-            "timestamp": ts,
-            "source": "agent",
-            "message": "" if resp_content is None else resp_content,
-            "metrics": metrics,
-        }
-        reasoning = resp_msg.get("reasoning_content")
-        if reasoning:
-            step["reasoning_content"] = reasoning
-        formatted_calls = _format_tool_calls(resp_msg.get("tool_calls"))
-        if formatted_calls:
-            step["tool_calls"] = formatted_calls
-            for fc in formatted_calls:
-                if fc["id"]:
-                    call_id_to_step[fc["id"]] = step
-        if row.get("restarts"):
-            step["restarts"] = row["restarts"]
-        if failed:
-            step["error"] = row.get("error", "")
-
+        step = _build_agent_step(row, resp_msg, ts, failed=failed, call_id_to_step=call_id_to_step)
         steps.append(step)
         last_agent_step = step
 

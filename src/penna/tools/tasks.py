@@ -277,140 +277,163 @@ def _normalize_task_get_args(args: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+async def _create_task(store: TaskStore, args: dict, tctx: ToolContext) -> ToolOutput:
+    args = _normalize_task_create_args(_args(args))
+    subject = _first(args, "subject", "title", "name")
+    if subject is None:
+        return ToolOutput("Error: TaskCreate 需要非空的 subject（簡短的祈使句標題，例如 'Add login test'）", True)
+    metadata, bad_meta = _metadata_value(args.get("metadata"))
+    if bad_meta is not None:
+        return ToolOutput(f"Error: {bad_meta}", True)
+    try:
+        t = store.create(subject, _first(args, "description") or "", _ids(args.get("blockedBy")),
+                         _first(args, "isolation") or "none", _first(args, "activeForm") or "",
+                         verification_criteria=_first(args, "verification_criteria") or "",
+                         metadata=metadata, owner=_first(args, "owner") or "")
+    except TaskError as e:
+        return ToolOutput(f"Error: {e}", True)
+    _changed(tctx, t, "created")
+    return ToolOutput(f"Created task #{t.id}: {t.subject}\n\n{store.render()}")
+
+
+async def _check_dirty_worktree_before_complete(store: TaskStore, tid: str, mgr: Any) -> ToolOutput | None:
+    try:
+        cur = store.get(tid)
+    except TaskError as e:
+        return ToolOutput(f"Error: {e}", True)
+    if cur.isolation == "worktree" and cur.status != "completed":
+        from ..task.worktree import WorktreeError
+        try:
+            dirty = await asyncio.to_thread(mgr.dirty, tid)
+        except WorktreeError:
+            dirty = []
+        if dirty:
+            return ToolOutput(f"Error: 任務 #{tid} 的 worktree 還有未 commit 的變更：{', '.join(dirty[:10])}。"
+                              "請先在 worktree 裡 git add 與 git commit，再標成 completed。", True)
+    return None
+
+
+async def _update_task(store: TaskStore, args: dict, tctx: ToolContext) -> ToolOutput:
+    args = _normalize_task_update_args(_args(args))
+    tid = _task_id(args)
+    if tid is None:
+        return ToolOutput("Error: TaskUpdate 需要 taskId（例如 \"1\"）；先用 TaskList 看有哪些任務", True)
+    status = _status(args.get("status"))
+    metadata, bad_meta = _metadata_value(args.get("metadata"))
+    if bad_meta is not None:
+        return ToolOutput(f"Error: {bad_meta}", True)
+    if status == "deleted":
+        try:
+            gone = store.delete(tid)
+        except TaskError as e:
+            return ToolOutput(f"Error: {e}", True)
+        tctx.send(ev.TaskChanged(task_id=gone.id, subject=gone.subject, status="deleted", owner=gone.owner,
+                                 action="deleted"))
+        return ToolOutput(f"Deleted task #{gone.id}: {gone.subject}\n\n{store.render()}")
+    add = [b for b in _ids(args.get("addBlockedBy")) if b != tid]
+    remove = _ids(args.get("removeBlockedBy"))
+    blocks = [b for b in _ids(args.get("addBlocks")) if b != tid]
+    mgr = tctx.agent.services.worktrees if tctx.agent is not None else None
+    if status == "completed" and mgr is not None:
+        dirty_err = await _check_dirty_worktree_before_complete(store, tid, mgr)
+        if dirty_err is not None:
+            return dirty_err
+    try:
+        t, old = store.update(
+            tid, agent=tctx.agent_name, status=status, owner=_first(args, "owner"),
+            subject=_first(args, "subject", "title"), description=_first(args, "description"),
+            active_form=_first(args, "activeForm"), result=_first(args, "result"),
+            verification_criteria=_first(args, "verification_criteria"),
+            verification_evidence=_first(args, "verification_evidence"),
+            add_blocked_by=add or None, remove_blocked_by=remove or None, metadata=metadata)
+        for b in blocks:
+            store.update(b, agent=tctx.agent_name, add_blocked_by=[tid])
+    except TaskError as e:
+        return ToolOutput(f"Error: {e}", True)
+    note = ""
+    if t.status == "in_progress" and old != "in_progress" and t.isolation == "worktree" and mgr is not None:
+        from .worktree import prepare_worktree, worktree_note
+        wt, err = await prepare_worktree(mgr, store, t, tctx)
+        if wt is None:
+            t = store.get(t.id)
+            _changed(tctx, t, "updated")
+            return ToolOutput(f"Error: 任務 #{t.id} 需要隔離工作區，但建立 worktree 失敗：{err}\n"
+                              "任務已改成 needs_attention；請告訴 lead／使用者。", True)
+        note = "\n\n" + worktree_note(wt)
+    _changed(tctx, t, "updated")
+    if t.status == "in_progress" and old != "in_progress" and tctx.agent is not None:
+        note += _wip_reminder(store, t, tctx.agent_name, tctx.agent.config.max_concurrent_in_progress_tasks)
+    return ToolOutput(f"Updated task #{t.id} ({old} → {t.status}){note}\n\n{store.render()}")
+
+
+async def _list_tasks(store: TaskStore, args: dict, tctx: ToolContext) -> ToolOutput:
+    args = _normalize_task_list_args(_args(args))
+    raw_status, owner = args.get("status"), _first(args, "owner")
+    wanted_statuses: set[str] | None = None
+    if raw_status is not None:
+        items = raw_status if isinstance(raw_status, list) else str(raw_status).split(",")
+        odd = [item for item in items if not isinstance(item, str)]
+        if odd:
+            return ToolOutput(f"Error: TaskList 的 status 陣列只能放字串，收到 {json.dumps(odd, ensure_ascii=False, default=str)}。"
+                              f"{LIST_STATUS_HELP}", True)
+        wanted = {n for n in (_status(item) for item in items) if n is not None}
+        unknown = sorted(n for n in wanted if n not in STATUSES and n not in _LIST_ALL)
+        if unknown:
+            why = "（deleted 的任務已經移除，無法列出）" if "deleted" in unknown else ""
+            return ToolOutput(f"Error: TaskList 不認得的 status：{', '.join(unknown)}{why}。{LIST_STATUS_HELP}", True)
+        if wanted and not wanted & set(_LIST_ALL):
+            wanted_statuses = wanted
+    if wanted_statuses is None and owner is None:
+        return ToolOutput(store.render())
+    tasks = store.list()
+    statuses = {t.id: t.status for t in tasks}
+    shown = [t for t in tasks
+             if (wanted_statuses is None or t.status in wanted_statuses)
+             and (owner is None or t.owner == owner)]
+    return ToolOutput("\n".join(t.line(statuses=statuses) for t in shown) or "(no matching tasks)")
+
+
+async def _get_task(store: TaskStore, args: dict, tctx: ToolContext) -> ToolOutput:
+    tid = _task_id(_normalize_task_get_args(_args(args)))
+    if tid is None:
+        return ToolOutput("Error: TaskGet 需要 taskId（例如 \"1\"）", True)
+    try:
+        t = store.get(tid)
+        blocks = store.blocks(tid)
+    except TaskError as e:
+        return ToolOutput(f"Error: {e}", True)
+    lines = [
+        t.line(store),
+        f"status: {t.status}",
+        f"owner: {t.owner or '-'}",
+        f"blockedBy: {', '.join('#' + b for b in t.blockedBy) or '-'}",
+        f"blocks: {', '.join('#' + b for b in blocks) or '-'}",
+        f"isolation: {t.isolation}",
+        f"verification_criteria: {t.verification_criteria or '-'}",
+        f"verification_evidence: {t.verification_evidence or '-'}",
+        f"created_at: {t.created_at}",
+        f"updated_at: {t.updated_at}",
+        f"metadata: {json.dumps(t.metadata, ensure_ascii=False, sort_keys=True, default=str) if t.metadata else '-'}",
+    ]
+    if t.description:
+        lines += ["", t.description]
+    if t.result:
+        lines += ["", f"result: {t.result}"]
+    return ToolOutput("\n".join(lines))
+
+
 def task_tools(store: TaskStore) -> list[Tool]:
     async def create(args: dict, tctx: ToolContext) -> ToolOutput:
-        args = _normalize_task_create_args(_args(args))
-        subject = _first(args, "subject", "title", "name")
-        if subject is None:
-            return ToolOutput("Error: TaskCreate 需要非空的 subject（簡短的祈使句標題，例如 'Add login test'）", True)
-        metadata, bad_meta = _metadata_value(args.get("metadata"))
-        if bad_meta is not None:
-            return ToolOutput(f"Error: {bad_meta}", True)
-        try:
-            t = store.create(subject, _first(args, "description") or "", _ids(args.get("blockedBy")),
-                             _first(args, "isolation") or "none", _first(args, "activeForm") or "",
-                             verification_criteria=_first(args, "verification_criteria") or "",
-                             metadata=metadata, owner=_first(args, "owner") or "")
-        except TaskError as e:
-            return ToolOutput(f"Error: {e}", True)
-        _changed(tctx, t, "created")
-        return ToolOutput(f"Created task #{t.id}: {t.subject}\n\n{store.render()}")
+        return await _create_task(store, args, tctx)
 
     async def update(args: dict, tctx: ToolContext) -> ToolOutput:
-        args = _normalize_task_update_args(_args(args))
-        tid = _task_id(args)
-        if tid is None:
-            return ToolOutput("Error: TaskUpdate 需要 taskId（例如 \"1\"）；先用 TaskList 看有哪些任務", True)
-        status = _status(args.get("status"))
-        metadata, bad_meta = _metadata_value(args.get("metadata"))
-        if bad_meta is not None:
-            return ToolOutput(f"Error: {bad_meta}", True)
-        if status == "deleted":
-            try:
-                gone = store.delete(tid)
-            except TaskError as e:
-                return ToolOutput(f"Error: {e}", True)
-            tctx.send(ev.TaskChanged(task_id=gone.id, subject=gone.subject, status="deleted", owner=gone.owner,
-                                     action="deleted"))
-            return ToolOutput(f"Deleted task #{gone.id}: {gone.subject}\n\n{store.render()}")
-        add = [b for b in _ids(args.get("addBlockedBy")) if b != tid]
-        remove = _ids(args.get("removeBlockedBy"))
-        blocks = [b for b in _ids(args.get("addBlocks")) if b != tid]
-        mgr = tctx.agent.services.worktrees if tctx.agent is not None else None
-        if status == "completed" and mgr is not None:
-            try:
-                cur = store.get(tid)
-            except TaskError as e:
-                return ToolOutput(f"Error: {e}", True)
-            if cur.isolation == "worktree" and cur.status != "completed":
-                from ..task.worktree import WorktreeError
-                try:
-                    dirty = await asyncio.to_thread(mgr.dirty, tid)
-                except WorktreeError:
-                    dirty = []
-                if dirty:
-                    return ToolOutput(f"Error: 任務 #{tid} 的 worktree 還有未 commit 的變更：{', '.join(dirty[:10])}。"
-                                      "請先在 worktree 裡 git add 與 git commit，再標成 completed。", True)
-        try:
-            t, old = store.update(
-                tid, agent=tctx.agent_name, status=status, owner=_first(args, "owner"),
-                subject=_first(args, "subject", "title"), description=_first(args, "description"),
-                active_form=_first(args, "activeForm"), result=_first(args, "result"),
-                verification_criteria=_first(args, "verification_criteria"),
-                verification_evidence=_first(args, "verification_evidence"),
-                add_blocked_by=add or None, remove_blocked_by=remove or None, metadata=metadata)
-            for b in blocks:
-                store.update(b, agent=tctx.agent_name, add_blocked_by=[tid])
-        except TaskError as e:
-            return ToolOutput(f"Error: {e}", True)
-        note = ""
-        if t.status == "in_progress" and old != "in_progress" and t.isolation == "worktree" and mgr is not None:
-            from .worktree import prepare_worktree, worktree_note
-            wt, err = await prepare_worktree(mgr, store, t, tctx)
-            if wt is None:
-                t = store.get(t.id)
-                _changed(tctx, t, "updated")
-                return ToolOutput(f"Error: 任務 #{t.id} 需要隔離工作區，但建立 worktree 失敗：{err}\n"
-                                  "任務已改成 needs_attention；請告訴 lead／使用者。", True)
-            note = "\n\n" + worktree_note(wt)
-        _changed(tctx, t, "updated")
-        if t.status == "in_progress" and old != "in_progress" and tctx.agent is not None:
-            note += _wip_reminder(store, t, tctx.agent_name, tctx.agent.config.max_concurrent_in_progress_tasks)
-        return ToolOutput(f"Updated task #{t.id} ({old} → {t.status}){note}\n\n{store.render()}")
+        return await _update_task(store, args, tctx)
 
     async def list_(args: dict, tctx: ToolContext) -> ToolOutput:
-        args = _normalize_task_list_args(_args(args))
-        raw_status, owner = args.get("status"), _first(args, "owner")
-        wanted_statuses: set[str] | None = None
-        if raw_status is not None:
-            items = raw_status if isinstance(raw_status, list) else str(raw_status).split(",")
-            odd = [item for item in items if not isinstance(item, str)]
-            if odd:
-                return ToolOutput(f"Error: TaskList 的 status 陣列只能放字串，收到 {json.dumps(odd, ensure_ascii=False, default=str)}。"
-                                  f"{LIST_STATUS_HELP}", True)
-            wanted = {n for n in (_status(item) for item in items) if n is not None}
-            unknown = sorted(n for n in wanted if n not in STATUSES and n not in _LIST_ALL)
-            if unknown:
-                why = "（deleted 的任務已經移除，無法列出）" if "deleted" in unknown else ""
-                return ToolOutput(f"Error: TaskList 不認得的 status：{', '.join(unknown)}{why}。{LIST_STATUS_HELP}", True)
-            if wanted and not wanted & set(_LIST_ALL):
-                wanted_statuses = wanted
-        if wanted_statuses is None and owner is None:
-            return ToolOutput(store.render())
-        tasks = store.list()
-        statuses = {t.id: t.status for t in tasks}
-        shown = [t for t in tasks
-                 if (wanted_statuses is None or t.status in wanted_statuses)
-                 and (owner is None or t.owner == owner)]
-        return ToolOutput("\n".join(t.line(statuses=statuses) for t in shown) or "(no matching tasks)")
+        return await _list_tasks(store, args, tctx)
 
     async def get(args: dict, tctx: ToolContext) -> ToolOutput:
-        tid = _task_id(_normalize_task_get_args(_args(args)))
-        if tid is None:
-            return ToolOutput("Error: TaskGet 需要 taskId（例如 \"1\"）", True)
-        try:
-            t = store.get(tid)
-            blocks = store.blocks(tid)
-        except TaskError as e:
-            return ToolOutput(f"Error: {e}", True)
-        lines = [
-            t.line(store),
-            f"status: {t.status}",
-            f"owner: {t.owner or '-'}",
-            f"blockedBy: {', '.join('#' + b for b in t.blockedBy) or '-'}",
-            f"blocks: {', '.join('#' + b for b in blocks) or '-'}",
-            f"isolation: {t.isolation}",
-            f"verification_criteria: {t.verification_criteria or '-'}",
-            f"verification_evidence: {t.verification_evidence or '-'}",
-            f"created_at: {t.created_at}",
-            f"updated_at: {t.updated_at}",
-            f"metadata: {json.dumps(t.metadata, ensure_ascii=False, sort_keys=True, default=str) if t.metadata else '-'}",
-        ]
-        if t.description:
-            lines += ["", t.description]
-        if t.result:
-            lines += ["", f"result: {t.result}"]
-        return ToolOutput("\n".join(lines))
+        return await _get_task(store, args, tctx)
 
     ids = {"type": "array", "items": {"type": "string"}}
     return [
