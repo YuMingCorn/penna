@@ -1,0 +1,1029 @@
+"""Interactive TUI wiring, task/activity projection, REPL dispatch loop, and session startup helpers."""
+
+from __future__ import annotations
+
+import asyncio
+import threading
+import time
+from typing import TYPE_CHECKING, Any, Callable
+
+from rich.console import Console
+from rich.text import Text
+
+from ..model.pool import NoModelConfiguredError
+from ..runtime.agent_registry import ACTIVE_STATUSES, MAIN, QUEUED, RUNNING
+from ..tools.shell import current_shell
+from ..utils import events as ev
+from ..utils.redact import redact
+from .activity_panel import ActivityItem, ActivityPanel, coerce_activity_item
+from .agent_panel import FooterHysteresis
+from .banner import print_welcome
+from .commands import (
+    App,
+    all_slash_commands,
+    dispatch,
+    expand_inline_skills,
+    last_assistant_text,
+    refresh_project,
+)
+from .history import mask_command_secrets
+from .idle_wake import IdleWake
+from .lifecycle import live_background_count
+from .render import (
+    JsonOutput,
+    diagnostic_warning,
+    safe,
+    status_line,
+    task_status_bits,
+)
+from .shell_escape import USER_SHELL_USAGE, run_user_shell
+from .spinner import spinner_spec_from_config
+from .task_list import TASK_DONE_GRACE_S, all_tasks_completed, task_list_lines
+from .views import (
+    background_summary_label,
+    context_estimate,
+    effective_window,
+    project_shell_rows,
+    window_fact,
+)
+
+if TYPE_CHECKING:
+    from ..context.config import Config
+    from ..context.session import Session
+    from ..runtime.agent import Agent
+    from .bootstrap import BootstrapState
+    from .lifecycle import RequestInterrupter
+    from .render import Renderer
+
+NO_MODEL_HINT = "尚未設定主模型節點。請先輸入 /model 新增一個模型節點後再開始對話。"
+_LOG_TAIL_LIMIT = 65_536
+
+
+def warn_trace_failure(session: Session | None, console: Console) -> None:
+    trace = getattr(session, "trace", None)
+    failed = trace.take_failure() if trace is not None else ""
+    if failed:
+        console.print(
+            Text(
+                safe(console, f"注意：這次執行的 trace 寫不進去，事後追查會缺紀錄（{trace.root}）：{failed}"),
+                style="bold yellow",
+            ),
+            soft_wrap=True,
+        )
+
+
+def emit_no_model_hint(renderer: Renderer | JsonOutput) -> None:
+    console = getattr(renderer, "console", None)
+    if console is not None:
+        console.print(Text(NO_MODEL_HINT, style="yellow"), soft_wrap=True)
+    elif callable(getattr(renderer, "emit_error", None)):
+        renderer.emit_error(NO_MODEL_HINT)
+    else:
+        renderer.handle(ev.Error(message=NO_MODEL_HINT))
+
+
+async def run_once(
+    prompt: str,
+    agent: Agent,
+    renderer: Renderer | JsonOutput,
+    can_use_tool: Any,
+) -> ev.Done | None:
+    from ..runtime.loop import query
+
+    if agent.lead_model is None and not agent.services.model_pool.is_configured:
+        emit_no_model_hint(renderer)
+        return None
+    done = None
+    renderer.begin_request()
+    gen = query(prompt, agent, can_use_tool=can_use_tool)
+    try:
+        async for e in gen:
+            renderer.handle(e)
+            if isinstance(e, ev.Done):
+                done = e
+    except NoModelConfiguredError:
+        emit_no_model_hint(renderer)
+        return None
+    finally:
+        await gen.aclose()
+        renderer.end_stream()
+        renderer.end_request()
+    return done
+
+
+class TaskCacheController:
+    """Off-loop task snapshot cache and completion-collapse state for interactive UI rendering."""
+
+    def __init__(self, app: Any, screen: Any, loop: Any) -> None:
+        self._app = app
+        self._screen = screen
+        self._loop = loop
+        self._ui_thread_id = threading.get_ident()
+        self._cache: list[Any] | None = None
+        self._dirty = False
+        self._refresh_inflight = False
+        self._refresh_needed = False
+        self._all_done_since: float | None = None
+        self._done_dismissed = False
+
+    def _store(self) -> Any:
+        return self._app.agent.services.tasks
+
+    async def prewarm(self) -> None:
+        store = self._store()
+        if store is None:
+            return
+        try:
+            self._cache = await asyncio.to_thread(store.list)
+        except (OSError, ValueError):
+            self._cache = []
+
+    async def _refresh_bg(self) -> None:
+        store = self._store()
+        try:
+            while self._refresh_needed and store is not None:
+                self._refresh_needed = False
+                try:
+                    fresh = await asyncio.to_thread(store.list)
+                except (OSError, ValueError):
+                    fresh = [] if self._cache is None else self._cache
+                self._cache = fresh
+                self._dirty = False
+                if self._screen is not None:
+                    self._screen.mark_dirty("tasks", "status")
+        finally:
+            self._refresh_inflight = False
+
+    def _on_ui_thread(self) -> bool:
+        return threading.get_ident() == self._ui_thread_id
+
+    def _has_running_loop(self) -> bool:
+        try:
+            asyncio.get_running_loop()
+            return True
+        except RuntimeError:
+            return False
+
+    def schedule_refresh(self) -> None:
+        if self._store() is None:
+            return
+        if not self._on_ui_thread():
+            try:
+                self._loop.call_soon_threadsafe(self.schedule_refresh)
+            except RuntimeError:
+                pass
+            return
+        self._refresh_needed = True
+        if not self._refresh_inflight and not self._loop.is_closed():
+            self._refresh_inflight = True
+            self._loop.create_task(self._refresh_bg())
+
+    def get(self) -> list[Any] | None:
+        store = self._store()
+        if store is None:
+            return None
+        if self._cache is None:
+            if self._has_running_loop():
+                self.schedule_refresh()
+                return []
+            try:
+                self._cache = store.list()
+            except (OSError, ValueError):
+                self._cache = []
+        elif self._dirty and self._has_running_loop():
+            self.schedule_refresh()
+        return self._cache
+
+    def invalidate(self) -> None:
+        self._dirty = True
+        if self._loop.is_closed():
+            self._cache = None
+            return
+        if self._has_running_loop() or not self._on_ui_thread():
+            self.schedule_refresh()
+        else:
+            self._cache = None
+
+    def mark_turn_boundary(self) -> None:
+        if self._all_done_since is not None and not self._done_dismissed:
+            self._done_dismissed = True
+            if self._screen is not None:
+                self._screen.mark_dirty("tasks")
+
+    def build_lines(self, width: int) -> list[Text]:
+        tasks = self.get()
+        if all_tasks_completed(tasks):
+            now_m = time.monotonic()
+            if self._all_done_since is None:
+                self._all_done_since = now_m
+            expired = now_m - self._all_done_since >= TASK_DONE_GRACE_S
+            if expired:
+                self._done_dismissed = True
+            return task_list_lines(tasks, width, hide_completed=(self._done_dismissed or expired))
+        self._all_done_since = None
+        self._done_dismissed = False
+        return task_list_lines(tasks, width)
+
+    def collapse_due(self) -> float | None:
+        if self._all_done_since is not None and not self._done_dismissed:
+            return self._all_done_since + TASK_DONE_GRACE_S
+        return None
+
+
+def shell_row_to_activity_item(row: Any, job: Any) -> ActivityItem:
+    monitor = getattr(job, "monitor", None) if job is not None else None
+    proc = getattr(job, "proc", None) if job is not None else None
+    is_mon = monitor is not None
+    attached = bool(monitor.attached) if monitor is not None else False
+    events_n = int(getattr(monitor, "events", 0) or 0) if monitor is not None else 0
+    stop_reason = str(getattr(monitor, "stop_reason", "") or "") if monitor is not None else ""
+    rc = getattr(proc, "returncode", None) if (job is not None and job.done and proc is not None) else None
+    desc = row.description or (str(getattr(job, "command", ""))[:80] if job is not None else "")
+    return ActivityItem(
+        id=row.id,
+        kind="monitor" if is_mon else "shell",
+        title=row.title,
+        description=desc,
+        model="",
+        status=row.status,
+        activity=row.activity,
+        elapsed_s=row.elapsed_s,
+        stoppable=row.stoppable,
+        long_lived=True,
+        background=True,
+        attached_monitor=attached,
+        is_monitor=is_mon,
+        monitor_events=events_n,
+        exit_code=rc,
+        stop_reason=stop_reason,
+    )
+
+
+def build_activity_items(rows: list[Any], raw_jobs: dict[str, Any]) -> list[ActivityItem]:
+    items: list[ActivityItem] = []
+    for row in rows:
+        if row.name == MAIN or row.kind == MAIN:
+            continue
+        if row.kind == "shell":
+            items.append(shell_row_to_activity_item(row, raw_jobs.get(row.name)))
+        else:
+            items.append(coerce_activity_item(row))
+    return items
+
+
+def compute_activity_digest(
+    rows: list[Any],
+    running_shells: int,
+    held_rows: Any,
+) -> tuple[Any, ...]:
+    non_main = [r for r in rows if r.name != MAIN]
+    running_agents = sum(1 for r in non_main if r.kind == "agent" and r.status == RUNNING)
+    queued_agents = sum(1 for r in non_main if r.kind == "agent" and r.status == QUEUED)
+    transient_tags = tuple(sorted({r.kind for r in non_main if not r.long_lived and r.status == RUNNING}))
+    row_states = tuple((r.name, r.status, r.blocked_reason, r.activity) for r in non_main)
+    return (running_agents, queued_agents, running_shells, transient_tags, row_states, held_rows)
+
+
+def stop_background_row(agent: Any, name: str) -> tuple[bool, str]:
+    job = agent.services.jobs.jobs.get(name)
+    if job is not None:
+        if job.done:
+            return False, f"{name} 已經結束"
+        job.notify = False
+        job.tree.kill()
+        return True, f"已中止背景 Shell {name}"
+    reg = agent.services.agent_registry
+    if reg.cancel_activity(name) or reg.stop(name):
+        return True, f"已停止 {name}"
+    return False, f"無法停止 {name}（可能已結束）"
+
+
+def clear_background_row(agent: Any, name: str, dismissed_shells: set[str]) -> None:
+    job = agent.services.jobs.jobs.get(name)
+    if job is not None:
+        if job.done:
+            dismissed_shells.add(name)
+        return
+    agent.services.agent_registry.clear(name)
+
+
+def format_job_log(job: Any) -> list[str]:
+    raw = job.output
+    if not raw:
+        return ["（尚無輸出內容）"]
+    truncated = len(raw) > _LOG_TAIL_LIMIT
+    if truncated:
+        raw = raw[-_LOG_TAIL_LIMIT:]
+    lines = raw.replace("\r\n", "\n").replace("\r", "\n").splitlines()
+    if truncated:
+        return ["…（已略過較早輸出，僅顯示最後部分）", *lines]
+    return lines
+
+
+def log_background_row(agent: Any, name: str) -> list[str]:
+    job = agent.services.jobs.jobs.get(name)
+    if job is not None:
+        return format_job_log(job)
+    return agent.services.agent_registry.transcript(name)
+
+
+def named_agent_defs(agent: Any) -> list[Any]:
+    defs = getattr(agent.services, "agent_defs", None)
+    agents_map = getattr(defs, "agents", None)
+    if not agents_map:
+        return []
+    return sorted(agents_map.values(), key=lambda ag: str(getattr(ag, "name", "")))
+
+
+def build_status_line(
+    console: Console,
+    cfg: Config,
+    agent: Any,
+    interrupter: RequestInterrupter,
+    screen: Any,
+    tasks: list[Any] | None,
+    rows: list[Any],
+) -> Text | None:
+    bits = task_status_bits(console, tasks) if tasks is not None else [Text("閒置", style="#64748b")]
+    comp = agent.effective_compaction()
+    non_main = [r for r in rows if r.name != MAIN]
+    running_agents = sum(1 for r in non_main if r.kind == "agent" and r.status == RUNNING)
+    active_agents = sum(1 for r in non_main if r.kind == "agent" and r.status in ACTIVE_STATUSES)
+    running_shells = agent.services.jobs.live_count()
+    running_activities = sum(1 for r in non_main if not r.long_lived and r.status == RUNNING)
+    transient_tags = sorted({r.kind for r in non_main if not r.long_lived and r.status == RUNNING})
+    if bits and len(bits) == 1 and bits[0].plain in ("閒置", "idle"):
+        if interrupter.request is not None:
+            bits = [Text("處理中", style="cyan")]
+        elif active_agents > 0 or running_shells > 0:
+            bits = [Text("背景執行中", style="cyan")]
+    return status_line(
+        console,
+        task_bits=bits,
+        usage=agent.scope.usage.snapshot(),
+        ctx_tokens=context_estimate(agent),
+        window=effective_window(agent, cfg),
+        clear_at=comp.clear_at,
+        summarize_at=comp.summarize_at,
+        mode=agent.config.mode,
+        background=background_summary_label(agent),
+        agents=running_agents,
+        shells=running_shells,
+        activities=running_activities,
+        panel_rows=len(non_main),
+        activity_tags=transient_tags,
+        keybind_hint="Ctrl+G 編輯" if screen is not None else None,
+        reserved_cells=screen.status_reserved_cells if screen is not None else 0,
+    )
+
+
+def _unified_rows(
+    app: Any,
+    dismissed_shells: set[str],
+    shell_mono_times: dict[str, tuple[float, float | None]],
+    project_shell_rows_fn: Callable[..., list[Any]],
+    now: float | None = None,
+    *,
+    pause_eviction: bool = False,
+) -> list[Any]:
+    ts = time.monotonic() if now is None else now
+    registry = app.agent.services.agent_registry
+    lead_m = app.agent.lead_model
+    registry.attach_main(app.agent.scope.usage.root(), model=str(getattr(lead_m, "name", "") or ""))
+    reg_rows = registry.snapshot(ts, pause_eviction=pause_eviction)
+    sh_rows = project_shell_rows_fn(
+        app.agent.services.jobs.jobs,
+        ts,
+        dismissed=dismissed_shells,
+        mono_times=shell_mono_times,
+        pause_eviction=pause_eviction,
+    )
+    return [*reg_rows, *sh_rows]
+
+
+async def setup_interactive_ui(
+    app: Any,
+    console: Console,
+    cfg: Config,
+    renderer: Any,
+    screen: Any,
+    interrupter: RequestInterrupter,
+    loop: Any,
+    unsub_ui_listeners: list[Callable[[], None]],
+    *,
+    project_shell_rows_fn: Callable[..., list[Any]] | None = None,
+) -> tuple[Callable[[], None], Callable[[], None], Callable[[], None]]:
+    # Pre-warm frozen system prompt and initial task snapshot off the event loop so first status render never blocks UI.
+    try:
+        await asyncio.to_thread(app.agent.system_prompt)
+    except OSError:
+        pass
+    if screen is not None:
+        await asyncio.sleep(0)
+
+    task_cache = TaskCacheController(app, screen, loop)
+    await task_cache.prewarm()
+
+    def _on_renderer_event(e: ev.Event) -> None:
+        if isinstance(e, ev.TaskChanged):
+            task_cache.invalidate()
+
+    renderer.on_event = _on_renderer_event
+
+    dismissed_shells: set[str] = set()
+    shell_mono_times: dict[str, tuple[float, float | None]] = {}
+    footer_hysteresis = FooterHysteresis()
+    shell_rows_fn = project_shell_rows_fn if project_shell_rows_fn is not None else project_shell_rows
+
+    def _rows(now: float | None = None, *, pause_eviction: bool = False) -> list[Any]:
+        return _unified_rows(
+            app,
+            dismissed_shells,
+            shell_mono_times,
+            shell_rows_fn,
+            now=now,
+            pause_eviction=pause_eviction,
+        )
+
+    def _build_status() -> Text | None:
+        return build_status_line(console, cfg, app.agent, interrupter, screen, task_cache.get(), _rows())
+
+    def _build_footer(width: int, selected: str | None, pause_fade: bool) -> list[Text]:
+        now = time.monotonic()
+        return footer_hysteresis.render(_rows(now, pause_eviction=pause_fade), width, now=now, selected=selected, pause_fade=pause_fade)
+
+    def _footer_selectable(selected: str | None, pause_fade: bool) -> list[Any]:
+        now = time.monotonic()
+        return footer_hysteresis.selectable_rows(_rows(now, pause_eviction=pause_fade), now, selected=selected, pause_fade=pause_fade)
+
+    def _footer_next_expiry() -> float | None:
+        if screen is None:
+            return None
+        now_m = time.monotonic()
+        pause = screen._footer_pause_fade()
+        return footer_hysteresis.next_expiry(_rows(now_m, pause_eviction=pause), now_m, selected=screen._footer_sel, pause_fade=pause)
+
+    def _open_activity_viewer(initial_id: str | None = None, initial_subview: str = "list") -> ActivityPanel:
+        subview = "detail" if initial_subview == "detail" else "list"
+        pool = getattr(app.agent.services, "model_pool", None)
+        slot_fn = getattr(pool, "slot_summary", None)
+        return ActivityPanel(
+            fetch_items=lambda: build_activity_items(_rows(pause_eviction=True), app.agent.services.jobs.jobs),
+            fetch_log=lambda name: log_background_row(app.agent, name),
+            stop_item=lambda name: stop_background_row(app.agent, name),
+            clear_item=lambda name: clear_background_row(app.agent, name, dismissed_shells),
+            detach_monitor=app.agent.services.jobs.detach_monitor,
+            slot_summary_fn=slot_fn if callable(slot_fn) else None,
+            fetch_named_agents=lambda: named_agent_defs(app.agent),
+            initial_id=initial_id,
+            initial_subview=subview,
+        )
+
+    def attach_ui_callbacks() -> None:
+        if screen is None:
+            renderer.status_fn = _build_status
+            return
+        screen.status_fn = _build_status
+        screen.activity_digest_fn = lambda: compute_activity_digest(
+            _rows(),
+            app.agent.services.jobs.live_count(),
+            footer_hysteresis.held_rows,
+        )
+        screen.footer_fn = _build_footer
+        screen.footer_selectable_fn = _footer_selectable
+        screen.footer_next_expiry_fn = _footer_next_expiry
+        screen.on_reset_footer = footer_hysteresis.reset
+        screen.on_open_activity_viewer = _open_activity_viewer
+        screen.task_fn = task_cache.build_lines
+        screen.task_collapse_due_fn = task_cache.collapse_due
+        unsub_ui_listeners.append(
+            app.agent.services.agent_registry.add_listener(lambda: screen.mark_dirty("footer", "status"))
+        )
+        unsub_ui_listeners.append(
+            app.agent.services.jobs.add_listener(lambda: screen.mark_dirty("footer", "status"))
+        )
+        if app.agent.services.tasks is not None:
+            unsub_ui_listeners.append(app.agent.services.tasks.add_listener(task_cache.invalidate))
+
+    return attach_ui_callbacks, task_cache.invalidate, task_cache.mark_turn_boundary
+
+
+def task_was_interrupted(task: asyncio.Task[Any]) -> bool:
+    if task.cancelled():
+        return True
+    if task.done() and task.exception() is None:
+        res = task.result()
+        return isinstance(getattr(res, "terminal", None), ev.TerminalInterrupted)
+    return False
+
+
+def handle_interrupt_dequeue(router: Any, screen: Any) -> None:
+    drain = getattr(router, "drain_pending_on_interrupt", None)
+    drained = drain() if callable(drain) else []
+    if not drained:
+        return
+    if screen is not None:
+        screen.restore_draft_or_notice(drained)
+        return
+    restore = getattr(router, "restore_draft_or_notice", None)
+    if callable(restore):
+        restore(drained)
+
+
+async def run_interruptible_work(
+    work: Any,
+    *,
+    interrupter: RequestInterrupter,
+    router: Any,
+    screen: Any,
+) -> asyncio.Task[Any]:
+    """跑 work（一次請求或一個斜線指令），讓 Esc、Ctrl-C、SIGINT 能取消它：回傳結束的 task，被取消時 task.cancelled()。"""
+    task = asyncio.create_task(work)
+    interrupter.request = task
+    if screen is not None:
+        screen.invalidate_status()
+    try:
+        async with router.steering():
+            await asyncio.wait({task})
+            if task_was_interrupted(task):
+                mark = getattr(router, "mark_interrupted", None)
+                if callable(mark):
+                    mark()
+    except asyncio.CancelledError:
+        task.cancel()
+        if interrupter.forced_exit:
+            try:
+                async with asyncio.timeout(0.15):
+                    await asyncio.gather(task, return_exceptions=True)
+            except TimeoutError:
+                pass
+        else:
+            await asyncio.gather(task, return_exceptions=True)
+        raise
+    finally:
+        interrupter.request = None
+        if screen is not None:
+            screen.reset_cancel_state()
+            screen.invalidate_status()
+    return task
+
+
+async def run_prompt_turn(
+    text: str,
+    *,
+    app: Any,
+    console: Console,
+    agent: Agent,
+    renderer: Any,
+    router: Any,
+    screen: Any,
+    interrupter: RequestInterrupter,
+    can_use_tool: Any,
+) -> bool:
+    if agent.lead_model is None and not agent.services.model_pool.is_configured:
+        console.print(Text(NO_MODEL_HINT, style="yellow"), soft_wrap=True)
+        return False
+    if text.strip():
+        agent.services.agent_registry.clear_failed_system_activities()
+        if screen is not None:
+            screen.invalidate_status()
+
+    async def _turn() -> ev.Done | None:
+        await app.drain_background_tasks()
+        return await run_once(text, agent, renderer, can_use_tool)
+
+    task = await run_interruptible_work(_turn(), interrupter=interrupter, router=router, screen=screen)
+    interrupted = task.cancelled()
+    if interrupted:
+        console.print(Text("· 已中斷", style="dim"))
+        handle_interrupt_dequeue(router, screen)
+    else:
+        done = task.result()
+        if done is not None and isinstance(done.terminal, ev.TerminalInterrupted):
+            interrupted = True
+            handle_interrupt_dequeue(router, screen)
+    warn_trace_failure(agent.scope.session, console)
+    if refresh_project(app):
+        console.print(Text("· 專案說明檔或 Skill 有變動，已重新載入", style="dim"))
+    return interrupted
+
+
+async def run_slash_command(
+    text: str,
+    *,
+    app: Any,
+    console: Console,
+    agent: Agent,
+    renderer: Any,
+    router: Any,
+    screen: Any,
+    interrupter: RequestInterrupter,
+    can_use_tool: Any,
+) -> tuple[bool, bool]:
+    head = text.strip().split(None, 1)[0].lower() if text.strip() else ""
+
+    async def _dispatch() -> Any:
+        if head not in ("/clear", "/exit", "/quit", "/q"):
+            await app.drain_background_tasks()
+        return await dispatch(text, app)
+
+    task = await run_interruptible_work(_dispatch(), interrupter=interrupter, router=router, screen=screen)
+    if task.cancelled():
+        renderer.end_stream()  # 被中斷的指令（/compact、/recap）可能留下串流到一半的行與活動列
+        renderer.end_request()
+        console.print(Text("· 已中斷", style="dim"))
+        handle_interrupt_dequeue(router, screen)
+        warn_trace_failure(agent.scope.session, console)
+        return False, True
+    res = task.result()
+    warn_trace_failure(agent.scope.session, console)
+    if res.exit:
+        return True, False
+    if res.run_prompt:
+        return False, await run_prompt_turn(
+            res.run_prompt,
+            app=app,
+            console=console,
+            agent=agent,
+            renderer=renderer,
+            router=router,
+            screen=screen,
+            interrupter=interrupter,
+            can_use_tool=can_use_tool,
+        )
+    return False, False
+
+
+async def run_shell_escape_command(
+    text: str,
+    *,
+    app: Any,
+    console: Console,
+    agent: Agent,
+    renderer: Any,
+    router: Any,
+    screen: Any,
+    interrupter: RequestInterrupter,
+) -> bool:
+    cmd = text[1:].strip()
+    if not cmd:
+        console.print(Text(USER_SHELL_USAGE, style="dim"), soft_wrap=True)
+        return False
+    task = await run_interruptible_work(
+        run_user_shell(cmd, app),
+        interrupter=interrupter,
+        router=router,
+        screen=screen,
+    )
+    interrupted = task.cancelled()
+    if interrupted:
+        renderer.end_stream()
+        renderer.end_request()
+        console.print(Text("· 已中斷", style="dim"))
+        handle_interrupt_dequeue(router, screen)
+    else:
+        task.result()
+    warn_trace_failure(agent.scope.session, console)
+    return interrupted
+
+
+def expand_line_skills(line: str, *, console: Console, agent: Agent) -> str:
+    if "/" not in line or agent.services.project is None:
+        return line
+    expanded = expand_inline_skills(
+        line,
+        agent.services.project,
+        agent.scope.session,
+        tool_names=agent.scope.tools.names(),
+        notify=lambda msg: console.print(Text(msg, style="yellow"), soft_wrap=True),
+    )
+    return expanded or line
+
+
+def next_held_provider(router: Any) -> Callable[[], str | None]:
+    take_next_held = getattr(router, "take_next_held", None)
+    if callable(take_next_held):
+        return take_next_held
+    held_iter = iter(router.take_held())
+    return lambda: next(held_iter, None)
+
+
+async def drain_held_commands(
+    *,
+    app: Any,
+    console: Console,
+    agent: Agent,
+    renderer: Any,
+    router: Any,
+    screen: Any,
+    interrupter: RequestInterrupter,
+    can_use_tool: Any,
+) -> bool:
+    next_held = next_held_provider(router)
+    while (held := next_held()) is not None:
+        if screen is None:
+            shown_held = redact(held) if held.startswith("!") else mask_command_secrets(held)
+            console.print(Text(f"· 執行你剛才排的指令 {shown_held}", style="dim"))
+        else:
+            router.show_consumed(held)
+        if held.startswith("!"):
+            if await run_shell_escape_command(
+                held,
+                app=app,
+                console=console,
+                agent=agent,
+                renderer=renderer,
+                router=router,
+                screen=screen,
+                interrupter=interrupter,
+            ):
+                return False
+        else:
+            should_exit, held_interrupted = await run_slash_command(
+                held,
+                app=app,
+                console=console,
+                agent=agent,
+                renderer=renderer,
+                router=router,
+                screen=screen,
+                interrupter=interrupter,
+                can_use_tool=can_use_tool,
+            )
+            if should_exit:
+                return True
+            if held_interrupted:
+                return False
+    return False
+
+
+async def run_interactive_loop(
+    app: Any,
+    console: Console,
+    agent: Agent,
+    renderer: Any,
+    router: Any,
+    screen: Any,
+    interrupter: RequestInterrupter,
+    can_use_tool: Any,
+    boot: BootstrapState,
+    trace: Any,
+    *,
+    interactive_tty: bool,
+    invalidate_tasks: Callable[[], None] | None,
+    mark_tasks_turn_boundary: Callable[[], None] | None,
+) -> None:
+    boot.mark("ready")
+    if trace is not None:
+        boot.flush_to(trace)
+        trace.lifecycle("ready")
+        trace.lifecycle("running", detail="repl")
+    wake = IdleWake(
+        has_notices=lambda: agent.services.jobs.has_notices(agent.scope.name)
+        or agent.services.background_tasks.has_notices(agent.scope.task_owner),
+        has_draft=router.has_draft,
+        notify=lambda msg: console.print(Text(msg, style="dim")),
+        is_blocked=(lambda: screen.panel is not None or screen.in_footer) if screen is not None else None,
+    )
+    ctx = {
+        "app": app,
+        "console": console,
+        "agent": agent,
+        "renderer": renderer,
+        "router": router,
+        "screen": screen,
+        "interrupter": interrupter,
+    }
+    while True:
+        if interactive_tty:
+            if invalidate_tasks is not None:
+                invalidate_tasks()
+            if screen is None:
+                renderer.print_status(inline=False)
+        if not router.is_interactive_tty:
+            console.print("\n[bold]>[/bold] ", end="")
+        try:
+            if screen is None and router.is_interactive_tty:  # the thread that reads this prompt cannot be cancelled
+                line: str | None = await router.next_prompt()
+            else:
+                line = await wake.next_line(router.next_prompt)
+        except EOFError:
+            break
+        woken = line is None  # notices for the lead arrived while idle: run a turn whose message is just them
+        line = (line or "").strip()
+        if not line and not woken:
+            continue
+        if interactive_tty and not woken and mark_tasks_turn_boundary is not None:
+            mark_tasks_turn_boundary()
+        if line.startswith("/"):
+            should_exit, _ = await run_slash_command(line, can_use_tool=can_use_tool, **ctx)
+            if should_exit:
+                break
+            continue
+        if line.startswith("!"):
+            await run_shell_escape_command(line, **ctx)
+            continue
+        line = expand_line_skills(line, console=console, agent=agent)
+        if await run_prompt_turn(line, can_use_tool=can_use_tool, **ctx):
+            continue
+        if await drain_held_commands(can_use_tool=can_use_tool, **ctx):
+            break
+
+
+def build_session_renderer(
+    console: Console,
+    agent: Agent,
+    cfg: Config,
+    screen: Any,
+    *,
+    renderer_cls: Any,
+    print_mode: bool,
+    json_out: bool,
+    stream_json: bool = False,
+    session_id: str,
+) -> tuple[Any, Any]:
+    def compaction_thresholds() -> tuple[int, int]:
+        comp = agent.effective_compaction()
+        return comp.clear_at, comp.summarize_at
+
+    renderer = renderer_cls(
+        console,
+        window=lambda: effective_window(agent, cfg),
+        context_fn=lambda: context_estimate(agent),
+        thresholds_fn=compaction_thresholds,
+        ui_store=screen.ui.store if screen is not None else None,
+        workdir=cfg.workdir,
+        show_turn_telemetry=cfg.show_turn_telemetry,
+        thinking_display=cfg.thinking_display,
+    )
+    if print_mode and not json_out:
+        renderer.answer_console = Console(highlight=False)  # 模型的回覆文字走 stdout；工具卡、狀態列留在 stderr
+    if screen is not None:
+        renderer.card_sink = screen.put_card
+        renderer.on_status_stale = screen.invalidate_status
+        screen.on_toggle_expand = renderer.toggle_all_cards
+        screen.on_clear_transcript = renderer.reset_cards
+        screen.set_spinner_spec(spinner_spec_from_config(cfg))
+        renderer.agent_log_fn = agent.services.agent_registry.transcript
+    out = JsonOutput(stream_json, session_id) if json_out else renderer
+    return renderer, out
+
+
+def create_session_router(
+    console: Console,
+    agent: Agent,
+    *,
+    router_cls: Any,
+    screen: Any = None,
+    interrupter: RequestInterrupter | None = None,
+) -> Any:
+    router = router_cls(
+        console,
+        commands=all_slash_commands(agent.services.project),
+        workdir=agent.scope.workdir,
+        read_denied=lambda: agent.services.permissions.read_deny_filter(agent.check_scope()),
+    )
+    if screen is not None and interrupter is not None:
+        router.attach_screen(screen)
+        screen.is_idle = lambda: interrupter.request is None
+        screen.mode_fn = lambda: agent.config.mode
+        screen.on_rewind = lambda: router._deliver("/rewind") if interrupter.request is None else None
+    return router
+
+
+def wire_interactive_session(
+    console: Console,
+    agent: Agent,
+    cfg: Config,
+    renderer: Any,
+    router: Any,
+    interrupter: RequestInterrupter,
+    *,
+    screen: Any,
+    make_permission_prompt_fn: Callable[..., Any],
+    make_bg_handler_fn: Callable[[Any], Any],
+    make_user_asker_fn: Callable[..., Any],
+    cycle_mode_fn: Callable[..., str],
+) -> tuple[App, Any]:
+    router.start()
+    router.on_interrupt = interrupter.interrupt
+    router.on_cycle_mode = lambda: cycle_mode_fn(agent, console=console)
+    prompt_lock = asyncio.Lock()
+    router.prompt_lock = prompt_lock
+    router.on_notice = renderer.note
+    renderer.draw_status_elsewhere = router.take_status
+    router.on_status_flush = renderer.print_status
+    can_use_tool = make_permission_prompt_fn(console, renderer, router, prompt_lock, workdir=cfg.workdir)
+    bg_can_use_tool = make_permission_prompt_fn(
+        console,
+        renderer,
+        router,
+        prompt_lock,
+        interrupt_on_cancel=False,
+        workdir=cfg.workdir,
+        defer_when_drafting=True,
+    )
+    agent.services.permission_queue.set_handler(make_bg_handler_fn(bg_can_use_tool))
+    agent.scope.ask_user = make_user_asker_fn(renderer, router, prompt_lock)
+    app = App(console=console, agent=agent, renderer=renderer, cfg=cfg, input_layer=router)
+    agent.scope.steer = router.drain_steer
+    agent.scope.steer_return = router.return_steers
+    if screen is not None:
+        screen.get_last_assistant_text = lambda: last_assistant_text(agent.scope.session.messages)
+        screen.live_background_count = lambda: live_background_count(app.agent)
+    return app, can_use_tool
+
+
+def prepare_startup_memory(
+    agent: Agent,
+    cfg: Config,
+    *,
+    schedule_consolidation_fn: Callable[..., Any],
+) -> asyncio.Task[Any] | None:
+    enabled = bool(cfg.auto_memory and cfg.memory_extraction and not cfg.restrict_project)
+    agent.reconfigure(
+        memory_extraction=enabled,
+        memory_read_only=bool(cfg.restrict_project),
+    )
+    if enabled and agent.services.project is not None:
+        proj_store = next((s for s in agent.services.project.memory_stores if s.scope == "project"), None)
+        if proj_store is not None:
+            return schedule_consolidation_fn(
+                proj_store,
+                agent.services.model_pool,
+                workspace_root=cfg.workdir,
+                session=agent.scope.session,
+            )
+    return None
+
+
+def print_startup_banner(
+    console: Console,
+    agent: Agent,
+    cfg: Config,
+    *,
+    version: str,
+    model_name: str,
+    screen: Any,
+    startup_notices: Any,
+    startup_window_notes: list[Any],
+    startup_slot_note: str | None,
+    startup_hook_events: list[Any],
+    out: Any,
+    attach_ui_callbacks: Callable[[], None] | None,
+) -> None:
+    fact = window_fact(agent)
+    pool = agent.services.model_pool
+    active_lead = agent.lead_model
+    if attach_ui_callbacks is not None:
+        attach_ui_callbacks()
+    print_welcome(
+        console,
+        version=version,
+        model=model_name,
+        base_url=getattr(active_lead, "base_url", "") if active_lead is not None else "",
+        context_tokens=effective_window(agent, cfg) if pool.is_configured else 0,
+        context_source=fact.label if fact else "",
+        workdir=str(agent.scope.workdir),
+        mode=agent.config.mode,
+        session_id=agent.scope.session.id,
+        resumed_messages=len(agent.scope.session.messages),
+        shell=current_shell().label,
+        model_configured=pool.is_configured,
+        restricted=bool(cfg.restrict_project),
+    )
+    project = agent.services.project
+    plugin_packs = project.plugin_discovery.packs if project.plugin_discovery is not None else ()
+    loaded = [
+        f"{len(project.instructions)} 個專案說明檔" if project.instructions else "",
+        f"{len(project.skills)} 個 Skill" if project.skills else "",
+        f"{len(plugin_packs)} 個 Plugin Pack" if plugin_packs else "",
+        f"{agent.services.hooks.count()} 個 hook" if agent.services.hooks.count() else "",
+    ]
+    if any(loaded):
+        console.print(Text(f"· 已載入 {'、'.join(x for x in loaded if x)}（/context 查看）", style="dim"))
+    if startup_notices is not None:
+        startup_notices.flush()
+    for note in startup_window_notes:
+        console.print(diagnostic_warning(note, console=console), soft_wrap=True)
+    if startup_slot_note is not None:
+        console.print(Text(startup_slot_note, style="dim"))
+    for ran in startup_hook_events:
+        out.handle(ran)
+    if screen is not None:
+        screen.starting_up = False
+        screen.mark_dirty("status", "footer", "tasks", "transcript")
+
+
+async def start_mcp_and_notices(console: Console, agent: Agent, router: Any) -> None:
+    if agent.services.mcp is not None and agent.services.mcp.configs:
+        statuses = await agent.services.mcp.start_all(agent.scope.tools)
+        ok_n = sum(1 for s in statuses if s.connected)
+        tool_n = sum(s.tool_count for s in statuses if s.connected)
+        if ok_n:
+            console.print(Text(f"· 已連線 {ok_n} 個 MCP 伺服器（{tool_n} 個延遲工具，可用 /mcp 查看）", style="dim"))
+        for s in statuses:
+            if not s.connected and s.error != "disabled":
+                console.print(Text(f"· MCP 伺服器 {s.name} 連線失敗：{s.error}", style="yellow"))
+    if router.fallback_notice:
+        console.print(Text(f"· {router.fallback_notice}", style="dim"))
