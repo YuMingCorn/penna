@@ -106,6 +106,7 @@ _NO_FIELD = ConditionalContainer(Window(), filter=Never())
 CHOICE_GUARD_S = 0.5
 STATUS_TTL_S = 0.4
 STATUS_IDLE_S = 5.0
+NOTICE_TTL_S = 4.0
 FRAME_S = 1 / 30
 TICK_S = COALESCED_TICK_S
 IDLE_POLL_S = 0.5
@@ -123,7 +124,7 @@ SHORTCUTS: tuple[tuple[str, str], ...] = (
     ("Alt+A", "處理待核准背景權限"),
     ("/", "斜線指令"), ("@", "插入檔案路徑"),
     ("!", "行首 ! 直接執行本機 Shell（輸出注入上下文）"),
-    ("PgUp / PgDn", "捲動對話"), ("Ctrl+End", "回到底部"),
+    ("PgUp / PgDn", "捲動對話"), ("Ctrl+Home / Ctrl+End", "回到頂部 / 回到底部"),
     ("Ctrl+L", "重畫畫面"),
     ("Ctrl+A / Ctrl+E", "行首 / 行尾（Home / End 亦同）"), ("Ctrl+Shift+A", "全選（支援的終端機；Shift+方向鍵選取）"),
     ("Ctrl+W / Ctrl+U / Ctrl+K", "刪字 / 刪到行首 / 刪到行尾"),
@@ -207,7 +208,8 @@ class FullScreen:
         self._panel_done: asyncio.Future | None = None
         self._panel_bound = False
         self._form_bound = False
-        self.notice = ""
+        self._notice = ""
+        self._notice_until: float | None = None
         self.closed = False
         self._exit_requested = False
         self._ask_lock = asyncio.Lock()
@@ -416,6 +418,15 @@ class FullScreen:
     def take_pending(self) -> list[str | None]:
         pending, self._pending = self._pending, []
         return pending
+
+    @property
+    def notice(self) -> str:
+        return self._notice
+
+    @notice.setter
+    def notice(self, value: str) -> None:
+        self._notice = value
+        self._notice_until = (self.clock() + NOTICE_TTL_S) if value else None
 
     @property
     def status_fn(self) -> Callable[[], Text | None] | None:
@@ -915,6 +926,16 @@ class FullScreen:
                     due = self.task_collapse_due_fn()
                     if due is not None and now >= due:
                         self.mark_dirty("tasks", "status")
+
+                if (
+                    self._notice_until is not None
+                    and now >= self._notice_until
+                    and not self._shutting_down
+                    and self._confirm_exit_count is None
+                ):
+                    self.notice = ""
+                    self._notice_until = None
+                    self._request_frame()
             except Exception:
                 pass
 
@@ -963,7 +984,8 @@ class FullScreen:
 
     def _drop_notice(self, _buf: Any) -> None:
         self._armed = None
-        self.notice = ""
+        self._notice = ""
+        self._notice_until: float | None = None
         self.show_shortcuts = False
 
     def _has_composer_draft(self) -> bool:
@@ -1065,7 +1087,7 @@ class FullScreen:
             last_col = (i % cols) == cols - 1 or i == len(SHORTCUTS) - 1
             out.append(("", "  " if i % cols == 0 else ""))
             out.append((f"fg:{t.highlight_fg}", key + " " * (key_w - get_cwidth(key))))
-            out.append(("fg:#94a3b8", desc if last_col else desc + " " * (col_w - key_w - get_cwidth(desc))))
+            out.append(("dim", desc if last_col else desc + " " * (col_w - key_w - get_cwidth(desc))))
             if last_col and i < len(SHORTCUTS) - 1:
                 out.append(("", "\n"))
         return out
@@ -1141,11 +1163,13 @@ class FullScreen:
         else:
             focus = self.focus()
             hints = HINTS[focus]
+            if focus == Focus.COMPOSER and not self.input_area.text and self._footer_visible_rows > 0:
+                hints = (*hints, ("↓", " 任務列"))
         for idx, (key, desc) in enumerate(hints):
             if idx:
-                frags.append(("fg:#475569", " · "))
+                frags.append(("dim", " · "))
             frags.append((f"fg:{t.highlight_fg}", key))
-            frags.append(("fg:#64748b", desc))
+            frags.append(("dim", desc))
         return frags
 
     def _scrolled_rule(self, i: int, n: int, tally: str = "") -> str:
@@ -1183,7 +1207,7 @@ class FullScreen:
             q.scroll_top = top = max(0, min(top, total - max_visible))
             end = min(total, top + max_visible)
             if top > 0:
-                out.append(("fg:#64748b", f"  ↑ 還有 {top} 項\n"))
+                out.append(("dim", f"  ↑ 還有 {top} 項\n"))
         else:
             q.scroll_top = 0
             top, end = 0, total
@@ -1194,23 +1218,23 @@ class FullScreen:
             desc = f" — {ch.description}" if ch.description else ""
             prefix = format_choice_prefix(i + 1, ch.key)
             if on:
-                out.append((f"bold bg:{t.highlight_bg} fg:{t.highlight_fg}", "❯ "))
-                out.append((f"bold bg:{t.highlight_bg} fg:#fde047", prefix))
-                out.append((f"bold bg:{t.highlight_bg} fg:#f8fafc", f" {ch.label}"))
+                out.append(("bold reverse", "❯ "))
+                out.append(("bold reverse", prefix))
+                out.append(("bold reverse", f" {ch.label}"))
                 if desc:
-                    out.append((f"bg:{t.highlight_bg} fg:{t.secondary}", desc))
+                    out.append(("reverse dim", desc))
                 out.append(("", "\n"))
             else:
                 out.append(("", "  "))
                 out.append((f"fg:{t.secondary}", prefix))
                 out.append(("", f" {ch.label}"))
                 if desc:
-                    out.append(("fg:#64748b", desc))
+                    out.append(("dim", desc))
                 out.append(("", "\n"))
         if end < total:
-            out.append(("fg:#64748b", f"  ↓ 還有 {total - end} 項\n"))
+            out.append(("dim", f"  ↓ 還有 {total - end} 項\n"))
         hint = "↑↓ 選擇或直接輸入 · Enter 確認 · Esc 取消" if q.allow_free_text else "↑↓ 選擇 · Enter 確認 · Esc 取消"
-        out.append(("fg:#64748b", hint))
+        out.append(("dim", hint))
         return out
 
     def _form_fragments(self) -> Fragments:
@@ -1235,9 +1259,6 @@ class FullScreen:
         prefix: Fragments = []
         if not self._mouse_enabled:
             prefix.extend([(f"bold fg:{t.status_warn}", " [選取模式 F2] "), ("", " ")])
-        pending = self.ui.store.get().pending_approvals
-        if pending > 0:
-            prefix.extend([(f"bold fg:{t.status_error}", f" ⚠ 待核准 {pending} (Alt+A) "), ("", " ")])
         prefix_cells = sum(get_cwidth(txt) for _, txt in prefix)
         return prefix, prefix_cells
 
@@ -1430,7 +1451,8 @@ class FullScreen:
         buf.load_history_if_not_yet_loaded()
         if blank:
             return
-        self.notice = ""
+        self._notice = ""
+        self._notice_until: float | None = None
         self.reset_cancel_state()
         self.scroll_to_bottom()
         if self._request_running or any(self.waiting()):
@@ -1634,7 +1656,8 @@ class FullScreen:
         self.reset_cancel_state()
         self._armed = None
         self.forced_exit_requested = True
-        self.notice = ""
+        self._notice = ""
+        self._notice_until: float | None = None
         cb = self.on_force_exit
         if cb is not None:
             cb()

@@ -11,7 +11,7 @@ from prompt_toolkit.mouse_events import MouseButton, MouseEventType
 from prompt_toolkit.utils import get_cwidth
 
 from ..keymap import caret_point
-from ..theme import current_theme, no_color_enabled
+from ..theme import no_color_enabled
 from ..tui_state import AppStateStore, Focus
 from .transcript import (
     Fragments,
@@ -38,11 +38,11 @@ CANCEL_ESCALATE_NOTICE = "請求尚未回應取消，再按一次 Ctrl+C 強制�
 _SCROLL = ("PgUp/PgDn", " 捲動")
 HINTS: dict[Focus, tuple[tuple[str, str], ...]] = {
     Focus.MODAL: (("Esc", " 關閉"),),
-    Focus.SEARCH: (("Ctrl-R", " 上一筆"), ("Enter", " 選用"), ("Ctrl-C / Ctrl-G", " 取消")),
+    Focus.SEARCH: (("Ctrl+R", " 上一筆"), ("Enter", " 選用"), ("Ctrl+C / Ctrl+G", " 取消")),
     Focus.APPROVAL: (("Enter", " 確認"), ("Esc", " 取消"), _SCROLL),
     Focus.AUTOCOMPLETE: (),     # 補全選單浮在游標下方、蓋住這一列：選單本身就是提示，這一列留白免得混在一起
     Focus.RUNNING: (("Enter", " 排隊待注入"), ("Esc", " 中斷")),
-    Focus.COMPOSER: (("Enter", " 送出"), ("Alt+Enter", " 換行"), _SCROLL, ("Shift+Tab", " 模式"), ("?", " 快捷鍵")),
+    Focus.COMPOSER: (("Enter", " 送出"), ("Alt+Enter", " 換行"), _SCROLL, ("?", " 快捷鍵")),
 }
 
 
@@ -178,7 +178,6 @@ class CompletionMenuControl(UIControl):
             gap = 0
             meta_room = 0
 
-        t = current_theme()
         no_color = no_color_enabled()
         rows: list[Fragments] = []
 
@@ -191,11 +190,11 @@ class CompletionMenuControl(UIControl):
             meta = cut_cells(comp.display_meta_text, meta_room) if meta_room > 0 and comp.display_meta_text else ""
 
             if is_sel:
-                row_style = "reverse" if no_color else f"bold fg:{t.highlight_fg} bg:{t.highlight_bg}"
-                meta_style = "reverse" if no_color else f"fg:{t.muted} bg:{t.highlight_bg}"
+                row_style = "bold reverse" if not no_color else "reverse"
+                meta_style = "reverse dim" if not no_color else "reverse"
             else:
                 row_style = ""
-                meta_style = f"fg:{t.muted}"
+                meta_style = "dim"
 
             frags: Fragments = [(row_style, prefix + label + pad)]
             used = get_cwidth(prefix) + get_cwidth(label) + len(pad)
@@ -210,7 +209,7 @@ class CompletionMenuControl(UIControl):
         if has_overflow:
             total = len(completions)
             ind = f"  ↑↓ 捲動（{selected + 1}/{total}）" if selected is not None else f"  ↑↓ 捲動（共 {total} 項）"
-            rows.append([(f"fg:{t.muted}", cut_cells(ind, w))])
+            rows.append([("dim", cut_cells(ind, w))])
 
         return UIContent(get_line=lambda i: rows[i] if i < len(rows) else [], line_count=len(rows))
 

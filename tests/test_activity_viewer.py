@@ -583,7 +583,7 @@ async def test_item8_wait_for_approval_slot_defers_while_modal_open_no_deadlock(
     assert screen.panel is panel
 
     # While modal is open, approval must defer (even with empty composer and defer_when_drafting=False)
-    # and increment pending_approvals so the status bar shows ⚠ 待核准!
+    # and increment pending_approvals so the top hairline rule shows ⚠ 待核准 (without duplicating in status bar)!
     slot_acquired = asyncio.Event()
 
     async def _approval_flow() -> None:
@@ -596,7 +596,8 @@ async def test_item8_wait_for_approval_slot_defers_while_modal_open_no_deadlock(
     await asyncio.sleep(0.02)
     assert not slot_acquired.is_set()
     assert screen.ui.store.get().pending_approvals == 1
-    assert "⚠ 待核准" in _flat_text(screen._status_prefix()[0])
+    assert "⚠ 待核准" in _flat_text(screen._rule_fragments())
+    assert "⚠ 待核准" not in _flat_text(screen._status_prefix()[0])
 
     # Closing the modal wakes wait_for_approval_slot and releases _ask_lock with zero deadlock!
     screen._close_panel()
@@ -632,7 +633,7 @@ def test_item9_banner_restricted_notice():
     con2.print(welcome(version="1.0.0", model="m1", workdir="/repo", mode="default", session_id="s1", restricted=True))
     out2 = con2.file.getvalue()
     assert "Welcome to penna" in out2
-    assert "受限模式（專案設定/Skill/Agent 未載入，用 /trust add 信任）" in out2
+    assert "受限模式（專案設定/Skill/Agent 未載入，輸入 /trust 管理）" in out2
 
 
 @pytest.mark.asyncio
@@ -1046,7 +1047,7 @@ def test_activity_viewer_key_rebound_to_alt_j_while_search_keeps_ctrl_g():
     assert ACTIVITY_VIEWER_LABEL == "Alt+J"
     assert ("Alt+J", "背景活動檢視（子代理／Shell／系統活動）") in SCREEN_ACTION_SHORTCUTS
     assert all(k != "Ctrl+G" for k, _ in SCREEN_ACTION_SHORTCUTS)
-    assert any("Ctrl-G" in k for k, _ in HINTS[Focus.SEARCH])
+    assert any("Ctrl+G" in k for k, _ in HINTS[Focus.SEARCH])
 
     bg_card = AgentCard("a1", "sub1", "explore", background=True, status="running", activity="思考中")
     status = agent_status_text(bg_card)
@@ -1106,3 +1107,65 @@ def test_model_retry_omits_esc_hint_when_non_interactive():
     r_tty = Renderer(Console(file=buf_tty, force_terminal=True, stderr=False))
     r_tty.handle(retry)
     assert "按 Esc 取消" in buf_tty.getvalue()
+
+
+def test_activity_panel_named_agents_tab_switch_and_render():
+    items = [ActivityItem(id="sub1", kind="agent", title="Explore", status=RUNNING)]
+    defs = [
+        SimpleNamespace(name="reviewer", source="project", model="qwen3", description="Reviews code diffs"),
+        SimpleNamespace(name="planner", source="builtin", model="", description="Plans steps"),
+    ]
+    calls = {"agents": 0, "stopped": []}
+
+    def _fetch_agents():
+        calls["agents"] += 1
+        return list(defs)
+
+    panel = ActivityPanel(
+        fetch_items=lambda: list(items),
+        fetch_named_agents=_fetch_agents,
+        stop_item=lambda item_id: (calls["stopped"].append(item_id), True)[1],
+    )
+    assert panel.tab == "activity"
+    initial_text = _flat_text(panel.render(100, 20))
+    assert "[活動 1]" in initial_text
+    assert "具名代理 2" in initial_text
+
+    # Switch to Named Agents tab via Tab
+    panel.handle("tab")
+    assert panel.tab == "agents"
+    ag_text = _flat_text(panel.render(100, 20))
+    assert "[具名代理 2]" in ag_text
+    assert "reviewer" in ag_text
+    assert "專案" in ag_text
+    assert "qwen3" in ag_text
+    assert "Reviews code diffs" in ag_text
+    assert "planner" in ag_text
+    assert "內建" in ag_text
+
+    # Navigate and ensure x/u do not trigger stop/detach on Named Agents tab
+    panel.insert("j")
+    assert panel.agent_cursor == 1
+    panel.insert("x")
+    panel.insert("y")
+    panel.insert("u")
+    assert calls["stopped"] == []
+
+    # Refresh reloads named agents
+    before = calls["agents"]
+    panel.insert("r")
+    assert calls["agents"] == before + 1
+
+    # Left/Right toggle tabs back and forth
+    panel.handle("right")
+    assert panel.tab == "activity"
+    panel.handle("left")
+    assert panel.tab == "agents"
+
+    # Empty state works cleanly when no fetch_named_agents callback is provided
+    plain_panel = ActivityPanel(fetch_items=lambda: [])
+    plain_panel.handle("tab")
+    assert plain_panel.tab == "agents"
+    assert "沒有具名代理定義" in _flat_text(plain_panel.render(80, 16))
+    plain_panel.handle("escape")
+    assert plain_panel.closed is True

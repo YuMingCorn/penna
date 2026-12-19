@@ -16,8 +16,11 @@ from .theme import current_theme
 _TIPS = (
     ("/help", " 看指令"),
     ("/mode", " 切換權限"),
-    ("Ctrl-C", " 中斷"),
-    ("Ctrl-D", " 離開"),
+    ("?", " 快捷鍵"),
+    ("Esc", " 中斷"),
+    ("F2", " 選取"),
+    ("Ctrl+C", " 中斷"),
+    ("Ctrl+D", " 離開"),
 )
 
 
@@ -74,7 +77,7 @@ def _welcome_cached(
     head.append(safe(encoding, "✻ "), style=f"bold {t.highlight_fg}")
     head.append("Welcome to ", style="bold")
     head.append_text(_brand_text("penna"))
-    head.append(f"  v{version}", style="#94a3b8")
+    head.append(f"  v{version}", style="dim")
 
     if configured and context_tokens > 0:
         ctx_val = Text()
@@ -113,7 +116,7 @@ def _welcome_cached(
         ("對話", sess_val),
     ]
     if restricted:
-        rows.append(("信任狀態", Text("受限模式（專案設定/Skill/Agent 未載入，用 /trust add 信任）", style="yellow")))
+        rows.append(("信任狀態", Text("受限模式（專案設定/Skill/Agent 未載入，輸入 /trust 管理）", style=t.status_warn)))
     info = Group(head, Text(""), kv_table(rows))
     grid = Table.grid(padding=(0, 3))
     grid.add_column(no_wrap=True)

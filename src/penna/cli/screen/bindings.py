@@ -283,7 +283,7 @@ def bind_composer_keys(screen: FullScreen, kb: KeyBindings, filters: dict[str, A
             buf.reset()
             screen._on_draft_changed(buf)
             if running:
-                screen.notice = "再按一次 Ctrl-C 中斷"
+                screen.notice = "再按一次 Ctrl+C 中斷"
         elif screen.starting_up:
             screen._trigger_forced_exit()
         elif screen._request_running and screen._cancel_started_at is not None:
@@ -300,7 +300,7 @@ def bind_composer_keys(screen: FullScreen, kb: KeyBindings, filters: dict[str, A
         elif second("c-c"):
             _try_exit(forced=True)
         else:
-            screen.notice = "再按一次 Ctrl-C 離開"
+            screen.notice = "再按一次 Ctrl+C 離開"
 
     @kb.add("c-d", filter=~confirming_exit & ~shutting_down)
     def _ctrl_d(event):
@@ -312,7 +312,7 @@ def bind_composer_keys(screen: FullScreen, kb: KeyBindings, filters: dict[str, A
         elif second("c-d"):
             _try_exit(forced=False)
         else:
-            screen.notice = "再按一次 Ctrl-D 離開"
+            screen.notice = "再按一次 Ctrl+D 離開"
 
     @kb.add("up", filter=composing & ~in_footer & Condition(lambda: not screen.input_area.text))
     def _pull_back(event):

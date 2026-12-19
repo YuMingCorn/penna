@@ -413,7 +413,7 @@ def add_prompt_bindings(kb: Any, *, on_cycle_mode: Callable[[Any], None] | None 
     add_newline_bindings(kb, filter=filter)
     add_edit_bindings(kb, filter=filter)
     if on_cycle_mode is not None:
-        kb.add("s-tab")(on_cycle_mode)
+        kb.add("s-tab", filter=filter)(on_cycle_mode)
 
 
 def add_screen_action_bindings(

@@ -1568,6 +1568,13 @@ async def _setup_interactive_ui(
             return lines
         return app.agent.services.agent_registry.transcript(name)
 
+    def _named_agent_defs() -> list[Any]:
+        defs = getattr(app.agent.services, "agent_defs", None)
+        agents_map = getattr(defs, "agents", None)
+        if not agents_map:
+            return []
+        return sorted(agents_map.values(), key=lambda ag: str(getattr(ag, "name", "")))
+
     def _open_activity_viewer(
         initial_id: str | None = None,
         initial_subview: str = "list",
@@ -1582,6 +1589,7 @@ async def _setup_interactive_ui(
             clear_item=_clear_bg_row,
             detach_monitor=app.agent.services.jobs.detach_monitor,
             slot_summary_fn=slot_fn if callable(slot_fn) else None,
+            fetch_named_agents=_named_agent_defs,
             initial_id=initial_id,
             initial_subview=subview,
         )
@@ -1591,8 +1599,10 @@ async def _setup_interactive_ui(
 
     def _mark_tasks_turn_boundary() -> None:
         nonlocal tasks_done_dismissed
-        if tasks_all_done_since is not None:
+        if tasks_all_done_since is not None and not tasks_done_dismissed:
             tasks_done_dismissed = True
+            if screen is not None:
+                screen.mark_dirty("tasks")
 
     def _build_tasks(width: int) -> list[Text]:
         nonlocal tasks_all_done_since, tasks_done_dismissed

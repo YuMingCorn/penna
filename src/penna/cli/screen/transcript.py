@@ -22,7 +22,7 @@ Fragments = list[tuple[str, str]]
 
 MAX_LINES = 5000
 WAITING_SHOWN = 2
-MUTED = "fg:#9ca3af"
+MUTED = "dim"
 
 _CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _ESCAPES = re.compile(r"[\x01\x1b\x9b]")
