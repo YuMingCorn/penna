@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import sys
 from collections.abc import Iterable, Iterator
@@ -55,18 +56,61 @@ def _env_known_secrets() -> tuple[str, ...]:
 
 
 def _redact_value(value: Any, *, known_secrets: Iterable[str] = ()) -> Any:
+    secrets = tuple(known_secrets)
     if isinstance(value, str):
-        return redact_secrets(value, known_secrets)
-    if isinstance(value, list):
-        return [_redact_value(item, known_secrets=known_secrets) for item in value]
-    if isinstance(value, dict):
-        return {
-            (_redact_value(k, known_secrets=known_secrets) if isinstance(k, str) else k): _redact_value(
-                v, known_secrets=known_secrets
-            )
-            for k, v in value.items()
-        }
-    return value
+        return redact_secrets(value, secrets)
+    if not isinstance(value, (list, dict)):
+        return value
+    root: Any = [] if isinstance(value, list) else {}
+    stack: list[tuple[Any, Any]] = [(value, root)]
+    while stack:
+        src, dst = stack.pop()
+        if isinstance(src, list):
+            for item in src:
+                _redact_push(dst, None, item, secrets, stack)
+        else:
+            for k, v in src.items():
+                rk = redact_secrets(k, secrets) if isinstance(k, str) else k
+                _redact_push(dst, rk, v, secrets, stack)
+    return root
+
+
+def _redact_push(
+    dst: Any,
+    key: Any,
+    value: Any,
+    secrets: tuple[str, ...],
+    stack: list[tuple[Any, Any]],
+) -> None:
+    if isinstance(value, str):
+        out: Any = redact_secrets(value, secrets)
+    elif isinstance(value, list):
+        out = []
+        stack.append((value, out))
+    elif isinstance(value, dict):
+        out = {}
+        stack.append((value, out))
+    else:
+        out = value
+    if isinstance(dst, list):
+        dst.append(out)
+    else:
+        dst[key] = out
+
+
+def _safe_token_int(raw: Any) -> int:
+    if isinstance(raw, bool):
+        return 0
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, float):
+        return int(raw) if math.isfinite(raw) else 0
+    if isinstance(raw, str):
+        try:
+            return int(raw)
+        except ValueError:
+            return 0
+    return 0
 
 
 def _maybe_redact(value: Any, *, redact: bool, known_secrets: Iterable[str]) -> Any:
@@ -178,7 +222,7 @@ def samples(
             continue
         if agents == "lead" and row.get("agent") != "lead":
             continue
-        failed = row.get("error", "") != ""
+        failed = bool(row.get("error"))
         if not isinstance(row.get("response_sha"), str) or (failed and not include_errors):
             continue
         msg_shas = row.get("message_shas")
@@ -206,7 +250,7 @@ def samples(
         except (OSError, ValueError, KeyError, TypeError, RecursionError):
             continue
         meta = {
-            "run_id": manifest.get("run_id", root.name),
+            "run_id": str(manifest.get("run_id") or root.name),
             "seq": row.get("seq"),
             "agent": row.get("agent"),
             "model": row.get("model"),
@@ -214,7 +258,7 @@ def samples(
             "finish": row.get("finish"),
             "usage": row.get("usage") or {},
             "restarts": row.get("restarts", 0),
-            "error": row.get("error", ""),
+            "error": row.get("error") or "",
             "sampling": row.get("sampling") or {},
             "harness_version": manifest.get("harness_version", ""),
         }
@@ -332,7 +376,7 @@ def _append_new_user_steps(
         return prev_msg_shas
     shared = 0
     limit = min(len(prev_msg_shas), len(valid_shas))
-    while shared < limit and prev_msg_shas[shared] == valid_shas[shared]:
+    while shared < limit and prev_msg_shas[shared].lower() == valid_shas[shared].lower():
         shared += 1
     for sha in valid_shas[shared:]:
         try:
@@ -354,6 +398,9 @@ def _load_response_message(root_resolved: Path, raw_resp_sha: Any, *, failed: bo
     if isinstance(raw_resp_sha, str):
         try:
             resp_sha = _valid_sha(raw_resp_sha)
+        except ValueError:
+            return {} if failed else None
+        try:
             loaded_resp = _load(root_resolved, f"messages/{resp_sha}.json")
             if isinstance(loaded_resp, dict):
                 return loaded_resp
@@ -376,9 +423,9 @@ def _build_agent_step(
     raw_usage = row.get("usage")
     usage: dict[str, Any] = raw_usage if isinstance(raw_usage, dict) else {}
     metrics: dict[str, Any] = {
-        "prompt_tokens": int(usage.get("prompt_tokens") or 0),
-        "completion_tokens": int(usage.get("completion_tokens") or 0),
-        "cached_tokens": int(usage.get("cached_tokens") or 0),
+        "prompt_tokens": _safe_token_int(usage.get("prompt_tokens")),
+        "completion_tokens": _safe_token_int(usage.get("completion_tokens")),
+        "cached_tokens": _safe_token_int(usage.get("cached_tokens")),
         "finish_reason": str(row.get("finish") or row.get("finish_reason") or ""),
         "sampling": row.get("sampling") if isinstance(row.get("sampling"), dict) else {},
     }
@@ -453,7 +500,7 @@ def _build_agent_trajectory(
         if rtype != "model_call" or row.get("role") != "turn":
             continue
 
-        failed = row.get("error", "") != ""
+        failed = bool(row.get("error"))
         if failed and not include_errors:
             continue
 
