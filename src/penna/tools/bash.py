@@ -8,6 +8,7 @@ import time
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import Any, cast
 
 from ..config.defaults import float_constant, int_constant
 from ..utils.humanize import fmt_bytes
@@ -54,7 +55,7 @@ class Job:
     unseen_dropped: int = 0
     done: bool = False
     notify: bool = True
-    task: asyncio.Task | None = None
+    task: asyncio.Task[None] | None = None
     wal: Callable[..., None] | None = None
     monitor: Monitor | None = None
     started_at: float = field(default_factory=time.time)
@@ -106,7 +107,7 @@ class JobLimitError(RuntimeError):
 class JobManager:
     jobs: dict[str, Job] = field(default_factory=dict)
     notices: list[JobNotice] = field(default_factory=list)
-    _ids: itertools.count = field(default_factory=lambda: itertools.count(1))
+    _ids: itertools.count[int] = field(default_factory=lambda: itertools.count(1))
     _reserved_slots: int = 0
     _listeners: list[Callable[[], None]] = field(default_factory=list, init=False, repr=False, compare=False)
 
@@ -125,7 +126,7 @@ class JobManager:
     def live_count(self) -> int:
         return sum(1 for j in self.jobs.values() if not j.done) + self._reserved_slots
 
-    async def start(self, command: str, cwd, agent: str, env: dict[str, str], *,
+    async def start(self, command: str, cwd: Any, agent: str, env: dict[str, str], *,
                     limit: int | None = None, wal: Callable[..., None] | None = None,
                     monitor: Monitor | None = None) -> Job:
         limit = int_constant("MAX_BACKGROUND_JOBS") if limit is None else limit
@@ -435,7 +436,7 @@ _BACKGROUND_HINT = ("Hint: for a command that may run long, use run_in_backgroun
                     "BashOutput(job_id=...) instead of waiting.")
 
 
-async def _bash(args: dict, ctx: ToolContext) -> ToolOutput:
+async def _bash(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
     out = await _run_bash(args, ctx)
     m = _LONG_SLEEP.match(str(args.get("command", "")))
     if m and float(m.group(1)) > _LONG_SLEEP_SECONDS and not args.get("run_in_background"):
@@ -446,12 +447,12 @@ async def _bash(args: dict, ctx: ToolContext) -> ToolOutput:
 
 
 async def _start_job(command: str, ctx: ToolContext, monitor: Monitor | None = None) -> Job:
-    return await ctx.jobs.start(command, ctx.workdir, ctx.agent_name, ctx.child_env.environ_without_secrets(),
+    return cast(Job, await ctx.jobs.start(command, ctx.workdir, ctx.agent_name, ctx.child_env.environ_without_secrets(),
                                 limit=ctx.max_background_jobs,
-                                wal=ctx.session.log if ctx.session is not None else None, monitor=monitor)
+                                wal=ctx.session.log if ctx.session is not None else None, monitor=monitor))
 
 
-async def _monitor(args: dict, ctx: ToolContext) -> ToolOutput:
+async def _monitor(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
     description = " ".join(str(args["description"]).split())
     timeout_ms = max(1000, min(int(args.get("timeout_ms") or MONITOR_DEFAULT_TIMEOUT_MS), MONITOR_MAX_TIMEOUT_MS))
     command = str(args.get("command") or "").strip()
@@ -492,7 +493,7 @@ async def _monitor(args: dict, ctx: ToolContext) -> ToolOutput:
                       f"BashOutput(job_id=\"{job.id}\").")
 
 
-async def _run_bash(args: dict, ctx: ToolContext) -> ToolOutput:
+async def _run_bash(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
     command = args["command"]
     if args.get("run_in_background"):
         try:
@@ -531,16 +532,16 @@ async def _run_bash(args: dict, ctx: ToolContext) -> ToolOutput:
     return ToolOutput(text, exit_code=0)
 
 
-async def _bash_output(args: dict, ctx: ToolContext) -> str:
-    return ctx.jobs.read(args["job_id"])
+async def _bash_output(args: dict[str, Any], ctx: ToolContext) -> str:
+    return str(ctx.jobs.read(args["job_id"]))
 
 
-async def _kill_shell(args: dict, ctx: ToolContext) -> str:
+async def _kill_shell(args: dict[str, Any], ctx: ToolContext) -> str:
     jid = str(args.get("job_id") or "").strip()
     if jid.startswith("task_"):
         return (f"Error: {jid} is a Background Subagent handle, not a Background Shell Job (bg_N). "
                 f'Use Agent(action="stop", task_id="{jid}") to stop a subagent.')
-    return ctx.jobs.kill(jid)
+    return str(ctx.jobs.kill(jid))
 
 
 _MONITOR_DESCRIPTION = (

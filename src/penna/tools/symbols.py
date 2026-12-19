@@ -8,7 +8,7 @@ import threading
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Iterator
+from typing import Any, Callable, Iterator
 
 from .base import Tool, ToolContext, async_handler as _async, rel_path as _rel, obj, resolve_path
 from .documents import MAX_TEXT_FILE_BYTES
@@ -307,7 +307,7 @@ def format_symbols(symbols: list[Symbol]) -> str:
     return "\n".join(lines)
 
 
-def _symbol_outline(args: dict, ctx: ToolContext) -> str:
+def _symbol_outline(args: dict[str, Any], ctx: ToolContext) -> str:
     p = resolve_path(ctx.workdir, args["file_path"])
     if not p.exists():
         return f"Error: file not found: {args['file_path']}"
@@ -336,7 +336,7 @@ def _walk_source_files(base: Path, denied: Callable[[Path], bool] | None = None)
     return found
 
 
-def _repo_map(args: dict, ctx: ToolContext) -> str:
+def _repo_map(args: dict[str, Any], ctx: ToolContext) -> str:
     base = resolve_path(ctx.workdir, args.get("path") or ".")
     max_files = max(1, int(args.get("max_files") or 50))
     max_chars = max(200, int(args.get("max_chars") or 12_000))

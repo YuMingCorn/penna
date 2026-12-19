@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from typing import Any
 
 from ..utils import events as ev
 from ..config.defaults import float_constant
@@ -23,17 +24,17 @@ DESCRIPTION = (
     "which assumption you made in your final reply.")
 
 
-def _text(value) -> str:
+def _text(value: Any) -> str:
     return value.strip() if isinstance(value, str) else ""
 
 
-def _lenient_bool(value):
+def _lenient_bool(value: Any) -> Any:
     if isinstance(value, str) and value.strip().lower() in ("true", "false"):
         return value.strip().lower() == "true"
     return value
 
 
-def _parse_options(item: dict, where: str) -> list[ev.QuestionOption] | str:
+def _parse_options(item: dict[str, Any], where: str) -> list[ev.QuestionOption] | str:
     raw = item.get("options")
     if raw is None:
         return []
@@ -58,7 +59,7 @@ def _parse_options(item: dict, where: str) -> list[ev.QuestionOption] | str:
     return options
 
 
-def parse_questions(args) -> list[ev.Question] | str:
+def parse_questions(args: Any) -> list[ev.Question] | str:
     raw = args.get("questions") if isinstance(args, dict) else None
     if raw is None:
         return ("questions is required: a list of 1-4 questions, each "
@@ -99,7 +100,7 @@ def parse_questions(args) -> list[ev.Question] | str:
     return questions
 
 
-def final_answers(questions: list[ev.Question], given) -> list[ev.QuestionAnswer]:
+def final_answers(questions: list[ev.Question], given: Any) -> list[ev.QuestionAnswer]:
     given = list(given or [])
     out: list[ev.QuestionAnswer] = []
     for i, q in enumerate(questions):
@@ -122,7 +123,7 @@ def answer_text(a: ev.QuestionAnswer) -> str:
     return "、".join(parts) if parts and not a.skipped else SKIPPED_TEXT
 
 
-def call_headers(args) -> str:
+def call_headers(args: Any) -> str:
     items = args.get("questions") if isinstance(args, dict) else None
     headers = [_text(q.get("header")) for q in items if isinstance(q, dict)] if isinstance(items, list) else []
     return " · ".join(h for h in headers if h)
@@ -139,7 +140,7 @@ def result_summary(output: "str | ToolOutput") -> str | None:
         return None
 
 
-async def _run(args: dict, ctx: ToolContext) -> ToolOutput:
+async def _run(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
     questions = parse_questions(args)
     if isinstance(questions, str):
         return ToolOutput(f"Error: {questions}", True)

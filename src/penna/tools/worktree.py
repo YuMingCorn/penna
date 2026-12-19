@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from typing import Any
 
 from ..utils import events as ev
 from ..task.store import TaskError, TaskStore
@@ -8,13 +9,13 @@ from ..task.worktree import WorktreeError, WorktreeManager
 from .base import Tool, ToolContext, ToolOutput, obj
 
 
-def worktree_note(wt) -> str:
+def worktree_note(wt: Any) -> str:
     return (f"This task runs in an isolated git worktree: {wt.workdir} (branch {wt.branch}). "
             "Make every file change and run every command there (absolute paths, or cd into it first). "
             "Commit your work in that worktree before marking the task completed; lead merges it afterwards.")
 
 
-async def prepare_worktree(mgr: WorktreeManager, store: TaskStore, task, tctx: ToolContext):
+async def prepare_worktree(mgr: WorktreeManager, store: TaskStore, task: Any, tctx: ToolContext) -> tuple[Any, str]:
     try:
         wt = await asyncio.to_thread(mgr.ensure, task.id)
     except WorktreeError as e:
@@ -69,7 +70,7 @@ def merge_tool(mgr: WorktreeManager, store: TaskStore | None = None) -> Tool:
                 removed = f"\n沒有刪除 worktree：{e}"
         return ToolOutput(res.message + removed)
 
-    async def run(args: dict, tctx: ToolContext) -> ToolOutput:
+    async def run(args: dict[str, Any], tctx: ToolContext) -> ToolOutput:
         raw = args.get("worktree_id") or args.get("taskId") or args.get("branch") or ""
         wid = _normalize_worktree_id(str(raw))
         if not wid:

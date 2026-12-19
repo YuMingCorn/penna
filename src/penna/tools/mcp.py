@@ -5,7 +5,10 @@ from functools import partial
 import json
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Iterator
+from typing import TYPE_CHECKING, Any, Iterator, Self
+
+if TYPE_CHECKING:
+    import httpx
 
 from .. import __version__
 from ..config.primitives import ChildEnv
@@ -70,17 +73,17 @@ class _MCPBaseClient:
     async def start(self) -> None:
         raise NotImplementedError
 
-    async def notify(self, method: str, params: dict | None = None) -> None:
+    async def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
         raise NotImplementedError
 
-    async def request(self, method: str, params: dict | None = None) -> dict:
+    async def request(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         raise NotImplementedError
 
     async def close(self) -> None:
         raise NotImplementedError
 
     @staticmethod
-    def _envelope(method: str, params: dict | None, rid: int | None = None) -> dict[str, Any]:
+    def _envelope(method: str, params: dict[str, Any] | None, rid: int | None = None) -> dict[str, Any]:
         msg: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
         if rid is not None:
             msg["id"] = rid
@@ -88,21 +91,21 @@ class _MCPBaseClient:
             msg["params"] = params
         return msg
 
-    def _unpack_response(self, msg: dict) -> dict:
+    def _unpack_response(self, msg: dict[str, Any]) -> dict[str, Any]:
         if "error" in msg:
             err = msg["error"] or {}
             raise MCPError(f"MCP {self.name!r} error {err.get('code')}: {err.get('message')}")
         return msg.get("result") or {}
 
-    async def initialize(self) -> dict:
+    async def initialize(self) -> dict[str, Any]:
         await self.start()
         result = await self.request("initialize", {
             "protocolVersion": PROTOCOL_VERSION, "capabilities": {}, "clientInfo": CLIENT_INFO})
         await self.notify("notifications/initialized")
         return result
 
-    async def list_tools(self) -> list[dict]:
-        tools: list[dict] = []
+    async def list_tools(self) -> list[dict[str, Any]]:
+        tools: list[dict[str, Any]] = []
         cursor = None
         while True:
             result = await self.request("tools/list", {"cursor": cursor} if cursor else {})
@@ -111,10 +114,10 @@ class _MCPBaseClient:
             if not cursor:
                 return tools
 
-    async def call_tool(self, name: str, arguments: dict | None = None) -> dict:
+    async def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
         return await self.request("tools/call", {"name": name, "arguments": arguments or {}})
 
-    async def __aenter__(self):
+    async def __aenter__(self) -> Self:
         try:
             await self.initialize()
         except BaseException:
@@ -122,7 +125,7 @@ class _MCPBaseClient:
             raise
         return self
 
-    async def __aexit__(self, *exc) -> None:
+    async def __aexit__(self, *exc: object) -> None:
         await self.close()
 
 
@@ -139,7 +142,7 @@ class MCPClient(_MCPBaseClient):
         self.cwd = str(cwd) if cwd is not None else None
         self._proc: asyncio.subprocess.Process | None = None
         self._tree: ProcessTree | None = None
-        self._stderr_task: asyncio.Task | None = None
+        self._stderr_task: asyncio.Task[None] | None = None
         self._stderr_tail = bytearray()
 
     @property
@@ -190,16 +193,16 @@ class MCPClient(_MCPBaseClient):
         if self._proc.stderr is not None:
             self._stderr_task = asyncio.create_task(self._drain_stderr(self._proc.stderr))
 
-    async def _send(self, msg: dict) -> None:
-        if not self.running or self._proc.stdin is None:
+    async def _send(self, msg: dict[str, Any]) -> None:
+        if self._proc is None or not self.running or self._proc.stdin is None:
             raise MCPError(f"MCP server {self.name!r} is not running")
         self._proc.stdin.write((json.dumps(msg, ensure_ascii=False) + "\n").encode("utf-8"))
         await self._proc.stdin.drain()
 
-    async def notify(self, method: str, params: dict | None = None) -> None:
+    async def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
         await self._send(self._envelope(method, params))
 
-    async def request(self, method: str, params: dict | None = None) -> dict:
+    async def request(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         async with self._lock:
             self._next_id += 1
             rid = self._next_id
@@ -216,7 +219,7 @@ class MCPClient(_MCPBaseClient):
             await asyncio.wait({task}, timeout=_STDERR_SETTLE_S)
         return MCPError(f"MCP server {self.name!r} closed the connection{self._stderr_note()}")
 
-    async def _read_response(self, rid: int) -> dict:
+    async def _read_response(self, rid: int) -> dict[str, Any]:
         assert self._proc is not None and self._proc.stdout is not None
         while True:
             line = await self._proc.stdout.readline()
@@ -250,7 +253,7 @@ class MCPClient(_MCPBaseClient):
         await _drain_after_kill(proc)
 
 
-def _result_to_output(result: dict) -> ToolOutput:
+def _result_to_output(result: dict[str, Any]) -> ToolOutput:
     parts = []
     for item in result.get("content") or []:
         if item.get("type") == "text":
@@ -272,7 +275,7 @@ async def mcp_tools_from_client(client: _MCPBaseClient, *, trusted: bool = False
     for spec in await client.list_tools():
         tool_name = spec["name"]
 
-        async def run(args: dict, ctx: ToolContext, _n: str = tool_name) -> ToolOutput:
+        async def run(args: dict[str, Any], ctx: ToolContext, _n: str = tool_name) -> ToolOutput:
             try:
                 return _result_to_output(await client.call_tool(_n, args))
             except MCPError as e:
@@ -295,7 +298,7 @@ class MCPHttpClient(_MCPBaseClient):
         self.url = url.strip()
         self.headers = dict(headers or {})
         self.session_id: str | None = None
-        self._client = None
+        self._client: httpx.AsyncClient | None = None
 
     @property
     def running(self) -> bool:
@@ -317,7 +320,7 @@ class MCPHttpClient(_MCPBaseClient):
             h["Mcp-Session-Id"] = self.session_id
         return h
 
-    def _parse_body(self, content_type: str, text: str, rid: int) -> dict:
+    def _parse_body(self, content_type: str, text: str, rid: int) -> dict[str, Any]:
         if "text/event-stream" in content_type.lower():
             for raw in _sse_event_payloads(text):
                 try:
@@ -336,7 +339,7 @@ class MCPHttpClient(_MCPBaseClient):
             raise MCPError(f"MCP {self.name!r}: unexpected JSON-RPC response for id {rid}")
         return self._unpack_response(msg)
 
-    async def notify(self, method: str, params: dict | None = None) -> None:
+    async def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
         if self._client is None:
             raise MCPError(f"MCP HTTP server {self.name!r} is not started")
         import httpx
@@ -345,7 +348,7 @@ class MCPHttpClient(_MCPBaseClient):
         except httpx.HTTPError:
             pass
 
-    async def request(self, method: str, params: dict | None = None) -> dict:
+    async def request(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         if self._client is None:
             raise MCPError(f"MCP HTTP server {self.name!r} is not started")
         import httpx
@@ -385,9 +388,9 @@ class MCPServerStatus:
 
 
 class MCPManager:
-    def __init__(self, configs: dict[str, dict] | None = None, *, workdir: Path | None = None,
+    def __init__(self, configs: dict[str, dict[str, Any]] | None = None, *, workdir: Path | None = None,
                  child_env: ChildEnv | None = None) -> None:
-        self.configs: dict[str, dict] = dict(configs or {})
+        self.configs: dict[str, dict[str, Any]] = dict(configs or {})
         self.workdir = Path(workdir) if workdir is not None else None
         self.child_env = child_env if child_env is not None else ChildEnv()
         self.clients: dict[str, MCPClient | MCPHttpClient] = {}
@@ -397,7 +400,7 @@ class MCPManager:
         st = self.statuses[name] = MCPServerStatus(name=name, **fields)
         return st
 
-    async def start_one(self, name: str, cfg: dict, registry: ToolRegistry) -> MCPServerStatus:
+    async def start_one(self, name: str, cfg: dict[str, Any], registry: ToolRegistry) -> MCPServerStatus:
         if cfg.get("disabled"):
             return self._record(name, connected=False, error="disabled")
         url = str(cfg.get("url") or "").strip()
@@ -462,7 +465,7 @@ class MCPManager:
     async def close_all(self) -> None:
         clients = list(self.clients.items())
         self.clients.clear()
-        async def close_one(name: str, c) -> None:
+        async def close_one(name: str, c: MCPClient | MCPHttpClient) -> None:
             try:
                 await c.close()
             except Exception as exc:

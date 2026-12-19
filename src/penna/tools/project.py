@@ -30,8 +30,8 @@ def _tool_names(ctx: ToolContext) -> list[str] | None:
     return list(names()) if callable(names) else None
 
 
-def skill_tool(project) -> Tool:
-    async def run(args: dict, ctx: ToolContext) -> ToolOutput:
+def skill_tool(project: Any) -> Tool:
+    async def run(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
         name = str(args.get("name", "")).strip()
         live = _current_project(project, ctx)        # 先確認專案沒有過期
         skill = live.find_skill(name.removeprefix("/"))   # 同 /<skill>：可帶開頭的 /，大小寫不同但只有一個相符也算

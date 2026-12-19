@@ -114,7 +114,7 @@ def _check(schema: Any, value: Any, path: str, check_items: bool) -> tuple[Any, 
     return value, errors
 
 
-def validate_args(schema: dict, args: dict) -> tuple[dict, list[str]]:
+def validate_args(schema: dict[str, Any], args: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
     if not isinstance(schema, dict) or not isinstance(args, dict):
         return args, []
     props = schema.get("properties")

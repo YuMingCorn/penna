@@ -11,10 +11,10 @@ import re
 import shutil
 import stat
 import subprocess
-from collections.abc import Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from functools import partial
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, cast
 
 from ..config.defaults import int_constant
 from ..config.primitives import env_present, env_raw
@@ -62,7 +62,7 @@ def _cut_oversized_first_line(row: str, budget: int) -> str:
     return f"{row[:max(budget - 80, 0)]} ... [line cut: it has {len(row)} chars; the rest is not shown]"
 
 
-def _whole_lines(rows, budget: int, token_budget: int = 0) -> list[str]:
+def _whole_lines(rows: Iterable[str], budget: int, token_budget: int = 0) -> list[str]:
     out: list[str] = []
     used = tokens = 0
     for row in rows:
@@ -91,7 +91,7 @@ def _window_of(ctx: ToolContext) -> int:
     return int(agent.window_tokens() or 0) if agent is not None else 0
 
 
-def _page(rows, total: int, start: int, note: str = "", token_budget: int = 0) -> str:
+def _page(rows: Iterable[str], total: int, start: int, note: str = "", token_budget: int = 0) -> str:
     shown = _whole_lines(rows, int_constant("READ_MAX_OUTPUT") - READ_FOOTER_RESERVE, token_budget)
     body = "\n".join(shown) + note
     rest = total - (start + len(shown))
@@ -141,7 +141,7 @@ def _read_image(p: Path, label: str) -> ToolOutput | str | None:
     return ToolOutput(image.summary(extension_note(p, media)), images=(image,))
 
 
-def _read(args: dict, ctx: ToolContext) -> str | ToolOutput:
+def _read(args: dict[str, Any], ctx: ToolContext) -> str | ToolOutput:
     raw_path = str(args["file_path"])
     if bad := validate_path_input(raw_path):
         return f"Error: {bad}"
@@ -223,7 +223,7 @@ def _mtime_ns(p: Path) -> int:
         return -1
 
 
-def _read_ledger(ctx: ToolContext) -> dict | None:
+def _read_ledger(ctx: ToolContext) -> dict[Any, Any] | None:
     """Per-session ledger mapping (resolved_path, offset, limit) to mtime, call_id, and rendered body."""
     session = ctx.session
     if session is None or not hasattr(session, "messages"):
@@ -247,7 +247,7 @@ def _tool_text(content: object) -> str:
 _CLEARED_PREFIXES = ("[舊的工具輸出已清除", "<context-pointer")
 
 
-def _still_visible(ctx: ToolContext, seen: dict | str) -> bool:
+def _still_visible(ctx: ToolContext, seen: dict[str, Any] | str) -> bool:
     messages = getattr(ctx.session, "messages", None) or []
     if isinstance(seen, str):
         body = seen
@@ -438,7 +438,7 @@ def _stale_read(ctx: ToolContext, p: Path, action: str) -> str:
     return ""
 
 
-def _write(args: dict, ctx: ToolContext) -> str:
+def _write(args: dict[str, Any], ctx: ToolContext) -> str:
     if args.get("delete"):
         return _delete_memory(args, ctx)
     if "content" not in args or args.get("content") is None:
@@ -499,12 +499,12 @@ def _memory_stores(ctx: ToolContext) -> Sequence[FileMemoryStore]:
         return ()
     stores = getattr(agent.services.permissions, "memory_stores", ())
     if stores:
-        return stores
+        return cast(Sequence[FileMemoryStore], stores)
     project = getattr(agent.services, "project", None)
-    return getattr(project, "memory_stores", ()) if project is not None else ()
+    return cast(Sequence[FileMemoryStore], getattr(project, "memory_stores", ())) if project is not None else ()
 
 
-def _delete_memory(args: dict, ctx: ToolContext) -> str:
+def _delete_memory(args: dict[str, Any], ctx: ToolContext) -> str:
     raw = str(args.get("file_path") or "").strip()
     if not raw:
         return "Error: file_path is required"
@@ -673,7 +673,7 @@ def _find_indent_shifted(fl: _FileLines, old: str) -> list[tuple[int, int, tuple
                 ok = False
                 break
             delta = d
-        if not ok:
+        if not ok or delta is None:
             i += 1
             continue
         last = i + n - 1
@@ -716,7 +716,7 @@ def _unified_diff_lines(before: str, after: str, label: str) -> list[str]:
     lines = list(difflib.unified_diff(a[lo:min(len(a), len(a) - s + 3)], b[lo:min(len(b), len(b) - s + 3)],
                                       f"a/{label}", f"b/{label}", lineterm=""))
 
-    def shift(mo: re.Match) -> str:
+    def shift(mo: re.Match[str]) -> str:
         return f"@@ -{int(mo[1]) + lo}{mo[2] or ''} +{int(mo[3]) + lo}{mo[4] or ''} @@"
 
     return [re.sub(r"^@@ -(\d+)(,\d+)? \+(\d+)(,\d+)? @@", shift, ln) if ln.startswith("@@") else ln
@@ -872,7 +872,7 @@ def preview_file_change(
     return "\n".join(shown), omitted
 
 
-def _edit(args: dict, ctx: ToolContext, *, reindent: bool = True) -> str:
+def _edit(args: dict[str, Any], ctx: ToolContext, *, reindent: bool = True) -> str:
     path_s = str(args["file_path"])
     if bad := validate_path_input(path_s):
         return f"Error: {bad}"
@@ -981,7 +981,7 @@ def _is_link_path(path: Path) -> bool:
     return _is_junction_path(path)
 
 
-def _is_link_entry(entry: os.DirEntry) -> bool:
+def _is_link_entry(entry: os.DirEntry[str]) -> bool:
     try:
         if entry.is_symlink():
             return True
@@ -996,7 +996,7 @@ def _is_link_entry(entry: os.DirEntry) -> bool:
     return _is_junction_path(entry.path)
 
 
-def _real_path(entry: os.DirEntry) -> Path:
+def _real_path(entry: os.DirEntry[str]) -> Path:
     return Path(os.path.realpath(entry.path))
 
 
@@ -1006,7 +1006,7 @@ def denied_reads(ctx: ToolContext) -> Callable[[Path], bool] | None:
 
 
 def walk_files(root: Path, skip: frozenset[str], *, hidden: bool = True, max_depth: int | None = None,
-               denied: Callable[[Path], bool] | None = None):
+               denied: Callable[[Path], bool] | None = None) -> Iterator[os.DirEntry[str]]:
     try:
         root_resolved = Path(os.path.realpath(root))
         root_st = os.stat(root_resolved)
@@ -1082,7 +1082,7 @@ def _segment_regex(seg: str) -> str:
     return "".join(out)
 
 
-def glob_regex(parts: list[str]) -> re.Pattern:
+def glob_regex(parts: list[str]) -> re.Pattern[str]:
     rx = ""
     for i, p in enumerate(parts):
         last = i == len(parts) - 1
@@ -1101,7 +1101,7 @@ def _glob_split(base: Path, parts: list[str]) -> tuple[Path, list[str]]:
     return base.joinpath(*parts[:i]), parts[i:]
 
 
-def _glob_target(args: dict, workdir: Path) -> Path:
+def _glob_target(args: dict[str, Any], workdir: Path) -> Path:
     """權限檢查的目標：path 加上樣式的固定前綴（"../outside/*.txt" 的搜尋起點是 ../outside，不是 path）。"""
     base = resolve_path(workdir, str(args.get("path") or "."))
     pattern = str(args.get("pattern") or "").replace("\\", "/")
@@ -1122,7 +1122,7 @@ def _prefix_crosses_link(base: Path, parts: list[str]) -> bool:
     return False
 
 
-def _glob(args: dict, ctx: ToolContext) -> str:
+def _glob(args: dict[str, Any], ctx: ToolContext) -> str:
     raw_base = str(args.get("path") or ".")
     if bad := validate_path_input(raw_base):
         return f"Error: {bad}"
@@ -1149,10 +1149,10 @@ def _glob(args: dict, ctx: ToolContext) -> str:
     prefix = len(str(root).rstrip("\\/")) + 1
     skip = ignored_dirs(ctx.workdir)
     matches: list[tuple[float, str]] = []
-    for e in walk_files(root, skip, max_depth=depth, denied=denied_reads(ctx)):
-        if rx.fullmatch(e.path[prefix:].replace(os.sep, "/")):
+    for entry in walk_files(root, skip, max_depth=depth, denied=denied_reads(ctx)):
+        if rx.fullmatch(entry.path[prefix:].replace(os.sep, "/")):
             try:
-                matches.append((e.stat().st_mtime, e.path))
+                matches.append((entry.stat().st_mtime, entry.path))
             except OSError:
                 continue
     matches.sort(reverse=True)
@@ -1168,7 +1168,7 @@ def _glob(args: dict, ctx: ToolContext) -> str:
     return "(no matches)"
 
 
-def _grep(args: dict, ctx: ToolContext) -> str:
+def _grep(args: dict[str, Any], ctx: ToolContext) -> str:
     workdir = ctx.workdir
     raw_base = str(args.get("path") or ".")
     if bad := validate_path_input(raw_base):
@@ -1224,10 +1224,11 @@ def _grep(args: dict, ctx: ToolContext) -> str:
             raw_lines, workdir, base, files_only=files_only, count=count, context=context, denied=denied
         )
     else:
-        lines = _py_grep(workdir, base, pattern, file_glob, ignore_case, files_only, count=count, context=context,
+        found = _py_grep(workdir, base, pattern, file_glob, ignore_case, files_only, count=count, context=context,
                          denied=denied)
-        if isinstance(lines, str):
-            return lines
+        if isinstance(found, str):
+            return found
+        lines = found
     if not lines:
         return "(no matches)"
     total = len(lines)
@@ -1244,11 +1245,11 @@ GREP_MODES = ("content", "files_with_matches", "count")
 
 
 @functools.lru_cache(maxsize=8)
-def _ripgrep_found(which, path_env: str | None) -> bool:
+def _ripgrep_found(which: Callable[[str], str | None], path_env: str | None) -> bool:
     return bool(which("rg"))
 
 
-def _ripgrep_available(which) -> bool:
+def _ripgrep_available(which: Callable[[str], str | None]) -> bool:
     return _ripgrep_found(which, env_raw("PATH") if env_present("PATH") else None)
 
 
@@ -1360,7 +1361,18 @@ def _grep_targets(workdir: Path, base: Path, file_glob: str | None,
     return [Path(p) for p in sorted(paths)]
 
 
-def _py_grep(workdir, base, pattern, file_glob, ignore_case, files_only, *, count=False, context=0, denied=None):
+def _py_grep(
+    workdir: Path,
+    base: Path,
+    pattern: str,
+    file_glob: str | None,
+    ignore_case: bool,
+    files_only: bool,
+    *,
+    count: bool = False,
+    context: int = 0,
+    denied: Callable[[Path], bool] | None = None,
+) -> list[str] | str:
     flags = re.IGNORECASE if ignore_case else 0
     try:
         rx = re.compile(pattern, flags)
@@ -1397,7 +1409,8 @@ def _py_grep(workdir, base, pattern, file_glob, ignore_case, files_only, *, coun
 def _with_context(rel: str, lines: list[str], hits: list[int], context: int) -> list[str]:
     if not context:
         return [f"{rel}:{n + 1}:{lines[n]}" for n in hits]
-    hit_set, out, last = set(hits), [], -1
+    hit_set, last = set(hits), -1
+    out: list[str] = []
     for n in hits:
         lo, hi = max(n - context, last + 1), min(n + context, len(lines) - 1)
         if out and lo > last + 1:

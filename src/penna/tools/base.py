@@ -9,17 +9,21 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable, Iterable, Literal
 from ..config.defaults import float_constant, int_constant
 from ..config.primitives import ChildEnv
 from ..utils.path_safety import (
-    async_handler,
+    async_handler as _path_async_handler,
     expand_home as expand_home,
     is_secret_env_name as is_secret_env_name,
-    rel_path,
-    resolve_path,
+    rel_path as rel_path,
+    resolve_path as resolve_path,
     validate_path_input as validate_path_input,
 )
 from .images import ImageAttachment
 
 if TYPE_CHECKING:
     from ..runtime.agent import Agent
+
+    def async_handler(fn: Callable[[dict[str, Any], ToolContext], str | ToolOutput]) -> Runner: ...
+else:
+    async_handler = _path_async_handler
 
 MCP_TOOL_PREFIX = "mcp__"
 RENDER_ARG_CHARS = 80
@@ -72,7 +76,7 @@ class ToolContext:
             self.emit(event)
 
 
-Runner = Callable[[dict, ToolContext], Awaitable["str | ToolOutput"]]
+Runner = Callable[[dict[str, Any], ToolContext], Awaitable["str | ToolOutput"]]
 
 
 ToolKind = Literal["bash", "read", "edit", "web", "browser", "git_merge", "other"]
@@ -82,29 +86,29 @@ ToolKind = Literal["bash", "read", "edit", "web", "browser", "git_merge", "other
 class Tool:
     name: str
     description: str
-    parameters: dict
+    parameters: dict[str, Any]
     run: Runner
     kind: ToolKind = "other"
     read_only: bool = False
     auto_allow: bool = False
     path_arg: str | None = None
     read_path_arg: str | None = None
-    read_only_fn: Callable[[dict], bool] | None = None
-    parallel_safe_fn: Callable[[dict], bool] | None = None
-    target_host: Callable[[dict], str] | None = None
+    read_only_fn: Callable[[dict[str, Any]], bool] | None = None
+    parallel_safe_fn: Callable[[dict[str, Any]], bool] | None = None
+    target_host: Callable[[dict[str, Any]], str] | None = None
     defer: bool = False
     needs: str | None = None
     needs_user: bool = False
     max_output: int = 0                       # 0 = 用 max_output_constant 指定的常數（執行時查詢）
     max_output_constant: str = "TOOL_MAX_OUTPUT"
-    render_call_fn: Callable[[dict], str] | None = None
+    render_call_fn: Callable[[dict[str, Any]], str] | None = None
     render_result_fn: Callable[["str | ToolOutput"], str | None] | None = None
-    changes_files_fn: Callable[[dict, str], bool] | None = None
+    changes_files_fn: Callable[[dict[str, Any], str], bool] | None = None
     timeout_s: float | None = None
     normalize_args: Callable[[dict[str, Any]], dict[str, Any]] | None = None
     validate_args: Callable[[dict[str, Any]], str | None] | None = None
     example_args: dict[str, Any] | None = None
-    target_path_fn: Callable[[dict, Path], Path | None] | None = None   # 要檢查的目標路徑不只是 path_arg 時用（Glob 的樣式前綴）
+    target_path_fn: Callable[[dict[str, Any], Path], Path | None] | None = None   # 要檢查的目標路徑不只是 path_arg 時用（Glob 的樣式前綴）
 
     def __post_init__(self) -> None:
         max_timeout = float_constant("MAX_TOOL_TIMEOUT")
@@ -119,18 +123,18 @@ class Tool:
     def is_mcp(self) -> bool:
         return self.name.startswith(MCP_TOOL_PREFIX)
 
-    def is_read_only(self, args: dict) -> bool:
+    def is_read_only(self, args: dict[str, Any]) -> bool:
         return self.read_only_fn(args) if self.read_only_fn else self.read_only
 
-    def is_parallel_safe(self, args: dict) -> bool:
+    def is_parallel_safe(self, args: dict[str, Any]) -> bool:
         return bool(self.parallel_safe_fn(args)) if self.parallel_safe_fn is not None else self.is_read_only(args)
 
-    def changes_files(self, args: dict, mode: str = "default") -> bool:
+    def changes_files(self, args: dict[str, Any], mode: str = "default") -> bool:
         if self.changes_files_fn is not None:
             return bool(self.changes_files_fn(args, mode))
         return self.kind in ("edit", "bash", "git_merge") and not self.is_read_only(args)
 
-    def render_call(self, args: dict) -> str:
+    def render_call(self, args: dict[str, Any]) -> str:
         if self.render_call_fn is not None:
             return self.render_call_fn(args)
         if not isinstance(args, dict) or not args:
@@ -164,11 +168,11 @@ class Tool:
         more = f" (+{len(lines) - 1} lines)" if len(lines) > 1 else ""
         return first + more
 
-    def schema(self) -> dict:
+    def schema(self) -> dict[str, Any]:
         return {"type": "function", "function": {
             "name": self.name, "description": self.description, "parameters": self.parameters}}
 
-    def target_path(self, args: dict, workdir: Path) -> Path | None:
+    def target_path(self, args: dict[str, Any], workdir: Path) -> Path | None:
         try:
             if self.target_path_fn is not None:
                 return self.target_path_fn(args, workdir)
@@ -218,7 +222,7 @@ def limit_output(text: str, limit: int | None = None, full_path: str = "") -> st
     return f"{text[:head]}\n\n{marker}\n\n{text[-tail:]}"
 
 
-def obj(properties: dict, required: list[str] | None = None) -> dict:
+def obj(properties: dict[str, Any], required: list[str] | None = None) -> dict[str, Any]:
     return {"type": "object", "properties": properties, "required": required or []}
 
 
@@ -322,7 +326,7 @@ class ToolRegistry:
             body = f"{body}, {note}" if body else note
         return f"{prefix}{body}{suffix}"
 
-    def schemas(self, include_deferred: bool = True, hide: Callable[["Tool"], bool] | None = None) -> list[dict]:
+    def schemas(self, include_deferred: bool = True, hide: Callable[["Tool"], bool] | None = None) -> list[dict[str, Any]]:
         hidden = {t.name for t in self.tools.values() if hide is not None and hide(t)}
         active = [
             t for t in self.tools.values()
@@ -351,7 +355,7 @@ def _match_deferred(registry: ToolRegistry, query: str) -> list[Tool]:
 
 
 def tool_search_tool(registry: ToolRegistry | None = None, max_results: int = 10) -> Tool:
-    async def run(args: dict, ctx: ToolContext) -> ToolOutput:
+    async def run(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
         agent = ctx.agent
         reg = agent.scope.tools if agent is not None else registry
         if reg is None:

@@ -2,14 +2,15 @@ from __future__ import annotations
 
 import asyncio
 import json
-from typing import Any
+from collections.abc import Callable, Sequence
+from typing import Any, Literal, cast
 
 from ..utils import events as ev
 from ..task.store import STATUSES, TaskError, TaskStore
 from .base import Tool, ToolContext, ToolOutput, obj
 
 
-def _changed(tctx: ToolContext, task, action: str) -> None:
+def _changed(tctx: ToolContext, task: Any, action: Literal["created", "updated"]) -> None:
     tctx.send(ev.TaskChanged(task_id=task.id, subject=task.subject, status=task.status, owner=task.owner,
                              action=action))
 
@@ -122,7 +123,7 @@ def _task_id(args: dict[str, Any]) -> str | None:
 
 
 def _ids(v: Any) -> list[str]:
-    items = [v] if isinstance(v, (str, int)) and not isinstance(v, bool) else list(v) if isinstance(v, (list, tuple)) else []
+    items: Sequence[Any] = [v] if isinstance(v, (str, int)) and not isinstance(v, bool) else list(v) if isinstance(v, (list, tuple)) else []
     if len(items) == 1 and isinstance(items[0], str) and "," in items[0]:
         items = items[0].split(",")
     out = [s.lstrip("#").strip() for s in (_text(i) for i in items) if s is not None]
@@ -277,7 +278,7 @@ def _normalize_task_get_args(args: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-async def _create_task(store: TaskStore, args: dict, tctx: ToolContext) -> ToolOutput:
+async def _create_task(store: TaskStore, args: dict[str, Any], tctx: ToolContext) -> ToolOutput:
     args = _normalize_task_create_args(_args(args))
     subject = _first(args, "subject", "title", "name")
     if subject is None:
@@ -313,7 +314,7 @@ async def _check_dirty_worktree_before_complete(store: TaskStore, tid: str, mgr:
     return None
 
 
-async def _update_task(store: TaskStore, args: dict, tctx: ToolContext) -> ToolOutput:
+async def _update_task(store: TaskStore, args: dict[str, Any], tctx: ToolContext) -> ToolOutput:
     args = _normalize_task_update_args(_args(args))
     tid = _task_id(args)
     if tid is None:
@@ -328,7 +329,7 @@ async def _update_task(store: TaskStore, args: dict, tctx: ToolContext) -> ToolO
         except TaskError as e:
             return ToolOutput(f"Error: {e}", True)
         tctx.send(ev.TaskChanged(task_id=gone.id, subject=gone.subject, status="deleted", owner=gone.owner,
-                                 action="deleted"))
+                                 action=cast(Literal["created", "updated"], "deleted")))
         return ToolOutput(f"Deleted task #{gone.id}: {gone.subject}\n\n{store.render()}")
     add = [b for b in _ids(args.get("addBlockedBy")) if b != tid]
     remove = _ids(args.get("removeBlockedBy"))
@@ -366,12 +367,12 @@ async def _update_task(store: TaskStore, args: dict, tctx: ToolContext) -> ToolO
     return ToolOutput(f"Updated task #{t.id} ({old} → {t.status}){note}\n\n{store.render()}")
 
 
-async def _list_tasks(store: TaskStore, args: dict, tctx: ToolContext) -> ToolOutput:
+async def _list_tasks(store: TaskStore, args: dict[str, Any], tctx: ToolContext) -> ToolOutput:
     args = _normalize_task_list_args(_args(args))
     raw_status, owner = args.get("status"), _first(args, "owner")
     wanted_statuses: set[str] | None = None
     if raw_status is not None:
-        items = raw_status if isinstance(raw_status, list) else str(raw_status).split(",")
+        items: list[Any] = list(raw_status) if isinstance(raw_status, list) else str(raw_status).split(",")
         odd = [item for item in items if not isinstance(item, str)]
         if odd:
             return ToolOutput(f"Error: TaskList 的 status 陣列只能放字串，收到 {json.dumps(odd, ensure_ascii=False, default=str)}。"
@@ -393,7 +394,7 @@ async def _list_tasks(store: TaskStore, args: dict, tctx: ToolContext) -> ToolOu
     return ToolOutput("\n".join(t.line(statuses=statuses) for t in shown) or "(no matching tasks)")
 
 
-async def _get_task(store: TaskStore, args: dict, tctx: ToolContext) -> ToolOutput:
+async def _get_task(store: TaskStore, args: dict[str, Any], tctx: ToolContext) -> ToolOutput:
     tid = _task_id(_normalize_task_get_args(_args(args)))
     if tid is None:
         return ToolOutput("Error: TaskGet 需要 taskId（例如 \"1\"）", True)
@@ -423,16 +424,16 @@ async def _get_task(store: TaskStore, args: dict, tctx: ToolContext) -> ToolOutp
 
 
 def task_tools(store: TaskStore) -> list[Tool]:
-    async def create(args: dict, tctx: ToolContext) -> ToolOutput:
+    async def create(args: dict[str, Any], tctx: ToolContext) -> ToolOutput:
         return await _create_task(store, args, tctx)
 
-    async def update(args: dict, tctx: ToolContext) -> ToolOutput:
+    async def update(args: dict[str, Any], tctx: ToolContext) -> ToolOutput:
         return await _update_task(store, args, tctx)
 
-    async def list_(args: dict, tctx: ToolContext) -> ToolOutput:
+    async def list_(args: dict[str, Any], tctx: ToolContext) -> ToolOutput:
         return await _list_tasks(store, args, tctx)
 
-    async def get(args: dict, tctx: ToolContext) -> ToolOutput:
+    async def get(args: dict[str, Any], tctx: ToolContext) -> ToolOutput:
         return await _get_task(store, args, tctx)
 
     ids = {"type": "array", "items": {"type": "string"}}
@@ -498,11 +499,11 @@ def task_tools(store: TaskStore) -> list[Tool]:
     ]
 
 
-def task_reminder_hook(store: TaskStore, every: int = 3):
+def task_reminder_hook(store: TaskStore, every: int = 3) -> Callable[[dict[str, Any]], str | None]:
     last_task_turn: dict[str, int] = {}
     last_reminded: dict[str, int] = {}
 
-    def hook(payload: dict) -> str | None:
+    def hook(payload: dict[str, Any]) -> str | None:
         if (
             int(payload.get("depth", 0) or 0) > 0
             or payload.get("agent") not in (None, "", "lead")

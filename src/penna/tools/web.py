@@ -3,12 +3,16 @@ from __future__ import annotations
 import asyncio
 import re
 from html.parser import HTMLParser
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
 from .. import __version__
 from ..config.defaults import int_constant
 from .base import Tool, ToolContext, ToolOutput, obj, truncate
 from .documents import looks_binary
+
+if TYPE_CHECKING:
+    import httpx
 
 SKIP = {"script", "style", "noscript", "svg"}
 HEAD_TAGS = {"html", "head", "title", "meta", "link", "base", "style", "script", "noscript", "template"}
@@ -22,7 +26,7 @@ class _Text(HTMLParser):
         self._skip = 0
         self._in_head = False
 
-    def handle_starttag(self, tag, attrs):
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag == "head":
             self._in_head = True
         elif self._in_head and tag not in HEAD_TAGS:
@@ -32,13 +36,13 @@ class _Text(HTMLParser):
         elif tag in BLOCK:
             self.parts.append("\n")
 
-    def handle_endtag(self, tag):
+    def handle_endtag(self, tag: str) -> None:
         if tag == "head":
             self._in_head = False
         elif tag in SKIP and self._skip:
             self._skip -= 1
 
-    def handle_data(self, data):
+    def handle_data(self, data: str) -> None:
         if not self._skip and not self._in_head:
             self.parts.append(data)
 
@@ -51,7 +55,7 @@ def html_to_text(html: str) -> str:
     return re.sub(r"\n\s*\n+", "\n\n", text).strip()
 
 
-def url_host(args: dict) -> str:
+def url_host(args: dict[str, Any]) -> str:
     return (urlparse(str(args.get("url", ""))).hostname or "").lower()
 
 
@@ -72,7 +76,7 @@ MAX_REDIRECTS = 5
 FETCH_TOTAL_TIMEOUT_S = 30.0
 
 
-async def _read_capped(response) -> tuple[bytes, bool]:
+async def _read_capped(response: httpx.Response) -> tuple[bytes, bool]:
     chunks: list[bytes] = []
     size = 0
     max_bytes = int_constant("WEB_FETCH_MAX_BYTES")
@@ -85,14 +89,14 @@ async def _read_capped(response) -> tuple[bytes, bool]:
     return b"".join(chunks), False
 
 
-def _decode(response, data: bytes) -> str:
+def _decode(response: httpx.Response, data: bytes) -> str:
     try:
         return data.decode(response.encoding or "utf-8", errors="replace")
     except LookupError:
         return data.decode("utf-8", errors="replace")
 
 
-async def _web_fetch(args: dict, ctx: ToolContext, *, timeout_s: float | None = None) -> ToolOutput:
+async def _web_fetch(args: dict[str, Any], ctx: ToolContext, *, timeout_s: float | None = None) -> ToolOutput:
     import httpx
 
     url = str(args["url"])

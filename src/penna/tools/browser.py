@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import importlib
 import importlib.util
 import itertools
 import warnings
 from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 
 def playwright_available() -> bool:
@@ -78,20 +79,22 @@ class PlaywrightBackend:
     def __init__(self, headless: bool = True, executable_path: str | None = None):
         self.headless = headless
         self.executable_path = executable_path or env_raw("PENNA_BROWSER_PATH") or None
-        self._pw = self._browser = self._page = None
+        self._pw: Any = None
+        self._browser: Any = None
+        self._page: Any = None
         self._launching = asyncio.Lock()
         self.url = ""
 
-    async def _ensure(self):
+    async def _ensure(self) -> Any:
         async with self._launching:
             if self._page is not None:
                 return self._page
             try:
-                from playwright.async_api import async_playwright
+                pw_api = importlib.import_module("playwright.async_api")
             except ImportError as e:
                 raise RuntimeError(INSTALL_HINT) from e
-            pw = await async_playwright().start()
-            kw = {"headless": self.headless}
+            pw = await pw_api.async_playwright().start()
+            kw: dict[str, Any] = {"headless": self.headless}
             if self.executable_path:
                 kw["executable_path"] = self.executable_path
             browser = None
@@ -111,7 +114,7 @@ class PlaywrightBackend:
         page = await self._ensure()
         await page.goto(url, wait_until="domcontentloaded", timeout=int_constant("BROWSER_NAV_TIMEOUT_MS"))
         self.url = page.url
-        return await page.title()
+        return str(await page.title())
 
     async def read(self, selector: str | None) -> tuple[str, str, list[str]]:
         page = await self._ensure()
@@ -121,10 +124,10 @@ class PlaywrightBackend:
         return await page.title(), text, elements
 
     @staticmethod
-    async def _wait_load(page) -> None:
+    async def _wait_load(page: Any) -> None:
         try:
-            from playwright.async_api import TimeoutError as PlaywrightTimeoutError
-            timeout_errors: tuple[type[BaseException], ...] = (PlaywrightTimeoutError, TimeoutError)
+            pw_api = importlib.import_module("playwright.async_api")
+            timeout_errors: tuple[type[BaseException], ...] = (pw_api.TimeoutError, TimeoutError)
         except ImportError:
             timeout_errors = (TimeoutError,)
         try:
@@ -174,7 +177,7 @@ class BrowserSession:
     def url(self) -> str:
         return getattr(self.backend, "url", "") or ""
 
-    def target_host(self, args: dict) -> str:
+    def target_host(self, args: dict[str, Any]) -> str:
         if args.get("action") == "navigate":
             return url_host(args)
         return url_host({"url": self.url})
@@ -184,7 +187,7 @@ class BrowserSession:
 
 
 def browser_tool(session: BrowserSession) -> Tool:
-    async def run(args: dict, tctx: ToolContext) -> ToolOutput:
+    async def run(args: dict[str, Any], tctx: ToolContext) -> ToolOutput:
         action = args.get("action")
         b = session.backend
         try:
