@@ -24,16 +24,16 @@ from .registry import (
     KEY_NOTES,
     Result,
     SKILL_NOTE,
-    _GROUP_ORDER,
-    _active_screen,
-    _ask,
-    _can_prompt,
-    _one_line_snippet,
-    _print_all,
-    _reload_agent_defs,
-    _set_mode,
-    _settings_reload_inputs,
-    _short,
+    GROUP_ORDER,
+    active_screen,
+    ask,
+    can_prompt,
+    one_line_snippet,
+    print_all,
+    reload_agent_defs,
+    set_mode,
+    settings_reload_inputs,
+    short,
     command,
     record_setting,
     refresh_project,
@@ -54,7 +54,7 @@ def print_help(console: Console) -> None:
     table = Table(box=None, show_header=False, pad_edge=False, padding=(0, 2, 0, 0), expand=False)
     table.add_column(no_wrap=True)
     table.add_column(overflow="fold")
-    for group in sorted({c.group for c in COMMANDS}, key=lambda g: _GROUP_ORDER.get(g, len(_GROUP_ORDER))):
+    for group in sorted({c.group for c in COMMANDS}, key=lambda g: GROUP_ORDER.get(g, len(GROUP_ORDER))):
         table.add_row(Text(GROUP_LABELS.get(group, group), style=f"bold {current_theme().accent}"), "")
         for c in (c for c in COMMANDS if c.group == group):
             usage = Text("  " + c.name, style="bold")
@@ -90,7 +90,7 @@ async def cmd_exit(app: App, args: str) -> Result:
     if n > 0 and app.input_layer is not None and bool(getattr(app.input_layer, "is_interactive_tty", False)):
         from ..tui_state import Choice
 
-        ans = await _ask(
+        ans = await ask(
             app.input_layer.ask_choice,
             f"尚有 {n} 個背景工作執行中，確定強制中止並離開？",
             [Choice("n", "返回對話"), Choice("y", "強制中止並離開")],
@@ -131,8 +131,8 @@ async def cmd_pager(app: App, args: str) -> Result:
         app.console.print(Text(f"無法讀取檔案 {path}：{e}", style="red"))
         return Result(error=True)
 
-    opener = getattr(app.input_layer, "open_panel", None) or getattr(_active_screen(app), "open_panel", None)
-    if callable(opener) and (_can_prompt(app) or getattr(app, "screen", None) is not None):
+    opener = getattr(app.input_layer, "open_panel", None) or getattr(active_screen(app), "open_panel", None)
+    if callable(opener) and (can_prompt(app) or getattr(app, "screen", None) is not None):
         panel = PagerPanel(title or path.name, lambda: lines, lambda: f"{len(lines):,} 行 · {path}")
         panel.live = False
         panel.top = 0
@@ -145,7 +145,7 @@ async def cmd_pager(app: App, args: str) -> Result:
 
 @command("/select", "", "切換終端機原生滑鼠選取模式（同 F2）", "general")
 def cmd_select(app: App, args: str) -> Result:
-    screen = _active_screen(app)
+    screen = active_screen(app)
     toggle = getattr(screen, "toggle_select_mode", None)
     if not callable(toggle):
         app.console.print(Text("原生選取模式僅在全螢幕 TUI 有效", style="dim"))
@@ -157,7 +157,7 @@ def cmd_select(app: App, args: str) -> Result:
 
 @command("/approve", "", "展開待核准的背景子代理權限請求（同 Alt+A）", "perm")
 def cmd_approve(app: App, args: str) -> Result:
-    screen = _active_screen(app)
+    screen = active_screen(app)
     opener = getattr(screen, "open_deferred_approval", None)
     if not callable(opener):
         app.console.print(Text("目前沒有待核准的背景權限請求", style="dim"))
@@ -174,21 +174,21 @@ async def cmd_usage(app: App, args: str) -> Result | None:
     if not await open_settings(app, "Usage"):
         from ..views import usage_view
 
-        _print_all(app, usage_view(app, app.console))
+        print_all(app, usage_view(app, app.console))
 
 @command("/status", "", "目前模型、模式、上下文等狀態（開啟 Settings 頁的 Status 分頁）", "info")
 async def cmd_status(app: App, args: str) -> Result | None:
     if not await open_settings(app, "Status"):
         from ..views import status_view
 
-        _print_all(app, status_view(app, app.console))
+        print_all(app, status_view(app, app.console))
 
 @command("/stats", "", "這個工作目錄所有對話的累計統計與每日活動（開啟 Settings 頁的 Stats 分頁）", "info")
 async def cmd_stats(app: App, args: str) -> Result | None:
     if not await open_settings(app, "Stats"):
         from ..views import stats_view
 
-        _print_all(app, stats_view(app, app.console))
+        print_all(app, stats_view(app, app.console))
 
 def _list_sessions(workdir: Path) -> list[Path]:
     from ...context.session import sessions_dir
@@ -308,7 +308,7 @@ def _session_preview(path: Path) -> tuple[int, str, bool]:
             if m.get("role") == role:
                 txt = _message_text(m.get("content")).strip()
                 if txt:
-                    snippet = _one_line_snippet(txt, 48)
+                    snippet = one_line_snippet(txt, 48)
                     break
         if snippet:
             break
@@ -341,7 +341,7 @@ async def _switch_session(app: App, new: Session) -> Result:
         app.renderer.handle(e)
     app.agent.adopt_session(new)
     if new.messages:
-        screen = _active_screen(app)
+        screen = active_screen(app)
         if screen is not None and callable(getattr(screen, "clear_transcript", None)):
             screen.clear_transcript()
     app.console.print(f"目前對話：{new.id}（{len(new.messages)} 則訊息）  {new.path}", soft_wrap=True)
@@ -392,7 +392,7 @@ async def cmd_clear(app: App, args: str) -> Result | None:
     if callable(reset_cards):
         reset_cards()
 
-    screen = _active_screen(app)
+    screen = active_screen(app)
     if screen is not None:
         screen.clear_transcript()            # 全螢幕：畫面上的舊內容一起清掉，再重繪歡迎畫面
     elif getattr(app.console, "is_terminal", False):
@@ -489,7 +489,7 @@ async def cmd_resume(app: App, args: str) -> Result:
 
     target = args.strip()
     if not target:
-        if not _can_prompt(app):
+        if not can_prompt(app):
             app.console.print(Text("請指定對話存檔 ID，或在互動模式直接輸入 /resume 選擇", style="red"))
             return Result()
         files = _list_sessions(app.agent.scope.workdir)[:20]
@@ -509,7 +509,7 @@ async def cmd_resume(app: App, args: str) -> Result:
                 parts.append(f"「{snippet}」")
             desc = " · ".join(parts) + mark
             choices.append(Choice(str(i), p.stem, desc, value=p.stem))
-        target = await _ask(app.input_layer.ask_choice, "選擇要接續的對話存檔：", choices)
+        target = await ask(app.input_layer.ask_choice, "選擇要接續的對話存檔：", choices)
         if not target:
             return Result()
     try:
@@ -525,14 +525,14 @@ async def cmd_copy(app: App, args: str) -> Result | None:
 
     c = app.console
     raw = args.strip().lower()
-    if not raw and _can_prompt(app):
+    if not raw and can_prompt(app):
         from ..tui_state import Choice
 
         choices = [
             Choice("last", "複製最後回覆", value="last"),
             Choice("code", "複製最後程式碼區塊", value="code"),
         ]
-        mode = (await _ask(app.input_layer.ask_choice, "選擇要複製的內容：", choices, default="last")).lower()
+        mode = (await ask(app.input_layer.ask_choice, "選擇要複製的內容：", choices, default="last")).lower()
         if not mode:
             return Result()
     else:
@@ -546,7 +546,7 @@ async def cmd_copy(app: App, args: str) -> Result | None:
         what = "程式碼區塊" if mode == "code" else "助理回覆"
         c.print(Text(f"目前對話裡沒有可複製的{what}", style="yellow"))
         return Result(error=True)
-    screen = _active_screen(app)
+    screen = active_screen(app)
     stream = getattr(getattr(screen, "app", None), "output", None) if screen is not None else None
     ok, info = copy_text(text, stream=stream)
     if not ok:
@@ -562,7 +562,7 @@ async def cmd_compact(app: App, args: str) -> Result | None:
         app.console.print("還沒有對話可以壓縮")
         return Result()
     extra = args.strip()
-    if not extra and _can_prompt(app):
+    if not extra and can_prompt(app):
         from ..tui_state import Choice
 
         choices = [
@@ -722,7 +722,7 @@ def _plan_path(app: App) -> Path:
 
 @command("/plan", "[需求]", "切到 plan 模式並請模型提出計畫（唯讀，存檔至 .penna/plans/）", "plan")
 def cmd_plan(app: App, args: str) -> Result:
-    _set_mode(app, "plan", "/plan")
+    set_mode(app, "plan", "/plan")
     plan_file = _plan_path(app)
     plan_file.parent.mkdir(parents=True, exist_ok=True)
     ask = args.strip() or "根據目前對話的脈絡，提出接下來的執行計畫。"
@@ -771,7 +771,7 @@ async def cmd_build(app: App, args: str) -> Result:
             app.console.print(Text(f"· 已建立 pre-build 檢查點 #{cp.id}（可用 /rewind 還原）", style="dim"))
     if was_plan:
         back = cfg.pre_plan_mode or "default"
-        _set_mode(app, back, "/build")
+        set_mode(app, back, "/build")
         app.console.print(f"已切回 {back} 模式"
                           + ("（寫入類工具會再詢問）" if back == "default" else ""))
     plan_file = _plan_path(app)
@@ -801,14 +801,14 @@ async def cmd_diff(app: App, args: str) -> Result | None:
 
     c = app.console
     raw = args.strip().lower()
-    if not raw and _can_prompt(app):
+    if not raw and can_prompt(app):
         from ..tui_state import Choice
 
         choices = [
             Choice("full", "完整 diff", value="full"),
             Choice("stat", "變更摘要 (stat)", value="stat"),
         ]
-        picked = (await _ask(app.input_layer.ask_choice, "選擇 diff 檢視方式：", choices, default="full")).lower()
+        picked = (await ask(app.input_layer.ask_choice, "選擇 diff 檢視方式：", choices, default="full")).lower()
         if not picked:
             return Result()
         stat_only = picked == "stat"
@@ -845,7 +845,7 @@ async def cmd_mcp(app: App, args: str) -> Result | None:
         return Result()
     raw = args.strip()
     parts = raw.split()
-    if not parts and _can_prompt(app):
+    if not parts and can_prompt(app):
         from ..tui_state import Choice
 
         choices = [
@@ -854,7 +854,7 @@ async def cmd_mcp(app: App, args: str) -> Result | None:
         ]
         for sname in mgr.configs:
             choices.append(Choice(f"reconnect:{sname}", f"重連 {sname}", value=f"reconnect:{sname}"))
-        picked = await _ask(app.input_layer.ask_choice, "選擇 MCP 操作：", choices, default="status")
+        picked = await ask(app.input_layer.ask_choice, "選擇 MCP 操作：", choices, default="status")
         if not picked:
             return Result()
         if picked == "reload":
@@ -890,11 +890,11 @@ async def cmd_mode(app: App, args: str) -> Result | None:
     c = app.console
     want = args.strip()
     if not want:
-        if _can_prompt(app):
+        if can_prompt(app):
             from ..tui_state import Choice
 
             choices = [Choice(str(i), m, MODE_LABELS[m], value=m) for i, m in enumerate(MODES, 1)]
-            want = await _ask(app.input_layer.ask_choice, "選擇權限模式：", choices, default=app.agent.config.mode)
+            want = await ask(app.input_layer.ask_choice, "選擇權限模式：", choices, default=app.agent.config.mode)
             if not want:
                 return Result()
         else:
@@ -907,7 +907,7 @@ async def cmd_mode(app: App, args: str) -> Result | None:
         c.print(Text(str(e), style="red"))
         c.print(mode_table())
         return Result()
-    _set_mode(app, mode, "/mode")
+    set_mode(app, mode, "/mode")
     screen = getattr(getattr(app, "input_layer", None), "screen", None)
     invalidate = getattr(screen, "invalidate_status", None)
     if callable(invalidate):
@@ -1004,7 +1004,7 @@ def cmd_context(app: App, args: str) -> Result | None:
     p = agent.services.project
     detail: list[list] = []
     for path, text in p.instruction_sizes():
-        detail.append([_short(path, agent.scope.workdir), fmt_n(estimate_text(text))])
+        detail.append([short(path, agent.scope.workdir), fmt_n(estimate_text(text))])
     if detail:
         parts.append(section(c, f"專案說明檔（{len(p.instructions)} 個，依優先度由低到高）",
                              data_table(["檔案", "tokens"], detail)))
@@ -1024,18 +1024,18 @@ def cmd_context(app: App, args: str) -> Result | None:
     if p.memory_stores:
         counts = (p.memory_counts_by_scope() if hasattr(p, "memory_counts_by_scope")
                   else {store.scope: len(store.headers()) for store in p.memory_stores})
-        mem_rows = [[store.scope, store.source, f"{counts.get(store.scope, 0)} 個主題", _short(store.root, agent.scope.workdir)]
+        mem_rows = [[store.scope, store.source, f"{counts.get(store.scope, 0)} 個主題", short(store.root, agent.scope.workdir)]
                     for store in p.memory_stores]
         parts.append(section(c, "記憶", data_table(["層", "來源", "主題數", "資料夾"], mem_rows, align="left")))
     hints = legacy_memory_hints(agent.scope.workdir)
     if hints:
-        _print_all(app, parts)       # 搬移指令要整行複製：用 soft_wrap 印，不讓 rich 在中間插換行
+        print_all(app, parts)       # 搬移指令要整行複製：用 soft_wrap 印，不讓 rich 在中間插換行
         parts = []
         for hint in hints:
             c.print(Text(f"· {hint}", style="yellow"), soft_wrap=True)
     parts.append(section(c, "Hook", kv_table([("已載入", f"{agent.services.hooks.count()} 個（/hooks 查看）")])))
 
-    _print_all(app, parts)
+    print_all(app, parts)
 
 @command("/hooks", "", "列出已載入的 hooks", "config")
 def cmd_hooks(app: App, args: str) -> Result | None:
@@ -1129,7 +1129,7 @@ async def cmd_trace(app: App, args: str) -> Result:
     trace = getattr(session, "trace", None)
     active = trace is not None
 
-    if not _can_prompt(app):
+    if not can_prompt(app):
         if active:
             trace_root = getattr(trace, "root", "")
             c.print(Text(f"Execution Trace 錄製中：{trace_root}", style="green"), soft_wrap=True)
@@ -1144,7 +1144,7 @@ async def cmd_trace(app: App, args: str) -> Result:
             Choice("1", "從現在起開啟本場 Trace 錄製", "僅記錄開啟後的回合，存於 user 端", value="enable"),
             Choice("2", "取消", value="cancel"),
         ]
-        picked = await _ask(app.input_layer.ask_choice, "Execution Trace 狀態：未開啟", choices, default="cancel")
+        picked = await ask(app.input_layer.ask_choice, "Execution Trace 狀態：未開啟", choices, default="cancel")
         if picked != "enable":
             return Result()
         enable_fn = getattr(session, "enable_trace", None)
@@ -1167,7 +1167,7 @@ async def cmd_trace(app: App, args: str) -> Result:
     ]
     trace_root = getattr(trace, "root", None)
     prompt = f"Execution Trace 狀態：錄製中（{trace_root}）" if trace_root else "Execution Trace 狀態：錄製中"
-    picked = await _ask(app.input_layer.ask_choice, prompt, choices, default="cancel")
+    picked = await ask(app.input_layer.ask_choice, prompt, choices, default="cancel")
     if picked in ("export_sft", "export_atif"):
         fmt = "sft" if picked == "export_sft" else "atif"
         flush_fn = getattr(trace, "flush", None)
@@ -1204,7 +1204,7 @@ async def cmd_trust(app: App, args: str) -> Result | None:
     store = TrustStore.load()
     workdir = app.agent.scope.workdir
     trust_root = project_trust_root(workdir)
-    if not sub and _can_prompt(app):
+    if not sub and can_prompt(app):
         from ..tui_state import Choice
 
         trusted = store.is_trusted(workdir)
@@ -1214,7 +1214,7 @@ async def cmd_trust(app: App, args: str) -> Result | None:
             Choice("untrust", "撤銷信任", f"移除 {normalize_dir(trust_root)} 信任記錄", value="remove"),
             Choice("cancel", "取消", value="cancel"),
         ]
-        sub = (await _ask(
+        sub = (await ask(
             app.input_layer.ask_choice,
             f"工作區信任狀態：{state_label}（{normalize_dir(trust_root)}）",
             choices,
@@ -1232,7 +1232,7 @@ async def cmd_trust(app: App, args: str) -> Result | None:
             app.agent.reconfigure(memory_read_only=False)
         project = app.agent.services.project
         if project is not None:
-            loaded = _settings_reload_inputs(project)
+            loaded = settings_reload_inputs(project)
             if loaded is None:
                 fresh = project.reloaded(trusted=True)
             else:
@@ -1244,7 +1244,7 @@ async def cmd_trust(app: App, args: str) -> Result | None:
                     trusted=True,
                 )
             app.agent.use_project(fresh)
-            _reload_agent_defs(app, fresh)
+            reload_agent_defs(app, fresh)
             sync_slash_commands(app, fresh)
         risks = scan_workspace_risks(workdir, cwd=workdir)
         restart_kinds = {item.kind for item in risks.items} & {"hook", "hooks", "mcp", "endpoint", "env", "permissions", "constants"}

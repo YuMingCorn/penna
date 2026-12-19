@@ -15,10 +15,10 @@ from ...cli.render import data_table, kv_table, section
 from .registry import (
     App,
     Result,
-    _active_screen,
-    _can_prompt,
-    _print_all,
-    _reload_agent_defs,
+    active_screen,
+    can_prompt,
+    print_all,
+    reload_agent_defs,
     command,
     refresh_project,
     sync_slash_commands,
@@ -215,7 +215,7 @@ async def cmd_skills(app: App, args: str) -> Result | None:
         parts.append(section(c, "同名而未生效的 Skill",
                              data_table(["名稱", "來源", "路徑", "取代者"], replaced, align="left",
                                         wrap_columns=(2, 3))))
-    _print_all(app, parts)
+    print_all(app, parts)
 
 PLUGINS_USAGE = "用法：/plugin(s) [list | add|install <來源> [--scope user|project] [--force] | remove <前綴> | enable|disable <前綴> | trust|untrust <前綴> | marketplace <add|list|remove|update>]"
 
@@ -251,7 +251,7 @@ def _reload_plugins_live(app: App) -> Any:
             approved_plugin_exec=settings.approved_plugin_exec,
         )
         app.agent.use_project(fresh)
-        _reload_agent_defs(app, fresh)
+        reload_agent_defs(app, fresh)
         sync_slash_commands(app, fresh)
         if fresh.plugin_discovery is not None:
             merged_hooks = [*settings.hooks, *approved_plugin_hooks(fresh.plugin_discovery)]
@@ -612,8 +612,8 @@ async def cmd_plugins(app: App, args: str) -> Result:
     workdir = getattr(project, "workdir", None) or app.agent.scope.workdir
 
     if not raw:
-        opener = getattr(app.input_layer, "open_panel", None) or getattr(_active_screen(app), "open_panel", None)
-        if opener is not None and (_can_prompt(app) or getattr(app, "screen", None) is not None):
+        opener = getattr(app.input_layer, "open_panel", None) or getattr(active_screen(app), "open_panel", None)
+        if opener is not None and (can_prompt(app) or getattr(app, "screen", None) is not None):
             from ..plugins_panel import PluginsPanel
 
             def _on_toggle(pack: PluginPack | str, enabled: bool) -> tuple[bool, str]:

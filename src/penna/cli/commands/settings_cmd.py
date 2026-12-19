@@ -61,9 +61,9 @@ from .registry import (
     App,
     MODEL_SCOPE_DEFAULT,
     Result,
-    _ask,
-    _can_prompt,
-    _scope_path,
+    ask,
+    can_prompt,
+    scope_path,
     command,
     effective_sources,
     mode_changes,
@@ -82,7 +82,7 @@ async def cmd_theme(app: App, args: str) -> Result | None:
     from ..theme import THEMES, current_theme, list_themes, set_theme
 
     name = args.strip().lower()
-    if not name and _can_prompt(app):
+    if not name and can_prompt(app):
         from ..tui_state import Choice
 
         start = current_theme()
@@ -92,7 +92,7 @@ async def cmd_theme(app: App, args: str) -> Result | None:
             set_theme(choice.resolved_value())          # 上下移動就換顏色；Esc 時換回 start
             refresh_screen(app)
 
-        name = await _ask(app.input_layer.ask_choice, "選擇 TUI 主題：", choices, default=start.name,
+        name = await ask(app.input_layer.ask_choice, "選擇 TUI 主題：", choices, default=start.name,
                           on_highlight=preview)
         if not name:
             set_theme(start.name)
@@ -231,9 +231,9 @@ def apply_config(app: App, key: str, value: Any) -> str:
                 from ...runtime.loop import install_hook_runners
                 install_hook_runners(agent)
         if getattr(getattr(agent, "scope", None), "tools", None) is not None:
-            from .model_ops import _sync_agent_models
+            from .model_ops import sync_agent_models
 
-            _sync_agent_models(app, "llm_judges_enabled changed")
+            sync_agent_models(app, "llm_judges_enabled changed")
     elif key.startswith("repetition_"):
         pool = agent.services.model_pool
         pool.set_repetition_config(repetition_config(cfg, pool.repetition_config))
@@ -267,14 +267,14 @@ def remember_applied(app: App, key: str, value: Any) -> None:
     if isinstance(getattr(app.cfg, "resolved_values", None), dict):
         app.cfg.resolved_values[key] = value
 
-def _apply_and_record(app: App, key: str, value: Any, scope: str, source: str) -> str:
+def apply_and_record(app: App, key: str, value: Any, scope: str, source: str) -> str:
     old = live_config_value(app, key)
     note = apply_config(app, key, value)
     record_setting(app, scope, key, old, value, source)
     remember_applied(app, key, value)
     return note
 
-def _parse_scope(rest: str, default: str = "user") -> tuple[list[str], str]:
+def parse_scope(rest: str, default: str = "user") -> tuple[list[str], str]:
     try:
         tokens = shlex.split(rest, posix=False)
     except ValueError:
@@ -376,20 +376,20 @@ def change_config(app: App, key: str, raw: Any, scope: str = "user", source: str
             pass  # 專案/本機設定允許明確關閉 llm_judges_enabled
         else:
             return ConfigChange(f"{key} 只能寫入使用者設定檔（--scope user），不可設定於 {scope}", "red", error=True)
-    path = _scope_path(app, scope)
+    path = scope_path(app, scope)
     try:
         saved = save_setting(key, value, scope, workdir, path=path)
     except (ValueError, OSError) as e:                     # 金鑰存不進 ~/.penna/.env（訊息不含金鑰）或設定檔不可寫
         return ConfigChange(str(e), "red", error=True)
     if not saved:
-        note = _apply_and_record(app, key, value, "session", source)
+        note = apply_and_record(app, key, value, "session", source)
         return ConfigChange(f"{key} = {spec.format(value)}（無法寫入設定檔，僅本次對話有效：{path}）{note}", "yellow",
                             error=True, changed=True, value=value, head=f"無法寫入設定檔，僅本次對話有效：{path}", live=note)
     blocked = "" if user_only else written_value_notice(effective_sources(app)[key], scope,
                                                         lambda _v: spec.format(live_config_value(app, key)))
     if blocked:
         return ConfigChange(f"已寫入 {scope}：{path}；{blocked}", "yellow", head=f"已寫入 {scope}：{path}")
-    note = _apply_and_record(app, key, value, scope, source)
+    note = apply_and_record(app, key, value, scope, source)
     where = f"已寫入 {scope}：{path}" + ("；金鑰存在 ~/.penna/.env（PENNA_KEY_DEFAULT）" if key == "api_key" else "")
     return ConfigChange(f"{key} = {spec.format(value)}（{where}）{note}", "green",
                         changed=True, value=value, head=where, live=note)
@@ -397,7 +397,7 @@ def change_config(app: App, key: str, raw: Any, scope: str = "user", source: str
 def _config_set(app: App, rest: str) -> Result:
     c = app.console
     try:
-        words, scope = _parse_scope(rest)
+        words, scope = parse_scope(rest)
     except ValueError as e:
         c.print(Text(str(e), style="red"))
         return Result(error=True)
@@ -420,7 +420,7 @@ def _config_set(app: App, rest: str) -> Result:
 def _config_reset(app: App, rest: str) -> Result:
     c = app.console
     try:
-        words, scope = _parse_scope(rest)
+        words, scope = parse_scope(rest)
     except ValueError as e:
         c.print(Text(str(e), style="red"))
         return Result(error=True)
@@ -448,7 +448,7 @@ def _config_reset(app: App, rest: str) -> Result:
     except ValueError as e:
         c.print(Text(f"{head}；但回復後的值不合法，目前值維持不變：{e}", style="red"), soft_wrap=True)
         return Result()
-    note = _apply_and_record(app, key, value, scope, "/config reset")
+    note = apply_and_record(app, key, value, scope, "/config reset")
     c.print(Text(f"{head}；目前值 {spec.format(value)}{note}", style="green"), soft_wrap=True)
     return Result()
 
@@ -600,7 +600,7 @@ def change_constant(app: App, name: str, raw: str | None, scope: str = "user", s
     the one just written."""
     spec = CONSTANTS[name]
     fmt = constant_formatter(spec)
-    workdir, path = app.agent.scope.workdir, _scope_path(app, scope)
+    workdir, path = app.agent.scope.workdir, scope_path(app, scope)
     before, _ = constant_resolutions(app)
     if raw is None:
         return _reset_constant(app, spec, scope, path, before[name], source)
@@ -647,7 +647,7 @@ def _reset_constant(app: App, spec: Constant, scope: str, path: Path, before: Re
 
 async def open_settings(app: App, tab: str) -> bool:
     opener = getattr(app.input_layer, "open_panel", None)
-    if opener is None or not _can_prompt(app):
+    if opener is None or not can_prompt(app):
         return False
     from ..panel import SettingsPanel, UI_SCOPE_CYCLE, rich_lines
     from ..views import stats_view, status_view, usage_view
@@ -671,10 +671,10 @@ async def open_settings(app: App, tab: str) -> bool:
             constant_changes.append((scope, name, ch.value, raw is None))
         return not ch.error, ch.message, ch.style
 
-    from .model_ops import _build_models_callbacks
+    from .model_ops import build_models_callbacks
 
     panel = SettingsPanel(tab=tab, rows=lambda: config_rows(app), on_set=on_set, constants=lambda: constant_rows(app),
-                          on_constant=on_constant, models=_build_models_callbacks(app),
+                          on_constant=on_constant, models=build_models_callbacks(app),
                           views={"Status": view(status_view), "Usage": view(usage_view), "Stats": view(stats_view)})
     if not await opener(panel):
         return False
@@ -786,9 +786,9 @@ def _config_reload(app: App, rest: str) -> Result:
         or new_global_conc != old_global_conc
     )
     if node_changes or concurrency_changed:
-        from .model_ops import _sync_agent_models
+        from .model_ops import sync_agent_models
 
-        _sync_agent_models(app, "/config reload")
+        sync_agent_models(app, "/config reload")
     if lines:
         c.print(Text("已重新讀取設定檔，有變動的項目：", style="green"))
         for line in lines:
@@ -810,7 +810,7 @@ def run_config_subcommand(sub: str, rest: str, app: App) -> Result | None:
          "開啟 Settings 頁，用方向鍵選設定、Enter 修改（別名 /config）", "config", aliases=("/config",))
 async def cmd_settings(app: App, args: str) -> Result | None:
     raw = args.strip()
-    path = _scope_path(app, MODEL_SCOPE_DEFAULT)
+    path = scope_path(app, MODEL_SCOPE_DEFAULT)
     if not raw and await open_settings(app, "Config"):
         return Result()
     if not raw:
@@ -837,7 +837,7 @@ async def cmd_settings(app: App, args: str) -> Result | None:
     if handler is not None:
         return handler(app, val)
     try:
-        words, scope = _parse_scope(val, MODEL_SCOPE_DEFAULT)
+        words, scope = parse_scope(val, MODEL_SCOPE_DEFAULT)
     except ValueError as e:
         app.console.print(Text(str(e), style="red"))
         return Result(error=True)

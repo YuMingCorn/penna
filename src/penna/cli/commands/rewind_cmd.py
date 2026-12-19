@@ -10,8 +10,8 @@ from ...cli.render import data_table, section
 from .registry import (
     App,
     Result,
-    _active_screen,
-    _one_line_snippet,
+    active_screen,
+    one_line_snippet,
     command,
 )
 
@@ -164,7 +164,7 @@ async def cmd_rewind(app: App, args: str) -> Result | None:
                     desc = "僅對話（無對應檔案快照）"
                 else:
                     desc = f"僅檔案快照 #{pt.checkpoint_id}"
-                turn_choices.append(Choice(str(i), _one_line_snippet(pt.label, 60), desc, value=str(i)))
+                turn_choices.append(Choice(str(i), one_line_snippet(pt.label, 60), desc, value=str(i)))
             try:
                 picked = (await layer.ask_choice("選擇要回溯的回合", turn_choices, default="1")).strip()
             except EOFError:
@@ -213,7 +213,7 @@ async def cmd_rewind(app: App, args: str) -> Result | None:
                 if callable(discard):
                     discard("/rewind")
                 c.print(Text(f"已回溯對話至該回合之前（保留 {len(session.messages)} 則訊息）", style="green"))
-                screen = _active_screen(app)
+                screen = active_screen(app)
                 if restored and screen is not None and callable(getattr(screen, "prefill_draft", None)):
                     screen.prefill_draft(restored)
                     c.print(Text("· 已將該回合的原始提問填回輸入框，可直接修改並重送", style="dim"))

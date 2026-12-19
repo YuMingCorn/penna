@@ -48,15 +48,15 @@ def repetition_config(cfg: Any, base: RepetitionConfig | None = None) -> Repetit
                    max_repeats=int(cfg.repetition_max_repeats),
                    max_channel_chars=int(cfg.repetition_max_chars))
 
-def _can_prompt(app: App) -> bool:
+def can_prompt(app: App) -> bool:
     layer = app.input_layer
     if layer is None:
         return False
     return bool(getattr(layer, "is_interactive_tty", True))
 
-async def _ask(ask, *args, **kwargs) -> str:
+async def ask(ask_fn, *args, **kwargs) -> str:
     try:
-        return (await ask(*args, **kwargs)).strip()
+        return (await ask_fn(*args, **kwargs)).strip()
     except EOFError:
         return ""
 
@@ -66,7 +66,7 @@ class Result:
     run_prompt: str = ""
     error: bool = False
 
-def _reload_agent_defs(app: App, project: Any) -> None:
+def reload_agent_defs(app: App, project: Any) -> None:
     """重新載入 AgentDefs（含 Plugin Pack 具名代理）並同步 Agent 工具；僅在代理已啟用子代理時更新工具。"""
     from ...runtime.agent_defs import load_agent_defs
 
@@ -97,7 +97,7 @@ def _reload_agent_defs(app: App, project: Any) -> None:
     else:
         services.agent_defs = defs
 
-def _settings_reload_inputs(project: Any) -> tuple[tuple[Path, ...], tuple[str, ...], tuple[str, ...]] | None:
+def settings_reload_inputs(project: Any) -> tuple[tuple[Path, ...], tuple[str, ...], tuple[str, ...]] | None:
     """設定檔目前的 skillPaths / pluginPaths / disabledPlugins。設定檔無法讀取時回 None：沿用原設定。"""
     workdir = getattr(project, "workdir", None)
     if workdir is None:
@@ -119,7 +119,7 @@ def _settings_reload_inputs(project: Any) -> tuple[tuple[Path, ...], tuple[str, 
 def _settings_skill_paths(project: Any) -> tuple[Path, ...] | None:
     """設定檔目前的 skillPaths（和啟動時一樣展開 ~）。設定檔讀不了或有錯時回 None：沿用專案載入時的位置，
     不會因為一個寫到一半的設定檔就把額外的 Skill 丟掉。"""
-    loaded = _settings_reload_inputs(project)
+    loaded = settings_reload_inputs(project)
     return None if loaded is None else loaded[0]
 
 def refresh_project(app: App) -> bool:
@@ -128,7 +128,7 @@ def refresh_project(app: App) -> bool:
     project = app.agent.services.project
     if project is None:
         return False
-    loaded = _settings_reload_inputs(project)
+    loaded = settings_reload_inputs(project)
     if loaded is None:
         stale = project.is_stale()
     else:
@@ -149,7 +149,7 @@ def refresh_project(app: App) -> bool:
                 disabled_plugins=disabled_plugins,
             )
         app.agent.use_project(fresh)
-        _reload_agent_defs(app, fresh)
+        reload_agent_defs(app, fresh)
         console = getattr(app, "console", None)
         if console is not None:
             for err in fresh.errors:
@@ -215,7 +215,7 @@ def mode_changes(current: str, mode: str) -> dict[str, Any]:
         return {} if current == "plan" else {"pre_plan_mode": current}
     return {"pre_plan_mode": None}
 
-def _set_mode(app: App, mode: str, source: str, **also: Any) -> None:
+def set_mode(app: App, mode: str, source: str, **also: Any) -> None:
     old = app.agent.config.mode
     app.agent.reconfigure(mode=mode, **mode_changes(old, mode), **also)
     record_setting(app, "session", "permission_mode", old, mode, source)
@@ -229,7 +229,7 @@ GROUP_LABELS = {
     "config": "設定",
 }
 
-_GROUP_ORDER = {g: i for i, g in enumerate(GROUP_LABELS)}
+GROUP_ORDER = {g: i for i, g in enumerate(GROUP_LABELS)}
 
 @dataclass
 class Cmd:
@@ -273,20 +273,20 @@ KEY_NOTES = (
 
 SKILL_NOTE = "/<skill 名稱> [文字]  直接載入該 skill 再執行（/skills 列出可用的）"
 
-def _print_all(app: App, renderables: list) -> None:
+def print_all(app: App, renderables: list) -> None:
     for r in renderables:
         app.console.print(r)
 
-def _one_line_snippet(text: str, limit: int = 48) -> str:
+def one_line_snippet(text: str, limit: int = 48) -> str:
     flat = " ".join(text.split())
     return flat if len(flat) <= limit else flat[: max(1, limit - 1)] + "…"
 
-def _active_screen(app: App) -> Any:
+def active_screen(app: App) -> Any:
     return getattr(app, "screen", None) or getattr(getattr(app, "input_layer", None), "screen", None)
 
 MODEL_SCOPE_DEFAULT = "user"        # Q7：/model add|remove|route 與舊的 /settings ip|api-key|model 預設寫進 User Scope
 
-def _scope_path(app: App, scope: str) -> Path:
+def scope_path(app: App, scope: str) -> Path:
     """The settings file of a scope. Local follows the file the permission system was started with."""
     if scope == "local":
         local = getattr(getattr(app.agent.services, "permissions", None), "local_settings", None)
@@ -294,7 +294,7 @@ def _scope_path(app: App, scope: str) -> Path:
             return Path(local)
     return settings_path_for_scope(scope, app.agent.scope.workdir)
 
-def _short(path, workdir) -> str:
+def short(path, workdir) -> str:
     from ...context.project import user_home
 
     s = str(path)
@@ -309,7 +309,7 @@ def _short(path, workdir) -> str:
     parts = Path(s).parts
     return "\\".join(parts[-2:]) if len(parts) > 2 else s
 
-COMMANDS.sort(key=lambda c: _GROUP_ORDER.get(c.group, 99))
+COMMANDS.sort(key=lambda c: GROUP_ORDER.get(c.group, 99))
 
 def _unmet_warning(name: str, unmet: list[str]) -> str:
     tools: list[str] = []

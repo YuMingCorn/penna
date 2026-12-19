@@ -4,32 +4,32 @@ from rich.text import Text
 from ...context.config import mask_url_password
 from .model_ops import (
     CLASSIFIER_FAIL_CLOSED_REMINDER,
-    _MODEL_ADD_USAGE,
-    _guided_model_add,
-    _model_setting_value,
-    _panel_model_add,
-    _parse_model_add,
-    _print_model_table,
-    _probe_nodes,
-    _register_node,
-    _remove_node,
-    _reprobe_node,
-    _route_shadow,
-    _sync_agent_models,
+    MODEL_ADD_USAGE,
+    guided_model_add,
+    model_setting_value,
+    panel_model_add,
+    parse_model_add,
+    print_model_table,
+    probe_nodes,
+    register_node,
+    remove_node,
+    reprobe_node,
+    route_shadow,
+    sync_agent_models,
 )
 from .registry import (
     App,
     MODEL_SCOPE_DEFAULT,
     Result,
-    _ask,
-    _can_prompt,
-    _scope_path,
+    ask,
+    can_prompt,
+    scope_path,
     command,
     record_setting,
 )
 from .settings_cmd import (
-    _apply_and_record,
-    _parse_scope,
+    apply_and_record,
+    parse_scope,
     open_settings,
 )
 
@@ -47,35 +47,35 @@ async def cmd_model(app: App, args: str) -> Result | None:
     scope = MODEL_SCOPE_DEFAULT
     if sub in ("add", "remove", "route"):           # Q7：寫檔的子指令可選範圍；use 只換這次對話，什麼都不寫
         try:
-            words, scope = _parse_scope(" ".join(parts[1:]), MODEL_SCOPE_DEFAULT)
+            words, scope = parse_scope(" ".join(parts[1:]), MODEL_SCOPE_DEFAULT)
         except ValueError as e:
             c.print(Text(str(e), style="red"))
             return Result(error=True)
         parts = [parts[0], *words]
 
-    if sub == "" and _can_prompt(app) and await open_settings(app, "Models"):
+    if sub == "" and can_prompt(app) and await open_settings(app, "Models"):
         return Result()
     if sub in ("", "list"):
-        _print_model_table(app)
+        print_model_table(app)
         return Result()
 
     if sub in ("probe", "test"):
-        return await _probe_nodes(app, parts[1:])
+        return await probe_nodes(app, parts[1:])
 
     if sub == "add":
         if len(parts) == 1:
-            if _can_prompt(app):
-                if not await _panel_model_add(app, scope):
-                    await _guided_model_add(app, scope)
+            if can_prompt(app):
+                if not await panel_model_add(app, scope):
+                    await guided_model_add(app, scope)
             else:
-                c.print(Text(_MODEL_ADD_USAGE, style="yellow"))
+                c.print(Text(MODEL_ADD_USAGE, style="yellow"))
             return Result()
-        positional, opts, bad = _parse_model_add(parts[1:])
+        positional, opts, bad = parse_model_add(parts[1:])
         if bad:
             c.print(Text(bad, style="yellow"))
             return Result()
         if len(positional) < 2 or len(positional) > 4:
-            c.print(Text(_MODEL_ADD_USAGE, style="yellow"))
+            c.print(Text(MODEL_ADD_USAGE, style="yellow"))
             return Result()
         nname, nurl = positional[0], positional[1]
         if nurl == "-":
@@ -92,11 +92,11 @@ async def cmd_model(app: App, args: str) -> Result | None:
             ntier = parsed_tier
         else:
             ntier = "tier1"
-        await _register_node(app, scope, ModelNodeConfig(name=nname, base_url=nurl, model=nmodel, tier=ntier, **opts))
+        await register_node(app, scope, ModelNodeConfig(name=nname, base_url=nurl, model=nmodel, tier=ntier, **opts))
         return Result()
 
     if sub == "remove":
-        return _remove_node(app, scope, parts[1:])
+        return remove_node(app, scope, parts[1:])
 
     if sub == "use":
         if len(parts) < 2:
@@ -115,18 +115,18 @@ async def cmd_model(app: App, args: str) -> Result | None:
         if target not in pool.models:
             c.print(Text(f"找不到節點 {target!r}；先用 /model add 新增", style="red"))
             return Result()
-        path = _scope_path(app, scope)
-        if shadow := _route_shadow(app, role, scope, target):
+        path = scope_path(app, scope)
+        if shadow := route_shadow(app, role, scope, target):
             saved = save_local_routing(path, role, target)
             head = f"已寫入 {scope}：{path}" if saved else f"寫不進 {path}（設定檔格式異常）"
             c.print(Text(f"{head}；{shadow}。這次對話的分流沒有改，新設定下次啟動才換。", style="yellow"), soft_wrap=True)
             return Result()
         old_target = pool.lead_node_name() if role == "lead" else (pool.routing.get(role) or "")
-        old_value = _model_setting_value(old_target, pool.models.get(old_target) if old_target else None)
+        old_value = model_setting_value(old_target, pool.models.get(old_target) if old_target else None)
         node_name, new_model = pool.switch_role(role, target)
         if role in ("lead", "compact"):   # 背景摘要用的是這兩個角色的模型
             app.agent.discard_sidecar(f"/model route {role}")
-        _sync_agent_models(app, f"/model route {role}")
+        sync_agent_models(app, f"/model route {role}")
         saved = save_local_routing(path, role, node_name)
         setting_key = "model" if role == "lead" else f"model.{role}"
         record_setting(
@@ -134,7 +134,7 @@ async def cmd_model(app: App, args: str) -> Result | None:
             scope if saved else "session",
             setting_key,
             old_value,
-            _model_setting_value(node_name, new_model),
+            model_setting_value(node_name, new_model),
             "/model route",
         )
         note = f"（已寫入 {scope}：{path}）" if saved else "（僅本次對話有效）"
@@ -142,7 +142,7 @@ async def cmd_model(app: App, args: str) -> Result | None:
                      style="green"))
         if role == "classifier" and not bool(getattr(app.cfg, "llm_judges_enabled", False)):
             c.print(Text(CLASSIFIER_FAIL_CLOSED_REMINDER, style="yellow"), soft_wrap=True)
-        await _reprobe_node(app, new_model)
+        await reprobe_node(app, new_model)
         return Result()
 
     if not pool.is_configured:
@@ -167,7 +167,7 @@ async def cmd_model(app: App, args: str) -> Result | None:
     from ...model.pool import NoModelConfiguredError
 
     old_node = pool.role_node_name("lead")
-    old_value = _model_setting_value(old_node, app.agent.scope.model)
+    old_value = model_setting_value(old_node, app.agent.scope.model)
     try:
         node_name, new_model = pool.switch_role("lead", raw)
     except NoModelConfiguredError as e:
@@ -178,14 +178,14 @@ async def cmd_model(app: App, args: str) -> Result | None:
     classifier = getattr(app.agent.services.permissions, "classifier", None)
     if classifier is not None and getattr(app.cfg, "classifier_model", "") == "" and not pool.routing.classifier:
         classifier.model = pool.for_role("classifier")
-    record_setting(app, "session", "model", old_value, _model_setting_value(node_name, new_model), "/model")
+    record_setting(app, "session", "model", old_value, model_setting_value(node_name, new_model), "/model")
     # 狀態全部改完才等網路：Esc 落在這裡時，lead 與分類器已經一致，只少了確認訊息
     resolve = getattr(new_model, "resolve_name", None)
     name = await resolve() if resolve else new_model.name
     c.print(f"已切換模型：{name}（節點 {node_name}）")
     if node_name not in known:
         c.print(Text(f"其他角色仍使用原節點的模型，沒有被改到（lead 改用複製出來的節點 {node_name}）。", style="dim"))
-    await _reprobe_node(app, new_model)
+    await reprobe_node(app, new_model)
     return Result()
 
 @command("/effort", "", "檢視或切換模型推論程度（若目前 provider 支援）", "config")
@@ -202,13 +202,13 @@ async def cmd_effort(app: App, args: str) -> Result | None:
     current = getattr(app.cfg, "effort", None)
     want = args.strip().lower()
     if not want:
-        if _can_prompt(app):
+        if can_prompt(app):
             from ..tui_state import Choice
 
             choices = [Choice("default", "default", "回復 provider 預設", value="default")]
             choices.extend(Choice(lv, lv, value=lv) for lv in levels)
             default_choice = current if current in levels else "default"
-            want = (await _ask(app.input_layer.ask_choice, "選擇模型推論程度：", choices,
+            want = (await ask(app.input_layer.ask_choice, "選擇模型推論程度：", choices,
                                default=default_choice)).lower()
             if not want:
                 return Result()
@@ -218,11 +218,11 @@ async def cmd_effort(app: App, args: str) -> Result | None:
             c.print(Text(f"支援的程度：{', '.join(levels)}（或 default 回復預設）", style="dim"))
             return Result()
     if want in ("default", "auto", "reset"):
-        _apply_and_record(app, "effort", None, "local", "/effort")
+        apply_and_record(app, "effort", None, "local", "/effort")
         c.print(Text("推論程度已回復為預設（由模型／provider 自行決定）。", style="green"))
         return Result()
     if want in levels:
-        _apply_and_record(app, "effort", want, "local", "/effort")
+        apply_and_record(app, "effort", want, "local", "/effort")
         c.print(Text(f"推論程度已切換為 {want}", style="green"))
         return Result()
     c.print(Text(f"不支援的推論程度 {want!r}；目前模型支援：{', '.join(levels)}（或 default 回復預設）", style="red"))
@@ -237,7 +237,7 @@ async def cmd_language(app: App, args: str) -> Result | None:
         app.console.print(f"回覆語言：{app.agent.config.language or '（未設定，用模型預設）'}（下一輪起生效）")
         return Result()
     if not raw:
-        if _can_prompt(app):
+        if can_prompt(app):
             from ..tui_state import Choice
 
             choices = [

@@ -9,9 +9,9 @@ from ...cli.render import data_table, kv_table, section
 from .registry import (
     App,
     Result,
-    _can_prompt,
-    _print_all,
-    _short,
+    can_prompt,
+    print_all,
+    short,
     command,
 )
 
@@ -248,7 +248,7 @@ async def cmd_memory(app: App, args: str) -> Result | None:
 
     if sub_l == "panel" and not rest.strip():
         opener = getattr(app.input_layer, "open_panel", None)
-        if opener is not None and _can_prompt(app):
+        if opener is not None and can_prompt(app):
             panel = _build_memory_panel(app, p)
             if await opener(panel):
                 return Result()
@@ -297,7 +297,7 @@ async def cmd_memory(app: App, args: str) -> Result | None:
             mod_set = {x.lower() for x in report.modified}
             untracked_set = {x.lower() for x in report.untracked}
             badge = _memory_integrity_label(report)
-            sub_text = f"資料夾 {_short(store.root, app.agent.scope.workdir)} · SHA-256：{badge.plain}"
+            sub_text = f"資料夾 {short(store.root, app.agent.scope.workdir)} · SHA-256：{badge.plain}"
             if not headers:
                 body: Any = Text(f"（尚無記憶主題）  SHA-256：{badge.plain}", style="dim")
             else:
@@ -314,7 +314,7 @@ async def cmd_memory(app: App, args: str) -> Result | None:
                 body = data_table(["範圍", "名稱 / 檔案", "類型", "說明", "SHA-256"], rows, align="left",
                                   wrap_columns=(1, 3))
             parts.append(section(c, f"{label}（{len(headers)} 個主題）", body, subtitle=sub_text))
-        _print_all(app, parts)
+        print_all(app, parts)
         return Result()
 
     if sub_l == "verify":
@@ -322,7 +322,7 @@ async def cmd_memory(app: App, args: str) -> Result | None:
         for store in stores:
             label = _MEMORY_SCOPE_LABELS.get(store.scope, store.scope)
             report = verify_memory_hashes(store)
-            where = _short(store.root, app.agent.scope.workdir)
+            where = short(store.root, app.agent.scope.workdir)
             if not report.modified and not report.untracked and not report.missing:
                 c.print(Text(f"{label}（{where}）：全部相符", style="green"), soft_wrap=True)
                 continue
@@ -345,7 +345,7 @@ async def cmd_memory(app: App, args: str) -> Result | None:
             return Result(error=True)
         for store in stores:
             label = _MEMORY_SCOPE_LABELS.get(store.scope, store.scope)
-            where = _short(store.root, app.agent.scope.workdir)
+            where = short(store.root, app.agent.scope.workdir)
             hashed = rehash_store(store)
             c.print(Text(f"{label}（{where}）：已更新 .hashes.json（共 {len(hashed)} 個主題檔）", style="green"),
                     soft_wrap=True)

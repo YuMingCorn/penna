@@ -11,7 +11,8 @@ from typing import Any
 import pytest
 from rich.console import Console
 
-from penna.cli.commands import App, _set_model_route_instant, cmd_model
+from penna.cli.commands import App, cmd_model
+from penna.cli.commands.model_ops import _set_model_route_instant
 from penna.cli.render import Renderer
 from penna.context.session import Session
 from penna.model.classifier import PermissionClassifier

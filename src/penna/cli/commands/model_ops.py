@@ -31,14 +31,14 @@ from .registry import (
     App,
     MODEL_SCOPE_DEFAULT,
     Result,
-    _scope_path,
+    scope_path,
     effective_sources,
     record_setting,
     refresh_screen,
 )
 
 
-async def _reprobe_node(app: App, model: Any) -> None:
+async def reprobe_node(app: App, model: Any) -> None:
     refresh = getattr(model, "refresh_probe", None)
     if refresh is None:
         return
@@ -51,7 +51,7 @@ async def _reprobe_node(app: App, model: Any) -> None:
         app.console.print(Text(f"無法探測 {mask_url_password(model.base_url)}（{info.error or '沒有回應'}）", style="yellow"),
                           soft_wrap=True)
 
-_MODEL_ADD_USAGE = ("用法：/model add <節點名稱> <位址> [模型名稱] [tier1|tier2] "
+MODEL_ADD_USAGE = ("用法：/model add <節點名稱> <位址> [模型名稱] [tier1|tier2] "
                     "[--provider openai|anthropic|gemini|codex] [--key-env 環境變數名稱 | --api-key 金鑰] [--ctx 視窗tokens] "
                     "[--engine 引擎] [--timeout 秒] [--scope user|project|local]\n"
                     "寫入哪一層：預設 user（~/.penna/settings.json，每個專案都用得到）；project 是專案共用的設定，local 只在這台機器的這個專案。\n"
@@ -72,7 +72,7 @@ _valid_env_name = valid_env_name
 
 _parse_tokens = parse_token_count
 
-def _parse_model_add(tokens: list[str]) -> tuple[list[str], dict, str]:
+def parse_model_add(tokens: list[str]) -> tuple[list[str], dict, str]:
     from ...model.dialect import parse_engine
 
     flags = {"--key-env": "api_key_env", "--api-key": "api_key", "--ctx": "context_tokens", "--engine": "engine",
@@ -88,10 +88,10 @@ def _parse_model_add(tokens: list[str]) -> tuple[list[str], dict, str]:
             continue
         flag, eq, value = tok.partition("=")
         if flag not in flags:
-            return [], {}, f"不認得的選項 {flag}。\n{_MODEL_ADD_USAGE}"
+            return [], {}, f"不認得的選項 {flag}。\n{MODEL_ADD_USAGE}"
         if not eq:
             if i >= len(tokens) or tokens[i].startswith("--"):
-                return [], {}, f"{flag} 後面要接一個值。\n{_MODEL_ADD_USAGE}"
+                return [], {}, f"{flag} 後面要接一個值。\n{MODEL_ADD_USAGE}"
             value, i = tokens[i], i + 1
         key = flags[flag]
         if key == "api_key_env":
@@ -195,14 +195,14 @@ def resolve_classifier_model(pool: Any, cfg: Any, *, rep_cfg: Any = None) -> Any
         return clf_model
     return pool.for_role("classifier")
 
-def _model_setting_value(node_name: str, model: Any) -> str:
+def model_setting_value(node_name: str, model: Any) -> str:
     name = str(getattr(model, "name", "") or "")
     node = (node_name or "").strip()
     if node and name and node != name:
         return f"{node}:{name}"
     return name or node or ""
 
-def _sync_agent_models(app: App, reason: str = "/model") -> None:
+def sync_agent_models(app: App, reason: str = "/model") -> None:
     """同步 agent.scope.model、classifier、sidecar 與 cfg，支援從空池新增第一個節點或刪光全部節點。"""
     from ...model.endpoint import endpoint_key
 
@@ -269,7 +269,7 @@ def _sync_agent_models(app: App, reason: str = "/model") -> None:
         )
     refresh_screen(app)
 
-def _print_model_table(app: App) -> None:
+def print_model_table(app: App) -> None:
     from ...context.config import LOCAL_PROVIDER
     from ...model.pool import VALID_ROLES
 
@@ -314,7 +314,7 @@ async def _probe_infos(app: App, names: list[str]) -> dict[str, Any]:
             found[nname] = await refresh()
     return found
 
-async def _probe_nodes(app: App, names: list[str]) -> Result:
+async def probe_nodes(app: App, names: list[str]) -> Result:
     """/model test（或 probe）：不給名稱就探測全部節點，給了名稱只探測那幾個。"""
     from ..panel import probe_status
 
@@ -375,7 +375,7 @@ def _node_still_defined(app: App, name: str, scope: str) -> str:
     others = [s for s in _scope_layers(app, "node_layers", name) if s != scope]
     return max(others, key=SCOPES.index) if others else ""
 
-def _route_shadow(app: App, role: str, scope: str, node: str) -> str:
+def route_shadow(app: App, role: str, scope: str, node: str) -> str:
     layers = _scope_layers(app, "routing_layers", role)
     layers[scope] = node
     return scoped_value_notice(f"models.routing.{role}", layers, scope)
@@ -409,14 +409,14 @@ def _store_node_key(app: App, ncfg: Any) -> tuple[Any, str, str]:
         child_env.dotenv_names.add(env_name)
     return replace(ncfg, api_key="local", api_key_env=env_name), "", note
 
-async def _register_node(app: App, scope: str, ncfg: Any) -> None:
+async def register_node(app: App, scope: str, ncfg: Any) -> None:
     """指令列與引導式 /model add 共用：金鑰另存 ~/.penna/.env、寫進選定範圍的設定檔、加進模型池、重新綁定用到它的角色、
     印出確認並重新探測。高一層的範圍已經有同名節點時，只寫檔並說明生效的是哪一份，這次對話的模型池不動。"""
     from ...context.settings import save_local_node
 
     pool, c = app.agent.services.model_pool, app.console
     nname = ncfg.name
-    path = _scope_path(app, scope)
+    path = scope_path(app, scope)
     ncfg, key_error, key_warning = _store_node_key(app, ncfg)
     if key_error:
         c.print(Text(key_error, style="red"), soft_wrap=True)
@@ -430,17 +430,17 @@ async def _register_node(app: App, scope: str, ncfg: Any) -> None:
         c.print(Text(f"{head}；{shadow}。這次對話沿用生效的那份，新設定下次啟動才換。", style="yellow"), soft_wrap=True)
         return
     old_lead = pool.lead_node_name()
-    old_lead_value = _model_setting_value(old_lead, app.agent.scope.model)
+    old_lead_value = model_setting_value(old_lead, app.agent.scope.model)
     warned = len(pool.warnings)
     pool.add_node(ncfg)
     for warning in pool.warnings[warned:]:
         c.print(Text(warning, style="yellow"), soft_wrap=True)
     if not pool.routing.lead:
         pool.routing.set("lead", nname)
-    _sync_agent_models(app, "/model add")
+    sync_agent_models(app, "/model add")
     saved = save_local_node(path, nname, pool.configs[nname].to_dict())
     new_lead = pool.lead_node_name()
-    new_lead_value = _model_setting_value(new_lead, app.agent.scope.model)
+    new_lead_value = model_setting_value(new_lead, app.agent.scope.model)
     if new_lead_value != old_lead_value:
         record_setting(app, scope if saved else "session", "model", old_lead_value, new_lead_value, "/model add")
     note = f"（已寫入 {where}）" if saved else "（僅本次對話有效）"
@@ -451,7 +451,7 @@ async def _register_node(app: App, scope: str, ncfg: Any) -> None:
     c.print(Text(f"已新增節點 {nname} → {shown} [{ncfg.tier}]{key_note} {note}", style="green"))
     if key_warning:
         c.print(Text(key_warning, style="yellow"), soft_wrap=True)
-    await _reprobe_node(app, pool.models[nname])
+    await reprobe_node(app, pool.models[nname])
 
 def _forget_node_key(app: App, key_var: str) -> str:
     """The notice after a node is removed: its PENNA_KEY_<NODE> line leaves ~/.penna/.env unless a node that is still
@@ -470,7 +470,7 @@ def _forget_node_key(app: App, key_var: str) -> str:
     return (f"已把金鑰那一行 {key_var} 從 ~/.penna/.env 刪掉。" if removed
             else f"~/.penna/.env 裡本來就沒有 {key_var}。")
 
-def _remove_node(app: App, scope: str, args: list[str]) -> Result:
+def remove_node(app: App, scope: str, args: list[str]) -> Result:
     from ...context.settings import remove_local_node
 
     pool, c = app.agent.services.model_pool, app.console
@@ -481,7 +481,7 @@ def _remove_node(app: App, scope: str, args: list[str]) -> Result:
     if name not in pool.configs:
         c.print(Text(f"找不到節點 {name!r}", style="red"))
         return Result(error=True)
-    path = _scope_path(app, scope)
+    path = scope_path(app, scope)
     dropped = remove_local_node(path, name)
     elsewhere = _node_still_defined(app, name, scope)
     if elsewhere:
@@ -491,12 +491,12 @@ def _remove_node(app: App, scope: str, args: list[str]) -> Result:
                      f"要連它一起移除請加 --scope {elsewhere}（Penna 不會自己改動那個檔案）", style="yellow"), soft_wrap=True)
         return Result()
     old_lead = pool.lead_node_name()
-    old_lead_value = _model_setting_value(old_lead, app.agent.scope.model)
+    old_lead_value = model_setting_value(old_lead, app.agent.scope.model)
     key_var = pool.configs[name].api_key_env
     pool.remove_node(name)
-    _sync_agent_models(app, "/model remove")
+    sync_agent_models(app, "/model remove")
     new_lead = pool.lead_node_name()
-    new_lead_value = _model_setting_value(new_lead, app.agent.scope.model)
+    new_lead_value = model_setting_value(new_lead, app.agent.scope.model)
     if new_lead_value != old_lead_value:
         record_setting(app, scope if dropped else "session", "model", old_lead_value, new_lead_value, "/model remove")
     if key_var and key_var == node_key_env_name(name):
@@ -612,7 +612,7 @@ async def _ask_window(app: App) -> int:
         c.print(Text("上下文視窗要填 1024 以上的 tokens 數（例如 128000 或 128k）。", style="yellow"))
     raise _AddCancelled
 
-async def _guided_model_add(app: App, scope: str) -> None:
+async def guided_model_add(app: App, scope: str) -> None:
     """不帶參數的 /model add：一步步問類型、名稱、位址、模型、層級，雲端再問金鑰的環境變數，最後問上下文視窗。
     預覽之後走和指令列同一條路新增（_register_node）。任何一步按 Esc 都會取消，什麼都不寫。"""
     from ...model.pool import ModelNodeConfig, node_base_url, provider_default
@@ -666,10 +666,10 @@ async def _guided_model_add(app: App, scope: str) -> None:
         opts["api_key_env"] = key_env
     if window:
         opts["context_tokens"] = window
-    await _register_node(app, scope, ModelNodeConfig(name=name, base_url=url, model=model, tier=tier, **opts))
+    await register_node(app, scope, ModelNodeConfig(name=name, base_url=url, model=model, tier=tier, **opts))
     c.print(Text("可輸入 /model 在面板中指派主模型或角色路由。", style="dim"))
 
-async def _panel_model_add(app: App, scope: str, edit: str = "") -> bool:
+async def panel_model_add(app: App, scope: str, edit: str = "") -> bool:
     """互動的 /model add：統一開啟 NodeForm（全螢幕與行內 TTY 皆可）。開不了面板就回傳 False，改走逐步提問。
     edit 是既有節點的名稱時，預填該節點設定進入編輯模式。"""
     from ..model_panel import NodeForm, blank_node_draft, draft_from_node
@@ -678,7 +678,7 @@ async def _panel_model_add(app: App, scope: str, edit: str = "") -> bool:
     if opener is None:
         return False
     c, pool = app.console, app.agent.services.model_pool
-    targets = {s: str(_scope_path(app, s)) for s in SCOPES}
+    targets = {s: str(scope_path(app, s)) for s in SCOPES}
     try:
         loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
     except RuntimeError:
@@ -709,12 +709,12 @@ async def _panel_model_add(app: App, scope: str, edit: str = "") -> bool:
     if panel.result is None:
         c.print(Text("已取消新增模型", style="yellow"))
         return True
-    await _register_node(app, panel.scope or scope, panel.result)
+    await register_node(app, panel.scope or scope, panel.result)
     c.print(Text("可輸入 /model 在面板中指派主模型或角色路由。", style="dim"))
     return True
 
 def _scope_paths_map(app: App) -> dict[str, Path]:
-    return {s: _scope_path(app, s) for s in SCOPES}
+    return {s: scope_path(app, s) for s in SCOPES}
 
 def _models_snapshot(app: App) -> Any:
     from ...context.settings import node_owning_scope
@@ -831,7 +831,7 @@ def _save_model_node_instant(app: App, ncfg: Any, scope: str, original_name: str
     clean_cfg, key_err, key_warn = _store_node_key(app, ncfg)
     if key_err:
         return False, key_err, "red"
-    path = _scope_path(app, scope)
+    path = scope_path(app, scope)
     scope_paths = _scope_paths_map(app)
     node_dict = clean_cfg.to_dict()
     shadow = _node_shadow(app, clean_cfg.name, scope, node_dict)
@@ -850,7 +850,7 @@ def _save_model_node_instant(app: App, ncfg: Any, scope: str, original_name: str
         return True, f"已寫入 {scope}；{shadow}（本次對話沿用生效的設定）", "yellow"
 
     old_lead = pool.lead_node_name()
-    old_lead_value = _model_setting_value(old_lead, app.agent.scope.model)
+    old_lead_value = model_setting_value(old_lead, app.agent.scope.model)
     if original_name and original_name != clean_cfg.name:
         repointed = [r for r in VALID_ROLES if pool.routing.get(r) == original_name]
         pool.add_node(clean_cfg)
@@ -863,9 +863,9 @@ def _save_model_node_instant(app: App, ncfg: Any, scope: str, original_name: str
         if not pool.routing.lead:
             pool.routing.set("lead", clean_cfg.name)
 
-    _sync_agent_models(app, "/settings models")
+    sync_agent_models(app, "/settings models")
     new_lead = pool.lead_node_name()
-    new_lead_value = _model_setting_value(new_lead, app.agent.scope.model)
+    new_lead_value = model_setting_value(new_lead, app.agent.scope.model)
     if new_lead_value != old_lead_value:
         record_setting(app, scope, "model", old_lead_value, new_lead_value, "model_panel")
     if key_warn:
@@ -905,16 +905,16 @@ def _delete_model_node_instant(app: App, name: str) -> tuple[bool, str, str]:
         return False, f"刪除節點 {name} 失敗：{res.error}", "red"
 
     old_lead = pool.lead_node_name()
-    old_lead_value = _model_setting_value(old_lead, app.agent.scope.model)
+    old_lead_value = model_setting_value(old_lead, app.agent.scope.model)
     if res.still_defined_in is not None:
         fresh_settings = load_settings(workdir, restrict_project=bool(getattr(app.cfg, "restrict_project", False)))
         if app.cfg is not None:
             rebuilt = ModelPool.from_settings(fresh_settings, app.cfg)
             if name in rebuilt.configs:
                 pool.add_node(rebuilt.configs[name])
-        _sync_agent_models(app, "/settings models delete")
+        sync_agent_models(app, "/settings models delete")
         new_lead = pool.lead_node_name()
-        new_lead_value = _model_setting_value(new_lead, app.agent.scope.model)
+        new_lead_value = model_setting_value(new_lead, app.agent.scope.model)
         if new_lead_value != old_lead_value:
             record_setting(app, res.deleted_from or "session", "model", old_lead_value, new_lead_value, "model_panel")
         return True, f"已從 {res.deleted_from} 移除 {name}（改由 {res.still_defined_in} 範圍的同名節點生效）", "yellow"
@@ -922,9 +922,9 @@ def _delete_model_node_instant(app: App, name: str) -> tuple[bool, str, str]:
     old_cfg = pool.configs.get(name)
     key_var = old_cfg.api_key_env if old_cfg is not None else ""
     pool.remove_node(name)
-    _sync_agent_models(app, "/settings models delete")
+    sync_agent_models(app, "/settings models delete")
     new_lead = pool.lead_node_name()
-    new_lead_value = _model_setting_value(new_lead, app.agent.scope.model)
+    new_lead_value = model_setting_value(new_lead, app.agent.scope.model)
     if new_lead_value != old_lead_value:
         record_setting(app, res.deleted_from or "session", "model", old_lead_value, new_lead_value, "model_panel")
     if key_var and key_var == node_key_env_name(name):
@@ -955,22 +955,22 @@ def _set_model_route_instant(app: App, role: str, node_name: str, scope: str) ->
     target = (node_name or "").strip()
     if target and target not in pool.models:
         return False, f"找不到節點 {target!r}", "red"
-    path = _scope_path(app, scope)
+    path = scope_path(app, scope)
     if not save_local_routing(path, role, target):
         return False, f"無法寫入 {scope} 設定檔：{path}", "red"
     if target:
-        shadow = _route_shadow(app, role, scope, target)
+        shadow = route_shadow(app, role, scope, target)
         if shadow:
             return True, f"已寫入 {scope}；{shadow}（本次對話分流未變）", "yellow"
 
     old_target = pool.lead_node_name() if role == "lead" else (pool.routing.get(role) or "")
-    old_value = _model_setting_value(old_target, pool.models.get(old_target) if old_target else None)
+    old_value = model_setting_value(old_target, pool.models.get(old_target) if old_target else None)
     pool.routing.set(role, target)
     if role in ("lead", "compact"):
         app.agent.discard_sidecar(f"/settings route {role}")
-    _sync_agent_models(app, f"/settings route {role}")
+    sync_agent_models(app, f"/settings route {role}")
     setting_key = "model" if role == "lead" else f"model.{role}"
-    new_value = _model_setting_value(target, pool.models.get(target) if target else None)
+    new_value = model_setting_value(target, pool.models.get(target) if target else None)
     record_setting(app, scope, setting_key, old_value, new_value, "model_panel")
 
     shown = target or (UNASSIGNED if role == "lead" else AUTO_ROUTE_LABEL)
@@ -980,7 +980,7 @@ def _set_model_route_instant(app: App, role: str, node_name: str, scope: str) ->
         return True, f"已將 classifier 設為 {shown}（{scope}）；{CLASSIFIER_FAIL_CLOSED_REMINDER}", "yellow"
     return True, f"已將 {role} 設為 {shown}（{scope}）", "green"
 
-def _build_models_callbacks(app: App) -> Any:
+def build_models_callbacks(app: App) -> Any:
     from ..panel import ModelsCallbacks
 
     try:
@@ -996,7 +996,7 @@ def _build_models_callbacks(app: App) -> Any:
         probe_node=lambda _name, cfg: _probe_node_config(app, cfg),
         apply_probe=lambda name, cfg, info: _apply_node_probe(app, name, cfg, info),
         probe_config=lambda cfg: _probe_node_config(app, cfg),
-        targets={s: str(_scope_path(app, s)) for s in SCOPES},
+        targets={s: str(scope_path(app, s)) for s in SCOPES},
         loop=loop,
         default_scope=MODEL_SCOPE_DEFAULT,
         model_pool=app.agent.services.model_pool,

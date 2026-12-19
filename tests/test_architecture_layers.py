@@ -183,8 +183,6 @@ def test_no_cross_module_private_imports():
         tree = ast.parse(py.read_text(encoding="utf-8"), filename=str(py))
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom) and (node.level > 0 or (node.module and node.module.startswith("penna"))):
-                if rel.startswith("cli/commands/") and node.level == 1:
-                    continue
                 for alias in node.names:
                     if alias.name.startswith("_") and not alias.name.startswith("__"):
                         offenders.append(f"{rel}:{node.lineno} imports private {alias.name!r}")
