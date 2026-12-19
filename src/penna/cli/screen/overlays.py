@@ -1,0 +1,380 @@
+"""Stateless overlay, fragment, paste, clipboard, and completion helpers for FullScreen."""
+
+from __future__ import annotations
+
+import math
+from typing import TYPE_CHECKING, Any
+
+from prompt_toolkit.output.color_depth import ColorDepth
+from prompt_toolkit.utils import get_cwidth
+
+from ...config.defaults import int_constant
+from ...config.primitives import env_present, env_raw
+from ..history import mask_command_secrets
+from ..spinner import SpinnerSpec, frame_at, shimmer_fragments
+from ..theme import current_theme
+from ..tui_state import Focus
+from .controls import HINTS
+from .transcript import (
+    Fragments,
+    ansi_fragments,
+    composer_prompt_prefix,
+    cut_cells,
+    fmt_elapsed,
+)
+
+if TYPE_CHECKING:
+    from rich.console import Console
+    from rich.text import Text
+
+    from .controls import Question
+
+
+def rich_fragments(console: Console, text: Text) -> Fragments:
+    """Render a Rich Text object into prompt_toolkit formatted fragments."""
+    with console.capture() as cap:
+        console.print(text, end="", soft_wrap=True)
+    return ansi_fragments(cap.get())
+
+
+def activity_fragments(
+    width: int,
+    *,
+    activity: Any,
+    tools: tuple[Any, ...],
+    request_started: float | None,
+    spin: int,
+    spec: SpinnerSpec,
+    encoding: str,
+    now: float,
+    interruptible: bool,
+    interrupt_hint: str,
+) -> Fragments:
+    """Build spinner + activity label + elapsed/retry countdown fragments."""
+    head = f"{frame_at(spec, spin, encoding=encoding)} "
+    label = activity.label if activity.label.endswith("…") else f"{activity.label}…"
+    started = tools[-1].started if tools and tools[-1].started is not None else request_started
+    elapsed = fmt_elapsed(now - (started if started is not None else now))
+    tail = ""
+    if activity.retry_until is not None:
+        rem = max(0, math.ceil(activity.retry_until - now))
+        countdown = f"倒數 {rem}s"
+        tiers: tuple[str, ...] = (
+            (f" ({countdown} · {interrupt_hint})",) if interruptible else (f" ({countdown})",)
+        )
+    else:
+        is_retry = "重試連線" in activity.label
+        cancel_hint = "按 Esc 取消" if is_retry else interrupt_hint
+        if interruptible:
+            tiers = (f" ({elapsed} · {cancel_hint})",) if is_retry else (f" ({elapsed} · {cancel_hint})", f" ({elapsed})")
+        else:
+            tiers = (f" ({elapsed})",)
+    for tail in tiers:
+        if get_cwidth(head) + get_cwidth(label) + get_cwidth(tail) <= width:
+            break
+    else:
+        room = width - get_cwidth(head) - get_cwidth(tail)
+        if room >= 4:
+            label = cut_cells(label, room)
+        else:
+            label, tail = cut_cells(label, width - get_cwidth(head)), ""
+    t = current_theme()
+    shimmer_on = spec.shimmer and not spec.reduced_motion and spec.visual != "minimal"
+    label_frags = shimmer_fragments(
+        label,
+        spin,
+        base_style="",
+        peak_style=f"bold fg:{t.accent_soft}",
+        enabled=shimmer_on,
+        reduced_motion=spec.reduced_motion,
+    )
+    return [(f"bold fg:{t.accent}", head), *label_frags, (f"fg:{t.fg_secondary}", tail)]
+
+
+def resolve_footer_selection(
+    current_sel: str | None,
+    previous_order: list[str],
+    ids: list[str],
+) -> str | None:
+    """Keep the current footer selection if still present, else fall back to the nearest surviving item."""
+    if not ids:
+        return None
+    if current_sel in ids:
+        return current_sel
+    id_set = set(ids)
+    if current_sel in previous_order:
+        idx = previous_order.index(current_sel)
+        for nxt in previous_order[idx + 1:]:
+            if nxt in id_set:
+                return nxt
+        for prev in reversed(previous_order[:idx]):
+            if prev in id_set:
+                return prev
+    return ids[0]
+
+
+def collapse_paste(text: str, pastes: dict[str, str], paste_count: int) -> tuple[str, int]:
+    """Replace large pasted blocks with a compact marker while remembering the original text."""
+    lines = text.count("\n") + (not text.endswith("\n"))
+    if lines <= int_constant("PASTE_COLLAPSE_LINES") and len(text) <= int_constant("PASTE_COLLAPSE_CHARS"):
+        return text, paste_count
+    paste_count += 1
+    size = f"共 {lines:,} 行" if lines > 1 else f"共 {len(text):,} 字"
+    mark = f"[貼上的文字 #{paste_count}，{size}]"
+    pastes[mark] = text
+    while len(pastes) > int_constant("PASTE_KEEP"):
+        del pastes[next(iter(pastes))]
+    return mark, paste_count
+
+
+def expand_pastes(text: str, pastes: dict[str, str]) -> str:
+    for mark, body in pastes.items():
+        if mark in text:
+            text = text.replace(mark, body)
+    return text
+
+
+def collapse_known_pastes(text: str, pastes: dict[str, str]) -> str:
+    """Swap remembered paste bodies back to their compact markers for echo and history recall."""
+    for mark, body in pastes.items():
+        if body in text:
+            text = text.replace(body, mark)
+    return text
+
+
+def shortcut_fragments(width: int, shortcuts: tuple[tuple[str, str], ...]) -> Fragments:
+    """Render the two-column (or single-column when narrow) shortcut help overlay."""
+    t = current_theme()
+    key_w = max(get_cwidth(k) for k, _ in shortcuts) + 2
+    col_w = key_w + max(get_cwidth(d) for _, d in shortcuts) + 2
+    cols = 2 if width >= 2 * col_w + 2 else 1
+    out: Fragments = []
+    for i, (key, desc) in enumerate(shortcuts):
+        last_col = (i % cols) == cols - 1 or i == len(shortcuts) - 1
+        out.append(("", "  " if i % cols == 0 else ""))
+        out.append((f"fg:{t.highlight_fg}", key + " " * (key_w - get_cwidth(key))))
+        out.append(("dim", desc if last_col else desc + " " * (col_w - key_w - get_cwidth(desc))))
+        if last_col and i < len(shortcuts) - 1:
+            out.append(("", "\n"))
+    return out
+
+
+def prompt_fragments(
+    *,
+    question: Question | None,
+    starting_up: bool,
+    input_text: str,
+    has_form: bool,
+    encoding: str,
+) -> Fragments:
+    """Render the composer prompt prefix for normal, shell, startup, and question modes."""
+    t = current_theme()
+    if question is None:
+        if starting_up and not input_text and not has_form:
+            return [(f"fg:{t.muted}", "· 啟動中… ")]
+        prompt_prefix = composer_prompt_prefix(encoding)
+        if input_text.lstrip().startswith("!"):
+            return [(f"bold fg:{t.status_warn}", "! Shell "), (f"bold fg:{t.status_warn}", prompt_prefix)]
+        return [(f"bold fg:{t.accent}", prompt_prefix)]
+    if question.choices:
+        return [(f"fg:{t.secondary}", "選擇 › ")] if not question.free_mode else [(f"bold fg:{t.highlight_fg}", "輸入：")]
+    frags = [(f"bold fg:{t.info}", question.prompt.strip() + " ")]
+    if question.default:
+        frags.append((f"fg:{t.muted}", f"[{question.default}] "))
+    return frags
+
+
+def history_tally(buf: Any) -> str:
+    """Format the right-aligned history counter for the divider rule."""
+    count, limit = getattr(buf.history, "count", None), getattr(buf.history, "limit", None)
+    if not isinstance(count, int) or not isinstance(limit, int):
+        return ""
+    entries = len(buf._working_lines) - 1
+    back = entries - buf.working_index
+    if back > 0:
+        pos = entries - back + 1
+        return f"↑ {pos:,}/{entries:,} history"
+    return f"{count:,}/{count:,} history"
+
+
+def scrolled_rule(i: int, n: int, width: int, *, unseen_output: bool, tally: str = "") -> str:
+    """Format the scroll-position label on the divider rule, shedding optional hints to fit width."""
+    where = f"↑ 第 {i:,} / {n:,} 行"
+    if unseen_output:
+        tiers = (f"{where} · ↓ 有新輸出 · Ctrl+End 回到底部", f"{where} · ↓ 有新輸出")
+    else:
+        tiers = (f"{where} · PgDn 往下 · Ctrl+End 回到底部", f"{where} · PgDn 往下")
+    tiers = (*(f"{t} · {tally}" for t in tiers if tally), *tiers, *((f"{where} · {tally}",) if tally else ()))
+    room = max(1, width - 2)
+    for text in (*tiers, where):
+        if get_cwidth(text) <= room:
+            return text
+    out, used = "", 0
+    for ch in where:
+        used += get_cwidth(ch)
+        if used > room:
+            break
+        out += ch
+    return out
+
+
+def rule_fragments(
+    *,
+    width: int,
+    at_bottom: bool,
+    position: tuple[int, int],
+    pending_approvals: int,
+    unseen_output: bool,
+    tally: str,
+) -> Fragments:
+    """Render the right-aligned divider rule badge (scroll position, pending approvals, or history tally)."""
+    t = current_theme()
+    if not at_bottom:
+        i, n = position
+        return [(f"bold fg:{t.status_warn}", f" {scrolled_rule(i, n, width, unseen_output=unseen_output, tally=tally)} ")]
+    if pending_approvals > 0:
+        badge = f" ⚠ 待核准 {pending_approvals} 件（清空輸入或按 Alt+A 處理） "
+        if get_cwidth(badge) > width - 2:
+            badge = f" ⚠ 待核准 {pending_approvals} (Alt+A) "
+        return [(f"bold fg:{t.status_error}", badge)]
+    if tally and get_cwidth(tally) <= width - 2:
+        return [(f"fg:{t.fg_secondary}", f" {tally} ")]
+    return []
+
+
+def hint_fragments(
+    *,
+    notice: str,
+    starting_up: bool,
+    has_status: bool,
+    in_footer: bool,
+    focus: Focus,
+    empty_input: bool,
+    footer_visible_rows: int,
+) -> Fragments:
+    """Render the hint/notice line beneath the composer input."""
+    t = current_theme()
+    if notice:
+        return [(f"bold fg:{t.highlight_fg}", f"  {notice}")]
+    if starting_up and not has_status and not in_footer:
+        return [(f"fg:{t.muted}", "  啟動中…")]
+    frags: Fragments = [("", "  ")]
+    if in_footer:
+        hints: tuple[tuple[str, str], ...] = (("↑/↓/j/k", " 選擇"), ("Enter/→", " 詳情"), ("Esc/q", " 返回"))
+    else:
+        hints = HINTS[focus]
+        if focus == Focus.COMPOSER and empty_input and footer_visible_rows > 0:
+            hints = (*hints, ("↓", " 任務列"))
+    for idx, (key, desc) in enumerate(hints):
+        if idx:
+            frags.append(("dim", " · "))
+        frags.append((f"fg:{t.highlight_fg}", key))
+        frags.append(("dim", desc))
+    return frags
+
+
+def choice_fragments(q: Question | None, max_visible: int) -> Fragments:
+    """Render a scrollable choice prompt menu."""
+    from ..input_layer import format_choice_prefix
+
+    if q is None:
+        return []
+    t = current_theme()
+    out: Fragments = [(f"bold fg:{t.highlight_fg}", q.prompt.strip() + "\n")]
+    total = len(q.choices)
+    if total > max_visible:
+        top = min(max(q.scroll_top, q.index - max_visible + 1), q.index)
+        q.scroll_top = top = max(0, min(top, total - max_visible))
+        end = min(total, top + max_visible)
+        if top > 0:
+            out.append(("dim", f"  ↑ 還有 {top} 項\n"))
+    else:
+        q.scroll_top = 0
+        top, end = 0, total
+
+    for i in range(top, end):
+        ch = q.choices[i]
+        on = i == q.index and not q.free_mode
+        desc = f" — {ch.description}" if ch.description else ""
+        prefix = format_choice_prefix(i + 1, ch.key)
+        if on:
+            out.append(("bold reverse", "❯ "))
+            out.append(("bold reverse", prefix))
+            out.append(("bold reverse", f" {ch.label}"))
+            if desc:
+                out.append(("reverse dim", desc))
+            out.append(("", "\n"))
+        else:
+            out.append(("", "  "))
+            out.append((f"fg:{t.secondary}", prefix))
+            out.append(("", f" {ch.label}"))
+            if desc:
+                out.append(("dim", desc))
+            out.append(("", "\n"))
+    if end < total:
+        out.append(("dim", f"  ↓ 還有 {total - end} 項\n"))
+    hint = "↑↓ 選擇或直接輸入 · Enter 確認 · Esc 取消" if q.allow_free_text else "↑↓ 選擇 · Enter 確認 · Esc 取消"
+    out.append(("dim", hint))
+    return out
+
+
+def status_prefix(mouse_enabled: bool) -> tuple[Fragments, int]:
+    """Render the select-mode badge prepended to the status line when mouse capture is off."""
+    t = current_theme()
+    prefix: Fragments = []
+    if not mouse_enabled:
+        prefix.extend([(f"bold fg:{t.status_warn}", " [選取模式 F2] "), ("", " ")])
+    prefix_cells = sum(get_cwidth(txt) for _, txt in prefix)
+    return prefix, prefix_cells
+
+
+def copy_response_with_notice(text: str | None, output: Any) -> tuple[bool, str]:
+    """Copy the last assistant response to clipboard and return (ok, user-facing notice)."""
+    from ..clipboard import copy_text
+
+    if not text:
+        return False, "目前對話還沒有可複製的助理回覆"
+    ok, info = copy_text(text, stream=output)
+    if ok:
+        return True, f"已複製最後一則助理回覆（{len(text):,} 字，{info}）"
+    return False, f"複製失敗：{info}"
+
+
+def unambiguous_completion(buf: Any, completions: list[Any]) -> Any:
+    """Return the first completion only when applying it won't alter typed slash command text."""
+    typed = buf.document.text_before_cursor
+    first = completions[0]
+    if not typed.lstrip().startswith("/"):
+        return first
+    if " " in typed.strip():
+        return None
+    candidate = typed[:len(typed) + first.start_position] + first.text
+    return first if len(completions) == 1 and candidate.startswith(typed) else None
+
+
+def format_echo_prompt(shown: str, encoding: str) -> Text:
+    """Format an echoed user prompt line with secret redaction/masking."""
+    from rich.text import Text
+
+    t = current_theme()
+    prefix = composer_prompt_prefix(encoding)
+    echo = Text("\n")
+    echo.append(prefix, style=f"bold {t.accent}")
+    if shown.lstrip().startswith("!"):
+        from ...utils.redact import redact
+        shown = redact(shown)
+    else:
+        shown = mask_command_secrets(shown)
+    echo.append(shown, style="bold")
+    return echo
+
+
+def is_truecolor_terminal(depth: ColorDepth) -> bool:
+    """Return whether the terminal supports 24-bit truecolor output."""
+    if depth == ColorDepth.DEPTH_24_BIT:
+        return True
+    return (
+        depth != ColorDepth.DEPTH_1_BIT
+        and not env_present("PROMPT_TOOLKIT_COLOR_DEPTH")
+        and env_raw("COLORTERM", "").strip().lower() in ("truecolor", "24bit")
+    )

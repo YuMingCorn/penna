@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import io
-import math
 import os
 import sys
 import threading
@@ -20,7 +19,6 @@ from prompt_toolkit.completion import CompleteEvent, DynamicCompleter
 from prompt_toolkit.document import Document
 from prompt_toolkit.filters import Condition, Never
 from prompt_toolkit.formatted_text import FormattedText
-from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.layout import (
     ConditionalContainer,
     DynamicContainer,
@@ -33,14 +31,11 @@ from prompt_toolkit.layout.controls import FormattedTextControl
 from prompt_toolkit.layout.dimension import Dimension
 from prompt_toolkit.output.color_depth import ColorDepth
 from prompt_toolkit.shortcuts import print_formatted_text
-from prompt_toolkit.utils import get_cwidth
 from prompt_toolkit.widgets import SearchToolbar, TextArea
 
-from ...config.defaults import int_constant
-from ...config.primitives import env_present, env_raw
+from ...config.primitives import env_raw
 from .. import keymap as _keymap
 from ..editor import edit_text_in_temp_file
-from ..history import mask_command_secrets
 from ..keymap import (
     ACTIVITY_VIEWER_LABEL,
     ESC_TIMEOUT_S,
@@ -55,7 +50,7 @@ from ..keymap import (
     set_unhandled_key_hook,
     strip_continuation,
 )
-from ..spinner import SpinnerSpec, frame_at, shimmer_fragments
+from ..spinner import SpinnerSpec
 from ..term import (
     DECRQM_SYNC,
     SyncOutput,
@@ -72,21 +67,35 @@ from ..tui_state import AppStateStore, Focus, focus_of, set_pending_approvals, u
 from .bindings import build_key_bindings, ensure_form_bindings, ensure_panel_bindings
 from .controls import (
     COALESCED_TICK_S,
-    HINTS,
     CompletionMenuControl,
     OutputControl,
     Question,
     UiContext,
     WaitingControl,
 )
+from .overlays import (
+    activity_fragments,
+    choice_fragments,
+    collapse_known_pastes,
+    collapse_paste,
+    copy_response_with_notice,
+    expand_pastes,
+    format_echo_prompt,
+    hint_fragments,
+    history_tally,
+    is_truecolor_terminal,
+    prompt_fragments,
+    resolve_footer_selection,
+    rich_fragments,
+    rule_fragments,
+    shortcut_fragments,
+    status_prefix,
+    unambiguous_completion,
+)
 from .transcript import (
     Fragments,
     Transcript,
     TranscriptSink,
-    ansi_fragments,
-    composer_prompt_prefix,
-    cut_cells,
-    fmt_elapsed,
     output_encoding,
 )
 
@@ -264,7 +273,10 @@ class FullScreen:
             height=Dimension(min=1, max=10), dont_extend_height=True,
         )   # 選單中不設唯讀：唯讀緩衝區上 emacs 的 n／N／／／? 綁定會蓋過選項熱鍵（[n] 拒絕會失效）
         # 面板與表單的文字欄位真正的焦點在隱藏視窗上；這兩個可見視窗把游標標記的位置交給它（中文輸入法的組字窗才跟得上）
-        self._output_window = caret_window(OutputControl(self), self._caret_target)
+        self._output_window = caret_window(
+            OutputControl(self),
+            lambda: self._panel_field[0] if self._panel_field is not None else None,
+        )
         self._panel_field: tuple[Window, Any] | None = None
         self.form: QuestionForm | None = None           # 全螢幕的 AskUser 表單，畫在輸出區
         self._form_fields: list[tuple[Window, Any]] = []
@@ -275,11 +287,29 @@ class FullScreen:
         self._paste_count = 0
         self._completion_control = CompletionMenuControl(self)
         showing_completion = Condition(lambda: self.question is None and menu_open(self.input_area.buffer))
+
+        def _render_activity() -> Fragments:
+            state = self.ui.store.get()
+            if state.activity is None:
+                return []
+            return activity_fragments(
+                max(1, self.transcript.width),
+                activity=state.activity,
+                tools=state.tools,
+                request_started=state.request_started,
+                spin=self._spin,
+                spec=self.spinner_spec,
+                encoding=output_encoding(self.output, self._console),
+                now=self.clock(),
+                interruptible=self.focus() in _INTERRUPTIBLE,
+                interrupt_hint=INTERRUPT_HINT,
+            )
+
         body = HSplit([
             self._output_window,
             DynamicContainer(lambda: self._panel_field[1] if self._panel_field is not None else _NO_FIELD),
-            ConditionalContainer(Window(FormattedTextControl(self._activity_fragments), height=1),
-                                 filter=Condition(self._activity_visible)),
+            ConditionalContainer(Window(FormattedTextControl(_render_activity), height=1),
+                                 filter=Condition(lambda: self.ui.store.get().activity is not None)),
             ConditionalContainer(Window(FormattedTextControl(self._task_fragments), dont_extend_height=True),
                                  filter=Condition(lambda: bool(self._task_fragments()))),
             Window(FormattedTextControl(self._rule_fragments), height=1, char="─", style=lambda: f"fg:{current_theme().rule}",
@@ -287,9 +317,15 @@ class FullScreen:
             ConditionalContainer(Window(FormattedTextControl(self._choice_fragments), dont_extend_height=True,
                                         wrap_lines=True),
                                  filter=Condition(lambda: self.question is not None and bool(self.question.choices))),
-            ConditionalContainer(caret_window(FormattedTextControl(self._form_fragments), self._caret_target,
-                                              dont_extend_height=True, wrap_lines=True),
-                                 filter=Condition(lambda: self.form is not None)),
+            ConditionalContainer(
+                caret_window(
+                    FormattedTextControl(lambda: self.form.render() if self.form is not None else []),
+                    lambda: self._panel_field[0] if self._panel_field is not None else None,
+                    dont_extend_height=True,
+                    wrap_lines=True,
+                ),
+                filter=Condition(lambda: self.form is not None),
+            ),
             Window(WaitingControl(self), dont_extend_height=True),
             self.input_area,
             search,
@@ -304,7 +340,7 @@ class FullScreen:
             ConditionalContainer(Window(FormattedTextControl(self._footer_fragments), dont_extend_height=True),
                                  filter=Condition(lambda: bool(self._footer_fragments()))),
         ])
-        self.app = Application(layout=Layout(body, focused_element=self.input_area), key_bindings=self._bindings(),
+        self.app = Application(layout=Layout(body, focused_element=self.input_area), key_bindings=build_key_bindings(self),
                                full_screen=True, mouse_support=Condition(lambda: self._mouse_enabled), input=input,
                                output=self.sync if self.sync is not None else output,
                                **({"color_depth": ColorDepth.DEPTH_1_BIT} if no_color_enabled() else {}))
@@ -643,64 +679,6 @@ class FullScreen:
         if timer is not None:
             timer.cancel()
 
-    def _busy(self) -> bool:
-        return self._status_fn is not None and (
-            self._request_running or time.monotonic() - self._last_write < BUSY_LINGER_S)
-
-    def _activity_visible(self) -> bool:
-        return self.ui.store.get().activity is not None
-
-    def _activity_fragments(self) -> Fragments:
-        state = self.ui.store.get()
-        activity = state.activity
-        if activity is None:
-            return []
-        width = max(1, self.transcript.width)
-        spec = self.spinner_spec
-        encoding = output_encoding(self.output, self._console)
-        head = f"{frame_at(spec, self._spin, encoding=encoding)} "
-        label = activity.label if activity.label.endswith("…") else f"{activity.label}…"
-        now = self.clock()
-        # 有工具在跑時算這個工具跑了多久，不是整個請求：卡在一個慢工具上時才看得出來
-        tools = state.tools
-        started = tools[-1].started if tools and tools[-1].started is not None else state.request_started
-        elapsed = fmt_elapsed(now - (started if started is not None else now))
-        tail = ""
-        if activity.retry_until is not None:
-            rem = max(0, math.ceil(activity.retry_until - now))
-            countdown = f"倒數 {rem}s"
-            if self.focus() in _INTERRUPTIBLE:
-                tiers: tuple[str, ...] = (f" ({countdown} · {INTERRUPT_HINT})",)
-            else:
-                tiers = (f" ({countdown})",)
-        else:
-            is_retry = "重試連線" in activity.label
-            cancel_hint = "按 Esc 取消" if is_retry else INTERRUPT_HINT
-            if self.focus() in _INTERRUPTIBLE:
-                tiers = (f" ({elapsed} · {cancel_hint})",) if is_retry else (f" ({elapsed} · {cancel_hint})", f" ({elapsed})")
-            else:
-                tiers = (f" ({elapsed})",)
-        for tail in tiers:
-            if get_cwidth(head) + get_cwidth(label) + get_cwidth(tail) <= width:
-                break
-        else:
-            room = width - get_cwidth(head) - get_cwidth(tail)
-            if room >= 4:
-                label = cut_cells(label, room)
-            else:
-                label, tail = cut_cells(label, width - get_cwidth(head)), ""
-        t = current_theme()
-        shimmer_on = spec.shimmer and not spec.reduced_motion and spec.visual != "minimal"
-        label_frags = shimmer_fragments(
-            label,
-            self._spin,
-            base_style="",
-            peak_style=f"bold fg:{t.accent_soft}",
-            enabled=shimmer_on,
-            reduced_motion=spec.reduced_motion,
-        )
-        return [(f"bold fg:{t.accent}", head), *label_frags, (f"fg:{t.fg_secondary}", tail)]
-
     def _task_fragments(self) -> Fragments:
         """任務清單（◼ ☐ ☒，最多 5 項）：spinner 下方、輸入框上方。Ctrl+T 收合；沒有任務就是空的。"""
         if self.task_fn is None or not self.show_tasks:
@@ -723,7 +701,7 @@ class FullScreen:
         for i, line in enumerate(lines):
             if i:
                 frags.append(("", "\n"))
-            frags.extend(self._rich_fragments(line))
+            frags.extend(rich_fragments(self._status_console, line))
         self._task_cache = (width, epoch, frags)
         self._dirty.discard("tasks")
         return frags
@@ -748,28 +726,13 @@ class FullScreen:
             return None
         rows = self._footer_selectable()
         ids = [str(getattr(r, "name", r)) for r in rows]
-        if not ids:
+        resolved = resolve_footer_selection(self._footer_sel, self._footer_order, ids)
+        if resolved is None:
             self._select_footer(None)
             return None
-        if self._footer_sel in ids:
-            self._footer_order = ids
-            return self._footer_sel
-        id_set = set(ids)
-        if self._footer_sel in self._footer_order:
-            idx = self._footer_order.index(self._footer_sel)
-            for nxt in self._footer_order[idx + 1:]:
-                if nxt in id_set:
-                    self._footer_sel = nxt
-                    self._footer_order = ids
-                    return nxt
-            for prev in reversed(self._footer_order[:idx]):
-                if prev in id_set:
-                    self._footer_sel = prev
-                    self._footer_order = ids
-                    return prev
-        self._footer_sel = ids[0]
+        self._footer_sel = resolved
         self._footer_order = ids
-        return self._footer_sel
+        return resolved
 
     def _select_footer(self, sel: str | None) -> None:
         was_in = self._footer_sel is not None
@@ -824,7 +787,7 @@ class FullScreen:
         for i, line in enumerate(lines):
             if i:
                 frags.append(("", "\n"))
-            line_frags = self._rich_fragments(line)
+            line_frags = rich_fragments(self._status_console, line)
             frags.extend(line_frags if line_frags else [("", "")])
         self._footer_cache = (width, sel, pause_fade, epoch, frags)
         self._dirty.discard("footer")
@@ -863,7 +826,7 @@ class FullScreen:
         while True:
             spec = self.spinner_spec
             animate_spinner = (
-                self._activity_visible()
+                self.ui.store.get().activity is not None
                 and not spec.reduced_motion
                 and spec.visual != "minimal"
             )
@@ -880,14 +843,16 @@ class FullScreen:
             try:
                 now = self.clock()
                 sec = int(now)
-                was, busy = busy, self._busy()
+                was, busy = busy, self._status_fn is not None and (
+                    self._request_running or time.monotonic() - self._last_write < BUSY_LINGER_S
+                )
                 if busy or was:
                     self._refresh_status(force=busy != was)
                 if self.panel is not None and getattr(self.panel, "live", False):
                     self._request_frame()
                 spec = self.spinner_spec
                 animate_now = (
-                    self._activity_visible()
+                    self.ui.store.get().activity is not None
                     and not spec.reduced_motion
                     and spec.visual != "minimal"
                 )
@@ -977,11 +942,6 @@ class FullScreen:
         if self.ui.store.get().unseen_output and self.transcript.at_bottom():
             self.ui.store.update(unseen(False))
 
-    def _rich_fragments(self, text: Text) -> Fragments:
-        with self._status_console.capture() as cap:
-            self._status_console.print(text, end="", soft_wrap=True)
-        return ansi_fragments(cap.get())
-
     def _drop_notice(self, _buf: Any) -> None:
         self._armed = None
         self._notice = ""
@@ -1053,44 +1013,18 @@ class FullScreen:
 
     def _collapse_paste(self, text: str) -> str:
         """長的貼上換成一行標記並記住原文；短的照原樣。"""
-        lines = text.count("\n") + (not text.endswith("\n"))      # 結尾的換行不多算一行
-        if lines <= int_constant("PASTE_COLLAPSE_LINES") and len(text) <= int_constant("PASTE_COLLAPSE_CHARS"):
-            return text
-        self._paste_count += 1
-        size = f"共 {lines:,} 行" if lines > 1 else f"共 {len(text):,} 字"
-        mark = f"[貼上的文字 #{self._paste_count}，{size}]"
-        self._pastes[mark] = text
-        while len(self._pastes) > int_constant("PASTE_KEEP"):
-            del self._pastes[next(iter(self._pastes))]
+        mark, self._paste_count = collapse_paste(text, self._pastes, self._paste_count)
         return mark
 
     def expand_pastes(self, text: str) -> str:
-        for mark, body in self._pastes.items():
-            if mark in text:
-                text = text.replace(mark, body)
-        return text
+        return expand_pastes(text, self._pastes)
 
     def collapse_known_pastes(self, text: str) -> str:
         """反過來：原文換回標記，回顯與 ↑ 取回時不會把整段貼上攤開。"""
-        for mark, body in self._pastes.items():
-            if body in text:
-                text = text.replace(body, mark)
-        return text
+        return collapse_known_pastes(text, self._pastes)
 
     def _shortcut_fragments(self) -> Fragments:
-        t = current_theme()
-        key_w = max(get_cwidth(k) for k, _ in SHORTCUTS) + 2
-        col_w = key_w + max(get_cwidth(d) for _, d in SHORTCUTS) + 2
-        cols = 2 if self.transcript.width >= 2 * col_w + 2 else 1
-        out: Fragments = []
-        for i, (key, desc) in enumerate(SHORTCUTS):
-            last_col = (i % cols) == cols - 1 or i == len(SHORTCUTS) - 1
-            out.append(("", "  " if i % cols == 0 else ""))
-            out.append((f"fg:{t.highlight_fg}", key + " " * (key_w - get_cwidth(key))))
-            out.append(("dim", desc if last_col else desc + " " * (col_w - key_w - get_cwidth(desc))))
-            if last_col and i < len(SHORTCUTS) - 1:
-                out.append(("", "\n"))
-        return out
+        return shortcut_fragments(self.transcript.width, SHORTCUTS)
 
     def focus(self) -> Focus:
         return focus_of(panel=self.panel is not None, searching=self.app.layout.is_searching,
@@ -1103,146 +1037,38 @@ class FullScreen:
         return q is not None and bool(q.choices) and not q.free_mode
 
     def _prompt_fragments(self) -> Fragments:
-        q = self.question
-        t = current_theme()
-        if q is None:           # 模式只顯示在底部狀態列，輸入框旁一律是乾淨的 ❯；行首 ! 切為本機 Shell 提示
-            if self.starting_up and not self.input_area.text and self.form is None:
-                return [(f"fg:{t.muted}", "· 啟動中… ")]
-            prompt_prefix = composer_prompt_prefix(output_encoding(self.output, self._console))
-            if self.input_area.text.lstrip().startswith("!"):
-                return [(f"bold fg:{t.status_warn}", "! Shell "), (f"bold fg:{t.status_warn}", prompt_prefix)]
-            return [(f"bold fg:{t.accent}", prompt_prefix)]
-        if q.choices:
-            return [(f"fg:{t.secondary}", "選擇 › ")] if not q.free_mode else [(f"bold fg:{t.highlight_fg}", "輸入：")]
-        frags = [(f"bold fg:{t.info}", q.prompt.strip() + " ")]
-        if q.default:
-            frags.append((f"fg:{t.muted}", f"[{q.default}] "))
-        return frags
+        return prompt_fragments(
+            question=self.question,
+            starting_up=self.starting_up,
+            input_text=self.input_area.text,
+            has_form=self.form is not None,
+            encoding=output_encoding(self.output, self._console),
+        )
 
     def _rule_fragments(self) -> Fragments:
-        t = current_theme()
-        tally = self._history_tally()
-        if not self.transcript.at_bottom():
-            i, n = self.transcript.position()
-            return [(f"bold fg:{t.status_warn}", f" {self._scrolled_rule(i, n, tally)} ")]
-        pending = self.ui.store.get().pending_approvals
-        if pending > 0:
-            badge = f" ⚠ 待核准 {pending} 件（清空輸入或按 Alt+A 處理） "
-            if get_cwidth(badge) > self.transcript.width - 2:
-                badge = f" ⚠ 待核准 {pending} (Alt+A) "
-            return [(f"bold fg:{t.status_error}", badge)]
-        if tally and get_cwidth(tally) <= self.transcript.width - 2:
-            return [(f"fg:{t.fg_secondary}", f" {tally} ")]
-        return []
-
-    def _history_tally(self) -> str:
-        """分隔線右端：平常在草稿列顯示「N/N history」（無歷史時為「0/0 history」），
-        用 ↑／↓ 瀏覽時顯示「↑ pos/N history」（最新為 N、最舊為 1）；
-        歷史沒有 count／limit（例如 InMemoryHistory）就不顯示。"""
-        buf = self.input_area.buffer
-        count, limit = getattr(buf.history, "count", None), getattr(buf.history, "limit", None)
-        if not isinstance(count, int) or not isinstance(limit, int):
-            return ""
-        entries = len(buf._working_lines) - 1          # 最後一格是目前的草稿
-        back = entries - buf.working_index
-        if back > 0:
-            pos = entries - back + 1
-            return f"↑ {pos:,}/{entries:,} history"
-        return f"{count:,}/{count:,} history"
+        return rule_fragments(
+            width=self.transcript.width,
+            at_bottom=self.transcript.at_bottom(),
+            position=self.transcript.position(),
+            pending_approvals=self.ui.store.get().pending_approvals,
+            unseen_output=self.ui.store.get().unseen_output,
+            tally=history_tally(self.input_area.buffer),
+        )
 
     def _hint_fragments(self) -> Fragments:
         """輸入框下方那一行：有通知時顯示通知，否則顯示目前焦點能用的按鍵。"""
-        t = current_theme()
-        if self.notice:
-            return [(f"bold fg:{t.highlight_fg}", f"  {self.notice}")]
-        if self.starting_up and self._status_fn is None and self._footer_sel is None:
-            return [(f"fg:{t.muted}", "  啟動中…")]
-        frags: Fragments = [("", "  ")]
-        if self._footer_sel is not None:
-            hints: tuple[tuple[str, str], ...] = (("↑/↓/j/k", " 選擇"), ("Enter/→", " 詳情"), ("Esc/q", " 返回"))
-        else:
-            focus = self.focus()
-            hints = HINTS[focus]
-            if focus == Focus.COMPOSER and not self.input_area.text and self._footer_visible_rows > 0:
-                hints = (*hints, ("↓", " 任務列"))
-        for idx, (key, desc) in enumerate(hints):
-            if idx:
-                frags.append(("dim", " · "))
-            frags.append((f"fg:{t.highlight_fg}", key))
-            frags.append(("dim", desc))
-        return frags
-
-    def _scrolled_rule(self, i: int, n: int, tally: str = "") -> str:
-        where = f"↑ 第 {i:,} / {n:,} 行"
-        if self.ui.store.get().unseen_output:
-            tiers = (f"{where} · ↓ 有新輸出 · Ctrl+End 回到底部", f"{where} · ↓ 有新輸出")
-        else:
-            tiers = (f"{where} · PgDn 往下 · Ctrl+End 回到底部", f"{where} · PgDn 往下")
-        # 放不下時依序丟掉：歷史計數 → 按鍵提示 → 「有新輸出」；行號最後才丟
-        tiers = (*(f"{t} · {tally}" for t in tiers if tally), *tiers, *((f"{where} · {tally}",) if tally else ()))
-        room = max(1, self.transcript.width - 2)
-        for text in (*tiers, where):
-            if get_cwidth(text) <= room:
-                return text
-        out, used = "", 0
-        for ch in where:
-            used += get_cwidth(ch)
-            if used > room:
-                break
-            out += ch
-        return out
+        return hint_fragments(
+            notice=self.notice,
+            starting_up=self.starting_up,
+            has_status=self._status_fn is not None,
+            in_footer=self._footer_sel is not None,
+            focus=self.focus(),
+            empty_input=not self.input_area.text,
+            footer_visible_rows=self._footer_visible_rows,
+        )
 
     def _choice_fragments(self) -> Fragments:
-        from ..input_layer import format_choice_prefix
-
-        q = self.question
-        if q is None:
-            return []
-        t = current_theme()
-        out: Fragments = [(f"bold fg:{t.highlight_fg}", q.prompt.strip() + "\n")]
-        total = len(q.choices)
-        max_visible = max(3, self.output.get_size().rows - 9)
-        if total > max_visible:
-            top = min(max(q.scroll_top, q.index - max_visible + 1), q.index)
-            q.scroll_top = top = max(0, min(top, total - max_visible))
-            end = min(total, top + max_visible)
-            if top > 0:
-                out.append(("dim", f"  ↑ 還有 {top} 項\n"))
-        else:
-            q.scroll_top = 0
-            top, end = 0, total
-
-        for i in range(top, end):
-            ch = q.choices[i]
-            on = i == q.index and not q.free_mode
-            desc = f" — {ch.description}" if ch.description else ""
-            prefix = format_choice_prefix(i + 1, ch.key)
-            if on:
-                out.append(("bold reverse", "❯ "))
-                out.append(("bold reverse", prefix))
-                out.append(("bold reverse", f" {ch.label}"))
-                if desc:
-                    out.append(("reverse dim", desc))
-                out.append(("", "\n"))
-            else:
-                out.append(("", "  "))
-                out.append((f"fg:{t.secondary}", prefix))
-                out.append(("", f" {ch.label}"))
-                if desc:
-                    out.append(("dim", desc))
-                out.append(("", "\n"))
-        if end < total:
-            out.append(("dim", f"  ↓ 還有 {total - end} 項\n"))
-        hint = "↑↓ 選擇或直接輸入 · Enter 確認 · Esc 取消" if q.allow_free_text else "↑↓ 選擇 · Enter 確認 · Esc 取消"
-        out.append(("dim", hint))
-        return out
-
-    def _form_fragments(self) -> Fragments:
-        form = self.form
-        return form.render() if form is not None else []
-
-    def _caret_target(self) -> Any:
-        return self._panel_field[0] if self._panel_field is not None else None
+        return choice_fragments(self.question, max(3, self.output.get_size().rows - 9))
 
     def _editing_field(self) -> bool:
         """正在編輯單行文字欄位（設定面板的值、表單的文字列、文字提問或自由輸入）：Ctrl+Home／End 交給欄位移到開頭／結尾，
@@ -1255,12 +1081,7 @@ class FullScreen:
         return q is not None and (not q.choices or q.free_mode)
 
     def _status_prefix(self) -> tuple[Fragments, int]:
-        t = current_theme()
-        prefix: Fragments = []
-        if not self._mouse_enabled:
-            prefix.extend([(f"bold fg:{t.status_warn}", " [選取模式 F2] "), ("", " ")])
-        prefix_cells = sum(get_cwidth(txt) for _, txt in prefix)
-        return prefix, prefix_cells
+        return status_prefix(self._mouse_enabled)
 
     def invalidate_status(self) -> None:
         """狀態列的數字變了（例如上下文壓縮完成）：丟掉快取，馬上重算。"""
@@ -1278,7 +1099,7 @@ class FullScreen:
         except Exception:  # noqa: BLE001
             text = None
             failed = True
-        frags = self._rich_fragments(text) if text is not None else []
+        frags = rich_fragments(self._status_console, text) if text is not None else []
         cache_at = (now + STATUS_IDLE_S) if failed else now
         self._status_cache = (cache_at, self._writes, reserved_cells, frags)
         return frags
@@ -1308,18 +1129,9 @@ class FullScreen:
 
     def copy_last_response(self) -> bool:
         """F3：複製目前對話最後一則助理回覆到系統剪貼簿（失敗時退回 OSC 52）。"""
-        from ..clipboard import copy_text
-
         text = self.get_last_assistant_text() if self.get_last_assistant_text is not None else None
-        if not text:
-            self.notice = "目前對話還沒有可複製的助理回覆"
-            self.app.invalidate()
-            return False
-        ok, info = copy_text(text, stream=self.app.output)
-        if ok:
-            self.notice = f"已複製最後一則助理回覆（{len(text):,} 字，{info}）"
-        else:
-            self.notice = f"複製失敗：{info}"
+        ok, notice = copy_response_with_notice(text, self.app.output)
+        self.notice = notice
         self.app.invalidate()
         return ok
 
@@ -1357,12 +1169,6 @@ class FullScreen:
         self._dirty.discard("status")
         return out
 
-    def _bindings(self) -> KeyBindings:
-        return build_key_bindings(self)
-
-    def _ensure_form_bindings(self) -> None:
-        ensure_form_bindings(self)
-
     def _form_held(self, _data: str) -> bool:
         """和選單一樣：打字打到一半跳出的表單，要停手滿 guard_s 才收鍵。"""
         now = self.clock()
@@ -1385,9 +1191,6 @@ class FullScreen:
             focus_window(self.app, self._panel_field[0])
         else:
             focus_window(self.app, self._output_window)
-
-    def _ensure_panel_bindings(self) -> None:
-        ensure_panel_bindings(self)
 
     def _focus_panel(self, editing: bool) -> None:
         if self._panel_field is not None:
@@ -1419,14 +1222,7 @@ class FullScreen:
     def _unambiguous(buf: Any, completions: list[Any]) -> Any:
         """沒有用方向鍵選的時候，Enter 只在不會改掉使用者打的字時才補全：@ 路徑照舊補第一個；
         斜線指令要是唯一的候選、而且是打的字往後補，不然照打的送出（/<skill> 不會被換成相近的內建指令）。"""
-        typed = buf.document.text_before_cursor
-        first = completions[0]
-        if not typed.lstrip().startswith("/"):
-            return first
-        if " " in typed.strip():
-            return None
-        candidate = typed[:len(typed) + first.start_position] + first.text
-        return first if len(completions) == 1 and candidate.startswith(typed) else None
+        return unambiguous_completion(buf, completions)
 
     def _submit(self) -> None:
         buf = self.input_area.buffer
@@ -1492,19 +1288,8 @@ class FullScreen:
         return True
 
     def echo_prompt(self, text: str) -> None:
-        from rich.text import Text
-        t = current_theme()
-        prefix = composer_prompt_prefix(self.console.encoding)
-        echo = Text("\n")
-        echo.append(prefix, style=f"bold {t.accent}")
         shown = self.collapse_known_pastes(text)
-        if shown.lstrip().startswith("!"):
-            from ...utils.redact import redact
-            shown = redact(shown)
-        else:
-            shown = mask_command_secrets(shown)
-        echo.append(shown, style="bold")    # --api-key 與 ! 指令密鑰只顯示遮罩
-        self.console.print(echo, soft_wrap=True)
+        self.console.print(format_echo_prompt(shown, self.console.encoding), soft_wrap=True)
 
     def _deliver(self, line: str | None) -> None:
         if self.on_submit is not None:
@@ -1579,7 +1364,7 @@ class FullScreen:
         async with self._ask_lock:
             if self.closed:
                 return False
-            self._ensure_panel_bindings()
+            ensure_panel_bindings(self)
             self._panel_done = asyncio.get_running_loop().create_future()
             self.panel = panel
             self._panel_field = hidden_field(panel.field)
@@ -1609,7 +1394,7 @@ class FullScreen:
             if self.closed:
                 form.handle("c-c")
                 return form.answers()
-            self._ensure_form_bindings()
+            ensure_form_bindings(self)
             self._form_done = asyncio.get_running_loop().create_future()
             self._form_fields = [hidden_field(field) for field in form.fields]
             self._form_quiet = self.clock()
@@ -1626,12 +1411,6 @@ class FullScreen:
                 focus_window(self.app, self.input_area.window)
                 self.app.invalidate()
             return form.answers()
-
-    def _close_form(self) -> None:
-        if self.form is not None:
-            self.form.handle("c-c")
-        if self._form_done is not None and not self._form_done.done():
-            self._form_done.set_result(None)
 
     def _close_panel(self) -> None:
         if self._panel_done is not None and not self._panel_done.done():
@@ -1697,7 +1476,10 @@ class FullScreen:
                     ticker.cancel()
                 self._fail_question()
                 self._close_panel()
-                self._close_form()
+                if self.form is not None:
+                    self.form.handle("c-c")
+                if self._form_done is not None and not self._form_done.done():
+                    self._form_done.set_result(None)
                 self._deliver(None)
                 self.replay()
 
@@ -1752,22 +1534,12 @@ class FullScreen:
         finally:
             self._terminal_restored = True
 
-    def _truecolor_terminal(self) -> bool:
-        """終端機認得 24 位元色嗎：prompt_toolkit 的色彩深度是 24 位元（Windows 10 以後的主控台預設如此），
-        或沒有用 PROMPT_TOOLKIT_COLOR_DEPTH 指定深度、顏色沒關掉、而 COLORTERM 說是 truecolor／24bit
-        （Linux 與 macOS 的終端機用它聲明；prompt_toolkit 不讀它，所以那裡的深度預設是 256 色）。"""
-        depth = self.app.color_depth
-        if depth == ColorDepth.DEPTH_24_BIT:
-            return True
-        return (depth != ColorDepth.DEPTH_1_BIT and not env_present("PROMPT_TOOLKIT_COLOR_DEPTH")
-                and env_raw("COLORTERM", "").strip().lower() in ("truecolor", "24bit"))
-
     def replay(self) -> None:
         """Rich 一律產生 24 位元色，原樣寫給只認 256 色的終端機會顯示錯，而 prompt_toolkit 會依輸出的色彩深度轉換。"""
         if self._replayed:
             return
         self._replayed = True
-        if self._vt and self._truecolor_terminal():
+        if self._vt and is_truecolor_terminal(self.app.color_depth):
             text = self.transcript.replay_text()
             if text:
                 self.output.write_raw(text)
