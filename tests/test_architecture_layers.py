@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+from datetime import date
 import io
 import re
 import tokenize
@@ -326,4 +327,113 @@ def test_no_module_level_runtime_cycles():
         if mod not in indices:
             strongconnect(mod)
     assert sccs == [], f"Runtime module-level cycles detected: {sccs}"
+
+
+_COMPLEXITY_CAP = 40
+# Frozen S8 ratchet ceiling (exclusive McCabe CC) for legacy functions > _COMPLEXITY_CAP.
+# Shrink or delete entries as functions are refactored; never raise a ceiling or add new entries.
+_LEGACY_COMPLEXITY_RATCHET: dict[str, int] = {
+    "cli/app.py::_run_print_mode": 41,
+    "cli/commands/memory_cmd.py::cmd_memory": 58,
+    "cli/commands/model_cmd.py::cmd_model": 59,
+    "cli/commands/plugins_cmd.py::cmd_plugins": 45,
+    "cli/commands/settings_cmd.py::apply_config": 51,
+    "cli/keymap.py::kitty_key": 44,
+    "cli/lifecycle.py::teardown_session": 43,
+    "cli/panel.py::SettingsPanel._constants_lines": 45,
+    "context/compact.py::fit_tool_results": 42,
+    "context/compact.py::rehydrate_modified_files": 46,
+    "context/memory_extract.py::MemoryExtractor.extract": 45,
+    "context/memory_extract.py::consolidate_project_store": 51,
+    "context/plugins/loader.py::_load_pack_skills": 42,
+    "context/project.py::discover_skills": 41,
+    "context/session.py::Session._apply": 41,
+    "model/client.py::OpenAIModel._open_stream": 41,
+    "model/client.py::OpenAIModel._read": 68,
+    "model/pool.py::ModelPool._stream_chain": 54,
+    "permission/engine.py::PermissionEngine.suggest_rules": 44,
+    "permission/engine.py::_scan_heredoc_line": 49,
+    "runtime/compaction.py::LLMSummarizer.run": 47,
+    "runtime/executor.py::StreamingToolExecutor._finish": 60,
+    "runtime/subagent.py::_run_subagent": 47,
+}
+
+# Expiring S8 waiver registry. Every temporary exception requires:
+# {"rule": str, "target": str, "owner": str, "reason": str, "expires_at": "YYYY-MM-DD", ...}
+_ARCH_WAIVERS: tuple[dict[str, str], ...] = ()
+_REQUIRED_WAIVER_KEYS = frozenset({"rule", "target", "owner", "reason", "expires_at"})
+
+
+def _exclusive_cc(func: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
+    cc = 1
+
+    def walk_body(nodes: list[ast.AST]) -> None:
+        nonlocal cc
+        for node in nodes:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if isinstance(node, (ast.If, ast.For, ast.AsyncFor, ast.While, ast.ExceptHandler, ast.IfExp)):
+                cc += 1
+            elif isinstance(node, ast.BoolOp):
+                cc += len(node.values) - 1
+            elif isinstance(node, ast.comprehension):
+                cc += 1 + len(node.ifs)
+            elif isinstance(node, ast.Match):
+                cc += len(node.cases)
+            walk_body(list(ast.iter_child_nodes(node)))
+
+    walk_body(list(func.body))
+    return cc
+
+
+def test_complexity_ratchet_and_waiver_expiry():
+    """S8 guardrail: block new functions > CC 40, forbid legacy regressions, and fail expired waivers."""
+    today = date.today().isoformat()
+    waiver_errors: list[str] = []
+    for idx, waiver in enumerate(_ARCH_WAIVERS):
+        missing = sorted(_REQUIRED_WAIVER_KEYS - set(waiver))
+        if missing:
+            waiver_errors.append(f"waiver[{idx}] missing keys {missing}")
+            continue
+        if waiver["expires_at"] < today:
+            waiver_errors.append(
+                f"expired waiver for {waiver['rule']} ({waiver['target']}): expired {waiver['expires_at']} (owner={waiver['owner']})"
+            )
+    assert not waiver_errors, "Architecture waiver violations:\n" + "\n".join(waiver_errors)
+
+    measured: dict[str, int] = {}
+    for py in sorted(PKG.rglob("*.py")):
+        rel = py.relative_to(PKG).as_posix()
+        tree = ast.parse(py.read_text(encoding="utf-8"), filename=str(py))
+
+        def visit(node: ast.AST, prefix: str) -> None:
+            for child in ast.iter_child_nodes(node):
+                if isinstance(child, ast.ClassDef):
+                    visit(child, f"{prefix}{child.name}.")
+                elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    qname = f"{prefix}{child.name}"
+                    measured[f"{rel}::{qname}"] = _exclusive_cc(child)
+                    visit(child, f"{qname}.")
+                else:
+                    visit(child, prefix)
+
+        visit(tree, "")
+
+    regressions: list[str] = []
+    for key, cc in sorted(measured.items()):
+        ceiling = _LEGACY_COMPLEXITY_RATCHET.get(key, _COMPLEXITY_CAP)
+        if cc > ceiling:
+            kind = "legacy ratchet breach" if key in _LEGACY_COMPLEXITY_RATCHET else "new function over cap"
+            regressions.append(f"{key}: CC={cc} > {ceiling} ({kind})")
+
+    stale: list[str] = []
+    for key, ceiling in sorted(_LEGACY_COMPLEXITY_RATCHET.items()):
+        actual = measured.get(key)
+        if actual is None:
+            stale.append(f"{key}: removed/renamed — delete from _LEGACY_COMPLEXITY_RATCHET")
+        elif actual <= _COMPLEXITY_CAP:
+            stale.append(f"{key}: CC={actual} <= {_COMPLEXITY_CAP} — remove from _LEGACY_COMPLEXITY_RATCHET")
+
+    assert not regressions, "S8 complexity ratchet violations:\n" + "\n".join(regressions)
+    assert not stale, "S8 ratchet contains stale entries (shrink the ratchet!):\n" + "\n".join(stale)
 
