@@ -8,6 +8,7 @@ import time
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, cast
 
 from ..config.defaults import float_constant, int_constant
@@ -126,7 +127,7 @@ class JobManager:
     def live_count(self) -> int:
         return sum(1 for j in self.jobs.values() if not j.done) + self._reserved_slots
 
-    async def start(self, command: str, cwd: Any, agent: str, env: dict[str, str], *,
+    async def start(self, command: str, cwd: str | Path, agent: str, env: dict[str, str], *,
                     limit: int | None = None, wal: Callable[..., None] | None = None,
                     monitor: Monitor | None = None) -> Job:
         limit = int_constant("MAX_BACKGROUND_JOBS") if limit is None else limit

@@ -3,19 +3,22 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Callable, Sequence
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from ..utils import events as ev
-from ..task.store import STATUSES, TaskError, TaskStore
+from ..task.store import STATUSES, Task, TaskError, TaskStore
 from .base import Tool, ToolContext, ToolOutput, obj
 
+if TYPE_CHECKING:
+    from ..task.worktree import WorktreeManager
 
-def _changed(tctx: ToolContext, task: Any, action: Literal["created", "updated"]) -> None:
+
+def _changed(tctx: ToolContext, task: Task, action: Literal["created", "updated"]) -> None:
     tctx.send(ev.TaskChanged(task_id=task.id, subject=task.subject, status=task.status, owner=task.owner,
                              action=action))
 
 
-def _wip_reminder(store: TaskStore, task: Any, agent: str, limit: int) -> str:
+def _wip_reminder(store: TaskStore, task: Task, agent: str, limit: int) -> str:
     """One line when the agent now holds more in_progress tasks than the limit; never blocks the update."""
     others = [x.id for x in store.list() if x.id != task.id and store.holds_live_claim(x, agent)]
     if len(others) < limit:
@@ -58,7 +61,7 @@ STATUS_ALIASES = {
 }
 
 
-def _text(v: Any) -> str | None:
+def _text(v: object) -> str | None:
     """JSON null／空白／非純量 → None；其他純量轉成去頭尾空白的字串（絕不產生 "None"）。"""
     if v is None or isinstance(v, (bool, list, dict)):
         return None
@@ -122,8 +125,8 @@ def _task_id(args: dict[str, Any]) -> str | None:
     return v.lstrip("#").strip() or None if v is not None else None
 
 
-def _ids(v: Any) -> list[str]:
-    items: Sequence[Any] = [v] if isinstance(v, (str, int)) and not isinstance(v, bool) else list(v) if isinstance(v, (list, tuple)) else []
+def _ids(v: object) -> list[str]:
+    items: Sequence[object] = [v] if isinstance(v, (str, int)) and not isinstance(v, bool) else list(v) if isinstance(v, (list, tuple)) else []
     if len(items) == 1 and isinstance(items[0], str) and "," in items[0]:
         items = items[0].split(",")
     out = [s.lstrip("#").strip() for s in (_text(i) for i in items) if s is not None]
@@ -147,7 +150,7 @@ LIST_STATUS_HELP = (f"Valid statuses: {', '.join(STATUSES)} "
                     "(a single status, an array, or a comma-separated string; \"all\" or omit for every task)")
 
 
-def _list_status_filter(raw: Any) -> str | list[Any] | None:
+def _list_status_filter(raw: object) -> str | list[object] | None:
     """把 TaskList 的 status 整理成逗號分隔的標準字串；None 表示不篩選。
 
     不認得的字串照樣保留（交給 list_ 回報錯誤）；陣列裡有非字串的項目就原樣傳下去，同樣由 list_ 拒絕。
@@ -297,7 +300,7 @@ async def _create_task(store: TaskStore, args: dict[str, Any], tctx: ToolContext
     return ToolOutput(f"Created task #{t.id}: {t.subject}\n\n{store.render()}")
 
 
-async def _check_dirty_worktree_before_complete(store: TaskStore, tid: str, mgr: Any) -> ToolOutput | None:
+async def _check_dirty_worktree_before_complete(store: TaskStore, tid: str, mgr: WorktreeManager) -> ToolOutput | None:
     try:
         cur = store.get(tid)
     except TaskError as e:
@@ -372,7 +375,7 @@ async def _list_tasks(store: TaskStore, args: dict[str, Any], tctx: ToolContext)
     raw_status, owner = args.get("status"), _first(args, "owner")
     wanted_statuses: set[str] | None = None
     if raw_status is not None:
-        items: list[Any] = list(raw_status) if isinstance(raw_status, list) else str(raw_status).split(",")
+        items: Sequence[object] = list(raw_status) if isinstance(raw_status, list) else str(raw_status).split(",")
         odd = [item for item in items if not isinstance(item, str)]
         if odd:
             return ToolOutput(f"Error: TaskList 的 status 陣列只能放字串，收到 {json.dumps(odd, ensure_ascii=False, default=str)}。"

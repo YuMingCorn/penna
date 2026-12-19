@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -526,9 +526,9 @@ _CLAUDE_HOOK_EVENT_MAP: dict[str, str] = {
 
 def _normalize_plugin_hooks_dict(raw: dict[str, Any]) -> dict[str, Any]:
     raw_inner = raw.get("hooks")
-    inner: Mapping[Any, Any] = raw_inner if isinstance(raw_inner, dict) else raw
+    inner_items = list(raw_inner.items()) if isinstance(raw_inner, dict) else list(raw.items())
     normalized: dict[str, Any] = {}
-    for event_name, groups in inner.items():
+    for event_name, groups in inner_items:
         if not isinstance(event_name, str):
             continue
         mapped = _CLAUDE_HOOK_EVENT_MAP.get(event_name, event_name)

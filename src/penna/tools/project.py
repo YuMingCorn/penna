@@ -2,16 +2,17 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..context.project import listed_skills, skill_text, skill_unmet
+from ..context.project import ProjectContext, listed_skills, skill_text, skill_unmet
 from ..utils.events import SkillLoaded
 from .base import Tool, ToolContext, ToolOutput, obj
 
 
-def _current_project(project: Any, ctx: ToolContext) -> Any:
+def _current_project(project: ProjectContext, ctx: ToolContext) -> ProjectContext:
     """agent 目前用的專案；沒有 agent 時用建立工具時的那個。說明檔或 SKILL.md 有變就重新載入：
     對話中途（甚至同一輪）新增或修改的 Skill 馬上找得到，但不刷新已凍結的系統提示詞以保住 KV cache。"""
     agent = getattr(ctx, "agent", None)
-    live = getattr(getattr(agent, "services", None), "project", None) or project
+    live_obj = getattr(getattr(agent, "services", None), "project", None)
+    live: ProjectContext = live_obj if isinstance(live_obj, ProjectContext) else project
     if not live.is_stale():
         return live
     fresh = live.reloaded()
@@ -30,7 +31,7 @@ def _tool_names(ctx: ToolContext) -> list[str] | None:
     return list(names()) if callable(names) else None
 
 
-def skill_tool(project: Any) -> Tool:
+def skill_tool(project: ProjectContext) -> Tool:
     async def run(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
         name = str(args.get("name", "")).strip()
         live = _current_project(project, ctx)        # 先確認專案沒有過期

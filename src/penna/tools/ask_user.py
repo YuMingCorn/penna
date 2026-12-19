@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from typing import Any
 
 from ..utils import events as ev
@@ -24,11 +25,11 @@ DESCRIPTION = (
     "which assumption you made in your final reply.")
 
 
-def _text(value: Any) -> str:
+def _text(value: object) -> str:
     return value.strip() if isinstance(value, str) else ""
 
 
-def _lenient_bool(value: Any) -> Any:
+def _lenient_bool(value: object) -> object:
     if isinstance(value, str) and value.strip().lower() in ("true", "false"):
         return value.strip().lower() == "true"
     return value
@@ -59,7 +60,7 @@ def _parse_options(item: dict[str, Any], where: str) -> list[ev.QuestionOption] 
     return options
 
 
-def parse_questions(args: Any) -> list[ev.Question] | str:
+def parse_questions(args: object) -> list[ev.Question] | str:
     raw = args.get("questions") if isinstance(args, dict) else None
     if raw is None:
         return ("questions is required: a list of 1-4 questions, each "
@@ -100,11 +101,11 @@ def parse_questions(args: Any) -> list[ev.Question] | str:
     return questions
 
 
-def final_answers(questions: list[ev.Question], given: Any) -> list[ev.QuestionAnswer]:
-    given = list(given or [])
+def final_answers(questions: list[ev.Question], given: Sequence[ev.QuestionAnswer] | None) -> list[ev.QuestionAnswer]:
+    given_list = list(given or [])
     out: list[ev.QuestionAnswer] = []
     for i, q in enumerate(questions):
-        a = given[i] if i < len(given) else None
+        a = given_list[i] if i < len(given_list) else None
         typed = ((a.text or "").strip() or None) if a is not None else None
         if a is None or a.skipped or not (a.selected or typed):
             out.append(ev.QuestionAnswer(header=q.header, question=q.question, skipped=True))
@@ -123,7 +124,7 @@ def answer_text(a: ev.QuestionAnswer) -> str:
     return "、".join(parts) if parts and not a.skipped else SKIPPED_TEXT
 
 
-def call_headers(args: Any) -> str:
+def call_headers(args: object) -> str:
     items = args.get("questions") if isinstance(args, dict) else None
     headers = [_text(q.get("header")) for q in items if isinstance(q, dict)] if isinstance(items, list) else []
     return " · ".join(h for h in headers if h)

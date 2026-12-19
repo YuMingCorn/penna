@@ -86,10 +86,13 @@ def async_handler(fn: Callable[[_Args, _Ctx], _Res]) -> Callable[[_Args, _Ctx], 
     return run
 
 
-def clear_readonly(func: Callable[..., Any], path: str, exc: Any) -> None:
+def clear_readonly(func: Callable[..., Any], path: str, exc: object) -> None:
     import stat
 
     if func not in (os.unlink, os.remove, os.rmdir):
-        raise exc[1] if isinstance(exc, tuple) else exc
+        err = exc[1] if isinstance(exc, tuple) and len(exc) > 1 else exc
+        if isinstance(err, BaseException):
+            raise err
+        raise OSError(str(err))
     os.chmod(path, stat.S_IWRITE)
     func(path)

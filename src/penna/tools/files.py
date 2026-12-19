@@ -223,7 +223,7 @@ def _mtime_ns(p: Path) -> int:
         return -1
 
 
-def _read_ledger(ctx: ToolContext) -> dict[Any, Any] | None:
+def _read_ledger(ctx: ToolContext) -> dict[tuple[str, int, int], dict[str, Any]] | None:
     """Per-session ledger mapping (resolved_path, offset, limit) to mtime, call_id, and rendered body."""
     session = ctx.session
     if session is None or not hasattr(session, "messages"):

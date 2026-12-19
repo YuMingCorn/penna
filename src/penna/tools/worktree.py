@@ -4,18 +4,18 @@ import asyncio
 from typing import Any
 
 from ..utils import events as ev
-from ..task.store import TaskError, TaskStore
-from ..task.worktree import WorktreeError, WorktreeManager
+from ..task.store import Task, TaskError, TaskStore
+from ..task.worktree import Worktree, WorktreeError, WorktreeManager
 from .base import Tool, ToolContext, ToolOutput, obj
 
 
-def worktree_note(wt: Any) -> str:
+def worktree_note(wt: Worktree) -> str:
     return (f"This task runs in an isolated git worktree: {wt.workdir} (branch {wt.branch}). "
             "Make every file change and run every command there (absolute paths, or cd into it first). "
             "Commit your work in that worktree before marking the task completed; lead merges it afterwards.")
 
 
-async def prepare_worktree(mgr: WorktreeManager, store: TaskStore, task: Any, tctx: ToolContext) -> tuple[Any, str]:
+async def prepare_worktree(mgr: WorktreeManager, store: TaskStore, task: Task, tctx: ToolContext) -> tuple[Worktree | None, str]:
     try:
         wt = await asyncio.to_thread(mgr.ensure, task.id)
     except WorktreeError as e:
