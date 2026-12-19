@@ -22,11 +22,13 @@ jobs:
       - name: Sync workspace dependencies
         run: uv sync --python 3.13 --extra test
 
-      - name: mypy --strict (runtime, context, model)
-        run: uv run --python 3.13 mypy --strict src/penna/runtime src/penna/context src/penna/model
+      - name: mypy --strict (8 non-CLI subpackages + warn-unreachable on core)
+        run: |
+          uv run --python 3.13 mypy --strict src/penna/config src/penna/utils src/penna/task src/penna/model src/penna/context src/penna/permission src/penna/tools src/penna/runtime
+          uv run --python 3.13 mypy --strict --warn-unreachable src/penna/runtime src/penna/context src/penna/model
 
-      - name: Undefined and unused names (ruff)
-        run: uvx ruff check --select F821,F401,F811,F841,F823 --output-format concise src/penna
+      - name: Undefined, unused, and control-flow traps (ruff)
+        run: uvx ruff check --select F821,F401,F811,F841,F823,B023,B018,B904,B007 --output-format concise src/penna
 
       - name: Layering and bounded concurrency
         run: uv run --python 3.13 pytest -q tests/test_architecture_layers.py tests/test_subagent_shared_write.py tests/test_subagent_budget.py
