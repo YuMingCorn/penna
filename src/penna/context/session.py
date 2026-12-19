@@ -395,6 +395,77 @@ def _unanswered(messages: list[dict[str, Any]]) -> list[tuple[str, str]]:
     return open_calls
 
 
+def _resolve_session_path(workdir: Path, session_id: str) -> Path:
+    stem = session_id.removesuffix(".jsonl")
+    if not stem or "/" in stem or "\\" in stem or ".." in stem or "\x00" in stem or ":" in stem:
+        raise FileNotFoundError(f"無效的對話存檔編號：{session_id!r}")
+    base = sessions_dir(workdir).resolve()
+    path = (base / f"{stem}.jsonl").resolve()
+    if not path.is_relative_to(base):
+        raise FileNotFoundError(f"無效的對話存檔編號：{session_id!r}")
+    if not path.is_file():
+        raise FileNotFoundError(f"找不到對話存檔 {path}")
+    return path
+
+
+def _replay_session(cls: type["Session"], path: Path, warnings: list[str]) -> "Session":
+    s = cls(path)
+    for rec in _read_records(path, warnings):
+        s._apply(rec)
+    return s
+
+
+def _scan_live_work(cls: type["Session"], path: Path, warnings: list[str]) -> list[Orphan]:
+    s = cls(path)
+    try:
+        for rec in _read_records(path, warnings, only_prefixes=_LIFECYCLE_RECORD_PREFIXES):
+            s._apply(rec)
+    except OSError as exc:
+        warnings.append(f"{path.name}：無法讀取子工作紀錄（{exc.strerror or type(exc).__name__}），已略過。")
+        return []
+    return s._orphans()
+
+
+def _load_session_unlocked(
+    cls: type["Session"],
+    workdir: Path,
+    path: Path,
+    traces_root: Path | None,
+    warnings: list[str],
+    *,
+    read_only: bool = False,
+    trace_enabled: bool = False,
+) -> "Session":
+    s = _replay_session(cls, path, warnings)
+    s.workdir = Path(workdir)
+    if traces_root is not None:
+        s.traces_root = traces_root
+    if read_only:
+        s.persist = False
+    if trace_enabled and s.persist:
+        s.enable_trace()
+    unfinished = s.repair()
+    cut_off = s._request_unfinished and bool(s.messages)
+    if cut_off:
+        last = s.messages[-1]
+        if last.get("role") != "assistant" or last.get("tool_calls"):
+            s.append({"role": "assistant", "content": CUT_OFF_NOTE})
+        s.log("request_lost")
+    orphans = s._orphans()
+    for child in sorted(path.parent.glob(f"{path.stem}.*.jsonl")):
+        orphans += _scan_live_work(cls, child, warnings)
+    s._unreported = orphans
+    s.recovery = Recovery(tuple(warnings), tuple(unfinished), tuple(orphans), cut_off)
+    return s
+
+
+def _format_recovery_note(orphans: list[Orphan]) -> str:
+    lines = "\n".join(o.line() for o in orphans)
+    return ("<session-recovered>\nThe previous run of this conversation ended unexpectedly (the process crashed "
+            "or was terminated). These were still running then; their results will never be delivered. "
+            f"Start them again if they are still needed.\n{lines}\n</session-recovered>")
+
+
 class Session:
     def __init__(self, path: Path, messages: list[dict[str, Any]] | None = None, persist: bool = True,
                  workdir: Path | None = None, traces_root: Path | None = None,
@@ -440,20 +511,13 @@ class Session:
         return cls(sessions_dir(workdir) / f"{sid}.jsonl", persist=persist, workdir=Path(workdir),
                    traces_root=traces_root, trace_enabled=trace_enabled)
 
-    @classmethod
-    def _replay(cls, path: Path, warnings: list[str]) -> "Session":
-        s = cls(path)
-        for rec in _read_records(path, warnings):
-            s._apply(rec)
-        return s
-
     def reload_from_disk(self) -> None:
         """Reload persisted records from disk under the active session lock so sequential --continue turns stay ordered."""
         if not self.persist or not self.path.exists():
             return
         warnings: list[str] = []
         try:
-            fresh = Session._replay(self.path, warnings)
+            fresh = _replay_session(Session, self.path, warnings)
         except OSError:
             return
         self.messages = fresh.messages
@@ -468,62 +532,17 @@ class Session:
             self.repair()
 
     @classmethod
-    def _live_work_in(cls, path: Path, warnings: list[str]) -> list[Orphan]:
-        s = cls(path)
-        try:
-            for rec in _read_records(path, warnings, only_prefixes=_LIFECYCLE_RECORD_PREFIXES):
-                s._apply(rec)
-        except OSError as exc:
-            warnings.append(f"{path.name}：無法讀取子工作紀錄（{exc.strerror or type(exc).__name__}），已略過。")
-            return []
-        return s._orphans()
-
-    @classmethod
-    def _load_unlocked(cls, workdir: Path, path: Path, traces_root: Path | None,
-                     warnings: list[str], *, read_only: bool = False,
-                     trace_enabled: bool = False) -> "Session":
-        s = cls._replay(path, warnings)
-        s.workdir = Path(workdir)
-        if traces_root is not None:
-            s.traces_root = traces_root
-        if read_only:
-            s.persist = False
-        if trace_enabled and s.persist:
-            s.enable_trace()
-        unfinished = s.repair()
-        cut_off = s._request_unfinished and bool(s.messages)
-        if cut_off:
-            last = s.messages[-1]
-            if last.get("role") != "assistant" or last.get("tool_calls"):
-                s.append({"role": "assistant", "content": CUT_OFF_NOTE})
-            s.log("request_lost")
-        orphans = s._orphans()
-        for child in sorted(path.parent.glob(f"{path.stem}.*.jsonl")):
-            orphans += cls._live_work_in(child, warnings)
-        s._unreported = orphans
-        s.recovery = Recovery(tuple(warnings), tuple(unfinished), tuple(orphans), cut_off)
-        return s
-
-    @classmethod
     def load(cls, workdir: Path, session_id: str, traces_root: Path | None = None,
              trace_enabled: bool = False) -> "Session":
-        stem = session_id.removesuffix(".jsonl")
-        if not stem or "/" in stem or "\\" in stem or ".." in stem or "\x00" in stem or ":" in stem:
-            raise FileNotFoundError(f"無效的對話存檔編號：{session_id!r}")
-        base = sessions_dir(workdir).resolve()
-        path = (base / f"{stem}.jsonl").resolve()
-        if not path.is_relative_to(base):
-            raise FileNotFoundError(f"無效的對話存檔編號：{session_id!r}")
-        if not path.is_file():
-            raise FileNotFoundError(f"找不到對話存檔 {path}")
+        path = _resolve_session_path(workdir, session_id)
         warnings: list[str] = []
         try:
             with _session_file_lock(path):
-                return cls._load_unlocked(workdir, path, traces_root, warnings, trace_enabled=trace_enabled)
+                return _load_session_unlocked(cls, workdir, path, traces_root, warnings, trace_enabled=trace_enabled)
         except OSError as exc:
             warnings.append(f"{path.name}：無法取得存檔鎖定（{exc.strerror or type(exc).__name__}），改以唯讀模式載入。")
-            return cls._load_unlocked(workdir, path, traces_root, warnings, read_only=True,
-                                      trace_enabled=trace_enabled)
+            return _load_session_unlocked(cls, workdir, path, traces_root, warnings, read_only=True,
+                                          trace_enabled=trace_enabled)
 
     @classmethod
     def latest(cls, workdir: Path, traces_root: Path | None = None,
@@ -867,7 +886,4 @@ class Session:
                 self._commit(o.close)
             elif self.persist:
                 _append_record(o.file, o.close)
-        lines = "\n".join(o.line() for o in orphans)
-        return ("<session-recovered>\nThe previous run of this conversation ended unexpectedly (the process crashed "
-                "or was terminated). These were still running then; their results will never be delivered. "
-                f"Start them again if they are still needed.\n{lines}\n</session-recovered>")
+        return _format_recovery_note(orphans)

@@ -362,6 +362,102 @@ def _endpoint_cli_or_env(cfg: "Config") -> tuple[bool, bool]:
     return url_explicit, cloud_explicit
 
 
+def _resolve_default_api_key(
+    entry: dict[str, Any],
+    cfg: "Config",
+    *,
+    default_key: str,
+    above_entry: Callable[[str], bool],
+) -> tuple[str, str]:
+    if above_entry("api_key"):
+        return cfg.api_key, ""
+    api_key = str(entry.get("api_key") or entry.get("apiKey") or "").strip() or default_key
+    api_key_env = str(entry.get("api_key_env") or "").strip()
+    return api_key, api_key_env
+
+
+def _default_cloud_warnings(
+    provider: str,
+    entry: dict[str, Any],
+    cfg: "Config",
+    *,
+    from_settings: bool,
+    above_env: frozenset[str],
+    flag_url: bool,
+    entry_url: str,
+) -> list[str]:
+    set_in_settings = bool(getattr(cfg, "provider_from_settings", False))
+    who = (f"節點 default（{provider}）" if from_settings
+           else f"設定的 provider={provider}" if set_in_settings else f"AGENT_PROVIDER={provider}")
+    used = [f for f in _ENDPOINT_FIELDS if f in above_env and (f != "base_url" or flag_url)
+            and not (set_in_settings and f != "base_url")]    # provider 和模型、金鑰一起存在設定裡：是使用者自己配好的
+    if not from_settings:        # 沒宣告 provider 的 default 節點寫的是本機端點
+        used += [f for f in _ENDPOINT_FIELDS if f not in used and f != "base_url" and _entry_field(entry, f)]
+    out: list[str] = []
+    if not flag_url:
+        ignored = [n for n, on in (
+            ("OPENAI_BASE_URL", not from_settings and getattr(cfg, "base_url_explicit", False)),
+            ("settings 的 base_url", "base_url" in above_env
+             and not _same_host(cfg.base_url, provider_default(provider, "default_base_url"))),
+            ("models.nodes.default 的 base_url", not from_settings and bool(entry_url))) if on]
+        if ignored:
+            out.append(f"{who}：不採用 {'、'.join(ignored)}（那是本機服務的位址），"
+                       f"改用 {provider} 的預設位址。要走代理伺服器，請用 --base-url "
+                       f"或在 settings 的 models.nodes 加一個有 provider 與 base_url 的節點。")
+    if used:
+        out.append(f"{who}：{'、'.join(used)} 已另外指定（命令列旗標、設定檔或環境變數）；"
+                   f"如果那是本機服務的設定，雲端 {provider} 會收到它。請移除，"
+                   f"或改在 settings 的 models.nodes 加一個有 provider 的節點。")
+    return out
+
+
+def _resolve_local_default_endpoint(
+    entry: dict[str, Any],
+    cfg: "Config",
+    *,
+    entry_url: str,
+    entry_model: str,
+    has_default_entry: bool,
+    url_from_cli_or_env: bool,
+    above_entry: Callable[[str], bool],
+    pick: Callable[[str, str, str], str],
+) -> tuple[str, str, str, str]:
+    cfg_url = cfg.base_url if (has_default_entry or url_from_cli_or_env) else ""
+    base_url = pick("base_url", normalize_base_url(entry_url) if entry_url else "", cfg_url)
+    model = pick("model", entry_model, cfg.model) if (has_default_entry or url_from_cli_or_env) else ""
+    api_key, api_key_env = _resolve_default_api_key(entry, cfg, default_key=cfg.api_key, above_entry=above_entry)
+    return base_url, model, api_key, api_key_env
+
+
+def _resolve_cloud_default_endpoint(
+    provider: str,
+    entry: dict[str, Any],
+    cfg: "Config",
+    *,
+    entry_url: str,
+    entry_model: str,
+    from_settings: bool,
+    above_env: frozenset[str],
+    above_entry: Callable[[str], bool],
+    pick: Callable[[str, str, str], str],
+    warnings: list[str] | None,
+) -> tuple[str, str, str, str]:
+    flag_url = bool(getattr(cfg, "base_url_from_flag", False))
+    own_url = node_base_url(provider, entry_url) if entry_url and from_settings else ""
+    base_url = (cfg.base_url if flag_url else own_url) or provider_default(provider, "default_base_url")
+    model = pick("model", entry_model, cfg.model) or provider_default(provider, "default_model")
+    api_key, api_key_env = _resolve_default_api_key(entry, cfg, default_key="local", above_entry=above_entry)
+    if warnings is not None:
+        warnings.extend(_default_cloud_warnings(
+            provider, entry, cfg,
+            from_settings=from_settings,
+            above_env=above_env,
+            flag_url=flag_url,
+            entry_url=entry_url,
+        ))
+    return base_url, model, api_key, api_key_env
+
+
 def default_node_config(settings: "Settings", cfg: "Config", errors: list[str] | None = None,
                         warnings: list[str] | None = None) -> ModelNodeConfig:
     """主模型的節點。provider 先看 models.nodes.default 的 provider，沒有才看 AGENT_PROVIDER（cfg.provider）。
@@ -371,8 +467,9 @@ def default_node_config(settings: "Settings", cfg: "Config", errors: list[str] |
     金鑰只認旗標、settings 與該 provider 的環境變數，絕不拿 OPENAI_API_KEY 去打別家。
     當 models.nodes 沒有定義 default 節點且沒有明確的 CLI 旗標／環境變數覆寫時，不自動沿用舊版頂層 model.base_url。"""
     errors = errors if errors is not None else []
-    has_default_entry = "default" in (getattr(settings, "nodes", None) or {})
-    entry = dict((getattr(settings, "nodes", None) or {}).get("default") or {})
+    nodes = getattr(settings, "nodes", None) or {}
+    has_default_entry = "default" in nodes
+    entry = dict(nodes.get("default") or {})
     above_env: frozenset[str] = getattr(cfg, "endpoint_fields_above_env", frozenset())
     from_settings = bool(str(entry.get("provider") or "").strip())
     provider = (_parse_provider("models.nodes.default", entry.get("provider"), errors) if from_settings
@@ -393,46 +490,26 @@ def default_node_config(settings: "Settings", cfg: "Config", errors: list[str] |
     entry_url = _entry_url(entry)
     entry_model = str(entry.get("model") or entry.get("name") or "").strip()
     if provider == LOCAL_PROVIDER:
-        cfg_url = cfg.base_url if (has_default_entry or url_from_cli_or_env) else ""
-        base_url = pick("base_url", normalize_base_url(entry_url) if entry_url else "", cfg_url)
-        model = pick("model", entry_model, cfg.model) if (has_default_entry or url_from_cli_or_env) else ""
-        if above_entry("api_key"):
-            api_key, api_key_env = cfg.api_key, ""
-        else:
-            api_key = str(entry.get("api_key") or entry.get("apiKey") or "").strip() or cfg.api_key
-            api_key_env = str(entry.get("api_key_env") or "").strip()
+        base_url, model, api_key, api_key_env = _resolve_local_default_endpoint(
+            entry, cfg,
+            entry_url=entry_url,
+            entry_model=entry_model,
+            has_default_entry=has_default_entry,
+            url_from_cli_or_env=url_from_cli_or_env,
+            above_entry=above_entry,
+            pick=pick,
+        )
     else:
-        flag_url = bool(getattr(cfg, "base_url_from_flag", False))
-        own_url = node_base_url(provider, entry_url) if entry_url and from_settings else ""
-        base_url = (cfg.base_url if flag_url else own_url) or provider_default(provider, "default_base_url")
-        model = pick("model", entry_model, cfg.model) or provider_default(provider, "default_model")
-        if above_entry("api_key"):
-            api_key, api_key_env = cfg.api_key, ""
-        else:
-            api_key = str(entry.get("api_key") or entry.get("apiKey") or "").strip() or "local"
-            api_key_env = str(entry.get("api_key_env") or "").strip()
-        if warnings is not None:
-            set_in_settings = bool(getattr(cfg, "provider_from_settings", False))
-            who = (f"節點 default（{provider}）" if from_settings
-                   else f"設定的 provider={provider}" if set_in_settings else f"AGENT_PROVIDER={provider}")
-            used = [f for f in _ENDPOINT_FIELDS if f in above_env and (f != "base_url" or flag_url)
-                    and not (set_in_settings and f != "base_url")]    # provider 和模型、金鑰一起存在設定裡：是使用者自己配好的
-            if not from_settings:        # 沒宣告 provider 的 default 節點寫的是本機端點
-                used += [f for f in _ENDPOINT_FIELDS if f not in used and f != "base_url" and _entry_field(entry, f)]
-            if not flag_url:
-                ignored = [n for n, on in (
-                    ("OPENAI_BASE_URL", not from_settings and getattr(cfg, "base_url_explicit", False)),
-                    ("settings 的 base_url", "base_url" in above_env
-                     and not _same_host(cfg.base_url, provider_default(provider, "default_base_url"))),
-                    ("models.nodes.default 的 base_url", not from_settings and bool(entry_url))) if on]
-                if ignored:
-                    warnings.append(f"{who}：不採用 {'、'.join(ignored)}（那是本機服務的位址），"
-                                    f"改用 {provider} 的預設位址。要走代理伺服器，請用 --base-url "
-                                    f"或在 settings 的 models.nodes 加一個有 provider 與 base_url 的節點。")
-            if used:
-                warnings.append(f"{who}：{'、'.join(used)} 已另外指定（命令列旗標、設定檔或環境變數）；"
-                                f"如果那是本機服務的設定，雲端 {provider} 會收到它。請移除，"
-                                f"或改在 settings 的 models.nodes 加一個有 provider 的節點。")
+        base_url, model, api_key, api_key_env = _resolve_cloud_default_endpoint(
+            provider, entry, cfg,
+            entry_url=entry_url,
+            entry_model=entry_model,
+            from_settings=from_settings,
+            above_env=above_env,
+            above_entry=above_entry,
+            pick=pick,
+            warnings=warnings,
+        )
     engine = _parse_engine_setting("models.nodes.default", entry, errors)
     if engine == AUTO:
         engine = getattr(cfg, "engine", AUTO) or AUTO
@@ -861,6 +938,188 @@ class ModelPool:
                 return False
         return True
 
+    def _make_dispatch_decision(
+        self,
+        node_name: str,
+        *,
+        role: str,
+        reserve: bool,
+        pinned: bool,
+        overflowed: bool,
+        reason: str,
+        apply_role_sampling: bool = True,
+    ) -> DispatchDecision:
+        model = self._role_model(role, node_name) if (apply_role_sampling and role) else self.models[node_name]
+        ep = getattr(getattr(model, "base", model), "endpoint", None)
+        reservation = ep.reserve() if (reserve and ep is not None) else None
+        return DispatchDecision(
+            node_name=node_name,
+            model=model,
+            reservation=reservation,
+            pinned=pinned,
+            overflowed=overflowed,
+            reason=reason,
+        )
+
+    def _pick_best_aux_node(
+        self,
+        candidates: list[str],
+        *,
+        lead_name: str,
+        lead_ep: Any,
+        background: bool,
+        order_map: dict[str, int],
+        prefer_lead: bool = False,
+    ) -> str:
+        return min(
+            candidates,
+            key=lambda n: (
+                0 if self._free_slots(n, lead_ep=lead_ep, background=background) > 0 else 1,
+                0 if (prefer_lead and n == lead_name) else 1,
+                -self._free_slots(n, lead_ep=lead_ep, background=background),
+                order_map[n],
+            ),
+        )
+
+    def _usable_tier_nodes(self, tier: str, min_context_tokens: int) -> list[str]:
+        return [
+            n for n in self.models
+            if self.configs[n].tier == tier and self._node_usable(n)
+            and self._fits_context(n, min_context_tokens)
+        ]
+
+    def _select_explicit_auxiliary(
+        self,
+        target: str,
+        *,
+        role: str,
+        lead_name: str,
+        lead_ep: Any,
+        order_map: dict[str, int],
+        deferrable: bool,
+        min_context_tokens: int,
+        background: bool,
+        reserve: bool,
+    ) -> tuple[bool, DispatchDecision | None]:
+        matched = self._match_node_name(target)
+        if matched is not None:
+            if self._node_usable(matched) or len(self.models) == 1:
+                if deferrable and self._free_slots(matched, lead_ep=lead_ep, background=background) <= 0:
+                    return True, None
+                return True, self._make_dispatch_decision(
+                    matched, role=role, reserve=reserve, pinned=True, overflowed=False,
+                    reason="explicit_node", apply_role_sampling=False,
+                )
+            return False, None
+
+        tier_hint = parse_tier_hint(target)
+        if tier_hint is not None:
+            tier_nodes = self._usable_tier_nodes(tier_hint, min_context_tokens)
+            if not tier_nodes:
+                return False, None
+            free_matches = [n for n in tier_nodes if self._free_slots(n, lead_ep=lead_ep, background=background) > 0]
+            if free_matches:
+                chosen = self._pick_best_aux_node(
+                    free_matches, lead_name=lead_name, lead_ep=lead_ep, background=background, order_map=order_map,
+                )
+                return True, self._make_dispatch_decision(
+                    chosen, role=role, reserve=reserve, pinned=True, overflowed=False,
+                    reason=f"explicit:{tier_hint}", apply_role_sampling=False,
+                )
+            if not deferrable:
+                chosen = self._pick_best_aux_node(
+                    tier_nodes, lead_name=lead_name, lead_ep=lead_ep, background=background, order_map=order_map,
+                )
+                return True, self._make_dispatch_decision(
+                    chosen, role=role, reserve=reserve, pinned=True, overflowed=False,
+                    reason=f"explicit:{tier_hint}:queue", apply_role_sampling=False,
+                )
+            return True, None
+
+        if lead_name and self._node_usable(lead_name):
+            if deferrable and self._free_slots(lead_name, lead_ep=lead_ep, background=background) <= 0:
+                return True, None
+            return True, self._make_dispatch_decision(
+                lead_name, role=role, reserve=reserve, pinned=False, overflowed=False,
+                reason="explicit_unknown_lead", apply_role_sampling=False,
+            )
+        return False, None
+
+    def _select_pinned_auxiliary(
+        self,
+        role: str,
+        *,
+        lead_ep: Any,
+        deferrable: bool,
+        min_context_tokens: int,
+        background: bool,
+        reserve: bool,
+    ) -> tuple[bool, DispatchDecision | None]:
+        pinned_name = self.routing.get(role)
+        if not (pinned_name and pinned_name in self.models and self._node_usable(pinned_name)):
+            return False, None
+        if not self._fits_context(pinned_name, min_context_tokens) and deferrable:
+            return True, None
+        if deferrable and self._free_slots(pinned_name, lead_ep=lead_ep, background=background) <= 0:
+            return True, None
+        return True, self._make_dispatch_decision(
+            pinned_name, role=role, reserve=reserve, pinned=True, overflowed=False, reason=f"pinned:{role}",
+        )
+
+    def _select_tiered_auxiliary(
+        self,
+        workload: str,
+        *,
+        role: str,
+        lead_name: str,
+        lead_ep: Any,
+        order_map: dict[str, int],
+        deferrable: bool,
+        min_context_tokens: int,
+        background: bool,
+        reserve: bool,
+    ) -> DispatchDecision | None:
+        usable_t1 = self._usable_tier_nodes("tier1", min_context_tokens)
+        free_t1 = [n for n in usable_t1 if self._free_slots(n, lead_ep=lead_ep, background=background) > 0]
+        if free_t1:
+            chosen = self._pick_best_aux_node(
+                free_t1, lead_name=lead_name, lead_ep=lead_ep, background=background, order_map=order_map,
+                prefer_lead=(workload == "summary"),
+            )
+            return self._make_dispatch_decision(
+                chosen, role=role, reserve=reserve, pinned=False, overflowed=False, reason="tier1_free",
+            )
+
+        usable_t2 = self._usable_tier_nodes("tier2", min_context_tokens)
+        free_t2 = [n for n in usable_t2 if self._free_slots(n, lead_ep=lead_ep, background=background) > 0]
+        if free_t2:
+            chosen = self._pick_best_aux_node(
+                free_t2, lead_name=lead_name, lead_ep=lead_ep, background=background, order_map=order_map,
+            )
+            return self._make_dispatch_decision(
+                chosen, role=role, reserve=reserve, pinned=False, overflowed=True, reason="tier2_overflow",
+            )
+
+        if deferrable:
+            return None
+
+        usable_t1_any = [n for n in self.models if self.configs[n].tier == "tier1" and self._node_usable(n)]
+        if usable_t1_any:
+            chosen = lead_name if lead_name in usable_t1_any else usable_t1_any[0]
+            return self._make_dispatch_decision(
+                chosen, role=role, reserve=reserve, pinned=False, overflowed=False, reason="tier1_queue",
+            )
+        if usable_t2:
+            return self._make_dispatch_decision(
+                usable_t2[0], role=role, reserve=reserve, pinned=False, overflowed=True, reason="tier2_queue",
+            )
+        usable_any = [n for n in self.models if self._node_usable(n)]
+        chosen = usable_any[0] if usable_any else lead_name
+        return self._make_dispatch_decision(
+            chosen, role=role, reserve=reserve, pinned=False,
+            overflowed=(self.configs[chosen].tier == "tier2"), reason="fallback_queue",
+        )
+
     def _select_and_reserve_auxiliary(
         self,
         workload: str,
@@ -882,117 +1141,31 @@ class ModelPool:
         lead_ep = self._lead_endpoint()
         order_map = {n: idx for idx, n in enumerate(self.models)}
 
-        def make_decision(
-            node_name: str,
-            *,
-            pinned: bool,
-            overflowed: bool,
-            reason: str,
-            apply_role_sampling: bool = True,
-        ) -> DispatchDecision:
-            model = self._role_model(role, node_name) if (apply_role_sampling and role) else self.models[node_name]
-            ep = getattr(getattr(model, "base", model), "endpoint", None)
-            reservation = ep.reserve() if (reserve and ep is not None) else None
-            return DispatchDecision(
-                node_name=node_name,
-                model=model,
-                reservation=reservation,
-                pinned=pinned,
-                overflowed=overflowed,
-                reason=reason,
-            )
-
-        def pick_best(candidates: list[str], *, prefer_lead: bool = False) -> str:
-            return min(
-                candidates,
-                key=lambda n: (
-                    0 if self._free_slots(n, lead_ep=lead_ep, background=background) > 0 else 1,
-                    0 if (prefer_lead and n == lead_name) else 1,
-                    -self._free_slots(n, lead_ep=lead_ep, background=background),
-                    order_map[n],
-                ),
-            )
-
         # 1. Explicit hint (subagent node name or tier hint)
         target = (explicit or "").strip()
         if target:
-            matched = self._match_node_name(target)
-            if matched is not None:
-                if self._node_usable(matched) or len(self.models) == 1:
-                    if deferrable and self._free_slots(matched, lead_ep=lead_ep, background=background) <= 0:
-                        return None
-                    return make_decision(matched, pinned=True, overflowed=False, reason="explicit_node",
-                                         apply_role_sampling=False)
-            elif (tier_hint := parse_tier_hint(target)) is not None:
-                tier_nodes = [
-                    n for n in self.models
-                    if self.configs[n].tier == tier_hint and self._node_usable(n)
-                    and self._fits_context(n, min_context_tokens)
-                ]
-                if tier_nodes:
-                    free_matches = [n for n in tier_nodes if self._free_slots(n, lead_ep=lead_ep, background=background) > 0]
-                    if free_matches:
-                        return make_decision(pick_best(free_matches), pinned=True, overflowed=False,
-                                             reason=f"explicit:{tier_hint}", apply_role_sampling=False)
-                    if not deferrable:
-                        return make_decision(pick_best(tier_nodes), pinned=True, overflowed=False,
-                                             reason=f"explicit:{tier_hint}:queue", apply_role_sampling=False)
-                    return None
-            else:
-                if lead_name and self._node_usable(lead_name):
-                    if deferrable and self._free_slots(lead_name, lead_ep=lead_ep, background=background) <= 0:
-                        return None
-                    return make_decision(lead_name, pinned=False, overflowed=False, reason="explicit_unknown_lead",
-                                         apply_role_sampling=False)
+            handled, decision = self._select_explicit_auxiliary(
+                target, role=role, lead_name=lead_name, lead_ep=lead_ep, order_map=order_map,
+                deferrable=deferrable, min_context_tokens=min_context_tokens,
+                background=background, reserve=reserve,
+            )
+            if handled:
+                return decision
 
         # 2. Pinned Role Route (subagent / compact / classifier; never overflows unless breaker open/unhealthy)
         if role:
-            pinned_name = self.routing.get(role)
-            if pinned_name and pinned_name in self.models and self._node_usable(pinned_name):
-                if not self._fits_context(pinned_name, min_context_tokens) and deferrable:
-                    return None
-                if deferrable and self._free_slots(pinned_name, lead_ep=lead_ep, background=background) <= 0:
-                    return None
-                return make_decision(pinned_name, pinned=True, overflowed=False, reason=f"pinned:{role}")
+            handled, decision = self._select_pinned_auxiliary(
+                role, lead_ep=lead_ep, deferrable=deferrable,
+                min_context_tokens=min_context_tokens, background=background, reserve=reserve,
+            )
+            if handled:
+                return decision
 
-        # 3. Automatic tier1 -> tier2 overflow dispatch
-        usable_t1 = [
-            n for n in self.models
-            if self.configs[n].tier == "tier1" and self._node_usable(n)
-            and self._fits_context(n, min_context_tokens)
-        ]
-        free_t1 = [n for n in usable_t1 if self._free_slots(n, lead_ep=lead_ep, background=background) > 0]
-        if free_t1:
-            chosen = pick_best(free_t1, prefer_lead=(workload == "summary"))
-            return make_decision(chosen, pinned=False, overflowed=False, reason="tier1_free")
-
-        usable_t2 = [
-            n for n in self.models
-            if self.configs[n].tier == "tier2" and self._node_usable(n)
-            and self._fits_context(n, min_context_tokens)
-        ]
-        free_t2 = [n for n in usable_t2 if self._free_slots(n, lead_ep=lead_ep, background=background) > 0]
-        if free_t2:
-            chosen = pick_best(free_t2)
-            return make_decision(chosen, pinned=False, overflowed=True, reason="tier2_overflow")
-
-        if deferrable:
-            return None
-
-        # Non-deferrable fallback: queue on best usable tier1/lead (or fallback usable node)
-        usable_t1_any = [n for n in self.models if self.configs[n].tier == "tier1" and self._node_usable(n)]
-        if usable_t1_any:
-            chosen = lead_name if lead_name in usable_t1_any else usable_t1_any[0]
-            return make_decision(chosen, pinned=False, overflowed=False, reason="tier1_queue")
-        if usable_t2:
-            return make_decision(usable_t2[0], pinned=False, overflowed=True, reason="tier2_queue")
-        usable_any = [n for n in self.models if self._node_usable(n)]
-        chosen = usable_any[0] if usable_any else lead_name
-        return make_decision(
-            chosen,
-            pinned=False,
-            overflowed=(self.configs[chosen].tier == "tier2"),
-            reason="fallback_queue",
+        # 3. Automatic tier1 -> tier2 overflow dispatch (and non-deferrable fallback queue)
+        return self._select_tiered_auxiliary(
+            workload, role=role, lead_name=lead_name, lead_ep=lead_ep, order_map=order_map,
+            deferrable=deferrable, min_context_tokens=min_context_tokens,
+            background=background, reserve=reserve,
         )
 
     def preview_auxiliary(
@@ -1196,21 +1369,11 @@ class ModelPool:
         self._notify_slots_changed()
         return cfg
 
-    def reload_from_settings(
+    def _parse_reload_nodes(
         self,
         settings: Any,
-        *,
-        global_concurrency: int | None = None,
-        cfg: Any = None,
-    ) -> list[str]:
-        """從重讀後的 Settings 增量同步節點、分流、備援順序與並行上限，保留未變更節點的即時狀態。"""
-        changes: list[str] = []
-        if global_concurrency is not None:
-            norm_gc = max(1, int(global_concurrency)) if global_concurrency > 0 else None
-            if norm_gc != self.global_concurrency:
-                changes.append(f"全域並行上限：{self.global_concurrency or '無'} → {norm_gc or '無'}")
-                self.global_concurrency = norm_gc
-
+        cfg: Any,
+    ) -> tuple[dict[str, ModelNodeConfig], list[str], list[str]]:
         parse_errors: list[str] = []
         parse_notes: list[str] = []
         raw_nodes = getattr(settings, "nodes", None) or {}
@@ -1264,14 +1427,10 @@ class ModelPool:
                     provider=provider,
                 )
             )
+        return target_nodes, parse_errors, parse_notes
 
-        for err in parse_errors:
-            if err not in self.errors:
-                self.errors.append(err)
-        for note in parse_notes:
-            if note not in self.warnings:
-                self.warnings.append(note)
-
+    def _sync_reload_nodes(self, target_nodes: dict[str, ModelNodeConfig]) -> list[str]:
+        changes: list[str] = []
         for stale_name in [n for n in list(self.configs) if n not in target_nodes]:
             self.remove_node(stale_name)
             changes.append(f"移除模型節點 {stale_name}")
@@ -1289,7 +1448,10 @@ class ModelPool:
                     )
                 else:
                     changes.append(f"更新模型節點 {nname}")
+        return changes
 
+    def _sync_reload_routing(self, settings: Any) -> list[str]:
+        changes: list[str] = []
         raw_routing = getattr(settings, "routing", None) or {}
         new_routing = RoleRouting(
             lead=str(raw_routing.get("lead") or "").strip(),
@@ -1309,6 +1471,33 @@ class ModelPool:
         if new_fb != self.fallback_order:
             self.fallback_order = new_fb
             changes.append(f"更新備援順序：{', '.join(new_fb) or '無'}")
+        return changes
+
+    def reload_from_settings(
+        self,
+        settings: Any,
+        *,
+        global_concurrency: int | None = None,
+        cfg: Any = None,
+    ) -> list[str]:
+        """從重讀後的 Settings 增量同步節點、分流、備援順序與並行上限，保留未變更節點的即時狀態。"""
+        changes: list[str] = []
+        if global_concurrency is not None:
+            norm_gc = max(1, int(global_concurrency)) if global_concurrency > 0 else None
+            if norm_gc != self.global_concurrency:
+                changes.append(f"全域並行上限：{self.global_concurrency or '無'} → {norm_gc or '無'}")
+                self.global_concurrency = norm_gc
+
+        target_nodes, parse_errors, parse_notes = self._parse_reload_nodes(settings, cfg)
+        for err in parse_errors:
+            if err not in self.errors:
+                self.errors.append(err)
+        for note in parse_notes:
+            if note not in self.warnings:
+                self.warnings.append(note)
+
+        changes.extend(self._sync_reload_nodes(target_nodes))
+        changes.extend(self._sync_reload_routing(settings))
 
         self.wire()
         self._notify_slots_changed()

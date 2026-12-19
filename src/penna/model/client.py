@@ -399,6 +399,125 @@ class ProbeFetch(NamedTuple):
     error: str
 
 
+async def _fetch_probe_json(
+    client: httpx.AsyncClient,
+    url: str,
+    timeout: float,
+    scrub: Callable[[str], str],
+) -> ProbeFetch:
+    try:
+        r = await client.get(url)
+    except httpx.HTTPError as e:
+        return ProbeFetch(False, {}, probe_exception_error(e, timeout, scrub))
+    if not (200 <= r.status_code < 300):
+        return ProbeFetch(False, {}, probe_http_error(r.status_code))
+    try:
+        body = loads_untrusted(r.content)
+    except ValueError as e:
+        return ProbeFetch(False, {}, f"無效的 JSON 回應：{e}")
+    if not isinstance(body, dict):
+        return ProbeFetch(False, {}, "回應格式不正確（非 JSON 物件）")
+    return ProbeFetch(True, body, "")
+
+
+def _collect_probe_models(
+    listing: dict[str, Any],
+    native: dict[str, dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[str]]:
+    raw_items = listing.get("data")
+    items = [i for i in raw_items if isinstance(i, dict)] if isinstance(raw_items, list) else []
+    models = [mid for mid in (str(i.get("id") or "").strip() for i in items) if mid]
+    for body in native.values():   # 原生端點的 models 清單（Ollama /api/tags、LM Studio /api/v1/models）也算可用模型
+        native_models = body.get("models")
+        for item in native_models if isinstance(native_models, list) else []:
+            if not isinstance(item, dict):
+                continue
+            candidates = [item.get("name"), item.get("key")]
+            loaded = item.get("loaded_instances")
+            if isinstance(loaded, list):
+                candidates.extend(inst.get("id") for inst in loaded if isinstance(inst, dict))
+            for raw in candidates:
+                mname = str(raw or "").strip()
+                if mname and mname not in models:
+                    models.append(mname)
+    return items, models
+
+
+async def _probe_context_window(
+    client: httpx.AsyncClient,
+    root: str,
+    dialect: EngineDialect,
+    items: list[dict[str, Any]],
+    native: dict[str, dict[str, Any]],
+    model_name: str,
+    target: str,
+    deadline: float,
+    last_err: str,
+) -> tuple[int | None, bool, bool, str]:
+    ctx_tokens: int | None = None
+    exact = False
+    pending = False
+    for src in dialect.context_sources:
+        if ctx_tokens is not None:
+            break
+        remaining = deadline - time.perf_counter()
+        if src == "models":
+            ctx_tokens = context_from_listing(items, model_name)
+            exact = ctx_tokens is not None
+        elif src == "props":
+            ctx_tokens = context_from_props(native.get("/props", {}))
+            exact = ctx_tokens is not None
+        elif src == "lmstudio_models":
+            ctx_tokens, exact = context_from_lmstudio(native.get("/api/v1/models", {}), target)
+        elif src == "ps" and target and remaining > 0:
+            try:
+                r = await client.get(root + "/api/ps", timeout=max(0.2, remaining))
+                if r.status_code == 200:
+                    body = loads_untrusted(r.content)
+                    ctx_tokens = context_from_ps(body, target)
+                    exact = ctx_tokens is not None
+                    # 答了、清單看得懂、卻沒有這個模型：模型還沒載入。是「未知」，不是 0
+                    pending = ctx_tokens is None and ps_lists_models(body)
+            except (httpx.HTTPError, ValueError, AttributeError) as e:
+                last_err = last_err or str(e)
+        elif src == "show" and target and remaining > 0:
+            try:
+                r = await client.post(root + "/api/show", json={"name": target}, timeout=max(0.2, remaining))
+                if r.status_code == 200:
+                    ctx_tokens, exact = context_from_show(loads_untrusted(r.content))
+            except (httpx.HTTPError, ValueError, AttributeError) as e:
+                last_err = last_err or str(e)
+    return ctx_tokens, exact, pending, last_err
+
+
+async def _probe_sglang_server_info(
+    client: httpx.AsyncClient,
+    root: str,
+    native: dict[str, dict[str, Any]],
+    deadline: float,
+    last_err: str,
+) -> str:
+    for sglang_path in ("/server_info", "/get_server_info"):
+        remaining = deadline - time.perf_counter()
+        if remaining <= 0:
+            break
+        try:
+            r = await client.get(root + sglang_path, timeout=max(0.2, remaining))
+        except httpx.HTTPError as e:
+            last_err = last_err or str(e)
+            continue
+        if 200 <= r.status_code < 300:
+            try:
+                body = loads_untrusted(r.content)
+            except ValueError:
+                continue
+            if isinstance(body, dict):
+                native[sglang_path] = body
+                if slots_from_sglang(body) is not None:
+                    break
+    return last_err
+
+
 def _validated_engine(engine: str) -> str:
     if engine != AUTO and engine not in DIALECTS:
         raise ValueError(f"engine 必須是 {AUTO}、{'、'.join(DIALECTS)} 之一，收到 {engine!r}")
@@ -573,49 +692,24 @@ class OpenAIModel:
         """探測伺服器：模型清單、引擎（auto 時偵測）、上下文視窗與槽位數。唯讀；結果用 apply_probe 套用。"""
         effective_timeout = max(0.5, float(timeout))
         t0 = time.perf_counter()
+        deadline = t0 + effective_timeout
         root = self._root_url()
         fixed = self.engine != AUTO
-
-        async def fetch(c: httpx.AsyncClient, path: str) -> ProbeFetch:
-            try:
-                r = await c.get(root + path)
-            except httpx.HTTPError as e:
-                return ProbeFetch(False, {}, probe_exception_error(e, effective_timeout, self._without_key))
-            if not (200 <= r.status_code < 300):
-                return ProbeFetch(False, {}, probe_http_error(r.status_code))
-            try:
-                body = loads_untrusted(r.content)
-            except ValueError as e:
-                return ProbeFetch(False, {}, f"無效的 JSON 回應：{e}")
-            if not isinstance(body, dict):
-                return ProbeFetch(False, {}, "回應格式不正確（非 JSON 物件）")
-            return ProbeFetch(True, body, "")
 
         paths = native_paths([self.engine] if fixed else None)
         async with httpx.AsyncClient(headers={"Authorization": f"Bearer {self.api_key}"},
                                      transport=self.transport, timeout=effective_timeout) as c:
-            results = await bounded_gather(int_constant("IO_FANOUT"), [partial(fetch, c, p) for p in ["/v1/models", *paths]])
+            results = await bounded_gather(
+                int_constant("IO_FANOUT"),
+                [partial(_fetch_probe_json, c, root + p, effective_timeout, self._without_key)
+                 for p in ["/v1/models", *paths]],
+            )
             (_, listing, _), *rest = results
             native = {p: body for p, (ok, body, _) in zip(paths, rest) if ok}
             any_ok = any(ok for ok, _, _ in results)
             errors = [err for _, _, err in results if err]
             last_err = next((e for e in errors if not e.startswith("HTTP ")), errors[0] if errors else "")
-            raw_items = listing.get("data")
-            items = [i for i in raw_items if isinstance(i, dict)] if isinstance(raw_items, list) else []
-            models = [mid for mid in (str(i.get("id") or "").strip() for i in items) if mid]
-            for body in native.values():   # 原生端點的 models 清單（Ollama /api/tags、LM Studio /api/v1/models）也算可用模型
-                native_models = body.get("models")
-                for item in native_models if isinstance(native_models, list) else []:
-                    if not isinstance(item, dict):
-                        continue
-                    candidates = [item.get("name"), item.get("key")]
-                    loaded = item.get("loaded_instances")
-                    if isinstance(loaded, list):
-                        candidates.extend(inst.get("id") for inst in loaded if isinstance(inst, dict))
-                    for raw in candidates:
-                        mname = str(raw or "").strip()
-                        if mname and mname not in models:
-                            models.append(mname)
+            items, models = _collect_probe_models(listing, native)
             source: ProbeSource
             if fixed:
                 name, source = self.engine, "setting"
@@ -623,59 +717,12 @@ class OpenAIModel:
                 found = detect(items, native)
                 name, source = (found, "detected") if found else ("generic", "default")
             dialect = DIALECTS[name]
-            ctx_tokens: int | None = None
-            exact = False
-            pending = False
             target = self.name or (models[0] if models else "")
-            for src in dialect.context_sources:
-                if ctx_tokens is not None:
-                    break
-                remaining = t0 + effective_timeout - time.perf_counter()
-                if src == "models":
-                    ctx_tokens = context_from_listing(items, self.name)
-                    exact = ctx_tokens is not None
-                elif src == "props":
-                    ctx_tokens = context_from_props(native.get("/props", {}))
-                    exact = ctx_tokens is not None
-                elif src == "lmstudio_models":
-                    ctx_tokens, exact = context_from_lmstudio(native.get("/api/v1/models", {}), target)
-                elif src == "ps" and target and remaining > 0:
-                    try:
-                        r = await c.get(root + "/api/ps", timeout=max(0.2, remaining))
-                        if r.status_code == 200:
-                            body = loads_untrusted(r.content)
-                            ctx_tokens = context_from_ps(body, target)
-                            exact = ctx_tokens is not None
-                            # 答了、清單看得懂、卻沒有這個模型：模型還沒載入。是「未知」，不是 0
-                            pending = ctx_tokens is None and ps_lists_models(body)
-                    except (httpx.HTTPError, ValueError, AttributeError) as e:
-                        last_err = last_err or str(e)
-                elif src == "show" and target and remaining > 0:
-                    try:
-                        r = await c.post(root + "/api/show", json={"name": target}, timeout=max(0.2, remaining))
-                        if r.status_code == 200:
-                            ctx_tokens, exact = context_from_show(loads_untrusted(r.content))
-                    except (httpx.HTTPError, ValueError, AttributeError) as e:
-                        last_err = last_err or str(e)
+            ctx_tokens, exact, pending, last_err = await _probe_context_window(
+                c, root, dialect, items, native, self.name, target, deadline, last_err,
+            )
             if name == "sglang":
-                for sglang_path in ("/server_info", "/get_server_info"):
-                    remaining = t0 + effective_timeout - time.perf_counter()
-                    if remaining <= 0:
-                        break
-                    try:
-                        r = await c.get(root + sglang_path, timeout=max(0.2, remaining))
-                    except httpx.HTTPError as e:
-                        last_err = last_err or str(e)
-                        continue
-                    if 200 <= r.status_code < 300:
-                        try:
-                            body = loads_untrusted(r.content)
-                        except ValueError:
-                            continue
-                        if isinstance(body, dict):
-                            native[sglang_path] = body
-                            if slots_from_sglang(body) is not None:
-                                break
+                last_err = await _probe_sglang_server_info(c, root, native, deadline, last_err)
             slots = slots_from_probe(name, native, target)
             default_sampling = default_sampling_from_props(native.get("/props", {})) if name == "llamacpp" else {}
         latency_ms = max(1.0, round((time.perf_counter() - t0) * 1000.0, 1))
