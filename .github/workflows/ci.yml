@@ -29,19 +29,19 @@ jobs:
         run: uvx ruff check --select F821,F401,F811,F841,F823 --output-format concise src/penna
 
       - name: Layering and bounded concurrency
-        run: uv run --python 3.13 pytest -q tests/test_architecture_layers.py tests/test_concurrency_bounds.py tests/test_agent_split.py
+        run: uv run --python 3.13 pytest -q tests/test_architecture_layers.py tests/test_subagent_shared_write.py tests/test_subagent_budget.py
 
-      - name: Deterministic eval and cassette replay (recorded model streams, offline eval grading)
-        run: uv run --python 3.13 pytest -q tests/test_cassette_replay.py tests/test_eval_closeness.py
+      - name: Compaction and loop-guard regression gates (offline deterministic replay)
+        run: uv run --python 3.13 pytest -q tests/test_compaction_hardening.py tests/test_loop_guard_denial_format.py
 
       - name: Crash recovery (real SIGKILL) and the session event log
         run: uv run --python 3.13 pytest -q tests/test_sigkill_recovery.py tests/test_session_wal.py
 
       - name: Concurrency limits, time limits and the call breaker
-        run: uv run --python 3.13 pytest -q tests/test_concurrency_limits.py tests/test_limits.py
+        run: uv run --python 3.13 pytest -q tests/test_hot_reload_concurrency.py tests/test_tiered_loop_guard.py
 
-      - name: Failover for every role and mid-stream retry
-        run: uv run --python 3.13 pytest -q tests/test_failover_all_roles.py tests/test_failover.py tests/test_turn_runner.py
+      - name: Protocol hardening, failover invariants and mid-stream retry
+        run: uv run --python 3.13 pytest -q tests/test_props_forge_v2.py tests/test_props_model_engine.py tests/test_props_model.py tests/test_prove_stream.py tests/test_runtime_protocol_and_trace_hardening.py
 
   test-and-package:
     strategy:

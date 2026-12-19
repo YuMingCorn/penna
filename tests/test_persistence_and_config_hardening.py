@@ -77,13 +77,15 @@ def test_concurrent_session_load_repair_and_append_serialize_without_corruption(
     session_path = Path(seed.stdout.strip())
 
     worker_code = (
-        "import sys; from pathlib import Path; "
-        "from penna.context.session import Session; "
-        "w, sid, tag = Path(sys.argv[1]), sys.argv[2], sys.argv[3]; "
-        "s = Session.load(w, sid); "
-        "s.append({'role': 'user', 'content': f'u-{tag}'}); "
-        "s.append({'role': 'assistant', 'content': f'a-{tag}'}); "
-        "s.log('event', event={'type': 'done'})"
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from penna.context.session import Session, session_turn_lock, sessions_dir\n"
+        "w, sid, tag = Path(sys.argv[1]), sys.argv[2], sys.argv[3]\n"
+        "with session_turn_lock(sessions_dir(w) / f'{sid}.jsonl'):\n"
+        "    s = Session.load(w, sid)\n"
+        "    s.append({'role': 'user', 'content': f'u-{tag}'})\n"
+        "    s.append({'role': 'assistant', 'content': f'a-{tag}'})\n"
+        "    s.log('event', event={'type': 'done'})\n"
     )
 
     def _run_worker(idx: int) -> subprocess.CompletedProcess[str]:

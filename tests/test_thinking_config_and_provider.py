@@ -132,7 +132,8 @@ def test_apply_config_live_updates_renderer_and_config_rows(tmp_path: Path) -> N
     assert "show_turn_telemetry" in rows_by_key
     assert rows_by_key["show_turn_telemetry"].kind == "bool"
     assert "thinking_display" in rows_by_key
-    assert rows_by_key["thinking_display"].kind == "choice"
+    assert rows_by_key["thinking_display"].kind == "slider"
+    assert rows_by_key["thinking_display"].slider is not None
     assert rows_by_key["thinking_display"].choices == THINKING_DISPLAY_CHOICES
 
     assert apply_config(app, "show_turn_telemetry", True) == ""

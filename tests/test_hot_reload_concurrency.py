@@ -201,7 +201,7 @@ async def test_hot_reload_slots_wakes_queued_background_subagents_and_updates_bl
     # sub1 acquires endpoint slot 1; sub2..sub4 are queued with blocked_reason == "waiting_slot".
     for idx in range(1, 5):
         out = await tool.run(
-            {"description": f"iso {idx}", "prompt": f"ISO{idx} check", "subagent_type": "Explore"},
+            {"description": f"iso {idx}", "prompt": f"ISO{idx} check", "subagent_type": "Explore", "background": True},
             _tool_ctx(parent, events_out, f"c{idx}"),
         )
         assert not out.is_error
@@ -316,7 +316,7 @@ async def test_config_reload_resizes_pool_bg_and_fg_slots_and_wakes_waiters(
 
         for idx in range(1, 4):
             out = await tool.run(
-                {"description": f"r{idx}", "prompt": f"R{idx} scan", "subagent_type": "Explore"},
+                {"description": f"r{idx}", "prompt": f"R{idx} scan", "subagent_type": "Explore", "background": True},
                 _tool_ctx(agent, events_out, f"rc{idx}"),
             )
             assert not out.is_error
