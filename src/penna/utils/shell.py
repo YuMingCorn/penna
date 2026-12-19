@@ -12,6 +12,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from ..config.primitives import env_raw, env_str
 
@@ -64,7 +65,11 @@ def _classify(exe: str) -> Shell:
     return Shell("sh", exe)
 
 
-def detect_shell(windows: bool = IS_WINDOWS, which=shutil.which, exists=os.path.isfile) -> Shell:
+def detect_shell(
+    windows: bool = IS_WINDOWS,
+    which: Callable[[str], str | None] = shutil.which,
+    exists: Callable[[str], bool] = os.path.isfile,
+) -> Shell:
     override = env_str("PENNA_SHELL")
     if override:
         return _classify(which(override) or override)
@@ -93,20 +98,20 @@ def current_shell() -> Shell:
     return _SHELL
 
 
-def group_kwargs() -> dict:
-    if IS_WINDOWS:
+def group_kwargs() -> dict[str, Any]:
+    if sys.platform == "win32":
         return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
     return {"start_new_session": True}
 
 
-async def spawn(command: str, cwd, *, env: dict[str, str], stdin_pipe: bool = False,
+async def spawn(command: str, cwd: str | os.PathLike[str], *, env: dict[str, str], stdin_pipe: bool = False,
                 separate_stderr: bool = False,
                 shell: Shell | None = None) -> tuple[asyncio.subprocess.Process, "ProcessTree"]:
     shell = shell or current_shell()
-    common = dict(cwd=str(cwd), stdout=asyncio.subprocess.PIPE,
-                  stderr=asyncio.subprocess.PIPE if separate_stderr else asyncio.subprocess.STDOUT,
-                  stdin=asyncio.subprocess.PIPE if stdin_pipe else asyncio.subprocess.DEVNULL,
-                  env=env)
+    common: dict[str, Any] = dict(cwd=str(cwd), stdout=asyncio.subprocess.PIPE,
+                                  stderr=asyncio.subprocess.PIPE if separate_stderr else asyncio.subprocess.STDOUT,
+                                  stdin=asyncio.subprocess.PIPE if stdin_pipe else asyncio.subprocess.DEVNULL,
+                                  env=env)
     if IS_WINDOWS and shell.kind == "cmd":
         return await spawn_cmd_tree(shell, command, **common)
     return await spawn_tree(*shell.argv(command), **common)
@@ -125,7 +130,7 @@ PROGRESS_STEP_BYTES = 256 * 1024
 PROGRESS_INTERVAL_S = 0.4
 
 
-def _incomplete_utf8_tail(data: bytes) -> int:
+def _incomplete_utf8_tail(data: bytes | bytearray) -> int:
     for back in range(1, min(4, len(data)) + 1):
         byte = data[-back]
         if byte < 0x80:
@@ -136,7 +141,7 @@ def _incomplete_utf8_tail(data: bytes) -> int:
     return 0
 
 
-def _stray_utf8_head(data: bytes) -> int:
+def _stray_utf8_head(data: bytes | bytearray) -> int:
     count = 0
     while count < min(3, len(data)) and 0x80 <= data[count] < 0xC0:
         count += 1
@@ -269,7 +274,7 @@ def kill_tree(proc: asyncio.subprocess.Process) -> None:
     if proc.returncode is not None:
         return
     try:
-        if IS_WINDOWS:
+        if sys.platform == "win32":
             subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
                            capture_output=True, check=False)
         else:
@@ -326,7 +331,7 @@ if sys.platform == "win32":
         if not _kernel32.QueryInformationJobObject(job, _JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION,
                                                    ctypes.byref(info), ctypes.sizeof(info), None):
             return 1     # 查不到就當作還活著：等到時限再硬殺
-        return info.ActiveProcesses
+        return int(info.ActiveProcesses)
 
     class _BasicLimits(ctypes.Structure):
         _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
@@ -364,7 +369,7 @@ if sys.platform == "win32":
         if (_kernel32.SetInformationJobObject(job, _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
                                               ctypes.byref(info), ctypes.sizeof(info))
                 and _kernel32.AssignProcessToJobObject(job, process)):
-            return job
+            return int(job)
         _kernel32.CloseHandle(job)
         _warn_no_job_object(ctypes.get_last_error())
         return None
@@ -398,13 +403,17 @@ class ProcessTree:
 
     def __init__(self, proc: asyncio.subprocess.Process):
         self.proc = proc
-        self._job = _launch(proc.pid) if IS_WINDOWS else None
+        self._job: int | None
+        if sys.platform == "win32":
+            self._job = _launch(proc.pid)
+        else:
+            self._job = None
         self._in_job = self._job is not None
 
     def _alive(self) -> bool:
-        if self._job is not None:
-            return _job_active(self._job) > 0
-        if IS_WINDOWS:
+        if sys.platform == "win32":
+            if self._job is not None:
+                return _job_active(self._job) > 0
             return self.proc.returncode is None
         try:
             os.killpg(self.proc.pid, 0)
@@ -422,7 +431,7 @@ class ProcessTree:
             if self.proc.returncode is not None:
                 return
             try:
-                if IS_WINDOWS:
+                if sys.platform == "win32":
                     os.kill(self.proc.pid, signal.CTRL_BREAK_EVENT)
                 else:
                     os.killpg(self.proc.pid, signal.SIGTERM)
@@ -435,13 +444,13 @@ class ProcessTree:
             self.kill()
 
     def kill(self) -> None:
-        if self._in_job:
+        if sys.platform == "win32" and self._in_job:
             job, self._job = self._job, None
             if job is not None:
                 _end_job(job)
             return
         kill_tree(self.proc)
-        if not IS_WINDOWS:
+        if sys.platform != "win32":
             try:
                 os.killpg(self.proc.pid, signal.SIGKILL)
             except OSError:
@@ -463,21 +472,21 @@ def _adopt(proc: asyncio.subprocess.Process) -> tuple[asyncio.subprocess.Process
         raise
 
 
-async def spawn_tree(*argv: str, **kwargs) -> tuple[asyncio.subprocess.Process, ProcessTree]:
+async def spawn_tree(*argv: str, **kwargs: Any) -> tuple[asyncio.subprocess.Process, ProcessTree]:
     group = group_kwargs()
-    if IS_WINDOWS:
+    if sys.platform == "win32":
         group["creationflags"] |= _CREATE_SUSPENDED
     proc = await asyncio.create_subprocess_exec(anchored_program(argv[0]), *argv[1:], **group, **kwargs)
     return _adopt(proc)
 
 
-async def spawn_cmd_tree(shell: Shell, command: str, **kwargs) -> tuple[asyncio.subprocess.Process, ProcessTree]:
+async def spawn_cmd_tree(shell: Shell, command: str, **kwargs: Any) -> tuple[asyncio.subprocess.Process, ProcessTree]:
     """Windows 的 cmd.exe 專用。exec 形式的參數會經過 list2cmdline，指令裡的引號被寫成反斜線加引號，
     cmd 不認得這種跳脫，所以 type "<有空白的路徑>" 這類指令會壞掉（拿掉 /s 也一樣）。
     這裡改用 Python 的 shell=True：命令列是 `<cmd> /c "<指令>"`，cmd 去掉最外層一對引號後就是原來的指令。
     代價是不能加 /d，所以登錄檔裡設定的 AutoRun 會先執行。"""
     group = group_kwargs()
-    if IS_WINDOWS:
+    if sys.platform == "win32":
         group["creationflags"] |= _CREATE_SUSPENDED
     executable = shell.exe if os.path.isabs(shell.exe) else None
     proc = await asyncio.create_subprocess_shell(command, executable=executable, **group, **kwargs)

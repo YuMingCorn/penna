@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import builtins
 import json
 import os
 import re
 import socket
 import sys
 import time
+from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
@@ -221,7 +223,7 @@ class TaskStore:
         return cls(Path(workdir) / ".penna" / "tasks" / list_name)
 
     @contextmanager
-    def _locked(self):
+    def _locked(self) -> Iterator[None]:
         self.root.mkdir(parents=True, exist_ok=True)
         lock = self.root / ".lock"
         with file_lock(lock, 10, lambda: TaskError(f"任務清單被鎖住超過 10 秒：{lock}")):
@@ -535,15 +537,15 @@ class TaskStore:
             return self._all()
 
     @staticmethod
-    def blocks_map(tasks: "list[Task]") -> dict[str, list[str]]:
+    def blocks_map(tasks: builtins.list[Task]) -> dict[str, builtins.list[str]]:
         """反向依賴：任務 id -> 被它擋住的任務 id（也就是 blockedBy 裡列了它的任務）。算出來的，不存檔。"""
-        out: dict[str, list[str]] = {t.id: [] for t in tasks}
+        out: dict[str, builtins.list[str]] = {t.id: [] for t in tasks}
         for t in tasks:
             for b in t.blockedBy:
                 out.setdefault(b, []).append(t.id)
         return out
 
-    def blocks(self, task_id: str) -> list[str]:
+    def blocks(self, task_id: str) -> builtins.list[str]:
         return self.blocks_map(self.list()).get(str(task_id).strip().lstrip("#"), [])
 
     def render(self) -> str:

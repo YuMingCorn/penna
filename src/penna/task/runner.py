@@ -65,7 +65,7 @@ class BackgroundTaskRunner:
         self._ids = itertools.count(1)
         self._records: dict[str, TaskRecord] = {}
         self._factories: dict[str, CoroFactory] = {}
-        self._tasks: dict[str, asyncio.Task] = {}
+        self._tasks: dict[str, asyncio.Task[Any]] = {}
         self._finished: dict[str, asyncio.Event] = {}
         self._notices: dict[str, list[str]] = {}
         self._session_log_by_task_id: dict[str, Callable[..., None]] = {}
@@ -157,7 +157,11 @@ class BackgroundTaskRunner:
         self._transition(rec, "running")
         factory = self._factories.pop(rec.id)
         task = asyncio.ensure_future(self._run(rec, factory))
-        task.add_done_callback(lambda _t, r=rec: self._on_task_done(r))
+
+        def _done(_t: asyncio.Task[Any], r: TaskRecord = rec) -> None:
+            self._on_task_done(r)
+
+        task.add_done_callback(_done)
         self._tasks[rec.id] = task
         return rec
 
@@ -192,7 +196,7 @@ class BackgroundTaskRunner:
         return rec
 
     @staticmethod
-    def _transition(rec: TaskRecord, new: str) -> None:
+    def _transition(rec: TaskRecord, new: TaskState) -> None:
         check_transition(rec.state, new)
         rec.state = new
         now = time.time()

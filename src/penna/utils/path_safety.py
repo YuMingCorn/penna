@@ -3,7 +3,13 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Awaitable, Callable
 from pathlib import Path
+from typing import Any, TypeVar
+
+_Args = TypeVar("_Args")
+_Ctx = TypeVar("_Ctx")
+_Res = TypeVar("_Res")
 
 _WIN_RESERVED_DEVICE_NAMES = frozenset({
     "con", "prn", "aux", "nul",
@@ -71,8 +77,8 @@ def rel_path(workdir: Path, p: Path) -> str:
         return p.as_posix()
 
 
-def async_handler(fn):
-    async def run(args, ctx):
+def async_handler(fn: Callable[[_Args, _Ctx], _Res]) -> Callable[[_Args, _Ctx], Awaitable[_Res]]:
+    async def run(args: _Args, ctx: _Ctx) -> _Res:
         import asyncio
 
         return await asyncio.to_thread(fn, args, ctx)
@@ -80,7 +86,7 @@ def async_handler(fn):
     return run
 
 
-def clear_readonly(func, path: str, exc) -> None:
+def clear_readonly(func: Callable[..., Any], path: str, exc: Any) -> None:
     import stat
 
     if func not in (os.unlink, os.remove, os.rmdir):

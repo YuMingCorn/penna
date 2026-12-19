@@ -187,16 +187,17 @@ def _windows_rss_and_handles() -> tuple[int | None, int | None]:
 
 def _posix_rss_and_handles() -> tuple[int | None, int | None]:
     rss: int | None = None
-    try:
-        pages = Path("/proc/self/statm").read_text(encoding="utf-8").split()
-        rss = int(pages[1]) * os.sysconf("SC_PAGE_SIZE")
-    except (OSError, ValueError, IndexError):
+    if sys.platform != "win32":
         try:
-            import resource
-            peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-            rss = peak if sys.platform == "darwin" else peak * 1024
-        except (ImportError, OSError):
-            rss = None
+            pages = Path("/proc/self/statm").read_text(encoding="utf-8").split()
+            rss = int(pages[1]) * os.sysconf("SC_PAGE_SIZE")
+        except (OSError, ValueError, IndexError):
+            try:
+                import resource
+                peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+                rss = peak if sys.platform == "darwin" else peak * 1024
+            except (ImportError, OSError):
+                rss = None
     handles: int | None = None
     for fd_dir in ("/proc/self/fd", "/dev/fd"):
         try:

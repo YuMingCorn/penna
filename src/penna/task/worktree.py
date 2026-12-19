@@ -40,7 +40,7 @@ class WorktreeManager:
         self.workdir = Path(workdir).resolve()
         self.git_cmd = git
 
-    def _git(self, *args: str, cwd: Path | None = None, check: bool = True) -> subprocess.CompletedProcess:
+    def _git(self, *args: str, cwd: Path | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
         try:
             p = subprocess.run([self.git_cmd, *args], cwd=str(cwd or self.workdir), capture_output=True,
                                text=True, encoding="utf-8", errors="replace", timeout=120)
