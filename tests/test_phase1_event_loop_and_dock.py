@@ -91,7 +91,7 @@ async def test_event_loop_responsiveness_under_six_concurrent_subagents(tmp_path
             yield ev.StreamDone(finish_reason="stop")
 
     model = _BurstSubagentModel()
-    session = Session.create(tmp_path, persist=True)
+    session = Session.create(tmp_path, persist=True, trace_enabled=True)
     trace = Trace.for_session(session)
     assert trace is not None
 

@@ -306,6 +306,8 @@ class Trace:
             self._pending_cond.notify_all()
             t = self._writer_thread
             self._writer_thread = None
+        if _OPEN.get(self.root) is self:
+            _OPEN.pop(self.root, None)
         if t is not None and t is not threading.current_thread():
             t.join(timeout=min(1.0, max(0.0, timeout)))
 
@@ -334,7 +336,7 @@ class Trace:
         run_id = str(session.id).split(".")[0]
         root = Path(session.traces_root) / run_id
         t = _OPEN.get(root)
-        if t is None:
+        if t is None or t._closed:
             t = _OPEN[root] = cls(root)
             t._open(session)
         return t
@@ -475,6 +477,65 @@ class Trace:
         except (OSError, ValueError) as e:
             self._fail(e)
         return seq
+
+    def request(
+        self,
+        *,
+        agent: str,
+        parent_agent: str = "",
+        parent_tool_call_id: str = "",
+        **fields: Any,
+    ) -> int:
+        """Record a `request` event; emit parent linkage keys only when non-empty."""
+        payload: dict[str, Any] = {"agent": agent, **fields}
+        if parent_agent:
+            payload["parent_agent"] = parent_agent
+        if parent_tool_call_id:
+            payload["parent_tool_call_id"] = parent_tool_call_id
+        return self.record("request", **payload)
+
+    def model_call(
+        self,
+        *,
+        agent: str,
+        role: str,
+        parent_agent: str = "",
+        parent_tool_call_id: str = "",
+        tito: dict[str, Any] | None = None,
+        **fields: Any,
+    ) -> int:
+        """Record a `model_call` event; emit parent linkage and `tito` only when present."""
+        payload: dict[str, Any] = {"agent": agent, "role": role, **fields}
+        if parent_agent:
+            payload["parent_agent"] = parent_agent
+        if parent_tool_call_id:
+            payload["parent_tool_call_id"] = parent_tool_call_id
+        if tito:
+            clean_tito = {
+                k: tito[k]
+                for k in ("prompt_token_ids", "completion_token_ids", "logprobs")
+                if k in tito and tito[k] is not None
+            }
+            if clean_tito:
+                payload["tito"] = clean_tito
+        return self.record("model_call", **payload)
+
+    def record_verifier_signal(
+        self,
+        passed: bool | None,
+        score: float | None = None,
+        source: str = "",
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        """Record a verifier / reward signal event to `events.jsonl`."""
+        payload: dict[str, Any] = {"passed": passed}
+        if score is not None:
+            payload["score"] = score
+        if source:
+            payload["source"] = source
+        if details is not None:
+            payload["details"] = details
+        self.record("verifier_signal", **payload)
 
     def event(self, event: Any) -> None:
         d = event.to_dict()
@@ -633,7 +694,10 @@ def model_label(model: Any) -> dict[str, Any]:
 
 async def trace_stream(trace: Trace, stream: AsyncIterator[Any], *, agent: str, role: str, model: Any,
                        messages: list[dict[str, Any]], tools: list[dict[str, Any]], full_request: bool,
-                       served: dict[str, Any] | None = None) -> AsyncIterator[Any]:
+                       served: dict[str, Any] | None = None,
+                       parent_agent: str = "",
+                       parent_tool_call_id: str = "",
+                       tito: dict[str, Any] | None = None) -> AsyncIterator[Any]:
     from . import events as ev
     sent: dict[str, Any] = {}
     if not full_request:
@@ -695,7 +759,17 @@ async def trace_stream(trace: Trace, stream: AsyncIterator[Any], *, agent: str, 
         fields.update(sent)
         if not full_request:
             fields["response_sha"] = trace.response(_response_message("".join(text), "".join(reasoning), calls))
-        trace.record("model_call", **fields)
+        effective_tito = tito if tito is not None else (served.get("tito") if served else None)
+        call_agent = str(fields.pop("agent", agent))
+        call_role = str(fields.pop("role", role))
+        trace.model_call(
+            agent=call_agent,
+            role=call_role,
+            parent_agent=parent_agent,
+            parent_tool_call_id=parent_tool_call_id,
+            tito=effective_tito,
+            **fields,
+        )
         if non_cancel_error:
             trace.flush(timeout=2.0)
 

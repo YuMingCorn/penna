@@ -532,6 +532,7 @@ _ENV_NAMES = {
     "compaction_strategy": "AGENT_COMPACTION_STRATEGY", "compact_precompute_ratio": "AGENT_COMPACT_PRECOMPUTE_RATIO",
     "compact_swap_cap_tokens": "AGENT_COMPACT_SWAP_CAP_TOKENS", "compact_shard_min_tokens": "AGENT_COMPACT_SHARD_MIN_TOKENS",
     "compact_user_messages_budget": "AGENT_COMPACT_USER_MESSAGES_BUDGET",
+    "trace_enabled": "PENNA_TRACE",
     "trace_dir": "AGENT_TRACE_DIR",
     "show_turn_telemetry": "AGENT_SHOW_TURN_TELEMETRY",
     "thinking_display": "AGENT_THINKING_DISPLAY",
@@ -565,6 +566,7 @@ class Config:
     max_query_tokens: int = 0
     instruction_max_chars: int = 12_000
     task_list: str = "default"
+    trace_enabled: bool = False
     trace_dir: str = "user"
     show_turn_telemetry: bool = False
     thinking_display: str = "collapsed"
@@ -921,6 +923,7 @@ CONFIG_SPECS: dict[str, ConfigSpec] = {key: spec for key, spec in [
     _spec("llm_judges_enabled", "bool", "是否讓模型協助權限判斷與 prompt hook（預設關，僅使用者設定可開）"),
     _spec("theme", "str", "終端機配色主題（存於使用者設定，環境變數 PENNA_THEME 優先）",
           choices=THEME_NAMES, optional=True),
+    _spec("trace_enabled", "bool", "開啟 Execution Trace 錄製（預設關閉，寫入 user 端 traces 目錄）"),
     _spec("trace_dir", "str", "執行紀錄位置：user（家目錄）或 project（專案目錄，下個對話生效）", choices=TRACE_DIR_CHOICES),
     _spec("show_turn_telemetry", "bool", "每輪回覆上方顯示耗時與 token 數（預設關）"),
     _spec("thinking_display", "str",
@@ -958,7 +961,7 @@ def config_value(cfg: Any, key: str) -> Any:
 # 設定鍵 → 環境變數與讀法。優先順序本身在 config/sources.py（resolve）；這裡只回答「這個鍵有哪些來源可以給值」。
 
 FLAG_NAMES: dict[str, str] = {"base_url": "--base-url", "model": "--model", "api_key": "--api-key",
-                              "effort": "--effort", "permission_mode": "--mode"}
+                              "effort": "--effort", "permission_mode": "--mode", "trace_enabled": "--trace"}
 _NOT_CONFIG_FIELDS = ("model_profile", "disable_auto_memory", "max_concurrent_model_calls")   # 另外處理的來源鍵
 
 
@@ -1049,7 +1052,34 @@ def _build_setting_defs() -> dict[str, SettingDef]:
 
 SETTING_DEFS: dict[str, SettingDef] = _build_setting_defs()
 SETTING_KEYS: tuple[str, ...] = tuple(dict.fromkeys([*SETTING_DEFS, *CONFIG_SPECS]))     # CONFIG_SPECS 的 theme 只有設定檔
-SETTING_ENV_NAMES = frozenset(d.env for d in SETTING_DEFS.values())
+SETTING_ENV_NAMES = frozenset(d.env for d in SETTING_DEFS.values()) | {"AGENT_TRACE"}
+
+
+def _with_trace_env_alias(inputs: SourceInputs) -> SourceInputs:
+    def _alias(mapping: Mapping[str, str]) -> dict[str, str] | None:
+        if "AGENT_TRACE" not in mapping or str(mapping.get("PENNA_TRACE") or "").strip():
+            return None
+        out = dict(mapping)
+        out["PENNA_TRACE"] = mapping["AGENT_TRACE"]
+        return out
+
+    new_real = _alias(inputs.real_env)
+    new_dotenv: list[DotenvFile] = []
+    dotenv_changed = False
+    for f in inputs.dotenv:
+        aliased = _alias(f.values)
+        if aliased is not None:
+            dotenv_changed = True
+            new_dotenv.append(DotenvFile(f.source, f.path, aliased))
+        else:
+            new_dotenv.append(f)
+    if new_real is None and not dotenv_changed:
+        return inputs
+    return SourceInputs(
+        real_env=new_real if new_real is not None else inputs.real_env,
+        dotenv=tuple(new_dotenv) if dotenv_changed else inputs.dotenv,
+        flags=inputs.flags,
+    )
 
 
 def _is_cloud_provider(provider: Resolved) -> bool:
@@ -1060,7 +1090,7 @@ def resolve_config_settings(inputs: SourceInputs, layers: Mapping[str, Mapping[s
                             generated: Collection[str] = ()) -> dict[str, Resolved]:
     """One `Resolved` record (value, Effective Source, Shadowed Values) per setting key. `generated` = the setting
     keys whose User Scope value is a Generated Default (`Settings.generated_settings()`)."""
-    return resolve_settings(SETTING_DEFS, SETTING_KEYS, inputs, layers, FLAG_NAMES, _is_cloud_provider,
+    return resolve_settings(SETTING_DEFS, SETTING_KEYS, _with_trace_env_alias(inputs), layers, FLAG_NAMES, _is_cloud_provider,
                             generated=generated)
 
 
@@ -1082,6 +1112,8 @@ def flags_from_args(args: Any) -> dict[str, Any]:
         flags["effort"] = CONFIG_SPECS["effort"].coerce(args.effort)
     if args.mode:
         flags["permission_mode"] = args.mode
+    if getattr(args, "trace", False):
+        flags["trace_enabled"] = True
     return flags
 
 

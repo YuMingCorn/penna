@@ -192,6 +192,14 @@ _Avoid_: Transcript replay
 The ordered sequence of user, assistant, and tool messages belonging to a single session.
 _Avoid_: Input history, prompt recall
 
+**Execution Trace**:
+An opt-in, lossless execution log stored per user workspace that captures full prompts, tool schemas, raw tool outputs, model calls, compaction boundaries, and **Subagent** links separately from the always-on session recovery log.
+_Avoid_: Session WAL, debug log, training dataset
+
+**Training Trajectory**:
+A secret-redacted downstream projection exported from an **Execution Trace** into a standardized training format, either filtered linear SFT chat records or full multi-turn ATIF rollouts for RL and evaluation.
+_Avoid_: Raw trace dump, chat transcript
+
 **Context Pointer**:
 A compact structured reference placed in **Conversation History** when a tool output or message span is truncated or compacted, pointing to its persisted full content on disk with span metadata and a brief preview for on-demand retrieval.
 _Avoid_: Bare ellipsis, dead placeholder, lossy truncation notice

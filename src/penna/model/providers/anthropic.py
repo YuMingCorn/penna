@@ -479,8 +479,9 @@ class _Reader:
             raise ModelHTTPError(0, "Anthropic 的串流在 message_stop 之前就中斷了，回應不完整（連線被切斷）。")
         out: list[Event] = []
         reason = self.stop_reason
+        if reason:
+            out.append(StreamDone(finish_reason=reason))   # 摘要請求靠 max_tokens 知道回覆被截斷（主迴圈只認 length，不會重複提示）
         if reason == "max_tokens":
-            out.append(StreamDone(finish_reason="max_tokens"))   # 摘要請求靠它知道回覆被截斷（主迴圈只認 length，不會重複提示）
             out.append(Notice(text="Claude 的回應達到 max_tokens 上限而被截斷；可以在設定調高 max_tokens。"))
         elif reason == "model_context_window_exceeded":
             out.append(Notice(text="輸入加輸出超過模型的上下文視窗，回應被中止；請壓縮對話後再試。"))

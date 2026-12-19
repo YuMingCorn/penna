@@ -71,8 +71,9 @@ def _subcommand_help_text(name: str) -> str:
         )
     if name == "trace":
         return (
-            "用法：penna trace export <目錄> -o <out.jsonl> [--agents lead|all] [--include-errors]\n\n"
-            "說明：將對話與模型呼叫 trace 匯出為訓練用 JSONL。\n"
+            "用法：penna trace export <目錄> -o <out.jsonl> [--agents lead|all] [--include-errors] "
+            "[--format sft|atif] [--no-redact]\n\n"
+            "說明：將對話與模型呼叫 trace 匯出為訓練用 JSONL（SFT 或 ATIF）。\n"
         )
     return ""
 
@@ -212,6 +213,8 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--trust", action="store_true", help="直接信任目標工作目錄（非互動模式與 CI 使用）")
     p.add_argument("--allow-memory-write", action="store_true",
                    help="允許 -p 單次列印模式寫入或刪除受信任專案記憶（預設為嚴格唯讀）")
+    p.add_argument("--trace", action="store_true",
+                   help="開啟本次對話的 Execution Trace 錄製（預設關閉，寫入 user 端 traces 目錄）")
     sub_idx = _find_subcommand_index(raw)
     if sub_idx is not None:
         sub_name = raw[sub_idx].lower()

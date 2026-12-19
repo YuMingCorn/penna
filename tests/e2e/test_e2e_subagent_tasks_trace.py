@@ -900,7 +900,7 @@ def test_monitor_tool_start_attach_and_validation(tmp_path: Path, case: str):
 def test_trace_directory_structure_and_artifacts_complete(tmp_path: Path, case: str):
     work = write_files(tmp_path / "work", {"sample.txt": "TRACE-SAMPLE-CONTENT\n"})
     home = tmp_path / "home"
-    env = {"AGENT_TRACE_DIR": "project"} if case == "project_trace_dir_layout" else None
+    env = {"AGENT_TRACE_DIR": "project", "PENNA_TRACE": "1"} if case == "project_trace_dir_layout" else {"PENNA_TRACE": "1"}
 
     res, _ = run_script(work, [use("Read", {"file_path": "sample.txt"}), say("DONE")], "trace test", home=home, env=env)
     assert res.ok, res.describe()
@@ -936,7 +936,7 @@ def test_trace_directory_structure_and_artifacts_complete(tmp_path: Path, case: 
 def test_trace_export_cli_single_run_and_parent_traces_dir(tmp_path: Path, case: str):
     work = write_files(tmp_path / "work", {"a.txt": "hello\n"})
     home = tmp_path / "home"
-    env = {"AGENT_TRACE_DIR": "project"}
+    env = {"AGENT_TRACE_DIR": "project", "PENNA_TRACE": "1"}
 
     if case == "export_missing_dir_exits_1":
         out = tmp_path / "out.jsonl"
@@ -1000,7 +1000,7 @@ def test_trace_export_cli_single_run_and_parent_traces_dir(tmp_path: Path, case:
 def test_trace_export_corrupted_tail_and_unicode_resilience(tmp_path: Path, case: str):
     work = write_files(tmp_path / "work", {"u.txt": "line\n"})
     home = tmp_path / "home"
-    env = {"AGENT_TRACE_DIR": "project"}
+    env = {"AGENT_TRACE_DIR": "project", "PENNA_TRACE": "1"}
 
     if case == "corrupted_tail_skipped":
         assert run_script(work, [say("CLEAN")], "hello", home=home, env=env)[0].ok
@@ -1052,7 +1052,7 @@ def test_trace_events_record_skills_hooks_tasks_and_checkpoints(tmp_path: Path, 
         },
     )
     home = tmp_path / "home"
-    env = {"AGENT_TRACE_DIR": "project"}
+    env = {"AGENT_TRACE_DIR": "project", "PENNA_TRACE": "1"}
 
     if case == "skill_loaded_in_trace":
         assert run_script(work, [say("OK")], "/tskill go", home=home, env=env)[0].ok

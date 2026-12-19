@@ -10,7 +10,7 @@ import time
 import uuid
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
-from functools import cached_property, lru_cache
+from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterator, Literal, cast
 
@@ -398,13 +398,18 @@ def _unanswered(messages: list[dict[str, Any]]) -> list[tuple[str, str]]:
 
 class Session:
     def __init__(self, path: Path, messages: list[dict[str, Any]] | None = None, persist: bool = True,
-                 workdir: Path | None = None, traces_root: Path | None = None):
+                 workdir: Path | None = None, traces_root: Path | None = None,
+                 trace_enabled: bool = False):
         self.path = path
         self.id = path.stem
         self.workdir = workdir
         self.traces_root = traces_root if traces_root is not None else path.parent / "traces"
         self.messages: list[dict[str, Any]] = messages or []
         self.persist = persist
+        self.trace_enabled: bool = bool(trace_enabled)
+        self._trace: Trace | None = None
+        if self.persist and self.trace_enabled:
+            self._trace = cast("Trace | None", trace_for_session(self))
         self.recovery = Recovery()
         self._read_only: dict[str, bool] = {}
         self._cancelled: set[str] = set()
@@ -430,10 +435,11 @@ class Session:
         return tuple(self._branch_cuts)
 
     @classmethod
-    def create(cls, workdir: Path, persist: bool = True, traces_root: Path | None = None) -> "Session":
+    def create(cls, workdir: Path, persist: bool = True, traces_root: Path | None = None,
+               trace_enabled: bool = False) -> "Session":
         sid = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
         return cls(sessions_dir(workdir) / f"{sid}.jsonl", persist=persist, workdir=Path(workdir),
-                   traces_root=traces_root)
+                   traces_root=traces_root, trace_enabled=trace_enabled)
 
     @classmethod
     def _replay(cls, path: Path, warnings: list[str]) -> "Session":
@@ -475,13 +481,16 @@ class Session:
 
     @classmethod
     def _load_unlocked(cls, workdir: Path, path: Path, traces_root: Path | None,
-                     warnings: list[str], *, read_only: bool = False) -> "Session":
+                     warnings: list[str], *, read_only: bool = False,
+                     trace_enabled: bool = False) -> "Session":
         s = cls._replay(path, warnings)
         s.workdir = Path(workdir)
         if traces_root is not None:
             s.traces_root = traces_root
         if read_only:
             s.persist = False
+        if trace_enabled and s.persist:
+            s.enable_trace()
         unfinished = s.repair()
         cut_off = s._request_unfinished and bool(s.messages)
         if cut_off:
@@ -497,7 +506,8 @@ class Session:
         return s
 
     @classmethod
-    def load(cls, workdir: Path, session_id: str, traces_root: Path | None = None) -> "Session":
+    def load(cls, workdir: Path, session_id: str, traces_root: Path | None = None,
+             trace_enabled: bool = False) -> "Session":
         stem = session_id.removesuffix(".jsonl")
         if not stem or "/" in stem or "\\" in stem or ".." in stem or "\x00" in stem or ":" in stem:
             raise FileNotFoundError(f"無效的對話存檔編號：{session_id!r}")
@@ -510,13 +520,15 @@ class Session:
         warnings: list[str] = []
         try:
             with _session_file_lock(path):
-                return cls._load_unlocked(workdir, path, traces_root, warnings)
+                return cls._load_unlocked(workdir, path, traces_root, warnings, trace_enabled=trace_enabled)
         except OSError as exc:
             warnings.append(f"{path.name}：無法取得存檔鎖定（{exc.strerror or type(exc).__name__}），改以唯讀模式載入。")
-            return cls._load_unlocked(workdir, path, traces_root, warnings, read_only=True)
+            return cls._load_unlocked(workdir, path, traces_root, warnings, read_only=True,
+                                      trace_enabled=trace_enabled)
 
     @classmethod
-    def latest(cls, workdir: Path, traces_root: Path | None = None) -> "Session":
+    def latest(cls, workdir: Path, traces_root: Path | None = None,
+               trace_enabled: bool = False) -> "Session":
         try:
             candidates = [(p.stat().st_mtime, p) for p in sessions_dir(workdir).glob("*.jsonl")
                           if not is_subagent_session(p)]
@@ -525,7 +537,7 @@ class Session:
         if not candidates:
             raise FileNotFoundError("這個工作目錄還沒有對話存檔")
         candidates.sort(key=lambda item: item[0])
-        return cls.load(workdir, candidates[-1][1].stem, traces_root)
+        return cls.load(workdir, candidates[-1][1].stem, traces_root, trace_enabled=trace_enabled)
 
     def _apply(self, rec: dict[str, Any]) -> None:
         kind = rec.get("kind")
@@ -792,9 +804,27 @@ class Session:
         if updates:
             self._commit({"kind": "clear_outputs", "updates": list(updates)})
 
-    @cached_property
+    @property
     def trace(self) -> Trace | None:
-        return cast("Trace | None", trace_for_session(self))
+        return self._trace
+
+    def enable_trace(self) -> Trace | None:
+        """Enable and attach Execution Trace for this session (idempotent; no-op when persist=False)."""
+        if not self.persist:
+            return None
+        if self._trace is not None:
+            self.trace_enabled = True
+            return self._trace
+        self.trace_enabled = True
+        self._trace = cast("Trace | None", trace_for_session(self))
+        return self._trace
+
+    def disable_trace(self) -> None:
+        """Flush, close, and detach Execution Trace from this session (idempotent)."""
+        trace, self._trace = self._trace, None
+        self.trace_enabled = False
+        if trace is not None:
+            trace.close(timeout=5.0)
 
     def record(self, event: Event, *, trace: bool = True) -> None:
         if not event.is_delta:

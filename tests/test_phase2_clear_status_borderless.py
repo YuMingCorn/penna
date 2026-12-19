@@ -84,7 +84,7 @@ async def test_phase2_clear_optimistic_ttfp_under_100ms_defers_sidecar_and_memor
     (mem_dir / "MEMORY.md").write_text("\n".join(index_lines) + "\n", encoding="utf-8")
     rehash_store(store)
 
-    session = Session.create(workdir, persist=True)
+    session = Session.create(workdir, persist=True, trace_enabled=True)
     trace = Trace.for_session(session)
     assert trace is not None
     session.append({"role": "user", "content": "remember deployment details"})

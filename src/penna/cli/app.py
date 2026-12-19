@@ -202,13 +202,15 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
     perms.classifier_retry_after = cfg.classifier_retry_after
     for line in migrate_legacy_project_folders(cfg.workdir):     # 要在第一次用到新鍵的資料夾之前
         console.print(Text(line, style="yellow"), soft_wrap=True)
+    if getattr(args, "trace", False):
+        cfg.trace_enabled = True
     trace_root = traces_root(cfg.workdir, cfg.trace_dir)
     if args.resume:
-        session = Session.load(cfg.workdir, args.resume, trace_root)
+        session = Session.load(cfg.workdir, args.resume, trace_root, trace_enabled=cfg.trace_enabled)
     elif args.cont:
-        session = Session.latest(cfg.workdir, trace_root)
+        session = Session.latest(cfg.workdir, trace_root, trace_enabled=cfg.trace_enabled)
     else:
-        session = Session.create(cfg.workdir, traces_root=trace_root)
+        session = Session.create(cfg.workdir, traces_root=trace_root, trace_enabled=cfg.trace_enabled)
     run_config = RunConfig(mode=mode, max_turns=cfg.max_turns, compaction=compaction_for(cfg), language=cfg.language,
                            guards=profile_guards(cfg), memory_select=cfg.memory_select,
                            memory_recall=cfg.memory_recall,

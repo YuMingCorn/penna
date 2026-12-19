@@ -495,6 +495,8 @@ class AgentScope:
     include_skills: bool = _policy(Inherit.DERIVE, default=True)
     include_memory: bool = _policy(Inherit.DERIVE, default=True)
     inherited_static_prefix: tuple[Block, ...] | None = _policy(Inherit.DERIVE, default=None)
+    parent_agent: str = _policy(Inherit.DERIVE, default="")
+    parent_tool_call_id: str = _policy(Inherit.DERIVE, default="")
 
     @property
     def is_lead(self) -> bool:
@@ -515,6 +517,8 @@ class ChildSpec:
     include_skills: bool = True
     include_memory: bool = True
     inherited_static_prefix: tuple[Block, ...] | None = None
+    parent_agent: str = ""
+    parent_tool_call_id: str = ""
 
 
 # 系統提示會顯示的 RunConfig 欄位：回覆語言。換了值就要重組系統提示（Agent.reconfigure）；
@@ -571,6 +575,8 @@ SCOPE_DERIVATIONS: Mapping[str, Derivation] = MappingProxyType({
     "include_skills": lambda parent, spec: spec.include_skills,
     "include_memory": lambda parent, spec: spec.include_memory,
     "inherited_static_prefix": lambda parent, spec: spec.inherited_static_prefix,
+    "parent_agent": lambda parent, spec: spec.parent_agent or parent.scope.name,
+    "parent_tool_call_id": lambda parent, spec: spec.parent_tool_call_id,
 })
 
 D = TypeVar("D", bound="DataclassInstance")
@@ -641,7 +647,8 @@ def new_subagent_run_limits(config: RunConfig, parent_run: RunLimits, window_tok
 def child_session(parent: Session, name: str) -> Session:
     from ..context.session import Session
     return Session(parent.path.with_name(f"{parent.id}.{name}.jsonl"), persist=parent.persist,
-                   workdir=parent.workdir, traces_root=parent.traces_root)
+                   workdir=parent.workdir, traces_root=parent.traces_root,
+                   trace_enabled=bool(parent.trace))
 
 
 @dataclass(eq=False)
@@ -1013,7 +1020,8 @@ class Agent:
                     exclude_tools: Collection[str] = (), session: Session | None = None, mode: str | None = None,
                     max_turns: int | None = None, system_prompt_extra: str = "", can_ask: bool = True,
                     workdir: Path | None = None, include_skills: bool = True, include_memory: bool = True,
-                    inherit_static_prefix: bool = False) -> Agent:
+                    inherit_static_prefix: bool = False, parent_agent: str = "",
+                    parent_tool_call_id: str = "") -> Agent:
         if tools is None:
             if exclude_tools:
                 from ..tools import ToolRegistry
@@ -1043,7 +1051,9 @@ class Agent:
                          system_prompt_extra=system_prompt_extra, can_ask=can_ask,
                          workdir=Path(workdir).resolve() if workdir is not None else None,
                          include_skills=include_skills, include_memory=include_memory,
-                         inherited_static_prefix=inherited_prefix)
+                         inherited_static_prefix=inherited_prefix,
+                         parent_agent=parent_agent or self.scope.name,
+                         parent_tool_call_id=parent_tool_call_id)
         return Agent(config=derive(RunConfig, self.config, CONFIG_DERIVATIONS, self, spec), services=self.services,
                      scope=derive(AgentScope, self.scope, SCOPE_DERIVATIONS, self, spec))
 

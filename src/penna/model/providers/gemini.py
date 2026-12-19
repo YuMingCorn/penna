@@ -378,3 +378,5 @@ class GeminiModel(ProviderModel):
             yield StreamDone(finish_reason="max_tokens")   # 摘要請求靠它知道回覆被截斷（主迴圈只認 length，不會重複提示）
             yield Notice(text=f"Gemini 的輸出達到長度上限（finishReason={finish}），回答可能被截斷。"
                               "思考用掉的 token 也算在上限內。")
+        elif finish:
+            yield StreamDone(finish_reason=finish)

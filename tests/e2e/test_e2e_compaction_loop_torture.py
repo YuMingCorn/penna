@@ -325,7 +325,7 @@ def test_e2e_layer1_cleared_non_read_emits_trace_tool_output_pointer(
         say("CLEARED_NON_READ_OK"),
     ]
     with ScriptedModelServer(script, context_window=25_000) as server:
-        res = run_penna(work, server, f"clear {case_id}", "--mode", "bypassPermissions", home=home)
+        res = run_penna(work, server, f"clear {case_id}", "--mode", "bypassPermissions", "--trace", home=home)
 
     assert res.ok, res.describe()
     tool_msgs = [message_text(m) for m in server.requests[2].messages if m.get("role") == "tool"]
@@ -402,7 +402,7 @@ def test_e2e_model_follows_context_pointer_with_read_and_grep(
 
     mode = "default" if "default_mode" in case_id else "bypassPermissions"
     with DynamicTurnServer(responder, context_window=25_000) as server:
-        res = run_penna(work, server, f"follow pointer {case_id}", "--mode", mode, home=home)
+        res = run_penna(work, server, f"follow pointer {case_id}", "--mode", mode, "--trace", home=home)
 
     assert res.ok, res.describe()
     assert f"RECOVERED:{needle}" in res.final_text
@@ -478,7 +478,7 @@ def test_e2e_oversized_tool_output_spills_to_trace_with_context_pointer(
         turn = use("Grep", {"pattern": "HIT"})
 
     with ScriptedModelServer([turn, say("SPILL_OK")]) as server:
-        res = run_penna(work, server, "produce oversized output", "--mode", "bypassPermissions", home=home)
+        res = run_penna(work, server, "produce oversized output", "--mode", "bypassPermissions", "--trace", home=home)
 
     assert res.ok, res.describe()
     [tr] = res.tool_results(tool_name)
