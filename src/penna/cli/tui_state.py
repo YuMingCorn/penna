@@ -202,3 +202,14 @@ class AppStateStore:
         if self._listener is not None:
             self._listener()
         return nxt
+
+
+@dataclass
+class Choice:
+    key: str
+    label: str
+    description: str = ""
+    value: str | None = None
+
+    def resolved_value(self) -> str:
+        return self.key if self.value is None else self.value

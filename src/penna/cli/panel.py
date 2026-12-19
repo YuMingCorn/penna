@@ -12,23 +12,16 @@ from ..config.defaults import int_constant
 from ..context.config import USER_SCOPE_KEYS, mask_url_password
 from ..model.pool import VALID_ROLES
 from .keymap import (CURSOR_MARK, add_edit_bindings, add_ignore_alt_chords, delete_selection, paste_as_one_line,
-                     selection_span, with_caret)
+                     selection_span)
+from .panel_common import (DIM, ERROR, MUTED, NAV_CHAR_KEYS, OK, PICK_CHAR_KEYS, PROBING, UI_SCOPE_CYCLE, UNPROBED,
+                           WARN, Fragments, clip, config_fingerprint, cursor_view, cwidth as _cwidth, fit,
+                           probe_detail, probe_status, selected_view)
 from .slider import (CUSTOM_SENTINEL, SliderSpec, render_slider_bar, slider_index, slider_value_label,
                      step_slider)
 from .theme import current_theme, no_color_enabled
 
-
-def _cwidth(text: str) -> int:
-    from prompt_toolkit.utils import get_cwidth
-
-    return get_cwidth(text)
-
-Fragments = list[tuple[str, str]]
 TABS = ("Status", "Config", "Models", "Usage", "Stats", "Constants")
 TAB_LABELS = {"Status": "狀態", "Config": "設定", "Models": "模型", "Usage": "用量", "Stats": "統計", "Constants": "常數"}
-UI_SCOPE_CYCLE = ("user", "project")
-NAV_CHAR_KEYS: dict[str, str] = {"j": "down", "k": "up", "g": "home", "G": "end"}
-PICK_CHAR_KEYS: dict[str, str] = {"h": "left", "l": "right", "j": "down", "k": "up"}
 HINT_VIEW = "←/→ 或 Tab 切換分頁 · ↑/↓/j/k 捲動 · g/G 頂端/尾端 · Esc/q 關閉"
 HINT_CONFIG = "↑/↓/j/k 選擇 · Enter 修改（開關直接切換）· ←/→ 切換分頁 · Esc/q 關閉"
 HINT_EDIT = "輸入新值後按 Enter 儲存 · Esc 取消 · 可選的設定留空＝清除"
@@ -40,10 +33,6 @@ HINT_SCOPE = "Enter 選擇寫入範圍 · ←/→ 分頁 · Esc/q 關閉"
 HINT_MODELS_NODES = "↑/↓/j/k 移動 · a 新增 · e/Enter 編輯 · d 刪除 · p 探測 · P 全部探測 · ←/→ 分頁 · Esc/q 關閉"
 HINT_MODELS_ROLES = "↑/↓/j/k 移動 · Enter 選取並立即儲存 · a 新增 · ←/→ 分頁 · Esc/q 關閉"
 HINT_MODELS_SCOPE = HINT_SCOPE
-DIM, MUTED = "fg:#6b7280", "fg:#9ca3af"
-ERROR, OK, WARN = "fg:#ef4444", "fg:#22c55e", "fg:#eab308"
-UNPROBED = "未探測"
-PROBING = "探測中…"
 UNASSIGNED = "未指派"
 AUTO_ROUTE_LABEL = "自動 (tier1→tier2)"
 MODEL_SCOPE_ROW = "寫入範圍"
@@ -86,48 +75,6 @@ class ModelsCallbacks:
     loop: asyncio.AbstractEventLoop | None = None
     default_scope: str = "user"
     model_pool: Any = None
-
-
-def probe_status(info: Any) -> str:
-    """Format a probe result into status text without ever faking `OK (0ms)`."""
-    if info is None:
-        return UNPROBED
-    if getattr(info, "healthy", False):
-        latency = getattr(info, "latency_ms", None)
-        if isinstance(latency, (int, float)) and latency > 0:
-            ms = int(round(latency))
-            return "OK (<1ms)" if ms < 1 else f"OK ({ms}ms)"
-        return "OK"
-    reason = str(getattr(info, "error", "") or "沒有回應").strip()[:40]
-    return f"ERR {reason}"
-
-
-def probe_detail(info: Any) -> str:
-    ctx = f"{info.context_tokens:,} tokens" if getattr(info, "context_tokens", 0) else "視窗未知"
-    raw_models = getattr(info, "models", None) or ()
-    models = ", ".join(raw_models[:3]) + ("…" if len(raw_models) > 3 else "")
-    slots = getattr(info, "slots", None)
-    slot_part = f" · 槽數 {slots}" if isinstance(slots, int) and slots > 0 else ""
-    return f"引擎 {getattr(info, 'dialect', '') or '—'} · {ctx}{slot_part} · 可用模型 {models or '(無)'}"
-
-
-def config_fingerprint(cfg: Any) -> tuple[Any, ...]:
-    """Stable hashable fingerprint of a node configuration for stale async probe rejection."""
-    if cfg is None:
-        return ()
-    return (
-        str(getattr(cfg, "name", "") or ""),
-        str(getattr(cfg, "provider", "") or ""),
-        str(getattr(cfg, "base_url", "") or ""),
-        str(getattr(cfg, "model", "") or ""),
-        str(getattr(cfg, "api_key_env", "") or ""),
-        str(getattr(cfg, "api_key", "") or ""),
-        str(getattr(cfg, "engine", "") or ""),
-        getattr(cfg, "timeout_s", None),
-        int(getattr(cfg, "context_tokens", 0) or 0),
-        getattr(cfg, "max_concurrency", None),
-        str(getattr(cfg, "tier", "") or ""),
-    )
 
 
 def _normalize_initial_status(raw: str) -> str:
@@ -225,21 +172,6 @@ def split_lines(frags: Fragments) -> list[Fragments]:
             if part or (not i and style == CURSOR_MARK):      # 游標標記沒有文字，也要留著
                 lines[-1].append((style, part))
     return lines
-
-
-def fit(text: str, width: int) -> str:
-    if width <= 0:
-        return ""
-    if _cwidth(text) <= width:
-        return text + " " * (width - _cwidth(text))
-    out, used = [], 0
-    for ch in text:
-        w = _cwidth(ch)
-        if used + w > width - 1:
-            break
-        out.append(ch)
-        used += w
-    return "".join(out) + "…" + " " * (width - used - 1)
 
 
 class SettingsPanel:
@@ -1421,72 +1353,6 @@ class SettingsPanel:
             used += _cwidth(label)
         out.append(("", " " * max(0, width - used)))
         return out
-
-
-def clip(frags: Fragments, width: int) -> Fragments:
-    """The fragments cut at `width` cells, so a line never wraps in a narrow terminal."""
-    out: Fragments = []
-    used = 0
-    for style, part in frags:
-        room = width - used
-        if room <= 0:
-            break
-        piece = head_fit(part, room) if _cwidth(part) > room else part
-        out.append((style, piece))
-        used += _cwidth(piece)
-    return out
-
-
-def tail_fit(text: str, width: int) -> str:
-    out, used = [], 0
-    for ch in reversed(text):
-        w = _cwidth(ch)
-        if used + w > width:
-            break
-        out.append(ch)
-        used += w
-    return "".join(reversed(out))
-
-
-def head_fit(text: str, width: int) -> str:
-    out, used = [], 0
-    for ch in text:
-        w = _cwidth(ch)
-        if used + w > width:
-            break
-        out.append(ch)
-        used += w
-    return "".join(out)
-
-
-def cursor_view(text: str, cursor: int, width: int) -> tuple[str, str, str]:
-    cursor = max(0, min(cursor, len(text)))
-    at = text[cursor] if cursor < len(text) else " "
-    room = max(0, width - _cwidth(at))
-    after_all = text[cursor + 1:]
-    before = tail_fit(text[:cursor], room - _cwidth(head_fit(after_all, room // 2)))
-    after = head_fit(after_all, room - _cwidth(before))
-    return before, at, after
-
-
-def selected_view(text: str, span: tuple[int, int], cursor: int, width: int) -> Fragments:
-    """選取中的欄位：選取的部分反白，插入點放 CURSOR_MARK。太長時從選取開頭附近開始顯示，
-    但插入點一定留在畫面內（例如從結尾往回 Shift+Home 選了一長段時，看得到游標所在的那一端）。"""
-    s, e = span
-    cursor = max(0, min(cursor, len(text)))
-    start = max(0, s - max(0, width - _cwidth(text[s:e])))
-    if cursor < start or _cwidth(text[start:cursor]) > width - 1:
-        start = cursor - len(tail_fit(text[:cursor], width - 1))
-    out: Fragments = []
-    used = 0
-    for kind, lo, hi in (("underline", start, max(start, s)), ("reverse", max(start, s), e),
-                         ("underline", max(start, e), len(text))):
-        part = head_fit(text[lo:hi], width - used)
-        if part:
-            out.append((kind, part))
-            used += _cwidth(part)
-    out.append(("", " " * max(0, width - used)))
-    return with_caret(out, cursor - start)
 
 
 def _value_style(r: ConfigRow) -> str:

@@ -564,3 +564,104 @@ def build_context_skill_rows(
             rows.append([Text(f"{indent}... +{overflow} more", style="dim"), Text("", style="dim")])
 
     return rows, hidden_count
+
+
+def project_shell_rows(
+    jobs: Any,
+    now: float,
+    *,
+    dismissed: Any = (),
+    mono_times: dict[str, tuple[float, float | None]] | None = None,
+    wall_now: float | None = None,
+    pause_eviction: bool = False,
+) -> list[Any]:
+    """將 JobManager.jobs 投影為統一底部活動面板的 AgentRow（kind='shell'，long_lived=True）。"""
+    import time
+
+    from ..runtime.agent_registry import DONE, DONE_VISIBLE_S, FAILED, RUNNING, STOPPED, AgentRow
+
+    wnow = time.time() if wall_now is None else wall_now
+    dismissed_set = set(dismissed)
+    out: list[AgentRow] = []
+    for job in sorted(jobs.values(), key=lambda j: getattr(j, "started_at", 0.0)):
+        jid = str(getattr(job, "id", ""))
+        if not jid:
+            continue
+        done = bool(getattr(job, "done", False))
+        if done and jid in dismissed_set:
+            continue
+        started_wall = float(getattr(job, "started_at", wnow) or wnow)
+        finished_wall = getattr(job, "finished_at", None)
+        if mono_times is not None:
+            cached = mono_times.get(jid)
+            if cached is None:
+                start_m = now - max(0.0, wnow - started_wall)
+                fin_m = (
+                    now - max(0.0, wnow - float(finished_wall))
+                    if (done and finished_wall is not None)
+                    else (now if done else None)
+                )
+                mono_times[jid] = (start_m, fin_m)
+            else:
+                start_m, fin_m = cached
+                if done and fin_m is None:
+                    fin_m = (
+                        now - max(0.0, wnow - float(finished_wall))
+                        if finished_wall is not None
+                        else now
+                    )
+                    mono_times[jid] = (start_m, fin_m)
+        else:
+            start_m = now - max(0.0, wnow - started_wall)
+            fin_m = (
+                now - max(0.0, wnow - float(finished_wall))
+                if (done and finished_wall is not None)
+                else (now if done else None)
+            )
+
+        monitor = getattr(job, "monitor", None)
+        stop_reason = str(getattr(monitor, "stop_reason", "") or "") if monitor is not None else ""
+        proc = getattr(job, "proc", None)
+        rc = getattr(proc, "returncode", None) if proc is not None else None
+        if not done:
+            status = RUNNING
+        elif stop_reason:
+            status = STOPPED
+        elif rc == 0:
+            status = DONE
+        elif rc is None:
+            status = STOPPED
+        else:
+            status = FAILED
+
+        if not pause_eviction and status in (DONE, STOPPED, FAILED) and fin_m is not None and now - fin_m > DONE_VISIBLE_S:
+            continue
+
+        elapsed = max(0.0, (fin_m if fin_m is not None else now) - start_m)
+        cmd_text = str(getattr(monitor, "description", "") if monitor is not None else getattr(job, "command", ""))
+        summary = " ".join(cmd_text.split())[:80]
+        if not done:
+            act = f"監控中 · {summary}" if monitor is not None and summary else ("監控中" if monitor is not None else summary)
+            desc = ""
+        else:
+            act = f"exit {rc}" if status == FAILED and rc is not None else stop_reason
+            desc = summary
+        out.append(AgentRow(
+            id=jid,
+            name=jid,
+            title=jid,
+            description=desc,
+            model="",
+            background=True,
+            status=status,
+            activity=act,
+            since_wall=started_wall,
+            elapsed_s=elapsed,
+            prompt_tokens=0,
+            completion_tokens=0,
+            stoppable=not done,
+            kind="shell",
+            long_lived=True,
+            finished_at=fin_m,
+        ))
+    return out

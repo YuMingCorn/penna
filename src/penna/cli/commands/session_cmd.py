@@ -91,7 +91,7 @@ def _live_background_count(app: App) -> int:
 async def cmd_exit(app: App, args: str) -> Result:
     n = _live_background_count(app)
     if n > 0 and app.input_layer is not None and bool(getattr(app.input_layer, "is_interactive_tty", False)):
-        from ..input_layer import Choice
+        from ..tui_state import Choice
 
         ans = await _ask(
             app.input_layer.ask_choice,
@@ -499,7 +499,7 @@ async def cmd_resume(app: App, args: str) -> Result:
         if not files:
             app.console.print("這個工作目錄還沒有對話存檔")
             return Result()
-        from ..input_layer import Choice
+        from ..tui_state import Choice
 
         choices = []
         for i, p in enumerate(files, 1):
@@ -529,7 +529,7 @@ async def cmd_copy(app: App, args: str) -> Result | None:
     c = app.console
     raw = args.strip().lower()
     if not raw and _can_prompt(app):
-        from ..input_layer import Choice
+        from ..tui_state import Choice
 
         choices = [
             Choice("last", "複製最後回覆", value="last"),
@@ -566,7 +566,7 @@ async def cmd_compact(app: App, args: str) -> Result | None:
         return Result()
     extra = args.strip()
     if not extra and _can_prompt(app):
-        from ..input_layer import Choice
+        from ..tui_state import Choice
 
         choices = [
             Choice("1", "標準摘要壓縮", "使用預設壓縮方式", value=""),
@@ -805,7 +805,7 @@ async def cmd_diff(app: App, args: str) -> Result | None:
     c = app.console
     raw = args.strip().lower()
     if not raw and _can_prompt(app):
-        from ..input_layer import Choice
+        from ..tui_state import Choice
 
         choices = [
             Choice("full", "完整 diff", value="full"),
@@ -849,7 +849,7 @@ async def cmd_mcp(app: App, args: str) -> Result | None:
     raw = args.strip()
     parts = raw.split()
     if not parts and _can_prompt(app):
-        from ..input_layer import Choice
+        from ..tui_state import Choice
 
         choices = [
             Choice("status", "查看伺服器狀態", value="status"),
@@ -894,7 +894,7 @@ async def cmd_mode(app: App, args: str) -> Result | None:
     want = args.strip()
     if not want:
         if _can_prompt(app):
-            from ..input_layer import Choice
+            from ..tui_state import Choice
 
             choices = [Choice(str(i), m, MODE_LABELS[m], value=m) for i, m in enumerate(MODES, 1)]
             want = await _ask(app.input_layer.ask_choice, "選擇權限模式：", choices, default=app.agent.config.mode)
@@ -1059,7 +1059,7 @@ def cmd_agents(app: App, args: str) -> Result | None:
         if callable(open_viewer) and open_viewer():
             return Result()
         from ...runtime.agent_registry import MAIN
-        from ..app import project_shell_rows
+        from ..views import project_shell_rows
 
         now = time.monotonic()
         reg = getattr(app.agent.services, "agent_registry", None)
@@ -1140,7 +1140,7 @@ async def cmd_trace(app: App, args: str) -> Result:
             c.print(Text("Execution Trace 目前未開啟", style="dim"))
         return Result()
 
-    from ..input_layer import Choice
+    from ..tui_state import Choice
 
     if not active:
         choices = [
@@ -1208,7 +1208,7 @@ async def cmd_trust(app: App, args: str) -> Result | None:
     workdir = app.agent.scope.workdir
     trust_root = project_trust_root(workdir)
     if not sub and _can_prompt(app):
-        from ..input_layer import Choice
+        from ..tui_state import Choice
 
         trusted = store.is_trusted(workdir)
         state_label = "已信任" if trusted else "未信任"

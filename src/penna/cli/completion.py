@@ -218,7 +218,7 @@ def make_completer(commands: SlashCommands, workdir: Path,
                 return
             if word.startswith("/") and (" " in text or not text.startswith("/")):
                 # Mid-prompt slash completion: surface Skill commands only so users can compose multiple skills.
-                from .commands import HANDLERS
+                from .commands.registry import HANDLERS
                 skill_cmds = [(n, d) for n, d in current_commands() if n.lower() not in HANDLERS]
                 for name, desc in slash_matches(skill_cmds, word):
                     yield Completion(name + " ", start_position=-len(word), display=name, display_meta=desc)

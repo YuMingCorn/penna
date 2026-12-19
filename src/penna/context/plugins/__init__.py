@@ -17,7 +17,6 @@ from .install import (
     async_install_plugin_pack,
     install_plugin_pack,
     remove_plugin_pack,
-    replace_pack_tree,
     set_plugin_enabled,
     set_plugin_exec_approved,
 )
@@ -48,6 +47,7 @@ from .models import (
     PluginNotice,
     PluginPack,
     PluginScope,
+    replace_pack_tree,
     PluginSkillAsset,
     PluginSource,
     SkillAssetKind,

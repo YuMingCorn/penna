@@ -148,7 +148,7 @@ async def cmd_rewind(app: App, args: str) -> Result | None:
     if not raw:
         layer = app.input_layer
         if layer is not None and bool(getattr(layer, "is_interactive_tty", False)):
-            from ..input_layer import Choice
+            from ..tui_state import Choice
 
             points = _build_rewind_points(session, mgr.list())
             if not points:

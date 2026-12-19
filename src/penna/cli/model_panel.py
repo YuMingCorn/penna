@@ -22,8 +22,9 @@ from ..model.capabilities import ServerCapabilities, capabilities_for_node
 from ..model.pool import MODEL_TIERS, normalize_tier
 from ..model.sampling import Sampling
 from .keymap import CURSOR_MARK, delete_selection, paste_as_one_line, selection_span
-from .panel import (DIM, ERROR, MUTED, NAV_CHAR_KEYS, OK, PICK_CHAR_KEYS, PROBING, UI_SCOPE_CYCLE, WARN, Fragments,
-                    clip, config_fingerprint, cursor_view, fit, probe_detail, probe_status, selected_view)
+from .panel_common import (DIM, ERROR, MUTED, NAV_CHAR_KEYS, OK, PICK_CHAR_KEYS, PROBING, UI_SCOPE_CYCLE, WARN,
+                           Fragments, clip, config_fingerprint, cursor_view, fit, probe_detail, probe_status,
+                           selected_view)
 from .slider import (CUSTOM_SENTINEL, SliderSpec, numeric_slider, preset_slider, render_slider_bar, slider_index,
                      slider_value_label, step_slider)
 from .theme import current_theme

@@ -258,7 +258,7 @@ def _set_model_field(s: Settings, key: str, value: Any, scope: str) -> None:
     s.layers.setdefault(scope, {})[key] = value
 
 
-def _read_layer(s: Settings, data: dict[str, Any], path: Path, scope: str, workdir: Path) -> None:
+def _read_permissions_section(s: Settings, data: dict[str, Any], scope: str) -> None:
     perms = data.get("permissions") or {}
     if not isinstance(perms, dict):
         raise SettingsFormatError("permissions 必須是 JSON 物件")
@@ -281,33 +281,21 @@ def _read_layer(s: Settings, data: dict[str, Any], path: Path, scope: str, workd
         s.config.pop("permission_mode", None)       # 較低層 config 區塊的 permission_mode 不再生效
         s.config_scopes["permission_mode"] = scope
         s.layers.setdefault(scope, {})["permission_mode"] = s.default_mode
-    raw_hooks = data.get("hooks")
-    if raw_hooks is not None:
-        if isinstance(raw_hooks, dict):
-            if raw_hooks:
-                s.hooks.append((str(path), raw_hooks))
-        else:
-            s.errors.append(f"{path}: hooks 必須是 JSON 物件")
-    if "postEditChecks" in data and data["postEditChecks"] is not None:
-        if isinstance(data["postEditChecks"], list):
-            s.post_edit_checks.append((str(path), data["postEditChecks"]))
-        else:
-            s.errors.append(f"{path}: postEditChecks 必須是清單")
+
+
+def _read_paths_and_plugins_section(s: Settings, data: dict[str, Any], path: Path, scope: str, workdir: Path) -> None:
     for key in _MEMORY_DIRECTORY_KEYS:
         if key in data:
             _read_memory_directory(s, data[key], path, scope, key)
-    if "pluginPaths" in data:
-        parsed_pp = _read_user_plugin_list(s, data["pluginPaths"], path, scope, "pluginPaths")
-        if parsed_pp is not None:
-            s.plugin_paths = parsed_pp
-    if "disabledPlugins" in data:
-        parsed_dp = _read_user_plugin_list(s, data["disabledPlugins"], path, scope, "disabledPlugins", casefold_dedup=True)
-        if parsed_dp is not None:
-            s.disabled_plugins = parsed_dp
-    if "approvedPluginExec" in data:
-        parsed_ap = _read_user_plugin_list(s, data["approvedPluginExec"], path, scope, "approvedPluginExec", casefold_dedup=True)
-        if parsed_ap is not None:
-            s.approved_plugin_exec = parsed_ap
+    for json_key, attr, dedup in (
+        ("pluginPaths", "plugin_paths", False),
+        ("disabledPlugins", "disabled_plugins", True),
+        ("approvedPluginExec", "approved_plugin_exec", True),
+    ):
+        if json_key in data:
+            parsed = _read_user_plugin_list(s, data[json_key], path, scope, json_key, casefold_dedup=dedup)
+            if parsed is not None:
+                setattr(s, attr, parsed)
     raw_skill_paths = data.get("skillPaths")
     if isinstance(raw_skill_paths, list):
         for raw in raw_skill_paths:
@@ -317,6 +305,9 @@ def _read_layer(s: Settings, data: dict[str, Any], path: Path, scope: str, workd
                 s.skill_paths.append(p)
     elif raw_skill_paths is not None:
         s.errors.append(f"{path}: skillPaths 必須是路徑清單")
+
+
+def _read_model_section(s: Settings, data: dict[str, Any], path: Path, scope: str) -> None:
     raw_model = data.get("model")
     if raw_model is not None and not isinstance(raw_model, (dict, str)):
         s.errors.append(f"{path}: model 必須是 JSON 物件或模型名稱字串")
@@ -345,19 +336,9 @@ def _read_layer(s: Settings, data: dict[str, Any], path: Path, scope: str, workd
         _set_model_field(s, "model", str(m_name).strip(), scope)
     if str(model_block.get("provider") or "").strip():
         _set_model_field(s, "provider", str(model_block["provider"]).strip().lower(), scope)
-    _read_config_block(s, data.get("config"), path, scope)
-    if "llmJudgesEnabled" in data:
-        raw_judge = data["llmJudgesEnabled"]
-        if isinstance(raw_judge, bool):
-            if scope in UNTRUSTED_SCOPES and raw_judge:
-                s.errors.append(f"{path}: llmJudgesEnabled 只能在使用者設定檔開啟，專案設定只能關閉；已忽略")
-            else:
-                s.llm_judges_enabled = raw_judge
-                s.config["llm_judges_enabled"] = raw_judge
-                s.config_scopes["llm_judges_enabled"] = scope
-                s.layers.setdefault(scope, {})["llm_judges_enabled"] = raw_judge
-        else:
-            s.errors.append(f"{path}: llmJudgesEnabled 必須是布林值")
+
+
+def _read_models_pool_section(s: Settings, data: dict[str, Any], path: Path, scope: str) -> None:
     raw_models = data.get("models")
     if raw_models is not None and not isinstance(raw_models, dict):
         s.errors.append(f"{path}: models 必須是 JSON 物件")
@@ -382,6 +363,38 @@ def _read_layer(s: Settings, data: dict[str, Any], path: Path, scope: str, workd
     raw_fb = models_block.get("fallback_order")
     if isinstance(raw_fb, list):
         s.fallback_order = [str(x).strip() for x in raw_fb if str(x or "").strip()]
+
+
+def _read_layer(s: Settings, data: dict[str, Any], path: Path, scope: str, workdir: Path) -> None:
+    _read_permissions_section(s, data, scope)
+    raw_hooks = data.get("hooks")
+    if raw_hooks is not None:
+        if isinstance(raw_hooks, dict):
+            if raw_hooks:
+                s.hooks.append((str(path), raw_hooks))
+        else:
+            s.errors.append(f"{path}: hooks 必須是 JSON 物件")
+    if "postEditChecks" in data and data["postEditChecks"] is not None:
+        if isinstance(data["postEditChecks"], list):
+            s.post_edit_checks.append((str(path), data["postEditChecks"]))
+        else:
+            s.errors.append(f"{path}: postEditChecks 必須是清單")
+    _read_paths_and_plugins_section(s, data, path, scope, workdir)
+    _read_model_section(s, data, path, scope)
+    _read_config_block(s, data.get("config"), path, scope)
+    if "llmJudgesEnabled" in data:
+        raw_judge = data["llmJudgesEnabled"]
+        if isinstance(raw_judge, bool):
+            if scope in UNTRUSTED_SCOPES and raw_judge:
+                s.errors.append(f"{path}: llmJudgesEnabled 只能在使用者設定檔開啟，專案設定只能關閉；已忽略")
+            else:
+                s.llm_judges_enabled = raw_judge
+                s.config["llm_judges_enabled"] = raw_judge
+                s.config_scopes["llm_judges_enabled"] = scope
+                s.layers.setdefault(scope, {})["llm_judges_enabled"] = raw_judge
+        else:
+            s.errors.append(f"{path}: llmJudgesEnabled 必須是布林值")
+    _read_models_pool_section(s, data, path, scope)
     for mcp_key in ("mcpServers", "mcp_servers"):
         if mcp_key in data and data[mcp_key] is not None and not isinstance(data[mcp_key], dict):
             s.errors.append(f"{path}: {mcp_key} 必須是 JSON 物件")
@@ -1251,7 +1264,7 @@ def reset_constant(name: str, scope: Scope = "local", workdir: Path | None = Non
 
 
 def _require_valid_plugin_prefix(prefix: str) -> str:
-    from .plugins import valid_plugin_prefix
+    from .plugins.models import valid_plugin_prefix
 
     cleaned = str(prefix or "").strip()
     if not cleaned:

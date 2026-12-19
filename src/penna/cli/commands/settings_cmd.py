@@ -65,8 +65,10 @@ from .registry import (
     _can_prompt,
     _scope_path,
     command,
+    effective_sources,
     mode_changes,
     record_setting,
+    refresh_screen,
     repetition_config,
 )
 
@@ -81,7 +83,7 @@ async def cmd_theme(app: App, args: str) -> Result | None:
 
     name = args.strip().lower()
     if not name and _can_prompt(app):
-        from ..input_layer import Choice
+        from ..tui_state import Choice
 
         start = current_theme()
         choices = [Choice(th.name, th.name, th.label, value=th.name) for th in list_themes()]
@@ -137,14 +139,6 @@ _LIVE_VALUES: dict[str, Callable[[App], Any]] = {
 def _current_theme_name() -> str:
     from ..theme import current_theme
     return current_theme().name
-
-def refresh_screen(app: App) -> None:
-    """換了主題之類只影響畫面的設定：全螢幕的狀態列、分隔線、提示馬上用新的顏色重畫（行內模式下一次輸出就是新的）。"""
-    screen = getattr(app.input_layer, "screen", None)
-    if screen is None:
-        return
-    screen.invalidate_status()
-    screen.app.invalidate()
 
 _NEXT_START_KEYS = ("browser", "worktrees", "classifier_model", "provider")
 
@@ -237,7 +231,7 @@ def apply_config(app: App, key: str, value: Any) -> str:
                 from ...runtime.loop import install_hook_runners
                 install_hook_runners(agent)
         if getattr(getattr(agent, "scope", None), "tools", None) is not None:
-            from .model_cmd import _sync_agent_models
+            from .model_ops import _sync_agent_models
 
             _sync_agent_models(app, "llm_judges_enabled changed")
     elif key.startswith("repetition_"):
@@ -306,13 +300,6 @@ def _config_key(app: App, words: list[str], usage: str) -> str | None:
         return None
     return words[0]
 
-def effective_sources(app: App) -> dict[str, Resolved]:
-    """Effective Source and Shadowed Values of every setting, from the sources captured at startup plus the settings
-    files as they are now (so a just-written value shows up)."""
-    inputs = getattr(app.cfg, "source_inputs", None) or SourceInputs()
-    settings = load_settings(app.agent.scope.workdir, restrict_project=bool(getattr(app.cfg, "restrict_project", False)))
-    return resolve_config_settings(inputs, settings.layers, settings.generated_settings())
-
 def profile_default(app: App, key: str) -> Any:
     """A model-profile switch with no source gets its value from the running model profile, not the local default."""
     row = PROFILE_REGISTRY[key]
@@ -375,7 +362,7 @@ def change_config(app: App, key: str, raw: Any, scope: str = "user", source: str
     spec = CONFIG_SPECS[key]
     try:
         if key == "base_url":
-            from ..app import validate_base_url
+            from ..args import validate_base_url
 
             value = validate_base_url(str(raw or ""))
         else:
@@ -684,7 +671,7 @@ async def open_settings(app: App, tab: str) -> bool:
             constant_changes.append((scope, name, ch.value, raw is None))
         return not ch.error, ch.message, ch.style
 
-    from .model_cmd import _build_models_callbacks
+    from .model_ops import _build_models_callbacks
 
     panel = SettingsPanel(tab=tab, rows=lambda: config_rows(app), on_set=on_set, constants=lambda: constant_rows(app),
                           on_constant=on_constant, models=_build_models_callbacks(app),
@@ -799,7 +786,7 @@ def _config_reload(app: App, rest: str) -> Result:
         or new_global_conc != old_global_conc
     )
     if node_changes or concurrency_changed:
-        from .model_cmd import _sync_agent_models
+        from .model_ops import _sync_agent_models
 
         _sync_agent_models(app, "/config reload")
     if lines:

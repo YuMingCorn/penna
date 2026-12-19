@@ -232,3 +232,100 @@ def test_os_environ_confined_to_config_boundary():
 
     assert not offenders, "Direct os.environ/os.getenv outside config boundary:\n" + "\n".join(offenders)
 
+
+def test_no_module_level_runtime_cycles():
+    """S8 guardrail: enforce zero module-level (file-level) runtime circular dependencies across src/penna."""
+    py_files = sorted(PKG.rglob("*.py"))
+    mod_to_path: dict[str, Path] = {}
+    for py in py_files:
+        rel = py.relative_to(PKG).with_suffix("")
+        parts = ["penna", *rel.parts]
+        if parts[-1] == "__init__":
+            parts = parts[:-1]
+        mod_to_path[".".join(parts)] = py
+
+    all_mods = set(mod_to_path)
+    graph: dict[str, set[str]] = {m: set() for m in all_mods}
+
+    def resolve_targets(target: str, imported_names: list[str]) -> list[str]:
+        found = [f"{target}.{name}" for name in imported_names if f"{target}.{name}" in all_mods]
+        if not found:
+            cur = target
+            while cur and cur not in all_mods and "." in cur:
+                cur = cur.rsplit(".", 1)[0]
+            if cur in all_mods:
+                found.append(cur)
+        return found
+
+    def walk_runtime(stmts: list[ast.stmt], src_mod: str, pkg_parts: list[str]) -> None:
+        for node in stmts:
+            if isinstance(node, ast.If) and isinstance(node.test, ast.Name) and node.test.id == "TYPE_CHECKING":
+                continue
+            if isinstance(node, ast.ImportFrom):
+                if node.level > 0:
+                    base = pkg_parts[: len(pkg_parts) - (node.level - 1)]
+                    tgt = ".".join(base + (node.module.split(".") if node.module else []))
+                elif node.module and (node.module == "penna" or node.module.startswith("penna.")):
+                    tgt = node.module
+                else:
+                    tgt = None
+                if tgt:
+                    names = [a.name for a in node.names if a.name != "*"]
+                    for dst in resolve_targets(tgt, names):
+                        if dst != src_mod:
+                            graph[src_mod].add(dst)
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "penna" or alias.name.startswith("penna."):
+                        for dst in resolve_targets(alias.name, []):
+                            if dst != src_mod:
+                                graph[src_mod].add(dst)
+            for field_name in ("body", "orelse", "finalbody"):
+                children = getattr(node, field_name, None)
+                if isinstance(children, list):
+                    walk_runtime(children, src_mod, pkg_parts)
+            if isinstance(node, ast.Try):
+                for handler in node.handlers:
+                    walk_runtime(handler.body, src_mod, pkg_parts)
+
+    for mod, py in mod_to_path.items():
+        parts = mod.split(".")
+        pkg_parts = parts if py.name == "__init__.py" else parts[:-1]
+        tree = ast.parse(py.read_text(encoding="utf-8"), filename=str(py))
+        walk_runtime(tree.body, mod, pkg_parts)
+
+    index = 0
+    indices: dict[str, int] = {}
+    lowlink: dict[str, int] = {}
+    stack: list[str] = []
+    on_stack: set[str] = set()
+    sccs: list[list[str]] = []
+
+    def strongconnect(v: str) -> None:
+        nonlocal index
+        indices[v] = lowlink[v] = index
+        index += 1
+        stack.append(v)
+        on_stack.add(v)
+        for w in sorted(graph.get(v, ())):
+            if w not in indices:
+                strongconnect(w)
+                lowlink[v] = min(lowlink[v], lowlink[w])
+            elif w in on_stack:
+                lowlink[v] = min(lowlink[v], indices[w])
+        if lowlink[v] == indices[v]:
+            comp: list[str] = []
+            while True:
+                w = stack.pop()
+                on_stack.remove(w)
+                comp.append(w)
+                if w == v:
+                    break
+            if len(comp) > 1:
+                sccs.append(sorted(comp))
+
+    for mod in sorted(graph):
+        if mod not in indices:
+            strongconnect(mod)
+    assert sccs == [], f"Runtime module-level cycles detected: {sccs}"
+

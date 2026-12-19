@@ -21,22 +21,12 @@ from .keymap import (ESC_TIMEOUT_S, add_edit_bindings, add_ignore_alt_chords, ad
                      add_single_line_paste, caret_window, delete_selection, field_fragments, focus_window, hidden_field,
                      install_vt_parser_guard, strip_continuation)
 from .steering import InputGuard, SteerInput
+from .tui_state import Choice
 
 CHOICE_PLACEHOLDER = "(type something)"
 CHOICE_HINT = "↑↓ 選擇 · Enter 確認 · Esc 取消"
 CHOICE_HINT_FREE = "↑↓ 選擇或直接輸入 · Enter 確認 · Esc 取消"
 FALLBACK_NOTICE = "互動選單未啟用（未安裝 prompt_toolkit）"
-
-
-@dataclass
-class Choice:
-    key: str
-    label: str
-    description: str = ""
-    value: str | None = None
-
-    def resolved_value(self) -> str:
-        return self.key if self.value is None else self.value
 
 
 PANEL_MAX_ROWS = 32

@@ -250,3 +250,48 @@ def remove_path(path: Path) -> None:
             if attempt >= len(delays):
                 raise
             time.sleep(delays[attempt])
+
+
+_IGNORED_COPY_NAMES = shutil.ignore_patterns(".git", "__pycache__")
+
+
+def replace_pack_tree(src: Path, target: Path) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    staging = target.with_name(f".{target.name}.installing")
+    retired = target.with_name(f".{target.name}.old")
+    remove_path(staging)
+
+    def _ignore(directory: str, names: list[str]) -> set[str]:
+        ignored = set(_IGNORED_COPY_NAMES(directory, names))
+        for n in names:
+            if is_link(Path(directory, n)):
+                ignored.add(n)
+        return ignored
+
+    retired_moved = False
+    try:
+        shutil.copytree(src, staging, ignore=_ignore)
+        if target.exists() or is_link(target):
+            remove_path(retired)
+            target.rename(retired)
+            retired_moved = True
+            staging.rename(target)
+            retired_moved = False
+            try:
+                remove_path(retired)
+            except OSError:
+                pass
+        else:
+            staging.rename(target)
+    except BaseException:
+        if retired_moved and (retired.exists() or is_link(retired)) and not (target.exists() or is_link(target)):
+            try:
+                retired.rename(target)
+            except OSError:
+                pass
+        try:
+            if staging.exists() or is_link(staging):
+                remove_path(staging)
+        except OSError:
+            pass
+        raise

@@ -278,7 +278,7 @@ def _install_marketplace_from_dir(src_dir: Path, source_label: str, *, home: Pat
     with file_lock(mdir / f".{mname.casefold()}.lock", 15.0):
         if (target.exists() or is_link(target)) and not force:
             raise PluginInstallError(f"Marketplace {mname!r} is already installed (use --force to update)")
-        from .install import replace_pack_tree
+        from .models import replace_pack_tree
 
         replace_pack_tree(src_dir.resolve(), target)
         try:

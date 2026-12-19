@@ -10,7 +10,8 @@ from pathlib import Path
 from typing import Any
 from rich.console import Console
 from rich.text import Text
-from ...context.config import CONFIG_SPECS, mask_extra_body, mask_url_password
+from ...config.sources import Resolved, SourceInputs
+from ...context.config import CONFIG_SPECS, mask_extra_body, mask_url_password, resolve_config_settings
 from ...context.settings import load_settings, settings_path_for_scope
 from ...model.repetition import RepetitionConfig
 from ...cli.render import Renderer
@@ -451,3 +452,20 @@ async def dispatch(line: str, app: App) -> Result:
         if hasattr(out, "__await__"):
             out = await out
     return Result() if out is None else out
+
+
+def refresh_screen(app: App) -> None:
+    """換了主題之類只影響畫面的設定：全螢幕的狀態列、分隔線、提示馬上用新的顏色重畫（行內模式下一次輸出就是新的）。"""
+    screen = getattr(app.input_layer, "screen", None)
+    if screen is None:
+        return
+    screen.invalidate_status()
+    screen.app.invalidate()
+
+
+def effective_sources(app: App) -> dict[str, Resolved]:
+    """Effective Source and Shadowed Values of every setting, from the sources captured at startup plus the settings
+    files as they are now (so a just-written value shows up)."""
+    inputs = getattr(app.cfg, "source_inputs", None) or SourceInputs()
+    settings = load_settings(app.agent.scope.workdir, restrict_project=bool(getattr(app.cfg, "restrict_project", False)))
+    return resolve_config_settings(inputs, settings.layers, settings.generated_settings())

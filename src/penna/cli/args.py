@@ -29,6 +29,33 @@ def truncate_flag_value(value: str, limit: int = _MAX_FLAG_ECHO_CHARS) -> str:
     return value[: max(1, limit - 3)] + "..."
 
 
+def validate_base_url(raw: str) -> str:
+    from urllib.parse import urlsplit
+
+    from ..context.config import normalize_base_url
+
+    cleaned = str(raw or "").strip()
+    if not cleaned or any(ch in cleaned for ch in ("\r", "\n", "\x00")) or any(ch.isspace() for ch in cleaned):
+        raise ValueError("無效的 base_url：不可為空或包含空白、換行或 NUL 字元")
+    if "://" in cleaned:
+        parts = urlsplit(cleaned)
+        if parts.scheme.lower() not in ("http", "https"):
+            raise ValueError(f"無效的 base_url {truncate_flag_value(cleaned)!r}：僅支援 http:// 或 https://")
+    else:
+        parts = urlsplit(f"http://{cleaned}")
+    try:
+        _ = parts.port
+    except ValueError:
+        raise ValueError(f"無效的 base_url {truncate_flag_value(cleaned)!r}：通訊埠或主機格式不正確") from None
+    if not parts.hostname:
+        raise ValueError(f"無效的 base_url {truncate_flag_value(cleaned)!r}：缺少有效的主機名稱")
+    normalized = normalize_base_url(cleaned)
+    norm_parts = urlsplit(normalized)
+    if norm_parts.scheme.lower() not in ("http", "https") or not norm_parts.hostname:
+        raise ValueError(f"無效的 base_url {truncate_flag_value(cleaned)!r}：僅支援 http:// 或 https://")
+    return normalized
+
+
 def _before_double_dash(tokens: list[str]) -> list[str]:
     try:
         return tokens[:tokens.index("--")]

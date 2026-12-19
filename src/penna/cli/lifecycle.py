@@ -1,0 +1,308 @@
+"""Session and process lifecycle management: SIGINT handling, graceful/forced teardown, WAL fsync."""
+
+from __future__ import annotations
+
+from enum import Enum
+import inspect
+import os
+import signal
+import threading
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Callable
+
+from .term import flush_stdio, restore_windows_console
+
+if TYPE_CHECKING:
+    import asyncio
+    from rich.console import Console
+    from ..runtime.agent import Agent
+
+
+class ShutdownMode(Enum):
+    NORMAL = "normal"
+    FORCED_CTRL_C = "forced_ctrl_c"
+
+
+SHUTDOWN_NOTICE = "正在收尾…再按 Ctrl+C 立即強制結束"
+NORMAL_END_SESSION_TIMEOUT_S = 5.0
+NORMAL_ACLOSE_TIMEOUT_S = 2.5
+FORCED_ACLOSE_TIMEOUT_S = 1.0
+
+
+def live_background_count(agent: Agent) -> int:
+    """只計存活的長任務（Background Subagent + Background Shell Job），不計短促系統活動。"""
+    return agent.services.background_tasks.live_count() + agent.services.jobs.live_count()
+
+
+def has_blocking_non_daemon_threads() -> bool:
+    """回報是否有存活中的非 daemon 執行緒（例如 penna-tty-input 或阻塞中的 asyncio.to_thread 工作執行緒）。"""
+    main_t = threading.main_thread()
+    return any(t is not main_t and t.is_alive() and not t.daemon for t in threading.enumerate())
+
+
+async def drain_default_executor(loop: asyncio.AbstractEventLoop, timeout_s: float = 0.1) -> None:
+    """嘗試在極短時限內收掉閒置的 asyncio 預設執行緒池，區分閒置與真正阻塞中的工作執行緒。"""
+    import asyncio
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        try:
+            await loop.shutdown_default_executor(timeout=timeout_s)
+        except TypeError:
+            try:
+                await asyncio.wait_for(loop.shutdown_default_executor(), timeout=timeout_s)
+            except TimeoutError:
+                pass
+        except RuntimeError:
+            pass
+
+
+def hard_exit(code: int) -> None:
+    """繞過 Python atexit 對阻塞中非 daemon 執行緒的等待，確保強制退出在 1.5s 內完成。"""
+    flush_stdio()
+    os._exit(code)
+
+
+def fsync_session_wal(session: Any) -> None:
+    """確保 append-only JSONL 會話 WAL 的作業系統緩衝區已刷入磁碟。"""
+    if session is None or not getattr(session, "persist", False):
+        return
+    flush_pending = getattr(session, "flush_pending_disk", None)
+    if callable(flush_pending):
+        try:
+            flush_pending()
+        except OSError:
+            pass
+    path = getattr(session, "path", None)
+    if path is None:
+        return
+    try:
+        p = Path(path)
+        if not p.is_file():
+            return
+        flags = os.O_RDWR | getattr(os, "O_BINARY", 0)
+        try:
+            fd = os.open(p, flags)
+        except OSError:
+            fd = os.open(p, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+async def call_aclose(services: Any, *, closer_timeout_s: float) -> None:
+    import asyncio
+
+    aclose = services.aclose
+    try:
+        params = inspect.signature(aclose).parameters
+        accepts_kw = "closer_timeout_s" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+    except (TypeError, ValueError):
+        accepts_kw = False
+    async with asyncio.timeout(closer_timeout_s):
+        if accepts_kw:
+            await aclose(closer_timeout_s=closer_timeout_s)
+        else:
+            await aclose()
+
+
+def close_router(router: Any) -> None:
+    """關掉 InputRouter；它沒有 close() 時，至少收掉讀終端機用的執行緒池，免得 /exit 等它。"""
+    if router is None:
+        return
+    close = getattr(router, "close", None)
+    if callable(close):
+        close()
+        return
+    executor = getattr(router, "_tty_executor", None)
+    if executor is not None:
+        executor.shutdown(wait=False, cancel_futures=True)
+
+
+class RequestInterrupter:
+    """REPL 自己接管 SIGINT（serve），不借用 asyncio.run 為單次執行設計的處理方式（第二次 SIGINT 會取消所有 task）。"""
+
+    def __init__(self) -> None:
+        self.request: asyncio.Task[Any] | None = None
+        self.quit_requested = False
+        self.forced_exit = False
+        self._restore: Callable[[], None] | None = None
+
+    def interrupt(self) -> bool:
+        task = self.request
+        if task is None or task.done():
+            return False
+        if task.cancelling() == 0:
+            task.cancel()
+        return True
+
+    def serve(self, loop: asyncio.AbstractEventLoop, main_task: asyncio.Task[Any], *,
+              on_quit: Callable[[], None] | None = None) -> None:
+        if threading.current_thread() is not threading.main_thread():
+            return
+        previous = signal.getsignal(signal.SIGINT)
+        if previous is None or previous == signal.SIG_IGN:
+            return
+        active = True
+
+        def on_loop() -> None:
+            if not active:
+                return
+            if self.interrupt():
+                return
+            self.quit_requested = True
+            self.forced_exit = True
+            if on_quit is not None:
+                on_quit()
+            else:
+                main_task.cancel()
+
+        def handler(signum: int, frame: Any) -> None:
+            try:
+                loop.call_soon_threadsafe(on_loop)
+            except RuntimeError:   # 迴圈已關閉
+                pass
+
+        def restore() -> None:
+            nonlocal active
+            active = False
+            signal.signal(signal.SIGINT, previous)
+
+        signal.signal(signal.SIGINT, handler)
+        self._restore = restore
+
+    def release(self) -> None:
+        restore, self._restore = self._restore, None
+        if restore is not None:
+            restore()
+
+
+class ShutdownState:
+    __slots__ = ("mode", "exit_code", "in_shutdown", "main_cancel_sent", "normal_end_task")
+
+    def __init__(self) -> None:
+        self.mode: ShutdownMode = ShutdownMode.NORMAL
+        self.exit_code: int = 0
+        self.in_shutdown: bool = False
+        self.main_cancel_sent: bool = False
+        self.normal_end_task: Any = None
+
+
+async def teardown_session(
+    state: ShutdownState, console: Console, agent: Agent, out: Any, app: Any, router: Any, screen: Any,
+    interrupter: RequestInterrupter, loop: Any, trace: Any, consolidation_task: Any,
+    unsub_ui_listeners: list[Callable[[], None]], *,
+    print_mode: bool, interactive_tty: bool, startup_notices: Any | None,
+) -> None:
+    import asyncio
+    from rich.text import Text
+
+    state.in_shutdown = True
+    if startup_notices is not None:
+        startup_notices.flush()
+    if screen is not None:
+        screen.starting_up = False
+    if state.mode is ShutdownMode.NORMAL and not print_mode:
+        if screen is not None:
+            screen.begin_shutdown(SHUTDOWN_NOTICE)
+        elif interactive_tty:
+            console.print(Text(f"· {SHUTDOWN_NOTICE}", style="dim"))
+    if state.mode is ShutdownMode.NORMAL:
+        async def _run_end_session() -> None:
+            try:
+                async with asyncio.timeout(NORMAL_END_SESSION_TIMEOUT_S):
+                    if app is not None:
+                        await app.drain_background_tasks()
+                    for ran in await agent.end_session("exit"):
+                        out.handle(ran)
+            except TimeoutError:
+                pass
+            except Exception as exc:
+                if trace is not None:
+                    trace.record_error(exc, component="cli", operation="end_session", fatal=False)
+
+        state.normal_end_task = asyncio.create_task(_run_end_session())
+        try:
+            await state.normal_end_task
+        except asyncio.CancelledError:
+            state.mode = ShutdownMode.FORCED_CTRL_C
+            state.exit_code = 130
+            if not state.normal_end_task.done():
+                state.normal_end_task.cancel()
+            try:
+                async with asyncio.timeout(0.1):
+                    await asyncio.gather(state.normal_end_task, return_exceptions=True)
+            except TimeoutError:
+                pass
+        finally:
+            state.normal_end_task = None
+    try:
+        forced = state.mode is ShutdownMode.FORCED_CTRL_C
+        if trace is not None:
+            trace.lifecycle("shutdown_start")
+            trace.sample_resources(active_children=agent.services.jobs.live_count(),
+                                   active_tasks=agent.services.background_tasks.live_count(), phase="shutdown")
+        if forced or not print_mode:
+            running_subs = [r for r in agent.services.background_tasks.list_records() if not r.done]
+            running_jobs = [j for j in agent.services.jobs.jobs.values() if not j.done]
+            stopped_labels: list[str] = []
+            for r in running_subs:
+                agent.services.background_tasks.kill(r.id)
+                stopped_labels.append(f"{r.id} ({r.agent_name or r.name})")
+            for j in running_jobs:
+                j.notify = False
+                j.tree.kill()
+                stopped_labels.append(f"{j.id} ({j.command[:40]})")
+            if stopped_labels and not print_mode:
+                console.print(
+                    Text(f"· 已中止 {len(stopped_labels)} 個背景工作：{'、'.join(stopped_labels)}", style="dim"),
+                    soft_wrap=True,
+                )
+        interrupter.release()
+        agent.services.permission_queue.set_handler(None)
+        agent.services.set_background_event_sink(None)
+        close_router(router)
+        agent.discard_sidecar("shutdown")   # 還在背景跑的摘要請求隨程式結束取消
+        if app is not None:
+            for bg_task in list(getattr(app, "_bg_tasks", ())):
+                if not bg_task.done():
+                    bg_task.cancel()
+        if consolidation_task is not None and not consolidation_task.done():
+            consolidation_task.cancel()
+        closer_timeout = FORCED_ACLOSE_TIMEOUT_S if forced else NORMAL_ACLOSE_TIMEOUT_S
+        try:
+            await call_aclose(agent.services, closer_timeout_s=closer_timeout)
+        except TimeoutError:
+            if trace is not None:
+                trace.record_error(TimeoutError("aclose timeout"), component="cli", operation="aclose", fatal=False)
+        except Exception as exc:
+            if not forced:
+                raise
+            if trace is not None:
+                trace.record_error(exc, component="cli", operation="aclose", fatal=False)
+        fsync_session_wal(agent.scope.session)
+        if trace is not None:
+            trace.lifecycle("shutdown_complete", status="error" if state.exit_code else "ok", exit_code=state.exit_code)
+            trace.close()
+    finally:
+        for unsub in unsub_ui_listeners:
+            try:
+                unsub()
+            except Exception:  # noqa: BLE001
+                pass
+        if screen is not None:
+            if state.mode is ShutdownMode.FORCED_CTRL_C:
+                screen.restore_terminal_now(replay=True)
+            screen.close()
+        if state.mode is ShutdownMode.FORCED_CTRL_C and screen is None:
+            restore_windows_console()
+            flush_stdio()
+            await drain_default_executor(loop, timeout_s=0.1)
+            if has_blocking_non_daemon_threads():
+                hard_exit(130)

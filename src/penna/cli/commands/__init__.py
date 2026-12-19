@@ -83,7 +83,7 @@ from .settings_cmd import (
     run_config_subcommand,
     cmd_settings,
 )
-from .model_cmd import (
+from .model_ops import (
     _reprobe_node,
     _MODEL_ADD_USAGE,
     _valid_env_name,
@@ -132,6 +132,8 @@ from .model_cmd import (
     CLASSIFIER_FAIL_CLOSED_REMINDER,
     _set_model_route_instant,
     _build_models_callbacks,
+)
+from .model_cmd import (
     cmd_model,
     cmd_effort,
     cmd_language,

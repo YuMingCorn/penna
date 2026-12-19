@@ -1084,29 +1084,42 @@ async def _run_foreground_subagent(ctx: _SubagentRun) -> ToolOutput:
     return ToolOutput(text, stop != "end_turn")
 
 
-async def _run_subagent(max_turns: int, active_defs: AgentDefs, args: dict[str, Any], tctx: ToolContext) -> ToolOutput:
-    parent = tctx.agent
-    if parent is None:
-        return ToolOutput("Error: Agent tool needs an agent context", True)
-    action = str(args.get("action") or "spawn").strip().lower()
-    if action not in ("spawn", "status", "stop"):
-        return ToolOutput(f"Error: unsupported Agent action {action!r}; use 'spawn', 'status', or 'stop'", True)
-    if action == "status":
-        target = str(args.get("task_id") or args.get("agent_id") or args.get("name") or "").strip()
-        return _subagent_status(parent, target)
-    if action == "stop":
-        target = str(args.get("task_id") or args.get("agent_id") or args.get("name") or "").strip()
-        return _subagent_stop(parent, target)
+@dataclass(frozen=True)
+class _SubagentSpawnPlan:
+    desc: str
+    prompt: str
+    adef: Any
+    dropped_tools: frozenset[str]
+    mode: str
+    note: str
+    iso_mode: str
+    worktree_disallowed: bool
+    background: bool
+    bg_concurrency: int
+    bg_limit: int
+    bound_task: Task | None
+
+
+def _parse_spawn_request(
+    parent: Agent,
+    active_defs: AgentDefs,
+    args: dict[str, Any],
+) -> _SubagentSpawnPlan | ToolOutput:
     desc = str(args.get("description") or "subtask").strip()[:60]
     prompt = str(args.get("prompt") or "").strip()
     if not prompt:
         return ToolOutput("Error: prompt is required", True)
     scope = parent.scope
     if scope.depth >= parent.config.max_depth:
-        return ToolOutput(f"Error: subagent depth limit reached (this agent is at depth {scope.depth}, "
-                          f"max_depth {parent.config.max_depth}); do this task yourself", True)
+        return ToolOutput(
+            f"Error: subagent depth limit reached (this agent is at depth {scope.depth}, "
+            f"max_depth {parent.config.max_depth}); do this task yourself",
+            True,
+        )
     try:
-        adef, dropped_tools, def_note = resolve_agent_type(active_defs, args.get("subagent_type"), parent.scope.tools.names())
+        adef, dropped_tools, def_note = resolve_agent_type(
+            active_defs, args.get("subagent_type"), parent.scope.tools.names(),
+        )
     except ValueError as e:
         return ToolOutput(f"Error: {e}", True)
     mode, note = _child_mode(parent.config.mode, args, adef)
@@ -1148,37 +1161,50 @@ async def _run_subagent(max_turns: int, active_defs: AgentDefs, args: dict[str, 
         if raw_bg is None
         else _truthy(raw_bg)
     )
-    runner, cfg = parent.services.background_tasks, parent.config
-    pool = parent.services.model_pool
+    runner, cfg, pool = parent.services.background_tasks, parent.config, parent.services.model_pool
     bg_concurrency = effective_max_background_tasks(
-        pool,
-        cfg.max_background_tasks,
-        explicit=bool(cfg.max_background_tasks_explicit),
+        pool, cfg.max_background_tasks, explicit=bool(cfg.max_background_tasks_explicit),
     )
     bg_limit = bg_concurrency if cfg.max_background_tasks_explicit else max(cfg.max_background_tasks, bg_concurrency)
     if background and not runner.has_room(bg_limit):
         return _bg_limit_error(runner.live_count(), bg_limit)
-    spawn_task_id = str(args.get("task_id") or "").strip().lstrip("#")
-    bound_task: Task | None = None
-    if spawn_task_id:
-        if parent.services.tasks is None:
-            return ToolOutput("Error: task_id was provided, but task tracking is not enabled", True)
-        try:
-            bound_task = parent.services.tasks.get(spawn_task_id)
-        except TaskError as e:
-            return ToolOutput(f"Error: {e}", True)
-        if mode != "plan":
-            if bound_task.status in TERMINAL_STATUSES:
-                return ToolOutput(f"Error: task #{bound_task.id} is already {bound_task.status}", True)
-            if (bound_task.status == "in_progress" and bound_task.owner and bound_task.owner != scope.name
-                    and parent.services.tasks.holds_live_claim(bound_task, bound_task.owner)):
-                return ToolOutput(f"Error: task #{bound_task.id} is already claimed by {bound_task.owner}", True)
-    if not scope.run.claim_subagent():   # 檢查與記帳之間沒有 await：同一批並行的 Agent 呼叫也不會超過
-        return ToolOutput(f"Error: this request already started {scope.run.total_subagents_started} subagents "
-                          f"(max_total_subagents {cfg.max_total_subagents}); do the remaining work yourself", True)
-    agent_type = adef.name if adef is not None else GENERAL
-    title = agent_type   # 畫面與 hook 都用 agent 類型（同 Claude Code）；name 只當內部 ID
+    bound_task = _resolve_bound_task(parent, args, mode)
+    if isinstance(bound_task, ToolOutput):
+        return bound_task
+    return _SubagentSpawnPlan(
+        desc=desc, prompt=prompt, adef=adef, dropped_tools=frozenset(dropped_tools),
+        mode=mode, note=note, iso_mode=iso_mode, worktree_disallowed=worktree_disallowed,
+        background=background, bg_concurrency=bg_concurrency, bg_limit=bg_limit, bound_task=bound_task,
+    )
 
+
+def _resolve_bound_task(parent: Agent, args: dict[str, Any], mode: str) -> Task | None | ToolOutput:
+    spawn_task_id = str(args.get("task_id") or "").strip().lstrip("#")
+    if not spawn_task_id:
+        return None
+    if parent.services.tasks is None:
+        return ToolOutput("Error: task_id was provided, but task tracking is not enabled", True)
+    try:
+        bound_task = parent.services.tasks.get(spawn_task_id)
+    except TaskError as e:
+        return ToolOutput(f"Error: {e}", True)
+    if mode != "plan":
+        if bound_task.status in TERMINAL_STATUSES:
+            return ToolOutput(f"Error: task #{bound_task.id} is already {bound_task.status}", True)
+        if (bound_task.status == "in_progress" and bound_task.owner and bound_task.owner != parent.scope.name
+                and parent.services.tasks.holds_live_claim(bound_task, bound_task.owner)):
+            return ToolOutput(f"Error: task #{bound_task.id} is already claimed by {bound_task.owner}", True)
+    return bound_task
+
+
+async def _acquire_subagent_model(
+    pool: Any,
+    adef: Any,
+    args: dict[str, Any],
+    *,
+    background: bool,
+    note: str,
+) -> tuple[ModelClient, Any, str] | ToolOutput:
     node_hint = str(args.get("node") or args.get("tier") or "").strip()
     if adef is not None and not node_hint:      # 呼叫明確給的 node 優先於定義檔的 model
         node_hint, model_note = definition_model_hint(pool, adef)
@@ -1188,50 +1214,41 @@ async def _run_subagent(max_turns: int, active_defs: AgentDefs, args: dict[str, 
     try:
         if hasattr(pool, "dispatch_auxiliary"):
             decision = await pool.dispatch_auxiliary(
-                "subagent",
-                explicit=node_hint,
-                deferrable=False,
-                background=background,
+                "subagent", explicit=node_hint, deferrable=False, background=background,
             )
             assert decision is not None
             child_model: ModelClient = decision.model
             reservation = decision.reservation
         elif hasattr(pool, "for_subagent"):
             child_model = pool.for_subagent(
-                explicit=node_hint,
-                preferred_tiers=preferred_tiers,
-                background=background,
+                explicit=node_hint, preferred_tiers=preferred_tiers, background=background,
             )
         else:
             child_model = pool.for_tier(node_hint) if node_hint else pool.for_role("subagent")
     except NoModelConfiguredError as e:
-        scope.run.release_subagent()
         return ToolOutput(f"Error: {e}", True)
+    return child_model, reservation, note
 
-    def _release_reservation() -> None:
-        if reservation is not None:
-            reservation.release()
 
-    if background and not runner.has_room(bg_limit):
-        _release_reservation()
-        scope.run.release_subagent()
-        return _bg_limit_error(runner.live_count(), bg_limit)
-
-    name = next_subagent_id(parent)
-
+async def _prepare_subagent_worktree(
+    parent: Agent,
+    tctx: ToolContext,
+    *,
+    name: str,
+    iso_mode: str,
+    worktree_disallowed: bool,
+    note: str,
+) -> tuple[WorktreeManager | None, Worktree | None, str, str] | ToolOutput:
     wt_mgr: WorktreeManager | None = None
     wt: Worktree | None = None
     wt_id = ""
     wt_prefix = name.replace(".", "-")
     if iso_mode == "worktree":
-        wt_mgr = parent.services.worktrees or WorktreeManager(scope.workdir)
+        wt_mgr = parent.services.worktrees or WorktreeManager(parent.scope.workdir)
         wt_id = f"{wt_prefix}-{uuid.uuid4().hex[:8]}"
         try:
             wt = await asyncio.to_thread(wt_mgr.ensure, wt_id)
         except WorktreeError as e:
-            _release_reservation()
-            scope.run.release_subagent()
-            release_subagent_id(parent, name)
             return ToolOutput(f"Error: {e}", True)
         if wt.created:
             tctx.send(ev.WorktreeCreated(task_id=wt_id, path=str(wt.path), branch=wt.branch))
@@ -1261,57 +1278,16 @@ async def _run_subagent(max_turns: int, active_defs: AgentDefs, args: dict[str, 
                 else:
                     if wt.created:
                         tctx.send(ev.WorktreeCreated(task_id=wt_id, path=str(wt.path), branch=wt.branch))
+    return wt_mgr, wt, wt_id, note
 
-    if background and not runner.has_room(bg_limit):
-        _release_reservation()
-        scope.run.release_subagent()
-        release_subagent_id(parent, name)
-        await _finalize_worktree(wt_mgr, wt, wt_id, tctx)
-        return _bg_limit_error(runner.live_count(), bg_limit)
 
-    handed_task_id = ""
-    if bound_task is not None:
-        if mode != "plan":
-            assert parent.services.tasks is not None
-            try:
-                bound_task, _ = parent.services.tasks.update(
-                    bound_task.id,
-                    agent=name,
-                    status="in_progress",
-                    owner=name,
-                )
-            except TaskError as e:
-                _release_reservation()
-                scope.run.release_subagent()
-                release_subagent_id(parent, name)
-                await _finalize_worktree(wt_mgr, wt, wt_id, tctx)
-                return ToolOutput(f"Error: {e}", True)
-            handed_task_id = bound_task.id
-        else:
-            note = _append_note(
-                note,
-                f"task #{bound_task.id} context injected read-only in plan mode (ownership unchanged)",
-            )
-    effective_prompt = (
-        f"{_format_assigned_task(bound_task, read_only=(mode == 'plan'))}\n\n{prompt}"
-        if bound_task is not None
-        else prompt
-    )
-
-    def _release_task_on_exit() -> None:
-        if not handed_task_id or parent.services.tasks is None:
-            return
-        try:
-            cur = parent.services.tasks.get(handed_task_id)
-            if cur.status == "in_progress" and cur.owner == name:
-                parent.services.tasks.update(handed_task_id, agent=name, owner=scope.name)
-        except TaskError:
-            pass
-
-    lead_ep = getattr(getattr(parent.lead_model, "base", parent.lead_model), "endpoint", None)
-    child_ep = getattr(getattr(child_model, "base", child_model), "endpoint", None)
-    shared_with_lead = lead_ep is not None and child_ep is not None and lead_ep is child_ep
-
+def _make_endpoint_slot_helpers(
+    parent: Agent,
+    child_ep: Any,
+    reservation: Any,
+    *,
+    shared_with_lead: bool,
+) -> tuple[Callable[..., bool], Callable[..., Any]]:
     def _endpoint_sem_busy(ep: Any, *, is_bg: bool) -> bool:
         if ep is None:
             return False
@@ -1364,8 +1340,119 @@ async def _run_subagent(max_turns: int, active_defs: AgentDefs, args: dict[str, 
             on_acquired()
         return await _drive(child_agent, child_prompt, can_use_tool, forward, progress)
 
-    excluded = child_excluded_tools(parent) | dropped_tools
-    # 從不詢問的子 agent（dontAsk，或 dontAsk 父 agent 底下的）問不到人：不給 AskUser，提示也不說能問
+    return _endpoint_sem_busy, _drive_with_endpoint_slot
+
+
+async def _run_subagent(max_turns: int, active_defs: AgentDefs, args: dict[str, Any], tctx: ToolContext) -> ToolOutput:
+    parent = tctx.agent
+    if parent is None:
+        return ToolOutput("Error: Agent tool needs an agent context", True)
+    action = str(args.get("action") or "spawn").strip().lower()
+    if action not in ("spawn", "status", "stop"):
+        return ToolOutput(f"Error: unsupported Agent action {action!r}; use 'spawn', 'status', or 'stop'", True)
+    if action == "status":
+        target = str(args.get("task_id") or args.get("agent_id") or args.get("name") or "").strip()
+        return _subagent_status(parent, target)
+    if action == "stop":
+        target = str(args.get("task_id") or args.get("agent_id") or args.get("name") or "").strip()
+        return _subagent_stop(parent, target)
+
+    plan = _parse_spawn_request(parent, active_defs, args)
+    if isinstance(plan, ToolOutput):
+        return plan
+
+    scope, runner, cfg = parent.scope, parent.services.background_tasks, parent.config
+    if not scope.run.claim_subagent():   # 檢查與記帳之間沒有 await：同一批並行的 Agent 呼叫也不會超過
+        return ToolOutput(
+            f"Error: this request already started {scope.run.total_subagents_started} subagents "
+            f"(max_total_subagents {cfg.max_total_subagents}); do the remaining work yourself",
+            True,
+        )
+    adef, mode, background, bg_limit = plan.adef, plan.mode, plan.background, plan.bg_limit
+    agent_type = adef.name if adef is not None else GENERAL
+    title = agent_type   # 畫面與 hook 都用 agent 類型（同 Claude Code）；name 只當內部 ID
+
+    acquired = await _acquire_subagent_model(
+        parent.services.model_pool, adef, args, background=background, note=plan.note,
+    )
+    if isinstance(acquired, ToolOutput):
+        scope.run.release_subagent()
+        return acquired
+    child_model, reservation, note = acquired
+
+    def _release_reservation() -> None:
+        if reservation is not None:
+            reservation.release()
+
+    if background and not runner.has_room(bg_limit):
+        _release_reservation()
+        scope.run.release_subagent()
+        return _bg_limit_error(runner.live_count(), bg_limit)
+
+    name = next_subagent_id(parent)
+    wt_prepared = await _prepare_subagent_worktree(
+        parent, tctx, name=name, iso_mode=plan.iso_mode,
+        worktree_disallowed=plan.worktree_disallowed, note=note,
+    )
+    if isinstance(wt_prepared, ToolOutput):
+        _release_reservation()
+        scope.run.release_subagent()
+        release_subagent_id(parent, name)
+        return wt_prepared
+    wt_mgr, wt, wt_id, note = wt_prepared
+
+    if background and not runner.has_room(bg_limit):
+        _release_reservation()
+        scope.run.release_subagent()
+        release_subagent_id(parent, name)
+        await _finalize_worktree(wt_mgr, wt, wt_id, tctx)
+        return _bg_limit_error(runner.live_count(), bg_limit)
+
+    bound_task = plan.bound_task
+    handed_task_id = ""
+    if bound_task is not None:
+        if mode != "plan":
+            assert parent.services.tasks is not None
+            try:
+                bound_task, _ = parent.services.tasks.update(
+                    bound_task.id, agent=name, status="in_progress", owner=name,
+                )
+            except TaskError as e:
+                _release_reservation()
+                scope.run.release_subagent()
+                release_subagent_id(parent, name)
+                await _finalize_worktree(wt_mgr, wt, wt_id, tctx)
+                return ToolOutput(f"Error: {e}", True)
+            handed_task_id = bound_task.id
+        else:
+            note = _append_note(
+                note,
+                f"task #{bound_task.id} context injected read-only in plan mode (ownership unchanged)",
+            )
+    effective_prompt = (
+        f"{_format_assigned_task(bound_task, read_only=(mode == 'plan'))}\n\n{plan.prompt}"
+        if bound_task is not None
+        else plan.prompt
+    )
+
+    def _release_task_on_exit() -> None:
+        if not handed_task_id or parent.services.tasks is None:
+            return
+        try:
+            cur = parent.services.tasks.get(handed_task_id)
+            if cur.status == "in_progress" and cur.owner == name:
+                parent.services.tasks.update(handed_task_id, agent=name, owner=scope.name)
+        except TaskError:
+            pass
+
+    lead_ep = getattr(getattr(parent.lead_model, "base", parent.lead_model), "endpoint", None)
+    child_ep = getattr(getattr(child_model, "base", child_model), "endpoint", None)
+    shared_with_lead = lead_ep is not None and child_ep is not None and lead_ep is child_ep
+    _endpoint_sem_busy, _drive_with_endpoint_slot = _make_endpoint_slot_helpers(
+        parent, child_ep, reservation, shared_with_lead=shared_with_lead,
+    )
+
+    excluded = child_excluded_tools(parent) | plan.dropped_tools
     can_ask = (not background and scope.ask_user is not None and "AskUser" not in excluded
                and not never_asks(mode, parent.check_scope().never_asks))
     extra = SUBAGENT_PROMPT.format(ask_note=ASK_NOTE if can_ask else NO_ASK_NOTE)
@@ -1387,16 +1474,10 @@ async def _run_subagent(max_turns: int, active_defs: AgentDefs, args: dict[str, 
     )
 
     is_read_only = (mode == "plan") or (adef is not None and adef.strict_read_only)
-    needs_shared_write_lock = background and (not is_read_only) and (wt is None) and (iso_mode != "shared")
+    needs_shared_write_lock = background and (not is_read_only) and (wt is None) and (plan.iso_mode != "shared")
 
-    jobs = parent.services.jobs
-    wal = scope.session
-    model_name = str(getattr(child_model, "name", "") or "")
-    started = time.perf_counter()
     registry = parent.services.agent_registry
     registry.attach_main(scope.usage.root(), model=str(getattr(scope.model, "name", "") or ""))
-    bg_tctx = _bg_tool_context(parent, tctx.tool_call_id)
-    bg_can_use_tool = _make_bg_can_use_tool(parent, name)
     turns_box = [0]
     finished_emitted = False
 
@@ -1415,15 +1496,9 @@ async def _run_subagent(max_turns: int, active_defs: AgentDefs, args: dict[str, 
             return
         finished_emitted = True
         emitter.send(ev.SubagentFinished(
-            name=name,
-            title=title,
-            stop_reason=stop_reason,
-            turns=turns,
-            result_preview=result_preview,
-            description=desc,
-            background=is_bg,
-            stopped_jobs=list(stopped_jobs),
-            **metrics,
+            name=name, title=title, stop_reason=stop_reason, turns=turns,
+            result_preview=result_preview, description=plan.desc, background=is_bg,
+            stopped_jobs=list(stopped_jobs), **metrics,
         ))
 
     def observe(e: Any) -> None:
@@ -1435,18 +1510,20 @@ async def _run_subagent(max_turns: int, active_defs: AgentDefs, args: dict[str, 
         registry.observe(name, e)
 
     run_ctx = _SubagentRun(
-        parent=parent, tctx=tctx, bg_tctx=bg_tctx, scope=scope, child=child,
-        child_model=child_model, child_ep=child_ep, name=name, title=title, desc=desc,
-        agent_type=agent_type, mode=mode, model_name=model_name, prompt=prompt,
-        effective_prompt=effective_prompt, wal=wal, registry=registry, runner=runner,
-        jobs=jobs, bg_can_use_tool=bg_can_use_tool, bg_concurrency=bg_concurrency,
-        bg_limit=bg_limit, needs_shared_write_lock=needs_shared_write_lock,
-        started=started, note=note, wt=wt, wt_id=wt_id, wt_mgr=wt_mgr,
+        parent=parent, tctx=tctx, bg_tctx=_bg_tool_context(parent, tctx.tool_call_id),
+        scope=scope, child=child, child_model=child_model, child_ep=child_ep,
+        name=name, title=title, desc=plan.desc, agent_type=agent_type, mode=mode,
+        model_name=str(getattr(child_model, "name", "") or ""), prompt=plan.prompt,
+        effective_prompt=effective_prompt, wal=scope.session, registry=registry,
+        runner=runner, jobs=parent.services.jobs,
+        bg_can_use_tool=_make_bg_can_use_tool(parent, name),
+        bg_concurrency=plan.bg_concurrency, bg_limit=bg_limit,
+        needs_shared_write_lock=needs_shared_write_lock, started=time.perf_counter(),
+        note=note, wt=wt, wt_id=wt_id, wt_mgr=wt_mgr,
         _endpoint_sem_busy=_endpoint_sem_busy, _drive_with_endpoint_slot=_drive_with_endpoint_slot,
         emit_finished=emit_finished, observe=observe,
         _release_reservation=_release_reservation, _release_task_on_exit=_release_task_on_exit,
     )
-    # Keep ctx.turns_seen synced with observe()
     _orig_observe = observe
 
     def _synced_observe(e: Any) -> None:
