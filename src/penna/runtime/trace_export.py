@@ -1,24 +1,32 @@
-"""把 trace 轉成訓練資料：每次主對話的模型呼叫一行 {"messages", "tools", "meta"}。
+"""把 trace 轉成訓練資料，支援兩種輸出格式：
 
-messages 是那次實際送出的請求（系統提示 + 訊息）再加上模型的完整回應；推理放在回應的 reasoning_content。
-這是 OpenAI 對話格式，SFT 工具（TRL、Axolotl、LLaMA-Factory 的 sharegpt/openai 格式）可以直接讀；
-多輪對話的每一輪各自是一筆，前面的輪次在 messages 裡，只有最後那則 assistant 是要學的回應。
+- sft（預設）：OpenAI Chat JSONL，每次主對話的模型呼叫一行 {"messages", "tools", "meta"}。
+  TRL、Axolotl、LLaMA-Factory 可直接讀；預設跳過出錯的呼叫（include_errors=False）。
+- atif：Harbor ATIF v2.0 NDJSON，每條 trajectory（(run_id, agent)）一行，
+  保留完整步驟、推理內容、工具呼叫與結果、compaction/rewind 邊界、subagent 父子連結、
+  可選的 TITO token IDs/logprobs 與 verifier_signal；預設保留失敗與重試（include_errors=True）。
 
-預設跳過出錯的呼叫（error 不是空的，或沒有 response_sha，例如 schema 1 的舊 trace）；
-被重送過的呼叫（restarts > 0）照樣匯出，回應是最後那次成功的串流，meta.restarts 標出來給你自己過濾。
+預設啟用機密遮罩（redact=True，使用 redact_secrets 並納入環境變數中的已知金鑰）；
+傳入 --no-redact 或 redact=False 可輸出未遮罩的內容。
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import re
 import sys
+from collections.abc import Iterable, Iterator
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Literal
 
-from ..utils.redact import redact
+from ..config.primitives import SECRET_NAME_PATTERN, env_copy, is_placeholder_api_key
+from ..utils.redact import MIN_LITERAL_SECRET_CHARS, redact_secrets
 
+ExportFormat = Literal["sft", "atif"]
+_EXPORT_FORMATS = ("sft", "atif")
 _SHA_RE = re.compile(r"^[0-9a-fA-F]{8,64}$")
+_TITO_KEYS = ("prompt_token_ids", "completion_token_ids", "logprobs")
 
 
 def _valid_sha(raw: Any) -> str:
@@ -35,30 +43,43 @@ def _safe_path(root: Path, rel: str) -> Path:
     return target
 
 
-def _redact_value(value: Any) -> Any:
+def _env_known_secrets() -> tuple[str, ...]:
+    secrets: list[str] = []
+    for key, val in env_copy().items():
+        if not SECRET_NAME_PATTERN.search(key):
+            continue
+        cleaned = val.strip()
+        if len(cleaned) >= MIN_LITERAL_SECRET_CHARS and not is_placeholder_api_key(cleaned):
+            secrets.append(cleaned)
+    return tuple(dict.fromkeys(secrets))
+
+
+def _redact_value(value: Any, *, known_secrets: Iterable[str] = ()) -> Any:
     if isinstance(value, str):
-        return redact(value)
+        return redact_secrets(value, known_secrets)
     if isinstance(value, list):
-        return [_redact_value(item) for item in value]
+        return [_redact_value(item, known_secrets=known_secrets) for item in value]
     if isinstance(value, dict):
-        return {(_redact_value(k) if isinstance(k, str) else k): _redact_value(v) for k, v in value.items()}
+        return {
+            (_redact_value(k, known_secrets=known_secrets) if isinstance(k, str) else k): _redact_value(
+                v, known_secrets=known_secrets
+            )
+            for k, v in value.items()
+        }
     return value
+
+
+def _maybe_redact(value: Any, *, redact: bool, known_secrets: Iterable[str]) -> Any:
+    if not redact:
+        return value
+    return _redact_value(value, known_secrets=known_secrets)
 
 
 def _load(root: Path, rel: str) -> Any:
     return json.loads(_safe_path(root, rel).read_text(encoding="utf-8", errors="surrogatepass"))
 
 
-def run_dirs(path: Path) -> list[Path]:
-    """path 是一個 run 目錄（有 events.jsonl）就是它自己，否則是它底下所有的 run 目錄。"""
-    path = Path(path)
-    if (path / "events.jsonl").is_file():
-        return [path]
-    return sorted(p for p in path.iterdir() if (p / "events.jsonl").is_file()) if path.is_dir() else []
-
-
-def samples(root: Path, *, agents: str = "lead", include_errors: bool = False) -> Iterator[dict[str, Any]]:
-    """一個 run 目錄裡的訓練樣本。agents：lead（只要主 agent）或 all（子 agent 也要）。"""
+def _read_manifest_and_events(root: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     root_resolved = root.resolve()
     manifest: dict[str, Any] = {}
     if (root_resolved / "manifest.json").is_file():
@@ -71,7 +92,8 @@ def samples(root: Path, *, agents: str = "lead", include_errors: bool = False) -
     try:
         raw_events = _safe_path(root_resolved, "events.jsonl").read_bytes()
     except (OSError, ValueError):
-        return
+        return manifest, []
+    rows: list[dict[str, Any]] = []
     for line in raw_events.split(b"\n"):
         if not line.strip():
             continue
@@ -79,8 +101,79 @@ def samples(root: Path, *, agents: str = "lead", include_errors: bool = False) -
             row = json.loads(line)
         except (ValueError, RecursionError):
             continue                                    # 行程當掉時寫一半的那行
-        if not isinstance(row, dict):
+        if isinstance(row, dict):
+            rows.append(row)
+    return manifest, rows
+
+
+def _parse_tool_arguments(raw: Any) -> Any:
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                return parsed
+        except (ValueError, RecursionError):
+            pass
+        return raw
+    return raw
+
+
+def _extract_tito(row: dict[str, Any]) -> dict[str, Any]:
+    tito: dict[str, Any] = {}
+    nested = row.get("tito")
+    if isinstance(nested, dict):
+        for k in _TITO_KEYS:
+            if k in nested and nested[k] is not None:
+                tito[k] = nested[k]
+    for k in _TITO_KEYS:
+        if k not in tito and k in row and row[k] is not None:
+            tito[k] = row[k]
+    return tito
+
+
+def _format_tool_calls(raw_calls: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw_calls, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for tc in raw_calls:
+        if not isinstance(tc, dict):
             continue
+        fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+        name = fn.get("name") if fn else tc.get("name", "")
+        raw_args = fn.get("arguments") if fn else tc.get("arguments", "")
+        out.append({
+            "id": str(tc.get("id") or ""),
+            "name": str(name or ""),
+            "arguments": _parse_tool_arguments(raw_args),
+        })
+    return out
+
+
+def run_dirs(path: Path | str) -> list[Path]:
+    """path 是一個 run 目錄（有 events.jsonl）就是它自己，否則是它底下所有的 run 目錄。"""
+    p = Path(path)
+    if (p / "events.jsonl").is_file():
+        return [p]
+    if not p.is_dir():
+        return []
+    return sorted(child for child in p.iterdir() if child.is_dir() and (child / "events.jsonl").is_file())
+
+
+def samples(
+    root: Path,
+    *,
+    agents: str = "lead",
+    include_errors: bool = False,
+    redact: bool = True,
+    known_secrets: Iterable[str] | None = None,
+) -> Iterator[dict[str, Any]]:
+    """一個 run 目錄裡的 SFT 訓練樣本。agents：lead（只要主 agent）或 all（子 agent 也要）。"""
+    root_resolved = root.resolve()
+    secrets = tuple(known_secrets) if known_secrets is not None else (_env_known_secrets() if redact else ())
+    manifest, rows = _read_manifest_and_events(root_resolved)
+    for row in rows:
         if row.get("type") != "model_call" or row.get("role") != "turn":
             continue
         if agents == "lead" and row.get("agent") != "lead":
@@ -112,41 +205,409 @@ def samples(root: Path, *, agents: str = "lead", include_errors: bool = False) -
             tools = _load(root_resolved, f"tools/{tools_sha}.json")
         except (OSError, ValueError, KeyError, TypeError, RecursionError):
             continue
-        meta = {"run_id": manifest.get("run_id", root.name), "seq": row.get("seq"), "agent": row.get("agent"),
-                "model": row.get("model"), "node": row.get("node", ""), "finish": row.get("finish"),
-                "usage": row.get("usage") or {}, "restarts": row.get("restarts", 0), "error": row.get("error", ""),
-                "sampling": row.get("sampling") or {}, "harness_version": manifest.get("harness_version", "")}
-        yield _redact_value({"messages": messages, "tools": tools, "meta": meta})
+        meta = {
+            "run_id": manifest.get("run_id", root.name),
+            "seq": row.get("seq"),
+            "agent": row.get("agent"),
+            "model": row.get("model"),
+            "node": row.get("node", ""),
+            "finish": row.get("finish"),
+            "usage": row.get("usage") or {},
+            "restarts": row.get("restarts", 0),
+            "error": row.get("error", ""),
+            "sampling": row.get("sampling") or {},
+            "harness_version": manifest.get("harness_version", ""),
+        }
+        yield _maybe_redact({"messages": messages, "tools": tools, "meta": meta}, redact=redact, known_secrets=secrets)
 
 
-def export(path: Path, out: Path, *, agents: str = "lead", include_errors: bool = False) -> int:
-    """把 path（一個 run 目錄，或裝著多個 run 的 traces 目錄）匯出成 out（JSONL）；回傳寫了幾筆。"""
-    n = 0
+def _build_agent_trajectory(
+    root_resolved: Path,
+    manifest: dict[str, Any],
+    run_id: str,
+    agent_name: str,
+    rows: list[dict[str, Any]],
+    *,
+    spawn_parent: tuple[str, str] | None,
+    verifier_signal: dict[str, Any] | None,
+    include_errors: bool,
+) -> dict[str, Any] | None:
+    steps: list[dict[str, Any]] = []
+    call_id_to_step: dict[str, dict[str, Any]] = {}
+    last_agent_step: dict[str, Any] | None = None
+    prev_msg_shas: list[str] = []
+    emitted_system_prompt = False
+    primary_model = ""
+    parent_agent: str | None = spawn_parent[0] if spawn_parent else None
+    parent_tool_call_id: str | None = spawn_parent[1] if spawn_parent and spawn_parent[1] else None
+    tools_payload: Any = None
+
+    for row in rows:
+        rtype = row.get("type")
+        ts = row.get("ts")
+        if row.get("parent_agent") and not parent_agent:
+            parent_agent = str(row["parent_agent"])
+        if row.get("parent_tool_call_id") and not parent_tool_call_id:
+            parent_tool_call_id = str(row["parent_tool_call_id"])
+
+        if rtype in ("compaction_done", "compaction_cleared", "compaction_boundary"):
+            boundary: dict[str, Any] = {
+                "kind": row.get("kind") or rtype,
+                "seq": row.get("seq"),
+            }
+            for key in ("tokens_before", "tokens_after", "tool_call_ids", "detail"):
+                if key in row and row[key] is not None:
+                    boundary[key] = row[key]
+            steps.append({
+                "timestamp": ts,
+                "source": "system",
+                "message": str(row.get("detail") or f"Compaction ({boundary['kind']})"),
+                "compaction_boundary": boundary,
+            })
+            continue
+
+        if rtype == "workspace_rewound":
+            rewind: dict[str, Any] = {
+                "checkpoint_id": row.get("checkpoint_id"),
+                "label": row.get("label", ""),
+                "tree_sha": row.get("tree_sha", ""),
+                "turn": row.get("turn"),
+                "seq": row.get("seq"),
+            }
+            steps.append({
+                "timestamp": ts,
+                "source": "system",
+                "message": f"Workspace rewound to checkpoint #{rewind['checkpoint_id']} ({rewind['label']})",
+                "rewind_boundary": rewind,
+            })
+            continue
+
+        if rtype == "tool_result":
+            tc_id = str(row.get("tool_call_id") or "")
+            obs_entry: dict[str, Any] = {
+                "tool_call_id": tc_id,
+                "name": str(row.get("name") or ""),
+                "content": row.get("content", ""),
+                "is_error": bool(row.get("is_error", False)),
+                "exit_code": row.get("exit_code"),
+            }
+            if row.get("duration_s") is not None:
+                obs_entry["duration_s"] = row.get("duration_s")
+            if row.get("output_path"):
+                obs_entry["output_path"] = row.get("output_path")
+            target = call_id_to_step.get(tc_id) or last_agent_step
+            if target is not None:
+                target.setdefault("observation", {"results": []})["results"].append(obs_entry)
+            else:
+                steps.append({
+                    "timestamp": ts,
+                    "source": "system",
+                    "message": "",
+                    "observation": {"results": [obs_entry]},
+                })
+            continue
+
+        if rtype != "model_call" or row.get("role") != "turn":
+            continue
+
+        failed = row.get("error", "") != ""
+        if failed and not include_errors:
+            continue
+
+        if not primary_model and row.get("model"):
+            primary_model = str(row["model"])
+
+        raw_prompt_sha = row.get("prompt_sha")
+        if not emitted_system_prompt and isinstance(raw_prompt_sha, str):
+            try:
+                prompt_sha = _valid_sha(raw_prompt_sha)
+                system_text = _safe_path(root_resolved, f"prompts/{prompt_sha}.txt").read_text(
+                    encoding="utf-8", errors="surrogatepass"
+                )
+                if system_text:
+                    steps.append({
+                        "timestamp": ts,
+                        "source": "system",
+                        "message": system_text,
+                    })
+                    emitted_system_prompt = True
+            except (OSError, ValueError):
+                pass
+
+        raw_tools_sha = row.get("tools_sha")
+        if tools_payload is None and isinstance(raw_tools_sha, str):
+            try:
+                tools_sha = _valid_sha(raw_tools_sha)
+                tools_payload = _load(root_resolved, f"tools/{tools_sha}.json")
+            except (OSError, ValueError, RecursionError):
+                pass
+
+        msg_shas = row.get("message_shas")
+        if isinstance(msg_shas, list):
+            valid_shas: list[str] = []
+            for s in msg_shas:
+                try:
+                    valid_shas.append(_valid_sha(s))
+                except ValueError:
+                    valid_shas = []
+                    break
+            if valid_shas:
+                shared = 0
+                limit = min(len(prev_msg_shas), len(valid_shas))
+                while shared < limit and prev_msg_shas[shared] == valid_shas[shared]:
+                    shared += 1
+                for sha in valid_shas[shared:]:
+                    try:
+                        msg = _load(root_resolved, f"messages/{sha}.json")
+                    except (OSError, ValueError, RecursionError):
+                        continue
+                    if not isinstance(msg, dict) or msg.get("role") != "user":
+                        continue
+                    content = msg.get("content")
+                    steps.append({
+                        "timestamp": ts,
+                        "source": "user",
+                        "message": "" if content is None else content,
+                    })
+                prev_msg_shas = valid_shas
+
+        resp_msg: dict[str, Any] = {}
+        raw_resp_sha = row.get("response_sha")
+        if isinstance(raw_resp_sha, str):
+            try:
+                resp_sha = _valid_sha(raw_resp_sha)
+                loaded_resp = _load(root_resolved, f"messages/{resp_sha}.json")
+                if isinstance(loaded_resp, dict):
+                    resp_msg = loaded_resp
+            except (OSError, ValueError, RecursionError):
+                resp_msg = {}
+        elif not failed:
+            continue
+
+        raw_usage = row.get("usage")
+        usage: dict[str, Any] = raw_usage if isinstance(raw_usage, dict) else {}
+        metrics: dict[str, Any] = {
+            "prompt_tokens": int(usage.get("prompt_tokens") or 0),
+            "completion_tokens": int(usage.get("completion_tokens") or 0),
+            "cached_tokens": int(usage.get("cached_tokens") or 0),
+            "finish_reason": str(row.get("finish") or row.get("finish_reason") or ""),
+            "sampling": row.get("sampling") if isinstance(row.get("sampling"), dict) else {},
+        }
+        tito = _extract_tito(row)
+        if tito:
+            metrics.update(tito)
+
+        resp_content = resp_msg.get("content")
+        step: dict[str, Any] = {
+            "timestamp": ts,
+            "source": "agent",
+            "message": "" if resp_content is None else resp_content,
+            "metrics": metrics,
+        }
+        reasoning = resp_msg.get("reasoning_content")
+        if reasoning:
+            step["reasoning_content"] = reasoning
+        formatted_calls = _format_tool_calls(resp_msg.get("tool_calls"))
+        if formatted_calls:
+            step["tool_calls"] = formatted_calls
+            for fc in formatted_calls:
+                if fc["id"]:
+                    call_id_to_step[fc["id"]] = step
+        if row.get("restarts"):
+            step["restarts"] = row["restarts"]
+        if failed:
+            step["error"] = row.get("error", "")
+
+        steps.append(step)
+        last_agent_step = step
+
+    if not steps:
+        return None
+
+    for idx, step in enumerate(steps, 1):
+        step["step_id"] = idx
+
+    traj: dict[str, Any] = {
+        "schema_version": "ATIF-v2.0",
+        "session_id": run_id,
+        "trajectory_id": f"{run_id}:{agent_name}",
+        "agent": {
+            "name": agent_name,
+            "version": str(manifest.get("harness_version") or ""),
+            "model_name": primary_model,
+            "parent_agent": parent_agent,
+            "parent_tool_call_id": parent_tool_call_id,
+        },
+        "steps": steps,
+    }
+    if tools_payload is not None:
+        traj["tools"] = tools_payload
+    if verifier_signal is not None:
+        traj["verifier_signal"] = verifier_signal
+    return traj
+
+
+def trajectories(
+    root: Path,
+    *,
+    agents: str = "lead",
+    include_errors: bool = True,
+    redact: bool = True,
+    known_secrets: Iterable[str] | None = None,
+) -> Iterator[dict[str, Any]]:
+    """一個 run 目錄裡的 Harbor ATIF v2.0 trajectories。預設保留失敗步驟與重試（include_errors=True）。"""
+    root_resolved = root.resolve()
+    secrets = tuple(known_secrets) if known_secrets is not None else (_env_known_secrets() if redact else ())
+    manifest, rows = _read_manifest_and_events(root_resolved)
+    if not rows:
+        return
+
+    run_id = str(manifest.get("run_id") or root.name)
+    by_agent: dict[str, list[dict[str, Any]]] = {}
+    agent_order: list[str] = []
+    spawn_links: dict[str, tuple[str, str]] = {}
+    global_verifier: dict[str, Any] | None = None
+    agent_verifiers: dict[str, dict[str, Any]] = {}
+
+    for row in rows:
+        rtype = row.get("type")
+        if rtype == "subagent_spawned":
+            child = str(row.get("name") or "")
+            if child:
+                spawn_links[child] = (
+                    str(row.get("parent_agent") or row.get("agent") or "lead"),
+                    str(row.get("parent_tool_call_id") or row.get("tool_call_id") or ""),
+                )
+        if rtype == "verifier_signal":
+            sig = {k: v for k, v in row.items() if k not in ("type", "seq")}
+            sig_agent = row.get("agent")
+            if isinstance(sig_agent, str) and sig_agent:
+                agent_verifiers[sig_agent] = sig
+            else:
+                global_verifier = sig
+            continue
+        row_agent = row.get("agent")
+        if not isinstance(row_agent, str) or not row_agent:
+            continue
+        if row_agent not in by_agent:
+            by_agent[row_agent] = []
+            agent_order.append(row_agent)
+        by_agent[row_agent].append(row)
+
+    selected = ["lead"] if agents == "lead" else agent_order
+    for agent_name in selected:
+        agent_rows = by_agent.get(agent_name)
+        if not agent_rows:
+            continue
+        verifier_signal = agent_verifiers.get(agent_name) if agent_name in agent_verifiers else global_verifier
+        traj = _build_agent_trajectory(
+            root_resolved,
+            manifest,
+            run_id,
+            agent_name,
+            agent_rows,
+            spawn_parent=spawn_links.get(agent_name),
+            verifier_signal=verifier_signal,
+            include_errors=include_errors,
+        )
+        if traj is not None:
+            yield _maybe_redact(traj, redact=redact, known_secrets=secrets)
+
+
+def export_trace(
+    trace_path: Path | str,
+    out_path: Path | str,
+    *,
+    fmt: ExportFormat = "sft",
+    agents: str = "lead",
+    include_errors: bool | None = None,
+    redact: bool = True,
+) -> int:
+    """把 trace_path（單一 run 目錄，或含多個 <run-id> 子目錄的 traces 目錄）匯出成 JSONL/NDJSON。"""
+    if fmt not in _EXPORT_FORMATS:
+        raise ValueError(f"unsupported trace export format: {fmt!r} (expected one of {', '.join(_EXPORT_FORMATS)})")
+    effective_include_errors = (fmt == "atif") if include_errors is None else include_errors
+    secrets = _env_known_secrets() if redact else ()
+    out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
+    n = 0
     with out.open("w", encoding="utf-8", errors="surrogatepass", newline="\n") as f:
-        for root in run_dirs(path):
-            for sample in samples(root, agents=agents, include_errors=include_errors):
-                f.write(json.dumps(sample, ensure_ascii=False) + "\n")
+        for root in run_dirs(trace_path):
+            stream = (
+                trajectories(root, agents=agents, include_errors=effective_include_errors, redact=redact, known_secrets=secrets)
+                if fmt == "atif"
+                else samples(root, agents=agents, include_errors=effective_include_errors, redact=redact, known_secrets=secrets)
+            )
+            for item in stream:
+                f.write(json.dumps(item, ensure_ascii=False) + "\n")
                 n += 1
     return n
 
 
-def main(argv: list[str]) -> int:
-    import argparse
+def export_sft(
+    trace_path: Path | str,
+    out_path: Path | str,
+    *,
+    agents: str = "lead",
+    include_errors: bool = False,
+    redact: bool = True,
+) -> int:
+    return export_trace(trace_path, out_path, fmt="sft", agents=agents, include_errors=include_errors, redact=redact)
 
-    p = argparse.ArgumentParser(prog="penna trace export",
-                                description="把 trace 轉成訓練用 JSONL：每行 {messages, tools, meta}")
+
+def export_atif(
+    trace_path: Path | str,
+    out_path: Path | str,
+    *,
+    agents: str = "lead",
+    include_errors: bool = True,
+    redact: bool = True,
+) -> int:
+    return export_trace(trace_path, out_path, fmt="atif", agents=agents, include_errors=include_errors, redact=redact)
+
+
+def export(
+    path: Path | str,
+    out: Path | str,
+    *,
+    fmt: ExportFormat = "sft",
+    agents: str = "lead",
+    include_errors: bool | None = None,
+    redact: bool = True,
+) -> int:
+    """把 path（一個 run 目錄，或裝著多個 run 的 traces 目錄）匯出成 out（JSONL）；回傳寫了幾筆。"""
+    return export_trace(path, out, fmt=fmt, agents=agents, include_errors=include_errors, redact=redact)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="penna trace export",
+        description="把 trace 轉成訓練用 JSONL / NDJSON（sft：OpenAI Chat；atif：Harbor ATIF v2.0）",
+    )
     p.add_argument("path", help="一個 run 目錄，或 traces 目錄（匯出底下所有 run）")
     p.add_argument("-o", "--output", required=True, help="輸出的 .jsonl 檔")
+    p.add_argument("--format", choices=_EXPORT_FORMATS, default="sft", help="輸出格式：sft（預設）或 atif")
     p.add_argument("--agents", choices=("lead", "all"), default="lead", help="lead：只要主 agent；all：子 agent 也要")
-    p.add_argument("--include-errors", action="store_true", help="連出錯的呼叫也匯出（meta.error 標出）")
-    a = p.parse_args(argv)
+    p.add_argument("--include-errors", action="store_true", help="sft 模式下連出錯的呼叫也匯出（atif 預設已保留）")
+    p.add_argument("--no-redact", action="store_true", help="停用預設的機密遮罩")
+    return p
+
+
+def main(argv: list[str]) -> int:
+    a = build_parser().parse_args(argv)
     try:
         if not run_dirs(Path(a.path)):
             print(f"找不到 trace：{a.path}（要有 events.jsonl 的目錄，或它的上一層）")
             return 1
-        n = export(Path(a.path), Path(a.output), agents=a.agents, include_errors=a.include_errors)
-    except OSError as exc:
+        n = export_trace(
+            Path(a.path),
+            Path(a.output),
+            fmt=getattr(a, "format", "sft"),
+            agents=a.agents,
+            include_errors=True if a.include_errors else None,
+            redact=not getattr(a, "no_redact", False),
+        )
+    except (OSError, ValueError) as exc:
         print(f"無法匯出 trace 到 {a.output}：{exc}", file=sys.stderr)
         return 1
     print(f"已匯出 {n} 筆到 {a.output}")

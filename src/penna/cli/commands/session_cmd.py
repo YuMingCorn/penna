@@ -1121,6 +1121,84 @@ def cmd_tasks(app: App, args: str) -> Result | None:
 def cmd_session(app: App, args: str) -> Result | None:
     app.console.print(str(app.agent.scope.session.path), soft_wrap=True)
 
+
+@command("/trace", "", "管理本場 Execution Trace 錄製與匯出（SFT / ATIF）", "session")
+async def cmd_trace(app: App, args: str) -> Result:
+    from ...config.primitives import penna_home
+    from ...runtime.trace_export import export_trace
+
+    c = app.console
+    session = app.agent.scope.session
+    trace = getattr(session, "trace", None)
+    active = trace is not None
+
+    if not _can_prompt(app):
+        if active:
+            trace_root = getattr(trace, "root", "")
+            c.print(Text(f"Execution Trace 錄製中：{trace_root}", style="green"), soft_wrap=True)
+        else:
+            c.print(Text("Execution Trace 目前未開啟", style="dim"))
+        return Result()
+
+    from ..input_layer import Choice
+
+    if not active:
+        choices = [
+            Choice("1", "從現在起開啟本場 Trace 錄製", "僅記錄開啟後的回合，存於 user 端", value="enable"),
+            Choice("2", "取消", value="cancel"),
+        ]
+        picked = await _ask(app.input_layer.ask_choice, "Execution Trace 狀態：未開啟", choices, default="cancel")
+        if picked != "enable":
+            return Result()
+        enable_fn = getattr(session, "enable_trace", None)
+        if not callable(enable_fn):
+            c.print(Text("目前對話不支援動態開啟 Trace 錄製", style="yellow"))
+            return Result(error=True)
+        new_trace = enable_fn()
+        trace_root = getattr(new_trace, "root", None) or getattr(getattr(session, "trace", None), "root", None)
+        if trace_root is None:
+            c.print(Text("目前對話無法開啟 Trace 錄製（可能為非持久化工作階段）", style="yellow"))
+            return Result(error=True)
+        c.print(Text(f"已開啟本場 Trace 錄製：{trace_root}", style="green"), soft_wrap=True)
+        return Result()
+
+    choices = [
+        Choice("1", "匯出目前對話（SFT）", "OpenAI Chat JSONL，自動遮罩機密", value="export_sft"),
+        Choice("2", "匯出目前對話（ATIF / RL）", "Harbor ATIF v2.0 NDJSON，保留完整步驟與失敗重試", value="export_atif"),
+        Choice("3", "停止本場 Trace 錄製", value="disable"),
+        Choice("4", "取消", value="cancel"),
+    ]
+    trace_root = getattr(trace, "root", None)
+    prompt = f"Execution Trace 狀態：錄製中（{trace_root}）" if trace_root else "Execution Trace 狀態：錄製中"
+    picked = await _ask(app.input_layer.ask_choice, prompt, choices, default="cancel")
+    if picked in ("export_sft", "export_atif"):
+        fmt = "sft" if picked == "export_sft" else "atif"
+        flush_fn = getattr(trace, "flush", None)
+        if callable(flush_fn):
+            flush_fn()
+        if trace_root is None:
+            c.print(Text("找不到目前的 Trace 目錄，無法匯出", style="red"))
+            return Result(error=True)
+        root_path = Path(trace_root)
+        run_id = root_path.name or str(getattr(session, "id", "session")).split(".")[0]
+        out_path = penna_home() / "exports" / f"{run_id}.{fmt}.jsonl"
+        try:
+            n = export_trace(root_path, out_path, fmt=fmt, redact=True)
+        except (OSError, ValueError) as exc:
+            c.print(Text(f"匯出失敗：{exc}", style="red"), soft_wrap=True)
+            return Result(error=True)
+        c.print(Text(f"已匯出 {n} 筆（{fmt.upper()}）到 {out_path}", style="green"), soft_wrap=True)
+        return Result()
+    if picked == "disable":
+        disable_fn = getattr(session, "disable_trace", None)
+        if not callable(disable_fn):
+            c.print(Text("目前對話不支援停止 Trace 錄製", style="yellow"))
+            return Result(error=True)
+        disable_fn()
+        c.print(Text("已停止本場 Trace 錄製（已寫入的紀錄保留於磁碟）", style="yellow"))
+        return Result()
+    return Result()
+
 @command("/trust", "", "檢視或管理本專案資料夾的信任狀態（使用者層的 trust.json）", "perm")
 async def cmd_trust(app: App, args: str) -> Result | None:
     from ...permission.trust import TrustStore, normalize_dir, project_trust_root, scan_workspace_risks
