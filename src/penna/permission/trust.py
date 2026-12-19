@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
@@ -222,7 +223,7 @@ def _agent_def_items(roots: Path | tuple[Path, ...], home: Path | None) -> list[
 
 
 @contextmanager
-def without_project_dotenv():
+def without_project_dotenv() -> Iterator[None]:
     try:
         import dotenv
     except ImportError:
@@ -282,7 +283,7 @@ class TrustStore:
                 tmp.unlink(missing_ok=True)
             return False
 
-    def _update(self, change) -> bool:
+    def _update(self, change: Callable[[list[str]], list[str]]) -> bool:
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             with file_lock(self.path.with_name(f"{self.path.name}.lock"), TRUST_LOCK_SECONDS):

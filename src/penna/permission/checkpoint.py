@@ -104,7 +104,7 @@ class CheckpointManager:
         *args: str,
         cwd: Path | None = None,
         env: dict[str, str] | None = None,
-    ) -> subprocess.CompletedProcess | None:
+    ) -> subprocess.CompletedProcess[str] | None:
         try:
             done = subprocess.run(
                 [self.git_cmd, *args],

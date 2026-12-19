@@ -13,7 +13,7 @@ import fnmatch
 import re
 import shlex
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Sequence, Set as AbstractSet
 from functools import lru_cache
 from pathlib import Path
 
@@ -165,7 +165,7 @@ _GO_TEST = (
      "-covermode"},
     "", _go_package)
 # npm test 自己的選項只放行不換資料夾、不換 shell 的幾個：--prefix、-w 會跑另一個 package.json 的測試腳本
-_NPM_TEST = ({"--silent", "-s", "--if-present", "--quiet", "-q"}, set(), "", _script_arg)
+_NPM_TEST: tuple[set[str], set[str], str, Callable[[str], bool]] = ({"--silent", "-s", "--if-present", "--quiet", "-q"}, set(), "", _script_arg)
 TEST_COMMANDS = {
     ("pytest",): _PYTEST, ("py.test",): _PYTEST, ("python", "-m", "pytest"): _PYTEST,
     ("python3", "-m", "pytest"): _PYTEST, ("py", "-m", "pytest"): _PYTEST, ("go", "test"): _GO_TEST,
@@ -602,7 +602,7 @@ def _discarded(target: str, is_windows: bool | None = None) -> bool:
     return low.startswith(("/dev/", "&")) or low == "$null" or (win and low == "nul")
 
 
-def _file_operands(args: list[str], value_options: set[str] = frozenset()) -> list[str]:
+def _file_operands(args: list[str], value_options: AbstractSet[str] = frozenset()) -> list[str]:
     """args 裡的檔案運算元：跳過選項與選項的值；-- 之後都是檔案；PowerShell 的 -Path 之類的值是檔案。"""
     out: list[str] = []
     i, only_files = 0, False

@@ -8,14 +8,15 @@ import shlex
 import socket
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path, PurePath
-from typing import TYPE_CHECKING, Callable, Literal, NamedTuple, Protocol
+from typing import TYPE_CHECKING, Any, Callable, Literal, NamedTuple, Protocol
 
 if TYPE_CHECKING:
     from ..model.classifier import ClassifierFacts
+    from ..tools.base import ToolContext
 
 from ..config.primitives import PROJECT_DIR_NAME, USER_CONFIG_DIR_ENV, USER_CONFIG_DIR_NAME, env_raw, user_config_dir
 from ..context.memory import (
@@ -87,11 +88,15 @@ def mode_table() -> str:
 
 
 
-READ_PROBE = Tool("Read", "", {}, run=None, kind="read", read_only=True, path_arg="file_path")
+async def _probe_run(_args: dict[str, Any], _ctx: ToolContext) -> str:
+    raise RuntimeError("permission probe tool is not runnable")
+
+
+READ_PROBE = Tool("Read", "", {}, run=_probe_run, kind="read", read_only=True, path_arg="file_path")
 # Bash 的檔案指令與重新導向目標拿去比對 deny 規則時，充當被寫入的檔案：EDIT_PROBE 比對 Edit 與 Edit(...) 規則，
 # WRITE_PROBE 只比對 Write(...) 規則（沒有路徑的 Write 只藏起 Write 工具，不約束 Bash）
-EDIT_PROBE = Tool("Edit", "", {}, run=None, kind="edit", path_arg="file_path")
-WRITE_PROBE = Tool("Write", "", {}, run=None, kind="edit", path_arg="file_path")
+EDIT_PROBE = Tool("Edit", "", {}, run=_probe_run, kind="edit", path_arg="file_path")
+WRITE_PROBE = Tool("Write", "", {}, run=_probe_run, kind="edit", path_arg="file_path")
 
 
 @dataclass
@@ -147,7 +152,7 @@ def normalized_host(host: str) -> str:
 
 
 @lru_cache(maxsize=1024)
-def _glob_to_regex(pattern: str) -> re.Pattern:
+def _glob_to_regex(pattern: str) -> re.Pattern[str]:
     out, i = "", 0
     while i < len(pattern):
         c = pattern[i]
@@ -341,7 +346,7 @@ def _may_expand_to_protected_dir(word: str) -> bool:
     return bool(_UNKNOWN_EXPANSION.search(word) and _DOT_AG.search(word))
 
 
-def _search_args_have_parent_segment(args: dict) -> bool:
+def _search_args_have_parent_segment(args: dict[str, Any]) -> bool:
     return any(isinstance(args.get(k), str) and ".." in _PATH_SPLIT.split(args[k]) for k in ("pattern", "glob"))
 
 
@@ -427,6 +432,7 @@ def _spec_matches_under(spec: str, path: PurePath, resolved_workdir: Path,
                         resolve: Callable[[Path], Path] = Path.resolve,
                         *, workdir_rel: str | None = None,
                         workdir_rel_computed: bool = False) -> bool:
+    rel: str | None
     if spec.startswith("//"):
         pat = spec[2:]
         drive, rel = _strip_anchor(path)
@@ -1054,7 +1060,7 @@ class CheckScope:
             hit = self._resolved[key] = path.resolve()
         return hit
 
-    def target(self, tool: Tool, args: dict) -> Path | None:
+    def target(self, tool: Tool, args: dict[str, Any]) -> Path | None:
         """Resolve and canonicalize tool's target path once per CheckScope."""
         if tool.target_path_fn is None:
             if not tool.path_arg:
@@ -1096,8 +1102,8 @@ class Classifier(Protocol):
     async def classify(
         self,
         tool: Tool,
-        args: dict,
-        context: list[dict],
+        args: dict[str, Any],
+        context: list[dict[str, Any]],
         facts: ClassifierFacts | None = None,
     ) -> tuple[str, str]:
         ...
@@ -1120,8 +1126,14 @@ class PermissionEngine:
     _clock: "Callable[[], float]" = field(default=time.monotonic, repr=False)
 
     @classmethod
-    def from_strings(cls, allow=(), ask=(), deny=(), sources: "dict[str, list[str]] | None" = None) -> "PermissionEngine":
-        def build(kind: str, items) -> list[Rule]:
+    def from_strings(
+        cls,
+        allow: Iterable[str] = (),
+        ask: Iterable[str] = (),
+        deny: Iterable[str] = (),
+        sources: "dict[str, list[str]] | None" = None,
+    ) -> "PermissionEngine":
+        def build(kind: str, items: Iterable[str]) -> list[Rule]:
             layers = (sources or {}).get(kind, [])
             return [parse_rule(r, layers[i] if i < len(layers) else "") for i, r in enumerate(items)]
         return cls(build("allow", allow), build("ask", ask), build("deny", deny))
@@ -1132,7 +1144,7 @@ class PermissionEngine:
         return ((rule.tool == "Read" and tool.kind == "read") or (rule.tool == "Edit" and tool.kind == "edit")
                 or (rule.tool == "Bash" and tool.kind == "bash"))    # Monitor runs a shell command: Bash rules bind it
 
-    def _match_call(self, at: CheckScope, rule: Rule, tool: Tool, args: dict, segment: str | None = None) -> bool:
+    def _match_call(self, at: CheckScope, rule: Rule, tool: Tool, args: dict[str, Any], segment: str | None = None) -> bool:
         if not self._rule_applies(rule, tool):
             return False
         if rule.spec is None:
@@ -1151,7 +1163,7 @@ class PermissionEngine:
         return (is_read_only_bash(segment) and not at.bash_outside(segment)
                 and not _bash_mentions_secret_env(segment))
 
-    def _allows(self, at: CheckScope, rule: Rule, tool: Tool, args: dict, segment: str) -> bool:
+    def _allows(self, at: CheckScope, rule: Rule, tool: Tool, args: dict[str, Any], segment: str) -> bool:
         return (self._match_call(at, rule, tool, args, segment)
                 and (tool.kind != "bash" or rule.spec is None or prefix_rule_covers(rule.spec, segment)))
 
@@ -1176,7 +1188,7 @@ class PermissionEngine:
         """Mask strictly mutating tools from the model schema in plan mode (ADR 0015)."""
         return not tool.read_only and tool.read_only_fn is None and tool.kind != "bash" and not tool.needs_user
 
-    def _any(self, at: CheckScope, rules: list[Rule], tool: Tool, args: dict) -> Rule | None:
+    def _any(self, at: CheckScope, rules: list[Rule], tool: Tool, args: dict[str, Any]) -> Rule | None:
         if not rules:
             return None
         kind = tool.kind
@@ -1225,7 +1237,7 @@ class PermissionEngine:
             return None
         return next((r for r in rules if self._match_call(at, r, tool, args)), None)
 
-    def _all_allowed(self, at: CheckScope, rules: list[Rule], tool: Tool, args: dict) -> Rule | None:
+    def _all_allowed(self, at: CheckScope, rules: list[Rule], tool: Tool, args: dict[str, Any]) -> Rule | None:
         if tool.kind != "bash":
             return self._any(at, rules, tool, args)
         segs = bash_segments(str(args.get("command", "")))
@@ -1241,30 +1253,30 @@ class PermissionEngine:
         return hit
 
     @staticmethod
-    def _host(tool: Tool, args: dict) -> str:
+    def _host(tool: Tool, args: dict[str, Any]) -> str:
         if tool.kind == "browser" and tool.target_host is not None:
             return normalized_host(tool.target_host(args))
         return normalized_host(url_host(args))
 
     @staticmethod
-    def _target(at: CheckScope, tool: Tool, args: dict) -> Path | None:
+    def _target(at: CheckScope, tool: Tool, args: dict[str, Any]) -> Path | None:
         return at.target(tool, args)
 
-    def _inside(self, at: CheckScope, tool: Tool, args: dict) -> bool:
+    def _inside(self, at: CheckScope, tool: Tool, args: dict[str, Any]) -> bool:
         p = self._target(at, tool, args)
         return p is None or p.is_relative_to(canonical_target(at.resolved(at.workdir)))
 
-    def _is_read_only_call(self, tool: Tool, args: dict) -> bool:
+    def _is_read_only_call(self, tool: Tool, args: dict[str, Any]) -> bool:
         if tool.kind == "bash":
             return is_read_only_bash(str(args.get("command", "")))
         return tool.is_read_only(args)
 
-    def _read_source(self, tool: Tool, args: dict) -> dict | None:
+    def _read_source(self, tool: Tool, args: dict[str, Any]) -> dict[str, Any] | None:
         if not tool.read_path_arg or not args.get(tool.read_path_arg):
             return None
         return {"file_path": str(args[tool.read_path_arg])}
 
-    def _protected(self, at: CheckScope, tool: Tool, args: dict) -> bool:
+    def _protected(self, at: CheckScope, tool: Tool, args: dict[str, Any]) -> bool:
         path = self._target(at, tool, args)
         return path is not None and self._protected_path(at, path)
 
@@ -1301,7 +1313,7 @@ class PermissionEngine:
         guarded_dirs = [d for d in (user_home(), _user_config_dir_or_none()) if d is not None]
         return not any(at.resolved(guarded).is_relative_to(root) for guarded in guarded_dirs)
 
-    def _memory_decision(self, at: CheckScope, tool: Tool, args: dict) -> Decision | None:
+    def _memory_decision(self, at: CheckScope, tool: Tool, args: dict[str, Any]) -> Decision | None:
         is_delete_memory = tool.name == "Write" and bool(args.get("delete"))
         if not self.memory_stores:
             return Decision("deny", "自動記憶已關閉，無法刪除記憶檔案", "memory") if is_delete_memory else None
@@ -1318,7 +1330,7 @@ class PermissionEngine:
             return Decision("deny", "只能刪除受信任記憶資料夾裡的主題檔", "memory")
         return None
 
-    def _scope_memory_decision(self, at: CheckScope, tool: Tool, args: dict, store: FileMemoryStore,
+    def _scope_memory_decision(self, at: CheckScope, tool: Tool, args: dict[str, Any], store: FileMemoryStore,
                                raw: str) -> Decision | None:
         """一層記憶資料夾（專案層或使用者層）各自判斷：資料夾本身要受信任，路徑要在資料夾裡，受保護的檔案與金鑰檔不放行。"""
         trusted_root = self._memory_root_trusted(at, store)
@@ -1365,7 +1377,7 @@ class PermissionEngine:
             return Decision("ask", "寫入使用者層記憶：每個專案都會載入這份記憶", "memory")
         return Decision("allow", "自動記憶資料夾", "memory")
 
-    def _reads_trace_output(self, at: CheckScope, tool: Tool, args: dict) -> bool:
+    def _reads_trace_output(self, at: CheckScope, tool: Tool, args: dict[str, Any]) -> bool:
         if at.trace_outputs is None or tool.kind != "read" or not tool.path_arg or self._read_source(tool, args):
             return False
         if _search_args_have_parent_segment(args):
@@ -1373,7 +1385,7 @@ class PermissionEngine:
         path = self._target(at, tool, args)
         return path is not None and path.is_relative_to(at.resolved(at.trace_outputs))
 
-    def _secret_env(self, at: CheckScope, tool: Tool, args: dict) -> bool:
+    def _secret_env(self, at: CheckScope, tool: Tool, args: dict[str, Any]) -> bool:
         if tool.kind == "bash":
             return _bash_mentions_secret_env(str(args.get("command", "")))
         if tool.kind == "read":
@@ -1382,7 +1394,7 @@ class PermissionEngine:
                                          or _is_key_file([_norm_part(p) for p in path.parts]))
         return False
 
-    def _guarded(self, at: CheckScope, tool: Tool, args: dict) -> bool:
+    def _guarded(self, at: CheckScope, tool: Tool, args: dict[str, Any]) -> bool:
         return ((tool.kind == "edit" and self._protected(at, tool, args)) or self._secret_env(at, tool, args)
                 or (tool.kind == "bash" and (_bash_touches_protected(str(args.get("command", "")))
                                              or _bash_touches_config_dir(str(args.get("command", "")), at.workdir,
@@ -1416,7 +1428,7 @@ class PermissionEngine:
                                                 f"{rule.with_source_label()}", "rule")
         return None
 
-    def _rule_check(self, at: CheckScope, tool: Tool, args: dict) -> Decision | None:
+    def _rule_check(self, at: CheckScope, tool: Tool, args: dict[str, Any]) -> Decision | None:
         if r := self._any(at, self.deny, tool, args):
             return Decision("deny", f"命中 deny 規則 {r.with_source_label()}", "rule")
         source = self._read_source(tool, args)
@@ -1463,7 +1475,7 @@ class PermissionEngine:
             return Decision("allow", "bypassPermissions 模式", "mode")
         return None
 
-    def _bypass_still_asks(self, at: CheckScope, tool: Tool, args: dict) -> str | None:
+    def _bypass_still_asks(self, at: CheckScope, tool: Tool, args: dict[str, Any]) -> str | None:
         """bypassPermissions 也要問的寫入（B3）。使用者層記憶的寫入與刪除已在 _memory_decision 攔下詢問（不會走到這裡）；
         其餘受保護的路徑（.git、.env、專案層記憶）在 bypassPermissions 下照常放行。
         - penna 自己的控制檔：settings.json、settings.local.json、trust.json。一個 bypass 對話改掉它們，
@@ -1497,12 +1509,12 @@ class PermissionEngine:
                     return f"Bash 指令刪改關鍵路徑 {path}"
         return None
 
-    def decide(self, at: CheckScope, tool: Tool, args: dict) -> Decision:
+    def decide(self, at: CheckScope, tool: Tool, args: dict[str, Any]) -> Decision:
         """判定，還沒套 dontAsk 的轉換：可能還是 ask。hook 要先看這個結果，才知道它的 allow 該不該算數。"""
         d = self._rule_check(at, tool, args)
         return d if d is not None else self._default(at, tool, args)
 
-    def convert_ask(self, at: CheckScope, tool: Tool, args: dict, d: Decision) -> Decision:
+    def convert_ask(self, at: CheckScope, tool: Tool, args: dict[str, Any], d: Decision) -> Decision:
         """從不詢問的範圍（dontAsk，或 dontAsk 父 agent 底下的子 agent）：把 ask 轉成拒絕；其他判定原樣回傳。"""
         if not (at.never_asks and d.verdict == "ask"):
             return d
@@ -1510,27 +1522,27 @@ class PermissionEngine:
         rules = self.suggest_rules(at, tool, args) if d.source == "default" else []
         return dont_ask_denial(d, rules)
 
-    def check(self, at: CheckScope, tool: Tool, args: dict) -> Decision:
+    def check(self, at: CheckScope, tool: Tool, args: dict[str, Any]) -> Decision:
         return self.convert_ask(at, tool, args, self.decide(at, tool, args))
 
-    def mode_default_ask(self, at: CheckScope, tool: Tool, args: dict, d: Decision) -> bool:
+    def mode_default_ask(self, at: CheckScope, tool: Tool, args: dict[str, Any], d: Decision) -> bool:
         """d 是「模式預設要問」的 ask，沒有規則、記憶資料夾、受保護檔案、金鑰檔或 worktree 合併的理由。
         只有這種 ask 能被 hook 的 allow 或 auto 的分類器預先批准：ask 規則、看不出內容的 Bash 指令、
         使用者層記憶的寫入、受保護或放金鑰的目標、worktree 合併，都是明確要人決定的。"""
         return (d.verdict == "ask" and d.source not in ("rule", "memory", "guard") and tool.kind not in NO_ALWAYS_KINDS
                 and not self._guarded(at, tool, args))
 
-    async def decide_async(self, at: CheckScope, tool: Tool, args: dict, context: list[dict] | None = None) -> Decision:
+    async def decide_async(self, at: CheckScope, tool: Tool, args: dict[str, Any], context: list[dict[str, Any]] | None = None) -> Decision:
         """decide()，加上 auto 模式的分類器；還沒套 dontAsk 的轉換。"""
         d = self.decide(at, tool, args)
         if at.mode == "auto" and self.mode_default_ask(at, tool, args, d):
             return await self._classify(at, tool, args, context or [])
         return d
 
-    async def check_async(self, at: CheckScope, tool: Tool, args: dict, context: list[dict] | None = None) -> Decision:
+    async def check_async(self, at: CheckScope, tool: Tool, args: dict[str, Any], context: list[dict[str, Any]] | None = None) -> Decision:
         return self.convert_ask(at, tool, args, await self.decide_async(at, tool, args, context))
 
-    def _classifier_facts(self, at: CheckScope, tool: Tool, args: dict) -> ClassifierFacts:
+    def _classifier_facts(self, at: CheckScope, tool: Tool, args: dict[str, Any]) -> ClassifierFacts:
         from ..model.classifier import ClassifierFacts
 
         cwd = at.resolved(at.workdir)
@@ -1556,7 +1568,7 @@ class PermissionEngine:
             tool_kind=tool.kind,
         )
 
-    async def _classify(self, at: CheckScope, tool: Tool, args: dict, context: list[dict]) -> Decision:
+    async def _classify(self, at: CheckScope, tool: Tool, args: dict[str, Any], context: list[dict[str, Any]]) -> Decision:
         if self.classifier is None:
             reason = self.classifier_disabled_reason or "auto 模式：未設定分類器，改回詢問"
             return Decision("ask", reason, "classifier")
@@ -1577,11 +1589,15 @@ class PermissionEngine:
                             "classifier")
         self._classifier_failures = 0
         self._classifier_paused_until = 0.0
-        if verdict not in ("allow", "deny", "ask"):
-            return Decision("ask", f"auto 模式：分類器回傳不明（{verdict!r}），改回詢問", "classifier")
-        return Decision(verdict, reason, "classifier", record=True)
+        if verdict == "allow":
+            return Decision("allow", reason, "classifier", record=True)
+        if verdict == "deny":
+            return Decision("deny", reason, "classifier", record=True)
+        if verdict == "ask":
+            return Decision("ask", reason, "classifier", record=True)
+        return Decision("ask", f"auto 模式：分類器回傳不明（{verdict!r}），改回詢問", "classifier")
 
-    def _default(self, at: CheckScope, tool: Tool, args: dict) -> Decision:
+    def _default(self, at: CheckScope, tool: Tool, args: dict[str, Any]) -> Decision:
         if self._secret_env(at, tool, args):
             return Decision("ask", SECRET_ENV_REASON, "default")
         if tool.kind == "read":
@@ -1620,7 +1636,7 @@ class PermissionEngine:
             return Decision("allow", "", "default")
         return Decision("ask", f"工具 {tool.name} 沒有對應規則", "default")
 
-    def suggest_rules(self, at: CheckScope, tool: Tool, args: dict) -> list[Rule]:
+    def suggest_rules(self, at: CheckScope, tool: Tool, args: dict[str, Any]) -> list[Rule]:
         if self._guarded(at, tool, args):
             return []
         if tool.kind == "bash":
@@ -1685,7 +1701,7 @@ class PermissionEngine:
     def persists(self, tool: Tool) -> bool:
         return self.local_settings is not None and tool.kind in ("bash", "web", "browser")
 
-    def remember(self, at: CheckScope, tool: Tool, args: dict) -> list[Rule]:
+    def remember(self, at: CheckScope, tool: Tool, args: dict[str, Any]) -> list[Rule]:
         rules = [replace(r, source="session") for r in self.suggest_rules(at, tool, args)]
         if not rules and (tool.kind in NO_ALWAYS_KINDS or tool.kind == "read"):
             return []  # read 沒有建議規則只會是 UNC：退回整個 Read 會放行到處的讀取
@@ -1697,7 +1713,7 @@ class PermissionEngine:
             self.session_allow.extend(rules)
             return rules
         self.session_allow.extend(r for r in rules if r not in self.session_allow)
-        if self.persists(tool):
+        if self.local_settings is not None and self.persists(tool):
             add_local_allow(self.local_settings, [str(r) for r in rules])
         return rules
 
