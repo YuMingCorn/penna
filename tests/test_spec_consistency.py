@@ -164,8 +164,8 @@ def test_existing_code_symbols_match_source() -> None:
         ("src/penna/cli/panel.py", "class SettingsPanel"),
         ("src/penna/cli/model_panel.py", "class NodeForm"),
         ("src/penna/cli/pager.py", "class PagerPanel"),
-        ("src/penna/tools/shell.py", "class ProcessTree"),
-        ("src/penna/tools/shell.py", "_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE"),
+        ("src/penna/utils/shell.py", "class ProcessTree"),
+        ("src/penna/utils/shell.py", "_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE"),
     ]
     for rel, symbol in checks:
         src = _read(ROOT / rel)
@@ -181,7 +181,7 @@ def test_adr_status_honesty() -> None:
         assert "2026-12-14 amendment" in adr0009
 
     adr0013 = _read(ADR_0013)
-    if (ROOT / "src/penna/context/plugins.py").exists() and (ROOT / "src/penna/cli/plugins_panel.py").exists():
+    if (ROOT / "src/penna/context/plugins/__init__.py").exists() and (ROOT / "src/penna/cli/plugins_panel.py").exists():
         assert "Status: Implemented" in adr0013
     else:
         assert "Status: Proposed" in adr0013

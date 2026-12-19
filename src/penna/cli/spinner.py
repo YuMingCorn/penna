@@ -2,66 +2,27 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from prompt_toolkit.utils import get_cwidth
-
-SPINNER_PRESETS: dict[str, tuple[str, ...]] = {
-    "star": ("·", "✢", "✳", "✶", "✻", "✽"),
-    "braille": ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"),
-    "pulse": ("▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"),
-    "ascii": ("-", "\\", "|", "/"),
-}
-SPINNER_PRESET_CHOICES: tuple[str, ...] = tuple(SPINNER_PRESETS)
-THINKING_VISUAL_CHOICES: tuple[str, ...] = ("spinner", "minimal")
-
-_VARIATION_SELECTOR_16 = "\ufe0f"
+from ..config.spinner import (
+    DEFAULT_SPINNER_PRESET,
+    SPINNER_PRESETS,
+    SPINNER_PRESET_CHOICES,
+    THINKING_VISUAL_CHOICES,
+    validate_custom_frames,
+)
 
 
 @dataclass(frozen=True)
 class SpinnerSpec:
     visual: str = "spinner"
-    preset: str = "star"
+    preset: str = DEFAULT_SPINNER_PRESET
     custom_frames: tuple[str, ...] = ()
     interval_ms: int = 100
     ping_pong: bool = True
     shimmer: bool = True
     reduced_motion: bool = False
-
-
-def validate_custom_frames(raw: str | Sequence[str]) -> tuple[str, ...]:
-    """Validate custom spinner frames so every frame has an identical display width >= 1."""
-    if isinstance(raw, str):
-        stripped = raw.strip()
-        if not stripped:
-            return ()
-        items = [part.strip() for part in stripped.split(",")]
-    else:
-        items = [str(part).strip() for part in raw]
-        if not items:
-            return ()
-
-    widths: list[int] = []
-    for idx, frame in enumerate(items):
-        if not frame:
-            raise ValueError(f"spinner_custom_frames 第 {idx + 1} 個影格不可為空")
-        if _VARIATION_SELECTOR_16 in frame:
-            raise ValueError(
-                f"spinner_custom_frames 影格 {frame!r} 包含變體選擇符 U+FE0F（在終端機寬度不一致，會造成水平抖動）"
-            )
-        if any(ord(ch) < 32 or ord(ch) == 127 for ch in frame):
-            raise ValueError(f"spinner_custom_frames 影格 {frame!r} 不可包含控制字元")
-        w = get_cwidth(frame)
-        if w < 1:
-            raise ValueError(f"spinner_custom_frames 影格 {frame!r} 顯示寬度小於 1（wcwidth={w}）")
-        widths.append(w)
-
-    if len(set(widths)) != 1:
-        detail = ", ".join(f"{f!r}={w}" for f, w in zip(items, widths))
-        raise ValueError(f"spinner_custom_frames 所有影格顯示寬度必須一致以避免水平抖動：{detail}")
-    return tuple(items)
 
 
 def _can_encode_all(frames: tuple[str, ...], encoding: str) -> bool:
@@ -75,9 +36,9 @@ def _can_encode_all(frames: tuple[str, ...], encoding: str) -> bool:
 
 def resolve_frames(spec: SpinnerSpec, *, encoding: str = "utf-8") -> tuple[str, ...]:
     """Resolve the active frame sequence, handling custom frames, encoding fallback, reduced motion, and ping-pong."""
-    base = spec.custom_frames if spec.custom_frames else SPINNER_PRESETS.get(spec.preset, SPINNER_PRESETS["star"])
+    base = spec.custom_frames if spec.custom_frames else SPINNER_PRESETS.get(spec.preset, SPINNER_PRESETS[DEFAULT_SPINNER_PRESET])
     if not base:
-        base = SPINNER_PRESETS["star"]
+        base = SPINNER_PRESETS[DEFAULT_SPINNER_PRESET]
     if not _can_encode_all(base, encoding):
         base = SPINNER_PRESETS["ascii"]
     if spec.visual == "minimal" or spec.reduced_motion:
@@ -130,9 +91,9 @@ def spinner_spec_from_config(cfg: Any) -> SpinnerSpec:
     visual = str(getattr(cfg, "thinking_visual", "spinner") or "spinner").strip().lower()
     if visual not in THINKING_VISUAL_CHOICES:
         visual = "spinner"
-    preset = str(getattr(cfg, "spinner_preset", "star") or "star").strip().lower()
+    preset = str(getattr(cfg, "spinner_preset", DEFAULT_SPINNER_PRESET) or DEFAULT_SPINNER_PRESET).strip().lower()
     if preset not in SPINNER_PRESETS:
-        preset = "star"
+        preset = DEFAULT_SPINNER_PRESET
     raw_custom = getattr(cfg, "spinner_custom_frames", "") or ""
     try:
         custom_frames = validate_custom_frames(raw_custom)

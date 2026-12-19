@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 
-from ..runtime import events as ev
+from ..utils import events as ev
 from ..task.store import TaskError, TaskStore
 from ..task.worktree import WorktreeError, WorktreeManager
 from .base import Tool, ToolContext, ToolOutput, obj

@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..config.defaults import int_constant
+from ..config.primitives import env_present, env_raw
 from ..context.compact import estimate_text
 from ..context.memory import (
     INDEX_NAME,
@@ -31,7 +32,7 @@ from ..context.memory import (
     store_topic_rel,
     write_memory_checked,
 )
-from .base import Tool, ToolContext, ToolOutput, _async, _rel, is_secret_env_name, obj, resolve_path, validate_path_input
+from .base import Tool, ToolContext, ToolOutput, async_handler as _async, rel_path as _rel, is_secret_env_name, obj, resolve_path, validate_path_input
 from .images import extension_note, load_image, oversize_message, sniff_image_file
 from .documents import (BINARY_DOCUMENTS, MAX_TEXT_FILE_BYTES, DocumentError, decode_text, document_lines,
                         document_suffix, looks_binary)
@@ -1248,7 +1249,7 @@ def _ripgrep_found(which, path_env: str | None) -> bool:
 
 
 def _ripgrep_available(which) -> bool:
-    return _ripgrep_found(which, os.environ.get("PATH"))
+    return _ripgrep_found(which, env_raw("PATH") if env_present("PATH") else None)
 
 
 def _resolve_rg_candidate(raw_file: str, workdir: Path, workdir_resolved: Path) -> Path:

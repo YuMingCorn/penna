@@ -18,7 +18,7 @@ from ..runtime import events as ev
 from ..runtime.compaction import Tokens, compact_context
 from ..runtime.executor import CallBreaker, EventQueue, Forwarded, PermissionResult, StreamingToolExecutor, ToolCallState
 from ..runtime.hooks import HookOrigin, ask_model
-from ..runtime.limits import settle
+from ..utils.async_ops import settle
 from ..runtime.loop_guard import LoopGuard, LoopGuardConfig, LoopJudgeVerdict, parse_llm_judge_verdict
 from ..runtime.trace import engine_label, model_label, repetition_label, trace_stream, traced
 

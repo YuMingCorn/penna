@@ -1,12 +1,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal
 
+from ..utils.events import CHANNELS as CHANNELS, Channel as Channel, RepetitionAlert as RepetitionAlert
 from ..utils.stream_flags import NO_RUNAWAY_CAP
-
-Channel = Literal["thinking", "text", "tool_args"]
-CHANNELS: tuple[Channel, ...] = ("thinking", "text", "tool_args")
 
 _MIN_DISTINCT_CHARS = 5
 _MIN_LINE_CHARS = 8
@@ -23,14 +20,6 @@ class RepetitionConfig:
     max_repeats: int = 4
     max_line_repeats: int = 6
     max_channel_chars: int = 32000
-
-
-@dataclass
-class RepetitionAlert:
-    channel: Channel
-    pattern: str
-    repeat_count: int
-    reason: str
 
 
 @dataclass

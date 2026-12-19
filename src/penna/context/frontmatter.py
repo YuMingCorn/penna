@@ -6,6 +6,48 @@ from pathlib import Path
 DEFAULT_FRONTMATTER_MAX_BYTES = 16_384
 DEFAULT_FRONTMATTER_MAX_LINES = 200
 
+_TRUTHY_FRONTMATTER_VALUES = frozenset({"1", "true", "yes", "on"})
+
+AGENT_KNOWN_FIELDS = frozenset({
+    "name",
+    "description",
+    "tools",
+    "disallowedTools",
+    "model",
+    "permissionMode",
+    "maxTurns",
+    "background",
+})
+
+AGENT_FOREIGN_KNOWN_FIELDS = frozenset({
+    # Claude Code
+    "skills",
+    "mcpServers",
+    "hooks",
+    "memory",
+    "isolation",
+    "effort",
+    "color",
+    "initialPrompt",
+    # Cursor
+    "is_background",
+    "readonly",
+    # OpenCode / Codex
+    "mode",
+    "temperature",
+    "top_p",
+    "steps",
+    "permission",
+    "hidden",
+    "disable",
+    "sandbox_mode",
+})
+
+
+def parse_frontmatter_bool(value: str | None) -> bool:
+    """Parse a YAML-style boolean scalar from simple frontmatter text."""
+    return (value or "").strip().lower() in _TRUTHY_FRONTMATTER_VALUES
+
 _OPEN_DELIM = re.compile(r"\A---[ \t]*\r?\n")
 _CLOSE_DELIM = re.compile(r"(?m)^---[ \t]*\r?(?:\n|\Z)")
 _OPEN_LINE = re.compile(r"\A---[ \t]*\r?\n\Z")

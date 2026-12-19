@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 from ..context.project import listed_skills, skill_text, skill_unmet
-from ..runtime.events import SkillLoaded
+from ..utils.events import SkillLoaded
 from .base import Tool, ToolContext, ToolOutput, obj
 
 

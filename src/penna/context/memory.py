@@ -15,6 +15,7 @@ from urllib.parse import quote, unquote
 from typing import Any, Literal, Protocol, cast, get_args
 
 from ..config.defaults import int_constant
+from ..config.primitives import env_copy
 from ..utils.file_lock import file_lock
 from ..utils.gitroot import git_repo_root
 from ..utils.json_text import loads_untrusted
@@ -344,7 +345,7 @@ def resolve_stores(workdir: Path | str, *, env: Mapping[str, str] | None = None,
     使用者層：使用者設定檔的 userMemoryDirectory > <設定資料夾>/memory。專案的 .env 與專案設定檔都改不了這兩個位置。
     兩個資料夾相同或一個在另一個裡面時，使用者層不要（掃描與信任判斷會互相踩到），只留專案層。
     回傳的順序就是優先順序：專案層在前（見 merge_headers）。記憶要不要開，由呼叫端決定：關閉時不呼叫這個函式，store 清單是空的。"""
-    environ = os.environ if env is None else env
+    environ = env_copy() if env is None else env
     chosen: Path | None = None
     source: LayoutSource = "default"
     if OVERRIDE_ENV not in project_env_names and (chosen := _absolute_dir(environ.get(OVERRIDE_ENV, ""))):
@@ -1321,7 +1322,7 @@ SELECT_SYSTEM = ("You pick which saved memories are relevant to the user's next 
 
 async def _ask_model(model: Any, headers: list[MemoryHeader], user_prompt: str, limit: int,
                      recent_tools: list[str]) -> str:
-    from ..runtime import events as ev
+    from ..utils import events as ev
 
     tools = f"<recent-tools>{_inert_select(', '.join(recent_tools))}</recent-tools>\n" if recent_tools else ""
     catalog = "\n".join(
@@ -1546,3 +1547,6 @@ def render_selected_memories(headers: list[MemoryHeader], stores: Sequence[Memor
     if not shown:
         return ""
     return "\n".join([*head, *shown, tail])
+
+
+inert_memory = _inert

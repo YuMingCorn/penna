@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal, Mapping, Sequence
 
 _OLLAMA_CAVEAT = (
@@ -106,6 +106,7 @@ class EngineProbe:
     healthy: bool = True
     error: str = ""
     window_pending: bool = False
+    default_sampling: dict[str, Any] = field(default_factory=dict)
 
 
 WINDOW_SOURCE_LABELS = {"engine": "引擎回報", "engine-train-limit": "引擎回報的訓練上限",
@@ -206,6 +207,48 @@ def context_from_props(body: Mapping[str, Any]) -> int | None:
         return None
     settings = body.get("default_generation_settings")
     return _positive((settings.get("n_ctx") if isinstance(settings, Mapping) else None) or body.get("n_ctx"))
+
+
+_PROPS_SAMPLING_MAP: tuple[tuple[str, str], ...] = (
+    ("temperature", "temperature"),
+    ("top_p", "top_p"),
+    ("top_k", "top_k"),
+    ("min_p", "min_p"),
+    ("presence_penalty", "presence_penalty"),
+    ("repeat_penalty", "repetition_penalty"),
+    ("seed", "seed"),
+)
+
+
+def _finite_number(value: Any) -> int | float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
+
+
+def default_sampling_from_props(body: Mapping[str, Any]) -> dict[str, Any]:
+    """從 llama.cpp /props 的 default_generation_settings 擷取唯讀預設取樣參數。
+
+    支援新版（巢狀在 default_generation_settings.params）與舊版（直接放在 default_generation_settings）兩種格式；
+    只保留有限數值（排除 bool、None、字串、容器、NaN/Inf），並將 repeat_penalty 對應為 repetition_penalty。
+    """
+    if not isinstance(body, Mapping):
+        return {}
+    settings = body.get("default_generation_settings")
+    if not isinstance(settings, Mapping):
+        return {}
+    params = settings.get("params")
+    sources = (settings, params) if isinstance(params, Mapping) else (settings,)
+    out: dict[str, Any] = {}
+    for source in sources:
+        for src_key, dst_key in _PROPS_SAMPLING_MAP:
+            if src_key in source:
+                num = _finite_number(source[src_key])
+                if num is not None:
+                    out[dst_key] = num
+    return out
 
 
 def context_from_ps(body: Mapping[str, Any], name: str) -> int | None:

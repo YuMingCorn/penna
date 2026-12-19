@@ -22,7 +22,7 @@ from typing import Any, AsyncIterator, Callable, ClassVar
 
 import httpx
 
-from ...runtime.events import Event, Notice, StreamDone, TextDelta, ThinkingDelta, ToolCallArgsDelta, ToolCallStart, Usage
+from ...utils.events import Event, Notice, StreamDone, TextDelta, ThinkingDelta, ToolCallArgsDelta, ToolCallStart, Usage
 from ...utils.json_text import loads_untrusted
 from ..client import ModelHTTPError, RetryCallback, RetryStatus, emit_retry_status, repair_tool_json
 from ..sampling import Sampling

@@ -46,3 +46,57 @@ def git_repo_root(workdir: Path | str) -> Path:
         except OSError:
             continue
     return start
+
+
+def resolved_path_key(path: Path) -> str:
+    return os.path.normcase(str(path.resolve()))
+
+
+def safe_home_keys(home: Path | None = None) -> set[str]:
+    keys: set[str] = set()
+    candidates: list[Path | str | None] = [home]
+    try:
+        candidates.append(Path.home())
+    except (RuntimeError, KeyError, OSError):
+        pass
+    for raw in candidates:
+        if raw is None:
+            continue
+        try:
+            keys.add(resolved_path_key(Path(raw).expanduser()))
+        except (OSError, RuntimeError, ValueError):
+            continue
+    return keys
+
+
+def project_trust_root(workdir: Path | str, *, home: Path | None = None) -> Path:
+    """Return the project trust and discovery root for `workdir`.
+
+    Walks upward to the nearest directory containing `.git` (file or directory),
+    stopping at submodule/worktree boundaries and never returning or crossing `$HOME`.
+    Falls back to resolved `workdir` when not inside a qualifying git checkout.
+    """
+    start = Path(workdir).expanduser().resolve()
+    home_keys = safe_home_keys(home)
+    for d in (start, *start.parents):
+        try:
+            if resolved_path_key(d) in home_keys:
+                return start
+        except (OSError, RuntimeError):
+            return start
+        dotgit = d / ".git"
+        try:
+            if dotgit.is_dir() or dotgit.is_file():
+                return d
+        except OSError:
+            continue
+    return start
+
+
+def project_scan_roots(workdir: Path | str, *, home: Path | None = None) -> tuple[Path, ...]:
+    """Return deduplicated project roots ordered from repo root to workdir (lowest to highest priority)."""
+    work = Path(workdir).expanduser().resolve()
+    trust_root = project_trust_root(work, home=home)
+    if resolved_path_key(trust_root) == resolved_path_key(work):
+        return (work,)
+    return (trust_root, work)

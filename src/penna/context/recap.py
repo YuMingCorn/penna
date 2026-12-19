@@ -259,58 +259,6 @@ def pick_models(pool: Any, current: Any) -> list[Any]:
     return out
 
 
-async def dispatch_recap(
-    pool: Any,
-    messages: Sequence[dict[str, Any]],
-    tasks: Iterable[Any],
-    read_text: ReadText,
-    focus: str = "",
-    *,
-    edit_tools: Collection[str],
-    current: Any = None,
-) -> Recap:
-    """Async slot-aware /recap runner using pool.dispatch_auxiliary('summary', deferrable=False, background=False)."""
-    facts = gather(messages, tasks, focus, edit_tools=edit_tools)
-    if pool is None or not hasattr(pool, "dispatch_auxiliary") or not getattr(pool, "is_configured", False):
-        return await build_recap(messages, tasks, pick_models(pool, current), read_text, focus, edit_tools=edit_tools)
-
-    async def _run_decision(decision: Any) -> Recap:
-        res = decision.reservation
-        lead_ep = pool._lead_endpoint() if hasattr(pool, "_lead_endpoint") else None
-        shared = lead_ep is not None and res is not None and res.endpoint is lead_ep
-        try:
-            if res is not None:
-                async with res.hold(shared_with_lead=shared, background=False):
-                    text = await model_recap(decision.model, messages, facts, read_text, focus)
-            else:
-                text = await model_recap(decision.model, messages, facts, read_text, focus)
-            return Recap(text, str(getattr(decision.model, "name", "") or "model"))
-        finally:
-            if res is not None:
-                res.release()
-
-    reason = "沒有可用的模型"
-    try:
-        decision = await pool.dispatch_auxiliary("summary", deferrable=False, background=False)
-    except Exception as e:  # noqa: BLE001
-        return Recap(local_recap(facts, focus), "", _one_line(f"{type(e).__name__}: {e}", 160))
-    if decision is not None:
-        try:
-            return await _run_decision(decision)
-        except Exception as e:  # noqa: BLE001
-            reason = _one_line(f"{type(e).__name__}: {e}", 160)
-            if decision.overflowed:
-                try:
-                    t1_decision = await pool.dispatch_auxiliary(
-                        "summary", explicit="tier1", deferrable=False, background=False
-                    )
-                    if t1_decision is not None:
-                        return await _run_decision(t1_decision)
-                except Exception as e2:  # noqa: BLE001
-                    reason = _one_line(f"{type(e2).__name__}: {e2}", 160)
-    return Recap(local_recap(facts, focus), "", reason)
-
-
 @dataclass(frozen=True)
 class Recap:
     text: str

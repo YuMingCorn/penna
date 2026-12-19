@@ -13,6 +13,8 @@ from ..context.config import mask_url_password
 from ..model.pool import VALID_ROLES
 from .keymap import (CURSOR_MARK, add_edit_bindings, add_ignore_alt_chords, delete_selection, paste_as_one_line,
                      selection_span, with_caret)
+from .slider import (CUSTOM_SENTINEL, SliderSpec, render_slider_bar, slider_index, slider_value_label,
+                     step_slider)
 from .theme import current_theme, no_color_enabled
 
 
@@ -33,6 +35,7 @@ HINT_EDIT = "輸入新值後按 Enter 儲存 · Esc 取消 · 可選的設定留
 HINT_CONSTANTS = "↑/↓/j/k 選擇 · Enter 修改 · / 篩選 · s 換範圍 · r 還原 · ←/→ 分頁 · Esc/q 關閉"
 HINT_FILTER = "輸入名稱或說明的關鍵字 · Enter 套用 · Esc 取消 · 留空＝清除篩選"
 HINT_PICK = "←/→ 或 h/l 選擇 · Enter 確定 · Esc/q 取消"
+HINT_SLIDER = "←/→ 調整  Enter 確認  Esc 取消"
 HINT_MODELS_NODES = "↑/↓/j/k 移動 · a 新增 · e/Enter 編輯 · d 刪除 · p 探測 · P 全部探測 · u 範圍 · ←/→ 分頁 · Esc/q 關閉"
 HINT_MODELS_ROLES = "↑/↓/j/k 移動 · Enter 選取並立即儲存 · a 新增 · u 範圍 · ←/→ 分頁 · Esc/q 關閉"
 HINT_MODELS_SCOPE = "Enter 或 u 切換寫入範圍 · ←/→ 分頁 · Esc/q 關閉"
@@ -79,6 +82,7 @@ class ModelsCallbacks:
     targets: dict[str, str] = field(default_factory=dict)
     loop: asyncio.AbstractEventLoop | None = None
     default_scope: str = "user"
+    model_pool: Any = None
 
 
 def probe_status(info: Any) -> str:
@@ -169,6 +173,7 @@ class ConfigRow:
     description: str = ""
     secret: bool = False
     hidden: str = ""        # 被蓋過、沒有生效的較低來源的值（空字串＝沒有）
+    slider: SliderSpec | None = None
 
 
 @dataclass(frozen=True)
@@ -259,6 +264,7 @@ class SettingsPanel:
         self._editing = False
         self.field = Buffer(multiline=False)
         self.picking: int | None = None
+        self.sliding: int | None = None
         self.confirm_reset: str | None = None
         self.message: tuple[str, str] | None = None
         self.closed = False
@@ -330,6 +336,9 @@ class SettingsPanel:
         if self.model_picking is not None:
             self._handle_model_pick(key)
             return
+        if self.sliding is not None:
+            self._handle_slide(key)
+            return
         if self.picking is not None:
             self._handle_pick(key)
             return
@@ -389,6 +398,12 @@ class SettingsPanel:
             elif text in PICK_CHAR_KEYS:
                 self._handle_model_pick(PICK_CHAR_KEYS[text])
             return
+        if self.sliding is not None:
+            if text == "q":
+                self.sliding = None
+            elif text in ("h", "l", "g", "G"):
+                self._handle_slide({"h": "left", "l": "right", "g": "home", "G": "end"}[text])
+            return
         if self.picking is not None:
             if text == "q":
                 self.picking = None
@@ -429,6 +444,9 @@ class SettingsPanel:
     def _activate(self, row: ConfigRow) -> None:
         if row.kind == "bool":
             self._commit(row.key, not bool(row.current))
+        elif row.kind == "slider" and row.slider is not None:
+            self.sliding = slider_index(row.slider, row.current)
+            self.message = None
         elif row.kind == "choice" and row.choices:
             self.picking = row.choices.index(row.current) if row.current in row.choices else 0
             self.message = None
@@ -436,6 +454,32 @@ class SettingsPanel:
             self._reset_field(row)
             self.editing = True
             self.message = None
+
+    def _handle_slide(self, key: str) -> None:
+        row = self.rows[self.cursor]
+        spec = row.slider
+        if spec is None or self.sliding is None:
+            self.sliding = None
+            return
+        if key in ("escape", "c-c", "c-d"):
+            self.sliding = None
+        elif key in ("left", "up", "s-tab"):
+            self.sliding = step_slider(spec, self.sliding, -1)
+        elif key in ("right", "down", "tab"):
+            self.sliding = step_slider(spec, self.sliding, 1)
+        elif key == "home":
+            self.sliding = 0
+        elif key == "end":
+            self.sliding = len(spec.stops) - 1
+        elif key == "enter":
+            idx, self.sliding = self.sliding, None
+            stop_val = spec.stops[idx]
+            if stop_val is CUSTOM_SENTINEL:
+                self._reset_field(row)
+                self.editing = True
+                self.message = None
+            elif stop_val != row.current:
+                self._commit(row.key, stop_val)
 
     def _handle_pick(self, key: str) -> None:
         row = self.rows[self.cursor]
@@ -549,6 +593,42 @@ class SettingsPanel:
         )
         self.subview = "form"
 
+    def _node_capabilities(self, name: str, cfg: Any) -> tuple[Any, tuple[str, ...]]:
+        from ..model.capabilities import capabilities_for_node
+
+        probe = self.probes.get(name)
+        if probe is PROBING or isinstance(probe, Exception):
+            probe = None
+        pool = getattr(self._models, "model_pool", None) if self._models is not None else None
+        rejected: tuple[str, ...] = ()
+        dialect = str(getattr(probe, "dialect", "") or getattr(cfg, "engine", "") or "generic")
+        if pool is not None:
+            models_map = getattr(pool, "models", None)
+            live_model = models_map.get(name) if isinstance(models_map, dict) else None
+            if live_model is not None:
+                raw_rej = getattr(live_model, "rejected_params", ())
+                if raw_rej:
+                    rejected = tuple(raw_rej)
+                if probe is None:
+                    raw_probe = getattr(live_model, "last_probe", None)
+                    if hasattr(raw_probe, "models"):
+                        probe = raw_probe
+                if dialect in ("", "auto", "generic"):
+                    model_dialect = getattr(live_model, "dialect", None)
+                    d_name = getattr(model_dialect, "name", "") or (
+                        model_dialect if isinstance(model_dialect, str) else ""
+                    )
+                    if d_name:
+                        dialect = d_name
+        caps = capabilities_for_node(
+            provider=str(getattr(cfg, "provider", "") or "openai"),
+            dialect=dialect,
+            model_name=str(getattr(cfg, "model", "") or ""),
+            probe=probe,
+            rejected_params=rejected,
+        )
+        return caps, caps.probed_models
+
     def open_edit_form(self, name: str) -> None:
         if self._models is None:
             return
@@ -561,6 +641,7 @@ class SettingsPanel:
         self.confirm_delete = None
         self.message = None
         owning = row.scope if row.scope in SCOPE_CYCLE else self.model_scope
+        caps, probed_models = self._node_capabilities(name, row.config)
         self.form = NodeForm(
             draft_from_node(row.config),
             mode="edit",
@@ -572,6 +653,8 @@ class SettingsPanel:
             probe_config=self._models.probe_config,
             loop=self._models.loop,
             redraw=lambda: self.redraw(),
+            capabilities=caps,
+            probed_models=probed_models,
         )
         self.subview = "form"
 
@@ -964,6 +1047,8 @@ class SettingsPanel:
             return [(DIM, f"輸入新值後按 Enter 儲存 · Esc 取消 · 範圍 {row.bounds}" if row else HINT_EDIT)]
         if self.editing:
             return [(DIM, HINT_EDIT)]
+        if self.sliding is not None:
+            return [(DIM, HINT_SLIDER)]
         if self.picking is not None or self.model_picking is not None:
             return [(DIM, HINT_PICK)]
         if self.tab == "Models" and self._models is not None:
@@ -1089,7 +1174,12 @@ class SettingsPanel:
         self.offsets["Config"] = top
         key_w = min(24, max(_cwidth(r.key) for r in rows) + 1)
         scope_w = 17          # 「user（自動產生）」是 16 格
-        longest = max(_cwidth(r.shown) for r in rows) + 14
+        def _display(r: ConfigRow) -> str:
+            if r.kind == "slider" and r.slider is not None:
+                return slider_value_label(r.slider, r.current)
+            return r.shown
+
+        longest = max(_cwidth(_display(r)) for r in rows) + 14
         value_w = max(8, min(width - key_w - scope_w - 4, max(36, longest)))
         out: list[Fragments] = []
         for i, r in enumerate(rows[top:top + height], start=top):
@@ -1099,11 +1189,13 @@ class SettingsPanel:
             line: Fragments = [(key_style, pointer + fit(r.key, key_w))]
             if on and self.editing:
                 line += self._field_fragments(value_w)
+            elif on and self.sliding is not None and r.slider is not None:
+                line.append((f"bold fg:{current_theme().accent}", fit(render_slider_bar(r.slider, self.sliding), value_w)))
             elif on and self.picking is not None:
                 line += self._choice_fragments(r, value_w)
             else:
                 value_style = _value_style(r) + (" bold" if on else "")
-                line.append((value_style, fit(r.shown, value_w)))
+                line.append((value_style, fit(_display(r), value_w)))
             line.append((DIM, " " + fit(r.scope, scope_w)))
             out.append(line)
         cur = rows[self.cursor]

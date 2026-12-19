@@ -5,8 +5,9 @@ anthropic、gemini、codex 是各家的原生 API。全部都收 OpenAI 格式�
 """
 from __future__ import annotations
 
-import os
 from typing import Any
+
+from ...config.primitives import env_str
 
 from ..client import OpenAIModel
 from .anthropic import AnthropicModel
@@ -33,7 +34,7 @@ def provider_key_from_env(provider: str) -> str:
     """這個 provider 慣用的金鑰環境變數（例如 ANTHROPIC_API_KEY）；openai 回空字串，由既有設定處理。"""
     cls = PROVIDERS[validated_provider(provider)]
     for env in getattr(cls, "key_envs", ()):
-        value = os.environ.get(env, "").strip()
+        value = env_str(env)
         if value:
             return value
     return ""

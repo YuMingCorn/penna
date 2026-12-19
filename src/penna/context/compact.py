@@ -17,9 +17,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 from ..config.defaults import float_constant, int_constant
-from ..runtime import events as ev
-from ..tools.base import is_secret_env_name, validate_path_input
-from ..tools.documents import BINARY_DOCUMENTS, MAX_TEXT_FILE_BYTES, decode_text, document_suffix, looks_binary
+from ..utils import events as ev
+from ..utils.path_safety import is_secret_env_name, validate_path_input
+from ..utils.documents import BINARY_DOCUMENTS, MAX_TEXT_FILE_BYTES, decode_text, document_suffix, looks_binary
 from ..utils.json_text import loads_untrusted
 from ..utils.redact import redact_secrets
 from ..utils.stream_flags import without_runaway_cap
@@ -30,10 +30,6 @@ if TYPE_CHECKING:
 CLEARED = "[舊的工具輸出已清除以節省上下文；需要的話請重新執行工具取得]"
 _CLEARED_HEAD = "[舊的工具輸出已清除以節省上下文"
 _POINTER_HEAD = "<context-pointer"
-
-
-def _full_output_pointer(path: str) -> str:
-    return f"完整輸出存在 {path}，需要時用 Read 讀取（可用 offset/limit 分段）"
 
 
 def context_pointer(
@@ -271,7 +267,7 @@ class WindowPolicy:
     summary_cap: int
     reserve_output_tokens: int = field(default_factory=lambda: int_constant("COMPACT_RESERVE_OUTPUT_TOKENS"))
     precompute_ratio: float = field(default_factory=lambda: float_constant("COMPACT_PRECOMPUTE_RATIO"))  # only read under the precompute strategy
-    swap_cap: int = 0                                    # optional absolute cap on the Swap Point (0 = off)
+    swap_cap: int = field(default_factory=lambda: int_constant("COMPACT_SWAP_CAP_TOKENS"))  # optional absolute cap on the Swap Point (0 = off)
 
 
 @dataclass(frozen=True)
@@ -298,7 +294,7 @@ class CompactionConfig:
                    clear_ratio: float | None = None,
                    summary_ratio: float | None = None,
                    reserve_output_tokens: int | None = None, strategy: str = "sync",
-                   precompute_ratio: float | None = None, swap_cap: int = 0,
+                   precompute_ratio: float | None = None, swap_cap: int | None = None,
                    shard_min_tokens: int | None = None,
                    user_messages_budget: int | None = None) -> "CompactionConfig":
         default_clear, default_summary = float_constant("COMPACT_SOFT_RATIO"), float_constant("COMPACT_HARD_RATIO")
@@ -306,6 +302,8 @@ class CompactionConfig:
         eff_summary = _valid_ratio(default_summary if summary_ratio is None else summary_ratio, default_summary)
         if reserve_output_tokens is None:
             reserve_output_tokens = int_constant("COMPACT_RESERVE_OUTPUT_TOKENS")
+        if swap_cap is None:
+            swap_cap = int_constant("COMPACT_SWAP_CAP_TOKENS")
         if shard_min_tokens is None:
             shard_min_tokens = int_constant("COMPACT_SHARD_MIN_TOKENS")
         if user_messages_budget is None:
@@ -993,7 +991,7 @@ def _turn_starts(messages: list[dict[str, Any]]) -> list[int]:
 def _suffix_tokens(messages: list[dict[str, Any]]) -> list[int]:
     suffix = [0] * (len(messages) + 1)
     for i in range(len(messages) - 1, -1, -1):
-        suffix[i] = suffix[i + 1] + estimate_tokens([messages[i]])
+        suffix[i] = suffix[i + 1] + _estimate_message(messages[i])
     return suffix
 
 
@@ -1011,10 +1009,10 @@ def select_recent_tail(
 ) -> list[dict[str, Any]]:
     if keep_turns <= 0 or not messages:
         return []
-    suffix = _suffix_tokens(messages)
+    suffix = _suffix_tokens(messages) if max_tokens > 0 else None
 
     def fits(start: int) -> bool:
-        if max_tokens > 0 and suffix[start] > max_tokens:
+        if suffix is not None and suffix[start] > max_tokens:
             return False
         if max_tail_rounds > 0 and _tool_round_count(messages, start) > max_tail_rounds:
             return False
@@ -1203,27 +1201,53 @@ def shorten_message(message: dict[str, Any], head: int | None = None) -> dict[st
     """過長的文字只留頭（head 字）尾（head/2 字）。工具呼叫的參數改成一段仍是合法 JSON 的說明
     （本機模型的 chat template 會解析它）。"""
     head = int_constant("COMPACT_SHRINK_HEAD_CHARS") if head is None else head
-    m = dict(message)
-    if image_count(m.get("content")):   # 圖片換成一行說明；文字段落接成字串後照常截短
-        m["content"] = without_images(m["content"])
-    if isinstance(m.get("content"), str):
-        m["content"] = _shorten_text(m["content"], head, head // 2)
-    elif isinstance(m.get("content"), list):
-        m["content"] = [
-            {**part, "text": _shorten_text(part["text"], head, head // 2)}
-            if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str)
-            else part
-            for part in m["content"]
-        ]
-    if m.get("tool_calls"):
-        calls = []
-        for c in m["tool_calls"]:
-            fn = dict(c.get("function") or {})
+    tail = head // 2
+    content = message.get("content")
+    new_content = content
+    if image_count(content):   # 圖片換成一行說明；文字段落接成字串後照常截短
+        new_content = without_images(content)
+    if isinstance(new_content, str):
+        new_content = _shorten_text(new_content, head, tail)
+    elif isinstance(new_content, list):
+        changed_parts = False
+        rebuilt_parts = []
+        for part in new_content:
+            if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str):
+                shortened = _shorten_text(part["text"], head, tail)
+                if shortened is not part["text"]:
+                    changed_parts = True
+                    rebuilt_parts.append({**part, "text": shortened})
+                    continue
+            rebuilt_parts.append(part)
+        if changed_parts:
+            new_content = rebuilt_parts
+
+    raw_calls = message.get("tool_calls")
+    new_calls = raw_calls
+    if raw_calls:
+        changed_calls = False
+        rebuilt_calls = []
+        for c in raw_calls:
+            fn = c.get("function") or {}
             args = str(fn.get("arguments") or "")
             if len(args) > head:
-                fn["arguments"] = json.dumps({"truncated_arguments": args[:head]}, ensure_ascii=False)
-            calls.append({**c, "function": fn})
-        m["tool_calls"] = calls
+                changed_calls = True
+                rebuilt_calls.append({
+                    **c,
+                    "function": {**fn, "arguments": json.dumps({"truncated_arguments": args[:head]}, ensure_ascii=False)},
+                })
+            else:
+                rebuilt_calls.append(c)
+        if changed_calls:
+            new_calls = rebuilt_calls
+
+    if new_content is content and new_calls is raw_calls:
+        return message
+    m = dict(message)
+    if new_content is not content:
+        m["content"] = new_content
+    if new_calls is not raw_calls:
+        m["tool_calls"] = new_calls
     return m
 
 
@@ -1231,9 +1255,9 @@ def shrink_for_summary(messages: list[dict[str, Any]], max_tokens: int, *, sessi
     if max_tokens <= 0 or estimate_tokens(messages) <= max_tokens:
         return messages
     out = [shorten_message(m) for m in messages]
-    if estimate_tokens(out) <= max_tokens:
-        return out
     suffix = _suffix_tokens(out)
+    if suffix[0] <= max_tokens:
+        return out
     starts = _turn_starts(out)
     note_cost = 60
     start = next((i for i in starts if suffix[i] + note_cost <= max_tokens), starts[-1] if starts else 0)
@@ -1243,11 +1267,13 @@ def shrink_for_summary(messages: list[dict[str, Any]], max_tokens: int, *, sessi
     else:
         note = f"[較早的 {start} 則訊息太長，摘要時省略；完整內容在對話存檔]"
     rest = out[start:]
+    rest_tokens = suffix[start]
     shrink_head = int_constant("COMPACT_SHRINK_HEAD_CHARS")
     for head in (shrink_head // 4, shrink_head // 20):
-        if estimate_tokens(rest) + note_cost <= max_tokens:
+        if rest_tokens + note_cost <= max_tokens:
             break
         rest = [shorten_message(m, head) for m in messages[start:]]
+        rest_tokens = estimate_tokens(rest)
     if rest and rest[0].get("role") == "user":   # 不產生兩則連續的 user 訊息（嚴格的 chat template 會報錯）
         first_content = rest[0].get("content")
         if isinstance(first_content, list):

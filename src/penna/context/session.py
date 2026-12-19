@@ -12,14 +12,17 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import cached_property, lru_cache
 from pathlib import Path
-from typing import Any, Iterator, Literal
+from typing import TYPE_CHECKING, Any, Iterator, Literal, cast
 
-from ..runtime.events import Event
+from ..utils.events import Event
 from .config import user_project_dir
-from ..runtime.trace import Trace
 from ..utils.file_lock import file_lock
 from ..utils.json_text import dumps_utf8_safe, loads_untrusted
+from ..utils.observability import trace_for_session
 from ..utils.private_files import PRIVATE_FILE_MODE
+
+if TYPE_CHECKING:
+    from ..runtime.trace import Trace
 
 INTERRUPTED = "Interrupted: the user stopped this tool call before it finished."
 CRASHED = "Process crashed or terminated unexpectedly before tool finished."
@@ -152,25 +155,79 @@ def session_turn_lock(session_path: Path, timeout_s: float = 120.0) -> Iterator[
         cm.__exit__(None, None, None)
 
 
+def _heal_trailing_line(path: Path, warnings: list[str]) -> int | None:
+    """If the JSONL file ends with an incomplete line (no trailing LF), truncate or return the valid byte limit."""
+    with path.open("rb") as f:
+        f.seek(0, os.SEEK_END)
+        size = f.tell()
+        if size == 0:
+            return 0
+        f.seek(size - 1)
+        if f.read(1) == b"\n":
+            return None
+        # Scan backwards in 4 KiB chunks to locate the last newline without loading the whole file.
+        chunk_size = 4096
+        pos = size
+        keep = 0
+        while pos > 0:
+            read_start = max(0, pos - chunk_size)
+            f.seek(read_start)
+            buf = f.read(pos - read_start)
+            idx = buf.rfind(b"\n")
+            if idx != -1:
+                keep = read_start + idx + 1
+                break
+            pos = read_start
+    try:
+        with path.open("r+b") as f:
+            f.truncate(keep)
+        warnings.append(f"{path.name}：最後一筆紀錄只寫了一半（{size - keep} bytes），已截掉。")
+    except OSError as exc:
+        detail = exc.strerror or type(exc).__name__
+        warnings.append(f"{path.name}：最後一筆紀錄只寫了一半（無法寫回截斷：{detail}），已略過。")
+    return keep
+
+
+def _stream_records(path: Path, warnings: list[str],
+                    only_prefixes: tuple[bytes, ...] | None) -> Iterator[dict[str, Any]]:
+    keep = _heal_trailing_line(path, warnings)
+    if keep == 0:
+        return
+    name = path.name
+    bytes_read = 0
+    with path.open("rb") as f:
+        for n, line in enumerate(f, 1):
+            if keep is not None:
+                if bytes_read >= keep:
+                    break
+                if bytes_read + len(line) > keep:
+                    line = line[: keep - bytes_read]
+                bytes_read += len(line)
+            if not line.strip() or _is_unneeded(line, only_prefixes):
+                continue
+            try:
+                rec = loads_untrusted(line.decode("utf-8", errors="replace"))
+            except ValueError:
+                warnings.append(f"{name} 第 {n} 行不是完整的紀錄，已略過。")
+                continue
+            if isinstance(rec, dict):
+                yield rec
+
+
 def _read_records(path: Path, warnings: list[str],
                   only_prefixes: tuple[bytes, ...] | None = None) -> Iterator[dict[str, Any]]:
-    return _parse_records(_read_complete_lines(path, warnings), path.name, warnings, only_prefixes)
+    try:
+        with _session_file_lock(path):
+            yield from _stream_records(path, warnings, only_prefixes)
+    except OSError:
+        yield from _stream_records(path, warnings, only_prefixes)
 
 
 def _read_complete_lines(path: Path, warnings: list[str]) -> bytes:
     def _read_and_heal() -> bytes:
+        keep = _heal_trailing_line(path, warnings)
         data = path.read_bytes()
-        if data and not data.endswith(b"\n"):
-            keep = data.rfind(b"\n") + 1
-            try:
-                with path.open("r+b") as f:
-                    f.truncate(keep)
-                warnings.append(f"{path.name}：最後一筆紀錄只寫了一半（{len(data) - keep} bytes），已截掉。")
-            except OSError as exc:
-                detail = exc.strerror or type(exc).__name__
-                warnings.append(f"{path.name}：最後一筆紀錄只寫了一半（無法寫回截斷：{detail}），已略過。")
-            data = data[:keep]
-        return data
+        return data[:keep] if keep is not None else data
 
     try:
         with _session_file_lock(path):
@@ -199,12 +256,7 @@ def _is_unneeded(line: bytes, only_prefixes: tuple[bytes, ...] | None) -> bool:
     return line.startswith(_EVENT_RECORD_PREFIX) and _DONE_EVENT_MARK not in line
 
 
-def _has_running_loop() -> bool:
-    try:
-        asyncio.get_running_loop()
-        return True
-    except RuntimeError:
-        return False
+from ..utils.async_ops import has_running_loop as _has_running_loop
 
 
 def _fsync_path(path: Path) -> None:
@@ -742,7 +794,7 @@ class Session:
 
     @cached_property
     def trace(self) -> Trace | None:
-        return Trace.for_session(self)
+        return cast("Trace | None", trace_for_session(self))
 
     def record(self, event: Event, *, trace: bool = True) -> None:
         if not event.is_delta:

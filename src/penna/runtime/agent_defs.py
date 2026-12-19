@@ -26,7 +26,13 @@ from typing import TYPE_CHECKING, Any, Iterable, Literal
 
 from .hooks import HookOrigin
 from ..context.config import penna_home, project_dir
-from ..context.frontmatter import parse_simple_frontmatter, strip_frontmatter
+from ..context.frontmatter import (
+    AGENT_FOREIGN_KNOWN_FIELDS,
+    AGENT_KNOWN_FIELDS,
+    parse_frontmatter_bool,
+    parse_simple_frontmatter,
+    strip_frontmatter,
+)
 from ..context.plugins import PLUGIN_QUALIFIED_RX, PluginDiscoveryResult, discover_plugins
 from ..context.project import contained_agent_files, frontmatter_list
 from ..model.pool import normalize_tier, parse_tier_hint
@@ -46,7 +52,8 @@ BUILTIN_NAMES = (GENERAL, EXPLORE, PLAN, WORKER)
 RESERVED_NAMES = frozenset({GENERAL, GENERAL_ALIAS, EXPLORE, PLAN, WORKER})
 RESERVED_NAMES_FOLDED = frozenset(n.casefold() for n in RESERVED_NAMES)
 AGENTS_DIR_NAME = "agents"
-KNOWN_FIELDS = frozenset({"name", "description", "tools", "disallowedTools", "model", "permissionMode", "maxTurns"})
+KNOWN_FIELDS = AGENT_KNOWN_FIELDS
+FOREIGN_KNOWN_FIELDS = AGENT_FOREIGN_KNOWN_FIELDS
 NAME_RX = re.compile(r"[A-Za-z0-9][\w.-]*")
 PAREN_RX = re.compile(r"\([^)]*\)")
 DESCRIPTION_LIST_CHARS = 300
@@ -94,6 +101,7 @@ class AgentDef:
     include_memory: bool = True
     preferred_tiers: tuple[str, ...] = ("tier1", "tier2")
     inherit_static_prefix: bool = False
+    default_background: bool = False
 
     def prompt_block(self) -> str:
         return f'<agent-definition name="{self.name}">\n{self.prompt}\n</agent-definition>\n\n' if self.prompt else ""
@@ -278,7 +286,7 @@ def _parse(md: Path, source: Source, errors: list[str]) -> AgentDef | None:
     if not NAME_RX.fullmatch(name):
         errors.append(f"{md}: agent 名稱 {name!r} 不能用（只能用字母、數字、底線、點與連字號，且以字母或數字開頭），已略過")
         return None
-    if unknown := sorted(set(meta) - KNOWN_FIELDS):
+    if unknown := sorted(set(meta) - (KNOWN_FIELDS | FOREIGN_KNOWN_FIELDS)):
         errors.append(f"{md}: 不支援的欄位 {'、'.join(unknown)}，已忽略")
     mode = ""
     if meta.get("permissionMode"):
@@ -286,6 +294,9 @@ def _parse(md: Path, source: Source, errors: list[str]) -> AgentDef | None:
             mode = normalize_mode(meta["permissionMode"].strip())
         except ValueError as e:
             errors.append(f"{md}: permissionMode 已忽略（{e}）")
+    elif parse_frontmatter_bool(meta.get("readonly")):
+        mode = "plan"
+    default_bg = parse_frontmatter_bool(meta.get("background") or meta.get("is_background"))
     turns: int | None = None
     if meta.get("maxTurns"):
         try:
@@ -296,8 +307,19 @@ def _parse(md: Path, source: Source, errors: list[str]) -> AgentDef | None:
             turns = None
             errors.append(f"{md}: maxTurns 必須是正整數，已忽略（收到 {meta['maxTurns']!r}）")
     tools = _tool_list(meta.get("tools", ""))
-    return AgentDef(name, desc, strip_frontmatter(text).strip(), source, md, tools or None,
-                    _tool_list(meta.get("disallowedTools", "")), meta.get("model", "").strip(), mode, turns)
+    return AgentDef(
+        name,
+        desc,
+        strip_frontmatter(text).strip(),
+        source,
+        md,
+        tools or None,
+        _tool_list(meta.get("disallowedTools", "")),
+        meta.get("model", "").strip(),
+        mode,
+        turns,
+        default_background=default_bg,
+    )
 
 
 def merge_plugin_agents(defs: AgentDefs, discovery: PluginDiscoveryResult) -> AgentDefs:
@@ -324,6 +346,7 @@ def merge_plugin_agents(defs: AgentDefs, discovery: PluginDiscoveryResult) -> Ag
             permission_mode=asset.permission_mode,
             max_turns=asset.max_turns,
             strict_read_only=False,
+            default_background=asset.default_background,
         )
     for notice in discovery.notices:
         if notice.path is not None and "agents" in notice.path.parts and notice.severity in ("warning", "error"):

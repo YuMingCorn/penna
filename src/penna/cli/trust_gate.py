@@ -1,9 +1,10 @@
 from __future__ import annotations
 
-import os
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
+
+from ..config.primitives import env_str
 
 from ..permission.trust import (
     Trust,
@@ -73,7 +74,7 @@ def ensure_workspace_trust(workdir: Path, console: Console, *, store=None,
                            input_fn=None, home: Path | None = None) -> TrustDecision:
     root = Path(workdir).expanduser().resolve()
     trust_target = project_trust_root(root, home=home)
-    env_trust = os.environ.get("AGENT_TRUST", "").strip().lower() in ("1", "true", "yes", "on")
+    env_trust = env_str("AGENT_TRUST").lower() in ("1", "true", "yes", "on")
     if explicit_trust or env_trust:
         return TrustDecision(Trust.SESSION, WorkspaceRiskSummary(root))
     store = store or TrustStore.load()

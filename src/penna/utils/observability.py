@@ -27,6 +27,17 @@ CATEGORIES = ("lifecycle", "path", "dataflow", "resource", "error")
 OBS_TYPE = "obs"
 _MAX_DEPTH = 6
 
+_TRACE_FACTORY: Callable[[Any], Any] | None = None
+
+
+def register_trace_factory(factory: Callable[[Any], Any]) -> None:
+    global _TRACE_FACTORY
+    _TRACE_FACTORY = factory
+
+
+def trace_for_session(session: Any) -> Any:
+    return _TRACE_FACTORY(session) if _TRACE_FACTORY is not None else None
+
 
 def scrub(value: Any, depth: int = 0) -> Any:
     """把值轉成可寫進 JSON 的形式，字串都遮掉秘密。"""
@@ -257,7 +268,3 @@ def query_observability(events_path: Path) -> dict[str, list[dict[str, Any]]]:
         if isinstance(row, dict) and row.get("type") == OBS_TYPE and row.get("category") in groups:
             groups[row["category"]].append(row)
     return groups
-
-
-def verify_five_pillars(events_path: Path) -> dict[str, int]:
-    return {k: len(v) for k, v in query_observability(events_path).items()}

@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, fields
 from typing import Any, Mapping
 
-from ..context.config import CONFIG_SPECS
+from ..config.specs import SAMPLING_SPECS
 
 STANDARD_FIELDS = ("temperature", "top_p", "presence_penalty", "max_tokens", "seed")
 SERVER_FIELDS = ("top_k", "min_p", "repetition_penalty")
@@ -39,7 +39,7 @@ class Sampling:
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any]) -> "Sampling":
         """從節點或角色設定物件取出取樣欄位（其他鍵略過），用 /config 同一套規則驗證；不合法丟 ValueError。"""
-        return cls(**{k: CONFIG_SPECS[k].coerce(data[k]) for k in SAMPLING_KEYS if k in data})
+        return cls(**{k: SAMPLING_SPECS[k].coerce(data[k]) for k in SAMPLING_KEYS if k in data})
 
     @classmethod
     def from_config(cls, cfg: Any) -> "Sampling":

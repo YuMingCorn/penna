@@ -4,6 +4,8 @@ import functools
 import re
 from typing import Iterable
 
+from ..config.primitives import mask_url_password
+
 MIN_LITERAL_SECRET_CHARS = 8
 
 _VALUE = r"('[^']*'|\"[^\"]*\"|\S+)"
@@ -52,3 +54,7 @@ def redact_secrets(text: str, known_secrets: Iterable[str] = ()) -> str:
         if len(secret) >= MIN_LITERAL_SECRET_CHARS:
             text = text.replace(secret, "***")
     return redact(text)
+
+
+def scrub_error_text(text: str, known_secrets: Iterable[str] = ()) -> str:
+    return redact_secrets(mask_url_password(text), known_secrets)

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 import re
 import shutil
 import subprocess
@@ -9,6 +8,8 @@ from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
+
+from ..config.primitives import env_copy
 
 RECORD_EXCLUDES = (":(exclude,glob)**/.penna/traces/**",)
 MAX_SUMMARY_PATHS = 50
@@ -158,7 +159,7 @@ class CheckpointManager:
                     except OSError:
                         pass
 
-            env = {**os.environ, "GIT_INDEX_FILE": str(temp_index)}
+            env = env_copy({"GIT_INDEX_FILE": str(temp_index)})
             add_res = self._git("add", "-A", "--", ".", *RECORD_EXCLUDES, cwd=toplevel, env=env)
             if add_res is None or add_res.returncode != 0:
                 return None
@@ -228,7 +229,7 @@ class CheckpointManager:
 
         with tempfile.TemporaryDirectory(prefix="agent-cp-") as tmpdir:
             temp_index = Path(tmpdir) / "index"
-            env = {**os.environ, "GIT_INDEX_FILE": str(temp_index)}
+            env = env_copy({"GIT_INDEX_FILE": str(temp_index)})
 
             # Populate temp index with current working tree so read-tree --reset -u
             # accurately updates modified files, recreates deleted files, and removes

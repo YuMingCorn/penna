@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Callable, Literal, NamedTuple, Protocol
 if TYPE_CHECKING:
     from ..model.classifier import ClassifierFacts
 
-from ..context.config import PROJECT_DIR_NAME, USER_CONFIG_DIR_ENV, USER_CONFIG_DIR_NAME, user_config_dir
+from ..config.primitives import PROJECT_DIR_NAME, USER_CONFIG_DIR_ENV, USER_CONFIG_DIR_NAME, env_raw, user_config_dir
 from ..context.memory import (
     HASH_MANIFEST_NAME,
     INDEX_LOCK_NAME,
@@ -33,11 +33,11 @@ from ..tools.base import Tool, expand_home, is_secret_env_name
 from ..tools.web import url_host
 from .trust import TRUST_FILE_NAME
 from .bash_policy import (
-    _ASSIGNMENT,
-    _bash_spec_matches,
-    _command_name,
-    _file_targets_tuple,
-    _looks_like_path,
+    ASSIGNMENT_RE as _ASSIGNMENT,
+    bash_spec_matches as _bash_spec_matches,
+    command_name as _command_name,
+    file_targets_tuple as _file_targets_tuple,
+    looks_like_path as _looks_like_path,
     bash_outside_paths,
     bash_segments,
     command_index,
@@ -119,7 +119,7 @@ _ADMIN_SHARE = re.compile(r"^\\\\([^\\]+)\\([A-Za-z])\$(?=\\|$)")
 
 
 def _local_computer_names() -> frozenset[str]:
-    names = {"localhost", "127.0.0.1", socket.gethostname().lower(), os.environ.get("COMPUTERNAME", "").lower()}
+    names = {"localhost", "127.0.0.1", socket.gethostname().lower(), env_raw("COMPUTERNAME").lower()}
     return frozenset(names - {""})
 
 
@@ -403,20 +403,32 @@ def _bash_mentions_secret_env(cmd: str) -> bool:
 
 
 def _relative_posix(path: PurePath, base: PurePath) -> str | None:
-    try:
-        return path.relative_to(base).as_posix()
-    except ValueError:
-        pass
-    prefix = len(base.parts)
-    if not CASE_INSENSITIVE_PATHS or len(path.parts) < prefix:
+    path_s = path.as_posix()
+    base_s = base.as_posix()
+    if CASE_INSENSITIVE_PATHS:
+        p_cmp = path_s.casefold()
+        b_cmp = base_s.casefold()
+    else:
+        p_cmp = path_s
+        b_cmp = base_s
+    b_trimmed = b_cmp.rstrip("/")
+    if not b_trimmed:
+        # POSIX root "/"
+        if p_cmp.startswith("/"):
+            return path_s[1:] or "."
         return None
-    if any(a.casefold() != b.casefold() for a, b in zip(path.parts, base.parts)):
-        return None
-    return PurePosixPath(*path.parts[prefix:]).as_posix()
+    if p_cmp == b_trimmed or p_cmp == b_trimmed + "/":
+        return "."
+    prefix = b_trimmed + "/"
+    if p_cmp.startswith(prefix):
+        return path_s[len(prefix):]
+    return None
 
 
 def _spec_matches_under(spec: str, path: PurePath, resolved_workdir: Path,
-                        resolve: Callable[[Path], Path] = Path.resolve) -> bool:
+                        resolve: Callable[[Path], Path] = Path.resolve,
+                        *, workdir_rel: str | None = None,
+                        workdir_rel_computed: bool = False) -> bool:
     if spec.startswith("//"):
         pat = spec[2:]
         drive, rel = _strip_anchor(path)
@@ -430,12 +442,13 @@ def _spec_matches_under(spec: str, path: PurePath, resolved_workdir: Path,
             home = user_home()
             if home is None:     # 找不到家目錄：~/ 規則無從比對
                 return False
-            base, pat = home, spec[2:]
+            pat = spec[2:]
+            rel = _relative_posix(path, resolve(home))
         else:
-            base, pat = resolved_workdir, spec.lstrip("/").removeprefix("./")
+            pat = spec.lstrip("/").removeprefix("./")
             if "/" not in pat:
                 pat = "**/" + pat
-        rel = _relative_posix(path, base if base is resolved_workdir else resolve(base))
+            rel = workdir_rel if workdir_rel_computed else _relative_posix(path, resolved_workdir)
         if rel is None:
             return False
     rx = _glob_to_regex(pat)
@@ -1168,7 +1181,8 @@ class PermissionEngine:
     def _any(self, at: CheckScope, rules: list[Rule], tool: Tool, args: dict) -> Rule | None:
         if not rules:
             return None
-        if tool.kind == "bash":
+        kind = tool.kind
+        if kind == "bash":
             applicable = [r for r in rules if self._rule_applies(r, tool)]
             if not applicable:
                 return None
@@ -1176,6 +1190,40 @@ class PermissionEngine:
                 for r in applicable:
                     if r.spec is None or _bash_spec_matches(r.spec, seg):
                         return r
+            return None
+        if kind in ("read", "edit"):
+            tname = tool.name
+            fallback_tool = "Read" if kind == "read" else "Edit"
+            path: Path | None = None
+            path_loaded = False
+            resolved_workdir: Path | None = None
+            wd_rel: str | None = None
+            wd_rel_loaded = False
+            for r in rules:
+                if r.tool != tname and r.tool != fallback_tool:
+                    continue
+                if r.spec is None:
+                    return r
+                if not path_loaded:
+                    path = self._target(at, tool, args)
+                    path_loaded = True
+                    if path is None:
+                        continue
+                    resolved_workdir = at.resolved(at.workdir)
+                if path is None or resolved_workdir is None:
+                    continue
+                if not wd_rel_loaded and not r.spec.startswith(("//", "~/")):
+                    wd_rel = _relative_posix(path, resolved_workdir)
+                    wd_rel_loaded = True
+                if _spec_matches_under(
+                    r.spec,
+                    path,
+                    resolved_workdir,
+                    at.resolved,
+                    workdir_rel=wd_rel,
+                    workdir_rel_computed=wd_rel_loaded,
+                ):
+                    return r
             return None
         return next((r for r in rules if self._match_call(at, r, tool, args)), None)
 
@@ -1658,7 +1706,7 @@ class PermissionEngine:
 
 
 def _system_dirs(at: CheckScope) -> list[Path]:
-    roots = [os.environ.get("SystemRoot") or "", *_SYSTEM_DIRS]
+    roots = [env_raw("SystemRoot"), *_SYSTEM_DIRS]
     return [at.resolved(Path(d)) for d in dict.fromkeys(roots) if d and Path(d).is_absolute()]
 
 

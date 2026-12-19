@@ -24,7 +24,7 @@ from typing import Any, Literal, Sequence, cast
 
 from ..config.defaults import float_constant, int_constant
 from ..model.pool import ModelPool, NoModelConfiguredError
-from ..runtime import events as ev
+from ..utils import events as ev
 from ..utils.file_lock import file_lock
 from ..utils.json_text import loads_untrusted
 from .compact import estimate_tokens
@@ -40,7 +40,7 @@ from .memory import (
     MemoryHeader,
     MemorySafetyError,
     PathTraversalError,
-    _inert,
+    inert_memory as _inert,
     delete_memory,
     file_sha256,
     is_safe_memory_root,

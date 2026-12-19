@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 
-from ..context.config import penna_home, project_dir, user_config_dir, user_env_path
+from ..config.primitives import penna_home, project_dir, user_config_dir, user_env_path
 from ..context.settings import RiskItem, clean_detail, load_settings
 from ..utils.file_lock import file_lock
 from ..utils.temp_files import sibling_temp
@@ -75,58 +75,7 @@ class TrustDecision:
         return self.trust is Trust.RESTRICTED
 
 
-def _resolved_key(path: Path) -> str:
-    return os.path.normcase(str(path.resolve()))
-
-
-def _safe_home_keys(home: Path | None = None) -> set[str]:
-    keys: set[str] = set()
-    candidates: list[Path | str | None] = [home]
-    try:
-        candidates.append(Path.home())
-    except (RuntimeError, KeyError, OSError):
-        pass
-    for raw in candidates:
-        if raw is None:
-            continue
-        try:
-            keys.add(_resolved_key(Path(raw).expanduser()))
-        except (OSError, RuntimeError, ValueError):
-            continue
-    return keys
-
-
-def project_trust_root(workdir: Path | str, *, home: Path | None = None) -> Path:
-    """Return the project trust and discovery root for `workdir`.
-
-    Walks upward to the nearest directory containing `.git` (file or directory),
-    stopping at submodule/worktree boundaries and never returning or crossing `$HOME`.
-    Falls back to resolved `workdir` when not inside a qualifying git checkout.
-    """
-    start = Path(workdir).expanduser().resolve()
-    home_keys = _safe_home_keys(home)
-    for d in (start, *start.parents):
-        try:
-            if _resolved_key(d) in home_keys:
-                return start
-        except (OSError, RuntimeError):
-            return start
-        dotgit = d / ".git"
-        try:
-            if dotgit.is_dir() or dotgit.is_file():
-                return d
-        except OSError:
-            continue
-    return start
-
-
-def project_scan_roots(workdir: Path | str, *, home: Path | None = None) -> tuple[Path, ...]:
-    """Return deduplicated project roots ordered from repo root to workdir (lowest to highest priority)."""
-    work = Path(workdir).expanduser().resolve()
-    trust_root = project_trust_root(work, home=home)
-    if _resolved_key(trust_root) == _resolved_key(work):
-        return (work,)
-    return (trust_root, work)
+from ..utils.gitroot import project_scan_roots as project_scan_roots, project_trust_root as project_trust_root, resolved_path_key as _resolved_key, safe_home_keys as _safe_home_keys
 
 
 def project_env_file(cwd: Path | str | None = None) -> Path | None:

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import sys
 import threading
 import time
@@ -10,6 +9,7 @@ from typing import TYPE_CHECKING, Any, AsyncIterator, Callable
 
 from rich.text import Text
 
+from ..config.primitives import env_raw
 from .keymap import (ESC_TIMEOUT_S, KITTY_KEYS_OFF, KITTY_KEYS_ON, add_ignore_alt_chords,
                      add_prompt_bindings, install_vt_parser_guard, menu_open)
 from .render import can_print, safe
@@ -261,7 +261,7 @@ class SteerInput:
             yield
             return
         # 和全螢幕一樣開 kitty 鍵盤協定，Shift+Enter 才和 Enter 分得開；PENNA_KITTY_KEYS=0 不開
-        kitty = is_vt_output(self._out) and os.environ.get("PENNA_KITTY_KEYS", "1") != "0"
+        kitty = is_vt_output(self._out) and env_raw("PENNA_KITTY_KEYS", "1") != "0"
         if kitty:
             self._write_terminal(KITTY_KEYS_ON)
         loop = asyncio.get_running_loop()

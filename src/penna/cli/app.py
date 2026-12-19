@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Callable
 
 from .. import __version__
+from ..config.primitives import env_raw, env_str
 from .args import parse_args, truncate_flag_value, validate_cli_args
 from .bootstrap import BootstrapState
 from .term import flush_stdio, restore_windows_console, setup_windows_console
@@ -227,7 +228,7 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
                             project_env_names=project_env_names) if cfg.auto_memory else []
     # 說明檔的 @~/ 匯入要有家目錄。設了 PENNA_HOME 時不傳：傳了 home 會讓使用者層改讀 <home>/.penna
     try:
-        home = None if os.environ.get(USER_CONFIG_DIR_ENV) else Path.home()
+        home = None if env_raw(USER_CONFIG_DIR_ENV) else Path.home()
     except RuntimeError:        # 找不到家目錄
         home = None
     project = ProjectContext.load(
@@ -890,7 +891,7 @@ def _try_plugin_subcommand(args: argparse.Namespace, boot: BootstrapState, conso
     from .commands import run_plugin_subcommand
 
     workdir = Path(args.workdir).expanduser().resolve() if args.workdir else Path.cwd()
-    env_trust = os.environ.get("AGENT_TRUST", "").strip().lower() in ("1", "true", "yes", "on")
+    env_trust = env_str("AGENT_TRUST").lower() in ("1", "true", "yes", "on")
     trusted = bool(args.trust) or env_trust or TrustStore.load().is_trusted(workdir)
     boot.mark("agent_built")
     return run_plugin_subcommand(sub, rest, console, workdir=workdir, trusted=trusted)
@@ -1114,7 +1115,7 @@ def _prepare_main(argv=None, *, boot: BootstrapState | None = None, args: argpar
             plugin_rc = _try_plugin_subcommand(args, boot, console)
             if plugin_rc is not None:
                 return plugin_rc
-        target_workdir = Path(args.workdir or os.environ.get("AGENT_WORKDIR") or os.getcwd()).expanduser().resolve()
+        target_workdir = Path(args.workdir or env_raw("AGENT_WORKDIR") or os.getcwd()).expanduser().resolve()
         non_interactive = print_mode or not sys.stdin.isatty()
         boot.workdir = target_workdir
         if decision is None:
@@ -1181,8 +1182,839 @@ async def amain(argv=None, *, boot: BootstrapState | None = None, args: argparse
     return await run_session(args, boot, console, agent, cfg, startup_notices=startup_buf)
 
 
+async def _run_print_mode(args: argparse.Namespace, console: Console, agent: Agent, cfg: Config, out: Any, *,
+                          json_out: bool) -> int:
+    from rich.text import Text
+
+    from ..runtime.loop import install_hook_runners
+    from .render import diagnostic_warning
+    from .views import single_slot_notice, window_warnings
+
+    for note in window_warnings(agent):
+        console.print(diagnostic_warning(note, console=console), soft_wrap=True)
+    if (slot_note := single_slot_notice(agent)) is not None:
+        console.print(Text(slot_note, style="dim"))
+
+    install_hook_runners(agent)   # prompt 型 hook 在第一次 query 之前（session_start、/compact）就可能被叫到
+    for ran in await agent.begin_session("resume" if agent.scope.session.messages else "startup"):
+        out.handle(ran)
+    from ..permission.trust import TrustStore
+
+    explicitly_trusted = bool(getattr(args, "trust", False)) or TrustStore.load().is_trusted(cfg.workdir)
+    allow_print_mem_write = (
+        bool(getattr(args, "allow_memory_write", False))
+        and explicitly_trusted
+        and not cfg.restrict_project
+    )
+    agent.reconfigure(
+        memory_extraction=False,
+        memory_read_only=not allow_print_mem_write,
+    )
+    if agent.services.mcp is not None and agent.services.mcp.configs:
+        await agent.services.mcp.start_all(agent.scope.tools)
+    raw_cli_prompt = str(args.prompt or "")
+    piped_stdin = _read_piped_stdin(has_cli_prompt=bool(raw_cli_prompt.strip()))
+    prompt = compose_print_prompt(raw_cli_prompt, piped_stdin)
+    if not prompt:
+        msg = "-p 需要提供提示文字或從標準輸入管線傳入內容。"
+        if json_out:
+            out.emit_error(msg, stop_reason="invalid_input")
+        else:
+            console.print(Text(msg, style="red"))
+        return 2
+    expanded_skill = False
+    if "/" in prompt:
+        from .commands import expand_inline_skills, skill_command_prompt
+
+        proj = agent.services.project
+        if proj is not None and proj.is_stale():
+            agent.use_project(proj.reloaded())
+        try:
+            replaced = (
+                skill_command_prompt(
+                    prompt, agent.services.project, agent.scope.session,
+                    tool_names=agent.scope.tools.names(),
+                    notify=lambda msg: console.print(Text(msg, style="yellow"), soft_wrap=True))
+                if prompt.lstrip().startswith("/") else None
+            )
+            if not replaced:
+                replaced = expand_inline_skills(
+                    prompt, agent.services.project, agent.scope.session,
+                    tool_names=agent.scope.tools.names(),
+                    notify=lambda msg: console.print(Text(msg, style="yellow"), soft_wrap=True))
+        except OSError as e:
+            msg = f"無法讀取 skill：{e}"
+            if json_out:
+                out.emit_error(msg)
+            else:
+                console.print(Text(msg, style="red"))
+            return 1
+        if replaced:
+            prompt = replaced
+            expanded_skill = True
+    if not expanded_skill and (head := prompt.split(None, 1)[0] if prompt.strip() else "").startswith("/"):
+        from .commands import ALIASES, HANDLERS
+
+        if ALIASES.get(head.lower(), head.lower()) in HANDLERS:
+            msg = f"-p 不支援內建指令 {head}；請在互動模式使用，或把它寫成一般的問題。"
+            if json_out:
+                out.emit_error(msg, stop_reason="invalid_input")
+            else:
+                console.print(Text(msg, style="red"))
+            return 2
+    if (args.cont or args.resume) and agent.scope.session.persist:
+        from ..context.session import session_turn_lock
+
+        with session_turn_lock(agent.scope.session.path):
+            agent.scope.session.reload_from_disk()
+            done = await run_once(prompt, agent, out, None)
+    else:
+        done = await run_once(prompt, agent, out, None)
+    if running_jobs := [j for j in agent.services.jobs.jobs.values() if not j.done]:   # -p does not wait for them
+        from ..runtime import events as ev
+
+        out.handle(ev.Notice(text=f"{len(running_jobs)} background job(s) and monitor(s) were still running and are "
+                                  "stopped now: " + ", ".join(f"{j.id} ({j.command[:60]})" for j in running_jobs)))
+    if running_subs := [r for r in agent.services.background_tasks.list_records() if not r.done]:
+        from ..runtime import events as ev
+
+        for r in running_subs:
+            agent.services.background_tasks.kill(r.id)
+        out.handle(ev.Notice(text=f"{len(running_subs)} detached background subagent(s) were still running in -p mode "
+                                  "and were cancelled on exit: "
+                                  + ", ".join(f"{r.id} ({r.agent_name or r.name})" for r in running_subs)))
+    warn_trace_failure(agent.scope.session, console)
+    return 0 if done and done.stop_reason == "end_turn" else 1
+
+
+
+async def _setup_interactive_ui(
+    app: Any, console: Console, cfg: Config, renderer: Any, screen: Any,
+    interrupter: RequestInterrupter, loop: Any, unsub_ui_listeners: list[Callable[[], None]],
+) -> tuple[Callable[[], None], Callable[[], None], Callable[[], None]]:
+    import asyncio
+    import time
+    from rich.text import Text
+
+    from ..utils import events as ev
+    from .activity_panel import ActivityItem, ActivityPanel, coerce_activity_item
+    from .agent_panel import FooterHysteresis
+    from .render import status_line, task_status_bits
+    from .task_list import task_list_lines
+    from .views import background_summary_label, context_estimate, effective_window
+
+    # Pre-warm frozen system prompt and initial task snapshot off the event loop so first status render never blocks UI.
+    try:
+        await asyncio.to_thread(app.agent.system_prompt)
+    except OSError:
+        pass
+    if screen is not None:
+        await asyncio.sleep(0)
+
+    task_cache: list | None = None
+    task_cache_dirty = False
+    task_refresh_inflight = False
+    task_refresh_needed = False
+    ui_thread_id = threading.get_ident()
+    if app.agent.services.tasks is not None:
+        try:
+            task_cache = await asyncio.to_thread(app.agent.services.tasks.list)
+        except (OSError, ValueError):
+            task_cache = []
+
+    async def _refresh_tasks_bg() -> None:
+        nonlocal task_cache, task_cache_dirty, task_refresh_inflight, task_refresh_needed
+        store = app.agent.services.tasks
+        try:
+            while task_refresh_needed and store is not None:
+                task_refresh_needed = False
+                try:
+                    fresh = await asyncio.to_thread(store.list)
+                except (OSError, ValueError):
+                    fresh = [] if task_cache is None else task_cache
+                task_cache = fresh
+                task_cache_dirty = False
+                if screen is not None:
+                    screen.mark_dirty("tasks", "status")
+        finally:
+            task_refresh_inflight = False
+
+    def _schedule_task_refresh() -> None:
+        nonlocal task_refresh_inflight, task_refresh_needed
+        if app.agent.services.tasks is None:
+            return
+        if threading.get_ident() != ui_thread_id:
+            try:
+                loop.call_soon_threadsafe(_schedule_task_refresh)
+            except RuntimeError:
+                pass
+            return
+        task_refresh_needed = True
+        if not task_refresh_inflight and not loop.is_closed():
+            task_refresh_inflight = True
+            loop.create_task(_refresh_tasks_bg())
+
+    def _get_tasks() -> list | None:
+        nonlocal task_cache
+        if app.agent.services.tasks is None:
+            return None
+        if task_cache is None:
+            try:
+                asyncio.get_running_loop()
+                _schedule_task_refresh()
+                return []
+            except RuntimeError:
+                try:
+                    task_cache = app.agent.services.tasks.list()
+                except (OSError, ValueError):
+                    task_cache = []
+        elif task_cache_dirty:
+            try:
+                asyncio.get_running_loop()
+                _schedule_task_refresh()
+            except RuntimeError:
+                pass
+        return task_cache
+
+    def _invalidate_tasks() -> None:
+        nonlocal task_cache, task_cache_dirty
+        task_cache_dirty = True
+        if loop.is_closed():
+            task_cache = None
+            return
+        try:
+            asyncio.get_running_loop()
+            _schedule_task_refresh()
+        except RuntimeError:
+            if threading.get_ident() != ui_thread_id:
+                _schedule_task_refresh()
+            else:
+                task_cache = None
+
+    def _on_renderer_event(e: ev.Event) -> None:
+        if isinstance(e, ev.TaskChanged):
+            _invalidate_tasks()
+
+    renderer.on_event = _on_renderer_event
+
+    dismissed_shells: set[str] = set()
+    shell_mono_times: dict[str, tuple[float, float | None]] = {}
+    footer_hysteresis = FooterHysteresis()
+
+    def _unified_rows(now: float | None = None, *, pause_eviction: bool = False) -> list:
+        ts = time.monotonic() if now is None else now
+        registry = app.agent.services.agent_registry
+        lead_m = app.agent.lead_model
+        registry.attach_main(app.agent.scope.usage.root(), model=str(getattr(lead_m, "name", "") or ""))
+        reg_rows = registry.snapshot(ts, pause_eviction=pause_eviction)
+        sh_rows = project_shell_rows(
+            app.agent.services.jobs.jobs,
+            ts,
+            dismissed=dismissed_shells,
+            mono_times=shell_mono_times,
+            pause_eviction=pause_eviction,
+        )
+        return [*reg_rows, *sh_rows]
+
+    def _activity_items(*, pause_eviction: bool = True) -> list[ActivityItem]:
+        from ..runtime.agent_registry import MAIN
+
+        rows = _unified_rows(pause_eviction=pause_eviction)
+        raw_jobs = app.agent.services.jobs.jobs
+        items: list[ActivityItem] = []
+        for row in rows:
+            if row.name == MAIN or row.kind == MAIN:
+                continue
+            if row.kind == "shell":
+                job = raw_jobs.get(row.name)
+                monitor = getattr(job, "monitor", None) if job is not None else None
+                proc = getattr(job, "proc", None) if job is not None else None
+                is_mon = monitor is not None
+                attached = bool(monitor.attached) if monitor is not None else False
+                events_n = int(getattr(monitor, "events", 0) or 0) if monitor is not None else 0
+                stop_reason = str(getattr(monitor, "stop_reason", "") or "") if monitor is not None else ""
+                rc = getattr(proc, "returncode", None) if (job is not None and job.done and proc is not None) else None
+                desc = row.description or (str(getattr(job, "command", ""))[:80] if job is not None else "")
+                items.append(ActivityItem(
+                    id=row.id,
+                    kind="monitor" if is_mon else "shell",
+                    title=row.title,
+                    description=desc,
+                    model="",
+                    status=row.status,
+                    activity=row.activity,
+                    elapsed_s=row.elapsed_s,
+                    stoppable=row.stoppable,
+                    long_lived=True,
+                    background=True,
+                    attached_monitor=attached,
+                    is_monitor=is_mon,
+                    monitor_events=events_n,
+                    exit_code=rc,
+                    stop_reason=stop_reason,
+                ))
+            else:
+                items.append(coerce_activity_item(row))
+        return items
+
+    def _activity_digest() -> tuple[Any, ...]:
+        from ..runtime.agent_registry import MAIN, QUEUED, RUNNING
+
+        rows = _unified_rows()
+        non_main = [r for r in rows if r.name != MAIN]
+        running_agents = sum(1 for r in non_main if r.kind == "agent" and r.status == RUNNING)
+        queued_agents = sum(1 for r in non_main if r.kind == "agent" and r.status == QUEUED)
+        running_shells = app.agent.services.jobs.live_count()
+        transient_tags = tuple(sorted({r.kind for r in non_main if not r.long_lived and r.status == RUNNING}))
+        row_states = tuple((r.name, r.status, r.blocked_reason, r.activity) for r in non_main)
+        return (running_agents, queued_agents, running_shells, transient_tags, row_states, footer_hysteresis.held_rows)
+
+    def _build_footer(width: int, selected: str | None, pause_fade: bool) -> list[Text]:
+        now = time.monotonic()
+        rows = _unified_rows(now, pause_eviction=pause_fade)
+        return footer_hysteresis.render(
+            rows,
+            width,
+            now=now,
+            selected=selected,
+            pause_fade=pause_fade,
+        )
+
+    def _footer_selectable(selected: str | None, pause_fade: bool) -> list:
+        now = time.monotonic()
+        rows = _unified_rows(now, pause_eviction=pause_fade)
+        return footer_hysteresis.selectable_rows(
+            rows,
+            now,
+            selected=selected,
+            pause_fade=pause_fade,
+        )
+
+    def _reset_footer() -> None:
+        footer_hysteresis.reset()
+
+    def _build_status() -> Text | None:
+        from ..runtime.agent_registry import ACTIVE_STATUSES, MAIN, RUNNING
+
+        tasks = _get_tasks()
+        bits = task_status_bits(console, tasks) if tasks is not None else [Text("閒置", style="#64748b")]
+        comp = app.agent.effective_compaction()
+        rows = _unified_rows()
+        non_main = [r for r in rows if r.name != MAIN]
+        running_agents = sum(1 for r in non_main if r.kind == "agent" and r.status == RUNNING)
+        active_agents = sum(1 for r in non_main if r.kind == "agent" and r.status in ACTIVE_STATUSES)
+        running_shells = app.agent.services.jobs.live_count()
+        running_activities = sum(1 for r in non_main if not r.long_lived and r.status == RUNNING)
+        transient_tags = sorted({r.kind for r in non_main if not r.long_lived and r.status == RUNNING})
+        if bits and len(bits) == 1 and bits[0].plain in ("閒置", "idle"):
+            if interrupter.request is not None:
+                bits = [Text("處理中", style="cyan")]
+            elif active_agents > 0 or running_shells > 0:
+                bits = [Text("背景執行中", style="cyan")]
+        return status_line(
+            console,
+            task_bits=bits,
+            usage=app.agent.scope.usage.snapshot(),
+            ctx_tokens=context_estimate(app.agent),
+            window=effective_window(app.agent, cfg),
+            clear_at=comp.clear_at,
+            summarize_at=comp.summarize_at,
+            mode=app.agent.config.mode,
+            background=background_summary_label(app.agent),
+            agents=running_agents,
+            shells=running_shells,
+            activities=running_activities,
+            panel_rows=len(non_main),
+            activity_tags=transient_tags,
+            keybind_hint="Ctrl+G 編輯" if screen is not None else None,
+            reserved_cells=screen.status_reserved_cells if screen is not None else 0,
+        )
+
+    def _stop_bg_row(name: str) -> tuple[bool, str]:
+        job = app.agent.services.jobs.jobs.get(name)
+        if job is not None:
+            if job.done:
+                return False, f"{name} 已經結束"
+            job.notify = False
+            job.tree.kill()
+            return True, f"已中止背景 Shell {name}"
+        reg = app.agent.services.agent_registry
+        if reg.cancel_activity(name):
+            return True, f"已停止 {name}"
+        if reg.stop(name):
+            return True, f"已停止 {name}"
+        return False, f"無法停止 {name}（可能已結束）"
+
+    def _clear_bg_row(name: str) -> None:
+        job = app.agent.services.jobs.jobs.get(name)
+        if job is not None:
+            if job.done:
+                dismissed_shells.add(name)
+            return
+        app.agent.services.agent_registry.clear(name)
+
+    def _log_bg_row(name: str) -> list[str]:
+        job = app.agent.services.jobs.jobs.get(name)
+        if job is not None:
+            raw = job.output
+            if not raw:
+                return ["（尚無輸出內容）"]
+            truncated = len(raw) > 65_536
+            if truncated:
+                raw = raw[-65_536:]
+            lines = raw.replace("\r\n", "\n").replace("\r", "\n").splitlines()
+            if truncated:
+                return ["…（已略過較早輸出，僅顯示最後部分）", *lines]
+            return lines
+        return app.agent.services.agent_registry.transcript(name)
+
+    def _open_activity_viewer(
+        initial_id: str | None = None,
+        initial_subview: str = "list",
+    ) -> ActivityPanel:
+        subview = "detail" if initial_subview == "detail" else "list"
+        pool = getattr(app.agent.services, "model_pool", None)
+        slot_fn = getattr(pool, "slot_summary", None)
+        return ActivityPanel(
+            fetch_items=lambda: _activity_items(pause_eviction=True),
+            fetch_log=_log_bg_row,
+            stop_item=_stop_bg_row,
+            clear_item=_clear_bg_row,
+            detach_monitor=app.agent.services.jobs.detach_monitor,
+            slot_summary_fn=slot_fn if callable(slot_fn) else None,
+            initial_id=initial_id,
+            initial_subview=subview,
+        )
+
+    tasks_all_done_since: float | None = None
+    tasks_done_dismissed = False
+
+    def _mark_tasks_turn_boundary() -> None:
+        nonlocal tasks_done_dismissed
+        if tasks_all_done_since is not None:
+            tasks_done_dismissed = True
+
+    def _build_tasks(width: int) -> list[Text]:
+        nonlocal tasks_all_done_since, tasks_done_dismissed
+        from .task_list import TASK_DONE_GRACE_S, all_tasks_completed
+
+        tasks = _get_tasks()
+        if all_tasks_completed(tasks):
+            now_m = time.monotonic()
+            if tasks_all_done_since is None:
+                tasks_all_done_since = now_m
+            expired = now_m - tasks_all_done_since >= TASK_DONE_GRACE_S
+            if expired:
+                tasks_done_dismissed = True
+            return task_list_lines(tasks, width, hide_completed=(tasks_done_dismissed or expired))
+        tasks_all_done_since = None
+        tasks_done_dismissed = False
+        return task_list_lines(tasks, width)
+
+    def _footer_next_expiry() -> float | None:
+        if screen is None:
+            return None
+        now_m = time.monotonic()
+        pause = screen._footer_pause_fade()
+        return footer_hysteresis.next_expiry(
+            _unified_rows(now_m, pause_eviction=pause),
+            now_m,
+            selected=screen._footer_sel,
+            pause_fade=pause,
+        )
+
+    def _task_collapse_due() -> float | None:
+        from .task_list import TASK_DONE_GRACE_S
+
+        if tasks_all_done_since is not None and not tasks_done_dismissed:
+            return tasks_all_done_since + TASK_DONE_GRACE_S
+        return None
+
+    def _attach_ui_callbacks() -> None:
+        if screen is None:
+            renderer.status_fn = _build_status
+        else:
+            screen.status_fn = _build_status
+            screen.activity_digest_fn = _activity_digest
+            screen.footer_fn = _build_footer
+            screen.footer_selectable_fn = _footer_selectable
+            screen.footer_next_expiry_fn = _footer_next_expiry
+            screen.on_reset_footer = _reset_footer
+            screen.on_open_activity_viewer = _open_activity_viewer
+            screen.task_fn = _build_tasks
+            screen.task_collapse_due_fn = _task_collapse_due
+            unsub_ui_listeners.append(
+                app.agent.services.agent_registry.add_listener(lambda: screen.mark_dirty("footer", "status"))
+            )
+            unsub_ui_listeners.append(
+                app.agent.services.jobs.add_listener(lambda: screen.mark_dirty("footer", "status"))
+            )
+            if app.agent.services.tasks is not None:
+                unsub_ui_listeners.append(app.agent.services.tasks.add_listener(_invalidate_tasks))
+
+    attach_ui_callbacks = _attach_ui_callbacks
+    return attach_ui_callbacks, _invalidate_tasks, _mark_tasks_turn_boundary
+
+
+async def _run_interactive_loop(
+    app: Any, console: Console, agent: Agent, renderer: Any, router: Any, screen: Any,
+    interrupter: RequestInterrupter, can_use_tool: Any, boot: BootstrapState, trace: Any, *,
+    interactive_tty: bool,
+    invalidate_tasks: Callable[[], None] | None,
+    mark_tasks_turn_boundary: Callable[[], None] | None,
+) -> None:
+    import asyncio
+    from rich.text import Text
+
+    from ..utils import events as ev
+    from .commands import dispatch, refresh_project
+    from .idle_wake import IdleWake
+
+    def _invalidate_tasks() -> None:
+        if invalidate_tasks is not None:
+            invalidate_tasks()
+
+    def _mark_tasks_turn_boundary() -> None:
+        if mark_tasks_turn_boundary is not None:
+            mark_tasks_turn_boundary()
+
+    def _task_was_interrupted(task: asyncio.Task) -> bool:
+        if task.cancelled():
+            return True
+        if task.done() and task.exception() is None:
+            res = task.result()
+            return isinstance(getattr(res, "terminal", None), ev.TerminalInterrupted)
+        return False
+
+    def _handle_interrupt_dequeue() -> None:
+        drain = getattr(router, "drain_pending_on_interrupt", None)
+        drained = drain() if callable(drain) else []
+        if not drained:
+            return
+        if screen is not None:
+            screen.restore_draft_or_notice(drained)
+        else:
+            restore = getattr(router, "restore_draft_or_notice", None)
+            if callable(restore):
+                restore(drained)
+
+    async def run_interruptible(work) -> asyncio.Task:
+        """跑 work（一次請求或一個斜線指令），讓 Esc、Ctrl-C、SIGINT 能取消它：回傳結束的 task，被取消時 task.cancelled()。"""
+        task = asyncio.create_task(work)
+        interrupter.request = task
+        if screen is not None:
+            screen.invalidate_status()
+        try:
+            async with router.steering():
+                await asyncio.wait({task})
+                if _task_was_interrupted(task):
+                    mark = getattr(router, "mark_interrupted", None)
+                    if callable(mark):
+                        mark()
+        except asyncio.CancelledError:
+            task.cancel()
+            if interrupter.forced_exit:
+                try:
+                    async with asyncio.timeout(0.15):
+                        await asyncio.gather(task, return_exceptions=True)
+                except TimeoutError:
+                    pass
+            else:
+                await asyncio.gather(task, return_exceptions=True)
+            raise
+        finally:
+            interrupter.request = None
+            if screen is not None:
+                screen.reset_cancel_state()
+                screen.invalidate_status()
+        return task
+
+    async def run_prompt(text: str) -> bool:
+        if agent.lead_model is None and not agent.services.model_pool.is_configured:
+            console.print(Text(NO_MODEL_HINT, style="yellow"), soft_wrap=True)
+            return False
+        if text.strip():
+            agent.services.agent_registry.clear_failed_system_activities()
+            if screen is not None:
+                screen.invalidate_status()
+        async def _turn() -> ev.Done | None:
+            await app.drain_background_tasks()
+            return await run_once(text, agent, renderer, can_use_tool)
+
+        task = await run_interruptible(_turn())
+        interrupted = task.cancelled()
+        if interrupted:
+            console.print(Text("· 已中斷", style="dim"))
+            _handle_interrupt_dequeue()
+        else:
+            done = task.result()
+            if done is not None and isinstance(done.terminal, ev.TerminalInterrupted):
+                interrupted = True
+                _handle_interrupt_dequeue()
+        warn_trace_failure(agent.scope.session, console)
+        if refresh_project(app):
+            console.print(Text("· 專案說明檔或 Skill 有變動，已重新載入", style="dim"))
+        return interrupted
+
+    async def run_command(text: str) -> tuple[bool, bool]:
+        head = text.strip().split(None, 1)[0].lower() if text.strip() else ""
+
+        async def _dispatch() -> Any:
+            if head not in ("/clear", "/exit", "/quit", "/q"):
+                await app.drain_background_tasks()
+            return await dispatch(text, app)
+
+        task = await run_interruptible(_dispatch())
+        if task.cancelled():
+            renderer.end_stream()           # 被中斷的指令（/compact、/recap）可能留下串流到一半的行與活動列
+            renderer.end_request()
+            console.print(Text("· 已中斷", style="dim"))
+            _handle_interrupt_dequeue()
+            warn_trace_failure(agent.scope.session, console)
+            return False, True
+        res = task.result()
+        warn_trace_failure(agent.scope.session, console)
+        if res.exit:
+            return True, False
+        if res.run_prompt:
+            return False, await run_prompt(res.run_prompt)
+        return False, False
+
+    async def run_shell_escape(text: str) -> bool:
+        from .shell_escape import USER_SHELL_USAGE, run_user_shell
+
+        cmd = text[1:].strip()
+        if not cmd:
+            console.print(Text(USER_SHELL_USAGE, style="dim"), soft_wrap=True)
+            return False
+        task = await run_interruptible(run_user_shell(cmd, app))
+        interrupted = task.cancelled()
+        if interrupted:
+            renderer.end_stream()
+            renderer.end_request()
+            console.print(Text("· 已中斷", style="dim"))
+            _handle_interrupt_dequeue()
+        else:
+            task.result()
+        warn_trace_failure(agent.scope.session, console)
+        return interrupted
+
+    boot.mark("ready")
+    if trace is not None:
+        boot.flush_to(trace)
+        trace.lifecycle("ready")
+        trace.lifecycle("running", detail="repl")
+    wake = IdleWake(
+        has_notices=lambda: agent.services.jobs.has_notices(agent.scope.name)
+        or agent.services.background_tasks.has_notices(agent.scope.task_owner),
+        has_draft=router.has_draft,
+        notify=lambda msg: console.print(Text(msg, style="dim")),
+        is_blocked=(lambda: screen.panel is not None or screen.in_footer) if screen is not None else None,
+    )
+    while True:
+        if interactive_tty:
+            _invalidate_tasks()
+            if screen is None:
+                renderer.print_status(inline=False)
+        if not router.is_interactive_tty:
+            console.print("\n[bold]>[/bold] ", end="")
+        try:
+            if screen is None and router.is_interactive_tty:   # the thread that reads this prompt cannot be cancelled
+                line: str | None = await router.next_prompt()
+            else:
+                line = await wake.next_line(router.next_prompt)
+        except EOFError:
+            break
+        woken = line is None     # notices for the lead arrived while idle: run a turn whose message is just them
+        line = (line or "").strip()
+        if not line and not woken:
+            continue
+        if interactive_tty and not woken:
+            _mark_tasks_turn_boundary()
+        if line.startswith("/"):
+            should_exit, _ = await run_command(line)
+            if should_exit:
+                break
+            continue
+        if line.startswith("!"):
+            await run_shell_escape(line)
+            continue
+        if "/" in line and agent.services.project is not None:
+            from .commands import expand_inline_skills
+
+            expanded = expand_inline_skills(
+                line,
+                agent.services.project,
+                agent.scope.session,
+                tool_names=agent.scope.tools.names(),
+                notify=lambda msg: console.print(Text(msg, style="yellow"), soft_wrap=True),
+            )
+            if expanded:
+                line = expanded
+        if await run_prompt(line):
+            continue
+        quitting = False
+        take_next_held = getattr(router, "take_next_held", None)
+        if callable(take_next_held):
+            def _next_held() -> str | None:
+                return take_next_held()
+        else:
+            held_iter = iter(router.take_held())
+
+            def _next_held() -> str | None:
+                return next(held_iter, None)
+        while (held := _next_held()) is not None:
+            if screen is None:
+                from ..utils.redact import redact
+                from .history import mask_command_secrets
+                shown_held = redact(held) if held.startswith("!") else mask_command_secrets(held)
+                console.print(Text(f"· 執行你剛才排的指令 {shown_held}", style="dim"))
+            else:
+                router.show_consumed(held)
+            if held.startswith("!"):
+                if await run_shell_escape(held):
+                    break
+            else:
+                should_exit, held_interrupted = await run_command(held)
+                if should_exit:
+                    quitting = True
+                    break
+                if held_interrupted:
+                    break
+        if quitting:
+            break
+
+
+
+class _ShutdownState:
+    __slots__ = ("mode", "exit_code", "in_shutdown", "main_cancel_sent", "normal_end_task")
+
+    def __init__(self) -> None:
+        self.mode: ShutdownMode = ShutdownMode.NORMAL
+        self.exit_code: int = 0
+        self.in_shutdown: bool = False
+        self.main_cancel_sent: bool = False
+        self.normal_end_task: Any = None
+
+
+async def _teardown_session(
+    state: _ShutdownState, console: Console, agent: Agent, out: Any, app: Any, router: Any, screen: Any,
+    interrupter: RequestInterrupter, loop: Any, trace: Any, consolidation_task: Any,
+    unsub_ui_listeners: list[Callable[[], None]], *,
+    print_mode: bool, interactive_tty: bool, startup_notices: _StartupBufferConsole | None,
+) -> None:
+    import asyncio
+    from rich.text import Text
+
+    state.in_shutdown = True
+    if startup_notices is not None:
+        startup_notices.flush()
+    if screen is not None:
+        screen.starting_up = False
+    if state.mode is ShutdownMode.NORMAL and not print_mode:
+        if screen is not None:
+            screen.begin_shutdown(SHUTDOWN_NOTICE)
+        elif interactive_tty:
+            console.print(Text(f"· {SHUTDOWN_NOTICE}", style="dim"))
+    if state.mode is ShutdownMode.NORMAL:
+        async def _run_end_session() -> None:
+            try:
+                async with asyncio.timeout(NORMAL_END_SESSION_TIMEOUT_S):
+                    if app is not None:
+                        await app.drain_background_tasks()
+                    for ran in await agent.end_session("exit"):
+                        out.handle(ran)
+            except TimeoutError:
+                pass
+            except Exception as exc:
+                if trace is not None:
+                    trace.record_error(exc, component="cli", operation="end_session", fatal=False)
+
+        state.normal_end_task = asyncio.create_task(_run_end_session())
+        try:
+            await state.normal_end_task
+        except asyncio.CancelledError:
+            state.mode = ShutdownMode.FORCED_CTRL_C
+            state.exit_code = 130
+            if not state.normal_end_task.done():
+                state.normal_end_task.cancel()
+            try:
+                async with asyncio.timeout(0.1):
+                    await asyncio.gather(state.normal_end_task, return_exceptions=True)
+            except TimeoutError:
+                pass
+        finally:
+            state.normal_end_task = None
+    try:
+        forced = state.mode is ShutdownMode.FORCED_CTRL_C
+        if trace is not None:
+            trace.lifecycle("shutdown_start")
+            trace.sample_resources(active_children=agent.services.jobs.live_count(),
+                                   active_tasks=agent.services.background_tasks.live_count(), phase="shutdown")
+        if forced or not print_mode:
+            running_subs = [r for r in agent.services.background_tasks.list_records() if not r.done]
+            running_jobs = [j for j in agent.services.jobs.jobs.values() if not j.done]
+            stopped_labels: list[str] = []
+            for r in running_subs:
+                agent.services.background_tasks.kill(r.id)
+                stopped_labels.append(f"{r.id} ({r.agent_name or r.name})")
+            for j in running_jobs:
+                j.notify = False
+                j.tree.kill()
+                stopped_labels.append(f"{j.id} ({j.command[:40]})")
+            if stopped_labels and not print_mode:
+                console.print(
+                    Text(f"· 已中止 {len(stopped_labels)} 個背景工作：{'、'.join(stopped_labels)}", style="dim"),
+                    soft_wrap=True,
+                )
+        interrupter.release()
+        agent.services.permission_queue.set_handler(None)
+        agent.services.set_background_event_sink(None)
+        _close_router(router)
+        agent.discard_sidecar("shutdown")   # 還在背景跑的摘要請求隨程式結束取消
+        if app is not None:
+            for bg_task in list(getattr(app, "_bg_tasks", ())):
+                if not bg_task.done():
+                    bg_task.cancel()
+        if consolidation_task is not None and not consolidation_task.done():
+            consolidation_task.cancel()
+        closer_timeout = FORCED_ACLOSE_TIMEOUT_S if forced else NORMAL_ACLOSE_TIMEOUT_S
+        try:
+            await _call_aclose(agent.services, closer_timeout_s=closer_timeout)
+        except TimeoutError:
+            if trace is not None:
+                trace.record_error(TimeoutError("aclose timeout"), component="cli", operation="aclose", fatal=False)
+        except Exception as exc:
+            if not forced:
+                raise
+            if trace is not None:
+                trace.record_error(exc, component="cli", operation="aclose", fatal=False)
+        _fsync_session_wal(agent.scope.session)
+        if trace is not None:
+            trace.lifecycle("shutdown_complete", status="error" if state.exit_code else "ok", exit_code=state.exit_code)
+            trace.close()
+    finally:
+        for unsub in unsub_ui_listeners:
+            try:
+                unsub()
+            except Exception:  # noqa: BLE001
+                pass
+        if screen is not None:
+            if state.mode is ShutdownMode.FORCED_CTRL_C:
+                screen.restore_terminal_now(replay=True)
+            screen.close()
+        if state.mode is ShutdownMode.FORCED_CTRL_C and screen is None:
+            restore_windows_console()
+            flush_stdio()
+            await _drain_default_executor(loop, timeout_s=0.1)
+            if has_blocking_non_daemon_threads():
+                _hard_exit(130)
+
+
+
 async def run_session(args: argparse.Namespace, boot: BootstrapState, console: Console, agent: Agent, cfg: Config, *,
-                      screen=None, startup_notices: _StartupBufferConsole | None = None) -> int:
+                      screen=None, startup_notices: _StartupBufferConsole | None = None,
+                      on_ready_to_render: Callable[[], Any] | None = None) -> int:
     import asyncio
     from rich.console import Console
     from rich.text import Text
@@ -1239,33 +2071,29 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
         out: Renderer | JsonOutput = JsonOutput(args.output_format == "stream-json", agent.scope.session.id)
     else:
         out = renderer
-    exit_code = 0
-    shutdown_mode = ShutdownMode.NORMAL
-    in_shutdown = False
-    main_cancel_sent = False
-    normal_end_task: asyncio.Task | None = None
+    state = _ShutdownState()
     main_task = asyncio.current_task()
     loop = asyncio.get_running_loop()
     interactive_tty = screen is not None or sys.stdin.isatty()
 
     def _request_forced_exit(*, from_screen: bool = False) -> None:
-        nonlocal shutdown_mode, exit_code, main_cancel_sent
-        shutdown_mode = ShutdownMode.FORCED_CTRL_C
-        exit_code = 130
+        state.mode = ShutdownMode.FORCED_CTRL_C
+        state.exit_code = 130
         interrupter.quit_requested = True
         interrupter.forced_exit = True
-        if in_shutdown:
-            if normal_end_task is not None and not normal_end_task.done():
-                normal_end_task.cancel()
+        if state.in_shutdown:
+            if state.normal_end_task is not None and not state.normal_end_task.done():
+                state.normal_end_task.cancel()
             return
         if from_screen and router is not None and getattr(router, "_waiters", None):
             return
-        if not main_cancel_sent and main_task is not None and not main_task.done():
-            main_cancel_sent = True
+        if not state.main_cancel_sent and main_task is not None and not main_task.done():
+            state.main_cancel_sent = True
             main_task.cancel()
 
     if screen is not None:
-        screen.starting_up = True
+        if on_ready_to_render is None:
+            screen.starting_up = True
         screen.on_force_exit = lambda: _request_forced_exit(from_screen=True)
     if main_task is not None:
         interrupter.serve(loop, main_task, on_quit=lambda: _request_forced_exit(from_screen=False))
@@ -1275,8 +2103,8 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
     unsub_ui_listeners: list[Callable[[], None]] = []
     try:
         if screen is not None and screen.forced_exit_requested:
-            shutdown_mode = ShutdownMode.FORCED_CTRL_C
-            exit_code = 130
+            state.mode = ShutdownMode.FORCED_CTRL_C
+            state.exit_code = 130
             return 130
         lead = agent.lead_model
         if lead is not None:
@@ -1287,102 +2115,7 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
         else:
             name = ""
         if print_mode:
-            for note in window_warnings(agent):
-                console.print(diagnostic_warning(note, console=console), soft_wrap=True)
-            if (slot_note := single_slot_notice(agent)) is not None:
-                console.print(Text(slot_note, style="dim"))
-
-            install_hook_runners(agent)   # prompt 型 hook 在第一次 query 之前（session_start、/compact）就可能被叫到
-            for ran in await agent.begin_session("resume" if agent.scope.session.messages else "startup"):
-                out.handle(ran)
-            from ..permission.trust import TrustStore
-
-            explicitly_trusted = bool(getattr(args, "trust", False)) or TrustStore.load().is_trusted(cfg.workdir)
-            allow_print_mem_write = (
-                bool(getattr(args, "allow_memory_write", False))
-                and explicitly_trusted
-                and not cfg.restrict_project
-            )
-            agent.reconfigure(
-                default_subagent_background=False,
-                memory_extraction=False,
-                memory_read_only=not allow_print_mem_write,
-            )
-            if agent.services.mcp is not None and agent.services.mcp.configs:
-                await agent.services.mcp.start_all(agent.scope.tools)
-            raw_cli_prompt = str(args.prompt or "")
-            piped_stdin = _read_piped_stdin(has_cli_prompt=bool(raw_cli_prompt.strip()))
-            prompt = compose_print_prompt(raw_cli_prompt, piped_stdin)
-            if not prompt:
-                msg = "-p 需要提供提示文字或從標準輸入管線傳入內容。"
-                if json_out:
-                    out.emit_error(msg, stop_reason="invalid_input")
-                else:
-                    console.print(Text(msg, style="red"))
-                return 2
-            expanded_skill = False
-            if "/" in prompt:
-                from .commands import expand_inline_skills, skill_command_prompt
-
-                proj = agent.services.project
-                if proj is not None and proj.is_stale():
-                    agent.use_project(proj.reloaded())
-                try:
-                    replaced = (
-                        skill_command_prompt(
-                            prompt, agent.services.project, agent.scope.session,
-                            tool_names=agent.scope.tools.names(),
-                            notify=lambda msg: console.print(Text(msg, style="yellow"), soft_wrap=True))
-                        if prompt.lstrip().startswith("/") else None
-                    )
-                    if not replaced:
-                        replaced = expand_inline_skills(
-                            prompt, agent.services.project, agent.scope.session,
-                            tool_names=agent.scope.tools.names(),
-                            notify=lambda msg: console.print(Text(msg, style="yellow"), soft_wrap=True))
-                except OSError as e:
-                    msg = f"無法讀取 skill：{e}"
-                    if json_out:
-                        out.emit_error(msg)
-                    else:
-                        console.print(Text(msg, style="red"))
-                    return 1
-                if replaced:
-                    prompt = replaced
-                    expanded_skill = True
-            if not expanded_skill and (head := prompt.split(None, 1)[0] if prompt.strip() else "").startswith("/"):
-                from .commands import ALIASES, HANDLERS
-
-                if ALIASES.get(head.lower(), head.lower()) in HANDLERS:
-                    msg = f"-p 不支援內建指令 {head}；請在互動模式使用，或把它寫成一般的問題。"
-                    if json_out:
-                        out.emit_error(msg, stop_reason="invalid_input")
-                    else:
-                        console.print(Text(msg, style="red"))
-                    return 2
-            if (args.cont or args.resume) and agent.scope.session.persist:
-                from ..context.session import session_turn_lock
-
-                with session_turn_lock(agent.scope.session.path):
-                    agent.scope.session.reload_from_disk()
-                    done = await run_once(prompt, agent, out, None)
-            else:
-                done = await run_once(prompt, agent, out, None)
-            if running_jobs := [j for j in agent.services.jobs.jobs.values() if not j.done]:   # -p does not wait for them
-                from ..runtime import events as ev
-
-                out.handle(ev.Notice(text=f"{len(running_jobs)} background job(s) and monitor(s) were still running and are "
-                                          "stopped now: " + ", ".join(f"{j.id} ({j.command[:60]})" for j in running_jobs)))
-            if running_subs := [r for r in agent.services.background_tasks.list_records() if not r.done]:
-                from ..runtime import events as ev
-
-                for r in running_subs:
-                    agent.services.background_tasks.kill(r.id)
-                out.handle(ev.Notice(text=f"{len(running_subs)} detached background subagent(s) were still running in -p mode "
-                                          "and were cancelled on exit: "
-                                          + ", ".join(f"{r.id} ({r.agent_name or r.name})" for r in running_subs)))
-            warn_trace_failure(agent.scope.session, console)
-            return 0 if done and done.stop_reason == "end_turn" else 1
+            return await _run_print_mode(args, console, agent, cfg, out, json_out=json_out)
 
         startup_window_notes = list(window_warnings(agent))
         startup_slot_note = single_slot_notice(agent)
@@ -1402,16 +2135,9 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
                     workspace_root=cfg.workdir,
                     session=agent.scope.session,
                 )
-        from ..runtime import events as ev
         from ..tools.shell import current_shell
         from .banner import print_welcome
-        from .commands import App, all_slash_commands, dispatch, last_assistant_text, refresh_project
-        import time
-
-        from .activity_panel import ActivityItem, ActivityPanel, coerce_activity_item
-        from .agent_panel import FooterHysteresis
-        from .task_list import task_list_lines
-        from .render import status_line, task_status_bits
+        from .commands import App, all_slash_commands, last_assistant_text
         from .views import window_fact
 
         if router is None:
@@ -1436,362 +2162,17 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
         agent.scope.steer = router.drain_steer
         agent.scope.steer_return = router.return_steers
         if screen is not None:
-            screen.on_background_agent = agent.background_foreground_subagents
             screen.get_last_assistant_text = lambda: last_assistant_text(agent.scope.session.messages)
             screen.live_background_count = lambda: live_background_count(app.agent)
 
         attach_ui_callbacks: Callable[[], None] | None = None
+        attach_ui_callbacks: Callable[[], None] | None = None
+        invalidate_tasks: Callable[[], None] | None = None
+        mark_tasks_turn_boundary: Callable[[], None] | None = None
         if interactive_tty:
-            # Pre-warm frozen system prompt and initial task snapshot off the event loop so first status render never blocks UI.
-            try:
-                await asyncio.to_thread(app.agent.system_prompt)
-            except OSError:
-                pass
-            if screen is not None:
-                await asyncio.sleep(0)
-
-            task_cache: list | None = None
-            task_cache_dirty = False
-            task_refresh_inflight = False
-            task_refresh_needed = False
-            ui_thread_id = threading.get_ident()
-            if app.agent.services.tasks is not None:
-                try:
-                    task_cache = await asyncio.to_thread(app.agent.services.tasks.list)
-                except (OSError, ValueError):
-                    task_cache = []
-
-            async def _refresh_tasks_bg() -> None:
-                nonlocal task_cache, task_cache_dirty, task_refresh_inflight, task_refresh_needed
-                store = app.agent.services.tasks
-                try:
-                    while task_refresh_needed and store is not None:
-                        task_refresh_needed = False
-                        try:
-                            fresh = await asyncio.to_thread(store.list)
-                        except (OSError, ValueError):
-                            fresh = [] if task_cache is None else task_cache
-                        task_cache = fresh
-                        task_cache_dirty = False
-                        if screen is not None:
-                            screen.mark_dirty("tasks", "status")
-                finally:
-                    task_refresh_inflight = False
-
-            def _schedule_task_refresh() -> None:
-                nonlocal task_refresh_inflight, task_refresh_needed
-                if app.agent.services.tasks is None:
-                    return
-                if threading.get_ident() != ui_thread_id:
-                    try:
-                        loop.call_soon_threadsafe(_schedule_task_refresh)
-                    except RuntimeError:
-                        pass
-                    return
-                task_refresh_needed = True
-                if not task_refresh_inflight and not loop.is_closed():
-                    task_refresh_inflight = True
-                    loop.create_task(_refresh_tasks_bg())
-
-            def _get_tasks() -> list | None:
-                nonlocal task_cache
-                if app.agent.services.tasks is None:
-                    return None
-                if task_cache is None:
-                    try:
-                        asyncio.get_running_loop()
-                        _schedule_task_refresh()
-                        return []
-                    except RuntimeError:
-                        try:
-                            task_cache = app.agent.services.tasks.list()
-                        except (OSError, ValueError):
-                            task_cache = []
-                elif task_cache_dirty:
-                    try:
-                        asyncio.get_running_loop()
-                        _schedule_task_refresh()
-                    except RuntimeError:
-                        pass
-                return task_cache
-
-            def _invalidate_tasks() -> None:
-                nonlocal task_cache, task_cache_dirty
-                task_cache_dirty = True
-                if loop.is_closed():
-                    task_cache = None
-                    return
-                try:
-                    asyncio.get_running_loop()
-                    _schedule_task_refresh()
-                except RuntimeError:
-                    if threading.get_ident() != ui_thread_id:
-                        _schedule_task_refresh()
-                    else:
-                        task_cache = None
-
-            def _on_renderer_event(e: ev.Event) -> None:
-                if isinstance(e, ev.TaskChanged):
-                    _invalidate_tasks()
-
-            renderer.on_event = _on_renderer_event
-
-            dismissed_shells: set[str] = set()
-            shell_mono_times: dict[str, tuple[float, float | None]] = {}
-            footer_hysteresis = FooterHysteresis()
-
-            def _unified_rows(now: float | None = None, *, pause_eviction: bool = False) -> list:
-                ts = time.monotonic() if now is None else now
-                registry = app.agent.services.agent_registry
-                lead_m = app.agent.lead_model
-                registry.attach_main(app.agent.scope.usage.root(), model=str(getattr(lead_m, "name", "") or ""))
-                reg_rows = registry.snapshot(ts, pause_eviction=pause_eviction)
-                sh_rows = project_shell_rows(
-                    app.agent.services.jobs.jobs,
-                    ts,
-                    dismissed=dismissed_shells,
-                    mono_times=shell_mono_times,
-                    pause_eviction=pause_eviction,
-                )
-                return [*reg_rows, *sh_rows]
-
-            def _activity_items(*, pause_eviction: bool = True) -> list[ActivityItem]:
-                from ..runtime.agent_registry import MAIN
-
-                rows = _unified_rows(pause_eviction=pause_eviction)
-                raw_jobs = app.agent.services.jobs.jobs
-                items: list[ActivityItem] = []
-                for row in rows:
-                    if row.name == MAIN or row.kind == MAIN:
-                        continue
-                    if row.kind == "shell":
-                        job = raw_jobs.get(row.name)
-                        monitor = getattr(job, "monitor", None) if job is not None else None
-                        proc = getattr(job, "proc", None) if job is not None else None
-                        is_mon = monitor is not None
-                        attached = bool(monitor.attached) if monitor is not None else False
-                        events_n = int(getattr(monitor, "events", 0) or 0) if monitor is not None else 0
-                        stop_reason = str(getattr(monitor, "stop_reason", "") or "") if monitor is not None else ""
-                        rc = getattr(proc, "returncode", None) if (job is not None and job.done and proc is not None) else None
-                        desc = row.description or (str(getattr(job, "command", ""))[:80] if job is not None else "")
-                        items.append(ActivityItem(
-                            id=row.id,
-                            kind="monitor" if is_mon else "shell",
-                            title=row.title,
-                            description=desc,
-                            model="",
-                            status=row.status,
-                            activity=row.activity,
-                            elapsed_s=row.elapsed_s,
-                            stoppable=row.stoppable,
-                            long_lived=True,
-                            background=True,
-                            attached_monitor=attached,
-                            is_monitor=is_mon,
-                            monitor_events=events_n,
-                            exit_code=rc,
-                            stop_reason=stop_reason,
-                        ))
-                    else:
-                        items.append(coerce_activity_item(row))
-                return items
-
-            def _activity_digest() -> tuple[Any, ...]:
-                from ..runtime.agent_registry import MAIN, QUEUED, RUNNING
-
-                rows = _unified_rows()
-                non_main = [r for r in rows if r.name != MAIN]
-                running_agents = sum(1 for r in non_main if r.kind == "agent" and r.status == RUNNING)
-                queued_agents = sum(1 for r in non_main if r.kind == "agent" and r.status == QUEUED)
-                running_shells = app.agent.services.jobs.live_count()
-                transient_tags = tuple(sorted({r.kind for r in non_main if not r.long_lived and r.status == RUNNING}))
-                row_states = tuple((r.name, r.status, r.blocked_reason, r.activity) for r in non_main)
-                return (running_agents, queued_agents, running_shells, transient_tags, row_states, footer_hysteresis.held_rows)
-
-            def _build_footer(width: int, selected: str | None, pause_fade: bool) -> list[Text]:
-                now = time.monotonic()
-                rows = _unified_rows(now, pause_eviction=pause_fade)
-                return footer_hysteresis.render(
-                    rows,
-                    width,
-                    now=now,
-                    selected=selected,
-                    pause_fade=pause_fade,
-                )
-
-            def _footer_selectable(selected: str | None, pause_fade: bool) -> list:
-                now = time.monotonic()
-                rows = _unified_rows(now, pause_eviction=pause_fade)
-                return footer_hysteresis.selectable_rows(
-                    rows,
-                    now,
-                    selected=selected,
-                    pause_fade=pause_fade,
-                )
-
-            def _reset_footer() -> None:
-                footer_hysteresis.reset()
-
-            def _build_status() -> Text | None:
-                from ..runtime.agent_registry import ACTIVE_STATUSES, MAIN, RUNNING
-
-                tasks = _get_tasks()
-                bits = task_status_bits(console, tasks) if tasks is not None else [Text("閒置", style="#64748b")]
-                comp = app.agent.effective_compaction()
-                rows = _unified_rows()
-                non_main = [r for r in rows if r.name != MAIN]
-                running_agents = sum(1 for r in non_main if r.kind == "agent" and r.status == RUNNING)
-                active_agents = sum(1 for r in non_main if r.kind == "agent" and r.status in ACTIVE_STATUSES)
-                running_shells = app.agent.services.jobs.live_count()
-                running_activities = sum(1 for r in non_main if not r.long_lived and r.status == RUNNING)
-                transient_tags = sorted({r.kind for r in non_main if not r.long_lived and r.status == RUNNING})
-                if bits and len(bits) == 1 and bits[0].plain in ("閒置", "idle"):
-                    if interrupter.request is not None:
-                        bits = [Text("處理中", style="cyan")]
-                    elif active_agents > 0 or running_shells > 0:
-                        bits = [Text("背景執行中", style="cyan")]
-                return status_line(
-                    console,
-                    task_bits=bits,
-                    usage=app.agent.scope.usage.snapshot(),
-                    ctx_tokens=context_estimate(app.agent),
-                    window=effective_window(app.agent, cfg),
-                    clear_at=comp.clear_at,
-                    summarize_at=comp.summarize_at,
-                    mode=app.agent.config.mode,
-                    background=background_summary_label(app.agent),
-                    agents=running_agents,
-                    shells=running_shells,
-                    activities=running_activities,
-                    panel_rows=len(non_main),
-                    activity_tags=transient_tags,
-                    keybind_hint="Ctrl+G 編輯" if screen is not None else None,
-                    reserved_cells=screen.status_reserved_cells if screen is not None else 0,
-                )
-
-            def _stop_bg_row(name: str) -> tuple[bool, str]:
-                job = app.agent.services.jobs.jobs.get(name)
-                if job is not None:
-                    if job.done:
-                        return False, f"{name} 已經結束"
-                    job.notify = False
-                    job.tree.kill()
-                    return True, f"已中止背景 Shell {name}"
-                reg = app.agent.services.agent_registry
-                if reg.cancel_activity(name):
-                    return True, f"已停止 {name}"
-                if reg.stop(name):
-                    return True, f"已停止 {name}"
-                return False, f"無法停止 {name}（可能已結束）"
-
-            def _clear_bg_row(name: str) -> None:
-                job = app.agent.services.jobs.jobs.get(name)
-                if job is not None:
-                    if job.done:
-                        dismissed_shells.add(name)
-                    return
-                app.agent.services.agent_registry.clear(name)
-
-            def _log_bg_row(name: str) -> list[str]:
-                job = app.agent.services.jobs.jobs.get(name)
-                if job is not None:
-                    raw = job.output
-                    if not raw:
-                        return ["（尚無輸出內容）"]
-                    truncated = len(raw) > 65_536
-                    if truncated:
-                        raw = raw[-65_536:]
-                    lines = raw.replace("\r\n", "\n").replace("\r", "\n").splitlines()
-                    if truncated:
-                        return ["…（已略過較早輸出，僅顯示最後部分）", *lines]
-                    return lines
-                return app.agent.services.agent_registry.transcript(name)
-
-            def _open_activity_viewer(
-                initial_id: str | None = None,
-                initial_subview: str = "list",
-            ) -> ActivityPanel:
-                subview = "detail" if initial_subview == "detail" else "list"
-                pool = getattr(app.agent.services, "model_pool", None)
-                slot_fn = getattr(pool, "slot_summary", None)
-                return ActivityPanel(
-                    fetch_items=lambda: _activity_items(pause_eviction=True),
-                    fetch_log=_log_bg_row,
-                    stop_item=_stop_bg_row,
-                    clear_item=_clear_bg_row,
-                    detach_monitor=app.agent.services.jobs.detach_monitor,
-                    slot_summary_fn=slot_fn if callable(slot_fn) else None,
-                    initial_id=initial_id,
-                    initial_subview=subview,
-                )
-
-            tasks_all_done_since: float | None = None
-            tasks_done_dismissed = False
-
-            def _mark_tasks_turn_boundary() -> None:
-                nonlocal tasks_done_dismissed
-                if tasks_all_done_since is not None:
-                    tasks_done_dismissed = True
-
-            def _build_tasks(width: int) -> list[Text]:
-                nonlocal tasks_all_done_since, tasks_done_dismissed
-                from .task_list import TASK_DONE_GRACE_S, all_tasks_completed
-
-                tasks = _get_tasks()
-                if all_tasks_completed(tasks):
-                    now_m = time.monotonic()
-                    if tasks_all_done_since is None:
-                        tasks_all_done_since = now_m
-                    expired = now_m - tasks_all_done_since >= TASK_DONE_GRACE_S
-                    if expired:
-                        tasks_done_dismissed = True
-                    return task_list_lines(tasks, width, hide_completed=(tasks_done_dismissed or expired))
-                tasks_all_done_since = None
-                tasks_done_dismissed = False
-                return task_list_lines(tasks, width)
-
-            def _footer_next_expiry() -> float | None:
-                if screen is None:
-                    return None
-                now_m = time.monotonic()
-                pause = screen._footer_pause_fade()
-                return footer_hysteresis.next_expiry(
-                    _unified_rows(now_m, pause_eviction=pause),
-                    now_m,
-                    selected=screen._footer_sel,
-                    pause_fade=pause,
-                )
-
-            def _task_collapse_due() -> float | None:
-                from .task_list import TASK_DONE_GRACE_S
-
-                if tasks_all_done_since is not None and not tasks_done_dismissed:
-                    return tasks_all_done_since + TASK_DONE_GRACE_S
-                return None
-
-            def _attach_ui_callbacks() -> None:
-                if screen is None:
-                    renderer.status_fn = _build_status
-                else:
-                    screen.status_fn = _build_status
-                    screen.activity_digest_fn = _activity_digest
-                    screen.footer_fn = _build_footer
-                    screen.footer_selectable_fn = _footer_selectable
-                    screen.footer_next_expiry_fn = _footer_next_expiry
-                    screen.on_reset_footer = _reset_footer
-                    screen.on_open_activity_viewer = _open_activity_viewer
-                    screen.task_fn = _build_tasks
-                    screen.task_collapse_due_fn = _task_collapse_due
-                    unsub_ui_listeners.append(
-                        app.agent.services.agent_registry.add_listener(lambda: screen.mark_dirty("footer", "status"))
-                    )
-                    unsub_ui_listeners.append(
-                        app.agent.services.jobs.add_listener(lambda: screen.mark_dirty("footer", "status"))
-                    )
-                    if app.agent.services.tasks is not None:
-                        unsub_ui_listeners.append(app.agent.services.tasks.add_listener(_invalidate_tasks))
-
-            attach_ui_callbacks = _attach_ui_callbacks
+            attach_ui_callbacks, invalidate_tasks, mark_tasks_turn_boundary = await _setup_interactive_ui(
+                app, console, cfg, renderer, screen, interrupter, loop, unsub_ui_listeners,
+            )
 
         fact = window_fact(agent)
         pool = agent.services.model_pool
@@ -1829,7 +2210,9 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
             if screen is not None:
                 screen.starting_up = False
                 screen.mark_dirty("status", "footer", "tasks", "transcript")
-        if screen is not None:
+        if on_ready_to_render is not None:
+            await on_ready_to_render()
+        elif screen is not None:
             screen.flush_now()
         if agent.services.mcp is not None and agent.services.mcp.configs:
             statuses = await agent.services.mcp.start_all(agent.scope.tools)
@@ -1843,328 +2226,31 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
         if router.fallback_notice:
             console.print(Text(f"· {router.fallback_notice}", style="dim"))
 
-        def _task_was_interrupted(task: asyncio.Task) -> bool:
-            if task.cancelled():
-                return True
-            if task.done() and task.exception() is None:
-                res = task.result()
-                return isinstance(getattr(res, "terminal", None), ev.TerminalInterrupted)
-            return False
-
-        def _handle_interrupt_dequeue() -> None:
-            drain = getattr(router, "drain_pending_on_interrupt", None)
-            drained = drain() if callable(drain) else []
-            if not drained:
-                return
-            if screen is not None:
-                screen.restore_draft_or_notice(drained)
-            else:
-                restore = getattr(router, "restore_draft_or_notice", None)
-                if callable(restore):
-                    restore(drained)
-
-        async def run_interruptible(work) -> asyncio.Task:
-            """跑 work（一次請求或一個斜線指令），讓 Esc、Ctrl-C、SIGINT 能取消它：回傳結束的 task，被取消時 task.cancelled()。"""
-            task = asyncio.create_task(work)
-            interrupter.request = task
-            if screen is not None:
-                screen.invalidate_status()
-            try:
-                async with router.steering():
-                    await asyncio.wait({task})
-                    if _task_was_interrupted(task):
-                        mark = getattr(router, "mark_interrupted", None)
-                        if callable(mark):
-                            mark()
-            except asyncio.CancelledError:
-                task.cancel()
-                if interrupter.forced_exit:
-                    try:
-                        async with asyncio.timeout(0.15):
-                            await asyncio.gather(task, return_exceptions=True)
-                    except TimeoutError:
-                        pass
-                else:
-                    await asyncio.gather(task, return_exceptions=True)
-                raise
-            finally:
-                interrupter.request = None
-                if screen is not None:
-                    screen.reset_cancel_state()
-                    screen.invalidate_status()
-            return task
-
-        async def run_prompt(text: str) -> bool:
-            if agent.lead_model is None and not agent.services.model_pool.is_configured:
-                console.print(Text(NO_MODEL_HINT, style="yellow"), soft_wrap=True)
-                return False
-            if text.strip():
-                agent.services.agent_registry.clear_failed_system_activities()
-                if screen is not None:
-                    screen.invalidate_status()
-            async def _turn() -> ev.Done | None:
-                await app.drain_background_tasks()
-                return await run_once(text, agent, renderer, can_use_tool)
-
-            task = await run_interruptible(_turn())
-            interrupted = task.cancelled()
-            if interrupted:
-                console.print(Text("· 已中斷", style="dim"))
-                _handle_interrupt_dequeue()
-            else:
-                done = task.result()
-                if done is not None and isinstance(done.terminal, ev.TerminalInterrupted):
-                    interrupted = True
-                    _handle_interrupt_dequeue()
-            warn_trace_failure(agent.scope.session, console)
-            if refresh_project(app):
-                console.print(Text("· 專案說明檔或 Skill 有變動，已重新載入", style="dim"))
-            return interrupted
-
-        async def run_command(text: str) -> tuple[bool, bool]:
-            head = text.strip().split(None, 1)[0].lower() if text.strip() else ""
-
-            async def _dispatch() -> Any:
-                if head not in ("/clear", "/exit", "/quit", "/q"):
-                    await app.drain_background_tasks()
-                return await dispatch(text, app)
-
-            task = await run_interruptible(_dispatch())
-            if task.cancelled():
-                renderer.end_stream()           # 被中斷的指令（/compact、/recap）可能留下串流到一半的行與活動列
-                renderer.end_request()
-                console.print(Text("· 已中斷", style="dim"))
-                _handle_interrupt_dequeue()
-                warn_trace_failure(agent.scope.session, console)
-                return False, True
-            res = task.result()
-            warn_trace_failure(agent.scope.session, console)
-            if res.exit:
-                return True, False
-            if res.run_prompt:
-                return False, await run_prompt(res.run_prompt)
-            return False, False
-
-        async def run_shell_escape(text: str) -> bool:
-            from .shell_escape import USER_SHELL_USAGE, run_user_shell
-
-            cmd = text[1:].strip()
-            if not cmd:
-                console.print(Text(USER_SHELL_USAGE, style="dim"), soft_wrap=True)
-                return False
-            task = await run_interruptible(run_user_shell(cmd, app))
-            interrupted = task.cancelled()
-            if interrupted:
-                renderer.end_stream()
-                renderer.end_request()
-                console.print(Text("· 已中斷", style="dim"))
-                _handle_interrupt_dequeue()
-            else:
-                task.result()
-            warn_trace_failure(agent.scope.session, console)
-            return interrupted
-
-        boot.mark("ready")
-        if trace is not None:
-            boot.flush_to(trace)
-            trace.lifecycle("ready")
-            trace.lifecycle("running", detail="repl")
-        wake = IdleWake(
-            has_notices=lambda: agent.services.jobs.has_notices(agent.scope.name)
-            or agent.services.background_tasks.has_notices(agent.scope.task_owner),
-            has_draft=router.has_draft,
-            notify=lambda msg: console.print(Text(msg, style="dim")),
-            is_blocked=(lambda: screen.panel is not None or screen.in_footer) if screen is not None else None,
+        await _run_interactive_loop(
+            app, console, agent, renderer, router, screen, interrupter, can_use_tool, boot, trace,
+            interactive_tty=interactive_tty,
+            invalidate_tasks=invalidate_tasks,
+            mark_tasks_turn_boundary=mark_tasks_turn_boundary,
         )
-        while True:
-            if interactive_tty:
-                _invalidate_tasks()
-                if screen is None:
-                    renderer.print_status(inline=False)
-            if not router.is_interactive_tty:
-                console.print("\n[bold]>[/bold] ", end="")
-            try:
-                if screen is None and router.is_interactive_tty:   # the thread that reads this prompt cannot be cancelled
-                    line: str | None = await router.next_prompt()
-                else:
-                    line = await wake.next_line(router.next_prompt)
-            except EOFError:
-                break
-            woken = line is None     # notices for the lead arrived while idle: run a turn whose message is just them
-            line = (line or "").strip()
-            if not line and not woken:
-                continue
-            if interactive_tty and not woken:
-                _mark_tasks_turn_boundary()
-            if line.startswith("/"):
-                should_exit, _ = await run_command(line)
-                if should_exit:
-                    break
-                continue
-            if line.startswith("!"):
-                await run_shell_escape(line)
-                continue
-            if "/" in line and agent.services.project is not None:
-                from .commands import expand_inline_skills
-
-                expanded = expand_inline_skills(
-                    line,
-                    agent.services.project,
-                    agent.scope.session,
-                    tool_names=agent.scope.tools.names(),
-                    notify=lambda msg: console.print(Text(msg, style="yellow"), soft_wrap=True),
-                )
-                if expanded:
-                    line = expanded
-            if await run_prompt(line):
-                continue
-            quitting = False
-            take_next_held = getattr(router, "take_next_held", None)
-            if callable(take_next_held):
-                def _next_held() -> str | None:
-                    return take_next_held()
-            else:
-                held_iter = iter(router.take_held())
-
-                def _next_held() -> str | None:
-                    return next(held_iter, None)
-            while (held := _next_held()) is not None:
-                if screen is None:
-                    from ..utils.redact import redact
-                    from .history import mask_command_secrets
-                    shown_held = redact(held) if held.startswith("!") else mask_command_secrets(held)
-                    console.print(Text(f"· 執行你剛才排的指令 {shown_held}", style="dim"))
-                else:
-                    router.show_consumed(held)
-                if held.startswith("!"):
-                    if await run_shell_escape(held):
-                        break
-                else:
-                    should_exit, held_interrupted = await run_command(held)
-                    if should_exit:
-                        quitting = True
-                        break
-                    if held_interrupted:
-                        break
-            if quitting:
-                break
     except asyncio.CancelledError:
         if not interrupter.quit_requested:
             raise
         if main_task is not None:
             main_task.uncancel()
-        shutdown_mode = ShutdownMode.FORCED_CTRL_C
-        exit_code = 130
+        state.mode = ShutdownMode.FORCED_CTRL_C
+        state.exit_code = 130
     except Exception as exc:
-        exit_code = 1
+        state.exit_code = 1
         if trace is not None:
             trace.record_error(exc, component="cli", operation="run_session", fatal=True)
         raise
     finally:
-        in_shutdown = True
-        if startup_notices is not None:
-            startup_notices.flush()
-        if screen is not None:
-            screen.starting_up = False
-        if shutdown_mode is ShutdownMode.NORMAL and not print_mode:
-            if screen is not None:
-                screen.begin_shutdown(SHUTDOWN_NOTICE)
-            elif interactive_tty:
-                console.print(Text(f"· {SHUTDOWN_NOTICE}", style="dim"))
-        if shutdown_mode is ShutdownMode.NORMAL:
-            async def _run_end_session() -> None:
-                try:
-                    async with asyncio.timeout(NORMAL_END_SESSION_TIMEOUT_S):
-                        if app is not None:
-                            await app.drain_background_tasks()
-                        for ran in await agent.end_session("exit"):
-                            out.handle(ran)
-                except TimeoutError:
-                    pass
-                except Exception as exc:
-                    if trace is not None:
-                        trace.record_error(exc, component="cli", operation="end_session", fatal=False)
-
-            normal_end_task = asyncio.create_task(_run_end_session())
-            try:
-                await normal_end_task
-            except asyncio.CancelledError:
-                shutdown_mode = ShutdownMode.FORCED_CTRL_C
-                exit_code = 130
-                if not normal_end_task.done():
-                    normal_end_task.cancel()
-                try:
-                    async with asyncio.timeout(0.1):
-                        await asyncio.gather(normal_end_task, return_exceptions=True)
-                except TimeoutError:
-                    pass
-            finally:
-                normal_end_task = None
-        try:
-            forced = shutdown_mode is ShutdownMode.FORCED_CTRL_C
-            if trace is not None:
-                trace.lifecycle("shutdown_start")
-                trace.sample_resources(active_children=agent.services.jobs.live_count(),
-                                       active_tasks=agent.services.background_tasks.live_count(), phase="shutdown")
-            if forced or not print_mode:
-                running_subs = [r for r in agent.services.background_tasks.list_records() if not r.done]
-                running_jobs = [j for j in agent.services.jobs.jobs.values() if not j.done]
-                stopped_labels: list[str] = []
-                for r in running_subs:
-                    agent.services.background_tasks.kill(r.id)
-                    stopped_labels.append(f"{r.id} ({r.agent_name or r.name})")
-                for j in running_jobs:
-                    j.notify = False
-                    j.tree.kill()
-                    stopped_labels.append(f"{j.id} ({j.command[:40]})")
-                if stopped_labels and not print_mode:
-                    console.print(
-                        Text(f"· 已中止 {len(stopped_labels)} 個背景工作：{'、'.join(stopped_labels)}", style="dim"),
-                        soft_wrap=True,
-                    )
-            interrupter.release()
-            agent.services.permission_queue.set_handler(None)
-            agent.services.set_background_event_sink(None)
-            _close_router(router)
-            agent.discard_sidecar("shutdown")   # 還在背景跑的摘要請求隨程式結束取消
-            if app is not None:
-                for bg_task in list(getattr(app, "_bg_tasks", ())):
-                    if not bg_task.done():
-                        bg_task.cancel()
-            if consolidation_task is not None and not consolidation_task.done():
-                consolidation_task.cancel()
-            closer_timeout = FORCED_ACLOSE_TIMEOUT_S if forced else NORMAL_ACLOSE_TIMEOUT_S
-            try:
-                await _call_aclose(agent.services, closer_timeout_s=closer_timeout)
-            except TimeoutError:
-                if trace is not None:
-                    trace.record_error(TimeoutError("aclose timeout"), component="cli", operation="aclose", fatal=False)
-            except Exception as exc:
-                if not forced:
-                    raise
-                if trace is not None:
-                    trace.record_error(exc, component="cli", operation="aclose", fatal=False)
-            _fsync_session_wal(agent.scope.session)
-            if trace is not None:
-                trace.lifecycle("shutdown_complete", status="error" if exit_code else "ok", exit_code=exit_code)
-                trace.close()
-        finally:
-            for unsub in unsub_ui_listeners:
-                try:
-                    unsub()
-                except Exception:  # noqa: BLE001
-                    pass
-            if screen is not None:
-                if shutdown_mode is ShutdownMode.FORCED_CTRL_C:
-                    screen.restore_terminal_now(replay=True)
-                screen.close()
-            if shutdown_mode is ShutdownMode.FORCED_CTRL_C and screen is None:
-                restore_windows_console()
-                flush_stdio()
-                await _drain_default_executor(loop, timeout_s=0.1)
-                if has_blocking_non_daemon_threads():
-                    _hard_exit(130)
-    return exit_code
+        await _teardown_session(
+            state, console, agent, out, app, router, screen, interrupter, loop, trace,
+            consolidation_task, unsub_ui_listeners,
+            print_mode=print_mode, interactive_tty=interactive_tty, startup_notices=startup_notices,
+        )
+    return state.exit_code
 
 
 def _close_router(router) -> None:

@@ -15,77 +15,49 @@ from typing import TYPE_CHECKING, Any, Callable, Collection, Iterable, Literal, 
 from urllib.parse import urlsplit, urlunsplit
 
 from ..config.defaults import float_constant, int_constant
+from ..config.primitives import (
+    DEFAULT_BASE_URL as DEFAULT_BASE_URL,
+    DEFAULT_LANGUAGE as DEFAULT_LANGUAGE,
+    EFFORT_VALUES as EFFORT_VALUES,
+    FALLBACK_MODEL as FALLBACK_MODEL,
+    FALSE_VALUES as _FALSE,
+    LOCAL_PROVIDER as LOCAL_PROVIDER,
+    MIN_CREDENTIAL_CHARS as _MIN_CREDENTIAL_CHARS,
+    PROJECT_DIR_NAME as PROJECT_DIR_NAME,
+    PROVIDER_NAMES as PROVIDER_NAMES,
+    SECRET_NAME_PATTERN as _SECRET_NAME,
+    TRUE_VALUES as _TRUE,
+    USER_CONFIG_DIR_ENV as USER_CONFIG_DIR_ENV,
+    USER_CONFIG_DIR_NAME as USER_CONFIG_DIR_NAME,
+    ChildEnv as ChildEnv,
+    env_bool as env_bool,
+    env_str as env_str,
+    is_placeholder_api_key as is_placeholder_api_key,
+    mask_api_key as mask_api_key,
+    mask_url_password as mask_url_password,
+    normalize_base_url as normalize_base_url,
+    parse_token_count as parse_token_count,
+    penna_home as penna_home,
+    project_dir as project_dir,
+    safe_home as _safe_home,
+    user_config_dir as user_config_dir,
+    user_env_path as user_env_path,
+    valid_env_name as valid_env_name,
+)
 from ..config.sources import (ENV_SOURCES, JSON_SOURCES, DotenvFile, Resolved, effective_rank, SettingDef, SourceInputs,
                               resolve_settings)
-from ..cli.spinner import SPINNER_PRESET_CHOICES, THINKING_VISUAL_CHOICES, validate_custom_frames
-from ..permission.modes import normalize_mode
+from ..config.spinner import SPINNER_PRESET_CHOICES, THINKING_VISUAL_CHOICES, validate_custom_frames
+from ..config.modes import normalize_mode
 from ..utils.file_lock import file_lock
 from ..utils.gitroot import git_repo_root
 from ..utils.private_files import PRIVATE_DIR_MODE, create_private_text
 from ..utils.temp_files import sibling_temp
-from ..utils.redact import redact_secrets
+from ..utils.redact import redact_secrets, scrub_error_text as scrub_error_text
 
 if TYPE_CHECKING:
     from .compact import CompactionConfig
 
-DEFAULT_BASE_URL = ""
-_URL_PASSWORD = re.compile(r"(://[^/:@\s]*:)[^/\s]*@")
-
-
-_QUERY_SECRET = re.compile(r"([?&](?:api[_-]?key|key|token|access_token|password)=)[^&#\s]+", re.IGNORECASE)
-
-
-def mask_url_password(text: str) -> str:
-    return _QUERY_SECRET.sub(r"\1***", _URL_PASSWORD.sub(r"\1***@", text))
-
-
-def scrub_error_text(text: str, known_secrets: Iterable[str] = ()) -> str:
-    return redact_secrets(mask_url_password(text), known_secrets)
-
-
-_MIN_TAILED_KEY_CHARS = 12
-_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
-_TOKEN_COUNT = re.compile(r"(\d+)\s*([kKmM]?)")
-
-
-def mask_api_key(key: str) -> str:
-    """顯示用的金鑰：sk-***1234（前三後四）；太短的只顯示 ****，免得露出大半。"""
-    key = (key or "").strip()
-    if not key or key == "local":
-        return ""
-    return "****" if len(key) < _MIN_TAILED_KEY_CHARS else f"{key[:3]}***{key[-4:]}"
-
-
-def valid_env_name(value: str) -> bool:
-    """是環境變數的名稱，不是金鑰本身：全大寫，或是目前已經設定的變數（小寫名稱）。"""
-    return bool(_ENV_NAME.fullmatch(value)) and (value == value.upper() or value in os.environ)
-
-
-def parse_token_count(raw: str) -> int | None:
-    """32768、32k（×1024）、1M（×1024²）；逗號與底線當分隔符號。少於 1024 不算。"""
-    m = _TOKEN_COUNT.fullmatch(raw.strip().replace(",", "").replace("_", ""))
-    if m is None:
-        return None
-    n = int(m.group(1)) * {"": 1, "k": 1024, "m": 1024 ** 2}[m.group(2).lower()]
-    return n if n >= 1024 else None
-
-
-FALLBACK_MODEL = "qwen3.8-flash-next"
-DEFAULT_LANGUAGE = "繁體中文"
-_PLACEHOLDER_API_KEYS = {"", "local", "none", "empty", "sk-no-key-required"}
-
-
 _FRONTIER_MODEL = re.compile(r"^(?!gpt-oss)(gpt-|chatgpt|o\d+(-|$)|claude|gemini|grok)", re.IGNORECASE)
-
-
-def is_placeholder_api_key(api_key: str | None) -> bool:
-    """空字串、local、none、EMPTY 之類的佔位金鑰：本機伺服器不驗證，不是真的雲端金鑰。"""
-    return (api_key or "").strip().lower() in _PLACEHOLDER_API_KEYS
-
-
-LOCAL_PROVIDER = "openai"
-PROVIDER_NAMES = (LOCAL_PROVIDER, "anthropic", "gemini", "codex")   # 要和 model.providers.PROVIDERS 一致（有測試對照）
-EFFORT_VALUES: tuple[str, ...] = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 
 
 def resolve_model_profile(requested: str, base_url: str, api_key: str, model: str = "", *, provider: str = "") -> str:
@@ -110,97 +82,9 @@ def resolve_model_profile(requested: str, base_url: str, api_key: str, model: st
     return "local" if ip.is_private or ip.is_loopback or ip.is_link_local or shared else "frontier"
 
 
-_BASE_URL_HOST_LABEL = re.compile(r"^[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?$")
-_EXPLICIT_NON_PORT_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:(?!\d+(?:/|$))")
-
-
-def _valid_base_url_host(host: str) -> bool:
-    if not host:
-        return False
-    try:
-        ipaddress.ip_address(host)
-        return True
-    except ValueError:
-        pass
-    trimmed = host[:-1] if host.endswith(".") and len(host) > 1 else host
-    labels = trimmed.split(".")
-    if any(not lbl for lbl in labels):
-        return False
-    for lbl in labels:
-        try:
-            ascii_lbl = lbl.encode("idna").decode("ascii")
-        except UnicodeError:
-            return False
-        if not _BASE_URL_HOST_LABEL.fullmatch(ascii_lbl):
-            return False
-    return True
-
-
-def normalize_base_url(url: str) -> str:
-    """OpenAI 相容服務的位址通常要以 /v1 結尾；只填主機和埠（例如 http://10.0.0.5:8080）時自動補上。"""
-    url = url.replace("\r", "").replace("\n", "").strip().rstrip("/")
-    if not url:
-        return DEFAULT_BASE_URL
-    if "\x00" in url or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in url):
-        raise ValueError(f"base_url 不可包含空白或控制字元：{url!r}")
-    if "://" in url:
-        scheme = url.split("://", 1)[0].lower()
-        if scheme not in ("http", "https"):
-            raise ValueError(f"base_url 必須使用 http:// 或 https://，收到 {url!r}")
-    else:
-        if _EXPLICIT_NON_PORT_SCHEME.match(url):
-            raise ValueError(f"base_url 必須使用 http:// 或 https://，收到 {url!r}")
-        url = "http://" + url
-    try:
-        parts = urlsplit(url)
-        port = parts.port
-    except ValueError as exc:
-        raise ValueError(f"base_url 格式不正確：{url!r}（{exc}）") from None
-    if parts.scheme.lower() not in ("http", "https"):
-        raise ValueError(f"base_url 必須使用 http:// 或 https://，收到 {url!r}")
-    if port is not None and port < 1:
-        raise ValueError(f"base_url 埠號無效：{url!r}")
-    if not _valid_base_url_host(parts.hostname or ""):
-        raise ValueError(f"base_url 缺少有效主機名稱：{url!r}")
-    path = parts.path.rstrip("/")
-    if path == "":
-        path = "/v1"
-    parts = parts._replace(path=path)
-    out = urlunsplit(parts).rstrip("/")
-    if out in ("http:", "https:"):
-        raise ValueError(f"base_url 缺少有效主機名稱：{url!r}")
-    return out
-
-
-USER_CONFIG_DIR_NAME = ".penna"
-USER_CONFIG_DIR_ENV = "PENNA_HOME"
-PROJECT_DIR_NAME = ".penna"
 PROJECT_KEY_MAX_CHARS = 100     # 專案鍵的長度上限（Windows 路徑上限 260）：名字被截短，雜湊不截
 PROJECT_KEY_HASH_CHARS = 16     # 專案鍵尾端的雜湊長度（十六進位字元，64 位元）
 PROJECT_MIGRATION_LOCK_SECONDS = 10.0
-
-
-def _safe_home() -> Path | None:
-    try:
-        return Path.home()
-    except (RuntimeError, KeyError, OSError):
-        return None
-
-
-def user_config_dir() -> Path:
-    explicit = os.environ.get(USER_CONFIG_DIR_ENV)
-    if explicit:
-        try:
-            return Path(explicit).expanduser()
-        except (RuntimeError, KeyError, OSError):
-            return Path(explicit)
-    home = _safe_home()
-    if home is not None:
-        return home / USER_CONFIG_DIR_NAME
-    fallback = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA") or os.environ.get("XDG_CONFIG_HOME")
-    if fallback:
-        return Path(fallback) / USER_CONFIG_DIR_NAME
-    return Path(tempfile.gettempdir()) / USER_CONFIG_DIR_NAME
 
 
 def legacy_dirs(workdir: Path) -> list[Path]:
@@ -212,16 +96,6 @@ def legacy_dirs(workdir: Path) -> list[Path]:
         if home is not None:
             found.insert(0, home / ".agent")
     return [d for d in dict.fromkeys(found) if d.is_dir()]
-
-
-def penna_home(home: Path | None = None) -> Path:
-    """使用者層級的 penna 資料夾。home 沒給時是 PENNA_HOME 或 ~/.penna；給了（測試）是 <home>/.penna。"""
-    return user_config_dir() if home is None else Path(home) / USER_CONFIG_DIR_NAME
-
-
-def project_dir(workdir: Path | str) -> Path:
-    """專案層級的 penna 資料夾：<workdir>/.penna（設定、Skill、任務、worktree、計畫）。"""
-    return Path(workdir) / PROJECT_DIR_NAME
 
 
 def legacy_path_key(path: str) -> str:
@@ -374,10 +248,6 @@ def user_project_dir(workdir: Path | str) -> Path:
     return user_config_dir() / "projects" / sanitize_path_key(str(Path(workdir).resolve()))
 
 
-def user_env_path() -> Path:
-    return user_config_dir() / ".env"
-
-
 USER_ENV_HEADER = (
     "# penna 的金鑰檔（含金鑰，不要提交到 git）。\n"
     "# 端點位址、模型和其他設定都在同一個資料夾的 settings.json（用 /config set 或直接編輯）；這裡只放金鑰。\n"
@@ -429,7 +299,7 @@ def set_user_env_var(name: str, value: str, home: Path | None = None) -> Path:
     """Set one variable in ~/.penna/.env (Q21: a secret lives only in a Dotenv Source). The write is atomic and takes
     the file lock; every other line, comment and the line ending stay as they were; a missing file is created private
     with the header. Raises ValueError (never quoting the value) for a bad name or a value the file cannot hold."""
-    if not _ENV_NAME.fullmatch(name):
+    if not valid_env_name(name):
         raise ValueError(f"環境變數名稱 {name!r} 不合格")
     line = dotenv_line(name, value.strip())
     path = penna_home(home) / ".env"
@@ -495,8 +365,6 @@ def user_dotenv_file() -> DotenvFile | None:
         return None
 
 
-_SECRET_NAME = re.compile(r"KEY|TOKEN(?!S)|SECRET|PASSWORD|PASSWD|CREDENTIAL", re.IGNORECASE)
-_MIN_CREDENTIAL_CHARS = 8
 _MIN_PARTIALLY_SHOWN_KEY_CHARS = 16
 
 
@@ -650,35 +518,6 @@ def load_env() -> LoadedEnv:
     return LoadedEnv(loaded, names, frozenset(project), ignored, tuple(files), tuple(unreadable), tuple(env_warnings))
 
 
-@dataclass
-class ChildEnv:
-    dotenv_names: set[str] = field(default_factory=set)
-    credentials: set[str] = field(default_factory=set)
-
-    def register_credential(self, value: str | None) -> None:
-        value = (value or "").strip()
-        if len(value) >= _MIN_CREDENTIAL_CHARS:
-            self.credentials.add(value)
-
-    def environ_without_secrets(self) -> dict[str, str]:
-        return {k: v for k, v in os.environ.items()
-                if not (k in self.dotenv_names and _SECRET_NAME.search(k)) and v.strip() not in self.credentials}
-
-
-def env_str(name: str, default: str = "") -> str:
-    return os.environ.get(name, "").strip() or default
-
-
-def env_bool(name: str, default: bool) -> bool:
-    """和 ConfigSpec.coerce 用同一組布林寫法（_TRUE、_FALSE）；空字串或認不得的值用預設值。"""
-    raw = os.environ.get(name, "").strip().lower()
-    if raw in _TRUE:
-        return True
-    if raw in _FALSE:
-        return False
-    return default
-
-
 _ENV_NAMES = {
     "max_query_tokens": "AGENT_MAX_QUERY_TOKENS", "instruction_max_chars": "AGENT_INSTRUCTION_MAX_CHARS",
     "task_list": "AGENT_TASK_LIST",
@@ -730,7 +569,7 @@ class Config:
     show_turn_telemetry: bool = False
     thinking_display: str = "collapsed"
     thinking_visual: str = "spinner"
-    spinner_preset: str = "star"
+    spinner_preset: str = "nib"
     spinner_custom_frames: str = ""
     spinner_interval_ms: int = 100
     spinner_ping_pong: bool = True
@@ -754,7 +593,7 @@ class Config:
     compact_clear_ratio: float = field(default_factory=lambda: float_constant("COMPACT_SOFT_RATIO"))
     compaction_strategy: str = "sync"           # "sync" (default) or "precompute"
     compact_precompute_ratio: float = field(default_factory=lambda: float_constant("COMPACT_PRECOMPUTE_RATIO"))
-    compact_swap_cap_tokens: int = 0            # optional absolute cap on the Swap Point (0 = off)
+    compact_swap_cap_tokens: int = field(default_factory=lambda: int_constant("COMPACT_SWAP_CAP_TOKENS"))  # optional absolute cap on the Swap Point (0 = off)
     compact_shard_min_tokens: int = field(default_factory=lambda: int_constant("COMPACT_SHARD_MIN_TOKENS"))
     compact_user_messages_budget: int = field(default_factory=lambda: int_constant("COMPACT_USER_MESSAGES_BUDGET"))
     memory_select: bool = True
@@ -807,9 +646,15 @@ class Config:
         values: dict[str, Any] = {d.config_field: resolved[key].value for key, d in SETTING_DEFS.items()
                                   if key not in _NOT_CONFIG_FIELDS}
         base_url = resolved["base_url"]
+        auto_mem_r = resolved["auto_memory"]
+        disable_mem_r = resolved["disable_auto_memory"]
+        if disable_mem_r.chosen and (not auto_mem_r.chosen or effective_rank(disable_mem_r) >= effective_rank(auto_mem_r)):
+            auto_memory_val = not bool(disable_mem_r.value)
+        else:
+            auto_memory_val = bool(auto_mem_r.value)
         values.update(workdir=env_workdir(),
                       max_concurrent_model_calls=resolved["max_concurrent_model_calls"].value or None,
-                      auto_memory=not resolved["disable_auto_memory"].value,
+                      auto_memory=auto_memory_val,
                       theme=resolved["theme"].value,
                       context_explicit=_context_explicit(resolved["context_tokens"]),
                       base_url_explicit=any(c.source in ENV_SOURCES for c in (
@@ -879,10 +724,6 @@ def compaction_for(cfg: Config, context_tokens: int | None = None) -> "Compactio
                                        shard_min_tokens=cfg.compact_shard_min_tokens,
                                        user_messages_budget=cfg.compact_user_messages_budget)
     return replace(comp, keep_recent_turns=max(0, int(cfg.compact_keep_recent)))
-
-
-_TRUE = ("1", "true", "yes", "on", "y", "開")
-_FALSE = ("0", "false", "no", "off", "n", "關")
 
 
 ConfigSpecKind = Literal["str", "int", "float", "bool", "json"]
@@ -1028,80 +869,80 @@ def _spec(key: str, kind: ConfigSpecKind, description: str, **kw: Any) -> tuple[
 
 
 CONFIG_SPECS: dict[str, ConfigSpec] = {key: spec for key, spec in [
-    _spec("model", "str", "主模型名稱（留空＝向伺服器自動偵測）"),
-    _spec("base_url", "str", "OpenAI 相容端點位址（只填主機:埠會自動補 /v1）", allow_empty=False),
-    _spec("api_key", "str", "端點 API key", secret=True),
-    _spec("provider", "str", "模型供應商：openai（本機或 OpenAI 相容端點）、anthropic、gemini、codex（下次啟動生效）",
+    _spec("model", "str", "主模型名稱（留空會自動偵測）"),
+    _spec("base_url", "str", "端點網址（只填主機:埠會自動補 /v1）", allow_empty=False),
+    _spec("api_key", "str", "端點 API 金鑰", secret=True),
+    _spec("provider", "str", "模型供應商：openai、anthropic、gemini、codex（下次啟動生效）",
           choices=PROVIDER_NAMES),
-    _spec("temperature", "float", "取樣溫度", min_value=0.0, max_value=2.0),
-    _spec("top_p", "float", "nucleus 取樣機率門檻（留空＝伺服器預設）", min_value=0.0, max_value=1.0, optional=True),
-    _spec("top_k", "int", "只從機率最高的 k 個 token 取樣（0＝停用；留空＝伺服器預設）", min_value=0, optional=True),
-    _spec("min_p", "float", "相對最高機率的最小機率門檻（留空＝伺服器預設）", min_value=0.0, max_value=1.0,
+    _spec("temperature", "float", "回答隨機度（0 最穩定，越高越發散）", min_value=0.0, max_value=2.0),
+    _spec("top_p", "float", "取樣累積機率門檻（留空用伺服器預設）", min_value=0.0, max_value=1.0, optional=True),
+    _spec("top_k", "int", "只從機率最高的 k 個字選取（0 為停用，留空用伺服器預設）", min_value=0, optional=True),
+    _spec("min_p", "float", "相對最高機率的最小門檻（留空用伺服器預設）", min_value=0.0, max_value=1.0,
           optional=True),
-    _spec("presence_penalty", "float", "已出現 token 的懲罰（留空＝伺服器預設）", min_value=-2.0, max_value=2.0,
+    _spec("presence_penalty", "float", "已出現字詞的扣分（留空用伺服器預設）", min_value=-2.0, max_value=2.0,
           optional=True),
-    _spec("repetition_penalty", "float", "重複 token 的乘法懲罰，1＝不懲罰（留空＝伺服器預設）", min_value=0.0,
+    _spec("repetition_penalty", "float", "重複字詞的懲罰倍率，1 為不懲罰（留空用伺服器預設）", min_value=0.0,
           max_value=5.0, optional=True),
-    _spec("max_tokens", "int", "單次回覆的最大輸出 token 數（留空＝伺服器預設）", min_value=1, optional=True),
-    _spec("seed", "int", "取樣亂數種子（留空＝不固定）", optional=True),
-    _spec("extra_body", "json", "原樣附加到請求的伺服器參數（JSON 物件，例如 {\"mirostat\": 2}）", optional=True),
-    _spec("effort", "str", "模型推論程度（none/minimal/low/medium/high/xhigh/max；留空＝模型預設，視 provider 支援而定）",
+    _spec("max_tokens", "int", "單次回覆最多輸出的 token 數（留空用伺服器預設）", min_value=1, optional=True),
+    _spec("seed", "int", "取樣亂數種子（留空不固定）", optional=True),
+    _spec("extra_body", "json", "附加給伺服器的額外 JSON 參數，例如 {\"mirostat\": 2}", optional=True),
+    _spec("effort", "str", "思考強度（none/minimal/low/medium/high/xhigh/max，留空用模型預設）",
           choices=EFFORT_VALUES, optional=True),
-    _spec("max_turns", "int", "單次請求的最大輪數", min_value=1),
-    _spec("max_query_tokens", "int", "單次請求（含子 agent）的 token 預算（0＝自動：模型視窗 × 100；沒有不限）", min_value=0),
-    _spec("context_tokens", "int", "模型上下文視窗大小（tokens）", min_value=1024),
-    _spec("compact_keep_recent", "int", "摘要壓縮時原樣保留的最近輪數", min_value=0, max_value=50),
-    _spec("compact_threshold", "float", "上下文達可用視窗（扣掉輸出預留）多少比例時摘要壓縮", min_value=0.1, max_value=1.0),
-    _spec("compact_clear_ratio", "float", "上下文達可用視窗（扣掉輸出預留）多少比例時清除較舊的工具輸出；precompute 策略下不單獨執行", min_value=0.05, max_value=1.0),
-    _spec("compaction_strategy", "str", "壓縮策略：sync（預設，達門檻時同步摘要）或 precompute（先在背景寫好摘要，到門檻時直接換上）",
+    _spec("max_turns", "int", "單次請求最多執行幾輪工具呼叫", min_value=1),
+    _spec("max_query_tokens", "int", "單次請求的 token 預算（0 為自動：視窗 × 100）", min_value=0),
+    _spec("context_tokens", "int", "模型上下文視窗大小（token）", min_value=1024),
+    _spec("compact_keep_recent", "int", "摘要壓縮時原樣保留最近幾輪對話", min_value=0, max_value=50),
+    _spec("compact_threshold", "float", "上下文用量達可用視窗的此比例時開始壓縮", min_value=0.1, max_value=1.0),
+    _spec("compact_clear_ratio", "float", "上下文用量達可用視窗的此比例時先清掉舊工具輸出（precompute 下不單獨執行）", min_value=0.05, max_value=1.0),
+    _spec("compaction_strategy", "str", "壓縮方式：sync（滿了當下壓縮）或 precompute（先在背景寫好摘要）",
           choices=("sync", "precompute"), allow_empty=False),
-    _spec("compact_precompute_ratio", "float", "precompute 策略：上下文達換手點的多少比例時開始在背景寫摘要",
+    _spec("compact_precompute_ratio", "float", "precompute 模式下，用量到換手點的此比例就在背景寫摘要",
           min_value=0.1, max_value=0.95),
-    _spec("compact_swap_cap_tokens", "int", "precompute 策略：換手點的 token 上限（0＝不封頂）", min_value=0),
-    _spec("compact_shard_min_tokens", "int", "precompute 策略：前綴達這個 token 數才分三路平行寫摘要，否則單一請求", min_value=0),
-    _spec("compact_user_messages_budget", "int", "precompute 策略：摘要裡「所有使用者訊息」一節的 token 預算", min_value=500),
-    _spec("language", "str", "回覆語言（留空＝關閉語言指示）"),
-    _spec("permission_mode", "str", "權限模式（default、acceptEdits、plan、bypassPermissions、dontAsk、auto）"),
-    _spec("memory_select", "bool", "相容開關：啟用記憶動態召回（建議改用 memory_recall）"),
-    _spec("memory_recall", "str", "記憶召回模式：index_only（預設，僅靜態索引與豐富通知）、keyword（零模型成本關鍵字召回）、llm（分類器挑選）",
+    _spec("compact_swap_cap_tokens", "int", "預壓縮換手點的 token 上限（0 為不封頂）", min_value=0),
+    _spec("compact_shard_min_tokens", "int", "對話達此 token 數才分三段寫摘要，否則一次寫完", min_value=0),
+    _spec("compact_user_messages_budget", "int", "摘要中保留使用者訊息的 token 上限", min_value=500),
+    _spec("language", "str", "回覆語言（留空則不指定）"),
+    _spec("permission_mode", "str", "工具執行的權限模式"),
+    _spec("auto_memory", "bool", "是否啟用記憶功能（關閉後不載入也不寫入記憶）"),
+    _spec("memory_select", "bool", "舊版相容開關：是否動態挑選記憶（請改用 memory_recall）"),
+    _spec("memory_recall", "str", "記憶召回方式：index_only（只載入索引）、keyword（關鍵字比對）、llm（模型挑選）",
           choices=("index_only", "keyword", "llm"), allow_empty=False),
-    _spec("memory_extraction", "bool", "在受信任互動會話中啟用背景記憶萃取（只寫入專案記憶層；預設開）"),
-    _spec("memory_extraction_skip_external", "bool", "背景萃取遇到含 WebFetch、Browser 或 MCP 外部輸出的對話片段時自動跳過以防汙染（預設開）"),
-    _spec("repetition_guard", "bool", "偵測並中止模型的重複迴圈輸出"),
-    _spec("loop_guard_rules", "bool", "啟用迴圈守衛規則層（重複呼叫、週期循環與連續錯誤偵測；預設開）"),
-    _spec("loop_guard_state", "bool", "啟用迴圈守衛狀態層（範圍感知讀檔帳本與交錯搜尋飽和偵測；預設開）"),
-    _spec("loop_guard_llm", "bool", "啟用迴圈守衛語意層（長時間無進展時呼叫輔助 LLM 引導轉向，逾時放行；與 llm_judges_enabled 獨立；預設開）"),
-    _spec("repetition_max_repeats", "int", "同一片段連續重複幾次視為迴圈", min_value=2, max_value=100),
-    _spec("repetition_max_chars", "int", "單一頻道輸出字元上限（超過即中止）", min_value=1000),
-    _spec("browser", "bool", "啟用瀏覽器工具（下次啟動生效）"),
-    _spec("worktrees", "bool", "啟用任務 git worktree 隔離（下次啟動生效）"),
-    _spec("classifier_model", "str", "auto 模式分類器模型（留空＝共用主模型；下次啟動生效）"),
-    _spec("llm_judges_enabled", "bool", "允許 LLM 協助權限分類器與 prompt hook（預設關閉；只能在使用者設定開啟，專案設定只能關閉）"),
-    _spec("theme", "str", "TUI 配色主題（nebula、sunset、forest、sakura；存在使用者層，環境變數 PENNA_THEME 優先）",
+    _spec("memory_extraction", "bool", "對話後在背景自動整理記憶（僅限受信任專案，預設開）"),
+    _spec("memory_extraction_skip_external", "bool", "背景整理記憶時，跳過含網頁或 MCP 外部內容的片段（預設開）"),
+    _spec("repetition_guard", "bool", "偵測並中斷模型的重複跳針輸出"),
+    _spec("loop_guard_rules", "bool", "偵測重複呼叫、固定循環與連續錯誤（預設開）"),
+    _spec("loop_guard_state", "bool", "偵測反覆重讀同一檔案或重複搜尋（預設開）"),
+    _spec("loop_guard_llm", "bool", "長時間無進展時請輔助模型幫忙轉向（逾時放行，預設開）"),
+    _spec("repetition_max_repeats", "int", "同一段文字連續重複幾次就當作跳針", min_value=2, max_value=100),
+    _spec("repetition_max_chars", "int", "單次輸出超過幾字元就強制中斷", min_value=1000),
+    _spec("browser", "bool", "是否啟用瀏覽器工具（下次啟動生效）"),
+    _spec("worktrees", "bool", "是否用 git worktree 隔離任務（下次啟動生效）"),
+    _spec("classifier_model", "str", "auto 模式的權限分類器模型（留空共用主模型，下次啟動生效）"),
+    _spec("llm_judges_enabled", "bool", "是否讓模型協助權限判斷與 prompt hook（預設關，僅使用者設定可開）"),
+    _spec("theme", "str", "終端機配色主題（存於使用者設定，環境變數 PENNA_THEME 優先）",
           choices=THEME_NAMES, optional=True),
-    _spec("trace_dir", "str", "trace 放哪裡：user（~/.penna/projects/<專案>/traces）或 project（<專案>/.penna/traces）；"
-          "下個對話生效", choices=TRACE_DIR_CHOICES),
-    _spec("show_turn_telemetry", "bool", "主對話逐字稿每輪顯示耗時與 token 標頭（預設關，平時看底部狀態列）"),
+    _spec("trace_dir", "str", "執行紀錄位置：user（家目錄）或 project（專案目錄，下個對話生效）", choices=TRACE_DIR_CHOICES),
+    _spec("show_turn_telemetry", "bool", "每輪回覆上方顯示耗時與 token 數（預設關）"),
     _spec("thinking_display", "str",
-          "思考／推理顯示模式：hidden（隱藏）、collapsed（預設，單行折疊）、summary（精簡摘要）、full（完整展開）",
+          "思考內容顯示方式：hidden（隱藏）、collapsed（單行折疊）、summary（摘要）、full（展開）",
           choices=THINKING_DISPLAY_CHOICES, allow_empty=False),
     _spec("thinking_visual", "str",
-          "思考動態樣式：spinner（預設，動態轉輪）或 minimal（靜態指示）",
+          "思考時的動畫樣式：spinner（動態圖示）或 minimal（靜態）",
           choices=THINKING_VISUAL_CHOICES, allow_empty=False),
     _spec("spinner_preset", "str",
-          "思考轉輪預設集：star（預設）、braille、pulse 或 ascii",
+          "思考動畫圖示集：nib、star、braille、pulse、ascii",
           choices=SPINNER_PRESET_CHOICES, allow_empty=False),
     _spec("spinner_custom_frames", "str",
-          "自訂轉輪影格（逗號分隔，顯示寬度必須一致且不可含變體選擇符；留空＝使用預設集）"),
+          "自訂思考動畫影格（逗號分隔，各格寬度須相同；留空用預設）"),
     _spec("spinner_interval_ms", "int",
-          "轉輪影格間隔毫秒（60..500，預設 100）",
+          "思考動畫換格間隔（毫秒，60 到 500）",
           min_value=60, max_value=500),
     _spec("spinner_ping_pong", "bool",
-          "轉輪影格來回擺盪（ping-pong；預設開）"),
+          "思考動畫是否來回播放（預設開）"),
     _spec("spinner_shimmer", "bool",
-          "思考文字微光掃描效果（預設開；受 reduced motion 與 NO_COLOR 關閉）"),
+          "思考文字是否顯示微光效果（預設開）"),
     _spec("prefers_reduced_motion", "bool",
-          "偏好減少動態效果（停用轉輪動畫與微光掃描；預設關）"),
+          "減少動態效果，關閉轉輪與微光（預設關）"),
 ]}
 
 CONFIG_FIELD = {"permission_mode": "mode"}
@@ -1193,6 +1034,7 @@ def _build_setting_defs() -> dict[str, SettingDef]:
     add("engine", "AGENT_ENGINE", _spec_parse("engine", _text), _constant("auto"))
     add("model_profile", "AGENT_MODEL_PROFILE", _spec_parse("model_profile", _text), _constant("auto"))
     add("max_concurrent_model_calls", "AGENT_MAX_CONCURRENT_MODEL_CALLS", _spec_parse("max_concurrent_model_calls", _int), _constant(0))
+    add("auto_memory", "", _bool, _constant(True))
     add("disable_auto_memory", "PENNA_DISABLE_AUTO_MEMORY", _bool, _constant(False))
     add("theme", "PENNA_THEME", _theme_name, _constant(None))
     add("llm_judges_enabled", "", _bool, _constant(False))

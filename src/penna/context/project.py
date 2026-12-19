@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
-from ..permission.trust import project_scan_roots, project_trust_root
+from ..utils.gitroot import project_scan_roots, project_trust_root
 from ..utils.gitroot import git_repo_root
 from .config import PROJECT_DIR_NAME, penna_home, project_dir
 from .frontmatter import parse_simple_frontmatter, strip_frontmatter

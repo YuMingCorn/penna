@@ -763,3 +763,10 @@ def file_targets(view: str, redirects: bool = True) -> tuple[list[str], list[str
     的指令補的那幾段已經去掉引號（echo 'x > f' 會變成 echo x > f），看不出 > 是不是字串；原樣的段落才看重新導向。"""
     reads, writes = _file_targets_tuple(view, redirects)
     return list(reads), list(writes)
+
+
+ASSIGNMENT_RE = _ASSIGNMENT
+bash_spec_matches = _bash_spec_matches
+command_name = _command_name
+file_targets_tuple = _file_targets_tuple
+looks_like_path = _looks_like_path

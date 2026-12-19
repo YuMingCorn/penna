@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Literal
 
 from ..config.defaults import int_constant
-from ..runtime.limits import settle
+from ..utils.async_ops import settle
 
 TaskState = Literal["pending", "running", "completed", "failed", "killed"]
 TERMINAL_STATES = frozenset({"completed", "failed", "killed"})

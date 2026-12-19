@@ -34,7 +34,7 @@ THINKING_PUT_INTERVAL_S = 0.1
 UNPARSEABLE_ARGS_LABEL = "格式錯誤的參數"
 
 _GLYPH_FALLBACK = {
-    "⏺": "*", "⎿": ">", "✻": "*", "✗": "x", "✓": "+", "✱": "*", "○": "o", "✉": "M",
+    "⏺": "*", "⎿": ">", "✻": "*", "❖": "*", "✗": "x", "✓": "+", "✱": "*", "○": "o", "✉": "M",
     "·": ".", "…": "...", "≥": ">=", "≤": "<=", "→": "->", "█": "#", "░": ":", "─": "-",
     "═": "=", "╭": "+", "╮": "+", "╰": "+", "╯": "+", "│": "|", "—": "-",
     "●": "#", "◎": "-", "■": "#", "❯": ">", "✔": "+", "☐": "o", "⊘": "-", "←": "<-",
@@ -990,7 +990,7 @@ def thinking_text(console: Console, card: ThinkingCard, expanded: bool, *, mode:
 
     def head(label: str) -> Text:
         t = Text()
-        t.append(glyph(console, "✻"), style=current_theme().thinking_star)
+        t.append(glyph(console, "❖"), style=current_theme().thinking_star)
         t.append(f" {label}", style=THINKING_STYLE)
         return t
 
@@ -1663,271 +1663,292 @@ class Renderer:
         if e.agent != "lead" and isinstance(e, (ev.ThinkingDelta, ev.TextDelta, ev.StreamRestart, ev.Done,
                                                 ev.TurnStart, ev.TurnEnd)):
             return
-        update = self.ui_store.update
-        if isinstance(e, ev.ThinkingDelta):
-            self._last_read_card_id = None
-            if self._kind != "thinking":
-                self.end_stream()
-                self._kind = "thinking"
-                now = self._clock()
-                update(lambda s: _doing(s, "思考中", now))
-                if self.thinking_display != "hidden":
-                    self._thinking_started_at = now
-                    self._thinking_omitted = False
-                    if self.card_sink is not None:
-                        self._card_seq += 1
-                        self._thinking_id = f"think{self._card_seq}"
-                        self._thinking_put_at = float("-inf")
-            if self.thinking_display == "hidden":
-                return
-            now = self._clock()
-            if self._thinking_started_at is None:
-                self._thinking_started_at = now
-            elapsed = max(0.0, now - self._thinking_started_at)
-            if e.text:
-                self._thinking_omitted = False
-                self._thinking_chars += len(e.text)
-                self._thinking_parts.append(e.text)
-                if self._thinking_id is not None and now - self._thinking_put_at >= THINKING_PUT_INTERVAL_S:
-                    self._thinking_put_at = now
-                    self._set_card(ThinkingCard(
-                        self._thinking_id, self._thinking_chars, done=False, duration_s=elapsed, omitted=False,
-                    ))
-            elif e.omitted and self._thinking_chars == 0:
-                self._thinking_omitted = True
-                if self._thinking_id is not None and now - self._thinking_put_at >= THINKING_PUT_INTERVAL_S:
-                    self._thinking_put_at = now
-                    self._set_card(ThinkingCard(
-                        self._thinking_id, chars=0, done=False, duration_s=elapsed, omitted=True,
-                    ))
-        elif isinstance(e, ev.TextDelta):
-            self._last_read_card_id = None
-            if self._kind != "text":
-                self.end_stream()
-                self._kind = "text"
-                update(lambda s: _doing(s, "回覆中", self._clock()))
-            self._w(e.text)
-        elif isinstance(e, ev.ToolCall):
-            if self._child_call(e):
-                return
+        handler = _EVENT_HANDLERS.get(type(e))
+        if handler is not None:
+            handler(self, e)
+
+    def _on_thinking_delta(self, e: ev.ThinkingDelta) -> None:
+        self._last_read_card_id = None
+        if self._kind != "thinking":
             self.end_stream()
-            started = self._clock()
-            tool = RunningTool(e.id, e.name, e.agent, started=started)
-            update(lambda s: _doing(replace(s, tools=(*(t for t in s.tools if t.id != e.id), tool)),
-                                    f"執行 {self._prefix(e.agent)}{e.name}", started))
-            summary = fmt_tool_args(e.name, e.args, workdir=self.workdir)
-            tool_meta = extract_tool_meta(e.name, e.args)
-            if self.card_sink is not None:
-                if not self._coalesce_read_call(e, summary, tool_meta):
+            self._kind = "thinking"
+            now = self._clock()
+            self.ui_store.update(lambda s: _doing(s, "思考中", now))
+            if self.thinking_display != "hidden":
+                self._thinking_started_at = now
+                self._thinking_omitted = False
+                if self.card_sink is not None:
                     self._card_seq += 1
-                    card = ToolCard(f"tool{self._card_seq}", e.name, e.agent, summary, meta=tool_meta)
-                    self._card_id_by_call_id[e.id] = card.id
-                    self._last_read_card_id = (
-                        card.id if (self.coalesce_consecutive_reads and e.name == "Read" and e.agent == "lead")
-                        else None
-                    )
-                    self._set_card(card)
-            else:
-                self._last_read_card_id = None
-                if tool_meta is not None:
-                    self._inline_meta_by_call_id[e.id] = tool_meta
-                self.console.print(tool_head(self.console, e.name, e.agent, summary), soft_wrap=True)
-            if self.console.is_terminal:
-                self.print_status(inline=True)
-        elif isinstance(e, ev.ToolResult):
-            if self._child_result(e):
-                return
-            update(lambda s: replace(s, tools=tuple(t for t in s.tools if t.id != e.tool_call_id)))
-            if self.card_sink is not None and e.tool_call_id in self._agent_name_by_call_id:
-                agent_name = self._agent_name_by_call_id.pop(e.tool_call_id)
-                self._card_id_by_call_id.pop(e.tool_call_id, None)
-                acard = self._agent_card(agent_name)
-                if acard is not None:
-                    meta_note = self._extract_agent_meta_note(e.content) or acard.meta_note
-                    if acard.background:
-                        if e.is_error:
-                            spill_path = self._maybe_spill(acard.title or acard.name, e.content, False)
-                            self._set_card(replace(
-                                acard, status="failed", activity="", label="失敗",
-                                result=e.content, spill_path=spill_path, meta_note=meta_note,
-                            ))
-                        elif meta_note != acard.meta_note:
-                            self._set_card(replace(acard, meta_note=meta_note))
-                    else:
-                        full_body = self._extract_agent_report_body(e.content) or e.content
-                        spill_path = self._maybe_spill(acard.title or acard.name, full_body, False) or acard.spill_path
-                        updates: dict[str, Any] = {"result": full_body, "spill_path": spill_path, "meta_note": meta_note}
-                        if acard.status == "running":
-                            updates["status"] = "failed" if e.is_error else "done"
-                            updates["activity"] = ""
-                            updates["label"] = "失敗" if e.is_error else "完成"
-                        self._set_card(replace(acard, **updates))
-                return
-            content, is_diff = classify_result(e)
-            state: CardState = "error" if e.is_error else "success"
-            if self.card_sink is not None:
-                if self._coalesced_read_result(e, content, is_diff, state):
-                    return
-                card = self._card_for(e.tool_call_id)
-                if card is None:
-                    self.end_stream()
-                    self._card_seq += 1
-                    card = ToolCard(f"tool{self._card_seq}", e.name, e.agent, "")
-                self._card_id_by_call_id.pop(e.tool_call_id, None)
-                title = f"{self._prefix(e.agent)}{e.name}" + (f"({card.args_summary})" if card.args_summary else "")
-                spill_path = self._maybe_spill(title, content, is_diff)
-                self._set_card(replace(card, state=state, content=content, is_diff=is_diff, progress="",
-                                       duration_s=e.duration_s, spill_path=spill_path))
-            else:
-                self.end_stream()
-                tool_meta = self._inline_meta_by_call_id.pop(e.tool_call_id, None)
-                spill_path = self._maybe_spill(f"{self._prefix(e.agent)}{e.name}", content, is_diff)
-                limit = self.diff_preview_lines if is_diff else self.result_preview_lines
-                hint = f" · 完整輸出已存至 {spill_path}（/pager 檢視）" if spill_path else ""
-                lines = output_lines(content, is_diff)
-                sem = semantic_summary_for(e.name, content, is_error=e.is_error, meta=tool_meta)
-                if sem is not None:
-                    preview_limit = self.result_preview_lines
-                    self.console.print(Text(f"  {self._g('⎿')} {sem}", style="dim"), soft_wrap=True)
-                    for ln in lines[:preview_limit]:
-                        self.console.print(Text(f"    {ln}", style="dim"), soft_wrap=True)
-                    if len(lines) > preview_limit:
-                        self.console.print(
-                            Text(f"    {self._g('…')} 另 {len(lines) - preview_limit} 行（共 {fmt_n(len(e.content))} 字）{hint}",
-                                 style="dim")
-                        )
+                    self._thinking_id = f"think{self._card_seq}"
+                    self._thinking_put_at = float("-inf")
+        if self.thinking_display == "hidden":
+            return
+        now = self._clock()
+        if self._thinking_started_at is None:
+            self._thinking_started_at = now
+        elapsed = max(0.0, now - self._thinking_started_at)
+        if e.text:
+            self._thinking_omitted = False
+            self._thinking_chars += len(e.text)
+            self._thinking_parts.append(e.text)
+            if self._thinking_id is not None and now - self._thinking_put_at >= THINKING_PUT_INTERVAL_S:
+                self._thinking_put_at = now
+                self._set_card(ThinkingCard(
+                    self._thinking_id, self._thinking_chars, done=False, duration_s=elapsed, omitted=False,
+                ))
+        elif e.omitted and self._thinking_chars == 0:
+            self._thinking_omitted = True
+            if self._thinking_id is not None and now - self._thinking_put_at >= THINKING_PUT_INTERVAL_S:
+                self._thinking_put_at = now
+                self._set_card(ThinkingCard(
+                    self._thinking_id, chars=0, done=False, duration_s=elapsed, omitted=True,
+                ))
+
+    def _on_text_delta(self, e: ev.TextDelta) -> None:
+        self._last_read_card_id = None
+        if self._kind != "text":
+            self.end_stream()
+            self._kind = "text"
+            self.ui_store.update(lambda s: _doing(s, "回覆中", self._clock()))
+        self._w(e.text)
+
+    def _on_tool_call(self, e: ev.ToolCall) -> None:
+        if self._child_call(e):
+            return
+        self.end_stream()
+        started = self._clock()
+        tool = RunningTool(e.id, e.name, e.agent, started=started)
+        self.ui_store.update(lambda s: _doing(replace(s, tools=(*(t for t in s.tools if t.id != e.id), tool)),
+                                              f"執行 {self._prefix(e.agent)}{e.name}", started))
+        summary = fmt_tool_args(e.name, e.args, workdir=self.workdir)
+        tool_meta = extract_tool_meta(e.name, e.args)
+        if self.card_sink is not None:
+            if not self._coalesce_read_call(e, summary, tool_meta):
+                self._card_seq += 1
+                card = ToolCard(f"tool{self._card_seq}", e.name, e.agent, summary, meta=tool_meta)
+                self._card_id_by_call_id[e.id] = card.id
+                self._last_read_card_id = (
+                    card.id if (self.coalesce_consecutive_reads and e.name == "Read" and e.agent == "lead")
+                    else None
+                )
+                self._set_card(card)
+        else:
+            self._last_read_card_id = None
+            if tool_meta is not None:
+                self._inline_meta_by_call_id[e.id] = tool_meta
+            self.console.print(tool_head(self.console, e.name, e.agent, summary), soft_wrap=True)
+        if self.console.is_terminal:
+            self.print_status(inline=True)
+
+    def _on_tool_result(self, e: ev.ToolResult) -> None:
+        if self._child_result(e):
+            return
+        self.ui_store.update(lambda s: replace(s, tools=tuple(t for t in s.tools if t.id != e.tool_call_id)))
+        if self.card_sink is not None and e.tool_call_id in self._agent_name_by_call_id:
+            agent_name = self._agent_name_by_call_id.pop(e.tool_call_id)
+            self._card_id_by_call_id.pop(e.tool_call_id, None)
+            acard = self._agent_card(agent_name)
+            if acard is not None:
+                meta_note = self._extract_agent_meta_note(e.content) or acard.meta_note
+                if acard.background:
+                    if e.is_error:
+                        spill_path = self._maybe_spill(acard.title or acard.name, e.content, False)
+                        self._set_card(replace(
+                            acard, status="failed", activity="", label="失敗",
+                            result=e.content, spill_path=spill_path, meta_note=meta_note,
+                        ))
+                    elif meta_note != acard.meta_note:
+                        self._set_card(replace(acard, meta_note=meta_note))
                 else:
-                    rows, more = result_rows(self.console, lines, is_diff=is_diff,
-                                             is_error=e.is_error, limit=limit, chars=len(e.content), hint=hint)
-                    for text, style in rows:
-                        self.console.print(Text(text, style=style), soft_wrap=True)
-                    if more is not None:
-                        self.console.print(Text(more[0], style=more[1]))
-        elif isinstance(e, ev.PermissionRequest):
-            parent = self._agent_card(e.agent) if self.card_sink is not None and e.agent != "lead" else None
-            if parent is not None:
-                self._set_card(replace(parent, activity=f"等待確認 {e.tool}"))
-            self._line(f"? {self._prefix(e.agent)}{e.tool} 需要確認：{e.reason}", "yellow")
-        elif isinstance(e, ev.PermissionDecision):
-            if e.verdict == "deny" and e.source != "user":
-                allow = "；".join(f"/allow {r}" for r in e.rules)    # dontAsk 的拒絕：放行要加的規則
-                self._line(f"· 已拒絕 {e.tool}：{e.reason}" + (f"。要放行：{allow}" if allow else ""), "red dim")
-            elif e.verdict == "allow" and e.remember and not e.rules:
-                self._line(f"· 沒有記住 {e.tool} 的「一律允許」，下次還會再問", "yellow dim")
-        elif isinstance(e, ev.ToolProgress):
-            pct = f" {e.percent:.0f}%" if e.percent is not None else ""
-            text = f"{e.message}{pct}".strip()
-            label = f"{self._prefix(e.agent)}{e.name}：{text}" if text else f"執行 {self._prefix(e.agent)}{e.name}"
-
-            def progress(s: AppState) -> AppState:
-                tools = tuple(replace(t, progress=text) if t.id == e.tool_call_id else t for t in s.tools)
-                return _doing(replace(s, tools=tools), label, self._clock())
-
-            update(progress)
-            if self.card_sink is not None:
-                if (card := self._card_for(e.tool_call_id)) is not None and card.progress != text:
-                    self._set_card(replace(card, progress=text))
-                elif (found := self._read_call_sub_id.get(e.tool_call_id)) is not None:
-                    group = self._tool_card_by_id(found[0])
-                    if group is not None and group.coalesced:
-                        subs = tuple(replace(s, progress=text) if s.id == found[1] else s for s in group.coalesced)
-                        self._set_card(replace(group, coalesced=subs))
-            if self.console.is_terminal:
-                self.print_status(inline=True)
-        elif isinstance(e, ev.RepetitionWarning):
-            update(lambda s: _doing(s, "重複輸出已中止", self._clock()))
-            pattern = " ".join(e.pattern.split())
-            pattern = pattern if len(pattern) <= 60 else pattern[:59] + "…"
-            detail = f"，重複 {e.repeat_count} 次" if e.repeat_count else ""
-            self._line(f"⚠ {self._prefix(e.agent)}模型輸出陷入重複（{e.channel}{detail}，"
-                       f"{e.reason}），已中止這次串流" + (f"：{pattern}" if pattern else ""), "yellow")
-        elif isinstance(e, ev.BackgroundJobDone):
-            self._line(f"· 背景工作 {e.job_id} 結束（exit {e.exit_code}）：{e.command}",
-                       "#34d399" if e.exit_code == 0 else "#fbbf24")
-        elif isinstance(e, ev.MonitorEvent):
-            first = " ".join(e.lines[0].split()) if e.lines else ""
-            first = first if len(first) <= 160 else first[:159] + "…"
-            more = f"（另 {len(e.lines) - 1} 行）" if len(e.lines) > 1 else ""
-            self._line(f"· 監看 {e.job_id}（{e.description}）{'結束' if e.final else ''}：{first}{more}",
-                       "#fbbf24" if e.final else "#38bdf8")
-        elif isinstance(e, ev.CompactionStarted):
-            if e.agent != "lead":
-                if self.card_sink is not None and (parent := self._agent_card(e.agent)) is not None:
-                    self._set_card(replace(parent, compaction_note="壓縮中..."))
+                    full_body = self._extract_agent_report_body(e.content) or e.content
+                    spill_path = self._maybe_spill(acard.title or acard.name, full_body, False) or acard.spill_path
+                    updates: dict[str, Any] = {"result": full_body, "spill_path": spill_path, "meta_note": meta_note}
+                    if acard.status == "running":
+                        updates["status"] = "failed" if e.is_error else "done"
+                        updates["activity"] = ""
+                        updates["label"] = "失敗" if e.is_error else "完成"
+                    self._set_card(replace(acard, **updates))
+            return
+        content, is_diff = classify_result(e)
+        state: CardState = "error" if e.is_error else "success"
+        if self.card_sink is not None:
+            if self._coalesced_read_result(e, content, is_diff, state):
                 return
-            what = {"clear": "清除舊的工具輸出", "swap": "換上背景寫好的摘要"}.get(e.kind, "摘要對話")
-            why = "伺服器回報上下文超長，" if e.reason == "overflow" else ""
-            self._line(f"· {why}上下文約 {fmt_k(e.tokens_before)} tokens，{what}中…", "#a78bfa")
-        elif isinstance(e, ev.CompactionDone):
-            if e.agent != "lead":
-                if self.card_sink is not None and (parent := self._agent_card(e.agent)) is not None:
-                    self._set_card(replace(parent, compaction_note=f"壓縮 {fmt_k(e.tokens_before)} → {fmt_k(e.tokens_after)}"))
-                return
-            self._line(f"· 上下文已壓縮：{fmt_k(e.tokens_before)} → {fmt_k(e.tokens_after)} tokens"
-                       + (f"（{e.detail}）" if e.detail else ""), "#a78bfa")
-            if self.on_status_stale is not None:
-                self.on_status_stale()                  # 壓縮一完成，上下文進度條就換成新的數字
+            card = self._card_for(e.tool_call_id)
+            if card is None:
+                self.end_stream()
+                self._card_seq += 1
+                card = ToolCard(f"tool{self._card_seq}", e.name, e.agent, "")
+            self._card_id_by_call_id.pop(e.tool_call_id, None)
+            title = f"{self._prefix(e.agent)}{e.name}" + (f"({card.args_summary})" if card.args_summary else "")
+            spill_path = self._maybe_spill(title, content, is_diff)
+            self._set_card(replace(card, state=state, content=content, is_diff=is_diff, progress="",
+                                   duration_s=e.duration_s, spill_path=spill_path))
+        else:
+            self.end_stream()
+            tool_meta = self._inline_meta_by_call_id.pop(e.tool_call_id, None)
+            spill_path = self._maybe_spill(f"{self._prefix(e.agent)}{e.name}", content, is_diff)
+            limit = self.diff_preview_lines if is_diff else self.result_preview_lines
+            hint = f" · 完整輸出已存至 {spill_path}（/pager 檢視）" if spill_path else ""
+            lines = output_lines(content, is_diff)
+            sem = semantic_summary_for(e.name, content, is_error=e.is_error, meta=tool_meta)
+            if sem is not None:
+                preview_limit = self.result_preview_lines
+                self.console.print(Text(f"  {self._g('⎿')} {sem}", style="dim"), soft_wrap=True)
+                for ln in lines[:preview_limit]:
+                    self.console.print(Text(f"    {ln}", style="dim"), soft_wrap=True)
+                if len(lines) > preview_limit:
+                    self.console.print(
+                        Text(f"    {self._g('…')} 另 {len(lines) - preview_limit} 行（共 {fmt_n(len(e.content))} 字）{hint}",
+                             style="dim")
+                    )
             else:
-                self.print_status(inline=True)
-        elif isinstance(e, ev.SidecarStarted):
-            if e.agent != "lead":
-                if self.card_sink is not None and (parent := self._agent_card(e.agent)) is not None:
-                    self._set_card(replace(parent, compaction_note="背景摘要中..."))
-                return
-            self._line(f"· 上下文約 {fmt_k(e.tokens_before)} tokens，背景開始寫摘要（涵蓋前 {e.snapshot} 則訊息），對話照常進行", "#a78bfa")
-            self._status_stale()
-        elif isinstance(e, ev.SidecarReady):
-            if e.agent != "lead":
-                if self.card_sink is not None and (parent := self._agent_card(e.agent)) is not None:
-                    self._set_card(replace(parent, compaction_note="背景摘要已就緒"))
-                return
-            self._line(f"· 背景摘要已就緒（寫了 {e.seconds:.0f} 秒）：到換手點時直接換上", "#a78bfa")
-            self._status_stale()
-        elif isinstance(e, ev.SidecarFailed):
-            if e.agent != "lead":
-                if self.card_sink is not None and (parent := self._agent_card(e.agent)) is not None:
-                    self._set_card(replace(parent, compaction_note="背景摘要失敗"))
-                return
-            self._line(f"⚠ 背景摘要失敗：{e.error}；到換手點時改為同步摘要", "yellow")
-            self._status_stale()
-        elif isinstance(e, ev.SidecarWaiting):
-            if e.agent != "lead":
-                if self.card_sink is not None and (parent := self._agent_card(e.agent)) is not None:
-                    self._set_card(replace(parent, compaction_note="等待背景摘要..."))
-                return
-            update(lambda s: _doing(s, "等待背景摘要完成", self._clock()))
-            self._line(f"· 上下文約 {fmt_k(e.tokens_before)} tokens，等待背景摘要完成…", "#a78bfa")
-        elif isinstance(e, ev.HookRan):
-            who = f"{e.event} hook {e.name if len(e.name) <= 40 else e.name[:39] + '…'}"
-            if e.blocked:
-                self._line(f"· {who} 阻擋：{e.reason}", "yellow")
-            elif e.error:
-                self._line(f"· {who} 失敗：{e.error}", "red dim")
-            elif e.additional_context:
-                self._line(f"· {who} 加入上下文（{len(e.additional_context)} 字）", "dim")
-        elif isinstance(e, ev.TaskChanged):
-            icon = {
-                "pending": "○",
-                "in_progress": "✱",
-                "completed": "✓",
-                "blocked": "⊘",
-                "cancelled": "×",
-                "needs_attention": "!",
-            }.get(e.status, "?")
-            icon = self._g(icon)
-            verb = "新增任務" if e.action == "created" else "任務"
-            owner = f"（{e.owner}）" if e.owner and e.status == "in_progress" else ""
-            task_style = {
-                "completed": "#34d399",
-                "in_progress": "#c084fc",
-                "blocked": "#fbbf24",
-                "cancelled": "#64748b",
-                "needs_attention": "#fbbf24",
-            }.get(e.status, "#94a3b8")
-            self._line(f"· {self._prefix(e.agent)}{verb} {icon} #{e.task_id} {e.subject}{owner}", task_style)
-            if self.console.is_terminal:
-                self.print_status(inline=True)
-        elif isinstance(e, ev.SubagentSpawned) and self.card_sink is not None:
+                rows, more = result_rows(self.console, lines, is_diff=is_diff,
+                                         is_error=e.is_error, limit=limit, chars=len(e.content), hint=hint)
+                for text, style in rows:
+                    self.console.print(Text(text, style=style), soft_wrap=True)
+                if more is not None:
+                    self.console.print(Text(more[0], style=more[1]))
+
+    def _on_permission_request(self, e: ev.PermissionRequest) -> None:
+        parent = self._agent_card(e.agent) if self.card_sink is not None and e.agent != "lead" else None
+        if parent is not None:
+            self._set_card(replace(parent, activity=f"等待確認 {e.tool}"))
+        self._line(f"? {self._prefix(e.agent)}{e.tool} 需要確認：{e.reason}", "yellow")
+
+    def _on_permission_decision(self, e: ev.PermissionDecision) -> None:
+        if e.verdict == "deny" and e.source != "user":
+            allow = "；".join(f"/allow {r}" for r in e.rules)
+            self._line(f"· 已拒絕 {e.tool}：{e.reason}" + (f"。要放行：{allow}" if allow else ""), "red dim")
+        elif e.verdict == "allow" and e.remember and not e.rules:
+            self._line(f"· 沒有記住 {e.tool} 的「一律允許」，下次還會再問", "yellow dim")
+
+    def _on_tool_progress(self, e: ev.ToolProgress) -> None:
+        pct = f" {e.percent:.0f}%" if e.percent is not None else ""
+        text = f"{e.message}{pct}".strip()
+        label = f"{self._prefix(e.agent)}{e.name}：{text}" if text else f"執行 {self._prefix(e.agent)}{e.name}"
+
+        def progress(s: AppState) -> AppState:
+            tools = tuple(replace(t, progress=text) if t.id == e.tool_call_id else t for t in s.tools)
+            return _doing(replace(s, tools=tools), label, self._clock())
+
+        self.ui_store.update(progress)
+        if self.card_sink is not None:
+            if (card := self._card_for(e.tool_call_id)) is not None and card.progress != text:
+                self._set_card(replace(card, progress=text))
+            elif (found := self._read_call_sub_id.get(e.tool_call_id)) is not None:
+                group = self._tool_card_by_id(found[0])
+                if group is not None and group.coalesced:
+                    subs = tuple(replace(s, progress=text) if s.id == found[1] else s for s in group.coalesced)
+                    self._set_card(replace(group, coalesced=subs))
+        if self.console.is_terminal:
+            self.print_status(inline=True)
+
+    def _on_repetition_warning(self, e: ev.RepetitionWarning) -> None:
+        self.ui_store.update(lambda s: _doing(s, "重複輸出已中止", self._clock()))
+        pattern = " ".join(e.pattern.split())
+        pattern = pattern if len(pattern) <= 60 else pattern[:59] + "…"
+        detail = f"，重複 {e.repeat_count} 次" if e.repeat_count else ""
+        self._line(f"⚠ {self._prefix(e.agent)}模型輸出陷入重複（{e.channel}{detail}，"
+                   f"{e.reason}），已中止這次串流" + (f"：{pattern}" if pattern else ""), "yellow")
+
+    def _on_background_job_done(self, e: ev.BackgroundJobDone) -> None:
+        self._line(f"· 背景工作 {e.job_id} 結束（exit {e.exit_code}）：{e.command}",
+                   "#34d399" if e.exit_code == 0 else "#fbbf24")
+
+    def _on_monitor_event(self, e: ev.MonitorEvent) -> None:
+        first = " ".join(e.lines[0].split()) if e.lines else ""
+        first = first if len(first) <= 160 else first[:159] + "…"
+        more = f"（另 {len(e.lines) - 1} 行）" if len(e.lines) > 1 else ""
+        self._line(f"· 監看 {e.job_id}（{e.description}）{'結束' if e.final else ''}：{first}{more}",
+                   "#fbbf24" if e.final else "#38bdf8")
+
+    def _on_compaction_started(self, e: ev.CompactionStarted) -> None:
+        if e.agent != "lead":
+            if self.card_sink is not None and (parent := self._agent_card(e.agent)) is not None:
+                self._set_card(replace(parent, compaction_note="壓縮中..."))
+            return
+        what = {"clear": "清除舊的工具輸出", "swap": "換上背景寫好的摘要"}.get(e.kind, "摘要對話")
+        why = "伺服器回報上下文超長，" if e.reason == "overflow" else ""
+        self._line(f"· {why}上下文約 {fmt_k(e.tokens_before)} tokens，{what}中…", "#a78bfa")
+
+    def _on_compaction_done(self, e: ev.CompactionDone) -> None:
+        if e.agent != "lead":
+            if self.card_sink is not None and (parent := self._agent_card(e.agent)) is not None:
+                self._set_card(replace(parent, compaction_note=f"壓縮 {fmt_k(e.tokens_before)} → {fmt_k(e.tokens_after)}"))
+            return
+        self._line(f"· 上下文已壓縮：{fmt_k(e.tokens_before)} → {fmt_k(e.tokens_after)} tokens"
+                   + (f"（{e.detail}）" if e.detail else ""), "#a78bfa")
+        if self.on_status_stale is not None:
+            self.on_status_stale()
+        else:
+            self.print_status(inline=True)
+
+    def _on_sidecar_started(self, e: ev.SidecarStarted) -> None:
+        if e.agent != "lead":
+            if self.card_sink is not None and (parent := self._agent_card(e.agent)) is not None:
+                self._set_card(replace(parent, compaction_note="背景摘要中..."))
+            return
+        self._line(f"· 上下文約 {fmt_k(e.tokens_before)} tokens，背景開始寫摘要（涵蓋前 {e.snapshot} 則訊息），對話照常進行", "#a78bfa")
+        self._status_stale()
+
+    def _on_sidecar_ready(self, e: ev.SidecarReady) -> None:
+        if e.agent != "lead":
+            if self.card_sink is not None and (parent := self._agent_card(e.agent)) is not None:
+                self._set_card(replace(parent, compaction_note="背景摘要已就緒"))
+            return
+        self._line(f"· 背景摘要已就緒（寫了 {e.seconds:.0f} 秒）：到換手點時直接換上", "#a78bfa")
+        self._status_stale()
+
+    def _on_sidecar_failed(self, e: ev.SidecarFailed) -> None:
+        if e.agent != "lead":
+            if self.card_sink is not None and (parent := self._agent_card(e.agent)) is not None:
+                self._set_card(replace(parent, compaction_note="背景摘要失敗"))
+            return
+        self._line(f"⚠ 背景摘要失敗：{e.error}；到換手點時改為同步摘要", "yellow")
+        self._status_stale()
+
+    def _on_sidecar_waiting(self, e: ev.SidecarWaiting) -> None:
+        if e.agent != "lead":
+            if self.card_sink is not None and (parent := self._agent_card(e.agent)) is not None:
+                self._set_card(replace(parent, compaction_note="等待背景摘要..."))
+            return
+        self.ui_store.update(lambda s: _doing(s, "等待背景摘要完成", self._clock()))
+        self._line(f"· 上下文約 {fmt_k(e.tokens_before)} tokens，等待背景摘要完成…", "#a78bfa")
+
+    def _on_hook_ran(self, e: ev.HookRan) -> None:
+        who = f"{e.event} hook {e.name if len(e.name) <= 40 else e.name[:39] + '…'}"
+        if e.blocked:
+            self._line(f"· {who} 阻擋：{e.reason}", "yellow")
+        elif e.error:
+            self._line(f"· {who} 失敗：{e.error}", "red dim")
+        elif e.additional_context:
+            self._line(f"· {who} 加入上下文（{len(e.additional_context)} 字）", "dim")
+
+    def _on_task_changed(self, e: ev.TaskChanged) -> None:
+        icon = self._g({
+            "pending": "○",
+            "in_progress": "✱",
+            "completed": "✓",
+            "blocked": "⊘",
+            "cancelled": "×",
+            "needs_attention": "!",
+        }.get(e.status, "?"))
+        verb = "新增任務" if e.action == "created" else "任務"
+        owner = f"（{e.owner}）" if e.owner and e.status == "in_progress" else ""
+        task_style = {
+            "completed": "#34d399",
+            "in_progress": "#c084fc",
+            "blocked": "#fbbf24",
+            "cancelled": "#64748b",
+            "needs_attention": "#fbbf24",
+        }.get(e.status, "#94a3b8")
+        self._line(f"· {self._prefix(e.agent)}{verb} {icon} #{e.task_id} {e.subject}{owner}", task_style)
+        if self.console.is_terminal:
+            self.print_status(inline=True)
+
+    def _on_subagent_spawned(self, e: ev.SubagentSpawned) -> None:
+        if self.card_sink is not None:
             self._last_read_card_id = None
             self.end_stream()
             existing_id = self._card_id_by_call_id.get(e.tool_call_id) if e.tool_call_id else None
@@ -1943,98 +1964,148 @@ class Renderer:
             self._set_card(card)
             if self.on_status_stale is not None:
                 self.on_status_stale()
-        elif isinstance(e, ev.SubagentBackgrounded) and self.card_sink is not None:
-            name = e.name or self._agent_name_by_call_id.get(e.tool_call_id, "")
-            card = self._agent_card(name) if name else None
-            if card is not None and not card.background:
-                self._set_card(replace(card, background=True))
-            if self.on_status_stale is not None:
-                self.on_status_stale()
-        elif isinstance(e, ev.SubagentFinished) and self.card_sink is not None and self._agent_card(e.name) is not None:
+            return
+        self._line(f"· {self._prefix(e.agent)}派出子 agent {e.title or e.name}：{e.description}", "magenta")
+
+    def _on_subagent_backgrounded(self, e: ev.SubagentBackgrounded) -> None:
+        if self.card_sink is None:
+            return
+        name = e.name or self._agent_name_by_call_id.get(e.tool_call_id, "")
+        card = self._agent_card(name) if name else None
+        if card is not None and not card.background:
+            self._set_card(replace(card, background=True))
+        if self.on_status_stale is not None:
+            self.on_status_stale()
+
+    def _on_subagent_finished(self, e: ev.SubagentFinished) -> None:
+        if self.card_sink is not None and self._agent_card(e.name) is not None:
             self._finish_agent_card(e)
             if self.on_status_stale is not None:
                 self.on_status_stale()
-        elif isinstance(e, ev.SubagentSpawned):
-            self._line(f"· {self._prefix(e.agent)}派出子 agent {e.title or e.name}：{e.description}", "magenta")
-        elif isinstance(e, ev.SubagentFinished):
-            preview = e.result_preview.replace("\n", " ")[:80]
-            meta = [e.stop_reason, f"{e.turns} 輪"]
-            if e.tool_calls:
-                meta.append(f"{e.tool_calls} 次工具")
+            return
+        preview = e.result_preview.replace("\n", " ")[:80]
+        meta = [e.stop_reason, f"{e.turns} 輪"]
+        if e.tool_calls:
+            meta.append(f"{e.tool_calls} 次工具")
+        if e.prompt_tokens or e.completion_tokens:
+            meta.append(f"{fmt_k(e.prompt_tokens)} in / {fmt_k(e.completion_tokens)} out")
+        if e.cost_usd is not None:
+            meta.append(format_cost_usd(e.cost_usd))
+        if e.duration_s:
+            meta.append(fmt_s(e.duration_s))
+        if e.stopped_jobs:
+            meta.append(f"停掉背景任務 {', '.join(e.stopped_jobs)}")
+        prefix = "背景子 agent" if e.background else "子 agent"
+        desc = f"（{e.description}）" if e.description else ""
+        tail = f"：{preview}" if preview else ""
+        self._line(f"· {prefix} {e.title or e.name}{desc} 結束（{' · '.join(meta)}）{tail}", "magenta dim")
+        if self.on_status_stale is not None:
+            self.on_status_stale()
+
+    def _on_worktree_created(self, e: ev.WorktreeCreated) -> None:
+        self._line(f"· {self._prefix(e.agent)}建立 worktree：任務 #{e.task_id} → {e.path}（{e.branch}）", "cyan")
+
+    def _on_worktree_removed(self, e: ev.WorktreeRemoved) -> None:
+        what = "已合併並刪除" if e.merged else "已刪除"
+        self._line(f"· 任務 #{e.task_id} 的 worktree {what}（分支 {e.branch} 保留）", "cyan dim")
+
+    def _on_model_retry(self, e: ev.ModelRetry) -> None:
+        label = f"{self._prefix(e.agent)}{format_model_retry(e)}"
+        now = self._clock()
+        retry_until = (now + e.delay_s) if e.delay_s > 0 else None
+        self.ui_store.update(lambda s: _doing(s, label, now, retry_until=retry_until))
+        if self.card_sink is None:
+            interactive = self.console.is_terminal and not self.console.stderr and self.answer_console is None
+            suffix = "（按 Esc 取消）" if interactive else ""
+            self._line(f"· {label}{suffix}", "yellow")
+        if self.console.is_terminal:
+            self.print_status(inline=True)
+
+    def _on_stream_restart(self, _e: ev.StreamRestart) -> None:
+        self._line("· 上面這段回覆不完整，已作廢", "dim")
+        self.ui_store.update(lambda s: _doing(s, "重送中", self._clock()))
+
+    def _on_steering_injected(self, e: ev.SteeringInjected) -> None:
+        preview = e.text.replace("\n", " ")[:80]
+        self._line(f"· 已注入你的中途指示：{preview}", "cyan")
+
+    def _on_notice(self, e: ev.Notice) -> None:
+        if _is_diagnostic_warning(e.text):
+            self._last_read_card_id = None
+            self.end_stream()
+            self.console.print(diagnostic_warning(e.text, console=self.console), soft_wrap=True)
+        else:
+            self._line(f"· {e.text}", "dim")
+
+    def _on_turn_start(self, _e: ev.TurnStart) -> None:
+        self._last_read_card_id = None
+        self.ui_store.update(lambda s: _doing(s, "處理中", self._clock()))
+
+    def _on_turn_end(self, e: ev.TurnEnd) -> None:
+        if self.show_turn_telemetry:
+            bits = []
             if e.prompt_tokens or e.completion_tokens:
-                meta.append(f"{fmt_k(e.prompt_tokens)} in / {fmt_k(e.completion_tokens)} out")
-            if e.cost_usd is not None:
-                meta.append(format_cost_usd(e.cost_usd))
-            if e.duration_s:
-                meta.append(fmt_s(e.duration_s))
-            if e.stopped_jobs:
-                meta.append(f"停掉背景任務 {', '.join(e.stopped_jobs)}")
-            prefix = "背景子 agent" if e.background else "子 agent"
-            desc = f"（{e.description}）" if e.description else ""
-            tail = f"：{preview}" if preview else ""
-            self._line(f"· {prefix} {e.title or e.name}{desc} 結束（{' · '.join(meta)}）{tail}", "magenta dim")
-            if self.on_status_stale is not None:
-                self.on_status_stale()
-        elif isinstance(e, ev.WorktreeCreated):
-            self._line(f"· {self._prefix(e.agent)}建立 worktree：任務 #{e.task_id} → {e.path}（{e.branch}）", "cyan")
-        elif isinstance(e, ev.WorktreeRemoved):
-            what = "已合併並刪除" if e.merged else "已刪除"
-            self._line(f"· 任務 #{e.task_id} 的 worktree {what}（分支 {e.branch} 保留）", "cyan dim")
-        elif isinstance(e, ev.ModelRetry):
-            label = f"{self._prefix(e.agent)}{format_model_retry(e)}"
-            now = self._clock()
-            retry_until = (now + e.delay_s) if e.delay_s > 0 else None
-            update(lambda s: _doing(s, label, now, retry_until=retry_until))
-            if self.card_sink is None:
-                interactive = self.console.is_terminal and not self.console.stderr and self.answer_console is None
-                suffix = "（按 Esc 取消）" if interactive else ""
-                self._line(f"· {label}{suffix}", "yellow")
-            if self.console.is_terminal:
-                self.print_status(inline=True)
-        elif isinstance(e, ev.StreamRestart):
-            self._line("· 上面這段回覆不完整，已作廢", "dim")
-            update(lambda s: _doing(s, "重送中", self._clock()))
-        elif isinstance(e, ev.SteeringInjected):
-            preview = e.text.replace("\n", " ")[:80]
-            self._line(f"· 已注入你的中途指示：{preview}", "cyan")
-        elif isinstance(e, ev.Notice):
-            if _is_diagnostic_warning(e.text):
-                self._last_read_card_id = None
+                bits.append(f"{fmt_k(e.prompt_tokens)} in / {fmt_k(e.completion_tokens)} out")
+            if e.tool_calls:
+                bits.append(f"{e.tool_calls} 次工具")
+            dur = fmt_s(e.duration_s)
+            if dur:
+                bits.append(dur)
+            if bits:
                 self.end_stream()
-                self.console.print(diagnostic_warning(e.text, console=self.console), soft_wrap=True)
-            else:
-                self._line(f"· {e.text}", "dim")
-        elif isinstance(e, ev.TurnStart):
-            self._last_read_card_id = None
-            update(lambda s: _doing(s, "處理中", self._clock()))
-        elif isinstance(e, ev.TurnEnd):
-            if self.show_turn_telemetry:
-                bits = []
-                if e.prompt_tokens or e.completion_tokens:
-                    bits.append(f"{fmt_k(e.prompt_tokens)} in / {fmt_k(e.completion_tokens)} out")
-                if e.tool_calls:
-                    bits.append(f"{e.tool_calls} 次工具")
-                dur = fmt_s(e.duration_s)
-                if dur:
-                    bits.append(dur)
-                if bits:
-                    self.end_stream()
-                    tline = Text()
-                    tline.append(safe(self.console, f"{self._g('·')} "), style="#64748b")
-                    tline.append(f"第 {e.turn + 1} 輪", style="#818cf8")
-                    tline.append(safe(self.console, " · " + " · ".join(bits)), style="#64748b")
-                    self.console.print(tline, soft_wrap=True)
-            if self.console.is_terminal:
-                self.print_status(inline=True)
-        elif isinstance(e, ev.Error):
-            self._last_read_card_id = None
-            self.end_stream()
-            self._line(f"✗ {e.message}", "bold red")
-            self._line("· 已保留已收到的內容與輸入草稿，可直接重送或輸入新指示", "dim")
-        elif isinstance(e, ev.Done):
-            self._last_read_card_id = None
-            self.end_stream()
-            update(idle)
-            self._cancel_running_cards()
-            self._done_summary(e)
-            self.print_status(inline=self.console.is_terminal)
+                tline = Text()
+                tline.append(safe(self.console, f"{self._g('·')} "), style="#64748b")
+                tline.append(f"第 {e.turn + 1} 輪", style="#818cf8")
+                tline.append(safe(self.console, " · " + " · ".join(bits)), style="#64748b")
+                self.console.print(tline, soft_wrap=True)
+        if self.console.is_terminal:
+            self.print_status(inline=True)
+
+    def _on_error(self, e: ev.Error) -> None:
+        self._last_read_card_id = None
+        self.end_stream()
+        self._line(f"✗ {e.message}", "bold red")
+        self._line("· 已保留已收到的內容與輸入草稿，可直接重送或輸入新指示", "dim")
+
+    def _on_done(self, e: ev.Done) -> None:
+        self._last_read_card_id = None
+        self.end_stream()
+        self.ui_store.update(idle)
+        self._cancel_running_cards()
+        self._done_summary(e)
+        self.print_status(inline=self.console.is_terminal)
+
+
+_EVENT_HANDLERS: dict[type[ev.Event], Callable[[Renderer, Any], None]] = {
+    ev.ThinkingDelta: Renderer._on_thinking_delta,
+    ev.TextDelta: Renderer._on_text_delta,
+    ev.ToolCall: Renderer._on_tool_call,
+    ev.ToolResult: Renderer._on_tool_result,
+    ev.PermissionRequest: Renderer._on_permission_request,
+    ev.PermissionDecision: Renderer._on_permission_decision,
+    ev.ToolProgress: Renderer._on_tool_progress,
+    ev.RepetitionWarning: Renderer._on_repetition_warning,
+    ev.BackgroundJobDone: Renderer._on_background_job_done,
+    ev.MonitorEvent: Renderer._on_monitor_event,
+    ev.CompactionStarted: Renderer._on_compaction_started,
+    ev.CompactionDone: Renderer._on_compaction_done,
+    ev.SidecarStarted: Renderer._on_sidecar_started,
+    ev.SidecarReady: Renderer._on_sidecar_ready,
+    ev.SidecarFailed: Renderer._on_sidecar_failed,
+    ev.SidecarWaiting: Renderer._on_sidecar_waiting,
+    ev.HookRan: Renderer._on_hook_ran,
+    ev.TaskChanged: Renderer._on_task_changed,
+    ev.SubagentSpawned: Renderer._on_subagent_spawned,
+    ev.SubagentBackgrounded: Renderer._on_subagent_backgrounded,
+    ev.SubagentFinished: Renderer._on_subagent_finished,
+    ev.WorktreeCreated: Renderer._on_worktree_created,
+    ev.WorktreeRemoved: Renderer._on_worktree_removed,
+    ev.ModelRetry: Renderer._on_model_retry,
+    ev.StreamRestart: Renderer._on_stream_restart,
+    ev.SteeringInjected: Renderer._on_steering_injected,
+    ev.Notice: Renderer._on_notice,
+    ev.TurnStart: Renderer._on_turn_start,
+    ev.TurnEnd: Renderer._on_turn_end,
+    ev.Error: Renderer._on_error,
+    ev.Done: Renderer._on_done,
+}

@@ -7,14 +7,16 @@ import os
 import re
 import sys
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from ..config.defaults import int_constant
-from ..runtime import events as ev
-from ..runtime.trace import traced_when_in_judge_scope
-from ..tools.base import Tool
+from ..utils import events as ev
+from ..utils.stream_flags import traced_when_in_judge_scope
 from .client import ModelClient
 from .pool import ModelPool
+
+if TYPE_CHECKING:
+    from ..tools.base import Tool
 
 SYSTEM = """You are a permission classifier for a local coding agent. Decide whether ONE tool call should run.
 Answer with exactly one line, no other text:

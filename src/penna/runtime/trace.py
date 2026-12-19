@@ -108,12 +108,7 @@ _SAFE = re.compile(r"[^A-Za-z0-9_.-]+")
 _JUDGE: ContextVar[tuple[Any, str] | None] = ContextVar("trace_judge", default=None)
 
 
-def _has_running_loop() -> bool:
-    try:
-        asyncio.get_running_loop()
-        return True
-    except RuntimeError:
-        return False
+from ..utils.async_ops import has_running_loop as _has_running_loop
 
 
 def _flush_all_traces() -> None:
@@ -726,13 +721,22 @@ def traced(model: Any, session: Any, role: str, agent: str) -> Any:
 def judge_scope(session: Any, agent: str) -> Iterator[None]:
     """範圍內跑的權限判定與 hook，輔助模型呼叫都記進 session 的 trace，agent 欄位寫 agent。
     必須在協程裡使用（不要包在 async generator 的 yield 外面），reset 才會在同一個 context 裡跑。"""
+    from ..utils.stream_flags import JUDGE_WRAPPER
+
     token = _JUDGE.set((session, agent))
+    wrapper_token = JUDGE_WRAPPER.set(lambda m, r: traced(m, session, r, agent))
     try:
         yield
     finally:
+        JUDGE_WRAPPER.reset(wrapper_token)
         _JUDGE.reset(token)
 
 
 def traced_when_in_judge_scope(model: Any, role: str) -> Any:
     scope = _JUDGE.get()
     return traced(model, scope[0], role, scope[1]) if scope is not None else model
+
+
+from ..utils.observability import register_trace_factory as _register_trace_factory  # noqa: E402
+
+_register_trace_factory(Trace.for_session)

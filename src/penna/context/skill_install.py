@@ -129,12 +129,7 @@ def _is_link(path: Path) -> bool:
     return bool(tag) and tag == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", None)
 
 
-def _clear_readonly(func: Callable[..., Any], path: str,
-                    exc: BaseException | tuple[type[BaseException], BaseException, TracebackType | None]) -> None:
-    if func not in (os.unlink, os.remove, os.rmdir):
-        raise exc[1] if isinstance(exc, tuple) else exc
-    os.chmod(path, stat.S_IWRITE)
-    func(path)
+from ..utils.path_safety import clear_readonly as _clear_readonly
 
 
 def _remove(path: Path) -> None:

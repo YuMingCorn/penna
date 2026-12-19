@@ -22,6 +22,22 @@ _Avoid_: Hardcoded fallback model, role-specific pool, tier key
 A live network GET request to a **Model Node** that checks reachability and records actual latency in milliseconds or a failure reason.
 _Avoid_: Stubbed health check, zero-millisecond OK
 
+**Server Capabilities**:
+The static limits and supported features declared by a **Model Node**'s backend or provider, such as context window ceiling, maximum concurrency slots, and supported **Decoding Parameters**.
+_Avoid_: Engine config, persisted probe cache, runtime telemetry
+
+**Decoding Parameters**:
+The per-request generation controls configured on a **Model Node**, such as temperature, sampling cutoffs, penalties, output token limit, and reasoning effort.
+_Avoid_: Global model config, server flags
+
+**Observed State**:
+The ephemeral runtime status reported by a **Model Node** during operation, including live reachability, probe latency, free concurrency slots, and parameters dynamically rejected by the endpoint.
+_Avoid_: Static capabilities, persisted node config
+
+**Effective Configuration**:
+The reconciled runtime configuration actually applied to a **Model Node** request after clamping **Decoding Parameters** and resource overrides against **Server Capabilities** and **Observed State**, without mutating persisted user settings.
+_Avoid_: Effective parameters, written-back probe config
+
 ### Execution and monitoring
 
 **Task**:
@@ -129,6 +145,10 @@ _Avoid_: Per-token redraw, unthrottled render loop
 **Optimistic Clear**:
 A perceptually instant viewport reset that immediately clears the screen and restores cached initial chrome while offloading session archival and history teardown asynchronously without cold-restarting runtime services.
 _Avoid_: Synchronous clear, cold runtime re-init
+
+**Completion Menu**:
+The inline suggestion list anchored directly below the composer for `/` slash commands, **Skills**, and `@` file paths, separate from approval and question choice pickers.
+_Avoid_: Combobox, floating autocomplete popup, inline choice picker
 
 ### Context and reuse
 

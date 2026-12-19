@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import itertools
-import os
 import warnings
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -15,6 +14,7 @@ def playwright_available() -> bool:
     return importlib.util.find_spec("playwright") is not None
 
 from ..config.defaults import int_constant
+from ..config.primitives import env_raw
 from .base import Tool, ToolContext, ToolOutput, obj, resolve_path, truncate
 from .web import url_host
 
@@ -77,7 +77,7 @@ async def _close_quietly(*closers: Callable[[], Awaitable[None]]) -> None:
 class PlaywrightBackend:
     def __init__(self, headless: bool = True, executable_path: str | None = None):
         self.headless = headless
-        self.executable_path = executable_path or os.environ.get("PENNA_BROWSER_PATH") or None
+        self.executable_path = executable_path or env_raw("PENNA_BROWSER_PATH") or None
         self._pw = self._browser = self._page = None
         self._launching = asyncio.Lock()
         self.url = ""

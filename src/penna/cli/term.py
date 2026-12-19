@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-import os
 import re
 import sys
 from collections.abc import Iterable, Mapping
 from typing import Any
+
+from ..config.primitives import env_copy, env_raw
 
 BSU = "\x1b[?2026h"                 # begin synchronized update
 ESU = "\x1b[?2026l"                 # end synchronized update
@@ -15,7 +16,7 @@ _SYNC_REPLY = re.compile(r"\x1b\[\?2026;(\d)\$y\Z")
 
 
 def sync_override(value: str | None = None) -> bool | None:
-    value = (os.environ.get("PENNA_SYNC_OUTPUT") if value is None else value) or ""
+    value = (env_raw("PENNA_SYNC_OUTPUT") if value is None else value) or ""
     return {"1": True, "0": False}.get(value.strip())
 
 
@@ -84,7 +85,7 @@ REGIONAL_INDICATORS = range(0x1F1E6, 0x1F200)     # 國旗由兩個區域指示�
 def flag_cells(env: Mapping[str, str] | None = None, platform: str | None = None) -> int | None:
     """只有 Windows 上的 VS Code（經過 ConPTY）實測過：
     其他 Emoji 的寬度它和 prompt_toolkit 都一致，只有國旗不同。"""
-    env = os.environ if env is None else env
+    env = env_copy() if env is None else env
     value = env.get("PENNA_FLAG_WIDTH", "").strip()
     if value in ("2", "4"):
         return int(value)

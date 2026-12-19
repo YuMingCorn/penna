@@ -76,7 +76,7 @@ def test_full_screen_ui_sends_a_typed_line_to_the_model_and_shows_the_reply(tmp_
     with ScriptedModelServer([say("The scripted reply is rainbow.")]) as server:
         with start_tui(work, server) as term:
             term.send("hello model")
-            term.wait_for("> hello model", 10)
+            term.wait_for("❯ hello model", 10)
             term.send("\r")
             term.wait_for("The scripted reply is rainbow.", 30)
 

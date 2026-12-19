@@ -29,7 +29,7 @@ from ..context.precompute import (USER_MESSAGES_REBUILT_NOTE, Sidecar, SidecarSt
 from ..model.client import ModelHTTPError, bind_auxiliary_retry
 from ..model.pool import NoModelConfiguredError
 from ..runtime import events as ev
-from ..runtime.executor import _workdir_relative_path
+from ..runtime.executor import workdir_relative_path as _workdir_relative_path
 from ..runtime.hooks import HookOrigin
 from ..runtime.trace import traced
 from ..utils.redact import MIN_LITERAL_SECRET_CHARS, redact

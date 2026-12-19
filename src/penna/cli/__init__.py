@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 import sys
 import time
 
@@ -38,6 +37,8 @@ def main(argv=None) -> None:
     try:
         run(args, boot=boot)
     finally:
-        if os.environ.get("PENNA_PROFILE_STARTUP") == "1":
+        from ..config.primitives import env_raw
+
+        if env_raw("PENNA_PROFILE_STARTUP") == "1":
             boot.mark("exit")
             print(boot.report(), file=sys.__stderr__)

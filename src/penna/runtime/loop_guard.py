@@ -47,6 +47,13 @@ def _norm_pattern(pattern: Any) -> str:
 
 
 def _summarize_output(text: str, limit: int) -> str:
+    if limit <= 0:
+        return "...[truncated]" if text.strip() else ""
+    window = limit * 4 + 256
+    if len(text) > window:
+        prefix = " ".join(text[:window].split())
+        if len(prefix) > limit:
+            return f"{prefix[:limit]}...[truncated]"
     cleaned = " ".join(text.split())
     if len(cleaned) <= limit:
         return cleaned
@@ -130,7 +137,7 @@ def _merge_interval(existing: Sequence[tuple[int, int]], interval: tuple[int, in
     return merged
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class LoopGuardConfig:
     """Independent peelable toggles and optional numeric overrides for Tiered Loop Guard."""
 
@@ -164,7 +171,7 @@ class LoopGuardConfig:
         )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class LoopJudgeVerdict:
     """Validated structured verdict returned by the Tier 3 semantic loop judge."""
 
@@ -174,7 +181,7 @@ class LoopJudgeVerdict:
     suggested_pivot: str
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ToolCallFingerprint:
     tool_name: str
     normalized_args: str
@@ -185,7 +192,7 @@ class ToolCallFingerprint:
     target_path: str
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class StepDigest:
     step: int
     tool_name: str
@@ -200,7 +207,7 @@ class StepDigest:
     result_hash: str
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class LoopIntercept:
     tool_name: str
     repeat_count: int
@@ -211,7 +218,7 @@ class LoopIntercept:
     tier: str = "rule"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class LoopBreak:
     tool_name: str
     consecutive_intercepts: int
@@ -220,13 +227,13 @@ class LoopBreak:
     strategy_note: str
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class PermissionDenialAction:
     action: Literal["none", "escalate_ask", "stop"]
     notice: str = ""
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class CompactionBreak:
     consecutive_compactions: int
     should_stop: bool
@@ -400,6 +407,7 @@ class LoopGuard:
         self._seen_fingerprints: set[tuple[str, str, str]] = set()
         # (tool_name, args_hash) -> (initial_result_hash, initial_summary, norm_target_path)
         self._canonical_read_cache: dict[tuple[str, str], tuple[str, str, str]] = {}
+        self._last_norm: tuple[str, dict[str, Any], str, str] | None = None
 
         # Tier 2 state ledger
         self._read_intervals: dict[str, list[tuple[int, int]]] = {}
@@ -515,14 +523,23 @@ class LoopGuard:
             canonical["path"] = _norm_path(canonical["path"])
         return json.dumps(canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
 
+    def _norm_and_hash(self, tool_name: str, args: dict[str, Any]) -> tuple[str, str]:
+        cached = self._last_norm
+        if cached is not None and cached[0] == tool_name and cached[1] == args:
+            return cached[2], cached[3]
+        norm = self.normalize_args(args, tool_name)
+        args_hash = _sha256(norm)
+        if all(type(v) in (str, int, float, bool, type(None)) for v in args.values()):
+            self._last_norm = (tool_name, dict(args), norm, args_hash)
+        return norm, args_hash
+
     # ---- Tier 1: Deterministic rule checks -------------------------------------------------------
 
     def check_before_call(self, tool_name: str, args: dict[str, Any]) -> LoopIntercept | None:
         """Pure speculative Tier 1 check for identical repeats, repeated errors, and k=2..6 cycles."""
         if not self.config.rules:
             return None
-        norm = self.normalize_args(args, tool_name)
-        args_hash = _sha256(norm)
+        norm, args_hash = self._norm_and_hash(tool_name, args)
 
         # 1. Exact repeat in sliding window (using canonicalized Read dedup hashes)
         matches = [fp for fp in self._window if fp.tool_name == tool_name and fp.args_hash == args_hash]
@@ -1022,8 +1039,7 @@ class LoopGuard:
         self.consecutive_classifier_denials = 0
         self.consecutive_format_errors = 0
         self._step += 1
-        norm = self.normalize_args(args, tool_name)
-        args_hash = _sha256(norm)
+        norm, args_hash = self._norm_and_hash(tool_name, args)
         target_path = str(args.get("file_path") or args.get("path") or "").strip()
         norm_target = _norm_path(target_path) if target_path else ""
         summary = _summarize_output(output_text, self.cache_summary_chars)
@@ -1291,6 +1307,3 @@ class LoopGuard:
         self._has_run_llm_judge = False
         self.consecutive_classifier_denials = 0
         self.consecutive_format_errors = 0
-
-
-StuckDetector = LoopGuard

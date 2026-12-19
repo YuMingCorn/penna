@@ -82,10 +82,15 @@ def test_help_lists_the_slash_commands(tmp_path):
     with TuiModelServer([]) as server:
         with open_tui(tmp_path / "work", server) as term:
             run_command(term, "/help", "輸入框空白時離開", echo=False)      # the last line of the help text
-            screen = term.screen_text()
+            screens = [term.screen_text()]
+            for _ in range(3):
+                term.send("\x1b[5~")                                       # PageUp so commands above the fold are visible
+                time.sleep(0.15)
+                screens.append(term.screen_text())
+            combined = "\n".join(screens)
             for command in ("/clear", "/compact", "/theme", "/mode"):
-                assert command in screen, f"{command} is missing from /help\n{term.dump()}"
-            assert "Esc" in screen and "Ctrl-D" in screen
+                assert command in combined, f"{command} is missing from /help\n{term.dump()}"
+            assert "Esc" in combined and "Ctrl-D" in combined
 
 
 def test_bare_model_opens_the_keyboard_panel_probes_in_place_and_esc_closes_it(tmp_path):

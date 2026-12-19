@@ -378,13 +378,13 @@ async def test_excess_background_subagents_queue_in_background_instead_of_overfl
     events_out: list[ev.Event] = []
     tool = parent.scope.tools.get("Agent")
 
-    out1 = await tool.run({"description": "exp 1", "prompt": "EXP1 scan", "subagent_type": "Explore"}, _tool_ctx(parent, events_out, "c1"))
-    out2 = await tool.run({"description": "exp 2", "prompt": "EXP2 scan", "subagent_type": "Explore"}, _tool_ctx(parent, events_out, "c2"))
+    out1 = await tool.run({"description": "exp 1", "prompt": "EXP1 scan", "subagent_type": "Explore", "background": True}, _tool_ctx(parent, events_out, "c1"))
+    out2 = await tool.run({"description": "exp 2", "prompt": "EXP2 scan", "subagent_type": "Explore", "background": True}, _tool_ctx(parent, events_out, "c2"))
     await asyncio.wait_for(asyncio.gather(e1.wait(), e2.wait()), timeout=2.0)
 
-    # 3rd and 4th default-background spawns must NOT fail or suggest background=false; they queue cleanly in background
-    out3 = await tool.run({"description": "exp 3", "prompt": "EXP3 scan", "subagent_type": "Explore"}, _tool_ctx(parent, events_out, "c3"))
-    out4 = await tool.run({"description": "exp 4", "prompt": "EXP4 scan", "subagent_type": "Explore"}, _tool_ctx(parent, events_out, "c4"))
+    # 3rd and 4th background spawns must NOT fail or suggest background=false; they queue cleanly in background
+    out3 = await tool.run({"description": "exp 3", "prompt": "EXP3 scan", "subagent_type": "Explore", "background": True}, _tool_ctx(parent, events_out, "c3"))
+    out4 = await tool.run({"description": "exp 4", "prompt": "EXP4 scan", "subagent_type": "Explore", "background": True}, _tool_ctx(parent, events_out, "c4"))
 
     assert not out1.is_error and not out2.is_error
     assert not out3.is_error, out3.content
@@ -432,12 +432,12 @@ async def test_explicit_background_cap_error_never_suggests_foreground_overflow(
     events_out: list[ev.Event] = []
     tool = parent.scope.tools.get("Agent")
 
-    r1 = await tool.run({"description": "t1", "prompt": "T1", "subagent_type": "Explore"}, _tool_ctx(parent, events_out, "c1"))
-    r2 = await tool.run({"description": "t2", "prompt": "T2", "subagent_type": "Explore"}, _tool_ctx(parent, events_out, "c2"))
+    r1 = await tool.run({"description": "t1", "prompt": "T1", "subagent_type": "Explore", "background": True}, _tool_ctx(parent, events_out, "c1"))
+    r2 = await tool.run({"description": "t2", "prompt": "T2", "subagent_type": "Explore", "background": True}, _tool_ctx(parent, events_out, "c2"))
     await asyncio.wait_for(asyncio.gather(e1.wait(), e2.wait()), timeout=2.0)
     assert not r1.is_error and not r2.is_error
 
-    r3 = await tool.run({"description": "t3", "prompt": "T3", "subagent_type": "Explore"}, _tool_ctx(parent, events_out, "c3"))
+    r3 = await tool.run({"description": "t3", "prompt": "T3", "subagent_type": "Explore", "background": True}, _tool_ctx(parent, events_out, "c3"))
     assert r3.is_error
     assert "or run this subagent in the foreground" not in r3.content
     assert "Do not retry with background=false" in r3.content

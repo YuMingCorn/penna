@@ -152,10 +152,14 @@ def test_phase3_all_themes_expose_semantic_tokens_and_no_color_disables_ansi(
 
 
 def test_phase3_spinner_presets_validation_reduced_motion_and_config(monkeypatch: pytest.MonkeyPatch) -> None:
-    assert set(SPINNER_PRESETS) == {"star", "braille", "pulse", "ascii"}
+    assert set(SPINNER_PRESETS) == {"nib", "star", "braille", "pulse", "ascii"}
     assert THINKING_VISUAL_CHOICES == ("spinner", "minimal")
 
     # Ping-pong sequence expands without duplicating endpoints.
+    nib_pp = resolve_frames(SpinnerSpec(preset="nib", ping_pong=True))
+    assert nib_pp == ("·", "◇", "◈", "◆", "❖", "◆", "◈", "◇")
+    assert resolve_frames(SpinnerSpec()) == nib_pp
+    assert resolve_frames(SpinnerSpec(preset="nib", ping_pong=False)) == SPINNER_PRESETS["nib"]
     star_pp = resolve_frames(SpinnerSpec(preset="star", ping_pong=True))
     assert star_pp == ("·", "✢", "✳", "✶", "✻", "✽", "✻", "✶", "✳", "✢")
     assert resolve_frames(SpinnerSpec(preset="star", ping_pong=False)) == SPINNER_PRESETS["star"]
@@ -212,7 +216,7 @@ def test_phase3_spinner_presets_validation_reduced_motion_and_config(monkeypatch
 
     cfg = Config.from_env()
     assert cfg.thinking_visual == "spinner"
-    assert cfg.spinner_preset == "star"
+    assert cfg.spinner_preset == "nib"
     assert cfg.spinner_custom_frames == ""
     assert cfg.spinner_interval_ms == 100
     assert cfg.spinner_ping_pong is True
@@ -462,9 +466,24 @@ def test_phase3_composer_chevron_double_hairline_and_status_p3_ctrl_g() -> None:
     # Composer layout contains both top and bottom "─" Hairline Rule Windows bracketing input_area.
     from prompt_toolkit.layout.containers import to_container
 
-    body = screen.app.layout.container.content
+    target_input = to_container(screen.input_area)
+    root = screen.app.layout.container
+    body = getattr(root, "content", root)
     children = list(getattr(body, "children", ()))
-    input_idx = children.index(to_container(screen.input_area))
+    if target_input not in children:
+        # Walk nested containers so layout refactors (e.g. FloatContainer/HSplit wrapping) do not break the check.
+        stack = [root]
+        while stack:
+            node = stack.pop()
+            node_children = list(getattr(node, "children", ()))
+            if target_input in node_children:
+                children = node_children
+                break
+            inner = getattr(node, "content", None)
+            if inner is not None and inner is not node:
+                stack.append(inner)
+            stack.extend(node_children)
+    input_idx = children.index(target_input)
     top_rules = [i for i, w in enumerate(children[:input_idx]) if isinstance(w, Window) and w.char == "─"]
     bottom_rules = [i for i, w in enumerate(children[input_idx + 1:], start=input_idx + 1)
                     if isinstance(w, Window) and w.char == "─"]

@@ -7,18 +7,25 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Collection
+from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass, replace
+import json
+import math
 from typing import Any
 
 from prompt_toolkit.utils import get_cwidth
 
+from ..config.specs import SAMPLING_SPECS, mask_extra_body
 from ..context.config import LOCAL_PROVIDER, PROVIDER_NAMES, mask_api_key, mask_url_password, parse_token_count, \
     valid_env_name
+from ..model.capabilities import ServerCapabilities, capabilities_for_node
 from ..model.pool import MODEL_TIERS, normalize_tier
+from ..model.sampling import Sampling
 from .keymap import CURSOR_MARK, delete_selection, paste_as_one_line, selection_span
 from .panel import (DIM, ERROR, MUTED, NAV_CHAR_KEYS, OK, PICK_CHAR_KEYS, PROBING, WARN, Fragments, clip,
                     config_fingerprint, cursor_view, fit, probe_detail, probe_status, selected_view)
+from .slider import (CUSTOM_SENTINEL, SliderSpec, numeric_slider, preset_slider, render_slider_bar, slider_index,
+                     slider_value_label, step_slider)
 from .theme import current_theme
 
 TIERS = MODEL_TIERS
@@ -27,16 +34,76 @@ CTX_PRESETS = (("auto", 0), ("32k", 32 * 1024), ("64k", 64 * 1024), ("128k", 128
                ("1M", 1024 * 1024))
 CTX_CUSTOM = "custom"
 CTX_LABELS = (*(label for label, _ in CTX_PRESETS), CTX_CUSTOM)
+DECODING_TOGGLE = "decoding_toggle"
+TIMEOUT_KEY = "timeout_s"
+EXTRA_BODY_KEY = "extra_body"
+DECODING_PARAM_ORDER: tuple[str, ...] = (
+    "effort",
+    "temperature",
+    "top_p",
+    "min_p",
+    "presence_penalty",
+    "repetition_penalty",
+    "top_k",
+    "max_tokens",
+    "seed",
+)
 SCOPE_ROW = "scope"
 SCOPES = ("user", "project", "local")
 CHOICES: dict[str, tuple[str, ...]] = {"provider": PROVIDER_NAMES, "tier": TIERS, "auth_mode": AUTH_MODES,
-                                       "context_tokens": CTX_LABELS, SCOPE_ROW: SCOPES}
+                                       SCOPE_ROW: SCOPES}
+
+CTX_SLIDER = preset_slider(
+    tuple((n, label) for label, n in CTX_PRESETS),
+    allow_custom=True,
+    show_bar=True,
+)
+SLOTS_SLIDER = preset_slider(
+    ((None, "auto"), (1, "1"), (2, "2"), (3, "3"), (4, "4"), (6, "6"), (8, "8"), (12, "12"), (16, "16")),
+    allow_custom=True,
+    show_bar=False,
+)
+TEMP_SLIDER = numeric_slider(0.0, 2.0, 0.1, include_auto=True, show_bar=True)
+TOP_P_SLIDER = numeric_slider(0.0, 1.0, 0.05, include_auto=True, show_bar=True)
+MIN_P_SLIDER = numeric_slider(0.0, 1.0, 0.05, include_auto=True, show_bar=True)
+PRESENCE_PENALTY_SLIDER = numeric_slider(-2.0, 2.0, 0.1, include_auto=True, show_bar=True)
+REP_PENALTY_SLIDER = numeric_slider(0.8, 2.0, 0.05, include_auto=True, allow_custom=True, show_bar=True)
+TOP_K_SLIDER = preset_slider(
+    ((None, "auto"), (0, "0"), (10, "10"), (20, "20"), (40, "40"), (50, "50"), (80, "80"), (100, "100"), (150, "150"),
+     (200, "200")),
+    allow_custom=True,
+    show_bar=False,
+)
+MAX_TOKENS_SLIDER = preset_slider(
+    ((None, "auto"), (2048, "2k"), (4096, "4k"), (8192, "8k"), (16384, "16k"), (32768, "32k"), (65536, "64k")),
+    allow_custom=True,
+    show_bar=True,
+)
+TIMEOUT_SLIDER = preset_slider(
+    ((None, "auto"), (30.0, "30s"), (60.0, "60s"), (120.0, "120s"), (300.0, "300s"), (600.0, "600s")),
+    allow_custom=True,
+    show_bar=True,
+)
+STATIC_SLIDERS: dict[str, SliderSpec] = {
+    "context_tokens": CTX_SLIDER,
+    "slots": SLOTS_SLIDER,
+    "temperature": TEMP_SLIDER,
+    "top_p": TOP_P_SLIDER,
+    "min_p": MIN_P_SLIDER,
+    "presence_penalty": PRESENCE_PENALTY_SLIDER,
+    "repetition_penalty": REP_PENALTY_SLIDER,
+    "top_k": TOP_K_SLIDER,
+    "max_tokens": MAX_TOKENS_SLIDER,
+    TIMEOUT_KEY: TIMEOUT_SLIDER,
+}
+
 SAVE = "[儲存]"
 TEST_ACTION = "[測試]"
 TEMPLATE_ACTION = "[從範本填入…]"
 SECRET_DOT = "•"
 HINT_EDIT = "輸入後按 Enter 確認並退出 · Esc 放棄修改 · Ctrl+Shift+A 全選"
 HINT_PICK = "←/→ 或 h/l 選擇 · Enter 確認並退出 · Esc/q 取消"
+HINT_SLIDER = "←/→ 或 h/l 調整 · Enter 確認並退出 · Esc/q 取消"
 HINT_FORM = "↑/↓/j/k 移動 · Enter 進入編輯/選取 · t 範本 · Esc/q 返回"
 HINT_FORM_STANDALONE = "↑/↓/j/k 移動 · Enter 進入編輯/選取 · t 範本 · Esc/q 關閉"
 HINT_TEMPLATE = "↑/↓/j/k 選擇供應商範本 · Enter 套用範本 · Esc/q 返回表單"
@@ -48,14 +115,26 @@ PARAM_HELP = {
     "name": "節點名稱：/model use 和 /model route 用它來指定；不能有空白或冒號",
     "provider": "openai＝本機或 OpenAI 相容端點；anthropic、gemini、codex＝雲端原生 API",
     "base_url": "服務位址；雲端留空就用官方端點",
-    "model": "模型名稱；留空時本機自動偵測，雲端用供應商的預設模型",
+    "model": "模型名稱；若已探測到模型可用選單選取或選自訂…輸入，留空則自動偵測或用預設",
     "tier": "層級：tier1 主力優先節點、tier2 輕量／輔助溢流節點（舊稱 primary/fast/low 會自動轉換）",
-    "slots": "並行槽數（max_concurrency）：填大於等於 1 的整數，留空或 auto 表示自動（依探測或預設）",
+    "slots": "並行槽數（max_concurrency）：按 Enter 用步進器選擇或自訂，auto 表示自動",
     SCOPE_ROW: "寫入哪一層：user 是 ~/.penna/settings.json（每個專案都用得到，預設）；project 是專案共用；local 只在這台機器的這個專案",
     "auth_mode": "金鑰來源：env 從環境變數讀（建議）、api_key 直接給金鑰（只存進 ~/.penna/.env，設定檔只記變數名稱）、none 不需要金鑰",
     "api_key_env": "放金鑰的環境變數名稱（例如 OPENAI_API_KEY），不是金鑰本身",
     "api_key": "金鑰本身；只會存進 ~/.penna/.env 的 PENNA_KEY_<節點名稱>，不進任何設定檔，畫面上只顯示遮罩",
-    "context_tokens": "上下文視窗：按 Enter 選取預設值；選 custom 後按 Enter 直接輸入 tokens 數（例如 200k）",
+    "context_tokens": "上下文視窗：按 Enter 用滑桿選取預設值；選自訂…後可直接輸入 tokens 數（例如 200k）",
+    DECODING_TOGGLE: "按 Enter 展開或收合此節點支援的解碼參數覆寫（auto 不寫入設定檔）",
+    "effort": "推論程度：auto 由模型預設，依供應商與模型支援層級提供滑桿",
+    "temperature": "取樣溫度（0.0–2.0）：auto 使用伺服器預設",
+    "top_p": "nucleus 取樣機率門檻（0.0–1.0）：auto 使用伺服器預設",
+    "min_p": "相對最高機率的最小機率門檻（0.0–1.0）：auto 使用伺服器預設",
+    "presence_penalty": "已出現 token 的懲罰（-2.0–2.0）：auto 使用伺服器預設",
+    "repetition_penalty": "重複 token 的乘法懲罰（1＝不懲罰）：auto 使用伺服器預設，可選自訂…輸入",
+    "top_k": "只從機率最高的 k 個 token 取樣（0＝停用）：auto 使用伺服器預設",
+    "max_tokens": "單次回覆最大輸出 token 數：auto 使用伺服器預設",
+    "seed": "取樣亂數種子（整數）：留空或 auto 表示不固定",
+    TIMEOUT_KEY: "單次請求逾時秒數：auto 使用預設",
+    EXTRA_BODY_KEY: "原樣附加的 JSON 物件（例如 {\"mirostat\": 2}）：留空表示不附加",
     TEST_ACTION: "按 Enter 先探測目前表單設定的連線與可用模型（不寫入磁碟）",
     SAVE: "按 Enter 驗證並立即原子儲存這個節點；同名的節點會被取代",
     TEMPLATE_ACTION: "選用常見供應商範本快速填入欄位（Ollama、vLLM、Anthropic、Gemini、OpenAI/Codex）",
@@ -153,7 +232,7 @@ PROVIDER_TEMPLATES: tuple[ProviderTemplate, ...] = (
 
 @dataclass
 class NodeDraft:
-    """面板上正在編輯的節點。base 是既有節點的原設定：面板沒列出的欄位（engine、timeout…）儲存時照舊保留。"""
+    """面板上正在編輯的節點。base 是既有節點的原設定：面板沒列出的欄位（engine…）儲存時照舊保留。"""
     name: str = ""
     provider: str = LOCAL_PROVIDER
     base_url: str = ""
@@ -165,6 +244,18 @@ class NodeDraft:
     context_tokens: int = 0
     custom_ctx: bool = False
     max_concurrency: int | None = None
+    decoding_expanded: bool = False
+    timeout_s: float | None = None
+    effort: str | None = None
+    temperature: float | None = None
+    top_p: float | None = None
+    top_k: int | None = None
+    min_p: float | None = None
+    presence_penalty: float | None = None
+    repetition_penalty: float | None = None
+    max_tokens: int | None = None
+    seed: int | None = None
+    extra_body: str = ""
     base: Any = None
 
     def __post_init__(self) -> None:
@@ -211,6 +302,43 @@ def apply_template(draft: NodeDraft, template: ProviderTemplate, *, existing: Co
     )
 
 
+def _node_dialect(d: NodeDraft) -> str:
+    raw = getattr(d.base, "engine", "") if d.base is not None else ""
+    text = str(raw or "").strip().lower()
+    return text if text and text != "auto" else "generic"
+
+
+def _fmt_default(value: Any) -> str:
+    if isinstance(value, float):
+        text = f"{value:.6f}".rstrip("0").rstrip(".")
+        return "0" if text == "-0" else text
+    return str(value)
+
+
+def _override_count(d: NodeDraft) -> int:
+    count = sum(1 for k in DECODING_PARAM_ORDER if getattr(d, k) is not None)
+    if d.timeout_s is not None:
+        count += 1
+    if d.extra_body.strip():
+        count += 1
+    return count
+
+
+def _decoding_summary(d: NodeDraft, caps: ServerCapabilities) -> tuple[str, str]:
+    n = _override_count(d)
+    if d.decoding_expanded:
+        text = f"已自訂 {n} 項 · 按 Enter 收合" if n else "auto · 按 Enter 收合"
+        return text, DIM
+    if n:
+        return f"已自訂 {n} 項", ""
+    if "temperature" in caps.server_defaults:
+        return f"auto（伺服器預設：temp={_fmt_default(caps.server_defaults['temperature'])}）", DIM
+    for k in DECODING_PARAM_ORDER:
+        if k in caps.supported_decoding_params and k in caps.server_defaults:
+            return f"auto（伺服器預設：{k}={_fmt_default(caps.server_defaults[k])}）", DIM
+    return "auto", DIM
+
+
 def draft_from_node(cfg: Any) -> NodeDraft:
     literal = mask_api_key(getattr(cfg, "api_key", "")) != ""
     env = getattr(cfg, "api_key_env", "") or ""
@@ -218,6 +346,33 @@ def draft_from_node(cfg: Any) -> NodeDraft:
     ctx = int(getattr(cfg, "context_tokens", 0) or 0)
     raw_slots = getattr(cfg, "max_concurrency", None)
     slots = int(raw_slots) if isinstance(raw_slots, int) and not isinstance(raw_slots, bool) and raw_slots >= 1 else None
+    raw_timeout = getattr(cfg, "timeout_s", None)
+    timeout_s = (
+        float(raw_timeout)
+        if isinstance(raw_timeout, (int, float)) and not isinstance(raw_timeout, bool)
+        and math.isfinite(raw_timeout) and raw_timeout > 0
+        else None
+    )
+    sampling = getattr(cfg, "sampling", None)
+    raw_extra = getattr(sampling, "extra_body", None) if sampling is not None else None
+    extra_body = (
+        json.dumps(dict(raw_extra), ensure_ascii=False, sort_keys=True)
+        if isinstance(raw_extra, Mapping) and raw_extra
+        else ""
+    )
+    # ModelNodeConfig stores loaded JSON temperature in cfg.temperature (default 0.0)
+    # and strips sampling.temperature to None; only non-zero cfg.temperature or explicit
+    # sampling.temperature counts as a user override.
+    raw_temp = getattr(sampling, "temperature", None) if sampling is not None else None
+    if raw_temp is None:
+        cfg_temp = getattr(cfg, "temperature", 0.0)
+        if (
+            isinstance(cfg_temp, (int, float))
+            and not isinstance(cfg_temp, bool)
+            and math.isfinite(cfg_temp)
+            and cfg_temp != 0.0
+        ):
+            raw_temp = float(cfg_temp)
     return NodeDraft(
         name=cfg.name,
         provider=cfg.provider,
@@ -230,6 +385,18 @@ def draft_from_node(cfg: Any) -> NodeDraft:
         context_tokens=ctx,
         custom_ctx=ctx not in dict(CTX_PRESETS).values(),
         max_concurrency=slots,
+        decoding_expanded=False,
+        timeout_s=timeout_s,
+        effort=getattr(sampling, "effort", None) if sampling is not None else None,
+        temperature=float(raw_temp) if raw_temp is not None else None,
+        top_p=getattr(sampling, "top_p", None) if sampling is not None else None,
+        top_k=getattr(sampling, "top_k", None) if sampling is not None else None,
+        min_p=getattr(sampling, "min_p", None) if sampling is not None else None,
+        presence_penalty=getattr(sampling, "presence_penalty", None) if sampling is not None else None,
+        repetition_penalty=getattr(sampling, "repetition_penalty", None) if sampling is not None else None,
+        max_tokens=getattr(sampling, "max_tokens", None) if sampling is not None else None,
+        seed=getattr(sampling, "seed", None) if sampling is not None else None,
+        extra_body=extra_body,
         base=cfg,
     )
 
@@ -240,7 +407,7 @@ def ctx_label(d: NodeDraft) -> str:
     return next((label for label, n in CTX_PRESETS if n == d.context_tokens), CTX_CUSTOM)
 
 
-def param_keys(d: NodeDraft) -> list[str]:
+def param_keys(d: NodeDraft, capabilities: ServerCapabilities | None = None) -> list[str]:
     keys = ["name", "provider", "base_url", "model", "tier", "auth_mode"]
     if d.auth_mode == "env":
         keys.append("api_key_env")
@@ -248,6 +415,16 @@ def param_keys(d: NodeDraft) -> list[str]:
         keys.append("api_key")
     keys.append("context_tokens")
     keys.append("slots")
+    keys.append(DECODING_TOGGLE)
+    if d.decoding_expanded:
+        caps = capabilities if capabilities is not None else capabilities_for_node(
+            d.provider, dialect=_node_dialect(d), model_name=d.model,
+        )
+        for k in DECODING_PARAM_ORDER:
+            if k in caps.supported_decoding_params and (k != "effort" or caps.effort_levels):
+                keys.append(k)
+        keys.append(TIMEOUT_KEY)
+        keys.append(EXTRA_BODY_KEY)
     return keys
 
 
@@ -263,6 +440,90 @@ def parse_slots(raw: str) -> tuple[bool, int | None]:
     if n < 1:
         return False, None
     return True, n
+
+
+def _parse_max_tokens(raw: str) -> tuple[bool, int | None]:
+    text = raw.strip().lower()
+    if text in ("", "auto", "-"):
+        return True, None
+    mult = 1
+    if text.endswith("k"):
+        mult, text = 1024, text[:-1].strip()
+    elif text.endswith("m"):
+        mult, text = 1024 * 1024, text[:-1].strip()
+    try:
+        n = float(text) * mult if "." in text else int(text) * mult
+    except ValueError:
+        return False, None
+    if isinstance(n, float):
+        if not math.isfinite(n) or not n.is_integer():
+            return False, None
+        n = int(n)
+    if n < 1:
+        return False, None
+    return True, n
+
+
+def _parse_optional_int(raw: str, *, min_value: int | None = None) -> tuple[bool, int | None]:
+    text = raw.strip().lower()
+    if text in ("", "auto", "-"):
+        return True, None
+    try:
+        n = int(text)
+    except ValueError:
+        return False, None
+    if min_value is not None and n < min_value:
+        return False, None
+    return True, n
+
+
+def _parse_optional_float(
+    raw: str,
+    *,
+    min_value: float | None = None,
+    max_value: float | None = None,
+    positive_only: bool = False,
+    strip_suffix: str = "",
+) -> tuple[bool, float | None]:
+    text = raw.strip().lower()
+    if strip_suffix and text.endswith(strip_suffix):
+        text = text[:-len(strip_suffix)].strip()
+    if text in ("", "auto", "-"):
+        return True, None
+    try:
+        val = float(text)
+    except ValueError:
+        return False, None
+    if not math.isfinite(val):
+        return False, None
+    if positive_only and val <= 0:
+        return False, None
+    if min_value is not None and val < min_value:
+        return False, None
+    if max_value is not None and val > max_value:
+        return False, None
+    return True, val
+
+
+def _parse_extra_body(raw: str) -> tuple[bool, dict[str, Any] | None]:
+    text = raw.strip()
+    if not text:
+        return True, None
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        return False, None
+    if not isinstance(parsed, dict):
+        return False, None
+    return True, parsed
+
+
+def _format_tokens_short(n: int) -> str:
+    if n >= 1024 * 1024 and n % (1024 * 1024) == 0:
+        return f"{n // (1024 * 1024)}M"
+    if n >= 1024 and n % 1024 == 0:
+        return f"{n // 1024}k"
+    return f"{n:,}"
 
 
 def build_node_config(d: NodeDraft) -> tuple[Any, str, str]:
@@ -283,6 +544,29 @@ def build_node_config(d: NodeDraft) -> tuple[Any, str, str]:
         isinstance(d.max_concurrency, bool) or not isinstance(d.max_concurrency, int) or d.max_concurrency < 1
     ):
         return None, "slots 必須是大於等於 1 的整數，或留空 / auto 表示自動", "slots"
+    if d.timeout_s is not None and (
+        isinstance(d.timeout_s, bool)
+        or not isinstance(d.timeout_s, (int, float))
+        or not math.isfinite(d.timeout_s)
+        or d.timeout_s <= 0
+    ):
+        return None, "timeout_s 必須是大於 0 的秒數，或 auto", TIMEOUT_KEY
+    ok_extra, parsed_extra = _parse_extra_body(d.extra_body)
+    if not ok_extra:
+        return None, "extra_body 必須是 JSON 物件（例如 {\"mirostat\": 2}）", EXTRA_BODY_KEY
+    sampling_kwargs: dict[str, Any] = {}
+    for k in DECODING_PARAM_ORDER:
+        val = getattr(d, k)
+        if val is None:
+            continue
+        try:
+            sampling_kwargs[k] = SAMPLING_SPECS[k].coerce(val)
+        except ValueError as exc:
+            return None, f"{k} 無效：{exc}", k
+    if parsed_extra:
+        sampling_kwargs["extra_body"] = parsed_extra
+    sampling = Sampling(**sampling_kwargs)
+    temp_float = float(sampling_kwargs["temperature"]) if "temperature" in sampling_kwargs else 0.0
     fields: dict[str, Any] = {
         "name": d.name,
         "provider": d.provider,
@@ -293,6 +577,9 @@ def build_node_config(d: NodeDraft) -> tuple[Any, str, str]:
         "api_key": d.api_key if d.auth_mode == "api_key" else "local",
         "context_tokens": d.context_tokens,
         "max_concurrency": d.max_concurrency,
+        "timeout_s": float(d.timeout_s) if d.timeout_s is not None else None,
+        "temperature": temp_float,
+        "sampling": sampling,
     }
     cfg = replace(d.base, **fields) if d.base is not None else ModelNodeConfig(**fields)
     return cfg, "", ""
@@ -323,7 +610,14 @@ def _render_edit_fragments(field: Any, editing_key: str, width: int) -> Fragment
             ("", " " * max(0, width - used))]
 
 
-def _shown_param(d: NodeDraft, key: str, existing: set[str], *, original_name: str = "") -> tuple[str, str]:
+def _shown_param(
+    d: NodeDraft,
+    key: str,
+    existing: set[str],
+    *,
+    original_name: str = "",
+    probed_models: tuple[str, ...] = (),
+) -> tuple[str, str]:
     cloud = d.provider != LOCAL_PROVIDER
     if key == "name":
         if not d.name:
@@ -340,7 +634,10 @@ def _shown_param(d: NodeDraft, key: str, existing: set[str], *, original_name: s
     if key == "model":
         if d.model:
             return d.model, ""
-        return (f"(預設 {_provider_hint(d.provider, 'default_model')})" if cloud else "(自動偵測)"), DIM
+        base_text = f"(預設 {_provider_hint(d.provider, 'default_model')})" if cloud else "(自動偵測)"
+        if probed_models:
+            return f"{base_text} · 可選 {len(probed_models)} 個", DIM
+        return base_text, DIM
     if key == "api_key_env":
         if d.api_key_env:
             return d.api_key_env, ""
@@ -348,8 +645,15 @@ def _shown_param(d: NodeDraft, key: str, existing: set[str], *, original_name: s
         return (f"(預設 {names})" if names else "(必填)"), DIM if names else ERROR
     if key == "api_key":
         return (mask_api_key(d.api_key), "") if d.api_key else ("(必填，按 Enter 輸入)", ERROR)
-    if key == "slots":
-        return (str(d.max_concurrency), "") if d.max_concurrency is not None else ("(auto)", DIM)
+    if key == "seed":
+        return (str(d.seed), "") if d.seed is not None else ("auto", DIM)
+    if key == EXTRA_BODY_KEY:
+        if not d.extra_body.strip():
+            return "(無)", DIM
+        ok, parsed = _parse_extra_body(d.extra_body)
+        if ok and parsed is not None:
+            return json.dumps(mask_extra_body(parsed), ensure_ascii=False, sort_keys=True), ""
+        return d.extra_body, ERROR
     return str(getattr(d, key, "")), ""
 
 
@@ -358,7 +662,8 @@ class NodeForm:
 
     - 內嵌於 SettingsPanel Models 分頁時（scope=""），[儲存] 驗證後立即原子儲存至 target_scope 並返回。
     - 獨立開啟於 /model add 時（scope 非空），提供可編輯的寫入範圍列並在 [儲存] 後關閉回傳 result。
-    - 文字與選項欄位皆採兩段式 Enter：Enter 進入編輯或選取模式，再按 Enter 確認並退出，Esc 取消還原。
+    - 文字與選項欄位皆採兩段式 Enter：Enter 進入編輯／滑桿／選取模式，再按 Enter 確認並退出，Esc 取消還原。
+    - 支援由 ServerCapabilities 驅動的可摺疊「解碼參數」區段，絕不把探測預設值寫回 ModelNodeConfig。
     - 提供儲存前 [測試] 非同步探測與髒表單離開確認（y 放棄、n/Enter/Esc 繼續編輯）。
     """
 
@@ -377,12 +682,20 @@ class NodeForm:
         probe_config: ProbeConfig | None = None,
         loop: asyncio.AbstractEventLoop | None = None,
         redraw: Callable[[], None] | None = None,
+        capabilities: ServerCapabilities | None = None,
+        probed_models: tuple[str, ...] = (),
     ) -> None:
         from prompt_toolkit.buffer import Buffer
 
         self.draft = replace(draft) if draft is not None else blank_node_draft()
         self.draft.tier = normalize_tier(self.draft.tier)
         self._initial_draft = replace(self.draft)
+        self._capabilities = capabilities
+        self._probed_models = (
+            tuple(probed_models)
+            if probed_models
+            else (tuple(capabilities.probed_models) if capabilities is not None else ())
+        )
         self.mode = mode
         self.original_name = original_name
         self.existing = set(existing)
@@ -401,6 +714,7 @@ class NodeForm:
         self.editing = False
         self.editing_key = ""
         self.picking_choice: tuple[str, int] | None = None
+        self.picking_slider: tuple[str, int] | None = None
         self.picking_template = False
         self.template_cursor = 0
         self.confirm_discard = False
@@ -420,7 +734,62 @@ class NodeForm:
 
     @property
     def is_dirty(self) -> bool:
-        return self.draft != self._initial_draft or self.scope != self._initial_scope
+        return (
+            replace(self.draft, decoding_expanded=False) != replace(self._initial_draft, decoding_expanded=False)
+            or self.scope != self._initial_scope
+        )
+
+    def _effective_capabilities(self) -> ServerCapabilities:
+        if (
+            self._capabilities is not None
+            and self.draft.provider == self._initial_draft.provider
+            and self.draft.model == self._initial_draft.model
+        ):
+            return self._capabilities
+        return capabilities_for_node(
+            self.draft.provider,
+            dialect=_node_dialect(self.draft),
+            model_name=self.draft.model,
+        )
+
+    def _effective_probed_models(self) -> tuple[str, ...]:
+        if (
+            self.draft.provider == self._initial_draft.provider
+            and self.draft.base_url == self._initial_draft.base_url
+        ):
+            return self._probed_models
+        return ()
+
+    def _slider_spec(self, key: str) -> SliderSpec | None:
+        if key == "model":
+            models = self._effective_probed_models()
+            if not models:
+                return None
+            return preset_slider(tuple((m, m) for m in models), allow_custom=True, show_bar=False)
+        if key == "effort":
+            levels = self._effective_capabilities().effort_levels
+            if not levels:
+                return None
+            return preset_slider(((None, "auto"), *((lvl, lvl) for lvl in levels)), show_bar=True)
+        return STATIC_SLIDERS.get(key)
+
+    def _slider_current(self, key: str) -> Any:
+        if key == "slots":
+            return self.draft.max_concurrency
+        if key == "context_tokens":
+            return self.draft.context_tokens
+        return getattr(self.draft, key)
+
+    def _slider_start_index(self, key: str, spec: SliderSpec) -> int:
+        if key == "model":
+            if not self.draft.model:
+                return 0
+            if self.draft.model in spec.stops:
+                return spec.stops.index(self.draft.model)
+            return len(spec.stops) - 1
+        if key == "context_tokens" and self.draft.custom_ctx:
+            return len(spec.stops) - 1
+        return slider_index(spec, self._slider_current(key))
 
     def cancel_probe(self) -> None:
         self._probe_gen += 1
@@ -432,7 +801,9 @@ class NodeForm:
                 pass
 
     def _keys(self) -> list[str]:
-        return param_keys(self.draft) + ([SCOPE_ROW] if self.scope else [])
+        return param_keys(self.draft, capabilities=self._effective_capabilities()) + (
+            [SCOPE_ROW] if self.scope else []
+        )
 
     def _submit_label(self) -> str:
         return SAVE
@@ -469,6 +840,9 @@ class NodeForm:
             return
         if self.editing:
             self._handle_edit(key)
+            return
+        if self.picking_slider is not None:
+            self._handle_slider_pick(key)
             return
         if self.picking_choice is not None:
             self._handle_choice_pick(key)
@@ -513,6 +887,14 @@ class NodeForm:
                 self.cancelled = self.done = True
             else:
                 self.message = (MUTED, "繼續編輯表單")
+            return
+        if self.picking_slider is not None:
+            if text == "q":
+                key = self.picking_slider[0]
+                self.picking_slider = None
+                self.message = (MUTED, f"{key} 沒有修改")
+            elif text in PICK_CHAR_KEYS:
+                self._handle_slider_pick(PICK_CHAR_KEYS[text])
             return
         if self.picking_choice is not None:
             if text == "q":
@@ -567,6 +949,52 @@ class NodeForm:
             self.cursor = 0
             self.message = (OK, f"已套用範本：{tpl.label}")
 
+    def _start_slider_pick(self, key: str) -> None:
+        spec = self._slider_spec(key)
+        if spec is None:
+            self._start_edit(key)
+            return
+        self.picking_slider = (key, self._slider_start_index(key, spec))
+        self.message = None
+
+    def _handle_slider_pick(self, key: str) -> None:
+        assert self.picking_slider is not None
+        field_key, idx = self.picking_slider
+        spec = self._slider_spec(field_key)
+        if spec is None:
+            self.picking_slider = None
+            return
+        if key in ("escape", "c-c", "c-d"):
+            self.picking_slider = None
+            self.message = (MUTED, f"{field_key} 沒有修改")
+        elif key in ("left", "up", "s-tab"):
+            self.picking_slider = (field_key, step_slider(spec, idx, -1))
+        elif key in ("right", "down", "tab"):
+            self.picking_slider = (field_key, step_slider(spec, idx, 1))
+        elif key == "home":
+            self.picking_slider = (field_key, 0)
+        elif key == "end":
+            self.picking_slider = (field_key, len(spec.stops) - 1)
+        elif key == "enter":
+            chosen = spec.stops[idx]
+            label = spec.labels[idx]
+            self.picking_slider = None
+            if chosen is CUSTOM_SENTINEL:
+                self._start_edit(field_key)
+                return
+            if field_key == "model":
+                self.draft.model = str(chosen)
+            elif field_key == "context_tokens":
+                self.draft.custom_ctx = False
+                self.draft.context_tokens = int(chosen)
+            elif field_key == "slots":
+                self.draft.max_concurrency = None if chosen is None else int(chosen)
+            else:
+                setattr(self.draft, field_key, chosen)
+            self.cancel_probe()
+            self.cursor = min(self.cursor, len(self.rows()) - 1)
+            self.message = (OK, f"{field_key} 已更新為 {label}")
+
     def _start_choice_pick(self, key: str) -> None:
         options = CHOICES[key]
         now = self.current_choice(key)
@@ -592,14 +1020,6 @@ class NodeForm:
                 self.scope = chosen
                 self.target_scope = chosen
                 self.message = (OK, f"寫入範圍已切換為 {chosen}")
-            elif field_key == "context_tokens":
-                if chosen == CTX_CUSTOM:
-                    self._start_edit("context_tokens")
-                    return
-                self.draft.custom_ctx = False
-                self.draft.context_tokens = dict(CTX_PRESETS)[chosen]
-                self.cancel_probe()
-                self.message = (OK, f"context_tokens 已更新為 {chosen}")
             else:
                 setattr(self.draft, field_key, chosen)
                 self.cancel_probe()
@@ -618,8 +1038,14 @@ class NodeForm:
             else:
                 self.submit()
             return
+        if key == DECODING_TOGGLE:
+            self.draft.decoding_expanded = not self.draft.decoding_expanded
+            self.message = (MUTED, "已展開解碼參數" if self.draft.decoding_expanded else "已收合解碼參數")
+            return
         if key in CHOICES:
             self._start_choice_pick(key)
+        elif self._slider_spec(key) is not None:
+            self._start_slider_pick(key)
         else:
             self._start_edit(key)
 
@@ -631,6 +1057,13 @@ class NodeForm:
             return "" if preset or not self.draft.context_tokens else str(self.draft.context_tokens)
         if key == "slots":
             return "" if self.draft.max_concurrency is None else str(self.draft.max_concurrency)
+        if key == TIMEOUT_KEY:
+            return "" if self.draft.timeout_s is None else f"{self.draft.timeout_s:g}"
+        if key == EXTRA_BODY_KEY:
+            return self.draft.extra_body
+        if key in DECODING_PARAM_ORDER:
+            val = getattr(self.draft, key)
+            return "" if val is None else str(val)
         return str(getattr(self.draft, key))
 
     def _start_edit(self, key: str) -> None:
@@ -672,16 +1105,52 @@ class NodeForm:
             self.message = (OK, "api_key 已更新")
             return True
         elif key == "context_tokens":
-            n = parse_token_count(value)
-            if n is None:
-                return self._fail("上下文視窗要填 1024 以上的 tokens 數（例如 200000 或 200k）", key, keep_editing=True)
-            d.context_tokens = n
-            d.custom_ctx = n not in dict(CTX_PRESETS).values()
+            if value.lower() == "auto":
+                d.context_tokens = 0
+                d.custom_ctx = False
+            else:
+                n = parse_token_count(value)
+                if n is None:
+                    return self._fail("上下文視窗要填 1024 以上的 tokens 數（例如 200000 或 200k）", key, keep_editing=True)
+                d.context_tokens = n
+                d.custom_ctx = n not in dict(CTX_PRESETS).values()
         elif key == "slots":
             ok, parsed = parse_slots(value)
             if not ok:
                 return self._fail("slots 必須是大於等於 1 的整數，或留空 / auto 表示自動", key, keep_editing=True)
             d.max_concurrency = parsed
+        elif key == "top_k":
+            ok, parsed_int = _parse_optional_int(value, min_value=0)
+            if not ok:
+                return self._fail("top_k 必須是大於等於 0 的整數，或留空 / auto", key, keep_editing=True)
+            d.top_k = parsed_int
+        elif key == "max_tokens":
+            ok, parsed_int = _parse_max_tokens(value)
+            if not ok:
+                return self._fail("max_tokens 必須是大於等於 1 的整數（如 4096 或 8k），或留空 / auto", key, keep_editing=True)
+            d.max_tokens = parsed_int
+        elif key == "repetition_penalty":
+            ok, parsed_float = _parse_optional_float(value, min_value=0.0, max_value=10.0)
+            if not ok:
+                return self._fail("repetition_penalty 必須在 0.0 到 10.0 之間，或留空 / auto", key, keep_editing=True)
+            d.repetition_penalty = parsed_float
+        elif key == TIMEOUT_KEY:
+            ok, parsed_float = _parse_optional_float(value, positive_only=True, strip_suffix="s")
+            if not ok:
+                return self._fail("timeout_s 必須是大於 0 的秒數，或留空 / auto", key, keep_editing=True)
+            d.timeout_s = parsed_float
+        elif key == "seed":
+            ok, parsed_int = _parse_optional_int(value)
+            if not ok:
+                return self._fail("seed 必須是整數，或留空 / auto", key, keep_editing=True)
+            d.seed = parsed_int
+        elif key == EXTRA_BODY_KEY:
+            ok, parsed_dict = _parse_extra_body(value)
+            if not ok:
+                return self._fail("extra_body 必須是 JSON 物件（例如 {\"mirostat\": 2}）", key, keep_editing=True)
+            d.extra_body = (
+                json.dumps(parsed_dict, ensure_ascii=False, sort_keys=True) if parsed_dict else ""
+            )
         self.editing = False
         self.cancel_probe()
         self.message = (OK, f"{key} 已更新")
@@ -809,17 +1278,24 @@ class NodeForm:
             lines.append(line)
         return lines, cursor_line
 
+    def _row_display_key(self, key: str) -> str:
+        if key == DECODING_TOGGLE:
+            return "▾ 解碼參數" if self.draft.decoding_expanded else "▸ 解碼參數"
+        return key
+
     def _form_body(self, width: int) -> tuple[list[Fragments], int]:
         accent = current_theme().accent
         keys = self._keys()
-        key_w = max(get_cwidth(k) for k in keys) + 2
+        caps = self._effective_capabilities()
+        labels = [self._row_display_key(k) for k in keys]
+        key_w = max((get_cwidth(lbl) for lbl in labels), default=8) + 2
         value_w = max(8, width - 2 - key_w)
         lines: list[Fragments] = [[(DIM, " 節點參數")]]
         cursor_line = 0
-        for i, key in enumerate(keys):
+        for i, (key, display_key) in enumerate(zip(keys, labels)):
             on = self.cursor == i
-            line: Fragments = [(f"bold fg:{accent}" if on else "", ("❯ " if on else "  ") + fit(key, key_w))]
-            line += self._value(key, value_w, on)
+            line: Fragments = [(f"bold fg:{accent}" if on else "", ("❯ " if on else "  ") + fit(display_key, key_w))]
+            line += self._value(key, value_w, on, caps)
             if on:
                 cursor_line = len(lines)
             lines.append(line)
@@ -834,13 +1310,67 @@ class NodeForm:
             lines.append([("", "  "), (style, f" {action_name} ")])
         return lines, cursor_line
 
-    def _value(self, key: str, width: int, on: bool) -> Fragments:
+    def _value(self, key: str, width: int, on: bool, caps: ServerCapabilities) -> Fragments:
         if on and self.editing:
             return _render_edit_fragments(self.field, self.editing_key, width)
+        if key == DECODING_TOGGLE:
+            text, style = _decoding_summary(self.draft, caps)
+            return [(style + (" bold" if on else ""), fit(text, width))]
         if key in CHOICES:
             return self._choices(key, width, on)
-        text, style = _shown_param(self.draft, key, self.existing, original_name=self.original_name)
+        spec = self._slider_spec(key)
+        if spec is not None:
+            return self._slider_value(key, spec, width, on, caps)
+        text, style = _shown_param(
+            self.draft, key, self.existing, original_name=self.original_name,
+            probed_models=self._effective_probed_models(),
+        )
         return [(style + (" bold" if on else ""), fit(text, width))]
+
+    def _slider_value(
+        self,
+        key: str,
+        spec: SliderSpec,
+        width: int,
+        on: bool,
+        caps: ServerCapabilities,
+    ) -> Fragments:
+        accent = current_theme().accent
+        picking = on and self.picking_slider is not None and self.picking_slider[0] == key
+        if picking and self.picking_slider is not None:
+            bar = render_slider_bar(spec, self.picking_slider[1])
+            return [(f"reverse bold fg:{accent}", fit(f" {bar} ", width))]
+        if key == "model":
+            text, style = _shown_param(
+                self.draft, key, self.existing, original_name=self.original_name,
+                probed_models=self._effective_probed_models(),
+            )
+            return [(style + (" bold" if on else ""), fit(text, width))]
+        cur = self._slider_current(key)
+        if key == "context_tokens":
+            if not cur:
+                hint = f"（探測上限：{caps.context_ceiling:,}）" if caps.context_ceiling else ""
+                text = f"auto{hint}"
+                style = DIM
+            elif self.draft.custom_ctx:
+                text, style = f"{cur:,} tokens", ""
+            else:
+                text, style = slider_value_label(spec, cur), ""
+            return [(style + (" bold" if on else ""), fit(text, width))]
+        if key == "slots":
+            if cur is None:
+                hint = f"（探測：{caps.probed_slots}）" if caps.probed_slots else ""
+                return [(DIM + (" bold" if on else ""), fit(f"auto{hint}", width))]
+            return [(("bold" if on else ""), fit(str(cur), width))]
+        if cur is None:
+            if key in caps.server_defaults:
+                text = f"auto（伺服器預設：{_fmt_default(caps.server_defaults[key])}）"
+            else:
+                text = "auto"
+            return [(DIM + (" bold" if on else ""), fit(text, width))]
+        fmt = _format_tokens_short if key == "max_tokens" else None
+        text = slider_value_label(spec, cur, format_custom=fmt)
+        return [(("bold" if on else ""), fit(text, width))]
 
     def _choices(self, key: str, width: int, on: bool) -> Fragments:
         picking = on and self.picking_choice is not None and self.picking_choice[0] == key
@@ -859,11 +1389,6 @@ class NodeForm:
                 style = MUTED
             out.append((style, label))
             used += get_cwidth(label)
-        if key == "context_tokens" and active == CTX_CUSTOM:
-            extra = f" {self.draft.context_tokens:,} tokens" if self.draft.context_tokens else " （按 Enter 輸入 tokens 數）"
-            extra = fit(extra, max(0, width - used)).rstrip()
-            out.append(("", extra))
-            used += get_cwidth(extra)
         out.append(("", " " * max(0, width - used)))
         return out
 
@@ -873,7 +1398,8 @@ class NodeForm:
             text = f"{tpl.label}：{tpl.note}"
         else:
             kind, key = self.current_row()
-            text = f"{key}：{PARAM_HELP.get(key, '')}" if kind == "param" else PARAM_HELP.get(key, "")
+            display_key = "解碼參數" if key == DECODING_TOGGLE else key
+            text = f"{display_key}：{PARAM_HELP.get(key, '')}" if kind == "param" else PARAM_HELP.get(key, "")
         return [(MUTED, fit(text, width))]
 
     def _hint(self, width: int) -> Fragments:
@@ -882,6 +1408,9 @@ class NodeForm:
             return [(style, fit(text, width))]
         if self.editing:
             hint = HINT_EDIT
+        elif self.picking_slider is not None:
+            spec = self._slider_spec(self.picking_slider[0])
+            hint = HINT_SLIDER if spec is not None and spec.show_bar else HINT_PICK
         elif self.picking_choice is not None:
             hint = HINT_PICK
         elif self.picking_template:

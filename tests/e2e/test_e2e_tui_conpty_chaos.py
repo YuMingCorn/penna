@@ -83,7 +83,9 @@ def _status_bar(term) -> str:
 
 def _wait_idle_status(term, timeout: float = 15.0) -> None:
     term.wait_until(
-        lambda: "idle" in _status_bar(term) and "處理中" not in _status_bar(term) and "回覆中" not in term.screen_text(),
+        lambda: ("閒置" in _status_bar(term) or "idle" in _status_bar(term))
+        and "處理中" not in _status_bar(term)
+        and "回覆中" not in term.screen_text(),
         timeout,
         "status bar returning to idle",
     )

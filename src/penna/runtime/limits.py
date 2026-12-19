@@ -8,41 +8,11 @@ IO_FANOUT（Operational Constant）：內部的輸入輸出並行（探測節點
 
 from __future__ import annotations
 
-import asyncio
-from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
-from typing import Any, TypeVar
 
-T = TypeVar("T")
+from ..utils.async_ops import bounded_gather, settle
 
-
-async def bounded_gather(limit: int, factories: Iterable[Callable[[], Awaitable[T]]]) -> list[T]:
-    if limit < 1:
-        raise ValueError(f"limit must be >= 1, got {limit}")
-    slots = asyncio.Semaphore(limit)
-
-    async def one(make: Callable[[], Awaitable[T]]) -> T:
-        async with slots:
-            return await make()
-
-    tasks = [asyncio.ensure_future(one(make)) for make in factories]
-    try:
-        return list(await asyncio.gather(*tasks))
-    except BaseException:
-        for t in tasks:
-            t.cancel()
-        await settle(tasks)
-        raise
-
-
-async def settle(tasks: Iterable[asyncio.Future[Any]]) -> None:
-    items = list(tasks)
-    pending = [t for t in items if not t.done()]
-    if pending:
-        await asyncio.wait(pending)
-    for t in items:   # 取出例外，事件迴圈才不會在之後警告「例外沒有人取」
-        if t.done() and not t.cancelled():
-            t.exception()
+__all__ = ["BudgetLedger", "RunLimits", "bounded_gather", "settle"]
 
 
 @dataclass(eq=False)

@@ -19,10 +19,10 @@ from urllib.parse import quote
 
 import httpx
 
-from ...context.config import is_placeholder_api_key
-from ...runtime.events import Event, Notice, StreamDone
+from ...config.primitives import is_placeholder_api_key
+from ...utils.events import Event, Notice, StreamDone
 from ...utils.json_text import loads_untrusted
-from ..client import (DEFAULT_PROBE_TIMEOUT_S, REPETITION_ABORT, OpenAIModel, _guard_event, probe_exception_error,
+from ..client import (DEFAULT_PROBE_TIMEOUT_S, REPETITION_ABORT, OpenAIModel, guard_event as _guard_event, probe_exception_error,
                       probe_http_error)
 from ..dialect import EngineProbe
 from ..repetition import RepetitionAlert, RepetitionDetector

@@ -238,11 +238,10 @@ def parse_args(argv=None) -> argparse.Namespace:
         def _q(a: str) -> str:
             if a == "":
                 return '""'
-            if any(ch.isspace() for ch in a) or '"' in a or "'" in a:
+            if any(ch.isspace() for ch in a) or '"' in a or "'" in a or "\\" in a:
                 if "'" not in a:
                     return f"'{a}'"
-                escaped = a.replace("\\", "\\\\").replace('"', '\\"')
-                return f'"{escaped}"'
+                return "'" + a.replace("'", "'\"'\"'") + "'"
             return a
 
         ns.subcommand = " ".join([SUBCOMMANDS[sub_name], *(_q(a) for a in rest)])

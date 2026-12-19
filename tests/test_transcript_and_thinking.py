@@ -410,5 +410,7 @@ def test_thinking_display_cloud_omitted_graceful_degradation_and_clock():
     assert "思考完成 (3.2s)" in buf_in.getvalue()
     assert "Ctrl+O" not in buf_in.getvalue()
 
-    # Direct thinking_text check for hidden mode
+    # Direct thinking_text check for hidden mode and Penna nib-diamond glyph
     assert thinking_text(con_in, ThinkingCard("t1", 10, "hi", done=True, duration_s=1.0), False, mode="hidden").plain == ""
+    assert thinking_text(con_in, ThinkingCard("t1", 10, "hi", done=False), False).plain.startswith("❖ 思考中")
+    assert thinking_text("ascii", ThinkingCard("t1", 10, "hi", done=False), False).plain.startswith("* 思考中")  # type: ignore[arg-type]

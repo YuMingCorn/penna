@@ -37,25 +37,26 @@ def start(argv: list[str], home: Path, work: Path, **extra_env: str) -> Terminal
     return TerminalSession.start([sys.executable, *argv], env, work)
 
 
-def after_leaving_the_alternate_screen(raw: str) -> str:
-    assert raw.rfind(ALT_ON) != -1 and raw.rfind(ALT_ON) < raw.rfind(ALT_OFF), "畫面開過，也離開了"
-    return ANSI.sub("", raw[raw.rfind(ALT_OFF):])
+def on_main_screen_without_alt_flash(raw: str) -> str:
+    """Startup errors before ready never enter the alternate screen, avoiding a blank flash."""
+    assert raw.rfind(ALT_ON) == -1, "啟動失敗前不應切換到備用螢幕造成閃爍"
+    return ANSI.sub("", raw)
 
 
 def test_a_missing_resume_id_leaves_the_screen_prints_the_error_on_the_main_screen_and_exits_2(dirs):
     home, work = dirs
     with start(["-m", "penna", "--trust", "--workdir", str(work), "--resume", "no-such-session"], home, work) as term:
         assert term.wait_exit(60) == 2
-        tail = after_leaving_the_alternate_screen(term.raw)
-        assert "找不到對話存檔" in tail.replace("\r\n", "")      # 訊息在離開另一個螢幕之後才印出來（折行拿掉再比）
-        assert "\x1b[?25h" in term.raw[term.raw.rfind(ALT_OFF) - 400:]       # 游標也還原了
+        tail = on_main_screen_without_alt_flash(term.raw)
+        assert "找不到對話存檔" in tail.replace("\r\n", "")
+        assert "\x1b[?25h" in term.raw
 
 
 def test_a_system_exit_from_build_leaves_the_screen_first_then_prints_the_message_and_exits_1(dirs):
     home, work = dirs
     with start([str(CHILD), "--trust", "--workdir", str(work)], home, work) as term:
         assert term.wait_exit(60) == 1
-        tail = after_leaving_the_alternate_screen(term.raw).replace("\r\n", "")
+        tail = on_main_screen_without_alt_flash(term.raw).replace("\r\n", "")
         assert "啟動失敗：測試用的假錯誤" in tail and "所以 penna 不啟動" in tail
 
 
@@ -80,5 +81,5 @@ def test_lines_typed_right_after_spawn_are_handled_after_startup_and_the_checkpo
         assert term.wait_exit(60) == 0
         table = ANSI.sub("", term.raw[term.raw.rfind(ALT_OFF):]).replace("\r\n", "\n")
         names = re.findall(r"^([a-z_]+)\s+[\d.]+\s+[\d.]+$", table, re.M)
-        assert names == ["cli_imported", "args_parsed", "trust_checked", "env_loaded", "screen_opened", "first_frame",
-                         "app_imported", "agent_built", "ready", "exit"]
+        assert names == ["cli_imported", "args_parsed", "trust_checked", "env_loaded", "screen_opened",
+                         "app_imported", "agent_built", "first_frame", "ready", "exit"]

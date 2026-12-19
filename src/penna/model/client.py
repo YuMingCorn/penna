@@ -16,18 +16,19 @@ from typing import Any, AsyncIterator, NamedTuple, Protocol
 
 import httpx
 
-from ..context.config import FALLBACK_MODEL, mask_url_password, scrub_error_text
-from ..runtime.events import (Event, Notice, StreamDone, TextDelta, ThinkingDelta, ToolCallArgsDelta,
+from ..config.primitives import FALLBACK_MODEL, mask_url_password
+from ..utils.redact import scrub_error_text
+from ..utils.events import (Event, Notice, StreamDone, TextDelta, ThinkingDelta, ToolCallArgsDelta,
                               ToolCallStart, Usage)
 from ..model.dialect import (AUTO, DIALECTS, EngineDialect, EngineProbe, ProbeSource, WindowFact,
                              context_from_listing, context_from_lmstudio, context_from_props, context_from_ps,
-                             context_from_show, detect, native_paths, ps_lists_models, resolve_window,
-                             slots_from_probe, slots_from_sglang)
+                             context_from_show, default_sampling_from_props, detect, native_paths, ps_lists_models,
+                             resolve_window, slots_from_probe, slots_from_sglang)
 from ..model.endpoint import Endpoint, ResizableSemaphore
 from ..model.repetition import Channel, RepetitionAlert, RepetitionConfig, RepetitionDetector
 from ..model.sampling import Sampling
 from ..config.defaults import float_constant, int_constant
-from ..runtime.limits import bounded_gather, settle
+from ..utils.async_ops import bounded_gather, settle
 from ..model.thinking import ThinkSplitter
 from ..utils.json_text import loads_untrusted
 
@@ -676,11 +677,12 @@ class OpenAIModel:
                             if slots_from_sglang(body) is not None:
                                 break
             slots = slots_from_probe(name, native, target)
+            default_sampling = default_sampling_from_props(native.get("/props", {})) if name == "llamacpp" else {}
         latency_ms = max(1.0, round((time.perf_counter() - t0) * 1000.0, 1))
         return EngineProbe(dialect=name, source=source, context_tokens=ctx_tokens, context_exact=exact, slots=slots,
                            models=tuple(models), latency_ms=latency_ms,
                            healthy=any_ok, error="" if any_ok else (mask_url_password(last_err) or "探測失敗"),
-                           window_pending=pending)
+                           window_pending=pending, default_sampling=default_sampling)
 
     async def probe_live_slots(self, *, timeout_s: float = 0.3) -> tuple[int | None, bool]:
         """Query llama.cpp GET <root>/slots for currently idle slots.
@@ -1068,3 +1070,7 @@ def _guard_event(detector: RepetitionDetector, event: Event) -> RepetitionAlert 
     else:
         return None
     return detector.feed(channel, event.text)
+
+
+guard_event = _guard_event
+sse_chunks = _sse_chunks

@@ -68,18 +68,18 @@ def test_ctrl_left_moves_the_cursor_in_a_settings_field(penna):
     penna.send("/config" + ENTER)
     penna.wait_until(lambda: panel_open(penna), 10, "Settings 頁打開")
     visible_keys = [k for k in CONFIG_SPECS if k not in HIDDEN_CONFIG_UI_KEYS]
-    steps = visible_keys.index("temperature")
+    steps = visible_keys.index("spinner_custom_frames")
     if steps:
         penna.send(DOWN * steps)
-    penna.wait_for("❯ temperature")
+    penna.wait_for("❯ spinner_custom_frames")
     penna.send(ENTER + CTRL_U + "0.5")          # 進入編輯、清空、打 0.5
-    penna.wait_until(lambda: settings_value(penna, "temperature") == "0.5", 10, "欄位顯示 0.5")
+    penna.wait_until(lambda: settings_value(penna, "spinner_custom_frames") == "0.5", 10, "欄位顯示 0.5")
 
     penna.send(CTRL_LEFT + "9")                 # 9 同時當哨兵：它出現了，前面的按鍵就都處理完了
-    penna.wait_until(lambda: "9" in (settings_value(penna, "temperature") or ""), 10, "欄位出現哨兵 9")
+    penna.wait_until(lambda: "9" in (settings_value(penna, "spinner_custom_frames") or ""), 10, "欄位出現哨兵 9")
     # 游標往前跳一個詞，9 插在那裡。詞邊界和主提示的 Ctrl+← 同一個（keymap.previous_word_offset，. 也是邊界），
     # 所以從 0.5 的結尾停在 5 前面，得到 0.95；以前量到的是 0.5[1;5D9（亂碼寫進欄位）
-    assert settings_value(penna, "temperature") == "0.95"
+    assert settings_value(penna, "spinner_custom_frames") == "0.95"
 
 
 # ---- (4) bracketed paste 的多行文字不會送出 ----

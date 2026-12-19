@@ -13,14 +13,6 @@ from ..utils.humanize import fmt_tokens_si
 from .quill import quill
 from .theme import current_theme
 
-_MODE_STYLES = {
-    "plan": "bold #c084fc",
-    "acceptEdits": "bold #34d399",
-    "accept_edits": "bold #34d399",
-    "bypassPermissions": "bold #fbbf24",
-    "bypass": "bold #fbbf24",
-    "dontAsk": "bold #fb923c",
-}
 _TIPS = (
     ("/help", " 看指令"),
     ("/mode", " 切換權限"),

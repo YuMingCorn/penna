@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 from functools import partial
 import math
-import os
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
@@ -11,9 +10,9 @@ from typing import TYPE_CHECKING, Any, AsyncIterator, cast
 
 import httpx
 
-from ..runtime import events as ev
+from ..utils import events as ev
 from ..config.sources import ENV_SOURCES
-from ..context.config import LOCAL_PROVIDER, ChildEnv, is_placeholder_api_key, normalize_base_url
+from ..config.primitives import LOCAL_PROVIDER, ChildEnv, env_str, is_placeholder_api_key, normalize_base_url
 from ..model.client import (DEFAULT_PROBE_TIMEOUT_S, ModelClient, ModelHTTPError, OpenAIModel, RetryCallback,
                             RetryStatus, bind_retry_callback)
 from ..model.dialect import AUTO, EngineProbe, parse_engine
@@ -22,7 +21,7 @@ from ..model.providers import PROVIDERS, make_model, provider_key_from_env, vali
 from ..model.repetition import RepetitionConfig
 from ..model.sampling import Sampling
 from ..config.defaults import float_constant, int_constant
-from ..runtime.limits import bounded_gather
+from ..utils.async_ops import bounded_gather
 
 if TYPE_CHECKING:
     from ..context.config import Config
@@ -42,6 +41,7 @@ _WORKLOAD_ROLES: dict[str, str] = {
     "summary": "compact",
     "classifier": "classifier",
     "memory": "",
+    "btw": "",
 }
 
 
@@ -206,7 +206,7 @@ def _node_own_api_key(cfg: ModelNodeConfig) -> tuple[str, str]:
     env = (cfg.api_key_env or "").strip()
     if not env:
         return fallback, ""
-    value = os.environ.get(env, "").strip()
+    value = env_str(env)
     if value:
         return value, ""
     return fallback, (f"節點 {cfg.name} 的 API key 要從環境變數 {env} 讀取，但這個變數沒有設定（或是空的）。"

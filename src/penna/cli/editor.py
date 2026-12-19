@@ -10,6 +10,8 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
+from ..config.primitives import env_raw
+
 
 def resolve_editor_command(editor: str | Sequence[str] | None = None) -> list[str]:
     """Resolve the external editor command vector ($VISUAL -> $EDITOR -> OS fallback)."""
@@ -19,8 +21,8 @@ def resolve_editor_command(editor: str | Sequence[str] | None = None) -> list[st
             return parts
     raw = (
         (editor if isinstance(editor, str) else "")
-        or os.environ.get("VISUAL", "")
-        or os.environ.get("EDITOR", "")
+        or env_raw("VISUAL")
+        or env_raw("EDITOR")
     ).strip()
     if not raw:
         return ["notepad"] if os.name == "nt" else ["vi"]

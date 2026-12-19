@@ -8,8 +8,9 @@ from pathlib import Path
 from typing import Any, Callable, Literal
 
 from ..config.defaults import CONSTANTS
-from ..permission.modes import MODE_ALIASES, UNPROMPTED_MODES
-from ..permission.rules import parse_rule
+from ..config.primitives import env_str
+from ..config.modes import MODE_ALIASES, UNPROMPTED_MODES
+from ..config.rules import parse_rule
 from ..utils.file_lock import file_lock
 from ..utils.temp_files import sibling_temp
 from .config import (CONFIG_SPECS, USER_SCOPE_KEYS, activate_user_env_var, mask_api_key, mask_url_password,
@@ -331,7 +332,7 @@ def _read_layer(s: Settings, data: dict[str, Any], path: Path, scope: str, workd
             _set_model_field(s, "api_key", api_key, scope)
         key_env = str(src.get("api_key_env") or "").strip() if src is model_block else ""
         if key_env:                         # Q21：金鑰在 ~/.penna/.env 的變數裡；讀出來照一般的 api_key 排順位
-            from_env = os.environ.get(key_env, "").strip()
+            from_env = env_str(key_env)
             if from_env:
                 _set_model_field(s, "api_key", from_env, scope)
             else:

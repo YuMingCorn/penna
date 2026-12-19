@@ -304,36 +304,6 @@ def selectable_rows(
     ]
 
 
-def resolve_focus(
-    selected: str | None,
-    rows: Sequence[AgentRow],
-    shells: Mapping[str, int] | None = None,
-    *,
-    prev_order: Sequence[str] = (),
-) -> str | None:
-    """穩定 ID 焦點解析：
-    - selected 仍在可選清單時鎖定原 ID。
-    - selected 消失時依 prev_order 決定性移往下一個可選 ID（沒有則往前，最後退回首列或 None）。"""
-    if selected is None:
-        return None
-    visible = selectable_rows(rows, shells, selected=selected)
-    ids = [r.name for r in visible]
-    if not ids:
-        return None
-    if selected in ids:
-        return selected
-    id_set = set(ids)
-    if selected in prev_order:
-        idx = list(prev_order).index(selected)
-        for nxt in prev_order[idx + 1:]:
-            if nxt in id_set:
-                return nxt
-        for prev in reversed(prev_order[:idx]):
-            if prev in id_set:
-                return prev
-    return ids[0]
-
-
 def agent_panel_lines(rows: Sequence[AgentRow], width: int, *, shells: Mapping[str, int] | None = None,
                       selected: str | None = None, allow_terminal_grace: bool = False) -> list[Text]:
     """rows 是背景活動快照（main 在最前）。只顯示長任務（agent、shell、monitor）；

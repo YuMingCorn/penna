@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-import os
 from typing import NamedTuple
+
+from ..config.primitives import env_present, env_raw
 
 RGB = tuple[int, int, int]
 Stops = tuple[tuple[float, RGB], ...]
@@ -43,7 +44,7 @@ class Theme(NamedTuple):
 
 
 def no_color_enabled() -> bool:
-    return bool(os.environ.get("NO_COLOR"))
+    return bool(env_raw("NO_COLOR"))
 
 
 THEMES: dict[str, Theme] = {
@@ -245,8 +246,7 @@ def startup_theme(saved: str = "") -> Theme:
     from ..config.sources import SourceInputs, resolve_settings
     from ..context.config import SETTING_DEFS
 
-    raw = os.environ.get("PENNA_THEME")
-    inputs = SourceInputs(real_env={"PENNA_THEME": raw} if raw is not None else {})
+    inputs = SourceInputs(real_env={"PENNA_THEME": env_raw("PENNA_THEME")} if env_present("PENNA_THEME") else {})
     found = resolve_settings(SETTING_DEFS, ["theme"], inputs, {"user": {"theme": saved}} if saved else {})["theme"]
     key = str(found.value or "").strip().lower()
     return set_theme(key if key in THEMES else DEFAULT_THEME)

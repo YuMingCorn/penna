@@ -1,53 +1,94 @@
+"""FullScreen prompt_toolkit application controller for Penna CLI."""
+
 from __future__ import annotations
 
 import asyncio
 import io
 import math
 import os
-import re
 import sys
 import threading
 import time
 from collections.abc import Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, field, replace
-from itertools import chain, groupby
-from operator import itemgetter
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Callable
 
 from prompt_toolkit.application import Application, run_in_terminal
 from prompt_toolkit.application.current import set_app
 from prompt_toolkit.completion import CompleteEvent, DynamicCompleter
 from prompt_toolkit.document import Document
-from prompt_toolkit.filters import Condition, Never, is_searching
-from prompt_toolkit.formatted_text import ANSI, FormattedText, to_formatted_text
+from prompt_toolkit.filters import Condition, Never
+from prompt_toolkit.formatted_text import FormattedText
 from prompt_toolkit.key_binding import KeyBindings
-from prompt_toolkit.keys import Keys
-from prompt_toolkit.layout import (ConditionalContainer, DynamicContainer, Float, FloatContainer, HSplit, Layout, Window,
-                                   WindowAlign)
-from prompt_toolkit.layout.controls import FormattedTextControl, UIContent, UIControl
+from prompt_toolkit.layout import (
+    ConditionalContainer,
+    DynamicContainer,
+    HSplit,
+    Layout,
+    Window,
+    WindowAlign,
+)
+from prompt_toolkit.layout.controls import FormattedTextControl
 from prompt_toolkit.layout.dimension import Dimension
-from prompt_toolkit.layout.menus import CompletionsMenu
-from prompt_toolkit.mouse_events import MouseEventType
 from prompt_toolkit.output.color_depth import ColorDepth
 from prompt_toolkit.shortcuts import print_formatted_text
 from prompt_toolkit.utils import get_cwidth
 from prompt_toolkit.widgets import SearchToolbar, TextArea
 
-from ..config.defaults import int_constant
-from ..utils.humanize import format_duration
-from . import keymap as _keymap
-from .editor import edit_text_in_temp_file
-from .history import mask_command_secrets
-from .keymap import (ACTIVITY_VIEWER_KEY, ACTIVITY_VIEWER_LABEL, ESC_TIMEOUT_S, KITTY_KEYS_OFF, KITTY_KEYS_ON,
-                     SCREEN_ACTION_SHORTCUTS, add_ignore_alt_chords, add_prompt_bindings, add_screen_action_bindings,
-                     caret_point, caret_window, delete_selection, focus_window, hidden_field, install_vt_parser_guard,
-                     menu_open, set_unhandled_key_hook, strip_continuation)
-from .spinner import SpinnerSpec, frame_at, shimmer_fragments
-from .term import (DECRQM_SYNC, SyncOutput, flag_cells, flush_stdio, is_vt_output, parse_sync_reply,
-                   replay_text, set_flag_cells, split_raw_lines, supports_sync, sync_override)
-from .theme import current_theme, no_color_enabled
-from .tui_state import AppStateStore, Focus, focus_of, set_pending_approvals, unseen
+from ...config.defaults import int_constant
+from ...config.primitives import env_present, env_raw
+from .. import keymap as _keymap
+from ..editor import edit_text_in_temp_file
+from ..history import mask_command_secrets
+from ..keymap import (
+    ACTIVITY_VIEWER_LABEL,
+    ESC_TIMEOUT_S,
+    KITTY_KEYS_OFF,
+    KITTY_KEYS_ON,
+    SCREEN_ACTION_SHORTCUTS,
+    caret_window,
+    focus_window,
+    hidden_field,
+    install_vt_parser_guard,
+    menu_open,
+    set_unhandled_key_hook,
+    strip_continuation,
+)
+from ..spinner import SpinnerSpec, frame_at, shimmer_fragments
+from ..term import (
+    DECRQM_SYNC,
+    SyncOutput,
+    flag_cells,
+    flush_stdio,
+    is_vt_output,
+    parse_sync_reply,
+    set_flag_cells,
+    supports_sync,
+    sync_override,
+)
+from ..theme import current_theme, no_color_enabled
+from ..tui_state import AppStateStore, Focus, focus_of, set_pending_approvals, unseen
+from .bindings import build_key_bindings, ensure_form_bindings, ensure_panel_bindings
+from .controls import (
+    COALESCED_TICK_S,
+    HINTS,
+    CompletionMenuControl,
+    OutputControl,
+    Question,
+    UiContext,
+    WaitingControl,
+)
+from .transcript import (
+    Fragments,
+    Transcript,
+    TranscriptSink,
+    ansi_fragments,
+    composer_prompt_prefix,
+    cut_cells,
+    fmt_elapsed,
+    output_encoding,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -55,38 +96,22 @@ if TYPE_CHECKING:
     from rich.console import Console
     from rich.text import Text
 
-    from ..runtime import events as ev
-    from .ask_form import QuestionForm
-    from .bootstrap import BootstrapState
-    from .input_layer import Choice
-
-Fragments = list[tuple[str, str]]
+    from ...runtime import events as ev
+    from ..ask_form import QuestionForm
+    from ..bootstrap import BootstrapState
+    from ..input_layer import Choice
 
 _NO_FIELD = ConditionalContainer(Window(), filter=Never())
 
-MAX_LINES = 5000
 CHOICE_GUARD_S = 0.5
 STATUS_TTL_S = 0.4
 STATUS_IDLE_S = 5.0
 FRAME_S = 1 / 30
-COALESCED_TICK_S = 0.1
 TICK_S = COALESCED_TICK_S
 IDLE_POLL_S = 0.5
 BUSY_LINGER_S = 1.0
 _DIRTY_REGIONS = ("status", "footer", "tasks", "activity", "panel", "transcript")
-WHEEL_ROWS = 3
-WAITING_SHOWN = 2
-MUTED = "fg:#9ca3af"
-SPINNER = "·✢✳✶✻✽"
-_SCROLL = ("PgUp/PgDn", " 捲動")
-HINTS: dict[Focus, tuple[tuple[str, str], ...]] = {
-    Focus.MODAL: (("Esc", " 關閉"),),
-    Focus.SEARCH: (("Ctrl-R", " 上一筆"), ("Enter", " 選用"), ("Ctrl-C / Ctrl-G", " 取消")),
-    Focus.APPROVAL: (("Enter", " 確認"), ("Esc", " 取消"), _SCROLL),
-    Focus.AUTOCOMPLETE: (),     # 補全選單浮在游標下方、蓋住這一列：選單本身就是提示，這一列留白免得混在一起
-    Focus.RUNNING: (("Enter", " 排隊待注入"), ("Esc", " 中斷")),
-    Focus.COMPOSER: (("Enter", " 送出"), ("Alt+Enter", " 換行"), _SCROLL, ("Shift+Tab", " 模式"), ("?", " 快捷鍵")),
-}
+SPINNER = "·◇◈◆❖"
 INTERRUPT_HINT = "Esc 中斷"
 # ? 打開的快捷鍵說明（輸入框空白時）：兩欄排，再按 ? 或 Esc 關閉，打字也會關掉
 SHORTCUTS: tuple[tuple[str, str], ...] = (
@@ -105,507 +130,8 @@ SHORTCUTS: tuple[tuple[str, str], ...] = (
     *SCREEN_ACTION_SHORTCUTS,
 )
 _INTERRUPTIBLE = frozenset({Focus.AUTOCOMPLETE, Focus.RUNNING, Focus.COMPOSER})   # 這些焦點下 Esc 會中斷請求
-# 貼上超過這麼多行或字，輸入框裡收合成一行「[貼上的文字 #N，共 L 行]」，送出時換回原文
-# 第二次按下才生效的時限（秒）：離開要按兩次免得誤觸
-SECOND_PRESS_S = {"c-c": 2.0, "c-d": 0.8, "escape": 0.8}
-CANCEL_ESCALATE_S = 0.5
-CANCEL_ESCALATE_NOTICE = "請求尚未回應取消，再按一次 Ctrl+C 強制退出"
 SHUTDOWN_NOTICE = "正在收尾…再按 Ctrl+C 立即強制結束"
 CHOICE_PLACEHOLDER = "(type something)"
-
-
-def wrap_fragments(frags: Fragments, width: int) -> list[Fragments]:
-    width = max(1, width)
-    if sum(len(t) for _, t in frags) <= width and all(t.isascii() for _, t in frags):
-        return [list(frags)]
-    rows: list[Fragments] = []
-    row: Fragments = []
-    used = 0
-    for style, text in frags:
-        start = 0
-        for i, ch in enumerate(text):
-            cw = get_cwidth(ch)
-            if used + cw > width and used > 0:
-                if i > start:
-                    row.append((style, text[start:i]))
-                rows.append(row)
-                row, used, start = [], 0, i
-            used += cw
-        if start < len(text):
-            row.append((style, text[start:]))
-    rows.append(row)
-    return rows
-
-
-_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f]")
-
-
-def _output_encoding(output: Any, console: Any = None) -> str:
-    enc = getattr(output, "encoding", None)
-    if callable(enc):
-        enc = enc()
-    if isinstance(enc, str) and enc:
-        return enc
-    c_enc = getattr(console, "encoding", None)
-    if isinstance(c_enc, str) and c_enc:
-        return c_enc
-    return getattr(sys.stdout, "encoding", None) or "utf-8"
-
-
-def _composer_prompt_prefix(encoding: str | None = None) -> str:
-    enc = encoding or getattr(sys.stdout, "encoding", None) or "utf-8"
-    try:
-        "❯".encode(enc)
-        return "❯ "
-    except (UnicodeEncodeError, LookupError):
-        return "> "
-
-
-def _fit_row(text: str, width: int) -> Fragments:
-    frags: Fragments = [(MUTED, _CONTROL_CHARS.sub(" ", text.replace("\r\n", "⏎").replace("\n", "⏎")))]
-    if len(wrap_fragments(frags, width)) == 1:
-        return frags
-    return wrap_fragments(frags, width - 1)[0] + [(MUTED, "…")]
-
-
-def _fit_waiting_row(label: str, text: str, width: int) -> Fragments:
-    suffix = "（↑ 編輯）"
-    suffix_w = get_cwidth(suffix)
-    prefix = f"↳ {label}："
-    if width - suffix_w >= get_cwidth(prefix) + 4:
-        return _fit_row(f"{prefix}{text}", width - suffix_w) + [(MUTED, suffix)]
-    return _fit_row(f"{prefix}{text}", width)
-
-
-def waiting_rows(
-    lines: list[str],
-    commands: list[str],
-    width: int,
-    *,
-    ordered: list[tuple[str, str]] | None = None,
-) -> list[Fragments]:
-    items = (
-        list(ordered)
-        if ordered is not None
-        else [("待送", text) for text in lines] + [("待執行", text) for text in commands]
-    )
-    rows = [_fit_waiting_row(label, text, width) for label, text in items[:WAITING_SHOWN]]
-    if len(items) > WAITING_SHOWN:
-        rows.append([(MUTED, f"↳ +{len(items) - WAITING_SHOWN} 則待處理")])
-    return rows
-
-
-fmt_elapsed = format_duration
-
-
-def cut_cells(text: str, room: int) -> str:
-    if get_cwidth(text) <= room:
-        return text
-    out, used = "", 0
-    for ch in text:
-        cw = get_cwidth(ch)
-        if used + cw > room - 1:
-            break
-        out += ch
-        used += cw
-    return out + "…" if room >= 1 else ""
-
-
-_ESCAPES = re.compile(r"[\x01\x1b\x9b]")
-
-
-def ansi_fragments(text: str) -> Fragments:
-    """ANSI 文字 → 合併相鄰同樣式的片段（ANSI() 會把每個字拆成一個片段）。"""
-    return [(style, "".join(f[1] for f in run))
-            for style, run in groupby(to_formatted_text(ANSI(text)), key=itemgetter(0))]
-
-
-def _join(row: Fragments, pending: Fragments) -> Fragments:
-    out = list(row)
-    for style, text in pending:
-        if out and out[-1][0] == style:
-            out[-1] = (style, out[-1][1] + text)
-        else:
-            out.append((style, text))
-    return out
-
-
-class Transcript:
-    def __init__(self, max_lines: int = MAX_LINES, width: int = 80, height: int = 24) -> None:
-        self.max_lines = max_lines
-        self.width = max(1, width)
-        self.height = max(1, height)
-        self.lines: list[tuple[tuple[str, str], ...]] = []
-        self.raws: list[str] = []
-        self.wraps: list[tuple[int, tuple[tuple[tuple[str, str], ...], ...]] | None] = []
-        self.open: Fragments = []
-        self.open_raw: list[str] = []
-        self.open_rows: list[Fragments] = [[]]
-        self.open_width = self.width
-        self.base = 0
-        self.dropped = 0            # 超過 max_lines 被裁掉的行數：捲到最上面與離開時重印的最前面各有一行「已略過前 N 行」
-        self.anchor: tuple[int, int] | None = None
-        self.blocks: dict[str, tuple[int, int]] = {}
-
-    def write(self, text: str) -> None:
-        text = text.replace("\r\n", "\n").replace("\r", "")
-        if not text:
-            return
-        carried = bool(self.open)
-        pending: Fragments = []
-        parsed = [(raw, ansi_fragments(raw) if _ESCAPES.search(raw) else ((("", raw),))) if raw else (raw, ())
-                  for raw in split_raw_lines(text)]
-        for i, (raw, frags) in enumerate(parsed):
-            if i:
-                self._close(pending if carried else None)
-                carried, pending = False, []
-            if not raw:
-                continue
-            self.open_raw.append(raw)
-            for style, part in frags:
-                if not part:
-                    continue
-                line = self.open
-                if line and line[-1][0] == style:
-                    line[-1] = (style, line[-1][1] + part)
-                else:
-                    line.append((style, part))
-                pending.append((style, part))
-        self._extend_open(pending)
-        self._trim()
-
-    def _trim(self) -> None:
-        extra = len(self.lines) - self.max_lines
-        if extra > 0:
-            del self.lines[:extra]
-            del self.raws[:extra]
-            del self.wraps[:extra]
-            self.base += extra
-            self.dropped += extra
-            if self.anchor is not None and self.anchor[0] < self.base:
-                self.anchor = (self.base, 0)
-                self._settle()
-
-    def put_block(self, key: str, text: str) -> bool:
-        text = text.replace("\r\n", "\n").replace("\r", "")
-        raws = split_raw_lines(text)
-        if raws and not raws[-1]:
-            raws.pop()
-        lines = [tuple((st, part) for st, part in (ansi_fragments(raw) if _ESCAPES.search(raw) else ((("", raw),))) if part)
-                 if raw else () for raw in raws]
-        old = self.blocks.get(key)
-        if old is None:
-            if self.open:
-                self._close(None)
-            self.open_raw = []
-            self.blocks[key] = (self.base + len(self.lines), len(lines))
-            self.lines.extend(lines)
-            self.raws.extend(raws)
-            self.wraps.extend([None] * len(lines))
-            self._trim()
-            return True
-        start, count = old
-        at = start - self.base
-        if at < 0:
-            return False
-        diff = len(lines) - count
-        self.lines[at:at + count] = lines
-        self.raws[at:at + count] = raws
-        self.wraps[at:at + count] = [None] * len(lines)
-        if diff:
-            self.blocks[key] = (start, len(lines))
-            for later in reversed(self.blocks):
-                if later == key:
-                    break
-                s, c = self.blocks[later]
-                self.blocks[later] = (s + diff, c)
-        a = self.anchor
-        if a is not None:
-            if a[0] >= start + count:
-                self.anchor = (a[0] + diff, a[1])
-            elif a[0] >= start:
-                self.anchor = (start, 0)
-        self._trim()
-        self._settle()
-        return False
-
-    def clear(self) -> None:
-        """全部清掉（/clear）：行、還沒寫完的一行、卡片區塊、捲動位置、被裁掉的行數。base 不歸零，絕對行號照舊只增不減。"""
-        self.base += len(self.lines)
-        self.lines.clear()
-        self.raws.clear()
-        self.wraps.clear()
-        self.open, self.open_raw, self.open_rows, self.open_width = [], [], [[]], self.width
-        self.blocks.clear()
-        self.anchor = None
-        self.dropped = 0
-
-    def hold_top(self, change: Callable[[], None]) -> None:
-        if self.anchor is None and self._count():
-            _, k, skip = self._tail()
-            self.anchor = (self.base + k, skip)
-        try:
-            change()
-        finally:
-            self._settle()
-
-    def _extend_open(self, pending: Fragments) -> None:
-        if self.open_width != self.width:
-            self.open_rows = wrap_fragments(self.open, self.width) if self.open else [[]]
-            self.open_width = self.width
-        elif pending:
-            self.open_rows[-1:] = wrap_fragments(_join(self.open_rows[-1], pending), self.width)
-
-    def _close(self, pending: Fragments | None) -> None:
-        rows = None
-        if pending is not None:
-            self._extend_open(pending)
-            rows = (self.width, tuple(tuple(r) for r in self.open_rows))
-        self.lines.append(tuple(self.open))
-        self.raws.append("".join(self.open_raw))
-        self.wraps.append(rows)
-        self.open, self.open_raw, self.open_rows, self.open_width = [], [], [[]], self.width
-
-    def _count(self) -> int:
-        return len(self.lines) + (1 if self.open else 0)
-
-    def _rows_of(self, k: int):
-        if k < len(self.lines):
-            w = self.wraps[k]
-            if w is None or w[0] != self.width:
-                w = self.wraps[k] = (self.width,
-                                     tuple(tuple(r) for r in wrap_fragments(self.lines[k], self.width)))
-            return w[1]
-        if self.open_width != self.width:
-            self._extend_open([])
-        return self.open_rows
-
-    def _tail(self) -> tuple[list, int, int]:
-        need, width, wraps = self.height, self.width, self.wraps
-        closed = len(wraps)
-        chunks = []
-        got = 0
-        k = closed + (1 if self.open else 0) - 1
-        while k >= 0:
-            w = wraps[k] if k < closed else None
-            rows = w[1] if w is not None and w[0] == width else self._rows_of(k)
-            chunks.append(rows)
-            got += len(rows)
-            if got >= need:
-                break
-            k -= 1
-        skip = max(0, got - need)
-        return list(chain.from_iterable(reversed(chunks)))[skip:], max(k, 0), skip
-
-    def _gather(self, k: int, r: int, limit: int) -> list:
-        out: list = []
-        n = self._count()
-        while k < n:
-            rows = self._rows_of(k)
-            out.extend(rows[r:] if r else rows)
-            if len(out) >= limit:
-                break
-            k, r = k + 1, 0
-        return out[:limit]
-
-    def _back(self, k: int, r: int, n: int) -> tuple[int, int]:
-        while n > r:
-            n -= r + 1
-            k -= 1
-            if k < 0:
-                return 0, 0
-            r = len(self._rows_of(k)) - 1
-        return k, r - n
-
-    def _forward(self, k: int, r: int, n: int) -> tuple[int, int]:
-        last = self._count() - 1
-        while True:
-            left = len(self._rows_of(k)) - 1 - r
-            if n <= left:
-                return k, r + n
-            if k == last:
-                return k, r + left
-            n, k, r = n - left - 1, k + 1, 0
-
-    def _settle(self) -> tuple[int, int] | None:
-        a = self.anchor
-        if a is None:
-            return None
-        k, r = a[0] - self.base, a[1]
-        n = self._count()
-        if k >= n:
-            self.anchor = None
-            return None
-        if r:
-            r = min(r, len(self._rows_of(k)) - 1)
-        if n - k <= self.height and len(self._gather(k, r, self.height + 1)) <= self.height:
-            self.anchor = None
-            return None
-        self.anchor = (a[0], r)
-        return k, r
-
-    def view(self) -> list[Fragments]:
-        if self.anchor is not None:
-            pos = self._settle()
-            if pos is not None:
-                return [list(row) for row in self._gather(pos[0], pos[1], self.height)]
-        return [list(row) for row in self._tail()[0]]
-
-    def at_bottom(self) -> bool:
-        self._settle()
-        return self.anchor is None
-
-    def _dropped_raw(self) -> str:
-        return f"\x1b[2m… 已略過前 {self.dropped} 行\x1b[0m"
-
-    def with_dropped_notice(self, rows: list[Fragments]) -> list[Fragments]:
-        """view() 捲到最上面（最舊保留的那一行）時，在頂端放一列「已略過前 N 行」，其餘列往下擠、總列數不變。"""
-        if not self.dropped or self.height < 2 or self.anchor is None or self._settle() != (0, 0):
-            return rows
-        return [ansi_fragments(self._dropped_raw()), *rows[:self.height - 1]]
-
-    def position(self) -> tuple[int, int]:
-        total = self._count()
-        if not total:
-            return 0, 0
-        pos = self._settle()
-        return (pos[0] if pos is not None else self._tail()[1]) + 1, total
-
-    def scroll(self, rows: int) -> None:
-        if not rows or not self._count():
-            return
-        pos = self._settle()
-        if pos is None:
-            if rows < 0:
-                return
-            _, k, skip = self._tail()
-            new = self._back(k, skip, rows)
-            if new == (k, skip):
-                return
-        elif rows > 0:
-            new = self._back(*pos, rows)
-        else:
-            new = self._forward(*pos, -rows)
-        self.anchor = (self.base + new[0], new[1])
-        self._settle()
-
-    def scroll_to_top(self) -> None:
-        if self._count():
-            self.anchor = (self.base, 0)
-            self._settle()
-
-    def scroll_to_bottom(self) -> None:
-        self.anchor = None
-
-    def resize(self, width: int, height: int) -> None:
-        self.width, self.height = max(1, width), max(1, height)
-        self._settle()
-
-    def logical_lines(self) -> list[Fragments]:
-        out = [list(line) for line in self.lines]
-        if self.open:
-            out.append(list(self.open))
-        return out
-
-    def replay_text(self) -> str:
-        raws = self.raws + ["".join(self.open_raw)] if self.open else self.raws
-        return replay_text([self._dropped_raw(), *raws] if self.dropped else raws)
-
-
-class TranscriptSink:
-    encoding = "utf-8"
-    errors = "replace"
-
-    def __init__(self, screen: FullScreen) -> None:
-        self.screen = screen
-
-    def write(self, text: str) -> int:
-        self.screen.write(text)
-        return len(text)
-
-    def flush(self) -> None:
-        pass
-
-    def isatty(self) -> bool:
-        return False
-
-    def fileno(self) -> int:
-        raise io.UnsupportedOperation("fileno")
-
-    def writable(self) -> bool:
-        return True
-
-
-class _OutputControl(UIControl):
-    def __init__(self, screen: FullScreen) -> None:
-        self.screen = screen
-        self.has_caret = False
-
-    def create_content(self, width: int, height: int) -> UIContent:
-        panel = self.screen.panel
-        if panel is not None:           # 只有 /settings 這類整頁面板蓋掉對話；AskUser 表單畫在分隔線下方
-            from .panel import split_lines
-            rows = split_lines(panel.render(width - 1, height))
-            cursor = caret_point(rows)
-            self.has_caret = cursor is not None
-            return UIContent(get_line=lambda i: rows[i] if i < len(rows) else [], line_count=max(1, len(rows)),
-                             cursor_position=cursor)
-        self.has_caret = False
-        self.screen.resize(width, height)
-        rows = self.screen.transcript.with_dropped_notice(self.screen.transcript.view())
-        return UIContent(get_line=lambda i: rows[i] if i < len(rows) else [], line_count=max(1, len(rows)))
-
-    def mouse_handler(self, mouse_event):
-        if mouse_event.event_type == MouseEventType.SCROLL_UP:
-            self.screen.scroll(WHEEL_ROWS)
-            return None
-        if mouse_event.event_type == MouseEventType.SCROLL_DOWN:
-            self.screen.scroll(-WHEEL_ROWS)
-            return None
-        return NotImplemented
-
-
-class _WaitingControl(UIControl):
-    def __init__(self, screen: FullScreen) -> None:
-        self.screen = screen
-
-    def _rows(self, width: int) -> list[Fragments]:
-        s = self.screen
-        if s.waiting_ordered is not None and s.waiting == s._default_waiting:
-            return waiting_rows([], [], width, ordered=s.waiting_ordered())
-        return waiting_rows(*s.waiting(), width)
-
-    def preferred_height(self, width, max_available_height, wrap_lines, get_line_prefix) -> int:
-        return len(self._rows(width))
-
-    def create_content(self, width: int, height: int) -> UIContent:
-        rows = self._rows(width)
-        return UIContent(get_line=lambda i: rows[i], line_count=len(rows))
-
-
-@dataclass
-class _Question:
-    prompt: str
-    choices: list[Choice] = field(default_factory=list)
-    index: int = 0
-    allow_free_text: bool = False
-    free_mode: bool = False
-    default: str = ""
-    quiet_since: float = 0.0
-    future: asyncio.Future | None = None
-    on_highlight: Callable[[Choice], None] | None = None     # 上下移到另一個選項時呼叫（即時預覽）
-    scroll_top: int = 0
-
-    def highlight(self) -> None:
-        if self.on_highlight is not None and self.choices and not self.free_mode:
-            self.on_highlight(self.choices[self.index])
-
-
-@dataclass(frozen=True)
-class UiContext:
-    boot: BootstrapState | None
-    store: AppStateStore
-    transcript: Transcript
 
 
 class FullScreen:
@@ -628,7 +154,7 @@ class FullScreen:
             self.sync.enabled = True
         self._sync_query_pending = self.sync is not None and self._sync_override is None
         # Shift+Enter 換行要靠 kitty 鍵盤協定；PENNA_KITTY_KEYS=0 不開（終端機把它處理壞了時的退路）
-        self._kitty_pending = self._vt and os.environ.get("PENNA_KITTY_KEYS", "1") != "0"
+        self._kitty_pending = self._vt and env_raw("PENNA_KITTY_KEYS", "1") != "0"
         self._kitty_on = False
         self._prev_key_hook: Callable[[str], None] | None = None
         cells = flag_cells()
@@ -676,7 +202,7 @@ class FullScreen:
         self.mode_fn: Callable[[], str] | None = None
         self.guard_s = guard_s
         self.clock = clock
-        self.question: _Question | None = None
+        self.question: Question | None = None
         self.panel: Any = None
         self._panel_done: asyncio.Future | None = None
         self._panel_bound = False
@@ -736,7 +262,7 @@ class FullScreen:
             height=Dimension(min=1, max=10), dont_extend_height=True,
         )   # 選單中不設唯讀：唯讀緩衝區上 emacs 的 n／N／／／? 綁定會蓋過選項熱鍵（[n] 拒絕會失效）
         # 面板與表單的文字欄位真正的焦點在隱藏視窗上；這兩個可見視窗把游標標記的位置交給它（中文輸入法的組字窗才跟得上）
-        self._output_window = caret_window(_OutputControl(self), self._caret_target)
+        self._output_window = caret_window(OutputControl(self), self._caret_target)
         self._panel_field: tuple[Window, Any] | None = None
         self.form: QuestionForm | None = None           # 全螢幕的 AskUser 表單，畫在輸出區
         self._form_fields: list[tuple[Window, Any]] = []
@@ -745,6 +271,8 @@ class FullScreen:
         self.show_shortcuts = False
         self._pastes: dict[str, str] = {}       # 收合的標記 → 原文
         self._paste_count = 0
+        self._completion_control = CompletionMenuControl(self)
+        showing_completion = Condition(lambda: self.question is None and menu_open(self.input_area.buffer))
         body = HSplit([
             self._output_window,
             DynamicContainer(lambda: self._panel_field[1] if self._panel_field is not None else _NO_FIELD),
@@ -760,20 +288,21 @@ class FullScreen:
             ConditionalContainer(caret_window(FormattedTextControl(self._form_fragments), self._caret_target,
                                               dont_extend_height=True, wrap_lines=True),
                                  filter=Condition(lambda: self.form is not None)),
-            Window(_WaitingControl(self), dont_extend_height=True),
+            Window(WaitingControl(self), dont_extend_height=True),
             self.input_area,
             search,
             Window(height=1, char="─", style=lambda: f"fg:{current_theme().rule}"),
-            Window(FormattedTextControl(self._hint_fragments), height=1),
+            ConditionalContainer(Window(self._completion_control, dont_extend_height=True),
+                                 filter=showing_completion),
+            ConditionalContainer(Window(FormattedTextControl(self._hint_fragments), height=1),
+                                 filter=~showing_completion),
             ConditionalContainer(Window(FormattedTextControl(self._shortcut_fragments), dont_extend_height=True),
                                  filter=Condition(lambda: self.show_shortcuts)),
             Window(FormattedTextControl(self._status_fragments), height=1),
             ConditionalContainer(Window(FormattedTextControl(self._footer_fragments), dont_extend_height=True),
                                  filter=Condition(lambda: bool(self._footer_fragments()))),
         ])
-        root = FloatContainer(body, floats=[Float(xcursor=True, ycursor=True,
-                                                  content=CompletionsMenu(max_height=8, scroll_offset=1))])
-        self.app = Application(layout=Layout(root, focused_element=self.input_area), key_bindings=self._bindings(),
+        self.app = Application(layout=Layout(body, focused_element=self.input_area), key_bindings=self._bindings(),
                                full_screen=True, mouse_support=Condition(lambda: self._mouse_enabled), input=input,
                                output=self.sync if self.sync is not None else output,
                                **({"color_depth": ColorDepth.DEPTH_1_BIT} if no_color_enabled() else {}))
@@ -862,7 +391,7 @@ class FullScreen:
         if self._completer_obj is None:
             from pathlib import Path
 
-            from .completion import make_completer
+            from ..completion import make_completer
             self._completer_obj = make_completer(self._commands, Path(self._workdir),
                                                  lambda: self.read_denied() if self.read_denied else None)
         return self._completer_obj
@@ -1117,7 +646,7 @@ class FullScreen:
             return []
         width = max(1, self.transcript.width)
         spec = self.spinner_spec
-        encoding = _output_encoding(self.output, self._console)
+        encoding = output_encoding(self.output, self._console)
         head = f"{frame_at(spec, self._spin, encoding=encoding)} "
         label = activity.label if activity.label.endswith("…") else f"{activity.label}…"
         now = self.clock()
@@ -1557,7 +1086,7 @@ class FullScreen:
         if q is None:           # 模式只顯示在底部狀態列，輸入框旁一律是乾淨的 ❯；行首 ! 切為本機 Shell 提示
             if self.starting_up and not self.input_area.text and self.form is None:
                 return [(f"fg:{t.muted}", "· 啟動中… ")]
-            prompt_prefix = _composer_prompt_prefix(_output_encoding(self.output, self._console))
+            prompt_prefix = composer_prompt_prefix(output_encoding(self.output, self._console))
             if self.input_area.text.lstrip().startswith("!"):
                 return [(f"bold fg:{t.status_warn}", "! Shell "), (f"bold fg:{t.status_warn}", prompt_prefix)]
             return [(f"bold fg:{t.accent}", prompt_prefix)]
@@ -1640,7 +1169,7 @@ class FullScreen:
         return out
 
     def _choice_fragments(self) -> Fragments:
-        from .input_layer import format_choice_prefix
+        from ..input_layer import format_choice_prefix
 
         q = self.question
         if q is None:
@@ -1758,7 +1287,7 @@ class FullScreen:
 
     def copy_last_response(self) -> bool:
         """F3：複製目前對話最後一則助理回覆到系統剪貼簿（失敗時退回 OSC 52）。"""
-        from .clipboard import copy_text
+        from ..clipboard import copy_text
 
         text = self.get_last_assistant_text() if self.get_last_assistant_text is not None else None
         if not text:
@@ -1808,487 +1337,10 @@ class FullScreen:
         return out
 
     def _bindings(self) -> KeyBindings:
-        kb = KeyBindings()
-        def at(*focuses: Focus) -> Condition:
-            return Condition(lambda: self.focus() in focuses)
-
-        confirming_exit = Condition(lambda: self._confirm_exit_count is not None)
-        shutting_down = Condition(lambda: self._shutting_down)
-        picking = Condition(self._picking)          # 焦點在 APPROVAL、而且是選單（不是文字提問或自由輸入）
-        asking = at(Focus.APPROVAL)
-        paneling = at(Focus.MODAL)
-        composing = at(Focus.AUTOCOMPLETE, Focus.RUNNING, Focus.COMPOSER) & ~confirming_exit & ~shutting_down
-        in_footer = Condition(lambda: self._footer_sel is not None) & composing
-        formless = Condition(lambda: self.form is None)     # AskUser 表單的按鍵由 add_form_bindings 處理
-        editing = ((composing & ~in_footer) | asking) & ~picking & formless & ~confirming_exit & ~shutting_down
-        empty_box = Condition(lambda: not self.input_area.text)
-        questioning = Condition(lambda: self.question is not None)
-        free_typing = Condition(lambda: self.question is not None and bool(self.question.choices)
-                                and self.question.free_mode)
-
-        @kb.add("enter", filter=editing)
-        def _enter(event):
-            buf = self.input_area.buffer
-            state = buf.complete_state
-            if state is not None and state.completions and self.question is None:
-                chosen = state.current_completion or self._unambiguous(buf, state.completions)
-                if chosen is not None:
-                    had_space = " " in buf.text.strip()
-                    buf.apply_completion(chosen)    # 選單開著：Enter 接受選中的（沒選時只接受沒有歧義的那一個）
-                    if not chosen.text.startswith("/") or chosen.text.endswith(" ") or had_space:
-                        return                      # @ 路徑或中段多 Skill 補全只補上，不直接送出；句首單一指令才執行
-            self._submit()
-
-        def _cycle(event):
-            if self.on_cycle_mode is not None:
-                self.notice = self.on_cycle_mode()
-                self._status_cache = (-1e9, -1, 0, [])
-
-        add_prompt_bindings(kb, on_cycle_mode=_cycle, filter=editing)
-        add_ignore_alt_chords(kb, filter=composing)   # 沒綁定的 Alt+鍵不能拆成 Esc（中斷）加那個鍵
-
-        @kb.add("escape", "a", filter=composing)
-        def _open_deferred_approval(event):
-            if not self.open_deferred_approval():
-                self.notice = "目前沒有待核准的背景權限請求"
-                self.app.invalidate()
-
-        @kb.add("pageup")
-        def _page_up(event):
-            self.scroll(self.transcript.height - 1)
-
-        @kb.add("pagedown")
-        def _page_down(event):
-            self.scroll(-(self.transcript.height - 1))
-
-        @kb.add("c-o", filter=~paneling)
-        def _toggle_expand(event):
-            if self.on_toggle_expand is not None:
-                self.transcript.hold_top(self.on_toggle_expand)
-                self._clear_unseen()
-                self.app.invalidate()
-
-        @kb.add(Keys.BracketedPaste, filter=composing)
-        def _paste(event):
-            text = event.data.replace("\r\n", "\n").replace("\r", "\n")
-            buf = self.input_area.buffer
-            delete_selection(buf)
-            buf.insert_text(self._collapse_paste(text))
-
-        @kb.add(Keys.BracketedPaste, filter=asking & ~picking & formless)
-        def _paste_answer(event):
-            # 文字提問與自由輸入：貼上取代選取的文字（prompt_toolkit 預設的貼上只會插入）
-            buf = self.input_area.buffer
-            delete_selection(buf)
-            buf.insert_text(event.data.replace("\r\n", "\n").replace("\r", "\n"))
-
-        @kb.add("c-l")
-        def _redraw(event):
-            event.app.renderer.clear()      # 終端機被別的程式寫亂時，整個畫面重畫一次
-            event.app.invalidate()
-
-        @kb.add("?", filter=composing & ~in_footer & Condition(lambda: not self.input_area.text))
-        def _shortcuts(event):
-            self.show_shortcuts = not self.show_shortcuts
-
-        scrolling = ~Condition(self._editing_field)
-
-        @kb.add("c-home", filter=scrolling)
-        def _to_top(event):
-            self.scroll_to_top()
-
-        @kb.add("c-end", filter=scrolling)
-        def _to_bottom(event):
-            self.scroll_to_bottom()
-
-        def armed(key: str) -> bool:
-            return (self._armed is not None and self._armed[0] == key
-                    and self.clock() - self._armed[1] <= SECOND_PRESS_S[key])
-
-        def second(key: str) -> bool:
-            """這一次是不是 key 的第二次按下；不是的話記下這一次。中間打了字就從頭算（_drop_notice）。"""
-            if armed(key):
-                self._armed = None
-                return True
-            self._armed = (key, self.clock())
-            return False
-
-        def interrupt() -> bool:
-            if self.on_interrupt is not None and self.on_interrupt():
-                if self._cancel_started_at is None:
-                    self._cancel_started_at = self.clock()
-                    self._cancel_escalated = False
-                self.notice = "已中斷這次請求"
-                return True
-            return False
-
-        def _trigger_rewind() -> None:
-            self._armed = None
-            self.notice = ""
-            if self.on_rewind is not None:
-                self.on_rewind()
-            else:
-                self._deliver("/rewind")
-
-        @kb.add("escape", filter=composing & ~in_footer)
-        def _escape_composer(event):
-            buf = self.input_area.buffer
-            if self.show_shortcuts:
-                self.show_shortcuts = False
-            elif menu_open(buf):
-                buf.cancel_completion()
-            elif self._request_running:
-                interrupt()
-            elif buf.text:
-                buf.reset()
-                self._armed = None
-                self._last_esc = 0.0
-                self._on_draft_changed(buf)
-                self.notice = "已清空輸入"
-            else:
-                if second("escape"):
-                    self._last_esc = 0.0
-                    _trigger_rewind()
-                else:
-                    self._last_esc = self.clock()
-                    self.notice = "再按一次 Esc 進入回溯"
-
-        @kb.add("escape", "escape", filter=composing & ~in_footer)
-        def _double_escape_composer(event):
-            buf = self.input_area.buffer
-            if self.show_shortcuts:
-                self.show_shortcuts = False
-            elif menu_open(buf):
-                buf.cancel_completion()
-            elif self._request_running:
-                interrupt()
-            elif buf.text:
-                buf.reset()
-                self._armed = None
-                self._last_esc = 0.0
-                self._on_draft_changed(buf)
-                self.notice = "已清空輸入"
-            else:
-                self._last_esc = 0.0
-                _trigger_rewind()
-
-        @kb.add("c-g", filter=composing & ~in_footer & ~is_searching)
-        async def _open_external_editor(event):
-            if (
-                not self._vt
-                and self.editor_runner is None
-                and self.editor_command is None
-                and not (os.environ.get("VISUAL") or os.environ.get("EDITOR"))
-            ):
-                self.notice = "非互動終端不支援預設外部編輯器"
-                self.app.invalidate()
-                return
-            await self.open_external_editor()
-
-        def _finish_exit(*, forced: bool) -> None:
-            self._confirm_exit_count = None
-            self._confirm_exit_forced = False
-            self.notice = ""
-            if forced:
-                self._trigger_forced_exit()
-                return
-            self._deliver(None)
-
-        def _try_exit(*, forced: bool = False) -> None:
-            live = self.live_background_count() if self.live_background_count is not None else 0
-            if live > 0:
-                self._confirm_exit_count = live
-                self._confirm_exit_forced = forced
-                self.notice = f"尚有 {live} 個背景工作執行中，按 y 或 Ctrl+C 強制中止並離開，其他鍵返回"
-                self.app.invalidate()
-                return
-            _finish_exit(forced=forced)
-
-        @kb.add("c-c", filter=shutting_down, eager=True)
-        def _ctrl_c_shutdown(event):
-            self._trigger_forced_exit()
-
-        @kb.add("c-c", filter=is_searching & ~shutting_down, eager=True)
-        def _ctrl_c_search(event):
-            from prompt_toolkit import search as pt_search
-
-            pt_search.stop_search()
-            self._armed = None
-            self.notice = ""
-            self.app.invalidate()
-
-        @kb.add("c-c", filter=~is_searching & ~confirming_exit & ~shutting_down)
-        def _ctrl_c(event):
-            buf = self.input_area.buffer
-            if not self._request_running:
-                self.reset_cancel_state()
-            if self.question is not None:
-                self._fail_question()
-            elif self._footer_sel is not None:
-                self._select_footer(None)
-            elif menu_open(buf):
-                buf.cancel_completion()
-            elif buf.text:
-                running = self._request_running
-                buf.reset()
-                self._on_draft_changed(buf)
-                if running:
-                    self.notice = "再按一次 Ctrl-C 中斷"
-            elif self.starting_up:
-                self._trigger_forced_exit()
-            elif self._request_running and self._cancel_started_at is not None:
-                if self._cancel_escalated:
-                    self._trigger_forced_exit()
-                elif self.clock() - self._cancel_started_at >= CANCEL_ESCALATE_S:
-                    self._cancel_escalated = True
-                    self.notice = CANCEL_ESCALATE_NOTICE
-                    self.app.invalidate()
-                else:
-                    interrupt()
-            elif interrupt():
-                pass
-            elif second("c-c"):
-                _try_exit(forced=True)
-            else:
-                self.notice = "再按一次 Ctrl-C 離開"
-
-        @kb.add("c-d", filter=~confirming_exit & ~shutting_down)
-        def _ctrl_d(event):
-            buf = self.input_area.buffer
-            if self.question is not None:
-                self._fail_question()
-            elif buf.text:
-                buf.delete(1)
-            elif second("c-d"):
-                _try_exit(forced=False)
-            else:
-                self.notice = "再按一次 Ctrl-D 離開"
-
-        @kb.add("up", filter=composing & ~in_footer & Condition(lambda: not self.input_area.text))
-        def _pull_back(event):
-            buf = self.input_area.buffer
-            line = self.take_back()
-            if line is None:
-                buf.auto_up(count=event.arg)
-                return
-            shown = self.collapse_known_pastes(line)
-            buf.document = Document(shown, cursor_position=len(shown))
-
-        @kb.add("down", filter=composing & empty_box & ~in_footer & Condition(lambda: bool(self._footer_selectable())))
-        def _enter_footer(event):
-            rows = self._footer_selectable()
-            if rows:
-                self._footer_order = [str(getattr(r, "name", r)) for r in rows]
-                self._select_footer(self._footer_order[0])
-
-        @kb.add("up", filter=in_footer)
-        @kb.add("k", filter=in_footer)
-        def _footer_up(event):
-            rows = self._footer_selectable()
-            if not rows:
-                self._select_footer(None)
-                return
-            ids = [str(getattr(r, "name", r)) for r in rows]
-            self._footer_order = ids
-            if self._footer_sel not in ids:
-                self._select_footer(ids[0])
-                return
-            idx = ids.index(self._footer_sel)
-            self._select_footer(None if idx <= 0 else ids[idx - 1])
-
-        @kb.add("down", filter=in_footer)
-        @kb.add("j", filter=in_footer)
-        def _footer_down(event):
-            rows = self._footer_selectable()
-            if not rows:
-                self._select_footer(None)
-                return
-            ids = [str(getattr(r, "name", r)) for r in rows]
-            self._footer_order = ids
-            if self._footer_sel not in ids:
-                self._select_footer(ids[0])
-                return
-            idx = ids.index(self._footer_sel)
-            if idx + 1 < len(ids):
-                self._select_footer(ids[idx + 1])
-
-        @kb.add("g", filter=in_footer)
-        @kb.add("home", filter=in_footer)
-        def _footer_first(event):
-            rows = self._footer_selectable()
-            if rows:
-                ids = [str(getattr(r, "name", r)) for r in rows]
-                self._footer_order = ids
-                self._select_footer(ids[0])
-
-        @kb.add("G", filter=in_footer)
-        @kb.add("end", filter=in_footer)
-        def _footer_last(event):
-            rows = self._footer_selectable()
-            if rows:
-                ids = [str(getattr(r, "name", r)) for r in rows]
-                self._footer_order = ids
-                self._select_footer(ids[-1])
-
-        @kb.add("enter", filter=in_footer)
-        @kb.add("right", filter=in_footer)
-        def _footer_open_detail(event):
-            sel = self._resolve_footer_sel()
-            if sel is None:
-                return
-            self.open_activity_viewer(initial_id=sel, initial_subview="detail")
-
-        @kb.add("escape", filter=in_footer, eager=True)
-        @kb.add("q", filter=in_footer)
-        def _footer_exit(event):
-            self._select_footer(None)
-
-        for _ignored in ("left", "tab", "s-tab", "space", "backspace", "delete", "insert"):
-            @kb.add(_ignored, filter=in_footer)
-            def _footer_ignore(event):
-                pass
-
-        @kb.add("<any>", filter=in_footer)
-        def _footer_any(event):
-            data = event.data or ""
-            if len(data) != 1 or ord(data) <= 32 or not data.isprintable():
-                return
-            self._select_footer(None)
-            buf = self.input_area.buffer
-            delete_selection(buf)
-            buf.insert_text(data)
-
-        add_screen_action_bindings(
-            kb,
-            on_toggle_select_mode=lambda event: self.toggle_select_mode(),
-            on_copy_last=lambda event: self.copy_last_response(),
-            on_background_agent=lambda event: self._background_foreground_agents(),
-            filter=~paneling,
-            can_background=Condition(lambda: self._request_running),
-            empty_input=empty_box & ~in_footer,
-        )
-
-        @kb.add(*ACTIVITY_VIEWER_KEY, filter=composing)
-        def _open_activity_viewer(event):
-            self.open_activity_viewer()
-
-        @kb.add("c-t", filter=composing)
-        def _toggle_tasks(event):
-            self.show_tasks = not self.show_tasks
-            self.mark_dirty("tasks")
-            self.app.invalidate()
-
-        @kb.add("up", filter=picking)
-        def _up(event):
-            q = self.question
-            q.index = (q.index - 1) % len(q.choices)
-            q.highlight()
-
-        @kb.add("down", filter=picking)
-        def _down(event):
-            q = self.question
-            if q.allow_free_text and q.index == len(q.choices) - 1:
-                q.free_mode = True              # 最後一個選項往下：自由輸入列
-            else:
-                q.index = (q.index + 1) % len(q.choices)
-                q.highlight()
-
-        @kb.add("up", filter=free_typing)
-        def _back_to_choices(event):
-            q = self.question
-            q.free_mode = False
-            q.index = len(q.choices) - 1
-            q.highlight()
-
-        @kb.add("enter", filter=picking)
-        def _pick_enter(event):
-            if self._settled():
-                self._pick(self.question.index)
-
-        @kb.add("c-i", filter=picking & Condition(lambda: self.question.allow_free_text))
-        def _free_text(event):
-            if self._settled():
-                self.question.free_mode = True
-
-        @kb.add("escape", filter=asking & questioning)
-        def _escape(event):
-            q = self.question
-            if q.free_mode:
-                q.free_mode = False
-                self.input_area.buffer.reset()
-            else:
-                self._fail_question()
-
-        @kb.add("<any>", filter=picking)
-        def _hotkey(event):
-            ch = event.data
-            q = self.question
-            if not ch or len(ch) != 1 or ord(ch) < 32 or not self._settled():
-                return
-            if q.allow_free_text and ch == ":":
-                q.free_mode = True              # 和 Tab 一樣只是跳過去，: 不算進文字
-                return
-            if ch.isdigit():
-                if len(q.choices) <= 9 and 1 <= int(ch) <= len(q.choices):
-                    self._pick(int(ch) - 1)
-                elif q.allow_free_text:
-                    q.free_mode = True
-                    buf = self.input_area.buffer
-                    delete_selection(buf)
-                    buf.insert_text(ch)
-                return
-            for i, c in enumerate(q.choices):
-                if c.key.lower() == ch.lower():
-                    self._pick(i)
-                    return
-            if q.allow_free_text and ch.isprintable():
-                q.free_mode = True              # 不是選項鍵：直接跳到自由輸入列，這個字就是開頭
-                buf = self.input_area.buffer
-                delete_selection(buf)
-                buf.insert_text(ch)
-
-        def _cancel_exit() -> None:
-            self._confirm_exit_count = None
-            self._confirm_exit_forced = False
-            self.notice = "已取消離開"
-            self.app.invalidate()
-
-        @kb.add("y", filter=confirming_exit & ~shutting_down, eager=True)
-        @kb.add("Y", filter=confirming_exit & ~shutting_down, eager=True)
-        def _confirm_exit_yes(event):
-            _finish_exit(forced=self._confirm_exit_forced)
-
-        @kb.add("c-c", filter=confirming_exit & ~shutting_down, eager=True)
-        def _confirm_exit_ctrl_c(event):
-            _finish_exit(forced=True)
-
-        for cancel_key in ("escape", "enter", "c-d", "up", "down", "left", "right",
-                           "tab", "s-tab", "pageup", "pagedown", "c-home", "c-end",
-                           "backspace", "delete", "c-o", "c-t", "c-l", "c-b", ACTIVITY_VIEWER_KEY, "f2", "f3", "f4"):
-            keys = cancel_key if isinstance(cancel_key, tuple) else (cancel_key,)
-            @kb.add(*keys, filter=confirming_exit & ~shutting_down, eager=True)
-            def _confirm_exit_cancel(event):
-                _cancel_exit()
-
-        @kb.add("<any>", filter=confirming_exit & ~shutting_down)
-        def _confirm_exit_other(event):
-            data = event.data or ""
-            if len(data) == 1 and data.lower() == "y":
-                _confirm_exit_yes(event)
-            else:
-                _cancel_exit()
-
-        self._kb = kb
-        return kb
+        return build_key_bindings(self)
 
     def _ensure_form_bindings(self) -> None:
-        """第一次開表單才加：ask_form 會載入 rich，第一個畫面不需要它。"""
-        if self._form_bound:
-            return
-        from .ask_form import add_form_bindings
-        add_form_bindings(self._kb, lambda: self.form, self._after_form_key,
-                          filter=Condition(lambda: self.form is not None), held=self._form_held)
-        self._form_bound = True
+        ensure_form_bindings(self)
 
     def _form_held(self, _data: str) -> bool:
         """和選單一樣：打字打到一半跳出的表單，要停手滿 guard_s 才收鍵。"""
@@ -2314,15 +1366,7 @@ class FullScreen:
             focus_window(self.app, self._output_window)
 
     def _ensure_panel_bindings(self) -> None:
-        """同一個鍵後加的優先。
-        KeyBindings.add 會讓 prompt_toolkit 的合併快取失效，應用程式已經在跑也看得到新綁定。"""
-        if self._panel_bound:
-            return
-        from .panel import add_panel_bindings
-        add_panel_bindings(self._kb, lambda: self.panel, lambda event: self._close_panel(),
-                           filter=Condition(lambda: self.panel is not None),
-                           on_edit_change=lambda event, editing: self._focus_panel(editing))
-        self._panel_bound = True
+        ensure_panel_bindings(self)
 
     def _focus_panel(self, editing: bool) -> None:
         if self._panel_field is not None:
@@ -2337,6 +1381,18 @@ class FullScreen:
             q.quiet_since = now
             return False
         return True
+
+    def _commit_completion(self, chosen: Any, *, submit_if_command: bool) -> None:
+        buf = self.input_area.buffer
+        had_space = " " in buf.text.strip()
+        buf.apply_completion(chosen)
+        if not submit_if_command:
+            if chosen.text.endswith("/") and self.app.is_running:
+                buf.start_completion(select_first=False, complete_event=CompleteEvent(text_inserted=True))
+            return
+        if not chosen.text.startswith("/") or chosen.text.endswith(" ") or had_space:
+            return
+        self._submit()
 
     @staticmethod
     def _unambiguous(buf: Any, completions: list[Any]) -> Any:
@@ -2378,7 +1434,7 @@ class FullScreen:
         self.reset_cancel_state()
         self.scroll_to_bottom()
         if self._request_running or any(self.waiting()):
-            from .input_layer import DeferredEchoLine
+            from ..input_layer import DeferredEchoLine
             self._deliver(DeferredEchoLine(text))        # 單一佇列：執行中排入下個回合邊界注入
             return
         self.echo_prompt(text)
@@ -2416,12 +1472,12 @@ class FullScreen:
     def echo_prompt(self, text: str) -> None:
         from rich.text import Text
         t = current_theme()
-        prefix = _composer_prompt_prefix(self.console.encoding)
+        prefix = composer_prompt_prefix(self.console.encoding)
         echo = Text("\n")
         echo.append(prefix, style=f"bold {t.accent}")
         shown = self.collapse_known_pastes(text)
         if shown.lstrip().startswith("!"):
-            from ..utils.redact import redact
+            from ...utils.redact import redact
             shown = redact(shown)
         else:
             shown = mask_command_secrets(shown)
@@ -2451,7 +1507,7 @@ class FullScreen:
             q.future.set_exception(EOFError())
 
     async def ask_text(self, prompt: str, *, default: str = "") -> str:
-        return await self._ask(_Question(prompt=prompt, default=default))
+        return await self._ask(Question(prompt=prompt, default=default))
 
     async def ask_choice(self, prompt: str, choices: list[Choice], *, default: str | None = None,
                          allow_free_text: bool = False,
@@ -2461,10 +1517,10 @@ class FullScreen:
             low = default.lower()
             index = next((i for i, ch in enumerate(choices)
                           if ch.key.lower() == low or (ch.value is not None and ch.value.lower() == low)), 0)
-        return await self._ask(_Question(prompt=prompt, choices=list(choices), index=index,
+        return await self._ask(Question(prompt=prompt, choices=list(choices), index=index,
                                          allow_free_text=allow_free_text, on_highlight=on_highlight))
 
-    async def _ask(self, q: _Question) -> str:
+    async def _ask(self, q: Question) -> str:
         async with self._ask_lock:
             if self.closed:
                 raise EOFError
@@ -2680,8 +1736,8 @@ class FullScreen:
         depth = self.app.color_depth
         if depth == ColorDepth.DEPTH_24_BIT:
             return True
-        return (depth != ColorDepth.DEPTH_1_BIT and "PROMPT_TOOLKIT_COLOR_DEPTH" not in os.environ
-                and os.environ.get("COLORTERM", "").strip().lower() in ("truecolor", "24bit"))
+        return (depth != ColorDepth.DEPTH_1_BIT and not env_present("PROMPT_TOOLKIT_COLOR_DEPTH")
+                and env_raw("COLORTERM", "").strip().lower() in ("truecolor", "24bit"))
 
     def replay(self) -> None:
         """Rich 一律產生 24 位元色，原樣寫給只認 256 色的終端機會顯示錯，而 prompt_toolkit 會依輸出的色彩深度轉換。"""

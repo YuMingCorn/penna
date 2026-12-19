@@ -24,8 +24,8 @@ from urllib.parse import quote
 
 import httpx
 
-from ...runtime.events import Event, Notice, StreamDone, TextDelta, ThinkingDelta, ToolCallArgsDelta, ToolCallStart
-from ..client import ModelHTTPError, _sse_chunks, repair_tool_json, safe_token_count, usage_event
+from ...utils.events import Event, Notice, StreamDone, TextDelta, ThinkingDelta, ToolCallArgsDelta, ToolCallStart
+from ..client import ModelHTTPError, sse_chunks as _sse_chunks, repair_tool_json, safe_token_count, usage_event
 from ..sampling import Sampling
 from .base import ProviderModel, content_text, image_url_of, merge_dict, parse_data_url, system_text
 

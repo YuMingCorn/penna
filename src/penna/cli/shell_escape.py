@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import re
 import time
 from collections.abc import Iterable
@@ -13,9 +12,9 @@ from rich.console import Console
 from rich.text import Text
 
 from ..config.defaults import int_constant
-from ..context.config import is_placeholder_api_key, mask_url_password
-from ..tools.shell import (CAPTURE_LIMIT, MAX_STREAM_BYTES, PIPE_CLOSE_GRACE_S, PROGRESS_INTERVAL_S,
-                           PROGRESS_STEP_BYTES, _HeadAndTail, decode, spawn, wait_exited)
+from ..config.primitives import env_copy, is_placeholder_api_key, mask_url_password
+from ..utils.shell import (CAPTURE_LIMIT, MAX_STREAM_BYTES, PIPE_CLOSE_GRACE_S, PROGRESS_INTERVAL_S,
+                           PROGRESS_STEP_BYTES, HeadAndTail as _HeadAndTail, decode, spawn, wait_exited)
 from ..utils.humanize import fmt_bytes
 from ..utils.redact import MIN_LITERAL_SECRET_CHARS, redact_secrets
 from .history import mask_command_secrets
@@ -210,7 +209,7 @@ async def run_user_shell(command: str, app: App) -> UserShellResult:
     workdir = Path(getattr(scope, "workdir", None) or Path.cwd())
     services = getattr(agent, "services", None)
     child_env = getattr(services, "child_env", None)
-    env = child_env.environ_without_secrets() if child_env is not None else dict(os.environ)
+    env = child_env.environ_without_secrets() if child_env is not None else env_copy()
     known = _known_secrets(app)
     masked_cmd = _scrub(command, known)
     renderer = getattr(app, "renderer", None)

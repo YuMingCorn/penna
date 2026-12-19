@@ -60,12 +60,7 @@ _MOVES: dict[SidecarState, frozenset[SidecarState]] = {
 }
 
 
-def _accepts_kwarg(fn: Any, kw: str) -> bool:
-    try:
-        params = inspect.signature(fn).parameters
-    except (TypeError, ValueError):
-        return False
-    return kw in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+from ..utils.async_ops import accepts_kwarg as _accepts_kwarg
 
 
 @dataclass(eq=False)

@@ -8,12 +8,13 @@ from __future__ import annotations
 
 import base64
 import ctypes
-import os
 import shutil
 import subprocess
 import sys
 import time
 from typing import Any
+
+from ..config.primitives import env_raw
 
 CF_UNICODETEXT = 13
 GMEM_MOVEABLE = 0x0002
@@ -29,7 +30,7 @@ def osc52_sequence(text: str, *, selection: str = "c", tmux: bool | None = None)
     """
     payload = base64.b64encode(text.encode("utf-8")).decode("ascii")
     seq = f"\x1b]52;{selection};{payload}\x07"
-    in_tmux = bool(os.environ.get("TMUX")) if tmux is None else tmux
+    in_tmux = bool(env_raw("TMUX")) if tmux is None else tmux
     if in_tmux:
         return f"\x1bPtmux;\x1b{seq}\x1b\\"
     return seq

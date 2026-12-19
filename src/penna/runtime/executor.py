@@ -952,3 +952,6 @@ def _workdir_relative_path(path: Path, workdir: Path) -> str:
         return Path(path).resolve().relative_to(Path(workdir).resolve()).as_posix()
     except ValueError:
         return Path(path).as_posix()
+
+
+workdir_relative_path = _workdir_relative_path

@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterator
 
-from .base import Tool, ToolContext, _async, _rel, obj, resolve_path
+from .base import Tool, ToolContext, async_handler as _async, rel_path as _rel, obj, resolve_path
 from .documents import MAX_TEXT_FILE_BYTES
 from .files import denied_reads
 

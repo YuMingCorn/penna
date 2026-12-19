@@ -62,12 +62,7 @@ def _default_tool_timeout_s() -> float:
     return min(float_constant("DEFAULT_TOOL_TIMEOUT_S"), float_constant("MAX_TOOL_TIMEOUT"))
 
 
-def _accepts_kwarg(fn: Any, kw: str) -> bool:
-    try:
-        params = inspect.signature(fn).parameters
-    except (TypeError, ValueError):
-        return False
-    return kw in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+from ..utils.async_ops import accepts_kwarg as _accepts_kwarg
 
 
 def _default_compaction() -> CompactionConfig:
@@ -139,7 +134,7 @@ class RunConfig:
     memory_recall: Literal["index_only", "keyword", "llm"] | None = _policy(Inherit.INHERIT, default=None)
     memory_read_only: bool = _policy(Inherit.INHERIT, default=False)
     llm_judges_enabled: bool = _policy(Inherit.INHERIT, default=False)
-    default_subagent_background: bool = _policy(Inherit.INHERIT, default=True)
+    default_subagent_background: bool = _policy(Inherit.INHERIT, default=False)
     memory_extraction: bool = _policy(Inherit.RESET, default=False)
     memory_extraction_skip_external: bool = _policy(Inherit.INHERIT, default=True)
     max_depth: int = _policy(Inherit.INHERIT, default_factory=lambda: _int_constant("DEFAULT_MAX_DEPTH"))
@@ -380,7 +375,6 @@ class RuntimeServices:
     mcp: MCPManager | None = _policy(Inherit.INHERIT, default=None)
     child_env: ChildEnv = _policy(Inherit.INHERIT, default_factory=_default_child_env)
     owner_ids: Iterator[int] = _policy(Inherit.INHERIT, default_factory=lambda: itertools.count(1), repr=False)
-    _foreground_promoters: dict[str, Callable[[], str | None]] = _policy(Inherit.INHERIT, default_factory=dict, repr=False)
     _background_event_sink: Callable[[ev.Event], None] | None = _policy(Inherit.INHERIT, default=None, repr=False)
     _shared_workspace_locks: dict[str, asyncio.Lock] = _policy(Inherit.INHERIT, default_factory=dict, repr=False)
     _bg_subagent_slots: Any = _policy(Inherit.INHERIT, default=None, repr=False)
@@ -464,25 +458,6 @@ class RuntimeServices:
                 sink(event)
             except Exception:  # noqa: BLE001
                 pass
-
-    def register_foreground_subagent(self, name: str, promote: Callable[[], str | None]) -> None:
-        self._foreground_promoters[name] = promote
-
-    def unregister_foreground_subagent(self, name: str) -> None:
-        self._foreground_promoters.pop(name, None)
-
-    def has_foreground_subagents(self) -> bool:
-        return bool(self._foreground_promoters)
-
-    def background_foreground_subagents(self) -> list[str]:
-        """Promote all currently running foreground subagents into BackgroundTaskRunner; returns new task IDs."""
-        promoted: list[str] = []
-        for name, promote in list(self._foreground_promoters.items()):
-            task_id = promote()
-            if task_id is not None:
-                promoted.append(task_id)
-                self._foreground_promoters.pop(name, None)
-        return promoted
 
     async def aclose(self, closer_timeout_s: float = 2.5) -> None:
         self.permission_queue.deny_all("shutdown")
@@ -741,12 +716,6 @@ class Agent:
             except NoModelConfiguredError:
                 return None
         return None
-
-    def has_foreground_subagents(self) -> bool:
-        return self.services.has_foreground_subagents()
-
-    def background_foreground_subagents(self) -> list[str]:
-        return self.services.background_foreground_subagents()
 
     def adopt_session(self, session: Session) -> None:
         self.discard_sidecar("conversation changed")   # 換對話：背景摘要寫的是舊的那一段，記錄也寫進舊對話

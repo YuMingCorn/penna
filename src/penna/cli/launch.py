@@ -5,6 +5,7 @@ import sys
 import threading
 from typing import TYPE_CHECKING
 
+from ..config.primitives import env_raw
 from ..context.config import env_bool
 from .term import flush_stdio, restore_windows_console, setup_windows_console
 from .trust_gate import ensure_workspace_trust
@@ -127,7 +128,7 @@ def main(argv: list[str], *, boot: BootstrapState) -> None:
 
             setup_windows_console()
             boot.mark("args_parsed")
-            target_workdir = Path(args.workdir or os.environ.get("AGENT_WORKDIR") or os.getcwd()).expanduser().resolve()
+            target_workdir = Path(args.workdir or env_raw("AGENT_WORKDIR") or os.getcwd()).expanduser().resolve()
             boot.workdir = target_workdir
             decision = ensure_workspace_trust(target_workdir, _LazyConsole(highlight=False),
                                               explicit_trust=bool(args.trust), interactive=True)
@@ -139,7 +140,7 @@ def main(argv: list[str], *, boot: BootstrapState) -> None:
             if wants_fullscreen(args):
                 import asyncio
 
-                workdir = Path(args.workdir or os.environ.get("AGENT_WORKDIR") or os.getcwd()).expanduser().resolve()
+                workdir = Path(args.workdir or env_raw("AGENT_WORKDIR") or os.getcwd()).expanduser().resolve()
                 try:
                     rc = asyncio.run(run_fullscreen(args, boot, workdir))
                 finally:
@@ -171,13 +172,15 @@ async def run_fullscreen(args: argparse.Namespace, boot: BootstrapState, workdir
     import asyncio
 
     screen = open_screen(workdir, boot=boot)
-    screen.starting_up = True
+    loop = asyncio.get_running_loop()
+    screen.ui.store.bind(loop)
     boot.mark("screen_opened")
     boot.mark_first_frame(screen.app.after_render)
-    drawn: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    drawn: asyncio.Future[None] = loop.create_future()
     screen.app.after_render.add_handler(lambda _app: drawn.done() or drawn.set_result(None))
     main_task = asyncio.current_task()
     startup_aborted = False
+    screen_task: asyncio.Task[None] | None = None
 
     def _abort_startup() -> None:
         nonlocal startup_aborted
@@ -187,14 +190,16 @@ async def run_fullscreen(args: argparse.Namespace, boot: BootstrapState, workdir
         if main_task is not None and not main_task.done():
             main_task.cancel()
 
+    async def _start_screen() -> None:
+        nonlocal screen_task
+        if screen_task is not None:
+            return
+        screen_task = asyncio.create_task(screen.run())
+        await asyncio.wait({drawn, screen_task}, return_when=asyncio.FIRST_COMPLETED)
+
     screen.on_force_exit = _abort_startup
-    screen_task = asyncio.create_task(screen.run())
     rc = 1
     try:
-        await asyncio.wait({drawn, screen_task}, return_when=asyncio.FIRST_COMPLETED)
-        if not drawn.done():
-            rc = 130 if startup_aborted or screen.forced_exit_requested else 1
-            return rc
         app = await asyncio.to_thread(_import_app)
         boot.mark("app_imported")
         from .commands import COMMANDS
@@ -225,7 +230,10 @@ async def run_fullscreen(args: argparse.Namespace, boot: BootstrapState, workdir
 
         screen.set_commands(all_slash_commands(agent.services.project))
         screen.set_history(make_history())
-        rc = await app.run_session(args, boot, console, agent, cfg, screen=screen, startup_notices=startup_buf)
+        rc = await app.run_session(
+            args, boot, console, agent, cfg,
+            screen=screen, startup_notices=startup_buf, on_ready_to_render=_start_screen,
+        )
         return rc
     except asyncio.CancelledError:
         if not (startup_aborted or screen.forced_exit_requested):
@@ -235,7 +243,11 @@ async def run_fullscreen(args: argparse.Namespace, boot: BootstrapState, workdir
         rc = 130
         return rc
     finally:
-        if startup_aborted or screen.forced_exit_requested or rc == 130:
+        if screen_task is None:
+            if rc != 0 and rc != 130:
+                screen.replay()
+            screen.close()
+        elif startup_aborted or screen.forced_exit_requested or rc == 130:
             screen.restore_terminal_now(replay=True)
             screen.close()
             try:
