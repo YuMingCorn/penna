@@ -9,6 +9,7 @@ from urllib.parse import urlparse
 from penna import __version__
 from penna.config.defaults import int_constant
 from penna.tools.base import Tool, ToolContext, ToolOutput, obj, truncate
+from penna.tools.web_search import _read_capped
 from penna.utils.documents import looks_binary
 
 if TYPE_CHECKING:
@@ -76,19 +77,6 @@ MAX_REDIRECTS = 5
 FETCH_TOTAL_TIMEOUT_S = 30.0
 
 
-async def _read_capped(response: httpx.Response) -> tuple[bytes, bool]:
-    chunks: list[bytes] = []
-    size = 0
-    max_bytes = int_constant("WEB_FETCH_MAX_BYTES")
-    async for chunk in response.aiter_bytes():
-        room = max_bytes - size
-        chunks.append(chunk[:room])
-        size += len(chunks[-1])
-        if len(chunk) > room:
-            return b"".join(chunks), True
-    return b"".join(chunks), False
-
-
 def _decode(response: httpx.Response, data: bytes) -> str:
     try:
         return data.decode(response.encoding or "utf-8", errors="replace")
@@ -116,7 +104,7 @@ async def _web_fetch(args: dict[str, Any], ctx: ToolContext, *, timeout_s: float
                     async with client.stream("GET", current) as r:
                         location = r.headers.get("location")
                         if not r.is_redirect or not location:
-                            data, cut_off = await _read_capped(r)
+                            data, cut_off = await _read_capped(r, int_constant("WEB_FETCH_MAX_BYTES"))
                             break
                     target = str(r.url.join(location))
                     target_scheme = urlparse(target).scheme.lower()

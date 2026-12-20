@@ -192,14 +192,6 @@ def _extract_grep_meta(args: dict[str, Any]) -> ToolMeta:
     return ToolMeta(output_mode=mode)
 
 
-def _extract_read_meta(args: dict[str, Any]) -> ToolMeta:
-    return ToolMeta(
-        file_path=str(args.get("file_path") or ""),
-        offset=_pos_int(args.get("offset")),
-        limit=_pos_int(args.get("limit")),
-    )
-
-
 def _fmt_ask_user_args(args: dict[str, Any], _workdir: Path | None) -> str:
     return call_headers(args) or fmt_args(args)
 
@@ -404,7 +396,11 @@ def _transform_ask_user_result(content: str) -> str:
 TOOL_RENDER_SPECS: dict[str, ToolRenderSpec] = {
     "Read": ToolRenderSpec(
         style=_STYLE_READ,
-        extract_meta=_extract_read_meta,
+        extract_meta=lambda args: ToolMeta(
+            file_path=str(args.get("file_path") or ""),
+            offset=_pos_int(args.get("offset")),
+            limit=_pos_int(args.get("limit")),
+        ),
         format_args=_fmt_read_args,
         summarize=_summarize_read,
     ),

@@ -29,8 +29,6 @@ from penna.trace.diagnostics import (
 )
 from penna.trace.export import main as export_main
 
-_TRACE_SUBCOMMANDS = ("inspect", "cache", "diff", "replay", "export")
-
 
 def _make_console(stream: Any = None) -> Console:
     return Console(file=stream or sys.stdout, highlight=False, soft_wrap=True)

@@ -236,20 +236,6 @@ def _read_complete_lines(path: Path, warnings: list[str]) -> bytes:
         return _read_and_heal()
 
 
-def _parse_records(data: bytes, name: str, warnings: list[str],
-                   only_prefixes: tuple[bytes, ...] | None) -> Iterator[dict[str, Any]]:
-    for n, line in enumerate(io.BytesIO(data), 1):
-        if not line.strip() or _is_unneeded(line, only_prefixes):
-            continue
-        try:
-            rec = loads_untrusted(line.decode("utf-8", errors="replace"))
-        except ValueError:
-            warnings.append(f"{name} 第 {n} 行不是完整的紀錄，已略過。")
-            continue
-        if isinstance(rec, dict):
-            yield rec
-
-
 def _is_unneeded(line: bytes, only_prefixes: tuple[bytes, ...] | None) -> bool:
     if only_prefixes is not None:
         return not line.startswith(only_prefixes)

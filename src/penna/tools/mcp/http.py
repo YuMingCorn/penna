@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Collection, Iterator, Mapping
+from collections.abc import AsyncIterator, Collection, Mapping
 from typing import Any
 from urllib.parse import urlparse
 
@@ -111,16 +111,6 @@ def build_streamable_http_headers(
     if authorization:
         headers["Authorization"] = _reject_control_chars(authorization, "Authorization")
     return headers
-
-
-def sse_event_payloads(text: str) -> Iterator[str]:
-    for block in text.replace("\r\n", "\n").replace("\r", "\n").split("\n\n"):
-        data_lines = [ln[5:].lstrip() for ln in block.split("\n") if ln.startswith("data:")]
-        if not data_lines:
-            continue
-        payload = "\n".join(data_lines).strip()
-        if payload:
-            yield payload
 
 
 async def iter_sse_messages(lines: AsyncIterator[str]) -> AsyncIterator[dict[str, Any]]:

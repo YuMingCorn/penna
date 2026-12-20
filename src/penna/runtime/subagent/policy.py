@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 from penna.config.defaults import int_constant
 from penna.model.pricing import format_cost_usd
 from penna.permission.engine import MODE_ORDER
-from penna.permission.modes import normalize_mode
+from penna.config.modes import normalize_mode
 from penna.runtime.agent.defs import AgentDef, AgentDefs, resolve_agent_type
 from penna.runtime.subagent.slots import (
     bg_limit_error,

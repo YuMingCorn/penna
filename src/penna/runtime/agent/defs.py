@@ -39,7 +39,7 @@ from penna.context.plugins import (
 )
 from penna.context.project import contained_agent_files, frontmatter_list
 from penna.model.pool import normalize_tier, parse_tier_hint
-from penna.permission.modes import normalize_mode
+from penna.config.modes import normalize_mode
 from penna.permission.trust import project_scan_roots, project_trust_root
 from penna.runtime.core.hooks import HookOrigin
 

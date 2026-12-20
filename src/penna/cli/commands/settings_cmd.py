@@ -79,7 +79,7 @@ from penna.context.settings import (
 )
 from penna.context.user_file import slot_for_setting
 from penna.model.sampling import Sampling
-from penna.permission.modes import MODES
+from penna.config.modes import MODES
 from penna.runtime.core.loop import install_hook_runners
 
 

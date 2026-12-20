@@ -44,7 +44,7 @@ from penna.context.memory.store import (
 )
 from penna.context.project import ProjectContext
 from penna.permission.engine import CheckScope, Decision, PermissionEngine
-from penna.permission.modes import normalize_mode
+from penna.config.modes import normalize_mode
 from penna.tools import default_tools
 
 PROPS = settings(max_examples=60, deadline=None, derandomize=True, database=None,

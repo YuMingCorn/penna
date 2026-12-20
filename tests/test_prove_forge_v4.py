@@ -16,7 +16,7 @@ from typing import Any
 
 from penna.context.compact import select_recent_tail
 from penna.permission.engine import MODE_ORDER
-from penna.permission.modes import MODE_ALIASES, MODES
+from penna.config.modes import MODE_ALIASES, MODES
 from penna.runtime.agent.defs import AgentDef
 from penna.runtime.core.loop_guard import (
     LoopGuard,

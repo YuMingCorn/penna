@@ -10,8 +10,8 @@ from typing import Any
 from penna.context.compact import CompactionConfig
 from penna.context.session import Session
 from penna.permission.engine import CheckScope, PermissionEngine
-from penna.permission.modes import normalize_mode
-from penna.permission.rules import parse_rule
+from penna.config.modes import normalize_mode
+from penna.config.rules import parse_rule
 from penna.runtime.agent.agent import (
     Agent,
     AskUserFn,

@@ -105,7 +105,6 @@ REQUIRED_FIELD = {"command": "command", "prompt": "prompt", "http": "url"}
 HOOK_TYPES = tuple(REQUIRED_FIELD)
 MAX_HOOKS_PER_EVENT = 16
 PLACEHOLDER_RX = re.compile(r"\$ARGUMENTS|\{\{\s*([A-Za-z_][\w.]*)\s*\}\}")
-FENCE_RX = re.compile(r"```(?:json)?\s*(.*?)```", re.S)
 PROMPT_HOOK_SYSTEM = (
     "You evaluate one lifecycle event of a coding agent and decide whether it may proceed. "
     'Reply with a single JSON object only: {"ok": true} to allow, or {"ok": false, "reason": "..."} to block. '

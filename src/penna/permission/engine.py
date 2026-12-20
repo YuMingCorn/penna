@@ -57,9 +57,9 @@ from penna.permission.bash_policy import bash_spec_matches as _bash_spec_matches
 from penna.permission.bash_policy import command_name as _command_name
 from penna.permission.bash_policy import file_targets_tuple as _file_targets_tuple
 from penna.permission.bash_policy import looks_like_path as _looks_like_path
-from penna.permission.modes import MODES as MODES
-from penna.permission.modes import never_asks
-from penna.permission.rules import Rule, parse_rule
+from penna.config.modes import MODES as MODES
+from penna.config.modes import never_asks
+from penna.config.rules import Rule, parse_rule
 from penna.permission.trust import TRUST_FILE_NAME
 from penna.sandbox.sandbox import IsolationTier, SandboxStatus
 from penna.tools.base import Tool, expand_home, is_secret_env_name
@@ -116,13 +116,6 @@ class Decision:
     record: bool = False
     asked: bool = False                  # 這個拒絕是把 ask 轉成的（dontAsk）：模型該放棄這個呼叫，使用者可以放行
     rules: tuple[str, ...] = ()          # 放行這個呼叫的 allow 規則，給 /allow 用；只有 allow 規則放得過的才有
-
-
-def dont_ask_denial(asked: Decision, rules: Sequence[Rule] = ()) -> Decision:
-    """dontAsk 模式（同 Claude Code）：本來要詢問的操作一律拒絕。原本要問的理由留在訊息裡，讓模型知道怎麼補救。"""
-    return Decision("deny", f"dontAsk 模式不詢問使用者，這個操作需要確認，所以拒絕"
-                            f"（denied because the session is in dontAsk mode）：{asked.reason or '需確認'}", "mode",
-                    asked=True, rules=tuple(str(r) for r in rules))
 
 
 CASE_INSENSITIVE_PATHS = sys.platform in ("win32", "darwin")
@@ -1564,7 +1557,14 @@ class PermissionEngine:
             return d
         # 只有「模式預設要問」的 ask，加一條 allow 規則就放得過；ask 規則、hook 的 ask、受保護的目標、記憶寫入都放不過
         rules = self.suggest_rules(at, tool, args) if d.source == "default" else []
-        return dont_ask_denial(d, rules)
+        return Decision(
+            "deny",
+            f"dontAsk 模式不詢問使用者，這個操作需要確認，所以拒絕"
+            f"（denied because the session is in dontAsk mode）：{d.reason or '需確認'}",
+            "mode",
+            asked=True,
+            rules=tuple(str(r) for r in rules),
+        )
 
     def check(self, at: CheckScope, tool: Tool, args: dict[str, Any]) -> Decision:
         return self.convert_ask(at, tool, args, self.decide(at, tool, args))

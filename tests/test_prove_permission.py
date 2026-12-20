@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from penna.permission.engine import MODE_ORDER, MODES, UNPROTECTED_AGENT_SUBDIRS
-from penna.permission.modes import never_asks
+from penna.config.modes import never_asks
 from penna.runtime.subagent.runner import (
     PARENT_MODE_WINS,
     agent_tool,

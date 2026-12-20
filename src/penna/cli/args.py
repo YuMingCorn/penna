@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 
 from penna import __version__
-from penna.permission.modes import MODE_ALIASES, MODES
+from penna.config.modes import MODE_ALIASES, MODES
 
 TYPE_CHECKING = False   # 型別檢查器認得這個名稱
 if TYPE_CHECKING:
