@@ -1,0 +1,368 @@
+from __future__ import annotations
+
+import os
+from collections.abc import Iterable, Sequence
+from pathlib import Path
+from typing import Any, cast
+
+from ..config.defaults import int_constant
+from ..context.compact import estimate_text
+from ..context.memory.store import FileMemoryStore, content_sha256, file_sha256, find_store_for_path
+from .base import ToolContext, ToolOutput, is_secret_env_name, resolve_path, validate_path_input
+from .documents import MAX_TEXT_FILE_BYTES, DocumentError, decode_text, document_lines, looks_binary
+from .images import extension_note, load_image, oversize_message, sniff_image_file
+
+_UTF32_BOMS = (b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")
+_CLEARED_PREFIXES = ("[舊的工具輸出已清除", "<context-pointer")
+_STALE_HASH_MAX_BYTES = 16 * 1024 * 1024
+
+READ_FOOTER_RESERVE = 400
+READ_DEDUP_PREFIX = "[already in context:"
+
+
+def _decode_read_text(raw_bytes: bytes) -> tuple[str, str, int]:
+    if raw_bytes.startswith(_UTF32_BOMS):
+        text, encoding = raw_bytes.decode("utf-32", errors="replace"), "utf-32"
+    else:
+        text, encoding = decode_text(raw_bytes)
+    nul_count = text.count("\x00")
+    if nul_count:
+        text = text.replace("\x00", "")
+    return text, encoding, nul_count
+
+
+def _cut_oversized_first_line(row: str, budget: int) -> str:
+    return f"{row[:max(budget - 80, 0)]} ... [line cut: it has {len(row)} chars; the rest is not shown]"
+
+
+def _whole_lines(rows: Iterable[str], budget: int, token_budget: int = 0) -> list[str]:
+    out: list[str] = []
+    used = tokens = 0
+    for row in rows:
+        cost = estimate_text(row) + 1 if token_budget > 0 else 0
+        if used + len(row) + 1 > budget or (token_budget > 0 and tokens + cost > token_budget):
+            if not out:
+                out.append(_cut_oversized_first_line(row, min(budget, token_budget) if token_budget > 0 else budget))
+            break
+        out.append(row)
+        used += len(row) + 1
+        tokens += cost
+    return out
+
+
+def read_token_budget(window: int) -> int:
+    """單頁 Read 的 token 上限：大視窗維持 2,500–8,000，小視窗（< 16,000，如 4096）依 window // 10 縮放不塞爆上下文。"""
+    if window <= 0:
+        return 0
+    if window < 16_000:
+        return max(256, window // 10)
+    return min(8_000, max(2_500, window // 10))
+
+
+def _window_of(ctx: ToolContext) -> int:
+    agent = ctx.agent
+    return int(agent.window_tokens() or 0) if agent is not None else 0
+
+
+def _page(rows: Iterable[str], total: int, start: int, note: str = "", token_budget: int = 0) -> str:
+    shown = _whole_lines(rows, int_constant("READ_MAX_OUTPUT") - READ_FOOTER_RESERVE, token_budget)
+    body = "\n".join(shown) + note
+    rest = total - (start + len(shown))
+    if rest > 0:
+        more = f", limit={len(shown)}" if token_budget > 0 else ""
+        if token_budget > 0:
+            body += f"\n[TRUNCATED: showing lines {start + 1}-{start + len(shown)} of {total} total lines; NOT end of file]"
+        body += f"\n... ({rest} more lines; continue with offset={start + len(shown) + 1}{more})"
+    return body
+
+
+def _list_dir(p: Path, offset: int, limit: int) -> str:
+    try:
+        with os.scandir(p) as it:
+            found = [(e.name, e.is_dir()) for e in it if not is_secret_env_name(e.name)]
+    except OSError as e:
+        return f"Error: {e}"
+    if not found:
+        return "(empty directory)"
+    found.sort(key=lambda item: (not item[1], item[0].lower()))
+    rows = [name + "/" if is_dir else name for name, is_dir in found]
+    start = max(offset, 1) - 1
+    if start >= len(rows):
+        return f"(offset {offset} is past the end: the directory has {len(rows)} entries)"
+    return _page(iter(rows[start:start + max(limit, 1)]), len(rows), start)
+
+
+def too_large(p: Path, label: str) -> str:
+    size = os.path.getsize(p)
+    if size <= MAX_TEXT_FILE_BYTES:
+        return ""
+    return (f"Error: {label} is {size:,} bytes; this tool handles text files up to {MAX_TEXT_FILE_BYTES:,} bytes. "
+            "Search it with Grep or look at part of it with Bash (head, tail).")
+
+
+def _read_image(p: Path, label: str) -> ToolOutput | str | None:
+    """檔頭是 PNG/JPEG/WebP/GIF/BMP 就回附件（或超過大小上限／損毀截斷的錯誤）；不是圖片就回 None 走一般流程。"""
+    media = sniff_image_file(p)
+    if media is None:
+        return None
+    size = p.stat().st_size
+    if size > int_constant("MAX_IMAGE_BYTES"):
+        return oversize_message(label, size)
+    image = load_image(p, media)
+    if image is None:
+        return f"Error: corrupted or truncated image {label} ({media}, binary file, {size} bytes); cannot attach as image."
+    return ToolOutput(image.summary(extension_note(p, media)), images=(image,))
+
+
+def _mtime_ns(p: Path) -> int:
+    try:
+        return p.stat().st_mtime_ns
+    except OSError:
+        return -1
+
+
+def _read_ledger(ctx: ToolContext) -> dict[tuple[str, int, int], dict[str, Any]] | None:
+    """Per-session ledger mapping (resolved_path, offset, limit) to mtime, call_id, and rendered body."""
+    session = ctx.session
+    if session is None or not hasattr(session, "messages"):
+        return None
+    ledger = getattr(session, "read_ledger", None)
+    if not isinstance(ledger, dict):
+        ledger = {}
+        setattr(session, "read_ledger", ledger)
+    return ledger
+
+
+def _tool_text(content: object) -> str:
+    """Extract text from a tool message (joining text parts when images are attached)."""
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return ""
+    return "".join(str(p.get("text") or "") for p in content if isinstance(p, dict) and p.get("type") == "text")
+
+
+def _still_visible(ctx: ToolContext, seen: dict[str, Any] | str) -> bool:
+    messages = getattr(ctx.session, "messages", None) or []
+    if isinstance(seen, str):
+        body = seen
+        call_id = ""
+    else:
+        call_id = str(seen.get("call_id") or "")
+        body = str(seen.get("body") or "")
+    if call_id:
+        for m in messages:
+            if m.get("role") == "tool" and m.get("tool_call_id") == call_id:
+                txt = _tool_text(m.get("content"))
+                return bool(txt) and not txt.startswith(_CLEARED_PREFIXES) and "<context-pointer " not in txt
+        return False
+    if not body:
+        return False
+    probe = body[:256]
+    return any(
+        m.get("role") == "tool" and _tool_text(m.get("content")).startswith(probe)
+        for m in messages
+    )
+
+
+def memory_stores(ctx: ToolContext) -> Sequence[FileMemoryStore]:
+    agent = ctx.agent
+    if agent is None:
+        return ()
+    stores = getattr(agent.services.permissions, "memory_stores", ())
+    if stores:
+        return cast(Sequence[FileMemoryStore], stores)
+    project = getattr(agent.services, "project", None)
+    return cast(Sequence[FileMemoryStore], getattr(project, "memory_stores", ())) if project is not None else ()
+
+
+def read_hashes(ctx: ToolContext) -> dict[Path, str]:
+    """Per-session/context map of resolved memory file paths to last-seen on-disk SHA-256 hex digests."""
+    holder = ctx.session if ctx.session is not None else (getattr(ctx.agent, "scope", None) or ctx.agent or ctx)
+    hashes = getattr(holder, "read_hashes", None)
+    if not isinstance(hashes, dict):
+        hashes = {}
+        try:
+            setattr(holder, "read_hashes", hashes)
+        except (AttributeError, TypeError):
+            hashes = getattr(ctx, "read_hashes", None)
+            if not isinstance(hashes, dict):
+                hashes = {}
+                setattr(ctx, "read_hashes", hashes)
+    return hashes
+
+
+def memory_store_for(ctx: ToolContext, p: Path) -> FileMemoryStore | None:
+    stores = memory_stores(ctx)
+    return find_store_for_path(p, stores) if stores else None
+
+
+def seen_memory_hash(ctx: ToolContext, p: Path) -> str | None:
+    try:
+        return read_hashes(ctx).get(p.resolve())
+    except OSError:
+        return None
+
+
+def set_memory_hash(ctx: ToolContext, p: Path, digest: str) -> None:
+    try:
+        read_hashes(ctx)[p.resolve()] = digest
+    except OSError:
+        pass
+
+
+def remember_memory_hash(ctx: ToolContext, p: Path, raw_bytes: bytes | None = None) -> str | None:
+    if memory_store_for(ctx, p) is None:
+        return None
+    try:
+        digest = content_sha256(raw_bytes) if raw_bytes is not None else file_sha256(p)
+        read_hashes(ctx)[p.resolve()] = digest
+        return digest
+    except OSError:
+        return None
+
+
+def memory_hash_conflict(ctx: ToolContext, p: Path, action: str, raw_bytes: bytes | None = None) -> str:
+    if memory_store_for(ctx, p) is None:
+        return ""
+    seen = seen_memory_hash(ctx, p)
+    if seen is None:
+        return ""
+    try:
+        if raw_bytes is not None:
+            actual = content_sha256(raw_bytes)
+        else:
+            if not p.is_file():
+                return (
+                    f"Error: memory file was removed externally since last Read; "
+                    f"please check or Read it again before {action}."
+                )
+            actual = file_sha256(p)
+    except OSError:
+        return ""
+    if actual != seen:
+        return (
+            f"Error: memory file was modified externally since last Read (SHA-256 mismatch); "
+            f"please Read it again before {action}."
+        )
+    return ""
+
+
+def file_read_digests(ctx: ToolContext) -> dict[Path, str]:
+    holder = ctx.session if ctx.session is not None else (getattr(ctx.agent, "scope", None) or ctx.agent or ctx)
+    digests = getattr(holder, "read_file_digests", None)
+    if not isinstance(digests, dict):
+        digests = {}
+        try:
+            setattr(holder, "read_file_digests", digests)
+        except (AttributeError, TypeError):
+            digests = getattr(ctx, "read_file_digests", None)
+            if not isinstance(digests, dict):
+                digests = {}
+                setattr(ctx, "read_file_digests", digests)
+    return digests
+
+
+def stale_read(ctx: ToolContext, p: Path, action: str) -> str:
+    """讀過的檔案在 Read 之後被別處改過就回錯誤訊息；沒讀過的檔案不檢查。"""
+    resolved = p.resolve()
+    seen = ctx.read_mtimes.get(resolved)
+    if seen is None:
+        return ""
+    try:
+        st = p.stat()
+        if st.st_mtime > seen + 1e-6:
+            return f"Error: file was modified externally since last Read; please Read it again before {action}."
+        seen_digest = file_read_digests(ctx).get(resolved)
+        if seen_digest is not None and st.st_size <= _STALE_HASH_MAX_BYTES:
+            if file_sha256(p) != seen_digest:
+                return f"Error: file was modified externally since last Read; please Read it again before {action}."
+    except OSError:
+        pass
+    return ""
+
+
+def remember_mtime(ctx: ToolContext, p: Path) -> None:
+    try:
+        resolved = p.resolve()
+        st = p.stat()
+        ctx.read_mtimes[resolved] = st.st_mtime
+        if p.is_file() and st.st_size <= _STALE_HASH_MAX_BYTES:
+            file_read_digests(ctx)[resolved] = file_sha256(p)
+    except OSError:
+        pass
+
+
+def read_file(args: dict[str, Any], ctx: ToolContext) -> str | ToolOutput:
+    raw_path = str(args["file_path"])
+    if bad := validate_path_input(raw_path):
+        return f"Error: {bad}"
+    try:
+        p = resolve_path(ctx.workdir, raw_path)
+        offset, limit = int(args.get("offset") or 1), int(args.get("limit") or 2000)
+        if p.is_dir():
+            return _list_dir(p, offset, limit)
+    except (OSError, ValueError) as e:
+        return f"Error: {e}"
+    note = ""
+    raw_bytes: bytes | None = None
+    try:
+        lines = document_lines(p)
+        if lines is None:
+            if (image := _read_image(p, args["file_path"])) is not None:
+                if isinstance(image, ToolOutput):
+                    remember_mtime(ctx, p)
+                    remember_memory_hash(ctx, p)
+                return image
+            if refusal := too_large(p, args["file_path"]):
+                return refusal
+            raw_bytes = p.read_bytes()
+            if looks_binary(raw_bytes):
+                return f"Error: {args['file_path']} is a binary file ({len(raw_bytes)} bytes); Read shows text only."
+            text, encoding, nul_count = _decode_read_text(raw_bytes)
+            lines = text.splitlines()
+            notes: list[str] = []
+            if encoding not in ("utf-8", "utf-8-sig"):
+                notes.append(f"(decoded as {encoding}; Edit only works on UTF-8 files)")
+            if nul_count:
+                notes.append(f"(stripped {nul_count} stray NUL byte(s) while reading)")
+            if notes:
+                note = "\n" + "\n".join(notes)
+        else:
+            note = f"\n(text extracted from {p.suffix.lower()}; Write/Edit cannot change this file)"
+    except (OSError, DocumentError) as e:
+        return f"Error: {e}"
+    remember_mtime(ctx, p)
+    cur_hash = remember_memory_hash(ctx, p, raw_bytes)
+    if not lines:
+        return "(empty file)" + note
+    start = max(offset, 1) - 1
+    if start >= len(lines):
+        return f"(offset {offset} is past the end: the file has {len(lines)} lines)" + note
+    end = min(len(lines), start + max(limit, 1))
+    rows = (f"{i:>6}\t{lines[i - 1]}" for i in range(start + 1, end + 1))
+    key = (str(p.resolve()), offset, limit)
+    ledger = _read_ledger(ctx)
+    mtime_ns = _mtime_ns(p)
+    seen = ledger.get(key) if ledger is not None else None
+    file_digest = content_sha256(raw_bytes) if raw_bytes is not None else cur_hash
+    same_content = (
+        (cur_hash is None or (seen is not None and seen.get("sha256") == cur_hash))
+        and (file_digest is None or (seen is not None and seen.get("content_sha256") == file_digest))
+    )
+    if seen is not None and seen["mtime_ns"] == mtime_ns and same_content:
+        if len(seen["body"]) >= 500 and _still_visible(ctx, seen):
+            return (f"{READ_DEDUP_PREFIX} {args['file_path']} lines {start + 1}-{seen['end']} is unchanged and still "
+                    "visible above; continue without re-reading]")
+    body = _page(rows, len(lines), start, note, read_token_budget(_window_of(ctx)))
+    seen = {
+        "mtime_ns": mtime_ns,
+        "sha256": cur_hash,
+        "content_sha256": file_digest,
+        "body": body,
+        "call_id": ctx.tool_call_id,
+        "end": start + sum(1 for row in body.split("\n") if row[:6].strip().isdigit()),
+    }
+    if ledger is not None:
+        ledger[key] = seen
+    return body

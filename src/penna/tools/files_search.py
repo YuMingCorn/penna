@@ -1,0 +1,493 @@
+from __future__ import annotations
+
+import fnmatch
+import functools
+import os
+import re
+import shutil
+import stat
+import subprocess
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any, Callable
+
+from ..config.defaults import int_constant
+from ..config.primitives import env_present, env_raw
+from .base import ToolContext, is_secret_env_name, rel_path as _rel, resolve_path, validate_path_input
+from .documents import MAX_TEXT_FILE_BYTES, looks_binary
+
+PRUNE_DIRS = frozenset({".git", ".hg", ".svn", ".bzr", ".jj", ".sl", ".venv", "venv", "node_modules", "__pycache__", ".mypy_cache",
+                        ".pytest_cache", ".ruff_cache", ".tox", ".hypothesis", ".idea", ".eggs"})
+AGENT_RECORD_DIRS = frozenset({"traces"})
+GREP_MODES = ("content", "files_with_matches", "count")
+_MAGIC = re.compile(r"[*?\[]")
+
+
+def ignored_dirs(workdir: Path) -> frozenset[str]:
+    try:
+        lines = (workdir / ".gitignore").read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return PRUNE_DIRS
+    names = {ln.strip().rstrip("/") for ln in lines}
+    return PRUNE_DIRS | {n for n in names if n and n[0] not in "#!" and not any(c in n for c in "*?[]/\\")}
+
+
+def _is_junction_path(path: str | Path) -> bool:
+    isj = getattr(os.path, "isjunction", None)
+    if isj is not None:
+        try:
+            return bool(isj(path))
+        except OSError:
+            return False
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    tag = getattr(st, "st_reparse_tag", 0)
+    return bool(tag) and tag == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", None)
+
+
+def _is_link_path(path: Path) -> bool:
+    try:
+        if path.is_symlink():
+            return True
+    except OSError:
+        return True
+    return _is_junction_path(path)
+
+
+def _is_link_entry(entry: os.DirEntry[str]) -> bool:
+    try:
+        if entry.is_symlink():
+            return True
+    except OSError:
+        return True
+    isj = getattr(entry, "is_junction", None)
+    if isj is not None:
+        try:
+            return bool(isj())
+        except OSError:
+            return True
+    return _is_junction_path(entry.path)
+
+
+def _real_path(entry: os.DirEntry[str]) -> Path:
+    return Path(os.path.realpath(entry.path))
+
+
+def denied_reads(ctx: ToolContext) -> Callable[[Path], bool] | None:
+    agent = ctx.agent
+    return None if agent is None else agent.services.permissions.read_deny_filter(agent.check_scope())
+
+
+def walk_files(root: Path, skip: frozenset[str], *, hidden: bool = True, max_depth: int | None = None,
+               denied: Callable[[Path], bool] | None = None) -> Iterator[os.DirEntry[str]]:
+    try:
+        root_resolved = Path(os.path.realpath(root))
+        root_st = os.stat(root_resolved)
+    except OSError:
+        return
+    visited_inodes: set[tuple[int, int]] = set()
+    if root_st.st_ino:
+        visited_inodes.add((root_st.st_dev, root_st.st_ino))
+    visited_paths: set[str] = {os.path.normcase(str(root_resolved))}
+    stack = [(str(root), 0)]
+    while stack:
+        d, depth = stack.pop()
+        try:
+            it = os.scandir(d)
+        except OSError:
+            continue
+        with it:
+            for e in it:
+                if not hidden and e.name.startswith("."):
+                    continue
+                try:
+                    if _is_link_entry(e):
+                        continue
+                    if e.is_dir(follow_symlinks=False):
+                        if e.name in AGENT_RECORD_DIRS and os.path.basename(d) == ".penna":
+                            continue
+                        if e.name not in skip and (max_depth is None or depth < max_depth):
+                            dir_real = Path(os.path.realpath(e.path))
+                            if not dir_real.is_relative_to(root_resolved):
+                                continue
+                            norm_dir = os.path.normcase(str(dir_real))
+                            if norm_dir in visited_paths:
+                                continue
+                            st = os.stat(dir_real)
+                            ino_key = (st.st_dev, st.st_ino) if st.st_ino else None
+                            if ino_key is not None and ino_key in visited_inodes:
+                                continue
+                            visited_paths.add(norm_dir)
+                            if ino_key is not None:
+                                visited_inodes.add(ino_key)
+                            stack.append((e.path, depth + 1))
+                    elif e.is_file(follow_symlinks=False) and not is_secret_env_name(e.name):
+                        resolved = _real_path(e)
+                        if not resolved.is_relative_to(root_resolved):
+                            continue
+                        if denied and denied(resolved):
+                            continue
+                        yield e
+                except OSError:
+                    continue
+
+
+def _segment_regex(seg: str) -> str:
+    out, i = [], 0
+    while i < len(seg):
+        c = seg[i]
+        end = seg.find("]", i + 2) if c == "[" else -1
+        if c == "*":
+            out.append("[^/]*")
+        elif c == "?":
+            out.append("[^/]")
+        elif end != -1:
+            body = seg[i + 1:end]
+            negate = body.startswith("!")
+            body = body[negate:].replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
+            if body.startswith("^"):
+                body = "\\" + body
+            out.append("[" + ("^/" if negate else "") + body + "]")
+            i = end
+        else:
+            out.append(re.escape(c))
+        i += 1
+    return "".join(out)
+
+
+def glob_regex(parts: list[str]) -> re.Pattern[str]:
+    rx = ""
+    for i, p in enumerate(parts):
+        last = i == len(parts) - 1
+        if p == "**":
+            rx += ".*" if last else "(?:[^/]+/)*"
+        else:
+            rx += _segment_regex(p) + ("" if last else "/")
+    return re.compile(rx, re.IGNORECASE if os.name == "nt" else 0)
+
+
+def glob_split(base: Path, parts: list[str]) -> tuple[Path, list[str]]:
+    """樣式開頭沒有萬用字元的幾段接在 base 後面成為搜尋的起點，其餘是要比對的部分。"""
+    i = 0
+    while i < len(parts) - 1 and not _MAGIC.search(parts[i]):
+        i += 1
+    return base.joinpath(*parts[:i]), parts[i:]
+
+
+def glob_target(args: dict[str, Any], workdir: Path) -> Path:
+    """權限檢查的目標：path 加上樣式的固定前綴（"../outside/*.txt" 的搜尋起點是 ../outside，不是 path）。"""
+    base = resolve_path(workdir, str(args.get("path") or "."))
+    pattern = str(args.get("pattern") or "").replace("\\", "/")
+    if pattern.startswith("/") or re.match(r"^[A-Za-z]:", pattern):
+        return base          # 工具會拒絕絕對樣式，不會真的搜尋
+    root, _ = glob_split(base, [p for p in pattern.split("/") if p not in ("", ".")])
+    return root.resolve()
+
+
+def _prefix_crosses_link(base: Path, parts: list[str]) -> bool:
+    cur = base
+    for seg in parts[:-1]:
+        if _MAGIC.search(seg):
+            break
+        cur = cur / seg
+        if seg != ".." and _is_link_path(cur):
+            return True
+    return False
+
+
+def glob_files(args: dict[str, Any], ctx: ToolContext) -> str:
+    raw_base = str(args.get("path") or ".")
+    if bad := validate_path_input(raw_base):
+        return f"Error: {bad}"
+    try:
+        base = resolve_path(ctx.workdir, raw_base)
+    except (OSError, ValueError) as e:
+        return f"Error: {e}"
+    pattern = args["pattern"].replace("\\", "/")
+    if pattern.startswith("/") or re.match(r"^[A-Za-z]:", pattern):
+        return "Error: pattern must be relative; put the directory in path"
+    parts = [p for p in pattern.split("/") if p not in ("", ".")]
+    if not parts:
+        return "(no matches)"
+    if _prefix_crosses_link(base, parts):
+        return "(no matches)"
+    root, rest = glob_split(base, parts)
+    if not root.is_dir():
+        return "(no matches)"
+    try:
+        rx = glob_regex(rest)
+    except re.error as e:
+        return f"Error: bad glob pattern: {e}"
+    depth = None if "**" in rest else len(rest) - 1
+    prefix = len(str(root).rstrip("\\/")) + 1
+    skip = ignored_dirs(ctx.workdir)
+    matches: list[tuple[float, str]] = []
+    for entry in walk_files(root, skip, max_depth=depth, denied=denied_reads(ctx)):
+        if rx.fullmatch(entry.path[prefix:].replace(os.sep, "/")):
+            try:
+                matches.append((entry.stat().st_mtime, entry.path))
+            except OSError:
+                continue
+    matches.sort(reverse=True)
+    max_matches = int_constant("GLOB_MAX_MATCHES")
+    shown = [_rel(ctx.workdir, Path(m)) for _, m in matches[:max_matches]]
+    if len(matches) > max_matches:
+        shown.append(f"... ({len(matches) - max_matches} more; narrow the pattern)")
+    if shown:
+        return "\n".join(shown)
+    named = sorted({p for p in rest if p in skip})
+    if named:
+        return f"(no matches; ignored directories are not searched: {', '.join(named)}. Set path to one to search it)"
+    return "(no matches)"
+
+
+@functools.lru_cache(maxsize=8)
+def _ripgrep_found(which: Callable[[str], str | None], path_env: str | None) -> bool:
+    return bool(which("rg"))
+
+
+def _ripgrep_available(which: Callable[[str], str | None]) -> bool:
+    return _ripgrep_found(which, env_raw("PATH") if env_present("PATH") else None)
+
+
+def _resolve_rg_candidate(raw_file: str, workdir: Path, workdir_resolved: Path) -> Path:
+    p = Path(raw_file)
+    if p.is_absolute():
+        return p
+    cand = workdir_resolved / p
+    return cand if cand.exists() or _is_link_path(cand) else (workdir / p)
+
+
+def _has_link_between(base: Path, cand: Path) -> bool:
+    try:
+        rel = cand.relative_to(base)
+    except ValueError:
+        return _is_link_path(cand)
+    cur = base
+    for part in rel.parts:
+        cur = cur / part
+        if _is_link_path(cur):
+            return True
+    return False
+
+
+def _extract_rg_file(ln: str, *, files_only: bool, count: bool, context: int,
+                     workdir: Path, workdir_resolved: Path) -> str | None:
+    if files_only:
+        return ln
+    if count:
+        head, sep, tail = ln.rpartition(":")
+        return head if sep and tail.isdigit() else None
+    if not context:
+        m = re.match(r"^((?:[A-Za-z]:)?[^:]+):(\d+):", ln)
+        return m.group(1) if m else None
+    first: str | None = None
+    for m in re.finditer(r"([:-])(\d+)\1", ln):
+        cand = ln[:m.start()]
+        if first is None:
+            first = cand
+        if _resolve_rg_candidate(cand, workdir, workdir_resolved).exists():
+            return cand
+    return first
+
+
+def filter_rg_lines(
+    raw_lines: list[str],
+    workdir: Path,
+    base: Path,
+    *,
+    files_only: bool,
+    count: bool,
+    context: int,
+    denied: Callable[[Path], bool] | None,
+) -> list[str]:
+    if not base.is_dir():
+        return raw_lines
+    root_resolved = Path(os.path.realpath(base))
+    workdir_resolved = Path(os.path.realpath(workdir))
+    cache: dict[str, bool] = {}
+
+    def allowed_file(raw_file: str) -> bool:
+        cached = cache.get(raw_file)
+        if cached is not None:
+            return cached
+        cand = _resolve_rg_candidate(raw_file, workdir, workdir_resolved)
+        ok = True
+        try:
+            if is_secret_env_name(cand.name) or _has_link_between(base, cand):
+                ok = False
+            else:
+                resolved = Path(os.path.realpath(cand))
+                if not resolved.is_relative_to(root_resolved) or is_secret_env_name(resolved.name):
+                    ok = False
+                elif denied and denied(resolved):
+                    ok = False
+        except OSError:
+            ok = False
+        cache[raw_file] = ok
+        return ok
+
+    out: list[str] = []
+    pending_sep = False
+    for ln in raw_lines:
+        if ln == "--":
+            if out:
+                pending_sep = True
+            continue
+        raw_file = _extract_rg_file(
+            ln, files_only=files_only, count=count, context=context, workdir=workdir, workdir_resolved=workdir_resolved
+        )
+        if raw_file is None or not allowed_file(raw_file):
+            continue
+        if pending_sep:
+            out.append("--")
+            pending_sep = False
+        out.append(ln)
+    return out
+
+
+def _grep_targets(workdir: Path, base: Path, file_glob: str | None,
+                  denied: Callable[[Path], bool] | None = None) -> list[Path]:
+    if base.is_file():
+        resolved = Path(os.path.realpath(base))
+        if denied and denied(resolved):
+            return []
+        return [base]
+    paths = [e.path for e in walk_files(base, ignored_dirs(workdir), hidden=False, denied=denied)
+             if not file_glob or fnmatch.fnmatch(e.name, file_glob)]
+    return [Path(p) for p in sorted(paths)]
+
+
+def _with_context(rel: str, lines: list[str], hits: list[int], context: int) -> list[str]:
+    if not context:
+        return [f"{rel}:{n + 1}:{lines[n]}" for n in hits]
+    hit_set, last = set(hits), -1
+    out: list[str] = []
+    for n in hits:
+        lo, hi = max(n - context, last + 1), min(n + context, len(lines) - 1)
+        if out and lo > last + 1:
+            out.append("--")
+        for k in range(lo, hi + 1):
+            out.append(f"{rel}{':' if k in hit_set else '-'}{k + 1}{':' if k in hit_set else '-'}{lines[k]}")
+        last = max(last, hi)
+    return out
+
+
+def _py_grep(
+    workdir: Path,
+    base: Path,
+    pattern: str,
+    file_glob: str | None,
+    ignore_case: bool,
+    files_only: bool,
+    *,
+    count: bool = False,
+    context: int = 0,
+    denied: Callable[[Path], bool] | None = None,
+) -> list[str] | str:
+    flags = re.IGNORECASE if ignore_case else 0
+    try:
+        rx = re.compile(pattern, flags)
+        whole = rx if not any(c in pattern for c in ".^$*+?{}[]\\|()") else None
+    except re.error as e:
+        return f"Error: bad regex: {e}"
+    out: list[str] = []
+    for f in _grep_targets(workdir, base, file_glob, denied):
+        try:
+            if f.stat().st_size > MAX_TEXT_FILE_BYTES:
+                continue
+            data = f.read_bytes()
+            if looks_binary(data):
+                continue
+            text = data.replace(b"\x00", b"").decode("utf-8")
+        except (UnicodeDecodeError, OSError):
+            continue
+        if whole is not None and not whole.search(text):
+            continue
+        lines = text.splitlines()
+        hits = [n for n, line in enumerate(lines) if rx.search(line)]
+        if not hits:
+            continue
+        rel = _rel(workdir, f)
+        if files_only:
+            out.append(rel)
+        elif count:
+            out.append(f"{rel}:{len(hits)}")
+        else:
+            out.extend(_with_context(rel, lines, hits, context))
+    return out
+
+
+def grep_files(args: dict[str, Any], ctx: ToolContext) -> str:
+    workdir = ctx.workdir
+    raw_base = str(args.get("path") or ".")
+    if bad := validate_path_input(raw_base):
+        return f"Error: {bad}"
+    try:
+        base = resolve_path(workdir, raw_base)
+    except (OSError, ValueError) as e:
+        return f"Error: {e}"
+    pattern, file_glob = args["pattern"], args.get("glob")
+    ignore_case = bool(args.get("ignore_case"))
+    mode = args.get("output_mode") or ("files_with_matches" if args.get("files_only") else "content")
+    if mode not in GREP_MODES:
+        return f"Error: output_mode must be one of {', '.join(GREP_MODES)}"
+    files_only, count = mode == "files_with_matches", mode == "count"
+    context = max(0, min(int(args.get("context") or 0), 20)) if mode == "content" else 0
+    raw_limit = args.get("head_limit")
+    limit = None if raw_limit is not None and int(raw_limit) == 0 else max(1, min(int(raw_limit or int_constant("GLOB_MAX_MATCHES")), 2000))
+    skip = max(0, int(args.get("offset") or 0))
+    denied = denied_reads(ctx)
+    if _ripgrep_available(shutil.which) and denied is None:
+        # --sort path：rg 預設並行、檔案順序每次不同；分頁（offset）要每次都是同一個順序
+        cmd = ["rg", "--no-heading", "--with-filename", "--line-number", "--color=never", "--path-separator", "/",
+               "--sort", "path"]
+        if ignore_case:
+            cmd.append("-i")
+        if files_only:
+            cmd.append("-l")
+        if count:
+            cmd.append("-c")
+        if context:
+            cmd += ["-C", str(context)]
+        if file_glob:
+            cmd += ["--glob", file_glob]
+        if base.is_dir():   # 排除 glob 要放在使用者的 glob 後面（後面的優先）；否則 glob="*" 會讓 rg 連 .env 都搜
+            cmd += ["--glob", "!.env", "--glob", "!.env.*"]
+        cmd += ["--", pattern, str(base)]
+        r = subprocess.run(cmd, cwd=workdir, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if r.returncode == 1:
+            return "(no matches)"
+        if r.returncode != 0:
+            return f"Error: {r.stderr.strip()}"
+        prefix = workdir.as_posix().rstrip("/") + "/"
+        resolved_prefix = Path(os.path.realpath(workdir)).as_posix().rstrip("/") + "/"
+        raw_lines: list[str] = []
+        for ln in r.stdout.splitlines():
+            if ln.startswith(prefix):
+                raw_lines.append(ln[len(prefix):])
+            elif ln.startswith(resolved_prefix):
+                raw_lines.append(ln[len(resolved_prefix):])
+            else:
+                raw_lines.append(ln)
+        lines = filter_rg_lines(
+            raw_lines, workdir, base, files_only=files_only, count=count, context=context, denied=denied
+        )
+    else:
+        found = _py_grep(workdir, base, pattern, file_glob, ignore_case, files_only, count=count, context=context,
+                         denied=denied)
+        if isinstance(found, str):
+            return found
+        lines = found
+    if not lines:
+        return "(no matches)"
+    total = len(lines)
+    if skip >= total:
+        return f"(no more matches: offset={skip} is past the last of {total} output lines)"
+    page = lines[skip:] if limit is None else lines[skip:skip + limit]
+    rest = total - skip - len(page)
+    if rest > 0:
+        page = [*page, f"... ({rest} more matches; continue with offset={skip + len(page)})"]
+    return "\n".join(page)

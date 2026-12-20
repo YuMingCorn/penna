@@ -3,14 +3,13 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Callable, Sequence
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import Any, Literal, cast
 
 from ..utils import events as ev
 from ..task.store import STATUSES, Task, TaskError, TaskStore
+from ..task.worktree import WorktreeError, WorktreeManager
 from .base import Tool, ToolContext, ToolOutput, obj
-
-if TYPE_CHECKING:
-    from ..task.worktree import WorktreeManager
+from .worktree import prepare_worktree, worktree_note
 
 
 def _changed(tctx: ToolContext, task: Task, action: Literal["created", "updated"]) -> None:
@@ -306,7 +305,6 @@ async def _check_dirty_worktree_before_complete(store: TaskStore, tid: str, mgr:
     except TaskError as e:
         return ToolOutput(f"Error: {e}", True)
     if cur.isolation == "worktree" and cur.status != "completed":
-        from ..task.worktree import WorktreeError
         try:
             dirty = await asyncio.to_thread(mgr.dirty, tid)
         except WorktreeError:
@@ -356,7 +354,6 @@ async def _update_task(store: TaskStore, args: dict[str, Any], tctx: ToolContext
         return ToolOutput(f"Error: {e}", True)
     note = ""
     if t.status == "in_progress" and old != "in_progress" and t.isolation == "worktree" and mgr is not None:
-        from .worktree import prepare_worktree, worktree_note
         wt, err = await prepare_worktree(mgr, store, t, tctx)
         if wt is None:
             t = store.get(t.id)
