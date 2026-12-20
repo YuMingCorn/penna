@@ -17,7 +17,15 @@ from ...utils.temp_files import PRIVATE_TEMP_MODE
 from ..keymap import ACTIVITY_VIEWER_LABEL
 from ..theme import current_theme
 from ..tui_state import AgentCard, Card, ThinkingCard, ToolCard
-from .primitives import AGENT_DOT_STYLE, CARD_STATE_STYLE, THINKING_STYLE, fmt_n, fmt_s, glyph, safe
+from .primitives import (
+    AGENT_DOT_STYLE,
+    CARD_STATE_STYLE,
+    THINKING_STYLE,
+    fmt_n,
+    fmt_s,
+    glyph,
+    safe,
+)
 from .tools import (
     classify_result,
     extract_tool_meta,

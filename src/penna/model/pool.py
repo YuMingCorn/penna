@@ -1,27 +1,46 @@
 from __future__ import annotations
 
 import asyncio
-from functools import partial
 import math
 import time
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, AsyncIterator, cast
+from functools import partial
+from typing import TYPE_CHECKING, Any, cast
 
 import httpx
 
-from ..utils import events as ev
+from ..config.defaults import float_constant, int_constant
+from ..config.primitives import (
+    LOCAL_PROVIDER,
+    ChildEnv,
+    env_str,
+    is_placeholder_api_key,
+    normalize_base_url,
+)
 from ..config.sources import ENV_SOURCES
-from ..config.primitives import LOCAL_PROVIDER, ChildEnv, env_str, is_placeholder_api_key, normalize_base_url
-from ..model.client import (DEFAULT_PROBE_TIMEOUT_S, ModelClient, ModelHTTPError, OpenAIModel, RetryCallback,
-                            RetryStatus, bind_retry_callback, unwrap_model_endpoint)
+from ..model.client import (
+    DEFAULT_PROBE_TIMEOUT_S,
+    ModelClient,
+    ModelHTTPError,
+    OpenAIModel,
+    RetryCallback,
+    RetryStatus,
+    bind_retry_callback,
+    unwrap_model_endpoint,
+)
 from ..model.dialect import AUTO, EngineProbe, parse_engine
 from ..model.endpoint import SlotReservation, endpoint_key, wire
-from ..model.providers import PROVIDERS, make_model, provider_key_from_env, validated_provider
+from ..model.providers import (
+    PROVIDERS,
+    make_model,
+    provider_key_from_env,
+    validated_provider,
+)
 from ..model.repetition import RepetitionConfig
 from ..model.sampling import Sampling
 from ..model.structured import OutputSchema, call_stream
-from ..config.defaults import float_constant, int_constant
+from ..utils import events as ev
 from ..utils.async_ops import bounded_gather
 
 if TYPE_CHECKING:

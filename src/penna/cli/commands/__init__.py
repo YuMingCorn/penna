@@ -2,11 +2,26 @@
 
 from __future__ import annotations
 
+from .memory_cmd import (
+    cmd_memory,
+)
+from .model_cmd import (
+    cmd_model,
+)
+from .model_ops import (
+    CLASSIFIER_DISABLED_JUDGES_REASON,
+    CLASSIFIER_UNAVAILABLE_ROUTE_REASON,
+    resolve_classifier_model,
+)
+from .plugins_cmd import (
+    cmd_plugins,
+    run_plugin_subcommand,
+)
 from .registry import (
     ALIASES,
-    App,
     COMMANDS,
     HANDLERS,
+    App,
     Result,
     all_slash_commands,
     command,
@@ -17,24 +32,8 @@ from .registry import (
     repetition_config,
     skill_command_prompt,
 )
-from .settings_cmd import (
-    HIDDEN_CONFIG_UI_KEYS,
-    apply_config,
-    cmd_settings,
-    cmd_theme,
-    config_rows,
-    constant_rows,
-    live_config_value,
-    open_settings,
-    run_config_subcommand,
-)
-from .model_ops import (
-    CLASSIFIER_DISABLED_JUDGES_REASON,
-    CLASSIFIER_UNAVAILABLE_ROUTE_REASON,
-    resolve_classifier_model,
-)
-from .model_cmd import (
-    cmd_model,
+from .rewind_cmd import (
+    cmd_rewind,
 )
 from .session_cmd import (
     cmd_agents,
@@ -47,25 +46,26 @@ from .session_cmd import (
     cmd_trust,
     last_assistant_text,
 )
-from .memory_cmd import (
-    cmd_memory,
-)
-from .plugins_cmd import (
-    cmd_plugins,
-    run_plugin_subcommand,
-)
-from .rewind_cmd import (
-    cmd_rewind,
+from .settings_cmd import (
+    HIDDEN_CONFIG_UI_KEYS,
+    apply_config,
+    cmd_settings,
+    cmd_theme,
+    config_rows,
+    constant_rows,
+    live_config_value,
+    open_settings,
+    run_config_subcommand,
 )
 
 __all__ = [
     "ALIASES",
-    "App",
     "CLASSIFIER_DISABLED_JUDGES_REASON",
     "CLASSIFIER_UNAVAILABLE_ROUTE_REASON",
     "COMMANDS",
     "HANDLERS",
     "HIDDEN_CONFIG_UI_KEYS",
+    "App",
     "Result",
     "all_slash_commands",
     "apply_config",

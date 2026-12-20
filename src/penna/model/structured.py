@@ -356,8 +356,8 @@ def validate_json_schema(value: Any, schema: Any, *, path: str = "$") -> list[st
 
 
 __all__ = [
-    "OutputSchema",
     "STRUCTURED_OUTPUT_REJECTED_KEYS",
+    "OutputSchema",
     "append_system_instruction",
     "call_stream",
     "extract_structured_json",

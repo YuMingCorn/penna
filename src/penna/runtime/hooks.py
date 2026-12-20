@@ -60,7 +60,6 @@ session_end 是 reason；on_stop 與 user_prompt_submit 不看 matcher。
 from __future__ import annotations
 
 import asyncio
-from functools import partial
 import contextvars
 import inspect
 import itertools
@@ -68,16 +67,15 @@ import json
 import re
 import threading
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Literal, cast
+from typing import Any, Literal, cast
 
 import httpx
 
-from . import events as ev
 from ..config.defaults import int_constant
-from .limits import bounded_gather
-from .trace import judge_scope, traced_when_in_judge_scope
 from ..context.config import ChildEnv, scrub_error_text
 from ..model.client import repair_tool_json
 from ..model.structured import OutputSchema, call_stream, extract_structured_json
@@ -85,6 +83,9 @@ from ..tools.shell import ProcessTree, collect, decode
 from ..utils.humanize import fmt_bytes
 from ..utils.json_text import loads_untrusted
 from ..utils.sandbox import SandboxPolicy, spawn_sandboxed_shell
+from . import events as ev
+from .limits import bounded_gather
+from .trace import judge_scope, traced_when_in_judge_scope
 
 HookEvent = Literal["before_tool", "after_tool", "after_edit", "on_stop", "on_error", "on_permission_denied",
                     "session_start", "session_end", "user_prompt_submit", "subagent_start", "subagent_stop",

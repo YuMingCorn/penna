@@ -7,12 +7,20 @@ import asyncio
 import httpx
 import pytest
 
-from penna.model.capabilities import DECODING_PARAM_NAMES, ServerCapabilities, capabilities_for_node
+from penna.model.capabilities import (
+    DECODING_PARAM_NAMES,
+    ServerCapabilities,
+    capabilities_for_node,
+)
 from penna.model.client import OPENAI_EFFORT_LEVELS, OpenAIModel
 from penna.model.dialect import EngineProbe, default_sampling_from_props
 from penna.model.providers.anthropic import ANTHROPIC_EFFORT_LEVELS, AnthropicModel
 from penna.model.providers.codex import CODEX_EFFORT_LEVELS, CodexModel
-from penna.model.providers.gemini import GEMINI25_EFFORT_BUDGETS, GEMINI3_EFFORT_LEVELS, GeminiModel
+from penna.model.providers.gemini import (
+    GEMINI3_EFFORT_LEVELS,
+    GEMINI25_EFFORT_BUDGETS,
+    GeminiModel,
+)
 
 
 def test_server_capabilities_is_frozen_and_snapshots_probe():

@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, fields
-from typing import Any, Callable, ClassVar, Literal
+from typing import Any, ClassVar, Literal
 
 Channel = Literal["thinking", "text", "tool_args"]
 CHANNELS: tuple[Channel, ...] = ("thinking", "text", "tool_args")

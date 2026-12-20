@@ -19,12 +19,11 @@ from __future__ import annotations
 
 import os
 import re
-from collections.abc import Collection
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Iterable, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
-from .hooks import HookOrigin
 from ..context.config import penna_home, project_dir
 from ..context.frontmatter import (
     AGENT_FOREIGN_KNOWN_FIELDS,
@@ -33,11 +32,16 @@ from ..context.frontmatter import (
     parse_simple_frontmatter,
     strip_frontmatter,
 )
-from ..context.plugins import PLUGIN_QUALIFIED_RX, PluginDiscoveryResult, discover_plugins
+from ..context.plugins import (
+    PLUGIN_QUALIFIED_RX,
+    PluginDiscoveryResult,
+    discover_plugins,
+)
 from ..context.project import contained_agent_files, frontmatter_list
 from ..model.pool import normalize_tier, parse_tier_hint
 from ..permission.modes import normalize_mode
 from ..permission.trust import project_scan_roots, project_trust_root
+from .hooks import HookOrigin
 
 if TYPE_CHECKING:
     from ..tools.base import ToolContext

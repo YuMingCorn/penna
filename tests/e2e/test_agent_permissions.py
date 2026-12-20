@@ -7,7 +7,13 @@ events say, and what the model was told on its next request.
 
 from __future__ import annotations
 
-from .agent_helpers import project_settings, py_command, run_script, tool_texts, write_files
+from .agent_helpers import (
+    project_settings,
+    py_command,
+    run_script,
+    tool_texts,
+    write_files,
+)
 from .harness import say, use
 
 WRITE = use("Write", {"file_path": "notes.txt", "content": "from the model\n"})

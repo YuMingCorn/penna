@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from pathlib import Path
 import sys
+from pathlib import Path
 
 from .. import __version__
 from ..permission.modes import MODE_ALIASES, MODES

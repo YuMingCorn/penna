@@ -4,9 +4,10 @@ import math
 import posixpath
 import re
 import zipfile
+from collections.abc import Callable, Iterator
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Callable, Iterator, Literal, NamedTuple
+from typing import Literal, NamedTuple
 from xml.etree import ElementTree as ET
 
 MAX_XML_BYTES = 32 * 1024 * 1024

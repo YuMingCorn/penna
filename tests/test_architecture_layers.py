@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import ast
-from datetime import date
 import io
 import re
 import tokenize
 from collections import defaultdict
+from datetime import date
 from pathlib import Path
 
 PKG = Path(__file__).resolve().parents[1] / "src" / "penna"

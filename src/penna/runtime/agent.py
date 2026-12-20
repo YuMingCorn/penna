@@ -57,14 +57,18 @@ from .agent_config import (
     run_all_closers,
 )
 from .agent_registry import DONE, FAILED, STOPPED, AgentRegistry
-from .agent_wiring import attach_browser, attach_project, attach_subagents, attach_tasks, attach_worktrees
+from .agent_wiring import (
+    attach_browser,
+    attach_project,
+    attach_subagents,
+    attach_tasks,
+    attach_worktrees,
+)
 from .hooks import HookDispatcher, HookOrigin
 from .subagent_slots import effective_max_background_tasks
 from .usage import UsageTracker
 
 if TYPE_CHECKING:
-    from . import events as ev
-    from .agent_defs import AgentDefs
     from ..context.compact import CompactionConfig
     from ..context.memory.extract import ExtractionBoundary, ExtractionResult
     from ..context.precompute import Sidecar
@@ -79,6 +83,8 @@ if TYPE_CHECKING:
     from ..tools.mcp import MCPManager
     from ..utils.sandbox import SandboxPolicy, SandboxStatus
     from ..utils.sandbox_proxy import SandboxAllowlistProxy
+    from . import events as ev
+    from .agent_defs import AgentDefs
 
 
 @dataclass(eq=False)
@@ -703,32 +709,32 @@ class Agent:
 
 
 __all__ = [
-    "POSITIVE_LIMITS",
-    "SteerFn",
-    "AskUserFn",
-    "Inherit",
-    "POLICY_KEY",
-    "policy",
-    "policy_of",
-    "RunConfig",
-    "run_all_closers",
-    "BackgroundPermissionDecision",
-    "BackgroundPermissionRequest",
-    "BackgroundPermissionQueue",
-    "RuntimeServices",
-    "AgentScope",
-    "ChildSpec",
-    "PROMPT_CONFIG_FIELDS",
-    "Derivation",
     "CONFIG_DERIVATIONS",
+    "POLICY_KEY",
+    "POSITIVE_LIMITS",
+    "PROMPT_CONFIG_FIELDS",
     "SCOPE_DERIVATIONS",
-    "derive",
     "SUBAGENT_AUTO_BUDGET_WINDOW_MULTIPLE",
     "SUBAGENT_FALLBACK_TOKEN_BUDGET",
-    "resolve_token_budget",
-    "resolve_subagent_token_budget",
+    "Agent",
+    "AgentScope",
+    "AskUserFn",
+    "BackgroundPermissionDecision",
+    "BackgroundPermissionQueue",
+    "BackgroundPermissionRequest",
+    "ChildSpec",
+    "Derivation",
+    "Inherit",
+    "RunConfig",
+    "RuntimeServices",
+    "SteerFn",
+    "child_session",
+    "derive",
     "new_run_limits",
     "new_subagent_run_limits",
-    "child_session",
-    "Agent",
+    "policy",
+    "policy_of",
+    "resolve_subagent_token_budget",
+    "resolve_token_budget",
+    "run_all_closers",
 ]

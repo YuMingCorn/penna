@@ -25,7 +25,6 @@ from penna.utils.redact import redact
 from tests.agent_factory import make_agent
 from tests.fake import FakeModel, call, text
 
-
 # ---------------------------------------------------------------------------
 # 1. schema.validate_args rejects None for non-nullable types
 # ---------------------------------------------------------------------------

@@ -6,11 +6,14 @@ import re
 import stat
 import threading
 from collections import OrderedDict
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any
 
-from .base import Tool, ToolContext, async_handler as _async, rel_path as _rel, obj, resolve_path
+from .base import Tool, ToolContext, obj, resolve_path
+from .base import async_handler as _async
+from .base import rel_path as _rel
 from .documents import MAX_TEXT_FILE_BYTES
 from .files import denied_reads
 

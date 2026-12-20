@@ -3,20 +3,41 @@ from __future__ import annotations
 import json
 import os
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Literal
+from typing import Any, Literal
 
 from ..config.defaults import CONSTANTS
-from ..config.primitives import env_str
 from ..config.modes import MODE_ALIASES, UNPROMPTED_MODES
+from ..config.primitives import env_str
 from ..config.rules import parse_rule
 from ..utils.file_lock import file_lock
 from ..utils.temp_files import sibling_temp
-from .config import (CONFIG_SPECS, USER_SCOPE_KEYS, WebSearchSettings, activate_user_env_var, mask_api_key,
-                     mask_extra_body, mask_url_password, node_key_env_name, penna_home, project_dir, set_user_env_var)
-from .user_file import (builtin_defaults, constant_names, generated_slots, read_baseline, read_json, record_explicit,
-                        record_generated, setting_keys, slot_for_setting)
+from .config import (
+    CONFIG_SPECS,
+    USER_SCOPE_KEYS,
+    WebSearchSettings,
+    activate_user_env_var,
+    mask_api_key,
+    mask_extra_body,
+    mask_url_password,
+    node_key_env_name,
+    penna_home,
+    project_dir,
+    set_user_env_var,
+)
+from .user_file import (
+    builtin_defaults,
+    constant_names,
+    generated_slots,
+    read_baseline,
+    read_json,
+    record_explicit,
+    record_generated,
+    setting_keys,
+    slot_for_setting,
+)
 
 Scope = Literal["user", "project", "local"]
 SCOPES: tuple[Scope, ...] = ("user", "project", "local")

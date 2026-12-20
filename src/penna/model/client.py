@@ -1,31 +1,50 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
-from contextvars import ContextVar
-from dataclasses import dataclass, replace
-from functools import partial
 import json
 import math
 import re
 import time
-from urllib.parse import urlparse
 import uuid
-from typing import Any, AsyncIterator, NamedTuple, Protocol
+from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, replace
+from functools import partial
+from typing import Any, NamedTuple, Protocol
+from urllib.parse import urlparse
 
 import httpx
 
+from ..config.defaults import float_constant, int_constant
 from ..config.primitives import FALLBACK_MODEL, mask_url_password
-from ..utils.redact import scrub_error_text
-from ..utils.events import (Event, Notice, StreamDone, TextDelta, ThinkingDelta, ToolCallArgsDelta,
-                              ToolCallStart, Usage)
-from ..model.dialect import (AUTO, DIALECTS, EngineDialect, EngineProbe, ProbeSource, WindowFact,
-                             context_from_listing, context_from_lmstudio, context_from_props, context_from_ps,
-                             context_from_show, default_sampling_from_props, detect, native_paths, ps_lists_models,
-                             resolve_window, slots_from_probe, slots_from_sglang)
+from ..model.dialect import (
+    AUTO,
+    DIALECTS,
+    EngineDialect,
+    EngineProbe,
+    ProbeSource,
+    WindowFact,
+    context_from_listing,
+    context_from_lmstudio,
+    context_from_props,
+    context_from_ps,
+    context_from_show,
+    default_sampling_from_props,
+    detect,
+    native_paths,
+    ps_lists_models,
+    resolve_window,
+    slots_from_probe,
+    slots_from_sglang,
+)
 from ..model.endpoint import Endpoint, ResizableSemaphore
-from ..model.repetition import Channel, RepetitionAlert, RepetitionConfig, RepetitionDetector
+from ..model.repetition import (
+    Channel,
+    RepetitionAlert,
+    RepetitionConfig,
+    RepetitionDetector,
+)
 from ..model.sampling import Sampling
 from ..model.structured import (
     OutputSchema,
@@ -33,10 +52,20 @@ from ..model.structured import (
     has_structured_rejection,
     matches_structured_rejection,
 )
-from ..config.defaults import float_constant, int_constant
-from ..utils.async_ops import bounded_gather, settle
 from ..model.thinking import ThinkSplitter
+from ..utils.async_ops import bounded_gather, settle
+from ..utils.events import (
+    Event,
+    Notice,
+    StreamDone,
+    TextDelta,
+    ThinkingDelta,
+    ToolCallArgsDelta,
+    ToolCallStart,
+    Usage,
+)
 from ..utils.json_text import loads_untrusted
+from ..utils.redact import scrub_error_text
 
 REPETITION_ABORT = "repetition_abort"
 

@@ -76,7 +76,9 @@ class TrustDecision:
         return self.trust is Trust.RESTRICTED
 
 
-from ..utils.gitroot import project_scan_roots as project_scan_roots, project_trust_root as project_trust_root, resolved_path_key as _resolved_key
+from ..utils.gitroot import project_scan_roots as project_scan_roots
+from ..utils.gitroot import project_trust_root as project_trust_root
+from ..utils.gitroot import resolved_path_key as _resolved_key
 
 
 def project_env_file(cwd: Path | str | None = None) -> Path | None:

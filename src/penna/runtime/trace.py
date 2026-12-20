@@ -79,7 +79,6 @@ from __future__ import annotations
 
 import asyncio
 import atexit
-from collections import deque
 import hashlib
 import json
 import os
@@ -89,10 +88,12 @@ import tempfile
 import threading
 import time
 import weakref
+from collections import deque
+from collections.abc import AsyncIterator, Iterator
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from pathlib import Path
-from typing import Any, AsyncIterator, Iterator, NamedTuple
+from typing import Any, NamedTuple
 
 from .. import __version__ as _PENNA_VERSION
 from ..context.config import mask_url_password, scrub_error_text
@@ -102,7 +103,12 @@ from ..utils import events as ev
 from ..utils.async_ops import has_running_loop as _has_running_loop
 from ..utils.file_lock import file_lock
 from ..utils.json_text import dumps_utf8_safe
-from ..utils.observability import OBS_TYPE, ObservabilityLog, ResourceMonitor, sample_resources
+from ..utils.observability import (
+    OBS_TYPE,
+    ObservabilityLog,
+    ResourceMonitor,
+    sample_resources,
+)
 from ..utils.private_files import PRIVATE_DIR_MODE
 from ..utils.stream_flags import JUDGE_WRAPPER
 

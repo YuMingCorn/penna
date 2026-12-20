@@ -12,7 +12,16 @@ import time
 import pytest
 
 from .harness import message_text, say, use
-from .tui_support import TuiModelServer, ask, history_tally, locate, open_tui, run_command, submit, wait_answered
+from .tui_support import (
+    TuiModelServer,
+    ask,
+    history_tally,
+    locate,
+    open_tui,
+    run_command,
+    submit,
+    wait_answered,
+)
 
 pytestmark = pytest.mark.terminal
 

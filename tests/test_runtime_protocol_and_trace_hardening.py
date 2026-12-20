@@ -22,7 +22,12 @@ from penna.config.sources import SourceInputs
 from penna.context.config import Config, resolve_config_settings
 from penna.context.settings import load_settings, save_setting
 from penna.context.user_file import sync_user_file
-from penna.model.client import ModelHTTPError, OpenAIModel, RetryStatus, bind_auxiliary_retry
+from penna.model.client import (
+    ModelHTTPError,
+    OpenAIModel,
+    RetryStatus,
+    bind_auxiliary_retry,
+)
 from penna.model.pool import ModelPool, NoModelConfiguredError
 from penna.runtime import events as ev
 from penna.runtime.loop import query

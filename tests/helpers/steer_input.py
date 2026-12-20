@@ -10,9 +10,7 @@ from prompt_toolkit.output import DummyOutput
 from rich.console import Console
 
 from penna.cli.input_layer import InputRouter
-
 from tests.helpers.screen import until
-
 
 GUARD_S = 0.3
 

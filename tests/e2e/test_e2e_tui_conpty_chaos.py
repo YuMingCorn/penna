@@ -20,7 +20,19 @@ import pytest
 from ..terminal.keys import BACKSPACE, CTRL_D, DOWN, ESC, LEFT, RIGHT, UNKNOWN_CSI, UP
 from ..terminal.penna_app import prompt_text
 from .harness import API_KEY, Turn, fail, message_text, say, use
-from .tui_support import TuiModelServer, ask, compact, history_tally, locate, open_tui, rows_after, run_command, seed_history, submit, wait_answered
+from .tui_support import (
+    TuiModelServer,
+    ask,
+    compact,
+    history_tally,
+    locate,
+    open_tui,
+    rows_after,
+    run_command,
+    seed_history,
+    submit,
+    wait_answered,
+)
 
 pytestmark = [pytest.mark.e2e_tui, pytest.mark.terminal]
 

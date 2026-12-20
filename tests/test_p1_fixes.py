@@ -17,6 +17,8 @@ from penna.context.plugins import (
     PluginDiscoveryResult,
     PluginPack,
     approved_plugin_mcp,
+)
+from penna.context.plugins import (
     set_plugin_exec_approved as plugins_set_plugin_exec_approved,
 )
 from penna.context.precompute import adapt_summary_messages
@@ -24,11 +26,14 @@ from penna.context.settings import (
     Settings,
     load_settings,
     set_plugin_disabled,
+)
+from penna.context.settings import (
     set_plugin_exec_approved as settings_set_plugin_exec_approved,
 )
 from penna.model.client import ModelHTTPError, OpenAIModel, _parse_tool_call_deltas
 from penna.model.pool import ModelPool, _is_failover_error
-from penna.model.providers.anthropic import AnthropicModel, _Reader as _AnthropicReader
+from penna.model.providers.anthropic import AnthropicModel
+from penna.model.providers.anthropic import _Reader as _AnthropicReader
 from penna.model.providers.codex import CodexModel
 from penna.model.providers.gemini import GeminiModel
 from penna.model.sampling import RESERVED_BODY_KEYS, Sampling
@@ -41,7 +46,6 @@ from penna.runtime.trace import Trace, trace_stream
 from penna.tools.base import Tool, ToolContext, ToolOutput
 from penna.utils.events import StreamDone, ToolCallArgsDelta, ToolCallStart
 from tests.agent_factory import make_agent
-
 
 # ---------------------------------------------------------------------------
 # Finding #7: config.extra_body trust gate + reserved core body key protection

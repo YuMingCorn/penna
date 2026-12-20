@@ -4,22 +4,28 @@ import asyncio
 import json
 import time
 from collections import deque
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable, NamedTuple, cast
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    NamedTuple,
+    cast,
+)
 
 from ..config.defaults import int_constant
-from . import events as ev
-from .hooks import HookDispatcher, HookOrigin, ToolGate
-from .limits import bounded_gather, settle
-from .loop_guard import LoopBreak, LoopGuard
-from .trace import judge_scope, spill_ephemeral_output
 from ..model.client import repair_tool_json
 from ..permission.engine import Decision
 from ..tools.base import Tool, ToolContext, ToolOutput, ToolRegistry, limit_output
 from ..tools.schema import format_example_hint, validate_args
 from ..utils.json_text import loads_untrusted
+from . import events as ev
+from .hooks import HookDispatcher, HookOrigin, ToolGate
+from .limits import bounded_gather, settle
+from .loop_guard import LoopBreak, LoopGuard
+from .trace import judge_scope, spill_ephemeral_output
 
 if TYPE_CHECKING:
     from .agent import Agent

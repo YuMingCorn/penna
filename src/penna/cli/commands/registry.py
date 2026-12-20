@@ -1,23 +1,28 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
 import asyncio
 import re
-
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
 from rich.console import Console
 from rich.text import Text
+
+from ...cli.render import Renderer
 from ...config.sources import Resolved, SourceInputs
-from ...context.config import CONFIG_SPECS, mask_extra_body, mask_url_password, resolve_config_settings
+from ...context.config import (
+    CONFIG_SPECS,
+    mask_extra_body,
+    mask_url_password,
+    resolve_config_settings,
+)
 from ...context.project import skill_command_message, skill_unmet, user_home
 from ...context.settings import load_settings, settings_path_for_scope
 from ...model.repetition import RepetitionConfig
 from ...runtime import events as ev
 from ...runtime.agent_defs import load_agent_defs
-from ...cli.render import Renderer
 
 if TYPE_CHECKING:
     from ...context.project import ProjectContext

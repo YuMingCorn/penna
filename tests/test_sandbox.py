@@ -168,6 +168,58 @@ def test_bwrap_argv_mounts_workspace_rw_protects_control_paths_and_denies_net(tm
     ]
 
 
+def test_bwrap_argv_mounts_active_python_runtime_ro_without_exposing_unrelated_paths(tmp_path: Path) -> None:
+    ws = _make_workspace(tmp_path)
+    policy = SandboxPolicy(workspace_root=ws, allow_network=False)
+    venv = "/home/runner/work/agent_harness/agent_harness/.venv"
+    uv_py = "/home/runner/.local/share/uv/python/cpython-3.13.3-linux-x86_64-gnu"
+    argv = build_bwrap_argv(
+        policy,
+        [f"{venv}/bin/python", "-c", "print('ok')"],
+        only_existing=False,
+        runtime_executable=f"{venv}/bin/python",
+        runtime_prefixes=(venv, venv, uv_py, "/usr", "/"),
+    )
+    ro_pairs = [(argv[i + 1], argv[i + 2]) for i, tok in enumerate(argv) if tok == "--ro-bind"]
+    assert (venv, venv) in ro_pairs
+    assert (uv_py, uv_py) in ro_pairs
+    assert ("/", "/") not in ro_pairs
+    # Repo root and unrelated host dirs are never mounted
+    assert ("/home/runner/work/agent_harness/agent_harness", "/home/runner/work/agent_harness/agent_harness") not in ro_pairs
+    assert ("/home/runner", "/home/runner") not in ro_pairs
+    # Runtime mounts precede --bind ws ws and follow --tmpfs /tmp
+    tmpfs_idx = argv.index("--tmpfs")
+    bind_idx = argv.index("--bind")
+    assert tmpfs_idx < argv.index(venv) < bind_idx
+    # Deduplicated: venv and /usr only appear once each as --ro-bind
+    assert ro_pairs.count((venv, venv)) == 1
+    assert ro_pairs.count(("/usr", "/usr")) == 1
+    # Standalone symlinked executable outside prefixes/system dirs is mounted read-only as a single file
+    ext_exe = "/opt/custom-py/python3.13"
+    argv_ext = build_bwrap_argv(
+        policy,
+        [ext_exe, "-V"],
+        only_existing=False,
+        runtime_executable=ext_exe,
+        runtime_prefixes=("/usr",),
+    )
+    ext_ro_pairs = [(argv_ext[i + 1], argv_ext[i + 2]) for i, tok in enumerate(argv_ext) if tok == "--ro-bind"]
+    assert (ext_exe, ext_exe) in ext_ro_pairs
+    assert ("/opt/custom-py", "/opt/custom-py") not in ext_ro_pairs
+    # Runtime prefix already inside workspace_root is not shadowed RO
+    nested_policy = SandboxPolicy(workspace_root=Path("/home/runner/work/agent_harness/agent_harness"))
+    argv_nested = build_bwrap_argv(
+        nested_policy,
+        [f"{venv}/bin/python", "-V"],
+        only_existing=False,
+        runtime_executable=f"{venv}/bin/python",
+        runtime_prefixes=(venv, uv_py),
+    )
+    nested_ro_pairs = [(argv_nested[i + 1], argv_nested[i + 2]) for i, tok in enumerate(argv_nested) if tok == "--ro-bind"]
+    assert (venv, venv) not in nested_ro_pairs
+    assert (uv_py, uv_py) in nested_ro_pairs
+
+
 def test_seatbelt_profile_protects_control_paths_and_allows_only_proxy_port(tmp_path: Path) -> None:
     ws = _make_workspace(tmp_path)
     deny_net_policy = SandboxPolicy(workspace_root=ws, allow_network=False)

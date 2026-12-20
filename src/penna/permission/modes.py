@@ -2,6 +2,12 @@
 
 from __future__ import annotations
 
-from ..config.modes import MODES, MODE_ALIASES, UNPROMPTED_MODES, never_asks, normalize_mode
+from ..config.modes import (
+    MODE_ALIASES,
+    MODES,
+    UNPROMPTED_MODES,
+    never_asks,
+    normalize_mode,
+)
 
 __all__ = ["MODES", "MODE_ALIASES", "UNPROMPTED_MODES", "never_asks", "normalize_mode"]

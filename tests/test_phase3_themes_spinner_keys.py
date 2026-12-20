@@ -31,8 +31,8 @@ from penna.cli.render import Renderer, status_line, task_status_bits, tool_head
 from penna.cli.screen import FullScreen
 from penna.cli.spinner import (
     SPINNER_PRESETS,
-    SpinnerSpec,
     THINKING_VISUAL_CHOICES,
+    SpinnerSpec,
     frame_at,
     resolve_frames,
     shimmer_fragments,

@@ -1,21 +1,23 @@
 from __future__ import annotations
 
 import asyncio
-
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
+
 from rich.text import Text
+
+from ...cli.render import data_table, section
 from ...config.sources import (
     RANK,
-    effective_rank,
     describe,
+    effective_rank,
     scoped_value_notice,
 )
 from ...context.config import (
     CONFIG_SPECS,
-    Config,
     LOCAL_PROVIDER,
+    Config,
     activate_user_env_var,
     mask_api_key,
     mask_url_password,
@@ -41,41 +43,39 @@ from ...model.classifier import PermissionClassifier
 from ...model.dialect import EngineProbe, parse_engine
 from ...model.endpoint import endpoint_key
 from ...model.pool import (
+    VALID_ROLES,
     ModelNodeConfig,
     ModelPool,
-    VALID_ROLES,
     node_base_url,
     provider_default,
     resolve_api_key,
 )
 from ...model.providers import make_model
-from ...cli.render import data_table, section
 from ..panels.model import (
-    NodeForm,
     PROVIDER_TEMPLATES,
+    NodeForm,
     ProviderTemplate,
     blank_node_draft,
     draft_from_node,
 )
 from ..panels.panel import (
     AUTO_ROUTE_LABEL,
+    UNASSIGNED,
     ModelNodeRow,
     ModelsCallbacks,
     ModelsSnapshot,
-    UNASSIGNED,
     config_fingerprint,
     probe_status,
 )
 from ..tui_state import Choice
-
 from .registry import (
-    App,
     MODEL_SCOPE_DEFAULT,
+    App,
     Result,
-    scope_path,
     effective_sources,
     record_setting,
     refresh_screen,
+    scope_path,
 )
 
 

@@ -25,13 +25,15 @@ from penna.context.plugins import (
     PluginInstallError,
     install_plugin_pack,
     set_plugin_enabled,
-    set_plugin_exec_approved as plugins_set_exec_approved,
 )
+from penna.context.plugins import set_plugin_exec_approved as plugins_set_exec_approved
 from penna.context.session import Session, _append_record, sessions_dir
 from penna.context.settings import (
     load_settings,
     save_setting,
     set_plugin_disabled,
+)
+from penna.context.settings import (
     set_plugin_exec_approved as settings_set_exec_approved,
 )
 

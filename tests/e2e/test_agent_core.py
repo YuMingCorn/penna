@@ -9,7 +9,15 @@ from __future__ import annotations
 
 import pytest
 
-from .agent_helpers import all_text, py_command, read_task, run_script, seed_live_task, tool_texts, write_files
+from .agent_helpers import (
+    all_text,
+    py_command,
+    read_task,
+    run_script,
+    seed_live_task,
+    tool_texts,
+    write_files,
+)
 from .harness import fail, message_text, say, use
 
 FIXTURE_REPO = {

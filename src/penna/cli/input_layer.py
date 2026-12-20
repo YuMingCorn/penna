@@ -6,20 +6,38 @@ import importlib.util
 import sys
 import threading
 from collections import deque
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from rich.console import Console
 from rich.text import Text
 
 from ..runtime import events as ev
-from .ask_form import QuestionForm, add_form_bindings, parse_reply, print_question, skipped_answer
+from .ask_form import (
+    QuestionForm,
+    add_form_bindings,
+    parse_reply,
+    print_question,
+    skipped_answer,
+)
 from .history import make_history
-from .keymap import (ESC_TIMEOUT_S, add_edit_bindings, add_ignore_alt_chords, add_prompt_bindings,
-                     add_single_line_paste, caret_window, delete_selection, field_fragments, focus_window, hidden_field,
-                     install_vt_parser_guard, strip_continuation)
+from .keymap import (
+    ESC_TIMEOUT_S,
+    add_edit_bindings,
+    add_ignore_alt_chords,
+    add_prompt_bindings,
+    add_single_line_paste,
+    caret_window,
+    delete_selection,
+    field_fragments,
+    focus_window,
+    hidden_field,
+    install_vt_parser_guard,
+    strip_continuation,
+)
 from .steering import InputGuard, SteerInput
 from .tui_state import Choice
 

@@ -4,18 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import copy
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, AsyncIterator
+from typing import Any
 
 from rich.console import Console
 
 from penna.cli.commands import HANDLERS, cmd_btw, cmd_memory
 from penna.cli.commands.session_cmd import _build_btw_messages
 from penna.model.endpoint import Endpoint
-from penna.model.pool import DispatchDecision, _WORKLOAD_ROLES
+from penna.model.pool import _WORKLOAD_ROLES, DispatchDecision
 from penna.utils import events as ev
 
 

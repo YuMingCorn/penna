@@ -9,23 +9,59 @@ import asyncio
 import json
 import re
 import tempfile
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, AsyncIterator, Callable, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from ..config.defaults import float_constant, int_constant
-from ..context.compact import (MessageTokenMemo, RehydrationResult, clear_old_tool_outputs, collect_kept,
-                               compute_rehydration_budget, estimate_text, estimate_tokens, externalize_tool_call_inputs,
-                               extract_modified_files, extract_structured_state, extract_tail_file_paths,
-                               fit_tool_results, kept_context, kept_tail_note, merge_kept, parse_kept,
-                               progressive_hard_truncate, rehydrate_modified_files, render_rehydrated_files,
-                               select_recent_tail, shorten_message, shrink_for_summary, strip_tail_noise,
-                               summarize, summarize_on_main_prefix, summary_instruction, summary_message)
-from ..context.compact import CompactionConfig, SummaryCut, precompute_instruction, recovery_header, tool_names_used
+from ..context.compact import (
+    CompactionConfig,
+    MessageTokenMemo,
+    RehydrationResult,
+    SummaryCut,
+    clear_old_tool_outputs,
+    collect_kept,
+    compute_rehydration_budget,
+    estimate_text,
+    estimate_tokens,
+    externalize_tool_call_inputs,
+    extract_modified_files,
+    extract_structured_state,
+    extract_tail_file_paths,
+    fit_tool_results,
+    kept_context,
+    kept_tail_note,
+    merge_kept,
+    parse_kept,
+    precompute_instruction,
+    progressive_hard_truncate,
+    recovery_header,
+    rehydrate_modified_files,
+    render_rehydrated_files,
+    select_recent_tail,
+    shorten_message,
+    shrink_for_summary,
+    strip_tail_noise,
+    summarize,
+    summarize_on_main_prefix,
+    summary_instruction,
+    summary_message,
+    tool_names_used,
+)
 from ..context.config import is_placeholder_api_key
-from ..context.precompute import (USER_MESSAGES_REBUILT_NOTE, Sidecar, SidecarState, adapt_summary_messages,
-                                  carry_forward, parse_user_messages, prefix_hash, run_shards, snapshot_boundary,
-                                  text_hash)
+from ..context.precompute import (
+    USER_MESSAGES_REBUILT_NOTE,
+    Sidecar,
+    SidecarState,
+    adapt_summary_messages,
+    carry_forward,
+    parse_user_messages,
+    prefix_hash,
+    run_shards,
+    snapshot_boundary,
+    text_hash,
+)
 from ..model.client import ModelHTTPError, bind_auxiliary_retry
 from ..model.pool import NoModelConfiguredError
 from ..runtime import events as ev

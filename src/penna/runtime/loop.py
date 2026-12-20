@@ -3,26 +3,61 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable, Sequence, TypeVar, assert_never
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    TypeVar,
+    assert_never,
+)
 
 import httpx
 
 from ..context.compact import estimate_text, estimate_tokens, is_context_overflow
-from ..context.memory.store import display_path, render_selected_memories, select_relevant_memories
+from ..context.memory.store import (
+    display_path,
+    render_selected_memories,
+    select_relevant_memories,
+)
 from ..context.session import Session
-from ..model.client import (REPETITION_ABORT, ModelClient, RetryCallback, RetryStatus, bind_retry_callback,
-                            explain_model_error, unwrap_model_endpoint)
+from ..model.client import (
+    REPETITION_ABORT,
+    ModelClient,
+    RetryCallback,
+    RetryStatus,
+    bind_retry_callback,
+    explain_model_error,
+    unwrap_model_endpoint,
+)
 from ..model.dialect import WindowFact
 from ..model.pool import NoModelConfiguredError
 from ..model.structured import OutputSchema
 from ..runtime import events as ev
 from ..runtime.compaction import Tokens, compact_context
-from ..runtime.executor import CallBreaker, EventQueue, Forwarded, PermissionResult, StreamingToolExecutor, ToolCallState
+from ..runtime.executor import (
+    CallBreaker,
+    EventQueue,
+    Forwarded,
+    PermissionResult,
+    StreamingToolExecutor,
+    ToolCallState,
+)
 from ..runtime.hooks import HookOrigin, ask_model
+from ..runtime.loop_guard import (
+    LoopGuard,
+    LoopGuardConfig,
+    LoopJudgeVerdict,
+    parse_llm_judge_verdict,
+)
+from ..runtime.trace import (
+    engine_label,
+    model_label,
+    repetition_label,
+    trace_stream,
+    traced,
+)
 from ..utils.async_ops import settle
-from ..runtime.loop_guard import LoopGuard, LoopGuardConfig, LoopJudgeVerdict, parse_llm_judge_verdict
-from ..runtime.trace import engine_label, model_label, repetition_label, trace_stream, traced
 
 if TYPE_CHECKING:
     from ..runtime.agent import Agent

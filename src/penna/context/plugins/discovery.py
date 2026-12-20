@@ -24,6 +24,7 @@ from .models import (
     is_link,
 )
 
+
 def _read_claude_enabled_plugins(claude_home: Path) -> tuple[dict[str, bool], list[PluginNotice]]:
     settings_path = claude_home / "settings.json"
     if not settings_path.is_file():

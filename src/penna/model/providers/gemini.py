@@ -19,16 +19,33 @@ from __future__ import annotations
 import json
 import re
 import uuid
-from typing import Any, AsyncIterator, ClassVar, Mapping
+from collections.abc import AsyncIterator, Mapping
+from typing import Any, ClassVar
 from urllib.parse import quote
 
 import httpx
 
-from ...utils.events import Event, Notice, StreamDone, TextDelta, ThinkingDelta, ToolCallArgsDelta, ToolCallStart
-from ..client import ModelHTTPError, sse_chunks as _sse_chunks, repair_tool_json, safe_token_count, usage_event
+from ...utils.events import (
+    Event,
+    Notice,
+    StreamDone,
+    TextDelta,
+    ThinkingDelta,
+    ToolCallArgsDelta,
+    ToolCallStart,
+)
+from ..client import ModelHTTPError, repair_tool_json, safe_token_count, usage_event
+from ..client import sse_chunks as _sse_chunks
 from ..sampling import Sampling, sanitize_extra_body
 from ..structured import OutputSchema
-from .base import ProviderModel, content_text, image_url_of, merge_dict, parse_data_url, system_text
+from .base import (
+    ProviderModel,
+    content_text,
+    image_url_of,
+    merge_dict,
+    parse_data_url,
+    system_text,
+)
 
 GEMINI3_EFFORT_LEVELS: tuple[str, ...] = ("minimal", "low", "medium", "high")
 GEMINI25_EFFORT_BUDGETS: dict[str, int] = {"none": 0, "low": 2048, "medium": 8192, "high": 24576}

@@ -12,7 +12,7 @@ from unittest import mock
 import pytest
 
 from penna.context.memory.store import FileMemoryStore
-from penna.model.classifier import ClassifierFacts, PermissionClassifier, SYSTEM
+from penna.model.classifier import SYSTEM, ClassifierFacts, PermissionClassifier
 from penna.permission.engine import CheckScope, PermissionEngine
 from penna.runtime.events import StreamDone, TextDelta
 from penna.tools import default_tools

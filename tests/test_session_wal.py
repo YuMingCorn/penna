@@ -12,9 +12,16 @@ from typing import Any
 
 import pytest
 
-from penna.context.session import (CRASHED, CUT_OFF_NOTE, INTERRUPTED, PROCESS_ID, SIDE_EFFECTS_UNKNOWN, Session,
-                                   sessions_dir)
 from penna.context import session as session_module
+from penna.context.session import (
+    CRASHED,
+    CUT_OFF_NOTE,
+    INTERRUPTED,
+    PROCESS_ID,
+    SIDE_EFFECTS_UNKNOWN,
+    Session,
+    sessions_dir,
+)
 from penna.permission.checkpoint import CheckpointManager
 from penna.runtime import events as ev
 from penna.runtime.loop import query

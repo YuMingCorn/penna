@@ -16,23 +16,43 @@ from prompt_toolkit.output import DummyOutput
 from rich.console import Console
 from rich.text import Text
 
-from penna.cli.panels.activity import ActivityItem, ActivityPanel
-from penna.cli.panels import agent as agent_panel_mod
-from penna.cli.panels.agent import DONE_FADE_S, HEIGHT_HOLD_S, FooterHysteresis
 from penna.cli.banner import welcome
 from penna.cli.commands import COMMANDS, HANDLERS, App, all_slash_commands, cmd_clear
 from penna.cli.idle_wake import IdleWake
 from penna.cli.input_layer import Choice, InputRouter, format_choice_prefix
-from penna.cli.keymap import ACTIVITY_VIEWER_KEY, ACTIVITY_VIEWER_LABEL, SCREEN_ACTION_SHORTCUTS
-from penna.cli.render import JsonOutput, Renderer, STOP_LABELS, agent_status_text, agent_text, status_line
+from penna.cli.keymap import (
+    ACTIVITY_VIEWER_KEY,
+    ACTIVITY_VIEWER_LABEL,
+    SCREEN_ACTION_SHORTCUTS,
+)
+from penna.cli.panels import agent as agent_panel_mod
+from penna.cli.panels.activity import ActivityItem, ActivityPanel
+from penna.cli.panels.agent import DONE_FADE_S, HEIGHT_HOLD_S, FooterHysteresis
+from penna.cli.render import (
+    STOP_LABELS,
+    JsonOutput,
+    Renderer,
+    agent_status_text,
+    agent_text,
+    status_line,
+)
 from penna.cli.screen import HINTS, MAX_LINES, FullScreen, _Question
 from penna.cli.theme import current_theme
 from penna.cli.tui_state import AgentCard, Focus, ToolCard, cancel_running
 from penna.runtime import events as ev
-from penna.runtime.agent_registry import DONE, DONE_VISIBLE_S, FAILED, MAIN, RUNNING, STOPPED, AgentRegistry, AgentRow
+from penna.runtime.agent_registry import (
+    DONE,
+    DONE_VISIBLE_S,
+    FAILED,
+    MAIN,
+    RUNNING,
+    STOPPED,
+    AgentRegistry,
+    AgentRow,
+)
 from penna.runtime.usage import UsageTracker
-from penna.tools.bash import JobManager, bash_tools
 from penna.tools.base import ToolContext
+from penna.tools.bash import JobManager, bash_tools
 
 
 def _flat_text(frags: list[tuple[str, str]]) -> str:

@@ -12,7 +12,7 @@ from penna.cli.commands.model_cmd import cmd_effort
 from penna.cli.commands.settings_cmd import CONFIG_SLIDERS, config_rows
 from penna.cli.input_layer import InputRouter
 from penna.cli.panels.model import NodeDraft, NodeForm
-from penna.cli.panels.panel import ConfigRow, HINT_SLIDER, SettingsPanel
+from penna.cli.panels.panel import HINT_SLIDER, ConfigRow, SettingsPanel
 from penna.cli.panels.widgets import SliderPromptPanel
 from penna.cli.slider import (
     CUSTOM_SENTINEL,
@@ -215,8 +215,14 @@ def test_all_audited_config_rows_use_constrained_controls(tmp_path: Path) -> Non
     rows = config_rows(app)
     assert rows
 
+    free_text_keys = {
+        "spinner_custom_frames",
+        "sandbox_allowed_domains",
+        "sandbox_docker_image",
+        "sandbox_wsl_distro",
+    }
     for row in rows:
-        if row.key == "spinner_custom_frames":
+        if row.key in free_text_keys:
             assert row.kind == "text"
             assert row.slider is None
         else:

@@ -4,7 +4,8 @@ import shutil
 import subprocess
 from functools import partial
 
-from .base import Tool, async_handler as _async, obj
+from .base import Tool, obj
+from .base import async_handler as _async
 from .documents import looks_binary
 from .files_edit import (
     DOCUMENT_WRITER_HINTS,

@@ -22,7 +22,6 @@ import pytest
 from .agent_helpers import run_script, tool_texts, write_files
 from .harness import ScriptedModelServer, message_text, run_penna, say, use
 
-
 # ---- Helpers -------------------------------------------------------------------------------------------------------
 
 def _git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:

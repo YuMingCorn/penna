@@ -4,19 +4,23 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
 import json
-from pathlib import Path
 import sys
 import threading
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, TextIO
 
 from rich.console import Console
 
 from .. import __version__
 from ..model.pool import NoModelConfiguredError
-from ..runtime.agent import Agent, BackgroundPermissionDecision, BackgroundPermissionRequest
+from ..runtime.agent import (
+    Agent,
+    BackgroundPermissionDecision,
+    BackgroundPermissionRequest,
+)
 from ..runtime.loop import PermissionResult, install_hook_runners, query
 from ..utils import events as ev
 from .app import build as build_agent

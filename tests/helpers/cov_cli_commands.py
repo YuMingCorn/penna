@@ -13,16 +13,14 @@ import pytest
 from rich.console import Console
 
 from penna.cli.commands import App
-from penna.context.config import Config
-from penna.context.project import ProjectContext
 from penna.cli.input_layer import InputRouter
 from penna.cli.render import Renderer
+from penna.context.config import Config, LoadedEnv
+from penna.context.project import ProjectContext
 from penna.context.session import Session
 from penna.task.store import TaskStore
-from penna.context.config import LoadedEnv
-
-from tests.fake import FakeModel
 from tests.agent_factory import make_agent, scoped_engine
+from tests.fake import FakeModel
 
 
 def make_cfg(workdir: Path, **over) -> Config:

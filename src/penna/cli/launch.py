@@ -228,7 +228,11 @@ async def run_fullscreen(args: argparse.Namespace, boot: BootstrapState, workdir
                 screen_task.cancel()
             restore_windows_console()
             flush_stdio()
-            from .lifecycle import drain_default_executor, hard_exit, has_blocking_non_daemon_threads
+            from .lifecycle import (
+                drain_default_executor,
+                hard_exit,
+                has_blocking_non_daemon_threads,
+            )
 
             await drain_default_executor(asyncio.get_running_loop(), timeout_s=0.1)
             if has_blocking_non_daemon_threads():

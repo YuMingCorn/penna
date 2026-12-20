@@ -17,7 +17,10 @@ from penna.context.config import (
     is_project_env_denied,
     resolve_web_search_settings,
 )
-from penna.context.memory.extract import EXTERNAL_TAINT_TOOLS, has_external_context_taint
+from penna.context.memory.extract import (
+    EXTERNAL_TAINT_TOOLS,
+    has_external_context_taint,
+)
 from penna.context.settings import WebSearchSettings, load_settings
 from penna.model.classifier import ClassifierFacts
 from penna.permission.engine import CheckScope, PermissionEngine

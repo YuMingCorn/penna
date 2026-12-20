@@ -9,12 +9,13 @@ from typing import Any
 
 import httpx
 import pytest
+from rich.console import Console
 
 import penna.model.pool as pool_mod
-from penna.cli.panels.activity import ActivityPanel, coerce_activity_item
-from penna.cli.panels.agent import agent_panel_lines
 from penna.cli.commands import App, resolve_classifier_model
 from penna.cli.commands.settings_cmd import _config_reload
+from penna.cli.panels.activity import ActivityPanel, coerce_activity_item
+from penna.cli.panels.agent import agent_panel_lines
 from penna.cli.render import Renderer
 from penna.config.defaults import set_constant_overrides
 from penna.config.sources import SourceInputs
@@ -27,7 +28,6 @@ from penna.runtime.agent import Agent, RunConfig
 from penna.runtime.agent_registry import DONE, QUEUED, RUNNING, AgentRegistry
 from penna.tools import default_tools
 from penna.tools.base import ToolContext
-from rich.console import Console
 
 from .agent_factory import make_agent
 

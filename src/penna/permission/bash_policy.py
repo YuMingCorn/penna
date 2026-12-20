@@ -13,7 +13,8 @@ import fnmatch
 import re
 import shlex
 import sys
-from collections.abc import Callable, Sequence, Set as AbstractSet
+from collections.abc import Callable, Sequence
+from collections.abc import Set as AbstractSet
 from functools import lru_cache
 from pathlib import Path
 
@@ -370,6 +371,7 @@ _OPT_VALUE_SEP = re.compile(r"[=:]")
 INPUT_REDIRECT_PREFIX = re.compile(r"^\d*<+")
 _PATH_SEP = re.compile(r"[/\\]")
 _DRIVE_PREFIX = re.compile(r"^[A-Za-z]:")
+_WIN_DRIVE_ABS = re.compile(r"^[A-Za-z]:[\\/]")
 _WIN_ENV_VAR = re.compile(r"%\w+%")
 
 
@@ -535,6 +537,9 @@ def bash_outside_paths(cmd: str, workdir: Path, *, resolve: Callable[[Path], Pat
                 continue
             is_cd = head in ("cd", "pushd", "set-location", "sl", "chdir")
             if not _looks_like_path(w) and (not is_cd or was_redirect or (was_opt and not is_path_opt)):
+                continue
+            if not IS_WINDOWS and _WIN_DRIVE_ABS.match(w):
+                outside.append(w)
                 continue
             shell_path = _shell_path(shell_drive_path(w))
             if shell_path is None:

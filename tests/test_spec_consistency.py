@@ -9,6 +9,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parent.parent
 GLOSSARY = ROOT / "GLOSSARY.md"
 ADR_DIR = ROOT / "docs" / "adr"
@@ -19,6 +21,13 @@ ADR_0009 = ADR_DIR / "0009-unix-tui-panel-interaction-contract.md"
 ADR_0011 = ADR_DIR / "0011-builtin-subagents-depth-and-slot-aware-dispatch.md"
 ADR_0013 = ADR_DIR / "0013-global-declarative-plugin-packs.md"
 ADR_0014 = ADR_DIR / "0014-unified-tier1-tier2-slot-aware-dispatch.md"
+
+_REQUIRED_ADRS = (ADR_0007, ADR_0009, ADR_0011, ADR_0013, ADR_0014)
+_ADRS_PRESENT = all(p.exists() for p in _REQUIRED_ADRS)
+_SKIP_NO_ADRS = pytest.mark.skipif(
+    not _ADRS_PRESENT,
+    reason="docs/adr/ is gitignored and absent in tracked-only checkouts",
+)
 
 REVISED_SPECS = tuple(p for p in (GLOSSARY, ADR_0009, ADR_0013, ADR_0014, TUI_SPEC) if p.exists())
 
@@ -131,6 +140,7 @@ def test_glossary_domain_purity_and_boundaries() -> None:
             seen_avoid[key] = term
 
 
+@_SKIP_NO_ADRS
 def test_spec_file_paths_exist() -> None:
     path_rx = re.compile(r"`((?:src/penna|docs/adr)/[A-Za-z0-9_./-]+\.(?:py|md))`")
     specs = [ADR_0007, ADR_0009, ADR_0011, ADR_0013, ADR_0014]
@@ -172,6 +182,7 @@ def test_existing_code_symbols_match_source() -> None:
         assert symbol in src, f"Expected symbol {symbol!r} not found in {rel}"
 
 
+@_SKIP_NO_ADRS
 def test_adr_status_honesty() -> None:
     adr0009 = _read(ADR_0009)
     if (ROOT / "src/penna/cli/model_manager.py").exists():
@@ -198,6 +209,7 @@ def test_adr_status_honesty() -> None:
         assert "### 9.2 2026-12-14 擴充修訂" in tui
 
 
+@_SKIP_NO_ADRS
 def test_bidirectional_adr_cross_references() -> None:
     adr0007 = _read(ADR_0007)
     adr0009 = _read(ADR_0009)
@@ -237,6 +249,8 @@ def test_bidirectional_adr_cross_references() -> None:
 
 
 def test_tui_spec_hygiene_acceptance_and_no_em_dash() -> None:
+    if not TUI_SPEC.exists() and not _ADRS_PRESENT:
+        pytest.skip("docs/adr/ and docs/tui-interaction-spec.md are absent in tracked-only checkouts")
     if TUI_SPEC.exists():
         tui = _read(TUI_SPEC)
         pre_sec9 = tui.split("## 9.", 1)[0]
@@ -244,10 +258,11 @@ def test_tui_spec_hygiene_acceptance_and_no_em_dash() -> None:
         assert "SteerInput" not in pre_sec9, "Private symbol SteerInput leaked into user-facing TUI prose (§§1-8)"
         assert "Penna 不使用 SQLite" in tui
 
-    for adr in (ADR_0009, ADR_0013, ADR_0014):
-        text = _read(adr)
-        assert "## Verification and acceptance criteria" in text, f"{adr.name} missing acceptance criteria section"
-        assert "tests/test_" in text, f"{adr.name} missing concrete pytest suite references"
+    if _ADRS_PRESENT:
+        for adr in (ADR_0009, ADR_0013, ADR_0014):
+            text = _read(adr)
+            assert "## Verification and acceptance criteria" in text, f"{adr.name} missing acceptance criteria section"
+            assert "tests/test_" in text, f"{adr.name} missing concrete pytest suite references"
 
     for spec in REVISED_SPECS:
         assert "—" not in _read(spec), f"Em dash found in {spec.name}"

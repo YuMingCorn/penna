@@ -9,7 +9,6 @@ from typing import Any
 from penna.runtime import events as ev
 from penna.runtime.loop import query
 
-
 Decide = Callable[[list[dict[str, Any]]], Awaitable[list[ev.Event]]]
 
 

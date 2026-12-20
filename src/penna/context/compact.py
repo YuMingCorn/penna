@@ -18,9 +18,15 @@ from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 from ..config.defaults import float_constant, int_constant
 from ..utils import events as ev
-from ..utils.path_safety import is_secret_env_name, validate_path_input
-from ..utils.documents import BINARY_DOCUMENTS, MAX_TEXT_FILE_BYTES, decode_text, document_suffix, looks_binary
+from ..utils.documents import (
+    BINARY_DOCUMENTS,
+    MAX_TEXT_FILE_BYTES,
+    decode_text,
+    document_suffix,
+    looks_binary,
+)
 from ..utils.json_text import loads_untrusted
+from ..utils.path_safety import is_secret_env_name, validate_path_input
 from ..utils.redact import redact_secrets
 from ..utils.stream_flags import without_runaway_cap
 

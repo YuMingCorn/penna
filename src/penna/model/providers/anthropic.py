@@ -18,16 +18,39 @@ from __future__ import annotations
 import asyncio
 import re
 import uuid
-from typing import Any, AsyncIterator, Callable, ClassVar
+from collections.abc import AsyncIterator, Callable
+from typing import Any, ClassVar
 
 import httpx
 
-from ...utils.events import Event, Notice, StreamDone, TextDelta, ThinkingDelta, ToolCallArgsDelta, ToolCallStart, Usage
+from ...utils.events import (
+    Event,
+    Notice,
+    StreamDone,
+    TextDelta,
+    ThinkingDelta,
+    ToolCallArgsDelta,
+    ToolCallStart,
+    Usage,
+)
 from ...utils.json_text import loads_untrusted
-from ..client import ModelHTTPError, RetryCallback, RetryStatus, emit_retry_status, repair_tool_json
+from ..client import (
+    ModelHTTPError,
+    RetryCallback,
+    RetryStatus,
+    emit_retry_status,
+    repair_tool_json,
+)
 from ..sampling import Sampling, sanitize_extra_body
 from ..structured import OutputSchema
-from .base import ProviderModel, content_text, image_url_of, merge_dict, parse_data_url, system_text
+from .base import (
+    ProviderModel,
+    content_text,
+    image_url_of,
+    merge_dict,
+    parse_data_url,
+    system_text,
+)
 
 _THINKING_KINDS = ("thinking", "redacted_thinking")
 _CACHEABLE = frozenset({"text", "image", "tool_use", "tool_result", "document"})   # thinking 區塊與空文字區塊不能放 cache_control

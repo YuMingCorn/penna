@@ -1,16 +1,17 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import nullcontext
 import json
 import os
 import select
 import stat
 import sys
 import time
+from collections.abc import Callable
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any
 
 from rich.console import Console as RichConsole
 from rich.text import Text
@@ -51,11 +52,11 @@ from .interactive import (
 from .lifecycle import (
     RequestInterrupter,
     ShutdownMode,
-    ShutdownState as _ShutdownState,
-    hard_exit as _hard_exit,
     has_blocking_non_daemon_threads,
-    teardown_session as _teardown_session,
 )
+from .lifecycle import ShutdownState as _ShutdownState
+from .lifecycle import hard_exit as _hard_exit
+from .lifecycle import teardown_session as _teardown_session
 from .render import JsonOutput, diagnostic_warning, render_approval_preview
 from .term import restore_windows_console, setup_windows_console
 from .trust_gate import ensure_workspace_trust
@@ -63,7 +64,9 @@ from .views import single_slot_notice, window_warnings
 
 if TYPE_CHECKING:
     import argparse
+
     from rich.console import Console
+
     from ..context.config import Config
     from ..permission.trust import TrustDecision
     from ..runtime.agent import Agent
@@ -182,8 +185,17 @@ def _load_config_and_settings(args: argparse.Namespace, console: Console, *, res
                                sync_user: bool = True):
     from ..config.defaults import set_constant_overrides
     from ..config.sources import describe, hidden_by_environment
-    from ..context.config import (LOCAL_PROVIDER, ChildEnv, Config, apply_model_profile, collect_sources,
-                                  env_workdir, explicit_profile_fields, flags_from_args, resolve_config_settings)
+    from ..context.config import (
+        LOCAL_PROVIDER,
+        ChildEnv,
+        Config,
+        apply_model_profile,
+        collect_sources,
+        env_workdir,
+        explicit_profile_fields,
+        flags_from_args,
+        resolve_config_settings,
+    )
     from ..model.dialect import parse_engine
     from ..permission.modes import normalize_mode
 
@@ -254,9 +266,16 @@ def _load_config_and_settings(args: argparse.Namespace, console: Console, *, res
 
 
 def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
-    from ..context.config import (USER_CONFIG_DIR_ENV, compaction_for, legacy_dirs, migrate_legacy_project_folders,
-                                  profile_guards, resolve_web_search_settings, traces_root, user_config_dir)
-    from ..tools.web_search import SearchConfig, SearchError, validate_search_config
+    from ..context.config import (
+        USER_CONFIG_DIR_ENV,
+        compaction_for,
+        legacy_dirs,
+        migrate_legacy_project_folders,
+        profile_guards,
+        resolve_web_search_settings,
+        traces_root,
+        user_config_dir,
+    )
     from ..context.memory.store import resolve_stores
     from ..context.project import ProjectContext
     from ..context.session import Session
@@ -273,7 +292,12 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
     from ..tools.bash import JobManager
     from ..tools.mcp import MCPManager
     from ..tools.mcp_oauth import OAuthTokenStore
-    from ..utils.sandbox import SandboxPolicy, detect_sandbox_status, parse_allowed_domains
+    from ..tools.web_search import SearchConfig, SearchError, validate_search_config
+    from ..utils.sandbox import (
+        SandboxPolicy,
+        detect_sandbox_status,
+        parse_allowed_domains,
+    )
 
     (cfg, settings, mode, loaded, child_env, project_env_names,
      default_node, node_errors, node_warnings) = _load_config_and_settings(args, console, resolve_node=True)
@@ -438,7 +462,11 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
 
         agent.use_worktrees(WorktreeManager(cfg.workdir))
     if cfg.browser:
-        from ..tools.browser import BrowserSession, PlaywrightBackend, playwright_available
+        from ..tools.browser import (
+            BrowserSession,
+            PlaywrightBackend,
+            playwright_available,
+        )
 
         if playwright_available():
             agent.use_browser(BrowserSession(PlaywrightBackend(headless=cfg.browser_headless)))
@@ -469,8 +497,8 @@ def _schedule_startup_memory_consolidation(
     workspace_root: Path,
     session: Any = None,
 ) -> Any:
-    from ..context.memory.store import record_session_for_consolidation
     from ..context.memory.extract import maybe_consolidate_project_store
+    from ..context.memory.store import record_session_for_consolidation
 
     async def _run() -> None:
         try:
@@ -552,7 +580,10 @@ def make_permission_prompt(console: Console, renderer: Renderer, router: InputRo
 
 def make_background_permission_handler(can_use_tool):
     """將背景子代理的 ask 權限請求轉交給互動式權限確認介面（共用同一把 prompt_lock）。"""
-    from ..runtime.agent import BackgroundPermissionDecision, BackgroundPermissionRequest
+    from ..runtime.agent import (
+        BackgroundPermissionDecision,
+        BackgroundPermissionRequest,
+    )
 
     async def handle_bg_permission(req: BackgroundPermissionRequest) -> BackgroundPermissionDecision:
         perm_req = ev.PermissionRequest(
@@ -739,7 +770,12 @@ def _try_config_subcommand(args: argparse.Namespace, boot: BootstrapState, conso
 def run_init(args: argparse.Namespace, console: Console) -> int:
     """`penna --init` / `penna setup`: write the complete User file, put endpoint and model from the flags into it as
     Explicit Values, and put only the key into ~/.penna/.env (an existing .env is never touched)."""
-    from ..context.config import init_user_env, mask_url_password, user_config_dir, user_dotenv_file
+    from ..context.config import (
+        init_user_env,
+        mask_url_password,
+        user_config_dir,
+        user_dotenv_file,
+    )
     from ..context.settings import save_local_node, save_setting
     from ..context.user_file import sync_user_file
 

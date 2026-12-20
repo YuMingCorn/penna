@@ -1,9 +1,15 @@
 from __future__ import annotations
 
 from rich.text import Text
+
 from ...context.config import LOCAL_PROVIDER, mask_url_password
 from ...context.settings import save_local_routing
-from ...model.pool import ModelNodeConfig, NoModelConfiguredError, VALID_ROLES, parse_tier_hint
+from ...model.pool import (
+    VALID_ROLES,
+    ModelNodeConfig,
+    NoModelConfiguredError,
+    parse_tier_hint,
+)
 from ..panels.widgets import SliderPromptPanel
 from ..slider import preset_slider, slider_index
 from ..tui_state import Choice
@@ -24,21 +30,22 @@ from .model_ops import (
     sync_agent_models,
 )
 from .registry import (
-    App,
     MODEL_SCOPE_DEFAULT,
+    App,
     Result,
     active_screen,
     ask,
     can_prompt,
-    scope_path,
     command,
     record_setting,
+    scope_path,
 )
 from .settings_cmd import (
     apply_and_record,
-    parse_scope,
     open_settings,
+    parse_scope,
 )
+
 
 async def _cmd_model_add(app: App, scope: str, args_parts: list[str]) -> Result:
     c = app.console

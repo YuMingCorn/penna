@@ -30,13 +30,21 @@ from __future__ import annotations
 
 import json
 import uuid
-from typing import Any, AsyncIterator
+from collections.abc import AsyncIterator
+from typing import Any
 
 import httpx
 
+from ...utils.events import (
+    Event,
+    TextDelta,
+    ThinkingDelta,
+    ToolCallArgsDelta,
+    ToolCallStart,
+)
 from ...utils.redact import scrub_error_text
-from ...utils.events import Event, TextDelta, ThinkingDelta, ToolCallArgsDelta, ToolCallStart
-from ..client import ModelHTTPError, sse_chunks as _sse_chunks, usage_event
+from ..client import ModelHTTPError, usage_event
+from ..client import sse_chunks as _sse_chunks
 from ..sampling import Sampling, sanitize_extra_body
 from ..structured import OutputSchema
 from .base import ProviderModel, content_text, image_url_of, merge_dict, system_text

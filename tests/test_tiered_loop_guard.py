@@ -6,13 +6,19 @@ import asyncio
 import json
 import threading
 import time
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 import pytest
 
-from penna.config.defaults import CONSTANTS, DEFAULTS_REGISTRY, set_constant_overrides, without_overrides
+from penna.config.defaults import (
+    CONSTANTS,
+    DEFAULTS_REGISTRY,
+    set_constant_overrides,
+    without_overrides,
+)
 from penna.config.sources import SourceInputs
 from penna.context.config import (
     CONFIG_SPECS,

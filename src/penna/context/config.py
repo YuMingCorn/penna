@@ -7,57 +7,67 @@ import os
 import re
 import shlex
 import sys
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import MISSING, dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Collection, Iterable, Mapping, NamedTuple, cast
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    NamedTuple,
+    cast,
+)
 from urllib.parse import urlsplit
 
 from ..config.defaults import float_constant, int_constant
-from ..config.primitives import (
-    DEFAULT_BASE_URL as DEFAULT_BASE_URL,
-    DEFAULT_LANGUAGE as DEFAULT_LANGUAGE,
-    EFFORT_VALUES as EFFORT_VALUES,
-    FALLBACK_MODEL as FALLBACK_MODEL,
-    FALSE_VALUES as _FALSE,
-    LOCAL_PROVIDER as LOCAL_PROVIDER,
-    PROJECT_DIR_NAME as PROJECT_DIR_NAME,
-    PROVIDER_NAMES as PROVIDER_NAMES,
-    TRUE_VALUES as _TRUE,
-    USER_CONFIG_DIR_ENV as USER_CONFIG_DIR_ENV,
-    USER_CONFIG_DIR_NAME as USER_CONFIG_DIR_NAME,
-    ChildEnv as ChildEnv,
-    env_bool as env_bool,
-    env_str as env_str,
-    is_placeholder_api_key as is_placeholder_api_key,
-    mask_api_key as mask_api_key,
-    mask_url_password as mask_url_password,
-    normalize_base_url as normalize_base_url,
-    parse_token_count as parse_token_count,
-    penna_home as penna_home,
-    project_dir as project_dir,
-    safe_home as _safe_home,
-    user_config_dir as user_config_dir,
-    user_env_path as user_env_path,
-    valid_env_name as valid_env_name,
+from ..config.primitives import DEFAULT_BASE_URL as DEFAULT_BASE_URL
+from ..config.primitives import DEFAULT_LANGUAGE as DEFAULT_LANGUAGE
+from ..config.primitives import EFFORT_VALUES as EFFORT_VALUES
+from ..config.primitives import FALLBACK_MODEL as FALLBACK_MODEL
+from ..config.primitives import FALSE_VALUES as _FALSE
+from ..config.primitives import LOCAL_PROVIDER as LOCAL_PROVIDER
+from ..config.primitives import PROJECT_DIR_NAME as PROJECT_DIR_NAME
+from ..config.primitives import PROVIDER_NAMES as PROVIDER_NAMES
+from ..config.primitives import TRUE_VALUES as _TRUE
+from ..config.primitives import USER_CONFIG_DIR_ENV as USER_CONFIG_DIR_ENV
+from ..config.primitives import USER_CONFIG_DIR_NAME as USER_CONFIG_DIR_NAME
+from ..config.primitives import ChildEnv as ChildEnv
+from ..config.primitives import env_bool as env_bool
+from ..config.primitives import env_str as env_str
+from ..config.primitives import is_placeholder_api_key as is_placeholder_api_key
+from ..config.primitives import mask_api_key as mask_api_key
+from ..config.primitives import mask_url_password as mask_url_password
+from ..config.primitives import normalize_base_url as normalize_base_url
+from ..config.primitives import parse_token_count as parse_token_count
+from ..config.primitives import penna_home as penna_home
+from ..config.primitives import project_dir as project_dir
+from ..config.primitives import safe_home as _safe_home
+from ..config.primitives import user_config_dir as user_config_dir
+from ..config.primitives import user_env_path as user_env_path
+from ..config.primitives import valid_env_name as valid_env_name
+from ..config.sources import (
+    ENV_SOURCES,
+    JSON_SOURCES,
+    DotenvFile,
+    Resolved,
+    SettingDef,
+    SourceInputs,
+    effective_rank,
+    resolve_settings,
 )
-from ..config.sources import (ENV_SOURCES, JSON_SOURCES, DotenvFile, Resolved, effective_rank, SettingDef, SourceInputs,
-                              resolve_settings)
-from ..config.specs import (
-    CONFIG_FIELD as CONFIG_FIELD,
-    CONFIG_SPECS as CONFIG_SPECS,
-    SAMPLING_ENV_KEYS as SAMPLING_ENV_KEYS,
-    THEME_NAMES as THEME_NAMES,
-    THINKING_DISPLAY_CHOICES as THINKING_DISPLAY_CHOICES,
-    TRACE_DIR_CHOICES as TRACE_DIR_CHOICES,
-    ConfigSpec as ConfigSpec,
-    ConfigSpecKind as ConfigSpecKind,
-    mask_extra_body as mask_extra_body,
-)
+from ..config.specs import CONFIG_FIELD as CONFIG_FIELD
+from ..config.specs import CONFIG_SPECS as CONFIG_SPECS
+from ..config.specs import SAMPLING_ENV_KEYS as SAMPLING_ENV_KEYS
+from ..config.specs import THEME_NAMES as THEME_NAMES
+from ..config.specs import THINKING_DISPLAY_CHOICES as THINKING_DISPLAY_CHOICES
+from ..config.specs import TRACE_DIR_CHOICES as TRACE_DIR_CHOICES
+from ..config.specs import ConfigSpec as ConfigSpec
+from ..config.specs import ConfigSpecKind as ConfigSpecKind
+from ..config.specs import mask_extra_body as mask_extra_body
 from ..utils.file_lock import file_lock
 from ..utils.gitroot import git_repo_root
 from ..utils.private_files import PRIVATE_DIR_MODE, create_private_text
-from ..utils.temp_files import sibling_temp
 from ..utils.redact import scrub_error_text as scrub_error_text
+from ..utils.temp_files import sibling_temp
 
 if TYPE_CHECKING:
     from .compact import CompactionConfig

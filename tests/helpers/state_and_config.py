@@ -13,9 +13,8 @@ from penna.cli.render import Renderer
 from penna.cli.views import effective_window
 from penna.context.config import Config, compaction_for
 from penna.context.session import Session
-
-from tests.fake import FakeModel
 from tests.agent_factory import make_agent
+from tests.fake import FakeModel
 
 
 def make_app(workdir: Path, model=None, **cfg_over) -> App:

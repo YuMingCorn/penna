@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Literal, Mapping, Sequence
+from typing import Any, Literal
 
 _OLLAMA_CAVEAT = (
     "Ollama 的 OpenAI 相容介面不能設定上下文視窗。penna 現在用的 {window} tokens 不是伺服器回報的實際視窗"

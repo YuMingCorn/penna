@@ -44,7 +44,12 @@ from penna.context.precompute import Sidecar, SidecarState, prefix_hash, text_ha
 from penna.context.session import Session
 from penna.model.dialect import WindowFact
 from penna.runtime import events as ev
-from penna.runtime.compaction import MAX_CONSECUTIVE_SUMMARY_FAILURES, Tokens, compact_context, compact_now
+from penna.runtime.compaction import (
+    MAX_CONSECUTIVE_SUMMARY_FAILURES,
+    Tokens,
+    compact_context,
+    compact_now,
+)
 
 from .agent_factory import make_agent
 

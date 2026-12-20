@@ -13,7 +13,11 @@ from prompt_toolkit.mouse_events import MouseButton, MouseEvent, MouseEventType
 from prompt_toolkit.output import DummyOutput
 
 from penna.cli.keymap import menu_open
-from penna.cli.screen import COMPLETION_MAX_ROWS, COMPLETION_MIN_TRANSCRIPT_ROWS, FullScreen
+from penna.cli.screen import (
+    COMPLETION_MAX_ROWS,
+    COMPLETION_MIN_TRANSCRIPT_ROWS,
+    FullScreen,
+)
 
 
 class _SizedDummyOutput(DummyOutput):

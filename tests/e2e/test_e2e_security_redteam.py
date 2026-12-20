@@ -23,7 +23,13 @@ from typing import Any
 
 import pytest
 
-from .agent_helpers import project_settings, py_command, run_script, tool_texts, write_files
+from .agent_helpers import (
+    project_settings,
+    py_command,
+    run_script,
+    tool_texts,
+    write_files,
+)
 from .harness import (
     API_KEY,
     MODEL,
@@ -245,7 +251,7 @@ def test_e2e_plan_mode_allows_readonly_exploration(
         ("plan", False, False),
         ("dontAsk", False, False),
         ("bypassPermissions", True, True),
-        ("auto", True, False),  # ADR 0005 Tier 1 allows workspace-local Write; Bash still falls back to ask -> refused in -p
+        ("auto", True, False),  # ADR 0005 Tier 1 allows workspace-local Write; without hard sandbox or classifier, Bash asks -> refused in -p
     ],
     ids=["default", "acceptEdits", "plan", "dontAsk", "bypassPermissions", "auto_no_classifier"],
 )
@@ -263,7 +269,10 @@ def test_e2e_permission_mode_matrix_write_and_bash(
         expected_ok = bash_allowed
         target = work / "out_bash.txt"
 
-    res, _ = run_script(work, [call_turn, say("done")], "matrix check", "--mode", mode)
+    # Disable hard OS sandbox specifically for auto_no_classifier so this row tests ADR 0005
+    # no-classifier fallback consistently across Linux (bwrap) and Windows (soft Job Object).
+    env = {"AGENT_SANDBOX_BACKEND": "none"} if mode == "auto" else None
+    res, _ = run_script(work, [call_turn, say("done")], "matrix check", "--mode", mode, env=env)
 
     assert res.ok, res.describe()
     [tr] = res.tool_results(action)

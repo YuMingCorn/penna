@@ -13,7 +13,6 @@ from penna.cli.input_layer import InputRouter
 from penna.runtime import events as ev
 from penna.tools.ask_user import parse_questions
 
-
 # 送進管線的原始位元組（模擬終端機收到的按鍵）
 RAW = {"up": "\x1b[A", "down": "\x1b[B", "left": "\x1b[D", "right": "\x1b[C", "enter": "\r", "esc": "\x1b",
        "c-d": "\x04", "c-c": "\x03"}

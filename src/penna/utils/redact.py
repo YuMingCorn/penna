@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import functools
 import re
-from typing import Iterable
+from collections.abc import Iterable
 
 from ..config.primitives import mask_url_password
 

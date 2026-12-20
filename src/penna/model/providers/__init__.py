@@ -8,7 +8,6 @@ from __future__ import annotations
 from typing import Any
 
 from ...config.primitives import env_str
-
 from ..client import OpenAIModel
 from .anthropic import AnthropicModel
 from .codex import CodexModel
@@ -44,5 +43,13 @@ def make_model(provider: str, **kwargs: Any) -> OpenAIModel:
     return PROVIDERS[validated_provider(provider)](**kwargs)
 
 
-__all__ = ["PROVIDERS", "DEFAULT_PROVIDER", "make_model", "provider_key_from_env", "validated_provider",
-           "AnthropicModel", "CodexModel", "GeminiModel"]
+__all__ = [
+    "DEFAULT_PROVIDER",
+    "PROVIDERS",
+    "AnthropicModel",
+    "CodexModel",
+    "GeminiModel",
+    "make_model",
+    "provider_key_from_env",
+    "validated_provider",
+]

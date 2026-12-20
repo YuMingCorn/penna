@@ -18,7 +18,13 @@ from ...runtime.subagent_transcript import (
 )
 from ..panels.common import Fragments, rich_lines
 from ..tui_state import AgentCard, ThinkingCard
-from .cards import agent_text, card_text, thinking_text, timeline_tool_cards, tool_item_to_card
+from .cards import (
+    agent_text,
+    card_text,
+    thinking_text,
+    timeline_tool_cards,
+    tool_item_to_card,
+)
 from .primitives import STOP_LABELS, safe
 
 _NOTICE_STYLES = {

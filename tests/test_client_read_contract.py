@@ -7,9 +7,17 @@ import json
 import httpx
 import pytest
 
-from penna.model.client import ModelHTTPError, OpenAIModel, REPETITION_ABORT
+from penna.model.client import REPETITION_ABORT, ModelHTTPError, OpenAIModel
 from penna.model.repetition import RepetitionConfig
-from penna.utils.events import Notice, StreamDone, TextDelta, ThinkingDelta, ToolCallArgsDelta, ToolCallStart, Usage
+from penna.utils.events import (
+    Notice,
+    StreamDone,
+    TextDelta,
+    ThinkingDelta,
+    ToolCallArgsDelta,
+    ToolCallStart,
+    Usage,
+)
 
 
 def _sse_response(chunks: list[dict | str]) -> httpx.Response:

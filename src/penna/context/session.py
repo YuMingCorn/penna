@@ -7,18 +7,19 @@ import sys
 import threading
 import time
 import uuid
+from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Iterator, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from ..utils.events import Event
-from .config import user_project_dir
 from ..utils.file_lock import file_lock
 from ..utils.json_text import dumps_utf8_safe, loads_untrusted
 from ..utils.observability import trace_for_session
 from ..utils.private_files import PRIVATE_FILE_MODE
+from .config import user_project_dir
 
 if TYPE_CHECKING:
     from ..runtime.trace import Trace

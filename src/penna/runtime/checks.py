@@ -1,18 +1,19 @@
 from __future__ import annotations
 
-from functools import partial
 import fnmatch
 import math
 import re
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
-from typing import Any, Awaitable, Callable
+from typing import Any
 
-from ..context.config import ChildEnv
 from ..config.defaults import float_constant, int_constant
-from .limits import bounded_gather
+from ..context.config import ChildEnv
 from ..tools.shell import PIPE_CLOSE_GRACE_S, collect, decode, spawn
 from ..utils.humanize import fmt_bytes
+from .limits import bounded_gather
 
 MAX_OUTPUT_CHARS = 3000
 

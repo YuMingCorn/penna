@@ -346,9 +346,15 @@ def test_cli_build_uses_file_backed_oauth_store_and_interactive_wires_mcp_ask_us
     monkeypatch: pytest.MonkeyPatch,
 ):
     import io
+
     from rich.console import Console
 
-    from penna.cli.app import build, make_background_permission_handler, make_permission_prompt, make_user_asker
+    from penna.cli.app import (
+        build,
+        make_background_permission_handler,
+        make_permission_prompt,
+        make_user_asker,
+    )
     from penna.cli.args import parse_args
     from penna.cli.interactive import wire_interactive_session
     from penna.cli.lifecycle import RequestInterrupter

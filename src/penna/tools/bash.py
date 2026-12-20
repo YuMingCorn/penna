@@ -13,9 +13,16 @@ from typing import Any, cast
 
 from ..config.defaults import float_constant, int_constant
 from ..utils.humanize import fmt_bytes
-from ..utils.sandbox import SandboxPolicy, SandboxedProcessTree, spawn_sandboxed_shell
+from ..utils.sandbox import SandboxedProcessTree, SandboxPolicy, spawn_sandboxed_shell
 from .base import Tool, ToolContext, ToolOutput, obj
-from .shell import PIPE_CLOSE_GRACE_S, ProcessTree, collect, current_shell, decode, wait_exited
+from .shell import (
+    PIPE_CLOSE_GRACE_S,
+    ProcessTree,
+    collect,
+    current_shell,
+    decode,
+    wait_exited,
+)
 
 SHUTDOWN_WAIT_SECONDS = 0.4
 FINISHED_JOBS_KEPT = 32

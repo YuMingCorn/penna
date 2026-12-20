@@ -19,7 +19,19 @@ from ..context.session import Session, is_subagent_session, sessions_dir
 from ..model.dialect import WindowFact
 from ..utils.humanize import fmt_tokens_si
 from ..utils.pricing import format_cost_usd
-from .render import can_print, context_level, data_table, fmt_k, fmt_n, fmt_pct, fmt_s, kv_table, safe, section, usage_bar
+from .render import (
+    can_print,
+    context_level,
+    data_table,
+    fmt_k,
+    fmt_n,
+    fmt_pct,
+    fmt_s,
+    kv_table,
+    safe,
+    section,
+    usage_bar,
+)
 from .theme import current_theme
 
 if TYPE_CHECKING:
@@ -578,7 +590,14 @@ def project_shell_rows(
     """將 JobManager.jobs 投影為統一底部活動面板的 AgentRow（kind='shell'，long_lived=True）。"""
     import time
 
-    from ..runtime.agent_registry import DONE, DONE_VISIBLE_S, FAILED, RUNNING, STOPPED, AgentRow
+    from ..runtime.agent_registry import (
+        DONE,
+        DONE_VISIBLE_S,
+        FAILED,
+        RUNNING,
+        STOPPED,
+        AgentRow,
+    )
 
     wnow = time.time() if wall_now is None else wall_now
     dismissed_set = set(dismissed)

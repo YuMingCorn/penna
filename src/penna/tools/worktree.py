@@ -3,9 +3,9 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
-from ..utils import events as ev
 from ..task.store import Task, TaskError, TaskStore
 from ..task.worktree import Worktree, WorktreeError, WorktreeManager
+from ..utils import events as ev
 from .base import Tool, ToolContext, ToolOutput, obj
 
 

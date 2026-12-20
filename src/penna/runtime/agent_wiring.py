@@ -10,10 +10,10 @@ from .agent_defs import AgentDefs, default_agent_defs
 from .subagent import agent_tool
 
 if TYPE_CHECKING:
-    from .agent import Agent
     from ..context.project import ProjectContext
     from ..task.store import TaskStore
     from ..task.worktree import WorktreeManager
+    from .agent import Agent
 
 
 def attach_tasks(agent: Agent, store: TaskStore, reminder_every: int = 3) -> None:
@@ -49,9 +49,9 @@ def attach_subagents(agent: Agent, max_turns: int = 50, defs: AgentDefs | None =
 
 
 __all__ = [
-    "attach_tasks",
     "attach_browser",
-    "attach_worktrees",
     "attach_project",
     "attach_subagents",
+    "attach_tasks",
+    "attach_worktrees",
 ]

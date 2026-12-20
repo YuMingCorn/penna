@@ -4,14 +4,22 @@ import asyncio
 import sys
 import threading
 import time
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING, Any, AsyncIterator, Callable
+from typing import TYPE_CHECKING, Any
 
 from rich.text import Text
 
 from ..config.primitives import env_raw
-from .keymap import (ESC_TIMEOUT_S, KITTY_KEYS_OFF, KITTY_KEYS_ON, add_ignore_alt_chords,
-                     add_prompt_bindings, install_vt_parser_guard, menu_open)
+from .keymap import (
+    ESC_TIMEOUT_S,
+    KITTY_KEYS_OFF,
+    KITTY_KEYS_ON,
+    add_ignore_alt_chords,
+    add_prompt_bindings,
+    install_vt_parser_guard,
+    menu_open,
+)
 from .render import can_print, safe
 from .term import is_vt_output
 

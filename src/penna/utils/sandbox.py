@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import posixpath
 import re
 import shutil
 import sys
@@ -562,11 +563,69 @@ def detect_sandbox_status(
     )
 
 
+def _posix_is_within(path: str, parent: str) -> bool:
+    norm_path = posixpath.normpath(path)
+    norm_parent = posixpath.normpath(parent)
+    if norm_parent == "/":
+        return norm_path.startswith("/")
+    return norm_path == norm_parent or norm_path.startswith(norm_parent + "/")
+
+
+def _linux_runtime_ro_binds(
+    workspace_root: Path,
+    *,
+    only_existing: bool = True,
+    executable: str | None = None,
+    prefixes: Sequence[str] | None = None,
+) -> tuple[str, ...]:
+    """Return deduplicated POSIX read-only bind paths for the active Python runtime outside system dirs."""
+    if executable is None and prefixes is None and not sys.platform.startswith("linux"):
+        return ()
+    ws = posixpath.normpath(workspace_root.as_posix())
+    covered: list[str] = [*_LINUX_RO_SYSTEM_DIRS, *_LINUX_RO_OPTIONAL_DIRS]
+    selected: list[str] = []
+
+    def consider(raw: str) -> None:
+        if not raw or not raw.startswith("/"):
+            return
+        norm = posixpath.normpath(raw)
+        if norm == "/" or _posix_is_within(norm, ws):
+            return
+        if any(_posix_is_within(norm, base) for base in covered):
+            return
+        if only_existing and not os.path.exists(norm):
+            return
+        covered.append(norm)
+        selected.append(norm)
+
+    raw_prefixes = (
+        prefixes
+        if prefixes is not None
+        else (sys.prefix, sys.exec_prefix, sys.base_prefix, sys.base_exec_prefix)
+    )
+    for prefix in raw_prefixes:
+        if not prefix:
+            continue
+        consider(prefix)
+        if os.path.exists(prefix):
+            consider(os.path.realpath(prefix))
+
+    exe = sys.executable if executable is None else executable
+    if exe:
+        consider(exe)
+        if os.path.exists(exe):
+            consider(os.path.realpath(exe))
+
+    return tuple(selected)
+
+
 def build_bwrap_argv(
     policy: SandboxPolicy,
     argv: Sequence[str],
     *,
     only_existing: bool = True,
+    runtime_executable: str | None = None,
+    runtime_prefixes: Sequence[str] | None = None,
 ) -> list[str]:
     """Build a Linux bubblewrap (bwrap) command wrapping argv with hard containment."""
     ws = str(policy.workspace_root)
@@ -576,6 +635,13 @@ def build_bwrap_argv(
     for opt_dir in _LINUX_RO_OPTIONAL_DIRS:
         cmd.extend(["--ro-bind-try", opt_dir, opt_dir])
     cmd.extend(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"])
+    for rt_path in _linux_runtime_ro_binds(
+        policy.workspace_root,
+        only_existing=only_existing,
+        executable=runtime_executable,
+        prefixes=runtime_prefixes,
+    ):
+        cmd.extend(["--ro-bind", rt_path, rt_path])
     cmd.extend(["--bind", ws, ws])
     for protected in policy.resolved_protected_paths(only_existing=only_existing):
         p_str = str(protected)

@@ -14,8 +14,9 @@ This module is pure: no file, environment or JSON access.
 from __future__ import annotations
 
 import os
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field
-from typing import Any, Callable, Collection, Iterable, Mapping, NamedTuple
+from typing import Any, NamedTuple
 
 SOURCES: tuple[str, ...] = ("default", "packaged_env", "user_env", "user", "project", "project_env", "local", "env", "flag")
 RANK: dict[str, int] = {name: i for i, name in enumerate(SOURCES)}

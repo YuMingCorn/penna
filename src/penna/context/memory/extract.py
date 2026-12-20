@@ -17,10 +17,11 @@ import itertools
 import json
 import re
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path, PurePosixPath
-from typing import Any, Literal, Sequence, cast
+from typing import Any, Literal, cast
 
 from ...config.defaults import float_constant, int_constant
 from ...model.pool import ModelPool, NoModelConfiguredError
@@ -40,7 +41,6 @@ from .store import (
     MemoryHeader,
     MemorySafetyError,
     PathTraversalError,
-    inert_memory as _inert,
     delete_memory,
     file_sha256,
     is_safe_memory_root,
@@ -50,6 +50,7 @@ from .store import (
     validate_memory_path,
     write_memory_checked,
 )
+from .store import inert_memory as _inert
 
 ExtractionBoundary = Literal["turn_batch", "pre_compact", "session_end"]
 MemoryKind = Literal["user", "feedback", "project", "reference"]

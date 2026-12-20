@@ -11,7 +11,7 @@ from .client import OPENAI_EFFORT_LEVELS
 from .dialect import EngineProbe
 from .providers.anthropic import ANTHROPIC_EFFORT_LEVELS
 from .providers.codex import CODEX_EFFORT_LEVELS
-from .providers.gemini import GEMINI25_EFFORT_BUDGETS, GEMINI3_EFFORT_LEVELS
+from .providers.gemini import GEMINI3_EFFORT_LEVELS, GEMINI25_EFFORT_BUDGETS
 from .structured import has_structured_rejection
 
 DECODING_PARAM_NAMES: tuple[str, ...] = (

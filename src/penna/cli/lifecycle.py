@@ -2,19 +2,22 @@
 
 from __future__ import annotations
 
-from enum import Enum
 import inspect
 import os
 import signal
 import threading
+from collections.abc import Callable
+from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any
 
 from .term import flush_stdio, restore_windows_console
 
 if TYPE_CHECKING:
     import asyncio
+
     from rich.console import Console
+
     from ..runtime.agent import Agent
 
 
@@ -208,6 +211,7 @@ async def teardown_session(
     print_mode: bool, interactive_tty: bool, startup_notices: Any | None,
 ) -> None:
     import asyncio
+
     from rich.text import Text
 
     state.in_shutdown = True

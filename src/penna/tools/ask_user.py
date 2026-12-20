@@ -4,8 +4,8 @@ import json
 from collections.abc import Sequence
 from typing import Any
 
-from ..utils import events as ev
 from ..config.defaults import float_constant
+from ..utils import events as ev
 from .base import Tool, ToolContext, ToolOutput, obj
 
 MAX_QUESTIONS = 4

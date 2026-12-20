@@ -5,7 +5,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ..config.primitives import env_str
-
 from ..permission.trust import (
     Trust,
     TrustDecision,

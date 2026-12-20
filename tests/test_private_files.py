@@ -9,7 +9,11 @@ from penna.context.config import init_user_env
 from penna.context.session import Session
 from penna.context.settings import save_local_model_settings
 from penna.runtime.trace import Trace
-from penna.utils.private_files import PRIVATE_DIR_MODE, PRIVATE_FILE_MODE, create_private_text
+from penna.utils.private_files import (
+    PRIVATE_DIR_MODE,
+    PRIVATE_FILE_MODE,
+    create_private_text,
+)
 
 posix_only = pytest.mark.skipif(sys.platform == "win32", reason="permission bits are POSIX")
 

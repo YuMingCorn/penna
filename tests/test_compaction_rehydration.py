@@ -10,8 +10,6 @@ import asyncio
 import json
 import os
 import subprocess
-import os
-import subprocess
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -37,7 +35,14 @@ from penna.context.compact import (
     render_rehydrated_files,
     summary_message,
 )
-from penna.context.precompute import Sidecar, SidecarState, _typed_text, carry_forward, prefix_hash, text_hash
+from penna.context.precompute import (
+    Sidecar,
+    SidecarState,
+    _typed_text,
+    carry_forward,
+    prefix_hash,
+    text_hash,
+)
 from penna.context.session import Session
 from penna.model.client import OpenAIModel
 from penna.permission.engine import CheckScope, PermissionEngine

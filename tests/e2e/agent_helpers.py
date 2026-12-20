@@ -13,7 +13,14 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from .harness import RecordedRequest, Result, ScriptedModelServer, Turn, message_text, run_penna
+from .harness import (
+    RecordedRequest,
+    Result,
+    ScriptedModelServer,
+    Turn,
+    message_text,
+    run_penna,
+)
 
 
 def write_files(work: Path, files: dict[str, str]) -> Path:

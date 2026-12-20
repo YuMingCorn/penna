@@ -14,7 +14,6 @@ from pathlib import Path
 from penna.task.store import _process_gone
 from penna.tools.mcp import MCPClient
 
-
 # 假伺服器：先啟動一個永遠睡覺的孫行程（它自己寫下 pid，避免 venv 啟動器多一層行程造成誤判），
 # 再依 mode 處理 stdin EOF：hang = 不理會、繼續跑；orphan = 正常結束（孫行程變孤兒）。
 FAKE_SERVER = r'''

@@ -3,11 +3,13 @@ from __future__ import annotations
 import asyncio
 import shlex
 import time
-
 from pathlib import Path
 from typing import Any
+
 from rich.console import Console, Group
 from rich.text import Text
+
+from ...cli.render import data_table, kv_table, section
 from ...context.plugins import (
     PluginDiscoveryResult,
     PluginInstallError,
@@ -31,18 +33,16 @@ from ...context.plugins import (
 from ...context.project import safe_resolve, skill_dirs, skill_unmet, user_home
 from ...context.settings import load_settings
 from ...context.skills.install import SkillInstallError, install_skills, remove_skill
-from ...cli.render import data_table, kv_table, section
 from ..panels.plugins import PluginsPanel
-
 from .registry import (
     App,
     Result,
     active_screen,
     can_prompt,
-    print_all,
-    reload_agent_defs,
     command,
+    print_all,
     refresh_project,
+    reload_agent_defs,
     sync_slash_commands,
 )
 

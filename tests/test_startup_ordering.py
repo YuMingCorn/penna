@@ -34,7 +34,6 @@ from penna.runtime.hooks import HookOutcome
 from tests.agent_factory import make_agent
 from tests.fake import FakeModel
 
-
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 
 

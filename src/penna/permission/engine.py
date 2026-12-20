@@ -8,17 +8,23 @@ import shlex
 import socket
 import sys
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path, PurePath
-from typing import TYPE_CHECKING, Any, Callable, Literal, NamedTuple, Protocol
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol
 
 if TYPE_CHECKING:
     from ..model.classifier import ClassifierFacts
     from ..tools.base import ToolContext
 
-from ..config.primitives import PROJECT_DIR_NAME, USER_CONFIG_DIR_ENV, USER_CONFIG_DIR_NAME, env_raw, user_config_dir
+from ..config.primitives import (
+    PROJECT_DIR_NAME,
+    USER_CONFIG_DIR_ENV,
+    USER_CONFIG_DIR_NAME,
+    env_raw,
+    user_config_dir,
+)
 from ..context.memory.store import (
     HASH_MANIFEST_NAME,
     RESERVED_MEMORY_FILES,
@@ -31,14 +37,9 @@ from ..context.settings import add_local_allow, settings_files
 from ..tools.base import Tool, expand_home, is_secret_env_name
 from ..tools.web import url_host
 from ..utils.sandbox import IsolationTier, SandboxStatus
-from .trust import TRUST_FILE_NAME
+from .bash_policy import ASSIGNMENT_RE as _ASSIGNMENT
 from .bash_policy import (
-    ASSIGNMENT_RE as _ASSIGNMENT,
     INPUT_REDIRECT_PREFIX,
-    bash_spec_matches as _bash_spec_matches,
-    command_name as _command_name,
-    file_targets_tuple as _file_targets_tuple,
-    looks_like_path as _looks_like_path,
     bash_outside_paths,
     bash_segments,
     command_index,
@@ -55,8 +56,14 @@ from .bash_policy import (
     shell_drive_path,
     split_words,
 )
-from .modes import MODES as MODES, never_asks
+from .bash_policy import bash_spec_matches as _bash_spec_matches
+from .bash_policy import command_name as _command_name
+from .bash_policy import file_targets_tuple as _file_targets_tuple
+from .bash_policy import looks_like_path as _looks_like_path
+from .modes import MODES as MODES
+from .modes import never_asks
 from .rules import Rule, parse_rule
+from .trust import TRUST_FILE_NAME
 
 Verdict = Literal["allow", "ask", "deny"]
 NO_ALWAYS_KINDS = {"git_merge"}

@@ -1,21 +1,21 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
 from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
 from rich.text import Text
+
 from ...cli.render import data_table, section
-from ...permission.checkpoint import CheckpointManager, GIT_FAILED, NOT_GIT
+from ...permission.checkpoint import GIT_FAILED, NOT_GIT, CheckpointManager
 from ...runtime import events as ev
 from ..tui_state import Choice
-
 from .registry import (
     App,
     Result,
     active_screen,
-    one_line_snippet,
     command,
+    one_line_snippet,
 )
 
 if TYPE_CHECKING:

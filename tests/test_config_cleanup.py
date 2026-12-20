@@ -22,7 +22,12 @@ from penna.config.defaults import (
 )
 from penna.config.sources import SourceInputs
 from penna.context.compact import CompactionConfig
-from penna.context.config import CONFIG_SPECS, Config, compaction_for, resolve_config_settings
+from penna.context.config import (
+    CONFIG_SPECS,
+    Config,
+    compaction_for,
+    resolve_config_settings,
+)
 from penna.context.settings import load_settings
 from penna.context.user_file import builtin_defaults, slot_for_setting
 from tests.helpers.state_and_config import make_app, run

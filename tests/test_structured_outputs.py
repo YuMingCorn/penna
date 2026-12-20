@@ -23,9 +23,18 @@ from penna.context.memory.store import (
     select_relevant_memories,
 )
 from penna.context.session import Session
-from penna.model import OutputSchema, extract_structured_json, load_output_schema, validate_json_schema
+from penna.model import (
+    OutputSchema,
+    extract_structured_json,
+    load_output_schema,
+    validate_json_schema,
+)
 from penna.model.capabilities import capabilities_for_node
-from penna.model.classifier import CLASSIFIER_OUTPUT_SCHEMA, PermissionClassifier, parse_verdict
+from penna.model.classifier import (
+    CLASSIFIER_OUTPUT_SCHEMA,
+    PermissionClassifier,
+    parse_verdict,
+)
 from penna.model.client import OpenAIModel
 from penna.model.dialect import EngineProbe
 from penna.model.pool import ModelNodeConfig, ModelPool, RoleRouting

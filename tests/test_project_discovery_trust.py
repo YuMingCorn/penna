@@ -14,7 +14,12 @@ from rich.console import Console
 
 from penna.cli.trust_gate import ensure_workspace_trust
 from penna.context.precompute import Sidecar, SidecarState
-from penna.context.project import ProjectContext, discover_skills, skill_files, skill_roots
+from penna.context.project import (
+    ProjectContext,
+    discover_skills,
+    skill_files,
+    skill_roots,
+)
 from penna.context.session import Session
 from penna.permission.trust import (
     Trust,

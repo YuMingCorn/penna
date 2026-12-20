@@ -10,10 +10,11 @@ No constant has an environment variable (Q18); only the `constants` block of the
 from __future__ import annotations
 
 import math
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any, Iterator, Mapping
+from typing import Any
 
 KB = 1024
 MB = 1024 * 1024

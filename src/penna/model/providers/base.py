@@ -13,8 +13,8 @@ from __future__ import annotations
 import copy
 import re
 import time
-from collections.abc import Mapping
-from typing import Any, AsyncIterator, ClassVar
+from collections.abc import AsyncIterator, Mapping
+from typing import Any, ClassVar
 from urllib.parse import quote
 
 import httpx
@@ -22,8 +22,14 @@ import httpx
 from ...config.primitives import is_placeholder_api_key
 from ...utils.events import Event
 from ...utils.json_text import loads_untrusted
-from ..client import (DEFAULT_PROBE_TIMEOUT_S, OpenAIModel, format_repetition_abort, guard_event as _guard_event,
-                      probe_exception_error, probe_http_error)
+from ..client import (
+    DEFAULT_PROBE_TIMEOUT_S,
+    OpenAIModel,
+    format_repetition_abort,
+    probe_exception_error,
+    probe_http_error,
+)
+from ..client import guard_event as _guard_event
 from ..dialect import EngineProbe
 from ..repetition import RepetitionAlert, RepetitionDetector
 from ..sampling import Sampling

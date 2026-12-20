@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 import asyncio
-from functools import partial
 import json
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Self
 
@@ -12,19 +12,17 @@ if TYPE_CHECKING:
     import httpx
 
 from .. import __version__
-from ..config.primitives import ChildEnv
-from ..utils.redact import scrub_error_text
-from ..utils.async_ops import bounded_gather
 from ..config.defaults import float_constant, int_constant
+from ..config.primitives import ChildEnv
 from ..tools.base import MCP_TOOL_PREFIX, Tool, ToolContext, ToolOutput, ToolRegistry
 from ..tools.mcp_elicitation import (
     AskUserCallback,
     ElicitationHandler,
     handle_elicitation_create,
 )
+from ..tools.mcp_http import PROTOCOL_VERSION as PROTOCOL_VERSION
+from ..tools.mcp_http import SUPPORTED_PROTOCOL_VERSIONS as SUPPORTED_PROTOCOL_VERSIONS
 from ..tools.mcp_http import (
-    PROTOCOL_VERSION as PROTOCOL_VERSION,
-    SUPPORTED_PROTOCOL_VERSIONS as SUPPORTED_PROTOCOL_VERSIONS,
     build_streamable_http_headers,
     iter_sse_messages,
     negotiate_protocol_version,
@@ -39,8 +37,10 @@ from ..tools.mcp_oauth import (
     OAuthTokenStore,
 )
 from ..tools.shell import ProcessTree
+from ..utils.async_ops import bounded_gather
 from ..utils.json_text import loads_untrusted
-from ..utils.sandbox import SandboxPolicy, SandboxedProcessTree, spawn_sandboxed_argv
+from ..utils.redact import scrub_error_text
+from ..utils.sandbox import SandboxedProcessTree, SandboxPolicy, spawn_sandboxed_argv
 
 CLIENT_INFO = {"name": "penna", "version": __version__}
 _STREAM_LIMIT = 16 * 1024 * 1024  # tools/list 可能很長，預設 64KB 的行長上限不夠

@@ -13,6 +13,17 @@ from typing import Any
 
 import pytest
 
+from penna.context.memory.extract import (
+    CONSOLIDATION_SYSTEM_PROMPT,
+    EXTRACTION_SYSTEM_PROMPT,
+    annotate_missing_disk_paths,
+    build_extraction_messages,
+    consolidate_project_store,
+    maybe_consolidate_project_store,
+    sanitize_topic_filename,
+    should_consolidate,
+    should_consolidate_project_store,
+)
 from penna.context.memory.store import (
     CONSOLIDATION_LOCK_NAME,
     CONSOLIDATION_STATE_NAME,
@@ -32,17 +43,6 @@ from penna.context.memory.store import (
     save_consolidation_state,
     store_topic_rel,
     write_memory_checked,
-)
-from penna.context.memory.extract import (
-    CONSOLIDATION_SYSTEM_PROMPT,
-    EXTRACTION_SYSTEM_PROMPT,
-    annotate_missing_disk_paths,
-    build_extraction_messages,
-    consolidate_project_store,
-    maybe_consolidate_project_store,
-    sanitize_topic_filename,
-    should_consolidate,
-    should_consolidate_project_store,
 )
 from penna.runtime import events as ev
 from penna.utils.file_lock import file_lock

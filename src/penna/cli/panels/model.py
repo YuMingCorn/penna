@@ -7,27 +7,55 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Collection, Mapping
-from dataclasses import dataclass, replace
 import json
 import math
+from collections.abc import Awaitable, Callable, Collection, Mapping
+from dataclasses import dataclass, replace
 from typing import Any
 
 from prompt_toolkit.utils import get_cwidth
 
 from ...config.specs import SAMPLING_SPECS, mask_extra_body
-from ...context.config import LOCAL_PROVIDER, PROVIDER_NAMES, mask_api_key, mask_url_password, parse_token_count, \
-    valid_env_name
+from ...context.config import (
+    LOCAL_PROVIDER,
+    PROVIDER_NAMES,
+    mask_api_key,
+    mask_url_password,
+    parse_token_count,
+    valid_env_name,
+)
 from ...model.capabilities import ServerCapabilities, capabilities_for_node
 from ...model.pool import MODEL_TIERS, normalize_tier
 from ...model.sampling import Sampling
 from ..keymap import CURSOR_MARK, delete_selection, paste_as_one_line, selection_span
-from .common import (DIM, ERROR, MUTED, NAV_CHAR_KEYS, OK, PICK_CHAR_KEYS, PROBING, UI_SCOPE_CYCLE, WARN,
-                     Fragments, config_fingerprint, cursor_view, fit, probe_detail, probe_status,
-                     selected_view)
-from .widgets import OptionPicker, SliderControl, render_panel_frame
-from ..slider import CUSTOM_SENTINEL, SliderSpec, numeric_slider, preset_slider, slider_index, slider_value_label
+from ..slider import (
+    CUSTOM_SENTINEL,
+    SliderSpec,
+    numeric_slider,
+    preset_slider,
+    slider_index,
+    slider_value_label,
+)
 from ..theme import current_theme
+from .common import (
+    DIM,
+    ERROR,
+    MUTED,
+    NAV_CHAR_KEYS,
+    OK,
+    PICK_CHAR_KEYS,
+    PROBING,
+    UI_SCOPE_CYCLE,
+    WARN,
+    Fragments,
+    config_fingerprint,
+    cursor_view,
+    fit,
+    probe_detail,
+    probe_status,
+    selected_view,
+)
+from .widgets import OptionPicker, SliderControl, render_panel_frame
 
 TIERS = MODEL_TIERS
 AUTH_MODES = ("env", "api_key", "none")

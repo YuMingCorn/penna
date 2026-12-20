@@ -12,8 +12,30 @@ from __future__ import annotations
 
 import pytest
 
-from .keys import (ALT_B, ALT_BACKSPACE, ALT_LEFT, ALT_Q, ALT_X, BACKSPACE, CTRL_A, CTRL_BACKSPACE, CTRL_E, CTRL_K, CTRL_LEFT, CTRL_U, CTRL_W,
-                   CTRL_Z, DELETE, END, ENTER, ESC, HOME, LEFT, UNKNOWN_CSI, bracketed)
+from .keys import (
+    ALT_B,
+    ALT_BACKSPACE,
+    ALT_LEFT,
+    ALT_Q,
+    ALT_X,
+    BACKSPACE,
+    CTRL_A,
+    CTRL_BACKSPACE,
+    CTRL_E,
+    CTRL_K,
+    CTRL_LEFT,
+    CTRL_U,
+    CTRL_W,
+    CTRL_Z,
+    DELETE,
+    END,
+    ENTER,
+    ESC,
+    HOME,
+    LEFT,
+    UNKNOWN_CSI,
+    bracketed,
+)
 from .vt import require, settings_panel
 
 # (名稱, 送出的序列, 打完哨兵 c 之後欄位應該是什麼)
@@ -140,12 +162,18 @@ async def test_bracketed_paste_into_the_field_turns_newlines_into_spaces_and_nev
 @pytest.mark.asyncio
 async def test_vt_tab_into_models_picker_commit_node_form_dirty_esc_delete_confirm_and_q_step_back(tmp_path):
     import asyncio
+
     from prompt_toolkit.application import create_app_session
     from prompt_toolkit.input import create_pipe_input
     from prompt_toolkit.output import DummyOutput
 
     from penna.cli.input_layer import InputRouter
-    from penna.cli.panels.panel import ModelNodeRow, ModelsCallbacks, ModelsSnapshot, SettingsPanel
+    from penna.cli.panels.panel import (
+        ModelNodeRow,
+        ModelsCallbacks,
+        ModelsSnapshot,
+        SettingsPanel,
+    )
     from penna.model.pool import VALID_ROLES, ModelNodeConfig
 
     from .keys import DOWN, RIGHT

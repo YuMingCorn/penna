@@ -17,9 +17,17 @@ from typing import Any
 
 import pytest
 
-from .agent_helpers import all_text, project_settings, py_command, read_task, run_script, seed_live_task, tool_texts, write_files
-from .harness import ScriptedModelServer, fail, message_text, run_penna, say, use, Turn
-
+from .agent_helpers import (
+    all_text,
+    project_settings,
+    py_command,
+    read_task,
+    run_script,
+    seed_live_task,
+    tool_texts,
+    write_files,
+)
+from .harness import ScriptedModelServer, Turn, fail, message_text, run_penna, say, use
 
 # ---- Helpers -------------------------------------------------------------------------------------------------------
 

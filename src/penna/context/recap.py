@@ -8,12 +8,20 @@ from __future__ import annotations
 
 import json
 from collections import Counter
-from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterable, Sequence
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Collection,
+    Iterable,
+    Sequence,
+)
 from dataclasses import dataclass, field
 from typing import Any
 
 from ..config.defaults import int_constant
-from .compact import content_text as _text, estimate_text, estimate_tokens
+from .compact import content_text as _text
+from .compact import estimate_text, estimate_tokens
 
 # 讀完模型串流、回傳文字的函式（cli 層傳 runtime.events.stream_text 進來；context 層不往上 import runtime）
 ReadText = Callable[[AsyncIterator[Any]], Awaitable[str]]

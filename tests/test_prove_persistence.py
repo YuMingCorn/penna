@@ -4,7 +4,6 @@ import dataclasses
 import types
 import typing
 
-
 from penna.context.session import Session
 
 

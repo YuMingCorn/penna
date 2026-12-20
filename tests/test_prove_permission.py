@@ -8,12 +8,12 @@ from pathlib import Path
 import pytest
 
 from penna.permission.engine import MODE_ORDER, MODES, UNPROTECTED_AGENT_SUBDIRS
-from penna.tools.browser import BrowserSession, browser_tool
 from penna.permission.modes import never_asks
-from penna.task.store import TaskStore
 from penna.runtime.subagent import PARENT_MODE_WINS, agent_tool, child_permission_mode
+from penna.task.store import TaskStore
 from penna.tools import default_tools
 from penna.tools.base import Tool
+from penna.tools.browser import BrowserSession, browser_tool
 from penna.tools.tasks import task_tools
 
 from .agent_factory import scoped_engine

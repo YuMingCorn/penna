@@ -9,7 +9,13 @@ from __future__ import annotations
 
 import sys
 
-from .agent_helpers import all_text, project_settings, run_script, tool_texts, write_files
+from .agent_helpers import (
+    all_text,
+    project_settings,
+    run_script,
+    tool_texts,
+    write_files,
+)
 from .harness import message_text, say, use
 
 SKILL = "---\nname: greeter\ndescription: How to greet users in the house style\n---\nAlways greet with: Ahoy, matey!\n"

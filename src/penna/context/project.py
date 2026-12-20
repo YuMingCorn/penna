@@ -8,12 +8,23 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
-from ..utils.gitroot import project_scan_roots, project_trust_root
-from ..utils.gitroot import git_repo_root
+from ..utils.gitroot import git_repo_root, project_scan_roots, project_trust_root
 from .config import PROJECT_DIR_NAME, penna_home, project_dir
 from .frontmatter import parse_simple_frontmatter, strip_frontmatter
-from .memory.store import FileMemoryStore, MemoryHeader, memory_prompt_section, merge_headers, resolve_stores, sync_index
-from .plugins import PluginDiscoveryResult, discover_plugins, plugin_stamp_paths, resolve_contained
+from .memory.store import (
+    FileMemoryStore,
+    MemoryHeader,
+    memory_prompt_section,
+    merge_headers,
+    resolve_stores,
+    sync_index,
+)
+from .plugins import (
+    PluginDiscoveryResult,
+    discover_plugins,
+    plugin_stamp_paths,
+    resolve_contained,
+)
 
 if TYPE_CHECKING:
     from .skills.usage import SkillUse

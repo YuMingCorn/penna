@@ -24,7 +24,11 @@ from penna.runtime.trace_diagnostics import (
     load_trace_run,
     render_html_report,
 )
-from penna.runtime.trace_replay import ReplayReport, generate_pytest_fixture, replay_trace
+from penna.runtime.trace_replay import (
+    ReplayReport,
+    generate_pytest_fixture,
+    replay_trace,
+)
 
 
 def _sha(text: str) -> str:

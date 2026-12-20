@@ -1,9 +1,10 @@
 from __future__ import annotations
 
-
 from typing import Any
+
 from rich.console import Group
 from rich.text import Text
+
 from ...cli.render import data_table, kv_table, section
 from ...context.memory import extract as memory_extract
 from ...context.memory.store import (
@@ -14,17 +15,20 @@ from ...context.memory.store import (
     validate_memory_path,
     verify_memory_hashes,
 )
-from ..panels.memory import MemoryEntry, MemoryPanel, MemorySnapshot, MemoryStatusSummary
-
+from ..panels.memory import (
+    MemoryEntry,
+    MemoryPanel,
+    MemorySnapshot,
+    MemoryStatusSummary,
+)
 from .registry import (
     App,
     Result,
     can_prompt,
+    command,
     print_all,
     short,
-    command,
 )
-
 
 _MEMORY_USAGE = "用法：/memory [list | status | show <檔案或名稱> [--scope project|user] | delete <檔案或名稱> [--scope project|user] | verify | rehash | consolidate]"
 

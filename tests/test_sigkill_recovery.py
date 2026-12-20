@@ -16,7 +16,14 @@ from pathlib import Path
 
 import pytest
 
-from penna.context.session import CRASHED, CUT_OFF_NOTE, INTERRUPTED, SIDE_EFFECTS_UNKNOWN, Session, sessions_dir
+from penna.context.session import (
+    CRASHED,
+    CUT_OFF_NOTE,
+    INTERRUPTED,
+    SIDE_EFFECTS_UNKNOWN,
+    Session,
+    sessions_dir,
+)
 from penna.permission.checkpoint import CheckpointManager
 from penna.runtime.loop import query
 

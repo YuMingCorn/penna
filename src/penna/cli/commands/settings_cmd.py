@@ -2,17 +2,19 @@ from __future__ import annotations
 
 import json
 import shlex
-
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
 from rich.console import Console
 from rich.text import Text
+
+from ...cli.render import data_table, kv_table, safe, section
 from ...config.defaults import (
     CONSTANTS,
-    Constant,
     GROUPS,
+    Constant,
     constant,
     constant_overrides,
     int_constant,
@@ -23,9 +25,9 @@ from ...config.sources import (
     JSON_SOURCES,
     Candidate,
     Resolved,
-    resolve,
     SourceInputs,
     describe,
+    resolve,
     shadow_summary,
     short_label,
     visible_shadowed,
@@ -55,31 +57,29 @@ from ...context.user_file import slot_for_setting
 from ...model.sampling import Sampling
 from ...permission.modes import MODES
 from ...runtime.loop import install_hook_runners
-from ...cli.render import data_table, kv_table, safe, section
 from ..args import validate_base_url
 from ..panels.common import rich_lines
-from ..panels.panel import ConfigRow, ConstantRow, SettingsPanel, UI_SCOPE_CYCLE
+from ..panels.panel import UI_SCOPE_CYCLE, ConfigRow, ConstantRow, SettingsPanel
 from ..quill import quill
 from ..slider import SliderSpec, numeric_slider, preset_slider
 from ..spinner import spinner_spec_from_config
 from ..theme import DEFAULT_THEME, THEMES, current_theme, list_themes, set_theme
 from ..tui_state import Choice
 from ..views import effective_window, stats_view, status_view, usage_view
-
 from .model_ops import build_models_callbacks, sync_agent_models
 from .registry import (
-    App,
     MODEL_SCOPE_DEFAULT,
+    App,
     Result,
     ask,
     can_prompt,
-    scope_path,
     command,
     effective_sources,
     mode_changes,
     record_setting,
     refresh_screen,
     repetition_config,
+    scope_path,
 )
 
 

@@ -8,14 +8,44 @@ from typing import Any
 from ...config.defaults import int_constant
 from ...context.config import USER_SCOPE_KEYS, mask_url_password
 from ...model.pool import VALID_ROLES
-from ..keymap import (CURSOR_MARK, add_edit_bindings, add_ignore_alt_chords, delete_selection, paste_as_one_line,
-                      selection_span)
-from .common import (DIM, ERROR, MUTED, NAV_CHAR_KEYS, OK, PICK_CHAR_KEYS, PROBING, UI_SCOPE_CYCLE, UNPROBED,
-                     WARN, Fragments, clip, config_fingerprint, cursor_view, cwidth as _cwidth, fit,
-                     probe_detail, probe_status, selected_view)
-from .widgets import OptionPicker, SliderControl, render_panel_frame, render_tab_bar, step_option_key
+from ..keymap import (
+    CURSOR_MARK,
+    add_edit_bindings,
+    add_ignore_alt_chords,
+    delete_selection,
+    paste_as_one_line,
+    selection_span,
+)
 from ..slider import CUSTOM_SENTINEL, SliderSpec, slider_index, slider_value_label
 from ..theme import current_theme
+from .common import (
+    DIM,
+    ERROR,
+    MUTED,
+    NAV_CHAR_KEYS,
+    OK,
+    PICK_CHAR_KEYS,
+    PROBING,
+    UI_SCOPE_CYCLE,
+    UNPROBED,
+    WARN,
+    Fragments,
+    clip,
+    config_fingerprint,
+    cursor_view,
+    fit,
+    probe_detail,
+    probe_status,
+    selected_view,
+)
+from .common import cwidth as _cwidth
+from .widgets import (
+    OptionPicker,
+    SliderControl,
+    render_panel_frame,
+    render_tab_bar,
+    step_option_key,
+)
 
 TABS = ("Status", "Config", "Models", "Usage", "Stats", "Constants")
 TAB_LABELS = {"Status": "狀態", "Config": "設定", "Models": "模型", "Usage": "用量", "Stats": "統計", "Constants": "常數"}

@@ -28,9 +28,10 @@ from penna.cli.render import (
     status_line,
     task_status_bits,
 )
-from penna.cli.views import context_estimate, fmt_tokens as views_fmt_tokens
-from penna.context.memory import store as memory_mod
+from penna.cli.views import context_estimate
+from penna.cli.views import fmt_tokens as views_fmt_tokens
 from penna.context import precompute as precompute_mod
+from penna.context.memory import store as memory_mod
 from penna.context.memory.store import FileMemoryStore, rehash_store
 from penna.context.precompute import Sidecar, SidecarState, prefix_hash, text_hash
 from penna.context.project import ProjectContext
@@ -38,7 +39,6 @@ from penna.context.session import Session
 from penna.runtime import events as ev
 from penna.runtime.trace import Trace
 from penna.task.store import TaskStore
-
 from tests.agent_factory import make_agent, scoped_engine
 from tests.fake import FakeModel
 from tests.helpers.commands import Cfg, out

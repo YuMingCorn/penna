@@ -9,10 +9,8 @@ import pytest
 
 from penna.context.memory.store import resolve_stores
 from penna.context.project import ProjectContext
-
 from tests.agent_factory import make_agent
 from tests.fake import FakeModel
-
 
 OLD_LINE = "- [t](t.md) — 測試用 pytest -q"
 NEW_LINE = "- [new](new.md) — 剛存下來的記憶"

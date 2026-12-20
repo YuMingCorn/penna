@@ -26,10 +26,28 @@ from typing import Any
 import pytest
 from hypothesis import HealthCheck, assume, given, settings
 from hypothesis import strategies as st
-from hypothesis.stateful import Bundle, RuleBasedStateMachine, initialize, invariant, precondition, rule
+from hypothesis.stateful import (
+    Bundle,
+    RuleBasedStateMachine,
+    initialize,
+    invariant,
+    precondition,
+    rule,
+)
 
-from penna.cli.history import DEFAULT_HISTORY_SIZE, HISTORY_FILE, TRIM_SLACK, PennaHistory, is_secret
-from penna.model.repetition import CHANNELS, Channel, RepetitionConfig, RepetitionDetector
+from penna.cli.history import (
+    DEFAULT_HISTORY_SIZE,
+    HISTORY_FILE,
+    TRIM_SLACK,
+    PennaHistory,
+    is_secret,
+)
+from penna.model.repetition import (
+    CHANNELS,
+    Channel,
+    RepetitionConfig,
+    RepetitionDetector,
+)
 from penna.permission.checkpoint import (
     NOT_FOUND,
     NOT_GIT,

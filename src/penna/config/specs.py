@@ -8,8 +8,20 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from .modes import normalize_mode
-from .primitives import EFFORT_VALUES, FALSE_VALUES, PROVIDER_NAMES, TRUE_VALUES, mask_api_key, mask_url_password, normalize_base_url
-from .spinner import SPINNER_PRESET_CHOICES, THINKING_VISUAL_CHOICES, validate_custom_frames
+from .primitives import (
+    EFFORT_VALUES,
+    FALSE_VALUES,
+    PROVIDER_NAMES,
+    TRUE_VALUES,
+    mask_api_key,
+    mask_url_password,
+    normalize_base_url,
+)
+from .spinner import (
+    SPINNER_PRESET_CHOICES,
+    THINKING_VISUAL_CHOICES,
+    validate_custom_frames,
+)
 
 ConfigSpecKind = Literal["str", "int", "float", "bool", "json"]
 TRACE_DIR_CHOICES = ("user", "project")

@@ -9,11 +9,11 @@ from pathlib import Path
 import pytest
 from rich.console import Console
 
-from penna.config.defaults import int_constant
 from penna.cli.panels.activity import ActivityItem, ActivityPanel
 from penna.cli.render import Renderer
 from penna.cli.render.subagent import render_subagent_detail_lines
-from tests.helpers.screen import dispatch_screen_key, dummy_screen
+from penna.config.defaults import int_constant
+from penna.context.session import Session
 from penna.runtime import events as ev
 from penna.runtime.agent import Agent, RuntimeServices
 from penna.runtime.agent_registry import DONE, RUNNING, AgentRegistry
@@ -28,7 +28,7 @@ from penna.runtime.subagent_transcript import (
     ToolItem,
 )
 from penna.runtime.usage import UsageTracker
-from penna.context.session import Session
+from tests.helpers.screen import dispatch_screen_key, dummy_screen
 
 
 def _flat_text(frags: list[tuple[str, str]]) -> str:

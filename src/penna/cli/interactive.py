@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
-from typing import TYPE_CHECKING, Any, Callable
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any
 
 from rich.console import Console
 from rich.text import Text
@@ -15,8 +16,6 @@ from ..runtime.agent_registry import ACTIVE_STATUSES, MAIN, QUEUED, RUNNING
 from ..tools.shell import current_shell
 from ..utils import events as ev
 from ..utils.redact import redact
-from .panels.activity import ActivityItem, ActivityPanel, coerce_activity_item
-from .panels.agent import FooterHysteresis
 from .banner import print_welcome
 from .commands import (
     App,
@@ -29,6 +28,8 @@ from .commands import (
 from .history import mask_command_secrets
 from .idle_wake import IdleWake
 from .lifecycle import live_background_count
+from .panels.activity import ActivityItem, ActivityPanel, coerce_activity_item
+from .panels.agent import FooterHysteresis
 from .render import (
     JsonOutput,
     diagnostic_warning,

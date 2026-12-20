@@ -7,11 +7,16 @@ from pathlib import Path
 
 import pytest
 
-from penna.context.compact import (CompactionConfig, clear_old_tool_outputs, estimate_tokens, select_recent_tail,
-                                   shrink_for_summary)
+from penna.context.compact import (
+    CompactionConfig,
+    clear_old_tool_outputs,
+    estimate_tokens,
+    select_recent_tail,
+    shrink_for_summary,
+)
 from penna.context.session import Session
 from penna.runtime import events as ev
-from penna.runtime.compaction import compact_context, Tokens
+from penna.runtime.compaction import Tokens, compact_context
 
 from .agent_factory import make_agent
 

@@ -11,10 +11,10 @@ from typing import Any
 from prompt_toolkit.utils import get_cwidth
 
 from ...context.plugins import PluginDiscoveryResult, PluginNotice, PluginPack
-from .panel import DIM, MUTED, NAV_CHAR_KEYS, Fragments, clip, fit
-from .common import wrap_line
-from .widgets import render_panel_frame, render_tab_bar
 from ..theme import current_theme
+from .common import wrap_line
+from .panel import DIM, MUTED, NAV_CHAR_KEYS, Fragments, clip, fit
+from .widgets import render_panel_frame, render_tab_bar
 
 OK, WARN, ERROR, INFO = "fg:#22c55e", "fg:#eab308", "fg:#ef4444", "fg:#38bdf8"
 _TABS = ("installed", "discover", "marketplaces", "errors")

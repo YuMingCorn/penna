@@ -31,7 +31,6 @@ from penna.runtime.subagent import (
     escape_subagent_control_tags,
 )
 
-
 # ---------------------------------------------------------------------------
 # 1. Exhaustive bounded proof: LoopGuard interval algebra over [1..6]
 # ---------------------------------------------------------------------------

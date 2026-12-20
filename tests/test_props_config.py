@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-
 import httpx
 from hypothesis import HealthCheck, assume, given, settings
 from hypothesis import strategies as st

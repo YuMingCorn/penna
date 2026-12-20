@@ -7,9 +7,26 @@ from typing import Any, cast
 
 from ..config.defaults import int_constant
 from ..context.compact import estimate_text
-from ..context.memory.store import FileMemoryStore, content_sha256, file_sha256, find_store_for_path
-from .base import ToolContext, ToolOutput, is_secret_env_name, resolve_path, validate_path_input
-from .documents import MAX_TEXT_FILE_BYTES, DocumentError, decode_text, document_lines, looks_binary
+from ..context.memory.store import (
+    FileMemoryStore,
+    content_sha256,
+    file_sha256,
+    find_store_for_path,
+)
+from .base import (
+    ToolContext,
+    ToolOutput,
+    is_secret_env_name,
+    resolve_path,
+    validate_path_input,
+)
+from .documents import (
+    MAX_TEXT_FILE_BYTES,
+    DocumentError,
+    decode_text,
+    document_lines,
+    looks_binary,
+)
 from .images import extension_note, load_image, oversize_message, sniff_image_file
 
 _UTF32_BOMS = (b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")

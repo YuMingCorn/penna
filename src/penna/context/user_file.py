@@ -24,16 +24,23 @@ from __future__ import annotations
 import copy
 import json
 import os
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Collection, Iterable, Mapping
+from typing import Any
 
 from ..config.defaults import CONSTANTS, without_overrides
 from ..config.sources import DotenvFile, SourceInputs
 from ..utils.file_lock import file_lock
 from ..utils.redact import redact
 from ..utils.temp_files import sibling_temp, write_atomic
-from .config import CONFIG_SPECS, PROFILE_REGISTRY, SETTING_DEFS, mask_url_password, resolve_config_settings
+from .config import (
+    CONFIG_SPECS,
+    PROFILE_REGISTRY,
+    SETTING_DEFS,
+    mask_url_password,
+    resolve_config_settings,
+)
 
 USER_FILE_NAME = "settings.json"
 BASELINE_NAME = "settings.baseline.json"
@@ -503,6 +510,25 @@ def sync_user_file(folder: Path, user_env: DotenvFile | None = None, packaged_en
     return report
 
 
-__all__ = ["BASELINE_NAME", "Baseline", "SLOTS", "Slot", "SyncReport", "USER_FILE_NAME", "builtin_defaults", "classify",
-           "constant_names", "generated_slots", "merge", "read_baseline", "record_explicit", "record_generated",
-           "same", "setting_keys", "slot_for_setting", "slot_value", "sync_user_file", "update_baseline"]
+__all__ = [
+    "BASELINE_NAME",
+    "SLOTS",
+    "USER_FILE_NAME",
+    "Baseline",
+    "Slot",
+    "SyncReport",
+    "builtin_defaults",
+    "classify",
+    "constant_names",
+    "generated_slots",
+    "merge",
+    "read_baseline",
+    "record_explicit",
+    "record_generated",
+    "same",
+    "setting_keys",
+    "slot_for_setting",
+    "slot_value",
+    "sync_user_file",
+    "update_baseline",
+]

@@ -19,10 +19,11 @@ import pytest
 from penna.config.defaults import int_constant
 from penna.context.config import ChildEnv
 from penna.runtime import hooks
-from penna.runtime.checks import EditCheck, _run as run_check
-from tests.helpers.mcp_process_tree import _force_kill, _wait_gone
+from penna.runtime.checks import EditCheck
+from penna.runtime.checks import _run as run_check
 from penna.tools.base import ToolContext
 from penna.tools.bash import JobManager, _bash
+from tests.helpers.mcp_process_tree import _force_kill, _wait_gone
 
 LAUNCHER = textwrap.dedent('''
     import os, subprocess, sys, time

@@ -9,7 +9,6 @@ from penna.runtime import events as ev
 from penna.runtime.executor import StreamingToolExecutor, ToolCallState
 from penna.runtime.hooks import HookDispatcher
 from penna.tools.base import Tool, ToolRegistry, obj
-
 from tests.agent_factory import make_agent
 from tests.fake import FakeModel
 

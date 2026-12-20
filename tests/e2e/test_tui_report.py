@@ -19,13 +19,28 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+
 from penna.cli.theme import THEMES
 
 from ..terminal.keys import CTRL_D, DOWN, ESC, UP
 from ..terminal.penna_app import prompt_text
 from .harness import RecordedRequest, Turn, message_text, say, use
-from .tui_support import (TuiModelServer, ask, cell_fg, cell_style, chrome_colors, compact, history_tally, locate,
-                          mouse_reporting_modes, open_tui, rule_row, run_command, seed_history, submit)
+from .tui_support import (
+    TuiModelServer,
+    ask,
+    cell_fg,
+    cell_style,
+    chrome_colors,
+    compact,
+    history_tally,
+    locate,
+    mouse_reporting_modes,
+    open_tui,
+    rule_row,
+    run_command,
+    seed_history,
+    submit,
+)
 
 pytestmark = pytest.mark.terminal
 

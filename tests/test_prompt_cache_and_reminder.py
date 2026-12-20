@@ -17,10 +17,8 @@ from penna.tools import default_tools
 from penna.tools.base import Tool, ToolContext, ToolRegistry
 from penna.tools.project import skill_tool
 from penna.tools.shell import Shell
-
 from tests.agent_factory import make_agent
 from tests.fake import FakeModel, call, text
-
 
 _XML_SECTION_TAGS = (
     "role",

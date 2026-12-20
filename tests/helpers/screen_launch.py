@@ -17,7 +17,6 @@ from penna.context.config import Config
 from penna.context.project import ProjectContext
 from penna.context.session import Session
 from penna.runtime import events as ev
-
 from tests.agent_factory import make_agent
 from tests.helpers.screen import transcript_text
 

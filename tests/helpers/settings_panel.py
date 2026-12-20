@@ -15,9 +15,8 @@ from penna.context.config import Config
 from penna.context.project import ProjectContext
 from penna.context.session import Session
 from penna.task.store import TaskStore
-
-from tests.fake import FakeModel
 from tests.agent_factory import make_agent, scoped_engine
+from tests.fake import FakeModel
 
 
 def make_app(tmp_path: Path, input_layer=None) -> App:

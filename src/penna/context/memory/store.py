@@ -11,8 +11,8 @@ import re
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from urllib.parse import quote, unquote
 from typing import Any, Literal, Protocol, cast, get_args
+from urllib.parse import quote, unquote
 
 from ...config.defaults import int_constant
 from ...config.primitives import env_copy

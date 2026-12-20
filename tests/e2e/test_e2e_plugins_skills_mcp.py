@@ -16,9 +16,22 @@ from typing import Any
 
 import pytest
 
-from .agent_helpers import project_settings, py_command, run_script, tool_texts, write_files
-from .harness import API_KEY, ScriptedModelServer, isolated_env, message_text, run_penna, say, use
-
+from .agent_helpers import (
+    project_settings,
+    py_command,
+    run_script,
+    tool_texts,
+    write_files,
+)
+from .harness import (
+    API_KEY,
+    ScriptedModelServer,
+    isolated_env,
+    message_text,
+    run_penna,
+    say,
+    use,
+)
 
 # ---- Helpers -------------------------------------------------------------------------------------------------------
 
@@ -1520,7 +1533,11 @@ def test_plugin_exec_approval_no_folder_spoof_no_project_inherit_and_revoke_on_r
 )
 def test_marketplace_dict_source_rejects_disallowed_url_schemes_and_injections(tmp_path: Path, bad_source: dict[str, Any]):
     """BUG-04: dict source URLs in marketplace.json enforce strict scheme whitelist and reject injections."""
-    from penna.context.plugins import PluginInstallError, list_marketplaces, parse_marketplace_manifest
+    from penna.context.plugins import (
+        PluginInstallError,
+        list_marketplaces,
+        parse_marketplace_manifest,
+    )
 
     home = tmp_path / "home"
     mkt = home / ".penna" / "marketplaces" / "badmkt"
@@ -1694,10 +1711,15 @@ def test_plugin_deep_json_recursion_and_non_dict_marketplace_meta_isolated(tmp_p
 
 def test_plugin_install_remove_locking_and_staging_cleanup(tmp_path: Path):
     """BUG-09: TOCTOU lock on install/remove and clean staging removal on _replace_pack_tree failure."""
-    from concurrent.futures import ThreadPoolExecutor
     import threading
+    from concurrent.futures import ThreadPoolExecutor
 
-    from penna.context.plugins import PluginInstallError, _replace_pack_tree, install_plugin_pack, remove_plugin_pack
+    from penna.context.plugins import (
+        PluginInstallError,
+        _replace_pack_tree,
+        install_plugin_pack,
+        remove_plugin_pack,
+    )
     from penna.utils.file_lock import file_lock
 
     plugins_dir = tmp_path / "plugins"
@@ -1847,7 +1869,12 @@ def test_plugin_manifest_custom_commands_and_malformed_types_emit_error(tmp_path
 def test_plugins_panel_secondary_tabs_viewport_scrolling(tmp_path: Path):
     """BUG-14: Discover, Marketplaces, and Errors tabs scroll viewport to follow tab_cursor for 25+ items."""
     from penna.cli.panels.plugins import PluginsPanel
-    from penna.context.plugins import MarketplaceEntry, PluginDiscoveryResult, PluginMarketplace, PluginNotice
+    from penna.context.plugins import (
+        MarketplaceEntry,
+        PluginDiscoveryResult,
+        PluginMarketplace,
+        PluginNotice,
+    )
 
     entries = tuple(
         MarketplaceEntry(name=f"plug-{i:02d}", marketplace="bigmkt", description=f"desc {i:02d}")

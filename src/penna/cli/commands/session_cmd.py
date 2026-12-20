@@ -4,13 +4,15 @@ import asyncio
 import json
 import re
 import time
-
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any
+
 from rich.console import Console
 from rich.text import Text
+
 from ... import __version__
+from ...cli.render import data_table, fmt_n, kv_table, section
 from ...config.defaults import int_constant
 from ...config.primitives import penna_home
 from ...context.compact import content_text, estimate_text, estimate_tokens
@@ -20,14 +22,18 @@ from ...context.session import Session, sessions_dir
 from ...permission.engine import MODE_LABELS, mode_table
 from ...permission.modes import MODES, normalize_mode
 from ...permission.rules import parse_rule
-from ...permission.trust import TrustStore, normalize_dir, project_trust_root, scan_workspace_risks
+from ...permission.trust import (
+    TrustStore,
+    normalize_dir,
+    project_trust_root,
+    scan_workspace_risks,
+)
 from ...runtime.agent_registry import MAIN
 from ...runtime.compaction import compact_now
 from ...runtime.events import stream_text
 from ...runtime.loop import ERROR_NOTE, INTERRUPTED_NOTE
 from ...runtime.trace_export import export_trace
 from ...tools.shell import current_shell
-from ...cli.render import data_table, fmt_n, kv_table, section
 from .. import clipboard
 from ..banner import print_welcome
 from ..lifecycle import live_background_count
@@ -46,26 +52,26 @@ from ..views import (
     window_fact,
 )
 from .registry import (
-    App,
     COMMANDS,
     GROUP_LABELS,
+    GROUP_ORDER,
     HELP_TITLE,
     KEY_NOTES,
-    Result,
     SKILL_NOTE,
-    GROUP_ORDER,
+    App,
+    Result,
     active_screen,
     ask,
     can_prompt,
+    command,
     one_line_snippet,
     print_all,
+    record_setting,
+    refresh_project,
     reload_agent_defs,
     set_mode,
     settings_reload_inputs,
     short,
-    command,
-    record_setting,
-    refresh_project,
     sync_slash_commands,
 )
 from .settings_cmd import open_settings
@@ -369,6 +375,7 @@ async def cmd_new(app: App, args: str) -> Result:
                                                      traces_root=old.traces_root))
 
 from ...utils.async_ops import accepts_kwarg as _accepts_kwarg
+
 
 @command("/clear", "", "清空目前對話的上下文", "session")
 async def cmd_clear(app: App, args: str) -> Result | None:
@@ -772,6 +779,7 @@ async def cmd_build(app: App, args: str) -> Result:
 @command("/diff", "", "檢視目前工作區尚未 commit 的 git diff", "plan")
 async def cmd_diff(app: App, args: str) -> Result | None:
     import subprocess
+
     from rich.syntax import Syntax
 
     c = app.console

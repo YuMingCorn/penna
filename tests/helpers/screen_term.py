@@ -6,7 +6,6 @@ from __future__ import annotations
 from penna.cli.keymap import KITTY_KEYS_OFF, KITTY_KEYS_ON
 from penna.cli.term import BSU, ESU
 
-
 ALT_ON, ALT_OFF = "\x1b[?1049h", "\x1b[?1049l"
 CURSOR_HIDE, CURSOR_SHOW = "\x1b[?25l", "\x1b[?25h"
 MOUSE_MODES = (1000, 1003, 1006, 1015)

@@ -26,7 +26,6 @@ from penna.tools.tasks import task_tools
 from .agent_factory import make_agent
 from .fake import FakeModel, call, text
 
-
 PROPS = settings(
     max_examples=60,
     deadline=None,

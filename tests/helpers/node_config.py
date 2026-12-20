@@ -11,13 +11,11 @@ from rich.console import Console
 
 from penna.cli.commands import App
 from penna.cli.render import Renderer
-from penna.context.config import Config
+from penna.context.config import Config, LoadedEnv
 from penna.context.session import Session
 from penna.model.client import OpenAIModel
 from penna.model.pool import ModelPool
-from penna.context.config import LoadedEnv
 from tests.agent_factory import make_agent
-
 
 MAIN = "http://main.test:8000/v1"
 

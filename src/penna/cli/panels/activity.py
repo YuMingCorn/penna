@@ -26,12 +26,12 @@ from ...runtime.agent_registry import (
     STOPPED,
     SYSTEM_ACTIVITY_KINDS,
 )
-from .agent import fmt_clock, fmt_tokens
-from .panel import DIM, MUTED, NAV_CHAR_KEYS, Fragments, clip, fit
-from .common import wrap_line
-from .widgets import render_panel_frame, render_tab_bar
 from ..render.subagent import render_subagent_detail_lines
 from ..theme import current_theme
+from .agent import fmt_clock, fmt_tokens
+from .common import wrap_line
+from .panel import DIM, MUTED, NAV_CHAR_KEYS, Fragments, clip, fit
+from .widgets import render_panel_frame, render_tab_bar
 
 if TYPE_CHECKING:
     from ...runtime.subagent_transcript import TimelineSnapshot

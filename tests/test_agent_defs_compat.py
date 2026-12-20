@@ -7,9 +7,10 @@ from pathlib import Path
 
 import pytest
 
-from penna.context.frontmatter import AGENT_FOREIGN_KNOWN_FIELDS, AGENT_KNOWN_FIELDS
 from penna.context import plugins
-from penna.runtime import agent_defs, events as ev
+from penna.context.frontmatter import AGENT_FOREIGN_KNOWN_FIELDS, AGENT_KNOWN_FIELDS
+from penna.runtime import agent_defs
+from penna.runtime import events as ev
 from penna.runtime.subagent import agent_tool
 from penna.tools import default_tools
 from penna.tools.base import ToolContext

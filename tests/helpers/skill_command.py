@@ -7,9 +7,7 @@ from pathlib import Path
 
 from penna.cli.app import amain
 from penna.context.session import Session, sessions_dir
-
 from tests.helpers.cov_cli_commands import _sse, _start_stub
-
 
 BODY = "BODY-MARK：每次發版都要在 RELEASES.md 寫一行"
 

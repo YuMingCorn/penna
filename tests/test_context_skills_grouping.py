@@ -6,7 +6,7 @@ from pathlib import Path
 from rich.console import Console
 from rich.text import Text
 
-from penna.cli.commands import App, COMMANDS, cmd_context
+from penna.cli.commands import COMMANDS, App, cmd_context
 from penna.cli.render import Renderer
 from penna.cli.views import (
     UNGROUPED_SKILL_LABEL,
@@ -14,11 +14,15 @@ from penna.cli.views import (
     group_skills_by_prefix,
     skill_prefix,
 )
-from penna.config.defaults import CONSTANTS, int_constant, set_constant_overrides, without_overrides
+from penna.config.defaults import (
+    CONSTANTS,
+    int_constant,
+    set_constant_overrides,
+    without_overrides,
+)
 from penna.context.project import ProjectContext, Skill
 from penna.context.session import Session
 from penna.task.store import TaskStore
-
 from tests.agent_factory import make_agent, scoped_engine
 from tests.fake import FakeModel
 from tests.helpers.commands import Cfg, out, squash

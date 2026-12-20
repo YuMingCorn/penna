@@ -14,10 +14,11 @@ import sys
 import time
 import traceback
 from collections import deque
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any
 
 from ..config.defaults import float_constant, int_constant
 from .json_text import dumps_utf8_safe

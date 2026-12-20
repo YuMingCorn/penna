@@ -9,13 +9,12 @@ from pathlib import Path
 from rich.console import Console
 
 from penna.cli.commands import App, dispatch
-from penna.context.project import ProjectContext
 from penna.cli.render import Renderer
+from penna.context.project import ProjectContext
 from penna.context.session import Session
 from penna.task.store import TaskStore
-
-from tests.fake import FakeModel
 from tests.agent_factory import make_agent, scoped_engine
+from tests.fake import FakeModel
 
 
 class Cfg:
