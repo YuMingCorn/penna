@@ -9,6 +9,8 @@
 ## 開發環境建置
 
 ```bash
+git clone https://github.com/YuMingCorn/penna.git
+cd penna
 uv sync --extra test
 # 或
 pip install -e ".[test]"
@@ -28,8 +30,9 @@ playwright install chromium
 離線測試不需啟動任何模型伺服器。在非 UTF-8 語系的 Windows 終端機執行 `pytest` 前，請先設定 `PYTHONUTF8=1`。
 
 ```bash
-# 核心子套件嚴格型別檢查
+# 嚴格型別與 ruff 靜態檢查（與 CI 一致）
 uv run mypy
+uvx ruff check --select F821,F401,F811,F841,F823,B023,B018,B904,B007,I001,RUF022,UP035,TID252 src/penna benchmarks
 
 # 單元、性質測試、證明與架構分層測試
 uv run pytest -n auto -m "not e2e and not terminal and not live_llm"
@@ -50,7 +53,7 @@ CI（`.github/workflows/ci.yml`）會於 Ubuntu 與 Windows 的 Python 3.11、3.
 
 ## 驗證與架構閘門
 
-- **無循環套件邊界**：`tests/test_architecture_layers.py` 檢查 `src/penna/` 九個子套件的依賴 DAG，並禁止在 `tests/e2e/test_*.py` 使用 mock。
+- **套件邊界與架構護欄**：`tests/test_architecture_layers.py` 檢查 `src/penna/` 十一個子套件的分層、複雜度／延遲匯入棘輪，並禁止在 `tests/e2e/test_*.py` 使用 mock。
 - **性質與證明測試**：Hypothesis 性質測試（`tests/test_props_*.py`）與不變量測試（`tests/test_prove_*.py`）涵蓋權限、密鑰遮罩、WAL 重播、rewind 隔離、壓縮、記憶完整性、plugins 與設定檔。
 
 ---
@@ -85,11 +88,11 @@ uv build --out-dir dist
 uv run --python 3.12 --no-project --with pyinstaller --with . python packaging/build_exe.py
 ```
 
-推送版本 tag（例如 `v0.8.0`）即自動觸發 `.github/workflows/release.yml`，建置 wheel、sdist 與 Windows / Linux / macOS 單檔執行檔並附加至 GitHub Release。
+推送版本 tag（例如 `v0.8.0`）即自動觸發 `.github/workflows/release.yml`，建置 wheel、sdist 與 Windows / Linux / macOS 單檔執行檔並自動發布至 [GitHub Releases](https://github.com/YuMingCorn/penna/releases)。
 
 ---
 
 ## 建議程式碼導讀路線
 
-- **由上而下：** `src/penna/cli/__init__.py::main` -> `src/penna/cli/launch.py` -> `src/penna/cli/app.py`（`build`、`run_session`）-> `src/penna/runtime/loop.py::TurnRunner` -> `src/penna/model/pool.py`、`src/penna/runtime/executor.py`、`src/penna/permission/engine.py`、`src/penna/context/`。
-- **由下而上：** `src/penna/utils/` -> `src/penna/runtime/events.py` -> `src/penna/context/config.py` -> `src/penna/tools/base.py` -> `src/penna/model/client.py` -> `src/penna/permission/engine.py` -> `src/penna/runtime/executor.py` -> `src/penna/runtime/agent.py` -> `src/penna/runtime/loop.py` -> `src/penna/cli/`。
+- **由上而下：** `src/penna/cli/__init__.py::main` -> `src/penna/cli/launch.py` -> `src/penna/cli/app.py`（`build`、`run_session`）-> `src/penna/runtime/core/loop.py::TurnRunner` -> `src/penna/model/pool.py`、`src/penna/runtime/core/executor.py`、`src/penna/permission/engine.py`、`src/penna/context/`。
+- **由下而上：** `src/penna/utils/` -> `src/penna/utils/events.py` -> `src/penna/context/config.py` -> `src/penna/tools/base.py` -> `src/penna/model/client.py` -> `src/penna/permission/engine.py` -> `src/penna/runtime/core/executor.py` -> `src/penna/runtime/agent/agent.py` -> `src/penna/runtime/core/loop.py` -> `src/penna/cli/`。

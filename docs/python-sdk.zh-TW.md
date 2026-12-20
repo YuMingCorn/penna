@@ -101,7 +101,7 @@ agent.reconfigure(mode="acceptEdits", max_turns=40)
 
 ## 消費強型別事件
 
-`query()` 產出的每筆項目都是 `Event` 子類別（定義於 `penna.runtime.events`），均提供 `.type` 與 `.to_dict()`：
+`query()` 產出的每筆項目都是 `Event` 子類別（定義於 `penna.utils.events`），均提供 `.type` 與 `.to_dict()`：
 
 - **串流輸出：** `ThinkingDelta`、`TextDelta`、`ToolCallStart`、`ToolCallArgsDelta`
 - **工具生命週期：** `ToolCall`、`PermissionRequest`、`PermissionDecision`、`ToolProgress`、`ToolResult`

@@ -101,7 +101,7 @@ Start minimal and attach only the modules your workflow needs:
 
 ## Consuming typed events
 
-Every item yielded by `query()` is a typed `Event` subclass (see `penna.runtime.events`) with `.type` and `.to_dict()`:
+Every item yielded by `query()` is a typed `Event` subclass (see `penna.utils.events`) with `.type` and `.to_dict()`:
 
 - **Streaming output:** `ThinkingDelta`, `TextDelta`, `ToolCallStart`, `ToolCallArgsDelta`
 - **Tool lifecycle:** `ToolCall`, `PermissionRequest`, `PermissionDecision`, `ToolProgress`, `ToolResult`

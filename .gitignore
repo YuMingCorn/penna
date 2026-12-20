@@ -57,6 +57,7 @@ benchmarks/results/
 docs/adr/
 docs/agents/
 docs/arch-audit/
+docs/TUI_DESIGN_SYSTEM.md
 .agents/
 AGENTS.md
 CHANGELOG.md

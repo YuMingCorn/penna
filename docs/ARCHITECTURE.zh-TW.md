@@ -6,17 +6,19 @@ Penna 是執行於本機終端機的程式碼與資料分析代理（Agent Harne
 
 ## 套件邊界
 
-`src/penna/` 分為九個無循環依賴的子套件，由 `tests/test_architecture_layers.py` 強制檢查分層紀律：
+`src/penna/` 分為十一個領域子套件，由 `tests/test_architecture_layers.py` 強制檢查分層與架構護欄：
 
-- `config/`：常數、預設值、分層設定規格與執行期參數上下限。
-- `utils/`：原子檔案讀寫、跨行程檔案鎖、密鑰遮罩、OS 沙盒（`sandbox.py`、`sandbox_proxy.py`）、計價與觀測工具。
-- `model/`：OpenAI 相容串流用戶端、原生供應商（Anthropic、Gemini、OpenAI Codex）、方言能力協商、JSON Schema 結構化輸出（`structured.py`）、`RepetitionDetector`、支援 `tier1`/`tier2` 槽位調度的 `ModelPool`、fail-closed `PermissionClassifier` 與斷路器。
-- `context/`：Append-only `Session` WAL、`ProjectContext`（專案指令、Skills、Plugin Packs、Marketplaces）、分層記憶庫與背景萃取／整理、凍結前綴系統提示詞組裝，以及附帶 `<context-pointer>` 取回與 `splitTurn` 處理的多層壓縮。
+- `config/`：常數、預設值、分層設定規格、權限模式／規則與執行期參數上下限。
+- `utils/`：原子檔案讀寫、跨行程檔案鎖、密鑰遮罩、路徑安全、Shell 輔助與強型別事件（`events.py`）。
+- `sandbox/`：OS 沙盒後端（Windows Job Object / Linux bubblewrap / macOS seatbelt / Docker / WSL）與網域白名單 HTTP 代理（`proxy.py`）。
+- `trace/`：無損執行軌跡記錄器、觀測日誌、診斷、遮罩與 SFT / ATIF 軌跡匯出器（`recorder.py`、`diagnostics.py`、`export.py`、`observability.py`）。
+- `model/`：OpenAI 相容串流用戶端、原生供應商（Anthropic、Gemini、OpenAI Codex）、計價、方言能力協商、JSON Schema 結構化輸出（`structured.py`）、`RepetitionDetector`、支援 `tier1`/`tier2` 槽位調度的 `ModelPool`、fail-closed `PermissionClassifier` 與斷路器。
+- `context/`：Append-only `Session` WAL、`ProjectContext`（專案指令、`skills/`、`plugins/`）、分層記憶庫（`memory/`）與背景萃取／整理、凍結前綴系統提示詞組裝，以及附帶 `<context-pointer>` 取回與 `splitTurn` 處理的多層壓縮。
 - `permission/`：六模式決定性 `PermissionEngine`（含三層 `auto` 快速路徑）、詞法 `Bash` 策略、工作區信任閘門、git-tree **Checkpoint** 快照與策略驅動的工具可見度遮罩。
 - `task/`：帶檔案鎖的 Session **Task** DAG 儲存、背景執行器與 git **Worktree Isolation**。
-- `tools/`：內建工具註冊表（`Read`、`Glob`、`Grep`、`Edit`、`Write`、`Bash`、`Agent`、`Task*`、`Skill`、`ToolSearch`、`Monitor`、`AskUser`、`MergeWorktree`、`WebFetch`、選配 `WebSearch` 與 `Browser`）、現代 MCP 用戶端（`mcp.py`、`mcp_http.py`、`mcp_oauth.py`、`mcp_elicitation.py`）、AST 符號大綱與權限前 `Tool.validate_args`。
-- `runtime/`：`Agent` 狀態容器（`RunConfig`、`RuntimeServices`、`AgentScope`）、`TurnRunner` 主迴圈、`StreamingToolExecutor`、三層 **Tiered Loop Guard**、`CompactionManager`、`AgentRegistry`、具備無工具收尾與 **Partial Handoff** 的子代理執行器，以及無損執行軌跡與診斷／重播工具（`trace.py`、`trace_export.py`、`trace_diagnostics.py`、`trace_replay.py`、`trace_cli.py`）。
-- `cli/`：`prompt_toolkit` 全螢幕 TUI、單行回合渲染器、固定單行狀態列、互動面板（`SettingsPanel`、`PluginsPanel`、`ActivityPanel`、`PagerPanel`）、斜線指令分派器、`-p` 單次管線執行器與 ACP JSON-RPC 2.0 `stdio` 轉接器（`acp.py`）。
+- `tools/`：內建工具註冊表（`files/` 含 `Read`、`Glob`、`Grep`、`Edit`、`Write`、`images`，以及 `Bash`、`Agent`、`Task*`、`Skill`、`ToolSearch`、`Monitor`、`AskUser`、`MergeWorktree`、`WebFetch`、選配 `WebSearch` 與 `Browser`）、現代 MCP 用戶端套件（`mcp/`）、AST 符號大綱與權限前 `Tool.validate_args`。
+- `runtime/`：`agent/` 狀態容器（`RunConfig`、`RuntimeServices`、`AgentScope`、`defs`）、`core/`（`TurnRunner` 主迴圈、`StreamingToolExecutor`、三層 **Tiered Loop Guard**、`CompactionManager`、hooks）與 `subagent/`（`AgentRegistry`、具備無工具收尾與 **Partial Handoff** 的子代理執行器、策略）。
+- `cli/`：延遲載入啟動管線（`launch.py` 首幀快速繪製 + 背景預載）、`screen/`（`prompt_toolkit` 全螢幕 TUI）、`render/` 內嵌回合與卡片渲染器、`panels/` 互動面板（`SettingsPanel`、`PluginsPanel`、`ActivityPanel`、`MemoryPanel`、`PagerPanel`）、`commands/` 斜線指令分派器、`-p` 單次管線執行器、`trace_cli.py` 與 ACP JSON-RPC 2.0 `stdio` 轉接器（`acp.py`）。
 
 ## 核心回合資料流
 
