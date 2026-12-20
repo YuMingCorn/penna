@@ -18,8 +18,8 @@ from penna.context.skills.install import install_skills, valid_skill_name
 from penna.runtime.core.loop import query
 from penna.tools import ToolContext, default_tools
 from penna.tools.bash import JobManager
-from penna.tools.files_search import filter_rg_lines as _filter_rg_lines
-from penna.tools.files_search import walk_files
+from penna.tools.files.search import filter_rg_lines as _filter_rg_lines
+from penna.tools.files.search import walk_files
 from penna.tools.web import _web_fetch
 from penna.utils import events as ev
 from penna.utils.temp_files import write_atomic

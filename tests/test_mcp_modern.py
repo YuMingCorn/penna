@@ -22,12 +22,12 @@ from penna.tools.mcp import (
     MCPHttpClient,
     MCPManager,
 )
-from penna.tools.mcp_elicitation import (
+from penna.tools.mcp.elicitation import (
     ElicitationResult,
     handle_elicitation_create,
 )
-from penna.tools.mcp_http import negotiate_protocol_version, validate_origin_header
-from penna.tools.mcp_oauth import (
+from penna.tools.mcp.http import negotiate_protocol_version, validate_origin_header
+from penna.tools.mcp.oauth import (
     MCPOAuthClient,
     MCPOAuthError,
     OAuthTokenSet,

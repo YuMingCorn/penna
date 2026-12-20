@@ -559,7 +559,7 @@ def test_uniform_sandbox_wiring_bash_jobs_monitor_mcp_and_hooks(tmp_path: Path) 
 
         with mock.patch("penna.tools.bash.spawn_sandboxed_shell", side_effect=fake_spawn_shell), \
              mock.patch("penna.tools.bash.collect", side_effect=fake_collect), \
-             mock.patch("penna.tools.mcp.spawn_sandboxed_argv", side_effect=fake_spawn_argv), \
+             mock.patch("penna.tools.mcp.client.spawn_sandboxed_argv", side_effect=fake_spawn_argv), \
              mock.patch("penna.runtime.core.hooks.spawn_sandboxed_shell", side_effect=fake_spawn_shell), \
              mock.patch("penna.runtime.core.hooks.collect", side_effect=fake_collect):
             # 1a. Foreground Bash (sandboxed)

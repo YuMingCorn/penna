@@ -23,7 +23,7 @@ from penna.context.memory.store import (
     write_memory_checked,
 )
 from penna.tools.base import ToolContext, resolve_path, validate_path_input
-from penna.tools.files_read import (
+from penna.tools.files.read import (
     file_read_digests,
     memory_hash_conflict,
     memory_store_for,

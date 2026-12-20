@@ -96,8 +96,8 @@ from penna.runtime.agent.defs import (
 )
 from penna.tools.base import Tool, ToolContext
 from penna.tools.files import file_tools
-from penna.tools.files_search import glob_split as _glob_split
-from penna.tools.files_search import glob_target as _glob_target
+from penna.tools.files.search import glob_split as _glob_split
+from penna.tools.files.search import glob_target as _glob_target
 from penna.tools.web import html_to_text
 from penna.utils import events as ev
 

@@ -44,8 +44,8 @@ from penna.runtime.core.loop_guard import (
 )
 from penna.tools.base import ToolContext
 from penna.tools.bash import JobManager
-from penna.tools.files_read import READ_DEDUP_PREFIX
-from penna.tools.files_read import read_file as _read
+from penna.tools.files.read import READ_DEDUP_PREFIX
+from penna.tools.files.read import read_file as _read
 from penna.utils import events as ev
 from tests.agent_factory import make_agent
 

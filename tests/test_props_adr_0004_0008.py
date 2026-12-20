@@ -44,7 +44,7 @@ from penna.permission.engine import CheckScope, PermissionEngine
 from penna.task.store import TaskError, TaskStore, is_delegated_child
 from penna.tools import default_tools
 from penna.tools.base import Tool, ToolContext, ToolRegistry
-from penna.tools.files_edit import write_file as _write
+from penna.tools.files.edit import write_file as _write
 
 _FAST = h_settings(max_examples=40, deadline=None, suppress_health_check=[HealthCheck.too_slow])
 

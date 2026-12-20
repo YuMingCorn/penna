@@ -7,7 +7,7 @@ import pytest
 
 from penna.context.session import Session
 from penna.runtime.core.loop import query
-from penna.tools import files_search
+from penna.tools.files import search as files_search
 from penna.utils import events as ev
 
 from .agent_factory import make_agent, scoped_engine

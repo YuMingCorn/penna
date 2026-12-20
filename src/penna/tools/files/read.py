@@ -21,7 +21,7 @@ from penna.tools.base import (
     validate_path_input,
 )
 from penna.tools.documents import DocumentError, document_lines
-from penna.tools.images import (
+from penna.tools.files.images import (
     extension_note,
     load_image,
     oversize_message,

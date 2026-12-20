@@ -26,16 +26,16 @@ from penna.tools.base import (
     ToolOutput,
     ToolRegistry,
 )
-from penna.tools.mcp_elicitation import (
+from penna.tools.mcp.elicitation import (
     AskUserCallback,
     ElicitationHandler,
     handle_elicitation_create,
 )
-from penna.tools.mcp_http import PROTOCOL_VERSION as PROTOCOL_VERSION
-from penna.tools.mcp_http import (
+from penna.tools.mcp.http import PROTOCOL_VERSION as PROTOCOL_VERSION
+from penna.tools.mcp.http import (
     SUPPORTED_PROTOCOL_VERSIONS as SUPPORTED_PROTOCOL_VERSIONS,
 )
-from penna.tools.mcp_http import (
+from penna.tools.mcp.http import (
     build_streamable_http_headers,
     iter_sse_messages,
     negotiate_protocol_version,
@@ -43,7 +43,7 @@ from penna.tools.mcp_http import (
     validate_origin_header,
     validate_session_id,
 )
-from penna.tools.mcp_oauth import (
+from penna.tools.mcp.oauth import (
     AuthorizationCallback,
     MCPOAuthClient,
     MCPOAuthError,

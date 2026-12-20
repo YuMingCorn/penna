@@ -4,7 +4,7 @@ from functools import partial
 
 from penna.tools.base import Tool, obj
 from penna.tools.base import async_handler as _async
-from penna.tools.files_edit import (
+from penna.tools.files.edit import (
     DOCUMENT_WRITER_HINTS,
     EOL_SAMPLE_BYTES,
     QUOTE_FOLD,
@@ -14,13 +14,13 @@ from penna.tools.files_edit import (
     validate_edit_args,
     write_file,
 )
-from penna.tools.files_read import (
+from penna.tools.files.read import (
     READ_DEDUP_PREFIX,
     READ_FOOTER_RESERVE,
     read_file,
     read_token_budget,
 )
-from penna.tools.files_search import (
+from penna.tools.files.search import (
     AGENT_RECORD_DIRS,
     GREP_MODES,
     PRUNE_DIRS,

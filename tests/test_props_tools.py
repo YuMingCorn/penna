@@ -10,8 +10,8 @@ from hypothesis import strategies as st
 
 from penna.tools.base import ToolContext, is_secret_env_name
 from penna.tools.bash import JobManager
-from penna.tools.files_edit import edit_file
-from penna.tools.files_read import read_file
+from penna.tools.files.edit import edit_file
+from penna.tools.files.read import read_file
 
 PROP = settings(max_examples=50, deadline=None, derandomize=True, database=None,
                 suppress_health_check=[HealthCheck.function_scoped_fixture, HealthCheck.too_slow])

@@ -305,7 +305,7 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
     from penna.tools import default_tools
     from penna.tools.bash import JobManager
     from penna.tools.mcp import MCPManager
-    from penna.tools.mcp_oauth import OAuthTokenStore
+    from penna.tools.mcp.oauth import OAuthTokenStore
     from penna.tools.web_search import SearchConfig, SearchError, validate_search_config
 
     (cfg, settings, mode, loaded, child_env, project_env_names,
