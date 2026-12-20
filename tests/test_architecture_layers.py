@@ -353,9 +353,6 @@ _LEGACY_COMPLEXITY_RATCHET: dict[str, int] = {
     "model/pool.py::ModelPool._stream_chain": 54,
     "permission/engine.py::PermissionEngine.suggest_rules": 44,
     "permission/engine.py::_scan_heredoc_line": 49,
-    "runtime/compaction.py::LLMSummarizer.run": 47,
-    "runtime/executor.py::StreamingToolExecutor._finish": 60,
-    "runtime/subagent.py::_run_subagent": 47,
 }
 
 # Expiring S8 waiver registry. Every temporary exception requires:
@@ -436,4 +433,96 @@ def test_complexity_ratchet_and_waiver_expiry():
 
     assert not regressions, "S8 complexity ratchet violations:\n" + "\n".join(regressions)
     assert not stale, "S8 ratchet contains stale entries (shrink the ratchet!):\n" + "\n".join(stale)
+
+
+# Frozen S8 allowlist for dynamic _private attribute access inside src/penna/runtime/.
+# Format: (relative_file_under_runtime, attr_name).
+_RUNTIME_PRIVATE_DYN_ATTR_ALLOWLIST: frozenset[tuple[str, str]] = frozenset({
+    ("compaction.py", "_supports_occurrence"),  # callback capability flag read by context/compact.py
+})
+
+
+def test_no_private_dynamic_attr_probing_in_runtime():
+    """S5/S8 guardrail: forbid getattr/setattr/hasattr probing of _private attributes in src/penna/runtime/."""
+    rt_dir = PKG / "runtime"
+    offenders: list[str] = []
+    seen_allowlisted: set[tuple[str, str]] = set()
+    for py in sorted(rt_dir.glob("*.py")):
+        tree = ast.parse(py.read_text(encoding="utf-8"), filename=str(py))
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id in ("getattr", "setattr", "hasattr")
+                and len(node.args) >= 2
+                and isinstance(node.args[1], ast.Constant)
+                and isinstance(node.args[1].value, str)
+            ):
+                attr = node.args[1].value
+                if attr.startswith("_") and not attr.startswith("__"):
+                    key = (py.name, attr)
+                    if key in _RUNTIME_PRIVATE_DYN_ATTR_ALLOWLIST:
+                        seen_allowlisted.add(key)
+                    else:
+                        offenders.append(f"runtime/{py.name}:{node.lineno} {node.func.id}(..., {attr!r})")
+    stale = sorted(_RUNTIME_PRIVATE_DYN_ATTR_ALLOWLIST - seen_allowlisted)
+    assert not offenders, "Private dynamic attribute probing in src/penna/runtime/:\n" + "\n".join(offenders)
+    assert not stale, f"Stale entries in _RUNTIME_PRIVATE_DYN_ATTR_ALLOWLIST: {stale}"
+
+
+# Frozen S8 ratchet for deferred in-function penna.* imports in src/penna/runtime/.
+# New runtime modules default to 0; shrink or remove entries as deferred imports are lifted.
+_RUNTIME_DEFERRED_IMPORT_RATCHET: dict[str, int] = {
+    "subagent.py": 1,
+}
+
+
+def test_runtime_deferred_import_ratchet():
+    """S2/S8 guardrail: prevent deferred in-function penna.* import sprawl in src/penna/runtime/."""
+    rt_dir = PKG / "runtime"
+    counts: dict[str, int] = {}
+
+    def count_deferred(stmts: list[ast.stmt], in_scope: bool) -> int:
+        total = 0
+        for node in stmts:
+            if isinstance(node, ast.If) and isinstance(node.test, ast.Name) and node.test.id == "TYPE_CHECKING":
+                continue
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                total += count_deferred(node.body, True)
+                continue
+            if in_scope:
+                if isinstance(node, ast.ImportFrom) and (
+                    node.level > 0 or (node.module is not None and (node.module == "penna" or node.module.startswith("penna.")))
+                ):
+                    total += 1
+                elif isinstance(node, ast.Import):
+                    total += sum(1 for a in node.names if a.name == "penna" or a.name.startswith("penna."))
+            for field_name in ("body", "orelse", "finalbody"):
+                children = getattr(node, field_name, None)
+                if isinstance(children, list):
+                    total += count_deferred(children, in_scope)
+            if isinstance(node, ast.Try):
+                for handler in node.handlers:
+                    total += count_deferred(handler.body, in_scope)
+        return total
+
+    for py in sorted(rt_dir.glob("*.py")):
+        tree = ast.parse(py.read_text(encoding="utf-8"), filename=str(py))
+        counts[py.name] = count_deferred(tree.body, False)
+
+    regressions: list[str] = []
+    for fname, actual in sorted(counts.items()):
+        ceiling = _RUNTIME_DEFERRED_IMPORT_RATCHET.get(fname, 0)
+        if actual > ceiling:
+            regressions.append(f"runtime/{fname}: {actual} deferred penna.* imports > ceiling {ceiling}")
+
+    stale: list[str] = []
+    for fname, ceiling in sorted(_RUNTIME_DEFERRED_IMPORT_RATCHET.items()):
+        actual = counts.get(fname)
+        if actual is None or actual < ceiling:
+            stale.append(f"runtime/{fname}: actual={actual} < ceiling={ceiling} — shrink _RUNTIME_DEFERRED_IMPORT_RATCHET")
+
+    assert not regressions, "S8 deferred-import ratchet violations:\n" + "\n".join(regressions)
+    assert not stale, "S8 deferred-import ratchet has stale ceilings:\n" + "\n".join(stale)
+
 
