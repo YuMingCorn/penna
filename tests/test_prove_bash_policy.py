@@ -6,7 +6,17 @@ from pathlib import Path
 
 import pytest
 
-from penna.permission.bash_policy import (EXACT_ONLY, TEST_COMMANDS, is_read_only_bash, plain_test_args)
+from penna.permission.bash_policy import (
+    EXACT_ONLY,
+    TEST_COMMANDS,
+    _hides_effects,
+    bash_outside_paths,
+    bash_segments,
+    file_targets,
+    is_read_only_bash,
+    plain_test_args,
+    prefix_rule_covers,
+)
 from penna.tools import default_tools
 
 from .agent_factory import scoped_engine
@@ -237,3 +247,74 @@ def test_remembering_an_exact_only_command_never_allows_it_with_extra_options():
 
 def test_exact_only_table_matches_the_enumerated_commands():
     assert {" ".join(lead) for lead in EXACT_ONLY} == set(EXACT_ONLY_COMMANDS)
+
+
+def test_bare_cr_splits_command_segments_and_cannot_hide_a_denied_command():
+    assert bash_segments("ls\rrm a.txt") == ("ls", "rm a.txt")
+    assert not is_read_only_bash("ls\rrm a.txt")
+    assert verdict("ls\rrm a.txt", "bypassPermissions", deny=["Bash(rm:*)"]) == "deny"
+    assert verdict("ls\rrm a.txt", "default", allow=["Bash(ls:*)"]) == "ask"
+
+
+@pytest.mark.parametrize("cmd", [
+    "echo $'hello'",
+    "cat $'\\x2eenv'",
+    'echo "foo\\"; rm a.txt"',
+    'echo "hello \\"world\\""',
+    'echo "a\\\\\\"b"',
+])
+def test_cross_shell_quoting_constructs_fail_closed(cmd):
+    assert _hides_effects(cmd)
+    assert not is_read_only_bash(cmd)
+    assert not prefix_rule_covers("echo:*", cmd)
+
+
+@pytest.mark.parametrize("cmd", [
+    "echo 'foo\\\"bar'",
+    'echo "trailing\\\\"',
+])
+def test_safe_quotes_do_not_trigger_cross_shell_hides_effects(cmd):
+    assert not _hides_effects(cmd)
+
+
+@pytest.mark.parametrize("cmd", [
+    r"Get-Content -Path:C:\Windows\win.ini",
+    "Get-Content -LiteralPath:../outside.txt",
+    'Get-Content -literalpath:"../outside.txt"',
+    "Set-Location -Path:../outside",
+    "Get-Content -Path:$env:USERPROFILE\\.ssh\\id_rsa",
+])
+def test_bash_outside_paths_detects_powershell_colon_parameters(cmd):
+    assert bash_outside_paths(cmd, WORKDIR)
+
+
+def test_bash_outside_paths_ignores_plain_flags_and_negative_numbers():
+    assert bash_outside_paths("head -n 5 -1 a.txt", WORKDIR) == []
+    assert bash_outside_paths("Set-Location -ErrorAction:Stop", WORKDIR) == []
+
+
+@pytest.mark.parametrize("cmd, expected_reads, expected_writes", [
+    ("Get-Content -Path:.env", [".env"], []),
+    ('Get-Content -LiteralPath:".env.local"', [".env.local"], []),
+    ("Out-File -FilePath:secret.txt", [], ["secret.txt"]),
+    ("Set-Content -PSPath=.penna/settings.json", [], [".penna/settings.json"]),
+    ("Copy-Item -Path:src.txt -Destination:dst.txt", ["src.txt"], ["dst.txt"]),
+])
+def test_file_targets_extracts_powershell_colon_and_equals_path_options(cmd, expected_reads, expected_writes):
+    assert file_targets(cmd) == (expected_reads, expected_writes)
+
+
+@pytest.mark.parametrize("cmd", [
+    "cat <../outside.txt",
+    "cat </etc/passwd",
+    "cat <C:/Windows/win.ini",
+    "cat 0<../outside.txt",
+    'cat <"../outside.txt"',
+])
+def test_bash_outside_paths_strips_leading_input_redirections(cmd):
+    assert bash_outside_paths(cmd, WORKDIR)
+
+
+def test_bash_outside_paths_allows_inside_input_redirection():
+    assert bash_outside_paths("cat <a.txt", WORKDIR) == []
+    assert bash_outside_paths("cat 0<a.txt", WORKDIR) == []

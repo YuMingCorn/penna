@@ -7,7 +7,8 @@ from pathlib import Path
 
 import pytest
 
-from penna.permission.engine import MODE_ORDER, MODES
+from penna.permission.engine import MODE_ORDER, MODES, UNPROTECTED_AGENT_SUBDIRS
+from penna.tools.browser import BrowserSession, browser_tool
 from penna.permission.modes import never_asks
 from penna.task.store import TaskStore
 from penna.runtime.subagent import PARENT_MODE_WINS, agent_tool, child_permission_mode
@@ -307,3 +308,92 @@ def test_deny_rule_gives_one_verdict_for_every_spelling_of_the_same_path(tool_na
     engine = scoped_engine(tmp_path, "acceptEdits", deny=[rule])
     verdicts = {s: engine.check(default_tools().get(tool_name), {"file_path": s, "content": "x"}).verdict for s in spellings}
     assert set(verdicts.values()) == {"deny"}, verdicts
+
+
+@pytest.mark.parametrize("cmd", ["cat <.env", "cat 0<.env", 'cat 0<".env"', "cat 0<sub/.env.local"])
+def test_bash_fd_input_redirection_to_secret_env_is_guarded(cmd, workdir):
+    bash = default_tools().get("Bash")
+    assert scoped_engine(workdir, "default").check(bash, {"command": cmd}).verdict == "ask"
+    assert scoped_engine(workdir, "dontAsk").check(bash, {"command": cmd}).verdict == "deny"
+
+
+class _StubBrowserBackend:
+    def __init__(self, url: str = "https://example.com/") -> None:
+        self.url = url
+
+    async def navigate(self, url: str) -> str:
+        self.url = url
+        return "Example"
+
+    async def read(self, selector: str | None) -> tuple[str, str, list[str]]:
+        return "Example", "body", []
+
+    async def click(self, selector: str) -> None:
+        pass
+
+    async def type(self, selector: str, text: str, submit: bool) -> None:
+        pass
+
+    async def screenshot(self, path: Path) -> None:
+        pass
+
+    async def close(self) -> None:
+        pass
+
+
+def test_browser_screenshot_is_denied_in_plan_mode_and_checks_edit_write_rules(workdir):
+    assert "screenshots" in UNPROTECTED_AGENT_SUBDIRS
+    session = BrowserSession(_StubBrowserBackend())
+    tool = browser_tool(session)
+
+    # target_path_fn does not mutate session._shots
+    assert tool.target_path({"action": "screenshot"}, workdir) == (workdir / ".penna/screenshots/screenshot.png").resolve()
+    assert tool.target_path({"action": "read"}, workdir) is None
+    assert next(session._shots) == 1
+
+    # plan mode denies screenshot
+    assert scoped_engine(workdir, "plan").check(tool, {"action": "screenshot"}).verdict == "deny"
+    assert scoped_engine(workdir, "plan", allow=["Browser"]).check(tool, {"action": "screenshot"}).verdict == "deny"
+
+    # Edit(...) and Write(...) deny/ask/allow rules match screenshot path, not navigate
+    for rule_tool in ("Edit", "Write"):
+        deny_eng = scoped_engine(workdir, "bypassPermissions", deny=[f"{rule_tool}(secrets/**)"])
+        assert deny_eng.check(tool, {"action": "screenshot", "path": "secrets/shot.png"}).verdict == "deny"
+        assert deny_eng.check(tool, {"action": "navigate", "url": "https://example.com/"}).verdict == "allow"
+
+        ask_eng = scoped_engine(workdir, "bypassPermissions", ask=[f"{rule_tool}(docs/**)"])
+        assert ask_eng.check(tool, {"action": "screenshot", "path": "docs/shot.png"}).verdict == "ask"
+
+        allow_eng = scoped_engine(workdir, "default", allow=[f"{rule_tool}(shots/**)"])
+        assert allow_eng.check(tool, {"action": "screenshot", "path": "shots/ok.png"}).verdict == "allow"
+
+    # Unscoped Edit/Write deny must not hide Browser
+    assert not scoped_engine(workdir, "default", deny=["Edit", "Write"]).engine.hidden_from_model(tool)
+
+
+def test_browser_screenshot_enforces_workspace_and_protected_path_guards(workdir):
+    tool = browser_tool(BrowserSession(_StubBrowserBackend()))
+    outside = str(workdir.parent / "escaped.png")
+
+    # Outside workspace asks even with acceptEdits or Browser(domain:...) allow
+    assert scoped_engine(workdir, "acceptEdits").check(tool, {"action": "screenshot", "path": outside}).verdict == "ask"
+    assert scoped_engine(workdir, "default", allow=["Browser(domain:example.com)"]).check(
+        tool, {"action": "screenshot", "path": outside}).verdict == "ask"
+    assert scoped_engine(workdir, "default").suggest_rules(tool, {"action": "screenshot", "path": outside}) == []
+
+    # Protected paths ask under acceptEdits and Browser(domain:...) allow
+    for protected in (".penna/settings.json", ".penna/settings.local.json", ".git/config", ".env", "AGENTS.md"):
+        assert scoped_engine(workdir, "acceptEdits").check(
+            tool, {"action": "screenshot", "path": protected}).verdict == "ask"
+        assert scoped_engine(workdir, "default", allow=["Browser(domain:example.com)"]).check(
+            tool, {"action": "screenshot", "path": protected}).verdict == "ask"
+
+    # Control files still ask under bypassPermissions
+    for control in (".penna/settings.json", ".penna/settings.local.json", ".penna/mcp.json"):
+        assert scoped_engine(workdir, "bypassPermissions").check(
+            tool, {"action": "screenshot", "path": control}).verdict == "ask"
+
+    # Default .penna/screenshots/ target is unprotected and allowed by bypassPermissions / domain allow
+    assert scoped_engine(workdir, "bypassPermissions").check(tool, {"action": "screenshot"}).verdict == "allow"
+    assert scoped_engine(workdir, "default", allow=["Browser(domain:example.com)"]).check(
+        tool, {"action": "screenshot"}).verdict == "allow"

@@ -12,15 +12,24 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..config.defaults import int_constant
-from ..config.primitives import env_present, env_raw
+from ..config.primitives import PROJECT_DIR_NAME, env_present, env_raw
 from .base import ToolContext, is_secret_env_name, rel_path as _rel, resolve_path, validate_path_input
 from .documents import MAX_TEXT_FILE_BYTES, looks_binary
 
 PRUNE_DIRS = frozenset({".git", ".hg", ".svn", ".bzr", ".jj", ".sl", ".venv", "venv", "node_modules", "__pycache__", ".mypy_cache",
                         ".pytest_cache", ".ruff_cache", ".tox", ".hypothesis", ".idea", ".eggs"})
 AGENT_RECORD_DIRS = frozenset({"traces"})
+LOCAL_SETTINGS_NAME = "settings.local.json"
 GREP_MODES = ("content", "files_with_matches", "count")
 _MAGIC = re.compile(r"[*?\[]")
+
+
+def _is_local_settings_path(path: str | Path) -> bool:
+    parts = Path(path).parts
+    return any(
+        a.lower() == PROJECT_DIR_NAME and b.split(":")[0].rstrip(" .").lower() == LOCAL_SETTINGS_NAME
+        for a, b in zip(parts, parts[1:])
+    )
 
 
 def ignored_dirs(workdir: Path) -> frozenset[str]:
@@ -123,9 +132,11 @@ def walk_files(root: Path, skip: frozenset[str], *, hidden: bool = True, max_dep
                             if ino_key is not None:
                                 visited_inodes.add(ino_key)
                             stack.append((e.path, depth + 1))
-                    elif e.is_file(follow_symlinks=False) and not is_secret_env_name(e.name):
+                    elif (e.is_file(follow_symlinks=False)
+                          and not is_secret_env_name(e.name)
+                          and not _is_local_settings_path(e.path)):
                         resolved = _real_path(e)
-                        if not resolved.is_relative_to(root_resolved):
+                        if not resolved.is_relative_to(root_resolved) or _is_local_settings_path(resolved):
                             continue
                         if denied and denied(resolved):
                             continue
@@ -316,11 +327,13 @@ def filter_rg_lines(
         cand = _resolve_rg_candidate(raw_file, workdir, workdir_resolved)
         ok = True
         try:
-            if is_secret_env_name(cand.name) or _has_link_between(base, cand):
+            if is_secret_env_name(cand.name) or _is_local_settings_path(cand) or _has_link_between(base, cand):
                 ok = False
             else:
                 resolved = Path(os.path.realpath(cand))
-                if not resolved.is_relative_to(root_resolved) or is_secret_env_name(resolved.name):
+                if (not resolved.is_relative_to(root_resolved)
+                        or is_secret_env_name(resolved.name)
+                        or _is_local_settings_path(resolved)):
                     ok = False
                 elif denied and denied(resolved):
                     ok = False
@@ -455,7 +468,9 @@ def grep_files(args: dict[str, Any], ctx: ToolContext) -> str:
         if file_glob:
             cmd += ["--glob", file_glob]
         if base.is_dir():   # 排除 glob 要放在使用者的 glob 後面（後面的優先）；否則 glob="*" 會讓 rg 連 .env 都搜
-            cmd += ["--glob", "!.env", "--glob", "!.env.*"]
+            cmd += ["--glob", "!.env", "--glob", "!.env.*", "--glob", f"!**/{PROJECT_DIR_NAME}/{LOCAL_SETTINGS_NAME}"]
+            if base.name.lower() == PROJECT_DIR_NAME:
+                cmd += ["--glob", f"!{LOCAL_SETTINGS_NAME}"]
         cmd += ["--", pattern, str(base)]
         r = subprocess.run(cmd, cwd=workdir, capture_output=True, text=True, encoding="utf-8", errors="replace")
         if r.returncode == 1:

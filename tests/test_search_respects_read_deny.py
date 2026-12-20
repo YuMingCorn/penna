@@ -8,7 +8,7 @@ import pytest
 from penna.context.session import Session
 from penna.runtime import events as ev
 from penna.runtime.loop import query
-from penna.tools import files
+from penna.tools import files, files_search
 
 from .agent_factory import make_agent, scoped_engine
 from .fake import FakeModel, call, text
@@ -118,3 +118,79 @@ async def test_repo_map_skips_source_files_a_read_deny_rule_protects(tree, monke
     out = await tool_result(tree, monkeypatch, False, "RepoMap", {"path": "."}, ["Read(secrets/**)"])
 
     assert "open_the_shop" in out and "open_the_vault" not in out
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_ripgrep", SEARCH_BACKENDS)
+@pytest.mark.parametrize("search_path", [".", ".penna"])
+async def test_grep_excludes_penna_settings_local_json_in_directory_searches(tree, monkeypatch, use_ripgrep, search_path):
+    penna_dir = tree / ".penna"
+    penna_dir.mkdir()
+    (penna_dir / "settings.local.json").write_text('{"api_key": "API_KEY=local-secret"}\n', encoding="utf-8")
+    (penna_dir / "settings.json").write_text('{"note": "API_KEY=shared-ok"}\n', encoding="utf-8")
+
+    out = await tool_result(tree, monkeypatch, use_ripgrep, "Grep", {"pattern": "API_KEY", "path": search_path, "glob": "*"}, [])
+
+    assert "local-secret" not in out and "settings.local.json" not in out
+    assert ("shared-ok" if search_path == ".penna" else "public") in out
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("search_path, expect_direct_glob", [(".", False), (".penna", True)])
+async def test_grep_passes_local_settings_exclude_globs_to_ripgrep(tree, monkeypatch, search_path, expect_direct_glob):
+    penna_dir = tree / ".penna"
+    penna_dir.mkdir()
+    (penna_dir / "settings.local.json").write_text('{"api_key": "API_KEY=local-secret"}\n', encoding="utf-8")
+    (penna_dir / "settings.json").write_text('{"note": "API_KEY=shared-ok"}\n', encoding="utf-8")
+    seen: list[str] = []
+
+    class _Done:
+        returncode = 0
+        stdout = (
+            f"{tree.as_posix()}/.penna/settings.local.json:1:API_KEY=local-secret\n"
+            f"{tree.as_posix()}/.penna/settings.json:1:API_KEY=shared-ok\n"
+        )
+        stderr = ""
+
+    def fake_run(cmd, **_kwargs):
+        seen.extend(cmd)
+        return _Done()
+
+    monkeypatch.setattr(files.shutil, "which", lambda name: "rg")
+    monkeypatch.setattr(files.subprocess, "run", fake_run)
+
+    out = await tool_result(tree, monkeypatch, True, "Grep", {"pattern": "API_KEY", "path": search_path, "glob": "*"}, [])
+
+    assert "!**/.penna/settings.local.json" in seen
+    assert ("!settings.local.json" in seen) is expect_direct_glob
+    assert "local-secret" not in out and "settings.local.json" not in out
+    assert "shared-ok" in out
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("glob_path, pattern", [(".", "**/*"), (".penna", "*.json")])
+async def test_glob_excludes_penna_settings_local_json(tree, monkeypatch, glob_path, pattern):
+    penna_dir = tree / ".penna"
+    penna_dir.mkdir()
+    (penna_dir / "settings.local.json").write_text('{"api_key": "secret"}\n', encoding="utf-8")
+    (penna_dir / "settings.json").write_text('{"ok": true}\n', encoding="utf-8")
+
+    out = await tool_result(tree, monkeypatch, True, "Glob", {"path": glob_path, "pattern": pattern}, [])
+
+    assert "settings.local.json" not in out
+    assert "settings.json" in out
+
+
+def test_filter_rg_lines_drops_penna_settings_local_json(tree):
+    penna_dir = tree / ".penna"
+    penna_dir.mkdir()
+    (penna_dir / "settings.local.json").write_text('{"api_key": "secret"}\n', encoding="utf-8")
+    (penna_dir / "settings.json").write_text('{"ok": true}\n', encoding="utf-8")
+    raw = [
+        ".penna/settings.local.json:1:secret",
+        ".penna/settings.json:1:ok",
+    ]
+    out = files_search.filter_rg_lines(
+        raw, tree, tree, files_only=False, count=False, context=0, denied=None
+    )
+    assert out == [".penna/settings.json:1:ok"]

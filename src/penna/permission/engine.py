@@ -33,6 +33,7 @@ from ..tools.web import url_host
 from .trust import TRUST_FILE_NAME
 from .bash_policy import (
     ASSIGNMENT_RE as _ASSIGNMENT,
+    INPUT_REDIRECT_PREFIX,
     bash_spec_matches as _bash_spec_matches,
     command_name as _command_name,
     file_targets_tuple as _file_targets_tuple,
@@ -180,7 +181,7 @@ def _strip_anchor(path: PurePath) -> tuple[str, str]:
 
 
 PROTECTED_NAMES = ("agents.md", "agent.md")
-UNPROTECTED_AGENT_SUBDIRS = ("worktrees", "plans")
+UNPROTECTED_AGENT_SUBDIRS = ("worktrees", "plans", "screenshots")
 BASH_UNPROTECTED_AGENT_SUBDIRS = (*UNPROTECTED_AGENT_SUBDIRS, "skills")
 PROTECTED_REASON = "修改 penna 設定、git 或 .env 這類檔案"
 SECRET_ENV_REASON = "讀取 .env 或 .penna/settings.local.json 這類放金鑰的檔案"
@@ -387,7 +388,7 @@ def _bash_mentions_secret_env_uncached(cmd: str) -> bool:
         for w in words[1:]:
             if w.startswith("-"):
                 w = _EQ_COLON.split(w, maxsplit=1)[1] if _EQ_COLON.search(w) else ""
-            w = w.lstrip("<").replace('"', "").replace("'", "")
+            w = INPUT_REDIRECT_PREFIX.sub("", w).replace('"', "").replace("'", "")
             for name in {_PATH_SPLIT.split(w)[-1], _PATH_COLON_SPLIT.split(w)[-1]}:
                 if is_secret_env_name(_long_form(name.lower())):
                     return True
@@ -1146,6 +1147,9 @@ class PermissionEngine:
                 or (rule.tool == "Bash" and tool.kind == "bash"))    # Monitor runs a shell command: Bash rules bind it
 
     def _match_call(self, at: CheckScope, rule: Rule, tool: Tool, args: dict[str, Any], segment: str | None = None) -> bool:
+        if tool.kind == "browser" and rule.tool in ("Edit", "Write") and rule.spec is not None:
+            path = self._target(at, tool, args)
+            return path is not None and _spec_matches_under(rule.spec, path, at.resolved(at.workdir), at.resolved)
         if not self._rule_applies(rule, tool):
             return False
         if rule.spec is None:
@@ -1398,8 +1402,12 @@ class PermissionEngine:
                                          or _is_key_file([_norm_part(p) for p in path.parts]))
         return False
 
+    def _has_write_target(self, at: CheckScope, tool: Tool, args: dict[str, Any]) -> bool:
+        return tool.kind == "edit" or (tool.kind == "browser" and self._target(at, tool, args) is not None)
+
     def _guarded(self, at: CheckScope, tool: Tool, args: dict[str, Any]) -> bool:
-        return ((tool.kind == "edit" and self._protected(at, tool, args)) or self._secret_env(at, tool, args)
+        return ((self._has_write_target(at, tool, args) and self._protected(at, tool, args))
+                or self._secret_env(at, tool, args)
                 or (tool.kind == "bash" and (_bash_touches_protected(str(args.get("command", "")))
                                              or _bash_touches_config_dir(str(args.get("command", "")), at.workdir,
                                                                          at.resolved))))
@@ -1469,6 +1477,12 @@ class PermissionEngine:
             else:
                 allowed = self.allow
             if allowed and (r := self._all_allowed(at, allowed, tool, args)):
+                if (tool.kind == "browser" and self._target(at, tool, args) is not None
+                        and r.tool == tool.name and r.spec is not None and r.spec.startswith("domain:")):
+                    if not self._inside(at, tool, args):
+                        return Decision("ask", "修改工作區之外的檔案", "default")
+                    if self._protected(at, tool, args):
+                        return Decision("ask", PROTECTED_REASON, "default")
                 if (source is not None and not self._inside(at, READ_PROBE, source)
                         and not self._all_allowed(at, self.allow + self.session_allow, READ_PROBE, source)):
                     return Decision("ask", "讀取工作區之外的路徑", "default")
@@ -1495,7 +1509,7 @@ class PermissionEngine:
                 user_config_dir() / TRUST_FILE_NAME,
             )
         ]
-        if tool.kind == "edit":
+        if self._has_write_target(at, tool, args):
             target = self._target(at, tool, args)
             return "修改 penna 的設定或信任檔" if target is not None and at.resolved(target) in controls else None
         if tool.kind != "bash":
@@ -1552,7 +1566,7 @@ class PermissionEngine:
         cwd = at.resolved(at.workdir)
         workspace_root = at.resolved(guard_root(at.workdir))
         inside_workspace: bool | None
-        if tool.kind in ("read", "edit"):
+        if tool.kind == "read" or self._has_write_target(at, tool, args):
             target = self._target(at, tool, args)
             if target is None:
                 inside_workspace = None
@@ -1631,6 +1645,11 @@ class PermissionEngine:
         if tool.kind == "web":
             return Decision("ask", f"連線到 {url_host(args) or '外部網址'}", "default")
         if tool.kind == "browser":
+            if self._target(at, tool, args) is not None:
+                if not self._inside(at, tool, args):
+                    return Decision("ask", "修改工作區之外的檔案", "default")
+                if self._protected(at, tool, args):
+                    return Decision("ask", PROTECTED_REASON, "default")
             if tool.is_read_only(args):
                 return Decision("allow", "", "default")
             return Decision("ask", f"瀏覽器 {args.get('action')} {self._host(tool, args) or ''}".rstrip(), "default")
@@ -1639,6 +1658,11 @@ class PermissionEngine:
         if tool.is_read_only(args):
             return Decision("allow", "", "default")
         return Decision("ask", f"工具 {tool.name} 沒有對應規則", "default")
+
+    def _suggest_web_rules(self, at: CheckScope, tool: Tool, args: dict[str, Any]) -> list[Rule]:
+        if tool.kind == "browser" and self._target(at, tool, args) is not None and not self._inside(at, tool, args):
+            return []
+        return [Rule(tool.name, f"domain:{self._host(tool, args)}")]
 
     def suggest_rules(self, at: CheckScope, tool: Tool, args: dict[str, Any]) -> list[Rule]:
         if self._guarded(at, tool, args):
@@ -1684,7 +1708,7 @@ class PermissionEngine:
                     rules.append(rule)
             return rules
         if tool.kind in ("web", "browser") and self._host(tool, args):
-            return [Rule(tool.name, f"domain:{self._host(tool, args)}")]
+            return self._suggest_web_rules(at, tool, args)
         if tool.kind == "edit":
             source = self._read_source(tool, args)
             if source is not None and not self._inside(at, READ_PROBE, source):

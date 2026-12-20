@@ -19,7 +19,7 @@ from ..config.primitives import env_raw
 from .base import Tool, ToolContext, ToolOutput, obj, resolve_path, truncate
 from .web import url_host
 
-READ_ONLY_ACTIONS = {"read", "screenshot", "close"}
+READ_ONLY_ACTIONS = {"read", "close"}
 ELEMENT_LIMIT = 60
 ACTION_TIMEOUT_MS = 10_000
 
@@ -234,6 +234,12 @@ def browser_tool(session: BrowserSession) -> Tool:
             msg = str(e).splitlines()[0] if str(e) else type(e).__name__
             return ToolOutput(f"Error: {action} failed: {msg}", True)
 
+    def target_path(args: dict[str, Any], workdir: Path) -> Path | None:
+        if args.get("action") != "screenshot":
+            return None
+        raw = args.get("path") or ".penna/screenshots/screenshot.png"
+        return resolve_path(workdir, str(raw))
+
     tool = Tool(
         "Browser",
         "Control a headless browser tab (runs JavaScript, keeps state between calls). Actions: navigate(url), "
@@ -246,5 +252,6 @@ def browser_tool(session: BrowserSession) -> Tool:
             ["action"]),
         run, kind="browser", read_only=False,
         read_only_fn=lambda a: a.get("action") in READ_ONLY_ACTIONS,
-        target_host=session.target_host)
+        target_host=session.target_host,
+        target_path_fn=target_path)
     return tool

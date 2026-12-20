@@ -206,7 +206,7 @@ def plain_test_args(command: Sequence[str], args: Sequence[str]) -> bool:
                     re.fullmatch(f"-[{cluster}]+", opt) or any(len(v) == 2 and opt.startswith(v) for v in valued)))):
                 return False
     return True
-SEGMENT_SPLIT = re.compile(r"\|\||&&|[;|\n]")
+SEGMENT_SPLIT = re.compile(r"\|\||&&|[;|\n\r]")
 
 
 @lru_cache(maxsize=256)
@@ -364,7 +364,10 @@ def _safe_redirect(is_windows: bool | None = None) -> re.Pattern[str]:
 
 
 _QUOTED = re.compile(r"'[^']*'|\"(?:[^\"\\`]|[\\`].)*\"", re.S)
-_SUBSHELL_OR_BACKTICK = re.compile(r"\$\(|`")
+_SUBSHELL_OR_BACKTICK = re.compile(r"\$\(|`|\$'")
+_ESCAPED_DOUBLE_QUOTE = re.compile(r'(?<!\\)(?:\\\\)*\\"')
+_OPT_VALUE_SEP = re.compile(r"[=:]")
+INPUT_REDIRECT_PREFIX = re.compile(r"^\d*<+")
 _PATH_SEP = re.compile(r"[/\\]")
 _DRIVE_PREFIX = re.compile(r"^[A-Za-z]:")
 _WIN_ENV_VAR = re.compile(r"%\w+%")
@@ -376,10 +379,12 @@ def _unquoted(cmd: str) -> str:
 
 
 def _hides_effects(cmd: str, is_windows: bool | None = None) -> bool:
-    """有沒有看不出會做什麼的語法：$( )、`（雙引號裡照樣執行，所以看原始字串）；引號外的 (：子殼層 (rm x)、
-    PowerShell 子運算式、@(...)；丟掉輸出與合併 fd 之外的 >（會寫檔，含 2> a.py、&> a.py）；
+    """有沒有看不出會做什麼的語法：$( )、`、$'（POSIX ANSI-C 引號）；雙引號內的 \\"（PowerShell 不視為跳脫）；
+    引號外的 (：子殼層 (rm x)、PowerShell 子運算式、@(...)；丟掉輸出與合併 fd 之外的 >（會寫檔，含 2> a.py、&> a.py）；
     && 之外的 &（ls & rm x、|&、結尾的 &：在背景或另一段執行別的指令）。"""
     if _SUBSHELL_OR_BACKTICK.search(cmd):
+        return True
+    if any(m.group(0).startswith('"') and _ESCAPED_DOUBLE_QUOTE.search(m.group(0)) for m in _QUOTED.finditer(cmd)):
         return True
     bare = _unquoted(cmd)
     if "(" in bare:
@@ -508,14 +513,28 @@ def bash_outside_paths(cmd: str, workdir: Path, *, resolve: Callable[[Path], Pat
         for w in words[1:]:
             if safe_redirect.fullmatch(w):   # 2>$null、2>/dev/null 不是路徑參數
                 continue
+            was_opt = False
+            is_path_opt = False
+            was_redirect = False
             if w.startswith("-"):
-                if "=" not in w:
+                sep = _OPT_VALUE_SEP.search(w)
+                if sep is None:
                     continue
-                w = w.split("=", 1)[1]
+                was_opt = True
+                is_path_opt = w[:sep.start()].lower() in _PATH_OPTIONS
+                w = _unquote(w[sep.end():])
+            else:
+                stripped = INPUT_REDIRECT_PREFIX.sub("", w)
+                if stripped != w:
+                    was_redirect = True
+                    w = _unquote(stripped)
+            if not w:
+                continue
             if "$" in w or _WIN_ENV_VAR.search(w):
                 outside.append(w)
                 continue
-            if not _looks_like_path(w) and head not in ("cd", "pushd", "set-location", "sl", "chdir"):
+            is_cd = head in ("cd", "pushd", "set-location", "sl", "chdir")
+            if not _looks_like_path(w) and (not is_cd or was_redirect or (was_opt and not is_path_opt)):
                 continue
             shell_path = _shell_path(shell_drive_path(w))
             if shell_path is None:
@@ -524,7 +543,7 @@ def bash_outside_paths(cmd: str, workdir: Path, *, resolve: Callable[[Path], Pat
             target = resolve(base / shell_path)
             if not target.is_relative_to(resolved_workdir):
                 outside.append(w)
-            elif head in ("cd", "pushd", "set-location", "sl", "chdir"):
+            elif is_cd and not was_redirect and (not was_opt or is_path_opt):
                 base = target
         if head in ("cd", "pushd", "set-location", "sl", "chdir") and len(words) == 1:
             outside.append("~")
@@ -616,6 +635,10 @@ def _file_operands(args: list[str], value_options: AbstractSet[str] = frozenset(
             if i + 1 < len(args):
                 out.append(args[i + 1])
             i += 1
+        elif (sep := _OPT_VALUE_SEP.search(word)) and word[:sep.start()].lower() in _PATH_OPTIONS:
+            value = _unquote(word[sep.end():])
+            if value:
+                out.append(value)
         elif word.startswith("-") and len(word) > 1:
             if word in value_options:
                 i += 1
