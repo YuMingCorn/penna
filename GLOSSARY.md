@@ -127,8 +127,12 @@ The ephemeral live checklist anchored above the composer that displays active pl
 _Avoid_: Background task list, live dock, task history panel
 
 **History Inspector**:
-The on-demand modal viewer that surfaces completed, failed, cancelled, and active **Background Activity** entries (including transient system work) with decoupled detail views, separate from the **Live Task Dock** and planned **Tasks**.
+The on-demand modal viewer that surfaces completed, failed, cancelled, and active **Background Activity** entries (including transient system work) with decoupled detail views—rendering structured **Transcript Cards** for **Subagents** and plain output for **Background Shell Jobs**—separate from the **Live Task Dock** and planned **Tasks**.
 _Avoid_: Live dock, nested detail modal, task plan viewer
+
+**Transcript Card**:
+A structured, collapsible output block rendered inside the main transcript or **History Inspector** to represent a discrete unit of agent execution (such as a tool invocation, reasoning trace, or **Subagent** run), distinct from full-screen modal panels.
+_Avoid_: Output panel, modal card, raw log block
 
 **Diagnostic Warning Sub-row**:
 A standalone indented warning line emitted in the transcript stream for non-fatal runtime notices such as missing model judges or endpoint fallback, never mixed into dim status prose or appended to the single-line status bar.

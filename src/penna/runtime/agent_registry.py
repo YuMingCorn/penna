@@ -11,6 +11,7 @@ from typing import Any, Callable
 
 from ..utils.humanize import fmt_tokens_si
 from . import events as ev
+from .subagent_transcript import SubagentTimeline, TimelineSnapshot
 from .usage import UsageTracker
 
 DONE_VISIBLE_S = 10.0
@@ -56,6 +57,7 @@ class AgentEntry:
     stop: Callable[[], bool] | None = field(default=None, repr=False)
     ended: Callable[[], str | None] | None = field(default=None, repr=False)   # 背景任務已結束時回傳狀態；開始前就被停掉時靠它收尾
     log: list[str] = field(default_factory=list, repr=False)    # 逐字稿：工具呼叫、結果第一行、最後報告
+    timeline: SubagentTimeline = field(default_factory=SubagentTimeline, repr=False)
 
 
 @dataclass(frozen=True)
@@ -255,6 +257,7 @@ class AgentRegistry:
         entry = self._entries.get(name)
         if entry is None or entry.status not in ACTIVE_STATUSES:
             return
+        entry.timeline.observe(e)
         prev_activity = entry.activity
         if isinstance(e, ev.ToolCall):
             entry.activity = f"執行 {e.name}"
@@ -289,6 +292,16 @@ class AgentRegistry:
         if entry is not None:
             self._log(entry, text)
 
+    def record_result(self, name: str, stop_reason: str, final_result: str) -> None:
+        """記錄完整結束報告與停止原因（結束後也可呼叫，不截斷）。"""
+        entry = self._entries.get(name)
+        if entry is not None:
+            entry.timeline.record_result(stop_reason, final_result)
+
+    def timeline_snapshot(self, name: str) -> TimelineSnapshot | None:
+        entry = self._entries.get(name)
+        return entry.timeline.snapshot() if entry is not None else None
+
     def transcript(self, name: str) -> list[str]:
         entry = self._entries.get(name)
         return list(entry.log) if entry is not None else []
@@ -308,6 +321,7 @@ class AgentRegistry:
         entry.status, entry.finished, entry.activity, entry.blocked_reason, entry.stop, entry.ended = (
             status, time.monotonic(), "", "", None, None
         )
+        entry.timeline.finish(status)
         self._evict_finished()
         self._notify()
 

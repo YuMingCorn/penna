@@ -148,6 +148,8 @@ def _bg_tool_context(parent: Agent, tool_call_id: str) -> ToolContext:
     def emit(event: Any) -> None:
         event.agent = scope.name
         scope.session.record(event)
+        if scope.name != "lead" and isinstance(event, (ev.SubagentSpawned, ev.SubagentFinished)):
+            services.agent_registry.observe(scope.name, event)
         services.emit_background_event(event)
 
     return ToolContext(
@@ -432,6 +434,7 @@ async def _finish_bg_job_report(
     text, stop, turns, final = format_subagent_report(
         ctx.name, done, final_note, metrics=metrics, child_session=ctx.child.scope.session
     )
+    ctx.registry.record_result(ctx.name, stop, final)
     ctx.registry.note(ctx.name, f"■ 結束（{stop}）：{final[:300]}")
     ctx.emit_finished(
         ctx.bg_tctx,
@@ -748,6 +751,7 @@ async def _run_foreground_subagent(ctx: _SubagentRun) -> ToolOutput:
         text, stop, turns, final = format_subagent_report(
             name, done, final_note, metrics=m, child_session=child.scope.session
         )
+    registry.record_result(name, stop, final)
     registry.note(name, f"■ 結束（{stop}）：{final[:300]}")
     emit_finished(
         tctx,

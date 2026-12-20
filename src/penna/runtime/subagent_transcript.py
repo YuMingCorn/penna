@@ -1,0 +1,498 @@
+"""Runtime-agnostic structured timeline for subagent transcripts.
+
+Captures streaming thinking/text deltas, tool calls (with ADR 0012 consecutive
+Read coalescing), nested subagent spawns/completions, and compaction/permission
+notices into a bounded, thread-safe snapshot log. Contains zero UI imports.
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+from dataclasses import dataclass, replace
+from typing import Any, Callable, Literal
+
+from ..utils.humanize import fmt_tokens_si
+from . import events as ev
+
+MAX_TIMELINE_ITEMS = 200
+
+ToolState = Literal["running", "success", "error", "canceled"]
+AgentStatus = Literal["running", "done", "failed", "stopped"]
+NoticeKind = Literal["compaction", "permission", "status", "report"]
+
+_STOP_LABELS = {
+    "end_turn": "完成",
+    "interrupted": "已中斷",
+    "killed": "已中斷",
+    "stopped": "已停止",
+    "max_turns": "達輪數上限",
+    "token_budget": "達 token 預算",
+    "hook_stop": "hook 要求停止",
+    "stop_blocked": "on_stop hook 不放行",
+    "error": "出錯",
+}
+
+
+@dataclass(frozen=True)
+class ThinkingItem:
+    id: str
+    text: str
+    chars: int
+    done: bool
+    duration_s: float
+
+
+@dataclass(frozen=True)
+class TextItem:
+    id: str
+    text: str
+    done: bool
+
+
+@dataclass(frozen=True)
+class ToolItem:
+    id: str
+    call_id: str
+    name: str
+    agent: str
+    args: dict[str, Any]
+    state: ToolState
+    content: str
+    is_error: bool
+    duration_s: float | None
+    coalesced: tuple[ToolItem, ...] = ()
+
+
+@dataclass(frozen=True)
+class NestedAgentItem:
+    id: str
+    name: str
+    title: str
+    description: str
+    model: str
+    background: bool
+    status: AgentStatus
+    summary: str
+    label: str
+    result: str
+
+
+@dataclass(frozen=True)
+class NoticeItem:
+    id: str
+    kind: NoticeKind
+    text: str
+    is_error: bool = False
+
+
+TimelineItem = ThinkingItem | TextItem | ToolItem | NestedAgentItem | NoticeItem
+
+
+@dataclass(frozen=True)
+class TimelineSnapshot:
+    items: tuple[TimelineItem, ...]
+    version: int
+    dropped_count: int
+    final_stop: str = ""
+    final_result: str = ""
+
+
+def _fmt_k(n: int) -> str:
+    return fmt_tokens_si(n)
+
+
+def _fmt_clock(sec: float) -> str:
+    s = max(0, int(sec))
+    h, rem = divmod(s, 3600)
+    m, s = divmod(rem, 60)
+    if h:
+        return f"{h}h {m}m"
+    return f"{m}m {s}s" if m else f"{s}s"
+
+
+def _aggregate_tool_group(group: ToolItem, subs: tuple[ToolItem, ...]) -> ToolItem:
+    if any(s.state == "running" for s in subs):
+        state: ToolState = "running"
+    elif any(s.state == "error" for s in subs):
+        state = "error"
+    elif all(s.state == "canceled" for s in subs):
+        state = "canceled"
+    else:
+        state = "success"
+    total_dur = sum((s.duration_s or 0.0) for s in subs if s.state in ("success", "error") and s.duration_s)
+    duration_s = total_dur if state in ("success", "error") and total_dur > 0 else None
+    is_error = any(s.is_error for s in subs)
+    return replace(group, state=state, is_error=is_error, duration_s=duration_s, coalesced=subs)
+
+
+def _cancel_tool_item(item: ToolItem) -> tuple[ToolItem, bool]:
+    changed = False
+    subs = item.coalesced
+    if subs:
+        new_subs = []
+        for s in subs:
+            if s.state == "running":
+                new_subs.append(replace(s, state="canceled"))
+                changed = True
+            else:
+                new_subs.append(s)
+        if changed:
+            return _aggregate_tool_group(item, tuple(new_subs)), True
+        if item.state == "running":
+            return replace(item, state="canceled"), True
+        return item, False
+    if item.state == "running":
+        return replace(item, state="canceled"), True
+    return item, False
+
+
+def _nested_finish_summary(e: ev.SubagentFinished) -> tuple[AgentStatus, str, str]:
+    meta: list[str] = []
+    if e.tool_calls:
+        meta.append(f"{e.tool_calls} 次工具")
+    total = e.prompt_tokens + e.completion_tokens
+    if total:
+        meta.append(f"{_fmt_k(total)} tokens")
+    if e.duration_s:
+        meta.append(_fmt_clock(e.duration_s))
+    if e.stopped_jobs:
+        meta.append(f"停掉背景任務 {', '.join(e.stopped_jobs)}")
+    ok = e.stop_reason == "end_turn"
+    status: AgentStatus = "done" if ok else "stopped" if e.stop_reason in ("interrupted", "killed", "stopped") else "failed"
+    label = "完成" if ok else _STOP_LABELS.get(e.stop_reason, e.stop_reason)
+    return status, label, " · ".join(meta)
+
+
+class SubagentTimeline:
+    """Thread-safe bounded timeline of structured items observed from one subagent."""
+
+    def __init__(
+        self,
+        *,
+        max_items: int = MAX_TIMELINE_ITEMS,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._lock = threading.Lock()
+        self._max_items = max(1, int(max_items))
+        self._clock = clock
+        self._items: list[TimelineItem] = []
+        self._version = 0
+        self._dropped_count = 0
+        self._seq = 0
+        self._final_stop = ""
+        self._final_result = ""
+        self._active_thinking_id: str | None = None
+        self._active_thinking_started: float | None = None
+        self._active_text_id: str | None = None
+        self._attempt_stream_ids: list[str] = []
+
+    def _next_id(self, prefix: str) -> str:
+        self._seq += 1
+        return f"{prefix}-{self._seq}"
+
+    def _find_index(self, item_id: str | None) -> int | None:
+        if item_id is None:
+            return None
+        for i in range(len(self._items) - 1, -1, -1):
+            if self._items[i].id == item_id:
+                return i
+        return None
+
+    def _finalize_thinking(self) -> bool:
+        idx = self._find_index(self._active_thinking_id)
+        started = self._active_thinking_started
+        self._active_thinking_id = None
+        self._active_thinking_started = None
+        if idx is None:
+            return False
+        cur = self._items[idx]
+        if not isinstance(cur, ThinkingItem) or cur.done:
+            return False
+        dur = max(cur.duration_s, max(0.0, self._clock() - started) if started is not None else 0.0)
+        self._items[idx] = replace(cur, done=True, duration_s=dur)
+        return True
+
+    def _finalize_text(self) -> bool:
+        idx = self._find_index(self._active_text_id)
+        self._active_text_id = None
+        if idx is None:
+            return False
+        cur = self._items[idx]
+        if not isinstance(cur, TextItem) or cur.done:
+            return False
+        self._items[idx] = replace(cur, done=True)
+        return True
+
+    def _finalize_open(self) -> bool:
+        c1 = self._finalize_thinking()
+        c2 = self._finalize_text()
+        return c1 or c2
+
+    def _append_and_trim(self, item: TimelineItem) -> None:
+        self._items.append(item)
+        overflow = len(self._items) - self._max_items
+        if overflow > 0:
+            dropped = self._items[:overflow]
+            del self._items[:overflow]
+            self._dropped_count += overflow
+            dropped_ids = {d.id for d in dropped}
+            if self._active_thinking_id in dropped_ids:
+                self._active_thinking_id = None
+                self._active_thinking_started = None
+            if self._active_text_id in dropped_ids:
+                self._active_text_id = None
+            if self._attempt_stream_ids:
+                self._attempt_stream_ids = [sid for sid in self._attempt_stream_ids if sid not in dropped_ids]
+
+    def _handle_thinking_delta(self, e: ev.ThinkingDelta) -> bool:
+        now = self._clock()
+        self._finalize_text()
+        idx = self._find_index(self._active_thinking_id)
+        if idx is not None:
+            cur = self._items[idx]
+            if isinstance(cur, ThinkingItem) and not cur.done:
+                started = self._active_thinking_started if self._active_thinking_started is not None else now
+                text = cur.text + (e.text or "")
+                self._items[idx] = replace(
+                    cur,
+                    text=text,
+                    chars=cur.chars + len(e.text or ""),
+                    duration_s=max(0.0, now - started),
+                )
+                return True
+        if not e.text and not e.omitted:
+            return False
+        item_id = self._next_id("think")
+        self._active_thinking_id = item_id
+        self._active_thinking_started = now
+        self._attempt_stream_ids.append(item_id)
+        self._append_and_trim(
+            ThinkingItem(id=item_id, text=e.text or "", chars=len(e.text or ""), done=False, duration_s=0.0)
+        )
+        return True
+
+    def _handle_text_delta(self, e: ev.TextDelta) -> bool:
+        if not e.text:
+            return False
+        self._finalize_thinking()
+        idx = self._find_index(self._active_text_id)
+        if idx is not None:
+            cur = self._items[idx]
+            if isinstance(cur, TextItem) and not cur.done:
+                self._items[idx] = replace(cur, text=cur.text + e.text)
+                return True
+        item_id = self._next_id("text")
+        self._active_text_id = item_id
+        self._attempt_stream_ids.append(item_id)
+        self._append_and_trim(TextItem(id=item_id, text=e.text, done=False))
+        return True
+
+    def _handle_stream_restart(self) -> bool:
+        drop_ids = set(self._attempt_stream_ids)
+        if self._active_thinking_id is not None:
+            drop_ids.add(self._active_thinking_id)
+        if self._active_text_id is not None:
+            drop_ids.add(self._active_text_id)
+        changed = False
+        if drop_ids:
+            before = len(self._items)
+            self._items = [it for it in self._items if it.id not in drop_ids]
+            changed = len(self._items) != before
+        self._attempt_stream_ids.clear()
+        self._active_thinking_id = None
+        self._active_thinking_started = None
+        self._active_text_id = None
+        return changed
+
+    def _handle_tool_call(self, e: ev.ToolCall) -> bool:
+        self._finalize_open()
+        self._attempt_stream_ids.clear()
+        new_item = ToolItem(
+            id=self._next_id("tool"),
+            call_id=e.id,
+            name=e.name,
+            agent=e.agent,
+            args=dict(e.args or {}),
+            state="running",
+            content="",
+            is_error=False,
+            duration_s=None,
+        )
+        if e.name == "Read" and self._items:
+            prev = self._items[-1]
+            if isinstance(prev, ToolItem) and prev.name == "Read" and prev.state != "canceled":
+                if prev.coalesced:
+                    subs = (*prev.coalesced, new_item)
+                else:
+                    prev_sub = replace(prev, id=f"{prev.id}:0", coalesced=())
+                    subs = (prev_sub, new_item)
+                self._items[-1] = _aggregate_tool_group(prev, subs)
+                return True
+        self._append_and_trim(new_item)
+        return True
+
+    def _handle_tool_result(self, e: ev.ToolResult) -> bool:
+        state: ToolState = "error" if e.is_error else "success"
+        dur = float(e.duration_s) if e.duration_s is not None else None
+        for i in range(len(self._items) - 1, -1, -1):
+            item = self._items[i]
+            if not isinstance(item, ToolItem):
+                continue
+            if item.coalesced:
+                for j in range(len(item.coalesced) - 1, -1, -1):
+                    sub = item.coalesced[j]
+                    if sub.call_id == e.tool_call_id:
+                        updated_sub = replace(
+                            sub, state=state, content=e.content, is_error=bool(e.is_error), duration_s=dur
+                        )
+                        subs = (*item.coalesced[:j], updated_sub, *item.coalesced[j + 1:])
+                        self._items[i] = _aggregate_tool_group(item, subs)
+                        return True
+            elif item.call_id == e.tool_call_id:
+                self._items[i] = replace(
+                    item, state=state, content=e.content, is_error=bool(e.is_error), duration_s=dur
+                )
+                return True
+        return False
+
+    def _handle_subagent_spawned(self, e: ev.SubagentSpawned) -> bool:
+        self._finalize_open()
+        self._attempt_stream_ids.clear()
+        self._append_and_trim(
+            NestedAgentItem(
+                id=self._next_id("agent"),
+                name=e.name,
+                title=e.title or e.name,
+                description=e.label or e.description,
+                model=e.model,
+                background=bool(e.background),
+                status="running",
+                summary="",
+                label="",
+                result="",
+            )
+        )
+        return True
+
+    def _handle_subagent_finished(self, e: ev.SubagentFinished) -> bool:
+        status, label, summary = _nested_finish_summary(e)
+        for i in range(len(self._items) - 1, -1, -1):
+            item = self._items[i]
+            if isinstance(item, NestedAgentItem) and item.name == e.name:
+                result = e.result_preview if len(e.result_preview) >= len(item.result) else item.result
+                self._items[i] = replace(
+                    item,
+                    status=status,
+                    label=label,
+                    summary=summary,
+                    result=result,
+                    model=e.model or item.model,
+                    title=e.title or item.title,
+                    description=e.description or item.description,
+                )
+                return True
+        return False
+
+    def observe(self, e: Any) -> None:
+        with self._lock:
+            changed = False
+            if isinstance(e, ev.ThinkingDelta):
+                changed = self._handle_thinking_delta(e)
+            elif isinstance(e, ev.TextDelta):
+                changed = self._handle_text_delta(e)
+            elif isinstance(e, ev.StreamRestart):
+                changed = self._handle_stream_restart()
+            elif isinstance(e, ev.ToolCall):
+                changed = self._handle_tool_call(e)
+            elif isinstance(e, ev.ToolResult):
+                changed = self._handle_tool_result(e)
+            elif isinstance(e, ev.SubagentSpawned):
+                changed = self._handle_subagent_spawned(e)
+            elif isinstance(e, ev.SubagentFinished):
+                changed = self._handle_subagent_finished(e)
+            elif isinstance(e, ev.CompactionStarted):
+                self._append_and_trim(
+                    NoticeItem(
+                        id=self._next_id("notice"),
+                        kind="compaction",
+                        text=f"上下文壓縮中…（約 {_fmt_k(e.tokens_before)} tokens）",
+                    )
+                )
+                changed = True
+            elif isinstance(e, ev.CompactionDone):
+                detail = f"（{e.detail}）" if e.detail else ""
+                self._append_and_trim(
+                    NoticeItem(
+                        id=self._next_id("notice"),
+                        kind="compaction",
+                        text=f"壓縮 {_fmt_k(e.tokens_before)} → {_fmt_k(e.tokens_after)}{detail}",
+                    )
+                )
+                changed = True
+            elif isinstance(e, ev.PermissionRequest):
+                text = f"等待核准 {e.tool}：{e.reason}" if e.tool else f"等待核准：{e.reason}"
+                self._append_and_trim(
+                    NoticeItem(id=self._next_id("notice"), kind="permission", text=text)
+                )
+                changed = True
+            elif isinstance(e, (ev.TurnStart, ev.TurnEnd, ev.Done)):
+                changed = self._finalize_open()
+                self._attempt_stream_ids.clear()
+            if changed:
+                self._version += 1
+
+    def finish(self, status: str, stop_reason: str = "", final_result: str = "") -> None:
+        _ = status
+        with self._lock:
+            changed = self._finalize_open()
+            self._attempt_stream_ids.clear()
+            for i, item in enumerate(self._items):
+                if isinstance(item, ToolItem):
+                    updated, tool_changed = _cancel_tool_item(item)
+                    if tool_changed:
+                        self._items[i] = updated
+                        changed = True
+            if stop_reason and stop_reason != self._final_stop:
+                self._final_stop = stop_reason
+                changed = True
+            if final_result and final_result != self._final_result:
+                self._final_result = final_result
+                changed = True
+            if changed:
+                self._version += 1
+
+    def record_result(self, stop_reason: str, final_result: str) -> None:
+        with self._lock:
+            changed = False
+            if stop_reason != self._final_stop:
+                self._final_stop = stop_reason
+                changed = True
+            if final_result != self._final_result:
+                self._final_result = final_result
+                changed = True
+            if changed:
+                self._version += 1
+
+    def snapshot(self) -> TimelineSnapshot:
+        with self._lock:
+            return TimelineSnapshot(
+                items=tuple(self._items),
+                version=self._version,
+                dropped_count=self._dropped_count,
+                final_stop=self._final_stop,
+                final_result=self._final_result,
+            )
+
+
+__all__ = [
+    "MAX_TIMELINE_ITEMS",
+    "NestedAgentItem",
+    "NoticeItem",
+    "SubagentTimeline",
+    "TextItem",
+    "ThinkingItem",
+    "TimelineItem",
+    "TimelineSnapshot",
+    "ToolItem",
+]
