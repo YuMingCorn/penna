@@ -253,9 +253,12 @@ def _parse_engine_setting(where: str, ncfg: dict[str, Any], errors: list[str]) -
 def _parse_limit(where: str, raw: Any, errors: list[str]) -> int | None:
     if raw in (None, ""):
         return None
+    if isinstance(raw, bool) or (isinstance(raw, float) and not math.isfinite(raw)):
+        errors.append(f"{where}：max_concurrency 需要整數，收到 {raw!r}")
+        return None
     try:
         return max(1, int(raw))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         errors.append(f"{where}：max_concurrency 需要整數，收到 {raw!r}")
         return None
 
@@ -290,12 +293,12 @@ def _parse_timeout(where: str, raw: Any, errors: list[str]) -> float | None:
 def _parse_context_tokens(where: str, raw: Any, errors: list[str]) -> int:
     if raw in (None, ""):
         return 0
-    if isinstance(raw, bool):
+    if isinstance(raw, bool) or (isinstance(raw, float) and not math.isfinite(raw)):
         errors.append(f"{where}：context_tokens 需要整數，收到 {raw!r}；視為未設定")
         return 0
     try:
         return int(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         errors.append(f"{where}：context_tokens 需要整數，收到 {raw!r}；視為未設定")
         return 0
 

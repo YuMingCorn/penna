@@ -192,14 +192,19 @@ def snapshot_boundary(messages: list[dict[str, Any]]) -> int:
 def _first_unanswered_round(messages: list[dict[str, Any]]) -> int:
     """Index of the first assistant message in `messages` whose tool calls have no result inside `messages`
     (len(messages) when every call is answered)."""
-    open_at: dict[str, int] = {}
+    open_at: dict[str, list[int]] = {}
     for i, m in enumerate(messages):
         if m.get("role") == "assistant":
             for tc in m.get("tool_calls") or []:
-                open_at[str(tc.get("id") or "")] = i
+                open_at.setdefault(str(tc.get("id") or ""), []).append(i)
         elif m.get("role") == "tool":
-            open_at.pop(str(m.get("tool_call_id") or ""), None)
-    return min(open_at.values(), default=len(messages))
+            key = str(m.get("tool_call_id") or "")
+            rounds = open_at.get(key)
+            if rounds:
+                rounds.pop()
+                if not rounds:
+                    del open_at[key]
+    return min((rounds[0] for rounds in open_at.values()), default=len(messages))
 
 
 def prefix_hash(messages: list[dict[str, Any]], end: int) -> str:
@@ -296,8 +301,17 @@ def _shorten(item: str) -> str:
     """One message cut to its first line (at most 200 characters) and a pointer to the Transcript."""
     if SHORTENED_NOTE in item:
         return item
-    first_line = next((ln.strip() for ln in item.splitlines() if ln.strip()), "")[:200]
-    return item if item.strip() == first_line else f"{first_line} {SHORTENED_NOTE}"
+    stripped = item.strip()
+    first_raw = next((ln.strip() for ln in item.splitlines() if ln.strip()), "")
+    if stripped == first_raw and len(first_raw) <= 200:
+        return item
+    max_head = 200
+    if stripped == first_raw:
+        max_head = min(200, len(stripped) - len(SHORTENED_NOTE) - 1)
+        if max_head <= 0:
+            return item
+    first_line = first_raw[:max_head]
+    return f"{first_line} {SHORTENED_NOTE}"
 
 
 def join_user_messages(old: str, new: str, budget: int) -> str:

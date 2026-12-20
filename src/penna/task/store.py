@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import builtins
 import json
+import math
 import os
 import re
 import socket
@@ -255,8 +256,8 @@ class TaskStore:
             raise TaskError(f"任務檔格式錯誤 #{task_id}（必須是 JSON 物件）")
         fields = {k: v for k, v in data.items() if k in Task.__dataclass_fields__}
         raw_id = fields.get("id")
-        if not isinstance(raw_id, str) or not raw_id.strip():
-            raise TaskError(f"任務檔格式錯誤 #{task_id}（id 必須是非空字串）")
+        if not isinstance(raw_id, str) or not is_valid_task_id(raw_id):
+            raise TaskError(f"任務檔格式錯誤 #{task_id}（id 必須是合法任務 ID）")
         if not isinstance(fields.get("subject"), str):
             raise TaskError(f"任務檔格式錯誤 #{task_id}（subject 必須是字串）")
         for str_key in ("description", "activeForm", "status", "owner", "created_at", "updated_at"):
@@ -274,12 +275,15 @@ class TaskStore:
         for num_key in ("createdAt", "updatedAt"):
             if num_key in fields:
                 num = fields[num_key]
-                if isinstance(num, bool) or not isinstance(num, (int, float)):
-                    raise TaskError(f"任務檔格式錯誤 #{task_id}（{num_key} 必須是數值）")
-        if not fields.get("created_at") and isinstance(fields.get("createdAt"), (int, float)):
-            fields["created_at"] = _float_to_iso(float(fields["createdAt"]))
-        if not fields.get("updated_at") and isinstance(fields.get("updatedAt"), (int, float)):
-            fields["updated_at"] = _float_to_iso(float(fields["updatedAt"]))
+                if isinstance(num, bool) or not isinstance(num, (int, float)) or not math.isfinite(num):
+                    raise TaskError(f"任務檔格式錯誤 #{task_id}（{num_key} 必須是有限數值）")
+        try:
+            if not fields.get("created_at") and isinstance(fields.get("createdAt"), (int, float)):
+                fields["created_at"] = _float_to_iso(float(fields["createdAt"]))
+            if not fields.get("updated_at") and isinstance(fields.get("updatedAt"), (int, float)):
+                fields["updated_at"] = _float_to_iso(float(fields["updatedAt"]))
+        except (ValueError, OverflowError, OSError) as exc:
+            raise TaskError(f"任務檔格式錯誤 #{task_id}（時間戳記無效：{exc}）") from exc
         if not isinstance(fields.get("metadata", {}), dict):   # 舊檔沒有 metadata；壞掉的值當成空的
             fields["metadata"] = {}
         try:
@@ -296,7 +300,7 @@ class TaskStore:
                 tasks.append(self._read(p.stem))
             except (TaskError, json.JSONDecodeError, TypeError):
                 continue
-        return sorted(tasks, key=lambda t: int(t.id) if t.id.isdigit() else 10**9)
+        return sorted(tasks, key=lambda t: int(t.id) if (t.id.isascii() and t.id.isdigit()) else 10**9)
 
     def _status(self, task_id: str) -> str:
         try:
@@ -306,7 +310,7 @@ class TaskStore:
 
     def _next_id(self) -> str:
         p = self.root / ".next_id"
-        highest = max([int(t.id) for t in self._all() if t.id.isdigit()] or [0])
+        highest = max([int(t.id) for t in self._all() if t.id.isascii() and t.id.isdigit()] or [0])
         try:
             recorded = int(p.read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -374,10 +378,11 @@ class TaskStore:
         new_blocked = list(dict.fromkeys(new_blocked + [str(b).lstrip("#") for b in add_blocked_by or []]))
         self._check_graph(t.id, new_blocked, tasks)
         effective_status = status if status is not None else old
-        if effective_status == "in_progress":
+        if effective_status in ("in_progress", "completed"):
             open_ = _open_blockers(new_blocked, tasks)
             if open_:
-                raise TaskError(f"任務 #{t.id} 正在進行中，不能加入未完成的前置 #{', #'.join(open_)}")
+                label = "正在進行中" if effective_status == "in_progress" else "已完成"
+                raise TaskError(f"任務 #{t.id} {label}，不能加入未完成的前置 #{', #'.join(open_)}")
         t.blockedBy = new_blocked
 
     def _check_live_claim_conflict(

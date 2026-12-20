@@ -778,7 +778,7 @@ class TaskStoreDAGStateMachine(RuleBasedStateMachine):
             target_id: list(dict.fromkeys([*t.blockedBy, blocker_id])),
         })
         open_blocker = tasks[blocker_id].status not in TERMINAL_STATUSES
-        if would_cycle or (t.status == "in_progress" and open_blocker):
+        if would_cycle or (t.status in ("in_progress", "completed") and open_blocker):
             with pytest.raises(TaskError):
                 self.store.update(target_id, add_blocked_by=[blocker_id])
         else:
