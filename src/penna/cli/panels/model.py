@@ -1350,21 +1350,32 @@ class NodeForm:
                 text, style = f"{cur:,} tokens", ""
             else:
                 text, style = slider_value_label(spec, cur), ""
-            return [(style + (" bold" if on else ""), fit(text, width))]
-        if key == "slots":
+        elif key == "slots":
             if cur is None:
                 hint = f"（探測：{caps.probed_slots}）" if caps.probed_slots else ""
-                return [(DIM + (" bold" if on else ""), fit(f"auto{hint}", width))]
-            return [(("bold" if on else ""), fit(str(cur), width))]
-        if cur is None:
+                text, style = f"auto{hint}", DIM
+            else:
+                text, style = str(cur), ""
+        elif cur is None:
             if key in caps.server_defaults:
                 text = f"auto（伺服器預設：{_fmt_default(caps.server_defaults[key])}）"
             else:
                 text = "auto"
-            return [(DIM + (" bold" if on else ""), fit(text, width))]
-        fmt = _format_tokens_short if key == "max_tokens" else None
-        text = slider_value_label(spec, cur, format_custom=fmt)
-        return [(("bold" if on else ""), fit(text, width))]
+            style = DIM
+        else:
+            fmt = _format_tokens_short if key == "max_tokens" else None
+            text, style = slider_value_label(spec, cur, format_custom=fmt), ""
+        style_str = (style + (" bold" if on else "")).strip()
+        is_custom_ctx = key == "context_tokens" and self.draft.custom_ctx
+        if spec.show_bar and not is_custom_ctx:
+            return SliderControl(spec, slider_index(spec, cur)).render(
+                width,
+                active=False,
+                label_override=text,
+                style_override=style_str,
+                track_width=10,
+            )
+        return [(style_str, fit(text, width))]
 
     def _choices(self, key: str, width: int, on: bool) -> Fragments:
         picking = on and self.picking_choice is not None and self.picking_choice[0] == key

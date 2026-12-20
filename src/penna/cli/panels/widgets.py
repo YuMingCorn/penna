@@ -7,8 +7,10 @@ depends only on stdlib, `common`, `slider`, and `theme`.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal
+
+from prompt_toolkit.buffer import Buffer
 
 from ..slider import SliderSpec, render_slider_bar, slider_value_label, step_slider
 from ..theme import current_theme
@@ -205,12 +207,26 @@ def render_slider_fragments(
     padded: bool = False,
     accent: str | None = None,
     track_width: int = 12,
+    active: bool = True,
+    label_override: str | None = None,
+    style_override: str | None = None,
 ) -> Fragments:
-    """Render an active Stepped Slider track fitted to `width` cells."""
+    """Render a Stepped Slider track fitted to `width` cells."""
     acc = current_theme().accent if accent is None else accent
-    bar = render_slider_bar(spec, index, track_width=track_width)
+    bar = render_slider_bar(
+        spec,
+        index,
+        track_width=track_width,
+        active=active,
+        label_override=label_override,
+    )
     text = f" {bar} " if padded else bar
-    style = f"reverse bold fg:{acc}" if reverse else f"bold fg:{acc}"
+    if style_override is not None:
+        style = style_override
+    elif not active:
+        style = ""
+    else:
+        style = f"reverse bold fg:{acc}" if reverse else f"bold fg:{acc}"
     return [(style, fit(text, width))]
 
 
@@ -235,6 +251,9 @@ class SliderControl:
         padded: bool = False,
         accent: str | None = None,
         track_width: int = 12,
+        active: bool = True,
+        label_override: str | None = None,
+        style_override: str | None = None,
     ) -> Fragments:
         return render_slider_fragments(
             self.spec,
@@ -244,4 +263,82 @@ class SliderControl:
             padded=padded,
             accent=accent,
             track_width=track_width,
+            active=active,
+            label_override=label_override,
+            style_override=style_override,
         )
+
+
+@dataclass
+class SliderPromptPanel:
+    """Standalone fullscreen horizontal Stepped Slider prompt (e.g. for `/effort`)."""
+
+    title: str
+    spec: SliderSpec
+    index: int
+    subtitle: str = ""
+    closed: bool = False
+    editing: bool = False
+    confirmed: bool = False
+    field: Buffer = field(default_factory=lambda: Buffer(multiline=False), repr=False)
+
+    def __post_init__(self) -> None:
+        self.index = max(0, min(len(self.spec.stops) - 1, self.index))
+
+    @property
+    def selected_value(self) -> Any:
+        return self.spec.stops[self.index]
+
+    def render(self, width: int, height: int) -> Fragments:
+        accent = current_theme().accent
+        width = max(24, width)
+        inner_w = max(16, width - 4)
+        track_w = min(24, max(12, width // 3))
+        subtitle_frags: Fragments | None = [(MUTED, f" {self.subtitle}")] if self.subtitle else None
+        body_h = max(4, height - (4 if subtitle_frags is not None else 3))
+        track_line: Fragments = [("", "  ")]
+        track_line.extend(
+            SliderControl(self.spec, self.index).render(
+                inner_w, reverse=True, padded=True, track_width=track_w,
+            )
+        )
+        pills_line: Fragments = [("", "  ")]
+        pills_line.extend(
+            OptionPicker(self.spec.labels, self.index).render_pills(
+                inner_w, picking=False, truncate=False,
+            )
+        )
+        body: list[Fragments] = [
+            [],
+            track_line,
+            [],
+            pills_line,
+        ]
+        return render_panel_frame(
+            [(f"bold fg:{accent}", f" {self.title} ")],
+            body,
+            [(DIM, " ←/→ 或 h/l 調整 · Home/End 首尾 · Enter 確認 · Esc/q 取消")],
+            width,
+            body_h,
+            subtitle=subtitle_frags,
+        )
+
+    def handle(self, key: str) -> None:
+        action, nxt = SliderControl(self.spec, self.index).step(key)
+        if action == "cancel":
+            self.confirmed = False
+            self.closed = True
+        elif action == "move":
+            self.index = nxt
+        elif action == "confirm":
+            self.confirmed = True
+            self.closed = True
+
+    def insert(self, text: str, *, pasted: bool = False) -> None:
+        if pasted or not text:
+            return
+        if text == "q":
+            self.confirmed = False
+            self.closed = True
+        elif text in ("h", "l", "g", "G"):
+            self.handle({"h": "left", "l": "right", "g": "home", "G": "end"}[text])

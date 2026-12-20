@@ -2,10 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
+
+import pytest
+
+from penna.cli.panels.activity import ActivityPanel
 from penna.cli.panels.common import MUTED, cwidth
+from penna.cli.panels.memory import MemoryPanel, MemorySnapshot, MemoryStatusSummary
+from penna.cli.panels.model import NodeForm, blank_node_draft
+from penna.cli.panels.panel import SettingsPanel
+from penna.cli.panels.plugins import PluginsPanel
 from penna.cli.panels.widgets import (
     OptionPicker,
     SliderControl,
+    SliderPromptPanel,
     render_option_pills,
     render_panel_frame,
     render_slider_fragments,
@@ -14,6 +24,7 @@ from penna.cli.panels.widgets import (
     step_slider_key,
 )
 from penna.cli.slider import numeric_slider, preset_slider
+from tests.helpers.screen import dispatch_screen_key, dummy_screen
 
 
 def _text(frags: list[tuple[str, str]]) -> str:
@@ -122,3 +133,115 @@ def test_slider_control_clamping_keys_and_render():
 
     no_bar = preset_slider(((None, "auto"), (1, "1")), show_bar=False)
     assert "◀ auto ▶" in _text(SliderControl(no_bar, 0).render(20))
+
+    inactive = SliderControl(spec, 1).render(
+        20, active=False, label_override="mid", style_override="fg:#888888", track_width=6,
+    )
+    assert inactive[0][0] == "fg:#888888"
+    assert "●" in inactive[0][1]
+    assert "mid" in inactive[0][1]
+    assert "◀" not in inactive[0][1]
+    assert "▶" not in inactive[0][1]
+
+
+def test_slider_prompt_panel_render_and_keys():
+    spec = preset_slider((("default", "default"), ("low", "low"), ("medium", "medium"), ("high", "high")))
+    panel = SliderPromptPanel(title="Effort", spec=spec, index=1, subtitle="model: test")
+    rendered = _text(panel.render(80, 10))
+    lines = rendered.split("\n")
+    assert "Effort" in lines[0]
+    assert "model: test" in lines[1]
+    track_line = next(ln for ln in lines if "●" in ln)
+    assert "◀" in track_line and "▶" in track_line
+    scale_line = next(ln for ln in lines if "default" in ln and "low" in ln and "medium" in ln and "high" in ln)
+    assert scale_line.index("default") < scale_line.index("low") < scale_line.index("medium") < scale_line.index("high")
+
+    panel.handle("right")
+    assert panel.selected_value == "medium"
+    panel.insert("l")
+    assert panel.selected_value == "high"
+    panel.insert("h")
+    assert panel.selected_value == "medium"
+    panel.insert("g")
+    assert panel.selected_value == "default"
+    panel.insert("G")
+    assert panel.selected_value == "high"
+    panel.handle("left")
+    assert panel.selected_value == "medium"
+    panel.insert("ignored", pasted=True)
+    assert panel.selected_value == "medium"
+    assert not panel.closed
+
+    panel.handle("enter")
+    assert panel.closed is True
+    assert panel.confirmed is True
+    assert panel.selected_value == "medium"
+
+    panel_esc = SliderPromptPanel(title="Effort", spec=spec, index=2)
+    panel_esc.handle("escape")
+    assert panel_esc.closed is True
+    assert panel_esc.confirmed is False
+
+    panel_q = SliderPromptPanel(title="Effort", spec=spec, index=2)
+    panel_q.insert("q")
+    assert panel_q.closed is True
+    assert panel_q.confirmed is False
+
+
+@pytest.mark.asyncio
+async def test_slider_prompt_panel_opens_in_real_fullscreen() -> None:
+    screen = dummy_screen(cols=80, rows=24)
+    spec = preset_slider((("default", "default"), ("low", "low"), ("high", "high")), show_bar=True)
+    panel = SliderPromptPanel(title="Effort", spec=spec, index=0)
+
+    task = asyncio.create_task(screen.open_panel(panel))
+    await asyncio.sleep(0)
+    assert screen.panel is panel
+    dispatch_screen_key(screen, "right")
+    dispatch_screen_key(screen, "enter")
+    opened = await asyncio.wait_for(task, timeout=2.0)
+
+    assert opened is True
+    assert screen.panel is None
+    assert panel.confirmed is True
+    assert panel.selected_value == "low"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "make_panel",
+    [
+        pytest.param(
+            lambda: SettingsPanel(tab="Config", views={}, rows=lambda: [], on_set=lambda k, v, s: (True, "ok")),
+            id="SettingsPanel",
+        ),
+        pytest.param(lambda: NodeForm(blank_node_draft()), id="NodeForm"),
+        pytest.param(lambda: ActivityPanel(fetch_items=lambda: []), id="ActivityPanel"),
+        pytest.param(lambda: PluginsPanel(fetch_discovery=lambda: []), id="PluginsPanel"),
+        pytest.param(
+            lambda: MemoryPanel(fetch_snapshot=lambda: MemorySnapshot(status=MemoryStatusSummary(), entries=())),
+            id="MemoryPanel",
+        ),
+        pytest.param(
+            lambda: SliderPromptPanel(
+                title="Effort",
+                spec=preset_slider((("low", "low"), ("high", "high")), show_bar=True),
+                index=0,
+            ),
+            id="SliderPromptPanel",
+        ),
+    ],
+)
+async def test_all_modal_panels_satisfy_fullscreen_open_panel_contract(make_panel) -> None:
+    screen = dummy_screen(cols=80, rows=24)
+    panel = make_panel()
+
+    task = asyncio.create_task(screen.open_panel(panel))
+    await asyncio.sleep(0)
+    assert screen.panel is panel
+    rendered = panel.render(80, 24)
+    assert rendered and _text(rendered).strip()
+
+    dispatch_screen_key(screen, "escape")
+    assert await asyncio.wait_for(task, timeout=2.0) is True
+    assert screen.panel is None

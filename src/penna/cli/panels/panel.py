@@ -1169,7 +1169,16 @@ class SettingsPanel:
             else:
                 base_style = DIM if read_only else _value_style(r)
                 value_style = (base_style + (" bold" if on else "")).strip()
-                line.append((value_style, fit(_display(r), value_w)))
+                if r.slider is not None and r.slider.show_bar:
+                    line += SliderControl(r.slider, slider_index(r.slider, r.current)).render(
+                        value_w,
+                        active=False,
+                        label_override=_display(r),
+                        style_override=value_style,
+                        track_width=10,
+                    )
+                else:
+                    line.append((value_style, fit(_display(r), value_w)))
             scope_cell = READ_ONLY_USER_SCOPE if read_only else r.scope
             line.append((DIM, " " + fit(scope_cell, scope_w)))
             out.append(line)

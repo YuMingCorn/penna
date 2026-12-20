@@ -151,22 +151,31 @@ def step_slider(spec: SliderSpec, index: int, delta: int) -> int:
     return max(0, min(len(spec.stops) - 1, index + delta))
 
 
-def render_slider_bar(spec: SliderSpec, index: int, *, track_width: int = 12) -> str:
+def render_slider_bar(
+    spec: SliderSpec,
+    index: int,
+    *,
+    track_width: int = 12,
+    active: bool = True,
+    label_override: str | None = None,
+) -> str:
     """Render a compact visual stepped track plus the active stop label."""
     idx = max(0, min(len(spec.stops) - 1, index))
-    label = spec.labels[idx]
+    label = spec.labels[idx] if label_override is None else label_override
     if not spec.show_bar:
-        return f"◀ {label} ▶"
+        return f"◀ {label} ▶" if active else label
     bar_stops = [i for i, s in enumerate(spec.stops) if s is not CUSTOM_SENTINEL]
     if idx not in bar_stops or len(bar_stops) <= 1:
-        return f"◀ {label} ▶"
+        return f"◀ {label} ▶" if active else label
     pos = bar_stops.index(idx)
     span = len(bar_stops) - 1
     w = max(4, track_width)
     knob = round(pos * (w - 1) / span)
     filled = "━" * knob
     rest = "─" * (w - 1 - knob)
-    return f"◀ {filled}●{rest} ▶ {label}"
+    if active:
+        return f"◀ {filled}●{rest} ▶ {label}"
+    return f"{filled}●{rest} {label}"
 
 
 def slider_value_label(

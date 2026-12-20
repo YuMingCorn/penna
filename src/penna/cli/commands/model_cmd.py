@@ -4,6 +4,8 @@ from rich.text import Text
 from ...context.config import LOCAL_PROVIDER, mask_url_password
 from ...context.settings import save_local_routing
 from ...model.pool import ModelNodeConfig, NoModelConfiguredError, VALID_ROLES, parse_tier_hint
+from ..panels.widgets import SliderPromptPanel
+from ..slider import preset_slider, slider_index
 from ..tui_state import Choice
 from ..views import model_effort_levels
 from .model_ops import (
@@ -25,6 +27,7 @@ from .registry import (
     App,
     MODEL_SCOPE_DEFAULT,
     Result,
+    active_screen,
     ask,
     can_prompt,
     scope_path,
@@ -208,19 +211,34 @@ async def cmd_effort(app: App, args: str) -> Result | None:
     current = getattr(app.cfg, "effort", None)
     want = args.strip().lower()
     if not want:
-        if can_prompt(app):
-            choices = [Choice("default", "default", "回復 provider 預設", value="default")]
-            choices.extend(Choice(lv, lv, value=lv) for lv in levels)
-            default_choice = current if current in levels else "default"
-            want = (await ask(app.input_layer.ask_choice, "選擇模型推論程度：", choices,
-                               default=default_choice)).lower()
-            if not want:
+        opener = getattr(app.input_layer, "open_panel", None) or getattr(active_screen(app), "open_panel", None)
+        if opener is not None and (can_prompt(app) or getattr(app, "screen", None) is not None):
+            spec = preset_slider((("default", "default"), *((lv, lv) for lv in levels)), show_bar=True)
+            start_val = current if current in levels else "default"
+            panel = SliderPromptPanel(
+                title="模型推論程度 (/effort)",
+                spec=spec,
+                index=slider_index(spec, start_val),
+                subtitle=f"模型：{getattr(model, 'name', '') or '目前模型'}",
+            )
+            if await opener(panel):
+                if not panel.confirmed:
+                    return Result()
+                want = str(panel.selected_value).lower()
+        if not want:
+            if can_prompt(app):
+                choices = [Choice("default", "default", "回復 provider 預設", value="default")]
+                choices.extend(Choice(lv, lv, value=lv) for lv in levels)
+                default_choice = current if current in levels else "default"
+                want = (await ask(app.input_layer.ask_choice, "選擇模型推論程度：", choices,
+                                   default=default_choice)).lower()
+                if not want:
+                    return Result()
+            else:
+                shown = current or "預設"
+                c.print(f"目前推論程度：{shown}")
+                c.print(Text(f"支援的程度：{', '.join(levels)}（或 default 回復預設）", style="dim"))
                 return Result()
-        else:
-            shown = current or "預設"
-            c.print(f"目前推論程度：{shown}")
-            c.print(Text(f"支援的程度：{', '.join(levels)}（或 default 回復預設）", style="dim"))
-            return Result()
     if want in ("default", "auto", "reset"):
         apply_and_record(app, "effort", None, "local", "/effort")
         c.print(Text("推論程度已回復為預設（由模型／provider 自行決定）。", style="green"))

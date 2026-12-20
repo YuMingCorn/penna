@@ -4,13 +4,37 @@ without depending on that file (a deleted test file must not break an importer).
 from __future__ import annotations
 
 import asyncio
+import weakref
 from pathlib import Path
+from types import SimpleNamespace
 
+from prompt_toolkit.application.current import set_app
 from prompt_toolkit.input import create_pipe_input
+from prompt_toolkit.key_binding.key_bindings import _parse_key
+from prompt_toolkit.key_binding.key_processor import KeyPress, KeyPressEvent
 from prompt_toolkit.output import DummyOutput
 
 from penna.cli.input_layer import InputRouter
 from penna.cli.screen import FullScreen
+
+
+def dummy_screen(*, cols: int = 80, rows: int = 24) -> FullScreen:
+    out = DummyOutput()
+    out.get_size = lambda: SimpleNamespace(columns=cols, rows=rows)
+    return FullScreen(output=out, mouse=False)
+
+
+def dispatch_screen_key(screen: FullScreen, key: str) -> None:
+    """Dispatch a key through ``screen.app.key_bindings`` honoring priority and filters."""
+    pt_key = _parse_key(key)
+    kp = KeyPress(pt_key, key if len(key) == 1 else "")
+    with set_app(screen.app):
+        for binding in reversed(screen.app.key_bindings.get_bindings_for_keys((pt_key,))):
+            if binding.filter():
+                event = KeyPressEvent(weakref.ref(screen.app.key_processor), None, [kp], [], False)
+                binding.handler(event)
+                return
+    raise AssertionError(f"No active binding for key {key!r}")
 
 
 def plain(rows) -> list[str]:

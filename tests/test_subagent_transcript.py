@@ -2,21 +2,18 @@
 
 from __future__ import annotations
 
-import threading
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
-from prompt_toolkit.key_binding import KeyBindings
-from prompt_toolkit.output import DummyOutput
 from rich.console import Console
 
 from penna.config.defaults import int_constant
 from penna.cli.panels.activity import ActivityItem, ActivityPanel
-from penna.cli.panels.panel import add_panel_bindings
 from penna.cli.render import Renderer
-from penna.cli.screen import FullScreen
 from penna.cli.render.subagent import render_subagent_detail_lines
+from tests.helpers.screen import dispatch_screen_key, dummy_screen
 from penna.runtime import events as ev
 from penna.runtime.agent import Agent, RuntimeServices
 from penna.runtime.agent_registry import DONE, RUNNING, AgentRegistry
@@ -42,10 +39,7 @@ def _has_nonempty_style(frags: list[tuple[str, str]]) -> bool:
     return any(bool(style.strip()) and bool(text.strip()) for style, text in frags)
 
 
-def _dummy_screen(*, cols: int = 100, rows: int = 30) -> FullScreen:
-    out = DummyOutput()
-    out.get_size = lambda: SimpleNamespace(columns=cols, rows=rows)
-    return FullScreen(output=out, mouse=False)
+_dummy_screen = dummy_screen
 
 
 def test_timeline_thinking_and_text_coalescing_and_finalization():
@@ -197,33 +191,25 @@ def test_timeline_finish_cancels_running_tools_and_keeps_full_result():
 
 def test_timeline_thread_safe_observe_and_snapshot():
     tl = SubagentTimeline()
-    errors: list[BaseException] = []
 
     def writer() -> None:
-        try:
-            for i in range(150):
-                tl.observe(ev.ToolCall(id=f"t{i}", name="Bash", args={"command": f"echo {i}"}))
-                tl.observe(ev.ToolResult(tool_call_id=f"t{i}", name="Bash", content="ok"))
-        except BaseException as exc:  # noqa: BLE001
-            errors.append(exc)
+        for i in range(150):
+            tl.observe(ev.ToolCall(id=f"t{i}", name="Bash", args={"command": f"echo {i}"}))
+            tl.observe(ev.ToolResult(tool_call_id=f"t{i}", name="Bash", content="ok"))
 
     def reader() -> None:
-        try:
-            prev_v = -1
-            for _ in range(150):
-                snap = tl.snapshot()
-                assert snap.version >= prev_v
-                prev_v = snap.version
-                assert len(snap.items) <= MAX_TIMELINE_ITEMS
-        except BaseException as exc:  # noqa: BLE001
-            errors.append(exc)
+        prev_v = -1
+        for _ in range(150):
+            snap = tl.snapshot()
+            assert snap.version >= prev_v
+            prev_v = snap.version
+            assert len(snap.items) <= MAX_TIMELINE_ITEMS
 
-    threads = [threading.Thread(target=writer), threading.Thread(target=reader)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join(timeout=10)
-    assert errors == []
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(writer)
+        f2 = pool.submit(reader)
+        f1.result(timeout=10)
+        f2.result(timeout=10)
 
 
 def test_bg_tool_context_forwards_nested_subagent_events_to_parent_timeline(tmp_path: Path):
@@ -356,26 +342,32 @@ def test_render_subagent_detail_reuses_spill_cache(tmp_path: Path):
     Path(first_path).unlink(missing_ok=True)
 
 
-def test_add_panel_bindings_routes_ctrl_o_to_panel_handle():
-    kb = KeyBindings()
-    seen: list[str] = []
+@pytest.mark.asyncio
+async def test_add_panel_bindings_routes_ctrl_o_to_panel_handle():
+    tl = SubagentTimeline()
+    tl.observe(ev.ToolCall(id="r1", name="Read", args={"file_path": "secret.py"}))
+    tl.observe(ev.ToolResult(tool_call_id="r1", name="Read", content="1\tSECRET_READ_LINE\n", duration_s=0.1))
+    items = [ActivityItem(id="sub1", kind="agent", title="Explore", status=DONE)]
+    panel = ActivityPanel(
+        fetch_items=lambda: items,
+        fetch_timeline=lambda _id: tl.snapshot(),
+        initial_id="sub1",
+        initial_subview="detail",
+    )
+    screen = dummy_screen(cols=100, rows=30)
 
-    class _StubPanel:
-        editing = False
-        closed = False
+    task = asyncio.create_task(screen.open_panel(panel))
+    await asyncio.sleep(0)
+    assert screen.panel is panel
+    assert "SECRET_READ_LINE" not in _flat_text(panel.render(100, 30))
 
-        def handle(self, key: str) -> None:
-            seen.append(key)
+    dispatch_screen_key(screen, "c-o")
+    assert "SECRET_READ_LINE" in _flat_text(panel.render(100, 30))
 
-        def insert(self, text: str, *, pasted: bool = False) -> None:
-            seen.append(f"ins:{text}")
-
-    panel = _StubPanel()
-    add_panel_bindings(kb, lambda: panel, lambda _event: None)
-    co_bindings = [b for b in kb.bindings if b.keys == ("c-o",)]
-    assert co_bindings, "c-o must be registered in add_panel_bindings"
-    co_bindings[-1].handler(SimpleNamespace())
-    assert seen == ["c-o"]
+    dispatch_screen_key(screen, "escape")
+    dispatch_screen_key(screen, "escape")
+    assert await asyncio.wait_for(task, timeout=2.0) is True
+    assert screen.panel is None
 
 
 def test_inline_agent_card_expands_background_subagent_from_timeline_with_full_report():

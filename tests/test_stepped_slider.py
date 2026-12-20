@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from penna.cli.commands.model_cmd import cmd_effort
 from penna.cli.commands.settings_cmd import CONFIG_SLIDERS, config_rows
+from penna.cli.input_layer import InputRouter
+from penna.cli.panels.model import NodeDraft, NodeForm
 from penna.cli.panels.panel import ConfigRow, HINT_SLIDER, SettingsPanel
+from penna.cli.panels.widgets import SliderPromptPanel
 from penna.cli.slider import (
     CUSTOM_SENTINEL,
     numeric_slider,
@@ -19,6 +24,8 @@ from penna.cli.slider import (
     step_slider,
 )
 from penna.context.config import CONFIG_SPECS
+from tests.fake import FakeModel
+from tests.helpers.screen import dispatch_screen_key, dummy_screen
 from tests.helpers.state_and_config import make_app
 
 
@@ -92,12 +99,19 @@ def test_render_slider_bar_variants() -> None:
     num = numeric_slider(0, 10, 5)
     assert render_slider_bar(num, 0) == "◀ ●─────────── ▶ 0"
     assert render_slider_bar(num, 2) == "◀ ━━━━━━━━━━━● ▶ 10"
+    assert render_slider_bar(num, 0, active=False) == "●─────────── 0"
+    assert render_slider_bar(num, 2, active=False, label_override="max") == "━━━━━━━━━━━● max"
+    assert render_slider_bar(num, 1, track_width=6, active=False) == "━━●─── 5"
 
     no_bar = preset_slider((("x", "甲"), ("y", "乙")), show_bar=False)
     assert render_slider_bar(no_bar, 1) == "◀ 乙 ▶"
+    assert render_slider_bar(no_bar, 1, active=False) == "乙"
+    assert render_slider_bar(no_bar, 1, active=False, label_override="自訂乙") == "自訂乙"
 
     with_custom = preset_slider(((10, "10"), (20, "20")), allow_custom=True)
     assert render_slider_bar(with_custom, 2) == "◀ 自訂… ▶"
+    assert render_slider_bar(with_custom, 2, active=False) == "自訂…"
+    assert render_slider_bar(with_custom, 2, active=False, label_override="200k tokens") == "200k tokens"
 
 
 def test_settings_panel_slider_commit_and_cancel() -> None:
@@ -117,8 +131,13 @@ def test_settings_panel_slider_commit_and_cancel() -> None:
     panel = _make_panel(rows, commits)
     panel.handle("down")
 
-    # Inactive row displays slider_value_label
-    assert "折疊" in _plain(panel.render(80, 10))
+    # Inactive row displays horizontal stepped bar without ◀/▶ arrows
+    rendered_inactive = _plain(panel.render(80, 10))
+    assert "●" in rendered_inactive
+    assert ("━" in rendered_inactive or "─" in rendered_inactive)
+    assert "◀" not in rendered_inactive
+    assert "▶" not in rendered_inactive
+    assert "折疊" in rendered_inactive
 
     # Enter -> right -> right -> Enter commits "full"
     panel.handle("enter")
@@ -212,3 +231,94 @@ def test_all_audited_config_rows_use_constrained_controls(tmp_path: Path) -> Non
             if stop is CUSTOM_SENTINEL:
                 continue
             cs.coerce(stop)
+
+
+def test_node_form_inactive_slider_rows_show_horizontal_bar() -> None:
+    draft = NodeDraft(
+        name="local",
+        provider="openai",
+        base_url="http://127.0.0.1:8080/v1",
+        context_tokens=128 * 1024,
+        custom_ctx=False,
+        temperature=1.0,
+        decoding_expanded=True,
+    )
+    form = NodeForm(draft)
+    screen = _plain(form.render(100, 32))
+    lines = screen.split("\n")
+    ctx_line = next(ln for ln in lines if "context_tokens" in ln)
+    temp_line = next(ln for ln in lines if "temperature" in ln)
+    for ln in (ctx_line, temp_line):
+        assert "●" in ln
+        assert "━" in ln or "─" in ln
+        assert "◀" not in ln
+        assert "▶" not in ln
+    assert "128k" in ctx_line
+    assert "1" in temp_line
+
+    # custom_ctx skips the track and displays only the custom token count
+    custom_draft = NodeDraft(
+        name="local",
+        provider="openai",
+        base_url="http://127.0.0.1:8080/v1",
+        context_tokens=200_000,
+        custom_ctx=True,
+    )
+    custom_screen = _plain(NodeForm(custom_draft).render(100, 24))
+    custom_ctx_line = next(ln for ln in custom_screen.split("\n") if "context_tokens" in ln)
+    assert "200,000 tokens" in custom_ctx_line
+    assert "●" not in custom_ctx_line
+
+
+class _EffortFakeModel(FakeModel):
+    temperature = 0.0
+
+    def effort_levels(self) -> tuple[str, ...]:
+        return ("low", "medium", "high")
+
+
+@pytest.mark.asyncio
+async def test_cmd_effort_opens_slider_prompt_panel_and_applies_selection(tmp_path: Path) -> None:
+    app = make_app(tmp_path, model=_EffortFakeModel())
+    app.cfg.effort = "low"
+    screen = dummy_screen(cols=80, rows=24)
+    router = InputRouter(app.console)
+    router.attach_screen(screen)
+    app.screen = screen
+    app.input_layer = router
+
+    task = asyncio.create_task(cmd_effort(app, ""))
+    await asyncio.sleep(0)
+    assert isinstance(screen.panel, SliderPromptPanel)
+    rendered = _plain(screen.panel.render(80, 12))
+    assert "low" in rendered and "high" in rendered
+    dispatch_screen_key(screen, "right")
+    dispatch_screen_key(screen, "right")
+    dispatch_screen_key(screen, "enter")
+    res = await asyncio.wait_for(task, timeout=2.0)
+    assert res is not None and not res.error
+    assert app.cfg.effort == "high"
+    assert screen.panel is None
+
+    # Cancelling via Escape closes the panel without changing effort or falling back to ask_choice
+    task_cancel = asyncio.create_task(cmd_effort(app, ""))
+    await asyncio.sleep(0)
+    assert isinstance(screen.panel, SliderPromptPanel)
+    dispatch_screen_key(screen, "escape")
+    res_cancel = await asyncio.wait_for(task_cancel, timeout=2.0)
+    assert res_cancel is not None and not res_cancel.error
+    assert app.cfg.effort == "high"
+    assert screen.panel is None
+
+    # Non-fullscreen fallback prints current effort and supported levels cleanly
+    app.screen = None
+    app.input_layer = InputRouter(app.console, force_fallback=True)
+    buf = app.console.file
+    buf.seek(0)
+    buf.truncate()
+    res_fallback = await cmd_effort(app, "")
+    assert res_fallback is not None and not res_fallback.error
+    assert app.cfg.effort == "high"
+    out = buf.getvalue()
+    assert "high" in out
+    assert "low" in out and "medium" in out
