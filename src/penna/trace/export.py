@@ -15,91 +15,27 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import re
 import sys
 from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any, Literal
 
-from penna.config.primitives import (
-    SECRET_NAME_PATTERN,
-    env_copy,
-    is_placeholder_api_key,
+from penna.trace._redaction import (
+    env_known_secrets as _env_known_secrets,
 )
-from penna.utils.redact import MIN_LITERAL_SECRET_CHARS, redact_secrets
+from penna.trace._redaction import (
+    redact_value,
+)
+from penna.trace._redaction import (
+    safe_trace_path as _safe_path,
+)
+from penna.trace._redaction import (
+    valid_sha as _valid_sha,
+)
 
 ExportFormat = Literal["sft", "atif"]
 _EXPORT_FORMATS = ("sft", "atif")
-_SHA_RE = re.compile(r"^[0-9a-fA-F]{8,64}$")
 _TITO_KEYS = ("prompt_token_ids", "completion_token_ids", "logprobs")
-
-
-def _valid_sha(raw: Any) -> str:
-    if not isinstance(raw, str) or not _SHA_RE.fullmatch(raw):
-        raise ValueError(f"invalid trace sha: {raw!r}")
-    return raw
-
-
-def _safe_path(root: Path, rel: str) -> Path:
-    root_resolved = root.resolve()
-    target = (root_resolved / rel).resolve()
-    if not target.is_relative_to(root_resolved):
-        raise ValueError(f"trace path escapes root: {rel!r}")
-    return target
-
-
-def _env_known_secrets() -> tuple[str, ...]:
-    secrets: list[str] = []
-    for key, val in env_copy().items():
-        if not SECRET_NAME_PATTERN.search(key):
-            continue
-        cleaned = val.strip()
-        if len(cleaned) >= MIN_LITERAL_SECRET_CHARS and not is_placeholder_api_key(cleaned):
-            secrets.append(cleaned)
-    return tuple(dict.fromkeys(secrets))
-
-
-def _redact_value(value: Any, *, known_secrets: Iterable[str] = ()) -> Any:
-    secrets = tuple(known_secrets)
-    if isinstance(value, str):
-        return redact_secrets(value, secrets)
-    if not isinstance(value, (list, dict)):
-        return value
-    root: Any = [] if isinstance(value, list) else {}
-    stack: list[tuple[Any, Any]] = [(value, root)]
-    while stack:
-        src, dst = stack.pop()
-        if isinstance(src, list):
-            for item in src:
-                _redact_push(dst, None, item, secrets, stack)
-        else:
-            for k, v in src.items():
-                rk = redact_secrets(k, secrets) if isinstance(k, str) else k
-                _redact_push(dst, rk, v, secrets, stack)
-    return root
-
-
-def _redact_push(
-    dst: Any,
-    key: Any,
-    value: Any,
-    secrets: tuple[str, ...],
-    stack: list[tuple[Any, Any]],
-) -> None:
-    if isinstance(value, str):
-        out: Any = redact_secrets(value, secrets)
-    elif isinstance(value, list):
-        out = []
-        stack.append((value, out))
-    elif isinstance(value, dict):
-        out = {}
-        stack.append((value, out))
-    else:
-        out = value
-    if isinstance(dst, list):
-        dst.append(out)
-    else:
-        dst[key] = out
 
 
 def _safe_token_int(raw: Any) -> int:
@@ -118,9 +54,7 @@ def _safe_token_int(raw: Any) -> int:
 
 
 def _maybe_redact(value: Any, *, redact: bool, known_secrets: Iterable[str]) -> Any:
-    if not redact:
-        return value
-    return _redact_value(value, known_secrets=known_secrets)
+    return redact_value(value, redact=redact, known_secrets=known_secrets)
 
 
 def _load(root: Path, rel: str) -> Any:

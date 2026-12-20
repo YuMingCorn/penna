@@ -5,8 +5,8 @@ from __future__ import annotations
 
 from penna.context.session import Session
 from penna.permission.engine import Decision
-from penna.runtime.executor import StreamingToolExecutor
-from penna.runtime.hooks import HookDispatcher
+from penna.runtime.core.executor import StreamingToolExecutor
+from penna.runtime.core.hooks import HookDispatcher
 from penna.task.store import TaskStore
 from penna.tools.base import ToolRegistry
 from penna.tools.tasks import task_tools

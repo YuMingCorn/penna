@@ -22,12 +22,12 @@ from penna.context.project import skill_command_message, skill_unmet, user_home
 from penna.context.settings import load_settings, settings_path_for_scope
 from penna.model.repetition import RepetitionConfig
 from penna.runtime import events as ev
-from penna.runtime.agent_defs import load_agent_defs
+from penna.runtime.agent.defs import load_agent_defs
 
 if TYPE_CHECKING:
     from penna.context.project import ProjectContext
     from penna.context.session import Session
-    from penna.runtime.agent import Agent
+    from penna.runtime.agent.agent import Agent
 
 
 @dataclass

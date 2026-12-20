@@ -25,7 +25,7 @@ from penna.context.session import (
     sessions_dir,
 )
 from penna.permission.checkpoint import CheckpointManager
-from penna.runtime.loop import query
+from penna.runtime.core.loop import query
 
 from .agent_factory import make_agent
 from .fake import FakeModel, text

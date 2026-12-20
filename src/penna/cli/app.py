@@ -76,7 +76,7 @@ if TYPE_CHECKING:
     from penna.cli.render import Renderer
     from penna.context.config import Config
     from penna.permission.trust import TrustDecision
-    from penna.runtime.agent import Agent
+    from penna.runtime.agent.agent import Agent
 
 
 def __getattr__(name: str) -> Any:
@@ -289,10 +289,14 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
     from penna.model.pool import ModelPool
     from penna.permission.checkpoint import CheckpointManager
     from penna.permission.engine import PermissionEngine
-    from penna.runtime.agent import Agent, RunConfig, RuntimeServices
-    from penna.runtime.agent_defs import load_agent_defs
-    from penna.runtime.checks import edit_check_hook, edit_check_timeout, parse_checks
-    from penna.runtime.hooks import HookDispatcher
+    from penna.runtime.agent.agent import Agent, RunConfig, RuntimeServices
+    from penna.runtime.agent.defs import load_agent_defs
+    from penna.runtime.core.checks import (
+        edit_check_hook,
+        edit_check_timeout,
+        parse_checks,
+    )
+    from penna.runtime.core.hooks import HookDispatcher
     from penna.tools import default_tools
     from penna.tools.bash import JobManager
     from penna.tools.mcp import MCPManager
@@ -541,7 +545,7 @@ def cycle_permission_mode(agent: Agent, *, console: Console | None = None) -> st
 def make_permission_prompt(console: Console, renderer: Renderer, router: InputRouter,
                            lock: asyncio.Lock | None = None, *, interrupt_on_cancel: bool = True,
                            workdir: Path | None = None, defer_when_drafting: bool = False):
-    from penna.runtime.loop import PermissionResult
+    from penna.runtime.core.loop import PermissionResult
 
     choice_cls = _attr("Choice")
     lock = asyncio.Lock() if lock is None else lock
@@ -585,7 +589,7 @@ def make_permission_prompt(console: Console, renderer: Renderer, router: InputRo
 
 def make_background_permission_handler(can_use_tool):
     """將背景子代理的 ask 權限請求轉交給互動式權限確認介面（共用同一把 prompt_lock）。"""
-    from penna.runtime.agent import (
+    from penna.runtime.agent.agent import (
         BackgroundPermissionDecision,
         BackgroundPermissionRequest,
     )
@@ -1061,7 +1065,7 @@ def _finalize_cli_output_schema(schema: Any, done: Any, console: Console, out: A
 
 async def _run_print_mode(args: argparse.Namespace, console: Console, agent: Agent, cfg: Config, out: Any, *,
                           json_out: bool) -> int:
-    from penna.runtime.loop import install_hook_runners
+    from penna.runtime.core.loop import install_hook_runners
 
     output_schema, schema_rc = _load_cli_output_schema(args, console, out, json_out=json_out)
     if schema_rc is not None:
@@ -1176,7 +1180,7 @@ async def _setup_interactive_ui(
 
 async def run_session(args: argparse.Namespace, boot: BootstrapState, console: Console, agent: Agent, cfg: Config, *,
                       screen=None, startup_notices: _StartupBufferConsole | None = None) -> int:
-    from penna.runtime.loop import install_hook_runners
+    from penna.runtime.core.loop import install_hook_runners
 
     print_mode = args.prompt is not None
     json_out = print_mode and args.output_format != "text"

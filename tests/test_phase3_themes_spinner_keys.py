@@ -43,8 +43,8 @@ from penna.cli.tui_state import Activity, set_pending_approvals
 from penna.context.config import CONFIG_SPECS, SETTING_DEFS, Config
 from penna.context.project import ProjectContext
 from penna.context.session import Session
-from penna.runtime.agent_defs import load_agent_defs
-from penna.runtime.agent_registry import DONE, MAIN, RUNNING
+from penna.runtime.agent.defs import load_agent_defs
+from penna.runtime.subagent.registry import DONE, MAIN, RUNNING
 from tests.agent_factory import make_agent, scoped_engine
 from tests.fake import FakeModel
 from tests.helpers.commands import Cfg, out

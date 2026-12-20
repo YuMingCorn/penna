@@ -48,7 +48,7 @@ from penna.model.client import OpenAIModel
 from penna.permission.engine import CheckScope, PermissionEngine
 from penna.permission.rules import parse_rule
 from penna.runtime import events as ev
-from penna.runtime.compaction import Tokens, compact_context
+from penna.runtime.core.compaction import Tokens, compact_context
 from tests.agent_factory import make_agent
 from tests.e2e.harness import API_KEY, MODEL, ScriptedModelServer, say
 

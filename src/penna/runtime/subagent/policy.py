@@ -10,18 +10,21 @@ from typing import TYPE_CHECKING, Any
 from penna.config.defaults import int_constant
 from penna.permission.engine import MODE_ORDER
 from penna.permission.modes import normalize_mode
-from penna.runtime.agent_defs import AgentDef, AgentDefs, resolve_agent_type
-from penna.runtime.subagent_slots import bg_limit_error, effective_max_background_tasks
+from penna.runtime.agent.defs import AgentDef, AgentDefs, resolve_agent_type
+from penna.runtime.subagent.slots import (
+    bg_limit_error,
+    effective_max_background_tasks,
+)
 from penna.task.store import TERMINAL_STATUSES, Task, TaskError
 from penna.tools.base import ToolOutput
 from penna.utils.pricing import format_cost_usd
 
 if TYPE_CHECKING:
     from penna.runtime import events as ev
-    from penna.runtime.agent import Agent
+    from penna.runtime.agent.agent import Agent
 
-EXCLUDED_TOOLS = {"Agent", "MergeWorktree"}
-TRUE_STRINGS = {"1", "true", "yes", "on"}
+EXCLUDED_TOOLS: frozenset[str] = frozenset({"Agent", "MergeWorktree"})
+TRUE_STRINGS: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 
 SUBAGENT_PROMPT = """You are a subagent launched by another agent to handle one focused task.
 - You have your own fresh context: the parent agent's conversation is NOT visible to you; everything you need is in the task below.
@@ -111,7 +114,7 @@ def truthy(value: Any) -> bool:
 
 def child_excluded_tools(parent: Agent) -> set[str]:
     if parent.scope.depth + 1 < parent.config.max_depth:
-        return EXCLUDED_TOOLS - {"Agent"}
+        return set(EXCLUDED_TOOLS - {"Agent"})
     return set(EXCLUDED_TOOLS)
 
 

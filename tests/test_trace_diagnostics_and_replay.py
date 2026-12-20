@@ -14,8 +14,13 @@ from typing import Any
 import pytest
 
 from penna.cli.args import _subcommand_help_text
-from penna.runtime.trace_cli import run_trace_cli
-from penna.runtime.trace_diagnostics import (
+from penna.cli.trace_cli import run_trace_cli
+from penna.runtime.core.replay import (
+    ReplayReport,
+    generate_pytest_fixture,
+    replay_trace,
+)
+from penna.trace.diagnostics import (
     CacheAttributionReport,
     TraceDiffReport,
     TraceRun,
@@ -23,11 +28,6 @@ from penna.runtime.trace_diagnostics import (
     diff_traces,
     load_trace_run,
     render_html_report,
-)
-from penna.runtime.trace_replay import (
-    ReplayReport,
-    generate_pytest_fixture,
-    replay_trace,
 )
 
 

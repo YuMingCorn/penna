@@ -24,8 +24,8 @@ from penna.context.settings import load_settings
 from penna.model.client import OpenAIModel
 from penna.model.pool import ModelNodeConfig, ModelPool, RoleRouting
 from penna.runtime import events as ev
-from penna.runtime.agent import Agent, RunConfig
-from penna.runtime.agent_registry import DONE, QUEUED, RUNNING, AgentRegistry
+from penna.runtime.agent.agent import Agent, RunConfig
+from penna.runtime.subagent.registry import DONE, QUEUED, RUNNING, AgentRegistry
 from penna.tools import default_tools
 from penna.tools.base import ToolContext
 

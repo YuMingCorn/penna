@@ -12,22 +12,22 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
-from penna.runtime.trace_diagnostics import (
+from penna.runtime.core.replay import (
+    ReplayReport,
+    generate_pytest_fixture,
+    replay_trace,
+)
+from penna.trace._redaction import env_known_secrets
+from penna.trace.diagnostics import (
     CacheAttributionReport,
     TraceDiffReport,
     TraceRun,
     analyze_cache,
     diff_traces,
-    env_known_secrets,
     load_trace_run,
     render_html_report,
 )
-from penna.runtime.trace_export import main as export_main
-from penna.runtime.trace_replay import (
-    ReplayReport,
-    generate_pytest_fixture,
-    replay_trace,
-)
+from penna.trace.export import main as export_main
 
 _TRACE_SUBCOMMANDS = ("inspect", "cache", "diff", "replay", "export")
 

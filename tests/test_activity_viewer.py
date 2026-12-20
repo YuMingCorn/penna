@@ -40,7 +40,7 @@ from penna.cli.screen import HINTS, MAX_LINES, FullScreen, _Question
 from penna.cli.theme import current_theme
 from penna.cli.tui_state import AgentCard, Focus, ToolCard, cancel_running
 from penna.runtime import events as ev
-from penna.runtime.agent_registry import (
+from penna.runtime.subagent.registry import (
     DONE,
     DONE_VISIBLE_S,
     FAILED,

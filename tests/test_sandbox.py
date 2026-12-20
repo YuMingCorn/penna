@@ -18,12 +18,12 @@ from penna.cli.banner import welcome
 from penna.context.session import Session
 from penna.model.classifier import ClassifierFacts
 from penna.permission.engine import CheckScope, PermissionEngine
-from penna.runtime.hooks import HookDispatcher, HookOrigin, HookSpec
-from penna.runtime.trace import SCHEMA, Trace
+from penna.runtime.core.hooks import HookDispatcher, HookOrigin, HookSpec
 from penna.tools import default_tools
 from penna.tools.base import Tool, ToolContext
 from penna.tools.bash import JobManager, Monitor
 from penna.tools.mcp import MCPClient, MCPManager
+from penna.trace.recorder import SCHEMA, Trace
 from penna.utils.sandbox import (
     IsolationTier,
     SandboxBackend,
@@ -560,8 +560,8 @@ def test_uniform_sandbox_wiring_bash_jobs_monitor_mcp_and_hooks(tmp_path: Path) 
         with mock.patch("penna.tools.bash.spawn_sandboxed_shell", side_effect=fake_spawn_shell), \
              mock.patch("penna.tools.bash.collect", side_effect=fake_collect), \
              mock.patch("penna.tools.mcp.spawn_sandboxed_argv", side_effect=fake_spawn_argv), \
-             mock.patch("penna.runtime.hooks.spawn_sandboxed_shell", side_effect=fake_spawn_shell), \
-             mock.patch("penna.runtime.hooks.collect", side_effect=fake_collect):
+             mock.patch("penna.runtime.core.hooks.spawn_sandboxed_shell", side_effect=fake_spawn_shell), \
+             mock.patch("penna.runtime.core.hooks.collect", side_effect=fake_collect):
             # 1a. Foreground Bash (sandboxed)
             await bash_tool.run({"command": "echo hi"}, ctx)
             # 1b. Foreground Bash (explicit unsandboxed=True)

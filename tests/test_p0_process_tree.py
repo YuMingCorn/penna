@@ -18,9 +18,9 @@ import pytest
 
 from penna.config.defaults import int_constant
 from penna.context.config import ChildEnv
-from penna.runtime import hooks
-from penna.runtime.checks import EditCheck
-from penna.runtime.checks import _run as run_check
+from penna.runtime.core import hooks
+from penna.runtime.core.checks import EditCheck
+from penna.runtime.core.checks import _run as run_check
 from penna.tools.base import ToolContext
 from penna.tools.bash import JobManager, _bash
 from tests.helpers.mcp_process_tree import _force_kill, _wait_gone
@@ -166,7 +166,7 @@ async def test_async_python_hook_times_out(tmp_path):
 STUCK_SYNC_HOOK = textwrap.dedent('''
     import asyncio, threading, time
     from pathlib import Path
-    from penna.runtime import hooks
+    from penna.runtime.core import hooks
 
     async def main():
         mgr = hooks.HookDispatcher(Path("."))
@@ -203,5 +203,5 @@ def test_hook_add_accepts_timeout(tmp_path):
 
 
 def test_edit_check_hook_timeout_covers_the_longest_check():
-    from penna.runtime.checks import edit_check_timeout
+    from penna.runtime.core.checks import edit_check_timeout
     assert edit_check_timeout([EditCheck("*", "a", 300), EditCheck("*", "b", 5)]) > 300

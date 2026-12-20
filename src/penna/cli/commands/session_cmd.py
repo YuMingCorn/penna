@@ -69,12 +69,12 @@ from penna.permission.trust import (
     project_trust_root,
     scan_workspace_risks,
 )
-from penna.runtime.agent_registry import MAIN
-from penna.runtime.compaction import compact_now
+from penna.runtime.core.compaction import compact_now
+from penna.runtime.core.loop import ERROR_NOTE, INTERRUPTED_NOTE
 from penna.runtime.events import stream_text
-from penna.runtime.loop import ERROR_NOTE, INTERRUPTED_NOTE
-from penna.runtime.trace_export import export_trace
+from penna.runtime.subagent.registry import MAIN
 from penna.tools.shell import current_shell
+from penna.trace.export import export_trace
 
 
 def print_help(console: Console) -> None:

@@ -12,7 +12,7 @@ import httpx
 import pytest
 
 from penna.runtime import events as ev
-from penna.runtime.loop import query
+from penna.runtime.core.loop import query
 from penna.task.store import TaskStore
 from penna.tools import ToolContext
 from penna.tools.bash import JobManager

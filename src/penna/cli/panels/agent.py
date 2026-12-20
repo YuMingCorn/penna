@@ -12,7 +12,7 @@ from rich.cells import cell_len
 from rich.text import Text
 
 from penna.cli.theme import current_theme
-from penna.runtime.agent_registry import (
+from penna.runtime.subagent.registry import (
     ACTIVE_STATUSES,
     DONE,
     FAILED,

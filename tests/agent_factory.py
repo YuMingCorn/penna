@@ -13,9 +13,15 @@ from penna.permission.engine import CheckScope, PermissionEngine
 from penna.permission.modes import normalize_mode
 from penna.permission.rules import parse_rule
 from penna.runtime import events as ev
-from penna.runtime.agent import Agent, AskUserFn, RunConfig, RuntimeServices, SteerFn
-from penna.runtime.hooks import HookDispatcher, HookEvent, outcome_from_json
-from penna.runtime.loop import query
+from penna.runtime.agent.agent import (
+    Agent,
+    AskUserFn,
+    RunConfig,
+    RuntimeServices,
+    SteerFn,
+)
+from penna.runtime.core.hooks import HookDispatcher, HookEvent, outcome_from_json
+from penna.runtime.core.loop import query
 from penna.tools.base import Tool, ToolRegistry
 
 

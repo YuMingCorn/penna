@@ -22,7 +22,7 @@ from penna.cli.panels.panel import DIM, MUTED, NAV_CHAR_KEYS, Fragments, clip, f
 from penna.cli.panels.widgets import render_panel_frame, render_tab_bar
 from penna.cli.render.subagent import render_subagent_detail_lines
 from penna.cli.theme import current_theme
-from penna.runtime.agent_registry import (
+from penna.runtime.subagent.registry import (
     ACTIVE_STATUSES,
     DONE,
     FAILED,
@@ -34,7 +34,7 @@ from penna.runtime.agent_registry import (
 )
 
 if TYPE_CHECKING:
-    from penna.runtime.subagent_transcript import TimelineSnapshot
+    from penna.runtime.subagent.transcript import TimelineSnapshot
 
 OK, WARN, ERROR, MONITOR_COLOR, AGENT_COLOR = (
     "fg:#22c55e",

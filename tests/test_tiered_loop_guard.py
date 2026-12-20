@@ -33,8 +33,8 @@ from penna.context.session import Session
 from penna.model.client import OpenAIModel
 from penna.model.pool import ModelNodeConfig, ModelPool
 from penna.runtime import events as ev
-from penna.runtime.loop import query
-from penna.runtime.loop_guard import (
+from penna.runtime.core.loop import query
+from penna.runtime.core.loop_guard import (
     LoopGuard,
     LoopGuardConfig,
     LoopJudgeVerdict,

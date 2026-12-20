@@ -81,8 +81,8 @@ from penna.model.client import repair_tool_json
 from penna.model.structured import OutputSchema, call_stream, extract_structured_json
 from penna.runtime import events as ev
 from penna.runtime.limits import bounded_gather
-from penna.runtime.trace import judge_scope, traced_when_in_judge_scope
 from penna.tools.shell import ProcessTree, collect, decode
+from penna.trace.recorder import judge_scope, traced_when_in_judge_scope
 from penna.utils.humanize import fmt_bytes
 from penna.utils.json_text import loads_untrusted
 from penna.utils.sandbox import SandboxPolicy, spawn_sandboxed_shell

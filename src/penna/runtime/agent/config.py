@@ -33,7 +33,7 @@ if TYPE_CHECKING:
     from penna.context.project import Block
     from penna.model.client import ModelClient
     from penna.runtime import events as ev
-    from penna.runtime.agent import Agent
+    from penna.runtime.agent.agent import Agent
     from penna.runtime.usage import UsageTracker
     from penna.tools import ToolRegistry
 

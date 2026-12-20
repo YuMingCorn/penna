@@ -11,9 +11,9 @@ import pytest
 from penna.context.memory.store import FileMemoryStore, load_consolidation_state
 from penna.context.session import Session
 from penna.runtime import events as ev
-from penna.runtime.agent import Agent, RunConfig, RuntimeServices
-from penna.runtime.loop import _background_task_text, query
-from penna.runtime.subagent import (
+from penna.runtime.agent.agent import Agent, RunConfig, RuntimeServices
+from penna.runtime.core.loop import _background_task_text, query
+from penna.runtime.subagent.runner import (
     build_partial_handoff,
     escape_subagent_control_tags,
     next_subagent_id,

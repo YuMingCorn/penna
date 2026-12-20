@@ -41,12 +41,16 @@ from penna.model.pool import ModelNodeConfig, ModelPool, RoleRouting
 from penna.model.providers.anthropic import AnthropicModel
 from penna.model.providers.codex import CodexModel
 from penna.model.providers.gemini import GeminiModel
-from penna.runtime.agent import Agent, RuntimeServices
+from penna.runtime.agent.agent import Agent, RuntimeServices
+from penna.runtime.core.hooks import (
+    PROMPT_HOOK_OUTPUT_SCHEMA,
+    ask_model,
+    decision_outcome,
+)
+from penna.runtime.core.loop import query
 from penna.runtime.events import StreamDone, TextDelta
-from penna.runtime.hooks import PROMPT_HOOK_OUTPUT_SCHEMA, ask_model, decision_outcome
-from penna.runtime.loop import query
-from penna.runtime.trace import traced
 from penna.tools.base import Tool, ToolContext, ToolOutput
+from penna.trace.recorder import traced
 
 SAMPLE_SCHEMA: dict[str, Any] = {
     "$schema": "https://json-schema.org/draft/2020-12/schema",

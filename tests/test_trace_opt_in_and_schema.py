@@ -23,8 +23,8 @@ from penna.model.client import ModelHTTPError
 from penna.model.providers.anthropic import AnthropicModel
 from penna.model.providers.gemini import GeminiModel
 from penna.runtime import events as ev
-from penna.runtime.agent import Agent, child_session
-from penna.runtime.trace import Trace, trace_stream
+from penna.runtime.agent.agent import Agent, child_session
+from penna.trace.recorder import Trace, trace_stream
 
 
 def _read_events(trace_root: Path) -> list[dict[str, Any]]:

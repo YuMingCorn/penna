@@ -36,7 +36,7 @@ from penna.utils.pricing import format_cost_usd
 
 if TYPE_CHECKING:
     from penna.cli.commands import App
-    from penna.runtime.agent import Agent
+    from penna.runtime.agent.agent import Agent
 
 
 _MESSAGE_ESTIMATES: WeakKeyDictionary[Session, MessageTokenMemo] = WeakKeyDictionary()
@@ -590,7 +590,7 @@ def project_shell_rows(
     """將 JobManager.jobs 投影為統一底部活動面板的 AgentRow（kind='shell'，long_lived=True）。"""
     import time
 
-    from penna.runtime.agent_registry import (
+    from penna.runtime.subagent.registry import (
         DONE,
         DONE_VISIBLE_S,
         FAILED,

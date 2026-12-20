@@ -36,7 +36,7 @@ from penna.cli.theme import current_theme
 from penna.cli.tui_state import AgentCard, Card, ThinkingCard, ToolCard
 from penna.config.defaults import int_constant
 from penna.runtime import events as ev
-from penna.runtime.subagent_transcript import TimelineSnapshot, ToolItem
+from penna.runtime.subagent.transcript import TimelineSnapshot, ToolItem
 from penna.utils.temp_files import PRIVATE_TEMP_MODE
 
 

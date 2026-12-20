@@ -12,10 +12,10 @@ from pathlib import Path
 
 PKG = Path(__file__).resolve().parents[1] / "src" / "penna"
 
-DOMAIN_SUBPKGS = ("runtime", "model", "context", "permission", "task", "tools", "cli")
+DOMAIN_SUBPKGS = ("runtime", "model", "context", "permission", "task", "tools", "trace", "cli")
 
 
-def test_all_seven_concept_subpackages_exist():
+def test_all_concept_subpackages_exist():
     for sp in DOMAIN_SUBPKGS:
         assert (PKG / sp / "__init__.py").is_file(), f"Missing subpackage {sp}"
     root_py = {p.name for p in PKG.glob("*.py")}
@@ -118,6 +118,7 @@ def test_subpackage_dependency_direction_guardrails():
     assert graph["task"] <= {"config", "utils"}, f"task may depend only on config/utils, got {graph['task']}"
     assert graph["model"] <= {"config", "utils"}, f"model may depend only on config/utils, got {graph['model']}"
     assert graph["context"] <= {"config", "model", "utils"}, f"context may depend only on config/model/utils, got {graph['context']}"
+    assert graph["trace"] <= {"config", "context", "model", "utils"}, f"trace may depend only on config/context/model/utils, got {graph['trace']}"
 
     # Tarjan SCC check: zero runtime subpackage cycles allowed.
     index = 0
@@ -161,6 +162,8 @@ def test_subpackage_dependency_direction_guardrails():
         ("tools", "cli"),
         ("permission", "cli"),
         ("runtime", "cli"),
+        ("trace", "cli"),
+        ("trace", "runtime"),
         ("model", "runtime"),
         ("tools", "runtime"),
         ("task", "runtime"),
@@ -430,7 +433,7 @@ def test_complexity_ratchet_and_waiver_expiry():
 # Frozen S8 allowlist for dynamic _private attribute access inside src/penna/runtime/.
 # Format: (relative_file_under_runtime, attr_name).
 _RUNTIME_PRIVATE_DYN_ATTR_ALLOWLIST: frozenset[tuple[str, str]] = frozenset({
-    ("compaction.py", "_supports_occurrence"),  # callback capability flag read by context/compact.py
+    ("core/compaction.py", "_supports_occurrence"),  # callback capability flag read by context/compact.py
 })
 
 
@@ -439,7 +442,8 @@ def test_no_private_dynamic_attr_probing_in_runtime():
     rt_dir = PKG / "runtime"
     offenders: list[str] = []
     seen_allowlisted: set[tuple[str, str]] = set()
-    for py in sorted(rt_dir.glob("*.py")):
+    for py in sorted(rt_dir.rglob("*.py")):
+        rel = py.relative_to(rt_dir).as_posix()
         tree = ast.parse(py.read_text(encoding="utf-8"), filename=str(py))
         for node in ast.walk(tree):
             if (
@@ -452,11 +456,11 @@ def test_no_private_dynamic_attr_probing_in_runtime():
             ):
                 attr = node.args[1].value
                 if attr.startswith("_") and not attr.startswith("__"):
-                    key = (py.name, attr)
+                    key = (rel, attr)
                     if key in _RUNTIME_PRIVATE_DYN_ATTR_ALLOWLIST:
                         seen_allowlisted.add(key)
                     else:
-                        offenders.append(f"runtime/{py.name}:{node.lineno} {node.func.id}(..., {attr!r})")
+                        offenders.append(f"runtime/{rel}:{node.lineno} {node.func.id}(..., {attr!r})")
     stale = sorted(_RUNTIME_PRIVATE_DYN_ATTR_ALLOWLIST - seen_allowlisted)
     assert not offenders, "Private dynamic attribute probing in src/penna/runtime/:\n" + "\n".join(offenders)
     assert not stale, f"Stale entries in _RUNTIME_PRIVATE_DYN_ATTR_ALLOWLIST: {stale}"
@@ -464,9 +468,7 @@ def test_no_private_dynamic_attr_probing_in_runtime():
 
 # Frozen S8 ratchet for deferred in-function penna.* imports in src/penna/runtime/.
 # New runtime modules default to 0; shrink or remove entries as deferred imports are lifted.
-_RUNTIME_DEFERRED_IMPORT_RATCHET: dict[str, int] = {
-    "subagent.py": 1,
-}
+_RUNTIME_DEFERRED_IMPORT_RATCHET: dict[str, int] = {}
 
 
 def test_runtime_deferred_import_ratchet():
@@ -498,9 +500,10 @@ def test_runtime_deferred_import_ratchet():
                     total += count_deferred(handler.body, in_scope)
         return total
 
-    for py in sorted(rt_dir.glob("*.py")):
+    for py in sorted(rt_dir.rglob("*.py")):
+        rel = py.relative_to(rt_dir).as_posix()
         tree = ast.parse(py.read_text(encoding="utf-8"), filename=str(py))
-        counts[py.name] = count_deferred(tree.body, False)
+        counts[rel] = count_deferred(tree.body, False)
 
     regressions: list[str] = []
     for fname, actual in sorted(counts.items()):

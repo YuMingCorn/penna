@@ -9,9 +9,9 @@ import pytest
 
 from penna.context import plugins
 from penna.context.frontmatter import AGENT_FOREIGN_KNOWN_FIELDS, AGENT_KNOWN_FIELDS
-from penna.runtime import agent_defs
 from penna.runtime import events as ev
-from penna.runtime.subagent import agent_tool
+from penna.runtime.agent import defs as agent_defs
+from penna.runtime.subagent.runner import agent_tool
 from penna.tools import default_tools
 from penna.tools.base import ToolContext
 
@@ -268,7 +268,7 @@ readonly: true
         _tool_ctx(parent_default, events_out, call_id="c_ro"),
     )
     assert not out.is_error
-    from penna.runtime.subagent import child_permission_mode
+    from penna.runtime.subagent.runner import child_permission_mode
 
     adef = defs.get("auditor")
     assert adef is not None and adef.permission_mode == "plan"

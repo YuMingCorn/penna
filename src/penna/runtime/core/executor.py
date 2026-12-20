@@ -19,16 +19,16 @@ from penna.config.defaults import int_constant
 from penna.model.client import repair_tool_json
 from penna.permission.engine import Decision
 from penna.runtime import events as ev
-from penna.runtime.hooks import HookDispatcher, HookOrigin, ToolGate
+from penna.runtime.core.hooks import HookDispatcher, HookOrigin, ToolGate
+from penna.runtime.core.loop_guard import LoopBreak, LoopGuard
 from penna.runtime.limits import bounded_gather, settle
-from penna.runtime.loop_guard import LoopBreak, LoopGuard
-from penna.runtime.trace import judge_scope, spill_ephemeral_output
 from penna.tools.base import Tool, ToolContext, ToolOutput, ToolRegistry, limit_output
 from penna.tools.schema import format_example_hint, validate_args
+from penna.trace.recorder import judge_scope, spill_ephemeral_output
 from penna.utils.json_text import loads_untrusted
 
 if TYPE_CHECKING:
-    from penna.runtime.agent import Agent
+    from penna.runtime.agent.agent import Agent
 
 NO_EARLY_LAUNCH = frozenset({"Agent"})
 
@@ -932,12 +932,9 @@ class StreamingToolExecutor:
 
 
 def _sync_runner(run: Any) -> Callable[[dict[str, Any], ToolContext], Any] | None:
-    if getattr(run, "__module__", "") == "penna.tools.base" and getattr(run, "__qualname__", "") == "_async.<locals>.run":
-        cells: tuple[Any, ...] = getattr(run, "__closure__", None) or ()
-        if len(cells) == 1:
-            fn = cells[0].cell_contents
-            if callable(fn):
-                return cast(Callable[[dict[str, Any], ToolContext], Any], fn)
+    fn = getattr(run, "sync_fn", None)
+    if callable(fn):
+        return cast(Callable[[dict[str, Any], ToolContext], Any], fn)
     return None
 
 

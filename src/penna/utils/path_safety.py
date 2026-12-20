@@ -83,6 +83,7 @@ def async_handler(fn: Callable[[_Args, _Ctx], _Res]) -> Callable[[_Args, _Ctx], 
 
         return await asyncio.to_thread(fn, args, ctx)
 
+    setattr(run, "sync_fn", fn)
     return run
 
 

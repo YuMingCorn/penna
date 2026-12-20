@@ -8,7 +8,7 @@ from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
 from penna.runtime import events as ev
-from penna.runtime.loop import query
+from penna.runtime.core.loop import query
 from penna.task.store import TaskStore
 from penna.tools.base import ToolContext
 from penna.tools.bash import JobManager

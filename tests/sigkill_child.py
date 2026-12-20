@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))   # 子行程是腳
 
 from penna.context.session import Session  # noqa: E402
 from penna.permission.checkpoint import CheckpointManager  # noqa: E402
-from penna.runtime.loop import query  # noqa: E402
+from penna.runtime.core.loop import query  # noqa: E402
 from penna.tools.base import Tool, ToolContext, obj  # noqa: E402
 from tests.agent_factory import make_agent  # noqa: E402
 from tests.fake import call  # noqa: E402

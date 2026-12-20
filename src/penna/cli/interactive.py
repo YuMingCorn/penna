@@ -43,7 +43,12 @@ from penna.cli.views import (
     window_fact,
 )
 from penna.model.pool import NoModelConfiguredError
-from penna.runtime.agent_registry import ACTIVE_STATUSES, MAIN, QUEUED, RUNNING
+from penna.runtime.subagent.registry import (
+    ACTIVE_STATUSES,
+    MAIN,
+    QUEUED,
+    RUNNING,
+)
 from penna.tools.shell import current_shell
 from penna.utils import events as ev
 from penna.utils.redact import redact
@@ -54,7 +59,7 @@ if TYPE_CHECKING:
     from penna.cli.render import Renderer
     from penna.context.config import Config
     from penna.context.session import Session
-    from penna.runtime.agent import Agent
+    from penna.runtime.agent.agent import Agent
 
 NO_MODEL_HINT = "尚未設定主模型節點。請先輸入 /model 新增一個模型節點後再開始對話。"
 _LOG_TAIL_LIMIT = 65_536
@@ -91,7 +96,7 @@ async def run_once(
     *,
     output_schema: Any = None,
 ) -> ev.Done | None:
-    from penna.runtime.loop import query
+    from penna.runtime.core.loop import query
 
     if agent.lead_model is None and not agent.services.model_pool.is_configured:
         emit_no_model_hint(renderer)

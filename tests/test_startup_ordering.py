@@ -29,8 +29,8 @@ from penna.cli.screen import FullScreen
 from penna.context.config import Config
 from penna.context.project import ProjectContext
 from penna.model.client import WindowFact
-from penna.runtime.agent import Agent
-from penna.runtime.hooks import HookOutcome
+from penna.runtime.agent.agent import Agent
+from penna.runtime.core.hooks import HookOutcome
 from tests.agent_factory import make_agent
 from tests.fake import FakeModel
 

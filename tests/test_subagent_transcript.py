@@ -15,10 +15,10 @@ from penna.cli.render.subagent import render_subagent_detail_lines
 from penna.config.defaults import int_constant
 from penna.context.session import Session
 from penna.runtime import events as ev
-from penna.runtime.agent import Agent, RuntimeServices
-from penna.runtime.agent_registry import DONE, RUNNING, AgentRegistry
-from penna.runtime.subagent import _bg_tool_context
-from penna.runtime.subagent_transcript import (
+from penna.runtime.agent.agent import Agent, RuntimeServices
+from penna.runtime.subagent.registry import DONE, RUNNING, AgentRegistry
+from penna.runtime.subagent.runner import _bg_tool_context
+from penna.runtime.subagent.transcript import (
     MAX_TIMELINE_ITEMS,
     NestedAgentItem,
     NoticeItem,

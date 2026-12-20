@@ -62,17 +62,21 @@ from penna.context.precompute import (
     snapshot_boundary,
     text_hash,
 )
-from penna.model.client import ModelHTTPError, bind_auxiliary_retry
+from penna.model.client import (
+    MODEL_CALL_ERRORS,
+    bind_auxiliary_retry,
+    is_endpoint_failure,
+)
 from penna.model.pool import NoModelConfiguredError
 from penna.runtime import events as ev
-from penna.runtime.executor import workdir_relative_path as _workdir_relative_path
-from penna.runtime.hooks import HookOrigin
-from penna.runtime.trace import traced
+from penna.runtime.core.executor import workdir_relative_path as _workdir_relative_path
+from penna.runtime.core.hooks import HookOrigin
+from penna.trace.recorder import traced
 from penna.utils.redact import MIN_LITERAL_SECRET_CHARS, redact
 
 if TYPE_CHECKING:
     from penna.model.pool import ModelPool
-    from penna.runtime.agent import Agent
+    from penna.runtime.agent.agent import Agent
 
 
 def _task_state(agent: Agent) -> str:
@@ -487,18 +491,6 @@ def _shares_server(agent: Agent) -> bool:
         return False
 
 
-def _is_endpoint_failure(exc: BaseException) -> bool:
-    """Return True when an error reflects an unhealthy/unreachable/throttled endpoint rather than a prefix/prompt issue."""
-    import httpx
-    if isinstance(exc, ModelHTTPError):
-        code = exc.status_code
-        return code in (401, 403, 404, 408, 409, 429) or code >= 500
-    if isinstance(exc, (httpx.HTTPError, OSError)):
-        return True
-    status = getattr(exc, "status_code", None)
-    return isinstance(status, int) and (status in (401, 403, 404, 408, 409, 429) or status >= 500)
-
-
 async def _summary_on_main_prefix(agent: Agent, model: Any, system: str, used: int, extra: str,
                                   first_kept: dict[str, Any] | None, kept: int, nine: bool = False,
                                   *, shares_for_prefix: bool | None = None, window: int | None = None) -> str | None:
@@ -506,7 +498,6 @@ async def _summary_on_main_prefix(agent: Agent, model: Any, system: str, used: i
     只有最新幾則訊息與摘要指示要重算。壓縮模型和主模型不是同一個伺服器、視窗不明、整段放不進視窗，或模型沒給出摘要
     （回了工具呼叫、空白、400/前綴不相容錯誤）時回傳 None，呼叫端退回冷請求（清除、截短、不帶工具）；
     若是端點連線/認證/限流/5xx 錯誤則直接拋出，避免對同一掛掉端點重複冷請求重試。"""
-    import httpx
     eff_window = agent.window_tokens() if window is None else window
     eff_shares = _shares_server(agent) if shares_for_prefix is None else shares_for_prefix
     if eff_window <= 0 or not eff_shares:
@@ -524,8 +515,8 @@ async def _summary_on_main_prefix(agent: Agent, model: Any, system: str, used: i
             return await summarize_on_main_prefix(model, messages, schemas, instruction, on_usage=agent.record_model_call)
     except asyncio.CancelledError:
         raise
-    except (httpx.HTTPError, OSError, RuntimeError, ValueError) as exc:
-        if _is_endpoint_failure(exc):
+    except MODEL_CALL_ERRORS as exc:
+        if is_endpoint_failure(exc):
             raise
         return None
 
@@ -997,8 +988,6 @@ async def _execute_summary_call(
 ) -> tuple[str | None, str]:
     """Run the summary model call with tier1 overflow fallback, carry-forward, and reservation cleanup.
     Returns (text, detail); text is None on a non-overflow failure and detail holds the user-facing error note."""
-    import httpx
-
     session, name = agent.scope.session, agent.scope.name
     reservation = dispatched.reservation
     to_summarize = inputs.to_summarize
@@ -1046,7 +1035,7 @@ async def _execute_summary_call(
         except asyncio.CancelledError:
             tokens.low_yield_clears = 0
             raise
-        except (httpx.HTTPError, OSError, RuntimeError, ValueError) as e:
+        except MODEL_CALL_ERRORS as e:
             session.log("summary_failed", agent=name, error=redact(f"{type(e).__name__}: {e}"))
             err_name = e if isinstance(e, SummaryCut) else type(e).__name__
             if not overflow:   # a manual or threshold compaction must not throw the conversation away: the context still fits

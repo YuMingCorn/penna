@@ -18,7 +18,7 @@ if TYPE_CHECKING:
 
     from rich.console import Console
 
-    from penna.runtime.agent import Agent
+    from penna.runtime.agent.agent import Agent
 
 
 class ShutdownMode(Enum):

@@ -18,7 +18,7 @@ from penna.cli.render.cards import (
 )
 from penna.cli.render.primitives import STOP_LABELS, safe
 from penna.cli.tui_state import AgentCard, ThinkingCard
-from penna.runtime.subagent_transcript import (
+from penna.runtime.subagent.transcript import (
     NestedAgentItem,
     NoticeItem,
     TextItem,

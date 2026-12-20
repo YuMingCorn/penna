@@ -7,7 +7,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from penna.runtime import events as ev
-from penna.runtime.loop import query
+from penna.runtime.core.loop import query
 
 Decide = Callable[[list[dict[str, Any]]], Awaitable[list[ev.Event]]]
 

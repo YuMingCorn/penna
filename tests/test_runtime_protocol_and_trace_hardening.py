@@ -30,12 +30,12 @@ from penna.model.client import (
 )
 from penna.model.pool import ModelPool, NoModelConfiguredError
 from penna.runtime import events as ev
-from penna.runtime.loop import query
-from penna.runtime.trace_export import export as export_trace
-from penna.runtime.trace_export import main as trace_export_main
+from penna.runtime.core.loop import query
 from penna.tools.bash import bash_tools
 from penna.tools.files import file_tools
 from penna.tools.schema import validate_args
+from penna.trace.export import export as export_trace
+from penna.trace.export import main as trace_export_main
 
 from .agent_factory import make_agent
 

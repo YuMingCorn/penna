@@ -17,14 +17,14 @@ from typing import Any
 from penna.context.compact import select_recent_tail
 from penna.permission.engine import MODE_ORDER
 from penna.permission.modes import MODE_ALIASES, MODES
-from penna.runtime.agent_defs import AgentDef
-from penna.runtime.loop_guard import (
+from penna.runtime.agent.defs import AgentDef
+from penna.runtime.core.loop_guard import (
     LoopGuard,
     LoopGuardConfig,
     _interval_overlap_ratio,
     _merge_interval,
 )
-from penna.runtime.subagent import (
+from penna.runtime.subagent.runner import (
     PARENT_MODE_WINS,
     _child_mode,
     child_permission_mode,

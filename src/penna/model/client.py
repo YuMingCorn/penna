@@ -84,6 +84,20 @@ class ModelEndpointError(ModelHTTPError):
     ...
 
 
+MODEL_CALL_ERRORS: tuple[type[BaseException], ...] = (httpx.HTTPError, OSError, RuntimeError, ValueError)
+
+
+def is_endpoint_failure(exc: BaseException) -> bool:
+    """Return True when an error reflects an unhealthy/unreachable/throttled endpoint rather than a prefix/prompt issue."""
+    if isinstance(exc, ModelHTTPError):
+        code = exc.status_code
+        return code in (401, 403, 404, 408, 409, 429) or code >= 500
+    if isinstance(exc, (httpx.HTTPError, OSError)):
+        return True
+    status = getattr(exc, "status_code", None)
+    return isinstance(status, int) and (status in (401, 403, 404, 408, 409, 429) or status >= 500)
+
+
 def explain_model_error(e: Exception, base_url: str = "") -> str:
     where = f"（{mask_url_password(base_url)}）" if base_url else ""
     status = getattr(e, "status_code", None)

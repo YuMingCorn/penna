@@ -6,10 +6,10 @@ import pytest
 
 from penna.context.session import Session
 from penna.model.client import ModelHTTPError, OpenAIModel, explain_model_error
-from penna.runtime.hooks import HookDispatcher, HookOrigin
-from penna.runtime.trace import Trace, trace_stream
+from penna.runtime.core.hooks import HookDispatcher, HookOrigin
 from penna.tools.base import ToolRegistry
 from penna.tools.mcp import MCPError, MCPHttpClient, MCPManager
+from penna.trace.recorder import Trace, trace_stream
 
 OPENAI_STYLE_KEY = "sk-live-4f9a8e7d6c5b4a3210"
 GATEWAY_STYLE_KEY = "gw-9f8e7d6c5b4a-key"

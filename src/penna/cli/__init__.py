@@ -32,7 +32,7 @@ def main(argv=None) -> None:
                     stream.reconfigure(encoding="utf-8", errors="replace")
                 except (OSError, AttributeError):
                     pass
-        from penna.runtime.trace_cli import run_trace_cli
+        from penna.cli.trace_cli import run_trace_cli
 
         raise SystemExit(run_trace_cli(args[1:]))
     if {"-h", "--help", "--version"} & set(args):

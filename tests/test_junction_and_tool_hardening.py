@@ -16,7 +16,7 @@ from penna.context.compact import estimate_tokens
 from penna.context.session import Session
 from penna.context.skills.install import install_skills, valid_skill_name
 from penna.runtime import events as ev
-from penna.runtime.loop import query
+from penna.runtime.core.loop import query
 from penna.tools import ToolContext, default_tools
 from penna.tools.bash import JobManager
 from penna.tools.files import _filter_rg_lines, walk_files

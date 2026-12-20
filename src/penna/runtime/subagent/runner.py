@@ -12,7 +12,7 @@ from penna.model.client import unwrap_model_endpoint
 from penna.model.pool import NoModelConfiguredError
 from penna.permission.modes import MODES, never_asks
 from penna.runtime import events as ev
-from penna.runtime.agent_defs import (
+from penna.runtime.agent.defs import (
     GENERAL,
     AgentDefs,
     announce_start,
@@ -20,10 +20,10 @@ from penna.runtime.agent_defs import (
     default_agent_defs,
     definition_model_hint,
 )
-from penna.runtime.agent_registry import DONE, FAILED, QUEUED, RUNNING, STOPPED
-from penna.runtime.executor import PermissionResult
+from penna.runtime.core.executor import PermissionResult
+from penna.runtime.core.loop import query
 from penna.runtime.limits import settle
-from penna.runtime.subagent_policy import (
+from penna.runtime.subagent.policy import (
     ASK_NOTE,
     EXCLUDED_TOOLS,
     NO_ASK_NOTE,
@@ -48,7 +48,14 @@ from penna.runtime.subagent_policy import (
     with_handover,
     with_stopped_jobs,
 )
-from penna.runtime.subagent_slots import (
+from penna.runtime.subagent.registry import (
+    DONE,
+    FAILED,
+    QUEUED,
+    RUNNING,
+    STOPPED,
+)
+from penna.runtime.subagent.slots import (
     Forward,
     bg_limit_error,
     effective_max_background_tasks,
@@ -62,11 +69,11 @@ from penna.utils.pricing import estimate_cost_usd
 
 if TYPE_CHECKING:
     from penna.model.client import ModelClient
-    from penna.runtime.agent import Agent
+    from penna.runtime.agent.agent import Agent
 
 CanUseTool = Callable[[ev.PermissionRequest], Awaitable[PermissionResult]]
 
-# Backward-compat alias for callers/tests importing _child_mode from penna.runtime.subagent.
+# Backward-compat alias for callers/tests importing _child_mode from penna.runtime.subagent.runner.
 _child_mode = child_mode
 
 __all__ = [
@@ -112,8 +119,6 @@ def _progress_reporter(tctx: ToolContext) -> Callable[[Any], None]:
 
 async def _drive(child: Agent, prompt: str, can_use_tool: Any, forward: Forward | None,
                  progress: Callable[[Any], None] | None = None) -> ev.Done | None:
-    from penna.runtime.loop import query
-
     done: ev.Done | None = None
     async for e in query(prompt, child, can_use_tool=can_use_tool):
         if forward is not None:

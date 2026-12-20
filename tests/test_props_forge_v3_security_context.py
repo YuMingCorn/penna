@@ -88,7 +88,7 @@ from penna.permission.bash_policy import _split_redirects, file_targets
 from penna.permission.engine import CheckScope, PermissionEngine, _file_deny_views
 from penna.permission.trust import TRUST_FILE_NAME, scan_workspace_risks
 from penna.runtime import events as ev
-from penna.runtime.agent_defs import (
+from penna.runtime.agent.defs import (
     BUILTIN_NAMES,
     GENERAL,
     GENERAL_ALIAS,

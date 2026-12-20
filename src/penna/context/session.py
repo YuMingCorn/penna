@@ -22,7 +22,7 @@ from penna.utils.observability import trace_for_session
 from penna.utils.private_files import PRIVATE_FILE_MODE
 
 if TYPE_CHECKING:
-    from penna.runtime.trace import Trace
+    from penna.trace.recorder import Trace
 
 INTERRUPTED = "Interrupted: the user stopped this tool call before it finished."
 CRASHED = "Process crashed or terminated unexpectedly before tool finished."

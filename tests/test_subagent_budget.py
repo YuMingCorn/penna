@@ -11,8 +11,8 @@ import pytest
 from penna.model.dialect import WindowFact
 from penna.model.pool import ModelPool
 from penna.runtime import events as ev
-from penna.runtime.agent import Agent, RunConfig, resolve_subagent_token_budget
-from penna.runtime.loop import query
+from penna.runtime.agent.agent import Agent, RunConfig, resolve_subagent_token_budget
+from penna.runtime.core.loop import query
 from penna.tools import default_tools
 from penna.tools.base import ToolContext
 

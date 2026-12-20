@@ -31,8 +31,8 @@ from penna.cli.args import SUBCOMMANDS, parse_args
 from penna.context.compact import _with_instruction, shorten_message, shrink_for_summary
 from penna.context.memory.store import inert_memory, sanitize_memory_content
 from penna.context.session import Session
-from penna.runtime.checks import parse_checks
-from penna.runtime.loop_guard import LoopGuard, LoopGuardConfig
+from penna.runtime.core.checks import parse_checks
+from penna.runtime.core.loop_guard import LoopGuard, LoopGuardConfig
 from penna.task.store import Task, TaskError, TaskStore
 from penna.tools.base import Tool, limit_output, validate_path_input
 

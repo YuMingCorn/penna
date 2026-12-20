@@ -9,7 +9,7 @@ import httpx
 
 from penna.model.client import OpenAIModel
 from penna.runtime import events as ev
-from penna.runtime.loop import query
+from penna.runtime.core.loop import query
 
 MODEL = "qwen3:8b"
 URL = "http://ollama.test:11434/v1"

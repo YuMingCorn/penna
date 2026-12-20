@@ -160,8 +160,8 @@ def test_existing_code_symbols_match_source() -> None:
     checks = [
         ("src/penna/model/pool.py", "VALID_ROLES"),
         ("src/penna/model/pool.py", "shares_server"),
-        ("src/penna/runtime/agent_defs.py", "NAME_RX"),
-        ("src/penna/runtime/agent_defs.py", "BUILTIN_NAMES"),
+        ("src/penna/runtime/agent/defs.py", "NAME_RX"),
+        ("src/penna/runtime/agent/defs.py", "BUILTIN_NAMES"),
         ("src/penna/context/skills/install.py", "_NAME_RX"),
         ("src/penna/context/project.py", "_SKILL_SOURCE_PRIORITY"),
         ("src/penna/context/memory/extract.py", "MAX_TRANSCRIPT_CHARS"),

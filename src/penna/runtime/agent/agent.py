@@ -22,7 +22,7 @@ from penna.model.dialect import WindowFact
 from penna.model.endpoint import ResizableSemaphore
 from penna.model.pool import ModelPool, NoModelConfiguredError
 from penna.permission.engine import CheckScope, PermissionEngine
-from penna.runtime.agent_config import (
+from penna.runtime.agent.config import (
     CONFIG_DERIVATIONS,
     POLICY_KEY,
     POSITIVE_LIMITS,
@@ -50,16 +50,16 @@ from penna.runtime.agent_config import (
     resolve_token_budget,
     run_all_closers,
 )
-from penna.runtime.agent_registry import DONE, FAILED, STOPPED, AgentRegistry
-from penna.runtime.agent_wiring import (
+from penna.runtime.agent.wiring import (
     attach_browser,
     attach_project,
     attach_subagents,
     attach_tasks,
     attach_worktrees,
 )
-from penna.runtime.hooks import HookDispatcher, HookOrigin
-from penna.runtime.subagent_slots import effective_max_background_tasks
+from penna.runtime.core.hooks import HookDispatcher, HookOrigin
+from penna.runtime.subagent.registry import DONE, FAILED, STOPPED, AgentRegistry
+from penna.runtime.subagent.slots import effective_max_background_tasks
 from penna.runtime.usage import UsageTracker
 from penna.task.runner import BackgroundTaskRunner
 from penna.tools import ToolRegistry, default_tools
@@ -77,7 +77,7 @@ if TYPE_CHECKING:
     from penna.model.client import ModelClient
     from penna.permission.checkpoint import CheckpointManager
     from penna.runtime import events as ev
-    from penna.runtime.agent_defs import AgentDefs
+    from penna.runtime.agent.defs import AgentDefs
     from penna.task.store import TaskStore
     from penna.task.worktree import WorktreeManager
     from penna.tools.base import Tool

@@ -9,18 +9,20 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from penna.runtime.loop_guard import LoopGuard, LoopGuardConfig
-from penna.runtime.trace_diagnostics import (
-    TraceRun,
+from penna.runtime.core.loop_guard import LoopGuard, LoopGuardConfig
+from penna.trace._redaction import (
     env_known_secrets,
+    redact_text,
+    redact_value,
+    safe_trace_path,
+)
+from penna.trace.diagnostics import (
+    TraceRun,
     is_loop_guard_text,
     load_trace_json,
     load_trace_run,
-    redact_text,
-    redact_value,
     resolve_run_dir,
     safe_int,
-    safe_trace_path,
     valid_sha,
 )
 
@@ -574,7 +576,7 @@ def generate_pytest_fixture(
         "import pytest",
         "",
         "from penna.runtime import events as ev",
-        "from penna.runtime.loop import query",
+        "from penna.runtime.core.loop import query",
         "from penna.tools.base import Tool, ToolOutput, obj",
         "from tests.agent_factory import make_agent",
         "from tests.fake import FakeModel, call, text",

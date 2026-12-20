@@ -8,7 +8,7 @@ from penna.tools.base import ToolOutput
 
 if TYPE_CHECKING:
     from penna.runtime import events as ev
-    from penna.runtime.agent import Agent
+    from penna.runtime.agent.agent import Agent
 
 Forward = Callable[[Any], Awaitable[None]]
 DriveFn = Callable[..., Awaitable["ev.Done | None"]]

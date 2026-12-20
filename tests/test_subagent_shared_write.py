@@ -16,9 +16,9 @@ from penna.config.defaults import set_constant_overrides
 from penna.model.endpoint import Endpoint
 from penna.model.pool import ModelNodeConfig, ModelPool
 from penna.runtime import events as ev
-from penna.runtime.agent import Agent, RunConfig
-from penna.runtime.agent_registry import QUEUED
-from penna.runtime.subagent import effective_max_background_tasks
+from penna.runtime.agent.agent import Agent, RunConfig
+from penna.runtime.subagent.registry import QUEUED
+from penna.runtime.subagent.runner import effective_max_background_tasks
 from penna.task.worktree import WorktreeManager
 from penna.tools import default_tools
 from penna.tools.base import ToolContext

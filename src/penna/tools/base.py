@@ -18,7 +18,7 @@ from penna.utils.path_safety import resolve_path as resolve_path
 from penna.utils.path_safety import validate_path_input as validate_path_input
 
 if TYPE_CHECKING:
-    from penna.runtime.agent import Agent
+    from penna.runtime.agent.agent import Agent
     from penna.utils.sandbox import SandboxPolicy
 
     def async_handler(fn: Callable[[dict[str, Any], ToolContext], str | ToolOutput]) -> Runner: ...

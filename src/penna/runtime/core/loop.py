@@ -34,8 +34,8 @@ from penna.model.dialect import WindowFact
 from penna.model.pool import NoModelConfiguredError
 from penna.model.structured import OutputSchema
 from penna.runtime import events as ev
-from penna.runtime.compaction import Tokens, compact_context
-from penna.runtime.executor import (
+from penna.runtime.core.compaction import Tokens, compact_context
+from penna.runtime.core.executor import (
     CallBreaker,
     EventQueue,
     Forwarded,
@@ -43,14 +43,14 @@ from penna.runtime.executor import (
     StreamingToolExecutor,
     ToolCallState,
 )
-from penna.runtime.hooks import HookOrigin, ask_model
-from penna.runtime.loop_guard import (
+from penna.runtime.core.hooks import HookOrigin, ask_model
+from penna.runtime.core.loop_guard import (
     LoopGuard,
     LoopGuardConfig,
     LoopJudgeVerdict,
     parse_llm_judge_verdict,
 )
-from penna.runtime.trace import (
+from penna.trace.recorder import (
     engine_label,
     model_label,
     repetition_label,
@@ -60,7 +60,7 @@ from penna.runtime.trace import (
 from penna.utils.async_ops import settle
 
 if TYPE_CHECKING:
-    from penna.runtime.agent import Agent
+    from penna.runtime.agent.agent import Agent
     from penna.task.runner import TaskRecord
     from penna.tools.bash import JobNotice
 

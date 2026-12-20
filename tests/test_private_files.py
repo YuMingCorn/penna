@@ -8,7 +8,7 @@ import pytest
 from penna.context.config import init_user_env
 from penna.context.session import Session
 from penna.context.settings import save_local_model_settings
-from penna.runtime.trace import Trace
+from penna.trace.recorder import Trace
 from penna.utils.private_files import (
     PRIVATE_DIR_MODE,
     PRIVATE_FILE_MODE,

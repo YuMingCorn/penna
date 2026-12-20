@@ -16,8 +16,8 @@ from penna.cli import main as cli_main
 from penna.cli.commands import COMMANDS, App
 from penna.cli.commands.session_cmd import cmd_trace
 from penna.cli.render import Renderer
-from penna.runtime.trace_export import export, export_atif, export_sft, export_trace
-from penna.runtime.trace_export import main as trace_export_main
+from penna.trace.export import export, export_atif, export_sft, export_trace
+from penna.trace.export import main as trace_export_main
 
 
 def _sha(text: str) -> str:

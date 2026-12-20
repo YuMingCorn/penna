@@ -5,21 +5,21 @@ from __future__ import annotations
 import html
 import json
 import math
-import re
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from penna.config.primitives import (
-    SECRET_NAME_PATTERN,
-    env_copy,
-    is_placeholder_api_key,
+from penna.trace._redaction import (
+    env_known_secrets,
+    redact_text,
+    redact_value,
+    safe_trace_path,
 )
-from penna.utils.redact import MIN_LITERAL_SECRET_CHARS, redact_secrets
+from penna.trace._redaction import valid_sha as _require_valid_sha
+from penna.utils.redact import redact_secrets
 
-_SHA_RE = re.compile(r"^[0-9a-fA-F]{8,64}$")
 _COMPACTION_TYPES = frozenset({
     "compaction_started",
     "compaction_done",
@@ -47,80 +47,11 @@ _PREVIEW_CHARS = 180
 _CACHE_DROP_RATIO = 0.5
 
 
-def env_known_secrets() -> tuple[str, ...]:
-    secrets: list[str] = []
-    for key, val in env_copy().items():
-        if not SECRET_NAME_PATTERN.search(key):
-            continue
-        cleaned = val.strip()
-        if len(cleaned) >= MIN_LITERAL_SECRET_CHARS and not is_placeholder_api_key(cleaned):
-            secrets.append(cleaned)
-    return tuple(dict.fromkeys(secrets))
-
-
-def redact_text(text: str, *, redact: bool = True, known_secrets: Iterable[str] = ()) -> str:
-    if not redact or not text:
-        return text
-    return redact_secrets(text, known_secrets)
-
-
-def redact_value(value: Any, *, redact: bool = True, known_secrets: Iterable[str] = ()) -> Any:
-    if not redact:
-        return value
-    secrets = tuple(known_secrets)
-    if isinstance(value, str):
-        return redact_secrets(value, secrets)
-    if not isinstance(value, (list, tuple, dict)):
-        return value
-    root: Any = [] if isinstance(value, (list, tuple)) else {}
-    stack: list[tuple[Any, Any]] = [(value, root)]
-    while stack:
-        src, dst = stack.pop()
-        if isinstance(src, (list, tuple)):
-            for item in src:
-                _redact_push(dst, None, item, secrets, stack)
-        else:
-            for k, v in src.items():
-                rk = redact_secrets(str(k), secrets) if isinstance(k, str) else k
-                _redact_push(dst, rk, v, secrets, stack)
-    return root
-
-
-def _redact_push(
-    dst: Any,
-    key: Any,
-    value: Any,
-    secrets: tuple[str, ...],
-    stack: list[tuple[Any, Any]],
-) -> None:
-    if isinstance(value, str):
-        out: Any = redact_secrets(value, secrets)
-    elif isinstance(value, (list, tuple)):
-        out = []
-        stack.append((value, out))
-    elif isinstance(value, dict):
-        out = {}
-        stack.append((value, out))
-    else:
-        out = value
-    if isinstance(dst, list):
-        dst.append(out)
-    else:
-        dst[key] = out
-
-
-def safe_trace_path(root: Path, rel: str) -> Path:
-    root_resolved = root.resolve()
-    target = (root_resolved / rel).resolve()
-    if not target.is_relative_to(root_resolved):
-        raise ValueError(f"trace path escapes root: {rel!r}")
-    return target
-
-
 def valid_sha(raw: Any) -> str | None:
-    if isinstance(raw, str) and _SHA_RE.fullmatch(raw):
-        return raw
-    return None
+    try:
+        return _require_valid_sha(raw)
+    except ValueError:
+        return None
 
 
 def load_trace_json(root: Path, rel: str) -> Any:

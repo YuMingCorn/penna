@@ -19,12 +19,12 @@ from penna.cli.app import build as build_agent
 from penna.cli.args import parse_args
 from penna.cli.trust_gate import ensure_workspace_trust
 from penna.model.pool import NoModelConfiguredError
-from penna.runtime.agent import (
+from penna.runtime.agent.agent import (
     Agent,
     BackgroundPermissionDecision,
     BackgroundPermissionRequest,
 )
-from penna.runtime.loop import PermissionResult, install_hook_runners, query
+from penna.runtime.core.loop import PermissionResult, install_hook_runners, query
 from penna.utils import events as ev
 
 ACP_PROTOCOL_VERSION = 1

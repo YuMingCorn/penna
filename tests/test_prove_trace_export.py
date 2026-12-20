@@ -1,4 +1,4 @@
-"""Forge prove: implicit invariant & counterexample checks for penna.runtime.trace_export.
+"""Forge prove: implicit invariant & counterexample checks for penna.trace.export.
 
 Every test exercises the real trace_export module against real filesystem trace
 directories and JSON/JSONL payloads (no mocks of the SUT).
@@ -16,7 +16,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from penna.runtime import trace_export as te
+from penna.trace import export as te
 
 _HEX_LOWER = "0123456789abcdef"
 _HEX_MIXED = "0123456789abcdefABCDEF"
@@ -738,7 +738,7 @@ def test_i23_redact_value_handles_deep_nesting_without_recursion_error() -> None
     secret = "opaque-deep-secret-9999"
     payload = "[" * depth + json.dumps(secret) + "]" * depth
     nested = json.loads(payload)
-    redacted = te._redact_value(nested, known_secrets=(secret,))
+    redacted = te.redact_value(nested, known_secrets=(secret,))
     cur: Any = redacted
     for _ in range(depth):
         cur = cur[0]
@@ -761,7 +761,7 @@ def test_i24_redact_value_masks_known_secrets_in_keys_and_values(
 ) -> None:
     data = {f"{prefix}{secret}{suffix}": [f"{prefix}{secret}{suffix}", {"nested": secret}]}
     original = json.dumps(data)
-    out = te._redact_value(data, known_secrets=(secret,))
+    out = te.redact_value(data, known_secrets=(secret,))
     assert secret not in json.dumps(out)
     assert json.dumps(data) == original  # non-mutating
 

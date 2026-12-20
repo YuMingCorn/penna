@@ -55,7 +55,8 @@ from penna.permission.checkpoint import (
     CheckpointManager,
 )
 from penna.runtime import events as ev
-from penna.runtime.agent_registry import (
+from penna.runtime.core.executor import CallBreaker, CallKey
+from penna.runtime.subagent.registry import (
     DONE,
     DONE_VISIBLE_S,
     FAILED,
@@ -66,7 +67,6 @@ from penna.runtime.agent_registry import (
     STOPPED,
     AgentRegistry,
 )
-from penna.runtime.executor import CallBreaker, CallKey
 from penna.runtime.usage import UsageTracker
 from penna.task.store import STATUSES, TERMINAL_STATUSES, TaskError, TaskStore
 from penna.tools.bash import MONITOR_LINE_CHARS, Job, JobManager, Monitor

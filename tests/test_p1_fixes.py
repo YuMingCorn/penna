@@ -40,10 +40,10 @@ from penna.model.sampling import RESERVED_BODY_KEYS, Sampling
 from penna.permission.engine import CheckScope, PermissionEngine
 from penna.permission.trust import scan_workspace_risks
 from penna.runtime import events as ev
-from penna.runtime import subagent as subagent_mod
-from penna.runtime.loop import ModelTurn, TurnRunner
-from penna.runtime.trace import Trace, trace_stream
+from penna.runtime.core.loop import ModelTurn, TurnRunner
+from penna.runtime.subagent import runner as subagent_mod
 from penna.tools.base import Tool, ToolContext, ToolOutput
+from penna.trace.recorder import Trace, trace_stream
 from penna.utils.events import StreamDone, ToolCallArgsDelta, ToolCallStart
 from tests.agent_factory import make_agent
 
