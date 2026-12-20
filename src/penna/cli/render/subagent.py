@@ -1,0 +1,139 @@
+"""Rich card projection for SubagentTimeline snapshots (History Inspector detail subview)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from rich.console import Console
+from rich.text import Text
+
+from ...runtime.subagent_transcript import (
+    NestedAgentItem,
+    NoticeItem,
+    TextItem,
+    ThinkingItem,
+    TimelineSnapshot,
+    ToolItem,
+)
+from ..panels.common import Fragments, rich_lines
+from ..tui_state import AgentCard, ThinkingCard
+from .cards import agent_text, card_text, thinking_text, timeline_tool_cards, tool_item_to_card
+from .primitives import STOP_LABELS, safe
+
+_NOTICE_STYLES = {
+    "compaction": "#a78bfa",
+    "permission": "yellow",
+    "status": "dim",
+    "report": "dim",
+}
+
+
+def _render_notice(console: Console, item: NoticeItem) -> Text:
+    prefix = "✗ " if item.is_error else ("? " if item.kind == "permission" else "· ")
+    style = "red" if item.is_error else _NOTICE_STYLES.get(item.kind, "dim")
+    return Text(safe(console, prefix + item.text), style=style)
+
+
+def _render_block(
+    renderable: Any,
+    width: int,
+) -> list[Fragments]:
+    return rich_lines([renderable], width)
+
+
+def _append_block(out: list[Fragments], block_lines: list[Fragments]) -> None:
+    if not block_lines:
+        return
+    if out:
+        out.append([("", "")])
+    out.extend(block_lines)
+
+
+def _last_text_item(snapshot: TimelineSnapshot) -> str | None:
+    for item in reversed(snapshot.items):
+        if isinstance(item, TextItem):
+            return item.text
+    return None
+
+
+def render_subagent_detail_lines(
+    snapshot: TimelineSnapshot,
+    width: int,
+    *,
+    expanded: bool,
+    console: Console,
+    agent_id: str = "",
+    workdir: Path | None = None,
+    spill_cache: dict[tuple[str, str, int], str] | None = None,
+) -> list[Fragments]:
+    """Render a TimelineSnapshot into styled prompt_toolkit Fragment lines matching main transcript cards."""
+    render_w = max(20, width - 2)
+    out: list[Fragments] = []
+
+    if snapshot.dropped_count > 0:
+        notice = Text(safe(console, f"… 已省略前 {snapshot.dropped_count} 個早期項目"), style="dim")
+        _append_block(out, _render_block(notice, render_w))
+
+    for item in snapshot.items:
+        if isinstance(item, ThinkingItem):
+            tcard = ThinkingCard(
+                id=item.id,
+                chars=item.chars,
+                text=item.text,
+                done=item.done,
+                duration_s=item.duration_s,
+                omitted=item.chars == 0 and not item.text,
+            )
+            rendered = thinking_text(console, tcard, expanded=expanded)
+            _append_block(out, _render_block(rendered, render_w))
+        elif isinstance(item, TextItem):
+            if item.text:
+                _append_block(out, _render_block(Text(item.text), render_w))
+        elif isinstance(item, ToolItem):
+            card = tool_item_to_card(
+                item,
+                agent_id=agent_id,
+                workdir=workdir,
+                spill_cache=spill_cache,
+            )
+            rendered = card_text(console, card, expanded)
+            _append_block(out, _render_block(rendered, render_w))
+        elif isinstance(item, NestedAgentItem):
+            acard = AgentCard(
+                id=item.id,
+                name=item.name,
+                description=item.description,
+                model=item.model,
+                background=item.background,
+                title=item.title,
+                status=item.status,
+                summary=item.summary,
+                label=item.label,
+                result=item.result,
+            )
+            rendered = agent_text(console, acard, expanded)
+            _append_block(out, _render_block(rendered, render_w))
+        elif isinstance(item, NoticeItem):
+            rendered = _render_notice(console, item)
+            _append_block(out, _render_block(rendered, render_w))
+
+    final_text = snapshot.final_result
+    if final_text:
+        last_text = _last_text_item(snapshot)
+        if last_text is None or last_text.strip() != final_text.strip():
+            stop_key = snapshot.final_stop or ""
+            stop_label = STOP_LABELS.get(stop_key, stop_key) if stop_key else ""
+            header_txt = f"■ 結束（{stop_label}）" if stop_label else "■ 結束"
+            header = Text(safe(console, header_txt), style="bold dim")
+            block = _render_block(header, render_w)
+            block.extend(_render_block(Text(final_text), render_w))
+            _append_block(out, block)
+
+    return out
+
+
+__all__ = [
+    "render_subagent_detail_lines",
+    "timeline_tool_cards",
+]

@@ -23,10 +23,10 @@ from ...model.pool import MODEL_TIERS, normalize_tier
 from ...model.sampling import Sampling
 from ..keymap import CURSOR_MARK, delete_selection, paste_as_one_line, selection_span
 from .common import (DIM, ERROR, MUTED, NAV_CHAR_KEYS, OK, PICK_CHAR_KEYS, PROBING, UI_SCOPE_CYCLE, WARN,
-                     Fragments, clip, config_fingerprint, cursor_view, fit, probe_detail, probe_status,
+                     Fragments, config_fingerprint, cursor_view, fit, probe_detail, probe_status,
                      selected_view)
-from ..slider import (CUSTOM_SENTINEL, SliderSpec, numeric_slider, preset_slider, render_slider_bar, slider_index,
-                      slider_value_label, step_slider)
+from .widgets import OptionPicker, SliderControl, render_panel_frame
+from ..slider import CUSTOM_SENTINEL, SliderSpec, numeric_slider, preset_slider, slider_index, slider_value_label
 from ..theme import current_theme
 
 TIERS = MODEL_TIERS
@@ -964,20 +964,15 @@ class NodeForm:
         if spec is None:
             self.picking_slider = None
             return
-        if key in ("escape", "c-c", "c-d"):
+        action, nxt = SliderControl(spec, idx).step(key)
+        if action == "cancel":
             self.picking_slider = None
             self.message = (MUTED, f"{field_key} 沒有修改")
-        elif key in ("left", "up", "s-tab"):
-            self.picking_slider = (field_key, step_slider(spec, idx, -1))
-        elif key in ("right", "down", "tab"):
-            self.picking_slider = (field_key, step_slider(spec, idx, 1))
-        elif key == "home":
-            self.picking_slider = (field_key, 0)
-        elif key == "end":
-            self.picking_slider = (field_key, len(spec.stops) - 1)
-        elif key == "enter":
-            chosen = spec.stops[idx]
-            label = spec.labels[idx]
+        elif action == "move":
+            self.picking_slider = (field_key, nxt)
+        elif action == "confirm":
+            chosen = spec.stops[nxt]
+            label = spec.labels[nxt]
             self.picking_slider = None
             if chosen is CUSTOM_SENTINEL:
                 self._start_edit(field_key)
@@ -1006,15 +1001,14 @@ class NodeForm:
         assert self.picking_choice is not None
         field_key, idx = self.picking_choice
         options = CHOICES[field_key]
-        if key in ("escape", "c-c", "c-d"):
+        action, nxt = OptionPicker(options, idx).step(key)
+        if action == "cancel":
             self.picking_choice = None
             self.message = (MUTED, f"{field_key} 沒有修改")
-        elif key in ("left", "up", "s-tab"):
-            self.picking_choice = (field_key, (idx - 1) % len(options))
-        elif key in ("right", "down", "tab"):
-            self.picking_choice = (field_key, (idx + 1) % len(options))
-        elif key == "enter":
-            chosen = options[idx]
+        elif action == "move":
+            self.picking_choice = (field_key, nxt)
+        elif action == "confirm":
+            chosen = options[nxt]
             self.picking_choice = None
             if field_key == SCOPE_ROW:
                 self.scope = chosen
@@ -1249,15 +1243,14 @@ class NodeForm:
             body, cursor_line = self._form_body(width)
         top = min(max(self._top, cursor_line - body_h + 1), max(0, cursor_line - 1))
         self._top = top = max(0, min(top, max(0, len(body) - body_h)))
-        shown = body[top:top + body_h]
-        shown += [[] for _ in range(body_h - len(shown))]
-        lines = [clip(title, width), [(DIM, "─" * width)], *shown, self._detail(width), self._hint(width)]
-        out: Fragments = []
-        for i, line in enumerate(lines):
-            if i:
-                out.append(("", "\n"))
-            out.extend(line)
-        return out
+        return render_panel_frame(
+            title,
+            body[top:top + body_h],
+            self._hint(width),
+            width,
+            body_h,
+            footer=self._detail(width),
+        )
 
     def _template_body(self, width: int) -> tuple[list[Fragments], int]:
         accent = current_theme().accent
@@ -1338,8 +1331,9 @@ class NodeForm:
         accent = current_theme().accent
         picking = on and self.picking_slider is not None and self.picking_slider[0] == key
         if picking and self.picking_slider is not None:
-            bar = render_slider_bar(spec, self.picking_slider[1])
-            return [(f"reverse bold fg:{accent}", fit(f" {bar} ", width))]
+            return SliderControl(spec, self.picking_slider[1]).render(
+                width, reverse=True, padded=True, accent=accent,
+            )
         if key == "model":
             text, style = _shown_param(
                 self.draft, key, self.existing, original_name=self.original_name,
@@ -1375,22 +1369,12 @@ class NodeForm:
     def _choices(self, key: str, width: int, on: bool) -> Fragments:
         picking = on and self.picking_choice is not None and self.picking_choice[0] == key
         options = CHOICES[key]
-        active = options[self.picking_choice[1]] if picking and self.picking_choice is not None else self.current_choice(key)
-        accent = current_theme().accent
-        out: Fragments = []
-        used = 0
-        for choice in options:
-            label = f" {choice} "
-            if used + get_cwidth(label) > width:
-                break
-            if choice == active:
-                style = f"reverse bold fg:{accent}" if picking else f"bold fg:{accent}"
-            else:
-                style = MUTED
-            out.append((style, label))
-            used += get_cwidth(label)
-        out.append(("", " " * max(0, width - used)))
-        return out
+        if picking and self.picking_choice is not None:
+            active_idx = self.picking_choice[1]
+        else:
+            active = self.current_choice(key)
+            active_idx = options.index(active) if active in options else -1
+        return OptionPicker(options, active_idx).render_pills(width, picking=picking)
 
     def _detail(self, width: int) -> Fragments:
         if self.picking_template:

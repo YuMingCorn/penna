@@ -57,7 +57,8 @@ from ...permission.modes import MODES
 from ...runtime.loop import install_hook_runners
 from ...cli.render import data_table, kv_table, safe, section
 from ..args import validate_base_url
-from ..panels.panel import ConfigRow, ConstantRow, SettingsPanel, UI_SCOPE_CYCLE, rich_lines
+from ..panels.common import rich_lines
+from ..panels.panel import ConfigRow, ConstantRow, SettingsPanel, UI_SCOPE_CYCLE
 from ..quill import quill
 from ..slider import SliderSpec, numeric_slider, preset_slider
 from ..spinner import spinner_spec_from_config

@@ -10,9 +10,11 @@ from __future__ import annotations
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal
 
 from prompt_toolkit.utils import get_cwidth
+from rich.console import Console
 
 from ...runtime.agent_registry import (
     ACTIVE_STATUSES,
@@ -27,7 +29,12 @@ from ...runtime.agent_registry import (
 from .agent import fmt_clock, fmt_tokens
 from .panel import DIM, MUTED, NAV_CHAR_KEYS, Fragments, clip, fit
 from .common import wrap_line
+from .widgets import render_panel_frame, render_tab_bar
+from ..render.subagent import render_subagent_detail_lines
 from ..theme import current_theme
+
+if TYPE_CHECKING:
+    from ...runtime.subagent_transcript import TimelineSnapshot
 
 OK, WARN, ERROR, MONITOR_COLOR, AGENT_COLOR = (
     "fg:#22c55e",
@@ -41,8 +48,8 @@ HINT_LIST = "Tab/←/→ 切換分頁 · ↑/↓/j/k 選擇 · Enter 詳情 · u
 HINT_LIST_NARROW = "Tab/←→ 分頁 · ↑↓/jk 選 · Enter 詳情 · x 停 · Esc/q 關"
 HINT_AGENTS = "Tab/←/→ 切換分頁 · ↑/↓/j/k 選擇 · g/G 首尾 · r 更新 · Esc/q 關閉"
 HINT_AGENTS_NARROW = "Tab/←→ 分頁 · ↑↓/jk 選 · r 更新 · Esc/q 關"
-HINT_DETAIL = "↑/↓/j/k 捲動 · ←/→ 切換項目 · g/G 首尾 · u 解除監看 · x 停止 · Esc/q 回清單"
-HINT_DETAIL_NARROW = "↑↓/jk 捲動 · ←→ 切換 · u 解監看 · x 停 · Esc/q 返回"
+HINT_DETAIL = "↑/↓/j/k 捲動 · ←/→ 切換項目 · o/Ctrl+O 展開/收合 · g/G 首尾 · u 解除監看 · x 停止 · Esc/q 回清單"
+HINT_DETAIL_NARROW = "↑↓/jk 捲動 · ←→ 切換 · o 展開/收合 · x 停 · Esc/q 返回"
 
 _AGENT_SOURCE_LABELS = {
     "builtin": "內建",
@@ -226,6 +233,8 @@ class ActivityPanel:
         fetch_items: Callable[[], Sequence[Any]],
         fetch_log: Callable[[str], Sequence[str]] | None = None,
         *,
+        fetch_timeline: Callable[[str], TimelineSnapshot | None] | None = None,
+        workdir: Path | None = None,
         stop_item: Callable[[str], bool | tuple[bool, str]] | None = None,
         clear_item: Callable[[str], bool | tuple[bool, str] | None] | None = None,
         detach_monitor: Callable[[str], bool | tuple[bool, str]] | None = None,
@@ -240,6 +249,8 @@ class ActivityPanel:
 
         self._fetch_items = fetch_items
         self._fetch_log = fetch_log
+        self._fetch_timeline = fetch_timeline
+        self._workdir = Path(workdir) if workdir is not None else None
         self._stop_item = stop_item
         self._clear_item = clear_item
         self._detach_monitor = detach_monitor
@@ -269,7 +280,11 @@ class ActivityPanel:
         self._detail_last_top = 0
         self._detail_last_max = 0
         self._detail_page = 10
+        self._detail_expanded: bool = False
+        self._spill_cache: dict[tuple[str, str, int], str] = {}
+        self._detail_console = Console(highlight=False)
         self._detail_wrap_cache: tuple[str, int, int, tuple[Any, ...], list[str]] | None = None
+        self._detail_timeline_cache: tuple[str, int, int, bool, list[Fragments]] | None = None
         self._last_refresh = -1e9
         self.refresh()
         if initial_id is not None:
@@ -357,6 +372,9 @@ class ActivityPanel:
             self._ask_stop()
             return
         if self.subview == "detail":
+            if key == "c-o":
+                self._toggle_detail_expand()
+                return
             if key == "left":
                 self._cycle_item(-1)
                 return
@@ -429,6 +447,8 @@ class ActivityPanel:
             self._cycle_item(-1)
         elif self.subview == "detail" and text == "l":
             self._cycle_item(1)
+        elif self.subview == "detail" and text == "o":
+            self._toggle_detail_expand()
         elif self.subview == "list" and text == "h":
             self.handle("left")
         elif self.subview == "list" and text == "l":
@@ -446,6 +466,11 @@ class ActivityPanel:
             self._ask_stop()
         elif text == " " and self.subview == "detail":
             self._scroll_detail(self._detail_page)
+
+    def _toggle_detail_expand(self) -> None:
+        self._detail_expanded = not self._detail_expanded
+        self._detail_wrap_cache = None
+        self._detail_timeline_cache = None
 
     def _cycle_item(self, delta: int) -> None:
         if len(self.items) <= 1:
@@ -578,22 +603,20 @@ class ActivityPanel:
                 slot_note = f" · slots {active_bg}/{max_bg}"
             except Exception:  # noqa: BLE001
                 slot_note = ""
-        act_tab_style = f"bold fg:{accent}" if self.tab == "activity" else DIM
-        ag_tab_style = f"bold fg:{accent}" if self.tab == "agents" else DIM
-        act_tab_label = f"[活動 {len(self.items)}]" if self.tab == "activity" else f"活動 {len(self.items)}"
-        ag_tab_label = f"[具名代理 {len(self.named_agents)}]" if self.tab == "agents" else f"具名代理 {len(self.named_agents)}"
         count_note = (
             f" · {running_n} 執行中{slot_note} · {view_note}"
             if self.tab == "activity"
             else f" · {len(self.named_agents)} 個定義"
         )
-        title: Fragments = [
-            (f"bold fg:{accent}", " 背景活動檢視 "),
-            (act_tab_style, f" {act_tab_label} "),
-            (DIM, "|"),
-            (ag_tab_style, f" {ag_tab_label} "),
-            (DIM, count_note),
-        ]
+        title = render_tab_bar(
+            [("activity", f"活動 {len(self.items)}"), ("agents", f"具名代理 {len(self.named_agents)}")],
+            self.tab,
+            prefix=" 背景活動檢視 ",
+            suffix=[(DIM, count_note)],
+            style_mode="bracket",
+            separator=(DIM, "|"),
+            accent=accent,
+        )
 
         if self.subview == "detail":
             body_lines = self._render_detail(width, body_h)
@@ -602,18 +625,7 @@ class ActivityPanel:
         else:
             body_lines = self._render_list(width, body_h)
 
-        all_lines: list[Fragments] = [
-            clip(title, width),
-            [(DIM, "─" * width)],
-            *body_lines,
-            self._hint(width),
-        ]
-        out: Fragments = []
-        for i, line in enumerate(all_lines):
-            if i:
-                out.append(("", "\n"))
-            out.extend(line)
-        return out
+        return render_panel_frame(title, body_lines, self._hint(width), width, body_h)
 
     def _render_list(self, width: int, height: int) -> list[Fragments]:
         accent = current_theme().accent
@@ -704,6 +716,12 @@ class ActivityPanel:
         if len(self.items) > 1:
             meta.append((DIM, f" · ←/→ 切換 ({self.cursor + 1}/{len(self.items)})"))
 
+        wrap_w = max(1, width - 2)
+        styled_lines = self._render_agent_timeline(item, wrap_w)
+        if styled_lines is not None:
+            expand_note = "已展開" if self._detail_expanded else "已收合"
+            return self._paginate_detail(meta, styled_lines, item, width, height, mode_note=expand_note)
+
         raw_lines: Sequence[str] = ()
         if self._fetch_log is not None:
             try:
@@ -712,7 +730,6 @@ class ActivityPanel:
             except Exception as exc:  # noqa: BLE001
                 raw_lines = (f"（讀取輸出失敗：{exc}）",)
 
-        wrap_w = max(1, width - 2)
         n_raw = len(raw_lines)
         text_len = sum(len(ln) for ln in raw_lines) if n_raw else 0
         tail_fp: tuple[Any, ...] = (
@@ -739,21 +756,71 @@ class ActivityPanel:
                 wrapped = ["（尚無輸出或工具紀錄）"]
             self._detail_wrap_cache = (item.id, wrap_w, text_len, tail_fp, wrapped)
 
+        plain_lines: list[Fragments] = [[("", line)] for line in wrapped]
+        return self._paginate_detail(meta, plain_lines, item, width, height, styled=False)
+
+    def _paginate_detail(
+        self,
+        meta: Fragments,
+        lines: list[Fragments],
+        item: ActivityItem,
+        width: int,
+        height: int,
+        *,
+        mode_note: str = "",
+        styled: bool = True,
+    ) -> list[Fragments]:
         content_h = max(1, height - 2)
-        top_max = max(0, len(wrapped) - content_h)
+        top_max = max(0, len(lines) - content_h)
         top = top_max if self._detail_top is None else min(self._detail_top, top_max)
         self._detail_last_top, self._detail_last_max = top, top_max
 
-        pos_note = "尾端" if top >= top_max else f"第 {top + 1}–{min(len(wrapped), top + content_h)} / {len(wrapped)} 行"
+        pos_note = "尾端" if top >= top_max else f"第 {top + 1}–{min(len(lines), top + content_h)} / {len(lines)} 行"
         desc_part = f"{item.description[:40]} · " if item.description else ""
-        sub_head = f"── 輸出／逐字稿（{desc_part}{pos_note}）"
+        mode_part = f"{mode_note} · " if mode_note else ""
+        sub_head = f"── 輸出／逐字稿（{desc_part}{mode_part}{pos_note}）"
         sub_bar: Fragments = [(DIM, sub_head + "─" * max(0, width - get_cwidth(sub_head)))]
 
         out: list[Fragments] = [clip(meta, width), clip(sub_bar, width)]
-        for line in wrapped[top:top + content_h]:
-            out.append([("", " " + line)])
+        for frags in lines[top:top + content_h]:
+            if styled:
+                out.append(clip([("", " "), *frags], width))
+            else:
+                out.append([("", " " + frags[0][1])] if frags else [("", " ")])
         out += [[] for _ in range(height - len(out))]
         return out
+
+    def _render_agent_timeline(self, item: ActivityItem, wrap_w: int) -> list[Fragments] | None:
+        if item.kind != "agent" or self._fetch_timeline is None:
+            return None
+        try:
+            snapshot = self._fetch_timeline(item.id)
+        except Exception as exc:  # noqa: BLE001
+            return [[(ERROR, f"（讀取逐字稿失敗：{exc}）")]]
+        if snapshot is None:
+            return None
+        cached = self._detail_timeline_cache
+        if (
+            cached is not None
+            and cached[0] == item.id
+            and cached[1] == wrap_w
+            and cached[2] == snapshot.version
+            and cached[3] == self._detail_expanded
+        ):
+            return cached[4]
+        rendered = render_subagent_detail_lines(
+            snapshot,
+            wrap_w + 2,
+            expanded=self._detail_expanded,
+            console=self._detail_console,
+            agent_id=item.id,
+            workdir=self._workdir,
+            spill_cache=self._spill_cache,
+        )
+        if not rendered:
+            rendered = [[(MUTED, "（尚無輸出或工具紀錄）")]]
+        self._detail_timeline_cache = (item.id, wrap_w, snapshot.version, self._detail_expanded, rendered)
+        return rendered
 
     def _render_named_agents(self, width: int, height: int) -> list[Fragments]:
         accent = current_theme().accent

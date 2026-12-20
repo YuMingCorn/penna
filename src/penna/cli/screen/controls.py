@@ -54,7 +54,7 @@ class OutputControl(UIControl):
     def create_content(self, width: int, height: int) -> UIContent:
         panel = self.screen.panel
         if panel is not None:           # 只有 /settings 這類整頁面板蓋掉對話；AskUser 表單畫在分隔線下方
-            from ..panels.panel import split_lines
+            from ..panels.common import split_lines
             rows = split_lines(panel.render(width - 1, height))
             cursor = caret_point(rows)
             self.has_caret = cursor is not None

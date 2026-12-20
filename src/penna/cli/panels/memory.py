@@ -15,6 +15,7 @@ from prompt_toolkit.utils import get_cwidth
 
 from .panel import DIM, ERROR, MUTED, NAV_CHAR_KEYS, OK, WARN, Fragments, clip, fit
 from .common import wrap_line
+from .widgets import render_panel_frame
 from ..theme import current_theme
 
 HINT_LIST = "↑/↓/j/k 選擇 · g/G 頂端/尾端 · Enter 預覽 · d 刪除 · v 驗證 · r 重建雜湊 · c 整併 · Esc/q 關閉"
@@ -468,19 +469,14 @@ class MemoryPanel:
         else:
             body_lines = self._render_list(width, body_h)
 
-        all_lines: list[Fragments] = [
-            clip(title, width),
-            clip(summary, width),
-            [(DIM, "─" * width)],
-            *body_lines,
+        return render_panel_frame(
+            title,
+            body_lines,
             self._hint(width),
-        ]
-        out: Fragments = []
-        for i, line in enumerate(all_lines):
-            if i:
-                out.append(("", "\n"))
-            out.extend(line)
-        return out
+            width,
+            body_h,
+            subtitle=summary,
+        )
 
     def _render_list(self, width: int, height: int) -> list[Fragments]:
         accent = current_theme().accent

@@ -470,6 +470,8 @@ async def setup_interactive_ui(
         return ActivityPanel(
             fetch_items=lambda: build_activity_items(_rows(pause_eviction=True), app.agent.services.jobs.jobs),
             fetch_log=lambda name: log_background_row(app.agent, name),
+            fetch_timeline=app.agent.services.agent_registry.timeline_snapshot,
+            workdir=app.agent.scope.workdir,
             stop_item=lambda name: stop_background_row(app.agent, name),
             clear_item=lambda name: clear_background_row(app.agent, name, dismissed_shells),
             detach_monitor=app.agent.services.jobs.detach_monitor,
@@ -865,6 +867,7 @@ def build_session_renderer(
         screen.on_clear_transcript = renderer.reset_cards
         screen.set_spinner_spec(spinner_spec_from_config(cfg))
         renderer.agent_log_fn = agent.services.agent_registry.transcript
+        renderer.agent_timeline_fn = agent.services.agent_registry.timeline_snapshot
     out = JsonOutput(stream_json, session_id) if json_out else renderer
     return renderer, out
 

@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import io
 from typing import Any
 
-from ..keymap import with_caret
+from rich.console import Console, RenderableType
+
+from ..keymap import CURSOR_MARK, with_caret
+from ..theme import no_color_enabled
 
 Fragments = list[tuple[str, str]]
 UI_SCOPE_CYCLE = ("user", "project")
@@ -163,3 +167,31 @@ def selected_view(text: str, span: tuple[int, int], cursor: int, width: int) -> 
             used += cwidth(part)
     out.append(("", " " * max(0, width - used)))
     return with_caret(out, cursor - start)
+
+
+def rich_lines(renderables: list[RenderableType], width: int) -> list[Fragments]:
+    from prompt_toolkit.formatted_text import ANSI, to_formatted_text
+
+    no_color = no_color_enabled()
+    console = Console(file=io.StringIO(), force_terminal=True,
+                      color_system=None if no_color else "truecolor",
+                      no_color=no_color, legacy_windows=False,
+                      highlight=False, width=max(20, width))
+    with console.capture() as cap:
+        for r in renderables:
+            console.print(r)
+    lines = split_lines(to_formatted_text(ANSI(cap.get())))
+    while lines and not lines[-1]:
+        lines.pop()
+    return lines
+
+
+def split_lines(frags: Fragments) -> list[Fragments]:
+    lines: list[Fragments] = [[]]
+    for style, text in frags:
+        for i, part in enumerate(text.split("\n")):
+            if i:
+                lines.append([])
+            if part or (not i and style == CURSOR_MARK):      # 游標標記沒有文字，也要留著
+                lines[-1].append((style, part))
+    return lines

@@ -1,12 +1,9 @@
 from __future__ import annotations
 
 import asyncio
-import io
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
-
-from rich.console import Console, RenderableType
 
 from ...config.defaults import int_constant
 from ...context.config import USER_SCOPE_KEYS, mask_url_password
@@ -16,9 +13,9 @@ from ..keymap import (CURSOR_MARK, add_edit_bindings, add_ignore_alt_chords, del
 from .common import (DIM, ERROR, MUTED, NAV_CHAR_KEYS, OK, PICK_CHAR_KEYS, PROBING, UI_SCOPE_CYCLE, UNPROBED,
                      WARN, Fragments, clip, config_fingerprint, cursor_view, cwidth as _cwidth, fit,
                      probe_detail, probe_status, selected_view)
-from ..slider import (CUSTOM_SENTINEL, SliderSpec, render_slider_bar, slider_index, slider_value_label,
-                      step_slider)
-from ..theme import current_theme, no_color_enabled
+from .widgets import OptionPicker, SliderControl, render_panel_frame, render_tab_bar, step_option_key
+from ..slider import CUSTOM_SENTINEL, SliderSpec, slider_index, slider_value_label
+from ..theme import current_theme
 
 TABS = ("Status", "Config", "Models", "Usage", "Stats", "Constants")
 TAB_LABELS = {"Status": "狀態", "Config": "設定", "Models": "模型", "Usage": "用量", "Stats": "統計", "Constants": "常數"}
@@ -144,34 +141,6 @@ class ConstantRow:
     pending: str = ""           # 執行中的值和檔案不同時的說明
     minimum: str = ""
     maximum: str = ""
-
-
-def rich_lines(renderables: list[RenderableType], width: int) -> list[Fragments]:
-    from prompt_toolkit.formatted_text import ANSI, to_formatted_text
-
-    no_color = no_color_enabled()
-    console = Console(file=io.StringIO(), force_terminal=True,
-                      color_system=None if no_color else "truecolor",
-                      no_color=no_color, legacy_windows=False,
-                      highlight=False, width=max(20, width))
-    with console.capture() as cap:
-        for r in renderables:
-            console.print(r)
-    lines = split_lines(to_formatted_text(ANSI(cap.get())))
-    while lines and not lines[-1]:
-        lines.pop()
-    return lines
-
-
-def split_lines(frags: Fragments) -> list[Fragments]:
-    lines: list[Fragments] = [[]]
-    for style, text in frags:
-        for i, part in enumerate(text.split("\n")):
-            if i:
-                lines.append([])
-            if part or (not i and style == CURSOR_MARK):      # 游標標記沒有文字，也要留著
-                lines[-1].append((style, part))
-    return lines
 
 
 class SettingsPanel:
@@ -424,19 +393,14 @@ class SettingsPanel:
             self.sliding = None
             return
         spec = row.slider
-        if key in ("escape", "c-c", "c-d"):
+        action, nxt = SliderControl(spec, self.sliding).step(key)
+        if action == "cancel":
             self.sliding = None
-        elif key in ("left", "up", "s-tab"):
-            self.sliding = step_slider(spec, self.sliding, -1)
-        elif key in ("right", "down", "tab"):
-            self.sliding = step_slider(spec, self.sliding, 1)
-        elif key == "home":
-            self.sliding = 0
-        elif key == "end":
-            self.sliding = len(spec.stops) - 1
-        elif key == "enter":
-            idx, self.sliding = self.sliding, None
-            stop_val = spec.stops[idx]
+        elif action == "move":
+            self.sliding = nxt
+        elif action == "confirm":
+            self.sliding = None
+            stop_val = spec.stops[nxt]
             if stop_val is CUSTOM_SENTINEL:
                 self._reset_field(row)
                 self.editing = True
@@ -453,14 +417,13 @@ class SettingsPanel:
         if not choices:
             self.picking = None
             return
-        if key in ("escape", "c-c", "c-d"):
+        action, nxt = OptionPicker(choices, self.picking).step(key)
+        if action == "cancel":
             self.picking = None
-        elif key in ("left", "up", "s-tab"):
-            self.picking = (self.picking - 1) % len(choices)
-        elif key in ("right", "down", "tab"):
-            self.picking = (self.picking + 1) % len(choices)
-        elif key == "enter":
-            value, self.picking = choices[self.picking], None
+        elif action == "move":
+            self.picking = nxt
+        elif action == "confirm":
+            value, self.picking = choices[nxt], None
             if is_scope:
                 self.config_scope = value
                 self.message = (MUTED, f"寫入範圍已切換為 {value}")
@@ -731,15 +694,14 @@ class SettingsPanel:
         assert self.model_picking is not None
         kind, target, idx = self.model_picking
         options = self._model_pick_options(kind)
-        if key in ("escape", "c-c", "c-d"):
+        action, nxt = step_option_key(len(options), idx, key)
+        if action == "cancel":
             self.model_picking = None
             self.message = (MUTED, "已取消修改")
-        elif key in ("left", "up", "s-tab"):
-            self.model_picking = (kind, target, (idx - 1) % len(options))
-        elif key in ("right", "down", "tab"):
-            self.model_picking = (kind, target, (idx + 1) % len(options))
-        elif key == "enter":
-            chosen = options[idx]
+        elif action == "move":
+            self.model_picking = (kind, target, nxt)
+        elif action == "confirm":
+            chosen = options[nxt]
             self.model_picking = None
             if kind == "scope":
                 self.model_scope = chosen
@@ -909,15 +871,14 @@ class SettingsPanel:
     def _handle_constant_pick(self, key: str) -> None:
         if self.constant_picking is None:
             return
-        if key in ("escape", "c-c", "c-d"):
+        action, nxt = OptionPicker(UI_SCOPE_CYCLE, self.constant_picking).step(key)
+        if action == "cancel":
             self.constant_picking = None
             self.message = (MUTED, "已取消修改")
-        elif key in ("left", "up", "s-tab"):
-            self.constant_picking = (self.constant_picking - 1) % len(UI_SCOPE_CYCLE)
-        elif key in ("right", "down", "tab"):
-            self.constant_picking = (self.constant_picking + 1) % len(UI_SCOPE_CYCLE)
-        elif key == "enter":
-            chosen, self.constant_picking = UI_SCOPE_CYCLE[self.constant_picking], None
+        elif action == "move":
+            self.constant_picking = nxt
+        elif action == "confirm":
+            chosen, self.constant_picking = UI_SCOPE_CYCLE[nxt], None
             self.scope = chosen
             self.message = (MUTED, f"常數寫入範圍：{chosen}")
 
@@ -996,7 +957,6 @@ class SettingsPanel:
         width, height = max(30, width), max(8, height)
         body_h = height - 4
         self._page = max(1, body_h - 1)
-        lines: list[Fragments] = [clip(self._tab_bar(width), width), [(DIM, "─" * width)]]
         if self.tab == "Config":
             body, foot = self._config_lines(width, body_h)
         elif self.tab == "Models":
@@ -1010,38 +970,35 @@ class SettingsPanel:
             body = content[top:top + body_h]
             more = len(content) - top - body_h
             foot = [(DIM, f"還有 {more} 行 · ↓/PgDn 往下" if more > 0 else ("↑ 往上捲" if top else ""))]
-        body += [[] for _ in range(body_h - len(body))]
-        lines += body + [foot, clip(self._hint_line(), width)]
-        out: Fragments = []
-        for i, line in enumerate(lines):
-            if i:
-                out.append(("", "\n"))
-            out.extend(line)
-        return out
+        return render_panel_frame(
+            self._tab_bar(width),
+            body,
+            self._hint_line(),
+            width,
+            body_h,
+            footer=foot,
+        )
 
     def _tab_bar(self, width: int = 10 ** 6) -> Fragments:
-        full = _cwidth(" Settings  ") + sum(_cwidth(f" {t} {TAB_LABELS[t]}  ") for t in TABS)
-        frags: Fragments = [(f"bold fg:{current_theme().accent}", " Settings "), ("", " ")] if full <= width else []
-        for t in TABS:
-            label = f" {t} {TAB_LABELS[t]} " if full <= width else f" {t} "
-            frags.append((f"reverse bold fg:{current_theme().accent}", label) if t == self.tab else (MUTED, label))
-            frags.append(("", " "))
-        return frags
+        return render_tab_bar(
+            [(t, f"{t} {TAB_LABELS[t]}") for t in TABS],
+            self.tab,
+            prefix=" Settings ",
+            short_labels={t: t for t in TABS},
+            width=width,
+            style_mode="reverse",
+            separator=("", " "),
+            hide_prefix_when_narrow=True,
+        )
 
     def _scope_row_fragments(self, label_w: int, value_w: int, on: bool, picking: bool,
                              current: str, pick_idx: int) -> Fragments:
         accent = current_theme().accent
-        active = UI_SCOPE_CYCLE[pick_idx] if picking else current
+        active_idx = pick_idx if picking else (UI_SCOPE_CYCLE.index(current) if current in UI_SCOPE_CYCLE else -1)
         line: Fragments = [(f"bold fg:{accent}" if on else "", ("❯ " if on else "  ") + fit(MODEL_SCOPE_ROW, label_w))]
-        used = 0
-        for sc in UI_SCOPE_CYCLE:
-            pill = f" {sc} "
-            chosen = sc == active
-            style = (f"reverse bold fg:{accent}" if picking else f"bold fg:{accent}") if chosen else MUTED
-            line.append((style, pill))
-            used += _cwidth(pill)
-        if value_w > used:
-            line.append(("", " " * (value_w - used)))
+        line.extend(OptionPicker(UI_SCOPE_CYCLE, active_idx).render_pills(
+            value_w, picking=picking, accent=accent, truncate=False,
+        ))
         return line
 
     def _hint_line(self) -> Fragments:
@@ -1206,7 +1163,7 @@ class SettingsPanel:
             if not read_only and on and self.editing:
                 line += self._field_fragments(value_w)
             elif not read_only and on and self.sliding is not None and r.slider is not None:
-                line.append((f"bold fg:{current_theme().accent}", fit(render_slider_bar(r.slider, self.sliding), value_w)))
+                line += SliderControl(r.slider, self.sliding).render(value_w)
             elif not read_only and on and self.picking is not None:
                 line += self._choice_fragments(r, value_w)
             else:
@@ -1241,29 +1198,15 @@ class SettingsPanel:
         return [("underline", before), (CURSOR_MARK, ""), ("reverse", at), ("underline", after),
                 ("", " " * max(0, width - used))]
 
-    def _constants_lines(self, width: int, height: int) -> tuple[list[Fragments], Fragments]:
-        """Row-1 寫入範圍、篩選狀態、欄名、依子系統分組的常數、目前這列的說明；腳註列放這列的預設值、範圍與來源。"""
-        accent = f"bold fg:{current_theme().accent}"
-        on_scope = self.constant_cursor == 0
-        picking_scope = on_scope and self.constant_picking is not None
-        scope_label_w = _cwidth(MODEL_SCOPE_ROW) + 2
-        scope_line = clip(self._scope_row_fragments(scope_label_w, max(0, width - 2 - scope_label_w), on_scope,
-                                                    picking_scope, self.scope, self.constant_picking or 0), width)
-        rows = self.visible_constants()
-        total = len(self.constant_rows)
+    def _constants_filter_line(self, width: int, visible_count: int, total: int) -> Fragments:
         if self.filtering:
             filter_line: Fragments = [(MUTED, " 篩選 /")] + self._field_fragments(max(8, width - 8))
         else:
-            tail = f" 篩選 /{self.filter}（{len(rows)}/{total}）" if self.filter else f" 共 {total} 項"
+            tail = f" 篩選 /{self.filter}（{visible_count}/{total}）" if self.filter else f" 共 {total} 項"
             filter_line = [(MUTED, tail)]
-        filter_line = clip(filter_line, width)
-        if not rows:
-            self.constant_cursor = 0
-            return (
-                [scope_line, filter_line, [], [(DIM, "沒有符合篩選的常數" if total else "沒有可調整的常數")]],
-                [(MUTED, fit(f"寫入範圍 {self.scope}（修改或還原常數時寫入的設定檔）", width))],
-            )
-        self.constant_cursor = max(0, min(self.constant_cursor, len(rows)))
+        return clip(filter_line, width)
+
+    def _constants_column_layout(self, width: int) -> tuple[int, int, int, int, int, bool, bool]:
         every = self.constant_rows                      # 欄寬依全部的常數算，篩選時欄位不會跳動
         name_w0 = min(46, max(_cwidth(r.name) for r in every) + 1)
         val_w = min(14, max(_cwidth(r.shown) for r in every) + 1)
@@ -1277,6 +1220,68 @@ class SettingsPanel:
         if name_w < 26:
             show_default, name_w = False, name_w + def_w
         name_w = max(14, min(name_w0, name_w))
+        return name_w, val_w, def_w, bounds_w, src_w, show_default, show_bounds
+
+    def _constant_row_line(
+        self,
+        r: ConstantRow,
+        on: bool,
+        layout: tuple[int, int, int, int, int, bool, bool],
+        accent: str,
+    ) -> Fragments:
+        name_w, val_w, def_w, bounds_w, src_w, show_default, show_bounds = layout
+        bad = bool(r.error)
+        style = ("fg:#ef4444" if bad else "") + (" bold" if on else "")
+        line: Fragments = [(accent if on else "", ("❯ " if on else "  ") + fit(r.name, name_w))]
+        if on and self.editing and not self.filtering:
+            line += self._field_fragments(val_w)
+        else:
+            line.append((style.strip(), fit(r.shown, val_w)))
+        line.append((DIM, fit(r.source, src_w)))
+        if show_default:
+            line.append((DIM, fit(r.default, def_w)))
+        if show_bounds:
+            line.append((DIM, fit(r.bounds, bounds_w)))
+        marks: Fragments = []
+        if r.restart_bound:
+            marks.append(("fg:#eab308", "重啟"))
+        if bad:
+            marks.append(("fg:#ef4444", "✗" if not marks else " ✗"))
+        line += marks
+        return line
+
+    def _constants_footer(self, cur: ConstantRow, width: int) -> Fragments:
+        facts = [f"預設 {cur.default}", f"範圍 {cur.bounds}"]
+        if cur.restart_bound:
+            facts.append("重啟生效的常數：新值要下次啟動才生效")
+        if cur.error:
+            facts.append(cur.error)
+        if cur.hidden:
+            facts.append(f"被蓋過：{cur.hidden}")
+        if cur.pending:
+            facts.append(cur.pending)
+        return [(("fg:#ef4444" if cur.error else MUTED), fit("　".join(facts), width))]
+
+    def _constants_lines(self, width: int, height: int) -> tuple[list[Fragments], Fragments]:
+        """Row-1 寫入範圍、篩選狀態、欄名、依子系統分組的常數、目前這列的說明；腳註列放這列的預設值、範圍與來源。"""
+        accent = f"bold fg:{current_theme().accent}"
+        on_scope = self.constant_cursor == 0
+        picking_scope = on_scope and self.constant_picking is not None
+        scope_label_w = _cwidth(MODEL_SCOPE_ROW) + 2
+        scope_line = clip(self._scope_row_fragments(scope_label_w, max(0, width - 2 - scope_label_w), on_scope,
+                                                    picking_scope, self.scope, self.constant_picking or 0), width)
+        rows = self.visible_constants()
+        total = len(self.constant_rows)
+        filter_line = self._constants_filter_line(width, len(rows), total)
+        if not rows:
+            self.constant_cursor = 0
+            return (
+                [scope_line, filter_line, [], [(DIM, "沒有符合篩選的常數" if total else "沒有可調整的常數")]],
+                [(MUTED, fit(f"寫入範圍 {self.scope}（修改或還原常數時寫入的設定檔）", width))],
+            )
+        self.constant_cursor = max(0, min(self.constant_cursor, len(rows)))
+        layout = self._constants_column_layout(width)
+        name_w, val_w, def_w, bounds_w, src_w, show_default, show_bounds = layout
         header: Fragments = [(DIM, "  " + fit("名稱", name_w) + fit("值", val_w) + fit("來源", src_w)
                               + (fit("預設", def_w) if show_default else "") + (fit("範圍", bounds_w) if show_bounds else "")
                               + "標記")]
@@ -1289,41 +1294,20 @@ class SettingsPanel:
             entries.append(("r", i))
         list_h = max(1, height - 4)
         if on_scope:
-            top = 0
-            cur_idx = -1
+            top, cur_idx = 0, -1
         else:
             cur_idx = self.constant_cursor - 1
             at = next(k for k, (kind, i) in enumerate(entries) if kind == "r" and i == cur_idx)
             at_top = at - 1 if at > 0 and entries[at - 1][0] == "h" else at
-            top = self.offsets["Constants"]
-            top = max(0, min(max(top, at - list_h + 1), at_top))
+            top = max(0, min(max(self.offsets["Constants"], at - list_h + 1), at_top))
         self.offsets["Constants"] = top
         out: list[Fragments] = []
         for kind, i in entries[top:top + list_h]:
             r = rows[i]
             if kind == "h":
                 out.append([(MUTED, f"── {r.group} " + "─" * max(0, width - 4 - _cwidth(r.group)))])
-                continue
-            on = i == cur_idx
-            bad = bool(r.error)
-            style = ("fg:#ef4444" if bad else "") + (" bold" if on else "")
-            line: Fragments = [(accent if on else "", ("❯ " if on else "  ") + fit(r.name, name_w))]
-            if on and self.editing and not self.filtering:
-                line += self._field_fragments(val_w)
             else:
-                line.append((style.strip(), fit(r.shown, val_w)))
-            line.append((DIM, fit(r.source, src_w)))
-            if show_default:
-                line.append((DIM, fit(r.default, def_w)))
-            if show_bounds:
-                line.append((DIM, fit(r.bounds, bounds_w)))
-            marks: Fragments = []
-            if r.restart_bound:
-                marks.append(("fg:#eab308", "重啟"))
-            if bad:
-                marks.append(("fg:#ef4444", "✗" if not marks else " ✗"))
-            line += marks
-            out.append(line)
+                out.append(self._constant_row_line(r, i == cur_idx, layout, accent))
         body = [scope_line, filter_line, clip(header, width)] + [clip(line, width) for line in out]
         body += [[] for _ in range(list_h - len(out))]
         if on_scope:
@@ -1331,28 +1315,12 @@ class SettingsPanel:
             return body, [(MUTED, fit("Enter 選擇寫入範圍（user 為全域，project 為專案共用）", width))]
         cur = rows[cur_idx]
         body.append([(MUTED, fit(f"{cur.name}：{cur.description}", width))])
-        facts = [f"預設 {cur.default}", f"範圍 {cur.bounds}"]
-        if cur.restart_bound:
-            facts.append("重啟生效的常數：新值要下次啟動才生效")
-        if cur.error:
-            facts.append(cur.error)
-        if cur.hidden:
-            facts.append(f"被蓋過：{cur.hidden}")
-        if cur.pending:
-            facts.append(cur.pending)
-        return body, [(("fg:#ef4444" if cur.error else MUTED), fit("　".join(facts), width))]
+        return body, self._constants_footer(cur, width)
 
     def _choice_fragments(self, r: ConfigRow, width: int) -> Fragments:
-        out: Fragments = []
-        used = 0
-        for i, choice in enumerate(r.choices):
-            label = f" {choice} "
-            if used + _cwidth(label) > width:
-                break
-            out.append((f"reverse bold fg:{current_theme().accent}" if i == self.picking else MUTED, label))
-            used += _cwidth(label)
-        out.append(("", " " * max(0, width - used)))
-        return out
+        return OptionPicker(r.choices, self.picking if self.picking is not None else -1).render_pills(
+            width, picking=True,
+        )
 
 
 def _value_style(r: ConfigRow) -> str:
@@ -1365,7 +1333,7 @@ def _value_style(r: ConfigRow) -> str:
 
 _PT_KEYS = {"up": "up", "down": "down", "left": "left", "right": "right", "tab": "c-i", "s-tab": "s-tab",
             "pageup": "pageup", "pagedown": "pagedown", "home": "home", "end": "end", "enter": "c-m",
-            "escape": "escape", "c-c": "c-c", "c-d": "c-d", "c-s": "c-s", "delete": "delete"}
+            "escape": "escape", "c-c": "c-c", "c-d": "c-d", "c-o": "c-o", "c-s": "c-s", "delete": "delete"}
 _EDIT_KEYS = ("enter", "escape", "c-c", "c-d", "c-s")
 _EDIT_IGNORED = ("up", "down", "tab", "s-tab", "pageup", "pagedown")
 

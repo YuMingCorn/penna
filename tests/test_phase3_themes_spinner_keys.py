@@ -26,7 +26,7 @@ from rich.text import Text
 from penna.cli.app import CYCLE_MODES, cycle_permission_mode
 from penna.cli.banner import print_welcome
 from penna.cli.commands import App, apply_config, cmd_agents
-from penna.cli.panels.panel import rich_lines
+from penna.cli.panels.common import rich_lines
 from penna.cli.render import Renderer, status_line, task_status_bits, tool_head
 from penna.cli.screen import FullScreen
 from penna.cli.spinner import (

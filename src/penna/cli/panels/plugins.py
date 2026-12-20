@@ -13,6 +13,7 @@ from prompt_toolkit.utils import get_cwidth
 from ...context.plugins import PluginDiscoveryResult, PluginNotice, PluginPack
 from .panel import DIM, MUTED, NAV_CHAR_KEYS, Fragments, clip, fit
 from .common import wrap_line
+from .widgets import render_panel_frame, render_tab_bar
 from ..theme import current_theme
 
 OK, WARN, ERROR, INFO = "fg:#22c55e", "fg:#eab308", "fg:#ef4444", "fg:#38bdf8"
@@ -394,28 +395,17 @@ class PluginsPanel:
         enabled_n = sum(1 for p in self.packs if p.enabled)
         skills_n = sum(len(p.skills) for p in self.packs if p.enabled)
         agents_n = sum(len(p.agents) for p in self.packs if p.enabled)
-        tab_bits: Fragments = []
-        for t in _TABS:
-            lbl = f" [{_TAB_LABELS[t]}] " if t == self.active_tab else f" {_TAB_LABELS[t]} "
-            tab_bits.append((f"bold fg:{accent}" if t == self.active_tab else DIM, lbl))
-
-        title: Fragments = [
-            (f"bold fg:{accent}", " Plugin Packs "),
-            *tab_bits,
-            (
-                DIM,
-                f" · {len(self.packs)} 套 ({enabled_n} 啟用 · {skills_n} skills · {agents_n} agents)",
-            ),
-        ]
+        title = render_tab_bar(
+            [(t, _TAB_LABELS[t]) for t in _TABS],
+            self.active_tab,
+            prefix=" Plugin Packs ",
+            suffix=[(DIM, f" · {len(self.packs)} 套 ({enabled_n} 啟用 · {skills_n} skills · {agents_n} agents)")],
+            style_mode="bracket",
+            accent=accent,
+        )
 
         if self.active_tab != "installed":
             body_lines = self._render_secondary_tab(width, body_h)
-            all_lines: list[Fragments] = [
-                clip(title, width),
-                [(DIM, "─" * width)],
-                *body_lines,
-                self._hint(width),
-            ]
         else:
             list_h = max(4, min(10, body_h // 3 + 1))
             detail_h = max(3, body_h - list_h - 1)
@@ -423,21 +413,8 @@ class PluginsPanel:
 
             list_lines = self._render_list(width, list_h)
             mid_bar, detail_lines = self._render_detail(width, detail_h)
-
-            all_lines = [
-                clip(title, width),
-                [(DIM, "─" * width)],
-                *list_lines,
-                clip(mid_bar, width),
-                *detail_lines,
-                self._hint(width),
-            ]
-        out: Fragments = []
-        for i, line in enumerate(all_lines):
-            if i:
-                out.append(("", "\n"))
-            out.extend(line)
-        return out
+            body_lines = [*list_lines, clip(mid_bar, width), *detail_lines]
+        return render_panel_frame(title, body_lines, self._hint(width), width, body_h)
 
     def _secondary_window(self, total: int, height: int) -> tuple[int, int]:
         rows_h = max(1, height)

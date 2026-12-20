@@ -336,7 +336,6 @@ _LEGACY_COMPLEXITY_RATCHET: dict[str, int] = {
     "cli/app.py::_run_print_mode": 41,
     "cli/keymap.py::kitty_key": 44,
     "cli/lifecycle.py::teardown_session": 43,
-    "cli/panels/panel.py::SettingsPanel._constants_lines": 45,
     "context/compact.py::fit_tool_results": 42,
     "context/compact.py::rehydrate_modified_files": 46,
     "context/memory/extract.py::MemoryExtractor.extract": 45,
@@ -574,5 +573,93 @@ def test_cli_commands_deferred_import_ratchet():
 
     assert not regressions, "S8 deferred-import ratchet violations:\n" + "\n".join(regressions)
     assert not stale, "S8 deferred-import ratchet has stale ceilings:\n" + "\n".join(stale)
+
+
+def _count_deferred_penna_imports(py: Path) -> int:
+    tree = ast.parse(py.read_text(encoding="utf-8"), filename=str(py))
+
+    def walk(stmts: list[ast.stmt], in_scope: bool) -> int:
+        total = 0
+        for node in stmts:
+            if isinstance(node, ast.If) and isinstance(node.test, ast.Name) and node.test.id == "TYPE_CHECKING":
+                continue
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                total += walk(node.body, True)
+                continue
+            if in_scope:
+                if isinstance(node, ast.ImportFrom) and (
+                    node.level > 0
+                    or (node.module is not None and (node.module == "penna" or node.module.startswith("penna.")))
+                ):
+                    total += 1
+                elif isinstance(node, ast.Import):
+                    total += sum(1 for a in node.names if a.name == "penna" or a.name.startswith("penna."))
+            for field_name in ("body", "orelse", "finalbody"):
+                children = getattr(node, field_name, None)
+                if isinstance(children, list):
+                    total += walk(children, in_scope)
+            if isinstance(node, ast.Try):
+                for handler in node.handlers:
+                    total += walk(handler.body, in_scope)
+        return total
+
+    return walk(tree.body, False)
+
+
+def test_cli_render_zero_deferred_imports():
+    """S2/S8 guardrail: keep src/penna/cli/render/ free of deferred in-function penna.* imports."""
+    render_dir = PKG / "cli" / "render"
+    offenders = [
+        f"cli/render/{py.name}: {count} deferred penna.* imports"
+        for py in sorted(render_dir.glob("*.py"))
+        if (count := _count_deferred_penna_imports(py)) > 0
+    ]
+    assert not offenders, "S8 deferred-import violations in src/penna/cli/render/:\n" + "\n".join(offenders)
+
+
+_RENDER_FORBIDDEN_IMPORTS: frozenset[str] = frozenset({
+    "penna.cli.app",
+    "penna.cli.interactive",
+    "penna.cli.screen",
+    "penna.cli.panels.panel",
+    "penna.cli.panels.model",
+    "penna.cli.panels.activity",
+    "penna.cli.panels.plugins",
+    "penna.cli.panels.memory",
+})
+
+
+def test_cli_render_boundary_confinement():
+    """S8 guardrail: prevent src/penna/cli/render/ from importing high-level CLI or concrete panel modules."""
+    render_dir = PKG / "cli" / "render"
+    offenders: list[str] = []
+
+    def is_forbidden(target: str) -> bool:
+        return any(target == mod or target.startswith(mod + ".") for mod in _RENDER_FORBIDDEN_IMPORTS)
+
+    for py in sorted(render_dir.glob("*.py")):
+        pkg_parts = ["penna", "cli", "render"]
+        tree = ast.parse(py.read_text(encoding="utf-8"), filename=str(py))
+        for node in ast.walk(tree):
+            targets: list[str] = []
+            if isinstance(node, ast.ImportFrom):
+                if node.level > 0:
+                    base = pkg_parts[: len(pkg_parts) - (node.level - 1)]
+                    mod = ".".join(base + (node.module.split(".") if node.module else []))
+                else:
+                    mod = node.module or ""
+                if mod:
+                    targets.append(mod)
+                    for alias in node.names:
+                        if alias.name != "*":
+                            targets.append(f"{mod}.{alias.name}")
+            elif isinstance(node, ast.Import):
+                targets.extend(alias.name for alias in node.names)
+            for tgt in targets:
+                if is_forbidden(tgt):
+                    offenders.append(f"cli/render/{py.name}:{node.lineno} imports {tgt}")
+                    break
+
+    assert not offenders, "S8 render boundary violations:\n" + "\n".join(offenders)
 
 
