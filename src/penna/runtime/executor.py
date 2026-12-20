@@ -13,7 +13,7 @@ from ..config.defaults import int_constant
 from . import events as ev
 from .hooks import HookDispatcher, HookOrigin, ToolGate
 from .limits import bounded_gather, settle
-from .loop_guard import LoopGuard
+from .loop_guard import LoopBreak, LoopGuard
 from .trace import judge_scope, spill_ephemeral_output
 from ..model.client import repair_tool_json
 from ..permission.engine import Decision
@@ -516,8 +516,27 @@ class StreamingToolExecutor:
         finally:
             self.cancel_nowait()
 
+    def _apply_loop_break(self, c: ToolCallState, brk: LoopBreak) -> None:
+        if brk.should_stop:
+            if self.loop_break_stop is None:
+                self.loop_break_stop = brk.notice
+        elif brk.strategy_note:
+            c.error = f"{c.error}\n{brk.strategy_note}"
+
     async def _finish(self, calls: list[ToolCallState]) -> AsyncIterator[Any]:
         claimed: dict[int, _Prepared] = {}
+        async for event in self._parse_and_claim_calls(calls, claimed):
+            yield event
+        async for event in self._gate_and_resolve_permissions(calls, claimed):
+            yield event
+        await self._settle_unclaimed(claimed)
+        await self._checkpoint(calls)
+        async for event in self._dispatch_batches(calls, claimed):
+            yield event
+
+    async def _parse_and_claim_calls(
+        self, calls: list[ToolCallState], claimed: dict[int, _Prepared]
+    ) -> AsyncIterator[ev.ToolCall]:
         for pos, c in enumerate(calls):
             tool = self.registry.get(c.name)
             if tool is None:
@@ -551,6 +570,9 @@ class StreamingToolExecutor:
                 self.loop_guard.reset_format_errors()
             yield ev.ToolCall(id=c.id, name=c.name, args=c.args if c.args is not None else {"_raw": c.raw_args})
 
+    async def _gate_and_resolve_permissions(
+        self, calls: list[ToolCallState], claimed: dict[int, _Prepared]
+    ) -> AsyncIterator[Any]:
         for pos, c in enumerate(calls):
             if c.error:
                 continue
@@ -559,12 +581,7 @@ class StreamingToolExecutor:
             if self.breaker.is_open(key):
                 c.error = self.breaker.refusal(key)
                 if self.loop_guard is not None:
-                    brk = self.loop_guard.record_circuit_open(c.name, self.breaker.streaks.get(key, 0))
-                    if brk.should_stop:
-                        if self.loop_break_stop is None:
-                            self.loop_break_stop = brk.notice
-                    elif brk.strategy_note:
-                        c.error = f"{c.error}\n{brk.strategy_note}"
+                    self._apply_loop_break(c, self.loop_guard.record_circuit_open(c.name, self.breaker.streaks.get(key, 0)))
                 claimed.pop(pos, None)
                 continue
             if self.loop_guard is not None:
@@ -572,11 +589,7 @@ class StreamingToolExecutor:
                 if intercept is not None:
                     brk = self.loop_guard.record_intercept(intercept)
                     c.error = intercept.message
-                    if brk.should_stop:
-                        if self.loop_break_stop is None:
-                            self.loop_break_stop = brk.notice
-                    elif brk.strategy_note:
-                        c.error = f"{c.error}\n{brk.strategy_note}"
+                    self._apply_loop_break(c, brk)
                     claimed.pop(pos, None)
                     continue
             tool = self.registry.get(c.name)
@@ -613,9 +626,9 @@ class StreamingToolExecutor:
                 c.circuit_key = key
                 self.registry.activate([c.name])   # 延遲載入的工具參數正確、獲准執行：和 ToolSearch 一樣，下一輪起送 schema
 
-        await self._settle_unclaimed(claimed)
-        await self._checkpoint(calls)
-
+    async def _dispatch_batches(
+        self, calls: list[ToolCallState], claimed: dict[int, _Prepared]
+    ) -> AsyncIterator[Any]:
         batches: list[list[ToolCallState]] = []
         last_parallel = False
         for c in calls:

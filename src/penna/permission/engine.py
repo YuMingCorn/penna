@@ -1038,6 +1038,7 @@ class CheckScope:
     deny_asks: bool = False             # 從不詢問，不跟著模式走：dontAsk 父 agent 的 plan 子 agent 本來會問的呼叫也直接拒絕
     is_lead: bool = True                # False 時為子代理：共用 Memory Store 一律唯讀
     memory_read_only: bool = False      # 未信任工作區與 -p 預設對記憶嚴格唯讀，除非顯式授權
+    extra_read_roots: tuple[Path, ...] = ()   # 這個對話額外的唯讀輸出目錄（如無 trace 時的 ephemeral_root）
     # 這個範圍內已解析過的路徑。鍵是解析前的路徑文字，所以 PENNA_HOME、HOME 改了就會重新解析
     _resolved: dict[tuple[str, str], Path] = field(default_factory=dict, init=False, repr=False,
                                                    compare=False, hash=False)
@@ -1378,12 +1379,15 @@ class PermissionEngine:
         return Decision("allow", "自動記憶資料夾", "memory")
 
     def _reads_trace_output(self, at: CheckScope, tool: Tool, args: dict[str, Any]) -> bool:
-        if at.trace_outputs is None or tool.kind != "read" or not tool.path_arg or self._read_source(tool, args):
+        if tool.kind != "read" or not tool.path_arg or self._read_source(tool, args):
             return False
         if _search_args_have_parent_segment(args):
             return False
+        roots = ((at.trace_outputs,) if at.trace_outputs is not None else ()) + at.extra_read_roots
+        if not roots:
+            return False
         path = self._target(at, tool, args)
-        return path is not None and path.is_relative_to(at.resolved(at.trace_outputs))
+        return path is not None and any(path.is_relative_to(canonical_target(at.resolved(root))) for root in roots)
 
     def _secret_env(self, at: CheckScope, tool: Tool, args: dict[str, Any]) -> bool:
         if tool.kind == "bash":

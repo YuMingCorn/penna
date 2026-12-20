@@ -252,11 +252,11 @@ class _StubPool:
         self.configs = configs
         self._lead_name = lead_name
 
-    def _lead_endpoint(self) -> Any:
+    def lead_endpoint(self) -> Any:
         m = self.models.get(self._lead_name)
         return getattr(m, "endpoint", None) if m is not None else None
 
-    def _node_usable(self, name: str) -> bool:
+    def is_node_usable(self, name: str) -> bool:
         m = self.models.get(name)
         if m is None:
             return False

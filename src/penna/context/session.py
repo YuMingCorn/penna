@@ -499,6 +499,11 @@ class Session:
         self._fsync_thread: threading.Thread | None = None
         self.rewind_epoch: int = 0
         self._branch_cuts: list[tuple[int, int]] = []
+        self.ephemeral_root: Path | None = None
+        self.ephemeral_outputs: dict[tuple[str, str], list[str]] = {}
+        self.ephemeral_seq: int = 0
+        self.ephemeral_bytes: int = 0
+        self.subagent_counters: dict[str, int] = {}
 
     @property
     def branch_cuts(self) -> tuple[tuple[int, int], ...]:

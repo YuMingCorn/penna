@@ -94,11 +94,16 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, AsyncIterator, Iterator, NamedTuple
 
-from ..context.config import scrub_error_text
+from .. import __version__ as _PENNA_VERSION
+from ..context.config import mask_url_password, scrub_error_text
+from ..model.client import unwrap_model
+from ..utils import events as ev
+from ..utils.async_ops import has_running_loop as _has_running_loop
 from ..utils.file_lock import file_lock
 from ..utils.json_text import dumps_utf8_safe
 from ..utils.observability import OBS_TYPE, ObservabilityLog, ResourceMonitor, sample_resources
 from ..utils.private_files import PRIVATE_DIR_MODE
+from ..utils.stream_flags import JUDGE_WRAPPER
 
 SCHEMA = 2
 MAX_SPILL_BYTES = 500 * 1024 * 1024
@@ -106,9 +111,6 @@ _OPEN: dict[Path, "Trace"] = {}
 _ALL_TRACES: "weakref.WeakSet[Trace]" = weakref.WeakSet()
 _SAFE = re.compile(r"[^A-Za-z0-9_.-]+")
 _JUDGE: ContextVar[tuple[Any, str] | None] = ContextVar("trace_judge", default=None)
-
-
-from ..utils.async_ops import has_running_loop as _has_running_loop
 
 
 def _flush_all_traces() -> None:
@@ -125,16 +127,16 @@ atexit.register(_flush_all_traces)
 def spill_ephemeral_output(session: Any, tool_call_id: str, tool: str, text: str, agent: str = "") -> Path | None:
     """Persist oversized tool output to a session-scoped temp dir when session.persist is False."""
     raw = text.encode("utf-8", errors="surrogatepass")
-    used = int(getattr(session, "_ephemeral_bytes", 0) or 0)
+    used = int(session.ephemeral_bytes or 0)
     if used + len(raw) > MAX_SPILL_BYTES:
         return None
-    root = getattr(session, "_ephemeral_root", None)
+    root = session.ephemeral_root
     if not isinstance(root, Path):
-        sid = _SAFE.sub("_", str(getattr(session, "id", "") or "ephemeral"))[:48]
+        sid = _SAFE.sub("_", str(session.id or "ephemeral"))[:48]
         root = Path(tempfile.gettempdir()) / "penna-artifacts" / sid
-        setattr(session, "_ephemeral_root", root)
-    seq = int(getattr(session, "_ephemeral_seq", 0) or 0) + 1
-    setattr(session, "_ephemeral_seq", seq)
+        session.ephemeral_root = root
+    seq = int(session.ephemeral_seq or 0) + 1
+    session.ephemeral_seq = seq
     name = _SAFE.sub("_", tool)[:40]
     path = root / f"{seq:06d}-{name}.txt"
     try:
@@ -142,11 +144,8 @@ def spill_ephemeral_output(session: Any, tool_call_id: str, tool: str, text: str
         path.write_bytes(raw)
     except OSError:
         return None
-    setattr(session, "_ephemeral_bytes", used + len(raw))
-    store: dict[tuple[str, str], list[str]] | None = getattr(session, "_ephemeral_outputs", None)
-    if not isinstance(store, dict):
-        store = {}
-        setattr(session, "_ephemeral_outputs", store)
+    session.ephemeral_bytes = used + len(raw)
+    store: dict[tuple[str, str], list[str]] = session.ephemeral_outputs
     if tool_call_id:
         store.setdefault((agent, tool_call_id), []).append(str(path))
     return path
@@ -201,12 +200,8 @@ def _source_sha() -> str:
 
 def _harness_version() -> str:
     """執行中的原始碼版本。用 penna.__version__：可編輯安裝時，套件中繼資料停在上次安裝的版本。"""
-    try:
-        from .. import __version__
-        if __version__:
-            return str(__version__)
-    except ImportError:
-        pass
+    if _PENNA_VERSION:
+        return str(_PENNA_VERSION)
     try:
         from importlib.metadata import version
         return version("penna")
@@ -668,7 +663,7 @@ def _response_message(text: str, reasoning: str, calls: dict[int, dict[str, Any]
 
 def repetition_label(model: Any) -> dict[str, Any]:
     """The repetition guard's runaway char cap of the model, so a trace shows why a long reply was cut."""
-    cfg = getattr(model, "repetition_config", None) or getattr(getattr(model, "base", None), "repetition_config", None)
+    cfg = getattr(model, "repetition_config", None) or getattr(unwrap_model(model), "repetition_config", None)
     return {} if cfg is None else {"repetition_max_chars": cfg.max_channel_chars}
 
 
@@ -683,7 +678,6 @@ def engine_label(model: Any) -> dict[str, Any]:
 def model_label(model: Any) -> dict[str, Any]:
     base_url = str(getattr(model, "base_url", "") or "")
     if base_url:
-        from ..context.config import mask_url_password
         base_url = mask_url_password(base_url)
     label: dict[str, Any] = {"model": str(getattr(model, "name", "") or getattr(model, "model", "") or ""),
                              "base_url": base_url}
@@ -699,7 +693,6 @@ async def trace_stream(trace: Trace, stream: AsyncIterator[Any], *, agent: str, 
                        parent_agent: str = "",
                        parent_tool_call_id: str = "",
                        tito: dict[str, Any] | None = None) -> AsyncIterator[Any]:
-    from . import events as ev
     sent: dict[str, Any] = {}
     if not full_request:
         system = messages[0].get("content") if messages and messages[0].get("role") == "system" else ""
@@ -796,8 +789,6 @@ def traced(model: Any, session: Any, role: str, agent: str) -> Any:
 def judge_scope(session: Any, agent: str) -> Iterator[None]:
     """範圍內跑的權限判定與 hook，輔助模型呼叫都記進 session 的 trace，agent 欄位寫 agent。
     必須在協程裡使用（不要包在 async generator 的 yield 外面），reset 才會在同一個 context 裡跑。"""
-    from ..utils.stream_flags import JUDGE_WRAPPER
-
     token = _JUDGE.set((session, agent))
     wrapper_token = JUDGE_WRAPPER.set(lambda m, r: traced(m, session, r, agent))
     try:

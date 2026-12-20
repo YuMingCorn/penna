@@ -166,7 +166,7 @@ def test_cmd_btw_dispatches_holds_releases_and_leaves_session_unchanged() -> Non
     dispatch_calls: list[tuple[str, dict[str, Any]]] = []
 
     class _Pool:
-        def _lead_endpoint(self) -> Any:
+        def lead_endpoint(self) -> Any:
             return lead_ep
 
         async def dispatch_auxiliary(self, workload: str, **kwargs: Any) -> Any:
@@ -204,7 +204,7 @@ def test_cmd_btw_with_real_slot_reservation_releases_slot() -> None:
     model = _RecordingModel(reply="ok from real reservation")
 
     class _Pool:
-        def _lead_endpoint(self) -> Any:
+        def lead_endpoint(self) -> Any:
             return None
 
         async def dispatch_auxiliary(self, workload: str, **kwargs: Any) -> Any:

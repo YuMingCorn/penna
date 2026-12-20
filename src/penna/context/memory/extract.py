@@ -559,7 +559,7 @@ async def _merge_with_existing(
 def _shared_with_lead(pool: ModelPool | None, reservation: Any) -> bool:
     if pool is None or reservation is None:
         return False
-    lead_ep = pool._lead_endpoint() if hasattr(pool, "_lead_endpoint") else None
+    lead_ep = pool.lead_endpoint() if hasattr(pool, "lead_endpoint") else None
     return lead_ep is not None and reservation.endpoint is lead_ep
 
 

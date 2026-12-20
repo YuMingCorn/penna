@@ -687,7 +687,7 @@ async def cmd_btw(app: App, args: str) -> Result:
         model = decision.model
         reservation = getattr(decision, "reservation", None)
         node_name = str(getattr(decision, "node_name", "") or "")
-        lead_ep = pool._lead_endpoint() if hasattr(pool, "_lead_endpoint") else None
+        lead_ep = pool.lead_endpoint() if hasattr(pool, "lead_endpoint") else None
         shared = lead_ep is not None and reservation is not None and reservation.endpoint is lead_ep
     elif pool is None:
         model = getattr(app.agent.scope, "model", None)

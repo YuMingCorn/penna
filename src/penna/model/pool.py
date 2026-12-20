@@ -14,7 +14,7 @@ from ..utils import events as ev
 from ..config.sources import ENV_SOURCES
 from ..config.primitives import LOCAL_PROVIDER, ChildEnv, env_str, is_placeholder_api_key, normalize_base_url
 from ..model.client import (DEFAULT_PROBE_TIMEOUT_S, ModelClient, ModelHTTPError, OpenAIModel, RetryCallback,
-                            RetryStatus, bind_retry_callback)
+                            RetryStatus, bind_retry_callback, unwrap_model_endpoint)
 from ..model.dialect import AUTO, EngineProbe, parse_engine
 from ..model.endpoint import SlotReservation, endpoint_key, wire
 from ..model.providers import PROVIDERS, make_model, provider_key_from_env, validated_provider
@@ -863,7 +863,7 @@ class ModelPool:
         m = self.models.get(name)
         if m is None:
             return (1, "預設")
-        ep = getattr(getattr(m, "base", m), "endpoint", None)
+        ep = unwrap_model_endpoint(m)
         if ep is not None and hasattr(ep, "slot_source"):
             slots, badge = ep.slot_source()
             return (int(slots), str(badge))
@@ -872,7 +872,7 @@ class ModelPool:
             return (max(1, cfg.max_concurrency), "手動")
         return (1, "預設")
 
-    def _node_usable(self, name: str) -> bool:
+    def is_node_usable(self, name: str) -> bool:
         if name not in self.models:
             return False
         m = self.models[name]
@@ -895,14 +895,13 @@ class ModelPool:
         win = self._node_context_tokens(name)
         return win <= 0 or win >= min_context_tokens
 
-    def _lead_endpoint(self) -> Any:
+    def lead_endpoint(self) -> Any:
         lead_model = self.models.get(self.lead_node_name())
-        return getattr(getattr(lead_model, "base", lead_model), "endpoint", None) if lead_model is not None else None
+        return unwrap_model_endpoint(lead_model) if lead_model is not None else None
 
     def _free_slots(self, name: str, *, lead_ep: Any, background: bool) -> int:
         m = self.models[name]
-        base = getattr(m, "base", m)
-        ep = getattr(base, "endpoint", None)
+        ep = unwrap_model_endpoint(m)
         if ep is not None:
             shared_with_lead = lead_ep is not None and ep is lead_ep
             return int(ep.free_slots_for_bg(shared_with_lead=(shared_with_lead and background), now=self.clock()))
@@ -926,7 +925,7 @@ class ModelPool:
         target = (explicit or "").strip()
         if workload == "subagent" and target:
             matched = self._match_node_name(target)
-            if matched is not None and self._node_usable(matched):
+            if matched is not None and self.is_node_usable(matched):
                 return False
             tier_hint = parse_tier_hint(target)
             if tier_hint == "tier2":
@@ -934,7 +933,7 @@ class ModelPool:
         role = _WORKLOAD_ROLES.get(workload, "")
         if role:
             pinned = self.routing.get(role)
-            if pinned and pinned in self.models and self._node_usable(pinned):
+            if pinned and pinned in self.models and self.is_node_usable(pinned):
                 return False
         return True
 
@@ -984,7 +983,7 @@ class ModelPool:
     def _usable_tier_nodes(self, tier: str, min_context_tokens: int) -> list[str]:
         return [
             n for n in self.models
-            if self.configs[n].tier == tier and self._node_usable(n)
+            if self.configs[n].tier == tier and self.is_node_usable(n)
             and self._fits_context(n, min_context_tokens)
         ]
 
@@ -1003,7 +1002,7 @@ class ModelPool:
     ) -> tuple[bool, DispatchDecision | None]:
         matched = self._match_node_name(target)
         if matched is not None:
-            if self._node_usable(matched) or len(self.models) == 1:
+            if self.is_node_usable(matched) or len(self.models) == 1:
                 if deferrable and self._free_slots(matched, lead_ep=lead_ep, background=background) <= 0:
                     return True, None
                 return True, self._make_dispatch_decision(
@@ -1036,7 +1035,7 @@ class ModelPool:
                 )
             return True, None
 
-        if lead_name and self._node_usable(lead_name):
+        if lead_name and self.is_node_usable(lead_name):
             if deferrable and self._free_slots(lead_name, lead_ep=lead_ep, background=background) <= 0:
                 return True, None
             return True, self._make_dispatch_decision(
@@ -1056,7 +1055,7 @@ class ModelPool:
         reserve: bool,
     ) -> tuple[bool, DispatchDecision | None]:
         pinned_name = self.routing.get(role)
-        if not (pinned_name and pinned_name in self.models and self._node_usable(pinned_name)):
+        if not (pinned_name and pinned_name in self.models and self.is_node_usable(pinned_name)):
             return False, None
         if not self._fits_context(pinned_name, min_context_tokens) and deferrable:
             return True, None
@@ -1103,7 +1102,7 @@ class ModelPool:
         if deferrable:
             return None
 
-        usable_t1_any = [n for n in self.models if self.configs[n].tier == "tier1" and self._node_usable(n)]
+        usable_t1_any = [n for n in self.models if self.configs[n].tier == "tier1" and self.is_node_usable(n)]
         if usable_t1_any:
             chosen = lead_name if lead_name in usable_t1_any else usable_t1_any[0]
             return self._make_dispatch_decision(
@@ -1113,7 +1112,7 @@ class ModelPool:
             return self._make_dispatch_decision(
                 usable_t2[0], role=role, reserve=reserve, pinned=False, overflowed=True, reason="tier2_queue",
             )
-        usable_any = [n for n in self.models if self._node_usable(n)]
+        usable_any = [n for n in self.models if self.is_node_usable(n)]
         chosen = usable_any[0] if usable_any else lead_name
         return self._make_dispatch_decision(
             chosen, role=role, reserve=reserve, pinned=False,
@@ -1138,7 +1137,7 @@ class ModelPool:
             raise NoModelConfiguredError(role=role or workload)
 
         lead_name = self.lead_node_name()
-        lead_ep = self._lead_endpoint()
+        lead_ep = self.lead_endpoint()
         order_map = {n: idx for idx, n in enumerate(self.models)}
 
         # 1. Explicit hint (subagent node name or tier hint)
@@ -1214,7 +1213,7 @@ class ModelPool:
             seen_eps: set[int] = set()
             probes: list[Awaitable[int | None]] = []
             for name, cfg in self.configs.items():
-                if cfg.tier != "tier1" or not self._node_usable(name):
+                if cfg.tier != "tier1" or not self.is_node_usable(name):
                     continue
                 m = self.models[name]
                 base = getattr(m, "base", m)
@@ -1258,12 +1257,12 @@ class ModelPool:
         if not self.models:
             raise NoModelConfiguredError(role="subagent")
 
-        lead_ep = self._lead_endpoint()
+        lead_ep = self.lead_endpoint()
         tier_order = tuple(dict.fromkeys(normalize_tier(t) for t in preferred_tiers))
         order_map = {n: idx for idx, n in enumerate(self.models)}
 
         def _score(n: str) -> tuple[int, int, int, int, int]:
-            usable = self._node_usable(n)
+            usable = self.is_node_usable(n)
             free = self._free_slots(n, lead_ep=lead_ep, background=background)
             tier_str = self.configs[n].tier
             tier_rank = tier_order.index(tier_str) if tier_str in tier_order else len(tier_order)
@@ -1281,7 +1280,7 @@ class ModelPool:
                     return self.models[min(tier_matches, key=_score)]
             return self.for_role("lead")
 
-        if self.routing.subagent and self.routing.subagent in self.models and self._node_usable(self.routing.subagent):
+        if self.routing.subagent and self.routing.subagent in self.models and self.is_node_usable(self.routing.subagent):
             return self.for_role("subagent")
 
         if len(self.models) == 1:
@@ -1507,7 +1506,7 @@ class ModelPool:
         """Return (active_bg_slots, max_bg_slots, total_slots) across unique healthy tier1/tier2 endpoints."""
         if not self.models:
             return (0, 0, 0)
-        lead_ep = self._lead_endpoint()
+        lead_ep = self.lead_endpoint()
         seen_eps: set[int] = set()
         active_bg = 0
         max_bg = 0
@@ -1517,7 +1516,7 @@ class ModelPool:
             tier = str(getattr(cfg, "tier", "tier1") or "tier1")
             if tier not in ("tier1", "tier2"):
                 continue
-            if not self._node_usable(node_name):
+            if not self.is_node_usable(node_name):
                 continue
             base = getattr(model, "base", model)
             ep = getattr(base, "endpoint", None)

@@ -9,9 +9,10 @@ from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable, Seque
 import httpx
 
 from ..context.compact import estimate_text, estimate_tokens, is_context_overflow
+from ..context.memory.store import display_path, render_selected_memories, select_relevant_memories
 from ..context.session import Session
 from ..model.client import (REPETITION_ABORT, ModelClient, RetryCallback, RetryStatus, bind_retry_callback,
-                            explain_model_error)
+                            explain_model_error, unwrap_model_endpoint)
 from ..model.dialect import WindowFact
 from ..model.pool import NoModelConfiguredError
 from ..runtime import events as ev
@@ -150,7 +151,7 @@ def install_hook_runners(agent: Agent) -> None:
                 decision = await pool.dispatch_auxiliary("classifier", deferrable=False, background=False)
                 assert decision is not None
                 res = decision.reservation
-                lead_ep = pool._lead_endpoint() if hasattr(pool, "_lead_endpoint") else None
+                lead_ep = pool.lead_endpoint() if hasattr(pool, "lead_endpoint") else None
                 shared = lead_ep is not None and res is not None and res.endpoint is lead_ep
                 model = pool.failover(decision.model, role="classifier")
                 try:
@@ -180,8 +181,6 @@ def _recent_tool_names(messages: list[dict[str, Any]], turns: int = 5) -> list[s
 
 
 def _render_memories(picked: list[Any], stores: Sequence[Any]) -> tuple[str, list[Any]]:
-    from ..context.memory.store import display_path, render_selected_memories
-
     by_scope = {s.scope: s for s in stores}
     readable = [m for m in picked if (store := by_scope.get(m.scope)) is not None and store.read(m.rel) is not None]
     if not readable:
@@ -214,7 +213,6 @@ async def _select_memories(agent: Agent, prompt: str) -> tuple[str, list[ev.Even
     candidates = [h for h in headers if (h.scope, h.rel) not in injected]
     if not candidates:
         return "", []
-    from ..context.memory.store import display_path, select_relevant_memories
     model: Any = None
     reservation: Any = None
     shared_ep = False
@@ -227,7 +225,7 @@ async def _select_memories(agent: Agent, prompt: str) -> tuple[str, list[ev.Even
                     if decision is not None:
                         model = pool.failover(decision.model, role="classifier")
                         reservation = decision.reservation
-                        lead_ep = pool._lead_endpoint() if hasattr(pool, "_lead_endpoint") else None
+                        lead_ep = pool.lead_endpoint() if hasattr(pool, "lead_endpoint") else None
                         shared_ep = lead_ep is not None and reservation is not None and reservation.endpoint is lead_ep
                 else:
                     model = pool.failover(pool.for_role("classifier"), role="classifier")
@@ -665,7 +663,7 @@ class TurnRunner:
             return None
 
         own_model = self.agent.scope.model or self.agent.lead_model
-        own_ep = getattr(getattr(own_model, "base", own_model), "endpoint", None)
+        own_ep = unwrap_model_endpoint(own_model)
         preview = (
             pool.preview_auxiliary("classifier", deferrable=True, background=True)
             if hasattr(pool, "preview_auxiliary")
@@ -675,7 +673,7 @@ class TurnRunner:
         if not self.agent.scope.is_lead:
             if preview is None:
                 return None
-            cand_ep = getattr(getattr(preview.model, "base", preview.model), "endpoint", None)
+            cand_ep = unwrap_model_endpoint(preview.model)
             if own_ep is not None and (cand_ep is None or cand_ep is own_ep):
                 return None
             single_slot = False
@@ -694,7 +692,7 @@ class TurnRunner:
                     )
                     if decision is None:
                         return None
-                    cand_ep = getattr(getattr(decision.model, "base", decision.model), "endpoint", None)
+                    cand_ep = unwrap_model_endpoint(decision.model)
                     if own_ep is not None and (cand_ep is None or cand_ep is own_ep):
                         return None
                     model = pool.failover(decision.model, role="classifier")

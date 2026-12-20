@@ -524,6 +524,17 @@ def _validated_engine(engine: str) -> str:
     return engine
 
 
+def unwrap_model(model: Any) -> Any:
+    """Unwrap a wrapper model exposing `.base` to its underlying model instance."""
+    base = getattr(model, "base", None)
+    return model if base is None else base
+
+
+def unwrap_model_endpoint(model: Any) -> Any:
+    """Return the shared Endpoint of a model or wrapped model, or None."""
+    return getattr(unwrap_model(model), "endpoint", None) if model is not None else None
+
+
 class OpenAIModel:
     def __init__(self, *, base_url: str, api_key: str, model: str = "",
                  temperature: float = 0.0, max_concurrency: int | None = None,

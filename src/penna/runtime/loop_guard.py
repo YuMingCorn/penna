@@ -1026,89 +1026,104 @@ class LoopGuard:
 
     # ---- Recording tool outcomes -----------------------------------------------------------------
 
-    def record_call(
+    def _record_error_call(
         self,
         tool_name: str,
         args: dict[str, Any],
         output_text: str,
         *,
-        is_error: bool = False,
-        mutates: bool = False,
+        args_hash: str,
+        summary: str,
+        norm_target: str,
+        mutates: bool,
     ) -> None:
-        """Record a completed tool call across Rule, State, and LLM history ledgers."""
-        self.consecutive_classifier_denials = 0
-        self.consecutive_format_errors = 0
-        self._step += 1
-        norm, args_hash = self._norm_and_hash(tool_name, args)
-        target_path = str(args.get("file_path") or args.get("path") or "").strip()
-        norm_target = _norm_path(target_path) if target_path else ""
-        summary = _summarize_output(output_text, self.cache_summary_chars)
-
-        if is_error:
-            error_hash = _sha256(output_text)
-            self._consecutive_novel_calls = 0
-            self._error_window.append(
-                _ErrorRecord(
-                    tool_name=tool_name,
-                    args_hash=args_hash,
-                    error_hash=error_hash,
-                    step=self._step,
-                    summary=summary,
-                )
+        error_hash = _sha256(output_text)
+        self._consecutive_novel_calls = 0
+        self._error_window.append(
+            _ErrorRecord(
+                tool_name=tool_name,
+                args_hash=args_hash,
+                error_hash=error_hash,
+                step=self._step,
+                summary=summary,
             )
-            self._recent_steps.append(
-                StepDigest(
-                    step=self._step,
-                    tool_name=tool_name,
-                    args_brief=_brief_args(args),
-                    status="error",
-                    digest=summary,
-                    novel=False,
-                    redundant=True,
-                    mutates=mutates,
-                    target_path=norm_target,
-                    search_key=None,
-                    result_hash=error_hash,
-                )
+        )
+        self._recent_steps.append(
+            StepDigest(
+                step=self._step,
+                tool_name=tool_name,
+                args_brief=_brief_args(args),
+                status="error",
+                digest=summary,
+                novel=False,
+                redundant=True,
+                mutates=mutates,
+                target_path=norm_target,
+                search_key=None,
+                result_hash=error_hash,
             )
-            return
+        )
 
+    def _resolve_call_hash_and_dedup(
+        self,
+        tool_name: str,
+        norm: str,
+        args_hash: str,
+        output_text: str,
+        summary: str,
+        norm_target: str,
+    ) -> tuple[str, str, bool]:
         # Canonical Read dedup stub hash stability: reuse initial body hash instead of hashing the stub
         is_dedup_stub = tool_name == "Read" and output_text.startswith(_DEDUP_PREFIX)
         cache_key = (tool_name, args_hash)
         if is_dedup_stub:
             cached = self._canonical_read_cache.get(cache_key)
             if cached is not None:
-                result_hash, summary, _ = cached
-            else:
-                result_hash = _sha256(f"dedup:{norm}")
-        else:
-            result_hash = _sha256(output_text)
-            if tool_name == "Read":
-                self._canonical_read_cache[cache_key] = (result_hash, summary, norm_target)
+                return cached[0], cached[1], True
+            return _sha256(f"dedup:{norm}"), summary, True
+        result_hash = _sha256(output_text)
+        if tool_name == "Read":
+            self._canonical_read_cache[cache_key] = (result_hash, summary, norm_target)
+        return result_hash, summary, False
 
+    def _classify_redundancy(
+        self,
+        tool_name: str,
+        args: dict[str, Any],
+        output_text: str,
+        *,
+        norm_target: str,
+        result_hash: str,
+        is_dedup_stub: bool,
+    ) -> tuple[tuple[str, str, str] | None, bool, bool | None]:
         # Tier 2 range-aware Read ledger & search key classification
-        search_key: tuple[str, str, str] | None = None
-        is_redundant = is_dedup_stub
-        read_is_novel: bool | None = None
-
         if tool_name == "Read" and norm_target:
             interval = _extract_read_interval(args, output_text)
             existing = self._read_intervals.get(norm_target, [])
             if is_dedup_stub:
-                is_redundant = True
-                read_is_novel = False
-            else:
-                overlap = _interval_overlap_ratio(interval, existing)
-                is_redundant = overlap >= self.read_overlap_ratio
-                read_is_novel = not is_redundant
-                self._read_intervals[norm_target] = _merge_interval(existing, interval)
-        elif tool_name in _SEARCH_TOOLS:
+                return None, True, False
+            overlap = _interval_overlap_ratio(interval, existing)
+            is_redundant = overlap >= self.read_overlap_ratio
+            self._read_intervals[norm_target] = _merge_interval(existing, interval)
+            return None, is_redundant, not is_redundant
+        if tool_name in _SEARCH_TOOLS:
             search_key = (tool_name, norm_target, _norm_pattern(args.get("pattern")))
             prev_hash = self._search_seen.get(search_key)
             is_redundant = prev_hash is not None and prev_hash == result_hash
             self._search_seen[search_key] = result_hash
+            return search_key, is_redundant, None
+        return None, is_dedup_stub, None
 
+    def _is_call_novel(
+        self,
+        tool_name: str,
+        args_hash: str,
+        result_hash: str,
+        *,
+        is_dedup_stub: bool,
+        is_redundant: bool,
+        read_is_novel: bool | None,
+    ) -> bool:
         seen_key = (tool_name, args_hash, result_hash)
         if read_is_novel is not None and self.config.state:
             is_novel = read_is_novel
@@ -1118,15 +1133,17 @@ class LoopGuard:
             is_novel = (not is_dedup_stub) and (seen_key not in self._seen_fingerprints)
         if not is_dedup_stub:
             self._seen_fingerprints.add(seen_key)
+        return is_novel
 
-        in_window_repeat = any(
-            fp.tool_name == tool_name and fp.args_hash == args_hash and fp.result_hash == result_hash
-            for fp in self._window
-        )
-        if not is_redundant and in_window_repeat and tool_name in _READ_LIKE_TOOLS:
-            is_redundant = True
-
-        mutation_progress = mutates and not in_window_repeat
+    def _update_progress_counters(
+        self,
+        tool_name: str,
+        target_path: str,
+        *,
+        mutation_progress: bool,
+        is_novel: bool,
+        mutates: bool,
+    ) -> None:
         if mutation_progress:
             self._consecutive_intercepts = 0
             self._consecutive_novel_calls = 0
@@ -1147,30 +1164,62 @@ class LoopGuard:
         else:
             self._consecutive_novel_calls = 0
 
-        self._window.append(
-            ToolCallFingerprint(
-                tool_name=tool_name,
-                normalized_args=norm,
-                args_hash=args_hash,
-                result_hash=result_hash,
-                step=self._step,
-                summary=summary,
-                target_path=target_path,
-            )
-        )
+    def record_call(
+        self,
+        tool_name: str,
+        args: dict[str, Any],
+        output_text: str,
+        *,
+        is_error: bool = False,
+        mutates: bool = False,
+    ) -> None:
+        """Record a completed tool call across Rule, State, and LLM history ledgers."""
+        self.consecutive_classifier_denials = 0
+        self.consecutive_format_errors = 0
+        self._step += 1
+        norm, args_hash = self._norm_and_hash(tool_name, args)
+        target_path = str(args.get("file_path") or args.get("path") or "").strip()
+        norm_target = _norm_path(target_path) if target_path else ""
+        summary = _summarize_output(output_text, self.cache_summary_chars)
 
+        if is_error:
+            self._record_error_call(
+                tool_name, args, output_text,
+                args_hash=args_hash, summary=summary, norm_target=norm_target, mutates=mutates,
+            )
+            return
+
+        result_hash, summary, is_dedup_stub = self._resolve_call_hash_and_dedup(
+            tool_name, norm, args_hash, output_text, summary, norm_target
+        )
+        search_key, is_redundant, read_is_novel = self._classify_redundancy(
+            tool_name, args, output_text,
+            norm_target=norm_target, result_hash=result_hash, is_dedup_stub=is_dedup_stub,
+        )
+        is_novel = self._is_call_novel(
+            tool_name, args_hash, result_hash,
+            is_dedup_stub=is_dedup_stub, is_redundant=is_redundant, read_is_novel=read_is_novel,
+        )
+        in_window_repeat = any(
+            fp.tool_name == tool_name and fp.args_hash == args_hash and fp.result_hash == result_hash
+            for fp in self._window
+        )
+        if not is_redundant and in_window_repeat and tool_name in _READ_LIKE_TOOLS:
+            is_redundant = True
+
+        mutation_progress = mutates and not in_window_repeat
+        self._update_progress_counters(
+            tool_name, target_path,
+            mutation_progress=mutation_progress, is_novel=is_novel, mutates=mutates,
+        )
+        self._window.append(ToolCallFingerprint(
+            tool_name=tool_name, normalized_args=norm, args_hash=args_hash,
+            result_hash=result_hash, step=self._step, summary=summary, target_path=target_path,
+        ))
         digest = StepDigest(
-            step=self._step,
-            tool_name=tool_name,
-            args_brief=_brief_args(args),
-            status="ok",
-            digest=summary,
-            novel=bool(is_novel or mutation_progress),
-            redundant=is_redundant,
-            mutates=mutates,
-            target_path=norm_target,
-            search_key=search_key,
-            result_hash=result_hash,
+            step=self._step, tool_name=tool_name, args_brief=_brief_args(args), status="ok",
+            digest=summary, novel=bool(is_novel or mutation_progress), redundant=is_redundant,
+            mutates=mutates, target_path=norm_target, search_key=search_key, result_hash=result_hash,
         )
         self._recent_steps.append(digest)
         if not mutation_progress:

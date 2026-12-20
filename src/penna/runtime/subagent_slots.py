@@ -1,0 +1,135 @@
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any, Awaitable, Callable
+
+from ..model.client import unwrap_model_endpoint
+from ..tools.base import ToolOutput
+
+if TYPE_CHECKING:
+    from . import events as ev
+    from .agent import Agent
+
+Forward = Callable[[Any], Awaitable[None]]
+DriveFn = Callable[..., Awaitable["ev.Done | None"]]
+
+
+def effective_max_background_tasks(pool: Any, configured_limit: int, *, explicit: bool = False) -> int:
+    """Compute effective background subagent cap from healthy tier1/tier2 endpoint slots clamped to [2, 8]."""
+    limit = max(1, int(configured_limit))
+    if explicit:
+        return limit
+    models = getattr(pool, "models", None)
+    if not isinstance(models, Mapping) or not models:
+        return min(4, limit)
+    configs = getattr(pool, "configs", {}) or {}
+    lead_ep = pool.lead_endpoint() if callable(getattr(pool, "lead_endpoint", None)) else None
+    node_usable = getattr(pool, "is_node_usable", None)
+
+    seen_eps: set[int] = set()
+    total_bg_slots = 0
+    any_known_slots = False
+    for node_name, model in models.items():
+        cfg = configs.get(node_name)
+        tier = str(getattr(cfg, "tier", "tier1") or "tier1")
+        if tier not in ("tier1", "tier2"):
+            continue
+        if callable(node_usable):
+            if not node_usable(node_name):
+                continue
+        else:
+            last_probe = getattr(model, "last_probe", None)
+            if last_probe is not None and not getattr(last_probe, "healthy", True):
+                continue
+        ep = unwrap_model_endpoint(model)
+        if ep is None:
+            continue
+        ep_id = id(ep)
+        if ep_id in seen_eps:
+            continue
+        seen_eps.add(ep_id)
+        slot_source = getattr(ep, "slot_source", None)
+        if not callable(slot_source):
+            continue
+        slots, _ = slot_source()
+        if bool(getattr(ep, "has_known_slots", False)):
+            any_known_slots = True
+        lead_reserve = 1 if (lead_ep is not None and ep is lead_ep) else 0
+        total_bg_slots += max(0, int(slots) - lead_reserve)
+
+    if not any_known_slots:
+        return min(4, limit)
+    return max(2, min(8, total_bg_slots))
+
+
+def bg_limit_error(live: int, limit: int) -> ToolOutput:
+    return ToolOutput(
+        f"Error: {live} background tasks are already active or queued "
+        f"(max_background_tasks {limit}); wait for one to finish (its report arrives automatically "
+        "on a later turn) or stop one with Agent(action='stop'). "
+        "Do not retry with background=false to bypass the background limit.",
+        True,
+    )
+
+
+def make_endpoint_slot_helpers(
+    parent: Agent,
+    child_ep: Any,
+    reservation: Any,
+    *,
+    shared_with_lead: bool,
+    drive: DriveFn,
+) -> tuple[Callable[..., bool], Callable[..., Any]]:
+    def endpoint_sem_busy(ep: Any, *, is_bg: bool) -> bool:
+        if ep is None:
+            return False
+        sub_sem = getattr(ep, "subagent_semaphore", None)
+        bg_sem = getattr(ep, "background_subagent_semaphore", None)
+        if sub_sem is not None:
+            if sub_sem.free <= 0:
+                return True
+            if shared_with_lead and is_bg and bg_sem is not None and bg_sem.free <= 0:
+                return True
+            return False
+        free_fn = getattr(ep, "free_subagent_slots", None)
+        if callable(free_fn):
+            return int(free_fn(shared_with_lead=shared_with_lead, background=is_bg)) <= 0
+        return False
+
+    async def drive_with_endpoint_slot(
+        child_agent: Agent,
+        child_prompt: str,
+        can_use_tool: Any,
+        forward: Forward | None,
+        progress: Callable[[Any], None] | None,
+        *,
+        is_background: bool,
+        on_waiting: Callable[[], None] | None = None,
+        on_acquired: Callable[[], None] | None = None,
+    ) -> ev.Done | None:
+        # A nested foreground child spawned by a foreground subagent on the same endpoint inherits
+        # its suspended parent's slot rather than re-acquiring a second slot (prevents depth>=concurrency deadlock).
+        if not is_background and parent.scope.depth > 0 and shared_with_lead:
+            if on_acquired is not None:
+                on_acquired()
+            return await drive(child_agent, child_prompt, can_use_tool, forward, progress)
+        if reservation is not None:
+            if on_waiting is not None and endpoint_sem_busy(reservation.endpoint, is_bg=is_background):
+                on_waiting()
+            async with reservation.hold(shared_with_lead=shared_with_lead, background=is_background):
+                if on_acquired is not None:
+                    on_acquired()
+                return await drive(child_agent, child_prompt, can_use_tool, forward, progress)
+        slot_fn = getattr(child_ep, "subagent_slot", None)
+        if callable(slot_fn):
+            if on_waiting is not None and endpoint_sem_busy(child_ep, is_bg=is_background):
+                on_waiting()
+            async with slot_fn(shared_with_lead=shared_with_lead, background=is_background):
+                if on_acquired is not None:
+                    on_acquired()
+                return await drive(child_agent, child_prompt, can_use_tool, forward, progress)
+        if on_acquired is not None:
+            on_acquired()
+        return await drive(child_agent, child_prompt, can_use_tool, forward, progress)
+
+    return endpoint_sem_busy, drive_with_endpoint_slot
