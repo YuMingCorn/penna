@@ -273,16 +273,16 @@ _JOB_PROBE_RESULT: bool | None = None
 def windows_job_available() -> bool:
     """Return True if Windows Job Objects can be created in this environment."""
     global _JOB_PROBE_RESULT
-    if sys.platform != "win32":
-        return False
-    if _JOB_PROBE_RESULT is None:
-        handle = _k32.CreateJobObjectW(None, None)
-        if handle:
-            _k32.CloseHandle(handle)
-            _JOB_PROBE_RESULT = True
-        else:
-            _JOB_PROBE_RESULT = False
-    return _JOB_PROBE_RESULT
+    if sys.platform == "win32":
+        if _JOB_PROBE_RESULT is None:
+            handle = _k32.CreateJobObjectW(None, None)
+            if handle:
+                _k32.CloseHandle(handle)
+                _JOB_PROBE_RESULT = True
+            else:
+                _JOB_PROBE_RESULT = False
+        return _JOB_PROBE_RESULT
+    return False
 
 
 class WindowsJobObject:
@@ -297,40 +297,43 @@ class WindowsJobObject:
         memory_limit_bytes: int | None = None,
         max_processes: int | None = None,
     ) -> None:
-        if sys.platform != "win32":
-            raise RuntimeError("WindowsJobObject is only supported on Windows")
         self.memory_limit_bytes = memory_limit_bytes
         self.max_processes = max_processes
-        handle = _k32.CreateJobObjectW(None, None)
-        if not handle:
-            raise OSError(f"CreateJobObjectW failed (error {ctypes.get_last_error()})")
-        self._handle: int | None = int(handle)
-        try:
-            self._configure()
-        except BaseException:
-            self.close()
-            raise
+        self._handle: int | None = None
+        if sys.platform == "win32":
+            handle = _k32.CreateJobObjectW(None, None)
+            if not handle:
+                raise OSError(f"CreateJobObjectW failed (error {ctypes.get_last_error()})")
+            self._handle = int(handle)
+            try:
+                self._configure()
+            except BaseException:
+                self.close()
+                raise
+        else:
+            raise RuntimeError("WindowsJobObject is only supported on Windows")
 
     def _configure(self) -> None:
-        assert self._handle is not None
-        info = _JobExtendedLimits()
-        flags = _JOB_LIMIT_KILL_ON_JOB_CLOSE
-        if self.memory_limit_bytes is not None and self.memory_limit_bytes > 0:
-            flags |= _JOB_LIMIT_PROCESS_MEMORY | _JOB_LIMIT_JOB_MEMORY
-            info.ProcessMemoryLimit = self.memory_limit_bytes
-            info.JobMemoryLimit = self.memory_limit_bytes
-        if self.max_processes is not None and self.max_processes > 0:
-            flags |= _JOB_LIMIT_ACTIVE_PROCESS
-            info.BasicLimitInformation.ActiveProcessLimit = self.max_processes
-        info.BasicLimitInformation.LimitFlags = flags
-        ok = _k32.SetInformationJobObject(
-            self._handle,
-            _JOB_EXTENDED_LIMIT_INFO,
-            ctypes.byref(info),
-            ctypes.sizeof(info),
-        )
-        if not ok:
-            raise OSError(f"SetInformationJobObject failed (error {ctypes.get_last_error()})")
+        if sys.platform == "win32":
+            assert self._handle is not None
+            info = _JobExtendedLimits()
+            flags = _JOB_LIMIT_KILL_ON_JOB_CLOSE
+            if self.memory_limit_bytes is not None and self.memory_limit_bytes > 0:
+                flags |= _JOB_LIMIT_PROCESS_MEMORY | _JOB_LIMIT_JOB_MEMORY
+                info.ProcessMemoryLimit = self.memory_limit_bytes
+                info.JobMemoryLimit = self.memory_limit_bytes
+            if self.max_processes is not None and self.max_processes > 0:
+                flags |= _JOB_LIMIT_ACTIVE_PROCESS
+                info.BasicLimitInformation.ActiveProcessLimit = self.max_processes
+            info.BasicLimitInformation.LimitFlags = flags
+            ok = _k32.SetInformationJobObject(
+                self._handle,
+                _JOB_EXTENDED_LIMIT_INFO,
+                ctypes.byref(info),
+                ctypes.sizeof(info),
+            )
+            if not ok:
+                raise OSError(f"SetInformationJobObject failed (error {ctypes.get_last_error()})")
 
     @property
     def is_open(self) -> bool:
@@ -338,37 +341,43 @@ class WindowsJobObject:
 
     def assign_pid(self, pid: int) -> bool:
         """Assign a live process (and its future descendants) to this Job Object."""
-        if self._handle is None:
-            return False
-        proc_handle = _k32.OpenProcess(_PROCESS_SET_QUOTA | _PROCESS_TERMINATE, False, pid)
-        if not proc_handle:
-            return False
-        try:
-            return bool(_k32.AssignProcessToJobObject(self._handle, proc_handle))
-        finally:
-            _k32.CloseHandle(proc_handle)
+        if sys.platform == "win32":
+            if self._handle is None:
+                return False
+            proc_handle = _k32.OpenProcess(_PROCESS_SET_QUOTA | _PROCESS_TERMINATE, False, pid)
+            if not proc_handle:
+                return False
+            try:
+                return bool(_k32.AssignProcessToJobObject(self._handle, proc_handle))
+            finally:
+                _k32.CloseHandle(proc_handle)
+        return False
 
     def active_processes(self) -> int:
-        if self._handle is None:
-            return 0
-        info = _JobAccounting()
-        ok = _k32.QueryInformationJobObject(
-            self._handle,
-            _JOB_BASIC_ACCOUNTING_INFO,
-            ctypes.byref(info),
-            ctypes.sizeof(info),
-            None,
-        )
-        return int(info.ActiveProcesses) if ok else 0
+        if sys.platform == "win32":
+            if self._handle is None:
+                return 0
+            info = _JobAccounting()
+            ok = _k32.QueryInformationJobObject(
+                self._handle,
+                _JOB_BASIC_ACCOUNTING_INFO,
+                ctypes.byref(info),
+                ctypes.sizeof(info),
+                None,
+            )
+            return int(info.ActiveProcesses) if ok else 0
+        return 0
 
     def terminate(self, exit_code: int = 1) -> None:
-        if self._handle is not None:
-            _k32.TerminateJobObject(self._handle, exit_code)
+        if sys.platform == "win32":
+            if self._handle is not None:
+                _k32.TerminateJobObject(self._handle, exit_code)
 
     def close(self) -> None:
         handle, self._handle = self._handle, None
-        if handle is not None:
-            _k32.CloseHandle(handle)
+        if sys.platform == "win32":
+            if handle is not None:
+                _k32.CloseHandle(handle)
 
     def __enter__(self) -> WindowsJobObject:
         return self

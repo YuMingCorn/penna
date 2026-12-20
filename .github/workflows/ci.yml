@@ -5,6 +5,10 @@ on:
   pull_request:
   workflow_dispatch:
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   gates:
     # 架構閘門：型別、名稱檢查，以及崩潰復原、並發上限與備援的確定性回歸測試（不連網、不需要模型）。
@@ -54,6 +58,7 @@ jobs:
         python-version: ["3.11", "3.12", "3.13"]
 
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
 
     steps:
       - name: Checkout repository
@@ -70,7 +75,7 @@ jobs:
 
       - name: Run test suite with coverage and scorecard
         run: |
-          uv run --python ${{ matrix.python-version }} pytest tests --cov=penna --cov-branch --cov-report=term-missing --cov-report=json:temp/coverage.json --junitxml=temp/junit.xml -q
+          uv run --python ${{ matrix.python-version }} pytest tests -n auto -m "not live_llm" --cov=penna --cov-branch --cov-report=term-missing --cov-report=json:temp/coverage.json --junitxml=temp/junit.xml -q
           uv run --python ${{ matrix.python-version }} python scripts/test_scorecard.py --junit temp/junit.xml --coverage temp/coverage.json
 
       - name: Build penna wheel
