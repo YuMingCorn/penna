@@ -170,7 +170,7 @@ async def _start_sandbox_proxy(agent: Agent) -> Any:
         return existing
     from dataclasses import replace
 
-    from penna.utils.sandbox_proxy import SandboxAllowlistProxy
+    from penna.sandbox.proxy import SandboxAllowlistProxy
 
     proxy = SandboxAllowlistProxy(allowed_domains=policy.allowed_domains)
     proxy_url = await proxy.start()
@@ -297,16 +297,16 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
         parse_checks,
     )
     from penna.runtime.core.hooks import HookDispatcher
+    from penna.sandbox.sandbox import (
+        SandboxPolicy,
+        detect_sandbox_status,
+        parse_allowed_domains,
+    )
     from penna.tools import default_tools
     from penna.tools.bash import JobManager
     from penna.tools.mcp import MCPManager
     from penna.tools.mcp_oauth import OAuthTokenStore
     from penna.tools.web_search import SearchConfig, SearchError, validate_search_config
-    from penna.utils.sandbox import (
-        SandboxPolicy,
-        detect_sandbox_status,
-        parse_allowed_domains,
-    )
 
     (cfg, settings, mode, loaded, child_env, project_env_names,
      default_node, node_errors, node_warnings) = _load_config_and_settings(args, console, resolve_node=True)

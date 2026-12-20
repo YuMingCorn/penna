@@ -15,10 +15,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from penna.context.config import user_project_dir
+from penna.trace.observability import trace_for_session
 from penna.utils.events import Event
 from penna.utils.file_lock import file_lock
 from penna.utils.json_text import dumps_utf8_safe, loads_untrusted
-from penna.utils.observability import trace_for_session
 from penna.utils.private_files import PRIVATE_FILE_MODE
 
 if TYPE_CHECKING:

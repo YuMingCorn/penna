@@ -30,6 +30,20 @@ _HOP_BY_HOP_HEADERS = frozenset({
 })
 
 
+def proxy_env_for_url(proxy_url: str) -> dict[str, str]:
+    """Return standard HTTP(S) proxy environment variables pointing at proxy_url."""
+    return {
+        "HTTP_PROXY": proxy_url,
+        "HTTPS_PROXY": proxy_url,
+        "ALL_PROXY": proxy_url,
+        "http_proxy": proxy_url,
+        "https_proxy": proxy_url,
+        "all_proxy": proxy_url,
+        "NO_PROXY": "",
+        "no_proxy": "",
+    }
+
+
 def normalize_domain(host: str) -> str:
     """Normalize a hostname or host:port string for exact/subdomain allowlist matching."""
     value = host.strip().lower()
@@ -198,17 +212,7 @@ class SandboxAllowlistProxy:
 
     def proxy_env(self) -> dict[str, str]:
         """Return standard HTTP(S) proxy environment variables pointing at this loopback server."""
-        proxy_url = self.url
-        return {
-            "HTTP_PROXY": proxy_url,
-            "HTTPS_PROXY": proxy_url,
-            "ALL_PROXY": proxy_url,
-            "http_proxy": proxy_url,
-            "https_proxy": proxy_url,
-            "all_proxy": proxy_url,
-            "NO_PROXY": "",
-            "no_proxy": "",
-        }
+        return proxy_env_for_url(self.url)
 
     async def start(self) -> str:
         if self._server is not None:

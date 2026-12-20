@@ -31,8 +31,8 @@ from penna.context.compact import MessageTokenMemo, estimate_text, estimate_toke
 from penna.context.config import mask_url_password
 from penna.context.session import Session, is_subagent_session, sessions_dir
 from penna.model.dialect import WindowFact
+from penna.model.pricing import format_cost_usd
 from penna.utils.humanize import fmt_tokens_si
-from penna.utils.pricing import format_cost_usd
 
 if TYPE_CHECKING:
     from penna.cli.commands import App

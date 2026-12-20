@@ -19,7 +19,7 @@ from penna.utils.path_safety import validate_path_input as validate_path_input
 
 if TYPE_CHECKING:
     from penna.runtime.agent.agent import Agent
-    from penna.utils.sandbox import SandboxPolicy
+    from penna.sandbox.sandbox import SandboxPolicy
 
 _Args = TypeVar("_Args")
 _Ctx = TypeVar("_Ctx")

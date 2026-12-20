@@ -17,7 +17,7 @@ from hypothesis import strategies as st
 
 from penna.context.session import safe_tool_arguments
 from penna.runtime.core.executor import CallBreaker
-from penna.utils.observability import _MAX_DEPTH, scrub
+from penna.trace.observability import _MAX_DEPTH, scrub
 
 PROPS = settings(
     max_examples=40,

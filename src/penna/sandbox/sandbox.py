@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
+from penna.sandbox.proxy import proxy_env_for_url
 from penna.utils.shell import ProcessTree, Shell, current_shell, spawn, spawn_tree
 
 DEFAULT_PROTECTED_PATHS: tuple[str, ...] = (".git", ".penna", ".env")
@@ -157,19 +158,6 @@ def to_wsl_path(path: Path | str) -> str:
 
 def _escape_sbpl(text: str) -> str:
     return text.replace("\\", "\\\\").replace('"', '\\"')
-
-
-def _proxy_env_for_url(proxy_url: str) -> dict[str, str]:
-    return {
-        "HTTP_PROXY": proxy_url,
-        "HTTPS_PROXY": proxy_url,
-        "ALL_PROXY": proxy_url,
-        "http_proxy": proxy_url,
-        "https_proxy": proxy_url,
-        "all_proxy": proxy_url,
-        "NO_PROXY": "",
-        "no_proxy": "",
-    }
 
 
 def _rewrite_proxy_host(proxy_url: str, host: str) -> str:
@@ -698,7 +686,7 @@ def build_docker_argv(
         if policy.proxy_url:
             rewritten = _rewrite_proxy_host(policy.proxy_url, "host.docker.internal")
             cmd.extend(["--add-host", "host.docker.internal:host-gateway"])
-            for k, v in _proxy_env_for_url(rewritten).items():
+            for k, v in proxy_env_for_url(rewritten).items():
                 cmd.extend(["-e", f"{k}={v}"])
         else:
             cmd.append("--network=none")
@@ -820,7 +808,7 @@ def _effective_child_env(env: dict[str, str], policy: SandboxPolicy, status: San
         if status.backend == SandboxBackend.DOCKER
         else policy.proxy_url
     )
-    return {**env, **_proxy_env_for_url(proxy_url)}
+    return {**env, **proxy_env_for_url(proxy_url)}
 
 
 async def spawn_sandboxed_shell(

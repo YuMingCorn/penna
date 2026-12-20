@@ -14,6 +14,11 @@ if TYPE_CHECKING:
 from penna import __version__
 from penna.config.defaults import float_constant, int_constant
 from penna.config.primitives import ChildEnv
+from penna.sandbox.sandbox import (
+    SandboxedProcessTree,
+    SandboxPolicy,
+    spawn_sandboxed_argv,
+)
 from penna.tools.base import (
     MCP_TOOL_PREFIX,
     Tool,
@@ -47,11 +52,6 @@ from penna.tools.mcp_oauth import (
 from penna.utils.async_ops import bounded_gather
 from penna.utils.json_text import loads_untrusted
 from penna.utils.redact import scrub_error_text
-from penna.utils.sandbox import (
-    SandboxedProcessTree,
-    SandboxPolicy,
-    spawn_sandboxed_argv,
-)
 from penna.utils.shell import ProcessTree
 
 CLIENT_INFO = {"name": "penna", "version": __version__}

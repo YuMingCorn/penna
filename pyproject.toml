@@ -68,7 +68,7 @@ ban-relative-imports = "all"
 
 [tool.mypy]
 python_version = "3.11"
-files = ["src/penna/runtime", "src/penna/trace", "src/penna/context", "src/penna/model"]
+files = ["src/penna/runtime", "src/penna/trace", "src/penna/context", "src/penna/model", "src/penna/sandbox"]
 strict = true
 follow_imports = "silent"
 warn_unused_configs = true

@@ -21,6 +21,7 @@ from penna.context.prompt import static_system_blocks, system_reminder
 from penna.model.dialect import WindowFact
 from penna.model.endpoint import ResizableSemaphore
 from penna.model.pool import ModelPool, NoModelConfiguredError
+from penna.model.pricing import estimate_cost_usd
 from penna.permission.engine import CheckScope, PermissionEngine
 from penna.runtime.agent.config import (
     CONFIG_DERIVATIONS,
@@ -65,7 +66,6 @@ from penna.task.runner import BackgroundTaskRunner
 from penna.tools import ToolRegistry, default_tools
 from penna.tools.bash import JobManager
 from penna.utils.async_ops import accepts_kwarg
-from penna.utils.pricing import estimate_cost_usd
 from penna.utils.redact import redact
 
 if TYPE_CHECKING:
@@ -77,14 +77,14 @@ if TYPE_CHECKING:
     from penna.model.client import ModelClient
     from penna.permission.checkpoint import CheckpointManager
     from penna.runtime.agent.defs import AgentDefs
+    from penna.sandbox.proxy import SandboxAllowlistProxy
+    from penna.sandbox.sandbox import SandboxPolicy, SandboxStatus
     from penna.task.store import TaskStore
     from penna.task.worktree import WorktreeManager
     from penna.tools.base import Tool
     from penna.tools.browser import BrowserSession
     from penna.tools.mcp import MCPManager
     from penna.utils import events as ev
-    from penna.utils.sandbox import SandboxPolicy, SandboxStatus
-    from penna.utils.sandbox_proxy import SandboxAllowlistProxy
 
 
 @dataclass(eq=False)

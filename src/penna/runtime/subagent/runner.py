@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, cast
 from penna.config.defaults import float_constant
 from penna.model.client import unwrap_model_endpoint
 from penna.model.pool import NoModelConfiguredError
+from penna.model.pricing import estimate_cost_usd
 from penna.permission.modes import MODES, never_asks
 from penna.runtime.agent.defs import (
     GENERAL,
@@ -65,7 +66,6 @@ from penna.task.store import TaskError
 from penna.task.worktree import Worktree, WorktreeError, WorktreeManager
 from penna.tools.base import Tool, ToolContext, ToolOutput, obj
 from penna.utils import events as ev
-from penna.utils.pricing import estimate_cost_usd
 
 if TYPE_CHECKING:
     from penna.model.client import ModelClient

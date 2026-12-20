@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from penna.config.defaults import int_constant
+from penna.model.pricing import format_cost_usd
 from penna.permission.engine import MODE_ORDER
 from penna.permission.modes import normalize_mode
 from penna.runtime.agent.defs import AgentDef, AgentDefs, resolve_agent_type
@@ -17,7 +18,6 @@ from penna.runtime.subagent.slots import (
 )
 from penna.task.store import TERMINAL_STATUSES, Task, TaskError
 from penna.tools.base import ToolOutput
-from penna.utils.pricing import format_cost_usd
 
 if TYPE_CHECKING:
     from penna.runtime.agent.agent import Agent

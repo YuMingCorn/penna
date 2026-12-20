@@ -61,9 +61,9 @@ from penna.cli.tui_state import (
     toggle_expand_all,
 )
 from penna.config.defaults import int_constant
+from penna.model.pricing import format_cost_usd
 from penna.runtime.subagent.transcript import TimelineSnapshot
 from penna.utils import events as ev
-from penna.utils.pricing import format_cost_usd
 
 
 def format_model_retry(e: ev.ModelRetry) -> str:

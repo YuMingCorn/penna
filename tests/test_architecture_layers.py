@@ -12,7 +12,7 @@ from pathlib import Path
 
 PKG = Path(__file__).resolve().parents[1] / "src" / "penna"
 
-DOMAIN_SUBPKGS = ("runtime", "model", "context", "permission", "task", "tools", "trace", "cli")
+DOMAIN_SUBPKGS = ("runtime", "model", "context", "permission", "task", "tools", "trace", "sandbox", "cli")
 
 
 def test_all_concept_subpackages_exist():
@@ -117,8 +117,9 @@ def test_subpackage_dependency_direction_guardrails():
     assert graph["utils"] <= {"config"}, f"utils may depend only on config, got {graph['utils']}"
     assert graph["task"] <= {"config", "utils"}, f"task may depend only on config/utils, got {graph['task']}"
     assert graph["model"] <= {"config", "utils"}, f"model may depend only on config/utils, got {graph['model']}"
-    assert graph["context"] <= {"config", "model", "utils"}, f"context may depend only on config/model/utils, got {graph['context']}"
-    assert graph["trace"] <= {"config", "context", "model", "utils"}, f"trace may depend only on config/context/model/utils, got {graph['trace']}"
+    assert graph["context"] <= {"config", "model", "trace", "utils"}, f"context may depend only on config/model/trace/utils, got {graph['context']}"
+    assert graph["trace"] <= {"config", "model", "utils"}, f"trace may depend only on config/model/utils, got {graph['trace']}"
+    assert graph["sandbox"] <= {"config", "utils"}, f"sandbox may depend only on config/utils, got {graph['sandbox']}"
 
     # Tarjan SCC check: zero runtime subpackage cycles allowed.
     index = 0
@@ -170,6 +171,8 @@ def test_subpackage_dependency_direction_guardrails():
         ("context", "runtime"),
         ("context", "tools"),
         ("context", "permission"),
+        ("sandbox", "cli"),
+        ("sandbox", "runtime"),
     ]
     violations = [
         f"{src} -> {dst}: {details[(src, dst)]}"

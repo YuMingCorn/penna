@@ -61,9 +61,9 @@ from penna.permission.modes import MODES as MODES
 from penna.permission.modes import never_asks
 from penna.permission.rules import Rule, parse_rule
 from penna.permission.trust import TRUST_FILE_NAME
+from penna.sandbox.sandbox import IsolationTier, SandboxStatus
 from penna.tools.base import Tool, expand_home, is_secret_env_name
 from penna.tools.web import url_host
-from penna.utils.sandbox import IsolationTier, SandboxStatus
 
 Verdict = Literal["allow", "ask", "deny"]
 NO_ALWAYS_KINDS = {"git_merge"}

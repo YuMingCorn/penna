@@ -19,12 +19,8 @@ from penna.context.session import Session
 from penna.model.classifier import ClassifierFacts
 from penna.permission.engine import CheckScope, PermissionEngine
 from penna.runtime.core.hooks import HookDispatcher, HookOrigin, HookSpec
-from penna.tools import default_tools
-from penna.tools.base import Tool, ToolContext
-from penna.tools.bash import JobManager, Monitor
-from penna.tools.mcp import MCPClient, MCPManager
-from penna.trace.recorder import SCHEMA, Trace
-from penna.utils.sandbox import (
+from penna.sandbox.proxy import SandboxAllowlistProxy, domain_allowed
+from penna.sandbox.sandbox import (
     IsolationTier,
     SandboxBackend,
     SandboxPolicy,
@@ -40,7 +36,11 @@ from penna.utils.sandbox import (
     spawn_sandboxed_shell,
     to_wsl_path,
 )
-from penna.utils.sandbox_proxy import SandboxAllowlistProxy, domain_allowed
+from penna.tools import default_tools
+from penna.tools.base import Tool, ToolContext
+from penna.tools.bash import JobManager, Monitor
+from penna.tools.mcp import MCPClient, MCPManager
+from penna.trace.recorder import SCHEMA, Trace
 
 
 class _RecordingClassifier:
@@ -650,7 +650,7 @@ def test_sandbox_status_surfaced_in_welcome_banner_and_trace_metadata(tmp_path: 
 def test_sandbox_allowlist_proxy_rejects_private_loopback_and_metadata_ips_by_default() -> None:
     import socket
 
-    from penna.utils.sandbox_proxy import _is_blocked_ip
+    from penna.sandbox.proxy import _is_blocked_ip
 
     for blocked_ip in (
         "127.0.0.1",

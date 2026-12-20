@@ -96,20 +96,21 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from penna import __version__ as _PENNA_VERSION
-from penna.context.config import mask_url_password, scrub_error_text
+from penna.config.primitives import mask_url_password
 from penna.model.client import unwrap_model
 from penna.model.structured import OutputSchema, call_stream
-from penna.utils import events as ev
-from penna.utils.async_ops import has_running_loop as _has_running_loop
-from penna.utils.file_lock import file_lock
-from penna.utils.json_text import dumps_utf8_safe
-from penna.utils.observability import (
+from penna.trace.observability import (
     OBS_TYPE,
     ObservabilityLog,
     ResourceMonitor,
     sample_resources,
 )
+from penna.utils import events as ev
+from penna.utils.async_ops import has_running_loop as _has_running_loop
+from penna.utils.file_lock import file_lock
+from penna.utils.json_text import dumps_utf8_safe
 from penna.utils.private_files import PRIVATE_DIR_MODE
+from penna.utils.redact import scrub_error_text
 from penna.utils.stream_flags import JUDGE_WRAPPER
 
 SCHEMA = 2
@@ -833,6 +834,6 @@ def traced_when_in_judge_scope(model: Any, role: str) -> Any:
     return traced(model, scope[0], role, scope[1]) if scope is not None else model
 
 
-from penna.utils.observability import register_trace_factory as _register_trace_factory  # noqa: E402
+from penna.trace.observability import register_trace_factory as _register_trace_factory  # noqa: E402
 
 _register_trace_factory(Trace.for_session)
