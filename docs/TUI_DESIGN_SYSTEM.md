@@ -169,7 +169,7 @@ Penna 維持 `Alternate Screen Buffer`（`full_screen=True`）全螢幕互動架
 ### 4.1 Main Transcript Rules（主對話流規則）
 - **Per-Turn Telemetry Header**：`show_turn_telemetry = False` 為預設（不在每輪正文上方插入 `· 第 N 輪 · in/out · 耗時`）；需要時由使用者透過設定 `show_turn_telemetry: true` 開啟。
 - **Paths & Model Names**：工具參數優先顯示相對於 workspace 的短路徑（或 `~/`）；`Subagent` 標題顯示模型短名，完整模型 ID 僅於詳細檢視顯示。
-- **Consecutive Read Coalescing（修訂 ADR 0012）**：`coalesce_consecutive_reads = True` 為預設，於全螢幕卡片模式將連續由 `lead` 發起的唯讀 `Read` 呼叫合併為單一折疊摘要（如 `Read 3 files`），同時保留 `Glob`、`Grep` 與 `Bash` 的單卡語意摘要與誠實命令顯示（見 ADR 0012 2026-12-18 修訂）。
+- **Consecutive Read Coalescing**：`coalesce_consecutive_reads = True` 為預設，於全螢幕卡片模式將連續由 `lead` 發起的唯讀 `Read` 呼叫合併為單一折疊摘要（如 `Read 3 files`），同時保留 `Glob`、`Grep` 與 `Bash` 的單卡語意摘要與誠實命令顯示。
 - **Diagnostic Warning Separation**：所有模型 fallback、權限降級、設定提示等診斷訊息必須使用獨立 `Diagnostic Warning Sub-row`（固定以兩格縮排 `  ⚠ ...` 單獨成行），嚴禁混入淡色 `·` 敘述造成 `Transcript pollution`，也嚴禁塞進 `Segmented Status Bar` 尾端。
 
 ### 4.2 `/context` Progressive Disclosure Rules
@@ -208,7 +208,7 @@ Penna 維持 `Alternate Screen Buffer`（`full_screen=True`）全螢幕互動架
 | **P0（永不優先隱藏）** | Mode Indicator | `⏵⏵ auto` | `default` / `accept-edits` / `auto` / `plan`；窄寬度先略去括號內 `(Shift+Tab 切換)` |
 | **P1** | Background Badge | `1 bg` | **條件顯示**：背景活躍數為 `0` 時完全隱藏；非零時精簡顯示（含 `Alt+J` 提示視寬度調整） |
 | **P1** | Inline Context Gauge | `██████······` | **固定 12 格寬** `Inline Gauge`；窄螢幕時**整塊隱藏（`12 -> 0`）**，嚴禁 `12 -> 4 -> 0` 漸縮造成 `Horizontal jitter` |
-| **P1** | Transient System Activity | `記憶整理中` | 依 ADR 0018 僅內嵌短促系統活動（**Memory Extraction**、預計算摘要等），不佔用 `Live Task Dock` |
+| **P1** | Transient System Activity | `記憶整理中` | 僅內嵌短促系統活動（**Memory Extraction**、預計算摘要等），不佔用 `Live Task Dock` |
 | **P2** | Token Budget Ratio | `69.5k/131.1k` | 使用 `fmt_tokens_si` 緊湊 SI 格式 |
 | **P2** | Cumulative Token I/O | `↑7.3m ↓75.3k` | 使用 `fmt_tokens_si` 緊湊 SI 格式 |
 | **P3** | Keybind Hints | `Ctrl+G` | 窄螢幕優先隱藏 |
@@ -255,8 +255,8 @@ Penna 維持 `Alternate Screen Buffer`（`full_screen=True`）全螢幕互動架
 
 | Key / Command | Action | 契約與邊界 |
 |---|---|---|
-| `Esc` | 中斷當前回合 -> 關閉活動浮層 -> 清空非空輸入草稿 | 依序優先：先中止執行中回合，再關閉活動浮層，若輸入框有字則清空草稿；**於空白輸入框閒置連按兩下 `Esc` 開啟 `/rewind`**（修訂 ADR 0010） |
-| `Shift+Tab` | 循環切換全 4 種執行模式：`default` -> `accept-edits` -> `auto` -> `plan` | 若 `llm_judges_enabled = False`，切入 `auto` 時必須發出一行 `  ⚠` `Diagnostic Warning Sub-row` 提示分類器未啟用，同時嚴守 ADR 0005 fail-closed 保護（不得自動開啟 `llm_judges_enabled`） |
+| `Esc` | 中斷當前回合 -> 關閉活動浮層 -> 清空非空輸入草稿 | 依序優先：先中止執行中回合，再關閉活動浮層，若輸入框有字則清空草稿；**於空白輸入框閒置連按兩下 `Esc` 開啟 `/rewind`** |
+| `Shift+Tab` | 循環切換全 4 種執行模式：`default` -> `accept-edits` -> `auto` -> `plan` | 若 `llm_judges_enabled = False`，切入 `auto` 時必須發出一行 `  ⚠` `Diagnostic Warning Sub-row` 提示分類器未啟用，同時嚴守 fail-closed 保護（不得自動開啟 `llm_judges_enabled`） |
 | `Ctrl+O` | 全局展開／收合工具呼叫輸出與思考內容（Progressive Disclosure） | 全域切換卡片狀態 |
 | `Ctrl+G` | 開啟外部 `$EDITOR` 編輯長提示詞並回填至 `Sticky Composer` | 對齊前沿 CLI 慣例；寫入編輯器暫存檔並於返回時回填草稿 |
 | `Ctrl+L` | 視覺清屏並重繪目前畫面（不清除對話 context） | 區別於 `/clear` |
@@ -281,9 +281,9 @@ Penna 維持 `Alternate Screen Buffer`（`full_screen=True`）全螢幕互動架
 ### 8.2 Subagent Concurrency & Hot-Reload Contract（防止 `Stale semaphore` 與 `Serialization bottleneck`）
 - **Single-Process `Resizable Slot Pool`**：
   - 當使用者透過 `/config reload`、`/settings` 或 `/model` 熱更新模型節點與並發上限（slots）時，必須同步對 `ModelPool`、`Endpoint`、`_bg_subagent_slots` 與前景 `subagent_slots` 執行動態 **`resize permits`**，並立即 **`wake / drain queue`** 派發等待中的任務，不得將並發上限綁死在啟動期快照。
-- **Preserve Existing ADR Concurrency & Workspace Contracts**：
-  - 嚴格保留 **ADR 0014** 的 `lead_reserve = 1`（防止背景任務搶佔主對話唯一 slot）與 `llama.cpp` `GET /slots` `2s` TTL 單飛探測。
-  - 嚴格保留 **ADR 0019** 的工作區安全邊界：無獨立 git worktree 可用（如 dirty git 且 `isolation="auto"`）時，寫入型子代理透過 `shared_workspace_lock` 序列化，唯讀與真隔離子代理則完整平行。
+- **Preserve Existing Concurrency & Workspace Contracts**：
+  - 嚴格保留 `lead_reserve = 1`（防止背景任務搶佔主對話唯一 slot）與 `llama.cpp` `GET /slots` `2s` TTL 單飛探測。
+  - 嚴格保留工作區安全邊界：無獨立 git worktree 可用（如 dirty git 且 `isolation="auto"`）時，寫入型子代理透過 `shared_workspace_lock` 序列化，唯讀與真隔離子代理則完整平行。
 - **Scheduling Observability（排程可觀測性）**：
   - 在 `Live Task Dock` 與 `History Inspector` 暴露 **`active/maxSlots`**（如 `2/4`）以及結構化 **`blockedReason`** 枚舉：**`waiting_slot`**、**`waiting_shared_workspace`**、**`queued`**，讓並發瓶頸可被即時診斷。
 

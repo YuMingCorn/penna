@@ -50,7 +50,6 @@ CI (`.github/workflows/ci.yml`) runs on Ubuntu and Windows across Python 3.11, 3
 
 - **Acyclic package boundaries:** `tests/test_architecture_layers.py` enforces the nine-package dependency DAG under `src/penna/` and forbids mocks in `tests/e2e/test_*.py`.
 - **Property & proof tests:** Hypothesis property suites (`tests/test_props_*.py`) and invariant checks (`tests/test_prove_*.py`) cover permissions, redaction, WAL replay, rewind isolation, compaction, memory integrity, plugins, and settings.
-- **TLA+ turn-lifecycle model:** `.agents/skills/verify-tool-turn-lifecycle/ToolTurnLifecycle.tla` formally verifies streaming tool execution, early read preparation, `StreamRestart`, interruption, checkpoints, and session tool-call/result pairing with TLC.
 
 ---
 

@@ -314,7 +314,7 @@ def _json_equal(a: Any, b: Any) -> bool:
     return bool(a == b)
 
 
-def validate_json_schema(value: Any, schema: Mapping[str, Any], *, path: str = "$") -> list[str]:
+def validate_json_schema(value: Any, schema: Any, *, path: str = "$") -> list[str]:
     """Validate `value` against core JSON Schema keywords (pure Python, zero external deps)."""
     if not isinstance(schema, Mapping):
         return []

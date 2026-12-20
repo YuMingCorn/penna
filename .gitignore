@@ -53,6 +53,10 @@ benchmarks/.cache/
 benchmarks/.tools/
 benchmarks/results/
 
-# Internal ADRs and changelog kept local only
+# Internal ADRs, changelog, and agent-workflow meta kept local only
 docs/adr/
+docs/agents/
+docs/arch-audit/
+.agents/
+AGENTS.md
 CHANGELOG.md
