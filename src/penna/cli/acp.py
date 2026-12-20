@@ -670,11 +670,21 @@ class AcpServer:
             "authMethods": [],
         }
 
+    async def _start_mcp(self, agent: Agent) -> None:
+        mcp = agent.services.mcp
+        if mcp is None or not mcp.configs or mcp.clients or mcp.statuses:
+            return
+        statuses = await mcp.start_all(agent.scope.tools)
+        for st in statuses:
+            if not st.connected and st.error != "disabled":
+                self._log(f"MCP server {st.name!r} failed to start: {st.error}")
+
     async def _handle_session_new(self, params: dict[str, Any]) -> dict[str, Any]:
         workdir = _resolve_session_workdir(params, self._default_workdir)
         agent = self._agent_factory(workdir, None)
         install_hook_runners(agent)
         await agent.begin_session("startup")
+        await self._start_mcp(agent)
         state = self._register_session(workdir, agent)
         return {"sessionId": state.session_id, "modes": state.mode_state()}
 
@@ -693,6 +703,7 @@ class AcpServer:
                 raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
             install_hook_runners(agent)
             await agent.begin_session("resume")
+            await self._start_mcp(agent)
             state = self._register_session(workdir, agent)
         for update in state.replay_history():
             self.send_update(state.session_id, update)

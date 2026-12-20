@@ -333,7 +333,6 @@ _COMPLEXITY_CAP = 40
 # Frozen S8 ratchet ceiling (exclusive McCabe CC) for legacy functions > _COMPLEXITY_CAP.
 # Shrink or delete entries as functions are refactored; never raise a ceiling or add new entries.
 _LEGACY_COMPLEXITY_RATCHET: dict[str, int] = {
-    "cli/app.py::_run_print_mode": 41,
     "cli/keymap.py::kitty_key": 44,
     "cli/lifecycle.py::teardown_session": 43,
     "context/compact.py::fit_tool_results": 42,

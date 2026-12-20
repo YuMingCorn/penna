@@ -255,7 +255,7 @@ def _load_config_and_settings(args: argparse.Namespace, console: Console, *, res
 
 def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
     from ..context.config import (USER_CONFIG_DIR_ENV, compaction_for, legacy_dirs, migrate_legacy_project_folders,
-                                  profile_guards, resolve_web_search_settings, traces_root)
+                                  profile_guards, resolve_web_search_settings, traces_root, user_config_dir)
     from ..tools.web_search import SearchConfig, SearchError, validate_search_config
     from ..context.memory.store import resolve_stores
     from ..context.project import ProjectContext
@@ -272,6 +272,7 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
     from ..tools import default_tools
     from ..tools.bash import JobManager
     from ..tools.mcp import MCPManager
+    from ..tools.mcp_oauth import OAuthTokenStore
     from ..utils.sandbox import SandboxPolicy, detect_sandbox_status, parse_allowed_domains
 
     (cfg, settings, mode, loaded, child_env, project_env_names,
@@ -340,7 +341,13 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
         model_pool=pool,
         jobs=JobManager(sandbox_policy=sandbox_policy),
         checkpoints=CheckpointManager(cfg.workdir),
-        mcp=MCPManager(settings.mcp_servers, workdir=cfg.workdir, child_env=child_env, sandbox_policy=sandbox_policy),
+        mcp=MCPManager(
+            settings.mcp_servers,
+            workdir=cfg.workdir,
+            child_env=child_env,
+            sandbox_policy=sandbox_policy,
+            oauth_token_store=OAuthTokenStore(user_config_dir() / "mcp_oauth_tokens.json"),
+        ),
         child_env=child_env,
         sandbox_policy=sandbox_policy,
         sandbox_status=sandbox_status,
@@ -961,7 +968,7 @@ def _load_cli_output_schema(args: argparse.Namespace, console: Console, out: Any
     from ..model.structured import load_output_schema
 
     try:
-        return load_output_schema(raw_path), None
+        schema = load_output_schema(raw_path)
     except (OSError, ValueError) as exc:
         msg = f"無法載入 --output-schema：{exc}"
         if json_out:
@@ -969,6 +976,9 @@ def _load_cli_output_schema(args: argparse.Namespace, console: Console, out: Any
         else:
             console.print(Text(msg, style="red"), soft_wrap=True)
         return None, 2
+    if hasattr(out, "defer_done"):
+        out.defer_done = True
+    return schema, None
 
 
 def _finalize_cli_output_schema(schema: Any, done: Any, console: Console, out: Any, *,
@@ -1015,8 +1025,6 @@ async def _run_print_mode(args: argparse.Namespace, console: Console, agent: Age
     output_schema, schema_rc = _load_cli_output_schema(args, console, out, json_out=json_out)
     if schema_rc is not None:
         return schema_rc
-    if output_schema is not None and hasattr(out, "defer_done"):
-        out.defer_done = True
 
     for note in window_warnings(agent):
         console.print(diagnostic_warning(note, console=console), soft_wrap=True)

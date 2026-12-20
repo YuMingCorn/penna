@@ -27,7 +27,13 @@ class JsonOutput:
     def flush_done(self) -> None:
         if self._pending_done is not None:
             done, self._pending_done = self._pending_done, None
-            self._emit_done(done)
+            if self.stream:
+                payload = done.to_dict()
+                if self._has_structured_output:
+                    payload["structured_output"] = self.structured_output
+                self._emit(payload)
+            else:
+                self._emit_done(done)
 
     def _emit_done(self, e: ev.Done) -> None:
         ok = e.stop_reason == "end_turn"
@@ -54,7 +60,10 @@ class JsonOutput:
 
     def handle(self, e: ev.Event) -> None:
         if self.stream:
-            self._emit(e.to_dict())
+            if isinstance(e, ev.Done) and self.defer_done:
+                self._pending_done = e
+            else:
+                self._emit(e.to_dict())
             return
         if isinstance(e, ev.Error):
             if e.message:

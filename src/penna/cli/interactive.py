@@ -929,7 +929,10 @@ def wire_interactive_session(
         defer_when_drafting=True,
     )
     agent.services.permission_queue.set_handler(make_bg_handler_fn(bg_can_use_tool))
-    agent.scope.ask_user = make_user_asker_fn(renderer, router, prompt_lock)
+    ask_user_cb = make_user_asker_fn(renderer, router, prompt_lock)
+    agent.scope.ask_user = ask_user_cb
+    if agent.services.mcp is not None:
+        agent.services.mcp.ask_user = ask_user_cb
     app = App(console=console, agent=agent, renderer=renderer, cfg=cfg, input_layer=router)
     agent.scope.steer = router.drain_steer
     agent.scope.steer_return = router.return_steers

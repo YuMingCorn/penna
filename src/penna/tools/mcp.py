@@ -132,7 +132,9 @@ class _MCPBaseClient:
         return {"jsonrpc": "2.0", "id": rid, "error": {"code": code, "message": message}}
 
     def _client_capabilities(self) -> dict[str, Any]:
-        return {"elicitation": {"form": {}, "url": {}}}
+        if self.elicitation_handler is not None or self.ask_user is not None:
+            return {"elicitation": {"form": {}, "url": {}}}
+        return {}
 
     async def _build_server_response(self, msg: dict[str, Any]) -> dict[str, Any]:
         rid = msg.get("id")

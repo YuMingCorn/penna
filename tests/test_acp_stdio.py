@@ -555,6 +555,73 @@ def test_invalid_jsonrpc_errors_and_max_turns_mapping(tmp_path: Path) -> None:
     asyncio.run(run())
 
 
+def test_session_new_and_load_start_configured_mcp_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from penna.tools.mcp import MCPManager, MCPServerStatus
+
+    monkeypatch.setenv("PENNA_HOME", str(tmp_path / ".penna_home"))
+
+    class _RecordingMCPManager(MCPManager):
+        def __init__(self, configs: dict[str, dict[str, Any]]) -> None:
+            super().__init__(configs)
+            self.start_calls: list[Any] = []
+
+        async def start_all(self, registry: Any) -> list[MCPServerStatus]:
+            self.start_calls.append(registry)
+            st = self._record("demo", connected=True, tool_count=0)
+            return [st]
+
+    shared_mcp = _RecordingMCPManager({"demo": {"command": "echo"}})
+
+    def make_agent(wd: Path, sid: str | None) -> Agent:
+        agent = _make_agent(wd, FakeModel(text("saved.")), resume_id=sid, persist=True)
+        agent.services.mcp = shared_mcp
+        return agent
+
+    async def run() -> None:
+        h = AcpHarness(make_agent, tmp_path)
+        try:
+            await h.send({"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": {"cwd": str(tmp_path)}})
+            new_resp = await h.wait_for_response(1)
+            sid = new_resp["result"]["sessionId"]
+            assert len(shared_mcp.start_calls) == 1
+            assert shared_mcp.start_calls[0] is h.server.sessions[sid].agent.scope.tools
+
+            # Persist one turn so a second AcpServer can load the session from disk.
+            await h.send({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/prompt",
+                "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "hello"}]},
+            })
+            assert (await h.wait_for_response(2))["result"]["stopReason"] == "end_turn"
+
+            # Loading an already-registered session with the same manager must not double-start.
+            await h.send({"jsonrpc": "2.0", "id": 3, "method": "session/load", "params": {"sessionId": sid, "cwd": str(tmp_path)}})
+            assert (await h.wait_for_response(3))["result"]["sessionId"] == sid
+            assert len(shared_mcp.start_calls) == 1
+        finally:
+            await h.close()
+
+        fresh_mcp = _RecordingMCPManager({"demo": {"command": "echo"}})
+
+        def make_agent_fresh(wd: Path, sid: str | None) -> Agent:
+            agent = _make_agent(wd, FakeModel(), resume_id=sid, persist=True)
+            agent.services.mcp = fresh_mcp
+            return agent
+
+        h2 = AcpHarness(make_agent_fresh, tmp_path)
+        try:
+            await h2.send({"jsonrpc": "2.0", "id": 4, "method": "session/load", "params": {"sessionId": sid, "cwd": str(tmp_path)}})
+            load_resp = await h2.wait_for_response(4)
+            assert load_resp["result"]["sessionId"] == sid
+            assert len(fresh_mcp.start_calls) == 1
+            assert fresh_mcp.start_calls[0] is h2.server.sessions[sid].agent.scope.tools
+        finally:
+            await h2.close()
+
+    asyncio.run(run())
+
+
 def test_cli_subprocess_acp_initialize_handshake(tmp_path: Path) -> None:
     requests = [
         json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}}),

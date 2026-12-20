@@ -281,7 +281,8 @@ async def test_streamable_http_negotiates_version_and_advertises_only_phase1_cap
             assert init_req["headers"]["accept"] == "application/json, text/event-stream"
             assert init_req["headers"]["origin"] == "http://127.0.0.1:9000"
             caps = init_req["body"]["params"]["capabilities"]
-            assert "elicitation" in caps
+            assert caps == {}
+            assert "elicitation" not in caps
             assert "sampling" not in caps
             assert "tasks" not in caps
 
@@ -301,6 +302,106 @@ async def test_streamable_http_negotiates_version_and_advertises_only_phase1_cap
         assert delete_req["method"] == "DELETE"
         assert delete_req["headers"]["mcp-session-id"] == srv.session_id
         assert delete_req["headers"]["mcp-protocol-version"] == server_ver
+
+
+@pytest.mark.asyncio
+async def test_client_capabilities_advertise_elicitation_only_with_handler():
+    async def ask_user(event: ev.UserQuestion) -> list[ev.QuestionAnswer]:
+        return []
+
+    async def custom_handler(req: Any) -> ElicitationResult:
+        return ElicitationResult(action="cancel")
+
+    async with _LoopbackMCPServer() as srv:
+        no_handler = MCPHttpClient("no-h", srv.url, timeout=5.0)
+        await no_handler.initialize()
+        try:
+            assert srv.requests[0]["body"]["params"]["capabilities"] == {}
+        finally:
+            await no_handler.close()
+
+        idx_ask = len(srv.requests)
+        with_ask = MCPHttpClient("ask-h", srv.url, ask_user=ask_user, timeout=5.0)
+        await with_ask.initialize()
+        try:
+            assert srv.requests[idx_ask]["body"]["params"]["capabilities"] == {
+                "elicitation": {"form": {}, "url": {}}
+            }
+        finally:
+            await with_ask.close()
+
+        idx_elicit = len(srv.requests)
+        with_elicit = MCPHttpClient("elicit-h", srv.url, elicitation_handler=custom_handler, timeout=5.0)
+        await with_elicit.initialize()
+        try:
+            assert srv.requests[idx_elicit]["body"]["params"]["capabilities"] == {
+                "elicitation": {"form": {}, "url": {}}
+            }
+        finally:
+            await with_elicit.close()
+
+
+def test_cli_build_uses_file_backed_oauth_store_and_interactive_wires_mcp_ask_user(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import io
+    from rich.console import Console
+
+    from penna.cli.app import build, make_background_permission_handler, make_permission_prompt, make_user_asker
+    from penna.cli.args import parse_args
+    from penna.cli.interactive import wire_interactive_session
+    from penna.cli.lifecycle import RequestInterrupter
+    from penna.context.config import Config
+
+    home = tmp_path / "penna_home"
+    monkeypatch.setenv("PENNA_HOME", str(home))
+    args = parse_args(["--workdir", str(tmp_path)])
+    args.restricted = False
+    agent, cfg = build(args, Console(file=io.StringIO()))
+    assert agent.services.mcp is not None
+    assert agent.services.mcp.ask_user is None
+    assert agent.services.mcp.oauth_token_store._path == home / "mcp_oauth_tokens.json"
+
+    class _FakeRouter:
+        def start(self) -> None:
+            pass
+
+        def take_status(self) -> None:
+            pass
+
+        def drain_steer(self) -> list[str]:
+            return []
+
+        def return_steers(self, items: list[str]) -> None:
+            pass
+
+    class _FakeRenderer:
+        def end_stream(self) -> None:
+            pass
+
+        def note(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+        def print_status(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+    assert isinstance(cfg, Config)
+    wire_interactive_session(
+        Console(file=io.StringIO()),
+        agent,
+        cfg,
+        _FakeRenderer(),
+        _FakeRouter(),
+        RequestInterrupter(),
+        screen=None,
+        make_permission_prompt_fn=make_permission_prompt,
+        make_bg_handler_fn=make_background_permission_handler,
+        make_user_asker_fn=make_user_asker,
+        cycle_mode_fn=lambda _a, console=None: "",
+    )
+    assert agent.scope.ask_user is not None
+    assert agent.services.mcp.ask_user is agent.scope.ask_user
 
 
 @pytest.mark.asyncio
