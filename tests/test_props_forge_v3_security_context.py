@@ -66,7 +66,7 @@ from penna.context.compact import (
     summarize_on_main_prefix,
 )
 from penna.context.config import resolve_config_settings
-from penna.context.memory import FileMemoryStore
+from penna.context.memory.store import FileMemoryStore
 from penna.context.precompute import (
     _esc_tag,
     _unesc_tag,

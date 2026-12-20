@@ -50,7 +50,7 @@ def _memory_integrity_label(report: Any) -> Text:
 
 def _find_memory_targets(stores: list[Any], target: str, scope: str | None = None) -> list[tuple[Any, str, str]]:
     """在記憶 store 尋找目標，回傳 [(store, rel, name), ...]。比對相對路徑（含/不含 .md）或主題名稱。"""
-    from ...context.memory import PathTraversalError, validate_memory_path
+    from ...context.memory.store import PathTraversalError, validate_memory_path
 
     needle = target.strip().replace("\\", "/")
     low = needle.lower()
@@ -112,7 +112,7 @@ def _memory_status_rows(app: App) -> list[tuple[str, str]]:
 def _build_memory_panel(app: App, project: Any) -> Any:
     import asyncio
 
-    from ...context.memory import (
+    from ...context.memory.store import (
         PathTraversalError,
         delete_memory,
         file_sha256,
@@ -120,7 +120,7 @@ def _build_memory_panel(app: App, project: Any) -> Any:
         validate_memory_path,
         verify_memory_hashes,
     )
-    from ..memory_panel import MemoryEntry, MemoryPanel, MemorySnapshot, MemoryStatusSummary
+    from ..panels.memory import MemoryEntry, MemoryPanel, MemorySnapshot, MemoryStatusSummary
 
     def _current_stores() -> list[Any]:
         return list(project.memory_stores) if project is not None else []
@@ -193,7 +193,7 @@ def _build_memory_panel(app: App, project: Any) -> Any:
         return True, f"已重建雜湊（共 {total} 個檔案）"
 
     async def _on_consolidate() -> tuple[bool, str]:
-        from ...context.memory_extract import consolidate_project_store, resolve_extraction_route
+        from ...context.memory.extract import consolidate_project_store, resolve_extraction_route
 
         if bool(getattr(app.agent.config, "memory_read_only", False)):
             return False, "目前為唯讀模式，無法執行整併"
@@ -232,7 +232,7 @@ def _build_memory_panel(app: App, project: Any) -> Any:
 @command("/memory", "",
          "檢視與管理專案／使用者記憶（含狀態診斷、SHA-256 完整性驗證、重建雜湊與專案記憶整併）", "info")
 async def cmd_memory(app: App, args: str) -> Result | None:
-    from ...context.memory import (PathTraversalError, delete_memory, file_sha256, rehash_store,
+    from ...context.memory.store import (PathTraversalError, delete_memory, file_sha256, rehash_store,
                                   validate_memory_path, verify_memory_hashes)
 
     c = app.console
@@ -259,7 +259,7 @@ async def cmd_memory(app: App, args: str) -> Result | None:
         return Result()
 
     if sub_l == "consolidate":
-        from ...context.memory_extract import consolidate_project_store, resolve_extraction_route
+        from ...context.memory.extract import consolidate_project_store, resolve_extraction_route
 
         if app.agent.config.memory_read_only:
             c.print(Text("目前模式對記憶為唯讀，無法執行整併。", style="yellow"))

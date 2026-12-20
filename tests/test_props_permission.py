@@ -13,7 +13,7 @@ from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 from hypothesis.stateful import RuleBasedStateMachine, invariant, rule
 
-from penna.context.memory import FileMemoryStore
+from penna.context.memory.store import FileMemoryStore
 from penna.permission.bash_policy import bash_outside_paths, is_read_only_bash
 from penna.permission.engine import MODES
 from penna.permission.rules import parse_rule

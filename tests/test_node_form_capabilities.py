@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from penna.cli.model_panel import (
+from penna.cli.panels.model import (
     DECODING_PARAM_ORDER,
     DECODING_TOGGLE,
     EXTRA_BODY_KEY,
@@ -193,7 +193,7 @@ def test_effective_capabilities_recomputes_when_provider_or_model_changes():
         key, idx = form.picking_choice
         if form.current_choice(key) == "codex":
             break
-        from penna.cli.model_panel import CHOICES
+        from penna.cli.panels.model import CHOICES
 
         if CHOICES[key][idx] == "codex":
             form.handle("enter")

@@ -303,7 +303,7 @@ def test_memory_cmd_adr_0014_routing_copy(monkeypatch: Any) -> None:
     assert "待機（目前無可用 tier1 / tier2 輔助節點；不自動搶佔主對話）" in status_out
     assert "classifier 或 compact 路由" not in status_out
 
-    import penna.context.memory_extract as me
+    import penna.context.memory.extract as me
 
     monkeypatch.setattr(me, "resolve_extraction_route", lambda pool: ("", "", None))
     buf.seek(0)

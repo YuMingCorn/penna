@@ -9,8 +9,8 @@ from typing import Any
 import pytest
 
 from penna.cli.commands import COMMANDS, cmd_settings, cmd_theme, open_settings
-from penna.cli.model_panel import CHOICES, SCOPE_ROW, NodeForm
-from penna.cli.panel import (
+from penna.cli.panels.model import CHOICES, SCOPE_ROW, NodeForm
+from penna.cli.panels.panel import (
     DIM,
     HINT_CONSTANTS,
     HINT_MODELS_NODES,

@@ -11,14 +11,14 @@ from pathlib import Path
 from hypothesis import HealthCheck, given, settings as h_settings, strategies as st
 
 from penna.cli.app import compose_print_prompt
-from penna.context.memory import (
+from penna.context.memory.store import (
     HASH_MANIFEST_NAME,
     INDEX_LOCK_NAME,
     INDEX_NAME,
     FileMemoryStore,
     write_memory_checked,
 )
-from penna.context.memory_extract import (
+from penna.context.memory.extract import (
     MemoryCandidate,
     MemoryExtractor,
     parse_extraction_ops,

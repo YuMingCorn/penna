@@ -121,7 +121,7 @@ def _skills_target(app: App, rest: str) -> tuple[list[str], Path, bool]:
     return words, user_dir if scope == "user" else project_dir, force
 
 async def _skills_add(app: App, rest: str) -> Result:
-    from ...context.skill_install import SkillInstallError, install_skills
+    from ...context.skills.install import SkillInstallError, install_skills
 
     c = app.console
     try:
@@ -147,7 +147,7 @@ async def _skills_add(app: App, rest: str) -> Result:
 
 def _skills_remove(app: App, rest: str) -> Result:
     from ...context.project import safe_resolve
-    from ...context.skill_install import SkillInstallError, remove_skill
+    from ...context.skills.install import SkillInstallError, remove_skill
 
     c = app.console
     try:
@@ -614,7 +614,7 @@ async def cmd_plugins(app: App, args: str) -> Result:
     if not raw:
         opener = getattr(app.input_layer, "open_panel", None) or getattr(active_screen(app), "open_panel", None)
         if opener is not None and (can_prompt(app) or getattr(app, "screen", None) is not None):
-            from ..plugins_panel import PluginsPanel
+            from ..panels.plugins import PluginsPanel
 
             def _on_toggle(pack: PluginPack | str, enabled: bool) -> tuple[bool, str]:
                 prefix = pack.prefix if isinstance(pack, PluginPack) else str(pack)

@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from penna.context.memory import resolve_stores
+from penna.context.memory.store import resolve_stores
 from penna.context.project import ProjectContext
 
 from tests.agent_factory import make_agent

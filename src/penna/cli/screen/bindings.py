@@ -553,7 +553,7 @@ def ensure_panel_bindings(screen: FullScreen) -> None:
     KeyBindings.add 會讓 prompt_toolkit 的合併快取失效，應用程式已經在跑也看得到新綁定。"""
     if screen._panel_bound:
         return
-    from ..panel import add_panel_bindings
+    from ..panels.panel import add_panel_bindings
     add_panel_bindings(screen._kb, lambda: screen.panel, lambda event: screen._close_panel(),
                        filter=Condition(lambda: screen.panel is not None),
                        on_edit_change=lambda event, editing: screen._focus_panel(editing))

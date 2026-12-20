@@ -19,7 +19,7 @@ if TYPE_CHECKING:
     from ..tools.base import ToolContext
 
 from ..config.primitives import PROJECT_DIR_NAME, USER_CONFIG_DIR_ENV, USER_CONFIG_DIR_NAME, env_raw, user_config_dir
-from ..context.memory import (
+from ..context.memory.store import (
     HASH_MANIFEST_NAME,
     RESERVED_MEMORY_FILES,
     FileMemoryStore,

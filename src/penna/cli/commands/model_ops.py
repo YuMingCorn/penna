@@ -316,7 +316,7 @@ async def _probe_infos(app: App, names: list[str]) -> dict[str, Any]:
 
 async def probe_nodes(app: App, names: list[str]) -> Result:
     """/model test（或 probe）：不給名稱就探測全部節點，給了名稱只探測那幾個。"""
-    from ..panel import probe_status
+    from ..panels.panel import probe_status
 
     pool, c = app.agent.services.model_pool, app.console
     if not pool.models and not names:
@@ -517,7 +517,7 @@ _OFFICIAL_ENDPOINT = "(官方端點)"
 _ASK_ATTEMPTS = 3
 
 def _node_presets() -> tuple[Any, ...]:
-    from ..model_panel import PROVIDER_TEMPLATES, ProviderTemplate
+    from ..panels.model import PROVIDER_TEMPLATES, ProviderTemplate
 
     return (
         *PROVIDER_TEMPLATES,
@@ -672,7 +672,7 @@ async def guided_model_add(app: App, scope: str) -> None:
 async def panel_model_add(app: App, scope: str, edit: str = "") -> bool:
     """互動的 /model add：統一開啟 NodeForm（全螢幕與行內 TTY 皆可）。開不了面板就回傳 False，改走逐步提問。
     edit 是既有節點的名稱時，預填該節點設定進入編輯模式。"""
-    from ..model_panel import NodeForm, blank_node_draft, draft_from_node
+    from ..panels.model import NodeForm, blank_node_draft, draft_from_node
 
     opener = getattr(app.input_layer, "open_panel", None)
     if opener is None:
@@ -719,7 +719,7 @@ def _scope_paths_map(app: App) -> dict[str, Path]:
 def _models_snapshot(app: App) -> Any:
     from ...context.settings import node_owning_scope
     from ...model.pool import VALID_ROLES
-    from ..panel import ModelNodeRow, ModelsSnapshot, probe_status
+    from ..panels.panel import ModelNodeRow, ModelsSnapshot, probe_status
 
     pool = app.agent.services.model_pool
     scope_paths = _scope_paths_map(app)
@@ -761,7 +761,7 @@ async def _probe_node_config(app: App, ncfg: Any) -> Any:
     """唯讀探測單一節點設定（絕不先修改 live ModelPool，由呼叫端驗證 generation 後才套用）。"""
     from ...model.pool import node_base_url, resolve_api_key
     from ...model.providers import make_model
-    from ..panel import config_fingerprint
+    from ..panels.panel import config_fingerprint
 
     pool = app.agent.services.model_pool
     existing_cfg = pool.configs.get(ncfg.name)
@@ -797,7 +797,7 @@ async def _probe_node_config(app: App, ncfg: Any) -> Any:
 def _apply_node_probe(app: App, name: str, ncfg: Any, info: Any) -> None:
     """Apply a fresh probe result to live ModelPool only if the node config still matches."""
     from ...model.dialect import EngineProbe
-    from ..panel import config_fingerprint
+    from ..panels.panel import config_fingerprint
 
     pool = app.agent.services.model_pool
     cur_cfg = pool.configs.get(name)
@@ -943,7 +943,7 @@ def _set_model_route_instant(app: App, role: str, node_name: str, scope: str) ->
     """Atomically save one Role Route to `scope` and sync live ModelPool (strict ADR 0005 fail-closed)."""
     from ...context.settings import save_local_routing
     from ...model.pool import VALID_ROLES
-    from ..panel import AUTO_ROUTE_LABEL, UNASSIGNED
+    from ..panels.panel import AUTO_ROUTE_LABEL, UNASSIGNED
 
     if role not in VALID_ROLES:
         return False, f"未知角色 {role!r}", "red"
@@ -977,7 +977,7 @@ def _set_model_route_instant(app: App, role: str, node_name: str, scope: str) ->
     return True, f"已將 {role} 設為 {shown}（{scope}）", "green"
 
 def build_models_callbacks(app: App) -> Any:
-    from ..panel import ModelsCallbacks
+    from ..panels.panel import ModelsCallbacks
 
     try:
         loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()

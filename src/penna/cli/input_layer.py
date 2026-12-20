@@ -814,7 +814,7 @@ class InputRouter:
         from prompt_toolkit.layout import HSplit, Layout
         from prompt_toolkit.layout.controls import FormattedTextControl
 
-        from .panel import add_panel_bindings
+        from .panels.panel import add_panel_bindings
 
         install_vt_parser_guard()
 

@@ -11,7 +11,7 @@ from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
 from penna.config.defaults import int_constant
-from penna.context.memory import (INDEX_NAME, FileMemoryStore, PathTraversalError, memory_target, merge_headers,
+from penna.context.memory.store import (INDEX_NAME, FileMemoryStore, PathTraversalError, memory_target, merge_headers,
                                   resolve_stores, sync_index)
 from penna.tools import default_tools
 

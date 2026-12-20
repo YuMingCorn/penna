@@ -19,7 +19,7 @@ from typing import Any, Callable, cast
 from ..config.defaults import int_constant
 from ..config.primitives import env_present, env_raw
 from ..context.compact import estimate_text
-from ..context.memory import (
+from ..context.memory.store import (
     INDEX_NAME,
     FileMemoryStore,
     MemoryConflictError,

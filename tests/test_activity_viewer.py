@@ -16,9 +16,9 @@ from prompt_toolkit.output import DummyOutput
 from rich.console import Console
 from rich.text import Text
 
-from penna.cli.activity_panel import ActivityItem, ActivityPanel
-from penna.cli import agent_panel as agent_panel_mod
-from penna.cli.agent_panel import DONE_FADE_S, HEIGHT_HOLD_S, FooterHysteresis
+from penna.cli.panels.activity import ActivityItem, ActivityPanel
+from penna.cli.panels import agent as agent_panel_mod
+from penna.cli.panels.agent import DONE_FADE_S, HEIGHT_HOLD_S, FooterHysteresis
 from penna.cli.banner import welcome
 from penna.cli.commands import COMMANDS, HANDLERS, App, all_slash_commands, cmd_clear
 from penna.cli.idle_wake import IdleWake

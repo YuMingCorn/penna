@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from .keymap import with_caret
+from ..keymap import with_caret
 
 Fragments = list[tuple[str, str]]
 UI_SCOPE_CYCLE = ("user", "project")

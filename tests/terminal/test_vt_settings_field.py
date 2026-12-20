@@ -4,7 +4,7 @@
 哨兵出現了，代表前面的按鍵都處理完了，所以不必靠固定的 sleep 等逾時。
 
 規格要求：這些按鍵不可以把亂碼打進欄位、不可以取消編輯；方向鍵與詞跳轉要移動游標。
-欄位是 prompt_toolkit 的 Buffer（cli/panel.py 的 field），編輯鍵是它的內建綁定加 cli/keymap.py 的共用綁定。
+欄位是 prompt_toolkit 的 Buffer（cli/panels/panel.py 的 field），編輯鍵是它的內建綁定加 cli/keymap.py 的共用綁定。
 Phase 2 以前欄位是沒有游標位置的字串，這些全部是已知失敗；括號裡的註解是當時量到的結果。
 """
 
@@ -145,7 +145,7 @@ async def test_vt_tab_into_models_picker_commit_node_form_dirty_esc_delete_confi
     from prompt_toolkit.output import DummyOutput
 
     from penna.cli.input_layer import InputRouter
-    from penna.cli.panel import ModelNodeRow, ModelsCallbacks, ModelsSnapshot, SettingsPanel
+    from penna.cli.panels.panel import ModelNodeRow, ModelsCallbacks, ModelsSnapshot, SettingsPanel
     from penna.model.pool import VALID_ROLES, ModelNodeConfig
 
     from .keys import DOWN, RIGHT

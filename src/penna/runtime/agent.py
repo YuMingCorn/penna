@@ -23,7 +23,7 @@ if TYPE_CHECKING:
     from .limits import RunLimits
     from ..context.compact import CompactionConfig
     from ..context.config import ChildEnv
-    from ..context.memory_extract import ExtractionBoundary, ExtractionResult, MemoryExtractor
+    from ..context.memory.extract import ExtractionBoundary, ExtractionResult, MemoryExtractor
     from ..context.precompute import Sidecar
     from ..context.project import Block, ProjectContext
     from ..context.session import Session
@@ -91,7 +91,7 @@ def _default_agent_registry() -> AgentRegistry:
 
 
 def _default_memory_extractor() -> MemoryExtractor:
-    from ..context.memory_extract import MemoryExtractor
+    from ..context.memory.extract import MemoryExtractor
     return MemoryExtractor()
 
 

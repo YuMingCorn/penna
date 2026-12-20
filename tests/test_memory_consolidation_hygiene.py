@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 
-from penna.context.memory import (
+from penna.context.memory.store import (
     CONSOLIDATION_LOCK_NAME,
     CONSOLIDATION_STATE_NAME,
     HASH_MANIFEST_NAME,
@@ -33,7 +33,7 @@ from penna.context.memory import (
     store_topic_rel,
     write_memory_checked,
 )
-from penna.context.memory_extract import (
+from penna.context.memory.extract import (
     CONSOLIDATION_SYSTEM_PROMPT,
     EXTRACTION_SYSTEM_PROMPT,
     annotate_missing_disk_paths,

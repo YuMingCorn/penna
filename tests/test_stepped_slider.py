@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 
 from penna.cli.commands.settings_cmd import CONFIG_SLIDERS, config_rows
-from penna.cli.panel import ConfigRow, HINT_SLIDER, SettingsPanel
+from penna.cli.panels.panel import ConfigRow, HINT_SLIDER, SettingsPanel
 from penna.cli.slider import (
     CUSTOM_SENTINEL,
     numeric_slider,

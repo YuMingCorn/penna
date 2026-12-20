@@ -8,7 +8,7 @@ from pathlib import Path, PurePosixPath
 
 from penna.config.defaults import int_constant
 from penna.context.frontmatter import parse_simple_frontmatter
-from penna.context.memory import MEMORY_TYPES, FileMemoryStore, LayoutSource, MemoryHeader, Scope
+from penna.context.memory.store import MEMORY_TYPES, FileMemoryStore, LayoutSource, MemoryHeader, Scope
 from penna.model.pool import ModelPool
 from penna.runtime import events as ev
 

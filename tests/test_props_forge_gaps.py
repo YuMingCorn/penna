@@ -15,7 +15,7 @@ from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
 
 from penna.context.compact import clear_old_tool_outputs, select_recent_tail
-from penna.context.memory import INDEX_NAME, FileMemoryStore, sync_index
+from penna.context.memory.store import INDEX_NAME, FileMemoryStore, sync_index
 from penna.context.session import INTERRUPTED
 from penna.runtime import events as ev
 from penna.runtime.executor import StreamingToolExecutor

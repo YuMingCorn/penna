@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from penna.context.memory import FileMemoryStore, load_consolidation_state
+from penna.context.memory.store import FileMemoryStore, load_consolidation_state
 from penna.context.session import Session
 from penna.runtime import events as ev
 from penna.runtime.agent import Agent, RunConfig, RuntimeServices

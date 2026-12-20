@@ -152,17 +152,17 @@ def test_existing_code_symbols_match_source() -> None:
         ("src/penna/model/pool.py", "shares_server"),
         ("src/penna/runtime/agent_defs.py", "NAME_RX"),
         ("src/penna/runtime/agent_defs.py", "BUILTIN_NAMES"),
-        ("src/penna/context/skill_install.py", "_NAME_RX"),
+        ("src/penna/context/skills/install.py", "_NAME_RX"),
         ("src/penna/context/project.py", "_SKILL_SOURCE_PRIORITY"),
-        ("src/penna/context/memory_extract.py", "MAX_TRANSCRIPT_CHARS"),
-        ("src/penna/context/memory_extract.py", "MAX_EXISTING_BODY_CHARS"),
-        ("src/penna/context/memory_extract.py", "MAX_CONSOLIDATION_CHARS"),
+        ("src/penna/context/memory/extract.py", "MAX_TRANSCRIPT_CHARS"),
+        ("src/penna/context/memory/extract.py", "MAX_EXISTING_BODY_CHARS"),
+        ("src/penna/context/memory/extract.py", "MAX_CONSOLIDATION_CHARS"),
         ("src/penna/context/precompute.py", "class Sidecar"),
         ("src/penna/context/precompute.py", "def run_shards("),
         ("src/penna/context/session.py", "def repair("),
         ("src/penna/context/session.py", "_read_complete_lines"),
-        ("src/penna/cli/panel.py", "class SettingsPanel"),
-        ("src/penna/cli/model_panel.py", "class NodeForm"),
+        ("src/penna/cli/panels/panel.py", "class SettingsPanel"),
+        ("src/penna/cli/panels/model.py", "class NodeForm"),
         ("src/penna/cli/pager.py", "class PagerPanel"),
         ("src/penna/utils/shell.py", "class ProcessTree"),
         ("src/penna/utils/shell.py", "_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE"),
@@ -181,7 +181,7 @@ def test_adr_status_honesty() -> None:
         assert "2026-12-14 amendment" in adr0009
 
     adr0013 = _read(ADR_0013)
-    if (ROOT / "src/penna/context/plugins/__init__.py").exists() and (ROOT / "src/penna/cli/plugins_panel.py").exists():
+    if (ROOT / "src/penna/context/plugins/__init__.py").exists() and (ROOT / "src/penna/cli/panels/plugins.py").exists():
         assert "Status: Implemented" in adr0013
     else:
         assert "Status: Proposed" in adr0013

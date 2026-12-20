@@ -25,7 +25,7 @@ from ..utils.humanize import fmt_tokens_si, format_duration
 from ..utils.pricing import format_cost_usd
 from ..utils.temp_files import PRIVATE_TEMP_MODE
 from .theme import current_theme
-from .agent_panel import fmt_clock, fmt_tokens
+from .panels.agent import fmt_clock, fmt_tokens
 from .keymap import ACTIVITY_VIEWER_LABEL
 from .tui_state import (Activity, AgentCard, AppState, AppStateStore, Card, CardState, RunningTool, ThinkingCard,
                         ToolCard, ToolMeta, cancel_running, idle, put_card, toggle_expand_all)

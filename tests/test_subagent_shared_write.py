@@ -10,8 +10,8 @@ from typing import Any
 
 import pytest
 
-from penna.cli.activity_panel import ActivityPanel, coerce_activity_item
-from penna.cli.agent_panel import agent_panel_lines
+from penna.cli.panels.activity import ActivityPanel, coerce_activity_item
+from penna.cli.panels.agent import agent_panel_lines
 from penna.config.defaults import set_constant_overrides
 from penna.model.endpoint import Endpoint
 from penna.model.pool import ModelNodeConfig, ModelPool

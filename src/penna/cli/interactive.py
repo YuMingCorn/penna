@@ -15,8 +15,8 @@ from ..runtime.agent_registry import ACTIVE_STATUSES, MAIN, QUEUED, RUNNING
 from ..tools.shell import current_shell
 from ..utils import events as ev
 from ..utils.redact import redact
-from .activity_panel import ActivityItem, ActivityPanel, coerce_activity_item
-from .agent_panel import FooterHysteresis
+from .panels.activity import ActivityItem, ActivityPanel, coerce_activity_item
+from .panels.agent import FooterHysteresis
 from .banner import print_welcome
 from .commands import (
     App,

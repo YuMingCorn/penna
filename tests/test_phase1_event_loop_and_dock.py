@@ -16,8 +16,8 @@ import pytest
 from prompt_toolkit.output import DummyOutput
 from rich.text import Text
 
-from penna.cli.activity_panel import ActivityItem, ActivityPanel
-from penna.cli.agent_panel import (
+from penna.cli.panels.activity import ActivityItem, ActivityPanel
+from penna.cli.panels.agent import (
     DONE_FADE_S,
     HEIGHT_HOLD_S,
     FooterHysteresis,

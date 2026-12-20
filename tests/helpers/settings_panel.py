@@ -9,7 +9,7 @@ from pathlib import Path
 from rich.console import Console
 
 from penna.cli.commands import App
-from penna.cli.panel import TABS, ConfigRow, SettingsPanel
+from penna.cli.panels.panel import TABS, ConfigRow, SettingsPanel
 from penna.cli.render import Renderer
 from penna.context.config import Config
 from penna.context.project import ProjectContext

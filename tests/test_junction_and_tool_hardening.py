@@ -14,7 +14,7 @@ import pytest
 
 from penna.context.compact import estimate_tokens
 from penna.context.session import Session
-from penna.context.skill_install import install_skills, valid_skill_name
+from penna.context.skills.install import install_skills, valid_skill_name
 from penna.runtime import events as ev
 from penna.runtime.loop import query
 from penna.tools import ToolContext, default_tools

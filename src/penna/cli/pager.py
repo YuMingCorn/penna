@@ -9,7 +9,7 @@ from collections.abc import Callable, Sequence
 from prompt_toolkit.buffer import Buffer
 from prompt_toolkit.utils import get_cwidth
 
-from .panel import NAV_CHAR_KEYS
+from .panels.panel import NAV_CHAR_KEYS
 from .render import tool_style
 from .theme import current_theme
 

@@ -15,19 +15,19 @@ from typing import Any
 
 from prompt_toolkit.utils import get_cwidth
 
-from ..config.specs import SAMPLING_SPECS, mask_extra_body
-from ..context.config import LOCAL_PROVIDER, PROVIDER_NAMES, mask_api_key, mask_url_password, parse_token_count, \
+from ...config.specs import SAMPLING_SPECS, mask_extra_body
+from ...context.config import LOCAL_PROVIDER, PROVIDER_NAMES, mask_api_key, mask_url_password, parse_token_count, \
     valid_env_name
-from ..model.capabilities import ServerCapabilities, capabilities_for_node
-from ..model.pool import MODEL_TIERS, normalize_tier
-from ..model.sampling import Sampling
-from .keymap import CURSOR_MARK, delete_selection, paste_as_one_line, selection_span
-from .panel_common import (DIM, ERROR, MUTED, NAV_CHAR_KEYS, OK, PICK_CHAR_KEYS, PROBING, UI_SCOPE_CYCLE, WARN,
-                           Fragments, clip, config_fingerprint, cursor_view, fit, probe_detail, probe_status,
-                           selected_view)
-from .slider import (CUSTOM_SENTINEL, SliderSpec, numeric_slider, preset_slider, render_slider_bar, slider_index,
-                     slider_value_label, step_slider)
-from .theme import current_theme
+from ...model.capabilities import ServerCapabilities, capabilities_for_node
+from ...model.pool import MODEL_TIERS, normalize_tier
+from ...model.sampling import Sampling
+from ..keymap import CURSOR_MARK, delete_selection, paste_as_one_line, selection_span
+from .common import (DIM, ERROR, MUTED, NAV_CHAR_KEYS, OK, PICK_CHAR_KEYS, PROBING, UI_SCOPE_CYCLE, WARN,
+                     Fragments, clip, config_fingerprint, cursor_view, fit, probe_detail, probe_status,
+                     selected_view)
+from ..slider import (CUSTOM_SENTINEL, SliderSpec, numeric_slider, preset_slider, render_slider_bar, slider_index,
+                      slider_value_label, step_slider)
+from ..theme import current_theme
 
 TIERS = MODEL_TIERS
 AUTH_MODES = ("env", "api_key", "none")
@@ -528,7 +528,7 @@ def _format_tokens_short(n: int) -> str:
 
 def build_node_config(d: NodeDraft) -> tuple[Any, str, str]:
     """驗證並建出 (ModelNodeConfig, 錯誤訊息, 出錯的參數)。成功時錯誤訊息是空字串。"""
-    from ..model.pool import ModelNodeConfig
+    from ...model.pool import ModelNodeConfig
 
     if not d.name or any(ch.isspace() or ch == ":" for ch in d.name):
         return None, "節點名稱不能空白，也不能有空白或冒號", "name"
@@ -586,13 +586,13 @@ def build_node_config(d: NodeDraft) -> tuple[Any, str, str]:
 
 
 def _provider_hint(provider: str, attr: str) -> str:
-    from ..model.pool import provider_default
+    from ...model.pool import provider_default
 
     return provider_default(provider, attr)
 
 
 def _key_envs(provider: str) -> tuple[str, ...]:
-    from ..model.providers import PROVIDERS
+    from ...model.providers import PROVIDERS
 
     return tuple(getattr(PROVIDERS[provider], "key_envs", ()))
 

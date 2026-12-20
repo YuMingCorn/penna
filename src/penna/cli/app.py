@@ -184,7 +184,7 @@ def _load_config_and_settings(args: argparse.Namespace, console: Console, *, res
 def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
     from ..context.config import (USER_CONFIG_DIR_ENV, compaction_for, legacy_dirs, migrate_legacy_project_folders,
                                   profile_guards, traces_root)
-    from ..context.memory import resolve_stores
+    from ..context.memory.store import resolve_stores
     from ..context.project import ProjectContext
     from ..context.session import Session
     from ..context.settings import local_settings_path
@@ -343,8 +343,8 @@ def _schedule_startup_memory_consolidation(
     workspace_root: Path,
     session: Any = None,
 ) -> Any:
-    from ..context.memory import record_session_for_consolidation
-    from ..context.memory_extract import maybe_consolidate_project_store
+    from ..context.memory.store import record_session_for_consolidation
+    from ..context.memory.extract import maybe_consolidate_project_store
 
     async def _run() -> None:
         try:

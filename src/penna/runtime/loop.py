@@ -180,7 +180,7 @@ def _recent_tool_names(messages: list[dict[str, Any]], turns: int = 5) -> list[s
 
 
 def _render_memories(picked: list[Any], stores: Sequence[Any]) -> tuple[str, list[Any]]:
-    from ..context.memory import display_path, render_selected_memories
+    from ..context.memory.store import display_path, render_selected_memories
 
     by_scope = {s.scope: s for s in stores}
     readable = [m for m in picked if (store := by_scope.get(m.scope)) is not None and store.read(m.rel) is not None]
@@ -214,7 +214,7 @@ async def _select_memories(agent: Agent, prompt: str) -> tuple[str, list[ev.Even
     candidates = [h for h in headers if (h.scope, h.rel) not in injected]
     if not candidates:
         return "", []
-    from ..context.memory import display_path, select_relevant_memories
+    from ..context.memory.store import display_path, select_relevant_memories
     model: Any = None
     reservation: Any = None
     shared_ep = False

@@ -1846,7 +1846,7 @@ def test_plugin_manifest_custom_commands_and_malformed_types_emit_error(tmp_path
 
 def test_plugins_panel_secondary_tabs_viewport_scrolling(tmp_path: Path):
     """BUG-14: Discover, Marketplaces, and Errors tabs scroll viewport to follow tab_cursor for 25+ items."""
-    from penna.cli.plugins_panel import PluginsPanel
+    from penna.cli.panels.plugins import PluginsPanel
     from penna.context.plugins import MarketplaceEntry, PluginDiscoveryResult, PluginMarketplace, PluginNotice
 
     entries = tuple(

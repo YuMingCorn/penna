@@ -22,14 +22,14 @@ from datetime import datetime
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, Sequence, cast
 
-from ..config.defaults import float_constant, int_constant
-from ..model.pool import ModelPool, NoModelConfiguredError
-from ..utils import events as ev
-from ..utils.file_lock import file_lock
-from ..utils.json_text import loads_untrusted
-from .compact import estimate_tokens
-from .frontmatter import strip_frontmatter
-from .memory import (
+from ...config.defaults import float_constant, int_constant
+from ...model.pool import ModelPool, NoModelConfiguredError
+from ...utils import events as ev
+from ...utils.file_lock import file_lock
+from ...utils.json_text import loads_untrusted
+from ..compact import estimate_tokens
+from ..frontmatter import strip_frontmatter
+from .store import (
     CONSOLIDATION_LOCK_NAME,
     INDEX_NAME,
     MEMORY_TYPES,

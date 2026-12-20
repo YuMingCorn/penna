@@ -9,9 +9,9 @@ import pytest
 from rich.console import Console
 
 from penna.cli.commands.memory_cmd import cmd_memory
-from penna.cli.memory_panel import MemoryEntry, MemoryPanel, MemorySnapshot, MemoryStatusSummary
-from penna.context.memory import rehash_store
-from penna.context.memory_extract import ExtractionStatus
+from penna.cli.panels.memory import MemoryEntry, MemoryPanel, MemorySnapshot, MemoryStatusSummary
+from penna.context.memory.store import rehash_store
+from penna.context.memory.extract import ExtractionStatus
 from tests.memory_helpers import store_at, write_md
 
 

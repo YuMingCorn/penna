@@ -29,9 +29,9 @@ from penna.cli.render import (
     task_status_bits,
 )
 from penna.cli.views import context_estimate, fmt_tokens as views_fmt_tokens
-from penna.context import memory as memory_mod
+from penna.context.memory import store as memory_mod
 from penna.context import precompute as precompute_mod
-from penna.context.memory import FileMemoryStore, rehash_store
+from penna.context.memory.store import FileMemoryStore, rehash_store
 from penna.context.precompute import Sidecar, SidecarState, prefix_hash, text_hash
 from penna.context.project import ProjectContext
 from penna.context.session import Session

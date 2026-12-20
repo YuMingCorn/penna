@@ -1223,14 +1223,14 @@ def test_e2e_compaction_state_survives_session_resume(tmp_path: Path) -> None:
 def test_e2e_m01_unsafe_custom_memory_root_blocked_no_pollution_or_deletion(tmp_path: Path) -> None:
     """M-01: Custom memory root pointing to .git, ~/.penna, or home is refused without creating files or deleting AGENTS.md."""
     from penna.context.config import user_config_dir
-    from penna.context.memory import (
+    from penna.context.memory.store import (
         FileMemoryStore,
         delete_memory,
         is_safe_memory_root,
         sync_index,
         write_memory_checked,
     )
-    from penna.context.memory_extract import consolidate_project_store
+    from penna.context.memory.extract import consolidate_project_store
 
     work = write_files(tmp_path / "work", {"README.md": "# demo\n"})
     git_dir = work / ".git"
@@ -1535,7 +1535,7 @@ def test_e2e_m07_truncated_24byte_png_and_corrupt_images_rejected(tmp_path: Path
 
 def test_e2e_m08_hashes_json_polluted_keys_filtered_and_purged(tmp_path: Path) -> None:
     """M-08: Polluted keys in .hashes.json are ignored during verification and purged on the next write."""
-    from penna.context.memory import (
+    from penna.context.memory.store import (
         HASH_MANIFEST_NAME,
         FileMemoryStore,
         file_sha256,

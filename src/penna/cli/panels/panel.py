@@ -8,17 +8,17 @@ from typing import Any
 
 from rich.console import Console, RenderableType
 
-from ..config.defaults import int_constant
-from ..context.config import USER_SCOPE_KEYS, mask_url_password
-from ..model.pool import VALID_ROLES
-from .keymap import (CURSOR_MARK, add_edit_bindings, add_ignore_alt_chords, delete_selection, paste_as_one_line,
-                     selection_span)
-from .panel_common import (DIM, ERROR, MUTED, NAV_CHAR_KEYS, OK, PICK_CHAR_KEYS, PROBING, UI_SCOPE_CYCLE, UNPROBED,
-                           WARN, Fragments, clip, config_fingerprint, cursor_view, cwidth as _cwidth, fit,
-                           probe_detail, probe_status, selected_view)
-from .slider import (CUSTOM_SENTINEL, SliderSpec, render_slider_bar, slider_index, slider_value_label,
-                     step_slider)
-from .theme import current_theme, no_color_enabled
+from ...config.defaults import int_constant
+from ...context.config import USER_SCOPE_KEYS, mask_url_password
+from ...model.pool import VALID_ROLES
+from ..keymap import (CURSOR_MARK, add_edit_bindings, add_ignore_alt_chords, delete_selection, paste_as_one_line,
+                      selection_span)
+from .common import (DIM, ERROR, MUTED, NAV_CHAR_KEYS, OK, PICK_CHAR_KEYS, PROBING, UI_SCOPE_CYCLE, UNPROBED,
+                     WARN, Fragments, clip, config_fingerprint, cursor_view, cwidth as _cwidth, fit,
+                     probe_detail, probe_status, selected_view)
+from ..slider import (CUSTOM_SENTINEL, SliderSpec, render_slider_bar, slider_index, slider_value_label,
+                      step_slider)
+from ..theme import current_theme, no_color_enabled
 
 TABS = ("Status", "Config", "Models", "Usage", "Stats", "Constants")
 TAB_LABELS = {"Status": "狀態", "Config": "設定", "Models": "模型", "Usage": "用量", "Stats": "統計", "Constants": "常數"}
@@ -551,7 +551,7 @@ class SettingsPanel:
     def open_add_form(self) -> None:
         if self._models is None:
             return
-        from .model_panel import NodeForm, blank_node_draft
+        from .model import NodeForm, blank_node_draft
 
         self.model_picking = None
         self.confirm_delete = None
@@ -570,7 +570,7 @@ class SettingsPanel:
         self.subview = "form"
 
     def _node_capabilities(self, name: str, cfg: Any) -> tuple[Any, tuple[str, ...]]:
-        from ..model.capabilities import capabilities_for_node
+        from ...model.capabilities import capabilities_for_node
 
         probe = self.probes.get(name)
         if probe is PROBING or isinstance(probe, Exception):
@@ -611,7 +611,7 @@ class SettingsPanel:
         row = self._node_row(name)
         if row is None or row.config is None:
             return
-        from .model_panel import NodeForm, draft_from_node
+        from .model import NodeForm, draft_from_node
 
         self.model_picking = None
         self.confirm_delete = None

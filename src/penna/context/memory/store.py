@@ -14,16 +14,16 @@ from pathlib import Path, PurePosixPath
 from urllib.parse import quote, unquote
 from typing import Any, Literal, Protocol, cast, get_args
 
-from ..config.defaults import int_constant
-from ..config.primitives import env_copy
-from ..utils.file_lock import file_lock
-from ..utils.gitroot import git_repo_root
-from ..utils.json_text import loads_untrusted
-from ..utils.redact import redact_secrets
-from ..utils.temp_files import write_atomic
-from .compact import shorten_message
-from .config import sanitize_path_key, user_config_dir
-from .frontmatter import (
+from ...config.defaults import int_constant
+from ...config.primitives import env_copy
+from ...utils.file_lock import file_lock
+from ...utils.gitroot import git_repo_root
+from ...utils.json_text import loads_untrusted
+from ...utils.redact import redact_secrets
+from ...utils.temp_files import write_atomic
+from ..compact import shorten_message
+from ..config import sanitize_path_key, user_config_dir
+from ..frontmatter import (
     DEFAULT_FRONTMATTER_MAX_BYTES,
     DEFAULT_FRONTMATTER_MAX_LINES,
     parse_simple_frontmatter,
@@ -1322,7 +1322,7 @@ SELECT_SYSTEM = ("You pick which saved memories are relevant to the user's next 
 
 async def _ask_model(model: Any, headers: list[MemoryHeader], user_prompt: str, limit: int,
                      recent_tools: list[str]) -> str:
-    from ..utils import events as ev
+    from ...utils import events as ev
 
     tools = f"<recent-tools>{_inert_select(', '.join(recent_tools))}</recent-tools>\n" if recent_tools else ""
     catalog = "\n".join(

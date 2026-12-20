@@ -11,8 +11,8 @@ import httpx
 import pytest
 
 import penna.model.pool as pool_mod
-from penna.cli.activity_panel import ActivityPanel, coerce_activity_item
-from penna.cli.agent_panel import agent_panel_lines
+from penna.cli.panels.activity import ActivityPanel, coerce_activity_item
+from penna.cli.panels.agent import agent_panel_lines
 from penna.cli.commands import App, resolve_classifier_model
 from penna.cli.commands.settings_cmd import _config_reload
 from penna.cli.render import Renderer

@@ -14,7 +14,7 @@ from typing import Any, Literal
 
 from prompt_toolkit.utils import get_cwidth
 
-from ..runtime.agent_registry import (
+from ...runtime.agent_registry import (
     ACTIVE_STATUSES,
     DONE,
     FAILED,
@@ -24,10 +24,10 @@ from ..runtime.agent_registry import (
     STOPPED,
     SYSTEM_ACTIVITY_KINDS,
 )
-from .agent_panel import fmt_clock, fmt_tokens
+from .agent import fmt_clock, fmt_tokens
 from .panel import DIM, MUTED, NAV_CHAR_KEYS, Fragments, clip, fit
-from .panel_common import wrap_line
-from .theme import current_theme
+from .common import wrap_line
+from ..theme import current_theme
 
 OK, WARN, ERROR, MONITOR_COLOR, AGENT_COLOR = (
     "fg:#22c55e",

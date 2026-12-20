@@ -32,7 +32,7 @@ from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
 
 from penna.config import defaults
-from penna.context.memory import (
+from penna.context.memory.store import (
     INDEX_LINE_MAX,
     INDEX_NAME,
     INDEX_TRUNCATED,

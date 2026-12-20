@@ -6,12 +6,12 @@ from pathlib import Path
 import pytest
 
 from penna.context.compact import estimate_text
-from penna.context.memory import FileMemoryStore, memory_prompt_section
+from penna.context.memory.store import FileMemoryStore, memory_prompt_section
 from penna.context.precompute import _typed_text
 from penna.context.project import ProjectContext, Skill, render_skills
 from penna.context.prompt import BASE, BASE_LEAN, static_system_blocks, system_reminder
 from penna.context.session import _extract_user_text
-from penna.context.skill_usage import SkillUse
+from penna.context.skills.usage import SkillUse
 from penna.runtime.loop import query
 from penna.tools import default_tools
 from penna.tools.base import Tool, ToolContext, ToolRegistry

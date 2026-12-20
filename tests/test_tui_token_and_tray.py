@@ -8,7 +8,7 @@ import pytest
 from rich.console import Console
 from rich.text import Text
 
-from penna.cli.agent_panel import (
+from penna.cli.panels.agent import (
     DONE_FADE_S,
     HEIGHT_HOLD_S,
     FooterHysteresis,

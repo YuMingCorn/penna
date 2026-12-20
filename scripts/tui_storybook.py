@@ -38,8 +38,8 @@ from prompt_toolkit.utils import get_cwidth
 from rich.text import Text
 
 from penna import __version__ as PENNA_VERSION
-from penna.cli.activity_panel import ActivityItem, ActivityPanel
-from penna.cli.agent_panel import FooterHysteresis
+from penna.cli.panels.activity import ActivityItem, ActivityPanel
+from penna.cli.panels.agent import FooterHysteresis
 from penna.cli.banner import print_welcome
 from penna.cli.input_layer import Choice
 from penna.cli.render import Renderer as EventRenderer

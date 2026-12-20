@@ -73,7 +73,7 @@ from .registry import (
 )
 
 if TYPE_CHECKING:
-    from ...cli.panel import ConfigRow, ConstantRow
+    from ..panels.panel import ConfigRow, ConstantRow
 
 
 @command("/theme", "", "檢視或切換 TUI 配色主題", "config")
@@ -510,7 +510,7 @@ CONFIG_SLIDERS: dict[str, SliderSpec] = {
 }
 
 def config_rows(app: App) -> list[ConfigRow]:
-    from ..panel import ConfigRow
+    from ..panels.panel import ConfigRow
 
     sources = effective_sources(app)
     rows = []
@@ -553,7 +553,7 @@ def constant_resolutions(app: App) -> tuple[dict[str, Resolved], Any]:
     return out, settings
 
 def constant_rows(app: App) -> list[ConstantRow]:
-    from ..panel import ConstantRow
+    from ..panels.panel import ConstantRow
 
     resolved, settings = constant_resolutions(app)
     rows = []
@@ -649,7 +649,7 @@ async def open_settings(app: App, tab: str) -> bool:
     opener = getattr(app.input_layer, "open_panel", None)
     if opener is None or not can_prompt(app):
         return False
-    from ..panel import SettingsPanel, UI_SCOPE_CYCLE, rich_lines
+    from ..panels.panel import SettingsPanel, UI_SCOPE_CYCLE, rich_lines
     from ..views import stats_view, status_view, usage_view
 
     changes: list[tuple[str, str, Any]] = []
