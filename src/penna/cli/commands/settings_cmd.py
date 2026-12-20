@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
 import json
 import shlex
 
@@ -53,10 +52,20 @@ from ...context.settings import (
     save_setting,
 )
 from ...context.user_file import slot_for_setting
+from ...model.sampling import Sampling
 from ...permission.modes import MODES
+from ...runtime.loop import install_hook_runners
 from ...cli.render import data_table, kv_table, safe, section
+from ..args import validate_base_url
+from ..panels.panel import ConfigRow, ConstantRow, SettingsPanel, UI_SCOPE_CYCLE, rich_lines
+from ..quill import quill
 from ..slider import SliderSpec, numeric_slider, preset_slider
+from ..spinner import spinner_spec_from_config
+from ..theme import DEFAULT_THEME, THEMES, current_theme, list_themes, set_theme
+from ..tui_state import Choice
+from ..views import effective_window, stats_view, status_view, usage_view
 
+from .model_ops import build_models_callbacks, sync_agent_models
 from .registry import (
     App,
     MODEL_SCOPE_DEFAULT,
@@ -72,19 +81,11 @@ from .registry import (
     repetition_config,
 )
 
-if TYPE_CHECKING:
-    from ..panels.panel import ConfigRow, ConstantRow
-
 
 @command("/theme", "", "檢視或切換 TUI 配色主題", "config")
 async def cmd_theme(app: App, args: str) -> Result | None:
-    from ..quill import quill
-    from ..theme import THEMES, current_theme, list_themes, set_theme
-
     name = args.strip().lower()
     if not name and can_prompt(app):
-        from ..tui_state import Choice
-
         start = current_theme()
         choices = [Choice(th.name, th.name, th.label, value=th.name) for th in list_themes()]
 
@@ -137,7 +138,6 @@ _LIVE_VALUES: dict[str, Callable[[App], Any]] = {
 }
 
 def _current_theme_name() -> str:
-    from ..theme import current_theme
     return current_theme().name
 
 _NEXT_START_KEYS = ("browser", "worktrees", "classifier_model", "provider")
@@ -157,22 +157,38 @@ def live_config_value(app: App, key: str) -> Any:
     getter = _LIVE_VALUES.get(key)
     return getter(app) if getter is not None else config_value(app.cfg, key)
 
-def apply_config(app: App, key: str, value: Any) -> str:
-    cfg, agent, model = app.cfg, app.agent, app.agent.scope.model
-    if key == "base_url" and getattr(model, "provider", ""):
-        return (f"（這次對話的模型走雲端 provider {model.provider}，不會在對話中換位址，仍連 {mask_url_password(model.base_url)}："
-                "雲端金鑰只送到官方位址，或啟動時 --base-url 指定的位址）")
-    if key == "provider":
-        return "（下次啟動生效）"
-    if key == "theme":
-        from ..theme import DEFAULT_THEME, set_theme
+_COMPACTION_KEYS: frozenset[str] = frozenset({
+    "context_tokens",
+    "compact_keep_recent",
+    "compact_threshold",
+    "compact_clear_ratio",
+    "compaction_strategy",
+    "compact_precompute_ratio",
+    "compact_swap_cap_tokens",
+    "compact_shard_min_tokens",
+    "compact_user_messages_budget",
+})
 
-        if cfg is not None:
-            cfg.theme = value
-        set_theme(value or DEFAULT_THEME)
-        refresh_screen(app)
-        return "" if not env_str("PENNA_THEME") else "（PENNA_THEME 有設：下次啟動仍以環境變數為準）"
-    setattr(cfg, CONFIG_FIELD.get(key, key), value)
+_SPINNER_KEYS: frozenset[str] = frozenset({
+    "thinking_visual",
+    "spinner_preset",
+    "spinner_custom_frames",
+    "spinner_interval_ms",
+    "spinner_ping_pong",
+    "spinner_shimmer",
+    "prefers_reduced_motion",
+})
+
+_MODEL_ENDPOINT_KEYS: frozenset[str] = frozenset({"model", "base_url", "api_key"})
+
+def _apply_theme(app: App, value: Any) -> str:
+    if app.cfg is not None:
+        app.cfg.theme = value
+    set_theme(value or DEFAULT_THEME)
+    refresh_screen(app)
+    return "" if not env_str("PENNA_THEME") else "（PENNA_THEME 有設：下次啟動仍以環境變數為準）"
+
+def _apply_memory_setting(cfg: Any, agent: Any, key: str, value: Any) -> str | None:
     if key in PROFILE_REGISTRY:
         agent.reconfigure(guards=profile_guards(cfg))
         if key == "memory_select":
@@ -188,76 +204,93 @@ def apply_config(app: App, key: str, value: Any) -> str:
         agent.reconfigure(memory_extraction=bool(cfg.auto_memory and value and not cfg.restrict_project))
     elif key == "memory_extraction_skip_external":
         agent.reconfigure(memory_extraction_skip_external=bool(value))
-    if key in ("model", "base_url", "api_key"):
-        if hasattr(model, "reconfigure"):
-            model.reconfigure(**{key: value})
-            if key == "api_key":
-                agent.services.child_env.register_credential(str(value))
-            if key == "base_url":
-                agent.services.model_pool.wire()
-        elif key == "model" and model is not None:
-            model.name = value
+    return None
+
+def _apply_model_endpoint(agent: Any, model: Any, key: str, value: Any) -> None:
+    if hasattr(model, "reconfigure"):
+        model.reconfigure(**{key: value})
+        if key == "api_key":
+            agent.services.child_env.register_credential(str(value))
+        if key == "base_url":
+            agent.services.model_pool.wire()
+    elif key == "model" and model is not None:
+        model.name = value
+
+def _apply_compaction(cfg: Any, agent: Any, key: str, value: Any) -> None:
+    if key == "context_tokens":
+        cfg.context_explicit = value != int_constant("DEFAULT_CONTEXT_WINDOW")
+        agent.services.model_pool.set_window_setting(value if cfg.context_explicit else None)
+    agent.reconfigure(compaction=compaction_for(cfg))
+
+def _apply_llm_judges(app: App, agent: Any, value: Any) -> None:
+    enabled = bool(value)
+    agent.reconfigure(llm_judges_enabled=enabled)
+    hooks_mgr = getattr(agent.services, "hooks", None)
+    if hooks_mgr is not None:
+        hooks_mgr.prompt_hooks_enabled = enabled
+        if not enabled:
+            hooks_mgr.prompt_runner = None
+        elif getattr(getattr(agent, "scope", None), "tools", None) is not None:
+            install_hook_runners(agent)
+    if getattr(getattr(agent, "scope", None), "tools", None) is not None:
+        sync_agent_models(app, "llm_judges_enabled changed")
+
+def _apply_repetition(cfg: Any, agent: Any, model: Any) -> None:
+    pool = agent.services.model_pool
+    pool.set_repetition_config(repetition_config(cfg, pool.repetition_config))
+    if hasattr(model, "repetition_config"):
+        model.repetition_config = repetition_config(cfg, model.repetition_config)
+
+def _apply_renderer_attr(app: App, cfg: Any, attr: str, value: Any) -> None:
+    setattr(cfg, attr, value)
+    if app.renderer is not None:
+        setattr(app.renderer, attr, value)
+
+def _apply_spinner(app: App, cfg: Any) -> None:
+    screen = getattr(app.input_layer, "screen", None)
+    if screen is not None and hasattr(screen, "set_spinner_spec"):
+        screen.set_spinner_spec(spinner_spec_from_config(cfg))
+    refresh_screen(app)
+
+def apply_config(app: App, key: str, value: Any) -> str:
+    cfg, agent, model = app.cfg, app.agent, app.agent.scope.model
+    if key == "base_url" and getattr(model, "provider", ""):
+        return (f"（這次對話的模型走雲端 provider {model.provider}，不會在對話中換位址，仍連 {mask_url_password(model.base_url)}："
+                "雲端金鑰只送到官方位址，或啟動時 --base-url 指定的位址）")
+    if key == "provider":
+        return "（下次啟動生效）"
+    if key == "theme":
+        return _apply_theme(app, value)
+    setattr(cfg, CONFIG_FIELD.get(key, key), value)
+    memory_note = _apply_memory_setting(cfg, agent, key, value)
+    if memory_note is not None:
+        return memory_note
+    if key in _MODEL_ENDPOINT_KEYS:
+        _apply_model_endpoint(agent, model, key, value)
     elif key == "temperature" and hasattr(model, "temperature"):
         model.temperature = value
     elif key in SAMPLING_ENV_KEYS:
-        from ...model.sampling import Sampling
-
-        base = Sampling.from_config(cfg)
-        agent.services.model_pool.set_base_sampling(base)
+        agent.services.model_pool.set_base_sampling(Sampling.from_config(cfg))
     elif key == "max_turns":
         agent.reconfigure(max_turns=value)
     elif key == "max_query_tokens":
         agent.reconfigure(token_budget=value or "auto")
-    elif key in ("context_tokens", "compact_keep_recent", "compact_threshold",
-                 "compact_clear_ratio", "compaction_strategy", "compact_precompute_ratio",
-                 "compact_swap_cap_tokens", "compact_shard_min_tokens", "compact_user_messages_budget"):
-        if key == "context_tokens":
-            cfg.context_explicit = value != int_constant("DEFAULT_CONTEXT_WINDOW")
-            agent.services.model_pool.set_window_setting(value if cfg.context_explicit else None)
-        agent.reconfigure(compaction=compaction_for(cfg))
+    elif key in _COMPACTION_KEYS:
+        _apply_compaction(cfg, agent, key, value)
     elif key == "language":
         agent.reconfigure(language=value)
     elif key == "permission_mode":
         agent.reconfigure(mode=value, **mode_changes(agent.config.mode, value))
     elif key == "llm_judges_enabled":
-        enabled = bool(value)
-        agent.reconfigure(llm_judges_enabled=enabled)
-        hooks_mgr = getattr(agent.services, "hooks", None)
-        if hooks_mgr is not None:
-            hooks_mgr.prompt_hooks_enabled = enabled
-            if not enabled:
-                hooks_mgr.prompt_runner = None
-            elif getattr(getattr(agent, "scope", None), "tools", None) is not None:
-                from ...runtime.loop import install_hook_runners
-                install_hook_runners(agent)
-        if getattr(getattr(agent, "scope", None), "tools", None) is not None:
-            from .model_ops import sync_agent_models
-
-            sync_agent_models(app, "llm_judges_enabled changed")
+        _apply_llm_judges(app, agent, value)
     elif key.startswith("repetition_"):
-        pool = agent.services.model_pool
-        pool.set_repetition_config(repetition_config(cfg, pool.repetition_config))
-        if hasattr(model, "repetition_config"):
-            model.repetition_config = repetition_config(cfg, model.repetition_config)
+        _apply_repetition(cfg, agent, model)
     elif key == "show_turn_telemetry":
-        enabled = bool(value)
-        cfg.show_turn_telemetry = enabled
-        if app.renderer is not None:
-            setattr(app.renderer, "show_turn_telemetry", enabled)
+        _apply_renderer_attr(app, cfg, "show_turn_telemetry", bool(value))
     elif key == "thinking_display":
-        mode = str(value)
-        cfg.thinking_display = mode
-        if app.renderer is not None:
-            setattr(app.renderer, "thinking_display", mode)
-    elif key in ("thinking_visual", "spinner_preset", "spinner_custom_frames",
-                 "spinner_interval_ms", "spinner_ping_pong", "spinner_shimmer",
-                 "prefers_reduced_motion"):
-        from ..spinner import spinner_spec_from_config
-
-        screen = getattr(app.input_layer, "screen", None)
-        if screen is not None and hasattr(screen, "set_spinner_spec"):
-            screen.set_spinner_spec(spinner_spec_from_config(cfg))
-        refresh_screen(app)
+        _apply_renderer_attr(app, cfg, "thinking_display", str(value))
+    elif key in _SPINNER_KEYS:
+        _apply_spinner(app, cfg)
     elif key in _NEXT_START_KEYS:
         return "（下次啟動生效）"
     return ""
@@ -362,8 +395,6 @@ def change_config(app: App, key: str, raw: Any, scope: str = "user", source: str
     spec = CONFIG_SPECS[key]
     try:
         if key == "base_url":
-            from ..args import validate_base_url
-
             value = validate_base_url(str(raw or ""))
         else:
             value = spec.coerce(raw)
@@ -510,8 +541,6 @@ CONFIG_SLIDERS: dict[str, SliderSpec] = {
 }
 
 def config_rows(app: App) -> list[ConfigRow]:
-    from ..panels.panel import ConfigRow
-
     sources = effective_sources(app)
     rows = []
     for key, spec in CONFIG_SPECS.items():
@@ -553,8 +582,6 @@ def constant_resolutions(app: App) -> tuple[dict[str, Resolved], Any]:
     return out, settings
 
 def constant_rows(app: App) -> list[ConstantRow]:
-    from ..panels.panel import ConstantRow
-
     resolved, settings = constant_resolutions(app)
     rows = []
     for name, spec in CONSTANTS.items():
@@ -649,9 +676,6 @@ async def open_settings(app: App, tab: str) -> bool:
     opener = getattr(app.input_layer, "open_panel", None)
     if opener is None or not can_prompt(app):
         return False
-    from ..panels.panel import SettingsPanel, UI_SCOPE_CYCLE, rich_lines
-    from ..views import stats_view, status_view, usage_view
-
     changes: list[tuple[str, str, Any]] = []
 
     def on_set(key: str, raw: Any, scope: str) -> tuple[bool, str, str]:
@@ -670,8 +694,6 @@ async def open_settings(app: App, tab: str) -> bool:
         if ch.changed:
             constant_changes.append((scope, name, ch.value, raw is None))
         return not ch.error, ch.message, ch.style
-
-    from .model_ops import build_models_callbacks
 
     panel = SettingsPanel(tab=tab, rows=lambda: config_rows(app), on_set=on_set, constants=lambda: constant_rows(app),
                           on_constant=on_constant, models=build_models_callbacks(app),
@@ -786,8 +808,6 @@ def _config_reload(app: App, rest: str) -> Result:
         or new_global_conc != old_global_conc
     )
     if node_changes or concurrency_changed:
-        from .model_ops import sync_agent_models
-
         sync_agent_models(app, "/config reload")
     if lines:
         c.print(Text("已重新讀取設定檔，有變動的項目：", style="green"))
@@ -814,8 +834,6 @@ async def cmd_settings(app: App, args: str) -> Result | None:
     if not raw and await open_settings(app, "Config"):
         return Result()
     if not raw:
-        from ..views import effective_window
-
         clf = app.agent.services.permissions.classifier
         clf_desc = ("self（共用主模型）" if clf is not None and app.agent.scope.model is not None and clf.model is app.agent.scope.model
                     else (getattr(clf.model, "name", "custom") if clf is not None else "未掛載"))

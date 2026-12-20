@@ -6,6 +6,9 @@ from dataclasses import dataclass
 from typing import Any
 from rich.text import Text
 from ...cli.render import data_table, section
+from ...permission.checkpoint import CheckpointManager, GIT_FAILED, NOT_GIT
+from ...runtime import events as ev
+from ..tui_state import Choice
 
 from .registry import (
     App,
@@ -105,9 +108,6 @@ def _build_rewind_points(session: Session, checkpoints: list[Any]) -> list[Rewin
     ]
 
 def _restore_checkpoint(app: App, mgr: Any, target_id: int | None, raw_label: str) -> bool:
-    from ...permission.checkpoint import GIT_FAILED, NOT_GIT
-    from ...runtime import events as ev
-
     c = app.console
     session = app.agent.scope.session
     res = mgr.restore(target_id, undo_label=REWIND_UNDO_LABEL, undo_turn=len(session.messages))
@@ -135,8 +135,6 @@ def _restore_checkpoint(app: App, mgr: Any, target_id: int | None, raw_label: st
 
 @command("/rewind", "", "回溯對話與工作區檔案到先前回合或檢查點（閒置空白連按兩下 Esc 亦可開啟；不動 git 歷史）", "session")
 async def cmd_rewind(app: App, args: str) -> Result | None:
-    from ...permission.checkpoint import CheckpointManager
-
     c = app.console
     mgr = app.agent.services.checkpoints
     if mgr is None:
@@ -148,8 +146,6 @@ async def cmd_rewind(app: App, args: str) -> Result | None:
     if not raw:
         layer = app.input_layer
         if layer is not None and bool(getattr(layer, "is_interactive_tty", False)):
-            from ..tui_state import Choice
-
             points = _build_rewind_points(session, mgr.list())
             if not points:
                 c.print("目前沒有可回溯的對話回合或檢查點快照")

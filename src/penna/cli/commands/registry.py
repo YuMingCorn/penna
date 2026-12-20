@@ -12,8 +12,11 @@ from rich.console import Console
 from rich.text import Text
 from ...config.sources import Resolved, SourceInputs
 from ...context.config import CONFIG_SPECS, mask_extra_body, mask_url_password, resolve_config_settings
+from ...context.project import skill_command_message, skill_unmet, user_home
 from ...context.settings import load_settings, settings_path_for_scope
 from ...model.repetition import RepetitionConfig
+from ...runtime import events as ev
+from ...runtime.agent_defs import load_agent_defs
 from ...cli.render import Renderer
 
 if TYPE_CHECKING:
@@ -37,6 +40,9 @@ class App:
         self._bg_tasks.add(task)
         task.add_done_callback(self._bg_tasks.discard)
         return task
+
+    def snapshot_background_tasks(self) -> tuple[asyncio.Task[Any], ...]:
+        return tuple(self._bg_tasks)
 
     async def drain_background_tasks(self) -> None:
         while self._bg_tasks:
@@ -68,8 +74,6 @@ class Result:
 
 def reload_agent_defs(app: App, project: Any) -> None:
     """重新載入 AgentDefs（含 Plugin Pack 具名代理）並同步 Agent 工具；僅在代理已啟用子代理時更新工具。"""
-    from ...runtime.agent_defs import load_agent_defs
-
     agent = app.agent
     services = getattr(agent, "services", None)
     if services is None:
@@ -197,8 +201,6 @@ def _masked(key: str, value: Any) -> Any:
     return value
 
 def record_setting(app: App, scope: str, key: str, old: Any, new: Any, source: str) -> None:
-    from ...runtime import events as ev
-
     app.agent.scope.session.record(ev.SettingChanged(scope=scope, key=key, old=_masked(key, old), new=_masked(key, new),
                                          source=source))
 
@@ -289,8 +291,6 @@ def scope_path(app: App, scope: str) -> Path:
     return settings_path_for_scope(scope, app.agent.scope.workdir)
 
 def short(path, workdir) -> str:
-    from ...context.project import user_home
-
     s = str(path)
     try:
         return str(Path(s).relative_to(workdir))
@@ -302,8 +302,6 @@ def short(path, workdir) -> str:
         return "~" + s[len(home):]
     parts = Path(s).parts
     return "\\".join(parts[-2:]) if len(parts) > 2 else s
-
-COMMANDS.sort(key=lambda c: GROUP_ORDER.get(c.group, 99))
 
 def _unmet_warning(name: str, unmet: list[str]) -> str:
     tools: list[str] = []
@@ -361,9 +359,6 @@ def expand_inline_skills(
 
     if not matched_spans:
         return None
-
-    from ...context.project import skill_command_message, skill_unmet
-    from ...runtime import events as ev
 
     tool_list = None if tool_names is None else list(tool_names)
 

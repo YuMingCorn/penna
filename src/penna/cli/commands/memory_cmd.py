@@ -5,6 +5,16 @@ from typing import Any
 from rich.console import Group
 from rich.text import Text
 from ...cli.render import data_table, kv_table, section
+from ...context.memory import extract as memory_extract
+from ...context.memory.store import (
+    PathTraversalError,
+    delete_memory,
+    file_sha256,
+    rehash_store,
+    validate_memory_path,
+    verify_memory_hashes,
+)
+from ..panels.memory import MemoryEntry, MemoryPanel, MemorySnapshot, MemoryStatusSummary
 
 from .registry import (
     App,
@@ -50,8 +60,6 @@ def _memory_integrity_label(report: Any) -> Text:
 
 def _find_memory_targets(stores: list[Any], target: str, scope: str | None = None) -> list[tuple[Any, str, str]]:
     """在記憶 store 尋找目標，回傳 [(store, rel, name), ...]。比對相對路徑（含/不含 .md）或主題名稱。"""
-    from ...context.memory.store import PathTraversalError, validate_memory_path
-
     needle = target.strip().replace("\\", "/")
     low = needle.lower()
     low_md = low if low.endswith(".md") else f"{low}.md"
@@ -109,18 +117,49 @@ def _memory_status_rows(app: App) -> list[tuple[str, str]]:
     return rows
 
 
+def _read_memory_with_digest(store: Any, rel: str, *, fallback_digest: str = "") -> tuple[str, str] | None:
+    body = store.read(rel)
+    if body is None:
+        return None
+    try:
+        digest = file_sha256(validate_memory_path(rel, store.root))
+    except (PathTraversalError, OSError):
+        digest = fallback_digest
+    return body, digest
+
+
+def _delete_from_store(project: Any, store: Any, rel: str) -> str | None:
+    try:
+        delete_memory(store, rel)
+    except (FileNotFoundError, ValueError, PathTraversalError, IsADirectoryError, OSError) as exc:
+        return f"刪除失敗：{exc}"
+    if hasattr(project, "rescan_memories"):
+        project.rescan_memories()
+    return None
+
+
+def _rehash_stores(stores: list[Any]) -> list[tuple[Any, int]]:
+    return [(store, len(rehash_store(store))) for store in stores]
+
+
+def _format_consolidate_summary(res: Any, header: str, unit: str = "") -> str:
+    parts = [f"更新 {len(res.updated)}{unit}", f"刪除 {len(res.deleted)}{unit}"]
+    if res.skipped_conflicts:
+        parts.append(f"衝突略過 {len(res.skipped_conflicts)}{unit}")
+    if res.skipped_unsafe:
+        parts.append(f"安全攔截 {len(res.skipped_unsafe)}{unit}")
+    return f"{header}{'、'.join(parts)}"
+
+
+async def _run_consolidate_store(project: Any, proj_store: Any, model: Any) -> Any:
+    res = await memory_extract.consolidate_project_store(proj_store, model)
+    if not res.skipped_reason and hasattr(project, "rescan_memories"):
+        project.rescan_memories()
+    return res
+
+
 def _build_memory_panel(app: App, project: Any) -> Any:
     import asyncio
-
-    from ...context.memory.store import (
-        PathTraversalError,
-        delete_memory,
-        file_sha256,
-        rehash_store,
-        validate_memory_path,
-        verify_memory_hashes,
-    )
-    from ..panels.memory import MemoryEntry, MemoryPanel, MemorySnapshot, MemoryStatusSummary
 
     def _current_stores() -> list[Any]:
         return list(project.memory_stores) if project is not None else []
@@ -161,14 +200,7 @@ def _build_memory_panel(app: App, project: Any) -> Any:
         store = _find_store(entry.scope)
         if store is None:
             return None
-        body = store.read(entry.rel)
-        if body is None:
-            return None
-        try:
-            digest = file_sha256(validate_memory_path(entry.rel, store.root))
-        except (PathTraversalError, OSError):
-            digest = ""
-        return body, digest
+        return _read_memory_with_digest(store, entry.rel, fallback_digest="")
 
     def _on_delete(entry: MemoryEntry) -> tuple[bool, str]:
         if bool(getattr(app.agent.config, "memory_read_only", False)):
@@ -176,44 +208,30 @@ def _build_memory_panel(app: App, project: Any) -> Any:
         store = _find_store(entry.scope)
         if store is None:
             return False, f"找不到 {entry.scope} 記憶資料夾"
-        try:
-            delete_memory(store, entry.rel)
-        except (FileNotFoundError, ValueError, PathTraversalError, IsADirectoryError, OSError) as exc:
-            return False, f"刪除失敗：{exc}"
-        if hasattr(project, "rescan_memories"):
-            project.rescan_memories()
+        err = _delete_from_store(project, store, entry.rel)
+        if err is not None:
+            return False, err
         return True, f"已刪除 [{entry.scope}] {entry.rel}"
 
     def _on_rehash() -> tuple[bool, str]:
         if bool(getattr(app.agent.config, "memory_read_only", False)):
             return False, "目前為唯讀模式，無法重建雜湊"
-        total = 0
-        for store in _current_stores():
-            total += len(rehash_store(store))
+        total = sum(count for _, count in _rehash_stores(_current_stores()))
         return True, f"已重建雜湊（共 {total} 個檔案）"
 
     async def _on_consolidate() -> tuple[bool, str]:
-        from ...context.memory.extract import consolidate_project_store, resolve_extraction_route
-
         if bool(getattr(app.agent.config, "memory_read_only", False)):
             return False, "目前為唯讀模式，無法執行整併"
         proj_store = _find_store("project")
         if proj_store is None:
             return False, "找不到專案記憶資料夾"
-        role, node, model = resolve_extraction_route(app.agent.services.model_pool)
+        role, node, model = memory_extract.resolve_extraction_route(app.agent.services.model_pool)
         if model is None:
             return False, "無可用的 tier1 / tier2 輔助節點"
-        res = await consolidate_project_store(proj_store, model)
+        res = await _run_consolidate_store(project, proj_store, model)
         if res.skipped_reason:
             return False, f"未執行整併：{res.skipped_reason}"
-        if hasattr(project, "rescan_memories"):
-            project.rescan_memories()
-        summary = f"整併完成（{role} → {node}）：更新 {len(res.updated)}、刪除 {len(res.deleted)}"
-        if res.skipped_conflicts:
-            summary += f"、衝突略過 {len(res.skipped_conflicts)}"
-        if res.skipped_unsafe:
-            summary += f"、安全攔截 {len(res.skipped_unsafe)}"
-        return True, summary
+        return True, _format_consolidate_summary(res, f"整併完成（{role} → {node}）：")
 
     try:
         loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
@@ -229,12 +247,148 @@ def _build_memory_panel(app: App, project: Any) -> Any:
         loop=loop,
     )
 
+
+async def _cmd_memory_consolidate(app: App, project: Any, stores: list[Any]) -> Result:
+    c = app.console
+    if app.agent.config.memory_read_only:
+        c.print(Text("目前模式對記憶為唯讀，無法執行整併。", style="yellow"))
+        return Result(error=True)
+    proj_store = next((s for s in stores if s.scope == "project"), None)
+    if proj_store is None:
+        c.print(Text("找不到專案記憶資料夾。", style="red"))
+        return Result(error=True)
+    role, node, model = memory_extract.resolve_extraction_route(app.agent.services.model_pool)
+    if model is None:
+        c.print(Text("目前沒有可用的 tier1 / tier2 輔助節點，無法執行專案記憶整併（請先開啟 /model 設定輔助節點）。",
+                     style="yellow"), soft_wrap=True)
+        return Result(error=True)
+    c.print(Text(f"正在使用 {role} 路由（{node}）整併專案記憶…", style="dim"), soft_wrap=True)
+    res = await _run_consolidate_store(project, proj_store, model)
+    if res.skipped_reason:
+        c.print(Text(f"未執行整併：{res.skipped_reason}", style="yellow"))
+        return Result()
+    c.print(Text(_format_consolidate_summary(res, "整併完成：", unit=" 個"), style="green"), soft_wrap=True)
+    return Result()
+
+
+def _cmd_memory_list(app: App, stores: list[Any]) -> Result:
+    c = app.console
+    parts = [section(c, "記憶運作狀態", kv_table(_memory_status_rows(app)))]
+    for store in stores:
+        label = _MEMORY_SCOPE_LABELS.get(store.scope, store.scope)
+        headers = store.headers()
+        report = verify_memory_hashes(store)
+        mod_set = {x.lower() for x in report.modified}
+        untracked_set = {x.lower() for x in report.untracked}
+        badge = _memory_integrity_label(report)
+        sub_text = f"資料夾 {short(store.root, app.agent.scope.workdir)} · SHA-256：{badge.plain}"
+        if not headers:
+            body: Any = Text(f"（尚無記憶主題）  SHA-256：{badge.plain}", style="dim")
+        else:
+            rows = []
+            for h in headers:
+                if h.rel.lower() in mod_set:
+                    st = Text("外部修改", style="red")
+                elif h.rel.lower() in untracked_set:
+                    st = Text("未追蹤", style="yellow")
+                else:
+                    st = Text("相符", style="green")
+                title = f"{h.name} ({h.rel})" if h.name != h.rel else h.rel
+                rows.append([h.scope, title, h.type or "—", h.description or "—", st])
+            body = data_table(["範圍", "名稱 / 檔案", "類型", "說明", "SHA-256"], rows, align="left",
+                              wrap_columns=(1, 3))
+        parts.append(section(c, f"{label}（{len(headers)} 個主題）", body, subtitle=sub_text))
+    print_all(app, parts)
+    return Result()
+
+
+def _cmd_memory_verify(app: App, stores: list[Any]) -> Result:
+    c = app.console
+    any_issue = False
+    for store in stores:
+        label = _MEMORY_SCOPE_LABELS.get(store.scope, store.scope)
+        report = verify_memory_hashes(store)
+        where = short(store.root, app.agent.scope.workdir)
+        if not report.modified and not report.untracked and not report.missing:
+            c.print(Text(f"{label}（{where}）：全部相符", style="green"), soft_wrap=True)
+            continue
+        any_issue = True
+        rows: list[tuple[str, str | Text]] = []
+        if report.modified:
+            rows.append(("外部修改 (modified)", Text(", ".join(report.modified), style="red")))
+        if report.untracked:
+            rows.append(("未追蹤 (untracked)", Text(", ".join(report.untracked), style="yellow")))
+        if report.missing:
+            rows.append(("遺失 (missing)", Text(", ".join(report.missing), style="red")))
+        c.print(section(c, f"{label}（{where}）", kv_table(rows)))
+    if any_issue:
+        c.print(Text("提示：確認手動編輯無誤後，可開啟 /memory 面板重建雜湊。", style="dim"))
+    return Result()
+
+
+def _cmd_memory_rehash(app: App, stores: list[Any]) -> Result:
+    c = app.console
+    if bool(getattr(app.agent.config, "memory_read_only", False)):
+        c.print(Text("目前模式對記憶為唯讀（未信任工作區或 -p 預設），無法重建雜湊。", style="yellow"))
+        return Result(error=True)
+    for store, count in _rehash_stores(stores):
+        label = _MEMORY_SCOPE_LABELS.get(store.scope, store.scope)
+        where = short(store.root, app.agent.scope.workdir)
+        c.print(Text(f"{label}（{where}）：已更新 .hashes.json（共 {count} 個主題檔）", style="green"),
+                soft_wrap=True)
+    return Result()
+
+
+def _cmd_memory_show_or_delete(app: App, project: Any, stores: list[Any], sub_l: str, rest: str) -> Result:
+    c = app.console
+    if sub_l == "delete" and bool(getattr(app.agent.config, "memory_read_only", False)):
+        c.print(Text("目前模式對記憶為唯讀（未信任工作區或 -p 預設），無法刪除記憶。", style="yellow"))
+        return Result(error=True)
+    try:
+        words, scope = _parse_memory_scope_args(rest)
+    except ValueError as e:
+        c.print(Text(str(e), style="red"))
+        return Result(error=True)
+    if not words:
+        c.print(Text("請指定記憶主題名稱或檔案，或直接輸入 /memory 開啟面板", style="yellow"))
+        return Result(error=True)
+    target = " ".join(words)
+    matches = _find_memory_targets(stores, target, scope=scope)
+    if not matches:
+        c.print(Text(f"找不到記憶主題 {target!r}", style="red"))
+        return Result(error=True)
+    if sub_l == "delete" and len(matches) > 1 and scope is None:
+        scopes_found = "、".join(m[0].scope for m in matches)
+        c.print(Text(f"在多個範圍（{scopes_found}）都找到 {target!r}；請加上 --scope project 或 --scope user 指定要刪除哪一份。",
+                     style="yellow"), soft_wrap=True)
+        return Result(error=True)
+    store, rel, name = matches[0]
+    if sub_l == "show":
+        loaded = _read_memory_with_digest(store, rel, fallback_digest="(無法計算)")
+        if loaded is None:
+            c.print(Text(f"無法讀取記憶檔案：{rel}", style="red"))
+            return Result(error=True)
+        body, digest = loaded
+        meta = kv_table([
+            ("範圍", store.scope),
+            ("檔案", rel),
+            ("名稱", name),
+            ("SHA-256", digest),
+        ])
+        c.print(section(c, f"記憶：{name}", Group(meta, Text(""), Text(body.strip()))))
+        return Result()
+    err = _delete_from_store(project, store, rel)
+    if err is not None:
+        c.print(Text(err, style="red"), soft_wrap=True)
+        return Result(error=True)
+    c.print(Text(f"已刪除 {store.scope} 記憶：{rel}（已同步 MEMORY.md 與 .hashes.json）", style="green"),
+            soft_wrap=True)
+    return Result()
+
+
 @command("/memory", "",
          "檢視與管理專案／使用者記憶（含狀態診斷、SHA-256 完整性驗證、重建雜湊與專案記憶整併）", "info")
 async def cmd_memory(app: App, args: str) -> Result | None:
-    from ...context.memory.store import (PathTraversalError, delete_memory, file_sha256, rehash_store,
-                                  validate_memory_path, verify_memory_hashes)
-
     c = app.console
     p = app.agent.services.project
     stores = list(p.memory_stores) if p is not None else []
@@ -257,150 +411,16 @@ async def cmd_memory(app: App, args: str) -> Result | None:
     if sub_l == "status":
         c.print(section(c, "記憶運作狀態", kv_table(_memory_status_rows(app))))
         return Result()
-
     if sub_l == "consolidate":
-        from ...context.memory.extract import consolidate_project_store, resolve_extraction_route
-
-        if app.agent.config.memory_read_only:
-            c.print(Text("目前模式對記憶為唯讀，無法執行整併。", style="yellow"))
-            return Result(error=True)
-        proj_store = next((s for s in stores if s.scope == "project"), None)
-        if proj_store is None:
-            c.print(Text("找不到專案記憶資料夾。", style="red"))
-            return Result(error=True)
-        role, node, model = resolve_extraction_route(app.agent.services.model_pool)
-        if model is None:
-            c.print(Text("目前沒有可用的 tier1 / tier2 輔助節點，無法執行專案記憶整併（請先開啟 /model 設定輔助節點）。",
-                         style="yellow"), soft_wrap=True)
-            return Result(error=True)
-        c.print(Text(f"正在使用 {role} 路由（{node}）整併專案記憶…", style="dim"), soft_wrap=True)
-        res = await consolidate_project_store(proj_store, model)
-        if res.skipped_reason:
-            c.print(Text(f"未執行整併：{res.skipped_reason}", style="yellow"))
-            return Result()
-        if hasattr(p, "rescan_memories"):
-            p.rescan_memories()
-        summary = f"整併完成：更新 {len(res.updated)} 個、刪除 {len(res.deleted)} 個"
-        if res.skipped_conflicts:
-            summary += f"、衝突略過 {len(res.skipped_conflicts)} 個"
-        if res.skipped_unsafe:
-            summary += f"、安全攔截 {len(res.skipped_unsafe)} 個"
-        c.print(Text(summary, style="green"), soft_wrap=True)
-        return Result()
-
+        return await _cmd_memory_consolidate(app, p, stores)
     if sub_l == "list":
-        parts = [section(c, "記憶運作狀態", kv_table(_memory_status_rows(app)))]
-        for store in stores:
-            label = _MEMORY_SCOPE_LABELS.get(store.scope, store.scope)
-            headers = store.headers()
-            report = verify_memory_hashes(store)
-            mod_set = {x.lower() for x in report.modified}
-            untracked_set = {x.lower() for x in report.untracked}
-            badge = _memory_integrity_label(report)
-            sub_text = f"資料夾 {short(store.root, app.agent.scope.workdir)} · SHA-256：{badge.plain}"
-            if not headers:
-                body: Any = Text(f"（尚無記憶主題）  SHA-256：{badge.plain}", style="dim")
-            else:
-                rows = []
-                for h in headers:
-                    if h.rel.lower() in mod_set:
-                        st = Text("外部修改", style="red")
-                    elif h.rel.lower() in untracked_set:
-                        st = Text("未追蹤", style="yellow")
-                    else:
-                        st = Text("相符", style="green")
-                    title = f"{h.name} ({h.rel})" if h.name != h.rel else h.rel
-                    rows.append([h.scope, title, h.type or "—", h.description or "—", st])
-                body = data_table(["範圍", "名稱 / 檔案", "類型", "說明", "SHA-256"], rows, align="left",
-                                  wrap_columns=(1, 3))
-            parts.append(section(c, f"{label}（{len(headers)} 個主題）", body, subtitle=sub_text))
-        print_all(app, parts)
-        return Result()
-
+        return _cmd_memory_list(app, stores)
     if sub_l == "verify":
-        any_issue = False
-        for store in stores:
-            label = _MEMORY_SCOPE_LABELS.get(store.scope, store.scope)
-            report = verify_memory_hashes(store)
-            where = short(store.root, app.agent.scope.workdir)
-            if not report.modified and not report.untracked and not report.missing:
-                c.print(Text(f"{label}（{where}）：全部相符", style="green"), soft_wrap=True)
-                continue
-            any_issue = True
-            rows: list[tuple[str, str | Text]] = []
-            if report.modified:
-                rows.append(("外部修改 (modified)", Text(", ".join(report.modified), style="red")))
-            if report.untracked:
-                rows.append(("未追蹤 (untracked)", Text(", ".join(report.untracked), style="yellow")))
-            if report.missing:
-                rows.append(("遺失 (missing)", Text(", ".join(report.missing), style="red")))
-            c.print(section(c, f"{label}（{where}）", kv_table(rows)))
-        if any_issue:
-            c.print(Text("提示：確認手動編輯無誤後，可開啟 /memory 面板重建雜湊。", style="dim"))
-        return Result()
-
+        return _cmd_memory_verify(app, stores)
     if sub_l == "rehash":
-        if bool(getattr(app.agent.config, "memory_read_only", False)):
-            c.print(Text("目前模式對記憶為唯讀（未信任工作區或 -p 預設），無法重建雜湊。", style="yellow"))
-            return Result(error=True)
-        for store in stores:
-            label = _MEMORY_SCOPE_LABELS.get(store.scope, store.scope)
-            where = short(store.root, app.agent.scope.workdir)
-            hashed = rehash_store(store)
-            c.print(Text(f"{label}（{where}）：已更新 .hashes.json（共 {len(hashed)} 個主題檔）", style="green"),
-                    soft_wrap=True)
-        return Result()
-
+        return _cmd_memory_rehash(app, stores)
     if sub_l in ("show", "delete"):
-        if sub_l == "delete" and bool(getattr(app.agent.config, "memory_read_only", False)):
-            c.print(Text("目前模式對記憶為唯讀（未信任工作區或 -p 預設），無法刪除記憶。", style="yellow"))
-            return Result(error=True)
-        try:
-            words, scope = _parse_memory_scope_args(rest)
-        except ValueError as e:
-            c.print(Text(str(e), style="red"))
-            return Result(error=True)
-        if not words:
-            c.print(Text("請指定記憶主題名稱或檔案，或直接輸入 /memory 開啟面板", style="yellow"))
-            return Result(error=True)
-        target = " ".join(words)
-        matches = _find_memory_targets(stores, target, scope=scope)
-        if not matches:
-            c.print(Text(f"找不到記憶主題 {target!r}", style="red"))
-            return Result(error=True)
-        if sub_l == "delete" and len(matches) > 1 and scope is None:
-            scopes_found = "、".join(m[0].scope for m in matches)
-            c.print(Text(f"在多個範圍（{scopes_found}）都找到 {target!r}；請加上 --scope project 或 --scope user 指定要刪除哪一份。",
-                         style="yellow"), soft_wrap=True)
-            return Result(error=True)
-        store, rel, name = matches[0]
-        if sub_l == "show":
-            body = store.read(rel)
-            if body is None:
-                c.print(Text(f"無法讀取記憶檔案：{rel}", style="red"))
-                return Result(error=True)
-            try:
-                digest = file_sha256(validate_memory_path(rel, store.root))
-            except (PathTraversalError, OSError):
-                digest = "(無法計算)"
-            meta = kv_table([
-                ("範圍", store.scope),
-                ("檔案", rel),
-                ("名稱", name),
-                ("SHA-256", digest),
-            ])
-            c.print(section(c, f"記憶：{name}", Group(meta, Text(""), Text(body.strip()))))
-            return Result()
-        try:
-            delete_memory(store, rel)
-        except (FileNotFoundError, ValueError, PathTraversalError, IsADirectoryError, OSError) as e:
-            c.print(Text(f"刪除失敗：{e}", style="red"), soft_wrap=True)
-            return Result(error=True)
-        if hasattr(p, "rescan_memories"):
-            p.rescan_memories()
-        c.print(Text(f"已刪除 {store.scope} 記憶：{rel}（已同步 MEMORY.md 與 .hashes.json）", style="green"),
-                soft_wrap=True)
-        return Result()
+        return _cmd_memory_show_or_delete(app, p, stores, sub_l, rest)
 
     c.print(Text(f"未知子指令 {sub!r}。{_MEMORY_USAGE}", style="yellow"))
     return Result(error=True)

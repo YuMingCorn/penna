@@ -20,10 +20,10 @@ from urllib.parse import quote
 import httpx
 
 from ...config.primitives import is_placeholder_api_key
-from ...utils.events import Event, Notice, StreamDone
+from ...utils.events import Event
 from ...utils.json_text import loads_untrusted
-from ..client import (DEFAULT_PROBE_TIMEOUT_S, REPETITION_ABORT, OpenAIModel, guard_event as _guard_event, probe_exception_error,
-                      probe_http_error)
+from ..client import (DEFAULT_PROBE_TIMEOUT_S, OpenAIModel, format_repetition_abort, guard_event as _guard_event,
+                      probe_exception_error, probe_http_error)
 from ..dialect import EngineProbe
 from ..repetition import RepetitionAlert, RepetitionDetector
 from ..sampling import Sampling
@@ -181,13 +181,9 @@ class ProviderModel(OpenAIModel):
             yield event
         if alert is None:
             return
-        if alert.reason.startswith("runaway"):
-            notice = f"模型輸出長度超過上限（{alert.channel}：{alert.reason}），已中止這次串流。"
-        else:
-            notice = (f"偵測到模型輸出重複迴圈（{alert.channel}：{alert.reason}，"
-                      f"重複 {alert.repeat_count} 次），已中止這次串流。")
-        yield Notice(text=notice)
-        yield StreamDone(finish_reason=REPETITION_ABORT, alert=alert)
+        notice, done_ev = format_repetition_abort(alert)
+        yield notice
+        yield done_ev
 
 
 def system_text(messages: list[dict[str, Any]]) -> tuple[str, list[dict[str, Any]]]:

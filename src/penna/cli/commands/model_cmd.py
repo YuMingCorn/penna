@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 from rich.text import Text
-from ...context.config import mask_url_password
+from ...context.config import LOCAL_PROVIDER, mask_url_password
+from ...context.settings import save_local_routing
+from ...model.pool import ModelNodeConfig, NoModelConfiguredError, VALID_ROLES, parse_tier_hint
+from ..tui_state import Choice
+from ..views import model_effort_levels
 from .model_ops import (
     CLASSIFIER_FAIL_CLOSED_REMINDER,
     MODEL_ADD_USAGE,
@@ -33,118 +37,88 @@ from .settings_cmd import (
     open_settings,
 )
 
-@command("/model", "", "顯示或切換模型", "config")
-async def cmd_model(app: App, args: str) -> Result | None:
-    from ...context.config import LOCAL_PROVIDER
-    from ...model.pool import ModelNodeConfig, VALID_ROLES, parse_tier_hint
-    from ...context.settings import save_local_routing
+async def _cmd_model_add(app: App, scope: str, args_parts: list[str]) -> Result:
+    c = app.console
+    if not args_parts:
+        if can_prompt(app):
+            if not await panel_model_add(app, scope):
+                await guided_model_add(app, scope)
+        else:
+            c.print(Text(MODEL_ADD_USAGE, style="yellow"))
+        return Result()
+    positional, opts, bad = parse_model_add(args_parts)
+    if bad:
+        c.print(Text(bad, style="yellow"))
+        return Result()
+    if len(positional) < 2 or len(positional) > 4:
+        c.print(Text(MODEL_ADD_USAGE, style="yellow"))
+        return Result()
+    nname, nurl = positional[0], positional[1]
+    if nurl == "-":
+        if opts.get("provider", LOCAL_PROVIDER) == LOCAL_PROVIDER:
+            c.print(Text("位址寫 - 只適用雲端 provider（--provider anthropic、gemini 或 codex）。", style="yellow"))
+            return Result()
+        nurl = ""
+    nmodel = positional[2] if len(positional) >= 3 else ""
+    if len(positional) >= 4:
+        parsed_tier = parse_tier_hint(positional[3])
+        if parsed_tier is None:
+            c.print(Text(f"未知層級 {positional[3]!r}；可用 tier1、tier2（相容 primary、fast、low）", style="yellow"))
+            return Result()
+        ntier = parsed_tier
+    else:
+        ntier = "tier1"
+    await register_node(app, scope, ModelNodeConfig(name=nname, base_url=nurl, model=nmodel, tier=ntier, **opts))
+    return Result()
 
-    raw = args.strip()
+
+async def _cmd_model_route(app: App, scope: str, args_parts: list[str]) -> Result:
     pool = app.agent.services.model_pool
     c = app.console
-    parts = raw.split()
-    sub = parts[0].lower() if parts else ""
-    scope = MODEL_SCOPE_DEFAULT
-    if sub in ("add", "remove", "route"):           # Q7：寫檔的子指令可選範圍；use 只換這次對話，什麼都不寫
-        try:
-            words, scope = parse_scope(" ".join(parts[1:]), MODEL_SCOPE_DEFAULT)
-        except ValueError as e:
-            c.print(Text(str(e), style="red"))
-            return Result(error=True)
-        parts = [parts[0], *words]
-
-    if sub == "" and can_prompt(app) and await open_settings(app, "Models"):
+    if len(args_parts) != 2 or args_parts[0] not in VALID_ROLES:
+        c.print(Text(f"用法：/model route <{'|'.join(VALID_ROLES)}> <節點名稱>", style="yellow"))
         return Result()
-    if sub in ("", "list"):
-        print_model_table(app)
+    if not pool.models:
+        c.print(Text("尚未設定任何模型節點；先用 /model 或 /model add 新增", style="red"))
+        return Result(error=True)
+    role, target = args_parts[0], args_parts[1]
+    if target not in pool.models:
+        c.print(Text(f"找不到節點 {target!r}；先用 /model add 新增", style="red"))
         return Result()
-
-    if sub in ("probe", "test"):
-        return await probe_nodes(app, parts[1:])
-
-    if sub == "add":
-        if len(parts) == 1:
-            if can_prompt(app):
-                if not await panel_model_add(app, scope):
-                    await guided_model_add(app, scope)
-            else:
-                c.print(Text(MODEL_ADD_USAGE, style="yellow"))
-            return Result()
-        positional, opts, bad = parse_model_add(parts[1:])
-        if bad:
-            c.print(Text(bad, style="yellow"))
-            return Result()
-        if len(positional) < 2 or len(positional) > 4:
-            c.print(Text(MODEL_ADD_USAGE, style="yellow"))
-            return Result()
-        nname, nurl = positional[0], positional[1]
-        if nurl == "-":
-            if opts.get("provider", LOCAL_PROVIDER) == LOCAL_PROVIDER:
-                c.print(Text("位址寫 - 只適用雲端 provider（--provider anthropic、gemini 或 codex）。", style="yellow"))
-                return Result()
-            nurl = ""
-        nmodel = positional[2] if len(positional) >= 3 else ""
-        if len(positional) >= 4:
-            parsed_tier = parse_tier_hint(positional[3])
-            if parsed_tier is None:
-                c.print(Text(f"未知層級 {positional[3]!r}；可用 tier1、tier2（相容 primary、fast、low）", style="yellow"))
-                return Result()
-            ntier = parsed_tier
-        else:
-            ntier = "tier1"
-        await register_node(app, scope, ModelNodeConfig(name=nname, base_url=nurl, model=nmodel, tier=ntier, **opts))
+    path = scope_path(app, scope)
+    if shadow := route_shadow(app, role, scope, target):
+        saved = save_local_routing(path, role, target)
+        head = f"已寫入 {scope}：{path}" if saved else f"寫不進 {path}（設定檔格式異常）"
+        c.print(Text(f"{head}；{shadow}。這次對話的分流沒有改，新設定下次啟動才換。", style="yellow"), soft_wrap=True)
         return Result()
+    old_target = pool.lead_node_name() if role == "lead" else (pool.routing.get(role) or "")
+    old_value = model_setting_value(old_target, pool.models.get(old_target) if old_target else None)
+    node_name, new_model = pool.switch_role(role, target)
+    if role in ("lead", "compact"):   # 背景摘要用的是這兩個角色的模型
+        app.agent.discard_sidecar(f"/model route {role}")
+    sync_agent_models(app, f"/model route {role}")
+    saved = save_local_routing(path, role, node_name)
+    setting_key = "model" if role == "lead" else f"model.{role}"
+    record_setting(
+        app,
+        scope if saved else "session",
+        setting_key,
+        old_value,
+        model_setting_value(node_name, new_model),
+        "/model route",
+    )
+    note = f"（已寫入 {scope}：{path}）" if saved else "（僅本次對話有效）"
+    c.print(Text(f"已將角色 {role} 分流至節點 {node_name}（{new_model.name or mask_url_password(new_model.base_url)}）{note}",
+                 style="green"))
+    if role == "classifier" and not bool(getattr(app.cfg, "llm_judges_enabled", False)):
+        c.print(Text(CLASSIFIER_FAIL_CLOSED_REMINDER, style="yellow"), soft_wrap=True)
+    await reprobe_node(app, new_model)
+    return Result()
 
-    if sub == "remove":
-        return remove_node(app, scope, parts[1:])
 
-    if sub == "use":
-        if len(parts) < 2:
-            c.print(Text("用法：/model use <節點或模型>（例如 /model use ollama；/model list 看有哪些節點）", style="yellow"))
-            return Result()
-        raw = raw.split(None, 1)[1].strip()
-
-    if sub == "route":
-        if len(parts) != 3 or parts[1] not in VALID_ROLES:
-            c.print(Text(f"用法：/model route <{'|'.join(VALID_ROLES)}> <節點名稱>", style="yellow"))
-            return Result()
-        if not pool.models:
-            c.print(Text("尚未設定任何模型節點；先用 /model 或 /model add 新增", style="red"))
-            return Result(error=True)
-        role, target = parts[1], parts[2]
-        if target not in pool.models:
-            c.print(Text(f"找不到節點 {target!r}；先用 /model add 新增", style="red"))
-            return Result()
-        path = scope_path(app, scope)
-        if shadow := route_shadow(app, role, scope, target):
-            saved = save_local_routing(path, role, target)
-            head = f"已寫入 {scope}：{path}" if saved else f"寫不進 {path}（設定檔格式異常）"
-            c.print(Text(f"{head}；{shadow}。這次對話的分流沒有改，新設定下次啟動才換。", style="yellow"), soft_wrap=True)
-            return Result()
-        old_target = pool.lead_node_name() if role == "lead" else (pool.routing.get(role) or "")
-        old_value = model_setting_value(old_target, pool.models.get(old_target) if old_target else None)
-        node_name, new_model = pool.switch_role(role, target)
-        if role in ("lead", "compact"):   # 背景摘要用的是這兩個角色的模型
-            app.agent.discard_sidecar(f"/model route {role}")
-        sync_agent_models(app, f"/model route {role}")
-        saved = save_local_routing(path, role, node_name)
-        setting_key = "model" if role == "lead" else f"model.{role}"
-        record_setting(
-            app,
-            scope if saved else "session",
-            setting_key,
-            old_value,
-            model_setting_value(node_name, new_model),
-            "/model route",
-        )
-        note = f"（已寫入 {scope}：{path}）" if saved else "（僅本次對話有效）"
-        c.print(Text(f"已將角色 {role} 分流至節點 {node_name}（{new_model.name or mask_url_password(new_model.base_url)}）{note}",
-                     style="green"))
-        if role == "classifier" and not bool(getattr(app.cfg, "llm_judges_enabled", False)):
-            c.print(Text(CLASSIFIER_FAIL_CLOSED_REMINDER, style="yellow"), soft_wrap=True)
-        await reprobe_node(app, new_model)
-        return Result()
-
+async def _cmd_model_switch(app: App, raw: str) -> Result:
+    pool = app.agent.services.model_pool
+    c = app.console
     if not pool.is_configured:
         c.print(Text("尚未設定任何模型節點；請先輸入 /model 新增節點。", style="yellow"))
         return Result(error=True)
@@ -164,8 +138,6 @@ async def cmd_model(app: App, args: str) -> Result | None:
                 return Result(error=True)
             raw = f"{target_node}:{wanted}" if target_node == prefix and sep else wanted
     known = set(pool.configs)
-    from ...model.pool import NoModelConfiguredError
-
     old_node = pool.role_node_name("lead")
     old_value = model_setting_value(old_node, app.agent.scope.model)
     try:
@@ -188,10 +160,44 @@ async def cmd_model(app: App, args: str) -> Result | None:
     await reprobe_node(app, new_model)
     return Result()
 
+
+@command("/model", "", "顯示或切換模型", "config")
+async def cmd_model(app: App, args: str) -> Result | None:
+    raw = args.strip()
+    c = app.console
+    parts = raw.split()
+    sub = parts[0].lower() if parts else ""
+    scope = MODEL_SCOPE_DEFAULT
+    if sub in ("add", "remove", "route"):           # Q7：寫檔的子指令可選範圍；use 只換這次對話，什麼都不寫
+        try:
+            words, scope = parse_scope(" ".join(parts[1:]), MODEL_SCOPE_DEFAULT)
+        except ValueError as e:
+            c.print(Text(str(e), style="red"))
+            return Result(error=True)
+        parts = [parts[0], *words]
+
+    if sub == "" and can_prompt(app) and await open_settings(app, "Models"):
+        return Result()
+    if sub in ("", "list"):
+        print_model_table(app)
+        return Result()
+    if sub in ("probe", "test"):
+        return await probe_nodes(app, parts[1:])
+    if sub == "add":
+        return await _cmd_model_add(app, scope, parts[1:])
+    if sub == "remove":
+        return remove_node(app, scope, parts[1:])
+    if sub == "route":
+        return await _cmd_model_route(app, scope, parts[1:])
+    if sub == "use":
+        if len(parts) < 2:
+            c.print(Text("用法：/model use <節點或模型>（例如 /model use ollama；/model list 看有哪些節點）", style="yellow"))
+            return Result()
+        raw = raw.split(None, 1)[1].strip()
+    return await _cmd_model_switch(app, raw)
+
 @command("/effort", "", "檢視或切換模型推論程度（若目前 provider 支援）", "config")
 async def cmd_effort(app: App, args: str) -> Result | None:
-    from ..views import model_effort_levels
-
     c = app.console
     model = app.agent.scope.model
     levels = model_effort_levels(model)
@@ -203,8 +209,6 @@ async def cmd_effort(app: App, args: str) -> Result | None:
     want = args.strip().lower()
     if not want:
         if can_prompt(app):
-            from ..tui_state import Choice
-
             choices = [Choice("default", "default", "回復 provider 預設", value="default")]
             choices.extend(Choice(lv, lv, value=lv) for lv in levels)
             default_choice = current if current in levels else "default"
@@ -238,8 +242,6 @@ async def cmd_language(app: App, args: str) -> Result | None:
         return Result()
     if not raw:
         if can_prompt(app):
-            from ..tui_state import Choice
-
             choices = [
                 Choice("1", "繁體中文", value="繁體中文"),
                 Choice("2", "English", value="English"),

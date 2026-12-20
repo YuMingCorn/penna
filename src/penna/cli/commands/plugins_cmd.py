@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
 import asyncio
 import shlex
 import time
@@ -9,8 +8,31 @@ from pathlib import Path
 from typing import Any
 from rich.console import Console, Group
 from rich.text import Text
+from ...context.plugins import (
+    PluginDiscoveryResult,
+    PluginInstallError,
+    PluginPack,
+    add_marketplace,
+    approved_plugin_hooks,
+    approved_plugin_mcp,
+    async_add_marketplace,
+    async_install_plugin_pack,
+    async_refresh_marketplaces,
+    default_plugins_dir,
+    discover_plugins,
+    install_plugin_pack,
+    list_marketplaces,
+    remove_marketplace,
+    remove_plugin_pack,
+    set_plugin_enabled,
+    set_plugin_exec_approved,
+    valid_plugin_prefix,
+)
+from ...context.project import safe_resolve, skill_dirs, skill_unmet, user_home
 from ...context.settings import load_settings
+from ...context.skills.install import SkillInstallError, install_skills, remove_skill
 from ...cli.render import data_table, kv_table, section
+from ..panels.plugins import PluginsPanel
 
 from .registry import (
     App,
@@ -23,10 +45,6 @@ from .registry import (
     refresh_project,
     sync_slash_commands,
 )
-
-if TYPE_CHECKING:
-    pass
-
 
 _SOURCE_LABELS = {
     "project": "專案端",
@@ -48,8 +66,6 @@ SKILL_PATH_MISSING = "（找不到 skill 路徑）"
 
 def _skill_path(path, project) -> str:
     """Skill 路徑的顯示文字：在專案裡就給相對路徑，在家目錄裡就用 ~ 開頭；路徑不明時回 SKILL_PATH_UNKNOWN，絕不丟例外。"""
-    from ...context.project import safe_resolve, user_home
-
     if path is None or not str(path).strip():
         return SKILL_PATH_UNKNOWN
     target = safe_resolve(path)
@@ -67,8 +83,6 @@ def _skill_path(path, project) -> str:
     return str(path)
 
 def _skill_status(sk, tool_names: list[str]) -> Text:
-    from ...context.project import skill_unmet
-
     unmet = skill_unmet(sk, tool_names=tool_names)
     return Text("不可用：" + "；".join(unmet), style="yellow") if unmet else Text("可用", style="green")
 
@@ -103,8 +117,6 @@ SKILLS_USAGE = ("用法：/skills add <git 網址|owner/repo|本機資料夾> [�
 def _skills_target(app: App, rest: str) -> tuple[list[str], Path, bool]:
     import shlex
 
-    from ...context.project import skill_dirs
-
     # posix=False：Windows 路徑的反斜線不是跳脫字元；含空白的路徑用引號包起來
     tokens = [t[1:-1] if len(t) >= 2 and t[0] == t[-1] and t[0] in "\"'" else t
               for t in shlex.split(rest, posix=False)]
@@ -121,8 +133,6 @@ def _skills_target(app: App, rest: str) -> tuple[list[str], Path, bool]:
     return words, user_dir if scope == "user" else project_dir, force
 
 async def _skills_add(app: App, rest: str) -> Result:
-    from ...context.skills.install import SkillInstallError, install_skills
-
     c = app.console
     try:
         words, dest, force = _skills_target(app, rest)
@@ -146,9 +156,6 @@ async def _skills_add(app: App, rest: str) -> Result:
     return Result(error=not report.installed)
 
 def _skills_remove(app: App, rest: str) -> Result:
-    from ...context.project import safe_resolve
-    from ...context.skills.install import SkillInstallError, remove_skill
-
     c = app.console
     try:
         words, dest, _ = _skills_target(app, rest)
@@ -236,8 +243,6 @@ def _parse_plugin_tokens(rest: str) -> tuple[list[str], bool]:
 
 def _reload_plugins_live(app: App) -> Any:
     """強制重新讀取使用者設定、ProjectContext、AgentDefs、Hooks、MCP 與斜線補全，回傳最新 PluginDiscoveryResult。"""
-    from ...context.plugins import PluginDiscoveryResult, approved_plugin_hooks, approved_plugin_mcp, discover_plugins
-
     project = app.agent.services.project
     home = getattr(project, "home", None) if project is not None else None
     workdir = getattr(project, "workdir", None) or app.agent.scope.workdir
@@ -271,23 +276,15 @@ def _reload_plugins_live(app: App) -> Any:
                 removed_servers = [name for name in list(mcp_mgr.clients) if name not in mcp_configs]
                 tools_reg = getattr(getattr(app.agent, "scope", None), "tools", None)
                 for name in removed_servers:
-                    client = mcp_mgr.clients.pop(name, None)
-                    mcp_mgr.statuses.pop(name, None)
+                    if callable(getattr(mcp_mgr, "drop_server", None)):
+                        mcp_mgr.drop_server(name)
+                    else:
+                        mcp_mgr.clients.pop(name, None)
+                        mcp_mgr.statuses.pop(name, None)
                     if tools_reg is not None and hasattr(tools_reg, "tools"):
                         prefix = f"mcp__{name}__"
                         for tname in [k for k in tools_reg.tools if k.startswith(prefix)]:
                             tools_reg.tools.pop(tname, None)
-                    if client is not None:
-                        try:
-                            loop = asyncio.get_running_loop()
-                            loop.create_task(client.close())
-                        except RuntimeError:
-                            proc = getattr(client, "_proc", None)
-                            if proc is not None and proc.returncode is None:
-                                try:
-                                    proc.kill()
-                                except OSError:
-                                    pass
                 mcp_mgr.configs = mcp_configs
         return fresh.plugin_discovery or PluginDiscoveryResult()
     return discover_plugins(
@@ -339,8 +336,6 @@ def _plugins_add_core(
     home: Path | None = None,
     workdir: Path | None = None,
 ) -> tuple[Any | None, bool]:
-    from ...context.plugins import PluginInstallError, default_plugins_dir, install_plugin_pack
-
     try:
         words, force, scope = _parse_plugin_install_args(rest)
         if len(words) != 1:
@@ -371,8 +366,6 @@ def _plugins_remove_core(
     home: Path | None = None,
     workdir: Path | None = None,
 ) -> tuple[str | None, bool]:
-    from ...context.plugins import PluginInstallError, default_plugins_dir, remove_plugin_pack
-
     try:
         words, _, scope = _parse_plugin_install_args(rest)
         if len(words) != 1:
@@ -399,6 +392,137 @@ def _plugins_remove_core(
     console.print(Text(f"已移除 Plugin Pack {words[0]}（{dest}）", style="green"), soft_wrap=True)
     return words[0], False
 
+def _plugin_enable_core(
+    console: Console,
+    sub_l: str,
+    rest: str,
+    *,
+    home: Path | None = None,
+    usage_prefix: str = "/plugin",
+) -> bool:
+    prefix = rest.strip()
+    if not prefix:
+        console.print(Text(f"用法：{usage_prefix} {sub_l} <前綴>", style="yellow"))
+        return True
+    if not valid_plugin_prefix(prefix):
+        console.print(Text(f"無效的 Plugin Pack 前綴：{prefix!r}", style="red"), soft_wrap=True)
+        return True
+    enabled = sub_l == "enable"
+    try:
+        set_plugin_enabled(prefix, enabled, home=home)
+    except (ValueError, OSError) as exc:
+        console.print(Text(str(exc), style="red"), soft_wrap=True)
+        return True
+    console.print(Text(f"已{'啟用' if enabled else '停用'} Plugin Pack {prefix}。", style="green"))
+    return False
+
+def _plugin_trust_core(
+    console: Console,
+    sub_l: str,
+    rest: str,
+    *,
+    home: Path | None = None,
+    usage: str | None = None,
+) -> bool:
+    prefix = rest.strip()
+    if not prefix:
+        msg = usage if usage is not None else f"用法：penna plugin {sub_l} <前綴>"
+        console.print(Text(msg, style="yellow"))
+        return True
+    if not valid_plugin_prefix(prefix):
+        console.print(Text(f"無效的 Plugin Pack 前綴：{prefix!r}", style="red"), soft_wrap=True)
+        return True
+    approved = sub_l == "trust"
+    try:
+        set_plugin_exec_approved(prefix, approved, home=home)
+    except (ValueError, OSError) as exc:
+        console.print(Text(str(exc), style="red"), soft_wrap=True)
+        return True
+    verb = "授權啟用" if approved else "撤銷授權"
+    console.print(Text(f"已{verb} Plugin Pack {prefix} 的 bundled hooks/MCP。", style="green"))
+    return False
+
+def _marketplace_list(console: Console, *, home: Path | None = None, empty_msg: str) -> None:
+    mkts = list_marketplaces(home)
+    if not mkts:
+        console.print(empty_msg)
+        return
+    for m in mkts:
+        detail = f"錯誤：{m.error}" if m.error else f"{len(m.entries)} 套外掛（{m.source or m.root}）"
+        console.print(f"· {m.name}：{detail}")
+
+def _marketplace_remove(console: Console, rest: str, *, home: Path | None = None) -> bool:
+    target = rest.strip()
+    try:
+        removed = bool(target) and remove_marketplace(target, home=home)
+    except (PluginInstallError, ValueError, OSError) as exc:
+        console.print(Text(str(exc), style="red"), soft_wrap=True)
+        return True
+    if not removed:
+        console.print(Text(f"找不到 Marketplace {target!r}", style="yellow"))
+        return True
+    console.print(Text(f"已移除 Marketplace {target}", style="green"))
+    return False
+
+def _plugin_marketplace_sync(console: Console, rest: str, *, home: Path | None = None) -> int:
+    msub, _, mrest = rest.strip().partition(" ")
+    msub_l = msub.lower()
+    if msub_l in ("", "list"):
+        _marketplace_list(console, home=home, empty_msg="尚未加入任何 Marketplace")
+        return 0
+    if msub_l == "add":
+        words, force = _parse_plugin_tokens(mrest)
+        if len(words) != 1:
+            console.print(Text("用法：penna plugin marketplace add <來源> [--force]", style="yellow"))
+            return 1
+        try:
+            mkt = add_marketplace(words[0], home=home, force=force)
+        except (PluginInstallError, ValueError, OSError) as exc:
+            console.print(Text(str(exc), style="red"), soft_wrap=True)
+            return 1
+        console.print(Text(f"已加入 Marketplace {mkt.name}（收錄 {len(mkt.entries)} 套外掛）", style="green"))
+        return 0
+    if msub_l in ("remove", "rm"):
+        return 1 if _marketplace_remove(console, mrest, home=home) else 0
+    console.print(Text(f"未知 marketplace 子指令 {msub!r}（支援 list/add/remove）", style="yellow"))
+    return 1
+
+async def _plugin_marketplace_async(console: Console, rest: str, *, home: Path | None = None) -> Result:
+    msub, _, mrest = rest.strip().partition(" ")
+    msub_l = msub.lower()
+    if msub_l in ("", "list"):
+        _marketplace_list(
+            console,
+            home=home,
+            empty_msg="尚未加入任何 Marketplace（可用 /plugins marketplace add <owner/repo|本機路徑> 加入）",
+        )
+        return Result()
+    if msub_l == "add":
+        words, force = _parse_plugin_tokens(mrest)
+        if len(words) != 1:
+            console.print(Text("用法：/plugins marketplace add <owner/repo|git網址|本機路徑> [--force]", style="yellow"))
+            return Result(error=True)
+        console.print(Text(f"正在非同步加入 Marketplace {words[0]} …", style="dim"), soft_wrap=True)
+        try:
+            mkt = await async_add_marketplace(words[0], home=home, force=force)
+        except (PluginInstallError, OSError) as exc:
+            console.print(Text(str(exc), style="red"), soft_wrap=True)
+            return Result(error=True)
+        console.print(Text(f"已加入 Marketplace {mkt.name}（收錄 {len(mkt.entries)} 套外掛）", style="green"))
+        return Result()
+    if msub_l in ("remove", "rm"):
+        return Result(error=_marketplace_remove(console, mrest, home=home))
+    if msub_l in ("update", "refresh"):
+        console.print(Text("正在非同步更新所有 Marketplace 目錄…", style="dim"))
+        ok_list, errs = await async_refresh_marketplaces(home=home)
+        if ok_list:
+            console.print(Text(f"已更新 Marketplace：{', '.join(ok_list)}", style="green"))
+        for e in errs:
+            console.print(Text(f"· 更新失敗：{e}", style="red"), soft_wrap=True)
+        return Result(error=bool(errs) and not ok_list)
+    console.print(Text(f"未知 marketplace 子指令 {msub!r}（支援 list/add/remove/update）", style="yellow"))
+    return Result(error=True)
+
 def run_plugin_subcommand(
     sub: str,
     rest: str,
@@ -409,17 +533,6 @@ def run_plugin_subcommand(
     trusted: bool = False,
 ) -> int:
     """Headless CLI entrypoint for `penna plugin [list|add|remove|disable|enable|trust|untrust|marketplace]`."""
-    from ...context.plugins import (
-        PluginInstallError,
-        add_marketplace,
-        discover_plugins,
-        list_marketplaces,
-        remove_marketplace,
-        set_plugin_enabled,
-        set_plugin_exec_approved,
-        valid_plugin_prefix,
-    )
-
     sub_l = (sub or "").strip().lower()
     wd = workdir if workdir is not None else Path.cwd()
     if sub_l in ("", "list"):
@@ -441,74 +554,11 @@ def run_plugin_subcommand(
         _, err = _plugins_remove_core(console, rest, home=home, workdir=wd)
         return 1 if err else 0
     if sub_l in ("enable", "disable"):
-        prefix = rest.strip()
-        if not prefix:
-            console.print(Text(f"用法：penna plugin {sub_l} <前綴>", style="yellow"))
-            return 1
-        if not valid_plugin_prefix(prefix):
-            console.print(Text(f"無效的 Plugin Pack 前綴：{prefix!r}", style="red"), soft_wrap=True)
-            return 1
-        try:
-            set_plugin_enabled(prefix, sub_l == "enable", home=home)
-        except (ValueError, OSError) as exc:
-            console.print(Text(str(exc), style="red"), soft_wrap=True)
-            return 1
-        console.print(Text(f"已{'啟用' if sub_l == 'enable' else '停用'} Plugin Pack {prefix}。", style="green"))
-        return 0
+        return 1 if _plugin_enable_core(console, sub_l, rest, home=home, usage_prefix="penna plugin") else 0
     if sub_l in ("trust", "untrust"):
-        prefix = rest.strip()
-        if not prefix:
-            console.print(Text(f"用法：penna plugin {sub_l} <前綴>", style="yellow"))
-            return 1
-        if not valid_plugin_prefix(prefix):
-            console.print(Text(f"無效的 Plugin Pack 前綴：{prefix!r}", style="red"), soft_wrap=True)
-            return 1
-        try:
-            set_plugin_exec_approved(prefix, sub_l == "trust", home=home)
-        except (ValueError, OSError) as exc:
-            console.print(Text(str(exc), style="red"), soft_wrap=True)
-            return 1
-        verb = "授權啟用" if sub_l == "trust" else "撤銷授權"
-        console.print(Text(f"已{verb} Plugin Pack {prefix} 的 bundled hooks/MCP。", style="green"))
-        return 0
+        return 1 if _plugin_trust_core(console, sub_l, rest, home=home) else 0
     if sub_l in ("marketplace", "mkt"):
-        msub, _, mrest = rest.strip().partition(" ")
-        msub_l = msub.lower()
-        if msub_l in ("", "list"):
-            mkts = list_marketplaces(home)
-            if not mkts:
-                console.print("尚未加入任何 Marketplace")
-            else:
-                for m in mkts:
-                    detail = f"錯誤：{m.error}" if m.error else f"{len(m.entries)} 套外掛（{m.source or m.root}）"
-                    console.print(f"· {m.name}：{detail}")
-            return 0
-        if msub_l == "add":
-            words, force = _parse_plugin_tokens(mrest)
-            if len(words) != 1:
-                console.print(Text("用法：penna plugin marketplace add <來源> [--force]", style="yellow"))
-                return 1
-            try:
-                mkt = add_marketplace(words[0], home=home, force=force)
-            except (PluginInstallError, ValueError, OSError) as exc:
-                console.print(Text(str(exc), style="red"), soft_wrap=True)
-                return 1
-            console.print(Text(f"已加入 Marketplace {mkt.name}（收錄 {len(mkt.entries)} 套外掛）", style="green"))
-            return 0
-        if msub_l in ("remove", "rm"):
-            target = mrest.strip()
-            try:
-                removed = bool(target) and remove_marketplace(target, home=home)
-            except (PluginInstallError, ValueError, OSError) as exc:
-                console.print(Text(str(exc), style="red"), soft_wrap=True)
-                return 1
-            if not removed:
-                console.print(Text(f"找不到 Marketplace {target!r}", style="yellow"))
-                return 1
-            console.print(Text(f"已移除 Marketplace {target}", style="green"))
-            return 0
-        console.print(Text(f"未知 marketplace 子指令 {msub!r}（支援 list/add/remove）", style="yellow"))
-        return 1
+        return _plugin_marketplace_sync(console, rest, home=home)
     if sub_l in ("-h", "--help", "help"):
         console.print(
             "用法：penna plugin|plugins [list | add|install <來源> [--scope user|project] [--force] | "
@@ -559,8 +609,6 @@ async def _plugins_add_async(
     home: Path | None = None,
     workdir: Path | None = None,
 ) -> tuple[Any | None, bool]:
-    from ...context.plugins import PluginInstallError, async_install_plugin_pack, default_plugins_dir
-
     try:
         words, force, scope = _parse_plugin_install_args(rest)
         if len(words) != 1:
@@ -588,22 +636,70 @@ async def _plugins_add_async(
             console.print(Text(f"· [{n.code}] {n.message}", style=style), soft_wrap=True)
     return pack, False
 
+async def _open_plugins_panel(app: App, *, home: Path | None, workdir: Path) -> Result | None:
+    opener = getattr(app.input_layer, "open_panel", None) or getattr(active_screen(app), "open_panel", None)
+    if opener is None or not (can_prompt(app) or getattr(app, "screen", None) is not None):
+        return None
+
+    def _on_toggle(pack: PluginPack | str, enabled: bool) -> tuple[bool, str]:
+        prefix = pack.prefix if isinstance(pack, PluginPack) else str(pack)
+        set_plugin_enabled(prefix, enabled, home=home)
+        _reload_plugins_live(app)
+        verb = "啟用" if enabled else "停用"
+        return True, f"已{verb} Plugin Pack {prefix}"
+
+    def _on_remove(pack: PluginPack | str) -> tuple[bool, str]:
+        prefix = pack.prefix if isinstance(pack, PluginPack) else str(pack)
+        target_dir = (
+            (Path(workdir) / ".penna" / "plugins")
+            if isinstance(pack, PluginPack) and pack.scope == "project"
+            else default_plugins_dir(home)
+        )
+        removed = remove_plugin_pack(prefix, target_dir)
+        if not removed:
+            return False, f"找不到本機 Plugin Pack {prefix}"
+        _reload_plugins_live(app)
+        return True, f"已移除 Plugin Pack {prefix}"
+
+    def _on_trust(pack: PluginPack | str, approved: bool) -> tuple[bool, str]:
+        prefix = pack.prefix if isinstance(pack, PluginPack) else str(pack)
+        set_plugin_exec_approved(prefix, approved, home=home)
+        _reload_plugins_live(app)
+        verb = "授權啟用" if approved else "撤銷授權"
+        return True, f"已{verb} {prefix} 的 hooks/MCP"
+
+    pending_install: list[str] = []
+
+    def _on_install(spec: str) -> tuple[bool, str]:
+        pending_install.append(spec)
+        panel.closed = True
+        return True, f"已排入非同步安裝：{spec}"
+
+    panel = PluginsPanel(
+        fetch_discovery=lambda: _reload_plugins_live(app),
+        on_toggle=_on_toggle,
+        on_remove=_on_remove,
+        on_trust=_on_trust,
+        on_install=_on_install,
+        fetch_marketplaces=lambda: list_marketplaces(home),
+    )
+    if not await opener(panel):
+        return None
+    if pending_install:
+        _, err = await _plugins_add_async(
+            app.console,
+            f"{pending_install[0]} --force",
+            home=home,
+            workdir=workdir,
+        )
+        if not err:
+            _reload_plugins_live(app)
+        return Result(error=err)
+    return Result()
+
 @command("/plugins", "",
          "管理 Plugin Packs 與 Marketplace（別名 /plugin）", "config", aliases=("/plugin",))
 async def cmd_plugins(app: App, args: str) -> Result:
-    from ...context.plugins import (
-        PluginInstallError,
-        PluginPack,
-        async_add_marketplace,
-        async_refresh_marketplaces,
-        default_plugins_dir,
-        list_marketplaces,
-        remove_marketplace,
-        remove_plugin_pack,
-        valid_plugin_prefix,
-    )
-    from ...context.settings import set_plugin_disabled, set_plugin_exec_approved
-
     raw = args.strip()
     sub, _, rest = raw.partition(" ")
     sub_l = sub.lower()
@@ -612,64 +708,9 @@ async def cmd_plugins(app: App, args: str) -> Result:
     workdir = getattr(project, "workdir", None) or app.agent.scope.workdir
 
     if not raw:
-        opener = getattr(app.input_layer, "open_panel", None) or getattr(active_screen(app), "open_panel", None)
-        if opener is not None and (can_prompt(app) or getattr(app, "screen", None) is not None):
-            from ..panels.plugins import PluginsPanel
-
-            def _on_toggle(pack: PluginPack | str, enabled: bool) -> tuple[bool, str]:
-                prefix = pack.prefix if isinstance(pack, PluginPack) else str(pack)
-                set_plugin_disabled(prefix, not enabled, home=home)
-                _reload_plugins_live(app)
-                verb = "啟用" if enabled else "停用"
-                return True, f"已{verb} Plugin Pack {prefix}"
-
-            def _on_remove(pack: PluginPack | str) -> tuple[bool, str]:
-                prefix = pack.prefix if isinstance(pack, PluginPack) else str(pack)
-                target_dir = (
-                    (Path(workdir) / ".penna" / "plugins")
-                    if isinstance(pack, PluginPack) and pack.scope == "project"
-                    else default_plugins_dir(home)
-                )
-                removed = remove_plugin_pack(prefix, target_dir)
-                if not removed:
-                    return False, f"找不到本機 Plugin Pack {prefix}"
-                _reload_plugins_live(app)
-                return True, f"已移除 Plugin Pack {prefix}"
-
-            def _on_trust(pack: PluginPack | str, approved: bool) -> tuple[bool, str]:
-                prefix = pack.prefix if isinstance(pack, PluginPack) else str(pack)
-                set_plugin_exec_approved(prefix, approved, home=home)
-                _reload_plugins_live(app)
-                verb = "授權啟用" if approved else "撤銷授權"
-                return True, f"已{verb} {prefix} 的 hooks/MCP"
-
-            pending_install: list[str] = []
-
-            def _on_install(spec: str) -> tuple[bool, str]:
-                pending_install.append(spec)
-                panel.closed = True
-                return True, f"已排入非同步安裝：{spec}"
-
-            panel = PluginsPanel(
-                fetch_discovery=lambda: _reload_plugins_live(app),
-                on_toggle=_on_toggle,
-                on_remove=_on_remove,
-                on_trust=_on_trust,
-                on_install=_on_install,
-                fetch_marketplaces=lambda: list_marketplaces(home),
-            )
-            if await opener(panel):
-                if pending_install:
-                    _, err = await _plugins_add_async(
-                        app.console,
-                        f"{pending_install[0]} --force",
-                        home=home,
-                        workdir=workdir,
-                    )
-                    if not err:
-                        _reload_plugins_live(app)
-                    return Result(error=err)
-                return Result()
+        panel_result = await _open_plugins_panel(app, home=home, workdir=workdir)
+        if panel_result is not None:
+            return panel_result
         discovery = _reload_plugins_live(app)
         _print_plugins_summary(app.console, discovery)
         return Result()
@@ -701,89 +742,20 @@ async def cmd_plugins(app: App, args: str) -> Result:
         return Result()
 
     if sub_l in ("enable", "disable"):
-        prefix = rest.strip()
-        if not prefix:
-            app.console.print(Text(f"用法：/plugin {sub_l} <前綴>", style="yellow"))
-            return Result(error=True)
-        if not valid_plugin_prefix(prefix):
-            app.console.print(Text(f"無效的 Plugin Pack 前綴：{prefix!r}", style="red"), soft_wrap=True)
-            return Result(error=True)
-        try:
-            set_plugin_disabled(prefix, sub_l == "disable", home=home)
-        except (ValueError, OSError) as exc:
-            app.console.print(Text(str(exc), style="red"), soft_wrap=True)
+        if _plugin_enable_core(app.console, sub_l, rest, home=home, usage_prefix="/plugin"):
             return Result(error=True)
         _reload_plugins_live(app)
-        verb = "啟用" if sub_l == "enable" else "停用"
-        app.console.print(Text(f"已{verb} Plugin Pack {prefix}。", style="green"))
         return Result()
 
     if sub_l in ("trust", "untrust"):
-        prefix = rest.strip()
-        if not prefix:
-            app.console.print(Text("用法：/plugins trust <前綴> 或 /plugins untrust <前綴>", style="yellow"))
-            return Result(error=True)
-        if not valid_plugin_prefix(prefix):
-            app.console.print(Text(f"無效的 Plugin Pack 前綴：{prefix!r}", style="red"), soft_wrap=True)
-            return Result(error=True)
-        approved = sub_l == "trust"
-        try:
-            set_plugin_exec_approved(prefix, approved, home=home)
-        except (ValueError, OSError) as exc:
-            app.console.print(Text(str(exc), style="red"), soft_wrap=True)
+        usage = "用法：/plugins trust <前綴> 或 /plugins untrust <前綴>"
+        if _plugin_trust_core(app.console, sub_l, rest, home=home, usage=usage):
             return Result(error=True)
         _reload_plugins_live(app)
-        verb = "授權啟用" if approved else "撤銷授權"
-        app.console.print(Text(f"已{verb} Plugin Pack {prefix} 的 bundled hooks/MCP。", style="green"))
         return Result()
 
     if sub_l in ("marketplace", "mkt"):
-        msub, _, mrest = rest.strip().partition(" ")
-        msub_l = msub.lower()
-        if msub_l in ("", "list"):
-            mkts = list_marketplaces(home)
-            if not mkts:
-                app.console.print("尚未加入任何 Marketplace（可用 /plugins marketplace add <owner/repo|本機路徑> 加入）")
-            else:
-                for m in mkts:
-                    detail = f"錯誤：{m.error}" if m.error else f"{len(m.entries)} 套外掛（{m.source or m.root}）"
-                    app.console.print(f"· {m.name}：{detail}")
-            return Result()
-        if msub_l == "add":
-            words, force = _parse_plugin_tokens(mrest)
-            if len(words) != 1:
-                app.console.print(Text("用法：/plugins marketplace add <owner/repo|git網址|本機路徑> [--force]", style="yellow"))
-                return Result(error=True)
-            app.console.print(Text(f"正在非同步加入 Marketplace {words[0]} …", style="dim"), soft_wrap=True)
-            try:
-                mkt = await async_add_marketplace(words[0], home=home, force=force)
-            except (PluginInstallError, OSError) as exc:
-                app.console.print(Text(str(exc), style="red"), soft_wrap=True)
-                return Result(error=True)
-            app.console.print(Text(f"已加入 Marketplace {mkt.name}（收錄 {len(mkt.entries)} 套外掛）", style="green"))
-            return Result()
-        if msub_l in ("remove", "rm"):
-            target = mrest.strip()
-            try:
-                removed = bool(target) and remove_marketplace(target, home=home)
-            except (PluginInstallError, ValueError, OSError) as exc:
-                app.console.print(Text(str(exc), style="red"), soft_wrap=True)
-                return Result(error=True)
-            if not removed:
-                app.console.print(Text(f"找不到 Marketplace {target!r}", style="yellow"))
-                return Result(error=True)
-            app.console.print(Text(f"已移除 Marketplace {target}", style="green"))
-            return Result()
-        if msub_l in ("update", "refresh"):
-            app.console.print(Text("正在非同步更新所有 Marketplace 目錄…", style="dim"))
-            ok_list, errs = await async_refresh_marketplaces(home=home)
-            if ok_list:
-                app.console.print(Text(f"已更新 Marketplace：{', '.join(ok_list)}", style="green"))
-            for e in errs:
-                app.console.print(Text(f"· 更新失敗：{e}", style="red"), soft_wrap=True)
-            return Result(error=bool(errs) and not ok_list)
-        app.console.print(Text(f"未知 marketplace 子指令 {msub!r}（支援 list/add/remove/update）", style="yellow"))
-        return Result(error=True)
+        return await _plugin_marketplace_async(app.console, rest, home=home)
 
     app.console.print(Text(f"未知子指令 {sub!r}。{PLUGINS_USAGE}", style="yellow"))
     return Result(error=True)

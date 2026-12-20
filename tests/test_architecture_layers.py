@@ -334,10 +334,6 @@ _COMPLEXITY_CAP = 40
 # Shrink or delete entries as functions are refactored; never raise a ceiling or add new entries.
 _LEGACY_COMPLEXITY_RATCHET: dict[str, int] = {
     "cli/app.py::_run_print_mode": 41,
-    "cli/commands/memory_cmd.py::cmd_memory": 58,
-    "cli/commands/model_cmd.py::cmd_model": 59,
-    "cli/commands/plugins_cmd.py::cmd_plugins": 45,
-    "cli/commands/settings_cmd.py::apply_config": 51,
     "cli/keymap.py::kitty_key": 44,
     "cli/lifecycle.py::teardown_session": 43,
     "cli/panels/panel.py::SettingsPanel._constants_lines": 45,
@@ -348,8 +344,6 @@ _LEGACY_COMPLEXITY_RATCHET: dict[str, int] = {
     "context/plugins/loader.py::_load_pack_skills": 42,
     "context/project.py::discover_skills": 41,
     "context/session.py::Session._apply": 41,
-    "model/client.py::OpenAIModel._open_stream": 41,
-    "model/client.py::OpenAIModel._read": 68,
     "model/pool.py::ModelPool._stream_chain": 54,
     "permission/engine.py::PermissionEngine.suggest_rules": 44,
     "permission/engine.py::_scan_heredoc_line": 49,
@@ -521,6 +515,62 @@ def test_runtime_deferred_import_ratchet():
         actual = counts.get(fname)
         if actual is None or actual < ceiling:
             stale.append(f"runtime/{fname}: actual={actual} < ceiling={ceiling} — shrink _RUNTIME_DEFERRED_IMPORT_RATCHET")
+
+    assert not regressions, "S8 deferred-import ratchet violations:\n" + "\n".join(regressions)
+    assert not stale, "S8 deferred-import ratchet has stale ceilings:\n" + "\n".join(stale)
+
+
+# Frozen S8 ratchet for deferred in-function penna.* imports in src/penna/cli/commands/.
+# All command modules default to 0; shrink or remove entries if any deferred import is ever added.
+_CLI_COMMANDS_DEFERRED_IMPORT_RATCHET: dict[str, int] = {}
+
+
+def test_cli_commands_deferred_import_ratchet():
+    """S2/S8 guardrail: prevent deferred in-function penna.* import sprawl in src/penna/cli/commands/."""
+    cmd_dir = PKG / "cli" / "commands"
+    counts: dict[str, int] = {}
+
+    def count_deferred(stmts: list[ast.stmt], in_scope: bool) -> int:
+        total = 0
+        for node in stmts:
+            if isinstance(node, ast.If) and isinstance(node.test, ast.Name) and node.test.id == "TYPE_CHECKING":
+                continue
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                total += count_deferred(node.body, True)
+                continue
+            if in_scope:
+                if isinstance(node, ast.ImportFrom) and (
+                    node.level > 0 or (node.module is not None and (node.module == "penna" or node.module.startswith("penna.")))
+                ):
+                    total += 1
+                elif isinstance(node, ast.Import):
+                    total += sum(1 for a in node.names if a.name == "penna" or a.name.startswith("penna."))
+            for field_name in ("body", "orelse", "finalbody"):
+                children = getattr(node, field_name, None)
+                if isinstance(children, list):
+                    total += count_deferred(children, in_scope)
+            if isinstance(node, ast.Try):
+                for handler in node.handlers:
+                    total += count_deferred(handler.body, in_scope)
+        return total
+
+    for py in sorted(cmd_dir.glob("*.py")):
+        tree = ast.parse(py.read_text(encoding="utf-8"), filename=str(py))
+        counts[py.name] = count_deferred(tree.body, False)
+
+    regressions: list[str] = []
+    for fname, actual in sorted(counts.items()):
+        ceiling = _CLI_COMMANDS_DEFERRED_IMPORT_RATCHET.get(fname, 0)
+        if actual > ceiling:
+            regressions.append(f"cli/commands/{fname}: {actual} deferred penna.* imports > ceiling {ceiling}")
+
+    stale: list[str] = []
+    for fname, ceiling in sorted(_CLI_COMMANDS_DEFERRED_IMPORT_RATCHET.items()):
+        actual = counts.get(fname)
+        if actual is None or actual < ceiling:
+            stale.append(
+                f"cli/commands/{fname}: actual={actual} < ceiling={ceiling} — shrink _CLI_COMMANDS_DEFERRED_IMPORT_RATCHET"
+            )
 
     assert not regressions, "S8 deferred-import ratchet violations:\n" + "\n".join(regressions)
     assert not stale, "S8 deferred-import ratchet has stale ceilings:\n" + "\n".join(stale)

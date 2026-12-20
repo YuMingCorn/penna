@@ -842,6 +842,45 @@ class OpenAIModel:
     # None: the MODEL_CONNECT_RETRY_BUDGET_S default. The pool sets 0 on nodes that have a fallback: it switches node at once.
     connect_retry_budget_s: float | None = None
 
+    def _connect_retry_budget(self, exc: Exception) -> float:
+        budget = (float_constant("MODEL_CONNECT_RETRY_BUDGET_S") if self.connect_retry_budget_s is None
+                  else self.connect_retry_budget_s)
+        if (
+            isinstance(exc, httpx.ConnectError)
+            and not self._ever_connected
+            and self.last_probe is not None
+            and self._last_healthy_probe is None
+            and bool(self.last_probe.error)
+            and (urlparse(self.base_url).hostname or "").lower() in ("127.0.0.1", "localhost", "::1")
+        ):
+            return min(budget, 0.0)
+        return budget
+
+    def _raise_endpoint_404(self, status: int, message: str, url: str, headers: httpx.Headers) -> None:
+        provider_name = str(getattr(self, "provider", "") or "")
+        if provider_name:
+            raise ModelEndpointError(
+                status, self._without_key(f"{message}。{provider_name} 找不到模型 {self.name!r}：請用 /model "
+                                          "換成存在的模型名稱"), headers)
+        raise ModelEndpointError(
+            status, self._without_key(f"{message}。找不到 {url}：請確認端點位址是否正確（OPENAI_BASE_URL 或節點的 base_url；OpenAI 相容服務通常以 /v1 結尾），"
+                                      f"以及模型名稱 {self.name!r} 是否存在"), headers)
+
+    def _drop_rejected_400_param(self, body: dict[str, Any], message: str) -> bool:
+        if "stream_options" in body and "stream_options" in message:
+            self._stream_usage = False
+            body.pop("stream_options")
+            return True
+        rejected = _rejected_param(body, message)
+        if rejected is None:
+            return False
+        body.pop(rejected)
+        if rejected not in self.rejected_params:
+            self.rejected_params.add(rejected)
+            self.pending_notices.append(Notice(
+                text=f"模型 {self.name} 不接受 {rejected} 參數，已略過；之後送給這個模型的請求都不帶它（設定值沒有改）。"))
+        return True
+
     async def _open_stream(self, body: dict[str, Any], path: str = "chat/completions", *,
                            on_retry: RetryCallback | None = None) -> httpx.Response:
         url = self._url(path)
@@ -853,19 +892,8 @@ class OpenAIModel:
             try:
                 resp = await self.http.send(self.http.build_request("POST", url, json=body), stream=True)
             except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
-                # a server that is restarting or a network that blinked: keep trying with a capped, doubling wait
                 wait = min(_CONNECT_BACKOFF_FIRST_S * 2 ** connect_failures, _CONNECT_BACKOFF_CAP_S)
-                budget = (float_constant("MODEL_CONNECT_RETRY_BUDGET_S") if self.connect_retry_budget_s is None
-                          else self.connect_retry_budget_s)
-                if (
-                    isinstance(exc, httpx.ConnectError)
-                    and not self._ever_connected
-                    and self.last_probe is not None
-                    and self._last_healthy_probe is None
-                    and bool(self.last_probe.error)
-                    and (urlparse(self.base_url).hostname or "").lower() in ("127.0.0.1", "localhost", "::1")
-                ):
-                    budget = min(budget, 0.0)
+                budget = self._connect_retry_budget(exc)
                 if connect_waited + wait > budget:
                     raise
                 connect_failures += 1
@@ -894,26 +922,9 @@ class OpenAIModel:
             await resp.aread()
             await resp.aclose()
             status, message = resp.status_code, _error_message(resp)
-            provider_name = str(getattr(self, "provider", "") or "")
-            if status == 404 and provider_name:   # 雲端的位址是官方固定的，404 幾乎都是模型名稱錯
-                raise ModelEndpointError(
-                    status, self._without_key(f"{message}。{provider_name} 找不到模型 {self.name!r}：請用 /model "
-                                              "換成存在的模型名稱"), resp.headers)
             if status == 404:
-                raise ModelEndpointError(
-                    status, self._without_key(f"{message}。找不到 {url}：請確認端點位址是否正確（OPENAI_BASE_URL 或節點的 base_url；OpenAI 相容服務通常以 /v1 結尾），"
-                                              f"以及模型名稱 {self.name!r} 是否存在"), resp.headers)
-            if status == 400 and "stream_options" in body and "stream_options" in message:
-                self._stream_usage = False  # 有些伺服器不認 stream_options
-                body.pop("stream_options")
-                continue
-            rejected = _rejected_param(body, message) if status == 400 else None
-            if rejected is not None:
-                body.pop(rejected)
-                if rejected not in self.rejected_params:
-                    self.rejected_params.add(rejected)
-                    self.pending_notices.append(Notice(
-                        text=f"模型 {self.name} 不接受 {rejected} 參數，已略過；之後送給這個模型的請求都不帶它（設定值沒有改）。"))
+                self._raise_endpoint_404(status, message, url, resp.headers)
+            if status == 400 and self._drop_rejected_400_param(body, message):
                 continue
             aux_mode = _AUXILIARY_RETRY_MODE.get()
             rl_backoff = _AUX_RATE_LIMIT_BACKOFF if aux_mode else _RATE_LIMIT_BACKOFF
@@ -923,16 +934,8 @@ class OpenAIModel:
                 remaining = budget - rate_limit_waited
                 if remaining <= 0:
                     raise ModelHTTPError(status, self._without_key(message), resp.headers)
-                cap = 3.0 if aux_mode else 60.0
-                wait = rl_backoff[rate_limited]
-                raw_ra = resp.headers.get("retry-after", "").strip()
-                if raw_ra:
-                    try:
-                        ra = float(raw_ra)
-                    except ValueError:
-                        ra = -1.0
-                    if math.isfinite(ra) and ra >= 0:
-                        wait = min(ra, cap)
+                wait = _parse_retry_after(resp.headers.get("retry-after", ""), rl_backoff[rate_limited],
+                                          3.0 if aux_mode else 60.0)
                 wait = min(wait, remaining)
                 rate_limited += 1
                 rate_limit_waited += wait
@@ -942,11 +945,10 @@ class OpenAIModel:
                     reason=f"HTTP {status}",
                 ), fallback=retry_fallback)
             elif status in _TRANSIENT_STATUS and transient < max_transient_cfg:
-                max_transient = max_transient_cfg
                 transient += 1
                 wait = 0.5 * transient
                 emit_retry_status(RetryStatus(
-                    attempt=transient, max_attempts=max_transient, wait_s=wait,
+                    attempt=transient, max_attempts=max_transient_cfg, wait_s=wait,
                     reason=f"HTTP {status}",
                 ), fallback=retry_fallback)
             else:
@@ -986,14 +988,13 @@ class OpenAIModel:
         text_buf: list[str] = []
         detector = RepetitionDetector(self.repetition_config)
         alert: RepetitionAlert | None = None
-        usage: dict[str, Any] | None = None   # 最後一個 usage 物件；cache_n（llama.cpp）可能在別的 chunk，所以串流結束才送出
+        usage: dict[str, Any] | None = None
         cache_n: int | None = None
         finish_reason: str = ""
         done_flag = [False]
         idle_timeout_s = (self.timeout_s if self.timeout_s and self.timeout_s > 0
                           else float_constant("MODEL_REQUEST_TIMEOUT_S"))
         async for chunk in _sse_chunks(resp, (self.api_key,), done_flag=done_flag, idle_timeout_s=idle_timeout_s):
-            pending: list[Event] = []
             u = chunk.get("usage")
             if isinstance(u, dict):
                 usage = u
@@ -1001,59 +1002,9 @@ class OpenAIModel:
             if (isinstance(timings, dict) and isinstance(timings.get("cache_n"), int)
                     and not isinstance(timings.get("cache_n"), bool)):
                 cache_n = timings["cache_n"]
-            raw_choices = chunk.get("choices")
-            if raw_choices is not None and not isinstance(raw_choices, list):
-                raise ModelHTTPError(0, "Invalid SSE chunk: 'choices' must be a list")
-            choice = raw_choices[0] if raw_choices else None
-            if choice is not None and not isinstance(choice, dict):
-                raise ModelHTTPError(0, "Invalid SSE chunk: choice entry must be an object")
-            if isinstance(choice, dict) and choice.get("finish_reason"):
-                finish_reason = str(choice["finish_reason"])
-            delta = choice.get("delta") if choice else None
-            if delta is not None and not isinstance(delta, dict):
-                raise ModelHTTPError(0, "Invalid SSE chunk: 'delta' must be an object")
-            if isinstance(delta, dict):
-                reasoning = delta.get("reasoning_content") or delta.get("reasoning")
-                if isinstance(reasoning, str) and reasoning:
-                    pending.append(ThinkingDelta(text=reasoning))
-                content = delta.get("content")
-                if isinstance(content, str) and content:
-                    for kind, text in splitter.feed(content):
-                        if kind == "thinking":
-                            pending.append(ThinkingDelta(text=text))
-                        else:
-                            if not seen:
-                                text_buf.append(text)
-                            pending.append(TextDelta(text=text))
-                raw_tool_calls = delta.get("tool_calls")
-                if raw_tool_calls is not None and not isinstance(raw_tool_calls, list):
-                    raise ModelHTTPError(0, "Invalid SSE chunk: 'tool_calls' must be a list")
-                for tc in raw_tool_calls or []:
-                    if not isinstance(tc, dict):
-                        raise ModelHTTPError(0, "Invalid SSE tool_call delta: entry must be an object")
-                    raw_idx = tc.get("index")
-                    if raw_idx is not None and (not isinstance(raw_idx, int) or isinstance(raw_idx, bool) or raw_idx < 0):
-                        raise ModelHTTPError(0, "Invalid SSE tool_call delta: 'index' must be a non-negative integer")
-                    idx = raw_idx if raw_idx is not None else len(seen)
-                    raw_id = tc.get("id")
-                    if raw_id is not None and not isinstance(raw_id, str):
-                        raise ModelHTTPError(0, "Invalid SSE tool_call delta: 'id' must be a string")
-                    fn = tc.get("function")
-                    if not isinstance(fn, dict):
-                        raise ModelHTTPError(0, "Invalid SSE tool_call delta: 'function' must be an object")
-                    raw_name = fn.get("name")
-                    if raw_name is not None and not isinstance(raw_name, str):
-                        raise ModelHTTPError(0, "Invalid SSE tool_call delta: 'function.name' must be a string")
-                    raw_args = fn.get("arguments")
-                    if raw_args is not None and not isinstance(raw_args, str):
-                        raise ModelHTTPError(0, "Invalid SSE tool_call delta: 'function.arguments' must be a string")
-                    if idx not in seen:
-                        seen[idx] = raw_id or f"call_{uuid.uuid4().hex[:12]}"
-                        extra = tc.get("extra_content")
-                        pending.append(ToolCallStart(index=idx, id=seen[idx], name=raw_name or "",
-                                                     extra_content=extra if isinstance(extra, dict) else None))
-                    if raw_args:
-                        pending.append(ToolCallArgsDelta(index=idx, text=raw_args))
+            pending, chunk_finish = _parse_choice_delta(chunk, splitter, seen, text_buf)
+            if chunk_finish:
+                finish_reason = chunk_finish
             for event in pending:
                 alert = _guard_event(detector, event)
                 if alert is not None:
@@ -1062,20 +1013,11 @@ class OpenAIModel:
             if alert is not None:
                 break
         if usage is not None:
-            details = usage.get("prompt_tokens_details")
-            cached = details.get("cached_tokens") if isinstance(details, dict) else None
-            yield usage_event(usage.get("prompt_tokens"), usage.get("completion_tokens"),
-                              total_tokens=usage.get("total_tokens"),
-                              cached_tokens=cache_n if cached is None else cached,
-                              sum_total=False)
+            yield _build_usage_event(usage, cache_n)
         if alert is not None:
-            if alert.reason.startswith("runaway"):
-                notice = f"模型輸出長度超過上限（{alert.channel}：{alert.reason}），已中止這次串流。"
-            else:
-                notice = (f"偵測到模型輸出重複迴圈（{alert.channel}：{alert.reason}，"
-                          f"重複 {alert.repeat_count} 次），已中止這次串流。")
-            yield Notice(text=notice)
-            yield StreamDone(finish_reason=REPETITION_ABORT, alert=alert)
+            notice, done_ev = format_repetition_abort(alert)
+            yield notice
+            yield done_ev
             return
         for kind, text in splitter.flush():
             if kind == "thinking":
@@ -1085,8 +1027,7 @@ class OpenAIModel:
                     text_buf.append(text)
                 yield TextDelta(text=text)
         if self.inline_tool_calls and not seen and text_buf:
-            inline_calls = extract_inline_tool_calls("".join(text_buf))
-            for idx, (cname, cargs) in enumerate(inline_calls):
+            for idx, (cname, cargs) in enumerate(extract_inline_tool_calls("".join(text_buf))):
                 cid = f"call_{uuid.uuid4().hex[:12]}"
                 yield ToolCallStart(index=idx, id=cid, name=cname)
                 yield ToolCallArgsDelta(index=idx, text=cargs)
@@ -1096,6 +1037,107 @@ class OpenAIModel:
             )
         if finish_reason:
             yield StreamDone(finish_reason=finish_reason)
+
+
+def _parse_retry_after(raw_ra: str, default_wait: float, cap: float) -> float:
+    text = raw_ra.strip()
+    if not text:
+        return default_wait
+    try:
+        ra = float(text)
+    except ValueError:
+        return default_wait
+    if math.isfinite(ra) and ra >= 0:
+        return min(ra, cap)
+    return default_wait
+
+
+def format_repetition_abort(alert: RepetitionAlert) -> tuple[Notice, StreamDone]:
+    if alert.reason.startswith("runaway"):
+        notice = f"模型輸出長度超過上限（{alert.channel}：{alert.reason}），已中止這次串流。"
+    else:
+        notice = (f"偵測到模型輸出重複迴圈（{alert.channel}：{alert.reason}，"
+                  f"重複 {alert.repeat_count} 次），已中止這次串流。")
+    return Notice(text=notice), StreamDone(finish_reason=REPETITION_ABORT, alert=alert)
+
+
+def _build_usage_event(usage: dict[str, Any], cache_n: int | None) -> Event:
+    details = usage.get("prompt_tokens_details")
+    cached = details.get("cached_tokens") if isinstance(details, dict) else None
+    return usage_event(usage.get("prompt_tokens"), usage.get("completion_tokens"),
+                       total_tokens=usage.get("total_tokens"),
+                       cached_tokens=cache_n if cached is None else cached,
+                       sum_total=False)
+
+
+def _parse_tool_call_deltas(raw_tool_calls: Any, seen: dict[int, str]) -> list[Event]:
+    if raw_tool_calls is None:
+        return []
+    if not isinstance(raw_tool_calls, list):
+        raise ModelHTTPError(0, "Invalid SSE chunk: 'tool_calls' must be a list")
+    events: list[Event] = []
+    for tc in raw_tool_calls:
+        if not isinstance(tc, dict):
+            raise ModelHTTPError(0, "Invalid SSE tool_call delta: entry must be an object")
+        raw_idx = tc.get("index")
+        if raw_idx is not None and (not isinstance(raw_idx, int) or isinstance(raw_idx, bool) or raw_idx < 0):
+            raise ModelHTTPError(0, "Invalid SSE tool_call delta: 'index' must be a non-negative integer")
+        idx = raw_idx if raw_idx is not None else len(seen)
+        raw_id = tc.get("id")
+        if raw_id is not None and not isinstance(raw_id, str):
+            raise ModelHTTPError(0, "Invalid SSE tool_call delta: 'id' must be a string")
+        fn = tc.get("function")
+        if not isinstance(fn, dict):
+            raise ModelHTTPError(0, "Invalid SSE tool_call delta: 'function' must be an object")
+        raw_name = fn.get("name")
+        if raw_name is not None and not isinstance(raw_name, str):
+            raise ModelHTTPError(0, "Invalid SSE tool_call delta: 'function.name' must be a string")
+        raw_args = fn.get("arguments")
+        if raw_args is not None and not isinstance(raw_args, str):
+            raise ModelHTTPError(0, "Invalid SSE tool_call delta: 'function.arguments' must be a string")
+        if idx not in seen:
+            seen[idx] = raw_id or f"call_{uuid.uuid4().hex[:12]}"
+            extra = tc.get("extra_content")
+            events.append(ToolCallStart(index=idx, id=seen[idx], name=raw_name or "",
+                                        extra_content=extra if isinstance(extra, dict) else None))
+        if raw_args:
+            events.append(ToolCallArgsDelta(index=idx, text=raw_args))
+    return events
+
+
+def _parse_choice_delta(
+    chunk: dict[str, Any],
+    splitter: ThinkSplitter,
+    seen: dict[int, str],
+    text_buf: list[str],
+) -> tuple[list[Event], str]:
+    raw_choices = chunk.get("choices")
+    if raw_choices is not None and not isinstance(raw_choices, list):
+        raise ModelHTTPError(0, "Invalid SSE chunk: 'choices' must be a list")
+    choice = raw_choices[0] if raw_choices else None
+    if choice is not None and not isinstance(choice, dict):
+        raise ModelHTTPError(0, "Invalid SSE chunk: choice entry must be an object")
+    finish_reason = str(choice["finish_reason"]) if isinstance(choice, dict) and choice.get("finish_reason") else ""
+    delta = choice.get("delta") if choice else None
+    if delta is not None and not isinstance(delta, dict):
+        raise ModelHTTPError(0, "Invalid SSE chunk: 'delta' must be an object")
+    if not isinstance(delta, dict):
+        return [], finish_reason
+    pending: list[Event] = []
+    reasoning = delta.get("reasoning_content") or delta.get("reasoning")
+    if isinstance(reasoning, str) and reasoning:
+        pending.append(ThinkingDelta(text=reasoning))
+    content = delta.get("content")
+    if isinstance(content, str) and content:
+        for kind, text in splitter.feed(content):
+            if kind == "thinking":
+                pending.append(ThinkingDelta(text=text))
+            else:
+                if not seen:
+                    text_buf.append(text)
+                pending.append(TextDelta(text=text))
+    pending.extend(_parse_tool_call_deltas(delta.get("tool_calls"), seen))
+    return pending, finish_reason
 
 
 def safe_token_count(value: Any) -> int:

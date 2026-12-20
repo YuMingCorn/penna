@@ -31,7 +31,14 @@ FORCED_ACLOSE_TIMEOUT_S = 1.0
 
 def live_background_count(agent: Agent) -> int:
     """只計存活的長任務（Background Subagent + Background Shell Job），不計短促系統活動。"""
-    return agent.services.background_tasks.live_count() + agent.services.jobs.live_count()
+    services = getattr(agent, "services", None)
+    if services is None:
+        return 0
+    bg_tasks = getattr(services, "background_tasks", None)
+    jobs = getattr(services, "jobs", None)
+    n_tasks = bg_tasks.live_count() if bg_tasks is not None and callable(getattr(bg_tasks, "live_count", None)) else 0
+    n_jobs = jobs.live_count() if jobs is not None and callable(getattr(jobs, "live_count", None)) else 0
+    return int(n_tasks) + int(n_jobs)
 
 
 def has_blocking_non_daemon_threads() -> bool:

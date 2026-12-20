@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
 import asyncio
 import json
 import re
@@ -11,11 +10,41 @@ from pathlib import Path
 from typing import Any
 from rich.console import Console
 from rich.text import Text
+from ... import __version__
 from ...config.defaults import int_constant
+from ...config.primitives import penna_home
+from ...context.compact import content_text, estimate_text, estimate_tokens
 from ...context.config import legacy_memory_hints, project_dir
+from ...context.recap import RECAP_TITLE, build_recap, pick_models
+from ...context.session import Session, sessions_dir
+from ...permission.engine import MODE_LABELS, mode_table
 from ...permission.modes import MODES, normalize_mode
+from ...permission.rules import parse_rule
+from ...permission.trust import TrustStore, normalize_dir, project_trust_root, scan_workspace_risks
+from ...runtime.agent_registry import MAIN
+from ...runtime.compaction import compact_now
+from ...runtime.events import stream_text
+from ...runtime.loop import ERROR_NOTE, INTERRUPTED_NOTE
+from ...runtime.trace_export import export_trace
+from ...tools.shell import current_shell
 from ...cli.render import data_table, fmt_n, kv_table, section
-
+from .. import clipboard
+from ..banner import print_welcome
+from ..lifecycle import live_background_count
+from ..pager import PagerPanel
+from ..theme import current_theme
+from ..tui_state import Choice
+from ..views import (
+    build_context_skill_rows,
+    context_panel,
+    context_parts,
+    effective_window,
+    project_shell_rows,
+    stats_view,
+    status_view,
+    usage_view,
+    window_fact,
+)
 from .registry import (
     App,
     COMMANDS,
@@ -41,14 +70,9 @@ from .registry import (
 )
 from .settings_cmd import open_settings
 
-if TYPE_CHECKING:
-    from ...context.session import Session
-
 
 def print_help(console: Console) -> None:
     from rich.table import Table
-
-    from ..theme import current_theme
 
     console.print(HELP_TITLE)
     table = Table(box=None, show_header=False, pad_edge=False, padding=(0, 2, 0, 0), expand=False)
@@ -74,22 +98,10 @@ def print_help(console: Console) -> None:
 def cmd_help(app: App, args: str) -> Result | None:
     print_help(app.console)
 
-def _live_background_count(app: App) -> int:
-    services = getattr(app.agent, "services", None)
-    if services is None:
-        return 0
-    bg_tasks = getattr(services, "background_tasks", None)
-    jobs = getattr(services, "jobs", None)
-    n_tasks = bg_tasks.live_count() if bg_tasks is not None and callable(getattr(bg_tasks, "live_count", None)) else 0
-    n_jobs = jobs.live_count() if jobs is not None and callable(getattr(jobs, "live_count", None)) else 0
-    return int(n_tasks) + int(n_jobs)
-
 @command("/exit", "", "離開（空白輸入框按 Ctrl-D 也行，全螢幕要連按兩次）", "general", aliases=("/quit", "/q"))
 async def cmd_exit(app: App, args: str) -> Result:
-    n = _live_background_count(app)
+    n = live_background_count(app.agent)
     if n > 0 and app.input_layer is not None and bool(getattr(app.input_layer, "is_interactive_tty", False)):
-        from ..tui_state import Choice
-
         ans = await ask(
             app.input_layer.ask_choice,
             f"尚有 {n} 個背景工作執行中，確定強制中止並離開？",
@@ -104,8 +116,6 @@ async def cmd_exit(app: App, args: str) -> Result:
 
 @command("/pager", "", "以分頁器檢視超長工具輸出（預設開啟最近一次落盤的輸出檔）", "general")
 async def cmd_pager(app: App, args: str) -> Result:
-    from ..pager import PagerPanel
-
     target = args.strip()
     title = ""
     if target:
@@ -172,27 +182,19 @@ def cmd_approve(app: App, args: str) -> Result:
          aliases=("/tokens", "/cost"))
 async def cmd_usage(app: App, args: str) -> Result | None:
     if not await open_settings(app, "Usage"):
-        from ..views import usage_view
-
         print_all(app, usage_view(app, app.console))
 
 @command("/status", "", "目前模型、模式、上下文等狀態（開啟 Settings 頁的 Status 分頁）", "info")
 async def cmd_status(app: App, args: str) -> Result | None:
     if not await open_settings(app, "Status"):
-        from ..views import status_view
-
         print_all(app, status_view(app, app.console))
 
 @command("/stats", "", "這個工作目錄所有對話的累計統計與每日活動（開啟 Settings 頁的 Stats 分頁）", "info")
 async def cmd_stats(app: App, args: str) -> Result | None:
     if not await open_settings(app, "Stats"):
-        from ..views import stats_view
-
         print_all(app, stats_view(app, app.console))
 
 def _list_sessions(workdir: Path) -> list[Path]:
-    from ...context.session import sessions_dir
-
     return sorted(
         (p for p in sessions_dir(workdir).glob("*.jsonl") if "." not in p.stem),
         key=lambda p: p.stat().st_mtime,
@@ -201,8 +203,6 @@ def _list_sessions(workdir: Path) -> list[Path]:
 
 @command("/sessions", "", "列出這個工作目錄的對話存檔", "session", aliases=("/ls-sessions",))
 def cmd_sessions(app: App, args: str) -> Result | None:
-    from ...context.session import sessions_dir
-
     c = app.console
     d = sessions_dir(app.agent.scope.workdir)
     files = _list_sessions(app.agent.scope.workdir)
@@ -364,8 +364,6 @@ async def _switch_session(app: App, new: Session) -> Result:
 
 @command("/new", "", "展開新對話（保留舊存檔）", "session")
 async def cmd_new(app: App, args: str) -> Result:
-    from ...context.session import Session
-
     old = app.agent.scope.session
     return await _switch_session(app, Session.create(app.agent.scope.workdir, persist=old.persist,
                                                      traces_root=old.traces_root))
@@ -406,11 +404,6 @@ async def cmd_clear(app: App, args: str) -> Result | None:
             app.console.rule(style="dim")
     else:
         app.console.rule(style="dim")        # 非 TTY：畫一條分隔線，線以上是已經清掉的對話
-    from ... import __version__
-    from ...tools.shell import current_shell
-    from ..banner import print_welcome
-    from ..views import effective_window, window_fact
-
     pool = getattr(app.agent.services, "model_pool", None)
     configured = bool(getattr(pool, "is_configured", True)) if pool is not None else True
     active_lead = getattr(app.agent, "lead_model", None) or getattr(app.agent.scope, "model", None)
@@ -445,7 +438,7 @@ async def cmd_clear(app: App, args: str) -> Result | None:
         if callable(flush_now):
             flush_now()
 
-    prev_tasks = tuple(app._bg_tasks)
+    prev_tasks = app.snapshot_background_tasks()
 
     async def _teardown() -> None:
         if prev_tasks:
@@ -485,8 +478,6 @@ async def cmd_clear(app: App, args: str) -> Result | None:
 
 @command("/resume", "", "選擇並接續對話存檔", "session", interactive_empty=True)
 async def cmd_resume(app: App, args: str) -> Result:
-    from ...context.session import Session
-
     target = args.strip()
     if not target:
         if not can_prompt(app):
@@ -496,8 +487,6 @@ async def cmd_resume(app: App, args: str) -> Result:
         if not files:
             app.console.print("這個工作目錄還沒有對話存檔")
             return Result()
-        from ..tui_state import Choice
-
         choices = []
         for i, p in enumerate(files, 1):
             when = time.strftime("%m-%d %H:%M", time.localtime(p.stat().st_mtime))
@@ -521,13 +510,9 @@ async def cmd_resume(app: App, args: str) -> Result:
 
 @command("/copy", "", "複製最後一則助理回覆或最後一段程式碼區塊", "session")
 async def cmd_copy(app: App, args: str) -> Result | None:
-    from ..clipboard import copy_text
-
     c = app.console
     raw = args.strip().lower()
     if not raw and can_prompt(app):
-        from ..tui_state import Choice
-
         choices = [
             Choice("last", "複製最後回覆", value="last"),
             Choice("code", "複製最後程式碼區塊", value="code"),
@@ -548,7 +533,7 @@ async def cmd_copy(app: App, args: str) -> Result | None:
         return Result(error=True)
     screen = active_screen(app)
     stream = getattr(getattr(screen, "app", None), "output", None) if screen is not None else None
-    ok, info = copy_text(text, stream=stream)
+    ok, info = clipboard.copy_text(text, stream=stream)
     if not ok:
         c.print(Text(f"複製失敗：{info}", style="red"), soft_wrap=True)
         return Result(error=True)
@@ -563,8 +548,6 @@ async def cmd_compact(app: App, args: str) -> Result | None:
         return Result()
     extra = args.strip()
     if not extra and can_prompt(app):
-        from ..tui_state import Choice
-
         choices = [
             Choice("1", "標準摘要壓縮", "使用預設壓縮方式", value=""),
             Choice("2", "保留檔案路徑與修改細節", value="保留所有檔案路徑與修改細節"),
@@ -583,17 +566,12 @@ async def cmd_compact(app: App, args: str) -> Result | None:
                 return Result()
         else:
             extra = picked
-    from ...runtime.compaction import compact_now
-
     async for e in compact_now(app.agent, extra=extra):
         app.renderer.handle(e)
 
 @command("/recap", "[重點]", "整理目前對話的摘要：目標、做了什麼、改了哪些檔、未完成任務、下一步（唯讀）", "session")
 async def cmd_recap(app: App, args: str) -> Result | None:
     from rich.markdown import Markdown
-
-    from ...context.recap import RECAP_TITLE, build_recap, pick_models
-    from ...runtime.events import stream_text
 
     c = app.console
     messages = app.agent.scope.session.messages
@@ -631,8 +609,6 @@ def _build_btw_messages(
     max_context_chars: int = 16000,
 ) -> list[dict[str, Any]]:
     """Build a fresh read-only message list for /btw without mutating session_messages."""
-    from ...context.compact import content_text
-
     budget = max(0, int(max_context_chars))
     picked: list[dict[str, Any]] = []
     used = 0
@@ -663,8 +639,6 @@ def _build_btw_messages(
 @command("/btw", "<問題>", "唯讀側問（透過輔助節點回答，不寫入主對話脈絡）", "session")
 async def cmd_btw(app: App, args: str) -> Result:
     from rich.markdown import Markdown
-
-    from ...runtime.events import stream_text
 
     c = app.console
     question = args.strip()
@@ -777,8 +751,6 @@ async def cmd_build(app: App, args: str) -> Result:
     plan_file = _plan_path(app)
     has_assistant_plan = False
     if was_plan:
-        from ...runtime.loop import ERROR_NOTE, INTERRUPTED_NOTE
-
         for m in reversed(app.agent.scope.session.messages):
             if m.get("role") == "assistant" and str(m.get("content") or "").strip() \
                     and m.get("content") not in (INTERRUPTED_NOTE, ERROR_NOTE):
@@ -802,8 +774,6 @@ async def cmd_diff(app: App, args: str) -> Result | None:
     c = app.console
     raw = args.strip().lower()
     if not raw and can_prompt(app):
-        from ..tui_state import Choice
-
         choices = [
             Choice("full", "完整 diff", value="full"),
             Choice("stat", "變更摘要 (stat)", value="stat"),
@@ -846,8 +816,6 @@ async def cmd_mcp(app: App, args: str) -> Result | None:
     raw = args.strip()
     parts = raw.split()
     if not parts and can_prompt(app):
-        from ..tui_state import Choice
-
         choices = [
             Choice("status", "查看伺服器狀態", value="status"),
             Choice("reload", "全部重載", "重新連線所有 MCP 伺服器", value="reload"),
@@ -885,14 +853,10 @@ async def cmd_mcp(app: App, args: str) -> Result | None:
 
 @command("/mode", "", "切換權限模式", "perm")
 async def cmd_mode(app: App, args: str) -> Result | None:
-    from ...permission.engine import MODE_LABELS, mode_table
-
     c = app.console
     want = args.strip()
     if not want:
         if can_prompt(app):
-            from ..tui_state import Choice
-
             choices = [Choice(str(i), m, MODE_LABELS[m], value=m) for i, m in enumerate(MODES, 1)]
             want = await ask(app.input_layer.ask_choice, "選擇權限模式：", choices, default=app.agent.config.mode)
             if not want:
@@ -916,8 +880,6 @@ async def cmd_mode(app: App, args: str) -> Result | None:
 
 @command("/permissions", "", "列出權限模式與 allow / ask / deny 規則", "perm", aliases=("/perm", "/rules"))
 def cmd_permissions(app: App, args: str) -> Result | None:
-    from ...permission.engine import MODE_LABELS
-
     p, c = app.agent.services.permissions, app.console
     mode = app.agent.config.mode
     c.print(f"權限模式：{mode}")
@@ -930,8 +892,6 @@ def cmd_permissions(app: App, args: str) -> Result | None:
         c.print(Text(f"「一律允許」寫入：{p.local_settings}", style="dim"))
 
 def _add_permission_rule(app: App, raw: str, target: list, label: str, key: str, source: str) -> Result:
-    from ...permission.rules import parse_rule
-
     try:
         rule = parse_rule(raw.strip(), "session")
     except ValueError as e:
@@ -963,9 +923,6 @@ def cmd_tools(app: App, args: str) -> Result | None:
 
 @command("/context", "", "上下文用量分布：各來源佔多少 token，以及專案說明檔、Skill、記憶", "info")
 def cmd_context(app: App, args: str) -> Result | None:
-    from ...context.compact import estimate_text, estimate_tokens
-    from ..views import build_context_skill_rows, context_panel, context_parts, effective_window, window_fact
-
     flags = {tok.lower() for tok in args.split()}
     show_all = bool(flags & {"--all", "-a", "--verbose", "-v"})
 
@@ -1055,9 +1012,6 @@ def cmd_agents(app: App, args: str) -> Result | None:
         open_viewer = getattr(screen, "open_activity_viewer", None)
         if callable(open_viewer) and open_viewer():
             return Result()
-        from ...runtime.agent_registry import MAIN
-        from ..views import project_shell_rows
-
         now = time.monotonic()
         reg = getattr(app.agent.services, "agent_registry", None)
         jobs_mgr = getattr(app.agent.services, "jobs", None)
@@ -1121,9 +1075,6 @@ def cmd_session(app: App, args: str) -> Result | None:
 
 @command("/trace", "", "管理本場 Execution Trace 錄製與匯出（SFT / ATIF）", "session")
 async def cmd_trace(app: App, args: str) -> Result:
-    from ...config.primitives import penna_home
-    from ...runtime.trace_export import export_trace
-
     c = app.console
     session = app.agent.scope.session
     trace = getattr(session, "trace", None)
@@ -1136,8 +1087,6 @@ async def cmd_trace(app: App, args: str) -> Result:
         else:
             c.print(Text("Execution Trace 目前未開啟", style="dim"))
         return Result()
-
-    from ..tui_state import Choice
 
     if not active:
         choices = [
@@ -1198,15 +1147,11 @@ async def cmd_trace(app: App, args: str) -> Result:
 
 @command("/trust", "", "檢視或管理本專案資料夾的信任狀態（使用者層的 trust.json）", "perm")
 async def cmd_trust(app: App, args: str) -> Result | None:
-    from ...permission.trust import TrustStore, normalize_dir, project_trust_root, scan_workspace_risks
-
     sub = args.strip().lower()
     store = TrustStore.load()
     workdir = app.agent.scope.workdir
     trust_root = project_trust_root(workdir)
     if not sub and can_prompt(app):
-        from ..tui_state import Choice
-
         trusted = store.is_trusted(workdir)
         state_label = "已信任" if trusted else "未信任"
         choices = [

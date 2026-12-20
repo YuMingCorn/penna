@@ -82,6 +82,9 @@ class _MCPBaseClient:
     async def close(self) -> None:
         raise NotImplementedError
 
+    def terminate_sync(self) -> None:
+        pass
+
     @staticmethod
     def _envelope(method: str, params: dict[str, Any] | None, rid: int | None = None) -> dict[str, Any]:
         msg: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
@@ -251,6 +254,14 @@ class MCPClient(_MCPBaseClient):
                 self._stderr_task.cancel()  # 被取消或出錯時也停掉背景讀取：之後 _proc 是 None，沒人能再停它
         await self._stop_stderr_drain()     # 先停掉背景讀取，communicate() 才能自己讀 stderr
         await _drain_after_kill(proc)
+
+    def terminate_sync(self) -> None:
+        proc = self._proc
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
 
 
 def _result_to_output(result: dict[str, Any]) -> ToolOutput:
@@ -461,6 +472,17 @@ class MCPManager:
         if st.connected and client is not None and not client.running:
             return replace(st, connected=False, error="server stopped; use /mcp reconnect")
         return st
+
+    def drop_server(self, name: str) -> None:
+        client = self.clients.pop(name, None)
+        self.statuses.pop(name, None)
+        if client is None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+            loop.create_task(client.close())
+        except RuntimeError:
+            client.terminate_sync()
 
     async def close_all(self) -> None:
         clients = list(self.clients.items())

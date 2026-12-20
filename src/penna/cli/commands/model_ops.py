@@ -14,6 +14,7 @@ from ...config.sources import (
 )
 from ...context.config import (
     CONFIG_SPECS,
+    Config,
     LOCAL_PROVIDER,
     activate_user_env_var,
     mask_api_key,
@@ -24,8 +25,48 @@ from ...context.config import (
     set_user_env_var,
     valid_env_name,
 )
-from ...context.settings import SCOPES, load_settings
+from ...context.settings import (
+    SCOPES,
+    delete_node_across_scopes,
+    find_node_route_references,
+    load_settings,
+    node_owning_scope,
+    node_owning_scopes,
+    remove_local_node,
+    rename_node_across_scopes,
+    save_local_node,
+    save_local_routing,
+)
+from ...model.classifier import PermissionClassifier
+from ...model.dialect import EngineProbe, parse_engine
+from ...model.endpoint import endpoint_key
+from ...model.pool import (
+    ModelNodeConfig,
+    ModelPool,
+    VALID_ROLES,
+    node_base_url,
+    provider_default,
+    resolve_api_key,
+)
+from ...model.providers import make_model
 from ...cli.render import data_table, section
+from ..panels.model import (
+    NodeForm,
+    PROVIDER_TEMPLATES,
+    ProviderTemplate,
+    blank_node_draft,
+    draft_from_node,
+)
+from ..panels.panel import (
+    AUTO_ROUTE_LABEL,
+    ModelNodeRow,
+    ModelsCallbacks,
+    ModelsSnapshot,
+    UNASSIGNED,
+    config_fingerprint,
+    probe_status,
+)
+from ..tui_state import Choice
 
 from .registry import (
     App,
@@ -73,8 +114,6 @@ _valid_env_name = valid_env_name
 _parse_tokens = parse_token_count
 
 def parse_model_add(tokens: list[str]) -> tuple[list[str], dict, str]:
-    from ...model.dialect import parse_engine
-
     flags = {"--key-env": "api_key_env", "--api-key": "api_key", "--ctx": "context_tokens", "--engine": "engine",
              "--timeout": "timeout_s", "--provider": "provider"}
     positional: list[str] = []
@@ -140,8 +179,6 @@ CLASSIFIER_DISABLED_JUDGES_REASON = "auto 模式：llm_judges_enabled 未啟用�
 CLASSIFIER_UNAVAILABLE_ROUTE_REASON = "auto 模式：未設定或無可用的分類器路由，改回詢問"
 
 def _classifier_timeout(app: App) -> float:
-    from ...context.config import Config
-
     val = getattr(app.cfg, "classifier_timeout", None)
     if val is None:
         val = getattr(getattr(app.agent, "config", None), "classifier_timeout", None)
@@ -161,9 +198,6 @@ def resolve_classifier_model(pool: Any, cfg: Any, *, rep_cfg: Any = None) -> Any
     lead_model = pool.for_role("lead")
     lead_name = getattr(lead_model, "name", "") or (getattr(cfg, "model", "") if cfg is not None else "")
     if legacy and legacy != lead_name:
-        from ...model.endpoint import endpoint_key
-        from ...model.providers import make_model
-
         base_lead = getattr(lead_model, "base", lead_model)
         target_base_url = getattr(base_lead, "base_url", "") or (getattr(cfg, "base_url", "") if cfg is not None else "")
         target_key = endpoint_key(target_base_url)
@@ -204,8 +238,6 @@ def model_setting_value(node_name: str, model: Any) -> str:
 
 def sync_agent_models(app: App, reason: str = "/model") -> None:
     """同步 agent.scope.model、classifier、sidecar 與 cfg，支援從空池新增第一個節點或刪光全部節點。"""
-    from ...model.endpoint import endpoint_key
-
     pool = app.agent.services.model_pool
     perms = getattr(app.agent.services, "permissions", None)
     judges_on = bool(getattr(app.cfg, "llm_judges_enabled", False)
@@ -239,8 +271,6 @@ def sync_agent_models(app: App, reason: str = "/model") -> None:
                     perms.classifier.timeout = timeout
                     perms.classifier_disabled_reason = ""
                 else:
-                    from ...model.classifier import PermissionClassifier
-
                     perms.classifier = PermissionClassifier(clf_model, timeout=timeout, pool=pool)
                     perms.classifier.on_usage = lambda p, c: app.agent.scope.usage.root().child("classifier").call(p, c)
                     perms.classifier.activity_registry = app.agent.services.agent_registry
@@ -270,9 +300,6 @@ def sync_agent_models(app: App, reason: str = "/model") -> None:
     refresh_screen(app)
 
 def print_model_table(app: App) -> None:
-    from ...context.config import LOCAL_PROVIDER
-    from ...model.pool import VALID_ROLES
-
     pool, c = app.agent.services.model_pool, app.console
     if not pool.configs:
         c.print(Text("尚未設定任何模型節點。請輸入 /model 開啟管理面板新增節點。",
@@ -316,8 +343,6 @@ async def _probe_infos(app: App, names: list[str]) -> dict[str, Any]:
 
 async def probe_nodes(app: App, names: list[str]) -> Result:
     """/model test（或 probe）：不給名稱就探測全部節點，給了名稱只探測那幾個。"""
-    from ..panels.panel import probe_status
-
     pool, c = app.agent.services.model_pool, app.console
     if not pool.models and not names:
         c.print(Text("尚未設定任何模型節點，沒有可探測的節點。請先輸入 /model 新增節點。", style="yellow"))
@@ -412,8 +437,6 @@ def _store_node_key(app: App, ncfg: Any) -> tuple[Any, str, str]:
 async def register_node(app: App, scope: str, ncfg: Any) -> None:
     """指令列與引導式 /model add 共用：金鑰另存 ~/.penna/.env、寫進選定範圍的設定檔、加進模型池、重新綁定用到它的角色、
     印出確認並重新探測。高一層的範圍已經有同名節點時，只寫檔並說明生效的是哪一份，這次對話的模型池不動。"""
-    from ...context.settings import save_local_node
-
     pool, c = app.agent.services.model_pool, app.console
     nname = ncfg.name
     path = scope_path(app, scope)
@@ -471,8 +494,6 @@ def _forget_node_key(app: App, key_var: str) -> str:
             else f"~/.penna/.env 裡本來就沒有 {key_var}。")
 
 def remove_node(app: App, scope: str, args: list[str]) -> Result:
-    from ...context.settings import remove_local_node
-
     pool, c = app.agent.services.model_pool, app.console
     if len(args) != 1:
         c.print(Text("請指定要移除的節點名稱", style="yellow"))
@@ -517,8 +538,6 @@ _OFFICIAL_ENDPOINT = "(官方端點)"
 _ASK_ATTEMPTS = 3
 
 def _node_presets() -> tuple[Any, ...]:
-    from ..panels.model import PROVIDER_TEMPLATES, ProviderTemplate
-
     return (
         *PROVIDER_TEMPLATES,
         ProviderTemplate(
@@ -615,9 +634,6 @@ async def _ask_window(app: App) -> int:
 async def guided_model_add(app: App, scope: str) -> None:
     """不帶參數的 /model add：一步步問類型、名稱、位址、模型、層級，雲端再問金鑰的環境變數，最後問上下文視窗。
     預覽之後走和指令列同一條路新增（_register_node）。任何一步按 Esc 都會取消，什麼都不寫。"""
-    from ...model.pool import ModelNodeConfig, node_base_url, provider_default
-    from ..tui_state import Choice
-
     c, layer = app.console, app.input_layer
     pool = app.agent.services.model_pool
     c.print(Text("新增模型節點：每一步按 Enter 套用預設值，按 Esc 取消。", style="dim"))
@@ -672,8 +688,6 @@ async def guided_model_add(app: App, scope: str) -> None:
 async def panel_model_add(app: App, scope: str, edit: str = "") -> bool:
     """互動的 /model add：統一開啟 NodeForm（全螢幕與行內 TTY 皆可）。開不了面板就回傳 False，改走逐步提問。
     edit 是既有節點的名稱時，預填該節點設定進入編輯模式。"""
-    from ..panels.model import NodeForm, blank_node_draft, draft_from_node
-
     opener = getattr(app.input_layer, "open_panel", None)
     if opener is None:
         return False
@@ -717,10 +731,6 @@ def _scope_paths_map(app: App) -> dict[str, Path]:
     return {s: scope_path(app, s) for s in SCOPES}
 
 def _models_snapshot(app: App) -> Any:
-    from ...context.settings import node_owning_scope
-    from ...model.pool import VALID_ROLES
-    from ..panels.panel import ModelNodeRow, ModelsSnapshot, probe_status
-
     pool = app.agent.services.model_pool
     scope_paths = _scope_paths_map(app)
     workdir = app.agent.scope.workdir
@@ -759,10 +769,6 @@ def _models_snapshot(app: App) -> Any:
 
 async def _probe_node_config(app: App, ncfg: Any) -> Any:
     """唯讀探測單一節點設定（絕不先修改 live ModelPool，由呼叫端驗證 generation 後才套用）。"""
-    from ...model.pool import node_base_url, resolve_api_key
-    from ...model.providers import make_model
-    from ..panels.panel import config_fingerprint
-
     pool = app.agent.services.model_pool
     existing_cfg = pool.configs.get(ncfg.name)
     existing_model = pool.models.get(ncfg.name)
@@ -796,9 +802,6 @@ async def _probe_node_config(app: App, ncfg: Any) -> Any:
 
 def _apply_node_probe(app: App, name: str, ncfg: Any, info: Any) -> None:
     """Apply a fresh probe result to live ModelPool only if the node config still matches."""
-    from ...model.dialect import EngineProbe
-    from ..panels.panel import config_fingerprint
-
     pool = app.agent.services.model_pool
     cur_cfg = pool.configs.get(name)
     if cur_cfg is None or config_fingerprint(cur_cfg) != config_fingerprint(ncfg):
@@ -824,9 +827,6 @@ def _apply_node_probe(app: App, name: str, ncfg: Any, info: Any) -> None:
 
 def _save_model_node_instant(app: App, ncfg: Any, scope: str, original_name: str = "") -> tuple[bool, str, str]:
     """Validate, atomically persist one node to `scope`, and sync live ModelPool (rollback-safe on disk failure)."""
-    from ...context.settings import rename_node_across_scopes, save_local_node
-    from ...model.pool import VALID_ROLES
-
     pool = app.agent.services.model_pool
     clean_cfg, key_err, key_warn = _store_node_key(app, ncfg)
     if key_err:
@@ -874,9 +874,6 @@ def _save_model_node_instant(app: App, ncfg: Any, scope: str, original_name: str
 
 def _inspect_model_delete(app: App, name: str) -> tuple[str, list[tuple[str, str]]]:
     """Inspect owning scope and all `(scope, role)` routes across all scopes & live pool referencing `name`."""
-    from ...context.settings import find_node_route_references, node_owning_scopes
-    from ...model.pool import VALID_ROLES
-
     scope_paths = _scope_paths_map(app)
     workdir = app.agent.scope.workdir
     owners = node_owning_scopes(name, workdir, scope_paths=scope_paths)
@@ -894,9 +891,6 @@ def _inspect_model_delete(app: App, name: str) -> tuple[str, list[tuple[str, str
 
 def _delete_model_node_instant(app: App, name: str) -> tuple[bool, str, str]:
     """Atomically delete `name` from its owning scope, sweep dangling routes across all scopes, and sync ModelPool."""
-    from ...context.settings import delete_node_across_scopes
-    from ...model.pool import ModelPool
-
     pool = app.agent.services.model_pool
     scope_paths = _scope_paths_map(app)
     workdir = app.agent.scope.workdir
@@ -941,10 +935,6 @@ CLASSIFIER_FAIL_CLOSED_REMINDER = (
 
 def _set_model_route_instant(app: App, role: str, node_name: str, scope: str) -> tuple[bool, str, str]:
     """Atomically save one Role Route to `scope` and sync live ModelPool (strict ADR 0005 fail-closed)."""
-    from ...context.settings import save_local_routing
-    from ...model.pool import VALID_ROLES
-    from ..panels.panel import AUTO_ROUTE_LABEL, UNASSIGNED
-
     if role not in VALID_ROLES:
         return False, f"未知角色 {role!r}", "red"
     pool = app.agent.services.model_pool
@@ -977,8 +967,6 @@ def _set_model_route_instant(app: App, role: str, node_name: str, scope: str) ->
     return True, f"已將 {role} 設為 {shown}（{scope}）", "green"
 
 def build_models_callbacks(app: App) -> Any:
-    from ..panels.panel import ModelsCallbacks
-
     try:
         loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
     except RuntimeError:
