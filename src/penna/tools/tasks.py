@@ -347,9 +347,8 @@ async def _update_task(store: TaskStore, args: dict[str, Any], tctx: ToolContext
             active_form=_first(args, "activeForm"), result=_first(args, "result"),
             verification_criteria=_first(args, "verification_criteria"),
             verification_evidence=_first(args, "verification_evidence"),
-            add_blocked_by=add or None, remove_blocked_by=remove or None, metadata=metadata)
-        for b in blocks:
-            store.update(b, agent=tctx.agent_name, add_blocked_by=[tid])
+            add_blocked_by=add or None, remove_blocked_by=remove or None,
+            add_blocks=blocks or None, metadata=metadata)
     except TaskError as e:
         return ToolOutput(f"Error: {e}", True)
     note = ""

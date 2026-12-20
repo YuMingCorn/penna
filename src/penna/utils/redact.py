@@ -23,6 +23,13 @@ _PASSWORD_FLAGS = [
 ]
 
 
+def _cmd_rx(cmd: str) -> str:
+    if r"\s+" in cmd:
+        exe, rest = cmd.split(r"\s+", 1)
+        return rf"(?i:(?:{exe})(?:\.exe)?\s+{rest})"
+    return rf"(?i:(?:{cmd})(?:\.exe)?)"
+
+
 @functools.cache
 def _secret_patterns() -> tuple[tuple[re.Pattern[str], str], ...]:
     return (
@@ -33,7 +40,7 @@ def _secret_patterns() -> tuple[tuple[re.Pattern[str], str], ...]:
                     r"[\"']?\s*[=:]\s*|\bauth[\"']?\s*[=:]\s*)(\"[^\"]*\"|'[^']*'|[^\s&\"';]+)"), r"\1***"),
         (re.compile(r"(?i)(--?(?:password|passwd|pass|token|api-key|secret)[= ])" + _VALUE), r"\1***"),
         # 指令名稱要在指令的位置：前面是開頭、空白、路徑或 shell 符號，後面是空白。out.zip、notes.mysql 這類檔名不算
-        *[(re.compile(rf"((?:^|(?<=[\s/\\;|&(\"'`]))(?:{cmd})(?:\.exe)?(?=\s)[^|;&\n]*?\s{flag})" + _VALUE), r"\1***")
+        *[(re.compile(rf"((?:^|(?<=[\s/\\;|&(\"'`])){_cmd_rx(cmd)}(?=\s)[^|;&\n]*?\s{flag})" + _VALUE), r"\1***")
           for cmd, flag in _PASSWORD_FLAGS],
         (re.compile(r"(?i)(\baws\s+configure\s+set\s+\S*(?:secret|token)\S*\s+)\S+"), r"\1***"),
         (re.compile(r"(?i)(/user:\S+\s+)(?!/)\S+"), r"\1***"),

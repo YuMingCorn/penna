@@ -457,10 +457,11 @@ class ProcessTree:
                 pass
 
 
-def anchored_program(program: str) -> str:
+def anchored_program(program: str, cwd: str | os.PathLike[str] | None = None) -> str:
     has_directory = "/" in program or "\\" in program
     if IS_WINDOWS and has_directory and not os.path.isabs(program):
-        return os.path.abspath(program)
+        base = os.fspath(cwd) if cwd is not None else os.getcwd()
+        return os.path.abspath(os.path.join(base, program))
     return program
 
 
@@ -476,7 +477,9 @@ async def spawn_tree(*argv: str, **kwargs: Any) -> tuple[asyncio.subprocess.Proc
     group = group_kwargs()
     if sys.platform == "win32":
         group["creationflags"] |= _CREATE_SUSPENDED
-    proc = await asyncio.create_subprocess_exec(anchored_program(argv[0]), *argv[1:], **group, **kwargs)
+    proc = await asyncio.create_subprocess_exec(
+        anchored_program(argv[0], kwargs.get("cwd")), *argv[1:], **group, **kwargs
+    )
     return _adopt(proc)
 
 

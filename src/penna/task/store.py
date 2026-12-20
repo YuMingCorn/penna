@@ -449,11 +449,34 @@ class TaskStore:
         elif status == "in_progress" or t.owner != old_owner:
             t.ownerPid, t.ownerHost = os.getpid(), socket.gethostname()
 
+    def _apply_add_blocks(
+        self,
+        task_id: str,
+        tasks: dict[str, Task],
+        add_blocks: list[str] | None,
+    ) -> list[Task]:
+        targets: list[Task] = []
+        if not add_blocks:
+            return targets
+        for raw_id in dict.fromkeys(str(b).lstrip("#") for b in add_blocks):
+            if raw_id == task_id:
+                continue
+            bid = _check_task_id(raw_id)
+            if bid not in tasks:
+                raise TaskError(f"找不到任務 #{bid}")
+            target = tasks[bid]
+            self._apply_dependency_patch(
+                target, tasks, old=target.status, status=None,
+                add_blocked_by=[task_id], remove_blocked_by=None,
+            )
+            targets.append(target)
+        return targets
+
     def update(self, task_id: str, *, agent: str = "lead", status: str | None = None, owner: str | None = None,
                subject: str | None = None, description: str | None = None, active_form: str | None = None,
                result: str | None = None, verification_criteria: str | None = None,
                verification_evidence: str | None = None, add_blocked_by: list[str] | None = None,
-               remove_blocked_by: list[str] | None = None,
+               remove_blocked_by: list[str] | None = None, add_blocks: list[str] | None = None,
                metadata: dict[str, Any] | None = None) -> tuple[Task, str]:
         """回傳 (更新後的任務, 舊狀態)。metadata 依 merge_metadata 合併（值為 None 的鍵刪除）。"""
         task_id = _check_task_id(str(task_id).lstrip("#"))
@@ -486,7 +509,10 @@ class TaskStore:
                     setattr(t, attr, val)
             if patch:
                 t.metadata = merge_metadata(t.metadata, patch)
+            block_targets = self._apply_add_blocks(task_id, tasks, add_blocks)
             self._write(t)
+            for target in block_targets:
+                self._write(target)
         self._notify()
         return t, old
 

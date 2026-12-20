@@ -85,9 +85,13 @@ def _is_checkable_schema(schema: Any) -> bool:
 
 
 def _check(schema: Any, value: Any, path: str, check_items: bool) -> tuple[Any, list[str]]:
-    if value is None or not _is_checkable_schema(schema):
+    if not _is_checkable_schema(schema):
         return value, []
     kind = schema.get("type")
+    if value is None:
+        if isinstance(kind, str) and kind in KNOWN_TYPES and kind != "null":
+            return value, [f"{path}: expected {kind}, received {_show(value)}"]
+        return value, []
     if kind is not None and not (isinstance(kind, str) and kind in KNOWN_TYPES):
         return value, []
     if kind is not None:

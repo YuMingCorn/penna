@@ -100,7 +100,11 @@ async def _web_fetch(args: dict[str, Any], ctx: ToolContext, *, timeout_s: float
     import httpx
 
     url = str(args["url"])
-    if urlparse(url).scheme.lower() not in ("http", "https"):
+    try:
+        scheme = urlparse(url).scheme.lower()
+    except ValueError as e:
+        return ToolOutput(f"Error: {e}", True)
+    if scheme not in ("http", "https"):
         return ToolOutput("Error: only http(s) URLs are supported", True)
     total_timeout = FETCH_TOTAL_TIMEOUT_S if timeout_s is None else max(0.05, float(timeout_s))
     try:
@@ -125,7 +129,7 @@ async def _web_fetch(args: dict[str, Any], ctx: ToolContext, *, timeout_s: float
                     return ToolOutput(f"Error: more than {MAX_REDIRECTS} redirects", True)
     except TimeoutError:
         return ToolOutput(f"Error: request timed out after {total_timeout:g}s", True)
-    except httpx.HTTPError as e:
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError) as e:
         return ToolOutput(f"Error: {e}", True)
     ctype = r.headers.get("content-type", "")
     if looks_binary(data):
