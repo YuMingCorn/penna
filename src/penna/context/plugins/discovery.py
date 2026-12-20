@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Collection, Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -548,12 +549,20 @@ def approved_plugin_hooks(discovery: PluginDiscoveryResult) -> list[tuple[str, d
     return out
 
 
+_MCP_NAME_SAFE_RX = re.compile(r"[^A-Za-z0-9_-]")
+
+
+def _norm_mcp_segment(name: str) -> str:
+    return _MCP_NAME_SAFE_RX.sub("_", name)
+
+
 def approved_plugin_mcp(discovery: PluginDiscoveryResult) -> dict[str, dict[str, Any]]:
-    """Return approved bundled MCP server configs keyed by `<prefix>:<server_name>`."""
+    """Return approved bundled MCP server configs keyed by `plugin_<prefix>_<server_name>`."""
     out: dict[str, dict[str, Any]] = {}
     for p in discovery.packs:
         if p.enabled and p.mcp_approved and p.mcp_servers:
+            prefix_norm = _norm_mcp_segment(p.prefix)
             for sname, cfg in p.mcp_servers.items():
                 if isinstance(cfg, dict):
-                    out[f"{p.prefix}:{sname}"] = dict(cfg)
+                    out[f"plugin_{prefix_norm}_{_norm_mcp_segment(sname)}"] = dict(cfg)
     return out

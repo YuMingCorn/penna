@@ -13,8 +13,8 @@ from ..config.modes import MODE_ALIASES, UNPROMPTED_MODES
 from ..config.rules import parse_rule
 from ..utils.file_lock import file_lock
 from ..utils.temp_files import sibling_temp
-from .config import (CONFIG_SPECS, USER_SCOPE_KEYS, activate_user_env_var, mask_api_key, mask_url_password,
-                     node_key_env_name, penna_home, project_dir, set_user_env_var)
+from .config import (CONFIG_SPECS, USER_SCOPE_KEYS, activate_user_env_var, mask_api_key, mask_extra_body,
+                     mask_url_password, node_key_env_name, penna_home, project_dir, set_user_env_var)
 from .user_file import (builtin_defaults, constant_names, generated_slots, read_baseline, read_json, record_explicit,
                         record_generated, setting_keys, slot_for_setting)
 
@@ -411,7 +411,7 @@ _read_json = read_json
 _URL_KEYS = ("base_url", "baseUrl", "url", "ip", "host")
 _KEY_KEYS = ("api_key", "apiKey", "api_key_env")
 _NAME_KEYS = ("name", "model")
-_CONFIG_ENDPOINT_KEYS = ("base_url", "api_key", "model", "provider")
+_CONFIG_ENDPOINT_KEYS = ("base_url", "api_key", "model", "provider", "extra_body")
 DETAIL_MAX_CHARS = 120
 
 
@@ -467,7 +467,11 @@ def _strip_endpoint(block: dict[str, Any], source: str, items: list[RiskItem],
         value = out.pop(key, None)
         if not value:
             continue
-        shown = "api_key（值不顯示）" if key in _KEY_KEYS else f"{key}={value}"
+        shown = (
+            "api_key（值不顯示）"
+            if key in _KEY_KEYS
+            else f"{key}={mask_extra_body(value) if key == 'extra_body' else value}"
+        )
         items.append(RiskItem("endpoint", clean_detail(shown), source))
     return out
 
@@ -1274,6 +1278,13 @@ def _require_valid_plugin_prefix(prefix: str) -> str:
     return cleaned
 
 
+def _require_valid_plugin_exec_key(key: str) -> str:
+    raw = str(key or "").strip()
+    if raw.casefold().startswith("project:"):
+        return f"project:{_require_valid_plugin_prefix(raw[len('project:'):])}"
+    return _require_valid_plugin_prefix(raw)
+
+
 def _update_user_plugin_list(
     key: str,
     prefix: str,
@@ -1281,8 +1292,9 @@ def _update_user_plugin_list(
     *,
     sort_items: bool,
     home: Path | None = None,
+    validate: Callable[[str], str] = _require_valid_plugin_prefix,
 ) -> list[str]:
-    cleaned = _require_valid_plugin_prefix(prefix)
+    cleaned = validate(prefix)
     path = penna_home(home) / "settings.json"
     result: list[str] = []
 
@@ -1333,4 +1345,11 @@ def set_plugin_disabled(prefix: str, disabled: bool, *, home: Path | None = None
 
 def set_plugin_exec_approved(prefix: str, approved: bool, *, home: Path | None = None) -> list[str]:
     """Atomically update user-scope `approvedPluginExec` in `~/.penna/settings.json` (ADR 0013)."""
-    return _update_user_plugin_list("approvedPluginExec", prefix, approved, sort_items=False, home=home)
+    return _update_user_plugin_list(
+        "approvedPluginExec",
+        prefix,
+        approved,
+        sort_items=False,
+        home=home,
+        validate=_require_valid_plugin_exec_key,
+    )

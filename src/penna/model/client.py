@@ -985,6 +985,7 @@ class OpenAIModel:
     async def _read(self, resp: httpx.Response) -> AsyncIterator[Event]:
         splitter = ThinkSplitter()
         seen: dict[int, str] = {}
+        seen_names: dict[int, str] = {}
         text_buf: list[str] = []
         detector = RepetitionDetector(self.repetition_config)
         alert: RepetitionAlert | None = None
@@ -1002,7 +1003,7 @@ class OpenAIModel:
             if (isinstance(timings, dict) and isinstance(timings.get("cache_n"), int)
                     and not isinstance(timings.get("cache_n"), bool)):
                 cache_n = timings["cache_n"]
-            pending, chunk_finish = _parse_choice_delta(chunk, splitter, seen, text_buf)
+            pending, chunk_finish = _parse_choice_delta(chunk, splitter, seen, text_buf, seen_names)
             if chunk_finish:
                 finish_reason = chunk_finish
             for event in pending:
@@ -1070,7 +1071,11 @@ def _build_usage_event(usage: dict[str, Any], cache_n: int | None) -> Event:
                        sum_total=False)
 
 
-def _parse_tool_call_deltas(raw_tool_calls: Any, seen: dict[int, str]) -> list[Event]:
+def _parse_tool_call_deltas(
+    raw_tool_calls: Any,
+    seen: dict[int, str],
+    seen_names: dict[int, str] | None = None,
+) -> list[Event]:
     if raw_tool_calls is None:
         return []
     if not isinstance(raw_tool_calls, list):
@@ -1082,7 +1087,6 @@ def _parse_tool_call_deltas(raw_tool_calls: Any, seen: dict[int, str]) -> list[E
         raw_idx = tc.get("index")
         if raw_idx is not None and (not isinstance(raw_idx, int) or isinstance(raw_idx, bool) or raw_idx < 0):
             raise ModelHTTPError(0, "Invalid SSE tool_call delta: 'index' must be a non-negative integer")
-        idx = raw_idx if raw_idx is not None else len(seen)
         raw_id = tc.get("id")
         if raw_id is not None and not isinstance(raw_id, str):
             raise ModelHTTPError(0, "Invalid SSE tool_call delta: 'id' must be a string")
@@ -1095,11 +1099,27 @@ def _parse_tool_call_deltas(raw_tool_calls: Any, seen: dict[int, str]) -> list[E
         raw_args = fn.get("arguments")
         if raw_args is not None and not isinstance(raw_args, str):
             raise ModelHTTPError(0, "Invalid SSE tool_call delta: 'function.arguments' must be a string")
+        if raw_idx is not None:
+            idx = raw_idx
+        elif seen and not raw_id and not raw_name:
+            idx = next(reversed(seen))
+        else:
+            idx = (max(seen) + 1) if seen else 0
+        extra = tc.get("extra_content")
+        extra_dict = extra if isinstance(extra, dict) else None
         if idx not in seen:
             seen[idx] = raw_id or f"call_{uuid.uuid4().hex[:12]}"
-            extra = tc.get("extra_content")
-            events.append(ToolCallStart(index=idx, id=seen[idx], name=raw_name or "",
-                                        extra_content=extra if isinstance(extra, dict) else None))
+            if seen_names is not None:
+                seen_names[idx] = raw_name or ""
+            events.append(ToolCallStart(index=idx, id=seen[idx], name=raw_name or "", extra_content=extra_dict))
+        elif raw_name:
+            if seen_names is None:
+                events.append(ToolCallStart(index=idx, id=seen[idx], name=raw_name, extra_content=extra_dict))
+            else:
+                prev_name = seen_names.get(idx, "")
+                if not prev_name or raw_name != prev_name:
+                    seen_names[idx] = (prev_name + raw_name) if prev_name else raw_name
+                    events.append(ToolCallStart(index=idx, id=seen[idx], name=raw_name, extra_content=extra_dict))
         if raw_args:
             events.append(ToolCallArgsDelta(index=idx, text=raw_args))
     return events
@@ -1110,6 +1130,7 @@ def _parse_choice_delta(
     splitter: ThinkSplitter,
     seen: dict[int, str],
     text_buf: list[str],
+    seen_names: dict[int, str] | None = None,
 ) -> tuple[list[Event], str]:
     raw_choices = chunk.get("choices")
     if raw_choices is not None and not isinstance(raw_choices, list):
@@ -1136,7 +1157,7 @@ def _parse_choice_delta(
                 if not seen:
                     text_buf.append(text)
                 pending.append(TextDelta(text=text))
-    pending.extend(_parse_tool_call_deltas(delta.get("tool_calls"), seen))
+    pending.extend(_parse_tool_call_deltas(delta.get("tool_calls"), seen, seen_names))
     return pending, finish_reason
 
 

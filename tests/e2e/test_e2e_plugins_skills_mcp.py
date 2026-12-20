@@ -662,7 +662,7 @@ def test_plugin_bundled_mcp_gated_by_approved_plugin_exec(tmp_path: Path, approv
     )
     if approved:
         _user_settings(home, {"approvedPluginExec": ["mcppack"]})
-        tool_name = "mcp__mcppack:demo__lookup"
+        tool_name = "mcp__plugin_mcppack_demo__lookup"
         script = [
             use("ToolSearch", {"query": f"select:{tool_name}"}),
             use(tool_name, {"key": "owl"}),
@@ -676,10 +676,10 @@ def test_plugin_bundled_mcp_gated_by_approved_plugin_exec(tmp_path: Path, approv
     sys_prompt = message_text(server.requests[0].messages[0])
     if not approved:
         assert "skipped:mcpServers" in res.stderr
-        assert "mcp__mcppack:demo__lookup" not in sys_prompt
+        assert "mcp__plugin_mcppack_demo__lookup" not in sys_prompt
     else:
-        assert "mcp__mcppack:demo__lookup" in sys_prompt
-        called = res.tool_results("mcp__mcppack:demo__lookup")[0]
+        assert "mcp__plugin_mcppack_demo__lookup" in sys_prompt
+        called = res.tool_results("mcp__plugin_mcppack_demo__lookup")[0]
         assert not called["is_error"] and "codename:owl=SECRET-TOKEN-991" in called["content"]
 
 

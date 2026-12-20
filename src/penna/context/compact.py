@@ -1048,21 +1048,40 @@ def _denial_signature(tc: dict[str, Any], result_content: Any) -> tuple[str, str
     return name, canon_args, first_line
 
 
+def _drop_dangling_stripped_assistants(blocks: list[tuple[list[dict[str, Any]], bool]]) -> list[dict[str, Any]]:
+    """Drop stripped-to-plain assistant messages that would end the tail or create adjacent assistant messages."""
+    while True:
+        removed = False
+        for idx in range(len(blocks) - 1, -1, -1):
+            _, is_stripped = blocks[idx]
+            if not is_stripped:
+                continue
+            prev_role = blocks[idx - 1][0][-1].get("role") if idx > 0 else None
+            next_role = blocks[idx + 1][0][0].get("role") if idx + 1 < len(blocks) else None
+            if next_role is None or prev_role == "assistant" or next_role == "assistant":
+                del blocks[idx]
+                removed = True
+                break
+        if not removed:
+            break
+    return [m for block, _ in blocks for m in block]
+
+
 def strip_tail_noise(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Strip redundant [already in context:...] dedup-stub pairs and repeated identical permission-denial pairs
     from a kept compaction tail while preserving strict assistant.tool_calls <-> tool pairing and never introducing
-    adjacent user messages."""
+    adjacent user messages, adjacent assistant messages, or a dangling assistant message at the end."""
     if not messages:
         return []
     seen_denials: set[tuple[str, str, str]] = set()
-    kept_blocks: list[list[dict[str, Any]]] = []
+    kept_blocks: list[tuple[list[dict[str, Any]], bool]] = []
     i = 0
     n = len(messages)
     while i < n:
         msg = messages[i]
         raw_calls = msg.get("tool_calls") if msg.get("role") == "assistant" else None
         if not raw_calls:
-            kept_blocks.append([dict(msg)])
+            kept_blocks.append(([dict(msg)], False))
             i += 1
             continue
         call_ids = [str(tc.get("id") or "") for tc in raw_calls]
@@ -1073,7 +1092,7 @@ def strip_tail_noise(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
             or any(m.get("role") != "tool" for m in following)
             or [str(m.get("tool_call_id") or "") for m in following] != call_ids
         ):
-            kept_blocks.append([dict(msg)])
+            kept_blocks.append(([dict(msg)], False))
             i += 1
             continue
 
@@ -1092,20 +1111,20 @@ def strip_tail_noise(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
             kept_tools.append(dict(tool_msg))
 
         if kept_calls:
-            kept_blocks.append([{**msg, "tool_calls": kept_calls}, *kept_tools])
+            kept_blocks.append(([{**msg, "tool_calls": kept_calls}, *kept_tools], False))
         else:
             has_text = bool(content_text(msg.get("content")).strip())
             if has_text:
                 plain = {k: v for k, v in msg.items() if k != "tool_calls"}
-                kept_blocks.append([plain])
+                kept_blocks.append(([plain], True))
             else:
-                prev_is_user = bool(kept_blocks) and kept_blocks[-1][-1].get("role") == "user"
+                prev_is_user = bool(kept_blocks) and kept_blocks[-1][0][-1].get("role") == "user"
                 next_is_user = end < n and messages[end].get("role") == "user"
                 if prev_is_user and next_is_user:
-                    kept_blocks.append([dict(msg), *(dict(t) for t in following)])
+                    kept_blocks.append(([dict(msg), *(dict(t) for t in following)], False))
         i = end
 
-    return [m for block in kept_blocks for m in block]
+    return _drop_dangling_stripped_assistants(kept_blocks)
 
 
 

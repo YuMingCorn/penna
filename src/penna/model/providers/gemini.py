@@ -26,7 +26,7 @@ import httpx
 
 from ...utils.events import Event, Notice, StreamDone, TextDelta, ThinkingDelta, ToolCallArgsDelta, ToolCallStart
 from ..client import ModelHTTPError, sse_chunks as _sse_chunks, repair_tool_json, safe_token_count, usage_event
-from ..sampling import Sampling
+from ..sampling import Sampling, sanitize_extra_body
 from .base import ProviderModel, content_text, image_url_of, merge_dict, parse_data_url, system_text
 
 GEMINI3_EFFORT_LEVELS: tuple[str, ...] = ("minimal", "low", "medium", "high")
@@ -228,8 +228,9 @@ class GeminiModel(ProviderModel):
         if declarations:
             body["tools"] = [{"functionDeclarations": declarations}]
         body["generationConfig"] = self._generation_config(sampling)
-        if sampling.extra_body:
-            body = merge_dict(body, sampling.extra_body, drop_none=True, strip_none=True)
+        safe_extra = sanitize_extra_body(sampling.extra_body)
+        if safe_extra:
+            body = merge_dict(body, safe_extra, drop_none=True, strip_none=True)
         return body
 
     def _generation_config(self, s: Sampling) -> dict[str, Any]:
@@ -372,9 +373,11 @@ class GeminiModel(ProviderModel):
             )
         if failure:
             raise ModelHTTPError(0, failure)
+        if not finish:
+            raise ModelHTTPError(0, "Gemini 的串流在收到 finishReason 之前就中斷了，回應不完整（連線被切斷）。")
         if finish in _TRUNCATED:
             yield StreamDone(finish_reason="max_tokens")   # 摘要請求靠它知道回覆被截斷（主迴圈只認 length，不會重複提示）
             yield Notice(text=f"Gemini 的輸出達到長度上限（finishReason={finish}），回答可能被截斷。"
                               "思考用掉的 token 也算在上限內。")
-        elif finish:
+        else:
             yield StreamDone(finish_reason=finish)

@@ -1057,53 +1057,74 @@ async def _run_subagent(max_turns: int, active_defs: AgentDefs, args: dict[str, 
             f"(max_total_subagents {cfg.max_total_subagents}); do the remaining work yourself",
             True,
         )
-    adef, mode, background, bg_limit = plan.adef, plan.mode, plan.background, plan.bg_limit
-    agent_type = adef.name if adef is not None else GENERAL
-    title = agent_type   # 畫面與 hook 都用 agent 類型（同 Claude Code）；name 只當內部 ID
-
-    acquired = await _acquire_subagent_model(
-        parent.services.model_pool, adef, args, background=background, note=plan.note,
-    )
-    if isinstance(acquired, ToolOutput):
-        scope.run.release_subagent()
-        return acquired
-    child_model, reservation, note = acquired
+    reservation: Any = None
+    name = ""
+    handed_off = False
+    release_task_on_exit: Callable[[], None] | None = None
 
     def release_reservation() -> None:
         if reservation is not None:
             reservation.release()
 
-    if background and not runner.has_room(bg_limit):
-        await _abort_spawn(parent, tctx, release_reservation=release_reservation)
-        return bg_limit_error(runner.live_count(), bg_limit)
+    try:
+        adef, mode, background, bg_limit = plan.adef, plan.mode, plan.background, plan.bg_limit
+        agent_type = adef.name if adef is not None else GENERAL
+        title = agent_type   # 畫面與 hook 都用 agent 類型（同 Claude Code）；name 只當內部 ID
 
-    name = next_subagent_id(parent)
-    wt_prepared = await _prepare_subagent_worktree(
-        parent, tctx, name=name, iso_mode=plan.iso_mode,
-        worktree_disallowed=plan.worktree_disallowed, note=note,
-    )
-    if isinstance(wt_prepared, ToolOutput):
-        await _abort_spawn(parent, tctx, release_reservation=release_reservation, name=name)
-        return wt_prepared
-    wt_mgr, wt, wt_id, note = wt_prepared
+        acquired = await _acquire_subagent_model(
+            parent.services.model_pool, adef, args, background=background, note=plan.note,
+        )
+        if isinstance(acquired, ToolOutput):
+            handed_off = True
+            scope.run.release_subagent()
+            return acquired
+        child_model, reservation, note = acquired
 
-    if background and not runner.has_room(bg_limit):
-        await _abort_spawn(parent, tctx, release_reservation=release_reservation, name=name, wt_mgr=wt_mgr, wt=wt, wt_id=wt_id)
-        return bg_limit_error(runner.live_count(), bg_limit)
+        if background and not runner.has_room(bg_limit):
+            handed_off = True
+            await _abort_spawn(parent, tctx, release_reservation=release_reservation)
+            return bg_limit_error(runner.live_count(), bg_limit)
 
-    bound = _bind_subagent_task(parent, plan.bound_task, name=name, mode=mode, prompt=plan.prompt, note=note)
-    if isinstance(bound, ToolOutput):
-        await _abort_spawn(parent, tctx, release_reservation=release_reservation, name=name, wt_mgr=wt_mgr, wt=wt, wt_id=wt_id)
-        return bound
-    effective_prompt, note, release_task_on_exit = bound
+        name = next_subagent_id(parent)
+        wt_prepared = await _prepare_subagent_worktree(
+            parent, tctx, name=name, iso_mode=plan.iso_mode,
+            worktree_disallowed=plan.worktree_disallowed, note=note,
+        )
+        if isinstance(wt_prepared, ToolOutput):
+            handed_off = True
+            await _abort_spawn(parent, tctx, release_reservation=release_reservation, name=name)
+            return wt_prepared
+        wt_mgr, wt, wt_id, note = wt_prepared
 
-    run_ctx = _build_subagent_run(
-        parent=parent, tctx=tctx, child_model=child_model, reservation=reservation,
-        plan=plan, name=name, title=title, agent_type=agent_type,
-        effective_prompt=effective_prompt, note=note, wt=wt, wt_id=wt_id, wt_mgr=wt_mgr,
-        max_turns=max_turns, release_reservation=release_reservation,
-        release_task_on_exit=release_task_on_exit,
-    )
+        if background and not runner.has_room(bg_limit):
+            handed_off = True
+            await _abort_spawn(parent, tctx, release_reservation=release_reservation, name=name, wt_mgr=wt_mgr, wt=wt, wt_id=wt_id)
+            return bg_limit_error(runner.live_count(), bg_limit)
+
+        bound = _bind_subagent_task(parent, plan.bound_task, name=name, mode=mode, prompt=plan.prompt, note=note)
+        if isinstance(bound, ToolOutput):
+            handed_off = True
+            await _abort_spawn(parent, tctx, release_reservation=release_reservation, name=name, wt_mgr=wt_mgr, wt=wt, wt_id=wt_id)
+            return bound
+        effective_prompt, note, release_task_on_exit = bound
+
+        run_ctx = _build_subagent_run(
+            parent=parent, tctx=tctx, child_model=child_model, reservation=reservation,
+            plan=plan, name=name, title=title, agent_type=agent_type,
+            effective_prompt=effective_prompt, note=note, wt=wt, wt_id=wt_id, wt_mgr=wt_mgr,
+            max_turns=max_turns, release_reservation=release_reservation,
+            release_task_on_exit=release_task_on_exit,
+        )
+        handed_off = True
+    except BaseException:
+        if not handed_off:
+            release_reservation()
+            scope.run.release_subagent()
+            if name:
+                release_subagent_id(parent, name)
+            if release_task_on_exit is not None:
+                release_task_on_exit()
+        raise
     if background:
         return await _launch_background_subagent(run_ctx)
     return await _run_foreground_subagent(run_ctx)

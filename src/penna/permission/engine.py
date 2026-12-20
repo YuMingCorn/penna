@@ -1660,9 +1660,12 @@ class PermissionEngine:
         return Decision("ask", f"工具 {tool.name} 沒有對應規則", "default")
 
     def _suggest_web_rules(self, at: CheckScope, tool: Tool, args: dict[str, Any]) -> list[Rule]:
+        host = self._host(tool, args)
+        if not host:
+            return []
         if tool.kind == "browser" and self._target(at, tool, args) is not None and not self._inside(at, tool, args):
             return []
-        return [Rule(tool.name, f"domain:{self._host(tool, args)}")]
+        return [Rule(tool.name, f"domain:{host}")]
 
     def suggest_rules(self, at: CheckScope, tool: Tool, args: dict[str, Any]) -> list[Rule]:
         if self._guarded(at, tool, args):
@@ -1707,7 +1710,7 @@ class PermissionEngine:
                 if rule not in rules:
                     rules.append(rule)
             return rules
-        if tool.kind in ("web", "browser") and self._host(tool, args):
+        if tool.kind in ("web", "browser"):
             return self._suggest_web_rules(at, tool, args)
         if tool.kind == "edit":
             source = self._read_source(tool, args)
@@ -1731,8 +1734,8 @@ class PermissionEngine:
 
     def remember(self, at: CheckScope, tool: Tool, args: dict[str, Any]) -> list[Rule]:
         rules = [replace(r, source="session") for r in self.suggest_rules(at, tool, args)]
-        if not rules and (tool.kind in NO_ALWAYS_KINDS or tool.kind == "read"):
-            return []  # read 沒有建議規則只會是 UNC：退回整個 Read 會放行到處的讀取
+        if not rules and (tool.kind in NO_ALWAYS_KINDS or tool.kind in ("read", "web", "browser")):
+            return []  # read 沒有建議規則只會是 UNC；web/browser 無主機或工作區外時不退回整個工具
         if not rules and (tool.kind == "edit" or self._guarded(at, tool, args)):
             return []
         if not rules:

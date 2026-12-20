@@ -1063,12 +1063,19 @@ class TurnRunner:
             if e.text:
                 turn.thinking.append(e.text)
         elif isinstance(e, ev.ToolCallStart):
-            for k in sorted(turn.calls):
-                if k < e.index:
-                    c = turn.calls[k]
-                    turn.executor.maybe_launch(k, c.id, c.name, c.raw_args)
-            turn.calls[e.index] = _StreamingToolCallState(e.id, e.name, "", extra_content=e.extra_content,
-                                                          index=e.index)
+            existing = turn.calls.get(e.index)
+            if existing is not None and existing.id == e.id:
+                if e.name:
+                    existing.name = (existing.name + e.name) if existing.name and e.name != existing.name else e.name
+                if e.extra_content is not None and existing.extra_content is None:
+                    existing.extra_content = e.extra_content
+            else:
+                for k in sorted(turn.calls):
+                    if k < e.index:
+                        c = turn.calls[k]
+                        turn.executor.maybe_launch(k, c.id, c.name, c.raw_args)
+                turn.calls[e.index] = _StreamingToolCallState(e.id, e.name, "", extra_content=e.extra_content,
+                                                              index=e.index)
         elif isinstance(e, ev.ToolCallArgsDelta):
             if e.index in turn.calls:
                 call = turn.calls[e.index]

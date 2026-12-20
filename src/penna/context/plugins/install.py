@@ -248,10 +248,7 @@ def set_plugin_exec_approved(prefix: str, approved: bool, *, home: Path | None =
     """Approve or revoke bundled hooks/MCP execution for a Plugin Pack in user settings."""
     from ..settings import set_plugin_exec_approved as _set_exec_approved
 
-    cleaned = str(prefix or "").strip()
-    if not valid_plugin_prefix(cleaned):
-        raise ValueError(f"Invalid plugin prefix: {prefix!r}")
-    return _set_exec_approved(cleaned, approved, home=home)
+    return _set_exec_approved(prefix, approved, home=home)
 
 
 def remove_plugin_pack(prefix: str, plugins_dir: Path, *, home: Path | None = None) -> bool:

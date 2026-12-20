@@ -725,9 +725,19 @@ async def trace_stream(trace: Trace, stream: AsyncIterator[Any], *, agent: str, 
             elif isinstance(e, ev.StreamDone):
                 finish = e.finish_reason
             elif isinstance(e, ev.ToolCallStart):
-                tool_calls += 1
-                calls[e.index] = {"id": e.id, "type": "function", "function": {"name": e.name, "arguments": ""},
-                                  **({"extra_content": e.extra_content} if e.extra_content else {})}
+                prev_call = calls.get(e.index)
+                if prev_call is not None and prev_call.get("id") == e.id:
+                    if e.name:
+                        cur_name = str(prev_call["function"].get("name") or "")
+                        prev_call["function"]["name"] = (
+                            (cur_name + e.name) if cur_name and e.name != cur_name else e.name
+                        )
+                    if e.extra_content and "extra_content" not in prev_call:
+                        prev_call["extra_content"] = e.extra_content
+                else:
+                    tool_calls += 1
+                    calls[e.index] = {"id": e.id, "type": "function", "function": {"name": e.name, "arguments": ""},
+                                      **({"extra_content": e.extra_content} if e.extra_content else {})}
             yield e
     except BaseException as e:
         error = scrub_error_text(f"{type(e).__name__}: {e}")

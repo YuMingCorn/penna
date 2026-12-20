@@ -371,6 +371,28 @@ class WindowTooSmallError(ShardFailed):
     """Raised when even an indivisible summary unit exceeds the target model's effective context window."""
 
 
+def _atomic_message_units(messages: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+    """Group each assistant tool_calls message with its following tool results into an indivisible unit."""
+    units: list[list[dict[str, Any]]] = []
+    i = 0
+    n = len(messages)
+    while i < n:
+        msg = messages[i]
+        if msg.get("role") == "assistant" and msg.get("tool_calls"):
+            end = i + 1
+            while end < n and messages[end].get("role") == "tool":
+                end += 1
+            units.append(messages[i:end])
+            i = end
+        elif msg.get("role") == "tool" and units:
+            units[-1].append(msg)
+            i += 1
+        else:
+            units.append([msg])
+            i += 1
+    return units
+
+
 def adapt_summary_messages(messages: list[dict[str, Any]], max_tokens: int) -> list[dict[str, Any]] | None:
     """Adapt conversation messages to fit a target summary window; return None if an indivisible unit still overflows."""
     if max_tokens <= 0:
@@ -383,25 +405,29 @@ def adapt_summary_messages(messages: list[dict[str, Any]], max_tokens: int) -> l
     shrunk = shrink_for_summary(messages, max_tokens)
     if estimate_tokens(shrunk) <= max_tokens:
         return shrunk
-    if len(shrunk) > 1:
-        kept_rev: list[dict[str, Any]] = []
+    units = _atomic_message_units(shrunk)
+    if len(units) > 1:
+        kept_units_rev: list[list[dict[str, Any]]] = []
         note_budget = 60
         used = 0
-        for msg in reversed(shrunk):
-            cost = estimate_tokens([msg])
+        for unit in reversed(units):
+            cost = estimate_tokens(unit)
             if used + cost + note_budget > max_tokens:
                 break
-            kept_rev.append(msg)
+            kept_units_rev.append(unit)
             used += cost
-        if kept_rev:
-            kept_rev.reverse()
-            omitted = len(shrunk) - len(kept_rev)
+        while kept_units_rev and kept_units_rev[-1][0].get("role") == "tool":
+            kept_units_rev.pop()
+        if kept_units_rev:
+            kept_units_rev.reverse()
+            kept = [msg for unit in kept_units_rev for msg in unit]
+            omitted = len(shrunk) - len(kept)
             note = {"role": "user", "content": f"[較早的 {omitted} 則訊息因目標視窗較小省略，僅保留近期片段供摘要]"}
-            candidate = [note, *kept_rev] if omitted > 0 else kept_rev
+            candidate = [note, *kept] if omitted > 0 else kept
             if estimate_tokens(candidate) <= max_tokens:
                 return candidate
-            if estimate_tokens(kept_rev) <= max_tokens:
-                return kept_rev
+            if estimate_tokens(kept) <= max_tokens:
+                return kept
     return None
 
 

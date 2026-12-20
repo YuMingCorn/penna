@@ -8,6 +8,22 @@ from ..config.specs import SAMPLING_SPECS
 STANDARD_FIELDS = ("temperature", "top_p", "presence_penalty", "max_tokens", "seed")
 SERVER_FIELDS = ("top_k", "min_p", "repetition_penalty")
 SAMPLING_KEYS = STANDARD_FIELDS + SERVER_FIELDS + ("extra_body", "effort")
+RESERVED_BODY_KEYS: frozenset[str] = frozenset({
+    "model",
+    "messages",
+    "system",
+    "instructions",
+    "systemInstruction",
+    "stream",
+    "tools",
+})
+
+
+def sanitize_extra_body(extra_body: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Return a copy of extra_body with reserved core control keys removed."""
+    if not extra_body:
+        return {}
+    return {k: v for k, v in extra_body.items() if k not in RESERVED_BODY_KEYS}
 
 
 @dataclass(frozen=True)
@@ -31,7 +47,7 @@ class Sampling:
 
     def request_body(self) -> dict[str, Any]:
         body = {k: getattr(self, k) for k in STANDARD_FIELDS + SERVER_FIELDS if getattr(self, k) is not None}
-        return {**body, **(self.extra_body or {})}
+        return {**body, **sanitize_extra_body(self.extra_body)}
 
     def to_dict(self) -> dict[str, Any]:
         return {f.name: getattr(self, f.name) for f in fields(self) if getattr(self, f.name) is not None}

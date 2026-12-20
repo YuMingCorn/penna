@@ -534,7 +534,9 @@ def _entry_field(entry: dict[str, Any], field: str) -> bool:
 
 def _is_failover_error(exc: BaseException) -> bool:
     status = getattr(exc, "status_code", None)
-    if status in (500, 502, 503, 504):
+    if status in (500, 502, 503, 504, 529):
+        return True
+    if isinstance(exc, ModelHTTPError) and status == 0:
         return True
     if isinstance(exc, (httpx.RemoteProtocolError, httpx.ReadError)):   # 串流中途對方斷線或連線被重設
         return True
@@ -1426,6 +1428,12 @@ class ModelPool:
                     provider=provider,
                 )
             )
+        if "default" not in target_nodes and "default" not in raw_nodes and cfg is not None:
+            url_explicit, cloud_explicit = _endpoint_cli_or_env(cfg)
+            if url_explicit or cloud_explicit:
+                cand = default_node_config(settings, cfg, parse_errors, parse_notes)
+                if cand.provider != LOCAL_PROVIDER or bool(cand.base_url):
+                    target_nodes["default"] = self._normalize_node_config(cand)
         return target_nodes, parse_errors, parse_notes
 
     def _sync_reload_nodes(self, target_nodes: dict[str, ModelNodeConfig]) -> list[str]:

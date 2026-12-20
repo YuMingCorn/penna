@@ -37,7 +37,7 @@ import httpx
 from ...utils.redact import scrub_error_text
 from ...utils.events import Event, TextDelta, ThinkingDelta, ToolCallArgsDelta, ToolCallStart
 from ..client import ModelHTTPError, sse_chunks as _sse_chunks, usage_event
-from ..sampling import Sampling
+from ..sampling import Sampling, sanitize_extra_body
 from .base import ProviderModel, content_text, image_url_of, merge_dict, system_text
 
 EXTRA_KEY = "openai"       # 附在 tool call 的 extra_content 底下的鍵
@@ -85,8 +85,9 @@ class CodexModel(ProviderModel):
             body["top_p"] = sampling.top_p
         if sampling.effort and sampling.effort in self.effort_levels():
             body["reasoning"]["effort"] = sampling.effort
-        if sampling.extra_body:
-            body = merge_dict(body, sampling.extra_body, drop_none=True)
+        safe_extra = sanitize_extra_body(sampling.extra_body)
+        if safe_extra:
+            body = merge_dict(body, safe_extra, drop_none=True)
         return body
 
     async def parse_stream(self, resp: httpx.Response) -> AsyncIterator[Event]:

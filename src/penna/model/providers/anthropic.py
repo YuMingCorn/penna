@@ -25,7 +25,7 @@ import httpx
 from ...utils.events import Event, Notice, StreamDone, TextDelta, ThinkingDelta, ToolCallArgsDelta, ToolCallStart, Usage
 from ...utils.json_text import loads_untrusted
 from ..client import ModelHTTPError, RetryCallback, RetryStatus, emit_retry_status, repair_tool_json
-from ..sampling import Sampling
+from ..sampling import Sampling, sanitize_extra_body
 from .base import ProviderModel, content_text, image_url_of, merge_dict, parse_data_url, system_text
 
 _THINKING_KINDS = ("thinking", "redacted_thinking")
@@ -86,24 +86,31 @@ def _limits(model: str) -> tuple[int, int] | None:
 
 
 class _Ids:
-    """tool_use 的 id 只能是英數、底線、連字號；別家（或本機模型）留下的 id 可能不合。
-    同一個原始 id 永遠對到同一個結果（tool_use 與 tool_result 才對得上）；不同的原始 id 消毒後撞名就加序號。"""
+    """tool_use 的 id 只能是英數、底線、連字號且全請求唯一；別家（或本機模型）可能在多輪重用相同的 id（例如每輪都是 call_0）。
+    每次出現 tool_use（allocate）都發一個全請求唯一的 id，並放進該 raw id 的 FIFO 佇列；
+    對應的 tool_result（resolve）依序從佇列取出，確保多輪同名 id 的 tool_use 與 tool_result 一對一對上。"""
 
     def __init__(self) -> None:
-        self.by_raw: dict[str, str] = {}
+        self.queues: dict[str, list[str]] = {}
         self.used: set[str] = set()
 
-    def __call__(self, raw: Any) -> str:
+    def allocate(self, raw: Any) -> str:
         key = str(raw or "")
-        if key not in self.by_raw:
-            base = _ID_CHARS.sub("_", key) or "toolu_unknown"
-            safe, n = base, 1
-            while safe in self.used:
-                n += 1
-                safe = f"{base}_{n}"
-            self.used.add(safe)
-            self.by_raw[key] = safe
-        return self.by_raw[key]
+        base = _ID_CHARS.sub("_", key) or "toolu_unknown"
+        safe, n = base, 1
+        while safe in self.used:
+            n += 1
+            safe = f"{base}_{n}"
+        self.used.add(safe)
+        self.queues.setdefault(key, []).append(safe)
+        return safe
+
+    def resolve(self, raw: Any) -> str:
+        key = str(raw or "")
+        queue = self.queues.get(key)
+        if queue:
+            return queue.pop(0)
+        return self.allocate(raw)
 
 
 def _block_key(block: dict[str, Any]) -> str:
@@ -198,7 +205,7 @@ def _assistant_blocks(m: dict[str, Any], stale: set[str], ids: _Ids) -> list[dic
             blocks.append({"type": "text", "text": text})
             text_pending = False
         fn = call.get("function") or {}
-        blocks.append({"type": "tool_use", "id": ids(call.get("id")), "name": str(fn.get("name") or ""),
+        blocks.append({"type": "tool_use", "id": ids.allocate(call.get("id")), "name": str(fn.get("name") or ""),
                        "input": _tool_input(fn.get("arguments"))})
     if text_pending:
         blocks.append({"type": "text", "text": text})
@@ -206,7 +213,7 @@ def _assistant_blocks(m: dict[str, Any], stale: set[str], ids: _Ids) -> list[dic
 
 
 def _tool_result_block(m: dict[str, Any], ids: _Ids) -> dict[str, Any]:
-    block: dict[str, Any] = {"type": "tool_result", "tool_use_id": ids(m.get("tool_call_id"))}
+    block: dict[str, Any] = {"type": "tool_result", "tool_use_id": ids.resolve(m.get("tool_call_id"))}
     parts = _parts(m.get("content"))
     if parts:      # 沒有內容就省略 content 欄位（API 允許空的工具結果）
         block["content"] = "".join(p["text"] for p in parts) if all(p["type"] == "text" for p in parts) else parts
@@ -470,7 +477,7 @@ class _Reader:
                 held["thinking"].append(text)
                 out.append(ThinkingDelta(text=text))
         elif kind == "signature_delta" and held["type"] == "thinking":
-            held["signature"] = str(delta.get("signature") or "")
+            held["signature"] += str(delta.get("signature") or "")
         elif kind == "input_json_delta" and held["type"] == "tool_use" and delta.get("partial_json"):
             out.append(ToolCallArgsDelta(index=held["tool"], text=str(delta["partial_json"])))
 
@@ -561,7 +568,7 @@ class AnthropicModel(ProviderModel):
         body.update(self._sampling_params(sampling))   # min_p、presence_penalty、repetition_penalty、seed 這家沒有
         if sampling.effort and sampling.effort in self.effort_levels():
             body["output_config"] = {"effort": sampling.effort}
-        for key, value in (sampling.extra_body or {}).items():
+        for key, value in sanitize_extra_body(sampling.extra_body).items():
             if key == "output_config" and isinstance(value, dict) and isinstance(body.get("output_config"), dict):
                 body["output_config"] = merge_dict(body["output_config"], value)
             else:
