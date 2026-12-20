@@ -55,14 +55,14 @@ from penna.cli.views import (
     window_fact,
 )
 from penna.config.defaults import int_constant
+from penna.config.modes import MODES, normalize_mode
 from penna.config.primitives import penna_home
+from penna.config.rules import parse_rule
 from penna.context.compact import content_text, estimate_text, estimate_tokens
 from penna.context.config import legacy_memory_hints, project_dir
 from penna.context.recap import RECAP_TITLE, build_recap, pick_models
 from penna.context.session import Session, sessions_dir
 from penna.permission.engine import MODE_LABELS, mode_table
-from penna.config.modes import MODES, normalize_mode
-from penna.config.rules import parse_rule
 from penna.permission.trust import (
     TrustStore,
     normalize_dir,

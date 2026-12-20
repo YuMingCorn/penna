@@ -25,58 +25,18 @@ if TYPE_CHECKING:
     import asyncio
 
     from rich.console import Console
-    from rich.console import Console as RichConsole
-    from rich.text import Text
 
-    from penna.cli.commands import (
-        ALIASES,
-        CLASSIFIER_DISABLED_JUDGES_REASON,
-        CLASSIFIER_UNAVAILABLE_ROUTE_REASON,
-        HANDLERS,
-        App,
-        dispatch,
-        expand_inline_skills,
-        mode_changes,
-        repetition_config,
-        resolve_classifier_model,
-        run_config_subcommand,
-        run_plugin_subcommand,
-        skill_command_prompt,
-    )
     from penna.cli.input_layer import InputRouter
-    from penna.cli.interactive import (
-        build_session_renderer,
-        create_session_router,
-        prepare_startup_memory,
-        print_startup_banner,
-        run_interactive_loop,
-        run_once,
-        setup_interactive_ui,
-        start_mcp_and_notices,
-        warn_trace_failure,
-        wire_interactive_session,
-    )
     from penna.cli.lifecycle import (
         RequestInterrupter,
-        ShutdownMode,
-        has_blocking_non_daemon_threads,
     )
-    from penna.cli.lifecycle import ShutdownState as _ShutdownState
-    from penna.cli.lifecycle import hard_exit as _hard_exit
-    from penna.cli.lifecycle import teardown_session as _teardown_session
     from penna.cli.render import (
-        JsonOutput,
         Renderer,
-        diagnostic_warning,
-        render_approval_preview,
     )
-    from penna.cli.trust_gate import ensure_workspace_trust
-    from penna.cli.views import single_slot_notice, window_warnings
     from penna.context.config import Config
     from penna.permission.trust import TrustDecision
     from penna.runtime.agent.agent import Agent
     from penna.utils import events as ev
-    from penna.utils.redact import redact
 
 
 _LAZY_IMPORTS: dict[str, tuple[str, str | None]] = {
@@ -231,6 +191,7 @@ async def _start_sandbox_proxy(agent: Agent) -> Any:
 def _load_config_and_settings(args: argparse.Namespace, console: Console, *, resolve_node: bool = True,
                                sync_user: bool = True):
     from penna.config.defaults import set_constant_overrides
+    from penna.config.modes import normalize_mode
     from penna.config.sources import describe, hidden_by_environment
     from penna.context.config import (
         LOCAL_PROVIDER,
@@ -244,7 +205,6 @@ def _load_config_and_settings(args: argparse.Namespace, console: Console, *, res
         resolve_config_settings,
     )
     from penna.model.dialect import parse_engine
-    from penna.config.modes import normalize_mode
 
     restricted = bool(getattr(args, "restricted", False))
     child_env = ChildEnv()

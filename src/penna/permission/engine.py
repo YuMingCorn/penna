@@ -18,6 +18,8 @@ if TYPE_CHECKING:
     from penna.model.classifier import ClassifierFacts
     from penna.tools.base import ToolContext
 
+from penna.config.modes import MODES as MODES
+from penna.config.modes import never_asks
 from penna.config.primitives import (
     PROJECT_DIR_NAME,
     USER_CONFIG_DIR_ENV,
@@ -25,6 +27,7 @@ from penna.config.primitives import (
     env_raw,
     user_config_dir,
 )
+from penna.config.rules import Rule, parse_rule
 from penna.context.memory.store import (
     HASH_MANIFEST_NAME,
     RESERVED_MEMORY_FILES,
@@ -57,9 +60,6 @@ from penna.permission.bash_policy import bash_spec_matches as _bash_spec_matches
 from penna.permission.bash_policy import command_name as _command_name
 from penna.permission.bash_policy import file_targets_tuple as _file_targets_tuple
 from penna.permission.bash_policy import looks_like_path as _looks_like_path
-from penna.config.modes import MODES as MODES
-from penna.config.modes import never_asks
-from penna.config.rules import Rule, parse_rule
 from penna.permission.trust import TRUST_FILE_NAME
 from penna.sandbox.sandbox import IsolationTier, SandboxStatus
 from penna.tools.base import Tool, expand_home, is_secret_env_name

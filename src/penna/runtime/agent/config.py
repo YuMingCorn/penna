@@ -18,13 +18,13 @@ from penna.config.defaults import (
     float_constant,
     int_constant,
 )
+from penna.config.modes import never_asks
 from penna.context.compact import CompactionConfig
 from penna.context.config import DEFAULT_LANGUAGE
 from penna.context.session import Session
 from penna.model.dialect import WindowFact
 from penna.model.endpoint import ResizableSemaphore
 from penna.model.pool import NoModelConfiguredError
-from penna.config.modes import never_asks
 from penna.runtime.limits import BudgetLedger, RunLimits, bounded_gather
 
 if TYPE_CHECKING:

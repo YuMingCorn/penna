@@ -44,6 +44,7 @@ from penna.config.defaults import (
     int_constant,
     set_constant_overrides,
 )
+from penna.config.modes import MODES
 from penna.config.primitives import env_str
 from penna.config.sources import (
     JSON_SOURCES,
@@ -79,7 +80,6 @@ from penna.context.settings import (
 )
 from penna.context.user_file import slot_for_setting
 from penna.model.sampling import Sampling
-from penna.config.modes import MODES
 from penna.runtime.core.loop import install_hook_runners
 
 
