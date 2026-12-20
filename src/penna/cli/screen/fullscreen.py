@@ -30,11 +30,9 @@ from prompt_toolkit.layout import (
 from prompt_toolkit.layout.controls import FormattedTextControl
 from prompt_toolkit.layout.dimension import Dimension
 from prompt_toolkit.output.color_depth import ColorDepth
-from prompt_toolkit.shortcuts import print_formatted_text
 from prompt_toolkit.widgets import SearchToolbar, TextArea
 
 from penna.cli import keymap as _keymap
-from penna.cli.editor import edit_text_in_temp_file
 from penna.cli.keymap import (
     ACTIVITY_VIEWER_LABEL,
     ESC_TIMEOUT_S,
@@ -1280,6 +1278,8 @@ class FullScreen:
         cmd = editor if editor is not None else self.editor_command
         run_fn = runner if runner is not None else self.editor_runner
         try:
+            from penna.cli.editor import edit_text_in_temp_file
+
             updated = await run_in_terminal(
                 lambda: edit_text_in_temp_file(draft, editor=cmd, runner=run_fn),
                 in_executor=True,
@@ -1560,4 +1560,6 @@ class FullScreen:
             frags.extend(line)
             frags.append(("", "\n"))
         if frags:
+            from prompt_toolkit.shortcuts import print_formatted_text
+
             print_formatted_text(FormattedText(frags), end="", output=self.output)

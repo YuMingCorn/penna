@@ -589,6 +589,7 @@ async def run_prompt_turn(
     screen: Any,
     interrupter: RequestInterrupter,
     can_use_tool: Any,
+    probe_task: asyncio.Task[Any] | None = None,
 ) -> bool:
     if agent.lead_model is None and not agent.services.model_pool.is_configured:
         console.print(Text(NO_MODEL_HINT, style="yellow"), soft_wrap=True)
@@ -599,6 +600,8 @@ async def run_prompt_turn(
             screen.invalidate_status()
 
     async def _turn() -> ev.Done | None:
+        if probe_task is not None and not probe_task.done():
+            await asyncio.shield(probe_task)
         await app.drain_background_tasks()
         return await run_once(text, agent, renderer, can_use_tool)
 
@@ -629,6 +632,7 @@ async def run_slash_command(
     screen: Any,
     interrupter: RequestInterrupter,
     can_use_tool: Any,
+    probe_task: asyncio.Task[Any] | None = None,
 ) -> tuple[bool, bool]:
     head = text.strip().split(None, 1)[0].lower() if text.strip() else ""
 
@@ -660,6 +664,7 @@ async def run_slash_command(
             screen=screen,
             interrupter=interrupter,
             can_use_tool=can_use_tool,
+            probe_task=probe_task,
         )
     return False, False
 
@@ -728,6 +733,7 @@ async def drain_held_commands(
     screen: Any,
     interrupter: RequestInterrupter,
     can_use_tool: Any,
+    probe_task: asyncio.Task[Any] | None = None,
 ) -> bool:
     next_held = next_held_provider(router)
     while (held := next_held()) is not None:
@@ -759,6 +765,7 @@ async def drain_held_commands(
                 screen=screen,
                 interrupter=interrupter,
                 can_use_tool=can_use_tool,
+                probe_task=probe_task,
             )
             if should_exit:
                 return True
@@ -782,6 +789,7 @@ async def run_interactive_loop(
     interactive_tty: bool,
     invalidate_tasks: Callable[[], None] | None,
     mark_tasks_turn_boundary: Callable[[], None] | None,
+    probe_task: asyncio.Task[Any] | None = None,
 ) -> None:
     boot.mark("ready")
     if trace is not None:
@@ -826,7 +834,7 @@ async def run_interactive_loop(
         if interactive_tty and not woken and mark_tasks_turn_boundary is not None:
             mark_tasks_turn_boundary()
         if line.startswith("/"):
-            should_exit, _ = await run_slash_command(line, can_use_tool=can_use_tool, **ctx)
+            should_exit, _ = await run_slash_command(line, can_use_tool=can_use_tool, probe_task=probe_task, **ctx)
             if should_exit:
                 break
             continue
@@ -834,9 +842,9 @@ async def run_interactive_loop(
             await run_shell_escape_command(line, **ctx)
             continue
         line = expand_line_skills(line, console=console, agent=agent)
-        if await run_prompt_turn(line, can_use_tool=can_use_tool, **ctx):
+        if await run_prompt_turn(line, can_use_tool=can_use_tool, probe_task=probe_task, **ctx):
             continue
-        if await drain_held_commands(can_use_tool=can_use_tool, **ctx):
+        if await drain_held_commands(can_use_tool=can_use_tool, probe_task=probe_task, **ctx):
             break
 
 

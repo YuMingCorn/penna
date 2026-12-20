@@ -45,26 +45,157 @@ def load_startup_env(restricted: bool) -> LoadedEnv:
     return load_env()
 
 
-def apply_startup_theme() -> None:
-    """/theme 存在 ~/.penna/settings.json 的 config.theme；PENNA_THEME 優先。全螢幕的第一幀之前就要套用，
-    所以這裡只用 json 直接讀使用者層的設定檔（load_settings 太重）。"""
+def _read_startup_theme_name() -> str:
+    """Read config.theme directly from ~/.penna/settings.json without importing penna.context.config or penna.cli.theme."""
     import json
 
-    from penna.cli.theme import startup_theme
-    from penna.context.config import penna_home
+    from penna.config.primitives import penna_home
 
-    saved: object = ""
     try:
         data = json.loads((penna_home() / "settings.json").read_text(encoding="utf-8-sig"))
         block = data.get("config") if isinstance(data, dict) else None
         saved = block.get("theme", "") if isinstance(block, dict) else ""
     except (OSError, RuntimeError, ValueError, RecursionError):
+        return ""
+    return saved if isinstance(saved, str) else ""
+
+
+def apply_startup_theme(saved: str | None = None) -> None:
+    """/theme 存在 ~/.penna/settings.json 的 config.theme；PENNA_THEME 優先。全螢幕的第一幀之前就要套用，
+    所以這裡只用 json 直接讀使用者層的設定檔（load_settings 太重）。"""
+    from penna.cli.theme import startup_theme
+
+    startup_theme(_read_startup_theme_name() if saved is None else saved)
+
+
+def _fast_is_trusted(workdir: Path) -> bool:
+    """Fast-path check against trust.json matching TrustStore.is_trusted semantics without importing trust/settings."""
+    import json
+
+    from penna.config.primitives import user_config_dir
+    from penna.utils.gitroot import project_trust_root
+
+    try:
+        data = json.loads((user_config_dir() / "trust.json").read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, RecursionError):
+        return False
+    trusted = data.get("trusted") if isinstance(data, dict) else None
+    if not isinstance(trusted, list) or not trusted:
+        return False
+    trusted_set = {x for x in trusted if isinstance(x, str) and x.strip()}
+    if not trusted_set:
+        return False
+    try:
+        norm_work = os.path.normcase(str(workdir.expanduser().resolve())).replace("\\", "/")
+        if norm_work in trusted_set:
+            return True
+        norm_root = os.path.normcase(str(project_trust_root(workdir))).replace("\\", "/")
+        return norm_root in trusted_set
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def _dotenv_may_set_agent_tui(workdir: Path, restricted: bool) -> bool:
+    """Conservatively check if any candidate .env file mentions AGENT_TUI so env loading can safely defer past Frame 1."""
+    from pathlib import Path as _Path
+
+    from penna.config.primitives import user_env_path
+
+    candidates: list[Path] = []
+    if not restricted:
+        try:
+            start = workdir.resolve()
+            for folder in (start, *start.parents):
+                env_file = folder / ".env"
+                if env_file.is_file():
+                    candidates.append(env_file)
+                    break
+        except (OSError, RuntimeError, ValueError):
+            return True
+    try:
+        candidates.append(user_env_path())
+    except (OSError, RuntimeError, ValueError):
+        return True
+    try:
+        candidates.append(_Path(__file__).resolve().parents[1] / ".env")
+    except (OSError, RuntimeError, ValueError):
+        return True
+    for path in candidates:
+        try:
+            if path.is_file() and b"AGENT_TUI" in path.read_bytes().upper():
+                return True
+        except OSError:
+            return True
+    return False
+
+
+_EARLY_THEME_RGB: dict[str, tuple[str, str]] = {
+    "nebula": ("51;65;85", "148;163;184"),
+    "sunset": ("74;44;34", "168;162;158"),
+    "forest": ("30;58;54", "153;180;173"),
+    "sakura": ("74;39;65", "180;161;184"),
+}
+
+
+def _stdout_supports_vt() -> bool:
+    if sys.platform != "win32":
+        return env_raw("TERM").strip().lower() != "dumb"
+    try:
+        import ctypes
+        import msvcrt
+
+        handle = msvcrt.get_osfhandle(sys.stdout.fileno())
+        mode = ctypes.c_uint32()
+        ok = ctypes.windll.kernel32.GetConsoleMode(ctypes.c_void_p(handle), ctypes.byref(mode))
+        return bool(ok and (mode.value & 0x0004))
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def _emit_early_startup_frame(saved_theme: str) -> bool:
+    """Paint the initial muted alt-screen startup chrome before importing prompt_toolkit/FullScreen."""
+    if not _stdout_supports_vt():
+        return False
+    try:
+        size = os.get_terminal_size(sys.stdout.fileno())
+        cols, rows = max(20, size.columns), max(6, size.lines)
+    except (OSError, ValueError, AttributeError):
+        return False
+    theme_key = (env_raw("PENNA_THEME") or saved_theme).strip().lower()
+    rule_rgb, muted_rgb = _EARLY_THEME_RGB.get(theme_key, _EARLY_THEME_RGB["nebula"])
+    if env_raw("NO_COLOR"):
+        rule_open = muted_open = reset = ""
+    else:
+        rule_open = f"\x1b[38;2;{rule_rgb}m"
+        muted_open = f"\x1b[38;2;{muted_rgb}m"
+        reset = "\x1b[0m"
+    rule = "─" * cols
+    frame = (
+        "\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H"
+        f"\x1b[{rows - 4};1H{rule_open}{rule}{reset}"
+        f"\x1b[{rows - 3};1H{muted_open}· 啟動中… {reset}"
+        f"\x1b[{rows - 2};1H{rule_open}{rule}{reset}"
+        f"\x1b[{rows - 1};1H{muted_open}  啟動中…{reset}"
+    )
+    try:
+        sys.stdout.write(frame)
+        sys.stdout.flush()
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def _leave_early_startup_frame() -> None:
+    try:
+        sys.stdout.write("\x1b[?25h\x1b[?1049l")
+        sys.stdout.flush()
+    except (OSError, ValueError):
         pass
-    startup_theme(saved if isinstance(saved, str) else "")
 
 
 def open_screen(workdir: Path, boot: BootstrapState | None = None) -> FullScreen:
     from penna.cli.screen import FullScreen
+
     return FullScreen(workdir=workdir, defer_completion=True, boot=boot)
 
 
@@ -81,16 +212,19 @@ def _emit_launch_error(args: argparse.Namespace | None, message: str, *, stop_re
 
 
 def main(argv: list[str], *, boot: BootstrapState) -> None:
-    from penna.cli.args import parse_args, validate_cli_args
+    from penna.cli.args import default_args, parse_args, validate_cli_args
 
     args: argparse.Namespace | None = None
     try:
-        args = parse_args(argv)
+        if argv == [] or argv == ["--trust"]:
+            args = default_args(trust=(argv == ["--trust"]))
+        else:
+            args = parse_args(argv)
         if (arg_err := validate_cli_args(args)) is not None:
             code, msg, stop_reason = arg_err
             _emit_launch_error(args, msg, stop_reason=stop_reason)
             sys.exit(code)
-        apply_startup_theme()
+        saved_theme = _read_startup_theme_name()
         decision = None
         if not (args.subcommand or args.init) and wants_fullscreen(args):
             from pathlib import Path
@@ -100,7 +234,7 @@ def main(argv: list[str], *, boot: BootstrapState) -> None:
             target_workdir = Path(args.workdir or env_raw("AGENT_WORKDIR") or os.getcwd()).expanduser().resolve()
             boot.workdir = target_workdir
             env_trust = env_raw("AGENT_TRUST").strip().lower() in ("1", "true", "yes", "on")
-            if bool(args.trust) or env_trust:
+            if bool(args.trust) or env_trust or _fast_is_trusted(target_workdir):
                 args.restricted = False
             else:
                 from penna.cli.trust_gate import ensure_workspace_trust
@@ -109,22 +243,49 @@ def main(argv: list[str], *, boot: BootstrapState) -> None:
                                                   explicit_trust=False, interactive=True)
                 args.restricted = decision.restricted
             boot.mark("trust_checked")
-            loaded = load_startup_env(args.restricted)
-            args.dotenv_names, args.dotenv_project_names = loaded.names, loaded.project_dotenv_names
-            boot.mark("env_loaded")
+            defer_env = (
+                args.tui is None
+                and not env_raw("AGENT_TUI").strip()
+                and not _dotenv_may_set_agent_tui(target_workdir, args.restricted)
+            )
+            if not defer_env:
+                loaded = load_startup_env(args.restricted)
+                args.dotenv_names, args.dotenv_project_names = loaded.names, loaded.project_dotenv_names
+                boot.mark("env_loaded")
             if wants_fullscreen(args):
-                import asyncio
-
-                workdir = Path(args.workdir or env_raw("AGENT_WORKDIR") or os.getcwd()).expanduser().resolve()
+                early_alt = _emit_early_startup_frame(saved_theme)
+                if early_alt:
+                    boot.mark("early_frame")
+                handoff = [False]
                 try:
-                    rc = asyncio.run(run_fullscreen(args, boot, workdir))
+                    import asyncio
+
+                    workdir = target_workdir
+                    rc = asyncio.run(
+                        run_fullscreen(
+                            args,
+                            boot,
+                            workdir,
+                            saved_theme=saved_theme,
+                            defer_env=defer_env,
+                            early_handoff=handoff,
+                        )
+                    )
+                except BaseException:
+                    if early_alt and not handoff[0]:
+                        _leave_early_startup_frame()
+                    raise
                 finally:
                     restore_windows_console()
+                if early_alt and not handoff[0]:
+                    _leave_early_startup_frame()
                 if rc == 130:
                     from penna.cli.lifecycle import hard_exit
 
                     hard_exit(130)
                 sys.exit(rc)
+        else:
+            apply_startup_theme(saved_theme)
     except KeyboardInterrupt:
         restore_windows_console()
         from penna.cli.lifecycle import hard_exit, has_blocking_non_daemon_threads
@@ -172,10 +333,20 @@ _BACKGROUND_PRELOAD_MODULES = (
 )
 
 
-async def run_fullscreen(args: argparse.Namespace, boot: BootstrapState, workdir: Path) -> int:
+async def run_fullscreen(
+    args: argparse.Namespace,
+    boot: BootstrapState,
+    workdir: Path,
+    *,
+    saved_theme: str | None = None,
+    defer_env: bool = False,
+    early_handoff: list[bool] | None = None,
+) -> int:
     import asyncio
 
     screen = open_screen(workdir, boot=boot)
+    if saved_theme is not None:
+        apply_startup_theme(saved_theme)
     screen.starting_up = True
     loop = asyncio.get_running_loop()
     screen.ui.store.bind(loop)
@@ -199,8 +370,14 @@ async def run_fullscreen(args: argparse.Namespace, boot: BootstrapState, workdir
     screen.on_force_exit = _abort_startup
     rc = 1
     try:
+        if early_handoff is not None:
+            early_handoff[0] = True
         screen_task = asyncio.create_task(screen.run())
         await asyncio.wait({drawn, screen_task}, return_when=asyncio.FIRST_COMPLETED)
+        if defer_env:
+            loaded = load_startup_env(args.restricted)
+            args.dotenv_names, args.dotenv_project_names = loaded.names, loaded.project_dotenv_names
+            boot.mark("env_loaded")
         app_task = asyncio.create_task(asyncio.to_thread(_import_app))
         preload_tasks = [
             asyncio.create_task(asyncio.to_thread(_preload_module, mod_name))

@@ -869,7 +869,7 @@ def run_init(args: argparse.Namespace, console: Console) -> int:
                                                ("model", (args.model or "").strip())) if value}
         written = [key for key, value in given.items() if save_setting(key, value, "user", Path.cwd(), path=settings_path)]
         if failed := [key for key in given if key not in written]:
-            console.print(Text(f"{'、'.join(failed)} 沒有寫進 {report.path}（檔案寫入失敗）", style="red"), soft_wrap=True)
+            console.print(text_cls(f"{'、'.join(failed)} 沒有寫進 {report.path}（檔案寫入失敗）", style="red"), soft_wrap=True)
             return 1
         existing_default: dict[str, Any] | None = None
         try:
@@ -887,10 +887,10 @@ def run_init(args: argparse.Namespace, console: Console) -> int:
             if "model" in given:
                 node_dict["model"] = given["model"]
             if not save_local_node(settings_path, "default", node_dict):
-                console.print(Text(f"default 模型節點沒有寫進 {report.path}（檔案寫入失敗）", style="red"), soft_wrap=True)
+                console.print(text_cls(f"default 模型節點沒有寫進 {report.path}（檔案寫入失敗）", style="red"), soft_wrap=True)
                 return 1
     except (ValueError, RuntimeError, OSError) as e:
-        console.print(Text(f"初始化失敗：{e}", style="red"), soft_wrap=True)
+        console.print(text_cls(f"初始化失敗：{e}", style="red"), soft_wrap=True)
         return 1
     console.print(f"{'已建立' if report.created else '已更新' if report.changed else '已存在，沒有變動'}：{report.path}"
                   + ("（每個設定與常數都寫出內建預設值）" if report.created else ""), soft_wrap=True)
@@ -1305,6 +1305,7 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
     agent.services.set_background_event_sink(out.handle)
     app: Any = None
     consolidation_task: asyncio.Task[Any] | None = None
+    probe_task: asyncio.Task[Any] | None = None
     unsub_ui_listeners: list[Callable[[], None]] = []
     try:
         if screen is not None and screen.forced_exit_requested:
@@ -1313,17 +1314,22 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
             return 130
         await _start_sandbox_proxy(agent)
         lead = agent.lead_model
-        if lead is not None:
-            name, _, _ = await asyncio.gather(lead.resolve_name(), lead.probe_context_window(),
-                                              settle_other_nodes(agent))
-            if agent.scope.model is None:
-                agent.scope.model = lead
-        else:
-            name = ""
         if print_mode:
+            if lead is not None:
+                name, _, _ = await asyncio.gather(
+                    lead.resolve_name(), lead.probe_context_window(), settle_other_nodes(agent),
+                )
+                if agent.scope.model is None:
+                    agent.scope.model = lead
+            else:
+                name = ""
             return await _run_print_mode(args, console, agent, cfg, out, json_out=json_out)
 
+        if lead is not None and agent.scope.model is None:
+            agent.scope.model = lead
+        name = (lead.name or cfg.model or "") if lead is not None else ""
         startup_window_notes = list(_attr("window_warnings")(agent))
+        emitted_window_notes = set(startup_window_notes)
         startup_slot_note = _attr("single_slot_notice")(agent)
         install_hook_runners(agent)   # prompt 型 hook 在第一次 query 之前（session_start、/compact）就可能被叫到
         startup_hook_events = await agent.begin_session("resume" if agent.scope.session.messages else "startup")
@@ -1360,11 +1366,45 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
         if screen is not None:
             screen.flush_now()
         await _attr("start_mcp_and_notices")(console, agent, router)
+
+        async def _probe_models_bg() -> None:
+            if lead is None:
+                return
+            try:
+                results = await asyncio.gather(
+                    lead.resolve_name(),
+                    lead.probe_context_window(),
+                    settle_other_nodes(agent),
+                    return_exceptions=True,
+                )
+                for res in results:
+                    if isinstance(res, asyncio.CancelledError):
+                        raise res
+                    if isinstance(res, Exception) and trace is not None:
+                        trace.record_error(res, component="cli", operation="probe_models_bg", fatal=False)
+                if state.in_shutdown or interrupter.quit_requested:
+                    return
+                if screen is not None:
+                    screen.invalidate_status()
+                diag_warn = _attr("diagnostic_warning")
+                for note in _attr("window_warnings")(agent):
+                    if note not in emitted_window_notes:
+                        emitted_window_notes.add(note)
+                        console.print(diag_warn(note, console=console), soft_wrap=True)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if trace is not None:
+                    trace.record_error(exc, component="cli", operation="probe_models_bg", fatal=False)
+
+        if lead is not None:
+            probe_task = asyncio.create_task(_probe_models_bg())
         await _attr("run_interactive_loop")(
             app, console, agent, renderer, router, screen, interrupter, can_use_tool, boot, trace,
             interactive_tty=interactive_tty,
             invalidate_tasks=invalidate_tasks,
             mark_tasks_turn_boundary=mark_tasks_turn_boundary,
+            probe_task=probe_task,
         )
     except asyncio.CancelledError:
         if not interrupter.quit_requested:
@@ -1379,6 +1419,9 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
             trace.record_error(exc, component="cli", operation="run_session", fatal=True)
         raise
     finally:
+        if probe_task is not None and not probe_task.done():
+            probe_task.cancel()
+            await asyncio.gather(probe_task, return_exceptions=True)
         await _attr("_teardown_session")(
             state, console, agent, out, app, router, screen, interrupter, loop, trace,
             consolidation_task, unsub_ui_listeners,

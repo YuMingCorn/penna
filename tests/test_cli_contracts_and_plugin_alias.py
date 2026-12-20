@@ -236,7 +236,10 @@ def test_tui_startup_ctrl_c_exits_130_without_executor_crash(tmp_path: Path) -> 
         term.wait_until(lambda: "\x1b[?1049h" in term.raw, 15, "alternate screen entered")
         term.send("\x03")
         time.sleep(0.15)
-        term.send("\x03")
+        try:
+            term.send("\x03")
+        except (EOFError, OSError):
+            pass  # First Ctrl+C may already have exited cleanly with rc=130 during early startup
         rc = term.wait_exit(5.0)
         assert rc == 130, f"Expected 130, got {rc}; raw={term.raw[-1000:]!r}"
         assert "Traceback" not in term.raw, term.raw[-2000:]
