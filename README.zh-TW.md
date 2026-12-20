@@ -118,14 +118,16 @@ penna trace export <run-dir> -o out.jsonl --format sft|atif
 src/penna/
 ├── __init__.py          Python SDK 公開入口（Agent, Event, PermissionResult, query）
 ├── cli/                 CLI 旗標、斜線指令、全螢幕 TUI、Rich 渲染器、ACP 伺服器
-├── config/              分層設定規格與常數預設值
+├── config/              分層設定規格、權限模式／規則與常數預設值
 ├── context/             Session WAL、提示詞組裝、壓縮、記憶、Skills、Plugins
-├── model/               OpenAI/Anthropic/Gemini/Codex 用戶端、ModelPool、Structured Outputs
+├── model/               OpenAI/Anthropic/Gemini/Codex 用戶端、計價、ModelPool、Structured Outputs
 ├── permission/          六模式權限引擎、Bash 詞法策略、信任閘門、git 檢查點
-├── runtime/             Agent 主迴圈、串流工具執行器、LoopGuard、子代理、Trace/Replay
+├── runtime/             Agent 容器、核心回合迴圈、串流執行器、LoopGuard、子代理
+├── sandbox/             OS 沙盒後端（Job Object、bubblewrap、seatbelt、Docker、WSL）與代理
 ├── task/                Task DAG、背景執行器、git worktree 隔離
 ├── tools/               檔案、文件讀取、Bash、Monitor、WebFetch/WebSearch、Browser、AST、MCP
-└── utils/               檔案鎖、密鑰遮罩、OS 沙盒、計價、觀測工具
+├── trace/               無損執行軌跡記錄器、診斷、遮罩、SFT/ATIF 匯出
+└── utils/               檔案鎖、密鑰遮罩、路徑安全、Shell 輔助、強型別事件
 
 docs/                    快速開始、Python SDK、系統架構、開發與測試指南
 tests/                   單元、性質測試、零 mock E2E 與實機 PTY 終端測試

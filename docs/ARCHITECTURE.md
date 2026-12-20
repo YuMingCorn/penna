@@ -6,17 +6,19 @@ Penna is a local terminal coding and data-analysis agent harness. This document 
 
 ## Package Boundaries
 
-`src/penna/` is organized into nine acyclic subpackages enforced by `tests/test_architecture_layers.py`:
+`src/penna/` is organized into eleven domain subpackages enforced by `tests/test_architecture_layers.py`:
 
-- `config/`: constants, defaults, layered setting specs, and runtime tuning bounds.
-- `utils/`: atomic file I/O, cross-process locks, secret redaction, OS sandboxing (`sandbox.py`, `sandbox_proxy.py`), pricing, and observability.
-- `model/`: OpenAI-compatible streaming client, native providers (Anthropic, Gemini, OpenAI Codex), dialect capability negotiation, structured JSON-schema outputs (`structured.py`), `RepetitionDetector`, `ModelPool` with `tier1`/`tier2` slot-aware dispatch, fail-closed `PermissionClassifier`, and circuit breakers.
-- `context/`: append-only `Session` WAL, `ProjectContext` (project instructions, skills, plugin packs, marketplaces), scoped memory store with background extraction and consolidation, frozen-prefix system prompt assembly, and multi-layer compaction with `<context-pointer>` recovery and `splitTurn` boundary handling.
+- `config/`: constants, defaults, layered setting specs, permission modes/rules, and runtime tuning bounds.
+- `utils/`: atomic file I/O, cross-process locks, secret redaction, path safety, shell helpers, and typed runtime events (`events.py`).
+- `sandbox/`: OS sandboxing backends (Windows Job Object / Linux bubblewrap / macOS seatbelt / Docker / WSL) and domain-allowlist HTTP proxy (`proxy.py`).
+- `trace/`: lossless execution trace recorder, observability log, diagnostics, redaction, and SFT/ATIF trajectory exporters (`recorder.py`, `diagnostics.py`, `export.py`, `observability.py`).
+- `model/`: OpenAI-compatible streaming client, native providers (Anthropic, Gemini, OpenAI Codex), pricing, dialect capability negotiation, structured JSON-schema outputs (`structured.py`), `RepetitionDetector`, `ModelPool` with `tier1`/`tier2` slot-aware dispatch, fail-closed `PermissionClassifier`, and circuit breakers.
+- `context/`: append-only `Session` WAL, `ProjectContext` (project instructions, `skills/`, `plugins/`), scoped `memory/` store with background extraction and consolidation, frozen-prefix system prompt assembly, and multi-layer compaction with `<context-pointer>` recovery and `splitTurn` boundary handling.
 - `permission/`: deterministic `PermissionEngine` with six modes (including three-tier `auto` fast-path), lexical `Bash` policy, workspace trust gate, git-tree **Checkpoint** snapshots, and policy-driven tool visibility.
 - `task/`: file-locked session **Task** DAG store with owner handoff, background runner, and git **Worktree Isolation**.
-- `tools/`: built-in tool registry (`Read`, `Glob`, `Grep`, `Edit`, `Write`, `Bash`, `Agent`, `Task*`, `Skill`, `ToolSearch`, `Monitor`, `AskUser`, `MergeWorktree`, `WebFetch`, optional `WebSearch` and `Browser`), modern MCP client (`mcp.py`, `mcp_http.py`, `mcp_oauth.py`, `mcp_elicitation.py`), AST symbols, and pre-permission `Tool.validate_args`.
-- `runtime/`: `Agent` state container (`RunConfig`, `RuntimeServices`, `AgentScope`), `TurnRunner` loop, `StreamingToolExecutor`, three-layer **Tiered Loop Guard**, `CompactionManager`, `AgentRegistry`, subagent runner with forced tool-less wrap-up and **Partial Handoff**, and lossless execution trace + diagnostics/replay (`trace.py`, `trace_export.py`, `trace_diagnostics.py`, `trace_replay.py`, `trace_cli.py`).
-- `cli/`: `prompt_toolkit` fullscreen TUI, inline turn renderer, fixed single-line status bar, modal panels (`SettingsPanel`, `PluginsPanel`, `ActivityPanel`, `PagerPanel`), slash command dispatcher, `-p` single-shot pipe runner, and ACP JSON-RPC 2.0 `stdio` adapter (`acp.py`).
+- `tools/`: built-in tool registry (`files/` for `Read`/`Glob`/`Grep`/`Edit`/`Write`/`images`, `Bash`, `Agent`, `Task*`, `Skill`, `ToolSearch`, `Monitor`, `AskUser`, `MergeWorktree`, `WebFetch`, optional `WebSearch` and `Browser`), modern MCP client package (`mcp/`), AST symbols, and pre-permission `Tool.validate_args`.
+- `runtime/`: `agent/` state container (`RunConfig`, `RuntimeServices`, `AgentScope`, `defs`), `core/` (`TurnRunner` loop, `StreamingToolExecutor`, three-layer **Tiered Loop Guard**, `CompactionManager`, hooks), and `subagent/` (`AgentRegistry`, runner with forced tool-less wrap-up and **Partial Handoff**, policy).
+- `cli/`: lazy-loaded startup (`launch.py` early alt-screen frame + background preload), `screen/` (`prompt_toolkit` fullscreen TUI), `render/` inline turn & card renderer, `panels/` modal panels (`SettingsPanel`, `PluginsPanel`, `ActivityPanel`, `MemoryPanel`, `PagerPanel`), `commands/` slash command dispatcher, `-p` single-shot pipe runner, `trace_cli.py`, and ACP JSON-RPC 2.0 `stdio` adapter (`acp.py`).
 
 ## Core Turn Flow
 

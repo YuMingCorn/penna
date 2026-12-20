@@ -118,14 +118,16 @@ penna trace export <run-dir> -o out.jsonl --format sft|atif
 src/penna/
 ├── __init__.py          Public Python SDK exports (Agent, Event, PermissionResult, query)
 ├── cli/                 CLI flags, slash commands, fullscreen TUI, Rich renderer, ACP server
-├── config/              Layered settings schema and tunable defaults
+├── config/              Layered settings schema, permission modes/rules, and tunable defaults
 ├── context/             Session WAL, prompt assembly, compaction, memory, skills, plugins
-├── model/               OpenAI/Anthropic/Gemini/Codex clients, ModelPool, structured outputs
+├── model/               OpenAI/Anthropic/Gemini/Codex clients, pricing, ModelPool, structured outputs
 ├── permission/          Six-mode rule engine, Bash lexical policy, trust gate, git checkpoints
-├── runtime/             Agent loop, streaming tool executor, LoopGuard, subagents, traces/replay
+├── runtime/             Agent container, core turn loop, streaming executor, LoopGuard, subagents
+├── sandbox/             OS sandboxing backends (Job Object, bubblewrap, seatbelt, Docker, WSL) and proxy
 ├── task/                Task DAG store, background runner, git worktree isolation
 ├── tools/               Files, documents, Bash, Monitor, WebFetch/WebSearch, Browser, AST, MCP
-└── utils/               File locks, secret redaction, OS sandboxing, pricing, observability
+├── trace/               Lossless execution trace recorder, diagnostics, redaction, SFT/ATIF export
+└── utils/               File locks, secret redaction, path safety, shell helpers, typed events
 
 docs/                    Quick start, Python SDK, architecture, development guide
 tests/                   Unit, property, zero-mock E2E, and real-PTY terminal suites

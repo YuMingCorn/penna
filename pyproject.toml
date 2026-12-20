@@ -34,6 +34,12 @@ interactive = ["prompt_toolkit>=3"]
 [project.scripts]
 penna = "penna.cli:main"
 
+[project.urls]
+Homepage = "https://github.com/YuMingCorn/penna"
+Repository = "https://github.com/YuMingCorn/penna"
+Issues = "https://github.com/YuMingCorn/penna/issues"
+Releases = "https://github.com/YuMingCorn/penna/releases"
+
 [dependency-groups]
 dev = ["pytest>=8", "pytest-asyncio>=0.23", "pytest-cov>=5", "hypothesis>=6", "pyte>=0.8.2",
        "pywinpty>=2.0; sys_platform == 'win32'", "pytest-xdist>=3.6", "pytest-testmon>=2.1", "mypy>=1.13"]
