@@ -2,10 +2,10 @@
 <h1 align="center">penna</h1>
 <p align="center">本機優先的終端機代理（Agent Harness），支援 OpenAI 相容端點與 Anthropic、Gemini、OpenAI Codex 原生 API。</p>
 <p align="center">
-  <a href="docs/quick-start.md">Quick Start</a> ·
-  <a href="docs/python-sdk.md">Python SDK</a> ·
-  <a href="docs/ARCHITECTURE.md">系統架構</a> ·
-  <a href="docs/development.md">開發與測試</a> ·
+  <a href="docs/quick-start.zh-TW.md">快速開始</a> ·
+  <a href="docs/python-sdk.zh-TW.md">Python SDK</a> ·
+  <a href="docs/ARCHITECTURE.zh-TW.md">系統架構</a> ·
+  <a href="docs/development.zh-TW.md">開發與測試</a> ·
   <a href="README.md">English</a>
 </p>
 
@@ -77,7 +77,7 @@ penna trace export <run-dir> -o out.jsonl --format sft|atif
 ### 4. 編輯器接入（ACP）與 Python SDK
 
 - **ACP stdio 伺服器：** `penna acp`（透過 JSON-RPC 2.0 `stdio` 接入支援 ACP 的編輯器）。
-- **Python SDK：** `from penna import Agent, PermissionResult, query`，詳見 [docs/python-sdk.md](docs/python-sdk.md)。
+- **Python SDK：** `from penna import Agent, PermissionResult, query`，詳見 [docs/python-sdk.zh-TW.md](docs/python-sdk.zh-TW.md)。
 
 ## CLI 參數導覽
 
@@ -136,10 +136,10 @@ install.sh / install.ps1 單行二進位安裝腳本
 
 ## 文件
 
-- [Quick Start](docs/quick-start.md) — 安裝、模型設定、權限模式與 Trace
-- [Python SDK](docs/python-sdk.md) — 嵌入 `Agent`、`query()`、事件串流與權限回呼
-- [系統架構](docs/ARCHITECTURE.md) — 套件邊界、回合流程與核心不變量
-- [開發與測試](docs/development.md) — 測試指令、`mypy`、基準評測與打包
+- [快速開始](docs/quick-start.zh-TW.md)（[EN](docs/quick-start.md)）— 安裝、模型設定、權限模式與 Trace
+- [Python SDK](docs/python-sdk.zh-TW.md)（[EN](docs/python-sdk.md)）— 嵌入 `Agent`、`query()`、事件串流與權限回呼
+- [系統架構](docs/ARCHITECTURE.zh-TW.md)（[EN](docs/ARCHITECTURE.md)）— 套件邊界、回合流程與核心不變量
+- [開發與測試](docs/development.zh-TW.md)（[EN](docs/development.md)）— 測試指令、`mypy`、基準評測與打包
 - [術語表](GLOSSARY.md) — 程式碼與文件共用領域術語
 
 ## 授權

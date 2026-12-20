@@ -1,5 +1,7 @@
 # Penna Architecture
 
+[繁體中文](ARCHITECTURE.zh-TW.md)
+
 Penna is a local terminal coding and data-analysis agent harness. This document maps module boundaries, execution flow, and core runtime invariants. Domain terms are defined in [GLOSSARY.md](../GLOSSARY.md).
 
 ## Package Boundaries

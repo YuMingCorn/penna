@@ -1,5 +1,7 @@
 # Python SDK
 
+[繁體中文](python-sdk.zh-TW.md)
+
 The `penna` package exposes the same async `query()` event stream that powers the TUI and CLI, so you can embed penna inside Python scripts, automation pipelines, or custom frontends.
 
 ## Public top-level exports

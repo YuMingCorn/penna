@@ -1,5 +1,7 @@
 # Development, Testing, and Packaging
 
+[繁體中文](development.zh-TW.md)
+
 This guide is for contributors working on **penna** itself.
 
 ---

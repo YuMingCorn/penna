@@ -1,5 +1,7 @@
 # Quick Start
 
+[繁體中文](quick-start.zh-TW.md)
+
 This guide covers installing **penna**, connecting your first model endpoint, and using the CLI.
 
 > **Single-user design:** Install penna on your own machine and point it at your own model server. Do not run penna as a shared multi-user service.
