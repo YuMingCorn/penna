@@ -7,14 +7,35 @@ from typing import Any
 
 from rich.text import Text
 
-from ...cli.render import data_table, section
-from ...config.sources import (
-    RANK,
-    describe,
-    effective_rank,
-    scoped_value_notice,
+from penna.cli.commands.registry import (
+    MODEL_SCOPE_DEFAULT,
+    App,
+    Result,
+    effective_sources,
+    record_setting,
+    refresh_screen,
+    scope_path,
 )
-from ...context.config import (
+from penna.cli.panels.model import (
+    PROVIDER_TEMPLATES,
+    NodeForm,
+    ProviderTemplate,
+    blank_node_draft,
+    draft_from_node,
+)
+from penna.cli.panels.panel import (
+    AUTO_ROUTE_LABEL,
+    UNASSIGNED,
+    ModelNodeRow,
+    ModelsCallbacks,
+    ModelsSnapshot,
+    config_fingerprint,
+    probe_status,
+)
+from penna.cli.render import data_table, section
+from penna.cli.tui_state import Choice
+from penna.config.sources import RANK, describe, effective_rank, scoped_value_notice
+from penna.context.config import (
     CONFIG_SPECS,
     LOCAL_PROVIDER,
     Config,
@@ -27,7 +48,7 @@ from ...context.config import (
     set_user_env_var,
     valid_env_name,
 )
-from ...context.settings import (
+from penna.context.settings import (
     SCOPES,
     delete_node_across_scopes,
     find_node_route_references,
@@ -39,10 +60,10 @@ from ...context.settings import (
     save_local_node,
     save_local_routing,
 )
-from ...model.classifier import PermissionClassifier
-from ...model.dialect import EngineProbe, parse_engine
-from ...model.endpoint import endpoint_key
-from ...model.pool import (
+from penna.model.classifier import PermissionClassifier
+from penna.model.dialect import EngineProbe, parse_engine
+from penna.model.endpoint import endpoint_key
+from penna.model.pool import (
     VALID_ROLES,
     ModelNodeConfig,
     ModelPool,
@@ -50,33 +71,7 @@ from ...model.pool import (
     provider_default,
     resolve_api_key,
 )
-from ...model.providers import make_model
-from ..panels.model import (
-    PROVIDER_TEMPLATES,
-    NodeForm,
-    ProviderTemplate,
-    blank_node_draft,
-    draft_from_node,
-)
-from ..panels.panel import (
-    AUTO_ROUTE_LABEL,
-    UNASSIGNED,
-    ModelNodeRow,
-    ModelsCallbacks,
-    ModelsSnapshot,
-    config_fingerprint,
-    probe_status,
-)
-from ..tui_state import Choice
-from .registry import (
-    MODEL_SCOPE_DEFAULT,
-    App,
-    Result,
-    effective_sources,
-    record_setting,
-    refresh_screen,
-    scope_path,
-)
+from penna.model.providers import make_model
 
 
 async def reprobe_node(app: App, model: Any) -> None:

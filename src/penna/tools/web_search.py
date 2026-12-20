@@ -7,10 +7,10 @@ from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, Protocol
 from urllib.parse import urlparse, urlsplit
 
-from .. import __version__
-from ..utils.json_text import loads_untrusted
-from ..utils.redact import scrub_error_text
-from .base import Tool, ToolContext, ToolOutput, obj, truncate
+from penna import __version__
+from penna.tools.base import Tool, ToolContext, ToolOutput, obj, truncate
+from penna.utils.json_text import loads_untrusted
+from penna.utils.redact import scrub_error_text
 
 if TYPE_CHECKING:
     import httpx

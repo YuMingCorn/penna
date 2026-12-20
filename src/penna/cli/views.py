@@ -13,13 +13,7 @@ from weakref import WeakKeyDictionary
 from rich.console import Console, Group, RenderableType
 from rich.text import Text
 
-from ..context.compact import MessageTokenMemo, estimate_text, estimate_tokens
-from ..context.config import mask_url_password
-from ..context.session import Session, is_subagent_session, sessions_dir
-from ..model.dialect import WindowFact
-from ..utils.humanize import fmt_tokens_si
-from ..utils.pricing import format_cost_usd
-from .render import (
+from penna.cli.render import (
     can_print,
     context_level,
     data_table,
@@ -32,11 +26,17 @@ from .render import (
     section,
     usage_bar,
 )
-from .theme import current_theme
+from penna.cli.theme import current_theme
+from penna.context.compact import MessageTokenMemo, estimate_text, estimate_tokens
+from penna.context.config import mask_url_password
+from penna.context.session import Session, is_subagent_session, sessions_dir
+from penna.model.dialect import WindowFact
+from penna.utils.humanize import fmt_tokens_si
+from penna.utils.pricing import format_cost_usd
 
 if TYPE_CHECKING:
-    from ..runtime.agent import Agent
-    from .commands import App
+    from penna.cli.commands import App
+    from penna.runtime.agent import Agent
 
 
 _MESSAGE_ESTIMATES: WeakKeyDictionary[Session, MessageTokenMemo] = WeakKeyDictionary()
@@ -125,7 +125,7 @@ def model_effort_levels(model: Any) -> tuple[str, ...]:
 
 
 def status_view(app: App, c: Console) -> list[RenderableType]:
-    from .. import __version__
+    from penna import __version__
 
     agent = app.agent
     window = _window(app)
@@ -590,7 +590,7 @@ def project_shell_rows(
     """將 JobManager.jobs 投影為統一底部活動面板的 AgentRow（kind='shell'，long_lived=True）。"""
     import time
 
-    from ..runtime.agent_registry import (
+    from penna.runtime.agent_registry import (
         DONE,
         DONE_VISIBLE_S,
         FAILED,

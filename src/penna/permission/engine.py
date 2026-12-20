@@ -15,30 +15,27 @@ from pathlib import Path, PurePath
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol
 
 if TYPE_CHECKING:
-    from ..model.classifier import ClassifierFacts
-    from ..tools.base import ToolContext
+    from penna.model.classifier import ClassifierFacts
+    from penna.tools.base import ToolContext
 
-from ..config.primitives import (
+from penna.config.primitives import (
     PROJECT_DIR_NAME,
     USER_CONFIG_DIR_ENV,
     USER_CONFIG_DIR_NAME,
     env_raw,
     user_config_dir,
 )
-from ..context.memory.store import (
+from penna.context.memory.store import (
     HASH_MANIFEST_NAME,
     RESERVED_MEMORY_FILES,
     FileMemoryStore,
     PathTraversalError,
     memory_target,
 )
-from ..context.project import guard_root, user_home
-from ..context.settings import add_local_allow, settings_files
-from ..tools.base import Tool, expand_home, is_secret_env_name
-from ..tools.web import url_host
-from ..utils.sandbox import IsolationTier, SandboxStatus
-from .bash_policy import ASSIGNMENT_RE as _ASSIGNMENT
-from .bash_policy import (
+from penna.context.project import guard_root, user_home
+from penna.context.settings import add_local_allow, settings_files
+from penna.permission.bash_policy import ASSIGNMENT_RE as _ASSIGNMENT
+from penna.permission.bash_policy import (
     INPUT_REDIRECT_PREFIX,
     bash_outside_paths,
     bash_segments,
@@ -56,14 +53,17 @@ from .bash_policy import (
     shell_drive_path,
     split_words,
 )
-from .bash_policy import bash_spec_matches as _bash_spec_matches
-from .bash_policy import command_name as _command_name
-from .bash_policy import file_targets_tuple as _file_targets_tuple
-from .bash_policy import looks_like_path as _looks_like_path
-from .modes import MODES as MODES
-from .modes import never_asks
-from .rules import Rule, parse_rule
-from .trust import TRUST_FILE_NAME
+from penna.permission.bash_policy import bash_spec_matches as _bash_spec_matches
+from penna.permission.bash_policy import command_name as _command_name
+from penna.permission.bash_policy import file_targets_tuple as _file_targets_tuple
+from penna.permission.bash_policy import looks_like_path as _looks_like_path
+from penna.permission.modes import MODES as MODES
+from penna.permission.modes import never_asks
+from penna.permission.rules import Rule, parse_rule
+from penna.permission.trust import TRUST_FILE_NAME
+from penna.tools.base import Tool, expand_home, is_secret_env_name
+from penna.tools.web import url_host
+from penna.utils.sandbox import IsolationTier, SandboxStatus
 
 Verdict = Literal["allow", "ask", "deny"]
 NO_ALWAYS_KINDS = {"git_merge"}
@@ -1587,7 +1587,7 @@ class PermissionEngine:
         return self.convert_ask(at, tool, args, await self.decide_async(at, tool, args, context))
 
     def _classifier_facts(self, at: CheckScope, tool: Tool, args: dict[str, Any]) -> ClassifierFacts:
-        from ..model.classifier import ClassifierFacts
+        from penna.model.classifier import ClassifierFacts
 
         cwd = at.resolved(at.workdir)
         workspace_root = at.resolved(guard_root(at.workdir))

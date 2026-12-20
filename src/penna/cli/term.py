@@ -5,7 +5,7 @@ import sys
 from collections.abc import Iterable, Mapping
 from typing import Any
 
-from ..config.primitives import env_copy, env_raw
+from penna.config.primitives import env_copy, env_raw
 
 BSU = "\x1b[?2026h"                 # begin synchronized update
 ESU = "\x1b[?2026l"                 # end synchronized update

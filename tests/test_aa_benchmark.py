@@ -16,7 +16,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-
 from benchmarks import render_charts, run_bench
 from benchmarks.aa_tasks import (
     DEFAULT_QUICK_MANIFEST,

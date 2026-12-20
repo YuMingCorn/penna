@@ -14,15 +14,15 @@ from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
-from ..utils.events import Event
-from ..utils.file_lock import file_lock
-from ..utils.json_text import dumps_utf8_safe, loads_untrusted
-from ..utils.observability import trace_for_session
-from ..utils.private_files import PRIVATE_FILE_MODE
-from .config import user_project_dir
+from penna.context.config import user_project_dir
+from penna.utils.events import Event
+from penna.utils.file_lock import file_lock
+from penna.utils.json_text import dumps_utf8_safe, loads_untrusted
+from penna.utils.observability import trace_for_session
+from penna.utils.private_files import PRIVATE_FILE_MODE
 
 if TYPE_CHECKING:
-    from ..runtime.trace import Trace
+    from penna.runtime.trace import Trace
 
 INTERRUPTED = "Interrupted: the user stopped this tool call before it finished."
 CRASHED = "Process crashed or terminated unexpectedly before tool finished."
@@ -256,7 +256,7 @@ def _is_unneeded(line: bytes, only_prefixes: tuple[bytes, ...] | None) -> bool:
     return line.startswith(_EVENT_RECORD_PREFIX) and _DONE_EVENT_MARK not in line
 
 
-from ..utils.async_ops import has_running_loop as _has_running_loop
+from penna.utils.async_ops import has_running_loop as _has_running_loop
 
 
 def _fsync_path(path: Path) -> None:

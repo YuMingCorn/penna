@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from ..utils.shell import (
+from penna.utils.shell import (
     CAPTURE_LIMIT,
     GIT_BASH_CANDIDATES,
     IS_WINDOWS,

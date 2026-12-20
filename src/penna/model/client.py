@@ -16,9 +16,9 @@ from urllib.parse import urlparse
 
 import httpx
 
-from ..config.defaults import float_constant, int_constant
-from ..config.primitives import FALLBACK_MODEL, mask_url_password
-from ..model.dialect import (
+from penna.config.defaults import float_constant, int_constant
+from penna.config.primitives import FALLBACK_MODEL, mask_url_password
+from penna.model.dialect import (
     AUTO,
     DIALECTS,
     EngineDialect,
@@ -38,23 +38,23 @@ from ..model.dialect import (
     slots_from_probe,
     slots_from_sglang,
 )
-from ..model.endpoint import Endpoint, ResizableSemaphore
-from ..model.repetition import (
+from penna.model.endpoint import Endpoint, ResizableSemaphore
+from penna.model.repetition import (
     Channel,
     RepetitionAlert,
     RepetitionConfig,
     RepetitionDetector,
 )
-from ..model.sampling import Sampling
-from ..model.structured import (
+from penna.model.sampling import Sampling
+from penna.model.structured import (
     OutputSchema,
     append_system_instruction,
     has_structured_rejection,
     matches_structured_rejection,
 )
-from ..model.thinking import ThinkSplitter
-from ..utils.async_ops import bounded_gather, settle
-from ..utils.events import (
+from penna.model.thinking import ThinkSplitter
+from penna.utils.async_ops import bounded_gather, settle
+from penna.utils.events import (
     Event,
     Notice,
     StreamDone,
@@ -64,8 +64,8 @@ from ..utils.events import (
     ToolCallStart,
     Usage,
 )
-from ..utils.json_text import loads_untrusted
-from ..utils.redact import scrub_error_text
+from penna.utils.json_text import loads_untrusted
+from penna.utils.redact import scrub_error_text
 
 REPETITION_ABORT = "repetition_abort"
 

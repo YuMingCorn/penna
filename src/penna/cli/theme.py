@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import NamedTuple
 
-from ..config.primitives import env_present, env_raw
+from penna.config.primitives import env_present, env_raw
 
 RGB = tuple[int, int, int]
 Stops = tuple[tuple[float, RGB], ...]
@@ -243,8 +243,8 @@ def list_themes() -> list[Theme]:
 def startup_theme(saved: str = "") -> Theme:
     """啟動時的主題：照設定來源的固定順序（PENNA_THEME 環境變數高於 ~/.penna/settings.json 的主題，/theme 寫的），
     不認得就用 nebula。"""
-    from ..config.sources import SourceInputs, resolve_settings
-    from ..context.config import SETTING_DEFS
+    from penna.config.sources import SourceInputs, resolve_settings
+    from penna.context.config import SETTING_DEFS
 
     inputs = SourceInputs(real_env={"PENNA_THEME": env_raw("PENNA_THEME")} if env_present("PENNA_THEME") else {})
     found = resolve_settings(SETTING_DEFS, ["theme"], inputs, {"user": {"theme": saved}} if saved else {})["theme"]

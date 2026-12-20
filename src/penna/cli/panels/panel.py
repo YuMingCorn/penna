@@ -5,10 +5,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from ...config.defaults import int_constant
-from ...context.config import USER_SCOPE_KEYS, mask_url_password
-from ...model.pool import VALID_ROLES
-from ..keymap import (
+from penna.cli.keymap import (
     CURSOR_MARK,
     add_edit_bindings,
     add_ignore_alt_chords,
@@ -16,9 +13,7 @@ from ..keymap import (
     paste_as_one_line,
     selection_span,
 )
-from ..slider import CUSTOM_SENTINEL, SliderSpec, slider_index, slider_value_label
-from ..theme import current_theme
-from .common import (
+from penna.cli.panels.common import (
     DIM,
     ERROR,
     MUTED,
@@ -38,14 +33,24 @@ from .common import (
     probe_status,
     selected_view,
 )
-from .common import cwidth as _cwidth
-from .widgets import (
+from penna.cli.panels.common import cwidth as _cwidth
+from penna.cli.panels.widgets import (
     OptionPicker,
     SliderControl,
     render_panel_frame,
     render_tab_bar,
     step_option_key,
 )
+from penna.cli.slider import (
+    CUSTOM_SENTINEL,
+    SliderSpec,
+    slider_index,
+    slider_value_label,
+)
+from penna.cli.theme import current_theme
+from penna.config.defaults import int_constant
+from penna.context.config import USER_SCOPE_KEYS, mask_url_password
+from penna.model.pool import VALID_ROLES
 
 TABS = ("Status", "Config", "Models", "Usage", "Stats", "Constants")
 TAB_LABELS = {"Status": "狀態", "Config": "設定", "Models": "模型", "Usage": "用量", "Stats": "統計", "Constants": "常數"}
@@ -544,7 +549,7 @@ class SettingsPanel:
     def open_add_form(self) -> None:
         if self._models is None:
             return
-        from .model import NodeForm, blank_node_draft
+        from penna.cli.panels.model import NodeForm, blank_node_draft
 
         self.model_picking = None
         self.confirm_delete = None
@@ -563,7 +568,7 @@ class SettingsPanel:
         self.subview = "form"
 
     def _node_capabilities(self, name: str, cfg: Any) -> tuple[Any, tuple[str, ...]]:
-        from ...model.capabilities import capabilities_for_node
+        from penna.model.capabilities import capabilities_for_node
 
         probe = self.probes.get(name)
         if probe is PROBING or isinstance(probe, Exception):
@@ -604,7 +609,7 @@ class SettingsPanel:
         row = self._node_row(name)
         if row is None or row.config is None:
             return
-        from .model import NodeForm, draft_from_node
+        from penna.cli.panels.model import NodeForm, draft_from_node
 
         self.model_picking = None
         self.confirm_delete = None

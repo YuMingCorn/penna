@@ -3,10 +3,10 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
-from ..task.store import Task, TaskError, TaskStore
-from ..task.worktree import Worktree, WorktreeError, WorktreeManager
-from ..utils import events as ev
-from .base import Tool, ToolContext, ToolOutput, obj
+from penna.task.store import Task, TaskError, TaskStore
+from penna.task.worktree import Worktree, WorktreeError, WorktreeManager
+from penna.tools.base import Tool, ToolContext, ToolOutput, obj
+from penna.utils import events as ev
 
 
 def worktree_note(wt: Worktree) -> str:

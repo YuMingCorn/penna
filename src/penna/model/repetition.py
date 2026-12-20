@@ -2,10 +2,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from ..utils.events import CHANNELS as CHANNELS
-from ..utils.events import Channel as Channel
-from ..utils.events import RepetitionAlert as RepetitionAlert
-from ..utils.stream_flags import NO_RUNAWAY_CAP
+from penna.utils.events import CHANNELS as CHANNELS
+from penna.utils.events import Channel as Channel
+from penna.utils.events import RepetitionAlert as RepetitionAlert
+from penna.utils.stream_flags import NO_RUNAWAY_CAP
 
 _MIN_DISTINCT_CHARS = 5
 _MIN_LINE_CHARS = 8

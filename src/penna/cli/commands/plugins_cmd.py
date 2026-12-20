@@ -9,8 +9,20 @@ from typing import Any
 from rich.console import Console, Group
 from rich.text import Text
 
-from ...cli.render import data_table, kv_table, section
-from ...context.plugins import (
+from penna.cli.commands.registry import (
+    App,
+    Result,
+    active_screen,
+    can_prompt,
+    command,
+    print_all,
+    refresh_project,
+    reload_agent_defs,
+    sync_slash_commands,
+)
+from penna.cli.panels.plugins import PluginsPanel
+from penna.cli.render import data_table, kv_table, section
+from penna.context.plugins import (
     PluginDiscoveryResult,
     PluginInstallError,
     PluginPack,
@@ -30,21 +42,9 @@ from ...context.plugins import (
     set_plugin_exec_approved,
     valid_plugin_prefix,
 )
-from ...context.project import safe_resolve, skill_dirs, skill_unmet, user_home
-from ...context.settings import load_settings
-from ...context.skills.install import SkillInstallError, install_skills, remove_skill
-from ..panels.plugins import PluginsPanel
-from .registry import (
-    App,
-    Result,
-    active_screen,
-    can_prompt,
-    command,
-    print_all,
-    refresh_project,
-    reload_agent_defs,
-    sync_slash_commands,
-)
+from penna.context.project import safe_resolve, skill_dirs, skill_unmet, user_home
+from penna.context.settings import load_settings
+from penna.context.skills.install import SkillInstallError, install_skills, remove_skill
 
 _SOURCE_LABELS = {
     "project": "專案端",

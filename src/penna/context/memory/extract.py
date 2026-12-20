@@ -23,14 +23,10 @@ from datetime import datetime
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, cast
 
-from ...config.defaults import float_constant, int_constant
-from ...model.pool import ModelPool, NoModelConfiguredError
-from ...utils import events as ev
-from ...utils.file_lock import file_lock
-from ...utils.json_text import loads_untrusted
-from ..compact import estimate_tokens
-from ..frontmatter import strip_frontmatter
-from .store import (
+from penna.config.defaults import float_constant, int_constant
+from penna.context.compact import estimate_tokens
+from penna.context.frontmatter import strip_frontmatter
+from penna.context.memory.store import (
     CONSOLIDATION_LOCK_NAME,
     INDEX_NAME,
     MEMORY_TYPES,
@@ -50,7 +46,11 @@ from .store import (
     validate_memory_path,
     write_memory_checked,
 )
-from .store import inert_memory as _inert
+from penna.context.memory.store import inert_memory as _inert
+from penna.model.pool import ModelPool, NoModelConfiguredError
+from penna.utils import events as ev
+from penna.utils.file_lock import file_lock
+from penna.utils.json_text import loads_untrusted
 
 ExtractionBoundary = Literal["turn_batch", "pre_compact", "session_end"]
 MemoryKind = Literal["user", "feedback", "project", "reference"]

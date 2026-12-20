@@ -4,18 +4,18 @@ import os
 import sys
 from typing import TYPE_CHECKING
 
-from ..config.primitives import env_raw
-from ..context.config import env_bool
-from .term import flush_stdio, restore_windows_console, setup_windows_console
-from .trust_gate import ensure_workspace_trust
+from penna.cli.term import flush_stdio, restore_windows_console, setup_windows_console
+from penna.cli.trust_gate import ensure_workspace_trust
+from penna.config.primitives import env_raw
+from penna.context.config import env_bool
 
 if TYPE_CHECKING:
     import argparse
     from pathlib import Path
 
-    from ..context.config import LoadedEnv
-    from .bootstrap import BootstrapState
-    from .screen import FullScreen
+    from penna.cli.bootstrap import BootstrapState
+    from penna.cli.screen import FullScreen
+    from penna.context.config import LoadedEnv
 
 
 def wants_fullscreen(args: argparse.Namespace) -> bool:
@@ -38,8 +38,8 @@ class _LazyConsole:
 
 
 def load_startup_env(restricted: bool) -> LoadedEnv:
-    from ..context.config import load_env
-    from ..permission.trust import without_project_dotenv
+    from penna.context.config import load_env
+    from penna.permission.trust import without_project_dotenv
 
     if restricted:
         with without_project_dotenv():
@@ -52,8 +52,8 @@ def apply_startup_theme() -> None:
     所以這裡只用 json 直接讀使用者層的設定檔（load_settings 太重）。"""
     import json
 
-    from ..context.config import penna_home
-    from .theme import startup_theme
+    from penna.cli.theme import startup_theme
+    from penna.context.config import penna_home
 
     saved: object = ""
     try:
@@ -66,13 +66,13 @@ def apply_startup_theme() -> None:
 
 
 def open_screen(workdir: Path, boot: BootstrapState | None = None) -> FullScreen:
-    from .screen import FullScreen
+    from penna.cli.screen import FullScreen
     return FullScreen(workdir=workdir, defer_completion=True, boot=boot)
 
 
 def _emit_launch_error(args: argparse.Namespace | None, message: str, *, stop_reason: str = "error") -> None:
     if args is not None and getattr(args, "prompt", None) is not None and getattr(args, "output_format", "text") != "text":
-        from .render import JsonOutput
+        from penna.cli.render import JsonOutput
 
         JsonOutput(args.output_format == "stream-json", "").emit_error(message, stop_reason=stop_reason)
         return
@@ -83,7 +83,7 @@ def _emit_launch_error(args: argparse.Namespace | None, message: str, *, stop_re
 
 
 def main(argv: list[str], *, boot: BootstrapState) -> None:
-    from .args import parse_args, validate_cli_args
+    from penna.cli.args import parse_args, validate_cli_args
 
     args: argparse.Namespace | None = None
     try:
@@ -117,13 +117,13 @@ def main(argv: list[str], *, boot: BootstrapState) -> None:
                 finally:
                     restore_windows_console()
                 if rc == 130:
-                    from .lifecycle import hard_exit
+                    from penna.cli.lifecycle import hard_exit
 
                     hard_exit(130)
                 sys.exit(rc)
     except KeyboardInterrupt:
         restore_windows_console()
-        from .lifecycle import hard_exit, has_blocking_non_daemon_threads
+        from penna.cli.lifecycle import hard_exit, has_blocking_non_daemon_threads
 
         if has_blocking_non_daemon_threads():
             hard_exit(130)
@@ -132,14 +132,14 @@ def main(argv: list[str], *, boot: BootstrapState) -> None:
         restore_windows_console()
         _emit_launch_error(args, f"啟動失敗：{exc}", stop_reason="error")
         sys.exit(1)
-    from .app import main as run_app
+    from penna.cli.app import main as run_app
 
     boot.mark("app_imported")
     run_app(argv, boot=boot, args=args, decision=decision)
 
 
 def _import_app():
-    from . import app
+    from penna.cli import app
     return app
 
 
@@ -173,7 +173,7 @@ async def run_fullscreen(args: argparse.Namespace, boot: BootstrapState, workdir
         await asyncio.wait({drawn, screen_task}, return_when=asyncio.FIRST_COMPLETED)
         app = await asyncio.to_thread(_import_app)
         boot.mark("app_imported")
-        from .commands import COMMANDS
+        from penna.cli.commands import COMMANDS
 
         screen.set_commands([(c.name, c.desc) for c in COMMANDS])
         console = screen.console
@@ -196,8 +196,8 @@ async def run_fullscreen(args: argparse.Namespace, boot: BootstrapState, workdir
             return rc
         boot.mark("agent_built")
         agent, cfg = built
-        from .commands import all_slash_commands
-        from .history import make_history
+        from penna.cli.commands import all_slash_commands
+        from penna.cli.history import make_history
 
         screen.set_commands(all_slash_commands(agent.services.project))
         screen.set_history(make_history())
@@ -228,7 +228,7 @@ async def run_fullscreen(args: argparse.Namespace, boot: BootstrapState, workdir
                 screen_task.cancel()
             restore_windows_console()
             flush_stdio()
-            from .lifecycle import (
+            from penna.cli.lifecycle import (
                 drain_default_executor,
                 hard_exit,
                 has_blocking_non_daemon_threads,

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from ..config.modes import (
+from penna.config.modes import (
     MODE_ALIASES,
     MODES,
     UNPROMPTED_MODES,

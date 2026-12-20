@@ -12,8 +12,12 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from ..config.primitives import SECRET_NAME_PATTERN, env_copy, is_placeholder_api_key
-from ..utils.redact import MIN_LITERAL_SECRET_CHARS, redact_secrets
+from penna.config.primitives import (
+    SECRET_NAME_PATTERN,
+    env_copy,
+    is_placeholder_api_key,
+)
+from penna.utils.redact import MIN_LITERAL_SECRET_CHARS, redact_secrets
 
 _SHA_RE = re.compile(r"^[0-9a-fA-F]{8,64}$")
 _COMPACTION_TYPES = frozenset({

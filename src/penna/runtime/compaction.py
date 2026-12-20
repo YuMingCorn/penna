@@ -14,8 +14,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
-from ..config.defaults import float_constant, int_constant
-from ..context.compact import (
+from penna.config.defaults import float_constant, int_constant
+from penna.context.compact import (
     CompactionConfig,
     MessageTokenMemo,
     RehydrationResult,
@@ -49,8 +49,8 @@ from ..context.compact import (
     summary_message,
     tool_names_used,
 )
-from ..context.config import is_placeholder_api_key
-from ..context.precompute import (
+from penna.context.config import is_placeholder_api_key
+from penna.context.precompute import (
     USER_MESSAGES_REBUILT_NOTE,
     Sidecar,
     SidecarState,
@@ -62,17 +62,17 @@ from ..context.precompute import (
     snapshot_boundary,
     text_hash,
 )
-from ..model.client import ModelHTTPError, bind_auxiliary_retry
-from ..model.pool import NoModelConfiguredError
-from ..runtime import events as ev
-from ..runtime.executor import workdir_relative_path as _workdir_relative_path
-from ..runtime.hooks import HookOrigin
-from ..runtime.trace import traced
-from ..utils.redact import MIN_LITERAL_SECRET_CHARS, redact
+from penna.model.client import ModelHTTPError, bind_auxiliary_retry
+from penna.model.pool import NoModelConfiguredError
+from penna.runtime import events as ev
+from penna.runtime.executor import workdir_relative_path as _workdir_relative_path
+from penna.runtime.hooks import HookOrigin
+from penna.runtime.trace import traced
+from penna.utils.redact import MIN_LITERAL_SECRET_CHARS, redact
 
 if TYPE_CHECKING:
-    from ..model.pool import ModelPool
-    from ..runtime.agent import Agent
+    from penna.model.pool import ModelPool
+    from penna.runtime.agent import Agent
 
 
 def _task_state(agent: Agent) -> str:

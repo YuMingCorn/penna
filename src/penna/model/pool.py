@@ -10,16 +10,16 @@ from typing import TYPE_CHECKING, Any, cast
 
 import httpx
 
-from ..config.defaults import float_constant, int_constant
-from ..config.primitives import (
+from penna.config.defaults import float_constant, int_constant
+from penna.config.primitives import (
     LOCAL_PROVIDER,
     ChildEnv,
     env_str,
     is_placeholder_api_key,
     normalize_base_url,
 )
-from ..config.sources import ENV_SOURCES
-from ..model.client import (
+from penna.config.sources import ENV_SOURCES
+from penna.model.client import (
     DEFAULT_PROBE_TIMEOUT_S,
     ModelClient,
     ModelHTTPError,
@@ -29,23 +29,23 @@ from ..model.client import (
     bind_retry_callback,
     unwrap_model_endpoint,
 )
-from ..model.dialect import AUTO, EngineProbe, parse_engine
-from ..model.endpoint import SlotReservation, endpoint_key, wire
-from ..model.providers import (
+from penna.model.dialect import AUTO, EngineProbe, parse_engine
+from penna.model.endpoint import SlotReservation, endpoint_key, wire
+from penna.model.providers import (
     PROVIDERS,
     make_model,
     provider_key_from_env,
     validated_provider,
 )
-from ..model.repetition import RepetitionConfig
-from ..model.sampling import Sampling
-from ..model.structured import OutputSchema, call_stream
-from ..utils import events as ev
-from ..utils.async_ops import bounded_gather
+from penna.model.repetition import RepetitionConfig
+from penna.model.sampling import Sampling
+from penna.model.structured import OutputSchema, call_stream
+from penna.utils import events as ev
+from penna.utils.async_ops import bounded_gather
 
 if TYPE_CHECKING:
-    from ..context.config import Config
-    from ..context.settings import Settings
+    from penna.context.config import Config
+    from penna.context.settings import Settings
 
 VALID_ROLES = ("lead", "subagent", "classifier", "compact")
 MODEL_TIERS = ("tier1", "tier2")
@@ -341,7 +341,7 @@ _ENDPOINT_FIELDS = ("base_url", "model", "api_key")
 
 def _default_entry_rank(settings: "Settings") -> float:
     """Source rank of the scope that supplied the models.nodes.default entry (the highest scope that defines it)."""
-    from ..config.sources import JSON_SOURCES, RANK
+    from penna.config.sources import JSON_SOURCES, RANK
 
     scopes = (getattr(settings, "node_layers", None) or {}).get("default") or {}
     return max((RANK[sc] for sc in scopes if sc in JSON_SOURCES), default=RANK["local"])

@@ -16,13 +16,15 @@ from typing import TYPE_CHECKING, Any
 from rich.console import Console as RichConsole
 from rich.text import Text
 
-from .. import __version__
-from ..config.primitives import env_raw, env_str
-from ..utils import events as ev
-from ..utils.redact import redact
-from .args import parse_args, truncate_flag_value, validate_base_url, validate_cli_args
-from .bootstrap import BootstrapState
-from .commands import (
+from penna import __version__
+from penna.cli.args import (
+    parse_args,
+    truncate_flag_value,
+    validate_base_url,
+    validate_cli_args,
+)
+from penna.cli.bootstrap import BootstrapState
+from penna.cli.commands import (
     ALIASES,
     CLASSIFIER_DISABLED_JUDGES_REASON,
     CLASSIFIER_UNAVAILABLE_ROUTE_REASON,
@@ -37,7 +39,7 @@ from .commands import (
     run_plugin_subcommand,
     skill_command_prompt,
 )
-from .interactive import (
+from penna.cli.interactive import (
     build_session_renderer,
     create_session_router,
     prepare_startup_memory,
@@ -49,49 +51,52 @@ from .interactive import (
     warn_trace_failure,
     wire_interactive_session,
 )
-from .lifecycle import (
+from penna.cli.lifecycle import (
     RequestInterrupter,
     ShutdownMode,
     has_blocking_non_daemon_threads,
 )
-from .lifecycle import ShutdownState as _ShutdownState
-from .lifecycle import hard_exit as _hard_exit
-from .lifecycle import teardown_session as _teardown_session
-from .render import JsonOutput, diagnostic_warning, render_approval_preview
-from .term import restore_windows_console, setup_windows_console
-from .trust_gate import ensure_workspace_trust
-from .views import single_slot_notice, window_warnings
+from penna.cli.lifecycle import ShutdownState as _ShutdownState
+from penna.cli.lifecycle import hard_exit as _hard_exit
+from penna.cli.lifecycle import teardown_session as _teardown_session
+from penna.cli.render import JsonOutput, diagnostic_warning, render_approval_preview
+from penna.cli.term import restore_windows_console, setup_windows_console
+from penna.cli.trust_gate import ensure_workspace_trust
+from penna.cli.views import single_slot_notice, window_warnings
+from penna.config.primitives import env_raw, env_str
+from penna.utils import events as ev
+from penna.utils.redact import redact
 
 if TYPE_CHECKING:
     import argparse
 
     from rich.console import Console
 
-    from ..context.config import Config
-    from ..permission.trust import TrustDecision
-    from ..runtime.agent import Agent
-    from .input_layer import InputRouter
-    from .render import Renderer
+    from penna.cli.input_layer import InputRouter
+    from penna.cli.render import Renderer
+    from penna.context.config import Config
+    from penna.permission.trust import TrustDecision
+    from penna.runtime.agent import Agent
 
 
 def __getattr__(name: str) -> Any:
     if name == "InputRouter":
-        from .input_layer import InputRouter
+        from penna.cli.input_layer import InputRouter
         return InputRouter
     if name == "Choice":
-        from .tui_state import Choice
+        from penna.cli.tui_state import Choice
         return Choice
     if name == "project_shell_rows":
-        from .views import project_shell_rows
+        from penna.cli.views import project_shell_rows
         return project_shell_rows
     if name == "Renderer":
-        from .render import Renderer
+        from penna.cli.render import Renderer
         return Renderer
     if name == "load_env":
-        from ..context.config import load_env
+        from penna.context.config import load_env
         return load_env
     if name == "load_settings":
-        from ..context.settings import load_settings
+        from penna.context.settings import load_settings
         return load_settings
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
@@ -111,8 +116,8 @@ def _print_errors(console: Console, errors, label: str = "設定檔讀取失敗"
 def _sync_user_file(console: Console, loaded: Any) -> None:
     """Create or update the complete User file (~/.penna/settings.json) and its baseline before settings are read.
     Never stops startup: a failure is printed and the file is read as it is."""
-    from ..context.config import user_config_dir
-    from ..context.user_file import sync_user_file
+    from penna.context.config import user_config_dir
+    from penna.context.user_file import sync_user_file
 
     files = {f.source: f for f in getattr(loaded, "dotenv", ())}
     report = sync_user_file(user_config_dir(), files.get("user_env"), files.get("packaged_env"))
@@ -135,7 +140,7 @@ def _resolve_sandbox_config(cfg: Any, settings: Any) -> dict[str, Any]:
     values = {key: getattr(cfg, key) for key in _SANDBOX_CONFIG_DEFAULTS}
     if not getattr(cfg, "restrict_project", False):
         return values
-    from ..context.config import resolve_config_settings
+    from penna.context.config import resolve_config_settings
 
     safe_layers = {
         scope: vals for scope, vals in settings.layers.items() if scope not in ("project", "local")
@@ -165,7 +170,7 @@ async def _start_sandbox_proxy(agent: Agent) -> Any:
         return existing
     from dataclasses import replace
 
-    from ..utils.sandbox_proxy import SandboxAllowlistProxy
+    from penna.utils.sandbox_proxy import SandboxAllowlistProxy
 
     proxy = SandboxAllowlistProxy(allowed_domains=policy.allowed_domains)
     proxy_url = await proxy.start()
@@ -183,9 +188,9 @@ async def _start_sandbox_proxy(agent: Agent) -> Any:
 
 def _load_config_and_settings(args: argparse.Namespace, console: Console, *, resolve_node: bool = True,
                                sync_user: bool = True):
-    from ..config.defaults import set_constant_overrides
-    from ..config.sources import describe, hidden_by_environment
-    from ..context.config import (
+    from penna.config.defaults import set_constant_overrides
+    from penna.config.sources import describe, hidden_by_environment
+    from penna.context.config import (
         LOCAL_PROVIDER,
         ChildEnv,
         Config,
@@ -196,14 +201,14 @@ def _load_config_and_settings(args: argparse.Namespace, console: Console, *, res
         flags_from_args,
         resolve_config_settings,
     )
-    from ..model.dialect import parse_engine
-    from ..permission.modes import normalize_mode
+    from penna.model.dialect import parse_engine
+    from penna.permission.modes import normalize_mode
 
     restricted = bool(getattr(args, "restricted", False))
     child_env = ChildEnv()
     load_env_fn = _attr("load_env")
     if restricted:
-        from ..permission.trust import without_project_dotenv
+        from penna.permission.trust import without_project_dotenv
 
         with without_project_dotenv():
             loaded = load_env_fn()
@@ -254,7 +259,7 @@ def _load_config_and_settings(args: argparse.Namespace, console: Console, *, res
     needs_node = resolve_node or bool((settings.nodes or {}).get("default")) or (
         (cfg.provider or LOCAL_PROVIDER).strip().lower() != LOCAL_PROVIDER)
     if needs_node:
-        from ..model.pool import default_node_config, resolve_api_key
+        from penna.model.pool import default_node_config, resolve_api_key
 
         default_node = default_node_config(settings, cfg, node_errors, node_warnings)
         cfg.base_url, cfg.model, cfg.engine = default_node.base_url, default_node.model, default_node.engine
@@ -266,7 +271,7 @@ def _load_config_and_settings(args: argparse.Namespace, console: Console, *, res
 
 
 def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
-    from ..context.config import (
+    from penna.context.config import (
         USER_CONFIG_DIR_ENV,
         compaction_for,
         legacy_dirs,
@@ -276,24 +281,24 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
         traces_root,
         user_config_dir,
     )
-    from ..context.memory.store import resolve_stores
-    from ..context.project import ProjectContext
-    from ..context.session import Session
-    from ..context.settings import local_settings_path
-    from ..model.classifier import PermissionClassifier
-    from ..model.pool import ModelPool
-    from ..permission.checkpoint import CheckpointManager
-    from ..permission.engine import PermissionEngine
-    from ..runtime.agent import Agent, RunConfig, RuntimeServices
-    from ..runtime.agent_defs import load_agent_defs
-    from ..runtime.checks import edit_check_hook, edit_check_timeout, parse_checks
-    from ..runtime.hooks import HookDispatcher
-    from ..tools import default_tools
-    from ..tools.bash import JobManager
-    from ..tools.mcp import MCPManager
-    from ..tools.mcp_oauth import OAuthTokenStore
-    from ..tools.web_search import SearchConfig, SearchError, validate_search_config
-    from ..utils.sandbox import (
+    from penna.context.memory.store import resolve_stores
+    from penna.context.project import ProjectContext
+    from penna.context.session import Session
+    from penna.context.settings import local_settings_path
+    from penna.model.classifier import PermissionClassifier
+    from penna.model.pool import ModelPool
+    from penna.permission.checkpoint import CheckpointManager
+    from penna.permission.engine import PermissionEngine
+    from penna.runtime.agent import Agent, RunConfig, RuntimeServices
+    from penna.runtime.agent_defs import load_agent_defs
+    from penna.runtime.checks import edit_check_hook, edit_check_timeout, parse_checks
+    from penna.runtime.hooks import HookDispatcher
+    from penna.tools import default_tools
+    from penna.tools.bash import JobManager
+    from penna.tools.mcp import MCPManager
+    from penna.tools.mcp_oauth import OAuthTokenStore
+    from penna.tools.web_search import SearchConfig, SearchError, validate_search_config
+    from penna.utils.sandbox import (
         SandboxPolicy,
         detect_sandbox_status,
         parse_allowed_domains,
@@ -435,7 +440,7 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
                            style="yellow"), soft_wrap=True)
     for line in session.recovery.notices():
         console.print(Text(line, style="yellow"), soft_wrap=True)
-    from ..task.store import TaskStore
+    from penna.task.store import TaskStore
 
     tasks = TaskStore.for_workdir(cfg.workdir, cfg.task_list)
     if released := tasks.release_dead_claims():
@@ -458,11 +463,11 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
     _print_errors(console, agent_defs.errors, "Agent 定義問題")
     agent.enable_subagents(cfg.subagent_max_turns, agent_defs)
     if cfg.worktrees:
-        from ..task.worktree import WorktreeManager
+        from penna.task.worktree import WorktreeManager
 
         agent.use_worktrees(WorktreeManager(cfg.workdir))
     if cfg.browser:
-        from ..tools.browser import (
+        from penna.tools.browser import (
             BrowserSession,
             PlaywrightBackend,
             playwright_available,
@@ -470,7 +475,7 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
 
         if playwright_available():
             agent.use_browser(BrowserSession(PlaywrightBackend(headless=cfg.browser_headless)))
-    from ..context.plugins import approved_plugin_hooks, approved_plugin_mcp
+    from penna.context.plugins import approved_plugin_hooks, approved_plugin_mcp
 
     merged_hooks = list(settings.hooks)
     if project.plugin_discovery is not None:
@@ -497,8 +502,8 @@ def _schedule_startup_memory_consolidation(
     workspace_root: Path,
     session: Any = None,
 ) -> Any:
-    from ..context.memory.extract import maybe_consolidate_project_store
-    from ..context.memory.store import record_session_for_consolidation
+    from penna.context.memory.extract import maybe_consolidate_project_store
+    from penna.context.memory.store import record_session_for_consolidation
 
     async def _run() -> None:
         try:
@@ -536,7 +541,7 @@ def cycle_permission_mode(agent: Agent, *, console: Console | None = None) -> st
 def make_permission_prompt(console: Console, renderer: Renderer, router: InputRouter,
                            lock: asyncio.Lock | None = None, *, interrupt_on_cancel: bool = True,
                            workdir: Path | None = None, defer_when_drafting: bool = False):
-    from ..runtime.loop import PermissionResult
+    from penna.runtime.loop import PermissionResult
 
     choice_cls = _attr("Choice")
     lock = asyncio.Lock() if lock is None else lock
@@ -580,7 +585,7 @@ def make_permission_prompt(console: Console, renderer: Renderer, router: InputRo
 
 def make_background_permission_handler(can_use_tool):
     """將背景子代理的 ask 權限請求轉交給互動式權限確認介面（共用同一把 prompt_lock）。"""
-    from ..runtime.agent import (
+    from penna.runtime.agent import (
         BackgroundPermissionDecision,
         BackgroundPermissionRequest,
     )
@@ -712,7 +717,7 @@ def _try_plugin_subcommand(args: argparse.Namespace, boot: BootstrapState, conso
     if parsed is None:
         return None
     sub, rest = parsed
-    from ..permission.trust import TrustStore
+    from penna.permission.trust import TrustStore
 
     workdir = Path(args.workdir).expanduser().resolve() if args.workdir else Path.cwd()
     env_trust = env_str("AGENT_TRUST").lower() in ("1", "true", "yes", "on")
@@ -770,14 +775,14 @@ def _try_config_subcommand(args: argparse.Namespace, boot: BootstrapState, conso
 def run_init(args: argparse.Namespace, console: Console) -> int:
     """`penna --init` / `penna setup`: write the complete User file, put endpoint and model from the flags into it as
     Explicit Values, and put only the key into ~/.penna/.env (an existing .env is never touched)."""
-    from ..context.config import (
+    from penna.context.config import (
         init_user_env,
         mask_url_password,
         user_config_dir,
         user_dotenv_file,
     )
-    from ..context.settings import save_local_node, save_setting
-    from ..context.user_file import sync_user_file
+    from penna.context.settings import save_local_node, save_setting
+    from penna.context.user_file import sync_user_file
 
     for flag, value in (("--base-url", args.base_url), ("--model", args.model)):
         if value and (mask_url_password(value) != value or redact(value) != value):
@@ -919,7 +924,7 @@ def _prepare_main(argv=None, *, boot: BootstrapState | None = None, args: argpar
     if decision is None:
         boot.mark("args_parsed")
     try:
-        from ..context.config import user_config_dir
+        from penna.context.config import user_config_dir
 
         cfg_dir = user_config_dir()
         if cfg_dir.exists() and not cfg_dir.is_dir():
@@ -1001,7 +1006,7 @@ def _load_cli_output_schema(args: argparse.Namespace, console: Console, out: Any
     raw_path = getattr(args, "output_schema", None)
     if not raw_path:
         return None, None
-    from ..model.structured import load_output_schema
+    from penna.model.structured import load_output_schema
 
     try:
         schema = load_output_schema(raw_path)
@@ -1025,8 +1030,8 @@ def _finalize_cli_output_schema(schema: Any, done: Any, console: Console, out: A
         if hasattr(out, "flush_done"):
             out.flush_done()
         return 1
-    from ..model.client import repair_tool_json
-    from ..model.structured import extract_structured_json
+    from penna.model.client import repair_tool_json
+    from penna.model.structured import extract_structured_json
 
     try:
         parsed = extract_structured_json(done.final_text)
@@ -1056,7 +1061,7 @@ def _finalize_cli_output_schema(schema: Any, done: Any, console: Console, out: A
 
 async def _run_print_mode(args: argparse.Namespace, console: Console, agent: Agent, cfg: Config, out: Any, *,
                           json_out: bool) -> int:
-    from ..runtime.loop import install_hook_runners
+    from penna.runtime.loop import install_hook_runners
 
     output_schema, schema_rc = _load_cli_output_schema(args, console, out, json_out=json_out)
     if schema_rc is not None:
@@ -1070,7 +1075,7 @@ async def _run_print_mode(args: argparse.Namespace, console: Console, agent: Age
     install_hook_runners(agent)   # prompt 型 hook 在第一次 query 之前（session_start、/compact）就可能被叫到
     for ran in await agent.begin_session("resume" if agent.scope.session.messages else "startup"):
         out.handle(ran)
-    from ..permission.trust import TrustStore
+    from penna.permission.trust import TrustStore
 
     explicitly_trusted = bool(getattr(args, "trust", False)) or TrustStore.load().is_trusted(cfg.workdir)
     allow_print_mem_write = (
@@ -1131,7 +1136,7 @@ async def _run_print_mode(args: argparse.Namespace, console: Console, agent: Age
                 console.print(Text(msg, style="red"))
             return 2
     if (args.cont or args.resume) and agent.scope.session.persist:
-        from ..context.session import session_turn_lock
+        from penna.context.session import session_turn_lock
 
         with session_turn_lock(agent.scope.session.path):
             agent.scope.session.reload_from_disk()
@@ -1171,7 +1176,7 @@ async def _setup_interactive_ui(
 
 async def run_session(args: argparse.Namespace, boot: BootstrapState, console: Console, agent: Agent, cfg: Config, *,
                       screen=None, startup_notices: _StartupBufferConsole | None = None) -> int:
-    from ..runtime.loop import install_hook_runners
+    from penna.runtime.loop import install_hook_runners
 
     print_mode = args.prompt is not None
     json_out = print_mode and args.output_format != "text"

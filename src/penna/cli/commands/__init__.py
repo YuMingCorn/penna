@@ -2,22 +2,15 @@
 
 from __future__ import annotations
 
-from .memory_cmd import (
-    cmd_memory,
-)
-from .model_cmd import (
-    cmd_model,
-)
-from .model_ops import (
+from penna.cli.commands.memory_cmd import cmd_memory
+from penna.cli.commands.model_cmd import cmd_model
+from penna.cli.commands.model_ops import (
     CLASSIFIER_DISABLED_JUDGES_REASON,
     CLASSIFIER_UNAVAILABLE_ROUTE_REASON,
     resolve_classifier_model,
 )
-from .plugins_cmd import (
-    cmd_plugins,
-    run_plugin_subcommand,
-)
-from .registry import (
+from penna.cli.commands.plugins_cmd import cmd_plugins, run_plugin_subcommand
+from penna.cli.commands.registry import (
     ALIASES,
     COMMANDS,
     HANDLERS,
@@ -32,10 +25,8 @@ from .registry import (
     repetition_config,
     skill_command_prompt,
 )
-from .rewind_cmd import (
-    cmd_rewind,
-)
-from .session_cmd import (
+from penna.cli.commands.rewind_cmd import cmd_rewind
+from penna.cli.commands.session_cmd import (
     cmd_agents,
     cmd_btw,
     cmd_clear,
@@ -46,7 +37,7 @@ from .session_cmd import (
     cmd_trust,
     last_assistant_text,
 )
-from .settings_cmd import (
+from penna.cli.commands.settings_cmd import (
     HIDDEN_CONFIG_UI_KEYS,
     apply_config,
     cmd_settings,

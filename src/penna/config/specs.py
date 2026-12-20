@@ -7,8 +7,8 @@ import math
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from .modes import normalize_mode
-from .primitives import (
+from penna.config.modes import normalize_mode
+from penna.config.primitives import (
     EFFORT_VALUES,
     FALSE_VALUES,
     PROVIDER_NAMES,
@@ -17,7 +17,7 @@ from .primitives import (
     mask_url_password,
     normalize_base_url,
 )
-from .spinner import (
+from penna.config.spinner import (
     SPINNER_PRESET_CHOICES,
     THINKING_VISUAL_CHOICES,
     validate_custom_frames,

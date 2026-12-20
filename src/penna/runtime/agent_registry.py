@@ -10,10 +10,10 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from ..utils.humanize import fmt_tokens_si
-from . import events as ev
-from .subagent_transcript import SubagentTimeline, TimelineSnapshot
-from .usage import UsageTracker
+from penna.runtime import events as ev
+from penna.runtime.subagent_transcript import SubagentTimeline, TimelineSnapshot
+from penna.runtime.usage import UsageTracker
+from penna.utils.humanize import fmt_tokens_si
 
 DONE_VISIBLE_S = 10.0
 SYSTEM_DONE_VISIBLE_S = 3.0

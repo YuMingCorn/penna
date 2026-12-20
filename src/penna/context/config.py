@@ -18,33 +18,33 @@ from typing import (
 )
 from urllib.parse import urlsplit
 
-from ..config.defaults import float_constant, int_constant
-from ..config.primitives import DEFAULT_BASE_URL as DEFAULT_BASE_URL
-from ..config.primitives import DEFAULT_LANGUAGE as DEFAULT_LANGUAGE
-from ..config.primitives import EFFORT_VALUES as EFFORT_VALUES
-from ..config.primitives import FALLBACK_MODEL as FALLBACK_MODEL
-from ..config.primitives import FALSE_VALUES as _FALSE
-from ..config.primitives import LOCAL_PROVIDER as LOCAL_PROVIDER
-from ..config.primitives import PROJECT_DIR_NAME as PROJECT_DIR_NAME
-from ..config.primitives import PROVIDER_NAMES as PROVIDER_NAMES
-from ..config.primitives import TRUE_VALUES as _TRUE
-from ..config.primitives import USER_CONFIG_DIR_ENV as USER_CONFIG_DIR_ENV
-from ..config.primitives import USER_CONFIG_DIR_NAME as USER_CONFIG_DIR_NAME
-from ..config.primitives import ChildEnv as ChildEnv
-from ..config.primitives import env_bool as env_bool
-from ..config.primitives import env_str as env_str
-from ..config.primitives import is_placeholder_api_key as is_placeholder_api_key
-from ..config.primitives import mask_api_key as mask_api_key
-from ..config.primitives import mask_url_password as mask_url_password
-from ..config.primitives import normalize_base_url as normalize_base_url
-from ..config.primitives import parse_token_count as parse_token_count
-from ..config.primitives import penna_home as penna_home
-from ..config.primitives import project_dir as project_dir
-from ..config.primitives import safe_home as _safe_home
-from ..config.primitives import user_config_dir as user_config_dir
-from ..config.primitives import user_env_path as user_env_path
-from ..config.primitives import valid_env_name as valid_env_name
-from ..config.sources import (
+from penna.config.defaults import float_constant, int_constant
+from penna.config.primitives import DEFAULT_BASE_URL as DEFAULT_BASE_URL
+from penna.config.primitives import DEFAULT_LANGUAGE as DEFAULT_LANGUAGE
+from penna.config.primitives import EFFORT_VALUES as EFFORT_VALUES
+from penna.config.primitives import FALLBACK_MODEL as FALLBACK_MODEL
+from penna.config.primitives import FALSE_VALUES as _FALSE
+from penna.config.primitives import LOCAL_PROVIDER as LOCAL_PROVIDER
+from penna.config.primitives import PROJECT_DIR_NAME as PROJECT_DIR_NAME
+from penna.config.primitives import PROVIDER_NAMES as PROVIDER_NAMES
+from penna.config.primitives import TRUE_VALUES as _TRUE
+from penna.config.primitives import USER_CONFIG_DIR_ENV as USER_CONFIG_DIR_ENV
+from penna.config.primitives import USER_CONFIG_DIR_NAME as USER_CONFIG_DIR_NAME
+from penna.config.primitives import ChildEnv as ChildEnv
+from penna.config.primitives import env_bool as env_bool
+from penna.config.primitives import env_str as env_str
+from penna.config.primitives import is_placeholder_api_key as is_placeholder_api_key
+from penna.config.primitives import mask_api_key as mask_api_key
+from penna.config.primitives import mask_url_password as mask_url_password
+from penna.config.primitives import normalize_base_url as normalize_base_url
+from penna.config.primitives import parse_token_count as parse_token_count
+from penna.config.primitives import penna_home as penna_home
+from penna.config.primitives import project_dir as project_dir
+from penna.config.primitives import safe_home as _safe_home
+from penna.config.primitives import user_config_dir as user_config_dir
+from penna.config.primitives import user_env_path as user_env_path
+from penna.config.primitives import valid_env_name as valid_env_name
+from penna.config.sources import (
     ENV_SOURCES,
     JSON_SOURCES,
     DotenvFile,
@@ -54,23 +54,23 @@ from ..config.sources import (
     effective_rank,
     resolve_settings,
 )
-from ..config.specs import CONFIG_FIELD as CONFIG_FIELD
-from ..config.specs import CONFIG_SPECS as CONFIG_SPECS
-from ..config.specs import SAMPLING_ENV_KEYS as SAMPLING_ENV_KEYS
-from ..config.specs import THEME_NAMES as THEME_NAMES
-from ..config.specs import THINKING_DISPLAY_CHOICES as THINKING_DISPLAY_CHOICES
-from ..config.specs import TRACE_DIR_CHOICES as TRACE_DIR_CHOICES
-from ..config.specs import ConfigSpec as ConfigSpec
-from ..config.specs import ConfigSpecKind as ConfigSpecKind
-from ..config.specs import mask_extra_body as mask_extra_body
-from ..utils.file_lock import file_lock
-from ..utils.gitroot import git_repo_root
-from ..utils.private_files import PRIVATE_DIR_MODE, create_private_text
-from ..utils.redact import scrub_error_text as scrub_error_text
-from ..utils.temp_files import sibling_temp
+from penna.config.specs import CONFIG_FIELD as CONFIG_FIELD
+from penna.config.specs import CONFIG_SPECS as CONFIG_SPECS
+from penna.config.specs import SAMPLING_ENV_KEYS as SAMPLING_ENV_KEYS
+from penna.config.specs import THEME_NAMES as THEME_NAMES
+from penna.config.specs import THINKING_DISPLAY_CHOICES as THINKING_DISPLAY_CHOICES
+from penna.config.specs import TRACE_DIR_CHOICES as TRACE_DIR_CHOICES
+from penna.config.specs import ConfigSpec as ConfigSpec
+from penna.config.specs import ConfigSpecKind as ConfigSpecKind
+from penna.config.specs import mask_extra_body as mask_extra_body
+from penna.utils.file_lock import file_lock
+from penna.utils.gitroot import git_repo_root
+from penna.utils.private_files import PRIVATE_DIR_MODE, create_private_text
+from penna.utils.redact import scrub_error_text as scrub_error_text
+from penna.utils.temp_files import sibling_temp
 
 if TYPE_CHECKING:
-    from .compact import CompactionConfig
+    from penna.context.compact import CompactionConfig
 
 _FRONTIER_MODEL = re.compile(r"^(?!gpt-oss)(gpt-|chatgpt|o\d+(-|$)|claude|gemini|grok)", re.IGNORECASE)
 
@@ -732,7 +732,7 @@ def apply_model_profile(cfg: "Config", requested: str, explicit: set[str]) -> No
 
 
 def compaction_for(cfg: Config, context_tokens: int | None = None) -> "CompactionConfig":
-    from .compact import CompactionConfig
+    from penna.context.compact import CompactionConfig
 
     window = cfg.context_tokens if context_tokens is None else context_tokens
     comp = CompactionConfig.for_window(window, cfg.compact_clear_tokens, cfg.compact_summary_tokens,

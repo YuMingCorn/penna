@@ -15,20 +15,20 @@ from typing import (
     cast,
 )
 
-from ..config.defaults import int_constant
-from ..model.client import repair_tool_json
-from ..permission.engine import Decision
-from ..tools.base import Tool, ToolContext, ToolOutput, ToolRegistry, limit_output
-from ..tools.schema import format_example_hint, validate_args
-from ..utils.json_text import loads_untrusted
-from . import events as ev
-from .hooks import HookDispatcher, HookOrigin, ToolGate
-from .limits import bounded_gather, settle
-from .loop_guard import LoopBreak, LoopGuard
-from .trace import judge_scope, spill_ephemeral_output
+from penna.config.defaults import int_constant
+from penna.model.client import repair_tool_json
+from penna.permission.engine import Decision
+from penna.runtime import events as ev
+from penna.runtime.hooks import HookDispatcher, HookOrigin, ToolGate
+from penna.runtime.limits import bounded_gather, settle
+from penna.runtime.loop_guard import LoopBreak, LoopGuard
+from penna.runtime.trace import judge_scope, spill_ephemeral_output
+from penna.tools.base import Tool, ToolContext, ToolOutput, ToolRegistry, limit_output
+from penna.tools.schema import format_example_hint, validate_args
+from penna.utils.json_text import loads_untrusted
 
 if TYPE_CHECKING:
-    from .agent import Agent
+    from penna.runtime.agent import Agent
 
 NO_EARLY_LAUNCH = frozenset({"Agent"})
 

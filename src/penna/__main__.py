@@ -1,3 +1,3 @@
-from .cli import main
+from penna.cli import main
 
 main()

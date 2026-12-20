@@ -13,11 +13,11 @@ from typing import TYPE_CHECKING, Any
 from prompt_toolkit.formatted_text import ANSI, to_formatted_text
 from prompt_toolkit.utils import get_cwidth
 
-from ...utils.humanize import format_duration
-from ..term import replay_text, split_raw_lines
+from penna.cli.term import replay_text, split_raw_lines
+from penna.utils.humanize import format_duration
 
 if TYPE_CHECKING:
-    from .fullscreen import FullScreen
+    from penna.cli.screen.fullscreen import FullScreen
 
 Fragments = list[tuple[str, str]]
 

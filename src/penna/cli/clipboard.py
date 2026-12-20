@@ -14,7 +14,7 @@ import sys
 import time
 from typing import Any
 
-from ..config.primitives import env_raw
+from penna.config.primitives import env_raw
 
 CF_UNICODETEXT = 13
 GMEM_MOVEABLE = 0x0002

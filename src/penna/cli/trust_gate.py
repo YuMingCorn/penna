@@ -4,8 +4,8 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from ..config.primitives import env_str
-from ..permission.trust import (
+from penna.config.primitives import env_str
+from penna.permission.trust import (
     Trust,
     TrustDecision,
     TrustStore,
@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 def _risk_lines(console: Console, risks: WorkspaceRiskSummary) -> Text:
     from rich.text import Text
 
-    from .render import safe
+    from penna.cli.render import safe
 
     out = Text()
     for line in risks.bullets():
@@ -33,7 +33,7 @@ def _risk_lines(console: Console, risks: WorkspaceRiskSummary) -> Text:
 def _restricted_notice(console: Console, root: Path, risks: WorkspaceRiskSummary, how_to_trust: str) -> None:
     from rich.text import Text
 
-    from .render import safe
+    from penna.cli.render import safe
 
     note = Text(f"受限模式：{safe(console, str(root))}\n這個資料夾還沒有信任，已略過它會自動執行的內容與端點設定：\n",
                 style="yellow")
@@ -46,8 +46,8 @@ def _ask_trust(console: Console, root: Path, risks: WorkspaceRiskSummary, input_
     from rich.panel import Panel
     from rich.text import Text
 
-    from .render import safe
-    from .theme import current_theme
+    from penna.cli.render import safe
+    from penna.cli.theme import current_theme
 
     body = Text(f"你是否信任這個專案資料夾？\n\n  {safe(console, str(root))}\n\n"
                 "它帶有下列設定，信任後 penna 才會執行或採用：\n")

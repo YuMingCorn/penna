@@ -11,10 +11,8 @@ from prompt_toolkit.layout.controls import UIContent, UIControl
 from prompt_toolkit.mouse_events import MouseButton, MouseEventType
 from prompt_toolkit.utils import get_cwidth
 
-from ..keymap import caret_point
-from ..theme import no_color_enabled
-from ..tui_state import AppStateStore, Focus
-from .transcript import (
+from penna.cli.keymap import caret_point
+from penna.cli.screen.transcript import (
     Fragments,
     Transcript,
     composer_prompt_prefix,
@@ -22,11 +20,13 @@ from .transcript import (
     output_encoding,
     waiting_rows,
 )
+from penna.cli.theme import no_color_enabled
+from penna.cli.tui_state import AppStateStore, Focus
 
 if TYPE_CHECKING:
-    from ..bootstrap import BootstrapState
-    from ..input_layer import Choice
-    from .fullscreen import FullScreen
+    from penna.cli.bootstrap import BootstrapState
+    from penna.cli.input_layer import Choice
+    from penna.cli.screen.fullscreen import FullScreen
 
 COALESCED_TICK_S = 0.1
 WHEEL_ROWS = 3
@@ -55,7 +55,7 @@ class OutputControl(UIControl):
     def create_content(self, width: int, height: int) -> UIContent:
         panel = self.screen.panel
         if panel is not None:           # 只有 /settings 這類整頁面板蓋掉對話；AskUser 表單畫在分隔線下方
-            from ..panels.common import split_lines
+            from penna.cli.panels.common import split_lines
             rows = split_lines(panel.render(width - 1, height))
             cursor = caret_point(rows)
             self.has_caret = cursor is not None

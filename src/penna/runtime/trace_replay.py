@@ -9,8 +9,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from .loop_guard import LoopGuard, LoopGuardConfig
-from .trace_diagnostics import (
+from penna.runtime.loop_guard import LoopGuard, LoopGuardConfig
+from penna.runtime.trace_diagnostics import (
     TraceRun,
     env_known_secrets,
     is_loop_guard_text,

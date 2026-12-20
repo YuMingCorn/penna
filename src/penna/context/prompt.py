@@ -5,9 +5,9 @@ import sys
 import time
 from pathlib import Path
 
-from ..context.config import DEFAULT_LANGUAGE, user_config_dir
-from ..context.project import Block
-from ..utils.shell import Shell, current_shell
+from penna.context.config import DEFAULT_LANGUAGE, user_config_dir
+from penna.context.project import Block
+from penna.utils.shell import Shell, current_shell
 
 SMALL_WINDOW_PROMPT_THRESHOLD = 32_768
 USER_SYSTEM_APPEND_FILE = "system-append.md"

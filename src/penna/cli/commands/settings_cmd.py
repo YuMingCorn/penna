@@ -10,64 +10,9 @@ from typing import Any
 from rich.console import Console
 from rich.text import Text
 
-from ...cli.render import data_table, kv_table, safe, section
-from ...config.defaults import (
-    CONSTANTS,
-    GROUPS,
-    Constant,
-    constant,
-    constant_overrides,
-    int_constant,
-    set_constant_overrides,
-)
-from ...config.primitives import env_str
-from ...config.sources import (
-    JSON_SOURCES,
-    Candidate,
-    Resolved,
-    SourceInputs,
-    describe,
-    resolve,
-    shadow_summary,
-    short_label,
-    visible_shadowed,
-    written_value_notice,
-)
-from ...context.config import (
-    CONFIG_FIELD,
-    CONFIG_SPECS,
-    PROFILE_REGISTRY,
-    SAMPLING_ENV_KEYS,
-    USER_SCOPE_KEYS,
-    compaction_for,
-    config_value,
-    mask_url_password,
-    profile_guards,
-    resolve_config_settings,
-)
-from ...context.settings import (
-    SCOPES,
-    load_settings,
-    reset_constant,
-    reset_setting,
-    save_constant,
-    save_setting,
-)
-from ...context.user_file import slot_for_setting
-from ...model.sampling import Sampling
-from ...permission.modes import MODES
-from ...runtime.loop import install_hook_runners
-from ..args import validate_base_url
-from ..panels.common import rich_lines
-from ..panels.panel import UI_SCOPE_CYCLE, ConfigRow, ConstantRow, SettingsPanel
-from ..quill import quill
-from ..slider import SliderSpec, numeric_slider, preset_slider
-from ..spinner import spinner_spec_from_config
-from ..theme import DEFAULT_THEME, THEMES, current_theme, list_themes, set_theme
-from ..tui_state import Choice
-from ..views import effective_window, stats_view, status_view, usage_view
-from .model_ops import build_models_callbacks, sync_agent_models
-from .registry import (
+from penna.cli.args import validate_base_url
+from penna.cli.commands.model_ops import build_models_callbacks, sync_agent_models
+from penna.cli.commands.registry import (
     MODEL_SCOPE_DEFAULT,
     App,
     Result,
@@ -81,6 +26,61 @@ from .registry import (
     repetition_config,
     scope_path,
 )
+from penna.cli.panels.common import rich_lines
+from penna.cli.panels.panel import UI_SCOPE_CYCLE, ConfigRow, ConstantRow, SettingsPanel
+from penna.cli.quill import quill
+from penna.cli.render import data_table, kv_table, safe, section
+from penna.cli.slider import SliderSpec, numeric_slider, preset_slider
+from penna.cli.spinner import spinner_spec_from_config
+from penna.cli.theme import DEFAULT_THEME, THEMES, current_theme, list_themes, set_theme
+from penna.cli.tui_state import Choice
+from penna.cli.views import effective_window, stats_view, status_view, usage_view
+from penna.config.defaults import (
+    CONSTANTS,
+    GROUPS,
+    Constant,
+    constant,
+    constant_overrides,
+    int_constant,
+    set_constant_overrides,
+)
+from penna.config.primitives import env_str
+from penna.config.sources import (
+    JSON_SOURCES,
+    Candidate,
+    Resolved,
+    SourceInputs,
+    describe,
+    resolve,
+    shadow_summary,
+    short_label,
+    visible_shadowed,
+    written_value_notice,
+)
+from penna.context.config import (
+    CONFIG_FIELD,
+    CONFIG_SPECS,
+    PROFILE_REGISTRY,
+    SAMPLING_ENV_KEYS,
+    USER_SCOPE_KEYS,
+    compaction_for,
+    config_value,
+    mask_url_password,
+    profile_guards,
+    resolve_config_settings,
+)
+from penna.context.settings import (
+    SCOPES,
+    load_settings,
+    reset_constant,
+    reset_setting,
+    save_constant,
+    save_setting,
+)
+from penna.context.user_file import slot_for_setting
+from penna.model.sampling import Sampling
+from penna.permission.modes import MODES
+from penna.runtime.loop import install_hook_runners
 
 
 @command("/theme", "", "檢視或切換 TUI 配色主題", "config")

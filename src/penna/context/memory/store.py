@@ -14,24 +14,24 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Literal, Protocol, cast, get_args
 from urllib.parse import quote, unquote
 
-from ...config.defaults import int_constant
-from ...config.primitives import env_copy
-from ...model.client import repair_tool_json
-from ...model.structured import OutputSchema, call_stream, extract_structured_json
-from ...utils.file_lock import file_lock
-from ...utils.gitroot import git_repo_root
-from ...utils.json_text import loads_untrusted
-from ...utils.redact import redact_secrets
-from ...utils.temp_files import write_atomic
-from ..compact import shorten_message
-from ..config import sanitize_path_key, user_config_dir
-from ..frontmatter import (
+from penna.config.defaults import int_constant
+from penna.config.primitives import env_copy
+from penna.context.compact import shorten_message
+from penna.context.config import sanitize_path_key, user_config_dir
+from penna.context.frontmatter import (
     DEFAULT_FRONTMATTER_MAX_BYTES,
     DEFAULT_FRONTMATTER_MAX_LINES,
     parse_simple_frontmatter,
     read_frontmatter_head,
     strip_frontmatter,
 )
+from penna.model.client import repair_tool_json
+from penna.model.structured import OutputSchema, call_stream, extract_structured_json
+from penna.utils.file_lock import file_lock
+from penna.utils.gitroot import git_repo_root
+from penna.utils.json_text import loads_untrusted
+from penna.utils.redact import redact_secrets
+from penna.utils.temp_files import write_atomic
 
 logger = logging.getLogger(__name__)
 
@@ -1340,7 +1340,7 @@ MEMORY_SELECT_OUTPUT_SCHEMA = OutputSchema(
 
 async def _ask_model(model: Any, headers: list[MemoryHeader], user_prompt: str, limit: int,
                      recent_tools: list[str]) -> str:
-    from ...utils import events as ev
+    from penna.utils import events as ev
 
     tools = f"<recent-tools>{_inert_select(', '.join(recent_tools))}</recent-tools>\n" if recent_tools else ""
     catalog = "\n".join(

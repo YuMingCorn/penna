@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from ..utils.documents import (
+from penna.utils.documents import (
     BINARY_DOCUMENTS,
     EXCEL_MAX_COLUMNS,
     LEGACY_FORMATS,

@@ -10,7 +10,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
-from ..config.primitives import env_raw
+from penna.config.primitives import env_raw
 
 
 def resolve_editor_command(editor: str | Sequence[str] | None = None) -> list[str]:

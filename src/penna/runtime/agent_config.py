@@ -12,30 +12,30 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
-from ..config.defaults import (
+from penna.config.defaults import (
     CONSTANTS,
     constant_overrides,
     float_constant,
     int_constant,
 )
-from ..context.compact import CompactionConfig
-from ..context.config import DEFAULT_LANGUAGE
-from ..context.session import Session
-from ..model.dialect import WindowFact
-from ..model.endpoint import ResizableSemaphore
-from ..model.pool import NoModelConfiguredError
-from ..permission.modes import never_asks
-from .limits import BudgetLedger, RunLimits, bounded_gather
+from penna.context.compact import CompactionConfig
+from penna.context.config import DEFAULT_LANGUAGE
+from penna.context.session import Session
+from penna.model.dialect import WindowFact
+from penna.model.endpoint import ResizableSemaphore
+from penna.model.pool import NoModelConfiguredError
+from penna.permission.modes import never_asks
+from penna.runtime.limits import BudgetLedger, RunLimits, bounded_gather
 
 if TYPE_CHECKING:
     from _typeshed import DataclassInstance
 
-    from ..context.project import Block
-    from ..model.client import ModelClient
-    from ..tools import ToolRegistry
-    from . import events as ev
-    from .agent import Agent
-    from .usage import UsageTracker
+    from penna.context.project import Block
+    from penna.model.client import ModelClient
+    from penna.runtime import events as ev
+    from penna.runtime.agent import Agent
+    from penna.runtime.usage import UsageTracker
+    from penna.tools import ToolRegistry
 
     AskUserFn = Callable[[ev.UserQuestion], Awaitable[list[ev.QuestionAnswer] | None]]
 else:

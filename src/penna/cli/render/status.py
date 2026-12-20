@@ -9,9 +9,17 @@ from rich.cells import cell_len
 from rich.console import Console
 from rich.text import Text
 
-from ..keymap import ACTIVITY_VIEWER_LABEL
-from ..theme import current_theme
-from .primitives import bar_style, can_print, fmt_k, fmt_pct, fmt_s, safe, usage_bar
+from penna.cli.keymap import ACTIVITY_VIEWER_LABEL
+from penna.cli.render.primitives import (
+    bar_style,
+    can_print,
+    fmt_k,
+    fmt_pct,
+    fmt_s,
+    safe,
+    usage_bar,
+)
+from penna.cli.theme import current_theme
 
 MIN_TASK_CELLS = 8
 

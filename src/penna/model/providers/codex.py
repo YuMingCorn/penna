@@ -35,19 +35,25 @@ from typing import Any
 
 import httpx
 
-from ...utils.events import (
+from penna.model.client import ModelHTTPError, usage_event
+from penna.model.client import sse_chunks as _sse_chunks
+from penna.model.providers.base import (
+    ProviderModel,
+    content_text,
+    image_url_of,
+    merge_dict,
+    system_text,
+)
+from penna.model.sampling import Sampling, sanitize_extra_body
+from penna.model.structured import OutputSchema
+from penna.utils.events import (
     Event,
     TextDelta,
     ThinkingDelta,
     ToolCallArgsDelta,
     ToolCallStart,
 )
-from ...utils.redact import scrub_error_text
-from ..client import ModelHTTPError, usage_event
-from ..client import sse_chunks as _sse_chunks
-from ..sampling import Sampling, sanitize_extra_body
-from ..structured import OutputSchema
-from .base import ProviderModel, content_text, image_url_of, merge_dict, system_text
+from penna.utils.redact import scrub_error_text
 
 EXTRA_KEY = "openai"       # 附在 tool call 的 extra_content 底下的鍵
 CODEX_EFFORT_LEVELS: tuple[str, ...] = ("none", "minimal", "low", "medium", "high", "xhigh")

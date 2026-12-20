@@ -9,11 +9,9 @@ from collections.abc import Collection
 from pathlib import Path
 from typing import Any
 
-from ...utils.file_lock import file_lock
-from ...utils.temp_files import sibling_temp
-from ..config import penna_home
-from .loader import load_manifest, load_plugin_pack
-from .marketplace import (
+from penna.context.config import penna_home
+from penna.context.plugins.loader import load_manifest, load_plugin_pack
+from penna.context.plugins.marketplace import (
     async_clone_repo,
     clone_repo,
     normalize_git_url,
@@ -21,7 +19,7 @@ from .marketplace import (
     temp_clone_dir,
     validate_git_url,
 )
-from .models import (
+from penna.context.plugins.models import (
     PluginInstallError,
     PluginPack,
     is_link,
@@ -30,6 +28,8 @@ from .models import (
     resolve_contained,
     valid_plugin_prefix,
 )
+from penna.utils.file_lock import file_lock
+from penna.utils.temp_files import sibling_temp
 
 
 def _install_from_dir(src_root: Path, plugins_dir: Path, *, force: bool) -> PluginPack:
@@ -236,7 +236,7 @@ def _sync_revoke_plugin_exec(prefixes: Collection[str], plugins_dir: Path, *, ho
 
 def set_plugin_enabled(prefix: str, enabled: bool, *, home: Path | None = None) -> list[str]:
     """Enable or disable a Plugin Pack in user settings' `disabledPlugins`."""
-    from ..settings import set_plugin_disabled
+    from penna.context.settings import set_plugin_disabled
 
     cleaned = str(prefix or "").strip()
     if not valid_plugin_prefix(cleaned):
@@ -246,7 +246,7 @@ def set_plugin_enabled(prefix: str, enabled: bool, *, home: Path | None = None) 
 
 def set_plugin_exec_approved(prefix: str, approved: bool, *, home: Path | None = None) -> list[str]:
     """Approve or revoke bundled hooks/MCP execution for a Plugin Pack in user settings."""
-    from ..settings import set_plugin_exec_approved as _set_exec_approved
+    from penna.context.settings import set_plugin_exec_approved as _set_exec_approved
 
     return _set_exec_approved(prefix, approved, home=home)
 

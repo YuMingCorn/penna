@@ -4,7 +4,7 @@ from collections.abc import AsyncIterator, Collection, Iterator, Mapping
 from typing import Any
 from urllib.parse import urlparse
 
-from ..utils.json_text import loads_untrusted
+from penna.utils.json_text import loads_untrusted
 
 SUPPORTED_PROTOCOL_VERSIONS: tuple[str, ...] = ("2025-06-18", "2025-03-26", "2024-11-05")
 PROTOCOL_VERSION: str = SUPPORTED_PROTOCOL_VERSIONS[0]

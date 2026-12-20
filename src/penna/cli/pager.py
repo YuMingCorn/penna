@@ -9,9 +9,9 @@ from collections.abc import Callable, Sequence
 from prompt_toolkit.buffer import Buffer
 from prompt_toolkit.utils import get_cwidth
 
-from .panels.panel import NAV_CHAR_KEYS
-from .render import tool_style
-from .theme import current_theme
+from penna.cli.panels.panel import NAV_CHAR_KEYS
+from penna.cli.render import tool_style
+from penna.cli.theme import current_theme
 
 Fragments = list[tuple[str, str]]
 LineItem = str | Fragments

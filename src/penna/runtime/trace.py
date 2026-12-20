@@ -95,22 +95,22 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, NamedTuple
 
-from .. import __version__ as _PENNA_VERSION
-from ..context.config import mask_url_password, scrub_error_text
-from ..model.client import unwrap_model
-from ..model.structured import OutputSchema, call_stream
-from ..utils import events as ev
-from ..utils.async_ops import has_running_loop as _has_running_loop
-from ..utils.file_lock import file_lock
-from ..utils.json_text import dumps_utf8_safe
-from ..utils.observability import (
+from penna import __version__ as _PENNA_VERSION
+from penna.context.config import mask_url_password, scrub_error_text
+from penna.model.client import unwrap_model
+from penna.model.structured import OutputSchema, call_stream
+from penna.utils import events as ev
+from penna.utils.async_ops import has_running_loop as _has_running_loop
+from penna.utils.file_lock import file_lock
+from penna.utils.json_text import dumps_utf8_safe
+from penna.utils.observability import (
     OBS_TYPE,
     ObservabilityLog,
     ResourceMonitor,
     sample_resources,
 )
-from ..utils.private_files import PRIVATE_DIR_MODE
-from ..utils.stream_flags import JUDGE_WRAPPER
+from penna.utils.private_files import PRIVATE_DIR_MODE
+from penna.utils.stream_flags import JUDGE_WRAPPER
 
 SCHEMA = 2
 MAX_SPILL_BYTES = 500 * 1024 * 1024
@@ -833,6 +833,6 @@ def traced_when_in_judge_scope(model: Any, role: str) -> Any:
     return traced(model, scope[0], role, scope[1]) if scope is not None else model
 
 
-from ..utils.observability import register_trace_factory as _register_trace_factory  # noqa: E402
+from penna.utils.observability import register_trace_factory as _register_trace_factory  # noqa: E402
 
 _register_trace_factory(Trace.for_session)

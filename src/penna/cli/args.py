@@ -3,8 +3,8 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-from .. import __version__
-from ..permission.modes import MODE_ALIASES, MODES
+from penna import __version__
+from penna.permission.modes import MODE_ALIASES, MODES
 
 TYPE_CHECKING = False   # 型別檢查器認得這個名稱
 if TYPE_CHECKING:
@@ -31,7 +31,7 @@ def truncate_flag_value(value: str, limit: int = _MAX_FLAG_ECHO_CHARS) -> str:
 def validate_base_url(raw: str) -> str:
     from urllib.parse import urlsplit
 
-    from ..context.config import normalize_base_url
+    from penna.context.config import normalize_base_url
 
     cleaned = str(raw or "").strip()
     if not cleaned or any(ch in cleaned for ch in ("\r", "\n", "\x00")) or any(ch.isspace() for ch in cleaned):

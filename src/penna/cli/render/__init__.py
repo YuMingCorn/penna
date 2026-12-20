@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from .cards import (
+from penna.cli.render.cards import (
     agent_status_text,
     agent_text,
     card_text,
@@ -13,8 +13,8 @@ from .cards import (
     timeline_tool_cards,
     tool_item_to_card,
 )
-from .json_out import JsonOutput
-from .primitives import (
+from penna.cli.render.json_out import JsonOutput
+from penna.cli.render.primitives import (
     AGENT_DOT_STYLE,
     CARD_STATE_STYLE,
     GLYPH_FALLBACK,
@@ -39,10 +39,16 @@ from .primitives import (
     usage_bar,
     water_style,
 )
-from .renderer import Renderer, format_model_retry
-from .status import MIN_TASK_CELLS, clip_text, crop_cells, status_line, task_status_bits
-from .subagent import render_subagent_detail_lines
-from .tools import (
+from penna.cli.render.renderer import Renderer, format_model_retry
+from penna.cli.render.status import (
+    MIN_TASK_CELLS,
+    clip_text,
+    crop_cells,
+    status_line,
+    task_status_bits,
+)
+from penna.cli.render.subagent import render_subagent_detail_lines
+from penna.cli.render.tools import (
     TOOL_RENDER_SPECS,
     ToolRenderSpec,
     classify_result,

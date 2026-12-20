@@ -11,11 +11,16 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
-from ..config.defaults import int_constant
-from ..config.primitives import PROJECT_DIR_NAME, env_present, env_raw
-from .base import ToolContext, is_secret_env_name, resolve_path, validate_path_input
-from .base import rel_path as _rel
-from .documents import MAX_TEXT_FILE_BYTES, looks_binary
+from penna.config.defaults import int_constant
+from penna.config.primitives import PROJECT_DIR_NAME, env_present, env_raw
+from penna.tools.base import (
+    ToolContext,
+    is_secret_env_name,
+    resolve_path,
+    validate_path_input,
+)
+from penna.tools.base import rel_path as _rel
+from penna.tools.documents import MAX_TEXT_FILE_BYTES, looks_binary
 
 PRUNE_DIRS = frozenset({".git", ".hg", ".svn", ".bzr", ".jj", ".sl", ".venv", "venv", "node_modules", "__pycache__", ".mypy_cache",
                         ".pytest_cache", ".ruff_cache", ".tox", ".hypothesis", ".idea", ".eggs"})

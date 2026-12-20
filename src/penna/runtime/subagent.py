@@ -7,18 +7,12 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
-from ..config.defaults import float_constant
-from ..model.client import unwrap_model_endpoint
-from ..model.pool import NoModelConfiguredError
-from ..permission.modes import MODES, never_asks
-from ..runtime import events as ev
-from ..runtime.agent_registry import DONE, FAILED, QUEUED, RUNNING, STOPPED
-from ..task.runner import TaskLimitError
-from ..task.store import TaskError
-from ..task.worktree import Worktree, WorktreeError, WorktreeManager
-from ..tools.base import Tool, ToolContext, ToolOutput, obj
-from ..utils.pricing import estimate_cost_usd
-from .agent_defs import (
+from penna.config.defaults import float_constant
+from penna.model.client import unwrap_model_endpoint
+from penna.model.pool import NoModelConfiguredError
+from penna.permission.modes import MODES, never_asks
+from penna.runtime import events as ev
+from penna.runtime.agent_defs import (
     GENERAL,
     AgentDefs,
     announce_start,
@@ -26,9 +20,10 @@ from .agent_defs import (
     default_agent_defs,
     definition_model_hint,
 )
-from .executor import PermissionResult
-from .limits import settle
-from .subagent_policy import (
+from penna.runtime.agent_registry import DONE, FAILED, QUEUED, RUNNING, STOPPED
+from penna.runtime.executor import PermissionResult
+from penna.runtime.limits import settle
+from penna.runtime.subagent_policy import (
     ASK_NOTE,
     EXCLUDED_TOOLS,
     NO_ASK_NOTE,
@@ -53,16 +48,21 @@ from .subagent_policy import (
     with_handover,
     with_stopped_jobs,
 )
-from .subagent_slots import (
+from penna.runtime.subagent_slots import (
     Forward,
     bg_limit_error,
     effective_max_background_tasks,
     make_endpoint_slot_helpers,
 )
+from penna.task.runner import TaskLimitError
+from penna.task.store import TaskError
+from penna.task.worktree import Worktree, WorktreeError, WorktreeManager
+from penna.tools.base import Tool, ToolContext, ToolOutput, obj
+from penna.utils.pricing import estimate_cost_usd
 
 if TYPE_CHECKING:
-    from ..model.client import ModelClient
-    from ..runtime.agent import Agent
+    from penna.model.client import ModelClient
+    from penna.runtime.agent import Agent
 
 CanUseTool = Callable[[ev.PermissionRequest], Awaitable[PermissionResult]]
 
@@ -112,7 +112,7 @@ def _progress_reporter(tctx: ToolContext) -> Callable[[Any], None]:
 
 async def _drive(child: Agent, prompt: str, can_use_tool: Any, forward: Forward | None,
                  progress: Callable[[Any], None] | None = None) -> ev.Done | None:
-    from ..runtime.loop import query
+    from penna.runtime.loop import query
 
     done: ev.Done | None = None
     async for e in query(prompt, child, can_use_tool=can_use_tool):

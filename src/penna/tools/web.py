@@ -6,10 +6,10 @@ from html.parser import HTMLParser
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
-from .. import __version__
-from ..config.defaults import int_constant
-from .base import Tool, ToolContext, ToolOutput, obj, truncate
-from .documents import looks_binary
+from penna import __version__
+from penna.config.defaults import int_constant
+from penna.tools.base import Tool, ToolContext, ToolOutput, obj, truncate
+from penna.tools.documents import looks_binary
 
 if TYPE_CHECKING:
     import httpx

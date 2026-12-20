@@ -5,11 +5,11 @@ import json
 from collections.abc import Callable, Sequence
 from typing import Any, Literal, cast
 
-from ..task.store import STATUSES, Task, TaskError, TaskStore
-from ..task.worktree import WorktreeError, WorktreeManager
-from ..utils import events as ev
-from .base import Tool, ToolContext, ToolOutput, obj
-from .worktree import prepare_worktree, worktree_note
+from penna.task.store import STATUSES, Task, TaskError, TaskStore
+from penna.task.worktree import WorktreeError, WorktreeManager
+from penna.tools.base import Tool, ToolContext, ToolOutput, obj
+from penna.tools.worktree import prepare_worktree, worktree_note
+from penna.utils import events as ev
 
 
 def _changed(tctx: ToolContext, task: Task, action: Literal["created", "updated"]) -> None:

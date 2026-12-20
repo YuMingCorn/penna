@@ -23,7 +23,24 @@ from typing import Any, ClassVar
 
 import httpx
 
-from ...utils.events import (
+from penna.model.client import (
+    ModelHTTPError,
+    RetryCallback,
+    RetryStatus,
+    emit_retry_status,
+    repair_tool_json,
+)
+from penna.model.providers.base import (
+    ProviderModel,
+    content_text,
+    image_url_of,
+    merge_dict,
+    parse_data_url,
+    system_text,
+)
+from penna.model.sampling import Sampling, sanitize_extra_body
+from penna.model.structured import OutputSchema
+from penna.utils.events import (
     Event,
     Notice,
     StreamDone,
@@ -33,24 +50,7 @@ from ...utils.events import (
     ToolCallStart,
     Usage,
 )
-from ...utils.json_text import loads_untrusted
-from ..client import (
-    ModelHTTPError,
-    RetryCallback,
-    RetryStatus,
-    emit_retry_status,
-    repair_tool_json,
-)
-from ..sampling import Sampling, sanitize_extra_body
-from ..structured import OutputSchema
-from .base import (
-    ProviderModel,
-    content_text,
-    image_url_of,
-    merge_dict,
-    parse_data_url,
-    system_text,
-)
+from penna.utils.json_text import loads_untrusted
 
 _THINKING_KINDS = ("thinking", "redacted_thinking")
 _CACHEABLE = frozenset({"text", "image", "tool_use", "tool_result", "document"})   # thinking 區塊與空文字區塊不能放 cache_control

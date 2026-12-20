@@ -2,9 +2,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..context.project import ProjectContext, listed_skills, skill_text, skill_unmet
-from ..utils.events import SkillLoaded
-from .base import Tool, ToolContext, ToolOutput, obj
+from penna.context.project import ProjectContext, listed_skills, skill_text, skill_unmet
+from penna.tools.base import Tool, ToolContext, ToolOutput, obj
+from penna.utils.events import SkillLoaded
 
 
 def _current_project(project: ProjectContext, ctx: ToolContext) -> ProjectContext:

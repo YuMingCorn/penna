@@ -11,11 +11,20 @@ from typing import TYPE_CHECKING, Any
 from rich.console import Console
 from rich.text import Text
 
-from ..config.defaults import int_constant
-from ..config.primitives import env_copy, is_placeholder_api_key, mask_url_password
-from ..utils.humanize import fmt_bytes
-from ..utils.redact import MIN_LITERAL_SECRET_CHARS, redact_secrets
-from ..utils.shell import (
+from penna.cli.history import mask_command_secrets
+from penna.cli.render import (
+    CARD_STATE_STYLE,
+    fmt_s,
+    output_lines,
+    result_rows,
+    tool_head,
+)
+from penna.cli.tui_state import Activity, CardState, ToolCard, idle
+from penna.config.defaults import int_constant
+from penna.config.primitives import env_copy, is_placeholder_api_key, mask_url_password
+from penna.utils.humanize import fmt_bytes
+from penna.utils.redact import MIN_LITERAL_SECRET_CHARS, redact_secrets
+from penna.utils.shell import (
     CAPTURE_LIMIT,
     MAX_STREAM_BYTES,
     PIPE_CLOSE_GRACE_S,
@@ -25,13 +34,10 @@ from ..utils.shell import (
     spawn,
     wait_exited,
 )
-from ..utils.shell import HeadAndTail as _HeadAndTail
-from .history import mask_command_secrets
-from .render import CARD_STATE_STYLE, fmt_s, output_lines, result_rows, tool_head
-from .tui_state import Activity, CardState, ToolCard, idle
+from penna.utils.shell import HeadAndTail as _HeadAndTail
 
 if TYPE_CHECKING:
-    from .commands import App
+    from penna.cli.commands import App
 
 USER_SHELL_USAGE = "用法：!<指令> 直接執行本機 Shell 並將輸出納入上下文"
 USER_SHELL_ACTIVITY = "執行本機 Shell…"

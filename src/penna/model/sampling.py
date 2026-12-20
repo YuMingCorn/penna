@@ -4,7 +4,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, fields
 from typing import Any
 
-from ..config.specs import SAMPLING_SPECS
+from penna.config.specs import SAMPLING_SPECS
 
 STANDARD_FIELDS = ("temperature", "top_p", "presence_penalty", "max_tokens", "seed")
 SERVER_FIELDS = ("top_k", "min_p", "repetition_penalty")

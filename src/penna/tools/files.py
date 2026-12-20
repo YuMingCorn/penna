@@ -4,10 +4,10 @@ import shutil
 import subprocess
 from functools import partial
 
-from .base import Tool, obj
-from .base import async_handler as _async
-from .documents import looks_binary
-from .files_edit import (
+from penna.tools.base import Tool, obj
+from penna.tools.base import async_handler as _async
+from penna.tools.documents import looks_binary
+from penna.tools.files_edit import (
     DOCUMENT_WRITER_HINTS,
     EOL_SAMPLE_BYTES,
     QUOTE_FOLD,
@@ -17,13 +17,13 @@ from .files_edit import (
     validate_edit_args,
     write_file,
 )
-from .files_read import (
+from penna.tools.files_read import (
     READ_DEDUP_PREFIX,
     READ_FOOTER_RESERVE,
     read_file,
     read_token_budget,
 )
-from .files_search import (
+from penna.tools.files_search import (
     AGENT_RECORD_DIRS,
     GREP_MODES,
     PRUNE_DIRS,

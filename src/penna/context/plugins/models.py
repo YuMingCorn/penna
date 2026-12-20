@@ -12,9 +12,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
-from ...utils.path_safety import clear_readonly
-from ..config import penna_home
-from ..frontmatter import AGENT_FOREIGN_KNOWN_FIELDS
+from penna.context.config import penna_home
+from penna.context.frontmatter import AGENT_FOREIGN_KNOWN_FIELDS
+from penna.utils.path_safety import clear_readonly
 
 PluginSource = Literal["penna_plugins", "project_plugins", "plugin_paths", "claude_installed"]
 PluginScope = Literal["user", "project"]

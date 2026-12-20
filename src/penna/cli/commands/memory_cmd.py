@@ -5,29 +5,29 @@ from typing import Any
 from rich.console import Group
 from rich.text import Text
 
-from ...cli.render import data_table, kv_table, section
-from ...context.memory import extract as memory_extract
-from ...context.memory.store import (
-    PathTraversalError,
-    delete_memory,
-    file_sha256,
-    rehash_store,
-    validate_memory_path,
-    verify_memory_hashes,
-)
-from ..panels.memory import (
-    MemoryEntry,
-    MemoryPanel,
-    MemorySnapshot,
-    MemoryStatusSummary,
-)
-from .registry import (
+from penna.cli.commands.registry import (
     App,
     Result,
     can_prompt,
     command,
     print_all,
     short,
+)
+from penna.cli.panels.memory import (
+    MemoryEntry,
+    MemoryPanel,
+    MemorySnapshot,
+    MemoryStatusSummary,
+)
+from penna.cli.render import data_table, kv_table, section
+from penna.context.memory import extract as memory_extract
+from penna.context.memory.store import (
+    PathTraversalError,
+    delete_memory,
+    file_sha256,
+    rehash_store,
+    validate_memory_path,
+    verify_memory_hashes,
 )
 
 _MEMORY_USAGE = "用法：/memory [list | status | show <檔案或名稱> [--scope project|user] | delete <檔案或名稱> [--scope project|user] | verify | rehash | consolidate]"

@@ -4,9 +4,9 @@ import json
 from collections.abc import Sequence
 from typing import Any
 
-from ..config.defaults import float_constant
-from ..utils import events as ev
-from .base import Tool, ToolContext, ToolOutput, obj
+from penna.config.defaults import float_constant
+from penna.tools.base import Tool, ToolContext, ToolOutput, obj
+from penna.utils import events as ev
 
 MAX_QUESTIONS = 4
 MAX_OPTIONS = 4

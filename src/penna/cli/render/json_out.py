@@ -6,8 +6,8 @@ import json
 from collections.abc import Callable
 from typing import Any
 
-from ...runtime import events as ev
-from .primitives import STOP_LABELS
+from penna.cli.render.primitives import STOP_LABELS
+from penna.runtime import events as ev
 
 
 class JsonOutput:

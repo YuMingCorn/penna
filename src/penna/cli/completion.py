@@ -6,7 +6,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from ..tools.files import ignored_dirs, walk_files
+from penna.tools.files import ignored_dirs, walk_files
 
 AT_PATH_MAX_ENTRIES = 200
 AT_SCAN_MAX_FILES = 20_000      # 遞迴找檔案最多看這麼多個，大型專案也不會卡住輸入
@@ -218,7 +218,7 @@ def make_completer(commands: SlashCommands, workdir: Path,
                 return
             if word.startswith("/") and (" " in text or not text.startswith("/")):
                 # Mid-prompt slash completion: surface Skill commands only so users can compose multiple skills.
-                from .commands.registry import HANDLERS
+                from penna.cli.commands.registry import HANDLERS
                 skill_cmds = [(n, d) for n, d in current_commands() if n.lower() not in HANDLERS]
                 for name, desc in slash_matches(skill_cmds, word):
                     yield Completion(name + " ", start_position=-len(word), display=name, display_meta=desc)

@@ -13,10 +13,20 @@ from typing import Any
 
 from prompt_toolkit.utils import get_cwidth
 
-from ..theme import current_theme
-from .common import wrap_line
-from .panel import DIM, ERROR, MUTED, NAV_CHAR_KEYS, OK, WARN, Fragments, clip, fit
-from .widgets import render_panel_frame
+from penna.cli.panels.common import wrap_line
+from penna.cli.panels.panel import (
+    DIM,
+    ERROR,
+    MUTED,
+    NAV_CHAR_KEYS,
+    OK,
+    WARN,
+    Fragments,
+    clip,
+    fit,
+)
+from penna.cli.panels.widgets import render_panel_frame
+from penna.cli.theme import current_theme
 
 HINT_LIST = "↑/↓/j/k 選擇 · g/G 頂端/尾端 · Enter 預覽 · d 刪除 · v 驗證 · r 重建雜湊 · c 整併 · Esc/q 關閉"
 HINT_PREVIEW = "↑/↓/j/k 捲動 · PgUp/PgDn 翻頁 · g/G 頂端/尾端 · d 刪除 · Enter/Esc/q 回清單"

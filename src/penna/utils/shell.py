@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ..config.primitives import env_raw, env_str
+from penna.config.primitives import env_raw, env_str
 
 IS_WINDOWS = sys.platform == "win32"
 

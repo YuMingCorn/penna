@@ -12,11 +12,9 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-from ...config.primitives import env_copy
-from ...utils.file_lock import file_lock
-from ...utils.shell import spawn_tree
-from ..config import penna_home
-from .models import (
+from penna.config.primitives import env_copy
+from penna.context.config import penna_home
+from penna.context.plugins.models import (
     MarketplaceEntry,
     PluginInstallError,
     PluginMarketplace,
@@ -25,6 +23,8 @@ from .models import (
     resolve_contained,
     valid_plugin_prefix,
 )
+from penna.utils.file_lock import file_lock
+from penna.utils.shell import spawn_tree
 
 _ALLOWED_GIT_SCHEMES = ("https://", "http://", "ssh://")
 _GIT_SCP_RX = re.compile(r"^git@[A-Za-z0-9][A-Za-z0-9._-]*:[^\s]+$")
@@ -278,7 +278,7 @@ def _install_marketplace_from_dir(src_dir: Path, source_label: str, *, home: Pat
     with file_lock(mdir / f".{mname.casefold()}.lock", 15.0):
         if (target.exists() or is_link(target)) and not force:
             raise PluginInstallError(f"Marketplace {mname!r} is already installed (use --force to update)")
-        from .models import replace_pack_tree
+        from penna.context.plugins.models import replace_pack_tree
 
         replace_pack_tree(src_dir.resolve(), target)
         try:

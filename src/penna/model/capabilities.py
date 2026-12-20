@@ -7,12 +7,12 @@ from collections.abc import Collection
 from dataclasses import dataclass, field
 from typing import Any
 
-from .client import OPENAI_EFFORT_LEVELS
-from .dialect import EngineProbe
-from .providers.anthropic import ANTHROPIC_EFFORT_LEVELS
-from .providers.codex import CODEX_EFFORT_LEVELS
-from .providers.gemini import GEMINI3_EFFORT_LEVELS, GEMINI25_EFFORT_BUDGETS
-from .structured import has_structured_rejection
+from penna.model.client import OPENAI_EFFORT_LEVELS
+from penna.model.dialect import EngineProbe
+from penna.model.providers.anthropic import ANTHROPIC_EFFORT_LEVELS
+from penna.model.providers.codex import CODEX_EFFORT_LEVELS
+from penna.model.providers.gemini import GEMINI3_EFFORT_LEVELS, GEMINI25_EFFORT_BUDGETS
+from penna.model.structured import has_structured_rejection
 
 DECODING_PARAM_NAMES: tuple[str, ...] = (
     "effort",

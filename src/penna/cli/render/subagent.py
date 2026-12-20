@@ -8,7 +8,17 @@ from typing import Any
 from rich.console import Console
 from rich.text import Text
 
-from ...runtime.subagent_transcript import (
+from penna.cli.panels.common import Fragments, rich_lines
+from penna.cli.render.cards import (
+    agent_text,
+    card_text,
+    thinking_text,
+    timeline_tool_cards,
+    tool_item_to_card,
+)
+from penna.cli.render.primitives import STOP_LABELS, safe
+from penna.cli.tui_state import AgentCard, ThinkingCard
+from penna.runtime.subagent_transcript import (
     NestedAgentItem,
     NoticeItem,
     TextItem,
@@ -16,16 +26,6 @@ from ...runtime.subagent_transcript import (
     TimelineSnapshot,
     ToolItem,
 )
-from ..panels.common import Fragments, rich_lines
-from ..tui_state import AgentCard, ThinkingCard
-from .cards import (
-    agent_text,
-    card_text,
-    thinking_text,
-    timeline_tool_cards,
-    tool_item_to_card,
-)
-from .primitives import STOP_LABELS, safe
 
 _NOTICE_STYLES = {
     "compaction": "#a78bfa",

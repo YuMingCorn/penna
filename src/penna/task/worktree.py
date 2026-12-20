@@ -5,7 +5,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from .store import is_valid_task_id
+from penna.task.store import is_valid_task_id
 
 
 class WorktreeError(RuntimeError):

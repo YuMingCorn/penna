@@ -7,11 +7,11 @@ from rich.padding import Padding
 from rich.table import Table
 from rich.text import Text
 
-from ..cli.render import kv_table, safe
-from ..context.config import mask_url_password
-from ..utils.humanize import fmt_tokens_si
-from .quill import quill
-from .theme import current_theme
+from penna.cli.quill import quill
+from penna.cli.render import kv_table, safe
+from penna.cli.theme import current_theme
+from penna.context.config import mask_url_password
+from penna.utils.humanize import fmt_tokens_si
 
 _TIPS = (
     ("/help", " 看指令"),

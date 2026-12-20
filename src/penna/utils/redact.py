@@ -4,7 +4,7 @@ import functools
 import re
 from collections.abc import Iterable
 
-from ..config.primitives import mask_url_password
+from penna.config.primitives import mask_url_password
 
 MIN_LITERAL_SECRET_CHARS = 8
 

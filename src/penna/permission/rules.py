@@ -2,6 +2,6 @@
 
 from __future__ import annotations
 
-from ..config.rules import RULE_RX, Rule, parse_rule
+from penna.config.rules import RULE_RX, Rule, parse_rule
 
 __all__ = ["RULE_RX", "Rule", "parse_rule"]

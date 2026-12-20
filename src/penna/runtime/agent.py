@@ -11,24 +11,18 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from ..config.defaults import int_constant
-from ..context import precompute
-from ..context.config import ChildEnv
-from ..context.memory.extract import MemoryExtractor
-from ..context.precompute import SidecarState
-from ..context.project import Block
-from ..context.prompt import static_system_blocks, system_reminder
-from ..model.dialect import WindowFact
-from ..model.endpoint import ResizableSemaphore
-from ..model.pool import ModelPool, NoModelConfiguredError
-from ..permission.engine import CheckScope, PermissionEngine
-from ..task.runner import BackgroundTaskRunner
-from ..tools import ToolRegistry, default_tools
-from ..tools.bash import JobManager
-from ..utils.async_ops import accepts_kwarg
-from ..utils.pricing import estimate_cost_usd
-from ..utils.redact import redact
-from .agent_config import (
+from penna.config.defaults import int_constant
+from penna.context import precompute
+from penna.context.config import ChildEnv
+from penna.context.memory.extract import MemoryExtractor
+from penna.context.precompute import SidecarState
+from penna.context.project import Block
+from penna.context.prompt import static_system_blocks, system_reminder
+from penna.model.dialect import WindowFact
+from penna.model.endpoint import ResizableSemaphore
+from penna.model.pool import ModelPool, NoModelConfiguredError
+from penna.permission.engine import CheckScope, PermissionEngine
+from penna.runtime.agent_config import (
     CONFIG_DERIVATIONS,
     POLICY_KEY,
     POSITIVE_LIMITS,
@@ -56,35 +50,41 @@ from .agent_config import (
     resolve_token_budget,
     run_all_closers,
 )
-from .agent_registry import DONE, FAILED, STOPPED, AgentRegistry
-from .agent_wiring import (
+from penna.runtime.agent_registry import DONE, FAILED, STOPPED, AgentRegistry
+from penna.runtime.agent_wiring import (
     attach_browser,
     attach_project,
     attach_subagents,
     attach_tasks,
     attach_worktrees,
 )
-from .hooks import HookDispatcher, HookOrigin
-from .subagent_slots import effective_max_background_tasks
-from .usage import UsageTracker
+from penna.runtime.hooks import HookDispatcher, HookOrigin
+from penna.runtime.subagent_slots import effective_max_background_tasks
+from penna.runtime.usage import UsageTracker
+from penna.task.runner import BackgroundTaskRunner
+from penna.tools import ToolRegistry, default_tools
+from penna.tools.bash import JobManager
+from penna.utils.async_ops import accepts_kwarg
+from penna.utils.pricing import estimate_cost_usd
+from penna.utils.redact import redact
 
 if TYPE_CHECKING:
-    from ..context.compact import CompactionConfig
-    from ..context.memory.extract import ExtractionBoundary, ExtractionResult
-    from ..context.precompute import Sidecar
-    from ..context.project import ProjectContext
-    from ..context.session import Session
-    from ..model.client import ModelClient
-    from ..permission.checkpoint import CheckpointManager
-    from ..task.store import TaskStore
-    from ..task.worktree import WorktreeManager
-    from ..tools.base import Tool
-    from ..tools.browser import BrowserSession
-    from ..tools.mcp import MCPManager
-    from ..utils.sandbox import SandboxPolicy, SandboxStatus
-    from ..utils.sandbox_proxy import SandboxAllowlistProxy
-    from . import events as ev
-    from .agent_defs import AgentDefs
+    from penna.context.compact import CompactionConfig
+    from penna.context.memory.extract import ExtractionBoundary, ExtractionResult
+    from penna.context.precompute import Sidecar
+    from penna.context.project import ProjectContext
+    from penna.context.session import Session
+    from penna.model.client import ModelClient
+    from penna.permission.checkpoint import CheckpointManager
+    from penna.runtime import events as ev
+    from penna.runtime.agent_defs import AgentDefs
+    from penna.task.store import TaskStore
+    from penna.task.worktree import WorktreeManager
+    from penna.tools.base import Tool
+    from penna.tools.browser import BrowserSession
+    from penna.tools.mcp import MCPManager
+    from penna.utils.sandbox import SandboxPolicy, SandboxStatus
+    from penna.utils.sandbox_proxy import SandboxAllowlistProxy
 
 
 @dataclass(eq=False)

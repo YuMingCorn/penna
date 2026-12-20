@@ -11,47 +11,10 @@ from typing import Any
 from rich.console import Console
 from rich.text import Text
 
-from ... import __version__
-from ...cli.render import data_table, fmt_n, kv_table, section
-from ...config.defaults import int_constant
-from ...config.primitives import penna_home
-from ...context.compact import content_text, estimate_text, estimate_tokens
-from ...context.config import legacy_memory_hints, project_dir
-from ...context.recap import RECAP_TITLE, build_recap, pick_models
-from ...context.session import Session, sessions_dir
-from ...permission.engine import MODE_LABELS, mode_table
-from ...permission.modes import MODES, normalize_mode
-from ...permission.rules import parse_rule
-from ...permission.trust import (
-    TrustStore,
-    normalize_dir,
-    project_trust_root,
-    scan_workspace_risks,
-)
-from ...runtime.agent_registry import MAIN
-from ...runtime.compaction import compact_now
-from ...runtime.events import stream_text
-from ...runtime.loop import ERROR_NOTE, INTERRUPTED_NOTE
-from ...runtime.trace_export import export_trace
-from ...tools.shell import current_shell
-from .. import clipboard
-from ..banner import print_welcome
-from ..lifecycle import live_background_count
-from ..pager import PagerPanel
-from ..theme import current_theme
-from ..tui_state import Choice
-from ..views import (
-    build_context_skill_rows,
-    context_panel,
-    context_parts,
-    effective_window,
-    project_shell_rows,
-    stats_view,
-    status_view,
-    usage_view,
-    window_fact,
-)
-from .registry import (
+from penna import __version__
+from penna.cli import clipboard
+from penna.cli.banner import print_welcome
+from penna.cli.commands.registry import (
     COMMANDS,
     GROUP_LABELS,
     GROUP_ORDER,
@@ -74,7 +37,44 @@ from .registry import (
     short,
     sync_slash_commands,
 )
-from .settings_cmd import open_settings
+from penna.cli.commands.settings_cmd import open_settings
+from penna.cli.lifecycle import live_background_count
+from penna.cli.pager import PagerPanel
+from penna.cli.render import data_table, fmt_n, kv_table, section
+from penna.cli.theme import current_theme
+from penna.cli.tui_state import Choice
+from penna.cli.views import (
+    build_context_skill_rows,
+    context_panel,
+    context_parts,
+    effective_window,
+    project_shell_rows,
+    stats_view,
+    status_view,
+    usage_view,
+    window_fact,
+)
+from penna.config.defaults import int_constant
+from penna.config.primitives import penna_home
+from penna.context.compact import content_text, estimate_text, estimate_tokens
+from penna.context.config import legacy_memory_hints, project_dir
+from penna.context.recap import RECAP_TITLE, build_recap, pick_models
+from penna.context.session import Session, sessions_dir
+from penna.permission.engine import MODE_LABELS, mode_table
+from penna.permission.modes import MODES, normalize_mode
+from penna.permission.rules import parse_rule
+from penna.permission.trust import (
+    TrustStore,
+    normalize_dir,
+    project_trust_root,
+    scan_workspace_risks,
+)
+from penna.runtime.agent_registry import MAIN
+from penna.runtime.compaction import compact_now
+from penna.runtime.events import stream_text
+from penna.runtime.loop import ERROR_NOTE, INTERRUPTED_NOTE
+from penna.runtime.trace_export import export_trace
+from penna.tools.shell import current_shell
 
 
 def print_help(console: Console) -> None:
@@ -374,7 +374,7 @@ async def cmd_new(app: App, args: str) -> Result:
     return await _switch_session(app, Session.create(app.agent.scope.workdir, persist=old.persist,
                                                      traces_root=old.traces_root))
 
-from ...utils.async_ops import accepts_kwarg as _accepts_kwarg
+from penna.utils.async_ops import accepts_kwarg as _accepts_kwarg
 
 
 @command("/clear", "", "清空目前對話的上下文", "session")

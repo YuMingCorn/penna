@@ -1,5 +1,5 @@
-from .repetition import RepetitionAlert, RepetitionConfig, RepetitionDetector
-from .structured import (
+from penna.model.repetition import RepetitionAlert, RepetitionConfig, RepetitionDetector
+from penna.model.structured import (
     OutputSchema,
     extract_structured_json,
     load_output_schema,

@@ -10,24 +10,24 @@ from typing import TYPE_CHECKING, Any
 from rich.console import Console
 from rich.text import Text
 
-from ...cli.render import Renderer
-from ...config.sources import Resolved, SourceInputs
-from ...context.config import (
+from penna.cli.render import Renderer
+from penna.config.sources import Resolved, SourceInputs
+from penna.context.config import (
     CONFIG_SPECS,
     mask_extra_body,
     mask_url_password,
     resolve_config_settings,
 )
-from ...context.project import skill_command_message, skill_unmet, user_home
-from ...context.settings import load_settings, settings_path_for_scope
-from ...model.repetition import RepetitionConfig
-from ...runtime import events as ev
-from ...runtime.agent_defs import load_agent_defs
+from penna.context.project import skill_command_message, skill_unmet, user_home
+from penna.context.settings import load_settings, settings_path_for_scope
+from penna.model.repetition import RepetitionConfig
+from penna.runtime import events as ev
+from penna.runtime.agent_defs import load_agent_defs
 
 if TYPE_CHECKING:
-    from ...context.project import ProjectContext
-    from ...context.session import Session
-    from ...runtime.agent import Agent
+    from penna.context.project import ProjectContext
+    from penna.context.session import Session
+    from penna.runtime.agent import Agent
 
 
 @dataclass

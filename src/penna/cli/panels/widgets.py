@@ -12,9 +12,14 @@ from typing import Any, Literal
 
 from prompt_toolkit.buffer import Buffer
 
-from ..slider import SliderSpec, render_slider_bar, slider_value_label, step_slider
-from ..theme import current_theme
-from .common import DIM, MUTED, Fragments, clip, cwidth, fit
+from penna.cli.panels.common import DIM, MUTED, Fragments, clip, cwidth, fit
+from penna.cli.slider import (
+    SliderSpec,
+    render_slider_bar,
+    slider_value_label,
+    step_slider,
+)
+from penna.cli.theme import current_theme
 
 KeyAction = Literal["noop", "move", "confirm", "cancel"]
 

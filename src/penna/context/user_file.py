@@ -29,18 +29,18 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from ..config.defaults import CONSTANTS, without_overrides
-from ..config.sources import DotenvFile, SourceInputs
-from ..utils.file_lock import file_lock
-from ..utils.redact import redact
-from ..utils.temp_files import sibling_temp, write_atomic
-from .config import (
+from penna.config.defaults import CONSTANTS, without_overrides
+from penna.config.sources import DotenvFile, SourceInputs
+from penna.context.config import (
     CONFIG_SPECS,
     PROFILE_REGISTRY,
     SETTING_DEFS,
     mask_url_password,
     resolve_config_settings,
 )
+from penna.utils.file_lock import file_lock
+from penna.utils.redact import redact
+from penna.utils.temp_files import sibling_temp, write_atomic
 
 USER_FILE_NAME = "settings.json"
 BASELINE_NAME = "settings.baseline.json"

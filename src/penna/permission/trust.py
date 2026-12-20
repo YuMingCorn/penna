@@ -8,10 +8,15 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 
-from ..config.primitives import penna_home, project_dir, user_config_dir, user_env_path
-from ..context.settings import RiskItem, clean_detail, load_settings
-from ..utils.file_lock import file_lock
-from ..utils.temp_files import sibling_temp
+from penna.config.primitives import (
+    penna_home,
+    project_dir,
+    user_config_dir,
+    user_env_path,
+)
+from penna.context.settings import RiskItem, clean_detail, load_settings
+from penna.utils.file_lock import file_lock
+from penna.utils.temp_files import sibling_temp
 
 TRUST_SCHEMA_VERSION = 1
 TRUST_FILE_NAME = "trust.json"
@@ -76,9 +81,9 @@ class TrustDecision:
         return self.trust is Trust.RESTRICTED
 
 
-from ..utils.gitroot import project_scan_roots as project_scan_roots
-from ..utils.gitroot import project_trust_root as project_trust_root
-from ..utils.gitroot import resolved_path_key as _resolved_key
+from penna.utils.gitroot import project_scan_roots as project_scan_roots
+from penna.utils.gitroot import project_trust_root as project_trust_root
+from penna.utils.gitroot import resolved_path_key as _resolved_key
 
 
 def project_env_file(cwd: Path | str | None = None) -> Path | None:
@@ -160,7 +165,7 @@ def _plugin_items(roots: Path | tuple[Path, ...], home: Path | None) -> list[Ris
 
 def _skill_items(roots: Path | tuple[Path, ...], home: Path | None) -> list[RiskItem]:
     """專案的 .penna/.agents/.claude/.gemini/skills/*/SKILL.md 會在未信任前注入指示，必須先經過工作區信任閘門。"""
-    from ..context.project import EXTERNAL_SKILL_FAMILIES, skill_files, user_home
+    from penna.context.project import EXTERNAL_SKILL_FAMILIES, skill_files, user_home
 
     scan_roots = (roots,) if isinstance(roots, Path) else roots
     personal_home = Path(home) if home is not None else user_home()
@@ -199,7 +204,7 @@ def _skill_items(roots: Path | tuple[Path, ...], home: Path | None) -> list[Risk
 
 def _agent_def_items(roots: Path | tuple[Path, ...], home: Path | None) -> list[RiskItem]:
     """專案的 .penna/agents/*.md 會改子 agent 的系統提示與權限，跟 hook 一樣要先信任。家目錄本身就是使用者層，不算。"""
-    from ..context.project import contained_agent_files
+    from penna.context.project import contained_agent_files
 
     scan_roots = (roots,) if isinstance(roots, Path) else roots
     try:

@@ -3,7 +3,7 @@ from __future__ import annotations
 from rich.style import Style
 from rich.text import Text
 
-from .theme import Stops, current_theme
+from penna.cli.theme import Stops, current_theme
 
 PALETTE: dict[str, str] = {
     "S": "#f8fafc",

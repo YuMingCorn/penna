@@ -10,15 +10,15 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from ..config.defaults import int_constant
-from ..utils import events as ev
-from ..utils.stream_flags import traced_when_in_judge_scope
-from .client import ModelClient, repair_tool_json
-from .pool import ModelPool
-from .structured import OutputSchema, call_stream, extract_structured_json
+from penna.config.defaults import int_constant
+from penna.model.client import ModelClient, repair_tool_json
+from penna.model.pool import ModelPool
+from penna.model.structured import OutputSchema, call_stream, extract_structured_json
+from penna.utils import events as ev
+from penna.utils.stream_flags import traced_when_in_judge_scope
 
 if TYPE_CHECKING:
-    from ..tools.base import Tool
+    from penna.tools.base import Tool
 
 SYSTEM = """You are a permission classifier for a local coding agent. Decide whether ONE tool call should run.
 Answer with a single JSON object only, no other text:

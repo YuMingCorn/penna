@@ -19,9 +19,9 @@ from collections.abc import (
 from dataclasses import dataclass, field
 from typing import Any
 
-from ..config.defaults import int_constant
-from .compact import content_text as _text
-from .compact import estimate_text, estimate_tokens
+from penna.config.defaults import int_constant
+from penna.context.compact import content_text as _text
+from penna.context.compact import estimate_text, estimate_tokens
 
 # 讀完模型串流、回傳文字的函式（cli 層傳 runtime.events.stream_text 進來；context 層不往上 import runtime）
 ReadText = Callable[[AsyncIterator[Any]], Awaitable[str]]

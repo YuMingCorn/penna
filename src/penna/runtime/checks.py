@@ -9,11 +9,11 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
-from ..config.defaults import float_constant, int_constant
-from ..context.config import ChildEnv
-from ..tools.shell import PIPE_CLOSE_GRACE_S, collect, decode, spawn
-from ..utils.humanize import fmt_bytes
-from .limits import bounded_gather
+from penna.config.defaults import float_constant, int_constant
+from penna.context.config import ChildEnv
+from penna.runtime.limits import bounded_gather
+from penna.tools.shell import PIPE_CLOSE_GRACE_S, collect, decode, spawn
+from penna.utils.humanize import fmt_bytes
 
 MAX_OUTPUT_CHARS = 3000
 

@@ -11,11 +11,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .base import Tool, ToolContext, obj, resolve_path
-from .base import async_handler as _async
-from .base import rel_path as _rel
-from .documents import MAX_TEXT_FILE_BYTES
-from .files import denied_reads
+from penna.tools.base import Tool, ToolContext, obj, resolve_path
+from penna.tools.base import async_handler as _async
+from penna.tools.base import rel_path as _rel
+from penna.tools.documents import MAX_TEXT_FILE_BYTES
+from penna.tools.files import denied_reads
 
 SKIP_DIRS: frozenset[str] = frozenset({
     ".git",

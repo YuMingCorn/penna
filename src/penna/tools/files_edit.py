@@ -10,8 +10,8 @@ import warnings
 from pathlib import Path
 from typing import Any
 
-from ..config.defaults import int_constant
-from ..context.memory.store import (
+from penna.config.defaults import int_constant
+from penna.context.memory.store import (
     INDEX_NAME,
     FileMemoryStore,
     MemoryConflictError,
@@ -22,10 +22,9 @@ from ..context.memory.store import (
     store_topic_rel,
     write_memory_checked,
 )
-from ..utils.temp_files import write_atomic
-from .base import ToolContext, resolve_path, validate_path_input
-from .documents import BINARY_DOCUMENTS, document_suffix
-from .files_read import (
+from penna.tools.base import ToolContext, resolve_path, validate_path_input
+from penna.tools.documents import BINARY_DOCUMENTS, document_suffix
+from penna.tools.files_read import (
     file_read_digests,
     memory_hash_conflict,
     memory_store_for,
@@ -37,6 +36,7 @@ from .files_read import (
     stale_read,
     too_large,
 )
+from penna.utils.temp_files import write_atomic
 
 SYNTAX_CHECK_MAX_CHARS = 100_000
 EOL_SAMPLE_BYTES = 1 << 20

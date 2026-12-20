@@ -11,7 +11,8 @@ from typing import Any
 from rich.cells import cell_len
 from rich.text import Text
 
-from ...runtime.agent_registry import (
+from penna.cli.theme import current_theme
+from penna.runtime.agent_registry import (
     ACTIVE_STATUSES,
     DONE,
     FAILED,
@@ -23,8 +24,7 @@ from ...runtime.agent_registry import (
     SYSTEM_ACTIVITY_KINDS,
     AgentRow,
 )
-from ...utils.humanize import fmt_tokens_si
-from ..theme import current_theme
+from penna.utils.humanize import fmt_tokens_si
 
 DONE_FADE_S = 5.0       # 終態長任務列停留 TTL（秒），期滿直接移除
 HEIGHT_HOLD_S = 0.0     # 預設 0 秒直接收合不補空白列；呼叫端可明確傳入 > 0 啟用高度保留

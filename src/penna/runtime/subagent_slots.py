@@ -3,12 +3,12 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable, Mapping
 from typing import TYPE_CHECKING, Any
 
-from ..model.client import unwrap_model_endpoint
-from ..tools.base import ToolOutput
+from penna.model.client import unwrap_model_endpoint
+from penna.tools.base import ToolOutput
 
 if TYPE_CHECKING:
-    from . import events as ev
-    from .agent import Agent
+    from penna.runtime import events as ev
+    from penna.runtime.agent import Agent
 
 Forward = Callable[[Any], Awaitable[None]]
 DriveFn = Callable[..., Awaitable["ev.Done | None"]]

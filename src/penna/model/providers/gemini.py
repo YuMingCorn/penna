@@ -25,7 +25,24 @@ from urllib.parse import quote
 
 import httpx
 
-from ...utils.events import (
+from penna.model.client import (
+    ModelHTTPError,
+    repair_tool_json,
+    safe_token_count,
+    usage_event,
+)
+from penna.model.client import sse_chunks as _sse_chunks
+from penna.model.providers.base import (
+    ProviderModel,
+    content_text,
+    image_url_of,
+    merge_dict,
+    parse_data_url,
+    system_text,
+)
+from penna.model.sampling import Sampling, sanitize_extra_body
+from penna.model.structured import OutputSchema
+from penna.utils.events import (
     Event,
     Notice,
     StreamDone,
@@ -33,18 +50,6 @@ from ...utils.events import (
     ThinkingDelta,
     ToolCallArgsDelta,
     ToolCallStart,
-)
-from ..client import ModelHTTPError, repair_tool_json, safe_token_count, usage_event
-from ..client import sse_chunks as _sse_chunks
-from ..sampling import Sampling, sanitize_extra_body
-from ..structured import OutputSchema
-from .base import (
-    ProviderModel,
-    content_text,
-    image_url_of,
-    merge_dict,
-    parse_data_url,
-    system_text,
 )
 
 GEMINI3_EFFORT_LEVELS: tuple[str, ...] = ("minimal", "low", "medium", "high")

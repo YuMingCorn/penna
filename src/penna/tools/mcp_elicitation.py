@@ -5,8 +5,8 @@ from dataclasses import dataclass
 from typing import Any, Literal
 from urllib.parse import urlparse
 
-from ..utils import events as ev
-from .ask_user import MAX_HEADER_CHARS, MAX_OPTIONS, MAX_QUESTIONS
+from penna.tools.ask_user import MAX_HEADER_CHARS, MAX_OPTIONS, MAX_QUESTIONS
+from penna.utils import events as ev
 
 ElicitationAction = Literal["accept", "decline", "cancel"]
 ElicitationMode = Literal["form", "url"]

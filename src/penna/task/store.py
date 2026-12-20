@@ -15,8 +15,8 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
-from ..utils.file_lock import file_lock
-from ..utils.temp_files import sibling_temp
+from penna.utils.file_lock import file_lock
+from penna.utils.temp_files import sibling_temp
 
 if sys.platform == "win32":
     import ctypes

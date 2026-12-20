@@ -7,8 +7,8 @@ from typing import Any
 
 from rich.console import Console, RenderableType
 
-from ..keymap import CURSOR_MARK, with_caret
-from ..theme import no_color_enabled
+from penna.cli.keymap import CURSOR_MARK, with_caret
+from penna.cli.theme import no_color_enabled
 
 Fragments = list[tuple[str, str]]
 UI_SCOPE_CYCLE = ("user", "project")

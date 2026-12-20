@@ -11,13 +11,40 @@ from typing import Any
 from rich.console import Console
 from rich.text import Text
 
-from ...config.defaults import int_constant
-from ...runtime import events as ev
-from ...runtime.subagent_transcript import TimelineSnapshot
-from ...utils.pricing import format_cost_usd
-from ..panels.agent import fmt_clock, fmt_tokens
-from ..theme import current_theme
-from ..tui_state import (
+from penna.cli.panels.agent import fmt_clock, fmt_tokens
+from penna.cli.render.cards import (
+    agent_text,
+    card_text,
+    is_collapsible,
+    spill_if_needed,
+    spill_output,
+    thinking_text,
+    timeline_tool_cards,
+)
+from penna.cli.render.primitives import (
+    STOP_LABELS,
+    THINKING_PUT_INTERVAL_S,
+    context_level,
+    diagnostic_warning,
+    fmt_k,
+    fmt_n,
+    fmt_s,
+    glyph,
+    is_diagnostic_warning,
+    safe,
+    usage_bar,
+)
+from penna.cli.render.tools import (
+    classify_result,
+    extract_tool_meta,
+    fmt_tool_args,
+    output_lines,
+    result_rows,
+    semantic_summary_for,
+    tool_head,
+)
+from penna.cli.theme import current_theme
+from penna.cli.tui_state import (
     Activity,
     AgentCard,
     AppState,
@@ -33,37 +60,10 @@ from ..tui_state import (
     put_card,
     toggle_expand_all,
 )
-from .cards import (
-    agent_text,
-    card_text,
-    is_collapsible,
-    spill_if_needed,
-    spill_output,
-    thinking_text,
-    timeline_tool_cards,
-)
-from .primitives import (
-    STOP_LABELS,
-    THINKING_PUT_INTERVAL_S,
-    context_level,
-    diagnostic_warning,
-    fmt_k,
-    fmt_n,
-    fmt_s,
-    glyph,
-    is_diagnostic_warning,
-    safe,
-    usage_bar,
-)
-from .tools import (
-    classify_result,
-    extract_tool_meta,
-    fmt_tool_args,
-    output_lines,
-    result_rows,
-    semantic_summary_for,
-    tool_head,
-)
+from penna.config.defaults import int_constant
+from penna.runtime import events as ev
+from penna.runtime.subagent_transcript import TimelineSnapshot
+from penna.utils.pricing import format_cost_usd
 
 
 def format_model_retry(e: ev.ModelRetry) -> str:

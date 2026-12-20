@@ -8,26 +8,26 @@ from typing import TYPE_CHECKING, Any
 from prompt_toolkit.output.color_depth import ColorDepth
 from prompt_toolkit.utils import get_cwidth
 
-from ...config.defaults import int_constant
-from ...config.primitives import env_present, env_raw
-from ..history import mask_command_secrets
-from ..spinner import SpinnerSpec, frame_at, shimmer_fragments
-from ..theme import current_theme
-from ..tui_state import Focus
-from .controls import HINTS
-from .transcript import (
+from penna.cli.history import mask_command_secrets
+from penna.cli.screen.controls import HINTS
+from penna.cli.screen.transcript import (
     Fragments,
     ansi_fragments,
     composer_prompt_prefix,
     cut_cells,
     fmt_elapsed,
 )
+from penna.cli.spinner import SpinnerSpec, frame_at, shimmer_fragments
+from penna.cli.theme import current_theme
+from penna.cli.tui_state import Focus
+from penna.config.defaults import int_constant
+from penna.config.primitives import env_present, env_raw
 
 if TYPE_CHECKING:
     from rich.console import Console
     from rich.text import Text
 
-    from .controls import Question
+    from penna.cli.screen.controls import Question
 
 
 def rich_fragments(console: Console, text: Text) -> Fragments:
@@ -275,7 +275,7 @@ def hint_fragments(
 
 def choice_fragments(q: Question | None, max_visible: int) -> Fragments:
     """Render a scrollable choice prompt menu."""
-    from ..input_layer import format_choice_prefix
+    from penna.cli.input_layer import format_choice_prefix
 
     if q is None:
         return []
@@ -330,7 +330,7 @@ def status_prefix(mouse_enabled: bool) -> tuple[Fragments, int]:
 
 def copy_response_with_notice(text: str | None, output: Any) -> tuple[bool, str]:
     """Copy the last assistant response to clipboard and return (ok, user-facing notice)."""
-    from ..clipboard import copy_text
+    from penna.cli.clipboard import copy_text
 
     if not text:
         return False, "目前對話還沒有可複製的助理回覆"
@@ -361,7 +361,7 @@ def format_echo_prompt(shown: str, encoding: str) -> Text:
     echo = Text("\n")
     echo.append(prefix, style=f"bold {t.accent}")
     if shown.lstrip().startswith("!"):
-        from ...utils.redact import redact
+        from penna.utils.redact import redact
         shown = redact(shown)
     else:
         shown = mask_command_secrets(shown)

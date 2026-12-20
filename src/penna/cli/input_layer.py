@@ -15,16 +15,15 @@ from typing import Any
 from rich.console import Console
 from rich.text import Text
 
-from ..runtime import events as ev
-from .ask_form import (
+from penna.cli.ask_form import (
     QuestionForm,
     add_form_bindings,
     parse_reply,
     print_question,
     skipped_answer,
 )
-from .history import make_history
-from .keymap import (
+from penna.cli.history import make_history
+from penna.cli.keymap import (
     ESC_TIMEOUT_S,
     add_edit_bindings,
     add_ignore_alt_chords,
@@ -38,8 +37,9 @@ from .keymap import (
     install_vt_parser_guard,
     strip_continuation,
 )
-from .steering import InputGuard, SteerInput
-from .tui_state import Choice
+from penna.cli.steering import InputGuard, SteerInput
+from penna.cli.tui_state import Choice
+from penna.runtime import events as ev
 
 CHOICE_PLACEHOLDER = "(type something)"
 CHOICE_HINT = "↑↓ 選擇 · Enter 確認 · Esc 取消"
@@ -356,7 +356,7 @@ class InputRouter:
     def _build_prompt_session(self) -> Any:
         from prompt_toolkit import PromptSession
 
-        from .completion import make_completer
+        from penna.cli.completion import make_completer
 
         install_vt_parser_guard()
         self._history = make_history()
@@ -832,7 +832,7 @@ class InputRouter:
         from prompt_toolkit.layout import HSplit, Layout
         from prompt_toolkit.layout.controls import FormattedTextControl
 
-        from .panels.panel import add_panel_bindings
+        from penna.cli.panels.panel import add_panel_bindings
 
         install_vt_parser_guard()
 

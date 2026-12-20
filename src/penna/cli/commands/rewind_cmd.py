@@ -6,20 +6,20 @@ from typing import TYPE_CHECKING, Any
 
 from rich.text import Text
 
-from ...cli.render import data_table, section
-from ...permission.checkpoint import GIT_FAILED, NOT_GIT, CheckpointManager
-from ...runtime import events as ev
-from ..tui_state import Choice
-from .registry import (
+from penna.cli.commands.registry import (
     App,
     Result,
     active_screen,
     command,
     one_line_snippet,
 )
+from penna.cli.render import data_table, section
+from penna.cli.tui_state import Choice
+from penna.permission.checkpoint import GIT_FAILED, NOT_GIT, CheckpointManager
+from penna.runtime import events as ev
 
 if TYPE_CHECKING:
-    from ...context.session import Session
+    from penna.context.session import Session
 
 
 REWIND_UNDO_LABEL = "rewind 前的狀態"

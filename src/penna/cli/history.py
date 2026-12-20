@@ -9,7 +9,7 @@ import time
 from collections.abc import AsyncIterator, Iterable
 from pathlib import Path
 
-from ..context.config import user_config_dir
+from penna.context.config import user_config_dir
 
 HISTORY_FILE = "input_history.jsonl"
 DEFAULT_HISTORY_SIZE = 100
@@ -39,7 +39,7 @@ _API_KEY_FLAG = re.compile(r"(\s--api-key(?:=|\s+))(\S+)", re.IGNORECASE)
 
 def mask_command_secrets(text: str) -> str:
     """畫面回顯用：/model add ... --api-key 金鑰 只顯示遮罩（sk-***1234）。"""
-    from ..context.config import mask_api_key
+    from penna.context.config import mask_api_key
 
     if not text.lstrip().startswith("/"):
         return text

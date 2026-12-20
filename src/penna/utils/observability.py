@@ -20,9 +20,9 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from ..config.defaults import float_constant, int_constant
-from .json_text import dumps_utf8_safe
-from .redact import redact
+from penna.config.defaults import float_constant, int_constant
+from penna.utils.json_text import dumps_utf8_safe
+from penna.utils.redact import redact
 
 CATEGORIES = ("lifecycle", "path", "dataflow", "resource", "error")
 OBS_TYPE = "obs"

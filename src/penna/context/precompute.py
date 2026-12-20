@@ -22,9 +22,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
-from ..config.defaults import int_constant
-from ..utils.redact import redact
-from .compact import (
+from penna.config.defaults import int_constant
+from penna.context.compact import (
     ALL_USER_MESSAGES_TAG,
     RECOVERY_HEADER_END,
     SHARD_SECTIONS,
@@ -41,6 +40,7 @@ from .compact import (
     shard_instruction,
     shrink_for_summary,
 )
+from penna.utils.redact import redact
 
 
 class SummaryModel(Protocol):
@@ -73,7 +73,7 @@ _MOVES: dict[SidecarState, frozenset[SidecarState]] = {
 }
 
 
-from ..utils.async_ops import accepts_kwarg as _accepts_kwarg
+from penna.utils.async_ops import accepts_kwarg as _accepts_kwarg
 
 
 @dataclass(eq=False)

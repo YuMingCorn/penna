@@ -8,13 +8,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
-from ..config.defaults import CONSTANTS
-from ..config.modes import MODE_ALIASES, UNPROMPTED_MODES
-from ..config.primitives import env_str
-from ..config.rules import parse_rule
-from ..utils.file_lock import file_lock
-from ..utils.temp_files import sibling_temp
-from .config import (
+from penna.config.defaults import CONSTANTS
+from penna.config.modes import MODE_ALIASES, UNPROMPTED_MODES
+from penna.config.primitives import env_str
+from penna.config.rules import parse_rule
+from penna.context.config import (
     CONFIG_SPECS,
     USER_SCOPE_KEYS,
     WebSearchSettings,
@@ -27,7 +25,7 @@ from .config import (
     project_dir,
     set_user_env_var,
 )
-from .user_file import (
+from penna.context.user_file import (
     builtin_defaults,
     constant_names,
     generated_slots,
@@ -38,6 +36,8 @@ from .user_file import (
     setting_keys,
     slot_for_setting,
 )
+from penna.utils.file_lock import file_lock
+from penna.utils.temp_files import sibling_temp
 
 Scope = Literal["user", "project", "local"]
 SCOPES: tuple[Scope, ...] = ("user", "project", "local")
@@ -171,7 +171,7 @@ def _endpoint_from_dict(d: dict[str, Any], problems: list[str]) -> str:
     the port in the URL is a problem (added to `problems`) and the URL's port wins."""
     from urllib.parse import urlsplit
 
-    from ..context.config import normalize_base_url
+    from penna.context.config import normalize_base_url
 
     raw = str(d.get("base_url") or d.get("baseUrl") or d.get("url") or d.get("ip") or d.get("host") or "").strip()
     if not raw:
@@ -803,7 +803,7 @@ def save_local_model_settings(path: Path, *, base_url: str | None = None,
                               model: str | None = None, context_tokens: int | None = None,
                               provider: str | None = None, after: Callable[[], None] | None = None,
                               strict_existing: bool = False) -> bool:
-    from ..context.config import normalize_base_url
+    from penna.context.config import normalize_base_url
 
     normalized_url = normalize_base_url(base_url) if base_url is not None else None
 
@@ -1332,7 +1332,7 @@ def reset_constant(name: str, scope: Scope = "local", workdir: Path | None = Non
 
 
 def _require_valid_plugin_prefix(prefix: str) -> str:
-    from .plugins.models import valid_plugin_prefix
+    from penna.context.plugins.models import valid_plugin_prefix
 
     cleaned = str(prefix or "").strip()
     if not cleaned:

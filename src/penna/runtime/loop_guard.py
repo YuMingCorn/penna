@@ -12,8 +12,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 
-from ..config.defaults import float_constant, int_constant
-from ..tools.files import READ_DEDUP_PREFIX
+from penna.config.defaults import float_constant, int_constant
+from penna.tools.files import READ_DEDUP_PREFIX
 
 _SEARCH_TOOLS = frozenset({"Grep", "Glob"})
 _READ_LIKE_TOOLS = frozenset({"Read", "Grep", "Glob"})

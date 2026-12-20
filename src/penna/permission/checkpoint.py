@@ -9,7 +9,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from ..config.primitives import env_copy
+from penna.config.primitives import env_copy
 
 RECORD_EXCLUDES = (":(exclude,glob)**/.penna/traces/**",)
 MAX_SUMMARY_PATHS = 50

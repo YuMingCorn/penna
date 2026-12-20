@@ -15,7 +15,7 @@ from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
 import httpx
 
-from ..utils.redact import scrub_error_text
+from penna.utils.redact import scrub_error_text
 
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _CHALLENGE_RE = re.compile(r"([A-Za-z][A-Za-z0-9!#$%&'*+\-.^_`|~]*)\s*(.*)")

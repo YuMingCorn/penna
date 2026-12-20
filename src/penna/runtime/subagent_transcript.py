@@ -13,8 +13,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 
-from ..utils.humanize import fmt_tokens_si
-from . import events as ev
+from penna.runtime import events as ev
+from penna.utils.humanize import fmt_tokens_si
 
 MAX_TIMELINE_ITEMS = 200
 

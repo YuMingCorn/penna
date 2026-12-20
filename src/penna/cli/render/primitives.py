@@ -9,8 +9,8 @@ from rich.padding import Padding
 from rich.table import Table
 from rich.text import Text
 
-from ...utils.humanize import fmt_tokens_si, format_duration
-from ..theme import current_theme
+from penna.cli.theme import current_theme
+from penna.utils.humanize import fmt_tokens_si, format_duration
 
 THINKING_PUT_INTERVAL_S = 0.1
 UNPARSEABLE_ARGS_LABEL = "格式錯誤的參數"

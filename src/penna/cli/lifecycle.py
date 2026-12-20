@@ -11,14 +11,14 @@ from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .term import flush_stdio, restore_windows_console
+from penna.cli.term import flush_stdio, restore_windows_console
 
 if TYPE_CHECKING:
     import asyncio
 
     from rich.console import Console
 
-    from ..runtime.agent import Agent
+    from penna.runtime.agent import Agent
 
 
 class ShutdownMode(Enum):

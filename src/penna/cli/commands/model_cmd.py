@@ -2,19 +2,7 @@ from __future__ import annotations
 
 from rich.text import Text
 
-from ...context.config import LOCAL_PROVIDER, mask_url_password
-from ...context.settings import save_local_routing
-from ...model.pool import (
-    VALID_ROLES,
-    ModelNodeConfig,
-    NoModelConfiguredError,
-    parse_tier_hint,
-)
-from ..panels.widgets import SliderPromptPanel
-from ..slider import preset_slider, slider_index
-from ..tui_state import Choice
-from ..views import model_effort_levels
-from .model_ops import (
+from penna.cli.commands.model_ops import (
     CLASSIFIER_FAIL_CLOSED_REMINDER,
     MODEL_ADD_USAGE,
     guided_model_add,
@@ -29,7 +17,7 @@ from .model_ops import (
     route_shadow,
     sync_agent_models,
 )
-from .registry import (
+from penna.cli.commands.registry import (
     MODEL_SCOPE_DEFAULT,
     App,
     Result,
@@ -40,10 +28,18 @@ from .registry import (
     record_setting,
     scope_path,
 )
-from .settings_cmd import (
-    apply_and_record,
-    open_settings,
-    parse_scope,
+from penna.cli.commands.settings_cmd import apply_and_record, open_settings, parse_scope
+from penna.cli.panels.widgets import SliderPromptPanel
+from penna.cli.slider import preset_slider, slider_index
+from penna.cli.tui_state import Choice
+from penna.cli.views import model_effort_levels
+from penna.context.config import LOCAL_PROVIDER, mask_url_password
+from penna.context.settings import save_local_routing
+from penna.model.pool import (
+    VALID_ROLES,
+    ModelNodeConfig,
+    NoModelConfiguredError,
+    parse_tier_hint,
 )
 
 

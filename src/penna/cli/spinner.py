@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from ..config.spinner import (
+from penna.config.spinner import (
     DEFAULT_SPINNER_PRESET,
     SPINNER_PRESETS,
     THINKING_VISUAL_CHOICES,
@@ -64,7 +64,7 @@ def shimmer_fragments(
     """Return formatted fragments for activity text, with optional subtle shimmer sweep."""
     if not text:
         return []
-    from .theme import no_color_enabled
+    from penna.cli.theme import no_color_enabled
 
     if no_color_enabled():
         return [("", text)]

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from ..utils.async_ops import bounded_gather, settle
+from penna.utils.async_ops import bounded_gather, settle
 
 __all__ = ["BudgetLedger", "RunLimits", "bounded_gather", "settle"]
 

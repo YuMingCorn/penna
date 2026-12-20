@@ -10,14 +10,8 @@ from pathlib import Path
 from rich.console import Console
 from rich.text import Text
 
-from ...config.defaults import int_constant
-from ...runtime import events as ev
-from ...runtime.subagent_transcript import TimelineSnapshot, ToolItem
-from ...utils.temp_files import PRIVATE_TEMP_MODE
-from ..keymap import ACTIVITY_VIEWER_LABEL
-from ..theme import current_theme
-from ..tui_state import AgentCard, Card, ThinkingCard, ToolCard
-from .primitives import (
+from penna.cli.keymap import ACTIVITY_VIEWER_LABEL
+from penna.cli.render.primitives import (
     AGENT_DOT_STYLE,
     CARD_STATE_STYLE,
     THINKING_STYLE,
@@ -26,7 +20,7 @@ from .primitives import (
     glyph,
     safe,
 )
-from .tools import (
+from penna.cli.render.tools import (
     classify_result,
     extract_tool_meta,
     fmt_tool_args,
@@ -38,6 +32,12 @@ from .tools import (
     tool_head,
     tool_style,
 )
+from penna.cli.theme import current_theme
+from penna.cli.tui_state import AgentCard, Card, ThinkingCard, ToolCard
+from penna.config.defaults import int_constant
+from penna.runtime import events as ev
+from penna.runtime.subagent_transcript import TimelineSnapshot, ToolItem
+from penna.utils.temp_files import PRIVATE_TEMP_MODE
 
 
 def spill_output(content: str) -> str:

@@ -16,22 +16,22 @@ from itertools import islice
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
-from ..config.defaults import float_constant, int_constant
-from ..utils import events as ev
-from ..utils.documents import (
+from penna.config.defaults import float_constant, int_constant
+from penna.utils import events as ev
+from penna.utils.documents import (
     BINARY_DOCUMENTS,
     MAX_TEXT_FILE_BYTES,
     decode_text,
     document_suffix,
     looks_binary,
 )
-from ..utils.json_text import loads_untrusted
-from ..utils.path_safety import is_secret_env_name, validate_path_input
-from ..utils.redact import redact_secrets
-from ..utils.stream_flags import without_runaway_cap
+from penna.utils.json_text import loads_untrusted
+from penna.utils.path_safety import is_secret_env_name, validate_path_input
+from penna.utils.redact import redact_secrets
+from penna.utils.stream_flags import without_runaway_cap
 
 if TYPE_CHECKING:
-    from ..model.client import ModelClient
+    from penna.model.client import ModelClient
 
 CLEARED = "[舊的工具輸出已清除以節省上下文；需要的話請重新執行工具取得]"
 _CLEARED_HEAD = "[舊的工具輸出已清除以節省上下文"

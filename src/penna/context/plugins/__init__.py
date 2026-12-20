@@ -7,21 +7,21 @@ Executable surfaces (`hooks`, `mcpServers`) are never executed and always emit v
 
 from __future__ import annotations
 
-from .discovery import (
+from penna.context.plugins.discovery import (
     approved_plugin_hooks,
     approved_plugin_mcp,
     discover_plugins,
     plugin_stamp_paths,
 )
-from .install import (
+from penna.context.plugins.install import (
     async_install_plugin_pack,
     install_plugin_pack,
     remove_plugin_pack,
     set_plugin_enabled,
     set_plugin_exec_approved,
 )
-from .loader import load_plugin_pack
-from .marketplace import (
+from penna.context.plugins.loader import load_plugin_pack
+from penna.context.plugins.marketplace import (
     add_marketplace,
     async_add_marketplace,
     async_clone_repo,
@@ -32,7 +32,7 @@ from .marketplace import (
     remove_marketplace,
     resolve_marketplace_entry,
 )
-from .models import (
+from penna.context.plugins.models import (
     FOREIGN_KNOWN_FIELDS,
     ITEM_NAME_RX,
     MAX_PLUGIN_PREFIX_LEN,

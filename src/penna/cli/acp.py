@@ -14,18 +14,18 @@ from typing import Any, TextIO
 
 from rich.console import Console
 
-from .. import __version__
-from ..model.pool import NoModelConfiguredError
-from ..runtime.agent import (
+from penna import __version__
+from penna.cli.app import build as build_agent
+from penna.cli.args import parse_args
+from penna.cli.trust_gate import ensure_workspace_trust
+from penna.model.pool import NoModelConfiguredError
+from penna.runtime.agent import (
     Agent,
     BackgroundPermissionDecision,
     BackgroundPermissionRequest,
 )
-from ..runtime.loop import PermissionResult, install_hook_runners, query
-from ..utils import events as ev
-from .app import build as build_agent
-from .args import parse_args
-from .trust_gate import ensure_workspace_trust
+from penna.runtime.loop import PermissionResult, install_hook_runners, query
+from penna.utils import events as ev
 
 ACP_PROTOCOL_VERSION = 1
 

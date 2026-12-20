@@ -2,18 +2,18 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from ..tools.browser import BrowserSession, browser_tool
-from ..tools.project import skill_tool
-from ..tools.tasks import task_reminder_hook, task_tools
-from ..tools.worktree import merge_tool
-from .agent_defs import AgentDefs, default_agent_defs
-from .subagent import agent_tool
+from penna.runtime.agent_defs import AgentDefs, default_agent_defs
+from penna.runtime.subagent import agent_tool
+from penna.tools.browser import BrowserSession, browser_tool
+from penna.tools.project import skill_tool
+from penna.tools.tasks import task_reminder_hook, task_tools
+from penna.tools.worktree import merge_tool
 
 if TYPE_CHECKING:
-    from ..context.project import ProjectContext
-    from ..task.store import TaskStore
-    from ..task.worktree import WorktreeManager
-    from .agent import Agent
+    from penna.context.project import ProjectContext
+    from penna.runtime.agent import Agent
+    from penna.task.store import TaskStore
+    from penna.task.worktree import WorktreeManager
 
 
 def attach_tasks(agent: Agent, store: TaskStore, reminder_every: int = 3) -> None:

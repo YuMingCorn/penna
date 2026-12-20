@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
-from .shell import ProcessTree, Shell, current_shell, spawn, spawn_tree
+from penna.utils.shell import ProcessTree, Shell, current_shell, spawn, spawn_tree
 
 DEFAULT_PROTECTED_PATHS: tuple[str, ...] = (".git", ".penna", ".env")
 SANDBOX_BACKEND_CHOICES: tuple[str, ...] = ("auto", "bwrap", "seatbelt", "docker", "wsl", "windows_job", "none")

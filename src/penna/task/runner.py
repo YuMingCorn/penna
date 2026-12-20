@@ -8,8 +8,8 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from ..config.defaults import int_constant
-from ..utils.async_ops import settle
+from penna.config.defaults import int_constant
+from penna.utils.async_ops import settle
 
 TaskState = Literal["pending", "running", "completed", "failed", "killed"]
 TERMINAL_STATES = frozenset({"completed", "failed", "killed"})

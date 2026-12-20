@@ -21,8 +21,12 @@ from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any, Literal
 
-from ..config.primitives import SECRET_NAME_PATTERN, env_copy, is_placeholder_api_key
-from ..utils.redact import MIN_LITERAL_SECRET_CHARS, redact_secrets
+from penna.config.primitives import (
+    SECRET_NAME_PATTERN,
+    env_copy,
+    is_placeholder_api_key,
+)
+from penna.utils.redact import MIN_LITERAL_SECRET_CHARS, redact_secrets
 
 ExportFormat = Literal["sft", "atif"]
 _EXPORT_FORMATS = ("sft", "atif")

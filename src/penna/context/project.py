@@ -8,10 +8,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
-from ..utils.gitroot import git_repo_root, project_scan_roots, project_trust_root
-from .config import PROJECT_DIR_NAME, penna_home, project_dir
-from .frontmatter import parse_simple_frontmatter, strip_frontmatter
-from .memory.store import (
+from penna.context.config import PROJECT_DIR_NAME, penna_home, project_dir
+from penna.context.frontmatter import parse_simple_frontmatter, strip_frontmatter
+from penna.context.memory.store import (
     FileMemoryStore,
     MemoryHeader,
     memory_prompt_section,
@@ -19,15 +18,16 @@ from .memory.store import (
     resolve_stores,
     sync_index,
 )
-from .plugins import (
+from penna.context.plugins import (
     PluginDiscoveryResult,
     discover_plugins,
     plugin_stamp_paths,
     resolve_contained,
 )
+from penna.utils.gitroot import git_repo_root, project_scan_roots, project_trust_root
 
 if TYPE_CHECKING:
-    from .skills.usage import SkillUse
+    from penna.context.skills.usage import SkillUse
 
 INSTRUCTION_NAMES = (f"{PROJECT_DIR_NAME}/AGENTS.md", "AGENTS.md", "agent.md")
 IMPORT_RX = re.compile(r"(?<![\w`])@((?:~/|\.{1,2}/|/)?[\w./\\-]+\.\w+)")
@@ -713,17 +713,17 @@ class ProjectContext:
         return folded[0] if len(folded) == 1 else None
 
     def skill_usage_file(self, source: str) -> Path:
-        from .skills.usage import usage_path
+        from penna.context.skills.usage import usage_path
 
         return usage_path(project_dir(self.workdir) if source == "project" else penna_home(self.home))
 
     def record_skill_use(self, skill: Skill, via: str = "tool") -> None:
-        from .skills.usage import append_use
+        from penna.context.skills.usage import append_use
 
         append_use(self.skill_usage_file(skill.source), skill.name, via)
 
     def skill_usage(self, source: str) -> dict[str, "SkillUse"]:
-        from .skills.usage import read_totals
+        from penna.context.skills.usage import read_totals
 
         return read_totals(self.skill_usage_file(source))
 
@@ -754,7 +754,7 @@ class ProjectContext:
                 out.append(Block(f"Skill 清單（{len(listed_skills(self.skills, tool_names=names))} 個）", skills))
         if include_memory and self.memory_stores:
             # Read-only snapshot when MEMORY.md already exists to avoid cross-process lock contention at startup.
-            from .memory.store import is_safe_memory_root
+            from penna.context.memory.store import is_safe_memory_root
             safe_stores = tuple(s for s in self.memory_stores if is_safe_memory_root(s, self.workdir))
             for store in safe_stores:
                 if store.root.is_dir() and not (store.root / "MEMORY.md").is_file():

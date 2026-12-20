@@ -16,7 +16,13 @@ from typing import TYPE_CHECKING, Any, Literal
 from prompt_toolkit.utils import get_cwidth
 from rich.console import Console
 
-from ...runtime.agent_registry import (
+from penna.cli.panels.agent import fmt_clock, fmt_tokens
+from penna.cli.panels.common import wrap_line
+from penna.cli.panels.panel import DIM, MUTED, NAV_CHAR_KEYS, Fragments, clip, fit
+from penna.cli.panels.widgets import render_panel_frame, render_tab_bar
+from penna.cli.render.subagent import render_subagent_detail_lines
+from penna.cli.theme import current_theme
+from penna.runtime.agent_registry import (
     ACTIVE_STATUSES,
     DONE,
     FAILED,
@@ -26,15 +32,9 @@ from ...runtime.agent_registry import (
     STOPPED,
     SYSTEM_ACTIVITY_KINDS,
 )
-from ..render.subagent import render_subagent_detail_lines
-from ..theme import current_theme
-from .agent import fmt_clock, fmt_tokens
-from .common import wrap_line
-from .panel import DIM, MUTED, NAV_CHAR_KEYS, Fragments, clip, fit
-from .widgets import render_panel_frame, render_tab_bar
 
 if TYPE_CHECKING:
-    from ...runtime.subagent_transcript import TimelineSnapshot
+    from penna.runtime.subagent_transcript import TimelineSnapshot
 
 OK, WARN, ERROR, MONITOR_COLOR, AGENT_COLOR = (
     "fg:#22c55e",

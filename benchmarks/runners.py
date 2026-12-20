@@ -23,7 +23,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
-from .tasks import GradeResult, TaskSpec
+from benchmarks.tasks import GradeResult, TaskSpec
 
 BENCH_ROOT = Path(__file__).resolve().parent
 MCODE_CLI_JS = BENCH_ROOT / ".tools" / "node_modules" / "@minimax-ai" / "code" / "cli.js"

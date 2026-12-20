@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from .defaults import (
+from penna.config.defaults import (
     CONSTANTS,
     DEFAULTS_REGISTRY,
     GROUPS,

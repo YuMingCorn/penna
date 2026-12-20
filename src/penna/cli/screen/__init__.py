@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from .controls import (
+from penna.cli.screen.controls import (
     CANCEL_ESCALATE_NOTICE,
     CANCEL_ESCALATE_S,
     COALESCED_TICK_S,
@@ -14,7 +14,7 @@ from .controls import (
     Question,
     UiContext,
 )
-from .fullscreen import (
+from penna.cli.screen.fullscreen import (
     BUSY_LINGER_S,
     CHOICE_GUARD_S,
     CHOICE_PLACEHOLDER,
@@ -29,7 +29,7 @@ from .fullscreen import (
     TICK_S,
     FullScreen,
 )
-from .transcript import (
+from penna.cli.screen.transcript import (
     MAX_LINES,
     MUTED,
     WAITING_SHOWN,

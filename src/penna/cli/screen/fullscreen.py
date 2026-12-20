@@ -33,10 +33,9 @@ from prompt_toolkit.output.color_depth import ColorDepth
 from prompt_toolkit.shortcuts import print_formatted_text
 from prompt_toolkit.widgets import SearchToolbar, TextArea
 
-from ...config.primitives import env_raw
-from .. import keymap as _keymap
-from ..editor import edit_text_in_temp_file
-from ..keymap import (
+from penna.cli import keymap as _keymap
+from penna.cli.editor import edit_text_in_temp_file
+from penna.cli.keymap import (
     ACTIVITY_VIEWER_LABEL,
     ESC_TIMEOUT_S,
     KITTY_KEYS_OFF,
@@ -50,22 +49,12 @@ from ..keymap import (
     set_unhandled_key_hook,
     strip_continuation,
 )
-from ..spinner import SpinnerSpec
-from ..term import (
-    DECRQM_SYNC,
-    SyncOutput,
-    flag_cells,
-    flush_stdio,
-    is_vt_output,
-    parse_sync_reply,
-    set_flag_cells,
-    supports_sync,
-    sync_override,
+from penna.cli.screen.bindings import (
+    build_key_bindings,
+    ensure_form_bindings,
+    ensure_panel_bindings,
 )
-from ..theme import current_theme, no_color_enabled
-from ..tui_state import AppStateStore, Focus, focus_of, set_pending_approvals, unseen
-from .bindings import build_key_bindings, ensure_form_bindings, ensure_panel_bindings
-from .controls import (
+from penna.cli.screen.controls import (
     COALESCED_TICK_S,
     CompletionMenuControl,
     OutputControl,
@@ -73,7 +62,7 @@ from .controls import (
     UiContext,
     WaitingControl,
 )
-from .overlays import (
+from penna.cli.screen.overlays import (
     activity_fragments,
     choice_fragments,
     collapse_known_pastes,
@@ -92,12 +81,33 @@ from .overlays import (
     status_prefix,
     unambiguous_completion,
 )
-from .transcript import (
+from penna.cli.screen.transcript import (
     Fragments,
     Transcript,
     TranscriptSink,
     output_encoding,
 )
+from penna.cli.spinner import SpinnerSpec
+from penna.cli.term import (
+    DECRQM_SYNC,
+    SyncOutput,
+    flag_cells,
+    flush_stdio,
+    is_vt_output,
+    parse_sync_reply,
+    set_flag_cells,
+    supports_sync,
+    sync_override,
+)
+from penna.cli.theme import current_theme, no_color_enabled
+from penna.cli.tui_state import (
+    AppStateStore,
+    Focus,
+    focus_of,
+    set_pending_approvals,
+    unseen,
+)
+from penna.config.primitives import env_raw
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -105,10 +115,10 @@ if TYPE_CHECKING:
     from rich.console import Console
     from rich.text import Text
 
-    from ...runtime import events as ev
-    from ..ask_form import QuestionForm
-    from ..bootstrap import BootstrapState
-    from ..input_layer import Choice
+    from penna.cli.ask_form import QuestionForm
+    from penna.cli.bootstrap import BootstrapState
+    from penna.cli.input_layer import Choice
+    from penna.runtime import events as ev
 
 _NO_FIELD = ConditionalContainer(Window(), filter=Never())
 
@@ -429,7 +439,7 @@ class FullScreen:
         if self._completer_obj is None:
             from pathlib import Path
 
-            from ..completion import make_completer
+            from penna.cli.completion import make_completer
             self._completer_obj = make_completer(self._commands, Path(self._workdir),
                                                  lambda: self.read_denied() if self.read_denied else None)
         return self._completer_obj
@@ -1252,7 +1262,7 @@ class FullScreen:
         self.reset_cancel_state()
         self.scroll_to_bottom()
         if self._request_running or any(self.waiting()):
-            from ..input_layer import DeferredEchoLine
+            from penna.cli.input_layer import DeferredEchoLine
             self._deliver(DeferredEchoLine(text))        # 單一佇列：執行中排入下個回合邊界注入
             return
         self.echo_prompt(text)

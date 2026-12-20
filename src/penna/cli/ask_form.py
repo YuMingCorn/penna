@@ -7,9 +7,9 @@ from typing import Any
 from rich.console import Console
 from rich.text import Text
 
-from ..runtime import events as ev
-from .keymap import delete_selection, field_fragments, paste_as_one_line
-from .theme import current_theme
+from penna.cli.keymap import delete_selection, field_fragments, paste_as_one_line
+from penna.cli.theme import current_theme
+from penna.runtime import events as ev
 
 Fragments = list[tuple[str, str]]
 
@@ -336,7 +336,7 @@ def add_form_bindings(kb: Any, get_form: Callable[[], QuestionForm | None],
     from prompt_toolkit.filters import Condition, to_filter
     from prompt_toolkit.keys import Keys
 
-    from .keymap import add_edit_bindings, add_ignore_alt_chords
+    from penna.cli.keymap import add_edit_bindings, add_ignore_alt_chords
 
     base = to_filter(filter)
 

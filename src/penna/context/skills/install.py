@@ -11,7 +11,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ..frontmatter import parse_simple_frontmatter
+from penna.context.frontmatter import parse_simple_frontmatter
 
 _NAME_RX = re.compile(r"[\w][\w.-]*")
 _GITHUB_SHORTHAND_RX = re.compile(r"[\w.-]+/[\w.-]+")
@@ -128,7 +128,7 @@ def _is_link(path: Path) -> bool:
     return bool(tag) and tag == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", None)
 
 
-from ...utils.path_safety import clear_readonly as _clear_readonly
+from penna.utils.path_safety import clear_readonly as _clear_readonly
 
 
 def _remove(path: Path) -> None:

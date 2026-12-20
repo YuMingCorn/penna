@@ -24,28 +24,28 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from ..context.config import penna_home, project_dir
-from ..context.frontmatter import (
+from penna.context.config import penna_home, project_dir
+from penna.context.frontmatter import (
     AGENT_FOREIGN_KNOWN_FIELDS,
     AGENT_KNOWN_FIELDS,
     parse_frontmatter_bool,
     parse_simple_frontmatter,
     strip_frontmatter,
 )
-from ..context.plugins import (
+from penna.context.plugins import (
     PLUGIN_QUALIFIED_RX,
     PluginDiscoveryResult,
     discover_plugins,
 )
-from ..context.project import contained_agent_files, frontmatter_list
-from ..model.pool import normalize_tier, parse_tier_hint
-from ..permission.modes import normalize_mode
-from ..permission.trust import project_scan_roots, project_trust_root
-from .hooks import HookOrigin
+from penna.context.project import contained_agent_files, frontmatter_list
+from penna.model.pool import normalize_tier, parse_tier_hint
+from penna.permission.modes import normalize_mode
+from penna.permission.trust import project_scan_roots, project_trust_root
+from penna.runtime.hooks import HookOrigin
 
 if TYPE_CHECKING:
-    from ..tools.base import ToolContext
-    from .agent import Agent
+    from penna.runtime.agent import Agent
+    from penna.tools.base import ToolContext
 
 GENERAL = "General"
 GENERAL_ALIAS = "general-purpose"

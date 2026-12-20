@@ -7,11 +7,11 @@ from __future__ import annotations
 
 from typing import Any
 
-from ...config.primitives import env_str
-from ..client import OpenAIModel
-from .anthropic import AnthropicModel
-from .codex import CodexModel
-from .gemini import GeminiModel
+from penna.config.primitives import env_str
+from penna.model.client import OpenAIModel
+from penna.model.providers.anthropic import AnthropicModel
+from penna.model.providers.codex import CodexModel
+from penna.model.providers.gemini import GeminiModel
 
 PROVIDERS: dict[str, type[OpenAIModel]] = {
     "openai": OpenAIModel,

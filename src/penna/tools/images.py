@@ -9,7 +9,7 @@ import base64
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..config.defaults import int_constant
+from penna.config.defaults import int_constant
 
 SNIFF_BYTES = 32
 IMAGE_EXTENSIONS: dict[str, str] = {

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from ..utils.events import (
+from penna.utils.events import (
     CHANNELS,
     BackgroundJobDone,
     Channel,

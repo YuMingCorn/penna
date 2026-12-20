@@ -11,8 +11,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
-from ..utils.async_ops import accepts_kwarg
-from ..utils.json_text import loads_untrusted
+from penna.utils.async_ops import accepts_kwarg
+from penna.utils.json_text import loads_untrusted
 
 STRUCTURED_OUTPUT_REJECTED_KEYS: frozenset[str] = frozenset({
     "response_format",

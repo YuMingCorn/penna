@@ -10,8 +10,7 @@ from prompt_toolkit.filters import Condition, is_searching
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.keys import Keys
 
-from ...config.primitives import env_first
-from ..keymap import (
+from penna.cli.keymap import (
     ACTIVITY_VIEWER_KEY,
     add_ignore_alt_chords,
     add_prompt_bindings,
@@ -19,11 +18,16 @@ from ..keymap import (
     delete_selection,
     menu_open,
 )
-from ..tui_state import Focus
-from .controls import CANCEL_ESCALATE_NOTICE, CANCEL_ESCALATE_S, SECOND_PRESS_S
+from penna.cli.screen.controls import (
+    CANCEL_ESCALATE_NOTICE,
+    CANCEL_ESCALATE_S,
+    SECOND_PRESS_S,
+)
+from penna.cli.tui_state import Focus
+from penna.config.primitives import env_first
 
 if TYPE_CHECKING:
-    from .fullscreen import FullScreen
+    from penna.cli.screen.fullscreen import FullScreen
 
 
 def build_key_bindings(screen: FullScreen) -> KeyBindings:
@@ -543,7 +547,7 @@ def ensure_form_bindings(screen: FullScreen) -> None:
     """第一次開表單才加：ask_form 會載入 rich，第一個畫面不需要它。"""
     if screen._form_bound:
         return
-    from ..ask_form import add_form_bindings
+    from penna.cli.ask_form import add_form_bindings
     add_form_bindings(screen._kb, lambda: screen.form, screen._after_form_key,
                       filter=Condition(lambda: screen.form is not None), held=screen._form_held)
     screen._form_bound = True
@@ -554,7 +558,7 @@ def ensure_panel_bindings(screen: FullScreen) -> None:
     KeyBindings.add 會讓 prompt_toolkit 的合併快取失效，應用程式已經在跑也看得到新綁定。"""
     if screen._panel_bound:
         return
-    from ..panels.panel import add_panel_bindings
+    from penna.cli.panels.panel import add_panel_bindings
     add_panel_bindings(screen._kb, lambda: screen.panel, lambda event: screen._close_panel(),
                        filter=Condition(lambda: screen.panel is not None),
                        on_edit_change=lambda event, editing: screen._focus_panel(editing))

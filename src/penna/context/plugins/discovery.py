@@ -9,8 +9,8 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from .loader import load_plugin_pack, read_json_dict
-from .models import (
+from penna.context.plugins.loader import load_plugin_pack, read_json_dict
+from penna.context.plugins.models import (
     PluginAgentAsset,
     PluginDiscoveryResult,
     PluginNotice,

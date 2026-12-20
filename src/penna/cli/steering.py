@@ -10,8 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 from rich.text import Text
 
-from ..config.primitives import env_raw
-from .keymap import (
+from penna.cli.keymap import (
     ESC_TIMEOUT_S,
     KITTY_KEYS_OFF,
     KITTY_KEYS_ON,
@@ -20,11 +19,12 @@ from .keymap import (
     install_vt_parser_guard,
     menu_open,
 )
-from .render import can_print, safe
-from .term import is_vt_output
+from penna.cli.render import can_print, safe
+from penna.cli.term import is_vt_output
+from penna.config.primitives import env_raw
 
 if TYPE_CHECKING:
-    from .input_layer import InputRouter
+    from penna.cli.input_layer import InputRouter
 
 GUARD_S = 0.5
 EMIT_GAP_S = 0.05
@@ -480,7 +480,7 @@ class SteerInput:
         from prompt_toolkit.history import InMemoryHistory
         from prompt_toolkit.styles import Style
 
-        from .completion import make_completer
+        from penna.cli.completion import make_completer
 
         install_vt_parser_guard()
         r = self.router

@@ -11,13 +11,8 @@ from typing import TYPE_CHECKING, Any
 from rich.console import Console
 from rich.text import Text
 
-from ..model.pool import NoModelConfiguredError
-from ..runtime.agent_registry import ACTIVE_STATUSES, MAIN, QUEUED, RUNNING
-from ..tools.shell import current_shell
-from ..utils import events as ev
-from ..utils.redact import redact
-from .banner import print_welcome
-from .commands import (
+from penna.cli.banner import print_welcome
+from penna.cli.commands import (
     App,
     all_slash_commands,
     dispatch,
@@ -25,36 +20,41 @@ from .commands import (
     last_assistant_text,
     refresh_project,
 )
-from .history import mask_command_secrets
-from .idle_wake import IdleWake
-from .lifecycle import live_background_count
-from .panels.activity import ActivityItem, ActivityPanel, coerce_activity_item
-from .panels.agent import FooterHysteresis
-from .render import (
+from penna.cli.history import mask_command_secrets
+from penna.cli.idle_wake import IdleWake
+from penna.cli.lifecycle import live_background_count
+from penna.cli.panels.activity import ActivityItem, ActivityPanel, coerce_activity_item
+from penna.cli.panels.agent import FooterHysteresis
+from penna.cli.render import (
     JsonOutput,
     diagnostic_warning,
     safe,
     status_line,
     task_status_bits,
 )
-from .shell_escape import USER_SHELL_USAGE, run_user_shell
-from .spinner import spinner_spec_from_config
-from .task_list import TASK_DONE_GRACE_S, all_tasks_completed, task_list_lines
-from .views import (
+from penna.cli.shell_escape import USER_SHELL_USAGE, run_user_shell
+from penna.cli.spinner import spinner_spec_from_config
+from penna.cli.task_list import TASK_DONE_GRACE_S, all_tasks_completed, task_list_lines
+from penna.cli.views import (
     background_summary_label,
     context_estimate,
     effective_window,
     project_shell_rows,
     window_fact,
 )
+from penna.model.pool import NoModelConfiguredError
+from penna.runtime.agent_registry import ACTIVE_STATUSES, MAIN, QUEUED, RUNNING
+from penna.tools.shell import current_shell
+from penna.utils import events as ev
+from penna.utils.redact import redact
 
 if TYPE_CHECKING:
-    from ..context.config import Config
-    from ..context.session import Session
-    from ..runtime.agent import Agent
-    from .bootstrap import BootstrapState
-    from .lifecycle import RequestInterrupter
-    from .render import Renderer
+    from penna.cli.bootstrap import BootstrapState
+    from penna.cli.lifecycle import RequestInterrupter
+    from penna.cli.render import Renderer
+    from penna.context.config import Config
+    from penna.context.session import Session
+    from penna.runtime.agent import Agent
 
 NO_MODEL_HINT = "尚未設定主模型節點。請先輸入 /model 新增一個模型節點後再開始對話。"
 _LOG_TAIL_LIMIT = 65_536
@@ -91,7 +91,7 @@ async def run_once(
     *,
     output_schema: Any = None,
 ) -> ev.Done | None:
-    from ..runtime.loop import query
+    from penna.runtime.loop import query
 
     if agent.lead_model is None and not agent.services.model_pool.is_configured:
         emit_no_model_hint(renderer)

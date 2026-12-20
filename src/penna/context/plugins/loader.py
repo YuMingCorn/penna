@@ -8,15 +8,15 @@ import re
 from pathlib import Path
 from typing import Any, Literal
 
-from ...config.modes import normalize_mode
-from ..frontmatter import (
+from penna.config.modes import normalize_mode
+from penna.context.frontmatter import (
     AGENT_FOREIGN_KNOWN_FIELDS,
     AGENT_KNOWN_FIELDS,
     parse_frontmatter_bool,
     parse_simple_frontmatter,
     strip_frontmatter,
 )
-from .models import (
+from penna.context.plugins.models import (
     PluginAgentAsset,
     PluginNotice,
     PluginPack,
