@@ -38,6 +38,7 @@ from ...utils.redact import scrub_error_text
 from ...utils.events import Event, TextDelta, ThinkingDelta, ToolCallArgsDelta, ToolCallStart
 from ..client import ModelHTTPError, sse_chunks as _sse_chunks, usage_event
 from ..sampling import Sampling, sanitize_extra_body
+from ..structured import OutputSchema
 from .base import ProviderModel, content_text, image_url_of, merge_dict, system_text
 
 EXTRA_KEY = "openai"       # 附在 tool call 的 extra_content 底下的鍵
@@ -65,6 +66,11 @@ class CodexModel(ProviderModel):
 
     def effort_levels(self) -> tuple[str, ...]:
         return CODEX_EFFORT_LEVELS
+
+    def apply_output_schema(self, body: dict[str, Any], output_schema: OutputSchema) -> None:
+        text_cfg = body.setdefault("text", {})
+        if isinstance(text_cfg, dict):
+            text_cfg["format"] = output_schema.to_codex_text_format()
 
     def build_body(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]],
                    sampling: Sampling) -> dict[str, Any]:

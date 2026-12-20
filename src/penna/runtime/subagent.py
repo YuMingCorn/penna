@@ -163,6 +163,7 @@ def _bg_tool_context(parent: Agent, tool_call_id: str) -> ToolContext:
         max_background_jobs=parent.config.max_background_jobs,
         tool_call_id=tool_call_id,
         tool_name="Agent",
+        sandbox_policy=services.sandbox_policy,
     )
 
 

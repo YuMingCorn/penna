@@ -20,6 +20,7 @@ from ..model.endpoint import SlotReservation, endpoint_key, wire
 from ..model.providers import PROVIDERS, make_model, provider_key_from_env, validated_provider
 from ..model.repetition import RepetitionConfig
 from ..model.sampling import Sampling
+from ..model.structured import OutputSchema, call_stream
 from ..config.defaults import float_constant, int_constant
 from ..utils.async_ops import bounded_gather
 
@@ -99,8 +100,9 @@ class RoleModel:
     def sampling(self) -> Sampling:
         return self.overrides.over(self.base.sampling)
 
-    def stream(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> AsyncIterator[ev.Event]:
-        return self.base.stream(messages, tools, sampling=self.overrides)
+    def stream(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], *,
+               output_schema: OutputSchema | None = None) -> AsyncIterator[ev.Event]:
+        return self.base.stream(messages, tools, sampling=self.overrides, output_schema=output_schema)
 
 
 @dataclass(frozen=True)
@@ -607,9 +609,10 @@ class FailoverModel:
     def __getattr__(self, name: str) -> Any:
         return getattr(self._model, name)
 
-    def stream(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> AsyncIterator[ev.Event]:
+    def stream(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], *,
+               output_schema: OutputSchema | None = None) -> AsyncIterator[ev.Event]:
         return self._pool.stream_with_fallback(self._model, messages, tools, role=self._role,
-                                               notify=self._pool.post_notice)
+                                               notify=self._pool.post_notice, output_schema=output_schema)
 
 
 class ModelPool:
@@ -1696,27 +1699,30 @@ class ModelPool:
     def stream_role(self, role: str, messages: list[dict[str, Any]], tools: list[dict[str, Any]],
                     *, served: dict[str, Any] | None = None,
                     notify: Callable[[ev.Notice], None] | None = None,
-                    on_retry: RetryCallback | None = None) -> AsyncIterator[ev.Event]:
+                    on_retry: RetryCallback | None = None,
+                    output_schema: OutputSchema | None = None) -> AsyncIterator[ev.Event]:
         model = self.for_role(role)
         return self.stream_with_fallback(model, messages, tools, role=role, served=served, notify=notify,
-                                         on_retry=on_retry)
+                                         on_retry=on_retry, output_schema=output_schema)
 
     def stream_with_fallback(self, model: ModelClient | None, messages: list[dict[str, Any]], tools: list[dict[str, Any]],
                              *, role: str, served: dict[str, Any] | None = None,
                              notify: Callable[[ev.Notice], None] | None = None,
-                             on_retry: RetryCallback | None = None) -> AsyncIterator[ev.Event]:
+                             on_retry: RetryCallback | None = None,
+                             output_schema: OutputSchema | None = None) -> AsyncIterator[ev.Event]:
         if model is None:
             raise NoModelConfiguredError(role=role)
         node = self.node_of(model)
         if node is None:
-            return model.stream(messages, tools)
+            return call_stream(model, messages, tools, output_schema=output_schema)
         return self._stream_chain(node, getattr(model, "overrides", None), messages, tools, served, notify, role,
-                                  on_retry=on_retry)
+                                  on_retry=on_retry, output_schema=output_schema)
 
     async def _stream_chain(
         self, primary: str, overrides: Sampling | None, messages: list[dict[str, Any]], tools: list[dict[str, Any]],
         served: dict[str, Any] | None, notify: Callable[[ev.Notice], None] | None, role: str,
         *, on_retry: RetryCallback | None = None,
+        output_schema: OutputSchema | None = None,
     ) -> AsyncIterator[ev.Event]:
         if not self.models or primary not in self.models:
             raise NoModelConfiguredError(role=role)
@@ -1761,8 +1767,7 @@ class ModelPool:
                 scoped_cb = _forward
             try:
                 with bind_retry_callback(scoped_cb):
-                    stream = model.stream(messages, tools) if overrides is None else \
-                        model.stream(messages, tools, sampling=overrides)
+                    stream = call_stream(model, messages, tools, output_schema=output_schema, sampling=overrides)
                     async for event in stream:
                         emitted = True
                         yield event

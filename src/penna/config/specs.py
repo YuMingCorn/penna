@@ -13,6 +13,7 @@ from .spinner import SPINNER_PRESET_CHOICES, THINKING_VISUAL_CHOICES, validate_c
 
 ConfigSpecKind = Literal["str", "int", "float", "bool", "json"]
 TRACE_DIR_CHOICES = ("user", "project")
+SANDBOX_BACKEND_CHOICES: tuple[str, ...] = ("auto", "bwrap", "seatbelt", "docker", "wsl", "windows_job", "none")
 THINKING_DISPLAY_CHOICES: tuple[str, ...] = ("hidden", "collapsed", "summary", "full")
 THEME_NAMES = ("nebula", "sunset", "forest", "sakura")      # 和 penna.cli.theme.THEMES 一致（測試檢查）
 _MIN_PARTIALLY_SHOWN_KEY_CHARS = 16
@@ -126,7 +127,7 @@ class ConfigSpec:
             if ".." in norm_td.split("/"):
                 raise ValueError(f"{self.key} 不可包含上層目錄穿越 '..'")
         if self.key in ("provider", "effort", "theme", "memory_recall", "thinking_display",
-                        "thinking_visual", "spinner_preset"):
+                        "thinking_visual", "spinner_preset", "sandbox_backend"):
             val = val.lower()
         if self.choices and val not in self.choices:
             raise ValueError(f"{self.key} 必須是 {', '.join(self.choices)} 之一，收到 {val!r}")
@@ -229,6 +230,17 @@ CONFIG_SPECS: dict[str, ConfigSpec] = {key: spec for key, spec in [
           "思考文字是否顯示微光效果（預設開）"),
     _spec("prefers_reduced_motion", "bool",
           "減少動態效果，關閉轉輪與微光（預設關）"),
+    _spec("sandbox_backend", "str",
+          "沙盒後端：auto/bwrap/seatbelt/docker/wsl/windows_job/none",
+          choices=SANDBOX_BACKEND_CHOICES, allow_empty=False),
+    _spec("sandbox_allow_network", "bool",
+          "是否允許沙盒內程序直接對外連線（預設關）"),
+    _spec("sandbox_allowed_domains", "str",
+          "沙盒本機代理允許的網域清單（逗號分隔）"),
+    _spec("sandbox_docker_image", "str",
+          "Docker 沙盒後端使用的映像檔名稱", allow_empty=False),
+    _spec("sandbox_wsl_distro", "str",
+          "WSL 沙盒後端使用的發行版名稱（留空用預設）"),
 ]}
 
 CONFIG_FIELD = {"permission_mode": "mode"}

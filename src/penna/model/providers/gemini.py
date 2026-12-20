@@ -27,6 +27,7 @@ import httpx
 from ...utils.events import Event, Notice, StreamDone, TextDelta, ThinkingDelta, ToolCallArgsDelta, ToolCallStart
 from ..client import ModelHTTPError, sse_chunks as _sse_chunks, repair_tool_json, safe_token_count, usage_event
 from ..sampling import Sampling, sanitize_extra_body
+from ..structured import OutputSchema
 from .base import ProviderModel, content_text, image_url_of, merge_dict, parse_data_url, system_text
 
 GEMINI3_EFFORT_LEVELS: tuple[str, ...] = ("minimal", "low", "medium", "high")
@@ -203,6 +204,11 @@ class GeminiModel(ProviderModel):
         if not _supports_thinking(self.name):
             return ()
         return GEMINI3_EFFORT_LEVELS if _uses_thinking_level(self.name) else tuple(GEMINI25_EFFORT_BUDGETS)
+
+    def apply_output_schema(self, body: dict[str, Any], output_schema: OutputSchema) -> None:
+        gen_cfg = body.setdefault("generationConfig", {})
+        if isinstance(gen_cfg, dict):
+            gen_cfg.update(output_schema.to_gemini_config())
 
     def probe_models(self, body: dict[str, Any]) -> tuple[str, ...]:
         raw = body.get("models")

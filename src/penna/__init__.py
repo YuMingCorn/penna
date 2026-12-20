@@ -1,9 +1,9 @@
 __version__ = "0.8.0"
 
-__all__ = ["__version__", "Agent", "Event", "PermissionResult", "query"]
+__all__ = ["__version__", "Agent", "Event", "OutputSchema", "PermissionResult", "query"]
 
-_LAZY = {"Event": "runtime.events", "Agent": "runtime.agent", "PermissionResult": "runtime.loop",
-         "query": "runtime.loop"}
+_LAZY = {"Event": "runtime.events", "Agent": "runtime.agent", "OutputSchema": "model.structured",
+         "PermissionResult": "runtime.loop", "query": "runtime.loop"}
 
 
 def __getattr__(name: str):

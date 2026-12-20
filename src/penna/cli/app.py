@@ -118,6 +118,66 @@ def _sync_user_file(console: Console, loaded: Any) -> None:
     _print_errors(console, report.errors, "使用者設定檔")
 
 
+_SANDBOX_CONFIG_DEFAULTS: dict[str, Any] = {
+    "sandbox_backend": "auto",
+    "sandbox_allow_network": False,
+    "sandbox_allowed_domains": "",
+    "sandbox_docker_image": "alpine:latest",
+    "sandbox_wsl_distro": "",
+}
+
+
+def _resolve_sandbox_config(cfg: Any, settings: Any) -> dict[str, Any]:
+    """Return sandbox config values with project/local overrides ignored when restrict_project is True."""
+    values = {key: getattr(cfg, key) for key in _SANDBOX_CONFIG_DEFAULTS}
+    if not getattr(cfg, "restrict_project", False):
+        return values
+    from ..context.config import resolve_config_settings
+
+    safe_layers = {
+        scope: vals for scope, vals in settings.layers.items() if scope not in ("project", "local")
+    }
+    safe_resolved = (
+        resolve_config_settings(cfg.source_inputs, safe_layers, settings.generated_settings())
+        if getattr(cfg, "source_inputs", None) is not None
+        else None
+    )
+    user_layer = settings.layers.get("user", {})
+    for key, default in _SANDBOX_CONFIG_DEFAULTS.items():
+        if settings.config_scopes.get(key) in ("project", "local"):
+            if safe_resolved is not None:
+                values[key] = safe_resolved[key].value
+            else:
+                values[key] = user_layer.get(key, default)
+    return values
+
+
+async def _start_sandbox_proxy(agent: Agent) -> Any:
+    """Start SandboxAllowlistProxy when network is disabled and allowed_domains is configured."""
+    policy = agent.services.sandbox_policy
+    if policy is None or policy.allow_network or not policy.allowed_domains or policy.proxy_url:
+        return None
+    existing = getattr(agent.services, "sandbox_proxy", None)
+    if existing is not None:
+        return existing
+    from dataclasses import replace
+
+    from ..utils.sandbox_proxy import SandboxAllowlistProxy
+
+    proxy = SandboxAllowlistProxy(allowed_domains=policy.allowed_domains)
+    proxy_url = await proxy.start()
+    updated_policy = replace(policy, proxy_url=proxy_url)
+    agent.services.sandbox_proxy = proxy
+    agent.services.sandbox_policy = updated_policy
+    if agent.services.hooks is not None:
+        agent.services.hooks.sandbox_policy = updated_policy
+    if agent.services.jobs is not None:
+        agent.services.jobs.sandbox_policy = updated_policy
+    if agent.services.mcp is not None:
+        agent.services.mcp.sandbox_policy = updated_policy
+    return proxy
+
+
 def _load_config_and_settings(args: argparse.Namespace, console: Console, *, resolve_node: bool = True,
                                sync_user: bool = True):
     from ..config.defaults import set_constant_overrides
@@ -148,7 +208,19 @@ def _load_config_and_settings(args: argparse.Namespace, console: Console, *, res
     settings = _attr("load_settings")(workdir, restrict_project=restricted)
     set_constant_overrides(settings.constants)      # 設定值的預設值要看得到覆寫，所以放在解析之前
     inputs = collect_sources(loaded, child_env.dotenv_names, flags_from_args(args))
-    resolved = resolve_config_settings(inputs, settings.layers, settings.generated_settings())
+    effective_layers = (
+        {
+            scope: (
+                {k: v for k, v in vals.items() if k not in _SANDBOX_CONFIG_DEFAULTS}
+                if scope in ("project", "local")
+                else vals
+            )
+            for scope, vals in settings.layers.items()
+        }
+        if restricted
+        else settings.layers
+    )
+    resolved = resolve_config_settings(inputs, effective_layers, settings.generated_settings())
     cfg = Config.from_resolved(resolved)
     cfg.workdir = workdir
     cfg.source_inputs = inputs
@@ -183,7 +255,8 @@ def _load_config_and_settings(args: argparse.Namespace, console: Console, *, res
 
 def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
     from ..context.config import (USER_CONFIG_DIR_ENV, compaction_for, legacy_dirs, migrate_legacy_project_folders,
-                                  profile_guards, traces_root)
+                                  profile_guards, resolve_web_search_settings, traces_root)
+    from ..tools.web_search import SearchConfig, SearchError, validate_search_config
     from ..context.memory.store import resolve_stores
     from ..context.project import ProjectContext
     from ..context.session import Session
@@ -197,13 +270,28 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
     from ..runtime.checks import edit_check_hook, edit_check_timeout, parse_checks
     from ..runtime.hooks import HookDispatcher
     from ..tools import default_tools
+    from ..tools.bash import JobManager
     from ..tools.mcp import MCPManager
+    from ..utils.sandbox import SandboxPolicy, detect_sandbox_status, parse_allowed_domains
 
     (cfg, settings, mode, loaded, child_env, project_env_names,
      default_node, node_errors, node_warnings) = _load_config_and_settings(args, console, resolve_node=True)
 
+    sandbox_cfg = _resolve_sandbox_config(cfg, settings)
+    sandbox_policy = SandboxPolicy(
+        workspace_root=cfg.workdir,
+        allow_network=bool(sandbox_cfg["sandbox_allow_network"]),
+        allowed_domains=parse_allowed_domains(str(sandbox_cfg["sandbox_allowed_domains"])),
+        backend_preference=str(sandbox_cfg["sandbox_backend"]),
+        docker_image=str(sandbox_cfg["sandbox_docker_image"]),
+        wsl_distro=str(sandbox_cfg["sandbox_wsl_distro"]),
+    )
+    sandbox_status = detect_sandbox_status(sandbox_policy)
+    sandbox_dict = sandbox_status.to_dict()
+
     perms = PermissionEngine.from_strings(settings.allow, settings.ask, settings.deny, settings.rule_sources)
     perms.local_settings = local_settings_path(cfg.workdir)
+    perms.sandbox_status = sandbox_status
 
     rep_cfg = repetition_config(cfg)
     pool = ModelPool.from_settings(settings, cfg, default_node=default_node, repetition_config=rep_cfg,
@@ -231,11 +319,14 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
         cfg.trace_enabled = True
     trace_root = traces_root(cfg.workdir, cfg.trace_dir)
     if args.resume:
-        session = Session.load(cfg.workdir, args.resume, trace_root, trace_enabled=cfg.trace_enabled)
+        session = Session.load(cfg.workdir, args.resume, trace_root, trace_enabled=cfg.trace_enabled,
+                               sandbox_status=sandbox_dict)
     elif args.cont:
-        session = Session.latest(cfg.workdir, trace_root, trace_enabled=cfg.trace_enabled)
+        session = Session.latest(cfg.workdir, trace_root, trace_enabled=cfg.trace_enabled,
+                                 sandbox_status=sandbox_dict)
     else:
-        session = Session.create(cfg.workdir, traces_root=trace_root, trace_enabled=cfg.trace_enabled)
+        session = Session.create(cfg.workdir, traces_root=trace_root, trace_enabled=cfg.trace_enabled,
+                                 sandbox_status=sandbox_dict)
     run_config = RunConfig(mode=mode, max_turns=cfg.max_turns, compaction=compaction_for(cfg), language=cfg.language,
                            guards=profile_guards(cfg), memory_select=cfg.memory_select,
                            memory_recall=cfg.memory_recall,
@@ -243,12 +334,40 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
                            memory_extraction_skip_external=cfg.memory_extraction_skip_external,
                            llm_judges_enabled=cfg.llm_judges_enabled,
                            token_budget=cfg.max_query_tokens or "auto")
-    services = RuntimeServices(permissions=perms, hooks=HookDispatcher(cfg.workdir, child_env=child_env),
-                               model_pool=pool, checkpoints=CheckpointManager(cfg.workdir),
-                               mcp=MCPManager(settings.mcp_servers, workdir=cfg.workdir, child_env=child_env),
-                               child_env=child_env)
+    services = RuntimeServices(
+        permissions=perms,
+        hooks=HookDispatcher(cfg.workdir, child_env=child_env, sandbox_policy=sandbox_policy),
+        model_pool=pool,
+        jobs=JobManager(sandbox_policy=sandbox_policy),
+        checkpoints=CheckpointManager(cfg.workdir),
+        mcp=MCPManager(settings.mcp_servers, workdir=cfg.workdir, child_env=child_env, sandbox_policy=sandbox_policy),
+        child_env=child_env,
+        sandbox_policy=sandbox_policy,
+        sandbox_status=sandbox_status,
+    )
+    ws_settings, ws_errors = resolve_web_search_settings(
+        settings.web_search,
+        cfg.source_inputs,
+        project_env_names=project_env_names,
+    )
+    _print_errors(console, ws_errors, "WebSearch 設定錯誤")
+    web_search_cfg: SearchConfig | None = None
+    if ws_settings.is_configured:
+        child_env.register_credential(ws_settings.api_key)
+        candidate_ws = SearchConfig(
+            provider=ws_settings.provider,
+            base_url=ws_settings.base_url,
+            api_key=ws_settings.api_key,
+            timeout_s=ws_settings.timeout_s,
+        )
+        try:
+            validate_search_config(candidate_ws)
+        except SearchError as exc:
+            _print_errors(console, [str(exc)], "WebSearch 設定錯誤")
+        else:
+            web_search_cfg = candidate_ws
     agent = Agent.create(cfg.workdir, lead_model, session, config=run_config, services=services,
-                         tools=default_tools(edit_reindent=cfg.edit_reindent))
+                         tools=default_tools(edit_reindent=cfg.edit_reindent, web_search=web_search_cfg))
 
     stores = resolve_stores(cfg.workdir, trusted_dir=settings.auto_memory_directory,
                             user_trusted_dir=settings.user_memory_directory,
@@ -826,6 +945,7 @@ async def amain(argv=None, *, boot: BootstrapState | None = None, args: argparse
             cfg=cfg,
         )
         try:
+            await _start_sandbox_proxy(agent)
             return 1 if (await dispatch(args.subcommand, app)).error else 0
         finally:
             agent.discard_sidecar("shutdown")
@@ -833,9 +953,70 @@ async def amain(argv=None, *, boot: BootstrapState | None = None, args: argparse
     return await run_session(args, boot, console, agent, cfg, startup_notices=startup_buf)
 
 
+def _load_cli_output_schema(args: argparse.Namespace, console: Console, out: Any, *,
+                            json_out: bool) -> tuple[Any, int | None]:
+    raw_path = getattr(args, "output_schema", None)
+    if not raw_path:
+        return None, None
+    from ..model.structured import load_output_schema
+
+    try:
+        return load_output_schema(raw_path), None
+    except (OSError, ValueError) as exc:
+        msg = f"無法載入 --output-schema：{exc}"
+        if json_out:
+            out.emit_error(msg, stop_reason="invalid_input")
+        else:
+            console.print(Text(msg, style="red"), soft_wrap=True)
+        return None, 2
+
+
+def _finalize_cli_output_schema(schema: Any, done: Any, console: Console, out: Any, *,
+                                json_out: bool) -> int:
+    if schema is None:
+        return 0 if done and done.stop_reason == "end_turn" else 1
+    if not done or done.stop_reason != "end_turn":
+        if hasattr(out, "flush_done"):
+            out.flush_done()
+        return 1
+    from ..model.client import repair_tool_json
+    from ..model.structured import extract_structured_json
+
+    try:
+        parsed = extract_structured_json(done.final_text)
+    except ValueError as exc:
+        try:
+            parsed = repair_tool_json(done.final_text)
+        except ValueError:
+            msg = f"模型輸出不是有效的 JSON：{exc}"
+            if json_out:
+                out.emit_error(msg, stop_reason="schema_validation_failed")
+            else:
+                console.print(Text(msg, style="red"), soft_wrap=True)
+            return 1
+    errors = schema.validate(parsed)
+    if errors:
+        msg = "模型輸出不符合 JSON Schema：" + "; ".join(errors[:5])
+        if json_out:
+            out.emit_error(msg, stop_reason="schema_validation_failed")
+        else:
+            console.print(Text(msg, style="red"), soft_wrap=True)
+        return 1
+    if hasattr(out, "set_structured_output"):
+        out.set_structured_output(parsed)
+        out.flush_done()
+    return 0
+
+
 async def _run_print_mode(args: argparse.Namespace, console: Console, agent: Agent, cfg: Config, out: Any, *,
                           json_out: bool) -> int:
     from ..runtime.loop import install_hook_runners
+
+    output_schema, schema_rc = _load_cli_output_schema(args, console, out, json_out=json_out)
+    if schema_rc is not None:
+        return schema_rc
+    if output_schema is not None and hasattr(out, "defer_done"):
+        out.defer_done = True
 
     for note in window_warnings(agent):
         console.print(diagnostic_warning(note, console=console), soft_wrap=True)
@@ -910,9 +1091,9 @@ async def _run_print_mode(args: argparse.Namespace, console: Console, agent: Age
 
         with session_turn_lock(agent.scope.session.path):
             agent.scope.session.reload_from_disk()
-            done = await run_once(prompt, agent, out, None)
+            done = await run_once(prompt, agent, out, None, output_schema=output_schema)
     else:
-        done = await run_once(prompt, agent, out, None)
+        done = await run_once(prompt, agent, out, None, output_schema=output_schema)
     if running_jobs := [j for j in agent.services.jobs.jobs.values() if not j.done]:   # -p does not wait for them
         out.handle(ev.Notice(text=f"{len(running_jobs)} background job(s) and monitor(s) were still running and are "
                                   "stopped now: " + ", ".join(f"{j.id} ({j.command[:60]})" for j in running_jobs)))
@@ -923,7 +1104,7 @@ async def _run_print_mode(args: argparse.Namespace, console: Console, agent: Age
                                   "and were cancelled on exit: "
                                   + ", ".join(f"{r.id} ({r.agent_name or r.name})" for r in running_subs)))
     warn_trace_failure(agent.scope.session, console)
-    return 0 if done and done.stop_reason == "end_turn" else 1
+    return _finalize_cli_output_schema(output_schema, done, console, out, json_out=json_out)
 
 
 
@@ -1002,6 +1183,7 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
             state.mode = ShutdownMode.FORCED_CTRL_C
             state.exit_code = 130
             return 130
+        await _start_sandbox_proxy(agent)
         lead = agent.lead_model
         if lead is not None:
             name, _, _ = await asyncio.gather(lead.resolve_name(), lead.probe_context_window(),

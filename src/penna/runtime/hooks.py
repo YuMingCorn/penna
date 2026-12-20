@@ -70,7 +70,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Literal
+from typing import Any, Awaitable, Callable, Literal, cast
 
 import httpx
 
@@ -79,9 +79,12 @@ from ..config.defaults import int_constant
 from .limits import bounded_gather
 from .trace import judge_scope, traced_when_in_judge_scope
 from ..context.config import ChildEnv, scrub_error_text
-from ..tools.shell import collect, decode, spawn
+from ..model.client import repair_tool_json
+from ..model.structured import OutputSchema, call_stream, extract_structured_json
+from ..tools.shell import ProcessTree, collect, decode
 from ..utils.humanize import fmt_bytes
 from ..utils.json_text import loads_untrusted
+from ..utils.sandbox import SandboxPolicy, spawn_sandboxed_shell
 
 HookEvent = Literal["before_tool", "after_tool", "after_edit", "on_stop", "on_error", "on_permission_denied",
                     "session_start", "session_end", "user_prompt_submit", "subagent_start", "subagent_stop",
@@ -106,6 +109,20 @@ PROMPT_HOOK_SYSTEM = (
     "You evaluate one lifecycle event of a coding agent and decide whether it may proceed. "
     'Reply with a single JSON object only: {"ok": true} to allow, or {"ok": false, "reason": "..."} to block. '
     'To rewrite the tool input, add "updatedInput": {...} with the fields to replace.'
+)
+PROMPT_HOOK_OUTPUT_SCHEMA = OutputSchema(
+    name="hook_decision",
+    schema={
+        "type": "object",
+        "properties": {
+            "ok": {"type": "boolean"},
+            "reason": {"type": "string"},
+            "updatedInput": {"type": "object"},
+        },
+        "required": ["ok"],
+        "additionalProperties": False,
+    },
+    strict=False,
 )
 
 
@@ -289,16 +306,14 @@ def parse_outcome(event: str, exit_code: int | None, stdout: str, stderr: str) -
 
 
 def _extract_json_object(text: str) -> dict[str, Any] | None:
-    s = text.strip()
-    fence = FENCE_RX.search(s)
-    if fence:
-        s = fence.group(1).strip()
-    found = _loads_object(s)
-    if found is None:
-        a, b = s.find("{"), s.rfind("}")
-        if a != -1 and b > a:
-            found = _loads_object(s[a:b + 1])
-    return found
+    try:
+        found = extract_structured_json(text)
+    except ValueError:
+        try:
+            found = repair_tool_json(text)
+        except ValueError:
+            return None
+    return found if isinstance(found, dict) else None
 
 
 def decision_outcome(event: str, reply: str) -> HookOutcome:
@@ -367,6 +382,7 @@ class HookDispatcher:
     prompt_hooks_enabled: bool | None = None
     http_transport: httpx.AsyncBaseTransport | None = None
     child_env: ChildEnv = field(default_factory=ChildEnv)
+    sandbox_policy: SandboxPolicy | None = None
     activity_registry: Any = field(default=None, repr=False)
     prompt_model_name: Callable[[], str] | None = field(default=None, repr=False)
     _output_warned: bool = field(default=False, repr=False)
@@ -599,12 +615,14 @@ class HookDispatcher:
     async def _run_command(self, spec: HookSpec, payload: dict[str, Any]) -> tuple[HookOutcome, int | None]:
         env = {**self.child_env.environ_without_secrets(), "PENNA_PROJECT_DIR": str(self.workdir)}
         try:
-            proc, tree = await spawn(spec.command or "", self.workdir, env=env, stdin_pipe=True, separate_stderr=True)
+            proc, tree = await spawn_sandboxed_shell(spec.command or "", self.workdir, env=env,
+                                                     policy=self.sandbox_policy, stdin_pipe=True,
+                                                     separate_stderr=True)
         except OSError as e:
             return HookOutcome(error=f"無法執行：{e}"), None
         # 用 ASCII 跳脫：Windows 上的 hook 程式常以 cp950 讀 stdin，非 ASCII 字元會解碼失敗
         data = json.dumps(payload, ensure_ascii=True).encode("ascii")
-        res = await collect(proc, tree, spec.timeout, data)
+        res = await collect(proc, cast(ProcessTree, tree), spec.timeout, data)
         if res.timed_out:
             return HookOutcome(error=f"逾時（{spec.timeout} 秒）"), None
         if res.output_truncated:
@@ -669,7 +687,13 @@ async def _run_python(manager: HookDispatcher, spec: HookSpec,
 
 async def ask_model(model: Any, prompt: str, on_usage: Callable[[ev.Usage], None] | None = None) -> str:
     messages = [{"role": "system", "content": PROMPT_HOOK_SYSTEM}, {"role": "user", "content": prompt}]
-    return await ev.stream_text(traced_when_in_judge_scope(model, "hook_prompt").stream(messages, []), on_usage)
+    stream = call_stream(
+        traced_when_in_judge_scope(model, "hook_prompt"),
+        messages,
+        [],
+        output_schema=PROMPT_HOOK_OUTPUT_SCHEMA,
+    )
+    return await ev.stream_text(stream, on_usage)
 
 
 _FAIL_CLOSED_PROMPT_EVENTS = frozenset({"before_tool", "user_prompt_submit"})

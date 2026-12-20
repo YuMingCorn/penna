@@ -26,6 +26,7 @@ from ...utils.events import Event, Notice, StreamDone, TextDelta, ThinkingDelta,
 from ...utils.json_text import loads_untrusted
 from ..client import ModelHTTPError, RetryCallback, RetryStatus, emit_retry_status, repair_tool_json
 from ..sampling import Sampling, sanitize_extra_body
+from ..structured import OutputSchema
 from .base import ProviderModel, content_text, image_url_of, merge_dict, parse_data_url, system_text
 
 _THINKING_KINDS = ("thinking", "redacted_thinking")
@@ -534,6 +535,22 @@ class AnthropicModel(ProviderModel):
     def effort_levels(self) -> tuple[str, ...]:
         return ANTHROPIC_EFFORT_LEVELS if _has_prefix(_model_key(self.name), _EFFORT_PREFIXES) else ()
 
+    def supports_structured_outputs(self) -> bool:
+        return False
+
+    def apply_output_schema(self, body: dict[str, Any], output_schema: OutputSchema) -> None:
+        self._inject_fallback_instruction(body, output_schema.prompt_instruction())
+
+    def _inject_fallback_instruction(self, body: dict[str, Any], instruction: str) -> None:
+        if not instruction:
+            return
+        system = body.get("system")
+        if isinstance(system, list):
+            if not any(isinstance(b, dict) and instruction in str(b.get("text") or "") for b in system):
+                system.append({"type": "text", "text": instruction})
+        else:
+            body["system"] = [{"type": "text", "text": instruction}]
+
     def default_max_tokens(self, model: str) -> int:
         """max_tokens 是必填。串流沒有逾時問題；思考也算在 max_tokens 裡，所以取 64K 與模型輸出上限的較小值。"""
         found = _limits(model)
@@ -613,13 +630,16 @@ class AnthropicModel(ProviderModel):
         return removed
 
     async def _open_stream(self, body: dict[str, Any], path: str = "messages", *,
-                           on_retry: RetryCallback | None = None) -> httpx.Response:
+                           on_retry: RetryCallback | None = None,
+                           fallback_instruction: str = "") -> httpx.Response:
         overloaded = 0
         stripped = False
         retry_fallback = on_retry or self.on_retry
         while True:
             try:
-                return await super()._open_stream(body, path, on_retry=on_retry)
+                return await super()._open_stream(
+                    body, path, on_retry=on_retry, fallback_instruction=fallback_instruction
+                )
             except ModelHTTPError as exc:
                 text = str(exc).lower()
                 if exc.status_code == 529 and overloaded < len(_OVERLOAD_BACKOFF):

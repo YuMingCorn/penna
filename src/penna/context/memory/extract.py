@@ -69,7 +69,7 @@ MEMORY_OUTPUT_RESERVE_TOKENS = 1024
 EXTRACTION_TIMEOUT_S = 60.0
 _MEMORY_ACTIVITY_IDS = itertools.count(1)
 
-EXTERNAL_TAINT_TOOLS = frozenset({"WebFetch", "Browser"})
+EXTERNAL_TAINT_TOOLS = frozenset({"WebFetch", "WebSearch", "Browser"})
 
 _FENCE_RX = re.compile(r"```(?:json)?\s*(.*?)```", re.S)
 _SAFE_FILE_RX = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}\.md$")

@@ -20,6 +20,7 @@ from .images import ImageAttachment
 
 if TYPE_CHECKING:
     from ..runtime.agent import Agent
+    from ..utils.sandbox import SandboxPolicy
 
     def async_handler(fn: Callable[[dict[str, Any], ToolContext], str | ToolOutput]) -> Runner: ...
 else:
@@ -58,6 +59,7 @@ class ToolContext:
     child_env: ChildEnv = field(default_factory=ChildEnv)
     max_background_jobs: int = field(default_factory=lambda: int_constant("MAX_BACKGROUND_JOBS"))
     on_progress: Callable[[str, float | None], None] | None = None   # 由 executor 接上，送出 ToolProgress 事件
+    sandbox_policy: SandboxPolicy | None = None
 
     def report_progress(self, message: str, percent: float | None = None) -> None:
         """報告執行中的進度（例如已讀了多少輸出）。沒有接收者時什麼都不做。"""

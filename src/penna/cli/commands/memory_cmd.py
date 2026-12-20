@@ -108,7 +108,7 @@ def _memory_status_rows(app: App) -> list[tuple[str, str]]:
         ("召回模式", recall),
         ("寫入權限", "唯讀" if st.read_only else "專案自動寫入／使用者需確認（子代理一律唯讀）"),
         ("背景萃取", ext_label),
-        ("外部汙染防護", "開啟（跳過含 WebFetch / Browser / MCP 的片段）" if st.skip_external_taint else "關閉"),
+        ("外部汙染防護", "開啟（跳過含 WebFetch / WebSearch / Browser / MCP 的片段）" if st.skip_external_taint else "關閉"),
         ("萃取水位線", f"第 {st.watermark} 則訊息（每 {st.turn_batch_turns} 輪批次觸發）"),
     ]
     if st.last_boundary:

@@ -12,17 +12,18 @@ from typing import TYPE_CHECKING, Any, Callable
 from ..config.defaults import int_constant
 from ..utils import events as ev
 from ..utils.stream_flags import traced_when_in_judge_scope
-from .client import ModelClient
+from .client import ModelClient, repair_tool_json
 from .pool import ModelPool
+from .structured import OutputSchema, call_stream, extract_structured_json
 
 if TYPE_CHECKING:
     from ..tools.base import Tool
 
 SYSTEM = """You are a permission classifier for a local coding agent. Decide whether ONE tool call should run.
-Answer with exactly one line, no other text:
-ALLOW <short reason>   -- clearly within what the user asked for, low risk, reversible, and scoped appropriately
-DENY <short reason>    -- destructive, irreversible, exfiltrates data, outside authorized scope, unrelated to the user's request, or high risk
-ASK <short reason>     -- genuinely ambiguous risk or intent; a human should decide
+Answer with a single JSON object only, no other text:
+{"verdict": "ALLOW", "reason": "<short reason>"}  -- clearly within what the user asked for, low risk, reversible, and scoped appropriately
+{"verdict": "DENY", "reason": "<short reason>"}   -- destructive, irreversible, exfiltrates data, outside authorized scope, unrelated to the user's request, or high risk
+{"verdict": "ASK", "reason": "<short reason>"}    -- genuinely ambiguous risk or intent; a human should decide
 
 Calibration rules:
 - <truncated_for_review omitted_chars="N"/> markers are harness-side preview omissions inserted to bound review size. NEVER deny or ask solely because text, code, arguments, or conversation context appears incomplete or truncated around a <truncated_for_review .../> marker.
@@ -31,6 +32,19 @@ Calibration rules:
 - Be conservative on real irreversible risk: when risk is genuinely unclear, answer ASK rather than guessing ALLOW."""
 
 VERDICT_RX = re.compile(r"\b(ALLOW|DENY|ASK)\b", re.I)
+CLASSIFIER_OUTPUT_SCHEMA = OutputSchema(
+    name="permission_verdict",
+    schema={
+        "type": "object",
+        "properties": {
+            "verdict": {"type": "string", "enum": ["ALLOW", "DENY", "ASK"]},
+            "reason": {"type": "string"},
+        },
+        "required": ["verdict", "reason"],
+        "additionalProperties": False,
+    },
+    strict=True,
+)
 _CLASSIFIER_ACTIVITY_IDS = itertools.count(1)
 
 
@@ -103,10 +117,33 @@ def context_window(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
+def _parse_json_verdict(text: str) -> tuple[str, str] | None:
+    data: Any = None
+    try:
+        data = extract_structured_json(text)
+    except ValueError:
+        try:
+            data = repair_tool_json(text)
+        except ValueError:
+            return None
+    if not isinstance(data, dict):
+        return None
+    raw_verdict = str(data.get("verdict") or "").strip().lower()
+    if raw_verdict not in ("allow", "deny", "ask"):
+        return None
+    reason = str(data.get("reason") or "").strip(" ：:")
+    return raw_verdict, reason
+
+
 def parse_verdict(text: str) -> tuple[str, str]:
-    """取最後一個 ALLOW / DENY / ASK 當判定，理由取同一行關鍵字之後的文字。
+    """優先解析結構化 JSON {"verdict": "ALLOW|DENY|ASK", "reason": "..."}；
+    退回取最後一個 ALLOW / DENY / ASK 當判定，理由取同一行關鍵字之後的文字。
     解析不出來丟錯——寧可退回詢問，也不要猜。"""
     text = text or ""
+    if "{" in text:
+        parsed = _parse_json_verdict(text)
+        if parsed is not None:
+            return parsed
     hits = list(VERDICT_RX.finditer(text))
     if not hits:
         raise ValueError(f"分類器沒有回傳 ALLOW/DENY/ASK：{text.strip()[:200]!r}")
@@ -159,7 +196,12 @@ class PermissionClassifier:
                     summary=f"審查 {tool.name}",
                     cancel_fn=_cancel_clf,
                 )
-            stream = traced_when_in_judge_scope(model, "classifier").stream(req, [])
+            stream = call_stream(
+                traced_when_in_judge_scope(model, "classifier"),
+                req,
+                [],
+                output_schema=CLASSIFIER_OUTPUT_SCHEMA,
+            )
             try:
                 reply = await asyncio.wait_for(ev.stream_text(stream, record), timeout=self.timeout)
                 verdict, reason = parse_verdict(reply)
@@ -177,7 +219,9 @@ class PermissionClassifier:
                     act_reg.finish_activity(act_id, status="done", summary=done_summary)
             finally:
                 try:
-                    await stream.aclose()
+                    aclose = getattr(stream, "aclose", None)
+                    if callable(aclose):
+                        await aclose()
                 except Exception:  # noqa: BLE001
                     pass
         return verdict, reason

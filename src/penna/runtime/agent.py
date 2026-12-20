@@ -77,6 +77,8 @@ if TYPE_CHECKING:
     from ..tools.base import Tool
     from ..tools.browser import BrowserSession
     from ..tools.mcp import MCPManager
+    from ..utils.sandbox import SandboxPolicy, SandboxStatus
+    from ..utils.sandbox_proxy import SandboxAllowlistProxy
 
 
 @dataclass(eq=False)
@@ -97,6 +99,9 @@ class RuntimeServices:
     checkpoints: CheckpointManager | None = policy(Inherit.INHERIT, default=None)
     mcp: MCPManager | None = policy(Inherit.INHERIT, default=None)
     child_env: ChildEnv = policy(Inherit.INHERIT, default_factory=ChildEnv)
+    sandbox_policy: SandboxPolicy | None = policy(Inherit.INHERIT, default=None)
+    sandbox_status: SandboxStatus | None = policy(Inherit.INHERIT, default=None)
+    sandbox_proxy: SandboxAllowlistProxy | None = policy(Inherit.INHERIT, default=None)
     owner_ids: Iterator[int] = policy(Inherit.INHERIT, default_factory=lambda: itertools.count(1), repr=False)
     _background_event_sink: Callable[[ev.Event], None] | None = policy(Inherit.INHERIT, default=None, repr=False)
     _shared_workspace_locks: dict[str, asyncio.Lock] = policy(Inherit.INHERIT, default_factory=dict, repr=False)
@@ -191,6 +196,7 @@ class RuntimeServices:
                 self.jobs.shutdown,
                 *([self.browser.close] if self.browser is not None else []),
                 *([self.mcp.close_all] if self.mcp is not None else []),
+                *([self.sandbox_proxy.stop] if self.sandbox_proxy is not None else []),
                 self.background_tasks.shutdown,
                 self.memory_extractor.aclose,
                 self.model_pool.aclose,

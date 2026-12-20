@@ -27,6 +27,7 @@ from ..client import (DEFAULT_PROBE_TIMEOUT_S, OpenAIModel, format_repetition_ab
 from ..dialect import EngineProbe
 from ..repetition import RepetitionAlert, RepetitionDetector
 from ..sampling import Sampling
+from ..structured import OutputSchema
 
 
 class ProviderModel(OpenAIModel):
@@ -153,14 +154,22 @@ class ProviderModel(OpenAIModel):
         )
 
     async def stream(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], *,
-                     sampling: Sampling | None = None) -> AsyncIterator[Event]:
+                     sampling: Sampling | None = None,
+                     output_schema: OutputSchema | None = None) -> AsyncIterator[Event]:
         await self.resolve_name()
         async with self.semaphore:
             effective = sampling.over(self.sampling) if sampling is not None else self.sampling
             body = self.build_body(messages, tools, effective)
             for key in self.rejected_params:
                 body.pop(key, None)
-            resp = await self._open_stream(body, self.request_path())
+            fallback_instruction = ""
+            if output_schema is not None:
+                fallback_instruction = output_schema.prompt_instruction()
+                if self.supports_structured_outputs():
+                    self.apply_output_schema(body, output_schema)
+                else:
+                    self._inject_fallback_instruction(body, fallback_instruction)
+            resp = await self._open_stream(body, self.request_path(), fallback_instruction=fallback_instruction)
             try:
                 async for event in self._guarded(self.parse_stream(resp)):
                     yield event

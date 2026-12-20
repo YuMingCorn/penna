@@ -368,11 +368,13 @@ PROJECT_ENV_DENIED_NAMES = frozenset({
     "AGENT_TRUST", "AGENT_WORKDIR", "AGENT_MODE", "PENNA_HOME", "PENNA_SHELL", "PENNA_BROWSER_PATH",
     "PENNA_MEMORY_PATH_OVERRIDE", "PENNA_DISABLE_AUTO_MEMORY",
     "AGENT_MEMORY_RECALL", "AGENT_MEMORY_EXTRACTION", "AGENT_MEMORY_EXTRACTION_SKIP_EXTERNAL",
+    "SEARXNG_URL", "SEARXNG_BASE_URL", "BRAVE_API_KEY", "BRAVE_SEARCH_API_KEY",
+    "TAVILY_API_KEY", "EXA_API_KEY",
     "BASH_ENV", "ENV", "PROMPT_COMMAND", "PS4", "SHELLOPTS", "BASHOPTS", "ZDOTDIR",
     "NODE_OPTIONS", "NODE_PATH", "PERL5OPT", "PERL5LIB", "RUBYOPT", "RUBYLIB",
     "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS", "RIPGREP_CONFIG_PATH",
 })
-PROJECT_ENV_DENIED_PREFIXES = ("GIT_", "LD_", "DYLD_", "XDG_", "PYTHON", "NPM_CONFIG_")
+PROJECT_ENV_DENIED_PREFIXES = ("GIT_", "LD_", "DYLD_", "XDG_", "PYTHON", "NPM_CONFIG_", "PENNA_SEARCH_", "AGENT_SANDBOX_")
 
 
 def is_project_env_denied(name: str) -> bool:
@@ -539,6 +541,11 @@ _ENV_NAMES = {
     "spinner_ping_pong": "AGENT_SPINNER_PING_PONG",
     "spinner_shimmer": "AGENT_SPINNER_SHIMMER",
     "prefers_reduced_motion": "AGENT_PREFERS_REDUCED_MOTION",
+    "sandbox_backend": "AGENT_SANDBOX_BACKEND",
+    "sandbox_allow_network": "AGENT_SANDBOX_ALLOW_NETWORK",
+    "sandbox_allowed_domains": "AGENT_SANDBOX_ALLOWED_DOMAINS",
+    "sandbox_docker_image": "AGENT_SANDBOX_DOCKER_IMAGE",
+    "sandbox_wsl_distro": "AGENT_SANDBOX_WSL_DISTRO",
 }
 
 
@@ -573,6 +580,11 @@ class Config:
     spinner_ping_pong: bool = True
     spinner_shimmer: bool = True
     prefers_reduced_motion: bool = False
+    sandbox_backend: str = "auto"
+    sandbox_allow_network: bool = False
+    sandbox_allowed_domains: str = ""
+    sandbox_docker_image: str = "alpine:latest"
+    sandbox_wsl_distro: str = ""
     theme: str | None = None            # /theme 存的主題；生效中的主題看 penna.cli.theme.current_theme()
     task_reminder_turns: int = 3
     subagent_max_turns: int = 50
@@ -825,9 +837,22 @@ def _build_setting_defs() -> dict[str, SettingDef]:
     return defs
 
 
+SEARCH_ENV_NAMES = frozenset({
+    "PENNA_SEARCH_PROVIDER",
+    "PENNA_SEARCH_BASE_URL",
+    "PENNA_SEARCH_API_KEY",
+    "PENNA_SEARCH_TIMEOUT",
+    "SEARXNG_URL",
+    "SEARXNG_BASE_URL",
+    "BRAVE_API_KEY",
+    "BRAVE_SEARCH_API_KEY",
+    "TAVILY_API_KEY",
+    "EXA_API_KEY",
+})
+
 SETTING_DEFS: dict[str, SettingDef] = _build_setting_defs()
 SETTING_KEYS: tuple[str, ...] = tuple(dict.fromkeys([*SETTING_DEFS, *CONFIG_SPECS]))     # CONFIG_SPECS 的 theme 只有設定檔
-SETTING_ENV_NAMES = frozenset(d.env for d in SETTING_DEFS.values()) | {"AGENT_TRACE"}
+SETTING_ENV_NAMES = frozenset(d.env for d in SETTING_DEFS.values()) | {"AGENT_TRACE"} | SEARCH_ENV_NAMES
 
 
 def _with_trace_env_alias(inputs: SourceInputs) -> SourceInputs:
@@ -873,6 +898,172 @@ def collect_sources(loaded: LoadedEnv, injected_names: Iterable[str], flags: Map
     """The non-JSON sources of this start: `loaded` .env files, the real environment (os.environ without the names
     copied in from .env files, by this call chain or an earlier `load_env` in the process) and the CLI flags."""
     return SourceInputs.collect(SETTING_ENV_NAMES, loaded.dotenv, {*injected_names, *injected_env_names()}, flags)
+
+
+_PROVIDER_URL_ENV: dict[str, tuple[str, ...]] = {
+    "searxng": ("SEARXNG_URL", "SEARXNG_BASE_URL"),
+}
+_PROVIDER_KEY_ENV: dict[str, tuple[str, ...]] = {
+    "brave": ("BRAVE_API_KEY", "BRAVE_SEARCH_API_KEY"),
+    "tavily": ("TAVILY_API_KEY",),
+    "exa": ("EXA_API_KEY",),
+}
+_PROVIDER_DETECT_ENV: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("searxng", ("SEARXNG_URL", "SEARXNG_BASE_URL")),
+    ("brave", ("BRAVE_API_KEY", "BRAVE_SEARCH_API_KEY")),
+    ("tavily", ("TAVILY_API_KEY",)),
+    ("exa", ("EXA_API_KEY",)),
+)
+
+
+def _lookup_env_value(mapping: Mapping[str, str], names: Iterable[str], blocked: Collection[str]) -> str:
+    blocked_upper = {n.upper() for n in blocked}
+    for name in names:
+        if name.upper() in blocked_upper:
+            continue
+        val = str(mapping.get(name) or "").strip()
+        if val:
+            return val
+    return ""
+
+
+def _user_env_maps(inputs: SourceInputs | None, project_env_names: Collection[str]) -> tuple[dict[str, str], dict[str, str]]:
+    blocked = {n.upper() for n in project_env_names}
+    if inputs is not None:
+        real = {k.upper(): v for k, v in inputs.real_env.items() if k.upper() not in blocked}
+        user_env: dict[str, str] = {}
+        for f in inputs.dotenv:
+            if f.source == "user_env":
+                user_env.update({k.upper(): v for k, v in f.values.items()})
+        return real, user_env
+    injected = {n.upper() for n in injected_env_names()}
+    real = {
+        k.upper(): v
+        for k, v in os.environ.items()
+        if k.upper() not in injected and k.upper() not in blocked
+    }
+    uf = user_dotenv_file()
+    user_env = {k.upper(): v for k, v in uf.values.items()} if uf is not None else {}
+    return real, user_env
+
+
+def _resolve_custom_env_var(name: str, real: Mapping[str, str], user_env: Mapping[str, str],
+                            project_env_names: Collection[str]) -> str:
+    upper = name.strip().upper()
+    if not upper or upper in {n.upper() for n in project_env_names}:
+        return ""
+    val = str(real.get(upper) or "").strip()
+    if val:
+        return val
+    val = str(user_env.get(upper) or "").strip()
+    if val:
+        return val
+    injected = {n.upper() for n in injected_env_names()}
+    if upper not in injected:
+        raw = os.environ.get(name.strip()) or os.environ.get(upper) or ""
+        if raw.strip():
+            return raw.strip()
+    uf = user_dotenv_file()
+    if uf is not None:
+        raw = uf.values.get(upper) or uf.values.get(name.strip()) or ""
+        if raw.strip():
+            return raw.strip()
+    return ""
+
+
+@dataclass(frozen=True)
+class WebSearchSettings:
+    provider: str = ""
+    base_url: str = ""
+    api_key: str = field(default="", repr=False)
+    api_key_env: str = ""
+    timeout_s: float = 15.0
+
+    @property
+    def is_configured(self) -> bool:
+        return bool(self.provider)
+
+
+def resolve_web_search_settings(
+    settings_ws: WebSearchSettings,
+    inputs: SourceInputs | None = None,
+    *,
+    project_env_names: Collection[str] = (),
+) -> tuple[WebSearchSettings, list[str]]:
+    """Resolve user-scope WebSearch settings from real env > user JSON > ~/.penna/.env.
+
+    Project settings, local settings, and project .env files are strictly excluded.
+    """
+    errors: list[str] = []
+    real, user_env = _user_env_maps(inputs, project_env_names)
+
+    provider = (
+        _lookup_env_value(real, ("PENNA_SEARCH_PROVIDER",), project_env_names).lower()
+        or str(getattr(settings_ws, "provider", "") or "").strip().lower()
+        or _lookup_env_value(user_env, ("PENNA_SEARCH_PROVIDER",), project_env_names).lower()
+    )
+    if not provider:
+        detected = [
+            name
+            for name, env_names in _PROVIDER_DETECT_ENV
+            if _lookup_env_value(real, env_names, project_env_names)
+            or _lookup_env_value(user_env, env_names, project_env_names)
+        ]
+        if len(detected) > 1:
+            errors.append(
+                f"偵測到多個搜尋供應商環境變數（{', '.join(detected)}）；請設定 PENNA_SEARCH_PROVIDER 或 ~/.penna/settings.json 的 webSearch.provider"
+            )
+            return WebSearchSettings(), errors
+        if len(detected) == 1:
+            provider = detected[0]
+
+    if not provider:
+        return WebSearchSettings(), errors
+
+    url_envs = ("PENNA_SEARCH_BASE_URL", *_PROVIDER_URL_ENV.get(provider, ()))
+    base_url = (
+        _lookup_env_value(real, url_envs, project_env_names)
+        or str(getattr(settings_ws, "base_url", "") or "").strip()
+        or _lookup_env_value(user_env, url_envs, project_env_names)
+    )
+
+    key_envs = ("PENNA_SEARCH_API_KEY", *_PROVIDER_KEY_ENV.get(provider, ()))
+    json_key = str(getattr(settings_ws, "api_key", "") or "").strip()
+    json_key_env = str(getattr(settings_ws, "api_key_env", "") or "").strip()
+    if not json_key and json_key_env:
+        json_key = _resolve_custom_env_var(json_key_env, real, user_env, project_env_names)
+        if not json_key:
+            errors.append(f"webSearch.api_key_env 指到的使用者環境變數 {json_key_env} 沒有設定")
+
+    api_key = (
+        _lookup_env_value(real, key_envs, project_env_names)
+        or json_key
+        or _lookup_env_value(user_env, key_envs, project_env_names)
+    )
+
+    timeout_s = float(getattr(settings_ws, "timeout_s", 15.0) or 15.0)
+    raw_timeout = (
+        _lookup_env_value(real, ("PENNA_SEARCH_TIMEOUT",), project_env_names)
+        or _lookup_env_value(user_env, ("PENNA_SEARCH_TIMEOUT",), project_env_names)
+    )
+    if raw_timeout:
+        try:
+            parsed_timeout = float(raw_timeout)
+        except ValueError:
+            errors.append(f"PENNA_SEARCH_TIMEOUT 必須是數字，收到 {raw_timeout!r}")
+        else:
+            if parsed_timeout > 0:
+                timeout_s = parsed_timeout
+            else:
+                errors.append(f"PENNA_SEARCH_TIMEOUT 必須大於 0，收到 {raw_timeout!r}")
+
+    return WebSearchSettings(
+        provider=provider,
+        base_url=base_url,
+        api_key=api_key,
+        api_key_env=json_key_env,
+        timeout_s=timeout_s,
+    ), errors
 
 
 def flags_from_args(args: Any) -> dict[str, Any]:

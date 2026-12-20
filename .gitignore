@@ -52,3 +52,7 @@ trace/
 benchmarks/.cache/
 benchmarks/.tools/
 benchmarks/results/
+
+# Internal ADRs and changelog kept local only
+docs/adr/
+CHANGELOG.md

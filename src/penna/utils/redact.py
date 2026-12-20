@@ -44,7 +44,8 @@ def _secret_patterns() -> tuple[tuple[re.Pattern[str], str], ...]:
           for cmd, flag in _PASSWORD_FLAGS],
         (re.compile(r"(?i)(\baws\s+configure\s+set\s+\S*(?:secret|token)\S*\s+)\S+"), r"\1***"),
         (re.compile(r"(?i)(/user:\S+\s+)(?!/)\S+"), r"\1***"),
-        (re.compile(r"\b(sk-|sk_live_|sk_test_|ghp_|gho_|ghs_|github_pat_|xox[abp]-)[A-Za-z0-9_-]{8,}"), r"\1***"),
+        (re.compile(r"\b(sk-|sk_live_|sk_test_|ghp_|gho_|ghs_|github_pat_|xox[abp]-|tvly-)[A-Za-z0-9_-]{8,}"), r"\1***"),
+        (re.compile(r"\b(BSA)[A-Za-z0-9_-]{12,}"), r"\1***"),
         (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "AKIA***"),
         (re.compile(r"(://[^/\s:@]+:)[^\s/]*@"), r"\1***@"),
     )

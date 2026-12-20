@@ -328,7 +328,8 @@ class StreamingToolExecutor:
                                 emit=self.queue.put, aemit=self.queue.aput, can_use_tool=can_use_tool,
                                 agent=agent, session=self.session, child_env=agent.services.child_env,
                                 max_background_jobs=agent.config.max_background_jobs,
-                                read_mtimes=agent.scope.read_mtimes)
+                                read_mtimes=agent.scope.read_mtimes,
+                                sandbox_policy=agent.services.sandbox_policy)
         self.breaker = breaker if breaker is not None else CallBreaker(agent.config.repeat_failure_limit)
         self.loop_guard = loop_guard
         self.loop_break_stop: str | None = None

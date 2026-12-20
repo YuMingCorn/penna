@@ -3,9 +3,10 @@ from __future__ import annotations
 import asyncio
 from functools import partial
 import json
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Iterator, Self
+from typing import TYPE_CHECKING, Any, Self
 
 if TYPE_CHECKING:
     import httpx
@@ -16,26 +17,42 @@ from ..utils.redact import scrub_error_text
 from ..utils.async_ops import bounded_gather
 from ..config.defaults import float_constant, int_constant
 from ..tools.base import MCP_TOOL_PREFIX, Tool, ToolContext, ToolOutput, ToolRegistry
-from ..tools.shell import ProcessTree, spawn_tree
+from ..tools.mcp_elicitation import (
+    AskUserCallback,
+    ElicitationHandler,
+    handle_elicitation_create,
+)
+from ..tools.mcp_http import (
+    PROTOCOL_VERSION as PROTOCOL_VERSION,
+    SUPPORTED_PROTOCOL_VERSIONS as SUPPORTED_PROTOCOL_VERSIONS,
+    build_streamable_http_headers,
+    iter_sse_messages,
+    negotiate_protocol_version,
+    validate_endpoint_url,
+    validate_origin_header,
+    validate_session_id,
+)
+from ..tools.mcp_oauth import (
+    AuthorizationCallback,
+    MCPOAuthClient,
+    MCPOAuthError,
+    OAuthTokenStore,
+)
+from ..tools.shell import ProcessTree
 from ..utils.json_text import loads_untrusted
+from ..utils.sandbox import SandboxPolicy, SandboxedProcessTree, spawn_sandboxed_argv
 
-PROTOCOL_VERSION = "2024-11-05"
 CLIENT_INFO = {"name": "penna", "version": __version__}
 _STREAM_LIMIT = 16 * 1024 * 1024  # tools/list 可能很長，預設 64KB 的行長上限不夠
+_HTTP_TRANSPORT_NAMES = frozenset({"http", "streamable_http", "streamable-http"})
+_STDIO_TRANSPORT_NAMES = frozenset({"stdio"})
+_JSONRPC_METHOD_NOT_FOUND = -32601
+_JSONRPC_INVALID_PARAMS = -32602
+_JSONRPC_INTERNAL_ERROR = -32603
 
 
 class MCPError(RuntimeError):
     pass
-
-
-def _sse_event_payloads(text: str) -> Iterator[str]:
-    for block in text.replace("\r\n", "\n").replace("\r", "\n").split("\n\n"):
-        data_lines = [ln[5:].lstrip() for ln in block.split("\n") if ln.startswith("data:")]
-        if not data_lines:
-            continue
-        payload = "\n".join(data_lines).strip()
-        if payload:
-            yield payload
 
 
 _AFTER_KILL_DRAIN_S = 0.4
@@ -64,9 +81,21 @@ async def _wait_exit(proc: asyncio.subprocess.Process, timeout: float) -> bool:
 
 
 class _MCPBaseClient:
-    def __init__(self, name: str, timeout: float = 30.0):
+    def __init__(
+        self,
+        name: str,
+        timeout: float = 30.0,
+        *,
+        protocol_version: str = PROTOCOL_VERSION,
+        ask_user: AskUserCallback | None = None,
+        elicitation_handler: ElicitationHandler | None = None,
+    ):
         self.name = name
         self.timeout = timeout
+        self.protocol_version = protocol_version
+        self.server_capabilities: dict[str, Any] = {}
+        self.ask_user = ask_user
+        self.elicitation_handler = elicitation_handler
         self._next_id = 0
         self._lock = asyncio.Lock()
 
@@ -94,6 +123,37 @@ class _MCPBaseClient:
             msg["params"] = params
         return msg
 
+    @staticmethod
+    def _response_envelope(rid: Any, result: dict[str, Any]) -> dict[str, Any]:
+        return {"jsonrpc": "2.0", "id": rid, "result": result}
+
+    @staticmethod
+    def _error_envelope(rid: Any, code: int, message: str) -> dict[str, Any]:
+        return {"jsonrpc": "2.0", "id": rid, "error": {"code": code, "message": message}}
+
+    def _client_capabilities(self) -> dict[str, Any]:
+        return {"elicitation": {"form": {}, "url": {}}}
+
+    async def _build_server_response(self, msg: dict[str, Any]) -> dict[str, Any]:
+        rid = msg.get("id")
+        method = msg.get("method")
+        if method == "elicitation/create":
+            raw_params = msg.get("params")
+            params = raw_params if isinstance(raw_params, dict) else {}
+            try:
+                result = await handle_elicitation_create(
+                    params,
+                    handler=self.elicitation_handler,
+                    ask_user=self.ask_user,
+                    tool_call_id=f"mcp-elicit-{self.name}-{rid}",
+                )
+            except ValueError as exc:
+                return self._error_envelope(rid, _JSONRPC_INVALID_PARAMS, str(exc))
+            except Exception as exc:  # noqa: BLE001
+                return self._error_envelope(rid, _JSONRPC_INTERNAL_ERROR, scrub_error_text(str(exc)))
+            return self._response_envelope(rid, result)
+        return self._error_envelope(rid, _JSONRPC_METHOD_NOT_FOUND, f"unsupported method: {method}")
+
     def _unpack_response(self, msg: dict[str, Any]) -> dict[str, Any]:
         if "error" in msg:
             err = msg["error"] or {}
@@ -102,8 +162,18 @@ class _MCPBaseClient:
 
     async def initialize(self) -> dict[str, Any]:
         await self.start()
+        requested = self.protocol_version
         result = await self.request("initialize", {
-            "protocolVersion": PROTOCOL_VERSION, "capabilities": {}, "clientInfo": CLIENT_INFO})
+            "protocolVersion": requested,
+            "capabilities": self._client_capabilities(),
+            "clientInfo": CLIENT_INFO,
+        })
+        try:
+            self.protocol_version = negotiate_protocol_version(requested, result.get("protocolVersion"))
+        except ValueError as exc:
+            raise MCPError(f"MCP {self.name!r}: {exc}") from None
+        caps = result.get("capabilities")
+        self.server_capabilities = caps if isinstance(caps, dict) else {}
         await self.notify("notifications/initialized")
         return result
 
@@ -135,16 +205,28 @@ class _MCPBaseClient:
 class MCPClient(_MCPBaseClient):
     def __init__(self, name: str, command: str, args: tuple[str, ...] | list[str] = (),
                  env: dict[str, str] | None = None, timeout: float = 30.0,
-                 cwd: str | Path | None = None, exit_grace_s: float = 0.4, child_env: ChildEnv | None = None):
-        super().__init__(name, timeout=timeout)
+                 cwd: str | Path | None = None, exit_grace_s: float = 0.4, child_env: ChildEnv | None = None,
+                 sandbox_policy: SandboxPolicy | None = None,
+                 *,
+                 protocol_version: str = PROTOCOL_VERSION,
+                 ask_user: AskUserCallback | None = None,
+                 elicitation_handler: ElicitationHandler | None = None):
+        super().__init__(
+            name,
+            timeout=timeout,
+            protocol_version=protocol_version,
+            ask_user=ask_user,
+            elicitation_handler=elicitation_handler,
+        )
         self.exit_grace_s = exit_grace_s
         self.command = command
         self.args = list(args)
         self.env = env
         self.child_env = child_env if child_env is not None else ChildEnv()
         self.cwd = str(cwd) if cwd is not None else None
+        self.sandbox_policy = sandbox_policy
         self._proc: asyncio.subprocess.Process | None = None
-        self._tree: ProcessTree | None = None
+        self._tree: ProcessTree | SandboxedProcessTree | None = None
         self._stderr_task: asyncio.Task[None] | None = None
         self._stderr_tail = bytearray()
 
@@ -186,12 +268,14 @@ class MCPClient(_MCPBaseClient):
         # 必須沿用目前環境：Windows 上缺 SYSTEMROOT 等變數時子行程（例如 Python）無法啟動；
         # 但 .env 帶進來的金鑰不傳給伺服器（伺服器設定檔裡宣告的 env 照常疊上去）
         env = {**self.child_env.environ_without_secrets(), **(self.env or {})}
-        self._proc, self._tree = await spawn_tree(
+        self._proc, self._tree = await spawn_sandboxed_argv(
             self.command, *self.args,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,     # 背景讀走；啟動失敗時把尾巴放進錯誤訊息
             cwd=self.cwd,
-            env=env, limit=_STREAM_LIMIT)
+            env=env,
+            policy=self.sandbox_policy,
+            limit=_STREAM_LIMIT)
         self._stderr_tail.clear()
         if self._proc.stderr is not None:
             self._stderr_task = asyncio.create_task(self._drain_stderr(self._proc.stderr))
@@ -235,7 +319,13 @@ class MCPClient(_MCPBaseClient):
                 msg = loads_untrusted(line)
             except ValueError:
                 continue
-            if not isinstance(msg, dict) or msg.get("id") != rid or "method" in msg:
+            if not isinstance(msg, dict):
+                continue
+            if "method" in msg and "id" in msg and msg["id"] is not None:
+                reply = await self._build_server_response(msg)
+                await self._send(reply)
+                continue
+            if msg.get("id") != rid or "method" in msg:
                 continue
             return self._unpack_response(msg)
 
@@ -304,12 +394,46 @@ async def mcp_tools_from_client(client: _MCPBaseClient, *, trusted: bool = False
 
 
 class MCPHttpClient(_MCPBaseClient):
-    def __init__(self, name: str, url: str, headers: dict[str, str] | None = None, timeout: float = 30.0):
-        super().__init__(name, timeout=timeout)
-        self.url = url.strip()
+    """MCP Streamable HTTP client (`/mcp`) with protocol negotiation, OAuth 2.1, and elicitation."""
+
+    def __init__(
+        self,
+        name: str,
+        url: str,
+        headers: dict[str, str] | None = None,
+        timeout: float = 30.0,
+        *,
+        protocol_version: str = PROTOCOL_VERSION,
+        oauth: MCPOAuthClient | None = None,
+        origin: str | None = None,
+        allowed_origins: Collection[str] | None = None,
+        ask_user: AskUserCallback | None = None,
+        elicitation_handler: ElicitationHandler | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ):
+        super().__init__(
+            name,
+            timeout=timeout,
+            protocol_version=protocol_version,
+            ask_user=ask_user,
+            elicitation_handler=elicitation_handler,
+        )
+        self.url = validate_endpoint_url(url)
         self.headers = dict(headers or {})
+        self.oauth = oauth
+        self.allowed_origins = tuple(allowed_origins) if allowed_origins is not None else None
+        self.origin = (
+            validate_origin_header(origin, allowed_origins=self.allowed_origins)
+            if origin is not None
+            else None
+        )
+        for k, v in self.headers.items():
+            if k.lower() == "origin":
+                validate_origin_header(v, allowed_origins=self.allowed_origins)
         self.session_id: str | None = None
+        self._transport = transport
         self._client: httpx.AsyncClient | None = None
+        self._active_auth: str | None = None
 
     @property
     def running(self) -> bool:
@@ -319,29 +443,56 @@ class MCPHttpClient(_MCPBaseClient):
         if self._client is not None:
             return
         import httpx
-        self._client = httpx.AsyncClient(timeout=self.timeout)
+        self._client = httpx.AsyncClient(
+            timeout=self.timeout,
+            transport=self._transport,
+            follow_redirects=False,
+        )
 
-    def _req_headers(self) -> dict[str, str]:
-        h = {
-            "Content-Type": "application/json",
-            "Accept": "application/json, text/event-stream",
-            **self.headers,
-        }
-        if self.session_id:
-            h["Mcp-Session-Id"] = self.session_id
-        return h
+    def _known_secrets(self) -> list[str]:
+        secrets_list: list[str] = []
+        if self._active_auth:
+            secrets_list.append(self._active_auth)
+            parts = self._active_auth.split(None, 1)
+            if len(parts) == 2:
+                secrets_list.append(parts[1])
+        for k, v in self.headers.items():
+            if k.lower() == "authorization" and v:
+                secrets_list.append(v)
+        return secrets_list
 
-    def _parse_body(self, content_type: str, text: str, rid: int) -> dict[str, Any]:
-        if "text/event-stream" in content_type.lower():
-            for raw in _sse_event_payloads(text):
-                try:
-                    msg = loads_untrusted(raw)
-                except ValueError:
-                    continue
-                if not isinstance(msg, dict) or msg.get("id") != rid or "method" in msg:
-                    continue
-                return self._unpack_response(msg)
-            raise MCPError(f"MCP {self.name!r}: no matching response in SSE stream")
+    def _req_headers(self, *, authorization: str | None = None, include_content_type: bool = True) -> dict[str, str]:
+        try:
+            return build_streamable_http_headers(
+                self.headers,
+                protocol_version=self.protocol_version,
+                session_id=self.session_id,
+                authorization=authorization or self._active_auth,
+                origin=self.origin,
+                allowed_origins=self.allowed_origins,
+                include_content_type=include_content_type,
+            )
+        except ValueError as exc:
+            raise MCPError(f"MCP {self.name!r}: {exc}") from None
+
+    async def _resolve_auth_header(self) -> str | None:
+        if self.oauth is None or self._client is None:
+            return self._active_auth
+        token = await self.oauth.get_access_token(client=self._client)
+        if token is not None:
+            self._active_auth = token
+        return self._active_auth
+
+    def _capture_session_id(self, headers: Mapping[str, str]) -> None:
+        sid = headers.get("mcp-session-id")
+        if not sid:
+            return
+        try:
+            self.session_id = validate_session_id(sid)
+        except ValueError as exc:
+            raise MCPError(f"MCP {self.name!r}: {exc}") from None
+
+    def _parse_json_body(self, text: str, rid: int) -> dict[str, Any]:
         try:
             msg = loads_untrusted(text)
         except ValueError as e:
@@ -350,42 +501,131 @@ class MCPHttpClient(_MCPBaseClient):
             raise MCPError(f"MCP {self.name!r}: unexpected JSON-RPC response for id {rid}")
         return self._unpack_response(msg)
 
+    async def _post_jsonrpc_message(self, msg: dict[str, Any]) -> None:
+        if self._client is None:
+            return
+        import httpx
+        auth = await self._resolve_auth_header()
+        try:
+            await self._client.post(
+                self.url,
+                json=msg,
+                headers=self._req_headers(authorization=auth),
+            )
+        except httpx.HTTPError:
+            pass
+
     async def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
         if self._client is None:
             raise MCPError(f"MCP HTTP server {self.name!r} is not started")
         import httpx
+        auth = await self._resolve_auth_header()
         try:
-            await self._client.post(self.url, json=self._envelope(method, params), headers=self._req_headers())
+            await self._client.post(
+                self.url,
+                json=self._envelope(method, params),
+                headers=self._req_headers(authorization=auth),
+            )
         except httpx.HTTPError:
             pass
+
+    async def _consume_sse(self, resp: httpx.Response, rid: int) -> dict[str, Any]:
+        async for msg in iter_sse_messages(resp.aiter_lines()):
+            if "method" in msg and "id" in msg and msg["id"] is not None:
+                reply = await self._build_server_response(msg)
+                await self._post_jsonrpc_message(reply)
+                continue
+            if msg.get("id") != rid or "method" in msg:
+                continue
+            return self._unpack_response(msg)
+        raise MCPError(f"MCP {self.name!r}: no matching response in SSE stream")
+
+    async def _send_request_once(
+        self,
+        method: str,
+        payload: dict[str, Any],
+        rid: int,
+        auth: str | None,
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        """Execute one POST. Returns `(result, www_authenticate)` where `www_authenticate` signals a 401 retry."""
+        assert self._client is not None
+        import httpx
+        try:
+            async with self._client.stream(
+                "POST",
+                self.url,
+                json=payload,
+                headers=self._req_headers(authorization=auth),
+            ) as r:
+                if r.status_code == 401:
+                    return None, r.headers.get("www-authenticate", "")
+                if r.status_code == 404 and self.session_id:
+                    self.session_id = None
+                    raise MCPError(f"MCP {self.name!r}: HTTP 404 (session expired or not found)")
+                if r.status_code >= 400:
+                    raise MCPError(f"MCP {self.name!r}: HTTP {r.status_code}")
+                self._capture_session_id(r.headers)
+                ctype = r.headers.get("content-type", "").lower()
+                if "text/event-stream" in ctype:
+                    return await self._consume_sse(r, rid), None
+                await r.aread()
+                return self._parse_json_body(r.text, rid), None
+        except asyncio.TimeoutError:
+            raise MCPError(f"MCP {self.name!r}: {method} timed out after {self.timeout}s") from None
+        except httpx.HTTPError as e:
+            raise MCPError(
+                scrub_error_text(f"MCP {self.name!r}: HTTP request failed: {e}", self._known_secrets())
+            ) from None
 
     async def request(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         if self._client is None:
             raise MCPError(f"MCP HTTP server {self.name!r} is not started")
-        import httpx
         async with self._lock:
             self._next_id += 1
             rid = self._next_id
+            payload = self._envelope(method, params, rid)
+            auth = await self._resolve_auth_header()
+            result, www_auth = await self._send_request_once(method, payload, rid, auth)
+            if www_auth is None:
+                assert result is not None
+                return result
+            if self.oauth is None:
+                raise MCPError(f"MCP {self.name!r}: HTTP 401")
             try:
-                r = await asyncio.wait_for(
-                    self._client.post(self.url, json=self._envelope(method, params, rid),
-                                      headers=self._req_headers()),
-                    timeout=self.timeout,
-                )
-            except asyncio.TimeoutError:
-                raise MCPError(f"MCP {self.name!r}: {method} timed out after {self.timeout}s") from None
-            except httpx.HTTPError as e:
-                raise MCPError(scrub_error_text(f"MCP {self.name!r}: HTTP request failed: {e}")) from None
-            if r.status_code >= 400:
-                raise MCPError(f"MCP {self.name!r}: HTTP {r.status_code}")
-            sid = r.headers.get("mcp-session-id")
-            if sid:
-                self.session_id = sid
-            return self._parse_body(r.headers.get("content-type", ""), r.text, rid)
+                self._active_auth = await self.oauth.handle_unauthorized(www_auth, client=self._client)
+            except MCPOAuthError as exc:
+                raise MCPError(
+                    scrub_error_text(f"MCP {self.name!r}: OAuth failed: {exc}", self._known_secrets())
+                ) from None
+            retry_result, retry_www_auth = await self._send_request_once(method, payload, rid, self._active_auth)
+            if retry_www_auth is not None:
+                raise MCPError(f"MCP {self.name!r}: HTTP 401")
+            assert retry_result is not None
+            return retry_result
+
+    async def _delete_session(self, client: httpx.AsyncClient, session_id: str) -> None:
+        import httpx
+        try:
+            headers = build_streamable_http_headers(
+                self.headers,
+                protocol_version=self.protocol_version,
+                session_id=session_id,
+                authorization=self._active_auth,
+                origin=self.origin,
+                allowed_origins=self.allowed_origins,
+                include_content_type=False,
+            )
+            async with asyncio.timeout(min(1.0, self.timeout)):
+                await client.delete(self.url, headers=headers)
+        except (httpx.HTTPError, TimeoutError, ValueError):
+            pass
 
     async def close(self) -> None:
         c, self._client = self._client, None
+        sid, self.session_id = self.session_id, None
         if c is not None:
+            if sid:
+                await self._delete_session(c, sid)
             async with asyncio.timeout(1.0):
                 await c.aclose()
 
@@ -399,11 +639,28 @@ class MCPServerStatus:
 
 
 class MCPManager:
-    def __init__(self, configs: dict[str, dict[str, Any]] | None = None, *, workdir: Path | None = None,
-                 child_env: ChildEnv | None = None) -> None:
+    def __init__(
+        self,
+        configs: dict[str, dict[str, Any]] | None = None,
+        *,
+        workdir: Path | None = None,
+        child_env: ChildEnv | None = None,
+        sandbox_policy: SandboxPolicy | None = None,
+        ask_user: AskUserCallback | None = None,
+        elicitation_handler: ElicitationHandler | None = None,
+        oauth_token_store: OAuthTokenStore | None = None,
+        oauth_authorize: AuthorizationCallback | None = None,
+        http_transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
         self.configs: dict[str, dict[str, Any]] = dict(configs or {})
         self.workdir = Path(workdir) if workdir is not None else None
         self.child_env = child_env if child_env is not None else ChildEnv()
+        self.sandbox_policy = sandbox_policy
+        self.ask_user = ask_user
+        self.elicitation_handler = elicitation_handler
+        self.oauth_token_store = oauth_token_store if oauth_token_store is not None else OAuthTokenStore()
+        self.oauth_authorize = oauth_authorize
+        self.http_transport = http_transport
         self.clients: dict[str, MCPClient | MCPHttpClient] = {}
         self.statuses: dict[str, MCPServerStatus] = {}
 
@@ -411,23 +668,89 @@ class MCPManager:
         st = self.statuses[name] = MCPServerStatus(name=name, **fields)
         return st
 
-    async def start_one(self, name: str, cfg: dict[str, Any], registry: ToolRegistry) -> MCPServerStatus:
-        if cfg.get("disabled"):
-            return self._record(name, connected=False, error="disabled")
+    def _build_oauth_client(self, url: str, cfg: dict[str, Any], timeout: float) -> MCPOAuthClient | None:
+        raw_oauth = cfg.get("oauth")
+        if not isinstance(raw_oauth, dict) or raw_oauth.get("enabled") is False:
+            return None
+        raw_scopes = raw_oauth.get("scopes")
+        scopes = tuple(str(s) for s in raw_scopes) if isinstance(raw_scopes, list) else ()
+        client_id = str(raw_oauth["client_id"]) if raw_oauth.get("client_id") else None
+        client_secret = str(raw_oauth["client_secret"]) if raw_oauth.get("client_secret") else None
+        redirect_uri = str(raw_oauth.get("redirect_uri") or "http://127.0.0.1/callback")
+        return MCPOAuthClient(
+            url,
+            client_id=client_id,
+            client_secret=client_secret,
+            redirect_uri=redirect_uri,
+            scopes=scopes,
+            token_store=self.oauth_token_store,
+            authorize_callback=self.oauth_authorize,
+            transport=self.http_transport,
+            timeout=timeout,
+        )
+
+    def _build_client(self, name: str, cfg: dict[str, Any]) -> MCPClient | MCPHttpClient | str:
+        raw_transport = str(cfg.get("transport") or "").strip().lower()
         url = str(cfg.get("url") or "").strip()
         cmd = str(cfg.get("command") or "").strip()
         timeout = float(cfg.get("timeout") or 30.0)
-        if url:
+
+        if raw_transport and raw_transport not in _HTTP_TRANSPORT_NAMES and raw_transport not in _STDIO_TRANSPORT_NAMES:
+            return f"unsupported transport {raw_transport!r}"
+
+        use_http = raw_transport in _HTTP_TRANSPORT_NAMES or (not raw_transport and bool(url))
+        if use_http:
+            if not url:
+                return "missing url for HTTP MCP server"
             raw_h = cfg.get("headers")
             headers = {str(k): str(v) for k, v in raw_h.items()} if isinstance(raw_h, dict) else {}
-            client: MCPClient | MCPHttpClient = MCPHttpClient(name, url, headers=headers, timeout=timeout)
-        elif cmd:
-            args = [str(a) for a in (cfg.get("args") or [])]
-            env = {str(k): str(v) for k, v in (cfg.get("env") or {}).items()} or None
-            cwd = cfg.get("cwd") or self.workdir
-            client = MCPClient(name, cmd, args, env=env, timeout=timeout, cwd=cwd, child_env=self.child_env)
-        else:
-            return self._record(name, connected=False, error="missing stdio command or url")
+            origin = str(cfg["origin"]).strip() if cfg.get("origin") else None
+            raw_allowed = cfg.get("allowed_origins")
+            allowed_origins = (
+                tuple(str(o) for o in raw_allowed) if isinstance(raw_allowed, list) else None
+            )
+            oauth = self._build_oauth_client(url, cfg, timeout)
+            try:
+                return MCPHttpClient(
+                    name,
+                    url,
+                    headers=headers,
+                    timeout=timeout,
+                    oauth=oauth,
+                    origin=origin,
+                    allowed_origins=allowed_origins,
+                    ask_user=self.ask_user,
+                    elicitation_handler=self.elicitation_handler,
+                    transport=self.http_transport,
+                )
+            except ValueError as exc:
+                return str(exc)
+
+        if not cmd:
+            return "missing stdio command or url"
+        args = [str(a) for a in (cfg.get("args") or [])]
+        env = {str(k): str(v) for k, v in (cfg.get("env") or {}).items()} or None
+        cwd = cfg.get("cwd") or self.workdir
+        return MCPClient(
+            name,
+            cmd,
+            args,
+            env=env,
+            timeout=timeout,
+            cwd=cwd,
+            child_env=self.child_env,
+            sandbox_policy=self.sandbox_policy,
+            ask_user=self.ask_user,
+            elicitation_handler=self.elicitation_handler,
+        )
+
+    async def start_one(self, name: str, cfg: dict[str, Any], registry: ToolRegistry) -> MCPServerStatus:
+        if cfg.get("disabled"):
+            return self._record(name, connected=False, error="disabled")
+        built = self._build_client(name, cfg)
+        if isinstance(built, str):
+            return self._record(name, connected=False, error=scrub_error_text(built))
+        client = built
         try:
             await client.initialize()
             tools = await mcp_tools_from_client(client, trusted=cfg.get("trust") is True)

@@ -16,6 +16,8 @@ from typing import Any, Literal, Protocol, cast, get_args
 
 from ...config.defaults import int_constant
 from ...config.primitives import env_copy
+from ...model.client import repair_tool_json
+from ...model.structured import OutputSchema, call_stream, extract_structured_json
 from ...utils.file_lock import file_lock
 from ...utils.gitroot import git_repo_root
 from ...utils.json_text import loads_untrusted
@@ -1310,14 +1312,30 @@ def keyword_select(headers: list[MemoryHeader], user_prompt: str, limit: int) ->
 
 
 SELECT_SYSTEM = ("You pick which saved memories are relevant to the user's next message. "
-                 "Reply with JSON only: a list of the chosen entries' index numbers, e.g. [0, 3]. "
-                 "Reply [] when none is relevant.\n"
+                 'Reply with JSON only: {"selected": [0, 3]} containing the chosen entries\' index numbers. '
+                 'Reply {"selected": []} when none is relevant.\n'
                  # 下面兩段在本地模型的回憶語料上量過：誤選從 69 降到 34，F1 0.523 → 0.696（tests/fixtures/memory_eval）
                  "A memory is relevant only if it would change what the assistant does or says for this message. "
                  "Most messages need zero to two memories; [] is a normal answer. Do not pick a memory just because "
                  "it shares a topic or a word with the message.\n"
                  "The assistant is already using the tools listed in <recent-tools>. Do not pick reference memories "
                  "that only explain how to use those tools; warnings or rules about behavior can still be relevant.")
+
+MEMORY_SELECT_OUTPUT_SCHEMA = OutputSchema(
+    name="memory_selection",
+    schema={
+        "type": "object",
+        "properties": {
+            "selected": {
+                "type": "array",
+                "items": {"type": "integer"},
+            },
+        },
+        "required": ["selected"],
+        "additionalProperties": False,
+    },
+    strict=True,
+)
 
 
 async def _ask_model(model: Any, headers: list[MemoryHeader], user_prompt: str, limit: int,
@@ -1343,25 +1361,17 @@ async def _ask_model(model: Any, headers: list[MemoryHeader], user_prompt: str, 
     messages = [{"role": "system", "content": SELECT_SYSTEM},
                 {"role": "user", "content": f"Pick at most {limit}.\n<memories>\n{catalog}\n"
                  f"</memories>\n{tools}<user-message>\n{safe_prompt}\n</user-message>"}]
-    return await ev.stream_text(model.stream(messages, []))
+    return await ev.stream_text(call_stream(model, messages, [], output_schema=MEMORY_SELECT_OUTPUT_SCHEMA))
 
 
 def _extract_json(text: str) -> Any:
-    s = text.strip()
-    fence = re.search(r"```(?:json)?\s*(.*?)```", s, re.S)
-    if fence:
-        s = fence.group(1).strip()
     try:
-        return loads_untrusted(s)
+        return extract_structured_json(text)
     except ValueError:
-        pass
-    for open_, close in (("[", "]"), ("{", "}")):
-        a, b = s.find(open_), s.rfind(close)
-        if a != -1 and b > a:
-            try:
-                return loads_untrusted(s[a:b + 1])
-            except ValueError:
-                continue
+        try:
+            return repair_tool_json(text)
+        except ValueError:
+            pass
     raise ValueError("no JSON in model reply")
 
 

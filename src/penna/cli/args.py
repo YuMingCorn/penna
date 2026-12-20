@@ -18,7 +18,7 @@ _MAX_FLAG_ECHO_CHARS = 80
 
 _GLOBAL_VALUE_FLAGS = frozenset({
     "--workdir", "--mode", "--base-url", "--model", "--effort",
-    "--api-key", "--resume", "--output-format", "-p", "--print",
+    "--api-key", "--resume", "--output-format", "--output-schema", "-p", "--print",
 })
 
 
@@ -97,9 +97,14 @@ def _subcommand_help_text(name: str) -> str:
         )
     if name == "trace":
         return (
-            "用法：penna trace export <目錄> -o <out.jsonl> [--agents lead|all] [--include-errors] "
+            "用法：\n"
+            "  penna trace inspect <run-dir> [--json] [--html <path>] [--no-redact]\n"
+            "  penna trace cache <run-dir> [--json] [--no-redact]\n"
+            "  penna trace diff <run-a> <run-b> [--json] [--no-redact]\n"
+            "  penna trace replay <run-dir> [--strict] [--export-pytest <path>] [--json] [--no-redact]\n"
+            "  penna trace export <目錄> -o <out.jsonl> [--agents lead|all] [--include-errors] "
             "[--format sft|atif] [--no-redact]\n\n"
-            "說明：將對話與模型呼叫 trace 匯出為訓練用 JSONL（SFT 或 ATIF）。\n"
+            "說明：離線檢視 Execution Trace、快取失效歸因、A/B 比較、決定性重播，或匯出為 SFT / ATIF JSONL。\n"
         )
     return ""
 
@@ -216,7 +221,8 @@ def parse_args(argv=None) -> argparse.Namespace:
         epilog="子指令（不連線模型）：penna setup　penna config [list|get|set|reset] …　"
                "penna skills [名稱|add <來源> [名稱…]|remove <名稱>]　"
                "penna plugin|plugins [list|add|install <來源>|remove <前綴>]　"
-               "penna trace export <目錄> -o out.jsonl（trace 轉訓練資料）")
+               "penna trace inspect|cache|diff|replay|export …（離線診斷、快取歸因、重播與轉訓練資料）　"
+               "penna acp（ACP JSON-RPC 2.0 stdio 編輯器協定配接器）")
     p.set_defaults(subcommand="", _tui_conflict=False)
     p.add_argument("--version", action="version", version=f"penna {__version__}")
     p.add_argument("--init", action="store_true",
@@ -226,6 +232,8 @@ def parse_args(argv=None) -> argparse.Namespace:
                    help="單次執行提示後結束；支援從標準輸入管線（stdin）讀取內容，可單獨使用 -p 或搭配提示文字")
     p.add_argument("--output-format", choices=OUTPUT_FORMATS, default="text",
                    help="-p 的輸出格式：text、json（結束時一個結果物件）、stream-json（每個事件一行 JSON）")
+    p.add_argument("--output-schema", metavar="FILE",
+                   help="-p 的結構化輸出 JSON Schema 檔案路徑（必須是 JSON 物件）；驗證並輸出符合 schema 的 JSON")
     p.add_argument("--workdir", help="工作目錄（預設：目前目錄）")
     p.add_argument("--mode", choices=list(MODES) + list(MODE_ALIASES))
     p.add_argument("--base-url")

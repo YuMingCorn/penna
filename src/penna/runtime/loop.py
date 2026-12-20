@@ -15,6 +15,7 @@ from ..model.client import (REPETITION_ABORT, ModelClient, RetryCallback, RetryS
                             explain_model_error, unwrap_model_endpoint)
 from ..model.dialect import WindowFact
 from ..model.pool import NoModelConfiguredError
+from ..model.structured import OutputSchema
 from ..runtime import events as ev
 from ..runtime.compaction import Tokens, compact_context
 from ..runtime.executor import CallBreaker, EventQueue, Forwarded, PermissionResult, StreamingToolExecutor, ToolCallState
@@ -471,12 +472,14 @@ class _StreamItem:
 
 
 class TurnRunner:
-    def __init__(self, agent: Agent, prompt: str, can_use_tool: CanUseTool | None = None) -> None:
+    def __init__(self, agent: Agent, prompt: str, can_use_tool: CanUseTool | None = None, *,
+                 output_schema: OutputSchema | None = None) -> None:
         if agent.scope.is_lead:
             agent.start_request()
         self.agent = agent
         self.prompt = prompt
         self.can_use_tool = can_use_tool
+        self.output_schema = output_schema
         self.session = agent.scope.session
         self.name = agent.scope.name
         self.origin = HookOrigin(self.session, self.name, agent.scope.depth)
@@ -1048,7 +1051,10 @@ class TurnRunner:
         model = self.agent.lead_model
         if model is not None and self.agent.scope.model is None:
             self.agent.scope.model = model
-        stream = pool.stream_with_fallback(model, messages, schemas, role=role, served=served, on_retry=on_retry)
+        stream = pool.stream_with_fallback(
+            model, messages, schemas, role=role, served=served, on_retry=on_retry,
+            output_schema=self.output_schema,
+        )
         if trace is not None:
             stream = trace_stream(trace, stream, agent=self.name, role="turn", model=model, messages=messages,
                                   tools=schemas, full_request=False, served=served)
@@ -1227,10 +1233,11 @@ class TurnRunner:
             pass
 
 
-async def query(prompt: str, agent: Agent, *, can_use_tool: CanUseTool | None = None) -> AsyncIterator[ev.Event]:
+async def query(prompt: str, agent: Agent, *, can_use_tool: CanUseTool | None = None,
+                output_schema: OutputSchema | None = None) -> AsyncIterator[ev.Event]:
     """跑一次使用者請求，產生事件流。對話是 agent.scope.session；agent.config 在每個用到的地方才讀，
     所以執行中改設定（例如權限模式）下一次判定就看得到。每一輪的結果由 evaluate_termination 決定要不要結束。"""
-    run = TurnRunner(agent, prompt, can_use_tool)
+    run = TurnRunner(agent, prompt, can_use_tool, output_schema=output_schema)
     async for e in run.start():
         yield e
     if run.blocked is not None:

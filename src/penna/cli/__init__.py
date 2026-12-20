@@ -15,29 +15,26 @@ def main(argv=None) -> None:
     if args == ["--version"]:
         print(f"penna {__version__}")
         raise SystemExit(0)
-    if args[:2] == ["trace", "export"]:            # 不連線模型、不讀設定：只是轉檔
-        from pathlib import Path
+    if args[:1] == ["acp"]:
+        if sys.platform == "win32":
+            for stream in (sys.stdin, sys.stdout, sys.stderr):
+                try:
+                    stream.reconfigure(encoding="utf-8", errors="replace")
+                except (OSError, AttributeError):
+                    pass
+        from .acp import run_acp_cli
 
-        from ..runtime.trace_export import build_parser, export_trace, run_dirs
+        raise SystemExit(run_acp_cli(args[1:]))
+    if args[:1] == ["trace"]:                        # 不連線模型、不讀設定：離線分析、重播與轉檔
+        if sys.platform == "win32":
+            for stream in (sys.stdout, sys.stderr):
+                try:
+                    stream.reconfigure(encoding="utf-8", errors="replace")
+                except (OSError, AttributeError):
+                    pass
+        from ..runtime.trace_cli import run_trace_cli
 
-        ns = build_parser().parse_args(args[2:])
-        if not run_dirs(Path(ns.path)):
-            print(f"找不到 trace：{ns.path}（要有 events.jsonl 的目錄，或它的上一層）")
-            raise SystemExit(1)
-        try:
-            n = export_trace(
-                Path(ns.path),
-                Path(ns.output),
-                fmt=getattr(ns, "format", "sft"),
-                agents=ns.agents,
-                include_errors=True if ns.include_errors else None,
-                redact=not getattr(ns, "no_redact", False),
-            )
-        except (OSError, ValueError) as exc:
-            print(f"無法匯出 trace 到 {ns.output}：{exc}", file=sys.stderr)
-            raise SystemExit(1) from exc
-        print(f"已匯出 {n} 筆到 {ns.output}")
-        raise SystemExit(0)
+        raise SystemExit(run_trace_cli(args[1:]))
     if {"-h", "--help", "--version"} & set(args):
         if sys.platform == "win32":   # 輸出 UTF-8；不然接到管線時是 cp950
             for stream in (sys.stdout, sys.stderr):

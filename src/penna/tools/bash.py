@@ -7,14 +7,15 @@ import re
 import time
 from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, cast
 
 from ..config.defaults import float_constant, int_constant
 from ..utils.humanize import fmt_bytes
+from ..utils.sandbox import SandboxPolicy, SandboxedProcessTree, spawn_sandboxed_shell
 from .base import Tool, ToolContext, ToolOutput, obj
-from .shell import PIPE_CLOSE_GRACE_S, ProcessTree, collect, current_shell, decode, spawn, wait_exited
+from .shell import PIPE_CLOSE_GRACE_S, ProcessTree, collect, current_shell, decode, wait_exited
 
 SHUTDOWN_WAIT_SECONDS = 0.4
 FINISHED_JOBS_KEPT = 32
@@ -50,7 +51,7 @@ class Job:
     command: str
     agent: str
     proc: asyncio.subprocess.Process
-    tree: ProcessTree
+    tree: ProcessTree | SandboxedProcessTree
     output: str = ""
     read_pos: int = 0
     unseen_dropped: int = 0
@@ -108,6 +109,7 @@ class JobLimitError(RuntimeError):
 class JobManager:
     jobs: dict[str, Job] = field(default_factory=dict)
     notices: list[JobNotice] = field(default_factory=list)
+    sandbox_policy: SandboxPolicy | None = None
     _ids: itertools.count[int] = field(default_factory=lambda: itertools.count(1))
     _reserved_slots: int = 0
     _listeners: list[Callable[[], None]] = field(default_factory=list, init=False, repr=False, compare=False)
@@ -129,14 +131,22 @@ class JobManager:
 
     async def start(self, command: str, cwd: str | Path, agent: str, env: dict[str, str], *,
                     limit: int | None = None, wal: Callable[..., None] | None = None,
-                    monitor: Monitor | None = None) -> Job:
+                    monitor: Monitor | None = None,
+                    sandbox_policy: SandboxPolicy | None = None) -> Job:
         limit = int_constant("MAX_BACKGROUND_JOBS") if limit is None else limit
         if self.live_count() >= limit:
             raise JobLimitError(f"{self.live_count()} background jobs are already running (limit {limit}); "
                                 "wait for one to finish or stop one with KillShell first")
+        effective_policy = self.sandbox_policy if sandbox_policy is None else sandbox_policy
         self._reserved_slots += 1
         try:
-            proc, tree = await spawn(command, cwd, env=env, separate_stderr=monitor is not None)
+            proc, tree = await spawn_sandboxed_shell(
+                command,
+                cwd,
+                env=env,
+                policy=effective_policy,
+                separate_stderr=monitor is not None,
+            )
         finally:
             self._reserved_slots -= 1
         job = Job(id=f"bg_{next(self._ids)}", command=command, agent=agent, proc=proc, tree=tree, wal=wal,
@@ -447,10 +457,20 @@ async def _bash(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
     return out
 
 
-async def _start_job(command: str, ctx: ToolContext, monitor: Monitor | None = None) -> Job:
+def _effective_bash_policy(args: dict[str, Any], ctx: ToolContext) -> SandboxPolicy | None:
+    policy = ctx.sandbox_policy
+    if policy is not None and bool(args.get("unsandboxed")):
+        return replace(policy, unsandboxed=True)
+    return policy
+
+
+async def _start_job(command: str, ctx: ToolContext, monitor: Monitor | None = None,
+                     *, sandbox_policy: SandboxPolicy | None = None) -> Job:
+    policy = ctx.sandbox_policy if sandbox_policy is None else sandbox_policy
     return cast(Job, await ctx.jobs.start(command, ctx.workdir, ctx.agent_name, ctx.child_env.environ_without_secrets(),
                                 limit=ctx.max_background_jobs,
-                                wal=ctx.session.log if ctx.session is not None else None, monitor=monitor))
+                                wal=ctx.session.log if ctx.session is not None else None, monitor=monitor,
+                                sandbox_policy=policy))
 
 
 async def _monitor(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
@@ -496,16 +516,19 @@ async def _monitor(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
 
 async def _run_bash(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
     command = args["command"]
+    policy = _effective_bash_policy(args, ctx)
     if args.get("run_in_background"):
         try:
-            job = await _start_job(command, ctx)
+            job = await _start_job(command, ctx, sandbox_policy=policy)
         except JobLimitError as e:
             return ToolOutput(f"Error: {e}", True)
         return ToolOutput(f"Started background job {job.id}. You will be notified when it finishes; "
                           f"use BashOutput(job_id=\"{job.id}\") to check output earlier.")
     timeout = max(1, min(int(args.get("timeout") or 120), int_constant("BASH_MAX_TIMEOUT")))
-    proc, tree = await spawn(command, ctx.workdir, env=ctx.child_env.environ_without_secrets())
-    res = await collect(proc, tree, timeout, on_progress=lambda n: ctx.report_progress(f"已讀取 {fmt_bytes(n)}"))
+    proc, tree = await spawn_sandboxed_shell(command, ctx.workdir, env=ctx.child_env.environ_without_secrets(),
+                                             policy=policy)
+    res = await collect(proc, cast(ProcessTree, tree), timeout,
+                        on_progress=lambda n: ctx.report_progress(f"已讀取 {fmt_bytes(n)}"))
     raw_output = decode(res.stdout)
     nul_count = raw_output.count("\x00")
     output = (raw_output.replace("\x00", "") if nul_count else raw_output).strip()
@@ -575,7 +598,8 @@ def bash_tools() -> list[Tool]:
                      "processes a foreground command leaves running are stopped when it ends.",
              obj({"command": {"type": "string"},
                   "timeout": {"type": "integer", "description": f"Seconds before the command is killed (default 120, max {bash_max})."},
-                  "run_in_background": {"type": "boolean"}}, ["command"]),
+                  "run_in_background": {"type": "boolean"},
+                  "unsandboxed": {"type": "boolean", "description": "Request execution outside the OS sandbox (always escalates for explicit approval)."}}, ["command"]),
              _bash, kind="bash", timeout_s=bash_tool_timeout),
         Tool("BashOutput", "Read new output (stdout and stderr) from a background job started with Bash "
                            "run_in_background, or from a Monitor.",

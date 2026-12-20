@@ -15,6 +15,39 @@ class JsonOutput:
         self.stream, self.session_id = stream, session_id
         self.write = write or (lambda line: print(line, flush=True))
         self._last_error: str = ""
+        self.structured_output: Any = None
+        self._has_structured_output: bool = False
+        self.defer_done: bool = False
+        self._pending_done: ev.Done | None = None
+
+    def set_structured_output(self, value: Any) -> None:
+        self.structured_output = value
+        self._has_structured_output = True
+
+    def flush_done(self) -> None:
+        if self._pending_done is not None:
+            done, self._pending_done = self._pending_done, None
+            self._emit_done(done)
+
+    def _emit_done(self, e: ev.Done) -> None:
+        ok = e.stop_reason == "end_turn"
+        payload: dict[str, Any] = {
+            "type": "result",
+            "ok": ok,
+            "result": e.final_text,
+            "stop_reason": e.stop_reason,
+            "turns": e.turns,
+            "usage": e.usage,
+            "duration_s": e.duration_s,
+            "session_id": self.session_id,
+        }
+        if self._has_structured_output:
+            payload["structured_output"] = self.structured_output
+        if not ok:
+            term_msg = getattr(e.terminal, "message", "") or getattr(e.terminal, "reason", "")
+            err_msg = str(term_msg or self._last_error or STOP_LABELS.get(e.stop_reason, e.stop_reason) or "error")
+            payload["error"] = err_msg
+        self._emit(payload)
 
     def _emit(self, data: dict) -> None:
         self.write(json.dumps(data, ensure_ascii=False, default=str))
@@ -27,22 +60,10 @@ class JsonOutput:
             if e.message:
                 self._last_error = e.message
         elif isinstance(e, ev.Done):
-            ok = e.stop_reason == "end_turn"
-            payload: dict[str, Any] = {
-                "type": "result",
-                "ok": ok,
-                "result": e.final_text,
-                "stop_reason": e.stop_reason,
-                "turns": e.turns,
-                "usage": e.usage,
-                "duration_s": e.duration_s,
-                "session_id": self.session_id,
-            }
-            if not ok:
-                term_msg = getattr(e.terminal, "message", "") or getattr(e.terminal, "reason", "")
-                err_msg = str(term_msg or self._last_error or STOP_LABELS.get(e.stop_reason, e.stop_reason) or "error")
-                payload["error"] = err_msg
-            self._emit(payload)
+            if self.defer_done:
+                self._pending_done = e
+            else:
+                self._emit_done(e)
 
     def emit_error(self, message: str, *, stop_reason: str = "error") -> None:
         if self.stream:

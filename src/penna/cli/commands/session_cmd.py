@@ -417,6 +417,8 @@ async def cmd_clear(app: App, args: str) -> Result | None:
         ctx_tokens = effective_window(app.agent, app.cfg) if configured else 0
     except Exception:  # noqa: BLE001
         ctx_tokens = 0
+    sandbox_status = getattr(app.agent.services, "sandbox_status", None)
+    sandbox_label = sandbox_status.label() if sandbox_status is not None else ""
     print_welcome(
         app.console,
         version=__version__,
@@ -431,6 +433,7 @@ async def cmd_clear(app: App, args: str) -> Result | None:
         shell=current_shell().label,
         model_configured=configured,
         restricted=bool(getattr(app.cfg, "restrict_project", False)),
+        sandbox=sandbox_label,
     )
     app.console.print("已清空畫面與對話上下文")
     if screen is not None:

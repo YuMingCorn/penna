@@ -13,8 +13,8 @@ from ..config.modes import MODE_ALIASES, UNPROMPTED_MODES
 from ..config.rules import parse_rule
 from ..utils.file_lock import file_lock
 from ..utils.temp_files import sibling_temp
-from .config import (CONFIG_SPECS, USER_SCOPE_KEYS, activate_user_env_var, mask_api_key, mask_extra_body,
-                     mask_url_password, node_key_env_name, penna_home, project_dir, set_user_env_var)
+from .config import (CONFIG_SPECS, USER_SCOPE_KEYS, WebSearchSettings, activate_user_env_var, mask_api_key,
+                     mask_extra_body, mask_url_password, node_key_env_name, penna_home, project_dir, set_user_env_var)
 from .user_file import (builtin_defaults, constant_names, generated_slots, read_baseline, read_json, record_explicit,
                         record_generated, setting_keys, slot_for_setting)
 
@@ -62,6 +62,7 @@ class Settings:
     rule_sources: dict[str, list[str]] = field(default_factory=lambda: {"allow": [], "ask": [], "deny": []})
     default_mode: str | None = None
     model: ModelSettings = field(default_factory=ModelSettings)
+    web_search: WebSearchSettings = field(default_factory=WebSearchSettings)
     nodes: dict[str, dict[str, Any]] = field(default_factory=dict)
     routing: dict[str, str] = field(default_factory=dict)
     fallback_order: list[str] = field(default_factory=list)
@@ -365,6 +366,44 @@ def _read_models_pool_section(s: Settings, data: dict[str, Any], path: Path, sco
         s.fallback_order = [str(x).strip() for x in raw_fb if str(x or "").strip()]
 
 
+def _read_web_search_section(s: Settings, data: dict[str, Any], path: Path, scope: str) -> None:
+    if "webSearch" not in data or data["webSearch"] is None:
+        return
+    if scope in UNTRUSTED_SCOPES:
+        s.errors.append(f"{path}: webSearch 只能在使用者設定檔設定，{scope} 設定檔裡的這一項已忽略")
+        return
+    block = data["webSearch"]
+    if not isinstance(block, dict):
+        s.errors.append(f"{path}: webSearch 必須是 JSON 物件")
+        return
+    provider = str(block.get("provider") or "").strip().lower()
+    base_url = str(block.get("base_url") or block.get("baseUrl") or block.get("url") or block.get("endpoint") or "").strip()
+    api_key = str(block.get("api_key") or block.get("apiKey") or "").strip()
+    api_key_env = str(block.get("api_key_env") or block.get("apiKeyEnv") or "").strip()
+    raw_timeout = block.get("timeout_s", block.get("timeoutS", block.get("timeout", 15.0)))
+    timeout_s = 15.0
+    if raw_timeout is not None and raw_timeout != "":
+        if isinstance(raw_timeout, bool):
+            s.errors.append(f"{path}: webSearch.timeout_s 必須是數字")
+        else:
+            try:
+                parsed_timeout = float(raw_timeout)
+            except (TypeError, ValueError):
+                s.errors.append(f"{path}: webSearch.timeout_s 必須是數字")
+            else:
+                if parsed_timeout > 0:
+                    timeout_s = parsed_timeout
+                else:
+                    s.errors.append(f"{path}: webSearch.timeout_s 必須大於 0")
+    s.web_search = WebSearchSettings(
+        provider=provider,
+        base_url=base_url,
+        api_key=api_key,
+        api_key_env=api_key_env,
+        timeout_s=timeout_s,
+    )
+
+
 def _read_layer(s: Settings, data: dict[str, Any], path: Path, scope: str, workdir: Path) -> None:
     _read_permissions_section(s, data, scope)
     raw_hooks = data.get("hooks")
@@ -381,6 +420,7 @@ def _read_layer(s: Settings, data: dict[str, Any], path: Path, scope: str, workd
             s.errors.append(f"{path}: postEditChecks 必須是清單")
     _read_paths_and_plugins_section(s, data, path, scope, workdir)
     _read_model_section(s, data, path, scope)
+    _read_web_search_section(s, data, path, scope)
     _read_config_block(s, data.get("config"), path, scope)
     if "llmJudgesEnabled" in data:
         raw_judge = data["llmJudgesEnabled"]
@@ -519,6 +559,9 @@ def _strip_project_risks(data: dict[str, Any], path: Path) -> tuple[dict[str, An
     for key in ("mcpServers", "mcp_servers"):
         items.extend(_mcp_items(safe.pop(key, None), source))
     safe.pop("port", None)
+    if "webSearch" in safe:
+        safe.pop("webSearch")
+        items.append(RiskItem("endpoint", clean_detail("webSearch（僅使用者設定檔可設定）"), source))
     safe = _strip_endpoint(safe, source, items, (*_URL_KEYS, *_KEY_KEYS))
     if isinstance(safe.get("model"), str):
         if safe["model"].strip():
@@ -606,7 +649,7 @@ def local_settings_path(workdir: Path) -> Path:
 LOCAL_SETTINGS_LOCK_SECONDS = 10
 
 
-_DICT_TOP_LEVEL_KEYS = ("config", "constants", "hooks", "models", "mcpServers", "mcp_servers")
+_DICT_TOP_LEVEL_KEYS = ("config", "constants", "hooks", "models", "mcpServers", "mcp_servers", "webSearch")
 _LIST_TOP_LEVEL_KEYS = ("postEditChecks", "skillPaths", "pluginPaths", "disabledPlugins", "approvedPluginExec")
 _STR_TOP_LEVEL_KEYS = ("autoMemoryDirectory", "userMemoryDirectory")
 

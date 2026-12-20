@@ -12,6 +12,7 @@ from .dialect import EngineProbe
 from .providers.anthropic import ANTHROPIC_EFFORT_LEVELS
 from .providers.codex import CODEX_EFFORT_LEVELS
 from .providers.gemini import GEMINI25_EFFORT_BUDGETS, GEMINI3_EFFORT_LEVELS
+from .structured import has_structured_rejection
 
 DECODING_PARAM_NAMES: tuple[str, ...] = (
     "effort",
@@ -102,6 +103,7 @@ class ServerCapabilities:
     context_ceiling: int | None = None
     probed_slots: int | None = None
     probed_models: tuple[str, ...] = ()
+    supports_structured_outputs: bool = True
 
 
 def capabilities_for_node(
@@ -154,6 +156,8 @@ def capabilities_for_node(
         if "effort" not in supported:
             effort_levels = ()
 
+    supports_structured = prov != "anthropic" and not has_structured_rejection(rejected)
+
     return ServerCapabilities(
         supported_decoding_params=supported,
         effort_levels=effort_levels,
@@ -161,4 +165,5 @@ def capabilities_for_node(
         context_ceiling=probe.context_tokens if probe is not None else None,
         probed_slots=probe.slots if probe is not None else None,
         probed_models=tuple(probe.models) if probe is not None else (),
+        supports_structured_outputs=supports_structured,
     )

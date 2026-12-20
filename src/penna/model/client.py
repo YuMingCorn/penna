@@ -27,6 +27,12 @@ from ..model.dialect import (AUTO, DIALECTS, EngineDialect, EngineProbe, ProbeSo
 from ..model.endpoint import Endpoint, ResizableSemaphore
 from ..model.repetition import Channel, RepetitionAlert, RepetitionConfig, RepetitionDetector
 from ..model.sampling import Sampling
+from ..model.structured import (
+    OutputSchema,
+    append_system_instruction,
+    has_structured_rejection,
+    matches_structured_rejection,
+)
 from ..config.defaults import float_constant, int_constant
 from ..utils.async_ops import bounded_gather, settle
 from ..model.thinking import ThinkSplitter
@@ -600,6 +606,15 @@ class OpenAIModel:
     def effort_levels(self) -> tuple[str, ...]:
         return () if "reasoning_effort" in self.rejected_params else OPENAI_EFFORT_LEVELS
 
+    def supports_structured_outputs(self) -> bool:
+        return not has_structured_rejection(self.rejected_params)
+
+    def apply_output_schema(self, body: dict[str, Any], output_schema: OutputSchema) -> None:
+        if self.dialect.name == "ollama":
+            body["format"] = output_schema.to_ollama_format()
+        else:
+            body["response_format"] = output_schema.to_openai_response_format()
+
     @property
     def name(self) -> str:
         return self._name
@@ -866,6 +881,68 @@ class OpenAIModel:
             status, self._without_key(f"{message}。找不到 {url}：請確認端點位址是否正確（OPENAI_BASE_URL 或節點的 base_url；OpenAI 相容服務通常以 /v1 結尾），"
                                       f"以及模型名稱 {self.name!r} 是否存在"), headers)
 
+    def _record_rejected_param(self, param: str) -> None:
+        if param not in self.rejected_params:
+            self.rejected_params.add(param)
+            self.pending_notices.append(Notice(
+                text=f"模型 {self.name} 不接受 {param} 參數，已略過；之後送給這個模型的請求都不帶它（設定值沒有改）。"))
+
+    def _drop_rejected_structured_param(self, body: dict[str, Any], message: str, *, status: int) -> bool:
+        if status not in (400, 422):
+            return False
+        if "response_format" in body and matches_structured_rejection(
+            message, ("response_format", "json_schema", "structured output"), status=status
+        ):
+            body.pop("response_format", None)
+            self._record_rejected_param("response_format")
+            return True
+        if "format" in body and matches_structured_rejection(
+            message, ("format", "json_schema", "structured output"), status=status
+        ):
+            body.pop("format", None)
+            self._record_rejected_param("format")
+            return True
+        gen_cfg = body.get("generationConfig")
+        if isinstance(gen_cfg, dict) and (
+            "responseSchema" in gen_cfg or "responseMimeType" in gen_cfg
+        ) and matches_structured_rejection(
+            message, ("responseSchema", "response_schema", "responseMimeType", "response_mime_type"), status=status
+        ):
+            gen_cfg.pop("responseSchema", None)
+            gen_cfg.pop("responseMimeType", None)
+            self._record_rejected_param("responseSchema")
+            return True
+        text_cfg = body.get("text")
+        if isinstance(text_cfg, dict) and "format" in text_cfg and matches_structured_rejection(
+            message, ("text.format", "json_schema", "format", "structured output"), status=status
+        ):
+            text_cfg.pop("format", None)
+            if not text_cfg:
+                body.pop("text", None)
+            self._record_rejected_param("text.format")
+            return True
+        return False
+
+    def _inject_fallback_instruction(self, body: dict[str, Any], instruction: str) -> None:
+        if not instruction:
+            return
+        if isinstance(body.get("messages"), list):
+            body["messages"] = append_system_instruction(body["messages"], instruction)
+        elif isinstance(body.get("instructions"), str):
+            existing = body["instructions"]
+            if instruction not in existing:
+                body["instructions"] = f"{existing}\n\n{instruction}" if existing else instruction
+        elif "instructions" in body or "input" in body:
+            body["instructions"] = instruction
+        elif isinstance(body.get("systemInstruction"), dict):
+            parts = body["systemInstruction"].setdefault("parts", [])
+            if isinstance(parts, list) and not any(
+                isinstance(p, dict) and instruction in str(p.get("text") or "") for p in parts
+            ):
+                parts.append({"text": instruction})
+        elif "contents" in body:
+            body["systemInstruction"] = {"parts": [{"text": instruction}]}
+
     def _drop_rejected_400_param(self, body: dict[str, Any], message: str) -> bool:
         if "stream_options" in body and "stream_options" in message:
             self._stream_usage = False
@@ -875,14 +952,12 @@ class OpenAIModel:
         if rejected is None:
             return False
         body.pop(rejected)
-        if rejected not in self.rejected_params:
-            self.rejected_params.add(rejected)
-            self.pending_notices.append(Notice(
-                text=f"模型 {self.name} 不接受 {rejected} 參數，已略過；之後送給這個模型的請求都不帶它（設定值沒有改）。"))
+        self._record_rejected_param(rejected)
         return True
 
     async def _open_stream(self, body: dict[str, Any], path: str = "chat/completions", *,
-                           on_retry: RetryCallback | None = None) -> httpx.Response:
+                           on_retry: RetryCallback | None = None,
+                           fallback_instruction: str = "") -> httpx.Response:
         url = self._url(path)
         rate_limited = transient = connect_failures = 0
         connect_waited = 0.0
@@ -924,6 +999,9 @@ class OpenAIModel:
             status, message = resp.status_code, _error_message(resp)
             if status == 404:
                 self._raise_endpoint_404(status, message, url, resp.headers)
+            if self._drop_rejected_structured_param(body, message, status=status):
+                self._inject_fallback_instruction(body, fallback_instruction)
+                continue
             if status == 400 and self._drop_rejected_400_param(body, message):
                 continue
             aux_mode = _AUXILIARY_RETRY_MODE.get()
@@ -956,12 +1034,19 @@ class OpenAIModel:
             await asyncio.sleep(wait)
 
     async def stream(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], *,
-                     sampling: Sampling | None = None) -> AsyncIterator[Event]:
+                     sampling: Sampling | None = None,
+                     output_schema: OutputSchema | None = None) -> AsyncIterator[Event]:
         await self.resolve_name()
         async with self.semaphore:
             effective = sampling.over(self.sampling) if sampling is not None else self.sampling
             params = {k: v for k, v in effective.request_body().items() if k not in self.rejected_params}
-            body = dict(model=self.name, messages=split_tool_images(without_cache_marks(messages)), stream=True, **params)
+            req_messages = split_tool_images(without_cache_marks(messages))
+            fallback_instruction = output_schema.prompt_instruction() if output_schema is not None else ""
+            if output_schema is not None and not self.supports_structured_outputs():
+                req_messages = append_system_instruction(req_messages, fallback_instruction)
+            body = dict(model=self.name, messages=req_messages, stream=True, **params)
+            if output_schema is not None and self.supports_structured_outputs():
+                self.apply_output_schema(body, output_schema)
             if (effective.effort and effective.effort in self.effort_levels()
                     and "reasoning_effort" not in self.rejected_params
                     and "reasoning_effort" not in body):
@@ -970,7 +1055,7 @@ class OpenAIModel:
                 body["tools"] = tools
             if self._stream_usage:
                 body["stream_options"] = {"include_usage": True}
-            resp = await self._open_stream(body)
+            resp = await self._open_stream(body, fallback_instruction=fallback_instruction)
             try:
                 async for event in self._read(resp):
                     yield event

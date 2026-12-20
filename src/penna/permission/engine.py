@@ -30,6 +30,7 @@ from ..context.project import guard_root, user_home
 from ..context.settings import add_local_allow, settings_files
 from ..tools.base import Tool, expand_home, is_secret_env_name
 from ..tools.web import url_host
+from ..utils.sandbox import IsolationTier, SandboxStatus
 from .trust import TRUST_FILE_NAME
 from .bash_policy import (
     ASSIGNMENT_RE as _ASSIGNMENT,
@@ -1123,9 +1124,14 @@ class PermissionEngine:
     classifier_fail_limit: int = 2
     classifier_retry_after: float = 60.0
     memory_stores: Sequence[FileMemoryStore] = ()      # 空的＝記憶關閉，沒有記憶資料夾的免詢問通道
+    sandbox_status: SandboxStatus | None = None
     _classifier_failures: int = field(default=0, repr=False)
     _classifier_paused_until: float = field(default=0.0, repr=False)
     _clock: "Callable[[], float]" = field(default=time.monotonic, repr=False)
+
+    def is_hard_sandbox(self) -> bool:
+        """Return True iff verified hard OS isolation (bwrap/seatbelt/docker/wsl) is active."""
+        return self.sandbox_status is not None and self.sandbox_status.tier == IsolationTier.HARD
 
     @classmethod
     def from_strings(
@@ -1259,7 +1265,7 @@ class PermissionEngine:
 
     @staticmethod
     def _host(tool: Tool, args: dict[str, Any]) -> str:
-        if tool.kind == "browser" and tool.target_host is not None:
+        if tool.target_host is not None:
             return normalized_host(tool.target_host(args))
         return normalized_host(url_host(args))
 
@@ -1440,18 +1446,29 @@ class PermissionEngine:
                                                 f"{rule.with_source_label()}", "rule")
         return None
 
+    def _unsandboxed_decision(self, tool: Tool, args: dict[str, Any]) -> Decision | None:
+        if tool.kind == "bash" and bool(args.get("unsandboxed")):
+            return Decision("ask", "Bash 指令要求在沙盒外執行（unsandboxed=true），需明確確認", "guard")
+        return None
+
+    def _bash_hard_deny(self, at: CheckScope, tool: Tool, args: dict[str, Any]) -> Decision | None:
+        if tool.kind != "bash":
+            return None
+        cmd = str(args.get("command", ""))
+        if (hit := self._bash_file_deny(at, cmd)) is not None:
+            return hit
+        if (pat := match_deny_pattern(cmd)) is not None:
+            return Decision("deny", f"命中硬拒絕清單：{pat}", "hard_deny")
+        return None
+
     def _rule_check(self, at: CheckScope, tool: Tool, args: dict[str, Any]) -> Decision | None:
         if r := self._any(at, self.deny, tool, args):
             return Decision("deny", f"命中 deny 規則 {r.with_source_label()}", "rule")
         source = self._read_source(tool, args)
         if source is not None and (r := self._any(at, self.deny, READ_PROBE, source)):
             return Decision("deny", f"來源檔命中 deny 規則 {r.with_source_label()}", "rule")
-        if tool.kind == "bash" and (hit := self._bash_file_deny(at, str(args.get("command", "")))) is not None:
+        if (hit := self._bash_hard_deny(at, tool, args)) is not None:
             return hit
-        if tool.kind == "bash":
-            cmd = str(args.get("command", ""))
-            if (pat := match_deny_pattern(cmd)) is not None:
-                return Decision("deny", f"命中硬拒絕清單：{pat}", "hard_deny")
         if tool.needs_user and at.never_asks:
             # 問使用者就是要使用者回答：不詢問的範圍不放行。呼叫時才拒絕，工具清單不變，前綴快取留著
             return Decision("deny", "dontAsk 模式不詢問使用者，所以拒絕這次提問（denied because the session is in "
@@ -1459,6 +1476,8 @@ class PermissionEngine:
         plan_ok = self._is_read_only_call(tool, args) or tool.needs_user
         if at.mode == "plan" and not plan_ok:
             return Decision("deny", "plan 模式只允許唯讀操作；請先提出計畫，等使用者切換模式", "mode")
+        if (unsandboxed := self._unsandboxed_decision(tool, args)) is not None:
+            return unsandboxed
         if tool.auto_allow:
             return Decision("allow", "", "tool")
         if r := self._any(at, self.ask, tool, args):
@@ -1623,6 +1642,19 @@ class PermissionEngine:
                 Decision("ask", "讀取工作區之外的路徑", "default")
         if tool.kind == "bash":
             cmd = str(args.get("command", ""))
+            if (
+                at.mode == "auto"
+                and self.is_hard_sandbox()
+                and not bool(args.get("unsandboxed"))
+                and not self._guarded(at, tool, args)
+                and not at.bash_outside(cmd)
+            ):
+                assert self.sandbox_status is not None
+                return Decision(
+                    "allow",
+                    f"auto 模式：硬沙盒隔離（{self.sandbox_status.backend.value}）內工作區指令",
+                    "sandbox",
+                )
             if not is_read_only_bash(cmd):
                 return Decision("ask", "執行可能修改系統的指令", "default")
             outside = at.bash_outside(cmd)
@@ -1643,7 +1675,7 @@ class PermissionEngine:
                 return Decision("allow", "auto 模式：工作區內一般檔案寫入", "mode")
             return Decision("ask", "修改檔案", "default")
         if tool.kind == "web":
-            return Decision("ask", f"連線到 {url_host(args) or '外部網址'}", "default")
+            return Decision("ask", f"連線到 {self._host(tool, args) or '外部網址'}", "default")
         if tool.kind == "browser":
             if self._target(at, tool, args) is not None:
                 if not self._inside(at, tool, args):

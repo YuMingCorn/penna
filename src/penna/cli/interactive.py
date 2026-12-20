@@ -87,6 +87,8 @@ async def run_once(
     agent: Agent,
     renderer: Renderer | JsonOutput,
     can_use_tool: Any,
+    *,
+    output_schema: Any = None,
 ) -> ev.Done | None:
     from ..runtime.loop import query
 
@@ -95,7 +97,7 @@ async def run_once(
         return None
     done = None
     renderer.begin_request()
-    gen = query(prompt, agent, can_use_tool=can_use_tool)
+    gen = query(prompt, agent, can_use_tool=can_use_tool, output_schema=output_schema)
     try:
         async for e in gen:
             renderer.handle(e)
@@ -980,6 +982,8 @@ def print_startup_banner(
     active_lead = agent.lead_model
     if attach_ui_callbacks is not None:
         attach_ui_callbacks()
+    sandbox_status = getattr(agent.services, "sandbox_status", None)
+    sandbox_label = sandbox_status.label() if sandbox_status is not None else ""
     print_welcome(
         console,
         version=version,
@@ -994,6 +998,7 @@ def print_startup_banner(
         shell=current_shell().label,
         model_configured=pool.is_configured,
         restricted=bool(cfg.restrict_project),
+        sandbox=sandbox_label,
     )
     project = agent.services.project
     plugin_packs = project.plugin_discovery.packs if project.plugin_discovery is not None else ()

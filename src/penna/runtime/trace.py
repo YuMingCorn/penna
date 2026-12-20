@@ -97,6 +97,7 @@ from typing import Any, AsyncIterator, Iterator, NamedTuple
 from .. import __version__ as _PENNA_VERSION
 from ..context.config import mask_url_password, scrub_error_text
 from ..model.client import unwrap_model
+from ..model.structured import OutputSchema, call_stream
 from ..utils import events as ev
 from ..utils.async_ops import has_running_loop as _has_running_loop
 from ..utils.file_lock import file_lock
@@ -352,14 +353,18 @@ class Trace:
                     if r.get("type") == "tool_output" and r.get("agent") and r.get("file"):
                         self._remember(r["agent"], str(r.get("tool_call_id") or ""), str(self.root / r["file"]))
             manifest = self.root / "manifest.json"
+            sandbox_meta = getattr(session, "sandbox_status", None)
             if not manifest.is_file():
-                manifest.write_text(dumps_utf8_safe({
+                manifest_payload: dict[str, Any] = {
                     "schema": SCHEMA, "run_id": self.root.name, "created": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
                     "workdir": str(session.workdir or ""),
                     "session_file": str(session.path), "harness_version": _harness_version(),
                     "harness_source_sha": _source_sha(),
                     "python": sys.version.split()[0], "platform": _platform_label(),
-                }, default=str) + "\n", encoding="utf-8")
+                }
+                if isinstance(sandbox_meta, dict):
+                    manifest_payload["sandbox"] = dict(sandbox_meta)
+                manifest.write_text(dumps_utf8_safe(manifest_payload, default=str) + "\n", encoding="utf-8")
         except OSError as e:
             self._fail(e)
         try:
@@ -368,8 +373,15 @@ class Trace:
                 ignore.write_text("# PENNA 執行紀錄（完整工具輸出），不進版本控制\n*\n", encoding="utf-8")
         except OSError as e:
             self._fail(e)
-        self.record("process_start", pid=os.getpid(), session_file=str(session.path),
-                    harness_version=_harness_version(), harness_source_sha=_source_sha())
+        start_fields: dict[str, Any] = {
+            "pid": os.getpid(),
+            "session_file": str(session.path),
+            "harness_version": _harness_version(),
+            "harness_source_sha": _source_sha(),
+        }
+        if isinstance(sandbox_meta, dict):
+            start_fields["sandbox"] = dict(sandbox_meta)
+        self.record("process_start", **start_fields)
 
     def _write_locked(
         self,
@@ -785,8 +797,10 @@ class TracedAuxModel:
     def __getattr__(self, name: str) -> Any:
         return getattr(self._model, name)
 
-    def stream(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> AsyncIterator[Any]:
-        return trace_stream(self._trace, self._model.stream(messages, tools), agent=self._agent, role=self._role,
+    def stream(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], *,
+               output_schema: OutputSchema | None = None) -> AsyncIterator[Any]:
+        raw_stream = call_stream(self._model, messages, tools, output_schema=output_schema)
+        return trace_stream(self._trace, raw_stream, agent=self._agent, role=self._role,
                             model=self._model, messages=messages, tools=tools, full_request=True)
 
 

@@ -37,6 +37,8 @@ jobs:
             asset: penna-windows-x64.zip
           - os: ubuntu-latest
             asset: penna-linux-x64.tar.gz
+          - os: macos-latest
+            asset: penna-macos-arm64.tar.gz
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
@@ -72,8 +74,9 @@ jobs:
         shell: pwsh
         run: Compress-Archive -Path exe/penna.exe -DestinationPath ${{ matrix.asset }}
 
-      - name: Pack the Linux executable
-        if: runner.os == 'Linux'
+      - name: Pack the Linux/macOS executable
+        if: runner.os != 'Windows'
+        shell: bash
         run: tar -czf ${{ matrix.asset }} -C exe penna
 
       - name: Upload the archive

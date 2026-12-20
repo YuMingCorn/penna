@@ -435,9 +435,11 @@ def _load_session_unlocked(
     *,
     read_only: bool = False,
     trace_enabled: bool = False,
+    sandbox_status: dict[str, Any] | None = None,
 ) -> "Session":
     s = _replay_session(cls, path, warnings)
     s.workdir = Path(workdir)
+    s.sandbox_status = sandbox_status
     if traces_root is not None:
         s.traces_root = traces_root
     if read_only:
@@ -469,7 +471,7 @@ def _format_recovery_note(orphans: list[Orphan]) -> str:
 class Session:
     def __init__(self, path: Path, messages: list[dict[str, Any]] | None = None, persist: bool = True,
                  workdir: Path | None = None, traces_root: Path | None = None,
-                 trace_enabled: bool = False):
+                 trace_enabled: bool = False, sandbox_status: dict[str, Any] | None = None):
         self.path = path
         self.id = path.stem
         self.workdir = workdir
@@ -477,6 +479,7 @@ class Session:
         self.messages: list[dict[str, Any]] = messages or []
         self.persist = persist
         self.trace_enabled: bool = bool(trace_enabled)
+        self.sandbox_status: dict[str, Any] | None = sandbox_status
         self._trace: Trace | None = None
         if self.persist and self.trace_enabled:
             self._trace = cast("Trace | None", trace_for_session(self))
@@ -511,10 +514,10 @@ class Session:
 
     @classmethod
     def create(cls, workdir: Path, persist: bool = True, traces_root: Path | None = None,
-               trace_enabled: bool = False) -> "Session":
+               trace_enabled: bool = False, sandbox_status: dict[str, Any] | None = None) -> "Session":
         sid = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
         return cls(sessions_dir(workdir) / f"{sid}.jsonl", persist=persist, workdir=Path(workdir),
-                   traces_root=traces_root, trace_enabled=trace_enabled)
+                   traces_root=traces_root, trace_enabled=trace_enabled, sandbox_status=sandbox_status)
 
     def reload_from_disk(self) -> None:
         """Reload persisted records from disk under the active session lock so sequential --continue turns stay ordered."""
@@ -538,20 +541,21 @@ class Session:
 
     @classmethod
     def load(cls, workdir: Path, session_id: str, traces_root: Path | None = None,
-             trace_enabled: bool = False) -> "Session":
+             trace_enabled: bool = False, sandbox_status: dict[str, Any] | None = None) -> "Session":
         path = _resolve_session_path(workdir, session_id)
         warnings: list[str] = []
         try:
             with _session_file_lock(path):
-                return _load_session_unlocked(cls, workdir, path, traces_root, warnings, trace_enabled=trace_enabled)
+                return _load_session_unlocked(cls, workdir, path, traces_root, warnings, trace_enabled=trace_enabled,
+                                              sandbox_status=sandbox_status)
         except OSError as exc:
             warnings.append(f"{path.name}：無法取得存檔鎖定（{exc.strerror or type(exc).__name__}），改以唯讀模式載入。")
             return _load_session_unlocked(cls, workdir, path, traces_root, warnings, read_only=True,
-                                          trace_enabled=trace_enabled)
+                                          trace_enabled=trace_enabled, sandbox_status=sandbox_status)
 
     @classmethod
     def latest(cls, workdir: Path, traces_root: Path | None = None,
-               trace_enabled: bool = False) -> "Session":
+               trace_enabled: bool = False, sandbox_status: dict[str, Any] | None = None) -> "Session":
         try:
             candidates = [(p.stat().st_mtime, p) for p in sessions_dir(workdir).glob("*.jsonl")
                           if not is_subagent_session(p)]
@@ -560,7 +564,8 @@ class Session:
         if not candidates:
             raise FileNotFoundError("這個工作目錄還沒有對話存檔")
         candidates.sort(key=lambda item: item[0])
-        return cls.load(workdir, candidates[-1][1].stem, traces_root, trace_enabled=trace_enabled)
+        return cls.load(workdir, candidates[-1][1].stem, traces_root, trace_enabled=trace_enabled,
+                        sandbox_status=sandbox_status)
 
     def _apply(self, rec: dict[str, Any]) -> None:
         kind = rec.get("kind")
