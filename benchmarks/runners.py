@@ -1,9 +1,9 @@
-"""Harness adapters for executing benchmark tasks against `penna` and `mcode`.
+"""Harness adapters for executing benchmark tasks against registered runners.
 
-Each runner executes inside a fresh per-task sandbox and isolated HOME/USERPROFILE
-directory, captures raw stream-json + trace telemetry, enforces strict zero-trust
-failure handling (timeouts, non-zero exit codes, harness errors, and grader
-exceptions always score FAIL), and returns a structured RunMetrics record.
+Each runner executes inside a fresh per-task sandbox and (for subprocess harnesses)
+an isolated HOME/USERPROFILE directory, captures raw telemetry, enforces strict
+zero-trust failure handling (timeouts, non-zero exit codes, harness/HTTP errors,
+and grader exceptions always score FAIL), and returns a structured RunMetrics record.
 """
 
 from __future__ import annotations
@@ -11,13 +11,17 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from .tasks import GradeResult, TaskSpec
 
@@ -50,10 +54,33 @@ class RunMetrics:
     axis: str = ""
     source_dataset: str = ""
     stop_reason: str = ""
+    web_disabled: bool | None = None
     grade_details: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+@dataclass(frozen=True)
+class RunnerConfig:
+    """Shared configuration passed to registered benchmark runner factories."""
+
+    base_url: str
+    model: str
+    api_key: str = "local"
+    timeout_s: float = 300.0
+    sampling_params: dict[str, Any] = field(default_factory=dict)
+    disable_web: bool = True
+    mcode_prompt_mode: str = "coding"
+    mcode_context_mode: str = "standard"
+    mcode_max_steps: int = 40
+    minimal_max_steps: int = 20
+
+
+class BenchmarkRunner(Protocol):
+    name: str
+
+    def run_task(self, task: TaskSpec, *, artifact_dir: Path) -> RunMetrics: ...
 
 
 def _compute_kv_cache_hit_pct(prompt_tokens: int, cached_tokens: int) -> float:
@@ -302,6 +329,35 @@ def parse_penna_telemetry(
     }
 
 
+_PENNA_SEARCH_ENV_NAMES = frozenset({
+    "PENNA_SEARCH_PROVIDER",
+    "PENNA_SEARCH_BASE_URL",
+    "PENNA_SEARCH_API_KEY",
+    "PENNA_SEARCH_TIMEOUT",
+    "SEARXNG_URL",
+    "SEARXNG_BASE_URL",
+    "BRAVE_API_KEY",
+    "BRAVE_SEARCH_API_KEY",
+    "TAVILY_API_KEY",
+    "EXA_API_KEY",
+})
+
+_PENNA_SAMPLING_KEYS = (
+    "temperature",
+    "top_p",
+    "top_k",
+    "min_p",
+    "presence_penalty",
+    "repetition_penalty",
+    "max_tokens",
+    "seed",
+    "extra_body",
+    "effort",
+)
+
+_PENNA_WEB_DENY_RULES = ["WebFetch", "WebSearch", "Browser"]
+
+
 class PennaRunner:
     name = "penna"
 
@@ -313,12 +369,47 @@ class PennaRunner:
         api_key: str = "local",
         timeout_s: float = 300.0,
         python_exe: str = sys.executable,
+        sampling_params: dict[str, Any] | None = None,
+        disable_web: bool = True,
     ) -> None:
         self.base_url = base_url
         self.model = model
         self.api_key = api_key
         self.timeout_s = timeout_s
         self.python_exe = python_exe
+        self.sampling_params = {k: v for k, v in (sampling_params or {}).items() if v is not None}
+        self.disable_web = bool(disable_web)
+
+    def _prepare_isolation(self, penna_home: Path, env: dict[str, str]) -> None:
+        """Apply web-tool disablement and locked sampling params to isolated Penna env/settings."""
+        config_block: dict[str, Any] = {}
+        settings_doc: dict[str, Any] = {}
+
+        if self.disable_web:
+            for key in _PENNA_SEARCH_ENV_NAMES:
+                env.pop(key, None)
+            settings_doc["permissions"] = {"deny": list(_PENNA_WEB_DENY_RULES)}
+            config_block["browser"] = False
+            config_block["sandbox_allow_network"] = False
+            env["AGENT_BROWSER"] = "0"
+            env["AGENT_SANDBOX_ALLOW_NETWORK"] = "0"
+
+        for key in _PENNA_SAMPLING_KEYS:
+            if key not in self.sampling_params:
+                continue
+            val = self.sampling_params[key]
+            config_block[key] = val
+            env_name = f"AGENT_{key.upper()}"
+            env[env_name] = json.dumps(val, ensure_ascii=False) if key == "extra_body" else str(val)
+
+        if config_block:
+            settings_doc["config"] = config_block
+        if settings_doc:
+            penna_home.mkdir(parents=True, exist_ok=True)
+            (penna_home / "settings.json").write_text(
+                json.dumps(settings_doc, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
 
     def run_task(self, task: TaskSpec, *, artifact_dir: Path) -> RunMetrics:
         artifact_dir.mkdir(parents=True, exist_ok=True)
@@ -339,6 +430,7 @@ class PennaRunner:
             env["PYTHONIOENCODING"] = "utf-8"
             env["PYTHONUTF8"] = "1"
             env["AGENT_TUI"] = "0"
+            self._prepare_isolation(penna_home, env)
 
             cmd = [
                 self.python_exe,
@@ -380,6 +472,7 @@ class PennaRunner:
 
             stdout_events = _parse_jsonl_lines(stdout)
             tel = parse_penna_telemetry(stdout_events, trace_events)
+            observed_sampling = tel["sampling_params"] or dict(self.sampling_params)
 
             grade = _evaluate_strict(
                 task,
@@ -411,9 +504,10 @@ class PennaRunner:
                 tool_calls=tel["tool_calls"],
                 tool_errors=tel["tool_errors"],
                 loop_aborted=tel["loop_aborted"],
-                sampling_params=tel["sampling_params"],
+                sampling_params=observed_sampling,
                 final_text=tel["final_text"],
                 stop_reason=tel["stop_reason"],
+                web_disabled=self.disable_web,
                 raw_events_path=str(raw_stdout_path),
                 stderr_tail=stderr[-1000:],
             )
@@ -716,6 +810,558 @@ class McodeRunner:
             )
 
 
+# ---------------------------------------------------------------------------
+# OpenAI-Compatible Baseline Helpers (`raw` & `minimal`)
+# ---------------------------------------------------------------------------
+
+RAW_SYSTEM_PROMPT = (
+    "You are a helpful assistant. Follow the user's instructions carefully "
+    "and provide the final answer in the requested format."
+)
+
+MINIMAL_SYSTEM_PROMPT = (
+    "You are a coding assistant working in a sandboxed workspace.\n"
+    "Use read_file to inspect files and bash to run commands inside the workspace.\n"
+    "Complete the user's task and respond with your final answer in the requested format."
+)
+
+MINIMAL_TOOLS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "Read a UTF-8 text file inside the workspace sandbox.",
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string", "description": "Relative path inside the workspace."}},
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "bash",
+            "description": "Execute a shell command inside the workspace sandbox.",
+            "parameters": {
+                "type": "object",
+                "properties": {"command": {"type": "string", "description": "Shell command to run."}},
+                "required": ["command"],
+            },
+        },
+    },
+]
+
+_MAX_MINIMAL_OUTPUT_CHARS = 200_000
+
+
+def _build_chat_payload(
+    *,
+    model: str,
+    messages: list[dict[str, Any]],
+    sampling_params: dict[str, Any],
+    tools: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {"model": model, "messages": messages}
+    for k, v in sampling_params.items():
+        if v is None:
+            continue
+        if k == "extra_body" and isinstance(v, dict):
+            for ek, ev in v.items():
+                if ek not in ("model", "messages", "tools", "tool_choice"):
+                    payload[ek] = ev
+        elif k not in ("model", "messages", "tools", "tool_choice"):
+            payload[k] = v
+    if tools:
+        payload["tools"] = tools
+        payload["tool_choice"] = "auto"
+    return payload
+
+
+def _post_chat_completions(
+    *,
+    base_url: str,
+    api_key: str,
+    payload: dict[str, Any],
+    timeout_s: float,
+) -> tuple[dict[str, Any] | None, str, bool]:
+    """POST {base_url}/chat/completions via stdlib urllib. Returns (json_body, error, timed_out)."""
+    if timeout_s <= 0:
+        return None, f"timeout ({timeout_s:.1f}s remaining)", True
+    url = f"{base_url.rstrip('/')}/chat/completions"
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
+        return None, f"HTTP {exc.code}: {body[:400]}", False
+    except (TimeoutError, socket.timeout):
+        return None, f"request timeout ({timeout_s:.1f}s)", True
+    except urllib.error.URLError as exc:
+        is_to = isinstance(exc.reason, (TimeoutError, socket.timeout))
+        return None, f"URLError: {exc.reason}", is_to
+    except OSError as exc:
+        return None, f"OSError: {exc}", False
+
+    try:
+        obj = json.loads(raw)
+    except ValueError as exc:
+        return None, f"invalid_json_response: {exc}: {raw[:200]}", False
+    if not isinstance(obj, dict):
+        return None, f"unexpected_response_type: {type(obj).__name__}", False
+    return obj, "", False
+
+
+def _extract_openai_usage(resp: dict[str, Any]) -> tuple[int, int, int]:
+    usage = resp.get("usage") or {}
+    if not isinstance(usage, dict):
+        return 0, 0, 0
+    prompt_tokens = int(usage.get("prompt_tokens") or 0)
+    completion_tokens = int(usage.get("completion_tokens") or 0)
+    details = usage.get("prompt_tokens_details")
+    cached_tokens = 0
+    if isinstance(details, dict) and details.get("cached_tokens") is not None:
+        cached_tokens = int(details.get("cached_tokens") or 0)
+    elif usage.get("cached_tokens") is not None:
+        cached_tokens = int(usage.get("cached_tokens") or 0)
+    return prompt_tokens, cached_tokens, completion_tokens
+
+
+def _write_jsonl(path: Path, events: list[dict[str, Any]]) -> None:
+    text = "\n".join(json.dumps(ev, ensure_ascii=False) for ev in events)
+    path.write_text((text + "\n") if text else "", encoding="utf-8", errors="replace")
+
+
+def _resolve_in_sandbox(sandbox: Path, raw_path: str) -> Path:
+    root = sandbox.resolve()
+    target = Path(raw_path)
+    candidate = target.resolve() if target.is_absolute() else (root / target).resolve()
+    try:
+        candidate.relative_to(root)
+    except ValueError as exc:
+        raise PermissionError(f"path escapes sandbox: {raw_path!r}") from exc
+    return candidate
+
+
+def _find_bash_prefix() -> list[str]:
+    if sys.platform == "win32":
+        for candidate in (
+            r"C:\Program Files\Git\bin\bash.exe",
+            r"C:\Program Files (x86)\Git\bin\bash.exe",
+        ):
+            if os.path.isfile(candidate):
+                return [candidate, "-c"]
+        found = shutil.which("bash")
+        if found and "system32\\bash.exe" not in found.lower():
+            return [found, "-c"]
+        return ["cmd.exe", "/c"]
+    return [shutil.which("bash") or "/bin/sh", "-c"]
+
+
+def _execute_minimal_tool(
+    name: str,
+    args: dict[str, Any],
+    *,
+    sandbox: Path,
+    timeout_s: float,
+) -> tuple[str, bool, int | None]:
+    if name == "read_file":
+        raw_path = args.get("path")
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            return "error: 'path' must be a non-empty string", True, None
+        try:
+            target = _resolve_in_sandbox(sandbox, raw_path)
+            if not target.is_file():
+                return f"error: file not found: {raw_path}", True, None
+            content = target.read_text(encoding="utf-8", errors="replace")
+        except (OSError, PermissionError) as exc:
+            return f"error: {exc}", True, None
+        if len(content) > _MAX_MINIMAL_OUTPUT_CHARS:
+            return content[:_MAX_MINIMAL_OUTPUT_CHARS] + "\n...[truncated]", False, 0
+        return content, False, 0
+
+    if name == "bash":
+        command = args.get("command")
+        if not isinstance(command, str) or not command.strip():
+            return "error: 'command' must be a non-empty string", True, None
+        cmd_timeout = max(1.0, min(60.0, timeout_s))
+        prefix = _find_bash_prefix()
+        env = os.environ.copy()
+        env["PYTHONIOENCODING"] = "utf-8"
+        env["PYTHONUTF8"] = "1"
+        rc, stdout, stderr, timed_out, _ = _run_subprocess(
+            [*prefix, command],
+            cwd=sandbox,
+            env=env,
+            timeout_s=cmd_timeout,
+        )
+        parts: list[str] = []
+        if stdout:
+            parts.append(stdout)
+        if stderr:
+            parts.append(f"[stderr]\n{stderr}")
+        if timed_out:
+            parts.append(f"[error] command timed out after {cmd_timeout:.1f}s")
+        parts.append(f"[exit_code={rc}]")
+        out = "\n".join(parts)
+        if len(out) > _MAX_MINIMAL_OUTPUT_CHARS:
+            out = out[:_MAX_MINIMAL_OUTPUT_CHARS] + "\n...[truncated]"
+        return out, (timed_out or rc != 0), rc
+
+    return f"error: unknown tool {name!r}", True, None
+
+
+# ---------------------------------------------------------------------------
+# Raw Model Baseline Runner (`raw`)
+# ---------------------------------------------------------------------------
+
+class RawModelRunner:
+    name = "raw"
+
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        model: str,
+        api_key: str = "local",
+        timeout_s: float = 300.0,
+        sampling_params: dict[str, Any] | None = None,
+    ) -> None:
+        self.base_url = base_url
+        self.model = model
+        self.api_key = api_key
+        self.timeout_s = timeout_s
+        self.sampling_params = {k: v for k, v in (sampling_params or {}).items() if v is not None}
+
+    def run_task(self, task: TaskSpec, *, artifact_dir: Path) -> RunMetrics:
+        artifact_dir.mkdir(parents=True, exist_ok=True)
+        started = time.perf_counter()
+        events: list[dict[str, Any]] = []
+        with tempfile.TemporaryDirectory(prefix=f"raw_bench_{task.id}_") as tmp:
+            sandbox = Path(tmp) / "sandbox"
+            sandbox.mkdir(parents=True, exist_ok=True)
+            task.prepare_sandbox(sandbox)
+
+            messages = [
+                {"role": "system", "content": RAW_SYSTEM_PROMPT},
+                {"role": "user", "content": task.prompt},
+            ]
+            payload = _build_chat_payload(
+                model=self.model,
+                messages=messages,
+                sampling_params=self.sampling_params,
+            )
+            events.append({"type": "request", "turn": 1, "payload": payload})
+            resp, err, timed_out = _post_chat_completions(
+                base_url=self.base_url,
+                api_key=self.api_key,
+                payload=payload,
+                timeout_s=self.timeout_s,
+            )
+            elapsed_s = round(time.perf_counter() - started, 3)
+
+            prompt_tokens = cached_tokens = completion_tokens = 0
+            final_text = ""
+            stop_reason = ""
+            rc = 0
+            harness_error = err
+
+            if resp is not None:
+                events.append({"type": "response", "turn": 1, "body": resp})
+                prompt_tokens, cached_tokens, completion_tokens = _extract_openai_usage(resp)
+                choices = resp.get("choices") or []
+                if choices and isinstance(choices[0], dict):
+                    msg = choices[0].get("message") or {}
+                    content = msg.get("content")
+                    final_text = content if isinstance(content, str) else ""
+                    stop_reason = str(choices[0].get("finish_reason") or "")
+                else:
+                    rc = -1
+                    harness_error = "missing_choices"
+            else:
+                events.append({"type": "error", "turn": 1, "message": err, "timed_out": timed_out})
+                rc = -1
+
+            raw_path = artifact_dir / f"{self.name}__{task.id}.stream.jsonl"
+            _write_jsonl(raw_path, events)
+
+            grade = _evaluate_strict(
+                task,
+                sandbox,
+                final_text=final_text,
+                tool_trace=[],
+                rc=rc,
+                timed_out=timed_out,
+                timeout_s=self.timeout_s,
+                harness_error=harness_error,
+            )
+            return RunMetrics(
+                harness=self.name,
+                task_id=task.id,
+                axis=task.axis,
+                source_dataset=task.source_dataset,
+                passed=grade.passed,
+                grade_reason=grade.reason,
+                grade_details=grade.details,
+                elapsed_s=elapsed_s,
+                rc=rc,
+                timed_out=timed_out,
+                turns=1,
+                prompt_tokens=prompt_tokens,
+                cached_tokens=cached_tokens,
+                completion_tokens=completion_tokens,
+                kv_cache_hit_pct=_compute_kv_cache_hit_pct(prompt_tokens, cached_tokens),
+                tool_calls=0,
+                tool_errors=0,
+                loop_aborted=False,
+                sampling_params=dict(self.sampling_params),
+                final_text=final_text,
+                stop_reason=stop_reason,
+                web_disabled=True,
+                raw_events_path=str(raw_path),
+                stderr_tail=harness_error[-1000:],
+            )
+
+
+# ---------------------------------------------------------------------------
+# Minimal Tool Loop Runner (`minimal`)
+# ---------------------------------------------------------------------------
+
+class MinimalLoopRunner:
+    name = "minimal"
+
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        model: str,
+        api_key: str = "local",
+        timeout_s: float = 300.0,
+        sampling_params: dict[str, Any] | None = None,
+        max_steps: int = 20,
+    ) -> None:
+        self.base_url = base_url
+        self.model = model
+        self.api_key = api_key
+        self.timeout_s = timeout_s
+        self.sampling_params = {k: v for k, v in (sampling_params or {}).items() if v is not None}
+        self.max_steps = max_steps
+
+    def run_task(self, task: TaskSpec, *, artifact_dir: Path) -> RunMetrics:
+        artifact_dir.mkdir(parents=True, exist_ok=True)
+        started = time.perf_counter()
+        deadline = started + self.timeout_s
+        events: list[dict[str, Any]] = []
+        tool_trace: list[dict[str, Any]] = []
+        prompt_tokens = cached_tokens = completion_tokens = 0
+        turns = tool_calls = tool_errors = 0
+        final_text = ""
+        stop_reason = ""
+        harness_error = ""
+        timed_out = False
+        loop_aborted = False
+        rc = 0
+
+        with tempfile.TemporaryDirectory(prefix=f"minimal_bench_{task.id}_") as tmp:
+            sandbox = Path(tmp) / "sandbox"
+            sandbox.mkdir(parents=True, exist_ok=True)
+            task.prepare_sandbox(sandbox)
+
+            messages: list[dict[str, Any]] = [
+                {"role": "system", "content": MINIMAL_SYSTEM_PROMPT},
+                {"role": "user", "content": task.prompt},
+            ]
+
+            for step in range(1, self.max_steps + 1):
+                remaining = deadline - time.perf_counter()
+                if remaining <= 0:
+                    timed_out = True
+                    rc = -1
+                    stop_reason = "timeout"
+                    break
+
+                payload = _build_chat_payload(
+                    model=self.model,
+                    messages=messages,
+                    sampling_params=self.sampling_params,
+                    tools=MINIMAL_TOOLS,
+                )
+                events.append({"type": "request", "turn": step, "payload": payload})
+                resp, err, req_to = _post_chat_completions(
+                    base_url=self.base_url,
+                    api_key=self.api_key,
+                    payload=payload,
+                    timeout_s=remaining,
+                )
+                if resp is None:
+                    events.append({"type": "error", "turn": step, "message": err, "timed_out": req_to})
+                    harness_error = err
+                    timed_out = req_to
+                    rc = -1
+                    stop_reason = "timeout" if req_to else "error"
+                    break
+
+                events.append({"type": "response", "turn": step, "body": resp})
+                turns += 1
+                p_tok, c_tok, o_tok = _extract_openai_usage(resp)
+                prompt_tokens += p_tok
+                cached_tokens += c_tok
+                completion_tokens += o_tok
+
+                choices = resp.get("choices") or []
+                if not choices or not isinstance(choices[0], dict):
+                    harness_error = "missing_choices"
+                    rc = -1
+                    stop_reason = "error"
+                    break
+
+                choice = choices[0]
+                msg = choice.get("message") or {}
+                content = msg.get("content") if isinstance(msg.get("content"), str) else ""
+                req_tool_calls = msg.get("tool_calls") or []
+                stop_reason = str(choice.get("finish_reason") or "")
+                if content:
+                    final_text = content
+
+                if not req_tool_calls:
+                    break
+
+                assistant_msg: dict[str, Any] = {"role": "assistant", "content": content, "tool_calls": req_tool_calls}
+                messages.append(assistant_msg)
+
+                for tc in req_tool_calls:
+                    tc_id = str(tc.get("id") or f"call_{tool_calls}")
+                    fn = tc.get("function") or {}
+                    t_name = str(fn.get("name") or "")
+                    raw_args = fn.get("arguments")
+                    tool_calls += 1
+                    try:
+                        parsed_args = raw_args if isinstance(raw_args, dict) else json.loads(raw_args or "{}")
+                        if not isinstance(parsed_args, dict):
+                            raise ValueError("arguments must be a JSON object")
+                    except ValueError as exc:
+                        result_text, is_err, exit_code = f"error: invalid JSON arguments: {exc}", True, None
+                        parsed_args = {}
+                    else:
+                        rem = deadline - time.perf_counter()
+                        if rem <= 0:
+                            timed_out = True
+                            rc = -1
+                            stop_reason = "timeout"
+                            break
+                        result_text, is_err, exit_code = _execute_minimal_tool(
+                            t_name, parsed_args, sandbox=sandbox, timeout_s=rem
+                        )
+                    if is_err:
+                        tool_errors += 1
+                    tc_ev = {"event": "tool_call", "id": tc_id, "name": t_name, "args": parsed_args}
+                    tr_ev = {
+                        "event": "tool_result",
+                        "id": tc_id,
+                        "name": t_name,
+                        "is_error": is_err,
+                        "exit_code": exit_code,
+                    }
+                    tool_trace.extend((tc_ev, tr_ev))
+                    events.append({"type": "tool_call", "turn": step, **tc_ev})
+                    events.append({"type": "tool_result", "turn": step, **tr_ev, "content": result_text})
+                    messages.append({"role": "tool", "tool_call_id": tc_id, "content": result_text})
+
+                if timed_out:
+                    break
+            else:
+                loop_aborted = True
+                stop_reason = "max_steps"
+
+            elapsed_s = round(time.perf_counter() - started, 3)
+            raw_path = artifact_dir / f"{self.name}__{task.id}.stream.jsonl"
+            _write_jsonl(raw_path, events)
+
+            grade = _evaluate_strict(
+                task,
+                sandbox,
+                final_text=final_text,
+                tool_trace=tool_trace,
+                rc=rc,
+                timed_out=timed_out,
+                timeout_s=self.timeout_s,
+                harness_error=harness_error,
+            )
+            return RunMetrics(
+                harness=self.name,
+                task_id=task.id,
+                axis=task.axis,
+                source_dataset=task.source_dataset,
+                passed=grade.passed,
+                grade_reason=grade.reason,
+                grade_details=grade.details,
+                elapsed_s=elapsed_s,
+                rc=rc,
+                timed_out=timed_out,
+                turns=turns,
+                prompt_tokens=prompt_tokens,
+                cached_tokens=cached_tokens,
+                completion_tokens=completion_tokens,
+                kv_cache_hit_pct=_compute_kv_cache_hit_pct(prompt_tokens, cached_tokens),
+                tool_calls=tool_calls,
+                tool_errors=tool_errors,
+                loop_aborted=loop_aborted,
+                sampling_params=dict(self.sampling_params),
+                final_text=final_text,
+                stop_reason=stop_reason,
+                web_disabled=True,
+                raw_events_path=str(raw_path),
+                stderr_tail=harness_error[-1000:],
+            )
+
+
+# ---------------------------------------------------------------------------
+# Runner Registry
+# ---------------------------------------------------------------------------
+
+RunnerFactory = Callable[[RunnerConfig], BenchmarkRunner]
+
+RUNNER_REGISTRY: dict[str, RunnerFactory] = {
+    "raw": lambda cfg: RawModelRunner(
+        base_url=cfg.base_url,
+        model=cfg.model,
+        api_key=cfg.api_key,
+        timeout_s=cfg.timeout_s,
+        sampling_params=cfg.sampling_params,
+    ),
+    "minimal": lambda cfg: MinimalLoopRunner(
+        base_url=cfg.base_url,
+        model=cfg.model,
+        api_key=cfg.api_key,
+        timeout_s=cfg.timeout_s,
+        sampling_params=cfg.sampling_params,
+        max_steps=cfg.minimal_max_steps,
+    ),
+    "penna": lambda cfg: PennaRunner(
+        base_url=cfg.base_url,
+        model=cfg.model,
+        api_key=cfg.api_key,
+        timeout_s=cfg.timeout_s,
+        sampling_params=cfg.sampling_params,
+        disable_web=cfg.disable_web,
+    ),
+    "mcode": lambda cfg: McodeRunner(
+        base_url=cfg.base_url,
+        model=cfg.model,
+        api_key=cfg.api_key,
+        timeout_s=cfg.timeout_s,
+        max_steps=cfg.mcode_max_steps,
+        prompt_mode=cfg.mcode_prompt_mode,
+        context_mode=cfg.mcode_context_mode,
+    ),
+}
+
+
 def build_runner(
     harness: str,
     *,
@@ -723,21 +1369,28 @@ def build_runner(
     model: str,
     api_key: str = "local",
     timeout_s: float = 300.0,
+    sampling_params: dict[str, Any] | None = None,
+    disable_web: bool = True,
     mcode_prompt_mode: str = "coding",
     mcode_context_mode: str = "standard",
     mcode_max_steps: int = 40,
-) -> PennaRunner | McodeRunner:
+    minimal_max_steps: int = 20,
+) -> BenchmarkRunner:
     h = harness.strip().lower()
-    if h == "penna":
-        return PennaRunner(base_url=base_url, model=model, api_key=api_key, timeout_s=timeout_s)
-    if h == "mcode":
-        return McodeRunner(
-            base_url=base_url,
-            model=model,
-            api_key=api_key,
-            timeout_s=timeout_s,
-            max_steps=mcode_max_steps,
-            prompt_mode=mcode_prompt_mode,
-            context_mode=mcode_context_mode,
-        )
-    raise ValueError(f"Unknown harness {harness!r}; expected 'penna' or 'mcode'")
+    factory = RUNNER_REGISTRY.get(h)
+    if factory is None:
+        valid = ", ".join(repr(k) for k in sorted(RUNNER_REGISTRY))
+        raise ValueError(f"Unknown harness {harness!r}; expected one of {valid}")
+    cfg = RunnerConfig(
+        base_url=base_url,
+        model=model,
+        api_key=api_key,
+        timeout_s=timeout_s,
+        sampling_params=dict(sampling_params) if sampling_params else {},
+        disable_web=disable_web,
+        mcode_prompt_mode=mcode_prompt_mode,
+        mcode_context_mode=mcode_context_mode,
+        mcode_max_steps=mcode_max_steps,
+        minimal_max_steps=minimal_max_steps,
+    )
+    return factory(cfg)

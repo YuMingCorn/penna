@@ -127,7 +127,7 @@ The ephemeral live checklist anchored above the composer that displays active pl
 _Avoid_: Background task list, live dock, task history panel
 
 **History Inspector**:
-The on-demand modal viewer that surfaces completed, failed, cancelled, and active **Background Activity** entries (including transient system work) with decoupled detail views—rendering structured **Transcript Cards** for **Subagents** and plain output for **Background Shell Jobs**—separate from the **Live Task Dock** and planned **Tasks**.
+The on-demand modal viewer that surfaces completed, failed, cancelled, and active **Background Activity** entries (including transient system work) with decoupled detail views (rendering structured **Transcript Cards** for **Subagents** and plain output for **Background Shell Jobs**), separate from the **Live Task Dock** and planned **Tasks**.
 _Avoid_: Live dock, nested detail modal, task plan viewer
 
 **Transcript Card**:
@@ -246,6 +246,18 @@ _Avoid_: Mocked integration test, fake-model E2E
 A repeatable evaluation run against a real language model endpoint over public objective tasks spanning coding, data analysis, long documents, tool reliability, and security boundaries, graded strictly without speculation and scored on both task success and token efficiency.
 _Avoid_: Vibe check, manual demo, base-model-only leaderboard
 
+**Raw Model Baseline**:
+A zero-tool, single-turn direct API evaluation against the same **Model Node** on self-contained tasks to establish unassisted model performance without harness tools or retry loops.
+_Avoid_: Bare API test, unassisted chat, zero-shot check
+
+**Minimal Tool Loop**:
+A transparent, stripped-down reference tool-calling loop exposing only basic file read and shell execution without Penna's system prompt, compaction, loop guard, or context pointers, used to isolate harness engineering from bare tool access.
+_Avoid_: Toy agent, mock harness, stripped Penna
+
 **Peer Harness Comparison**:
 A controlled head-to-head evaluation that pins the exact same language model endpoint, task sandboxes, timeouts, and objective grader across Penna and a peer coding harness to separate model limits from harness overhead.
 _Avoid_: Anecdotal comparison, uncalibrated score chart
+
+**Harness Lift**:
+The measured change in objective task pass rate and resource cost when moving from a **Raw Model Baseline** or **Peer Harness Comparison** baseline to Penna under identical tasks, timeouts, and **Model Node** settings.
+_Avoid_: Prompt boost, uncalibrated delta, harness gain

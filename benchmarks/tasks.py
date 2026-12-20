@@ -21,10 +21,11 @@ import re
 import shutil
 import subprocess
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 CACHE_ROOT = Path(__file__).resolve().parent / ".cache"
 
