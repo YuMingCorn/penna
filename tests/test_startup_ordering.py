@@ -349,11 +349,11 @@ async def test_fullscreen_startup_chrome_typeahead_and_coalesced_ready_transitio
 
 
 @pytest.mark.asyncio
-async def test_run_fullscreen_first_rendered_frame_is_complete_without_starting_up_flash(
+async def test_run_fullscreen_enters_screen_before_build_and_transitions_to_ready(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """run_fullscreen() defers screen.run() until welcome + status + hints are ready so Frame 1 never shows '啟動中'."""
+    """run_fullscreen() starts screen.run() immediately with startup chrome before try_build(), then flips to ready."""
     work = tmp_path / "work"
     work.mkdir()
     agent, cfg = _make_startup_agent(tmp_path, "")
@@ -365,31 +365,46 @@ async def test_run_fullscreen_first_rendered_frame_is_complete_without_starting_
         screen = FullScreen(input=pipe, output=output, mouse=False, guard_s=0.0)
 
         first_frame_snapshot: dict[str, Any] = {}
+        ready_frame_snapshot: dict[str, Any] = {}
+        build_saw_first_frame = False
 
-        def _capture_first_frame(_app: Any) -> None:
-            if first_frame_snapshot:
+        def _capture_frames(_app: Any) -> None:
+            if not first_frame_snapshot:
+                first_frame_snapshot["starting_up"] = screen.starting_up
+                first_frame_snapshot["prompt"] = _flat(screen._prompt_fragments())
+                first_frame_snapshot["hint"] = _flat(screen._hint_fragments())
                 return
-            first_frame_snapshot["starting_up"] = screen.starting_up
-            first_frame_snapshot["prompt"] = _flat(screen._prompt_fragments())
-            first_frame_snapshot["hint"] = _flat(screen._hint_fragments())
-            first_frame_snapshot["status"] = _flat(screen._status_fragments())
-            first_frame_snapshot["transcript"] = _strip_ansi(screen.transcript.replay_text())
-            screen.close()
+            if not screen.starting_up and not ready_frame_snapshot:
+                ready_frame_snapshot["starting_up"] = screen.starting_up
+                ready_frame_snapshot["prompt"] = _flat(screen._prompt_fragments())
+                ready_frame_snapshot["hint"] = _flat(screen._hint_fragments())
+                ready_frame_snapshot["status"] = _flat(screen._status_fragments())
+                ready_frame_snapshot["transcript"] = _strip_ansi(screen.transcript.replay_text())
+                screen.close()
 
-        screen.app.after_render.add_handler(_capture_first_frame)
+        def _fake_try_build(_args: Any, _console: Any) -> tuple[Agent, Config]:
+            nonlocal build_saw_first_frame
+            build_saw_first_frame = bool(first_frame_snapshot)
+            return agent, cfg
+
+        screen.app.after_render.add_handler(_capture_frames)
         monkeypatch.setattr(cli_launch, "open_screen", lambda _workdir, boot=None: screen)
-        monkeypatch.setattr(cli_app, "try_build", lambda _args, _console: (agent, cfg))
+        monkeypatch.setattr(cli_app, "try_build", _fake_try_build)
 
         args = parse_args(["--trust", "--workdir", str(work)])
         args.restricted = False
         rc = await cli_launch.run_fullscreen(args, BootstrapState.start(), work)
 
         assert rc == 0
-        assert first_frame_snapshot, "Expected at least one rendered frame"
-        assert first_frame_snapshot["starting_up"] is False
-        assert "啟動中" not in first_frame_snapshot["prompt"]
-        assert "啟動中" not in first_frame_snapshot["hint"]
-        assert "❯" in first_frame_snapshot["prompt"]
-        assert "送出" in first_frame_snapshot["hint"]
-        assert "Welcome to penna" in first_frame_snapshot["transcript"]
+        assert build_saw_first_frame is True
+        assert first_frame_snapshot["starting_up"] is True
+        assert "啟動中" in first_frame_snapshot["prompt"]
+        assert "啟動中" in first_frame_snapshot["hint"]
+        assert ready_frame_snapshot, "Expected ready frame after startup completes"
+        assert ready_frame_snapshot["starting_up"] is False
+        assert "啟動中" not in ready_frame_snapshot["prompt"]
+        assert "啟動中" not in ready_frame_snapshot["hint"]
+        assert "❯" in ready_frame_snapshot["prompt"]
+        assert "送出" in ready_frame_snapshot["hint"]
+        assert "Welcome to penna" in ready_frame_snapshot["transcript"]
 

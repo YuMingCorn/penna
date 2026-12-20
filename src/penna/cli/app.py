@@ -945,8 +945,7 @@ async def _setup_interactive_ui(
 
 
 async def run_session(args: argparse.Namespace, boot: BootstrapState, console: Console, agent: Agent, cfg: Config, *,
-                      screen=None, startup_notices: _StartupBufferConsole | None = None,
-                      on_ready_to_render: Callable[[], Any] | None = None) -> int:
+                      screen=None, startup_notices: _StartupBufferConsole | None = None) -> int:
     from ..runtime.loop import install_hook_runners
 
     print_mode = args.prompt is not None
@@ -990,8 +989,7 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
             main_task.cancel()
 
     if screen is not None:
-        if on_ready_to_render is None:
-            screen.starting_up = True
+        screen.starting_up = True
         screen.on_force_exit = lambda: _request_forced_exit(from_screen=True)
     if main_task is not None:
         interrupter.serve(loop, main_task, on_quit=lambda: _request_forced_exit(from_screen=False))
@@ -1049,9 +1047,7 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
                 startup_hook_events=startup_hook_events,
                 out=out, attach_ui_callbacks=attach_ui_callbacks,
             )
-        if on_ready_to_render is not None:
-            await on_ready_to_render()
-        elif screen is not None:
+        if screen is not None:
             screen.flush_now()
         await start_mcp_and_notices(console, agent, router)
         await run_interactive_loop(

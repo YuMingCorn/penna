@@ -147,6 +147,7 @@ async def run_fullscreen(args: argparse.Namespace, boot: BootstrapState, workdir
     import asyncio
 
     screen = open_screen(workdir, boot=boot)
+    screen.starting_up = True
     loop = asyncio.get_running_loop()
     screen.ui.store.bind(loop)
     boot.mark("screen_opened")
@@ -165,16 +166,11 @@ async def run_fullscreen(args: argparse.Namespace, boot: BootstrapState, workdir
         if main_task is not None and not main_task.done():
             main_task.cancel()
 
-    async def _start_screen() -> None:
-        nonlocal screen_task
-        if screen_task is not None:
-            return
-        screen_task = asyncio.create_task(screen.run())
-        await asyncio.wait({drawn, screen_task}, return_when=asyncio.FIRST_COMPLETED)
-
     screen.on_force_exit = _abort_startup
     rc = 1
     try:
+        screen_task = asyncio.create_task(screen.run())
+        await asyncio.wait({drawn, screen_task}, return_when=asyncio.FIRST_COMPLETED)
         app = await asyncio.to_thread(_import_app)
         boot.mark("app_imported")
         from .commands import COMMANDS
@@ -207,7 +203,7 @@ async def run_fullscreen(args: argparse.Namespace, boot: BootstrapState, workdir
         screen.set_history(make_history())
         rc = await app.run_session(
             args, boot, console, agent, cfg,
-            screen=screen, startup_notices=startup_buf, on_ready_to_render=_start_screen,
+            screen=screen, startup_notices=startup_buf,
         )
         return rc
     except asyncio.CancelledError:
