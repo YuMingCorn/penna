@@ -54,25 +54,23 @@ def valid_sha(raw: Any) -> str | None:
         return None
 
 
-def load_trace_json(root: Path, rel: str) -> Any:
-    return json.loads(safe_trace_path(root, rel).read_text(encoding="utf-8", errors="surrogatepass"))
-
-
-def load_trace_text(root: Path, rel: str) -> str:
-    return safe_trace_path(root, rel).read_text(encoding="utf-8", errors="surrogatepass")
+def load_trace_json(root: Path, rel: str, *, _root_resolved: bool = False) -> Any:
+    return json.loads(
+        safe_trace_path(root, rel, _root_resolved=_root_resolved).read_text(encoding="utf-8", errors="surrogatepass")
+    )
 
 
 def read_manifest_and_events(root: Path) -> tuple[dict[str, Any], list[dict[str, Any]], int]:
     """Read manifest.json and events.jsonl, tolerating missing manifests and truncated trailing lines."""
     root_resolved = root.resolve()
-    events_path = safe_trace_path(root_resolved, "events.jsonl")
+    events_path = safe_trace_path(root_resolved, "events.jsonl", _root_resolved=True)
     if not events_path.is_file():
         raise FileNotFoundError(f"events.jsonl not found in {root}")
     manifest: dict[str, Any] = {}
     manifest_path = root_resolved / "manifest.json"
     if manifest_path.is_file():
         try:
-            loaded = load_trace_json(root_resolved, "manifest.json")
+            loaded = load_trace_json(root_resolved, "manifest.json", _root_resolved=True)
             if isinstance(loaded, dict):
                 manifest = loaded
         except (OSError, ValueError, RecursionError):
@@ -790,7 +788,7 @@ def _tool_names_for_sha(root: Path, tools_sha: str, cache: dict[str, set[str] | 
     if sha in cache:
         return cache[sha]
     try:
-        loaded = load_trace_json(root, f"tools/{sha}.json")
+        loaded = load_trace_json(root, f"tools/{sha}.json", _root_resolved=True)
     except (OSError, ValueError, RecursionError):
         cache[sha] = None
         return None

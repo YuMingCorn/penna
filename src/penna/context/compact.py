@@ -370,14 +370,64 @@ class CompactionConfig:
 
 
 _DIGITS = b"0123456789"
+_NON_DIGITS = bytes(i for i in range(256) if i not in _DIGITS)
+_JSON_ESCAPED_BYTES = b'"\\\b\f\n\r\t'
+_DIGITS_AND_JSON_ESCAPED = _DIGITS + _JSON_ESCAPED_BYTES
+_NON_SPECIAL_BYTES = bytes(i for i in range(256) if i not in _DIGITS_AND_JSON_ESCAPED)
+_ESTIMATE_CHUNK = 16_384
+
+
+def _text_quarters(text: str) -> int:
+    n = len(text)
+    if n == 0:
+        return 0
+    if n <= _ESTIMATE_CHUNK:
+        ascii_bytes = text.encode("ascii", "ignore")
+        ascii_len = len(ascii_bytes)
+        digits = len(ascii_bytes.translate(None, _NON_DIGITS))
+        return ascii_len + 3 * digits + 4 * (n - ascii_len)
+    ascii_len = 0
+    digits = 0
+    for i in range(0, n, _ESTIMATE_CHUNK):
+        ascii_bytes = text[i : i + _ESTIMATE_CHUNK].encode("ascii", "ignore")
+        ascii_len += len(ascii_bytes)
+        digits += len(ascii_bytes.translate(None, _NON_DIGITS))
+    return ascii_len + 3 * digits + 4 * (n - ascii_len)
+
+
+def _str_json_body_quarters(text: str) -> int:
+    """Exact quarter-tokens for the body of json.dumps(text, ensure_ascii=False) after \\u00xx -> '?'."""
+    n = len(text)
+    if n == 0:
+        return 0
+    if n <= _ESTIMATE_CHUNK:
+        ascii_bytes = text.encode("ascii", "ignore")
+        ascii_len = len(ascii_bytes)
+        special = ascii_bytes.translate(None, _NON_SPECIAL_BYTES)
+        if special:
+            slen = len(special)
+            digits = len(special.translate(None, _NON_DIGITS))
+            return n + 3 * (digits + (n - ascii_len)) + (slen - digits)
+        return n + 3 * (n - ascii_len)
+    ascii_len = 0
+    digits = 0
+    escaped = 0
+    for i in range(0, n, _ESTIMATE_CHUNK):
+        ascii_bytes = text[i : i + _ESTIMATE_CHUNK].encode("ascii", "ignore")
+        ascii_len += len(ascii_bytes)
+        special = ascii_bytes.translate(None, _NON_SPECIAL_BYTES)
+        if special:
+            slen = len(special)
+            sd = len(special.translate(None, _NON_DIGITS))
+            digits += sd
+            escaped += slen - sd
+    return n + 3 * (digits + (n - ascii_len)) + escaped
 
 
 def estimate_text(text: str) -> int:
     """ASCII 數字每個 1 token、其他 ASCII 每 4 字元 1 token、非 ASCII 每字元 1 token。
     數字在 BPE 裡幾乎一個數字一個 token（本機 trace 量測：數字密集文字低估約 1.9 倍），沒有 tokenizer 會把一個數字切成多於 1 token。"""
-    ascii_bytes = text.encode("ascii", "ignore")
-    digits = len(ascii_bytes) - len(ascii_bytes.translate(None, _DIGITS))
-    return (len(ascii_bytes) + 3 * digits) // 4 + (len(text) - len(ascii_bytes))
+    return _text_quarters(text) // 4
 
 
 def estimate_tokens(messages: list[dict[str, Any]]) -> int:
@@ -414,11 +464,48 @@ def _with_image_markers(text: str, images: int) -> str:
 _JSON_CONTROL_ESCAPE_RX = re.compile(r"(?<!\\)((?:\\\\)*)\\u00[0-9a-fA-F]{2}")
 
 
-def _estimate_json(payload: Any) -> int:
+def _json_quarters_fallback(payload: Any) -> int:
     dumped = json.dumps(payload, ensure_ascii=False)
     if "\\u00" in dumped:
         dumped = _JSON_CONTROL_ESCAPE_RX.sub(r"\1?", dumped)
-    return estimate_text(dumped)
+    return _text_quarters(dumped)
+
+
+def _json_quarters(payload: Any) -> int:
+    """Exact quarter-tokens of json.dumps(payload, ensure_ascii=False) after \\u00xx -> '?' without materializing JSON."""
+    t = type(payload)
+    if t is str:
+        return 2 + _str_json_body_quarters(payload)
+    if t is dict:
+        n = len(payload)
+        if n == 0:
+            return 2
+        total = 4 * n
+        for k, v in payload.items():
+            if type(k) is not str:
+                return _json_quarters_fallback(payload)
+            total += 2 + _str_json_body_quarters(k) + _json_quarters(v)
+        return total
+    if t is list or t is tuple:
+        n = len(payload)
+        if n == 0:
+            return 2
+        total = 2 * n
+        for item in payload:
+            total += _json_quarters(item)
+        return total
+    if payload is None:
+        return 4
+    if t is bool:
+        return 4 if payload else 5
+    if t is int:
+        s = str(payload)
+        return 4 * len(s) - 3 if payload < 0 else 4 * len(s)
+    return _json_quarters_fallback(payload)
+
+
+def _estimate_json(payload: Any) -> int:
+    return _json_quarters(payload) // 4
 
 
 def _estimate_message(message: dict[str, Any]) -> int:

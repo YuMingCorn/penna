@@ -5,9 +5,7 @@ import sys
 from typing import TYPE_CHECKING
 
 from penna.cli.term import flush_stdio, restore_windows_console, setup_windows_console
-from penna.cli.trust_gate import ensure_workspace_trust
-from penna.config.primitives import env_raw
-from penna.context.config import env_bool
+from penna.config.primitives import env_bool, env_raw
 
 if TYPE_CHECKING:
     import argparse
@@ -101,9 +99,15 @@ def main(argv: list[str], *, boot: BootstrapState) -> None:
             boot.mark("args_parsed")
             target_workdir = Path(args.workdir or env_raw("AGENT_WORKDIR") or os.getcwd()).expanduser().resolve()
             boot.workdir = target_workdir
-            decision = ensure_workspace_trust(target_workdir, _LazyConsole(highlight=False),
-                                              explicit_trust=bool(args.trust), interactive=True)
-            args.restricted = decision.restricted
+            env_trust = env_raw("AGENT_TRUST").strip().lower() in ("1", "true", "yes", "on")
+            if bool(args.trust) or env_trust:
+                args.restricted = False
+            else:
+                from penna.cli.trust_gate import ensure_workspace_trust
+
+                decision = ensure_workspace_trust(target_workdir, _LazyConsole(highlight=False),
+                                                  explicit_trust=False, interactive=True)
+                args.restricted = decision.restricted
             boot.mark("trust_checked")
             loaded = load_startup_env(args.restricted)
             args.dotenv_names, args.dotenv_project_names = loaded.names, loaded.project_dotenv_names
@@ -143,6 +147,31 @@ def _import_app():
     return app
 
 
+def _preload_module(name: str) -> None:
+    import importlib
+
+    mod = importlib.import_module(name)
+    if name == "penna.cli.commands":
+        loader = getattr(mod, "_ensure_commands_loaded", None)
+        if callable(loader):
+            loader()
+
+
+def _load_commands_list() -> list[tuple[str, str]]:
+    from penna.cli.commands import COMMANDS
+
+    return [(c.name, c.desc) for c in COMMANDS]
+
+
+# Avoid preloading penna.runtime.agent.agent concurrently with penna.cli.commands:
+# registry.py imports penna.runtime.agent.defs, which collides on _ModuleLock('penna.runtime.agent').
+_BACKGROUND_PRELOAD_MODULES = (
+    "penna.cli.commands",
+    "penna.cli.interactive",
+    "penna.context.memory.store",
+)
+
+
 async def run_fullscreen(args: argparse.Namespace, boot: BootstrapState, workdir: Path) -> int:
     import asyncio
 
@@ -157,6 +186,7 @@ async def run_fullscreen(args: argparse.Namespace, boot: BootstrapState, workdir
     main_task = asyncio.current_task()
     startup_aborted = False
     screen_task: asyncio.Task[None] | None = None
+    preload_tasks: list[asyncio.Task[None]] = []
 
     def _abort_startup() -> None:
         nonlocal startup_aborted
@@ -171,11 +201,14 @@ async def run_fullscreen(args: argparse.Namespace, boot: BootstrapState, workdir
     try:
         screen_task = asyncio.create_task(screen.run())
         await asyncio.wait({drawn, screen_task}, return_when=asyncio.FIRST_COMPLETED)
-        app = await asyncio.to_thread(_import_app)
+        app_task = asyncio.create_task(asyncio.to_thread(_import_app))
+        preload_tasks = [
+            asyncio.create_task(asyncio.to_thread(_preload_module, mod_name))
+            for mod_name in _BACKGROUND_PRELOAD_MODULES
+        ]
+        app = await app_task
         boot.mark("app_imported")
-        from penna.cli.commands import COMMANDS
-
-        screen.set_commands([(c.name, c.desc) for c in COMMANDS])
+        screen.set_commands(await asyncio.to_thread(_load_commands_list))
         console = screen.console
         startup_buf = app._StartupBufferConsole(console)
         try:
@@ -214,6 +247,8 @@ async def run_fullscreen(args: argparse.Namespace, boot: BootstrapState, workdir
         rc = 130
         return rc
     finally:
+        if preload_tasks and not (startup_aborted or screen.forced_exit_requested or rc == 130):
+            await asyncio.gather(*preload_tasks, return_exceptions=True)
         if screen_task is None:
             if rc != 0 and rc != 130:
                 screen.replay()

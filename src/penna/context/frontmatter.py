@@ -52,6 +52,8 @@ _OPEN_DELIM = re.compile(r"\A---[ \t]*\r?\n")
 _CLOSE_DELIM = re.compile(r"(?m)^---[ \t]*\r?(?:\n|\Z)")
 _OPEN_LINE = re.compile(r"\A---[ \t]*\r?\n\Z")
 _CLOSE_LINE = re.compile(r"\A---[ \t]*\r?\n?\Z")
+_OPEN_LINE_B = re.compile(rb"\A---[ \t]*\n\Z")
+_CLOSE_LINE_B = re.compile(rb"\A---[ \t]*\n?\Z")
 _LEADING_NEWLINES = re.compile(r"^(?:\r?\n)+")
 
 
@@ -67,13 +69,7 @@ def _frontmatter_span(text: str) -> tuple[int, int, int] | None:
     return body_start, m_close.start(), m_close.end()
 
 
-def read_frontmatter_head(
-    path: Path,
-    *,
-    max_bytes: int = DEFAULT_FRONTMATTER_MAX_BYTES,
-    max_lines: int = DEFAULT_FRONTMATTER_MAX_LINES,
-) -> str:
-    """Read only the frontmatter block at the start of path, bounded by max_lines and max_bytes."""
+def _read_frontmatter_head_text(path: Path, max_bytes: int, max_lines: int) -> str:
     chunks: list[str] = []
     used = 0
     with open(path, encoding="utf-8-sig", errors="replace") as f:
@@ -94,6 +90,62 @@ def read_frontmatter_head(
             if _CLOSE_LINE.match(line):
                 break
     return "".join(chunks)
+
+
+def read_frontmatter_head(
+    path: Path,
+    *,
+    max_bytes: int = DEFAULT_FRONTMATTER_MAX_BYTES,
+    max_lines: int = DEFAULT_FRONTMATTER_MAX_LINES,
+) -> str:
+    """Read only the frontmatter block at the start of path, bounded by max_lines and max_bytes."""
+    if max_bytes < 0:
+        return _read_frontmatter_head_text(path, max_bytes, max_lines)
+    with open(path, "rb") as f:
+        raw = f.read(max_bytes + 4)
+    full_read = len(raw) == max_bytes + 4
+    if raw.startswith(b"\xef\xbb\xbf"):
+        raw = raw[3:]
+    if not raw.startswith(b"---"):
+        return ""
+    has_cr = b"\r" in raw
+    if has_cr and full_read and raw.endswith(b"\r"):
+        return _read_frontmatter_head_text(path, max_bytes, max_lines)
+    buf = raw.replace(b"\r\n", b"\n").replace(b"\r", b"\n") if has_cr else raw
+    nl = buf.find(b"\n")
+    if nl == -1:
+        return _read_frontmatter_head_text(path, max_bytes, max_lines) if full_read else ""
+    first = buf[:nl + 1]
+    if not _OPEN_LINE_B.match(first):
+        return ""
+    if len(first) > max_bytes + 1:
+        return _read_frontmatter_head_text(path, max_bytes, max_lines)
+    if max_lines <= 1:
+        return first.decode("ascii")
+    pos = nl + 1
+    used = len(first)
+    n = len(buf)
+    lines_read = 1
+    while lines_read < max_lines and pos < n and used < max_bytes:
+        next_nl = buf.find(b"\n", pos)
+        if next_nl == -1:
+            if full_read:
+                return _read_frontmatter_head_text(path, max_bytes, max_lines)
+            line = buf[pos:]
+            pos = n
+        else:
+            line = buf[pos:next_nl + 1]
+            pos = next_nl + 1
+        if len(line) > (max_bytes - used) + 1:
+            return _read_frontmatter_head_text(path, max_bytes, max_lines)
+        used += len(line)
+        lines_read += 1
+        if _CLOSE_LINE_B.match(line):
+            break
+    try:
+        return buf[:pos].decode("utf-8")
+    except UnicodeDecodeError:
+        return _read_frontmatter_head_text(path, max_bytes, max_lines)
 
 
 def parse_simple_frontmatter(text: str) -> dict[str, str]:

@@ -32,6 +32,7 @@ from penna.trace._redaction import (
 from penna.trace._redaction import (
     valid_sha as _valid_sha,
 )
+from penna.trace.diagnostics import load_trace_json
 
 ExportFormat = Literal["sft", "atif"]
 _EXPORT_FORMATS = ("sft", "atif")
@@ -53,26 +54,37 @@ def _safe_token_int(raw: Any) -> int:
     return 0
 
 
-def _maybe_redact(value: Any, *, redact: bool, known_secrets: Iterable[str]) -> Any:
-    return redact_value(value, redact=redact, known_secrets=known_secrets)
+def _subdir_ready(
+    root_resolved: Path,
+    subdir: str,
+    cache: dict[str, bool] | None,
+    *,
+    _root_resolved: bool = False,
+) -> bool:
+    if cache is None:
+        return True
+    ready = cache.get(subdir)
+    if ready is None:
+        try:
+            ready = _safe_path(root_resolved, subdir, _root_resolved=_root_resolved).is_dir()
+        except (OSError, ValueError):
+            ready = False
+        cache[subdir] = ready
+    return ready
 
 
-def _load(root: Path, rel: str) -> Any:
-    return json.loads(_safe_path(root, rel).read_text(encoding="utf-8", errors="surrogatepass"))
-
-
-def _read_manifest_and_events(root: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    root_resolved = root.resolve()
+def _read_manifest_and_events(root: Path, *, _root_resolved: bool = False) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    root_resolved = root if _root_resolved else root.resolve()
     manifest: dict[str, Any] = {}
     if (root_resolved / "manifest.json").is_file():
         try:
-            loaded_manifest = _load(root_resolved, "manifest.json")
+            loaded_manifest = load_trace_json(root_resolved, "manifest.json", _root_resolved=True)
             if isinstance(loaded_manifest, dict):
                 manifest = loaded_manifest
         except (OSError, ValueError, RecursionError):
             manifest = {}
     try:
-        raw_events = _safe_path(root_resolved, "events.jsonl").read_bytes()
+        raw_events = _safe_path(root_resolved, "events.jsonl", _root_resolved=True).read_bytes()
     except (OSError, ValueError):
         return manifest, []
     rows: list[dict[str, Any]] = []
@@ -154,7 +166,8 @@ def samples(
     """一個 run 目錄裡的 SFT 訓練樣本。agents：lead（只要主 agent）或 all（子 agent 也要）。"""
     root_resolved = root.resolve()
     secrets = tuple(known_secrets) if known_secrets is not None else (_env_known_secrets() if redact else ())
-    manifest, rows = _read_manifest_and_events(root_resolved)
+    manifest, rows = _read_manifest_and_events(root_resolved, _root_resolved=True)
+    subdir_cache: dict[str, bool] = {}
     for row in rows:
         if row.get("type") != "model_call" or row.get("role") != "turn":
             continue
@@ -166,25 +179,31 @@ def samples(
         msg_shas = row.get("message_shas")
         if not isinstance(msg_shas, list):
             continue
+        if not (
+            _subdir_ready(root_resolved, "prompts", subdir_cache, _root_resolved=True)
+            and _subdir_ready(root_resolved, "messages", subdir_cache, _root_resolved=True)
+            and _subdir_ready(root_resolved, "tools", subdir_cache, _root_resolved=True)
+        ):
+            continue
         try:
             prompt_sha = _valid_sha(row.get("prompt_sha"))
             valid_msg_shas = [_valid_sha(sha) for sha in msg_shas]
             response_sha = _valid_sha(row.get("response_sha"))
             tools_sha = _valid_sha(row.get("tools_sha"))
-            system = _safe_path(root_resolved, f"prompts/{prompt_sha}.txt").read_text(
+            system = _safe_path(root_resolved, f"prompts/{prompt_sha}.txt", _root_resolved=True).read_text(
                 encoding="utf-8", errors="surrogatepass"
             )
             messages: list[dict[str, Any]] = [{"role": "system", "content": system}] if system else []
             for sha in valid_msg_shas:
-                msg = _load(root_resolved, f"messages/{sha}.json")
+                msg = load_trace_json(root_resolved, f"messages/{sha}.json", _root_resolved=True)
                 if not isinstance(msg, dict):
                     raise ValueError("trace message must be a JSON object")
                 messages.append({k: v for k, v in msg.items() if not k.startswith("_")})
-            resp_msg = _load(root_resolved, f"messages/{response_sha}.json")
+            resp_msg = load_trace_json(root_resolved, f"messages/{response_sha}.json", _root_resolved=True)
             if not isinstance(resp_msg, dict):
                 raise ValueError("trace response must be a JSON object")
             messages.append(resp_msg)
-            tools = _load(root_resolved, f"tools/{tools_sha}.json")
+            tools = load_trace_json(root_resolved, f"tools/{tools_sha}.json", _root_resolved=True)
         except (OSError, ValueError, KeyError, TypeError, RecursionError):
             continue
         meta = {
@@ -200,7 +219,7 @@ def samples(
             "sampling": row.get("sampling") or {},
             "harness_version": manifest.get("harness_version", ""),
         }
-        yield _maybe_redact({"messages": messages, "tools": tools, "meta": meta}, redact=redact, known_secrets=secrets)
+        yield redact_value({"messages": messages, "tools": tools, "meta": meta}, redact=redact, known_secrets=secrets)
 
 
 def _compaction_boundary_step(row: dict[str, Any], rtype: str, ts: Any) -> dict[str, Any]:
@@ -266,12 +285,21 @@ def _append_tool_result(
         })
 
 
-def _load_system_prompt_step(root_resolved: Path, raw_prompt_sha: Any, ts: Any) -> dict[str, Any] | None:
+def _load_system_prompt_step(
+    root_resolved: Path,
+    raw_prompt_sha: Any,
+    ts: Any,
+    *,
+    subdir_cache: dict[str, bool] | None = None,
+    _root_resolved: bool = False,
+) -> dict[str, Any] | None:
     if not isinstance(raw_prompt_sha, str):
+        return None
+    if not _subdir_ready(root_resolved, "prompts", subdir_cache, _root_resolved=_root_resolved):
         return None
     try:
         prompt_sha = _valid_sha(raw_prompt_sha)
-        system_text = _safe_path(root_resolved, f"prompts/{prompt_sha}.txt").read_text(
+        system_text = _safe_path(root_resolved, f"prompts/{prompt_sha}.txt", _root_resolved=_root_resolved).read_text(
             encoding="utf-8", errors="surrogatepass"
         )
     except (OSError, ValueError):
@@ -285,12 +313,20 @@ def _load_system_prompt_step(root_resolved: Path, raw_prompt_sha: Any, ts: Any) 
     }
 
 
-def _load_tools_payload(root_resolved: Path, raw_tools_sha: Any) -> Any:
+def _load_tools_payload(
+    root_resolved: Path,
+    raw_tools_sha: Any,
+    *,
+    subdir_cache: dict[str, bool] | None = None,
+    _root_resolved: bool = False,
+) -> Any:
     if not isinstance(raw_tools_sha, str):
+        return None
+    if not _subdir_ready(root_resolved, "tools", subdir_cache, _root_resolved=_root_resolved):
         return None
     try:
         tools_sha = _valid_sha(raw_tools_sha)
-        return _load(root_resolved, f"tools/{tools_sha}.json")
+        return load_trace_json(root_resolved, f"tools/{tools_sha}.json", _root_resolved=_root_resolved)
     except (OSError, ValueError, RecursionError):
         return None
 
@@ -301,6 +337,9 @@ def _append_new_user_steps(
     prev_msg_shas: list[str],
     ts: Any,
     steps: list[dict[str, Any]],
+    *,
+    subdir_cache: dict[str, bool] | None = None,
+    _root_resolved: bool = False,
 ) -> list[str]:
     if not isinstance(raw_msg_shas, list):
         return prev_msg_shas
@@ -312,13 +351,15 @@ def _append_new_user_steps(
             return prev_msg_shas
     if not valid_shas:
         return prev_msg_shas
+    if not _subdir_ready(root_resolved, "messages", subdir_cache, _root_resolved=_root_resolved):
+        return valid_shas
     shared = 0
     limit = min(len(prev_msg_shas), len(valid_shas))
     while shared < limit and prev_msg_shas[shared].lower() == valid_shas[shared].lower():
         shared += 1
     for sha in valid_shas[shared:]:
         try:
-            msg = _load(root_resolved, f"messages/{sha}.json")
+            msg = load_trace_json(root_resolved, f"messages/{sha}.json", _root_resolved=_root_resolved)
         except (OSError, ValueError, RecursionError):
             continue
         if not isinstance(msg, dict) or msg.get("role") != "user":
@@ -332,14 +373,23 @@ def _append_new_user_steps(
     return valid_shas
 
 
-def _load_response_message(root_resolved: Path, raw_resp_sha: Any, *, failed: bool) -> dict[str, Any] | None:
+def _load_response_message(
+    root_resolved: Path,
+    raw_resp_sha: Any,
+    *,
+    failed: bool,
+    subdir_cache: dict[str, bool] | None = None,
+    _root_resolved: bool = False,
+) -> dict[str, Any] | None:
     if isinstance(raw_resp_sha, str):
         try:
             resp_sha = _valid_sha(raw_resp_sha)
         except ValueError:
             return {} if failed else None
+        if not _subdir_ready(root_resolved, "messages", subdir_cache, _root_resolved=_root_resolved):
+            return {}
         try:
-            loaded_resp = _load(root_resolved, f"messages/{resp_sha}.json")
+            loaded_resp = load_trace_json(root_resolved, f"messages/{resp_sha}.json", _root_resolved=_root_resolved)
             if isinstance(loaded_resp, dict):
                 return loaded_resp
         except (OSError, ValueError, RecursionError):
@@ -404,6 +454,8 @@ def _build_agent_trajectory(
     spawn_parent: tuple[str, str] | None,
     verifier_signal: dict[str, Any] | None,
     include_errors: bool,
+    subdir_cache: dict[str, bool] | None = None,
+    _root_resolved: bool = False,
 ) -> dict[str, Any] | None:
     steps: list[dict[str, Any]] = []
     call_id_to_step: dict[str, dict[str, Any]] = {}
@@ -446,17 +498,29 @@ def _build_agent_trajectory(
             primary_model = str(row["model"])
 
         if not emitted_system_prompt:
-            prompt_step = _load_system_prompt_step(root_resolved, row.get("prompt_sha"), ts)
+            prompt_step = _load_system_prompt_step(
+                root_resolved, row.get("prompt_sha"), ts,
+                subdir_cache=subdir_cache, _root_resolved=_root_resolved,
+            )
             if prompt_step is not None:
                 steps.append(prompt_step)
                 emitted_system_prompt = True
 
         if tools_payload is None:
-            tools_payload = _load_tools_payload(root_resolved, row.get("tools_sha"))
+            tools_payload = _load_tools_payload(
+                root_resolved, row.get("tools_sha"),
+                subdir_cache=subdir_cache, _root_resolved=_root_resolved,
+            )
 
-        prev_msg_shas = _append_new_user_steps(root_resolved, row.get("message_shas"), prev_msg_shas, ts, steps)
+        prev_msg_shas = _append_new_user_steps(
+            root_resolved, row.get("message_shas"), prev_msg_shas, ts, steps,
+            subdir_cache=subdir_cache, _root_resolved=_root_resolved,
+        )
 
-        resp_msg = _load_response_message(root_resolved, row.get("response_sha"), failed=failed)
+        resp_msg = _load_response_message(
+            root_resolved, row.get("response_sha"), failed=failed,
+            subdir_cache=subdir_cache, _root_resolved=_root_resolved,
+        )
         if resp_msg is None:
             continue
 
@@ -501,9 +565,10 @@ def trajectories(
     """一個 run 目錄裡的 Harbor ATIF v2.0 trajectories。預設保留失敗步驟與重試（include_errors=True）。"""
     root_resolved = root.resolve()
     secrets = tuple(known_secrets) if known_secrets is not None else (_env_known_secrets() if redact else ())
-    manifest, rows = _read_manifest_and_events(root_resolved)
+    manifest, rows = _read_manifest_and_events(root_resolved, _root_resolved=True)
     if not rows:
         return
+    subdir_cache: dict[str, bool] = {}
 
     run_id = str(manifest.get("run_id") or root.name)
     by_agent: dict[str, list[dict[str, Any]]] = {}
@@ -552,9 +617,11 @@ def trajectories(
             spawn_parent=spawn_links.get(agent_name),
             verifier_signal=verifier_signal,
             include_errors=include_errors,
+            subdir_cache=subdir_cache,
+            _root_resolved=True,
         )
         if traj is not None:
-            yield _maybe_redact(traj, redact=redact, known_secrets=secrets)
+            yield redact_value(traj, redact=redact, known_secrets=secrets)
 
 
 def export_trace(

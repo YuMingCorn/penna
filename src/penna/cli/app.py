@@ -1,10 +1,6 @@
 from __future__ import annotations
 
-import asyncio
-import json
 import os
-import select
-import stat
 import sys
 import time
 from collections.abc import Callable
@@ -12,9 +8,6 @@ from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
-
-from rich.console import Console as RichConsole
-from rich.text import Text
 
 from penna import __version__
 from penna.cli.args import (
@@ -24,93 +17,141 @@ from penna.cli.args import (
     validate_cli_args,
 )
 from penna.cli.bootstrap import BootstrapState
-from penna.cli.commands import (
-    ALIASES,
-    CLASSIFIER_DISABLED_JUDGES_REASON,
-    CLASSIFIER_UNAVAILABLE_ROUTE_REASON,
-    HANDLERS,
-    App,
-    dispatch,
-    expand_inline_skills,
-    mode_changes,
-    repetition_config,
-    resolve_classifier_model,
-    run_config_subcommand,
-    run_plugin_subcommand,
-    skill_command_prompt,
-)
-from penna.cli.interactive import (
-    build_session_renderer,
-    create_session_router,
-    prepare_startup_memory,
-    print_startup_banner,
-    run_interactive_loop,
-    run_once,
-    setup_interactive_ui,
-    start_mcp_and_notices,
-    warn_trace_failure,
-    wire_interactive_session,
-)
-from penna.cli.lifecycle import (
-    RequestInterrupter,
-    ShutdownMode,
-    has_blocking_non_daemon_threads,
-)
-from penna.cli.lifecycle import ShutdownState as _ShutdownState
-from penna.cli.lifecycle import hard_exit as _hard_exit
-from penna.cli.lifecycle import teardown_session as _teardown_session
-from penna.cli.render import JsonOutput, diagnostic_warning, render_approval_preview
 from penna.cli.term import restore_windows_console, setup_windows_console
-from penna.cli.trust_gate import ensure_workspace_trust
-from penna.cli.views import single_slot_notice, window_warnings
 from penna.config.primitives import env_raw, env_str
-from penna.utils import events as ev
-from penna.utils.redact import redact
 
 if TYPE_CHECKING:
     import argparse
+    import asyncio
 
     from rich.console import Console
+    from rich.console import Console as RichConsole
+    from rich.text import Text
 
+    from penna.cli.commands import (
+        ALIASES,
+        CLASSIFIER_DISABLED_JUDGES_REASON,
+        CLASSIFIER_UNAVAILABLE_ROUTE_REASON,
+        HANDLERS,
+        App,
+        dispatch,
+        expand_inline_skills,
+        mode_changes,
+        repetition_config,
+        resolve_classifier_model,
+        run_config_subcommand,
+        run_plugin_subcommand,
+        skill_command_prompt,
+    )
     from penna.cli.input_layer import InputRouter
-    from penna.cli.render import Renderer
+    from penna.cli.interactive import (
+        build_session_renderer,
+        create_session_router,
+        prepare_startup_memory,
+        print_startup_banner,
+        run_interactive_loop,
+        run_once,
+        setup_interactive_ui,
+        start_mcp_and_notices,
+        warn_trace_failure,
+        wire_interactive_session,
+    )
+    from penna.cli.lifecycle import (
+        RequestInterrupter,
+        ShutdownMode,
+        has_blocking_non_daemon_threads,
+    )
+    from penna.cli.lifecycle import ShutdownState as _ShutdownState
+    from penna.cli.lifecycle import hard_exit as _hard_exit
+    from penna.cli.lifecycle import teardown_session as _teardown_session
+    from penna.cli.render import (
+        JsonOutput,
+        Renderer,
+        diagnostic_warning,
+        render_approval_preview,
+    )
+    from penna.cli.trust_gate import ensure_workspace_trust
+    from penna.cli.views import single_slot_notice, window_warnings
     from penna.context.config import Config
     from penna.permission.trust import TrustDecision
     from penna.runtime.agent.agent import Agent
+    from penna.utils import events as ev
+    from penna.utils.redact import redact
+
+
+_LAZY_IMPORTS: dict[str, tuple[str, str | None]] = {
+    "RichConsole": ("rich.console", "Console"),
+    "Text": ("rich.text", "Text"),
+    "InputRouter": ("penna.cli.input_layer", "InputRouter"),
+    "Choice": ("penna.cli.tui_state", "Choice"),
+    "project_shell_rows": ("penna.cli.views", "project_shell_rows"),
+    "single_slot_notice": ("penna.cli.views", "single_slot_notice"),
+    "window_warnings": ("penna.cli.views", "window_warnings"),
+    "Renderer": ("penna.cli.render", "Renderer"),
+    "JsonOutput": ("penna.cli.render", "JsonOutput"),
+    "diagnostic_warning": ("penna.cli.render", "diagnostic_warning"),
+    "render_approval_preview": ("penna.cli.render", "render_approval_preview"),
+    "load_env": ("penna.context.config", "load_env"),
+    "load_settings": ("penna.context.settings", "load_settings"),
+    "ensure_workspace_trust": ("penna.cli.trust_gate", "ensure_workspace_trust"),
+    "ev": ("penna.utils.events", None),
+    "redact": ("penna.utils.redact", "redact"),
+    "ALIASES": ("penna.cli.commands", "ALIASES"),
+    "CLASSIFIER_DISABLED_JUDGES_REASON": ("penna.cli.commands", "CLASSIFIER_DISABLED_JUDGES_REASON"),
+    "CLASSIFIER_UNAVAILABLE_ROUTE_REASON": ("penna.cli.commands", "CLASSIFIER_UNAVAILABLE_ROUTE_REASON"),
+    "HANDLERS": ("penna.cli.commands", "HANDLERS"),
+    "App": ("penna.cli.commands", "App"),
+    "dispatch": ("penna.cli.commands", "dispatch"),
+    "expand_inline_skills": ("penna.cli.commands", "expand_inline_skills"),
+    "mode_changes": ("penna.cli.commands", "mode_changes"),
+    "repetition_config": ("penna.cli.commands", "repetition_config"),
+    "resolve_classifier_model": ("penna.cli.commands", "resolve_classifier_model"),
+    "run_config_subcommand": ("penna.cli.commands", "run_config_subcommand"),
+    "run_plugin_subcommand": ("penna.cli.commands", "run_plugin_subcommand"),
+    "skill_command_prompt": ("penna.cli.commands", "skill_command_prompt"),
+    "build_session_renderer": ("penna.cli.interactive", "build_session_renderer"),
+    "create_session_router": ("penna.cli.interactive", "create_session_router"),
+    "prepare_startup_memory": ("penna.cli.interactive", "prepare_startup_memory"),
+    "print_startup_banner": ("penna.cli.interactive", "print_startup_banner"),
+    "run_interactive_loop": ("penna.cli.interactive", "run_interactive_loop"),
+    "run_once": ("penna.cli.interactive", "run_once"),
+    "setup_interactive_ui": ("penna.cli.interactive", "setup_interactive_ui"),
+    "start_mcp_and_notices": ("penna.cli.interactive", "start_mcp_and_notices"),
+    "warn_trace_failure": ("penna.cli.interactive", "warn_trace_failure"),
+    "wire_interactive_session": ("penna.cli.interactive", "wire_interactive_session"),
+    "RequestInterrupter": ("penna.cli.lifecycle", "RequestInterrupter"),
+    "ShutdownMode": ("penna.cli.lifecycle", "ShutdownMode"),
+    "has_blocking_non_daemon_threads": ("penna.cli.lifecycle", "has_blocking_non_daemon_threads"),
+    "_ShutdownState": ("penna.cli.lifecycle", "ShutdownState"),
+    "_hard_exit": ("penna.cli.lifecycle", "hard_exit"),
+    "_teardown_session": ("penna.cli.lifecycle", "teardown_session"),
+}
+
+_MISSING = object()
 
 
 def __getattr__(name: str) -> Any:
-    if name == "InputRouter":
-        from penna.cli.input_layer import InputRouter
-        return InputRouter
-    if name == "Choice":
-        from penna.cli.tui_state import Choice
-        return Choice
-    if name == "project_shell_rows":
-        from penna.cli.views import project_shell_rows
-        return project_shell_rows
-    if name == "Renderer":
-        from penna.cli.render import Renderer
-        return Renderer
-    if name == "load_env":
-        from penna.context.config import load_env
-        return load_env
-    if name == "load_settings":
-        from penna.context.settings import load_settings
-        return load_settings
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    spec = _LAZY_IMPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    import importlib
+
+    mod_name, attr_name = spec
+    mod = importlib.import_module(mod_name)
+    return mod if attr_name is None else getattr(mod, attr_name)
 
 
 def _attr(name: str) -> Any:
-    val = globals().get(name)
-    return __getattr__(name) if val is None else val
+    val = globals().get(name, _MISSING)
+    return __getattr__(name) if val is _MISSING else val
 
 
 def _print_errors(console: Console, errors, label: str = "設定檔讀取失敗") -> None:
     if not errors:
         return
+    text_cls = _attr("Text")
     for err in errors:
-        console.print(Text(f"{label}：{err}", style="red"))
+        console.print(text_cls(f"{label}：{err}", style="red"))
 
 
 def _sync_user_file(console: Console, loaded: Any) -> None:
@@ -119,10 +160,11 @@ def _sync_user_file(console: Console, loaded: Any) -> None:
     from penna.context.config import user_config_dir
     from penna.context.user_file import sync_user_file
 
+    text_cls = _attr("Text")
     files = {f.source: f for f in getattr(loaded, "dotenv", ())}
     report = sync_user_file(user_config_dir(), files.get("user_env"), files.get("packaged_env"))
     for line in report.notices():
-        console.print(Text(line, style="yellow" if line.startswith("· 內建預設值有更新") else "dim"), soft_wrap=True)
+        console.print(text_cls(line, style="yellow" if line.startswith("· 內建預設值有更新") else "dim"), soft_wrap=True)
     _print_errors(console, report.errors, "使用者設定檔")
 
 
@@ -202,7 +244,7 @@ def _load_config_and_settings(args: argparse.Namespace, console: Console, *, res
         resolve_config_settings,
     )
     from penna.model.dialect import parse_engine
-    from penna.permission.modes import normalize_mode
+    from penna.config.modes import normalize_mode
 
     restricted = bool(getattr(args, "restricted", False))
     child_env = ChildEnv()
@@ -214,8 +256,9 @@ def _load_config_and_settings(args: argparse.Namespace, console: Console, *, res
             loaded = load_env_fn()
     else:
         loaded = load_env_fn()
+    text_cls = _attr("Text")
     if loaded.unreadable:
-        console.print(Text(f"· .env 檔不是 UTF-8，已略過：{'、'.join(loaded.unreadable)}（請另存成 UTF-8）", style="yellow"),
+        console.print(text_cls(f"· .env 檔不是 UTF-8，已略過：{'、'.join(loaded.unreadable)}（請另存成 UTF-8）", style="yellow"),
                       soft_wrap=True)
     child_env.dotenv_names |= loaded.names | set(getattr(args, "dotenv_names", ()))
     project_env_names = loaded.project_dotenv_names | frozenset(getattr(args, "dotenv_project_names", ()))
@@ -244,14 +287,14 @@ def _load_config_and_settings(args: argparse.Namespace, console: Console, *, res
     cfg.restrict_project = restricted
     _print_errors(console, settings.errors)
     if hidden := {key: hidden_by_environment(r) for key, r in resolved.items() if hidden_by_environment(r)}:
-        console.print(Text("· 設定檔的值被更高優先的來源蓋過：" + "、".join(
+        console.print(text_cls("· 設定檔的值被更高優先的來源蓋過：" + "、".join(
             f"{key}（{describe(resolved[key])} 蓋過 {'、'.join(c.source for c in found)} 範圍的設定）"
             for key, found in hidden.items()) + "；/config get <鍵> 可看細節", style="yellow"), soft_wrap=True)
 
     try:
         cfg.engine = parse_engine(cfg.engine)
     except ValueError as e:
-        console.print(Text(f"AGENT_ENGINE：{e}；改用 auto", style="red"))
+        console.print(text_cls(f"AGENT_ENGINE：{e}；改用 auto", style="red"))
         cfg.engine = "auto"
     node_errors: list[str] = []
     node_warnings: list[str] = []
@@ -327,28 +370,29 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
     perms.local_settings = local_settings_path(cfg.workdir)
     perms.sandbox_status = sandbox_status
 
-    rep_cfg = repetition_config(cfg)
+    text_cls = _attr("Text")
+    rep_cfg = _attr("repetition_config")(cfg)
     pool = ModelPool.from_settings(settings, cfg, default_node=default_node, repetition_config=rep_cfg,
                                    inline_tool_calls=cfg.inline_tool_calls, child_env=child_env)
     _print_errors(console, [*node_errors, *pool.errors])
     for warning in dict.fromkeys([*node_warnings, *pool.warnings]):
-        console.print(Text(warning, style="yellow"))
+        console.print(text_cls(warning, style="yellow"))
     lead_model = pool.for_role("lead") if pool.is_configured else None
 
-    classifier_model = resolve_classifier_model(pool, cfg, rep_cfg=rep_cfg)
+    classifier_model = _attr("resolve_classifier_model")(pool, cfg, rep_cfg=rep_cfg)
     if not cfg.llm_judges_enabled:
         perms.classifier = None
-        perms.classifier_disabled_reason = CLASSIFIER_DISABLED_JUDGES_REASON
+        perms.classifier_disabled_reason = _attr("CLASSIFIER_DISABLED_JUDGES_REASON")
     elif classifier_model is None:
         perms.classifier = None
-        perms.classifier_disabled_reason = CLASSIFIER_UNAVAILABLE_ROUTE_REASON
+        perms.classifier_disabled_reason = _attr("CLASSIFIER_UNAVAILABLE_ROUTE_REASON")
     else:
         perms.classifier = PermissionClassifier(classifier_model, timeout=cfg.classifier_timeout, pool=pool)
         perms.classifier_disabled_reason = ""
     perms.classifier_fail_limit = cfg.classifier_fail_limit
     perms.classifier_retry_after = cfg.classifier_retry_after
     for line in migrate_legacy_project_folders(cfg.workdir):     # 要在第一次用到新鍵的資料夾之前
-        console.print(Text(line, style="yellow"), soft_wrap=True)
+        console.print(text_cls(line, style="yellow"), soft_wrap=True)
     if getattr(args, "trace", False):
         cfg.trace_enabled = True
     trace_root = traces_root(cfg.workdir, cfg.trace_dir)
@@ -431,27 +475,27 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
     )
     agent.use_project(project)
     for err in project.errors:
-        console.print(Text(f"Skill 讀取問題：{err}", style="yellow"))
+        console.print(text_cls(f"Skill 讀取問題：{err}", style="yellow"))
     if project.plugin_discovery is not None:
         for notice in project.plugin_discovery.notices:
             if notice.code in ("skipped:hooks", "skipped:mcpServers") or notice.code.startswith("security:"):
-                console.print(Text(f"· Plugin Pack 通知 [{notice.code}]：{notice.message}", style="yellow"), soft_wrap=True)
+                console.print(text_cls(f"· Plugin Pack 通知 [{notice.code}]：{notice.message}", style="yellow"), soft_wrap=True)
     if loaded.ignored_names:
-        console.print(Text(f"· 專案 .env 裡的 {'、'.join(sorted(loaded.ignored_names))} 已忽略（控制程式行為的名稱只信任你自己的環境）",
-                           style="yellow"), soft_wrap=True)
+        console.print(text_cls(f"· 專案 .env 裡的 {'、'.join(sorted(loaded.ignored_names))} 已忽略（控制程式行為的名稱只信任你自己的環境）",
+                               style="yellow"), soft_wrap=True)
     for old_dir in legacy_dirs(cfg.workdir):
-        console.print(Text(f"· {old_dir} 是改名前的資料夾，penna 已不再讀它；要沿用裡面的設定請自己搬到 .penna",
-                           style="yellow"), soft_wrap=True)
+        console.print(text_cls(f"· {old_dir} 是改名前的資料夾，penna 已不再讀它；要沿用裡面的設定請自己搬到 .penna",
+                               style="yellow"), soft_wrap=True)
     for line in session.recovery.notices():
-        console.print(Text(line, style="yellow"), soft_wrap=True)
+        console.print(text_cls(line, style="yellow"), soft_wrap=True)
     from penna.task.store import TaskStore
 
     tasks = TaskStore.for_workdir(cfg.workdir, cfg.task_list)
     if released := tasks.release_dead_claims():
         named = "、".join(f"#{t.id} {t.subject[:30]}" for t in released[:5])
         more = f" 等 {len(released)} 個" if len(released) > 5 else ""
-        console.print(Text(f"· 前一次工作階段留下 {len(released)} 個進行中的任務，認領它的程序已不在，已放回待辦：{named}{more}",
-                           style="yellow"), soft_wrap=True)
+        console.print(text_cls(f"· 前一次工作階段留下 {len(released)} 個進行中的任務，認領它的程序已不在，已放回待辦：{named}{more}",
+                               style="yellow"), soft_wrap=True)
     agent.use_tasks(tasks, cfg.task_reminder_turns)
     if perms.classifier is not None:
         perms.classifier.on_usage = lambda p, c: agent.scope.usage.root().child("classifier").call(p, c)
@@ -506,6 +550,8 @@ def _schedule_startup_memory_consolidation(
     workspace_root: Path,
     session: Any = None,
 ) -> Any:
+    import asyncio
+
     from penna.context.memory.extract import maybe_consolidate_project_store
     from penna.context.memory.store import record_session_for_consolidation
 
@@ -529,15 +575,16 @@ CYCLE_MODES = ("default", "acceptEdits", "auto", "plan")
 
 
 def cycle_permission_mode(agent: Agent, *, console: Console | None = None) -> str:
+    ev_mod = _attr("ev")
     current = agent.config.mode
     nxt = CYCLE_MODES[(CYCLE_MODES.index(current) + 1) % len(CYCLE_MODES)] if current in CYCLE_MODES else CYCLE_MODES[0]
-    agent.reconfigure(mode=nxt, **mode_changes(current, nxt))
-    agent.scope.session.record(ev.SettingChanged(scope="session", key="permission_mode", old=current, new=nxt,
-                                                 source="shift_tab"))
+    agent.reconfigure(mode=nxt, **_attr("mode_changes")(current, nxt))
+    agent.scope.session.record(ev_mod.SettingChanged(scope="session", key="permission_mode", old=current, new=nxt,
+                                                     source="shift_tab"))
     if nxt == "auto" and not bool(getattr(agent.config, "llm_judges_enabled", False)):
         warn = "auto 模式需在使用者設定啟用 llm_judges_enabled（/config set llm_judges_enabled true）；目前依 ADR 0005 維持 fail-closed"
         if console is not None:
-            console.print(diagnostic_warning(warn, console=console), soft_wrap=True)
+            console.print(_attr("diagnostic_warning")(warn, console=console), soft_wrap=True)
         return "權限模式：auto（llm_judges_enabled 未啟用，維持 fail-closed；Shift+Tab 切換）"
     return f"權限模式：{nxt}（Shift+Tab 切換）"
 
@@ -545,9 +592,13 @@ def cycle_permission_mode(agent: Agent, *, console: Console | None = None) -> st
 def make_permission_prompt(console: Console, renderer: Renderer, router: InputRouter,
                            lock: asyncio.Lock | None = None, *, interrupt_on_cancel: bool = True,
                            workdir: Path | None = None, defer_when_drafting: bool = False):
+    import asyncio
+
     from penna.runtime.core.loop import PermissionResult
 
     choice_cls = _attr("Choice")
+    text_cls = _attr("Text")
+    preview_fn = _attr("render_approval_preview")
     lock = asyncio.Lock() if lock is None else lock
 
     async def can_use_tool(req: ev.PermissionRequest) -> PermissionResult:
@@ -556,13 +607,13 @@ def make_permission_prompt(console: Console, renderer: Renderer, router: InputRo
             await wait_slot(defer_when_drafting=defer_when_drafting)
         async with lock:
             renderer.end_stream()
-            render_approval_preview(console, req, workdir=workdir)
+            preview_fn(console, req, workdir=workdir)
             can_always = bool(req.suggestion)
             suggestion = ", ".join("修改這個資料夾裡的檔案，penna 設定、.git、.env、AGENTS.md 除外" if s == "Edit(./**)" else s
                                    for s in req.suggestion) if can_always else ""
             if can_always:
                 where = "會嘗試寫進 .penna/settings.local.json，之後都不再問" if req.persist else "本次對話有效"
-                console.print(Text(f"  [a] 會一律允許：{suggestion}（{where}）", style="dim"), soft_wrap=True)
+                console.print(text_cls(f"  [a] 會一律允許：{suggestion}（{where}）", style="dim"), soft_wrap=True)
             choices = [
                 choice_cls("y", "允許"),
                 *([choice_cls("a", f"一律允許 ({suggestion})")] if can_always else []),
@@ -594,8 +645,10 @@ def make_background_permission_handler(can_use_tool):
         BackgroundPermissionRequest,
     )
 
+    ev_mod = _attr("ev")
+
     async def handle_bg_permission(req: BackgroundPermissionRequest) -> BackgroundPermissionDecision:
-        perm_req = ev.PermissionRequest(
+        perm_req = ev_mod.PermissionRequest(
             agent=req.agent_name,
             tool_call_id=req.tool_call_id or req.request_id,
             tool=req.tool_name,
@@ -637,21 +690,22 @@ def _emit_cli_error(
     *,
     stop_reason: str = "error",
 ) -> None:
+    text_cls = _attr("Text")
     if (
         args is not None
         and getattr(args, "prompt", None) is not None
         and getattr(args, "output_format", "text") != "text"
     ):
-        JsonOutput(args.output_format == "stream-json", "").emit_error(message, stop_reason=stop_reason)
+        _attr("JsonOutput")(args.output_format == "stream-json", "").emit_error(message, stop_reason=stop_reason)
         if console is not None and console.stderr:
-            console.print(Text(message, style="red"), soft_wrap=True)
+            console.print(text_cls(message, style="red"), soft_wrap=True)
         else:
             print(message, file=sys.stderr)
         return
     if console is not None:
-        console.print(Text(message, style="red"), soft_wrap=True)
+        console.print(text_cls(message, style="red"), soft_wrap=True)
         return
-    RichConsole(highlight=False, stderr=True).print(Text(message, style="red"), soft_wrap=True)
+    _attr("RichConsole")(highlight=False, stderr=True).print(text_cls(message, style="red"), soft_wrap=True)
 
 
 def _truncate_error_echo(message: str, args: argparse.Namespace | None) -> str:
@@ -727,7 +781,7 @@ def _try_plugin_subcommand(args: argparse.Namespace, boot: BootstrapState, conso
     env_trust = env_str("AGENT_TRUST").lower() in ("1", "true", "yes", "on")
     trusted = bool(args.trust) or env_trust or TrustStore.load().is_trusted(workdir)
     boot.mark("agent_built")
-    return run_plugin_subcommand(sub, rest, console, workdir=workdir, trusted=trusted)
+    return _attr("run_plugin_subcommand")(sub, rest, console, workdir=workdir, trusted=trusted)
 
 
 class _ConfigOnlyAgent:
@@ -767,18 +821,20 @@ def _try_config_subcommand(args: argparse.Namespace, boot: BootstrapState, conso
     try:
         cfg, _settings, mode, *_ = _load_config_and_settings(args, console, resolve_node=False, sync_user=False)
     except (FileNotFoundError, ValueError) as e:
-        console.print(Text(str(e), style="red"))
+        console.print(_attr("Text")(str(e), style="red"))
         return 2
     boot.mark("agent_built")
 
-    app = App(console=console, agent=_ConfigOnlyAgent(cfg, mode), renderer=None, cfg=cfg)
-    res = run_config_subcommand(sub, rest, app)
+    app = _attr("App")(console=console, agent=_ConfigOnlyAgent(cfg, mode), renderer=None, cfg=cfg)
+    res = _attr("run_config_subcommand")(sub, rest, app)
     return 1 if res is not None and res.error else 0
 
 
 def run_init(args: argparse.Namespace, console: Console) -> int:
     """`penna --init` / `penna setup`: write the complete User file, put endpoint and model from the flags into it as
     Explicit Values, and put only the key into ~/.penna/.env (an existing .env is never touched)."""
+    import json
+
     from penna.context.config import (
         init_user_env,
         mask_url_password,
@@ -788,16 +844,18 @@ def run_init(args: argparse.Namespace, console: Console) -> int:
     from penna.context.settings import save_local_node, save_setting
     from penna.context.user_file import sync_user_file
 
+    text_cls = _attr("Text")
+    redact_fn = _attr("redact")
     for flag, value in (("--base-url", args.base_url), ("--model", args.model)):
-        if value and (mask_url_password(value) != value or redact(value) != value):
-            console.print(Text(f"{flag} 的值含密碼或金鑰，不能寫進 settings.json（金鑰只放 .env 或環境變數）", style="red"))
+        if value and (mask_url_password(value) != value or redact_fn(value) != value):
+            console.print(text_cls(f"{flag} 的值含密碼或金鑰，不能寫進 settings.json（金鑰只放 .env 或環境變數）", style="red"))
             return 1
     normalized_base_url = ""
     if getattr(args, "base_url", None) is not None:
         try:
             normalized_base_url = validate_base_url(str(args.base_url))
         except ValueError as e:
-            console.print(Text(str(e), style="red"), soft_wrap=True)
+            console.print(text_cls(str(e), style="red"), soft_wrap=True)
             return 1
     try:
         folder = user_config_dir()
@@ -838,7 +896,7 @@ def run_init(args: argparse.Namespace, console: Console) -> int:
                   + ("（每個設定與常數都寫出內建預設值）" if report.created else ""), soft_wrap=True)
     console.print(f"{'已建立（只放金鑰）' if env_created else '已存在，未覆寫'}：{env_path}", soft_wrap=True)
     if args.api_key and not env_created:
-        console.print(Text(f"{env_path} 已存在，--api-key 沒有寫入；請自己在裡面加上 OPENAI_API_KEY=…", style="yellow"), soft_wrap=True)
+        console.print(text_cls(f"{env_path} 已存在，--api-key 沒有寫入；請自己在裡面加上 OPENAI_API_KEY=…", style="yellow"), soft_wrap=True)
     if written:
         console.print("已寫入 " + "、".join(f"{key} = {given[key]}" for key in written) + "（你的選擇，升級時不會被預設值取代）", soft_wrap=True)
     console.print("用文字編輯器打開 settings.json 調整設定（端點位址用 model.base_url），金鑰放在 .env 的 OPENAI_API_KEY；"
@@ -863,6 +921,9 @@ def compose_print_prompt(cli_prompt: str, stdin_text: str) -> str:
 def _stdin_pipe_has_data(stream: Any, wait_s: float = 0.05) -> bool:
     """Return True if a non-TTY stdin stream has immediate data or is a regular file/in-memory stream.
     Returns False when stdin is an idle open pipe (e.g. parent subprocess.PIPE left open without EOF)."""
+    import select
+    import stat
+
     try:
         fd = stream.fileno()
         mode = os.fstat(fd).st_mode
@@ -920,7 +981,7 @@ def _prepare_main(argv=None, *, boot: BootstrapState | None = None, args: argpar
     args = args if args is not None else parse_args(argv)
     setup_windows_console()
     print_mode = args.prompt is not None
-    console = RichConsole(highlight=False, stderr=print_mode)            # -p：stdout 只留答案（或 json），其餘一律走 stderr
+    console = _attr("RichConsole")(highlight=False, stderr=print_mode)            # -p：stdout 只留答案（或 json），其餘一律走 stderr
     if (arg_err := validate_cli_args(args)) is not None:
         code, msg, stop_reason = arg_err
         _emit_cli_error(args, console, msg, stop_reason=stop_reason)
@@ -943,9 +1004,12 @@ def _prepare_main(argv=None, *, boot: BootstrapState | None = None, args: argpar
         non_interactive = print_mode or not sys.stdin.isatty()
         boot.workdir = target_workdir
         if decision is None:
-            decision = ensure_workspace_trust(target_workdir, RichConsole(highlight=False, stderr=True) if non_interactive
-                                              else console, explicit_trust=bool(args.trust),
-                                              interactive=not non_interactive)
+            decision = _attr("ensure_workspace_trust")(
+                target_workdir,
+                _attr("RichConsole")(highlight=False, stderr=True) if non_interactive else console,
+                explicit_trust=bool(args.trust),
+                interactive=not non_interactive,
+            )
             boot.mark("trust_checked")
         args.restricted = decision.restricted
         if args.subcommand:
@@ -985,7 +1049,7 @@ async def amain(argv=None, *, boot: BootstrapState | None = None, args: argparse
     boot.mark("agent_built")
     if args.subcommand:
         agent.scope.session.persist = False
-        app = App(
+        app = _attr("App")(
             console=console,
             agent=agent,
             renderer=_attr("Renderer")(
@@ -998,7 +1062,7 @@ async def amain(argv=None, *, boot: BootstrapState | None = None, args: argparse
         )
         try:
             await _start_sandbox_proxy(agent)
-            return 1 if (await dispatch(args.subcommand, app)).error else 0
+            return 1 if (await _attr("dispatch")(args.subcommand, app)).error else 0
         finally:
             agent.discard_sidecar("shutdown")
             await agent.services.aclose()
@@ -1019,7 +1083,7 @@ def _load_cli_output_schema(args: argparse.Namespace, console: Console, out: Any
         if json_out:
             out.emit_error(msg, stop_reason="invalid_input")
         else:
-            console.print(Text(msg, style="red"), soft_wrap=True)
+            console.print(_attr("Text")(msg, style="red"), soft_wrap=True)
         return None, 2
     if hasattr(out, "defer_done"):
         out.defer_done = True
@@ -1037,6 +1101,7 @@ def _finalize_cli_output_schema(schema: Any, done: Any, console: Console, out: A
     from penna.model.client import repair_tool_json
     from penna.model.structured import extract_structured_json
 
+    text_cls = _attr("Text")
     try:
         parsed = extract_structured_json(done.final_text)
     except ValueError as exc:
@@ -1047,7 +1112,7 @@ def _finalize_cli_output_schema(schema: Any, done: Any, console: Console, out: A
             if json_out:
                 out.emit_error(msg, stop_reason="schema_validation_failed")
             else:
-                console.print(Text(msg, style="red"), soft_wrap=True)
+                console.print(text_cls(msg, style="red"), soft_wrap=True)
             return 1
     errors = schema.validate(parsed)
     if errors:
@@ -1055,7 +1120,7 @@ def _finalize_cli_output_schema(schema: Any, done: Any, console: Console, out: A
         if json_out:
             out.emit_error(msg, stop_reason="schema_validation_failed")
         else:
-            console.print(Text(msg, style="red"), soft_wrap=True)
+            console.print(text_cls(msg, style="red"), soft_wrap=True)
         return 1
     if hasattr(out, "set_structured_output"):
         out.set_structured_output(parsed)
@@ -1067,14 +1132,17 @@ async def _run_print_mode(args: argparse.Namespace, console: Console, agent: Age
                           json_out: bool) -> int:
     from penna.runtime.core.loop import install_hook_runners
 
+    text_cls = _attr("Text")
+    ev_mod = _attr("ev")
     output_schema, schema_rc = _load_cli_output_schema(args, console, out, json_out=json_out)
     if schema_rc is not None:
         return schema_rc
 
-    for note in window_warnings(agent):
-        console.print(diagnostic_warning(note, console=console), soft_wrap=True)
-    if (slot_note := single_slot_notice(agent)) is not None:
-        console.print(Text(slot_note, style="dim"))
+    diag_warn = _attr("diagnostic_warning")
+    for note in _attr("window_warnings")(agent):
+        console.print(diag_warn(note, console=console), soft_wrap=True)
+    if (slot_note := _attr("single_slot_notice")(agent)) is not None:
+        console.print(text_cls(slot_note, style="dim"))
 
     install_hook_runners(agent)   # prompt 型 hook 在第一次 query 之前（session_start、/compact）就可能被叫到
     for ran in await agent.begin_session("resume" if agent.scope.session.messages else "startup"):
@@ -1101,7 +1169,7 @@ async def _run_print_mode(args: argparse.Namespace, console: Console, agent: Age
         if json_out:
             out.emit_error(msg, stop_reason="invalid_input")
         else:
-            console.print(Text(msg, style="red"))
+            console.print(text_cls(msg, style="red"))
         return 2
     expanded_skill = False
     if "/" in prompt:
@@ -1110,53 +1178,56 @@ async def _run_print_mode(args: argparse.Namespace, console: Console, agent: Age
             agent.use_project(proj.reloaded())
         try:
             replaced = (
-                skill_command_prompt(
+                _attr("skill_command_prompt")(
                     prompt, agent.services.project, agent.scope.session,
                     tool_names=agent.scope.tools.names(),
-                    notify=lambda msg: console.print(Text(msg, style="yellow"), soft_wrap=True))
+                    notify=lambda msg: console.print(text_cls(msg, style="yellow"), soft_wrap=True))
                 if prompt.lstrip().startswith("/") else None
             )
             if not replaced:
-                replaced = expand_inline_skills(
+                replaced = _attr("expand_inline_skills")(
                     prompt, agent.services.project, agent.scope.session,
                     tool_names=agent.scope.tools.names(),
-                    notify=lambda msg: console.print(Text(msg, style="yellow"), soft_wrap=True))
+                    notify=lambda msg: console.print(text_cls(msg, style="yellow"), soft_wrap=True))
         except OSError as e:
             msg = f"無法讀取 skill：{e}"
             if json_out:
                 out.emit_error(msg)
             else:
-                console.print(Text(msg, style="red"))
+                console.print(text_cls(msg, style="red"))
             return 1
         if replaced:
             prompt = replaced
             expanded_skill = True
     if not expanded_skill and (head := prompt.split(None, 1)[0] if prompt.strip() else "").startswith("/"):
-        if ALIASES.get(head.lower(), head.lower()) in HANDLERS:
+        aliases = _attr("ALIASES")
+        handlers = _attr("HANDLERS")
+        if aliases.get(head.lower(), head.lower()) in handlers:
             msg = f"-p 不支援內建指令 {head}；請在互動模式使用，或把它寫成一般的問題。"
             if json_out:
                 out.emit_error(msg, stop_reason="invalid_input")
             else:
-                console.print(Text(msg, style="red"))
+                console.print(text_cls(msg, style="red"))
             return 2
+    run_once_fn = _attr("run_once")
     if (args.cont or args.resume) and agent.scope.session.persist:
         from penna.context.session import session_turn_lock
 
         with session_turn_lock(agent.scope.session.path):
             agent.scope.session.reload_from_disk()
-            done = await run_once(prompt, agent, out, None, output_schema=output_schema)
+            done = await run_once_fn(prompt, agent, out, None, output_schema=output_schema)
     else:
-        done = await run_once(prompt, agent, out, None, output_schema=output_schema)
+        done = await run_once_fn(prompt, agent, out, None, output_schema=output_schema)
     if running_jobs := [j for j in agent.services.jobs.jobs.values() if not j.done]:   # -p does not wait for them
-        out.handle(ev.Notice(text=f"{len(running_jobs)} background job(s) and monitor(s) were still running and are "
-                                  "stopped now: " + ", ".join(f"{j.id} ({j.command[:60]})" for j in running_jobs)))
+        out.handle(ev_mod.Notice(text=f"{len(running_jobs)} background job(s) and monitor(s) were still running and are "
+                                      "stopped now: " + ", ".join(f"{j.id} ({j.command[:60]})" for j in running_jobs)))
     if running_subs := [r for r in agent.services.background_tasks.list_records() if not r.done]:
         for r in running_subs:
             agent.services.background_tasks.kill(r.id)
-        out.handle(ev.Notice(text=f"{len(running_subs)} detached background subagent(s) were still running in -p mode "
-                                  "and were cancelled on exit: "
-                                  + ", ".join(f"{r.id} ({r.agent_name or r.name})" for r in running_subs)))
-    warn_trace_failure(agent.scope.session, console)
+        out.handle(ev_mod.Notice(text=f"{len(running_subs)} detached background subagent(s) were still running in -p mode "
+                                      "and were cancelled on exit: "
+                                      + ", ".join(f"{r.id} ({r.agent_name or r.name})" for r in running_subs)))
+    _attr("warn_trace_failure")(agent.scope.session, console)
     return _finalize_cli_output_schema(output_schema, done, console, out, json_out=json_out)
 
 
@@ -1165,7 +1236,7 @@ async def _setup_interactive_ui(
     app: Any, console: Console, cfg: Config, renderer: Any, screen: Any,
     interrupter: RequestInterrupter, loop: Any, unsub_ui_listeners: list[Callable[[], None]],
 ) -> tuple[Callable[[], None], Callable[[], None], Callable[[], None]]:
-    return await setup_interactive_ui(
+    return await _attr("setup_interactive_ui")(
         app,
         console,
         cfg,
@@ -1180,11 +1251,14 @@ async def _setup_interactive_ui(
 
 async def run_session(args: argparse.Namespace, boot: BootstrapState, console: Console, agent: Agent, cfg: Config, *,
                       screen=None, startup_notices: _StartupBufferConsole | None = None) -> int:
+    import asyncio
+
     from penna.runtime.core.loop import install_hook_runners
 
+    shutdown_mode = _attr("ShutdownMode")
     print_mode = args.prompt is not None
     json_out = print_mode and args.output_format != "text"
-    renderer, out = build_session_renderer(
+    renderer, out = _attr("build_session_renderer")(
         console, agent, cfg, screen,
         renderer_cls=_attr("Renderer"),
         print_mode=print_mode,
@@ -1192,9 +1266,10 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
         stream_json=args.output_format == "stream-json",
         session_id=agent.scope.session.id,
     )
-    interrupter = RequestInterrupter()
+    interrupter = _attr("RequestInterrupter")()
+    create_router = _attr("create_session_router")
     router = (
-        create_session_router(console, agent, router_cls=_attr("InputRouter"), screen=screen, interrupter=interrupter)
+        create_router(console, agent, router_cls=_attr("InputRouter"), screen=screen, interrupter=interrupter)
         if screen is not None else None
     )
     trace = agent.scope.session.trace
@@ -1202,13 +1277,13 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
         boot.flush_to(trace)
         trace.sample_resources(active_children=agent.services.jobs.live_count(),
                                active_tasks=agent.services.background_tasks.live_count(), phase="startup")
-    state = _ShutdownState()
+    state = _attr("_ShutdownState")()
     main_task = asyncio.current_task()
     loop = asyncio.get_running_loop()
     interactive_tty = screen is not None or sys.stdin.isatty()
 
     def _request_forced_exit(*, from_screen: bool = False) -> None:
-        state.mode = ShutdownMode.FORCED_CTRL_C
+        state.mode = shutdown_mode.FORCED_CTRL_C
         state.exit_code = 130
         interrupter.quit_requested = True
         interrupter.forced_exit = True
@@ -1233,7 +1308,7 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
     unsub_ui_listeners: list[Callable[[], None]] = []
     try:
         if screen is not None and screen.forced_exit_requested:
-            state.mode = ShutdownMode.FORCED_CTRL_C
+            state.mode = shutdown_mode.FORCED_CTRL_C
             state.exit_code = 130
             return 130
         await _start_sandbox_proxy(agent)
@@ -1248,16 +1323,16 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
         if print_mode:
             return await _run_print_mode(args, console, agent, cfg, out, json_out=json_out)
 
-        startup_window_notes = list(window_warnings(agent))
-        startup_slot_note = single_slot_notice(agent)
+        startup_window_notes = list(_attr("window_warnings")(agent))
+        startup_slot_note = _attr("single_slot_notice")(agent)
         install_hook_runners(agent)   # prompt 型 hook 在第一次 query 之前（session_start、/compact）就可能被叫到
         startup_hook_events = await agent.begin_session("resume" if agent.scope.session.messages else "startup")
-        consolidation_task = prepare_startup_memory(
+        consolidation_task = _attr("prepare_startup_memory")(
             agent, cfg, schedule_consolidation_fn=_schedule_startup_memory_consolidation,
         )
         if router is None:
-            router = create_session_router(console, agent, router_cls=_attr("InputRouter"))
-        app, can_use_tool = wire_interactive_session(
+            router = create_router(console, agent, router_cls=_attr("InputRouter"))
+        app, can_use_tool = _attr("wire_interactive_session")(
             console, agent, cfg, renderer, router, interrupter,
             screen=screen,
             make_permission_prompt_fn=make_permission_prompt,
@@ -1273,7 +1348,7 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
                 app, console, cfg, renderer, screen, interrupter, loop, unsub_ui_listeners,
             )
         with (screen.suspend_frames() if screen is not None else nullcontext()):
-            print_startup_banner(
+            _attr("print_startup_banner")(
                 console, agent, cfg,
                 version=__version__, model_name=name, screen=screen,
                 startup_notices=startup_notices,
@@ -1284,8 +1359,8 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
             )
         if screen is not None:
             screen.flush_now()
-        await start_mcp_and_notices(console, agent, router)
-        await run_interactive_loop(
+        await _attr("start_mcp_and_notices")(console, agent, router)
+        await _attr("run_interactive_loop")(
             app, console, agent, renderer, router, screen, interrupter, can_use_tool, boot, trace,
             interactive_tty=interactive_tty,
             invalidate_tasks=invalidate_tasks,
@@ -1296,7 +1371,7 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
             raise
         if main_task is not None:
             main_task.uncancel()
-        state.mode = ShutdownMode.FORCED_CTRL_C
+        state.mode = shutdown_mode.FORCED_CTRL_C
         state.exit_code = 130
     except Exception as exc:
         state.exit_code = 1
@@ -1304,7 +1379,7 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
             trace.record_error(exc, component="cli", operation="run_session", fatal=True)
         raise
     finally:
-        await _teardown_session(
+        await _attr("_teardown_session")(
             state, console, agent, out, app, router, screen, interrupter, loop, trace,
             consolidation_task, unsub_ui_listeners,
             print_mode=print_mode, interactive_tty=interactive_tty, startup_notices=startup_notices,
@@ -1314,6 +1389,8 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
 
 def main(argv=None, *, boot: BootstrapState | None = None, args: argparse.Namespace | None = None,
          decision: TrustDecision | None = None) -> None:
+    import asyncio
+
     parsed: argparse.Namespace | None = args
     try:
         parsed = args if args is not None else parse_args(argv)
@@ -1322,14 +1399,14 @@ def main(argv=None, *, boot: BootstrapState | None = None, args: argparse.Namesp
             if isinstance(result, int):
                 sys.exit(result)
         rc = asyncio.run(amain(argv, boot=boot, args=parsed, decision=decision))
-        if rc == 130 and has_blocking_non_daemon_threads():
+        if rc == 130 and _attr("has_blocking_non_daemon_threads")():
             restore_windows_console()
-            _hard_exit(130)
+            _attr("_hard_exit")(130)
         sys.exit(rc)
     except KeyboardInterrupt:
         restore_windows_console()
-        if has_blocking_non_daemon_threads():
-            _hard_exit(130)
+        if _attr("has_blocking_non_daemon_threads")():
+            _attr("_hard_exit")(130)
         sys.exit(130)
     except (RuntimeError, OSError) as exc:
         restore_windows_console()

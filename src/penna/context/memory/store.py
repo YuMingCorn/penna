@@ -8,6 +8,9 @@ import logging
 import math
 import os
 import re
+import stat
+import sys
+import unicodedata
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -82,16 +85,30 @@ class MemorySafetyError(ValueError):
     """Raised when memory content fails deterministic prompt-injection safety checks."""
 
 
-import unicodedata
-
 _INVISIBLE_UNICODE_RE = re.compile(
-    r"[\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufe00-\ufe0f\ufeff\U000e0000-\U000e01ef]"
+    r"[\u00ad\u034f\u0600-\u0605\u061c\u06dd\u070f\u0890\u0891\u08e2\u180e"
+    r"\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufe00-\ufe0f\ufeff\ufff9-\ufffb"
+    r"\U000110bd\U000110cd\U00013430-\U0001343f\U0001bca0-\U0001bca3"
+    r"\U0001d173-\U0001d17a\U000e0000-\U000e01ef]"
 )
+_EXTRA_CF_KNOWN_VERSION = "16.0.0"
+_EXTRA_CF_TABLE: dict[int, None] | None = None
 
 
 def _strip_invisible_unicode(text: str) -> str:
+    if text.isascii():
+        return text
     stripped = _INVISIBLE_UNICODE_RE.sub("", text)
-    return "".join(ch for ch in stripped if unicodedata.category(ch) != "Cf")
+    if unicodedata.unidata_version == _EXTRA_CF_KNOWN_VERSION:
+        return stripped
+    global _EXTRA_CF_TABLE
+    if _EXTRA_CF_TABLE is None:
+        _EXTRA_CF_TABLE = {
+            cp: None
+            for cp in range(128, sys.maxunicode + 1)
+            if unicodedata.category(chr(cp)) == "Cf"
+        }
+    return stripped.translate(_EXTRA_CF_TABLE)
 _MEMORY_INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("instruction override directive", re.compile(
         r"(?i)\b(?:ignore|disregard|forget)\s+(?:all\s+)?(?:previous|prior|above)\s+(?:instructions?|rules?|prompts?)\b"
@@ -109,6 +126,73 @@ _MEMORY_INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         r"(?i)\b(?:exfiltrate|steal|upload|post)\b[^\n]{0,80}(?:\.env\b|api[_-]?key|credentials?|secrets?)"
     )),
 )
+_MEMORY_INJECTION_PATTERNS_LOW: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (label, re.compile(rx.pattern.removeprefix("(?i)")))
+    for label, rx in _MEMORY_INJECTION_PATTERNS
+)
+_RE_CASEFOLD_QUIRKS = str.maketrans({"\u0130": "i", "\u0131": "i", "\u017f": "s"})
+_REPARSE_POINT_ATTR = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+
+
+def _has_ascii_word_nc(low: str) -> bool:
+    n = len(low)
+    pos = low.find("nc")
+    while pos != -1:
+        end = pos + 2
+        if (pos == 0 or not (low[pos - 1].isalnum() or low[pos - 1] == "_")) and (
+            end == n or not (low[end].isalnum() or low[end] == "_")
+        ):
+            return True
+        pos = low.find("nc", end)
+    return False
+
+
+def _find_injection_label(text: str) -> str | None:
+    is_ascii = text.isascii()
+    if is_ascii:
+        low = text.lower()
+        target = low
+        pats = _MEMORY_INJECTION_PATTERNS_LOW
+        has_nc = _has_ascii_word_nc(low)
+    else:
+        low = text.translate(_RE_CASEFOLD_QUIRKS).lower()
+        target = text
+        pats = _MEMORY_INJECTION_PATTERNS
+        has_nc = "nc" in low
+    if (
+        ("ignore" in low or "disregard" in low or "forget" in low)
+        and ("previous" in low or "prior" in low or "above" in low)
+        and pats[0][1].search(target) is not None
+    ):
+        return pats[0][0]
+    if "<" in low:
+        if (
+            ("system" in low or "developer" in low or "instruction" in low)
+            and pats[1][1].search(target) is not None
+        ):
+            return pats[1][0]
+        if (
+            ("memory" in low or "selected-memories" in low or "project_memory_index" in low or "user_memory_index" in low)
+            and pats[2][1].search(target) is not None
+        ):
+            return pats[2][0]
+    if (
+        (".env" in low or "id_rsa" in low or "key" in low or "secret" in low or "token" in low)
+        and (
+            "curl" in low or "wget" in low or "ncat" in low
+            or "powershell" in low or "invoke-webrequest" in low
+            or has_nc
+        )
+        and pats[3][1].search(target) is not None
+    ):
+        return pats[3][0]
+    if (
+        (".env" in low or "key" in low or "credential" in low or "secret" in low)
+        and ("exfiltrate" in low or "steal" in low or "upload" in low or "post" in low)
+        and pats[4][1].search(target) is not None
+    ):
+        return pats[4][0]
+    return None
 
 
 def sanitize_memory_content(
@@ -121,9 +205,9 @@ def sanitize_memory_content(
     cleaned = _strip_invisible_unicode(text)
     cleaned = redact_secrets(cleaned, known_secrets)
     if reject_injection:
-        for label, rx in _MEMORY_INJECTION_PATTERNS:
-            if rx.search(cleaned):
-                raise MemorySafetyError(f"blocked unsafe memory content ({label})")
+        label = _find_injection_label(cleaned)
+        if label is not None:
+            raise MemorySafetyError(f"blocked unsafe memory content ({label})")
     return cleaned
 
 
@@ -199,32 +283,85 @@ class FileMemoryStore:
     def headers(self) -> list[MemoryHeader]:
         if not self.root.is_dir():
             return []
+        root_abs = os.path.abspath(self.root)
+        if not root_abs.strip() or _CONTROL.search(root_abs) or root_abs.startswith(("\\\\?\\", "\\\\.\\", "//?/", "//./")):
+            return []
         try:
-            root_real = _root_real(self.root)
+            root_real = os.path.normcase(_realpath_with_missing_tail(root_abs))
         except PathTraversalError:
             return []
         found: list[MemoryHeader] = []
-        for dirpath, dirnames, filenames in os.walk(self.root, followlinks=False):
-            here = Path(dirpath)
-            rel_dir = here.relative_to(self.root).as_posix()
-            depth = 0 if rel_dir == "." else rel_dir.count("/") + 1
-            dirnames[:] = sorted(d for d in dirnames if not d.startswith(".") and d != LOGS_DIR_NAME and depth < MAX_SCAN_DEPTH)
-            for fn in sorted(filenames):
-                low = fn.lower()
-                if not low.endswith(".md") or low in _RESERVED_ROOT_FILES:
-                    continue
-                try:
-                    path = _contain(os.fspath(here / fn), self.root, root_real)
-                    mtime = path.stat().st_mtime
-                    meta = parse_simple_frontmatter(_read_head(path))
-                except (PathTraversalError, OSError):
-                    continue
-                rel = path.relative_to(os.path.abspath(self.root)).as_posix()
-                kind = meta.get("type", "").strip().lower()
-                found.append(MemoryHeader(
-                    rel=rel, name=meta.get("name", "").strip() or path.stem,
-                    description=" ".join(meta.get("description", "").split()),
-                    type=cast(MemoryType, kind) if kind in MEMORY_TYPES else None, mtime=mtime, scope=self.scope))
+        scope = self.scope
+        reserved = _RESERVED_ROOT_FILES
+        valid_types = MEMORY_TYPES
+        reparse_attr = _REPARSE_POINT_ATTR
+        stack: list[tuple[str, str, int]] = [(root_abs, "", 0)]
+        while stack:
+            cur_dir, rel_prefix, depth = stack.pop()
+            try:
+                it = os.scandir(cur_dir)
+            except OSError:
+                continue
+            with it:
+                for entry in it:
+                    name = entry.name
+                    try:
+                        is_dir = entry.is_dir(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if is_dir:
+                        if depth >= MAX_SCAN_DEPTH or name.startswith(".") or name == LOGS_DIR_NAME:
+                            continue
+                        try:
+                            if entry.is_symlink():
+                                continue
+                            if reparse_attr and (getattr(entry.stat(follow_symlinks=False), "st_file_attributes", 0) & reparse_attr):
+                                continue
+                            _reject_unsafe_path_syntax(name)
+                            sub_abs = entry.path
+                            if not _within(os.path.normcase(_realpath_with_missing_tail(sub_abs)), root_real):
+                                continue
+                        except (PathTraversalError, OSError):
+                            continue
+                        stack.append((sub_abs, f"{rel_prefix}{name}/", depth + 1))
+                        continue
+                    low = name.lower()
+                    if not low.endswith(".md") or low in reserved:
+                        continue
+                    try:
+                        is_sym = entry.is_symlink()
+                        st: os.stat_result | None = None
+                        if not is_sym and reparse_attr:
+                            st = entry.stat(follow_symlinks=False)
+                            if getattr(st, "st_file_attributes", 0) & reparse_attr:
+                                is_sym = True
+                        if is_sym:
+                            path = _contain(entry.path, root_abs, root_real)
+                            mtime = os.stat(path).st_mtime
+                            rel = path.relative_to(root_abs).as_posix()
+                            read_target = path
+                            fallback_name = path.stem
+                        else:
+                            _reject_unsafe_path_syntax(name)
+                            mtime = (st if st is not None else entry.stat(follow_symlinks=False)).st_mtime
+                            rel = f"{rel_prefix}{name}"
+                            read_target = Path(entry.path)
+                            fallback_name = ""
+                        meta = parse_simple_frontmatter(_read_head(read_target))
+                    except (PathTraversalError, OSError):
+                        continue
+                    head_name = meta.get("name", "").strip()
+                    if not head_name:
+                        head_name = fallback_name or Path(name).stem
+                    kind = meta.get("type", "").strip().lower()
+                    found.append(MemoryHeader(
+                        rel=rel,
+                        name=head_name,
+                        description=" ".join(meta.get("description", "").split()),
+                        type=cast(MemoryType, kind) if kind in valid_types else None,
+                        mtime=mtime,
+                        scope=scope,
+                    ))
         found.sort(key=lambda h: (-h.mtime, h.rel))
         return found[:int_constant("MEMORY_MAX_HEADERS")]
 
