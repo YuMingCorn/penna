@@ -35,7 +35,7 @@ _STOP_LABELS = {
 }
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ThinkingItem:
     id: str
     text: str
@@ -44,14 +44,14 @@ class ThinkingItem:
     duration_s: float
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class TextItem:
     id: str
     text: str
     done: bool
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ToolItem:
     id: str
     call_id: str
@@ -65,7 +65,7 @@ class ToolItem:
     coalesced: tuple[ToolItem, ...] = ()
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class NestedAgentItem:
     id: str
     name: str
@@ -79,7 +79,7 @@ class NestedAgentItem:
     result: str
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class NoticeItem:
     id: str
     kind: NoticeKind
@@ -90,7 +90,7 @@ class NoticeItem:
 TimelineItem = ThinkingItem | TextItem | ToolItem | NestedAgentItem | NoticeItem
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class TimelineSnapshot:
     items: tuple[TimelineItem, ...]
     version: int

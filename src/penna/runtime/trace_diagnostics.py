@@ -223,7 +223,7 @@ def resolve_run_dir(path: Path | str) -> Path:
     raise FileNotFoundError(f"trace run directory missing events.jsonl: {path}")
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ModelCallRecord:
     seq: int
     ts: float
@@ -252,7 +252,7 @@ class ModelCallRecord:
         return asdict(self)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ToolResultRecord:
     seq: int
     ts: float
@@ -270,7 +270,7 @@ class ToolResultRecord:
         return asdict(self)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class TimelineEvent:
     seq: int
     ts: float
@@ -286,7 +286,7 @@ class TimelineEvent:
         return asdict(self)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ResourceAnomaly:
     seq: int
     ts: float
@@ -301,7 +301,7 @@ class ResourceAnomaly:
         return asdict(self)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class AgentSummary:
     agent: str
     parent_agent: str
@@ -323,7 +323,7 @@ class AgentSummary:
         return asdict(self)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class TraceRun:
     root: str
     run_id: str
@@ -391,7 +391,7 @@ class TraceRun:
         return data
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class CacheBustCause:
     kind: str
     detail: str
@@ -404,7 +404,7 @@ class CacheBustCause:
         return asdict(self)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class CacheTurnEntry:
     seq: int
     agent: str
@@ -428,7 +428,7 @@ class CacheTurnEntry:
         return asdict(self)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class CacheAttributionReport:
     run_id: str
     root: str
@@ -444,7 +444,7 @@ class CacheAttributionReport:
         return asdict(self)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class FieldDiff:
     field: str
     run_a: Any
@@ -455,7 +455,7 @@ class FieldDiff:
         return asdict(self)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class TraceDiffReport:
     run_a_id: str
     run_b_id: str
@@ -719,7 +719,7 @@ def _build_agent_summaries(
     return tuple(summaries)
 
 
-@dataclass
+@dataclass(slots=True)
 class _TraceAccumulator:
     agent_order: list[str] = field(default_factory=list)
     links: dict[str, tuple[str, str]] = field(default_factory=dict)
