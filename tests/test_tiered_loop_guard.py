@@ -32,7 +32,6 @@ from penna.context.config import (
 from penna.context.session import Session
 from penna.model.client import OpenAIModel
 from penna.model.pool import ModelNodeConfig, ModelPool
-from penna.runtime import events as ev
 from penna.runtime.core.loop import query
 from penna.runtime.core.loop_guard import (
     LoopGuard,
@@ -45,7 +44,9 @@ from penna.runtime.core.loop_guard import (
 )
 from penna.tools.base import ToolContext
 from penna.tools.bash import JobManager
-from penna.tools.files import READ_DEDUP_PREFIX, _read
+from penna.tools.files_read import READ_DEDUP_PREFIX
+from penna.tools.files_read import read_file as _read
+from penna.utils import events as ev
 from tests.agent_factory import make_agent
 
 

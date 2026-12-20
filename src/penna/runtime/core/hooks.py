@@ -79,13 +79,13 @@ from penna.config.defaults import int_constant
 from penna.context.config import ChildEnv, scrub_error_text
 from penna.model.client import repair_tool_json
 from penna.model.structured import OutputSchema, call_stream, extract_structured_json
-from penna.runtime import events as ev
 from penna.runtime.limits import bounded_gather
-from penna.tools.shell import ProcessTree, collect, decode
 from penna.trace.recorder import judge_scope, traced_when_in_judge_scope
+from penna.utils import events as ev
 from penna.utils.humanize import fmt_bytes
 from penna.utils.json_text import loads_untrusted
 from penna.utils.sandbox import SandboxPolicy, spawn_sandboxed_shell
+from penna.utils.shell import ProcessTree, collect, decode
 
 HookEvent = Literal["before_tool", "after_tool", "after_edit", "on_stop", "on_error", "on_permission_denied",
                     "session_start", "session_end", "user_prompt_submit", "subagent_start", "subagent_stop",

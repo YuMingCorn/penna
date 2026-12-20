@@ -29,8 +29,8 @@ from penna.context.config import Config  # noqa: E402
 from penna.context.project import ProjectContext  # noqa: E402
 from penna.context.session import Session  # noqa: E402
 from penna.permission.engine import PermissionEngine  # noqa: E402
-from penna.runtime import events as ev  # noqa: E402
 from penna.tools.base import Tool, obj  # noqa: E402
+from penna.utils import events as ev  # noqa: E402
 from tests.agent_factory import make_agent  # noqa: E402
 
 SAFETY = 8.0   # 修復若失效，卡住的地方最多等這麼久就放行，讓測試失敗而不是掛住

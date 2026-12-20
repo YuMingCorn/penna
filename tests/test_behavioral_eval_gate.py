@@ -17,9 +17,9 @@ import pytest
 
 from penna.context.compact import CompactionConfig, is_cleared
 from penna.context.session import Session
-from penna.runtime import events as ev
 from penna.runtime.core.loop import query
 from penna.tools.base import Tool, ToolOutput, obj
+from penna.utils import events as ev
 from tests.agent_factory import make_agent
 from tests.fake import FakeModel, call, text
 

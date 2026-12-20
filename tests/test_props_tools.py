@@ -8,9 +8,10 @@ from pathlib import Path
 from hypothesis import HealthCheck, assume, example, given, settings
 from hypothesis import strategies as st
 
-from penna.tools import files
 from penna.tools.base import ToolContext, is_secret_env_name
 from penna.tools.bash import JobManager
+from penna.tools.files_edit import edit_file
+from penna.tools.files_read import read_file
 
 PROP = settings(max_examples=50, deadline=None, derandomize=True, database=None,
                 suppress_health_check=[HealthCheck.function_scoped_fixture, HealthCheck.too_slow])
@@ -56,7 +57,7 @@ def test_listing_a_directory_puts_folders_first_sorted_without_case_and_hides_se
         expected = [f"{n}/" for n in folders] + plain
         got, offset = [], 1
         for _ in range(len(expected) + 2):
-            out = files._read({"file_path": ".", "offset": offset, "limit": limit}, ctx)
+            out = read_file({"file_path": ".", "offset": offset, "limit": limit}, ctx)
             if not expected:
                 assert out == "(empty directory)"
                 return
@@ -94,7 +95,7 @@ def test_edit_keeps_the_files_line_endings_for_old_and_new_text_written_in_eithe
     expected = file_eol.join(lines[:first] + new.split("\n") + lines[last:]) + (file_eol if final_eol else "")
     with workspace() as (root, ctx):
         (root / "a.md").write_bytes(text.encode("utf-8"))
-        result = files._edit({"file_path": "a.md", "old_string": old, "new_string": new}, ctx)
+        result = edit_file({"file_path": "a.md", "old_string": old, "new_string": new}, ctx)
         after = (root / "a.md").read_bytes().decode("utf-8")
     assert result.startswith("Edited a.md (1 replacement(s))") and after == expected
 

@@ -44,7 +44,7 @@ from penna.context.memory.store import (
     store_topic_rel,
     write_memory_checked,
 )
-from penna.runtime import events as ev
+from penna.utils import events as ev
 from penna.utils.file_lock import file_lock
 
 

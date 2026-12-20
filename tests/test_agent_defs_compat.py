@@ -9,11 +9,11 @@ import pytest
 
 from penna.context import plugins
 from penna.context.frontmatter import AGENT_FOREIGN_KNOWN_FIELDS, AGENT_KNOWN_FIELDS
-from penna.runtime import events as ev
 from penna.runtime.agent import defs as agent_defs
 from penna.runtime.subagent.runner import agent_tool
 from penna.tools import default_tools
 from penna.tools.base import ToolContext
+from penna.utils import events as ev
 
 from .agent_factory import make_agent
 from .fake import FakeModel, text

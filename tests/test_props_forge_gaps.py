@@ -17,11 +17,11 @@ from hypothesis import strategies as st
 from penna.context.compact import clear_old_tool_outputs, select_recent_tail
 from penna.context.memory.store import INDEX_NAME, FileMemoryStore, sync_index
 from penna.context.session import INTERRUPTED
-from penna.runtime import events as ev
 from penna.runtime.core.executor import StreamingToolExecutor
 from penna.runtime.core.loop import query
 from penna.tools.base import Tool, ToolContext, ToolOutput, obj
 from penna.tools.tasks import task_tools
+from penna.utils import events as ev
 
 from .agent_factory import make_agent
 from .fake import FakeModel, call, text

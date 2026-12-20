@@ -3,7 +3,7 @@ without depending on that file (a deleted test file must not break an importer).
 
 from __future__ import annotations
 
-from penna.tools.shell import current_shell
+from penna.utils.shell import current_shell
 
 
 def shell_command(*argv: str) -> str:

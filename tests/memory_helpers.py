@@ -16,7 +16,7 @@ from penna.context.memory.store import (
     Scope,
 )
 from penna.model.pool import ModelPool
-from penna.runtime import events as ev
+from penna.utils import events as ev
 
 
 class _NoPick:

@@ -7,12 +7,12 @@ import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
-from penna.runtime import events as ev
 from penna.runtime.core.loop import query
 from penna.task.store import TaskStore
 from penna.tools.base import ToolContext
 from penna.tools.bash import JobManager
 from penna.tools.tasks import task_tools
+from penna.utils import events as ev
 
 from .agent_factory import make_agent
 from .fake import FakeModel, call, text

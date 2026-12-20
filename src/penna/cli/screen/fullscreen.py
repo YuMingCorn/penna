@@ -118,7 +118,7 @@ if TYPE_CHECKING:
     from penna.cli.ask_form import QuestionForm
     from penna.cli.bootstrap import BootstrapState
     from penna.cli.input_layer import Choice
-    from penna.runtime import events as ev
+    from penna.utils import events as ev
 
 _NO_FIELD = ConditionalContainer(Window(), filter=Never())
 

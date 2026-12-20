@@ -11,7 +11,7 @@ from hypothesis import strategies as st
 
 from penna.model.client import OpenAIModel
 from penna.model.repetition import RepetitionConfig
-from penna.runtime import events as ev
+from penna.utils import events as ev
 
 PROPS = settings(max_examples=40, deadline=None, derandomize=True, database=None,
                  suppress_health_check=[HealthCheck.function_scoped_fixture, HealthCheck.too_slow])

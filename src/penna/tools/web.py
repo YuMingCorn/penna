@@ -9,7 +9,7 @@ from urllib.parse import urlparse
 from penna import __version__
 from penna.config.defaults import int_constant
 from penna.tools.base import Tool, ToolContext, ToolOutput, obj, truncate
-from penna.tools.documents import looks_binary
+from penna.utils.documents import looks_binary
 
 if TYPE_CHECKING:
     import httpx

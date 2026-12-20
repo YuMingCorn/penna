@@ -54,7 +54,6 @@ from penna.permission.checkpoint import (
     Checkpoint,
     CheckpointManager,
 )
-from penna.runtime import events as ev
 from penna.runtime.core.executor import CallBreaker, CallKey
 from penna.runtime.subagent.registry import (
     DONE,
@@ -70,6 +69,7 @@ from penna.runtime.subagent.registry import (
 from penna.runtime.usage import UsageTracker
 from penna.task.store import STATUSES, TERMINAL_STATUSES, TaskError, TaskStore
 from penna.tools.bash import MONITOR_LINE_CHARS, Job, JobManager, Monitor
+from penna.utils import events as ev
 from penna.utils.stream_flags import without_runaway_cap
 
 PROPS = settings(

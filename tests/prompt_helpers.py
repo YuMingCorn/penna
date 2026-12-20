@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from penna.context.prompt import system_blocks
-from penna.tools.shell import Shell
+from penna.utils.shell import Shell
 
 
 def build_system_prompt(workdir: Path, mode: str, extra: str = "", shell: Shell | None = None,

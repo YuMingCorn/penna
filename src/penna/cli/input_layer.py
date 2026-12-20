@@ -39,7 +39,7 @@ from penna.cli.keymap import (
 )
 from penna.cli.steering import InputGuard, SteerInput
 from penna.cli.tui_state import Choice
-from penna.runtime import events as ev
+from penna.utils import events as ev
 
 CHOICE_PLACEHOLDER = "(type something)"
 CHOICE_HINT = "↑↓ 選擇 · Enter 確認 · Esc 取消"

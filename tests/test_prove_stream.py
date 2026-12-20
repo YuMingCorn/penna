@@ -7,7 +7,7 @@ import httpx
 import pytest
 
 from penna.model.client import OpenAIModel
-from penna.runtime import events as ev
+from penna.utils import events as ev
 
 THREE_CUT_BODY_STRIDE = 7
 

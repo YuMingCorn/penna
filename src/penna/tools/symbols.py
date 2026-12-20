@@ -14,8 +14,8 @@ from typing import Any
 from penna.tools.base import Tool, ToolContext, obj, resolve_path
 from penna.tools.base import async_handler as _async
 from penna.tools.base import rel_path as _rel
-from penna.tools.documents import MAX_TEXT_FILE_BYTES
 from penna.tools.files import denied_reads
+from penna.utils.documents import MAX_TEXT_FILE_BYTES
 
 SKIP_DIRS: frozenset[str] = frozenset({
     ".git",

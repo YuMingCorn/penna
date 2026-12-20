@@ -9,7 +9,7 @@ from rich.text import Text
 
 from penna.cli.keymap import delete_selection, field_fragments, paste_as_one_line
 from penna.cli.theme import current_theme
-from penna.runtime import events as ev
+from penna.utils import events as ev
 
 Fragments = list[tuple[str, str]]
 

@@ -18,7 +18,6 @@ from penna.context.session import Session
 from penna.model.classifier import PermissionClassifier
 from penna.model.pool import ModelNodeConfig, ModelPool, RoleRouting
 from penna.permission.engine import PermissionEngine
-from penna.runtime import events as ev
 from penna.runtime.core.executor import PermissionResult
 from penna.runtime.core.loop import query
 from penna.runtime.core.loop_guard import LoopGuard, LoopGuardConfig
@@ -26,6 +25,7 @@ from penna.task.store import TaskStore
 from penna.tools.base import Tool, ToolContext, ToolOutput, obj
 from penna.tools.files import file_tools
 from penna.tools.tasks import task_reminder_hook
+from penna.utils import events as ev
 
 from .agent_factory import add_hook, make_agent
 from .fake import FakeModel, call, text

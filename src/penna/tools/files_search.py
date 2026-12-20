@@ -20,7 +20,7 @@ from penna.tools.base import (
     validate_path_input,
 )
 from penna.tools.base import rel_path as _rel
-from penna.tools.documents import MAX_TEXT_FILE_BYTES, looks_binary
+from penna.utils.documents import MAX_TEXT_FILE_BYTES, looks_binary
 
 PRUNE_DIRS = frozenset({".git", ".hg", ".svn", ".bzr", ".jj", ".sl", ".venv", "venv", "node_modules", "__pycache__", ".mypy_cache",
                         ".pytest_cache", ".ruff_cache", ".tox", ".hypothesis", ".idea", ".eggs"})

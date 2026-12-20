@@ -44,7 +44,7 @@ from penna.permission.engine import CheckScope, PermissionEngine
 from penna.task.store import TaskError, TaskStore, is_delegated_child
 from penna.tools import default_tools
 from penna.tools.base import Tool, ToolContext, ToolRegistry
-from penna.tools.files import _write
+from penna.tools.files_edit import write_file as _write
 
 _FAST = h_settings(max_examples=40, deadline=None, suppress_health_check=[HealthCheck.too_slow])
 
@@ -350,7 +350,7 @@ def test_prop_memory_extractor_zero_tools_scope_isolation_and_idempotency(projec
 
         class _ZeroToolModel:
             async def stream(self, messages, tools):
-                from penna.runtime import events as ev
+                from penna.utils import events as ev
                 seen_tools.append(list(tools))
                 yield ev.TextDelta(text=json.dumps(payload))
 

@@ -20,19 +20,14 @@ from penna.tools.base import (
     resolve_path,
     validate_path_input,
 )
-from penna.tools.documents import (
-    MAX_TEXT_FILE_BYTES,
-    DocumentError,
-    decode_text,
-    document_lines,
-    looks_binary,
-)
+from penna.tools.documents import DocumentError, document_lines
 from penna.tools.images import (
     extension_note,
     load_image,
     oversize_message,
     sniff_image_file,
 )
+from penna.utils.documents import MAX_TEXT_FILE_BYTES, decode_text, looks_binary
 
 _UTF32_BOMS = (b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")
 _CLEARED_PREFIXES = ("[舊的工具輸出已清除", "<context-pointer")

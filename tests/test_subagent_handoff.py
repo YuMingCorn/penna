@@ -10,7 +10,6 @@ import pytest
 
 from penna.context.memory.store import FileMemoryStore, load_consolidation_state
 from penna.context.session import Session
-from penna.runtime import events as ev
 from penna.runtime.agent.agent import Agent, RunConfig, RuntimeServices
 from penna.runtime.core.loop import _background_task_text, query
 from penna.runtime.subagent.runner import (
@@ -20,6 +19,7 @@ from penna.runtime.subagent.runner import (
 )
 from penna.tools import default_tools
 from penna.tools.base import Tool, ToolContext, obj
+from penna.utils import events as ev
 
 from .agent_factory import make_agent
 from .fake import FakeModel, call, text

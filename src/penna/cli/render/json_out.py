@@ -7,7 +7,7 @@ from collections.abc import Callable
 from typing import Any
 
 from penna.cli.render.primitives import STOP_LABELS
-from penna.runtime import events as ev
+from penna.utils import events as ev
 
 
 class JsonOutput:

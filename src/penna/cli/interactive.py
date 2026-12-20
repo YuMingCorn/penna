@@ -49,9 +49,9 @@ from penna.runtime.subagent.registry import (
     QUEUED,
     RUNNING,
 )
-from penna.tools.shell import current_shell
 from penna.utils import events as ev
 from penna.utils.redact import redact
+from penna.utils.shell import current_shell
 
 if TYPE_CHECKING:
     from penna.cli.bootstrap import BootstrapState

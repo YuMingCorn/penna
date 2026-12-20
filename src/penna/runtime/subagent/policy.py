@@ -20,8 +20,8 @@ from penna.tools.base import ToolOutput
 from penna.utils.pricing import format_cost_usd
 
 if TYPE_CHECKING:
-    from penna.runtime import events as ev
     from penna.runtime.agent.agent import Agent
+    from penna.utils import events as ev
 
 EXCLUDED_TOOLS: frozenset[str] = frozenset({"Agent", "MergeWorktree"})
 TRUE_STRINGS: frozenset[str] = frozenset({"1", "true", "yes", "on"})

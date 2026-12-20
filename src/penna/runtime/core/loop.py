@@ -33,7 +33,6 @@ from penna.model.client import (
 from penna.model.dialect import WindowFact
 from penna.model.pool import NoModelConfiguredError
 from penna.model.structured import OutputSchema
-from penna.runtime import events as ev
 from penna.runtime.core.compaction import Tokens, compact_context
 from penna.runtime.core.executor import (
     CallBreaker,
@@ -57,6 +56,7 @@ from penna.trace.recorder import (
     trace_stream,
     traced,
 )
+from penna.utils import events as ev
 from penna.utils.async_ops import settle
 
 if TYPE_CHECKING:

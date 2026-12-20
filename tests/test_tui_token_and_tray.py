@@ -17,7 +17,6 @@ from penna.cli.panels.agent import (
     selectable_rows,
 )
 from penna.cli.render import fmt_k, status_line
-from penna.runtime import events as ev
 from penna.runtime.subagent.registry import (
     DONE,
     FAILED,
@@ -29,6 +28,7 @@ from penna.runtime.subagent.registry import (
     AgentRegistry,
     AgentRow,
 )
+from penna.utils import events as ev
 from penna.utils.humanize import fmt_tokens_si
 
 

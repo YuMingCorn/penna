@@ -87,7 +87,6 @@ from penna.context.user_file import (
 from penna.permission.bash_policy import _split_redirects, file_targets
 from penna.permission.engine import CheckScope, PermissionEngine, _file_deny_views
 from penna.permission.trust import TRUST_FILE_NAME, scan_workspace_risks
-from penna.runtime import events as ev
 from penna.runtime.agent.defs import (
     BUILTIN_NAMES,
     GENERAL,
@@ -96,8 +95,11 @@ from penna.runtime.agent.defs import (
     resolve_agent_type,
 )
 from penna.tools.base import Tool, ToolContext
-from penna.tools.files import _glob_split, _glob_target, file_tools
+from penna.tools.files import file_tools
+from penna.tools.files_search import glob_split as _glob_split
+from penna.tools.files_search import glob_target as _glob_target
 from penna.tools.web import html_to_text
+from penna.utils import events as ev
 
 PROPS = settings(
     max_examples=40,

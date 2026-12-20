@@ -11,7 +11,6 @@ from penna.config.defaults import float_constant
 from penna.model.client import unwrap_model_endpoint
 from penna.model.pool import NoModelConfiguredError
 from penna.permission.modes import MODES, never_asks
-from penna.runtime import events as ev
 from penna.runtime.agent.defs import (
     GENERAL,
     AgentDefs,
@@ -65,6 +64,7 @@ from penna.task.runner import TaskLimitError
 from penna.task.store import TaskError
 from penna.task.worktree import Worktree, WorktreeError, WorktreeManager
 from penna.tools.base import Tool, ToolContext, ToolOutput, obj
+from penna.utils import events as ev
 from penna.utils.pricing import estimate_cost_usd
 
 if TYPE_CHECKING:

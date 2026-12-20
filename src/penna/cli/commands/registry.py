@@ -21,8 +21,8 @@ from penna.context.config import (
 from penna.context.project import skill_command_message, skill_unmet, user_home
 from penna.context.settings import load_settings, settings_path_for_scope
 from penna.model.repetition import RepetitionConfig
-from penna.runtime import events as ev
 from penna.runtime.agent.defs import load_agent_defs
+from penna.utils import events as ev
 
 if TYPE_CHECKING:
     from penna.context.project import ProjectContext

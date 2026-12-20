@@ -27,7 +27,6 @@ from penna.cli.panels.agent import (
 from penna.cli.screen import COALESCED_TICK_S, FullScreen
 from penna.context.session import Session
 from penna.model.pool import ModelPool
-from penna.runtime import events as ev
 from penna.runtime.subagent.registry import (
     DONE,
     MAIN,
@@ -40,6 +39,7 @@ from penna.task.worktree import WorktreeManager
 from penna.tools import default_tools
 from penna.tools.base import ToolContext
 from penna.trace.recorder import Trace
+from penna.utils import events as ev
 
 from .agent_factory import make_agent
 from .fake import call, text

@@ -23,10 +23,10 @@ from penna.cli.acp import (
 )
 from penna.context.session import Session
 from penna.permission.engine import PermissionEngine
-from penna.runtime import events as ev
 from penna.runtime.agent.agent import Agent, RunConfig, RuntimeServices
 from penna.task.store import TaskStore
 from penna.tools import default_tools
+from penna.utils import events as ev
 from tests.fake import FakeModel, call, text
 
 

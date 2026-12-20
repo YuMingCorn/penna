@@ -39,7 +39,6 @@ from penna.cli.render import (
 from penna.cli.screen import HINTS, MAX_LINES, FullScreen, _Question
 from penna.cli.theme import current_theme
 from penna.cli.tui_state import AgentCard, Focus, ToolCard, cancel_running
-from penna.runtime import events as ev
 from penna.runtime.subagent.registry import (
     DONE,
     DONE_VISIBLE_S,
@@ -53,6 +52,7 @@ from penna.runtime.subagent.registry import (
 from penna.runtime.usage import UsageTracker
 from penna.tools.base import ToolContext
 from penna.tools.bash import JobManager, bash_tools
+from penna.utils import events as ev
 
 
 def _flat_text(frags: list[tuple[str, str]]) -> str:

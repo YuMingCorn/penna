@@ -6,9 +6,9 @@ from pathlib import Path
 import pytest
 
 from penna.context.session import Session
-from penna.runtime import events as ev
 from penna.runtime.core.loop import query
-from penna.tools import files, files_search
+from penna.tools import files_search
+from penna.utils import events as ev
 
 from .agent_factory import make_agent, scoped_engine
 from .fake import FakeModel, call, text
@@ -31,7 +31,7 @@ def tree(tmp_path: Path) -> Path:
 
 async def tool_result(workdir: Path, monkeypatch, use_ripgrep: bool, tool: str, args: dict, deny: list[str]) -> str:
     if not use_ripgrep:
-        monkeypatch.setattr(files.shutil, "which", lambda name: None)
+        monkeypatch.setattr(files_search.shutil, "which", lambda name: None)
     model = FakeModel(call(tool, args), text("done"))
     agent = make_agent(workdir, model, session=Session.create(workdir),
                        permissions=scoped_engine(workdir, "default", allow=[tool], deny=deny))
@@ -90,8 +90,8 @@ async def test_grep_does_not_hand_a_folder_with_protected_files_to_ripgrep(tree,
     def ripgrep_must_not_run(*_args, **_kwargs):
         raise AssertionError("ripgrep would search the protected files")
 
-    monkeypatch.setattr(files.shutil, "which", lambda name: "rg")
-    monkeypatch.setattr(files.subprocess, "run", ripgrep_must_not_run)
+    monkeypatch.setattr(files_search.shutil, "which", lambda name: "rg")
+    monkeypatch.setattr(files_search.subprocess, "run", ripgrep_must_not_run)
 
     out = await tool_result(tree, monkeypatch, True, "Grep", {"pattern": "API_KEY", "path": "."}, ["Read(secrets/**)"])
 
@@ -156,8 +156,8 @@ async def test_grep_passes_local_settings_exclude_globs_to_ripgrep(tree, monkeyp
         seen.extend(cmd)
         return _Done()
 
-    monkeypatch.setattr(files.shutil, "which", lambda name: "rg")
-    monkeypatch.setattr(files.subprocess, "run", fake_run)
+    monkeypatch.setattr(files_search.shutil, "which", lambda name: "rg")
+    monkeypatch.setattr(files_search.subprocess, "run", fake_run)
 
     out = await tool_result(tree, monkeypatch, True, "Grep", {"pattern": "API_KEY", "path": search_path, "glob": "*"}, [])
 

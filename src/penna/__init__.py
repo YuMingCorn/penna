@@ -2,7 +2,7 @@ __version__ = "0.8.0"
 
 __all__ = ["Agent", "Event", "OutputSchema", "PermissionResult", "__version__", "query"]
 
-_LAZY = {"Event": "runtime.events", "Agent": "runtime.agent", "OutputSchema": "model.structured",
+_LAZY = {"Event": "utils.events", "Agent": "runtime.agent", "OutputSchema": "model.structured",
          "PermissionResult": "runtime.loop", "query": "runtime.loop"}
 
 

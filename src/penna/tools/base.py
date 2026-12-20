@@ -1,16 +1,16 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 from penna.config.defaults import float_constant, int_constant
 from penna.config.primitives import ChildEnv
 from penna.tools.images import ImageAttachment
-from penna.utils.path_safety import async_handler as _path_async_handler
 from penna.utils.path_safety import expand_home as expand_home
 from penna.utils.path_safety import is_secret_env_name as is_secret_env_name
 from penna.utils.path_safety import rel_path as rel_path
@@ -21,9 +21,17 @@ if TYPE_CHECKING:
     from penna.runtime.agent.agent import Agent
     from penna.utils.sandbox import SandboxPolicy
 
-    def async_handler(fn: Callable[[dict[str, Any], ToolContext], str | ToolOutput]) -> Runner: ...
-else:
-    async_handler = _path_async_handler
+_Args = TypeVar("_Args")
+_Ctx = TypeVar("_Ctx")
+_Res = TypeVar("_Res")
+
+
+def async_handler(fn: Callable[[_Args, _Ctx], _Res]) -> Callable[[_Args, _Ctx], Awaitable[_Res]]:
+    async def run(args: _Args, ctx: _Ctx) -> _Res:
+        return await asyncio.to_thread(fn, args, ctx)
+
+    setattr(run, "sync_fn", fn)
+    return run
 
 MCP_TOOL_PREFIX = "mcp__"
 RENDER_ARG_CHARS = 80

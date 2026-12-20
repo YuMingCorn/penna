@@ -8,7 +8,7 @@ import asyncio
 import httpx
 
 from penna.model.pool import ModelNodeConfig, ModelPool, RoleRouting
-from penna.runtime import events as ev
+from penna.utils import events as ev
 
 
 class Node:

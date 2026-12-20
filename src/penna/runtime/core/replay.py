@@ -575,7 +575,7 @@ def generate_pytest_fixture(
         "",
         "import pytest",
         "",
-        "from penna.runtime import events as ev",
+        "from penna.utils import events as ev",
         "from penna.runtime.core.loop import query",
         "from penna.tools.base import Tool, ToolOutput, obj",
         "from tests.agent_factory import make_agent",

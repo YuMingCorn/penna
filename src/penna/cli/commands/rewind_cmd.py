@@ -16,7 +16,7 @@ from penna.cli.commands.registry import (
 from penna.cli.render import data_table, section
 from penna.cli.tui_state import Choice
 from penna.permission.checkpoint import GIT_FAILED, NOT_GIT, CheckpointManager
-from penna.runtime import events as ev
+from penna.utils import events as ev
 
 if TYPE_CHECKING:
     from penna.context.session import Session

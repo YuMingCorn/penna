@@ -19,8 +19,8 @@ from penna.cli.commands import App, cmd_clear
 from penna.cli.screen import FullScreen
 from penna.cli.theme import current_theme, set_theme
 from penna.context.session import Session
-from penna.runtime import events as ev
 from penna.runtime.agent.agent import Agent, RunConfig
+from penna.utils import events as ev
 
 
 def _read_jsonl(path: Path) -> list[dict[str, Any]]:

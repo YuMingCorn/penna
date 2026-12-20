@@ -71,10 +71,10 @@ from penna.permission.trust import (
 )
 from penna.runtime.core.compaction import compact_now
 from penna.runtime.core.loop import ERROR_NOTE, INTERRUPTED_NOTE
-from penna.runtime.events import stream_text
 from penna.runtime.subagent.registry import MAIN
-from penna.tools.shell import current_shell
 from penna.trace.export import export_trace
+from penna.utils.events import stream_text
+from penna.utils.shell import current_shell
 
 
 def print_help(console: Console) -> None:

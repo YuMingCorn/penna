@@ -36,9 +36,9 @@ from penna.context.memory.store import FileMemoryStore, rehash_store
 from penna.context.precompute import Sidecar, SidecarState, prefix_hash, text_hash
 from penna.context.project import ProjectContext
 from penna.context.session import Session
-from penna.runtime import events as ev
 from penna.task.store import TaskStore
 from penna.trace.recorder import Trace
+from penna.utils import events as ev
 from tests.agent_factory import make_agent, scoped_engine
 from tests.fake import FakeModel
 from tests.helpers.commands import Cfg, out

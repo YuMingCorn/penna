@@ -48,9 +48,9 @@ from penna.runtime.core.hooks import (
     decision_outcome,
 )
 from penna.runtime.core.loop import query
-from penna.runtime.events import StreamDone, TextDelta
 from penna.tools.base import Tool, ToolContext, ToolOutput
 from penna.trace.recorder import traced
+from penna.utils.events import StreamDone, TextDelta
 
 SAMPLE_SCHEMA: dict[str, Any] = {
     "$schema": "https://json-schema.org/draft/2020-12/schema",

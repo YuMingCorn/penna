@@ -18,7 +18,7 @@ from collections.abc import Set as AbstractSet
 from functools import lru_cache
 from pathlib import Path
 
-from penna.tools.shell import current_shell
+from penna.utils.shell import current_shell
 
 IS_WINDOWS = sys.platform == "win32"
 _CACHED_TEXT_MAX_CHARS = 4096

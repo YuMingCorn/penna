@@ -14,10 +14,10 @@ import pytest
 from penna.context.memory.store import FileMemoryStore
 from penna.model.classifier import SYSTEM, ClassifierFacts, PermissionClassifier
 from penna.permission.engine import CheckScope, PermissionEngine
-from penna.runtime.events import StreamDone, TextDelta
 from penna.tools import default_tools
 from penna.tools.base import Tool, ToolContext
 from penna.tools.files import looks_binary
+from penna.utils.events import StreamDone, TextDelta
 
 
 class _RecordingClassifier:

@@ -19,7 +19,7 @@ from penna.cli.render import (
     thinking_text,
 )
 from penna.cli.tui_state import AgentCard, ThinkingCard, ToolCard
-from penna.runtime import events as ev
+from penna.utils import events as ev
 
 
 class _EncodedStringIO(io.StringIO):

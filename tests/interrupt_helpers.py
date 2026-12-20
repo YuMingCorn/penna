@@ -12,8 +12,8 @@ from pathlib import Path
 from typing import Any
 
 from penna.context.session import Session
-from penna.runtime import events as ev
 from penna.tools.base import Tool, obj
+from penna.utils import events as ev
 
 SETTLE_SECONDS = 1.0
 

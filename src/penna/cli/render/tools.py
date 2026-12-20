@@ -17,9 +17,9 @@ from penna.cli.render.primitives import UNPARSEABLE_ARGS_LABEL, fmt_n, glyph, sa
 from penna.cli.theme import current_theme
 from penna.cli.tui_state import ToolCard, ToolMeta
 from penna.config.defaults import int_constant
-from penna.runtime import events as ev
 from penna.tools.ask_user import call_headers, result_summary
 from penna.tools.files import preview_file_change
+from penna.utils import events as ev
 
 _STYLE_EDIT = ("#a855f7", "bold #d8b4fe")
 _STYLE_EXEC = ("#f59e0b", "bold #fde047")

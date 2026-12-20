@@ -20,8 +20,8 @@ from penna.context.settings import load_settings
 from penna.context.user_file import builtin_defaults, slot_for_setting
 from penna.model.providers.anthropic import AnthropicModel
 from penna.model.sampling import Sampling
-from penna.runtime import events as ev
 from penna.runtime.core.loop import query
+from penna.utils import events as ev
 from tests.agent_factory import make_agent
 from tests.fake import FakeModel, call
 from tests.helpers.state_and_config import make_app

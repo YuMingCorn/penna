@@ -11,7 +11,6 @@ from typing import Any
 import httpx
 import pytest
 
-from penna.runtime import events as ev
 from penna.runtime.core.loop import query
 from penna.task.store import TaskStore
 from penna.tools import ToolContext
@@ -20,6 +19,7 @@ from penna.tools.files import file_tools
 from penna.tools.schema import validate_args
 from penna.tools.tasks import task_tools
 from penna.tools.web import _web_fetch
+from penna.utils import events as ev
 from penna.utils import shell as shell_mod
 from penna.utils.redact import redact
 from tests.agent_factory import make_agent

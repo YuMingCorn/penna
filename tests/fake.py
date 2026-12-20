@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 
-from penna.runtime import events as ev
+from penna.utils import events as ev
 
 
 def text(s: str) -> list[ev.Event]:

@@ -44,7 +44,6 @@ from penna.tools.mcp_oauth import (
     MCPOAuthError,
     OAuthTokenStore,
 )
-from penna.tools.shell import ProcessTree
 from penna.utils.async_ops import bounded_gather
 from penna.utils.json_text import loads_untrusted
 from penna.utils.redact import scrub_error_text
@@ -53,6 +52,7 @@ from penna.utils.sandbox import (
     SandboxPolicy,
     spawn_sandboxed_argv,
 )
+from penna.utils.shell import ProcessTree
 
 CLIENT_INFO = {"name": "penna", "version": __version__}
 _STREAM_LIMIT = 16 * 1024 * 1024  # tools/list 可能很長，預設 64KB 的行長上限不夠

@@ -23,7 +23,6 @@ from penna.context.memory.store import (
     write_memory_checked,
 )
 from penna.tools.base import ToolContext, resolve_path, validate_path_input
-from penna.tools.documents import BINARY_DOCUMENTS, document_suffix
 from penna.tools.files_read import (
     file_read_digests,
     memory_hash_conflict,
@@ -36,6 +35,7 @@ from penna.tools.files_read import (
     stale_read,
     too_large,
 )
+from penna.utils.documents import BINARY_DOCUMENTS, document_suffix
 from penna.utils.temp_files import write_atomic
 
 SYNTAX_CHECK_MAX_CHARS = 100_000

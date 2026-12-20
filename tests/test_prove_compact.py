@@ -15,8 +15,8 @@ from penna.context.compact import (
     shrink_for_summary,
 )
 from penna.context.session import Session
-from penna.runtime import events as ev
 from penna.runtime.core.compaction import Tokens, compact_context
+from penna.utils import events as ev
 
 from .agent_factory import make_agent
 

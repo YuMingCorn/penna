@@ -76,13 +76,13 @@ if TYPE_CHECKING:
     from penna.context.session import Session
     from penna.model.client import ModelClient
     from penna.permission.checkpoint import CheckpointManager
-    from penna.runtime import events as ev
     from penna.runtime.agent.defs import AgentDefs
     from penna.task.store import TaskStore
     from penna.task.worktree import WorktreeManager
     from penna.tools.base import Tool
     from penna.tools.browser import BrowserSession
     from penna.tools.mcp import MCPManager
+    from penna.utils import events as ev
     from penna.utils.sandbox import SandboxPolicy, SandboxStatus
     from penna.utils.sandbox_proxy import SandboxAllowlistProxy
 

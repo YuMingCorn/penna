@@ -1,12 +1,9 @@
 from __future__ import annotations
 
-import shutil
-import subprocess
 from functools import partial
 
 from penna.tools.base import Tool, obj
 from penna.tools.base import async_handler as _async
-from penna.tools.documents import looks_binary
 from penna.tools.files_edit import (
     DOCUMENT_WRITER_HINTS,
     EOL_SAMPLE_BYTES,
@@ -28,15 +25,14 @@ from penna.tools.files_search import (
     GREP_MODES,
     PRUNE_DIRS,
     denied_reads,
-    filter_rg_lines,
     glob_files,
     glob_regex,
-    glob_split,
     glob_target,
     grep_files,
     ignored_dirs,
     walk_files,
 )
+from penna.utils.documents import looks_binary
 
 __all__ = [
     "AGENT_RECORD_DIRS",
@@ -55,18 +51,8 @@ __all__ = [
     "looks_binary",
     "preview_file_change",
     "read_token_budget",
-    "shutil",
-    "subprocess",
     "walk_files",
 ]
-
-# Backward-compatible aliases for existing tests importing/accessing these helpers via penna.tools.files.
-_read = read_file
-_write = write_file
-_edit = edit_file
-_filter_rg_lines = filter_rg_lines
-_glob_split = glob_split
-_glob_target = glob_target
 
 
 def file_tools(edit_reindent: bool = True) -> list[Tool]:

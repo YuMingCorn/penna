@@ -7,8 +7,8 @@ from penna.model.client import unwrap_model_endpoint
 from penna.tools.base import ToolOutput
 
 if TYPE_CHECKING:
-    from penna.runtime import events as ev
     from penna.runtime.agent.agent import Agent
+    from penna.utils import events as ev
 
 Forward = Callable[[Any], Awaitable[None]]
 DriveFn = Callable[..., Awaitable["ev.Done | None"]]

@@ -10,9 +10,9 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from penna.runtime import events as ev
 from penna.runtime.subagent.transcript import SubagentTimeline, TimelineSnapshot
 from penna.runtime.usage import UsageTracker
+from penna.utils import events as ev
 from penna.utils.humanize import fmt_tokens_si
 
 DONE_VISIBLE_S = 10.0

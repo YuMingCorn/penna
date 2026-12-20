@@ -14,7 +14,6 @@ from penna.cli.render import Renderer
 from penna.cli.render.subagent import render_subagent_detail_lines
 from penna.config.defaults import int_constant
 from penna.context.session import Session
-from penna.runtime import events as ev
 from penna.runtime.agent.agent import Agent, RuntimeServices
 from penna.runtime.subagent.registry import DONE, RUNNING, AgentRegistry
 from penna.runtime.subagent.runner import _bg_tool_context
@@ -28,6 +27,7 @@ from penna.runtime.subagent.transcript import (
     ToolItem,
 )
 from penna.runtime.usage import UsageTracker
+from penna.utils import events as ev
 from tests.helpers.screen import dispatch_screen_key, dummy_screen
 
 

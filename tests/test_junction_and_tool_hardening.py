@@ -15,12 +15,13 @@ import pytest
 from penna.context.compact import estimate_tokens
 from penna.context.session import Session
 from penna.context.skills.install import install_skills, valid_skill_name
-from penna.runtime import events as ev
 from penna.runtime.core.loop import query
 from penna.tools import ToolContext, default_tools
 from penna.tools.bash import JobManager
-from penna.tools.files import _filter_rg_lines, walk_files
+from penna.tools.files_search import filter_rg_lines as _filter_rg_lines
+from penna.tools.files_search import walk_files
 from penna.tools.web import _web_fetch
+from penna.utils import events as ev
 from penna.utils.temp_files import write_atomic
 
 from .agent_factory import make_agent, scoped_engine
