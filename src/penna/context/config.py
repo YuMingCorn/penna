@@ -3,14 +3,13 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import json
-import math
 import os
 import re
 import shlex
 import sys
 from dataclasses import MISSING, dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Collection, Iterable, Literal, Mapping, NamedTuple, cast
+from typing import TYPE_CHECKING, Any, Callable, Collection, Iterable, Mapping, NamedTuple, cast
 from urllib.parse import urlsplit
 
 from ..config.defaults import float_constant, int_constant
@@ -43,8 +42,17 @@ from ..config.primitives import (
 )
 from ..config.sources import (ENV_SOURCES, JSON_SOURCES, DotenvFile, Resolved, effective_rank, SettingDef, SourceInputs,
                               resolve_settings)
-from ..config.spinner import SPINNER_PRESET_CHOICES, THINKING_VISUAL_CHOICES, validate_custom_frames
-from ..config.modes import normalize_mode
+from ..config.specs import (
+    CONFIG_FIELD as CONFIG_FIELD,
+    CONFIG_SPECS as CONFIG_SPECS,
+    SAMPLING_ENV_KEYS as SAMPLING_ENV_KEYS,
+    THEME_NAMES as THEME_NAMES,
+    THINKING_DISPLAY_CHOICES as THINKING_DISPLAY_CHOICES,
+    TRACE_DIR_CHOICES as TRACE_DIR_CHOICES,
+    ConfigSpec as ConfigSpec,
+    ConfigSpecKind as ConfigSpecKind,
+    mask_extra_body as mask_extra_body,
+)
 from ..utils.file_lock import file_lock
 from ..utils.gitroot import git_repo_root
 from ..utils.private_files import PRIVATE_DIR_MODE, create_private_text
@@ -229,10 +237,6 @@ def migrate_legacy_project_folders(workdir: Path | str, *, config_dir: Path | No
     return [n for n in notes if n]
 
 
-TRACE_DIR_CHOICES = ("user", "project")
-THINKING_DISPLAY_CHOICES: tuple[str, ...] = ("hidden", "collapsed", "summary", "full")
-
-
 def traces_root(workdir: Path | str, trace_dir: str) -> Path:
     """trace 的上層資料夾：預設在 ~/.penna/projects/<專案>/traces，設成 project 時在 <專案>/.penna/traces。"""
     return project_dir(workdir) / "traces" if trace_dir == "project" else user_project_dir(workdir) / "traces"
@@ -358,9 +362,6 @@ def user_dotenv_file() -> DotenvFile | None:
         return DotenvFile("user_env", str(path), _dotenv_values(str(path))) if path.is_file() else None
     except (UnicodeDecodeError, OSError, ValueError):          # 無法讀取或不是 UTF-8：當作沒有這個檔
         return None
-
-
-_MIN_PARTIALLY_SHOWN_KEY_CHARS = 16
 
 
 PROJECT_ENV_DENIED_NAMES = frozenset({
@@ -723,229 +724,8 @@ def compaction_for(cfg: Config, context_tokens: int | None = None) -> "Compactio
     return replace(comp, keep_recent_turns=max(0, int(cfg.compact_keep_recent)))
 
 
-ConfigSpecKind = Literal["str", "int", "float", "bool", "json"]
-THEME_NAMES = ("nebula", "sunset", "forest", "sakura")      # 和 penna.cli.theme.THEMES 一致（測試檢查）
 # 跟著使用者走、不跟著專案走的設定：/settings 與 /config set 沒指定範圍時一律寫到使用者層 ~/.penna/settings.json
 USER_SCOPE_KEYS = ("theme", "llm_judges_enabled")
-
-
-_SECRET_BODY_KEYS = ("key", "token", "secret", "password", "passwd", "auth", "authorization", "credential")
-
-
-def _reject_non_finite_json(obj: Any) -> None:
-    if isinstance(obj, float):
-        if not math.isfinite(obj):
-            raise ValueError(f"JSON 不可包含非有限浮點數 {obj!r}")
-    elif isinstance(obj, dict):
-        for v in obj.values():
-            _reject_non_finite_json(v)
-    elif isinstance(obj, list):
-        for v in obj:
-            _reject_non_finite_json(v)
-
-
-def mask_extra_body(value: Any) -> Any:
-    if isinstance(value, dict):
-        out: dict[str, Any] = {}
-        for k, v in value.items():
-            kl = str(k).lower()
-            if any(tok in kl for tok in _SECRET_BODY_KEYS) and isinstance(v, str) and v:
-                out[k] = mask_api_key(v)
-            else:
-                out[k] = mask_extra_body(v)
-        return out
-    if isinstance(value, list):
-        return [mask_extra_body(v) for v in value]
-    return value
-
-
-def _strict_json_constant(const: str) -> Any:
-    raise ValueError(f"不允許非標準 JSON 常數 {const!r}")
-
-
-@dataclass(frozen=True)
-class ConfigSpec:
-    key: str
-    kind: ConfigSpecKind
-    description: str
-    choices: tuple[str, ...] = ()
-    min_value: float | None = None
-    max_value: float | None = None
-    secret: bool = False
-    allow_empty: bool = True
-    optional: bool = False
-
-    def coerce(self, raw: Any) -> Any:
-        if self.optional and (raw is None or (isinstance(raw, str) and not raw.strip())):
-            return None
-        if self.kind == "json":
-            try:
-                val = json.loads(raw, parse_constant=_strict_json_constant) if isinstance(raw, str) else raw
-            except (json.JSONDecodeError, ValueError) as e:
-                raise ValueError(f"{self.key} 需要合法 JSON 物件：{e}；收到 {raw!r}"
-                                 "（Windows PowerShell 5.1 會去掉引號內的 \"，請寫成 '{\\\"mirostat\\\": 2}'）") from None
-            if not isinstance(val, dict):
-                raise ValueError(f"{self.key} 需要 JSON 物件，例如 {{\"mirostat\": 2}}，收到 {raw!r}")
-            _reject_non_finite_json(val)
-            return val
-        if self.kind == "bool":
-            if isinstance(raw, bool):
-                return raw
-            low = str(raw).strip().lower()
-            if low in _TRUE:
-                return True
-            if low in _FALSE:
-                return False
-            raise ValueError(f"{self.key} 需要布林值（true/false、on/off、1/0），收到 {raw!r}")
-        if self.kind in ("int", "float"):
-            if isinstance(raw, bool):
-                raise ValueError(f"{self.key} 需要數字，收到 {raw!r}")
-            raw_str = str(raw).strip()
-            if self.kind == "int":
-                cleaned = raw_str.replace("_", "")
-                if len(cleaned.lstrip("+-")) > 18:
-                    raise ValueError(f"{self.key} 整數位數過長，收到 {raw!r}")
-                try:
-                    num: float = int(cleaned)
-                except ValueError:
-                    raise ValueError(f"{self.key} 需要整數，收到 {raw!r}") from None
-            else:
-                try:
-                    num = float(raw_str)
-                except ValueError:
-                    raise ValueError(f"{self.key} 需要數字，收到 {raw!r}") from None
-                if not math.isfinite(num):
-                    raise ValueError(f"{self.key} 必須是有限數字，收到 {raw!r}")
-            if self.min_value is not None and num < self.min_value:
-                raise ValueError(f"{self.key} 不可小於 {self.min_value:g}")
-            if self.max_value is not None and num > self.max_value:
-                raise ValueError(f"{self.key} 不可大於 {self.max_value:g}")
-            return num
-        if self.key == "spinner_custom_frames":
-            frames = validate_custom_frames(raw if isinstance(raw, (list, tuple)) else str(raw or ""))
-            return ",".join(frames)
-        val = "" if raw is None else str(raw).strip()
-        if "\x00" in val:
-            raise ValueError(f"{self.key} 不可包含 NUL 字元")
-        if not val and not self.allow_empty:
-            raise ValueError(f"{self.key} 不可為空")
-        if self.key == "base_url":
-            return normalize_base_url(val)
-        if self.key == "permission_mode":
-            return normalize_mode(val)
-        if self.key == "trace_dir" and val:
-            norm_td = val.replace("\\", "/")
-            if ".." in norm_td.split("/"):
-                raise ValueError(f"{self.key} 不可包含上層目錄穿越 '..'")
-        if self.key in ("provider", "effort", "theme", "memory_recall", "thinking_display",
-                        "thinking_visual", "spinner_preset"):
-            val = val.lower()
-        if self.choices and val not in self.choices:
-            raise ValueError(f"{self.key} 必須是 {', '.join(self.choices)} 之一，收到 {val!r}")
-        return val
-
-    def format(self, value: Any) -> str:
-        if self.secret:
-            key = str(value or "")
-            if not key or key == "local":
-                return key or "(未設定)"
-            return "****" if len(key) < _MIN_PARTIALLY_SHOWN_KEY_CHARS else f"{key[:3]}...{key[-4:]}"
-        if self.kind == "bool":
-            return "true" if value else "false"
-        if value == "" or value is None:
-            return "(未設定)"
-        if self.kind == "json":
-            return json.dumps(mask_extra_body(value) if self.key == "extra_body" else value, ensure_ascii=False)
-        if self.key == "base_url":
-            return mask_url_password(str(value))
-        return str(value)
-
-
-def _spec(key: str, kind: ConfigSpecKind, description: str, **kw: Any) -> tuple[str, ConfigSpec]:
-    return key, ConfigSpec(key, kind, description, **kw)
-
-
-CONFIG_SPECS: dict[str, ConfigSpec] = {key: spec for key, spec in [
-    _spec("model", "str", "主模型名稱（留空會自動偵測）"),
-    _spec("base_url", "str", "端點網址（只填主機:埠會自動補 /v1）", allow_empty=False),
-    _spec("api_key", "str", "端點 API 金鑰", secret=True),
-    _spec("provider", "str", "模型供應商：openai、anthropic、gemini、codex（下次啟動生效）",
-          choices=PROVIDER_NAMES),
-    _spec("temperature", "float", "回答隨機度（0 最穩定，越高越發散）", min_value=0.0, max_value=2.0),
-    _spec("top_p", "float", "取樣累積機率門檻（留空用伺服器預設）", min_value=0.0, max_value=1.0, optional=True),
-    _spec("top_k", "int", "只從機率最高的 k 個字選取（0 為停用，留空用伺服器預設）", min_value=0, optional=True),
-    _spec("min_p", "float", "相對最高機率的最小門檻（留空用伺服器預設）", min_value=0.0, max_value=1.0,
-          optional=True),
-    _spec("presence_penalty", "float", "已出現字詞的扣分（留空用伺服器預設）", min_value=-2.0, max_value=2.0,
-          optional=True),
-    _spec("repetition_penalty", "float", "重複字詞的懲罰倍率，1 為不懲罰（留空用伺服器預設）", min_value=0.0,
-          max_value=5.0, optional=True),
-    _spec("max_tokens", "int", "單次回覆最多輸出的 token 數（留空用伺服器預設）", min_value=1, optional=True),
-    _spec("seed", "int", "取樣亂數種子（留空不固定）", optional=True),
-    _spec("extra_body", "json", "附加給伺服器的額外 JSON 參數，例如 {\"mirostat\": 2}", optional=True),
-    _spec("effort", "str", "思考強度（none/minimal/low/medium/high/xhigh/max，留空用模型預設）",
-          choices=EFFORT_VALUES, optional=True),
-    _spec("max_turns", "int", "單次請求最多執行幾輪工具呼叫", min_value=1),
-    _spec("max_query_tokens", "int", "單次請求的 token 預算（0 為自動：視窗 × 100）", min_value=0),
-    _spec("context_tokens", "int", "模型上下文視窗大小（token）", min_value=1024),
-    _spec("compact_keep_recent", "int", "摘要壓縮時原樣保留最近幾輪對話", min_value=0, max_value=50),
-    _spec("compact_threshold", "float", "上下文用量達可用視窗的此比例時開始壓縮", min_value=0.1, max_value=1.0),
-    _spec("compact_clear_ratio", "float", "上下文用量達可用視窗的此比例時先清掉舊工具輸出（precompute 下不單獨執行）", min_value=0.05, max_value=1.0),
-    _spec("compaction_strategy", "str", "壓縮方式：sync（滿了當下壓縮）或 precompute（先在背景寫好摘要）",
-          choices=("sync", "precompute"), allow_empty=False),
-    _spec("compact_precompute_ratio", "float", "precompute 模式下，用量到換手點的此比例就在背景寫摘要",
-          min_value=0.1, max_value=0.95),
-    _spec("compact_swap_cap_tokens", "int", "預壓縮換手點的 token 上限（0 為不封頂）", min_value=0),
-    _spec("compact_shard_min_tokens", "int", "對話達此 token 數才分三段寫摘要，否則一次寫完", min_value=0),
-    _spec("compact_user_messages_budget", "int", "摘要中保留使用者訊息的 token 上限", min_value=500),
-    _spec("language", "str", "回覆語言（留空則不指定）"),
-    _spec("permission_mode", "str", "工具執行的權限模式"),
-    _spec("auto_memory", "bool", "是否啟用記憶功能（關閉後不載入也不寫入記憶）"),
-    _spec("memory_select", "bool", "舊版相容開關：是否動態挑選記憶（請改用 memory_recall）"),
-    _spec("memory_recall", "str", "記憶召回方式：index_only（只載入索引）、keyword（關鍵字比對）、llm（模型挑選）",
-          choices=("index_only", "keyword", "llm"), allow_empty=False),
-    _spec("memory_extraction", "bool", "對話後在背景自動整理記憶（僅限受信任專案，預設開）"),
-    _spec("memory_extraction_skip_external", "bool", "背景整理記憶時，跳過含網頁或 MCP 外部內容的片段（預設開）"),
-    _spec("repetition_guard", "bool", "偵測並中斷模型的重複跳針輸出"),
-    _spec("loop_guard_rules", "bool", "偵測重複呼叫、固定循環與連續錯誤（預設開）"),
-    _spec("loop_guard_state", "bool", "偵測反覆重讀同一檔案或重複搜尋（預設開）"),
-    _spec("loop_guard_llm", "bool", "長時間無進展時請輔助模型幫忙轉向（逾時放行，預設開）"),
-    _spec("repetition_max_repeats", "int", "同一段文字連續重複幾次就當作跳針", min_value=2, max_value=100),
-    _spec("repetition_max_chars", "int", "單次輸出超過幾字元就強制中斷", min_value=1000),
-    _spec("browser", "bool", "是否啟用瀏覽器工具（下次啟動生效）"),
-    _spec("worktrees", "bool", "是否用 git worktree 隔離任務（下次啟動生效）"),
-    _spec("classifier_model", "str", "auto 模式的權限分類器模型（留空共用主模型，下次啟動生效）"),
-    _spec("llm_judges_enabled", "bool", "是否讓模型協助權限判斷與 prompt hook（預設關，僅使用者設定可開）"),
-    _spec("theme", "str", "終端機配色主題（存於使用者設定，環境變數 PENNA_THEME 優先）",
-          choices=THEME_NAMES, optional=True),
-    _spec("trace_enabled", "bool", "開啟 Execution Trace 錄製（預設關閉，寫入 user 端 traces 目錄）"),
-    _spec("trace_dir", "str", "執行紀錄位置：user（家目錄）或 project（專案目錄，下個對話生效）", choices=TRACE_DIR_CHOICES),
-    _spec("show_turn_telemetry", "bool", "每輪回覆上方顯示耗時與 token 數（預設關）"),
-    _spec("thinking_display", "str",
-          "思考內容顯示方式：hidden（隱藏）、collapsed（單行折疊）、summary（摘要）、full（展開）",
-          choices=THINKING_DISPLAY_CHOICES, allow_empty=False),
-    _spec("thinking_visual", "str",
-          "思考時的動畫樣式：spinner（動態圖示）或 minimal（靜態）",
-          choices=THINKING_VISUAL_CHOICES, allow_empty=False),
-    _spec("spinner_preset", "str",
-          "思考動畫圖示集：nib、star、braille、pulse、ascii",
-          choices=SPINNER_PRESET_CHOICES, allow_empty=False),
-    _spec("spinner_custom_frames", "str",
-          "自訂思考動畫影格（逗號分隔，各格寬度須相同；留空用預設）"),
-    _spec("spinner_interval_ms", "int",
-          "思考動畫換格間隔（毫秒，60 到 500）",
-          min_value=60, max_value=500),
-    _spec("spinner_ping_pong", "bool",
-          "思考動畫是否來回播放（預設開）"),
-    _spec("spinner_shimmer", "bool",
-          "思考文字是否顯示微光效果（預設開）"),
-    _spec("prefers_reduced_motion", "bool",
-          "減少動態效果，關閉轉輪與微光（預設關）"),
-]}
-
-CONFIG_FIELD = {"permission_mode": "mode"}
-SAMPLING_ENV_KEYS = ("top_p", "top_k", "min_p", "presence_penalty", "repetition_penalty", "max_tokens", "seed",
-                     "extra_body", "effort")
 
 
 def config_value(cfg: Any, key: str) -> Any:

@@ -8,10 +8,13 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from .modes import normalize_mode
-from .primitives import EFFORT_VALUES, FALSE_VALUES, TRUE_VALUES, normalize_base_url
-from .spinner import validate_custom_frames
+from .primitives import EFFORT_VALUES, FALSE_VALUES, PROVIDER_NAMES, TRUE_VALUES, mask_api_key, mask_url_password, normalize_base_url
+from .spinner import SPINNER_PRESET_CHOICES, THINKING_VISUAL_CHOICES, validate_custom_frames
 
 ConfigSpecKind = Literal["str", "int", "float", "bool", "json"]
+TRACE_DIR_CHOICES = ("user", "project")
+THINKING_DISPLAY_CHOICES: tuple[str, ...] = ("hidden", "collapsed", "summary", "full")
+THEME_NAMES = ("nebula", "sunset", "forest", "sakura")      # 和 penna.cli.theme.THEMES 一致（測試檢查）
 _MIN_PARTIALLY_SHOWN_KEY_CHARS = 16
 _SECRET_BODY_KEYS = ("key", "token", "secret", "password", "passwd", "auth", "authorization", "credential")
 
@@ -33,12 +36,18 @@ def _strict_json_constant(token: str) -> Any:
 
 
 def mask_extra_body(value: Any) -> Any:
-    """extra_body 裡鍵名含密鑰字樣（api_key、token、password、auth 等）的值在畫面顯示時換成 ****。"""
+    """extra_body 裡鍵名含密鑰字樣（api_key、token、password、auth 等）的非空字串值在畫面顯示時換成遮罩。"""
     if isinstance(value, dict):
-        return {k: ("****" if any(s in str(k).lower() for s in _SECRET_BODY_KEYS) else mask_extra_body(v))
-                for k, v in value.items()}
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            kl = str(k).lower()
+            if any(tok in kl for tok in _SECRET_BODY_KEYS) and isinstance(v, str) and v:
+                out[k] = mask_api_key(v)
+            else:
+                out[k] = mask_extra_body(v)
+        return out
     if isinstance(value, list):
-        return [mask_extra_body(x) for x in value]
+        return [mask_extra_body(v) for v in value]
     return value
 
 
@@ -131,11 +140,100 @@ class ConfigSpec:
             return "****" if len(key) < _MIN_PARTIALLY_SHOWN_KEY_CHARS else f"{key[:3]}...{key[-4:]}"
         if self.kind == "bool":
             return "true" if value else "false"
-        if value is None:
-            return "(預設)" if self.optional else ""
+        if value == "" or value is None:
+            return "(未設定)"
         if self.kind == "json":
             return json.dumps(mask_extra_body(value) if self.key == "extra_body" else value, ensure_ascii=False)
+        if self.key == "base_url":
+            return mask_url_password(str(value))
         return str(value)
+
+
+def _spec(key: str, kind: ConfigSpecKind, description: str, **kw: Any) -> tuple[str, ConfigSpec]:
+    return key, ConfigSpec(key, kind, description, **kw)
+
+
+CONFIG_SPECS: dict[str, ConfigSpec] = {key: spec for key, spec in [
+    _spec("model", "str", "主模型名稱（留空會自動偵測）"),
+    _spec("base_url", "str", "端點網址（只填主機:埠會自動補 /v1）", allow_empty=False),
+    _spec("api_key", "str", "端點 API 金鑰", secret=True),
+    _spec("provider", "str", "模型供應商：openai、anthropic、gemini、codex（下次啟動生效）",
+          choices=PROVIDER_NAMES),
+    _spec("temperature", "float", "回答隨機度（0 最穩定，越高越發散）", min_value=0.0, max_value=2.0),
+    _spec("top_p", "float", "取樣累積機率門檻（留空用伺服器預設）", min_value=0.0, max_value=1.0, optional=True),
+    _spec("top_k", "int", "只從機率最高的 k 個字選取（0 為停用，留空用伺服器預設）", min_value=0, optional=True),
+    _spec("min_p", "float", "相對最高機率的最小門檻（留空用伺服器預設）", min_value=0.0, max_value=1.0,
+          optional=True),
+    _spec("presence_penalty", "float", "已出現字詞的扣分（留空用伺服器預設）", min_value=-2.0, max_value=2.0,
+          optional=True),
+    _spec("repetition_penalty", "float", "重複字詞的懲罰倍率，1 為不懲罰（留空用伺服器預設）", min_value=0.0,
+          max_value=5.0, optional=True),
+    _spec("max_tokens", "int", "單次回覆最多輸出的 token 數（留空用伺服器預設）", min_value=1, optional=True),
+    _spec("seed", "int", "取樣亂數種子（留空不固定）", optional=True),
+    _spec("extra_body", "json", "附加給伺服器的額外 JSON 參數，例如 {\"mirostat\": 2}", optional=True),
+    _spec("effort", "str", "思考強度（none/minimal/low/medium/high/xhigh/max，留空用模型預設）",
+          choices=EFFORT_VALUES, optional=True),
+    _spec("max_turns", "int", "單次請求最多執行幾輪工具呼叫", min_value=1),
+    _spec("max_query_tokens", "int", "單次請求的 token 預算（0 為自動：視窗 × 100）", min_value=0),
+    _spec("context_tokens", "int", "模型上下文視窗大小（token）", min_value=1024),
+    _spec("compact_keep_recent", "int", "摘要壓縮時原樣保留最近幾輪對話", min_value=0, max_value=50),
+    _spec("compact_threshold", "float", "上下文用量達可用視窗的此比例時開始壓縮", min_value=0.1, max_value=1.0),
+    _spec("compact_clear_ratio", "float", "上下文用量達可用視窗的此比例時先清掉舊工具輸出（precompute 下不單獨執行）", min_value=0.05, max_value=1.0),
+    _spec("compaction_strategy", "str", "壓縮方式：sync（滿了當下壓縮）或 precompute（先在背景寫好摘要）",
+          choices=("sync", "precompute"), allow_empty=False),
+    _spec("compact_precompute_ratio", "float", "precompute 模式下，用量到換手點的此比例就在背景寫摘要",
+          min_value=0.1, max_value=0.95),
+    _spec("compact_swap_cap_tokens", "int", "預壓縮換手點的 token 上限（0 為不封頂）", min_value=0),
+    _spec("compact_shard_min_tokens", "int", "對話達此 token 數才分三段寫摘要，否則一次寫完", min_value=0),
+    _spec("compact_user_messages_budget", "int", "摘要中保留使用者訊息的 token 上限", min_value=500),
+    _spec("language", "str", "回覆語言（留空則不指定）"),
+    _spec("permission_mode", "str", "工具執行的權限模式"),
+    _spec("auto_memory", "bool", "是否啟用記憶功能（關閉後不載入也不寫入記憶）"),
+    _spec("memory_select", "bool", "舊版相容開關：是否動態挑選記憶（請改用 memory_recall）"),
+    _spec("memory_recall", "str", "記憶召回方式：index_only（只載入索引）、keyword（關鍵字比對）、llm（模型挑選）",
+          choices=("index_only", "keyword", "llm"), allow_empty=False),
+    _spec("memory_extraction", "bool", "對話後在背景自動整理記憶（僅限受信任專案，預設開）"),
+    _spec("memory_extraction_skip_external", "bool", "背景整理記憶時，跳過含網頁或 MCP 外部內容的片段（預設開）"),
+    _spec("repetition_guard", "bool", "偵測並中斷模型的重複跳針輸出"),
+    _spec("loop_guard_rules", "bool", "偵測重複呼叫、固定循環與連續錯誤（預設開）"),
+    _spec("loop_guard_state", "bool", "偵測反覆重讀同一檔案或重複搜尋（預設開）"),
+    _spec("loop_guard_llm", "bool", "長時間無進展時請輔助模型幫忙轉向（逾時放行，預設開）"),
+    _spec("repetition_max_repeats", "int", "同一段文字連續重複幾次就當作跳針", min_value=2, max_value=100),
+    _spec("repetition_max_chars", "int", "單次輸出超過幾字元就強制中斷", min_value=1000),
+    _spec("browser", "bool", "是否啟用瀏覽器工具（下次啟動生效）"),
+    _spec("worktrees", "bool", "是否用 git worktree 隔離任務（下次啟動生效）"),
+    _spec("classifier_model", "str", "auto 模式的權限分類器模型（留空共用主模型，下次啟動生效）"),
+    _spec("llm_judges_enabled", "bool", "是否讓模型協助權限判斷與 prompt hook（預設關，僅使用者設定可開）"),
+    _spec("theme", "str", "終端機配色主題（存於使用者設定，環境變數 PENNA_THEME 優先）",
+          choices=THEME_NAMES, optional=True),
+    _spec("trace_enabled", "bool", "開啟 Execution Trace 錄製（預設關閉，寫入 user 端 traces 目錄）"),
+    _spec("trace_dir", "str", "執行紀錄位置：user（家目錄）或 project（專案目錄，下個對話生效）", choices=TRACE_DIR_CHOICES),
+    _spec("show_turn_telemetry", "bool", "每輪回覆上方顯示耗時與 token 數（預設關）"),
+    _spec("thinking_display", "str",
+          "思考內容顯示方式：hidden（隱藏）、collapsed（單行折疊）、summary（摘要）、full（展開）",
+          choices=THINKING_DISPLAY_CHOICES, allow_empty=False),
+    _spec("thinking_visual", "str",
+          "思考時的動畫樣式：spinner（動態圖示）或 minimal（靜態）",
+          choices=THINKING_VISUAL_CHOICES, allow_empty=False),
+    _spec("spinner_preset", "str",
+          "思考動畫圖示集：nib、star、braille、pulse、ascii",
+          choices=SPINNER_PRESET_CHOICES, allow_empty=False),
+    _spec("spinner_custom_frames", "str",
+          "自訂思考動畫影格（逗號分隔，各格寬度須相同；留空用預設）"),
+    _spec("spinner_interval_ms", "int",
+          "思考動畫換格間隔（毫秒，60 到 500）",
+          min_value=60, max_value=500),
+    _spec("spinner_ping_pong", "bool",
+          "思考動畫是否來回播放（預設開）"),
+    _spec("spinner_shimmer", "bool",
+          "思考文字是否顯示微光效果（預設開）"),
+    _spec("prefers_reduced_motion", "bool",
+          "減少動態效果，關閉轉輪與微光（預設關）"),
+]}
+
+CONFIG_FIELD = {"permission_mode": "mode"}
+SAMPLING_ENV_KEYS = ("top_p", "top_k", "min_p", "presence_penalty", "repetition_penalty", "max_tokens", "seed",
+                     "extra_body", "effort")
 
 
 SAMPLING_SPECS: dict[str, ConfigSpec] = {s.key: s for s in (

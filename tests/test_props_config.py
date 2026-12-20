@@ -5,7 +5,9 @@ import httpx
 from hypothesis import HealthCheck, assume, given, settings
 from hypothesis import strategies as st
 
-from penna.context.config import CONFIG_SPECS
+from penna.config import specs as config_specs
+from penna.context import config as context_config
+from penna.context.config import CONFIG_SPECS, mask_extra_body
 from penna.model.client import ModelEndpointError, ModelHTTPError, explain_model_error
 
 PROPS = settings(max_examples=50, deadline=None, derandomize=True, database=None,
@@ -50,5 +52,36 @@ def test_a_secret_setting_never_prints_more_than_its_first_three_and_last_four_c
     assert shown == ("****" if len(key) < 16 else f"{key[:3]}...{key[-4:]}")
     short = CONFIG_SPECS["api_key"].format(key[:8])
     assert short == "****"
+
+
+def test_mask_extra_body_masks_nested_secret_strings_and_preserves_numbers():
+    payload = {
+        "max_tokens": 2048,
+        "auth_timeout": 30,
+        "api_key": "sk-1234567890abcdef",
+        "empty_token": "",
+        "nested": {
+            "secret": "shortkey",
+            "password": "my-very-secret-password",
+            "count": 4,
+            "items": [{"access_token": "tok_abcdefgh1234"}, {"max_tokens": 512}],
+        },
+    }
+    masked = mask_extra_body(payload)
+    assert masked == {
+        "max_tokens": 2048,
+        "auth_timeout": 30,
+        "api_key": "sk-***cdef",
+        "empty_token": "",
+        "nested": {
+            "secret": "****",
+            "password": "my-***word",
+            "count": 4,
+            "items": [{"access_token": "tok***1234"}, {"max_tokens": 512}],
+        },
+    }
+    assert context_config.ConfigSpec is config_specs.ConfigSpec
+    assert context_config.CONFIG_SPECS is config_specs.CONFIG_SPECS
+    assert context_config.mask_extra_body is config_specs.mask_extra_body
 
 
