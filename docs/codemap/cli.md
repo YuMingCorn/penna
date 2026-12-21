@@ -159,7 +159,7 @@ Prompt key bindings and VT input parsing, including kitty keyboard protocol dete
 - Imported by: `cli/ask_form.py`, `cli/input_layer.py`, `cli/panels/common.py`, `cli/panels/model.py`, `cli/panels/panel.py`, `cli/render/cards.py`, `cli/render/status.py`, `cli/screen/bindings.py`, `cli/screen/controls.py`, `cli/screen/fullscreen.py`, `cli/steering.py`
 - Tested by: `tests/conftest.py`, `tests/helpers/screen_term.py`, `tests/test_activity_viewer.py`, `tests/test_completion_menu.py`
 
-## `src/penna/cli/launch.py` (462L)
+## `src/penna/cli/launch.py` (454L)
 
 - Functions: `wants_fullscreen(args: argparse.Namespace) -> bool` (`:19`); `load_startup_env(restricted: bool) -> LoadedEnv` (`:38`); `apply_startup_theme(saved: str | None) -> None` (`:63`); `open_screen(workdir: Path, boot: BootstrapState | None) -> FullScreen` (`:196`); `main(argv: list[str], *, boot: BootstrapState) -> None` (`:214`); `async run_fullscreen(args: argparse.Namespace, boot: BootstrapState, workdir: Path, *, saved_t...) -> int` (`:336`)
 - Imported by: `cli/__init__.py`

@@ -118,3 +118,11 @@ def test_launch_has_no_direct_import_from_penna_cli_package() -> None:
         if isinstance(node, ast.ImportFrom) and node.module == "penna.cli"
     ]
     assert back_edges == []
+
+
+def test_launch_serializes_command_import_before_try_build() -> None:
+    src = (REPO_ROOT / "src" / "penna" / "cli" / "launch.py").read_text(encoding="utf-8")
+    assert "screen.set_commands(await asyncio.to_thread(_load_commands_list))" in src
+    cmd_pos = src.index("_load_commands_list")
+    build_pos = src.index("app.try_build")
+    assert cmd_pos < build_pos

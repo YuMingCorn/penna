@@ -385,14 +385,7 @@ async def run_fullscreen(
         ]
         app = await app_task
         boot.mark("app_imported")
-        full_commands_set = False
-
-        async def _populate_commands() -> None:
-            cmds = await asyncio.to_thread(_load_commands_list)
-            if not full_commands_set and not (startup_aborted or screen.forced_exit_requested):
-                screen.set_commands(cmds)
-
-        preload_tasks.append(asyncio.create_task(_populate_commands()))
+        screen.set_commands(await asyncio.to_thread(_load_commands_list))
         console = screen.console
         startup_buf = app._StartupBufferConsole(console)
         try:
@@ -416,7 +409,6 @@ async def run_fullscreen(
         from penna.cli.commands import all_slash_commands
         from penna.cli.history import make_history
 
-        full_commands_set = True
         screen.set_commands(all_slash_commands(agent.services.project))
         screen.set_history(make_history())
         rc = await app.run_session(
