@@ -96,6 +96,7 @@ _ENTRIES: tuple[Constant, ...] = (
     _c("COMPACT_SWAP_CAP_TOKENS", 0, 0, 10_000_000, "compaction", "預壓縮換手點的 token 上限（0 為不封頂，改依比例決定）", True),
     _c("COMPACT_SHARD_MIN_TOKENS", 100_000, 1_000, 10_000_000, "compaction", "對話達此 token 數才分三段同時寫摘要，否則一次寫完", True),
     _c("COMPACT_USER_MESSAGES_BUDGET", 8_000, 0, 1_000_000, "compaction", "摘要中保留使用者原文訊息的 token 上限", True),
+    _c("COMPACT_SUMMARY_TIMEOUT_S", 120.0, 5.0, 600.0, "compaction", "摘要與背景 sidecar 壓縮單次模型請求的逾時上限（秒）；若目標節點設定較大 timeout_s 則取較大者"),
     # Loop guard
     _c("LOOP_GUARD_WINDOW_SIZE", 24, 2, 10_000, "loop_guard", "迴圈守衛記住最近幾次工具呼叫", True),
     _c("MAX_IDENTICAL_TOOL_CALLS", 3, 2, 100, "loop_guard", "同一工具、同一參數、同一結果重複幾次就攔截"),
@@ -168,7 +169,8 @@ _ENTRIES: tuple[Constant, ...] = (
     # 這段文字進的是使用者訊息，每輪都要重送；本機單槽伺服器每秒約處理 110 個 token，
     # 中文約一字一 token，最壞要多等一百秒上下，英文約三分之一。最多選 5 則，平均每則還有 2,400 字。
     _c("MEMORY_RECALL_MAX_CHARS", 12_000, 500, 1_000_000, "memory", "一次回想最多放進上下文的記憶字元數"),
-    _c("MEMORY_EXTRACTION_TIMEOUT_S", 60.0, 1.0, 600.0, "memory", "背景記憶萃取單次模型請求的逾時上限（秒）；若目標節點設定較大 timeout_s 則取較大者"),
+    _c("MEMORY_EXTRACTION_TIMEOUT_S", 120.0, 1.0, 600.0, "memory", "背景記憶萃取單次模型請求的逾時上限（秒）；若目標節點設定較大 timeout_s 則取較大者"),
+    _c("PRE_COMPACT_EXTRACTION_TIMEOUT_S", 15.0, 1.0, 120.0, "memory", "壓縮前記憶萃取（pre_compact）等待逾時上限（秒）"),
     _c("RECAP_TRANSCRIPT_BUDGET", 48_000, 1_000, 10_000_000, "memory", "回顧時給模型的對話稿字元上限"),
     # Classifier & duplicate / repetition detection
     _c("CLASSIFIER_MAX_ARG_CHARS", 2_000, 100, 1_000_000, "classifier", "權限分類器看到的工具參數字元上限"),

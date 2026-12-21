@@ -242,6 +242,15 @@ def _model_window_tokens(model: Any, fallback: int = 0) -> int:
     return fallback
 
 
+def _effective_summary_timeout_s(model: object) -> float:
+    """Resolve effective summary/sidecar call timeout: max(COMPACT_SUMMARY_TIMEOUT_S, model.timeout_s)."""
+    base = float_constant("COMPACT_SUMMARY_TIMEOUT_S")
+    node_timeout = getattr(model, "timeout_s", None)
+    if isinstance(node_timeout, (int, float)) and not isinstance(node_timeout, bool) and node_timeout > 0:
+        return max(base, float(node_timeout))
+    return base
+
+
 def _shared_with_lead_ep(pool: Any, reservation: Any) -> bool:
     if pool is None or reservation is None:
         return False
@@ -597,11 +606,14 @@ async def _start_sidecar(agent: Agent, cfg: CompactionConfig, system: str, befor
                 session.log("carry_forward_rebuilt", agent=name, snapshot=snapshot)
             return text
 
+        timeout_s = _effective_summary_timeout_s(compact_model)
         try:
             if reservation is not None:
                 async with reservation.hold(shared_with_lead=dispatched.shared_with_lead_ep, background=True):
-                    return await _call()
-            return await _call()
+                    return await asyncio.wait_for(_call(), timeout=timeout_s)
+            return await asyncio.wait_for(_call(), timeout=timeout_s)
+        except TimeoutError as exc:
+            raise TimeoutError(f"sidecar summary timed out after {timeout_s:g}s") from exc
         finally:
             if reservation is not None:
                 reservation.release()
@@ -1013,17 +1025,24 @@ async def _execute_summary_call(
                 assert fallback is not None
                 dispatched = fallback
                 reservation = fallback.reservation
+        timeout_s = _effective_summary_timeout_s(dispatched.model)
         try:
             if reservation is not None:
                 async with reservation.hold(shared_with_lead=dispatched.shared_with_lead_ep, background=False):
-                    text = await _invoke_summary(
-                        agent, tokens, dispatched, system, extra, inputs, to_summarize,
-                        overflow=overflow, nine=nine,
+                    text = await asyncio.wait_for(
+                        _invoke_summary(
+                            agent, tokens, dispatched, system, extra, inputs, to_summarize,
+                            overflow=overflow, nine=nine,
+                        ),
+                        timeout=timeout_s,
                     )
             else:
-                text = await _invoke_summary(
-                    agent, tokens, dispatched, system, extra, inputs, to_summarize,
-                    overflow=overflow, nine=nine,
+                text = await asyncio.wait_for(
+                    _invoke_summary(
+                        agent, tokens, dispatched, system, extra, inputs, to_summarize,
+                        overflow=overflow, nine=nine,
+                    ),
+                    timeout=timeout_s,
                 )
             if nine:   # section 6 of the previous Recovery Header comes first, word for word (Q14)
                 previous = parse_user_messages(inputs.originals)
@@ -1035,6 +1054,15 @@ async def _execute_summary_call(
         except asyncio.CancelledError:
             tokens.low_yield_clears = 0
             raise
+        except TimeoutError:
+            session.log("summary_failed", agent=name, error=redact(f"TimeoutError: summary timed out after {timeout_s:g}s"))
+            if not overflow:
+                return None, f"摘要逾時（{timeout_s:g}s）；對話保持原樣，下次門檻或再執行 /compact 會重試"
+            text = "(摘要失敗，較早的對話已捨棄；最近幾輪保留在下面。完整紀錄在下面列出的檔案，需要時可以讀取)"
+            if nine:
+                text, _ = carry_forward(text, parse_user_messages(inputs.originals), cfg.user_messages_budget,
+                                        inputs.originals[:inputs.cut_idx])
+            return text, f"摘要逾時（{timeout_s:g}s），已捨棄較早的對話（保留最近 {len(inputs.tail)} 則訊息）"
         except MODEL_CALL_ERRORS as e:
             session.log("summary_failed", agent=name, error=redact(f"{type(e).__name__}: {e}"))
             err_name = e if isinstance(e, SummaryCut) else type(e).__name__
@@ -1214,7 +1242,10 @@ async def compact_context(agent: Agent, tokens: Tokens, prompt: str,
             if agent.config.memory_extraction and not agent.config.memory_read_only:
                 try:
                     with bind_auxiliary_retry():
-                        await asyncio.wait_for(agent.run_memory_extraction("pre_compact"), timeout=6.0)
+                        await asyncio.wait_for(
+                            agent.run_memory_extraction("pre_compact"),
+                            timeout=float_constant("PRE_COMPACT_EXTRACTION_TIMEOUT_S"),
+                        )
                 except asyncio.TimeoutError:
                     pass
             for ran in await hooks.before_compact(origin, trigger=trigger):

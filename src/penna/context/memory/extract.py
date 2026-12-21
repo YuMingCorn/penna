@@ -620,6 +620,17 @@ def _format_rich_notice(written: Sequence[MemoryCandidate]) -> str:
     return "Background memory extraction updated project memory:\n" + "\n".join(lines)
 
 
+def _resolve_memory_timeout_s(model: object, explicit_timeout_s: float | None = None) -> float:
+    """Resolve effective memory LLM call timeout: explicit override, else max(MEMORY_EXTRACTION_TIMEOUT_S, model.timeout_s)."""
+    if explicit_timeout_s is not None:
+        return float(explicit_timeout_s)
+    base = float_constant("MEMORY_EXTRACTION_TIMEOUT_S")
+    node_timeout = getattr(model, "timeout_s", None)
+    if isinstance(node_timeout, (int, float)) and not isinstance(node_timeout, bool) and node_timeout > 0:
+        return max(base, float(node_timeout))
+    return base
+
+
 @dataclass
 class MemoryExtractor:
     """Tracks deterministic user-turn watermarks and runs zero-tool background project memory extraction."""
@@ -673,13 +684,7 @@ class MemoryExtractor:
         return turns >= MIN_BOUNDARY_TURNS
 
     def _effective_timeout_s(self, model: Any) -> float:
-        if self.timeout_s is not None:
-            return float(self.timeout_s)
-        base = float_constant("MEMORY_EXTRACTION_TIMEOUT_S")
-        node_timeout = getattr(model, "timeout_s", None)
-        if isinstance(node_timeout, (int, float)) and not isinstance(node_timeout, bool) and node_timeout > 0:
-            return max(base, float(node_timeout))
-        return base
+        return _resolve_memory_timeout_s(model, self.timeout_s)
 
     def _record_outcome(self, boundary: ExtractionBoundary, skipped_reason: str = "") -> None:
         self._last_boundary = boundary
@@ -1003,7 +1008,7 @@ async def consolidate_project_store(
         else:
             return ConsolidationResult(skipped_reason="no_model")
 
-    effective_timeout = float(timeout_s) if timeout_s is not None else float_constant("MEMORY_EXTRACTION_TIMEOUT_S")
+    effective_timeout = _resolve_memory_timeout_s(model, timeout_s)
     shared = _shared_with_lead(pool, reservation)
     try:
         if reservation is not None:
