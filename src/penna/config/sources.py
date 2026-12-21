@@ -1,4 +1,4 @@
-"""Setting Sources and their one fixed order (ADR 0001).
+"""Setting Sources and their one fixed order.
 
 Every setting is looked up in the same nine sources, lowest to highest:
 
@@ -64,7 +64,7 @@ class Resolved:
 
 
 def _rank(c: Candidate) -> float:
-    """A Generated Default sits in User Scope's file but ranks just below ~/.penna/.env (ADR 0001, amendment 2026-12-09):
+    """A Generated Default sits in User Scope's file but ranks just below ~/.penna/.env:
     the user's own .env edit beats a value Penna wrote; an Explicit Value keeps User's rank."""
     return RANK["user_env"] - 0.5 if c.generated else RANK[c.source]
 
@@ -148,7 +148,7 @@ def resolve_settings(defs: Mapping[str, SettingDef], keys: Iterable[str], inputs
     """One `Resolved` record per key. `layers` is `Settings.layers` (JSON values per scope). Keys flagged
     `local_only` ignore their environment variables once the `first` key's record says `is_cloud`.
     `generated` names the User Scope keys whose file value is a Generated Default: they keep User's rank but are
-    read as the built-in default of this moment, and `Resolved.chosen` is False for them (ADR 0002)."""
+    read as the built-in default of this moment, and `Resolved.chosen` is False for them."""
     layers = layers or {}
     flag_names = flag_names or {}
     out: dict[str, Resolved] = {}
@@ -216,8 +216,7 @@ def shadow_summary(resolved: Resolved, fmt: Callable[[Any], str] = str, with_gen
 
 
 def hidden_by_environment(resolved: Resolved) -> list[Candidate]:
-    """Different JSON-file values hidden by a project .env or the real environment (what changed with ADR 0001;
-    a flag above JSON was always so and needs no notice)."""
+    """Different JSON-file values hidden by a project .env or the real environment (a flag above JSON was always so and needs no notice)."""
     if resolved.source not in ("project_env", "env"):
         return []
     return [c for c in resolved.shadowed if c.source in JSON_SOURCES and not c.generated and c.value != resolved.value]

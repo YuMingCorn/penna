@@ -157,7 +157,7 @@ class AgentDefs:
         return folded[0] if key and len(folded) == 1 else None
 
     def listing(self, *, max_plugin_agents: int = MAX_PLUGIN_AGENTS_IN_LISTING) -> str:
-        """Agent 工具說明裡的「名稱: 說明」清單。限制 plugin 來源的列舉數量，避免工具定義膨脹（ADR 0004／ADR 0013）。"""
+        """Agent 工具說明裡的「名稱: 說明」清單。限制 plugin 來源的列舉數量，避免工具定義膨脹（ADR 0001／ADR 0006）。"""
         all_names = self.names()
         non_plugin = [n for n in all_names if self.agents[n].source != "plugin"]
         plugin_names = [n for n in all_names if self.agents[n].source == "plugin"]

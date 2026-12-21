@@ -1,4 +1,4 @@
-"""Tiered, peelable Loop Guard (Rule -> State -> LLM) for runtime doom-loop control (ADR 0017)."""
+"""Tiered, peelable Loop Guard (Rule -> State -> LLM) for runtime doom-loop control (ADR 0002)."""
 
 from __future__ import annotations
 
@@ -1234,7 +1234,7 @@ class LoopGuard:
         is_error: bool = False,
         mutates: bool = False,
     ) -> None:
-        """Alias for `record_call` matching ADR 0017 terminology."""
+        """Alias for `record_call` matching ADR 0002 terminology."""
         self.record_call(tool_name, args, output_text, is_error=is_error, mutates=mutates)
 
     def record_error(self, tool_name: str, args: dict[str, Any], error_text: str) -> None:

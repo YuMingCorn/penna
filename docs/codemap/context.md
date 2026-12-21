@@ -36,7 +36,7 @@ Persistent memory store, indexing, and background extraction for Penna.
 
 ## `src/penna/context/memory/extract.py` (1340L)
 
-Background memory extraction and consolidation with zero tool access (ADR 0007).
+Background memory extraction and consolidation with zero tool access (ADR 0005).
 
 - Types: [dataclass] `MemoryCandidate` (`:167`) (`to_dict`, `from_dict`); [dataclass] `ExtractionResult` (`:218`); [dataclass] `ExtractionStatus` (`:231`); [dataclass] `ConsolidationResult` (`:244`); [dataclass] `MemoryExtractor` (`:802`) (`reset`, `take_notices`, `status`, `should_extract`, `extract`, `schedule` (+1 more))
 - Functions: `sanitize_topic_filename(raw: str) -> str` (`:252`); `format_topic_markdown(candidate: MemoryCandidate, *, today: str | None) -> str` (`:272`); `parse_extraction_ops(raw_text: str, *, max_items: int) -> list[MemoryCandidate]` (`:341`); `has_external_context_taint(messages: Sequence[dict[str, Any]]) -> bool` (`:365`); `annotate_missing_disk_paths(body: str, workspace_root: Path | None) -> list[str]` (`:464`); `build_extraction_messages(transcript_slice: Sequence[dict[str, Any]], existing_headers: Sequence[Me...) -> list[dict[str, Any]]` (`:538`); `resolve_extraction_route(pool: ModelPool | None, *, min_context_tokens: int) -> tuple[str | None, str | None,...` (`:647`); `resolve_extraction_model(pool: ModelPool | None, *, min_context_tokens: int) -> Any | None` (`:676`); `async consolidate_project_store(store: FileMemoryStore, model: Any, *, pool: ModelPool | None, timeout_s:...) -> ConsolidationResult` (`:1106`); `should_consolidate(topic_count: int, index_bytes: int, index_budget: int, state: Consolidati...) -> bool` (`:1246`); `should_consolidate_project_store(store: FileMemoryStore, *, now: float | None) -> bool` (`:1270`); `async maybe_consolidate_project_store(store: FileMemoryStore, pool: ModelPool | None, *, workspace_root: Path |...) -> ConsolidationResult` (`:1295`)
@@ -52,7 +52,7 @@ Background memory extraction and consolidation with zero tool access (ADR 0007).
 
 ## `src/penna/context/plugins/__init__.py` (110L)
 
-Global declarative Plugin Packs discovery, containment, and local pack management (ADR 0013).
+Global declarative Plugin Packs discovery, containment, and local pack management (ADR 0006).
 
 - `__all__`: `FOREIGN_KNOWN_FIELDS`, `ITEM_NAME_RX`, `MAX_PLUGIN_PREFIX_LEN`, `PLUGIN_QUALIFIED_RX`, `PREFIX_RX`, `MarketplaceEntry`, `NoticeSeverity`, `PluginAgentAsset`, `PluginDiscoveryResult`, `PluginInstallError`, `PluginMarketplace`, `PluginNotice`, `PluginPack`, `PluginScope`, `PluginSkillAsset`, `PluginSource`, `SkillAssetKind`, `_replace_pack_tree`, `add_marketplace`, `approved_plugin_hooks`, `approved_plugin_mcp`, `async_add_marketplace`, `async_clone_repo`, `async_install_plugin_pack`, `async_refresh_marketplaces`, `default_marketplaces_dir`, `default_plugins_dir`, `discover_plugins`, `filter_plugin_paths_by_scope`, `install_plugin_pack`, `list_marketplaces`, `load_plugin_pack`, `parse_marketplace_manifest`, `plugin_stamp_paths`, `remove_marketplace`, `remove_plugin_pack`, `replace_pack_tree`, `resolve_contained`, `resolve_marketplace_entry`, `set_plugin_enabled`, `set_plugin_exec_approved`, `valid_plugin_item_name`, `valid_plugin_prefix`, `valid_plugin_qualified_name`
 - Imported by: `cli/app.py`, `cli/commands/plugins_cmd.py`, `cli/panels/plugins.py`, `context/project.py`, `runtime/agent/defs.py`
@@ -160,7 +160,7 @@ Skill installation and usage tracking for Penna.
 
 ## `src/penna/context/user_file.py` (534L)
 
-The complete User file '~/.penna/settings.json' and its baseline 'settings.baseline.json' (ADR 0002).
+The complete User file '~/.penna/settings.json' and its baseline 'settings.baseline.json'.
 
 - `__all__`: `BASELINE_NAME`, `SLOTS`, `USER_FILE_NAME`, `Baseline`, `Slot`, `SyncReport`, `builtin_defaults`, `classify`, `constant_names`, `generated_slots`, `merge`, `read_baseline`, `record_explicit`, `record_generated`, `same`, `setting_keys`, `slot_for_setting`, `slot_value`, `sync_user_file`, `update_baseline`
 - Types: [dataclass] `Slot` (`:77`) (`id`); [dataclass] `Baseline` (`:142`) (`to_text`, `copy`); [dataclass] `SyncReport` (`:276`) (`notices`)

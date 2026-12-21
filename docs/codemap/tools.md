@@ -84,11 +84,12 @@ Image support for the Read tool: magic-byte detection, dimensions, and base64 at
 - Imported by: `cli/app.py`
 - Tested by: `tests/helpers/mcp_process_tree.py`, `tests/test_acp_stdio.py`, `tests/test_error_text_secrets.py`, `tests/test_mcp_modern.py`, `tests/test_mcp_trust.py`, `tests/test_sandbox.py`
 
-## `src/penna/tools/mcp/client.py` (837L)
+## `src/penna/tools/mcp/client.py` (840L)
 
-- Types: [Exception] `MCPError` (`:66`); `MCPClient` (`:219`) (`running`, `stderr_tail`, `start`, `notify`, `request`, `close` (+1 more)); `MCPHttpClient` (`:410`) (`running`, `start`, `notify`, `request`, `close`); [dataclass] `MCPServerStatus` (`:648`); `MCPManager` (`:655`) (`start_one`, `start_all`, `reconnect`, `status_list`, `drop_server`, `close_all`)
-- Functions: `async mcp_tools_from_client(client: _MCPBaseClient, *, trusted: bool) -> list[Tool]` (`:386`)
+- Types: [Exception] `MCPError` (`:66`); `MCPClient` (`:219`) (`running`, `stderr_tail`, `start`, `notify`, `request`, `close` (+1 more)); `MCPHttpClient` (`:413`) (`running`, `start`, `notify`, `request`, `close`); [dataclass] `MCPServerStatus` (`:651`); `MCPManager` (`:658`) (`start_one`, `start_all`, `reconnect`, `status_list`, `drop_server`, `close_all`)
+- Functions: `async mcp_tools_from_client(client: _MCPBaseClient, *, trusted: bool) -> list[Tool]` (`:389`)
 - Imported by: `tools/mcp/__init__.py`
+- Tested by: `tests/test_process_tree_cleanup.py`
 
 ## `src/penna/tools/mcp/elicitation.py` (329L)
 

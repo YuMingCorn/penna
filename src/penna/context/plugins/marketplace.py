@@ -108,7 +108,7 @@ def clone_repo(url: str, into: Path) -> None:
 
 
 async def async_clone_repo(url: str, into: Path, *, timeout: float = 120.0) -> None:
-    """Non-blocking, cancellable git clone with process-tree termination and bounded timeout (ADR 0009/0013)."""
+    """Non-blocking, cancellable git clone with process-tree termination and bounded timeout (ADR 0007/0006)."""
     safe_url = validate_git_url(url)
     env = env_copy({"GIT_TERMINAL_PROMPT": "0"})
     try:

@@ -1,6 +1,6 @@
-"""Interactive memory inspection and management panel (ADR 0009).
+"""Interactive memory inspection and management panel (ADR 0007).
 
-互動式記憶檢視與管理面板（ADR 0009）。
+互動式記憶檢視與管理面板（ADR 0007）。
 
 透過回呼解耦記憶讀取、刪除、SHA-256 驗證、重建雜湊與專案記憶整併。
 符合 Penna 全螢幕／行內面板協定（render／handle／insert／editing／closed／field／live）。"""
@@ -215,7 +215,7 @@ class MemoryPanel:
 
     def handle(self, key: str) -> None:
         if self.confirm_delete is not None:
-            # ADR 0009：刪除確認時 Enter / Esc / 其他非 y 鍵一律取消，不關閉面板。
+            # ADR 0007：刪除確認時 Enter / Esc / 其他非 y 鍵一律取消，不關閉面板。
             self.confirm_delete = None
             self.message = (MUTED, "已取消刪除")
             return

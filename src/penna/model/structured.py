@@ -49,7 +49,7 @@ def sanitize_schema_name(raw: str, *, default: str = "output") -> str:
 
 @dataclass(frozen=True)
 class OutputSchema:
-    """Typed contract for schema-constrained model outputs (ADR 0024 Part 1)."""
+    """Typed contract for schema-constrained model outputs (ADR 0004)."""
 
     name: str
     schema: dict[str, Any]

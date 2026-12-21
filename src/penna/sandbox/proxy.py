@@ -1,4 +1,4 @@
-"""Local stdlib HTTP/HTTPS CONNECT domain-allowlist proxy for sandboxed processes (ADR 0023)."""
+"""Local stdlib HTTP/HTTPS CONNECT domain-allowlist proxy for sandboxed processes (ADR 0002)."""
 
 from __future__ import annotations
 

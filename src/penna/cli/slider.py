@@ -1,4 +1,4 @@
-"""Shared discrete Stepped Slider and Stepper primitives for TUI panels (ADR 0009, ADR 0020).
+"""Shared discrete Stepped Slider and Stepper primitives for TUI panels (ADR 0007, ADR 0004).
 
 Pure value-to-stop mapping and track rendering so SettingsPanel and NodeForm
 share one constrained-input contract without duplicating step or clamp logic.

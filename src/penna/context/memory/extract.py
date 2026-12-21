@@ -1,4 +1,4 @@
-"""Background memory extraction and consolidation with zero tool access (ADR 0007).
+"""Background memory extraction and consolidation with zero tool access (ADR 0005).
 
 Extracts durable repository facts and decisions from recent trusted session messages at
 deterministic boundaries (`turn_batch`, `pre_compact`, `session_end`). The extractor model
@@ -647,7 +647,7 @@ def _memory_skip_reason(pool: ModelPool | None, min_context_tokens: int) -> str:
 def resolve_extraction_route(
     pool: ModelPool | None, *, min_context_tokens: int = 0
 ) -> tuple[str | None, str | None, Any | None]:
-    """Resolve an automatic `tier1 -> tier2` route for memory extraction without contending with lead (ADR 0014)."""
+    """Resolve an automatic `tier1 -> tier2` route for memory extraction without contending with lead (ADR 0004)."""
     if pool is None or not pool.is_configured:
         return None, None, None
     if hasattr(pool, "preview_auxiliary"):
@@ -968,7 +968,7 @@ class MemoryExtractor:
 
             async def _run_llm() -> tuple[str | None, list[MemoryCandidate], list[str], list[str], list[str]]:
                 try:
-                    # Zero tool access: tools=[] is mandatory (ADR 0007 + ADR 0005).
+                    # Zero tool access: tools=[] is mandatory (ADR 0005 + ADR 0002).
                     reply = await asyncio.wait_for(
                         ev.stream_text(model.stream(prompt_messages, [])),
                         timeout=timeout_s,

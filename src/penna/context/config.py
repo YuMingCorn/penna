@@ -754,7 +754,7 @@ def config_value(cfg: Any, key: str) -> Any:
     return getattr(cfg, CONFIG_FIELD.get(key, key), None)
 
 
-# ---- 每個設定從哪些來源取值（ADR 0001）-----------------------------------------------------------
+# ---- 每個設定從哪些來源取值 ----------------------------------------------------------------------
 # 設定鍵 → 環境變數與讀法。優先順序本身在 config/sources.py（resolve）；這裡只回答「這個鍵有哪些來源可以給值」。
 
 FLAG_NAMES: dict[str, str] = {"base_url": "--base-url", "model": "--model", "api_key": "--api-key",
@@ -1099,7 +1099,7 @@ def explicit_profile_fields(resolved: Mapping[str, Resolved]) -> set[str]:
 
 
 def _written_in_settings(r: Resolved) -> bool:
-    """A settings file holds this value because someone wrote it, not because Penna generated it (ADR 0002)."""
+    """A settings file holds this value because someone wrote it, not because Penna generated it."""
     return r.source in JSON_SOURCES and not r.generated
 
 

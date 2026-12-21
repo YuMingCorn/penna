@@ -1,7 +1,7 @@
-"""On-demand Alt+J Modal Background Activity Viewer (ADR 0018).
+"""On-demand Alt+J Modal Background Activity Viewer (ADR 0007).
 
 Unifies Background Subagents, Background Shell Jobs / Monitor Streams, and transient
-system activities in a single ADR 0009 keyboard-driven modal with internal list and
+system activities in a single ADR 0007 keyboard-driven modal with internal list and
 detail subviews (never opening a nested modal, avoiding FullScreen._ask_lock deadlocks).
 """
 

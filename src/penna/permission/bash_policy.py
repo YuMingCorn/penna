@@ -1,6 +1,6 @@
 """Shell command segmentation, read-only classification, and outside-workspace path checks.
 
-Security boundary (ADR 0005):
+Security boundary (ADR 0002):
 This module provides deterministic lexical inspection over shell command strings, not an
 OS-level process or filesystem sandbox. Probabilistic LLM-assisted layers
 (PermissionClassifier, prompt hooks, and compaction summaries) carry no security-isolation

@@ -11,7 +11,7 @@ from typing import Any, Protocol
 
 
 def playwright_available() -> bool:
-    """Return True when the optional `playwright` package is importable (ADR 0004)."""
+    """Return True when the optional `playwright` package is importable (ADR 0001)."""
     return importlib.util.find_spec("playwright") is not None
 
 from penna.config.defaults import int_constant

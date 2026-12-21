@@ -1,4 +1,4 @@
-"""Global declarative Plugin Packs discovery, containment, and local pack management (ADR 0013).
+"""Global declarative Plugin Packs discovery, containment, and local pack management (ADR 0006).
 
 Plugin Packs are a strictly user-global declarative distribution layer feeding Penna's
 existing Skills and Named Agents surfaces under mandatory `<Prefix>:<name>` namespaces.

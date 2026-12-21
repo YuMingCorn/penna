@@ -1,4 +1,4 @@
-"""The complete User file `~/.penna/settings.json` and its baseline `settings.baseline.json` (ADR 0002).
+"""The complete User file `~/.penna/settings.json` and its baseline `settings.baseline.json`.
 
 The User file lists every personal setting, model field and Operational Constant with its built-in default, so one
 file shows everything. A later release must still be able to change a default, so Penna records what it wrote:

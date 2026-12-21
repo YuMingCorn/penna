@@ -89,7 +89,7 @@ def language_block(language: str) -> str:
 
 
 def load_user_system_append(home: Path | None = None, *, max_chars: int = USER_SYSTEM_APPEND_MAX_CHARS) -> str:
-    """Load optional user-scope ~/.penna/system-append.md (never project-level; ADR 0002)."""
+    """Load optional user-scope ~/.penna/system-append.md (never project-level; ADR 0001)."""
     base_dir = (home / ".penna") if home is not None else user_config_dir()
     path = base_dir / USER_SYSTEM_APPEND_FILE
     try:

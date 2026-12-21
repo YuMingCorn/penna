@@ -929,7 +929,7 @@ CLASSIFIER_FAIL_CLOSED_REMINDER = (
 )
 
 def _set_model_route_instant(app: App, role: str, node_name: str, scope: str) -> tuple[bool, str, str]:
-    """Atomically save one Role Route to `scope` and sync live ModelPool (strict ADR 0005 fail-closed)."""
+    """Atomically save one Role Route to `scope` and sync live ModelPool (strict ADR 0002 fail-closed)."""
     if role not in VALID_ROLES:
         return False, f"未知角色 {role!r}", "red"
     pool = app.agent.services.model_pool

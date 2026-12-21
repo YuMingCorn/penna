@@ -1,6 +1,6 @@
 """Runtime-agnostic structured timeline for subagent transcripts.
 
-Captures streaming thinking/text deltas, tool calls (with ADR 0012 consecutive
+Captures streaming thinking/text deltas, tool calls (with ADR 0007 consecutive
 Read coalescing), nested subagent spawns/completions, and compaction/permission
 notices into a bounded, thread-safe snapshot log. Contains zero UI imports.
 """

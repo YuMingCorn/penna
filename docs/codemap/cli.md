@@ -190,7 +190,7 @@ Interactive CLI panel modules for Penna.
 
 ## `src/penna/cli/panels/activity.py` (945L)
 
-On-demand Alt+J Modal Background Activity Viewer (ADR 0018).
+On-demand Alt+J Modal Background Activity Viewer (ADR 0007).
 
 - Types: [dataclass] `ActivityItem` (`:79`); `ActivityPanel` (`:253`) (`refresh`, `selected_item`, `handle`, `insert`, `render`)
 - Functions: `coerce_activity_item(raw: Any) -> ActivityItem` (`:104`)
@@ -225,7 +225,7 @@ Shared display primitives, style tokens, and probe formatters for CLI settings/m
 
 ## `src/penna/cli/panels/memory.py` (577L)
 
-Interactive memory inspection and management panel (ADR 0009).
+Interactive memory inspection and management panel (ADR 0007).
 
 - Types: [dataclass] `MemoryStatusSummary` (`:45`); [dataclass] `MemoryEntry` (`:52`); [dataclass] `MemorySnapshot` (`:62`); `MemoryPanel` (`:76`) (`read_only`, `refresh`, `selected_entry`, `handle`, `insert`, `render`)
 - Imported by: `cli/commands/memory_cmd.py`
@@ -249,7 +249,7 @@ Model node form, draft state, and provider templates for /settings and /model ad
 
 ## `src/penna/cli/panels/plugins.py` (612L)
 
-Declarative Plugin Packs inspection and management panel (ADR 0009 / ADR 0013).
+Declarative Plugin Packs inspection and management panel (ADR 0007 / ADR 0006).
 
 - Types: `PluginsPanel` (`:61`) (`refresh`, `selected_pack`, `handle`, `insert`, `render`)
 - Imported by: `cli/commands/plugins_cmd.py`
@@ -354,13 +354,14 @@ UI controls, Question/UiContext models, and hint/completion constants.
 - Imported by: `cli/screen/__init__.py`, `cli/screen/bindings.py`, `cli/screen/fullscreen.py`, `cli/screen/overlays.py`
 - Tested by: `tests/test_settings_scope_unification.py`, `tests/test_tui_fade_and_task_collapse.py`
 
-## `src/penna/cli/screen/fullscreen.py` (1634L)
+## `src/penna/cli/screen/fullscreen.py` (1753L)
 
 FullScreen prompt_toolkit application controller for Penna CLI.
 
 - Types: `FullScreen` (`:156`) (`console`, `set_spinner_spec`, `set_commands`, `set_history`, `has_draft`, `take_pending` (+47 more))
+- Functions: `detach_win32_input_handle(inp: object) -> None` (`:1639`); `install_safe_win32_handles(inp: object) -> bool` (`:1654`)
 - Imported by: `cli/screen/__init__.py`
-- Tested by: `tests/test_btw_command.py`, `tests/test_tui_fade_and_task_collapse.py`
+- Tested by: `tests/test_btw_command.py`, `tests/test_cli_contracts_and_plugin_alias.py`, `tests/test_tui_fade_and_task_collapse.py`
 
 ## `src/penna/cli/screen/overlays.py` (386L)
 
@@ -386,7 +387,7 @@ Transcript buffer, fragment wrapping/formatting helpers, and TranscriptSink.
 
 ## `src/penna/cli/slider.py` (205L)
 
-Shared discrete Stepped Slider and Stepper primitives for TUI panels (ADR 0009, ADR 0020).
+Shared discrete Stepped Slider and Stepper primitives for TUI panels (ADR 0007, ADR 0004).
 
 - Types: [dataclass] `SliderSpec` (`:18`)
 - Functions: `numeric_slider(min_value: int | float, max_value: int | float, step: int | float, *, inc...) -> SliderSpec` (`:45`); `preset_slider(items: tuple[tuple[Any, str]..., *, allow_custom: bool, show_bar: bool, u...) -> SliderSpec` (`:92`); `slider_index(spec: SliderSpec, current: Any) -> int` (`:116`); `step_slider(spec: SliderSpec, index: int, delta: int) -> int` (`:149`); `render_slider_bar(spec: SliderSpec, index: int, *, track_width: int, active: bool, label_ov...) -> str` (`:154`); `slider_value_label(spec: SliderSpec, current: Any, *, format_custom: Callable[[Any], str] ...) -> str` (`:181`)

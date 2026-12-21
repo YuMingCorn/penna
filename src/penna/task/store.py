@@ -185,7 +185,7 @@ def _open_blockers(blocked_by: list[str], tasks: dict[str, Task]) -> list[str]:
 
 
 def is_delegated_child(parent_owner: str, child_agent: str) -> bool:
-    """Return True when `child_agent` is a subagent spawned (directly or transitively) by `parent_owner` (ADR 0008)."""
+    """Return True when `child_agent` is a subagent spawned (directly or transitively) by `parent_owner` (ADR 0003)."""
     if not parent_owner or not child_agent or parent_owner == child_agent:
         return False
     if parent_owner == "lead":

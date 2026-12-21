@@ -456,7 +456,7 @@ _SKILL_SOURCE_PRIORITY: dict[SkillSource, int] = {
 
 
 def skill_catalog_budget_chars(context_tokens: int = 0) -> int:
-    """Deterministic character budget for `<available-skills>`, scaled at 2% of context window (ADR 0005)."""
+    """Deterministic character budget for `<available-skills>`, scaled at 2% of context window (ADR 0002)."""
     if context_tokens <= 0:
         return SKILL_CATALOG_DEFAULT_CHARS
     scaled = int(context_tokens * SKILL_CATALOG_WINDOW_FRACTION * SKILL_CATALOG_CHARS_PER_TOKEN)

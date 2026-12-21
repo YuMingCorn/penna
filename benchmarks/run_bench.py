@@ -632,7 +632,7 @@ def render_scorecard(
     web_disabled = meta.get("web_disabled", True)
 
     lines: list[str] = [
-        "# Live Harness Benchmark Scorecard (ADR 0016 / ADR 0026)",
+        "# Live Harness Benchmark Scorecard (ADR 0009)",
         "",
         "## Fairness & Reproducibility Metadata",
         "",
@@ -905,7 +905,7 @@ def run_live(
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     valid_runners = ",".join(sorted(RUNNER_REGISTRY))
     p = argparse.ArgumentParser(
-        description="ADR 0016 / ADR 0026 Live Harness Benchmark & Baseline Ladder"
+        description="ADR 0009 Live Harness Benchmark & Baseline Ladder"
     )
     p.add_argument(
         "--track",

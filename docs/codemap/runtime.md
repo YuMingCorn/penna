@@ -87,7 +87,7 @@ Lifecycle Hook dispatcher covering the thirteen agent loop events.
 
 ## `src/penna/runtime/core/loop_guard.py` (1358L)
 
-Tiered, peelable Loop Guard (Rule -> State -> LLM) for runtime doom-loop control (ADR 0017).
+Tiered, peelable Loop Guard (Rule -> State -> LLM) for runtime doom-loop control (ADR 0002).
 
 - Types: [dataclass] `LoopGuardConfig` (`:141`) (`from_guards`); [dataclass] `LoopJudgeVerdict` (`:175`); [dataclass] `ToolCallFingerprint` (`:185`); [dataclass] `StepDigest` (`:196`); [dataclass] `LoopIntercept` (`:211`); [dataclass] `LoopBreak` (`:222`); [dataclass] `PermissionDenialAction` (`:231`); [dataclass] `CompactionBreak` (`:237`); `LoopGuard` (`:365`) (`update_toggles`, `max_identical_calls`, `max_compactions_without_progress`, `cache_summary_chars`, `max_loop_intercepts`, `max_cycle_period` (+31 more))
 - Functions: `build_llm_judge_prompt(goal: str, recent_steps: Sequence[StepDigest |...) -> list[dict[str, str]]` (`:244`); `parse_llm_judge_verdict(text: object) -> LoopJudgeVerdict | None` (`:284`); `should_run_llm_judge(turns_without_progress: int, *, single_slot: bool, lower_layers_enabled: ...) -> bool` (`:325`)

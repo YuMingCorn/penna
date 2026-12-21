@@ -21,7 +21,7 @@ Shell command segmentation, read-only classification, and outside-workspace path
 - Imported by: `cli/app.py`, `cli/commands/rewind_cmd.py`
 - Tested by: `tests/sigkill_child.py`, `tests/test_props_forge_v3_runtime_tui.py`, `tests/test_props_permission_checkpoint.py`, `tests/test_session_wal.py`, `tests/test_sigkill_recovery.py`
 
-## `src/penna/permission/engine.py` (1821L)
+## `src/penna/permission/engine.py` (1825L)
 
 - Types: [dataclass] `Decision` (`:113`); [NamedTuple] `CommandViews` (`:689`); [dataclass] `CheckScope` (`:1037`) (`never_asks`, `resolved`, `target`, `bash_outside`); [Protocol] `Classifier` (`:1113`) (`classify`); [dataclass] `PermissionEngine` (`:1125`) (`is_hard_sandbox`, `from_strings`, `read_deny_filter`, `hidden_from_model`, `hidden_in_plan`, `decide` (+8 more))
 - Functions: `mode_table() -> str` (`:96`); `canonical_target(path: Path) -> Path` (`:136`); `normalized_host(host: str) -> str` (`:149`); `deny_ask_match_views(command: str, depth: int, finds: bool) -> CommandViews` (`:761`)

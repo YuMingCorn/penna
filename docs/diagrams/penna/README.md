@@ -124,7 +124,7 @@
 | **views・tui_state・theme・pager** | card (自建) | `src/penna/cli/views.py:1`<br>`src/penna/cli/tui_state.py:1`<br>`src/penna/cli/theme.py:1` | 將狀態計算與終端渲染分離。 |
 | **cli/panels/（9 檔互動模態與底欄面板）** | card (自建) | `src/penna/cli/panels/panel.py:181`<br>`src/penna/cli/panels/model.py:1`<br>`src/penna/cli/panels/activity.py:1` | ? / runtime-bound：透過 ModelsCallbacks 注入儲存與探測回呼。 |
 | **cli/commands/（9 檔斜線指令）** | card (自建) | `src/penna/cli/commands/__init__.py:72`<br>`src/penna/cli/commands/registry.py:34` | ? / runtime-bound：首次呼叫 dispatch() 時載入全部子指令模組。 |
-| **cli/acp.py（ACP JSON-RPC 2.0 Stdio 伺服器）** | card (自建) | `src/penna/cli/acp.py:562` | 對應 ADR 0024，提供標準 Agent Client Protocol 互通介面。 |
+| **cli/acp.py（ACP JSON-RPC 2.0 Stdio 伺服器）** | card (自建) | `src/penna/cli/acp.py:562` | 對應 ADR 0006，提供標準 Agent Client Protocol 互通介面。 |
 | **cli/trace_cli.py（離線 Trace CLI）** | card (自建) | `src/penna/cli/trace_cli.py:330` | 結合 trace/diagnostics.py、trace/export.py 與 runtime/core/replay.py。 |
 | **終端能力與 UI 輔助元件** | card (自建) | `src/penna/cli/term.py:1`<br>`src/penna/cli/clipboard.py:1`<br>`src/penna/cli/editor.py:1` | 處理跨平台終端寬度、同步輸出緩衝與無外掛剪貼簿複製。 |
 | **cli/ 外部與下層依賴邊界總結（禁止任何下層套件反向匯入 cli/）** | card (自建) | `CODEBASE_MAP.md:20` | 除 __main__.py 外無任何模組匯入 penna.cli。 |
@@ -226,9 +226,9 @@
 | --- | --- | --- | --- |
 | **分層設定・專案指令與前綴（config / settings / project / prompt）** | zone | `src/penna/context/config.py:567`<br>`src/penna/context/settings.py:613`<br>`src/penna/context/prompt.py:176` | 管理 dotenv、三層 settings.json、baseline 同步、@import 展開與靜態系統提示詞。 |
 | **對話持久化・壓縮與側車** | zone | `src/penna/context/session.py:457`<br>`src/penna/context/compact.py:225`<br>`src/penna/context/precompute.py:80` | Append-only JSONL WAL 與背景 Sidecar 預先摘要，支援長對話無痛壓縮與 /recap。 |
-| **作用域持久化記憶（context/memory/ 3 檔・ADR 0007）** | zone | `src/penna/context/memory/store.py:276`<br>`src/penna/context/memory/extract.py:624` | 路徑穿越防護、秘密與注入消毒、零工具背景萃取與定期整合。 |
+| **作用域持久化記憶（context/memory/ 3 檔・ADR 0005）** | zone | `src/penna/context/memory/store.py:276`<br>`src/penna/context/memory/extract.py:624` | 路徑穿越防護、秘密與注入消毒、零工具背景萃取與定期整合。 |
 | **聲明式外掛套件與技能生態（context/plugins/ 6 檔 & skills/ 3 檔）** | zone | `src/penna/context/plugins/discovery.py:248`<br>`src/penna/context/skills/install.py:232` | ? / runtime-bound：動態掃描本地與市集外掛，hooks/MCP 必須經 exec-approved 才啟用。 |
-| **config.py & user_file.py** | card (自建) | `src/penna/context/config.py:567`<br>`src/penna/context/user_file.py:276` | ADR 0002：區分使用者明示覆寫與系統產生預設槽位。 |
+| **config.py & user_file.py** | card (自建) | `src/penna/context/config.py:567`<br>`src/penna/context/user_file.py:276` | 區分使用者明示覆寫與系統產生預設槽位。 |
 | **settings.py（三層設定讀寫）** | card (自建) | `src/penna/context/settings.py:79`<br>`src/penna/context/settings.py:613` | 單一分層設定讀寫引擎，支援本地模型與路由即時更新。 |
 | **project.py & frontmatter.py** | card (自建) | `src/penna/context/project.py:592`<br>`src/penna/context/frontmatter.py:151` | ? / runtime-bound：動態掃描磁碟指令檔與技能目錄。 |
 | **prompt.py（凍結前綴組裝）** | card (自建) | `src/penna/context/prompt.py:167`<br>`src/penna/context/prompt.py:176` | 最大化 vLLM / SGLang / Anthropic Prompt Cache 命中率。 |
@@ -288,7 +288,7 @@
 | **model/pool.py（ModelPool & 熔斷）** | card (自建) | `src/penna/model/pool.py:575`<br>`src/penna/model/pool.py:640`<br>`src/penna/model/pool.py:1730` | ? / runtime-bound：執行期依健康度自動切換備援鏈。 |
 | **model/endpoint.py（並發槽位控制）** | card (自建) | `src/penna/model/endpoint.py:15`<br>`src/penna/model/endpoint.py:170`<br>`src/penna/model/endpoint.py:374` | 避免主代理與子代理同時塞爆單機 GPU 推論槽位。 |
 | **model/dialect.py（本地引擎方言）** | card (自建) | `src/penna/model/dialect.py:37`<br>`src/penna/model/dialect.py:75`<br>`src/penna/model/dialect.py:157` | ? / runtime-bound：依端點回傳 JSON 特徵動態評分選方言。 |
-| **capabilities・sampling・pricing** | card (自建) | `src/penna/model/capabilities.py:99`<br>`src/penna/model/sampling.py:31`<br>`src/penna/model/pricing.py:44` | ADR 0020 能力協商模型設定單一真相來源。 |
+| **capabilities・sampling・pricing** | card (自建) | `src/penna/model/capabilities.py:99`<br>`src/penna/model/sampling.py:31`<br>`src/penna/model/pricing.py:44` | ADR 0004 能力協商模型設定單一真相來源。 |
 | **model/client.py（OpenAI SSE 客戶端）** | card (自建) | `src/penna/model/client.py:369`<br>`src/penna/model/client.py:437`<br>`src/penna/model/client.py:587` | 基於 httpx 串接所有 OpenAI 相容端點。 |
 | **providers/__init__ & base.py** | card (自建) | `src/penna/model/providers/__init__.py:42`<br>`src/penna/model/providers/base.py:39` | ? / runtime-bound：依設定字串選用 openai/anthropic/gemini/codex。 |
 | **providers/anthropic.py** | card (外部服務) | `src/penna/model/providers/anthropic.py:534` | 對接 Anthropic 原生協定與快取斷點。 |
@@ -296,9 +296,9 @@
 | **model/structured.py（結構化輸出）** | card (自建) | `src/penna/model/structured.py:51`<br>`src/penna/model/structured.py:317` | 支援 CLI --output-schema 與內部分類器嚴格 JSON 回應。 |
 | **repetition.py & thinking.py** | card (自建) | `src/penna/model/repetition.py:37`<br>`src/penna/model/thinking.py:6` | 防止本地開源模型陷入無限思考或複讀輸出。 |
 | **model/classifier.py（Auto 模式權限分類器）** | card (自建) | `src/penna/model/classifier.py:53`<br>`src/penna/model/classifier.py:157` | 由 permission/engine.py 於 auto 模式下非同步呼叫。 |
-| **trace/recorder.py（無損 Trace v2）** | card (自建) | `src/penna/trace/recorder.py:229`<br>`src/penna/trace/recorder.py:709`<br>`src/penna/trace/recorder.py:820` | ADR 0021：預設 opt-in，提供完整可重現執行軌跡。 |
+| **trace/recorder.py（無損 Trace v2）** | card (自建) | `src/penna/trace/recorder.py:229`<br>`src/penna/trace/recorder.py:709`<br>`src/penna/trace/recorder.py:820` | ADR 0008：預設 opt-in，提供完整可重現執行軌跡。 |
 | **trace/observability.py（5 支柱觀測）** | card (自建) | `src/penna/trace/observability.py:58`<br>`src/penna/trace/observability.py:222` | ? / runtime-bound：register_trace_factory 註冊 Session 對應實例。 |
-| **trace/diagnostics.py（離線診斷）** | card (自建) | `src/penna/trace/diagnostics.py:714`<br>`src/penna/trace/diagnostics.py:976`<br>`src/penna/trace/diagnostics.py:1073` | ADR 0022：對應 penna trace inspect / cache / diff。 |
+| **trace/diagnostics.py（離線診斷）** | card (自建) | `src/penna/trace/diagnostics.py:714`<br>`src/penna/trace/diagnostics.py:976`<br>`src/penna/trace/diagnostics.py:1073` | ADR 0008：對應 penna trace inspect / cache / diff。 |
 | **trace/export.py & _redaction.py** | card (自建) | `src/penna/trace/export.py:627`<br>`src/penna/trace/_redaction.py:51` | 對應 penna trace export，可直接銜接微調與評測管線。 |
 | **m_pool -> m_end** | connector | `src/penna/model/pool.py:640` | 透過 Endpoint 控制同 URL 並發槽位。 |
 | **SSE 派發** | connector | `src/penna/model/pool.py:1730` | 依角色與熔斷狀態呼叫 OpenAI 或雲端 Provider。 |
@@ -340,7 +340,7 @@
 | --- | --- | --- | --- |
 | **確定性權限與 Git 快照（src/penna/permission/ 5 檔）** | zone | `src/penna/permission/engine.py:1124`<br>`src/penna/permission/checkpoint.py:94` | 實作 6 種權限模式、Bash 詞法安全策略、工作區信任與暫存 Git Index 快照回溯。 |
 | **ToolRegistry 與內建工具箱（src/penna/tools/ 18 檔）** | zone | `src/penna/tools/base.py:244`<br>`src/penna/tools/__init__.py:17` | 統一 Schema 驗證與唯讀/寫入分類，按需透過 ToolSearch 展開延遲工具。 |
-| **現代 MCP 客戶端（src/penna/tools/mcp/ 5 檔・ADR 0024）** | zone | `src/penna/tools/mcp/client.py:655`<br>`src/penna/tools/mcp/oauth.py:310` | ? / runtime-bound：連線後動態合成 deferred MCP 工具並註冊至 ToolRegistry。 |
+| **現代 MCP 客戶端（src/penna/tools/mcp/ 5 檔・ADR 0006）** | zone | `src/penna/tools/mcp/client.py:655`<br>`src/penna/tools/mcp/oauth.py:310` | ? / runtime-bound：連線後動態合成 deferred MCP 工具並註冊至 ToolRegistry。 |
 | **OS 沙箱與任務工作樹** | zone | `src/penna/sandbox/sandbox.py:407`<br>`src/penna/task/worktree.py:38` | 提供跨平台行程隔離、網域白名單代理、檔案鎖 Task DAG 與 Git Worktree 隔離合併。 |
 | **permission/engine.py（6 模式裁決）** | card (自建) | `src/penna/permission/engine.py:1112`<br>`src/penna/permission/engine.py:1124`<br>`src/penna/permission/engine.py:1594` | 唯讀模式直接於源頭遮罩寫入工具 Schema。 |
 | **bash_policy.py（詞法策略）** | card (自建) | `src/penna/permission/bash_policy.py:38`<br>`src/penna/permission/bash_policy.py:218` | 以詞法結構而非脆弱正規式防堵危險 Shell 拼接。 |
@@ -354,7 +354,7 @@
 | **mcp/http.py & mcp/oauth.py** | card (自建) | `src/penna/tools/mcp/http.py:17`<br>`src/penna/tools/mcp/oauth.py:310` | 使用 httpx 串接現代遠端 MCP 伺服器。 |
 | **mcp/elicitation.py（MCP 互動詢問轉接器）** | card (自建) | `src/penna/tools/mcp/elicitation.py:69`<br>`src/penna/tools/mcp/elicitation.py:286` | 統一外部 MCP 工具與內建工具之使用者互動體驗。 |
 | **sandbox/sandbox.py（分級 OS 隔離）** | card (自建) | `src/penna/sandbox/sandbox.py:37`<br>`src/penna/sandbox/sandbox.py:407` | ? / runtime-bound：執行期以 shutil.which 與 ctypes 偵測可用後端。 |
-| **sandbox/proxy.py（網域白名單代理）** | card (自建) | `src/penna/sandbox/proxy.py:59`<br>`src/penna/sandbox/proxy.py:196` | ADR 0023：搭配沙箱實作最小權限網路出口控制。 |
+| **sandbox/proxy.py（網域白名單代理）** | card (自建) | `src/penna/sandbox/proxy.py:59`<br>`src/penna/sandbox/proxy.py:196` | ADR 0002：搭配沙箱實作最小權限網路出口控制。 |
 | **task/store.py & task/runner.py** | card (自建) | `src/penna/task/store.py:206`<br>`src/penna/task/runner.py:64` | 透過 tools/tasks.py 暴露 TaskCreate/Update/List/Get。 |
 | **task & tools worktree** | card (自建) | `src/penna/task/worktree.py:38`<br>`src/penna/tools/worktree.py:42` | 讓並行子代理於隔離分支修改程式碼而不互相干擾。 |
 | **p_eng -> p_bash** | connector | `src/penna/permission/engine.py:1124` | Bash 權限判定委派詞法分析器。 |

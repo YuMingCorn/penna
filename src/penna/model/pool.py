@@ -88,7 +88,7 @@ def normalize_tier(raw: Any) -> str:
 
 @dataclass(frozen=True)
 class DispatchDecision:
-    """Result of unified auxiliary slot-aware dispatch (ADR 0014)."""
+    """Result of unified auxiliary slot-aware dispatch (ADR 0004)."""
     node_name: str
     model: OpenAIModel | RoleModel
     reservation: SlotReservation | None = None
@@ -1347,7 +1347,7 @@ class ModelPool:
         background: bool = True,
         probe_slots: bool = True,
     ) -> DispatchDecision | None:
-        """Unified two-phase slot-aware auxiliary dispatcher (ADR 0014).
+        """Unified two-phase slot-aware auxiliary dispatcher (ADR 0004).
 
         Phase 1 (async): single-flight GET /slots refresh on healthy usable llama.cpp tier1 endpoints.
         Phase 2 (strictly synchronous, zero awaits): capacity check and atomic slot pre-reservation.

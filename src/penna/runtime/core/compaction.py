@@ -276,7 +276,7 @@ async def _dispatch_summary(
     min_context_tokens: int = 0,
     explicit: str = "",
 ) -> _SummaryDispatch | None:
-    """Resolve a summary worker via unified slot-aware dispatch (ADR 0014), with safe fallback for minimal stubs."""
+    """Resolve a summary worker via unified slot-aware dispatch (ADR 0004), with safe fallback for minimal stubs."""
     pool = agent.services.model_pool
     lead = agent.lead_model
     lead_window = agent.window_tokens()

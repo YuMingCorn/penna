@@ -1415,7 +1415,7 @@ def set_plugin_disabled(prefix: str, disabled: bool, *, home: Path | None = None
 
 
 def set_plugin_exec_approved(prefix: str, approved: bool, *, home: Path | None = None) -> list[str]:
-    """Atomically update user-scope `approvedPluginExec` in `~/.penna/settings.json` (ADR 0013)."""
+    """Atomically update user-scope `approvedPluginExec` in `~/.penna/settings.json` (ADR 0006)."""
     return _update_user_plugin_list(
         "approvedPluginExec",
         prefix,

@@ -45,7 +45,7 @@ def test_no_raw_control_characters_in_python_sources():
 
 
 def test_e2e_suite_forbids_mocks_and_fake_models():
-    """ADR 0016: tests/e2e/test_*.py must exercise real processes/servers/tools with zero mocks."""
+    """ADR 0009: tests/e2e/test_*.py must exercise real processes/servers/tools with zero mocks."""
     e2e_dir = Path(__file__).resolve().parent / "e2e"
     forbidden = re.compile(r"\b(FakeModel|SimpleNamespace|MagicMock|AsyncMock|unittest\.mock|monkeypatch)\b")
     offenders: list[str] = []
@@ -54,7 +54,7 @@ def test_e2e_suite_forbids_mocks_and_fake_models():
             m = forbidden.search(line)
             if m:
                 offenders.append(f"{py.name}:{n} forbidden token {m.group(0)!r}")
-    assert not offenders, "ADR 0016 violation — mocks forbidden in tests/e2e/:\n" + "\n".join(offenders)
+    assert not offenders, "ADR 0009 violation — mocks forbidden in tests/e2e/:\n" + "\n".join(offenders)
 
 
 def _runtime_subpackage_edges() -> tuple[dict[str, set[str]], dict[tuple[str, str], list[str]]]:

@@ -2,7 +2,7 @@
 
 Reproducible, zero-LLM-judge evaluation suite for Penna. Every task executes sequentially (1-slot GPU safe), enforces strict out-of-sandbox grading, and treats any timeout, crash, non-zero exit, harness error, or grader exception as `FAIL`.
 
-For design rationale and fairness invariants, see [ADR 0016](../docs/adr/0016-test-pyramid-inversion-and-live-harness-benchmarking.md) and [ADR 0026](../docs/adr/0026-open-benchmark-aa-public-track-and-harness-lift.md).
+For design rationale and fairness invariants, see [ADR 0009](../docs/adr/0009-zero-mock-e2e-verification-and-harness-lift-benchmarking.md).
 
 ## Evaluation Tracks
 

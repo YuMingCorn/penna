@@ -304,7 +304,7 @@ class ToolRegistry:
     def render_deferred_catalog(self, hide: Callable[["Tool"], bool] | None = None, *,
                                 max_entries: int = DEFERRED_CATALOG_MAX_ENTRIES,
                                 max_chars: int = DEFERRED_CATALOG_MAX_CHARS) -> str:
-        """Render `<deferred-tools>` under deterministic ordering and entry/character caps (ADR 0004).
+        """Render `<deferred-tools>` under deterministic ordering and entry/character caps (ADR 0001).
 
         Includes all non-hidden deferred tools (even after ToolSearch activation) so the frozen
         system prefix never mutates if rebuilt later in the session.
