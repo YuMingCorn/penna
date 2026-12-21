@@ -141,20 +141,23 @@ class ThemeRun:
 def theme_run(tmp_path_factory) -> ThemeRun:
     base = tmp_path_factory.mktemp("theme")
     with TuiModelServer([]) as server:
-        with open_tui(base / "work", server) as term:
-            before = chrome_colors(term)
-            banner = locate(term, "✻")
-            if banner is None:
-                raise LookupError(f"no welcome banner on the screen\n{term.dump()}")
-            banner_before = cell_fg(term, *banner)
-            run_command(term, "/theme sunset", "已切換 TUI 主題為 sunset")
-            term.wait_stable(0.5)
-            banner = locate(term, "✻")
-            reply = locate(term, "已切換 TUI 主題為 sunset")
-            if banner is None or reply is None:
-                raise LookupError(f"banner {banner} or confirmation line {reply} not on the screen\n{term.dump()}")
-            return ThemeRun(before, chrome_colors(term), banner_before, cell_fg(term, *banner), cell_fg(term, *reply),
-                            term.dump())
+        # Force 24-bit color: POSIX Vt100_Output ignores COLORTERM and defaults to 256 colors.
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setenv("PROMPT_TOOLKIT_COLOR_DEPTH", "DEPTH_24_BIT")
+            with open_tui(base / "work", server) as term:
+                before = chrome_colors(term)
+                banner = locate(term, "✻")
+                if banner is None:
+                    raise LookupError(f"no welcome banner on the screen\n{term.dump()}")
+                banner_before = cell_fg(term, *banner)
+                run_command(term, "/theme sunset", "已切換 TUI 主題為 sunset")
+                term.wait_stable(0.5)
+                banner = locate(term, "✻")
+                reply = locate(term, "已切換 TUI 主題為 sunset")
+                if banner is None or reply is None:
+                    raise LookupError(f"banner {banner} or confirmation line {reply} not on the screen\n{term.dump()}")
+                return ThemeRun(before, chrome_colors(term), banner_before, cell_fg(term, *banner), cell_fg(term, *reply),
+                                term.dump())
 
 
 def test_theme_command_recolors_the_rule_prompt_status_bar_and_new_output_at_once(theme_run):
@@ -177,18 +180,21 @@ def test_theme_command_also_recolors_what_was_already_on_screen(theme_run):
 
 def test_theme_picker_previews_each_theme_while_moving_and_esc_puts_the_old_one_back(tmp_path):
     with TuiModelServer([]) as server:
-        with open_tui(tmp_path / "work", server) as term:
-            start = chrome_colors(term)
-            submit(term, "/theme")
-            term.wait_for("選擇 TUI 主題", 10)
-            time.sleep(0.8)                                                # the choice list ignores keys for 0.5 s
-            for key, name in ((DOWN, "sunset"), (DOWN, "forest")):
-                term.send(key)
-                term.wait_until(lambda: cell_fg(term, rule_row(term), 3) == hex_of(THEMES[name].rule), 10,
-                                f"the rule in the {name} color while the picker is on {name}")
-            term.send(ESC)
-            term.wait_until(lambda: prompt_text(term) == "", 10, "the prompt back after Esc")
-            assert chrome_colors(term) == start, term.dump()
+        # Force 24-bit color: in 256-color mode both sunset.rule and forest.rule collapse to #303030.
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setenv("PROMPT_TOOLKIT_COLOR_DEPTH", "DEPTH_24_BIT")
+            with open_tui(tmp_path / "work", server) as term:
+                start = chrome_colors(term)
+                submit(term, "/theme")
+                term.wait_for("選擇 TUI 主題", 10)
+                time.sleep(0.8)                                                # the choice list ignores keys for 0.5 s
+                for key, name in ((DOWN, "sunset"), (DOWN, "forest")):
+                    term.send(key)
+                    term.wait_until(lambda: cell_fg(term, rule_row(term), 3) == hex_of(THEMES[name].rule), 10,
+                                    f"the rule in the {name} color while the picker is on {name}")
+                term.send(ESC)
+                term.wait_until(lambda: prompt_text(term) == "", 10, "the prompt back after Esc")
+                assert chrome_colors(term) == start, term.dump()
 
 
 # ---- item 4: copying text from the transcript ----------------------------------------------------------------------

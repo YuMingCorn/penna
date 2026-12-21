@@ -109,11 +109,12 @@ def test_bare_model_opens_the_keyboard_panel_probes_in_place_and_esc_closes_it(t
             term.wait_for("寫入範圍", 15)                                  # row 0 is the scope selector
             assert locate(term, "Models 模型") is not None, term.dump()
             assert locate(term, "角色分流") is not None, term.dump()
+            hint = "a 新增 · Enter 編輯 · d 刪除 · p 探測 · 角色分流即時寫入 · Esc/q 關閉"
             term.send("\x1b[B")                                            # move down to the first node row
-            term.wait_for("e/Enter 編輯", 15)                              # the panel's key hint row
+            term.wait_for(hint, 15)                                        # the panel's key hint row
             term.send("p")
             term.wait_until(lambda: any("OK (" in row for row in term.screen_lines()), 20,
                             "the probe result in the node row")
-            assert locate(term, "e/Enter 編輯") is not None, term.dump()   # the panel stayed open while probing
+            assert locate(term, hint) is not None, term.dump()             # the panel stayed open while probing
             term.send("\x1b")
-            term.wait_until(lambda: locate(term, "e/Enter 編輯") is None, 10, "the panel to close")
+            term.wait_until(lambda: locate(term, hint) is None, 10, "the panel to close")

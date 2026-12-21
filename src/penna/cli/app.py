@@ -544,7 +544,7 @@ def cycle_permission_mode(agent: Agent, *, console: Console | None = None) -> st
     agent.scope.session.record(ev_mod.SettingChanged(scope="session", key="permission_mode", old=current, new=nxt,
                                                      source="shift_tab"))
     if nxt == "auto" and not bool(getattr(agent.config, "llm_judges_enabled", False)):
-        warn = "auto 模式需在使用者設定啟用 llm_judges_enabled（/config set llm_judges_enabled true）；目前依 ADR 0005 維持 fail-closed"
+        warn = "auto 模式需在使用者設定啟用 llm_judges_enabled（/config set llm_judges_enabled true）；目前維持 fail-closed"
         if console is not None:
             console.print(_attr("diagnostic_warning")(warn, console=console), soft_wrap=True)
         return "權限模式：auto（llm_judges_enabled 未啟用，維持 fail-closed；Shift+Tab 切換）"
@@ -925,7 +925,7 @@ PRINT_STDIN_MAX_CHARS = 1_000_000
 
 
 def compose_print_prompt(cli_prompt: str, stdin_text: str) -> str:
-    """Combine `-p` prompt argument with piped stdin content for Unix pipe composability (ADR 0006)."""
+    """Combine `-p` prompt argument with piped stdin content for Unix pipe composability (ADR 0001)."""
     head = (cli_prompt or "").strip()
     piped = (stdin_text or "").strip()
     if head and piped:
@@ -948,7 +948,7 @@ def _stdin_pipe_has_data(stream: Any, wait_s: float = 0.05) -> bool:
         return True  # StringIO or custom test stream: read normally
     if stat.S_ISREG(mode):
         return True
-    if os.name == "nt":
+    if sys.platform == "win32":
         if not stat.S_ISFIFO(mode):
             return True
         try:

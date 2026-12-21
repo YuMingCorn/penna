@@ -18,15 +18,21 @@ class RepetitionAlert:
 
 
 
-@dataclass(kw_only=True, slots=True)
-class Event:
-    agent: str = "lead"
+class _EventBase:
+    """Non-slotted-rebuilt base so zero-arg super() in __init_subclass__ works on Python 3.11/3.12."""
+
+    __slots__ = ()
     type: ClassVar[str] = "event"
-    is_delta: ClassVar[bool] = False
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
         cls.type = re.sub(r"(?<!^)(?=[A-Z])", "_", cls.__name__).lower()
+
+
+@dataclass(kw_only=True, slots=True)
+class Event(_EventBase):
+    agent: str = "lead"
+    is_delta: ClassVar[bool] = False
 
     def to_dict(self) -> dict[str, Any]:
         return {"type": self.type, **asdict(self)}

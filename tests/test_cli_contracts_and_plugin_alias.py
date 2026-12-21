@@ -479,3 +479,87 @@ def test_try_build_error_and_huge_effort_echo_truncated_in_json_and_text_modes(t
     _assert_no_traceback(res_eff_text)
     assert len(res_eff_text.stderr) < 300
     assert "x" * 100 not in res_eff_text.stderr
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows-only _Win32Handles teardown race")
+def test_safe_win32_handles_ignores_queued_ready_after_remove_and_executor_shutdown() -> None:
+    import ctypes
+
+    from prompt_toolkit.input.win32 import _Win32Handles, create_win32_event
+
+    from penna.cli.screen.fullscreen import install_safe_win32_handles
+
+    class _FakeWin32Input:
+        def __init__(self) -> None:
+            self.win32_handles = _Win32Handles()
+
+    inp = _FakeWin32Input()
+    assert install_safe_win32_handles(inp) is True
+    assert install_safe_win32_handles(inp) is False
+
+    async def _scenario() -> tuple[list[int], list[str]]:
+        loop = asyncio.get_running_loop()
+        errors: list[str] = []
+        loop.set_exception_handler(lambda _loop, ctx: errors.append(str(ctx.get("exception") or ctx.get("message"))))
+        called: list[int] = []
+        ev = create_win32_event()
+        try:
+            inp.win32_handles.add_win32_handle(ev, lambda: called.append(1))
+            # Signal handle and hold the loop thread briefly so wait() queues ready() via call_soon_threadsafe.
+            ctypes.windll.kernel32.SetEvent(ev)
+            time.sleep(0.03)
+            # Detach handle and shut down the default executor in the same turn, before ready() executes.
+            inp.win32_handles.remove_win32_handle(ev)
+            await loop.shutdown_default_executor(timeout=0.1)
+            await asyncio.sleep(0)
+        finally:
+            ctypes.windll.kernel32.CloseHandle(ev)
+        return called, errors
+
+    called, errors = asyncio.run(_scenario())
+    assert errors == [], errors
+    assert called == []
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows-only _Win32Handles teardown race")
+def test_safe_win32_handles_delivers_live_event_and_survives_shutdown_during_callback() -> None:
+    import ctypes
+
+    from prompt_toolkit.input.win32 import _Win32Handles, create_win32_event
+
+    from penna.cli.screen.fullscreen import install_safe_win32_handles
+
+    class _FakeWin32Input:
+        def __init__(self) -> None:
+            self.win32_handles = _Win32Handles()
+
+    inp = _FakeWin32Input()
+    assert install_safe_win32_handles(inp) is True
+
+    async def _scenario() -> tuple[int, list[str]]:
+        loop = asyncio.get_running_loop()
+        errors: list[str] = []
+        loop.set_exception_handler(lambda _loop, ctx: errors.append(str(ctx.get("exception") or ctx.get("message"))))
+        got = asyncio.Event()
+        count = 0
+        ev = create_win32_event()
+
+        def _on_ready() -> None:
+            nonlocal count
+            count += 1
+            ctypes.windll.kernel32.ResetEvent(ev)
+            got.set()
+
+        try:
+            inp.win32_handles.add_win32_handle(ev, _on_ready)
+            ctypes.windll.kernel32.SetEvent(ev)
+            await asyncio.wait_for(got.wait(), timeout=2.0)
+            inp.win32_handles.remove_win32_handle(ev)
+            await loop.shutdown_default_executor(timeout=0.1)
+        finally:
+            ctypes.windll.kernel32.CloseHandle(ev)
+        return count, errors
+
+    count, errors = asyncio.run(_scenario())
+    assert errors == [], errors
+    assert count >= 1

@@ -5,6 +5,7 @@ Tests construct real temporary repositories and run the real engines without moc
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import sys
 from pathlib import Path
@@ -322,14 +323,232 @@ def test_startup_probe_parses_importtime_and_diagnoses_forbidden_import() -> Non
     assert failures[0].culprit_chains
 
 
+def test_startup_budget_platform_round_trip_and_validation() -> None:
+    raw_without = {
+        "import_penna": {
+            "label": "import penna",
+            "forbidden_modules": ["httpx"],
+            "max_total_modules": 100,
+            "max_penna_modules": 1,
+            "max_tracemalloc_kib": 381.2,
+            "max_median_ms": 112.9,
+            "known_penna_modules": ["penna"],
+        }
+    }
+    parsed_without = startup_probe.parse_budgets(raw_without)
+    assert parsed_without["import_penna"].platform_max_tracemalloc_kib == ()
+    serialized_without = startup_probe.budget_to_json(parsed_without["import_penna"])
+    assert "platform_max_tracemalloc_kib" not in serialized_without
+
+    raw_with = {
+        "import_cli_app": {
+            "label": "import penna.cli.app",
+            "forbidden_modules": ["httpx"],
+            "max_total_modules": 143,
+            "max_penna_modules": 10,
+            "max_tracemalloc_kib": 4633.4,
+            "max_median_ms": 154.4,
+            "known_penna_modules": ["penna", "penna.cli.app"],
+            "platform_max_tracemalloc_kib": {"linux": 6201.375, "darwin": 5500},
+        }
+    }
+    parsed_with = startup_probe.parse_budgets(raw_with)
+    budget = parsed_with["import_cli_app"]
+    assert budget.platform_max_tracemalloc_kib == (("darwin", 5500.0), ("linux", 6201.375))
+    serialized_with = startup_probe.budget_to_json(budget)
+    assert serialized_with["platform_max_tracemalloc_kib"] == {"darwin": 5500.0, "linux": 6201.4}
+
+    for bad_override in (["linux"], {"linux": True}, {"": 123.0}, {"linux": "6201.4"}):
+        bad_raw: dict[str, object] = {
+            "import_cli_app": {
+                **raw_with["import_cli_app"],
+                "platform_max_tracemalloc_kib": bad_override,
+            }
+        }
+        with pytest.raises(ValueError):
+            startup_probe.parse_budgets(bad_raw)
+
+
+def test_effective_max_tracemalloc_kib_prefers_platform_override() -> None:
+    budget = startup_probe.StartupBudget(
+        probe_id="import_cli_app",
+        label="import penna.cli.app",
+        forbidden_modules=(),
+        max_total_modules=143,
+        max_penna_modules=10,
+        max_tracemalloc_kib=4633.4,
+        max_median_ms=154.4,
+        known_penna_modules=("penna",),
+        platform_max_tracemalloc_kib=(("linux", 6201.4),),
+    )
+    assert startup_probe.effective_max_tracemalloc_kib(budget, "linux") == 6201.4
+    assert startup_probe.effective_max_tracemalloc_kib(budget, "win32") == 4633.4
+    assert startup_probe.effective_max_tracemalloc_kib(budget, "freebsd14") == 4633.4
+
+
+def test_run_startup_checks_enforces_platform_specific_tracemalloc_budget() -> None:
+    spec = startup_probe.PROBES_BY_ID["import_penna"]
+    measured = startup_probe.measure_deterministic(spec, root=REPO_ROOT)
+    base_limit = round(measured.peak_kib - 10.0, 1)
+    linux_passing = round(measured.peak_kib + 500.0, 1)
+    linux_failing = round(measured.peak_kib - 5.0, 1)
+
+    budget_pass_linux = startup_probe.StartupBudget(
+        probe_id="import_penna",
+        label=spec.label,
+        forbidden_modules=(),
+        max_total_modules=500,
+        max_penna_modules=10,
+        max_tracemalloc_kib=base_limit,
+        max_median_ms=10_000.0,
+        known_penna_modules=measured.penna_modules,
+        platform_max_tracemalloc_kib=(("linux", linux_passing),),
+    )
+    _, _, linux_failures = startup_probe.run_startup_checks(
+        REPO_ROOT,
+        {"import_penna": budget_pass_linux},
+        mode="deterministic",
+        probe_ids=["import_penna"],
+        platform_key="linux",
+    )
+    assert linux_failures == []
+
+    _, _, win_failures = startup_probe.run_startup_checks(
+        REPO_ROOT,
+        {"import_penna": budget_pass_linux},
+        mode="deterministic",
+        probe_ids=["import_penna"],
+        platform_key="win32",
+    )
+    assert len(win_failures) == 1
+    assert any(f"budget {base_limit:.1f} KiB" in r for r in win_failures[0].reasons)
+
+    budget_fail_linux = startup_probe.StartupBudget(
+        probe_id="import_penna",
+        label=spec.label,
+        forbidden_modules=(),
+        max_total_modules=500,
+        max_penna_modules=10,
+        max_tracemalloc_kib=base_limit,
+        max_median_ms=10_000.0,
+        known_penna_modules=measured.penna_modules,
+        platform_max_tracemalloc_kib=(("linux", linux_failing),),
+    )
+    _, _, linux_regressed = startup_probe.run_startup_checks(
+        REPO_ROOT,
+        {"import_penna": budget_fail_linux},
+        mode="deterministic",
+        probe_ids=["import_penna"],
+        platform_key="linux",
+    )
+    assert len(linux_regressed) == 1
+    assert any(f"budget {linux_failing:.1f} KiB" in r for r in linux_regressed[0].reasons)
+
+
+def test_tighten_budget_isolates_platform_overrides() -> None:
+    base = startup_probe.StartupBudget(
+        probe_id="import_cli_app",
+        label="import penna.cli.app",
+        forbidden_modules=("httpx",),
+        max_total_modules=143,
+        max_penna_modules=10,
+        max_tracemalloc_kib=4633.4,
+        max_median_ms=154.4,
+        known_penna_modules=("penna", "penna.cli"),
+        platform_max_tracemalloc_kib=(("darwin", 5500.0), ("linux", 6201.4)),
+    )
+    fresh_win = startup_probe.StartupBudget(
+        probe_id="import_cli_app",
+        label="import penna.cli.app",
+        forbidden_modules=("httpx",),
+        max_total_modules=143,
+        max_penna_modules=10,
+        max_tracemalloc_kib=4200.0,
+        max_median_ms=154.4,
+        known_penna_modules=("penna", "penna.cli"),
+    )
+    tight_win, win_change = startup_probe.tighten_budget(base, fresh_win, platform_key="win32")
+    assert win_change is not None
+    assert "peak(win32) 4633.4->4200.0 KiB" in win_change
+    assert tight_win.max_tracemalloc_kib == 4200.0
+    assert tight_win.platform_max_tracemalloc_kib == (("darwin", 5500.0), ("linux", 6201.4))
+
+    fresh_linux_better = startup_probe.StartupBudget(
+        probe_id="import_cli_app",
+        label="import penna.cli.app",
+        forbidden_modules=("httpx",),
+        max_total_modules=143,
+        max_penna_modules=10,
+        max_tracemalloc_kib=5800.0,
+        max_median_ms=154.4,
+        known_penna_modules=("penna", "penna.cli"),
+    )
+    tight_linux, linux_change = startup_probe.tighten_budget(
+        base, fresh_linux_better, platform_key="linux"
+    )
+    assert linux_change is not None
+    assert "peak(linux) 6201.4->5800.0 KiB" in linux_change
+    assert tight_linux.max_tracemalloc_kib == 4633.4
+    assert tight_linux.platform_max_tracemalloc_kib == (("darwin", 5500.0), ("linux", 5800.0))
+
+    fresh_linux_worse = startup_probe.StartupBudget(
+        probe_id="import_cli_app",
+        label="import penna.cli.app",
+        forbidden_modules=("httpx",),
+        max_total_modules=143,
+        max_penna_modules=10,
+        max_tracemalloc_kib=6400.0,
+        max_median_ms=154.4,
+        known_penna_modules=("penna", "penna.cli"),
+    )
+    unchanged_linux, no_change = startup_probe.tighten_budget(
+        base, fresh_linux_worse, platform_key="linux"
+    )
+    assert no_change is None
+    assert unchanged_linux == base
+
+
 def test_live_repo_baseline_json_schema_is_valid() -> None:
     baseline_path = REPO_ROOT / "scripts" / "arch_baseline.json"
     baseline = guard.load_baseline(baseline_path)
     assert baseline.schema_version == 1
     budgets = startup_probe.parse_budgets(baseline.startup_budgets)
     assert len(budgets) == len(startup_probe.DEFAULT_PROBES)
+    assert budgets["import_cli_app"].max_tracemalloc_kib == 4633.4
+    assert startup_probe.effective_max_tracemalloc_kib(budgets["import_cli_app"], "linux") == 6201.4
+    assert budgets["import_cli_screen"].max_tracemalloc_kib == 21637.5
+    assert startup_probe.effective_max_tracemalloc_kib(budgets["import_cli_screen"], "linux") == 31750.1
     raw = json.loads(baseline_path.read_text(encoding="utf-8"))
     assert "startup_budgets" in raw
+
+
+def test_run_startup_checks_warms_bytecode_before_measuring(tmp_path: Path) -> None:
+    pkg_dir = tmp_path / "src" / "penna"
+    pkg_dir.mkdir(parents=True)
+    sample = pkg_dir / "cold_mod.py"
+    sample.write_text('"""Cold module for bytecode warmup test."""\nVALUE = 1\n', encoding="utf-8")
+    pyc_path = Path(importlib.util.cache_from_source(str(sample)))
+    assert not pyc_path.exists()
+
+    spec = startup_probe.PROBES_BY_ID["import_penna"]
+    budget = startup_probe.StartupBudget(
+        probe_id="import_penna",
+        label=spec.label,
+        forbidden_modules=(),
+        max_total_modules=10_000,
+        max_penna_modules=10_000,
+        max_tracemalloc_kib=1_000_000.0,
+        max_median_ms=10_000.0,
+        known_penna_modules=("penna",),
+    )
+    _, _, failures = startup_probe.run_startup_checks(
+        tmp_path,
+        {"import_penna": budget},
+        mode="deterministic",
+        probe_ids=["import_penna"],
+    )
+    assert failures == []
+    assert pyc_path.is_file()
 
 
 def test_verify_fast_step_runs_cleanly_on_repo() -> None:

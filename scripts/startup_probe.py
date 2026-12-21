@@ -10,6 +10,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import compileall
 import json
 import re
 import statistics
@@ -270,6 +271,7 @@ class StartupBudget:
     max_tracemalloc_kib: float
     max_median_ms: float
     known_penna_modules: tuple[str, ...]
+    platform_max_tracemalloc_kib: tuple[tuple[str, float], ...] = ()
 
 
 @dataclass
@@ -305,6 +307,26 @@ def _num_int(raw: object, context: str) -> int:
     return raw
 
 
+def _platform_float_pairs(raw: object, context: str) -> tuple[tuple[str, float], ...]:
+    if not isinstance(raw, dict):
+        raise ValueError(f"{context}: expected dict of platform -> float")
+    items: list[tuple[str, float]] = []
+    for key, val in sorted(raw.items()):
+        if not isinstance(key, str) or not key:
+            raise ValueError(f"{context}: expected non-empty str platform key")
+        items.append((key, _num_float(val, f"{context}.{key}")))
+    return tuple(items)
+
+
+def effective_max_tracemalloc_kib(budget: StartupBudget, platform_key: str | None = None) -> float:
+    """Return the tracemalloc ceiling for platform_key (defaults to sys.platform)."""
+    key = sys.platform if platform_key is None else platform_key
+    for plat, limit in budget.platform_max_tracemalloc_kib:
+        if plat == key:
+            return limit
+    return budget.max_tracemalloc_kib
+
+
 def parse_budgets(raw_map: dict[str, object]) -> dict[str, StartupBudget]:
     budgets: dict[str, StartupBudget] = {}
     for probe_id, entry in raw_map.items():
@@ -313,6 +335,12 @@ def parse_budgets(raw_map: dict[str, object]) -> dict[str, StartupBudget]:
         label = entry.get("label", probe_id)
         if not isinstance(label, str):
             raise ValueError(f"startup_budgets.{probe_id}.label: expected str")
+        raw_plat = entry.get("platform_max_tracemalloc_kib")
+        platform_kib = (
+            _platform_float_pairs(raw_plat, f"startup_budgets.{probe_id}.platform_max_tracemalloc_kib")
+            if raw_plat is not None
+            else ()
+        )
         budgets[probe_id] = StartupBudget(
             probe_id=probe_id,
             label=label,
@@ -336,12 +364,13 @@ def parse_budgets(raw_map: dict[str, object]) -> dict[str, StartupBudget]:
                 entry.get("known_penna_modules", []),
                 f"startup_budgets.{probe_id}.known_penna_modules",
             ),
+            platform_max_tracemalloc_kib=platform_kib,
         )
     return budgets
 
 
 def budget_to_json(b: StartupBudget) -> dict[str, object]:
-    return {
+    out: dict[str, object] = {
         "label": b.label,
         "forbidden_modules": list(b.forbidden_modules),
         "max_total_modules": b.max_total_modules,
@@ -350,6 +379,18 @@ def budget_to_json(b: StartupBudget) -> dict[str, object]:
         "max_median_ms": round(b.max_median_ms, 1),
         "known_penna_modules": list(b.known_penna_modules),
     }
+    if b.platform_max_tracemalloc_kib:
+        out["platform_max_tracemalloc_kib"] = {
+            key: round(val, 1) for key, val in sorted(b.platform_max_tracemalloc_kib)
+        }
+    return out
+
+
+def warm_bytecode(root: Path = REPO_ROOT) -> None:
+    """Pre-compile src/penna bytecode so tracemalloc measures import RAM instead of cold AST compilation."""
+    pkg_dir = root / "src" / "penna"
+    if pkg_dir.is_dir():
+        compileall.compile_dir(pkg_dir, quiet=1)
 
 
 def measure_deterministic(
@@ -512,6 +553,62 @@ def _compute_budget(spec: ProbeSpec, det: DeterministicResult, timing: TimingRes
     )
 
 
+def tighten_budget(
+    old: StartupBudget,
+    fresh: StartupBudget,
+    *,
+    platform_key: str | None = None,
+) -> tuple[StartupBudget, str | None]:
+    """Tighten a budget downward, isolating per-platform tracemalloc overrides."""
+    key = sys.platform if platform_key is None else platform_key
+    new_penna_max = min(old.max_penna_modules, fresh.max_penna_modules)
+    new_total_max = min(old.max_total_modules, fresh.max_total_modules)
+    new_ms = min(old.max_median_ms, fresh.max_median_ms)
+    new_known = (
+        fresh.known_penna_modules
+        if len(fresh.known_penna_modules) < len(old.known_penna_modules)
+        else old.known_penna_modules
+    )
+
+    plat_map = dict(old.platform_max_tracemalloc_kib)
+    old_kib = effective_max_tracemalloc_kib(old, key)
+    if key in plat_map:
+        new_kib = min(plat_map[key], fresh.max_tracemalloc_kib)
+        plat_map[key] = new_kib
+        new_base_kib = old.max_tracemalloc_kib
+    else:
+        new_kib = min(old.max_tracemalloc_kib, fresh.max_tracemalloc_kib)
+        new_base_kib = new_kib
+    new_plat_pairs = tuple(sorted(plat_map.items()))
+
+    if (new_penna_max, new_total_max, new_kib, new_ms, len(new_known)) == (
+        old.max_penna_modules,
+        old.max_total_modules,
+        old_kib,
+        old.max_median_ms,
+        len(old.known_penna_modules),
+    ):
+        return old, None
+
+    change = (
+        f"{old.probe_id}: penna {old.max_penna_modules}->{new_penna_max}, "
+        f"mods {old.max_total_modules}->{new_total_max}, "
+        f"peak({key}) {old_kib}->{new_kib} KiB, ms {old.max_median_ms}->{new_ms}"
+    )
+    updated = StartupBudget(
+        probe_id=old.probe_id,
+        label=old.label,
+        forbidden_modules=old.forbidden_modules,
+        max_total_modules=new_total_max,
+        max_penna_modules=new_penna_max,
+        max_tracemalloc_kib=new_base_kib,
+        max_median_ms=new_ms,
+        known_penna_modules=new_known,
+        platform_max_tracemalloc_kib=new_plat_pairs,
+    )
+    return updated, change
+
+
 def run_startup_checks(
     root: Path,
     budgets: dict[str, StartupBudget],
@@ -519,6 +616,7 @@ def run_startup_checks(
     mode: str = "deterministic",
     runs: int = 5,
     probe_ids: list[str] | None = None,
+    platform_key: str | None = None,
 ) -> tuple[list[DeterministicResult], dict[str, TimingResult], list[ProbeFailure]]:
     selected_ids = probe_ids if probe_ids else list(budgets.keys())
     specs: list[ProbeSpec] = []
@@ -527,6 +625,8 @@ def run_startup_checks(
         if spec is None:
             raise ValueError(f"unknown probe id: {pid!r}")
         specs.append(spec)
+
+    warm_bytecode(root)
 
     with ThreadPoolExecutor(max_workers=min(4, max(1, len(specs)))) as pool:
         futs = [
@@ -567,9 +667,10 @@ def run_startup_checks(
             )
             diag_targets.extend(new_penna[:6])
 
-        if det.peak_kib > budget.max_tracemalloc_kib:
+        max_kib = effective_max_tracemalloc_kib(budget, platform_key)
+        if det.peak_kib > max_kib:
             reasons.append(
-                f"peak tracemalloc {det.peak_kib:.1f} KiB > budget {budget.max_tracemalloc_kib:.1f} KiB"
+                f"peak tracemalloc {det.peak_kib:.1f} KiB > budget {max_kib:.1f} KiB"
             )
 
         t_res = timings.get(spec.probe_id)
@@ -620,6 +721,7 @@ def main(argv: list[str] | None = None) -> int:
     baseline = load_baseline(baseline_path)
 
     if args.init_baseline:
+        warm_bytecode(root)
         with ThreadPoolExecutor(max_workers=4) as pool:
             dets = list(pool.map(lambda s: measure_deterministic(s, root=root), DEFAULT_PROBES))
         timings = measure_timings(DEFAULT_PROBES, root=root, runs=args.runs)
@@ -643,6 +745,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     if args.tighten:
+        warm_bytecode(root)
         with ThreadPoolExecutor(max_workers=4) as pool:
             dets = list(pool.map(lambda s: measure_deterministic(s, root=root), DEFAULT_PROBES))
         timings = measure_timings(DEFAULT_PROBES, root=root, runs=args.runs)
@@ -653,39 +756,10 @@ def main(argv: list[str] | None = None) -> int:
             if old is None:
                 continue
             fresh = _compute_budget(spec, det, timings[spec.probe_id])
-            new_penna_max = min(old.max_penna_modules, fresh.max_penna_modules)
-            new_total_max = min(old.max_total_modules, fresh.max_total_modules)
-            new_kib = min(old.max_tracemalloc_kib, fresh.max_tracemalloc_kib)
-            new_ms = min(old.max_median_ms, fresh.max_median_ms)
-            new_known = (
-                fresh.known_penna_modules
-                if len(fresh.known_penna_modules) < len(old.known_penna_modules)
-                else old.known_penna_modules
-            )
-            if (new_penna_max, new_total_max, new_kib, new_ms, len(new_known)) != (
-                old.max_penna_modules,
-                old.max_total_modules,
-                old.max_tracemalloc_kib,
-                old.max_median_ms,
-                len(old.known_penna_modules),
-            ):
-                changes.append(
-                    f"{spec.probe_id}: penna {old.max_penna_modules}->{new_penna_max}, "
-                    f"mods {old.max_total_modules}->{new_total_max}, "
-                    f"peak {old.max_tracemalloc_kib}->{new_kib} KiB, ms {old.max_median_ms}->{new_ms}"
-                )
-                updated_map[spec.probe_id] = budget_to_json(
-                    StartupBudget(
-                        probe_id=old.probe_id,
-                        label=old.label,
-                        forbidden_modules=old.forbidden_modules,
-                        max_total_modules=new_total_max,
-                        max_penna_modules=new_penna_max,
-                        max_tracemalloc_kib=new_kib,
-                        max_median_ms=new_ms,
-                        known_penna_modules=new_known,
-                    )
-                )
+            updated, change = tighten_budget(old, fresh)
+            if change is not None:
+                changes.append(change)
+                updated_map[spec.probe_id] = budget_to_json(updated)
         if changes:
             baseline.startup_budgets = updated_map
             save_baseline(baseline_path, baseline)

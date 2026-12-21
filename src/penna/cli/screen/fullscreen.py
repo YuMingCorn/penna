@@ -358,6 +358,7 @@ class FullScreen:
                                full_screen=True, mouse_support=Condition(lambda: self._mouse_enabled), input=input,
                                output=self.sync if self.sync is not None else output,
                                **({"color_depth": ColorDepth.DEPTH_1_BIT} if no_color_enabled() else {}))
+        install_safe_win32_handles(self.app.input)
         renderer_reset = self.app.renderer.reset
         renderer_render = self.app.renderer.render
 
@@ -1602,6 +1603,7 @@ class FullScreen:
             if self._kitty_on:
                 self._kitty_on = False
                 self.output.write_raw(KITTY_KEYS_OFF)      # 退路：正常結束時 reset_then_leave 已經關掉了
+            detach_win32_input_handle(self.app.input)
             self.app.renderer.reset()
             self.output.show_cursor()
             self.output.enable_autowrap()
@@ -1632,3 +1634,120 @@ class FullScreen:
             from prompt_toolkit.shortcuts import print_formatted_text
 
             print_formatted_text(FormattedText(frags), end="", output=self.output)
+
+
+def detach_win32_input_handle(inp: object) -> None:
+    """Best-effort removal of a Win32Input handle before executor shutdown."""
+    if sys.platform != "win32":
+        return
+    win32_handles = getattr(inp, "win32_handles", None)
+    handle = getattr(inp, "handle", None)
+    remove = getattr(win32_handles, "remove_win32_handle", None)
+    if handle is None or not callable(remove):
+        return
+    try:
+        remove(handle)
+    except (OSError, ValueError):
+        pass
+
+
+def install_safe_win32_handles(inp: object) -> bool:
+    """Replace prompt_toolkit's per-instance _Win32Handles with a teardown-safe subclass on Windows.
+
+    Upstream _Win32Handles.add_win32_handle.<locals>.ready() unconditionally calls
+    run_in_executor_with_context(wait, loop=loop) in its finally block, even after
+    remove_win32_handle() ran or loop.shutdown_default_executor() was called.
+    """
+    if sys.platform == "win32":
+        existing = getattr(inp, "win32_handles", None)
+        if existing is None or type(existing).__name__ == "_SafeWin32Handles":
+            return False
+        from ctypes import windll
+        from ctypes.wintypes import HANDLE
+
+        from prompt_toolkit.eventloop.utils import run_in_executor_with_context
+        from prompt_toolkit.eventloop.win32 import create_win32_event, wait_for_handles
+        from prompt_toolkit.input.win32 import _Win32Handles
+
+        if not isinstance(existing, _Win32Handles):
+            return False
+
+        class _SafeWin32Handles(_Win32Handles):
+            def __init__(self) -> None:
+                super().__init__()
+                self._reg_lock = threading.Lock()
+
+            def remove_win32_handle(self, handle: HANDLE) -> Callable[[], None] | None:
+                handle_value = handle.value
+                if handle_value is None:
+                    return None
+                with self._reg_lock:
+                    event = self._remove_events.pop(handle_value, None)
+                    cb = self._handle_callbacks.pop(handle_value, None)
+                    if event is not None:
+                        windll.kernel32.SetEvent(event)
+                return cb
+
+            def add_win32_handle(self, handle: HANDLE, callback: Callable[[], None]) -> None:
+                handle_value = handle.value
+                if handle_value is None:
+                    raise ValueError("Invalid handle.")
+                self.remove_win32_handle(handle)
+                loop = asyncio.get_running_loop()
+                remove_event = create_win32_event()
+                with self._reg_lock:
+                    self._handle_callbacks[handle_value] = callback
+                    self._remove_events[handle_value] = remove_event
+                closed = False
+
+                def _is_active() -> bool:
+                    with self._reg_lock:
+                        return (
+                            self._remove_events.get(handle_value) is remove_event
+                            and not loop.is_closed()
+                        )
+
+                def _close_remove_event(*, drop: bool = False) -> None:
+                    nonlocal closed
+                    with self._reg_lock:
+                        if drop and self._remove_events.get(handle_value) is remove_event:
+                            self._remove_events.pop(handle_value, None)
+                            self._handle_callbacks.pop(handle_value, None)
+                        if closed:
+                            return
+                        closed = True
+                        windll.kernel32.CloseHandle(remove_event)
+
+                def _schedule_wait() -> None:
+                    if not _is_active():
+                        _close_remove_event()
+                        return
+                    try:
+                        run_in_executor_with_context(wait, loop=loop)
+                    except RuntimeError:
+                        _close_remove_event(drop=True)
+
+                def ready() -> None:
+                    if not _is_active():
+                        _close_remove_event()
+                        return
+                    try:
+                        callback()
+                    finally:
+                        _schedule_wait()
+
+                def wait() -> None:
+                    result = wait_for_handles([remove_event, handle])
+                    if result is remove_event or result is not handle or not _is_active():
+                        _close_remove_event()
+                        return
+                    try:
+                        loop.call_soon_threadsafe(ready)
+                    except RuntimeError:
+                        _close_remove_event(drop=True)
+
+                _schedule_wait()
+
+        setattr(inp, "win32_handles", _SafeWin32Handles())
+        return True
+    return False

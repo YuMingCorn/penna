@@ -661,7 +661,10 @@
         "penna.config.defaults",
         "penna.config.modes",
         "penna.config.primitives"
-      ]
+      ],
+      "platform_max_tracemalloc_kib": {
+        "linux": 6201.4
+      }
     },
     "import_cli_screen": {
       "label": "import penna.cli.screen",
@@ -714,7 +717,10 @@
         "penna.utils.private_files",
         "penna.utils.redact",
         "penna.utils.temp_files"
-      ]
+      ],
+      "platform_max_tracemalloc_kib": {
+        "linux": 31750.1
+      }
     },
     "penna_trace_help": {
       "label": "penna trace --help",
