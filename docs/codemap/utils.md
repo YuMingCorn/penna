@@ -15,9 +15,9 @@ Low-level asyncio concurrency primitives shared across model, tools, task, and r
 - Functions: `async bounded_gather(limit: int, factories: Iterable[Callable[[],...) -> list[T]` (`:12`); `async settle(tasks: Iterable[asyncio.Futu...) -> None` (`:31`); `has_running_loop() -> bool` (`:41`); `accepts_kwarg(fn: Any, kw: str) -> bool` (`:49`)
 - Imported by: `cli/commands/session_cmd.py`, `context/precompute.py`, `context/session.py`, `model/client.py`, `model/pool.py`, `model/structured.py`, `runtime/agent/agent.py`, `runtime/core/loop.py`, `runtime/limits.py`, `task/runner.py`, `tools/mcp/client.py`, `trace/recorder.py`
 
-## `src/penna/utils/documents.py` (107L)
+## `src/penna/utils/documents.py` (122L)
 
-- Functions: `decode_text(data: bytes) -> tuple[str, str]` (`:22`); `document_suffix(path: Path) -> str` (`:38`); `looks_binary(data: bytes) -> bool` (`:74`)
+- Functions: `decode_text(data: bytes) -> tuple[str, str]` (`:23`); `document_suffix(path: Path) -> str` (`:39`); `looks_binary(data: bytes) -> bool` (`:86`)
 - Imported by: `context/compact.py`, `tools/documents.py`, `tools/files/__init__.py`, `tools/files/edit.py`, `tools/files/read.py`, `tools/files/search.py`, `tools/symbols.py`, `tools/web.py`
 
 ## `src/penna/utils/events.py` (501L)

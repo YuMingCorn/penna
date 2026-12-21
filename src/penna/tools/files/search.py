@@ -405,6 +405,7 @@ def _py_grep(
     count: bool = False,
     context: int = 0,
     denied: Callable[[Path], bool] | None = None,
+    max_results: int | None = None,
 ) -> list[str] | str:
     flags = re.IGNORECASE if ignore_case else 0
     try:
@@ -414,6 +415,8 @@ def _py_grep(
         return f"Error: bad regex: {e}"
     out: list[str] = []
     for f in _grep_targets(workdir, base, file_glob, denied):
+        if max_results is not None and len(out) >= max_results:
+            break
         try:
             if f.stat().st_size > MAX_TEXT_FILE_BYTES:
                 continue
@@ -497,8 +500,11 @@ def grep_files(args: dict[str, Any], ctx: ToolContext) -> str:
             raw_lines, workdir, base, files_only=files_only, count=count, context=context, denied=denied
         )
     else:
-        found = _py_grep(workdir, base, pattern, file_glob, ignore_case, files_only, count=count, context=context,
-                         denied=denied)
+        max_results = None if limit is None else skip + limit + 1
+        found = _py_grep(
+            workdir, base, pattern, file_glob, ignore_case, files_only,
+            count=count, context=context, denied=denied, max_results=max_results,
+        )
         if isinstance(found, str):
             return found
         lines = found

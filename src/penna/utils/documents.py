@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 MAX_TEXT_FILE_BYTES = 128 * 1024 * 1024
@@ -56,7 +57,18 @@ _BINARY_MAGICS = (
 )
 _TEXT_WHITESPACE = frozenset("\r\n\t\f\v")
 _CONTROL_BYTES = frozenset((*range(0x00, 0x09), *range(0x0E, 0x20), 0x7F))
+_CONTROL_BYTES_TABLE = bytes(_CONTROL_BYTES)
+# Every code point here is either printable (str.isprintable() == True) or in _TEXT_WHITESPACE.
+# U+3000 (ideographic space) is excluded because it is not printable.
+_PRINTABLE_RUN_RE = re.compile(r"[\x20-\x7e\r\n\t\f\v\u3001-\u303f\u4e00-\u9fff\uff01-\uff5e]+")
 _BINARY_SAMPLE_BYTES = 8192
+
+
+def _count_non_printable(text: str) -> int:
+    residual = _PRINTABLE_RUN_RE.sub("", text)
+    if not residual:
+        return 0
+    return sum(1 for ch in residual if not ch.isprintable())
 
 
 def _decode_utf8_sample(chunk: bytes, *, truncated: bool) -> str | None:
@@ -95,13 +107,16 @@ def looks_binary(data: bytes) -> bool:
         total = len(text) + nul_count
         if total == 0:
             return True
-        printable = sum(1 for ch in text if ch.isprintable() or ch in _TEXT_WHITESPACE)
+        printable = len(text) - _count_non_printable(text)
         return (printable / total) < 0.95
+    if sample.isascii():
+        control = len(sample) - len(sample.translate(None, _CONTROL_BYTES_TABLE))
+        return ((len(sample) - control) / len(sample)) < 0.95
     text = _decode_utf8_sample(sample, truncated=truncated)
     if text is not None:
         if not text:
             return False
-        printable = sum(1 for ch in text if ch.isprintable() or ch in _TEXT_WHITESPACE)
+        printable = len(text) - _count_non_printable(text)
         return (printable / len(text)) < 0.95
-    control = sum(1 for b in sample if b in _CONTROL_BYTES)
+    control = len(sample) - len(sample.translate(None, _CONTROL_BYTES_TABLE))
     return (control / len(sample)) > 0.05

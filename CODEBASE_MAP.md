@@ -3,7 +3,7 @@
 
 # Penna Codebase Map
 
-Static navigation index for `src/penna/` (190 Python files, 82,898 lines, 11 subpackages). All module paths below are relative to `src/penna/`.
+Static navigation index for `src/penna/` (190 Python files, 82,919 lines, 11 subpackages). All module paths below are relative to `src/penna/`.
 Full signatures, imported-by and tested-by live in `docs/codemap/<subpkg>.md`; signatures there are abbreviated with `...` and long name lists end with `(+N more)`.
 Visual architecture suites: `docs/diagrams/penna/index.html` and `docs/diagrams/guardrails/index.html`.
 
@@ -14,13 +14,13 @@ Enforced acyclic DAG (`scripts/guard.py` + `tests/test_architecture_layers.py`):
 | Subpackage | Files | Lines | Actual Runtime Deps | Allowed Max Deps | Primary Responsibility |
 | --- | ---: | ---: | --- | --- | --- |
 | [`config/`](docs/codemap/config.md) | 8 | 1,203 | (none) | (none) | Constants, defaults, layered setting specs, permission modes, env boundary |
-| [`utils/`](docs/codemap/utils.md) | 14 | 1,793 | `config` | `config` | Atomic I/O, file locks, secret redaction, path safety, typed runtime events |
+| [`utils/`](docs/codemap/utils.md) | 14 | 1,808 | `config` | `config` | Atomic I/O, file locks, secret redaction, path safety, typed runtime events |
 | [`runtime/`](docs/codemap/runtime.md) | 22 | 11,384 | `config`, `context`, `model`, `permission`, `sandbox`, `task`, `tools`, `trace`, `utils` | `config`, `context`, `model`, `permission`, `sandbox`, `task`, `tools`, `trace`, `utils` | Agent services container, TurnRunner loop, StreamingToolExecutor, LoopGuard, hooks, subagent runner |
 | [`model/`](docs/codemap/model.md) | 17 | 7,096 | `config`, `utils` | `config`, `utils` | OpenAI-compatible & native LLM clients, dialect negotiation, ModelPool, repetition & structured outputs |
 | [`context/`](docs/codemap/context.md) | 23 | 14,602 | `config`, `model`, `trace`, `utils` | `config`, `model`, `trace`, `utils` | Append-only Session WAL, ProjectContext, skills/plugins, scoped memory, prompt prefix & compaction |
 | [`permission/`](docs/codemap/permission.md) | 5 | 3,182 | `config`, `context`, `model`, `sandbox`, `tools`, `utils` | `config`, `context`, `model`, `sandbox`, `tools`, `utils` | Deterministic 6-mode PermissionEngine, Bash lexical policy, trust gate, Git checkpoints |
 | [`task/`](docs/codemap/task.md) | 4 | 1,046 | `config`, `utils` | `config`, `utils` | File-locked session Task DAG store, background runner, and Git worktree isolation |
-| [`tools/`](docs/codemap/tools.md) | 23 | 7,831 | `config`, `context`, `sandbox`, `task`, `utils` | `config`, `context`, `sandbox`, `task`, `utils` | ToolRegistry, built-in file/bash/web/symbol/browser tools, and modern MCP client |
+| [`tools/`](docs/codemap/tools.md) | 23 | 7,837 | `config`, `context`, `sandbox`, `task`, `utils` | `config`, `context`, `sandbox`, `task`, `utils` | ToolRegistry, built-in file/bash/web/symbol/browser tools, and modern MCP client |
 | [`trace/`](docs/codemap/trace.md) | 6 | 3,313 | `config`, `model`, `utils` | `config`, `model`, `utils` | Lossless execution trace recorder, observability log, cache diagnostics, SFT/ATIF export |
 | [`sandbox/`](docs/codemap/sandbox.md) | 3 | 1,331 | `utils` | `config`, `utils` | OS sandboxing backends (Job Object/bwrap/seatbelt/Docker/WSL) and allowlist proxy |
 | [`cli/`](docs/codemap/cli.md) | 63 | 30,100 | `config`, `context`, `model`, `permission`, `runtime`, `sandbox`, `task`, `tools`, `trace`, `utils` | `config`, `context`, `model`, `permission`, `runtime`, `sandbox`, `task`, `tools`, `trace`, `utils` | Lazy-boot CLI entrypoint, fullscreen prompt_toolkit TUI, renderers, panels, slash commands, trace CLI, ACP |
@@ -86,7 +86,7 @@ Enforced acyclic DAG (`scripts/guard.py` + `tests/test_architecture_layers.py`):
 
 - `utils/__init__.py` (0L)
 - `utils/async_ops.py` (56L): Low-level asyncio concurrency primitives shared across model, tools, task, and runtime.
-- `utils/documents.py` (107L)
+- `utils/documents.py` (122L)
 - `utils/events.py` (501L)
 - `utils/file_lock.py` (66L)
 - `utils/gitroot.py` (102L)
@@ -197,7 +197,7 @@ Enforced acyclic DAG (`scripts/guard.py` + `tests/test_architecture_layers.py`):
 - `tools/files/edit.py` (630L)
 - `tools/files/images.py` (261L): Image support for the Read tool: magic-byte detection, dimensions, and base64 attachments.
 - `tools/files/read.py` (385L)
-- `tools/files/search.py` (514L)
+- `tools/files/search.py` (520L)
 - `tools/mcp/__init__.py` (31L) — `__all__` `CLIENT_INFO`, `PROTOCOL_VERSION`, `STDERR_TAIL_BYTES`, `STDERR_TAIL_LINES`, `SUPPORTED_PROTOCOL_VERSIONS`, `MCPClient`, `MCPError`, `MCPHttpClient` (+3 more)
 - `tools/mcp/client.py` (840L)
 - `tools/mcp/elicitation.py` (329L)

@@ -72,9 +72,9 @@ Image support for the Read tool: magic-byte detection, dimensions, and base64 at
 - Imported by: `tools/files/__init__.py`, `tools/files/edit.py`
 - Tested by: `tests/test_adr0027_claude_aligned_memory.py`, `tests/test_props_tools.py`, `tests/test_tiered_loop_guard.py`
 
-## `src/penna/tools/files/search.py` (514L)
+## `src/penna/tools/files/search.py` (520L)
 
-- Functions: `ignored_dirs(workdir: Path) -> frozenset[str]` (`:41`); `denied_reads(ctx: ToolContext) -> Callable[[Path], bool] | None` (`:93`); `walk_files(root: Path, skip: frozenset[str], *, hidden: bool, max_depth: int | None,...) -> Iterator[os.DirEntry[str]]` (`:98`); `glob_regex(parts: list[str]) -> re.Pattern[str]` (`:177`); `glob_split(base: Path, parts: list[str]) -> tuple[Path, list[str]]` (`:188`); `glob_target(args: dict[str, Any], workdir: Path) -> Path` (`:196`); `glob_files(args: dict[str, Any], ctx: ToolContext) -> str` (`:217`); `filter_rg_lines(raw_lines: list[str], workdir: Path, base: Path, *, files_only: bool, cou...) -> list[str]` (`:313`); `grep_files(args: dict[str, Any], ctx: ToolContext) -> str` (`:442`)
+- Functions: `ignored_dirs(workdir: Path) -> frozenset[str]` (`:41`); `denied_reads(ctx: ToolContext) -> Callable[[Path], bool] | None` (`:93`); `walk_files(root: Path, skip: frozenset[str], *, hidden: bool, max_depth: int | None,...) -> Iterator[os.DirEntry[str]]` (`:98`); `glob_regex(parts: list[str]) -> re.Pattern[str]` (`:177`); `glob_split(base: Path, parts: list[str]) -> tuple[Path, list[str]]` (`:188`); `glob_target(args: dict[str, Any], workdir: Path) -> Path` (`:196`); `glob_files(args: dict[str, Any], ctx: ToolContext) -> str` (`:217`); `filter_rg_lines(raw_lines: list[str], workdir: Path, base: Path, *, files_only: bool, cou...) -> list[str]` (`:313`); `grep_files(args: dict[str, Any], ctx: ToolContext) -> str` (`:445`)
 - Imported by: `tools/files/__init__.py`
 - Tested by: `tests/test_junction_and_tool_hardening.py`, `tests/test_props_forge_v3_security_context.py`, `tests/test_props_forge_v5.py`, `tests/test_search_respects_read_deny.py`
 

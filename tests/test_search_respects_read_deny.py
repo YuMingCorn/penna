@@ -194,3 +194,53 @@ def test_filter_rg_lines_drops_penna_settings_local_json(tree):
         raw, tree, tree, files_only=False, count=False, context=0, denied=None
     )
     assert out == [".penna/settings.json:1:ok"]
+
+
+@pytest.mark.asyncio
+async def test_grep_python_backend_pagination_with_read_deny(tree, monkeypatch):
+    for i in range(6):
+        (tree / "src" / f"p{i}.txt").write_text(f"TOKEN=val{i}\n", encoding="utf-8")
+
+    # Even with rg available, a Read deny rule forces _py_grep.
+    def ripgrep_must_not_run(*_args, **_kwargs):
+        raise AssertionError("ripgrep must not run when Read deny rules are active")
+
+    monkeypatch.setattr(files_search.shutil, "which", lambda name: "rg")
+    monkeypatch.setattr(files_search.subprocess, "run", ripgrep_must_not_run)
+
+    page1 = await tool_result(
+        tree, monkeypatch, True, "Grep",
+        {"pattern": "TOKEN", "path": "src", "head_limit": 2, "offset": 0},
+        ["Read(secrets/**)"],
+    )
+    assert page1.splitlines()[:2] == ["src/p0.txt:1:TOKEN=val0", "src/p1.txt:1:TOKEN=val1"]
+    assert "more matches; continue with offset=2" in page1
+
+    page2 = await tool_result(
+        tree, monkeypatch, True, "Grep",
+        {"pattern": "TOKEN", "path": "src", "head_limit": 2, "offset": 2},
+        ["Read(secrets/**)"],
+    )
+    assert page2.splitlines()[:2] == ["src/p2.txt:1:TOKEN=val2", "src/p3.txt:1:TOKEN=val3"]
+    assert "more matches; continue with offset=4" in page2
+
+    page3 = await tool_result(
+        tree, monkeypatch, True, "Grep",
+        {"pattern": "TOKEN", "path": "src", "head_limit": 2, "offset": 4},
+        ["Read(secrets/**)"],
+    )
+    assert page3 == "src/p4.txt:1:TOKEN=val4\nsrc/p5.txt:1:TOKEN=val5"
+
+    past = await tool_result(
+        tree, monkeypatch, True, "Grep",
+        {"pattern": "TOKEN", "path": "src", "head_limit": 2, "offset": 6},
+        ["Read(secrets/**)"],
+    )
+    assert past == "(no more matches: offset=6 is past the last of 6 output lines)"
+
+    unlimited = await tool_result(
+        tree, monkeypatch, True, "Grep",
+        {"pattern": "TOKEN", "path": "src", "head_limit": 0, "offset": 0},
+        ["Read(secrets/**)"],
+    )
+    assert unlimited.splitlines() == [f"src/p{i}.txt:1:TOKEN=val{i}" for i in range(6)]
