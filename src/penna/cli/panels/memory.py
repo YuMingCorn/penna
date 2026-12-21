@@ -1,4 +1,6 @@
-"""互動式記憶檢視與管理面板（ADR 0009）。
+"""Interactive memory inspection and management panel (ADR 0009).
+
+互動式記憶檢視與管理面板（ADR 0009）。
 
 透過回呼解耦記憶讀取、刪除、SHA-256 驗證、重建雜湊與專案記憶整併。
 符合 Penna 全螢幕／行內面板協定（render／handle／insert／editing／closed／field／live）。"""
@@ -72,7 +74,7 @@ def _entry_key(entry: MemoryEntry) -> tuple[str, str]:
 
 
 class MemoryPanel:
-    """專案與使用者記憶的互動式瀏覽、預覽、驗證與刪除面板。"""
+    """專案記憶的互動式瀏覽、預覽、驗證與刪除面板。"""
 
     live = False
 
@@ -309,7 +311,7 @@ class MemoryPanel:
             self.message = (MUTED, "未提供刪除回呼")
             return
         self.confirm_delete = entry
-        self.message = (WARN, f"確定刪除 [{entry.scope}] {entry.rel}？ (y/n)")
+        self.message = (WARN, f"確定刪除 {entry.rel}？ (y/n)")
 
     def _execute_delete(self, entry: MemoryEntry) -> None:
         if self.read_only:
@@ -325,7 +327,7 @@ class MemoryPanel:
             return
         ok, msg = (bool(res[0]), str(res[1])) if isinstance(res, tuple) else (
             bool(res),
-            f"已刪除 [{entry.scope}] {entry.rel}" if res else f"刪除失敗：{entry.rel}",
+            f"已刪除 {entry.rel}" if res else f"刪除失敗：{entry.rel}",
         )
         if ok and self._preview_key == _entry_key(entry):
             self.preview_open = False
@@ -490,15 +492,14 @@ class MemoryPanel:
 
     def _render_list(self, width: int, height: int) -> list[Fragments]:
         accent = current_theme().accent
-        scope_w = 11
         badge_w = 10
-        title_w = max(16, width - 2 - scope_w - badge_w)
+        title_w = max(16, width - 2 - badge_w)
         rows_h = max(1, height - 1)
         self._list_page = max(1, rows_h - 1)
 
         header: Fragments = [(
             DIM,
-            "  " + fit("範圍", scope_w) + fit("主題 / 檔案", title_w) + fit("SHA-256", badge_w),
+            "  " + fit("主題 / 檔案", title_w) + fit("SHA-256", badge_w),
         )]
         out: list[Fragments] = [clip(header, width)]
         if not self.entries:
@@ -513,13 +514,11 @@ class MemoryPanel:
             on = idx == self.cursor
             active = on and not self.preview_open
             pointer = "❯ " if on else "  "
-            scope_style = (WARN if entry.scope == "user" else MUTED) + (" bold" if active else "")
             name_style = f"bold fg:{accent}" if active else ("bold" if on else "")
             badge_text, badge_style = _integrity_badge(entry.integrity)
             label = f"{entry.name} ({entry.rel})" if entry.name and entry.name != entry.rel else entry.rel
             line: Fragments = [
-                (scope_style, pointer + fit(f"[{entry.scope}]", scope_w)),
-                (name_style, fit(label, title_w)),
+                (name_style, pointer + fit(label, title_w)),
                 (badge_style + (" bold" if active else ""), fit(badge_text, badge_w)),
             ]
             out.append(clip(line, width))
@@ -540,7 +539,7 @@ class MemoryPanel:
         if self._preview_key != _entry_key(entry):
             self._load_preview(entry)
         badge_text, badge_style = _integrity_badge(entry.integrity)
-        add("bold", f"[{entry.scope}] {entry.name} ({entry.rel})")
+        add("bold", f"{entry.name} ({entry.rel})")
         add(badge_style, f"SHA-256 狀態：{badge_text}" + (f" · {self._preview_sha256[:16]}…" if self._preview_sha256 else ""))
         add("", "")
         for raw_ln in self._preview_content.splitlines() or [""]:

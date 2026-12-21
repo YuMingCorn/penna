@@ -335,28 +335,25 @@ def test_consolidate_project_store_injects_missing_disk_and_stays_zero_tool(tmp_
 def test_should_consolidate_enforces_both_size_and_cooldown_gates() -> None:
     now = 1_000_000.0
     fresh_state = ConsolidationState(last_consolidated_at=0.0, sessions_since_last=0)
-    recent_few_sessions = ConsolidationState(last_consolidated_at=now - 3600.0, sessions_since_last=4)
+    first_five_sessions = ConsolidationState(last_consolidated_at=0.0, sessions_since_last=5)
     recent_five_sessions = ConsolidationState(last_consolidated_at=now - 3600.0, sessions_since_last=5)
-    old_few_sessions = ConsolidationState(last_consolidated_at=now - 86_400.0, sessions_since_last=0)
-    almost_old = ConsolidationState(last_consolidated_at=now - 86_399.0, sessions_since_last=4)
+    old_few_sessions = ConsolidationState(last_consolidated_at=now - 86_400.0, sessions_since_last=4)
+    old_five_sessions = ConsolidationState(last_consolidated_at=now - 86_400.0, sessions_since_last=5)
+    almost_old = ConsolidationState(last_consolidated_at=now - 86_399.0, sessions_since_last=5)
 
-    # Size gate alone fails when below both 20 topics and 60% index budget
-    assert should_consolidate(19, 599, 1000, fresh_state, now) is False
-    assert should_consolidate(19, 10_000, 0, fresh_state, now) is False
+    # First run: do not consolidate on session 1 with small index; open at >= 5 sessions OR >= 80% index.
+    assert should_consolidate(2, 0, 1000, fresh_state, now) is False
+    assert should_consolidate(20, 799, 1000, fresh_state, now) is False
+    assert should_consolidate(2, 800, 1000, fresh_state, now) is True
+    assert should_consolidate(2, 0, 1000, first_five_sessions, now) is True
 
-    # Size gate passes at >= 20 topics OR >= 60% index budget (with fresh state)
-    assert should_consolidate(20, 0, 1000, fresh_state, now) is True
-    assert should_consolidate(2, 600, 1000, fresh_state, now) is True
-
-    # Cooldown gate blocks when < 24h AND < 5 sessions, even if size gate passes
-    assert should_consolidate(25, 900, 1000, recent_few_sessions, now) is False
-    assert should_consolidate(25, 900, 1000, almost_old, now) is False
-
-    # Cooldown gate opens at >= 5 sessions OR >= 24h (86400s), only when size gate ALSO passes
-    assert should_consolidate(20, 0, 1000, recent_five_sessions, now) is True
-    assert should_consolidate(2, 600, 1000, old_few_sessions, now) is True
-    assert should_consolidate(19, 599, 1000, recent_five_sessions, now) is False
-    assert should_consolidate(19, 599, 1000, old_few_sessions, now) is False
+    # Subsequent runs: require (>= 24h AND >= 5 sessions) OR (index >= 80%).
+    assert should_consolidate(25, 799, 1000, recent_five_sessions, now) is False
+    assert should_consolidate(25, 799, 1000, old_few_sessions, now) is False
+    assert should_consolidate(25, 799, 1000, almost_old, now) is False
+    assert should_consolidate(2, 0, 1000, old_five_sessions, now) is True
+    assert should_consolidate(2, 800, 1000, recent_five_sessions, now) is True
+    assert should_consolidate(2, 800, 1000, old_few_sessions, now) is True
 
 
 # ---------------------------------------------------------------------------
@@ -409,12 +406,12 @@ def test_maybe_consolidate_respects_lock_against_concurrent_entry_and_resets_sta
 
         # Launch first consolidation; pause it inside model.stream while holding .consolidation.lock
         t1 = asyncio.create_task(
-            maybe_consolidate_project_store(store, pool, workspace_root=ws, now=2000.0, today="2026-12-16")
+            maybe_consolidate_project_store(store, pool, workspace_root=ws, now=90_000.0, today="2026-12-16")
         )
-        await started.wait()
+        await asyncio.wait_for(started.wait(), timeout=5.0)
 
         # Second concurrent caller must skip immediately as locked without touching the pool
-        res2 = await maybe_consolidate_project_store(store, pool, workspace_root=ws, now=2000.0, today="2026-12-16")
+        res2 = await maybe_consolidate_project_store(store, pool, workspace_root=ws, now=90_000.0, today="2026-12-16")
         assert res2.skipped_reason == "locked"
         assert len(pool.dispatch_calls) == 1
 
@@ -429,12 +426,12 @@ def test_maybe_consolidate_respects_lock_against_concurrent_entry_and_resets_sta
         assert pool.dispatch_calls[0]["deferrable"] is True
         assert pool.dispatch_calls[0]["background"] is True
 
-        # State was updated: last_consolidated_at=2000.0 and sessions_since_last=0
+        # State was updated: last_consolidated_at=90_000.0 and sessions_since_last=0
         state = load_consolidation_state(store)
-        assert state == ConsolidationState(last_consolidated_at=2000.0, sessions_since_last=0)
+        assert state == ConsolidationState(last_consolidated_at=90_000.0, sessions_since_last=0)
 
         # Immediate re-entry now skips via cooldown gate
-        res3 = await maybe_consolidate_project_store(store, pool, workspace_root=ws, now=2010.0)
+        res3 = await maybe_consolidate_project_store(store, pool, workspace_root=ws, now=90_010.0)
         assert res3.skipped_reason == "below_threshold"
         assert len(pool.dispatch_calls) == 1
 
@@ -453,18 +450,18 @@ def test_maybe_consolidate_skips_when_external_lock_held_and_preserves_state_on_
     # Pre-held .consolidation.lock blocks entry
     lock_path = store.root / CONSOLIDATION_LOCK_NAME
     with file_lock(lock_path, 1.0):
-        res_locked = asyncio.run(maybe_consolidate_project_store(store, pool, now=5000.0))
+        res_locked = asyncio.run(maybe_consolidate_project_store(store, pool, now=90_000.0))
         assert res_locked.skipped_reason == "locked"
         assert pool.dispatch_calls == []
 
     # After external lock releases, model failure must release lock in finally AND preserve prior state
-    res_err = asyncio.run(maybe_consolidate_project_store(store, pool, now=5000.0))
+    res_err = asyncio.run(maybe_consolidate_project_store(store, pool, now=90_000.0))
     assert res_err.skipped_reason == "model_error"
     assert load_consolidation_state(store) == initial_state
 
     # Lock is released so a subsequent healthy run succeeds and resets state
     ok_model = _RecordingModel(json.dumps({"updates": [], "deletes": []}))
     ok_pool = _FakeAuxPool(ok_model)
-    res_ok = asyncio.run(maybe_consolidate_project_store(store, ok_pool, now=5005.0))
+    res_ok = asyncio.run(maybe_consolidate_project_store(store, ok_pool, now=90_005.0))
     assert res_ok.skipped_reason == ""
-    assert load_consolidation_state(store) == ConsolidationState(last_consolidated_at=5005.0, sessions_since_last=0)
+    assert load_consolidation_state(store) == ConsolidationState(last_consolidated_at=90_005.0, sessions_since_last=0)

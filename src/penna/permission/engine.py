@@ -30,6 +30,7 @@ from penna.config.primitives import (
 from penna.config.rules import Rule, parse_rule
 from penna.context.memory.store import (
     HASH_MANIFEST_NAME,
+    INDEX_NAME,
     RESERVED_MEMORY_FILES,
     FileMemoryStore,
     PathTraversalError,
@@ -1351,7 +1352,8 @@ class PermissionEngine:
 
     def _scope_memory_decision(self, at: CheckScope, tool: Tool, args: dict[str, Any], store: FileMemoryStore,
                                raw: str) -> Decision | None:
-        """一層記憶資料夾（專案層或使用者層）各自判斷：資料夾本身要受信任，路徑要在資料夾裡，受保護的檔案與金鑰檔不放行。"""
+        """單一專案記憶資料夾判斷：資料夾本身要受信任，路徑要在資料夾裡；
+        MEMORY.md 允許主代理直接 Write/Edit（不可刪除）；其餘系統中繼檔一律禁止修改或刪除。"""
         trusted_root = self._memory_root_trusted(at, store)
         try:
             target = memory_target(raw, at.workdir, store.root)
@@ -1366,6 +1368,7 @@ class PermissionEngine:
         except ValueError:
             return None
         is_hash_manifest = len(parts) == 1 and parts[0] == HASH_MANIFEST_NAME.lower()
+        is_index_file = len(parts) == 1 and parts[0] == INDEX_NAME.lower()
         is_managed_meta = len(parts) == 1 and parts[0] in {name.lower() for name in RESERVED_MEMORY_FILES}
         is_delete = tool.name == "Write" and bool(args.get("delete"))
         if tool.kind == "edit":
@@ -1375,7 +1378,7 @@ class PermissionEngine:
                 return Decision("deny", "目前模式對記憶為唯讀（未信任工作區或 -p 預設不寫入記憶）", "memory")
             if is_hash_manifest:
                 return Decision("deny", f"不能直接修改或刪除 {HASH_MANIFEST_NAME}；雜湊清單由 penna 自動維護", "memory")
-            if is_managed_meta:
+            if is_managed_meta and not (is_index_file and not is_delete):
                 return Decision("deny", f"不能直接修改或刪除 {target.name}；此系統中繼檔由 penna 自動維護", "memory")
         if not trusted_root:
             return None
@@ -1386,14 +1389,9 @@ class PermissionEngine:
                 return Decision("deny", "不能刪除記憶資料夾本身", "memory")
             if _protected_parts(parts) or _is_key_file(parts) or is_secret_env_name(parts[-1]):
                 return Decision("deny", "不能刪除受保護或金鑰檔案", "memory")
-            if store.scope == "user":
-                return Decision("ask", "刪除使用者層記憶：每個專案都會載入這份記憶", "memory")
             return Decision("allow", "自動記憶資料夾", "memory")
         if _protected_parts(parts) or _is_key_file(parts) or (parts and is_secret_env_name(parts[-1])):
             return None
-        if store.scope == "user" and tool.kind == "edit":
-            # 使用者層每個專案都會載入：一次寫入（可能被不受信任的輸入引導）會跟到所有專案，所以每次都問
-            return Decision("ask", "寫入使用者層記憶：每個專案都會載入這份記憶", "memory")
         return Decision("allow", "自動記憶資料夾", "memory")
 
     def _reads_trace_output(self, at: CheckScope, tool: Tool, args: dict[str, Any]) -> bool:

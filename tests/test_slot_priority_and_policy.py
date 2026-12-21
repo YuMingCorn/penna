@@ -236,21 +236,25 @@ def test_total_slots_and_slot_memory_policy_single_vs_multi() -> None:
     single_policy = evaluate_slot_memory_policy(single_pool, memory_recall="llm", memory_extraction=True)
     assert single_policy.single_slot_limited is True
     assert single_policy.disabled_llm_recall is True
-    assert single_policy.disabled_memory_extraction is True
+    assert single_policy.resolved_recall == "keyword"
+    assert single_policy.disabled_memory_extraction is False
+    assert single_policy.disabled_turn_batch_extraction is True
     assert single_policy.warning == SINGLE_SLOT_MEMORY_WARNING
 
     cfg = RunConfig(memory_recall="llm", memory_select=True, memory_extraction=True)
     enforced = enforce_single_slot_memory_policy(cfg, single_policy)
-    assert enforced.effective_memory_recall() == "index_only"
-    assert enforced.memory_select is False
-    assert enforced.memory_extraction is False
+    assert enforced.effective_memory_recall() == "keyword"
+    assert enforced.memory_select is True
+    assert enforced.memory_extraction is True
 
     two_slot_pool = ModelPool(
         {"only": ModelNodeConfig(name="only", base_url="http://127.0.0.1:18080/v1", model="m1", max_concurrency=2)},
         RoleRouting(lead="only"),
     )
     assert two_slot_pool.total_slots() == 2
-    assert evaluate_slot_memory_policy(two_slot_pool, memory_recall="llm", memory_extraction=True).single_slot_limited is False
+    two_policy = evaluate_slot_memory_policy(two_slot_pool, memory_recall="auto", memory_extraction=True)
+    assert two_policy.single_slot_limited is False
+    assert two_policy.resolved_recall == "llm"
 
     two_node_pool = ModelPool(
         {
@@ -311,9 +315,9 @@ def test_apply_slot_memory_policy_enforces_and_restores_without_mutating_cfg(tmp
 
     warn = _apply_slot_memory_policy(agent, cfg, force_warn=False)
     assert warn == SINGLE_SLOT_MEMORY_WARNING
-    assert agent.config.effective_memory_recall() == "index_only"
-    assert agent.config.memory_select is False
-    assert agent.config.memory_extraction is False
+    assert agent.config.effective_memory_recall() == "keyword"
+    assert agent.config.memory_select is True
+    assert agent.config.memory_extraction is True
     # Persisted cfg must remain untouched.
     assert cfg.memory_recall == "llm"
     assert cfg.memory_select is True
@@ -351,21 +355,23 @@ async def test_loop_select_memories_blocks_llm_recall_on_single_slot_pool(
 
     monkeypatch.setattr(proj, "rescan_memories", lambda: [header])
 
-    called = False
+    seen_models: list[Any] = []
 
-    async def fake_select(*args: Any, **kwargs: Any) -> MemorySelection:
-        nonlocal called
-        called = True
-        return MemorySelection(headers=(header,), method="llm")
+    async def fake_select(headers: Any, prompt: Any, model: Any = None, *args: Any, **kwargs: Any) -> MemorySelection:
+        seen_models.append(model)
+        return MemorySelection(headers=[header], method="keyword")
 
     import penna.runtime.core.loop as loop_mod
 
     monkeypatch.setattr(loop_mod, "select_relevant_memories", fake_select)
 
     block, events = await _select_memories(agent, "tell me about alpha")
-    assert block == ""
-    assert events == []
-    assert called is False
+    # Single-slot degrades llm -> zero-slot keyword (model=None), never invoking an LLM slot.
+    assert seen_models == [None]
+    assert "Important alpha note." in block
+    assert "historical hint" in block
+    assert len(events) == 1
+    assert events[0].method == "keyword"
 
 
 @pytest.mark.asyncio

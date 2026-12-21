@@ -30,24 +30,17 @@ from penna.context.memory.store import (
     verify_memory_hashes,
 )
 
-_MEMORY_USAGE = "用法：/memory [list | status | show <檔案或名稱> [--scope project|user] | delete <檔案或名稱> [--scope project|user] | verify | rehash | consolidate]"
+_MEMORY_USAGE = "用法：/memory [list | status | show <檔案或名稱> | delete <檔案或名稱> | verify | rehash | consolidate]"
 
-_MEMORY_SCOPE_LABELS = {"project": "專案記憶（project）", "user": "使用者記憶（user）"}
+_MEMORY_SCOPE_LABELS = {"project": "專案記憶"}
 
-def _parse_memory_scope_args(rest: str) -> tuple[list[str], str | None]:
+def _parse_memory_args(rest: str) -> list[str]:
     words: list[str] = []
-    scope: str | None = None
-    it = iter(rest.split())
-    for tok in it:
-        if tok == "--scope":
-            scope = next(it, "")
-        elif tok.startswith("--scope="):
-            scope = tok.split("=", 1)[1]
-        else:
-            words.append(tok)
-    if scope is not None and scope not in ("project", "user"):
-        raise ValueError(f"記憶只有 project 與 user 兩個範圍，收到 {scope!r}")
-    return words, scope
+    for tok in rest.split():
+        if tok == "--scope" or tok.startswith("--scope="):
+            raise ValueError("--scope 參數已移除；Penna 僅支援單一專案範圍記憶")
+        words.append(tok)
+    return words
 
 def _memory_integrity_label(report: Any) -> Text:
     bits: list[str] = []
@@ -110,7 +103,7 @@ def _memory_status_rows(app: App) -> list[tuple[str, str]]:
     st, ext_label = _extraction_label(app)
     rows: list[tuple[str, str]] = [
         ("召回模式", recall),
-        ("寫入權限", "唯讀" if st.read_only else "專案自動寫入／使用者需確認（子代理一律唯讀）"),
+        ("寫入權限", "唯讀" if st.read_only else "主代理自動寫入（含直接編輯 MEMORY.md；子代理一律唯讀）"),
         ("背景萃取", ext_label),
         ("外部汙染防護", "開啟（跳過含 WebFetch / WebSearch / Browser / MCP 的片段）" if st.skip_external_taint else "關閉"),
         ("萃取水位線", f"第 {st.watermark} 則訊息（每 {st.turn_batch_turns} 輪批次觸發）"),
@@ -156,7 +149,8 @@ def _format_consolidate_summary(res: Any, header: str, unit: str = "") -> str:
 
 
 async def _run_consolidate_store(project: Any, proj_store: Any, model: Any) -> Any:
-    res = await memory_extract.consolidate_project_store(proj_store, model)
+    workspace_root = getattr(project, "workdir", None)
+    res = await memory_extract.consolidate_project_store(proj_store, model, workspace_root=workspace_root)
     if not res.skipped_reason and hasattr(project, "rescan_memories"):
         project.rescan_memories()
     return res
@@ -215,7 +209,7 @@ def _build_memory_panel(app: App, project: Any) -> Any:
         err = _delete_from_store(project, store, entry.rel)
         if err is not None:
             return False, err
-        return True, f"已刪除 [{entry.scope}] {entry.rel}"
+        return True, f"已刪除 {entry.rel}"
 
     def _on_rehash() -> tuple[bool, str]:
         if bool(getattr(app.agent.config, "memory_read_only", False)):
@@ -298,9 +292,9 @@ def _cmd_memory_list(app: App, stores: list[Any]) -> Result:
                 else:
                     st = Text("相符", style="green")
                 title = f"{h.name} ({h.rel})" if h.name != h.rel else h.rel
-                rows.append([h.scope, title, h.type or "—", h.description or "—", st])
-            body = data_table(["範圍", "名稱 / 檔案", "類型", "說明", "SHA-256"], rows, align="left",
-                              wrap_columns=(1, 3))
+                rows.append([title, h.type or "—", h.description or "—", st])
+            body = data_table(["名稱 / 檔案", "類型", "說明", "SHA-256"], rows, align="left",
+                              wrap_columns=(0, 2))
         parts.append(section(c, f"{label}（{len(headers)} 個主題）", body, subtitle=sub_text))
     print_all(app, parts)
     return Result()
@@ -349,7 +343,7 @@ def _cmd_memory_show_or_delete(app: App, project: Any, stores: list[Any], sub_l:
         c.print(Text("目前模式對記憶為唯讀（未信任工作區或 -p 預設），無法刪除記憶。", style="yellow"))
         return Result(error=True)
     try:
-        words, scope = _parse_memory_scope_args(rest)
+        words = _parse_memory_args(rest)
     except ValueError as e:
         c.print(Text(str(e), style="red"))
         return Result(error=True)
@@ -357,14 +351,9 @@ def _cmd_memory_show_or_delete(app: App, project: Any, stores: list[Any], sub_l:
         c.print(Text("請指定記憶主題名稱或檔案，或直接輸入 /memory 開啟面板", style="yellow"))
         return Result(error=True)
     target = " ".join(words)
-    matches = _find_memory_targets(stores, target, scope=scope)
+    matches = _find_memory_targets(stores, target)
     if not matches:
         c.print(Text(f"找不到記憶主題 {target!r}", style="red"))
-        return Result(error=True)
-    if sub_l == "delete" and len(matches) > 1 and scope is None:
-        scopes_found = "、".join(m[0].scope for m in matches)
-        c.print(Text(f"在多個範圍（{scopes_found}）都找到 {target!r}；請加上 --scope project 或 --scope user 指定要刪除哪一份。",
-                     style="yellow"), soft_wrap=True)
         return Result(error=True)
     store, rel, name = matches[0]
     if sub_l == "show":
@@ -374,7 +363,6 @@ def _cmd_memory_show_or_delete(app: App, project: Any, stores: list[Any], sub_l:
             return Result(error=True)
         body, digest = loaded
         meta = kv_table([
-            ("範圍", store.scope),
             ("檔案", rel),
             ("名稱", name),
             ("SHA-256", digest),
@@ -385,13 +373,13 @@ def _cmd_memory_show_or_delete(app: App, project: Any, stores: list[Any], sub_l:
     if err is not None:
         c.print(Text(err, style="red"), soft_wrap=True)
         return Result(error=True)
-    c.print(Text(f"已刪除 {store.scope} 記憶：{rel}（已同步 MEMORY.md 與 .hashes.json）", style="green"),
+    c.print(Text(f"已刪除記憶：{rel}（已更新 MEMORY.md 與 .hashes.json）", style="green"),
             soft_wrap=True)
     return Result()
 
 
 @command("/memory", "",
-         "檢視與管理專案／使用者記憶（含狀態診斷、SHA-256 完整性驗證、重建雜湊與專案記憶整併）", "info")
+         "檢視與管理專案記憶（含狀態診斷、SHA-256 完整性驗證、重建雜湊與專案記憶整併）", "info")
 async def cmd_memory(app: App, args: str) -> Result | None:
     c = app.console
     p = app.agent.services.project

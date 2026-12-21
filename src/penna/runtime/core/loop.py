@@ -235,15 +235,21 @@ def _render_memories(picked: list[Any], stores: Sequence[Any]) -> tuple[str, lis
 
 
 async def _select_memories(agent: Agent, prompt: str) -> tuple[str, list[ev.Event]]:
-    """有記憶時依 memory_recall 模式（index_only / keyword / llm）挑出相關記憶並回傳 <selected-memories> 區塊與事件。
+    """有記憶時依 memory_recall 模式（auto / index_only / keyword / llm）挑出相關記憶並回傳 <selected-memories> 區塊與事件。
+    auto 依槽位自動解析為 llm 或零槽位 keyword；單槽模式下 llm 亦退回 keyword。
     只對 lead agent 執行（子 agent 不改動共用的 project.memories，也不額外呼叫分類器）。
     同一段對話已注入過的 (scope, rel) 不會重複附加進 session.messages（adopt_session／/clear／/rewind 會清空）。"""
     project = agent.services.project
-    recall_mode = agent.config.effective_memory_recall()
-    if recall_mode == "llm":
-        pool = agent.services.model_pool
-        if pool is not None and evaluate_slot_memory_policy(pool, memory_recall=recall_mode).single_slot_limited:
-            recall_mode = "index_only"
+    configured_recall = agent.config.effective_memory_recall()
+    pool_obj: object = agent.services.model_pool
+    recall_mode: str
+    if configured_recall in ("auto", "llm"):
+        if pool_obj is not None:
+            recall_mode = evaluate_slot_memory_policy(pool_obj, memory_recall=configured_recall).resolved_recall
+        else:
+            recall_mode = "keyword"
+    else:
+        recall_mode = configured_recall
     if not agent.scope.is_lead or recall_mode == "index_only" or project is None or not project.memory_stores:
         return "", []
     headers = await asyncio.to_thread(project.rescan_memories)
@@ -261,7 +267,7 @@ async def _select_memories(agent: Agent, prompt: str) -> tuple[str, list[ev.Even
         if pool is not None and pool.is_configured:
             try:
                 if hasattr(pool, "dispatch_auxiliary"):
-                    decision = await pool.dispatch_auxiliary("classifier", deferrable=False, background=False)
+                    decision = await pool.dispatch_auxiliary("classifier", deferrable=False, background=True)
                     if decision is not None:
                         model = pool.failover(decision.model, role="classifier")
                         reservation = decision.reservation

@@ -13,10 +13,10 @@ from penna.context.frontmatter import parse_simple_frontmatter, strip_frontmatte
 from penna.context.memory.store import (
     FileMemoryStore,
     MemoryHeader,
+    is_safe_memory_root,
     memory_prompt_section,
     merge_headers,
     resolve_stores,
-    sync_index,
 )
 from penna.context.plugins import (
     PluginDiscoveryResult,
@@ -641,8 +641,9 @@ class ProjectContext:
             include_plugins=include_plugins, plugin_discovery=discovery,
         )
         stores = resolve_stores(workdir) if memory_stores is None else memory_stores     # 沒給就用預設位置；給 [] 是關閉
+        safe_stores = tuple(s for s in stores if is_safe_memory_root(s, workdir))
         ctx = cls(workdir, home, max_instruction_chars, load_instructions(workdir, home), skills, errors,
-                  merge_headers(stores), extra, memory_stores=stores, trusted=trusted, include_bundled=include_bundled,
+                  merge_headers(safe_stores), extra, memory_stores=stores, trusted=trusted, include_bundled=include_bundled,
                   plugin_paths=p_paths, disabled_plugins=disabled, approved_plugin_exec=approved,
                   include_plugins=include_plugins, plugin_discovery=discovery, memory_read_only=memory_read_only)
         ctx.stamp = ctx.source_stamp()
@@ -728,13 +729,15 @@ class ProjectContext:
         return read_totals(self.skill_usage_file(source))
 
     def rescan_memories(self) -> list["MemoryHeader"]:
-        self.memories = merge_headers(self.memory_stores)
+        safe_stores = tuple(s for s in self.memory_stores if is_safe_memory_root(s, self.workdir))
+        self.memories = merge_headers(safe_stores)
         return self.memories
 
     def memory_counts_by_scope(self) -> dict[str, int]:
         """即時掃描各記憶 store 的主題數（不經 merge_headers 跨層去重或合併截斷），並同步 self.memories。"""
-        counts: dict[str, int] = {store.scope: len(store.headers()) for store in self.memory_stores}
-        self.memories = merge_headers(self.memory_stores)
+        safe_stores = tuple(s for s in self.memory_stores if is_safe_memory_root(s, self.workdir))
+        counts: dict[str, int] = {store.scope: len(store.headers()) for store in safe_stores}
+        self.memories = merge_headers(safe_stores)
         return counts
 
     def section_texts(self, tool_names: Iterable[str] | None = None,
@@ -753,12 +756,8 @@ class ProjectContext:
             if skills:
                 out.append(Block(f"Skill 清單（{len(listed_skills(self.skills, tool_names=names))} 個）", skills))
         if include_memory and self.memory_stores:
-            # Read-only snapshot when MEMORY.md already exists to avoid cross-process lock contention at startup.
-            from penna.context.memory.store import is_safe_memory_root
+            # Strictly read-only snapshot at startup: never auto-create or mutate MEMORY.md on disk.
             safe_stores = tuple(s for s in self.memory_stores if is_safe_memory_root(s, self.workdir))
-            for store in safe_stores:
-                if store.root.is_dir() and not (store.root / "MEMORY.md").is_file():
-                    sync_index(store)
             if safe_stores:
                 effective_ro = self.memory_read_only if memory_read_only is None else bool(memory_read_only)
                 out.append(Block("記憶", memory_prompt_section(safe_stores, verify_hashes=True, read_only=effective_ro)))

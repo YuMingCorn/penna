@@ -193,7 +193,7 @@ def _apply_memory_setting(cfg: Any, agent: Any, key: str, value: Any) -> str | N
     if key in PROFILE_REGISTRY:
         agent.reconfigure(guards=profile_guards(cfg))
         if key == "memory_select":
-            cfg.memory_recall = "llm" if value else "index_only"
+            cfg.memory_recall = "auto" if value else "index_only"
             agent.reconfigure(memory_select=bool(value), memory_recall=cfg.memory_recall)
     if key == "memory_recall":
         cfg.memory_select = value != "index_only"

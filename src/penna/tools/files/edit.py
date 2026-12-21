@@ -18,9 +18,11 @@ from penna.context.memory.store import (
     PathTraversalError,
     content_sha256,
     delete_memory,
+    lint_memory_index,
     memory_target,
     store_topic_rel,
     write_memory_checked,
+    write_memory_index_checked,
 )
 from penna.tools.base import ToolContext, resolve_path, validate_path_input
 from penna.tools.files.read import (
@@ -140,6 +142,23 @@ def _delete_memory(args: dict[str, Any], ctx: ToolContext) -> str:
     return f"Deleted memory file {args['file_path']} and updated {INDEX_NAME}"
 
 
+def _is_memory_index_path(p: Path, store: FileMemoryStore) -> bool:
+    try:
+        rel = p.resolve().relative_to(Path(os.path.abspath(store.root)).resolve())
+    except (OSError, ValueError):
+        try:
+            rel = Path(os.path.abspath(p)).relative_to(Path(os.path.abspath(store.root)))
+        except ValueError:
+            return False
+    return len(rel.parts) == 1 and rel.parts[0].rstrip(" .").lower() == INDEX_NAME.lower()
+
+
+def _format_index_lint(warnings: list[str]) -> str:
+    if not warnings:
+        return ""
+    return "\n" + "\n".join(f"[memory-lint] {w}" for w in warnings)
+
+
 def write_file(args: dict[str, Any], ctx: ToolContext) -> str:
     if args.get("delete"):
         return _delete_memory(args, ctx)
@@ -161,27 +180,45 @@ def write_file(args: dict[str, Any], ctx: ToolContext) -> str:
         return stale
     text_out = _to_eol(content, _existing_eol(p))
     store = memory_store_for(ctx, p)
+    lint_suffix = ""
     if store is not None:
-        topic_rel = store_topic_rel(p, store)
-        if topic_rel is None:
-            return (
-                "Error: memory topic files must be .md files within max depth 3 inside the memory directory "
-                "(reserved metadata files, hidden/logs subdirectories, and non-.md files cannot be written directly)."
-            )
-        expected = seen_memory_hash(ctx, p)
-        try:
-            new_digest = write_memory_checked(
-                store, topic_rel, text_out, expected_sha256=expected, reject_injection=True
-            )
-        except MemoryConflictError:
-            return (
-                "Error: memory file was modified externally since last Read (SHA-256 mismatch); "
-                "please Read it again before writing."
-            )
-        except (PathTraversalError, ValueError, OSError) as e:
-            return f"Error: {e}"
-        remember_mtime(ctx, p)
-        set_memory_hash(ctx, p, new_digest)
+        if _is_memory_index_path(p, store):
+            expected = seen_memory_hash(ctx, p)
+            try:
+                new_digest = write_memory_index_checked(
+                    store, text_out, expected_sha256=expected, reject_injection=True
+                )
+            except MemoryConflictError:
+                return (
+                    f"Error: {INDEX_NAME} was modified externally since last Read (SHA-256 mismatch); "
+                    "please Read it again before writing."
+                )
+            except (PathTraversalError, ValueError, OSError) as e:
+                return f"Error: {e}"
+            remember_mtime(ctx, p)
+            set_memory_hash(ctx, p, new_digest)
+            lint_suffix = _format_index_lint(lint_memory_index(store))
+        else:
+            topic_rel = store_topic_rel(p, store)
+            if topic_rel is None:
+                return (
+                    "Error: memory topic files must be .md files within max depth 3 inside the memory directory "
+                    "(reserved metadata files, hidden/logs subdirectories, and non-.md files cannot be written directly)."
+                )
+            expected = seen_memory_hash(ctx, p)
+            try:
+                new_digest = write_memory_checked(
+                    store, topic_rel, text_out, expected_sha256=expected, reject_injection=True, patch_index=False
+                )
+            except MemoryConflictError:
+                return (
+                    "Error: memory file was modified externally since last Read (SHA-256 mismatch); "
+                    "please Read it again before writing."
+                )
+            except (PathTraversalError, ValueError, OSError) as e:
+                return f"Error: {e}"
+            remember_mtime(ctx, p)
+            set_memory_hash(ctx, p, new_digest)
     else:
         encoded = text_out.encode("utf-8")
         try:
@@ -192,7 +229,9 @@ def write_file(args: dict[str, Any], ctx: ToolContext) -> str:
         remember_mtime(ctx, p)
     diag = _syntax_diagnostic(p, content)
     out = f"Wrote {len(content)} chars to {args['file_path']}"
-    return f"{out}\n{diag}" if diag else out
+    if diag:
+        out += f"\n{diag}"
+    return out + lint_suffix
 
 
 def _indent(s: str) -> str:
@@ -533,27 +572,45 @@ def edit_file(args: dict[str, Any], ctx: ToolContext, *, reindent: bool = True) 
         return computed
     result, n_rep, note = computed
     store = memory_store_for(ctx, p)
+    lint_suffix = ""
     if store is not None:
-        topic_rel = store_topic_rel(p, store)
-        if topic_rel is None:
-            return (
-                "Error: memory topic files must be .md files within max depth 3 inside the memory directory "
-                "(reserved metadata files, hidden/logs subdirectories, and non-.md files cannot be edited directly)."
-            )
-        expected = seen_memory_hash(ctx, p) or content_sha256(raw_bytes)
-        try:
-            new_digest = write_memory_checked(
-                store, topic_rel, result, expected_sha256=expected, reject_injection=True
-            )
-        except MemoryConflictError:
-            return (
-                "Error: memory file was modified externally since last Read (SHA-256 mismatch); "
-                "please Read it again before editing."
-            )
-        except (PathTraversalError, ValueError, OSError) as e:
-            return f"Error: {e}"
-        remember_mtime(ctx, p)
-        set_memory_hash(ctx, p, new_digest)
+        if _is_memory_index_path(p, store):
+            expected = seen_memory_hash(ctx, p) or content_sha256(raw_bytes)
+            try:
+                new_digest = write_memory_index_checked(
+                    store, result, expected_sha256=expected, reject_injection=True
+                )
+            except MemoryConflictError:
+                return (
+                    f"Error: {INDEX_NAME} was modified externally since last Read (SHA-256 mismatch); "
+                    "please Read it again before editing."
+                )
+            except (PathTraversalError, ValueError, OSError) as e:
+                return f"Error: {e}"
+            remember_mtime(ctx, p)
+            set_memory_hash(ctx, p, new_digest)
+            lint_suffix = _format_index_lint(lint_memory_index(store))
+        else:
+            topic_rel = store_topic_rel(p, store)
+            if topic_rel is None:
+                return (
+                    "Error: memory topic files must be .md files within max depth 3 inside the memory directory "
+                    "(reserved metadata files, hidden/logs subdirectories, and non-.md files cannot be edited directly)."
+                )
+            expected = seen_memory_hash(ctx, p) or content_sha256(raw_bytes)
+            try:
+                new_digest = write_memory_checked(
+                    store, topic_rel, result, expected_sha256=expected, reject_injection=True, patch_index=False
+                )
+            except MemoryConflictError:
+                return (
+                    "Error: memory file was modified externally since last Read (SHA-256 mismatch); "
+                    "please Read it again before editing."
+                )
+            except (PathTraversalError, ValueError, OSError) as e:
+                return f"Error: {e}"
+            remember_mtime(ctx, p)
+            set_memory_hash(ctx, p, new_digest)
     else:
         encoded = result.encode("utf-8")
         try:
@@ -570,4 +627,4 @@ def edit_file(args: dict[str, Any], ctx: ToolContext, *, reindent: bool = True) 
     diag = _syntax_diagnostic(p, result)
     if diag:
         out += "\n" + diag
-    return out
+    return out + lint_suffix

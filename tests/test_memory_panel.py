@@ -54,9 +54,10 @@ def test_navigation_and_summary_header():
     assert "召回 auto" in rendered
     assert "可寫" in rendered
     assert "啟用（路由 tier1 → local）" in rendered
-    assert "[project]" in rendered and "arch.md" in rendered and "相符" in rendered
-    assert "[user]" in rendered and "prefs.md" in rendered and "外部修改" in rendered
+    assert "arch.md" in rendered and "相符" in rendered
+    assert "prefs.md" in rendered and "外部修改" in rendered
     assert "notes.md" in rendered and "未追蹤" in rendered
+    assert "[project]" not in rendered and "[user]" not in rendered
 
     assert panel.selected_entry() == snap.entries[0]
     panel.insert("j")
@@ -119,7 +120,7 @@ def test_delete_confirmation_enter_n_escape_cancel_and_y_confirm():
     def _delete(entry: MemoryEntry) -> tuple[bool, str]:
         deleted.append((entry.scope, entry.rel))
         entries.remove(entry)
-        return True, f"已刪除 [{entry.scope}] {entry.rel}"
+        return True, f"已刪除 {entry.rel}"
 
     panel = MemoryPanel(
         lambda: _sample_snapshot(entries=tuple(entries)),
@@ -129,7 +130,7 @@ def test_delete_confirmation_enter_n_escape_cancel_and_y_confirm():
     # n cancels
     panel.insert("d")
     assert panel.confirm_delete is not None
-    assert "確定刪除 [project] arch.md？ (y/n)" in _plain(panel.render(100, 18))
+    assert "確定刪除 arch.md？ (y/n)" in _plain(panel.render(100, 18))
     panel.insert("n")
     assert panel.confirm_delete is None
     assert deleted == []
@@ -156,7 +157,7 @@ def test_delete_confirmation_enter_n_escape_cancel_and_y_confirm():
     assert panel.confirm_delete is None
     assert deleted == [("project", "arch.md")]
     assert [e.rel for e in panel.entries] == ["prefs.md", "notes.md"]
-    assert "已刪除 [project] arch.md" in _plain(panel.render(100, 18))
+    assert "已刪除 arch.md" in _plain(panel.render(100, 18))
 
 
 def test_read_only_guards_delete_rehash_and_consolidate():

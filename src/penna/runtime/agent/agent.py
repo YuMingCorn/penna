@@ -14,7 +14,10 @@ from typing import TYPE_CHECKING, Any
 from penna.config.defaults import int_constant
 from penna.context import precompute
 from penna.context.config import ChildEnv
-from penna.context.memory.extract import MemoryExtractor
+from penna.context.memory.extract import (
+    MemoryExtractor,
+    maybe_consolidate_project_store,
+)
 from penna.context.precompute import SidecarState
 from penna.context.project import Block
 from penna.context.prompt import static_system_blocks, system_reminder
@@ -221,6 +224,7 @@ class Agent:
     sidecar: Sidecar | None = field(default=None, init=False, repr=False)
     session_context: str = field(default="", init=False, repr=False)
     _session_open: bool = field(default=False, init=False, repr=False)
+    _consolidation_task: asyncio.Task[object] | None = field(default=None, init=False, repr=False)
     _pending_sidecar_writes: list[Callable[[], Any]] = field(default_factory=list, init=False, repr=False)
     _sidecar_disk_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
 
@@ -351,6 +355,39 @@ class Agent:
             return proj.memory_stores, proj.memories
         return self.services.permissions.memory_stores, ()
 
+    def _schedule_post_extraction_consolidation(self, res: ExtractionResult | None) -> None:
+        if res is None or not res.written_project or not self.scope.is_lead or self.config.memory_read_only:
+            return
+        stores, _ = self._memory_stores_and_headers()
+        proj_store = next((s for s in stores if s.scope == "project"), None)
+        if proj_store is None:
+            return
+        existing = self._consolidation_task
+        if existing is not None and not existing.done():
+            return
+
+        async def _run() -> object:
+            try:
+                return await maybe_consolidate_project_store(
+                    proj_store,
+                    self.services.model_pool,
+                    workspace_root=self.scope.workdir,
+                )
+            except asyncio.CancelledError:
+                raise
+            except (OSError, TimeoutError, RuntimeError, ValueError) as exc:
+                try:
+                    self.scope.session.log("memory_consolidation_error", error=f"{type(exc).__name__}: {exc}")
+                except OSError:
+                    pass
+                return None
+
+        try:
+            task = asyncio.get_running_loop().create_task(_run())
+        except RuntimeError:
+            return
+        self._consolidation_task = task
+
     async def run_memory_extraction(
         self,
         boundary: ExtractionBoundary,
@@ -362,13 +399,17 @@ class Agent:
         stores, headers = self._memory_stores_and_headers()
         self.services.memory_extractor.enabled = True
         self.services.memory_extractor.skip_external_taint = self.config.memory_extraction_skip_external
-        return await self.services.memory_extractor.extract(
+        res = await self.services.memory_extractor.extract(
             messages=self.scope.session.messages if messages is None else messages,
             stores=stores,
             pool=self.services.model_pool,
             boundary=boundary,
             existing_headers=headers,
+            workdir=self.scope.workdir,
         )
+        if boundary != "session_end":
+            self._schedule_post_extraction_consolidation(res)
+        return res
 
     def schedule_memory_extraction(self, boundary: ExtractionBoundary) -> None:
         if not (self.scope.is_lead and self.config.memory_extraction and not self.config.memory_read_only):
@@ -382,6 +423,8 @@ class Agent:
             pool=self.services.model_pool,
             boundary=boundary,
             existing_headers=headers,
+            workdir=self.scope.workdir,
+            on_written=None if boundary == "session_end" else self._schedule_post_extraction_consolidation,
         )
 
     def _recorded(self, events: list[ev.HookRan]) -> list[ev.HookRan]:
@@ -393,7 +436,7 @@ class Agent:
         if "memory_recall" in changes and "memory_select" not in changes:
             changes["memory_select"] = changes["memory_recall"] != "index_only"
         elif "memory_select" in changes and "memory_recall" not in changes:
-            changes["memory_recall"] = "llm" if changes["memory_select"] else "index_only"
+            changes["memory_recall"] = "auto" if changes["memory_select"] else "index_only"
         shown = any(k in PROMPT_CONFIG_FIELDS and getattr(self.config, k) != v for k, v in changes.items())
         strategy = self.config.compaction.strategy
         before = {k: getattr(self.config, k) for k in changes if k in PROMPT_CONFIG_FIELDS}

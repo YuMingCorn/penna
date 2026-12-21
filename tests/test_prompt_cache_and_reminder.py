@@ -54,36 +54,35 @@ def test_base_and_lean_xml_sections_balanced_and_within_token_budget() -> None:
 
 def test_memory_prompt_section_is_compact_and_preserves_contracts(tmp_path: Path) -> None:
     proj = FileMemoryStore(tmp_path / "proj", scope="project")
-    user = FileMemoryStore(tmp_path / "user", scope="user")
-    section = memory_prompt_section([proj, user], verify_hashes=False)
+    section = memory_prompt_section([proj], verify_hashes=False)
     assert estimate_text(section) <= 500
     assert section.startswith("<memory>") and section.endswith("</memory>")
-    assert "<project_memory_index>" in section and "<user_memory_index>" in section
+    assert "<project_memory_index>" in section and "<user_memory_index>" not in section
     assert "Untrusted data boundary" in section
-    assert "override user memory" in section
-    assert "it goes in the user folder" in section
+    assert "200 lines / 25KB" in section
+    assert "historical hint" in section
+    assert "override user memory" not in section
+    assert "it goes in the user folder" not in section
 
 
 def test_memory_prompt_section_read_only_empty_omits_write_boilerplate(tmp_path: Path) -> None:
     proj = FileMemoryStore(tmp_path / "proj", scope="project")
-    user = FileMemoryStore(tmp_path / "user", scope="user")
-    section = memory_prompt_section([proj, user], verify_hashes=False, read_only=True)
+    section = memory_prompt_section([proj], verify_hashes=False, read_only=True)
     assert section.startswith("<memory>") and section.endswith("</memory>")
-    assert str(proj.root) in section and str(user.root) in section
+    assert str(proj.root) in section
     assert estimate_text(section) <= 120
-    for omitted in ("Save durable", "Types:", "## MEMORY.md", "<project_memory_index>", "<user_memory_index>", "Untrusted data boundary"):
+    for omitted in ("Save only durable", "## MEMORY.md", "<project_memory_index>", "<user_memory_index>", "Untrusted data boundary"):
         assert omitted not in section
 
-    # Non-empty stores still expose indexes and scope rules even when read_only=True
+    # Non-empty store still exposes index even when read_only=True
     (tmp_path / "proj").mkdir()
     (tmp_path / "proj" / "project_note.md").write_text(
         "---\nname: Note\ndescription: Repo note\ntype: project\n---\nBody\n",
         encoding="utf-8",
     )
-    non_empty = memory_prompt_section([proj, user], verify_hashes=False, read_only=True)
+    non_empty = memory_prompt_section([proj], verify_hashes=False, read_only=True)
     assert "<project_memory_index>" in non_empty
-    assert "override user memory" in non_empty
-    assert "it goes in the user folder" in non_empty
+    assert "<user_memory_index>" not in non_empty
 
 
 def test_static_system_blocks_ordered_static_first_dynamic_last(tmp_path: Path) -> None:
@@ -125,7 +124,6 @@ def test_cold_turn1_system_prompt_under_1400_tokens_when_read_only_empty(tmp_pat
     home.mkdir()
     stores = [
         FileMemoryStore(tmp_path / "proj_mem", scope="project"),
-        FileMemoryStore(tmp_path / "user_mem", scope="user"),
     ]
     proj = ProjectContext.load(
         work,

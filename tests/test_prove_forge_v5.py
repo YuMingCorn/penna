@@ -865,7 +865,8 @@ def test_set1_restrict_project_strips_all_risky_keys(tmp_path: Path) -> None:
     assert s.role_sampling == {}
     assert s.llm_judges_enabled is False
     assert s.auto_memory_directory == ""
-    assert s.user_memory_directory == ""
+    assert not hasattr(s, "user_memory_directory")
+    assert any("userMemoryDirectory" in e for e in s.errors)
     assert s.plugin_paths == ()
     assert s.disabled_plugins == ()
     assert s.approved_plugin_exec == ()

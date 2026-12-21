@@ -101,7 +101,6 @@ class Settings:
     config_scopes: dict[str, str] = field(default_factory=dict)
     skipped: list[RiskItem] = field(default_factory=list)
     auto_memory_directory: str = ""         # 專案層記憶資料夾的位置（名稱沿用舊版）
-    user_memory_directory: str = ""         # 使用者層記憶資料夾的位置
     llm_judges_enabled: bool = False        # 機率式 LLM 裁判（auto 分類器與 prompt hook）：僅使用者層可開啟，專案層只能關閉
     constants: dict[str, int | float] = field(default_factory=dict)         # Operational Constant 的生效覆寫值
     constant_scopes: dict[str, str] = field(default_factory=dict)           # 每個覆寫值來自哪一層
@@ -228,7 +227,7 @@ def _read_constants_block(s: Settings, block: Any, path: Path, scope: str, skip:
         s.constant_layers.setdefault(name, {})[scope] = value
 
 
-_MEMORY_DIRECTORY_KEYS = {"autoMemoryDirectory": "auto_memory_directory", "userMemoryDirectory": "user_memory_directory"}
+_MEMORY_DIRECTORY_KEYS = {"autoMemoryDirectory": "auto_memory_directory"}
 
 
 def _read_memory_directory(s: Settings, raw: Any, path: Path, scope: str, key: str) -> None:
@@ -306,6 +305,10 @@ def _read_permissions_section(s: Settings, data: dict[str, Any], scope: str) -> 
 
 
 def _read_paths_and_plugins_section(s: Settings, data: dict[str, Any], path: Path, scope: str, workdir: Path) -> None:
+    if "userMemoryDirectory" in data:
+        s.errors.append(
+            f"{path}: userMemoryDirectory 已移除（Penna 僅支援單一專案範圍記憶，請改用 autoMemoryDirectory）；已忽略"
+        )
     for key in _MEMORY_DIRECTORY_KEYS:
         if key in data:
             _read_memory_directory(s, data[key], path, scope, key)
@@ -672,10 +675,14 @@ LOCAL_SETTINGS_LOCK_SECONDS = 10
 
 _DICT_TOP_LEVEL_KEYS = ("config", "constants", "hooks", "models", "mcpServers", "mcp_servers", "webSearch")
 _LIST_TOP_LEVEL_KEYS = ("postEditChecks", "skillPaths", "pluginPaths", "disabledPlugins", "approvedPluginExec")
-_STR_TOP_LEVEL_KEYS = ("autoMemoryDirectory", "userMemoryDirectory")
+_STR_TOP_LEVEL_KEYS = ("autoMemoryDirectory",)
 
 
 def _validate_settings_schema(data: dict[str, Any], path: Path) -> None:
+    if "userMemoryDirectory" in data:
+        raise SettingsFormatError(
+            f"{path}: userMemoryDirectory 已移除（Penna 僅支援單一專案範圍記憶，請改用 autoMemoryDirectory）"
+        )
     perms = data.get("permissions")
     if perms is not None:
         if not isinstance(perms, dict):

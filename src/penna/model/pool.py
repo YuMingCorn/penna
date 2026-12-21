@@ -6,7 +6,7 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from functools import partial
-from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
+from typing import TYPE_CHECKING, Any, Literal, Protocol, cast, runtime_checkable
 
 import httpx
 
@@ -111,8 +111,9 @@ class NoModelConfiguredError(RuntimeError):
 
 
 SINGLE_SLOT_MEMORY_WARNING = (
-    "總 Slot 數僅為 1（單槽模式）：已強制關閉 LLM 記憶召回與背景記憶萃取，"
-    "避免與主對話搶佔 Slot 與 KV Cache。新增多 Slot 或第二節點即可恢復。"
+    "總 Slot 數僅為 1（單槽模式）：auto 召回改用零槽位 keyword 比對，"
+    "並暫停回合中批次萃取（turn_batch）以保護主對話 KV Cache；"
+    "壓縮前（pre_compact）與正常離開（/exit）萃取仍維持啟用。新增多 Slot 或第二節點即可恢復完整模式。"
 )
 
 
@@ -124,11 +125,22 @@ class SlotMemoryPolicy:
     disabled_llm_recall: bool
     disabled_memory_extraction: bool
     warning: str
+    resolved_recall: Literal["index_only", "keyword", "llm"] = "keyword"
+    disabled_turn_batch_extraction: bool = False
 
 
 @runtime_checkable
 class _SlotPool(Protocol):
     def total_slots(self) -> int: ...
+
+
+def _has_auxiliary_recall_route(pool: object) -> bool:
+    if not bool(getattr(pool, "is_configured", False)):
+        return False
+    preview = getattr(pool, "preview_auxiliary", None)
+    if callable(preview):
+        return preview("classifier", deferrable=True, background=True) is not None
+    return True
 
 
 def evaluate_slot_memory_policy(
@@ -141,16 +153,28 @@ def evaluate_slot_memory_policy(
     """Evaluate single-slot runtime safeguards from `pool.total_slots()` (0 means unconfigured/no endpoint)."""
     total = int(pool.total_slots()) if isinstance(pool, _SlotPool) else 0
     limited = 0 < total <= 1
-    effective_recall = memory_recall if memory_recall is not None else ("llm" if memory_select else "index_only")
-    disabled_recall = limited and effective_recall == "llm"
-    disabled_extraction = limited and bool(memory_extraction)
+    raw_recall = memory_recall if memory_recall is not None else ("auto" if memory_select else "index_only")
+    resolved_recall: Literal["index_only", "keyword", "llm"]
+    if raw_recall == "index_only":
+        resolved_recall = "index_only"
+    elif raw_recall == "keyword":
+        resolved_recall = "keyword"
+    elif raw_recall == "llm":
+        resolved_recall = "keyword" if limited else "llm"
+    else:
+        # "auto": use LLM selection only when multi-slot or tier2 auxiliary route is available.
+        resolved_recall = "llm" if (not limited and total > 1 and _has_auxiliary_recall_route(pool)) else "keyword"
+    disabled_recall = limited and raw_recall in ("llm", "auto")
+    disabled_turn_batch = limited and bool(memory_extraction)
     warning = SINGLE_SLOT_MEMORY_WARNING if limited else ""
     return SlotMemoryPolicy(
         total_slots=total,
         single_slot_limited=limited,
         disabled_llm_recall=disabled_recall,
-        disabled_memory_extraction=disabled_extraction,
+        disabled_memory_extraction=False,
         warning=warning,
+        resolved_recall=resolved_recall,
+        disabled_turn_batch_extraction=disabled_turn_batch,
     )
 
 

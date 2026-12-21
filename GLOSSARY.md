@@ -217,24 +217,24 @@ The user's cross-session record of submitted prompt lines recalled from the inpu
 _Avoid_: Conversation history, session turns, last conversation history
 
 **Memory Store**:
-A scoped directory of persistent markdown topic notes, an automatically maintained index file, and a **Memory Hash Manifest**. Penna keeps one project store per repository and one user store shared across all repositories. Shared stores are read-only to **Subagents**, untrusted workspaces, and single-shot print runs unless explicitly enabled.
-_Avoid_: Auto memory, context cache, session log
+A single repository-scoped directory of persistent markdown topic notes, a lightweight index file, and a **Memory Hash Manifest**, shared across git worktrees of the same repository and separate from human-authored instructions. It is read-only to **Subagents**, untrusted workspaces, and single-shot print runs unless explicitly enabled.
+_Avoid_: Auto memory, context cache, session log, user memory store
 
 **Memory Hash Manifest**:
 A store-local SHA-256 manifest that records expected digests for every topic file. Penna checks it before writes to catch conflicts and warn about external edits.
 _Avoid_: Content cache
 
 **Memory Recall**:
-The mechanism that surfaces relevant entries from a **Memory Store** into an active turn through static startup index loading, deterministic local matching, or model-assisted selection without mutating the frozen system prompt prefix.
+The mechanism that surfaces relevant entries from a **Memory Store** into an active turn as historical hints requiring live verification, adapting automatically between model-assisted selection and deterministic local matching based on slot capacity without mutating the **Frozen System Prefix**.
 _Avoid_: Auto memory, memory summary, context dump
 
 **Memory Extraction**:
-An automated background distillation pass that captures durable repository facts from trusted interactive session transcripts into the current project's **Memory Store** with zero tool access, deterministic secret redaction, external-context taint protection, merge-aware writes, and explicit exclusion of transient progress snapshots and harness-internal workarounds. Cross-project user memories are written only through explicit interactive confirmation.
+An automated zero-tool background distillation pass that captures durable repository facts from trusted interactive session transcripts into the repository's **Memory Store**, skipping slices where the lead agent already wrote memory or received tainted external tool output, and yielding mid-conversation batches on single-slot endpoints while preserving idle compaction and clean-exit capture.
 _Avoid_: Auto memory, pending memory inbox, unconstrained memory agent
 
 **Memory Consolidation**:
-A manual or threshold-gated background maintenance pass over a project **Memory Store** that uses deterministic disk-path checks to merge overlapping topic notes, resolve contradictions, and prune stale entries within index budget.
-_Avoid_: Blind overwrite, live prompt rewrite
+A manual or threshold-gated zero-tool maintenance pass over a **Memory Store** that uses deterministic disk-path, age, and index integrity checks to merge overlapping topic notes, resolve contradictions toward verified truth or newer decisions, and prune stale entries within index budget.
+_Avoid_: Blind overwrite, live prompt rewrite, auto dream
 
 ### Verification and benchmarking
 

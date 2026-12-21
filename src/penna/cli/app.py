@@ -415,7 +415,6 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
                          tools=default_tools(edit_reindent=cfg.edit_reindent, web_search=web_search_cfg))
 
     stores = resolve_stores(cfg.workdir, trusted_dir=settings.auto_memory_directory,
-                            user_trusted_dir=settings.user_memory_directory,
                             project_env_names=project_env_names) if cfg.auto_memory else []
     # 說明檔的 @~/ 匯入要有家目錄。設了 PENNA_HOME 時不傳：傳了 home 會讓使用者層改讀 <home>/.penna
     try:
@@ -653,14 +652,19 @@ def _apply_slot_memory_policy(
     force_warn: bool = False,
     allow_memory_extraction: bool = True,
 ) -> str | None:
-    """Enforce or restore runtime LLM recall & memory extraction from total pool slots without mutating settings.json."""
+    """Enforce or restore runtime recall policy from total pool slots without mutating settings.json.
+
+    On single-slot endpoints, auto/llm recall degrades to zero-slot `keyword` matching while keeping
+    `memory_extraction` active for idle `pre_compact` and clean `/exit` `session_end` boundaries
+    (`turn_batch` yields in `loop.py`).
+    """
     pool = getattr(getattr(agent, "services", None), "model_pool", None)
     if pool is None:
         return None
     desired_recall = (
         cfg.memory_recall
         if cfg.memory_recall is not None
-        else ("llm" if cfg.memory_select else "index_only")
+        else ("auto" if cfg.memory_select else "index_only")
     )
     desired_select = desired_recall != "index_only"
     desired_extraction = bool(
@@ -676,11 +680,11 @@ def _apply_slot_memory_policy(
         return None
     if policy.single_slot_limited:
         updates: dict[str, object] = {}
-        if agent.config.effective_memory_recall() == "llm":
-            updates["memory_recall"] = "index_only"
-            updates["memory_select"] = False
-        if agent.config.memory_extraction:
-            updates["memory_extraction"] = False
+        if agent.config.effective_memory_recall() in ("auto", "llm"):
+            updates["memory_recall"] = "keyword"
+            updates["memory_select"] = True
+        if allow_memory_extraction and agent.config.memory_extraction != desired_extraction:
+            updates["memory_extraction"] = desired_extraction
         if updates:
             agent.reconfigure(**updates)
         known = hasattr(pool, "has_known_slots") and bool(pool.has_known_slots())

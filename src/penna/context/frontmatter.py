@@ -60,7 +60,7 @@ _CLOSE_LINE_B = re.compile(rb"\A---[ \t]*\n?\Z")
 _LEADING_NEWLINES = re.compile(r"^(?:\r?\n)+")
 
 
-def _frontmatter_span(text: str) -> tuple[int, int, int] | None:
+def frontmatter_span(text: str) -> tuple[int, int, int] | None:
     """Return (body_start, body_end, content_start) if text starts with a valid '---' frontmatter block."""
     m_open = _OPEN_DELIM.match(text)
     if m_open is None:
@@ -70,6 +70,9 @@ def _frontmatter_span(text: str) -> tuple[int, int, int] | None:
     if m_close is None:
         return None
     return body_start, m_close.start(), m_close.end()
+
+
+_frontmatter_span = frontmatter_span
 
 
 def _read_frontmatter_head_text(path: Path, max_bytes: int, max_lines: int) -> str:

@@ -185,7 +185,10 @@ def test_e2e_write_delete_true_deletes_project_memory_and_rejects_workspace_file
     mem_dir = tmp_path / "proj_mem"
     mem_dir.mkdir(parents=True)
     (home / ".penna").mkdir(parents=True)
-    (home / ".penna" / "settings.json").write_text(json.dumps({"autoMemoryDirectory": str(mem_dir)}), encoding="utf-8")
+    (home / ".penna" / "settings.json").write_text(
+        json.dumps({"autoMemoryDirectory": str(mem_dir), "config": {"memory_recall": "index_only"}}),
+        encoding="utf-8",
+    )
     topic = mem_dir / "old_fact.md"
     topic.write_text("---\nname: old\ndescription: old fact\ntype: project\n---\nold\n", encoding="utf-8")
     script = [

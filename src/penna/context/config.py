@@ -617,7 +617,7 @@ class Config:
     compact_shard_min_tokens: int = field(default_factory=lambda: int_constant("COMPACT_SHARD_MIN_TOKENS"))
     compact_user_messages_budget: int = field(default_factory=lambda: int_constant("COMPACT_USER_MESSAGES_BUDGET"))
     memory_select: bool = True
-    memory_recall: str = "index_only"
+    memory_recall: str = "auto"
     memory_extraction: bool = True
     memory_extraction_skip_external: bool = True
     auto_memory: bool = True

@@ -91,7 +91,7 @@ class RunConfig:
     language: str = policy(Inherit.INHERIT, default=DEFAULT_LANGUAGE)
     guards: Mapping[str, Any] = policy(Inherit.INHERIT, default_factory=lambda: MappingProxyType({}))
     memory_select: bool = policy(Inherit.INHERIT, default=True)
-    memory_recall: Literal["index_only", "keyword", "llm"] | None = policy(Inherit.INHERIT, default=None)
+    memory_recall: Literal["auto", "index_only", "keyword", "llm"] | None = policy(Inherit.INHERIT, default=None)
     memory_read_only: bool = policy(Inherit.INHERIT, default=False)
     llm_judges_enabled: bool = policy(Inherit.INHERIT, default=False)
     default_subagent_background: bool = policy(Inherit.INHERIT, default=False)
@@ -113,10 +113,10 @@ class RunConfig:
         default_factory=lambda: int_constant("MAX_CONCURRENT_IN_PROGRESS_TASKS"),
     )
 
-    def effective_memory_recall(self) -> Literal["index_only", "keyword", "llm"]:
+    def effective_memory_recall(self) -> Literal["auto", "index_only", "keyword", "llm"]:
         if self.memory_recall is not None:
             return self.memory_recall
-        return "llm" if self.memory_select else "index_only"
+        return "auto" if self.memory_select else "index_only"
 
     def __post_init__(self) -> None:
         if not isinstance(self.guards, MappingProxyType):
@@ -474,18 +474,16 @@ def new_subagent_run_limits(config: RunConfig, parent_run: RunLimits, window_tok
 
 
 def enforce_single_slot_memory_policy(config: RunConfig, policy_result: SlotMemoryPolicy) -> RunConfig:
-    """Return a copy of `config` with LLM recall and memory extraction disabled when single-slot limited."""
+    """Return a copy of `config` degrading auto/llm recall to zero-slot keyword on single-slot endpoints.
+
+    Preserves `memory_extraction` so bounded `pre_compact` and clean `/exit` `session_end` extraction still run
+    while `turn_batch` extraction yields on single-slot endpoints.
+    """
     if not policy_result.single_slot_limited:
         return config
-    disable_llm = config.effective_memory_recall() == "llm"
-    disable_extract = config.memory_extraction
-    if not disable_llm and not disable_extract:
-        return config
-    if disable_llm and disable_extract:
-        return replace(config, memory_recall="index_only", memory_select=False, memory_extraction=False)
-    if disable_llm:
-        return replace(config, memory_recall="index_only", memory_select=False)
-    return replace(config, memory_extraction=False)
+    if config.effective_memory_recall() in ("auto", "llm"):
+        return replace(config, memory_recall="keyword", memory_select=True)
+    return config
 
 
 def child_session(parent: Session, name: str) -> Session:
