@@ -1,4 +1,5 @@
 $ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
 
 # Force TLS 1.2+ so Windows PowerShell 5.1 can negotiate HTTPS with GitHub.
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
@@ -36,10 +37,18 @@ try {
     $MaxAttempts = 3
     $Downloaded = $false
     $LastError = $null
+    $HasCurl = [bool](Get-Command curl.exe -ErrorAction SilentlyContinue)
     for ($Attempt = 1; $Attempt -le $MaxAttempts; $Attempt++) {
         try {
             Write-Host "Downloading $Url (attempt $Attempt/$MaxAttempts) ..."
-            Invoke-WebRequest -Uri $Url -OutFile $ZipPath -UseBasicParsing
+            if ($HasCurl) {
+                & curl.exe -fL --progress-bar $Url -o $ZipPath
+                if ($LASTEXITCODE -ne 0) {
+                    throw "curl.exe exited with code $LASTEXITCODE"
+                }
+            } else {
+                Invoke-WebRequest -Uri $Url -OutFile $ZipPath -UseBasicParsing
+            }
             $Downloaded = $true
             break
         } catch {
