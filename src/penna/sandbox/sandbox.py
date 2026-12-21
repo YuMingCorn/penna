@@ -586,6 +586,60 @@ def _linux_runtime_ro_binds(
         covered.append(norm)
         selected.append(norm)
 
+    visited: set[str] = set()
+
+    def walk(raw: str) -> None:
+        if not raw or not raw.startswith("/"):
+            return
+        cur = posixpath.normpath(raw)
+        while cur and cur not in visited:
+            if len(visited) >= 64:
+                return
+            visited.add(cur)
+
+            # Check ancestor path components for symlinks (top-down) so bwrap
+            # can traverse every intermediate symlink hop along the path.
+            parts = cur.split("/")
+            prefix_acc = ""
+            ancestor_resolved: str | None = None
+            for idx in range(1, len(parts) - 1):
+                prefix_acc = f"{prefix_acc}/{parts[idx]}"
+                if os.path.islink(prefix_acc):
+                    consider(prefix_acc)
+                    try:
+                        link_target = os.readlink(prefix_acc)
+                    except OSError:
+                        break
+                    if not link_target.startswith("/"):
+                        link_target = posixpath.join(posixpath.dirname(prefix_acc), link_target)
+                    link_target = posixpath.normpath(link_target)
+                    walk(link_target)
+                    remainder = "/".join(parts[idx + 1 :])
+                    ancestor_resolved = posixpath.normpath(posixpath.join(link_target, remainder))
+                    break
+
+            if ancestor_resolved is not None and ancestor_resolved not in visited:
+                walk(ancestor_resolved)
+
+            consider(cur)
+
+            if os.path.islink(cur):
+                try:
+                    target = os.readlink(cur)
+                except OSError:
+                    break
+                if not target.startswith("/"):
+                    target = posixpath.join(posixpath.dirname(cur), target)
+                cur = posixpath.normpath(target)
+                continue
+
+            if os.path.exists(cur):
+                real = posixpath.normpath(os.path.realpath(cur).replace("\\", "/"))
+                if real != cur and real not in visited:
+                    cur = real
+                    continue
+            break
+
     raw_prefixes = (
         prefixes
         if prefixes is not None
@@ -594,15 +648,11 @@ def _linux_runtime_ro_binds(
     for prefix in raw_prefixes:
         if not prefix:
             continue
-        consider(prefix)
-        if os.path.exists(prefix):
-            consider(os.path.realpath(prefix))
+        walk(prefix)
 
     exe = sys.executable if executable is None else executable
     if exe:
-        consider(exe)
-        if os.path.exists(exe):
-            consider(os.path.realpath(exe))
+        walk(exe)
 
     return tuple(selected)
 

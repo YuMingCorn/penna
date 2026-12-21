@@ -212,26 +212,30 @@ def validate_cli_args(args: argparse.Namespace) -> tuple[int, str, str] | None:
 def default_args(*, trust: bool = False) -> argparse.Namespace:
     """Fast-path default Namespace matching parse_args([]) / parse_args(['--trust']) without importing argparse."""
     from types import SimpleNamespace
+    from typing import cast
 
-    return SimpleNamespace(  # type: ignore[return-value]
-        init=False,
-        prompt=None,
-        output_format="text",
-        output_schema=None,
-        workdir=None,
-        mode=None,
-        base_url=None,
-        model=None,
-        effort=None,
-        api_key=None,
-        cont=False,
-        resume=None,
-        tui=None,
-        trust=trust,
-        allow_memory_write=False,
-        trace=False,
-        subcommand="",
-        _tui_conflict=False,
+    return cast(
+        "argparse.Namespace",
+        SimpleNamespace(
+            init=False,
+            prompt=None,
+            output_format="text",
+            output_schema=None,
+            workdir=None,
+            mode=None,
+            base_url=None,
+            model=None,
+            effort=None,
+            api_key=None,
+            cont=False,
+            resume=None,
+            tui=None,
+            trust=trust,
+            allow_memory_write=False,
+            trace=False,
+            subcommand="",
+            _tui_conflict=False,
+        ),
     )
 
 

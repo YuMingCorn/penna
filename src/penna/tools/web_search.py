@@ -449,7 +449,7 @@ def format_search_results(
     return scrub_error_text(text, known_secrets)
 
 
-async def _read_capped(response: httpx.Response, limit: int = MAX_RESPONSE_BYTES) -> tuple[bytes, bool]:
+async def read_capped(response: httpx.Response, limit: int = MAX_RESPONSE_BYTES) -> tuple[bytes, bool]:
     chunks: list[bytes] = []
     size = 0
     async for chunk in response.aiter_bytes():
@@ -485,7 +485,7 @@ async def run_search(
                         raise SearchError(
                             f"{provider.name} returned redirect status {resp.status_code}; redirects are not followed"
                         )
-                    raw, cut_off = await _read_capped(resp)
+                    raw, cut_off = await read_capped(resp)
                     status = resp.status_code
     except TimeoutError as exc:
         raise SearchError(f"{provider.name} request timed out after {config.timeout_s:g}s") from exc

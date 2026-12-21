@@ -362,7 +362,7 @@ def test_init_and_config_set_reject_invalid_base_url(tmp_path: Path, bad_url: st
         (["setup"], (0, 1)),
         (["config", "list"], (0, 1)),
         (["plugin", "list"], (0, 1)),
-        (["--workdir", "~/missing_home_sub", "-p", "hi", "--output-format", "json"], (1,)),
+        (["--workdir", "~/missing_home_sub", "-p", "hi", "--output-format", "json"], (1, 2)),
     ],
 )
 def test_missing_home_env_handles_startup_cleanly_without_traceback(

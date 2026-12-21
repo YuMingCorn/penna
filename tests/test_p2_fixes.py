@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -122,7 +123,7 @@ def test_p2_anchored_program_resolves_relative_program_against_cwd(
     monkeypatch.setattr(shell_mod, "IS_WINDOWS", True)
     other = tmp_path / "other"
     other.mkdir()
-    rel = r"sub\hi.cmd"
+    rel = os.path.join("sub", "hi.cmd")
     resolved = shell_mod.anchored_program(rel, cwd=other)
     assert resolved == str((other / "sub" / "hi.cmd").resolve())
 

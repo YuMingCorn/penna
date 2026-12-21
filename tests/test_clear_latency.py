@@ -13,6 +13,7 @@ import pytest
 from prompt_toolkit.input.defaults import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 from rich.console import Console
+from rich.text import Text
 
 from penna.cli.banner import clear_welcome_cache, welcome
 from penna.cli.commands import App, cmd_clear
@@ -319,8 +320,9 @@ async def test_cmd_clear_tty_emits_ansi_clear_and_non_tty_emits_rule(tmp_path: P
     await tty_app.drain_background_tasks()
     tty_out = tty_buf.getvalue()
     assert "\x1b[2J\x1b[H" in tty_out
-    assert "Welcome to penna" in tty_out
-    assert "已清空畫面與對話上下文" in tty_out
+    tty_plain = Text.from_ansi(tty_out).plain
+    assert "Welcome to penna" in tty_plain
+    assert "已清空畫面與對話上下文" in tty_plain
 
     # 2. Non-TTY console falls back to rule (no ANSI viewport clear sequence)
     plain_buf = io.StringIO()

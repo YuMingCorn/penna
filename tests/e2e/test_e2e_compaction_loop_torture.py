@@ -571,7 +571,10 @@ def test_e2e_duplicate_tool_call_id_occurrence_indexed_output_paths(
     _user_settings(
         home,
         {
-            "config": {"compact_clear_ratio": 0.10, "compact_threshold": 0.99},
+            "config": {
+                "compact_clear_ratio": 0.95 if via_oversized_spill else 0.10,
+                "compact_threshold": 0.99,
+            },
             "constants": constants,
         },
     )

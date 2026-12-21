@@ -106,9 +106,11 @@ def test_bare_model_opens_the_keyboard_panel_probes_in_place_and_esc_closes_it(t
     with TuiModelServer([]) as server:                                     # no chat request: the panel only probes
         with open_tui(tmp_path / "work", server) as term:
             submit(term, "/model", echo=False)
-            term.wait_for("e/Enter 編輯", 15)                              # the panel's key hint row
+            term.wait_for("寫入範圍", 15)                                  # row 0 is the scope selector
             assert locate(term, "Models 模型") is not None, term.dump()
             assert locate(term, "角色分流") is not None, term.dump()
+            term.send("\x1b[B")                                            # move down to the first node row
+            term.wait_for("e/Enter 編輯", 15)                              # the panel's key hint row
             term.send("p")
             term.wait_until(lambda: any("OK (" in row for row in term.screen_lines()), 20,
                             "the probe result in the node row")

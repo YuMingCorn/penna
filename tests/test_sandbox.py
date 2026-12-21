@@ -220,6 +220,42 @@ def test_bwrap_argv_mounts_active_python_runtime_ro_without_exposing_unrelated_p
     assert (uv_py, uv_py) in nested_ro_pairs
 
 
+def test_bwrap_argv_walks_intermediate_and_ancestor_symlink_chains(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    links: dict[str, str] = {
+        "/home/runner/work/repo/.venv/bin/python": "/opt/hop1/bin/python3",
+        "/opt/hop1/bin/python3": "python3.13",
+        "/opt/hop1/bin/python3.13": "/opt/real-py/bin/python3.13",
+        "/opt/py-current": "/opt/py-v2",
+        "/opt/loop1": "/opt/loop2",
+        "/opt/loop2": "/opt/loop1",
+    }
+    monkeypatch.setattr("os.path.islink", lambda p: str(p) in links)
+    monkeypatch.setattr("os.readlink", lambda p: links[str(p)])
+    monkeypatch.setattr("os.path.exists", lambda _p: False)
+
+    policy = SandboxPolicy(workspace_root=Path("/home/runner/work/repo"), allow_network=False)
+    argv = build_bwrap_argv(
+        policy,
+        ["/home/runner/work/repo/.venv/bin/python", "-V"],
+        only_existing=False,
+        runtime_executable="/home/runner/work/repo/.venv/bin/python",
+        runtime_prefixes=("/opt/py-current/env", "/opt/loop1"),
+    )
+    ro_pairs = [(argv[i + 1], argv[i + 2]) for i, tok in enumerate(argv) if tok == "--ro-bind"]
+    # Intermediate absolute & relative symlink hops from exe are all mounted
+    assert ("/opt/hop1/bin/python3", "/opt/hop1/bin/python3") in ro_pairs
+    assert ("/opt/hop1/bin/python3.13", "/opt/hop1/bin/python3.13") in ro_pairs
+    assert ("/opt/real-py/bin/python3.13", "/opt/real-py/bin/python3.13") in ro_pairs
+    # Ancestor symlink and its target are both mounted
+    assert ("/opt/py-current", "/opt/py-current") in ro_pairs
+    assert ("/opt/py-v2", "/opt/py-v2") in ro_pairs
+    # Cycle terminates cleanly and mounts both hops once
+    assert ro_pairs.count(("/opt/loop1", "/opt/loop1")) == 1
+    assert ro_pairs.count(("/opt/loop2", "/opt/loop2")) == 1
+
+
 def test_seatbelt_profile_protects_control_paths_and_allows_only_proxy_port(tmp_path: Path) -> None:
     ws = _make_workspace(tmp_path)
     deny_net_policy = SandboxPolicy(workspace_root=ws, allow_network=False)

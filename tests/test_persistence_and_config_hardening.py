@@ -44,6 +44,8 @@ def _clean_env(home: Path | None = None) -> dict[str, str]:
         for k, v in os.environ.items()
         if not k.startswith(("OPENAI_", "AGENT_", "PENNA_"))
     }
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
     if home is not None:
         env["HOME"] = str(home)
         env["USERPROFILE"] = str(home)
@@ -73,6 +75,8 @@ def test_concurrent_session_load_repair_and_append_serialize_without_corruption(
         env=env,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=20,
     )
     assert seed.returncode == 0, seed.stderr
@@ -96,6 +100,8 @@ def test_concurrent_session_load_repair_and_append_serialize_without_corruption(
             env=env,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=30,
         )
 
@@ -129,6 +135,8 @@ def test_concurrent_session_load_repair_and_append_serialize_without_corruption(
         env=env,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=20,
     )
     assert verify.returncode == 0, verify.stderr
@@ -180,6 +188,8 @@ def test_unwritable_file_penna_home_and_unset_home_do_not_crash(tmp_path: Path) 
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=20,
     )
     assert setup_proc.returncode != 0
@@ -199,6 +209,8 @@ def test_unwritable_file_penna_home_and_unset_home_do_not_crash(tmp_path: Path) 
         env=env,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=20,
     )
     assert sess_proc.returncode == 0, sess_proc.stderr
@@ -222,6 +234,8 @@ def test_unwritable_file_penna_home_and_unset_home_do_not_crash(tmp_path: Path) 
         env=no_home_env,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=20,
     )
     assert home_proc.returncode == 0, home_proc.stderr
@@ -244,6 +258,8 @@ def test_concurrent_cli_init_processes_succeed_without_file_exists_race(tmp_path
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=30,
         )
 
@@ -299,6 +315,8 @@ def test_oversized_1mb_dotenv_entry_warns_without_aborting_config_list(tmp_path:
         env=env,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=20,
     )
     assert probe_proc.returncode == 0, probe_proc.stderr
@@ -313,6 +331,8 @@ def test_oversized_1mb_dotenv_entry_warns_without_aborting_config_list(tmp_path:
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=20,
     )
     assert cli_proc.returncode == 0, cli_proc.stderr + cli_proc.stdout
@@ -375,6 +395,8 @@ def test_cli_config_set_rejects_bad_base_url_and_preserves_settings(tmp_path: Pa
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=20,
     )
     assert proc.returncode == 1
@@ -415,6 +437,8 @@ def test_broken_settings_json_never_mutated_on_load_and_rejected_on_save(tmp_pat
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=20,
     )
     assert proc.returncode == 1

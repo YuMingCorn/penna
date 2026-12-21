@@ -37,7 +37,7 @@ def test_work_folders_that_differ_only_by_dash_and_dot_keep_their_conversations_
 def test_a_conversation_saved_under_the_old_folder_name_is_found_again_after_the_upgrade(tmp_path):
     home = tmp_path / "home"
     work = tmp_path / "work"
-    first, _ = run_script(work, [say("Noted: teal.")], "Remember: my favourite colour is teal.", home=home)
+    first, _ = run_script(work, [say("Noted: teal.")], "Remember: my favourite colour is teal.", "--trace", home=home)
     assert first.ok, first.describe()
     (new,) = [d for d in _projects(home).iterdir() if d.is_dir()]
     old = _projects(home) / legacy_path_key(str(work.resolve()))

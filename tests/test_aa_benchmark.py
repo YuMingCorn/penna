@@ -154,6 +154,15 @@ def test_quick_manifest_schema_and_counts() -> None:
             assert "stratum" in item and str(item["stratum"]).strip()
 
 
+_AA_CACHE_DIR = CACHE_ROOT / "aa"
+_HAS_AA_CACHE = _AA_CACHE_DIR.is_dir() and any(p.is_file() for p in _AA_CACHE_DIR.rglob("*"))
+_SKIP_NO_AA_CACHE = pytest.mark.skipif(
+    not _HAS_AA_CACHE,
+    reason=f"AA benchmark datasets not cached under {_AA_CACHE_DIR}",
+)
+
+
+@_SKIP_NO_AA_CACHE
 def test_load_aa_tasks_quick_isolation_and_graders() -> None:
     tasks, skipped = load_aa_tasks(profile="quick")
     sci_ok, _ = scicode_runtime_status()
@@ -472,6 +481,7 @@ def test_mcnemar_paired_stats_and_scorecard() -> None:
     assert "3/4" in md
 
 
+@_SKIP_NO_AA_CACHE
 def test_run_bench_cli_dry_run_aa_and_workspace_errors() -> None:
     rc_aa = run_bench.main(["--track", "aa", "--profile", "quick", "--harnesses", "raw,minimal,penna", "--dry-run"])
     assert rc_aa == 0

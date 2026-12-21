@@ -111,7 +111,7 @@ def _print_errors(console: Console, errors, label: str = "設定檔讀取失敗"
         return
     text_cls = _attr("Text")
     for err in errors:
-        console.print(text_cls(f"{label}：{err}", style="red"))
+        console.print(text_cls(f"{label}：{err}", style="red"), soft_wrap=True)
 
 
 def _sync_user_file(console: Console, loaded: Any) -> None:
@@ -1346,11 +1346,11 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
                     return
                 if screen is not None:
                     screen.invalidate_status()
-                diag_warn = _attr("diagnostic_warning")
-                for note in _attr("window_warnings")(agent):
-                    if note not in emitted_window_notes:
-                        emitted_window_notes.add(note)
-                        console.print(diag_warn(note, console=console), soft_wrap=True)
+                    diag_warn = _attr("diagnostic_warning")
+                    for note in _attr("window_warnings")(agent):
+                        if note not in emitted_window_notes:
+                            emitted_window_notes.add(note)
+                            console.print(diag_warn(note, console=console), soft_wrap=True)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

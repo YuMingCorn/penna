@@ -1819,8 +1819,8 @@ class ModelPool:
                                   if model.connect_retry_budget_s is None else model.connect_retry_budget_s)
                         if budget > 0:
                             raise       # _open_stream 已在這個單一節點上用完連線重試預算，不再放大 3 倍
-                    if isinstance(exc, ModelHTTPError) and exc.status_code in (429, 500, 502, 503, 504):
-                        raise           # _open_stream 已在這個單一節點上用完 HTTP 429/5xx 重試，不再放大 3 倍
+                    if isinstance(exc, ModelHTTPError) and exc.status_code in (0, 429, 500, 502, 503, 504):
+                        raise           # _open_stream 已在這個單一節點上用完 HTTP 429/5xx 或內嵌串流錯誤重試，不再放大 3 倍
                 if retries >= self.stream_retries:
                     raise
                 retries += 1

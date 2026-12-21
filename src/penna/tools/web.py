@@ -9,7 +9,7 @@ from urllib.parse import urlparse
 from penna import __version__
 from penna.config.defaults import int_constant
 from penna.tools.base import Tool, ToolContext, ToolOutput, obj, truncate
-from penna.tools.web_search import _read_capped
+from penna.tools.web_search import read_capped
 from penna.utils.documents import looks_binary
 
 if TYPE_CHECKING:
@@ -89,7 +89,9 @@ async def _web_fetch(args: dict[str, Any], ctx: ToolContext, *, timeout_s: float
 
     url = str(args["url"])
     try:
-        scheme = urlparse(url).scheme.lower()
+        parsed_url = urlparse(url)
+        scheme = parsed_url.scheme.lower()
+        _ = parsed_url.port
     except ValueError as e:
         return ToolOutput(f"Error: {e}", True)
     if scheme not in ("http", "https"):
@@ -104,7 +106,7 @@ async def _web_fetch(args: dict[str, Any], ctx: ToolContext, *, timeout_s: float
                     async with client.stream("GET", current) as r:
                         location = r.headers.get("location")
                         if not r.is_redirect or not location:
-                            data, cut_off = await _read_capped(r, int_constant("WEB_FETCH_MAX_BYTES"))
+                            data, cut_off = await read_capped(r, int_constant("WEB_FETCH_MAX_BYTES"))
                             break
                     target = str(r.url.join(location))
                     target_scheme = urlparse(target).scheme.lower()

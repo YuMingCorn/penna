@@ -436,7 +436,7 @@ def _spec_matches_under(spec: str, path: PurePath, resolved_workdir: Path,
                         workdir_rel_computed: bool = False) -> bool:
     rel: str | None
     if spec.startswith("//"):
-        pat = spec[2:]
+        pat = spec[2:].lstrip("/")
         drive, rel = _strip_anchor(path)
         m = _DRIVE_PAT.match(pat)
         if drive and m:
@@ -1069,17 +1069,25 @@ class CheckScope:
             if not tool.path_arg:
                 return None
             raw = str(args.get(tool.path_arg) or ".")
+            if "\x00" in raw:
+                return None
             drive_rel = len(raw) >= 2 and raw[1] == ":" and (len(raw) == 2 or raw[2] not in "/\\")
             if self.workdir.is_absolute() and not raw.startswith("~") and not drive_rel:
                 hit = self._raw_targets.get(raw)
                 if hit is not None:
                     return hit
-                p = Path(raw)
-                resolved = self.resolved(p if p.is_absolute() else self.workdir / p)
+                try:
+                    p = Path(raw)
+                    resolved = self.resolved(p if p.is_absolute() else self.workdir / p)
+                except (OSError, ValueError):
+                    return None
                 hit = self._raw_targets[raw] = canonical_target(resolved)
                 return hit
-            p = expand_home(raw)
-            resolved = self.resolved(p if p.is_absolute() else self.workdir / p)
+            try:
+                p = expand_home(raw)
+                resolved = self.resolved(p if p.is_absolute() else self.workdir / p)
+            except (OSError, ValueError):
+                return None
             return canonical_target(resolved)
         try:
             key = (tool.target_path_fn, tuple(args.items()))

@@ -89,6 +89,63 @@ def _redact_kv_ascii(text: str, low: str) -> str:
     return "".join(parts)
 
 
+_KV_HINTS = ("pass", "pwd", "secret", "token", "auth")
+_CLI_FLAG_HINTS = ("pass", "token", "api-key", "secret")
+_TOKEN_PREFIXES = (
+    "sk-", "sk_live_", "sk_test_", "ghp_", "gho_", "ghs_",
+    "github_pat_", "xoxa-", "xoxb_", "xoxp_", "tvly-",
+)
+
+
+def _redact_cli_flags(text: str, low: str, patterns: tuple[tuple[re.Pattern[str], str], ...]) -> str:
+    if any(h in low for h in _CLI_FLAG_HINTS):
+        text = patterns[2][0].sub(patterns[2][1], text)
+    if "-u" in text and ":" in text and ("curl" in low or "wget" in low):
+        text = patterns[3][0].sub(patterns[3][1], text)
+    if "-p" in text:
+        text = _redact_dash_p_flags(text, low, patterns)
+    if "P" in text and "zip" in low:
+        text = patterns[9][0].sub(patterns[9][1], text)
+    if "-P" in text and ("sqlcmd" in low or "bcp" in low):
+        text = patterns[10][0].sub(patterns[10][1], text)
+    if "-a" in text and "redis-cli" in low:
+        text = patterns[11][0].sub(patterns[11][1], text)
+    if "-U" in text and "%" in text and "smbclient" in low:
+        text = patterns[12][0].sub(patterns[12][1], text)
+    return text
+
+
+def _redact_dash_p_flags(text: str, low: str, patterns: tuple[tuple[re.Pattern[str], str], ...]) -> str:
+    if "sshpass" in low:
+        text = patterns[4][0].sub(patterns[4][1], text)
+    if "mysql" in low:
+        text = patterns[5][0].sub(patterns[5][1], text)
+    if "login" in low:
+        if "docker" in low or "podman" in low or "helm" in low:
+            text = patterns[6][0].sub(patterns[6][1], text)
+        if "az" in low:
+            text = patterns[7][0].sub(patterns[7][1], text)
+    if "7z" in low:
+        text = patterns[8][0].sub(patterns[8][1], text)
+    return text
+
+
+def _redact_known_tokens(text: str, low: str, patterns: tuple[tuple[re.Pattern[str], str], ...]) -> str:
+    if "aws" in low and "configure" in low and "set" in low and ("secret" in low or "token" in low):
+        text = patterns[13][0].sub(patterns[13][1], text)
+    if "/user:" in low:
+        text = patterns[14][0].sub(patterns[14][1], text)
+    if ("-" in text or "_" in text) and any(p in text for p in _TOKEN_PREFIXES):
+        text = patterns[15][0].sub(patterns[15][1], text)
+    if "BSA" in text:
+        text = patterns[16][0].sub(patterns[16][1], text)
+    if "AKIA" in text:
+        text = patterns[17][0].sub(patterns[17][1], text)
+    if "://" in text and "@" in text:
+        text = patterns[18][0].sub(patterns[18][1], text)
+    return text
+
+
 def redact(text: str) -> str:
     if len(text) < 5:
         return text
@@ -103,52 +160,12 @@ def redact(text: str) -> str:
             if is_ascii:
                 low = text.lower()
     if ("=" in text or ":" in text) and (
-        "pass" in low or "pwd" in low or "secret" in low or "token" in low
-        or "auth" in low or ("key" in low and ("api" in low or "access" in low))
+        any(h in low for h in _KV_HINTS) or ("key" in low and ("api" in low or "access" in low))
     ):
         text = _redact_kv_ascii(text, low) if is_ascii else patterns[1][0].sub(patterns[1][1], text)
     if "-" in text:
-        if "pass" in low or "token" in low or "api-key" in low or "secret" in low:
-            text = patterns[2][0].sub(patterns[2][1], text)
-        if "-u" in text and ":" in text and ("curl" in low or "wget" in low):
-            text = patterns[3][0].sub(patterns[3][1], text)
-        if "-p" in text:
-            if "sshpass" in low:
-                text = patterns[4][0].sub(patterns[4][1], text)
-            if "mysql" in low:
-                text = patterns[5][0].sub(patterns[5][1], text)
-            if "login" in low:
-                if "docker" in low or "podman" in low or "helm" in low:
-                    text = patterns[6][0].sub(patterns[6][1], text)
-                if "az" in low:
-                    text = patterns[7][0].sub(patterns[7][1], text)
-            if "7z" in low:
-                text = patterns[8][0].sub(patterns[8][1], text)
-        if "P" in text and "zip" in low:
-            text = patterns[9][0].sub(patterns[9][1], text)
-        if "-P" in text and ("sqlcmd" in low or "bcp" in low):
-            text = patterns[10][0].sub(patterns[10][1], text)
-        if "-a" in text and "redis-cli" in low:
-            text = patterns[11][0].sub(patterns[11][1], text)
-        if "-U" in text and "%" in text and "smbclient" in low:
-            text = patterns[12][0].sub(patterns[12][1], text)
-    if "aws" in low and "configure" in low and "set" in low and ("secret" in low or "token" in low):
-        text = patterns[13][0].sub(patterns[13][1], text)
-    if "/user:" in low:
-        text = patterns[14][0].sub(patterns[14][1], text)
-    if ("-" in text or "_" in text) and (
-        "sk-" in text or "sk_live_" in text or "sk_test_" in text or "ghp_" in text
-        or "gho_" in text or "ghs_" in text or "github_pat_" in text
-        or "xoxa-" in text or "xoxb-" in text or "xoxp-" in text or "tvly-" in text
-    ):
-        text = patterns[15][0].sub(patterns[15][1], text)
-    if "BSA" in text:
-        text = patterns[16][0].sub(patterns[16][1], text)
-    if "AKIA" in text:
-        text = patterns[17][0].sub(patterns[17][1], text)
-    if "://" in text and "@" in text:
-        text = patterns[18][0].sub(patterns[18][1], text)
-    return text
+        text = _redact_cli_flags(text, low, patterns)
+    return _redact_known_tokens(text, low, patterns)
 
 
 def redact_secrets(text: str, known_secrets: Iterable[str] = ()) -> str:
