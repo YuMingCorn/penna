@@ -222,7 +222,7 @@ async def cmd_effort(app: App, args: str) -> Result | None:
                 title="模型推論程度 (/effort)",
                 spec=spec,
                 index=slider_index(spec, start_val),
-                subtitle=f"模型：{getattr(model, 'name', '') or '目前模型'}",
+                subtitle=f"模型：{getattr(model, 'name', '') or '目前模型'} · 僅本次對話生效（不寫入設定檔）",
             )
             if await opener(panel):
                 if not panel.confirmed:

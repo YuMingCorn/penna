@@ -242,14 +242,14 @@ async def test_vt_tab_into_models_picker_commit_node_form_dirty_esc_delete_confi
             pipe.send_text(ENTER + RIGHT + ENTER)      # "" -> n1 -> commit immediately
             assert await wait_until(lambda: routes["subagent"] == "n1" and panel.model_picking is None)
 
-            # Open inline NodeForm via `a`, dirty a field, press Esc -> dirty confirm -> y returns to Models
+            # Open inline NodeForm via `a`, dirty a field, press Esc -> dirty confirm -> d discards and returns to Models
             pipe.send_text("a")
             assert await wait_until(lambda: panel.subview == "form" and panel.form is not None)
             pipe.send_text(ENTER + "dirty-node" + ENTER)
             assert await wait_until(lambda: panel.form is not None and panel.form.draft.name == "dirty-node")
             pipe.send_text(ESC)
             assert await wait_until(lambda: panel.form is not None and panel.form.confirm_discard is True, 3.0)
-            pipe.send_text("y")
+            pipe.send_text("d")
             assert await wait_until(lambda: panel.subview == "main")
             assert not panel.closed
 

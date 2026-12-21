@@ -43,6 +43,7 @@ from penna.config.defaults import (
     constant_overrides,
     int_constant,
     set_constant_overrides,
+    without_overrides,
 )
 from penna.config.modes import MODES
 from penna.config.primitives import env_str
@@ -58,11 +59,13 @@ from penna.config.sources import (
     visible_shadowed,
     written_value_notice,
 )
+from penna.config.specs import CONFIG_GROUPS
 from penna.context.config import (
     CONFIG_FIELD,
     CONFIG_SPECS,
     PROFILE_REGISTRY,
     SAMPLING_ENV_KEYS,
+    SETTING_DEFS,
     USER_SCOPE_KEYS,
     compaction_for,
     config_value,
@@ -352,14 +355,42 @@ def _source_cell(source: Resolved) -> str:
 def _config_list(app: App, rest: str = "", *, show_usage: bool = True) -> Result:
     c = app.console
     sources = effective_sources(app)
-    rows = [[key, spec.format(live_config_value(app, key)), _source_cell(sources[key]),
-             Text(spec.description, style="dim")] for key, spec in CONFIG_SPECS.items()]
+    accent = current_theme().accent
+    rows: list[list[str | Text]] = []
+    visible_by_group: dict[str, list[str]] = {g.id: [] for g in CONFIG_GROUPS}
+    hidden_keys: list[str] = []
+    for key, spec in CONFIG_SPECS.items():
+        if key in HIDDEN_CONFIG_UI_KEYS:
+            hidden_keys.append(key)
+        else:
+            visible_by_group.setdefault(spec.group, []).append(key)
+
+    def _entry_row(key: str) -> list[str | Text]:
+        spec = CONFIG_SPECS[key]
+        mark = Text("重啟", style="yellow") if spec.restart_bound else Text("")
+        return [key, spec.format(live_config_value(app, key)), _source_cell(sources[key]),
+                Text(spec.description, style="dim"), mark]
+
+    for grp in CONFIG_GROUPS:
+        keys = visible_by_group.get(grp.id) or []
+        if not keys:
+            continue
+        rows.append([Text(f"── {grp.title}", style=f"bold {accent}"), Text(""), Text(""),
+                     Text(grp.description, style="dim"), Text("")])
+        for key in keys:
+            rows.append(_entry_row(key))
+    if hidden_keys:
+        rows.append([Text("── 模型與進階／相容設定", style=f"bold {accent}"), Text(""), Text(""),
+                     Text("已移至 /model 或常數的相容設定（隱藏於 /settings）", style="dim"), Text("")])
+        for key in hidden_keys:
+            rows.append(_entry_row(key))
+
     subtitle = ("來源由高到低：flag 命令列 > env 環境變數 > local > proj.env 專案 .env > project > user > "
                 "user.env ~/.penna/.env > user（自動產生）> pkg.env > —（內建預設）；* ＝ 有較低來源的值被蓋過")
     if show_usage:
         subtitle += "，用 /config get <鍵> 看細節"
-    c.print(section(c, f"可調整的設定（{len(rows)} 個）",
-                    data_table(["設定鍵", "目前值", "來源", "說明"], rows, align="left", wrap_columns=(3,)),
+    c.print(section(c, f"可調整的設定（{len(CONFIG_SPECS)} 個）",
+                    data_table(["設定鍵", "目前值", "來源", "說明", "標記"], rows, align="left", wrap_columns=(3,)),
                     subtitle=subtitle))
     if show_usage:
         c.print(Text(CONFIG_USAGE, style="dim"))
@@ -543,7 +574,14 @@ CONFIG_SLIDERS: dict[str, SliderSpec] = {
 
 def config_rows(app: App) -> list[ConfigRow]:
     sources = effective_sources(app)
-    rows = []
+    group_rank = {g.id: i for i, g in enumerate(CONFIG_GROUPS)}
+    rows: list[ConfigRow] = []
+    with without_overrides():
+        builtin_vals = {
+            key: (SETTING_DEFS[key].default() if key in SETTING_DEFS else None)
+            for key in CONFIG_SPECS
+            if key not in HIDDEN_CONFIG_UI_KEYS
+        }
     for key, spec in CONFIG_SPECS.items():
         if key in HIDDEN_CONFIG_UI_KEYS:
             continue
@@ -555,10 +593,15 @@ def config_rows(app: App) -> list[ConfigRow]:
             raw = ""
         else:
             raw = json.dumps(live, ensure_ascii=False) if spec.kind == "json" else str(live)
-        rows.append(ConfigRow(key=key, shown=spec.format(live), raw=raw, kind=kind, choices=tuple(choices),
-                              current=live, scope=_source_cell(sources[key]), description=spec.description,
-                              secret=spec.secret, hidden=shadow_summary(sources[key], spec.format, with_generated=False),
-                              slider=slider))
+        default_shown = spec.format(builtin_vals[key])
+        rows.append(ConfigRow(
+            key=key, shown=spec.format(live), raw=raw, kind=kind, choices=tuple(choices),
+            current=live, scope=_source_cell(sources[key]), description=spec.description,
+            secret=spec.secret, hidden=shadow_summary(sources[key], spec.format, with_generated=False),
+            slider=slider, group=spec.group, restart_bound=spec.restart_bound,
+            default_shown=default_shown,
+        ))
+    rows.sort(key=lambda r: group_rank.get(r.group, len(CONFIG_GROUPS)))
     return rows
 
 def fmt_constant(spec: Constant, value: int | float) -> str:
@@ -715,6 +758,9 @@ async def open_settings(app: App, tab: str) -> bool:
                                  for (sc, name, rs), v in latest_constant.items() if sc == scope and rs == reset)
                 if shown:
                     app.console.print(Text(f"{label}（{scope}）：{shown}", style="green"), soft_wrap=True)
+    if panel.model_changes:
+        for entry in panel.model_changes:
+            app.console.print(Text(entry, style="green"), soft_wrap=True)
     return True
 
 def _measure_console(app: App, width: int) -> Console:

@@ -1,4 +1,6 @@
-"""/settings Models 分頁與 /model add 共用的節點表單（NodeForm）、NodeDraft 與供應商範本。
+"""Model node form, draft state, and provider templates for /settings and /model add.
+
+/settings Models 分頁與 /model add 共用的節點表單（NodeForm）、NodeDraft 與供應商範本。
 
 字面的 API key 在畫面上一律只顯示遮罩（sk-***1234），編輯時顯示成圓點。
 新增節點的預設表單一律保持 100% 空白，供應商範本只在使用者主動開啟範本選單並選取時才套用。
@@ -32,6 +34,7 @@ from penna.cli.panels.common import (
     UI_SCOPE_CYCLE,
     WARN,
     Fragments,
+    clip,
     config_fingerprint,
     cursor_view,
     fit,
@@ -60,6 +63,7 @@ from penna.context.config import (
     valid_env_name,
 )
 from penna.model.capabilities import ServerCapabilities, capabilities_for_node
+from penna.model.dialect import EngineProbe
 from penna.model.pool import MODEL_TIERS, normalize_tier
 from penna.model.sampling import Sampling
 
@@ -135,13 +139,16 @@ SAVE = "[儲存]"
 TEST_ACTION = "[測試]"
 TEMPLATE_ACTION = "[從範本填入…]"
 SECRET_DOT = "•"
-HINT_EDIT = "輸入後按 Enter 確認並退出 · Esc 放棄修改 · Ctrl+Shift+A 全選"
-HINT_PICK = "←/→ 或 h/l 選擇 · Enter 確認並退出 · Esc/q 取消"
-HINT_SLIDER = "←/→ 或 h/l 調整 · Enter 確認並退出 · Esc/q 取消"
-HINT_FORM = "↑/↓/j/k 移動 · Enter 進入編輯/選取 · t 範本 · Esc/q 返回"
-HINT_FORM_STANDALONE = "↑/↓/j/k 移動 · Enter 進入編輯/選取 · t 範本 · Esc/q 關閉"
+HINT_EDIT = "Enter 確認欄位（暫存） · Esc 取消此欄 · Ctrl+Shift+A 全選"
+HINT_PICK = "←/→ 切換 · Enter 確認欄位（暫存） · Esc 取消此欄"
+HINT_SLIDER = "←/→ 調整 · Enter 確認欄位（暫存） · Esc 取消此欄"
+HINT_FORM = "Enter 修改欄位 · 修改後按 [儲存] 寫入 · Esc 返回模型清單"
+HINT_FORM_STANDALONE = "Enter 修改欄位 · 修改後按 [儲存] 寫入 · Esc 關閉表單"
 HINT_TEMPLATE = "↑/↓/j/k 選擇供應商範本 · Enter 套用範本 · Esc/q 返回表單"
-DISCARD_FORM_PROMPT = "表單有未儲存變更，按 y 放棄，按 n 或 Esc 繼續編輯"
+HINT_CONFIRM_DISCARD = "s 儲存並返回 · d 放棄變更 · Esc 繼續編輯"
+HINT_CONFIRM_DISCARD_STANDALONE = "s 儲存並關閉 · d 放棄變更 · Esc 繼續編輯"
+DISCARD_FORM_PROMPT = "表單有未儲存變更：[s] 儲存並返回 · [d] 放棄變更 · [Esc] 繼續編輯"
+DISCARD_FORM_PROMPT_STANDALONE = "表單有未儲存變更：[s] 儲存並關閉 · [d] 放棄變更 · [Esc] 繼續編輯"
 
 ProbeConfig = Callable[[Any], Awaitable[Any]]
 
@@ -732,10 +739,20 @@ class NodeForm:
         self.draft.tier = normalize_tier(self.draft.tier)
         self._initial_draft = replace(self.draft)
         self._capabilities = capabilities
+        self._caps_anchor: tuple[str, str, str] | None = (
+            (self._initial_draft.provider, self._initial_draft.base_url, self._initial_draft.model)
+            if capabilities is not None
+            else None
+        )
         self._probed_models = (
             tuple(probed_models)
             if probed_models
             else (tuple(capabilities.probed_models) if capabilities is not None else ())
+        )
+        self._models_anchor: tuple[str, str] | None = (
+            (self._initial_draft.provider, self._initial_draft.base_url)
+            if self._probed_models
+            else None
         )
         self.mode = mode
         self.original_name = original_name
@@ -783,8 +800,7 @@ class NodeForm:
     def _effective_capabilities(self) -> ServerCapabilities:
         if (
             self._capabilities is not None
-            and self.draft.provider == self._initial_draft.provider
-            and self.draft.model == self._initial_draft.model
+            and self._caps_anchor == (self.draft.provider, self.draft.base_url, self.draft.model)
         ):
             return self._capabilities
         return capabilities_for_node(
@@ -794,10 +810,7 @@ class NodeForm:
         )
 
     def _effective_probed_models(self) -> tuple[str, ...]:
-        if (
-            self.draft.provider == self._initial_draft.provider
-            and self.draft.base_url == self._initial_draft.base_url
-        ):
+        if self._models_anchor == (self.draft.provider, self.draft.base_url):
             return self._probed_models
         return ()
 
@@ -873,11 +886,7 @@ class NodeForm:
     def handle(self, key: str) -> None:
         if self.confirm_discard:
             self.confirm_discard = False
-            if key in ("c-c", "c-d"):
-                self.cancel_probe()
-                self.cancelled = self.done = True
-            else:
-                self.message = (MUTED, "繼續編輯表單")
+            self.message = (MUTED, "繼續編輯表單")
             return
         if self.editing:
             self._handle_edit(key)
@@ -905,11 +914,21 @@ class NodeForm:
             step = 1 if key == "tab" else -1
             self.cursor = (self.cursor + step) % len(self.rows())
         elif key in ("left", "right"):
-            kind, _ = self.current_row()
-            if kind == "param":
-                self.message = (MUTED, "請先按 Enter 進入編輯或選取模式")
+            self._handle_horizontal(key)
         elif key == "enter":
             self._activate()
+
+    def _handle_horizontal(self, key: str) -> None:
+        kind, _ = self.current_row()
+        if kind == "param":
+            self.message = (MUTED, "請先按 Enter 進入編輯或選取模式")
+            return
+        action_indices = [i for i, (row_kind, _) in enumerate(self.rows()) if row_kind == "action"]
+        if not action_indices:
+            return
+        pos = action_indices.index(self.cursor)
+        delta = -1 if key == "left" else 1
+        self.cursor = action_indices[(pos + delta) % len(action_indices)]
 
     def insert(self, text: str, *, pasted: bool = False) -> None:
         text = paste_as_one_line(text)
@@ -923,7 +942,10 @@ class NodeForm:
             return
         if self.confirm_discard:
             self.confirm_discard = False
-            if text.lower() == "y":
+            low = text.lower()
+            if low == "s":
+                self.submit()
+            elif low == "d":
                 self.cancel_probe()
                 self.cancelled = self.done = True
             else:
@@ -958,6 +980,8 @@ class NodeForm:
             self.message = None
         elif text == "q":
             self._request_cancel()
+        elif text in ("h", "l") and self.current_row()[0] == "action":
+            self._handle_horizontal("left" if text == "h" else "right")
         elif text in NAV_CHAR_KEYS:
             self.handle(NAV_CHAR_KEYS[text])
         elif text == " ":
@@ -966,7 +990,8 @@ class NodeForm:
     def _request_cancel(self) -> None:
         if self.is_dirty:
             self.confirm_discard = True
-            self.message = (WARN, DISCARD_FORM_PROMPT)
+            prompt = DISCARD_FORM_PROMPT_STANDALONE if self.scope else DISCARD_FORM_PROMPT
+            self.message = (WARN, prompt)
         else:
             self.cancel_probe()
             self.cancelled = self.done = True
@@ -988,7 +1013,7 @@ class NodeForm:
             self.cancel_probe()
             self.picking_template = False
             self.cursor = 0
-            self.message = (OK, f"已套用範本：{tpl.label}")
+            self.message = (WARN, f"已套用範本：{tpl.label}（暫存，尚未寫入，請按 [儲存]）")
 
     def _start_slider_pick(self, key: str) -> None:
         spec = self._slider_spec(key)
@@ -1029,7 +1054,7 @@ class NodeForm:
                 setattr(self.draft, field_key, chosen)
             self.cancel_probe()
             self.cursor = min(self.cursor, len(self.rows()) - 1)
-            self.message = (OK, f"{field_key} 已更新為 {label}")
+            self.message = (WARN, f"{field_key} 已改為 {label}（暫存，尚未寫入）")
 
     def _start_choice_pick(self, key: str) -> None:
         options = CHOICES[key]
@@ -1054,12 +1079,12 @@ class NodeForm:
             if field_key == SCOPE_ROW:
                 self.scope = chosen
                 self.target_scope = chosen
-                self.message = (OK, f"寫入範圍已切換為 {chosen}")
+                self.message = (WARN, f"寫入範圍已改為 {chosen}（暫存，尚未寫入）")
             else:
                 setattr(self.draft, field_key, chosen)
                 self.cancel_probe()
                 self.cursor = min(self.cursor, len(self.rows()) - 1)
-                self.message = (OK, f"{field_key} 已更新為 {chosen}")
+                self.message = (WARN, f"{field_key} 已改為 {chosen}（暫存，尚未寫入）")
 
     def _activate(self) -> None:
         kind, key = self.current_row()
@@ -1137,7 +1162,7 @@ class NodeForm:
                 return True
             d.api_key = value
             self.cancel_probe()
-            self.message = (OK, "api_key 已更新")
+            self.message = (WARN, "api_key 已暫存（尚未寫入，請按 [儲存]）")
             return True
         elif key == "context_tokens":
             if value.lower() == "auto":
@@ -1188,7 +1213,7 @@ class NodeForm:
             )
         self.editing = False
         self.cancel_probe()
-        self.message = (OK, f"{key} 已更新")
+        self.message = (WARN, f"{key} 已暫存（尚未寫入，請按 [儲存]）")
         return True
 
     def _fail(self, text: str, key: str, *, keep_editing: bool = False) -> bool:
@@ -1244,6 +1269,18 @@ class NodeForm:
         if isinstance(info, Exception):
             self.message = (ERROR, f"探測失敗：{str(info)[:60]}")
         elif getattr(info, "healthy", False):
+            if isinstance(info, EngineProbe):
+                new_caps = capabilities_for_node(
+                    provider=cur_cfg.provider,
+                    dialect=info.dialect or _node_dialect(self.draft),
+                    model_name=cur_cfg.model,
+                    probe=info,
+                )
+                self._capabilities = new_caps
+                self._probed_models = new_caps.probed_models
+                self._caps_anchor = (self.draft.provider, self.draft.base_url, self.draft.model)
+                self._models_anchor = (self.draft.provider, self.draft.base_url)
+                self.cursor = min(self.cursor, len(self.rows()) - 1)
             self.message = (OK, f"探測成功：{probe_status(info)} · {probe_detail(info)}")
         else:
             self.message = (ERROR, f"探測失敗：{probe_status(info)}")
@@ -1262,13 +1299,18 @@ class NodeForm:
     def render(self, width: int, height: int) -> Fragments:
         width, height = max(40, width), max(10, height)
         accent = current_theme().accent
-        body_h = height - 4
+        toast: Fragments | None = [self.message] if self.message is not None else None
+        toast_h = 1 if toast is not None else 0
+        body_h = max(1, height - 4 - toast_h)
         if self.picking_template:
             title: Fragments = [
                 (f"bold fg:{accent}", " 選擇供應商範本 "),
                 (DIM, " 選取後會填入欄位，回表單可再自由修改；Esc/q 取消"),
             ]
             body, cursor_line = self._template_body(width)
+            top = min(max(self._top, cursor_line - body_h + 1), max(0, cursor_line - 1))
+            self._top = top = max(0, min(top, max(0, len(body) - body_h)))
+            shown_body = body[top:top + body_h]
         else:
             label = f" 編輯模型節點 · {self.original_name} " if self.mode == "edit" else " 新增模型節點（空白表單） "
             active_scope = self.scope or self.target_scope
@@ -1277,20 +1319,29 @@ class NodeForm:
                 note = f" 寫入 {active_scope}" + (f"：{target}" if target else "") + "；按 [儲存] 立即寫入，按 t 可選範本"
             else:
                 note = " 按 [儲存] 驗證並立即寫入；按 t 可選範本"
-            title = [
-                (f"bold fg:{accent}", label),
-                (DIM, note),
-            ]
-            body, cursor_line = self._form_body(width)
-        top = min(max(self._top, cursor_line - body_h + 1), max(0, cursor_line - 1))
-        self._top = top = max(0, min(top, max(0, len(body) - body_h)))
+            title = [(f"bold fg:{accent}", label)]
+            if self.is_dirty:
+                title.append((f"bold {WARN}", " [未儲存變更]"))
+            title.append((DIM, note))
+            param_lines, param_cursor = self._param_body(width)
+            param_h = max(0, body_h - 1)
+            if param_cursor is not None and param_h > 0:
+                top = min(max(self._top, param_cursor - param_h + 1), max(0, param_cursor - 1))
+            else:
+                top = self._top
+            self._top = top = max(0, min(top, max(0, len(param_lines) - param_h)))
+            shown_body = param_lines[top:top + param_h]
+            if len(shown_body) < param_h:
+                shown_body = shown_body + [[] for _ in range(param_h - len(shown_body))]
+            shown_body.append(self._action_bar(width))
         return render_panel_frame(
             title,
-            body[top:top + body_h],
+            shown_body,
             self._hint(width),
             width,
             body_h,
             footer=self._detail(width),
+            toast=toast,
         )
 
     def _template_body(self, width: int) -> tuple[list[Fragments], int]:
@@ -1317,7 +1368,7 @@ class NodeForm:
             return "▾ 解碼參數" if self.draft.decoding_expanded else "▸ 解碼參數"
         return key
 
-    def _form_body(self, width: int) -> tuple[list[Fragments], int]:
+    def _param_body(self, width: int) -> tuple[list[Fragments], int | None]:
         accent = current_theme().accent
         keys = self._keys()
         caps = self._effective_capabilities()
@@ -1325,7 +1376,7 @@ class NodeForm:
         key_w = max((get_cwidth(lbl) for lbl in labels), default=8) + 2
         value_w = max(8, width - 2 - key_w)
         lines: list[Fragments] = [[(DIM, " 節點參數")]]
-        cursor_line = 0
+        cursor_line: int | None = None
         for i, (key, display_key) in enumerate(zip(keys, labels)):
             on = self.cursor == i
             line: Fragments = [(f"bold fg:{accent}" if on else "", ("❯ " if on else "  ") + fit(display_key, key_w))]
@@ -1333,16 +1384,28 @@ class NodeForm:
             if on:
                 cursor_line = len(lines)
             lines.append(line)
-        lines.append([])
-        actions = [(idx, action_name) for idx, (kind, action_name) in enumerate(self.rows()) if kind == "action"]
-        submit_label = self._submit_label()
-        for idx, action_name in actions:
-            on = self.cursor == idx
-            if on:
-                cursor_line = len(lines)
-            style = f"reverse bold fg:{accent}" if on else (f"fg:{accent}" if action_name == submit_label else MUTED)
-            lines.append([("", "  "), (style, f" {action_name} ")])
         return lines, cursor_line
+
+    def _action_bar(self, width: int) -> Fragments:
+        accent = current_theme().accent
+        submit_text = "[儲存 *]" if self.is_dirty else SAVE
+        frags: Fragments = [("", "  ")]
+        actions = [(idx, action_name) for idx, (kind, action_name) in enumerate(self.rows()) if kind == "action"]
+        for i, (idx, action_name) in enumerate(actions):
+            if i:
+                frags.append(("", "   "))
+            on = self.cursor == idx
+            shown = submit_text if action_name == SAVE else action_name
+            if on:
+                style = f"reverse bold fg:{accent}"
+            elif action_name == SAVE and self.is_dirty:
+                style = f"bold {WARN}"
+            elif action_name == SAVE:
+                style = f"fg:{accent}"
+            else:
+                style = MUTED
+            frags.append((style, f" {shown} "))
+        return clip(frags, width)
 
     def _value(self, key: str, width: int, on: bool, caps: ServerCapabilities) -> Fragments:
         if on and self.editing:
@@ -1439,10 +1502,9 @@ class NodeForm:
         return [(MUTED, fit(text, width))]
 
     def _hint(self, width: int) -> Fragments:
-        if self.message is not None:
-            style, text = self.message
-            return [(style, fit(text, width))]
-        if self.editing:
+        if self.confirm_discard:
+            hint = HINT_CONFIRM_DISCARD_STANDALONE if self.scope else HINT_CONFIRM_DISCARD
+        elif self.editing:
             hint = HINT_EDIT
         elif self.picking_slider is not None:
             spec = self._slider_spec(self.picking_slider[0])

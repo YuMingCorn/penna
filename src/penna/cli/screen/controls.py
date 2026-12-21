@@ -38,7 +38,7 @@ CANCEL_ESCALATE_NOTICE = "請求尚未回應取消，再按一次 Ctrl+C 強制�
 
 _SCROLL = ("PgUp/PgDn", " 捲動")
 HINTS: dict[Focus, tuple[tuple[str, str], ...]] = {
-    Focus.MODAL: (("Esc", " 關閉"),),
+    Focus.MODAL: (),
     Focus.SEARCH: (("Ctrl+R", " 上一筆"), ("Enter", " 選用"), ("Ctrl+C / Ctrl+G", " 取消")),
     Focus.APPROVAL: (("Enter", " 確認"), ("Esc", " 取消"), _SCROLL),
     Focus.AUTOCOMPLETE: (),     # 補全選單浮在游標下方、蓋住這一列：選單本身就是提示，這一列留白免得混在一起

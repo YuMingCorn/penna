@@ -297,6 +297,7 @@ async def test_cmd_effort_opens_slider_prompt_panel_and_applies_selection(tmp_pa
     await asyncio.sleep(0)
     assert isinstance(screen.panel, SliderPromptPanel)
     rendered = _plain(screen.panel.render(80, 12))
+    assert "僅本次對話生效（不寫入設定檔）" in rendered
     assert "low" in rendered and "high" in rendered
     dispatch_screen_key(screen, "right")
     dispatch_screen_key(screen, "right")

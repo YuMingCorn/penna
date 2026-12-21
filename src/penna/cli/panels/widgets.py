@@ -12,7 +12,7 @@ from typing import Any, Literal
 
 from prompt_toolkit.buffer import Buffer
 
-from penna.cli.panels.common import DIM, MUTED, Fragments, clip, cwidth, fit
+from penna.cli.panels.common import DIM, MUTED, WARN, Fragments, clip, cwidth, fit
 from penna.cli.slider import (
     SliderSpec,
     render_slider_bar,
@@ -33,8 +33,9 @@ def render_panel_frame(
     *,
     subtitle: Fragments | None = None,
     footer: Fragments | None = None,
+    toast: Sequence[tuple[str, str]] | None = None,
 ) -> Fragments:
-    """Assemble standard panel chrome: clipped header, rule, padded body, optional footer, hint."""
+    """Assemble standard panel chrome: clipped header, rule, padded body, optional footer, optional toast, hint."""
     padded = list(body_lines[:max(0, body_height)])
     if len(padded) < body_height:
         padded.extend([] for _ in range(body_height - len(padded)))
@@ -45,6 +46,8 @@ def render_panel_frame(
     lines.extend(padded)
     if footer is not None:
         lines.append(clip(footer, width))
+    if toast:
+        lines.append(clip(list(toast), width))
     lines.append(clip(hint, width))
     out: Fragments = []
     for i, line in enumerate(lines):
@@ -299,7 +302,7 @@ class SliderPromptPanel:
         width = max(24, width)
         inner_w = max(16, width - 4)
         track_w = min(24, max(12, width // 3))
-        subtitle_frags: Fragments | None = [(MUTED, f" {self.subtitle}")] if self.subtitle else None
+        subtitle_frags: Fragments | None = [(WARN, f" {self.subtitle}")] if self.subtitle else None
         body_h = max(4, height - (4 if subtitle_frags is not None else 3))
         track_line: Fragments = [("", "  ")]
         track_line.extend(

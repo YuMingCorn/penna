@@ -49,21 +49,23 @@ from penna.cli.slider import (
 )
 from penna.cli.theme import current_theme
 from penna.config.defaults import int_constant
+from penna.config.specs import CONFIG_GROUP_MAP
 from penna.context.config import USER_SCOPE_KEYS, mask_url_password
 from penna.model.pool import VALID_ROLES
 
 TABS = ("Status", "Config", "Models", "Usage", "Stats", "Constants")
 TAB_LABELS = {"Status": "狀態", "Config": "設定", "Models": "模型", "Usage": "用量", "Stats": "統計", "Constants": "常數"}
 HINT_VIEW = "←/→ 或 Tab 切換分頁 · ↑/↓/j/k 捲動 · g/G 頂端/尾端 · Esc/q 關閉"
-HINT_CONFIG = "↑/↓/j/k 選擇 · Enter 修改（開關直接切換）· ←/→ 切換分頁 · Esc/q 關閉"
+HINT_CONFIG = "↑/↓/j/k 選擇 · Enter 修改（開關直接切換）· / 篩選 · ←/→ 切換分頁 · Esc/q 關閉"
 HINT_EDIT = "輸入新值後按 Enter 儲存 · Esc 取消 · 可選的設定留空＝清除"
 HINT_CONSTANTS = "↑/↓/j/k 選擇 · Enter 修改 · / 篩選 · r 還原 · ←/→ 分頁 · Esc/q 關閉"
 HINT_FILTER = "輸入名稱或說明的關鍵字 · Enter 套用 · Esc 取消 · 留空＝清除篩選"
 HINT_PICK = "←/→ 或 h/l 選擇 · Enter 確定 · Esc/q 取消"
 HINT_SLIDER = "←/→ 調整  Enter 確認  Esc 取消"
 HINT_SCOPE = "Enter 選擇寫入範圍 · ←/→ 分頁 · Esc/q 關閉"
-HINT_MODELS_NODES = "↑/↓/j/k 移動 · a 新增 · e/Enter 編輯 · d 刪除 · p 探測 · P 全部探測 · ←/→ 分頁 · Esc/q 關閉"
-HINT_MODELS_ROLES = "↑/↓/j/k 移動 · Enter 選取並立即儲存 · a 新增 · ←/→ 分頁 · Esc/q 關閉"
+HINT_MODELS_NODES = "a 新增 · Enter 編輯 · d 刪除 · p 探測 · 角色分流即時寫入 · Esc/q 關閉"
+HINT_MODELS_ROLES = "Enter 修改（即時寫入） · Tab 切頁 · Esc/q 關閉"
+HINT_MODELS_PICK = "←/→ 切換 · Enter 確認並寫入 · Esc 取消"
 HINT_MODELS_SCOPE = HINT_SCOPE
 UNASSIGNED = "未指派"
 AUTO_ROUTE_LABEL = "自動 (tier1→tier2)"
@@ -156,6 +158,9 @@ class ConfigRow:
     secret: bool = False
     hidden: str = ""        # 被蓋過、沒有生效的較低來源的值（空字串＝沒有）
     slider: SliderSpec | None = None
+    group: str = "general"
+    restart_bound: bool = False
+    default_shown: str = ""
 
 
 @dataclass(frozen=True)
@@ -193,6 +198,8 @@ class SettingsPanel:
         self.rows: list[ConfigRow] = rows()
         self.config_scope = UI_SCOPE_CYCLE[0]
         self.cursor = 0
+        self.config_filter = ""
+        self.config_filtering = False
         self._constants_fn = constants
         self.on_constant = on_constant
         self.constant_rows: list[ConstantRow] = constants() if constants is not None else []
@@ -213,10 +220,10 @@ class SettingsPanel:
         self._page = 10
         self.redraw: Callable[[], None] = lambda: None
 
-        # Models 分頁狀態（逐操作即時原子儲存，無草稿與 Ctrl+S）
         self._models = models
         self.model_scope = (models.default_scope if models and models.default_scope in UI_SCOPE_CYCLE else UI_SCOPE_CYCLE[0])
         self.model_cursor = 0
+        self.model_changes: list[str] = []
         self.subview = "main"               # "main" | "form"
         self.form: Any = None
         self.model_picking: tuple[str, str, int] | None = None   # ("role" | "scope", key, candidate_idx)
@@ -368,6 +375,10 @@ class SettingsPanel:
             self.handle(NAV_CHAR_KEYS[text])
         elif text == " " and self.tab == "Config":
             self._activate_config()
+        elif text == "/" and self.tab == "Config":
+            self.config_filtering = self.editing = True
+            self._set_field(self.config_filter)
+            self.message = None
         elif self.tab == "Models":
             self._models_text(text)
         elif self.tab == "Constants":
@@ -379,13 +390,32 @@ class SettingsPanel:
         if self.tab == "Models" and self._models is not None:
             self._refresh_models()
 
+    def visible_config_rows(self) -> list[ConfigRow]:
+        """Config rows matching the live filter query across key, section title/description, and description."""
+        needle = (self.field.text if self.config_filtering else self.config_filter).strip().lower()
+        if not needle:
+            return self.rows
+        out: list[ConfigRow] = []
+        for r in self.rows:
+            grp = CONFIG_GROUP_MAP.get(r.group)
+            hay = " ".join((
+                r.key,
+                r.description,
+                grp.title if grp is not None else r.group,
+                grp.description if grp is not None else "",
+            )).lower()
+            if needle in hay:
+                out.append(r)
+        return out
+
     def _config_row(self) -> ConfigRow | None:
-        if self.cursor <= 0 or self.cursor > len(self.rows):
+        rows = self.visible_config_rows()
+        if self.cursor <= 0 or self.cursor > len(rows):
             return None
-        return self.rows[self.cursor - 1]
+        return rows[self.cursor - 1]
 
     def _handle_config(self, key: str) -> None:
-        n = 1 + len(self.rows)
+        n = 1 + len(self.visible_config_rows())
         moves = {"up": -1, "down": 1, "pageup": -self._page, "pagedown": self._page}
         if key in moves:
             self.cursor = min(n - 1, max(0, self.cursor + moves[key]))
@@ -473,6 +503,19 @@ class SettingsPanel:
     def _handle_edit(self, key: str) -> None:
         if self.tab == "Constants":
             self._handle_constant_edit(key)
+            return
+        if self.config_filtering:
+            if key in ("escape", "c-c", "c-d"):
+                self.editing = self.config_filtering = False
+                self.config_filter = ""
+                self._set_field("")
+                self.cursor = min(self.cursor, len(self.rows))
+                self._cache.clear()
+            elif key == "enter":
+                self.config_filter = self.field.text.strip()
+                self.editing = self.config_filtering = False
+                self.cursor = 1 if self.visible_config_rows() else 0
+                self._cache.clear()
             return
         row = self._config_row()
         if row is None:
@@ -653,6 +696,8 @@ class SettingsPanel:
         self._cache.clear()
         if not ok:
             return
+        action = "更新" if orig_name else "新增"
+        self.model_changes.append(f"{action}模型節點 {cfg.name}（{target_scope}）")
         if orig_name and orig_name != cfg.name:
             self._bump_probe_gen(orig_name)
             self.probes.pop(orig_name, None)
@@ -742,8 +787,11 @@ class SettingsPanel:
                 self.model_scope = chosen
                 self.message = (MUTED, f"寫入範圍已切換為 {chosen}")
             elif self._models is not None:
-                _, msg = _message_from_result(self._models.on_set_route(target, chosen, self.model_scope))
+                ok, msg = _message_from_result(self._models.on_set_route(target, chosen, self.model_scope))
                 self.message = msg
+                if ok:
+                    route_target = chosen or (UNASSIGNED if target == "lead" else AUTO_ROUTE_LABEL)
+                    self.model_changes.append(f"更新角色分流 {target} → {route_target}（{self.model_scope}）")
                 self._refresh_models()
                 self.rows = self._rows_fn()
                 self._cache.clear()
@@ -777,9 +825,13 @@ class SettingsPanel:
     def _delete_model_node(self, name: str) -> None:
         if self._models is None:
             return
+        row = self._node_row(name)
+        scope_label = row.scope if (row is not None and row.scope) else self.model_scope
         ok, msg = _message_from_result(self._models.on_delete_node(name))
         self.message = msg
         if ok:
+            scope_note = f"（{scope_label}）" if scope_label else ""
+            self.model_changes.append(f"刪除模型節點 {name}{scope_note}")
             self._bump_probe_gen(name)
             self.probes.pop(name, None)
         self._refresh_models()
@@ -974,7 +1026,7 @@ class SettingsPanel:
         _, msg = _message_from_result(self.on_set(key, value, self.config_scope))
         self.message = msg
         self.rows = self._rows_fn()
-        self.cursor = min(self.cursor, len(self.rows))
+        self.cursor = min(self.cursor, len(self.visible_config_rows()))
         self._cache.clear()
 
     def view_lines(self, tab: str, width: int) -> list[Fragments]:
@@ -990,7 +1042,9 @@ class SettingsPanel:
         if self.tab == "Models" and self.subview == "form" and self.form is not None:
             return self.form.render(width, height)
         width, height = max(30, width), max(8, height)
-        body_h = height - 4
+        toast: Fragments | None = [self.message] if self.message is not None else None
+        toast_h = 1 if toast is not None else 0
+        body_h = max(1, height - 4 - toast_h)
         self._page = max(1, body_h - 1)
         if self.tab == "Config":
             body, foot = self._config_lines(width, body_h)
@@ -1012,6 +1066,7 @@ class SettingsPanel:
             width,
             body_h,
             footer=foot,
+            toast=toast,
         )
 
     def _tab_bar(self, width: int = 10 ** 6) -> Fragments:
@@ -1037,9 +1092,7 @@ class SettingsPanel:
         return line
 
     def _hint_line(self) -> Fragments:
-        if self.message is not None:
-            return [self.message]
-        if self.editing and self.filtering:
+        if self.editing and (self.filtering or self.config_filtering):
             return [(DIM, HINT_FILTER)]
         if self.editing and self.tab == "Constants":
             row = self._constant_row()
@@ -1048,7 +1101,9 @@ class SettingsPanel:
             return [(DIM, HINT_EDIT)]
         if self.sliding is not None:
             return [(DIM, HINT_SLIDER)]
-        if self.picking is not None or self.model_picking is not None or self.constant_picking is not None:
+        if self.model_picking is not None:
+            return [(DIM, HINT_MODELS_PICK if self.model_picking[0] == "role" else HINT_PICK)]
+        if self.picking is not None or self.constant_picking is not None:
             return [(DIM, HINT_PICK)]
         if self.tab == "Models" and self._models is not None:
             kind, _ = self.current_model_row()
@@ -1162,74 +1217,168 @@ class SettingsPanel:
         tail = f"：{target_path}" if target_path else ""
         return [(MUTED, fit(f"寫入範圍 {self.model_scope}{tail}（新增節點與角色分流的目標設定檔）", width))]
 
-    def _config_lines(self, width: int, height: int) -> tuple[list[Fragments], Fragments]:
-        rows = self.rows
-        total = 1 + len(rows)
-        self.cursor = max(0, min(self.cursor, total - 1))
-        top = self.offsets["Config"]
-        top = min(max(top, self.cursor - height + 1), self.cursor)
-        self.offsets["Config"] = top
-        key_w = min(24, max([_cwidth(MODEL_SCOPE_ROW)] + [_cwidth(r.key) for r in rows]) + 1)
-        scope_w = 17          # 「user（自動產生）」是 16 格
+    def _config_filter_line(self, width: int, visible_count: int, total: int) -> Fragments:
+        if self.config_filtering:
+            filter_line: Fragments = [(MUTED, " 篩選 /")] + self._field_fragments(max(8, width - 8))
+        elif self.config_filter:
+            filter_line = [(MUTED, f" 篩選 /{self.config_filter}（顯示 {visible_count} / {total} 項）")]
+        else:
+            filter_line = [(MUTED, f" 共 {total} 項 · 按 / 篩選")]
+        return clip(filter_line, width)
 
-        def _display(r: ConfigRow) -> str:
-            if r.kind == "slider" and r.slider is not None:
-                return slider_value_label(r.slider, r.current)
-            return r.shown
+    def _config_section_header(self, group_id: str, width: int) -> Fragments:
+        grp = CONFIG_GROUP_MAP.get(group_id)
+        title = grp.title if grp is not None else group_id
+        desc = grp.description if grp is not None else ""
+        prefix_title = f"── {title} "
+        if desc:
+            full = f"── {title} · {desc} "
+            if _cwidth(full) <= width:
+                return [(MUTED, full + "─" * max(0, width - _cwidth(full)))]
+            head = f"── {title} · "
+            room = width - _cwidth(head) - 1
+            if room >= 6:
+                short_desc = fit(desc, room).rstrip()
+                line = f"{head}{short_desc} "
+                return clip([(MUTED, line + "─" * max(0, width - _cwidth(line)))], width)
+        return clip([(MUTED, prefix_title + "─" * max(0, width - _cwidth(prefix_title)))], width)
 
-        longest = max([sum(_cwidth(f" {sc} ") for sc in UI_SCOPE_CYCLE)] + [_cwidth(_display(r)) for r in rows]) + 14
-        value_w = max(8, min(width - key_w - scope_w - 4, max(36, longest)))
-        out: list[Fragments] = []
-        end = min(total, top + height)
-        for idx in range(top, end):
-            on = idx == self.cursor
-            if idx == 0:
-                picking_scope = on and self.picking is not None
-                line = self._scope_row_fragments(key_w, value_w, on, picking_scope, self.config_scope,
-                                                 self.picking or 0)
-                line.append((DIM, " " + fit("", scope_w)))
-                out.append(line)
-                continue
-            r = rows[idx - 1]
-            read_only = self.config_scope == "project" and r.key in USER_SCOPE_KEYS
-            pointer = "❯ " if on else "  "
-            key_style = (f"{DIM} bold" if on else DIM) if read_only else (f"bold fg:{current_theme().accent}" if on else "")
-            line = [(key_style, pointer + fit(r.key, key_w))]
-            if not read_only and on and self.editing:
-                line += self._field_fragments(value_w)
-            elif not read_only and on and self.sliding is not None and r.slider is not None:
-                line += SliderControl(r.slider, self.sliding).render(value_w)
-            elif not read_only and on and self.picking is not None:
-                line += self._choice_fragments(r, value_w)
-            else:
-                base_style = DIM if read_only else _value_style(r)
-                value_style = (base_style + (" bold" if on else "")).strip()
-                if r.slider is not None and r.slider.show_bar:
-                    line += SliderControl(r.slider, slider_index(r.slider, r.current)).render(
-                        value_w,
-                        active=False,
-                        label_override=_display(r),
-                        style_override=value_style,
-                        track_width=10,
-                    )
-                else:
-                    line.append((value_style, fit(_display(r), value_w)))
-            scope_cell = READ_ONLY_USER_SCOPE if read_only else r.scope
-            line.append((DIM, " " + fit(scope_cell, scope_w)))
-            out.append(line)
-        if not rows and len(out) < height:
-            out.append([(DIM, "  沒有可調整的設定")])
-        if self.cursor == 0:
-            return out, [(MUTED, fit(f"寫入範圍 {self.config_scope}（修改設定時寫入的設定檔；user 為全域，project 為專案共用）", width))]
-        cur = rows[self.cursor - 1]
-        detail = cur.description
+    def _config_footer(self, cur: ConfigRow, width: int) -> Fragments:
+        facts: list[str] = []
+        if cur.default_shown:
+            facts.append(f"預設 {cur.default_shown}")
+        if cur.restart_bound:
+            facts.append("需重啟／下個對話生效")
         if cur.kind == "choice" and cur.choices:
-            detail += "（" + " / ".join(cur.choices) + "）"
+            facts.append("選項 " + " / ".join(cur.choices))
         if cur.hidden:
-            detail += f"　被蓋過：{cur.hidden}"
+            facts.append(f"被蓋過：{cur.hidden}")
         if self.config_scope == "project" and cur.key in USER_SCOPE_KEYS:
-            detail += f"（{USER_SCOPE_ONLY_MSG}）"
-        return out, [(MUTED, fit(f"{cur.key}：{detail}", width))]
+            facts.append("僅 user 範圍可修改")
+        return [(MUTED, fit("　".join(facts), width))]
+
+    def _config_row_line(
+        self,
+        r: ConfigRow,
+        on: bool,
+        *,
+        key_w: int,
+        value_w: int,
+        scope_w: int,
+        mark_w: int,
+        accent: str,
+        width: int,
+    ) -> Fragments:
+        read_only = self.config_scope == "project" and r.key in USER_SCOPE_KEYS
+        pointer = "❯ " if on else "  "
+        key_style = (f"{DIM} bold" if on else DIM) if read_only else (f"bold fg:{accent}" if on else "")
+        line: Fragments = [(key_style, pointer + fit(r.key, key_w))]
+        shown = slider_value_label(r.slider, r.current) if r.kind == "slider" and r.slider is not None else r.shown
+        if not read_only and on and self.editing and not self.config_filtering:
+            line += self._field_fragments(value_w)
+        elif not read_only and on and self.sliding is not None and r.slider is not None:
+            line += SliderControl(r.slider, self.sliding).render(value_w)
+        elif not read_only and on and self.picking is not None:
+            line += self._choice_fragments(r, value_w)
+        else:
+            base_style = DIM if read_only else _value_style(r)
+            value_style = (base_style + (" bold" if on else "")).strip()
+            if r.slider is not None and r.slider.show_bar:
+                line += SliderControl(r.slider, slider_index(r.slider, r.current)).render(
+                    value_w,
+                    active=False,
+                    label_override=shown,
+                    style_override=value_style,
+                    track_width=10,
+                )
+            else:
+                line.append((value_style, fit(shown, value_w)))
+        scope_cell = READ_ONLY_USER_SCOPE if read_only else r.scope
+        line.append((DIM, " " + fit(scope_cell, scope_w)))
+        if mark_w:
+            line.append(("fg:#eab308", fit("重啟", mark_w)) if r.restart_bound else ("", " " * mark_w))
+        return clip(line, width)
+
+    def _config_column_layout(self, width: int) -> tuple[int, int, int, int]:
+        key_source = self.rows
+        key_w = min(24, max([_cwidth(MODEL_SCOPE_ROW)] + [_cwidth(r.key) for r in key_source]) + 1)
+        scope_w = min(17, max([_cwidth(READ_ONLY_USER_SCOPE)] + [_cwidth(r.scope) for r in key_source]) + 1)
+        mark_w = 5 if any(r.restart_bound for r in key_source) else 0
+        longest = max(
+            [sum(_cwidth(f" {sc} ") for sc in UI_SCOPE_CYCLE)]
+            + [
+                _cwidth(slider_value_label(r.slider, r.current) if r.kind == "slider" and r.slider is not None else r.shown)
+                for r in key_source
+            ],
+        ) + 14
+        value_w = max(8, min(width - key_w - scope_w - mark_w - 4, max(36, longest)))
+        return key_w, value_w, scope_w, mark_w
+
+    def _config_lines(self, width: int, height: int) -> tuple[list[Fragments], Fragments]:
+        all_rows = self.rows
+        rows = self.visible_config_rows()
+        total = len(all_rows)
+        accent = current_theme().accent
+        display_cursor = 0 if not rows else max(0, min(self.cursor, len(rows)))
+        if not self.config_filtering:
+            self.cursor = display_cursor
+        on_scope = display_cursor == 0
+        picking_scope = on_scope and self.picking is not None
+
+        key_w, value_w, scope_w, mark_w = self._config_column_layout(width)
+        scope_line = self._scope_row_fragments(key_w, value_w, on_scope, picking_scope, self.config_scope,
+                                               self.picking or 0)
+        scope_line.append((DIM, " " + fit("", scope_w)))
+        filter_line = self._config_filter_line(width, len(rows), total)
+
+        if not rows:
+            body: list[Fragments] = [
+                clip(scope_line, width),
+                filter_line,
+                [(DIM, "  沒有符合篩選的設定" if total else "  沒有可調整的設定")],
+            ]
+            body += [[] for _ in range(max(0, height - len(body) - 1))]
+            body.append([(MUTED, fit(f"寫入範圍 {self.config_scope}（修改設定時寫入的設定檔；按 / 可篩選設定）", width))])
+            return body, [(MUTED, fit("Enter 選擇寫入範圍（user 為全域，project 為專案共用）", width))]
+
+        entries: list[tuple[str, int]] = []
+        last_group: str | None = None
+        for i, r in enumerate(rows):
+            if r.group != last_group:
+                entries.append(("h", i))
+                last_group = r.group
+            entries.append(("r", i))
+
+        list_h = max(1, height - 3)
+        if on_scope:
+            top, cur_idx = 0, -1
+        else:
+            cur_idx = display_cursor - 1
+            at = next(k for k, (kind, i) in enumerate(entries) if kind == "r" and i == cur_idx)
+            at_top = at - 1 if list_h >= 2 and at > 0 and entries[at - 1][0] == "h" else at
+            top = max(0, min(max(self.offsets["Config"], at - list_h + 1), at_top))
+        self.offsets["Config"] = top
+
+        out: list[Fragments] = []
+        for kind, i in entries[top:top + list_h]:
+            r = rows[i]
+            if kind == "h":
+                out.append(self._config_section_header(r.group, width))
+            else:
+                out.append(self._config_row_line(
+                    r, i == cur_idx,
+                    key_w=key_w, value_w=value_w, scope_w=scope_w, mark_w=mark_w,
+                    accent=accent, width=width,
+                ))
+
+        body = [clip(scope_line, width), filter_line] + out
+        body += [[] for _ in range(max(0, list_h - len(out)))]
+        if on_scope:
+            body.append([(MUTED, fit(f"寫入範圍 {self.config_scope}（修改設定時寫入的設定檔；按 / 可篩選設定）", width))])
+            return body, [(MUTED, fit("Enter 選擇寫入範圍（user 為全域，project 為專案共用）", width))]
+        cur = rows[cur_idx]
+        body.append([(MUTED, fit(f"{cur.key}：{cur.description}", width))])
+        return body, self._config_footer(cur, width)
 
 
     def _field_fragments(self, width: int) -> Fragments:
@@ -1342,7 +1491,7 @@ class SettingsPanel:
         else:
             cur_idx = self.constant_cursor - 1
             at = next(k for k, (kind, i) in enumerate(entries) if kind == "r" and i == cur_idx)
-            at_top = at - 1 if at > 0 and entries[at - 1][0] == "h" else at
+            at_top = at - 1 if list_h >= 2 and at > 0 and entries[at - 1][0] == "h" else at
             top = max(0, min(max(self.offsets["Constants"], at - list_h + 1), at_top))
         self.offsets["Constants"] = top
         out: list[Fragments] = []
@@ -1377,8 +1526,8 @@ def _value_style(r: ConfigRow) -> str:
 
 _PT_KEYS = {"up": "up", "down": "down", "left": "left", "right": "right", "tab": "c-i", "s-tab": "s-tab",
             "pageup": "pageup", "pagedown": "pagedown", "home": "home", "end": "end", "enter": "c-m",
-            "escape": "escape", "c-c": "c-c", "c-d": "c-d", "c-o": "c-o", "c-s": "c-s", "delete": "delete"}
-_EDIT_KEYS = ("enter", "escape", "c-c", "c-d", "c-s")
+            "escape": "escape", "c-c": "c-c", "c-d": "c-d", "c-o": "c-o", "delete": "delete"}
+_EDIT_KEYS = ("enter", "escape", "c-c", "c-d")
 _EDIT_IGNORED = ("up", "down", "tab", "s-tab", "pageup", "pagedown")
 
 

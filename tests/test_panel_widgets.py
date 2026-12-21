@@ -7,7 +7,7 @@ import asyncio
 import pytest
 
 from penna.cli.panels.activity import ActivityPanel
-from penna.cli.panels.common import MUTED, cwidth
+from penna.cli.panels.common import MUTED, WARN, cwidth
 from penna.cli.panels.memory import MemoryPanel, MemorySnapshot, MemoryStatusSummary
 from penna.cli.panels.model import NodeForm, blank_node_draft
 from penna.cli.panels.panel import SettingsPanel
@@ -52,6 +52,35 @@ def test_render_panel_frame_pads_and_clips_with_optional_subtitle_and_footer():
     assert lines[6] == "foot"
     assert lines[7] == "hint text"
     assert all(cwidth(ln) <= 20 for ln in lines)
+
+
+def test_render_panel_frame_places_toast_above_persistent_hint():
+    framed = render_panel_frame(
+        [("bold", "Title")],
+        [[("", "row1")]],
+        [("", "persistent hint")],
+        width=24,
+        body_height=2,
+        footer=[("", "foot")],
+        toast=[(WARN, "status toast")],
+    )
+    lines = _text(framed).split("\n")
+    assert len(lines) == 7
+    assert lines[4] == "foot"
+    assert lines[5] == "status toast"
+    assert lines[6] == "persistent hint"
+    assert any(style == WARN and text == "status toast" for style, text in framed)
+
+    empty_toast = render_panel_frame(
+        [("bold", "Title")],
+        [[("", "row1")]],
+        [("", "persistent hint")],
+        width=24,
+        body_height=2,
+        footer=[("", "foot")],
+        toast=[],
+    )
+    assert len(_text(empty_toast).split("\n")) == 6
 
 
 def test_render_tab_bar_reverse_and_bracket_modes():
@@ -147,10 +176,12 @@ def test_slider_control_clamping_keys_and_render():
 def test_slider_prompt_panel_render_and_keys():
     spec = preset_slider((("default", "default"), ("low", "low"), ("medium", "medium"), ("high", "high")))
     panel = SliderPromptPanel(title="Effort", spec=spec, index=1, subtitle="model: test")
-    rendered = _text(panel.render(80, 10))
+    rendered_frags = panel.render(80, 10)
+    rendered = _text(rendered_frags)
     lines = rendered.split("\n")
     assert "Effort" in lines[0]
     assert "model: test" in lines[1]
+    assert any(style == WARN and "model: test" in text for style, text in rendered_frags)
     track_line = next(ln for ln in lines if "●" in ln)
     assert "◀" in track_line and "▶" in track_line
     scale_line = next(ln for ln in lines if "default" in ln and "low" in ln and "medium" in ln and "high" in ln)

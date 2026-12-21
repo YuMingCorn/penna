@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any, Literal
 
 from penna.config.modes import normalize_mode
@@ -65,6 +67,30 @@ def mask_extra_body(value: Any) -> Any:
 
 
 @dataclass(frozen=True)
+class ConfigGroup:
+    """Display section metadata for grouping configuration settings."""
+
+    id: str
+    title: str
+    description: str
+
+
+CONFIG_GROUPS: tuple[ConfigGroup, ...] = (
+    ConfigGroup("general", "一般與權限", "回覆語言、回合預算與工具權限模式"),
+    ConfigGroup("compaction", "上下文與壓縮", "控制對話視窗閾值與背景預壓縮策略"),
+    ConfigGroup("memory", "記憶系統", "跨對話專案記憶的載入、召回與背景萃取"),
+    ConfigGroup("guards", "迴圈與重複守衛", "偵測並中斷模型跳針、死循環與無進展搜尋"),
+    ConfigGroup("capabilities", "工具與進階能力", "瀏覽器、Worktree 隔離與輔助模型審查"),
+    ConfigGroup("sandbox", "執行沙盒", "限制指令執行邊界、網路存取與容器環境"),
+    ConfigGroup("observability", "追蹤與觀測", "Execution Trace 錄製與每輪耗時統計"),
+    ConfigGroup("appearance", "外觀與動畫", "配色主題、思考區塊展開與轉輪動態效果"),
+)
+CONFIG_GROUP_MAP: Mapping[str, ConfigGroup] = MappingProxyType({g.id: g for g in CONFIG_GROUPS})
+_HIDDEN_GROUP_IDS: frozenset[str] = frozenset({"model"})
+_ALL_GROUP_IDS: frozenset[str] = frozenset(CONFIG_GROUP_MAP) | _HIDDEN_GROUP_IDS
+
+
+@dataclass(frozen=True)
 class ConfigSpec:
     key: str
     kind: ConfigSpecKind
@@ -75,6 +101,12 @@ class ConfigSpec:
     secret: bool = False
     allow_empty: bool = True
     optional: bool = False
+    group: str = "general"
+    restart_bound: bool = False
+
+    def __post_init__(self) -> None:
+        if self.group not in _ALL_GROUP_IDS:
+            raise ValueError(f"Unknown config group {self.group!r} for {self.key}")
 
     def coerce(self, raw: Any) -> Any:
         if self.optional and (raw is None or (isinstance(raw, str) and not raw.strip())):
@@ -167,92 +199,96 @@ def _spec(key: str, kind: ConfigSpecKind, description: str, **kw: Any) -> tuple[
 
 
 CONFIG_SPECS: dict[str, ConfigSpec] = {key: spec for key, spec in [
-    _spec("model", "str", "主模型名稱（留空會自動偵測）"),
-    _spec("base_url", "str", "端點網址（只填主機:埠會自動補 /v1）", allow_empty=False),
-    _spec("api_key", "str", "端點 API 金鑰", secret=True),
-    _spec("provider", "str", "模型供應商：openai、anthropic、gemini、codex（下次啟動生效）",
-          choices=PROVIDER_NAMES),
-    _spec("temperature", "float", "回答隨機度（0 最穩定，越高越發散）", min_value=0.0, max_value=2.0),
-    _spec("top_p", "float", "取樣累積機率門檻（留空用伺服器預設）", min_value=0.0, max_value=1.0, optional=True),
-    _spec("top_k", "int", "只從機率最高的 k 個字選取（0 為停用，留空用伺服器預設）", min_value=0, optional=True),
-    _spec("min_p", "float", "相對最高機率的最小門檻（留空用伺服器預設）", min_value=0.0, max_value=1.0,
-          optional=True),
-    _spec("presence_penalty", "float", "已出現字詞的扣分（留空用伺服器預設）", min_value=-2.0, max_value=2.0,
-          optional=True),
-    _spec("repetition_penalty", "float", "重複字詞的懲罰倍率，1 為不懲罰（留空用伺服器預設）", min_value=0.0,
-          max_value=5.0, optional=True),
-    _spec("max_tokens", "int", "單次回覆最多輸出的 token 數（留空用伺服器預設）", min_value=1, optional=True),
-    _spec("seed", "int", "取樣亂數種子（留空不固定）", optional=True),
-    _spec("extra_body", "json", "附加給伺服器的額外 JSON 參數，例如 {\"mirostat\": 2}", optional=True),
-    _spec("effort", "str", "思考強度（none/minimal/low/medium/high/xhigh/max，留空用模型預設）",
-          choices=EFFORT_VALUES, optional=True),
-    _spec("max_turns", "int", "單次請求最多執行幾輪工具呼叫", min_value=1),
-    _spec("max_query_tokens", "int", "單次請求的 token 預算（0 為自動：視窗 × 100）", min_value=0),
-    _spec("context_tokens", "int", "模型上下文視窗大小（token）", min_value=1024),
-    _spec("compact_keep_recent", "int", "摘要壓縮時原樣保留最近幾輪對話", min_value=0, max_value=50),
-    _spec("compact_threshold", "float", "上下文用量達可用視窗的此比例時開始壓縮", min_value=0.1, max_value=1.0),
-    _spec("compact_clear_ratio", "float", "上下文用量達可用視窗的此比例時先清掉舊工具輸出（precompute 下不單獨執行）", min_value=0.05, max_value=1.0),
+    _spec("language", "str", "回覆語言（留空則不指定）", group="general"),
+    _spec("permission_mode", "str", "工具執行的權限模式", group="general"),
+    _spec("max_turns", "int", "單次請求最多執行幾輪工具呼叫", min_value=1, group="general"),
+    _spec("max_query_tokens", "int", "單次請求的 token 預算（0 為自動：視窗 × 100）", min_value=0, group="general"),
     _spec("compaction_strategy", "str", "壓縮方式：sync（滿了當下壓縮）或 precompute（先在背景寫好摘要）",
-          choices=("sync", "precompute"), allow_empty=False),
+          choices=("sync", "precompute"), allow_empty=False, group="compaction"),
+    _spec("compact_threshold", "float", "上下文用量達可用視窗的此比例時開始壓縮", min_value=0.1, max_value=1.0, group="compaction"),
+    _spec("compact_clear_ratio", "float", "上下文用量達可用視窗的此比例時先清掉舊工具輸出（precompute 下不單獨執行）",
+          min_value=0.05, max_value=1.0, group="compaction"),
     _spec("compact_precompute_ratio", "float", "precompute 模式下，用量到換手點的此比例就在背景寫摘要",
-          min_value=0.1, max_value=0.95),
-    _spec("compact_swap_cap_tokens", "int", "預壓縮換手點的 token 上限（0 為不封頂）", min_value=0),
-    _spec("compact_shard_min_tokens", "int", "對話達此 token 數才分三段寫摘要，否則一次寫完", min_value=0),
-    _spec("compact_user_messages_budget", "int", "摘要中保留使用者訊息的 token 上限", min_value=500),
-    _spec("language", "str", "回覆語言（留空則不指定）"),
-    _spec("permission_mode", "str", "工具執行的權限模式"),
-    _spec("auto_memory", "bool", "是否啟用記憶功能（關閉後不載入也不寫入記憶）"),
-    _spec("memory_select", "bool", "舊版相容開關：是否動態挑選記憶（請改用 memory_recall）"),
-    _spec("memory_recall", "str", "記憶召回方式：auto（依槽位自動選擇 llm 或 keyword）、index_only（只載入索引）、keyword（關鍵字比對）、llm（模型挑選）",
-          choices=("auto", "index_only", "keyword", "llm"), allow_empty=False),
-    _spec("memory_extraction", "bool", "對話後在背景自動整理記憶（僅限受信任專案，預設開）"),
-    _spec("memory_extraction_skip_external", "bool", "背景整理記憶時，跳過含網頁或 MCP 外部內容的片段（預設開）"),
-    _spec("repetition_guard", "bool", "偵測並中斷模型的重複跳針輸出"),
-    _spec("loop_guard_rules", "bool", "偵測重複呼叫、固定循環與連續錯誤（預設開）"),
-    _spec("loop_guard_state", "bool", "偵測反覆重讀同一檔案或重複搜尋（預設開）"),
-    _spec("loop_guard_llm", "bool", "長時間無進展時請輔助模型幫忙轉向（逾時放行，預設開）"),
-    _spec("repetition_max_repeats", "int", "同一段文字連續重複幾次就當作跳針", min_value=2, max_value=100),
-    _spec("repetition_max_chars", "int", "單次輸出超過幾字元就強制中斷", min_value=1000),
-    _spec("browser", "bool", "是否啟用瀏覽器工具（下次啟動生效）"),
-    _spec("worktrees", "bool", "是否用 git worktree 隔離任務（下次啟動生效）"),
-    _spec("classifier_model", "str", "auto 模式的權限分類器模型（留空共用主模型，下次啟動生效）"),
-    _spec("llm_judges_enabled", "bool", "是否讓模型協助權限判斷與 prompt hook（預設關，僅使用者設定可開）"),
-    _spec("theme", "str", "終端機配色主題（存於使用者設定，環境變數 PENNA_THEME 優先）",
-          choices=THEME_NAMES, optional=True),
-    _spec("trace_enabled", "bool", "開啟 Execution Trace 錄製（預設關閉，寫入 user 端 traces 目錄）"),
-    _spec("trace_dir", "str", "執行紀錄位置：user（家目錄）或 project（專案目錄，下個對話生效）", choices=TRACE_DIR_CHOICES),
-    _spec("show_turn_telemetry", "bool", "每輪回覆上方顯示耗時與 token 數（預設關）"),
-    _spec("thinking_display", "str",
-          "思考內容顯示方式：hidden（隱藏）、collapsed（單行折疊）、summary（摘要）、full（展開）",
-          choices=THINKING_DISPLAY_CHOICES, allow_empty=False),
-    _spec("thinking_visual", "str",
-          "思考時的動畫樣式：spinner（動態圖示）或 minimal（靜態）",
-          choices=THINKING_VISUAL_CHOICES, allow_empty=False),
-    _spec("spinner_preset", "str",
-          "思考動畫圖示集：nib、star、braille、pulse、ascii",
-          choices=SPINNER_PRESET_CHOICES, allow_empty=False),
-    _spec("spinner_custom_frames", "str",
-          "自訂思考動畫影格（逗號分隔，各格寬度須相同；留空用預設）"),
-    _spec("spinner_interval_ms", "int",
-          "思考動畫換格間隔（毫秒，60 到 500）",
-          min_value=60, max_value=500),
-    _spec("spinner_ping_pong", "bool",
-          "思考動畫是否來回播放（預設開）"),
-    _spec("spinner_shimmer", "bool",
-          "思考文字是否顯示微光效果（預設開）"),
-    _spec("prefers_reduced_motion", "bool",
-          "減少動態效果，關閉轉輪與微光（預設關）"),
+          min_value=0.1, max_value=0.95, group="compaction"),
+    _spec("compact_keep_recent", "int", "摘要壓縮時原樣保留最近幾輪對話", min_value=0, max_value=50, group="compaction"),
+    _spec("auto_memory", "bool", "是否啟用記憶功能（關閉後不載入也不寫入記憶）", group="memory", restart_bound=True),
+    _spec("memory_recall", "str", "記憶召回方式：auto（自動選 llm/keyword）、index_only、keyword、llm",
+          choices=("auto", "index_only", "keyword", "llm"), allow_empty=False, group="memory"),
+    _spec("memory_extraction", "bool", "對話後在背景自動整理記憶（僅限受信任專案，預設開）", group="memory"),
+    _spec("memory_extraction_skip_external", "bool", "背景整理記憶時，跳過含網頁或 MCP 外部內容的片段（預設開）", group="memory"),
+    _spec("repetition_guard", "bool", "偵測並中斷模型的重複跳針輸出", group="guards"),
+    _spec("repetition_max_repeats", "int", "同一段文字連續重複幾次就當作跳針", min_value=2, max_value=100, group="guards"),
+    _spec("repetition_max_chars", "int", "單次輸出超過幾字元就強制中斷", min_value=1000, group="guards"),
+    _spec("loop_guard_rules", "bool", "偵測重複呼叫、固定循環與連續錯誤（預設開）", group="guards"),
+    _spec("loop_guard_state", "bool", "偵測反覆重讀同一檔案或重複搜尋（預設開）", group="guards"),
+    _spec("loop_guard_llm", "bool", "長時間無進展時請輔助模型幫忙轉向（逾時放行，預設開）", group="guards"),
+    _spec("browser", "bool", "是否啟用瀏覽器工具（下次啟動生效）", group="capabilities", restart_bound=True),
+    _spec("worktrees", "bool", "是否用 git worktree 隔離任務（下次啟動生效）", group="capabilities", restart_bound=True),
+    _spec("llm_judges_enabled", "bool", "是否讓模型協助權限判斷與 prompt hook（預設關，僅使用者設定可開）", group="capabilities"),
     _spec("sandbox_backend", "str",
           "沙盒後端：auto/bwrap/seatbelt/docker/wsl/windows_job/none",
-          choices=SANDBOX_BACKEND_CHOICES, allow_empty=False),
+          choices=SANDBOX_BACKEND_CHOICES, allow_empty=False, group="sandbox", restart_bound=True),
     _spec("sandbox_allow_network", "bool",
-          "是否允許沙盒內程序直接對外連線（預設關）"),
+          "是否允許沙盒內程序直接對外連線（預設關）", group="sandbox", restart_bound=True),
     _spec("sandbox_allowed_domains", "str",
-          "沙盒本機代理允許的網域清單（逗號分隔）"),
+          "沙盒本機代理允許的網域清單（逗號分隔）", group="sandbox", restart_bound=True),
     _spec("sandbox_docker_image", "str",
-          "Docker 沙盒後端使用的映像檔名稱", allow_empty=False),
+          "Docker 沙盒後端使用的映像檔名稱", allow_empty=False, group="sandbox", restart_bound=True),
     _spec("sandbox_wsl_distro", "str",
-          "WSL 沙盒後端使用的發行版名稱（留空用預設）"),
+          "WSL 沙盒後端使用的發行版名稱（留空用預設）", group="sandbox", restart_bound=True),
+    _spec("trace_enabled", "bool", "開啟 Execution Trace 錄製（預設關閉，寫入 user 端 traces 目錄）",
+          group="observability", restart_bound=True),
+    _spec("trace_dir", "str", "執行紀錄位置：user（家目錄）或 project（專案目錄，下個對話生效）",
+          choices=TRACE_DIR_CHOICES, group="observability", restart_bound=True),
+    _spec("show_turn_telemetry", "bool", "每輪回覆上方顯示耗時與 token 數（預設關）", group="observability"),
+    _spec("theme", "str", "終端機配色主題（存於使用者設定，環境變數 PENNA_THEME 優先）",
+          choices=THEME_NAMES, optional=True, group="appearance"),
+    _spec("thinking_display", "str",
+          "思考內容顯示方式：hidden（隱藏）、collapsed（單行折疊）、summary（摘要）、full（展開）",
+          choices=THINKING_DISPLAY_CHOICES, allow_empty=False, group="appearance"),
+    _spec("thinking_visual", "str",
+          "思考時的動畫樣式：spinner（動態圖示）或 minimal（靜態）",
+          choices=THINKING_VISUAL_CHOICES, allow_empty=False, group="appearance"),
+    _spec("spinner_preset", "str",
+          "思考動畫圖示集：nib、star、braille、pulse、ascii",
+          choices=SPINNER_PRESET_CHOICES, allow_empty=False, group="appearance"),
+    _spec("spinner_custom_frames", "str",
+          "自訂思考動畫影格（逗號分隔，各格寬度須相同；留空用預設）", group="appearance"),
+    _spec("spinner_interval_ms", "int",
+          "思考動畫換格間隔（毫秒，60 到 500）",
+          min_value=60, max_value=500, group="appearance"),
+    _spec("spinner_ping_pong", "bool",
+          "思考動畫是否來回播放（預設開）", group="appearance"),
+    _spec("spinner_shimmer", "bool",
+          "思考文字是否顯示微光效果（預設開）", group="appearance"),
+    _spec("prefers_reduced_motion", "bool",
+          "減少動態效果，關閉轉輪與微光（預設關）", group="appearance"),
+    _spec("model", "str", "主模型名稱（留空會自動偵測）", group="model"),
+    _spec("base_url", "str", "端點網址（只填主機:埠會自動補 /v1）", allow_empty=False, group="model"),
+    _spec("api_key", "str", "端點 API 金鑰", secret=True, group="model"),
+    _spec("provider", "str", "模型供應商：openai、anthropic、gemini、codex（下次啟動生效）",
+          choices=PROVIDER_NAMES, group="model", restart_bound=True),
+    _spec("classifier_model", "str", "auto 模式的權限分類器模型（留空共用主模型，下次啟動生效）",
+          group="model", restart_bound=True),
+    _spec("context_tokens", "int", "模型上下文視窗大小（token）", min_value=1024, group="model"),
+    _spec("temperature", "float", "回答隨機度（0 最穩定，越高越發散）", min_value=0.0, max_value=2.0, group="model"),
+    _spec("top_p", "float", "取樣累積機率門檻（留空用伺服器預設）", min_value=0.0, max_value=1.0, optional=True, group="model"),
+    _spec("top_k", "int", "只從機率最高的 k 個字選取（0 為停用，留空用伺服器預設）", min_value=0, optional=True, group="model"),
+    _spec("min_p", "float", "相對最高機率的最小門檻（留空用伺服器預設）", min_value=0.0, max_value=1.0,
+          optional=True, group="model"),
+    _spec("presence_penalty", "float", "已出現字詞的扣分（留空用伺服器預設）", min_value=-2.0, max_value=2.0,
+          optional=True, group="model"),
+    _spec("repetition_penalty", "float", "重複字詞的懲罰倍率，1 為不懲罰（留空用伺服器預設）", min_value=0.0,
+          max_value=5.0, optional=True, group="model"),
+    _spec("max_tokens", "int", "單次回覆最多輸出的 token 數（留空用伺服器預設）", min_value=1, optional=True, group="model"),
+    _spec("seed", "int", "取樣亂數種子（留空不固定）", optional=True, group="model"),
+    _spec("extra_body", "json", "附加給伺服器的額外 JSON 參數，例如 {\"mirostat\": 2}", optional=True, group="model"),
+    _spec("effort", "str", "思考強度（none/minimal/low/medium/high/xhigh/max，留空用模型預設）",
+          choices=EFFORT_VALUES, optional=True, group="model"),
+    _spec("compact_swap_cap_tokens", "int", "預壓縮換手點的 token 上限（0 為不封頂）", min_value=0, group="compaction"),
+    _spec("compact_shard_min_tokens", "int", "對話達此 token 數才分三段寫摘要，否則一次寫完", min_value=0, group="compaction"),
+    _spec("compact_user_messages_budget", "int", "摘要中保留使用者訊息的 token 上限", min_value=500, group="compaction"),
+    _spec("memory_select", "bool", "舊版相容開關：是否動態挑選記憶（請改用 memory_recall）", group="memory"),
 ]}
 
 CONFIG_FIELD = {"permission_mode": "mode"}

@@ -11,9 +11,12 @@ import pytest
 from penna.cli.commands import COMMANDS, cmd_settings, cmd_theme, open_settings
 from penna.cli.panels.model import CHOICES, SCOPE_ROW, NodeForm
 from penna.cli.panels.panel import (
+    _EDIT_KEYS,
+    _PT_KEYS,
     DIM,
     HINT_CONSTANTS,
     HINT_MODELS_NODES,
+    HINT_MODELS_PICK,
     HINT_MODELS_ROLES,
     HINT_MODELS_SCOPE,
     MODEL_SCOPE_ROW,
@@ -28,6 +31,8 @@ from penna.cli.panels.panel import (
     ModelsSnapshot,
     SettingsPanel,
 )
+from penna.cli.screen.controls import HINTS
+from penna.cli.tui_state import Focus
 from penna.context.config import USER_SCOPE_KEYS
 from penna.context.settings import SCOPES
 from penna.model.pool import VALID_ROLES, ModelNodeConfig
@@ -316,3 +321,88 @@ async def test_settings_cmd_help_descriptions_and_empty_hints_hide_cli_arguments
     await cmd_theme(app2, "")
     theme_out = app2.console.file.getvalue()
     assert "/theme <名稱>" not in theme_out
+
+
+def test_ctrl_s_removed_and_modal_outer_hint_empty() -> None:
+    assert "c-s" not in _PT_KEYS
+    assert "c-s" not in _EDIT_KEYS
+    assert HINTS[Focus.MODAL] == ()
+
+
+def test_settings_panel_toast_never_overwrites_persistent_hint_and_respects_height() -> None:
+    panel = SettingsPanel(
+        tab="Models",
+        views=_views(),
+        rows=lambda: [],
+        on_set=lambda k, v, s: (True, "ok", "green"),
+        models=_make_models_callbacks(),
+    )
+    panel.model_cursor = 1  # node n1
+    panel.message = ("fg:#22c55e", "已儲存節點 n1（user）")
+    lines = text(panel.render(100, 14)).splitlines()
+    assert len(lines) == 14
+    assert lines[-2].strip() == "已儲存節點 n1（user）"
+    assert lines[-1].strip() == HINT_MODELS_NODES
+
+    panel.model_cursor = 2  # role lead
+    panel.message = ("fg:#eab308", "角色分流已寫入")
+    lines_role = text(panel.render(100, 14)).splitlines()
+    assert len(lines_role) == 14
+    assert lines_role[-2].strip() == "角色分流已寫入"
+    assert lines_role[-1].strip() == HINT_MODELS_ROLES
+
+    # Role picker hint is distinct while toast remains visible above it
+    press(panel, "enter")
+    lines_pick = text(panel.render(100, 14)).splitlines()
+    assert len(lines_pick) == 14
+    assert lines_pick[-1].strip() == HINT_MODELS_PICK
+
+
+@pytest.mark.asyncio
+async def test_open_settings_prints_model_changes_summary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home = tmp_path / "home"
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.setenv("PENNA_HOME", str(home))
+
+    class ModelsEditLayer:
+        is_interactive_tty = True
+
+        async def open_panel(self, panel: SettingsPanel) -> bool:
+            # Add a new node via NodeForm
+            press(panel, "a")
+            assert panel.form is not None
+            press(panel, "enter")
+            panel.form.field.text = "local-add"
+            press(panel, "enter")
+            panel.form.cursor = panel.form.row_index("base_url")
+            press(panel, "enter")
+            panel.form.field.text = "http://127.0.0.1:8080/v1"
+            press(panel, "enter")
+            press(panel, "end", "enter")
+            assert panel.subview == "main"
+
+            # Edit the node
+            press(panel, "e")
+            assert panel.form is not None
+            press(panel, "end", "enter")
+            assert panel.subview == "main"
+
+            # Route lead to local-add
+            panel.move_model_to("role", "lead")
+            press(panel, "enter", "right", "enter")
+
+            # Delete the node
+            panel.move_model_to("node", "local-add")
+            press(panel, "d", "y")
+            return True
+
+    app = make_app(work, input_layer=ModelsEditLayer())
+    opened = await open_settings(app, "Models")
+    assert opened is True
+
+    out = app.console.file.getvalue()
+    assert "新增模型節點 local-add（user）" in out
+    assert "更新模型節點 local-add（user）" in out
+    assert "更新角色分流 lead → local-add（user）" in out
+    assert "刪除模型節點 local-add（user）" in out

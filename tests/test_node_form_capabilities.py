@@ -2,13 +2,24 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
+from penna.cli.panels.common import WARN
 from penna.cli.panels.model import (
     DECODING_PARAM_ORDER,
     DECODING_TOGGLE,
     EXTRA_BODY_KEY,
+    HINT_CONFIRM_DISCARD,
+    HINT_CONFIRM_DISCARD_STANDALONE,
+    HINT_EDIT,
+    HINT_FORM,
+    HINT_FORM_STANDALONE,
+    HINT_PICK,
     SAVE,
+    TEMPLATE_ACTION,
+    TEST_ACTION,
     TIMEOUT_KEY,
     NodeDraft,
     NodeForm,
@@ -472,3 +483,176 @@ def test_submit_action_still_works():
     assert form.cancelled is False
     assert form.submitted.name == "ok-node"
     assert form.submitted.sampling == Sampling()
+
+
+def test_node_form_draft_feedback_badge_toast_separation_and_sticky_action_bar():
+    _, caps = _llamacpp_caps()
+    form = NodeForm(
+        NodeDraft(
+            name="local",
+            provider="openai",
+            base_url="http://127.0.0.1:8080/v1",
+            model="qwen3-30b",
+            decoding_expanded=True,
+        ),
+        capabilities=caps,
+    )
+    clean_lines = _text(form.render(100, 10)).splitlines()
+    assert len(clean_lines) == 10
+    assert "[未儲存變更]" not in clean_lines[0]
+    assert "[儲存]" in clean_lines[-3]
+    assert "[從範本填入…]" in clean_lines[-3]
+    assert "[測試]" in clean_lines[-3]
+    assert HINT_FORM in clean_lines[-1]
+
+    # Edit a field -> honest WARN draft toast (never green OK), hint remains intact, sticky bar shows [儲存 *]
+    _goto(form, "model")
+    form.handle("enter")
+    pick_lines = _text(form.render(100, 10)).splitlines()
+    assert HINT_PICK in pick_lines[-1]
+    form.handle("end")
+    form.handle("enter")
+    edit_lines = _text(form.render(100, 10)).splitlines()
+    assert HINT_EDIT in edit_lines[-1]
+    _type_and_enter(form, "qwen3-coder")
+    assert form.message is not None
+    assert form.message[0] == WARN
+    assert "暫存" in form.message[1]
+
+    dirty_frags = form.render(100, 10)
+    dirty_lines = _text(dirty_frags).splitlines()
+    assert len(dirty_lines) == 10
+    assert "[未儲存變更]" in dirty_lines[0]
+    assert "[儲存 *]" in dirty_lines[-4]  # pinned directly above footer, toast, hint even at height=10
+    assert "暫存" in dirty_lines[-2]
+    assert HINT_FORM in dirty_lines[-1]
+    assert any(style == f"bold {WARN}" and "[未儲存變更]" in txt for style, txt in dirty_frags)
+    assert any(style == f"bold {WARN}" and "[儲存 *]" in txt for style, txt in dirty_frags)
+
+    # Ctrl+S does NOT save NodeForm
+    form.handle("c-s")
+    assert form.done is False
+
+    # Horizontal navigation on sticky action bar works with left/right and h/l
+    form.handle("end")
+    assert form.current_row() == ("action", SAVE)
+    form.handle("left")
+    assert form.current_row() == ("action", TEST_ACTION)
+    form.insert("h")
+    assert form.current_row() == ("action", TEMPLATE_ACTION)
+    form.insert("l")
+    assert form.current_row() == ("action", TEST_ACTION)
+    form.handle("right")
+    assert form.current_row() == ("action", SAVE)
+
+
+def test_node_form_three_way_dirty_exit_confirmation():
+    # Standalone mode uses 關閉 wording; embedded uses 返回 wording
+    standalone = NodeForm(NodeDraft(name="n1", base_url="http://127.0.0.1:8080/v1"), scope="user")
+    assert HINT_FORM_STANDALONE in _text(standalone.render(100, 16)).splitlines()[-1]
+    _goto(standalone, "name")
+    standalone.handle("enter")
+    _type_and_enter(standalone, "n2")
+    standalone.handle("escape")
+    assert standalone.confirm_discard is True
+    assert HINT_CONFIRM_DISCARD_STANDALONE in _text(standalone.render(100, 16)).splitlines()[-1]
+
+    # Ctrl+C and Ctrl+D must NEVER bypass dirty confirmation to silently discard
+    standalone.handle("c-c")
+    assert standalone.confirm_discard is False
+    assert standalone.done is False
+    assert standalone.cancelled is False
+
+    standalone.handle("c-d")
+    assert standalone.confirm_discard is True
+    standalone.handle("c-d")
+    assert standalone.confirm_discard is False
+    assert standalone.done is False
+    assert standalone.cancelled is False
+
+    # `s` saves and closes when valid
+    standalone.insert("q")
+    assert standalone.confirm_discard is True
+    standalone.insert("s")
+    assert standalone.done is True
+    assert standalone.cancelled is False
+    assert standalone.submitted is not None
+    assert standalone.submitted.name == "n2"
+
+    # Embedded: `s` stays open and jumps to invalid field when validation fails
+    invalid = NodeForm(NodeDraft(name="", base_url=""))
+    _goto(invalid, "name")
+    invalid.handle("enter")
+    _type_and_enter(invalid, "only-name")
+    invalid.handle("escape")
+    assert invalid.confirm_discard is True
+    assert HINT_CONFIRM_DISCARD in _text(invalid.render(100, 16)).splitlines()[-1]
+    invalid.insert("s")
+    assert invalid.done is False
+    assert invalid.confirm_discard is False
+    assert invalid.current_row() == ("param", "base_url")
+    assert invalid.message is not None and "base_url" in invalid.message[1]
+
+    # `d` discards draft and returns
+    invalid.handle("escape")
+    assert invalid.confirm_discard is True
+    invalid.insert("d")
+    assert invalid.done is True
+    assert invalid.cancelled is True
+    assert invalid.submitted is None
+
+
+@pytest.mark.asyncio
+async def test_node_form_live_probe_updates_models_and_capabilities():
+    probe_result = EngineProbe(
+        dialect="llamacpp",
+        source="detected",
+        context_tokens=131072,
+        context_exact=True,
+        slots=6,
+        models=("llama-3.3-70b", "qwen3-coder-30b"),
+        healthy=True,
+        latency_ms=12.5,
+        default_sampling={"temperature": 0.6},
+    )
+
+    async def fake_probe(cfg):
+        return probe_result
+
+    form = NodeForm(
+        NodeDraft(),
+        probe_config=fake_probe,
+        loop=asyncio.get_running_loop(),
+    )
+    # Fill required fields on a brand-new blank form
+    _goto(form, "name")
+    form.handle("enter")
+    _type_and_enter(form, "fresh")
+    _goto(form, "base_url")
+    form.handle("enter")
+    _type_and_enter(form, "http://127.0.0.1:8080/v1")
+
+    form.run_test_probe()
+    assert form._probe_task is not None
+    await form._probe_task
+
+    assert form._probed_models == ("llama-3.3-70b", "qwen3-coder-30b")
+    rendered = _text(form.render(100, 24))
+    assert "可選 2 個" in rendered
+    assert "auto（探測上限：131,072）" in rendered
+    assert "auto（探測：6）" in rendered
+    assert "auto（伺服器預設：temp=0.6）" in rendered
+
+    # Model field now opens probed picker live before pressing [儲存]
+    _goto(form, "model")
+    form.handle("enter")
+    assert form.picking_slider is not None
+    form.handle("right")
+    form.handle("enter")
+    assert form.draft.model == "qwen3-coder-30b"
+
+    # Changing base_url invalidates stale probed models immediately
+    _goto(form, "base_url")
+    form.handle("enter")
+    _type_and_enter(form, "http://127.0.0.1:9000/v1")
+    assert form._effective_probed_models() == ()
