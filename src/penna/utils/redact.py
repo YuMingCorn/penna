@@ -93,7 +93,7 @@ _KV_HINTS = ("pass", "pwd", "secret", "token", "auth")
 _CLI_FLAG_HINTS = ("pass", "token", "api-key", "secret")
 _TOKEN_PREFIXES = (
     "sk-", "sk_live_", "sk_test_", "ghp_", "gho_", "ghs_",
-    "github_pat_", "xoxa-", "xoxb_", "xoxp_", "tvly-",
+    "github_pat_", "xoxa-", "xoxb-", "xoxp-", "tvly-",
 )
 
 

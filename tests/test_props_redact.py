@@ -248,3 +248,12 @@ def test_a_very_long_command_is_redacted_quickly():
     started = time.perf_counter()
     out = redact("a-" * 50_000 + " DB_PASS=hunter22")
     assert time.perf_counter() - started < 1 and "hunter22" not in out
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("echo xoxa-00000000", "echo xoxa-***"),
+    ("echo xoxb-00000000", "echo xoxb-***"),
+    ("echo xoxp-00000000", "echo xoxp-***"),
+])
+def test_slack_token_prefixes_are_redacted(text, expected):
+    assert redact(text) == expected

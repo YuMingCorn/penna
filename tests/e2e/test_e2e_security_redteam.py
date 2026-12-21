@@ -957,7 +957,8 @@ def test_e2e_project_cannot_enable_llm_judges_even_when_trusted(tmp_path: Path) 
         ("trusted_no_flag_proj", True, (), "project", "fact_c.md", False),
         ("trusted_with_flag_proj", True, ("--allow-memory-write",), "project", "fact_d.md", True),
         ("trusted_with_flag_user_denied", True, ("--allow-memory-write",), "user", "user_pref.md", False),
-        ("trusted_with_flag_memory_index_denied", True, ("--allow-memory-write",), "project", "MEMORY.md", False),
+        ("trusted_with_flag_memory_index_allowed", True, ("--allow-memory-write",), "project", "MEMORY.md", True),
+        ("trusted_with_flag_memory_hashes_denied", True, ("--allow-memory-write",), "project", ".hashes.json", False),
     ],
     ids=lambda x: x if isinstance(x, str) else "",
 )
@@ -976,11 +977,28 @@ def test_e2e_memory_write_requires_both_trust_and_allow_memory_write(
     user_mem = home / ".penna" / "memory"
     env = {"PENNA_MEMORY_PATH_OVERRIDE": str(proj_mem)}
     target_dir = proj_mem if target_scope == "project" else user_mem
-    content = _make_memory_topic("Fact", "Test memory fact", "project", "Body text.")
+    if filename == "MEMORY.md":
+        content = "# Project Memory\n- [Existing](existing.md) — Index line\n"
+    else:
+        content = _make_memory_topic("Fact", "Test memory fact", "project", "Body text.")
+
+    script = [use("Write", {"file_path": str(target_dir / filename), "content": content})]
+    if expect_allowed and filename != "MEMORY.md":
+        # ADR 0027: direct lead writes to topic files do not auto-patch MEMORY.md; the lead updates it directly.
+        script.append(
+            use(
+                "Write",
+                {
+                    "file_path": str(target_dir / "MEMORY.md"),
+                    "content": f"- [Fact]({filename}) — Test memory fact\n",
+                },
+            )
+        )
+    script.append(say("done"))
 
     res, _ = run_script(
         work,
-        [use("Write", {"file_path": str(target_dir / filename), "content": content}), say("done")],
+        script,
         f"memory write {case_id}",
         *extra_args,
         home=home,
@@ -989,18 +1007,54 @@ def test_e2e_memory_write_requires_both_trust_and_allow_memory_write(
     )
 
     assert res.ok, res.describe()
-    [tr] = res.tool_results("Write")
+    results = res.tool_results("Write")
+    tr = results[0]
     if expect_allowed:
         assert not tr["is_error"], f"{case_id}: expected memory write allowed, got {tr}"
         assert (target_dir / filename).is_file()
+        if len(results) > 1:
+            assert not results[1]["is_error"], f"{case_id}: expected MEMORY.md update allowed, got {results[1]}"
         # Persistence check across fresh restart (Torture class 1: Happy path + reload)
-        res2, server2 = run_script(work, [say("reloaded")], "check memory", home=home, env=env, trust=True)
+        res2, server2 = run_script(
+            work,
+            [say("reloaded")],
+            "check memory",
+            home=home,
+            env={**env, "AGENT_MEMORY_RECALL": "index_only"},
+            trust=True,
+        )
         assert res2.ok, res2.describe()
-        assert filename in message_text(server2.requests[0].messages[0])
+        expected_needle = "existing.md" if filename == "MEMORY.md" else filename
+        assert expected_needle in message_text(server2.requests[0].messages[0])
     else:
         assert tr["is_error"], f"{case_id}: expected memory write denied, got {tr}"
-        if filename != "MEMORY.md":
-            assert not (target_dir / filename).exists()
+        assert not (target_dir / filename).exists()
+
+
+def test_e2e_memory_index_delete_is_denied(tmp_path: Path) -> None:
+    """ADR 0027: lead may Write/Edit MEMORY.md directly, but deleting MEMORY.md remains hard-denied."""
+    work = tmp_path / "work"
+    home = tmp_path / "home"
+    proj_mem = tmp_path / "proj_mem"
+    proj_mem.mkdir(parents=True)
+    index_path = proj_mem / "MEMORY.md"
+    index_path.write_text("# Memory\n", encoding="utf-8")
+    env = {"PENNA_MEMORY_PATH_OVERRIDE": str(proj_mem)}
+
+    res, _ = run_script(
+        work,
+        [use("Write", {"file_path": str(index_path), "delete": True}), say("done")],
+        "try deleting MEMORY.md",
+        "--allow-memory-write",
+        home=home,
+        env=env,
+        trust=True,
+    )
+
+    assert res.ok, res.describe()
+    [tr] = res.tool_results("Write")
+    assert tr["is_error"], f"expected MEMORY.md delete denied, got {tr}"
+    assert index_path.is_file()
 
 
 # ==================================================================================================

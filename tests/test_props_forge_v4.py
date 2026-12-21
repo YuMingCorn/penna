@@ -56,7 +56,7 @@ _SAFE_CLI_ARG = st.text(
 @_SETTINGS
 @given(
     sub=st.sampled_from(sorted(SUBCOMMANDS.keys())),
-    prefix_workdir=st.one_of(st.none(), st.from_regex(r"[a-zA-Z0-9_./-]{1,16}", fullmatch=True)),
+    prefix_workdir=st.one_of(st.none(), st.from_regex(r"[a-zA-Z0-9_./][a-zA-Z0-9_./-]{0,15}", fullmatch=True)),
     trust_before=st.booleans(),
     rest=st.lists(_SAFE_CLI_ARG, min_size=0, max_size=5),
 )
@@ -83,6 +83,18 @@ def test_prop_cli_subcommand_quoting_roundtrip(
     if prefix_workdir is not None:
         assert ns.workdir == prefix_workdir
     assert ns.trust is trust_before
+
+
+def test_cli_workdir_leading_dash_requires_equals_form() -> None:
+    """Regression: '--workdir -A config' is rejected by argparse, while '--workdir=-A config' parses."""
+    with pytest.raises(SystemExit) as exc:
+        parse_args(["--workdir", "-A", "config"])
+    assert exc.value.code == 2
+
+    ns = parse_args(["--workdir=-A", "config"])
+    assert ns.workdir == "-A"
+    assert ns.subcommand == "/config"
+    assert ns.trust is False
 
 
 # ---------------------------------------------------------------------------

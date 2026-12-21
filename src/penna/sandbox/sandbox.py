@@ -1,4 +1,4 @@
-"""Tiered OS-level sandboxing with fail-explicit Windows fallback (ADR 0023).
+"""Tiered OS-level sandboxing with fail-explicit Windows fallback (ADR 0002).
 
 Provides:
 - Domain models: IsolationTier, SandboxBackend, SandboxPolicy, SandboxStatus
@@ -667,7 +667,7 @@ def build_bwrap_argv(
 ) -> list[str]:
     """Build a Linux bubblewrap (bwrap) command wrapping argv with hard containment."""
     ws = str(policy.workspace_root)
-    cmd = ["bwrap", "--die-with-parent", "--new-session"]
+    cmd = ["bwrap", "--die-with-parent", "--new-session", "--unshare-pid"]
     for sys_dir in _LINUX_RO_SYSTEM_DIRS:
         cmd.extend(["--ro-bind", sys_dir, sys_dir])
     for opt_dir in _LINUX_RO_OPTIONAL_DIRS:
@@ -762,7 +762,7 @@ def build_wsl_argv(
     cmd = ["wsl"]
     if policy.wsl_distro:
         cmd.extend(["-d", policy.wsl_distro])
-    cmd.extend(["--", "bwrap", "--die-with-parent", "--new-session"])
+    cmd.extend(["--", "bwrap", "--die-with-parent", "--new-session", "--unshare-pid"])
     for sys_dir in _LINUX_RO_SYSTEM_DIRS:
         cmd.extend(["--ro-bind", sys_dir, sys_dir])
     for opt_dir in _LINUX_RO_OPTIONAL_DIRS:

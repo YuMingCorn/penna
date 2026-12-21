@@ -283,11 +283,39 @@ for line in sys.stdin:
 MCP_TREE_SERVER = '''\
 import json
 import os
+import pathlib
 import subprocess
 import sys
 
-pid_file = sys.argv[1]
-child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+pid_file = pathlib.Path(sys.argv[1])
+server_lock = pid_file.parent / "mcp_server.lock"
+child_lock = pid_file.parent / "mcp_child.lock"
+
+_srv_lock_fh = None
+if sys.platform != "win32":
+    import fcntl
+    _srv_lock_fh = open(server_lock, "w", encoding="utf-8")
+    fcntl.flock(_srv_lock_fh.fileno(), fcntl.LOCK_EX)
+
+child_code = (
+    "import sys, time\\n"
+    "_lk = None\\n"
+    "if sys.platform != 'win32':\\n"
+    "    import fcntl\\n"
+    "    _lk = open(sys.argv[1], 'w', encoding='utf-8')\\n"
+    "    fcntl.flock(_lk.fileno(), fcntl.LOCK_EX)\\n"
+    "print('READY', flush=True)\\n"
+    "time.sleep(60)\\n"
+)
+child = subprocess.Popen(
+    [sys.executable, "-c", child_code, str(child_lock)],
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.DEVNULL,
+    text=True,
+    close_fds=True,
+)
+assert child.stdout is not None and child.stdout.readline().strip() == "READY"
 with open(pid_file, "w", encoding="utf-8") as f:
     json.dump({"server_pid": os.getpid(), "child_pid": child.pid}, f)
 
@@ -325,6 +353,20 @@ def _pid_alive(pid: int) -> bool:
         os.kill(pid, 0)
         return True
     except OSError:
+        return False
+
+
+def _lock_held(lock_file: Path) -> bool:
+    import fcntl
+
+    if not lock_file.exists():
+        return False
+    with lock_file.open("a+", encoding="utf-8") as fh:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
         return False
 
 
@@ -1156,8 +1198,11 @@ def test_mcp_read_only_hint_trust_gating(tmp_path: Path, server_trusted: bool):
 
 
 def test_mcp_process_tree_cleanup_on_penna_exit(tmp_path: Path):
-    pid_file = tmp_path / "mcp_pids.json"
     work = write_files(tmp_path / "work", {"tree_srv.py": MCP_TREE_SERVER})
+    # Keep pid_file inside work so it is visible on the host under bwrap (--tmpfs /tmp shadows tmp_path).
+    pid_file = work / "mcp_pids.json"
+    server_lock = work / "mcp_server.lock"
+    child_lock = work / "mcp_child.lock"
     project_settings(work, {"mcpServers": {"tree": {"command": sys.executable, "args": ["tree_srv.py", str(pid_file)]}}})
     script = [use("ToolSearch", {"query": "select:mcp__tree__ping"}), use("mcp__tree__ping", {}), say("BYE")]
     res, _ = run_script(work, script, "ping tree", "--mode", "bypassPermissions")
@@ -1166,14 +1211,23 @@ def test_mcp_process_tree_cleanup_on_penna_exit(tmp_path: Path):
     assert pid_file.is_file()
     pids = json.loads(pid_file.read_text(encoding="utf-8"))
 
-    # Allow brief OS process reaping grace after penna exits
+    # Allow brief OS process reaping grace after penna exits. On POSIX under bwrap --unshare-pid,
+    # os.getpid() is namespace-local, so verify via kernel-released flock on the shared workspace inode.
     deadline = time.monotonic() + 5.0
-    while time.monotonic() < deadline:
-        if not _pid_alive(pids["server_pid"]) and not _pid_alive(pids["child_pid"]):
-            break
-        time.sleep(0.15)
-    assert not _pid_alive(pids["server_pid"]), f"MCP server PID {pids['server_pid']} leaked"
-    assert not _pid_alive(pids["child_pid"]), f"MCP grandchild PID {pids['child_pid']} leaked"
+    if sys.platform == "win32":
+        while time.monotonic() < deadline:
+            if not _pid_alive(pids["server_pid"]) and not _pid_alive(pids["child_pid"]):
+                break
+            time.sleep(0.15)
+        assert not _pid_alive(pids["server_pid"]), f"MCP server PID {pids['server_pid']} leaked"
+        assert not _pid_alive(pids["child_pid"]), f"MCP grandchild PID {pids['child_pid']} leaked"
+    else:
+        while time.monotonic() < deadline:
+            if not _lock_held(server_lock) and not _lock_held(child_lock):
+                break
+            time.sleep(0.15)
+        assert not _lock_held(server_lock), f"MCP server PID {pids['server_pid']} leaked"
+        assert not _lock_held(child_lock), f"MCP grandchild PID {pids['child_pid']} leaked"
 
 
 def test_mcp_paginated_tools_list_discovers_all_pages(tmp_path: Path):

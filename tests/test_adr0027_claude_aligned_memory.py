@@ -670,7 +670,13 @@ async def test_tier2_recall_auto_routes_to_auxiliary_without_contending_with_lea
 
 
 @pytest.mark.asyncio
-async def test_single_slot_extraction_skips_turn_batch_runs_pre_compact_and_clean_exit_skips_ctrl_c(tmp_path: Path) -> None:
+async def test_single_slot_extraction_skips_turn_batch_runs_pre_compact_and_clean_exit_skips_ctrl_c(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hard_exits: list[int] = []
+    # In-process FORCED_CTRL_C teardown must never call os._exit(130) inside a pytest-xdist worker.
+    monkeypatch.setattr("penna.cli.lifecycle.hard_exit", hard_exits.append)
     store = _make_store(tmp_path / "mem")
     extract_reply = json.dumps({
         "memories": [{

@@ -483,7 +483,10 @@ def test_tui_three_simultaneous_instances_sharing_heavy_memory_and_stale_lock(tm
     (mem_dir / ".index.lock").write_text("stale-lock-payload\n", encoding="utf-8")
     (home / ".penna").mkdir(parents=True, exist_ok=True)
     (home / ".penna" / "settings.json").write_text(
-        json.dumps({"autoMemoryDirectory": str(mem_dir), "config": {"memory_extraction": False}}),
+        json.dumps({
+            "autoMemoryDirectory": str(mem_dir),
+            "config": {"memory_extraction": False, "memory_recall": "keyword"},
+        }),
         encoding="utf-8",
     )
 

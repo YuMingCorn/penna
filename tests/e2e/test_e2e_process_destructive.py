@@ -120,6 +120,20 @@ def _pid_alive(pid: int) -> bool:
         return True
 
 
+def _lock_held(lock_file: Path) -> bool:
+    import fcntl
+
+    if not lock_file.exists():
+        return False
+    with lock_file.open("a+", encoding="utf-8") as fh:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        return False
+
+
 def _kill_tree(proc: subprocess.Popen[str]) -> None:
     if sys.platform == "win32":
         subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True, check=False)
@@ -706,38 +720,69 @@ def test_bash_timeout_kills_grandchild_subprocess_tree(tmp_path: Path):
     work = tmp_path / "work"
     work.mkdir()
     pid_file = work / "grandchild.pid"
-    # Parent spawns a grandchild Python process that writes its own PID and sleeps 60s.
-    parent_script = (
-        "import pathlib, subprocess, sys, time; "
-        "p = subprocess.Popen([sys.executable, '-c', "
-        "\"import pathlib, os, time; pathlib.Path('grandchild.pid').write_text(str(os.getpid())); time.sleep(60)\"]); "
-        "time.sleep(60)"
+    lock_file = work / "grandchild.lock"
+    (work / "grandchild.py").write_text(
+        "import os, pathlib, sys, time\n"
+        "_lock = None\n"
+        "if sys.platform != 'win32':\n"
+        "    import fcntl\n"
+        "    _lock = open('grandchild.lock', 'w', encoding='utf-8')\n"
+        "    fcntl.flock(_lock.fileno(), fcntl.LOCK_EX)\n"
+        "pathlib.Path('grandchild.pid').write_text(str(os.getpid()), encoding='utf-8')\n"
+        "time.sleep(60)\n",
+        encoding="utf-8",
     )
-    script = [use("Bash", {"command": _py_cmd(parent_script), "timeout": 2}), say("TREE_KILLED")]
+    (work / "parent.py").write_text(
+        "import subprocess, sys, time\n"
+        "subprocess.Popen([sys.executable, 'grandchild.py'], close_fds=True)\n"
+        "time.sleep(60)\n",
+        encoding="utf-8",
+    )
+    cmd = f'"{Path(sys.executable).as_posix()}" parent.py'
+    script = [use("Bash", {"command": cmd, "timeout": 2}), say("TREE_KILLED")]
     with ScriptedModelServer(script) as server:
         res = run_penna(work, server, "kill grandchild tree", "--mode", "bypassPermissions", timeout=20.0)
     assert res.ok, res.describe()
     assert "timed out" in res.tool_results("Bash")[0]["content"].lower()
     assert pid_file.exists(), "grandchild never started"
     grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
-    # Give OS a short beat to reap the killed tree.
+    # Give OS a short beat to reap the killed tree. On POSIX under bwrap --unshare-pid,
+    # os.getpid() is namespace-local, so verify via kernel-released flock on the shared workspace inode.
     deadline = time.monotonic() + 3.0
-    while _pid_alive(grandchild_pid) and time.monotonic() < deadline:
-        time.sleep(0.1)
-    assert not _pid_alive(grandchild_pid), f"Grandchild PID {grandchild_pid} leaked alive after Bash timeout!"
+    if sys.platform == "win32":
+        while _pid_alive(grandchild_pid) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert not _pid_alive(grandchild_pid), f"Grandchild PID {grandchild_pid} leaked alive after Bash timeout!"
+    else:
+        while _lock_held(lock_file) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert not _lock_held(lock_file), f"Grandchild PID {grandchild_pid} leaked alive after Bash timeout!"
 
 
 def test_bash_foreground_lingering_descendant_stopped_without_hanging(tmp_path: Path):
     work = tmp_path / "work"
     work.mkdir()
     pid_file = work / "lingering.pid"
-    # Parent spawns a background sleeper inheriting stdout pipe, then parent exits immediately.
-    cmd = _py_cmd(
-        "import subprocess, sys; "
-        "subprocess.Popen([sys.executable, '-c', "
-        "\"import pathlib, os, time; pathlib.Path('lingering.pid').write_text(str(os.getpid())); time.sleep(60)\"]); "
-        "print('PARENT_DONE', flush=True)"
+    lock_file = work / "lingering.lock"
+    (work / "lingering_child.py").write_text(
+        "import os, pathlib, sys, time\n"
+        "_lock = None\n"
+        "if sys.platform != 'win32':\n"
+        "    import fcntl\n"
+        "    _lock = open('lingering.lock', 'w', encoding='utf-8')\n"
+        "    fcntl.flock(_lock.fileno(), fcntl.LOCK_EX)\n"
+        "pathlib.Path('lingering.pid').write_text(str(os.getpid()), encoding='utf-8')\n"
+        "time.sleep(60)\n",
+        encoding="utf-8",
     )
+    (work / "lingering_parent.py").write_text(
+        "import subprocess, sys\n"
+        "subprocess.Popen([sys.executable, 'lingering_child.py'], close_fds=True)\n"
+        "print('PARENT_DONE', flush=True)\n",
+        encoding="utf-8",
+    )
+    # Parent spawns a background sleeper inheriting stdout pipe, then parent exits immediately.
+    cmd = f'"{Path(sys.executable).as_posix()}" lingering_parent.py'
     script = [use("Bash", {"command": cmd, "timeout": 10}), say("LINGERING_STOPPED")]
     t0 = time.perf_counter()
     with ScriptedModelServer(script) as server:
@@ -749,9 +794,14 @@ def test_bash_foreground_lingering_descendant_stopped_without_hanging(tmp_path: 
     if pid_file.exists():
         gpid = int(pid_file.read_text(encoding="utf-8").strip())
         deadline = time.monotonic() + 3.0
-        while _pid_alive(gpid) and time.monotonic() < deadline:
-            time.sleep(0.1)
-        assert not _pid_alive(gpid), f"Lingering descendant PID {gpid} survived foreground Bash end!"
+        if sys.platform == "win32":
+            while _pid_alive(gpid) and time.monotonic() < deadline:
+                time.sleep(0.1)
+            assert not _pid_alive(gpid), f"Lingering descendant PID {gpid} survived foreground Bash end!"
+        else:
+            while _lock_held(lock_file) and time.monotonic() < deadline:
+                time.sleep(0.1)
+            assert not _lock_held(lock_file), f"Lingering descendant PID {gpid} survived foreground Bash end!"
 
 
 @pytest.mark.parametrize("bad_cmd", [

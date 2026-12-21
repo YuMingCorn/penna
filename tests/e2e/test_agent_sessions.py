@@ -60,17 +60,36 @@ def test_a_memory_the_model_writes_in_one_run_is_in_the_system_prompt_of_the_nex
     note = ("---\nname: favourite colour\ndescription: The user's favourite colour is teal\ntype: user\n---\n"
             "The user's favourite colour is teal.\n")
     save = use("Write", {"file_path": str(memory / "user_colour.md"), "content": note})
+    update_index = use(
+        "Write",
+        {
+            "file_path": str(memory / "MEMORY.md"),
+            "content": "- [favourite colour](user_colour.md) — The user's favourite colour is teal\n",
+        },
+    )
 
-    first, server = run_script(work, [save, say("Saved to memory.")], "Remember that my favourite colour is teal.",
-                               "--mode", "acceptEdits", "--allow-memory-write", env=env)
+    first, server = run_script(
+        work,
+        [save, update_index, say("Saved to memory.")],
+        "Remember that my favourite colour is teal.",
+        "--mode", "acceptEdits", "--allow-memory-write", env=env,
+    )
     assert first.ok, first.describe()
-    assert (memory / "user_colour.md").read_text(encoding="utf-8") == note
+    saved = (memory / "user_colour.md").read_text(encoding="utf-8")
+    assert re.search(r"^modified:\s*\d{4}-\d{2}-\d{2}$", saved, re.M)
+    assert re.sub(r"^modified:\s*\d{4}-\d{2}-\d{2}\n", "", saved, flags=re.M) == note
     assert str(memory) in message_text(server.requests[0].messages[0])          # the model was told where memory lives
     assert "favourite colour" not in message_text(server.requests[0].messages[0])     # and there was nothing yet
 
-    second, server = run_script(work, [say("Your favourite colour is teal.")], "What is my favourite colour?", env=env)
+    # ADR 0027: default memory_recall="auto" resolves to "llm" on the default 2-slot ScriptedModelServer.
+    second, server = run_script(
+        work,
+        [say('{"selected": [0]}'), say("Your favourite colour is teal.")],
+        "What is my favourite colour?",
+        env=env,
+    )
     assert second.ok, second.describe()
-    system = message_text(server.requests[0].messages[0])
+    system = message_text(server.requests[-1].messages[0])
     assert "[favourite colour](user_colour.md)" in system and "The user's favourite colour is teal" in system
 
 

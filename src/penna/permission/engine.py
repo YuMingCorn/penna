@@ -1205,7 +1205,7 @@ class PermissionEngine:
 
     @staticmethod
     def hidden_in_plan(tool: Tool) -> bool:
-        """Mask strictly mutating tools from the model schema in plan mode (ADR 0015)."""
+        """Mask strictly mutating tools from the model schema in plan mode (ADR 0002)."""
         return not tool.read_only and tool.read_only_fn is None and tool.kind != "bash" and not tool.needs_user
 
     def _any(self, at: CheckScope, rules: list[Rule], tool: Tool, args: dict[str, Any]) -> Rule | None:
@@ -1389,9 +1389,13 @@ class PermissionEngine:
                 return Decision("deny", "不能刪除記憶資料夾本身", "memory")
             if _protected_parts(parts) or _is_key_file(parts) or is_secret_env_name(parts[-1]):
                 return Decision("deny", "不能刪除受保護或金鑰檔案", "memory")
+            if str(store.scope) != "project":
+                return Decision("ask", "非專案範圍記憶：需人工確認", "memory")
             return Decision("allow", "自動記憶資料夾", "memory")
         if _protected_parts(parts) or _is_key_file(parts) or (parts and is_secret_env_name(parts[-1])):
             return None
+        if str(store.scope) != "project" and tool.kind == "edit":
+            return Decision("ask", "非專案範圍記憶：需人工確認", "memory")
         return Decision("allow", "自動記憶資料夾", "memory")
 
     def _reads_trace_output(self, at: CheckScope, tool: Tool, args: dict[str, Any]) -> bool:

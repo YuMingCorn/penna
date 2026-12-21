@@ -360,7 +360,10 @@ class MCPClient(_MCPBaseClient):
         await _drain_after_kill(proc)
 
     def terminate_sync(self) -> None:
-        proc = self._proc
+        tree, proc = self._tree, self._proc
+        if tree is not None:
+            tree.kill()
+            return
         if proc is not None and proc.returncode is None:
             try:
                 proc.kill()
