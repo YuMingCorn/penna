@@ -186,9 +186,84 @@ class SubagentTimeline:
         self._final_result = ""
         self._error = ""
         self._active_thinking_id: str | None = None
+        self._active_thinking_idx: int | None = None
         self._active_thinking_started: float | None = None
+        self._active_thinking_chunks: list[str] = []
+        self._active_thinking_chars = 0
+        self._active_thinking_duration = 0.0
+        self._active_thinking_joined_len = 0
+        self._active_thinking_dirty = False
         self._active_text_id: str | None = None
+        self._active_text_idx: int | None = None
+        self._active_text_chunks: list[str] = []
+        self._active_text_joined_len = 0
+        self._active_text_dirty = False
         self._attempt_stream_ids: list[str] = []
+
+    def _clear_active_thinking(self) -> None:
+        self._active_thinking_id = None
+        self._active_thinking_idx = None
+        self._active_thinking_started = None
+        self._active_thinking_chunks.clear()
+        self._active_thinking_chars = 0
+        self._active_thinking_duration = 0.0
+        self._active_thinking_joined_len = 0
+        self._active_thinking_dirty = False
+
+    def _clear_active_text(self) -> None:
+        self._active_text_id = None
+        self._active_text_idx = None
+        self._active_text_chunks.clear()
+        self._active_text_joined_len = 0
+        self._active_text_dirty = False
+
+    def _resolve_active_index(self, item_id: str | None, cached_idx: int | None) -> int | None:
+        if item_id is None:
+            return None
+        if cached_idx is not None and 0 <= cached_idx < len(self._items) and self._items[cached_idx].id == item_id:
+            return cached_idx
+        return self._find_index(item_id)
+
+    def _materialize_active_thinking(self) -> None:
+        if not self._active_thinking_dirty or self._active_thinking_id is None:
+            return
+        idx = self._resolve_active_index(self._active_thinking_id, self._active_thinking_idx)
+        if idx is None:
+            self._clear_active_thinking()
+            return
+        self._active_thinking_idx = idx
+        cur = self._items[idx]
+        if not isinstance(cur, ThinkingItem) or cur.done:
+            self._clear_active_thinking()
+            return
+        chunk_count = len(self._active_thinking_chunks)
+        text = "".join(self._active_thinking_chunks) if self._active_thinking_joined_len != chunk_count else cur.text
+        self._items[idx] = replace(
+            cur,
+            text=text,
+            chars=self._active_thinking_chars,
+            duration_s=self._active_thinking_duration,
+        )
+        self._active_thinking_joined_len = chunk_count
+        self._active_thinking_dirty = False
+
+    def _materialize_active_text(self) -> None:
+        if not self._active_text_dirty or self._active_text_id is None:
+            return
+        idx = self._resolve_active_index(self._active_text_id, self._active_text_idx)
+        if idx is None:
+            self._clear_active_text()
+            return
+        self._active_text_idx = idx
+        cur = self._items[idx]
+        if not isinstance(cur, TextItem) or cur.done:
+            self._clear_active_text()
+            return
+        chunk_count = len(self._active_text_chunks)
+        text = "".join(self._active_text_chunks) if self._active_text_joined_len != chunk_count else cur.text
+        self._items[idx] = replace(cur, text=text)
+        self._active_text_joined_len = chunk_count
+        self._active_text_dirty = False
 
     def _next_id(self, prefix: str) -> str:
         self._seq += 1
@@ -203,28 +278,39 @@ class SubagentTimeline:
         return None
 
     def _finalize_thinking(self) -> bool:
-        idx = self._find_index(self._active_thinking_id)
+        if self._active_thinking_id is None:
+            return False
+        idx = self._resolve_active_index(self._active_thinking_id, self._active_thinking_idx)
         started = self._active_thinking_started
-        self._active_thinking_id = None
-        self._active_thinking_started = None
+        chars = self._active_thinking_chars
+        duration = self._active_thinking_duration
+        need_join = self._active_thinking_joined_len != len(self._active_thinking_chunks)
+        chunks = list(self._active_thinking_chunks) if need_join else []
+        self._clear_active_thinking()
         if idx is None:
             return False
         cur = self._items[idx]
         if not isinstance(cur, ThinkingItem) or cur.done:
             return False
-        dur = max(cur.duration_s, max(0.0, self._clock() - started) if started is not None else 0.0)
-        self._items[idx] = replace(cur, done=True, duration_s=dur)
+        text = "".join(chunks) if need_join else cur.text
+        dur = max(duration, max(0.0, self._clock() - started) if started is not None else 0.0)
+        self._items[idx] = replace(cur, text=text, chars=chars, done=True, duration_s=dur)
         return True
 
     def _finalize_text(self) -> bool:
-        idx = self._find_index(self._active_text_id)
-        self._active_text_id = None
+        if self._active_text_id is None:
+            return False
+        idx = self._resolve_active_index(self._active_text_id, self._active_text_idx)
+        need_join = self._active_text_joined_len != len(self._active_text_chunks)
+        chunks = list(self._active_text_chunks) if need_join else []
+        self._clear_active_text()
         if idx is None:
             return False
         cur = self._items[idx]
         if not isinstance(cur, TextItem) or cur.done:
             return False
-        self._items[idx] = replace(cur, done=True)
+        text = "".join(chunks) if need_join else cur.text
+        self._items[idx] = replace(cur, text=text, done=True)
         return True
 
     def _finalize_open(self) -> bool:
@@ -241,54 +327,72 @@ class SubagentTimeline:
             self._dropped_count += overflow
             dropped_ids = {d.id for d in dropped}
             if self._active_thinking_id in dropped_ids:
-                self._active_thinking_id = None
-                self._active_thinking_started = None
+                self._clear_active_thinking()
+            elif self._active_thinking_idx is not None:
+                self._active_thinking_idx -= overflow
             if self._active_text_id in dropped_ids:
-                self._active_text_id = None
+                self._clear_active_text()
+            elif self._active_text_idx is not None:
+                self._active_text_idx -= overflow
             if self._attempt_stream_ids:
                 self._attempt_stream_ids = [sid for sid in self._attempt_stream_ids if sid not in dropped_ids]
 
     def _handle_thinking_delta(self, e: ev.ThinkingDelta) -> bool:
         now = self._clock()
         self._finalize_text()
-        idx = self._find_index(self._active_thinking_id)
-        if idx is not None:
-            cur = self._items[idx]
-            if isinstance(cur, ThinkingItem) and not cur.done:
-                started = self._active_thinking_started if self._active_thinking_started is not None else now
-                text = cur.text + (e.text or "")
-                self._items[idx] = replace(
-                    cur,
-                    text=text,
-                    chars=cur.chars + len(e.text or ""),
-                    duration_s=max(0.0, now - started),
-                )
-                return True
+        if self._active_thinking_id is not None:
+            idx = self._resolve_active_index(self._active_thinking_id, self._active_thinking_idx)
+            if idx is not None:
+                self._active_thinking_idx = idx
+                cur = self._items[idx]
+                if isinstance(cur, ThinkingItem) and not cur.done:
+                    started = self._active_thinking_started if self._active_thinking_started is not None else now
+                    chunk = e.text or ""
+                    if chunk:
+                        self._active_thinking_chunks.append(chunk)
+                        self._active_thinking_chars += len(chunk)
+                    self._active_thinking_duration = max(0.0, now - started)
+                    self._active_thinking_dirty = True
+                    return True
         if not e.text and not e.omitted:
             return False
+        chunk = e.text or ""
         item_id = self._next_id("think")
         self._active_thinking_id = item_id
         self._active_thinking_started = now
+        self._active_thinking_chunks = [chunk] if chunk else []
+        self._active_thinking_chars = len(chunk)
+        self._active_thinking_duration = 0.0
+        self._active_thinking_joined_len = len(self._active_thinking_chunks)
+        self._active_thinking_dirty = False
         self._attempt_stream_ids.append(item_id)
         self._append_and_trim(
-            ThinkingItem(id=item_id, text=e.text or "", chars=len(e.text or ""), done=False, duration_s=0.0)
+            ThinkingItem(id=item_id, text=chunk, chars=len(chunk), done=False, duration_s=0.0)
         )
+        self._active_thinking_idx = len(self._items) - 1
         return True
 
     def _handle_text_delta(self, e: ev.TextDelta) -> bool:
         if not e.text:
             return False
         self._finalize_thinking()
-        idx = self._find_index(self._active_text_id)
-        if idx is not None:
-            cur = self._items[idx]
-            if isinstance(cur, TextItem) and not cur.done:
-                self._items[idx] = replace(cur, text=cur.text + e.text)
-                return True
+        if self._active_text_id is not None:
+            idx = self._resolve_active_index(self._active_text_id, self._active_text_idx)
+            if idx is not None:
+                self._active_text_idx = idx
+                cur = self._items[idx]
+                if isinstance(cur, TextItem) and not cur.done:
+                    self._active_text_chunks.append(e.text)
+                    self._active_text_dirty = True
+                    return True
         item_id = self._next_id("text")
         self._active_text_id = item_id
+        self._active_text_chunks = [e.text]
+        self._active_text_joined_len = 1
+        self._active_text_dirty = False
         self._attempt_stream_ids.append(item_id)
         self._append_and_trim(TextItem(id=item_id, text=e.text, done=False))
+        self._active_text_idx = len(self._items) - 1
         return True
 
     def _handle_stream_restart(self) -> bool:
@@ -303,9 +407,8 @@ class SubagentTimeline:
             self._items = [it for it in self._items if it.id not in drop_ids]
             changed = len(self._items) != before
         self._attempt_stream_ids.clear()
-        self._active_thinking_id = None
-        self._active_thinking_started = None
-        self._active_text_id = None
+        self._clear_active_thinking()
+        self._clear_active_text()
         return changed
 
     def _handle_tool_call(self, e: ev.ToolCall) -> bool:
@@ -514,6 +617,8 @@ class SubagentTimeline:
 
     def snapshot(self) -> TimelineSnapshot:
         with self._lock:
+            self._materialize_active_thinking()
+            self._materialize_active_text()
             return TimelineSnapshot(
                 items=tuple(self._items),
                 version=self._version,

@@ -3,7 +3,7 @@
 
 # Penna Codebase Map
 
-Static navigation index for `src/penna/` (190 Python files, 82,919 lines, 11 subpackages). All module paths below are relative to `src/penna/`.
+Static navigation index for `src/penna/` (190 Python files, 83,126 lines, 11 subpackages). All module paths below are relative to `src/penna/`.
 Full signatures, imported-by and tested-by live in `docs/codemap/<subpkg>.md`; signatures there are abbreviated with `...` and long name lists end with `(+N more)`.
 Visual architecture suites: `docs/diagrams/penna/index.html` and `docs/diagrams/guardrails/index.html`.
 
@@ -15,15 +15,15 @@ Enforced acyclic DAG (`scripts/guard.py` + `tests/test_architecture_layers.py`):
 | --- | ---: | ---: | --- | --- | --- |
 | [`config/`](docs/codemap/config.md) | 8 | 1,203 | (none) | (none) | Constants, defaults, layered setting specs, permission modes, env boundary |
 | [`utils/`](docs/codemap/utils.md) | 14 | 1,808 | `config` | `config` | Atomic I/O, file locks, secret redaction, path safety, typed runtime events |
-| [`runtime/`](docs/codemap/runtime.md) | 22 | 11,384 | `config`, `context`, `model`, `permission`, `sandbox`, `task`, `tools`, `trace`, `utils` | `config`, `context`, `model`, `permission`, `sandbox`, `task`, `tools`, `trace`, `utils` | Agent services container, TurnRunner loop, StreamingToolExecutor, LoopGuard, hooks, subagent runner |
+| [`runtime/`](docs/codemap/runtime.md) | 22 | 11,489 | `config`, `context`, `model`, `permission`, `sandbox`, `task`, `tools`, `trace`, `utils` | `config`, `context`, `model`, `permission`, `sandbox`, `task`, `tools`, `trace`, `utils` | Agent services container, TurnRunner loop, StreamingToolExecutor, LoopGuard, hooks, subagent runner |
 | [`model/`](docs/codemap/model.md) | 17 | 7,096 | `config`, `utils` | `config`, `utils` | OpenAI-compatible & native LLM clients, dialect negotiation, ModelPool, repetition & structured outputs |
 | [`context/`](docs/codemap/context.md) | 23 | 14,602 | `config`, `model`, `trace`, `utils` | `config`, `model`, `trace`, `utils` | Append-only Session WAL, ProjectContext, skills/plugins, scoped memory, prompt prefix & compaction |
 | [`permission/`](docs/codemap/permission.md) | 5 | 3,182 | `config`, `context`, `model`, `sandbox`, `tools`, `utils` | `config`, `context`, `model`, `sandbox`, `tools`, `utils` | Deterministic 6-mode PermissionEngine, Bash lexical policy, trust gate, Git checkpoints |
 | [`task/`](docs/codemap/task.md) | 4 | 1,046 | `config`, `utils` | `config`, `utils` | File-locked session Task DAG store, background runner, and Git worktree isolation |
-| [`tools/`](docs/codemap/tools.md) | 23 | 7,837 | `config`, `context`, `sandbox`, `task`, `utils` | `config`, `context`, `sandbox`, `task`, `utils` | ToolRegistry, built-in file/bash/web/symbol/browser tools, and modern MCP client |
-| [`trace/`](docs/codemap/trace.md) | 6 | 3,313 | `config`, `model`, `utils` | `config`, `model`, `utils` | Lossless execution trace recorder, observability log, cache diagnostics, SFT/ATIF export |
+| [`tools/`](docs/codemap/tools.md) | 23 | 7,927 | `config`, `context`, `sandbox`, `task`, `utils` | `config`, `context`, `sandbox`, `task`, `utils` | ToolRegistry, built-in file/bash/web/symbol/browser tools, and modern MCP client |
+| [`trace/`](docs/codemap/trace.md) | 6 | 3,320 | `config`, `model`, `utils` | `config`, `model`, `utils` | Lossless execution trace recorder, observability log, cache diagnostics, SFT/ATIF export |
 | [`sandbox/`](docs/codemap/sandbox.md) | 3 | 1,331 | `utils` | `config`, `utils` | OS sandboxing backends (Job Object/bwrap/seatbelt/Docker/WSL) and allowlist proxy |
-| [`cli/`](docs/codemap/cli.md) | 63 | 30,100 | `config`, `context`, `model`, `permission`, `runtime`, `sandbox`, `task`, `tools`, `trace`, `utils` | `config`, `context`, `model`, `permission`, `runtime`, `sandbox`, `task`, `tools`, `trace`, `utils` | Lazy-boot CLI entrypoint, fullscreen prompt_toolkit TUI, renderers, panels, slash commands, trace CLI, ACP |
+| [`cli/`](docs/codemap/cli.md) | 63 | 30,105 | `config`, `context`, `model`, `permission`, `runtime`, `sandbox`, `task`, `tools`, `trace`, `utils` | `config`, `context`, `model`, `permission`, `runtime`, `sandbox`, `task`, `tools`, `trace`, `utils` | Lazy-boot CLI entrypoint, fullscreen prompt_toolkit TUI, renderers, panels, slash commands, trace CLI, ACP |
 
 ## 2. Business Capability & Feature Quick-Find
 
@@ -121,7 +121,7 @@ Enforced acyclic DAG (`scripts/guard.py` + `tests/test_architecture_layers.py`):
 - `runtime/subagent/registry.py` (398L): Subagent registry feeding live panel snapshots of status, duration, and tokens.
 - `runtime/subagent/runner.py` (1249L) — `__all__` `ASK_NOTE`, `EXCLUDED_TOOLS`, `NO_ASK_NOTE`, `PARENT_MODE_WINS`, `SUBAGENT_PROMPT`, `TRUE_STRINGS`, `CanUseTool`, `Forward` (+9 more)
 - `runtime/subagent/slots.py` (135L)
-- `runtime/subagent/transcript.py` (537L): Runtime-agnostic structured timeline for subagent transcripts. — `__all__` `MAX_TIMELINE_ITEMS`, `NestedAgentItem`, `NoticeItem`, `SubagentTimeline`, `TextItem`, `ThinkingItem`, `TimelineItem`, `TimelineSnapshot` (+1 more)
+- `runtime/subagent/transcript.py` (642L): Runtime-agnostic structured timeline for subagent transcripts. — `__all__` `MAX_TIMELINE_ITEMS`, `NestedAgentItem`, `NoticeItem`, `SubagentTimeline`, `TextItem`, `ThinkingItem`, `TimelineItem`, `TimelineSnapshot` (+1 more)
 - `runtime/usage.py` (135L)
 
 ### `model/` (17 files) — [detail](docs/codemap/model.md)
@@ -190,7 +190,7 @@ Enforced acyclic DAG (`scripts/guard.py` + `tests/test_architecture_layers.py`):
 - `tools/__init__.py` (38L) — `__all__` `Tool`, `ToolContext`, `ToolOutput`, `ToolRegistry`, `default_tools`, `tool_search_tool`
 - `tools/ask_user.py` (172L)
 - `tools/base.py` (411L)
-- `tools/bash.py` (632L)
+- `tools/bash.py` (722L)
 - `tools/browser.py` (257L) — Protocols `BrowserBackend`
 - `tools/documents.py` (471L)
 - `tools/files/__init__.py` (110L) — `__all__` `AGENT_RECORD_DIRS`, `DOCUMENT_WRITER_HINTS`, `EOL_SAMPLE_BYTES`, `GREP_MODES`, `PRUNE_DIRS`, `QUOTE_FOLD`, `READ_DEDUP_PREFIX`, `READ_FOOTER_RESERVE` (+9 more)
@@ -218,7 +218,7 @@ Enforced acyclic DAG (`scripts/guard.py` + `tests/test_architecture_layers.py`):
 - `trace/diagnostics.py` (1358L): Offline diagnostics, prompt-cache attribution, A/B diffing, and static HTML projection for Execution Trace v2.
 - `trace/export.py` (726L): Trace export to SFT chat JSONL and Harbor ATIF v2.0 training datasets.
 - `trace/observability.py` (274L): Five-pillar observability log (lifecycle, path, dataflow, resource, error).
-- `trace/recorder.py` (841L): Lossless execution trace recorder for rg/jq post-mortem inspection.
+- `trace/recorder.py` (848L): Lossless execution trace recorder for rg/jq post-mortem inspection.
 
 ### `sandbox/` (3 files) — [detail](docs/codemap/sandbox.md)
 
@@ -279,7 +279,7 @@ Enforced acyclic DAG (`scripts/guard.py` + `tests/test_architecture_layers.py`):
 - `cli/screen/controls.py` (260L): UI controls, Question/UiContext models, and hint/completion constants.
 - `cli/screen/fullscreen.py` (1753L): FullScreen prompt_toolkit application controller for Penna CLI.
 - `cli/screen/overlays.py` (386L): Stateless overlay, fragment, paste, clipboard, and completion helpers for FullScreen.
-- `cli/screen/transcript.py` (444L): Transcript buffer, fragment wrapping/formatting helpers, and TranscriptSink.
+- `cli/screen/transcript.py` (449L): Transcript buffer, fragment wrapping/formatting helpers, and TranscriptSink.
 - `cli/shell_escape.py` (365L)
 - `cli/slider.py` (205L): Shared discrete Stepped Slider and Stepper primitives for TUI panels (ADR 0007, ADR 0004).
 - `cli/spinner.py` (114L): Customizable thinking visuals, spinner presets, width-safe frame validation, and text shimmer.

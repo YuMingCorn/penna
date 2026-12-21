@@ -142,7 +142,7 @@ Subagent registry feeding live panel snapshots of status, duration, and tokens.
 - Functions: `effective_max_background_tasks(pool: Any, configured_limit: int, *, explicit: bool) -> int` (`:17`); `bg_limit_error(live: int, limit: int) -> ToolOutput` (`:65`); `make_endpoint_slot_helpers(parent: Agent, child_ep: Any, reservation: Any, *, shared_with_lead: bool...) -> tuple[Callable[..., bool], Ca...` (`:75`)
 - Imported by: `runtime/agent/agent.py`, `runtime/subagent/policy.py`, `runtime/subagent/runner.py`
 
-## `src/penna/runtime/subagent/transcript.py` (537L)
+## `src/penna/runtime/subagent/transcript.py` (642L)
 
 Runtime-agnostic structured timeline for subagent transcripts.
 

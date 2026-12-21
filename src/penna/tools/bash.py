@@ -63,7 +63,6 @@ class Job:
     agent: str
     proc: asyncio.subprocess.Process
     tree: ProcessTree | SandboxedProcessTree
-    output: str = ""
     read_pos: int = 0
     unseen_dropped: int = 0
     done: bool = False
@@ -73,15 +72,107 @@ class Job:
     monitor: Monitor | None = None
     started_at: float = field(default_factory=time.time)
     finished_at: float | None = None
+    _chunks: deque[str] = field(default_factory=deque, init=False, repr=False, compare=False)
+    _output_len: int = field(default=0, init=False, repr=False, compare=False)
+    _joined_cache: str | None = field(default=None, init=False, repr=False, compare=False)
+
+    @property
+    def output(self) -> str:
+        if not self._chunks:
+            return ""
+        if len(self._chunks) == 1:
+            return self._chunks[0]
+        if self._joined_cache is None:
+            self._joined_cache = "".join(self._chunks)
+        return self._joined_cache
+
+    @output.setter
+    def output(self, value: str) -> None:
+        self._chunks = deque((value,)) if value else deque()
+        self._output_len = len(value)
+        self._joined_cache = None
 
     def append_output(self, text: str) -> None:
-        self.output += text
-        if len(self.output) <= 2 * JOB_OUTPUT_LIMIT:
+        if not text:
             return
-        cut = len(self.output) - JOB_OUTPUT_LIMIT
+        self._chunks.append(text)
+        self._output_len += len(text)
+        self._joined_cache = None
+        if self._output_len <= 2 * JOB_OUTPUT_LIMIT:
+            return
+        cut = self._output_len - JOB_OUTPUT_LIMIT
         self.unseen_dropped += max(0, cut - self.read_pos)
-        self.output = self.output[cut:]
         self.read_pos = max(0, self.read_pos - cut)
+        while cut and self._chunks:
+            head = self._chunks[0]
+            if len(head) <= cut:
+                self._chunks.popleft()
+                cut -= len(head)
+                self._output_len -= len(head)
+            else:
+                self._chunks[0] = head[cut:]
+                self._output_len -= cut
+                cut = 0
+
+    def tail(self, max_chars: int) -> str:
+        if max_chars <= 0 or not self._chunks:
+            return ""
+        if self._output_len <= max_chars:
+            return self.output
+        parts: list[str] = []
+        need = max_chars
+        for chunk in reversed(self._chunks):
+            if len(chunk) >= need:
+                parts.append(chunk[-need:])
+                break
+            parts.append(chunk)
+            need -= len(chunk)
+        parts.reverse()
+        return "".join(parts)
+
+    def tail_lines(self, limit: int) -> tuple[str, ...]:
+        if limit <= 0 or not self._chunks:
+            return ()
+        parts: list[str] = []
+        breaks = 0
+        next_starts_lf = False
+        threshold = limit + 2
+        for chunk in reversed(self._chunks):
+            parts.append(chunk)
+            c_breaks = chunk.count("\n") + chunk.count("\r") - chunk.count("\r\n")
+            if next_starts_lf and chunk.endswith("\r"):
+                c_breaks -= 1
+            next_starts_lf = chunk.startswith("\n")
+            breaks += c_breaks
+            if breaks >= threshold:
+                joined = "".join(reversed(parts))
+                lines = joined.splitlines()
+                if len(lines) > limit + 1:
+                    return tuple(lines[-limit:])
+                threshold = breaks + (limit + 2)
+        return tuple("".join(reversed(parts)).splitlines()[-limit:])
+
+    def read_new(self) -> str:
+        pos = self.read_pos
+        total = self._output_len
+        self.read_pos = total
+        if pos >= total or not self._chunks:
+            return ""
+        if pos == 0:
+            return self.output
+        if self._joined_cache is not None:
+            return self._joined_cache[pos:]
+        if pos > total // 2:
+            return self.tail(total - pos)
+        parts: list[str] = []
+        skip = pos
+        for chunk in self._chunks:
+            if skip >= len(chunk):
+                skip -= len(chunk)
+                continue
+            parts.append(chunk[skip:] if skip else chunk)
+            skip = 0
+        return parts[0] if len(parts) == 1 else "".join(parts)
 
 
 @dataclass(frozen=True)
@@ -296,7 +387,7 @@ class JobManager:
     def _final_notice(self, job: Job) -> JobNotice:
         m = job.monitor
         if m is None:
-            return JobNotice(job.id, job.command, job.proc.returncode, job.agent, job.output[-2000:])
+            return JobNotice(job.id, job.command, job.proc.returncode, job.agent, job.tail(2000))
         n = f"{m.events} event{'' if m.events == 1 else 's'}"
         if m.stop_reason == "timeout":
             status = f"stopped: it timed out after {m.timeout_s:g}s ({n}). Start it again if you still need it."
@@ -378,7 +469,7 @@ class JobManager:
         job = self.jobs.get(job_id)
         if job is None:
             return None
-        lines = tuple(job.output.splitlines()[-tail_lines:]) if tail_lines > 0 and job.output else ()
+        lines = job.tail_lines(tail_lines)
         return JobSnapshot(
             job_id=job.id,
             command=job.command,
@@ -418,8 +509,7 @@ class JobManager:
         job = self.jobs.get(job_id)
         if not job:
             return f"Error: no background job {job_id}"
-        new = job.output[job.read_pos:]
-        job.read_pos = len(job.output)
+        new = job.read_new()
         dropped, job.unseen_dropped = job.unseen_dropped, 0
         status = f"exited with code {job.proc.returncode}" if job.done else "running"
         body = new.strip() or "(no new output)"
@@ -505,7 +595,7 @@ async def _monitor(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
         if job is None:
             return ToolOutput(f"Error: no background shell job {job_id}", True)
         if job.done:
-            tail = job.output[-2000:].strip() or "(no output)"
+            tail = job.tail(2000).strip() or "(no output)"
             return ToolOutput(f"Background shell job {job_id} already exited with code {job.proc.returncode}.\n"
                               f"Recent output:\n{tail}")
         try:

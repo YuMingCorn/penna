@@ -128,14 +128,14 @@ def ansi_fragments(text: str) -> Fragments:
             for style, run in groupby(to_formatted_text(ANSI(text)), key=itemgetter(0))]
 
 
+def _coalesce_fragments(frags: Fragments) -> Fragments:
+    return [(style, "".join(text for _, text in run))
+            for style, run in groupby(frags, key=itemgetter(0))]
+
+
 def join_fragments(row: Fragments, pending: Fragments) -> Fragments:
-    out = list(row)
-    for style, text in pending:
-        if out and out[-1][0] == style:
-            out[-1] = (style, out[-1][1] + text)
-        else:
-            out.append((style, text))
-    return out
+    return [(style, "".join(text for _, text in run))
+            for style, run in groupby(chain(row, pending), key=itemgetter(0))]
 
 
 class Transcript:
@@ -150,6 +150,7 @@ class Transcript:
         self.open_raw: list[str] = []
         self.open_rows: list[Fragments] = [[]]
         self.open_width = self.width
+        self._open_dirty = False
         self.base = 0
         self.dropped = 0            # 超過 max_lines 被裁掉的行數：捲到最上面與離開時重印的最前面各有一行「已略過前 N 行」
         self.anchor: tuple[int, int] | None = None
@@ -159,27 +160,18 @@ class Transcript:
         text = text.replace("\r\n", "\n").replace("\r", "")
         if not text:
             return
-        carried = bool(self.open)
-        pending: Fragments = []
         parsed = [(raw, ansi_fragments(raw) if _ESCAPES.search(raw) else ((("", raw),))) if raw else (raw, ())
                   for raw in split_raw_lines(text)]
         for i, (raw, frags) in enumerate(parsed):
             if i:
-                self._close(pending if carried else None)
-                carried, pending = False, []
+                self._close()
             if not raw:
                 continue
             self.open_raw.append(raw)
             for style, part in frags:
-                if not part:
-                    continue
-                line = self.open
-                if line and line[-1][0] == style:
-                    line[-1] = (style, line[-1][1] + part)
-                else:
-                    line.append((style, part))
-                pending.append((style, part))
-        self._extend_open(pending)
+                if part:
+                    self.open.append((style, part))
+                    self._open_dirty = True
         self._trim()
 
     def _trim(self) -> None:
@@ -190,6 +182,15 @@ class Transcript:
             del self.wraps[:extra]
             self.base += extra
             self.dropped += extra
+            if self.blocks:
+                base = self.base
+                while self.blocks:
+                    first_key = next(iter(self.blocks))
+                    start, count = self.blocks[first_key]
+                    if start + count <= base:
+                        del self.blocks[first_key]
+                    else:
+                        break
             if self.anchor is not None and self.anchor[0] < self.base:
                 self.anchor = (self.base, 0)
                 self._settle()
@@ -204,7 +205,7 @@ class Transcript:
         old = self.blocks.get(key)
         if old is None:
             if self.open:
-                self._close(None)
+                self._close()
             self.open_raw = []
             self.blocks[key] = (self.base + len(self.lines), len(lines))
             self.lines.extend(lines)
@@ -244,6 +245,7 @@ class Transcript:
         self.raws.clear()
         self.wraps.clear()
         self.open, self.open_raw, self.open_rows, self.open_width = [], [], [[]], self.width
+        self._open_dirty = False
         self.blocks.clear()
         self.anchor = None
         self.dropped = 0
@@ -257,22 +259,27 @@ class Transcript:
         finally:
             self._settle()
 
-    def _extend_open(self, pending: Fragments) -> None:
-        if self.open_width != self.width:
-            self.open_rows = wrap_fragments(self.open, self.width) if self.open else [[]]
+    def _ensure_open_rows(self) -> list[Fragments]:
+        if self._open_dirty or self.open_width != self.width:
+            if self.open:
+                self.open_rows = wrap_fragments(_coalesce_fragments(self.open), self.width)
+            else:
+                self.open_rows = [[]]
             self.open_width = self.width
-        elif pending:
-            self.open_rows[-1:] = wrap_fragments(join_fragments(self.open_rows[-1], pending), self.width)
+            self._open_dirty = False
+        return self.open_rows
 
-    def _close(self, pending: Fragments | None) -> None:
-        rows = None
-        if pending is not None:
-            self._extend_open(pending)
-            rows = (self.width, tuple(tuple(r) for r in self.open_rows))
-        self.lines.append(tuple(self.open))
+    def _close(self) -> None:
+        rows = (
+            (self.width, tuple(tuple(r) for r in self.open_rows))
+            if not self._open_dirty and self.open_width == self.width and self.open
+            else None
+        )
+        self.lines.append(tuple(_coalesce_fragments(self.open)))
         self.raws.append("".join(self.open_raw))
         self.wraps.append(rows)
         self.open, self.open_raw, self.open_rows, self.open_width = [], [], [[]], self.width
+        self._open_dirty = False
 
     def _count(self) -> int:
         return len(self.lines) + (1 if self.open else 0)
@@ -284,9 +291,7 @@ class Transcript:
                 w = self.wraps[k] = (self.width,
                                      tuple(tuple(r) for r in wrap_fragments(self.lines[k], self.width)))
             return w[1]
-        if self.open_width != self.width:
-            self._extend_open([])
-        return self.open_rows
+        return self._ensure_open_rows()
 
     def _tail(self) -> tuple[list, int, int]:
         need, width, wraps = self.height, self.width, self.wraps
@@ -412,7 +417,7 @@ class Transcript:
     def logical_lines(self) -> list[Fragments]:
         out = [list(line) for line in self.lines]
         if self.open:
-            out.append(list(self.open))
+            out.append(_coalesce_fragments(self.open))
         return out
 
     def replay_text(self) -> str:

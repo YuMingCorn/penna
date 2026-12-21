@@ -723,6 +723,7 @@ async def trace_stream(trace: Trace, stream: AsyncIterator[Any], *, agent: str, 
     text: list[str] = []
     reasoning: list[str] = []
     calls: dict[int, dict[str, Any]] = {}
+    arg_parts: dict[int, list[str]] = {}
     usage: dict[str, int] = {}
     error = finish = ""
     non_cancel_error = False
@@ -734,11 +735,12 @@ async def trace_stream(trace: Trace, stream: AsyncIterator[Any], *, agent: str, 
             elif isinstance(e, ev.ThinkingDelta):
                 reasoning.append(e.text)
             elif isinstance(e, ev.ToolCallArgsDelta) and e.index in calls:
-                calls[e.index]["function"]["arguments"] += e.text
+                arg_parts[e.index].append(e.text)
             elif isinstance(e, ev.StreamRestart):
                 text.clear()
                 reasoning.clear()
                 calls.clear()
+                arg_parts.clear()
                 tool_calls, finish, restarts = 0, "", restarts + 1
             elif isinstance(e, ev.Usage):
                 usage = {"prompt_tokens": e.prompt_tokens, "completion_tokens": e.completion_tokens,
@@ -759,6 +761,7 @@ async def trace_stream(trace: Trace, stream: AsyncIterator[Any], *, agent: str, 
                     tool_calls += 1
                     calls[e.index] = {"id": e.id, "type": "function", "function": {"name": e.name, "arguments": ""},
                                       **({"extra_content": e.extra_content} if e.extra_content else {})}
+                    arg_parts[e.index] = []
             yield e
     except BaseException as e:
         error = scrub_error_text(f"{type(e).__name__}: {e}")
@@ -783,6 +786,10 @@ async def trace_stream(trace: Trace, stream: AsyncIterator[Any], *, agent: str, 
                 "response": "".join(text), "usage": usage, "error": error, "duration_s": duration})
         fields.update(sent)
         if not full_request:
+            for idx, call in calls.items():
+                parts = arg_parts.get(idx)
+                if parts:
+                    call["function"]["arguments"] = "".join(parts)
             fields["response_sha"] = trace.response(_response_message("".join(text), "".join(reasoning), calls))
         effective_tito = tito if tito is not None else (served.get("tito") if served else None)
         call_agent = str(fields.pop("agent", agent))
