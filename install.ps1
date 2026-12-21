@@ -1,4 +1,6 @@
 $ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 $Repo = if ($env:PENNA_REPO) { $env:PENNA_REPO } else { "YuMingCorn/penna" }
 $InstallDir = if ($env:PENNA_INSTALL_DIR) { $env:PENNA_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "Programs\penna" }
@@ -17,7 +19,14 @@ New-Item -ItemType Directory -Path $TmpDir -Force | Out-Null
 try {
     $ZipPath = Join-Path $TmpDir $Asset
     Write-Host "Downloading $Url ..."
-    Invoke-WebRequest -Uri $Url -OutFile $ZipPath -UseBasicParsing
+    if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
+        & curl.exe -fL --progress-bar $Url -o $ZipPath
+        if ($LASTEXITCODE -ne 0) {
+            throw "Download failed (curl.exe exited with code $LASTEXITCODE)"
+        }
+    } else {
+        Invoke-WebRequest -Uri $Url -OutFile $ZipPath -UseBasicParsing
+    }
 
     Expand-Archive -Path $ZipPath -DestinationPath $TmpDir -Force
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
