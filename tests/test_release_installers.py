@@ -1,0 +1,351 @@
+"""Regression tests for release installers, PyInstaller spec, and release workflow."""
+
+from __future__ import annotations
+
+import ast
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tomllib
+import zipfile
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+INSTALL_PS1 = ROOT / "install.ps1"
+INSTALL_SH = ROOT / "install.sh"
+PENNA_SPEC = ROOT / "packaging" / "penna.spec"
+PENNA_ENTRY = ROOT / "packaging" / "penna_entry.py"
+PYPROJECT = ROOT / "pyproject.toml"
+RELEASE_YML = ROOT / ".github" / "workflows" / "release.yml"
+
+
+def _find_powershell() -> str | None:
+    for candidate in ("powershell.exe", "pwsh"):
+        found = shutil.which(candidate)
+        if found:
+            return found
+    win_ps = Path(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
+    return str(win_ps) if win_ps.is_file() else None
+
+
+def _find_posix_sh() -> str | None:
+    if os.name == "nt":
+        for candidate in (
+            Path(r"C:\Program Files\Git\bin\sh.exe"),
+            Path(r"C:\Program Files\Git\usr\bin\sh.exe"),
+        ):
+            if candidate.is_file():
+                return str(candidate)
+        return None
+    return shutil.which("sh")
+
+
+def _run_ps(ps_exe: str, script: str, *, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [ps_exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+        env=env,
+        check=False,
+    )
+
+
+def test_install_ps1_is_ascii_and_isolated() -> None:
+    raw = INSTALL_PS1.read_bytes()
+    # Non-ASCII bytes break Windows PowerShell 5.1 when read without a UTF-8 BOM.
+    raw.decode("ascii")
+    text = raw.decode("ascii")
+    assert text.lstrip().startswith("& {")
+    assert "--progress-bar" not in text
+    assert "-fsSL" in text
+    assert "--ssl-no-revoke" in text
+    assert "Invoke-WebRequest" in text
+    assert "Unblock-File" in text
+    assert "uv tool install git+https://github.com/$Repo.git" in text
+
+
+def test_install_ps1_ast_valid_and_no_exit_statement() -> None:
+    ps_exe = _find_powershell()
+    if ps_exe is None:
+        pytest.skip("PowerShell not available")
+    script = (
+        "$errors = $null; $tokens = $null; "
+        f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{INSTALL_PS1}', [ref]$tokens, [ref]$errors); "
+        "$exits = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.ExitStatementAst] }, $true)); "
+        "$funcs = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true) "
+        "| ForEach-Object { $_.Name }); "
+        "@{ errorCount = $errors.Count; errors = @($errors | ForEach-Object { $_.Message }); "
+        "exitCount = $exits.Count; funcs = $funcs } | ConvertTo-Json -Compress"
+    )
+    res = _run_ps(ps_exe, script)
+    assert res.returncode == 0, res.stderr
+    data = json.loads(res.stdout.strip())
+    assert data["errorCount"] == 0, data["errors"]
+    assert data["exitCount"] == 0, "install.ps1 must use throw instead of exit so irm|iex does not close the shell"
+    assert {"Test-PennaZip", "Invoke-CurlDownload", "Test-PathEntry"} <= set(data["funcs"])
+
+
+def test_install_ps1_helpers_behavior(tmp_path: Path) -> None:
+    ps_exe = _find_powershell()
+    if ps_exe is None:
+        pytest.skip("PowerShell not available")
+
+    good_zip = tmp_path / "good.zip"
+    with zipfile.ZipFile(good_zip, "w") as zf:
+        zf.writestr("penna.exe", b"MZ" + b"\x00" * 16)
+
+    empty_exe_zip = tmp_path / "empty_exe.zip"
+    with zipfile.ZipFile(empty_exe_zip, "w") as zf:
+        zf.writestr("penna.exe", b"")
+
+    wrong_zip = tmp_path / "wrong.zip"
+    with zipfile.ZipFile(wrong_zip, "w") as zf:
+        zf.writestr("other.exe", b"MZ1234")
+
+    corrupt_zip = tmp_path / "corrupt.zip"
+    corrupt_zip.write_text("<html>502 Bad Gateway</html>", encoding="utf-8")
+
+    missing_zip = tmp_path / "missing.zip"
+    out_file = tmp_path / "downloaded.zip"
+
+    # Extract only the real helper functions directly from install.ps1's AST.
+    script = f"""
+$ErrorActionPreference = "Stop"
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$errors = $null; $tokens = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile('{INSTALL_PS1}', [ref]$tokens, [ref]$errors)
+if ($errors.Count -ne 0) {{ throw "parse error" }}
+foreach ($fn in $ast.FindAll({{ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }}, $true)) {{
+    Invoke-Expression $fn.Extent.Text
+}}
+
+$env:PENNA_TEST_DIR = 'C:\\Users\\Alice\\Programs\\penna'
+$pathChecks = @{{
+    exact = Test-PathEntry -PathValue 'C:\\Windows;C:\\Users\\Alice\\Programs\\penna' -Target 'C:\\Users\\Alice\\Programs\\penna'
+    trailingSlash = Test-PathEntry -PathValue 'C:\\Users\\Alice\\Programs\\penna\\;' -Target 'c:\\users\\alice\\programs\\penna'
+    envExpanded = Test-PathEntry -PathValue '%PENNA_TEST_DIR%;C:\\Windows' -Target 'C:\\Users\\Alice\\Programs\\penna\\'
+    substringRejected = Test-PathEntry -PathValue 'C:\\Users\\Alice\\Programs\\penna2' -Target 'C:\\Users\\Alice\\Programs\\penna'
+    emptyRejected = Test-PathEntry -PathValue '' -Target 'C:\\Users\\Alice\\Programs\\penna'
+}}
+
+$zipChecks = @{{
+    good = Test-PennaZip -Path '{good_zip}'
+    emptyExe = Test-PennaZip -Path '{empty_exe_zip}'
+    wrongName = Test-PennaZip -Path '{wrong_zip}'
+    corrupt = Test-PennaZip -Path '{corrupt_zip}'
+    missing = Test-PennaZip -Path '{missing_zip}'
+}}
+
+$script:recordedArgs = @()
+function curl.exe {{
+    $script:recordedArgs += ,($args -join '|')
+    if ($args -contains '--ssl-no-revoke') {{
+        Write-Error 'ok-after-no-revoke'
+        $global:LASTEXITCODE = 0
+    }} else {{
+        Write-Error 'CRYPT_E_NO_REVOCATION_CHECK'
+        $global:LASTEXITCODE = 35
+    }}
+}}
+$curlFail = Invoke-CurlDownload -DownloadUrl 'https://example.invalid/a.zip' -OutFile '{out_file}'
+$curlNoRevoke = Invoke-CurlDownload -DownloadUrl 'https://example.invalid/a.zip' -OutFile '{out_file}' -NoRevoke
+
+@{{
+    pathChecks = $pathChecks
+    zipChecks = $zipChecks
+    curlFail = $curlFail
+    curlNoRevoke = $curlNoRevoke
+    recordedArgs = $script:recordedArgs
+}} | ConvertTo-Json -Depth 4 -Compress
+"""
+    res = _run_ps(ps_exe, script)
+    assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
+    data = json.loads(res.stdout.strip())
+
+    assert data["pathChecks"] == {
+        "exact": True,
+        "trailingSlash": True,
+        "envExpanded": True,
+        "substringRejected": False,
+        "emptyRejected": False,
+    }
+    assert data["zipChecks"] == {
+        "good": True,
+        "emptyExe": False,
+        "wrongName": False,
+        "corrupt": False,
+        "missing": False,
+    }
+    assert data["curlFail"]["Ok"] is False
+    assert data["curlFail"]["ExitCode"] == 35
+    assert "CRYPT_E_NO_REVOCATION_CHECK" in data["curlFail"]["Error"]
+    assert data["curlNoRevoke"]["Ok"] is True
+    assert data["curlNoRevoke"]["ExitCode"] == 0
+    assert "--ssl-no-revoke" in data["recordedArgs"][1]
+
+
+def test_install_ps1_iex_fallback_scope_and_session_path(tmp_path: Path) -> None:
+    ps_exe = _find_powershell()
+    if ps_exe is None:
+        pytest.skip("PowerShell not available")
+
+    # Package a real runnable executable (Python itself) as penna.exe so --version exits 0 offline.
+    payload_zip = tmp_path / "payload.zip"
+    with zipfile.ZipFile(payload_zip, "w") as zf:
+        zf.write(sys.executable, arcname="penna.exe")
+
+    install_dir = tmp_path / "installed_penna"
+    script_text = INSTALL_PS1.read_text(encoding="ascii")
+
+    # Run inside an isolated PowerShell child process:
+    # - curl.exe always fails with exit 35 (revocation offline), verifying --ssl-no-revoke retry AND IWR fallback.
+    # - User PATH calls are intercepted so HKCU:\Environment\Path is never mutated.
+    harness = f"""
+$ErrorActionPreference = "Continue"
+$ProgressPreference = "Continue"
+$env:PENNA_INSTALL_DIR = '{install_dir}'
+$script:curlCalls = 0
+$script:iwrCalls = 0
+function curl.exe {{
+    $script:curlCalls++
+    [Console]::Error.WriteLine('schannel: CRYPT_E_NO_REVOCATION_CHECK')
+    $global:LASTEXITCODE = 35
+}}
+function Invoke-WebRequest {{
+    param([string]$Uri, [string]$OutFile, [switch]$UseBasicParsing, [int]$TimeoutSec)
+    $script:iwrCalls++
+    Copy-Item -LiteralPath '{payload_zip}' -Destination $OutFile -Force
+}}
+
+$body = Get-Content -Raw -LiteralPath '{INSTALL_PS1}'
+$body = $body -replace '\\[Environment\\]::GetEnvironmentVariable\\("Path", "User"\\)', "'{install_dir}'"
+$body = $body -replace '\\[Environment\\]::SetEnvironmentVariable\\("Path", \\$NewUserPath, "User"\\)', 'throw "should not rewrite existing User PATH"'
+$body = $body -replace 'Start-Sleep -Seconds \\$Delay', 'Start-Sleep -Milliseconds 1'
+
+$null = Invoke-Expression $body 2>&1
+
+$resolved = (Get-Command penna -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+@{{
+    curlCalls = $script:curlCalls
+    iwrCalls = $script:iwrCalls
+    eapAfter = $ErrorActionPreference.ToString()
+    progressAfter = $ProgressPreference.ToString()
+    resolved = $resolved
+    exeExists = (Test-Path -LiteralPath '{install_dir / "penna.exe"}')
+    leakedRepoVar = (Test-Path Variable:Repo)
+}} | ConvertTo-Json -Compress
+"""
+    env = os.environ.copy()
+    env.pop("PENNA_VERSION", None)
+    res = _run_ps(ps_exe, harness, env=env)
+    assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
+    data = json.loads(res.stdout.strip().splitlines()[-1])
+
+    assert data["curlCalls"] == 2, "Expected initial curl attempt plus --ssl-no-revoke retry"
+    assert data["iwrCalls"] == 1, "Expected fallback to Invoke-WebRequest after curl failure"
+    assert data["eapAfter"] == "Continue", "install.ps1 must not leak ErrorActionPreference='Stop'"
+    assert data["progressAfter"] == "Continue", "install.ps1 must not leak ProgressPreference='SilentlyContinue'"
+    assert data["exeExists"] is True
+    assert Path(data["resolved"]).resolve() == (install_dir / "penna.exe").resolve()
+    assert data["leakedRepoVar"] is False
+
+    assert "throw" in script_text
+
+
+def test_install_ps1_failure_throws_without_killing_host(tmp_path: Path) -> None:
+    ps_exe = _find_powershell()
+    if ps_exe is None:
+        pytest.skip("PowerShell not available")
+
+    install_dir = tmp_path / "never_created"
+    harness = f"""
+$ErrorActionPreference = "Continue"
+$env:PENNA_INSTALL_DIR = '{install_dir}'
+function curl.exe {{
+    $global:LASTEXITCODE = 22
+    [Console]::Error.WriteLine('curl: (22) The requested URL returned error: 404')
+}}
+function Invoke-WebRequest {{
+    param([string]$Uri, [string]$OutFile, [switch]$UseBasicParsing, [int]$TimeoutSec)
+    throw "404 Not Found"
+}}
+$body = Get-Content -Raw -LiteralPath '{INSTALL_PS1}'
+$body = $body -replace 'Start-Sleep -Seconds \\$Delay', 'Start-Sleep -Milliseconds 1'
+$caught = $false
+$msg = ""
+try {{
+    Invoke-Expression $body 2>&1 | Out-Null
+}} catch {{
+    $caught = $true
+    $msg = $_.Exception.Message
+}}
+@{{
+    caught = $caught
+    hasHint = ($msg -like '*uv tool install*')
+    installDirExists = (Test-Path -LiteralPath '{install_dir}')
+    eapAfter = $ErrorActionPreference.ToString()
+}} | ConvertTo-Json -Compress
+"""
+    res = _run_ps(ps_exe, harness)
+    assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
+    data = json.loads(res.stdout.strip().splitlines()[-1])
+    assert data["caught"] is True
+    assert data["hasHint"] is True
+    assert data["installDirExists"] is False
+    assert data["eapAfter"] == "Continue"
+
+
+def test_install_sh_lf_syntax_and_fallback() -> None:
+    raw = INSTALL_SH.read_bytes()
+    assert b"\r\n" not in raw, "install.sh must use LF line endings"
+    text = raw.decode("utf-8")
+    assert text.startswith("#!/usr/bin/env sh\n")
+    assert "set -eu" in text
+    assert "command -v curl" in text
+    assert "command -v wget" in text
+    assert "uv tool install git+https://github.com/$REPO.git" in text
+
+    sh_exe = _find_posix_sh()
+    if sh_exe is None:
+        pytest.skip("POSIX sh not available")
+    res = subprocess.run([sh_exe, "-n", str(INSTALL_SH)], capture_output=True, text=True, check=False)
+    assert res.returncode == 0, res.stderr
+
+
+def test_packaging_spec_and_release_workflow_invariants() -> None:
+    spec_source = PENNA_SPEC.read_text(encoding="utf-8")
+    ast.parse(spec_source, filename=str(PENNA_SPEC))
+    assert "penna_entry.py" in spec_source
+    assert ".env.example" in spec_source
+    assert 'collect_submodules("penna")' in spec_source
+    assert 'collect_submodules("rich")' in spec_source
+
+    entry_source = PENNA_ENTRY.read_text(encoding="utf-8")
+    assert "from penna.cli import main" in entry_source
+    assert (ROOT / "src" / "penna" / ".env.example").is_file()
+
+    pyproject = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))
+    pkg_data = pyproject["tool"]["setuptools"]["package-data"]["penna"]
+    assert ".env.example" in pkg_data
+    assert any("skills" in pattern for pattern in pkg_data)
+
+    workflow = RELEASE_YML.read_text(encoding="utf-8")
+    for expected in (
+        "./exe/penna --version",
+        "./exe/penna --help",
+        "./exe/penna setup",
+        "./exe/penna config list",
+        "./exe/penna trace --help",
+        "./exe/penna acp --help",
+        "./exe/penna skills",
+        "./exe/penna plugin list",
+        "Compress-Archive -Path exe/penna.exe -DestinationPath ${{ matrix.asset }} -Force",
+    ):
+        assert expected in workflow, f"Missing release check: {expected}"
