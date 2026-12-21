@@ -1,0 +1,1309 @@
+<!DOCTYPE html>
+<html lang="zh-Hant" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Penna — 單輪執行與串流工具生命週期（Turn Lifecycle）</title>
+<style>
+  :root {
+    --bg: #f1f5f9;
+    --canvas-dot: #cbd5e1;
+    --panel: #ffffff;
+    --panel-alt: #f8fafc;
+    --border: #e2e8f0;
+    --text: #0f172a;
+    --muted: #64748b;
+    --accent: #2563eb;
+    --accent-soft: #eff6ff;
+    --chip-bg: #f1f5f9;
+    --shadow: 0 8px 24px rgba(15, 23, 42, 0.08);
+    --font-sans: 'Inter', 'Noto Sans TC', 'Microsoft JhengHei', 'PingFang TC', -apple-system, BlinkMacSystemFont, sans-serif;
+    --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+  html[data-theme="dark"] {
+    --bg: #0b0f14;
+    --canvas-dot: #1e293b;
+    --panel: #111827;
+    --panel-alt: #161e2e;
+    --border: #263244;
+    --text: #f1f5f9;
+    --muted: #94a3b8;
+    --accent: #60a5fa;
+    --accent-soft: #172554;
+    --chip-bg: #1e293b;
+    --shadow: 0 12px 32px rgba(2, 6, 23, 0.55);
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
+    font-family: var(--font-sans); background: var(--bg); color: var(--text);
+  }
+  .app { display: flex; flex-direction: column; width: 100%; height: 100%; }
+  .toolbar {
+    display: flex; align-items: center; gap: 12px; padding: 10px 16px;
+    background: var(--panel); border-bottom: 1px solid var(--border);
+    z-index: 30; flex-wrap: wrap;
+  }
+  .brand { display: flex; flex-direction: column; min-width: 180px; max-width: 360px; }
+  .brand-title { font-size: 14px; font-weight: 800; line-height: 1.25; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .brand-sub { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .search-wrap { position: relative; flex: 1; min-width: 210px; max-width: 420px; }
+  .search-input {
+    width: 100%; padding: 7px 64px 7px 11px; border-radius: 8px;
+    border: 1px solid var(--border); background: var(--panel-alt); color: var(--text);
+    font-size: 13px; outline: none; font-family: var(--font-sans);
+  }
+  .search-input:focus { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.22); }
+  .search-count {
+    position: absolute; right: 10px; top: 50%; transform: translateY(-50%);
+    font-size: 11px; color: var(--muted); pointer-events: none;
+  }
+  .search-dropdown {
+    position: absolute; top: calc(100% + 6px); left: 0; right: 0;
+    max-height: 320px; overflow-y: auto; background: var(--panel);
+    border: 1px solid var(--border); border-radius: 10px; box-shadow: var(--shadow);
+    z-index: 60; display: none;
+  }
+  .search-dropdown.is-open { display: block; }
+  .search-item {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 8px 12px; cursor: pointer; border-bottom: 1px solid var(--border);
+    font-size: 12.5px;
+  }
+  .search-item:last-child { border-bottom: none; }
+  .search-item:hover { background: var(--accent-soft); }
+  .search-item-title { font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .search-item-kind {
+    font-size: 10.5px; padding: 2px 7px; border-radius: 999px;
+    background: var(--chip-bg); color: var(--muted); flex-shrink: 0;
+  }
+  .controls { display: flex; align-items: center; gap: 6px; margin-left: auto; flex-wrap: wrap; }
+  .btn {
+    padding: 6px 10px; border-radius: 7px; border: 1px solid var(--border);
+    background: var(--panel-alt); color: var(--text); font-size: 12px; font-weight: 600;
+    cursor: pointer; font-family: var(--font-sans); transition: background 0.12s, border-color 0.12s;
+  }
+  .btn:hover { border-color: var(--accent); background: var(--accent-soft); }
+  .btn.is-active { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
+  .zoom-label { font-size: 12px; font-weight: 700; min-width: 44px; text-align: center; color: var(--muted); }
+  .tab-bar {
+    display: flex; align-items: center; gap: 6px; padding: 6px 16px;
+    background: var(--panel-alt); border-bottom: 1px solid var(--border);
+    overflow-x: auto; z-index: 25;
+  }
+  .tab-btn {
+    padding: 6px 12px; border-radius: 8px; border: 1px solid transparent;
+    background: transparent; color: var(--muted); font-size: 12.5px; font-weight: 700;
+    cursor: pointer; white-space: nowrap; font-family: var(--font-sans);
+  }
+  .tab-btn:hover { color: var(--text); background: var(--chip-bg); }
+  .tab-btn.is-active {
+    background: var(--panel); color: var(--accent); border-color: var(--border);
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+  }
+  .sub-bar {
+    display: none; align-items: center; gap: 8px; padding: 6px 16px;
+    background: var(--panel); border-bottom: 1px solid var(--border);
+    flex-wrap: wrap; z-index: 24; font-size: 12px;
+  }
+  .sub-bar.is-open { display: flex; }
+  .crumb-btn {
+    border: none; background: none; color: var(--accent); font-size: 12px; font-weight: 700;
+    cursor: pointer; padding: 2px 4px; border-radius: 5px; font-family: var(--font-sans);
+  }
+  .crumb-btn:hover { background: var(--accent-soft); text-decoration: underline; }
+  .crumb-sep { color: var(--muted); }
+  .crumb-cur { font-weight: 700; color: var(--text); }
+  .filter-group { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+  .filter-label { font-size: 11px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); margin-right: 2px; }
+  .chip {
+    padding: 3px 9px; border-radius: 999px; border: 1px solid var(--border);
+    background: var(--panel-alt); color: var(--text); font-size: 11.5px; font-weight: 600;
+    cursor: pointer; font-family: var(--font-sans); transition: opacity 0.12s, border-color 0.12s;
+  }
+  .chip.is-off { opacity: 0.42; text-decoration: line-through; }
+  .chip.is-danger { border-color: #db2777; color: #db2777; }
+  .chip.is-danger.is-on { background: #db2777; color: #ffffff; }
+  .workspace { display: flex; flex: 1; min-height: 0; position: relative; }
+  .viewport {
+    flex: 1; position: relative; overflow: hidden; cursor: grab; user-select: none;
+    background-color: var(--bg);
+    background-image: radial-gradient(var(--canvas-dot) 1px, transparent 1px);
+    background-size: 20px 20px;
+  }
+  .viewport.is-dragging { cursor: grabbing; }
+  .panzoom-world {
+    position: absolute; top: 0; left: 0; transform-origin: 0 0;
+    will-change: transform;
+  }
+  .panzoom-world svg { display: block; box-shadow: var(--shadow); border-radius: 12px; }
+  .diagram-el { cursor: pointer; transition: opacity 0.15s ease, filter 0.15s ease; }
+  .diagram-el:hover { filter: drop-shadow(0 0 6px rgba(59, 130, 246, 0.6)); }
+  .diagram-el.is-selected { filter: drop-shadow(0 0 10px rgba(37, 99, 235, 0.95)); }
+  .diagram-el.is-focus-neighbor { filter: drop-shadow(0 0 6px rgba(16, 185, 129, 0.72)); }
+  .diagram-el.is-match { filter: drop-shadow(0 0 10px rgba(245, 158, 11, 0.95)); }
+  .diagram-el.is-dimmed { opacity: 0.14; }
+  .diagram-el.is-hidden { opacity: 0.05; pointer-events: none; }
+
+  .tour-panel {
+    position: absolute; bottom: 44px; left: 50%; transform: translateX(-50%);
+    width: min(520px, calc(100% - 32px)); background: var(--panel);
+    border: 1px solid var(--accent); border-radius: 12px; box-shadow: var(--shadow);
+    padding: 12px 14px; z-index: 35; display: none; flex-direction: column; gap: 8px;
+  }
+  .tour-panel.is-open { display: flex; }
+  .tour-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .tour-step-badge {
+    font-size: 11px; font-weight: 800; padding: 2px 8px; border-radius: 999px;
+    background: var(--accent-soft); color: var(--accent);
+  }
+  .tour-title { font-size: 14px; font-weight: 800; margin: 0; }
+  .tour-body { font-size: 12.5px; color: var(--muted); line-height: 1.5; white-space: pre-wrap; }
+  .tour-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 2px; }
+  .pill.warn { background: #fce7f3; color: #be185d; }
+  html[data-theme="dark"] .pill.warn { background: #4c0519; color: #f9a8d4; }
+  .drill-cta {
+    width: 100%; padding: 8px 11px; border-radius: 8px; border: 1px solid var(--accent);
+    background: var(--accent-soft); color: var(--accent); font-size: 12.5px; font-weight: 800;
+    cursor: pointer; text-align: left; font-family: var(--font-sans);
+    display: flex; align-items: center; justify-content: space-between;
+  }
+  .drill-cta:hover { filter: brightness(0.96); }
+  .focus-seg { display: flex; gap: 4px; flex-wrap: wrap; }
+  .focus-seg .btn { padding: 4px 8px; font-size: 11px; }
+
+  .inspector {
+    width: 370px; max-width: 92vw; background: var(--panel); border-left: 1px solid var(--border);
+    display: flex; flex-direction: column; z-index: 40;
+    transition: margin-right 0.18s ease;
+  }
+  .inspector.is-closed { display: none; }
+  .insp-head {
+    display: flex; align-items: flex-start; justify-content: space-between; gap: 10px;
+    padding: 14px 16px; border-bottom: 1px solid var(--border);
+  }
+  .insp-pills { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 6px; }
+  .pill {
+    font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 999px;
+    background: var(--chip-bg); color: var(--muted);
+  }
+  .pill.accent { background: var(--accent-soft); color: var(--accent); }
+  .insp-title { font-size: 15px; font-weight: 800; line-height: 1.35; white-space: pre-wrap; margin: 0; }
+  .insp-sub { font-size: 12.5px; color: var(--muted); white-space: pre-wrap; margin-top: 4px; }
+  .insp-body { flex: 1; overflow-y: auto; padding: 14px 16px; display: flex; flex-direction: column; gap: 14px; }
+  .sec-label { font-size: 11px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); margin-bottom: 6px; }
+  .conn-list { display: flex; flex-direction: column; gap: 5px; }
+  .conn-btn {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    width: 100%; text-align: left; padding: 6px 9px; border-radius: 7px;
+    border: 1px solid var(--border); background: var(--panel-alt); color: var(--text);
+    font-size: 12px; cursor: pointer; font-family: var(--font-sans);
+  }
+  .conn-btn:hover { border-color: var(--accent); background: var(--accent-soft); }
+  .conn-meta { font-size: 11px; color: var(--muted); flex-shrink: 0; }
+  .src-list { display: flex; flex-direction: column; gap: 6px; }
+  .src-card {
+    display: flex; flex-direction: column; gap: 6px; padding: 8px 10px;
+    border-radius: 8px; border: 1px solid var(--border); background: var(--panel-alt);
+  }
+  .src-path { font-family: var(--font-mono); font-size: 11.5px; word-break: break-all; }
+  .src-actions { display: flex; align-items: center; gap: 8px; }
+  .link-btn {
+    font-size: 11px; font-weight: 700; color: var(--accent); background: none;
+    border: none; padding: 0; cursor: pointer; text-decoration: none; font-family: var(--font-sans);
+  }
+  .link-btn:hover { text-decoration: underline; }
+  .notes-box {
+    padding: 9px 11px; border-radius: 8px; border: 1px solid var(--border);
+    background: var(--panel-alt); font-size: 12.5px; line-height: 1.5; white-space: pre-wrap;
+  }
+  .insp-foot {
+    padding: 10px 16px; border-top: 1px solid var(--border); background: var(--panel-alt);
+    display: flex; flex-direction: column; gap: 5px;
+  }
+  .insp-foot label { font-size: 11px; font-weight: 700; color: var(--muted); }
+  .root-input {
+    width: 100%; padding: 6px 8px; border-radius: 6px; border: 1px solid var(--border);
+    background: var(--panel); color: var(--text); font-family: var(--font-mono); font-size: 11.5px;
+  }
+  .hint-bar {
+    position: absolute; bottom: 12px; left: 12px; padding: 5px 10px; border-radius: 8px;
+    background: var(--panel); border: 1px solid var(--border); color: var(--muted);
+    font-size: 11px; opacity: 0.9; pointer-events: none;
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="toolbar">
+    <div class="brand">
+      <div id="brand-title" class="brand-title">Penna — 單輪執行與串流工具生命週期（Turn Lifecycle）</div>
+      <div id="brand-sub" class="brand-sub">CLI / TurnRunner / Context &amp; Session / ModelPool / StreamingToolExecutor / Permission &amp; Tools &amp; Sandbox</div>
+    </div>
+    <div class="search-wrap">
+      <input id="search-input" class="search-input" type="search" placeholder="Search elements, sources, notes... (/)" autocomplete="off">
+      <span id="search-count" class="search-count"></span>
+      <div id="search-dropdown" class="search-dropdown"></div>
+    </div>
+    <div class="controls">
+      <button type="button" id="btn-focus" class="btn is-active" title="Cycle dependency focus mode">Focus: Both</button>
+      <button type="button" id="btn-filters" class="btn" title="Toggle edge &amp; zone filters">Filters</button>
+      <button type="button" id="btn-tour" class="btn" style="display:none;" title="Start guided architecture tour">Tour</button>
+      <button type="button" id="btn-fit" class="btn" title="Fit diagram (0)">Fit</button>
+      <button type="button" id="btn-100" class="btn" title="100% zoom">100%</button>
+      <button type="button" id="btn-zoom-out" class="btn" title="Zoom out (-)">-</button>
+      <span id="zoom-label" class="zoom-label">100%</span>
+      <button type="button" id="btn-zoom-in" class="btn" title="Zoom in (+)">+</button>
+      <button type="button" id="btn-theme" class="btn" title="Toggle Light/Dark theme"></button>
+      <button type="button" id="btn-dl-svg" class="btn">Download SVG</button>
+      <button type="button" id="btn-dl-png" class="btn">Download PNG</button>
+    </div>
+  </header>
+  
+  <div id="breadcrumb-bar" class="sub-bar" aria-label="Drill-down navigation"></div>
+  <div id="filter-bar" class="sub-bar" aria-label="Diagram filters"></div>
+  <main class="workspace">
+    <div id="viewport" class="viewport">
+      <div id="panzoom-world" class="panzoom-world"></div>
+      <div id="tour-panel" class="tour-panel" role="dialog" aria-label="Guided Tour">
+        <div class="tour-head">
+          <span id="tour-step-badge" class="tour-step-badge">1 / 1</span>
+          <button type="button" id="tour-exit" class="btn">Exit Tour</button>
+        </div>
+        <h3 id="tour-title" class="tour-title"></h3>
+        <div id="tour-body" class="tour-body"></div>
+        <div class="tour-actions">
+          <button type="button" id="tour-prev" class="btn">← Prev</button>
+          <button type="button" id="tour-next" class="btn">Next →</button>
+        </div>
+      </div>
+      <div class="hint-bar">Scroll: zoom · Drag: pan · Click: focus &amp; inspect · Double-click ↗: drill down · / search · 0 fit · Esc clear</div>
+    </div>
+    <aside id="inspector" class="inspector is-closed">
+      <div class="insp-head">
+        <div style="min-width:0;flex:1;">
+          <div id="insp-pills" class="insp-pills"></div>
+          <h2 id="insp-title" class="insp-title"></h2>
+          <div id="insp-sub" class="insp-sub"></div>
+        </div>
+        <button type="button" id="insp-close" class="btn" aria-label="Close">×</button>
+      </div>
+      <div id="insp-body" class="insp-body"></div>
+      <div class="insp-foot">
+        <label for="repo-root-input">Local repo root for VS Code links (stored in browser only)</label>
+        <input id="repo-root-input" class="root-input" type="text" placeholder="e.g. D:/Projects/my-repo or /Users/me/repo">
+      </div>
+    </aside>
+  </main>
+</div>
+
+<template id="tpl-0-light"><svg xmlns="http://www.w3.org/2000/svg" width="1920" height="1790" viewBox="0 0 1920 1790">
+  <style>
+    text { font-family: 'Inter', 'Noto Sans TC', 'Microsoft JhengHei', 'PingFang TC', -apple-system, BlinkMacSystemFont, sans-serif; }
+  </style>
+  <defs>
+    <filter id="card-shadow" x="-8%" y="-8%" width="116%" height="124%">
+      <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#020617" flood-opacity="0.06"/>
+    </filter>
+    <filter id="hub-shadow" x="-6%" y="-6%" width="112%" height="116%">
+      <feDropShadow dx="0" dy="4" stdDeviation="8" flood-color="#2563EB" flood-opacity="0.12"/>
+    </filter>
+    <marker id="arr-sync" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#64748B"/></marker><marker id="arr-async" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#EA580C"/></marker><marker id="arr-infer" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#2563EB"/></marker><marker id="arr-dispatch" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#059669"/></marker><marker id="arr-artifact" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#B91C1C"/></marker><marker id="arr-return" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#475569"/></marker><marker id="arr-cycle" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#DB2777"/></marker>
+  </defs>
+  <rect width="1920" height="1790" fill="#FFFFFF"/>
+  <g id="header">
+    <rect x="32" y="24" width="44" height="44" rx="12" fill="#EFF6FF" stroke="#BFDBFE" stroke-width="1.2"/><g transform="translate(42,34)"><path d="M20 11a8 8 0 0 0-14.5-4.5L4 8.5M4 13a8 8 0 0 0 14.5 4.5L20 15.5" stroke="#2563EB" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M4 4v4.5h4.5M20 20v-4.5h-4.5" stroke="#2563EB" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g>
+    <text x="90" y="45" font-size="22" font-weight="800" fill="#0F172A">Penna — 單輪執行與串流工具生命週期（Turn Lifecycle）</text>
+    <text x="90" y="69" font-size="12.5" font-weight="500" fill="#64748B">CLI / TurnRunner / Context &amp; Session / ModelPool / StreamingToolExecutor / Permission &amp; Tools &amp; Sandbox</text>
+    
+  </g>
+  <g id="frames-bg"><g id="frame-bg-0"><rect x="420" y="536" width="1394" height="948" rx="14" fill="#EEF2FF" fill-opacity="0.48" stroke="#818CF8" stroke-width="1.6"/></g></g>
+  <g id="lifelines"><line x1="174" y1="180" x2="174" y2="1648" stroke="#CBD5E1" stroke-width="1.8" stroke-dasharray="6,5"/><line x1="488" y1="180" x2="488" y2="1648" stroke="#CBD5E1" stroke-width="1.8" stroke-dasharray="6,5"/><line x1="803" y1="180" x2="803" y2="1648" stroke="#CBD5E1" stroke-width="1.8" stroke-dasharray="6,5"/><line x1="1117" y1="180" x2="1117" y2="1648" stroke="#CBD5E1" stroke-width="1.8" stroke-dasharray="6,5"/><line x1="1432" y1="180" x2="1432" y2="1648" stroke="#CBD5E1" stroke-width="1.8" stroke-dasharray="6,5"/><line x1="1746" y1="180" x2="1746" y2="1648" stroke="#CBD5E1" stroke-width="1.8" stroke-dasharray="6,5"/></g>
+  <g id="activations"><rect x="482" y="270" width="12" height="1318" rx="4" fill="#F5F7FF" stroke="#4F46E5" stroke-width="1.8"/><rect x="1111" y="642" width="12" height="86" rx="4" fill="#FAF7FF" stroke="#7C3AED" stroke-width="1.8"/><rect x="1426" y="774" width="12" height="532" rx="4" fill="#FFF1E6" stroke="#C2410C" stroke-width="1.8"/></g>
+  <g id="frames-fg"><g id="frame-fg-0"><path d="M 420,550 Q 420,536 434,536 L 484,536 L 474,560 L 420,560 Z" fill="#4F46E5"/><text x="447.0" y="552" text-anchor="middle" font-size="10.8" font-weight="800" fill="#FFFFFF">LOOP</text><rect x="484" y="539" width="310" height="20" rx="6" fill="#FFFFFF" fill-opacity="0.95"/><text x="492" y="552.5" font-size="11.4" font-weight="700" fill="#4F46E5">while NextTurn（多輪執行直到終止條件或預算上限）</text></g><line x1="422" y1="986" x2="1812" y2="986" stroke="#818CF8" stroke-width="1.4" stroke-dasharray="6,4"/><rect x="434" y="990" width="245" height="20" rx="6" fill="#FFFFFF" fill-opacity="0.96"/><text x="442" y="1003.5" font-size="10.8" font-weight="700" fill="#4F46E5">[串流完成：工具批次寫入序列化與結果採用]</text></g>
+  <g id="participants"><g id="participant-cli" class="diagram-el" data-el-id="cli"><rect x="56" y="112" width="236" height="68" rx="14" fill="#FFFFFF" stroke="#2563EB" stroke-width="2" filter="url(#card-shadow)"/><rect x="68" y="129" width="34" height="34" rx="9" fill="#F3F7FF"/><g transform="translate(73,134)"><rect x="3" y="4" width="18" height="16" rx="2.5" stroke="#2563EB" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M7.5 10l3 2.5-3 2.5M12.5 15h4" stroke="#2563EB" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g><text x="110.0" y="143.4" font-size="13.2" font-weight="800" fill="#0F172A">CLI / TUI / ACP</text><text x="110.0" y="158.2" font-size="10.4" font-weight="500" fill="#64748B">app.py・acp.py</text><rect x="70" y="1648" width="208" height="34" rx="10" fill="#F3F7FF" stroke="#93C5FD" stroke-width="1.4"/><text x="174.0" y="1669.2" text-anchor="middle" font-size="12.0" font-weight="700" fill="#1E40AF">CLI / TUI / ACP</text></g><g id="participant-loop" class="diagram-el" data-el-id="loop"><rect x="370" y="112" width="236" height="68" rx="14" fill="#FFFFFF" stroke="#4F46E5" stroke-width="2" filter="url(#card-shadow)"/><rect x="382" y="129" width="34" height="34" rx="9" fill="#F5F7FF"/><g transform="translate(387,134)"><path d="M20 11a8 8 0 0 0-14.5-4.5L4 8.5M4 13a8 8 0 0 0 14.5 4.5L20 15.5" stroke="#4F46E5" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M4 4v4.5h4.5M20 20v-4.5h-4.5" stroke="#4F46E5" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g><text x="424.0" y="143.4" font-size="13.2" font-weight="800" fill="#0F172A">TurnRunner</text><text x="424.0" y="158.2" font-size="10.4" font-weight="500" fill="#64748B">runtime/core/loop.py</text><rect x="384" y="1648" width="208" height="34" rx="10" fill="#F5F7FF" stroke="#A5B4FC" stroke-width="1.4"/><text x="488.0" y="1669.2" text-anchor="middle" font-size="12.0" font-weight="700" fill="#3730A3">TurnRunner</text></g><g id="participant-ctx" class="diagram-el" data-el-id="ctx"><rect x="685" y="112" width="236" height="68" rx="14" fill="#FFFFFF" stroke="#0F766E" stroke-width="2" filter="url(#card-shadow)"/><rect x="697" y="129" width="34" height="34" rx="9" fill="#ECFDF5"/><g transform="translate(702,134)"><ellipse cx="12" cy="6" rx="7.5" ry="2.8" stroke="#0F766E" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M4.5 6v12c0 1.6 3.4 2.8 7.5 2.8s7.5-1.2 7.5-2.8V6M4.5 12c0 1.6 3.4 2.8 7.5 2.8s7.5-1.2 7.5-2.8" stroke="#0F766E" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g><text x="739.0" y="143.4" font-size="13.2" font-weight="800" fill="#0F172A">Context &amp; Session</text><text x="739.0" y="158.2" font-size="10.4" font-weight="500" fill="#64748B">session・compaction・memory</text><rect x="699" y="1648" width="208" height="34" rx="10" fill="#ECFDF5" stroke="#0F766E" stroke-width="1.4"/><text x="803.0" y="1669.2" text-anchor="middle" font-size="12.0" font-weight="700" fill="#0F766E">Context &amp; Session</text></g><g id="participant-model" class="diagram-el" data-el-id="model"><rect x="999" y="112" width="236" height="68" rx="14" fill="#FFFFFF" stroke="#7C3AED" stroke-width="2" filter="url(#card-shadow)"/><rect x="1011" y="129" width="34" height="34" rx="9" fill="#FAF7FF"/><g transform="translate(1016,134)"><rect x="3" y="14" width="18" height="6" rx="2" stroke="#7C3AED" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M7 17h.01M11 17h.01M17 14V7M13.5 9.5a5 5 0 0 1 7 0M15.2 11.5a2.5 2.5 0 0 1 3.6 0" stroke="#7C3AED" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g><text x="1053.0" y="143.4" font-size="13.2" font-weight="800" fill="#0F172A">ModelPool</text><text x="1053.0" y="158.2" font-size="10.4" font-weight="500" fill="#64748B">pool.py・providers/</text><rect x="1013" y="1648" width="208" height="34" rx="10" fill="#FAF7FF" stroke="#C4B5FD" stroke-width="1.4"/><text x="1117.0" y="1669.2" text-anchor="middle" font-size="12.0" font-weight="700" fill="#5B21B6">ModelPool</text></g><g id="participant-exec" class="diagram-el" data-el-id="exec"><rect x="1314" y="112" width="236" height="68" rx="14" fill="#FFFFFF" stroke="#C2410C" stroke-width="2" filter="url(#card-shadow)"/><rect x="1326" y="129" width="34" height="34" rx="9" fill="#FFF1E6"/><g transform="translate(1331,134)"><path d="M13 2L4.5 13.5H12L11 22l8.5-11.5H12L13 2z" stroke="#C2410C" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g><text x="1368.0" y="143.4" font-size="13.2" font-weight="800" fill="#0F172A">StreamingToolExecutor</text><text x="1368.0" y="158.2" font-size="10.4" font-weight="500" fill="#64748B">runtime/core/executor.py</text><rect x="1328" y="1648" width="208" height="34" rx="10" fill="#FFF1E6" stroke="#C2410C" stroke-width="1.4"/><text x="1432.0" y="1669.2" text-anchor="middle" font-size="12.0" font-weight="700" fill="#9A3412">StreamingToolExecutor</text></g><g id="participant-perm" class="diagram-el" data-el-id="perm"><rect x="1628" y="112" width="236" height="68" rx="14" fill="#FFFFFF" stroke="#0369A1" stroke-width="2" filter="url(#card-shadow)"/><rect x="1640" y="129" width="34" height="34" rx="9" fill="#EFF6FF"/><g transform="translate(1645,134)"><path d="M12 3l7 3v5c0 4.8-3 8.4-7 10-4-1.6-7-5.2-7-10V6l7-3z" stroke="#0369A1" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M9.5 12l1.8 1.8 3.5-3.8" stroke="#0369A1" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g><text x="1682.0" y="143.4" font-size="13.2" font-weight="800" fill="#0F172A">Permission &amp; Tools</text><text x="1682.0" y="158.2" font-size="10.4" font-weight="500" fill="#64748B">engine・checkpoint・sandbox</text><rect x="1642" y="1648" width="208" height="34" rx="10" fill="#EFF6FF" stroke="#0369A1" stroke-width="1.4"/><text x="1746.0" y="1669.2" text-anchor="middle" font-size="12.0" font-weight="700" fill="#075985">Permission &amp; Tools</text></g></g>
+  <g id="steps"><g id="step-step-0" class="diagram-el" data-el-id="step-0"><line x1="44" y1="224" x2="1876" y2="224" stroke="#2563EB" stroke-width="1.2" stroke-dasharray="4,4" opacity="0.5"/><rect x="831.0" y="211" width="258" height="26" rx="13" fill="#2563EB"/><text x="960.0" y="228.2" text-anchor="middle" font-size="11.8" font-weight="800" fill="#FFFFFF">階段一：啟動、Session 修復與輸入鉤子</text></g><g id="step-step-1" class="diagram-el" data-el-id="step-1"><line x1="180" y1="278" x2="480" y2="278" stroke="#64748B" stroke-width="2" marker-end="url(#arr-sync)"/><rect x="244.0" y="254" width="172" height="20" rx="6" fill="#FFFFFF" fill-opacity="0.95"/><circle cx="260.0" cy="264.0" r="9.2" fill="#64748B"/><text x="260.0" y="267.5" text-anchor="middle" font-size="9.6" font-weight="800" fill="#FFFFFF">1</text><text x="341.0" y="266.7" text-anchor="middle" font-size="11.4" font-weight="700" fill="#0F172A">query(prompt, agent)</text><rect x="248.0" y="282" width="164" height="16" rx="4" fill="#FFFFFF" fill-opacity="0.92"/><text x="330.0" y="292.7" text-anchor="middle" font-size="10.2" font-weight="500" fill="#64748B">開啟非同步 Typed Event 串流</text></g><g id="step-step-2" class="diagram-el" data-el-id="step-2"><line x1="494" y1="344" x2="795" y2="344" stroke="#64748B" stroke-width="2" marker-end="url(#arr-sync)"/><rect x="502.5" y="320" width="284" height="20" rx="6" fill="#FFFFFF" fill-opacity="0.95"/><circle cx="518.5" cy="330.0" r="9.2" fill="#64748B"/><text x="518.5" y="333.5" text-anchor="middle" font-size="9.6" font-weight="800" fill="#FFFFFF">2</text><text x="655.5" y="332.7" text-anchor="middle" font-size="11.4" font-weight="700" fill="#0F172A">session.repair() &amp; _select_memories()</text><rect x="559.5" y="348" width="170" height="16" rx="4" fill="#FFFFFF" fill-opacity="0.92"/><text x="644.5" y="358.7" text-anchor="middle" font-size="10.2" font-weight="500" fill="#64748B">修復未配對工具並選取作用域記憶</text></g><g id="step-step-3" class="diagram-el" data-el-id="step-3"><path d="M 494,410 L 544,410 L 544,436 L 496,436" fill="none" stroke="#059669" stroke-width="2" stroke-linejoin="round" stroke-dasharray="6,4" marker-end="url(#arr-dispatch)"/><rect x="550" y="406" width="254" height="39" rx="6" fill="#FFFFFF" fill-opacity="0.96"/><circle cx="565" cy="419" r="9.5" fill="#059669"/><text x="565" y="422.6" text-anchor="middle" font-size="9.8" font-weight="800" fill="#FFFFFF">3</text><text x="580.0" y="420.7" font-size="11.4" font-weight="700" fill="#0F172A">hooks.user_prompt_submit</text><text x="580.0" y="435.7" font-size="10.2" font-weight="500" fill="#64748B">執行設定與外掛鉤子（? / runtime-bound）</text></g><g id="step-step-4" class="diagram-el" data-el-id="step-4"><line x1="44" y1="488" x2="1876" y2="488" stroke="#4F46E5" stroke-width="1.2" stroke-dasharray="4,4" opacity="0.5"/><rect x="834.5" y="475" width="251" height="26" rx="13" fill="#4F46E5"/><text x="960.0" y="492.2" text-anchor="middle" font-size="11.8" font-weight="800" fill="#FFFFFF">階段二：壓縮、模型串流與唯讀早期派發</text></g><g id="step-step-5" class="diagram-el" data-el-id="step-5"><line x1="494" y1="584" x2="795" y2="584" stroke="#64748B" stroke-width="2" marker-end="url(#arr-sync)"/><rect x="512.5" y="560" width="264" height="20" rx="6" fill="#FFFFFF" fill-opacity="0.95"/><circle cx="528.5" cy="570.0" r="9.2" fill="#64748B"/><text x="528.5" y="573.5" text-anchor="middle" font-size="9.6" font-weight="800" fill="#FFFFFF">4</text><text x="655.5" y="572.7" text-anchor="middle" font-size="11.4" font-weight="700" fill="#0F172A">prepare_turn() / compact_context()</text><rect x="559.5" y="588" width="170" height="16" rx="4" fill="#FFFFFF" fill-opacity="0.92"/><text x="644.5" y="598.7" text-anchor="middle" font-size="10.2" font-weight="500" fill="#64748B">組裝凍結前綴、必要時三階段壓縮</text></g><g id="step-step-6" class="diagram-el" data-el-id="step-6"><line x1="494" y1="650" x2="1109" y2="650" stroke="#2563EB" stroke-width="2" marker-end="url(#arr-infer)"/><rect x="659.5" y="626" width="284" height="20" rx="6" fill="#FFFFFF" fill-opacity="0.95"/><circle cx="675.5" cy="636.0" r="9.2" fill="#2563EB"/><text x="675.5" y="639.5" text-anchor="middle" font-size="9.6" font-weight="800" fill="#FFFFFF">5</text><text x="812.5" y="638.7" text-anchor="middle" font-size="11.4" font-weight="700" fill="#0F172A">stream_with_fallback(messages, tools)</text><rect x="662.5" y="654" width="278" height="16" rx="4" fill="#FFFFFF" fill-opacity="0.92"/><text x="801.5" y="664.7" text-anchor="middle" font-size="10.2" font-weight="500" fill="#64748B">主推論 SSE（異常自動熔斷切換並發 StreamRestart）</text></g><g id="step-step-7" class="diagram-el" data-el-id="step-7"><line x1="1111" y1="716" x2="496" y2="716" stroke="#475569" stroke-width="2" stroke-dasharray="5,4" marker-end="url(#arr-return)"/><rect x="648.5" y="692" width="310" height="20" rx="6" fill="#FFFFFF" fill-opacity="0.95"/><circle cx="664.5" cy="702.0" r="9.2" fill="#475569"/><text x="664.5" y="705.5" text-anchor="middle" font-size="9.6" font-weight="800" fill="#FFFFFF">6</text><text x="814.5" y="704.7" text-anchor="middle" font-size="11.4" font-weight="700" fill="#0F172A">TextDelta / ThinkingDelta / ToolCallStart</text><rect x="722.5" y="720" width="162" height="16" rx="4" fill="#FFFFFF" fill-opacity="0.92"/><text x="803.5" y="730.7" text-anchor="middle" font-size="10.2" font-weight="500" fill="#64748B">即時轉發至 UI 並累積工具參數</text></g><g id="step-step-8" class="diagram-el" data-el-id="step-8"><line x1="494" y1="782" x2="1424" y2="782" stroke="#EA580C" stroke-width="2" stroke-dasharray="6,4" marker-end="url(#arr-async)"/><rect x="848.0" y="758" width="222" height="20" rx="6" fill="#FFFFFF" fill-opacity="0.95"/><circle cx="879.5" cy="768.0" r="9.2" fill="#EA580C"/><text x="879.5" y="771.5" text-anchor="middle" font-size="9.6" font-weight="800" fill="#FFFFFF">7</text><text x="970.0" y="770.7" text-anchor="middle" font-size="11.4" font-weight="700" fill="#0F172A">maybe_launch(tool_call)</text><rect x="848.0" y="786" width="222" height="16" rx="4" fill="#FFFFFF" fill-opacity="0.92"/><text x="959.0" y="796.7" text-anchor="middle" font-size="10.2" font-weight="500" fill="#64748B">串流期對唯讀工具執行前綴守門搶先平行啟動</text></g><g id="step-step-9" class="diagram-el" data-el-id="step-9"><line x1="1438" y1="848" x2="1738" y2="848" stroke="#059669" stroke-width="2" stroke-dasharray="6,4" marker-end="url(#arr-dispatch)"/><rect x="1462.5" y="824" width="251" height="20" rx="6" fill="#FFFFFF" fill-opacity="0.95"/><circle cx="1478.5" cy="834.0" r="9.2" fill="#059669"/><text x="1478.5" y="837.5" text-anchor="middle" font-size="9.6" font-weight="800" fill="#FFFFFF">8</text><text x="1599.0" y="836.7" text-anchor="middle" font-size="11.4" font-weight="700" fill="#0F172A">validate_args() &amp; decide_async()</text><rect x="1495.0" y="852" width="186" height="16" rx="4" fill="#FFFFFF" fill-opacity="0.92"/><text x="1588.0" y="862.7" text-anchor="middle" font-size="10.2" font-weight="500" fill="#64748B">權限前 Schema 檢核與唯讀工具放行</text></g><g id="step-step-10" class="diagram-el" data-el-id="step-10"><line x1="494" y1="914" x2="795" y2="914" stroke="#64748B" stroke-width="2" marker-end="url(#arr-sync)"/><rect x="529.0" y="890" width="231" height="20" rx="6" fill="#FFFFFF" fill-opacity="0.95"/><circle cx="545.0" cy="900.0" r="9.2" fill="#64748B"/><text x="545.0" y="903.5" text-anchor="middle" font-size="9.6" font-weight="800" fill="#FFFFFF">9</text><text x="655.5" y="902.7" text-anchor="middle" font-size="11.4" font-weight="700" fill="#0F172A">session.append(assistant_msg)</text><rect x="538.5" y="918" width="212" height="16" rx="4" fill="#FFFFFF" fill-opacity="0.92"/><text x="644.5" y="928.7" text-anchor="middle" font-size="10.2" font-weight="500" fill="#64748B">原子寫入 Assistant 訊息至 JSONL WAL</text></g><g id="step-step-11" class="diagram-el" data-el-id="step-11"><line x1="494" y1="1030" x2="1424" y2="1030" stroke="#64748B" stroke-width="2" marker-end="url(#arr-sync)"/><rect x="837.0" y="1006" width="244" height="20" rx="6" fill="#FFFFFF" fill-opacity="0.95"/><circle cx="853.0" cy="1016.0" r="9.2" fill="#64748B"/><text x="853.0" y="1019.5" text-anchor="middle" font-size="9.6" font-weight="800" fill="#FFFFFF">10</text><text x="970.0" y="1018.7" text-anchor="middle" font-size="11.4" font-weight="700" fill="#0F172A">execute_tool_batch() / finish()</text><rect x="864.0" y="1034" width="190" height="16" rx="4" fill="#FFFFFF" fill-opacity="0.92"/><text x="959.0" y="1044.7" text-anchor="middle" font-size="10.2" font-weight="500" fill="#64748B">收斂早期結果並依序執行剩餘寫入工具</text></g><g id="step-step-12" class="diagram-el" data-el-id="step-12"><line x1="1438" y1="1096" x2="1738" y2="1096" stroke="#64748B" stroke-width="2" marker-end="url(#arr-sync)"/><rect x="1443.0" y="1072" width="290" height="20" rx="6" fill="#FFFFFF" fill-opacity="0.95"/><circle cx="1459.0" cy="1082.0" r="9.2" fill="#64748B"/><text x="1459.0" y="1085.5" text-anchor="middle" font-size="9.6" font-weight="800" fill="#FFFFFF">11</text><text x="1599.0" y="1084.7" text-anchor="middle" font-size="11.4" font-weight="700" fill="#0F172A">decide_async() &amp; checkpoint.snapshot()</text><rect x="1444.0" y="1100" width="288" height="16" rx="4" fill="#FFFFFF" fill-opacity="0.92"/><text x="1588.0" y="1110.7" text-anchor="middle" font-size="10.2" font-weight="500" fill="#64748B">寫前 Git 快照、6 模式裁決（ask 回呼 UI）與 OS 沙箱</text></g><g id="step-step-13" class="diagram-el" data-el-id="step-13"><line x1="1438" y1="1162" x2="1738" y2="1162" stroke="#059669" stroke-width="2" stroke-dasharray="6,4" marker-end="url(#arr-dispatch)"/><rect x="1454.0" y="1138" width="268" height="20" rx="6" fill="#FFFFFF" fill-opacity="0.95"/><circle cx="1487.0" cy="1148.0" r="9.2" fill="#059669"/><text x="1487.0" y="1151.5" text-anchor="middle" font-size="9.6" font-weight="800" fill="#FFFFFF">12</text><text x="1599.0" y="1150.7" text-anchor="middle" font-size="11.4" font-weight="700" fill="#0F172A">_dispatch_batches()（執行工具）</text><rect x="1454.0" y="1166" width="268" height="16" rx="4" fill="#FFFFFF" fill-opacity="0.92"/><text x="1588.0" y="1176.7" text-anchor="middle" font-size="10.2" font-weight="500" fill="#64748B">寫入工具序列化執行並透過 CallBreaker 防失敗風暴</text></g><g id="step-step-14" class="diagram-el" data-el-id="step-14"><line x1="1740" y1="1228" x2="1440" y2="1228" stroke="#475569" stroke-width="2" stroke-dasharray="5,4" marker-end="url(#arr-return)"/><rect x="1454.0" y="1204" width="272" height="20" rx="6" fill="#FFFFFF" fill-opacity="0.95"/><circle cx="1490.5" cy="1214.0" r="9.2" fill="#475569"/><text x="1490.5" y="1217.5" text-anchor="middle" font-size="9.6" font-weight="800" fill="#FFFFFF">13</text><text x="1601.0" y="1216.7" text-anchor="middle" font-size="11.4" font-weight="700" fill="#0F172A">ToolResult &amp; hooks.after_call</text><rect x="1454.0" y="1232" width="272" height="16" rx="4" fill="#FFFFFF" fill-opacity="0.92"/><text x="1590.0" y="1242.7" text-anchor="middle" font-size="10.2" font-weight="500" fill="#64748B">回收輸出、超長外置為 Context Pointer 與編後檢查</text></g><g id="step-step-15" class="diagram-el" data-el-id="step-15"><line x1="1426" y1="1294" x2="811" y2="1294" stroke="#475569" stroke-width="2" stroke-dasharray="5,4" marker-end="url(#arr-return)"/><rect x="977.5" y="1270" width="282" height="20" rx="6" fill="#FFFFFF" fill-opacity="0.95"/><circle cx="993.5" cy="1280.0" r="9.2" fill="#475569"/><text x="993.5" y="1283.5" text-anchor="middle" font-size="9.6" font-weight="800" fill="#FFFFFF">14</text><text x="1129.5" y="1282.7" text-anchor="middle" font-size="11.4" font-weight="700" fill="#0F172A">ToolResult Events → session.append()</text><rect x="993.5" y="1298" width="250" height="16" rx="4" fill="#FFFFFF" fill-opacity="0.92"/><text x="1118.5" y="1308.7" text-anchor="middle" font-size="10.2" font-weight="500" fill="#64748B">保證每個 ToolCall 皆有配對 ToolResult 落盤</text></g><g id="step-step-16" class="diagram-el" data-el-id="step-16"><path d="M 494,1360 L 544,1360 L 544,1386 L 496,1386" fill="none" stroke="#059669" stroke-width="2" stroke-linejoin="round" stroke-dasharray="6,4" marker-end="url(#arr-dispatch)"/><rect x="550" y="1356" width="315" height="39" rx="6" fill="#FFFFFF" fill-opacity="0.96"/><circle cx="565" cy="1369" r="9.5" fill="#059669"/><text x="565" y="1372.6" text-anchor="middle" font-size="9.8" font-weight="800" fill="#FFFFFF">15</text><text x="580.0" y="1370.7" font-size="11.4" font-weight="700" fill="#0F172A">evaluate_termination() &amp; LoopGuard</text><text x="580.0" y="1385.7" font-size="10.2" font-weight="500" fill="#64748B">三層防迴圈判定與預算額度檢查，決定 NextTurn 或 Stop</text></g><g id="step-step-17" class="diagram-el" data-el-id="step-17"><line x1="44" y1="1438" x2="1876" y2="1438" stroke="#0F766E" stroke-width="1.2" stroke-dasharray="4,4" opacity="0.5"/><rect x="852.5" y="1425" width="215" height="26" rx="13" fill="#0F766E"/><text x="960.0" y="1442.2" text-anchor="middle" font-size="11.8" font-weight="800" fill="#FFFFFF">階段三：背景記憶萃取與終止事件</text></g><g id="step-step-18" class="diagram-el" data-el-id="step-18"><line x1="494" y1="1510" x2="795" y2="1510" stroke="#EA580C" stroke-width="2" stroke-dasharray="6,4" marker-end="url(#arr-async)"/><rect x="522.0" y="1486" width="245" height="20" rx="6" fill="#FFFFFF" fill-opacity="0.95"/><circle cx="538.5" cy="1496.0" r="9.2" fill="#EA580C"/><text x="538.5" y="1499.5" text-anchor="middle" font-size="9.6" font-weight="800" fill="#FFFFFF">16</text><text x="655.5" y="1498.7" text-anchor="middle" font-size="11.4" font-weight="700" fill="#0F172A">memory_extraction(&#x27;turn_batch&#x27;)</text><rect x="522.0" y="1514" width="245" height="16" rx="4" fill="#FFFFFF" fill-opacity="0.92"/><text x="644.5" y="1524.7" text-anchor="middle" font-size="10.2" font-weight="500" fill="#64748B">非同步零工具背景萃取並更新 FileMemoryStore</text></g><g id="step-step-19" class="diagram-el" data-el-id="step-19"><line x1="482" y1="1576" x2="182" y2="1576" stroke="#475569" stroke-width="2" stroke-dasharray="5,4" marker-end="url(#arr-return)"/><rect x="245.0" y="1552" width="174" height="20" rx="6" fill="#FFFFFF" fill-opacity="0.95"/><circle cx="272.0" cy="1562.0" r="9.2" fill="#475569"/><text x="272.0" y="1565.5" text-anchor="middle" font-size="9.6" font-weight="800" fill="#FFFFFF">17</text><text x="343.0" y="1564.7" text-anchor="middle" font-size="11.4" font-weight="700" fill="#0F172A">ev.Done(terminal)</text><rect x="245.0" y="1580" width="174" height="16" rx="4" fill="#FFFFFF" fill-opacity="0.92"/><text x="332.0" y="1590.7" text-anchor="middle" font-size="10.2" font-weight="500" fill="#64748B">回傳終止原因、輪次與彙總 Usage</text></g></g>
+  <g id="footer-legend">
+    <rect x="32" y="1714" width="1856" height="54" rx="14" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1.2"/>
+    <text x="52" y="1745.5" font-size="12" font-weight="800" fill="#0F172A">互動區塊：</text>
+    <rect x="132" y="1730" width="45" height="22" rx="11" fill="#4F46E5" stroke="#4F46E5" stroke-width="1.2"/><text x="154.5" y="1745" text-anchor="middle" font-size="10.2" font-weight="800" fill="#FFFFFF">LOOP</text><text x="185" y="1745.5" font-size="11.2" font-weight="600" fill="#475569">多輪迴圈區塊</text><rect x="278" y="1730" width="44" height="22" rx="11" fill="#0F766E" stroke="#0F766E" stroke-width="1.2"/><text x="300.0" y="1745" text-anchor="middle" font-size="10.2" font-weight="800" fill="#FFFFFF">PAR</text><text x="330" y="1745.5" font-size="11.2" font-weight="600" fill="#475569">並行執行區塊</text><rect x="423" y="1730" width="44" height="22" rx="11" fill="#D97706" stroke="#D97706" stroke-width="1.2"/><text x="445.0" y="1745" text-anchor="middle" font-size="10.2" font-weight="800" fill="#FFFFFF">ALT</text><text x="475" y="1745.5" font-size="11.2" font-weight="600" fill="#475569">條件分支區塊</text><rect x="568" y="1730" width="44" height="22" rx="11" fill="#0369A1" stroke="#0369A1" stroke-width="1.2"/><text x="590.0" y="1745" text-anchor="middle" font-size="10.2" font-weight="800" fill="#FFFFFF">OPT</text><text x="620" y="1745.5" font-size="11.2" font-weight="600" fill="#475569">選擇性執行區塊</text>
+    <line x1="780" y1="1726" x2="780" y2="1756" stroke="#CBD5E1" stroke-width="1.2"/>
+    <text x="796" y="1745.5" font-size="12" font-weight="800" fill="#0F172A">連線語意：</text>
+    <line x1="870" y1="1741" x2="900" y2="1741" stroke="#64748B" stroke-width="2.2" marker-end="url(#arr-sync)"/><text x="908" y="1745.5" font-size="11.2" font-weight="700" fill="#64748B">同步 API／讀寫／人工操作</text><line x1="1070" y1="1741" x2="1100" y2="1741" stroke="#2563EB" stroke-width="2.2" marker-end="url(#arr-infer)"/><text x="1108" y="1745.5" font-size="11.2" font-weight="700" fill="#2563EB">即時推論／核心輸出結果</text><line x1="1270" y1="1741" x2="1300" y2="1741" stroke="#059669" stroke-width="2.2" stroke-dasharray="6,4" marker-end="url(#arr-dispatch)"/><text x="1308" y="1745.5" font-size="11.2" font-weight="700" fill="#059669">任務派工／快照／版本部署</text><line x1="1470" y1="1741" x2="1500" y2="1741" stroke="#EA580C" stroke-width="2.2" stroke-dasharray="6,4" marker-end="url(#arr-async)"/><text x="1508" y="1745.5" font-size="11.2" font-weight="700" fill="#EA580C">非同步資料流／萃取傳輸</text><line x1="1670" y1="1741" x2="1700" y2="1741" stroke="#475569" stroke-width="2.2" stroke-dasharray="5,4" marker-end="url(#arr-return)"/><text x="1708" y="1745.5" font-size="11.2" font-weight="700" fill="#475569">回傳結果／事件串流</text>
+  </g>
+</svg>
+</template>
+<template id="tpl-0-dark"><svg xmlns="http://www.w3.org/2000/svg" width="1920" height="1790" viewBox="0 0 1920 1790">
+  <style>
+    text { font-family: 'Inter', 'Noto Sans TC', 'Microsoft JhengHei', 'PingFang TC', -apple-system, BlinkMacSystemFont, sans-serif; }
+  </style>
+  <defs>
+    <filter id="card-shadow" x="-8%" y="-8%" width="116%" height="124%">
+      <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#020617" flood-opacity="0.42"/>
+    </filter>
+    <filter id="hub-shadow" x="-6%" y="-6%" width="112%" height="116%">
+      <feDropShadow dx="0" dy="4" stdDeviation="8" flood-color="#3B82F6" flood-opacity="0.28"/>
+    </filter>
+    <marker id="arr-sync" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#CBD5E1"/></marker><marker id="arr-async" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#FB923C"/></marker><marker id="arr-infer" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#60A5FA"/></marker><marker id="arr-dispatch" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#34D399"/></marker><marker id="arr-artifact" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#F87171"/></marker><marker id="arr-return" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#94A3B8"/></marker><marker id="arr-cycle" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#F472B6"/></marker>
+  </defs>
+  <rect width="1920" height="1790" fill="#0F1419"/>
+  <g id="header">
+    <rect x="32" y="24" width="44" height="44" rx="12" fill="#172554" stroke="#60A5FA" stroke-width="1.2"/><g transform="translate(42,34)"><path d="M20 11a8 8 0 0 0-14.5-4.5L4 8.5M4 13a8 8 0 0 0 14.5 4.5L20 15.5" stroke="#60A5FA" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M4 4v4.5h4.5M20 20v-4.5h-4.5" stroke="#60A5FA" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g>
+    <text x="90" y="45" font-size="24" font-weight="800" fill="#F8FAFC">Penna — 單輪執行與串流工具生命週期（Turn Lifecycle）</text>
+    <text x="90" y="69" font-size="13.8" font-weight="600" fill="#CBD5E1">CLI / TurnRunner / Context &amp; Session / ModelPool / StreamingToolExecutor / Permission &amp; Tools &amp; Sandbox</text>
+    
+  </g>
+  <g id="frames-bg"><g id="frame-bg-0"><rect x="420" y="536" width="1394" height="948" rx="14" fill="#171B2E" fill-opacity="0.65" stroke="#818CF8" stroke-width="1.6"/></g></g>
+  <g id="lifelines"><line x1="174" y1="180" x2="174" y2="1648" stroke="#334155" stroke-width="1.8" stroke-dasharray="6,5"/><line x1="488" y1="180" x2="488" y2="1648" stroke="#334155" stroke-width="1.8" stroke-dasharray="6,5"/><line x1="803" y1="180" x2="803" y2="1648" stroke="#334155" stroke-width="1.8" stroke-dasharray="6,5"/><line x1="1117" y1="180" x2="1117" y2="1648" stroke="#334155" stroke-width="1.8" stroke-dasharray="6,5"/><line x1="1432" y1="180" x2="1432" y2="1648" stroke="#334155" stroke-width="1.8" stroke-dasharray="6,5"/><line x1="1746" y1="180" x2="1746" y2="1648" stroke="#334155" stroke-width="1.8" stroke-dasharray="6,5"/></g>
+  <g id="activations"><rect x="482" y="270" width="12" height="1318" rx="4" fill="#171B2E" stroke="#818CF8" stroke-width="1.8"/><rect x="1111" y="642" width="12" height="86" rx="4" fill="#1D1830" stroke="#A78BFA" stroke-width="1.8"/><rect x="1426" y="774" width="12" height="532" rx="4" fill="#241A15" stroke="#F59E0B" stroke-width="1.8"/></g>
+  <g id="frames-fg"><g id="frame-fg-0"><path d="M 420,550 Q 420,536 434,536 L 484,536 L 474,560 L 420,560 Z" fill="#4F46E5"/><text x="447.0" y="552" text-anchor="middle" font-size="10.8" font-weight="800" fill="#FFFFFF">LOOP</text><rect x="484" y="539" width="310" height="20" rx="6" fill="#1E293B" fill-opacity="0.95" stroke="#334155" stroke-width="1"/><text x="492" y="552.5" font-size="11.4" font-weight="700" fill="#A5B4FC">while NextTurn（多輪執行直到終止條件或預算上限）</text></g><line x1="422" y1="986" x2="1812" y2="986" stroke="#818CF8" stroke-width="1.4" stroke-dasharray="6,4"/><rect x="434" y="990" width="245" height="20" rx="6" fill="#1E293B" fill-opacity="0.96" stroke="#334155" stroke-width="1"/><text x="442" y="1003.5" font-size="10.8" font-weight="700" fill="#A5B4FC">[串流完成：工具批次寫入序列化與結果採用]</text></g>
+  <g id="participants"><g id="participant-cli" class="diagram-el" data-el-id="cli"><rect x="56" y="112" width="236" height="68" rx="14" fill="#1E293B" stroke="#60A5FA" stroke-width="2" filter="url(#card-shadow)"/><rect x="68" y="129" width="34" height="34" rx="9" fill="#142038"/><g transform="translate(73,134)"><rect x="3" y="4" width="18" height="16" rx="2.5" stroke="#60A5FA" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M7.5 10l3 2.5-3 2.5M12.5 15h4" stroke="#60A5FA" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g><text x="110.0" y="143.4" font-size="13.2" font-weight="800" fill="#F1F5F9">CLI / TUI / ACP</text><text x="110.0" y="158.2" font-size="10.4" font-weight="500" fill="#94A3B8">app.py・acp.py</text><rect x="70" y="1648" width="208" height="34" rx="10" fill="#142038" stroke="#3B82F6" stroke-width="1.4"/><text x="174.0" y="1669.2" text-anchor="middle" font-size="12.0" font-weight="700" fill="#FFFFFF">CLI / TUI / ACP</text></g><g id="participant-loop" class="diagram-el" data-el-id="loop"><rect x="370" y="112" width="236" height="68" rx="14" fill="#1E293B" stroke="#818CF8" stroke-width="2" filter="url(#card-shadow)"/><rect x="382" y="129" width="34" height="34" rx="9" fill="#171B2E"/><g transform="translate(387,134)"><path d="M20 11a8 8 0 0 0-14.5-4.5L4 8.5M4 13a8 8 0 0 0 14.5 4.5L20 15.5" stroke="#818CF8" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M4 4v4.5h4.5M20 20v-4.5h-4.5" stroke="#818CF8" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g><text x="424.0" y="143.4" font-size="13.2" font-weight="800" fill="#F1F5F9">TurnRunner</text><text x="424.0" y="158.2" font-size="10.4" font-weight="500" fill="#94A3B8">runtime/core/loop.py</text><rect x="384" y="1648" width="208" height="34" rx="10" fill="#171B2E" stroke="#6366F1" stroke-width="1.4"/><text x="488.0" y="1669.2" text-anchor="middle" font-size="12.0" font-weight="700" fill="#FFFFFF">TurnRunner</text></g><g id="participant-ctx" class="diagram-el" data-el-id="ctx"><rect x="685" y="112" width="236" height="68" rx="14" fill="#1E293B" stroke="#2DD4BF" stroke-width="2" filter="url(#card-shadow)"/><rect x="697" y="129" width="34" height="34" rx="9" fill="#122328"/><g transform="translate(702,134)"><ellipse cx="12" cy="6" rx="7.5" ry="2.8" stroke="#2DD4BF" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M4.5 6v12c0 1.6 3.4 2.8 7.5 2.8s7.5-1.2 7.5-2.8V6M4.5 12c0 1.6 3.4 2.8 7.5 2.8s7.5-1.2 7.5-2.8" stroke="#2DD4BF" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g><text x="739.0" y="143.4" font-size="13.2" font-weight="800" fill="#F1F5F9">Context &amp; Session</text><text x="739.0" y="158.2" font-size="10.4" font-weight="500" fill="#94A3B8">session・compaction・memory</text><rect x="699" y="1648" width="208" height="34" rx="10" fill="#122328" stroke="#14B8A6" stroke-width="1.4"/><text x="803.0" y="1669.2" text-anchor="middle" font-size="12.0" font-weight="700" fill="#FFFFFF">Context &amp; Session</text></g><g id="participant-model" class="diagram-el" data-el-id="model"><rect x="999" y="112" width="236" height="68" rx="14" fill="#1E293B" stroke="#A78BFA" stroke-width="2" filter="url(#card-shadow)"/><rect x="1011" y="129" width="34" height="34" rx="9" fill="#1D1830"/><g transform="translate(1016,134)"><rect x="3" y="14" width="18" height="6" rx="2" stroke="#A78BFA" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M7 17h.01M11 17h.01M17 14V7M13.5 9.5a5 5 0 0 1 7 0M15.2 11.5a2.5 2.5 0 0 1 3.6 0" stroke="#A78BFA" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g><text x="1053.0" y="143.4" font-size="13.2" font-weight="800" fill="#F1F5F9">ModelPool</text><text x="1053.0" y="158.2" font-size="10.4" font-weight="500" fill="#94A3B8">pool.py・providers/</text><rect x="1013" y="1648" width="208" height="34" rx="10" fill="#1D1830" stroke="#8B5CF6" stroke-width="1.4"/><text x="1117.0" y="1669.2" text-anchor="middle" font-size="12.0" font-weight="700" fill="#FFFFFF">ModelPool</text></g><g id="participant-exec" class="diagram-el" data-el-id="exec"><rect x="1314" y="112" width="236" height="68" rx="14" fill="#1E293B" stroke="#F59E0B" stroke-width="2" filter="url(#card-shadow)"/><rect x="1326" y="129" width="34" height="34" rx="9" fill="#241A15"/><g transform="translate(1331,134)"><path d="M13 2L4.5 13.5H12L11 22l8.5-11.5H12L13 2z" stroke="#F59E0B" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g><text x="1368.0" y="143.4" font-size="13.2" font-weight="800" fill="#F1F5F9">StreamingToolExecutor</text><text x="1368.0" y="158.2" font-size="10.4" font-weight="500" fill="#94A3B8">runtime/core/executor.py</text><rect x="1328" y="1648" width="208" height="34" rx="10" fill="#241A15" stroke="#D97706" stroke-width="1.4"/><text x="1432.0" y="1669.2" text-anchor="middle" font-size="12.0" font-weight="700" fill="#FFFFFF">StreamingToolExecutor</text></g><g id="participant-perm" class="diagram-el" data-el-id="perm"><rect x="1628" y="112" width="236" height="68" rx="14" fill="#1E293B" stroke="#38BDF8" stroke-width="2" filter="url(#card-shadow)"/><rect x="1640" y="129" width="34" height="34" rx="9" fill="#122230"/><g transform="translate(1645,134)"><path d="M12 3l7 3v5c0 4.8-3 8.4-7 10-4-1.6-7-5.2-7-10V6l7-3z" stroke="#38BDF8" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M9.5 12l1.8 1.8 3.5-3.8" stroke="#38BDF8" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g><text x="1682.0" y="143.4" font-size="13.2" font-weight="800" fill="#F1F5F9">Permission &amp; Tools</text><text x="1682.0" y="158.2" font-size="10.4" font-weight="500" fill="#94A3B8">engine・checkpoint・sandbox</text><rect x="1642" y="1648" width="208" height="34" rx="10" fill="#122230" stroke="#0EA5E9" stroke-width="1.4"/><text x="1746.0" y="1669.2" text-anchor="middle" font-size="12.0" font-weight="700" fill="#FFFFFF">Permission &amp; Tools</text></g></g>
+  <g id="steps"><g id="step-step-0" class="diagram-el" data-el-id="step-0"><line x1="44" y1="224" x2="1876" y2="224" stroke="#2563EB" stroke-width="1.2" stroke-dasharray="4,4" opacity="0.5"/><rect x="831.0" y="211" width="258" height="26" rx="13" fill="#2563EB"/><text x="960.0" y="228.2" text-anchor="middle" font-size="11.8" font-weight="800" fill="#FFFFFF">階段一：啟動、Session 修復與輸入鉤子</text></g><g id="step-step-1" class="diagram-el" data-el-id="step-1"><line x1="180" y1="278" x2="480" y2="278" stroke="#CBD5E1" stroke-width="2" marker-end="url(#arr-sync)"/><rect x="244.0" y="254" width="172" height="20" rx="6" fill="#161E2E" fill-opacity="0.95" stroke="#334155" stroke-width="1"/><circle cx="260.0" cy="264.0" r="9.2" fill="#CBD5E1"/><text x="260.0" y="267.5" text-anchor="middle" font-size="9.6" font-weight="800" fill="#FFFFFF">1</text><text x="341.0" y="266.7" text-anchor="middle" font-size="11.4" font-weight="700" fill="#F1F5F9">query(prompt, agent)</text><rect x="248.0" y="282" width="164" height="16" rx="4" fill="#161E2E" fill-opacity="0.92" stroke="#334155" stroke-width="1"/><text x="330.0" y="292.7" text-anchor="middle" font-size="10.2" font-weight="500" fill="#94A3B8">開啟非同步 Typed Event 串流</text></g><g id="step-step-2" class="diagram-el" data-el-id="step-2"><line x1="494" y1="344" x2="795" y2="344" stroke="#CBD5E1" stroke-width="2" marker-end="url(#arr-sync)"/><rect x="502.5" y="320" width="284" height="20" rx="6" fill="#161E2E" fill-opacity="0.95" stroke="#334155" stroke-width="1"/><circle cx="518.5" cy="330.0" r="9.2" fill="#CBD5E1"/><text x="518.5" y="333.5" text-anchor="middle" font-size="9.6" font-weight="800" fill="#FFFFFF">2</text><text x="655.5" y="332.7" text-anchor="middle" font-size="11.4" font-weight="700" fill="#F1F5F9">session.repair() &amp; _select_memories()</text><rect x="559.5" y="348" width="170" height="16" rx="4" fill="#161E2E" fill-opacity="0.92" stroke="#334155" stroke-width="1"/><text x="644.5" y="358.7" text-anchor="middle" font-size="10.2" font-weight="500" fill="#94A3B8">修復未配對工具並選取作用域記憶</text></g><g id="step-step-3" class="diagram-el" data-el-id="step-3"><path d="M 494,410 L 544,410 L 544,436 L 496,436" fill="none" stroke="#34D399" stroke-width="2" stroke-linejoin="round" stroke-dasharray="6,4" marker-end="url(#arr-dispatch)"/><rect x="550" y="406" width="254" height="39" rx="6" fill="#1E293B" fill-opacity="0.96" stroke="#334155" stroke-width="1"/><circle cx="565" cy="419" r="9.5" fill="#34D399"/><text x="565" y="422.6" text-anchor="middle" font-size="9.8" font-weight="800" fill="#FFFFFF">3</text><text x="580.0" y="420.7" font-size="11.4" font-weight="700" fill="#F1F5F9">hooks.user_prompt_submit</text><text x="580.0" y="435.7" font-size="10.2" font-weight="500" fill="#94A3B8">執行設定與外掛鉤子（? / runtime-bound）</text></g><g id="step-step-4" class="diagram-el" data-el-id="step-4"><line x1="44" y1="488" x2="1876" y2="488" stroke="#4F46E5" stroke-width="1.2" stroke-dasharray="4,4" opacity="0.5"/><rect x="834.5" y="475" width="251" height="26" rx="13" fill="#4F46E5"/><text x="960.0" y="492.2" text-anchor="middle" font-size="11.8" font-weight="800" fill="#FFFFFF">階段二：壓縮、模型串流與唯讀早期派發</text></g><g id="step-step-5" class="diagram-el" data-el-id="step-5"><line x1="494" y1="584" x2="795" y2="584" stroke="#CBD5E1" stroke-width="2" marker-end="url(#arr-sync)"/><rect x="512.5" y="560" width="264" height="20" rx="6" fill="#161E2E" fill-opacity="0.95" stroke="#334155" stroke-width="1"/><circle cx="528.5" cy="570.0" r="9.2" fill="#CBD5E1"/><text x="528.5" y="573.5" text-anchor="middle" font-size="9.6" font-weight="800" fill="#FFFFFF">4</text><text x="655.5" y="572.7" text-anchor="middle" font-size="11.4" font-weight="700" fill="#F1F5F9">prepare_turn() / compact_context()</text><rect x="559.5" y="588" width="170" height="16" rx="4" fill="#161E2E" fill-opacity="0.92" stroke="#334155" stroke-width="1"/><text x="644.5" y="598.7" text-anchor="middle" font-size="10.2" font-weight="500" fill="#94A3B8">組裝凍結前綴、必要時三階段壓縮</text></g><g id="step-step-6" class="diagram-el" data-el-id="step-6"><line x1="494" y1="650" x2="1109" y2="650" stroke="#60A5FA" stroke-width="2" marker-end="url(#arr-infer)"/><rect x="659.5" y="626" width="284" height="20" rx="6" fill="#161E2E" fill-opacity="0.95" stroke="#334155" stroke-width="1"/><circle cx="675.5" cy="636.0" r="9.2" fill="#60A5FA"/><text x="675.5" y="639.5" text-anchor="middle" font-size="9.6" font-weight="800" fill="#FFFFFF">5</text><text x="812.5" y="638.7" text-anchor="middle" font-size="11.4" font-weight="700" fill="#F1F5F9">stream_with_fallback(messages, tools)</text><rect x="662.5" y="654" width="278" height="16" rx="4" fill="#161E2E" fill-opacity="0.92" stroke="#334155" stroke-width="1"/><text x="801.5" y="664.7" text-anchor="middle" font-size="10.2" font-weight="500" fill="#94A3B8">主推論 SSE（異常自動熔斷切換並發 StreamRestart）</text></g><g id="step-step-7" class="diagram-el" data-el-id="step-7"><line x1="1111" y1="716" x2="496" y2="716" stroke="#94A3B8" stroke-width="2" stroke-dasharray="5,4" marker-end="url(#arr-return)"/><rect x="648.5" y="692" width="310" height="20" rx="6" fill="#161E2E" fill-opacity="0.95" stroke="#334155" stroke-width="1"/><circle cx="664.5" cy="702.0" r="9.2" fill="#94A3B8"/><text x="664.5" y="705.5" text-anchor="middle" font-size="9.6" font-weight="800" fill="#FFFFFF">6</text><text x="814.5" y="704.7" text-anchor="middle" font-size="11.4" font-weight="700" fill="#F1F5F9">TextDelta / ThinkingDelta / ToolCallStart</text><rect x="722.5" y="720" width="162" height="16" rx="4" fill="#161E2E" fill-opacity="0.92" stroke="#334155" stroke-width="1"/><text x="803.5" y="730.7" text-anchor="middle" font-size="10.2" font-weight="500" fill="#94A3B8">即時轉發至 UI 並累積工具參數</text></g><g id="step-step-8" class="diagram-el" data-el-id="step-8"><line x1="494" y1="782" x2="1424" y2="782" stroke="#FB923C" stroke-width="2" stroke-dasharray="6,4" marker-end="url(#arr-async)"/><rect x="848.0" y="758" width="222" height="20" rx="6" fill="#161E2E" fill-opacity="0.95" stroke="#334155" stroke-width="1"/><circle cx="879.5" cy="768.0" r="9.2" fill="#FB923C"/><text x="879.5" y="771.5" text-anchor="middle" font-size="9.6" font-weight="800" fill="#FFFFFF">7</text><text x="970.0" y="770.7" text-anchor="middle" font-size="11.4" font-weight="700" fill="#F1F5F9">maybe_launch(tool_call)</text><rect x="848.0" y="786" width="222" height="16" rx="4" fill="#161E2E" fill-opacity="0.92" stroke="#334155" stroke-width="1"/><text x="959.0" y="796.7" text-anchor="middle" font-size="10.2" font-weight="500" fill="#94A3B8">串流期對唯讀工具執行前綴守門搶先平行啟動</text></g><g id="step-step-9" class="diagram-el" data-el-id="step-9"><line x1="1438" y1="848" x2="1738" y2="848" stroke="#34D399" stroke-width="2" stroke-dasharray="6,4" marker-end="url(#arr-dispatch)"/><rect x="1462.5" y="824" width="251" height="20" rx="6" fill="#161E2E" fill-opacity="0.95" stroke="#334155" stroke-width="1"/><circle cx="1478.5" cy="834.0" r="9.2" fill="#34D399"/><text x="1478.5" y="837.5" text-anchor="middle" font-size="9.6" font-weight="800" fill="#FFFFFF">8</text><text x="1599.0" y="836.7" text-anchor="middle" font-size="11.4" font-weight="700" fill="#F1F5F9">validate_args() &amp; decide_async()</text><rect x="1495.0" y="852" width="186" height="16" rx="4" fill="#161E2E" fill-opacity="0.92" stroke="#334155" stroke-width="1"/><text x="1588.0" y="862.7" text-anchor="middle" font-size="10.2" font-weight="500" fill="#94A3B8">權限前 Schema 檢核與唯讀工具放行</text></g><g id="step-step-10" class="diagram-el" data-el-id="step-10"><line x1="494" y1="914" x2="795" y2="914" stroke="#CBD5E1" stroke-width="2" marker-end="url(#arr-sync)"/><rect x="529.0" y="890" width="231" height="20" rx="6" fill="#161E2E" fill-opacity="0.95" stroke="#334155" stroke-width="1"/><circle cx="545.0" cy="900.0" r="9.2" fill="#CBD5E1"/><text x="545.0" y="903.5" text-anchor="middle" font-size="9.6" font-weight="800" fill="#FFFFFF">9</text><text x="655.5" y="902.7" text-anchor="middle" font-size="11.4" font-weight="700" fill="#F1F5F9">session.append(assistant_msg)</text><rect x="538.5" y="918" width="212" height="16" rx="4" fill="#161E2E" fill-opacity="0.92" stroke="#334155" stroke-width="1"/><text x="644.5" y="928.7" text-anchor="middle" font-size="10.2" font-weight="500" fill="#94A3B8">原子寫入 Assistant 訊息至 JSONL WAL</text></g><g id="step-step-11" class="diagram-el" data-el-id="step-11"><line x1="494" y1="1030" x2="1424" y2="1030" stroke="#CBD5E1" stroke-width="2" marker-end="url(#arr-sync)"/><rect x="837.0" y="1006" width="244" height="20" rx="6" fill="#161E2E" fill-opacity="0.95" stroke="#334155" stroke-width="1"/><circle cx="853.0" cy="1016.0" r="9.2" fill="#CBD5E1"/><text x="853.0" y="1019.5" text-anchor="middle" font-size="9.6" font-weight="800" fill="#FFFFFF">10</text><text x="970.0" y="1018.7" text-anchor="middle" font-size="11.4" font-weight="700" fill="#F1F5F9">execute_tool_batch() / finish()</text><rect x="864.0" y="1034" width="190" height="16" rx="4" fill="#161E2E" fill-opacity="0.92" stroke="#334155" stroke-width="1"/><text x="959.0" y="1044.7" text-anchor="middle" font-size="10.2" font-weight="500" fill="#94A3B8">收斂早期結果並依序執行剩餘寫入工具</text></g><g id="step-step-12" class="diagram-el" data-el-id="step-12"><line x1="1438" y1="1096" x2="1738" y2="1096" stroke="#CBD5E1" stroke-width="2" marker-end="url(#arr-sync)"/><rect x="1443.0" y="1072" width="290" height="20" rx="6" fill="#161E2E" fill-opacity="0.95" stroke="#334155" stroke-width="1"/><circle cx="1459.0" cy="1082.0" r="9.2" fill="#CBD5E1"/><text x="1459.0" y="1085.5" text-anchor="middle" font-size="9.6" font-weight="800" fill="#FFFFFF">11</text><text x="1599.0" y="1084.7" text-anchor="middle" font-size="11.4" font-weight="700" fill="#F1F5F9">decide_async() &amp; checkpoint.snapshot()</text><rect x="1444.0" y="1100" width="288" height="16" rx="4" fill="#161E2E" fill-opacity="0.92" stroke="#334155" stroke-width="1"/><text x="1588.0" y="1110.7" text-anchor="middle" font-size="10.2" font-weight="500" fill="#94A3B8">寫前 Git 快照、6 模式裁決（ask 回呼 UI）與 OS 沙箱</text></g><g id="step-step-13" class="diagram-el" data-el-id="step-13"><line x1="1438" y1="1162" x2="1738" y2="1162" stroke="#34D399" stroke-width="2" stroke-dasharray="6,4" marker-end="url(#arr-dispatch)"/><rect x="1454.0" y="1138" width="268" height="20" rx="6" fill="#161E2E" fill-opacity="0.95" stroke="#334155" stroke-width="1"/><circle cx="1487.0" cy="1148.0" r="9.2" fill="#34D399"/><text x="1487.0" y="1151.5" text-anchor="middle" font-size="9.6" font-weight="800" fill="#FFFFFF">12</text><text x="1599.0" y="1150.7" text-anchor="middle" font-size="11.4" font-weight="700" fill="#F1F5F9">_dispatch_batches()（執行工具）</text><rect x="1454.0" y="1166" width="268" height="16" rx="4" fill="#161E2E" fill-opacity="0.92" stroke="#334155" stroke-width="1"/><text x="1588.0" y="1176.7" text-anchor="middle" font-size="10.2" font-weight="500" fill="#94A3B8">寫入工具序列化執行並透過 CallBreaker 防失敗風暴</text></g><g id="step-step-14" class="diagram-el" data-el-id="step-14"><line x1="1740" y1="1228" x2="1440" y2="1228" stroke="#94A3B8" stroke-width="2" stroke-dasharray="5,4" marker-end="url(#arr-return)"/><rect x="1454.0" y="1204" width="272" height="20" rx="6" fill="#161E2E" fill-opacity="0.95" stroke="#334155" stroke-width="1"/><circle cx="1490.5" cy="1214.0" r="9.2" fill="#94A3B8"/><text x="1490.5" y="1217.5" text-anchor="middle" font-size="9.6" font-weight="800" fill="#FFFFFF">13</text><text x="1601.0" y="1216.7" text-anchor="middle" font-size="11.4" font-weight="700" fill="#F1F5F9">ToolResult &amp; hooks.after_call</text><rect x="1454.0" y="1232" width="272" height="16" rx="4" fill="#161E2E" fill-opacity="0.92" stroke="#334155" stroke-width="1"/><text x="1590.0" y="1242.7" text-anchor="middle" font-size="10.2" font-weight="500" fill="#94A3B8">回收輸出、超長外置為 Context Pointer 與編後檢查</text></g><g id="step-step-15" class="diagram-el" data-el-id="step-15"><line x1="1426" y1="1294" x2="811" y2="1294" stroke="#94A3B8" stroke-width="2" stroke-dasharray="5,4" marker-end="url(#arr-return)"/><rect x="977.5" y="1270" width="282" height="20" rx="6" fill="#161E2E" fill-opacity="0.95" stroke="#334155" stroke-width="1"/><circle cx="993.5" cy="1280.0" r="9.2" fill="#94A3B8"/><text x="993.5" y="1283.5" text-anchor="middle" font-size="9.6" font-weight="800" fill="#FFFFFF">14</text><text x="1129.5" y="1282.7" text-anchor="middle" font-size="11.4" font-weight="700" fill="#F1F5F9">ToolResult Events → session.append()</text><rect x="993.5" y="1298" width="250" height="16" rx="4" fill="#161E2E" fill-opacity="0.92" stroke="#334155" stroke-width="1"/><text x="1118.5" y="1308.7" text-anchor="middle" font-size="10.2" font-weight="500" fill="#94A3B8">保證每個 ToolCall 皆有配對 ToolResult 落盤</text></g><g id="step-step-16" class="diagram-el" data-el-id="step-16"><path d="M 494,1360 L 544,1360 L 544,1386 L 496,1386" fill="none" stroke="#34D399" stroke-width="2" stroke-linejoin="round" stroke-dasharray="6,4" marker-end="url(#arr-dispatch)"/><rect x="550" y="1356" width="315" height="39" rx="6" fill="#1E293B" fill-opacity="0.96" stroke="#334155" stroke-width="1"/><circle cx="565" cy="1369" r="9.5" fill="#34D399"/><text x="565" y="1372.6" text-anchor="middle" font-size="9.8" font-weight="800" fill="#FFFFFF">15</text><text x="580.0" y="1370.7" font-size="11.4" font-weight="700" fill="#F1F5F9">evaluate_termination() &amp; LoopGuard</text><text x="580.0" y="1385.7" font-size="10.2" font-weight="500" fill="#94A3B8">三層防迴圈判定與預算額度檢查，決定 NextTurn 或 Stop</text></g><g id="step-step-17" class="diagram-el" data-el-id="step-17"><line x1="44" y1="1438" x2="1876" y2="1438" stroke="#0F766E" stroke-width="1.2" stroke-dasharray="4,4" opacity="0.5"/><rect x="852.5" y="1425" width="215" height="26" rx="13" fill="#0F766E"/><text x="960.0" y="1442.2" text-anchor="middle" font-size="11.8" font-weight="800" fill="#FFFFFF">階段三：背景記憶萃取與終止事件</text></g><g id="step-step-18" class="diagram-el" data-el-id="step-18"><line x1="494" y1="1510" x2="795" y2="1510" stroke="#FB923C" stroke-width="2" stroke-dasharray="6,4" marker-end="url(#arr-async)"/><rect x="522.0" y="1486" width="245" height="20" rx="6" fill="#161E2E" fill-opacity="0.95" stroke="#334155" stroke-width="1"/><circle cx="538.5" cy="1496.0" r="9.2" fill="#FB923C"/><text x="538.5" y="1499.5" text-anchor="middle" font-size="9.6" font-weight="800" fill="#FFFFFF">16</text><text x="655.5" y="1498.7" text-anchor="middle" font-size="11.4" font-weight="700" fill="#F1F5F9">memory_extraction(&#x27;turn_batch&#x27;)</text><rect x="522.0" y="1514" width="245" height="16" rx="4" fill="#161E2E" fill-opacity="0.92" stroke="#334155" stroke-width="1"/><text x="644.5" y="1524.7" text-anchor="middle" font-size="10.2" font-weight="500" fill="#94A3B8">非同步零工具背景萃取並更新 FileMemoryStore</text></g><g id="step-step-19" class="diagram-el" data-el-id="step-19"><line x1="482" y1="1576" x2="182" y2="1576" stroke="#94A3B8" stroke-width="2" stroke-dasharray="5,4" marker-end="url(#arr-return)"/><rect x="245.0" y="1552" width="174" height="20" rx="6" fill="#161E2E" fill-opacity="0.95" stroke="#334155" stroke-width="1"/><circle cx="272.0" cy="1562.0" r="9.2" fill="#94A3B8"/><text x="272.0" y="1565.5" text-anchor="middle" font-size="9.6" font-weight="800" fill="#FFFFFF">17</text><text x="343.0" y="1564.7" text-anchor="middle" font-size="11.4" font-weight="700" fill="#F1F5F9">ev.Done(terminal)</text><rect x="245.0" y="1580" width="174" height="16" rx="4" fill="#161E2E" fill-opacity="0.92" stroke="#334155" stroke-width="1"/><text x="332.0" y="1590.7" text-anchor="middle" font-size="10.2" font-weight="500" fill="#94A3B8">回傳終止原因、輪次與彙總 Usage</text></g></g>
+  <g id="footer-legend">
+    <rect x="32" y="1714" width="1856" height="54" rx="14" fill="#161C26" stroke="#3B4C66" stroke-width="1.2"/>
+    <text x="52" y="1745.5" font-size="13" font-weight="800" fill="#FFFFFF">互動區塊：</text>
+    <rect x="136" y="1730" width="45" height="22" rx="11" fill="#4F46E5" stroke="#4F46E5" stroke-width="1.2"/><text x="158.5" y="1745" text-anchor="middle" font-size="10.8" font-weight="800" fill="#FFFFFF">LOOP</text><text x="189" y="1745.5" font-size="12.2" font-weight="600" fill="#F1F5F9">多輪迴圈區塊</text><rect x="282" y="1730" width="44" height="22" rx="11" fill="#0F766E" stroke="#0F766E" stroke-width="1.2"/><text x="304.0" y="1745" text-anchor="middle" font-size="10.8" font-weight="800" fill="#FFFFFF">PAR</text><text x="334" y="1745.5" font-size="12.2" font-weight="600" fill="#F1F5F9">並行執行區塊</text><rect x="427" y="1730" width="44" height="22" rx="11" fill="#D97706" stroke="#D97706" stroke-width="1.2"/><text x="449.0" y="1745" text-anchor="middle" font-size="10.8" font-weight="800" fill="#FFFFFF">ALT</text><text x="479" y="1745.5" font-size="12.2" font-weight="600" fill="#F1F5F9">條件分支區塊</text><rect x="572" y="1730" width="44" height="22" rx="11" fill="#0369A1" stroke="#0369A1" stroke-width="1.2"/><text x="594.0" y="1745" text-anchor="middle" font-size="10.8" font-weight="800" fill="#FFFFFF">OPT</text><text x="624" y="1745.5" font-size="12.2" font-weight="600" fill="#F1F5F9">選擇性執行區塊</text>
+    <line x1="780" y1="1726" x2="780" y2="1756" stroke="#475569" stroke-width="1.2"/>
+    <text x="796" y="1745.5" font-size="13" font-weight="800" fill="#FFFFFF">連線語意：</text>
+    <line x1="875" y1="1741" x2="905" y2="1741" stroke="#CBD5E1" stroke-width="2.6" marker-end="url(#arr-sync)"/><text x="913" y="1745.5" font-size="12.2" font-weight="700" fill="#F8FAFC">Sync API / Read-Write</text><line x1="1074" y1="1741" x2="1104" y2="1741" stroke="#60A5FA" stroke-width="2.6" marker-end="url(#arr-infer)"/><text x="1112" y="1745.5" font-size="12.2" font-weight="700" fill="#F8FAFC">Core Routing / Inference</text><line x1="1273" y1="1741" x2="1303" y2="1741" stroke="#34D399" stroke-width="2.6" stroke-dasharray="6,4" marker-end="url(#arr-dispatch)"/><text x="1311" y="1745.5" font-size="12.2" font-weight="700" fill="#F8FAFC">Dispatch / Subagent Call</text><line x1="1472" y1="1741" x2="1502" y2="1741" stroke="#FB923C" stroke-width="2.6" stroke-dasharray="6,4" marker-end="url(#arr-async)"/><text x="1510" y="1745.5" font-size="12.2" font-weight="700" fill="#F8FAFC">Async Stream / Lazy Load</text><line x1="1671" y1="1741" x2="1701" y2="1741" stroke="#94A3B8" stroke-width="2.6" stroke-dasharray="5,4" marker-end="url(#arr-return)"/><text x="1709" y="1745.5" font-size="12.2" font-weight="700" fill="#F8FAFC">Return / Event Stream</text>
+  </g>
+</svg>
+</template>
+<script id="suite-meta" type="application/json">[{"id": "07-turn-lifecycle", "tabLabel": "Penna — 單輪執行與串流工具生命週期（Turn Lifecycle）", "title": "Penna — 單輪執行與串流工具生命週期（Turn Lifecycle）", "subtitle": "CLI / TurnRunner / Context & Session / ModelPool / StreamingToolExecutor / Permission & Tools & Sandbox", "diagramType": "sequence", "defaultTheme": "light", "w": 1920, "h": 1790, "slug": "07-turn-lifecycle", "elements": [{"id": "cli", "kind": "participant", "subkind": "", "title": "CLI / TUI / ACP", "sub": "app.py・acp.py", "badge": "", "parent": "", "drilldown": "", "source": ["src/penna/cli/app.py:1212", "src/penna/cli/acp.py:562"], "notes": "消費 Typed Event 串流並透過回呼回應權限詢問（? / runtime-bound）。", "connections": {"in": [{"id": "loop", "label": "#17 ev.Done(terminal)", "via": "step-19"}], "out": [{"id": "loop", "label": "#1 query(prompt, agent)", "via": "step-1"}]}, "metrics": {"fan_in": 1, "fan_out": 1}, "in_cycle": true}, {"id": "loop", "kind": "participant", "subkind": "", "title": "TurnRunner", "sub": "runtime/core/loop.py", "badge": "", "parent": "", "drilldown": "", "source": ["src/penna/runtime/core/loop.py:509", "src/penna/runtime/core/loop.py:1271"], "notes": "多輪執行狀態機，協調壓縮、推論、工具批次與 LoopGuard。", "connections": {"in": [{"id": "cli", "label": "#1 query(prompt, agent)", "via": "step-1"}, {"id": "loop", "label": "#3 hooks.user_prompt_submit", "via": "step-3"}, {"id": "model", "label": "#6 TextDelta / ThinkingDelta / ToolCallStart", "via": "step-7"}, {"id": "loop", "label": "#15 evaluate_termination() & LoopGuard", "via": "step-16"}], "out": [{"id": "ctx", "label": "#2 session.repair() & _select_memories()", "via": "step-2"}, {"id": "loop", "label": "#3 hooks.user_prompt_submit", "via": "step-3"}, {"id": "ctx", "label": "#4 prepare_turn() / compact_context()", "via": "step-5"}, {"id": "model", "label": "#5 stream_with_fallback(messages, tools)", "via": "step-6"}, {"id": "exec", "label": "#7 maybe_launch(tool_call)", "via": "step-8"}, {"id": "ctx", "label": "#9 session.append(assistant_msg)", "via": "step-10"}, {"id": "exec", "label": "#10 execute_tool_batch() / finish()", "via": "step-11"}, {"id": "loop", "label": "#15 evaluate_termination() & LoopGuard", "via": "step-16"}, {"id": "ctx", "label": "#16 memory_extraction('turn_batch')", "via": "step-18"}, {"id": "cli", "label": "#17 ev.Done(terminal)", "via": "step-19"}]}, "metrics": {"fan_in": 4, "fan_out": 10}, "in_cycle": true}, {"id": "ctx", "kind": "participant", "subkind": "", "title": "Context & Session", "sub": "session・compaction・memory", "badge": "", "parent": "", "drilldown": "", "source": ["src/penna/context/session.py:457", "src/penna/runtime/core/compaction.py:699"], "notes": "JSONL WAL 持久化、崩潰修復、三階段壓縮與背景記憶萃取。", "connections": {"in": [{"id": "loop", "label": "#2 session.repair() & _select_memories()", "via": "step-2"}, {"id": "loop", "label": "#4 prepare_turn() / compact_context()", "via": "step-5"}, {"id": "loop", "label": "#9 session.append(assistant_msg)", "via": "step-10"}, {"id": "exec", "label": "#14 ToolResult Events → session.append()", "via": "step-15"}, {"id": "loop", "label": "#16 memory_extraction('turn_batch')", "via": "step-18"}], "out": []}, "metrics": {"fan_in": 5, "fan_out": 0}, "in_cycle": false}, {"id": "model", "kind": "participant", "subkind": "", "title": "ModelPool", "sub": "pool.py・providers/", "badge": "", "parent": "", "drilldown": "", "source": ["src/penna/model/pool.py:640", "src/penna/model/pool.py:1730"], "notes": "多節點角色路由、熔斷容錯與 SSE 串流（中斷重試發出 StreamRestart）。", "connections": {"in": [{"id": "loop", "label": "#5 stream_with_fallback(messages, tools)", "via": "step-6"}], "out": [{"id": "loop", "label": "#6 TextDelta / ThinkingDelta / ToolCallStart", "via": "step-7"}]}, "metrics": {"fan_in": 1, "fan_out": 1}, "in_cycle": true}, {"id": "exec", "kind": "participant", "subkind": "", "title": "StreamingToolExecutor", "sub": "runtime/core/executor.py", "badge": "", "parent": "", "drilldown": "", "source": ["src/penna/runtime/core/executor.py:314", "src/penna/runtime/core/executor.py:519"], "notes": "唯讀工具前綴守門早期平行啟動、CallBreaker 與寫入工具序列化。", "connections": {"in": [{"id": "loop", "label": "#7 maybe_launch(tool_call)", "via": "step-8"}, {"id": "loop", "label": "#10 execute_tool_batch() / finish()", "via": "step-11"}, {"id": "perm", "label": "#13 ToolResult & hooks.after_call", "via": "step-14"}], "out": [{"id": "perm", "label": "#8 validate_args() & decide_async()", "via": "step-9"}, {"id": "perm", "label": "#11 decide_async() & checkpoint.snapshot()", "via": "step-12"}, {"id": "perm", "label": "#12 _dispatch_batches()（執行工具）", "via": "step-13"}, {"id": "ctx", "label": "#14 ToolResult Events → session.append()", "via": "step-15"}]}, "metrics": {"fan_in": 3, "fan_out": 4}, "in_cycle": true}, {"id": "perm", "kind": "participant", "subkind": "", "title": "Permission & Tools", "sub": "engine・checkpoint・sandbox", "badge": "", "parent": "", "drilldown": "", "source": ["src/penna/permission/engine.py:1124", "src/penna/tools/base.py:244", "src/penna/sandbox/sandbox.py:407"], "notes": "6 模式權限裁決、寫前 Git 快照、OS 沙箱與內建／MCP 工具實際執行。", "connections": {"in": [{"id": "exec", "label": "#8 validate_args() & decide_async()", "via": "step-9"}, {"id": "exec", "label": "#11 decide_async() & checkpoint.snapshot()", "via": "step-12"}, {"id": "exec", "label": "#12 _dispatch_batches()（執行工具）", "via": "step-13"}], "out": [{"id": "exec", "label": "#13 ToolResult & hooks.after_call", "via": "step-14"}]}, "metrics": {"fan_in": 3, "fan_out": 1}, "in_cycle": true}, {"id": "step-0", "kind": "step", "subkind": "phase", "title": "階段一：啟動、Session 修復與輸入鉤子", "sub": "phase", "badge": "", "parent": "", "drilldown": "", "source": [], "notes": "", "connections": {"in": [], "out": []}, "metrics": {"fan_in": 0, "fan_out": 0}, "in_cycle": false}, {"id": "step-1", "kind": "step", "subkind": "sync", "title": "#1 query(prompt, agent)", "sub": "開啟非同步 Typed Event 串流", "badge": "sync", "parent": "", "drilldown": "", "source": ["src/penna/runtime/core/loop.py:1271"], "notes": "", "connections": {"in": [{"id": "cli", "label": "from", "via": "step-1"}], "out": [{"id": "loop", "label": "to", "via": "step-1"}]}, "metrics": {"fan_in": 0, "fan_out": 0}, "in_cycle": true}, {"id": "step-2", "kind": "step", "subkind": "sync", "title": "#2 session.repair() & _select_memories()", "sub": "修復未配對工具並選取作用域記憶", "badge": "sync", "parent": "", "drilldown": "", "source": ["src/penna/runtime/core/loop.py:547", "src/penna/context/session.py:457"], "notes": "", "connections": {"in": [{"id": "loop", "label": "from", "via": "step-2"}], "out": [{"id": "ctx", "label": "to", "via": "step-2"}]}, "metrics": {"fan_in": 0, "fan_out": 0}, "in_cycle": false}, {"id": "step-3", "kind": "step", "subkind": "dispatch", "title": "#3 hooks.user_prompt_submit", "sub": "執行設定與外掛鉤子（? / runtime-bound）", "badge": "dispatch", "parent": "", "drilldown": "", "source": ["src/penna/runtime/core/loop.py:552"], "notes": "", "connections": {"in": [{"id": "loop", "label": "from", "via": "step-3"}], "out": [{"id": "loop", "label": "to", "via": "step-3"}]}, "metrics": {"fan_in": 0, "fan_out": 0}, "in_cycle": true}, {"id": "step-4", "kind": "step", "subkind": "phase", "title": "階段二：壓縮、模型串流與唯讀早期派發", "sub": "phase", "badge": "", "parent": "", "drilldown": "", "source": [], "notes": "", "connections": {"in": [], "out": []}, "metrics": {"fan_in": 0, "fan_out": 0}, "in_cycle": false}, {"id": "step-5", "kind": "step", "subkind": "sync", "title": "#4 prepare_turn() / compact_context()", "sub": "組裝凍結前綴、必要時三階段壓縮", "badge": "sync", "parent": "", "drilldown": "", "source": ["src/penna/runtime/core/loop.py:833", "src/penna/runtime/core/compaction.py:1193"], "notes": "", "connections": {"in": [{"id": "loop", "label": "from", "via": "step-5"}], "out": [{"id": "ctx", "label": "to", "via": "step-5"}]}, "metrics": {"fan_in": 0, "fan_out": 0}, "in_cycle": false}, {"id": "step-6", "kind": "step", "subkind": "infer", "title": "#5 stream_with_fallback(messages, tools)", "sub": "主推論 SSE（異常自動熔斷切換並發 StreamRestart）", "badge": "infer", "parent": "", "drilldown": "", "source": ["src/penna/runtime/core/loop.py:1076", "src/penna/model/pool.py:1730"], "notes": "", "connections": {"in": [{"id": "loop", "label": "from", "via": "step-6"}], "out": [{"id": "model", "label": "to", "via": "step-6"}]}, "metrics": {"fan_in": 0, "fan_out": 0}, "in_cycle": true}, {"id": "step-7", "kind": "step", "subkind": "return", "title": "#6 TextDelta / ThinkingDelta / ToolCallStart", "sub": "即時轉發至 UI 並累積工具參數", "badge": "return", "parent": "", "drilldown": "", "source": ["src/penna/runtime/core/loop.py:1106"], "notes": "", "connections": {"in": [{"id": "model", "label": "from", "via": "step-7"}], "out": [{"id": "loop", "label": "to", "via": "step-7"}]}, "metrics": {"fan_in": 0, "fan_out": 0}, "in_cycle": true}, {"id": "step-8", "kind": "step", "subkind": "async", "title": "#7 maybe_launch(tool_call)", "sub": "串流期對唯讀工具執行前綴守門搶先平行啟動", "badge": "async", "parent": "", "drilldown": "", "source": ["src/penna/runtime/core/executor.py:361"], "notes": "", "connections": {"in": [{"id": "loop", "label": "from", "via": "step-8"}], "out": [{"id": "exec", "label": "to", "via": "step-8"}]}, "metrics": {"fan_in": 0, "fan_out": 0}, "in_cycle": false}, {"id": "step-9", "kind": "step", "subkind": "dispatch", "title": "#8 validate_args() & decide_async()", "sub": "權限前 Schema 檢核與唯讀工具放行", "badge": "dispatch", "parent": "", "drilldown": "", "source": ["src/penna/runtime/core/executor.py:361"], "notes": "", "connections": {"in": [{"id": "exec", "label": "from", "via": "step-9"}], "out": [{"id": "perm", "label": "to", "via": "step-9"}]}, "metrics": {"fan_in": 0, "fan_out": 0}, "in_cycle": true}, {"id": "step-10", "kind": "step", "subkind": "sync", "title": "#9 session.append(assistant_msg)", "sub": "原子寫入 Assistant 訊息至 JSONL WAL", "badge": "sync", "parent": "", "drilldown": "", "source": ["src/penna/runtime/core/loop.py:945"], "notes": "", "connections": {"in": [{"id": "loop", "label": "from", "via": "step-10"}], "out": [{"id": "ctx", "label": "to", "via": "step-10"}]}, "metrics": {"fan_in": 0, "fan_out": 0}, "in_cycle": false}, {"id": "step-11", "kind": "step", "subkind": "sync", "title": "#10 execute_tool_batch() / finish()", "sub": "收斂早期結果並依序執行剩餘寫入工具", "badge": "sync", "parent": "", "drilldown": "", "source": ["src/penna/runtime/core/loop.py:1188", "src/penna/runtime/core/executor.py:519"], "notes": "", "connections": {"in": [{"id": "loop", "label": "from", "via": "step-11"}], "out": [{"id": "exec", "label": "to", "via": "step-11"}]}, "metrics": {"fan_in": 0, "fan_out": 0}, "in_cycle": false}, {"id": "step-12", "kind": "step", "subkind": "sync", "title": "#11 decide_async() & checkpoint.snapshot()", "sub": "寫前 Git 快照、6 模式裁決（ask 回呼 UI）與 OS 沙箱", "badge": "sync", "parent": "", "drilldown": "", "source": ["src/penna/runtime/core/executor.py:580", "src/penna/permission/checkpoint.py:145"], "notes": "", "connections": {"in": [{"id": "exec", "label": "from", "via": "step-12"}], "out": [{"id": "perm", "label": "to", "via": "step-12"}]}, "metrics": {"fan_in": 0, "fan_out": 0}, "in_cycle": true}, {"id": "step-13", "kind": "step", "subkind": "dispatch", "title": "#12 _dispatch_batches()（執行工具）", "sub": "寫入工具序列化執行並透過 CallBreaker 防失敗風暴", "badge": "dispatch", "parent": "", "drilldown": "", "source": ["src/penna/runtime/core/executor.py:637"], "notes": "", "connections": {"in": [{"id": "exec", "label": "from", "via": "step-13"}], "out": [{"id": "perm", "label": "to", "via": "step-13"}]}, "metrics": {"fan_in": 0, "fan_out": 0}, "in_cycle": true}, {"id": "step-14", "kind": "step", "subkind": "return", "title": "#13 ToolResult & hooks.after_call", "sub": "回收輸出、超長外置為 Context Pointer 與編後檢查", "badge": "return", "parent": "", "drilldown": "", "source": ["src/penna/runtime/core/executor.py:661"], "notes": "", "connections": {"in": [{"id": "perm", "label": "from", "via": "step-14"}], "out": [{"id": "exec", "label": "to", "via": "step-14"}]}, "metrics": {"fan_in": 0, "fan_out": 0}, "in_cycle": true}, {"id": "step-15", "kind": "step", "subkind": "return", "title": "#14 ToolResult Events → session.append()", "sub": "保證每個 ToolCall 皆有配對 ToolResult 落盤", "badge": "return", "parent": "", "drilldown": "", "source": ["src/penna/runtime/core/loop.py:1214"], "notes": "", "connections": {"in": [{"id": "exec", "label": "from", "via": "step-15"}], "out": [{"id": "ctx", "label": "to", "via": "step-15"}]}, "metrics": {"fan_in": 0, "fan_out": 0}, "in_cycle": false}, {"id": "step-16", "kind": "step", "subkind": "dispatch", "title": "#15 evaluate_termination() & LoopGuard", "sub": "三層防迴圈判定與預算額度檢查，決定 NextTurn 或 Stop", "badge": "dispatch", "parent": "", "drilldown": "", "source": ["src/penna/runtime/core/loop.py:583", "src/penna/runtime/core/loop_guard.py:365"], "notes": "", "connections": {"in": [{"id": "loop", "label": "from", "via": "step-16"}], "out": [{"id": "loop", "label": "to", "via": "step-16"}]}, "metrics": {"fan_in": 0, "fan_out": 0}, "in_cycle": true}, {"id": "step-17", "kind": "step", "subkind": "phase", "title": "階段三：背景記憶萃取與終止事件", "sub": "phase", "badge": "", "parent": "", "drilldown": "", "source": [], "notes": "", "connections": {"in": [], "out": []}, "metrics": {"fan_in": 0, "fan_out": 0}, "in_cycle": false}, {"id": "step-18", "kind": "step", "subkind": "async", "title": "#16 memory_extraction('turn_batch')", "sub": "非同步零工具背景萃取並更新 FileMemoryStore", "badge": "async", "parent": "", "drilldown": "", "source": ["src/penna/runtime/core/loop.py:1006", "src/penna/context/memory/extract.py:624"], "notes": "", "connections": {"in": [{"id": "loop", "label": "from", "via": "step-18"}], "out": [{"id": "ctx", "label": "to", "via": "step-18"}]}, "metrics": {"fan_in": 0, "fan_out": 0}, "in_cycle": false}, {"id": "step-19", "kind": "step", "subkind": "return", "title": "#17 ev.Done(terminal)", "sub": "回傳終止原因、輪次與彙總 Usage", "badge": "return", "parent": "", "drilldown": "", "source": ["src/penna/runtime/core/loop.py:1271"], "notes": "", "connections": {"in": [{"id": "loop", "label": "from", "via": "step-19"}], "out": [{"id": "cli", "label": "to", "via": "step-19"}]}, "metrics": {"fan_in": 0, "fan_out": 0}, "in_cycle": true}], "tour": []}]</script>
+<script>
+(function() {
+  const TABS = JSON.parse(document.getElementById('suite-meta').textContent || '[]');
+  const htmlEl = document.documentElement;
+  const viewport = document.getElementById('viewport');
+  const world = document.getElementById('panzoom-world');
+  const brandTitle = document.getElementById('brand-title');
+  const brandSub = document.getElementById('brand-sub');
+  const zoomLabel = document.getElementById('zoom-label');
+  const searchInput = document.getElementById('search-input');
+  const searchCount = document.getElementById('search-count');
+  const searchDropdown = document.getElementById('search-dropdown');
+  const btnTheme = document.getElementById('btn-theme');
+  const btnFocus = document.getElementById('btn-focus');
+  const btnFilters = document.getElementById('btn-filters');
+  const btnTour = document.getElementById('btn-tour');
+  const breadcrumbBar = document.getElementById('breadcrumb-bar');
+  const filterBar = document.getElementById('filter-bar');
+  const tourPanel = document.getElementById('tour-panel');
+  const tourStepBadge = document.getElementById('tour-step-badge');
+  const tourTitle = document.getElementById('tour-title');
+  const tourBody = document.getElementById('tour-body');
+  const tourPrev = document.getElementById('tour-prev');
+  const tourNext = document.getElementById('tour-next');
+  const tourExit = document.getElementById('tour-exit');
+  const inspector = document.getElementById('inspector');
+  const inspPills = document.getElementById('insp-pills');
+  const inspTitle = document.getElementById('insp-title');
+  const inspSub = document.getElementById('insp-sub');
+  const inspBody = document.getElementById('insp-body');
+  const repoRootInput = document.getElementById('repo-root-input');
+
+  const STORAGE_KEY = 'arch_diagram_repo_root';
+  const FOCUS_MODES = ['both', 'in', 'out', 'none'];
+  const FOCUS_LABELS = { both: 'Focus: Both', in: 'Focus: Upstream', out: 'Focus: Downstream', none: 'Focus: Off' };
+  const EDGE_KINDS = new Set(['connector', 'edge', 'step']);
+  const GROUP_KINDS = new Set(['zone', 'lane']);
+
+  let activeIdx = 0;
+  let theme = htmlEl.getAttribute('data-theme') || 'light';
+  let navStack = [];
+  let filterBarOpen = false;
+  const tabStates = TABS.map(() => ({
+    tx: 0, ty: 0, scale: 1, fitted: false, selectedId: null, query: '',
+    focusMode: 'both', hiddenStyles: new Set(), hiddenGroups: new Set(), cyclesOnly: false,
+    tourIdx: -1
+  }));
+
+  function readRepoRoot() {
+    try { return localStorage.getItem(STORAGE_KEY) || ''; } catch (_) { return ''; }
+  }
+  function writeRepoRoot(val) {
+    try { localStorage.setItem(STORAGE_KEY, val); } catch (_) {}
+  }
+  repoRootInput.value = readRepoRoot();
+  repoRootInput.addEventListener('input', () => {
+    writeRepoRoot(repoRootInput.value.trim());
+    const st = tabStates[activeIdx];
+    if (st && st.selectedId) renderInspector(st.selectedId);
+  });
+
+  function currentTab() { return TABS[activeIdx]; }
+  function currentState() { return tabStates[activeIdx]; }
+  function currentMetaMap() {
+    const map = new Map();
+    for (const el of currentTab().elements || []) {
+      if (!map.has(el.id)) map.set(el.id, el);
+    }
+    return map;
+  }
+
+  function applyTransform() {
+    const st = currentState();
+    world.style.transform = `translate(${st.tx}px, ${st.ty}px) scale(${st.scale})`;
+    zoomLabel.textContent = Math.round(st.scale * 100) + '%';
+  }
+
+  function fitView() {
+    const t = currentTab();
+    const st = currentState();
+    const vw = viewport.clientWidth || 1200;
+    const vh = viewport.clientHeight || 800;
+    const pad = 32;
+    const s = Math.min((vw - pad) / t.w, (vh - pad) / t.h, 1.5);
+    st.scale = Math.max(0.1, s);
+    st.tx = (vw - t.w * st.scale) / 2;
+    st.ty = (vh - t.h * st.scale) / 2;
+    st.fitted = true;
+    applyTransform();
+  }
+
+  function zoomAt(factor, clientX, clientY) {
+    const st = currentState();
+    const rect = viewport.getBoundingClientRect();
+    const mx = (clientX ?? (rect.left + rect.width / 2)) - rect.left;
+    const my = (clientY ?? (rect.top + rect.height / 2)) - rect.top;
+    const wx = (mx - st.tx) / st.scale;
+    const wy = (my - st.ty) / st.scale;
+    const next = Math.min(8, Math.max(0.1, st.scale * factor));
+    st.tx = mx - wx * next;
+    st.ty = my - wy * next;
+    st.scale = next;
+    applyTransform();
+  }
+
+  function zoomTo100() {
+    const t = currentTab();
+    const st = currentState();
+    const vw = viewport.clientWidth || 1200;
+    const vh = viewport.clientHeight || 800;
+    st.scale = 1;
+    st.tx = (vw - t.w) / 2;
+    st.ty = (vh - t.h) / 2;
+    applyTransform();
+  }
+
+  function findTabIndexByTarget(target) {
+    if (!target) return -1;
+    return TABS.findIndex((t) => t.slug === target || t.id === target);
+  }
+
+  function renderBreadcrumbs() {
+    breadcrumbBar.innerHTML = '';
+    if (!navStack.length) {
+      breadcrumbBar.classList.remove('is-open');
+      return;
+    }
+    breadcrumbBar.classList.add('is-open');
+    navStack.forEach((entry, i) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'crumb-btn';
+      btn.textContent = TABS[entry.tabIdx].tabLabel;
+      btn.addEventListener('click', () => {
+        const targetEntry = navStack[i];
+        navStack = navStack.slice(0, i);
+        switchTab(targetEntry.tabIdx, { fromNav: true });
+      });
+      breadcrumbBar.appendChild(btn);
+      const sep = document.createElement('span');
+      sep.className = 'crumb-sep';
+      sep.textContent = '›';
+      breadcrumbBar.appendChild(sep);
+    });
+    const cur = document.createElement('span');
+    cur.className = 'crumb-cur';
+    cur.textContent = currentTab().tabLabel;
+    breadcrumbBar.appendChild(cur);
+  }
+
+  function drillDownTo(targetSlug) {
+    const nextIdx = findTabIndexByTarget(targetSlug);
+    if (nextIdx === -1 || nextIdx === activeIdx) return;
+    navStack.push({ tabIdx: activeIdx });
+    switchTab(nextIdx, { fromNav: true });
+  }
+
+  function updateFocusButton() {
+    const mode = currentState().focusMode || 'both';
+    btnFocus.textContent = FOCUS_LABELS[mode] || 'Focus: Both';
+    btnFocus.classList.toggle('is-active', mode !== 'none');
+  }
+
+  function updateFilterButtonBadge() {
+    const st = currentState();
+    const activeCount = st.hiddenStyles.size + st.hiddenGroups.size + (st.cyclesOnly ? 1 : 0);
+    btnFilters.textContent = activeCount > 0 ? `Filters (${activeCount})` : 'Filters';
+    btnFilters.classList.toggle('is-active', filterBarOpen || activeCount > 0);
+  }
+
+  function renderFilterBar() {
+    filterBar.innerHTML = '';
+    filterBar.classList.toggle('is-open', filterBarOpen);
+    updateFilterButtonBadge();
+    if (!filterBarOpen) return;
+
+    const els = currentTab().elements || [];
+    const st = currentState();
+    const styles = Array.from(new Set(els.filter((e) => EDGE_KINDS.has(e.kind) && e.subkind).map((e) => e.subkind)));
+    const groups = els.filter((e) => GROUP_KINDS.has(e.kind));
+    const hasCycles = els.some((e) => e.in_cycle);
+
+    if (styles.length) {
+      const grp = document.createElement('div');
+      grp.className = 'filter-group';
+      const lbl = document.createElement('span');
+      lbl.className = 'filter-label';
+      lbl.textContent = 'Edges:';
+      grp.appendChild(lbl);
+      for (const s of styles) {
+        const chip = document.createElement('button');
+        chip.type = 'button';
+        chip.className = 'chip' + (st.hiddenStyles.has(s) ? ' is-off' : '') + (s === 'cycle' ? ' is-danger' : '');
+        chip.textContent = s;
+        chip.addEventListener('click', () => {
+          if (st.hiddenStyles.has(s)) st.hiddenStyles.delete(s);
+          else st.hiddenStyles.add(s);
+          renderFilterBar();
+          applyVisualState();
+        });
+        grp.appendChild(chip);
+      }
+      filterBar.appendChild(grp);
+    }
+
+    if (groups.length) {
+      const grp = document.createElement('div');
+      grp.className = 'filter-group';
+      const lbl = document.createElement('span');
+      lbl.className = 'filter-label';
+      lbl.textContent = 'Groups:';
+      grp.appendChild(lbl);
+      for (const g of groups) {
+        const chip = document.createElement('button');
+        chip.type = 'button';
+        chip.className = 'chip' + (st.hiddenGroups.has(g.id) ? ' is-off' : '');
+        chip.textContent = (g.title || g.id).replace(/\n/g, ' ');
+        chip.addEventListener('click', () => {
+          if (st.hiddenGroups.has(g.id)) st.hiddenGroups.delete(g.id);
+          else st.hiddenGroups.add(g.id);
+          renderFilterBar();
+          applyVisualState();
+        });
+        grp.appendChild(chip);
+      }
+      filterBar.appendChild(grp);
+    }
+
+    if (hasCycles) {
+      const cycBtn = document.createElement('button');
+      cycBtn.type = 'button';
+      cycBtn.className = 'chip is-danger' + (st.cyclesOnly ? ' is-on' : '');
+      cycBtn.textContent = '⚠ Cycles Only';
+      cycBtn.addEventListener('click', () => {
+        st.cyclesOnly = !st.cyclesOnly;
+        renderFilterBar();
+        applyVisualState();
+      });
+      filterBar.appendChild(cycBtn);
+    }
+
+    if (st.hiddenStyles.size || st.hiddenGroups.size || st.cyclesOnly) {
+      const resetBtn = document.createElement('button');
+      resetBtn.type = 'button';
+      resetBtn.className = 'btn';
+      resetBtn.textContent = 'Reset Filters';
+      resetBtn.addEventListener('click', () => {
+        st.hiddenStyles.clear();
+        st.hiddenGroups.clear();
+        st.cyclesOnly = false;
+        renderFilterBar();
+        applyVisualState();
+      });
+      filterBar.appendChild(resetBtn);
+    }
+  }
+
+  function updateTourControls() {
+    const tour = currentTab().tour || [];
+    const st = currentState();
+    btnTour.style.display = tour.length ? '' : 'none';
+    if (tour.length) {
+      btnTour.textContent = st.tourIdx >= 0 ? `Tour (${st.tourIdx + 1}/${tour.length})` : `Tour (${tour.length})`;
+      btnTour.classList.toggle('is-active', st.tourIdx >= 0);
+    }
+    if (st.tourIdx < 0 || !tour.length) {
+      tourPanel.classList.remove('is-open');
+      return;
+    }
+    const step = tour[st.tourIdx];
+    tourPanel.classList.add('is-open');
+    tourStepBadge.textContent = `Step ${st.tourIdx + 1} / ${tour.length}`;
+    tourTitle.textContent = step.title || '';
+    tourBody.textContent = step.body || '';
+    tourPrev.disabled = st.tourIdx <= 0;
+    tourNext.disabled = st.tourIdx >= tour.length - 1;
+  }
+
+  function goToTourStep(idx) {
+    const tour = currentTab().tour || [];
+    if (!tour.length) return;
+    const clamped = Math.max(0, Math.min(tour.length - 1, idx));
+    const st = currentState();
+    st.tourIdx = clamped;
+    const step = tour[clamped];
+    if (step.focus) {
+      st.focusMode = step.focus;
+      updateFocusButton();
+    }
+    updateTourControls();
+    focusElement(step.target);
+  }
+
+  function exitTour() {
+    const st = currentState();
+    st.tourIdx = -1;
+    updateTourControls();
+  }
+
+  function mountSvg() {
+    const tpl = document.getElementById(`tpl-${activeIdx}-${theme}`);
+    world.innerHTML = '';
+    if (tpl) world.appendChild(tpl.content.cloneNode(true));
+    updateThemeButton();
+    applyVisualState();
+  }
+
+  function updateThemeButton() {
+    htmlEl.setAttribute('data-theme', theme);
+    btnTheme.textContent = theme === 'dark' ? 'Light Mode' : 'Dark Mode';
+  }
+
+  function switchTab(idx, opts = {}) {
+    if (idx < 0 || idx >= TABS.length) return;
+    if (!opts.fromNav) navStack = [];
+    activeIdx = idx;
+    document.querySelectorAll('.tab-btn').forEach((b, i) => b.classList.toggle('is-active', i === idx));
+    const t = currentTab();
+    const st = currentState();
+    brandTitle.textContent = t.title;
+    brandSub.textContent = t.subtitle || '';
+    searchInput.value = st.query || '';
+    updateFocusButton();
+    renderBreadcrumbs();
+    renderFilterBar();
+    updateTourControls();
+    mountSvg();
+    if (!st.fitted) fitView();
+    else applyTransform();
+    if (st.selectedId) renderInspector(st.selectedId);
+    else closeInspector(false);
+    updateSearchDropdown();
+  }
+
+  function computeFocusNeighborhood(elId, mode, map) {
+    const keep = new Set([elId]);
+    const el = map.get(elId);
+    if (!el) return keep;
+
+    if (GROUP_KINDS.has(el.kind)) {
+      const children = [];
+      for (const item of map.values()) {
+        if (item.parent === elId) {
+          keep.add(item.id);
+          children.push(item);
+        }
+      }
+      for (const ch of children) {
+        if (mode === 'both' || mode === 'in') {
+          for (const c of (ch.connections && ch.connections.in) || []) {
+            keep.add(c.id);
+            if (c.via) keep.add(c.via);
+          }
+        }
+        if (mode === 'both' || mode === 'out') {
+          for (const c of (ch.connections && ch.connections.out) || []) {
+            keep.add(c.id);
+            if (c.via) keep.add(c.via);
+          }
+        }
+      }
+      return keep;
+    }
+
+    if (el.parent) keep.add(el.parent);
+    if (EDGE_KINDS.has(el.kind)) {
+      for (const c of (el.connections && el.connections.in) || []) {
+        keep.add(c.id);
+        const ep = map.get(c.id);
+        if (ep && ep.parent) keep.add(ep.parent);
+      }
+      for (const c of (el.connections && el.connections.out) || []) {
+        keep.add(c.id);
+        const ep = map.get(c.id);
+        if (ep && ep.parent) keep.add(ep.parent);
+      }
+      return keep;
+    }
+
+    if (mode === 'both' || mode === 'in') {
+      for (const c of (el.connections && el.connections.in) || []) {
+        keep.add(c.id);
+        if (c.via) keep.add(c.via);
+        const nb = map.get(c.id);
+        if (nb && nb.parent) keep.add(nb.parent);
+      }
+    }
+    if (mode === 'both' || mode === 'out') {
+      for (const c of (el.connections && el.connections.out) || []) {
+        keep.add(c.id);
+        if (c.via) keep.add(c.via);
+        const nb = map.get(c.id);
+        if (nb && nb.parent) keep.add(nb.parent);
+      }
+    }
+    return keep;
+  }
+
+  function matchesQuery(el, q) {
+    if (!q) return true;
+    const hay = [
+      el.id, el.kind, el.subkind, el.title, el.sub, el.badge, el.notes, el.drilldown, ...(el.source || [])
+    ].join('\n').toLowerCase();
+    return hay.includes(q);
+  }
+
+  function applyVisualState() {
+    const st = currentState();
+    const map = currentMetaMap();
+    const q = (st.query || '').trim().toLowerCase();
+    const els = world.querySelectorAll('.diagram-el');
+
+    const matchedIds = new Set();
+    if (q) {
+      for (const el of currentTab().elements || []) {
+        if (matchesQuery(el, q)) matchedIds.add(el.id);
+      }
+      searchCount.textContent = matchedIds.size + ' match' + (matchedIds.size === 1 ? '' : 'es');
+    } else {
+      searchCount.textContent = '';
+    }
+
+    const focusSet = (st.selectedId && st.focusMode !== 'none')
+      ? computeFocusNeighborhood(st.selectedId, st.focusMode, map)
+      : null;
+
+    els.forEach((g) => {
+      const id = g.getAttribute('data-el-id');
+      const el = map.get(id);
+      const isSelected = st.selectedId !== null && id === st.selectedId;
+      const isMatch = q ? matchedIds.has(id) : false;
+
+      let isFilteredOut = false;
+      if (el) {
+        if (EDGE_KINDS.has(el.kind) && el.subkind && st.hiddenStyles.has(el.subkind)) isFilteredOut = true;
+        if (GROUP_KINDS.has(el.kind) && st.hiddenGroups.has(el.id)) isFilteredOut = true;
+        if (el.parent && st.hiddenGroups.has(el.parent)) isFilteredOut = true;
+        if (st.cyclesOnly && !el.in_cycle) isFilteredOut = true;
+      }
+
+      let isDimmed = false;
+      let isFocusNeighbor = false;
+      if (q && !isMatch) {
+        isDimmed = true;
+      }
+      if (focusSet) {
+        if (!focusSet.has(id)) {
+          isDimmed = true;
+        } else if (!isSelected && el && !GROUP_KINDS.has(el.kind)) {
+          isFocusNeighbor = true;
+        }
+      }
+
+      g.classList.toggle('is-selected', isSelected);
+      g.classList.toggle('is-focus-neighbor', isFocusNeighbor && !isFilteredOut);
+      g.classList.toggle('is-match', isMatch);
+      g.classList.toggle('is-hidden', isFilteredOut);
+      g.classList.toggle('is-dimmed', !isFilteredOut && isDimmed);
+    });
+  }
+
+  function applySelectionHighlight() { applyVisualState(); }
+  function applySearchHighlight() { applyVisualState(); }
+
+  function updateSearchDropdown() {
+    const q = (currentState().query || '').trim().toLowerCase();
+    searchDropdown.innerHTML = '';
+    if (!q) {
+      searchDropdown.classList.remove('is-open');
+      return;
+    }
+    const matches = (currentTab().elements || []).filter((el) => matchesQuery(el, q)).slice(0, 40);
+    if (!matches.length) {
+      const empty = document.createElement('div');
+      empty.className = 'search-item';
+      empty.innerHTML = '<span style="color:var(--muted)">No matching elements</span>';
+      searchDropdown.appendChild(empty);
+      searchDropdown.classList.add('is-open');
+      return;
+    }
+    for (const el of matches) {
+      const row = document.createElement('div');
+      row.className = 'search-item';
+      const titleSpan = document.createElement('span');
+      titleSpan.className = 'search-item-title';
+      titleSpan.textContent = (el.title || el.id).replace(/\n/g, ' ');
+      const kindSpan = document.createElement('span');
+      kindSpan.className = 'search-item-kind';
+      kindSpan.textContent = el.badge ? `${el.kind} · ${el.badge}` : el.kind;
+      row.appendChild(titleSpan);
+      row.appendChild(kindSpan);
+      row.addEventListener('mousedown', (e) => {
+        e.preventDefault();
+        focusElement(el.id);
+        searchDropdown.classList.remove('is-open');
+      });
+      searchDropdown.appendChild(row);
+    }
+    searchDropdown.classList.add('is-open');
+  }
+
+  function focusElement(elId) {
+    selectElement(elId);
+    const g = Array.from(world.querySelectorAll('.diagram-el')).find((n) => n.getAttribute('data-el-id') === elId);
+    if (!g || typeof g.getBBox !== 'function') return;
+    const bbox = g.getBBox();
+    if (!bbox || (bbox.width === 0 && bbox.height === 0)) return;
+    const st = currentState();
+    const vw = viewport.clientWidth || 1200;
+    const vh = viewport.clientHeight || 800;
+    let targetScale = Math.max(st.scale, 0.9);
+    if (bbox.width * targetScale > vw * 0.78 || bbox.height * targetScale > vh * 0.78) {
+      targetScale = Math.min((vw * 0.72) / bbox.width, (vh * 0.72) / bbox.height);
+    }
+    st.scale = Math.min(4, Math.max(0.15, targetScale));
+    const cx = bbox.x + bbox.width / 2;
+    const cy = bbox.y + bbox.height / 2;
+    st.tx = vw / 2 - cx * st.scale;
+    st.ty = vh / 2 - cy * st.scale;
+    applyTransform();
+  }
+
+  function selectElement(elId) {
+    currentState().selectedId = elId;
+    applySelectionHighlight();
+    renderInspector(elId);
+  }
+
+  function closeInspector(clearSel = true) {
+    inspector.classList.add('is-closed');
+    if (clearSel) {
+      currentState().selectedId = null;
+      applySelectionHighlight();
+    }
+  }
+
+  function copyText(text, btn) {
+    const done = () => {
+      const prev = btn.textContent;
+      btn.textContent = 'Copied!';
+      setTimeout(() => { btn.textContent = prev; }, 1100);
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done).catch(() => fallbackCopy(text, done));
+    } else {
+      fallbackCopy(text, done);
+    }
+  }
+
+  function fallbackCopy(text, done) {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand('copy'); done(); } catch (_) {}
+    ta.remove();
+  }
+
+  function vscodeHref(root, relSource) {
+    const cleanRoot = root.replace(/\\/g, '/').replace(/\/+$/, '');
+    const m = relSource.match(/^(.+?):(\d+)(?:-\d+)?$/);
+    const relPath = (m ? m[1] : relSource).replace(/\\/g, '/').replace(/^\/+/, '');
+    const line = m ? ':' + m[2] : '';
+    const encRoot = cleanRoot.split('/').map((seg, idx) => (idx === 0 && /^[A-Za-z]:$/.test(seg)) ? seg : encodeURIComponent(seg)).join('/');
+    const encRel = relPath.split('/').map((seg) => encodeURIComponent(seg)).join('/');
+    const prefix = cleanRoot.startsWith('/') ? 'vscode://file' : 'vscode://file/';
+    return `${prefix}${encRoot}/${encRel}${line}`;
+  }
+
+  function renderInspector(elId) {
+    const map = currentMetaMap();
+    const el = map.get(elId);
+    if (!el) { closeInspector(false); return; }
+    inspector.classList.remove('is-closed');
+    inspPills.innerHTML = '';
+    const kindPill = document.createElement('span');
+    kindPill.className = 'pill accent';
+    kindPill.textContent = el.subkind ? `${el.kind} · ${el.subkind}` : el.kind;
+    inspPills.appendChild(kindPill);
+    if (el.badge) {
+      const bPill = document.createElement('span');
+      bPill.className = 'pill';
+      bPill.textContent = el.badge;
+      inspPills.appendChild(bPill);
+    }
+    const idPill = document.createElement('span');
+    idPill.className = 'pill';
+    idPill.textContent = '#' + el.id;
+    inspPills.appendChild(idPill);
+    if (!EDGE_KINDS.has(el.kind) && el.metrics && (el.metrics.fan_in > 0 || el.metrics.fan_out > 0)) {
+      const mPill = document.createElement('span');
+      mPill.className = 'pill';
+      mPill.textContent = `In: ${el.metrics.fan_in} · Out: ${el.metrics.fan_out}`;
+      inspPills.appendChild(mPill);
+    }
+    if (el.in_cycle) {
+      const cPill = document.createElement('span');
+      cPill.className = 'pill warn';
+      cPill.textContent = '⚠ Cycle';
+      inspPills.appendChild(cPill);
+    }
+
+    inspTitle.textContent = el.title || el.id;
+    inspSub.textContent = el.sub || '';
+    inspSub.style.display = el.sub ? 'block' : 'none';
+    inspBody.innerHTML = '';
+
+    if (el.drilldown) {
+      const ddIdx = findTabIndexByTarget(el.drilldown);
+      if (ddIdx !== -1 && ddIdx !== activeIdx) {
+        const ddBtn = document.createElement('button');
+        ddBtn.type = 'button';
+        ddBtn.className = 'drill-cta';
+        ddBtn.innerHTML = `<span>Drill down: ${escapeHtml(TABS[ddIdx].tabLabel)}</span><span>↗</span>`;
+        ddBtn.addEventListener('click', () => drillDownTo(el.drilldown));
+        inspBody.appendChild(ddBtn);
+      }
+    }
+
+    const focusSec = document.createElement('div');
+    focusSec.innerHTML = '<div class="sec-label">Dependency Focus</div>';
+    const seg = document.createElement('div');
+    seg.className = 'focus-seg';
+    for (const fm of FOCUS_MODES) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'btn' + (currentState().focusMode === fm ? ' is-active' : '');
+      b.textContent = fm === 'both' ? 'Both' : (fm === 'in' ? 'Upstream' : (fm === 'out' ? 'Downstream' : 'Off'));
+      b.addEventListener('click', () => {
+        currentState().focusMode = fm;
+        updateFocusButton();
+        applyVisualState();
+        renderInspector(elId);
+      });
+      seg.appendChild(b);
+    }
+    focusSec.appendChild(seg);
+    inspBody.appendChild(focusSec);
+
+    if (el.parent && map.has(el.parent)) {
+      const sec = document.createElement('div');
+      sec.innerHTML = '<div class="sec-label">Container</div>';
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'conn-btn';
+      btn.innerHTML = `<span>${escapeHtml(map.get(el.parent).title || el.parent)}</span><span class="conn-meta">${escapeHtml(map.get(el.parent).kind)}</span>`;
+      btn.addEventListener('click', () => focusElement(el.parent));
+      sec.appendChild(btn);
+      inspBody.appendChild(sec);
+    }
+
+    const renderConnGroup = (label, list, arrow) => {
+      if (!list || !list.length) return;
+      const sec = document.createElement('div');
+      const h = document.createElement('div');
+      h.className = 'sec-label';
+      h.textContent = label;
+      sec.appendChild(h);
+      const wrap = document.createElement('div');
+      wrap.className = 'conn-list';
+      for (const c of list) {
+        const target = map.get(c.id);
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'conn-btn';
+        const tLabel = target ? (target.title || target.id).replace(/\n/g, ' ') : c.id;
+        btn.innerHTML = `<span>${arrow} ${escapeHtml(tLabel)}</span><span class="conn-meta">${escapeHtml(c.label || '')}</span>`;
+        if (target) btn.addEventListener('click', () => focusElement(c.id));
+        wrap.appendChild(btn);
+      }
+      sec.appendChild(wrap);
+      inspBody.appendChild(sec);
+    };
+    renderConnGroup('Incoming', el.connections && el.connections.in, '←');
+    renderConnGroup('Outgoing', el.connections && el.connections.out, '→');
+
+    const srcSec = document.createElement('div');
+    srcSec.innerHTML = '<div class="sec-label">Static Grounding Source</div>';
+    if (el.source && el.source.length) {
+      const list = document.createElement('div');
+      list.className = 'src-list';
+      const root = repoRootInput.value.trim();
+      for (const s of el.source) {
+        const card = document.createElement('div');
+        card.className = 'src-card';
+        const pathEl = document.createElement('div');
+        pathEl.className = 'src-path';
+        pathEl.textContent = s;
+        const acts = document.createElement('div');
+        acts.className = 'src-actions';
+        const copyBtn = document.createElement('button');
+        copyBtn.type = 'button';
+        copyBtn.className = 'link-btn';
+        copyBtn.textContent = 'Copy path';
+        copyBtn.addEventListener('click', () => copyText(s, copyBtn));
+        acts.appendChild(copyBtn);
+        if (root) {
+          const vsLink = document.createElement('a');
+          vsLink.className = 'link-btn';
+          vsLink.href = vscodeHref(root, s);
+          vsLink.textContent = 'Open in VS Code';
+          acts.appendChild(vsLink);
+        }
+        card.appendChild(pathEl);
+        card.appendChild(acts);
+        list.appendChild(card);
+      }
+      srcSec.appendChild(list);
+    } else {
+      const empty = document.createElement('div');
+      empty.style.cssText = 'font-size:12px;color:var(--muted);';
+      empty.textContent = 'No source path attached.';
+      srcSec.appendChild(empty);
+    }
+    inspBody.appendChild(srcSec);
+
+    const noteSec = document.createElement('div');
+    noteSec.innerHTML = '<div class="sec-label">Notes</div>';
+    const noteBox = document.createElement('div');
+    noteBox.className = 'notes-box';
+    noteBox.textContent = el.notes || 'No grounding notes.';
+    if (!el.notes) noteBox.style.color = 'var(--muted)';
+    noteSec.appendChild(noteBox);
+    inspBody.appendChild(noteSec);
+  }
+
+  function escapeHtml(str) {
+    return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  }
+
+  // Pan & Drag vs Click selection
+  let dragging = false;
+  let moved = false;
+  let startX = 0, startY = 0, startTx = 0, startTy = 0;
+
+  viewport.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    dragging = true;
+    moved = false;
+    startX = e.clientX;
+    startY = e.clientY;
+    const st = currentState();
+    startTx = st.tx;
+    startTy = st.ty;
+    viewport.classList.add('is-dragging');
+  });
+
+  window.addEventListener('pointermove', (e) => {
+    if (!dragging) return;
+    const dx = e.clientX - startX;
+    const dy = e.clientY - startY;
+    if (Math.abs(dx) > 4 || Math.abs(dy) > 4) moved = true;
+    if (moved) {
+      const st = currentState();
+      st.tx = startTx + dx;
+      st.ty = startTy + dy;
+      applyTransform();
+    }
+  });
+
+  window.addEventListener('pointerup', (e) => {
+    if (!dragging) return;
+    dragging = false;
+    viewport.classList.remove('is-dragging');
+    if (!moved) {
+      const target = e.target.closest('.diagram-el');
+      if (target) {
+        const eid = target.getAttribute('data-el-id');
+        if (eid) selectElement(eid);
+      } else if (viewport.contains(e.target)) {
+        closeInspector(true);
+      }
+    }
+  });
+
+  viewport.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12;
+    zoomAt(factor, e.clientX, e.clientY);
+  }, { passive: false });
+
+  // Search events
+  searchInput.addEventListener('input', () => {
+    currentState().query = searchInput.value;
+    applySearchHighlight();
+    updateSearchDropdown();
+  });
+  searchInput.addEventListener('focus', () => updateSearchDropdown());
+  document.addEventListener('click', (e) => {
+    if (!e.target.closest('.search-wrap')) searchDropdown.classList.remove('is-open');
+  });
+
+  viewport.addEventListener('dblclick', (e) => {
+    const target = e.target.closest('.diagram-el');
+    if (!target) return;
+    const eid = target.getAttribute('data-el-id');
+    const el = currentMetaMap().get(eid);
+    if (el && el.drilldown) drillDownTo(el.drilldown);
+  });
+
+  // Toolbar & Tabs
+  btnFocus.addEventListener('click', () => {
+    const st = currentState();
+    const nextIdx = (FOCUS_MODES.indexOf(st.focusMode) + 1) % FOCUS_MODES.length;
+    st.focusMode = FOCUS_MODES[nextIdx];
+    updateFocusButton();
+    applyVisualState();
+    if (st.selectedId) renderInspector(st.selectedId);
+  });
+  btnFilters.addEventListener('click', () => {
+    filterBarOpen = !filterBarOpen;
+    renderFilterBar();
+  });
+  btnTour.addEventListener('click', () => {
+    const st = currentState();
+    if (st.tourIdx >= 0) exitTour();
+    else goToTourStep(0);
+  });
+  tourPrev.addEventListener('click', () => goToTourStep(currentState().tourIdx - 1));
+  tourNext.addEventListener('click', () => goToTourStep(currentState().tourIdx + 1));
+  tourExit.addEventListener('click', exitTour);
+
+  document.getElementById('btn-fit').addEventListener('click', fitView);
+  document.getElementById('btn-100').addEventListener('click', zoomTo100);
+  document.getElementById('btn-zoom-in').addEventListener('click', () => zoomAt(1.2));
+  document.getElementById('btn-zoom-out').addEventListener('click', () => zoomAt(1 / 1.2));
+  document.getElementById('insp-close').addEventListener('click', () => closeInspector(true));
+  btnTheme.addEventListener('click', () => {
+    theme = theme === 'dark' ? 'light' : 'dark';
+    mountSvg();
+  });
+
+  document.querySelectorAll('.tab-btn').forEach((btn) => {
+    btn.addEventListener('click', () => switchTab(Number(btn.getAttribute('data-tab-idx'))));
+  });
+
+  // Exports
+  function cleanSvgString() {
+    const svg = world.querySelector('svg');
+    if (!svg) return '';
+    const clone = svg.cloneNode(true);
+    clone.querySelectorAll('.diagram-el').forEach((g) => g.classList.remove('is-selected', 'is-focus-neighbor', 'is-match', 'is-dimmed', 'is-hidden'));
+    return new XMLSerializer().serializeToString(clone);
+  }
+
+  function triggerDownload(url, filename) {
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  }
+
+  document.getElementById('btn-dl-svg').addEventListener('click', () => {
+    const xml = cleanSvgString();
+    if (!xml) return;
+    const blob = new Blob([xml], { type: 'image/svg+xml;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    triggerDownload(url, `${currentTab().slug}-${theme}.svg`);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  });
+
+  document.getElementById('btn-dl-png').addEventListener('click', () => {
+    const xml = cleanSvgString();
+    if (!xml) return;
+    const t = currentTab();
+    const scale = 2;
+    const canvas = document.createElement('canvas');
+    canvas.width = t.w * scale;
+    canvas.height = t.h * scale;
+    const ctx = canvas.getContext('2d');
+    const img = new Image();
+    img.onload = () => {
+      ctx.fillStyle = theme === 'dark' ? '#0F1419' : '#FFFFFF';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      canvas.toBlob((blob) => {
+        if (blob) {
+          const url = URL.createObjectURL(blob);
+          triggerDownload(url, `${t.slug}-${theme}.png`);
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+        } else {
+          triggerDownload(canvas.toDataURL('image/png'), `${t.slug}-${theme}.png`);
+        }
+      }, 'image/png');
+    };
+    img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(xml);
+  });
+
+  // Keyboard shortcuts
+  window.addEventListener('keydown', (e) => {
+    const inInput = document.activeElement && (document.activeElement.tagName === 'INPUT' || document.activeElement.tagName === 'TEXTAREA');
+    if (e.key === 'Escape') {
+      if (currentState().tourIdx >= 0) {
+        exitTour();
+      } else if (searchInput.value || document.activeElement === searchInput) {
+        searchInput.value = '';
+        currentState().query = '';
+        applySearchHighlight();
+        searchDropdown.classList.remove('is-open');
+        searchInput.blur();
+      } else {
+        closeInspector(true);
+      }
+      return;
+    }
+    if (inInput) return;
+    if (currentState().tourIdx >= 0 && (e.key === 'ArrowRight' || e.key === 'ArrowLeft')) {
+      e.preventDefault();
+      goToTourStep(currentState().tourIdx + (e.key === 'ArrowRight' ? 1 : -1));
+      return;
+    }
+    if (e.key === '/') {
+      e.preventDefault();
+      searchInput.focus();
+      searchInput.select();
+    } else if (e.key === '0') {
+      fitView();
+    } else if (e.key === '+' || e.key === '=') {
+      zoomAt(1.2);
+    } else if (e.key === '-') {
+      zoomAt(1 / 1.2);
+    }
+  });
+
+  window.addEventListener('resize', () => {
+    if (currentState().fitted) fitView();
+  });
+
+  switchTab(0);
+})();
+</script>
+</body>
+</html>

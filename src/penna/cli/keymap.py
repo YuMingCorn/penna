@@ -1,4 +1,6 @@
-"""輸入框的按鍵綁定與 VT 輸入解析。Shift+Enter 只有在 kitty 鍵盤協定開著時才和 Enter 分得開（見 kitty_key）；
+"""Prompt key bindings and VT input parsing, including kitty keyboard protocol detection.
+
+輸入框的按鍵綁定與 VT 輸入解析。Shift+Enter 只有在 kitty 鍵盤協定開著時才和 Enter 分得開（見 kitty_key）；
 Alt+Enter 與 Ctrl+J 在所有終端機都能換行。"""
 
 from __future__ import annotations

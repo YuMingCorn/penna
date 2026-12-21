@@ -1,4 +1,6 @@
-"""/recap：給使用者看的對話摘要。嚴格唯讀。
+"""Read-only /recap conversation summary with a deterministic local fallback.
+
+/recap：給使用者看的對話摘要。嚴格唯讀。
 
 只讀 session.messages 與任務清單，產生新的字串；不改訊息、不寫 WAL、不動壓縮狀態，
 也不記入 token 用量（那是對話狀態的一部分）。模型摘要失敗時改用本機的確定性摘要。

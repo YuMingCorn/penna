@@ -1,4 +1,6 @@
-"""五類可觀測紀錄：lifecycle、path、dataflow、resource、error。
+"""Five-pillar observability log (lifecycle, path, dataflow, resource, error).
+
+五類可觀測紀錄：lifecycle、path、dataflow、resource、error。
 
 ObservabilityLog 是實例物件（掛在 Trace 或 BootstrapState 上），沒有全域狀態。每筆紀錄的字串都先遮掉秘密，
 再交給 sink（Trace 寫進 events.jsonl，type="obs"）或直接附加到 path 指定的 JSONL 檔。

@@ -1,4 +1,6 @@
-"""Hooks：Agent 迴圈的十三個生命週期點，全部經過一個 HookDispatcher。
+"""Lifecycle Hook dispatcher covering the thirteen agent loop events.
+
+Hooks：Agent 迴圈的十三個生命週期點，全部經過一個 HookDispatcher。
 
 生命週期點（HOOK_EVENTS）：
   before_tool  權限判定前。可以擋下（deny）、改寫判定（allow／deny／ask）、改寫工具輸入（updatedInput）、

@@ -1,4 +1,6 @@
-"""具名子 agent：用檔案定義，Agent 工具以 subagent_type 呼叫（欄位名稱同 Claude Code）。
+"""File-defined Named Agents invoked by the Agent tool via subagent_type.
+
+具名子 agent：用檔案定義，Agent 工具以 subagent_type 呼叫（欄位名稱同 Claude Code）。
 
 位置：~/.penna/agents/<名稱>.md（使用者）與 <專案>/.penna/agents/<名稱>.md（專案；同名時專案勝出）。
 專案資料夾尚未受信任時不載入專案的定義（和專案 hook、MCP 一樣受信任閘門限制）。

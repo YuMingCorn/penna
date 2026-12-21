@@ -1,4 +1,6 @@
-"""把 trace 轉成訓練資料，支援兩種輸出格式：
+"""Trace export to SFT chat JSONL and Harbor ATIF v2.0 training datasets.
+
+把 trace 轉成訓練資料，支援兩種輸出格式：
 
 - sft（預設）：OpenAI Chat JSONL，每次主對話的模型呼叫一行 {"messages", "tools", "meta"}。
   TRL、Axolotl、LLaMA-Factory 可直接讀；預設跳過出錯的呼叫（include_errors=False）。

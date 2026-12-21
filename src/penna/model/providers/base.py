@@ -1,4 +1,6 @@
-"""雲端 provider 的共用基底。
+"""Shared base and helpers for native model providers.
+
+雲端 provider 的共用基底。
 
 每個 provider 收 OpenAI 格式的訊息與工具定義（runtime 唯一的格式），自己轉成該家的請求，
 再把該家的串流轉回 penna 的事件（TextDelta、ThinkingDelta、ToolCallStart、ToolCallArgsDelta、Usage）。

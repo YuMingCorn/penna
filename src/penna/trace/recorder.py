@@ -1,4 +1,6 @@
-"""無壓縮的執行紀錄（trace）：給人與 agent 用 rg / jq 追查「這次執行為什麼這樣」。
+"""Lossless execution trace recorder for rg/jq post-mortem inspection.
+
+無壓縮的執行紀錄（trace）：給人與 agent 用 rg / jq 追查「這次執行為什麼這樣」。
 
 一個主對話一個目錄（子 agent 的對話存檔是 <主對話id>.<名稱>.jsonl，共用主對話的目錄）：
 

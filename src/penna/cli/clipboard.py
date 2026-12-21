@@ -1,4 +1,6 @@
-"""跨平台剪貼簿工具：優先使用作業系統原生剪貼簿，遠端／無顯示環境可退回 OSC 52。
+"""Cross-platform clipboard writer with native OS backends and an OSC 52 fallback.
+
+跨平台剪貼簿工具：優先使用作業系統原生剪貼簿，遠端／無顯示環境可退回 OSC 52。
 
 Windows 使用 Win32 API（CF_UNICODETEXT）直接寫入，不啟動子行程、完整支援繁體中文與 Unicode，
 失敗時再退回 clip.exe；macOS 使用 pbcopy；Linux 依序嘗試 wl-copy、xclip、xsel。

@@ -1,4 +1,6 @@
-"""anthropic provider：Anthropic Messages API（POST {base_url}/messages）的原生串流。
+"""Native Anthropic Messages API streaming provider.
+
+anthropic provider：Anthropic Messages API（POST {base_url}/messages）的原生串流。
 
 收 OpenAI 格式的訊息與工具定義，轉成 Messages API 的內容區塊；回應的 SSE 事件再轉回 penna 的事件。
 - system 訊息 → 頂層 system 區塊；連續的 tool 訊息 → 同一則 user 訊息裡的 tool_result 區塊（排在文字前面）。

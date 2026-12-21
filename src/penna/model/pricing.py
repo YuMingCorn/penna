@@ -1,4 +1,6 @@
-"""依模型名稱估算 token 費用（美元）。純函式，表格是唯讀的 MappingProxyType。"""
+"""Per-model token cost estimation in USD from a read-only pricing table.
+
+依模型名稱估算 token 費用（美元）。純函式，表格是唯讀的 MappingProxyType。"""
 from __future__ import annotations
 
 from dataclasses import dataclass

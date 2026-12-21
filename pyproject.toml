@@ -67,17 +67,43 @@ markers = [
 src = ["src"]
 
 [tool.ruff.lint]
-extend-select = ["I001", "RUF022", "UP035", "TID252"]
+select = [
+    "F821", "F401", "F811", "F841", "F823",
+    "B023", "B018", "B904", "B007", "B006",
+    "E722",
+    "S102", "S301", "S307", "S501", "S602",
+    "I001", "RUF022", "UP035", "TID252",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"benchmarks/aa_tasks.py" = ["S301"]
 
 [tool.ruff.lint.flake8-tidy-imports]
 ban-relative-imports = "all"
 
 [tool.mypy]
 python_version = "3.11"
-files = ["src/penna/runtime", "src/penna/trace", "src/penna/context", "src/penna/model", "src/penna/sandbox"]
+files = [
+    "src/penna/__init__.py",
+    "src/penna/__main__.py",
+    "src/penna/config",
+    "src/penna/utils",
+    "src/penna/sandbox",
+    "src/penna/trace",
+    "src/penna/task",
+    "src/penna/model",
+    "src/penna/context",
+    "src/penna/permission",
+    "src/penna/tools",
+    "src/penna/runtime",
+]
 strict = true
 follow_imports = "silent"
 warn_unused_configs = true
+
+[[tool.mypy.overrides]]
+module = ["penna.runtime.*", "penna.context.*", "penna.model.*"]
+warn_unreachable = true
 
 [tool.coverage.run]
 source = ["penna"]

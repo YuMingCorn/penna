@@ -1,4 +1,6 @@
-"""模型 provider 的分派表：一個名稱對應一個 ModelClient 類別。
+"""Provider dispatch table mapping provider names to ModelClient classes.
+
+模型 provider 的分派表：一個名稱對應一個 ModelClient 類別。
 
 openai 是既有的 OpenAI 相容端點（地端 llama.cpp、vLLM、Ollama、SGLang，或任何相容服務）；
 anthropic、gemini、codex 是各家的原生 API。全部都收 OpenAI 格式的訊息、輸出 penna 的事件。

@@ -3,10 +3,10 @@ __version__ = "0.8.0"
 __all__ = ["Agent", "Event", "OutputSchema", "PermissionResult", "__version__", "query"]
 
 _LAZY = {"Event": "utils.events", "Agent": "runtime.agent", "OutputSchema": "model.structured",
-         "PermissionResult": "runtime.loop", "query": "runtime.loop"}
+         "PermissionResult": "runtime.core.loop", "query": "runtime.core.loop"}
 
 
-def __getattr__(name: str):
+def __getattr__(name: str) -> object:
     if name not in _LAZY:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     from importlib import import_module

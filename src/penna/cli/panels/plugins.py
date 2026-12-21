@@ -1,4 +1,6 @@
-"""全域宣告式 Plugin Packs 檢視與管理面板（ADR 0009 / ADR 0013）。
+"""Declarative Plugin Packs inspection and management panel (ADR 0009 / ADR 0013).
+
+全域宣告式 Plugin Packs 檢視與管理面板（ADR 0009 / ADR 0013）。
 
 透過 `fetch_discovery`、`on_toggle` 與 `on_remove` 回呼解耦，不直接耦合命令派發或設定寫入。
 符合 Penna 全螢幕／行內面板協定（render／handle／insert／editing／closed／field／live）。"""

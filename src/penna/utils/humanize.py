@@ -1,4 +1,6 @@
-"""給人看的數字格式：時間長度、位元組數與緊湊 SI token 數。"""
+"""Human-readable formatting for durations, byte sizes, and compact SI token counts.
+
+給人看的數字格式：時間長度、位元組數與緊湊 SI token 數。"""
 from __future__ import annotations
 
 

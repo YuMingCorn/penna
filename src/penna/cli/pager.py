@@ -1,4 +1,6 @@
-"""全螢幕逐字稿／長輸出檢視：沿用 MAIN 主題與語意配色，支援帶樣式 CJK 折行與靜態快取。
+"""Fullscreen transcript and long-output pager with themed CJK-aware wrapping.
+
+全螢幕逐字稿／長輸出檢視：沿用 MAIN 主題與語意配色，支援帶樣式 CJK 折行與靜態快取。
 
 介面和 SettingsPanel 一樣（render／handle／insert／editing／closed／field），直接走 FullScreen.open_panel。"""
 from __future__ import annotations

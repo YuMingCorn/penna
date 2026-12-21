@@ -1,4 +1,6 @@
-"""codex provider：OpenAI Responses API（POST {base_url}/responses），用 API key 呼叫 Codex 系列模型。
+"""Native Codex (OpenAI Responses API) streaming provider.
+
+codex provider：OpenAI Responses API（POST {base_url}/responses），用 API key 呼叫 Codex 系列模型。
 
 只做 API key 認證（CODEX_API_KEY，其次 OPENAI_API_KEY）；ChatGPT 訂閱的 OAuth 不在這裡。
 

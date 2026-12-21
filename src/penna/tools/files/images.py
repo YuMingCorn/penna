@@ -1,4 +1,6 @@
-"""Read 工具的圖片支援：用 magic bytes 認格式、純 Python 讀寬高、轉成 base64 附件。只用標準函式庫，不依賴 Pillow。
+"""Image support for the Read tool: magic-byte detection, dimensions, and base64 attachments.
+
+Read 工具的圖片支援：用 magic bytes 認格式、純 Python 讀寬高、轉成 base64 附件。只用標準函式庫，不依賴 Pillow。
 
 格式以檔案內容為準，副檔名只用來交叉檢查（不一致時在摘要註明）。讀不出寬高的檔案不當成圖片：
 壞掉的圖片送進對話，provider 會在之後每一個請求都回 400，所以交回一般的二進位檔流程處理。"""

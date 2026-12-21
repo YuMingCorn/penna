@@ -1,4 +1,6 @@
-"""gemini provider：Google Gemini API 的原生 generateContent（串流）。
+"""Native Gemini API streaming provider.
+
+gemini provider：Google Gemini API 的原生 generateContent（串流）。
 
 請求：POST {base_url}/models/{model}:streamGenerateContent?alt=sse，金鑰放 x-goog-api-key 標頭。
 訊息轉成 contents（user／model 兩種角色），system 放 systemInstruction，工具放 functionDeclarations。
