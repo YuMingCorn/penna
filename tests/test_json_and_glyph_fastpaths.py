@@ -1,4 +1,4 @@
-"""Behavioral tests for JSON fast paths, iterative depth checks, and bounded glyph cache."""
+"""Behavioral tests for JSON fast paths and bounded glyph printability cache."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import pytest
 
 from penna.cli.render import primitives
 from penna.model.client import repair_tool_json
-from penna.utils.json_text import _MAX_JSON_DEPTH, loads_untrusted
+from penna.utils.json_text import loads_untrusted
 
 
 def test_loads_untrusted_accepts_large_flat_json() -> None:
@@ -16,24 +16,6 @@ def test_loads_untrusted_accepts_large_flat_json() -> None:
     raw_str = json.dumps(payload)
     assert len(loads_untrusted(raw_str)) == 2500
     assert len(loads_untrusted(raw_str.encode("utf-8"))) == 2500
-
-
-@pytest.mark.parametrize("depth", [_MAX_JSON_DEPTH + 1, _MAX_JSON_DEPTH + 50, 1500])
-def test_loads_untrusted_rejects_deeply_nested_arrays(depth: int) -> None:
-    raw = "[" * depth + "0" + "]" * depth
-    with pytest.raises(ValueError, match="nested too deeply"):
-        loads_untrusted(raw)
-
-
-def test_loads_untrusted_rejects_deeply_nested_dicts_and_allows_limit() -> None:
-    depth_ok = _MAX_JSON_DEPTH
-    raw_ok = '{"a":' * depth_ok + "1" + "}" * depth_ok
-    assert isinstance(loads_untrusted(raw_ok), dict)
-
-    depth_bad = _MAX_JSON_DEPTH + 1
-    raw_bad = '{"a":' * depth_bad + "1" + "}" * depth_bad
-    with pytest.raises(ValueError, match="nested too deeply"):
-        loads_untrusted(raw_bad)
 
 
 def test_loads_untrusted_handles_scalars_and_invalid_json() -> None:

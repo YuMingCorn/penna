@@ -201,7 +201,6 @@ async def test_grep_python_backend_pagination_with_read_deny(tree, monkeypatch):
     for i in range(6):
         (tree / "src" / f"p{i}.txt").write_text(f"TOKEN=val{i}\n", encoding="utf-8")
 
-    # Even with rg available, a Read deny rule forces _py_grep.
     def ripgrep_must_not_run(*_args, **_kwargs):
         raise AssertionError("ripgrep must not run when Read deny rules are active")
 

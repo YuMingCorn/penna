@@ -58,7 +58,6 @@ _BINARY_MAGICS = (
 _TEXT_WHITESPACE = frozenset("\r\n\t\f\v")
 _CONTROL_BYTES = frozenset((*range(0x00, 0x09), *range(0x0E, 0x20), 0x7F))
 _CONTROL_BYTES_TABLE = bytes(_CONTROL_BYTES)
-# Every code point here is either printable (str.isprintable() == True) or in _TEXT_WHITESPACE.
 # U+3000 (ideographic space) is excluded because it is not printable.
 _PRINTABLE_RUN_RE = re.compile(r"[\x20-\x7e\r\n\t\f\v\u3001-\u303f\u4e00-\u9fff\uff01-\uff5e]+")
 _BINARY_SAMPLE_BYTES = 8192

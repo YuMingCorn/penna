@@ -5,7 +5,7 @@ from __future__ import annotations
 import io
 import re
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from itertools import chain, groupby
 from operator import itemgetter
 from typing import TYPE_CHECKING, Any
@@ -128,14 +128,13 @@ def ansi_fragments(text: str) -> Fragments:
             for style, run in groupby(to_formatted_text(ANSI(text)), key=itemgetter(0))]
 
 
-def _coalesce_fragments(frags: Fragments) -> Fragments:
+def _coalesce_fragments(frags: Iterable[tuple[str, str]]) -> Fragments:
     return [(style, "".join(text for _, text in run))
             for style, run in groupby(frags, key=itemgetter(0))]
 
 
 def join_fragments(row: Fragments, pending: Fragments) -> Fragments:
-    return [(style, "".join(text for _, text in run))
-            for style, run in groupby(chain(row, pending), key=itemgetter(0))]
+    return _coalesce_fragments(chain(row, pending))
 
 
 class Transcript:

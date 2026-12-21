@@ -656,7 +656,6 @@ def test_replay_history_skips_disk_reads_and_diff_for_write(
     target = tmp_path / "written.txt"
     target.write_text("existing content on disk\n", encoding="utf-8")
 
-    # Verify live tool-call metadata still captures disk snapshot when capture_diff=True (default).
     live_meta = _build_tool_call_meta(
         tmp_path, "w-live", "Write", {"file_path": str(target), "content": "new content\n"}
     )
@@ -664,7 +663,6 @@ def test_replay_history_skips_disk_reads_and_diff_for_write(
     assert live_meta.diff["oldText"] == "existing content on disk\n"
     assert live_meta.diff["newText"] == "new content\n"
 
-    # Build a session state containing historical Write and Edit calls.
     agent = _make_agent(tmp_path, FakeModel(), persist=False)
     agent.scope.session.messages = [
         {"role": "user", "content": "Write the file"},
@@ -703,7 +701,6 @@ def test_replay_history_skips_disk_reads_and_diff_for_write(
         permissions=AcpPermissionBridge("replay-no-io", tmp_path, _unused_send),
     )
 
-    # Guard filesystem reads at the OS boundary: replay must not stat or read the target file.
     orig_read_text = Path.read_text
     orig_stat = Path.stat
     target_resolved = target.resolve()

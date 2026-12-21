@@ -15,9 +15,9 @@ Low-level asyncio concurrency primitives shared across model, tools, task, and r
 - Functions: `async bounded_gather(limit: int, factories: Iterable[Callable[[],...) -> list[T]` (`:12`); `async settle(tasks: Iterable[asyncio.Futu...) -> None` (`:31`); `has_running_loop() -> bool` (`:41`); `accepts_kwarg(fn: Any, kw: str) -> bool` (`:49`)
 - Imported by: `cli/commands/session_cmd.py`, `context/precompute.py`, `context/session.py`, `model/client.py`, `model/pool.py`, `model/structured.py`, `runtime/agent/agent.py`, `runtime/core/loop.py`, `runtime/limits.py`, `task/runner.py`, `tools/mcp/client.py`, `trace/recorder.py`
 
-## `src/penna/utils/documents.py` (122L)
+## `src/penna/utils/documents.py` (121L)
 
-- Functions: `decode_text(data: bytes) -> tuple[str, str]` (`:23`); `document_suffix(path: Path) -> str` (`:39`); `looks_binary(data: bytes) -> bool` (`:86`)
+- Functions: `decode_text(data: bytes) -> tuple[str, str]` (`:23`); `document_suffix(path: Path) -> str` (`:39`); `looks_binary(data: bytes) -> bool` (`:85`)
 - Imported by: `context/compact.py`, `tools/documents.py`, `tools/files/__init__.py`, `tools/files/edit.py`, `tools/files/read.py`, `tools/files/search.py`, `tools/symbols.py`, `tools/web.py`
 
 ## `src/penna/utils/events.py` (501L)
@@ -47,9 +47,9 @@ Human-readable formatting for durations, byte sizes, and compact SI token counts
 - Imported by: `cli/banner.py`, `cli/panels/agent.py`, `cli/render/primitives.py`, `cli/screen/transcript.py`, `cli/shell_escape.py`, `cli/views.py`, `runtime/core/checks.py`, `runtime/core/hooks.py`, `runtime/subagent/registry.py`, `runtime/subagent/transcript.py`, `tools/bash.py`
 - Tested by: `tests/test_tui_token_and_tray.py`
 
-## `src/penna/utils/json_text.py` (53L)
+## `src/penna/utils/json_text.py` (36L)
 
-- Functions: `dumps_utf8_safe(obj: Any, default: Callable[[Any], Any] ...) -> str` (`:11`); `loads_untrusted(text: str | bytes) -> Any` (`:46`)
+- Functions: `dumps_utf8_safe(obj: Any, default: Callable[[Any], Any] ...) -> str` (`:11`); `loads_untrusted(text: str | bytes) -> Any` (`:29`)
 - Imported by: `context/compact.py`, `context/memory/extract.py`, `context/memory/store.py`, `context/session.py`, `model/client.py`, `model/providers/anthropic.py`, `model/providers/base.py`, `model/structured.py`, `runtime/core/executor.py`, `runtime/core/hooks.py`, `tools/mcp/client.py`, `tools/mcp/http.py`, `tools/web_search.py`, `trace/observability.py`, `trace/recorder.py`
 - Tested by: `tests/test_json_and_glyph_fastpaths.py`
 
