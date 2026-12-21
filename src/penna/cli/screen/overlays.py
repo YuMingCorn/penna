@@ -251,6 +251,7 @@ def hint_fragments(
     focus: Focus,
     empty_input: bool,
     footer_visible_rows: int,
+    footer_selectable_rows: int | None = None,
 ) -> Fragments:
     """Render the hint/notice line beneath the composer input."""
     t = current_theme()
@@ -263,7 +264,12 @@ def hint_fragments(
         hints: tuple[tuple[str, str], ...] = (("↑/↓/j/k", " 選擇"), ("Enter/→", " 詳情"), ("Esc/q", " 返回"))
     else:
         hints = HINTS[focus]
-        if focus == Focus.COMPOSER and empty_input and footer_visible_rows > 0:
+        has_selectable = (
+            footer_selectable_rows > 0
+            if footer_selectable_rows is not None
+            else footer_visible_rows > 0
+        )
+        if focus == Focus.COMPOSER and empty_input and has_selectable:
             hints = (*hints, ("↓", " 任務列"))
     for idx, (key, desc) in enumerate(hints):
         if idx:

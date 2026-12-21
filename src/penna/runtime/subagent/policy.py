@@ -18,10 +18,10 @@ from penna.runtime.subagent.slots import (
 )
 from penna.task.store import TERMINAL_STATUSES, Task, TaskError
 from penna.tools.base import ToolOutput
+from penna.utils import events as ev
 
 if TYPE_CHECKING:
     from penna.runtime.agent.agent import Agent
-    from penna.utils import events as ev
 
 EXCLUDED_TOOLS: frozenset[str] = frozenset({"Agent", "MergeWorktree"})
 TRUE_STRINGS: frozenset[str] = frozenset({"1", "true", "yes", "on"})
@@ -317,6 +317,13 @@ def format_subagent_report(
     final = (done.final_text if done else "").strip()
     stop = done.stop_reason if done else "error"
     turns = done.turns if done else 0
+    term_msg = ""
+    if done is not None and done.terminal is not None:
+        term = done.terminal
+        if isinstance(term, ev.TerminalError):
+            term_msg = term.message.strip()
+        elif isinstance(term, (ev.TerminalHookStop, ev.TerminalStopBlocked)):
+            term_msg = term.reason.strip()
     unrecoverable = stop in ("token_budget", "doom_loop", "error")
     if stop == "end_turn":
         body = final or "(empty report)"
@@ -329,8 +336,10 @@ def format_subagent_report(
             turns=turns,
             transcript_path=getattr(child_session, "path", None),
         )
+        if term_msg and term_msg not in body:
+            body = f"Error: {term_msg}\n{body}"
     else:
-        body = final or "(no final report)"
+        body = final or (f"Error: {term_msg}" if term_msg else "(no final report)")
     body = escape_subagent_control_tags(body)
     result_limit = int_constant("SUBAGENT_RESULT_LIMIT")
     if len(body) > result_limit:

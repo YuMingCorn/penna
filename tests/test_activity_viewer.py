@@ -778,12 +778,12 @@ def test_footer_hysteresis_two_stage_fade_and_height_hold_exact_timing():
     assert "main" in lines_run[0].plain
     assert "執行 Read" in lines_run[1].plain
 
-    # Finishes at t=0.0 -> still visible dimmed at t=4.9s.
+    # Finishes at t=0.0 -> still visible dimmed at t=4.9s, but NOT selectable via Down-arrow.
     lines_49 = default_hyst.render([main, sub_done], 100, now=4.9)
     assert len(lines_49) == 2
     assert "完成" in lines_49[1].plain
     assert any("dim" in str(sp.style) for sp in lines_49[1].spans)
-    assert len(default_hyst.selectable_rows([main, sub_done], 4.9)) == 1
+    assert default_hyst.selectable_rows([main, sub_done], 4.9) == []
 
     # At t=5.0s -> directly unmounted and immediately auto-collapsed to [].
     assert default_hyst.render([main, sub_done], 100, now=5.0) == []
@@ -1297,3 +1297,271 @@ def test_activity_panel_empty_filter_message():
     assert "目前沒有背景子代理、背景 Shell 或系統活動" not in rendered
     assert "[活動 1]" in rendered
     assert "1 執行中" in rendered
+
+
+# ===========================================================================
+# Live Task Dock active-only selection, non-pausing 5s fade, 5s status sync,
+# and Alt+J failure reason visibility
+# ===========================================================================
+
+
+def test_dock_active_only_selection_hint_gating_and_focus_handoff():
+    main = _make_row(MAIN, kind=MAIN, activity="")
+    sub_run = _make_row("sub1", kind="agent", status=RUNNING, activity="思考中", title="Explore")
+    sub_done = _make_row("sub2", kind="agent", status=DONE, activity="", title="DoneWorker", finished_at=10.0)
+    sub_fail = _make_row("sub3", kind="agent", status=FAILED, activity="", title="FailWorker", finished_at=10.0)
+    sub_stop = _make_row("sub4", kind="shell", status=STOPPED, activity="", title="StopShell", finished_at=10.0)
+
+    hyst = FooterHysteresis()
+    # Mixed active + terminal: only active row is selectable.
+    assert [r.name for r in hyst.selectable_rows([main, sub_run, sub_done, sub_fail, sub_stop], now=11.0)] == ["sub1"]
+
+    # Terminal-only rows during 5s grace remain visible but NOT selectable and hide `↓ 任務列`.
+    terminal_only = [main, sub_done, sub_fail, sub_stop]
+    assert len(hyst.render(terminal_only, 100, now=11.0)) == 4
+    assert hyst.selectable_rows(terminal_only, now=11.0) == []
+
+    screen = _dummy_screen(cols=100, rows=24)
+    screen.footer_fn = lambda w, sel, pause: hyst.render(terminal_only, w, now=11.0, selected=sel, pause_fade=pause)
+    screen.footer_selectable_fn = lambda sel, pause: hyst.selectable_rows(terminal_only, 11.0, selected=sel, pause_fade=pause)
+    screen._footer_fragments()
+    assert screen._footer_visible_rows == 4
+    assert "↓ 任務列" not in _flat_text(screen._hint_fragments())
+
+    # Active focus moves to next active row when focused row transitions to terminal, else exits to None.
+    active_two = [
+        main,
+        _make_row("sub1", kind="agent", status=RUNNING, title="A"),
+        _make_row("sub2", kind="agent", status=RUNNING, title="B"),
+    ]
+    rows_box = [active_two]
+    screen.footer_selectable_fn = lambda sel, pause: hyst.selectable_rows(rows_box[0], 11.0, selected=sel, pause_fade=pause)
+    screen.footer_fn = lambda w, sel, pause: hyst.render(rows_box[0], w, now=11.0, selected=sel, pause_fade=pause)
+    screen._footer_order = ["sub1", "sub2"]
+    screen._footer_sel = "sub1"
+
+    rows_box[0] = [
+        main,
+        _make_row("sub1", kind="agent", status=FAILED, title="A", finished_at=11.0),
+        _make_row("sub2", kind="agent", status=RUNNING, title="B"),
+    ]
+    assert screen._resolve_footer_sel() == "sub2"
+    # Fading terminal sub1 must not get `❯ ` pointer or steal selection.
+    rendered = "\n".join(ln.plain for ln in hyst.render(rows_box[0], 100, now=11.0, selected="sub1"))
+    assert "❯ " not in rendered
+
+    rows_box[0] = [
+        main,
+        _make_row("sub1", kind="agent", status=FAILED, title="A", finished_at=11.0),
+        _make_row("sub2", kind="agent", status=DONE, title="B", finished_at=11.0),
+    ]
+    assert screen._resolve_footer_sel() is None
+    assert screen._footer_sel is None
+
+
+@pytest.mark.asyncio
+async def test_dock_terminal_fade_does_not_pause_when_focused_on_another_active_row():
+    now = [10.0]
+    main = _make_row(MAIN, kind=MAIN, activity="")
+    active = _make_row("sub_active", kind="agent", status=RUNNING, activity="思考中", title="Active")
+    finished = _make_row("sub_done", kind="agent", status=DONE, activity="", title="DoneWorker", finished_at=10.0)
+    rows = [main, active, finished]
+    hyst = FooterHysteresis()
+
+    screen = _dummy_screen(cols=100, rows=24)
+    screen.clock = lambda: now[0]
+    screen.footer_fn = lambda w, sel, pause: hyst.render(rows, w, now=now[0], selected=sel, pause_fade=pause)
+    screen.footer_selectable_fn = lambda sel, pause: hyst.selectable_rows(rows, now[0], selected=sel, pause_fade=pause)
+    screen.footer_next_expiry_fn = lambda: hyst.next_expiry(rows, now[0], pause_fade=screen._footer_pause_fade())
+    screen._footer_sel = "sub_active"
+
+    # Focus in dock (no modal open) must NOT pause terminal row fade-out.
+    assert screen._footer_pause_fade() is False
+    assert hyst.next_expiry(rows, now[0], pause_fade=False) == pytest.approx(15.0)
+    assert len(screen._footer_fragments()) > 0
+    assert screen._footer_visible_rows == 3
+
+    # Even while sub_active remains focused, sub_done expires at t=15.0s and _tick() marks footer/status dirty.
+    tick_task = asyncio.create_task(screen._tick())
+    try:
+        now[0] = 15.0
+        screen._dirty.clear()
+        for _ in range(30):
+            if "footer" in screen._dirty and "status" in screen._dirty:
+                break
+            await asyncio.sleep(0.02)
+        assert "footer" in screen._dirty
+        assert "status" in screen._dirty
+    finally:
+        tick_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await tick_task
+
+    screen._footer_fragments()
+    assert screen._footer_visible_rows == 2
+    assert screen._footer_sel == "sub_active"
+
+
+def test_status_bar_and_registry_ttl_synced_to_5s_while_alt_j_retains_history(tmp_path: Path):
+    from penna.cli.interactive import build_status_line
+    from penna.context.session import Session
+
+    assert DONE_VISIBLE_S == DONE_FADE_S == 5.0
+    reg = AgentRegistry()
+    reg.start("sub1", title="Explore", model="m1", background=True, usage=UsageTracker())
+    reg.finish("sub1", FAILED, reason="HTTP 502 Bad Gateway")
+    entry = reg._entries["sub1"]
+    assert entry.finished is not None
+    fin = entry.finished
+
+    # At +4.9s: present in both snapshot and status bar.
+    snap_49 = reg.snapshot(fin + 4.9)
+    assert [r.name for r in snap_49] == ["sub1"]
+    assert snap_49[0].error == "HTTP 502 Bad Gateway"
+
+    # At +5.0s: evicted from live snapshot (no 5s-10s ghost count), retained with pause_eviction=True for Alt+J.
+    assert reg.snapshot(fin + 5.0) == []
+    paused = reg.snapshot(fin + 5.0, pause_eviction=True)
+    assert [r.name for r in paused] == ["sub1"]
+
+    # build_status_line drops ghost "{N} bg · Alt+J" at exact fin + 5.0s even if caller passed an un-evicted row.
+    con = Console(file=io.StringIO(), force_terminal=False, width=120)
+    fake_agent = SimpleNamespace(
+        effective_compaction=lambda: SimpleNamespace(clear_at=0, summarize_at=0),
+        services=SimpleNamespace(jobs=SimpleNamespace(live_count=lambda: 0)),
+        scope=SimpleNamespace(usage=UsageTracker(), session=Session(tmp_path / "sess.jsonl"), model=None),
+        config=SimpleNamespace(mode="default"),
+        sidecar=None,
+        system_prompt=lambda: "",
+        window_tokens=lambda: 100000,
+    )
+    line_before = build_status_line(con, SimpleNamespace(context_tokens=100000), fake_agent, SimpleNamespace(request=None), None, None, paused, now=fin + 4.9)
+    line_after = build_status_line(con, SimpleNamespace(context_tokens=100000), fake_agent, SimpleNamespace(request=None), None, None, paused, now=fin + 5.0)
+    assert line_before is not None and "Alt+J" in line_before.plain
+    assert line_after is not None and "Alt+J" not in line_after.plain
+
+
+def test_subagent_failure_reason_preserved_and_displayed_in_alt_j():
+    from penna.runtime.subagent.policy import format_subagent_report
+    from penna.runtime.subagent.transcript import SubagentTimeline
+
+    # 1. format_subagent_report preserves TerminalError.message with and without child_session.
+    done_err = ev.Done(final_text="", stop_reason="error", turns=1, terminal=ev.TerminalError(message="HTTP 503 Service Unavailable"))
+    text_no_sess, stop, _turns, preview = format_subagent_report("sub1", done_err, "")
+    assert stop == "error"
+    assert "HTTP 503 Service Unavailable" in text_no_sess
+    assert "HTTP 503 Service Unavailable" in preview
+
+    fake_sess = SimpleNamespace(messages=[], path=Path("sub1.jsonl"))
+    text_with_sess, _, _, preview_sess = format_subagent_report("sub1", done_err, "", child_session=fake_sess)
+    assert "HTTP 503 Service Unavailable" in text_with_sess
+    assert "HTTP 503 Service Unavailable" in preview_sess
+
+    # 2. SubagentTimeline records ev.Error and ev.Notice, and clears error if recovered to done.
+    tl = SubagentTimeline()
+    tl.observe(ev.Notice(text="switching endpoint"))
+    tl.observe(ev.Error(message="connection reset by peer"))
+    snap_err = tl.snapshot()
+    assert snap_err.error == "connection reset by peer"
+    assert any(getattr(it, "text", "") == "switching endpoint" for it in snap_err.items)
+    assert any(getattr(it, "is_error", False) and "connection reset by peer" in getattr(it, "text", "") for it in snap_err.items)
+
+    tl.finish("done")
+    assert tl.snapshot().error == ""
+
+    # 3. Registry preserves error from ev.Error even when finish(FAILED) omits explicit reason.
+    reg = AgentRegistry()
+    reg.start("sub_e", title="Explore", model="m1", background=True, usage=UsageTracker())
+    reg.observe("sub_e", ev.Error(message="boom timeout"))
+    reg.finish("sub_e", FAILED)
+    row_e = reg.snapshot(pause_eviction=True)[0]
+    assert row_e.error == "boom timeout"
+
+    # 4. Crashed subagent with empty timeline still renders clear red failure reason in Alt+J list and detail.
+    reg.start("sub_c", title="General", model="m1", background=True, usage=UsageTracker())
+    reg.record_result("sub_c", "error", "RuntimeError: disk full")
+    reg.finish("sub_c", FAILED, reason="RuntimeError: disk full")
+
+    crashed_items = [
+        ActivityItem(id="sub_c", kind="agent", title="General", model="m1", status=FAILED, error="RuntimeError: disk full"),
+        ActivityItem(id="sub_plain", kind="agent", title="Fallback", model="m1", status=FAILED, error="PermissionError: denied"),
+    ]
+    panel = ActivityPanel(
+        fetch_items=lambda: crashed_items,
+        fetch_timeline=lambda iid: reg.timeline_snapshot(iid) if iid == "sub_c" else None,
+        fetch_log=lambda _iid: [],
+        refresh_interval_s=0.0,
+    )
+    list_txt = _flat_text(panel.render(120, 16))
+    assert "失敗（RuntimeError: disk full）" in list_txt
+    assert "失敗（PermissionError: denied）" in list_txt
+
+    panel.handle("enter")
+    detail_frags = panel.render(120, 20)
+    detail_txt = _flat_text(detail_frags)
+    assert "RuntimeError: disk full" in detail_txt
+    assert "尚無輸出或工具紀錄" not in detail_txt
+    assert any("red" in style or "#ef4444" in style for style, txt in detail_frags if "RuntimeError: disk full" in txt or "失敗" in txt)
+
+    # Plain-log fallback (no timeline) also renders red failure summary line.
+    panel.handle("right")
+    fallback_frags = panel.render(120, 20)
+    fallback_txt = _flat_text(fallback_frags)
+    assert "PermissionError: denied" in fallback_txt
+    assert any("#ef4444" in style for style, txt in fallback_frags if "PermissionError: denied" in txt)
+
+
+@pytest.mark.asyncio
+async def test_execute_bg_job_uncaught_exception_records_error_in_registry(tmp_path: Path):
+    from penna.model.endpoint import ResizableSemaphore
+    from penna.runtime.subagent.runner import _execute_bg_job
+
+    reg = AgentRegistry()
+    reg.start("sub_crash", title="General", model="m1", background=True, usage=UsageTracker())
+
+    class _BoomLock:
+        def locked(self) -> bool:
+            return False
+
+        async def acquire(self) -> None:
+            raise RuntimeError("boom in bg runner")
+
+        def release(self) -> None:
+            pass
+
+    ctx = SimpleNamespace(
+        name="sub_crash",
+        registry=reg,
+        child=SimpleNamespace(scope=SimpleNamespace(model=SimpleNamespace(name="m1"), usage=UsageTracker(), task_owner="sub_crash", name="sub_crash", session=SimpleNamespace(messages=[], path=tmp_path / "s.jsonl")), config=None),
+        child_model=SimpleNamespace(name="m1"),
+        model_name="m1",
+        started=time.perf_counter(),
+        wal=SimpleNamespace(log=lambda *a, **k: None),
+        runner=SimpleNamespace(reassign=lambda *a, **k: []),
+        jobs=SimpleNamespace(kill_owned_by=lambda *a, **k: []),
+        release_reservation=lambda: None,
+        release_task_on_exit=lambda: None,
+        wt_mgr=None,
+        wt=None,
+        wt_id="",
+        bg_tctx=None,
+        emit_finished=lambda *a, **k: None,
+        turns_seen=0,
+    )
+
+    with pytest.raises(RuntimeError, match="boom in bg runner"):
+        await _execute_bg_job(
+            ctx,
+            get_rec=lambda: SimpleNamespace(owner="lead"),
+            write_lock=_BoomLock(),
+            bg_slots=ResizableSemaphore(1),
+        )
+
+    row = reg.snapshot(pause_eviction=True)[0]
+    assert row.status == FAILED
+    assert "RuntimeError: boom in bg runner" in row.error
+    snap = reg.timeline_snapshot("sub_crash")
+    assert snap is not None
+    assert "RuntimeError: boom in bg runner" in snap.error
+    assert "RuntimeError: boom in bg runner" in snap.final_result
+    assert any("boom in bg runner" in ln for ln in reg.transcript("sub_crash"))

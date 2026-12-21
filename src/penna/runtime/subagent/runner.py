@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -54,6 +55,7 @@ from penna.runtime.subagent.registry import (
     QUEUED,
     RUNNING,
     STOPPED,
+    AgentRegistry,
 )
 from penna.runtime.subagent.slots import (
     Forward,
@@ -144,6 +146,33 @@ def _resolved_model_name(child: Agent, child_model: Any, fallback: str = "") -> 
         if name:
             return name
     return fallback
+
+
+def _failure_reason(done: ev.Done | None, exc: BaseException | None = None) -> str:
+    if exc is not None:
+        msg = str(exc).strip()
+        return f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__
+    if done is None:
+        return ""
+    term = done.terminal
+    if isinstance(term, ev.TerminalError) and term.message.strip():
+        return term.message.strip()
+    if isinstance(term, (ev.TerminalHookStop, ev.TerminalStopBlocked)) and term.reason.strip():
+        return term.reason.strip()
+    if isinstance(term, ev.TerminalTokenBudget):
+        return f"達 token 預算 ({term.used_tokens}/{term.budget_tokens})" if term.budget_tokens else "達 token 預算"
+    if isinstance(term, ev.TerminalMaxTurns):
+        return f"達輪數上限 ({term.max_turns})" if term.max_turns else "達輪數上限"
+    stop = done.stop_reason.strip()
+    if stop and stop != "end_turn":
+        return stop
+    return ""
+
+
+def _record_registry_failure(registry: AgentRegistry, name: str, reason: str) -> None:
+    registry.record_result(name, "error", reason)
+    registry.note(name, f"■ 失敗：{reason[:300]}")
+    registry.finish(name, FAILED, reason=reason)
 
 
 def _bg_tool_context(parent: Agent, tool_call_id: str) -> ToolContext:
@@ -469,10 +498,19 @@ async def _execute_bg_job(
     finished_in_registry = False
 
     def _finish_registry() -> None:
-        nonlocal finished_in_registry
+        nonlocal finished_in_registry, state
         if not finished_in_registry:
             finished_in_registry = True
-            ctx.registry.finish(ctx.name, DONE if state == "completed" else STOPPED if state == "killed" else FAILED)
+            cur_exc = sys.exc_info()[1]
+            failure_exc = cur_exc if cur_exc is not None and not isinstance(cur_exc, asyncio.CancelledError) else None
+            if failure_exc is not None:
+                state = "failed"
+            status = DONE if state == "completed" else STOPPED if state == "killed" else FAILED
+            reason = _failure_reason(done, failure_exc) if status == FAILED else ""
+            if failure_exc is not None:
+                _record_registry_failure(ctx.registry, ctx.name, reason)
+            else:
+                ctx.registry.finish(ctx.name, status, reason=reason)
 
     try:
         try:
@@ -595,6 +633,9 @@ async def _launch_background_subagent(ctx: _SubagentRun) -> ToolOutput:
         if rec.state == "killed":
             _record_bg_killed(ctx)
             return STOPPED
+        if rec.error:
+            _record_registry_failure(ctx.registry, ctx.name, str(rec.error))
+            return None
         return FAILED
 
     entry.stop = _stop_bg
@@ -651,6 +692,8 @@ async def _run_foreground_subagent(ctx: _SubagentRun) -> ToolOutput:
         report(e)
         observe(e)
 
+    done = None
+    status = FAILED
     try:
         async with scope.subagent_slots:
             tctx.send(ev.SubagentSpawned(name=name, title=title, description=desc, model=model_name, label=desc,
@@ -734,17 +777,25 @@ async def _run_foreground_subagent(ctx: _SubagentRun) -> ToolOutput:
                         stopped_jobs=stopped,
                         metrics=m,
                     )
-    except BaseException:
+    except BaseException as exc:
         release_reservation()
         release_task_on_exit()
-        registry.finish(name, status if "status" in locals() else FAILED)
+        if status == FAILED and not isinstance(exc, asyncio.CancelledError):
+            _record_registry_failure(registry, name, _failure_reason(done, exc))
+        else:
+            registry.finish(name, status)
         raise
     try:
         if wt_mgr is not None and wt is not None:
             registry.set_status(name, RUNNING, activity="清理工作樹…", blocked_reason="")
         wt_note = await _finalize_worktree(wt_mgr, wt, wt_id, tctx)
     finally:
-        registry.finish(name, status)
+        cur_exc = sys.exc_info()[1]
+        if cur_exc is not None and not isinstance(cur_exc, asyncio.CancelledError):
+            status = FAILED
+            _record_registry_failure(registry, name, _failure_reason(done, cur_exc))
+        else:
+            registry.finish(name, status, reason=_failure_reason(done) if status == FAILED else "")
     final_note = with_stopped_jobs(with_handover(note, handed), stopped)
     if wt_note:
         final_note = append_note(final_note, wt_note)

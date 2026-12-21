@@ -246,16 +246,17 @@ def test_tray_idle_collapsed_auto_expand_5s_ttl_and_immediate_collapse() -> None
     assert all(ln.plain != "" for ln in at_149)
 
     # At t=15.0 -> a_fail (finished_at=10.0) directly removed; 3 lines remain with zero blank padding.
+    # Terminal rows are display-only and never returned by FooterHysteresis.selectable_rows().
     at_150 = hyst.render([main, a_fail, s_stop, m_done], 120, now=15.0)
     assert len(at_150) == 3
     assert all(ln.plain != "" for ln in at_150)
-    assert [r.name for r in hyst.selectable_rows([main, a_fail, s_stop, m_done], 15.0)] == ["s1", "m1"]
+    assert hyst.selectable_rows([main, a_fail, s_stop, m_done], 15.0) == []
 
     # At t=16.0 -> s_stop (finished_at=11.0) directly removed; 2 lines remain with zero blank padding.
     at_160 = hyst.render([main, a_fail, s_stop, m_done], 120, now=16.0)
     assert len(at_160) == 2
     assert all(ln.plain != "" for ln in at_160)
-    assert [r.name for r in hyst.selectable_rows([main, a_fail, s_stop, m_done], 16.0)] == ["m1"]
+    assert hyst.selectable_rows([main, a_fail, s_stop, m_done], 16.0) == []
 
     # At t=17.0 -> m_done (finished_at=12.0) directly removed -> immediate auto-collapse to [].
     at_170 = hyst.render([main, a_fail, s_stop, m_done], 120, now=17.0)

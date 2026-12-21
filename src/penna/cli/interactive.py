@@ -25,7 +25,7 @@ from penna.cli.history import mask_command_secrets
 from penna.cli.idle_wake import IdleWake
 from penna.cli.lifecycle import live_background_count
 from penna.cli.panels.activity import ActivityItem, ActivityPanel, coerce_activity_item
-from penna.cli.panels.agent import FooterHysteresis
+from penna.cli.panels.agent import DONE_FADE_S, FooterHysteresis
 from penna.cli.render import (
     JsonOutput,
     diagnostic_warning,
@@ -344,6 +344,17 @@ def named_agent_defs(agent: Any) -> list[Any]:
     return sorted(agents_map.values(), key=lambda ag: str(getattr(ag, "name", "")))
 
 
+def _is_recent_panel_row(row: object, now: float) -> bool:
+    if getattr(row, "name", "") == MAIN or getattr(row, "kind", "") == MAIN:
+        return False
+    if getattr(row, "status", "") in ACTIVE_STATUSES:
+        return True
+    if not getattr(row, "long_lived", True):
+        return True
+    fin = getattr(row, "finished_at", None)
+    return fin is None or (now - float(fin)) < DONE_FADE_S
+
+
 def build_status_line(
     console: Console,
     cfg: Config,
@@ -352,10 +363,13 @@ def build_status_line(
     screen: Any,
     tasks: list[Any] | None,
     rows: list[Any],
+    *,
+    now: float | None = None,
 ) -> Text | None:
+    ts = time.monotonic() if now is None else now
     bits = task_status_bits(console, tasks) if tasks is not None else [Text("閒置", style="#64748b")]
     comp = agent.effective_compaction()
-    non_main = [r for r in rows if r.name != MAIN]
+    non_main = [r for r in rows if _is_recent_panel_row(r, ts)]
     running_agents = sum(1 for r in non_main if r.kind == "agent" and r.status == RUNNING)
     active_agents = sum(1 for r in non_main if r.kind == "agent" and r.status in ACTIVE_STATUSES)
     running_shells = agent.services.jobs.live_count()
@@ -455,7 +469,8 @@ async def setup_interactive_ui(
         )
 
     def _build_status() -> Text | None:
-        return build_status_line(console, cfg, app.agent, interrupter, screen, task_cache.get(), _rows())
+        now = time.monotonic()
+        return build_status_line(console, cfg, app.agent, interrupter, screen, task_cache.get(), _rows(now), now=now)
 
     def _build_footer(width: int, selected: str | None, pause_fade: bool) -> list[Text]:
         now = time.monotonic()
@@ -470,7 +485,7 @@ async def setup_interactive_ui(
             return None
         now_m = time.monotonic()
         pause = screen._footer_pause_fade()
-        return footer_hysteresis.next_expiry(_rows(now_m, pause_eviction=pause), now_m, selected=screen._footer_sel, pause_fade=pause)
+        return footer_hysteresis.next_expiry(_rows(now_m, pause_eviction=pause), now_m, pause_fade=pause)
 
     def _open_activity_viewer(initial_id: str | None = None, initial_subview: str = "list") -> ActivityPanel:
         subview = "detail" if initial_subview == "detail" else "list"

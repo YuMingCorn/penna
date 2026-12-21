@@ -63,6 +63,9 @@ def _last_text_item(snapshot: TimelineSnapshot) -> str | None:
     return None
 
 
+_FAILURE_STOPS = frozenset({"error", "doom_loop", "token_budget", "max_turns", "stop_blocked"})
+
+
 def render_subagent_detail_lines(
     snapshot: TimelineSnapshot,
     width: int,
@@ -72,6 +75,7 @@ def render_subagent_detail_lines(
     agent_id: str = "",
     workdir: Path | None = None,
     spill_cache: dict[tuple[str, str, int], str] | None = None,
+    error: str = "",
 ) -> list[Fragments]:
     """Render a TimelineSnapshot into styled prompt_toolkit Fragment lines matching main transcript cards."""
     render_w = max(20, width - 2)
@@ -125,16 +129,29 @@ def render_subagent_detail_lines(
             _append_block(out, _render_block(rendered, render_w))
 
     final_text = snapshot.final_result
+    stop_key = snapshot.final_stop or ""
+    stop_label = STOP_LABELS.get(stop_key, stop_key) if stop_key else ""
+    err_text = (snapshot.error or error).strip() if stop_key != "end_turn" else ""
+
     if final_text:
         last_text = _last_text_item(snapshot)
         if last_text is None or last_text.strip() != final_text.strip():
-            stop_key = snapshot.final_stop or ""
-            stop_label = STOP_LABELS.get(stop_key, stop_key) if stop_key else ""
+            is_fail = bool(err_text) or stop_key in _FAILURE_STOPS
             header_txt = f"■ 結束（{stop_label}）" if stop_label else "■ 結束"
-            header = Text(safe(console, header_txt), style="bold dim")
+            header = Text(safe(console, header_txt), style="bold red" if is_fail else "bold dim")
             block = _render_block(header, render_w)
+            if err_text:
+                block.extend(_render_block(Text(safe(console, f"✗ 失敗原因：{err_text}"), style="bold red"), render_w))
             block.extend(_render_block(Text(final_text), render_w))
             _append_block(out, block)
+        elif err_text:
+            err_header = f"✗ 失敗（{stop_label}）：{err_text}" if stop_label else f"✗ 失敗原因：{err_text}"
+            _append_block(out, _render_block(Text(safe(console, err_header), style="bold red"), render_w))
+    elif err_text:
+        header_txt = f"✗ 失敗（{stop_label}）" if stop_label else "✗ 失敗"
+        block = _render_block(Text(safe(console, header_txt), style="bold red"), render_w)
+        block.extend(_render_block(Text(safe(console, err_text), style="red"), render_w))
+        _append_block(out, block)
 
     return out
 

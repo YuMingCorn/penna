@@ -97,6 +97,7 @@ class TimelineSnapshot:
     dropped_count: int
     final_stop: str = ""
     final_result: str = ""
+    error: str = ""
 
 
 def _fmt_k(n: int) -> str:
@@ -183,6 +184,7 @@ class SubagentTimeline:
         self._seq = 0
         self._final_stop = ""
         self._final_result = ""
+        self._error = ""
         self._active_thinking_id: str | None = None
         self._active_thinking_started: float | None = None
         self._active_text_id: str | None = None
@@ -437,14 +439,38 @@ class SubagentTimeline:
                     NoticeItem(id=self._next_id("notice"), kind="permission", text=text)
                 )
                 changed = True
-            elif isinstance(e, (ev.TurnStart, ev.TurnEnd, ev.Done)):
+            elif isinstance(e, ev.Error):
+                changed = self._finalize_open()
+                self._attempt_stream_ids.clear()
+                msg = str(e.message or "").strip()
+                if msg:
+                    self._append_and_trim(
+                        NoticeItem(id=self._next_id("notice"), kind="status", text=msg, is_error=True)
+                    )
+                    self._error = msg
+                    changed = True
+            elif isinstance(e, ev.Notice):
+                msg = str(e.text or "").strip()
+                if msg:
+                    self._append_and_trim(
+                        NoticeItem(id=self._next_id("notice"), kind="status", text=msg, is_error=False)
+                    )
+                    changed = True
+            elif isinstance(e, ev.Done):
+                changed = self._finalize_open()
+                self._attempt_stream_ids.clear()
+                if isinstance(e.terminal, ev.TerminalError):
+                    msg = e.terminal.message.strip()
+                    if msg and msg != self._error:
+                        self._error = msg
+                        changed = True
+            elif isinstance(e, (ev.TurnStart, ev.TurnEnd)):
                 changed = self._finalize_open()
                 self._attempt_stream_ids.clear()
             if changed:
                 self._version += 1
 
-    def finish(self, status: str, stop_reason: str = "", final_result: str = "") -> None:
-        _ = status
+    def finish(self, status: str, stop_reason: str = "", final_result: str = "", reason: str = "") -> None:
         with self._lock:
             changed = self._finalize_open()
             self._attempt_stream_ids.clear()
@@ -460,6 +486,14 @@ class SubagentTimeline:
             if final_result and final_result != self._final_result:
                 self._final_result = final_result
                 changed = True
+            clean_reason = reason.strip()
+            if status == "done":
+                if self._error:
+                    self._error = ""
+                    changed = True
+            elif clean_reason and clean_reason != self._error:
+                self._error = clean_reason
+                changed = True
             if changed:
                 self._version += 1
 
@@ -472,6 +506,9 @@ class SubagentTimeline:
             if final_result != self._final_result:
                 self._final_result = final_result
                 changed = True
+            if stop_reason == "end_turn" and self._error:
+                self._error = ""
+                changed = True
             if changed:
                 self._version += 1
 
@@ -483,6 +520,7 @@ class SubagentTimeline:
                 dropped_count=self._dropped_count,
                 final_stop=self._final_stop,
                 final_result=self._final_result,
+                error=self._error,
             )
 
 

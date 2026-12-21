@@ -1,4 +1,6 @@
-"""輸入框下方（狀態列之下）的長任務即時面板：只顯示主代理與長駐背景工作（Background Subagent、Background Shell Job、Monitor）。
+"""Live footer panel for the lead agent and long-running background work.
+
+輸入框下方（狀態列之下）的長任務即時面板：只顯示主代理與長駐背景工作（Background Subagent、Background Shell Job、Monitor）。
 
 短促系統活動（memory、classifier、recall、hook、summary）留在單行狀態列與 Alt+J 檢視器，不進入底部面板。
 FooterHysteresis 管理終態 5 秒 TTL 退場與可選高度保留（預設 0 秒直接移除並自動收合），純函式與狀態皆由呼叫端注入時脈。"""
@@ -377,10 +379,9 @@ class FooterHysteresis:
         rows: Sequence[AgentRow],
         now: float,
         *,
-        selected: str | None = None,
         pause_fade: bool = False,
     ) -> list[AgentRow]:
-        """保留 main 與符合條件的長任務列：執行中、被鍵盤選中、暫停淡出，或結束未滿 DONE_FADE_S。"""
+        """保留 main 與符合條件的長任務列：執行中，或結束未滿 DONE_FADE_S（或明確 pause_fade=True）。"""
         present_done: set[str] = set()
         main_rows: list[AgentRow] = []
         non_main: list[AgentRow] = []
@@ -398,9 +399,9 @@ class FooterHysteresis:
                 continue
             present_done.add(r.name)
             fin = self._finished_at(r, now)
-            if r.name in self._faded and r.name != selected:
+            if r.name in self._faded:
                 continue
-            if r.name == selected or pause_fade or (now - fin) < self._done_fade_s:
+            if pause_fade or (now - fin) < self._done_fade_s:
                 non_main.append(r)
             else:
                 self._faded.add(r.name)
@@ -418,19 +419,26 @@ class FooterHysteresis:
         selected: str | None = None,
         pause_fade: bool = False,
     ) -> list[AgentRow]:
-        """回傳目前底部面板可見且可由鍵盤選取的長任務列（不含 main、不含已淡出列、不含短促系統活動）。"""
-        vis = self.visible_rows(rows, now, selected=selected, pause_fade=pause_fade)
-        if not any(r.name != MAIN and _row_kind(r) != MAIN for r in vis):
+        """回傳目前底部面板可見且可由鍵盤選取的執行中／排隊中長任務列（不含 main、終態列與短促系統活動）。"""
+        vis = self.visible_rows(rows, now, pause_fade=pause_fade)
+        if not any(r.name != MAIN and _row_kind(r) != MAIN and r.status in ACTIVE_STATUSES for r in vis):
             return []
-        shown, _ = _plan(vis, shells or {}, selected=selected, allow_terminal_grace=True)
-        return [r for r in shown if r.name != MAIN and _row_kind(r) != MAIN]
+        active_selected = (
+            selected
+            if selected is not None and any(r.name == selected and r.status in ACTIVE_STATUSES for r in vis)
+            else None
+        )
+        shown, _ = _plan(vis, shells or {}, selected=active_selected, allow_terminal_grace=True)
+        return [
+            r for r in shown
+            if r.name != MAIN and _row_kind(r) != MAIN and r.status in ACTIVE_STATUSES
+        ]
 
     def next_expiry(
         self,
         rows: Sequence[AgentRow],
         now: float,
         *,
-        selected: str | None = None,
         pause_fade: bool = False,
     ) -> float | None:
         """回傳目前可見終態列中最早到期的 monotonic 時刻（用於精準喚醒 TTL 退場）。"""
@@ -440,7 +448,7 @@ class FooterHysteresis:
         for r in rows:
             if not _is_footer_row(r) or r.name == MAIN or _row_kind(r) == MAIN:
                 continue
-            if r.status in ACTIVE_STATUSES or r.name == selected or r.name in self._faded:
+            if r.status in ACTIVE_STATUSES or r.name in self._faded:
                 continue
             fin = self._finished_at(r, now)
             exp = fin + self._done_fade_s
@@ -459,9 +467,14 @@ class FooterHysteresis:
         pause_fade: bool = False,
     ) -> list[Text]:
         """產出底部面板各列，並套用 Stage 2 高度保留（不足 held_rows 時補空 Text("") 列）。"""
-        vis = self.visible_rows(rows, now, selected=selected, pause_fade=pause_fade)
+        vis = self.visible_rows(rows, now, pause_fade=pause_fade)
+        active_selected = (
+            selected
+            if selected is not None and any(r.name == selected and r.status in ACTIVE_STATUSES for r in vis)
+            else None
+        )
         if any(r.name != MAIN and _row_kind(r) != MAIN for r in vis):
-            content_lines = agent_panel_lines(vis, width, shells=shells, selected=selected, allow_terminal_grace=True)
+            content_lines = agent_panel_lines(vis, width, shells=shells, selected=active_selected, allow_terminal_grace=True)
         else:
             content_lines = []
 

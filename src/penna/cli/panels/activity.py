@@ -98,6 +98,7 @@ class ActivityItem:
     exit_code: int | None = None
     stop_reason: str = ""
     blocked_reason: str = ""
+    error: str = ""
 
 
 def coerce_activity_item(raw: Any) -> ActivityItem:
@@ -128,6 +129,7 @@ def coerce_activity_item(raw: Any) -> ActivityItem:
         exit_code=getattr(raw, "exit_code", None),
         stop_reason=str(getattr(raw, "stop_reason", "") or ""),
         blocked_reason=str(getattr(raw, "blocked_reason", "") or ""),
+        error=str(getattr(raw, "error", "") or ""),
     )
 
 
@@ -193,6 +195,12 @@ def _display_status(item: ActivityItem) -> tuple[str, str]:
             return f"完成 ({item.exit_code})", MUTED
         return "完成", MUTED
     if item.status == FAILED:
+        err = " ".join(item.error.split())
+        if not err and item.exit_code is None and item.activity.strip():
+            err = " ".join(item.activity.split())
+        if err:
+            short = err if len(err) <= 48 else err[:47] + "…"
+            return f"失敗（{short}）", ERROR
         if item.exit_code is not None:
             return f"失敗 ({item.exit_code})", ERROR
         return "失敗", ERROR
@@ -305,7 +313,7 @@ class ActivityPanel:
         self._spill_cache: dict[tuple[str, str, int], str] = {}
         self._detail_console = Console(highlight=False)
         self._detail_wrap_cache: tuple[str, int, int, tuple[Any, ...], list[str]] | None = None
-        self._detail_timeline_cache: tuple[str, int, int, bool, list[Fragments]] | None = None
+        self._detail_timeline_cache: tuple[str, int, int, bool, str, list[Fragments]] | None = None
         self._last_refresh = -1e9
         self.refresh()
         if initial_id is not None:
@@ -672,7 +680,7 @@ class ActivityPanel:
         narrow = width < 90
         kind_w = 11
         name_w = 18 if narrow else 22
-        status_w = 15 if narrow else 26
+        status_w = 15 if narrow else (36 if width >= 110 else 26)
         time_w = 8
         tok_w = 0 if narrow else 14
         desc_w = max(8, width - 4 - kind_w - name_w - status_w - time_w - tok_w)
@@ -801,6 +809,17 @@ class ActivityPanel:
             self._detail_wrap_cache = (item.id, wrap_w, text_len, tail_fp, wrapped)
 
         plain_lines: list[Fragments] = [[("", line)] for line in wrapped]
+        err_text = " ".join(item.error.split())
+        if item.status == FAILED and err_text:
+            err_lines: list[Fragments] = [
+                [(f"bold {ERROR}", part)]
+                for part in wrap_line(f"✗ 失敗原因：{err_text}", wrap_w)
+            ]
+            if raw_lines:
+                plain_lines = [*err_lines, [("", "")], *plain_lines]
+            else:
+                plain_lines = err_lines
+            return self._paginate_detail(meta, plain_lines, item, width, height, styled=True)
         return self._paginate_detail(meta, plain_lines, item, width, height, styled=False)
 
     def _paginate_detail(
@@ -850,8 +869,9 @@ class ActivityPanel:
             and cached[1] == wrap_w
             and cached[2] == snapshot.version
             and cached[3] == self._detail_expanded
+            and cached[4] == item.error
         ):
-            return cached[4]
+            return cached[5]
         rendered = render_subagent_detail_lines(
             snapshot,
             wrap_w + 2,
@@ -860,10 +880,11 @@ class ActivityPanel:
             agent_id=item.id,
             workdir=self._workdir,
             spill_cache=self._spill_cache,
+            error=item.error if item.status == FAILED else "",
         )
         if not rendered:
             rendered = [[(MUTED, "（尚無輸出或工具紀錄）")]]
-        self._detail_timeline_cache = (item.id, wrap_w, snapshot.version, self._detail_expanded, rendered)
+        self._detail_timeline_cache = (item.id, wrap_w, snapshot.version, self._detail_expanded, item.error, rendered)
         return rendered
 
     def _render_named_agents(self, width: int, height: int) -> list[Fragments]:

@@ -725,7 +725,7 @@ class FullScreen:
         return self._footer_sel is not None
 
     def _footer_pause_fade(self) -> bool:
-        return self._footer_sel is not None or self.panel is not None
+        return self.panel is not None
 
     def _footer_selectable(self) -> list[Any]:
         if self.footer_selectable_fn is None:
@@ -1071,6 +1071,9 @@ class FullScreen:
 
     def _hint_fragments(self) -> Fragments:
         """輸入框下方那一行：有通知時顯示通知，否則顯示目前焦點能用的按鍵。"""
+        selectable_count: int | None = None
+        if self.footer_selectable_fn is not None:
+            selectable_count = len(self._footer_selectable())
         return hint_fragments(
             notice=self.notice,
             starting_up=self.starting_up,
@@ -1079,6 +1082,7 @@ class FullScreen:
             focus=self.focus(),
             empty_input=not self.input_area.text,
             footer_visible_rows=self._footer_visible_rows,
+            footer_selectable_rows=selectable_count,
         )
 
     def _choice_fragments(self) -> Fragments:

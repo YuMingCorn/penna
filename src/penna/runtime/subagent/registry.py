@@ -1,8 +1,10 @@
-"""子 agent 登記表：面板每秒輪詢 snapshot(now) 取得「誰、在做什麼、多久、↑↓ tokens」。
+"""Subagent registry feeding live panel snapshots of status, duration, and tokens.
+
+子 agent 登記表：面板每秒輪詢 snapshot(now) 取得「誰、在做什麼、多久、↑↓ tokens」。
 
 資料來源只有三處：派出時 start()、子 agent 每個事件 observe()、結束時 finish()。
 tokens 不複製，直接讀子 agent 的 UsageTracker，所以數字永遠和帳本一致。
-snapshot 是純函式（now 由呼叫端傳入），隱藏規則（長任務完成／停止／失敗 10 秒後淡出；短促系統活動完成／停止 3 秒後淡出、失敗留到清除）都在這裡。"""
+snapshot 是純函式（now 由呼叫端傳入），隱藏規則（長任務完成／停止／失敗 5 秒後淡出；短促系統活動完成／停止 3 秒後淡出、失敗留到清除）都在這裡。"""
 from __future__ import annotations
 
 import time
@@ -15,7 +17,7 @@ from penna.runtime.usage import UsageTracker
 from penna.utils import events as ev
 from penna.utils.humanize import fmt_tokens_si
 
-DONE_VISIBLE_S = 10.0
+DONE_VISIBLE_S = 5.0
 SYSTEM_DONE_VISIBLE_S = 3.0
 KEEP_FINISHED = 20             # 完成／停止的 agent 最多留這麼多筆（給 Ctrl+O 展開）；更舊的整筆刪掉，不會越積越多
 LOG_LIMIT = 400                 # 每個 agent 最多留這麼多行逐字稿（Enter 全螢幕看）
@@ -38,6 +40,12 @@ def _args_summary(args: dict[str, Any]) -> str:
     return text if len(text) <= 120 else text[:119] + "…"
 
 
+def _short_error(text: str, limit: int = 160) -> str:
+    first = next((ln.strip() for ln in str(text or "").splitlines() if ln.strip()), "")
+    one_line = " ".join(first.split())
+    return one_line if len(one_line) <= limit else one_line[: limit - 1] + "…"
+
+
 @dataclass(eq=False)
 class AgentEntry:
     id: str
@@ -52,6 +60,7 @@ class AgentEntry:
     finished: float | None = None  # time.monotonic()
     activity: str = ""            # 例如「執行 Read」
     blocked_reason: str = ""      # "" | "waiting_slot" | "waiting_shared_workspace" | "queued"
+    error: str = ""
     kind: str = "agent"           # "main" | "agent" | "shell" | "summary" | "memory" | "classifier" | "recall" | "hook"
     long_lived: bool = True
     usage: UsageTracker | None = field(default=None, repr=False)
@@ -81,6 +90,7 @@ class AgentRow:
     long_lived: bool = True
     finished_at: float | None = None
     blocked_reason: str = ""
+    error: str = ""
 
 
 class AgentRegistry:
@@ -224,6 +234,8 @@ class AgentRegistry:
         entry.ended = None
         if summary:
             self._log(entry, f"  ⎿ {'✗ ' if status == FAILED else ''}{summary}")
+            if status == FAILED:
+                entry.error = _short_error(summary)
         self._evict_finished()
         self._notify()
 
@@ -278,6 +290,15 @@ class AgentRegistry:
         elif isinstance(e, ev.PermissionRequest):
             entry.activity = f"等待核准 {e.tool}" if e.tool else "等待核准"
             self._log(entry, f"? 等待核准 {e.tool}：{e.reason}")
+        elif isinstance(e, ev.Error):
+            short = _short_error(e.message)
+            if short:
+                entry.error = short
+                self._log(entry, f"  ⎿ ✗ {short}")
+        elif isinstance(e, ev.Notice):
+            short = _short_error(e.text, limit=300)
+            if short:
+                self._log(entry, f"· {short}")
         if entry.activity != prev_activity:
             self._notify()
 
@@ -315,14 +336,23 @@ class AgentRegistry:
         for e in old[:max(0, len(old) - KEEP_FINISHED)]:
             del self._entries[e.name]
 
-    def finish(self, name: str, status: str) -> None:
+    def finish(self, name: str, status: str, reason: str = "") -> None:
         entry = self._entries.get(name)
         if entry is None or entry.status not in ACTIVE_STATUSES:
             return
+        clean_reason = _short_error(reason) if reason else ""
+        if status == FAILED:
+            if clean_reason:
+                entry.error = clean_reason
+                self._log(entry, f"  ⎿ ✗ {clean_reason}")
+        elif status == DONE:
+            entry.error = ""
+        elif clean_reason:
+            entry.error = clean_reason
         entry.status, entry.finished, entry.activity, entry.blocked_reason, entry.stop, entry.ended = (
             status, time.monotonic(), "", "", None, None
         )
-        entry.timeline.finish(status)
+        entry.timeline.finish(status, reason=reason.strip() if status == FAILED and reason.strip() else entry.error if status == FAILED else "")
         self._evict_finished()
         self._notify()
 
@@ -339,7 +369,7 @@ class AgentRegistry:
 
     def snapshot(self, now: float | None = None, *, pause_eviction: bool = False) -> list[AgentRow]:
         """now 是 time.monotonic()。main 在最前面，其餘依開始時間排序；
-        長任務完成／停止／失敗超過 DONE_VISIBLE_S（10 秒）自動淡出，短促系統活動超過 3 秒不回傳；
+        長任務完成／停止／失敗超過 DONE_VISIBLE_S（5 秒）自動淡出，短促系統活動超過 3 秒不回傳；
         pause_eviction=True 時（例如 Alt+J 檢視器開啟中）暫停自動淡出。"""
         now = time.monotonic() if now is None else now
         for entry in list(self._entries.values()):
@@ -349,7 +379,7 @@ class AgentRegistry:
         for entry in sorted(self._entries.values(), key=lambda x: (x.name != MAIN, x.started)):
             if entry.finished is not None and not pause_eviction:
                 if entry.long_lived and entry.status in (DONE, STOPPED, FAILED):
-                    if now - entry.finished > DONE_VISIBLE_S:
+                    if now - entry.finished >= DONE_VISIBLE_S:
                         continue
                 elif not entry.long_lived and entry.status in (DONE, STOPPED):
                     if now - entry.finished >= SYSTEM_DONE_VISIBLE_S:
@@ -363,6 +393,6 @@ class AgentRegistry:
                 prompt_tokens=own.prompt_tokens if own else 0, completion_tokens=own.completion_tokens if own else 0,
                 stoppable=entry.status in ACTIVE_STATUSES and entry.stop is not None,
                 kind=entry.kind, long_lived=entry.long_lived, finished_at=entry.finished,
-                blocked_reason=entry.blocked_reason,
+                blocked_reason=entry.blocked_reason, error=entry.error,
             ))
         return rows
