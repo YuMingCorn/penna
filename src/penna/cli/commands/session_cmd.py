@@ -1,14 +1,21 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import re
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from penna.model.client import ModelClient
+    from penna.model.endpoint import SlotReservation
 
 from rich.console import Console
+from rich.markdown import Markdown
 from rich.text import Text
 
 from penna import __version__
@@ -40,6 +47,7 @@ from penna.cli.commands.registry import (
 from penna.cli.commands.settings_cmd import open_settings
 from penna.cli.lifecycle import live_background_count
 from penna.cli.pager import PagerPanel
+from penna.cli.panels.btw import BtwOverlayState, format_btw_subtitle
 from penna.cli.render import data_table, fmt_n, kv_table, section
 from penna.cli.theme import current_theme
 from penna.cli.tui_state import Choice
@@ -611,6 +619,114 @@ _BTW_SYSTEM_PROMPT = (
     "Do not call tools or claim to modify any files or conversation state."
 )
 
+_BTW_SIDE_QUESTION_TEMPLATE = (
+    '<side-question ephemeral="true">\n'
+    "This is a read-only side question (/btw) asked by the user mid-conversation.\n"
+    "Answer concisely in the same language as the question using only the conversation context above.\n"
+    "Do NOT call any tools, do NOT claim to edit files or change state, and do NOT continue the previous task.\n"
+    "This exchange is ephemeral and will NOT be saved to the main conversation history.\n\n"
+    "Question: {question}\n"
+    "</side-question>"
+)
+
+_BTW_NO_SLOT_MSG = "目前沒有可用的輔助節點或空閒 slot 可執行 /btw（請稍後再試或設定 tier2 節點）。"
+
+
+def _strip_incomplete_trailing_tool_group(messages: list[dict[str, object]]) -> list[dict[str, object]]:
+    """Trim any trailing assistant(tool_calls) whose matching role='tool' results are incomplete."""
+    out = list(messages)
+    while out:
+        last_role = out[-1].get("role")
+        if last_role == "assistant":
+            tcs = out[-1].get("tool_calls")
+            if isinstance(tcs, Sequence) and not isinstance(tcs, (str, bytes)) and len(tcs) > 0:
+                out.pop()
+                continue
+            break
+        if last_role == "tool":
+            tool_start = len(out) - 1
+            while tool_start > 0 and out[tool_start - 1].get("role") == "tool":
+                tool_start -= 1
+            if tool_start == 0 or out[tool_start - 1].get("role") != "assistant":
+                del out[tool_start:]
+                continue
+            tcs = out[tool_start - 1].get("tool_calls")
+            if not isinstance(tcs, Sequence) or isinstance(tcs, (str, bytes)) or not tcs:
+                del out[tool_start:]
+                continue
+            expected_ids = {str(tc.get("id")) for tc in tcs if isinstance(tc, Mapping) and tc.get("id")}
+            got_ids = {str(m.get("tool_call_id")) for m in out[tool_start:] if m.get("tool_call_id")}
+            if (expected_ids and not expected_ids.issubset(got_ids)) or (
+                not expected_ids and len(out) - tool_start < len(tcs)
+            ):
+                del out[tool_start - 1 :]
+                continue
+            break
+        break
+    return out
+
+
+def _snapshot_prefix_messages(
+    system_prompt: str,
+    session_messages: Sequence[Mapping[str, object]],
+    question: str,
+) -> list[dict[str, object]]:
+    """Create a deep read-only prefix snapshot for KV-cache reuse, trimming incomplete trailing tool calls."""
+    copied = [copy.deepcopy(dict(m)) for m in session_messages]
+    clean_prefix = _strip_incomplete_trailing_tool_group(copied)
+    wrapped = _BTW_SIDE_QUESTION_TEMPLATE.format(question=question.strip())
+    return [
+        {"role": "system", "content": system_prompt},
+        *clean_prefix,
+        {"role": "user", "content": wrapped},
+    ]
+
+
+def _messages_fit_window(messages: list[dict[str, object]], target_model: object) -> bool:
+    """Return True when ``messages`` fit within the target model's context window with reply headroom."""
+    fact = getattr(target_model, "window", None)
+    tokens = getattr(fact, "tokens", 0)
+    if not isinstance(tokens, int) or tokens <= 0:
+        return True
+    budget = max(1, int(tokens * 0.9) if tokens >= 5120 else tokens - 512)
+    return estimate_tokens(messages) <= budget
+
+
+def _session_model_messages(session: object) -> Sequence[Mapping[str, object]]:
+    model_msgs = getattr(session, "model_messages", None)
+    if callable(model_msgs):
+        result = model_msgs()
+        return result if isinstance(result, Sequence) else ()
+    msgs = getattr(session, "messages", ())
+    return msgs if isinstance(msgs, Sequence) else ()
+
+
+def _select_btw_messages(
+    app: App,
+    *,
+    pool: object,
+    btw_model: object,
+    question: str,
+) -> tuple[list[dict[str, object]], bool]:
+    """Choose prefix-reusing messages when sharing the lead server and fitting the window; else condensed."""
+    raw_messages = _session_model_messages(app.agent.scope.session)
+    lead_model = getattr(app.agent, "lead_model", None) or getattr(app.agent.scope, "model", None)
+    shares_server_fn = getattr(pool, "shares_server", None) if pool is not None else None
+    same_server = bool(
+        lead_model is not None
+        and callable(shares_server_fn)
+        and shares_server_fn(btw_model, lead_model)
+    )
+    if same_server:
+        sys_prompt_fn = getattr(app.agent, "system_prompt", None)
+        sys_prompt = str(sys_prompt_fn() or "") if callable(sys_prompt_fn) else ""
+        if sys_prompt:
+            prefix_msgs = _snapshot_prefix_messages(sys_prompt, raw_messages, question)
+            if _messages_fit_window(prefix_msgs, btw_model):
+                return prefix_msgs, True
+    condensed: list[dict[str, object]] = _build_btw_messages([dict(m) for m in raw_messages], question)
+    return condensed, False
+
 
 def _build_btw_messages(
     session_messages: Sequence[dict[str, Any]],
@@ -646,59 +762,171 @@ def _build_btw_messages(
     ]
 
 
+def _set_overlay_error(screen: object, overlay: BtwOverlayState | None, message: str) -> None:
+    if overlay is None:
+        return
+    overlay.status = "error"
+    overlay.error = message
+    overlay.cancel_fn = None
+    refresh = getattr(screen, "refresh_btw_overlay", None)
+    if callable(refresh):
+        refresh()
+
+
+@dataclass(frozen=True)
+class _BtwTarget:
+    model: ModelClient | None = None
+    reservation: SlotReservation | None = None
+    node_name: str = ""
+    shared: bool = False
+    error_msg: str = ""
+    is_error: bool = False
+
+
+async def _stream_btw_to_overlay(
+    model: ModelClient,
+    btw_messages: list[dict[str, object]],
+    *,
+    overlay: BtwOverlayState,
+    screen: object,
+) -> str:
+    """Stream model deltas directly into the ephemeral overlay without blocking the main turn."""
+    refresh = getattr(screen, "refresh_btw_overlay", None)
+    chunks: list[str] = []
+    async for event in model.stream(btw_messages, []):
+        ev_type = getattr(event, "type", "")
+        if ev_type == "stream_restart":
+            chunks.clear()
+            overlay.text = ""
+            if callable(refresh):
+                refresh()
+            continue
+        if ev_type == "text_delta":
+            delta = str(getattr(event, "text", "") or "")
+            if not delta:
+                continue
+            if overlay.status == "waiting":
+                overlay.status = "streaming"
+            chunks.append(delta)
+            overlay.text = "".join(chunks)
+            if callable(refresh):
+                refresh()
+    overlay.status = "done"
+    overlay.cancel_fn = None
+    if callable(refresh):
+        refresh()
+    return "".join(chunks)
+
+
+async def _resolve_btw_target(
+    app: App,
+    *,
+    has_overlay: bool,
+) -> _BtwTarget:
+    """Resolve the model, reservation, node name, and error status for /btw."""
+    pool = app.agent.services.model_pool
+    if pool is not None and hasattr(pool, "dispatch_auxiliary"):
+        decision = await pool.dispatch_auxiliary("btw", deferrable=True, background=False)
+        if decision is None and has_overlay:
+            decision = await pool.dispatch_auxiliary("btw", deferrable=False, background=True)
+        if decision is None:
+            return _BtwTarget(error_msg=_BTW_NO_SLOT_MSG)
+        model = decision.model
+        reservation = getattr(decision, "reservation", None)
+        node_name = str(getattr(decision, "node_name", "") or "")
+        lead_ep = pool.lead_endpoint() if hasattr(pool, "lead_endpoint") else None
+        shared = lead_ep is not None and reservation is not None and reservation.endpoint is lead_ep
+        return _BtwTarget(model=model, reservation=reservation, node_name=node_name, shared=shared)
+    if pool is None:
+        model = getattr(app.agent.scope, "model", None)
+        if model is None:
+            return _BtwTarget(error_msg="目前沒有可用的模型可執行 /btw。", is_error=True)
+        return _BtwTarget(model=model, node_name=str(getattr(model, "name", "") or ""))
+    return _BtwTarget(error_msg="目前沒有可用的模型可執行 /btw。", is_error=True)
+
+
 @command("/btw", "<問題>", "唯讀側問（透過輔助節點回答，不寫入主對話脈絡）", "session")
 async def cmd_btw(app: App, args: str) -> Result:
-    from rich.markdown import Markdown
-
     c = app.console
     question = args.strip()
     if not question:
         c.print(Text("用法：/btw <問題>", style="yellow"))
         return Result()
 
-    pool = app.agent.services.model_pool
-    decision: Any = None
-    reservation: Any = None
-    model: Any = None
-    node_name = ""
-    shared = False
+    screen = active_screen(app)
+    has_overlay = screen is not None and callable(getattr(screen, "set_btw_overlay", None))
+    overlay: BtwOverlayState | None = None
+    cur_task = asyncio.current_task()
+    if has_overlay:
+        def _cancel_btw_task() -> None:
+            if cur_task is not None:
+                cur_task.cancel()
 
-    if pool is not None and hasattr(pool, "dispatch_auxiliary"):
-        decision = await pool.dispatch_auxiliary("btw", deferrable=True, background=False)
-        if decision is None:
-            c.print(Text("目前沒有可用的輔助節點或空閒 slot 可執行 /btw（請稍後再試或設定 tier2 節點）。", style="yellow"), soft_wrap=True)
-            return Result()
-        model = decision.model
-        reservation = getattr(decision, "reservation", None)
-        node_name = str(getattr(decision, "node_name", "") or "")
-        lead_ep = pool.lead_endpoint() if hasattr(pool, "lead_endpoint") else None
-        shared = lead_ep is not None and reservation is not None and reservation.endpoint is lead_ep
-    elif pool is None:
-        model = getattr(app.agent.scope, "model", None)
-        if model is None:
-            c.print(Text("目前沒有可用的模型可執行 /btw。", style="red"))
-            return Result(error=True)
-        node_name = str(getattr(model, "name", "") or "")
-    else:
-        c.print(Text("目前沒有可用的模型可執行 /btw。", style="red"))
-        return Result(error=True)
+        overlay = BtwOverlayState(
+            question=question,
+            status="waiting",
+            cancel_fn=_cancel_btw_task if cur_task is not None else None,
+        )
+        screen.set_btw_overlay(overlay)
 
-    btw_messages = _build_btw_messages(app.agent.scope.session.messages, question)
-    try:
-        if reservation is not None:
-            async with reservation.hold(shared_with_lead=shared, background=False):
-                reply = await stream_text(model.stream(btw_messages, []))
+    target = await _resolve_btw_target(
+        app,
+        has_overlay=has_overlay,
+    )
+    if target.model is None:
+        if has_overlay:
+            _set_overlay_error(screen, overlay, target.error_msg)
         else:
-            reply = await stream_text(model.stream(btw_messages, []))
+            c.print(Text(target.error_msg, style="red" if target.is_error else "yellow"), soft_wrap=True)
+        return Result(error=target.is_error)
+
+    pool = app.agent.services.model_pool
+    btw_messages, cache_reused = _select_btw_messages(
+        app,
+        pool=pool,
+        btw_model=target.model,
+        question=question,
+    )
+    if overlay is not None:
+        overlay.model_label = target.node_name
+        overlay.cache_reused = cache_reused
+        refresh = getattr(screen, "refresh_btw_overlay", None)
+        if callable(refresh):
+            refresh()
+
+    try:
+        if target.reservation is not None:
+            async with target.reservation.hold(shared_with_lead=target.shared, background=False):
+                if overlay is not None:
+                    reply = await _stream_btw_to_overlay(target.model, btw_messages, overlay=overlay, screen=screen)
+                else:
+                    reply = await stream_text(target.model.stream(btw_messages, []))
+        else:
+            if overlay is not None:
+                reply = await _stream_btw_to_overlay(target.model, btw_messages, overlay=overlay, screen=screen)
+            else:
+                reply = await stream_text(target.model.stream(btw_messages, []))
+    except asyncio.CancelledError:
+        if overlay is not None:
+            overlay.status = "cancelled"
+            overlay.cancel_fn = None
+            refresh = getattr(screen, "refresh_btw_overlay", None)
+            if callable(refresh) and getattr(screen, "btw", None) is overlay:
+                refresh()
+        raise
     except Exception as e:  # noqa: BLE001
-        c.print(Text(f"側問執行失敗：{e}", style="red"), soft_wrap=True)
+        if has_overlay:
+            _set_overlay_error(screen, overlay, f"側問執行失敗：{e}")
+        else:
+            c.print(Text(f"側問執行失敗：{e}", style="red"), soft_wrap=True)
         return Result(error=True)
     finally:
-        if reservation is not None:
-            reservation.release()
+        if target.reservation is not None:
+            target.reservation.release()
 
-    subtitle = f"節點：{node_name} · 唯讀，未寫入主對話" if node_name else "唯讀，未寫入主對話"
-    c.print(section(c, "側問（/btw）", Markdown(reply), subtitle=subtitle))
+    if not has_overlay:
+        subtitle = format_btw_subtitle(target.node_name, cache_reused=cache_reused)
+        c.print(section(c, "側問（/btw）", Markdown(reply), subtitle=subtitle))
     return Result()
 
 def _plan_path(app: App) -> Path:

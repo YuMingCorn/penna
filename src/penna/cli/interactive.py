@@ -15,6 +15,7 @@ from penna.cli.banner import print_welcome
 from penna.cli.commands import (
     App,
     all_slash_commands,
+    cmd_btw,
     dispatch,
     expand_inline_skills,
     last_assistant_text,
@@ -635,9 +636,14 @@ async def run_slash_command(
     probe_task: asyncio.Task[Any] | None = None,
 ) -> tuple[bool, bool]:
     head = text.strip().split(None, 1)[0].lower() if text.strip() else ""
+    rest = text.strip().split(None, 1)[1].strip() if len(text.strip().split(None, 1)) > 1 else ""
+    on_btw = getattr(router, "on_btw", None)
+    if head == "/btw" and rest and screen is not None and callable(on_btw):
+        on_btw(rest)
+        return False, False
 
     async def _dispatch() -> Any:
-        if head not in ("/clear", "/exit", "/quit", "/q"):
+        if head not in ("/clear", "/exit", "/quit", "/q", "/btw"):
             await app.drain_background_tasks()
         return await dispatch(text, app)
 
@@ -950,6 +956,25 @@ def wire_interactive_session(
     app = App(console=console, agent=agent, renderer=renderer, cfg=cfg, input_layer=router)
     agent.scope.steer = router.drain_steer
     agent.scope.steer_return = router.return_steers
+    btw_slot: dict[str, asyncio.Task[object] | None] = {"task": None}
+
+    def _start_btw(question: str) -> asyncio.Task[object]:
+        prev = btw_slot["task"]
+        if prev is not None and not prev.done():
+            prev.cancel()
+        task = asyncio.create_task(cmd_btw(app, question))
+        btw_slot["task"] = task
+
+        def _clear_done(done_task: asyncio.Task[object]) -> None:
+            if btw_slot["task"] is done_task:
+                btw_slot["task"] = None
+            if not done_task.cancelled():
+                done_task.exception()
+
+        task.add_done_callback(_clear_done)
+        return task
+
+    router.on_btw = _start_btw
     if screen is not None:
         screen.get_last_assistant_text = lambda: last_assistant_text(agent.scope.session.messages)
         screen.live_background_count = lambda: live_background_count(app.agent)

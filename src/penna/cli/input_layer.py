@@ -6,8 +6,9 @@ import importlib.util
 import sys
 import threading
 from collections import deque
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -88,6 +89,17 @@ def _match_choice(raw: str, choices: list[Choice], *, default: str | None, allow
 
 def _is_command(line: str) -> bool:
     return line.strip().startswith(("/", "!"))
+
+
+def parse_btw_command(line: str) -> tuple[bool, str]:
+    """Return ``(True, question)`` when ``line`` invokes ``/btw``, else ``(False, "")``."""
+    stripped = str(line).strip()
+    if not stripped.startswith("/"):
+        return False, ""
+    parts = stripped.split(None, 1)
+    if parts[0].lower() != "/btw":
+        return False, ""
+    return True, parts[1].strip() if len(parts) > 1 else ""
 
 
 class DeferredEchoLine(str):
@@ -225,6 +237,7 @@ class InputRouter:
         self._loop: asyncio.AbstractEventLoop | None = None
         self.eof = False
         self.on_interrupt: Callable[[], Any] | None = None
+        self.on_btw: Callable[[str], object] | None = None
         self._commands: list[tuple[str, str]] = list(commands or [])
         self._force_fallback = force_fallback
         self._stdin = stdin
@@ -239,6 +252,7 @@ class InputRouter:
         self.on_notice: Callable[[str], None] | None = None
         self.on_status_flush: Callable[[], None] | None = None
         self._active_guard: InputGuard | None = None
+        self._steering_depth = 0
         self._steer = SteerInput(self, on_take_back=self.take_back)
 
     def _next_seq(self) -> int:
@@ -251,8 +265,14 @@ class InputRouter:
     def restore_draft_or_notice(self, drained: list[str]) -> None:
         self._steer.restore_draft_or_notice(drained)
 
-    def steering(self):
-        return self._steer.scope()
+    @asynccontextmanager
+    async def steering(self) -> AsyncIterator[None]:
+        self._steering_depth += 1
+        try:
+            async with self._steer.scope():
+                yield
+        finally:
+            self._steering_depth = max(0, self._steering_depth - 1)
 
     def take_status(self, bar: Any) -> bool:
         return self._steer.take_status(bar)
@@ -381,6 +401,33 @@ class InputRouter:
             if line is None:
                 return
 
+    def _emit_btw_usage(self) -> None:
+        msg = "用法：/btw <問題>"
+        if self.screen is not None:
+            self.screen.notice = msg
+            self.screen.app.invalidate()
+        elif self.on_notice is not None:
+            self.on_notice(msg)
+        elif self.console is not None:
+            self.console.print(Text(msg, style="yellow"))
+
+    def _try_handle_btw(self, line: str) -> bool:
+        is_btw, question = parse_btw_command(line)
+        if not is_btw or self.on_btw is None or self._waiters:
+            return False
+        running = (
+            self._steering_depth > 0
+            or self._steer.live
+            or (self.screen is not None and not self.screen.is_idle())
+        )
+        if not running:
+            return False
+        if not question:
+            self._emit_btw_usage()
+            return True
+        self.on_btw(question)
+        return True
+
     def _deliver(self, line: str | None) -> None:
         if line is None:
             self.eof = True
@@ -389,6 +436,8 @@ class InputRouter:
                     fut.set_exception(EOFError())
             self._waiters.clear()
             self.prompts.put_nowait(None)
+            return
+        if self._try_handle_btw(line):
             return
         while self._waiters:
             fut = self._waiters.pop(0)

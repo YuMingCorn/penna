@@ -116,6 +116,7 @@ if TYPE_CHECKING:
     from penna.cli.ask_form import QuestionForm
     from penna.cli.bootstrap import BootstrapState
     from penna.cli.input_layer import Choice
+    from penna.cli.panels.btw import BtwOverlayState
     from penna.utils import events as ev
 
 _NO_FIELD = ConditionalContainer(Window(), filter=Never())
@@ -222,6 +223,7 @@ class FullScreen:
         self.clock = clock
         self.question: Question | None = None
         self.panel: Any = None
+        self.btw: BtwOverlayState | None = None
         self._panel_done: asyncio.Future | None = None
         self._panel_bound = False
         self._form_bound = False
@@ -333,6 +335,10 @@ class FullScreen:
                     wrap_lines=True,
                 ),
                 filter=Condition(lambda: self.form is not None),
+            ),
+            ConditionalContainer(
+                Window(FormattedTextControl(self._btw_fragments), dont_extend_height=True),
+                filter=Condition(lambda: self.btw is not None),
             ),
             Window(WaitingControl(self), dont_extend_height=True),
             self.input_area,
@@ -1263,7 +1269,10 @@ class FullScreen:
             from penna.cli.input_layer import DeferredEchoLine
             self._deliver(DeferredEchoLine(text))        # 單一佇列：執行中排入下個回合邊界注入
             return
-        self.echo_prompt(text)
+        parts = text.strip().split(None, 1)
+        is_ephemeral_btw = bool(parts) and parts[0].lower() == "/btw" and len(parts) > 1 and bool(parts[1].strip())
+        if not is_ephemeral_btw:
+            self.echo_prompt(text)
         self._deliver(text)
 
     async def open_external_editor(
@@ -1421,6 +1430,62 @@ class FullScreen:
                 focus_window(self.app, self.input_area.window)
                 self.app.invalidate()
             return form.answers()
+
+    def set_btw_overlay(self, overlay: BtwOverlayState | None) -> None:
+        """Show, replace, or clear the ephemeral /btw overlay without touching _ask_lock."""
+        if self._loop is not None and self._thread_id is not None and threading.get_ident() != self._thread_id:
+            try:
+                self._loop.call_soon_threadsafe(self.set_btw_overlay, overlay)
+            except RuntimeError:
+                pass
+            return
+        prev = self.btw
+        if prev is not None and prev is not overlay and prev.is_active:
+            prev.cancel()
+        self.btw = overlay
+        if self._loop is not None and not self.closed and self.app.is_running:
+            self.app.invalidate()
+
+    def refresh_btw_overlay(self) -> None:
+        """Schedule a coalesced redraw for live /btw streaming deltas."""
+        if self._loop is not None and self._thread_id is not None and threading.get_ident() != self._thread_id:
+            try:
+                self._loop.call_soon_threadsafe(self.refresh_btw_overlay)
+            except RuntimeError:
+                pass
+            return
+        self._request_frame()
+
+    def dismiss_btw(self) -> bool:
+        """Dismiss a finished /btw overlay cleanly without leaving clutter in the transcript."""
+        overlay = self.btw
+        if overlay is None or overlay.is_active:
+            return False
+        self.btw = None
+        if self._loop is not None and not self.closed and self.app.is_running:
+            self.app.invalidate()
+        return True
+
+    def handle_btw_escape(self) -> bool:
+        """Cancel an active /btw (leaving the main turn untouched) or dismiss a finished overlay."""
+        overlay = self.btw
+        if overlay is None:
+            return False
+        if overlay.is_active:
+            overlay.cancel()
+            self.btw = None
+            self.notice = "已取消側問（/btw）"
+        else:
+            self.btw = None
+        if self._loop is not None and not self.closed and self.app.is_running:
+            self.app.invalidate()
+        return True
+
+    def _btw_fragments(self) -> FormattedText:
+        overlay = self.btw
+        if overlay is None:
+            return FormattedText([])
+        return FormattedText(overlay.render_fragments(max(24, self.transcript.width)))
 
     def _close_panel(self) -> None:
         if self._panel_done is not None and not self._panel_done.done():

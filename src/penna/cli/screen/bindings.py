@@ -27,6 +27,8 @@ from penna.cli.tui_state import Focus
 from penna.config.primitives import env_first
 
 if TYPE_CHECKING:
+    from prompt_toolkit.key_binding import KeyPressEvent
+
     from penna.cli.screen.fullscreen import FullScreen
 
 
@@ -84,7 +86,30 @@ def bind_composer_keys(screen: FullScreen, kb: KeyBindings, filters: dict[str, A
             if chosen is not None:
                 screen._commit_completion(chosen, submit_if_command=True)
                 return
+        if (
+            screen.btw is not None
+            and screen.btw.is_terminal
+            and not buf.text
+            and screen.question is None
+        ):
+            screen.dismiss_btw()
+            return
         screen._submit()
+
+    @kb.add(
+        "space",
+        filter=composing
+        & ~in_footer
+        & filters["empty_box"]
+        & Condition(
+            lambda: screen.btw is not None
+            and screen.btw.is_terminal
+            and screen.question is None
+            and not menu_open(screen.input_area.buffer)
+        ),
+    )
+    def _dismiss_btw_space(event: KeyPressEvent) -> None:
+        screen.dismiss_btw()
 
     @kb.add("c-i", filter=editing & Condition(lambda: screen.question is None and menu_open(screen.input_area.buffer)))
     def _tab_complete(event):
@@ -189,6 +214,8 @@ def bind_composer_keys(screen: FullScreen, kb: KeyBindings, filters: dict[str, A
         buf = screen.input_area.buffer
         if screen.show_shortcuts:
             screen.show_shortcuts = False
+        elif screen.btw is not None:
+            screen.handle_btw_escape()
         elif menu_open(buf):
             buf.cancel_completion()
         elif screen._request_running:
