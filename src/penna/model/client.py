@@ -370,11 +370,22 @@ def repair_tool_json(raw: str) -> dict[str, Any]:
     s = (raw or "").strip()
     if not s:
         return {}
-    candidates = [s]
+    last_err: Exception | None = None
+    try:
+        parsed = loads_untrusted(s)
+        if isinstance(parsed, str):
+            parsed = loads_untrusted(parsed)
+        if isinstance(parsed, dict):
+            return parsed
+        last_err = ValueError("arguments must be a JSON object")
+    except (json.JSONDecodeError, ValueError) as e:
+        last_err = e
+
+    candidates: list[str] = []
     m = _FENCE_RX.match(s)
     if m:
         candidates.append(m.group(1).strip())
-    for cand in list(candidates):
+    for cand in (s, *candidates):
         cleaned = _TRAILING_COMMA_RX.sub(r"\1", cand)
         if cleaned != cand:
             candidates.append(cleaned)
@@ -385,7 +396,6 @@ def repair_tool_json(raw: str) -> dict[str, Any]:
         candidates.append(sub)
         candidates.append(_TRAILING_COMMA_RX.sub(r"\1", sub))
 
-    last_err: Exception | None = None
     for cand in candidates:
         try:
             parsed = loads_untrusted(cand)

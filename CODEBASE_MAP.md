@@ -3,7 +3,7 @@
 
 # Penna Codebase Map
 
-Static navigation index for `src/penna/` (190 Python files, 83,126 lines, 11 subpackages). All module paths below are relative to `src/penna/`.
+Static navigation index for `src/penna/` (190 Python files, 83,193 lines, 11 subpackages). All module paths below are relative to `src/penna/`.
 Full signatures, imported-by and tested-by live in `docs/codemap/<subpkg>.md`; signatures there are abbreviated with `...` and long name lists end with `(+N more)`.
 Visual architecture suites: `docs/diagrams/penna/index.html` and `docs/diagrams/guardrails/index.html`.
 
@@ -14,16 +14,16 @@ Enforced acyclic DAG (`scripts/guard.py` + `tests/test_architecture_layers.py`):
 | Subpackage | Files | Lines | Actual Runtime Deps | Allowed Max Deps | Primary Responsibility |
 | --- | ---: | ---: | --- | --- | --- |
 | [`config/`](docs/codemap/config.md) | 8 | 1,203 | (none) | (none) | Constants, defaults, layered setting specs, permission modes, env boundary |
-| [`utils/`](docs/codemap/utils.md) | 14 | 1,808 | `config` | `config` | Atomic I/O, file locks, secret redaction, path safety, typed runtime events |
+| [`utils/`](docs/codemap/utils.md) | 14 | 1,825 | `config` | `config` | Atomic I/O, file locks, secret redaction, path safety, typed runtime events |
 | [`runtime/`](docs/codemap/runtime.md) | 22 | 11,489 | `config`, `context`, `model`, `permission`, `sandbox`, `task`, `tools`, `trace`, `utils` | `config`, `context`, `model`, `permission`, `sandbox`, `task`, `tools`, `trace`, `utils` | Agent services container, TurnRunner loop, StreamingToolExecutor, LoopGuard, hooks, subagent runner |
-| [`model/`](docs/codemap/model.md) | 17 | 7,096 | `config`, `utils` | `config`, `utils` | OpenAI-compatible & native LLM clients, dialect negotiation, ModelPool, repetition & structured outputs |
+| [`model/`](docs/codemap/model.md) | 17 | 7,106 | `config`, `utils` | `config`, `utils` | OpenAI-compatible & native LLM clients, dialect negotiation, ModelPool, repetition & structured outputs |
 | [`context/`](docs/codemap/context.md) | 23 | 14,602 | `config`, `model`, `trace`, `utils` | `config`, `model`, `trace`, `utils` | Append-only Session WAL, ProjectContext, skills/plugins, scoped memory, prompt prefix & compaction |
 | [`permission/`](docs/codemap/permission.md) | 5 | 3,182 | `config`, `context`, `model`, `sandbox`, `tools`, `utils` | `config`, `context`, `model`, `sandbox`, `tools`, `utils` | Deterministic 6-mode PermissionEngine, Bash lexical policy, trust gate, Git checkpoints |
 | [`task/`](docs/codemap/task.md) | 4 | 1,046 | `config`, `utils` | `config`, `utils` | File-locked session Task DAG store, background runner, and Git worktree isolation |
 | [`tools/`](docs/codemap/tools.md) | 23 | 7,927 | `config`, `context`, `sandbox`, `task`, `utils` | `config`, `context`, `sandbox`, `task`, `utils` | ToolRegistry, built-in file/bash/web/symbol/browser tools, and modern MCP client |
 | [`trace/`](docs/codemap/trace.md) | 6 | 3,320 | `config`, `model`, `utils` | `config`, `model`, `utils` | Lossless execution trace recorder, observability log, cache diagnostics, SFT/ATIF export |
 | [`sandbox/`](docs/codemap/sandbox.md) | 3 | 1,331 | `utils` | `config`, `utils` | OS sandboxing backends (Job Object/bwrap/seatbelt/Docker/WSL) and allowlist proxy |
-| [`cli/`](docs/codemap/cli.md) | 63 | 30,105 | `config`, `context`, `model`, `permission`, `runtime`, `sandbox`, `task`, `tools`, `trace`, `utils` | `config`, `context`, `model`, `permission`, `runtime`, `sandbox`, `task`, `tools`, `trace`, `utils` | Lazy-boot CLI entrypoint, fullscreen prompt_toolkit TUI, renderers, panels, slash commands, trace CLI, ACP |
+| [`cli/`](docs/codemap/cli.md) | 63 | 30,145 | `config`, `context`, `model`, `permission`, `runtime`, `sandbox`, `task`, `tools`, `trace`, `utils` | `config`, `context`, `model`, `permission`, `runtime`, `sandbox`, `task`, `tools`, `trace`, `utils` | Lazy-boot CLI entrypoint, fullscreen prompt_toolkit TUI, renderers, panels, slash commands, trace CLI, ACP |
 
 ## 2. Business Capability & Feature Quick-Find
 
@@ -91,7 +91,7 @@ Enforced acyclic DAG (`scripts/guard.py` + `tests/test_architecture_layers.py`):
 - `utils/file_lock.py` (66L)
 - `utils/gitroot.py` (102L)
 - `utils/humanize.py` (48L): Human-readable formatting for durations, byte sizes, and compact SI token counts.
-- `utils/json_text.py` (36L)
+- `utils/json_text.py` (53L)
 - `utils/path_safety.py` (85L): Path safety validation, secret .env filename checks, and path helpers.
 - `utils/private_files.py` (14L)
 - `utils/redact.py` (179L)
@@ -129,7 +129,7 @@ Enforced acyclic DAG (`scripts/guard.py` + `tests/test_architecture_layers.py`):
 - `model/__init__.py` (17L) — `__all__` `OutputSchema`, `RepetitionAlert`, `RepetitionConfig`, `RepetitionDetector`, `extract_structured_json`, `load_output_schema`, `validate_json_schema`
 - `model/capabilities.py` (169L): Single source of truth for per-provider/dialect decoding parameter capabilities and effort levels.
 - `model/classifier.py` (228L)
-- `model/client.py` (1325L) — Protocols `ModelClient`
+- `model/client.py` (1335L) — Protocols `ModelClient`
 - `model/dialect.py` (393L)
 - `model/endpoint.py` (420L)
 - `model/pool.py` (2025L)
@@ -229,7 +229,7 @@ Enforced acyclic DAG (`scripts/guard.py` + `tests/test_architecture_layers.py`):
 ### `cli/` (63 files) — [detail](docs/codemap/cli.md)
 
 - `cli/__init__.py` (60L) — `__all__` `main`
-- `cli/acp.py` (945L): Standard ACP (Agent Client Protocol) JSON-RPC 2.0 stdio adapter for Penna. — `__all__` `ACP_PROTOCOL_VERSION`, `AGENT_MODES`, `AcpPermissionBridge`, `AcpServer`, `AcpSessionState`, `AcpToolCallMeta`, `JsonRpcError`, `event_to_acp_updates` (+5 more)
+- `cli/acp.py` (951L): Standard ACP (Agent Client Protocol) JSON-RPC 2.0 stdio adapter for Penna. — `__all__` `ACP_PROTOCOL_VERSION`, `AGENT_MODES`, `AcpPermissionBridge`, `AcpServer`, `AcpSessionState`, `AcpToolCallMeta`, `JsonRpcError`, `event_to_acp_updates` (+5 more)
 - `cli/app.py` (1504L)
 - `cli/args.py` (318L)
 - `cli/ask_form.py` (388L)
@@ -269,7 +269,7 @@ Enforced acyclic DAG (`scripts/guard.py` + `tests/test_architecture_layers.py`):
 - `cli/render/__init__.py` (132L): CLI rendering package façade re-exporting public symbols from render submodules. — `__all__` `AGENT_DOT_STYLE`, `CARD_STATE_STYLE`, `GLYPH_FALLBACK`, `MIN_TASK_CELLS`, `STOP_LABELS`, `THINKING_PUT_INTERVAL_S`, `THINKING_STYLE`, `TOOL_RENDER_SPECS` (+51 more)
 - `cli/render/cards.py` (395L): Transcript card projection, spill-to-disk, and Rich card renderers.
 - `cli/render/json_out.py` (93L): Structured JSON and streaming-JSON output adapter for headless CLI modes.
-- `cli/render/primitives.py` (193L): Shared Rich display primitives, formatting helpers, and style constants for CLI rendering.
+- `cli/render/primitives.py` (227L): Shared Rich display primitives, formatting helpers, and style constants for CLI rendering.
 - `cli/render/renderer.py` (1148L): Stateful terminal Renderer and runtime event dispatch table.
 - `cli/render/status.py` (383L): Status line composition, cell-width cropping, and responsive segment degradation.
 - `cli/render/subagent.py` (162L): Rich card projection for SubagentTimeline snapshots (History Inspector detail subview). — `__all__` `render_subagent_detail_lines`, `timeline_tool_cards`

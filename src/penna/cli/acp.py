@@ -207,9 +207,16 @@ class AcpToolCallMeta:
     diff: dict[str, Any] | None = None
 
 
-def _build_tool_call_meta(workdir: Path, call_id: str, name: str, args: dict[str, Any]) -> AcpToolCallMeta:
+def _build_tool_call_meta(
+    workdir: Path,
+    call_id: str,
+    name: str,
+    args: dict[str, Any],
+    *,
+    capture_diff: bool = True,
+) -> AcpToolCallMeta:
     snapshot: str | None = None
-    if name == "Write" and not args.get("delete"):
+    if capture_diff and name == "Write" and not args.get("delete"):
         resolved = _resolve_tool_path(workdir, args.get("file_path"))
         if resolved:
             snapshot = _snapshot_file_text(resolved)
@@ -219,7 +226,7 @@ def _build_tool_call_meta(workdir: Path, call_id: str, name: str, args: dict[str
         args=dict(args),
         title=_tool_title(name, args),
         kind=_tool_kind(name, args),
-        diff=_build_edit_diff(workdir, name, args, snapshot),
+        diff=_build_edit_diff(workdir, name, args, snapshot) if capture_diff else None,
     )
 
 
@@ -445,8 +452,7 @@ class AcpSessionState:
                     if not cid or not name:
                         continue
                     args = _parse_tool_call_args(fn.get("arguments"))
-                    meta = _build_tool_call_meta(self.workdir, cid, name, args)
-                    meta.diff = None  # Avoid synthesizing stale diffs from historical args.
+                    meta = _build_tool_call_meta(self.workdir, cid, name, args, capture_diff=False)
                     seen_calls[cid] = meta
                     payload: dict[str, Any] = {
                         "sessionUpdate": "tool_call",

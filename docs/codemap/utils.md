@@ -47,10 +47,11 @@ Human-readable formatting for durations, byte sizes, and compact SI token counts
 - Imported by: `cli/banner.py`, `cli/panels/agent.py`, `cli/render/primitives.py`, `cli/screen/transcript.py`, `cli/shell_escape.py`, `cli/views.py`, `runtime/core/checks.py`, `runtime/core/hooks.py`, `runtime/subagent/registry.py`, `runtime/subagent/transcript.py`, `tools/bash.py`
 - Tested by: `tests/test_tui_token_and_tray.py`
 
-## `src/penna/utils/json_text.py` (36L)
+## `src/penna/utils/json_text.py` (53L)
 
-- Functions: `dumps_utf8_safe(obj: Any, default: Callable[[Any], Any] ...) -> str` (`:11`); `loads_untrusted(text: str | bytes) -> Any` (`:29`)
+- Functions: `dumps_utf8_safe(obj: Any, default: Callable[[Any], Any] ...) -> str` (`:11`); `loads_untrusted(text: str | bytes) -> Any` (`:46`)
 - Imported by: `context/compact.py`, `context/memory/extract.py`, `context/memory/store.py`, `context/session.py`, `model/client.py`, `model/providers/anthropic.py`, `model/providers/base.py`, `model/structured.py`, `runtime/core/executor.py`, `runtime/core/hooks.py`, `tools/mcp/client.py`, `tools/mcp/http.py`, `tools/web_search.py`, `trace/observability.py`, `trace/recorder.py`
+- Tested by: `tests/test_json_and_glyph_fastpaths.py`
 
 ## `src/penna/utils/path_safety.py` (85L)
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
+
 from rich import box
 from rich.cells import cell_len
 from rich.console import Console, Group, RenderableType
@@ -37,8 +39,6 @@ GLYPH_FALLBACK = {
     "↑": "^", "↓": "v", "⏵": ">", "⚠": "!", "▸": ">", "▾": "v",
 }
 
-_PRINTABLE_BY_ENCODING_AND_CHAR: dict[tuple[str, str], bool] = {}
-
 _DIAGNOSTIC_WARNING_TOKENS = (
     "fallback",
     "降級",
@@ -65,18 +65,44 @@ def _enc(target: str | Console | None) -> str:
     return getattr(target, "encoding", None) or "utf-8"
 
 
+def _is_utf8(enc: str) -> bool:
+    return enc.lower().replace("_", "-") in ("utf-8", "utf8")
+
+
+@lru_cache(maxsize=32)
+def _encoding_kind(enc: str) -> str:
+    if _is_utf8(enc):
+        return "utf8"
+    try:
+        "".encode(enc)
+    except LookupError:
+        return "invalid"
+    return "valid"
+
+
+@lru_cache(maxsize=4096)
+def _can_print_char(enc: str, ch: str) -> bool:
+    try:
+        ch.encode(enc)
+        return True
+    except (UnicodeEncodeError, LookupError):
+        return False
+
+
 def can_print(target: str | Console | None, ch: str) -> bool:
     enc = _enc(target)
-    key = (enc, ch)
-    v = _PRINTABLE_BY_ENCODING_AND_CHAR.get(key)
-    if v is None:
-        try:
-            ch.encode(enc)
-            v = True
-        except (UnicodeEncodeError, LookupError):
-            v = False
-        _PRINTABLE_BY_ENCODING_AND_CHAR[key] = v
-    return v
+    kind = _encoding_kind(enc)
+    if kind == "invalid":
+        return False
+    if not ch or ch.isascii():
+        return True
+    if len(ch) == 1:
+        return _can_print_char(enc, ch)
+    try:
+        ch.encode(enc)
+        return True
+    except UnicodeEncodeError:
+        return False
 
 
 def glyph(target: str | Console | None, ch: str) -> str:
@@ -84,15 +110,23 @@ def glyph(target: str | Console | None, ch: str) -> str:
 
 
 def safe(target: str | Console | None, text: str) -> str:
-    if can_print(target, text):
+    if not text:
         return text
-    out = []
-    for ch in text:
-        if can_print(target, ch):
-            out.append(ch)
-        else:
-            out.append(GLYPH_FALLBACK.get(ch, "?"))
-    return "".join(out)
+    enc = _enc(target)
+    kind = _encoding_kind(enc)
+    if kind == "invalid":
+        return "".join(GLYPH_FALLBACK.get(ch, "?") for ch in text)
+    if text.isascii():
+        return text
+    try:
+        text.encode(enc)
+        return text
+    except UnicodeEncodeError:
+        pass
+    return "".join(
+        ch if (ch.isascii() or _can_print_char(enc, ch)) else GLYPH_FALLBACK.get(ch, "?")
+        for ch in text
+    )
 
 
 def fmt_k(n: int) -> str:

@@ -646,3 +646,98 @@ def test_cli_subprocess_acp_initialize_handshake(tmp_path: Path) -> None:
     assert first["result"]["agentCapabilities"]["loadSession"] is True
     assert first["result"]["agentInfo"]["name"] == "penna"
     assert second["error"]["code"] == PARSE_ERROR
+
+
+def test_replay_history_skips_disk_reads_and_diff_for_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from penna.cli.acp import AcpPermissionBridge, AcpSessionState, _build_tool_call_meta
+
+    target = tmp_path / "written.txt"
+    target.write_text("existing content on disk\n", encoding="utf-8")
+
+    # Verify live tool-call metadata still captures disk snapshot when capture_diff=True (default).
+    live_meta = _build_tool_call_meta(
+        tmp_path, "w-live", "Write", {"file_path": str(target), "content": "new content\n"}
+    )
+    assert live_meta.diff is not None
+    assert live_meta.diff["oldText"] == "existing content on disk\n"
+    assert live_meta.diff["newText"] == "new content\n"
+
+    # Build a session state containing historical Write and Edit calls.
+    agent = _make_agent(tmp_path, FakeModel(), persist=False)
+    agent.scope.session.messages = [
+        {"role": "user", "content": "Write the file"},
+        {
+            "role": "assistant",
+            "content": "Writing now.",
+            "tool_calls": [
+                {
+                    "id": "w-hist",
+                    "type": "function",
+                    "function": {
+                        "name": "Write",
+                        "arguments": json.dumps({"file_path": str(target), "content": "old write\n"}),
+                    },
+                },
+                {
+                    "id": "e-hist",
+                    "type": "function",
+                    "function": {
+                        "name": "Edit",
+                        "arguments": json.dumps({"file_path": str(target), "old_string": "a", "new_string": "b"}),
+                    },
+                },
+            ],
+        },
+        {"role": "tool", "tool_call_id": "w-hist", "content": "ok"},
+        {"role": "tool", "tool_call_id": "e-hist", "content": "ok"},
+    ]
+    async def _unused_send(_method: str, _params: dict[str, object]) -> dict[str, object]:
+        raise AssertionError("unexpected permission request during replay")
+
+    state = AcpSessionState(
+        session_id="replay-no-io",
+        workdir=tmp_path,
+        agent=agent,
+        permissions=AcpPermissionBridge("replay-no-io", tmp_path, _unused_send),
+    )
+
+    # Guard filesystem reads at the OS boundary: replay must not stat or read the target file.
+    orig_read_text = Path.read_text
+    orig_stat = Path.stat
+    target_resolved = target.resolve()
+
+    def fail_on_target_read(
+        self: Path,
+        encoding: str | None = None,
+        errors: str | None = None,
+        newline: str | None = None,
+    ) -> str:
+        if self.resolve() == target_resolved:
+            raise AssertionError(f"replay_history unexpectedly read {self}")
+        return orig_read_text(self, encoding=encoding, errors=errors, newline=newline)
+
+    def fail_on_target_stat(self: Path, *, follow_symlinks: bool = True) -> object:
+        if self.resolve() == target_resolved:
+            raise AssertionError(f"replay_history unexpectedly statted {self}")
+        return orig_stat(self, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(Path, "read_text", fail_on_target_read)
+    monkeypatch.setattr(Path, "stat", fail_on_target_stat)
+
+    updates = state.replay_history()
+    tool_updates = [u for u in updates if u["sessionUpdate"] == "tool_call_update"]
+    assert len(tool_updates) == 2
+    for upd in tool_updates:
+        assert not any(b["type"] == "diff" for b in upd.get("content", []))
+
+    no_diff_meta = _build_tool_call_meta(
+        tmp_path,
+        "w-skip",
+        "Write",
+        {"file_path": str(target), "content": "new\n"},
+        capture_diff=False,
+    )
+    assert no_diff_meta.diff is None
+
