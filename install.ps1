@@ -1,120 +1,273 @@
-$ErrorActionPreference = "Stop"
-$ProgressPreference = "SilentlyContinue"
+& {
+    $ErrorActionPreference = "Stop"
+    $ProgressPreference = "SilentlyContinue"
 
-# Force TLS 1.2+ so Windows PowerShell 5.1 can negotiate HTTPS with GitHub.
-[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    # Force TLS 1.2+ so Windows PowerShell 5.1 can negotiate HTTPS with GitHub.
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    } catch {
+        # Ignore on hosts that manage TLS exclusively through the OS.
+    }
 
-$Repo = if ($env:PENNA_REPO) { $env:PENNA_REPO } else { "YuMingCorn/penna" }
-$InstallDir = if ($env:PENNA_INSTALL_DIR) { $env:PENNA_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "Programs\penna" }
-$Version = if ($env:PENNA_VERSION) { $env:PENNA_VERSION } else { "latest" }
-$Asset = "penna-windows-x64.zip"
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
 
-$Arch = ""
-try {
-    $Arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
-} catch {
-    $Arch = ""
-}
-if (-not $Arch) {
-    $Arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
-}
-if ($Arch -notin @("X64", "AMD64")) {
-    [Console]::Error.WriteLine("Unsupported Windows architecture: $Arch. Install via: uv tool install git+https://github.com/$Repo.git")
-    exit 1
-}
+    $Repo = if ($env:PENNA_REPO) { $env:PENNA_REPO } else { "YuMingCorn/penna" }
+    $RawInstallDir = if ($env:PENNA_INSTALL_DIR) { $env:PENNA_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "Programs\penna" }
+    $InstallDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RawInstallDir)
+    $Version = if ($env:PENNA_VERSION) { $env:PENNA_VERSION } else { "latest" }
+    $Asset = "penna-windows-x64.zip"
 
-if ($Version -eq "latest") {
-    $Url = "https://github.com/$Repo/releases/latest/download/$Asset"
-} else {
-    $Url = "https://github.com/$Repo/releases/download/$Version/$Asset"
-}
-
-$TmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("penna-install-" + [System.Guid]::NewGuid().ToString("N"))
-New-Item -ItemType Directory -Path $TmpDir -Force | Out-Null
-
-try {
-    $ZipPath = Join-Path $TmpDir $Asset
-    $MaxAttempts = 3
-    $Downloaded = $false
-    $LastError = $null
-    $HasCurl = [bool](Get-Command curl.exe -ErrorAction SilentlyContinue)
-    for ($Attempt = 1; $Attempt -le $MaxAttempts; $Attempt++) {
+    function Test-PennaZip {
+        param([Parameter(Mandatory = $true)][string]$Path)
+        if (-not (Test-Path -LiteralPath $Path)) {
+            return $false
+        }
+        $Archive = $null
         try {
-            Write-Host "Downloading $Url (attempt $Attempt/$MaxAttempts) ..."
-            if ($HasCurl) {
-                & curl.exe -fL --progress-bar $Url -o $ZipPath
-                if ($LASTEXITCODE -ne 0) {
-                    throw "curl.exe exited with code $LASTEXITCODE"
+            $Archive = [System.IO.Compression.ZipFile]::OpenRead($Path)
+            foreach ($Entry in $Archive.Entries) {
+                if (($Entry.FullName -replace "\\", "/") -ieq "penna.exe" -and $Entry.Length -gt 0) {
+                    return $true
                 }
-            } else {
-                Invoke-WebRequest -Uri $Url -OutFile $ZipPath -UseBasicParsing
             }
-            $Downloaded = $true
-            break
+            return $false
         } catch {
-            $LastError = $_.Exception.Message
+            return $false
+        } finally {
+            if ($null -ne $Archive) {
+                $Archive.Dispose()
+            }
+        }
+    }
+
+    function Invoke-CurlDownload {
+        param(
+            [Parameter(Mandatory = $true)][string]$DownloadUrl,
+            [Parameter(Mandatory = $true)][string]$OutFile,
+            [switch]$NoRevoke
+        )
+        $CurlArgs = @("-fsSL", "--connect-timeout", "20")
+        if ($NoRevoke) {
+            $CurlArgs += "--ssl-no-revoke"
+        }
+        $CurlArgs += @($DownloadUrl, "-o", $OutFile)
+
+        # Native stderr becomes a terminating ErrorRecord under ErrorActionPreference="Stop"
+        # in PowerShell 5.1 hosts that redirect or capture streams (e.g. ISE, transcripts).
+        $PrevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            $Output = & curl.exe @CurlArgs 2>&1
+            $ExitCode = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $PrevEap
+        }
+        $ErrorText = (($Output | ForEach-Object { "$_" }) -join " ").Trim()
+        return @{
+            Ok = ($ExitCode -eq 0)
+            ExitCode = $ExitCode
+            Error = $ErrorText
+        }
+    }
+
+    function Test-PathEntry {
+        param(
+            [string]$PathValue,
+            [Parameter(Mandatory = $true)][string]$Target
+        )
+        if (-not $PathValue) {
+            return $false
+        }
+        $NormalizedTarget = [Environment]::ExpandEnvironmentVariables($Target).Trim().TrimEnd("\")
+        foreach ($Part in ($PathValue -split ";")) {
+            if (-not $Part) {
+                continue
+            }
+            $NormalizedPart = [Environment]::ExpandEnvironmentVariables($Part).Trim().TrimEnd("\")
+            if ($NormalizedPart -ieq $NormalizedTarget) {
+                return $true
+            }
+        }
+        return $false
+    }
+
+    $Arch = ""
+    try {
+        $Arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
+    } catch {
+        $Arch = ""
+    }
+    if (-not $Arch) {
+        $Arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+    }
+    if ($Arch -notin @("X64", "AMD64")) {
+        throw "Unsupported Windows architecture: $Arch. Install via: uv tool install git+https://github.com/$Repo.git"
+    }
+
+    if ($Version -eq "latest") {
+        $Url = "https://github.com/$Repo/releases/latest/download/$Asset"
+    } else {
+        $Url = "https://github.com/$Repo/releases/download/$Version/$Asset"
+    }
+
+    $TmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("penna-install-" + [System.Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $TmpDir -Force | Out-Null
+
+    try {
+        $ZipPath = Join-Path $TmpDir $Asset
+        $ExtractDir = Join-Path $TmpDir "extract"
+        $MaxAttempts = 3
+        $Downloaded = $false
+        $LastError = ""
+        $HasCurl = [bool](Get-Command curl.exe -ErrorAction SilentlyContinue)
+
+        for ($Attempt = 1; $Attempt -le $MaxAttempts; $Attempt++) {
+            Write-Host "Downloading $Url (attempt $Attempt/$MaxAttempts) ..."
+
+            if ($HasCurl) {
+                Remove-Item -LiteralPath $ZipPath -Force -ErrorAction SilentlyContinue
+                $CurlResult = Invoke-CurlDownload -DownloadUrl $Url -OutFile $ZipPath
+                if ($CurlResult.Ok -and (Test-PennaZip -Path $ZipPath)) {
+                    $Downloaded = $true
+                    break
+                }
+                $LastError = if ($CurlResult.Ok) {
+                    "curl.exe downloaded an invalid zip archive"
+                } elseif ($CurlResult.Error) {
+                    "curl.exe exited with code $($CurlResult.ExitCode): $($CurlResult.Error)"
+                } else {
+                    "curl.exe exited with code $($CurlResult.ExitCode)"
+                }
+
+                # Retry curl with --ssl-no-revoke for Schannel CRL/OCSP offline errors (exit 35).
+                # Certificate chain and hostname verification remain enabled.
+                if (-not $CurlResult.Ok -and ($CurlResult.ExitCode -eq 35 -or $CurlResult.Error -match "revok|CRYPT_E_")) {
+                    Write-Warning "curl.exe hit a TLS revocation check error; retrying with --ssl-no-revoke ..."
+                    Remove-Item -LiteralPath $ZipPath -Force -ErrorAction SilentlyContinue
+                    $CurlResult = Invoke-CurlDownload -DownloadUrl $Url -OutFile $ZipPath -NoRevoke
+                    if ($CurlResult.Ok -and (Test-PennaZip -Path $ZipPath)) {
+                        $Downloaded = $true
+                        break
+                    }
+                    $LastError = if ($CurlResult.Ok) {
+                        "curl.exe (--ssl-no-revoke) downloaded an invalid zip archive"
+                    } elseif ($CurlResult.Error) {
+                        "curl.exe (--ssl-no-revoke) exited with code $($CurlResult.ExitCode): $($CurlResult.Error)"
+                    } else {
+                        "curl.exe (--ssl-no-revoke) exited with code $($CurlResult.ExitCode)"
+                    }
+                }
+            }
+
+            try {
+                if ($HasCurl) {
+                    Write-Warning "curl.exe failed ($LastError). Falling back to Invoke-WebRequest ..."
+                }
+                Remove-Item -LiteralPath $ZipPath -Force -ErrorAction SilentlyContinue
+                Invoke-WebRequest -Uri $Url -OutFile $ZipPath -UseBasicParsing -TimeoutSec 120
+                if (Test-PennaZip -Path $ZipPath) {
+                    $Downloaded = $true
+                    break
+                }
+                $LastError = "Invoke-WebRequest downloaded an invalid zip archive"
+            } catch {
+                $LastError = $_.Exception.Message
+            }
+
             if ($Attempt -lt $MaxAttempts) {
                 $Delay = 2 * $Attempt
                 Write-Warning "Download failed ($LastError). Retrying in ${Delay}s ..."
                 Start-Sleep -Seconds $Delay
             }
         }
-    }
-    if (-not $Downloaded) {
-        [Console]::Error.WriteLine("Failed to download $Url after $MaxAttempts attempts: $LastError")
-        [Console]::Error.WriteLine("Check your network connection or proxy settings (HTTP_PROXY / HTTPS_PROXY), or install via:")
-        [Console]::Error.WriteLine("  uv tool install git+https://github.com/$Repo.git")
-        exit 1
-    }
 
-    Expand-Archive -Path $ZipPath -DestinationPath $TmpDir -Force
-    New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+        if (-not $Downloaded) {
+            throw ("Failed to download $Url after $MaxAttempts attempts: $LastError`n" +
+                "Check your network connection or proxy settings (HTTP_PROXY / HTTPS_PROXY), or install via:`n" +
+                "  uv tool install git+https://github.com/$Repo.git")
+        }
 
-    $Exe = Join-Path $InstallDir "penna.exe"
-    $NewExe = Join-Path $InstallDir "penna.exe.new"
-    $OldExe = Join-Path $InstallDir "penna.exe.old"
-    $BackupPath = $null
+        New-Item -ItemType Directory -Path $ExtractDir -Force | Out-Null
+        [System.IO.Compression.ZipFile]::ExtractToDirectory($ZipPath, $ExtractDir)
+        $ExtractedExe = Join-Path $ExtractDir "penna.exe"
+        if (-not (Test-Path -LiteralPath $ExtractedExe) -or (Get-Item -LiteralPath $ExtractedExe).Length -le 0) {
+            throw "Downloaded archive did not contain a valid penna.exe."
+        }
 
-    Copy-Item -Path (Join-Path $TmpDir "penna.exe") -Destination $NewExe -Force
-    if (Test-Path -LiteralPath $Exe) {
-        if (Test-Path -LiteralPath $OldExe) {
-            Remove-Item -LiteralPath $OldExe -Force -ErrorAction SilentlyContinue
+        New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+
+        $Exe = Join-Path $InstallDir "penna.exe"
+        $NewExe = Join-Path $InstallDir "penna.exe.new"
+        $OldExe = Join-Path $InstallDir "penna.exe.old"
+        $BackupPath = $null
+
+        Copy-Item -LiteralPath $ExtractedExe -Destination $NewExe -Force
+        if (Test-Path -LiteralPath $Exe) {
+            if (Test-Path -LiteralPath $OldExe) {
+                Remove-Item -LiteralPath $OldExe -Force -ErrorAction SilentlyContinue
+            }
+            $BackupPath = $OldExe
+            if (Test-Path -LiteralPath $OldExe) {
+                $BackupPath = Join-Path $InstallDir ("penna.exe.old." + [System.Guid]::NewGuid().ToString("N"))
+            }
+            Rename-Item -LiteralPath $Exe -NewName (Split-Path -Leaf $BackupPath) -Force
         }
-        $BackupPath = $OldExe
-        if (Test-Path -LiteralPath $OldExe) {
-            $BackupPath = Join-Path $InstallDir ("penna.exe.old." + [System.Guid]::NewGuid().ToString("N"))
-        }
-        Rename-Item -LiteralPath $Exe -NewName (Split-Path -Leaf $BackupPath) -Force
-    }
-    try {
-        Move-Item -LiteralPath $NewExe -Destination $Exe -Force
-    } catch {
-        if ($BackupPath -and (Test-Path -LiteralPath $BackupPath) -and -not (Test-Path -LiteralPath $Exe)) {
-            Rename-Item -LiteralPath $BackupPath -NewName (Split-Path -Leaf $Exe) -Force -ErrorAction SilentlyContinue
-        }
-        throw
-    }
-    if ($BackupPath -and (Test-Path -LiteralPath $BackupPath)) {
         try {
-            Remove-Item -LiteralPath $BackupPath -Force -ErrorAction Stop
+            Move-Item -LiteralPath $NewExe -Destination $Exe -Force
         } catch {
-            Write-Host "Note: New penna.exe is installed. Previous binary ($BackupPath) is still in use and can be removed later."
+            if ($BackupPath -and (Test-Path -LiteralPath $BackupPath) -and -not (Test-Path -LiteralPath $Exe)) {
+                Rename-Item -LiteralPath $BackupPath -NewName (Split-Path -Leaf $Exe) -Force -ErrorAction SilentlyContinue
+            }
+            throw
+        }
+        Unblock-File -LiteralPath $Exe -ErrorAction SilentlyContinue
+        if ($BackupPath -and (Test-Path -LiteralPath $BackupPath)) {
+            try {
+                Remove-Item -LiteralPath $BackupPath -Force -ErrorAction Stop
+            } catch {
+                Write-Host "Note: New penna.exe is installed. Previous binary ($BackupPath) is still in use and can be removed later."
+            }
+        }
+    } finally {
+        if ($TmpDir -and (Test-Path -LiteralPath $TmpDir)) {
+            Remove-Item -LiteralPath $TmpDir -Recurse -Force -ErrorAction SilentlyContinue
         }
     }
-} finally {
-    Remove-Item -Path $TmpDir -Recurse -Force -ErrorAction SilentlyContinue
-}
 
-$UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
-$Parts = if ($UserPath) { $UserPath -split ";" | Where-Object { $_ } } else { @() }
-if (-not ($Parts | Where-Object { $_.TrimEnd("\") -ieq $InstallDir.TrimEnd("\") })) {
-    $NewPath = (@($InstallDir) + $Parts) -join ";"
-    [Environment]::SetEnvironmentVariable("Path", $NewPath, "User")
-    $env:Path = "$InstallDir;$env:Path"
-    Write-Host "Added $InstallDir to your user PATH."
-}
+    $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
+    if (-not (Test-PathEntry -PathValue $UserPath -Target $InstallDir)) {
+        $UserParts = if ($UserPath) { $UserPath -split ";" | Where-Object { $_ } } else { @() }
+        $NewUserPath = (@($InstallDir) + $UserParts) -join ";"
+        [Environment]::SetEnvironmentVariable("Path", $NewUserPath, "User")
+        Write-Host "Added $InstallDir to your user PATH."
+    }
 
-$Exe = Join-Path $InstallDir "penna.exe"
-Write-Host "Installed penna to $Exe"
-& $Exe --version
-Write-Host "Open a new terminal if 'penna' is not yet recognized."
+    # Always update the current session's PATH independently of the persistent User PATH,
+    # so `penna` works immediately after `irm ... | iex`.
+    $Exe = Join-Path $InstallDir "penna.exe"
+    $ExistingCmd = Get-Command penna -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    $NeedsSessionPrepend = (-not (Test-PathEntry -PathValue $env:Path -Target $InstallDir)) -or (
+        $null -ne $ExistingCmd -and $ExistingCmd.Source -ine $Exe
+    )
+    if ($NeedsSessionPrepend) {
+        $env:Path = if ($env:Path) { "$InstallDir;$env:Path" } else { $InstallDir }
+        if ($null -ne $ExistingCmd -and $ExistingCmd.Source -ine $Exe) {
+            Write-Warning "Another penna was found at $($ExistingCmd.Source); prepended $InstallDir to PATH for this session."
+        }
+    }
+
+    $PrevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $VersionOutput = (& $Exe --version 2>&1 | ForEach-Object { "$_" }) -join " "
+        $VersionExit = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $PrevEap
+    }
+    if ($VersionExit -ne 0) {
+        throw "penna.exe was installed to $Exe, but failed to run (--version exited with code $VersionExit): $VersionOutput"
+    }
+
+    Write-Host "Installed $($VersionOutput.Trim()) to $Exe"
+    Write-Host "Ready! Run: penna"
+}

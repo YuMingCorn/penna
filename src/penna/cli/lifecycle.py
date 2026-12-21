@@ -53,19 +53,52 @@ def has_blocking_non_daemon_threads() -> bool:
 async def drain_default_executor(loop: asyncio.AbstractEventLoop, timeout_s: float = 0.1) -> None:
     """嘗試在極短時限內收掉閒置的 asyncio 預設執行緒池，區分閒置與真正阻塞中的工作執行緒。"""
     import asyncio
+    import sys
+    import threading
     import warnings
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
-        try:
-            await loop.shutdown_default_executor(timeout=timeout_s)
-        except TypeError:
+        if sys.version_info >= (3, 12):
             try:
-                await asyncio.wait_for(loop.shutdown_default_executor(), timeout=timeout_s)
-            except TimeoutError:
+                await loop.shutdown_default_executor(timeout=timeout_s)
+            except RuntimeError:
                 pass
-        except RuntimeError:
-            pass
+            return
+        # Python 3.11: shutdown_default_executor() has no timeout parameter, blocks in
+        # thread.join() even under wait_for(), and calls future.set_result(None) after
+        # cancellation (raising InvalidStateError). Shut down directly with a guarded future.
+        loop_vars = vars(loop)
+        executor = loop_vars.get("_default_executor")
+        loop_vars["_executor_shutdown_called"] = True
+        if executor is None:
+            return
+        future: asyncio.Future[None] = loop.create_future()
+
+        def _set_done() -> None:
+            if not future.done():
+                future.set_result(None)
+
+        def _do_shutdown() -> None:
+            try:
+                executor.shutdown(wait=True)
+            finally:
+                if not loop.is_closed():
+                    try:
+                        loop.call_soon_threadsafe(_set_done)
+                    except RuntimeError:
+                        return
+
+        thread = threading.Thread(target=_do_shutdown, daemon=True)
+        thread.start()
+        try:
+            async with asyncio.timeout(timeout_s):
+                await future
+        except TimeoutError:
+            executor.shutdown(wait=False)
+        else:
+            thread.join()
+            loop_vars["_default_executor"] = None
 
 
 def hard_exit(code: int) -> None:

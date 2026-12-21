@@ -487,6 +487,7 @@ def test_safe_win32_handles_ignores_queued_ready_after_remove_and_executor_shutd
 
     from prompt_toolkit.input.win32 import _Win32Handles, create_win32_event
 
+    from penna.cli.lifecycle import drain_default_executor
     from penna.cli.screen.fullscreen import install_safe_win32_handles
 
     class _FakeWin32Input:
@@ -510,7 +511,7 @@ def test_safe_win32_handles_ignores_queued_ready_after_remove_and_executor_shutd
             time.sleep(0.03)
             # Detach handle and shut down the default executor in the same turn, before ready() executes.
             inp.win32_handles.remove_win32_handle(ev)
-            await loop.shutdown_default_executor(timeout=0.1)
+            await drain_default_executor(loop, timeout_s=0.1)
             await asyncio.sleep(0)
         finally:
             ctypes.windll.kernel32.CloseHandle(ev)
@@ -527,6 +528,7 @@ def test_safe_win32_handles_delivers_live_event_and_survives_shutdown_during_cal
 
     from prompt_toolkit.input.win32 import _Win32Handles, create_win32_event
 
+    from penna.cli.lifecycle import drain_default_executor
     from penna.cli.screen.fullscreen import install_safe_win32_handles
 
     class _FakeWin32Input:
@@ -555,7 +557,7 @@ def test_safe_win32_handles_delivers_live_event_and_survives_shutdown_during_cal
             ctypes.windll.kernel32.SetEvent(ev)
             await asyncio.wait_for(got.wait(), timeout=2.0)
             inp.win32_handles.remove_win32_handle(ev)
-            await loop.shutdown_default_executor(timeout=0.1)
+            await drain_default_executor(loop, timeout_s=0.1)
         finally:
             ctypes.windll.kernel32.CloseHandle(ev)
         return count, errors

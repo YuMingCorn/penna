@@ -450,7 +450,7 @@ async def cmd_clear(app: App, args: str) -> Result | None:
         restricted=bool(getattr(app.cfg, "restrict_project", False)),
         sandbox=sandbox_label,
     )
-    app.console.print("已清空畫面與對話上下文")
+    app.console.print(Text("已清空畫面與對話上下文"))
     if screen is not None:
         flush_now = getattr(screen, "flush_now", None)
         if callable(flush_now):

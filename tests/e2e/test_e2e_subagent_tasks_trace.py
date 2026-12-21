@@ -11,6 +11,7 @@ import os
 import socket
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -27,7 +28,7 @@ from .agent_helpers import (
     tool_texts,
     write_files,
 )
-from .harness import ScriptedModelServer, Turn, fail, message_text, run_penna, say, use
+from .harness import RecordedRequest, ScriptedModelServer, Turn, fail, message_text, run_penna, say, use
 
 # ---- Helpers -------------------------------------------------------------------------------------------------------
 
@@ -79,6 +80,77 @@ def _exited_pid() -> int:
 def _py_sleep_cmd(seconds: float, marker: str = "") -> str:
     body = f"import time; print({marker!r}, flush=True); time.sleep({seconds})" if marker else f"import time; time.sleep({seconds})"
     return f'"{Path(sys.executable).as_posix()}" -c "{body}"'
+
+
+class _ActorRoutedModelServer(ScriptedModelServer):
+    """Routes chat turns independently to the lead and a background subagent.
+
+    Eliminates arrival-order races when both actors hit the loopback server concurrently.
+    """
+
+    def __init__(
+        self,
+        lead_script: list[Turn],
+        sub_script: list[Turn],
+        *,
+        sub_marker: str,
+        wait_sub_before_lead_turn: int | None = None,
+        sub_wait_timeout: float = 15.0,
+    ) -> None:
+        super().__init__([*lead_script, *sub_script], strict=True)
+        self._lead_script = lead_script
+        self._sub_script = sub_script
+        self._sub_marker = sub_marker
+        self._lead_idx = 0
+        self._sub_idx = 0
+        self._wait_sub_before_lead_turn = wait_sub_before_lead_turn
+        self._sub_wait_timeout = sub_wait_timeout
+        self._sub_started = threading.Event()
+        self.lead_exhausted: list[int] = []
+        self.sub_exhausted: list[int] = []
+
+    def _next_turn(self, request: RecordedRequest) -> tuple[Turn | None, int]:
+        is_sub = len(request.messages) > 1 and self._sub_marker in message_text(request.messages[1])
+        if not is_sub and self._wait_sub_before_lead_turn is not None:
+            with self._lock:
+                lead_turn_no = self._lead_idx + 1
+            if lead_turn_no == self._wait_sub_before_lead_turn:
+                self._sub_started.wait(timeout=self._sub_wait_timeout)
+        with self._lock:
+            self.requests.append(request)
+            number = len(self.requests)
+            if is_sub:
+                self._sub_started.set()
+                if self._sub_idx >= len(self._sub_script):
+                    self.sub_exhausted.append(number)
+                    self.exhausted.append(number)
+                    return None, number
+                turn = self._sub_script[self._sub_idx]
+                self._sub_idx += 1
+                return turn, number
+            if self._lead_idx >= len(self._lead_script):
+                self.lead_exhausted.append(number)
+                self.exhausted.append(number)
+                return None, number
+            turn = self._lead_script[self._lead_idx]
+            self._lead_idx += 1
+            return turn, number
+
+    def assert_script_ran(self, *, unused_ok: bool = False) -> None:
+        if self.exhausted:
+            raise AssertionError(
+                f"script ran out: lead used {self._lead_idx}/{len(self._lead_script)} "
+                f"(extra: {self.lead_exhausted}), sub used {self._sub_idx}/{len(self._sub_script)} "
+                f"(extra: {self.sub_exhausted})"
+            )
+        if self._lead_idx != len(self._lead_script):
+            raise AssertionError(
+                f"lead script incomplete: {self._lead_idx} of {len(self._lead_script)} used"
+            )
+        if not unused_ok and self._sub_idx != len(self._sub_script):
+            raise AssertionError(
+                f"sub script incomplete: {self._sub_idx} of {len(self._sub_script)} used"
+            )
 
 
 # ====================================================================================================================
@@ -337,19 +409,31 @@ def test_subagent_action_status_stop_and_handle_validation(tmp_path: Path, case:
         res, _ = run_script(work, [use("Agent", {"description": "no prompt"}), say("OK")], "bad spawn")
         assert res.ok and res.tool_results("Agent")[0]["is_error"]
     else:
-        # Spawn a background subagent whose own Bash command sleeps briefly, then inspect & stop it from lead
-        script = [
-            use("Agent", {"description": "bg worker", "prompt": "sleep briefly", "background": True}),
-            use("Bash", {"command": _py_sleep_cmd(10)}),
+        # Route lead and background subagent turns separately so arrival order cannot feed Bash(sleep) to lead.
+        sub_marker = "BG-WORKER-SLEEP-MARKER"
+        lead_script = [
+            use("Agent", {"description": "bg worker", "prompt": sub_marker, "background": True}),
             use("Agent", {"action": "status"}),
             use("Agent", {"action": "stop", "task_id": "sub1"}),
             say("STOPPED-BG"),
         ]
-        # Background subagent may or may not consume its turn before lead stops it, so strict=False
-        res, _ = run_script(work, script, "bg spawn and stop", "--mode", "bypassPermissions", strict=False)
+        sub_script = [
+            use("Bash", {"command": _py_sleep_cmd(30)}),
+        ]
+        with _ActorRoutedModelServer(
+            lead_script,
+            sub_script,
+            sub_marker=sub_marker,
+            wait_sub_before_lead_turn=2,
+        ) as server:
+            res = run_penna(work, server, "bg spawn and stop", "--mode", "bypassPermissions")
         assert res.ok, res.describe()
         results = res.tool_results("Agent")
-        assert "started in background" in results[0]["content"] or "sub1" in results[0]["content"]
+        assert len(results) == 3
+        assert "started in background" in results[0]["content"] and "sub1" in results[0]["content"]
+        assert "sub1" in results[1]["content"] and "running" in results[1]["content"]
+        assert not results[2]["is_error"] and "Stopped subagent" in results[2]["content"]
+        assert res.final_text == "STOPPED-BG"
 
 
 @pytest.mark.parametrize(

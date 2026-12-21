@@ -736,8 +736,9 @@ def test_i22_invalid_response_sha_on_non_failed_call_skipped_in_atif(bad_sha: st
 def test_i23_redact_value_handles_deep_nesting_without_recursion_error() -> None:
     depth = 1500
     secret = "opaque-deep-secret-9999"
-    payload = "[" * depth + json.dumps(secret) + "]" * depth
-    nested = json.loads(payload)
+    nested: Any = secret
+    for _ in range(depth):
+        nested = [nested]
     redacted = te.redact_value(nested, known_secrets=(secret,))
     cur: Any = redacted
     for _ in range(depth):

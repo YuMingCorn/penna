@@ -44,26 +44,48 @@ STAGED=""
 trap 'rm -rf "$TMP_DIR"; [ -z "$STAGED" ] || rm -f "$STAGED"' EXIT
 
 echo "Downloading $URL ..."
-if ! curl -fsSL --retry 3 --retry-delay 2 "$URL" -o "$TMP_DIR/$ASSET"; then
+download_archive() {
+  if command -v curl >/dev/null 2>&1; then
+    if curl -fsSL --connect-timeout 20 --retry 3 --retry-delay 2 "$URL" -o "$TMP_DIR/$ASSET"; then
+      return 0
+    fi
+  fi
+  if command -v wget >/dev/null 2>&1; then
+    if wget -qO "$TMP_DIR/$ASSET" --tries=3 --timeout=30 "$URL"; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+if ! download_archive; then
   echo "Failed to download $URL after retries." >&2
   echo "Check your network connection or proxy settings (HTTP_PROXY / HTTPS_PROXY), or install via:" >&2
   echo "  uv tool install git+https://github.com/$REPO.git" >&2
   exit 1
 fi
-tar -xzf "$TMP_DIR/$ASSET" -C "$TMP_DIR"
+mkdir -p "$TMP_DIR/extract"
+tar -xzf "$TMP_DIR/$ASSET" -C "$TMP_DIR/extract"
+if [ ! -s "$TMP_DIR/extract/penna" ]; then
+  echo "Downloaded archive did not contain a valid penna binary." >&2
+  exit 1
+fi
 
 mkdir -p "$INSTALL_DIR"
 STAGED="$INSTALL_DIR/penna.new"
-install -m 755 "$TMP_DIR/penna" "$STAGED"
+install -m 755 "$TMP_DIR/extract/penna" "$STAGED"
 mv -f "$STAGED" "$INSTALL_DIR/penna"
 STAGED=""
 
-echo "Installed penna to $INSTALL_DIR/penna"
+VERSION_OUT="$("$INSTALL_DIR/penna" --version 2>&1 || true)"
+echo "Installed ${VERSION_OUT:-penna} to $INSTALL_DIR/penna"
 case ":$PATH:" in
-  *":$INSTALL_DIR:"*) ;;
+  *":$INSTALL_DIR:"*)
+    echo "Ready! Run: penna"
+    ;;
   *)
-    echo "Add $INSTALL_DIR to your PATH, e.g.:"
+    echo "Add $INSTALL_DIR to your PATH to run 'penna' directly, e.g.:"
     echo "  export PATH=\"$INSTALL_DIR:\$PATH\""
+    echo "Or run now: \"$INSTALL_DIR/penna\""
     ;;
 esac
-"$INSTALL_DIR/penna" --version || true

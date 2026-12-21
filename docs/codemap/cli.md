@@ -165,14 +165,14 @@ Prompt key bindings and VT input parsing, including kitty keyboard protocol dete
 - Imported by: `cli/__init__.py`
 - Tested by: `tests/e2e/test_redteam_regressions_e2e.py`, `tests/helpers/screen_launch.py`, `tests/test_startup_ordering.py`
 
-## `src/penna/cli/lifecycle.py` (319L)
+## `src/penna/cli/lifecycle.py` (352L)
 
 Session and process lifecycle management: SIGINT handling, graceful/forced teardown, WAL fsync.
 
-- Types: [Enum] `ShutdownMode` (`:24`); `RequestInterrupter` (`:138`) (`interrupt`, `serve`, `release`); `ShutdownState` (`:196`)
-- Functions: `live_background_count(agent: Agent) -> int` (`:35`); `has_blocking_non_daemon_threads() -> bool` (`:47`); `async drain_default_executor(loop: asyncio.AbstractEvent..., timeout_s: float) -> None` (`:53`); `hard_exit(code: int) -> None` (`:71`); `fsync_session_wal(session: Any) -> None` (`:77`); `async call_aclose(services: Any, *, closer_timeout_s: float) -> None` (`:107`); `close_router(router: Any) -> None` (`:125`); `async teardown_session(state: ShutdownState, console: Console, agent: Agent, out: Any, app: Any,...) -> None` (`:207`)
+- Types: [Enum] `ShutdownMode` (`:24`); `RequestInterrupter` (`:171`) (`interrupt`, `serve`, `release`); `ShutdownState` (`:229`)
+- Functions: `live_background_count(agent: Agent) -> int` (`:35`); `has_blocking_non_daemon_threads() -> bool` (`:47`); `async drain_default_executor(loop: asyncio.AbstractEvent..., timeout_s: float) -> None` (`:53`); `hard_exit(code: int) -> None` (`:104`); `fsync_session_wal(session: Any) -> None` (`:110`); `async call_aclose(services: Any, *, closer_timeout_s: float) -> None` (`:140`); `close_router(router: Any) -> None` (`:158`); `async teardown_session(state: ShutdownState, console: Console, agent: Agent, out: Any, app: Any,...) -> None` (`:240`)
 - Imported by: `cli/commands/session_cmd.py`, `cli/interactive.py`, `cli/launch.py`
-- Tested by: `tests/test_adr0027_claude_aligned_memory.py`, `tests/test_mcp_modern.py`
+- Tested by: `tests/test_adr0027_claude_aligned_memory.py`, `tests/test_cli_contracts_and_plugin_alias.py`, `tests/test_mcp_modern.py`
 
 ## `src/penna/cli/pager.py` (322L)
 

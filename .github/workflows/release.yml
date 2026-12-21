@@ -54,9 +54,15 @@ jobs:
         shell: bash
         run: |
           ./exe/penna --version
+          ./exe/penna --help >/dev/null
           PENNA_HOME="$PWD/smoke_home" ./exe/penna setup
           test -s smoke_home/.env
           test -s smoke_home/settings.json
+          PENNA_HOME="$PWD/smoke_home" ./exe/penna config list >/dev/null
+          PENNA_HOME="$PWD/smoke_home" ./exe/penna trace --help >/dev/null
+          PENNA_HOME="$PWD/smoke_home" ./exe/penna acp --help >/dev/null
+          PENNA_HOME="$PWD/smoke_home" ./exe/penna skills >/dev/null
+          PENNA_HOME="$PWD/smoke_home" ./exe/penna plugin list >/dev/null
           shopt -s nullglob
           skill_files=(src/penna/skills/*/SKILL.md)
           for skill_file in "${skill_files[@]}"; do
@@ -72,7 +78,7 @@ jobs:
       - name: Pack the Windows executable
         if: runner.os == 'Windows'
         shell: pwsh
-        run: Compress-Archive -Path exe/penna.exe -DestinationPath ${{ matrix.asset }}
+        run: Compress-Archive -Path exe/penna.exe -DestinationPath ${{ matrix.asset }} -Force
 
       - name: Pack the Linux/macOS executable
         if: runner.os != 'Windows'
