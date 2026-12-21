@@ -6,11 +6,7 @@ import argparse
 import json
 import sys
 from pathlib import Path
-from typing import Any
-
-from rich.console import Console
-from rich.panel import Panel
-from rich.table import Table
+from typing import TYPE_CHECKING, Any
 
 from penna.runtime.core.replay import (
     ReplayReport,
@@ -29,8 +25,13 @@ from penna.trace.diagnostics import (
 )
 from penna.trace.export import main as export_main
 
+if TYPE_CHECKING:
+    from rich.console import Console
+
 
 def _make_console(stream: Any = None) -> Console:
+    from rich.console import Console
+
     return Console(file=stream or sys.stdout, highlight=False, soft_wrap=True)
 
 
@@ -86,6 +87,9 @@ def _build_replay_parser() -> argparse.ArgumentParser:
 
 
 def _print_inspect_rich(run: TraceRun, console: Console) -> None:
+    from rich.panel import Panel
+    from rich.table import Table
+
     hit_pct = round(run.cache_hit_rate * 100, 1)
     engine_name = run.engine.get("name") or "-"
     summary_text = (
@@ -169,6 +173,9 @@ def _print_inspect_rich(run: TraceRun, console: Console) -> None:
 
 
 def _print_cache_rich(report: CacheAttributionReport, console: Console) -> None:
+    from rich.panel import Panel
+    from rich.table import Table
+
     hit_pct = round(report.overall_hit_rate * 100, 1)
     header = (
         f"Run: {report.run_id} | Turns: {report.total_turns} | Busted: {report.busted_turns}\n"
@@ -196,6 +203,9 @@ def _print_cache_rich(report: CacheAttributionReport, console: Console) -> None:
 
 
 def _print_diff_rich(report: TraceDiffReport, console: Console) -> None:
+    from rich.panel import Panel
+    from rich.table import Table
+
     console.print(Panel(
         f"A: {report.run_a_id}\nB: {report.run_b_id}\n"
         f"Stop reason: {report.stop_reason_diff.run_a or '-'} -> {report.stop_reason_diff.run_b or '-'}\n"
@@ -222,6 +232,9 @@ def _print_diff_rich(report: TraceDiffReport, console: Console) -> None:
 
 
 def _print_replay_rich(report: ReplayReport, console: Console, exported_path: Path | None) -> None:
+    from rich.panel import Panel
+    from rich.table import Table
+
     mode = "strict" if report.strict else "best-effort"
     status = "PASS" if report.passed else "DIVERGED"
     header = (

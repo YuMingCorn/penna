@@ -70,7 +70,7 @@ Path safety validation, secret .env filename checks, and path helpers.
 
 - Functions: `redact(text: str) -> str` (`:149`); `redact_secrets(text: str, known_secrets: Iterable[str]) -> str` (`:171`); `scrub_error_text(text: str, known_secrets: Iterable[str]) -> str` (`:178`)
 - Imported by: `cli/interactive.py`, `cli/screen/overlays.py`, `cli/shell_escape.py`, `context/compact.py`, `context/config.py`, `context/memory/store.py`, `context/precompute.py`, `context/user_file.py`, `model/client.py`, `model/providers/codex.py`, `runtime/agent/agent.py`, `runtime/core/compaction.py`, `tools/mcp/client.py`, `tools/mcp/oauth.py`, `tools/web_search.py`, `trace/_redaction.py`, `trace/diagnostics.py`, `trace/observability.py`, `trace/recorder.py`
-- Tested by: `tests/test_p2_fixes.py`, `tests/test_props_forge_v5.py`, `tests/test_props_redact.py`, `tests/test_web_search.py`
+- Tested by: `tests/test_p2_fixes.py`, `tests/test_props_forge_v5.py`, `tests/test_props_redact.py`, `tests/test_structural_lessons.py`, `tests/test_web_search.py`
 
 ## `src/penna/utils/shell.py` (506L)
 

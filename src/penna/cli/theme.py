@@ -241,15 +241,13 @@ def list_themes() -> list[Theme]:
 
 
 def startup_theme(saved: str = "") -> Theme:
-    """啟動時的主題：照設定來源的固定順序（PENNA_THEME 環境變數高於 ~/.penna/settings.json 的主題，/theme 寫的），
-    不認得就用 nebula。"""
-    from penna.config.sources import SourceInputs, resolve_settings
-    from penna.context.config import SETTING_DEFS
-
-    inputs = SourceInputs(real_env={"PENNA_THEME": env_raw("PENNA_THEME")} if env_present("PENNA_THEME") else {})
-    found = resolve_settings(SETTING_DEFS, ["theme"], inputs, {"user": {"theme": saved}} if saved else {})["theme"]
-    key = str(found.value or "").strip().lower()
-    return set_theme(key if key in THEMES else DEFAULT_THEME)
+    """啟動時的主題：PENNA_THEME 環境變數高於 saved（忽略空值與不認得的值），都不認得就用 nebula。"""
+    if env_present("PENNA_THEME"):
+        env_key = env_raw("PENNA_THEME").strip().lower()
+        if env_key in THEMES:
+            return set_theme(env_key)
+    saved_key = saved.strip().lower()
+    return set_theme(saved_key if saved_key in THEMES else DEFAULT_THEME)
 
 
 startup_theme()         # 模組載入時就依來源順序選好主題（環境變數 PENNA_THEME 優先）；啟動流程之後還會再依設定檔解析一次

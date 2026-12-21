@@ -3,7 +3,7 @@
 
 # Penna Codebase Map
 
-Static navigation index for `src/penna/` (190 Python files, 83,207 lines, 11 subpackages). All module paths below are relative to `src/penna/`.
+Static navigation index for `src/penna/` (190 Python files, 83,262 lines, 11 subpackages). All module paths below are relative to `src/penna/`.
 Full signatures, imported-by and tested-by live in `docs/codemap/<subpkg>.md`; signatures there are abbreviated with `...` and long name lists end with `(+N more)`.
 Visual architecture suites: `docs/diagrams/penna/index.html` and `docs/diagrams/guardrails/index.html`.
 
@@ -23,7 +23,7 @@ Enforced acyclic DAG (`scripts/guard.py` + `tests/test_architecture_layers.py`):
 | [`tools/`](docs/codemap/tools.md) | 23 | 7,927 | `config`, `context`, `sandbox`, `task`, `utils` | `config`, `context`, `sandbox`, `task`, `utils` | ToolRegistry, built-in file/bash/web/symbol/browser tools, and modern MCP client |
 | [`trace/`](docs/codemap/trace.md) | 6 | 3,320 | `config`, `model`, `utils` | `config`, `model`, `utils` | Lossless execution trace recorder, observability log, cache diagnostics, SFT/ATIF export |
 | [`sandbox/`](docs/codemap/sandbox.md) | 3 | 1,331 | `utils` | `config`, `utils` | OS sandboxing backends (Job Object/bwrap/seatbelt/Docker/WSL) and allowlist proxy |
-| [`cli/`](docs/codemap/cli.md) | 63 | 30,177 | `config`, `context`, `model`, `permission`, `runtime`, `sandbox`, `task`, `tools`, `trace`, `utils` | `config`, `context`, `model`, `permission`, `runtime`, `sandbox`, `task`, `tools`, `trace`, `utils` | Lazy-boot CLI entrypoint, fullscreen prompt_toolkit TUI, renderers, panels, slash commands, trace CLI, ACP |
+| [`cli/`](docs/codemap/cli.md) | 63 | 30,232 | `config`, `context`, `model`, `permission`, `runtime`, `sandbox`, `task`, `tools`, `trace`, `utils` | `config`, `context`, `model`, `permission`, `runtime`, `sandbox`, `task`, `tools`, `trace`, `utils` | Lazy-boot CLI entrypoint, fullscreen prompt_toolkit TUI, renderers, panels, slash commands, trace CLI, ACP |
 
 ## 2. Business Capability & Feature Quick-Find
 
@@ -56,7 +56,7 @@ Enforced acyclic DAG (`scripts/guard.py` + `tests/test_architecture_layers.py`):
 | Location | Symbol / Table | Purpose |
 | --- | --- | --- |
 | `__main__.py:1` | `python -m penna` | Package CLI entry delegating to `penna.cli:main` |
-| `cli/__init__.py:13` | `main(argv=None)` | Fast dispatch (`--version`, `acp`, `trace`, `--help`, fullscreen launch) |
+| `cli/__init__.py:33` | `main(argv=None)` | Fast dispatch (`--version`, `acp`, `trace`, `--help`, fullscreen launch) |
 | `cli/launch.py:214` | `main(argv, *, boot)` | Early alt-screen frame + async `FullScreen` bootstrap |
 | `cli/app.py:277` | `build(...)` / `main(...)` | Composition root wiring `Agent`, `ModelPool`, `PermissionEngine`, `ToolRegistry` |
 | `runtime/core/loop.py:1281` | `query(...)` | Async Python SDK & runtime turn event stream |
@@ -228,7 +228,7 @@ Enforced acyclic DAG (`scripts/guard.py` + `tests/test_architecture_layers.py`):
 
 ### `cli/` (63 files) — [detail](docs/codemap/cli.md)
 
-- `cli/__init__.py` (60L) — `__all__` `main`
+- `cli/__init__.py` (96L) — `__all__` `main`
 - `cli/acp.py` (951L): Standard ACP (Agent Client Protocol) JSON-RPC 2.0 stdio adapter for Penna. — `__all__` `ACP_PROTOCOL_VERSION`, `AGENT_MODES`, `AcpPermissionBridge`, `AcpServer`, `AcpSessionState`, `AcpToolCallMeta`, `JsonRpcError`, `event_to_acp_updates` (+5 more)
 - `cli/app.py` (1504L)
 - `cli/args.py` (318L)
@@ -252,7 +252,7 @@ Enforced acyclic DAG (`scripts/guard.py` + `tests/test_architecture_layers.py`):
 - `cli/input_layer.py` (1124L)
 - `cli/interactive.py` (1094L): Interactive TUI wiring, task/activity projection, REPL dispatch loop, and session startup helpers.
 - `cli/keymap.py` (500L): Prompt key bindings and VT input parsing, including kitty keyboard protocol detection.
-- `cli/launch.py` (454L)
+- `cli/launch.py` (462L)
 - `cli/lifecycle.py` (352L): Session and process lifecycle management: SIGINT handling, graceful/forced teardown, WAL fsync.
 - `cli/pager.py` (322L): Fullscreen transcript and long-output pager with themed CJK-aware wrapping.
 - `cli/panels/__init__.py` (1L): Interactive CLI panel modules for Penna.
@@ -286,8 +286,8 @@ Enforced acyclic DAG (`scripts/guard.py` + `tests/test_architecture_layers.py`):
 - `cli/steering.py` (563L)
 - `cli/task_list.py` (156L): Task checklist rendered between the spinner and the prompt box.
 - `cli/term.py` (230L)
-- `cli/theme.py` (255L)
-- `cli/trace_cli.py` (355L): CLI dispatcher and Rich renderers for 'penna trace inspect/cache/diff/replay/export'.
+- `cli/theme.py` (253L)
+- `cli/trace_cli.py` (368L): CLI dispatcher and Rich renderers for 'penna trace inspect/cache/diff/replay/export'.
 - `cli/trust_gate.py` (103L)
 - `cli/tui_state.py` (215L)
 - `cli/views.py` (686L)

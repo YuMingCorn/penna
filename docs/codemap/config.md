@@ -52,7 +52,7 @@ Setting Sources and their one fixed order.
 
 - Types: [dataclass] `Candidate` (`:32`); [dataclass] `Resolved` (`:43`) (`effective`, `chosen`); [NamedTuple] `DotenvFile` (`:89`); [dataclass] `SettingDef` (`:98`) (`config_field`); [dataclass] `SourceInputs` (`:115`) (`collect`)
 - Functions: `effective_rank(resolved: 'Resolved') -> float` (`:72`); `resolve(key: str, candidates: Iterable[Candidate], rejected: Iterable[tuple[Candi...) -> Resolved` (`:77`); `resolve_settings(defs: Mapping[str, SettingDef], keys: Iterable[str], inputs: SourceInputs...) -> dict[str, Resolved]` (`:144`); `source_label(source: str, name: str) -> str` (`:185`); `describe(item: Resolved | Candidate) -> str` (`:194`); `short_label(resolved: Resolved) -> str` (`:198`); `visible_shadowed(resolved: Resolved) -> tuple[Candidate, ...]` (`:204`); `shadow_summary(resolved: Resolved, fmt: Callable[[Any], str], with_generated: bool) -> str` (`:211`); `hidden_by_environment(resolved: Resolved) -> list[Candidate]` (`:218`); `written_value_notice(resolved: Resolved, written: str, fmt: Callable[[Any], str]) -> str` (`:225`); `scoped_value_notice(key: str, by_scope: Mapping[str, Any], written: str, fmt: Callable[[Any],...) -> str` (`:235`)
-- Imported by: `cli/app.py`, `cli/commands/model_ops.py`, `cli/commands/registry.py`, `cli/commands/settings_cmd.py`, `cli/theme.py`, `context/config.py`, `context/user_file.py`, `model/pool.py`
+- Imported by: `cli/app.py`, `cli/commands/model_ops.py`, `cli/commands/registry.py`, `cli/commands/settings_cmd.py`, `context/config.py`, `context/user_file.py`, `model/pool.py`
 - Tested by: `tests/test_config_cleanup.py`, `tests/test_hot_reload_concurrency.py`, `tests/test_props_forge_v3_security_context.py`, `tests/test_runtime_protocol_and_trace_hardening.py`, `tests/test_thinking_config_and_provider.py`, `tests/test_tiered_loop_guard.py`, `tests/test_web_search.py`
 
 ## `src/penna/config/specs.py` (311L)
@@ -62,7 +62,7 @@ Configuration field specification and sampling parameter validation (zero deps o
 - Types: [dataclass] `ConfigGroup` (`:70`); [dataclass] `ConfigSpec` (`:94`) (`coerce`, `format`)
 - Functions: `mask_extra_body(value: Any) -> Any` (`:53`)
 - Imported by: `cli/commands/settings_cmd.py`, `cli/panels/model.py`, `cli/panels/panel.py`, `context/config.py`, `model/sampling.py`
-- Tested by: `tests/test_config_tab_parity.py`, `tests/test_props_config.py`
+- Tested by: `tests/test_config_tab_parity.py`, `tests/test_props_config.py`, `tests/test_structural_lessons.py`
 
 ## `src/penna/config/spinner.py` (57L)
 

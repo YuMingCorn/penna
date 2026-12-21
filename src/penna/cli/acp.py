@@ -12,8 +12,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TextIO
 
-from rich.console import Console
-
 from penna import __version__
 from penna.cli.app import build as build_agent
 from penna.cli.args import parse_args
@@ -538,6 +536,8 @@ def _map_stop_reason(done: ev.Done | None) -> str:
 
 
 def _default_agent_factory(workdir: Path, resume_id: str | None, stderr: TextIO) -> Agent:
+    from rich.console import Console
+
     console = Console(file=stderr, highlight=False)
     decision = ensure_workspace_trust(workdir, console, interactive=False)
     cli_args: list[str] = ["--workdir", str(workdir)]

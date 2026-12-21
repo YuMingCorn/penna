@@ -4,22 +4,22 @@
 
 Back to [CODEBASE_MAP.md](../../CODEBASE_MAP.md). Signatures are abbreviated with `...`; method lists longer than 6 end with `(+N more)`. Imported by lists runtime imports inside `src/penna/`; Tested by lists `tests/` files that import the module.
 
-## `src/penna/cli/__init__.py` (60L)
+## `src/penna/cli/__init__.py` (96L)
 
 - `__all__`: `main`
-- Functions: `main(argv) -> None` (`:13`)
+- Functions: `main(argv) -> None` (`:33`)
 - Imported by: `__main__.py`
-- Tested by: `tests/conftest.py`, `tests/helpers/screen_launch.py`, `tests/sigint_child.py`, `tests/terminal/startup_failure_child.py`, `tests/test_props_cli.py`, `tests/test_startup_ordering.py`, `tests/test_trace_export.py`, `tests/test_zero_arg_slash_commands.py`
+- Tested by: `tests/conftest.py`, `tests/helpers/screen_launch.py`, `tests/sigint_child.py`, `tests/terminal/startup_failure_child.py`, `tests/test_props_cli.py`, `tests/test_startup_ordering.py`, `tests/test_trace_export.py`, `tests/test_wave2_startup.py`, `tests/test_zero_arg_slash_commands.py`
 
 ## `src/penna/cli/acp.py` (951L)
 
 Standard ACP (Agent Client Protocol) JSON-RPC 2.0 stdio adapter for Penna.
 
 - `__all__`: `ACP_PROTOCOL_VERSION`, `AGENT_MODES`, `AcpPermissionBridge`, `AcpServer`, `AcpSessionState`, `AcpToolCallMeta`, `JsonRpcError`, `event_to_acp_updates`, `jsonrpc_error`, `jsonrpc_notification`, `jsonrpc_request`, `jsonrpc_result`, `run_acp_cli`
-- Types: [Exception] `JsonRpcError` (`:88`) (`to_payload`); [dataclass] `AcpToolCallMeta` (`:201`); `AcpPermissionBridge` (`:350`) (`request_permission`, `as_background_handler`); [dataclass] `AcpSessionState` (`:413`) (`mode_state`, `replay_history`); `AcpServer` (`:568`) (`send_notification`, `send_update`, `send_request`, `handle_message`, `handle_raw_line`, `aclose`)
-- Functions: `jsonrpc_result(req_id: Any, result: Any) -> dict[str, Any]` (`:104`); `jsonrpc_error(req_id: Any, code: int, message: str, data: Any) -> dict[str, Any]` (`:108`); `jsonrpc_request(req_id: int | str, method: str, params: dict[str, Any] | None) -> dict[str, Any]` (`:115`); `jsonrpc_notification(method: str, params: dict[str, Any] | None) -> dict[str, Any]` (`:122`); `event_to_acp_updates(event: ev.Event, state: AcpSessionState) -> list[dict[str, Any]]` (`:491`); `run_acp_cli(argv: list[str] | None) -> int` (`:919`)
+- Types: [Exception] `JsonRpcError` (`:86`) (`to_payload`); [dataclass] `AcpToolCallMeta` (`:199`); `AcpPermissionBridge` (`:348`) (`request_permission`, `as_background_handler`); [dataclass] `AcpSessionState` (`:411`) (`mode_state`, `replay_history`); `AcpServer` (`:568`) (`send_notification`, `send_update`, `send_request`, `handle_message`, `handle_raw_line`, `aclose`)
+- Functions: `jsonrpc_result(req_id: Any, result: Any) -> dict[str, Any]` (`:102`); `jsonrpc_error(req_id: Any, code: int, message: str, data: Any) -> dict[str, Any]` (`:106`); `jsonrpc_request(req_id: int | str, method: str, params: dict[str, Any] | None) -> dict[str, Any]` (`:113`); `jsonrpc_notification(method: str, params: dict[str, Any] | None) -> dict[str, Any]` (`:120`); `event_to_acp_updates(event: ev.Event, state: AcpSessionState) -> list[dict[str, Any]]` (`:489`); `run_acp_cli(argv: list[str] | None) -> int` (`:919`)
 - Imported by: `cli/__init__.py`
-- Tested by: `tests/test_acp_stdio.py`
+- Tested by: `tests/test_acp_stdio.py`, `tests/test_wave2_startup.py`
 
 ## `src/penna/cli/app.py` (1504L)
 
@@ -109,7 +109,7 @@ Slash command registry and domain command handlers.
 - Types: [dataclass] `ConfigChange` (`:417`)
 - Functions: `async cmd_theme(app: App, args: str) -> Result | None` (`:90`); `live_config_value(app: App, key: str) -> Any` (`:160`); `apply_config(app: App, key: str, value: Any) -> str` (`:259`); `remember_applied(app: App, key: str, value: Any) -> None` (`:302`); `apply_and_record(app: App, key: str, value: Any, scope: str, source: str) -> str` (`:307`); `parse_scope(rest: str, default: str) -> tuple[list[str], str]` (`:314`); `profile_default(app: App, key: str) -> Any` (`:340`); `change_config(app: App, key: str, raw: Any, scope: str, source: str) -> ConfigChange` (`:426`); `config_rows(app: App) -> list[ConfigRow]` (`:575`); `fmt_constant(spec: Constant, value: int | float) -> str` (`:607`); `constant_formatter(spec: Constant) -> Callable[[int | float], str]` (`:613`); `constant_resolutions(app: App) -> tuple[dict[str, Resolved], Any]` (`:619`); `constant_rows(app: App) -> list[ConstantRow]` (`:628`); `change_constant(app: App, name: str, raw: str | None, scope: str, source: str) -> ConfigChange` (`:668`); `async open_settings(app: App, tab: str) -> bool` (`:719`); `run_config_subcommand(sub: str, rest: str, app: App) -> Result | None` (`:872`); `async cmd_settings(app: App, args: str) -> Result | None` (`:878`)
 - Imported by: `cli/commands/model_cmd.py`, `cli/commands/session_cmd.py`
-- Tested by: `tests/test_hot_reload_concurrency.py`, `tests/test_stepped_slider.py`
+- Tested by: `tests/test_hot_reload_concurrency.py`, `tests/test_stepped_slider.py`, `tests/test_structural_lessons.py`
 
 ## `src/penna/cli/completion.py` (231L)
 
@@ -159,7 +159,7 @@ Prompt key bindings and VT input parsing, including kitty keyboard protocol dete
 - Imported by: `cli/ask_form.py`, `cli/input_layer.py`, `cli/panels/common.py`, `cli/panels/model.py`, `cli/panels/panel.py`, `cli/render/cards.py`, `cli/render/status.py`, `cli/screen/bindings.py`, `cli/screen/controls.py`, `cli/screen/fullscreen.py`, `cli/steering.py`
 - Tested by: `tests/conftest.py`, `tests/helpers/screen_term.py`, `tests/test_activity_viewer.py`, `tests/test_completion_menu.py`
 
-## `src/penna/cli/launch.py` (454L)
+## `src/penna/cli/launch.py` (462L)
 
 - Functions: `wants_fullscreen(args: argparse.Namespace) -> bool` (`:19`); `load_startup_env(restricted: bool) -> LoadedEnv` (`:38`); `apply_startup_theme(saved: str | None) -> None` (`:63`); `open_screen(workdir: Path, boot: BootstrapState | None) -> FullScreen` (`:196`); `main(argv: list[str], *, boot: BootstrapState) -> None` (`:214`); `async run_fullscreen(args: argparse.Namespace, boot: BootstrapState, workdir: Path, *, saved_t...) -> int` (`:336`)
 - Imported by: `cli/__init__.py`
@@ -424,20 +424,20 @@ Task checklist rendered between the spinner and the prompt box.
 - Imported by: `cli/app.py`, `cli/launch.py`, `cli/lifecycle.py`, `cli/screen/fullscreen.py`, `cli/screen/transcript.py`, `cli/steering.py`
 - Tested by: `tests/helpers/screen_term.py`
 
-## `src/penna/cli/theme.py` (255L)
+## `src/penna/cli/theme.py` (253L)
 
 - Types: [NamedTuple] `Theme` (`:11`)
 - Functions: `no_color_enabled() -> bool` (`:46`); `current_theme() -> Theme` (`:226`); `set_theme(name: str) -> Theme` (`:230`); `list_themes() -> list[Theme]` (`:239`); `startup_theme(saved: str) -> Theme` (`:243`)
 - Imported by: `cli/ask_form.py`, `cli/banner.py`, `cli/commands/session_cmd.py`, `cli/commands/settings_cmd.py`, `cli/launch.py`, `cli/pager.py`, `cli/panels/activity.py`, `cli/panels/agent.py`, `cli/panels/btw.py`, `cli/panels/common.py`, `cli/panels/memory.py`, `cli/panels/model.py`, `cli/panels/panel.py`, `cli/panels/plugins.py`, `cli/panels/widgets.py`, `cli/quill.py`, `cli/render/cards.py`, `cli/render/primitives.py`, `cli/render/renderer.py`, `cli/render/status.py`, `cli/render/tools.py`, `cli/screen/controls.py`, `cli/screen/fullscreen.py`, `cli/screen/overlays.py`, `cli/spinner.py`, `cli/task_list.py`, `cli/trust_gate.py`, `cli/views.py`
-- Tested by: `tests/conftest.py`, `tests/e2e/test_tui_report.py`, `tests/test_activity_viewer.py`, `tests/test_clear_latency.py`, `tests/test_phase3_themes_spinner_keys.py`, `tests/test_task_list_ui.py`
+- Tested by: `tests/conftest.py`, `tests/e2e/test_tui_report.py`, `tests/test_activity_viewer.py`, `tests/test_clear_latency.py`, `tests/test_phase3_themes_spinner_keys.py`, `tests/test_task_list_ui.py`, `tests/test_wave2_startup.py`
 
-## `src/penna/cli/trace_cli.py` (355L)
+## `src/penna/cli/trace_cli.py` (368L)
 
 CLI dispatcher and Rich renderers for 'penna trace inspect/cache/diff/replay/export'.
 
-- Functions: `run_trace_cli(argv: list[str], *, stream: Any) -> int` (`:330`)
+- Functions: `run_trace_cli(argv: list[str], *, stream: Any) -> int` (`:343`)
 - Imported by: `cli/__init__.py`
-- Tested by: `tests/test_trace_diagnostics_and_replay.py`
+- Tested by: `tests/test_trace_diagnostics_and_replay.py`, `tests/test_wave2_startup.py`
 
 ## `src/penna/cli/trust_gate.py` (103L)
 
