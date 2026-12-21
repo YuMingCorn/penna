@@ -191,6 +191,7 @@ $curlNoRevoke = Invoke-CurlDownload -DownloadUrl 'https://example.invalid/a.zip'
     assert "--ssl-no-revoke" in data["recordedArgs"][1]
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="install.ps1 installs Windows penna.exe and calls Windows-only Unblock-File")
 def test_install_ps1_iex_fallback_scope_and_session_path(tmp_path: Path) -> None:
     ps_exe = _find_powershell()
     if ps_exe is None:
