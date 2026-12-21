@@ -5,7 +5,7 @@ import inspect
 import itertools
 import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
-from dataclasses import MISSING, Field, dataclass, field, fields
+from dataclasses import MISSING, Field, dataclass, field, fields, replace
 from enum import Enum
 from functools import partial
 from pathlib import Path
@@ -32,6 +32,7 @@ if TYPE_CHECKING:
 
     from penna.context.project import Block
     from penna.model.client import ModelClient
+    from penna.model.pool import SlotMemoryPolicy
     from penna.runtime.agent.agent import Agent
     from penna.runtime.usage import UsageTracker
     from penna.tools import ToolRegistry
@@ -472,6 +473,21 @@ def new_subagent_run_limits(config: RunConfig, parent_run: RunLimits, window_tok
     )
 
 
+def enforce_single_slot_memory_policy(config: RunConfig, policy_result: SlotMemoryPolicy) -> RunConfig:
+    """Return a copy of `config` with LLM recall and memory extraction disabled when single-slot limited."""
+    if not policy_result.single_slot_limited:
+        return config
+    disable_llm = config.effective_memory_recall() == "llm"
+    disable_extract = config.memory_extraction
+    if not disable_llm and not disable_extract:
+        return config
+    if disable_llm and disable_extract:
+        return replace(config, memory_recall="index_only", memory_select=False, memory_extraction=False)
+    if disable_llm:
+        return replace(config, memory_recall="index_only", memory_select=False)
+    return replace(config, memory_extraction=False)
+
+
 def child_session(parent: Session, name: str) -> Session:
     return Session(
         parent.path.with_name(f"{parent.id}.{name}.jsonl"),
@@ -503,6 +519,7 @@ __all__ = [
     "child_session",
     "default_tool_timeout_s",
     "derive",
+    "enforce_single_slot_memory_policy",
     "new_run_limits",
     "new_subagent_run_limits",
     "policy",

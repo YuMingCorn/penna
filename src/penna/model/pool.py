@@ -6,7 +6,7 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from functools import partial
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
 import httpx
 
@@ -15,6 +15,7 @@ from penna.config.primitives import (
     LOCAL_PROVIDER,
     ChildEnv,
     env_str,
+    is_local_or_private_host,
     is_placeholder_api_key,
     normalize_base_url,
 )
@@ -30,7 +31,16 @@ from penna.model.client import (
     unwrap_model_endpoint,
 )
 from penna.model.dialect import AUTO, EngineProbe, parse_engine
-from penna.model.endpoint import SlotReservation, endpoint_key, wire
+from penna.model.endpoint import (
+    PRIORITY_BACKGROUND,
+    PRIORITY_LEAD,
+    PRIORITY_LOW,
+    SlotReservation,
+    bind_slot_priority,
+    current_slot_priority,
+    endpoint_key,
+    wire,
+)
 from penna.model.providers import (
     PROVIDERS,
     make_model,
@@ -100,14 +110,87 @@ class NoModelConfiguredError(RuntimeError):
         super().__init__(message)
 
 
+SINGLE_SLOT_MEMORY_WARNING = (
+    "總 Slot 數僅為 1（單槽模式）：已強制關閉 LLM 記憶召回與背景記憶萃取，"
+    "避免與主對話搶佔 Slot 與 KV Cache。新增多 Slot 或第二節點即可恢復。"
+)
+
+
+@dataclass(frozen=True)
+class SlotMemoryPolicy:
+    """Runtime memory recall/extraction policy derived from total configured pool slots."""
+    total_slots: int
+    single_slot_limited: bool
+    disabled_llm_recall: bool
+    disabled_memory_extraction: bool
+    warning: str
+
+
+@runtime_checkable
+class _SlotPool(Protocol):
+    def total_slots(self) -> int: ...
+
+
+def evaluate_slot_memory_policy(
+    pool: object,
+    *,
+    memory_recall: str | None = None,
+    memory_select: bool = True,
+    memory_extraction: bool = False,
+) -> SlotMemoryPolicy:
+    """Evaluate single-slot runtime safeguards from `pool.total_slots()` (0 means unconfigured/no endpoint)."""
+    total = int(pool.total_slots()) if isinstance(pool, _SlotPool) else 0
+    limited = 0 < total <= 1
+    effective_recall = memory_recall if memory_recall is not None else ("llm" if memory_select else "index_only")
+    disabled_recall = limited and effective_recall == "llm"
+    disabled_extraction = limited and bool(memory_extraction)
+    warning = SINGLE_SLOT_MEMORY_WARNING if limited else ""
+    return SlotMemoryPolicy(
+        total_slots=total,
+        single_slot_limited=limited,
+        disabled_llm_recall=disabled_recall,
+        disabled_memory_extraction=disabled_extraction,
+        warning=warning,
+    )
+
+
+def _priority_for_role(role: str) -> int:
+    if role == "lead":
+        return PRIORITY_LEAD
+    if role == "memory":
+        return max(current_slot_priority(), PRIORITY_LOW)
+    if role == "compact":
+        return max(current_slot_priority(), PRIORITY_BACKGROUND)
+    return current_slot_priority()
+
+
+async def _stream_with_priority(priority: int, stream: AsyncIterator[ev.Event]) -> AsyncIterator[ev.Event]:
+    ait = stream.__aiter__()
+    try:
+        while True:
+            with bind_slot_priority(priority):
+                try:
+                    event = await ait.__anext__()
+                except StopAsyncIteration:
+                    return
+            yield event
+    finally:
+        aclose = getattr(stream, "aclose", None)
+        if callable(aclose):
+            with bind_slot_priority(priority):
+                await aclose()
+
+
 class RoleModel:
     base: OpenAIModel
     overrides: Sampling
     name: str
+    priority: int | None
 
-    def __init__(self, base: OpenAIModel, overrides: Sampling) -> None:
+    def __init__(self, base: OpenAIModel, overrides: Sampling, *, priority: int | None = None) -> None:
         object.__setattr__(self, "base", base)
         object.__setattr__(self, "overrides", overrides)
+        object.__setattr__(self, "priority", priority)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self.base, name)
@@ -121,7 +204,10 @@ class RoleModel:
 
     def stream(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], *,
                output_schema: OutputSchema | None = None) -> AsyncIterator[ev.Event]:
-        return self.base.stream(messages, tools, sampling=self.overrides, output_schema=output_schema)
+        stream = self.base.stream(messages, tools, sampling=self.overrides, output_schema=output_schema)
+        if self.priority is None:
+            return stream
+        return _stream_with_priority(self.priority, stream)
 
 
 @dataclass(frozen=True)
@@ -209,11 +295,18 @@ def node_base_url(provider: str, raw: str) -> str:
 def resolve_api_key(cfg: ModelNodeConfig) -> tuple[str, str]:
     """(金鑰, 警告)。api_key_env 有設時每次都從環境變數讀；讀不到就退回字面的 api_key（沒有就是 local），
     警告只寫變數名稱，不寫任何金鑰的值。沒設 api_key_env 時沒有警告。
-    雲端節點拿到的還是佔位金鑰時，改用該 provider 慣用的環境變數（例如 ANTHROPIC_API_KEY）；都沒有就警告並列出變數名稱。
-    不會拿 OPENAI_API_KEY 去打別家（codex 自己的慣用變數本來就含 OPENAI_API_KEY）。"""
+    雲端節點若明確指定了本機／內網／自訂 base_url，沒有金鑰也不警告，直接退回 api_key 或 local；
+    若走官方預設端點且拿到的還是佔位金鑰，改用該 provider 慣用的環境變數（例如 ANTHROPIC_API_KEY）；
+    都沒有就警告並列出變數名稱。不會拿 OPENAI_API_KEY 去打別家（codex 自己的慣用變數本來就含 OPENAI_API_KEY）。"""
     key, warning = _node_own_api_key(cfg)
     if cfg.provider == LOCAL_PROVIDER or not is_placeholder_api_key(key):
         return key, warning
+    raw_url = (cfg.base_url or "").strip()
+    if raw_url:
+        resolved_url = node_base_url(cfg.provider, raw_url)
+        default_url = provider_default(cfg.provider, "default_base_url").rstrip("/")
+        if is_local_or_private_host(resolved_url) or resolved_url.rstrip("/") != default_url:
+            return cfg.api_key or "local", ""
     if (from_env := provider_key_from_env(cfg.provider)):
         return from_env, ""
     key_envs: tuple[str, ...] = getattr(PROVIDERS[cfg.provider], "key_envs", ())
@@ -870,11 +963,16 @@ class ModelPool:
 
     def _role_model(self, role: str, node: str) -> OpenAIModel | RoleModel:
         overrides = self.role_sampling.get(role)
-        if overrides is None:
+        priority = PRIORITY_LEAD if role == "lead" else None
+        if overrides is None and priority is None:
             return self.models[node]
         view = self._role_views.get((role, node))
         if view is None:
-            view = self._role_views[(role, node)] = RoleModel(self.models[node], overrides)
+            view = self._role_views[(role, node)] = RoleModel(
+                self.models[node],
+                overrides if overrides is not None else Sampling(),
+                priority=priority,
+            )
         return view
 
     def for_role(self, role: str) -> OpenAIModel | RoleModel:
@@ -1535,6 +1633,53 @@ class ModelPool:
         self._notify_slots_changed()
         return changes
 
+    def _sum_endpoint_slots(self, *, usable_only: bool) -> int:
+        seen_eps: set[int] = set()
+        total = 0
+        for node_name, model in self.models.items():
+            cfg = self.configs.get(node_name)
+            tier = str(getattr(cfg, "tier", "tier1") or "tier1")
+            if tier not in ("tier1", "tier2"):
+                continue
+            if usable_only and not self.is_node_usable(node_name):
+                continue
+            base = getattr(model, "base", model)
+            ep = getattr(base, "endpoint", None)
+            if ep is None:
+                continue
+            ep_id = id(ep)
+            if ep_id in seen_eps:
+                continue
+            seen_eps.add(ep_id)
+            sem = getattr(ep, "semaphore", None)
+            limit = getattr(sem, "limit", 0)
+            total += max(0, int(limit or 0))
+        return total
+
+    def total_slots(self) -> int:
+        """Sum `ep.semaphore.limit` across unique healthy tier1/tier2 endpoints (fallback to all if none healthy)."""
+        if not self.models:
+            return 0
+        healthy_total = self._sum_endpoint_slots(usable_only=True)
+        if healthy_total > 0:
+            return healthy_total
+        return self._sum_endpoint_slots(usable_only=False)
+
+    def has_known_slots(self) -> bool:
+        """Return True if any configured tier1/tier2 endpoint has an explicitly set or probed slot count."""
+        if not self.models:
+            return False
+        for node_name, model in self.models.items():
+            cfg = self.configs.get(node_name)
+            tier = str(getattr(cfg, "tier", "tier1") or "tier1")
+            if tier not in ("tier1", "tier2"):
+                continue
+            base = getattr(model, "base", model)
+            ep = getattr(base, "endpoint", None)
+            if ep is not None and bool(getattr(ep, "has_known_slots", False)):
+                return True
+        return False
+
     def slot_summary(self) -> tuple[int, int, int]:
         """Return (active_bg_slots, max_bg_slots, total_slots) across unique healthy tier1/tier2 endpoints."""
         if not self.models:
@@ -1734,11 +1879,15 @@ class ModelPool:
                              output_schema: OutputSchema | None = None) -> AsyncIterator[ev.Event]:
         if model is None:
             raise NoModelConfiguredError(role=role)
+        priority = _priority_for_role(role)
         node = self.node_of(model)
         if node is None:
-            return call_stream(model, messages, tools, output_schema=output_schema)
-        return self._stream_chain(node, getattr(model, "overrides", None), messages, tools, served, notify, role,
-                                  on_retry=on_retry, output_schema=output_schema)
+            return _stream_with_priority(priority, call_stream(model, messages, tools, output_schema=output_schema))
+        return _stream_with_priority(
+            priority,
+            self._stream_chain(node, getattr(model, "overrides", None), messages, tools, served, notify, role,
+                               on_retry=on_retry, output_schema=output_schema),
+        )
 
     async def _stream_chain(
         self, primary: str, overrides: Sampling | None, messages: list[dict[str, Any]], tools: list[dict[str, Any]],

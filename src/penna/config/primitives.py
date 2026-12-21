@@ -16,6 +16,8 @@ from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
 DEFAULT_BASE_URL = ""
+PLACEHOLDER_LOCAL_BASE_URL = "http://127.0.0.1:8000/v1"
+PLACEHOLDER_LAN_BASE_URL = "http://192.168.1.100:8000/v1"
 FALLBACK_MODEL = "qwen3.8-flash-next"
 DEFAULT_LANGUAGE = "繁體中文"
 LOCAL_PROVIDER = "openai"
@@ -32,6 +34,20 @@ _MIN_TAILED_KEY_CHARS = 12
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
 _TOKEN_COUNT = re.compile(r"(\d+)\s*([kKmM]?)")
 _PLACEHOLDER_API_KEYS = {"", "local", "none", "empty", "sk-no-key-required"}
+_LOCAL_OR_PRIVATE_V4: tuple[ipaddress.IPv4Network, ...] = (
+    ipaddress.IPv4Network("0.0.0.0/32"),
+    ipaddress.IPv4Network("10.0.0.0/8"),
+    ipaddress.IPv4Network("100.64.0.0/10"),
+    ipaddress.IPv4Network("127.0.0.0/8"),
+    ipaddress.IPv4Network("169.254.0.0/16"),
+    ipaddress.IPv4Network("172.16.0.0/12"),
+    ipaddress.IPv4Network("192.168.0.0/16"),
+)
+_LOCAL_OR_PRIVATE_V6: tuple[ipaddress.IPv6Network, ...] = (
+    ipaddress.IPv6Network("::/128"),
+    ipaddress.IPv6Network("::1/128"),
+    ipaddress.IPv6Network("fe80::/10"),
+)
 _BASE_URL_HOST_LABEL = re.compile(r"^[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?$")
 _EXPLICIT_NON_PORT_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:(?!\d+(?:/|$))")
 SECRET_NAME_PATTERN = re.compile(r"KEY|TOKEN(?!S)|SECRET|PASSWORD|PASSWD|CREDENTIAL", re.IGNORECASE)
@@ -73,6 +89,37 @@ def parse_token_count(raw: str) -> int | None:
 def is_placeholder_api_key(api_key: str | None) -> bool:
     """空字串、local、none、EMPTY 之類的佔位金鑰：本機伺服器不驗證，不是真的雲端金鑰。"""
     return (api_key or "").strip().lower() in _PLACEHOLDER_API_KEYS
+
+
+def is_local_or_private_host(url: str) -> bool:
+    """Return True if url targets localhost, *.local, loopback, RFC1918, link-local, CGNAT, or unspecified host."""
+    raw = (url or "").replace("\r", "").replace("\n", "").strip()
+    if not raw or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        return False
+    if "://" in raw:
+        candidate = raw
+    elif raw.count(":") >= 2 and not raw.startswith("["):
+        candidate = f"http://[{raw}]"
+    else:
+        candidate = f"http://{raw}"
+    try:
+        host = (urlsplit(candidate).hostname or "").strip().lower().rstrip(".")
+    except ValueError:
+        return False
+    if not host:
+        return False
+    if host == "localhost" or host.endswith(".localhost") or host.endswith(".local"):
+        return True
+    ip_text = host.split("%", 1)[0]
+    try:
+        addr = ipaddress.ip_address(ip_text)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped is not None:
+            return any(addr.ipv4_mapped in net for net in _LOCAL_OR_PRIVATE_V4)
+        return any(addr in net for net in _LOCAL_OR_PRIVATE_V6)
+    return any(addr in net for net in _LOCAL_OR_PRIVATE_V4)
 
 
 def _valid_base_url_host(host: str) -> bool:

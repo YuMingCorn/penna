@@ -1,24 +1,52 @@
 from __future__ import annotations
 
 import asyncio
+import heapq
 import inspect
 import time
-from collections import deque
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from types import TracebackType
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
+PRIORITY_LEAD = 0
+PRIORITY_FOREGROUND = 10
+PRIORITY_BACKGROUND = 20
+PRIORITY_LOW = 30
+
+_current_slot_priority: ContextVar[int] = ContextVar(
+    "penna_slot_priority",
+    default=PRIORITY_FOREGROUND,
+)
+
+
+def current_slot_priority() -> int:
+    """Return the active request slot priority (lower value wakes first)."""
+    return _current_slot_priority.get()
+
+
+@contextmanager
+def bind_slot_priority(priority: int) -> Iterator[None]:
+    """Bind a slot acquisition priority for the current context."""
+    token = _current_slot_priority.set(priority)
+    try:
+        yield
+    finally:
+        _current_slot_priority.reset(token)
+
 
 class ResizableSemaphore:
-    """可以隨時調整上限的 semaphore。調低時執行中的呼叫不受影響，只是新的要等；調高時等待中的立刻放行。"""
+    """可以隨時調整上限、並支援優先權排隊（數值越小越優先，同優先權 FIFO）的 semaphore。
+    調低時執行中的呼叫不受影響，只是新的要等；調高時等待中的立刻放行。"""
 
     def __init__(self, limit: int) -> None:
         self._limit = max(1, limit)
         self._active = 0
-        self._waiters: deque[asyncio.Future[None]] = deque()
+        self._seq = 0
+        self._waiters: list[tuple[int, int, asyncio.Future[None]]] = []
 
     @property
     def limit(self) -> int:
@@ -36,19 +64,26 @@ class ResizableSemaphore:
         self._limit = max(1, limit)
         self._wake()
 
+    def _drop_done_waiters(self) -> None:
+        while self._waiters and self._waiters[0][2].done():
+            heapq.heappop(self._waiters)
+
     def _wake(self) -> None:
         while self._waiters and self._active < self._limit:
-            waiter = self._waiters.popleft()
+            _prio, _seq, waiter = heapq.heappop(self._waiters)
             if not waiter.done():
                 self._active += 1
                 waiter.set_result(None)
 
-    async def acquire(self) -> None:
+    async def acquire(self, priority: int | None = None) -> None:
+        eff_priority = current_slot_priority() if priority is None else priority
+        self._drop_done_waiters()
         if self._active < self._limit and not self._waiters:
             self._active += 1
             return
-        waiter = asyncio.get_running_loop().create_future()
-        self._waiters.append(waiter)
+        waiter: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self._seq += 1
+        heapq.heappush(self._waiters, (eff_priority, self._seq, waiter))
         try:
             await waiter
         except BaseException:
@@ -56,8 +91,7 @@ class ResizableSemaphore:
                 self.release()
             else:
                 waiter.cancel()
-                if waiter in self._waiters:
-                    self._waiters.remove(waiter)
+                self._drop_done_waiters()
             raise
 
     def release(self) -> None:
@@ -137,9 +171,23 @@ class SlotReservation:
             raise RuntimeError("SlotReservation.hold() is already active")
         was_reserved = self._state == "reserved"
         gen = self._snapshot_generation
+        cur_prio = current_slot_priority()
+        prio = max(cur_prio, PRIORITY_BACKGROUND) if background else cur_prio
         try:
-            if shared_with_lead and background:
-                async with self._endpoint.background_subagent_semaphore:
+            with bind_slot_priority(prio):
+                if shared_with_lead and background:
+                    async with self._endpoint.background_subagent_semaphore:
+                        async with self._endpoint.subagent_semaphore:
+                            if was_reserved and self._state == "reserved":
+                                self._state = "held"
+                                self._endpoint._release_reserved(gen, release_snapshot=False)
+                            try:
+                                yield
+                            finally:
+                                if self._state == "held":
+                                    self._state = "released"
+                                    self._endpoint._release_snapshot_reservation(gen)
+                else:
                     async with self._endpoint.subagent_semaphore:
                         if was_reserved and self._state == "reserved":
                             self._state = "held"
@@ -150,17 +198,6 @@ class SlotReservation:
                             if self._state == "held":
                                 self._state = "released"
                                 self._endpoint._release_snapshot_reservation(gen)
-            else:
-                async with self._endpoint.subagent_semaphore:
-                    if was_reserved and self._state == "reserved":
-                        self._state = "held"
-                        self._endpoint._release_reserved(gen, release_snapshot=False)
-                    try:
-                        yield
-                    finally:
-                        if self._state == "held":
-                            self._state = "released"
-                            self._endpoint._release_snapshot_reservation(gen)
         except BaseException:
             if self._state == "reserved":
                 self.release()

@@ -31,7 +31,7 @@ from penna.model.client import (
     unwrap_model_endpoint,
 )
 from penna.model.dialect import WindowFact
-from penna.model.pool import NoModelConfiguredError
+from penna.model.pool import NoModelConfiguredError, evaluate_slot_memory_policy
 from penna.model.structured import OutputSchema
 from penna.runtime.core.compaction import Tokens, compact_context
 from penna.runtime.core.executor import (
@@ -240,6 +240,10 @@ async def _select_memories(agent: Agent, prompt: str) -> tuple[str, list[ev.Even
     同一段對話已注入過的 (scope, rel) 不會重複附加進 session.messages（adopt_session／/clear／/rewind 會清空）。"""
     project = agent.services.project
     recall_mode = agent.config.effective_memory_recall()
+    if recall_mode == "llm":
+        pool = agent.services.model_pool
+        if pool is not None and evaluate_slot_memory_policy(pool, memory_recall=recall_mode).single_slot_limited:
+            recall_mode = "index_only"
     if not agent.scope.is_lead or recall_mode == "index_only" or project is None or not project.memory_stores:
         return "", []
     headers = await asyncio.to_thread(project.rescan_memories)
@@ -1309,5 +1313,7 @@ async def query(prompt: str, agent: Agent, *, can_use_tool: CanUseTool | None = 
         run.crash(exc)
         raise
     if agent.scope.is_lead and agent.config.memory_extraction:
-        agent.schedule_memory_extraction("turn_batch")
+        pool = agent.services.model_pool
+        if not (pool is not None and evaluate_slot_memory_policy(pool, memory_extraction=True).single_slot_limited):
+            agent.schedule_memory_extraction("turn_batch")
     yield run.finalize(decision.terminal)

@@ -49,6 +49,7 @@ from penna.cli.slider import (
     slider_value_label,
 )
 from penna.cli.theme import current_theme
+from penna.config.primitives import PLACEHOLDER_LAN_BASE_URL, PLACEHOLDER_LOCAL_BASE_URL
 from penna.config.specs import SAMPLING_SPECS, mask_extra_body
 from penna.context.config import (
     LOCAL_PROVIDER,
@@ -147,7 +148,10 @@ ProbeConfig = Callable[[Any], Awaitable[Any]]
 PARAM_HELP = {
     "name": "節點名稱：/model use 和 /model route 用它來指定；不能有空白或冒號",
     "provider": "openai＝本機或 OpenAI 相容端點；anthropic、gemini、codex＝雲端原生 API",
-    "base_url": "服務位址；雲端留空就用官方端點",
+    "base_url": (
+        f"服務位址（例：{PLACEHOLDER_LOCAL_BASE_URL} 或 {PLACEHOLDER_LAN_BASE_URL}）；"
+        "雲端留空就用官方端點，本機或自訂位址（含相容 Anthropic 端點）可免填 API key"
+    ),
     "model": "模型名稱；若已探測到模型可用選單選取或選自訂…輸入，留空則自動偵測或用預設",
     "tier": "層級：tier1 主力優先節點、tier2 輕量／輔助溢流節點（舊稱 primary/fast/low 會自動轉換）",
     "slots": "並行槽數（max_concurrency）：按 Enter 用步進器選擇或自訂，auto 表示自動",
@@ -662,8 +666,12 @@ def _shown_param(
         if d.base_url:
             return mask_url_password(d.base_url), ""
         if cloud:
-            return f"(官方端點) {_provider_hint(d.provider, 'default_base_url')}", DIM
-        return "(必填)", ERROR
+            return (
+                f"(官方端點) {_provider_hint(d.provider, 'default_base_url')}"
+                f" · 本機/自訂例：{PLACEHOLDER_LOCAL_BASE_URL}",
+                DIM,
+            )
+        return f"(必填，例：{PLACEHOLDER_LOCAL_BASE_URL} 或 {PLACEHOLDER_LAN_BASE_URL})", ERROR
     if key == "model":
         if d.model:
             return d.model, ""

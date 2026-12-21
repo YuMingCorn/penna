@@ -47,6 +47,7 @@ _LAZY_IMPORTS: dict[str, tuple[str, str | None]] = {
     "project_shell_rows": ("penna.cli.views", "project_shell_rows"),
     "single_slot_notice": ("penna.cli.views", "single_slot_notice"),
     "window_warnings": ("penna.cli.views", "window_warnings"),
+    "evaluate_slot_memory_policy": ("penna.model.pool", "evaluate_slot_memory_policy"),
     "Renderer": ("penna.cli.render", "Renderer"),
     "JsonOutput": ("penna.cli.render", "JsonOutput"),
     "diagnostic_warning": ("penna.cli.render", "diagnostic_warning"),
@@ -469,6 +470,8 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
         plugin_discovery=project.plugin_discovery,
     )
     _print_errors(console, agent_defs.errors, "Agent 定義問題")
+    for warning in agent_defs.warnings:
+        console.print(text_cls(f"Agent 定義提示：{warning}", style="yellow"), soft_wrap=True)
     agent.enable_subagents(cfg.subagent_max_turns, agent_defs)
     if cfg.worktrees:
         from penna.task.worktree import WorktreeManager
@@ -641,6 +644,56 @@ async def settle_other_nodes(agent: Agent) -> None:
     pool = agent.services.model_pool
     if len(pool.models) > 1:
         await pool.probe_non_lead(lead=agent.lead_model)
+
+
+def _apply_slot_memory_policy(
+    agent: Agent,
+    cfg: Config,
+    *,
+    force_warn: bool = False,
+    allow_memory_extraction: bool = True,
+) -> str | None:
+    """Enforce or restore runtime LLM recall & memory extraction from total pool slots without mutating settings.json."""
+    pool = getattr(getattr(agent, "services", None), "model_pool", None)
+    if pool is None:
+        return None
+    desired_recall = (
+        cfg.memory_recall
+        if cfg.memory_recall is not None
+        else ("llm" if cfg.memory_select else "index_only")
+    )
+    desired_select = desired_recall != "index_only"
+    desired_extraction = bool(
+        allow_memory_extraction and cfg.auto_memory and cfg.memory_extraction and not cfg.restrict_project
+    )
+    policy = _attr("evaluate_slot_memory_policy")(
+        pool,
+        memory_recall=desired_recall,
+        memory_select=desired_select,
+        memory_extraction=desired_extraction,
+    )
+    if policy.total_slots == 0:
+        return None
+    if policy.single_slot_limited:
+        updates: dict[str, object] = {}
+        if agent.config.effective_memory_recall() == "llm":
+            updates["memory_recall"] = "index_only"
+            updates["memory_select"] = False
+        if agent.config.memory_extraction:
+            updates["memory_extraction"] = False
+        if updates:
+            agent.reconfigure(**updates)
+        known = hasattr(pool, "has_known_slots") and bool(pool.has_known_slots())
+        return policy.warning if (force_warn or known) else None
+    restore: dict[str, object] = {}
+    if agent.config.effective_memory_recall() != desired_recall or agent.config.memory_select != desired_select:
+        restore["memory_recall"] = desired_recall
+        restore["memory_select"] = desired_select
+    if allow_memory_extraction and agent.config.memory_extraction != desired_extraction:
+        restore["memory_extraction"] = desired_extraction
+    if restore:
+        agent.reconfigure(**restore)
+    return None
 
 
 def _emit_cli_error(
@@ -1088,6 +1141,17 @@ def _finalize_cli_output_schema(schema: Any, done: Any, console: Console, out: A
     return 0
 
 
+def _emit_print_mode_slot_warnings(agent: Agent, cfg: Config, console: Console) -> None:
+    text_cls = _attr("Text")
+    diag_warn = _attr("diagnostic_warning")
+    for note in _attr("window_warnings")(agent):
+        console.print(diag_warn(note, console=console), soft_wrap=True)
+    if (slot_note := _attr("single_slot_notice")(agent)) is not None:
+        console.print(text_cls(slot_note, style="dim"))
+    if (slot_mem_warn := _apply_slot_memory_policy(agent, cfg, force_warn=True, allow_memory_extraction=False)) is not None:
+        console.print(diag_warn(slot_mem_warn, console=console), soft_wrap=True)
+
+
 async def _run_print_mode(args: argparse.Namespace, console: Console, agent: Agent, cfg: Config, out: Any, *,
                           json_out: bool) -> int:
     from penna.runtime.core.loop import install_hook_runners
@@ -1098,11 +1162,7 @@ async def _run_print_mode(args: argparse.Namespace, console: Console, agent: Age
     if schema_rc is not None:
         return schema_rc
 
-    diag_warn = _attr("diagnostic_warning")
-    for note in _attr("window_warnings")(agent):
-        console.print(diag_warn(note, console=console), soft_wrap=True)
-    if (slot_note := _attr("single_slot_notice")(agent)) is not None:
-        console.print(text_cls(slot_note, style="dim"))
+    _emit_print_mode_slot_warnings(agent, cfg, console)
 
     install_hook_runners(agent)   # prompt 型 hook 在第一次 query 之前（session_start、/compact）就可能被叫到
     for ran in await agent.begin_session("resume" if agent.scope.session.messages else "startup"):
@@ -1296,6 +1356,22 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
         consolidation_task = _attr("prepare_startup_memory")(
             agent, cfg, schedule_consolidation_fn=_schedule_startup_memory_consolidation,
         )
+        startup_slot_memory_warn = _apply_slot_memory_policy(agent, cfg, force_warn=False)
+        emitted_slot_memory_warning = bool(startup_slot_memory_warn)
+        if startup_slot_memory_warn:
+            startup_window_notes.append(startup_slot_memory_warn)
+        pool_obj = getattr(getattr(agent, "services", None), "model_pool", None)
+        if pool_obj is not None and hasattr(pool_obj, "add_slot_listener"):
+            def _on_slots_changed() -> None:
+                nonlocal emitted_slot_memory_warning
+                if state.in_shutdown or interrupter.quit_requested:
+                    return
+                warn = _apply_slot_memory_policy(agent, cfg, force_warn=False)
+                if warn and not emitted_slot_memory_warning:
+                    emitted_slot_memory_warning = True
+                    console.print(_attr("diagnostic_warning")(warn, console=console), soft_wrap=True)
+
+            pool_obj.add_slot_listener(_on_slots_changed)
         if router is None:
             router = create_router(console, agent, router_cls=_attr("InputRouter"))
         app, can_use_tool = _attr("wire_interactive_session")(
@@ -1328,6 +1404,7 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
         await _attr("start_mcp_and_notices")(console, agent, router)
 
         async def _probe_models_bg() -> None:
+            nonlocal emitted_slot_memory_warning
             if lead is None:
                 return
             try:
@@ -1344,6 +1421,10 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
                         trace.record_error(res, component="cli", operation="probe_models_bg", fatal=False)
                 if state.in_shutdown or interrupter.quit_requested:
                     return
+                slot_warn = _apply_slot_memory_policy(agent, cfg, force_warn=True)
+                if slot_warn and not emitted_slot_memory_warning:
+                    emitted_slot_memory_warning = True
+                    console.print(_attr("diagnostic_warning")(slot_warn, console=console), soft_wrap=True)
                 if screen is not None:
                     screen.invalidate_status()
                     diag_warn = _attr("diagnostic_warning")

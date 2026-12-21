@@ -137,6 +137,7 @@ class AgentDef:
 class AgentDefs:
     agents: dict[str, AgentDef] = field(default_factory=dict)
     errors: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
 
     def __bool__(self) -> bool:
         return bool(self.agents)
@@ -269,7 +270,8 @@ def _tool_list(raw: str) -> tuple[str, ...]:
     return tuple(frontmatter_list(PAREN_RX.sub("", raw or "")))
 
 
-def _parse(md: Path, source: Source, errors: list[str]) -> AgentDef | None:
+def _parse(md: Path, source: Source, errors: list[str], warnings: list[str] | None = None) -> AgentDef | None:
+    warn_out = warnings if warnings is not None else errors
     try:
         text = md.read_text(encoding="utf-8-sig", errors="replace")
     except OSError as e:
@@ -291,7 +293,7 @@ def _parse(md: Path, source: Source, errors: list[str]) -> AgentDef | None:
         errors.append(f"{md}: agent 名稱 {name!r} 不能用（只能用字母、數字、底線、點與連字號，且以字母或數字開頭），已略過")
         return None
     if unknown := sorted(set(meta) - (KNOWN_FIELDS | FOREIGN_KNOWN_FIELDS)):
-        errors.append(f"{md}: 不支援的欄位 {'、'.join(unknown)}，已忽略")
+        warn_out.append(f"{md}: 不支援的欄位 {'、'.join(unknown)}，已忽略")
     mode = ""
     if meta.get("permissionMode"):
         try:
@@ -353,8 +355,11 @@ def merge_plugin_agents(defs: AgentDefs, discovery: PluginDiscoveryResult) -> Ag
             default_background=asset.default_background,
         )
     for notice in discovery.notices:
-        if notice.path is not None and "agents" in notice.path.parts and notice.severity in ("warning", "error"):
-            defs.errors.append(notice.message)
+        if notice.path is not None and "agents" in notice.path.parts:
+            if notice.severity == "warning":
+                defs.warnings.append(notice.message)
+            elif notice.severity == "error":
+                defs.errors.append(notice.message)
     return defs
 
 
@@ -387,7 +392,7 @@ def load_agent_defs(
     for directory, source in roots:
         seen: set[str] = set()
         for md in _agent_files(directory):
-            adef = _parse(md, source, defs.errors)
+            adef = _parse(md, source, defs.errors, defs.warnings)
             if adef is None:
                 continue
             if adef.name in seen:

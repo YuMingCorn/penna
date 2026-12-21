@@ -151,9 +151,11 @@ temperature: 0.2
 top_p: 0.9
 steps: 12
 permission: ask
-hidden: false
-disable: false
-sandbox_mode: read-only
+    hidden: false
+    disable: false
+    sandbox_mode: read-only
+    mainAgent: true
+    subagent: true
 """
     if via_plugin:
         pack = _make_plugin_pack(tmp_path / "packs" / "vendor", "vendor", "polyglot.md", fm)
@@ -165,6 +167,7 @@ sandbox_mode: read-only
         adef = defs.get("polyglot")
 
     assert defs.errors == []
+    assert defs.warnings == []
     assert adef is not None
     assert adef.default_background is False
     assert adef.permission_mode == ""
@@ -190,8 +193,9 @@ is_backgrond: true
         adef = defs.get("typo-agent")
 
     assert adef is not None
-    assert len(defs.errors) == 1
-    assert "is_backgrond" in defs.errors[0]
+    assert defs.errors == []
+    assert len(defs.warnings) == 1
+    assert "is_backgrond" in defs.warnings[0]
 
 
 @pytest.mark.asyncio

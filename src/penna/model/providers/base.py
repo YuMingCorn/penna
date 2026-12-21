@@ -19,7 +19,7 @@ from urllib.parse import quote
 
 import httpx
 
-from penna.config.primitives import is_placeholder_api_key
+from penna.config.primitives import is_local_or_private_host, is_placeholder_api_key
 from penna.model.client import (
     DEFAULT_PROBE_TIMEOUT_S,
     OpenAIModel,
@@ -117,7 +117,13 @@ class ProviderModel(OpenAIModel):
         effective_timeout = max(0.5, float(timeout))
         fallback_models = (self.name,) if self.name else ()
         window = self.window_for(self.name)
-        if is_placeholder_api_key(self.api_key):
+        resolved_url = (self.base_url or "").strip().rstrip("/")
+        default_url = (self.default_base_url or "").strip().rstrip("/")
+        if (
+            is_placeholder_api_key(self.api_key)
+            and not is_local_or_private_host(resolved_url)
+            and resolved_url == default_url
+        ):
             return EngineProbe(
                 dialect="generic", source="setting", context_tokens=window, context_exact=True,
                 models=fallback_models, latency_ms=0.0, healthy=False, error="缺少 API Key",

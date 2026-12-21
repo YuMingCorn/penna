@@ -41,6 +41,9 @@ AGENT_FOREIGN_KNOWN_FIELDS = frozenset({
     "hidden",
     "disable",
     "sandbox_mode",
+    # Other cross-vendor agent metadata
+    "mainAgent",
+    "subagent",
 })
 
 
