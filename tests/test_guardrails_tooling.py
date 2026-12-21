@@ -551,6 +551,29 @@ def test_run_startup_checks_warms_bytecode_before_measuring(tmp_path: Path) -> N
     assert pyc_path.is_file()
 
 
+def test_warm_bytecode_compiles_external_probe_dependencies(tmp_path: Path) -> None:
+    ext_dir = tmp_path / "ext_site_packages"
+    ext_dir.mkdir(parents=True)
+    dep = ext_dir / "cold_ext_dep.py"
+    dep.write_text('"""Cold third-party dependency."""\nVALUE = 42\n', encoding="utf-8")
+    pyc_path = Path(importlib.util.cache_from_source(str(dep)))
+    assert not pyc_path.exists()
+
+    spec = startup_probe.ProbeSpec(
+        probe_id="ext_dep_probe",
+        label="import cold_ext_dep",
+        eval_code=f"import sys\nsys.path.insert(0, {str(ext_dir)!r})\nimport cold_ext_dep\n",
+        cli_args=(),
+        forbidden_modules=(),
+    )
+    startup_probe.warm_bytecode(tmp_path, (spec,))
+    assert pyc_path.is_file()
+
+
+def test_warm_bytecode_runs_default_probes_cleanly() -> None:
+    startup_probe.warm_bytecode(REPO_ROOT, startup_probe.DEFAULT_PROBES)
+
+
 def test_verify_fast_step_runs_cleanly_on_repo() -> None:
     results = verify.run_tier(REPO_ROOT, "fast")
     failed = [r for r in results if not r.ok]

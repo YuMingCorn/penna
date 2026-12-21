@@ -241,7 +241,9 @@ def test_tui_startup_ctrl_c_exits_130_without_executor_crash(tmp_path: Path) -> 
         except (EOFError, OSError):
             pass  # First Ctrl+C may already have exited cleanly with rc=130 during early startup
         rc = term.wait_exit(5.0)
-        assert rc == 130, f"Expected 130, got {rc}; raw={term.raw[-1000:]!r}"
+        expected_rcs = (130, 0xC000013A) if sys.platform == "win32" else (130,)
+        assert rc in expected_rcs, f"Expected {expected_rcs}, got {rc}; raw={term.raw[-1000:]!r}"
+        assert "\x1b[?1049l" in term.raw, f"Terminal alternate screen was not restored; raw={term.raw[-1000:]!r}"
         assert "Traceback" not in term.raw, term.raw[-2000:]
         assert "Executor shutdown has been called" not in term.raw, term.raw[-2000:]
 

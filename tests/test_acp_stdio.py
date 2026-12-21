@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -703,7 +704,9 @@ def test_replay_history_skips_disk_reads_and_diff_for_write(
 
     orig_read_text = Path.read_text
     orig_stat = Path.stat
-    target_resolved = target.resolve()
+    orig_resolve = Path.resolve
+    target_resolved_str = os.path.realpath(os.fspath(target))
+    resolve_depth = 0
 
     def fail_on_target_read(
         self: Path,
@@ -711,30 +714,41 @@ def test_replay_history_skips_disk_reads_and_diff_for_write(
         errors: str | None = None,
         newline: str | None = None,
     ) -> str:
-        if self.resolve() == target_resolved:
+        if os.path.realpath(os.fspath(self)) == target_resolved_str:
             raise AssertionError(f"replay_history unexpectedly read {self}")
         return orig_read_text(self, encoding=encoding, errors=errors, newline=newline)
 
     def fail_on_target_stat(self: Path, *, follow_symlinks: bool = True) -> object:
-        if self.resolve() == target_resolved:
+        # Python 3.11's Path.resolve() calls Path.stat() internally; only guard direct stat calls.
+        if resolve_depth == 0 and os.path.realpath(os.fspath(self)) == target_resolved_str:
             raise AssertionError(f"replay_history unexpectedly statted {self}")
         return orig_stat(self, follow_symlinks=follow_symlinks)
 
-    monkeypatch.setattr(Path, "read_text", fail_on_target_read)
-    monkeypatch.setattr(Path, "stat", fail_on_target_stat)
+    def track_resolve(self: Path, strict: bool = False) -> Path:
+        nonlocal resolve_depth
+        resolve_depth += 1
+        try:
+            return orig_resolve(self, strict=strict)
+        finally:
+            resolve_depth -= 1
 
-    updates = state.replay_history()
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "read_text", fail_on_target_read)
+        mp.setattr(Path, "stat", fail_on_target_stat)
+        mp.setattr(Path, "resolve", track_resolve)
+
+        updates = state.replay_history()
+        no_diff_meta = _build_tool_call_meta(
+            tmp_path,
+            "w-skip",
+            "Write",
+            {"file_path": str(target), "content": "new\n"},
+            capture_diff=False,
+        )
+
     tool_updates = [u for u in updates if u["sessionUpdate"] == "tool_call_update"]
     assert len(tool_updates) == 2
     for upd in tool_updates:
         assert not any(b["type"] == "diff" for b in upd.get("content", []))
-
-    no_diff_meta = _build_tool_call_meta(
-        tmp_path,
-        "w-skip",
-        "Write",
-        {"file_path": str(target), "content": "new\n"},
-        capture_diff=False,
-    )
     assert no_diff_meta.diff is None
 

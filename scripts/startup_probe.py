@@ -386,11 +386,26 @@ def budget_to_json(b: StartupBudget) -> dict[str, object]:
     return out
 
 
-def warm_bytecode(root: Path = REPO_ROOT) -> None:
-    """Pre-compile src/penna bytecode so tracemalloc measures import RAM instead of cold AST compilation."""
+def warm_bytecode(root: Path = REPO_ROOT, specs: tuple[ProbeSpec, ...] = ()) -> None:
+    """Pre-compile src/penna and probe dependency bytecode so tracemalloc excludes cold AST compilation."""
     pkg_dir = root / "src" / "penna"
     if pkg_dir.is_dir():
         compileall.compile_dir(pkg_dir, quiet=1)
+    if not specs:
+        return
+    warmup_code = "\n".join(spec.eval_code for spec in specs)
+    proc = subprocess.run(
+        [sys.executable, "-c", warmup_code],
+        cwd=str(root),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"startup probe bytecode warmup failed (rc={proc.returncode}): {proc.stderr.strip()}"
+        )
 
 
 def measure_deterministic(
@@ -626,7 +641,7 @@ def run_startup_checks(
             raise ValueError(f"unknown probe id: {pid!r}")
         specs.append(spec)
 
-    warm_bytecode(root)
+    warm_bytecode(root, tuple(specs))
 
     with ThreadPoolExecutor(max_workers=min(4, max(1, len(specs)))) as pool:
         futs = [
@@ -721,7 +736,7 @@ def main(argv: list[str] | None = None) -> int:
     baseline = load_baseline(baseline_path)
 
     if args.init_baseline:
-        warm_bytecode(root)
+        warm_bytecode(root, DEFAULT_PROBES)
         with ThreadPoolExecutor(max_workers=4) as pool:
             dets = list(pool.map(lambda s: measure_deterministic(s, root=root), DEFAULT_PROBES))
         timings = measure_timings(DEFAULT_PROBES, root=root, runs=args.runs)
@@ -745,7 +760,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     if args.tighten:
-        warm_bytecode(root)
+        warm_bytecode(root, DEFAULT_PROBES)
         with ThreadPoolExecutor(max_workers=4) as pool:
             dets = list(pool.map(lambda s: measure_deterministic(s, root=root), DEFAULT_PROBES))
         timings = measure_timings(DEFAULT_PROBES, root=root, runs=args.runs)
