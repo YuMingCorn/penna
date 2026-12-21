@@ -26,7 +26,14 @@ from penna.cli.keymap import (
     SCREEN_ACTION_SHORTCUTS,
 )
 from penna.cli.panels import agent as agent_panel_mod
-from penna.cli.panels.activity import ActivityItem, ActivityPanel
+from penna.cli.panels.activity import (
+    HINT_LIST,
+    HINT_LIST_NARROW,
+    STATUS_FILTER_LABELS,
+    STATUS_FILTER_ORDER,
+    ActivityItem,
+    ActivityPanel,
+)
 from penna.cli.panels.agent import DONE_FADE_S, HEIGHT_HOLD_S, FooterHysteresis
 from penna.cli.render import (
     STOP_LABELS,
@@ -44,6 +51,7 @@ from penna.runtime.subagent.registry import (
     DONE_VISIBLE_S,
     FAILED,
     MAIN,
+    QUEUED,
     RUNNING,
     STOPPED,
     AgentRegistry,
@@ -1189,3 +1197,103 @@ def test_activity_panel_named_agents_tab_switch_and_render():
     assert "沒有具名代理定義" in _flat_text(plain_panel.render(80, 16))
     plain_panel.handle("escape")
     assert plain_panel.closed is True
+
+
+def test_activity_panel_status_filter_cycling_and_cursor_preservation():
+    assert STATUS_FILTER_ORDER == ("all", "active", "done", "failed")
+    assert "f 篩選" in HINT_LIST
+    assert "f 篩選" in HINT_LIST_NARROW
+
+    items = [
+        ActivityItem(id="run1", kind="agent", title="Runner", status=RUNNING, activity="思考中"),
+        ActivityItem(id="q1", kind="agent", title="Queued", status=QUEUED, blocked_reason="waiting_slot"),
+        ActivityItem(id="ok1", kind="shell", title="Build", status=DONE, exit_code=0),
+        ActivityItem(id="err1", kind="shell", title="Test", status=FAILED, exit_code=1),
+        ActivityItem(id="stop1", kind="agent", title="Stopped", status=STOPPED, stop_reason="cancelled"),
+    ]
+    panel = ActivityPanel(fetch_items=lambda: list(items), refresh_interval_s=0.0)
+
+    # Initial state: all items visible, header shows filter state and hint.
+    assert panel.status_filter == "all"
+    assert [it.id for it in panel.items] == ["run1", "q1", "ok1", "err1", "stop1"]
+    all_text = _flat_text(panel.render(110, 20))
+    assert "[活動 5]" in all_text
+    assert "2 執行中" in all_text
+    assert "篩選：全部 [f]" in all_text
+    assert "f 篩選" in all_text
+
+    # Move cursor to q1 (active); cycling all -> active keeps cursor on q1!
+    panel.insert("j")
+    assert panel.selected_item().id == "q1"  # type: ignore[union-attr]
+    panel.insert("f")
+    assert panel.status_filter == "active"
+    assert [it.id for it in panel.items] == ["run1", "q1"]
+    assert panel.selected_item().id == "q1"  # type: ignore[union-attr]
+    active_text = _flat_text(panel.render(110, 20))
+    assert "[活動 5]" in active_text
+    assert "2 執行中" in active_text
+    assert "篩選：執行中 (2/5) [f]" in active_text
+
+    # active -> done: q1 not in done, cursor clamps cleanly to ok1.
+    panel.insert("f")
+    assert panel.status_filter == "done"
+    assert [it.id for it in panel.items] == ["ok1"]
+    assert panel.cursor == 0
+    assert panel.selected_item().id == "ok1"  # type: ignore[union-attr]
+    assert "篩選：成功 (1/5) [f]" in _flat_text(panel.render(110, 20))
+
+    # done -> failed: includes both FAILED and STOPPED items.
+    panel.insert("f")
+    assert panel.status_filter == "failed"
+    assert [it.id for it in panel.items] == ["err1", "stop1"]
+    assert panel.selected_item().id == "err1"  # type: ignore[union-attr]
+    assert "篩選：失敗 (2/5) [f]" in _flat_text(panel.render(110, 20))
+
+    # Move cursor to stop1, refresh preserves filter & cursor on stop1.
+    panel.insert("j")
+    assert panel.selected_item().id == "stop1"  # type: ignore[union-attr]
+    items.append(ActivityItem(id="err2", kind="shell", title="Lint", status=FAILED, exit_code=2))
+    panel.refresh()
+    assert panel.status_filter == "failed"
+    assert [it.id for it in panel.items] == ["err1", "stop1", "err2"]
+    assert panel.selected_item().id == "stop1"  # type: ignore[union-attr]
+
+    # f is ignored in detail subview and on agents tab.
+    panel.handle("enter")
+    assert panel.subview == "detail"
+    panel.insert("f")
+    assert panel.status_filter == "failed"
+    panel.handle("escape")
+    assert panel.subview == "list"
+
+    panel.handle("tab")
+    assert panel.tab == "agents"
+    panel.insert("f")
+    assert panel.status_filter == "failed"
+    panel.handle("tab")
+    assert panel.tab == "activity"
+
+    # failed -> all restores full list and keeps cursor on stop1.
+    panel.insert("f")
+    assert panel.status_filter == "all"
+    assert len(panel.items) == 6
+    assert panel.selected_item().id == "stop1"  # type: ignore[union-attr]
+
+
+def test_activity_panel_empty_filter_message():
+    items = [ActivityItem(id="run1", kind="agent", title="Runner", status=RUNNING)]
+    panel = ActivityPanel(fetch_items=lambda: list(items), refresh_interval_s=0.0)
+
+    # all -> active (1 item) -> done (0 matching items, raw list non-empty)
+    panel.insert("f")
+    panel.insert("f")
+    assert panel.status_filter == "done"
+    assert panel.items == []
+    assert panel.selected_item() is None
+
+    rendered = _flat_text(panel.render(100, 16))
+    expected_label = STATUS_FILTER_LABELS["done"]
+    assert f"目前篩選「{expected_label}」沒有符合的項目（按 f 切換篩選）" in rendered
+    assert "目前沒有背景子代理、背景 Shell 或系統活動" not in rendered
+    assert "[活動 1]" in rendered
+    assert "1 執行中" in rendered

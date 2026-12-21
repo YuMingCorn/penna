@@ -2,7 +2,7 @@
 
 資料來源只有三處：派出時 start()、子 agent 每個事件 observe()、結束時 finish()。
 tokens 不複製，直接讀子 agent 的 UsageTracker，所以數字永遠和帳本一致。
-snapshot 是純函式（now 由呼叫端傳入），隱藏規則（完成 30 秒後消失、失敗留到清除）都在這裡。"""
+snapshot 是純函式（now 由呼叫端傳入），隱藏規則（長任務完成／停止／失敗 10 秒後淡出；短促系統活動完成／停止 3 秒後淡出、失敗留到清除）都在這裡。"""
 from __future__ import annotations
 
 import time

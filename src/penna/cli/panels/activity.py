@@ -44,8 +44,17 @@ OK, WARN, ERROR, MONITOR_COLOR, AGENT_COLOR = (
     "fg:#f472b6",
 )
 
-HINT_LIST = "Tab/←/→ 切換分頁 · ↑/↓/j/k 選擇 · Enter 詳情 · u 解除監看 · x 停止 · r 更新 · Esc/q 關閉"
-HINT_LIST_NARROW = "Tab/←→ 分頁 · ↑↓/jk 選 · Enter 詳情 · x 停 · Esc/q 關"
+StatusFilter = Literal["all", "active", "done", "failed"]
+STATUS_FILTER_ORDER: tuple[StatusFilter, ...] = ("all", "active", "done", "failed")
+STATUS_FILTER_LABELS: dict[StatusFilter, str] = {
+    "all": "全部",
+    "active": "執行中",
+    "done": "成功",
+    "failed": "失敗",
+}
+
+HINT_LIST = "Tab/←/→ 切換分頁 · ↑/↓/j/k 選擇 · Enter 詳情 · f 篩選 · u 解除監看 · x 停止 · r 更新 · Esc/q 關閉"
+HINT_LIST_NARROW = "Tab/←→ 分頁 · ↑↓/jk 選 · Enter 詳情 · f 篩選 · x 停 · Esc/q 關"
 HINT_AGENTS = "Tab/←/→ 切換分頁 · ↑/↓/j/k 選擇 · g/G 首尾 · r 更新 · Esc/q 關閉"
 HINT_AGENTS_NARROW = "Tab/←→ 分頁 · ↑↓/jk 選 · r 更新 · Esc/q 關"
 HINT_DETAIL = "↑/↓/j/k 捲動 · ←/→ 切換項目 · o/Ctrl+O 展開/收合 · g/G 首尾 · u 解除監看 · x 停止 · Esc/q 回清單"
@@ -214,6 +223,16 @@ def _item_label(item: ActivityItem) -> str:
     return item.title or item.id
 
 
+def _matches_filter(item: ActivityItem, status_filter: StatusFilter) -> bool:
+    if status_filter == "all":
+        return True
+    if status_filter == "active":
+        return item.status in ACTIVE_STATUSES
+    if status_filter == "done":
+        return item.status == DONE
+    return item.status in (FAILED, STOPPED)
+
+
 def _item_summary(item: ActivityItem) -> str:
     parts: list[str] = []
     if item.model and item.kind == "agent":
@@ -264,11 +283,13 @@ class ActivityPanel:
         self.closed = False
         self.redraw: Callable[[], None] = lambda: None
 
+        self._all_items: list[ActivityItem] = []
         self.items: list[ActivityItem] = []
         self.named_agents: list[Any] = []
         self.cursor = 0
         self.agent_cursor = 0
         self.tab: Literal["activity", "agents"] = "activity"
+        self.status_filter: StatusFilter = "all"
         self.subview: Literal["list", "detail"] = "list"
         self.confirm_stop: str | None = None
         self.message: tuple[str, str] | None = None
@@ -304,7 +325,7 @@ class ActivityPanel:
             self.message = (ERROR, f"無法讀取背景活動清單：{exc}")
             return
         prev_id = self._selected_id
-        self.items = [
+        self._all_items = [
             coerce_activity_item(raw)
             for raw in raw_items
             if str(getattr(raw, "id", getattr(raw, "name", "")) or "") != MAIN
@@ -320,6 +341,10 @@ class ActivityPanel:
                 self.agent_cursor = min(self.agent_cursor, len(self.named_agents) - 1)
             else:
                 self.agent_cursor = 0
+        self._apply_filter(prev_id=prev_id)
+
+    def _apply_filter(self, *, prev_id: str | None) -> None:
+        self.items = [it for it in self._all_items if _matches_filter(it, self.status_filter)]
         if not self.items:
             self.cursor = 0
             self._selected_id = None
@@ -337,6 +362,13 @@ class ActivityPanel:
         else:
             self.cursor = min(self.cursor, len(self.items) - 1)
         self._selected_id = self.items[self.cursor].id
+
+    def _cycle_filter(self) -> None:
+        idx = STATUS_FILTER_ORDER.index(self.status_filter)
+        self.status_filter = STATUS_FILTER_ORDER[(idx + 1) % len(STATUS_FILTER_ORDER)]
+        self._apply_filter(prev_id=self._selected_id)
+        label = STATUS_FILTER_LABELS[self.status_filter]
+        self.message = (MUTED, f"篩選：{label}（{len(self.items)}/{len(self._all_items)}）")
 
     def _maybe_refresh(self) -> None:
         if self._refresh_interval_s <= 0:
@@ -453,6 +485,8 @@ class ActivityPanel:
             self.handle("left")
         elif self.subview == "list" and text == "l":
             self.handle("right")
+        elif self.subview == "list" and self.tab == "activity" and text == "f":
+            self._cycle_filter()
         elif text == "r":
             self.refresh()
             self.message = (MUTED, "已重新整理具名代理清單" if self.tab == "agents" and self.subview == "list" else "已重新整理背景活動")
@@ -591,7 +625,7 @@ class ActivityPanel:
         body_h = max(3, height - 3)
         self._detail_page = max(1, body_h - 2)
 
-        running_n = sum(1 for it in self.items if it.status in ACTIVE_STATUSES)
+        running_n = sum(1 for it in self._all_items if it.status in ACTIVE_STATUSES)
         if self.subview == "detail" and self.items:
             view_note = f"詳情 {self.cursor + 1}/{len(self.items)}"
         else:
@@ -603,13 +637,19 @@ class ActivityPanel:
                 slot_note = f" · slots {active_bg}/{max_bg}"
             except Exception:  # noqa: BLE001
                 slot_note = ""
+        filter_label = STATUS_FILTER_LABELS[self.status_filter]
+        filter_note = (
+            f" · 篩選：{filter_label} ({len(self.items)}/{len(self._all_items)}) [f]"
+            if self.status_filter != "all"
+            else f" · 篩選：{filter_label} [f]"
+        )
         count_note = (
-            f" · {running_n} 執行中{slot_note} · {view_note}"
+            f" · {running_n} 執行中{slot_note}{filter_note} · {view_note}"
             if self.tab == "activity"
             else f" · {len(self.named_agents)} 個定義"
         )
         title = render_tab_bar(
-            [("activity", f"活動 {len(self.items)}"), ("agents", f"具名代理 {len(self.named_agents)}")],
+            [("activity", f"活動 {len(self._all_items)}"), ("agents", f"具名代理 {len(self.named_agents)}")],
             self.tab,
             prefix=" 背景活動檢視 ",
             suffix=[(DIM, count_note)],
@@ -649,7 +689,11 @@ class ActivityPanel:
         out: list[Fragments] = [clip([(DIM, header_str)], width)]
         rows_h = max(1, height - 1)
         if not self.items:
-            out.append([(MUTED, "  （目前沒有背景子代理、背景 Shell 或系統活動）")])
+            if self._all_items:
+                label = STATUS_FILTER_LABELS[self.status_filter]
+                out.append([(MUTED, f"  目前篩選「{label}」沒有符合的項目（按 f 切換篩選）")])
+            else:
+                out.append([(MUTED, "  （目前沒有背景子代理、背景 Shell 或系統活動）")])
             out += [[] for _ in range(height - len(out))]
             return out
 

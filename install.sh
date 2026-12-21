@@ -40,14 +40,23 @@ else
 fi
 
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+STAGED=""
+trap 'rm -rf "$TMP_DIR"; [ -z "$STAGED" ] || rm -f "$STAGED"' EXIT
 
 echo "Downloading $URL ..."
-curl -fsSL "$URL" -o "$TMP_DIR/$ASSET"
+if ! curl -fsSL --retry 3 --retry-delay 2 "$URL" -o "$TMP_DIR/$ASSET"; then
+  echo "Failed to download $URL after retries." >&2
+  echo "Check your network connection or proxy settings (HTTP_PROXY / HTTPS_PROXY), or install via:" >&2
+  echo "  uv tool install git+https://github.com/$REPO.git" >&2
+  exit 1
+fi
 tar -xzf "$TMP_DIR/$ASSET" -C "$TMP_DIR"
 
 mkdir -p "$INSTALL_DIR"
-install -m 755 "$TMP_DIR/penna" "$INSTALL_DIR/penna"
+STAGED="$INSTALL_DIR/penna.new"
+install -m 755 "$TMP_DIR/penna" "$STAGED"
+mv -f "$STAGED" "$INSTALL_DIR/penna"
+STAGED=""
 
 echo "Installed penna to $INSTALL_DIR/penna"
 case ":$PATH:" in
