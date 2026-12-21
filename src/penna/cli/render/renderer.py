@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -82,6 +82,77 @@ def format_model_retry(e: ev.ModelRetry) -> str:
     return " · ".join(parts)
 
 
+_TASK_TOOLS = frozenset({"TaskCreate", "TaskUpdate", "TaskList", "TaskGet"})
+
+
+@dataclass(frozen=True, slots=True)
+class _TaskVisual:
+    icon: str
+    style: str
+
+
+_DEFAULT_TASK_VISUAL = _TaskVisual("?", "#94a3b8")
+_TASK_VISUALS: dict[str, _TaskVisual] = {
+    "pending": _TaskVisual("☐", "#94a3b8"),
+    "in_progress": _TaskVisual("◼", "#c084fc"),
+    "completed": _TaskVisual("✓", "#34d399"),
+    "blocked": _TaskVisual("⊘", "#fbbf24"),
+    "cancelled": _TaskVisual("×", "#64748b"),
+    "needs_attention": _TaskVisual("!", "#fbbf24"),
+}
+
+
+@dataclass(frozen=True, slots=True)
+class _TaskEntry:
+    task_id: str
+    subject: str
+    status: str
+    owner: str
+    created: bool
+
+
+@dataclass(slots=True)
+class _TaskBatch:
+    card_id: str | None
+    agent: str
+    entries: dict[str, _TaskEntry] = field(default_factory=dict)
+
+    def add(self, e: ev.TaskChanged) -> None:
+        prev = self.entries.get(e.task_id)
+        if prev is None:
+            self.entries[e.task_id] = _TaskEntry(
+                task_id=e.task_id,
+                subject=e.subject,
+                status=e.status,
+                owner=e.owner,
+                created=(e.action == "created"),
+            )
+            return
+        self.entries[e.task_id] = _TaskEntry(
+            task_id=e.task_id,
+            subject=e.subject or prev.subject,
+            status=e.status,
+            owner=e.owner,
+            created=prev.created or (e.action == "created"),
+        )
+
+
+def _short_task_subject(subject: str, limit: int = 24) -> str:
+    clean = " ".join(subject.split())
+    return clean if len(clean) <= limit else clean[: limit - 1] + "…"
+
+
+def _format_id_range(entries: list[_TaskEntry], dash: str) -> str:
+    if entries and all(item.task_id.isdigit() for item in entries):
+        nums = sorted(int(item.task_id) for item in entries)
+        if nums == list(range(nums[0], nums[0] + len(nums))):
+            return f"（#{nums[0]}{dash}#{nums[-1]}）"
+        shown = ", ".join(f"#{n}" for n in nums[:3])
+        return f"（{shown}{'…' if len(nums) > 3 else ''}）"
+    shown = ", ".join(f"#{item.task_id}" for item in entries[:3])
+    return f"（{shown}{'…' if len(entries) > 3 else ''}）"
+
+
 def _doing(state: AppState, label: str, now: float, *, retry_until: float | None = None) -> AppState:
     """now 來自 Renderer._clock()：和 request_started、RunningTool.started 用同一個時鐘。"""
     if (state.activity is not None and state.activity.label == label
@@ -131,6 +202,7 @@ class Renderer:
         self.agent_log_fn: Callable[[str], list[str]] | None = None   # 登記表的逐字稿：背景 agent 沒有轉送工具卡時展開用
         self.agent_timeline_fn: Callable[[str], TimelineSnapshot | None] | None = None
         self._agent_spill_cache: dict[tuple[str, str, int], str] = {}
+        self._task_batch: _TaskBatch | None = None
         self.on_event = on_event
         self.ui_store = ui_store if ui_store is not None else AppStateStore()
         self._kind: str | None = None
@@ -249,6 +321,7 @@ class Renderer:
 
     def _line(self, text: str, style: str = "") -> None:
         self._last_read_card_id = None
+        self._reset_task_batch()
         self.end_stream()
         self.console.print(Text(safe(self.console, text), style=style), soft_wrap=True)
 
@@ -418,6 +491,7 @@ class Renderer:
         self._child_calls.clear()
         self._inline_meta_by_call_id.clear()
         self._agent_spill_cache.clear()
+        self._task_batch = None
         self._kind = None
         self._thinking_chars = 0
         self._thinking_id = None
@@ -564,6 +638,7 @@ class Renderer:
 
     def _on_thinking_delta(self, e: ev.ThinkingDelta) -> None:
         self._last_read_card_id = None
+        self._reset_task_batch()
         if self._kind != "thinking":
             self.end_stream()
             self._kind = "thinking"
@@ -601,6 +676,7 @@ class Renderer:
 
     def _on_text_delta(self, e: ev.TextDelta) -> None:
         self._last_read_card_id = None
+        self._reset_task_batch()
         if self._kind != "text":
             self.end_stream()
             self._kind = "text"
@@ -610,6 +686,8 @@ class Renderer:
     def _on_tool_call(self, e: ev.ToolCall) -> None:
         if self._child_call(e):
             return
+        if e.name not in _TASK_TOOLS:
+            self._reset_task_batch()
         self.end_stream()
         started = self._clock()
         tool = RunningTool(e.id, e.name, e.agent, started=started)
@@ -680,6 +758,8 @@ class Renderer:
             self._set_card(replace(card, state=state, content=content, is_diff=is_diff, progress="",
                                    duration_s=e.duration_s, spill_path=spill_path))
         else:
+            if e.name not in _TASK_TOOLS:
+                self._reset_task_batch()
             self.end_stream()
             tool_meta = self._inline_meta_by_call_id.pop(e.tool_call_id, None)
             spill_path = self.maybe_spill(f"{self._prefix(e.agent)}{e.name}", content, is_diff)
@@ -818,31 +898,90 @@ class Renderer:
         elif e.additional_context:
             self._line(f"· {who} 加入上下文（{len(e.additional_context)} 字）", "dim")
 
+    def _render_task_batch(self, batch: _TaskBatch) -> Text:
+        entries = list(batch.entries.values())
+        con = self.console
+        line = Text()
+        line.append(safe(con, f"{self._g('·')} {self._prefix(batch.agent)}Tasks · "), style="dim")
+        if len(entries) == 1:
+            item = entries[0]
+            owner = f"（{item.owner}）" if item.owner and item.status == "in_progress" else ""
+            if item.created and item.status == "pending":
+                line.append(safe(con, f"新增任務 + #{item.task_id} {item.subject}"), style="#94a3b8")
+            else:
+                vis = _TASK_VISUALS.get(item.status, _DEFAULT_TASK_VISUAL)
+                icon = self._g(vis.icon)
+                line.append(safe(con, f"{icon} #{item.task_id} {item.subject}{owner}"), style=vis.style)
+            return line
+
+        if all(item.created and item.status == "pending" for item in entries):
+            range_label = _format_id_range(entries, self._g("–"))
+            line.append(safe(con, f"新增 {len(entries)} 項{range_label}"), style="#94a3b8")
+            return line
+
+        if len(entries) == 2 and {entries[0].status, entries[1].status} == {"completed", "in_progress"}:
+            done_item, active_item = (
+                (entries[0], entries[1]) if entries[0].status == "completed" else (entries[1], entries[0])
+            )
+            done_vis = _TASK_VISUALS["completed"]
+            active_vis = _TASK_VISUALS["in_progress"]
+            owner = f"（{active_item.owner}）" if active_item.owner else ""
+            line.append(
+                safe(con, f"{self._g(done_vis.icon)} #{done_item.task_id} {_short_task_subject(done_item.subject)}"),
+                style=done_vis.style,
+            )
+            line.append(safe(con, f" {self._g('→')} "), style="dim")
+            line.append(
+                safe(con, f"{self._g(active_vis.icon)} #{active_item.task_id} {_short_task_subject(active_item.subject)}{owner}"),
+                style=active_vis.style,
+            )
+            return line
+
+        for idx, item in enumerate(entries[:3]):
+            if idx:
+                line.append(safe(con, " · "), style="dim")
+            if item.created and item.status == "pending":
+                line.append(safe(con, f"+ #{item.task_id} {_short_task_subject(item.subject, 18)}"), style="#94a3b8")
+            else:
+                vis = _TASK_VISUALS.get(item.status, _DEFAULT_TASK_VISUAL)
+                line.append(
+                    safe(con, f"{self._g(vis.icon)} #{item.task_id} {_short_task_subject(item.subject, 18)}"),
+                    style=vis.style,
+                )
+        if len(entries) > 3:
+            line.append(safe(con, f" +{len(entries) - 3}"), style="dim")
+        return line
+
+    def _reset_task_batch(self) -> None:
+        batch = self._task_batch
+        if batch is None:
+            return
+        self._task_batch = None
+        if batch.card_id is None and batch.entries:
+            self.end_stream()
+            self.console.print(self._render_task_batch(batch), soft_wrap=True)
+
     def _on_task_changed(self, e: ev.TaskChanged) -> None:
-        icon = self._g({
-            "pending": "○",
-            "in_progress": "✱",
-            "completed": "✓",
-            "blocked": "⊘",
-            "cancelled": "×",
-            "needs_attention": "!",
-        }.get(e.status, "?"))
-        verb = "新增任務" if e.action == "created" else "任務"
-        owner = f"（{e.owner}）" if e.owner and e.status == "in_progress" else ""
-        task_style = {
-            "completed": "#34d399",
-            "in_progress": "#c084fc",
-            "blocked": "#fbbf24",
-            "cancelled": "#64748b",
-            "needs_attention": "#fbbf24",
-        }.get(e.status, "#94a3b8")
-        self._line(f"· {self._prefix(e.agent)}{verb} {icon} #{e.task_id} {e.subject}{owner}", task_style)
+        self.end_stream()
+        batch = self._task_batch
+        if batch is None or batch.agent != e.agent:
+            self._reset_task_batch()
+            card_id: str | None = None
+            if self.card_sink is not None:
+                self._card_seq += 1
+                card_id = f"task{self._card_seq}"
+            batch = _TaskBatch(card_id=card_id, agent=e.agent)
+            self._task_batch = batch
+        batch.add(e)
+        if batch.card_id is not None and self.card_sink is not None:
+            self.card_sink(batch.card_id, self._render_task_batch(batch))
         if self.console.is_terminal:
             self.print_status(inline=True)
 
     def _on_subagent_spawned(self, e: ev.SubagentSpawned) -> None:
         if self.card_sink is not None:
             self._last_read_card_id = None
+            self._reset_task_batch()
             self.end_stream()
             existing_id = self._card_id_by_call_id.get(e.tool_call_id) if e.tool_call_id else None
             if existing_id is not None:
@@ -925,6 +1064,7 @@ class Renderer:
     def _on_notice(self, e: ev.Notice) -> None:
         if is_diagnostic_warning(e.text):
             self._last_read_card_id = None
+            self._reset_task_batch()
             self.end_stream()
             self.console.print(diagnostic_warning(e.text, console=self.console), soft_wrap=True)
         else:
@@ -932,9 +1072,11 @@ class Renderer:
 
     def _on_turn_start(self, _e: ev.TurnStart) -> None:
         self._last_read_card_id = None
+        self._reset_task_batch()
         self.ui_store.update(lambda s: _doing(s, "處理中", self._clock()))
 
     def _on_turn_end(self, e: ev.TurnEnd) -> None:
+        self._reset_task_batch()
         if self.show_turn_telemetry:
             bits = []
             if e.prompt_tokens or e.completion_tokens:
@@ -956,12 +1098,14 @@ class Renderer:
 
     def _on_error(self, e: ev.Error) -> None:
         self._last_read_card_id = None
+        self._reset_task_batch()
         self.end_stream()
         self._line(f"✗ {e.message}", "bold red")
         self._line("· 已保留已收到的內容與輸入草稿，可直接重送或輸入新指示", "dim")
 
     def _on_done(self, e: ev.Done) -> None:
         self._last_read_card_id = None
+        self._reset_task_batch()
         self.end_stream()
         self.ui_store.update(idle)
         self._cancel_running_cards()
