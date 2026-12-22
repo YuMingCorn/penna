@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from penna.runtime.agent.agent import Agent
     from penna.sandbox.sandbox import SandboxPolicy
     from penna.tools.files.images import ImageAttachment
+    from penna.tools.remote.backend import RemoteWorkspace
 
 _Args = TypeVar("_Args")
 _Ctx = TypeVar("_Ctx")
@@ -67,6 +68,8 @@ class ToolContext:
     max_background_jobs: int = field(default_factory=lambda: int_constant("MAX_BACKGROUND_JOBS"))
     on_progress: Callable[[str, float | None], None] | None = None   # 由 executor 接上，送出 ToolProgress 事件
     sandbox_policy: SandboxPolicy | None = None
+    remote: RemoteWorkspace | None = None
+    remote_mtimes: dict[str, float] = field(default_factory=dict)
 
     def report_progress(self, message: str, percent: float | None = None) -> None:
         """報告執行中的進度（例如已讀了多少輸出）。沒有接收者時什麼都不做。"""

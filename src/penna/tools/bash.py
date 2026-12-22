@@ -18,9 +18,12 @@ from penna.sandbox.sandbox import (
     spawn_sandboxed_shell,
 )
 from penna.tools.base import Tool, ToolContext, ToolOutput, obj
+from penna.tools.remote.transport import RemoteConnectionError, RemoteRpcError
 from penna.utils.humanize import fmt_bytes
 from penna.utils.shell import (
+    MAX_STREAM_BYTES,
     PIPE_CLOSE_GRACE_S,
+    PROGRESS_STEP_BYTES,
     ProcessTree,
     collect,
     current_shell,
@@ -546,12 +549,18 @@ _LONG_SLEEP = re.compile(r"^\s*sleep\s+(\d+(?:\.\d+)?)")
 _LONG_SLEEP_SECONDS = 30
 _BACKGROUND_HINT = ("Hint: for a command that may run long, use run_in_background=true and check the job with "
                     "BashOutput(job_id=...) instead of waiting.")
+_REMOTE_BG_UNSUPPORTED = (
+    "Error: Background shell jobs are not supported on remote SSH targets in v1 (ADR 0011)."
+)
+_REMOTE_BG_MONITOR_UNSUPPORTED = (
+    "Error: Background shell jobs and monitor streams are not supported on remote SSH targets in v1 (ADR 0011)."
+)
 
 
 async def _bash(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
     out = await _run_bash(args, ctx)
     m = _LONG_SLEEP.match(str(args.get("command", "")))
-    if m and float(m.group(1)) > _LONG_SLEEP_SECONDS and not args.get("run_in_background"):
+    if m and float(m.group(1)) > _LONG_SLEEP_SECONDS and not args.get("run_in_background") and ctx.remote is None:
         out.content += (f"\n(Note: `sleep {m.group(1)}` blocks this call. To wait for something, start it with "
                         "run_in_background=true and poll it with BashOutput(job_id=...); you are also notified when "
                         "a background job finishes.)")
@@ -575,6 +584,8 @@ async def _start_job(command: str, ctx: ToolContext, monitor: Monitor | None = N
 
 
 async def _monitor(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
+    if ctx.remote is not None:
+        return ToolOutput(_REMOTE_BG_MONITOR_UNSUPPORTED, is_error=True)
     description = " ".join(str(args["description"]).split())
     timeout_ms = max(1000, min(int(args.get("timeout_ms") or MONITOR_DEFAULT_TIMEOUT_MS), MONITOR_MAX_TIMEOUT_MS))
     command = str(args.get("command") or "").strip()
@@ -615,8 +626,78 @@ async def _monitor(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
                       f"BashOutput(job_id=\"{job.id}\").")
 
 
+async def _run_bash_remote(command: str, timeout: int, ctx: ToolContext) -> ToolOutput:
+    remote = ctx.remote
+    if remote is None:
+        return ToolOutput("Error: remote workspace is not configured", is_error=True)
+    received = 0
+    reported = 0
+    last_report = 0.0
+
+    def _on_chunk(chunk: str) -> None:
+        nonlocal received, reported, last_report
+        received += len(chunk.encode("utf-8", errors="replace"))
+        now = time.monotonic()
+        if received - reported >= PROGRESS_STEP_BYTES or (received > reported and now - last_report >= 0.5):
+            reported = received
+            last_report = now
+            ctx.report_progress(f"已讀取 {fmt_bytes(received)}")
+
+    try:
+        res = await remote.run_bash(
+            command,
+            timeout=float(timeout),
+            max_stream_bytes=MAX_STREAM_BYTES,
+            on_chunk=_on_chunk,
+        )
+    except (RemoteConnectionError, RemoteRpcError) as err:
+        return ToolOutput(f"Error: {err}", is_error=True)
+
+    raw_output = res.output
+    nul_count = raw_output.count("\x00")
+    output = (raw_output.replace("\x00", "") if nul_count else raw_output).strip()
+    if res.timed_out:
+        if not output:
+            return ToolOutput(
+                f"Error: command timed out after {timeout}s and was killed. It printed no output before the timeout.",
+                is_error=True,
+                duration_s=res.duration_s,
+            )
+        return ToolOutput(
+            f"Error: command timed out after {timeout}s and was killed.\nOutput before the timeout:\n{output}",
+            is_error=True,
+            duration_s=res.duration_s,
+        )
+    text = output or (f"(binary output: stripped {nul_count} NUL byte(s))" if nul_count else "(no output)")
+    if res.output_truncated:
+        return ToolOutput(
+            f"[Output truncated: the command printed more than {fmt_bytes(res.bytes_read)}, so it "
+            "was stopped there. Only the start of that output is shown below. For a "
+            "large file or log, read only the part you need: head or tail, rg with a pattern, or "
+            f"the Read tool with offset and limit.]\n{text}",
+            duration_s=res.duration_s,
+        )
+    if res.exit_code is not None and res.exit_code != 0:
+        return ToolOutput(
+            f"[exit code {res.exit_code}]\n{text}",
+            is_error=True,
+            exit_code=res.exit_code,
+            duration_s=res.duration_s,
+        )
+    return ToolOutput(
+        text,
+        exit_code=res.exit_code if res.exit_code is not None else 0,
+        duration_s=res.duration_s,
+    )
+
+
 async def _run_bash(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
     command = args["command"]
+    if ctx.remote is not None:
+        if args.get("run_in_background"):
+            return ToolOutput(_REMOTE_BG_UNSUPPORTED, is_error=True)
+        timeout = max(1, min(int(args.get("timeout") or 120), int_constant("BASH_MAX_TIMEOUT")))
+        return await _run_bash_remote(str(command), timeout, ctx)
     policy = _effective_bash_policy(args, ctx)
     if args.get("run_in_background"):
         try:
@@ -657,11 +738,15 @@ async def _run_bash(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
     return ToolOutput(text, exit_code=0)
 
 
-async def _bash_output(args: dict[str, Any], ctx: ToolContext) -> str:
+async def _bash_output(args: dict[str, Any], ctx: ToolContext) -> str | ToolOutput:
+    if ctx.remote is not None:
+        return ToolOutput(_REMOTE_BG_MONITOR_UNSUPPORTED, is_error=True)
     return str(ctx.jobs.read(args["job_id"]))
 
 
-async def _kill_shell(args: dict[str, Any], ctx: ToolContext) -> str:
+async def _kill_shell(args: dict[str, Any], ctx: ToolContext) -> str | ToolOutput:
+    if ctx.remote is not None:
+        return ToolOutput(_REMOTE_BG_MONITOR_UNSUPPORTED, is_error=True)
     jid = str(args.get("job_id") or "").strip()
     if jid.startswith("task_"):
         return (f"Error: {jid} is a Background Subagent handle, not a Background Shell Job (bg_N). "
@@ -685,21 +770,42 @@ _MONITOR_DESCRIPTION = (
     "tail -f app.log | grep --line-buffered -E 'ERROR|Traceback|FAILED'.")
 
 
-def bash_tools() -> list[Tool]:
+def bash_tools(*, is_remote: bool = False, shell_label: str | None = None) -> list[Tool]:
     bash_max = int_constant("BASH_MAX_TIMEOUT")      # 工具逾時在建立工具時定下來，所以 BASH_MAX_TIMEOUT 是 restart_bound
     bash_tool_timeout = min(float_constant("MAX_TOOL_TIMEOUT"), bash_max + 2 * PIPE_CLOSE_GRACE_S + 30)
+    if is_remote:
+        active_shell = (shell_label or "").strip() or "bash"
+        bash_desc = (
+            "Run a shell command in the remote SSH workspace directory and return stdout+stderr. "
+            f"The remote POSIX shell is {active_shell}; use its syntax. "
+            "Reserve Bash for git, running tests, builds, scripts, and legitimate shell pipelines. "
+            "Do NOT use Bash for file search, directory listing, or file reading "
+            "(avoid grep, rg, find, cat, head, tail, sed -n, ls): "
+            "use Grep, Glob, and Read instead, and call them in parallel in the same turn when inspecting multiple files. "
+            "Background shell jobs (run_in_background) are disabled on remote SSH targets in v1; "
+            "commands run in the foreground and processes left running are stopped when the command ends."
+        )
+        bg_schema = {
+            "type": "boolean",
+            "description": "Disabled on remote SSH targets in v1.",
+        }
+    else:
+        bash_desc = (
+            f"Run a shell command in the workspace directory and return stdout+stderr. "
+            f"The shell is {current_shell().label}; use its syntax. "
+            "Reserve Bash for git, running tests, builds, scripts, and legitimate shell pipelines. "
+            "Do NOT use Bash for file search, directory listing, or file reading "
+            "(avoid grep, rg, find, cat, head, tail, sed -n, ls, Select-String, Get-ChildItem, Get-Content): "
+            "use Grep, Glob, and Read instead, and call them in parallel in the same turn when inspecting multiple files. "
+            "Set run_in_background=true for long-running commands (dev servers, long test suites); "
+            "processes a foreground command leaves running are stopped when it ends."
+        )
+        bg_schema = {"type": "boolean"}
     return [
-        Tool("Bash", f"Run a shell command in the workspace directory and return stdout+stderr. "
-                     f"The shell is {current_shell().label}; use its syntax. "
-                     "Reserve Bash for git, running tests, builds, scripts, and legitimate shell pipelines. "
-                     "Do NOT use Bash for file search, directory listing, or file reading "
-                     "(avoid grep, rg, find, cat, head, tail, sed -n, ls, Select-String, Get-ChildItem, Get-Content): "
-                     "use Grep, Glob, and Read instead, and call them in parallel in the same turn when inspecting multiple files. "
-                     "Set run_in_background=true for long-running commands (dev servers, long test suites); "
-                     "processes a foreground command leaves running are stopped when it ends.",
+        Tool("Bash", bash_desc,
              obj({"command": {"type": "string"},
                   "timeout": {"type": "integer", "description": f"Seconds before the command is killed (default 120, max {bash_max})."},
-                  "run_in_background": {"type": "boolean"},
+                  "run_in_background": bg_schema,
                   "unsandboxed": {"type": "boolean", "description": "Request execution outside the OS sandbox (always escalates for explicit approval)."}}, ["command"]),
              _bash, kind="bash", timeout_s=bash_tool_timeout),
         Tool("BashOutput", "Read new output (stdout and stderr) from a background job started with Bash "

@@ -2,13 +2,43 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Awaitable, Callable
 from functools import partial
+from typing import TypeVar
 
-from penna.tools.base import Tool, obj
-from penna.tools.base import async_handler as _async
-from penna.tools.files.edit import edit_file, validate_edit_args, write_file
-from penna.tools.files.read import read_file
-from penna.tools.files.search import GREP_MODES, glob_files, glob_target, grep_files
+from penna.tools.base import Tool, ToolContext, ToolOutput, obj
+from penna.tools.files.edit import (
+    edit_file,
+    edit_file_remote,
+    validate_edit_args,
+    write_file,
+    write_file_remote,
+)
+from penna.tools.files.read import read_file, read_file_remote
+from penna.tools.files.search import (
+    GREP_MODES,
+    glob_files,
+    glob_files_remote,
+    glob_target,
+    grep_files,
+    grep_files_remote,
+)
+
+_Res = TypeVar("_Res", str, ToolOutput, "str | ToolOutput")
+
+
+def _dispatch_file_tool(
+    local_fn: Callable[[dict[str, object], ToolContext], _Res],
+    remote_fn: Callable[[dict[str, object], ToolContext], Awaitable[_Res]],
+) -> Callable[[dict[str, object], ToolContext], Awaitable[_Res]]:
+    async def run(args: dict[str, object], ctx: ToolContext) -> _Res:
+        if ctx.remote is not None:
+            return await remote_fn(args, ctx)
+        return await asyncio.to_thread(local_fn, args, ctx)
+
+    setattr(run, "sync_fn", local_fn)
+    return run
 
 
 def file_tools(edit_reindent: bool = True) -> list[Tool]:
@@ -25,27 +55,33 @@ def file_tools(edit_reindent: bool = True) -> list[Tool]:
                   "offset": {"type": "integer", "description": "1-based line to start from."},
                   "limit": {"type": "integer", "description": "Max lines to return (default 2000)."}},
                  ["file_path"]),
-             _async(read_file), kind="read", read_only=True, path_arg="file_path", max_output_constant="READ_MAX_OUTPUT"),
+             _dispatch_file_tool(read_file, read_file_remote),
+             kind="read", read_only=True, path_arg="file_path", max_output_constant="READ_MAX_OUTPUT"),
         Tool("Write", "Create or overwrite a file with the given full content. "
                       "Set delete=true (omitting content) to delete an outdated memory topic file inside a configured memory directory.",
              obj({"file_path": {"type": "string"}, "content": {"type": "string"},
                   "delete": {"type": "boolean", "description": "Delete a memory topic file inside a configured memory directory."}},
                  ["file_path"]),
-             _async(write_file), kind="edit", path_arg="file_path"),
+             _dispatch_file_tool(write_file, write_file_remote),
+             kind="edit", path_arg="file_path"),
         Tool("Edit", ("Replace exact text in a file. old_string must appear exactly once unless replace_all is true. "
                       f"Tolerates CRLF/LF, trailing-whitespace and curly-versus-straight quote differences{reindent_note}. "
                       "Read the file first."),
              obj({"file_path": {"type": "string"}, "old_string": {"type": "string"},
                   "new_string": {"type": "string"}, "replace_all": {"type": "boolean"}},
                  ["file_path", "old_string", "new_string"]),
-             _async(partial(edit_file, reindent=edit_reindent)), kind="edit", path_arg="file_path",
-             validate_args=validate_edit_args),
+             _dispatch_file_tool(
+                 partial(edit_file, reindent=edit_reindent),
+                 partial(edit_file_remote, reindent=edit_reindent),
+             ),
+             kind="edit", path_arg="file_path", validate_args=validate_edit_args),
         Tool("Glob", ('Find files by glob pattern (e.g. "**/*.py"), newest first. Skips .git, .venv, '
                       "node_modules, caches and directories named in .gitignore unless path points inside one. "
                       "Skips .env and .env.* files (templates such as .env.example are listed)."),
              obj({"pattern": {"type": "string"}, "path": {"type": "string", "description": "Directory to search."}},
                  ["pattern"]),
-             _async(glob_files), kind="read", read_only=True, path_arg="path", target_path_fn=glob_target),
+             _dispatch_file_tool(glob_files, glob_files_remote),
+             kind="read", read_only=True, path_arg="path", target_path_fn=glob_target),
         Tool("Grep", ("Search file contents with a regular expression (ripgrep syntax). Skips hidden, ignored "
                       "and binary files, and never searches .env and .env.* files inside a directory; "
                       "to search one, set path to that file (the user is asked first)."),
@@ -62,5 +98,6 @@ def file_tools(edit_reindent: bool = True) -> list[Tool]:
                                                                "results together with head_limit."},
                   "files_only": {"type": "boolean", "description": "Same as output_mode=files_with_matches."}},
                  ["pattern"]),
-             _async(grep_files), kind="read", read_only=True, path_arg="path"),
+             _dispatch_file_tool(grep_files, grep_files_remote),
+             kind="read", read_only=True, path_arg="path"),
     ]

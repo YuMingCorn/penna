@@ -311,6 +311,8 @@ def format_symbols(symbols: list[Symbol]) -> str:
 
 
 def _symbol_outline(args: dict[str, Any], ctx: ToolContext) -> str:
+    if ctx.remote is not None:
+        return "Error: SymbolOutline is not supported on remote SSH targets in v1 (ADR 0011)."
     p = resolve_path(ctx.workdir, args["file_path"])
     if not p.exists():
         return f"Error: file not found: {args['file_path']}"
@@ -340,6 +342,8 @@ def _walk_source_files(base: Path, denied: Callable[[Path], bool] | None = None)
 
 
 def _repo_map(args: dict[str, Any], ctx: ToolContext) -> str:
+    if ctx.remote is not None:
+        return "Error: RepoMap is not supported on remote SSH targets in v1 (ADR 0011)."
     base = resolve_path(ctx.workdir, args.get("path") or ".")
     max_files = max(1, int(args.get("max_files") or 50))
     max_chars = max(200, int(args.get("max_chars") or 12_000))

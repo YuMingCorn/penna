@@ -328,6 +328,7 @@ class AgentScope:
     steer: SteerFn | None = policy(Inherit.RESET, default=None)
     steer_return: Callable[[list[str]], None] | None = policy(Inherit.RESET, default=None)
     read_mtimes: dict[Path, float] = policy(Inherit.DERIVE, default_factory=dict)
+    remote_mtimes: dict[str, float] = policy(Inherit.DERIVE, default_factory=dict)
     injected_memories: set[tuple[str, str]] = policy(Inherit.DERIVE, default_factory=set)
     include_skills: bool = policy(Inherit.DERIVE, default=True)
     include_memory: bool = policy(Inherit.DERIVE, default=True)
@@ -403,6 +404,7 @@ SCOPE_DERIVATIONS: Mapping[str, Derivation] = MappingProxyType({
     "system_prompt_extra": lambda parent, spec: spec.system_prompt_extra,
     "ask_user": lambda parent, spec: parent.scope.ask_user if spec.can_ask else None,
     "read_mtimes": lambda parent, spec: {},
+    "remote_mtimes": lambda _p, _s: {},
     "injected_memories": lambda parent, spec: set(),
     "include_skills": lambda parent, spec: spec.include_skills,
     "include_memory": lambda parent, spec: spec.include_memory,

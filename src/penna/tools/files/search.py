@@ -3,11 +3,12 @@ from __future__ import annotations
 import fnmatch
 import functools
 import os
+import posixpath
 import re
 import shutil
 import stat
 import subprocess
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -20,7 +21,13 @@ from penna.tools.base import (
     validate_path_input,
 )
 from penna.tools.base import rel_path as _rel
+from penna.tools.remote.transport import RemoteConnectionError, RemoteRpcError
 from penna.utils.documents import MAX_TEXT_FILE_BYTES, looks_binary
+from penna.utils.remote import (
+    normalize_remote_posix,
+    remote_rel_path,
+    validate_remote_posix_input,
+)
 
 PRUNE_DIRS = frozenset({".git", ".hg", ".svn", ".bzr", ".jj", ".sl", ".venv", "venv", "node_modules", "__pycache__", ".mypy_cache",
                         ".pytest_cache", ".ruff_cache", ".tox", ".hypothesis", ".idea", ".eggs"})
@@ -544,6 +551,237 @@ def grep_files(args: dict[str, Any], ctx: ToolContext) -> str:
         return f"(no more matches: offset={skip} is past the last of {total} output lines)"
     page = lines[skip:] if limit is None else lines[skip:skip + limit]
     rest = total - skip - len(page)
+    if rest > 0:
+        page = [*page, f"... ({rest} more matches; continue with offset={skip + len(page)})"]
+    return "\n".join(page)
+
+
+def denied_reads_remote(ctx: ToolContext) -> Callable[[str], bool] | None:
+    """Return remote POSIX read-deny filter when attached to an Agent."""
+    agent = ctx.agent
+    return None if agent is None else agent.services.permissions.read_deny_filter_remote(agent.check_scope())
+
+
+def _int_search_arg(args: Mapping[str, object], key: str, default: int) -> int:
+    val = args.get(key)
+    if val is None or isinstance(val, bool):
+        return default
+    if isinstance(val, int):
+        return val
+    if isinstance(val, (float, str)):
+        return int(val)
+    return default
+
+
+def _extract_remote_grep_file(
+    ln: str,
+    *,
+    files_only: bool,
+    count: bool,
+    context: int,
+) -> str | None:
+    if files_only:
+        return ln
+    if count:
+        head, sep, tail = ln.rpartition(":")
+        return head if sep and tail.isdigit() else None
+    if not context:
+        m = re.match(r"^([^:]+):(\d+):", ln)
+        return m.group(1) if m else None
+    m = re.match(r"^([^:]+?)([:-])(\d+)\2", ln)
+    return m.group(1) if m else None
+
+
+def _filter_remote_grep_lines(
+    raw_lines: tuple[str, ...],
+    target: str,
+    home: str,
+    *,
+    files_only: bool,
+    count: bool,
+    context: int,
+    denied: Callable[[str], bool],
+) -> list[str]:
+    target_base = posixpath.basename(target)
+    target_denied: bool | None = None
+    cache: dict[str, bool] = {}
+
+    def allowed_file(raw_file: str) -> bool:
+        nonlocal target_denied
+        cached = cache.get(raw_file)
+        if cached is not None:
+            return cached
+        ok = True
+        try:
+            cand = normalize_remote_posix(target, raw_file, home=home)
+            if denied(cand):
+                ok = False
+            elif "/" not in raw_file and raw_file == target_base:
+                if target_denied is None:
+                    target_denied = denied(target)
+                if target_denied:
+                    ok = False
+        except ValueError:
+            ok = False
+        cache[raw_file] = ok
+        return ok
+
+    out: list[str] = []
+    pending_sep = False
+    for ln in raw_lines:
+        if ln == "--":
+            if out:
+                pending_sep = True
+            continue
+        raw_file = _extract_remote_grep_file(
+            ln, files_only=files_only, count=count, context=context
+        )
+        if raw_file is None or not allowed_file(raw_file):
+            continue
+        if pending_sep:
+            out.append("--")
+            pending_sep = False
+        out.append(ln)
+    return out
+
+
+async def glob_files_remote(args: Mapping[str, object], ctx: ToolContext) -> str:
+    """Find matching files on the remote SSH workspace and apply read-deny filters."""
+    remote = ctx.remote
+    if remote is None:
+        return "Error: remote workspace is not configured"
+    raw_base = str(args.get("path") or ".")
+    if bad := validate_remote_posix_input(raw_base):
+        return f"Error: {bad}"
+    pattern = str(args.get("pattern") or "").replace("\\", "/")
+    if bad_pat := validate_remote_posix_input(pattern):
+        return f"Error: {bad_pat}"
+    if pattern.startswith("/") or re.match(r"^[A-Za-z]:", pattern):
+        return "Error: pattern must be relative; put the directory in path"
+    parts = [p for p in pattern.split("/") if p not in ("", ".")]
+    if not parts:
+        return "(no matches)"
+
+    max_matches = int_constant("GLOB_MAX_MATCHES")
+    denied = denied_reads_remote(ctx)
+    fetch_limit = max_matches * 4 if denied is not None else max_matches
+    try:
+        info = await remote.ensure_connected()
+        root = normalize_remote_posix(info.cwd, raw_base, home=info.home)
+        res = await remote.glob(root, pattern, max_matches=fetch_limit)
+    except RemoteRpcError as err:
+        if err.code in ("not_found", "not_a_directory"):
+            return "(no matches)"
+        return f"Error: {err}"
+    except (RemoteConnectionError, ValueError) as err:
+        return f"Error: {err}"
+
+    matched_rel: list[str] = []
+    for rel_match in res.matches:
+        try:
+            abs_match = normalize_remote_posix(res.root, rel_match, home=info.home)
+        except ValueError:
+            continue
+        if denied is not None and denied(abs_match):
+            continue
+        matched_rel.append(remote_rel_path(info.cwd, abs_match))
+
+    if not matched_rel:
+        return "(no matches)"
+    shown = matched_rel[:max_matches]
+    unshown = max(0, len(matched_rel) - len(shown))
+    if res.truncated:
+        unshown += max(0, res.total - len(res.matches))
+    if unshown > 0:
+        shown.append(f"... ({unshown} more; narrow the pattern)")
+    return "\n".join(shown)
+
+
+async def grep_files_remote(args: Mapping[str, object], ctx: ToolContext) -> str:
+    """Search file contents on the remote SSH workspace and apply read-deny filters."""
+    remote = ctx.remote
+    if remote is None:
+        return "Error: remote workspace is not configured"
+    raw_base = str(args.get("path") or ".")
+    if bad := validate_remote_posix_input(raw_base):
+        return f"Error: {bad}"
+    pattern = str(args.get("pattern") or "")
+    if not pattern:
+        return "Error: pattern is required"
+    raw_glob = args.get("glob")
+    file_glob = raw_glob if isinstance(raw_glob, str) and raw_glob else None
+    raw_type = args.get("type")
+    file_type = raw_type if isinstance(raw_type, str) and raw_type else None
+    ignore_case = bool(args.get("ignore_case") or args.get("-i") or args.get("case_insensitive"))
+    raw_mode = args.get("output_mode")
+    mode = raw_mode if isinstance(raw_mode, str) and raw_mode else (
+        "files_with_matches" if args.get("files_only") else "content"
+    )
+    if mode not in GREP_MODES:
+        return f"Error: output_mode must be one of {', '.join(GREP_MODES)}"
+    files_only, count = mode == "files_with_matches", mode == "count"
+    try:
+        context = max(0, min(_int_search_arg(args, "context", 0), 20)) if mode == "content" else 0
+        raw_limit = args.get("head_limit")
+        if raw_limit is not None and _int_search_arg(args, "head_limit", 0) == 0:
+            limit: int | None = None
+        else:
+            default_lim = int_constant("GLOB_MAX_MATCHES")
+            parsed_lim = _int_search_arg(args, "head_limit", default_lim)
+            limit = max(1, min(parsed_lim or default_lim, 2000))
+        skip = max(0, _int_search_arg(args, "offset", 0))
+    except ValueError as err:
+        return f"Error: {err}"
+
+    denied = denied_reads_remote(ctx)
+    req_limit = 0 if (denied is not None or limit is None) else limit
+    req_offset = 0 if denied is not None else skip
+    try:
+        info = await remote.ensure_connected()
+        target = normalize_remote_posix(info.cwd, raw_base, home=info.home)
+        res = await remote.grep(
+            target,
+            pattern,
+            glob=file_glob,
+            file_type=file_type,
+            output_mode=mode,
+            case_insensitive=ignore_case,
+            context=context,
+            head_limit=req_limit,
+            offset=req_offset,
+        )
+    except (RemoteConnectionError, RemoteRpcError, ValueError) as err:
+        return f"Error: {err}"
+
+    if denied is not None:
+        filtered = _filter_remote_grep_lines(
+            res.lines,
+            target,
+            info.home,
+            files_only=files_only,
+            count=count,
+            context=context,
+            denied=denied,
+        )
+        if not filtered:
+            return "(no matches)"
+        total = len(filtered)
+        if skip >= total:
+            return f"(no more matches: offset={skip} is past the last of {total} output lines)"
+        page = filtered[skip:] if limit is None else filtered[skip:skip + limit]
+        rest = total - skip - len(page)
+        if rest > 0:
+            page = [*page, f"... ({rest} more matches; continue with offset={skip + len(page)})"]
+        return "\n".join(page)
+
+    if res.total == 0:
+        return "(no matches)"
+    if skip >= res.total:
+        return f"(no more matches: offset={skip} is past the last of {res.total} output lines)"
+    page = list(res.lines)
+    if not page:
+        return "(no matches)"
+    rest = res.total - skip - len(page)
     if rest > 0:
         page = [*page, f"... ({rest} more matches; continue with offset={skip + len(page)})"]
     return "\n".join(page)

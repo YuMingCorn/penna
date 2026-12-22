@@ -394,6 +394,8 @@ async def _compute_rehydration(
     *,
     overflow: bool,
 ) -> RehydrationResult:
+    if getattr(agent, "is_remote", False):
+        return RehydrationResult(files=(), total_tokens=0, skipped=())
     before_msgs = estimate_tokens(agent.scope.session.messages)
     budget = compute_rehydration_budget(
         window=agent.window_tokens(),
