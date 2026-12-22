@@ -394,7 +394,6 @@ def build_status_line(
         activities=running_activities,
         panel_rows=len(non_main),
         activity_tags=transient_tags,
-        keybind_hint="Ctrl+G 編輯" if screen is not None else None,
         reserved_cells=screen.status_reserved_cells if screen is not None else 0,
     )
 

@@ -21,8 +21,6 @@ from penna.cli.commands import COMMANDS, HANDLERS, App, all_slash_commands, cmd_
 from penna.cli.idle_wake import IdleWake
 from penna.cli.input_layer import Choice, InputRouter, format_choice_prefix
 from penna.cli.keymap import (
-    ACTIVITY_VIEWER_KEY,
-    ACTIVITY_VIEWER_LABEL,
     SCREEN_ACTION_SHORTCUTS,
 )
 from penna.cli.panels import agent as agent_panel_mod
@@ -453,7 +451,7 @@ def test_item7_fixed_single_line_status_bar_80_col_badges_and_no_footer_panel():
     assert line.spans[0].style == current_theme().highlight_fg
     assert "←" not in line.plain
     assert "↓ 管理" not in line.plain
-    assert "Alt+J" in line.plain
+    assert "Alt+J" not in line.plain
     assert "Ctrl+G" not in line.plain
     assert "1a 1s" in line.plain or ("1 agent" in line.plain and "1 shell" in line.plain)
 
@@ -473,7 +471,7 @@ def test_item7_fixed_single_line_status_bar_80_col_badges_and_no_footer_panel():
     assert wide.cell_len <= 140
     assert "1 agent" in wide.plain
     assert "memory" in wide.plain
-    assert "Alt+J" in wide.plain
+    assert "Alt+J" not in wide.plain
     assert "Ctrl+G" not in wide.plain
     assert "←" not in wide.plain
     assert "↓ 管理" not in wide.plain
@@ -1028,22 +1026,13 @@ async def test_footer_keyboard_navigation_detail_jump_safe_keys_and_approval_def
             pipe_in.send_text("z")
             await _wait(lambda: screen._footer_sel is None and screen.input_area.text == "z")
 
-            # Ctrl+G opens external editor (not ActivityPanel); keep ActivityPanel closed.
+            # Neither Ctrl+G nor Alt+J opens ActivityPanel (use /agents instead).
             before_count = len(opened_args)
-            screen.editor_runner = lambda _argv: None
             pipe_in.send_text("\x07")
+            pipe_in.send_text("\x1bj")
             await asyncio.sleep(0.05)
             assert screen.panel is None
             assert len(opened_args) == before_count
-            screen.editor_runner = None
-
-            # Alt+J (escape + j) still opens ActivityPanel even when composer has draft text!
-            pipe_in.send_text("\x1bj")
-            await _wait(lambda: screen.panel is not None)
-            assert opened_args[-1] == (None, "list")
-            assert screen.panel.subview == "list"
-            screen._close_panel()
-            await _wait(lambda: screen.panel is None)
 
             # clear_transcript() calls on_reset_footer and resets held height.
             screen.clear_transcript()
@@ -1055,16 +1044,14 @@ async def test_footer_keyboard_navigation_detail_jump_safe_keys_and_approval_def
             await run_task
 
 
-def test_activity_viewer_key_rebound_to_alt_j_while_search_keeps_ctrl_g():
-    assert ACTIVITY_VIEWER_KEY == ("escape", "j")
-    assert ACTIVITY_VIEWER_LABEL == "Alt+J"
-    assert ("Alt+J", "背景活動檢視（子代理／Shell／系統活動）") in SCREEN_ACTION_SHORTCUTS
-    assert all(k != "Ctrl+G" for k, _ in SCREEN_ACTION_SHORTCUTS)
+def test_activity_viewer_shortcuts_removed_while_search_keeps_ctrl_g():
+    assert all(k not in ("Alt+J", "Ctrl+G") for k, _ in SCREEN_ACTION_SHORTCUTS)
     assert any("Ctrl+G" in k for k, _ in HINTS[Focus.SEARCH])
 
     bg_card = AgentCard("a1", "sub1", "explore", background=True, status="running", activity="思考中")
     status = agent_status_text(bg_card)
-    assert "Alt+J" in status
+    assert "/agents" in status
+    assert "Alt+J" not in status
     assert "Ctrl+G" not in status
 
 
@@ -1403,8 +1390,8 @@ def test_status_bar_and_registry_ttl_synced_to_5s_while_alt_j_retains_history(tm
     )
     line_before = build_status_line(con, SimpleNamespace(context_tokens=100000), fake_agent, SimpleNamespace(request=None), None, None, paused, now=fin + 4.9)
     line_after = build_status_line(con, SimpleNamespace(context_tokens=100000), fake_agent, SimpleNamespace(request=None), None, None, paused, now=fin + 5.0)
-    assert line_before is not None and "Alt+J" in line_before.plain
-    assert line_after is not None and "Alt+J" not in line_after.plain
+    assert line_before is not None and "1 bg" in line_before.plain
+    assert line_after is not None and "1 bg" not in line_after.plain
 
 
 def test_subagent_failure_reason_preserved_and_displayed_in_alt_j():

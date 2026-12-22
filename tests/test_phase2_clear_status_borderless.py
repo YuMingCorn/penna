@@ -344,8 +344,8 @@ def test_phase2_status_bar_strict_p3_p2_p1_p0_shedding_order() -> None:
     w80_agents = _render_status(80, agents=1, shells=1, activity_tags=("memory",), mode="acceptEdits").plain
     assert "1a 1s" in w80_agents
     assert "memory" in w80_agents
-    assert "Alt+J" in w80_agents
-    assert _extract_gauge(w80_agents) is None
+    assert "Alt+J" not in w80_agents
+    assert _extract_gauge(w80_agents) is not None
 
 
 def test_phase2_status_bar_warning_thresholds_and_unified_si_rounding() -> None:

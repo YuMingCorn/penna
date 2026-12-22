@@ -10,7 +10,6 @@ from pathlib import Path
 from rich.console import Console
 from rich.text import Text
 
-from penna.cli.keymap import ACTIVITY_VIEWER_LABEL
 from penna.cli.render.primitives import (
     AGENT_DOT_STYLE,
     CARD_STATE_STYLE,
@@ -296,7 +295,7 @@ def agent_status_text(card: AgentCard) -> str:
     if card.status == "running":
         if card.background:
             act = card.activity or "思考中"
-            base = f"背景執行中 · {act}（{ACTIVITY_VIEWER_LABEL} 管理 · Ctrl+O 展開）"
+            base = f"背景執行中 · {act}（/agents 管理 · Ctrl+O 展開）"
         else:
             base = card.activity or "思考中"
     else:

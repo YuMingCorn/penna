@@ -374,18 +374,7 @@ async def test_phase3_keybindings_esc_shift_tab_ctrl_g_and_agents(
             warn_lines = mode_buf.getvalue().splitlines()
             assert any(ln.startswith("  ⚠ ") and "llm_judges_enabled" in ln for ln in warn_lines), warn_lines
 
-            # 4) Ctrl+G opens external editor on temp .md file, writes result back (cursor at end), deletes temp file.
-            pipe_in.send_text("hello")
-            await _wait(lambda: screen.input_area.text == "hello")
-            pipe_in.send_text("\x07")
-            await _wait(lambda: screen.input_area.text == "hello [edited]")
-            assert screen.input_area.buffer.cursor_position == len("hello [edited]")
-            assert len(editor_calls) == 1
-            assert editor_calls[0][0][:2] == ["custom-ed", "--wait"]
-            assert editor_calls[0][1] == "hello"
-            assert not captured_tmp_paths[0].exists()
-
-            # 5) Ctrl+R search + Ctrl+G cancels search rather than launching external editor.
+            # 4) Ctrl+R search + Ctrl+G cancels search rather than launching external editor.
             screen.input_area.buffer.reset()
             calls_before_search = len(editor_calls)
             pipe_in.send_text("\x12")  # Ctrl+R

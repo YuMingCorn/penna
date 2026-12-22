@@ -32,7 +32,7 @@ COALESCED_TICK_S = 0.1
 WHEEL_ROWS = 3
 COMPLETION_MAX_ROWS = 8
 COMPLETION_MIN_TRANSCRIPT_ROWS = 3
-SECOND_PRESS_S = {"c-c": 2.0, "c-d": 0.8, "escape": 0.8}
+SECOND_PRESS_S = {"c-c": 2.0, "escape": 0.8}
 CANCEL_ESCALATE_S = 0.5
 CANCEL_ESCALATE_NOTICE = "請求尚未回應取消，再按一次 Ctrl+C 強制退出"
 
