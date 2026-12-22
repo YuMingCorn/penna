@@ -14,10 +14,10 @@ Lazy exports for agent container and run configuration types.
 - `__all__`: `Agent`, `RunConfig`, `RuntimeServices`
 - Tested by: `tests/test_agent_defs_compat.py`, `tests/test_p0_startup_warnings.py`
 
-## `src/penna/runtime/agent/agent.py` (786L)
+## `src/penna/runtime/agent/agent.py` (831L)
 
 - `__all__`: `CONFIG_DERIVATIONS`, `POLICY_KEY`, `POSITIVE_LIMITS`, `PROMPT_CONFIG_FIELDS`, `SCOPE_DERIVATIONS`, `SUBAGENT_AUTO_BUDGET_WINDOW_MULTIPLE`, `SUBAGENT_FALLBACK_TOKEN_BUDGET`, `Agent`, `AgentScope`, `AskUserFn`, `BackgroundPermissionDecision`, `BackgroundPermissionQueue`, `BackgroundPermissionRequest`, `ChildSpec`, `Derivation`, `Inherit`, `RunConfig`, `RuntimeServices`, `SteerFn`, `child_session`, `derive`, `new_run_limits`, `new_subagent_run_limits`, `policy`, `policy_of`, `resolve_subagent_token_budget`, `resolve_token_budget`, `run_all_closers`
-- Types: [dataclass] `RuntimeServices` (`:95`) (`minimal`, `next_owner_id`, `shared_workspace_lock`, `bg_subagent_slots`, `sync_concurrency`, `set_background_event_sink` (+2 more)); [dataclass] `Agent` (`:219`) (`create`, `lead_model`, `adopt_session`, `take_system_reminder`, `begin_session`, `end_session` (+26 more))
+- Types: [dataclass] `RuntimeServices` (`:95`) (`minimal`, `next_owner_id`, `shared_workspace_lock`, `bg_subagent_slots`, `sync_concurrency`, `set_background_event_sink` (+2 more)); [dataclass] `Agent` (`:219`) (`create`, `install_hook_runners`, `lead_model`, `adopt_session`, `take_system_reminder`, `begin_session` (+27 more))
 - Imported by: `cli/acp.py`, `cli/app.py`
 - Tested by: `tests/agent_factory.py`, `tests/e2e/test_memory_scopes.py`, `tests/test_acp_stdio.py`, `tests/test_adr0027_claude_aligned_memory.py`, `tests/test_clear_latency.py`, `tests/test_hot_reload_concurrency.py`, `tests/test_project_discovery_trust.py`, `tests/test_slot_priority_and_policy.py`, `tests/test_startup_ordering.py`, `tests/test_structured_outputs.py`, `tests/test_subagent_budget.py`, `tests/test_subagent_handoff.py`, `tests/test_subagent_shared_write.py`, `tests/test_subagent_transcript.py`, `tests/test_trace_opt_in_and_schema.py`
 
@@ -79,11 +79,11 @@ Lifecycle Hook dispatcher covering the thirteen agent loop events.
 - Imported by: `cli/app.py`, `runtime/agent/agent.py`, `runtime/agent/defs.py`, `runtime/core/compaction.py`, `runtime/core/executor.py`, `runtime/core/loop.py`
 - Tested by: `tests/agent_factory.py`, `tests/helpers/cov_gaps_executor.py`, `tests/helpers/task_state_and_normalization.py`, `tests/test_error_text_secrets.py`, `tests/test_p0_process_tree.py`, `tests/test_sandbox.py`, `tests/test_startup_ordering.py`, `tests/test_structured_outputs.py`, `tests/test_wave3c_perf.py`
 
-## `src/penna/runtime/core/loop.py` (1329L)
+## `src/penna/runtime/core/loop.py` (1286L)
 
 - `__all__`: `CanUseTool`, `PermissionResult`, `TurnDecision`, `TurnOutcome`, `TurnRunner`, `query`
-- Types: [dataclass] `FirstTurn` (`:405`); [dataclass] `ToolsRan` (`:410`); [dataclass] `Answered` (`:415`); [dataclass] `ModelFailed` (`:420`); [dataclass] `RepetitionCut` (`:427`); [dataclass] `NextTurn` (`:436`); [dataclass] `Stop` (`:443`); [dataclass] `ModelTurn` (`:479`) (`ordered`, `outcome`); `TurnRunner` (`:522`) (`out`, `start`, `evaluate_termination`, `prepare_turn`, `begin_turn`, `return_steers` (+6 more))
-- Functions: `async query(prompt: str, agent: Agent, *, can_use_tool: CanUseTool | None, output_sch...) -> AsyncIterator[ev.Event]` (`:1285`)
+- Types: [dataclass] `FirstTurn` (`:362`); [dataclass] `ToolsRan` (`:367`); [dataclass] `Answered` (`:372`); [dataclass] `ModelFailed` (`:377`); [dataclass] `RepetitionCut` (`:384`); [dataclass] `NextTurn` (`:393`); [dataclass] `Stop` (`:400`); [dataclass] `ModelTurn` (`:436`) (`ordered`, `outcome`); `TurnRunner` (`:479`) (`out`, `start`, `evaluate_termination`, `prepare_turn`, `begin_turn`, `return_steers` (+6 more))
+- Functions: `async query(prompt: str, agent: Agent, *, can_use_tool: CanUseTool | None, output_sch...) -> AsyncIterator[ev.Event]` (`:1242`)
 - Imported by: `cli/acp.py`, `cli/app.py`, `cli/commands/session_cmd.py`, `cli/commands/settings_cmd.py`, `cli/interactive.py`, `runtime/subagent/runner.py`
 - Tested by: `tests/agent_factory.py`, `tests/e2e/test_memory_scopes.py`, `tests/helpers/concurrency_limits.py`, `tests/helpers/window_fact.py`, `tests/sigkill_child.py`, `tests/test_adr0027_claude_aligned_memory.py`, `tests/test_behavioral_eval_gate.py`, `tests/test_junction_and_tool_hardening.py`, `tests/test_loop_guard_denial_format.py`, `tests/test_p1_fixes.py`, `tests/test_p2_fixes.py`, `tests/test_prompt_cache_and_reminder.py`, `tests/test_props_forge_gaps.py`, `tests/test_runtime_protocol_and_trace_hardening.py`, `tests/test_search_respects_read_deny.py`, `tests/test_session_wal.py`, `tests/test_sigkill_recovery.py`, `tests/test_slot_priority_and_policy.py`, `tests/test_structured_outputs.py`, `tests/test_subagent_budget.py`, `tests/test_subagent_handoff.py`, `tests/test_task_resilience_props.py`, `tests/test_thinking_config_and_provider.py`, `tests/test_tiered_loop_guard.py`, `tests/test_wave3a_perf.py`, `tests/test_wave4_wal_and_s8.py`
 

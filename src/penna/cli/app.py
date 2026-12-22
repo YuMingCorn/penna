@@ -1163,8 +1163,6 @@ def _emit_print_mode_slot_warnings(agent: Agent, cfg: Config, console: Console) 
 
 async def _run_print_mode(args: argparse.Namespace, console: Console, agent: Agent, cfg: Config, out: Any, *,
                           json_out: bool) -> int:
-    from penna.runtime.core.loop import install_hook_runners
-
     text_cls = _attr("Text")
     ev_mod = _attr("ev")
     output_schema, schema_rc = _load_cli_output_schema(args, console, out, json_out=json_out)
@@ -1173,7 +1171,6 @@ async def _run_print_mode(args: argparse.Namespace, console: Console, agent: Age
 
     _emit_print_mode_slot_warnings(agent, cfg, console)
 
-    install_hook_runners(agent)   # prompt 型 hook 在第一次 query 之前（session_start、/compact）就可能被叫到
     for ran in await agent.begin_session("resume" if agent.scope.session.messages else "startup"):
         out.handle(ran)
     from penna.permission.trust import TrustStore
@@ -1282,8 +1279,6 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
                       screen=None, startup_notices: _StartupBufferConsole | None = None) -> int:
     import asyncio
 
-    from penna.runtime.core.loop import install_hook_runners
-
     shutdown_mode = _attr("ShutdownMode")
     print_mode = args.prompt is not None
     json_out = print_mode and args.output_format != "text"
@@ -1360,7 +1355,6 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
         startup_window_notes = list(_attr("window_warnings")(agent))
         emitted_window_notes = set(startup_window_notes)
         startup_slot_note = _attr("single_slot_notice")(agent)
-        install_hook_runners(agent)   # prompt 型 hook 在第一次 query 之前（session_start、/compact）就可能被叫到
         startup_hook_events = await agent.begin_session("resume" if agent.scope.session.messages else "startup")
         consolidation_task = _attr("prepare_startup_memory")(
             agent, cfg, schedule_consolidation_fn=_schedule_startup_memory_consolidation,

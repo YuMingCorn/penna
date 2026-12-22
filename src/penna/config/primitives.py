@@ -270,3 +270,23 @@ def env_bool(name: str, default: bool) -> bool:
     if raw in _FALSE:
         return False
     return default
+
+
+def env_set(name: str, value: str) -> None:
+    os.environ[name] = value
+
+
+def env_setdefault(name: str, value: str) -> str:
+    return os.environ.setdefault(name, value)
+
+
+def env_pop(name: str, default: str | None = None) -> str | None:
+    return os.environ.pop(name, default)
+
+
+def env_names() -> set[str]:
+    return set(os.environ)
+
+
+def env_items() -> list[tuple[str, str]]:
+    return list(os.environ.items())

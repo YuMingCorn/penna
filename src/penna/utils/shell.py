@@ -14,12 +14,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from penna.config.primitives import env_raw, env_str
+from penna.config.primitives import env_raw, env_setdefault, env_str
 
 IS_WINDOWS = sys.platform == "win32"
 
 if IS_WINDOWS:
-    os.environ.setdefault("NoDefaultCurrentDirectoryInExePath", "1")
+    env_setdefault("NoDefaultCurrentDirectoryInExePath", "1")
 
 GIT_BASH_CANDIDATES = [
     r"C:\Program Files\Git\bin\bash.exe",

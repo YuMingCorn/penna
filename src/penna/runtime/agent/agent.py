@@ -61,7 +61,7 @@ from penna.runtime.agent.wiring import (
     attach_tasks,
     attach_worktrees,
 )
-from penna.runtime.core.hooks import HookDispatcher, HookOrigin
+from penna.runtime.core.hooks import HookDispatcher, HookOrigin, ask_model
 from penna.runtime.subagent.registry import DONE, FAILED, STOPPED, AgentRegistry
 from penna.runtime.subagent.slots import effective_max_background_tasks
 from penna.runtime.usage import UsageTracker
@@ -284,7 +284,52 @@ class Agent:
 
             svc.model_pool.add_slot_listener(_on_slots_changed)
         agent.adopt_session(session)
+        agent.install_hook_runners()
         return agent
+
+    def install_hook_runners(self) -> None:
+        """Bind the prompt-hook LLM runner onto services.hooks when llm_judges_enabled is active."""
+        hooks = self.services.hooks
+        if hooks.prompt_hooks_enabled is None:
+            hooks.prompt_hooks_enabled = bool(self.config.llm_judges_enabled)
+        if not hooks.prompt_hooks_enabled:
+            hooks.prompt_runner = None
+            return
+        if hooks.prompt_runner is None:
+            def _prompt_model_name() -> str:
+                pool = self.services.model_pool
+                if pool is None or not pool.is_configured:
+                    return ""
+                try:
+                    return str(getattr(pool.for_role("classifier"), "name", "") or "")
+                except NoModelConfiguredError:
+                    return ""
+
+            hooks.prompt_model_name = _prompt_model_name
+
+            async def prompt_runner(prompt: str) -> str:
+                usage = self.scope.usage.root().child("hook")
+                on_usage = lambda u: usage.call(u.prompt_tokens, u.completion_tokens, u.cached_tokens)
+                pool = self.services.model_pool
+                if pool is not None and hasattr(pool, "dispatch_auxiliary") and pool.is_configured:
+                    decision = await pool.dispatch_auxiliary("classifier", deferrable=False, background=False)
+                    if decision is None:
+                        raise RuntimeError("classifier auxiliary dispatch returned None")
+                    res = decision.reservation
+                    lead_ep = pool.lead_endpoint() if hasattr(pool, "lead_endpoint") else None
+                    shared = lead_ep is not None and res is not None and res.endpoint is lead_ep
+                    model = pool.failover(decision.model, role="classifier")
+                    try:
+                        if res is not None:
+                            async with res.hold(shared_with_lead=shared, background=False):
+                                return await ask_model(model, prompt, on_usage)
+                        return await ask_model(model, prompt, on_usage)
+                    finally:
+                        if res is not None:
+                            res.release()
+                return await ask_model(pool.failover(pool.for_role("classifier"), role="classifier"), prompt, on_usage)
+
+            hooks.prompt_runner = prompt_runner
 
     @property
     def lead_model(self) -> ModelClient | None:

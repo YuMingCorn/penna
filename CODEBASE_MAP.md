@@ -3,7 +3,7 @@
 
 # Penna Codebase Map
 
-Static navigation index for `src/penna/` (191 Python files, 84,460 lines, 11 subpackages). All module paths below are relative to `src/penna/`.
+Static navigation index for `src/penna/` (191 Python files, 84,481 lines, 11 subpackages). All module paths below are relative to `src/penna/`.
 Full signatures, imported-by and tested-by live in `docs/codemap/<subpkg>.md`; signatures there are abbreviated with `...` and long name lists end with `(+N more)`.
 Visual architecture suites: `docs/diagrams/penna/index.html` and `docs/diagrams/guardrails/index.html`.
 
@@ -13,17 +13,17 @@ Enforced acyclic DAG (`scripts/guard.py` + `tests/test_architecture_layers.py`):
 
 | Subpackage | Files | Lines | Actual Runtime Deps | Allowed Max Deps | Primary Responsibility |
 | --- | ---: | ---: | --- | --- | --- |
-| [`config/`](docs/codemap/config.md) | 8 | 1,203 | (none) | (none) | Constants, defaults, layered setting specs, permission modes, env boundary |
+| [`config/`](docs/codemap/config.md) | 8 | 1,224 | (none) | (none) | Constants, defaults, layered setting specs, permission modes, env boundary |
 | [`utils/`](docs/codemap/utils.md) | 14 | 1,807 | `config` | `config` | Atomic I/O, file locks, secret redaction, path safety, typed runtime events |
-| [`runtime/`](docs/codemap/runtime.md) | 22 | 11,612 | `config`, `context`, `model`, `permission`, `sandbox`, `task`, `tools`, `trace`, `utils` | `config`, `context`, `model`, `permission`, `sandbox`, `task`, `tools`, `trace`, `utils` | Agent services container, TurnRunner loop, StreamingToolExecutor, LoopGuard, hooks, subagent runner |
+| [`runtime/`](docs/codemap/runtime.md) | 22 | 11,614 | `config`, `context`, `model`, `permission`, `sandbox`, `task`, `tools`, `trace`, `utils` | `config`, `context`, `model`, `permission`, `sandbox`, `task`, `tools`, `trace`, `utils` | Agent services container, TurnRunner loop, StreamingToolExecutor, LoopGuard, hooks, subagent runner |
 | [`model/`](docs/codemap/model.md) | 17 | 7,180 | `config`, `utils` | `config`, `utils` | OpenAI-compatible & native LLM clients, dialect negotiation, ModelPool, repetition & structured outputs |
-| [`context/`](docs/codemap/context.md) | 23 | 15,089 | `config`, `model`, `trace`, `utils` | `config`, `model`, `trace`, `utils` | Append-only Session WAL, ProjectContext, skills/plugins, scoped memory, prompt prefix & compaction |
+| [`context/`](docs/codemap/context.md) | 23 | 15,095 | `config`, `model`, `trace`, `utils` | `config`, `model`, `trace`, `utils` | Append-only Session WAL, ProjectContext, skills/plugins, scoped memory, prompt prefix & compaction |
 | [`permission/`](docs/codemap/permission.md) | 5 | 3,256 | `config`, `context`, `model`, `sandbox`, `tools`, `utils` | `config`, `context`, `model`, `sandbox`, `tools`, `utils` | Deterministic 6-mode PermissionEngine, Bash lexical policy, trust gate, Git checkpoints |
 | [`task/`](docs/codemap/task.md) | 4 | 1,092 | `config`, `utils` | `config`, `utils` | File-locked session Task DAG store, background runner, and Git worktree isolation |
 | [`tools/`](docs/codemap/tools.md) | 24 | 8,148 | `config`, `context`, `sandbox`, `task`, `utils` | `config`, `context`, `sandbox`, `task`, `utils` | ToolRegistry, built-in file/bash/web/symbol/browser tools, and modern MCP client |
 | [`trace/`](docs/codemap/trace.md) | 6 | 3,413 | `config`, `model`, `utils` | `config`, `model`, `utils` | Lossless execution trace recorder, observability log, cache diagnostics, SFT/ATIF export |
 | [`sandbox/`](docs/codemap/sandbox.md) | 3 | 1,331 | `utils` | `config`, `utils` | OS sandboxing backends (Job Object/bwrap/seatbelt/Docker/WSL) and allowlist proxy |
-| [`cli/`](docs/codemap/cli.md) | 63 | 30,312 | `config`, `context`, `model`, `permission`, `runtime`, `sandbox`, `task`, `tools`, `trace`, `utils` | `config`, `context`, `model`, `permission`, `runtime`, `sandbox`, `task`, `tools`, `trace`, `utils` | Lazy-boot CLI entrypoint, fullscreen prompt_toolkit TUI, renderers, panels, slash commands, trace CLI, ACP |
+| [`cli/`](docs/codemap/cli.md) | 63 | 30,304 | `config`, `context`, `model`, `permission`, `runtime`, `sandbox`, `task`, `tools`, `trace`, `utils` | `config`, `context`, `model`, `permission`, `runtime`, `sandbox`, `task`, `tools`, `trace`, `utils` | Lazy-boot CLI entrypoint, fullscreen prompt_toolkit TUI, renderers, panels, slash commands, trace CLI, ACP |
 
 ## 2. Business Capability & Feature Quick-Find
 
@@ -59,7 +59,7 @@ Enforced acyclic DAG (`scripts/guard.py` + `tests/test_architecture_layers.py`):
 | `cli/__init__.py:33` | `main(argv=None)` | Fast dispatch (`--version`, `acp`, `trace`, `--help`, fullscreen launch) |
 | `cli/launch.py:214` | `main(argv, *, boot)` | Early alt-screen frame + async `FullScreen` bootstrap |
 | `cli/app.py:280` | `build(...)` / `main(...)` | Composition root wiring `Agent`, `ModelPool`, `PermissionEngine`, `ToolRegistry` |
-| `runtime/core/loop.py:1285` | `query(...)` | Async Python SDK & runtime turn event stream |
+| `runtime/core/loop.py:1242` | `query(...)` | Async Python SDK & runtime turn event stream |
 | `__init__.py:5` | `_LAZY` (5 entries) | Top-level SDK lazy re-exports (`__getattr__`) |
 | `cli/app.py:42` | `_LAZY_IMPORTS` (46 entries) | CLI composition root deferred symbols (`__getattr__`) |
 | `cli/commands/__init__.py:72` | `_EXPORT_MAP` (39 entries) | Slash command lazy registry (`__getattr__`) |
@@ -79,9 +79,9 @@ Enforced acyclic DAG (`scripts/guard.py` + `tests/test_architecture_layers.py`):
 - `config/__init__.py` (27L): Centralized configuration defaults for Penna. — `__all__` `CONSTANTS`, `DEFAULTS_REGISTRY`, `GROUPS`, `Constant`, `constant`, `export_defaults`, `float_constant`, `int_constant` (+1 more)
 - `config/defaults.py` (248L): Defaults Registry: every Operational Constant with its type, default, bounds, group and restart flag.
 - `config/modes.py` (20L): Permission mode constants and normalization (zero internal dependencies).
-- `config/primitives.py` (272L): Stateless configuration primitives, path resolvers, URL/key helpers, and ChildEnv.
+- `config/primitives.py` (292L): Stateless configuration primitives, path resolvers, URL/key helpers, and ChildEnv.
 - `config/rules.py` (29L): Permission rule dataclass and parser (zero internal dependencies).
-- `config/sources.py` (239L): Setting Sources and their one fixed order.
+- `config/sources.py` (240L): Setting Sources and their one fixed order.
 - `config/specs.py` (311L): Configuration field specification and sampling parameter validation (zero deps outside penna.config).
 - `config/spinner.py` (57L): Spinner presets, visual choices, and display-width-safe frame validation.
 
@@ -106,7 +106,7 @@ Enforced acyclic DAG (`scripts/guard.py` + `tests/test_architecture_layers.py`):
 
 - `runtime/__init__.py` (0L)
 - `runtime/agent/__init__.py` (30L): Lazy exports for agent container and run configuration types. — `__all__` `Agent`, `RunConfig`, `RuntimeServices`
-- `runtime/agent/agent.py` (786L) — `__all__` `CONFIG_DERIVATIONS`, `POLICY_KEY`, `POSITIVE_LIMITS`, `PROMPT_CONFIG_FIELDS`, `SCOPE_DERIVATIONS`, `SUBAGENT_AUTO_BUDGET_WINDOW_MULTIPLE`, `SUBAGENT_FALLBACK_TOKEN_BUDGET`, `Agent` (+20 more)
+- `runtime/agent/agent.py` (831L) — `__all__` `CONFIG_DERIVATIONS`, `POLICY_KEY`, `POSITIVE_LIMITS`, `PROMPT_CONFIG_FIELDS`, `SCOPE_DERIVATIONS`, `SUBAGENT_AUTO_BUDGET_WINDOW_MULTIPLE`, `SUBAGENT_FALLBACK_TOKEN_BUDGET`, `Agent` (+20 more)
 - `runtime/agent/config.py` (528L) — `__all__` `CONFIG_DERIVATIONS`, `POLICY_KEY`, `POSITIVE_LIMITS`, `PROMPT_CONFIG_FIELDS`, `SCOPE_DERIVATIONS`, `SUBAGENT_AUTO_BUDGET_WINDOW_MULTIPLE`, `SUBAGENT_FALLBACK_TOKEN_BUDGET`, `AgentScope` (+20 more)
 - `runtime/agent/defs.py` (474L): File-defined Named Agents invoked by the Agent tool via subagent_type.
 - `runtime/agent/wiring.py` (57L) — `__all__` `attach_browser`, `attach_project`, `attach_subagents`, `attach_tasks`, `attach_worktrees`
@@ -115,7 +115,7 @@ Enforced acyclic DAG (`scripts/guard.py` + `tests/test_architecture_layers.py`):
 - `runtime/core/compaction.py` (1341L): Context compaction at run time: when to clear old tool outputs, summarize, or swap in a precomputed Summary. — Protocols `Stage`
 - `runtime/core/executor.py` (1019L)
 - `runtime/core/hooks.py` (780L): Lifecycle Hook dispatcher covering the thirteen agent loop events.
-- `runtime/core/loop.py` (1329L) — `__all__` `CanUseTool`, `PermissionResult`, `TurnDecision`, `TurnOutcome`, `TurnRunner`, `query`
+- `runtime/core/loop.py` (1286L) — `__all__` `CanUseTool`, `PermissionResult`, `TurnDecision`, `TurnOutcome`, `TurnRunner`, `query`
 - `runtime/core/loop_guard.py` (1358L): Tiered, peelable Loop Guard (Rule -> State -> LLM) for runtime doom-loop control (ADR 0002).
 - `runtime/core/replay.py` (637L): Zero-cost deterministic harness replay and redacted pytest fixture projection for Execution Trace v2.
 - `runtime/limits.py` (68L): Run token budget ledgers and subagent quota (RunLimits); re-exports bounded_gather and settle. — `__all__` `BudgetLedger`, `RunLimits`, `bounded_gather`, `settle`
@@ -151,7 +151,7 @@ Enforced acyclic DAG (`scripts/guard.py` + `tests/test_architecture_layers.py`):
 
 - `context/__init__.py` (0L)
 - `context/compact.py` (2359L)
-- `context/config.py` (1112L)
+- `context/config.py` (1118L)
 - `context/frontmatter.py` (184L)
 - `context/memory/__init__.py` (1L): Persistent memory store, indexing, and background extraction for Penna.
 - `context/memory/extract.py` (1469L): Background memory extraction and consolidation with zero tool access (ADR 0005).
@@ -233,8 +233,8 @@ Enforced acyclic DAG (`scripts/guard.py` + `tests/test_architecture_layers.py`):
 ### `cli/` (63 files) — [detail](docs/codemap/cli.md)
 
 - `cli/__init__.py` (96L) — `__all__` `main`
-- `cli/acp.py` (951L): Standard ACP (Agent Client Protocol) JSON-RPC 2.0 stdio adapter for Penna. — `__all__` `ACP_PROTOCOL_VERSION`, `AGENT_MODES`, `AcpPermissionBridge`, `AcpServer`, `AcpSessionState`, `AcpToolCallMeta`, `JsonRpcError`, `event_to_acp_updates` (+5 more)
-- `cli/app.py` (1509L)
+- `cli/acp.py` (949L): Standard ACP (Agent Client Protocol) JSON-RPC 2.0 stdio adapter for Penna. — `__all__` `ACP_PROTOCOL_VERSION`, `AGENT_MODES`, `AcpPermissionBridge`, `AcpServer`, `AcpSessionState`, `AcpToolCallMeta`, `JsonRpcError`, `event_to_acp_updates` (+5 more)
+- `cli/app.py` (1503L)
 - `cli/args.py` (318L)
 - `cli/ask_form.py` (388L)
 - `cli/banner.py` (164L)
