@@ -884,14 +884,17 @@ def build_codemap(
 
 def stale_outputs(root: Path, result: CodemapResult) -> list[str]:
     issues: list[str] = []
+    detail_dir = root / DETAIL_DIR_REL
+    check_details = detail_dir.is_dir()
     for rel, text in result.files.items():
+        if not check_details and DETAIL_DIR_REL in rel.parents:
+            continue
         path = root / rel
         if not path.is_file():
             issues.append(f"MISSING {rel.as_posix()}")
         elif path.read_text(encoding="utf-8") != text:
             issues.append(f"STALE {rel.as_posix()}")
-    detail_dir = root / DETAIL_DIR_REL
-    if detail_dir.is_dir():
+    if check_details:
         expected = {root / rel for rel in result.files}
         for path in sorted(detail_dir.glob("*.md")):
             if path not in expected:
