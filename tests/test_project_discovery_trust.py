@@ -25,12 +25,11 @@ from penna.permission.trust import (
     Trust,
     TrustStore,
     normalize_dir,
-    project_scan_roots,
-    project_trust_root,
     scan_workspace_risks,
 )
 from penna.runtime.agent.agent import Agent
 from penna.runtime.agent.defs import BUILTIN_NAMES, _agent_files, load_agent_defs
+from penna.utils.gitroot import project_scan_roots, project_trust_root
 
 
 def _write_skill(base: Path, name: str, desc: str = "demo skill", *, dotdir: str = ".penna") -> Path:

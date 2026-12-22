@@ -49,8 +49,9 @@ from penna.cli.slider import (
 )
 from penna.cli.theme import current_theme
 from penna.config.defaults import int_constant
+from penna.config.primitives import mask_url_password
 from penna.config.specs import CONFIG_GROUP_MAP
-from penna.context.config import USER_SCOPE_KEYS, mask_url_password
+from penna.context.config import USER_SCOPE_KEYS
 from penna.model.pool import VALID_ROLES
 
 TABS = ("Status", "Config", "Models", "Usage", "Stats", "Constants")

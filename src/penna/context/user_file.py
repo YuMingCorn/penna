@@ -30,14 +30,10 @@ from pathlib import Path
 from typing import Any
 
 from penna.config.defaults import CONSTANTS, without_overrides
+from penna.config.primitives import mask_url_password
 from penna.config.sources import DotenvFile, SourceInputs
-from penna.context.config import (
-    CONFIG_SPECS,
-    PROFILE_REGISTRY,
-    SETTING_DEFS,
-    mask_url_password,
-    resolve_config_settings,
-)
+from penna.config.specs import CONFIG_SPECS
+from penna.context.config import PROFILE_REGISTRY, SETTING_DEFS, resolve_config_settings
 from penna.utils.file_lock import file_lock
 from penna.utils.redact import redact
 from penna.utils.temp_files import sibling_temp, write_atomic

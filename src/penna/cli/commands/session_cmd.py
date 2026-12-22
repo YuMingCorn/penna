@@ -66,25 +66,21 @@ from penna.cli.views import (
 )
 from penna.config.defaults import int_constant
 from penna.config.modes import MODES, normalize_mode
-from penna.config.primitives import penna_home
+from penna.config.primitives import penna_home, project_dir
 from penna.config.rules import parse_rule
 from penna.context.compact import content_text, estimate_text, estimate_tokens
-from penna.context.config import legacy_memory_hints, project_dir
+from penna.context.config import legacy_memory_hints
 from penna.context.recap import RECAP_TITLE, build_recap, pick_models
 from penna.context.session import Session, sessions_dir
 from penna.permission.engine import MODE_LABELS, mode_table
-from penna.permission.trust import (
-    TrustStore,
-    normalize_dir,
-    project_trust_root,
-    scan_workspace_risks,
-)
+from penna.permission.trust import TrustStore, normalize_dir, scan_workspace_risks
 from penna.runtime.core.compaction import compact_now
 from penna.runtime.core.loop import ERROR_NOTE, INTERRUPTED_NOTE
 from penna.runtime.subagent.registry import MAIN
 from penna.tools.remote import RemoteError
 from penna.trace.export import export_trace
 from penna.utils.events import stream_text
+from penna.utils.gitroot import project_trust_root
 from penna.utils.remote import normalize_remote_posix
 from penna.utils.shell import current_shell
 

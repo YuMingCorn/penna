@@ -7,20 +7,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from penna.context.compact import (
-    CompactionConfig,
-    clear_old_tool_outputs,
-    estimate_tokens,
-)
-from penna.context.config import normalize_base_url
 from penna.context.session import Session
-from penna.permission.engine import is_read_only_bash
-from penna.permission.trust import normalize_dir
-from penna.task.store import TaskStore
 
 SETTINGS = settings(max_examples=150, deadline=None)
 

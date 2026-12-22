@@ -52,16 +52,17 @@ from penna.cli.slider import (
     slider_value_label,
 )
 from penna.cli.theme import current_theme
-from penna.config.primitives import PLACEHOLDER_LAN_BASE_URL, PLACEHOLDER_LOCAL_BASE_URL
-from penna.config.specs import SAMPLING_SPECS, mask_extra_body
-from penna.context.config import (
+from penna.config.primitives import (
     LOCAL_PROVIDER,
+    PLACEHOLDER_LAN_BASE_URL,
+    PLACEHOLDER_LOCAL_BASE_URL,
     PROVIDER_NAMES,
     mask_api_key,
     mask_url_password,
     parse_token_count,
     valid_env_name,
 )
+from penna.config.specs import SAMPLING_SPECS, mask_extra_body
 from penna.model.capabilities import ServerCapabilities, capabilities_for_node
 from penna.model.dialect import EngineProbe
 from penna.model.pool import MODEL_TIERS, normalize_tier

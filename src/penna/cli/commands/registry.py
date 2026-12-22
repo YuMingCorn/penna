@@ -11,13 +11,10 @@ from rich.console import Console
 from rich.text import Text
 
 from penna.cli.render import Renderer
+from penna.config.primitives import mask_url_password
 from penna.config.sources import Resolved, SourceInputs
-from penna.context.config import (
-    CONFIG_SPECS,
-    mask_extra_body,
-    mask_url_password,
-    resolve_config_settings,
-)
+from penna.config.specs import CONFIG_SPECS, mask_extra_body
+from penna.context.config import resolve_config_settings
 from penna.context.project import skill_command_message, skill_unmet, user_home
 from penna.context.settings import load_settings, settings_path_for_scope
 from penna.model.repetition import RepetitionConfig

@@ -4,9 +4,7 @@ import httpx
 from hypothesis import HealthCheck, assume, given, settings
 from hypothesis import strategies as st
 
-from penna.config import specs as config_specs
-from penna.context import config as context_config
-from penna.context.config import CONFIG_SPECS, mask_extra_body
+from penna.config.specs import CONFIG_SPECS, mask_extra_body
 from penna.model.client import ModelEndpointError, ModelHTTPError, explain_model_error
 
 PROPS = settings(max_examples=50, deadline=None, derandomize=True, database=None,
@@ -79,8 +77,5 @@ def test_mask_extra_body_masks_nested_secret_strings_and_preserves_numbers():
             "items": [{"access_token": "tok***1234"}, {"max_tokens": 512}],
         },
     }
-    assert context_config.ConfigSpec is config_specs.ConfigSpec
-    assert context_config.CONFIG_SPECS is config_specs.CONFIG_SPECS
-    assert context_config.mask_extra_body is config_specs.mask_extra_body
 
 

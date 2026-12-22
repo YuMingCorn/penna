@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from penna.context.config import user_config_dir
+from penna.config.primitives import user_config_dir
 from penna.context.user_file import sync_user_file
 
 

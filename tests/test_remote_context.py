@@ -8,12 +8,8 @@ from pathlib import Path, PurePosixPath
 
 import pytest
 
-from penna.context.config import (
-    sanitize_path_key,
-    traces_root,
-    user_config_dir,
-    user_project_dir,
-)
+from penna.config.primitives import user_config_dir
+from penna.context.config import sanitize_path_key, traces_root, user_project_dir
 from penna.context.memory.store import FileMemoryStore
 from penna.context.project import InstructionFile, ProjectContext
 from penna.context.prompt import shell_guidance, static_system_blocks, system_blocks

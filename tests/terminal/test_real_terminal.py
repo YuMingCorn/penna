@@ -14,7 +14,7 @@ import pytest
 from wcwidth import wcswidth
 
 from penna.cli.commands import HIDDEN_CONFIG_UI_KEYS
-from penna.context.config import CONFIG_SPECS
+from penna.config.specs import CONFIG_SPECS
 
 from .keys import CTRL_LEFT, CTRL_RIGHT, CTRL_U, DOWN, ENTER, UNKNOWN_CSI, UP, bracketed
 from .penna_app import panel_open, prompt_row, prompt_text

@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 
 from penna.config.defaults import int_constant
-from penna.context.config import ChildEnv
+from penna.config.primitives import ChildEnv
 from penna.runtime.core import hooks
 from penna.runtime.core.checks import EditCheck
 from penna.runtime.core.checks import _run as run_check

@@ -6,21 +6,18 @@ import importlib
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from penna.model.repetition import (
-        RepetitionAlert,
-        RepetitionConfig,
-        RepetitionDetector,
-    )
+    from penna.model.repetition import RepetitionConfig, RepetitionDetector
     from penna.model.structured import (
         OutputSchema,
         extract_structured_json,
         load_output_schema,
         validate_json_schema,
     )
+    from penna.utils.events import RepetitionAlert
 
 _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "OutputSchema": ("penna.model.structured", "OutputSchema"),
-    "RepetitionAlert": ("penna.model.repetition", "RepetitionAlert"),
+    "RepetitionAlert": ("penna.utils.events", "RepetitionAlert"),
     "RepetitionConfig": ("penna.model.repetition", "RepetitionConfig"),
     "RepetitionDetector": ("penna.model.repetition", "RepetitionDetector"),
     "extract_structured_json": ("penna.model.structured", "extract_structured_json"),

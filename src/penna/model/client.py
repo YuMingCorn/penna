@@ -39,12 +39,7 @@ from penna.model.dialect import (
     slots_from_sglang,
 )
 from penna.model.endpoint import Endpoint, ResizableSemaphore
-from penna.model.repetition import (
-    Channel,
-    RepetitionAlert,
-    RepetitionConfig,
-    RepetitionDetector,
-)
+from penna.model.repetition import RepetitionConfig, RepetitionDetector
 from penna.model.sampling import Sampling
 from penna.model.structured import (
     OutputSchema,
@@ -55,8 +50,10 @@ from penna.model.structured import (
 from penna.model.thinking import ThinkSplitter
 from penna.utils.async_ops import bounded_gather, settle
 from penna.utils.events import (
+    Channel,
     Event,
     Notice,
+    RepetitionAlert,
     StreamDone,
     TextDelta,
     ThinkingDelta,

@@ -23,7 +23,7 @@ from penna.cli.slider import (
     slider_value_label,
     step_slider,
 )
-from penna.context.config import CONFIG_SPECS
+from penna.config.specs import CONFIG_SPECS
 from tests.fake import FakeModel
 from tests.helpers.screen import dispatch_screen_key, dummy_screen
 from tests.helpers.state_and_config import make_app

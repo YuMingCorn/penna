@@ -16,8 +16,9 @@ def playwright_available() -> bool:
 
 from penna.config.defaults import int_constant
 from penna.config.primitives import env_raw
-from penna.tools.base import Tool, ToolContext, ToolOutput, obj, resolve_path, truncate
+from penna.tools.base import Tool, ToolContext, ToolOutput, obj, truncate
 from penna.tools.web import url_host
+from penna.utils.path_safety import resolve_path
 
 READ_ONLY_ACTIONS = {"read", "close"}
 ELEMENT_LIMIT = 60

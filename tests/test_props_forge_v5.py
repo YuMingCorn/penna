@@ -31,8 +31,13 @@ import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
+from penna.config.rules import parse_rule
 from penna.context.compact import strip_tail_noise
-from penna.context.plugins.discovery import PluginDiscoveryResult, PluginPack, approved_plugin_mcp
+from penna.context.plugins.discovery import (
+    PluginDiscoveryResult,
+    PluginPack,
+    approved_plugin_mcp,
+)
 from penna.context.settings import set_plugin_exec_approved
 from penna.model.client import _parse_tool_call_deltas
 from penna.model.dialect import slots_from_probe
@@ -44,15 +49,15 @@ from penna.permission.bash_policy import (
     _hides_effects,
     bash_outside_paths,
 )
-from penna.config.rules import parse_rule
-from tests.agent_factory import scoped_engine
 from penna.runtime.core.loop_guard import parse_llm_judge_verdict
 from penna.task.store import TaskError, TaskStore
-from penna.tools.base import Tool, ToolContext, ToolOutput, resolve_path
+from penna.tools.base import Tool, ToolContext, ToolOutput
 from penna.tools.files.search import _is_local_settings_path, filter_rg_lines
 from penna.tools.schema import KNOWN_TYPES, validate_args
+from penna.utils.path_safety import resolve_path
 from penna.utils.redact import redact
 from penna.utils.shell import anchored_program
+from tests.agent_factory import scoped_engine
 
 _SETTINGS = settings(max_examples=80, deadline=None, suppress_health_check=[HealthCheck.too_slow])
 

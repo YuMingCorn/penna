@@ -15,13 +15,7 @@ from penna.context.memory.store import (
     file_sha256,
     find_store_for_path,
 )
-from penna.tools.base import (
-    ToolContext,
-    ToolOutput,
-    is_secret_env_name,
-    resolve_path,
-    validate_path_input,
-)
+from penna.tools.base import ToolContext, ToolOutput
 from penna.tools.documents import DocumentError, document_lines
 from penna.tools.files.images import (
     IMAGE_EXTENSIONS,
@@ -37,6 +31,11 @@ from penna.tools.files.images import (
 )
 from penna.tools.remote.transport import RemoteConnectionError, RemoteRpcError
 from penna.utils.documents import MAX_TEXT_FILE_BYTES, decode_text, looks_binary
+from penna.utils.path_safety import (
+    is_secret_env_name,
+    resolve_path,
+    validate_path_input,
+)
 from penna.utils.remote import normalize_remote_posix, validate_remote_posix_input
 
 _UTF32_BOMS = (b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")

@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
-from penna.context.config import penna_home
+from penna.config.primitives import penna_home
 from penna.context.frontmatter import AGENT_FOREIGN_KNOWN_FIELDS
 from penna.utils.path_safety import clear_readonly
 

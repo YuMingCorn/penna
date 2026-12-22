@@ -12,8 +12,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-from penna.config.primitives import env_copy
-from penna.context.config import penna_home
+from penna.config.primitives import env_copy, penna_home
 from penna.context.plugins.models import (
     MarketplaceEntry,
     PluginInstallError,

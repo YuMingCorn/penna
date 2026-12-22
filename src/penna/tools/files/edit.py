@@ -26,7 +26,7 @@ from penna.context.memory.store import (
     write_memory_checked,
     write_memory_index_checked,
 )
-from penna.tools.base import ToolContext, resolve_path, validate_path_input
+from penna.tools.base import ToolContext
 from penna.tools.files.read import (
     file_read_digests,
     memory_hash_conflict,
@@ -43,6 +43,7 @@ from penna.tools.files.read import (
 )
 from penna.tools.remote.transport import RemoteConnectionError, RemoteRpcError
 from penna.utils.documents import BINARY_DOCUMENTS, document_suffix
+from penna.utils.path_safety import resolve_path, validate_path_input
 from penna.utils.remote import normalize_remote_posix, validate_remote_posix_input
 from penna.utils.temp_files import write_atomic
 

@@ -9,7 +9,7 @@ from collections.abc import Collection
 from pathlib import Path
 from typing import Any
 
-from penna.context.config import penna_home
+from penna.config.primitives import penna_home
 from penna.context.plugins.loader import load_manifest, load_plugin_pack
 from penna.context.plugins.marketplace import (
     async_clone_repo,

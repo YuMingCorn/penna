@@ -19,9 +19,9 @@ from typing import Any, Literal, Protocol, cast, get_args
 from urllib.parse import quote, unquote
 
 from penna.config.defaults import int_constant
-from penna.config.primitives import env_copy
+from penna.config.primitives import env_copy, user_config_dir
 from penna.context.compact import shorten_message
-from penna.context.config import sanitize_path_key, user_config_dir
+from penna.context.config import sanitize_path_key
 from penna.context.frontmatter import (
     DEFAULT_FRONTMATTER_MAX_BYTES,
     DEFAULT_FRONTMATTER_MAX_LINES,
