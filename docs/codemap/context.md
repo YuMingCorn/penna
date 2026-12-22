@@ -126,7 +126,7 @@ Read-only /recap conversation summary with a deterministic local fallback.
 - Functions: `gather(messages: Sequence[dict[str, Any]], tasks: Iterable[Any], focus: str, *, ...) -> RecapFacts` (`:80`); `transcript(messages: Sequence[dict[str, Any]], budget: int | None) -> str` (`:121`); `recap_request(messages: Sequence[dict[str, Any]], facts: RecapFacts, focus: str, *, bud...) -> list[dict[str, Any]]` (`:165`); `async model_recap(model: Any, messages: Sequence[dict[str, Any]], facts: RecapFacts, read_t...) -> str` (`:203`); `local_recap(facts: RecapFacts, focus: str) -> str` (`:212`); `pick_models(pool: Any, current: Any) -> list[Any]` (`:243`); `async build_recap(messages: Sequence[dict[str, Any]], tasks: Iterable[Any], models: Sequenc...) -> Recap` (`:279`)
 - Imported by: `cli/commands/session_cmd.py`
 
-## `src/penna/context/session.py` (1176L)
+## `src/penna/context/session.py` (1175L)
 
 - Types: [dataclass] `UnfinishedTool` (`:51`); [dataclass] `Orphan` (`:59`) (`line`); [dataclass] `Recovery` (`:72`) (`crashed`, `notices`); `Session` (`:504`) (`branch_cuts`, `create`, `reload_from_disk`, `load`, `latest`, `checkpoint_records` (+19 more))
 - Functions: `is_subagent_session(path: Path) -> bool` (`:42`); `sessions_dir(workdir: Path) -> Path` (`:46`); `session_turn_lock(session_path: Path, timeout_s: float) -> Iterator[None]` (`:181`); `safe_tool_arguments(raw: Any) -> str` (`:330`)

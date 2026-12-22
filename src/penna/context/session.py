@@ -819,11 +819,7 @@ class Session:
                         self._wal_cond.notify_all()
 
     def _write_batch_locked(self, batch: Sequence[dict[str, object]], *, force_sync: bool = False) -> bool:
-        pending: list[dict[str, object]] = []
-        if self._pending_disk:
-            pending.extend(self._pending_disk)
-        combined: list[dict[str, object]] = [*pending, *batch]
-        if not combined:
+        if not batch:
             return True
         folder = self.path.parent
         defer_fsync = (not force_sync) and _has_running_loop()
@@ -832,13 +828,11 @@ class Session:
                 folder.mkdir(parents=True, exist_ok=True)
                 self._folder_made = folder
             try:
-                _append_batch_raw(self.path, combined, fsync=not defer_fsync)
+                _append_batch_raw(self.path, batch, fsync=not defer_fsync)
             except FileNotFoundError:
                 folder.mkdir(parents=True, exist_ok=True)
-                _append_batch_raw(self.path, combined, fsync=not defer_fsync)
-            if pending:
-                del self._pending_disk[:len(pending)]
-            if defer_fsync and any(rec.get("kind") in DURABLE_KINDS for rec in combined):
+                _append_batch_raw(self.path, batch, fsync=not defer_fsync)
+            if defer_fsync and any(rec.get("kind") in DURABLE_KINDS for rec in batch):
                 self._schedule_bg_fsync()
             return True
         except OSError as exc:
@@ -886,12 +880,17 @@ class Session:
     def _enqueue_or_commit(self, rec: dict[str, object]) -> None:
         if self.persist and _has_running_loop() and not _is_session_lock_held(self.path):
             enqueued = False
-            with self._wal_cond:
-                if not self._wal_closed:
-                    self._ensure_wal_writer_locked()
-                    self._wal_queue.append(rec)
-                    self._wal_cond.notify_all()
-                    enqueued = True
+            with self._io_lock:
+                pending = list(self._pending_disk)
+                with self._wal_cond:
+                    if not self._wal_closed:
+                        self._ensure_wal_writer_locked()
+                        if pending:
+                            self._wal_queue.extend(pending)
+                            self._pending_disk.clear()
+                        self._wal_queue.append(rec)
+                        self._wal_cond.notify_all()
+                        enqueued = True
             if enqueued:
                 self._apply(rec)
                 return
