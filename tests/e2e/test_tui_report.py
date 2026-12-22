@@ -22,7 +22,7 @@ import pytest
 
 from penna.cli.theme import THEMES
 
-from ..terminal.keys import CTRL_D, DOWN, ESC, UP
+from ..terminal.keys import DOWN, ESC, UP
 from ..terminal.penna_app import prompt_text
 from .harness import RecordedRequest, Turn, message_text, say, use
 from .tui_support import (
@@ -117,7 +117,7 @@ def test_clear_leaves_no_old_transcript_card_or_scrollback_on_screen_or_in_the_e
             assert locate(term, "Fresh start.") is not None, term.dump()
             assert [m["role"] for m in server.requests[-1].messages] == ["system", "user"], "the model still got the old context"
 
-            term.send(CTRL_D * 2)
+            term.send("\x03\x03")
             assert term.wait_exit(30) == 0
             replay = ANSI.sub("", term.raw[term.raw.rfind(ALT_SCREEN_OFF):])
             assert "Welcome to penna" in replay
@@ -150,10 +150,10 @@ def theme_run(tmp_path_factory) -> ThemeRun:
                 if banner is None:
                     raise LookupError(f"no welcome banner on the screen\n{term.dump()}")
                 banner_before = cell_fg(term, *banner)
-                run_command(term, "/theme sunset", "已切換 TUI 主題為 sunset")
+                run_command(term, "/theme nebula", "已切換 TUI 主題為 nebula")
                 term.wait_stable(0.5)
                 banner = locate(term, "✻")
-                reply = locate(term, "已切換 TUI 主題為 sunset")
+                reply = locate(term, "已切換 TUI 主題為 nebula")
                 if banner is None or reply is None:
                     raise LookupError(f"banner {banner} or confirmation line {reply} not on the screen\n{term.dump()}")
                 return ThemeRun(before, chrome_colors(term), banner_before, cell_fg(term, *banner), cell_fg(term, *reply),
@@ -161,21 +161,21 @@ def theme_run(tmp_path_factory) -> ThemeRun:
 
 
 def test_theme_command_recolors_the_rule_prompt_status_bar_and_new_output_at_once(theme_run):
-    nebula, sunset = THEMES["nebula"], THEMES["sunset"]
-    assert theme_run.before == {"rule": hex_of(nebula.rule), "prompt": hex_of(nebula.accent),
-                                "status": hex_of(nebula.highlight_fg)}, theme_run.screen
-    assert theme_run.after == {"rule": hex_of(sunset.rule), "prompt": hex_of(sunset.accent),
-                               "status": hex_of(sunset.highlight_fg)}, theme_run.screen
-    assert theme_run.reply_color == hex_of(sunset.accent)          # the confirmation line is drawn in the new theme
-    assert theme_run.banner_before == hex_of(nebula.highlight_fg)  # the welcome mark is read from the right cell
+    sunset, nebula = THEMES["sunset"], THEMES["nebula"]
+    assert theme_run.before == {"rule": hex_of(sunset.rule), "prompt": hex_of(sunset.accent),
+                                "status": hex_of(sunset.highlight_fg)}, theme_run.screen
+    assert theme_run.after == {"rule": hex_of(nebula.rule), "prompt": hex_of(nebula.accent),
+                               "status": hex_of(nebula.highlight_fg)}, theme_run.screen
+    assert theme_run.reply_color == hex_of(nebula.accent)          # the confirmation line is drawn in the new theme
+    assert theme_run.banner_before == hex_of(sunset.highlight_fg)  # the welcome mark is read from the right cell
 
 
 @pytest.mark.xfail(strict=True, raises=AssertionError,
                    reason="item 3 (judgment call: it asks for more than the chrome): text printed before /theme, such "
                           "as the welcome banner, keeps the old theme's colors because it is stored as colored text")
 def test_theme_command_also_recolors_what_was_already_on_screen(theme_run):
-    assert theme_run.banner_after == hex_of(THEMES["sunset"].highlight_fg), (
-        f"banner border was {theme_run.banner_before!r}, is still {theme_run.banner_after!r} after /theme sunset")
+    assert theme_run.banner_after == hex_of(THEMES["nebula"].highlight_fg), (
+        f"banner border was {theme_run.banner_before!r}, is still {theme_run.banner_after!r} after /theme nebula")
 
 
 def test_theme_picker_previews_each_theme_while_moving_and_esc_puts_the_old_one_back(tmp_path):
@@ -188,7 +188,7 @@ def test_theme_picker_previews_each_theme_while_moving_and_esc_puts_the_old_one_
                 submit(term, "/theme")
                 term.wait_for("選擇 TUI 主題", 10)
                 time.sleep(0.8)                                                # the choice list ignores keys for 0.5 s
-                for key, name in ((DOWN, "sunset"), (DOWN, "forest")):
+                for key, name in ((DOWN, "nebula"), (DOWN, "forest")):
                     term.send(key)
                     term.wait_until(lambda: cell_fg(term, rule_row(term), 3) == hex_of(THEMES[name].rule), 10,
                                     f"the rule in the {name} color while the picker is on {name}")
