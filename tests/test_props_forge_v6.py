@@ -141,10 +141,6 @@ def _assert_strict_tool_pairing(messages: list[dict[str, object]]) -> None:
             i += 1
 
 
-# ---------------------------------------------------------------------------
-# 1. SSH Remote URI & POSIX path boundary (src/penna/utils/remote.py)
-# ---------------------------------------------------------------------------
-
 _SAFE_USER = st.from_regex(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,12}", fullmatch=True)
 _SAFE_DNS_HOST = st.from_regex(r"[A-Za-z0-9][A-Za-z0-9.-]{0,18}", fullmatch=True)
 _SAFE_IPV6_HOST = st.sampled_from(["::1", "2001:db8::1", "fe80::1", "fd00:1234::abcd"])
@@ -181,8 +177,6 @@ def test_prop_remote_target_canonical_uri_roundtrip_and_idempotence(
     assert is_remote_uri(canonical) is True
     assert is_remote_uri(Path(canonical)) is False
     assert "\\" not in canonical
-    # Trailing whitespace in the POSIX path tail is a known round-trip bug tracked by the xfail test below;
-    # interior trailing-space segments (e.g. "/trail /sub") remain covered here.
     assume(not canonical.endswith((" ", "\t")))
     assert canonicalize_remote_uri(canonical) == canonical
 
@@ -286,24 +280,20 @@ def test_prop_remote_posix_containment_and_rel_path_invariants(
     assert norm.startswith("/") and not norm.startswith("//")
     assert normalize_remote_posix(base, norm) == norm
 
-    # Containment invariants
     assert remote_is_relative_to(base, base) is True
     assert remote_is_relative_to(child, base) is True
     assert remote_is_relative_to(base + "2/" + child_parts[0], base) is False
     assert remote_is_relative_to(child + "\x00", base) is False
     assert remote_is_relative_to(rel_input, base) is False
 
-    # Strict POSIX case sensitivity
     swapped_base = "/" + "/".join(p.swapcase() if p.isalpha() else p for p in base_parts)
     if swapped_base != base:
         assert remote_is_relative_to(swapped_base + "/" + child_parts[0], base) is False
 
-    # Traversal escaping base is rejected
     ups = "/".join([".."] * (len(base_parts) + escape_depth - 1))
     escaping = f"{base}/{ups}/escaped"
     assert remote_is_relative_to(escaping, base) is False
 
-    # remote_rel_path round-trip
     rel = remote_rel_path(base, child)
     assert not rel.startswith("/") and not rel.startswith("..")
     assert normalize_remote_posix(base, rel) == child
@@ -312,7 +302,6 @@ def test_prop_remote_posix_containment_and_rel_path_invariants(
     sibling = base + "2/other"
     assert remote_rel_path(base, sibling) == sibling
 
-    # '~' without home fails closed
     with pytest.raises(ValueError):
         normalize_remote_posix(base, "~/secret", home=None)
 
@@ -332,10 +321,6 @@ def test_prop_remote_secret_env_name_case_sensitive_posix(suffix: str, parent: s
     assert is_remote_secret_env_name(f"{parent}.env:stream") is False
     assert is_remote_secret_env_name(f"{parent}.env ") is False
 
-
-# ---------------------------------------------------------------------------
-# 2. Remote worker / NDJSON transport (src/penna/tools/remote/)
-# ---------------------------------------------------------------------------
 
 _MALFORMED_LINE = st.one_of(
     st.just(""),
@@ -739,10 +724,6 @@ def test_prop_remote_worker_glob_hides_secrets_and_internal_penna() -> None:
             loop.close()
 
 
-# ---------------------------------------------------------------------------
-# 3. Permission Engine local + remote (src/penna/permission/engine.py)
-# ---------------------------------------------------------------------------
-
 _LC_SEG = st.from_regex(r"[a-z0-9_]{1,8}", fullmatch=True).filter(
     lambda s: s not in ("con", "prn", "aux", "nul")
 )
@@ -808,12 +789,10 @@ def test_prop_read_deny_filter_local_and_remote_parity(
             assert f_local(local_target) is True
             assert f_remote(remote_target) is True
 
-            # Non-matching sibling file agrees
             other_local = work / "other" / f"{file_stem}.log"
             other_remote = f"/srv/app/other/{file_stem}.log"
             assert f_local(other_local) == f_remote(other_remote)
 
-        # Remote filter fails closed on NUL bytes and unexpandable '~'
         assert f_remote("/srv/app/bad\x00file") is True
         no_home_filter = engine.read_deny_filter_remote(
             _make_remote_scope("default", workdir="/srv/app", home=None)
@@ -890,7 +869,6 @@ def test_prop_remote_secret_paths_and_plan_mode_monotonicity(
     """Secret remote files are never allowed via session_allow; Plan Mode denies all mutating remote tools."""
     scope = _make_remote_scope(mode, workdir="/srv/app", home="/home/alice")
     engine = PermissionEngine.from_strings()
-    # Populate session_allow broadly: guarded secret paths must still refuse session_allow.
     engine.session_allow = list(PermissionEngine.from_strings(allow=["Read", "Edit", "Bash"]).allow)
     if use_bash:
         tool = _TOOLS.get("Bash")
@@ -901,7 +879,6 @@ def test_prop_remote_secret_paths_and_plan_mode_monotonicity(
     assert tool is not None
     assert engine.check(scope, tool, args).verdict != "allow"
 
-    # Plan Mode denies every strictly mutating tool even with blanket allow + session_allow.
     plan_scope = _make_remote_scope("plan", workdir="/srv/app", home="/home/alice")
     for t in _TOOLS.tools.values():
         if t.kind == "bash":
@@ -951,10 +928,6 @@ def test_prop_remote_read_deny_filter_matches_check_oracle(
     check_denied = engine.check(scope, read_tool, {"file_path": target_path}).verdict == "deny"
     assert denied_fn(target_path) is check_denied
 
-
-# ---------------------------------------------------------------------------
-# 4. Context Compaction (src/penna/context/compact.py)
-# ---------------------------------------------------------------------------
 
 def _make_tool_pair(
     call_id: str,
@@ -1020,16 +993,13 @@ def test_prop_clear_old_tool_outputs_pairing_keep_idempotence_and_monotonicity(
     assert after_tokens <= before_tokens
 
     tool_msgs = [m for m in msgs if m.get("role") == "tool"]
-    # Recent `keep` results are untouched (when keep > 0).
     if keep > 0:
         for idx in range(max(0, len(tool_msgs) - keep), len(tool_msgs)):
             assert tool_msgs[idx]["content"] == before_tool_contents[idx]
-    # KEPT_TOOLS (Skill, AskUser) are never cleared.
     for idx, name in enumerate(tool_names):
         if name in KEPT_TOOLS:
             assert tool_msgs[idx]["content"] == before_tool_contents[idx]
 
-    # Externalized assistant args remain valid JSON dicts.
     for m in msgs:
         tcs = m.get("tool_calls")
         if isinstance(tcs, list):
@@ -1037,7 +1007,6 @@ def test_prop_clear_old_tool_outputs_pairing_keep_idempotence_and_monotonicity(
                 parsed = json.loads(tc["function"]["arguments"])
                 assert isinstance(parsed, dict)
 
-    # Idempotence: second pass clears nothing and keeps tokens identical.
     second_cleared = clear_old_tool_outputs(msgs, keep=keep, path_for=lambda cid: f".penna/out/{cid}.txt")
     assert second_cleared == []
     assert estimate_tokens(msgs) == after_tokens
@@ -1097,7 +1066,6 @@ def test_prop_externalize_tool_call_inputs_valid_json_idempotent_and_monotonic(
         assert stub.get("_externalized") is True
         assert "<context-pointer" in str(stub.get("context_pointer", ""))
 
-    # Idempotence
     out2, changed2 = externalize_tool_call_inputs(
         out,
         keep_recent_tool_results=keep_recent,
@@ -1248,7 +1216,6 @@ def test_prop_rehydrate_modified_files_budget_secrets_pointer_and_tag_escape(
         if res.files:
             assert rendered.startswith("<rehydrated-files>\n")
             assert rendered.endswith("\n</rehydrated-files>")
-            # Embedded closing tags in small.py must be escaped so there is only one real closing wrapper.
             assert rendered.count("\n</rehydrated-files>") == 1
         else:
             assert rendered == ""

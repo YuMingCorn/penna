@@ -45,6 +45,7 @@ import json
 import posixpath
 import sys
 import tempfile
+from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
@@ -74,7 +75,7 @@ from penna.tools.remote import (
     SshPipeTransport,
     build_ssh_argv,
 )
-from penna.tools.remote.transport import _PendingRequest
+from penna.tools.remote.transport import StreamCallback, _PendingRequest
 from penna.utils.remote import (
     RemoteTarget,
     _paths_conflict,
@@ -143,17 +144,11 @@ def _assert_strict_tool_pairing(messages: list[dict[str, object]]) -> None:
             i += 1
 
 
-# ===========================================================================
-# Domain A: SshPipeTransport / RemoteWorkspace / worker_src state machine
-# ===========================================================================
-
-
 def test_a1_transport_handshake_failure_states_and_zero_leaked_pending() -> None:
     """A1 (Exhaustive bounded check, 4 failure modes): failed connect leaves BROKEN, no proc, no pending."""
     target = RemoteTarget(host="loopback.test", requested_path="/")
 
     async def _run() -> None:
-        # Mode 1: empty argv
         t_empty = SshPipeTransport(target, command_factory=lambda _t: [])
         assert t_empty.state is ConnectionState.DISCONNECTED
         with pytest.raises(RemoteConnectionError):
@@ -163,7 +158,6 @@ def test_a1_transport_handshake_failure_states_and_zero_leaked_pending() -> None
         assert t_empty._proc is None
         assert t_empty.worker_info is None
 
-        # Mode 2: nonexistent executable
         t_noexe = SshPipeTransport(
             target,
             command_factory=lambda _t: ["penna_nonexistent_ssh_binary_v6_xyz"],
@@ -175,7 +169,6 @@ def test_a1_transport_handshake_failure_states_and_zero_leaked_pending() -> None
         assert t_noexe._proc is None
         assert t_noexe.worker_info is None
 
-        # Mode 3: child exits immediately with stderr before replying to hello
         t_crash = SshPipeTransport(
             target,
             command_factory=lambda _t: [
@@ -192,7 +185,6 @@ def test_a1_transport_handshake_failure_states_and_zero_leaked_pending() -> None
         assert t_crash._proc is None
         assert t_crash.worker_info is None
 
-        # Mode 4: child sends non-object JSON result for hello
         t_badhello = SshPipeTransport(
             target,
             command_factory=lambda _t: [
@@ -213,7 +205,6 @@ def test_a1_transport_handshake_failure_states_and_zero_leaked_pending() -> None
         assert t_badhello._proc is None
         assert t_badhello.worker_info is None
 
-        # Close from BROKEN always transitions cleanly to DISCONNECTED
         for tr in (t_empty, t_noexe, t_crash, t_badhello):
             await tr.aclose()
             assert tr.state is ConnectionState.DISCONNECTED
@@ -262,7 +253,6 @@ def test_a3_transport_eof_crash_and_aclose_drain_all_pending_futures() -> None:
 
         async def _run() -> None:
             for count in (1, 3, 5):
-                # Subcase 1: worker crashes mid-flight while `count` bash RPCs are pending
                 diagnostics: list[str] = []
                 ws = RemoteWorkspace(
                     RemoteTarget(host="loopback.test", requested_path=str(root)),
@@ -277,7 +267,6 @@ def test_a3_transport_eof_crash_and_aclose_drain_all_pending_futures() -> None:
                     asyncio.create_task(ws.run_bash(sleep_cmd, cwd=tempfile.gettempdir(), timeout=15.0))
                     for _ in range(count)
                 ]
-                # Wait until all `count` bash RPCs have registered in `_pending`
                 for _ in range(100):
                     if len(ws.transport._pending) == count:
                         break
@@ -291,12 +280,10 @@ def test_a3_transport_eof_crash_and_aclose_drain_all_pending_futures() -> None:
                 assert ws.state is ConnectionState.BROKEN
                 assert ws.transport._pending == {}
 
-                # Reconnect restores READY and emits diagnostic
                 await ws.connect()
                 assert ws.state is ConnectionState.READY
                 assert any("restored" in d.lower() for d in diagnostics)
 
-                # Subcase 2: aclose() drains all `count` pending futures to RemoteConnectionError
                 tasks2 = [
                     asyncio.create_task(ws.run_bash(sleep_cmd, cwd=tempfile.gettempdir(), timeout=15.0))
                     for _ in range(count)
@@ -318,6 +305,34 @@ def test_a3_transport_eof_crash_and_aclose_drain_all_pending_futures() -> None:
         asyncio.run(_run())
 
 
+class _SpyTransport(SshPipeTransport):
+    def __init__(self, target: RemoteTarget) -> None:
+        super().__init__(target, command_factory=_loopback_cmd)
+        self.observed_ids: list[int] = []
+
+    async def _send_request(
+        self,
+        method: str,
+        params: Mapping[str, object] | None,
+        *,
+        timeout: float | None,
+        on_stream: StreamCallback | None,
+    ) -> dict[str, object]:
+        before = self._next_id
+        res = await super()._send_request(method, params, timeout=timeout, on_stream=on_stream)
+        assert self._next_id > before
+        return res
+
+    async def _dispatch_line(self, line: str) -> None:
+        try:
+            obj = json.loads(line)
+            if isinstance(obj, dict) and isinstance(obj.get("id"), int) and "ok" in obj:
+                self.observed_ids.append(obj["id"])
+        except json.JSONDecodeError:
+            pass
+        await super()._dispatch_line(line)
+
+
 def test_a4_transport_concurrent_interleaving_monotonic_ids_and_isolation() -> None:
     """A4 (Real loopback worker, 16 concurrent interleaved RPCs): strict ID monotonicity & zero cross-talk."""
     with tempfile.TemporaryDirectory() as td:
@@ -325,35 +340,10 @@ def test_a4_transport_concurrent_interleaving_monotonic_ids_and_isolation() -> N
         (root / "seed.txt").write_text("seed-data", encoding="utf-8")
 
         async def _run() -> None:
-            ws = RemoteWorkspace(
-                RemoteTarget(host="loopback.test", requested_path=str(root)),
-                command_factory=_loopback_cmd,
-            )
+            transport = _SpyTransport(RemoteTarget(host="loopback.test", requested_path=str(root)))
+            ws = RemoteWorkspace.from_transport(transport)
             try:
                 await ws.connect()
-                observed_ids: list[int] = []
-                orig_send = ws.transport._send_request
-
-                async def _spy_send(method, params, *, timeout=None, on_stream=None):
-                    before = ws.transport._next_id
-                    res = await orig_send(method, params, timeout=timeout, on_stream=on_stream)
-                    after = ws.transport._next_id
-                    assert after > before
-                    return res
-
-                orig_dispatch = ws.transport._dispatch_line
-
-                async def _spy_dispatch(line: str) -> None:
-                    try:
-                        obj = json.loads(line)
-                        if isinstance(obj, dict) and isinstance(obj.get("id"), int) and "ok" in obj:
-                            observed_ids.append(obj["id"])
-                    except json.JSONDecodeError:
-                        pass
-                    await orig_dispatch(line)
-
-                ws.transport._send_request = _spy_send  # type: ignore[method-assign]
-                ws.transport._dispatch_line = _spy_dispatch  # type: ignore[method-assign]
 
                 async def _echo_bash(i: int) -> tuple[int, str]:
                     marker = f"MARKER_{i}_XYZ"
@@ -368,15 +358,16 @@ def test_a4_transport_concurrent_interleaving_monotonic_ids_and_isolation() -> N
                     rr = await ws.read_file(fname)
                     return i, rr.data
 
-                id_before = ws.transport._next_id
+                transport.observed_ids.clear()
+                id_before = transport._next_id
                 bash_coros = [_echo_bash(i) for i in range(8)]
                 rw_coros = [_write_read(i) for i in range(8)]
                 all_results = await asyncio.gather(*bash_coros, *rw_coros)
 
-                assert ws.transport._next_id == id_before + 24  # 8 bash + 8 write + 8 read
-                assert len(observed_ids) == len(set(observed_ids)) == 24
-                assert sorted(observed_ids) == list(range(id_before + 1, id_before + 25))
-                assert ws.transport._pending == {}
+                assert transport._next_id == id_before + 24
+                assert len(transport.observed_ids) == len(set(transport.observed_ids)) == 24
+                assert sorted(transport.observed_ids) == list(range(id_before + 1, id_before + 25))
+                assert transport._pending == {}
                 assert ws.state is ConnectionState.READY
 
                 for i, out in all_results[:8]:
@@ -454,10 +445,6 @@ def test_a7_worker_read_file_max_bytes_zero_counterexample() -> None:
             loop.close()
 
 
-# ===========================================================================
-# Domain B: Algebraic invariants of POSIX path & SSH target ops (remote.py)
-# ===========================================================================
-
 _BOUNDED_POSIX_UNIVERSE: tuple[str, ...] = (
     "/",
     "//",
@@ -498,7 +485,6 @@ def test_b1_remote_is_relative_to_partial_order_exhaustive() -> None:
     """B1 (Exhaustive bounded check over 25 POSIX paths = 15,625 triples): preorder/poset laws."""
     u = _BOUNDED_POSIX_UNIVERSE
 
-    # Reflexivity on all valid non-empty non-NUL paths
     for x in u:
         assert remote_is_relative_to(x, x) is True, x
     for bad in ("", "\x00", "/a\x00b"):
@@ -506,27 +492,22 @@ def test_b1_remote_is_relative_to_partial_order_exhaustive() -> None:
         assert remote_is_relative_to(bad, "/") is False
         assert remote_is_relative_to("/", bad) is False
 
-    # Antisymmetry modulo POSIX normalization equivalence
     for x, y in itertools.product(u, repeat=2):
         if remote_is_relative_to(x, y) and remote_is_relative_to(y, x):
             assert _norm_for_order(x) == _norm_for_order(y), (x, y)
 
-    # Transitivity
     for x, y, z in itertools.product(u, repeat=3):
         if remote_is_relative_to(x, y) and remote_is_relative_to(y, z):
             assert remote_is_relative_to(x, z) is True, (x, y, z)
 
-    # Absolute vs relative domain separation
     abs_paths = [p for p in u if p.startswith("/")]
     rel_paths = [p for p in u if not p.startswith("/")]
     for a, r in itertools.product(abs_paths, rel_paths):
         assert remote_is_relative_to(a, r) is False, (a, r)
         assert remote_is_relative_to(r, a) is False, (r, a)
 
-    # Case sensitivity: /A is distinct from /a
     assert remote_is_relative_to("/A/b", "/a") is False
     assert remote_is_relative_to("/a/b", "/A") is False
-    # Sibling prefix boundary: /ab and /a/bc are not under /a or /a/b
     assert remote_is_relative_to("/ab", "/a") is False
     assert remote_is_relative_to("/a/bc", "/a/b") is False
 
@@ -615,15 +596,12 @@ def test_b3_scp_vs_uri_equivalence_and_colons_ipv6(
     assert t_scp.port is None
     assert t_scp.requested_path == scp_path
 
-    # Explicit colon-in-path equivalence
     colon_scp = f"{prefix}{auth_host}:/srv/pkg:v1/app:2"
     colon_uri = f"ssh://{prefix}{auth_host}/srv/pkg:v1/app:2"
     assert parse_ssh_target(colon_scp) == parse_ssh_target(colon_uri)
 
-    # Bare '~' equivalence
     assert parse_ssh_target(f"{prefix}{auth_host}:~") == parse_ssh_target(f"ssh://{prefix}{auth_host}/~")
 
-    # Relative SCP path (not starting with '/' or '~/') stays distinct from URI absolute path
     rel_scp = parse_ssh_target(f"{prefix}{auth_host}:rel/dir")
     assert rel_scp.requested_path == "rel/dir"
     with pytest.raises(ValueError, match="no resolved absolute POSIX path"):
@@ -654,7 +632,6 @@ def test_b4_build_ssh_argv_option_injection_impossible(
     assert argv[0] == "ssh"
     assert argv[1] == "-T"
     sep = argv.index("--")
-    # Every token before "--" is either ssh, -T, or the validated "-p <port>" pair
     opts = argv[2:sep]
     if port is None:
         assert opts == []
@@ -667,7 +644,6 @@ def test_b4_build_ssh_argv_option_injection_impossible(
     assert not any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in dest)
     assert argv[sep + 2 :] == [REMOTE_BOOTSTRAP_CMD]
 
-    # Leading-dash option-like payloads cannot pass parse_ssh_target
     for evil in ("-oProxyCommand=id", "-F/etc/passwd", "--help"):
         with pytest.raises(ValueError):
             parse_ssh_target(evil)
@@ -717,10 +693,6 @@ def test_b7_parse_scp_target_double_slash_path_counterexample() -> None:
     assert target.host == "devbox"
     assert target.requested_path == "//"
 
-
-# ===========================================================================
-# Domain C: PermissionEngine lattice, plan upper-bound, remote Bash guards
-# ===========================================================================
 
 _RULE_POOL_READ = ("Read", "Read(src/**)", "Read(src/app.py)", "Read(./**)", "Read(//etc/**)")
 _RULE_POOL_EDIT = ("Edit", "Edit(src/**)", "Edit(src/app.py)", "Write(src/app.py)")
@@ -816,12 +788,16 @@ def test_c1_multi_rule_lattice_monotonicity_deny_ask_allow(
 def test_c2_plan_mode_is_strict_upper_bound_for_mutating_ops_exhaustive() -> None:
     """C2 (Exhaustive bounded check, 6 mutating ops x 6 modes x 4 rule configs x local/remote = 288 cases)."""
     merge_tool = Tool("MergeWorktree", "", {}, run=None, kind="git_merge", read_only=False)
-    browser = browser_tool(BrowserSession(None))  # type: ignore[arg-type]
+    browser = browser_tool(BrowserSession())
+    write_tool = _TOOLS.get("Write")
+    edit_tool = _TOOLS.get("Edit")
+    bash_tool = _TOOLS.get("Bash")
+    assert write_tool is not None and edit_tool is not None and bash_tool is not None
     mutating_cases: list[tuple[Tool, dict[str, object]]] = [
-        (_TOOLS.get("Write"), {"file_path": "src/a.py", "content": "x"}),  # type: ignore[list-item]
-        (_TOOLS.get("Edit"), {"file_path": "src/a.py", "old_string": "a", "new_string": "b"}),  # type: ignore[list-item]
-        (_TOOLS.get("Bash"), {"command": "touch a.txt"}),  # type: ignore[list-item]
-        (_TOOLS.get("Bash"), {"command": "rm -rf build"}),  # type: ignore[list-item]
+        (write_tool, {"file_path": "src/a.py", "content": "x"}),
+        (edit_tool, {"file_path": "src/a.py", "old_string": "a", "new_string": "b"}),
+        (bash_tool, {"command": "touch a.txt"}),
+        (bash_tool, {"command": "rm -rf build"}),
         (browser, {"action": "screenshot", "path": "shots/a.png"}),
         (browser, {"action": "click", "selector": "#btn"}),
         (merge_tool, {"taskId": "1"}),
@@ -868,7 +844,6 @@ def test_c3_remote_bash_traversal_protected_paths_and_bypass_system_dirs() -> No
     read = _TOOLS.get("Read")
     assert bash is not None and edit is not None and read is not None
 
-    # 1. Protected/secret paths via traversal or home expansion never pass session_allow
     guarded_cmds = (
         "cat .env",
         "cat ./.env",
@@ -892,7 +867,6 @@ def test_c3_remote_bash_traversal_protected_paths_and_bypass_system_dirs() -> No
             verdict = eng.check(scope, bash, {"command": cmd}).verdict
             assert verdict != "allow", (mode, cmd, verdict)
 
-    # 2. bypassPermissions hard-denies `rm -rf /` and still asks on remote POSIX system dirs, control files, and .git
     bypass_scope = _make_remote_scope(
         "bypassPermissions",
         workdir="/srv/app",
@@ -920,7 +894,6 @@ def test_c3_remote_bash_traversal_protected_paths_and_bypass_system_dirs() -> No
         verdict = bypass_eng.check(bypass_scope, bash, {"command": cmd}).verdict
         assert verdict == "ask", (cmd, verdict)
 
-    # 3. Direct Edit traversal to control files asks under bypassPermissions
     for bad_edit_path in (
         ".penna/settings.json",
         "sub/../.penna/settings.local.json",
@@ -930,7 +903,6 @@ def test_c3_remote_bash_traversal_protected_paths_and_bypass_system_dirs() -> No
     ):
         assert bypass_eng.check(bypass_scope, edit, {"file_path": bad_edit_path}).verdict == "ask", bad_edit_path
 
-    # 4. Strict POSIX case sensitivity for remote Read deny rules across normalized spellings
     case_scope = _make_remote_scope("default", workdir="/srv/app", home="/home/alice")
     case_eng = PermissionEngine.from_strings(deny=["Read(Secret.txt)"])
     for same_file in ("Secret.txt", "./Secret.txt", "sub/../Secret.txt", "/srv/app/Secret.txt", "/srv/app//Secret.txt"):
@@ -980,11 +952,6 @@ def test_c6_remote_protected_path_fails_safe_on_case_variants() -> None:
     edit = _TOOLS.get("Edit")
     assert edit is not None
     assert eng.check(scope, edit, {"file_path": "AGENTS.MD"}).verdict == "ask"
-
-
-# ===========================================================================
-# Domain D: Compaction stateful RuleBasedStateMachine (context/compact.py)
-# ===========================================================================
 
 
 class _CompactStateMachine(RuleBasedStateMachine):
@@ -1122,7 +1089,6 @@ class _CompactStateMachine(RuleBasedStateMachine):
         after = estimate_tokens(self.messages)
         assert after <= before
         self.cleared_any_tool = True
-        # KEPT_TOOLS results must remain untouched by clear_old_tool_outputs
         for idx, orig in self.kept_tool_originals.items():
             assert self.messages[idx]["content"] == orig
 
@@ -1153,7 +1119,6 @@ class _CompactStateMachine(RuleBasedStateMachine):
         after = estimate_tokens(out)
         assert after <= before
         self.messages = out
-        # progressive_hard_truncate is allowed to truncate non-KEPT tool payloads
         self.kept_tool_originals.clear()
 
     @rule(
@@ -1204,8 +1169,6 @@ class _CompactStateMachine(RuleBasedStateMachine):
             assert self.messages
             assert self.messages[0]["content"] == self.header_content
 
-        # Every previously valid JSON dict argument remains valid JSON dict;
-        # every externalized stub is valid JSON dict with _externalized=True.
         for i, msg in enumerate(self.messages):
             tcs = msg.get("tool_calls")
             if not isinstance(tcs, list):
