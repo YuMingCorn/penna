@@ -90,6 +90,41 @@ def test_guard_catches_broken_lazy_target_statically(tmp_path: Path) -> None:
     assert "penna.runtime.deleted_mod" in broken[0].message
 
 
+def test_guard_validates_lazy_barrel_exports_and_rejects_broken_targets(tmp_path: Path) -> None:
+    repo = _scaffold_min_repo(tmp_path)
+    model_dir = repo / "src" / "penna" / "model"
+    model_dir.mkdir(parents=True, exist_ok=True)
+    (model_dir / "real.py").write_text('"""Real model helper."""\n\nX = 1\n', encoding="utf-8")
+    init_py = model_dir / "__init__.py"
+    init_py.write_text(
+        '"""Lazy barrel."""\n'
+        "import importlib\n"
+        '_LAZY_IMPORTS = {"X": ("penna.model.real", "X")}\n'
+        '__all__ = ["X"]\n'
+        "def __getattr__(name: str) -> object:\n"
+        "    mod_name, attr = _LAZY_IMPORTS[name]\n"
+        "    return getattr(importlib.import_module(mod_name), attr)\n",
+        encoding="utf-8",
+    )
+    baseline = guard.build_baseline_from_repo(repo, with_mypy_cli=False)
+    assert guard.evaluate_guard(repo, baseline, with_mypy_cli=False).ok
+
+    init_py.write_text(
+        '"""Lazy barrel."""\n'
+        "import importlib\n"
+        '_LAZY_IMPORTS = {"X": ("penna.model.missing", "X")}\n'
+        '__all__ = ["X", "Y"]\n'
+        "def __getattr__(name: str) -> object:\n"
+        "    mod_name, attr = _LAZY_IMPORTS[name]\n"
+        "    return getattr(importlib.import_module(mod_name), attr)\n",
+        encoding="utf-8",
+    )
+    report = guard.evaluate_guard(repo, baseline, with_mypy_cli=False)
+    broken = [v.message for v in report.violations if v.rule_id == "magic.lazy_target_broken"]
+    assert any("penna.model.missing" in m for m in broken)
+    assert any("'Y'" in m and "_LAZY_IMPORTS" in m for m in broken)
+
+
 def test_guard_catches_quality_and_security_redlines_on_new_file(tmp_path: Path) -> None:
     repo = _scaffold_min_repo(tmp_path)
     baseline = guard.build_baseline_from_repo(repo, with_mypy_cli=False)

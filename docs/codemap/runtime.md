@@ -7,7 +7,9 @@ Back to [CODEBASE_MAP.md](../../CODEBASE_MAP.md). Signatures are abbreviated wit
 ## `src/penna/runtime/__init__.py` (0L)
 
 
-## `src/penna/runtime/agent/__init__.py` (10L)
+## `src/penna/runtime/agent/__init__.py` (30L)
+
+Lazy exports for agent container and run configuration types.
 
 - `__all__`: `Agent`, `RunConfig`, `RuntimeServices`
 - Tested by: `tests/test_agent_defs_compat.py`, `tests/test_p0_startup_warnings.py`
@@ -16,7 +18,7 @@ Back to [CODEBASE_MAP.md](../../CODEBASE_MAP.md). Signatures are abbreviated wit
 
 - `__all__`: `CONFIG_DERIVATIONS`, `POLICY_KEY`, `POSITIVE_LIMITS`, `PROMPT_CONFIG_FIELDS`, `SCOPE_DERIVATIONS`, `SUBAGENT_AUTO_BUDGET_WINDOW_MULTIPLE`, `SUBAGENT_FALLBACK_TOKEN_BUDGET`, `Agent`, `AgentScope`, `AskUserFn`, `BackgroundPermissionDecision`, `BackgroundPermissionQueue`, `BackgroundPermissionRequest`, `ChildSpec`, `Derivation`, `Inherit`, `RunConfig`, `RuntimeServices`, `SteerFn`, `child_session`, `derive`, `new_run_limits`, `new_subagent_run_limits`, `policy`, `policy_of`, `resolve_subagent_token_budget`, `resolve_token_budget`, `run_all_closers`
 - Types: [dataclass] `RuntimeServices` (`:94`) (`minimal`, `next_owner_id`, `shared_workspace_lock`, `bg_subagent_slots`, `sync_concurrency`, `set_background_event_sink` (+2 more)); [dataclass] `Agent` (`:218`) (`create`, `lead_model`, `adopt_session`, `take_system_reminder`, `begin_session`, `end_session` (+26 more))
-- Imported by: `cli/acp.py`, `cli/app.py`, `runtime/agent/__init__.py`
+- Imported by: `cli/acp.py`, `cli/app.py`
 - Tested by: `tests/agent_factory.py`, `tests/e2e/test_memory_scopes.py`, `tests/test_acp_stdio.py`, `tests/test_adr0027_claude_aligned_memory.py`, `tests/test_clear_latency.py`, `tests/test_hot_reload_concurrency.py`, `tests/test_project_discovery_trust.py`, `tests/test_slot_priority_and_policy.py`, `tests/test_startup_ordering.py`, `tests/test_structured_outputs.py`, `tests/test_subagent_budget.py`, `tests/test_subagent_handoff.py`, `tests/test_subagent_shared_write.py`, `tests/test_subagent_transcript.py`, `tests/test_trace_opt_in_and_schema.py`
 
 ## `src/penna/runtime/agent/config.py` (528L)
@@ -24,7 +26,7 @@ Back to [CODEBASE_MAP.md](../../CODEBASE_MAP.md). Signatures are abbreviated wit
 - `__all__`: `CONFIG_DERIVATIONS`, `POLICY_KEY`, `POSITIVE_LIMITS`, `PROMPT_CONFIG_FIELDS`, `SCOPE_DERIVATIONS`, `SUBAGENT_AUTO_BUDGET_WINDOW_MULTIPLE`, `SUBAGENT_FALLBACK_TOKEN_BUDGET`, `AgentScope`, `AskUserFn`, `BackgroundPermissionDecision`, `BackgroundPermissionQueue`, `BackgroundPermissionRequest`, `ChildSpec`, `Derivation`, `Inherit`, `RunConfig`, `SteerFn`, `child_session`, `default_tool_timeout_s`, `derive`, `enforce_single_slot_memory_policy`, `new_run_limits`, `new_subagent_run_limits`, `policy`, `policy_of`, `resolve_subagent_token_budget`, `resolve_token_budget`, `run_all_closers`
 - Types: [Enum] `Inherit` (`:63`); [dataclass] `RunConfig` (`:84`) (`effective_memory_recall`); [dataclass] `BackgroundPermissionDecision` (`:172`); [dataclass] `BackgroundPermissionRequest` (`:179`); `BackgroundPermissionQueue` (`:193`) (`has_handler`, `set_handler`, `pending`, `pending_count`, `resolve`, `deny_all` (+1 more)); [dataclass] `AgentScope` (`:315`) (`is_lead`); [dataclass] `ChildSpec` (`:344`)
 - Functions: `default_tool_timeout_s() -> float` (`:59`); `policy(inherit_policy: Inherit, **kwargs) -> Any` (`:72`); `policy_of(f: Field[Any]) -> Inherit` (`:76`); `async run_all_closers(closers: Iterable[Callable[[],..., timeout_s: float | None) -> None` (`:152`); `derive(current: D, derivations: Mapping[str, Derivation], parent: Agent, spec: C...) -> D` (`:425`); `resolve_token_budget(config: RunConfig, window_tokens: int) -> int` (`:442`); `resolve_subagent_token_budget(config: RunConfig, window_tokens: int) -> int` (`:450`); `new_run_limits(config: RunConfig, window_tokens: int) -> RunLimits` (`:457`); `new_subagent_run_limits(config: RunConfig, parent_run: RunLimits, window_tokens: int) -> RunLimits` (`:465`); `enforce_single_slot_memory_policy(config: RunConfig, policy_result: SlotMemoryPolicy) -> RunConfig` (`:476`); `child_session(parent: Session, name: str) -> Session` (`:489`)
-- Imported by: `runtime/agent/__init__.py`, `runtime/agent/agent.py`
+- Imported by: `runtime/agent/agent.py`
 - Tested by: `tests/e2e/test_memory_scopes.py`, `tests/test_slot_priority_and_policy.py`
 
 ## `src/penna/runtime/agent/defs.py` (474L)

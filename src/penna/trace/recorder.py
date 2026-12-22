@@ -171,7 +171,16 @@ class EventsRead(NamedTuple):
     size: int
 
 
-def _read_from(events: Path, offset: int = 0, base: int = 0) -> EventsRead:
+_SEQ_PREFIX_RE = re.compile(rb'^\s*\{\s*"seq"\s*:\s*(\d+)\b')
+
+
+def _read_from(
+    events: Path,
+    offset: int = 0,
+    base: int = 0,
+    *,
+    row_types: frozenset[str] | None = None,
+) -> EventsRead:
     with events.open("rb") as f:
         f.seek(offset)
         data = f.read()
@@ -181,17 +190,35 @@ def _read_from(events: Path, offset: int = 0, base: int = 0) -> EventsRead:
             f.write(b"\n")
     top = base
     rows: list[dict[str, Any]] = []
-    for line in data.splitlines():
+    lines = data.splitlines()
+    last_idx = len(lines) - 1
+    type_needles = (
+        tuple(f'"{t}"'.encode() for t in row_types)
+        if row_types is not None
+        else ()
+    )
+    for idx, line in enumerate(lines):
+        if row_types is not None and not (partial and idx == last_idx):
+            if not (type_needles and any(needle in line for needle in type_needles)):
+                m = _SEQ_PREFIX_RE.match(line)
+                if m is not None and line.rstrip().endswith(b"}"):
+                    seq_val = int(m.group(1))
+                    if seq_val > top:
+                        top = seq_val
+                    continue
         try:
             row = json.loads(line)
             top = max(top, int(row["seq"]))
         except (ValueError, KeyError, TypeError):
             continue
-        rows.append(row)
+        if row_types is None or row.get("type") in row_types:
+            rows.append(row)
     return EventsRead(top + partial, rows, offset + len(data) + partial)
 
 
 _SOURCE_SHA = ""
+_SOURCE_SHA_LOCK = threading.Lock()
+_SOURCE_SHA_STARTED = False
 
 
 def _source_sha() -> str:
@@ -202,9 +229,33 @@ def _source_sha() -> str:
         try:
             for p in sorted(pkg.rglob("*.py")):
                 h.update(p.relative_to(pkg).as_posix().encode() + b"\0" + p.read_bytes() + b"\0")
-            _SOURCE_SHA = h.hexdigest()[:12]
+            digest = h.hexdigest()[:12]
         except OSError:
             return ""
+        with _SOURCE_SHA_LOCK:
+            if not _SOURCE_SHA:
+                _SOURCE_SHA = digest
+    return _SOURCE_SHA
+
+
+def _schedule_source_sha() -> None:
+    global _SOURCE_SHA_STARTED
+    if _SOURCE_SHA:
+        return
+    with _SOURCE_SHA_LOCK:
+        if _SOURCE_SHA or _SOURCE_SHA_STARTED:
+            return
+        _SOURCE_SHA_STARTED = True
+    threading.Thread(
+        target=_source_sha,
+        name="penna-trace-source-sha",
+        daemon=True,
+    ).start()
+
+
+def _cached_source_sha() -> str:
+    if not _SOURCE_SHA:
+        _schedule_source_sha()
     return _SOURCE_SHA
 
 
@@ -349,6 +400,9 @@ class Trace:
 
     def _open(self, session: Any) -> None:
         events = self._events_path
+        sandbox_meta = getattr(session, "sandbox_status", None)
+        source_sha = _cached_source_sha()
+        version = _harness_version()
         try:
             self.root.mkdir(parents=True, exist_ok=True, mode=PRIVATE_DIR_MODE)
             if events.is_file():
@@ -357,18 +411,19 @@ class Trace:
                         stack.enter_context(file_lock(self._lock_path, 2))
                     except (TimeoutError, OSError):
                         pass
-                    self._seq, rows, self._events_file_size = _read_from(events)
+                    self._seq, rows, self._events_file_size = _read_from(
+                        events, row_types=frozenset({"tool_output"})
+                    )
                 for r in rows:
                     if r.get("type") == "tool_output" and r.get("agent") and r.get("file"):
                         self._remember(r["agent"], str(r.get("tool_call_id") or ""), str(self.root / r["file"]))
             manifest = self.root / "manifest.json"
-            sandbox_meta = getattr(session, "sandbox_status", None)
             if not manifest.is_file():
                 manifest_payload: dict[str, Any] = {
                     "schema": SCHEMA, "run_id": self.root.name, "created": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
                     "workdir": str(session.workdir or ""),
-                    "session_file": str(session.path), "harness_version": _harness_version(),
-                    "harness_source_sha": _source_sha(),
+                    "session_file": str(session.path), "harness_version": version,
+                    "harness_source_sha": source_sha,
                     "python": sys.version.split()[0], "platform": _platform_label(),
                 }
                 if isinstance(sandbox_meta, dict):
@@ -385,8 +440,8 @@ class Trace:
         start_fields: dict[str, Any] = {
             "pid": os.getpid(),
             "session_file": str(session.path),
-            "harness_version": _harness_version(),
-            "harness_source_sha": _source_sha(),
+            "harness_version": version,
+            "harness_source_sha": source_sha,
         }
         if isinstance(sandbox_meta, dict):
             start_fields["sandbox"] = dict(sandbox_meta)
@@ -463,7 +518,9 @@ class Trace:
                 from_offset = self._events_file_size if size > self._events_file_size else 0
                 with self._pending_lock:
                     cur_seq = self._seq
-                ext_top, _, self._events_file_size = _read_from(events, from_offset, cur_seq)
+                ext_top, _, self._events_file_size = _read_from(
+                    events, from_offset, cur_seq, row_types=frozenset()
+                )
                 with self._pending_lock:
                     if ext_top > self._seq:
                         self._seq = ext_top

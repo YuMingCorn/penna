@@ -18,7 +18,7 @@ Low-level asyncio concurrency primitives shared across model, tools, task, and r
 ## `src/penna/utils/documents.py` (121L)
 
 - Functions: `decode_text(data: bytes) -> tuple[str, str]` (`:23`); `document_suffix(path: Path) -> str` (`:39`); `looks_binary(data: bytes) -> bool` (`:85`)
-- Imported by: `context/compact.py`, `tools/documents.py`, `tools/files/__init__.py`, `tools/files/edit.py`, `tools/files/read.py`, `tools/files/search.py`, `tools/symbols.py`, `tools/web.py`
+- Imported by: `context/compact.py`, `tools/documents.py`, `tools/files/edit.py`, `tools/files/read.py`, `tools/files/search.py`, `tools/symbols.py`, `tools/web.py`
 
 ## `src/penna/utils/events.py` (501L)
 

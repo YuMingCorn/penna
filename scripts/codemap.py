@@ -288,6 +288,7 @@ BUSINESS_CAPABILITY_INDEX: tuple[Capability, ...] = (
             "tools/files/edit.py",
             "tools/files/search.py",
             "tools/files/images.py",
+            "tools/files/toolset.py",
             "tools/bash.py",
             "tools/web.py",
             "tools/web_search.py",
@@ -356,6 +357,9 @@ LAZY_TABLES: tuple[LazyTable, ...] = (
     LazyTable("penna.cli.app", "_LAZY_IMPORTS", "CLI composition root deferred symbols (`__getattr__`)"),
     LazyTable("penna.cli.commands", "_EXPORT_MAP", "Slash command lazy registry (`__getattr__`)"),
     LazyTable("penna.cli.launch", "_BACKGROUND_PRELOAD_MODULES", "Async post-Frame-1 background preload targets"),
+    LazyTable("penna.model", "_LAZY_IMPORTS", "Model package lazy re-exports (`__getattr__`)"),
+    LazyTable("penna.runtime.agent", "_LAZY_IMPORTS", "Runtime agent package lazy re-exports (`__getattr__`)"),
+    LazyTable("penna.tools.files", "_LAZY_IMPORTS", "File tools package lazy re-exports (`__getattr__`)"),
 )
 
 DEFAULT_SPEC = CodemapSpec(

@@ -21,17 +21,17 @@ Standard ACP (Agent Client Protocol) JSON-RPC 2.0 stdio adapter for Penna.
 - Imported by: `cli/__init__.py`
 - Tested by: `tests/test_acp_stdio.py`, `tests/test_wave2_startup.py`
 
-## `src/penna/cli/app.py` (1504L)
+## `src/penna/cli/app.py` (1509L)
 
-- Functions: `build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]` (`:277`); `cycle_permission_mode(agent: Agent, *, console: Console | None) -> str` (`:539`); `make_permission_prompt(console: Console, renderer: Renderer, router: InputRouter, lock: asyncio....)` (`:554`); `make_background_permission_handler(can_use_tool)` (`:603`); `make_user_asker(renderer: Renderer, router: InputRouter, lock: asyncio.Lock)` (`:633`); `async settle_other_nodes(agent: Agent) -> None` (`:642`); `try_build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config] | None` (`:761`); `run_init(args: argparse.Namespace, console: Console) -> int` (`:850`); `compose_print_prompt(cli_prompt: str, stdin_text: str) -> str` (`:927`); `async amain(argv, *, boot: BootstrapState | None, args: argparse.Namespace | ..., dec...) -> int` (`:1042`); `async run_session(args: argparse.Namespace, boot: BootstrapState, console: Console, agent: ...) -> int` (`:1276`); `main(argv, *, boot: BootstrapState | None, args: argparse.Namespace | ..., dec...) -> None` (`:1478`)
+- Functions: `build(args: argparse.Namespace, console: Console, *, loaded_env: LoadedEnv | None) -> tuple[Agent, Config]` (`:280`); `cycle_permission_mode(agent: Agent, *, console: Console | None) -> str` (`:544`); `make_permission_prompt(console: Console, renderer: Renderer, router: InputRouter, lock: asyncio....)` (`:559`); `make_background_permission_handler(can_use_tool)` (`:608`); `make_user_asker(renderer: Renderer, router: InputRouter, lock: asyncio.Lock)` (`:638`); `async settle_other_nodes(agent: Agent) -> None` (`:647`); `try_build(args: argparse.Namespace, console: Console, *, loaded_env: LoadedEnv | None) -> tuple[Agent, Config] | None` (`:766`); `run_init(args: argparse.Namespace, console: Console) -> int` (`:855`); `compose_print_prompt(cli_prompt: str, stdin_text: str) -> str` (`:932`); `async amain(argv, *, boot: BootstrapState | None, args: argparse.Namespace | ..., dec...) -> int` (`:1047`); `async run_session(args: argparse.Namespace, boot: BootstrapState, console: Console, agent: ...) -> int` (`:1281`); `main(argv, *, boot: BootstrapState | None, args: argparse.Namespace | ..., dec...) -> None` (`:1483`)
 - Imported by: `cli/acp.py`, `cli/launch.py`
-- Tested by: `tests/helpers/skill_command.py`, `tests/sigint_child.py`, `tests/test_adr0027_claude_aligned_memory.py`, `tests/test_cli_contracts_and_plugin_alias.py`, `tests/test_mcp_modern.py`, `tests/test_phase3_themes_spinner_keys.py`, `tests/test_props_adr_0004_0008.py`, `tests/test_props_permission_trust.py`, `tests/test_sandbox.py`, `tests/test_slot_priority_and_policy.py`, `tests/test_startup_ordering.py`, `tests/test_structured_outputs.py`, `tests/test_subagent_handoff.py`, `tests/test_tui_fade_and_task_collapse.py`
+- Tested by: `tests/helpers/skill_command.py`, `tests/sigint_child.py`, `tests/test_adr0027_claude_aligned_memory.py`, `tests/test_cli_contracts_and_plugin_alias.py`, `tests/test_mcp_modern.py`, `tests/test_phase3_themes_spinner_keys.py`, `tests/test_props_adr_0004_0008.py`, `tests/test_props_permission_trust.py`, `tests/test_sandbox.py`, `tests/test_slot_priority_and_policy.py`, `tests/test_startup_ordering.py`, `tests/test_structured_outputs.py`, `tests/test_subagent_handoff.py`, `tests/test_tui_fade_and_task_collapse.py`, `tests/test_wave2_startup.py`
 
 ## `src/penna/cli/args.py` (318L)
 
 - Functions: `truncate_flag_value(value: str, limit: int) -> str` (`:25`); `validate_base_url(raw: str) -> str` (`:31`); `validate_cli_args(args: argparse.Namespace) -> tuple[int, str, str] | None` (`:171`); `default_args(*, trust: bool) -> argparse.Namespace` (`:212`); `parse_args(argv) -> argparse.Namespace` (`:242`)
 - Imported by: `cli/__init__.py`, `cli/acp.py`, `cli/app.py`, `cli/commands/settings_cmd.py`, `cli/launch.py`
-- Tested by: `tests/test_cli_contracts_and_plugin_alias.py`, `tests/test_mcp_modern.py`, `tests/test_props_forge_v4.py`, `tests/test_sandbox.py`, `tests/test_startup_ordering.py`, `tests/test_structured_outputs.py`, `tests/test_trace_diagnostics_and_replay.py`, `tests/test_trace_opt_in_and_schema.py`
+- Tested by: `tests/test_cli_contracts_and_plugin_alias.py`, `tests/test_mcp_modern.py`, `tests/test_props_forge_v4.py`, `tests/test_sandbox.py`, `tests/test_startup_ordering.py`, `tests/test_structured_outputs.py`, `tests/test_trace_diagnostics_and_replay.py`, `tests/test_trace_opt_in_and_schema.py`, `tests/test_wave2_startup.py`
 
 ## `src/penna/cli/ask_form.py` (388L)
 
@@ -159,9 +159,9 @@ Prompt key bindings and VT input parsing, including kitty keyboard protocol dete
 - Imported by: `cli/ask_form.py`, `cli/input_layer.py`, `cli/panels/common.py`, `cli/panels/model.py`, `cli/panels/panel.py`, `cli/render/cards.py`, `cli/render/status.py`, `cli/screen/bindings.py`, `cli/screen/controls.py`, `cli/screen/fullscreen.py`, `cli/steering.py`
 - Tested by: `tests/conftest.py`, `tests/helpers/screen_term.py`, `tests/test_activity_viewer.py`, `tests/test_completion_menu.py`
 
-## `src/penna/cli/launch.py` (454L)
+## `src/penna/cli/launch.py` (457L)
 
-- Functions: `wants_fullscreen(args: argparse.Namespace) -> bool` (`:19`); `load_startup_env(restricted: bool) -> LoadedEnv` (`:38`); `apply_startup_theme(saved: str | None) -> None` (`:63`); `open_screen(workdir: Path, boot: BootstrapState | None) -> FullScreen` (`:196`); `main(argv: list[str], *, boot: BootstrapState) -> None` (`:214`); `async run_fullscreen(args: argparse.Namespace, boot: BootstrapState, workdir: Path, *, saved_t...) -> int` (`:336`)
+- Functions: `wants_fullscreen(args: argparse.Namespace) -> bool` (`:19`); `load_startup_env(restricted: bool) -> LoadedEnv` (`:38`); `apply_startup_theme(saved: str | None) -> None` (`:63`); `open_screen(workdir: Path, boot: BootstrapState | None) -> FullScreen` (`:196`); `main(argv: list[str], *, boot: BootstrapState) -> None` (`:214`); `async run_fullscreen(args: argparse.Namespace, boot: BootstrapState, workdir: Path, *, saved_t...) -> int` (`:338`)
 - Imported by: `cli/__init__.py`
 - Tested by: `tests/e2e/test_redteam_regressions_e2e.py`, `tests/helpers/screen_launch.py`, `tests/test_startup_ordering.py`
 

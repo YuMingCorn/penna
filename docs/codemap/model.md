@@ -4,7 +4,9 @@
 
 Back to [CODEBASE_MAP.md](../../CODEBASE_MAP.md). Signatures are abbreviated with `...`; method lists longer than 6 end with `(+N more)`. Imported by lists runtime imports inside `src/penna/`; Tested by lists `tests/` files that import the module.
 
-## `src/penna/model/__init__.py` (17L)
+## `src/penna/model/__init__.py` (47L)
+
+Lazy exports for structured outputs and repetition detection.
 
 - `__all__`: `OutputSchema`, `RepetitionAlert`, `RepetitionConfig`, `RepetitionDetector`, `extract_structured_json`, `load_output_schema`, `validate_json_schema`
 - Tested by: `tests/test_structured_outputs.py`
@@ -104,7 +106,7 @@ Native Gemini API streaming provider.
 ## `src/penna/model/repetition.py` (149L)
 
 - Types: [dataclass] `RepetitionConfig` (`:18`); `RepetitionDetector` (`:37`) (`feed`)
-- Imported by: `cli/commands/registry.py`, `model/__init__.py`, `model/client.py`, `model/pool.py`, `model/providers/base.py`
+- Imported by: `cli/commands/registry.py`, `model/client.py`, `model/pool.py`, `model/providers/base.py`
 - Tested by: `tests/test_client_read_contract.py`, `tests/test_props_forge_v3_runtime_tui.py`, `tests/test_props_model.py`
 
 ## `src/penna/model/sampling.py` (63L)
@@ -121,7 +123,7 @@ Capability-negotiated structured output contracts, dialect formatters, and pure-
 - `__all__`: `STRUCTURED_OUTPUT_REJECTED_KEYS`, `OutputSchema`, `append_system_instruction`, `call_stream`, `extract_structured_json`, `has_structured_rejection`, `load_output_schema`, `matches_structured_rejection`, `sanitize_schema_name`, `validate_json_schema`
 - Types: [dataclass] `OutputSchema` (`:51`) (`to_openai_response_format`, `to_ollama_format`, `to_gemini_config`, `to_codex_text_format`, `prompt_instruction`, `validate`)
 - Functions: `sanitize_schema_name(raw: str, *, default: str) -> str` (`:45`); `load_output_schema(path: str | Path, *, name: str | None, strict: bool) -> OutputSchema` (`:112`); `has_structured_rejection(rejected_params: Collection[str]) -> bool` (`:133`); `matches_structured_rejection(message: str, param_tokens: tuple[str, ...], *, status: int) -> bool` (`:138`); `append_system_instruction(messages: list[dict[str, Any]], instruction: str) -> list[dict[str, Any]]` (`:149`); `call_stream(model: Any, messages: list[dict[str, Any]], tools: list[dict[str, Any]], ...) -> AsyncIterator[Any]` (`:167`); `extract_structured_json(text: str) -> Any` (`:184`); `validate_json_schema(value: Any, schema: Any, *, path: str) -> list[str]` (`:317`)
-- Imported by: `cli/app.py`, `context/memory/store.py`, `model/__init__.py`, `model/capabilities.py`, `model/classifier.py`, `model/client.py`, `model/pool.py`, `model/providers/anthropic.py`, `model/providers/base.py`, `model/providers/codex.py`, `model/providers/gemini.py`, `runtime/core/hooks.py`, `runtime/core/loop.py`, `trace/recorder.py`
+- Imported by: `cli/app.py`, `context/memory/store.py`, `model/capabilities.py`, `model/classifier.py`, `model/client.py`, `model/pool.py`, `model/providers/anthropic.py`, `model/providers/base.py`, `model/providers/codex.py`, `model/providers/gemini.py`, `runtime/core/hooks.py`, `runtime/core/loop.py`, `trace/recorder.py`
 
 ## `src/penna/model/thinking.py` (50L)
 
