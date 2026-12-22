@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 from .driver import TerminalSession
-from .keys import CTRL_D, CTRL_U
+from .keys import CTRL_U
 from .penna_app import penna_env
 
 pytestmark = pytest.mark.terminal
@@ -68,7 +68,7 @@ def test_a_slash_typed_right_after_spawn_gets_its_command_menu_once_startup_is_d
         screen_text = "\n".join(term.screen_lines())
         assert "❯ /h" in screen_text or "> /h" in screen_text
         term.send(CTRL_U)                        # 輸入框有字時 Ctrl-D 不離開：先清掉草稿
-        term.send(CTRL_D * 2)                    # 空白時 Ctrl-D 要按兩次才離開
+        term.send("/exit\r")                    # 用 /exit 正常結束（exit code 0）
         assert term.wait_exit(60) == 0
 
 
@@ -81,7 +81,7 @@ def test_lines_typed_right_after_spawn_are_handled_after_startup_and_the_checkpo
                         "prompt showing /help")
         term.send("\r")
         term.wait_for("輸入框空白時離開", 60)      # /help 輸出的最後一行（Ctrl-D 那行）（標題捲出畫面了）：啟動完成之後照樣被處理
-        term.send(CTRL_D * 2)                    # 空白時 Ctrl-D 要按兩次才離開
+        term.send("/exit\r")                    # 用 /exit 正常結束（exit code 0）
         assert term.wait_exit(60) == 0
         table = ANSI.sub("", term.raw[term.raw.rfind(ALT_OFF):]).replace("\r\n", "\n")
         names = re.findall(r"^([a-z_]+)\s+[\d.]+\s+[\d.]+$", table, re.M)

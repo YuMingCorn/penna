@@ -17,7 +17,7 @@ from typing import Any
 
 import pytest
 
-from ..terminal.keys import BACKSPACE, CTRL_D, DOWN, ESC, LEFT, RIGHT, UNKNOWN_CSI, UP
+from ..terminal.keys import BACKSPACE, DOWN, ESC, LEFT, RIGHT, UNKNOWN_CSI, UP
 from ..terminal.penna_app import prompt_text
 from .harness import API_KEY, Turn, fail, message_text, say, use
 from .tui_support import (
@@ -499,7 +499,7 @@ def test_tui_three_simultaneous_instances_sharing_heavy_memory_and_stale_lock(tm
             with open_tui(work, srv, home=home, memory_extraction=False, timeout=45.0) as term:
                 ask(term, f"ping {idx}", timeout=30.0)
                 ok = locate(term, f"INST-{idx}-OK") is not None
-                term.send(CTRL_D * 2)
+                term.send("/exit\r")
                 rc = term.wait_exit(20)
                 return rc, ok
 

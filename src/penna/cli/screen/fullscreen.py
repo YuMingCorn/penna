@@ -13,7 +13,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
-from prompt_toolkit.application import Application, run_in_terminal
+from prompt_toolkit.application import Application
 from prompt_toolkit.application.current import set_app
 from prompt_toolkit.completion import CompleteEvent, DynamicCompleter
 from prompt_toolkit.document import Document
@@ -34,7 +34,6 @@ from prompt_toolkit.widgets import SearchToolbar, TextArea
 
 from penna.cli import keymap as _keymap
 from penna.cli.keymap import (
-    ACTIVITY_VIEWER_LABEL,
     ESC_TIMEOUT_S,
     KITTY_KEYS_OFF,
     KITTY_KEYS_ON,
@@ -137,7 +136,6 @@ INTERRUPT_HINT = "Esc 中斷"
 SHORTCUTS: tuple[tuple[str, str], ...] = (
     ("Enter", "送出（執行中：排入下個回合邊界）"), ("Alt+Enter / Ctrl+J", "換行（支援的終端機也可用 Shift+Enter）"),
     ("Esc", "關補全 · 中斷 · 清空輸入 · 空白連按兩下回溯"), ("Ctrl+C", "清空輸入 · 中斷 · 按兩次離開"),
-    ("Ctrl+G", "用外部編輯器 ($EDITOR) 編輯草稿"),
     ("↑ / ↓", "歷史 · 取回排隊的訊息"), ("Ctrl+R", "搜尋歷史"),
     ("Shift+Tab", "切換模式"), ("Ctrl+O", "展開/收合全部工具輸出"), ("Ctrl+T", "顯示/隱藏任務清單"),
     ("Alt+A", "處理待核准背景權限"),
@@ -1204,7 +1202,7 @@ class FullScreen:
             from rich.text import Text
 
             ids = "、".join(promoted)
-            self.notice = f"已將前景子代理轉為背景：{ids}（{ACTIVITY_VIEWER_LABEL} 開啟背景活動檢視）"
+            self.notice = f"已將前景子代理轉為背景：{ids}（/agents 開啟背景活動檢視）"
             self.console.print(Text(f"· 已將前景子代理轉為背景：{ids}", style="cyan"), soft_wrap=True)
         else:
             self.notice = "目前沒有執行中的前景子代理"
@@ -1318,37 +1316,6 @@ class FullScreen:
         if not is_ephemeral_btw:
             self.echo_prompt(text)
         self._deliver(text)
-
-    async def open_external_editor(
-        self,
-        *,
-        editor: str | Sequence[str] | None = None,
-        runner: Callable[[list[str]], Any] | None = None,
-    ) -> bool:
-        """Ctrl+G：用 $VISUAL / $EDITOR 開啟暫存 .md 檔編輯目前輸入草稿，結束後載回輸入框。"""
-        buf = self.input_area.buffer
-        draft = self.expand_pastes(buf.text)
-        cmd = editor if editor is not None else self.editor_command
-        run_fn = runner if runner is not None else self.editor_runner
-        try:
-            from penna.cli.editor import edit_text_in_temp_file
-
-            updated = await run_in_terminal(
-                lambda: edit_text_in_temp_file(draft, editor=cmd, runner=run_fn),
-                in_executor=True,
-            )
-        except (OSError, ValueError) as exc:
-            self.notice = f"無法開啟外部編輯器：{exc}"
-            self.app.invalidate()
-            return False
-        self._swapping_draft = True
-        try:
-            buf.set_document(Document(updated, cursor_position=len(updated)), bypass_readonly=True)
-        finally:
-            self._swapping_draft = False
-        self._on_draft_changed(buf)
-        self.app.invalidate()
-        return True
 
     def echo_prompt(self, text: str) -> None:
         shown = self.collapse_known_pastes(text)

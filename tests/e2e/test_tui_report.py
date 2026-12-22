@@ -22,7 +22,7 @@ import pytest
 
 from penna.cli.theme import THEMES
 
-from ..terminal.keys import CTRL_D, DOWN, ESC, UP
+from ..terminal.keys import DOWN, ESC, UP
 from ..terminal.penna_app import prompt_text
 from .harness import RecordedRequest, Turn, message_text, say, use
 from .tui_support import (
@@ -117,7 +117,7 @@ def test_clear_leaves_no_old_transcript_card_or_scrollback_on_screen_or_in_the_e
             assert locate(term, "Fresh start.") is not None, term.dump()
             assert [m["role"] for m in server.requests[-1].messages] == ["system", "user"], "the model still got the old context"
 
-            term.send(CTRL_D * 2)
+            term.send("/exit\r")
             assert term.wait_exit(30) == 0
             replay = ANSI.sub("", term.raw[term.raw.rfind(ALT_SCREEN_OFF):])
             assert "Welcome to penna" in replay
@@ -188,7 +188,7 @@ def test_theme_picker_previews_each_theme_while_moving_and_esc_puts_the_old_one_
                 submit(term, "/theme")
                 term.wait_for("選擇 TUI 主題", 10)
                 time.sleep(0.8)                                                # the choice list ignores keys for 0.5 s
-                for key, name in ((DOWN, "sunset"), (DOWN, "forest")):
+                for key, name in ((DOWN, "nebula"), (DOWN, "forest")):
                     term.send(key)
                     term.wait_until(lambda: cell_fg(term, rule_row(term), 3) == hex_of(THEMES[name].rule), 10,
                                     f"the rule in the {name} color while the picker is on {name}")
