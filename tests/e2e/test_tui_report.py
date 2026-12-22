@@ -117,7 +117,7 @@ def test_clear_leaves_no_old_transcript_card_or_scrollback_on_screen_or_in_the_e
             assert locate(term, "Fresh start.") is not None, term.dump()
             assert [m["role"] for m in server.requests[-1].messages] == ["system", "user"], "the model still got the old context"
 
-            term.send("\x03\x03")
+            term.send("/exit\r")
             assert term.wait_exit(30) == 0
             replay = ANSI.sub("", term.raw[term.raw.rfind(ALT_SCREEN_OFF):])
             assert "Welcome to penna" in replay
