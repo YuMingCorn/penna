@@ -610,7 +610,7 @@ def test_live_repo_baseline_json_schema_is_valid() -> None:
     assert len(budgets) == len(startup_probe.DEFAULT_PROBES)
     assert budgets["import_cli_app"].max_tracemalloc_kib == 4633.4
     assert startup_probe.effective_max_tracemalloc_kib(budgets["import_cli_app"], "linux") == 6201.4
-    assert budgets["import_cli_screen"].max_tracemalloc_kib == 21637.5
+    assert budgets["import_cli_screen"].max_tracemalloc_kib == 20934.0
     assert startup_probe.effective_max_tracemalloc_kib(budgets["import_cli_screen"], "linux") == 31750.1
     raw = json.loads(baseline_path.read_text(encoding="utf-8"))
     assert "startup_budgets" in raw
