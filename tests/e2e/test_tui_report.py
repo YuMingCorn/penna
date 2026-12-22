@@ -150,10 +150,10 @@ def theme_run(tmp_path_factory) -> ThemeRun:
                 if banner is None:
                     raise LookupError(f"no welcome banner on the screen\n{term.dump()}")
                 banner_before = cell_fg(term, *banner)
-                run_command(term, "/theme nebula", "已切換 TUI 主題為 nebula")
+                run_command(term, "/theme sunset", "已切換 TUI 主題為 sunset")
                 term.wait_stable(0.5)
                 banner = locate(term, "✻")
-                reply = locate(term, "已切換 TUI 主題為 nebula")
+                reply = locate(term, "已切換 TUI 主題為 sunset")
                 if banner is None or reply is None:
                     raise LookupError(f"banner {banner} or confirmation line {reply} not on the screen\n{term.dump()}")
                 return ThemeRun(before, chrome_colors(term), banner_before, cell_fg(term, *banner), cell_fg(term, *reply),
@@ -161,21 +161,21 @@ def theme_run(tmp_path_factory) -> ThemeRun:
 
 
 def test_theme_command_recolors_the_rule_prompt_status_bar_and_new_output_at_once(theme_run):
-    sunset, nebula = THEMES["sunset"], THEMES["nebula"]
-    assert theme_run.before == {"rule": hex_of(sunset.rule), "prompt": hex_of(sunset.accent),
-                                "status": hex_of(sunset.highlight_fg)}, theme_run.screen
-    assert theme_run.after == {"rule": hex_of(nebula.rule), "prompt": hex_of(nebula.accent),
-                               "status": hex_of(nebula.highlight_fg)}, theme_run.screen
-    assert theme_run.reply_color == hex_of(nebula.accent)          # the confirmation line is drawn in the new theme
-    assert theme_run.banner_before == hex_of(sunset.highlight_fg)  # the welcome mark is read from the right cell
+    nebula, sunset = THEMES["nebula"], THEMES["sunset"]
+    assert theme_run.before == {"rule": hex_of(nebula.rule), "prompt": hex_of(nebula.accent),
+                                "status": hex_of(nebula.highlight_fg)}, theme_run.screen
+    assert theme_run.after == {"rule": hex_of(sunset.rule), "prompt": hex_of(sunset.accent),
+                               "status": hex_of(sunset.highlight_fg)}, theme_run.screen
+    assert theme_run.reply_color == hex_of(sunset.accent)          # the confirmation line is drawn in the new theme
+    assert theme_run.banner_before == hex_of(nebula.highlight_fg)  # the welcome mark is read from the right cell
 
 
 @pytest.mark.xfail(strict=True, raises=AssertionError,
                    reason="item 3 (judgment call: it asks for more than the chrome): text printed before /theme, such "
                           "as the welcome banner, keeps the old theme's colors because it is stored as colored text")
 def test_theme_command_also_recolors_what_was_already_on_screen(theme_run):
-    assert theme_run.banner_after == hex_of(THEMES["nebula"].highlight_fg), (
-        f"banner border was {theme_run.banner_before!r}, is still {theme_run.banner_after!r} after /theme nebula")
+    assert theme_run.banner_after == hex_of(THEMES["sunset"].highlight_fg), (
+        f"banner border was {theme_run.banner_before!r}, is still {theme_run.banner_after!r} after /theme sunset")
 
 
 def test_theme_picker_previews_each_theme_while_moving_and_esc_puts_the_old_one_back(tmp_path):
