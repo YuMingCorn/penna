@@ -478,6 +478,7 @@ async def test_model_switches_record_setting_changed_in_session_jsonl(tmp_path: 
     ok, _msg, _style = _set_model_route_instant(app, "lead", "beta", "project")
     assert ok
 
+    session.flush()
     recorded = _read_setting_events(session.path)
     model_events = [e for e in recorded if e["key"] == "model"]
     assert len(model_events) == 3
