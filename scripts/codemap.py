@@ -884,9 +884,12 @@ def build_codemap(
 
 def stale_outputs(root: Path, result: CodemapResult) -> list[str]:
     issues: list[str] = []
+    check_main = (root / MAP_REL).is_file()
     detail_dir = root / DETAIL_DIR_REL
     check_details = detail_dir.is_dir()
     for rel, text in result.files.items():
+        if rel == MAP_REL and not check_main:
+            continue
         if not check_details and DETAIL_DIR_REL in rel.parents:
             continue
         path = root / rel
