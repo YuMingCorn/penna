@@ -1,0 +1,107 @@
+name: Release
+
+# Push a tag such as v0.0.74 to build the wheel, the sdist and single-file executables,
+# and attach them to a GitHub release for that tag.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  dist:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Build the wheel and sdist
+        run: uv build --out-dir dist
+
+      - name: Upload the wheel and sdist
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/*
+
+  executable:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            asset: penna-windows-x64.zip
+          - os: ubuntu-latest
+            asset: penna-linux-x64.tar.gz
+          - os: macos-latest
+            asset: penna-macos-arm64.tar.gz
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Build the executable with PyInstaller
+        run: uv run --python 3.12 --no-project --with . --with pyinstaller pyinstaller packaging/penna.spec --noconfirm --distpath exe --workpath build-exe
+
+      - name: Check the executable
+        shell: bash
+        run: |
+          ./exe/penna --version
+          ./exe/penna --help >/dev/null
+          PENNA_HOME="$PWD/smoke_home" ./exe/penna setup
+          test -s smoke_home/.env
+          test -s smoke_home/settings.json
+          PENNA_HOME="$PWD/smoke_home" ./exe/penna config list >/dev/null
+          PENNA_HOME="$PWD/smoke_home" ./exe/penna trace --help >/dev/null
+          PENNA_HOME="$PWD/smoke_home" ./exe/penna acp --help >/dev/null
+          PENNA_HOME="$PWD/smoke_home" ./exe/penna skills >/dev/null
+          PENNA_HOME="$PWD/smoke_home" ./exe/penna plugin list >/dev/null
+          shopt -s nullglob
+          skill_files=(src/penna/skills/*/SKILL.md)
+          for skill_file in "${skill_files[@]}"; do
+            skill="$(basename "$(dirname "$skill_file")")"
+            out="$(PENNA_HOME="$PWD/smoke_home" ./exe/penna skills "$skill")"
+            test -n "$out"
+            if echo "$out" | grep -q "找不到 Skill"; then
+              echo "$out"
+              exit 1
+            fi
+          done
+
+      - name: Pack the Windows executable
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Compress-Archive -Path exe/penna.exe -DestinationPath ${{ matrix.asset }} -Force
+
+      - name: Pack the Linux/macOS executable
+        if: runner.os != 'Windows'
+        shell: bash
+        run: tar -czf ${{ matrix.asset }} -C exe penna
+
+      - name: Upload the archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ matrix.asset }}
+
+  release:
+    needs: [dist, executable]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download the build outputs
+        uses: actions/download-artifact@v4
+        with:
+          path: release
+          merge-multiple: true
+
+      - name: Create the GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release/*

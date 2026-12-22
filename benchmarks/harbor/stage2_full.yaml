@@ -1,0 +1,29 @@
+# Harbor Stage 2: Full 89-Task Terminal-Bench 2.0 Local Evaluation (Penna)
+# Strictly sequential (n_concurrent_trials: 1) for 1-slot local GPU safety.
+#
+# Run:
+#   .\benchmarks\harbor\run_harbor.ps1 -Stage 2
+
+job_name: penna-tb2-full-stage2
+jobs_dir: benchmarks/harbor/jobs
+n_attempts: 1
+orchestrator:
+  type: local
+  n_concurrent_trials: 1
+
+environment:
+  type: docker
+  force_build: false
+  delete: true
+
+datasets:
+  - name: terminal-bench
+    version: "2.0"
+
+agents:
+  - import_path: benchmarks.harbor.penna_agent:PennaAgent
+    model_name: openai/qwen4-35b-a3b-compact
+    kwargs:
+      base_url: http://host.docker.internal:18080/v1
+      api_key: local
+      permission_mode: bypassPermissions

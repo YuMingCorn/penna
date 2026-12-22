@@ -1,0 +1,48 @@
+- [Backend Python background, first TUI](user_background-backend.md) — backend Python dev building a terminal UI for the first time
+- [桌機硬體規格](user_desktop-hardware.md) — 桌機 GPU、VRAM 與記憶體規格
+- [Accessibility need for status cues](user_colorblind.md) — status indicators must never depend on hue alone
+- [只有晚上和週末有空](user_side-project-hours.md) — side project，平日晚上與週末才能回應
+- [Knows Rust, not Go](user_rust-not-go.md) — comfortable in Rust, has never written Go
+- [正在學 vLLM 內部機制](user_learning-vllm-internals.md) — 研究 vLLM 內部，解說要附原始碼位置
+- [團隊三人分工](user_team-roles.md) — tern 團隊三人各自負責的範圍
+- [Runs the TUI inside VS Code's terminal](user_vscode-terminal.md) — develops in VS Code on Windows, runs the TUI in its integrated terminal
+- [Which model providers are available](user_local-models-only.md) — which LLM providers the user can actually call
+- [桌機沒有 WSL](user_no-wsl.md) — 桌機沒有 WSL，只跑原生 Windows 工具
+- [How to run tests in tern](feedback_test-runner-tern.md) — tern tests run with uv run pytest -q -x; slow marker skipped
+- [How to run tests in tern-bench](feedback_test-runner-bench.md) — tern-bench tests run with nox -s tests (3.10 and 3.12 matrix)
+- [Unit tests use FakeLLM](feedback_fake-llm-unit-tests.md) — unit tests replace the model client with the FakeLLM stub
+- [Integration tests replay recorded responses](feedback_cassette-integration-tests.md) — integration tests replay recorded responses, no mocks
+- [Launching things that keep running](feedback_no-foreground-servers.md) — how the agent should launch anything that keeps running
+- [用 uv add 加依賴](feedback_uv-add-not-pip.md) — 新增套件用 uv add，不用 pip install
+- [TUI 不用 emoji](feedback_no-emoji-tui.md) — TUI 狀態圖示用單寬度符號，不用 emoji
+- [重構和行為改動分開 commit](feedback_split-refactor-commits.md) — 純重構和功能／bug fix 分開 commit
+- [新模組要過 mypy --strict](feedback_mypy-strict.md) — 新模組必須通過 mypy --strict
+- [不要引入 agent 框架](feedback_no-agent-frameworks.md) — 不用 LangChain 等框架或重試套件，自己寫薄 client
+- [Plan first for multi-file changes](feedback_plan-before-big-change.md) — over three files: post a short plan and wait for approval
+- [讓紀錄之後查得到](feedback_structlog-json.md) — 程式留紀錄的寫法，事後才追查得到 eval 結果
+- [Qwen3 sampling settings](feedback_qwen-sampling.md) — Qwen3 sampling parameters; greedy decoding not allowed
+- [對話太長時的處理方式](feedback_context-trim.md) — 長對話快塞不下時，舊內容的處理方式
+- [Team commit message format](team/feedback_commit-format.md) — team rule: Conventional Commits with scope, English, issue number
+- [團隊 PR 審查規則](team/feedback_pr-review.md) — 團隊規則：PR 由誰 approve 才能 merge
+- [v0.1 code freeze](team/project_code-freeze.md) — team code freeze before v0.1: what may be merged, from when
+- [內部 demo 日期](project_demo-date.md) — 內部 demo 的日期與展示內容
+- [v0.1 公開發布日期](project_release-date.md) — v0.1 公開發布的日期與管道
+- [Own tool-call parser for Qwen](project_tool-call-parser.md) — why tern parses Qwen tool calls itself, not with vLLM's parser
+- [Minimum Python version](project_python-version.md) — tern supports Python 3.10+, because of the lab box's system Python
+- [TUI 改用 Textual](project_tui-textual.md) — TUI 從 curses 改成 Textual（2026-11-05）
+- [tern-bench baseline score](project_bench-baseline.md) — tern-bench pass rate for Qwen3-32B and the v0.1 target
+- [MCP 支援延後](project_mcp-deferred.md) — MCP client 支援不放進 v0.1
+- [實驗室主機升級停機](project_lab-box-upgrade.md) — 實驗室主機升級 Ubuntu 24.04，當天 vLLM 停機
+- [CI runs on Windows too](project_windows-ci.md) — CI must pass on Windows as well as Ubuntu
+- [桌機的量化與 context 設定](project_gguf-quant.md) — 桌機 Qwen3-32B 的 GGUF 量化等級與 context 長度
+- [Missing DONE event in llama-server streams](project_stream-done-bug.md) — open bug: llama-server streams end without the final DONE event
+- [桌機模型 endpoint](reference_endpoint-desktop.md) — 桌機 llama-server 的 endpoint 位址與模型名稱
+- [實驗室模型 endpoint](reference_endpoint-lab.md) — 實驗室 vLLM 的 endpoint 位址與模型名稱
+- [Grep tool head_limit and output modes](reference_tool-grep-head-limit.md) — Grep tool head_limit and output_mode for large result sets
+- [Bash tool paths and quoting on Windows](reference_tool-bash-windows-quoting.md) — Bash tool paths and quoting on Windows (Git Bash)
+- [Edit 工具的 old_string 唯一比對](reference_tool-edit-unique-match.md) — Edit 工具 old_string 唯一比對與 replace_all
+- [Read 工具分段讀大檔案](reference_tool-read-offset-limit.md) — Read 工具讀大檔案時的 offset 與 limit
+- [Where bugs are tracked](reference_issue-tracker.md) — GitHub Issues labels and triage schedule for tern
+- [tern-bench 結果儀表板](reference_bench-dashboard.md) — tern-bench 每晚結果的 Grafana 儀表板
+- [Where the model's prompt format is defined](reference_qwen-chat-template.md) — where to look up the exact prompt format the model was trained on
+- [Lab GPU booking sheet](reference_gpu-booking.md) — reserve the lab box GPUs before a long run

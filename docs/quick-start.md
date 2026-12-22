@@ -1,0 +1,166 @@
+# Quick Start
+
+[繁體中文](quick-start.zh-TW.md)
+
+This guide covers installing **penna**, connecting your first model endpoint, and using the CLI.
+
+> **Single-user design:** Install penna on your own machine and point it at your own model server. Do not run penna as a shared multi-user service.
+
+---
+
+## 1. Install
+
+penna requires **Python 3.11+** when installed from source. Prebuilt single-file executables require no Python runtime.
+
+### One-line install (prebuilt executable)
+
+```bash
+# Linux (x64) / macOS (Apple Silicon)
+curl -fsSL https://raw.githubusercontent.com/YuMingCorn/penna/master/install.sh | sh
+```
+
+```powershell
+# Windows (PowerShell)
+irm https://raw.githubusercontent.com/YuMingCorn/penna/master/install.ps1 | iex
+```
+
+### From source (`uv` or `pip`)
+
+```bash
+uv tool install git+https://github.com/YuMingCorn/penna.git
+# or from a local clone
+uv tool install .
+pip install -e .
+```
+
+Optional extras:
+
+```bash
+# Optional Playwright browser automation tool
+pip install "penna[browser]" && playwright install chromium
+```
+
+### Prebuilt binaries & Windows installer
+
+Download directly from [GitHub Releases](https://github.com/YuMingCorn/penna/releases/latest):
+
+| Platform | Archive |
+|---|---|
+| Windows x64 | `penna-windows-x64.zip` (`penna.exe`) |
+| Linux x64 | `penna-linux-x64.tar.gz` (`penna`) |
+| macOS Apple Silicon | `penna-macos-arm64.tar.gz` (`penna`) |
+
+Note that standalone executables omit the optional Playwright `Browser` tool.
+
+---
+
+## 2. Connect a model and start
+
+Open a project directory and launch penna:
+
+```bash
+cd your-project
+penna
+```
+
+A fresh install starts with an empty model pool so nothing connects until you configure an endpoint.
+
+### Option A: Interactive setup (`/model`)
+
+1. Type `/model` to open the **Models** tab in `/settings`.
+2. Press `a` to add a **Model Node** (pick a provider template or enter your own OpenAI-compatible, Anthropic, Gemini, or OpenAI Codex endpoint).
+3. Press `p` to run a 5-second `GET /models` health probe.
+4. Assign a role route (`lead`, `subagent`, `classifier`, `compact`) or `tier1`/`tier2` tiers.
+
+API keys are stored only in `~/.penna/.env` and never written to `settings.json`.
+
+### Option B: CLI setup wizard or launch flags
+
+Initialize `~/.penna/settings.json` and `~/.penna/.env` non-interactively:
+
+```bash
+penna setup --base-url http://127.0.0.1:11434/v1 --model qwen3-coder:30b --api-key ollama
+```
+
+Or pass connection flags directly for a single run:
+
+```bash
+penna --base-url http://127.0.0.1:11434/v1 --model qwen3-coder:30b --api-key ollama
+```
+
+> Your model server must support streaming `/chat/completions` with function calling, or implement a supported native Anthropic, Gemini, or OpenAI Codex API.
+
+---
+
+## 3. Everyday CLI usage
+
+### Interactive slash commands
+
+Type `/help` inside a session to list every slash command. Common zero-argument commands open interactive pickers or panels:
+
+- `/model` — manage model nodes and role routes
+- `/settings` — edit `Config`, `Models`, and `Constants` across `user` and `project` scopes
+- `/mode` — switch permission modes
+- `/rewind` — branch conversation history and/or restore workspace files from a checkpoint
+- `/agents` — inspect running/recent background activity and named agents (`Alt+J`)
+- `/plugins`, `/memory`, `/mcp`, `/trace`, `/diff`, `/context`, `/trust`
+
+### Single-shot & Unix pipe mode (`-p`)
+
+Run penna headlessly in scripts or CI:
+
+```bash
+penna -p "Summarize the failing tests" --output-format text
+penna -p "List public functions in src/" --output-format json
+penna -p "Inspect build logs" --output-format stream-json
+```
+
+Single-shot mode denies interactive prompts and exits `0` on `end_turn` or `1` otherwise. Untrusted project hooks, MCP servers, and rules are skipped unless you pass `--trust` or set `AGENT_TRUST=1`.
+
+### CLI flags & subcommands
+
+Common flags: `--workdir`, `--mode`, `--base-url`, `--model`, `--effort`, `--api-key`, `--continue`, `--resume <id>`, `--tui`, `--no-tui`, `--trust`, `--allow-memory-write`, `--trace`, `--version`.
+
+| Subcommand | Purpose |
+|---|---|
+| `penna setup` | Initialize `~/.penna/settings.json` and `~/.penna/.env` (alias: `--init`). |
+| `penna config [list\|get\|set\|reset]` | Read or write layered settings (`user`, `project`, `local`). |
+| `penna plugin [list\|add\|install\|remove\|enable\|disable\|trust\|untrust\|marketplace]` | Manage plugin packs and marketplaces (alias: `plugins`). |
+| `penna skills [name\|add\|remove]` | List, inspect, install, or remove skills. |
+| `penna trace export <path> -o <out.jsonl> --format sft\|atif` | Export opt-in execution traces to OpenAI Chat SFT JSONL or Harbor ATIF v2.0 NDJSON (redacted by default; pass `--no-redact` to disable). |
+
+---
+
+## 4. Permission modes
+
+Explicit allow/deny/ask rules always run before the mode default:
+
+| Mode | Behavior |
+|---|---|
+| `default` | Prompts before every mutating tool call. |
+| `acceptEdits` | Auto-approves ordinary workspace edits (excluding `.git`, `.penna/`, `~/.penna/`, `.env`, `AGENTS.md`); prompts for shell and other mutations. |
+| `plan` | Read-only mode. Hides mutating tools from the model and blocks all workspace changes. |
+| `auto` | Auto-approves read-only calls and non-sensitive workspace edits (backed by checkpoints/git); routes `Bash`, network, MCP, and external calls to the fail-closed `PermissionClassifier`. |
+| `dontAsk` | Denies any call that would prompt; read-only and rule-approved calls still run. |
+| `bypassPermissions` | Allows ordinary calls without prompting (`--mode bypass`). Hard deny rules, protected control-path guards, opaque shell wrappers, and worktree merges still require confirmation. |
+
+---
+
+## 5. Opt-in execution tracing
+
+Execution trace recording is **off by default** (`trace_enabled = false`), while lightweight session WAL persistence remains on for `/resume`, `/rewind`, and crash recovery.
+
+Enable full lossless tracing when debugging or collecting trajectories:
+
+```bash
+penna --trace
+# or
+PENNA_TRACE=1 penna
+```
+
+You can also toggle tracing mid-session with `/trace`, and export recorded runs with:
+
+```bash
+penna trace export ~/.penna/projects/<workdir>/traces/<run-id> -o out.jsonl --format sft
+penna trace export ~/.penna/projects/<workdir>/traces/<run-id> -o out.ndjson --format atif
+```

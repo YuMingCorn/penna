@@ -1,0 +1,103 @@
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from penna.config.primitives import env_str
+from penna.permission.trust import (
+    Trust,
+    TrustDecision,
+    TrustStore,
+    WorkspaceRiskSummary,
+    project_trust_root,
+    scan_workspace_risks,
+)
+
+if TYPE_CHECKING:
+    from rich.console import Console
+    from rich.text import Text
+
+
+def _risk_lines(console: Console, risks: WorkspaceRiskSummary) -> Text:
+    from rich.text import Text
+
+    from penna.cli.render import safe
+
+    out = Text()
+    for line in risks.bullets():
+        out.append(f"  · {safe(console, line)}\n")
+    return out
+
+
+def _restricted_notice(console: Console, root: Path, risks: WorkspaceRiskSummary, how_to_trust: str) -> None:
+    from rich.text import Text
+
+    from penna.cli.render import safe
+
+    note = Text(f"受限模式：{safe(console, str(root))}\n這個資料夾還沒有信任，已略過它會自動執行的內容與端點設定：\n",
+                style="yellow")
+    note.append_text(_risk_lines(console, risks))
+    note.append(f"聊天、讀寫檔案與說明檔照常可用（專案 Skill 需信任後才載入）。{how_to_trust}")
+    console.print(note)
+
+
+def _ask_trust(console: Console, root: Path, risks: WorkspaceRiskSummary, input_fn) -> str:
+    from rich.panel import Panel
+    from rich.text import Text
+
+    from penna.cli.render import safe
+    from penna.cli.theme import current_theme
+
+    body = Text(f"你是否信任這個專案資料夾？\n\n  {safe(console, str(root))}\n\n"
+                "它帶有下列設定，信任後 penna 才會執行或採用：\n")
+    body.append_text(_risk_lines(console, risks))
+    body.append("\n  [1 / y] 信任並記住（寫入使用者層的 trust.json）\n"
+                "  [2 / s] 僅本次對話信任\n"
+                "  [3 / n] 不信任（預設）：以受限模式繼續，略過上面這些；聊天、讀寫檔案與說明檔照常")
+    console.print(Panel(body, title="工作區信任確認 · penna", border_style=current_theme().accent, expand=False,
+                        padding=(1, 2)))
+    try:
+        console.print("請選擇 [1/y, 2/s, 3/n]（預設 3）：", end="")
+        return ((input_fn or input)() or "").strip().lower()
+    except EOFError:
+        console.print()
+        return ""
+    except KeyboardInterrupt:
+        console.print()
+        raise
+
+
+def ensure_workspace_trust(workdir: Path, console: Console, *, store=None,
+                           explicit_trust: bool = False, interactive: bool | None = None,
+                           input_fn=None, home: Path | None = None) -> TrustDecision:
+    root = Path(workdir).expanduser().resolve()
+    trust_target = project_trust_root(root, home=home)
+    env_trust = env_str("AGENT_TRUST").lower() in ("1", "true", "yes", "on")
+    if explicit_trust or env_trust:
+        return TrustDecision(Trust.SESSION, WorkspaceRiskSummary(root))
+    store = store or TrustStore.load()
+    if store.is_trusted(root, home=home):
+        return TrustDecision(Trust.REMEMBERED, WorkspaceRiskSummary(root))
+
+    risks = scan_workspace_risks(root, home=home, cwd=root)
+    if not risks.has_risks:
+        return TrustDecision(Trust.OPEN, risks)
+    if not (sys.stdin.isatty() if interactive is None else interactive):
+        _restricted_notice(console, trust_target, risks, "要載入這些設定，請加上 --trust 或設定 AGENT_TRUST=1。")
+        return TrustDecision(Trust.RESTRICTED, risks)
+
+    from rich.text import Text
+
+    answer = _ask_trust(console, trust_target, risks, input_fn)
+    if answer in ("1", "y", "yes"):
+        if store.trust(trust_target):
+            console.print(Text(f"· 已信任並記錄至 {store.path}", style="green"))
+            return TrustDecision(Trust.REMEMBERED, risks)
+        console.print(Text(f"· 無法寫入 {store.path}，只有這次對話信任這個資料夾。", style="yellow"))
+        return TrustDecision(Trust.SESSION, risks)
+    if answer in ("2", "s", "session"):
+        console.print(Text("· 僅本次對話信任此資料夾。", style="dim"))
+        return TrustDecision(Trust.SESSION, risks)
+    _restricted_notice(console, trust_target, risks, "之後要信任這個資料夾，請輸入 /trust add 後重新啟動 penna。")
+    return TrustDecision(Trust.RESTRICTED, risks)

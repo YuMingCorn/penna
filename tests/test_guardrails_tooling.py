@@ -1,0 +1,674 @@
+"""Behavioral tests for the AI-Native guardrails, CODEBASE_MAP generator, startup probe, and verify runner.
+
+Tests construct real temporary repositories and run the real engines without mocking the code under test.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS_DIR = REPO_ROOT / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import codemap
+import guard
+import startup_probe
+import verify
+
+
+def _scaffold_min_repo(tmp_path: Path) -> Path:
+    """Create a minimal valid 11-subpackage penna layout under tmp_path."""
+    pkg = tmp_path / "src" / "penna"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text(
+        '__version__ = "0.0.1"\n'
+        '__all__ = ["ok_fn", "__version__"]\n'
+        '_LAZY = {"ok_fn": "config.defaults"}\n',
+        encoding="utf-8",
+    )
+    (pkg / "__main__.py").write_text("from penna.cli import main\n", encoding="utf-8")
+    for sp in guard.ALL_SUBPKGS:
+        sp_dir = pkg / sp
+        sp_dir.mkdir(parents=True, exist_ok=True)
+        (sp_dir / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "config" / "defaults.py").write_text(
+        '"""Defaults module."""\n\n'
+        "def ok_fn(x: int) -> int:\n"
+        "    return x + 1\n",
+        encoding="utf-8",
+    )
+    (pkg / "cli" / "__init__.py").write_text(
+        "def main() -> int:\n"
+        "    return 0\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "tests" / "e2e").mkdir(parents=True)
+    (tmp_path / "tests" / "terminal").mkdir(parents=True)
+    return tmp_path
+
+
+def test_guard_passes_on_clean_minimal_repo(tmp_path: Path) -> None:
+    repo = _scaffold_min_repo(tmp_path)
+    baseline = guard.build_baseline_from_repo(repo, with_mypy_cli=False)
+    report = guard.evaluate_guard(repo, baseline, with_mypy_cli=False)
+    assert report.ok, report.violations
+    assert report.files_scanned >= 13
+
+
+def test_guard_catches_illegal_cross_layer_dependency(tmp_path: Path) -> None:
+    repo = _scaffold_min_repo(tmp_path)
+    baseline = guard.build_baseline_from_repo(repo, with_mypy_cli=False)
+    # config has empty allowlist; importing utils violates boundary.subpackage_allowlist
+    (repo / "src" / "penna" / "config" / "bad.py").write_text(
+        "from penna.utils import helper\n",
+        encoding="utf-8",
+    )
+    (repo / "src" / "penna" / "utils" / "helper.py").write_text("X = 1\n", encoding="utf-8")
+    report = guard.evaluate_guard(repo, baseline, with_mypy_cli=False)
+    rule_ids = {v.rule_id for v in report.violations}
+    assert "boundary.subpackage_allowlist" in rule_ids
+
+
+def test_guard_catches_deferred_module_runtime_cycle_and_allows_type_checking(tmp_path: Path) -> None:
+    repo = _scaffold_min_repo(tmp_path)
+    mod_a = repo / "src" / "penna" / "utils" / "cycle_a.py"
+    mod_b = repo / "src" / "penna" / "utils" / "cycle_b.py"
+    mod_a.write_text('"""Cycle A."""\n\nfrom penna.utils import cycle_b\n\nVAL = 1\n', encoding="utf-8")
+    mod_b.write_text(
+        '"""Cycle B."""\n\ndef deferred() -> int:\n    from penna.utils import cycle_a\n    return cycle_a.VAL\n',
+        encoding="utf-8",
+    )
+    baseline = guard.build_baseline_from_repo(repo, with_mypy_cli=False)
+    report = guard.evaluate_guard(repo, baseline, with_mypy_cli=False)
+    cycles = [v for v in report.violations if v.rule_id == "boundary.module_cycle"]
+    assert cycles
+    assert "penna.utils.cycle_a" in cycles[0].message
+    assert "penna.utils.cycle_b" in cycles[0].message
+
+    # Deferred import inside match/case is also caught by S8
+    mod_b.write_text(
+        '"""Cycle B."""\n\n'
+        "def via_match(x: int) -> int:\n"
+        "    match x:\n"
+        "        case 1:\n"
+        "            from penna.utils import cycle_a\n"
+        "            return cycle_a.VAL\n"
+        "        case _:\n"
+        "            return 0\n",
+        encoding="utf-8",
+    )
+    report_match = guard.evaluate_guard(repo, baseline, with_mypy_cli=False)
+    assert any(v.rule_id == "boundary.module_cycle" for v in report_match.violations)
+
+    # Deferred import inside except* (TryStar) is also caught by S8
+    mod_b.write_text(
+        '"""Cycle B."""\n\n'
+        "def via_trystar() -> int:\n"
+        "    try:\n"
+        "        return 0\n"
+        "    except* ValueError:\n"
+        "        from penna.utils import cycle_a\n"
+        "        return cycle_a.VAL\n",
+        encoding="utf-8",
+    )
+    report_star = guard.evaluate_guard(repo, baseline, with_mypy_cli=False)
+    assert any(v.rule_id == "boundary.module_cycle" for v in report_star.violations)
+
+    # TYPE_CHECKING-only back-edge clears S8 cycle violation
+    mod_b.write_text(
+        '"""Cycle B."""\n\n'
+        "from typing import TYPE_CHECKING\n"
+        "if TYPE_CHECKING:\n"
+        "    from penna.utils import cycle_a\n\n"
+        "def clean() -> int:\n"
+        "    return 1\n",
+        encoding="utf-8",
+    )
+    report_clean = guard.evaluate_guard(repo, baseline, with_mypy_cli=False)
+    assert not any(v.rule_id == "boundary.module_cycle" for v in report_clean.violations)
+
+
+def test_guard_catches_broken_lazy_target_statically(tmp_path: Path) -> None:
+    repo = _scaffold_min_repo(tmp_path)
+    baseline = guard.build_baseline_from_repo(repo, with_mypy_cli=False)
+    (repo / "src" / "penna" / "__init__.py").write_text(
+        '__version__ = "0.0.1"\n'
+        '_LAZY = {"ghost": "runtime.deleted_mod"}\n',
+        encoding="utf-8",
+    )
+    report = guard.evaluate_guard(repo, baseline, with_mypy_cli=False)
+    broken = [v for v in report.violations if v.rule_id == "magic.lazy_target_broken"]
+    assert broken
+    assert "penna.runtime.deleted_mod" in broken[0].message
+
+
+def test_guard_validates_lazy_barrel_exports_and_rejects_broken_targets(tmp_path: Path) -> None:
+    repo = _scaffold_min_repo(tmp_path)
+    model_dir = repo / "src" / "penna" / "model"
+    model_dir.mkdir(parents=True, exist_ok=True)
+    (model_dir / "real.py").write_text('"""Real model helper."""\n\nX = 1\n', encoding="utf-8")
+    init_py = model_dir / "__init__.py"
+    init_py.write_text(
+        '"""Lazy barrel."""\n'
+        "import importlib\n"
+        '_LAZY_IMPORTS = {"X": ("penna.model.real", "X")}\n'
+        '__all__ = ["X"]\n'
+        "def __getattr__(name: str) -> object:\n"
+        "    mod_name, attr = _LAZY_IMPORTS[name]\n"
+        "    return getattr(importlib.import_module(mod_name), attr)\n",
+        encoding="utf-8",
+    )
+    baseline = guard.build_baseline_from_repo(repo, with_mypy_cli=False)
+    assert guard.evaluate_guard(repo, baseline, with_mypy_cli=False).ok
+
+    init_py.write_text(
+        '"""Lazy barrel."""\n'
+        "import importlib\n"
+        '_LAZY_IMPORTS = {"X": ("penna.model.missing", "X")}\n'
+        '__all__ = ["X", "Y"]\n'
+        "def __getattr__(name: str) -> object:\n"
+        "    mod_name, attr = _LAZY_IMPORTS[name]\n"
+        "    return getattr(importlib.import_module(mod_name), attr)\n",
+        encoding="utf-8",
+    )
+    report = guard.evaluate_guard(repo, baseline, with_mypy_cli=False)
+    broken = [v.message for v in report.violations if v.rule_id == "magic.lazy_target_broken"]
+    assert any("penna.model.missing" in m for m in broken)
+    assert any("'Y'" in m and "_LAZY_IMPORTS" in m for m in broken)
+
+
+def test_guard_catches_quality_and_security_redlines_on_new_file(tmp_path: Path) -> None:
+    repo = _scaffold_min_repo(tmp_path)
+    baseline = guard.build_baseline_from_repo(repo, with_mypy_cli=False)
+    (repo / "src" / "penna" / "utils" / "bad_code.py").write_text(
+        "from typing import Any, cast\n"
+        "def f(items: list[int] = []) -> Any:\n"
+        "    assert items is not None\n"
+        "    try:\n"
+        "        eval('1+1')\n"
+        "    except Exception:\n"
+        "        pass\n"
+        "    return cast(int, items)\n",
+        encoding="utf-8",
+    )
+    report = guard.evaluate_guard(repo, baseline, with_mypy_cli=False)
+    rule_ids = {v.rule_id for v in report.violations}
+    assert "quality.mutable_default" in rule_ids
+    assert "security.dangerous_calls" in rule_ids
+    assert "ratchet.any_usage" in rule_ids
+    assert "ratchet.cast_usage" in rule_ids
+    assert "ratchet.silent_except_pass" in rule_ids
+    assert "ratchet.assert_in_src" in rule_ids
+
+
+def test_guard_ratchet_allows_frozen_debt_blocks_growth_and_tightens(tmp_path: Path) -> None:
+    repo = _scaffold_min_repo(tmp_path)
+    target = repo / "src" / "penna" / "utils" / "legacy.py"
+    target.write_text(
+        "from typing import Any\n"
+        "def a(x: Any) -> Any:\n"
+        "    return x\n",
+        encoding="utf-8",
+    )
+    baseline_path = repo / "scripts" / "arch_baseline.json"
+    baseline = guard.build_baseline_from_repo(repo, with_mypy_cli=False)
+    guard.save_baseline(baseline_path, baseline)
+
+    # Frozen legacy debt passes initially
+    assert guard.evaluate_guard(repo, guard.load_baseline(baseline_path)).ok
+
+    # Adding one more Any fails hard
+    target.write_text(
+        "from typing import Any\n"
+        "def a(x: Any, y: Any) -> Any:\n"
+        "    return x\n",
+        encoding="utf-8",
+    )
+    regressed = guard.evaluate_guard(repo, guard.load_baseline(baseline_path))
+    assert any(v.rule_id == "ratchet.any_usage" for v in regressed.violations)
+
+    # Removing debt allows --tighten to shrink ceiling to 0 (key removed)
+    target.write_text("def a(x: int) -> int:\n    return x\n", encoding="utf-8")
+    changes = guard.tighten_baseline(repo, baseline_path, with_mypy_cli=False)
+    assert any("any_usage[utils/legacy.py]" in c for c in changes)
+    tightened = guard.load_baseline(baseline_path)
+    assert "utils/legacy.py" not in tightened.buckets["any_usage"]
+
+
+def test_guard_catches_tautological_assert_and_terminal_mock(tmp_path: Path) -> None:
+    repo = _scaffold_min_repo(tmp_path)
+    baseline = guard.build_baseline_from_repo(repo, with_mypy_cli=False)
+    (repo / "tests" / "terminal" / "test_bad.py").write_text(
+        "from unittest.mock import MagicMock\n"
+        "def test_fake() -> None:\n"
+        "    assert True\n",
+        encoding="utf-8",
+    )
+    report = guard.evaluate_guard(repo, baseline, with_mypy_cli=False)
+    rule_ids = {v.rule_id for v in report.violations}
+    assert "tests.terminal_no_mocks" in rule_ids
+    assert "tests.tautological_assert" in rule_ids
+
+
+def _codemap_spec(
+    *,
+    paths: tuple[str, ...] = ("config/defaults.py",),
+    terms: tuple[str, ...] = ("Widget",),
+    entry_symbol: str = "main",
+) -> codemap.CodemapSpec:
+    return codemap.CodemapSpec(
+        capabilities=(codemap.Capability("Config", "Defaults", paths, terms),),
+        entrypoints=(codemap.Entrypoint("cli/__init__.py", entry_symbol, "`main()`", "CLI entry"),),
+        lazy_tables=(),
+    )
+
+
+def _codemap_repo(tmp_path: Path) -> Path:
+    repo = _scaffold_min_repo(tmp_path)
+    (repo / "GLOSSARY.md").write_text("# Test\n\n**Widget**:\nA thing.\n", encoding="utf-8")
+    return repo
+
+
+def test_codemap_writes_two_tiers_and_detects_staleness(tmp_path: Path) -> None:
+    repo = _codemap_repo(tmp_path)
+    result = codemap.build_codemap(repo, spec=_codemap_spec())
+    assert result.problems == ()
+    main_text = result.files[codemap.MAP_REL]
+    detail_rel = codemap.DETAIL_DIR_REL / "config.md"
+    assert "`config/defaults.py` (4L): Defaults module." in main_text
+    assert "| Widget |" in main_text
+    assert "| `cli/__init__.py:1` | `main()` | CLI entry |" in main_text
+    assert "ok_fn(x: int) -> int" not in main_text
+    assert "ok_fn(x: int) -> int" in result.files[detail_rel]
+
+    codemap.write_outputs(repo, result)
+    assert codemap.stale_outputs(repo, codemap.build_codemap(repo, spec=_codemap_spec())) == []
+
+    (repo / "src" / "penna" / "config" / "defaults.py").write_text(
+        '"""Defaults module."""\n\ndef ok_fn(x: int) -> int:\n    return x + 1\n\ndef extra_api() -> str:\n    return "ok"\n',
+        encoding="utf-8",
+    )
+    issues = codemap.stale_outputs(repo, codemap.build_codemap(repo, spec=_codemap_spec()))
+    assert f"STALE {detail_rel.as_posix()}" in issues
+
+
+def test_codemap_entrypoint_line_follows_ast_and_missing_symbol_fails(tmp_path: Path) -> None:
+    repo = _codemap_repo(tmp_path)
+    (repo / "src" / "penna" / "cli" / "__init__.py").write_text(
+        '"""CLI."""\n\n\ndef main() -> int:\n    return 0\n', encoding="utf-8"
+    )
+    moved = codemap.build_codemap(repo, spec=_codemap_spec())
+    assert "| `cli/__init__.py:4` | `main()` | CLI entry |" in moved.files[codemap.MAP_REL]
+
+    broken = codemap.build_codemap(repo, spec=_codemap_spec(entry_symbol="gone"))
+    assert broken.problems == ("entrypoint symbol not found: src/penna/cli/__init__.py::gone",)
+
+
+def test_codemap_rejects_missing_capability_path_and_unknown_glossary_term(tmp_path: Path) -> None:
+    repo = _codemap_repo(tmp_path)
+    result = codemap.build_codemap(
+        repo, spec=_codemap_spec(paths=("config/defaults.py", "config/ghost.py"), terms=("Widget", "Gadget"))
+    )
+    assert result.problems == (
+        "capability 'Config' lists missing path: src/penna/config/ghost.py",
+        "capability 'Config' cites unknown glossary term 'Gadget'",
+    )
+
+
+def test_codemap_warns_on_unassigned_module_without_failing(tmp_path: Path) -> None:
+    repo = _codemap_repo(tmp_path)
+    (repo / "src" / "penna" / "utils" / "loose.py").write_text('"""Loose helper."""\n', encoding="utf-8")
+    result = codemap.build_codemap(repo, spec=_codemap_spec())
+    assert result.problems == ()
+    assert any("utils/loose.py" in w for w in result.warnings)
+
+
+def test_codemap_orphan_detail_file_fails_check_and_is_removed_on_write(tmp_path: Path) -> None:
+    repo = _codemap_repo(tmp_path)
+    result = codemap.build_codemap(repo, spec=_codemap_spec())
+    codemap.write_outputs(repo, result)
+    orphan = repo / codemap.DETAIL_DIR_REL / "removed_subpkg.md"
+    orphan.write_text("old\n", encoding="utf-8")
+    assert codemap.stale_outputs(repo, result) == ["ORPHAN docs/codemap/removed_subpkg.md"]
+    codemap.write_outputs(repo, result)
+    assert not orphan.exists()
+
+
+def test_codemap_marks_capped_methods_and_maps_importers_and_tests(tmp_path: Path) -> None:
+    repo = _codemap_repo(tmp_path)
+    methods = "".join(f"    def m{i}(self) -> None:\n        return None\n" for i in range(8))
+    (repo / "src" / "penna" / "utils" / "wide.py").write_text(
+        '"""Wide class."""\n\nfrom penna.config.defaults import ok_fn\n\n\nclass Wide:\n' + methods,
+        encoding="utf-8",
+    )
+    (repo / "tests" / "test_defaults_user.py").write_text(
+        "from penna.config.defaults import ok_fn\n", encoding="utf-8"
+    )
+    result = codemap.build_codemap(repo, spec=_codemap_spec())
+    utils_detail = result.files[codemap.DETAIL_DIR_REL / "utils.md"]
+    config_detail = result.files[codemap.DETAIL_DIR_REL / "config.md"]
+    assert "`m5` (+2 more)" in utils_detail
+    assert "`m6`" not in utils_detail
+    assert "- Imported by: `utils/wide.py`" in config_detail
+    assert "- Tested by: `tests/test_defaults_user.py`" in config_detail
+
+
+def test_guard_ratchets_missing_module_docstrings(tmp_path: Path) -> None:
+    repo = _scaffold_min_repo(tmp_path)
+    baseline_path = repo / "scripts" / "arch_baseline.json"
+    guard.save_baseline(baseline_path, guard.build_baseline_from_repo(repo, with_mypy_cli=False))
+    assert "cli/__init__.py" in guard.load_baseline(baseline_path).buckets["missing_module_docstrings"]
+
+    (repo / "src" / "penna" / "utils" / "new_mod.py").write_text("X = 1\n", encoding="utf-8")
+    report = guard.evaluate_guard(repo, guard.load_baseline(baseline_path))
+    assert any(
+        v.rule_id == "ratchet.missing_module_docstrings" and "utils/new_mod.py" in v.message
+        for v in report.violations
+    )
+
+    (repo / "src" / "penna" / "utils" / "new_mod.py").write_text('"""New module."""\nX = 1\n', encoding="utf-8")
+    (repo / "src" / "penna" / "cli" / "__init__.py").write_text(
+        '"""CLI."""\n\ndef main() -> int:\n    return 0\n', encoding="utf-8"
+    )
+    assert guard.evaluate_guard(repo, guard.load_baseline(baseline_path)).ok
+    changes = guard.tighten_baseline(repo, baseline_path, with_mypy_cli=False)
+    assert "missing_module_docstrings[cli/__init__.py]: 1 -> 0 (removed)" in changes
+    assert "cli/__init__.py" not in guard.load_baseline(baseline_path).buckets["missing_module_docstrings"]
+
+
+def test_startup_probe_parses_importtime_and_diagnoses_forbidden_import() -> None:
+    sample_stderr = (
+        "import time: self [us] | cumulative | imported package\n"
+        "import time:       500 |        500 |     httpx\n"
+        "import time:       200 |        700 |   penna.model.client\n"
+        "import time:       100 |        800 | penna.cli.trace_cli\n"
+    )
+    rows = startup_probe.parse_importtime(sample_stderr)
+    by_mod = {r.module: r for r in rows}
+    assert by_mod["httpx"].chain == ("penna.cli.trace_cli", "penna.model.client", "httpx")
+    assert by_mod["httpx"].cum_us == 500
+
+    # Run real deterministic probe against penna --version with artificially tight forbidden module 'penna.cli'
+    tight_budget = startup_probe.StartupBudget(
+        probe_id="penna_version",
+        label="penna --version",
+        forbidden_modules=("penna.cli",),
+        max_total_modules=500,
+        max_penna_modules=10,
+        max_tracemalloc_kib=50_000.0,
+        max_median_ms=10_000.0,
+        known_penna_modules=("penna", "penna.cli"),
+    )
+    _, _, failures = startup_probe.run_startup_checks(
+        REPO_ROOT,
+        {"penna_version": tight_budget},
+        mode="deterministic",
+        probe_ids=["penna_version"],
+    )
+    assert len(failures) == 1
+    assert any("penna.cli" in r for r in failures[0].reasons)
+    assert failures[0].culprit_chains
+
+
+def test_startup_budget_platform_round_trip_and_validation() -> None:
+    raw_without = {
+        "import_penna": {
+            "label": "import penna",
+            "forbidden_modules": ["httpx"],
+            "max_total_modules": 100,
+            "max_penna_modules": 1,
+            "max_tracemalloc_kib": 381.2,
+            "max_median_ms": 112.9,
+            "known_penna_modules": ["penna"],
+        }
+    }
+    parsed_without = startup_probe.parse_budgets(raw_without)
+    assert parsed_without["import_penna"].platform_max_tracemalloc_kib == ()
+    serialized_without = startup_probe.budget_to_json(parsed_without["import_penna"])
+    assert "platform_max_tracemalloc_kib" not in serialized_without
+
+    raw_with = {
+        "import_cli_app": {
+            "label": "import penna.cli.app",
+            "forbidden_modules": ["httpx"],
+            "max_total_modules": 143,
+            "max_penna_modules": 10,
+            "max_tracemalloc_kib": 4633.4,
+            "max_median_ms": 154.4,
+            "known_penna_modules": ["penna", "penna.cli.app"],
+            "platform_max_tracemalloc_kib": {"linux": 6201.375, "darwin": 5500},
+        }
+    }
+    parsed_with = startup_probe.parse_budgets(raw_with)
+    budget = parsed_with["import_cli_app"]
+    assert budget.platform_max_tracemalloc_kib == (("darwin", 5500.0), ("linux", 6201.375))
+    serialized_with = startup_probe.budget_to_json(budget)
+    assert serialized_with["platform_max_tracemalloc_kib"] == {"darwin": 5500.0, "linux": 6201.4}
+
+    for bad_override in (["linux"], {"linux": True}, {"": 123.0}, {"linux": "6201.4"}):
+        bad_raw: dict[str, object] = {
+            "import_cli_app": {
+                **raw_with["import_cli_app"],
+                "platform_max_tracemalloc_kib": bad_override,
+            }
+        }
+        with pytest.raises(ValueError):
+            startup_probe.parse_budgets(bad_raw)
+
+
+def test_effective_max_tracemalloc_kib_prefers_platform_override() -> None:
+    budget = startup_probe.StartupBudget(
+        probe_id="import_cli_app",
+        label="import penna.cli.app",
+        forbidden_modules=(),
+        max_total_modules=143,
+        max_penna_modules=10,
+        max_tracemalloc_kib=4633.4,
+        max_median_ms=154.4,
+        known_penna_modules=("penna",),
+        platform_max_tracemalloc_kib=(("linux", 6201.4),),
+    )
+    assert startup_probe.effective_max_tracemalloc_kib(budget, "linux") == 6201.4
+    assert startup_probe.effective_max_tracemalloc_kib(budget, "win32") == 4633.4
+    assert startup_probe.effective_max_tracemalloc_kib(budget, "freebsd14") == 4633.4
+
+
+def test_run_startup_checks_enforces_platform_specific_tracemalloc_budget() -> None:
+    spec = startup_probe.PROBES_BY_ID["import_penna"]
+    measured = startup_probe.measure_deterministic(spec, root=REPO_ROOT)
+    base_limit = round(measured.peak_kib - 10.0, 1)
+    linux_passing = round(measured.peak_kib + 500.0, 1)
+    linux_failing = round(measured.peak_kib - 5.0, 1)
+
+    budget_pass_linux = startup_probe.StartupBudget(
+        probe_id="import_penna",
+        label=spec.label,
+        forbidden_modules=(),
+        max_total_modules=500,
+        max_penna_modules=10,
+        max_tracemalloc_kib=base_limit,
+        max_median_ms=10_000.0,
+        known_penna_modules=measured.penna_modules,
+        platform_max_tracemalloc_kib=(("linux", linux_passing),),
+    )
+    _, _, linux_failures = startup_probe.run_startup_checks(
+        REPO_ROOT,
+        {"import_penna": budget_pass_linux},
+        mode="deterministic",
+        probe_ids=["import_penna"],
+        platform_key="linux",
+    )
+    assert linux_failures == []
+
+    _, _, win_failures = startup_probe.run_startup_checks(
+        REPO_ROOT,
+        {"import_penna": budget_pass_linux},
+        mode="deterministic",
+        probe_ids=["import_penna"],
+        platform_key="win32",
+    )
+    assert len(win_failures) == 1
+    assert any(f"budget {base_limit:.1f} KiB" in r for r in win_failures[0].reasons)
+
+    budget_fail_linux = startup_probe.StartupBudget(
+        probe_id="import_penna",
+        label=spec.label,
+        forbidden_modules=(),
+        max_total_modules=500,
+        max_penna_modules=10,
+        max_tracemalloc_kib=base_limit,
+        max_median_ms=10_000.0,
+        known_penna_modules=measured.penna_modules,
+        platform_max_tracemalloc_kib=(("linux", linux_failing),),
+    )
+    _, _, linux_regressed = startup_probe.run_startup_checks(
+        REPO_ROOT,
+        {"import_penna": budget_fail_linux},
+        mode="deterministic",
+        probe_ids=["import_penna"],
+        platform_key="linux",
+    )
+    assert len(linux_regressed) == 1
+    assert any(f"budget {linux_failing:.1f} KiB" in r for r in linux_regressed[0].reasons)
+
+
+def test_tighten_budget_isolates_platform_overrides() -> None:
+    base = startup_probe.StartupBudget(
+        probe_id="import_cli_app",
+        label="import penna.cli.app",
+        forbidden_modules=("httpx",),
+        max_total_modules=143,
+        max_penna_modules=10,
+        max_tracemalloc_kib=4633.4,
+        max_median_ms=154.4,
+        known_penna_modules=("penna", "penna.cli"),
+        platform_max_tracemalloc_kib=(("darwin", 5500.0), ("linux", 6201.4)),
+    )
+    fresh_win = startup_probe.StartupBudget(
+        probe_id="import_cli_app",
+        label="import penna.cli.app",
+        forbidden_modules=("httpx",),
+        max_total_modules=143,
+        max_penna_modules=10,
+        max_tracemalloc_kib=4200.0,
+        max_median_ms=154.4,
+        known_penna_modules=("penna", "penna.cli"),
+    )
+    tight_win, win_change = startup_probe.tighten_budget(base, fresh_win, platform_key="win32")
+    assert win_change is not None
+    assert "peak(win32) 4633.4->4200.0 KiB" in win_change
+    assert tight_win.max_tracemalloc_kib == 4200.0
+    assert tight_win.platform_max_tracemalloc_kib == (("darwin", 5500.0), ("linux", 6201.4))
+
+    fresh_linux_better = startup_probe.StartupBudget(
+        probe_id="import_cli_app",
+        label="import penna.cli.app",
+        forbidden_modules=("httpx",),
+        max_total_modules=143,
+        max_penna_modules=10,
+        max_tracemalloc_kib=5800.0,
+        max_median_ms=154.4,
+        known_penna_modules=("penna", "penna.cli"),
+    )
+    tight_linux, linux_change = startup_probe.tighten_budget(
+        base, fresh_linux_better, platform_key="linux"
+    )
+    assert linux_change is not None
+    assert "peak(linux) 6201.4->5800.0 KiB" in linux_change
+    assert tight_linux.max_tracemalloc_kib == 4633.4
+    assert tight_linux.platform_max_tracemalloc_kib == (("darwin", 5500.0), ("linux", 5800.0))
+
+    fresh_linux_worse = startup_probe.StartupBudget(
+        probe_id="import_cli_app",
+        label="import penna.cli.app",
+        forbidden_modules=("httpx",),
+        max_total_modules=143,
+        max_penna_modules=10,
+        max_tracemalloc_kib=6400.0,
+        max_median_ms=154.4,
+        known_penna_modules=("penna", "penna.cli"),
+    )
+    unchanged_linux, no_change = startup_probe.tighten_budget(
+        base, fresh_linux_worse, platform_key="linux"
+    )
+    assert no_change is None
+    assert unchanged_linux == base
+
+
+def test_live_repo_baseline_json_schema_is_valid() -> None:
+    baseline_path = REPO_ROOT / "scripts" / "arch_baseline.json"
+    baseline = guard.load_baseline(baseline_path)
+    assert baseline.schema_version == 1
+    budgets = startup_probe.parse_budgets(baseline.startup_budgets)
+    assert len(budgets) == len(startup_probe.DEFAULT_PROBES)
+    assert budgets["import_cli_app"].max_tracemalloc_kib == 4633.4
+    assert startup_probe.effective_max_tracemalloc_kib(budgets["import_cli_app"], "linux") == 6201.4
+    assert budgets["import_cli_screen"].max_tracemalloc_kib == 21637.5
+    assert startup_probe.effective_max_tracemalloc_kib(budgets["import_cli_screen"], "linux") == 31750.1
+    raw = json.loads(baseline_path.read_text(encoding="utf-8"))
+    assert "startup_budgets" in raw
+
+
+def test_run_startup_checks_warms_bytecode_before_measuring(tmp_path: Path) -> None:
+    pkg_dir = tmp_path / "src" / "penna"
+    pkg_dir.mkdir(parents=True)
+    sample = pkg_dir / "cold_mod.py"
+    sample.write_text('"""Cold module for bytecode warmup test."""\nVALUE = 1\n', encoding="utf-8")
+    pyc_path = Path(importlib.util.cache_from_source(str(sample)))
+    assert not pyc_path.exists()
+
+    spec = startup_probe.PROBES_BY_ID["import_penna"]
+    budget = startup_probe.StartupBudget(
+        probe_id="import_penna",
+        label=spec.label,
+        forbidden_modules=(),
+        max_total_modules=10_000,
+        max_penna_modules=10_000,
+        max_tracemalloc_kib=1_000_000.0,
+        max_median_ms=10_000.0,
+        known_penna_modules=("penna",),
+    )
+    _, _, failures = startup_probe.run_startup_checks(
+        tmp_path,
+        {"import_penna": budget},
+        mode="deterministic",
+        probe_ids=["import_penna"],
+    )
+    assert failures == []
+    assert pyc_path.is_file()
+
+
+def test_warm_bytecode_compiles_external_probe_dependencies(tmp_path: Path) -> None:
+    ext_dir = tmp_path / "ext_site_packages"
+    ext_dir.mkdir(parents=True)
+    dep = ext_dir / "cold_ext_dep.py"
+    dep.write_text('"""Cold third-party dependency."""\nVALUE = 42\n', encoding="utf-8")
+    pyc_path = Path(importlib.util.cache_from_source(str(dep)))
+    assert not pyc_path.exists()
+
+    spec = startup_probe.ProbeSpec(
+        probe_id="ext_dep_probe",
+        label="import cold_ext_dep",
+        eval_code=f"import sys\nsys.path.insert(0, {str(ext_dir)!r})\nimport cold_ext_dep\n",
+        cli_args=(),
+        forbidden_modules=(),
+    )
+    startup_probe.warm_bytecode(tmp_path, (spec,))
+    assert pyc_path.is_file()
+
+
+def test_warm_bytecode_runs_default_probes_cleanly() -> None:
+    startup_probe.warm_bytecode(REPO_ROOT, startup_probe.DEFAULT_PROBES)
+
+
+def test_verify_fast_step_runs_cleanly_on_repo() -> None:
+    results = verify.run_tier(REPO_ROOT, "fast")
+    failed = [r for r in results if not r.ok]
+    assert not failed, [(r.name, r.detail) for r in failed]
