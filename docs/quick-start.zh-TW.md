@@ -12,16 +12,21 @@
 
 從原始碼安裝需要 **Python 3.11+**；預先建置的單檔執行檔不需 Python 環境。
 
-### 一行安裝（預建執行檔）
-
-```bash
-# Linux (x64) / macOS (Apple Silicon)
-curl -fsSL https://raw.githubusercontent.com/YuMingCorn/penna/master/install.sh | sh
-```
+### 一行安裝（預建執行檔，免安裝 Python）
 
 ```powershell
 # Windows (PowerShell)
 irm https://raw.githubusercontent.com/YuMingCorn/penna/master/install.ps1 | iex
+```
+
+```cmd
+:: Windows (命令提示字元 / CMD)
+curl -fsSL https://raw.githubusercontent.com/YuMingCorn/penna/master/install.cmd -o "%TEMP%\penna-install.cmd" && call "%TEMP%\penna-install.cmd" && del "%TEMP%\penna-install.cmd"
+```
+
+```bash
+# Linux (x64) / macOS (Apple Silicon)
+curl -fsSL https://raw.githubusercontent.com/YuMingCorn/penna/master/install.sh | sh
 ```
 
 ### 從原始碼安裝（`uv` 或 `pip`）
@@ -37,7 +42,7 @@ pip install -e .
 
 ```bash
 # 選配 Playwright 瀏覽器自動化工具
-pip install "penna[browser]" && playwright install chromium
+pip install "penna[browser] @ git+https://github.com/YuMingCorn/penna.git" && playwright install chromium
 ```
 
 ### 預建執行檔下載

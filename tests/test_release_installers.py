@@ -16,6 +16,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 INSTALL_PS1 = ROOT / "install.ps1"
+INSTALL_CMD = ROOT / "install.cmd"
 INSTALL_SH = ROOT / "install.sh"
 PENNA_SPEC = ROOT / "packaging" / "penna.spec"
 PENNA_ENTRY = ROOT / "packaging" / "penna_entry.py"
@@ -89,7 +90,7 @@ def test_install_ps1_ast_valid_and_no_exit_statement() -> None:
     data = json.loads(res.stdout.strip())
     assert data["errorCount"] == 0, data["errors"]
     assert data["exitCount"] == 0, "install.ps1 must use throw instead of exit so irm|iex does not close the shell"
-    assert {"Test-PennaZip", "Invoke-CurlDownload", "Test-PathEntry"} <= set(data["funcs"])
+    assert {"Test-PennaZip", "Invoke-CurlDownload", "Test-PathEntry", "Unblock-Tree", "Invoke-PennaVersion"} <= set(data["funcs"])
 
 
 def test_install_ps1_helpers_behavior(tmp_path: Path) -> None:
@@ -197,12 +198,18 @@ def test_install_ps1_iex_fallback_scope_and_session_path(tmp_path: Path) -> None
     if ps_exe is None:
         pytest.skip("PowerShell not available")
 
-    # Package a real runnable executable (Python itself) as penna.exe so --version exits 0 offline.
+    # Package a real runnable executable (Python itself) plus an _internal/ runtime directory
+    # to mirror the PyInstaller --onedir Windows bundle and verify idempotent upgrade.
     payload_zip = tmp_path / "payload.zip"
     with zipfile.ZipFile(payload_zip, "w") as zf:
         zf.write(sys.executable, arcname="penna.exe")
+        zf.writestr("_internal/runtime_marker.txt", "v2")
 
     install_dir = tmp_path / "installed_penna"
+    # Seed a prior install to verify idempotent replacement of both penna.exe and _internal/.
+    (install_dir / "_internal").mkdir(parents=True)
+    (install_dir / "penna.exe").write_bytes(b"old-exe")
+    (install_dir / "_internal" / "runtime_marker.txt").write_text("v1", encoding="utf-8")
     script_text = INSTALL_PS1.read_text(encoding="ascii")
 
     # Run inside an isolated PowerShell child process:
@@ -256,8 +263,49 @@ $resolved = (Get-Command penna -CommandType Application -ErrorAction Stop | Sele
     assert data["exeExists"] is True
     assert Path(data["resolved"]).resolve() == (install_dir / "penna.exe").resolve()
     assert data["leakedRepoVar"] is False
+    assert (install_dir / "_internal" / "runtime_marker.txt").read_text(encoding="utf-8") == "v2"
 
     assert "throw" in script_text
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="install.cmd runs under Windows cmd.exe")
+def test_install_cmd_is_ascii_and_updates_caller_path(tmp_path: Path) -> None:
+    raw = INSTALL_CMD.read_bytes()
+    text = raw.decode("ascii")
+    assert "curl.exe" in text
+    assert "--ssl-no-revoke" in text
+    assert "powershell.exe" in text
+    assert "endlocal & set \"PATH=%PENNA_INSTALL_DIR_EFF%;%PATH%\"" in text
+
+    install_dir = tmp_path / "installed_cmd_penna"
+    install_dir.mkdir()
+    (install_dir / "penna.exe").write_bytes(b"MZ")
+    driver = tmp_path / "driver.cmd"
+    # Patch curl.exe and powershell.exe to offline no-ops in a temp copy so cmd.exe exercises
+    # install.cmd's control flow and `endlocal & set PATH=...` propagation end-to-end.
+    patched = tmp_path / "install_patched.cmd"
+    patched_text = (
+        text.replace('where curl.exe >nul 2>nul', 'ver >nul')
+        .replace('curl.exe -fsSL --connect-timeout 20 "%SCRIPT_URL%" -o "%TMP_PS1%"', 'echo #stub>"%TMP_PS1%"')
+        .replace('powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%TMP_PS1%"', 'ver >nul')
+    )
+    patched.write_text(patched_text, encoding="ascii")
+    driver.write_text(
+        f'@echo off\r\nset "PENNA_INSTALL_DIR={install_dir}"\r\ncall "{patched}"\r\nif errorlevel 1 exit /b %ERRORLEVEL%\r\nwhere penna\r\n',
+        encoding="ascii",
+    )
+    res = subprocess.run(
+        ["cmd.exe", "/d", "/c", str(driver)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+    assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
+    resolved_lines = [line.strip() for line in res.stdout.splitlines() if line.strip()]
+    assert Path(resolved_lines[0]).resolve() == (install_dir / "penna.exe").resolve()
 
 
 def test_install_ps1_failure_throws_without_killing_host(tmp_path: Path) -> None:
@@ -311,6 +359,8 @@ def test_install_sh_lf_syntax_and_fallback() -> None:
     assert "set -eu" in text
     assert "command -v curl" in text
     assert "command -v wget" in text
+    assert "_internal" in text
+    assert "ln -sfn" in text
     assert "uv tool install git+https://github.com/$REPO.git" in text
 
     sh_exe = _find_posix_sh()
@@ -327,6 +377,8 @@ def test_packaging_spec_and_release_workflow_invariants() -> None:
     assert ".env.example" in spec_source
     assert 'collect_submodules("penna")' in spec_source
     assert 'collect_submodules("rich")' in spec_source
+    assert "COLLECT(" in spec_source
+    assert "PENNA_PYINSTALLER_ONEFILE" in spec_source
 
     entry_source = PENNA_ENTRY.read_text(encoding="utf-8")
     assert "from penna.cli import main" in entry_source
@@ -339,14 +391,20 @@ def test_packaging_spec_and_release_workflow_invariants() -> None:
 
     workflow = RELEASE_YML.read_text(encoding="utf-8")
     for expected in (
-        "./exe/penna --version",
-        "./exe/penna --help",
-        "./exe/penna setup",
-        "./exe/penna config list",
-        "./exe/penna trace --help",
-        "./exe/penna acp --help",
-        "./exe/penna skills",
-        "./exe/penna plugin list",
-        "Compress-Archive -Path exe/penna.exe -DestinationPath ${{ matrix.asset }} -Force",
+        "Verify tag matches package version",
+        'BIN="./exe/penna/penna"',
+        '"$BIN" --version',
+        '"$BIN" --help',
+        '"$BIN" setup',
+        '"$BIN" config list',
+        '"$BIN" trace --help',
+        '"$BIN" acp --help',
+        '"$BIN" skills',
+        '"$BIN" plugin list',
+        "Compress-Archive -Path exe/penna/* -DestinationPath ${{ matrix.asset }} -Force",
+        "tar -czf ${{ matrix.asset }} -C exe/penna .",
+        "sha256sum * > SHA256SUMS.txt",
+        "generate_release_notes: true",
+        "prerelease: ${{ steps.tag_meta.outputs.prerelease }}",
     ):
         assert expected in workflow, f"Missing release check: {expected}"

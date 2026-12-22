@@ -12,16 +12,21 @@ This guide covers installing **penna**, connecting your first model endpoint, an
 
 penna requires **Python 3.11+** when installed from source. Prebuilt single-file executables require no Python runtime.
 
-### One-line install (prebuilt executable)
-
-```bash
-# Linux (x64) / macOS (Apple Silicon)
-curl -fsSL https://raw.githubusercontent.com/YuMingCorn/penna/master/install.sh | sh
-```
+### One-line install (prebuilt executable, no Python required)
 
 ```powershell
 # Windows (PowerShell)
 irm https://raw.githubusercontent.com/YuMingCorn/penna/master/install.ps1 | iex
+```
+
+```cmd
+:: Windows (Command Prompt / CMD)
+curl -fsSL https://raw.githubusercontent.com/YuMingCorn/penna/master/install.cmd -o "%TEMP%\penna-install.cmd" && call "%TEMP%\penna-install.cmd" && del "%TEMP%\penna-install.cmd"
+```
+
+```bash
+# Linux (x64) / macOS (Apple Silicon)
+curl -fsSL https://raw.githubusercontent.com/YuMingCorn/penna/master/install.sh | sh
 ```
 
 ### From source (`uv` or `pip`)
@@ -37,7 +42,7 @@ Optional extras:
 
 ```bash
 # Optional Playwright browser automation tool
-pip install "penna[browser]" && playwright install chromium
+pip install "penna[browser] @ git+https://github.com/YuMingCorn/penna.git" && playwright install chromium
 ```
 
 ### Prebuilt binaries & Windows installer

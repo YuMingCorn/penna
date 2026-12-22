@@ -17,25 +17,34 @@
 
 ## 安裝
 
-### 單檔執行檔（免安裝 Python）
-
-```bash
-# Linux (x64) / macOS (Apple Silicon)
-curl -fsSL https://raw.githubusercontent.com/YuMingCorn/penna/master/install.sh | sh
-```
+### 獨立執行檔（免安裝 Python、uv 或 git）
 
 ```powershell
 # Windows (PowerShell)
 irm https://raw.githubusercontent.com/YuMingCorn/penna/master/install.ps1 | iex
 ```
 
+```cmd
+:: Windows (命令提示字元 / CMD)
+curl -fsSL https://raw.githubusercontent.com/YuMingCorn/penna/master/install.cmd -o "%TEMP%\penna-install.cmd" && call "%TEMP%\penna-install.cmd" && del "%TEMP%\penna-install.cmd"
+```
+
+```bash
+# Linux (x64) / macOS (Apple Silicon)
+curl -fsSL https://raw.githubusercontent.com/YuMingCorn/penna/master/install.sh | sh
+```
+
+安裝完成後即可在同一個終端機（或任何新開的終端機）直接輸入 `penna` 啟動。
+
 ### 從原始碼安裝（Python 3.11+）
 
 ```bash
 uv tool install git+https://github.com/YuMingCorn/penna.git
+# 或使用 pip
+pip install "git+https://github.com/YuMingCorn/penna.git"
 ```
 
-亦可直接至 [GitHub Releases](https://github.com/YuMingCorn/penna/releases/latest) 下載預建壓縮檔。
+亦可直接至 [GitHub Releases](https://github.com/YuMingCorn/penna/releases/latest) 下載預建壓縮檔與 `SHA256SUMS.txt`。
 
 ## 使用方式
 
@@ -133,7 +142,7 @@ docs/                    快速開始、Python SDK、系統架構、開發與測
 tests/                   單元、性質測試、零 mock E2E 與實機 PTY 終端測試
 benchmarks/              本地模型公開評測腳本
 packaging/               PyInstaller 規格與獨立安裝程式建置腳本
-install.sh / install.ps1 單行二進位安裝腳本
+install.ps1 / install.cmd / install.sh  單行二進位安裝腳本
 ```
 
 ## 文件

@@ -34,9 +34,10 @@ def _version() -> str:
     raise SystemExit("找不到 __version__")
 
 
-def _pyinstaller(*args: str) -> None:
+def _pyinstaller(*args: str, env_extra: dict[str, str] | None = None) -> None:
     cmd = [sys.executable, "-m", "PyInstaller", "--noconfirm", "--workpath", str(WORK), *args]
-    if subprocess.run(cmd, cwd=ROOT, check=False).returncode != 0:
+    env = {**os.environ, **env_extra} if env_extra else None
+    if subprocess.run(cmd, cwd=ROOT, env=env, check=False).returncode != 0:
         raise SystemExit(f"PyInstaller 失敗：{' '.join(args)}")
 
 
@@ -113,7 +114,7 @@ def main() -> None:
     version = _version()
     shutil.rmtree(OUT, ignore_errors=True)
     OUT.mkdir(parents=True)
-    _pyinstaller("--distpath", str(OUT), str(HERE / "penna.spec"))
+    _pyinstaller("--distpath", str(OUT), str(HERE / "penna.spec"), env_extra={"PENNA_PYINSTALLER_ONEFILE": "1"})
     _tool("update")
     _tool("uninstall")
     files = ("penna.exe", "update.exe", "uninstall.exe")
