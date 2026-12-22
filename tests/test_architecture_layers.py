@@ -347,7 +347,6 @@ _LEGACY_COMPLEXITY_RATCHET: dict[str, int] = {
     "context/project.py::discover_skills": 41,
     "model/pool.py::ModelPool._stream_chain": 54,
     "permission/engine.py::PermissionEngine.suggest_rules": 44,
-    "permission/engine.py::_scan_heredoc_line": 49,
 }
 
 # Expiring S8 waiver registry. Every temporary exception requires:
