@@ -155,7 +155,6 @@ def test_existing_code_symbols_match_source() -> None:
         ("src/penna/context/precompute.py", "class Sidecar"),
         ("src/penna/context/precompute.py", "def run_shards("),
         ("src/penna/context/session.py", "def repair("),
-        ("src/penna/context/session.py", "_read_complete_lines"),
         ("src/penna/cli/panels/panel.py", "class SettingsPanel"),
         ("src/penna/cli/panels/model.py", "class NodeForm"),
         ("src/penna/cli/pager.py", "class PagerPanel"),

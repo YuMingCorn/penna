@@ -269,19 +269,6 @@ def _read_records(path: Path, warnings: list[str],
         yield from _stream_records(path, warnings, only_prefixes)
 
 
-def _read_complete_lines(path: Path, warnings: list[str]) -> bytes:
-    def _read_and_heal() -> bytes:
-        keep = _heal_trailing_line(path, warnings)
-        data = path.read_bytes()
-        return data[:keep] if keep is not None else data
-
-    try:
-        with _session_file_lock(path):
-            return _read_and_heal()
-    except OSError:
-        return _read_and_heal()
-
-
 def _is_unneeded(line: bytes, only_prefixes: tuple[bytes, ...] | None) -> bool:
     if only_prefixes is not None:
         return not line.startswith(only_prefixes)
