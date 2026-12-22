@@ -64,11 +64,11 @@ Context compaction at run time: when to clear old tool outputs, summarize, or sw
 - Imported by: `cli/commands/session_cmd.py`, `runtime/core/loop.py`
 - Tested by: `tests/test_adr0027_claude_aligned_memory.py`, `tests/test_compaction_hardening.py`, `tests/test_compaction_rehydration.py`, `tests/test_prove_compact.py`, `tests/test_timeout_layering.py`, `tests/test_wave3a_perf.py`
 
-## `src/penna/runtime/core/executor.py` (974L)
+## `src/penna/runtime/core/executor.py` (1019L)
 
-- Types: [dataclass] `CallBreaker` (`:44`) (`key`, `is_open`, `record`, `refusal`, `note_denied`, `note_policy_denial` (+5 more)); [dataclass] `PermissionResult` (`:106`); [dataclass] `Forwarded` (`:114`); [NamedTuple] `CallDecision` (`:118`); [dataclass] `ToolCallState` (`:125`); `EventQueue` (`:141`) (`close`, `empty`, `put`, `aput`, `get_nowait`, `get`); `StreamingToolExecutor` (`:314`) (`is_lead`, `maybe_launch`, `adopt_finished_early_results`, `cancel_nowait`, `cancel`, `finish`)
+- Types: [dataclass] `CallBreaker` (`:44`) (`key`, `is_open`, `record`, `refusal`, `note_denied`, `note_policy_denial` (+5 more)); [dataclass] `PermissionResult` (`:106`); [dataclass] `Forwarded` (`:114`); [NamedTuple] `CallDecision` (`:118`); [dataclass] `ToolCallState` (`:125`); `EventQueue` (`:141`) (`close`, `empty`, `put`, `aput`, `get_nowait`, `get`); `StreamingToolExecutor` (`:330`) (`is_lead`, `maybe_launch`, `adopt_finished_early_results`, `cancel_nowait`, `cancel`, `finish`)
 - Imported by: `runtime/core/compaction.py`, `runtime/core/loop.py`, `runtime/subagent/runner.py`
-- Tested by: `tests/helpers/cov_gaps_executor.py`, `tests/helpers/task_state_and_normalization.py`, `tests/test_loop_guard_denial_format.py`, `tests/test_props_forge_gaps.py`, `tests/test_props_forge_v2.py`, `tests/test_props_forge_v3_runtime_tui.py`
+- Tested by: `tests/helpers/cov_gaps_executor.py`, `tests/helpers/task_state_and_normalization.py`, `tests/test_loop_guard_denial_format.py`, `tests/test_props_forge_gaps.py`, `tests/test_props_forge_v2.py`, `tests/test_props_forge_v3_runtime_tui.py`, `tests/test_wave3c_perf.py`
 
 ## `src/penna/runtime/core/hooks.py` (780L)
 
@@ -77,7 +77,7 @@ Lifecycle Hook dispatcher covering the thirteen agent loop events.
 - Types: [dataclass] `HookOutcome` (`:132`); [dataclass] `HookSpec` (`:150`) (`matches`); [dataclass] `HookRun` (`:172`); [dataclass] `HookResults` (`:180`) (`updated_input`, `updated_output`, `blocked`, `reason`, `additional_context`, `stop_reason` (+2 more)); [dataclass] `ToolGate` (`:230`); [dataclass] `CallFeedback` (`:240`); [dataclass] `StopVerdict` (`:247`); [dataclass] `PromptGate` (`:253`); [dataclass] `HookOrigin` (`:260`); [dataclass] `HookDispatcher` (`:379`) (`add`, `add_hook`, `load_settings`, `count`, `before_tool`, `after_call` (+11 more))
 - Functions: `outcome_from_json(event: str, data: dict[str, Any]) -> HookOutcome` (`:274`); `parse_outcome(event: str, exit_code: int | None, stdout: str, stderr: str) -> HookOutcome` (`:300`); `decision_outcome(event: str, reply: str) -> HookOutcome` (`:321`); `render_template(template: str, payload: dict[str, Any]) -> str` (`:331`); `hook_prompt(template: str, payload: dict[str, Any]) -> str` (`:347`); `settings_event(name: str) -> HookEvent | None` (`:374`); `async ask_model(model: Any, prompt: str, on_usage: Callable[[ev.Usage], ...) -> str` (`:690`)
 - Imported by: `cli/app.py`, `runtime/agent/agent.py`, `runtime/agent/defs.py`, `runtime/core/compaction.py`, `runtime/core/executor.py`, `runtime/core/loop.py`
-- Tested by: `tests/agent_factory.py`, `tests/helpers/cov_gaps_executor.py`, `tests/helpers/task_state_and_normalization.py`, `tests/test_error_text_secrets.py`, `tests/test_p0_process_tree.py`, `tests/test_sandbox.py`, `tests/test_startup_ordering.py`, `tests/test_structured_outputs.py`
+- Tested by: `tests/agent_factory.py`, `tests/helpers/cov_gaps_executor.py`, `tests/helpers/task_state_and_normalization.py`, `tests/test_error_text_secrets.py`, `tests/test_p0_process_tree.py`, `tests/test_sandbox.py`, `tests/test_startup_ordering.py`, `tests/test_structured_outputs.py`, `tests/test_wave3c_perf.py`
 
 ## `src/penna/runtime/core/loop.py` (1337L)
 

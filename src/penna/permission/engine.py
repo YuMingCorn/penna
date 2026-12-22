@@ -1137,6 +1137,20 @@ class PermissionEngine:
     _classifier_failures: int = field(default=0, repr=False)
     _classifier_paused_until: float = field(default=0.0, repr=False)
     _clock: "Callable[[], float]" = field(default=time.monotonic, repr=False)
+    _guard_root_cache: dict[tuple[str, str], Path] = field(default_factory=dict, init=False, repr=False, compare=False)
+
+    def _guard_root_resolved(self, at: CheckScope) -> Path:
+        resolved_workdir = at.resolved(at.workdir)
+        home = user_home()
+        key = (str(resolved_workdir), "" if home is None else str(at.resolved(home)))
+        hit = self._guard_root_cache.get(key)
+        if hit is not None:
+            return hit
+        root = at.resolved(guard_root(resolved_workdir, home=home))
+        if len(self._guard_root_cache) >= 64:
+            self._guard_root_cache.clear()
+        self._guard_root_cache[key] = root
+        return root
 
     def is_hard_sandbox(self) -> bool:
         """Return True iff verified hard OS isolation (bwrap/seatbelt/docker/wsl) is active."""
@@ -1191,12 +1205,67 @@ class PermissionEngine:
         rules = [r for r in self.deny if self._rule_applies(r, READ_PROBE)]
         if not rules:
             return None
+        if any(r.spec is None for r in rules):
+            return lambda _path: True
         resolved_workdir = at.resolved(at.workdir)
+        abs_rules: list[tuple[re.Pattern[str], tuple[str, re.Pattern[str]] | None]] = []
+        home_rules: list[re.Pattern[str]] = []
+        rel_rules: list[re.Pattern[str]] = []
+        resolved_home: Path | None = None
+        home_checked = False
+        for r in rules:
+            spec = r.spec
+            if spec is None:
+                continue
+            if spec.startswith("//"):
+                pat = spec[2:].lstrip("/")
+                m = _DRIVE_PAT.match(pat)
+                drive_pair = (m.group(1).lower(), _glob_to_regex(m.group(2))) if m else None
+                abs_rules.append((_glob_to_regex(pat), drive_pair))
+            elif spec.startswith("~/"):
+                if not home_checked:
+                    home = user_home()
+                    resolved_home = at.resolved(home) if home is not None else None
+                    home_checked = True
+                if resolved_home is not None:
+                    home_rules.append(_glob_to_regex(spec[2:]))
+            else:
+                pat = spec.lstrip("/").removeprefix("./")
+                if "/" not in pat:
+                    pat = "**/" + pat
+                rel_rules.append(_glob_to_regex(pat))
+        if not abs_rules and not home_rules and not rel_rules:
+            return None
 
         def denied(path: Path) -> bool:
             target = canonical_target(path)
-            return any(r.spec is None or _spec_matches_under(r.spec, target, resolved_workdir, at.resolved)
-                       for r in rules)
+            if rel_rules:
+                rel = _relative_posix(target, resolved_workdir)
+                if rel is not None:
+                    rel_slash = rel + "/"
+                    for rx in rel_rules:
+                        if rx.match(rel) or rx.match(rel_slash):
+                            return True
+            if home_rules and resolved_home is not None:
+                hrel = _relative_posix(target, resolved_home)
+                if hrel is not None:
+                    hrel_slash = hrel + "/"
+                    for rx in home_rules:
+                        if rx.match(hrel) or rx.match(hrel_slash):
+                            return True
+            if abs_rules:
+                drive, arel = _strip_anchor(target)
+                arel_slash = arel + "/"
+                for plain_rx, drive_pair in abs_rules:
+                    if drive and drive_pair is not None:
+                        if drive != drive_pair[0]:
+                            continue
+                        rx = drive_pair[1]
+                    else:
+                        rx = plain_rx
+                    if rx.match(arel) or rx.match(arel_slash):
+                        return True
+            return False
 
         return denied
 
@@ -1309,7 +1378,7 @@ class PermissionEngine:
             return _protected_parts([_norm_part(p) for p in path.relative_to(resolved_workdir).parts])
         except ValueError:
             pass
-        root = at.resolved(guard_root(at.workdir))
+        root = self._guard_root_resolved(at)
         if root != resolved_workdir:
             try:
                 return _protected_parts([_norm_part(p) for p in path.relative_to(root).parts])
@@ -1600,7 +1669,7 @@ class PermissionEngine:
         from penna.model.classifier import ClassifierFacts
 
         cwd = at.resolved(at.workdir)
-        workspace_root = at.resolved(guard_root(at.workdir))
+        workspace_root = self._guard_root_resolved(at)
         inside_workspace: bool | None
         if tool.kind == "read" or self._has_write_target(at, tool, args):
             target = self._target(at, tool, args)
@@ -1799,9 +1868,14 @@ class PermissionEngine:
 
 
 
-def _system_dirs(at: CheckScope) -> list[Path]:
-    roots = [env_raw("SystemRoot"), *_SYSTEM_DIRS]
-    return [at.resolved(Path(d)) for d in dict.fromkeys(roots) if d and Path(d).is_absolute()]
+@lru_cache(maxsize=4)
+def _resolved_system_dirs(system_root: str) -> tuple[Path, ...]:
+    roots = [system_root, *_SYSTEM_DIRS]
+    return tuple(Path(d).resolve() for d in dict.fromkeys(roots) if d and Path(d).is_absolute())
+
+
+def _system_dirs(at: CheckScope) -> tuple[Path, ...]:
+    return _resolved_system_dirs(env_raw("SystemRoot"))
 
 
 def _shell_write_path(at: CheckScope, word: str, workdir: Path) -> Path | None:

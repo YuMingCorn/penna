@@ -174,16 +174,17 @@ def write_file(args: dict[str, Any], ctx: ToolContext) -> str:
     content = args["content"]
     if refusal := _refuse_document(p):
         return refusal
-    if conflict := memory_hash_conflict(ctx, p, "writing"):
+    resolved = p.resolve()
+    if conflict := memory_hash_conflict(ctx, p, "writing", resolved=resolved):
         return conflict
-    if stale := stale_read(ctx, p, "writing"):
+    if stale := stale_read(ctx, p, "writing", resolved=resolved):
         return stale
     text_out = _to_eol(content, _existing_eol(p))
     store = memory_store_for(ctx, p)
     lint_suffix = ""
     if store is not None:
         if _is_memory_index_path(p, store):
-            expected = seen_memory_hash(ctx, p)
+            expected = seen_memory_hash(ctx, p, resolved=resolved)
             try:
                 new_digest = write_memory_index_checked(
                     store, text_out, expected_sha256=expected, reject_injection=True
@@ -195,8 +196,8 @@ def write_file(args: dict[str, Any], ctx: ToolContext) -> str:
                 )
             except (PathTraversalError, ValueError, OSError) as e:
                 return f"Error: {e}"
-            remember_mtime(ctx, p)
-            set_memory_hash(ctx, p, new_digest)
+            remember_mtime(ctx, p, resolved=resolved, digest=new_digest)
+            set_memory_hash(ctx, p, new_digest, resolved=resolved)
             lint_suffix = _format_index_lint(lint_memory_index(store))
         else:
             topic_rel = store_topic_rel(p, store)
@@ -205,7 +206,7 @@ def write_file(args: dict[str, Any], ctx: ToolContext) -> str:
                     "Error: memory topic files must be .md files within max depth 3 inside the memory directory "
                     "(reserved metadata files, hidden/logs subdirectories, and non-.md files cannot be written directly)."
                 )
-            expected = seen_memory_hash(ctx, p)
+            expected = seen_memory_hash(ctx, p, resolved=resolved)
             try:
                 new_digest = write_memory_checked(
                     store, topic_rel, text_out, expected_sha256=expected, reject_injection=True, patch_index=False
@@ -217,8 +218,8 @@ def write_file(args: dict[str, Any], ctx: ToolContext) -> str:
                 )
             except (PathTraversalError, ValueError, OSError) as e:
                 return f"Error: {e}"
-            remember_mtime(ctx, p)
-            set_memory_hash(ctx, p, new_digest)
+            remember_mtime(ctx, p, resolved=resolved, digest=new_digest)
+            set_memory_hash(ctx, p, new_digest, resolved=resolved)
     else:
         encoded = text_out.encode("utf-8")
         try:
@@ -226,7 +227,7 @@ def write_file(args: dict[str, Any], ctx: ToolContext) -> str:
             write_atomic(p, encoded)
         except OSError as e:
             return f"Error: {e}"
-        remember_mtime(ctx, p)
+        remember_mtime(ctx, p, raw_bytes=encoded, resolved=resolved)
     diag = _syntax_diagnostic(p, content)
     out = f"Wrote {len(content)} chars to {args['file_path']}"
     if diag:
@@ -556,16 +557,19 @@ def edit_file(args: dict[str, Any], ctx: ToolContext, *, reindent: bool = True) 
     replace_all = bool(args.get("replace_all"))
     if refusal := _refuse_document(p):
         return refusal
+    resolved = p.resolve()
     try:
-        if refusal := too_large(p, path_s):
+        st = p.stat()
+        if refusal := too_large(p, path_s, file_size=st.st_size):
             return refusal
         raw_bytes = p.read_bytes()
         text = raw_bytes.decode("utf-8")
     except (OSError, UnicodeDecodeError) as e:
         return f"Error: {e}"
-    if conflict := memory_hash_conflict(ctx, p, "editing", raw_bytes):
+    digest = content_sha256(raw_bytes)
+    if conflict := memory_hash_conflict(ctx, p, "editing", raw_bytes, resolved=resolved, digest=digest):
         return conflict
-    if stale := stale_read(ctx, p, "editing"):
+    if stale := stale_read(ctx, p, "editing", raw_bytes=raw_bytes, resolved=resolved, digest=digest, stat_result=st):
         return stale
     computed = _compute_edit(text, old, new, path_s, replace_all=replace_all, reindent=reindent)
     if isinstance(computed, str):
@@ -575,7 +579,7 @@ def edit_file(args: dict[str, Any], ctx: ToolContext, *, reindent: bool = True) 
     lint_suffix = ""
     if store is not None:
         if _is_memory_index_path(p, store):
-            expected = seen_memory_hash(ctx, p) or content_sha256(raw_bytes)
+            expected = seen_memory_hash(ctx, p, resolved=resolved) or digest
             try:
                 new_digest = write_memory_index_checked(
                     store, result, expected_sha256=expected, reject_injection=True
@@ -587,8 +591,8 @@ def edit_file(args: dict[str, Any], ctx: ToolContext, *, reindent: bool = True) 
                 )
             except (PathTraversalError, ValueError, OSError) as e:
                 return f"Error: {e}"
-            remember_mtime(ctx, p)
-            set_memory_hash(ctx, p, new_digest)
+            remember_mtime(ctx, p, resolved=resolved, digest=new_digest)
+            set_memory_hash(ctx, p, new_digest, resolved=resolved)
             lint_suffix = _format_index_lint(lint_memory_index(store))
         else:
             topic_rel = store_topic_rel(p, store)
@@ -597,7 +601,7 @@ def edit_file(args: dict[str, Any], ctx: ToolContext, *, reindent: bool = True) 
                     "Error: memory topic files must be .md files within max depth 3 inside the memory directory "
                     "(reserved metadata files, hidden/logs subdirectories, and non-.md files cannot be edited directly)."
                 )
-            expected = seen_memory_hash(ctx, p) or content_sha256(raw_bytes)
+            expected = seen_memory_hash(ctx, p, resolved=resolved) or digest
             try:
                 new_digest = write_memory_checked(
                     store, topic_rel, result, expected_sha256=expected, reject_injection=True, patch_index=False
@@ -609,15 +613,15 @@ def edit_file(args: dict[str, Any], ctx: ToolContext, *, reindent: bool = True) 
                 )
             except (PathTraversalError, ValueError, OSError) as e:
                 return f"Error: {e}"
-            remember_mtime(ctx, p)
-            set_memory_hash(ctx, p, new_digest)
+            remember_mtime(ctx, p, resolved=resolved, digest=new_digest)
+            set_memory_hash(ctx, p, new_digest, resolved=resolved)
     else:
         encoded = result.encode("utf-8")
         try:
             write_atomic(p, encoded)
         except OSError as e:
             return f"Error: {e}"
-        remember_mtime(ctx, p)
+        remember_mtime(ctx, p, raw_bytes=encoded, resolved=resolved)
     out = f"Edited {path_s} ({n_rep} replacement(s))"
     if note:
         out += f"\n({note})"

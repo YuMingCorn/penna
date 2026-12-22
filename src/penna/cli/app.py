@@ -765,7 +765,7 @@ class _StartupBufferConsole:
 
 def try_build(args: argparse.Namespace, console: Console, *, loaded_env: LoadedEnv | None = None) -> tuple[Agent, Config] | None:
     try:
-        return build(args, console, loaded_env=loaded_env)
+        return build(args, console, loaded_env=loaded_env) if loaded_env is not None else build(args, console)
     except (FileNotFoundError, ValueError) as e:
         _emit_cli_error(args, console, _truncate_error_echo(str(e), args), stop_reason="invalid_input")
         return None

@@ -392,7 +392,11 @@ async def run_fullscreen(
         console = screen.console
         startup_buf = app._StartupBufferConsole(console)
         try:
-            built = await asyncio.to_thread(app.try_build, args, startup_buf, loaded_env=loaded_env)
+            built = (
+                await asyncio.to_thread(app.try_build, args, startup_buf, loaded_env=loaded_env)
+                if loaded_env is not None
+                else await asyncio.to_thread(app.try_build, args, startup_buf)
+            )
         except (RuntimeError, OSError) as exc:
             from rich.text import Text
 

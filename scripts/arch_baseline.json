@@ -356,7 +356,7 @@
     "runtime/subagent/runner.py": 2,
     "sandbox/sandbox.py": 1,
     "tools/bash.py": 1,
-    "tools/mcp/client.py": 4,
+    "tools/mcp/client.py": 3,
     "tools/mcp/oauth.py": 1
   },
   "missing_module_docstrings": {

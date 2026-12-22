@@ -30,10 +30,14 @@ GREP_MODES = ("content", "files_with_matches", "count")
 _MAGIC = re.compile(r"[*?\[]")
 
 
+def _is_local_settings_name(name: str) -> bool:
+    return name.split(":")[0].rstrip(" .").lower() == LOCAL_SETTINGS_NAME
+
+
 def _is_local_settings_path(path: str | Path) -> bool:
     parts = Path(path).parts
     return any(
-        a.lower() == PROJECT_DIR_NAME and b.split(":")[0].rstrip(" .").lower() == LOCAL_SETTINGS_NAME
+        a.lower() == PROJECT_DIR_NAME and _is_local_settings_name(b)
         for a, b in zip(parts, parts[1:])
     )
 
@@ -96,7 +100,8 @@ def denied_reads(ctx: ToolContext) -> Callable[[Path], bool] | None:
 
 
 def walk_files(root: Path, skip: frozenset[str], *, hidden: bool = True, max_depth: int | None = None,
-               denied: Callable[[Path], bool] | None = None) -> Iterator[os.DirEntry[str]]:
+               denied: Callable[[Path], bool] | None = None,
+               file_filter: Callable[[os.DirEntry[str]], bool] | None = None) -> Iterator[os.DirEntry[str]]:
     try:
         root_resolved = Path(os.path.realpath(root))
         root_st = os.stat(root_resolved)
@@ -106,9 +111,13 @@ def walk_files(root: Path, skip: frozenset[str], *, hidden: bool = True, max_dep
     if root_st.st_ino:
         visited_inodes.add((root_st.st_dev, root_st.st_ino))
     visited_paths: set[str] = {os.path.normcase(str(root_resolved))}
-    stack = [(str(root), 0)]
+    stack: list[tuple[str, Path, int, bool]] = [
+        (str(root), root_resolved, 0, _is_local_settings_path(root_resolved))
+    ]
     while stack:
-        d, depth = stack.pop()
+        d, dir_real, depth, under_local_settings = stack.pop()
+        dir_name_lower = os.path.basename(d).lower()
+        dir_is_penna = dir_name_lower == PROJECT_DIR_NAME or dir_real.name.lower() == PROJECT_DIR_NAME
         try:
             it = os.scandir(d)
         except OSError:
@@ -121,29 +130,42 @@ def walk_files(root: Path, skip: frozenset[str], *, hidden: bool = True, max_dep
                     if _is_link_entry(e):
                         continue
                     if e.is_dir(follow_symlinks=False):
-                        if e.name in AGENT_RECORD_DIRS and os.path.basename(d) == ".penna":
+                        if e.name in AGENT_RECORD_DIRS and dir_name_lower == PROJECT_DIR_NAME:
                             continue
                         if e.name not in skip and (max_depth is None or depth < max_depth):
-                            dir_real = Path(os.path.realpath(e.path))
-                            if not dir_real.is_relative_to(root_resolved):
+                            child_real = Path(os.path.realpath(e.path))
+                            if not child_real.is_relative_to(root_resolved):
                                 continue
-                            norm_dir = os.path.normcase(str(dir_real))
+                            norm_dir = os.path.normcase(str(child_real))
                             if norm_dir in visited_paths:
                                 continue
-                            st = os.stat(dir_real)
+                            st = os.stat(child_real)
                             ino_key = (st.st_dev, st.st_ino) if st.st_ino else None
                             if ino_key is not None and ino_key in visited_inodes:
                                 continue
                             visited_paths.add(norm_dir)
                             if ino_key is not None:
                                 visited_inodes.add(ino_key)
-                            stack.append((e.path, depth + 1))
-                    elif (e.is_file(follow_symlinks=False)
-                          and not is_secret_env_name(e.name)
-                          and not _is_local_settings_path(e.path)):
-                        resolved = _real_path(e)
-                        if not resolved.is_relative_to(root_resolved) or _is_local_settings_path(resolved):
+                            child_local = under_local_settings or (
+                                (dir_is_penna and _is_local_settings_name(e.name))
+                                or _is_local_settings_path(child_real)
+                            )
+                            stack.append((e.path, child_real, depth + 1, child_local))
+                    elif e.is_file(follow_symlinks=False):
+                        if file_filter is not None and not file_filter(e):
                             continue
+                        if under_local_settings or is_secret_env_name(e.name):
+                            continue
+                        if dir_is_penna and _is_local_settings_name(e.name):
+                            continue
+                        if os.name == "nt" and "~" in e.name:
+                            resolved = _real_path(e)
+                            if not resolved.is_relative_to(root_resolved) or _is_local_settings_path(resolved):
+                                continue
+                        else:
+                            resolved = dir_real / e.name
+                            if not resolved.is_relative_to(root_resolved):
+                                continue
                         if denied and denied(resolved):
                             continue
                         yield e
@@ -241,12 +263,15 @@ def glob_files(args: dict[str, Any], ctx: ToolContext) -> str:
     prefix = len(str(root).rstrip("\\/")) + 1
     skip = ignored_dirs(ctx.workdir)
     matches: list[tuple[float, str]] = []
-    for entry in walk_files(root, skip, max_depth=depth, denied=denied_reads(ctx)):
-        if rx.fullmatch(entry.path[prefix:].replace(os.sep, "/")):
-            try:
-                matches.append((entry.stat().st_mtime, entry.path))
-            except OSError:
-                continue
+
+    def _match_entry(entry: os.DirEntry[str]) -> bool:
+        return rx.fullmatch(entry.path[prefix:].replace(os.sep, "/")) is not None
+
+    for entry in walk_files(root, skip, max_depth=depth, denied=denied_reads(ctx), file_filter=_match_entry):
+        try:
+            matches.append((entry.stat().st_mtime, entry.path))
+        except OSError:
+            continue
     matches.sort(reverse=True)
     max_matches = int_constant("GLOB_MAX_MATCHES")
     shown = [_rel(ctx.workdir, Path(m)) for _, m in matches[:max_matches]]
@@ -374,8 +399,12 @@ def _grep_targets(workdir: Path, base: Path, file_glob: str | None,
         if denied and denied(resolved):
             return []
         return [base]
-    paths = [e.path for e in walk_files(base, ignored_dirs(workdir), hidden=False, denied=denied)
-             if not file_glob or fnmatch.fnmatch(e.name, file_glob)]
+    file_filter: Callable[[os.DirEntry[str]], bool] | None = None
+    if file_glob:
+        def file_filter(e: os.DirEntry[str]) -> bool:
+            return fnmatch.fnmatch(e.name, file_glob)
+    paths = [e.path for e in walk_files(base, ignored_dirs(workdir), hidden=False, denied=denied,
+                                        file_filter=file_filter)]
     return [Path(p) for p in sorted(paths)]
 
 

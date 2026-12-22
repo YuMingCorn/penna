@@ -61,6 +61,7 @@ _STDIO_TRANSPORT_NAMES = frozenset({"stdio"})
 _JSONRPC_METHOD_NOT_FOUND = -32601
 _JSONRPC_INVALID_PARAMS = -32602
 _JSONRPC_INTERNAL_ERROR = -32603
+_JsonDict = dict[str, Any]
 
 
 class MCPError(RuntimeError):
@@ -109,7 +110,6 @@ class _MCPBaseClient:
         self.ask_user = ask_user
         self.elicitation_handler = elicitation_handler
         self._next_id = 0
-        self._lock = asyncio.Lock()
 
     async def start(self) -> None:
         raise NotImplementedError
@@ -243,6 +243,11 @@ class MCPClient(_MCPBaseClient):
         self._tree: ProcessTree | SandboxedProcessTree | None = None
         self._stderr_task: asyncio.Task[None] | None = None
         self._stderr_tail = bytearray()
+        self._write_lock = asyncio.Lock()
+        self._pending: dict[int, asyncio.Future[_JsonDict]] = {}
+        self._reader_task: asyncio.Task[None] | None = None
+        self._server_req_tasks: set[asyncio.Task[None]] = set()
+        self._closed_error: MCPError | None = None
 
     @property
     def running(self) -> bool:
@@ -291,28 +296,108 @@ class MCPClient(_MCPBaseClient):
             policy=self.sandbox_policy,
             limit=_STREAM_LIMIT)
         self._stderr_tail.clear()
+        self._closed_error = None
         if self._proc.stderr is not None:
             self._stderr_task = asyncio.create_task(self._drain_stderr(self._proc.stderr))
+        self._ensure_reader_started()
+
+    def _ensure_reader_started(self) -> None:
+        if self._proc is None or self._proc.stdout is None:
+            return
+        if self._reader_task is None or self._reader_task.done():
+            self._reader_task = asyncio.create_task(self._reader_loop())
+
+    def _fail_pending(self, exc: BaseException) -> None:
+        pending = list(self._pending.values())
+        self._pending.clear()
+        for fut in pending:
+            if not fut.done():
+                fut.set_exception(exc)
+
+    async def _handle_server_request(self, msg: _JsonDict) -> None:
+        reply = await self._build_server_response(msg)
+        try:
+            await self._send(reply)
+        except MCPError:
+            pass
+
+    async def _reader_loop(self) -> None:
+        proc = self._proc
+        if proc is None or proc.stdout is None:
+            return
+        try:
+            while True:
+                line = await proc.stdout.readline()
+                if not line:
+                    break
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    msg = loads_untrusted(line)
+                except ValueError:
+                    continue
+                if not isinstance(msg, dict):
+                    continue
+                if "method" in msg and "id" in msg and msg["id"] is not None:
+                    task = asyncio.create_task(self._handle_server_request(msg))
+                    self._server_req_tasks.add(task)
+                    task.add_done_callback(self._server_req_tasks.discard)
+                    continue
+                if "method" in msg:
+                    continue
+                rid = msg.get("id")
+                if isinstance(rid, int) and not isinstance(rid, bool):
+                    fut = self._pending.pop(rid, None)
+                    if fut is not None and not fut.done():
+                        try:
+                            fut.set_result(self._unpack_response(msg))
+                        except MCPError as exc:
+                            fut.set_exception(exc)
+        except asyncio.CancelledError:
+            err = MCPError(f"MCP server {self.name!r} closed the connection")
+            self._closed_error = err
+            self._fail_pending(err)
+            raise
+        except (OSError, ValueError, RuntimeError, asyncio.LimitOverrunError) as exc:
+            err = MCPError(f"MCP server {self.name!r} reader failed: {scrub_error_text(str(exc))}")
+            self._closed_error = err
+            self._fail_pending(err)
+            return
+        err = await self._closed()
+        self._closed_error = err
+        self._fail_pending(err)
 
     async def _send(self, msg: dict[str, Any]) -> None:
-        if self._proc is None or not self.running or self._proc.stdin is None:
-            raise MCPError(f"MCP server {self.name!r} is not running")
-        self._proc.stdin.write((json.dumps(msg, ensure_ascii=False) + "\n").encode("utf-8"))
-        await self._proc.stdin.drain()
+        async with self._write_lock:
+            if self._proc is None or not self.running or self._proc.stdin is None:
+                raise MCPError(f"MCP server {self.name!r} is not running")
+            self._proc.stdin.write((json.dumps(msg, ensure_ascii=False) + "\n").encode("utf-8"))
+            await self._proc.stdin.drain()
 
     async def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
         await self._send(self._envelope(method, params))
 
     async def request(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
-        async with self._lock:
-            self._next_id += 1
-            rid = self._next_id
+        if self._proc is None or not self.running or self._proc.stdout is None:
+            if self._closed_error is not None:
+                raise self._closed_error
+            raise MCPError(f"MCP server {self.name!r} is not running")
+        self._ensure_reader_started()
+        self._next_id += 1
+        rid = self._next_id
+        fut: asyncio.Future[_JsonDict] = asyncio.get_running_loop().create_future()
+        self._pending[rid] = fut
+        try:
             await self._send(self._envelope(method, params, rid))
-            try:
-                return await asyncio.wait_for(self._read_response(rid), self.timeout)
-            except asyncio.TimeoutError:
-                raise MCPError(f"MCP {self.name!r}: {method} timed out after {self.timeout}s"
-                               f"{self._stderr_note()}") from None
+            return await asyncio.wait_for(fut, self.timeout)
+        except asyncio.TimeoutError:
+            raise MCPError(f"MCP {self.name!r}: {method} timed out after {self.timeout}s"
+                           f"{self._stderr_note()}") from None
+        finally:
+            self._pending.pop(rid, None)
+            if fut.done() and not fut.cancelled():
+                _ = fut.exception()
 
     async def _closed(self) -> MCPError:
         task = self._stderr_task
@@ -320,32 +405,19 @@ class MCPClient(_MCPBaseClient):
             await asyncio.wait({task}, timeout=_STDERR_SETTLE_S)
         return MCPError(f"MCP server {self.name!r} closed the connection{self._stderr_note()}")
 
-    async def _read_response(self, rid: int) -> dict[str, Any]:
-        assert self._proc is not None and self._proc.stdout is not None
-        while True:
-            line = await self._proc.stdout.readline()
-            if not line:
-                raise await self._closed()
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                msg = loads_untrusted(line)
-            except ValueError:
-                continue
-            if not isinstance(msg, dict):
-                continue
-            if "method" in msg and "id" in msg and msg["id"] is not None:
-                reply = await self._build_server_response(msg)
-                await self._send(reply)
-                continue
-            if msg.get("id") != rid or "method" in msg:
-                continue
-            return self._unpack_response(msg)
-
     async def close(self) -> None:
         proc, tree = self._proc, self._tree
         self._proc = self._tree = None
+        reader, self._reader_task = self._reader_task, None
+        server_tasks = list(self._server_req_tasks)
+        self._server_req_tasks.clear()
+        self._fail_pending(MCPError(f"MCP server {self.name!r} closed the connection"))
+        for task in (reader, *server_tasks):
+            if task is not None and not task.done():
+                task.cancel()
+        to_await = [t for t in (reader, *server_tasks) if t is not None]
+        if to_await:
+            await asyncio.gather(*to_await, return_exceptions=True)
         if proc is None or tree is None:
             return
         if proc.stdin is not None and not proc.stdin.is_closing():
@@ -451,6 +523,7 @@ class MCPHttpClient(_MCPBaseClient):
         self._transport = transport
         self._client: httpx.AsyncClient | None = None
         self._active_auth: str | None = None
+        self._auth_lock = asyncio.Lock()
 
     @property
     def running(self) -> bool:
@@ -597,28 +670,33 @@ class MCPHttpClient(_MCPBaseClient):
     async def request(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         if self._client is None:
             raise MCPError(f"MCP HTTP server {self.name!r} is not started")
-        async with self._lock:
-            self._next_id += 1
-            rid = self._next_id
-            payload = self._envelope(method, params, rid)
-            auth = await self._resolve_auth_header()
-            result, www_auth = await self._send_request_once(method, payload, rid, auth)
-            if www_auth is None:
-                assert result is not None
-                return result
-            if self.oauth is None:
-                raise MCPError(f"MCP {self.name!r}: HTTP 401")
-            try:
-                self._active_auth = await self.oauth.handle_unauthorized(www_auth, client=self._client)
-            except MCPOAuthError as exc:
-                raise MCPError(
-                    scrub_error_text(f"MCP {self.name!r}: OAuth failed: {exc}", self._known_secrets())
-                ) from None
-            retry_result, retry_www_auth = await self._send_request_once(method, payload, rid, self._active_auth)
-            if retry_www_auth is not None:
-                raise MCPError(f"MCP {self.name!r}: HTTP 401")
-            assert retry_result is not None
-            return retry_result
+        self._next_id += 1
+        rid = self._next_id
+        payload = self._envelope(method, params, rid)
+        auth = await self._resolve_auth_header()
+        result, www_auth = await self._send_request_once(method, payload, rid, auth)
+        if www_auth is None:
+            assert result is not None
+            return result
+        if self.oauth is None:
+            raise MCPError(f"MCP {self.name!r}: HTTP 401")
+        async with self._auth_lock:
+            if self._active_auth == auth or self._active_auth is None:
+                client = self._client
+                if client is None:
+                    raise MCPError(f"MCP HTTP server {self.name!r} is not started")
+                try:
+                    self._active_auth = await self.oauth.handle_unauthorized(www_auth, client=client)
+                except MCPOAuthError as exc:
+                    raise MCPError(
+                        scrub_error_text(f"MCP {self.name!r}: OAuth failed: {exc}", self._known_secrets())
+                    ) from None
+            retry_auth = self._active_auth
+        retry_result, retry_www_auth = await self._send_request_once(method, payload, rid, retry_auth)
+        if retry_www_auth is not None:
+            raise MCPError(f"MCP {self.name!r}: HTTP 401")
+        assert retry_result is not None
+        return retry_result
 
     async def _delete_session(self, client: httpx.AsyncClient, session_id: str) -> None:
         import httpx
