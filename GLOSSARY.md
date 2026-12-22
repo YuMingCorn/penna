@@ -1,6 +1,6 @@
 # Penna
 
-Penna is a general-purpose local terminal agent that connects user sessions to configured model endpoints, tools, skills, hooks, memory, and subagents.
+Penna is a general-purpose terminal agent that connects user sessions to local workspaces or **Remote Targets**, configured model endpoints, tools, skills, hooks, memory, and subagents.
 
 ## Language
 
@@ -113,8 +113,12 @@ The single ordered queue that holds follow-up user input submitted during an act
 _Avoid_: Steer queue, dual input queue, mid-turn abort
 
 **Local Shell Escape**:
-A user-owned shell command invoked directly from the prompt that bypasses **Plan Mode** and injects redacted, bounded output into the next turn's **Conversation History**.
+A user-owned shell command invoked directly from the prompt—running in the active local workspace or **Remote Target**—that bypasses **Plan Mode** and injects redacted, bounded output into the next turn's **Conversation History**.
 _Avoid_: Model bash tool, unguarded shell bypass
+
+**Remote Target**:
+An SSH host and remote working directory that a Penna session targets for workspace operations while keeping the terminal interface, **Model Nodes**, and user state local.
+_Avoid_: Remote node, SSH server, remote agent
 
 ### Terminal UI and scheduling
 

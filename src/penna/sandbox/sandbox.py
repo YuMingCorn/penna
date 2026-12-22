@@ -46,6 +46,7 @@ class SandboxBackend(str, Enum):
     DOCKER = "docker"
     WSL = "wsl"
     WINDOWS_JOB = "windows_job"
+    REMOTE_SSH = "remote-ssh"
     NONE = "none"
 
 
@@ -130,6 +131,21 @@ class SandboxStatus:
             "network_isolated": self.network_isolated,
             "protected_paths": list(self.protected_paths),
         }
+
+
+def remote_ssh_sandbox_status(target_label: str = "") -> SandboxStatus:
+    """Return an honest non-sandboxed status for remote SSH execution (ADR 0011)."""
+    if target_label:
+        reason = f"remote SSH execution on {target_label} has no remote OS sandbox"
+    else:
+        reason = "remote SSH execution has no remote OS sandbox"
+    return SandboxStatus(
+        tier=IsolationTier.NONE,
+        backend=SandboxBackend.REMOTE_SSH,
+        reason=reason,
+        network_isolated=False,
+        protected_paths=(),
+    )
 
 
 def parse_allowed_domains(raw: str | Sequence[str]) -> tuple[str, ...]:
