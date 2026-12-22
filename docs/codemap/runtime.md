@@ -132,10 +132,10 @@ Subagent registry feeding live panel snapshots of status, duration, and tokens.
 - Imported by: `cli/commands/session_cmd.py`, `cli/interactive.py`, `cli/panels/activity.py`, `cli/panels/agent.py`, `cli/views.py`, `runtime/agent/agent.py`, `runtime/subagent/runner.py`
 - Tested by: `tests/test_activity_viewer.py`, `tests/test_hot_reload_concurrency.py`, `tests/test_phase1_event_loop_and_dock.py`, `tests/test_phase3_themes_spinner_keys.py`, `tests/test_props_forge_v3_runtime_tui.py`, `tests/test_subagent_shared_write.py`, `tests/test_subagent_transcript.py`, `tests/test_tui_token_and_tray.py`
 
-## `src/penna/runtime/subagent/runner.py` (1249L)
+## `src/penna/runtime/subagent/runner.py` (1250L)
 
 - `__all__`: `ASK_NOTE`, `EXCLUDED_TOOLS`, `NO_ASK_NOTE`, `PARENT_MODE_WINS`, `SUBAGENT_PROMPT`, `TRUE_STRINGS`, `CanUseTool`, `Forward`, `SubagentReport`, `agent_tool`, `build_partial_handoff`, `child_excluded_tools`, `child_permission_mode`, `effective_max_background_tasks`, `escape_subagent_control_tags`, `next_subagent_id`, `release_subagent_id`
-- Functions: `agent_tool(max_turns: int, defs: AgentDefs | None) -> Tool` (`:1194`)
+- Functions: `agent_tool(max_turns: int, defs: AgentDefs | None) -> Tool` (`:1195`)
 - Imported by: `runtime/agent/wiring.py`
 - Tested by: `tests/test_activity_viewer.py`, `tests/test_agent_defs_compat.py`, `tests/test_p1_fixes.py`, `tests/test_prove_forge_v4.py`, `tests/test_prove_permission.py`, `tests/test_subagent_handoff.py`, `tests/test_subagent_shared_write.py`, `tests/test_subagent_transcript.py`
 

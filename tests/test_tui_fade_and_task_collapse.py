@@ -296,13 +296,10 @@ async def test_mark_tasks_turn_boundary_signals_dirty_and_collapses_immediately(
     )
     attach_ui()
 
-    # First render within the 5s grace period populates screen._task_cache with the completed task.
+    # All tasks are already completed: live task panel collapses immediately to [].
     first = screen._task_fragments()
-    assert first, "Completed task should be visible during the 5s grace window"
-    assert "Ship UX fixes" in _flat(first)
+    assert first == []
 
-    # New turn starts immediately (well before 5s TTL): _mark_tasks_turn_boundary MUST mark tasks dirty
-    # so the next _task_fragments() call returns [] instead of serving the stale cached completed task.
     mark_turn_boundary()
     after = screen._task_fragments()
     assert after == []

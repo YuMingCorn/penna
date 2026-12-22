@@ -35,7 +35,7 @@ from penna.cli.render import (
 )
 from penna.cli.shell_escape import USER_SHELL_USAGE, run_user_shell
 from penna.cli.spinner import spinner_spec_from_config
-from penna.cli.task_list import TASK_DONE_GRACE_S, all_tasks_completed, task_list_lines
+from penna.cli.task_list import all_tasks_completed, task_list_lines
 from penna.cli.views import (
     background_summary_label,
     context_estimate,
@@ -162,6 +162,8 @@ class TaskCacheController:
                     self._screen.mark_dirty("tasks", "status")
         finally:
             self._refresh_inflight = False
+            if self._refresh_needed and not self._loop.is_closed():
+                self.schedule_refresh()
 
     def _on_ui_thread(self) -> bool:
         return threading.get_ident() == self._ui_thread_id
@@ -222,20 +224,14 @@ class TaskCacheController:
     def build_lines(self, width: int) -> list[Text]:
         tasks = self.get()
         if all_tasks_completed(tasks):
-            now_m = time.monotonic()
-            if self._all_done_since is None:
-                self._all_done_since = now_m
-            expired = now_m - self._all_done_since >= TASK_DONE_GRACE_S
-            if expired:
-                self._done_dismissed = True
-            return task_list_lines(tasks, width, hide_completed=(self._done_dismissed or expired))
+            self._all_done_since = None
+            self._done_dismissed = True
+            return []
         self._all_done_since = None
         self._done_dismissed = False
         return task_list_lines(tasks, width)
 
     def collapse_due(self) -> float | None:
-        if self._all_done_since is not None and not self._done_dismissed:
-            return self._all_done_since + TASK_DONE_GRACE_S
         return None
 
 
@@ -374,7 +370,10 @@ def build_status_line(
     active_agents = sum(1 for r in non_main if r.kind == "agent" and r.status in ACTIVE_STATUSES)
     running_shells = agent.services.jobs.live_count()
     running_activities = sum(1 for r in non_main if not r.long_lived and r.status == RUNNING)
-    transient_tags = sorted({r.kind for r in non_main if not r.long_lived and r.status == RUNNING})
+    transient_tags = sorted({
+        r.kind for r in non_main
+        if not r.long_lived and r.status == RUNNING and r.kind not in ("memory", "recall")
+    })
     if bits and len(bits) == 1 and bits[0].plain in ("閒置", "idle"):
         if interrupter.request is not None:
             bits = [Text("處理中", style="cyan")]
@@ -525,11 +524,29 @@ async def setup_interactive_ui(
             initial_subview=subview,
         )
 
+    def _build_memory_activity() -> list[tuple[str, str]]:
+        now = time.monotonic()
+        mem_rows = [
+            r for r in _rows(now)
+            if not r.long_lived and r.status == RUNNING and r.kind in ("memory", "recall")
+        ]
+        if not mem_rows:
+            return []
+        parts: list[tuple[str, str]] = []
+        for idx, r in enumerate(mem_rows):
+            if idx:
+                parts.append(("", "\n"))
+            label = r.activity or r.title or ("檢索相關記憶" if r.kind == "recall" else "記憶處理中")
+            elapsed = f" ({int(r.elapsed_s)}s)" if r.elapsed_s >= 1.0 else ""
+            parts.append(("class:dim", f"  ◦ {label}{elapsed}"))
+        return parts
+
     def attach_ui_callbacks() -> None:
         if screen is None:
             renderer.status_fn = _build_status
             return
         screen.status_fn = _build_status
+        screen.memory_activity_fn = _build_memory_activity
         screen.activity_digest_fn = lambda: compute_activity_digest(
             _rows(),
             app.agent.services.jobs.live_count(),

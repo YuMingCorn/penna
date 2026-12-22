@@ -30,7 +30,7 @@ Low-level asyncio concurrency primitives shared across model, tools, task, and r
 ## `src/penna/utils/file_lock.py` (66L)
 
 - Functions: `file_lock(path: Path, timeout: float, error: Callable[[], BaseExce...) -> Iterator[None]` (`:47`)
-- Imported by: `context/config.py`, `context/memory/extract.py`, `context/memory/store.py`, `context/plugins/install.py`, `context/plugins/marketplace.py`, `context/session.py`, `context/settings.py`, `context/user_file.py`, `permission/trust.py`, `task/store.py`, `trace/recorder.py`
+- Imported by: `cli/history.py`, `context/config.py`, `context/memory/extract.py`, `context/memory/store.py`, `context/plugins/install.py`, `context/plugins/marketplace.py`, `context/session.py`, `context/settings.py`, `context/user_file.py`, `permission/trust.py`, `task/store.py`, `trace/recorder.py`
 - Tested by: `tests/e2e/test_e2e_plugins_skills_mcp.py`, `tests/test_memory_consolidation_hygiene.py`, `tests/test_wave4_wal_and_s8.py`
 
 ## `src/penna/utils/gitroot.py` (102L)
@@ -44,7 +44,7 @@ Low-level asyncio concurrency primitives shared across model, tools, task, and r
 Human-readable formatting for durations, byte sizes, and compact SI token counts.
 
 - Functions: `fmt_tokens_si(n: int | None) -> str` (`:7`); `format_duration(sec: float) -> str` (`:24`); `fmt_bytes(n: int) -> str` (`:40`)
-- Imported by: `cli/banner.py`, `cli/panels/agent.py`, `cli/render/primitives.py`, `cli/screen/transcript.py`, `cli/shell_escape.py`, `cli/views.py`, `runtime/core/checks.py`, `runtime/core/hooks.py`, `runtime/subagent/registry.py`, `runtime/subagent/transcript.py`, `tools/bash.py`
+- Imported by: `cli/banner.py`, `cli/panels/agent.py`, `cli/render/primitives.py`, `cli/screen/transcript.py`, `cli/shell_escape.py`, `cli/views.py`, `runtime/core/checks.py`, `runtime/core/hooks.py`, `runtime/subagent/registry.py`, `runtime/subagent/runner.py`, `runtime/subagent/transcript.py`, `tools/bash.py`
 - Tested by: `tests/test_tui_token_and_tray.py`
 
 ## `src/penna/utils/json_text.py` (36L)

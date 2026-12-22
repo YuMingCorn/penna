@@ -118,7 +118,7 @@ Factory assembling built-in file tools (Read, Write, Edit, Glob, Grep).
 - Imported by: `cli/app.py`, `tools/mcp/client.py`
 - Tested by: `tests/test_mcp_modern.py`
 
-## `src/penna/tools/project.py` (58L)
+## `src/penna/tools/project.py` (82L)
 
 - Functions: `skill_tool(project: ProjectContext) -> Tool` (`:34`)
 - Imported by: `runtime/agent/wiring.py`

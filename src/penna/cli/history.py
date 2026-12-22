@@ -10,6 +10,7 @@ from collections.abc import AsyncIterator, Iterable
 from pathlib import Path
 
 from penna.context.config import user_config_dir
+from penna.utils.file_lock import file_lock
 
 HISTORY_FILE = "input_history.jsonl"
 DEFAULT_HISTORY_SIZE = 100
@@ -145,21 +146,22 @@ class PennaHistory:
     def _trim(self) -> None:
         """裁回最新 size 筆：先寫同一資料夾的暫存檔（mkstemp 在 POSIX 上是 0600，os.replace 會把這個權限帶過去），再整個換上。"""
         assert self.path is not None
-        records, _ = self._scan()
-        kept = records[-self.size:]
-        fd, tmp = tempfile.mkstemp(prefix=f".{self.path.name}.", suffix=".tmp", dir=self.path.parent)
-        try:
-            with os.fdopen(fd, "wb") as f:
-                for ts, text in kept:
-                    f.write(self._line(ts, text))
-            os.replace(tmp, self.path)
-        except OSError:
+        with file_lock(self.path.with_suffix(".lock"), 5.0):
+            records, _ = self._scan()
+            kept = records[-self.size:]
+            fd, tmp = tempfile.mkstemp(prefix=f".{self.path.name}.", suffix=".tmp", dir=self.path.parent)
             try:
-                os.unlink(tmp)
+                with os.fdopen(fd, "wb") as f:
+                    for ts, text in kept:
+                        f.write(self._line(ts, text))
+                os.replace(tmp, self.path)
             except OSError:
-                pass
-            raise
-        self._lines = len(kept)
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+            self._lines = len(kept)
 
 
 def make_history(size: int = DEFAULT_HISTORY_SIZE) -> PennaHistory:

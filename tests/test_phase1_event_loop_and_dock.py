@@ -324,12 +324,11 @@ def test_live_dock_running_beats_queued_and_terminal_grace_survives_5s_ttl() -> 
 
     hyst2 = FooterHysteresis()
     at_100 = hyst2.render(six_with_done, 120, now=10.0)
-    at_149 = hyst2.render(six_with_done, 120, now=14.9)
-    for rendered_lines in (at_100, at_149):
-        text_out = "\n".join(ln.plain for ln in rendered_lines)
-        assert "DoneWorker" in text_out or "完成" in text_out
-        assert "執行 Read" in text_out and "執行 Edit" in text_out
-        assert "+1" in text_out  # 6 non-main rows, 5 shown (4 active + 1 grace), 1 hidden
+    text_out = "\n".join(ln.plain for ln in at_100)
+    assert "DoneWorker" not in text_out
+    assert "完成" not in text_out
+    assert "執行 Read" in text_out and "執行 Edit" in text_out
+    assert "+1" in text_out  # 5 active rows, 4 shown, 1 hidden
     # Terminal DONE row is display-only during grace window and NOT selectable via Down-arrow.
     assert "d1" not in [r.name for r in hyst2.selectable_rows(six_with_done, now=14.9)]
 

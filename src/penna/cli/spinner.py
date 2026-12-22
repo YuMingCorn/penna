@@ -12,6 +12,28 @@ from penna.config.spinner import (
     validate_custom_frames,
 )
 
+THINKING_VERBS: tuple[str, ...] = (
+    "Pondering",
+    "Synthesizing",
+    "Ruminating",
+    "Analyzing",
+    "Reasoning",
+    "Evaluating",
+    "Connecting",
+    "Mapping",
+    "Weighing",
+    "Tracing",
+    "Distilling",
+    "Composing",
+    "Refining",
+    "Inspecting",
+    "Checking",
+    "Framing",
+    "Focusing",
+    "Thinking",
+)
+THINKING_VERB_INTERVAL_S: float = 4.5
+
 
 @dataclass(frozen=True)
 class SpinnerSpec:
@@ -22,6 +44,18 @@ class SpinnerSpec:
     ping_pong: bool = True
     shimmer: bool = True
     reduced_motion: bool = False
+    spinner_verbs: bool = True
+
+
+def thinking_verb_at(spec: SpinnerSpec, request_started: float | None, now: float) -> str | None:
+    """Return a slowly rotating thinking verb, or None when reduced_motion/minimal/disabled."""
+    if spec.reduced_motion or spec.visual == "minimal" or not spec.spinner_verbs:
+        return None
+    start = request_started if request_started is not None else now
+    elapsed = max(0.0, now - start)
+    seed = int(start * 1000) % len(THINKING_VERBS)
+    step = int(elapsed // THINKING_VERB_INTERVAL_S)
+    return THINKING_VERBS[(seed + step) % len(THINKING_VERBS)]
 
 
 def _can_encode_all(frames: tuple[str, ...], encoding: str) -> bool:

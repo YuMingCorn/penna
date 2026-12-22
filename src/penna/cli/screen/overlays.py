@@ -17,7 +17,7 @@ from penna.cli.screen.transcript import (
     cut_cells,
     fmt_elapsed,
 )
-from penna.cli.spinner import SpinnerSpec, frame_at, shimmer_fragments
+from penna.cli.spinner import SpinnerSpec, frame_at, shimmer_fragments, thinking_verb_at
 from penna.cli.theme import current_theme
 from penna.cli.tui_state import Focus
 from penna.config.defaults import int_constant
@@ -52,7 +52,12 @@ def activity_fragments(
 ) -> Fragments:
     """Build spinner + activity label + elapsed/retry countdown fragments."""
     head = f"{frame_at(spec, spin, encoding=encoding)} "
-    label = activity.label if activity.label.endswith("…") else f"{activity.label}…"
+    raw_label = activity.label
+    if not tools and activity.retry_until is None and raw_label.rstrip("…") in ("思考中", "Thinking"):
+        verb = thinking_verb_at(spec, request_started, now)
+        if verb is not None:
+            raw_label = verb
+    label = raw_label if raw_label.endswith("…") else f"{raw_label}…"
     started = tools[-1].started if tools and tools[-1].started is not None else request_started
     elapsed = fmt_elapsed(now - (started if started is not None else now))
     tail = ""
