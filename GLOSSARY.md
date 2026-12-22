@@ -1,0 +1,263 @@
+# Penna
+
+Penna is a general-purpose local terminal agent that connects user sessions to configured model endpoints, tools, skills, hooks, memory, and subagents.
+
+## Language
+
+### Model routing
+
+**Model Node**:
+A user-configured language model endpoint with its provider identity, connection target, and verified health status. A fresh start has zero **Model Nodes**.
+_Avoid_: Default node, synthetic fallback endpoint
+
+**Role Route**:
+A binding that pins a runtime role such as lead, subagent, classifier, or compaction to a **Model Node**, or leaves an auxiliary role unassigned for automatic **Model Tier** overflow dispatch.
+_Avoid_: Model preset, hardwired route
+
+**Model Tier**:
+A priority class (primary quality tier or overflow lightweight tier) assigned to a **Model Node** so auxiliary work uses primary capacity while free slots remain beyond the lead reservation and spills over to lightweight capacity under saturation.
+_Avoid_: Hardcoded fallback model, role-specific pool, tier key
+
+**Health Probe**:
+A live network GET request to a **Model Node** that checks reachability and records actual latency in milliseconds or a failure reason.
+_Avoid_: Stubbed health check, zero-millisecond OK
+
+**Server Capabilities**:
+The static limits and supported features declared by a **Model Node**'s backend or provider, such as context window ceiling, maximum concurrency slots, and supported **Decoding Parameters**.
+_Avoid_: Engine config, persisted probe cache, runtime telemetry
+
+**Decoding Parameters**:
+The per-request generation controls configured on a **Model Node**, such as temperature, sampling cutoffs, penalties, output token limit, and reasoning effort.
+_Avoid_: Global model config, server flags
+
+**Observed State**:
+The ephemeral runtime status reported by a **Model Node** during operation, including live reachability, probe latency, free concurrency slots, and parameters dynamically rejected by the endpoint.
+_Avoid_: Static capabilities, persisted node config
+
+**Effective Configuration**:
+The reconciled runtime configuration actually applied to a **Model Node** request after clamping **Decoding Parameters** and resource overrides against **Server Capabilities** and **Observed State**, without mutating persisted user settings.
+_Avoid_: Effective parameters, written-back probe config
+
+### Execution and monitoring
+
+**Task**:
+A tracked unit of planned work with status, dependencies, and an owning agent inside a session. A lead agent may assign or hand off a **Task** to a **Subagent**.
+_Avoid_: Background job, subagent handle
+
+**Subagent**:
+A child agent spawned by a parent agent with an isolated context window and tool loop. It runs as either a **Foreground Subagent** or a **Background Subagent**, optionally configured by a **Named Agent**.
+_Avoid_: Shell job, helper thread
+
+**Foreground Subagent**:
+A **Subagent** that pauses the parent's tool call until it finishes or is promoted into a **Background Subagent**.
+_Avoid_: Blocking-only subagent, synchronous shell job
+
+**Background Subagent**:
+A **Subagent** that runs outside the main conversation turn while the user and parent continue working. It submits approval requests to the **Permission Queue** and delivers its result when finished.
+_Avoid_: Shell job, background job
+
+**Named Agent**:
+A reusable role definition for a **Subagent** that specifies its name, instructions, tool scope, model hint, and permission ceiling, provided as a built-in role, a user or project agent file, or a namespaced entry inside a **Plugin Pack**.
+_Avoid_: Domain profile, runtime plugin
+
+**Partial Handoff**:
+A bounded wrap-up report or deterministic workspace-change summary returned by a **Subagent** when it stops before completing its assignment, replacing empty failure notices.
+_Avoid_: Empty error stub, silent partial exit
+
+**Background Shell Job**:
+A detached shell process running outside the active turn and managed separately from a **Background Subagent**. Its live output can be attached to a **Monitor Stream**.
+_Avoid_: Background task, subagent task, foreground command
+
+**Background Activity**:
+An observable non-foreground operation surfaced in the status bar, tracked live in the **Live Task Dock** for long-lived work (**Background Subagent** and **Background Shell Job**) with a 5-second post-teardown retention window and direct unmount with zero blank height-hold padding, and inspectable in the on-demand **History Inspector** alongside transient system work (**Memory Extraction**, precomputed context summaries, and auxiliary model calls) with its activity kind and assigned **Model Node**.
+_Avoid_: Hidden job, silent worker, unnamed process
+
+**Permission Queue**:
+An ordered queue of pending tool approval requests from a **Background Subagent**. The main interface displays each request without blocking user input.
+_Avoid_: Silent non-interactive denial
+
+**Worktree Isolation**:
+A dedicated git working tree and branch assigned to a **Subagent** or **Task** so concurrent file edits stay isolated from the main workspace until merged. When unavailable, mutating **Background Subagents** serialize by default unless explicitly opted into shared-workspace execution.
+_Avoid_: Shared dirty workspace, separate agent vs task worktree
+
+**Monitor Stream**:
+A live stdout event feed attached to a new command or an existing **Background Shell Job**. It sends new output lines as events into the active agent loop.
+_Avoid_: Polling job output
+
+**Deferred Tool**:
+A registered tool whose schema stays out of the model's initial action space until loaded on demand through discovery search.
+_Avoid_: Lazy plugin, hidden built-in
+
+**Plan Mode**:
+A strict read-only permission mode that blocks state-mutating actions and restricts spawned **Subagents** to the same read-only boundary.
+_Avoid_: Dry-run mode, advisory planning
+
+**Lifecycle Hook**:
+A deterministic interception point in the agent loop that runs outside the model to enforce checks, block completion, or inject feedback.
+_Avoid_: Prompt reminder, soft guardrail
+
+**Tiered Loop Guard**:
+A three-layer, independently peelable loop-detection pipeline progressing from rule-based cycle matching, to state-level zero-progress tracking, to an advisory LLM semantic check dispatched via **Model Tier**. All three layers start enabled by default and can be retired from the bottom up as model capability improves.
+_Avoid_: Hardcoded single-layer breaker, deterministic-only loop guard
+
+**Checkpoint**:
+An immutable snapshot of workspace files captured before mutating work without altering git commit history.
+_Avoid_: Git commit, stash, backup branch
+
+**Rewind**:
+A session rollback to an earlier user turn that branches **Conversation History**, restores workspace files from a **Checkpoint**, or both, while saving an undo **Checkpoint** first.
+_Avoid_: File-only undo, draft clear
+
+**Turn Queue**:
+The single ordered queue that holds follow-up user input submitted during an active turn and delivers it at the next turn boundary without aborting in-flight work.
+_Avoid_: Steer queue, dual input queue, mid-turn abort
+
+**Local Shell Escape**:
+A user-owned shell command invoked directly from the prompt that bypasses **Plan Mode** and injects redacted, bounded output into the next turn's **Conversation History**.
+_Avoid_: Model bash tool, unguarded shell bypass
+
+### Terminal UI and scheduling
+
+**Live Task Dock**:
+The ephemeral bottom-most live panel below the status bar that tracks only queued, running, and recently finished long-lived **Background Activity** entries (**Background Subagent** and **Background Shell Job**), prioritizing active work ahead of a 5-second post-teardown retention window with direct unmount and zero blank height-hold padding.
+_Avoid_: Persistent footer, fade-out tray, system-activity log
+
+**Task List**:
+The ephemeral live checklist anchored above the composer that displays active planned **Tasks** and auto-collapses after all non-cancelled tasks complete, separate from the **Live Task Dock** and `/tasks` full history view.
+_Avoid_: Background task list, live dock, task history panel
+
+**History Inspector**:
+The on-demand modal viewer that surfaces completed, failed, cancelled, and active **Background Activity** entries (including transient system work) with decoupled detail views (rendering structured **Transcript Cards** for **Subagents** and plain output for **Background Shell Jobs**), separate from the **Live Task Dock** and planned **Tasks**.
+_Avoid_: Live dock, nested detail modal, task plan viewer
+
+**Transcript Card**:
+A structured, collapsible output block rendered inside the main transcript or **History Inspector** to represent a discrete unit of agent execution (such as a tool invocation, reasoning trace, or **Subagent** run), distinct from full-screen modal panels.
+_Avoid_: Output panel, modal card, raw log block
+
+**Diagnostic Warning Sub-row**:
+A standalone indented warning line emitted in the transcript stream for non-fatal runtime notices such as missing model judges or endpoint fallback, never mixed into dim status prose or appended to the single-line status bar.
+_Avoid_: Inline status-bar error, dim transcript notice
+
+**Resizable Slot Pool**:
+A hot-reloadable concurrency quota pool that dynamically resizes active execution permits and immediately drains queued work when **Model Node** or slot settings change, while preserving lead reservations and **Worktree Isolation** locks.
+_Avoid_: Static startup semaphore, stale slot snapshot
+
+**Blocked Reason**:
+A structured scheduling state surfaced on queued **Background Activity** entries explaining why execution has not started, distinguishing concurrency slot exhaustion, shared-workspace serialization, and queue ordering.
+_Avoid_: Generic pending state, silent stall
+
+**Single Coalesced Render Tick**:
+A bounded fixed-cadence screen repaint cycle driven by dirty-flag signaling that batches concurrent stream and timer updates into one synchronized frame write instead of redrawing per token.
+_Avoid_: Per-token redraw, unthrottled render loop
+
+**Optimistic Clear**:
+A perceptually instant viewport reset that immediately clears the screen and restores cached initial chrome while offloading session archival and history teardown asynchronously without cold-restarting runtime services.
+_Avoid_: Synchronous clear, cold runtime re-init
+
+**Completion Menu**:
+The inline suggestion list anchored directly below the composer for `/` slash commands, **Skills**, and `@` file paths, separate from approval and question choice pickers.
+_Avoid_: Combobox, floating autocomplete popup, inline choice picker
+
+### Context and reuse
+
+**Settings Scope**:
+The persistence boundary for user configuration and operational constants, separated into user-global defaults, repository-shared project settings, and machine-local personal overrides. Interactive settings panels expose only user and project scopes, while the local scope stays reserved for runtime-managed personal overrides such as remembered permission approvals.
+_Avoid_: Local UI scope, config tier, workspace settings file
+
+**Frozen System Prefix**:
+The immutable static system prompt assembled once per session with deterministic **Skill** and **Deferred Tool** ordering so local inference engines retain prefix KV-cache hits across turns, calendar days, and permission mode switches.
+_Avoid_: Dynamic system prompt, mutable prefix
+
+**System Reminder**:
+A late-bound status note appended to the active turn outside the **Frozen System Prefix** to deliver volatile runtime state such as the current calendar date and active permission mode without invalidating **Conversation History** cache.
+_Avoid_: System tail block, per-turn system rewrite
+
+**Skill**:
+An on-demand procedural instruction package stored in a **Skill Source** or a **Plugin Pack** and loaded with optional arguments, sibling references, and bounded context budgets.
+_Avoid_: Static prompt snippet, runtime plugin
+
+**Skill Source**:
+A ranked directory family that holds unprefixed on-demand **Skills**, ordered across Penna, Agents, Claude, Gemini, configured extra paths, and bundled defaults. Higher-ranked sources override lower-ranked sources with the same skill name, whereas namespaced **Skills** from a **Plugin Pack** stay isolated in their pack namespace.
+_Avoid_: Flat skill folder
+
+**Plugin Pack**:
+A distribution bundle of **Skills**, **Named Agents**, and optional trust-gated **Lifecycle Hooks** or MCP tool servers installed from a **Plugin Marketplace** or repository under a mandatory pack namespace. Declarative assets load immediately, while executable hooks and tool servers stay inactive until explicitly approved by the user, and project-scoped packs require workspace trust.
+_Avoid_: Auto-executing plugin, unguarded extension
+
+**Plugin Marketplace**:
+A curated catalog repository that indexes installable **Plugin Packs** and their sources for discovery, installation, and updates.
+_Avoid_: App store, remote registry daemon
+
+**Session Recap**:
+A read-only summary of an active or resumed conversation. It lists the goal, completed work, decisions, and next steps.
+_Avoid_: Transcript replay
+
+**Conversation History**:
+The ordered sequence of user, assistant, and tool messages belonging to a single session.
+_Avoid_: Input history, prompt recall
+
+**Execution Trace**:
+An opt-in, lossless execution log stored per user workspace that captures full prompts, tool schemas, raw tool outputs, model calls, compaction boundaries, and **Subagent** links separately from the always-on session recovery log.
+_Avoid_: Session WAL, debug log, training dataset
+
+**Training Trajectory**:
+A secret-redacted downstream projection exported from an **Execution Trace** into a standardized training format, either filtered linear SFT chat records or full multi-turn ATIF rollouts for RL and evaluation.
+_Avoid_: Raw trace dump, chat transcript
+
+**Context Pointer**:
+A compact structured reference placed in **Conversation History** when a tool output or message span is truncated or compacted, pointing to its persisted full content on disk with span metadata and a brief preview for on-demand retrieval.
+_Avoid_: Bare ellipsis, dead placeholder, lossy truncation notice
+
+**Post-Compaction File Rehydration**:
+The deterministic re-injection of current disk state for recently modified files immediately after **Conversation History** is compacted, falling back to a **Context Pointer** when a file exceeds budget.
+_Avoid_: Chronological edit log, summary-only file state
+
+**Input History**:
+The user's cross-session record of submitted prompt lines recalled from the input box with arrow navigation or search, separate from **Conversation History**.
+_Avoid_: Conversation history, session turns, last conversation history
+
+**Memory Store**:
+A single repository-scoped directory of persistent markdown topic notes, a lightweight index file, and a **Memory Hash Manifest**, shared across git worktrees of the same repository and separate from human-authored instructions. It is read-only to **Subagents**, untrusted workspaces, and single-shot print runs unless explicitly enabled.
+_Avoid_: Auto memory, context cache, session log, user memory store
+
+**Memory Hash Manifest**:
+A store-local SHA-256 manifest that records expected digests for every topic file. Penna checks it before writes to catch conflicts and warn about external edits.
+_Avoid_: Content cache
+
+**Memory Recall**:
+The mechanism that surfaces relevant entries from a **Memory Store** into an active turn as historical hints requiring live verification, adapting automatically between model-assisted selection and deterministic local matching based on slot capacity without mutating the **Frozen System Prefix**.
+_Avoid_: Auto memory, memory summary, context dump
+
+**Memory Extraction**:
+An automated zero-tool background distillation pass that captures durable repository facts from trusted interactive session transcripts into the repository's **Memory Store**, skipping slices where the lead agent already wrote memory or received tainted external tool output, and yielding mid-conversation batches on single-slot endpoints while preserving idle compaction and clean-exit capture.
+_Avoid_: Auto memory, pending memory inbox, unconstrained memory agent
+
+**Memory Consolidation**:
+A manual or threshold-gated zero-tool maintenance pass over a **Memory Store** that uses deterministic disk-path, age, and index integrity checks to merge overlapping topic notes, resolve contradictions toward verified truth or newer decisions, and prune stale entries within index budget.
+_Avoid_: Blind overwrite, live prompt rewrite, auto dream
+
+### Verification and benchmarking
+
+**Offline E2E Suite**:
+The deterministic end-to-end verification suite that launches real agent processes against scripted local loopback servers, real filesystems, real git repositories, and real pseudo-terminals without mock tool or model stand-ins.
+_Avoid_: Mocked integration test, fake-model E2E
+
+**Live Harness Benchmark**:
+A repeatable evaluation run against a real language model endpoint over public objective tasks spanning coding, data analysis, long documents, tool reliability, and security boundaries, graded strictly without speculation and scored on both task success and token efficiency.
+_Avoid_: Vibe check, manual demo, base-model-only leaderboard
+
+**Raw Model Baseline**:
+A zero-tool, single-turn direct API evaluation against the same **Model Node** on self-contained tasks to establish unassisted model performance without harness tools or retry loops.
+_Avoid_: Bare API test, unassisted chat, zero-shot check
+
+**Minimal Tool Loop**:
+A transparent, stripped-down reference tool-calling loop exposing only basic file read and shell execution without Penna's system prompt, compaction, loop guard, or context pointers, used to isolate harness engineering from bare tool access.
+_Avoid_: Toy agent, mock harness, stripped Penna
+
+**Peer Harness Comparison**:
+A controlled head-to-head evaluation that pins the exact same language model endpoint, task sandboxes, timeouts, and objective grader across Penna and a peer coding harness to separate model limits from harness overhead.
+_Avoid_: Anecdotal comparison, uncalibrated score chart
+
+**Harness Lift**:
+The measured change in objective task pass rate and resource cost when moving from a **Raw Model Baseline** or **Peer Harness Comparison** baseline to Penna under identical tasks, timeouts, and **Model Node** settings.
+_Avoid_: Prompt boost, uncalibrated delta, harness gain

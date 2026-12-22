@@ -1,0 +1,97 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gates:
+    # 架構閘門：型別、名稱檢查，以及崩潰復原、並發上限與備援的確定性回歸測試（不連網、不需要模型）。
+    # 這些測試也在下面的完整測試裡；這裡分成具名步驟，失敗時直接看得出是哪一道閘門。
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Install Python 3.13
+        run: uv python install 3.13
+
+      - name: Sync workspace dependencies
+        run: uv sync --python 3.13 --extra test
+
+      - name: Tier 1 AI-Native guardrails (ruff, AST boundaries, ratchets, CODEMAP, mypy, startup budgets)
+        run: uv run --python 3.13 python scripts/verify.py --tier precommit
+
+      - name: Layering and bounded concurrency
+        run: uv run --python 3.13 pytest -q tests/test_architecture_layers.py tests/test_guardrails_tooling.py tests/test_subagent_shared_write.py tests/test_subagent_budget.py
+
+      - name: Compaction and loop-guard regression gates (offline deterministic replay)
+        run: uv run --python 3.13 pytest -q tests/test_compaction_hardening.py tests/test_loop_guard_denial_format.py
+
+      - name: Crash recovery (real SIGKILL) and the session event log
+        run: uv run --python 3.13 pytest -q tests/test_sigkill_recovery.py tests/test_session_wal.py
+
+      - name: Concurrency limits, time limits and the call breaker
+        run: uv run --python 3.13 pytest -q tests/test_hot_reload_concurrency.py tests/test_tiered_loop_guard.py
+
+      - name: Protocol hardening, failover invariants and mid-stream retry
+        run: uv run --python 3.13 pytest -q tests/test_props_forge_v2.py tests/test_props_model_engine.py tests/test_props_model.py tests/test_prove_stream.py tests/test_runtime_protocol_and_trace_hardening.py
+
+  test-and-package:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.11", "3.12", "3.13"]
+
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Install Python ${{ matrix.python-version }}
+        run: uv python install ${{ matrix.python-version }}
+
+      - name: Sync workspace dependencies
+        run: uv sync --python ${{ matrix.python-version }} --extra test
+
+      - name: Run test suite with coverage
+        run: |
+          uv run --python ${{ matrix.python-version }} pytest tests -n auto -m "not live_llm" --cov=penna --cov-branch --cov-report=term-missing --cov-report=json:temp/coverage.json --junitxml=temp/junit.xml -q
+
+      - name: Build penna wheel
+        run: uv build --out-dir dist
+
+      - name: Smoke-test built wheel in clean venv
+        shell: bash
+        run: |
+          uv venv smoke-venv --python ${{ matrix.python-version }}
+          uv pip install --python smoke-venv dist/penna-*.whl
+          if [ -d "smoke-venv/Scripts" ]; then
+            BIN_DIR="smoke-venv/Scripts"
+          else
+            BIN_DIR="smoke-venv/bin"
+          fi
+          "$BIN_DIR/penna" --version
+          "$BIN_DIR/penna" --help > /dev/null
+          PENNA_HOME="$(mktemp -d)"
+          export PENNA_HOME
+          "$BIN_DIR/penna" --init
+          test -f "$PENNA_HOME/.env"
+          "$BIN_DIR/penna" --init
+          test -f "$PENNA_HOME/.env"
+          "$BIN_DIR/penna" setup
+          test -f "$PENNA_HOME/.env"

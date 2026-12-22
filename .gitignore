@@ -1,0 +1,61 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+.pytest_cache/
+.testmondata*
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# 金鑰與本機設定（根層也要擋，避免在 repo 根新增的 .env 被追蹤）
+.env
+.env.*
+!.env.example
+*.pem
+# 評測用的本機模型設定（含 API 金鑰）
+eval*.local.json
+
+# penna 執行期狀態（對話存檔、settings.local.json、任務、信箱、worktree）
+# 用 /* 而非 /，才能把 .penna/skills/ 反向納入版控；.agent/ 是改名前的舊位置
+.penna/*
+!.penna/skills/
+.agent/
+.claude/settings.local.json
+
+# 本機暫存（分析報告與 skill 留檔，其餘不進版控）
+temp/notes.txt
+temp/.agent/
+temp/.penna/
+
+# 測試覆蓋率與本機暫存（smoke venv、wheel、記分卡輸出）
+.coverage
+temp/
+
+# internal reports, design notes and bench data (not published)
+internal/
+
+# study 原始上游快照與中繼切塊（保留 manifest.json 與腳本進版控）
+study/raw/*.jsonl
+study/raw/chunks/
+study/ledgers/checkpoints/
+
+# 本機匯出的 dogfooding trace 與暫存檢視產物
+export_trace/
+/trace/
+.scratch/
+
+# Benchmark 外部下載題庫、隔離工具與執行結果（不進版控）
+benchmarks/.cache/
+benchmarks/.tools/
+benchmarks/results/
+
+# Internal ADRs, changelog, docs subdirectories, and agent-workflow meta kept local only
+docs/*/
+docs/TUI_DESIGN_SYSTEM.md
+.agents/
+AGENTS.md
+CHANGELOG.md

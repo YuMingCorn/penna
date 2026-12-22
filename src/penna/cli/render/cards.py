@@ -1,0 +1,395 @@
+"""Transcript card projection, spill-to-disk, and Rich card renderers."""
+
+from __future__ import annotations
+
+import os
+import secrets
+import tempfile
+from pathlib import Path
+
+from rich.console import Console
+from rich.text import Text
+
+from penna.cli.keymap import ACTIVITY_VIEWER_LABEL
+from penna.cli.render.primitives import (
+    AGENT_DOT_STYLE,
+    CARD_STATE_STYLE,
+    THINKING_STYLE,
+    fmt_n,
+    fmt_s,
+    glyph,
+    safe,
+)
+from penna.cli.render.tools import (
+    classify_result,
+    extract_tool_meta,
+    fmt_tool_args,
+    is_cut,
+    output_lines,
+    result_rows,
+    semantic_summary,
+    short_model_label,
+    tool_head,
+    tool_style,
+)
+from penna.cli.theme import current_theme
+from penna.cli.tui_state import AgentCard, Card, ThinkingCard, ToolCard
+from penna.config.defaults import int_constant
+from penna.runtime.subagent.transcript import TimelineSnapshot, ToolItem
+from penna.utils import events as ev
+from penna.utils.temp_files import PRIVATE_TEMP_MODE
+
+
+def spill_output(content: str) -> str:
+    """把超過展開行數上限的工具輸出寫入私密暫存檔（0600），失敗時回傳空字串。"""
+    try:
+        folder = Path(tempfile.gettempdir())
+        for _ in range(10):
+            path = folder / f"penna-out-{secrets.token_hex(8)}.txt"
+            try:
+                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0), PRIVATE_TEMP_MODE)
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8", errors="replace", newline="") as f:
+                        f.write(content)
+                except BaseException:
+                    path.unlink(missing_ok=True)
+                    raise
+                return str(path)
+            except FileExistsError:
+                continue
+    except OSError:
+        return ""
+    return ""
+
+
+def spill_if_needed(
+    content: str,
+    is_diff: bool = False,
+    *,
+    cache: dict[tuple[str, str, int], str] | None = None,
+    cache_key: tuple[str, str, int] | None = None,
+) -> str:
+    """Write oversized tool/report output to a private temp file, caching per (agent_id, call_id, len)."""
+    if cache is not None and cache_key is not None and cache_key in cache:
+        return cache[cache_key]
+    if not content or len(output_lines(content, is_diff)) <= int_constant("CARD_EXPANDED_LINES"):
+        path = ""
+    else:
+        path = spill_output(content)
+    if cache is not None and cache_key is not None:
+        cache[cache_key] = path
+    return path
+
+
+def tool_item_to_card(
+    item: ToolItem,
+    *,
+    agent_id: str = "",
+    workdir: Path | None = None,
+    spill_cache: dict[tuple[str, str, int], str] | None = None,
+) -> ToolCard:
+    """Project a runtime ToolItem (including coalesced Read sub-items) into a renderable ToolCard."""
+    if item.coalesced:
+        subs = tuple(
+            tool_item_to_card(sub, agent_id=agent_id, workdir=workdir, spill_cache=spill_cache)
+            for sub in item.coalesced
+        )
+        return ToolCard(
+            id=item.id,
+            name=item.name,
+            agent="lead",
+            args_summary="",
+            state=item.state,
+            content="",
+            is_diff=False,
+            duration_s=item.duration_s,
+            coalesced=subs,
+        )
+    summary = fmt_tool_args(item.name, item.args, workdir=workdir)
+    meta = extract_tool_meta(item.name, item.args)
+    if item.state in ("success", "error"):
+        content, is_diff = classify_result(
+            ev.ToolResult(
+                tool_call_id=item.call_id,
+                name=item.name,
+                content=item.content,
+                is_error=item.is_error,
+                duration_s=item.duration_s or 0.0,
+            )
+        )
+        key = (agent_id, item.call_id, len(content)) if agent_id or item.call_id else None
+        spill_path = spill_if_needed(content, is_diff, cache=spill_cache, cache_key=key)
+    else:
+        content, is_diff, spill_path = item.content, False, ""
+    return ToolCard(
+        id=item.id,
+        name=item.name,
+        agent="lead",
+        args_summary=summary,
+        state=item.state,
+        content=content,
+        is_diff=is_diff,
+        duration_s=item.duration_s,
+        spill_path=spill_path,
+        meta=meta,
+    )
+
+
+def timeline_tool_cards(
+    snapshot: TimelineSnapshot,
+    *,
+    agent_id: str = "",
+    workdir: Path | None = None,
+    spill_cache: dict[tuple[str, str, int], str] | None = None,
+) -> tuple[ToolCard, ...]:
+    """Extract structured ToolCards from a SubagentTimeline snapshot for inline AgentCard expansion."""
+    return tuple(
+        tool_item_to_card(item, agent_id=agent_id, workdir=workdir, spill_cache=spill_cache)
+        for item in snapshot.items
+        if isinstance(item, ToolItem)
+    )
+
+
+def _coalesced_card_text(console: Console, card: ToolCard, expanded: bool, *, preview_lines: int | None,
+                         diff_lines: int | None) -> Text:
+    subs = card.coalesced
+    _, name_style = tool_style(card.name)
+    t = Text()
+    t.append(glyph(console, "⏺") + " ", style=CARD_STATE_STYLE[card.state])
+    who = "" if card.agent == "lead" else f"[{card.agent}] "
+    t.append(f"{who}{card.name} {len(subs)} files", style=name_style)
+    if card.state in ("success", "error") and card.duration_s and card.duration_s > 0:
+        t.append(f" ({fmt_s(card.duration_s)})", style="dim")
+
+    if not expanded:
+        paths = [s.args_summary or (s.meta.file_path if s.meta else "") for s in subs]
+        paths = [p for p in paths if p]
+        preview = ", ".join(paths[:3]) + (f" +{len(paths) - 3}" if len(paths) > 3 else "")
+        running_n = sum(1 for s in subs if s.state == "running")
+        error_n = sum(1 for s in subs if s.state == "error")
+        lead = f"  {glyph(console, '⎿')} "
+        if running_n > 0:
+            detail = f"{preview} · 執行中 {running_n}/{len(subs)}" if preview else f"執行中 {running_n}/{len(subs)}"
+            style = "dim"
+        elif error_n > 0:
+            detail = f"{safe(console, '✗ ')}{error_n} 個失敗" + (f" · {preview}" if preview else "")
+            style = "red"
+        elif card.state == "canceled":
+            detail = f"已中斷 · {preview}" if preview else "已中斷"
+            style = "dim"
+        else:
+            detail = preview or f"已讀取 {len(subs)} 個檔案"
+            style = "dim"
+        t.append("\n")
+        t.append(f"{lead}{detail}（Ctrl+O 展開）", style=style)
+        return t
+
+    budget = max(20, int_constant("CARD_EXPANDED_LINES"))
+    sub_lines: list[Text] = []
+    omitted = 0
+    for sub in subs:
+        rendered = card_text(console, sub, True, preview_lines=preview_lines, diff_lines=diff_lines).split("\n")
+        for ln in rendered:
+            if len(sub_lines) < budget:
+                sub_lines.append(Text("  ") + ln)
+            else:
+                omitted += 1
+    for ln in sub_lines:
+        t.append("\n")
+        t.append_text(ln)
+    if omitted > 0:
+        t.append(f"\n  {glyph(console, '…')} 另 {omitted} 行未顯示（共 {len(subs)} 個檔案）", style="dim")
+    t.append("\n  （Ctrl+O 收合）", style="dim")
+    return t
+
+
+def card_text(console: Console, card: ToolCard, expanded: bool, *, preview_lines: int | None = None,
+              diff_lines: int | None = None) -> Text:
+    preview_lines = int_constant("RESULT_PREVIEW_LINES") if preview_lines is None else preview_lines
+    diff_lines = int_constant("DIFF_PREVIEW_LINES") if diff_lines is None else diff_lines
+    if len(card.coalesced) >= 2:
+        return _coalesced_card_text(console, card, expanded, preview_lines=preview_lines, diff_lines=diff_lines)
+    t = tool_head(console, card.name, card.agent, card.args_summary, CARD_STATE_STYLE[card.state])
+    if card.state in ("success", "error") and card.duration_s and card.duration_s > 0:
+        t.append(f" ({fmt_s(card.duration_s)})", style="dim")
+    body: list[tuple[str, str]] = []
+    if card.state == "running":
+        body.append((f"  {glyph(console, '⎿')} 執行中{glyph(console, '…')}" + (f" {card.progress}" if card.progress else ""),
+                     "dim"))
+    elif card.state == "canceled":
+        body.append((f"  {glyph(console, '⎿')} 已中斷", "dim"))
+    else:
+        lines = output_lines(card.content, card.is_diff)
+        summary = semantic_summary(card)
+        cut = summary is not None or len(lines) > (diff_lines if card.is_diff else preview_lines)
+        error = card.state == "error"
+        if expanded and cut:
+            cap = int_constant("CARD_EXPANDED_LINES")
+            hint = "（Ctrl+O 收合）"
+            if len(lines) > cap and card.spill_path:
+                hint = f"（Ctrl+O 收合）· 完整輸出已存至 {card.spill_path}（/pager 檢視）"
+            body, more = result_rows(console, lines, is_diff=card.is_diff, is_error=error, limit=cap,
+                                     chars=len(card.content), left_out="另 {n} 行未顯示", hint=hint)
+            more = more or (f"    {glyph(console, '…')} 已全部展開（共 {fmt_n(len(card.content))} 字）（Ctrl+O 收合）", "dim")
+        elif summary is not None:
+            body = [(f"  {glyph(console, '⎿')} {summary}（Ctrl+O 展開）", "dim")]
+            more = None
+        else:
+            body, more = result_rows(console, lines, is_diff=card.is_diff, is_error=error, chars=len(card.content),
+                                     limit=diff_lines if card.is_diff else preview_lines, hint="（Ctrl+O 展開）")
+        if more is not None:
+            body.append(more)
+    for text, style in body:
+        t.append("\n")
+        t.append(text, style=style)
+    return t
+
+
+def thinking_text(console: Console, card: ThinkingCard, expanded: bool, *, mode: str = "collapsed") -> Text:
+    if mode == "hidden":
+        return Text("")
+
+    def head(label: str) -> Text:
+        t = Text()
+        t.append(glyph(console, "❖"), style=current_theme().thinking_star)
+        t.append(f" {label}", style=THINKING_STYLE)
+        return t
+
+    dur = f" ({fmt_s(card.duration_s)})" if card.duration_s and card.duration_s >= 0.05 else ""
+
+    if not card.done:
+        if card.omitted and card.chars == 0:
+            return head(f"思考中{glyph(console, '…')}{dur}")
+        return head(f"思考中{glyph(console, '…')} {card.chars} 字{dur}")
+
+    if card.omitted or not card.text.strip():
+        return head(f"思考完成{dur}")
+
+    if expanded or mode == "full":
+        hint = "（Ctrl+O 收合）" if expanded and mode != "full" else ""
+        t = head(f"思考 {card.chars} 字{dur}{hint}")
+        lines = card.text.strip().splitlines()
+        cap = int_constant("CARD_EXPANDED_LINES")
+        for ln in lines[:cap]:
+            t.append("\n  " + ln, style=THINKING_STYLE)
+        if len(lines) > cap:
+            t.append(f"\n  {glyph(console, '…')} 另 {len(lines) - cap} 行未顯示", style=THINKING_STYLE)
+        return t
+
+    if mode == "summary":
+        t = head(f"思考 {card.chars} 字{dur}（Ctrl+O 展開）")
+        raw_lines = [ln.strip() for ln in card.text.strip().splitlines() if ln.strip()]
+        ell = glyph(console, "…")
+        excerpt = raw_lines[:2]
+        for i, ln in enumerate(excerpt):
+            clipped = ln if len(ln) <= 160 else ln[:159] + ell
+            if i == len(excerpt) - 1 and len(raw_lines) > 2 and not clipped.endswith(ell):
+                clipped += ell
+            t.append("\n  " + clipped, style=THINKING_STYLE)
+        return t
+
+    return head(f"思考 {card.chars} 字{dur}（Ctrl+O 展開）")
+
+
+def agent_status_text(card: AgentCard) -> str:
+    """區塊第二行（⎿ 之後）：執行中是目前活動；背景是管理提示；結束是「完成（12 次工具 · 34.5k tokens · 1m 3s）」。"""
+    if card.status == "running":
+        if card.background:
+            act = card.activity or "思考中"
+            base = f"背景執行中 · {act}（{ACTIVITY_VIEWER_LABEL} 管理 · Ctrl+O 展開）"
+        else:
+            base = card.activity or "思考中"
+    else:
+        label = card.label or {"done": "完成", "failed": "失敗", "stopped": "已停止"}[card.status]
+        base = f"{label}（{card.summary}）" if card.summary else label
+    return f"{base} · {card.compaction_note}" if card.compaction_note else base
+
+
+def agent_text(console: Console, card: AgentCard, expanded: bool, *, log: list[str] | None = None,
+               preview_lines: int | None = None, diff_lines: int | None = None) -> Text:
+    """● <name>(<描述>) <model> ＋ ⎿ <狀態>。收合時子 agent 的工具卡不印；展開時縮排列在下面並限制總行數上限。"""
+    t = Text()
+    t.append(glyph(console, "●") + " ", style=AGENT_DOT_STYLE[card.status])
+    t.append(card.title or card.name, style="bold")
+    if card.description:
+        t.append("(", style="dim")
+        t.append(card.description, style=current_theme().fg_secondary)
+        t.append(")", style="dim")
+    if card.model:
+        model_label = card.model if expanded else safe(console, short_model_label(card.model))
+        t.append(" " + model_label, style="dim")
+    t.append(f"\n  {glyph(console, '⎿')} ", style="dim")
+    t.append(agent_status_text(card), style="" if card.status == "running" else "dim")
+    if card.meta_note:
+        t.append(f"\n  {glyph(console, '⚠')} {card.meta_note}", style="dim yellow")
+    if not expanded:
+        return t
+
+    total_budget = max(20, int_constant("CARD_EXPANDED_LINES"))
+    result_lines = card.result.strip().splitlines() if card.result.strip() else []
+    has_children = bool(card.children) or bool(log)
+    if result_lines and has_children:
+        result_budget = min(len(result_lines), max(10, total_budget // 2))
+        child_budget = max(10, total_budget - result_budget)
+    elif result_lines:
+        result_budget = total_budget
+        child_budget = 0
+    else:
+        result_budget = 0
+        child_budget = total_budget
+
+    out_lines: list[Text] = []
+    if card.children:
+        child_lines: list[Text] = []
+        omitted_children = 0
+        for k in card.children:
+            rendered = card_text(console, k, True, preview_lines=preview_lines, diff_lines=diff_lines).split("\n")
+            for ln in rendered:
+                if len(child_lines) < child_budget:
+                    child_lines.append(Text("    ") + ln)
+                else:
+                    omitted_children += 1
+        out_lines.extend(child_lines)
+        if omitted_children > 0:
+            out_lines.append(
+                Text(
+                    f"    {glyph(console, '…')} 另 {omitted_children} 行子工具輸出未顯示（共 {len(card.children)} 個工具呼叫）",
+                    style="dim",
+                )
+            )
+    elif log:
+        shown_log = log[:child_budget]
+        out_lines.extend(Text("    " + ln, style="dim") for ln in shown_log)
+        if len(log) > child_budget:
+            out_lines.append(Text(f"    {glyph(console, '…')} 另 {len(log) - child_budget} 行紀錄未顯示", style="dim"))
+
+    if result_lines:
+        for i, ln in enumerate(result_lines[:result_budget]):
+            prefix = "    ■ " if i == 0 else "      "
+            out_lines.append(Text(prefix + ln, style="dim"))
+        if len(result_lines) > result_budget:
+            spill_hint = f" · 完整輸出已存至 {card.spill_path}（/pager 檢視）" if card.spill_path else ""
+            out_lines.append(
+                Text(
+                    f"    {glyph(console, '…')} 另 {len(result_lines) - result_budget} 行報告未顯示（共 {fmt_n(len(card.result))} 字）{spill_hint}",
+                    style="dim",
+                )
+            )
+
+    if not out_lines:
+        out_lines = [Text("    （還沒有工具呼叫）", style="dim")]
+    for ln in out_lines:
+        t.append("\n")
+        t.append_text(ln)
+    t.append("\n    （Ctrl+O 收合）", style="dim")
+    return t
+
+
+def is_collapsible(card: Card, preview_lines: int | None = None, diff_lines: int | None = None) -> bool:
+    if isinstance(card, AgentCard):
+        return True
+    if isinstance(card, ThinkingCard):
+        return card.done and bool(card.text.strip()) and not card.omitted
+    if len(card.coalesced) >= 2:
+        return True
+    return is_cut(card, preview_lines, diff_lines)

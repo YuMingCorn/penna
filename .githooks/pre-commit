@@ -1,0 +1,26 @@
+#!/bin/sh
+# Enforce SemVer 2.0.0 release-gated versioning and Tier 1 AI-Native guardrails.
+# Enable once per clone: git config core.hooksPath .githooks
+set -e
+
+staged="$(git diff --cached --name-only --diff-filter=ACMR)"
+[ -z "$staged" ] && exit 0
+
+if printf '%s\n' "$staged" | grep -qx 'src/penna/__init__.py'; then
+    old_ver="$(git show HEAD:src/penna/__init__.py 2>/dev/null | sed -n 's/^__version__ *= *["'\'']\([^"'\'']*\)["'\''].*/\1/p' | head -n 1)"
+    new_ver="$(git show :src/penna/__init__.py | sed -n 's/^__version__ *= *["'\'']\([^"'\'']*\)["'\''].*/\1/p' | head -n 1)"
+    if [ -n "$new_ver" ] && [ "$new_ver" != "$old_ver" ]; then
+        if ! grep -Eq "^## ${new_ver}(\b|,)" CHANGELOG.md; then
+            echo "pre-commit: __version__ changed to $new_ver without a matching '## $new_ver' section in CHANGELOG.md." >&2
+            exit 1
+        fi
+    fi
+fi
+
+if printf '%s\n' "$staged" | grep -Eq '^(src/penna/|scripts/|tests/|pyproject\.toml|CODEBASE_MAP\.md)'; then
+    if command -v uv >/dev/null 2>&1; then
+        uv run python scripts/verify.py --tier precommit
+    else
+        echo "pre-commit: uv not found on PATH; skipping Tier 1 verification." >&2
+    fi
+fi

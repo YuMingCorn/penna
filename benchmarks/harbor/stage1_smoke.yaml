@@ -1,0 +1,40 @@
+# Harbor Stage 1: 15-Task Terminal-Bench 2.0 Head-to-Head Smoke Comparison
+# Compares Penna vs Terminus-2 on the EXACT same local model (1-slot GPU safe).
+#
+# Prerequisites:
+#   1. Docker Desktop (or WSL2 Docker Engine) running.
+#   2. Local model server listening on 0.0.0.0:8080 (reachable as host.docker.internal:8080).
+#   3. Fresh wheel built via `uv build --wheel`.
+#
+# Run:
+#   .\benchmarks\harbor\run_harbor.ps1 -Stage 1
+
+job_name: penna-vs-terminus2-tb2-stage1
+jobs_dir: benchmarks/harbor/jobs
+n_attempts: 1
+orchestrator:
+  type: local
+  n_concurrent_trials: 1
+
+environment:
+  type: docker
+  force_build: false
+  delete: true
+
+datasets:
+  - name: terminal-bench
+    version: "2.0"
+    n_tasks: 15
+
+agents:
+  - import_path: benchmarks.harbor.penna_agent:PennaAgent
+    model_name: openai/qwen4-35b-a3b-compact
+    kwargs:
+      base_url: http://host.docker.internal:18080/v1
+      api_key: local
+      permission_mode: bypassPermissions
+
+  - name: terminus-2
+    model_name: openai/qwen4-35b-a3b-compact
+    kwargs:
+      api_base: http://host.docker.internal:18080/v1
