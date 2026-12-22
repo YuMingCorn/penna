@@ -55,12 +55,12 @@ Single source of truth for per-provider/dialect decoding parameter capabilities 
 - Imported by: `cli/acp.py`, `cli/app.py`, `cli/commands/model_cmd.py`, `cli/commands/model_ops.py`, `cli/interactive.py`, `cli/panels/model.py`, `cli/panels/panel.py`, `context/memory/extract.py`, `model/classifier.py`, `runtime/agent/agent.py`, `runtime/agent/config.py`, `runtime/agent/defs.py`, `runtime/core/compaction.py`, `runtime/core/loop.py`, `runtime/subagent/runner.py`
 - Tested by: `tests/e2e/test_memory_scopes.py`, `tests/helpers/failover.py`, `tests/helpers/node_config.py`, `tests/memory_helpers.py`, `tests/terminal/test_vt_settings_field.py`, `tests/test_adr0027_claude_aligned_memory.py`, `tests/test_btw_command.py`, `tests/test_hot_reload_concurrency.py`, `tests/test_loop_guard_denial_format.py`, `tests/test_node_form_capabilities.py`, `tests/test_p0_startup_warnings.py`, `tests/test_p1_fixes.py`, `tests/test_phase1_event_loop_and_dock.py`, `tests/test_prove_forge_v5.py`, `tests/test_runtime_protocol_and_trace_hardening.py`, `tests/test_settings_scope_unification.py`, `tests/test_slot_priority_and_policy.py`, `tests/test_structured_outputs.py`, `tests/test_subagent_budget.py`, `tests/test_subagent_shared_write.py`, `tests/test_tiered_loop_guard.py`, `tests/test_wave3c_perf.py`
 
-## `src/penna/model/pricing.py` (66L)
+## `src/penna/model/pricing.py` (99L)
 
 Per-model token cost estimation in USD from a read-only pricing table.
 
 - Types: [dataclass] `ModelPricing` (`:11`)
-- Functions: `estimate_cost_usd(model_name: str, prompt_tokens: int, completion_tokens: int, cached_token...) -> float | None` (`:46`); `format_cost_usd(cost: float | None) -> str` (`:61`)
+- Functions: `lookup_pricing(model_name: str) -> ModelPricing | None` (`:57`); `format_rate_per_mtok(model_name: str) -> str` (`:66`); `estimate_cost_usd(model_name: str, prompt_tokens: int, completion_tokens: int, cached_token...) -> float | None` (`:80`); `format_cost_usd(cost: float | None) -> str` (`:94`)
 - Imported by: `cli/render/renderer.py`, `cli/views.py`, `runtime/agent/agent.py`, `runtime/subagent/policy.py`, `runtime/subagent/runner.py`
 
 ## `src/penna/model/providers/__init__.py` (57L)
