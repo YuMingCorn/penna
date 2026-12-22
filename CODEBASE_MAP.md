@@ -3,7 +3,7 @@
 
 # Penna Codebase Map
 
-Static navigation index for `src/penna/` (191 Python files, 84,481 lines, 11 subpackages). All module paths below are relative to `src/penna/`.
+Static navigation index for `src/penna/` (192 Python files, 84,524 lines, 11 subpackages). All module paths below are relative to `src/penna/`.
 Full signatures, imported-by and tested-by live in `docs/codemap/<subpkg>.md`; signatures there are abbreviated with `...` and long name lists end with `(+N more)`.
 Visual architecture suites: `docs/diagrams/penna/index.html` and `docs/diagrams/guardrails/index.html`.
 
@@ -18,7 +18,7 @@ Enforced acyclic DAG (`scripts/guard.py` + `tests/test_architecture_layers.py`):
 | [`runtime/`](docs/codemap/runtime.md) | 22 | 11,614 | `config`, `context`, `model`, `permission`, `sandbox`, `task`, `tools`, `trace`, `utils` | `config`, `context`, `model`, `permission`, `sandbox`, `task`, `tools`, `trace`, `utils` | Agent services container, TurnRunner loop, StreamingToolExecutor, LoopGuard, hooks, subagent runner |
 | [`model/`](docs/codemap/model.md) | 17 | 7,180 | `config`, `utils` | `config`, `utils` | OpenAI-compatible & native LLM clients, dialect negotiation, ModelPool, repetition & structured outputs |
 | [`context/`](docs/codemap/context.md) | 23 | 15,095 | `config`, `model`, `trace`, `utils` | `config`, `model`, `trace`, `utils` | Append-only Session WAL, ProjectContext, skills/plugins, scoped memory, prompt prefix & compaction |
-| [`permission/`](docs/codemap/permission.md) | 5 | 3,256 | `config`, `context`, `model`, `sandbox`, `tools`, `utils` | `config`, `context`, `model`, `sandbox`, `tools`, `utils` | Deterministic 6-mode PermissionEngine, Bash lexical policy, trust gate, Git checkpoints |
+| [`permission/`](docs/codemap/permission.md) | 6 | 3,299 | `config`, `context`, `model`, `sandbox`, `tools`, `utils` | `config`, `context`, `model`, `sandbox`, `tools`, `utils` | Deterministic 6-mode PermissionEngine, Bash lexical policy, trust gate, Git checkpoints |
 | [`task/`](docs/codemap/task.md) | 4 | 1,092 | `config`, `utils` | `config`, `utils` | File-locked session Task DAG store, background runner, and Git worktree isolation |
 | [`tools/`](docs/codemap/tools.md) | 24 | 8,148 | `config`, `context`, `sandbox`, `task`, `utils` | `config`, `context`, `sandbox`, `task`, `utils` | ToolRegistry, built-in file/bash/web/symbol/browser tools, and modern MCP client |
 | [`trace/`](docs/codemap/trace.md) | 6 | 3,413 | `config`, `model`, `utils` | `config`, `model`, `utils` | Lossless execution trace recorder, observability log, cache diagnostics, SFT/ATIF export |
@@ -44,7 +44,7 @@ Enforced acyclic DAG (`scripts/guard.py` + `tests/test_architecture_layers.py`):
 | **Multi-Node ModelPool, Failover & Dialect Negotiation** | Role routing (lead/subagent/classifier/compact), CircuitBreaker, Endpoint semaphore/slots, local engine dialects, pricing & capabilities | Model Node, Role Route, Model Tier, Health Probe, Server Capabilities, Decoding Parameters | `model/pool.py`, `model/endpoint.py`, `model/dialect.py`, `model/capabilities.py`, `model/pricing.py`, `model/sampling.py` |
 | **LLM Clients, Cloud Providers & Output Guardrails** | OpenAI SSE client, native Anthropic/Gemini/Codex providers, OutputSchema structured JSON, RepetitionDetector, ThinkSplitter, PermissionClassifier | — | `model/client.py`, `model/providers/__init__.py`, `model/providers/base.py`, `model/providers/anthropic.py`, `model/providers/gemini.py`, `model/providers/codex.py`, `model/structured.py`, `model/repetition.py`, `model/thinking.py`, `model/classifier.py` |
 | **Execution Trace v2, Observability & Dataset Export** | Content-addressed lossless Trace recorder, 5-pillar ObservabilityLog, cache-bust attribution, A/B diff, SFT & ATIF v2.0 exporters | Execution Trace, Training Trajectory | `trace/recorder.py`, `trace/observability.py`, `trace/diagnostics.py`, `trace/export.py`, `trace/_redaction.py` |
-| **6-Mode PermissionEngine, Bash Policy, Trust & Checkpoints** | Deterministic deny>ask>allow rules, lexical Bash analyzer, workspace trust store, temporary-index Git snapshots & rewind | Plan Mode, Checkpoint, Rewind | `permission/engine.py`, `permission/bash_policy.py`, `permission/trust.py`, `permission/checkpoint.py` |
+| **6-Mode PermissionEngine, Bash Policy, Trust & Checkpoints** | Deterministic deny>ask>allow rules, lexical Bash analyzer, workspace trust store, temporary-index Git snapshots & rewind | Plan Mode, Checkpoint, Rewind | `permission/engine.py`, `permission/bash_lex.py`, `permission/bash_policy.py`, `permission/trust.py`, `permission/checkpoint.py` |
 | **Built-in ToolRegistry & Core Agent Tools** | Deferred ToolSearch activation, Read/Edit/Write/Glob/Grep/Images, Bash/Monitor jobs, WebFetch/WebSearch, Documents, Symbols, Playwright Browser, AskUser, Tasks/Worktree | Deferred Tool, Background Shell Job, Monitor Stream | `tools/__init__.py`, `tools/base.py`, `tools/schema.py`, `tools/files/read.py`, `tools/files/edit.py`, `tools/files/search.py`, `tools/files/images.py`, `tools/files/toolset.py`, `tools/bash.py`, `tools/web.py`, `tools/web_search.py`, `tools/documents.py`, `tools/symbols.py`, `tools/browser.py`, `tools/ask_user.py`, `tools/project.py`, `tools/tasks.py`, `tools/worktree.py` |
 | **Modern MCP Client (Stdio, Streamable HTTP, OAuth, Elicitation)** | MCPManager lifecycle, dynamic deferred MCP tool synthesis, Streamable HTTP SSE, OAuth 2.1 PKCE, elicitation adapter | — | `tools/mcp/client.py`, `tools/mcp/http.py`, `tools/mcp/oauth.py`, `tools/mcp/elicitation.py` |
 | **Tiered OS Sandboxing & Network Allowlist Proxy** | Docker, WSL+bwrap, Linux bwrap, macOS seatbelt, Windows Job Object isolation and stdlib HTTP/CONNECT domain-allowlist proxy | — | `sandbox/sandbox.py`, `sandbox/proxy.py` |
@@ -173,12 +173,13 @@ Enforced acyclic DAG (`scripts/guard.py` + `tests/test_architecture_layers.py`):
 - `context/skills/usage.py` (56L)
 - `context/user_file.py` (534L): The complete User file '~/.penna/settings.json' and its baseline 'settings.baseline.json'. — `__all__` `BASELINE_NAME`, `SLOTS`, `USER_FILE_NAME`, `Baseline`, `Slot`, `SyncReport`, `builtin_defaults`, `classify` (+12 more)
 
-### `permission/` (5 files) — [detail](docs/codemap/permission.md)
+### `permission/` (6 files) — [detail](docs/codemap/permission.md)
 
 - `permission/__init__.py` (0L)
+- `permission/bash_lex.py` (367L): POSIX shell lexical scanner and heredoc inspector for permission rule matching.
 - `permission/bash_policy.py` (800L): Shell command segmentation, read-only classification, and outside-workspace path checks.
 - `permission/checkpoint.py` (248L)
-- `permission/engine.py` (1899L) — Protocols `Classifier`
+- `permission/engine.py` (1575L) — Protocols `Classifier`
 - `permission/trust.py` (309L)
 
 ### `task/` (4 files) — [detail](docs/codemap/task.md)

@@ -8,6 +8,14 @@ Back to [CODEBASE_MAP.md](../../CODEBASE_MAP.md). Signatures are abbreviated wit
 
 - Tested by: `tests/test_wave3b_perf.py`
 
+## `src/penna/permission/bash_lex.py` (367L)
+
+POSIX shell lexical scanner and heredoc inspector for permission rule matching.
+
+- Types: [Exception] `UnclosedQuote` (`:20`); `Prose` (`:24`)
+- Functions: `inspect_heredocs(command: str, *, is_unsafe_header: Callable[[str], bool]) -> tuple[str | None, bool]` (`:139`); `lex_shell(text: str, i: int, out: list[str], nested: bool, in_backtick: bool, *, is...) -> int` (`:188`)
+- Imported by: `permission/engine.py`
+
 ## `src/penna/permission/bash_policy.py` (800L)
 
 Shell command segmentation, read-only classification, and outside-workspace path checks.
@@ -22,10 +30,10 @@ Shell command segmentation, read-only classification, and outside-workspace path
 - Imported by: `cli/app.py`, `cli/commands/rewind_cmd.py`
 - Tested by: `tests/sigkill_child.py`, `tests/test_props_forge_v3_runtime_tui.py`, `tests/test_props_permission_checkpoint.py`, `tests/test_session_wal.py`, `tests/test_sigkill_recovery.py`
 
-## `src/penna/permission/engine.py` (1899L)
+## `src/penna/permission/engine.py` (1575L)
 
-- Types: [dataclass] `Decision` (`:113`); [NamedTuple] `CommandViews` (`:689`); [dataclass] `CheckScope` (`:1037`) (`never_asks`, `resolved`, `target`, `bash_outside`); [Protocol] `Classifier` (`:1113`) (`classify`); [dataclass] `PermissionEngine` (`:1125`) (`is_hard_sandbox`, `from_strings`, `read_deny_filter`, `hidden_from_model`, `hidden_in_plan`, `decide` (+8 more))
-- Functions: `mode_table() -> str` (`:96`); `canonical_target(path: Path) -> Path` (`:136`); `normalized_host(host: str) -> str` (`:149`); `deny_ask_match_views(command: str, depth: int, finds: bool) -> CommandViews` (`:761`)
+- Types: [dataclass] `Decision` (`:118`); [NamedTuple] `CommandViews` (`:542`); [dataclass] `CheckScope` (`:713`) (`never_asks`, `resolved`, `target`, `bash_outside`); [Protocol] `Classifier` (`:789`) (`classify`); [dataclass] `PermissionEngine` (`:801`) (`is_hard_sandbox`, `from_strings`, `read_deny_filter`, `hidden_from_model`, `hidden_in_plan`, `decide` (+8 more))
+- Functions: `mode_table() -> str` (`:101`); `canonical_target(path: Path) -> Path` (`:141`); `normalized_host(host: str) -> str` (`:154`); `deny_ask_match_views(command: str, depth: int, finds: bool) -> CommandViews` (`:614`)
 - Imported by: `cli/app.py`, `cli/commands/session_cmd.py`, `runtime/agent/agent.py`, `runtime/core/executor.py`, `runtime/subagent/policy.py`
 - Tested by: `tests/agent_factory.py`, `tests/helpers/cov_gaps_executor.py`, `tests/helpers/task_state_and_normalization.py`, `tests/sigint_child.py`, `tests/test_acp_stdio.py`, `tests/test_adr0027_claude_aligned_memory.py`, `tests/test_compaction_rehydration.py`, `tests/test_links_leaving_workspace.py`, `tests/test_loop_guard_denial_format.py`, `tests/test_p1_fixes.py`, `tests/test_permission_auto_tiers.py`, `tests/test_properties.py`, `tests/test_props_adr_0004_0008.py`, `tests/test_props_forge_v3_security_context.py`, `tests/test_props_memory_history.py`, `tests/test_props_permission.py`, `tests/test_prove_forge_v4.py`, `tests/test_prove_permission.py`, `tests/test_sandbox.py`, `tests/test_wave3b_perf.py`, `tests/test_wave3c_perf.py`, `tests/test_web_search.py`, `tests/test_webfetch_redirect_scope.py`
 

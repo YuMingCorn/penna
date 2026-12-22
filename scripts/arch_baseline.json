@@ -9,8 +9,7 @@
     "context/plugins/loader.py::_load_pack_skills": 42,
     "context/project.py::discover_skills": 41,
     "model/pool.py::ModelPool._stream_chain": 53,
-    "permission/engine.py::PermissionEngine.suggest_rules": 43,
-    "permission/engine.py::_scan_heredoc_line": 49
+    "permission/engine.py::PermissionEngine.suggest_rules": 43
   },
   "waivers": [],
   "deferred_imports": {
@@ -725,7 +724,7 @@
       "max_total_modules": 87,
       "max_penna_modules": 2,
       "max_tracemalloc_kib": 402.5,
-      "max_median_ms": 114.8,
+      "max_median_ms": 114.4,
       "known_penna_modules": [
         "penna",
         "penna.cli"
