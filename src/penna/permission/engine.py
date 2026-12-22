@@ -3,12 +3,13 @@ from __future__ import annotations
 import fnmatch
 import itertools
 import os
+import posixpath
 import re
 import shlex
 import socket
 import sys
 import time
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path, PurePath
@@ -47,6 +48,7 @@ from penna.permission.bash_policy import ASSIGNMENT_RE as _ASSIGNMENT
 from penna.permission.bash_policy import (
     INPUT_REDIRECT_PREFIX,
     bash_outside_paths,
+    bash_outside_posix_paths,
     bash_segments,
     command_index,
     exact_only,
@@ -70,6 +72,12 @@ from penna.permission.trust import TRUST_FILE_NAME
 from penna.sandbox.sandbox import IsolationTier, SandboxStatus
 from penna.tools.base import Tool, expand_home, is_secret_env_name
 from penna.tools.web import url_host
+from penna.utils.remote import (
+    is_remote_secret_env_name,
+    normalize_remote_posix,
+    remote_is_relative_to,
+    validate_remote_posix_input,
+)
 
 Verdict = Literal["allow", "ask", "deny"]
 NO_ALWAYS_KINDS = {"git_merge"}
@@ -77,6 +85,10 @@ NO_ALWAYS_KINDS = {"git_merge"}
 _SYSTEM_DIRS = ("C:/Windows", "C:/Program Files", "C:/Program Files (x86)", "C:/ProgramData",
                 "/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc", "/sbin", "/sys", "/usr", "/var",
                 "/System", "/Library", "/Applications")
+_POSIX_SYSTEM_DIRS: tuple[str, ...] = (
+    "/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc", "/root",
+    "/sbin", "/sys", "/usr", "/var", "/System", "/Library", "/Applications",
+)
 _HOME_VARS = re.compile(r"^(?:\$HOME|\$\{HOME\}|\$env:USERPROFILE|%USERPROFILE%)(?=$|[\\/])", re.IGNORECASE)
 MODE_LABELS: dict[str, str] = {
     "default": "標準互動模式。使用者逐一批准每個操作。",
@@ -160,7 +172,7 @@ def normalized_host(host: str) -> str:
 
 
 @lru_cache(maxsize=1024)
-def _glob_to_regex(pattern: str) -> re.Pattern[str]:
+def _glob_to_regex(pattern: str, case_insensitive: bool = CASE_INSENSITIVE_PATHS) -> re.Pattern[str]:
     out, i = "", 0
     while i < len(pattern):
         c = pattern[i]
@@ -179,7 +191,7 @@ def _glob_to_regex(pattern: str) -> re.Pattern[str]:
         else:
             out += re.escape(c)
             i += 1
-    return re.compile(out + "$", re.IGNORECASE if CASE_INSENSITIVE_PATHS else 0)
+    return re.compile(out + "$", re.IGNORECASE if case_insensitive else 0)
 
 
 def _strip_anchor(path: PurePath) -> tuple[str, str]:
@@ -350,6 +362,19 @@ def _bash_touches_config_dir(cmd: str, workdir: Path, resolve: Callable[[Path], 
     return _cmd_contains_config_dir_literal(cmd, resolve)
 
 
+def _bash_touches_remote_config_dir(cmd: str, remote_home: str | None) -> bool:
+    if _USER_CONFIG_ENV_REF.search(cmd):
+        return True
+    if remote_home is None:
+        return False
+    remote_cfg = normalize_remote_posix(remote_home, USER_CONFIG_DIR_NAME)
+    cfg_parts = [p.lower() for p in remote_cfg.split("/") if p]
+    if any(_is_prefix(cfg_parts, _word_parts(w)) for w in _bash_path_words(cmd)):
+        return True
+    norm_cmd = cmd.replace('"', "").replace("'", "")
+    return re.search(re.escape(remote_cfg) + r"(?![\w.-])", norm_cmd) is not None
+
+
 def _may_expand_to_protected_dir(word: str) -> bool:
     return bool(_UNKNOWN_EXPANSION.search(word) and _DOT_AG.search(word))
 
@@ -434,6 +459,50 @@ def _relative_posix(path: PurePath, base: PurePath) -> str | None:
     if p_cmp.startswith(prefix):
         return path_s[len(prefix):]
     return None
+
+
+def _relative_posix_str(target_posix: str, base_posix: str) -> str | None:
+    if not remote_is_relative_to(target_posix, base_posix):
+        return None
+    norm_target = normalize_remote_posix("/", target_posix)
+    norm_base = normalize_remote_posix("/", base_posix)
+    if norm_base == "/":
+        return norm_target[1:] or "."
+    if norm_target == norm_base:
+        return "."
+    return norm_target[len(norm_base) + 1 :]
+
+
+def _spec_matches_remote(
+    spec: str,
+    target_posix: str,
+    remote_workdir: str,
+    remote_home: str | None,
+) -> bool:
+    rel: str | None
+    if spec.startswith("//"):
+        pat = spec[2:].lstrip("/")
+        rel = normalize_remote_posix("/", target_posix).lstrip("/")
+    elif spec.startswith("~/"):
+        if remote_home is None:
+            return False
+        pat = spec[2:]
+        rel = _relative_posix_str(target_posix, remote_home)
+    else:
+        pat = spec.lstrip("/").removeprefix("./")
+        if "/" not in pat:
+            pat = "**/" + pat
+        rel = _relative_posix_str(target_posix, remote_workdir)
+    if rel is None:
+        return False
+    rx = _glob_to_regex(pat, case_insensitive=False)
+    return bool(rx.match(rel) or rx.match(rel + "/"))
+
+
+def _tool_expects_path(tool: Tool, args: Mapping[str, object]) -> bool:
+    if tool.kind == "browser":
+        return args.get("action") == "screenshot"
+    return bool(tool.path_arg) or tool.target_path_fn is not None
 
 
 def _spec_matches_under(spec: str, path: PurePath, resolved_workdir: Path,
@@ -718,6 +787,10 @@ class CheckScope:
     is_lead: bool = True                # False 時為子代理：共用 Memory Store 一律唯讀
     memory_read_only: bool = False      # 未信任工作區與 -p 預設對記憶嚴格唯讀，除非顯式授權
     extra_read_roots: tuple[Path, ...] = ()   # 這個對話額外的唯讀輸出目錄（如無 trace 時的 ephemeral_root）
+    remote_workdir: str | None = None
+    remote_home: str | None = None
+    remote_repo_root: str | None = None
+    remote_platform: str | None = None
     # 這個範圍內已解析過的路徑。鍵是解析前的路徑文字，所以 PENNA_HOME、HOME 改了就會重新解析
     _resolved: dict[tuple[str, str], Path] = field(default_factory=dict, init=False, repr=False,
                                                    compare=False, hash=False)
@@ -727,6 +800,10 @@ class CheckScope:
         default_factory=dict, init=False, repr=False, compare=False, hash=False)
     _bash_outside: dict[str, tuple[str, ...]] = field(default_factory=dict, init=False, repr=False,
                                                       compare=False, hash=False)
+
+    @property
+    def is_remote(self) -> bool:
+        return self.remote_workdir is not None
 
     @property
     def never_asks(self) -> bool:
@@ -739,6 +816,40 @@ class CheckScope:
         if hit is None:
             hit = self._resolved[key] = path.resolve()
         return hit
+
+    def remote_target(self, tool: Tool, args: Mapping[str, object]) -> str | None:
+        """Resolve tool's path argument against remote_workdir using pure POSIX rules."""
+        if self.remote_workdir is None:
+            return None
+        if tool.kind == "browser":
+            if args.get("action") != "screenshot":
+                return None
+            raw = str(args.get("path") or ".penna/screenshots/screenshot.png")
+        elif tool.path_arg:
+            raw = str(args.get(tool.path_arg) or ".")
+        else:
+            return None
+        if validate_remote_posix_input(raw) is not None:
+            return None
+        try:
+            base = normalize_remote_posix(self.remote_workdir, raw, home=self.remote_home)
+        except ValueError:
+            return None
+        if tool.name == "Glob" or (tool.target_path_fn is not None and tool.path_arg == "path" and "pattern" in args):
+            pattern = str(args.get("pattern") or "")
+            if pattern and not pattern.startswith("/") and not re.match(r"^[A-Za-z]:", pattern):
+                if validate_remote_posix_input(pattern) is not None:
+                    return None
+                parts = [p for p in pattern.split("/") if p not in ("", ".")]
+                idx = 0
+                while idx < len(parts) - 1 and not _GLOB_CHARS.search(parts[idx]):
+                    idx += 1
+                if idx > 0:
+                    try:
+                        return normalize_remote_posix(base, "/".join(parts[:idx]), home=self.remote_home)
+                    except ValueError:
+                        return None
+        return base
 
     def target(self, tool: Tool, args: dict[str, Any]) -> Path | None:
         """Resolve and canonicalize tool's target path once per CheckScope."""
@@ -782,7 +893,14 @@ class CheckScope:
         """Cache workdir-relative outside-path checks within this single CheckScope."""
         hit = self._bash_outside.get(cmd)
         if hit is None:
-            hit = self._bash_outside[cmd] = tuple(bash_outside_paths(cmd, self.workdir, resolve=self.resolved))
+            if self.remote_workdir is not None:
+                hit = self._bash_outside[cmd] = tuple(
+                    bash_outside_posix_paths(cmd, self.remote_workdir, home=self.remote_home)
+                )
+            else:
+                hit = self._bash_outside[cmd] = tuple(
+                    bash_outside_paths(cmd, self.workdir, resolve=self.resolved)
+                )
         return hit
 
 
@@ -853,6 +971,9 @@ class PermissionEngine:
 
     def _match_call(self, at: CheckScope, rule: Rule, tool: Tool, args: dict[str, Any], segment: str | None = None) -> bool:
         if tool.kind == "browser" and rule.tool in ("Edit", "Write") and rule.spec is not None:
+            if at.remote_workdir is not None:
+                target = at.remote_target(tool, args)
+                return target is not None and _spec_matches_remote(rule.spec, target, at.remote_workdir, at.remote_home)
             path = self._target(at, tool, args)
             return path is not None and _spec_matches_under(rule.spec, path, at.resolved(at.workdir), at.resolved)
         if not self._rule_applies(rule, tool):
@@ -862,6 +983,9 @@ class PermissionEngine:
         if tool.kind == "bash":
             return segment is not None and _bash_spec_matches(rule.spec, segment)
         if tool.kind in ("read", "edit"):
+            if at.remote_workdir is not None:
+                target = at.remote_target(tool, args)
+                return target is not None and _spec_matches_remote(rule.spec, target, at.remote_workdir, at.remote_home)
             path = self._target(at, tool, args)
             return path is not None and _spec_matches_under(rule.spec, path, at.resolved(at.workdir), at.resolved)
         if tool.kind in ("web", "browser") and rule.spec.startswith("domain:"):
@@ -870,12 +994,14 @@ class PermissionEngine:
         return False
 
     def _plain_read_only(self, at: CheckScope, segment: str) -> bool:
-        return (is_read_only_bash(segment) and not at.bash_outside(segment)
+        return (is_read_only_bash(segment, is_windows=False if at.is_remote else None)
+                and not at.bash_outside(segment)
                 and not _bash_mentions_secret_env(segment))
 
     def _allows(self, at: CheckScope, rule: Rule, tool: Tool, args: dict[str, Any], segment: str) -> bool:
         return (self._match_call(at, rule, tool, args, segment)
-                and (tool.kind != "bash" or rule.spec is None or prefix_rule_covers(rule.spec, segment)))
+                and (tool.kind != "bash" or rule.spec is None
+                     or prefix_rule_covers(rule.spec, segment, is_windows=False if at.is_remote else None)))
 
     def read_deny_filter(self, at: CheckScope) -> Callable[[Path], bool] | None:
         rules = [r for r in self.deny if self._rule_applies(r, READ_PROBE)]
@@ -945,6 +1071,66 @@ class PermissionEngine:
 
         return denied
 
+    def read_deny_filter_remote(self, at: CheckScope) -> Callable[[str], bool] | None:
+        if at.remote_workdir is None:
+            return None
+        rules = [r for r in self.deny if self._rule_applies(r, READ_PROBE)]
+        if not rules:
+            return None
+        if any(r.spec is None for r in rules):
+            return lambda _path: True
+        norm_workdir = normalize_remote_posix("/", at.remote_workdir)
+        norm_home = normalize_remote_posix("/", at.remote_home) if at.remote_home is not None else None
+        abs_rules: list[re.Pattern[str]] = []
+        home_rules: list[re.Pattern[str]] = []
+        rel_rules: list[re.Pattern[str]] = []
+        for r in rules:
+            spec = r.spec
+            if spec is None:
+                continue
+            if spec.startswith("//"):
+                pat = spec[2:].lstrip("/")
+                abs_rules.append(_glob_to_regex(pat, case_insensitive=False))
+            elif spec.startswith("~/"):
+                if norm_home is not None:
+                    home_rules.append(_glob_to_regex(spec[2:], case_insensitive=False))
+            else:
+                pat = spec.lstrip("/").removeprefix("./")
+                if "/" not in pat:
+                    pat = "**/" + pat
+                rel_rules.append(_glob_to_regex(pat, case_insensitive=False))
+        if not abs_rules and not home_rules and not rel_rules:
+            return None
+
+        def denied(path_str: str) -> bool:
+            try:
+                target = normalize_remote_posix(norm_workdir, path_str, home=norm_home)
+            except ValueError:
+                return True
+            if rel_rules:
+                rel = _relative_posix_str(target, norm_workdir)
+                if rel is not None:
+                    rel_slash = rel + "/"
+                    for rx in rel_rules:
+                        if rx.match(rel) or rx.match(rel_slash):
+                            return True
+            if home_rules and norm_home is not None:
+                hrel = _relative_posix_str(target, norm_home)
+                if hrel is not None:
+                    hrel_slash = hrel + "/"
+                    for rx in home_rules:
+                        if rx.match(hrel) or rx.match(hrel_slash):
+                            return True
+            if abs_rules:
+                arel = target.lstrip("/")
+                arel_slash = arel + "/"
+                for rx in abs_rules:
+                    if rx.match(arel) or rx.match(arel_slash):
+                        return True
+            return False
+
+        return denied
+
     def hidden_from_model(self, tool: Tool) -> bool:
         return any(r.spec is None and self._rule_applies(r, tool) for r in self.deny)
 
@@ -967,6 +1153,24 @@ class PermissionEngine:
                         return r
             return None
         if kind in ("read", "edit"):
+            if at.remote_workdir is not None:
+                tname = tool.name
+                fallback_tool = "Read" if kind == "read" else "Edit"
+                target_posix: str | None = None
+                target_loaded = False
+                for r in rules:
+                    if r.tool != tname and r.tool != fallback_tool:
+                        continue
+                    if r.spec is None:
+                        return r
+                    if not target_loaded:
+                        target_posix = at.remote_target(tool, args)
+                        target_loaded = True
+                    if target_posix is None:
+                        continue
+                    if _spec_matches_remote(r.spec, target_posix, at.remote_workdir, at.remote_home):
+                        return r
+                return None
             tname = tool.name
             fallback_tool = "Read" if kind == "read" else "Edit"
             path: Path | None = None
@@ -1028,12 +1232,17 @@ class PermissionEngine:
         return at.target(tool, args)
 
     def _inside(self, at: CheckScope, tool: Tool, args: dict[str, Any]) -> bool:
+        if at.remote_workdir is not None:
+            if not _tool_expects_path(tool, args):
+                return True
+            target = at.remote_target(tool, args)
+            return target is not None and remote_is_relative_to(target, at.remote_workdir)
         p = self._target(at, tool, args)
         return p is None or p.is_relative_to(canonical_target(at.resolved(at.workdir)))
 
-    def _is_read_only_call(self, tool: Tool, args: dict[str, Any]) -> bool:
+    def _is_read_only_call(self, tool: Tool, args: dict[str, Any], *, is_remote: bool = False) -> bool:
         if tool.kind == "bash":
-            return is_read_only_bash(str(args.get("command", "")))
+            return is_read_only_bash(str(args.get("command", "")), is_windows=False if is_remote else None)
         return tool.is_read_only(args)
 
     def _read_source(self, tool: Tool, args: dict[str, Any]) -> dict[str, Any] | None:
@@ -1042,8 +1251,30 @@ class PermissionEngine:
         return {"file_path": str(args[tool.read_path_arg])}
 
     def _protected(self, at: CheckScope, tool: Tool, args: dict[str, Any]) -> bool:
+        if at.is_remote:
+            target = at.remote_target(tool, args)
+            return target is not None and self._protected_path_remote(at, target)
         path = self._target(at, tool, args)
         return path is not None and self._protected_path(at, path)
+
+    def _protected_path_remote(self, at: CheckScope, target_posix: str) -> bool:
+        if at.remote_workdir is not None:
+            rel = _relative_posix_str(target_posix, at.remote_workdir)
+            if rel is not None:
+                parts = [] if rel == "." else [p.lower() for p in rel.split("/") if p]
+                if _protected_parts(parts):
+                    return True
+        if at.remote_repo_root is not None and at.remote_repo_root != at.remote_workdir:
+            rel_repo = _relative_posix_str(target_posix, at.remote_repo_root)
+            if rel_repo is not None:
+                repo_parts = [] if rel_repo == "." else [p.lower() for p in rel_repo.split("/") if p]
+                if _protected_parts(repo_parts):
+                    return True
+        if at.remote_home is not None:
+            remote_cfg = posixpath.join(normalize_remote_posix("/", at.remote_home), USER_CONFIG_DIR_NAME)
+            if remote_is_relative_to(target_posix, remote_cfg):
+                return True
+        return False
 
     def _protected_path(self, at: CheckScope, path: Path) -> bool:
         config_dir = _user_config_dir_or_none()
@@ -1080,6 +1311,8 @@ class PermissionEngine:
 
     def _memory_decision(self, at: CheckScope, tool: Tool, args: dict[str, Any]) -> Decision | None:
         is_delete_memory = tool.name == "Write" and bool(args.get("delete"))
+        if at.is_remote:
+            return Decision("deny", "遠端模式不支援刪除本地記憶檔案", "memory") if is_delete_memory else None
         if not self.memory_stores:
             return Decision("deny", "自動記憶已關閉，無法刪除記憶檔案", "memory") if is_delete_memory else None
         if (tool.kind not in ("read", "edit")
@@ -1144,6 +1377,8 @@ class PermissionEngine:
         return Decision("allow", "自動記憶資料夾", "memory")
 
     def _reads_trace_output(self, at: CheckScope, tool: Tool, args: dict[str, Any]) -> bool:
+        if at.is_remote:
+            return False
         if tool.kind != "read" or not tool.path_arg or self._read_source(tool, args):
             return False
         if _search_args_have_parent_segment(args):
@@ -1158,20 +1393,42 @@ class PermissionEngine:
         if tool.kind == "bash":
             return _bash_mentions_secret_env(str(args.get("command", "")))
         if tool.kind == "read":
+            if at.is_remote:
+                target = at.remote_target(tool, args)
+                if target is None:
+                    return False
+                parts = [p.lower() for p in target.split("/") if p]
+                return is_remote_secret_env_name(posixpath.basename(target)) or _is_key_file(parts)
             path = self._target(at, tool, args)
             return path is not None and (is_secret_env_name(path.name)
                                          or _is_key_file([_norm_part(p) for p in path.parts]))
         return False
 
     def _has_write_target(self, at: CheckScope, tool: Tool, args: dict[str, Any]) -> bool:
-        return tool.kind == "edit" or (tool.kind == "browser" and self._target(at, tool, args) is not None)
+        if tool.kind == "edit":
+            return True
+        if tool.kind == "browser":
+            return (at.remote_target(tool, args) if at.is_remote else self._target(at, tool, args)) is not None
+        return False
+
+    def _has_target(self, at: CheckScope, tool: Tool, args: Mapping[str, object]) -> bool:
+        if at.is_remote:
+            return at.remote_target(tool, args) is not None
+        return self._target(at, tool, dict(args)) is not None
 
     def _guarded(self, at: CheckScope, tool: Tool, args: dict[str, Any]) -> bool:
-        return ((self._has_write_target(at, tool, args) and self._protected(at, tool, args))
-                or self._secret_env(at, tool, args)
-                or (tool.kind == "bash" and (_bash_touches_protected(str(args.get("command", "")))
-                                             or _bash_touches_config_dir(str(args.get("command", "")), at.workdir,
-                                                                         at.resolved))))
+        if self._has_write_target(at, tool, args) and self._protected(at, tool, args):
+            return True
+        if self._secret_env(at, tool, args):
+            return True
+        if tool.kind != "bash":
+            return False
+        cmd = str(args.get("command", ""))
+        if _bash_touches_protected(cmd):
+            return True
+        if at.is_remote:
+            return _bash_touches_remote_config_dir(cmd, at.remote_home)
+        return _bash_touches_config_dir(cmd, at.workdir, at.resolved)
 
     def _bash_file_deny(self, at: CheckScope, command: str) -> Decision | None:
         """Read、Edit、Write 的 deny 規則也約束 Bash（Q17）：認得的檔案指令（cat、head、tail、sed、tee 這類）的運算元，
@@ -1184,16 +1441,18 @@ class PermissionEngine:
         if not probes:
             return None
         checked: set[tuple[str, str]] = set()      # 同一個檔案在好幾段、好幾個運算元出現，只比對一次
+        is_windows = False if at.is_remote else None
         for view, redirects in _file_deny_views_tuple(command):
-            reads, writes = _file_targets_tuple(view, redirects)
+            reads, writes = _file_targets_tuple(view, redirects, is_windows=is_windows)
             for probe, rules in probes:
                 reading = probe is READ_PROBE
                 for path in reads if reading else writes:
                     if (probe.name, path) in checked:
                         continue
                     checked.add((probe.name, path))
+                    probe_path = path if at.is_remote else shell_drive_path(path)
                     try:
-                        rule = self._any(at, rules, probe, {"file_path": shell_drive_path(path)})   # Git Bash 的 /d/x 就是 D:/x
+                        rule = self._any(at, rules, probe, {"file_path": probe_path})   # Git Bash 的 /d/x 就是 D:/x
                     except (OSError, ValueError):    # 路徑文字不是合法路徑（含 NUL、Windows 不接受的字元）：略過這一個
                         continue
                     if rule is not None:
@@ -1228,7 +1487,7 @@ class PermissionEngine:
             # 問使用者就是要使用者回答：不詢問的範圍不放行。呼叫時才拒絕，工具清單不變，前綴快取留著
             return Decision("deny", "dontAsk 模式不詢問使用者，所以拒絕這次提問（denied because the session is in "
                                     "dontAsk mode）：自己決定，或把問題寫在最後的回覆裡", "mode")
-        plan_ok = self._is_read_only_call(tool, args) or tool.needs_user
+        plan_ok = self._is_read_only_call(tool, args, is_remote=at.is_remote) or tool.needs_user
         if at.mode == "plan" and not plan_ok:
             return Decision("deny", "plan 模式只允許唯讀操作；請先提出計畫，等使用者切換模式", "mode")
         if (unsandboxed := self._unsandboxed_decision(tool, args)) is not None:
@@ -1251,7 +1510,7 @@ class PermissionEngine:
             else:
                 allowed = self.allow
             if allowed and (r := self._all_allowed(at, allowed, tool, args)):
-                if (tool.kind == "browser" and self._target(at, tool, args) is not None
+                if (tool.kind == "browser" and self._has_write_target(at, tool, args)
                         and r.tool == tool.name and r.spec is not None and r.spec.startswith("domain:")):
                     if not self._inside(at, tool, args):
                         return Decision("ask", "修改工作區之外的檔案", "default")
@@ -1267,6 +1526,58 @@ class PermissionEngine:
             return Decision("allow", "bypassPermissions 模式", "mode")
         return None
 
+    def _bypass_still_asks_remote(self, at: CheckScope, tool: Tool, args: Mapping[str, object]) -> str | None:
+        if at.remote_workdir is None:
+            return None
+        wd = normalize_remote_posix("/", at.remote_workdir)
+        roots = [wd]
+        if at.remote_repo_root is not None:
+            repo_root = normalize_remote_posix("/", at.remote_repo_root)
+            if repo_root not in roots:
+                roots.append(repo_root)
+        controls: list[str] = []
+        for root in roots:
+            controls.extend((
+                normalize_remote_posix(root, f"{PROJECT_DIR_NAME}/settings.json"),
+                normalize_remote_posix(root, f"{PROJECT_DIR_NAME}/settings.local.json"),
+                normalize_remote_posix(root, f"{PROJECT_DIR_NAME}/mcp.json"),
+            ))
+        if at.remote_home is not None:
+            home_norm = normalize_remote_posix("/", at.remote_home)
+            controls.extend((
+                normalize_remote_posix(home_norm, f"{USER_CONFIG_DIR_NAME}/settings.json"),
+                normalize_remote_posix(home_norm, f"{USER_CONFIG_DIR_NAME}/.env"),
+                normalize_remote_posix(home_norm, f"{USER_CONFIG_DIR_NAME}/{TRUST_FILE_NAME}"),
+            ))
+        if self._has_write_target(at, tool, dict(args)):
+            target = at.remote_target(tool, args)
+            if target is None:
+                return "無法解析遠端目標路徑"
+            if target in controls:
+                return "修改 penna 的設定或信任檔"
+            if not remote_is_relative_to(target, wd) and any(
+                remote_is_relative_to(target, d) for d in _POSIX_SYSTEM_DIRS
+            ):
+                return f"修改關鍵系統路徑 {target}"
+            return None
+        if tool.kind != "bash":
+            return None
+        git_dirs = [normalize_remote_posix(r, ".git") for r in roots]
+        for view, redirects in _file_deny_views_tuple(str(args.get("command", ""))):
+            for word in _file_targets_tuple(view, redirects, is_windows=False)[1]:
+                path = _shell_write_path_remote(word, wd, at.remote_home)
+                if path is None:
+                    continue
+                if path in controls:
+                    return "Bash 指令修改 penna 的設定或信任檔"
+                if (
+                    any(remote_is_relative_to(c, path) for c in controls)
+                    or path in git_dirs
+                    or any(remote_is_relative_to(path, d) for d in _POSIX_SYSTEM_DIRS)
+                ):
+                    return f"Bash 指令刪改關鍵路徑 {path}"
+        return None
+
     def _bypass_still_asks(self, at: CheckScope, tool: Tool, args: dict[str, Any]) -> str | None:
         """bypassPermissions 也要問的寫入（B3）。使用者層記憶的寫入與刪除已在 _memory_decision 攔下詢問（不會走到這裡）；
         其餘受保護的路徑（.git、.env、專案層記憶）在 bypassPermissions 下照常放行。
@@ -1274,6 +1585,8 @@ class PermissionEngine:
           之後每個對話的 deny 規則和專案信任都跟著變
         - Bash 刪改關鍵路徑：控制檔所在的資料夾和它們的上層（工作區、家目錄、磁碟根目錄）、工作區的 .git、系統資料夾
         只看指令文字，盡力而為（同 _bash_file_deny）。"""
+        if at.is_remote:
+            return self._bypass_still_asks_remote(at, tool, args)
         controls = [
             at.resolved(f)
             for f in (
@@ -1343,6 +1656,34 @@ class PermissionEngine:
 
     def _classifier_facts(self, at: CheckScope, tool: Tool, args: dict[str, Any]) -> ClassifierFacts:
         from penna.model.classifier import ClassifierFacts
+
+        if at.remote_workdir is not None:
+            cwd_str = normalize_remote_posix("/", at.remote_workdir)
+            ws_root = (
+                normalize_remote_posix("/", at.remote_repo_root)
+                if at.remote_repo_root is not None
+                else cwd_str
+            )
+            remote_inside: bool | None
+            if tool.kind == "read" or self._has_write_target(at, tool, args):
+                remote_target = at.remote_target(tool, args)
+                if remote_target is None:
+                    remote_inside = False if _tool_expects_path(tool, args) else None
+                else:
+                    remote_inside = remote_is_relative_to(remote_target, cwd_str)
+                    if tool.kind == "edit" and (source := self._read_source(tool, args)) is not None:
+                        remote_inside = remote_inside and self._inside(at, READ_PROBE, source)
+            elif tool.kind == "bash":
+                remote_inside = not bool(at.bash_outside(str(args.get("command", ""))))
+            else:
+                remote_inside = None
+            return ClassifierFacts(
+                os_name=at.remote_platform or "linux",
+                cwd=cwd_str,
+                workspace_root=ws_root,
+                inside_workspace=remote_inside,
+                tool_kind=tool.kind,
+            )
 
         cwd = at.resolved(at.workdir)
         workspace_root = self._guard_root_resolved(at)
@@ -1417,7 +1758,7 @@ class PermissionEngine:
                     f"auto 模式：硬沙盒隔離（{self.sandbox_status.backend.value}）內工作區指令",
                     "sandbox",
                 )
-            if not is_read_only_bash(cmd):
+            if not is_read_only_bash(cmd, is_windows=False if at.is_remote else None):
                 return Decision("ask", "執行可能修改系統的指令", "default")
             outside = at.bash_outside(cmd)
             if outside:
@@ -1433,13 +1774,13 @@ class PermissionEngine:
                 return Decision("ask", PROTECTED_REASON, "default")
             if at.mode == "acceptEdits":
                 return Decision("allow", "acceptEdits 模式", "mode")
-            if at.mode == "auto" and self._target(at, tool, args) is not None and not self._guarded(at, tool, args):
+            if at.mode == "auto" and self._has_target(at, tool, args) and not self._guarded(at, tool, args):
                 return Decision("allow", "auto 模式：工作區內一般檔案寫入", "mode")
             return Decision("ask", "修改檔案", "default")
         if tool.kind == "web":
             return Decision("ask", f"連線到 {self._host(tool, args) or '外部網址'}", "default")
         if tool.kind == "browser":
-            if self._target(at, tool, args) is not None:
+            if self._has_write_target(at, tool, args):
                 if not self._inside(at, tool, args):
                     return Decision("ask", "修改工作區之外的檔案", "default")
                 if self._protected(at, tool, args):
@@ -1457,9 +1798,26 @@ class PermissionEngine:
         host = self._host(tool, args)
         if not host:
             return []
-        if tool.kind == "browser" and self._target(at, tool, args) is not None and not self._inside(at, tool, args):
+        if tool.kind == "browser" and self._has_write_target(at, tool, args) and not self._inside(at, tool, args):
             return []
         return [Rule(tool.name, f"domain:{host}")]
+
+    def _outside_read_rules(self, at: CheckScope, tool: Tool, args: Mapping[str, object]) -> list[Rule]:
+        if at.is_remote:
+            target = at.remote_target(tool, args)
+            if target is None:
+                return []
+            raw = str(args.get(tool.path_arg) or "") if tool.path_arg else ""
+            folder = target if (target == "/" or raw.endswith("/")) else (posixpath.dirname(target) or "/")
+        else:
+            p = self._target(at, tool, dict(args))
+            if p is None:
+                return []
+            folder = (p if p.is_dir() else p.parent).as_posix()
+        if folder.startswith("//"):
+            return []  # UNC 網路路徑：沒有規則寫法能放行它，寧可不給提示
+        prefix = "//" if folder == "/" else ("/" if folder.startswith("/") else "//")
+        return [Rule(tool.name, prefix + folder.rstrip("/") + "/**")]
 
     def suggest_rules(self, at: CheckScope, tool: Tool, args: dict[str, Any]) -> list[Rule]:
         if self._guarded(at, tool, args):
@@ -1499,7 +1857,7 @@ class PermissionEngine:
                 rule = Rule(tool.name, exact_rule_spec(seg))
                 if not runs_other_commands(cmd) and not exact_only(cmd) and (n >= 2 or (k and n == k)):
                     spec = " ".join(words[:start + n]) + ":*"
-                    if _bash_spec_matches(spec, seg) and prefix_rule_covers(spec, seg):
+                    if _bash_spec_matches(spec, seg) and prefix_rule_covers(spec, seg, is_windows=False if at.is_remote else None):
                         rule = Rule(tool.name, spec)
                 if rule not in rules:
                     rules.append(rule)
@@ -1515,12 +1873,7 @@ class PermissionEngine:
             return []
         if tool.kind == "read" and not self._inside(at, tool, args):
             # 工作區外的讀取：只放行那個資料夾，不給整個 Read（那會放行到處的讀取）
-            p = self._target(at, tool, args)
-            assert p is not None
-            folder = (p if p.is_dir() else p.parent).as_posix()
-            if folder.startswith("//"):
-                return []  # UNC 網路路徑：沒有規則寫法能放行它，寧可不給提示
-            return [Rule(tool.name, ("/" if folder.startswith("/") else "//") + folder.rstrip("/") + "/**")]
+            return self._outside_read_rules(at, tool, args)
         return [Rule(tool.name)]
 
     def persists(self, tool: Tool) -> bool:
@@ -1552,6 +1905,27 @@ def _resolved_system_dirs(system_root: str) -> tuple[Path, ...]:
 
 def _system_dirs(at: CheckScope) -> tuple[Path, ...]:
     return _resolved_system_dirs(env_raw("SystemRoot"))
+
+
+def _shell_write_path_remote(word: str, workdir: str, home: str | None) -> str | None:
+    text = word
+    if home is not None:
+        norm_home = normalize_remote_posix("/", home)
+        text = _HOME_VARS.sub(lambda _: norm_home, text)
+        if text == "~" or text.startswith("~/"):
+            text = norm_home + text[1:]
+    elif text == "~" or text.startswith("~/") or _HOME_VARS.match(text):
+        return None
+    pieces = text.split("/")
+    while len(pieces) > 1 and (_GLOB_CHARS.search(pieces[-1]) or pieces[-1] in ("", ".")):
+        pieces.pop()
+    text = "/".join(pieces) or ("/" if word.startswith("/") else ".")
+    if "$" in text or "%" in text:
+        return None
+    try:
+        return normalize_remote_posix(workdir, text, home=home)
+    except ValueError:
+        return None
 
 
 def _shell_write_path(at: CheckScope, word: str, workdir: Path) -> Path | None:

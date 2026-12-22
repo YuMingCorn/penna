@@ -16,6 +16,7 @@ from penna.config.primitives import (
 )
 from penna.context.settings import RiskItem, clean_detail, load_settings
 from penna.utils.file_lock import file_lock
+from penna.utils.remote import canonicalize_remote_uri, is_remote_uri
 from penna.utils.temp_files import sibling_temp
 
 TRUST_SCHEMA_VERSION = 1
@@ -44,6 +45,8 @@ class Trust(str, Enum):
 
 
 def normalize_dir(path: Path | str) -> str:
+    if isinstance(path, str) and is_remote_uri(path):
+        return canonicalize_remote_uri(path)
     resolved = str(Path(path).expanduser().resolve())
     return os.path.normcase(resolved).replace("\\", "/")
 
@@ -271,6 +274,8 @@ class TrustStore:
         return [x for x in data["trusted"] if isinstance(x, str) and x.strip()]
 
     def is_trusted(self, workdir: Path | str, *, home: Path | None = None) -> bool:
+        if isinstance(workdir, str) and is_remote_uri(workdir):
+            return canonicalize_remote_uri(workdir) in self._trusted
         norm = normalize_dir(workdir)
         if norm in self._trusted:
             return True

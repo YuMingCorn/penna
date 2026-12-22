@@ -124,7 +124,7 @@ def platform_name() -> str:
         return platform.system().lower()
 
 
-def shell_guidance(shell: Shell) -> str:
+def shell_guidance(shell: Shell, *, target_platform: str | None = None) -> str:
     if shell.kind == "powershell" and shell.is_pwsh7:
         return ("The Bash tool actually runs PowerShell 7 (pwsh), not bash." + _PS_COMMON +
                 "\n- Chain commands with ; or && / || (supported in PowerShell 7).")
@@ -137,7 +137,8 @@ def shell_guidance(shell: Shell) -> str:
                 "- Use cmd syntax: dir, type, del, rmdir /s /q, mkdir, copy, move, set NAME=value, %NAME%.\n"
                 "- Chain with & (always) or && (on success). ; is NOT a separator in cmd.\n"
                 "- Do not use bash heredocs; write files with the Write tool.")
-    if shell.kind == "bash" and sys.platform == "win32":
+    is_win32 = (target_platform == "win32") if target_platform is not None else (sys.platform == "win32")
+    if shell.kind == "bash" and is_win32:
         return ("The Bash tool runs Git Bash on Windows.\n"
                 "- Use forward slashes; drive C: is /c/ (e.g. /c/Users/me). Windows programs may need winpty for interactive use; avoid interactive commands.\n"
                 "- Linux-only commands (apt, systemctl, sudo) do not exist here.")
@@ -166,24 +167,48 @@ def system_reminder(mode: str, *, today: str | None = None) -> str:
 
 def system_blocks(workdir: Path, mode: str, extra: str = "", shell: Shell | None = None,
                   language: str | None = None, *, context_tokens: int = 0, home: Path | None = None,
-                  lean: bool = False) -> list[Block]:
+                  lean: bool = False,
+                  remote_target: str | None = None,
+                  remote_workdir: str | None = None,
+                  remote_platform: str | None = None,
+                  remote_is_git_repo: bool | None = None) -> list[Block]:
     return [
-        *static_system_blocks(workdir, extra, shell, language, context_tokens=context_tokens, home=home, lean=lean),
+        *static_system_blocks(
+            workdir, extra, shell, language, context_tokens=context_tokens, home=home, lean=lean,
+            remote_target=remote_target, remote_workdir=remote_workdir,
+            remote_platform=remote_platform, remote_is_git_repo=remote_is_git_repo,
+        ),
         *mode_blocks(mode),
     ]
 
 
 def static_system_blocks(workdir: Path, extra: str = "", shell: Shell | None = None,
                          language: str | None = None, *, context_tokens: int = 0,
-                         home: Path | None = None, lean: bool = False) -> list[Block]:
+                         home: Path | None = None, lean: bool = False,
+                         remote_target: str | None = None,
+                         remote_workdir: str | None = None,
+                         remote_platform: str | None = None,
+                         remote_is_git_repo: bool | None = None) -> list[Block]:
     shell = shell or current_shell()
     language = DEFAULT_LANGUAGE if language is None else language
     base_text = BASE_LEAN if (lean or 0 < context_tokens <= SMALL_WINDOW_PROMPT_THRESHOLD) else BASE
-    env = (f"<env>\nWorking directory: {workdir}\nIs git repo: {(Path(workdir) / '.git').exists()}\n"
-           f"Platform: {platform_name()}\nShell for the Bash tool: {shell.label}\n"
-           "Penna skills: .penna/skills/<name>/SKILL.md (project) or "
-           "~/.penna/skills/<name>/SKILL.md (personal); do not use .claude/ unless asked.\n</env>")
-    guide = shell_guidance(shell)
+    if remote_target is not None:
+        env = (
+            f"<env>\nRemote target: {remote_target}\n"
+            f"Working directory: {remote_workdir or workdir}\n"
+            f"Is git repo: {bool(remote_is_git_repo)}\n"
+            f"Platform: {remote_platform or 'posix'}\n"
+            f"Shell for the Bash tool: {shell.label}\n"
+            "Penna skills: .penna/skills/<name>/SKILL.md (project) or "
+            "~/.penna/skills/<name>/SKILL.md (personal); do not use .claude/ unless asked.\n</env>"
+        )
+        guide = shell_guidance(shell, target_platform=remote_platform or "linux")
+    else:
+        env = (f"<env>\nWorking directory: {workdir}\nIs git repo: {(Path(workdir) / '.git').exists()}\n"
+               f"Platform: {platform_name()}\nShell for the Bash tool: {shell.label}\n"
+               "Penna skills: .penna/skills/<name>/SKILL.md (project) or "
+               "~/.penna/skills/<name>/SKILL.md (personal); do not use .claude/ unless asked.\n</env>")
+        guide = shell_guidance(shell)
 
     # Order strictly static-first, dynamic-last so cross-workdir prefixes stay cacheable.
     blocks = [Block("BASE 核心指令", base_text)]

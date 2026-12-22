@@ -92,12 +92,17 @@ class RewindResult:
 
 
 class CheckpointManager:
-    def __init__(self, workdir: Path, git: str = "git"):
-        self.workdir = Path(workdir).resolve()
+    def __init__(self, workdir: Path, git: str = "git", *, disabled_reason: str = "") -> None:
+        self._disabled_reason = disabled_reason
+        self.workdir = workdir if disabled_reason else Path(workdir).resolve()
         self.git_cmd = git
         self._checkpoints: list[Checkpoint] = []
         self._next_id: int = 1
         self._last_error = ""       # 最近一次失敗的 git 指令的第一行錯誤訊息；成功的指令把它清空
+
+    @property
+    def disabled_reason(self) -> str:
+        return self._disabled_reason
 
     def _git(
         self,
@@ -140,10 +145,14 @@ class CheckpointManager:
         return gdir.resolve() if gdir.is_absolute() else (toplevel / gdir).resolve()
 
     def is_git(self) -> bool:
+        if self._disabled_reason:
+            return False
         return self._toplevel() is not None
 
     def snapshot(self, label: str = "", turn: int = 0, *, undo: bool = False,
                  msg_index: int | None = None, epoch: int = 0) -> Checkpoint | None:
+        if self._disabled_reason:
+            return None
         toplevel = self._toplevel()
         if toplevel is None:
             return None
@@ -205,6 +214,8 @@ class CheckpointManager:
                 undo_turn: int = 0) -> RewindResult:
         """把工作區還原到快照（None＝最新一個）。給了 undo_label 就先把目前的工作區存成新快照（result.undo），
         那個快照存不下來就不還原。找不到快照、不是 git repo、git 失敗是三種不同的結果（result.problem）。"""
+        if self._disabled_reason:
+            return RewindResult(problem=NOT_GIT, detail=self._disabled_reason)
         target: Checkpoint | None
         if not self._checkpoints:
             target = None
@@ -245,4 +256,6 @@ class CheckpointManager:
         return RewindResult(checkpoint=target, undo=undo)
 
     def list(self) -> list[Checkpoint]:
+        if self._disabled_reason:
+            return []
         return list(self._checkpoints)
