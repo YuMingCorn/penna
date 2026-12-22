@@ -231,7 +231,8 @@ def test_tui_plugins_panel_4_tab_navigation_and_esc_close(tmp_path: Path, tab_ke
             if tab_key != "1":
                 # First Esc steps back to Installed tab, second Esc closes panel
                 term.send(ESC)
-                term.wait_for("navpack", 10)
+                term.wait_for("[1 Installed]", 10)
+                term.wait_stable(0.1)
                 term.send(ESC)
             else:
                 term.send(ESC)
