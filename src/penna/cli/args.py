@@ -17,7 +17,7 @@ _MAX_FLAG_ECHO_CHARS = 80
 
 
 _GLOBAL_VALUE_FLAGS = frozenset({
-    "--workdir", "--mode", "--base-url", "--model", "--effort",
+    "--workdir", "--ssh", "--mode", "--base-url", "--model", "--effort",
     "--api-key", "--resume", "--output-format", "--output-schema", "-p", "--print",
 })
 
@@ -28,27 +28,57 @@ def truncate_flag_value(value: str, limit: int = _MAX_FLAG_ECHO_CHARS) -> str:
     return value[: max(1, limit - 3)] + "..."
 
 
-def validate_base_url(raw: str) -> str:
-    from urllib.parse import urlsplit
+def _valid_base_url_host(host: str) -> bool:
+    import ipaddress
+    import re
 
-    from penna.context.config import normalize_base_url
+    if not host:
+        return False
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        pass
+    label_rx = re.compile(r"^[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?$")
+    trimmed = host[:-1] if host.endswith(".") and len(host) > 1 else host
+    labels = trimmed.split(".")
+    if any(not lbl for lbl in labels):
+        return False
+    for lbl in labels:
+        try:
+            ascii_lbl = lbl.encode("idna").decode("ascii")
+        except UnicodeError:
+            return False
+        if not label_rx.fullmatch(ascii_lbl):
+            return False
+    return True
+
+
+def validate_base_url(raw: str) -> str:
+    import re
+    from urllib.parse import urlsplit, urlunsplit
 
     cleaned = str(raw or "").strip()
-    if not cleaned or any(ch in cleaned for ch in ("\r", "\n", "\x00")) or any(ch.isspace() for ch in cleaned):
+    if not cleaned or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in cleaned):
         raise ValueError("無效的 base_url：不可為空或包含空白、換行或 NUL 字元")
     if "://" in cleaned:
         parts = urlsplit(cleaned)
         if parts.scheme.lower() not in ("http", "https"):
             raise ValueError(f"無效的 base_url {truncate_flag_value(cleaned)!r}：僅支援 http:// 或 https://")
     else:
+        if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:(?!\d+(?:/|$))", cleaned):
+            raise ValueError(f"無效的 base_url {truncate_flag_value(cleaned)!r}：僅支援 http:// 或 https://")
         parts = urlsplit(f"http://{cleaned}")
     try:
-        _ = parts.port
+        port = parts.port
     except ValueError:
         raise ValueError(f"無效的 base_url {truncate_flag_value(cleaned)!r}：通訊埠或主機格式不正確") from None
-    if not parts.hostname:
+    if port is not None and port < 1:
+        raise ValueError(f"base_url 埠號無效：{truncate_flag_value(cleaned)!r}")
+    if not _valid_base_url_host(parts.hostname or ""):
         raise ValueError(f"無效的 base_url {truncate_flag_value(cleaned)!r}：缺少有效的主機名稱")
-    normalized = normalize_base_url(cleaned)
+    path = parts.path.rstrip("/") or "/v1"
+    normalized = urlunsplit(parts._replace(path=path)).rstrip("/")
     norm_parts = urlsplit(normalized)
     if norm_parts.scheme.lower() not in ("http", "https") or not norm_parts.hostname:
         raise ValueError(f"無效的 base_url {truncate_flag_value(cleaned)!r}：僅支援 http:// 或 https://")
@@ -180,8 +210,24 @@ def validate_cli_args(args: argparse.Namespace) -> tuple[int, str, str] | None:
         or getattr(args, "resume", None) is not None
     ):
         return 2, "--init / setup 不能與 -p、--continue 或 --resume 同時使用。", "invalid_input"
+    raw_ssh = getattr(args, "ssh", None)
     raw_wd = getattr(args, "workdir", None)
-    if raw_wd is not None:
+    if raw_ssh is not None:
+        if getattr(args, "init", False):
+            return 2, "--init / setup 不能與 --ssh 同時使用。", "invalid_args"
+        wd_override: str | None = None
+        if raw_wd is not None:
+            raw_wd_s = str(raw_wd)
+            if not raw_wd_s.strip() or "\x00" in raw_wd_s:
+                return 2, "工作目錄（--workdir）不可為空或包含無效字元。", "invalid_args"
+            wd_override = raw_wd_s
+        from penna.utils.remote import parse_ssh_target
+
+        try:
+            parse_ssh_target(str(raw_ssh), workdir_override=wd_override)
+        except ValueError as exc:
+            return 2, f"無效的 --ssh 目標：{exc}", "invalid_args"
+    elif raw_wd is not None:
         raw_wd_s = str(raw_wd)
         if not raw_wd_s.strip() or "\x00" in raw_wd_s:
             return 2, "工作目錄（--workdir）不可為空或包含無效字元。", "invalid_input"
@@ -222,6 +268,7 @@ def default_args(*, trust: bool = False) -> argparse.Namespace:
             output_format="text",
             output_schema=None,
             workdir=None,
+            ssh=None,
             mode=None,
             base_url=None,
             model=None,
@@ -265,6 +312,11 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--output-schema", metavar="FILE",
                    help="-p 的結構化輸出 JSON Schema 檔案路徑（必須是 JSON 物件）；驗證並輸出符合 schema 的 JSON")
     p.add_argument("--workdir", help="工作目錄（預設：目前目錄）")
+    p.add_argument(
+        "--ssh",
+        metavar="TARGET",
+        help="連線遠端 SSH POSIX 工作區（[user@]host[:/path] 或 ssh://[user@]host[:port][/path]）",
+    )
     p.add_argument("--mode", choices=list(MODES) + list(MODE_ALIASES))
     p.add_argument("--base-url")
     p.add_argument("--model")

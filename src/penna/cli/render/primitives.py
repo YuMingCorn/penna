@@ -56,6 +56,10 @@ _DIAGNOSTIC_WARNING_TOKENS = (
     "timeout",
     "error",
     "circuit",
+    "ssh",
+    "reconnect",
+    "重連",
+    "斷線",
 )
 
 

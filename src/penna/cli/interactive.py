@@ -379,6 +379,7 @@ def build_status_line(
             bits = [Text("處理中", style="cyan")]
         elif active_agents > 0 or running_shells > 0:
             bits = [Text("背景執行中", style="cyan")]
+    remote = getattr(agent.services, "remote", None)
     return status_line(
         console,
         task_bits=bits,
@@ -394,6 +395,7 @@ def build_status_line(
         activities=running_activities,
         panel_rows=len(non_main),
         activity_tags=transient_tags,
+        remote=remote.target.status_badge() if remote is not None else None,
         reserved_cells=screen.status_reserved_cells if screen is not None else 0,
     )
 
@@ -921,13 +923,15 @@ def build_session_renderer(
         comp = agent.effective_compaction()
         return comp.clear_at, comp.summarize_at
 
+    is_remote = getattr(agent.services, "remote", None) is not None
     renderer = renderer_cls(
         console,
         window=lambda: effective_window(agent, cfg),
         context_fn=lambda: context_estimate(agent),
         thresholds_fn=compaction_thresholds,
         ui_store=screen.ui.store if screen is not None else None,
-        workdir=cfg.workdir,
+        workdir=None if is_remote else cfg.workdir,
+        is_remote=is_remote,
         show_turn_telemetry=cfg.show_turn_telemetry,
         thinking_display=cfg.thinking_display,
     )
@@ -953,11 +957,18 @@ def create_session_router(
     screen: Any = None,
     interrupter: RequestInterrupter | None = None,
 ) -> Any:
+    is_remote = getattr(agent.services, "remote", None) is not None
+    read_denied = (
+        None
+        if is_remote
+        else (lambda: agent.services.permissions.read_deny_filter(agent.check_scope()))
+    )
     router = router_cls(
         console,
         commands=all_slash_commands(agent.services.project),
         workdir=agent.scope.workdir,
-        read_denied=lambda: agent.services.permissions.read_deny_filter(agent.check_scope()),
+        read_denied=read_denied,
+        is_remote=is_remote,
     )
     if screen is not None and interrupter is not None:
         router.attach_screen(screen)
@@ -989,14 +1000,16 @@ def wire_interactive_session(
     router.on_notice = renderer.note
     renderer.draw_status_elsewhere = router.take_status
     router.on_status_flush = renderer.print_status
-    can_use_tool = make_permission_prompt_fn(console, renderer, router, prompt_lock, workdir=cfg.workdir)
+    is_remote = getattr(agent.services, "remote", None) is not None
+    preview_workdir = None if is_remote else cfg.workdir
+    can_use_tool = make_permission_prompt_fn(console, renderer, router, prompt_lock, workdir=preview_workdir)
     bg_can_use_tool = make_permission_prompt_fn(
         console,
         renderer,
         router,
         prompt_lock,
         interrupt_on_cancel=False,
-        workdir=cfg.workdir,
+        workdir=preview_workdir,
         defer_when_drafting=True,
     )
     agent.services.permission_queue.set_handler(make_bg_handler_fn(bg_can_use_tool))
@@ -1038,6 +1051,9 @@ def prepare_startup_memory(
     *,
     schedule_consolidation_fn: Callable[..., Any],
 ) -> asyncio.Task[Any] | None:
+    if getattr(agent.services, "remote", None) is not None:
+        agent.reconfigure(memory_extraction=False, memory_read_only=True)
+        return None
     enabled = bool(cfg.auto_memory and cfg.memory_extraction and not cfg.restrict_project)
     agent.reconfigure(
         memory_extraction=enabled,
@@ -1077,6 +1093,7 @@ def print_startup_banner(
         attach_ui_callbacks()
     sandbox_status = getattr(agent.services, "sandbox_status", None)
     sandbox_label = sandbox_status.label() if sandbox_status is not None else ""
+    remote = getattr(agent.services, "remote", None)
     print_welcome(
         console,
         version=version,
@@ -1084,14 +1101,15 @@ def print_startup_banner(
         base_url=getattr(active_lead, "base_url", "") if active_lead is not None else "",
         context_tokens=effective_window(agent, cfg) if pool.is_configured else 0,
         context_source=fact.label if fact else "",
-        workdir=str(agent.scope.workdir),
+        workdir=remote.cwd if remote is not None else str(agent.scope.workdir),
         mode=agent.config.mode,
         session_id=agent.scope.session.id,
         resumed_messages=len(agent.scope.session.messages),
-        shell=current_shell().label,
+        shell=remote.shell_label if remote is not None else current_shell().label,
         model_configured=pool.is_configured,
         restricted=bool(cfg.restrict_project),
         sandbox=sandbox_label,
+        remote=remote.target.display_label() if remote is not None else "",
     )
     project = agent.services.project
     plugin_packs = project.plugin_discovery.packs if project.plugin_discovery is not None else ()

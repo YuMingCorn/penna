@@ -106,14 +106,36 @@ def reload_agent_defs(app: App, project: Any) -> None:
     else:
         services.agent_defs = defs
 
+REMOTE_PROJECT_SETTINGS_DISABLED_MSG = (
+    "遠端 SSH 工作階段在 v1 不支援 project / local 範圍設定"
+    "（project settings are disabled on remote SSH targets in v1）；請改用 --scope user。"
+)
+
+
+def is_remote_app(app: App) -> bool:
+    """Return True when the active session is attached to a remote SSH workspace."""
+    agent = getattr(app, "agent", None)
+    if agent is None:
+        return False
+    if bool(getattr(agent, "is_remote", False)):
+        return True
+    return getattr(getattr(agent, "services", None), "remote", None) is not None
+
+
 def settings_reload_inputs(project: Any) -> tuple[tuple[Path, ...], tuple[str, ...], tuple[str, ...]] | None:
     """設定檔目前的 skillPaths / pluginPaths / disabledPlugins。設定檔無法讀取時回 None：沿用原設定。"""
     workdir = getattr(project, "workdir", None)
     if workdir is None:
         return None
     try:
+        is_remote = getattr(project, "remote_workdir", None) is not None
         trusted = bool(getattr(project, "trusted", True))
-        settings = load_settings(workdir, getattr(project, "home", None), restrict_project=not trusted)
+        settings = load_settings(
+            workdir,
+            getattr(project, "home", None),
+            restrict_project=True if is_remote else not trusted,
+            include_project=not is_remote,
+        )
     except (OSError, ValueError):
         return None
     if settings.unreadable:
@@ -483,5 +505,10 @@ def effective_sources(app: App) -> dict[str, Resolved]:
     """Effective Source and Shadowed Values of every setting, from the sources captured at startup plus the settings
     files as they are now (so a just-written value shows up)."""
     inputs = getattr(app.cfg, "source_inputs", None) or SourceInputs()
-    settings = load_settings(app.agent.scope.workdir, restrict_project=bool(getattr(app.cfg, "restrict_project", False)))
+    remote = is_remote_app(app)
+    settings = load_settings(
+        app.agent.scope.workdir,
+        restrict_project=True if remote else bool(getattr(app.cfg, "restrict_project", False)),
+        include_project=not remote,
+    )
     return resolve_config_settings(inputs, settings.layers, settings.generated_settings())

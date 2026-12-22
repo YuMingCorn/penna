@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,7 +18,9 @@ from penna.cli.args import (
 )
 from penna.cli.bootstrap import BootstrapState
 from penna.cli.term import restore_windows_console, setup_windows_console
-from penna.config.primitives import env_raw, env_str
+from penna.config.defaults import set_constant_overrides
+from penna.config.modes import normalize_mode
+from penna.config.primitives import env_raw, env_str, user_config_dir
 
 if TYPE_CHECKING:
     import argparse
@@ -33,9 +35,14 @@ if TYPE_CHECKING:
     from penna.cli.render import (
         Renderer,
     )
-    from penna.context.config import Config, LoadedEnv
+    from penna.context.config import ChildEnv, Config, LoadedEnv
+    from penna.context.project import InstructionFile
+    from penna.context.settings import Settings
+    from penna.permission.engine import PermissionEngine
     from penna.permission.trust import TrustDecision
     from penna.runtime.agent.agent import Agent
+    from penna.sandbox.sandbox import SandboxPolicy, SandboxStatus
+    from penna.tools.remote import RemoteWorkspace
     from penna.utils import events as ev
 
 
@@ -55,6 +62,7 @@ _LAZY_IMPORTS: dict[str, tuple[str, str | None]] = {
     "load_env": ("penna.context.config", "load_env"),
     "load_settings": ("penna.context.settings", "load_settings"),
     "ensure_workspace_trust": ("penna.cli.trust_gate", "ensure_workspace_trust"),
+    "ensure_remote_workspace_trust": ("penna.cli.trust_gate", "ensure_remote_workspace_trust"),
     "ev": ("penna.utils.events", None),
     "redact": ("penna.utils.redact", "redact"),
     "ALIASES": ("penna.cli.commands", "ALIASES"),
@@ -115,10 +123,32 @@ def _print_errors(console: Console, errors, label: str = "設定檔讀取失敗"
         console.print(text_cls(f"{label}：{err}", style="red"), soft_wrap=True)
 
 
+async def connect_remote_target(args: argparse.Namespace) -> tuple[RemoteWorkspace, list[InstructionFile]]:
+    """Connect the single-pipe SSH worker and read non-executable remote instruction files."""
+    from pathlib import PurePosixPath
+
+    from penna.context.project import InstructionFile
+    from penna.tools.remote import RemoteError, RemoteWorkspace
+    from penna.utils.remote import parse_ssh_target
+
+    target = parse_ssh_target(str(args.ssh), workdir_override=getattr(args, "workdir", None))
+    remote = RemoteWorkspace(target)
+    try:
+        await remote.connect()
+        raw_instructions = await remote.read_instruction_files()
+    except (RemoteError, ValueError, OSError):
+        await remote.aclose()
+        raise
+    instructions = [
+        InstructionFile(path=PurePosixPath(posix_path), text=text)
+        for posix_path, text in raw_instructions
+    ]
+    return remote, instructions
+
+
 def _sync_user_file(console: Console, loaded: Any) -> None:
     """Create or update the complete User file (~/.penna/settings.json) and its baseline before settings are read.
     Never stops startup: a failure is printed and the file is read as it is."""
-    from penna.context.config import user_config_dir
     from penna.context.user_file import sync_user_file
 
     text_cls = _attr("Text")
@@ -189,10 +219,15 @@ async def _start_sandbox_proxy(agent: Agent) -> Any:
     return proxy
 
 
-def _load_config_and_settings(args: argparse.Namespace, console: Console, *, resolve_node: bool = True,
-                               sync_user: bool = True, loaded_env: LoadedEnv | None = None):
-    from penna.config.defaults import set_constant_overrides
-    from penna.config.modes import normalize_mode
+def _load_config_and_settings(
+    args: argparse.Namespace,
+    console: Console,
+    *,
+    resolve_node: bool = True,
+    sync_user: bool = True,
+    loaded_env: LoadedEnv | None = None,
+    remote: RemoteWorkspace | None = None,
+):
     from penna.config.sources import describe, hidden_by_environment
     from penna.context.config import (
         LOCAL_PROVIDER,
@@ -204,16 +239,18 @@ def _load_config_and_settings(args: argparse.Namespace, console: Console, *, res
         explicit_profile_fields,
         flags_from_args,
         resolve_config_settings,
+        user_project_dir,
     )
     from penna.model.dialect import parse_engine
 
     restricted = bool(getattr(args, "restricted", False))
+    is_remote = remote is not None
     child_env = ChildEnv()
     if loaded_env is not None:
         loaded = loaded_env
     else:
         load_env_fn = _attr("load_env")
-        if restricted:
+        if restricted or is_remote:
             from penna.permission.trust import without_project_dotenv
 
             with without_project_dotenv():
@@ -226,10 +263,17 @@ def _load_config_and_settings(args: argparse.Namespace, console: Console, *, res
                       soft_wrap=True)
     child_env.dotenv_names |= loaded.names | set(getattr(args, "dotenv_names", ()))
     project_env_names = loaded.project_dotenv_names | frozenset(getattr(args, "dotenv_project_names", ()))
-    workdir = Path(args.workdir).expanduser().resolve() if args.workdir else env_workdir()
+    if remote is not None:
+        workdir = user_project_dir(remote.canonical_uri)
+        workdir.mkdir(parents=True, exist_ok=True)
+    else:
+        workdir = Path(args.workdir).expanduser().resolve() if args.workdir else env_workdir()
     if sync_user:
         _sync_user_file(console, loaded)
-    settings = _attr("load_settings")(workdir, restrict_project=restricted)
+    if is_remote:
+        settings = _attr("load_settings")(workdir, restrict_project=True, include_project=False)
+    else:
+        settings = _attr("load_settings")(workdir, restrict_project=restricted)
     set_constant_overrides(settings.constants)      # 設定值的預設值要看得到覆寫，所以放在解析之前
     inputs = collect_sources(loaded, child_env.dotenv_names, flags_from_args(args))
     effective_layers = (
@@ -241,7 +285,7 @@ def _load_config_and_settings(args: argparse.Namespace, console: Console, *, res
             )
             for scope, vals in settings.layers.items()
         }
-        if restricted
+        if (restricted or is_remote)
         else settings.layers
     )
     resolved = resolve_config_settings(inputs, effective_layers, settings.generated_settings())
@@ -277,38 +321,194 @@ def _load_config_and_settings(args: argparse.Namespace, console: Console, *, res
     return cfg, settings, mode, loaded, child_env, project_env_names, default_node, node_errors, node_warnings
 
 
-def build(args: argparse.Namespace, console: Console, *, loaded_env: LoadedEnv | None = None) -> tuple[Agent, Config]:
-    from penna.context.config import (
-        USER_CONFIG_DIR_ENV,
-        compaction_for,
-        legacy_dirs,
-        migrate_legacy_project_folders,
-        profile_guards,
-        resolve_web_search_settings,
-        traces_root,
-        user_config_dir,
-    )
-    from penna.context.memory.store import resolve_stores
-    from penna.context.project import ProjectContext
-    from penna.context.session import Session
+def _build_sandbox_and_perms(
+    cfg: Config,
+    settings: Settings,
+    remote: RemoteWorkspace | None,
+) -> tuple[SandboxPolicy | None, SandboxStatus, PermissionEngine]:
     from penna.context.settings import local_settings_path
-    from penna.model.classifier import PermissionClassifier
-    from penna.model.pool import ModelPool
-    from penna.permission.checkpoint import CheckpointManager
     from penna.permission.engine import PermissionEngine
-    from penna.runtime.agent.agent import Agent, RunConfig, RuntimeServices
+    from penna.sandbox.sandbox import (
+        SandboxPolicy,
+        detect_sandbox_status,
+        parse_allowed_domains,
+        remote_ssh_sandbox_status,
+    )
+
+    if remote is not None:
+        sandbox_policy: SandboxPolicy | None = None
+        sandbox_status = remote_ssh_sandbox_status(remote.target.display_label())
+    else:
+        sandbox_cfg = _resolve_sandbox_config(cfg, settings)
+        sandbox_policy = SandboxPolicy(
+            workspace_root=cfg.workdir,
+            allow_network=bool(sandbox_cfg["sandbox_allow_network"]),
+            allowed_domains=parse_allowed_domains(str(sandbox_cfg["sandbox_allowed_domains"])),
+            backend_preference=str(sandbox_cfg["sandbox_backend"]),
+            docker_image=str(sandbox_cfg["sandbox_docker_image"]),
+            wsl_distro=str(sandbox_cfg["sandbox_wsl_distro"]),
+        )
+        sandbox_status = detect_sandbox_status(sandbox_policy)
+    perms = PermissionEngine.from_strings(
+        settings.allow,
+        settings.ask,
+        settings.deny,
+        settings.rule_sources,
+    )
+    perms.local_settings = None if remote is not None else local_settings_path(cfg.workdir)
+    perms.sandbox_status = sandbox_status
+    return sandbox_policy, sandbox_status, perms
+
+
+def _attach_workspace_features(
+    agent: Agent,
+    cfg: Config,
+    settings: Settings,
+    console: Console,
+    loaded: LoadedEnv,
+    project_env_names: frozenset[str],
+    child_env: ChildEnv,
+    *,
+    remote: RemoteWorkspace | None,
+    remote_instructions: Sequence[InstructionFile],
+) -> None:
+    from penna.context.config import USER_CONFIG_DIR_ENV, legacy_dirs, user_project_dir
+    from penna.context.memory.store import resolve_stores
+    from penna.context.plugins import approved_plugin_hooks, approved_plugin_mcp
+    from penna.context.project import ProjectContext
     from penna.runtime.agent.defs import load_agent_defs
     from penna.runtime.core.checks import (
         edit_check_hook,
         edit_check_timeout,
         parse_checks,
     )
-    from penna.runtime.core.hooks import HookDispatcher
-    from penna.sandbox.sandbox import (
-        SandboxPolicy,
-        detect_sandbox_status,
-        parse_allowed_domains,
+    from penna.task.store import TaskStore
+
+    is_remote = remote is not None
+    workspace_key = remote.canonical_uri if remote is not None else None
+    text_cls = _attr("Text")
+    stores = (
+        []
+        if is_remote
+        else (
+            resolve_stores(cfg.workdir, trusted_dir=settings.auto_memory_directory,
+                           project_env_names=project_env_names)
+            if cfg.auto_memory else []
+        )
     )
+    try:
+        home = None if env_raw(USER_CONFIG_DIR_ENV) else Path.home()
+    except RuntimeError:
+        home = None
+    project = ProjectContext.load(
+        cfg.workdir,
+        home=home,
+        max_instruction_chars=cfg.instruction_max_chars,
+        skill_paths=settings.skill_paths,
+        memory_stores=() if is_remote else stores,
+        trusted=False if is_remote else not cfg.restrict_project,
+        include_bundled=True,
+        plugin_paths=settings.plugin_paths,
+        disabled_plugins=settings.disabled_plugins,
+        approved_plugin_exec=settings.approved_plugin_exec,
+        memory_read_only=True if is_remote else bool(cfg.restrict_project),
+        remote_workdir=remote.cwd if remote is not None else None,
+        remote_instructions=remote_instructions if is_remote else (),
+    )
+    agent.use_project(project)
+    for err in project.errors:
+        console.print(text_cls(f"Skill 讀取問題：{err}", style="yellow"))
+    if project.plugin_discovery is not None:
+        for notice in project.plugin_discovery.notices:
+            if notice.code in ("skipped:hooks", "skipped:mcpServers") or notice.code.startswith("security:"):
+                console.print(text_cls(f"· Plugin Pack 通知 [{notice.code}]：{notice.message}", style="yellow"), soft_wrap=True)
+    if loaded.ignored_names:
+        console.print(text_cls(f"· 專案 .env 裡的 {'、'.join(sorted(loaded.ignored_names))} 已忽略（控制程式行為的名稱只信任你自己的環境）",
+                               style="yellow"), soft_wrap=True)
+    if not is_remote:
+        for old_dir in legacy_dirs(cfg.workdir):
+            console.print(text_cls(f"· {old_dir} 是改名前的資料夾，penna 已不再讀它；要沿用裡面的設定請自己搬到 .penna",
+                                   style="yellow"), soft_wrap=True)
+    for line in agent.scope.session.recovery.notices():
+        console.print(text_cls(line, style="yellow"), soft_wrap=True)
+
+    tasks = (
+        TaskStore(user_project_dir(workspace_key) / "tasks" / cfg.task_list)
+        if workspace_key is not None
+        else TaskStore.for_workdir(cfg.workdir, cfg.task_list)
+    )
+    if released := tasks.release_dead_claims():
+        named = "、".join(f"#{t.id} {t.subject[:30]}" for t in released[:5])
+        more = f" 等 {len(released)} 個" if len(released) > 5 else ""
+        console.print(text_cls(f"· 前一次工作階段留下 {len(released)} 個進行中的任務，認領它的程序已不在，已放回待辦：{named}{more}",
+                               style="yellow"), soft_wrap=True)
+    agent.use_tasks(tasks, cfg.task_reminder_turns)
+    agent_defs = load_agent_defs(
+        cfg.workdir,
+        home,
+        trusted=False if is_remote else not cfg.restrict_project,
+        plugin_paths=settings.plugin_paths,
+        disabled_plugins=settings.disabled_plugins,
+        plugin_discovery=project.plugin_discovery,
+    )
+    _print_errors(console, agent_defs.errors, "Agent 定義問題")
+    for warning in agent_defs.warnings:
+        console.print(text_cls(f"Agent 定義提示：{warning}", style="yellow"), soft_wrap=True)
+    agent.enable_subagents(cfg.subagent_max_turns, agent_defs)
+    if cfg.worktrees and not is_remote:
+        from penna.task.worktree import WorktreeManager
+
+        agent.use_worktrees(WorktreeManager(cfg.workdir))
+    if cfg.browser:
+        from penna.tools.browser import (
+            BrowserSession,
+            PlaywrightBackend,
+            playwright_available,
+        )
+
+        if playwright_available():
+            agent.use_browser(BrowserSession(PlaywrightBackend(headless=cfg.browser_headless)))
+
+    merged_hooks = list(settings.hooks)
+    if project.plugin_discovery is not None:
+        merged_hooks.extend(approved_plugin_hooks(project.plugin_discovery))
+        for mname, mcfg in approved_plugin_mcp(project.plugin_discovery).items():
+            if mname not in settings.mcp_servers:
+                settings.mcp_servers[mname] = mcfg
+            if agent.services.mcp is not None and mname not in agent.services.mcp.configs:
+                agent.services.mcp.configs[mname] = mcfg
+    agent.services.hooks.load_settings(merged_hooks)
+
+    check_errors: list[str] = []
+    if not is_remote:
+        checks, check_errors = parse_checks(settings.post_edit_checks)
+        if checks:
+            agent.services.hooks.add("after_edit", edit_check_hook(checks, cfg.workdir, child_env),
+                                     timeout=edit_check_timeout(checks))
+    _print_errors(console, [*agent.services.hooks.errors, *check_errors], "hook 設定錯誤")
+
+
+def build(
+    args: argparse.Namespace,
+    console: Console,
+    *,
+    loaded_env: LoadedEnv | None = None,
+    remote: RemoteWorkspace | None = None,
+    remote_instructions: Sequence[InstructionFile] = (),
+) -> tuple[Agent, Config]:
+    from penna.context.config import (
+        compaction_for,
+        migrate_legacy_project_folders,
+        profile_guards,
+        resolve_web_search_settings,
+        traces_root,
+    )
+    from penna.context.session import Session
+    from penna.model.classifier import PermissionClassifier
+    from penna.model.pool import ModelPool
+    from penna.permission.checkpoint import CheckpointManager
+    from penna.runtime.agent.agent import Agent, RunConfig, RuntimeServices
+    from penna.runtime.core.hooks import HookDispatcher
     from penna.tools import default_tools
     from penna.tools.bash import JobManager
     from penna.tools.mcp import MCPManager
@@ -317,24 +517,13 @@ def build(args: argparse.Namespace, console: Console, *, loaded_env: LoadedEnv |
 
     (cfg, settings, mode, loaded, child_env, project_env_names,
      default_node, node_errors, node_warnings) = _load_config_and_settings(
-        args, console, resolve_node=True, loaded_env=loaded_env
+        args, console, resolve_node=True, loaded_env=loaded_env, remote=remote
     )
 
-    sandbox_cfg = _resolve_sandbox_config(cfg, settings)
-    sandbox_policy = SandboxPolicy(
-        workspace_root=cfg.workdir,
-        allow_network=bool(sandbox_cfg["sandbox_allow_network"]),
-        allowed_domains=parse_allowed_domains(str(sandbox_cfg["sandbox_allowed_domains"])),
-        backend_preference=str(sandbox_cfg["sandbox_backend"]),
-        docker_image=str(sandbox_cfg["sandbox_docker_image"]),
-        wsl_distro=str(sandbox_cfg["sandbox_wsl_distro"]),
-    )
-    sandbox_status = detect_sandbox_status(sandbox_policy)
+    is_remote = remote is not None
+    workspace_key = remote.canonical_uri if remote is not None else None
+    sandbox_policy, sandbox_status, perms = _build_sandbox_and_perms(cfg, settings, remote)
     sandbox_dict = sandbox_status.to_dict()
-
-    perms = PermissionEngine.from_strings(settings.allow, settings.ask, settings.deny, settings.rule_sources)
-    perms.local_settings = local_settings_path(cfg.workdir)
-    perms.sandbox_status = sandbox_status
 
     text_cls = _attr("Text")
     rep_cfg = _attr("repetition_config")(cfg)
@@ -357,33 +546,39 @@ def build(args: argparse.Namespace, console: Console, *, loaded_env: LoadedEnv |
         perms.classifier_disabled_reason = ""
     perms.classifier_fail_limit = cfg.classifier_fail_limit
     perms.classifier_retry_after = cfg.classifier_retry_after
-    for line in migrate_legacy_project_folders(cfg.workdir):     # 要在第一次用到新鍵的資料夾之前
-        console.print(text_cls(line, style="yellow"), soft_wrap=True)
+    if not is_remote:
+        for line in migrate_legacy_project_folders(cfg.workdir):     # 要在第一次用到新鍵的資料夾之前
+            console.print(text_cls(line, style="yellow"), soft_wrap=True)
     if getattr(args, "trace", False):
         cfg.trace_enabled = True
-    trace_root = traces_root(cfg.workdir, cfg.trace_dir)
+    trace_root = traces_root(workspace_key if workspace_key is not None else cfg.workdir, cfg.trace_dir)
     if args.resume:
         session = Session.load(cfg.workdir, args.resume, trace_root, trace_enabled=cfg.trace_enabled,
-                               sandbox_status=sandbox_dict)
+                               sandbox_status=sandbox_dict, workspace_key=workspace_key)
     elif args.cont:
         session = Session.latest(cfg.workdir, trace_root, trace_enabled=cfg.trace_enabled,
-                                 sandbox_status=sandbox_dict)
+                                 sandbox_status=sandbox_dict, workspace_key=workspace_key)
     else:
         session = Session.create(cfg.workdir, traces_root=trace_root, trace_enabled=cfg.trace_enabled,
-                                 sandbox_status=sandbox_dict)
+                                 sandbox_status=sandbox_dict, workspace_key=workspace_key)
     run_config = RunConfig(mode=mode, max_turns=cfg.max_turns, compaction=compaction_for(cfg), language=cfg.language,
                            guards=profile_guards(cfg), memory_select=cfg.memory_select,
                            memory_recall=cfg.memory_recall,
-                           memory_read_only=bool(cfg.restrict_project),
+                           memory_read_only=True if is_remote else bool(cfg.restrict_project),
                            memory_extraction_skip_external=cfg.memory_extraction_skip_external,
                            llm_judges_enabled=cfg.llm_judges_enabled,
                            token_budget=cfg.max_query_tokens or "auto")
+    checkpoints = (
+        CheckpointManager(cfg.workdir, disabled_reason="Checkpoints are not supported on remote SSH targets in v1 (ADR 0011).")
+        if is_remote
+        else CheckpointManager(cfg.workdir)
+    )
     services = RuntimeServices(
         permissions=perms,
         hooks=HookDispatcher(cfg.workdir, child_env=child_env, sandbox_policy=sandbox_policy),
         model_pool=pool,
         jobs=JobManager(sandbox_policy=sandbox_policy),
-        checkpoints=CheckpointManager(cfg.workdir),
+        checkpoints=checkpoints,
         mcp=MCPManager(
             settings.mcp_servers,
             workdir=cfg.workdir,
@@ -394,6 +589,7 @@ def build(args: argparse.Namespace, console: Console, *, loaded_env: LoadedEnv |
         child_env=child_env,
         sandbox_policy=sandbox_policy,
         sandbox_status=sandbox_status,
+        remote=remote,
     )
     ws_settings, ws_errors = resolve_web_search_settings(
         settings.web_search,
@@ -416,97 +612,33 @@ def build(args: argparse.Namespace, console: Console, *, loaded_env: LoadedEnv |
             _print_errors(console, [str(exc)], "WebSearch 設定錯誤")
         else:
             web_search_cfg = candidate_ws
-    agent = Agent.create(cfg.workdir, lead_model, session, config=run_config, services=services,
-                         tools=default_tools(edit_reindent=cfg.edit_reindent, web_search=web_search_cfg))
-
-    stores = resolve_stores(cfg.workdir, trusted_dir=settings.auto_memory_directory,
-                            project_env_names=project_env_names) if cfg.auto_memory else []
-    # 說明檔的 @~/ 匯入要有家目錄。設了 PENNA_HOME 時不傳：傳了 home 會讓使用者層改讀 <home>/.penna
-    try:
-        home = None if env_raw(USER_CONFIG_DIR_ENV) else Path.home()
-    except RuntimeError:        # 找不到家目錄
-        home = None
-    project = ProjectContext.load(
+    agent = Agent.create(
         cfg.workdir,
-        home=home,
-        max_instruction_chars=cfg.instruction_max_chars,
-        skill_paths=settings.skill_paths,
-        memory_stores=stores,
-        trusted=not cfg.restrict_project,
-        include_bundled=True,
-        plugin_paths=settings.plugin_paths,
-        disabled_plugins=settings.disabled_plugins,
-        approved_plugin_exec=settings.approved_plugin_exec,
+        lead_model,
+        session,
+        config=run_config,
+        services=services,
+        tools=default_tools(
+            edit_reindent=cfg.edit_reindent,
+            web_search=web_search_cfg,
+            is_remote=is_remote,
+            remote_shell_label=(remote.shell_label if remote is not None else None),
+        ),
     )
-    agent.use_project(project)
-    for err in project.errors:
-        console.print(text_cls(f"Skill 讀取問題：{err}", style="yellow"))
-    if project.plugin_discovery is not None:
-        for notice in project.plugin_discovery.notices:
-            if notice.code in ("skipped:hooks", "skipped:mcpServers") or notice.code.startswith("security:"):
-                console.print(text_cls(f"· Plugin Pack 通知 [{notice.code}]：{notice.message}", style="yellow"), soft_wrap=True)
-    if loaded.ignored_names:
-        console.print(text_cls(f"· 專案 .env 裡的 {'、'.join(sorted(loaded.ignored_names))} 已忽略（控制程式行為的名稱只信任你自己的環境）",
-                               style="yellow"), soft_wrap=True)
-    for old_dir in legacy_dirs(cfg.workdir):
-        console.print(text_cls(f"· {old_dir} 是改名前的資料夾，penna 已不再讀它；要沿用裡面的設定請自己搬到 .penna",
-                               style="yellow"), soft_wrap=True)
-    for line in session.recovery.notices():
-        console.print(text_cls(line, style="yellow"), soft_wrap=True)
-    from penna.task.store import TaskStore
-
-    tasks = TaskStore.for_workdir(cfg.workdir, cfg.task_list)
-    if released := tasks.release_dead_claims():
-        named = "、".join(f"#{t.id} {t.subject[:30]}" for t in released[:5])
-        more = f" 等 {len(released)} 個" if len(released) > 5 else ""
-        console.print(text_cls(f"· 前一次工作階段留下 {len(released)} 個進行中的任務，認領它的程序已不在，已放回待辦：{named}{more}",
-                               style="yellow"), soft_wrap=True)
-    agent.use_tasks(tasks, cfg.task_reminder_turns)
-    if perms.classifier is not None:
+    if isinstance(perms.classifier, PermissionClassifier):
         perms.classifier.on_usage = lambda p, c: agent.scope.usage.root().child("classifier").call(p, c)
         perms.classifier.activity_registry = agent.services.agent_registry
-    agent_defs = load_agent_defs(
-        cfg.workdir,
-        home,
-        trusted=not cfg.restrict_project,
-        plugin_paths=settings.plugin_paths,
-        disabled_plugins=settings.disabled_plugins,
-        plugin_discovery=project.plugin_discovery,
+    _attach_workspace_features(
+        agent,
+        cfg,
+        settings,
+        console,
+        loaded,
+        project_env_names,
+        child_env,
+        remote=remote,
+        remote_instructions=remote_instructions,
     )
-    _print_errors(console, agent_defs.errors, "Agent 定義問題")
-    for warning in agent_defs.warnings:
-        console.print(text_cls(f"Agent 定義提示：{warning}", style="yellow"), soft_wrap=True)
-    agent.enable_subagents(cfg.subagent_max_turns, agent_defs)
-    if cfg.worktrees:
-        from penna.task.worktree import WorktreeManager
-
-        agent.use_worktrees(WorktreeManager(cfg.workdir))
-    if cfg.browser:
-        from penna.tools.browser import (
-            BrowserSession,
-            PlaywrightBackend,
-            playwright_available,
-        )
-
-        if playwright_available():
-            agent.use_browser(BrowserSession(PlaywrightBackend(headless=cfg.browser_headless)))
-    from penna.context.plugins import approved_plugin_hooks, approved_plugin_mcp
-
-    merged_hooks = list(settings.hooks)
-    if project.plugin_discovery is not None:
-        merged_hooks.extend(approved_plugin_hooks(project.plugin_discovery))
-        for mname, mcfg in approved_plugin_mcp(project.plugin_discovery).items():
-            if mname not in settings.mcp_servers:
-                settings.mcp_servers[mname] = mcfg
-            if agent.services.mcp is not None and mname not in agent.services.mcp.configs:
-                agent.services.mcp.configs[mname] = mcfg
-    agent.services.hooks.load_settings(merged_hooks)
-
-    checks, check_errors = parse_checks(settings.post_edit_checks)
-    if checks:
-        agent.services.hooks.add("after_edit", edit_check_hook(checks, cfg.workdir, child_env),
-                                 timeout=edit_check_timeout(checks))
-    _print_errors(console, [*agent.services.hooks.errors, *check_errors], "hook 設定錯誤")
     return agent, cfg
 
 
@@ -574,7 +706,8 @@ def make_permission_prompt(console: Console, renderer: Renderer, router: InputRo
             await wait_slot(defer_when_drafting=defer_when_drafting)
         async with lock:
             renderer.end_stream()
-            preview_fn(console, req, workdir=workdir)
+            is_remote = bool(getattr(renderer, "is_remote", False))
+            preview_fn(console, req, workdir=None if is_remote else workdir, is_remote=is_remote)
             can_always = bool(req.suggestion)
             suggestion = ", ".join("修改這個資料夾裡的檔案，penna 設定、.git、.env、AGENTS.md 除外" if s == "Edit(./**)" else s
                                    for s in req.suggestion) if can_always else ""
@@ -763,8 +896,23 @@ class _StartupBufferConsole:
         return getattr(self._console, name)
 
 
-def try_build(args: argparse.Namespace, console: Console, *, loaded_env: LoadedEnv | None = None) -> tuple[Agent, Config] | None:
+def try_build(
+    args: argparse.Namespace,
+    console: Console,
+    *,
+    loaded_env: LoadedEnv | None = None,
+    remote: RemoteWorkspace | None = None,
+    remote_instructions: Sequence[InstructionFile] = (),
+) -> tuple[Agent, Config] | None:
     try:
+        if remote is not None:
+            return build(
+                args,
+                console,
+                loaded_env=loaded_env,
+                remote=remote,
+                remote_instructions=remote_instructions,
+            )
         return build(args, console, loaded_env=loaded_env) if loaded_env is not None else build(args, console)
     except (FileNotFoundError, ValueError) as e:
         _emit_cli_error(args, console, _truncate_error_echo(str(e), args), stop_reason="invalid_input")
@@ -1011,13 +1159,14 @@ def _prepare_main(argv=None, *, boot: BootstrapState | None = None, args: argpar
     if decision is None:
         boot.mark("args_parsed")
     try:
-        from penna.context.config import user_config_dir
-
         cfg_dir = user_config_dir()
         if cfg_dir.exists() and not cfg_dir.is_dir():
             raise FileExistsError(f"PENNA_HOME 必須是資料夾，不能是檔案：{cfg_dir}")
         if args.init:
             return run_init(args, console)
+        if getattr(args, "ssh", None):
+            args.restricted = True
+            return args, boot, console
         if args.subcommand:
             plugin_rc = _try_plugin_subcommand(args, boot, console)
             if plugin_rc is not None:
@@ -1050,20 +1199,49 @@ async def amain(argv=None, *, boot: BootstrapState | None = None, args: argparse
     if isinstance(prepared, int):
         return prepared
     args, boot, console = prepared
+    remote: RemoteWorkspace | None = None
+    remote_instructions: list[InstructionFile] = []
+    if getattr(args, "ssh", None):
+        try:
+            remote, remote_instructions = await connect_remote_target(args)
+        except (RuntimeError, ValueError, OSError) as exc:
+            _emit_cli_error(args, console, f"SSH 連線失敗：{exc}", stop_reason="error")
+            return 1
     interactive = not args.prompt and not args.subcommand
     startup_buf = _StartupBufferConsole(console) if interactive else None
     try:
-        built = try_build(args, startup_buf if startup_buf is not None else console)
+        if remote is not None:
+            non_interactive = (args.prompt is not None) or not sys.stdin.isatty()
+            trust_decision = _attr("ensure_remote_workspace_trust")(
+                remote.canonical_uri,
+                _attr("RichConsole")(highlight=False, stderr=True) if non_interactive else console,
+                explicit_trust=bool(args.trust),
+                interactive=not non_interactive,
+            )
+            args.restricted = trust_decision.restricted
+            boot.mark("trust_checked")
+        built = try_build(
+            args,
+            startup_buf if startup_buf is not None else console,
+            remote=remote,
+            remote_instructions=remote_instructions,
+        )
     except (RuntimeError, OSError) as exc:
+        if remote is not None:
+            await remote.aclose()
         if startup_buf is not None:
             startup_buf.flush()
         _emit_cli_error(args, console, f"啟動失敗：{exc}", stop_reason="error")
         return 1
     except BaseException:
+        if remote is not None:
+            await remote.aclose()
         if startup_buf is not None:
             startup_buf.flush()
         raise
     if built is None:
+        if remote is not None:
+            await remote.aclose()
         if startup_buf is not None:
             startup_buf.flush()
         return 2
@@ -1071,19 +1249,23 @@ async def amain(argv=None, *, boot: BootstrapState | None = None, args: argparse
     boot.mark("agent_built")
     if args.subcommand:
         agent.scope.session.persist = False
+        sub_remote = getattr(agent.services, "remote", None)
         app = _attr("App")(
             console=console,
             agent=agent,
             renderer=_attr("Renderer")(
                 console,
-                workdir=cfg.workdir,
+                workdir=None if sub_remote is not None else cfg.workdir,
+                is_remote=sub_remote is not None,
+                remote_cwd=sub_remote.cwd if sub_remote is not None else None,
                 show_turn_telemetry=cfg.show_turn_telemetry,
                 thinking_display=cfg.thinking_display,
             ),
             cfg=cfg,
         )
         try:
-            await _start_sandbox_proxy(agent)
+            if sub_remote is None:
+                await _start_sandbox_proxy(agent)
             return 1 if (await _attr("dispatch")(args.subcommand, app)).error else 0
         finally:
             agent.discard_sidecar("shutdown")
@@ -1175,9 +1357,15 @@ async def _run_print_mode(args: argparse.Namespace, console: Console, agent: Age
         out.handle(ran)
     from penna.permission.trust import TrustStore
 
-    explicitly_trusted = bool(getattr(args, "trust", False)) or TrustStore.load().is_trusted(cfg.workdir)
+    is_remote = getattr(agent.services, "remote", None) is not None
+    explicitly_trusted = (
+        False
+        if is_remote
+        else (bool(getattr(args, "trust", False)) or TrustStore.load().is_trusted(cfg.workdir))
+    )
     allow_print_mem_write = (
-        bool(getattr(args, "allow_memory_write", False))
+        not is_remote
+        and bool(getattr(args, "allow_memory_write", False))
         and explicitly_trusted
         and not cfg.restrict_project
     )
@@ -1336,7 +1524,14 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
             state.mode = shutdown_mode.FORCED_CTRL_C
             state.exit_code = 130
             return 130
-        await _start_sandbox_proxy(agent)
+        remote = getattr(agent.services, "remote", None)
+        if remote is not None:
+            ev_mod = _attr("ev")
+            remote.set_diagnostic_callback(
+                lambda msg: agent.services.emit_background_event(ev_mod.Notice(text=msg))
+            )
+        else:
+            await _start_sandbox_proxy(agent)
         lead = agent.lead_model
         if print_mode:
             if lead is not None:

@@ -5,7 +5,13 @@ import sys
 from typing import TYPE_CHECKING
 
 from penna.cli.term import flush_stdio, restore_windows_console, setup_windows_console
-from penna.config.primitives import env_bool, env_raw
+from penna.config.primitives import (
+    env_bool,
+    env_raw,
+    penna_home,
+    user_config_dir,
+    user_env_path,
+)
 
 if TYPE_CHECKING:
     import argparse
@@ -49,8 +55,6 @@ def _read_startup_theme_name() -> str:
     """Read config.theme directly from ~/.penna/settings.json without importing penna.context.config or penna.cli.theme."""
     import json
 
-    from penna.config.primitives import penna_home
-
     try:
         data = json.loads((penna_home() / "settings.json").read_text(encoding="utf-8-sig"))
         block = data.get("config") if isinstance(data, dict) else None
@@ -72,7 +76,6 @@ def _fast_is_trusted(workdir: Path) -> bool:
     """Fast-path check against trust.json matching TrustStore.is_trusted semantics without importing trust/settings."""
     import json
 
-    from penna.config.primitives import user_config_dir
     from penna.utils.gitroot import project_trust_root
 
     try:
@@ -98,8 +101,6 @@ def _fast_is_trusted(workdir: Path) -> bool:
 def _dotenv_may_set_agent_tui(workdir: Path, restricted: bool) -> bool:
     """Conservatively check if any candidate .env file mentions AGENT_TUI so env loading can safely defer past Frame 1."""
     from pathlib import Path as _Path
-
-    from penna.config.primitives import user_env_path
 
     candidates: list[Path] = []
     if not restricted:
@@ -231,23 +232,34 @@ def main(argv: list[str], *, boot: BootstrapState) -> None:
 
             setup_windows_console()
             boot.mark("args_parsed")
-            target_workdir = Path(args.workdir or env_raw("AGENT_WORKDIR") or os.getcwd()).expanduser().resolve()
-            boot.workdir = target_workdir
-            env_trust = env_raw("AGENT_TRUST").strip().lower() in ("1", "true", "yes", "on")
-            if bool(args.trust) or env_trust or _fast_is_trusted(target_workdir):
-                args.restricted = False
+            is_remote = bool(getattr(args, "ssh", None))
+            if is_remote:
+                target_workdir = Path.cwd()
+                args.restricted = True
+                boot.mark("trust_checked")
+                defer_env = (
+                    args.tui is None
+                    and not env_raw("AGENT_TUI").strip()
+                    and not _dotenv_may_set_agent_tui(target_workdir, True)
+                )
             else:
-                from penna.cli.trust_gate import ensure_workspace_trust
+                target_workdir = Path(args.workdir or env_raw("AGENT_WORKDIR") or os.getcwd()).expanduser().resolve()
+                boot.workdir = target_workdir
+                env_trust = env_raw("AGENT_TRUST").strip().lower() in ("1", "true", "yes", "on")
+                if bool(args.trust) or env_trust or _fast_is_trusted(target_workdir):
+                    args.restricted = False
+                else:
+                    from penna.cli.trust_gate import ensure_workspace_trust
 
-                decision = ensure_workspace_trust(target_workdir, _LazyConsole(highlight=False),
-                                                  explicit_trust=False, interactive=True)
-                args.restricted = decision.restricted
-            boot.mark("trust_checked")
-            defer_env = (
-                args.tui is None
-                and not env_raw("AGENT_TUI").strip()
-                and not _dotenv_may_set_agent_tui(target_workdir, args.restricted)
-            )
+                    decision = ensure_workspace_trust(target_workdir, _LazyConsole(highlight=False),
+                                                      explicit_trust=False, interactive=True)
+                    args.restricted = decision.restricted
+                boot.mark("trust_checked")
+                defer_env = (
+                    args.tui is None
+                    and not env_raw("AGENT_TUI").strip()
+                    and not _dotenv_may_set_agent_tui(target_workdir, args.restricted)
+                )
             loaded_env: LoadedEnv | None = None
             if not defer_env:
                 loaded_env = load_startup_env(args.restricted)
@@ -388,26 +400,55 @@ async def run_fullscreen(
         ]
         app = await app_task
         boot.mark("app_imported")
+        remote = None
+        remote_instructions: list[object] = []
+        if getattr(args, "ssh", None):
+            screen.is_remote = True
         screen.set_commands(await asyncio.to_thread(_load_commands_list))
         console = screen.console
         startup_buf = app._StartupBufferConsole(console)
-        try:
-            built = (
-                await asyncio.to_thread(app.try_build, args, startup_buf, loaded_env=loaded_env)
-                if loaded_env is not None
-                else await asyncio.to_thread(app.try_build, args, startup_buf)
+        if getattr(args, "ssh", None):
+            try:
+                remote, remote_instructions = await app.connect_remote_target(args)
+            except (RuntimeError, ValueError, OSError) as exc:
+                from rich.text import Text
+
+                startup_buf.flush()
+                console.print(Text(f"SSH 連線失敗：{exc}", style="red"), soft_wrap=True)
+                rc = 1
+                return rc
+            trust_decision = app._attr("ensure_remote_workspace_trust")(
+                remote.canonical_uri,
+                console,
+                explicit_trust=bool(args.trust),
+                interactive=False,
             )
+            args.restricted = trust_decision.restricted
+        try:
+            build_kwargs: dict[str, object] = {}
+            if loaded_env is not None:
+                build_kwargs["loaded_env"] = loaded_env
+            if remote is not None:
+                build_kwargs["remote"] = remote
+                build_kwargs["remote_instructions"] = remote_instructions
+            built = await asyncio.to_thread(app.try_build, args, startup_buf, **build_kwargs)
         except (RuntimeError, OSError) as exc:
             from rich.text import Text
 
+            if remote is not None:
+                await remote.aclose()
             startup_buf.flush()
             console.print(Text(f"啟動失敗：{exc}", style="red"), soft_wrap=True)
             rc = 1
             return rc
         except BaseException:
+            if remote is not None:
+                await remote.aclose()
             startup_buf.flush()
             raise
         if built is None:
+            if remote is not None:
+                await remote.aclose()
             startup_buf.flush()
             rc = 2
             return rc

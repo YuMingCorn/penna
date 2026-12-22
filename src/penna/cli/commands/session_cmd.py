@@ -4,6 +4,7 @@ import asyncio
 import copy
 import json
 import re
+import shlex
 import time
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -13,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from penna.model.client import ModelClient
     from penna.model.endpoint import SlotReservation
+    from penna.tools.remote import RemoteWorkspace
 
 from rich.console import Console
 from rich.markdown import Markdown
@@ -80,8 +82,10 @@ from penna.permission.trust import (
 from penna.runtime.core.compaction import compact_now
 from penna.runtime.core.loop import ERROR_NOTE, INTERRUPTED_NOTE
 from penna.runtime.subagent.registry import MAIN
+from penna.tools.remote import RemoteError
 from penna.trace.export import export_trace
 from penna.utils.events import stream_text
+from penna.utils.remote import normalize_remote_posix
 from penna.utils.shell import current_shell
 
 
@@ -208,9 +212,14 @@ async def cmd_stats(app: App, args: str) -> Result | None:
     if not await open_settings(app, "Stats"):
         print_all(app, stats_view(app, app.console))
 
-def _list_sessions(workdir: Path) -> list[Path]:
+def _session_workspace_key(app: App) -> str | None:
+    key = getattr(app.agent.scope.session, "workspace_key", None)
+    return key if isinstance(key, str) and key else None
+
+
+def _list_sessions(workdir: Path, *, workspace_key: str | None = None) -> list[Path]:
     return sorted(
-        (p for p in sessions_dir(workdir).glob("*.jsonl") if "." not in p.stem),
+        (p for p in sessions_dir(workdir, workspace_key=workspace_key).glob("*.jsonl") if "." not in p.stem),
         key=lambda p: p.stat().st_mtime,
         reverse=True,
     )
@@ -218,8 +227,9 @@ def _list_sessions(workdir: Path) -> list[Path]:
 @command("/sessions", "", "列出這個工作目錄的對話存檔", "session", aliases=("/ls-sessions",))
 def cmd_sessions(app: App, args: str) -> Result | None:
     c = app.console
-    d = sessions_dir(app.agent.scope.workdir)
-    files = _list_sessions(app.agent.scope.workdir)
+    ws_key = _session_workspace_key(app)
+    d = sessions_dir(app.agent.scope.workdir, workspace_key=ws_key)
+    files = _list_sessions(app.agent.scope.workdir, workspace_key=ws_key)
     if not files:
         c.print("這個工作目錄還沒有對話存檔")
         return Result()
@@ -380,7 +390,8 @@ async def _switch_session(app: App, new: Session) -> Result:
 async def cmd_new(app: App, args: str) -> Result:
     old = app.agent.scope.session
     return await _switch_session(app, Session.create(app.agent.scope.workdir, persist=old.persist,
-                                                     traces_root=old.traces_root))
+                                                     traces_root=old.traces_root,
+                                                     workspace_key=_session_workspace_key(app)))
 
 from penna.utils.async_ops import accepts_kwarg as _accepts_kwarg
 
@@ -434,6 +445,7 @@ async def cmd_clear(app: App, args: str) -> Result | None:
         ctx_tokens = 0
     sandbox_status = getattr(app.agent.services, "sandbox_status", None)
     sandbox_label = sandbox_status.label() if sandbox_status is not None else ""
+    remote = getattr(app.agent.services, "remote", None)
     print_welcome(
         app.console,
         version=__version__,
@@ -441,14 +453,15 @@ async def cmd_clear(app: App, args: str) -> Result | None:
         base_url=base_url,
         context_tokens=ctx_tokens,
         context_source=fact.label if fact else "",
-        workdir=str(app.agent.scope.workdir),
+        workdir=remote.cwd if remote is not None else str(app.agent.scope.workdir),
         mode=app.agent.config.mode,
         session_id=session.id,
         resumed_messages=0,
-        shell=current_shell().label,
+        shell=remote.shell_label if remote is not None else current_shell().label,
         model_configured=configured,
         restricted=bool(getattr(app.cfg, "restrict_project", False)),
         sandbox=sandbox_label,
+        remote=remote.target.display_label() if remote is not None else "",
     )
     app.console.print(Text("已清空畫面與對話上下文"))
     if screen is not None:
@@ -496,12 +509,13 @@ async def cmd_clear(app: App, args: str) -> Result | None:
 
 @command("/resume", "", "選擇並接續對話存檔", "session", interactive_empty=True)
 async def cmd_resume(app: App, args: str) -> Result:
+    ws_key = _session_workspace_key(app)
     target = args.strip()
     if not target:
         if not can_prompt(app):
             app.console.print(Text("請指定對話存檔 ID，或在互動模式直接輸入 /resume 選擇", style="red"))
             return Result()
-        files = _list_sessions(app.agent.scope.workdir)[:20]
+        files = _list_sessions(app.agent.scope.workdir, workspace_key=ws_key)[:20]
         if not files:
             app.console.print("這個工作目錄還沒有對話存檔")
             return Result()
@@ -520,7 +534,8 @@ async def cmd_resume(app: App, args: str) -> Result:
         if not target:
             return Result()
     try:
-        s = Session.load(app.agent.scope.workdir, target, app.agent.scope.session.traces_root)
+        s = Session.load(app.agent.scope.workdir, target, app.agent.scope.session.traces_root,
+                         workspace_key=ws_key)
     except FileNotFoundError as e:
         app.console.print(Text(str(e), style="red"))
         return Result()
@@ -954,19 +969,40 @@ INIT_GUIDE = (
     "because penna loads at most that much. Write it in {language}."
 )
 
+def _remote_workspace(app: App) -> RemoteWorkspace | None:
+    if bool(getattr(app.agent, "is_remote", False)):
+        remote = getattr(app.agent, "remote", None)
+        if remote is not None:
+            return remote
+    services = getattr(app.agent, "services", None)
+    return getattr(services, "remote", None) if services is not None else None
+
+
 @command("/init", "[補充說明]", "掃描專案並寫出根目錄的 AGENTS.md（已存在時先列出修改並等你確認）", "plan")
-def cmd_init(app: App, args: str) -> Result:
-    target = app.agent.scope.workdir / "AGENTS.md"
+async def cmd_init(app: App, args: str) -> Result:
     guide = INIT_GUIDE.format(limit=app.cfg.instruction_max_chars, language=app.agent.config.language or "English")
     extra = f"\nExtra instructions from the user: {args.strip()}" if args.strip() else ""
-    if target.exists():
-        app.console.print(f"{target} 已存在：模型會先列出要修改的內容，你確認後才寫入。")
-        prompt = (f"(/init) {target} already exists. Read it, then scan the project. {guide}\n"
+    remote = _remote_workspace(app)
+    if remote is not None:
+        target_label = normalize_remote_posix(remote.cwd, "AGENTS.md")
+        try:
+            st = await remote.stat(target_label)
+            exists = st.exists
+        except (RemoteError, OSError) as e:
+            app.console.print(Text(f"無法檢查遠端 {target_label}：{e}", style="red"), soft_wrap=True)
+            return Result(error=True)
+    else:
+        target = app.agent.scope.workdir / "AGENTS.md"
+        target_label = str(target)
+        exists = target.exists()
+    if exists:
+        app.console.print(f"{target_label} 已存在：模型會先列出要修改的內容，你確認後才寫入。")
+        prompt = (f"(/init) {target_label} already exists. Read it, then scan the project. {guide}\n"
                   "Reply with a numbered list of the changes you propose (additions, corrections, removals) and "
                   "stop. Do not edit the file in this turn; apply the changes only after the user confirms.")
     else:
-        app.console.print(f"掃描專案後寫出 {target}")
-        prompt = f"(/init) Scan the project, then create {target} with the Write tool. {guide}"
+        app.console.print(f"掃描專案後寫出 {target_label}")
+        prompt = f"(/init) Scan the project, then create {target_label} with the Write tool. {guide}"
     return Result(run_prompt=prompt + extra)
 
 @command("/build", "", "離開 plan 模式，自動建立檢查點並照計畫實作", "plan")
@@ -1004,6 +1040,42 @@ async def cmd_build(app: App, args: str) -> Result:
     ask = args.strip() or "照你剛才提出的計畫實作，做完一步就簡短回報一次。"
     return Result(run_prompt=ask + plan_note)
 
+async def _run_remote_diff(
+    remote: RemoteWorkspace,
+    raw_stripped: str,
+    stat_only: bool,
+    console: Console,
+) -> tuple[str | None, bool, bool]:
+    """Run `git diff` over RemoteWorkspace. Returns (diff_text_or_None, effective_stat_only, had_error)."""
+    if stat_only:
+        remote_argv = ["git", "diff", "--stat"]
+    elif raw_stripped:
+        try:
+            extra_args = shlex.split(raw_stripped)
+        except ValueError as e:
+            console.print(Text(f"無法解析 /diff 參數：{e}", style="red"))
+            return None, stat_only, True
+        remote_argv = ["git", "diff", *extra_args]
+        stat_only = any(tok in ("--stat", "-s") for tok in extra_args)
+    else:
+        remote_argv = ["git", "diff"]
+    try:
+        res = await remote.run_bash(shlex.join(remote_argv), timeout=30.0)
+    except (RemoteError, OSError) as e:
+        console.print(Text(f"無法執行遠端 git diff：{e}", style="red"))
+        return None, stat_only, False
+    if res.timed_out:
+        console.print(Text("無法執行遠端 git diff：命令逾時（超過 30 秒）", style="red"))
+        return None, stat_only, False
+    if res.cancelled:
+        console.print(Text("遠端 git diff 已取消", style="yellow"))
+        return None, stat_only, False
+    if res.exit_code != 0:
+        console.print(Text(res.output.strip() or "目前遠端目錄不是 git repo", style="yellow"))
+        return None, stat_only, False
+    return res.output.strip(), stat_only, False
+
+
 @command("/diff", "", "檢視目前工作區尚未 commit 的 git diff", "plan")
 async def cmd_diff(app: App, args: str) -> Result | None:
     import subprocess
@@ -1011,7 +1083,8 @@ async def cmd_diff(app: App, args: str) -> Result | None:
     from rich.syntax import Syntax
 
     c = app.console
-    raw = args.strip().lower()
+    raw_stripped = args.strip()
+    raw = raw_stripped.lower()
     if not raw and can_prompt(app):
         choices = [
             Choice("full", "完整 diff", value="full"),
@@ -1023,17 +1096,24 @@ async def cmd_diff(app: App, args: str) -> Result | None:
         stat_only = picked == "stat"
     else:
         stat_only = raw in ("stat", "--stat", "-s")
-    cmd = ["git", "diff", "--stat"] if stat_only else ["git", "diff"]
-    try:
-        r = subprocess.run(cmd, cwd=str(app.agent.scope.workdir), capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", timeout=30)
-    except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as e:
-        c.print(Text(f"無法執行 git diff：{e}", style="red"))
-        return Result()
-    if r.returncode != 0:
-        c.print(Text(r.stderr.strip() or "目前目錄不是 git repo", style="yellow"))
-        return Result()
-    out = r.stdout.strip()
+    remote = _remote_workspace(app)
+    if remote is not None:
+        out_or_none, stat_only, had_error = await _run_remote_diff(remote, raw_stripped, stat_only, c)
+        if out_or_none is None:
+            return Result(error=had_error)
+        out = out_or_none
+    else:
+        cmd = ["git", "diff", "--stat"] if stat_only else ["git", "diff"]
+        try:
+            r = subprocess.run(cmd, cwd=str(app.agent.scope.workdir), capture_output=True, text=True,
+                               encoding="utf-8", errors="replace", timeout=30)
+        except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as e:
+            c.print(Text(f"無法執行 git diff：{e}", style="red"))
+            return Result()
+        if r.returncode != 0:
+            c.print(Text(r.stderr.strip() or "目前目錄不是 git repo", style="yellow"))
+            return Result()
+        out = r.stdout.strip()
     if not out:
         c.print("工作區沒有未 commit 的變更")
         return Result()
@@ -1223,7 +1303,7 @@ def cmd_context(app: App, args: str) -> Result | None:
         mem_rows = [[store.scope, store.source, f"{counts.get(store.scope, 0)} 個主題", short(store.root, agent.scope.workdir)]
                     for store in p.memory_stores]
         parts.append(section(c, "記憶", data_table(["層", "來源", "主題數", "資料夾"], mem_rows, align="left")))
-    hints = legacy_memory_hints(agent.scope.workdir)
+    hints = [] if getattr(agent.services, "remote", None) is not None else legacy_memory_hints(agent.scope.workdir)
     if hints:
         print_all(app, parts)       # 搬移指令要整行複製：用 soft_wrap 印，不讓 rich 在中間插換行
         parts = []
@@ -1289,6 +1369,9 @@ def cmd_agents(app: App, args: str) -> Result | None:
 @command("/worktrees", "", "列出任務的 worktree", "config")
 def cmd_worktrees(app: App, args: str) -> Result | None:
     c = app.console
+    if getattr(app.agent.services, "remote", None) is not None:
+        c.print("遠端 SSH 工作階段不支援本機 git worktree（ADR 0011）")
+        return Result()
     wts = app.agent.services.worktrees.list() if app.agent.services.worktrees else []
     if app.agent.services.worktrees is None:
         c.print("worktree 功能已關閉（AGENT_WORKTREES=false）")
@@ -1388,6 +1471,49 @@ async def cmd_trace(app: App, args: str) -> Result:
 async def cmd_trust(app: App, args: str) -> Result | None:
     sub = args.strip().lower()
     store = TrustStore.load()
+    remote = getattr(app.agent.services, "remote", None)
+    if remote is not None:
+        trust_uri = remote.canonical_uri
+        if not sub and can_prompt(app):
+            trusted = store.is_trusted(trust_uri)
+            state_label = "已信任" if trusted else "未信任"
+            choices = [
+                Choice("trust", "信任此遠端工作區", f"寫入 {trust_uri}", value="add"),
+                Choice("untrust", "撤銷信任", f"移除 {trust_uri} 信任記錄", value="remove"),
+                Choice("cancel", "取消", value="cancel"),
+            ]
+            sub = (await ask(
+                app.input_layer.ask_choice,
+                f"遠端工作區信任狀態：{state_label}（{trust_uri}）",
+                choices,
+                default="cancel" if trusted else "trust",
+            )).lower()
+            if not sub or sub == "cancel":
+                return Result()
+        if sub in ("add", "yes", "on"):
+            ok = store.trust(trust_uri)
+            if not ok:
+                app.console.print(Text("寫入失敗", style="red"))
+                return Result()
+            app.cfg.restrict_project = False
+            app.console.print(Text(f"已信任 {trust_uri} 並寫入 {store.path}。", style="green"), soft_wrap=True)
+            return Result()
+        if sub in ("remove", "rm", "revoke", "off"):
+            ok = store.untrust(trust_uri)
+            msg = f"已移除信任記錄（{store.path}）" if ok else "更新失敗"
+            app.console.print(Text(msg, style="yellow" if ok else "red"))
+            return Result()
+        if sub:
+            app.console.print(Text("無效的選項，請直接輸入 /trust 開啟選單", style="yellow"))
+            return Result()
+        trusted = store.is_trusted(trust_uri)
+        rows = [
+            ("遠端工作區", trust_uri),
+            ("信任狀態", "已信任（持久化）" if trusted else "未持久化"),
+            ("狀態檔位置", str(store.path)),
+        ]
+        app.console.print(section(app.console, "遠端工作區信任狀態", kv_table(rows)))
+        return Result()
     workdir = app.agent.scope.workdir
     trust_root = project_trust_root(workdir)
     if not sub and can_prompt(app):

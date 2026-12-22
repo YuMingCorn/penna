@@ -173,6 +173,8 @@ class Renderer:
                  diff_preview_lines: int | None = None,
                  clock: Callable[[], float] = time.monotonic,
                  workdir: Path | None = None,
+                 is_remote: bool = False,
+                 remote_cwd: str | None = None,
                  show_turn_telemetry: bool = False,
                  thinking_display: str = "collapsed",
                  coalesce_consecutive_reads: bool = True):
@@ -185,6 +187,8 @@ class Renderer:
         self.context_fn = context_fn
         self.status_fn = status_fn
         self.workdir = Path(workdir) if workdir is not None else None
+        self.is_remote = bool(is_remote)
+        self.remote_cwd = remote_cwd
         self.show_turn_telemetry = bool(show_turn_telemetry)
         self.thinking_display = thinking_display
         self.coalesce_consecutive_reads = bool(coalesce_consecutive_reads)
@@ -344,7 +348,7 @@ class Renderer:
                         kids = timeline_tool_cards(
                             snap,
                             agent_id=card.name,
-                            workdir=self.workdir,
+                            workdir=None if self.is_remote else self.workdir,
                             spill_cache=self._agent_spill_cache,
                         )
                         if kids:
@@ -452,7 +456,13 @@ class Renderer:
         parent = self._agent_card(e.agent) if self.card_sink is not None and e.agent != "lead" else None
         if parent is None:
             return False
-        summary = fmt_tool_args(e.name, e.args, workdir=self.workdir)
+        summary = fmt_tool_args(
+            e.name,
+            e.args,
+            workdir=None if self.is_remote else self.workdir,
+            is_remote=self.is_remote,
+            remote_cwd=self.remote_cwd,
+        )
         meta = extract_tool_meta(e.name, e.args)
         self._card_seq += 1
         kid = ToolCard(f"tool{self._card_seq}", e.name, "lead", summary, meta=meta)   # 區塊標題已經是 agent 名，不再加 [name]
@@ -693,7 +703,13 @@ class Renderer:
         tool = RunningTool(e.id, e.name, e.agent, started=started)
         self.ui_store.update(lambda s: _doing(replace(s, tools=(*(t for t in s.tools if t.id != e.id), tool)),
                                               f"執行 {self._prefix(e.agent)}{e.name}", started))
-        summary = fmt_tool_args(e.name, e.args, workdir=self.workdir)
+        summary = fmt_tool_args(
+            e.name,
+            e.args,
+            workdir=None if self.is_remote else self.workdir,
+            is_remote=self.is_remote,
+            remote_cwd=self.remote_cwd,
+        )
         tool_meta = extract_tool_meta(e.name, e.args)
         if self.card_sink is not None:
             if not self._coalesce_read_call(e, summary, tool_meta):

@@ -14,12 +14,14 @@ from penna.cli.args import validate_base_url
 from penna.cli.commands.model_ops import build_models_callbacks, sync_agent_models
 from penna.cli.commands.registry import (
     MODEL_SCOPE_DEFAULT,
+    REMOTE_PROJECT_SETTINGS_DISABLED_MSG,
     App,
     Result,
     ask,
     can_prompt,
     command,
     effective_sources,
+    is_remote_app,
     mode_changes,
     record_setting,
     refresh_screen,
@@ -424,6 +426,8 @@ class ConfigChange:
     live: str = ""              # 套用到這次對話時的附註
 
 def change_config(app: App, key: str, raw: Any, scope: str = "user", source: str = "/config set") -> ConfigChange:
+    if is_remote_app(app) and scope in ("project", "local"):
+        return ConfigChange(REMOTE_PROJECT_SETTINGS_DISABLED_MSG, "red", error=True)
     spec = CONFIG_SPECS[key]
     try:
         if key == "base_url":
@@ -464,6 +468,9 @@ def _config_set(app: App, rest: str) -> Result:
     except ValueError as e:
         c.print(Text(str(e), style="red"))
         return Result(error=True)
+    if is_remote_app(app) and scope in ("project", "local"):
+        c.print(Text(REMOTE_PROJECT_SETTINGS_DISABLED_MSG, style="red"), soft_wrap=True)
+        return Result(error=True)
     key = _config_key(app, words, "用法：/config set <鍵> <值> [--scope user|project|local]")
     if key is None:
         return Result(error=True)
@@ -486,6 +493,9 @@ def _config_reset(app: App, rest: str) -> Result:
         words, scope = parse_scope(rest)
     except ValueError as e:
         c.print(Text(str(e), style="red"))
+        return Result(error=True)
+    if is_remote_app(app) and scope in ("project", "local"):
+        c.print(Text(REMOTE_PROJECT_SETTINGS_DISABLED_MSG, style="red"), soft_wrap=True)
         return Result(error=True)
     key = _config_key(app, words, "用法：/config reset <鍵> [--scope user|project|local]")
     if key is None:
@@ -619,7 +629,12 @@ def _raw_constant(value: int | float) -> str:
 def constant_resolutions(app: App) -> tuple[dict[str, Resolved], Any]:
     """Effective Source and Shadowed Values of every Operational Constant, from the settings files as they are now
     (only the three JSON layers carry constants, Q18), plus the loaded Settings (per-scope values and errors)."""
-    settings = load_settings(app.agent.scope.workdir, restrict_project=bool(getattr(app.cfg, "restrict_project", False)))
+    remote = is_remote_app(app)
+    settings = load_settings(
+        app.agent.scope.workdir,
+        restrict_project=True if remote else bool(getattr(app.cfg, "restrict_project", False)),
+        include_project=not remote,
+    )
     out = {name: resolve(name, [Candidate("default", spec.default)] +
                          [Candidate(scope, v, name) for scope, v in settings.constant_layers.get(name, {}).items()])
            for name, spec in CONSTANTS.items()}
@@ -671,6 +686,8 @@ def change_constant(app: App, name: str, raw: str | None, scope: str = "user", s
     """Panel edit of one Operational Constant (`raw` None = reset): validate against the registry, write the `constants`
     block of `scope`, apply to this session unless Restart-Bound or shadowed, and say which source wins if it is not
     the one just written."""
+    if is_remote_app(app) and scope in ("project", "local"):
+        return ConfigChange(REMOTE_PROJECT_SETTINGS_DISABLED_MSG, "red", error=True)
     spec = CONSTANTS[name]
     fmt = constant_formatter(spec)
     workdir, path = app.agent.scope.workdir, scope_path(app, scope)
@@ -777,7 +794,12 @@ def _config_reload(app: App, rest: str) -> Result:
     force changed because of the files are applied: a session-only switch (/language, Shift+Tab) stays as it is."""
     c, cfg = app.console, app.cfg
     constants_before = {name: constant(name) for name in CONSTANTS}
-    settings = load_settings(app.agent.scope.workdir, restrict_project=bool(getattr(cfg, "restrict_project", False)))
+    remote = is_remote_app(app)
+    settings = load_settings(
+        app.agent.scope.workdir,
+        restrict_project=True if remote else bool(getattr(cfg, "restrict_project", False)),
+        include_project=not remote,
+    )
     for err in settings.errors:
         c.print(Text(f"設定檔讀取失敗：{err}", style="red"), soft_wrap=True)
     if settings.unreadable:         # 讀不進來的檔案會讓它那一層的值全部消失：套用的話會把目前的設定退回較低層
@@ -903,10 +925,22 @@ async def cmd_settings(app: App, args: str) -> Result | None:
     handler = _CONFIG_SUBCOMMANDS.get(sub_l)
     if handler is not None:
         return handler(app, val)
+    if is_remote_app(app) and (sub_l == "--scope" or sub_l.startswith("--scope=")):
+        try:
+            _, parsed_scope = parse_scope(raw, MODEL_SCOPE_DEFAULT)
+        except ValueError as e:
+            app.console.print(Text(str(e), style="red"))
+            return Result(error=True)
+        if parsed_scope in ("project", "local"):
+            app.console.print(Text(REMOTE_PROJECT_SETTINGS_DISABLED_MSG, style="red"), soft_wrap=True)
+            return Result(error=True)
     try:
         words, scope = parse_scope(val, MODEL_SCOPE_DEFAULT)
     except ValueError as e:
         app.console.print(Text(str(e), style="red"))
+        return Result(error=True)
+    if is_remote_app(app) and scope in ("project", "local"):
+        app.console.print(Text(REMOTE_PROJECT_SETTINGS_DISABLED_MSG, style="red"), soft_wrap=True)
         return Result(error=True)
     val = " ".join(words).strip()
     if not val:

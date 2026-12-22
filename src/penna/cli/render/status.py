@@ -158,8 +158,12 @@ def _build_status_segments(
     panel_rows: int,
     activity_tags: Sequence[str],
     keybind_hint: str | None,
+    remote: str | None = None,
 ) -> tuple[dict[str, Text], Text | None, Text | None]:
-    segs: dict[str, Text] = {"task": _status_task_seg(task_bits, theme)}
+    segs: dict[str, Text] = {}
+    if remote and str(remote).strip():
+        segs["remote"] = Text(safe(console, str(remote).strip()), style=f"bold {theme.accent_soft}", no_wrap=True)
+    segs["task"] = _status_task_seg(task_bits, theme)
 
     tokens = Text(no_wrap=True)
     tokens.append(safe(console, f"↑{fmt_k(usage.get('prompt_tokens', 0) or 0)}"), style=theme.info)
@@ -349,6 +353,7 @@ def status_line(console: Console, *, task_bits: list[Text] | None, usage: dict,
                 activities: int = 0, panel_rows: int = 0,
                 activity_tags: Sequence[str] = (),
                 keybind_hint: str | None = None,
+                remote: str | None = None,
                 reserved_cells: int = 0) -> Text:
     _ = (clear_at, summarize_at)
     sep = f" {safe(console, '·')} "
@@ -367,10 +372,11 @@ def status_line(console: Console, *, task_bits: list[Text] | None, usage: dict,
         panel_rows=panel_rows,
         activity_tags=activity_tags,
         keybind_hint=keybind_hint,
+        remote=remote,
     )
     level = bar_style(ctx_tokens / window) if window > 0 else ""
     names = [
-        n for n in ("task", "ctx", "bg", "tokens", "turns", "last", "hint", "keybind_hint", "agents")
+        n for n in ("remote", "task", "ctx", "bg", "tokens", "turns", "last", "hint", "keybind_hint", "agents")
         if n in segs or (n == "ctx" and window > 0)
     ]
     return _fit_status_line(

@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import re
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -22,6 +22,7 @@ from penna.cli.render import (
 from penna.cli.tui_state import Activity, CardState, ToolCard, idle
 from penna.config.defaults import int_constant
 from penna.config.primitives import env_copy, is_placeholder_api_key, mask_url_password
+from penna.tools.remote import RemoteError
 from penna.utils.humanize import fmt_bytes
 from penna.utils.redact import MIN_LITERAL_SECRET_CHARS, redact_secrets
 from penna.utils.shell import (
@@ -38,9 +39,11 @@ from penna.utils.shell import HeadAndTail as _HeadAndTail
 
 if TYPE_CHECKING:
     from penna.cli.commands import App
+    from penna.tools.remote import RemoteWorkspace
 
 USER_SHELL_USAGE = "用法：!<指令> 直接執行本機 Shell 並將輸出納入上下文"
 USER_SHELL_ACTIVITY = "執行本機 Shell…"
+USER_REMOTE_SHELL_ACTIVITY = "執行遠端 Shell…"
 
 
 @dataclass(frozen=True)
@@ -213,8 +216,48 @@ def _uncancel_current() -> None:
             cur.uncancel()
 
 
+async def _run_remote_user_shell(
+    remote: RemoteWorkspace,
+    command: str,
+    *,
+    card: ToolCard | None,
+    on_card: Callable[[ToolCard], None] | None,
+) -> tuple[int | None, str, bool, bool, str, ToolCard | None]:
+    total_bytes = 0
+    reported_bytes = 0
+    reported_at = time.perf_counter() - PROGRESS_INTERVAL_S
+    active_card = card
+
+    def _on_chunk(chunk: str) -> None:
+        nonlocal total_bytes, reported_bytes, reported_at, active_card
+        total_bytes += len(chunk.encode("utf-8", errors="replace"))
+        if active_card is not None and on_card is not None and total_bytes - reported_bytes >= PROGRESS_STEP_BYTES:
+            now = time.perf_counter()
+            if now - reported_at >= PROGRESS_INTERVAL_S:
+                reported_bytes, reported_at = total_bytes, now
+                active_card = replace(active_card, progress=f"已讀取 {fmt_bytes(total_bytes)}")
+                on_card(active_card)
+
+    try:
+        res = await remote.run_bash(
+            command,
+            max_stream_bytes=MAX_STREAM_BYTES,
+            on_chunk=_on_chunk,
+        )
+    except asyncio.CancelledError:
+        _uncancel_current()
+        return None, "", False, True, "", active_card
+    except RemoteError as err:
+        return 1, "", False, False, f"Error: {err}", active_card
+
+    out = res.output
+    if res.timed_out and not out.strip():
+        out = "Error: remote command timed out"
+    return res.exit_code, out, res.output_truncated, res.cancelled, "", active_card
+
+
 async def run_user_shell(command: str, app: App) -> UserShellResult:
-    """在本地端直接執行使用者以 `!` 觸發的 Shell 指令。
+    """在本地端或遠端 SSH 直接執行使用者以 `!` 觸發的 Shell 指令。
 
     繞過 PermissionEngine 與 Plan Mode（因屬人類直接操作），更新活動列、
     支援 Esc / Task 取消並清除整棵子行程樹、密鑰遮罩輸出並寫入 Session WAL。
@@ -223,6 +266,7 @@ async def run_user_shell(command: str, app: App) -> UserShellResult:
     scope = getattr(agent, "scope", None)
     workdir = Path(getattr(scope, "workdir", None) or Path.cwd())
     services = getattr(agent, "services", None)
+    remote: RemoteWorkspace | None = getattr(services, "remote", None)
     child_env = getattr(services, "child_env", None)
     env = child_env.environ_without_secrets() if child_env is not None else env_copy()
     known = _known_secrets(app)
@@ -233,8 +277,9 @@ async def run_user_shell(command: str, app: App) -> UserShellResult:
 
     started = time.monotonic()
     card: ToolCard | None = None
+    activity_label = USER_REMOTE_SHELL_ACTIVITY if remote is not None else USER_SHELL_ACTIVITY
     if ui_store is not None:
-        ui_store.update(lambda s: replace(s, activity=Activity(USER_SHELL_ACTIVITY), request_started=started))
+        ui_store.update(lambda s: replace(s, activity=Activity(activity_label), request_started=started))
     if renderer is not None and card_sink is not None:
         renderer._card_seq += 1
         card = ToolCard(f"shell{renderer._card_seq}", "!Shell", "lead", _cmd_summary(masked_cmd), state="running")
@@ -248,76 +293,90 @@ async def run_user_shell(command: str, app: App) -> UserShellResult:
     cancelled = False
     exit_code: int | None = None
     spawn_error = ""
+    remote_output: str | None = None
 
     proc: asyncio.subprocess.Process | None = None
     tree: Any = None
     reader: asyncio.Task[None] | None = None
 
     try:
-        try:
-            proc, tree = await spawn(command, workdir, env=env)
-        except OSError as exc:
-            spawn_error = f"Error: {exc}"
+        if remote is not None:
+            exit_code, remote_output, stream_truncated, cancelled, spawn_error, card = await _run_remote_user_shell(
+                remote,
+                command,
+                card=card,
+                on_card=renderer._set_card if renderer is not None else None,
+            )
         else:
-            async def _read_output() -> None:
-                nonlocal total_bytes, reported_bytes, reported_at, stream_truncated, card
-                assert proc is not None and tree is not None
-                stream = proc.stdout
-                if stream is None:
-                    return
-                while chunk := await stream.read(65536):
-                    if stream_truncated:
-                        continue
-                    if total_bytes + len(chunk) > MAX_STREAM_BYTES:
-                        chunk = chunk[: MAX_STREAM_BYTES - total_bytes]
-                        stream_truncated = True
-                        tree.kill()
-                    buf.add(chunk)
-                    total_bytes += len(chunk)
-                    if card is not None and renderer is not None and total_bytes - reported_bytes >= PROGRESS_STEP_BYTES:
-                        now = time.perf_counter()
-                        if now - reported_at >= PROGRESS_INTERVAL_S:
-                            reported_bytes, reported_at = total_bytes, now
-                            card = replace(card, progress=f"已讀取 {fmt_bytes(total_bytes)}")
-                            renderer._set_card(card)
-
-            reader = asyncio.create_task(_read_output())
             try:
-                await wait_exited(proc)
+                proc, tree = await spawn(command, workdir, env=env)
+            except OSError as exc:
+                spawn_error = f"Error: {exc}"
+            else:
+                async def _read_output() -> None:
+                    nonlocal total_bytes, reported_bytes, reported_at, stream_truncated, card
+                    assert proc is not None and tree is not None
+                    stream = proc.stdout
+                    if stream is None:
+                        return
+                    while chunk := await stream.read(65536):
+                        if stream_truncated:
+                            continue
+                        if total_bytes + len(chunk) > MAX_STREAM_BYTES:
+                            chunk = chunk[: MAX_STREAM_BYTES - total_bytes]
+                            stream_truncated = True
+                            tree.kill()
+                        buf.add(chunk)
+                        total_bytes += len(chunk)
+                        if card is not None and renderer is not None and total_bytes - reported_bytes >= PROGRESS_STEP_BYTES:
+                            now = time.perf_counter()
+                            if now - reported_at >= PROGRESS_INTERVAL_S:
+                                reported_bytes, reported_at = total_bytes, now
+                                card = replace(card, progress=f"已讀取 {fmt_bytes(total_bytes)}")
+                                renderer._set_card(card)
+
+                reader = asyncio.create_task(_read_output())
                 try:
-                    async with asyncio.timeout(PIPE_CLOSE_GRACE_S):
-                        await asyncio.shield(reader)
-                except TimeoutError:
-                    tree.kill()
-            except asyncio.CancelledError:
-                cancelled = True
-                _uncancel_current()
-                try:
-                    await tree.terminate()
-                except asyncio.CancelledError:
-                    _uncancel_current()
-                    tree.kill()
-            finally:
-                tree.kill()
-                if reader is not None:
+                    await wait_exited(proc)
                     try:
                         async with asyncio.timeout(PIPE_CLOSE_GRACE_S):
-                            await reader
+                            await asyncio.shield(reader)
+                    except TimeoutError:
+                        tree.kill()
+                except asyncio.CancelledError:
+                    cancelled = True
+                    _uncancel_current()
+                    try:
+                        await tree.terminate()
+                    except asyncio.CancelledError:
+                        _uncancel_current()
+                        tree.kill()
+                finally:
+                    tree.kill()
+                    if reader is not None:
+                        try:
+                            async with asyncio.timeout(PIPE_CLOSE_GRACE_S):
+                                await reader
+                        except (TimeoutError, asyncio.CancelledError, OSError, ValueError):
+                            reader.cancel()
+                            await asyncio.gather(reader, return_exceptions=True)
+                    try:
+                        async with asyncio.timeout(PIPE_CLOSE_GRACE_S):
+                            await proc.wait()
                     except (TimeoutError, asyncio.CancelledError, OSError, ValueError):
-                        reader.cancel()
-                        await asyncio.gather(reader, return_exceptions=True)
-                try:
-                    async with asyncio.timeout(PIPE_CLOSE_GRACE_S):
-                        await proc.wait()
-                except (TimeoutError, asyncio.CancelledError, OSError, ValueError):
-                    pass
-                exit_code = proc.returncode
+                        pass
+                    exit_code = proc.returncode
     finally:
         if ui_store is not None:
             ui_store.update(idle)
 
     duration_s = max(0.0, time.monotonic() - started)
-    raw_output = spawn_error if spawn_error else decode(buf.value())
+    if spawn_error:
+        raw_output = spawn_error
+    elif remote_output is not None:
+        raw_output = remote_output
+    else:
+        raw_output = decode(buf.value())
     redacted_output = _scrub(raw_output, known)
     max_chars = int_constant("USER_SHELL_CONTEXT_CHARS")
     truncated = stream_truncated or bool(buf._omitted) or len(redacted_output) > max_chars

@@ -309,6 +309,18 @@ BUSINESS_CAPABILITY_INDEX: tuple[Capability, ...] = (
         ("tools/mcp/client.py", "tools/mcp/http.py", "tools/mcp/oauth.py", "tools/mcp/elicitation.py"),
     ),
     Capability(
+        "Remote SSH Target & Single-Pipe Stdio Worker",
+        "RemoteTarget URI/POSIX helpers, inline pure-stdlib Python worker over native OpenSSH stdin/stdout NDJSON pipe, fail-explicit disconnect and lazy reconnect",
+        (
+            "utils/remote.py",
+            "tools/remote/__init__.py",
+            "tools/remote/worker_src.py",
+            "tools/remote/transport.py",
+            "tools/remote/backend.py",
+        ),
+        ("Remote Target",),
+    ),
+    Capability(
         "Tiered OS Sandboxing & Network Allowlist Proxy",
         "Docker, WSL+bwrap, Linux bwrap, macOS seatbelt, Windows Job Object isolation and stdlib HTTP/CONNECT domain-allowlist proxy",
         ("sandbox/sandbox.py", "sandbox/proxy.py"),

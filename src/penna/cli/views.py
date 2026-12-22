@@ -135,13 +135,19 @@ def status_view(app: App, c: Console) -> list[RenderableType]:
     active_effort = (getattr(app.cfg, "effort", None)
                      or getattr(getattr(agent.scope.model, "sampling", None), "effort", None))
     effort_text = (active_effort or "預設") if levels else "不支援"
+    remote = getattr(agent.services, "remote", None)
+    workdir_rows = (
+        [("遠端目標", remote.target.display_label()), ("工作目錄", remote.cwd)]
+        if remote is not None
+        else [("工作目錄", str(agent.scope.workdir))]
+    )
     rows = [
         ("版本", f"penna {__version__}"),
         ("模型", (agent.scope.model.name or "(未設定)") if agent.scope.model is not None else "未設定（輸入 /model 新增節點）"),
         ("推論程度", effort_text),
         ("服務位址", mask_url_password(str(client.base_url) if client else str(getattr(app.cfg, "base_url", "")))),
         ("權限模式", agent.config.mode),
-        ("工作目錄", str(agent.scope.workdir)),
+        *workdir_rows,
         ("對話", f"{agent.scope.session.id}（{len(agent.scope.session.messages)} 則訊息）"),
         ("回覆語言", agent.config.language or "（未設定，用模型預設）"),
         ("工具", f"{len(agent.scope.tools.names())} 個"),
@@ -256,9 +262,9 @@ def _session_day(stem: str) -> str | None:
         return None
 
 
-def collect_stats(workdir: Path) -> HistoryStats:
+def collect_stats(workdir: Path, *, workspace_key: str | None = None) -> HistoryStats:
     st = HistoryStats()
-    d = sessions_dir(workdir)
+    d = sessions_dir(workdir, workspace_key=workspace_key)
     if not d.is_dir():
         return st
     for path in sorted(d.glob("*.jsonl")):
@@ -340,7 +346,8 @@ def activity_heatmap(c: Console, days: Counter, today: dt.date, weeks: int = HEA
 
 
 def stats_view(app: App, c: Console, *, today: dt.date | None = None) -> list[RenderableType]:
-    st = collect_stats(app.agent.scope.workdir)
+    ws_key = getattr(app.agent.scope.session, "workspace_key", None)
+    st = collect_stats(app.agent.scope.workdir, workspace_key=ws_key)
     today = today or dt.date.today()
     if not st.sessions:
         return [section(c, "統計", Text("這個工作目錄還沒有對話存檔（~/.penna/projects/）", style="dim"))]

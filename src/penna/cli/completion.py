@@ -174,7 +174,8 @@ DEFAULT_ALIASES: dict[str, str] = {
 
 def make_completer(commands: SlashCommands, workdir: Path,
                    read_denied: Callable[[], Denied] | None = None,
-                   aliases: Mapping[str, str] | None = None) -> Any:
+                   aliases: Mapping[str, str] | None = None,
+                   *, is_remote: bool | Callable[[], bool] = False) -> Any:
     """commands 可以是固定的清單，也可以是每次補全時才呼叫的函式（Skill 熱載入後，補全清單馬上跟著變）。
     read_denied 每次掃描前取一次讀取拒絕規則（規則可能在對話中改變）。
     aliases 是別名 → 指令名稱；沒給時用內建指令的別名表。"""
@@ -189,15 +190,21 @@ def make_completer(commands: SlashCommands, workdir: Path,
     def last_word(text: str) -> str:
         return text.rsplit(None, 1)[-1] if text.strip() and not text[-1].isspace() else ""
 
+    def at_disabled() -> bool:
+        return bool(is_remote()) if callable(is_remote) else bool(is_remote)
+
     class ReplCompleter(Completer):
         async def get_completions_async(self, document, complete_event):
             """要重新掃描專案的 @ 查詢才放到背景執行緒（大型專案第一次掃描不卡住打字）；
             其餘照常同步算完：背景執行時補全狀態會先空著，↑ 這類按鍵會被那個空狀態攔走。"""
-            if last_word(document.text_before_cursor).startswith("@") and not scan_is_cached(workdir):
-                from prompt_toolkit.completion import ThreadedCompleter
-                async for c in ThreadedCompleter(self).get_completions_async(document, complete_event):
-                    yield c
-                return
+            if last_word(document.text_before_cursor).startswith("@"):
+                if at_disabled():
+                    return
+                if not scan_is_cached(workdir):
+                    from prompt_toolkit.completion import ThreadedCompleter
+                    async for c in ThreadedCompleter(self).get_completions_async(document, complete_event):
+                        yield c
+                    return
             for c in self.get_completions(document, complete_event):
                 yield c
 
@@ -205,6 +212,8 @@ def make_completer(commands: SlashCommands, workdir: Path,
             text = document.text_before_cursor
             word = last_word(text)
             if word.startswith("@"):
+                if at_disabled():
+                    return
                 denied = read_denied() if read_denied is not None else None
                 for rel, is_dir in at_path_candidates(workdir, word[1:], denied):
                     yield Completion("@" + rel, start_position=-len(word),
