@@ -125,12 +125,8 @@ def settings_reload_inputs(project: Any) -> tuple[tuple[Path, ...], tuple[str, .
     )
     return skill_paths, settings.plugin_paths, settings.disabled_plugins
 
-def refresh_project(app: App) -> bool:
-    """說明檔、SKILL.md、Plugin Packs 或設定檔有變就重新載入專案，新的 Skill 與 Agent 馬上能用；只印出這次新出現的讀取問題。
-    也把內建指令加上 /<skill> 同步到輸入框的補全清單。回傳是否重新載入。"""
-    project = app.agent.services.project
-    if project is None:
-        return False
+def _check_and_reload_project(project: ProjectContext) -> ProjectContext | None:
+    """Offloadable disk scan: return reloaded ProjectContext when stale, else None."""
     loaded = settings_reload_inputs(project)
     if loaded is None:
         stale = project.is_stale()
@@ -141,26 +137,52 @@ def refresh_project(app: App) -> bool:
             plugin_paths=plugin_paths,
             disabled_plugins=disabled_plugins,
         )
-    if stale:
-        if loaded is None:
-            fresh = project.reloaded()
-        else:
-            skill_paths, plugin_paths, disabled_plugins = loaded
-            fresh = project.reloaded(
-                skill_paths=skill_paths,
-                plugin_paths=plugin_paths,
-                disabled_plugins=disabled_plugins,
-            )
+    if not stale:
+        return None
+    if loaded is None:
+        return project.reloaded()
+    skill_paths, plugin_paths, disabled_plugins = loaded
+    return project.reloaded(
+        skill_paths=skill_paths,
+        plugin_paths=plugin_paths,
+        disabled_plugins=disabled_plugins,
+    )
+
+
+def _apply_reloaded_project(app: App, old_project: ProjectContext, fresh: ProjectContext | None) -> bool:
+    project = old_project
+    if fresh is not None:
         app.agent.use_project(fresh)
         reload_agent_defs(app, fresh)
         console = getattr(app, "console", None)
         if console is not None:
             for err in fresh.errors:
-                if err not in project.errors:
+                if err not in old_project.errors:
                     console.print(Text(f"Skill 讀取問題：{err}", style="yellow"), soft_wrap=True)
         project = fresh
     sync_slash_commands(app, project)
-    return stale
+    return fresh is not None
+
+
+def refresh_project(app: App) -> bool:
+    """說明檔、SKILL.md、Plugin Packs 或設定檔有變就重新載入專案，新的 Skill 與 Agent 馬上能用；只印出這次新出現的讀取問題。
+    也把內建指令加上 /<skill> 同步到輸入框的補全清單。回傳是否重新載入。"""
+    project = app.agent.services.project
+    if project is None:
+        return False
+    fresh = _check_and_reload_project(project)
+    return _apply_reloaded_project(app, project, fresh)
+
+
+async def refresh_project_async(app: App) -> bool:
+    """Async variant of refresh_project that runs settings/source_stamp disk scans off the event loop."""
+    project = app.agent.services.project
+    if project is None:
+        return False
+    fresh = await asyncio.to_thread(_check_and_reload_project, project)
+    if app.agent.services.project is not project:
+        return False
+    return _apply_reloaded_project(app, project, fresh)
 
 def all_slash_commands(project: ProjectContext | None) -> list[tuple[str, str]]:
     """補全用的指令清單：內建指令，加上每個 Skill（/名稱，說明前面標 [skill]）。
@@ -415,7 +437,7 @@ def skill_command_prompt(line: str, project: Any, session: Session, *, tool_name
     return expand_inline_skills(stripped, project, session, tool_names=tool_names, notify=notify)
 
 async def dispatch(line: str, app: App) -> Result:
-    refresh_project(app)
+    await refresh_project_async(app)
     stripped = line.strip()
     parts = re.split(r"[ \t]+", stripped, maxsplit=1) if stripped else [""]
     cmd, rest = (parts + ["", ""])[:2]

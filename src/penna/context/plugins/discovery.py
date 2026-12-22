@@ -163,18 +163,20 @@ def _is_exec_approved(
     approved_folds: set[str],
     *,
     workdir: Path | None = None,
+    workdir_norm: str | None = None,
 ) -> bool:
     p_fold = prefix.casefold()
     if scope == "project":
         if f"project:{p_fold}" in approved_folds:
             return True
-        if workdir is not None:
+        wd_norm = workdir_norm
+        if wd_norm is None and workdir is not None:
             try:
                 wd_norm = os.path.normcase(str(Path(workdir).resolve())).casefold()
             except OSError:
                 wd_norm = os.path.normcase(str(workdir)).casefold()
-            if f"project:{wd_norm}:{p_fold}" in approved_folds:
-                return True
+        if wd_norm is not None and f"project:{wd_norm}:{p_fold}" in approved_folds:
+            return True
         return False
     return p_fold in approved_folds or f"user:{p_fold}" in approved_folds
 
@@ -317,9 +319,16 @@ def discover_plugins(
     agents: dict[str, PluginAgentAsset] = {}
     agent_folds: dict[str, PluginAgentAsset] = {}
 
+    workdir_norm: str | None = None
+    if workdir is not None:
+        try:
+            workdir_norm = os.path.normcase(str(Path(workdir).resolve())).casefold()
+        except OSError:
+            workdir_norm = os.path.normcase(str(workdir)).casefold()
+
     for root, source, plugin_id, removable, scope in raw_candidates:
         try:
-            root_key = os.path.normcase(str(root.resolve(strict=True)))
+            resolved_root = root.resolve(strict=True)
         except (OSError, RuntimeError):
             all_notices.append(PluginNotice(
                 code="warning",
@@ -329,36 +338,37 @@ def discover_plugins(
                 severity="warning",
             ))
             continue
+        root_key = os.path.normcase(str(resolved_root))
         if root_key in seen_roots:
             continue
         seen_roots.add(root_key)
+        if not resolved_root.is_dir():
+            all_notices.append(PluginNotice(
+                code="warning",
+                pack=plugin_id,
+                path=root,
+                message=f"Skipped plugin path {root}: directory does not exist.",
+                severity="warning",
+            ))
+            continue
 
-        # Never pre-approve by folder name / plugin_id; only check normalized pack.prefix with scope isolation.
+        def _check_approved(prefix: str, _scope: PluginScope = scope) -> bool:
+            return _is_exec_approved(prefix, _scope, approved_folds, workdir_norm=workdir_norm)
+
+        # Never pre-approve by folder name / plugin_id; callback checks normalized manifest prefix with scope isolation.
         pack, pack_notices = load_plugin_pack(
-            root,
+            resolved_root,
             source=source,
             plugin_id=plugin_id,
             enabled=True,
             removable=removable,
             scope=scope,
-            exec_approved=False,
+            exec_approved_fn=_check_approved,
+            resolved_root=resolved_root,
         )
         if pack is None:
             all_notices.extend(pack_notices)
             continue
-        if _is_exec_approved(pack.prefix, scope, approved_folds, workdir=workdir):
-            pack, pack_notices = load_plugin_pack(
-                root,
-                source=source,
-                plugin_id=plugin_id,
-                enabled=True,
-                removable=removable,
-                scope=scope,
-                exec_approved=True,
-            )
-            if pack is None:
-                all_notices.extend(pack_notices)
-                continue
 
         is_disabled = (
             pack.prefix.casefold() in disabled_folds

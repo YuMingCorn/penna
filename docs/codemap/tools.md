@@ -21,8 +21,8 @@ Back to [CODEBASE_MAP.md](../../CODEBASE_MAP.md). Signatures are abbreviated wit
 
 - Types: [dataclass] `ToolOutput` (`:43`); [dataclass] `ToolContext` (`:54`) (`report_progress`, `send`, `forward`); [dataclass] `Tool` (`:95`) (`output_limit`, `is_mcp`, `is_read_only`, `is_parallel_safe`, `changes_files`, `render_call` (+3 more)); [dataclass] `ToolRegistry` (`:244`) (`add`, `get`, `edit_names`, `activate`, `activated_count`, `is_active` (+5 more))
 - Functions: `async_handler(fn: Callable[[_Args, _Ctx...) -> Callable[[_Args, _Ctx], Await...` (`:29`); `truncate(text: str, limit: int | None) -> str` (`:199`); `limit_output(text: str, limit: int | None, full_path: str) -> str` (`:206`); `obj(properties: dict[str, Any], required: list[str] | None) -> dict[str, Any]` (`:234`); `tool_search_tool(registry: ToolRegistry | None, max_results: int) -> Tool` (`:366`)
-- Imported by: `permission/engine.py`, `runtime/core/executor.py`, `runtime/subagent/policy.py`, `runtime/subagent/runner.py`, `runtime/subagent/slots.py`, `tools/__init__.py`, `tools/ask_user.py`, `tools/bash.py`, `tools/browser.py`, `tools/files/__init__.py`, `tools/files/edit.py`, `tools/files/read.py`, `tools/files/search.py`, `tools/mcp/client.py`, `tools/project.py`, `tools/symbols.py`, `tools/tasks.py`, `tools/web.py`, `tools/web_search.py`, `tools/worktree.py`
-- Tested by: `tests/agent_factory.py`, `tests/helpers/cov_gaps_executor.py`, `tests/helpers/task_state_and_normalization.py`, `tests/interrupt_helpers.py`, `tests/sigint_child.py`, `tests/sigkill_child.py`, `tests/test_activity_viewer.py`, `tests/test_adr0027_claude_aligned_memory.py`, `tests/test_agent_defs_compat.py`, `tests/test_behavioral_eval_gate.py`, `tests/test_error_text_secrets.py`, `tests/test_hot_reload_concurrency.py`, `tests/test_loop_guard_denial_format.py`, `tests/test_mcp_modern.py`, `tests/test_mcp_trust.py`, `tests/test_p0_process_tree.py`, `tests/test_p1_fixes.py`, `tests/test_permission_auto_tiers.py`, `tests/test_phase1_event_loop_and_dock.py`, `tests/test_prompt_cache_and_reminder.py`, `tests/test_props_adr_0004_0008.py`, `tests/test_props_forge_gaps.py`, `tests/test_props_forge_v3_security_context.py`, `tests/test_props_forge_v4.py`, `tests/test_props_forge_v5.py`, `tests/test_props_permission.py`, `tests/test_props_tools.py`, `tests/test_prove_permission.py`, `tests/test_sandbox.py`, `tests/test_session_wal.py`, `tests/test_structured_outputs.py`, `tests/test_subagent_budget.py`, `tests/test_subagent_handoff.py`, `tests/test_subagent_shared_write.py`, `tests/test_task_resilience_props.py`, `tests/test_tiered_loop_guard.py`
+- Imported by: `permission/engine.py`, `runtime/core/executor.py`, `runtime/subagent/policy.py`, `runtime/subagent/runner.py`, `runtime/subagent/slots.py`, `tools/__init__.py`, `tools/ask_user.py`, `tools/bash.py`, `tools/browser.py`, `tools/files/edit.py`, `tools/files/read.py`, `tools/files/search.py`, `tools/files/toolset.py`, `tools/mcp/client.py`, `tools/project.py`, `tools/symbols.py`, `tools/tasks.py`, `tools/web.py`, `tools/web_search.py`, `tools/worktree.py`
+- Tested by: `tests/agent_factory.py`, `tests/helpers/cov_gaps_executor.py`, `tests/helpers/task_state_and_normalization.py`, `tests/interrupt_helpers.py`, `tests/sigint_child.py`, `tests/sigkill_child.py`, `tests/test_activity_viewer.py`, `tests/test_adr0027_claude_aligned_memory.py`, `tests/test_agent_defs_compat.py`, `tests/test_behavioral_eval_gate.py`, `tests/test_error_text_secrets.py`, `tests/test_hot_reload_concurrency.py`, `tests/test_loop_guard_denial_format.py`, `tests/test_mcp_modern.py`, `tests/test_mcp_trust.py`, `tests/test_p0_process_tree.py`, `tests/test_p1_fixes.py`, `tests/test_permission_auto_tiers.py`, `tests/test_phase1_event_loop_and_dock.py`, `tests/test_prompt_cache_and_reminder.py`, `tests/test_props_adr_0004_0008.py`, `tests/test_props_forge_gaps.py`, `tests/test_props_forge_v3_security_context.py`, `tests/test_props_forge_v4.py`, `tests/test_props_forge_v5.py`, `tests/test_props_permission.py`, `tests/test_props_tools.py`, `tests/test_prove_permission.py`, `tests/test_sandbox.py`, `tests/test_session_wal.py`, `tests/test_structured_outputs.py`, `tests/test_subagent_budget.py`, `tests/test_subagent_handoff.py`, `tests/test_subagent_shared_write.py`, `tests/test_task_resilience_props.py`, `tests/test_tiered_loop_guard.py`, `tests/test_wave3b_perf.py`, `tests/test_wave3c_perf.py`
 
 ## `src/penna/tools/bash.py` (722L)
 
@@ -45,18 +45,19 @@ Back to [CODEBASE_MAP.md](../../CODEBASE_MAP.md). Signatures are abbreviated wit
 - Imported by: `tools/files/read.py`
 - Tested by: `tests/e2e/test_e2e_compaction_loop_torture.py`
 
-## `src/penna/tools/files/__init__.py` (110L)
+## `src/penna/tools/files/__init__.py` (79L)
+
+Lazy exports for file reading, editing, searching, and tool registration.
 
 - `__all__`: `AGENT_RECORD_DIRS`, `DOCUMENT_WRITER_HINTS`, `EOL_SAMPLE_BYTES`, `GREP_MODES`, `PRUNE_DIRS`, `QUOTE_FOLD`, `READ_DEDUP_PREFIX`, `READ_FOOTER_RESERVE`, `SYNTAX_CHECK_MAX_CHARS`, `denied_reads`, `file_tools`, `glob_regex`, `ignored_dirs`, `looks_binary`, `preview_file_change`, `read_token_budget`, `walk_files`
-- Functions: `file_tools(edit_reindent: bool) -> list[Tool]` (`:58`)
 - Imported by: `cli/completion.py`, `cli/render/tools.py`, `runtime/core/loop_guard.py`, `tools/__init__.py`, `tools/symbols.py`
-- Tested by: `tests/e2e/test_e2e_compaction_loop_torture.py`, `tests/test_loop_guard_denial_format.py`, `tests/test_p2_fixes.py`, `tests/test_permission_auto_tiers.py`, `tests/test_props_forge_v3_security_context.py`, `tests/test_runtime_protocol_and_trace_hardening.py`, `tests/test_search_respects_read_deny.py`
+- Tested by: `tests/e2e/test_e2e_compaction_loop_torture.py`, `tests/test_loop_guard_denial_format.py`, `tests/test_p2_fixes.py`, `tests/test_permission_auto_tiers.py`, `tests/test_props_forge_v3_security_context.py`, `tests/test_runtime_protocol_and_trace_hardening.py`, `tests/test_search_respects_read_deny.py`, `tests/test_wave3b_perf.py`
 
-## `src/penna/tools/files/edit.py` (630L)
+## `src/penna/tools/files/edit.py` (634L)
 
-- Functions: `write_file(args: dict[str, Any], ctx: ToolContext) -> str` (`:162`); `validate_edit_args(args: dict[str, Any]) -> str | None` (`:405`); `preview_file_change(tool_name: str, args: dict[str, Any], workdir: Path, *, max_lines: int | ...) -> tuple[str, int] | None` (`:484`); `edit_file(args: dict[str, Any], ctx: ToolContext, *, reindent: bool) -> str` (`:545`)
-- Imported by: `tools/files/__init__.py`
-- Tested by: `tests/test_adr0027_claude_aligned_memory.py`, `tests/test_props_adr_0004_0008.py`, `tests/test_props_tools.py`
+- Functions: `write_file(args: dict[str, Any], ctx: ToolContext) -> str` (`:162`); `validate_edit_args(args: dict[str, Any]) -> str | None` (`:406`); `preview_file_change(tool_name: str, args: dict[str, Any], workdir: Path, *, max_lines: int | ...) -> tuple[str, int] | None` (`:485`); `edit_file(args: dict[str, Any], ctx: ToolContext, *, reindent: bool) -> str` (`:546`)
+- Imported by: `tools/files/toolset.py`
+- Tested by: `tests/test_adr0027_claude_aligned_memory.py`, `tests/test_props_adr_0004_0008.py`, `tests/test_props_tools.py`, `tests/test_wave3b_perf.py`
 
 ## `src/penna/tools/files/images.py` (261L)
 
@@ -66,17 +67,23 @@ Image support for the Read tool: magic-byte detection, dimensions, and base64 at
 - Functions: `sniff_image_type(head: bytes) -> str | None` (`:58`); `is_valid_image(data: bytes, media_type: str) -> bool` (`:146`); `image_dimensions(data: bytes, media_type: str) -> tuple[int | None, int | None]` (`:215`); `sniff_image_file(path: Path) -> str | None` (`:226`); `extension_note(path: Path, media_type: str) -> str` (`:235`); `oversize_message(label: str, size: int) -> str` (`:243`); `load_image(path: Path, media_type: str) -> ImageAttachment | None` (`:250`)
 - Imported by: `tools/files/read.py`
 
-## `src/penna/tools/files/read.py` (385L)
+## `src/penna/tools/files/read.py` (453L)
 
-- Functions: `read_token_budget(window: int) -> int` (`:70`); `too_large(p: Path, label: str) -> str` (`:112`); `memory_stores(ctx: ToolContext) -> Sequence[FileMemoryStore]` (`:185`); `read_hashes(ctx: ToolContext) -> dict[Path, str]` (`:196`); `memory_store_for(ctx: ToolContext, p: Path) -> FileMemoryStore | None` (`:212`); `seen_memory_hash(ctx: ToolContext, p: Path) -> str | None` (`:217`); `set_memory_hash(ctx: ToolContext, p: Path, digest: str) -> None` (`:224`); `remember_memory_hash(ctx: ToolContext, p: Path, raw_bytes: bytes | None) -> str | None` (`:231`); `memory_hash_conflict(ctx: ToolContext, p: Path, action: str, raw_bytes: bytes | None) -> str` (`:242`); `file_read_digests(ctx: ToolContext) -> dict[Path, str]` (`:268`); `stale_read(ctx: ToolContext, p: Path, action: str) -> str` (`:283`); `remember_mtime(ctx: ToolContext, p: Path) -> None` (`:302`); `read_file(args: dict[str, Any], ctx: ToolContext) -> str | ToolOutput` (`:313`)
-- Imported by: `tools/files/__init__.py`, `tools/files/edit.py`
-- Tested by: `tests/test_adr0027_claude_aligned_memory.py`, `tests/test_props_tools.py`, `tests/test_tiered_loop_guard.py`
+- Functions: `read_token_budget(window: int) -> int` (`:72`); `too_large(p: Path, label: str, *, file_size: int | None) -> str` (`:114`); `memory_stores(ctx: ToolContext) -> Sequence[FileMemoryStore]` (`:187`); `read_hashes(ctx: ToolContext) -> dict[Path, str]` (`:198`); `memory_store_for(ctx: ToolContext, p: Path) -> FileMemoryStore | None` (`:214`); `seen_memory_hash(ctx: ToolContext, p: Path, *, resolved: Path | None) -> str | None` (`:219`); `set_memory_hash(ctx: ToolContext, p: Path, digest: str, *, resolved: Path | None) -> None` (`:227`); `remember_memory_hash(ctx: ToolContext, p: Path, raw_bytes: bytes | None, *, resolved: Path | N...) -> str | None` (`:235`); `memory_hash_conflict(ctx: ToolContext, p: Path, action: str, raw_bytes: bytes | None, *, resol...) -> str` (`:256`); `file_read_digests(ctx: ToolContext) -> dict[Path, str]` (`:292`); `stale_read(ctx: ToolContext, p: Path, action: str, *, raw_bytes: bytes | None, resol...) -> str` (`:307`); `remember_mtime(ctx: ToolContext, p: Path, *, raw_bytes: bytes | None, resolved: Path | N...) -> None` (`:341`); `read_file(args: dict[str, Any], ctx: ToolContext) -> str | ToolOutput` (`:363`)
+- Imported by: `tools/files/edit.py`, `tools/files/toolset.py`
+- Tested by: `tests/test_adr0027_claude_aligned_memory.py`, `tests/test_props_tools.py`, `tests/test_tiered_loop_guard.py`, `tests/test_wave3b_perf.py`
 
-## `src/penna/tools/files/search.py` (520L)
+## `src/penna/tools/files/search.py` (549L)
 
-- Functions: `ignored_dirs(workdir: Path) -> frozenset[str]` (`:41`); `denied_reads(ctx: ToolContext) -> Callable[[Path], bool] | None` (`:93`); `walk_files(root: Path, skip: frozenset[str], *, hidden: bool, max_depth: int | None,...) -> Iterator[os.DirEntry[str]]` (`:98`); `glob_regex(parts: list[str]) -> re.Pattern[str]` (`:177`); `glob_split(base: Path, parts: list[str]) -> tuple[Path, list[str]]` (`:188`); `glob_target(args: dict[str, Any], workdir: Path) -> Path` (`:196`); `glob_files(args: dict[str, Any], ctx: ToolContext) -> str` (`:217`); `filter_rg_lines(raw_lines: list[str], workdir: Path, base: Path, *, files_only: bool, cou...) -> list[str]` (`:313`); `grep_files(args: dict[str, Any], ctx: ToolContext) -> str` (`:445`)
-- Imported by: `tools/files/__init__.py`
-- Tested by: `tests/test_junction_and_tool_hardening.py`, `tests/test_props_forge_v3_security_context.py`, `tests/test_props_forge_v5.py`, `tests/test_search_respects_read_deny.py`
+- Functions: `ignored_dirs(workdir: Path) -> frozenset[str]` (`:45`); `denied_reads(ctx: ToolContext) -> Callable[[Path], bool] | None` (`:97`); `walk_files(root: Path, skip: frozenset[str], *, hidden: bool, max_depth: int | None,...) -> Iterator[os.DirEntry[str]]` (`:102`); `glob_regex(parts: list[str]) -> re.Pattern[str]` (`:199`); `glob_split(base: Path, parts: list[str]) -> tuple[Path, list[str]]` (`:210`); `glob_target(args: dict[str, Any], workdir: Path) -> Path` (`:218`); `glob_files(args: dict[str, Any], ctx: ToolContext) -> str` (`:239`); `filter_rg_lines(raw_lines: list[str], workdir: Path, base: Path, *, files_only: bool, cou...) -> list[str]` (`:338`); `grep_files(args: dict[str, Any], ctx: ToolContext) -> str` (`:474`)
+- Imported by: `tools/files/toolset.py`
+- Tested by: `tests/test_junction_and_tool_hardening.py`, `tests/test_props_forge_v3_security_context.py`, `tests/test_props_forge_v5.py`, `tests/test_search_respects_read_deny.py`, `tests/test_wave3b_perf.py`
+
+## `src/penna/tools/files/toolset.py` (66L)
+
+Factory assembling built-in file tools (Read, Write, Edit, Glob, Grep).
+
+- Functions: `file_tools(edit_reindent: bool) -> list[Tool]` (`:14`)
 
 ## `src/penna/tools/mcp/__init__.py` (31L)
 
@@ -84,12 +91,12 @@ Image support for the Read tool: magic-byte detection, dimensions, and base64 at
 - Imported by: `cli/app.py`
 - Tested by: `tests/helpers/mcp_process_tree.py`, `tests/test_acp_stdio.py`, `tests/test_error_text_secrets.py`, `tests/test_mcp_modern.py`, `tests/test_mcp_trust.py`, `tests/test_sandbox.py`
 
-## `src/penna/tools/mcp/client.py` (840L)
+## `src/penna/tools/mcp/client.py` (918L)
 
-- Types: [Exception] `MCPError` (`:66`); `MCPClient` (`:219`) (`running`, `stderr_tail`, `start`, `notify`, `request`, `close` (+1 more)); `MCPHttpClient` (`:413`) (`running`, `start`, `notify`, `request`, `close`); [dataclass] `MCPServerStatus` (`:651`); `MCPManager` (`:658`) (`start_one`, `start_all`, `reconnect`, `status_list`, `drop_server`, `close_all`)
-- Functions: `async mcp_tools_from_client(client: _MCPBaseClient, *, trusted: bool) -> list[Tool]` (`:389`)
+- Types: [Exception] `MCPError` (`:67`); `MCPClient` (`:219`) (`running`, `stderr_tail`, `start`, `notify`, `request`, `close` (+1 more)); `MCPHttpClient` (`:485`) (`running`, `start`, `notify`, `request`, `close`); [dataclass] `MCPServerStatus` (`:729`); `MCPManager` (`:736`) (`start_one`, `start_all`, `reconnect`, `status_list`, `drop_server`, `close_all`)
+- Functions: `async mcp_tools_from_client(client: _MCPBaseClient, *, trusted: bool) -> list[Tool]` (`:461`)
 - Imported by: `tools/mcp/__init__.py`
-- Tested by: `tests/test_process_tree_cleanup.py`
+- Tested by: `tests/test_process_tree_cleanup.py`, `tests/test_wave3b_perf.py`
 
 ## `src/penna/tools/mcp/elicitation.py` (329L)
 
@@ -129,11 +136,11 @@ Image support for the Read tool: magic-byte detection, dimensions, and base64 at
 - Functions: `extract_symbols(path: Path) -> list[Symbol]` (`:266`); `format_symbols(symbols: list[Symbol]) -> str` (`:305`); `symbol_tools() -> list[Tool]` (`:416`)
 - Imported by: `tools/__init__.py`
 
-## `src/penna/tools/tasks.py` (526L)
+## `src/penna/tools/tasks.py` (533L)
 
-- Functions: `task_tools(store: TaskStore) -> list[Tool]` (`:425`); `task_reminder_hook(store: TaskStore, every: int) -> Callable[[dict[str, Any]], st...` (`:501`)
+- Functions: `task_tools(store: TaskStore) -> list[Tool]` (`:425`); `task_reminder_hook(store: TaskStore, every: int) -> Callable[[dict[str, Any]], Aw...` (`:501`)
 - Imported by: `runtime/agent/wiring.py`
-- Tested by: `tests/helpers/task_state_and_normalization.py`, `tests/test_loop_guard_denial_format.py`, `tests/test_p2_fixes.py`, `tests/test_props_forge_gaps.py`, `tests/test_prove_permission.py`, `tests/test_task_resilience_props.py`
+- Tested by: `tests/helpers/task_state_and_normalization.py`, `tests/test_loop_guard_denial_format.py`, `tests/test_p2_fixes.py`, `tests/test_props_forge_gaps.py`, `tests/test_prove_permission.py`, `tests/test_task_resilience_props.py`, `tests/test_wave3b_perf.py`
 
 ## `src/penna/tools/web.py` (149L)
 

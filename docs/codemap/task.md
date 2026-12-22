@@ -15,12 +15,12 @@ Back to [CODEBASE_MAP.md](../../CODEBASE_MAP.md). Signatures are abbreviated wit
 - Imported by: `runtime/agent/agent.py`, `runtime/subagent/runner.py`
 - Tested by: `tests/runner_helpers.py`, `tests/test_session_wal.py`
 
-## `src/penna/task/store.py` (590L)
+## `src/penna/task/store.py` (636L)
 
-- Types: [Exception] `TaskError` (`:85`); [dataclass] `Task` (`:147`) (`line`); [dataclass] `TaskStore` (`:206`) (`add_listener`, `for_workdir`, `create`, `update`, `holds_live_claim`, `release_dead_claims` (+7 more))
+- Types: [Exception] `TaskError` (`:85`); [dataclass] `Task` (`:147`) (`line`); [dataclass] `TaskStore` (`:206`) (`add_listener`, `for_workdir`, `create`, `update`, `holds_live_claim`, `release_dead_claims` (+8 more))
 - Functions: `is_valid_task_id(task_id: str) -> bool` (`:97`); `check_status(status: str) -> None` (`:112`); `check_transition(task_id: str, old: str, new: str) -> None` (`:118`); `merge_metadata(current: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]` (`:127`); `is_delegated_child(parent_owner: str, child_agent: str) -> bool` (`:187`)
 - Imported by: `cli/app.py`, `runtime/subagent/policy.py`, `runtime/subagent/runner.py`, `task/worktree.py`, `tools/tasks.py`, `tools/worktree.py`
-- Tested by: `tests/helpers/commands.py`, `tests/helpers/cov_cli_commands.py`, `tests/helpers/input_layer.py`, `tests/helpers/mcp_process_tree.py`, `tests/helpers/settings_panel.py`, `tests/helpers/task_state_and_normalization.py`, `tests/race_child.py`, `tests/test_acp_stdio.py`, `tests/test_context_skills_grouping.py`, `tests/test_loop_guard_denial_format.py`, `tests/test_p2_fixes.py`, `tests/test_phase2_clear_status_borderless.py`, `tests/test_properties.py`, `tests/test_props_adr_0004_0008.py`, `tests/test_props_forge_v3_runtime_tui.py`, `tests/test_props_forge_v4.py`, `tests/test_props_forge_v5.py`, `tests/test_prove_forge_v5.py`, `tests/test_prove_permission.py`, `tests/test_task_resilience_props.py`
+- Tested by: `tests/helpers/commands.py`, `tests/helpers/cov_cli_commands.py`, `tests/helpers/input_layer.py`, `tests/helpers/mcp_process_tree.py`, `tests/helpers/settings_panel.py`, `tests/helpers/task_state_and_normalization.py`, `tests/race_child.py`, `tests/test_acp_stdio.py`, `tests/test_context_skills_grouping.py`, `tests/test_loop_guard_denial_format.py`, `tests/test_p2_fixes.py`, `tests/test_phase2_clear_status_borderless.py`, `tests/test_properties.py`, `tests/test_props_adr_0004_0008.py`, `tests/test_props_forge_v3_runtime_tui.py`, `tests/test_props_forge_v4.py`, `tests/test_props_forge_v5.py`, `tests/test_prove_forge_v5.py`, `tests/test_prove_permission.py`, `tests/test_task_resilience_props.py`, `tests/test_wave3b_perf.py`
 
 ## `src/penna/task/worktree.py` (211L)
 

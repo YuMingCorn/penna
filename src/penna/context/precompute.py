@@ -39,6 +39,7 @@ from penna.context.compact import (
     read_summary_reply,
     shard_instruction,
     shrink_for_summary,
+    text_quarters,
 )
 from penna.utils.redact import redact
 
@@ -94,6 +95,8 @@ class Sidecar:
     on_change: Callable[..., Any] | None = field(default=None, repr=False)
     model: str = ""
     activity_id: str = ""
+    prefix_epoch: int | None = None
+    prefix_refs: tuple[object, ...] = field(default=(), repr=False)
 
     def _move(self, to: SidecarState, *, summary: str = "", error: str = "", reason: str = "",
               defer_disk: bool = False) -> bool:
@@ -134,9 +137,23 @@ class Sidecar:
         return (self.state is SidecarState.READY and self.prefix_hash == prefix_hash
                 and self.system_hash == system_hash)
 
-    def is_stale_for(self, messages: Sequence[dict[str, Any]]) -> bool:
+    def is_stale_for(self, messages: Sequence[dict[str, Any]], *, prefix_epoch: int | None = None) -> bool:
         """True once the covered prefix has shrunk or diverged so this Sidecar can never be swapped in."""
-        return len(messages) < self.snapshot or prefix_hash(list(messages), self.snapshot) != self.prefix_hash
+        if len(messages) < self.snapshot:
+            return True
+        if self.prefix_epoch is not None and prefix_epoch is not None and prefix_epoch == self.prefix_epoch:
+            return False
+        if (self.prefix_refs and len(self.prefix_refs) == self.snapshot
+                and all(a is b for a, b in zip(self.prefix_refs, messages))):
+            if prefix_epoch is not None:
+                self.prefix_epoch = prefix_epoch
+            return False
+        if prefix_hash(list(messages), self.snapshot) != self.prefix_hash:
+            return True
+        if prefix_epoch is not None:
+            self.prefix_epoch = prefix_epoch
+        self.prefix_refs = tuple(messages[:self.snapshot])
+        return False
 
     def start(self, work: Callable[[], Coroutine[Any, Any, str]]) -> None:
         """Run work() in the background; the task moves the state when it ends. The coroutine is made inside the task,
@@ -318,15 +335,22 @@ def join_user_messages(old: str, new: str, budget: int) -> str:
     """Old and new section-6 text joined (old first). Over `budget` tokens, the oldest messages are cut to their first
     line with a pointer to the Transcript, one by one, until it fits or only the newest message is left whole."""
     items = [*_items(old), *_items(new)]
-
-    def render() -> str:
-        return "\n".join(f"<{USER_MESSAGE_TAG}>\n{i}\n</{USER_MESSAGE_TAG}>" for i in items)
-
+    wrapped = [f"<{USER_MESSAGE_TAG}>\n{i}\n</{USER_MESSAGE_TAG}>" for i in items]
+    quarters = [text_quarters(w) for w in wrapped]
+    # text_quarters is strictly additive per character; each "\n" separator adds 1 quarter.
+    total_quarters = sum(quarters) + max(0, len(wrapped) - 1)
     for n in range(len(items) - 1):
-        if estimate_text(render()) <= budget:
+        if total_quarters // 4 <= budget:
             break
-        items[n] = _shorten(items[n])
-    return render()
+        shortened = _shorten(items[n])
+        if shortened != items[n]:
+            items[n] = shortened
+            new_w = f"<{USER_MESSAGE_TAG}>\n{shortened}\n</{USER_MESSAGE_TAG}>"
+            new_q = text_quarters(new_w)
+            total_quarters += new_q - quarters[n]
+            wrapped[n] = new_w
+            quarters[n] = new_q
+    return "\n".join(wrapped)
 
 
 # What the system puts into a user message besides the user's own words (see USER_MESSAGE_EXCLUSIONS in compact.py).

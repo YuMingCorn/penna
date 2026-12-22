@@ -13,10 +13,11 @@ This module is pure: no file, environment or JSON access.
 
 from __future__ import annotations
 
-import os
 from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple
+
+from penna.config.primitives import env_items
 
 SOURCES: tuple[str, ...] = ("default", "packaged_env", "user_env", "user", "project", "project_env", "local", "env", "flag")
 RANK: dict[str, int] = {name: i for i, name in enumerate(SOURCES)}
@@ -125,7 +126,7 @@ class SourceInputs:
                 flags: Mapping[str, Any]) -> "SourceInputs":
         """Real environment = os.environ minus the names that were copied in from .env files (those are not real)."""
         skip = set(injected)
-        return cls({k: v for k, v in os.environ.items() if k in names and k not in skip},
+        return cls({k: v for k, v in env_items() if k in names and k not in skip},
                    tuple(DotenvFile(f.source, f.path, {k: v for k, v in f.values.items() if k in names}) for f in dotenv),
                    dict(flags))
 

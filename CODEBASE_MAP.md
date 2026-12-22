@@ -3,7 +3,7 @@
 
 # Penna Codebase Map
 
-Static navigation index for `src/penna/` (190 Python files, 83,254 lines, 11 subpackages). All module paths below are relative to `src/penna/`.
+Static navigation index for `src/penna/` (192 Python files, 84,523 lines, 11 subpackages). All module paths below are relative to `src/penna/`.
 Full signatures, imported-by and tested-by live in `docs/codemap/<subpkg>.md`; signatures there are abbreviated with `...` and long name lists end with `(+N more)`.
 Visual architecture suites: `docs/diagrams/penna/index.html` and `docs/diagrams/guardrails/index.html`.
 
@@ -13,17 +13,17 @@ Enforced acyclic DAG (`scripts/guard.py` + `tests/test_architecture_layers.py`):
 
 | Subpackage | Files | Lines | Actual Runtime Deps | Allowed Max Deps | Primary Responsibility |
 | --- | ---: | ---: | --- | --- | --- |
-| [`config/`](docs/codemap/config.md) | 8 | 1,203 | (none) | (none) | Constants, defaults, layered setting specs, permission modes, env boundary |
+| [`config/`](docs/codemap/config.md) | 8 | 1,224 | (none) | (none) | Constants, defaults, layered setting specs, permission modes, env boundary |
 | [`utils/`](docs/codemap/utils.md) | 14 | 1,807 | `config` | `config` | Atomic I/O, file locks, secret redaction, path safety, typed runtime events |
-| [`runtime/`](docs/codemap/runtime.md) | 22 | 11,489 | `config`, `context`, `model`, `permission`, `sandbox`, `task`, `tools`, `trace`, `utils` | `config`, `context`, `model`, `permission`, `sandbox`, `task`, `tools`, `trace`, `utils` | Agent services container, TurnRunner loop, StreamingToolExecutor, LoopGuard, hooks, subagent runner |
-| [`model/`](docs/codemap/model.md) | 17 | 7,106 | `config`, `utils` | `config`, `utils` | OpenAI-compatible & native LLM clients, dialect negotiation, ModelPool, repetition & structured outputs |
-| [`context/`](docs/codemap/context.md) | 23 | 14,602 | `config`, `model`, `trace`, `utils` | `config`, `model`, `trace`, `utils` | Append-only Session WAL, ProjectContext, skills/plugins, scoped memory, prompt prefix & compaction |
-| [`permission/`](docs/codemap/permission.md) | 5 | 3,182 | `config`, `context`, `model`, `sandbox`, `tools`, `utils` | `config`, `context`, `model`, `sandbox`, `tools`, `utils` | Deterministic 6-mode PermissionEngine, Bash lexical policy, trust gate, Git checkpoints |
-| [`task/`](docs/codemap/task.md) | 4 | 1,046 | `config`, `utils` | `config`, `utils` | File-locked session Task DAG store, background runner, and Git worktree isolation |
-| [`tools/`](docs/codemap/tools.md) | 23 | 7,927 | `config`, `context`, `sandbox`, `task`, `utils` | `config`, `context`, `sandbox`, `task`, `utils` | ToolRegistry, built-in file/bash/web/symbol/browser tools, and modern MCP client |
-| [`trace/`](docs/codemap/trace.md) | 6 | 3,320 | `config`, `model`, `utils` | `config`, `model`, `utils` | Lossless execution trace recorder, observability log, cache diagnostics, SFT/ATIF export |
+| [`runtime/`](docs/codemap/runtime.md) | 22 | 11,614 | `config`, `context`, `model`, `permission`, `sandbox`, `task`, `tools`, `trace`, `utils` | `config`, `context`, `model`, `permission`, `sandbox`, `task`, `tools`, `trace`, `utils` | Agent services container, TurnRunner loop, StreamingToolExecutor, LoopGuard, hooks, subagent runner |
+| [`model/`](docs/codemap/model.md) | 17 | 7,180 | `config`, `utils` | `config`, `utils` | OpenAI-compatible & native LLM clients, dialect negotiation, ModelPool, repetition & structured outputs |
+| [`context/`](docs/codemap/context.md) | 23 | 15,094 | `config`, `model`, `trace`, `utils` | `config`, `model`, `trace`, `utils` | Append-only Session WAL, ProjectContext, skills/plugins, scoped memory, prompt prefix & compaction |
+| [`permission/`](docs/codemap/permission.md) | 6 | 3,299 | `config`, `context`, `model`, `sandbox`, `tools`, `utils` | `config`, `context`, `model`, `sandbox`, `tools`, `utils` | Deterministic 6-mode PermissionEngine, Bash lexical policy, trust gate, Git checkpoints |
+| [`task/`](docs/codemap/task.md) | 4 | 1,092 | `config`, `utils` | `config`, `utils` | File-locked session Task DAG store, background runner, and Git worktree isolation |
+| [`tools/`](docs/codemap/tools.md) | 24 | 8,148 | `config`, `context`, `sandbox`, `task`, `utils` | `config`, `context`, `sandbox`, `task`, `utils` | ToolRegistry, built-in file/bash/web/symbol/browser tools, and modern MCP client |
+| [`trace/`](docs/codemap/trace.md) | 6 | 3,413 | `config`, `model`, `utils` | `config`, `model`, `utils` | Lossless execution trace recorder, observability log, cache diagnostics, SFT/ATIF export |
 | [`sandbox/`](docs/codemap/sandbox.md) | 3 | 1,331 | `utils` | `config`, `utils` | OS sandboxing backends (Job Object/bwrap/seatbelt/Docker/WSL) and allowlist proxy |
-| [`cli/`](docs/codemap/cli.md) | 63 | 30,224 | `config`, `context`, `model`, `permission`, `runtime`, `sandbox`, `task`, `tools`, `trace`, `utils` | `config`, `context`, `model`, `permission`, `runtime`, `sandbox`, `task`, `tools`, `trace`, `utils` | Lazy-boot CLI entrypoint, fullscreen prompt_toolkit TUI, renderers, panels, slash commands, trace CLI, ACP |
+| [`cli/`](docs/codemap/cli.md) | 63 | 30,304 | `config`, `context`, `model`, `permission`, `runtime`, `sandbox`, `task`, `tools`, `trace`, `utils` | `config`, `context`, `model`, `permission`, `runtime`, `sandbox`, `task`, `tools`, `trace`, `utils` | Lazy-boot CLI entrypoint, fullscreen prompt_toolkit TUI, renderers, panels, slash commands, trace CLI, ACP |
 
 ## 2. Business Capability & Feature Quick-Find
 
@@ -44,8 +44,8 @@ Enforced acyclic DAG (`scripts/guard.py` + `tests/test_architecture_layers.py`):
 | **Multi-Node ModelPool, Failover & Dialect Negotiation** | Role routing (lead/subagent/classifier/compact), CircuitBreaker, Endpoint semaphore/slots, local engine dialects, pricing & capabilities | Model Node, Role Route, Model Tier, Health Probe, Server Capabilities, Decoding Parameters | `model/pool.py`, `model/endpoint.py`, `model/dialect.py`, `model/capabilities.py`, `model/pricing.py`, `model/sampling.py` |
 | **LLM Clients, Cloud Providers & Output Guardrails** | OpenAI SSE client, native Anthropic/Gemini/Codex providers, OutputSchema structured JSON, RepetitionDetector, ThinkSplitter, PermissionClassifier | — | `model/client.py`, `model/providers/__init__.py`, `model/providers/base.py`, `model/providers/anthropic.py`, `model/providers/gemini.py`, `model/providers/codex.py`, `model/structured.py`, `model/repetition.py`, `model/thinking.py`, `model/classifier.py` |
 | **Execution Trace v2, Observability & Dataset Export** | Content-addressed lossless Trace recorder, 5-pillar ObservabilityLog, cache-bust attribution, A/B diff, SFT & ATIF v2.0 exporters | Execution Trace, Training Trajectory | `trace/recorder.py`, `trace/observability.py`, `trace/diagnostics.py`, `trace/export.py`, `trace/_redaction.py` |
-| **6-Mode PermissionEngine, Bash Policy, Trust & Checkpoints** | Deterministic deny>ask>allow rules, lexical Bash analyzer, workspace trust store, temporary-index Git snapshots & rewind | Plan Mode, Checkpoint, Rewind | `permission/engine.py`, `permission/bash_policy.py`, `permission/trust.py`, `permission/checkpoint.py` |
-| **Built-in ToolRegistry & Core Agent Tools** | Deferred ToolSearch activation, Read/Edit/Write/Glob/Grep/Images, Bash/Monitor jobs, WebFetch/WebSearch, Documents, Symbols, Playwright Browser, AskUser, Tasks/Worktree | Deferred Tool, Background Shell Job, Monitor Stream | `tools/__init__.py`, `tools/base.py`, `tools/schema.py`, `tools/files/read.py`, `tools/files/edit.py`, `tools/files/search.py`, `tools/files/images.py`, `tools/bash.py`, `tools/web.py`, `tools/web_search.py`, `tools/documents.py`, `tools/symbols.py`, `tools/browser.py`, `tools/ask_user.py`, `tools/project.py`, `tools/tasks.py`, `tools/worktree.py` |
+| **6-Mode PermissionEngine, Bash Policy, Trust & Checkpoints** | Deterministic deny>ask>allow rules, lexical Bash analyzer, workspace trust store, temporary-index Git snapshots & rewind | Plan Mode, Checkpoint, Rewind | `permission/engine.py`, `permission/bash_lex.py`, `permission/bash_policy.py`, `permission/trust.py`, `permission/checkpoint.py` |
+| **Built-in ToolRegistry & Core Agent Tools** | Deferred ToolSearch activation, Read/Edit/Write/Glob/Grep/Images, Bash/Monitor jobs, WebFetch/WebSearch, Documents, Symbols, Playwright Browser, AskUser, Tasks/Worktree | Deferred Tool, Background Shell Job, Monitor Stream | `tools/__init__.py`, `tools/base.py`, `tools/schema.py`, `tools/files/read.py`, `tools/files/edit.py`, `tools/files/search.py`, `tools/files/images.py`, `tools/files/toolset.py`, `tools/bash.py`, `tools/web.py`, `tools/web_search.py`, `tools/documents.py`, `tools/symbols.py`, `tools/browser.py`, `tools/ask_user.py`, `tools/project.py`, `tools/tasks.py`, `tools/worktree.py` |
 | **Modern MCP Client (Stdio, Streamable HTTP, OAuth, Elicitation)** | MCPManager lifecycle, dynamic deferred MCP tool synthesis, Streamable HTTP SSE, OAuth 2.1 PKCE, elicitation adapter | — | `tools/mcp/client.py`, `tools/mcp/http.py`, `tools/mcp/oauth.py`, `tools/mcp/elicitation.py` |
 | **Tiered OS Sandboxing & Network Allowlist Proxy** | Docker, WSL+bwrap, Linux bwrap, macOS seatbelt, Windows Job Object isolation and stdlib HTTP/CONNECT domain-allowlist proxy | — | `sandbox/sandbox.py`, `sandbox/proxy.py` |
 | **Task DAG Store, Background Runner & Git Worktrees** | File-locked task state machine with dependency blocking, async background runner, per-task Git worktree isolation & --no-ff merge | Task, Worktree Isolation | `task/store.py`, `task/runner.py`, `task/worktree.py` |
@@ -58,12 +58,15 @@ Enforced acyclic DAG (`scripts/guard.py` + `tests/test_architecture_layers.py`):
 | `__main__.py:1` | `python -m penna` | Package CLI entry delegating to `penna.cli:main` |
 | `cli/__init__.py:33` | `main(argv=None)` | Fast dispatch (`--version`, `acp`, `trace`, `--help`, fullscreen launch) |
 | `cli/launch.py:214` | `main(argv, *, boot)` | Early alt-screen frame + async `FullScreen` bootstrap |
-| `cli/app.py:277` | `build(...)` / `main(...)` | Composition root wiring `Agent`, `ModelPool`, `PermissionEngine`, `ToolRegistry` |
-| `runtime/core/loop.py:1281` | `query(...)` | Async Python SDK & runtime turn event stream |
+| `cli/app.py:280` | `build(...)` / `main(...)` | Composition root wiring `Agent`, `ModelPool`, `PermissionEngine`, `ToolRegistry` |
+| `runtime/core/loop.py:1242` | `query(...)` | Async Python SDK & runtime turn event stream |
 | `__init__.py:5` | `_LAZY` (5 entries) | Top-level SDK lazy re-exports (`__getattr__`) |
 | `cli/app.py:42` | `_LAZY_IMPORTS` (46 entries) | CLI composition root deferred symbols (`__getattr__`) |
 | `cli/commands/__init__.py:72` | `_EXPORT_MAP` (39 entries) | Slash command lazy registry (`__getattr__`) |
-| `cli/launch.py:329` | `_BACKGROUND_PRELOAD_MODULES` (3 entries) | Async post-Frame-1 background preload targets |
+| `cli/launch.py:331` | `_BACKGROUND_PRELOAD_MODULES` (3 entries) | Async post-Frame-1 background preload targets |
+| `model/__init__.py:21` | `_LAZY_IMPORTS` (7 entries) | Model package lazy re-exports (`__getattr__`) |
+| `runtime/agent/__init__.py:12` | `_LAZY_IMPORTS` (3 entries) | Runtime agent package lazy re-exports (`__getattr__`) |
+| `tools/files/__init__.py:33` | `_LAZY_IMPORTS` (17 entries) | File tools package lazy re-exports (`__getattr__`) |
 
 ## 4. Module Index
 
@@ -76,9 +79,9 @@ Enforced acyclic DAG (`scripts/guard.py` + `tests/test_architecture_layers.py`):
 - `config/__init__.py` (27L): Centralized configuration defaults for Penna. — `__all__` `CONSTANTS`, `DEFAULTS_REGISTRY`, `GROUPS`, `Constant`, `constant`, `export_defaults`, `float_constant`, `int_constant` (+1 more)
 - `config/defaults.py` (248L): Defaults Registry: every Operational Constant with its type, default, bounds, group and restart flag.
 - `config/modes.py` (20L): Permission mode constants and normalization (zero internal dependencies).
-- `config/primitives.py` (272L): Stateless configuration primitives, path resolvers, URL/key helpers, and ChildEnv.
+- `config/primitives.py` (292L): Stateless configuration primitives, path resolvers, URL/key helpers, and ChildEnv.
 - `config/rules.py` (29L): Permission rule dataclass and parser (zero internal dependencies).
-- `config/sources.py` (239L): Setting Sources and their one fixed order.
+- `config/sources.py` (240L): Setting Sources and their one fixed order.
 - `config/specs.py` (311L): Configuration field specification and sampling parameter validation (zero deps outside penna.config).
 - `config/spinner.py` (57L): Spinner presets, visual choices, and display-width-safe frame validation.
 
@@ -102,17 +105,17 @@ Enforced acyclic DAG (`scripts/guard.py` + `tests/test_architecture_layers.py`):
 ### `runtime/` (22 files) — [detail](docs/codemap/runtime.md)
 
 - `runtime/__init__.py` (0L)
-- `runtime/agent/__init__.py` (10L) — `__all__` `Agent`, `RunConfig`, `RuntimeServices`
-- `runtime/agent/agent.py` (783L) — `__all__` `CONFIG_DERIVATIONS`, `POLICY_KEY`, `POSITIVE_LIMITS`, `PROMPT_CONFIG_FIELDS`, `SCOPE_DERIVATIONS`, `SUBAGENT_AUTO_BUDGET_WINDOW_MULTIPLE`, `SUBAGENT_FALLBACK_TOKEN_BUDGET`, `Agent` (+20 more)
+- `runtime/agent/__init__.py` (30L): Lazy exports for agent container and run configuration types. — `__all__` `Agent`, `RunConfig`, `RuntimeServices`
+- `runtime/agent/agent.py` (831L) — `__all__` `CONFIG_DERIVATIONS`, `POLICY_KEY`, `POSITIVE_LIMITS`, `PROMPT_CONFIG_FIELDS`, `SCOPE_DERIVATIONS`, `SUBAGENT_AUTO_BUDGET_WINDOW_MULTIPLE`, `SUBAGENT_FALLBACK_TOKEN_BUDGET`, `Agent` (+20 more)
 - `runtime/agent/config.py` (528L) — `__all__` `CONFIG_DERIVATIONS`, `POLICY_KEY`, `POSITIVE_LIMITS`, `PROMPT_CONFIG_FIELDS`, `SCOPE_DERIVATIONS`, `SUBAGENT_AUTO_BUDGET_WINDOW_MULTIPLE`, `SUBAGENT_FALLBACK_TOKEN_BUDGET`, `AgentScope` (+20 more)
 - `runtime/agent/defs.py` (474L): File-defined Named Agents invoked by the Agent tool via subagent_type.
 - `runtime/agent/wiring.py` (57L) — `__all__` `attach_browser`, `attach_project`, `attach_subagents`, `attach_tasks`, `attach_worktrees`
 - `runtime/core/__init__.py` (0L)
 - `runtime/core/checks.py` (104L)
-- `runtime/core/compaction.py` (1290L): Context compaction at run time: when to clear old tool outputs, summarize, or swap in a precomputed Summary. — Protocols `Stage`
-- `runtime/core/executor.py` (974L)
+- `runtime/core/compaction.py` (1341L): Context compaction at run time: when to clear old tool outputs, summarize, or swap in a precomputed Summary. — Protocols `Stage`
+- `runtime/core/executor.py` (1019L)
 - `runtime/core/hooks.py` (780L): Lifecycle Hook dispatcher covering the thirteen agent loop events.
-- `runtime/core/loop.py` (1325L) — `__all__` `CanUseTool`, `PermissionResult`, `TurnDecision`, `TurnOutcome`, `TurnRunner`, `query`
+- `runtime/core/loop.py` (1286L) — `__all__` `CanUseTool`, `PermissionResult`, `TurnDecision`, `TurnOutcome`, `TurnRunner`, `query`
 - `runtime/core/loop_guard.py` (1358L): Tiered, peelable Loop Guard (Rule -> State -> LLM) for runtime doom-loop control (ADR 0002).
 - `runtime/core/replay.py` (637L): Zero-cost deterministic harness replay and redacted pytest fixture projection for Execution Trace v2.
 - `runtime/limits.py` (68L): Run token budget ledgers and subagent quota (RunLimits); re-exports bounded_gather and settle. — `__all__` `BudgetLedger`, `RunLimits`, `bounded_gather`, `settle`
@@ -126,13 +129,13 @@ Enforced acyclic DAG (`scripts/guard.py` + `tests/test_architecture_layers.py`):
 
 ### `model/` (17 files) — [detail](docs/codemap/model.md)
 
-- `model/__init__.py` (17L) — `__all__` `OutputSchema`, `RepetitionAlert`, `RepetitionConfig`, `RepetitionDetector`, `extract_structured_json`, `load_output_schema`, `validate_json_schema`
+- `model/__init__.py` (47L): Lazy exports for structured outputs and repetition detection. — `__all__` `OutputSchema`, `RepetitionAlert`, `RepetitionConfig`, `RepetitionDetector`, `extract_structured_json`, `load_output_schema`, `validate_json_schema`
 - `model/capabilities.py` (169L): Single source of truth for per-provider/dialect decoding parameter capabilities and effort levels.
 - `model/classifier.py` (228L)
-- `model/client.py` (1335L) — Protocols `ModelClient`
+- `model/client.py` (1360L) — Protocols `ModelClient`
 - `model/dialect.py` (393L)
 - `model/endpoint.py` (420L)
-- `model/pool.py` (2025L)
+- `model/pool.py` (2044L)
 - `model/pricing.py` (66L): Per-model token cost estimation in USD from a read-only pricing table.
 - `model/providers/__init__.py` (57L): Provider dispatch table mapping provider names to ModelClient classes. — `__all__` `DEFAULT_PROVIDER`, `PROVIDERS`, `AnthropicModel`, `CodexModel`, `GeminiModel`, `make_model`, `provider_key_from_env`, `validated_provider`
 - `model/providers/anthropic.py` (685L): Native Anthropic Messages API streaming provider.
@@ -147,45 +150,46 @@ Enforced acyclic DAG (`scripts/guard.py` + `tests/test_architecture_layers.py`):
 ### `context/` (23 files) — [detail](docs/codemap/context.md)
 
 - `context/__init__.py` (0L)
-- `context/compact.py` (2321L)
-- `context/config.py` (1112L)
+- `context/compact.py` (2359L)
+- `context/config.py` (1118L)
 - `context/frontmatter.py` (184L)
 - `context/memory/__init__.py` (1L): Persistent memory store, indexing, and background extraction for Penna.
-- `context/memory/extract.py` (1340L): Background memory extraction and consolidation with zero tool access (ADR 0005).
-- `context/memory/store.py` (2064L) — Protocols `MemoryStore`
+- `context/memory/extract.py` (1469L): Background memory extraction and consolidation with zero tool access (ADR 0005).
+- `context/memory/store.py` (2048L) — Protocols `MemoryStore`
 - `context/plugins/__init__.py` (110L): Global declarative Plugin Packs discovery, containment, and local pack management (ADR 0006). — `__all__` `FOREIGN_KNOWN_FIELDS`, `ITEM_NAME_RX`, `MAX_PLUGIN_PREFIX_LEN`, `PLUGIN_QUALIFIED_RX`, `PREFIX_RX`, `MarketplaceEntry`, `NoticeSeverity`, `PluginAgentAsset` (+36 more)
-- `context/plugins/discovery.py` (569L): Plugin Pack discovery across user, project, plugin_paths, and Claude sources.
+- `context/plugins/discovery.py` (579L): Plugin Pack discovery across user, project, plugin_paths, and Claude sources.
 - `context/plugins/install.py` (289L): Local Plugin Pack installation, removal, enable/trust toggles, and exec-approval cleanup.
-- `context/plugins/loader.py` (946L): Plugin Pack manifest, executable-surface, skill, and agent loaders.
+- `context/plugins/loader.py` (957L): Plugin Pack manifest, executable-surface, skill, and agent loaders.
 - `context/plugins/marketplace.py` (382L): Git clone helpers and Plugin Marketplace management (.claude-plugin/marketplace.json).
 - `context/plugins/models.py` (297L): Plugin Pack data models, constants, validation, and path-containment helpers.
-- `context/precompute.py` (578L): Precompute strategy: write the Summary in the background before the window is full, apply it later with a Swap. — Protocols `SummaryModel`
+- `context/precompute.py` (602L): Precompute strategy: write the Summary in the background before the window is full, apply it later with a Swap. — Protocols `SummaryModel`
 - `context/project.py` (767L)
 - `context/prompt.py` (201L)
 - `context/recap.py` (289L): Read-only /recap conversation summary with a deterministic local fallback.
-- `context/session.py` (885L)
+- `context/session.py` (1175L)
 - `context/settings.py` (1426L)
 - `context/skills/__init__.py` (1L): Skill installation and usage tracking for Penna.
 - `context/skills/install.py` (250L)
 - `context/skills/usage.py` (56L)
 - `context/user_file.py` (534L): The complete User file '~/.penna/settings.json' and its baseline 'settings.baseline.json'. — `__all__` `BASELINE_NAME`, `SLOTS`, `USER_FILE_NAME`, `Baseline`, `Slot`, `SyncReport`, `builtin_defaults`, `classify` (+12 more)
 
-### `permission/` (5 files) — [detail](docs/codemap/permission.md)
+### `permission/` (6 files) — [detail](docs/codemap/permission.md)
 
 - `permission/__init__.py` (0L)
+- `permission/bash_lex.py` (367L): POSIX shell lexical scanner and heredoc inspector for permission rule matching.
 - `permission/bash_policy.py` (800L): Shell command segmentation, read-only classification, and outside-workspace path checks.
 - `permission/checkpoint.py` (248L)
-- `permission/engine.py` (1825L) — Protocols `Classifier`
+- `permission/engine.py` (1575L) — Protocols `Classifier`
 - `permission/trust.py` (309L)
 
 ### `task/` (4 files) — [detail](docs/codemap/task.md)
 
 - `task/__init__.py` (0L)
 - `task/runner.py` (245L)
-- `task/store.py` (590L)
+- `task/store.py` (636L)
 - `task/worktree.py` (211L)
 
-### `tools/` (23 files) — [detail](docs/codemap/tools.md)
+### `tools/` (24 files) — [detail](docs/codemap/tools.md)
 
 - `tools/__init__.py` (38L) — `__all__` `Tool`, `ToolContext`, `ToolOutput`, `ToolRegistry`, `default_tools`, `tool_search_tool`
 - `tools/ask_user.py` (172L)
@@ -193,20 +197,21 @@ Enforced acyclic DAG (`scripts/guard.py` + `tests/test_architecture_layers.py`):
 - `tools/bash.py` (722L)
 - `tools/browser.py` (257L) — Protocols `BrowserBackend`
 - `tools/documents.py` (471L)
-- `tools/files/__init__.py` (110L) — `__all__` `AGENT_RECORD_DIRS`, `DOCUMENT_WRITER_HINTS`, `EOL_SAMPLE_BYTES`, `GREP_MODES`, `PRUNE_DIRS`, `QUOTE_FOLD`, `READ_DEDUP_PREFIX`, `READ_FOOTER_RESERVE` (+9 more)
-- `tools/files/edit.py` (630L)
+- `tools/files/__init__.py` (79L): Lazy exports for file reading, editing, searching, and tool registration. — `__all__` `AGENT_RECORD_DIRS`, `DOCUMENT_WRITER_HINTS`, `EOL_SAMPLE_BYTES`, `GREP_MODES`, `PRUNE_DIRS`, `QUOTE_FOLD`, `READ_DEDUP_PREFIX`, `READ_FOOTER_RESERVE` (+9 more)
+- `tools/files/edit.py` (634L)
 - `tools/files/images.py` (261L): Image support for the Read tool: magic-byte detection, dimensions, and base64 attachments.
-- `tools/files/read.py` (385L)
-- `tools/files/search.py` (520L)
+- `tools/files/read.py` (453L)
+- `tools/files/search.py` (549L)
+- `tools/files/toolset.py` (66L): Factory assembling built-in file tools (Read, Write, Edit, Glob, Grep).
 - `tools/mcp/__init__.py` (31L) — `__all__` `CLIENT_INFO`, `PROTOCOL_VERSION`, `STDERR_TAIL_BYTES`, `STDERR_TAIL_LINES`, `SUPPORTED_PROTOCOL_VERSIONS`, `MCPClient`, `MCPError`, `MCPHttpClient` (+3 more)
-- `tools/mcp/client.py` (840L)
+- `tools/mcp/client.py` (918L)
 - `tools/mcp/elicitation.py` (329L)
 - `tools/mcp/http.py` (143L)
 - `tools/mcp/oauth.py` (608L)
 - `tools/project.py` (58L)
 - `tools/schema.py` (181L)
 - `tools/symbols.py` (417L)
-- `tools/tasks.py` (526L)
+- `tools/tasks.py` (533L)
 - `tools/web.py` (149L)
 - `tools/web_search.py` (560L) — Protocols `SearchProvider`
 - `tools/worktree.py` (108L)
@@ -217,8 +222,8 @@ Enforced acyclic DAG (`scripts/guard.py` + `tests/test_architecture_layers.py`):
 - `trace/_redaction.py` (93L): Shared secret redaction and safe-path helpers for offline trace tooling.
 - `trace/diagnostics.py` (1358L): Offline diagnostics, prompt-cache attribution, A/B diffing, and static HTML projection for Execution Trace v2.
 - `trace/export.py` (726L): Trace export to SFT chat JSONL and Harbor ATIF v2.0 training datasets.
-- `trace/observability.py` (274L): Five-pillar observability log (lifecycle, path, dataflow, resource, error).
-- `trace/recorder.py` (848L): Lossless execution trace recorder for rg/jq post-mortem inspection.
+- `trace/observability.py` (254L): Five-pillar observability log (lifecycle, path, dataflow, resource, error).
+- `trace/recorder.py` (961L): Lossless execution trace recorder for rg/jq post-mortem inspection.
 
 ### `sandbox/` (3 files) — [detail](docs/codemap/sandbox.md)
 
@@ -229,8 +234,8 @@ Enforced acyclic DAG (`scripts/guard.py` + `tests/test_architecture_layers.py`):
 ### `cli/` (63 files) — [detail](docs/codemap/cli.md)
 
 - `cli/__init__.py` (96L) — `__all__` `main`
-- `cli/acp.py` (951L): Standard ACP (Agent Client Protocol) JSON-RPC 2.0 stdio adapter for Penna. — `__all__` `ACP_PROTOCOL_VERSION`, `AGENT_MODES`, `AcpPermissionBridge`, `AcpServer`, `AcpSessionState`, `AcpToolCallMeta`, `JsonRpcError`, `event_to_acp_updates` (+5 more)
-- `cli/app.py` (1504L)
+- `cli/acp.py` (949L): Standard ACP (Agent Client Protocol) JSON-RPC 2.0 stdio adapter for Penna. — `__all__` `ACP_PROTOCOL_VERSION`, `AGENT_MODES`, `AcpPermissionBridge`, `AcpServer`, `AcpSessionState`, `AcpToolCallMeta`, `JsonRpcError`, `event_to_acp_updates` (+5 more)
+- `cli/app.py` (1503L)
 - `cli/args.py` (318L)
 - `cli/ask_form.py` (388L)
 - `cli/banner.py` (164L)
@@ -241,7 +246,7 @@ Enforced acyclic DAG (`scripts/guard.py` + `tests/test_architecture_layers.py`):
 - `cli/commands/model_cmd.py` (292L)
 - `cli/commands/model_ops.py` (983L)
 - `cli/commands/plugins_cmd.py` (761L)
-- `cli/commands/registry.py` (465L)
+- `cli/commands/registry.py` (487L)
 - `cli/commands/rewind_cmd.py` (238L)
 - `cli/commands/session_cmd.py` (1457L)
 - `cli/commands/settings_cmd.py` (925L)
@@ -250,9 +255,9 @@ Enforced acyclic DAG (`scripts/guard.py` + `tests/test_architecture_layers.py`):
 - `cli/history.py` (171L)
 - `cli/idle_wake.py` (59L)
 - `cli/input_layer.py` (1124L)
-- `cli/interactive.py` (1094L): Interactive TUI wiring, task/activity projection, REPL dispatch loop, and session startup helpers.
+- `cli/interactive.py` (1114L): Interactive TUI wiring, task/activity projection, REPL dispatch loop, and session startup helpers.
 - `cli/keymap.py` (500L): Prompt key bindings and VT input parsing, including kitty keyboard protocol detection.
-- `cli/launch.py` (454L)
+- `cli/launch.py` (461L)
 - `cli/lifecycle.py` (352L): Session and process lifecycle management: SIGINT handling, graceful/forced teardown, WAL fsync.
 - `cli/pager.py` (322L): Fullscreen transcript and long-output pager with themed CJK-aware wrapping.
 - `cli/panels/__init__.py` (1L): Interactive CLI panel modules for Penna.
@@ -271,13 +276,13 @@ Enforced acyclic DAG (`scripts/guard.py` + `tests/test_architecture_layers.py`):
 - `cli/render/json_out.py` (93L): Structured JSON and streaming-JSON output adapter for headless CLI modes.
 - `cli/render/primitives.py` (227L): Shared Rich display primitives, formatting helpers, and style constants for CLI rendering.
 - `cli/render/renderer.py` (1148L): Stateful terminal Renderer and runtime event dispatch table.
-- `cli/render/status.py` (383L): Status line composition, cell-width cropping, and responsive segment degradation.
+- `cli/render/status.py` (391L): Status line composition, cell-width cropping, and responsive segment degradation.
 - `cli/render/subagent.py` (162L): Rich card projection for SubagentTimeline snapshots (History Inspector detail subview). — `__all__` `render_subagent_detail_lines`, `timeline_tool_cards`
 - `cli/render/tools.py` (552L): Tool-specific rendering registry, diff formatting, argument previews, and result summaries.
 - `cli/screen/__init__.py` (94L): Full-screen TUI package for Penna CLI. — `__all__` `BUSY_LINGER_S`, `CANCEL_ESCALATE_NOTICE`, `CANCEL_ESCALATE_S`, `CHOICE_GUARD_S`, `CHOICE_PLACEHOLDER`, `COALESCED_TICK_S`, `COMPLETION_MAX_ROWS`, `COMPLETION_MIN_TRANSCRIPT_ROWS` (+32 more)
 - `cli/screen/bindings.py` (592L): Key binding registration helpers for FullScreen.
 - `cli/screen/controls.py` (260L): UI controls, Question/UiContext models, and hint/completion constants.
-- `cli/screen/fullscreen.py` (1753L): FullScreen prompt_toolkit application controller for Penna CLI.
+- `cli/screen/fullscreen.py` (1779L): FullScreen prompt_toolkit application controller for Penna CLI.
 - `cli/screen/overlays.py` (386L): Stateless overlay, fragment, paste, clipboard, and completion helpers for FullScreen.
 - `cli/screen/transcript.py` (448L): Transcript buffer, fragment wrapping/formatting helpers, and TranscriptSink.
 - `cli/shell_escape.py` (365L)

@@ -128,6 +128,7 @@ NOTICE_TTL_S = 4.0
 FRAME_S = 1 / 30
 TICK_S = COALESCED_TICK_S
 IDLE_POLL_S = 0.5
+DIGEST_POLL_S = 0.25
 BUSY_LINGER_S = 1.0
 _DIRTY_REGIONS = ("status", "footer", "tasks", "activity", "panel", "transcript")
 SPINNER = "·◇◈◆❖"
@@ -838,6 +839,7 @@ class FullScreen:
         busy = False
         last_footer_sec = int(self.clock())
         last_spin_at = self.clock()
+        last_digest_at = -1e9
         while True:
             spec = self.spinner_spec
             animate_spinner = (
@@ -880,27 +882,9 @@ class FullScreen:
                 else:
                     last_spin_at = now
 
-                digest_changed = False
-                if self.activity_digest_fn is not None:
-                    digest = self.activity_digest_fn()
-                    if digest != self._last_activity_digest:
-                        self._last_activity_digest = digest
-                        digest_changed = True
-
-                dock_now = self.footer_fn is not None and self._footer_visible_rows > 0
-                if digest_changed:
-                    self.mark_dirty("footer", "status")
-                    last_footer_sec = sec
-                elif dock_now:
-                    exp = self.footer_next_expiry_fn() if self.footer_next_expiry_fn is not None else None
-                    if exp is not None and now >= exp:
-                        self.mark_dirty("footer", "status")
-                        last_footer_sec = sec
-                    elif sec != last_footer_sec:
-                        last_footer_sec = sec
-                        self.mark_dirty("footer")
-                else:
-                    last_footer_sec = sec
+                last_footer_sec, last_digest_at = self._poll_activity_and_dock(
+                    now, sec, last_footer_sec, last_digest_at
+                )
 
                 if self.task_collapse_due_fn is not None:
                     due = self.task_collapse_due_fn()
@@ -918,6 +902,35 @@ class FullScreen:
                     self._request_frame()
             except Exception:
                 pass
+
+    def _poll_activity_and_dock(
+        self, now: float, sec: int, last_footer_sec: int, last_digest_at: float
+    ) -> tuple[int, float]:
+        digest_changed = False
+        if self.activity_digest_fn is not None and (
+            now < last_digest_at or now - last_digest_at >= DIGEST_POLL_S
+        ):
+            last_digest_at = now
+            digest = self.activity_digest_fn()
+            if digest != self._last_activity_digest:
+                self._last_activity_digest = digest
+                digest_changed = True
+
+        dock_now = self.footer_fn is not None and self._footer_visible_rows > 0
+        if digest_changed:
+            self.mark_dirty("footer", "status")
+            last_footer_sec = sec
+        elif dock_now:
+            exp = self.footer_next_expiry_fn() if self.footer_next_expiry_fn is not None else None
+            if exp is not None and now >= exp:
+                self.mark_dirty("footer", "status")
+                last_footer_sec = sec
+            elif sec != last_footer_sec:
+                last_footer_sec = sec
+                self.mark_dirty("footer")
+        else:
+            last_footer_sec = sec
+        return last_footer_sec, last_digest_at
 
     def _refresh_status(self, force: bool = False) -> None:
         if self._status_fn is None:
@@ -1061,27 +1074,40 @@ class FullScreen:
         )
 
     def _rule_fragments(self) -> Fragments:
+        at_bottom = self.transcript.at_bottom()
+        state = self.ui.store.get()
         return rule_fragments(
             width=self.transcript.width,
-            at_bottom=self.transcript.at_bottom(),
-            position=self.transcript.position(),
-            pending_approvals=self.ui.store.get().pending_approvals,
-            unseen_output=self.ui.store.get().unseen_output,
+            at_bottom=at_bottom,
+            position=(0, 0) if at_bottom else self.transcript.position(),
+            pending_approvals=state.pending_approvals,
+            unseen_output=state.unseen_output,
             tally=history_tally(self.input_area.buffer),
         )
 
     def _hint_fragments(self) -> Fragments:
         """輸入框下方那一行：有通知時顯示通知，否則顯示目前焦點能用的按鍵。"""
+        focus = self.focus()
+        empty_input = not self.input_area.text
+        in_footer = self._footer_sel is not None
+        has_status = self._status_fn is not None
         selectable_count: int | None = None
-        if self.footer_selectable_fn is not None:
+        if (
+            self.footer_selectable_fn is not None
+            and not self.notice
+            and not (self.starting_up and not has_status and not in_footer)
+            and not in_footer
+            and focus == Focus.COMPOSER
+            and empty_input
+        ):
             selectable_count = len(self._footer_selectable())
         return hint_fragments(
             notice=self.notice,
             starting_up=self.starting_up,
-            has_status=self._status_fn is not None,
-            in_footer=self._footer_sel is not None,
-            focus=self.focus(),
-            empty_input=not self.input_area.text,
+            has_status=has_status,
+            in_footer=in_footer,
+            focus=focus,
+            empty_input=empty_input,
             footer_visible_rows=self._footer_visible_rows,
             footer_selectable_rows=selectable_count,
         )

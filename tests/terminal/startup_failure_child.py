@@ -28,7 +28,7 @@ class _Finder:
         def exec_module(module, _original=original):
             _original(module)
 
-            def build(args, console):
+            def build(args, console, *_args, **_kwargs):
                 raise SystemExit(MESSAGE)
 
             module.build = build

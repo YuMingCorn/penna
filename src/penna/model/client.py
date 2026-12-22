@@ -262,6 +262,9 @@ async def _protocol_lines(resp: httpx.Response) -> AsyncIterator[str]:
             yield line
 
 
+_SSE_RESCHEDULE_INTERVAL_S = 0.5
+
+
 async def _sse_chunks(
     resp: httpx.Response,
     secrets: tuple[str, ...] = (),
@@ -271,41 +274,63 @@ async def _sse_chunks(
 ) -> AsyncIterator[dict[str, Any]]:
     timeout = float_constant("MODEL_REQUEST_TIMEOUT_S") if idle_timeout_s is None else float(idle_timeout_s)
     enforce_idle = math.isfinite(timeout) and timeout > 0
-    deadline = time.monotonic() + timeout if enforce_idle else 0.0
     lines = _protocol_lines(resp).__aiter__()
-    while True:
-        try:
-            if enforce_idle:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise httpx.ReadTimeout(f"SSE idle timeout ({timeout:g}s) without data frames")
-                async with asyncio.timeout(remaining):
+    if not enforce_idle:
+        async for line in lines:
+            if not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if data == "[DONE]":
+                if done_flag is not None:
+                    done_flag[0] = True
+                return
+            if not data:
+                continue
+            chunk = loads_untrusted(data)
+            if not isinstance(chunk, dict):
+                raise ModelHTTPError(0, "Invalid SSE data frame: expected JSON object")
+            if chunk.get("error"):
+                err = chunk["error"]
+                message = str(err.get("message") or err) if isinstance(err, dict) else str(err)
+                raise ModelHTTPError(0, scrub_error_text(message, secrets))
+            yield chunk
+        return
+
+    loop = asyncio.get_running_loop()
+    now = loop.time()
+    reschedule_step = min(_SSE_RESCHEDULE_INTERVAL_S, timeout * 0.25)
+    last_reschedule = now
+    timer = asyncio.timeout_at(now + timeout)
+    try:
+        async with timer:
+            while True:
+                try:
                     line = await lines.__anext__()
-            else:
-                line = await lines.__anext__()
-        except StopAsyncIteration:
-            return
-        except TimeoutError as exc:
-            raise httpx.ReadTimeout(f"SSE idle timeout ({timeout:g}s) without data frames") from exc
-        if not line.startswith("data:"):
-            continue
-        data = line[5:].strip()
-        if data == "[DONE]":
-            if done_flag is not None:
-                done_flag[0] = True
-            return
-        if not data:
-            continue
-        chunk = loads_untrusted(data)
-        if not isinstance(chunk, dict):
-            raise ModelHTTPError(0, "Invalid SSE data frame: expected JSON object")
-        if enforce_idle:
-            deadline = time.monotonic() + timeout
-        if chunk.get("error"):
-            err = chunk["error"]
-            message = str(err.get("message") or err) if isinstance(err, dict) else str(err)
-            raise ModelHTTPError(0, scrub_error_text(message, secrets))
-        yield chunk
+                except StopAsyncIteration:
+                    return
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    if done_flag is not None:
+                        done_flag[0] = True
+                    return
+                if not data:
+                    continue
+                chunk = loads_untrusted(data)
+                if not isinstance(chunk, dict):
+                    raise ModelHTTPError(0, "Invalid SSE data frame: expected JSON object")
+                now = loop.time()
+                if now - last_reschedule >= reschedule_step:
+                    timer.reschedule(now + timeout)
+                    last_reschedule = now
+                if chunk.get("error"):
+                    err = chunk["error"]
+                    message = str(err.get("message") or err) if isinstance(err, dict) else str(err)
+                    raise ModelHTTPError(0, scrub_error_text(message, secrets))
+                yield chunk
+    except TimeoutError as exc:
+        raise httpx.ReadTimeout(f"SSE idle timeout ({timeout:g}s) without data frames") from exc
 
 
 _FENCE_RX = re.compile(r"^\s*```(?:json)?\s*\n?(.*?)\n?\s*```\s*$", re.S | re.I)

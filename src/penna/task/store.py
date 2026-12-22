@@ -206,6 +206,9 @@ def _handoff_allowed(t: Task, agent: str) -> bool:
 class TaskStore:
     root: Path
     _listeners: list[Callable[[], None]] = field(default_factory=list, init=False, repr=False, compare=False)
+    _open_count_cache: tuple[
+        tuple[tuple[int, int] | None, tuple[tuple[str, int, int, int], ...]], int
+    ] | None = field(default=None, init=False, repr=False, compare=False)
 
     def add_listener(self, cb: Callable[[], None]) -> Callable[[], None]:
         if cb not in self._listeners:
@@ -243,6 +246,7 @@ class TaskStore:
         tmp = sibling_temp(self.root)
         tmp.write_text(json.dumps(asdict(task), ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(tmp, self._path(task.id))
+        self._open_count_cache = None
 
     def _read(self, task_id: str) -> Task:
         p = self._path(str(task_id).lstrip("#"))
@@ -555,6 +559,7 @@ class TaskStore:
                     o.blockedBy = [b for b in o.blockedBy if b != task_id]
                     self._write(o)
             self._path(task_id).unlink(missing_ok=True)
+            self._open_count_cache = None
         self._notify()
         return gone
 
@@ -586,5 +591,46 @@ class TaskStore:
         statuses = {t.id: t.status for t in tasks}
         return "\n".join(t.line(statuses=statuses) for t in tasks)
 
+    def _dir_signature(self) -> tuple[tuple[int, int] | None, tuple[tuple[str, int, int, int], ...]]:
+        try:
+            dir_st = os.stat(self.root)
+        except OSError:
+            return (None, ())
+        entries: list[tuple[str, int, int, int]] = []
+        try:
+            with os.scandir(self.root) as it:
+                for e in it:
+                    if not e.name.endswith(".json"):
+                        continue
+                    try:
+                        st = e.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    entries.append((e.name, st.st_mtime_ns, st.st_size, st.st_ino))
+        except OSError:
+            return (None, ())
+        entries.sort()
+        return ((dir_st.st_mtime_ns, dir_st.st_size), tuple(entries))
+
+    def cached_open_count(self) -> int | None:
+        sig = self._dir_signature()
+        if sig[0] is None or not sig[1]:
+            self._open_count_cache = (sig, 0)
+            return 0
+        cached = self._open_count_cache
+        if cached is not None and cached[0] == sig:
+            return cached[1]
+        return None
+
     def open_count(self) -> int:
-        return sum(1 for t in self.list() if t.status not in TERMINAL_STATUSES)
+        hit = self.cached_open_count()
+        if hit is not None:
+            return hit
+        with self._locked():
+            sig = self._dir_signature()
+            if sig[0] is None or not sig[1]:
+                count = 0
+            else:
+                count = sum(1 for t in self._all() if t.status not in TERMINAL_STATUSES)
+            self._open_count_cache = (sig, count)
+            return count

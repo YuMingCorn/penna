@@ -7,7 +7,7 @@ Back to [CODEBASE_MAP.md](../../CODEBASE_MAP.md). Signatures are abbreviated wit
 ## `src/penna/trace/__init__.py` (21L)
 
 - `__all__`: `Trace`, `TracedAuxModel`, `judge_scope`, `spill_ephemeral_output`, `trace_stream`, `traced`, `traced_when_in_judge_scope`
-- Tested by: `tests/test_prove_trace_export.py`
+- Tested by: `tests/test_prove_trace_export.py`, `tests/test_wave2_startup.py`
 
 ## `src/penna/trace/_redaction.py` (93L)
 
@@ -33,20 +33,20 @@ Trace export to SFT chat JSONL and Harbor ATIF v2.0 training datasets.
 - Imported by: `cli/commands/session_cmd.py`, `cli/trace_cli.py`
 - Tested by: `tests/test_prove_trace_export.py`, `tests/test_runtime_protocol_and_trace_hardening.py`, `tests/test_trace_export.py`
 
-## `src/penna/trace/observability.py` (274L)
+## `src/penna/trace/observability.py` (254L)
 
 Five-pillar observability log (lifecycle, path, dataflow, resource, error).
 
-- Types: `ObservabilityLog` (`:60`) (`emit`, `elapsed_ms`, `lifecycle`, `path_entry`, `path_checkpoint`, `path_exit` (+4 more)); [dataclass] `ResourceSnapshot` (`:155`); [dataclass] `ResourceMonitor` (`:224`) (`observe`, `record`)
-- Functions: `register_trace_factory(factory: Callable[[Any], Any]) -> None` (`:36`); `trace_for_session(session: Any) -> Any` (`:41`); `scrub(value: Any, depth: int) -> Any` (`:45`); `sample_resources(active_children: int, active_tasks: int) -> ResourceSnapshot` (`:214`); `query_observability(events_path: Path) -> dict[str, list[dict[str, Any]]]` (`:259`)
+- Types: `ObservabilityLog` (`:58`) (`emit`, `elapsed_ms`, `lifecycle`, `path_entry`, `path_checkpoint`, `path_exit` (+4 more)); [dataclass] `ResourceSnapshot` (`:153`); [dataclass] `ResourceMonitor` (`:222`) (`observe`, `record`)
+- Functions: `register_trace_factory(factory: Callable[[Any], Any]) -> None` (`:34`); `trace_for_session(session: Any) -> Any` (`:39`); `scrub(value: Any, depth: int) -> Any` (`:43`); `sample_resources(active_children: int, active_tasks: int) -> ResourceSnapshot` (`:212`)
 - Imported by: `context/session.py`, `trace/recorder.py`
 - Tested by: `tests/test_props_forge_v2.py`
 
-## `src/penna/trace/recorder.py` (848L)
+## `src/penna/trace/recorder.py` (961L)
 
 Lossless execution trace recorder for rg/jq post-mortem inspection.
 
-- Types: [NamedTuple] `EventsRead` (`:168`); `Trace` (`:231`) (`flush`, `close`, `lifecycle`, `sample_resources`, `record_error`, `for_session` (+14 more)); `TracedAuxModel` (`:809`) (`stream`)
-- Functions: `spill_ephemeral_output(session: Any, tool_call_id: str, tool: str, text: str, agent: str) -> Path | None` (`:137`); `repetition_label(model: Any) -> dict[str, Any]` (`:685`); `engine_label(model: Any) -> dict[str, Any]` (`:691`); `model_label(model: Any) -> dict[str, Any]` (`:699`); `async trace_stream(trace: Trace, stream: AsyncIterator[Any], *, agent: str, role: str, model...) -> AsyncIterator[Any]` (`:711`); `traced(model: Any, session: Any, role: str, agent: str) -> Any` (`:823`); `judge_scope(session: Any, agent: str) -> Iterator[None]` (`:829`); `traced_when_in_judge_scope(model: Any, role: str) -> Any` (`:841`)
+- Types: [NamedTuple] `EventsRead` (`:168`); `Trace` (`:296`) (`flush`, `close`, `lifecycle`, `sample_resources`, `record_error`, `for_session` (+14 more)); `TracedAuxModel` (`:922`) (`stream`)
+- Functions: `spill_ephemeral_output(session: Any, tool_call_id: str, tool: str, text: str, agent: str) -> Path | None` (`:137`); `repetition_label(model: Any) -> dict[str, Any]` (`:798`); `engine_label(model: Any) -> dict[str, Any]` (`:804`); `model_label(model: Any) -> dict[str, Any]` (`:812`); `async trace_stream(trace: Trace, stream: AsyncIterator[Any], *, agent: str, role: str, model...) -> AsyncIterator[Any]` (`:824`); `traced(model: Any, session: Any, role: str, agent: str) -> Any` (`:936`); `judge_scope(session: Any, agent: str) -> Iterator[None]` (`:942`); `traced_when_in_judge_scope(model: Any, role: str) -> Any` (`:954`)
 - Imported by: `runtime/core/compaction.py`, `runtime/core/executor.py`, `runtime/core/hooks.py`, `runtime/core/loop.py`, `trace/__init__.py`
-- Tested by: `tests/test_error_text_secrets.py`, `tests/test_p1_fixes.py`, `tests/test_phase1_event_loop_and_dock.py`, `tests/test_phase2_clear_status_borderless.py`, `tests/test_private_files.py`, `tests/test_sandbox.py`, `tests/test_structured_outputs.py`, `tests/test_trace_opt_in_and_schema.py`
+- Tested by: `tests/test_error_text_secrets.py`, `tests/test_p1_fixes.py`, `tests/test_phase1_event_loop_and_dock.py`, `tests/test_phase2_clear_status_borderless.py`, `tests/test_private_files.py`, `tests/test_sandbox.py`, `tests/test_structured_outputs.py`, `tests/test_trace_opt_in_and_schema.py`, `tests/test_wave2_startup.py`, `tests/test_wave3a_perf.py`, `tests/test_wave4_wal_and_s8.py`

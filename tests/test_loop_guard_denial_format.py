@@ -412,23 +412,24 @@ def test_loop_guard_denial_and_format_counters_reset_on_steering_and_allowed() -
 # ==================================================================================================
 
 
-def test_task_reminder_hook_only_reminds_lead_depth_zero(tmp_path: Path) -> None:
+@pytest.mark.asyncio
+async def test_task_reminder_hook_only_reminds_lead_depth_zero(tmp_path: Path) -> None:
     store = TaskStore(tmp_path / "tasks")
     store.create("Implement parser")
     hook = task_reminder_hook(store, every=3)
 
-    assert hook({"depth": 1, "agent": "sub1", "turn": 3, "tool_name": "Read"}) is None
-    assert hook({"depth": 1, "agent_name": "sub1", "turn": 3, "tool_name": "Read"}) is None
-    assert hook({"depth": 0, "agent": "sub1", "turn": 3, "tool_name": "Read"}) is None
-    assert hook({"depth": 0, "agent_name": "sub1", "turn": 3, "tool_name": "Read"}) is None
-    assert hook({"depth": 1, "agent": "lead", "turn": 3, "tool_name": "Read"}) is None
+    assert await hook({"depth": 1, "agent": "sub1", "turn": 3, "tool_name": "Read"}) is None
+    assert await hook({"depth": 1, "agent_name": "sub1", "turn": 3, "tool_name": "Read"}) is None
+    assert await hook({"depth": 0, "agent": "sub1", "turn": 3, "tool_name": "Read"}) is None
+    assert await hook({"depth": 0, "agent_name": "sub1", "turn": 3, "tool_name": "Read"}) is None
+    assert await hook({"depth": 1, "agent": "lead", "turn": 3, "tool_name": "Read"}) is None
 
-    lead_msg = hook({"depth": 0, "agent": "lead", "turn": 3, "tool_name": "Read"})
+    lead_msg = await hook({"depth": 0, "agent": "lead", "turn": 3, "tool_name": "Read"})
     assert lead_msg is not None
     assert "<task-reminder>" in lead_msg
     assert "Implement parser" in lead_msg
 
-    lead_msg_2 = hook({"depth": 0, "agent_name": "lead", "turn": 6, "tool_name": "Read"})
+    lead_msg_2 = await hook({"depth": 0, "agent_name": "lead", "turn": 6, "tool_name": "Read"})
     assert lead_msg_2 is not None
     assert "<task-reminder>" in lead_msg_2
 
@@ -477,6 +478,7 @@ async def test_model_switches_record_setting_changed_in_session_jsonl(tmp_path: 
     ok, _msg, _style = _set_model_route_instant(app, "lead", "beta", "project")
     assert ok
 
+    session.flush()
     recorded = _read_setting_events(session.path)
     model_events = [e for e in recorded if e["key"] == "model"]
     assert len(model_events) == 3

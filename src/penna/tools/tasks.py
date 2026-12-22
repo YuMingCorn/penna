@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Any, Literal, cast
 
 from penna.task.store import STATUSES, Task, TaskError, TaskStore
@@ -498,11 +498,11 @@ def task_tools(store: TaskStore) -> list[Tool]:
     ]
 
 
-def task_reminder_hook(store: TaskStore, every: int = 3) -> Callable[[dict[str, Any]], str | None]:
+def task_reminder_hook(store: TaskStore, every: int = 3) -> Callable[[dict[str, Any]], Awaitable[str | None]]:
     last_task_turn: dict[str, int] = {}
     last_reminded: dict[str, int] = {}
 
-    def hook(payload: dict[str, Any]) -> str | None:
+    async def hook(payload: dict[str, Any]) -> str | None:
         if (
             int(payload.get("depth", 0) or 0) > 0
             or payload.get("agent") not in (None, "", "lead")
@@ -515,11 +515,18 @@ def task_reminder_hook(store: TaskStore, every: int = 3) -> Callable[[dict[str, 
             last_task_turn[agent] = turn
             return None
         since = turn - last_task_turn.get(agent, 0)
-        if since < every or last_reminded.get(agent) == turn or not store.open_count():
+        if since < every or last_reminded.get(agent) == turn:
+            return None
+        cached = store.cached_open_count()
+        if cached == 0:
+            return None
+        open_n = cached if cached is not None else await asyncio.to_thread(store.open_count)
+        if not open_n:
             return None
         last_reminded[agent] = turn
         last_task_turn[agent] = turn
-        return ("<task-reminder>\n你已經好幾輪沒有更新任務清單。目前的任務：\n" + store.render() +
+        body = await asyncio.to_thread(store.render)
+        return ("<task-reminder>\n你已經好幾輪沒有更新任務清單。目前的任務：\n" + body +
                 "\n開始做某項時把它改成 in_progress，做完改成 completed；不再需要的任務也要更新。\n</task-reminder>")
 
     hook.__name__ = "task_reminder"

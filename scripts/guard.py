@@ -86,6 +86,15 @@ RENDER_FORBIDDEN_IMPORTS: frozenset[str] = frozenset(
 
 STRICT_ZERO_DEFERRED_PREFIXES: tuple[str, ...] = ("runtime/", "cli/commands/", "cli/render/")
 
+# Static lazy-export package barrels whose _LAZY_IMPORTS tables are verified in _check_static_lazy_maps.
+LAZY_BARREL_MODULES: frozenset[str] = frozenset(
+    {
+        "model/__init__.py",
+        "runtime/agent/__init__.py",
+        "tools/files/__init__.py",
+    }
+)
+
 CONTROL_CHAR_RE = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 E2E_FORBIDDEN_MOCK_RE = re.compile(
     r"\b(FakeModel|SimpleNamespace|MagicMock|AsyncMock|unittest\.mock|monkeypatch)\b"
@@ -563,9 +572,12 @@ def _scan_imports_and_deferred(
                 children = getattr(node, field_name, None)
                 if isinstance(children, list):
                     walk_runtime(children, in_scope)
-            if isinstance(node, ast.Try):
+            if isinstance(node, (ast.Try, ast.TryStar)):
                 for handler in node.handlers:
                     walk_runtime(handler.body, in_scope)
+            if isinstance(node, ast.Match):
+                for case in node.cases:
+                    walk_runtime(case.body, in_scope)
 
     walk_runtime(mod.tree.body, False)
 
@@ -612,6 +624,8 @@ def _is_sql_dynamic_expr(expr: ast.expr) -> bool:
 
 
 def _scan_ast_quality_and_magic(mod: ParsedModule, metrics: ScanMetrics) -> None:
+    is_lazy_barrel = mod.rel_posix in LAZY_BARREL_MODULES
+
     def visit_complexity(node: ast.AST, prefix: str) -> None:
         for child in ast.iter_child_nodes(node):
             if isinstance(child, ast.ClassDef):
@@ -646,7 +660,7 @@ def _scan_ast_quality_and_magic(mod: ParsedModule, metrics: ScanMetrics) -> None
                 )
 
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            if node.name in ("__getattr__", "__getattribute__"):
+            if node.name == "__getattribute__" or (node.name == "__getattr__" and not is_lazy_barrel):
                 _record_bucket(metrics, "dunder_getattr", mod.rel_posix, f"{loc} {node.name}")
             for default in list(node.args.defaults) + [
                 d for d in node.args.kw_defaults if d is not None
@@ -690,7 +704,9 @@ def _scan_ast_quality_and_magic(mod: ParsedModule, metrics: ScanMetrics) -> None
             fn = _call_name(node)
             if fn in ("cast", "typing.cast"):
                 _record_bucket(metrics, "cast_usage", mod.rel_posix, loc)
-            if fn in ("import_module", "importlib.import_module", "__import__"):
+            if fn == "__import__" or (
+                fn in ("import_module", "importlib.import_module") and not is_lazy_barrel
+            ):
                 _record_bucket(metrics, "dynamic_imports", mod.rel_posix, f"{loc} {fn}")
             if fn in ("globals", "locals"):
                 _record_bucket(metrics, "globals_locals", mod.rel_posix, f"{loc} {fn}")
@@ -752,7 +768,8 @@ def _scan_ast_quality_and_magic(mod: ParsedModule, metrics: ScanMetrics) -> None
                                 metrics, "private_dyn_attr", key, f"{loc} {fn}(..., {attr!r})"
                             )
                 else:
-                    _record_bucket(metrics, "dynamic_attr_key", mod.rel_posix, f"{loc} {fn}")
+                    if not (fn == "getattr" and is_lazy_barrel):
+                        _record_bucket(metrics, "dynamic_attr_key", mod.rel_posix, f"{loc} {fn}")
 
 
 def _extract_exported_symbols(mod: ParsedModule) -> set[str]:
@@ -882,6 +899,67 @@ def _check_static_lazy_maps(modules_by_name: dict[str, ParsedModule], metrics: S
             for elt in found[1].elts:
                 if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
                     verify_target(f"src/penna/cli/launch.py:{elt.lineno}", elt.value, None)
+
+    for rel_posix in sorted(LAZY_BARREL_MODULES):
+        parts = ["penna", *Path(rel_posix).with_suffix("").parts]
+        if parts[-1] == "__init__":
+            parts = parts[:-1]
+        barrel_name = ".".join(parts)
+        barrel_mod = modules_by_name.get(barrel_name)
+        if barrel_mod is None or not barrel_mod.source.strip():
+            continue
+        found = _find_top_assignment(barrel_mod.tree, "_LAZY_IMPORTS")
+        if found is None or not isinstance(found[1], ast.Dict):
+            metrics.hard_violations.append(
+                Violation(
+                    rule_id="magic.lazy_target_broken",
+                    location=f"src/penna/{rel_posix}:1",
+                    message=f"lazy barrel {barrel_name} must define a static dict literal _LAZY_IMPORTS",
+                    hint="Declare _LAZY_IMPORTS as a dict mapping export names to (module, attr) tuples.",
+                )
+            )
+            continue
+        lazy_keys: set[str] = set()
+        for k, v in zip(found[1].keys, found[1].values, strict=True):
+            if not (isinstance(k, ast.Constant) and isinstance(k.value, str)):
+                continue
+            lazy_keys.add(k.value)
+            if isinstance(v, ast.Tuple) and len(v.elts) == 2:
+                m_elt, a_elt = v.elts
+                if (
+                    isinstance(m_elt, ast.Constant)
+                    and isinstance(m_elt.value, str)
+                    and isinstance(a_elt, ast.Constant)
+                    and isinstance(a_elt.value, str)
+                ):
+                    verify_target(f"src/penna/{rel_posix}:{v.lineno}", m_elt.value, a_elt.value)
+                    continue
+            metrics.hard_violations.append(
+                Violation(
+                    rule_id="magic.lazy_target_broken",
+                    location=f"src/penna/{rel_posix}:{k.lineno}",
+                    message=f"lazy barrel entry {k.value!r} must map to a (module, attr) string tuple",
+                    hint="Use a static ('penna.subpkg.mod', 'symbol') tuple.",
+                )
+            )
+        all_found = _find_top_assignment(barrel_mod.tree, "__all__")
+        if all_found is not None and isinstance(all_found[1], (ast.List, ast.Tuple)):
+            local_defs = {
+                node.name
+                for node in barrel_mod.tree.body
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+            }
+            for elt in all_found[1].elts:
+                if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                    if elt.value not in lazy_keys and elt.value not in local_defs:
+                        metrics.hard_violations.append(
+                            Violation(
+                                rule_id="magic.lazy_target_broken",
+                                location=f"src/penna/{rel_posix}:{elt.lineno}",
+                                message=f"__all__ symbol {elt.value!r} is missing from _LAZY_IMPORTS",
+                                hint="Add the export to _LAZY_IMPORTS or remove it from __all__.",
+                            )
+                        )
 
 
 def _scan_tests_integrity(tests_dir: Path, metrics: ScanMetrics) -> None:

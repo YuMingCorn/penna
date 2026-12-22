@@ -9,7 +9,7 @@ import asyncio
 import json
 import re
 import tempfile
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol
@@ -92,7 +92,7 @@ MAX_IMMEDIATE_REFILL_THRASH = 3
 
 
 class Tokens:
-    def __init__(self) -> None:
+    def __init__(self, *, memo: MessageTokenMemo | None = None) -> None:
         self.reported = 0
         self.count_at_report = 0
         self.next_compact_at = 0   # 壓縮後的冷卻門檻：token 沒長到這裡之前，門檻壓縮不再觸發（reset 不清它）
@@ -102,9 +102,23 @@ class Tokens:
         self.refill_thrash_streak = 0
         self.last_summary_msg_count = 0
         self.compaction_thrash_stop: str | None = None
-        self._messages = MessageTokenMemo()
+        self._messages = memo if memo is not None else MessageTokenMemo()
         self._system_text = ""
         self._system_estimate = 0
+        self._schemas_ref: list[dict[str, object]] | None = None
+        self._schemas_estimate = 0
+
+    def begin_request(self) -> None:
+        """Reset per-request counters and breakers while preserving message/system/schema token caches."""
+        self.reported = 0
+        self.count_at_report = 0
+        self.next_compact_at = 0
+        self.low_yield_clears = 0
+        self.summary_failures = 0
+        self.auto_compact_disabled = False
+        self.refill_thrash_streak = 0
+        self.last_summary_msg_count = 0
+        self.compaction_thrash_stop = None
 
     def report(self, prompt_tokens: int, message_count: int) -> None:
         self.reported, self.count_at_report = prompt_tokens, message_count
@@ -128,11 +142,36 @@ class Tokens:
             padded = (self._estimate_system(system) + self._messages.total(messages)) * 5 // 4
         return max(padded, self.current(system, messages))
 
+    def schema_tokens(self, schemas: Sequence[Mapping[str, object]]) -> int:
+        if self._schemas_ref is None or self._schemas_ref != schemas:
+            self._schemas_ref = [dict(s) for s in schemas]
+            self._schemas_estimate = estimate_text(json.dumps(schemas, ensure_ascii=False))
+        return self._schemas_estimate
+
+    def total_with_schemas(self, messages: list[dict[str, object]], schemas: Sequence[Mapping[str, object]]) -> int:
+        first_content = messages[0].get("content") if messages else None
+        if (messages and len(messages[0]) == 2 and messages[0].get("role") == "system"
+                and isinstance(first_content, str)):
+            msg_tokens = self._estimate_system(first_content) + self._messages.total(messages, 1)
+        else:
+            msg_tokens = self._messages.total(messages)
+        return msg_tokens + self.schema_tokens(schemas)
+
     def _estimate_system(self, system: str) -> int:
         if not self._system_estimate or system != self._system_text:
             self._system_text = system
             self._system_estimate = estimate_tokens([{"role": "system", "content": system}])
         return self._system_estimate
+
+
+def agent_tokens(agent: Agent) -> Tokens:
+    """Return the Agent's reusable Tokens instance, resetting per-request state while keeping token caches."""
+    tokens = agent._tokens
+    if tokens is None:
+        tokens = agent._tokens = Tokens()
+    else:
+        tokens.begin_request()
+    return tokens
 
 
 def _cooldown(after: int, threshold: int) -> int:
@@ -319,7 +358,7 @@ def _rebased(agent: Agent, tokens: Tokens) -> int:
     token counts and measure the conversation again."""
     agent.refresh_system_prompt()
     tokens.reset()
-    return tokens.current(agent.system_prompt(), agent.scope.session.messages)
+    return tokens.current(agent.system_prompt(), agent.scope.session.model_messages())
 
 
 def _read_deny_filter(agent: Agent) -> Callable[[Path], bool] | None:
@@ -588,7 +627,8 @@ async def _start_sidecar(agent: Agent, cfg: CompactionConfig, system: str, befor
                 reservation.release()
             return []
     sidecar = Sidecar(snapshot, prefix_hash(view, snapshot), text_hash(agent.system_prompt_without_mode()),
-                      on_change=agent.sidecar_changed, model=str(getattr(compact_model, "name", "") or ""))
+                      on_change=agent.sidecar_changed, model=str(getattr(compact_model, "name", "") or ""),
+                      prefix_epoch=session.prefix_epoch, prefix_refs=tuple(view[:snapshot]))
 
     def on_usage(prompt_tokens: int, completion_tokens: int, cached_tokens: int) -> None:
         agent.record_model_call(prompt_tokens, completion_tokens, cached_tokens, update_context=False)
@@ -809,7 +849,8 @@ class ToolOutputClearer:
             session.replace(candidate)
         else:
             session.clear_outputs(updates)
-        if agent.sidecar is not None and agent.sidecar.is_stale_for(session.model_messages()):
+        if (agent.sidecar is not None
+                and agent.sidecar.is_stale_for(session.model_messages(), prefix_epoch=session.prefix_epoch)):
             agent.discard_sidecar("tool outputs cleared")
         if session.trace is not None:
             session.trace.record("compaction_cleared", agent=name, tool_call_ids=cleared)
@@ -838,13 +879,16 @@ class SidecarSummarizer:
 
     async def run(self, p: Pass, env: Env) -> AsyncIterator[ev.Event]:
         agent, cfg, before = env.agent, p.cfg, p.before
+        session = agent.scope.session
         for e in _sidecar_news(agent):
             yield e
-        view = agent.scope.session.model_messages()
-        if (agent.sidecar is not None
-                and agent.sidecar.state in (SidecarState.PENDING, SidecarState.READY)
-                and agent.sidecar.is_stale_for(view)):
-            agent.discard_sidecar("conversation changed")
+        view: list[dict[str, object]] | None = None
+        sidecar = agent.sidecar
+        if sidecar is not None and sidecar.state in (SidecarState.PENDING, SidecarState.READY):
+            view = session.model_messages()
+            if sidecar.is_stale_for(view, prefix_epoch=session.prefix_epoch):
+                agent.discard_sidecar("conversation changed")
+                sidecar = None
         if not p.forced and not p.escalate:
             if before < cfg.precompute_at:
                 p.done = True
@@ -867,16 +911,23 @@ class SidecarSummarizer:
                 for e in _sidecar_news(agent):
                     yield e
                 sidecar = sidecar if agent.sidecar is sidecar else None
+                view = None
             else:
                 agent.discard_sidecar(f"{reason} compaction does not wait for it")
                 sidecar = None
-        if (sidecar is not None and sidecar.state is SidecarState.READY
-                and sidecar.usable_for(prefix_hash(agent.scope.session.model_messages(), sidecar.snapshot),
-                                       text_hash(agent.system_prompt_without_mode()))):
-            async for e in _swap(agent, env.tokens, env.prompt, cfg, sidecar, before, reason):
-                yield e
-            p.done = True
-            return
+        if sidecar is not None and sidecar.state is SidecarState.READY:
+            if view is None:
+                view = session.model_messages()
+            current_hash = (
+                sidecar.prefix_hash
+                if not sidecar.is_stale_for(view, prefix_epoch=session.prefix_epoch)
+                else ""
+            )
+            if sidecar.usable_for(current_hash, text_hash(agent.system_prompt_without_mode())):
+                async for e in _swap(agent, env.tokens, env.prompt, cfg, sidecar, before, reason):
+                    yield e
+                p.done = True
+                return
         agent.discard_sidecar("failed, stale or changed" if sidecar is not None else "none ready")
 
 
@@ -972,7 +1023,7 @@ async def _invoke_summary(
 ) -> str:
     text = None
     if not overflow and dispatched.shares_for_prefix:   # 溢位時原本的內容放不進視窗，只能走截短的冷請求
-        upper = tokens.upper_bound(system, agent.scope.session.messages)   # 送的是清除之後的主對話：在這裡算才對得上
+        upper = tokens.upper_bound(system, agent.scope.session.model_messages())   # 送的是清除之後的主對話：在這裡算才對得上
         text = await _summary_on_main_prefix(
             agent, dispatched.model, system, upper, extra, inputs.first_kept, inputs.kept,
             nine=nine, shares_for_prefix=dispatched.shares_for_prefix, window=dispatched.worker_window,
@@ -1201,7 +1252,7 @@ class LLMSummarizer:
         tokens.summary_failures = 0
         tokens.auto_compact_disabled = False
         tokens.reset()
-        after = tokens.current(agent.system_prompt(), session.messages)
+        after = tokens.current(agent.system_prompt(), session.model_messages())
         tokens.next_compact_at = _cooldown(after, cfg.summarize_at)
         usage.set_context_tokens(after)
         _update_refill_thrash(
@@ -1274,7 +1325,7 @@ async def _compact_pass(agent: Agent, tokens: Tokens, prompt: str,
             agent.discard_sidecar("/compact with extra instructions")
     cfg = agent.effective_compaction()
     system = agent.system_prompt()
-    p = Pass(before=tokens.current(system, agent.scope.session.messages), cfg=cfg, system=system,
+    p = Pass(before=tokens.current(system, agent.scope.session.model_messages()), cfg=cfg, system=system,
              reason=force_reason or "threshold", forced=bool(force_reason), cooldown=tokens.next_compact_at,
              shown_before=agent.scope.usage.last_prompt_tokens, extra=extra)
     async for e in STRATEGIES[cfg.strategy].run(p, Env(agent, tokens, prompt)):
@@ -1283,7 +1334,7 @@ async def _compact_pass(agent: Agent, tokens: Tokens, prompt: str,
 
 async def compact_now(agent: Agent, extra: str = "") -> AsyncIterator[ev.Event]:
     session = agent.scope.session
-    async for e in compact_context(agent, Tokens(), "",
+    async for e in compact_context(agent, agent_tokens(agent), "",
                             force_reason="manual", extra=extra):
         e.agent = agent.scope.name
         session.record(e)

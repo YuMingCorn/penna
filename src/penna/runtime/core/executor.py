@@ -17,7 +17,7 @@ from typing import (
 
 from penna.config.defaults import int_constant
 from penna.model.client import repair_tool_json
-from penna.permission.engine import Decision
+from penna.permission.engine import CheckScope, Decision
 from penna.runtime.core.hooks import HookDispatcher, HookOrigin, ToolGate
 from penna.runtime.core.loop_guard import LoopBreak, LoopGuard
 from penna.runtime.limits import bounded_gather, settle
@@ -153,6 +153,18 @@ class EventQueue:
         self._space = asyncio.Event()
         self._space.set()
         self._closed = False
+        self._item_waiters: list[Callable[[], None]] = []
+
+    def _subscribe_item(self, cb: Callable[[], None]) -> Callable[[], None]:
+        self._item_waiters.append(cb)
+
+        def _unsub() -> None:
+            try:
+                self._item_waiters.remove(cb)
+            except ValueError:
+                pass
+
+        return _unsub
 
     def close(self) -> None:
         self._closed = True
@@ -176,6 +188,9 @@ class EventQueue:
                 self._overflow.append(event)
         if self.maxsize and self._queue.full():
             self._space.clear()
+        if self._item_waiters:
+            for cb in tuple(self._item_waiters):
+                cb()
 
     async def aput(self, event: Any) -> None:
         if self._closed:
@@ -309,6 +324,7 @@ class _Prepared:
     prep: asyncio.Future[bool] | None = None
     task: asyncio.Future[ToolOutput] | None = None
     thread_task: asyncio.Future[Any] | None = None
+    scope: CheckScope | None = None
 
 
 class StreamingToolExecutor:
@@ -353,6 +369,17 @@ class StreamingToolExecutor:
     @property
     def is_lead(self) -> bool:
         return bool(self.agent.scope.is_lead)
+
+    def _scope_for(self, scope: CheckScope | None = None) -> CheckScope:
+        cfg = self.agent.config
+        if (
+            scope is not None
+            and scope.mode == cfg.mode
+            and scope.deny_asks == cfg.deny_asks
+            and scope.memory_read_only == cfg.memory_read_only
+        ):
+            return scope
+        return self.agent.check_scope()
 
     async def _check_permission(self, tool: Tool, args: dict[str, Any], messages: list[dict[str, Any]]) -> Decision:
         agent = self.agent
@@ -410,9 +437,14 @@ class StreamingToolExecutor:
         if gate.updated_input and tool.validate_args is not None and (val_err := tool.validate_args(run_args)) is not None:
             p.validation_error = val_err
             return
+        perms = self.agent.services.permissions
+        at = self._scope_for(p.scope)
+        p.scope = at
         with judge_scope(self.session, self.agent_name):
-            d = await self.check_permission(tool, run_args, self.session.messages)   # 還沒套 dontAsk 的轉換
-        perms, at = self.agent.services.permissions, self.agent.check_scope()
+            if self.check_permission == self._check_permission:
+                d = await perms.decide_async(at, tool, run_args, self.session.messages)   # 還沒套 dontAsk 的轉換
+            else:
+                d = await self.check_permission(tool, run_args, self.session.messages)   # 還沒套 dontAsk 的轉換
         if d.verdict != "deny" and gate.verdict is not None:
             if gate.blocked:
                 d = Decision("deny", f"before_tool hook 阻擋：{gate.reason}", "hook")
@@ -623,7 +655,7 @@ class StreamingToolExecutor:
                 self.hook_stop.append(gate.stop_reason)
             c.args = p.run_args
             c.hook_context = gate.context if gate is not None else ""
-            async for event in self._resolve(c, tool, d, key):
+            async for event in self._resolve(c, tool, d, key, scope=p.scope):
                 yield event
             if c.decision[0] == "deny":   # 只在這裡通知一次；參數錯誤與斷路器拒絕不經過這裡，也不算權限拒絕
                 for e in await self.hooks.on_permission_denied(self.origin, tool_name=c.name, tool_input=c.args or {},
@@ -700,9 +732,10 @@ class StreamingToolExecutor:
         *,
         reason: str,
         source: str,
+        scope: CheckScope | None = None,
     ) -> AsyncIterator[ev.Event]:
         perms = self.agent.services.permissions
-        at = self.agent.check_scope()
+        at = self._scope_for(scope)
         req = ev.PermissionRequest(tool_call_id=c.id, tool=c.name, args=args, reason=reason,
                                    suggestion=[str(r) for r in perms.suggest_rules(at, tool, args)],
                                    persist=perms.persists(tool), source=source)
@@ -739,14 +772,22 @@ class StreamingToolExecutor:
                         "請調整權限（例如 /allow）或改用互動模式。"
                     )
 
-    async def _resolve(self, c: ToolCallState, tool: Tool, d: Decision, key: CallKey) -> AsyncIterator[ev.Event]:
-        at = self.agent.check_scope()
+    async def _resolve(
+        self,
+        c: ToolCallState,
+        tool: Tool,
+        d: Decision,
+        key: CallKey,
+        *,
+        scope: CheckScope | None = None,
+    ) -> AsyncIterator[ev.Event]:
+        at = self._scope_for(scope)
         args = c.args if c.args is not None else {}
         if d.verdict == "ask":
             if self.breaker.repeats_denied(key, at.mode):
                 c.error = self.breaker.denied_refusal(key)
                 return
-            async for event in self._ask_user_permission(c, tool, args, key, reason=d.reason, source=d.source):
+            async for event in self._ask_user_permission(c, tool, args, key, reason=d.reason, source=d.source, scope=at):
                 yield event
         elif d.verdict == "deny":
             if self.loop_guard is not None and d.source in ("classifier", "hook"):
@@ -760,7 +801,7 @@ class StreamingToolExecutor:
                         f"{action.notice}\n原分類器拒絕理由：{d.reason}" if d.reason else action.notice
                     )
                     async for event in self._ask_user_permission(
-                        c, tool, args, key, reason=escalate_reason, source="classifier_escalation"
+                        c, tool, args, key, reason=escalate_reason, source="classifier_escalation", scope=at
                     ):
                         yield event
                     return
@@ -830,27 +871,31 @@ class StreamingToolExecutor:
         runner = asyncio.ensure_future(aw)
         self._running.add(runner)
         runner.add_done_callback(self._running.discard)
-        getter: asyncio.Future[Any] | None = None
+        wake = asyncio.Event()
+
+        def _on_done(_fut: asyncio.Future[Any]) -> None:
+            wake.set()
+
+        runner.add_done_callback(_on_done)
+        unsub = self.queue._subscribe_item(wake.set)
         result: Any = None
         try:
-            while not runner.done() or not self.queue.empty():
-                if self.queue.empty():
-                    getter = asyncio.ensure_future(self.queue.get())
-                    await asyncio.wait({runner, getter}, return_when=asyncio.FIRST_COMPLETED)
-                    if not getter.done():
-                        getter.cancel()
-                        await asyncio.gather(getter, return_exceptions=True)
-                        continue
-                    yield Forwarded(getter.result())
-                else:
+            while True:
+                while not self.queue.empty():
                     yield Forwarded(self.queue.get_nowait())
+                if runner.done():
+                    break
+                wake.clear()
+                if not self.queue.empty() or runner.done():
+                    continue
+                await wake.wait()
             result = runner.result()
         finally:
-            # 等待佇列事件的 getter 也要收掉：取消剛好發生在 asyncio.wait 時它仍在等待
-            leftovers = [t for t in (runner, getter) if t is not None and not t.done()]
-            for t in leftovers:
-                t.cancel()
-            await settle(leftovers)
+            unsub()
+            runner.remove_done_callback(_on_done)
+            if not runner.done():
+                runner.cancel()
+                await settle([runner])
         while not self.queue.empty():
             yield Forwarded(self.queue.get_nowait())
         yield result

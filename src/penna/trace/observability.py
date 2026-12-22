@@ -4,13 +4,11 @@
 
 ObservabilityLog 是實例物件（掛在 Trace 或 BootstrapState 上），沒有全域狀態。每筆紀錄的字串都先遮掉秘密，
 再交給 sink（Trace 寫進 events.jsonl，type="obs"）或直接附加到 path 指定的 JSONL 檔。
-查詢：query_observability(events.jsonl) 依 category 分組；verify_five_pillars 回傳每類的筆數。
 """
 
 from __future__ import annotations
 
 import gc
-import json
 import os
 import sys
 import time
@@ -254,21 +252,3 @@ class ResourceMonitor:
     def record(self, obs: ObservabilityLog, snap: ResourceSnapshot, **fields: Any) -> dict[str, Any]:
         anomalies, delta = self.observe(snap)
         return obs.resource(snap, anomalies, rss_delta_bytes=delta, **fields)
-
-
-def query_observability(events_path: Path) -> dict[str, list[dict[str, Any]]]:
-    groups: dict[str, list[dict[str, Any]]] = {c: [] for c in CATEGORIES}
-    try:
-        text = Path(events_path).read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return groups
-    for line in text.split("\n"):
-        if not line.strip():
-            continue
-        try:
-            row = json.loads(line)
-        except (ValueError, RecursionError):
-            continue
-        if isinstance(row, dict) and row.get("type") == OBS_TYPE and row.get("category") in groups:
-            groups[row["category"]].append(row)
-    return groups

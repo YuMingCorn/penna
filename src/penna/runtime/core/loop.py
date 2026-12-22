@@ -23,7 +23,6 @@ from penna.context.memory.store import (
 from penna.context.session import Session
 from penna.model.client import (
     REPETITION_ABORT,
-    ModelClient,
     RetryCallback,
     RetryStatus,
     bind_retry_callback,
@@ -33,7 +32,7 @@ from penna.model.client import (
 from penna.model.dialect import WindowFact
 from penna.model.pool import NoModelConfiguredError, evaluate_slot_memory_policy
 from penna.model.structured import OutputSchema
-from penna.runtime.core.compaction import Tokens, compact_context
+from penna.runtime.core.compaction import Tokens, agent_tokens, compact_context
 from penna.runtime.core.executor import (
     CallBreaker,
     EventQueue,
@@ -42,7 +41,7 @@ from penna.runtime.core.executor import (
     StreamingToolExecutor,
     ToolCallState,
 )
-from penna.runtime.core.hooks import HookOrigin, ask_model
+from penna.runtime.core.hooks import HookOrigin
 from penna.runtime.core.loop_guard import (
     LoopGuard,
     LoopGuardConfig,
@@ -94,16 +93,8 @@ def _note_interruption(session: Session) -> None:
 
 
 def _inject_user_note(session: Session, text: str) -> None:
-    """加一段 user 提示：最後一則已是純文字 user 訊息就併進去，嚴格的 chat template 才不會看到兩則連續 user 訊息。
-    合併用 session.replace 寫回，WAL 重播得到的訊息逐字相同。"""
-    if not text.strip():
-        return
-    last = session.messages[-1] if session.messages else None
-    if last is not None and last.get("role") == "user" and isinstance(last.get("content"), str):
-        merged = {**last, "content": f"{last['content']}\n\n{text}" if last["content"] else text}
-        session.replace([*session.messages[:-1], merged])
-        return
-    session.append({"role": "user", "content": text})
+    """加一段 user 提示：交由 Session 以 O(1) 的 append_user_note WAL 紀錄合併進尾端純文字 user 訊息。"""
+    session.append_user_note(text)
 
 
 __all__ = ["CanUseTool", "PermissionResult", "TurnDecision", "TurnOutcome", "TurnRunner", "query"]
@@ -156,50 +147,8 @@ def _drain_steer(agent: Agent) -> list[str]:
         return []
 
 
-def _hook_model(agent: Agent) -> ModelClient:
-    pool = agent.services.model_pool
-    return pool.failover(pool.for_role("classifier"), role="classifier")
-
-
 def install_hook_runners(agent: Agent) -> None:
-    hooks = agent.services.hooks
-    if hooks.prompt_hooks_enabled is None:
-        hooks.prompt_hooks_enabled = bool(agent.config.llm_judges_enabled)
-    if not hooks.prompt_hooks_enabled:
-        hooks.prompt_runner = None
-        return
-    if hooks.prompt_runner is None:
-        def _prompt_model_name() -> str:
-            pool = agent.services.model_pool
-            if pool is None or not pool.is_configured:
-                return ""
-            try:
-                return str(getattr(pool.for_role("classifier"), "name", "") or "")
-            except NoModelConfiguredError:
-                return ""
-
-        hooks.prompt_model_name = _prompt_model_name
-        async def prompt_runner(prompt: str) -> str:
-            usage = agent.scope.usage.root().child("hook")
-            on_usage = lambda u: usage.call(u.prompt_tokens, u.completion_tokens, u.cached_tokens)
-            pool = agent.services.model_pool
-            if pool is not None and hasattr(pool, "dispatch_auxiliary") and pool.is_configured:
-                decision = await pool.dispatch_auxiliary("classifier", deferrable=False, background=False)
-                assert decision is not None
-                res = decision.reservation
-                lead_ep = pool.lead_endpoint() if hasattr(pool, "lead_endpoint") else None
-                shared = lead_ep is not None and res is not None and res.endpoint is lead_ep
-                model = pool.failover(decision.model, role="classifier")
-                try:
-                    if res is not None:
-                        async with res.hold(shared_with_lead=shared, background=False):
-                            return await ask_model(model, prompt, on_usage)
-                    return await ask_model(model, prompt, on_usage)
-                finally:
-                    if res is not None:
-                        res.release()
-            return await ask_model(_hook_model(agent), prompt, on_usage)
-        hooks.prompt_runner = prompt_runner
+    agent.install_hook_runners()
 
 
 def _recent_tool_names(messages: list[dict[str, Any]], turns: int = 5) -> list[str]:
@@ -311,8 +260,15 @@ async def _select_memories(agent: Agent, prompt: str) -> tuple[str, list[ev.Even
     return block, [ev.MemorySelected(memories=memories, candidates=len(headers), method=method)]
 
 
-def suspected_engine_truncation_notice(agent: Agent, model: Any, messages: list[dict[str, Any]],
-                                       schemas: list[dict[str, Any]], usage: ev.Usage) -> ev.Notice | None:
+def suspected_engine_truncation_notice(
+    agent: Agent,
+    model: Any,
+    messages: list[dict[str, Any]],
+    schemas: list[dict[str, Any]],
+    usage: ev.Usage,
+    *,
+    tokens: Tokens | None = None,
+) -> ev.Notice | None:
     fact = getattr(model, "window", None)
     if not isinstance(fact, WindowFact) or fact.source != "engine" or not fact.engine_tokens or usage.prompt_tokens <= 0:
         return None
@@ -320,7 +276,11 @@ def suspected_engine_truncation_notice(agent: Agent, model: Any, messages: list[
     warned = agent.scope.usage.root().truncation_warned
     if key in warned or usage.prompt_tokens > fact.engine_tokens:
         return None
-    sent = estimate_tokens(messages) + estimate_text(json.dumps(schemas, ensure_ascii=False))
+    sent = (
+        tokens.total_with_schemas(messages, schemas)
+        if tokens is not None
+        else estimate_tokens(messages) + estimate_text(json.dumps(schemas, ensure_ascii=False))
+    )
     if sent <= fact.engine_tokens:
         return None
     warned.add(key)
@@ -529,7 +489,7 @@ class TurnRunner:
         self.name = agent.scope.name
         self.origin = HookOrigin(self.session, self.name, agent.scope.depth)
         self.usage_total = {"prompt_tokens": 0, "completion_tokens": 0, "last_prompt_tokens": 0}
-        self.tokens = Tokens()
+        self.tokens = agent_tokens(agent)
         self.turns = 0
         self.final_text = ""
         self.overflow_retried = False
@@ -1157,7 +1117,8 @@ class TurnRunner:
             if e.prompt_tokens:
                 self.tokens.report(e.prompt_tokens, turn.messages_sent_count)
             notice = suspected_engine_truncation_notice(
-                self.agent, served.get("model") or self.agent.scope.model, messages, schemas, e)
+                self.agent, served.get("model") or self.agent.scope.model, messages, schemas, e,
+                tokens=self.tokens)
         turn.got_output = True
         return notice
 

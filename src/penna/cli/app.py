@@ -33,7 +33,7 @@ if TYPE_CHECKING:
     from penna.cli.render import (
         Renderer,
     )
-    from penna.context.config import Config
+    from penna.context.config import Config, LoadedEnv
     from penna.permission.trust import TrustDecision
     from penna.runtime.agent.agent import Agent
     from penna.utils import events as ev
@@ -190,7 +190,7 @@ async def _start_sandbox_proxy(agent: Agent) -> Any:
 
 
 def _load_config_and_settings(args: argparse.Namespace, console: Console, *, resolve_node: bool = True,
-                               sync_user: bool = True):
+                               sync_user: bool = True, loaded_env: LoadedEnv | None = None):
     from penna.config.defaults import set_constant_overrides
     from penna.config.modes import normalize_mode
     from penna.config.sources import describe, hidden_by_environment
@@ -209,14 +209,17 @@ def _load_config_and_settings(args: argparse.Namespace, console: Console, *, res
 
     restricted = bool(getattr(args, "restricted", False))
     child_env = ChildEnv()
-    load_env_fn = _attr("load_env")
-    if restricted:
-        from penna.permission.trust import without_project_dotenv
-
-        with without_project_dotenv():
-            loaded = load_env_fn()
+    if loaded_env is not None:
+        loaded = loaded_env
     else:
-        loaded = load_env_fn()
+        load_env_fn = _attr("load_env")
+        if restricted:
+            from penna.permission.trust import without_project_dotenv
+
+            with without_project_dotenv():
+                loaded = load_env_fn()
+        else:
+            loaded = load_env_fn()
     text_cls = _attr("Text")
     if loaded.unreadable:
         console.print(text_cls(f"· .env 檔不是 UTF-8，已略過：{'、'.join(loaded.unreadable)}（請另存成 UTF-8）", style="yellow"),
@@ -274,7 +277,7 @@ def _load_config_and_settings(args: argparse.Namespace, console: Console, *, res
     return cfg, settings, mode, loaded, child_env, project_env_names, default_node, node_errors, node_warnings
 
 
-def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
+def build(args: argparse.Namespace, console: Console, *, loaded_env: LoadedEnv | None = None) -> tuple[Agent, Config]:
     from penna.context.config import (
         USER_CONFIG_DIR_ENV,
         compaction_for,
@@ -313,7 +316,9 @@ def build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config]:
     from penna.tools.web_search import SearchConfig, SearchError, validate_search_config
 
     (cfg, settings, mode, loaded, child_env, project_env_names,
-     default_node, node_errors, node_warnings) = _load_config_and_settings(args, console, resolve_node=True)
+     default_node, node_errors, node_warnings) = _load_config_and_settings(
+        args, console, resolve_node=True, loaded_env=loaded_env
+    )
 
     sandbox_cfg = _resolve_sandbox_config(cfg, settings)
     sandbox_policy = SandboxPolicy(
@@ -758,9 +763,9 @@ class _StartupBufferConsole:
         return getattr(self._console, name)
 
 
-def try_build(args: argparse.Namespace, console: Console) -> tuple[Agent, Config] | None:
+def try_build(args: argparse.Namespace, console: Console, *, loaded_env: LoadedEnv | None = None) -> tuple[Agent, Config] | None:
     try:
-        return build(args, console)
+        return build(args, console, loaded_env=loaded_env) if loaded_env is not None else build(args, console)
     except (FileNotFoundError, ValueError) as e:
         _emit_cli_error(args, console, _truncate_error_echo(str(e), args), stop_reason="invalid_input")
         return None
@@ -1158,8 +1163,6 @@ def _emit_print_mode_slot_warnings(agent: Agent, cfg: Config, console: Console) 
 
 async def _run_print_mode(args: argparse.Namespace, console: Console, agent: Agent, cfg: Config, out: Any, *,
                           json_out: bool) -> int:
-    from penna.runtime.core.loop import install_hook_runners
-
     text_cls = _attr("Text")
     ev_mod = _attr("ev")
     output_schema, schema_rc = _load_cli_output_schema(args, console, out, json_out=json_out)
@@ -1168,7 +1171,6 @@ async def _run_print_mode(args: argparse.Namespace, console: Console, agent: Age
 
     _emit_print_mode_slot_warnings(agent, cfg, console)
 
-    install_hook_runners(agent)   # prompt 型 hook 在第一次 query 之前（session_start、/compact）就可能被叫到
     for ran in await agent.begin_session("resume" if agent.scope.session.messages else "startup"):
         out.handle(ran)
     from penna.permission.trust import TrustStore
@@ -1277,8 +1279,6 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
                       screen=None, startup_notices: _StartupBufferConsole | None = None) -> int:
     import asyncio
 
-    from penna.runtime.core.loop import install_hook_runners
-
     shutdown_mode = _attr("ShutdownMode")
     print_mode = args.prompt is not None
     json_out = print_mode and args.output_format != "text"
@@ -1355,7 +1355,6 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
         startup_window_notes = list(_attr("window_warnings")(agent))
         emitted_window_notes = set(startup_window_notes)
         startup_slot_note = _attr("single_slot_notice")(agent)
-        install_hook_runners(agent)   # prompt 型 hook 在第一次 query 之前（session_start、/compact）就可能被叫到
         startup_hook_events = await agent.begin_session("resume" if agent.scope.session.messages else "startup")
         consolidation_task = _attr("prepare_startup_memory")(
             agent, cfg, schedule_consolidation_fn=_schedule_startup_memory_consolidation,
