@@ -113,7 +113,7 @@ The single ordered queue that holds follow-up user input submitted during an act
 _Avoid_: Steer queue, dual input queue, mid-turn abort
 
 **Local Shell Escape**:
-A user-owned shell command invoked directly from the prompt—running in the active local workspace or **Remote Target**—that bypasses **Plan Mode** and injects redacted, bounded output into the next turn's **Conversation History**.
+A user-owned shell command invoked directly from the prompt, running in the active local workspace or **Remote Target**, that bypasses **Plan Mode** and injects redacted, bounded output into the next turn's **Conversation History**.
 _Avoid_: Model bash tool, unguarded shell bypass
 
 **Remote Target**:
