@@ -1,7 +1,7 @@
 name: Release
 
-# Push a tag such as v0.0.74 to build the wheel, the sdist and single-file executables,
-# and attach them to a GitHub release for that tag.
+# Push a tag such as v0.8.0 to build the wheel, the sdist, and standalone executables,
+# and attach them (plus SHA256SUMS.txt) to a GitHub release for that tag.
 on:
   push:
     tags: ["v*"]
@@ -15,6 +15,19 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Verify tag matches package version
+        shell: bash
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          base="${tag#v}"
+          base="${base%%-*}"
+          pkg_ver="$(python3 -c 'import pathlib, re; t = pathlib.Path("src/penna/__init__.py").read_text(encoding="utf-8"); print(re.search(r"^__version__\s*=\s*[\x27\"]([^\x27\"]+)[\x27\"]", t, re.M).group(1))')"
+          echo "Tag: $tag (base=$base), package __version__: $pkg_ver"
+          if [ "$base" != "$pkg_ver" ]; then
+            echo "ERROR: tag base version ($base) does not match src/penna/__init__.py (__version__=$pkg_ver)" >&2
+            exit 1
+          fi
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v5
@@ -47,43 +60,48 @@ jobs:
       - name: Set up uv
         uses: astral-sh/setup-uv@v5
 
-      - name: Build the executable with PyInstaller
+      - name: Build the standalone bundle with PyInstaller
         run: uv run --python 3.12 --no-project --with . --with pyinstaller pyinstaller packaging/penna.spec --noconfirm --distpath exe --workpath build-exe
 
       - name: Check the executable
         shell: bash
         run: |
-          ./exe/penna --version
-          ./exe/penna --help >/dev/null
-          PENNA_HOME="$PWD/smoke_home" ./exe/penna setup
+          BIN="./exe/penna/penna"
+          "$BIN" --version
+          "$BIN" --help >/dev/null
+          PENNA_HOME="$PWD/smoke_home" "$BIN" setup
           test -s smoke_home/.env
           test -s smoke_home/settings.json
-          PENNA_HOME="$PWD/smoke_home" ./exe/penna config list >/dev/null
-          PENNA_HOME="$PWD/smoke_home" ./exe/penna trace --help >/dev/null
-          PENNA_HOME="$PWD/smoke_home" ./exe/penna acp --help >/dev/null
-          PENNA_HOME="$PWD/smoke_home" ./exe/penna skills >/dev/null
-          PENNA_HOME="$PWD/smoke_home" ./exe/penna plugin list >/dev/null
+          PENNA_HOME="$PWD/smoke_home" "$BIN" config list >/dev/null
+          PENNA_HOME="$PWD/smoke_home" "$BIN" trace --help >/dev/null
+          PENNA_HOME="$PWD/smoke_home" "$BIN" acp --help >/dev/null
+          PENNA_HOME="$PWD/smoke_home" "$BIN" skills >/dev/null
+          PENNA_HOME="$PWD/smoke_home" "$BIN" plugin list >/dev/null
           shopt -s nullglob
           skill_files=(src/penna/skills/*/SKILL.md)
           for skill_file in "${skill_files[@]}"; do
             skill="$(basename "$(dirname "$skill_file")")"
-            out="$(PENNA_HOME="$PWD/smoke_home" ./exe/penna skills "$skill")"
+            out="$(PENNA_HOME="$PWD/smoke_home" "$BIN" skills "$skill")"
             test -n "$out"
             if echo "$out" | grep -q "找不到 Skill"; then
               echo "$out"
               exit 1
             fi
           done
+          if [ "${RUNNER_OS:-}" != "Windows" ]; then
+            ln -sfn "$PWD/exe/penna/penna" "$PWD/penna-symlink"
+            "$PWD/penna-symlink" --version
+          fi
 
-      - name: Pack the Windows executable
+      - name: Pack the Windows bundle
         if: runner.os == 'Windows'
         shell: pwsh
-        run: Compress-Archive -Path exe/penna.exe -DestinationPath ${{ matrix.asset }} -Force
+        run: Compress-Archive -Path exe/penna/* -DestinationPath ${{ matrix.asset }} -Force
 
-      - name: Pack the Linux/macOS executable
+      - name: Pack the Linux/macOS bundle
         if: runner.os != 'Windows'
         shell: bash
-        run: tar -czf ${{ matrix.asset }} -C exe penna
+        run: tar -czf ${{ matrix.asset }} -C exe/penna .
 
       - name: Upload the archive
         uses: actions/upload-artifact@v4
@@ -101,7 +119,24 @@ jobs:
           path: release
           merge-multiple: true
 
+      - name: Generate SHA-256 checksums
+        shell: bash
+        working-directory: release
+        run: sha256sum * > SHA256SUMS.txt
+
+      - name: Detect pre-release tag
+        id: tag_meta
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Create the GitHub release
         uses: softprops/action-gh-release@v2
         with:
           files: release/*
+          prerelease: ${{ steps.tag_meta.outputs.prerelease }}
+          generate_release_notes: true

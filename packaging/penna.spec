@@ -1,11 +1,13 @@
-# PyInstaller spec for the single-file penna executable.
+# PyInstaller spec for the standalone penna executable bundle.
 # Build from the repository root, in an environment where penna and pyinstaller are installed:
 #   pyinstaller packaging/penna.spec --noconfirm
+# Set PENNA_PYINSTALLER_ONEFILE=1 to build a legacy single-file executable (used by packaging/build_exe.py).
 import os
 
 from PyInstaller.utils.hooks import collect_submodules
 
 ROOT = os.path.dirname(SPECPATH)
+ONEFILE = os.environ.get("PENNA_PYINSTALLER_ONEFILE", "") == "1"
 
 a = Analysis(
     [os.path.join(SPECPATH, "penna_entry.py")],
@@ -24,12 +26,32 @@ a = Analysis(
     excludes=["playwright", "pytest", "hypothesis", "mypy"],
 )
 pyz = PYZ(a.pure)
-exe = EXE(
-    pyz,
-    a.scripts,
-    a.binaries,
-    a.datas,
-    name="penna",
-    console=True,
-    upx=False,
-)
+
+if ONEFILE:
+    exe = EXE(
+        pyz,
+        a.scripts,
+        a.binaries,
+        a.datas,
+        name="penna",
+        console=True,
+        upx=False,
+    )
+else:
+    exe = EXE(
+        pyz,
+        a.scripts,
+        [],
+        exclude_binaries=True,
+        name="penna",
+        console=True,
+        upx=False,
+    )
+    coll = COLLECT(
+        exe,
+        a.binaries,
+        a.datas,
+        strip=False,
+        upx=False,
+        name="penna",
+    )

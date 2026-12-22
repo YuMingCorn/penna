@@ -17,25 +17,34 @@ Install `penna` on your own machine against your own endpoints. Do not run it as
 
 ## Install
 
-### Standalone executable (no Python required)
-
-```bash
-# Linux (x64) / macOS (Apple Silicon)
-curl -fsSL https://raw.githubusercontent.com/YuMingCorn/penna/master/install.sh | sh
-```
+### Standalone executable (no Python, uv, or git required)
 
 ```powershell
 # Windows (PowerShell)
 irm https://raw.githubusercontent.com/YuMingCorn/penna/master/install.ps1 | iex
 ```
 
+```cmd
+:: Windows (Command Prompt / CMD)
+curl -fsSL https://raw.githubusercontent.com/YuMingCorn/penna/master/install.cmd -o "%TEMP%\penna-install.cmd" && call "%TEMP%\penna-install.cmd" && del "%TEMP%\penna-install.cmd"
+```
+
+```bash
+# Linux (x64) / macOS (Apple Silicon)
+curl -fsSL https://raw.githubusercontent.com/YuMingCorn/penna/master/install.sh | sh
+```
+
+After the installer finishes, run `penna` directly in the same terminal (or any newly opened terminal).
+
 ### From source (Python 3.11+)
 
 ```bash
 uv tool install git+https://github.com/YuMingCorn/penna.git
+# or with pip
+pip install "git+https://github.com/YuMingCorn/penna.git"
 ```
 
-Prebuilt archives are also published on [GitHub Releases](https://github.com/YuMingCorn/penna/releases/latest).
+Prebuilt archives and `SHA256SUMS.txt` are also published on [GitHub Releases](https://github.com/YuMingCorn/penna/releases/latest).
 
 ## How to use
 
@@ -133,7 +142,7 @@ docs/                    Quick start, Python SDK, architecture, development guid
 tests/                   Unit, property, zero-mock E2E, and real-PTY terminal suites
 benchmarks/              Public dataset runners for local model evaluation
 packaging/               PyInstaller spec and standalone installer builder
-install.sh / install.ps1 Single-command binary installers
+install.ps1 / install.cmd / install.sh  Single-command binary installers
 ```
 
 ## Docs

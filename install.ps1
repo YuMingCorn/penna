@@ -91,6 +91,36 @@
         return $false
     }
 
+    function Unblock-Tree {
+        param([Parameter(Mandatory = $true)][string]$RootPath)
+        if (-not (Test-Path -LiteralPath $RootPath)) {
+            return
+        }
+        if ((Get-Item -LiteralPath $RootPath).PSIsContainer) {
+            Get-ChildItem -LiteralPath $RootPath -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object {
+                Unblock-File -LiteralPath $_.FullName -ErrorAction SilentlyContinue
+            }
+        } else {
+            Unblock-File -LiteralPath $RootPath -ErrorAction SilentlyContinue
+        }
+    }
+
+    function Invoke-PennaVersion {
+        param([Parameter(Mandatory = $true)][string]$ExePath)
+        $PrevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            $Out = (& $ExePath --version 2>&1 | ForEach-Object { "$_" }) -join " "
+            $Code = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $PrevEap
+        }
+        return @{
+            ExitCode = $Code
+            Output = $Out.Trim()
+        }
+    }
+
     $Arch = ""
     try {
         $Arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
@@ -193,39 +223,85 @@
         if (-not (Test-Path -LiteralPath $ExtractedExe) -or (Get-Item -LiteralPath $ExtractedExe).Length -le 0) {
             throw "Downloaded archive did not contain a valid penna.exe."
         }
+        $ExtractedInternal = Join-Path $ExtractDir "_internal"
+        $HasInternal = Test-Path -LiteralPath $ExtractedInternal -PathType Container
+
+        Unblock-Tree -RootPath $ExtractDir
+        $PreCheck = Invoke-PennaVersion -ExePath $ExtractedExe
+        if ($PreCheck.ExitCode -ne 0) {
+            throw ("Downloaded penna.exe failed verification (--version exited with code $($PreCheck.ExitCode)): $($PreCheck.Output)`n" +
+                "Windows Defender or endpoint security may have blocked the unsigned binary.")
+        }
 
         New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
 
         $Exe = Join-Path $InstallDir "penna.exe"
+        $InternalDir = Join-Path $InstallDir "_internal"
         $NewExe = Join-Path $InstallDir "penna.exe.new"
+        $NewInternal = Join-Path $InstallDir "_internal.new"
         $OldExe = Join-Path $InstallDir "penna.exe.old"
-        $BackupPath = $null
+        $OldInternal = Join-Path $InstallDir "_internal.old"
+        $BackupExe = $null
+        $BackupInternal = $null
+
+        Remove-Item -LiteralPath $NewExe -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $NewInternal -Recurse -Force -ErrorAction SilentlyContinue
 
         Copy-Item -LiteralPath $ExtractedExe -Destination $NewExe -Force
-        if (Test-Path -LiteralPath $Exe) {
-            if (Test-Path -LiteralPath $OldExe) {
-                Remove-Item -LiteralPath $OldExe -Force -ErrorAction SilentlyContinue
-            }
-            $BackupPath = $OldExe
-            if (Test-Path -LiteralPath $OldExe) {
-                $BackupPath = Join-Path $InstallDir ("penna.exe.old." + [System.Guid]::NewGuid().ToString("N"))
-            }
-            Rename-Item -LiteralPath $Exe -NewName (Split-Path -Leaf $BackupPath) -Force
+        if ($HasInternal) {
+            Copy-Item -LiteralPath $ExtractedInternal -Destination $NewInternal -Recurse -Force
         }
+
         try {
+            if (Test-Path -LiteralPath $Exe) {
+                Remove-Item -LiteralPath $OldExe -Force -ErrorAction SilentlyContinue
+                $BackupExe = $OldExe
+                if (Test-Path -LiteralPath $OldExe) {
+                    $BackupExe = Join-Path $InstallDir ("penna.exe.old." + [System.Guid]::NewGuid().ToString("N"))
+                }
+                Rename-Item -LiteralPath $Exe -NewName (Split-Path -Leaf $BackupExe) -Force
+            }
+            if (Test-Path -LiteralPath $InternalDir) {
+                Remove-Item -LiteralPath $OldInternal -Recurse -Force -ErrorAction SilentlyContinue
+                $BackupInternal = $OldInternal
+                if (Test-Path -LiteralPath $OldInternal) {
+                    $BackupInternal = Join-Path $InstallDir ("_internal.old." + [System.Guid]::NewGuid().ToString("N"))
+                }
+                Rename-Item -LiteralPath $InternalDir -NewName (Split-Path -Leaf $BackupInternal) -Force
+            }
+
+            if ($HasInternal) {
+                Move-Item -LiteralPath $NewInternal -Destination $InternalDir -Force
+            }
             Move-Item -LiteralPath $NewExe -Destination $Exe -Force
         } catch {
-            if ($BackupPath -and (Test-Path -LiteralPath $BackupPath) -and -not (Test-Path -LiteralPath $Exe)) {
-                Rename-Item -LiteralPath $BackupPath -NewName (Split-Path -Leaf $Exe) -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $NewExe -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $NewInternal -Recurse -Force -ErrorAction SilentlyContinue
+            if (-not (Test-Path -LiteralPath $Exe) -and $BackupExe -and (Test-Path -LiteralPath $BackupExe)) {
+                Rename-Item -LiteralPath $BackupExe -NewName (Split-Path -Leaf $Exe) -Force -ErrorAction SilentlyContinue
             }
-            throw
+            if (-not (Test-Path -LiteralPath $InternalDir) -and $BackupInternal -and (Test-Path -LiteralPath $BackupInternal)) {
+                Rename-Item -LiteralPath $BackupInternal -NewName (Split-Path -Leaf $InternalDir) -Force -ErrorAction SilentlyContinue
+            }
+            throw "Failed to replace installed penna files in $InstallDir ($($_.Exception.Message)). Close any running penna windows and re-run the installer."
         }
-        Unblock-File -LiteralPath $Exe -ErrorAction SilentlyContinue
-        if ($BackupPath -and (Test-Path -LiteralPath $BackupPath)) {
+
+        Unblock-Tree -RootPath $Exe
+        if ($HasInternal) {
+            Unblock-Tree -RootPath $InternalDir
+        }
+        if ($BackupExe -and (Test-Path -LiteralPath $BackupExe)) {
             try {
-                Remove-Item -LiteralPath $BackupPath -Force -ErrorAction Stop
+                Remove-Item -LiteralPath $BackupExe -Force -ErrorAction Stop
             } catch {
-                Write-Host "Note: New penna.exe is installed. Previous binary ($BackupPath) is still in use and can be removed later."
+                Write-Host "Note: New penna.exe is installed. Previous binary ($BackupExe) is still in use and can be removed later."
+            }
+        }
+        if ($BackupInternal -and (Test-Path -LiteralPath $BackupInternal)) {
+            try {
+                Remove-Item -LiteralPath $BackupInternal -Recurse -Force -ErrorAction Stop
+            } catch {
+                Write-Host "Note: Previous runtime directory ($BackupInternal) is still in use and can be removed later."
             }
         }
     } finally {
@@ -256,18 +332,11 @@
         }
     }
 
-    $PrevEap = $ErrorActionPreference
-    $ErrorActionPreference = "Continue"
-    try {
-        $VersionOutput = (& $Exe --version 2>&1 | ForEach-Object { "$_" }) -join " "
-        $VersionExit = $LASTEXITCODE
-    } finally {
-        $ErrorActionPreference = $PrevEap
-    }
-    if ($VersionExit -ne 0) {
-        throw "penna.exe was installed to $Exe, but failed to run (--version exited with code $VersionExit): $VersionOutput"
+    $FinalCheck = Invoke-PennaVersion -ExePath $Exe
+    if ($FinalCheck.ExitCode -ne 0) {
+        throw "penna.exe was installed to $Exe, but failed to run (--version exited with code $($FinalCheck.ExitCode)): $($FinalCheck.Output)"
     }
 
-    Write-Host "Installed $($VersionOutput.Trim()) to $Exe"
+    Write-Host "Installed $($FinalCheck.Output) to $Exe"
     Write-Host "Ready! Run: penna"
 }
