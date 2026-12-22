@@ -572,9 +572,12 @@ def _scan_imports_and_deferred(
                 children = getattr(node, field_name, None)
                 if isinstance(children, list):
                     walk_runtime(children, in_scope)
-            if isinstance(node, ast.Try):
+            if isinstance(node, (ast.Try, ast.TryStar)):
                 for handler in node.handlers:
                     walk_runtime(handler.body, in_scope)
+            if isinstance(node, ast.Match):
+                for case in node.cases:
+                    walk_runtime(case.body, in_scope)
 
     walk_runtime(mod.tree.body, False)
 

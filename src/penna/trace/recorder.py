@@ -171,6 +171,20 @@ class EventsRead(NamedTuple):
     size: int
 
 
+class _RecordJob(NamedTuple):
+    seq: int
+    type_: str
+    file_template: str
+    fields: dict[str, object]
+    ts: float
+
+
+class _PutJob(NamedTuple):
+    rel: str
+    text: str
+    only_if_missing: bool = False
+
+
 _SEQ_PREFIX_RE = re.compile(rb'^\s*\{\s*"seq"\s*:\s*(\d+)\b')
 
 
@@ -297,7 +311,7 @@ class Trace:
         self._pending_lock = threading.Lock()
         self._pending_cond = threading.Condition(self._pending_lock)
         self._write_lock = threading.Lock()
-        self._queue: deque[tuple[int, str, str, dict[str, Any], float]] = deque()
+        self._queue: deque[_RecordJob | _PutJob] = deque()
         self._writing = False
         self._stop_requested = False
         self._closed = False
@@ -331,10 +345,17 @@ class Trace:
                     self._pending_cond.wait()
                 if not self._queue and self._stop_requested:
                     return
-                seq, type_, file_template, fields, ts = self._queue.popleft()
+                job = self._queue.popleft()
                 self._writing = True
             try:
-                self._write_locked(type_, file_template, fields, seq=seq, ts=ts)
+                if isinstance(job, _PutJob):
+                    if job.only_if_missing and (self.root / job.rel).is_file():
+                        continue
+                    if not self._put_sync(job.rel, job.text) and job.only_if_missing:
+                        with self._pending_lock:
+                            self._files_known_to_exist.discard(job.rel)
+                else:
+                    self._write_locked(job.type_, job.file_template, job.fields, seq=job.seq, ts=job.ts)
             except Exception as exc:  # noqa: BLE001
                 self._fail(exc)
             finally:
@@ -482,7 +503,7 @@ class Trace:
                     if file_template:
                         fields_copy["file"] = file_template.format(seq=seq)
                     ts = round(time.time(), 3)
-                    self._queue.append((seq, type_, file_template, fields_copy, ts))
+                    self._queue.append(_RecordJob(seq, type_, file_template, fields_copy, ts))
                     self._pending_cond.notify_all()
                 else:
                     seq = -1
@@ -625,7 +646,7 @@ class Trace:
                 return self.failed
             return ""
 
-    def _put(self, rel: str, text: str) -> bool:
+    def _put_sync(self, rel: str, text: str) -> bool:
         path = self.root / rel
         try:
             data = text.encode("utf-8", errors="surrogatepass")
@@ -636,11 +657,36 @@ class Trace:
             self._fail(e)
             return False
 
+    def _enqueue_put(self, rel: str, text: str, *, only_if_missing: bool = False) -> bool:
+        if _has_running_loop():
+            with self._pending_cond:
+                if not self._closed:
+                    self._ensure_writer_locked()
+                    self._queue.append(_PutJob(rel, text, only_if_missing=only_if_missing))
+                    self._pending_cond.notify_all()
+                    return True
+        self.flush(timeout=5.0)
+        if only_if_missing and (self.root / rel).is_file():
+            return True
+        return self._put_sync(rel, text)
+
+    def _put(self, rel: str, text: str) -> bool:
+        return self._enqueue_put(rel, text, only_if_missing=False)
+
     def _put_once(self, rel: str, text: str) -> None:
-        if rel in self._files_known_to_exist or (self.root / rel).is_file():
-            self._files_known_to_exist.add(rel)
-        elif self._put(rel, text):
-            self._files_known_to_exist.add(rel)
+        with self._pending_lock:
+            if rel in self._files_known_to_exist:
+                return
+        if _has_running_loop():
+            with self._pending_lock:
+                self._files_known_to_exist.add(rel)
+            if not self._enqueue_put(rel, text, only_if_missing=True):
+                with self._pending_lock:
+                    self._files_known_to_exist.discard(rel)
+            return
+        if (self.root / rel).is_file() or self._put(rel, text):
+            with self._pending_lock:
+                self._files_known_to_exist.add(rel)
 
     def tool_output(self, tool_call_id: str, tool: str, text: str, agent: str = "") -> Path:
         name = _SAFE.sub("_", tool)[:40]
@@ -666,7 +712,6 @@ class Trace:
             entries.append(path)
 
     def output_paths(self, agent: str, tool_call_id: str) -> list[str]:
-        self.flush(timeout=5.0)
         return list(self._output_paths.get((agent, tool_call_id), ()))
 
     def output_path(self, agent: str, tool_call_id: str, occurrence: int = -1) -> str:

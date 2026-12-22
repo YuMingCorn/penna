@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import atexit
 import os
 import re
 import sys
 import threading
 import time
 import uuid
+import weakref
+from collections import deque
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
@@ -139,9 +142,45 @@ def _session_file_lock(session_path: Path, timeout_s: float = SESSION_LOCK_SECON
             held[key] -= 1
 
 
+def _is_session_lock_held(session_path: Path) -> bool:
+    """Return True if the calling thread already holds the cross-process lock for session_path."""
+    held: dict[str, int] | None = getattr(_SESSION_LOCK_STATE, "held", None)
+    if not held:
+        return False
+    lock_path = session_path.with_name(f"{session_path.stem}.lock")
+    key = os.path.normcase(os.path.abspath(str(lock_path)))
+    return held.get(key, 0) > 0
+
+
+def _norm_session_key(session_path: Path) -> str:
+    return os.path.normcase(os.path.abspath(str(session_path)))
+
+
+_ALL_SESSIONS: weakref.WeakSet[Session] = weakref.WeakSet()
+
+
+def _flush_live_sessions_for(session_path: Path, timeout: float = 5.0) -> None:
+    target = _norm_session_key(session_path)
+    for sess in list(_ALL_SESSIONS):
+        if _norm_session_key(sess.path) == target and not _is_session_lock_held(sess.path):
+            sess.flush(timeout=timeout)
+
+
+def _flush_all_sessions() -> None:
+    for sess in list(_ALL_SESSIONS):
+        try:
+            sess.close(timeout=5.0)
+        except OSError:
+            pass
+
+
+atexit.register(_flush_all_sessions)
+
+
 @contextmanager
 def session_turn_lock(session_path: Path, timeout_s: float = 120.0) -> Iterator[None]:
     """Serialize headless --continue/--resume turns across processes sharing one session file."""
+    _flush_live_sessions_for(session_path)
     try:
         cm = _session_file_lock(session_path, timeout_s=timeout_s)
         cm.__enter__()
@@ -258,14 +297,22 @@ def _fsync_path(path: Path) -> None:
         os.close(fd)
 
 
-def _append_record_raw(path: Path, rec: dict[str, Any], *, fsync: bool = True) -> None:
+def _append_batch_raw(path: Path, recs: Sequence[dict[str, object]], *, fsync: bool = True) -> None:
+    if not recs:
+        return
+    payload = "".join(dumps_utf8_safe(rec) + "\n" for rec in recs)
+    needs_fsync = fsync and any(rec.get("kind") in DURABLE_KINDS for rec in recs)
     flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0)
     with _session_file_lock(path):
         with os.fdopen(os.open(path, flags, PRIVATE_FILE_MODE), "a", encoding="utf-8") as f:
-            f.write(dumps_utf8_safe(rec) + "\n")
-            if fsync and rec.get("kind") in DURABLE_KINDS:
+            f.write(payload)
+            if needs_fsync:
                 f.flush()
                 os.fsync(f.fileno())
+
+
+def _append_record_raw(path: Path, rec: dict[str, Any], *, fsync: bool = True) -> None:
+    _append_batch_raw(path, (rec,), fsync=fsync)
 
 
 def _append_record(path: Path, rec: dict[str, Any]) -> bool:
@@ -481,6 +528,13 @@ class Session:
         self._persist_warned: bool = False
         self._io_lock = threading.Lock()
         self._pending_disk: list[dict[str, Any]] = []
+        self._wal_lock = threading.Lock()
+        self._wal_cond = threading.Condition(self._wal_lock)
+        self._wal_queue: deque[dict[str, object]] = deque()
+        self._wal_writing = False
+        self._wal_stop_requested = False
+        self._wal_closed = False
+        self._wal_thread: threading.Thread | None = None
         self._fsync_lock = threading.Lock()
         self._fsync_cond = threading.Condition(self._fsync_lock)
         self._fsync_dirty = False
@@ -497,6 +551,7 @@ class Session:
         self.ephemeral_seq: int = 0
         self.ephemeral_bytes: int = 0
         self.subagent_counters: dict[str, int] = {}
+        _ALL_SESSIONS.add(self)
 
     @property
     def branch_cuts(self) -> tuple[tuple[int, int], ...]:
@@ -513,6 +568,7 @@ class Session:
         """Reload persisted records from disk under the active session lock so sequential --continue turns stay ordered."""
         if not self.persist or not self.path.exists():
             return
+        self.flush(timeout=5.0)
         warnings: list[str] = []
         try:
             fresh = _replay_session(Session, self.path, warnings)
@@ -537,6 +593,7 @@ class Session:
     def load(cls, workdir: Path, session_id: str, traces_root: Path | None = None,
              trace_enabled: bool = False, sandbox_status: dict[str, Any] | None = None) -> "Session":
         path = _resolve_session_path(workdir, session_id)
+        _flush_live_sessions_for(path)
         warnings: list[str] = []
         try:
             with _session_file_lock(path):
@@ -619,6 +676,51 @@ class Session:
         if changed:
             self.prefix_epoch += 1
 
+    def _apply_append_user_note(self, rec: dict[str, object]) -> None:
+        text = rec.get("text")
+        if not isinstance(text, str) or not text.strip():
+            return
+        last = self.messages[-1] if self.messages else None
+        if last is not None and last.get("role") == "user" and isinstance(last.get("content"), str):
+            merged_content = f"{last['content']}\n\n{text}" if last["content"] else text
+            merged = {**last, "content": merged_content}
+            idx = len(self.messages) - 1
+            self.messages[idx] = merged
+            if idx < len(self._sanitized_messages):
+                self._sanitized_messages[idx] = _sanitize_message(merged)
+                if idx < len(self._sanitized_src):
+                    self._sanitized_src[idx] = merged
+            self.prefix_epoch += 1
+        else:
+            self.messages.append({"role": "user", "content": text})
+        self._request_unfinished = True
+
+    def _apply_misc(self, kind: object, rec: dict[str, object]) -> None:
+        if kind == "append_user_note":
+            self._apply_append_user_note(rec)
+        elif kind == "user_shell":
+            content = rec.get("content")
+            if isinstance(content, str) and content.strip():
+                self._pending_user_shell.append(content)
+        elif kind == "user_shell_consumed":
+            self._pending_user_shell.clear()
+        elif kind == "clear_outputs":
+            self._apply_clear_outputs(rec)
+        elif kind == "event":
+            raw_event = rec.get("event")
+            if isinstance(raw_event, dict) and raw_event.get("type") == "done":
+                self._request_unfinished = False
+        elif kind == "request_lost":
+            self._request_unfinished = False
+        elif kind == "tool_started":
+            self._read_only[str(rec.get("tool_call_id"))] = bool(rec.get("read_only"))
+        elif kind == "turn_cancelled":
+            self._cancelled.update(tc_id for tc_id, _ in _unanswered(self.messages))
+        elif kind == "checkpoint":
+            self._checkpoints.append({k: v for k, v in rec.items() if k != "kind"})
+        elif kind in LIFECYCLE_KINDS:
+            self._apply_lifecycle(str(kind), rec)
+
     def _apply(self, rec: dict[str, Any]) -> None:
         kind = rec.get("kind")
         if kind == "message" and isinstance(rec.get("message"), dict):
@@ -634,27 +736,8 @@ class Session:
                 self._pending_user_shell.clear()
         elif kind == "rewind":
             self._apply_rewind(rec)
-        elif kind == "user_shell":
-            content = rec.get("content")
-            if isinstance(content, str) and content.strip():
-                self._pending_user_shell.append(content)
-        elif kind == "user_shell_consumed":
-            self._pending_user_shell.clear()
-        elif kind == "clear_outputs":
-            self._apply_clear_outputs(rec)
-        elif kind == "event":
-            if (rec.get("event") or {}).get("type") == "done":
-                self._request_unfinished = False
-        elif kind == "request_lost":
-            self._request_unfinished = False
-        elif kind == "tool_started":
-            self._read_only[str(rec.get("tool_call_id"))] = bool(rec.get("read_only"))
-        elif kind == "turn_cancelled":
-            self._cancelled.update(tc_id for tc_id, _ in _unanswered(self.messages))
-        elif kind == "checkpoint":
-            self._checkpoints.append({k: v for k, v in rec.items() if k != "kind"})
-        elif kind in LIFECYCLE_KINDS:
-            self._apply_lifecycle(kind, rec)
+        else:
+            self._apply_misc(kind, rec)
 
     def _forget_call(self, tool_call_id: str) -> None:
         self._read_only.pop(tool_call_id, None)
@@ -686,12 +769,133 @@ class Session:
     def checkpoint_records(self) -> list[dict[str, Any]]:
         return list(self._checkpoints)
 
-    def _disable_persistence(self, exc: OSError) -> None:
+    def _disable_persistence(self, exc: OSError, *, io_locked: bool = False) -> None:
         self.persist = False
-        self._pending_disk.clear()
+        if io_locked:
+            self._pending_disk.clear()
+        else:
+            with self._io_lock:
+                self._pending_disk.clear()
+        with self._wal_cond:
+            self._wal_queue.clear()
+            self._wal_cond.notify_all()
         if not self._persist_warned:
             self._persist_warned = True
             _warn_session_io(self.path, exc)
+
+    def _ensure_wal_writer_locked(self) -> None:
+        if self._wal_thread is not None and self._wal_thread.is_alive():
+            return
+        self._wal_stop_requested = False
+        t = threading.Thread(
+            target=self._wal_writer_loop,
+            name=f"penna-wal-{self.id[:24]}",
+            daemon=True,
+        )
+        self._wal_thread = t
+        t.start()
+
+    def _wal_writer_loop(self) -> None:
+        while True:
+            with self._wal_cond:
+                while not self._wal_queue and not self._wal_stop_requested:
+                    self._wal_cond.wait()
+                if not self._wal_queue and self._wal_stop_requested:
+                    return
+                batch = list(self._wal_queue)
+                self._wal_queue.clear()
+                self._wal_writing = True
+            try:
+                if self.persist:
+                    with _session_file_lock(self.path):
+                        with self._io_lock:
+                            self._write_batch_locked(batch)
+            except OSError as exc:
+                self._disable_persistence(exc)
+            finally:
+                with self._wal_cond:
+                    self._wal_writing = False
+                    if not self._wal_queue:
+                        self._wal_cond.notify_all()
+
+    def _write_batch_locked(self, batch: Sequence[dict[str, object]], *, force_sync: bool = False) -> bool:
+        pending: list[dict[str, object]] = []
+        if self._pending_disk:
+            pending.extend(self._pending_disk)
+        combined: list[dict[str, object]] = [*pending, *batch]
+        if not combined:
+            return True
+        folder = self.path.parent
+        defer_fsync = (not force_sync) and _has_running_loop()
+        try:
+            if self._folder_made != folder:
+                folder.mkdir(parents=True, exist_ok=True)
+                self._folder_made = folder
+            try:
+                _append_batch_raw(self.path, combined, fsync=not defer_fsync)
+            except FileNotFoundError:
+                folder.mkdir(parents=True, exist_ok=True)
+                _append_batch_raw(self.path, combined, fsync=not defer_fsync)
+            if pending:
+                del self._pending_disk[:len(pending)]
+            if defer_fsync and any(rec.get("kind") in DURABLE_KINDS for rec in combined):
+                self._schedule_bg_fsync()
+            return True
+        except OSError as exc:
+            self._disable_persistence(exc, io_locked=True)
+            return False
+
+    def flush(self, timeout: float = 5.0) -> bool:
+        """Wait for any queued background WAL writes to complete within timeout seconds."""
+        if _is_session_lock_held(self.path):
+            with self._wal_cond:
+                batch = list(self._wal_queue)
+                self._wal_queue.clear()
+            if batch and self.persist:
+                try:
+                    with self._io_lock:
+                        return self._write_batch_locked(batch, force_sync=True)
+                except OSError as exc:
+                    self._disable_persistence(exc)
+                    return False
+            return True
+        deadline = time.monotonic() + max(0.0, timeout)
+        with self._wal_cond:
+            while self._wal_queue or self._wal_writing:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return False
+                self._wal_cond.wait(timeout=rem)
+            return True
+
+    def close(self, timeout: float = 5.0) -> None:
+        """Flush queued WAL writes, wait for pending fsyncs, and stop the background writer thread."""
+        self.flush(timeout=timeout)
+        if self.persist:
+            self.flush_pending_disk()
+        with self._wal_cond:
+            self._wal_closed = True
+            self._wal_stop_requested = True
+            self._wal_cond.notify_all()
+            t = self._wal_thread
+            self._wal_thread = None
+        if t is not None and t is not threading.current_thread():
+            t.join(timeout=min(1.0, max(0.0, timeout)))
+        self._wait_bg_fsync(timeout=min(1.0, max(0.0, timeout)))
+
+    def _enqueue_or_commit(self, rec: dict[str, object]) -> None:
+        if self.persist and _has_running_loop() and not _is_session_lock_held(self.path):
+            enqueued = False
+            with self._wal_cond:
+                if not self._wal_closed:
+                    self._ensure_wal_writer_locked()
+                    self._wal_queue.append(rec)
+                    self._wal_cond.notify_all()
+                    enqueued = True
+            if enqueued:
+                self._apply(rec)
+                return
+        self._commit(rec)
 
     def _schedule_bg_fsync(self) -> None:
         with self._fsync_cond:
@@ -754,7 +958,7 @@ class Session:
                 self._schedule_bg_fsync()
             return True
         except OSError as exc:
-            self._disable_persistence(exc)
+            self._disable_persistence(exc, io_locked=True)
             return False
 
     def _flush_pending_locked(self, *, force_sync: bool = False) -> None:
@@ -766,6 +970,7 @@ class Session:
     def flush_pending_disk(self) -> None:
         if not self.persist:
             return
+        self.flush(timeout=5.0)
         try:
             with _session_file_lock(self.path):
                 with self._io_lock:
@@ -776,6 +981,7 @@ class Session:
 
     def _commit(self, rec: dict[str, Any]) -> None:
         if self.persist:
+            self.flush(timeout=5.0)
             try:
                 with _session_file_lock(self.path):
                     with self._io_lock:
@@ -799,7 +1005,13 @@ class Session:
         self._apply(rec)
 
     def append(self, message: dict[str, Any]) -> None:
-        self._commit({"kind": "message", "message": message})
+        self._enqueue_or_commit({"kind": "message", "message": message})
+
+    def append_user_note(self, text: str) -> None:
+        """Append an O(1) incremental user-note WAL record, merging into a trailing plain-text user message."""
+        if not text.strip():
+            return
+        self._enqueue_or_commit({"kind": "append_user_note", "text": text})
 
     def replace(self, messages: list[dict[str, Any]], *, defer_disk: bool = False) -> None:
         rec: dict[str, Any] = {"kind": "compact", "messages": list(messages)}
@@ -847,6 +1059,8 @@ class Session:
         new_epoch = self.rewind_epoch + 1
         rewound = False
         lock_ctx = _session_file_lock(self.path) if self.persist else nullcontext()
+        if self.persist:
+            self.flush(timeout=5.0)
         try:
             with lock_ctx:
                 self._commit({"kind": "rewind", "messages": kept, "cut_at": msg_index, "epoch": new_epoch})
@@ -891,7 +1105,11 @@ class Session:
 
     def record(self, event: Event, *, trace: bool = True) -> None:
         if not event.is_delta:
-            self._commit({"kind": "event", "event": event.to_dict()})
+            rec: dict[str, object] = {"kind": "event", "event": event.to_dict()}
+            if event.type == "done":
+                self._commit(rec)
+            else:
+                self._enqueue_or_commit(rec)
             if trace and self.trace is not None:
                 self.trace.event(event)
 
@@ -926,6 +1144,8 @@ class Session:
         if not unanswered:
             return out
         lock_ctx = _session_file_lock(self.path) if self.persist else nullcontext()
+        if self.persist:
+            self.flush(timeout=5.0)
         try:
             with lock_ctx:
                 for tc_id, name in unanswered:

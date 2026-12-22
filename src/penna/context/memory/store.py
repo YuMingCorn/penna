@@ -1339,22 +1339,33 @@ def _patch_index_upsert_unlocked(store: FileMemoryStore, rel_posix: str) -> bool
     if loaded is None:
         return False
     index, text, eol = loaded
-    target_key = rel_posix.replace("\\", "/").lower()
-    header = next((h for h in store.headers() if h.rel.lower() == target_key), None)
-    if header is None:
-        try:
-            topic_path = _contain(rel_posix, store.root)
-            meta = parse_simple_frontmatter(_read_head(topic_path))
-            header = MemoryHeader(
-                rel=rel_posix,
-                name=meta.get("name", "").strip() or topic_path.stem,
-                description=" ".join(meta.get("description", "").split()),
-                type=None,
-                mtime=0.0,
-                scope="project",
-            )
-        except (PathTraversalError, OSError):
-            return False
+    rel_norm = rel_posix.replace("\\", "/")
+    target_key = rel_norm.lower()
+    try:
+        topic_path = _contain(rel_norm, store.root)
+        st = topic_path.stat()
+        meta = parse_simple_frontmatter(_read_head(topic_path))
+        kind = meta.get("type", "").strip().lower()
+        valid_type: MemoryType | None = None
+        if kind == "user":
+            valid_type = "user"
+        elif kind == "feedback":
+            valid_type = "feedback"
+        elif kind == "project":
+            valid_type = "project"
+        elif kind == "reference":
+            valid_type = "reference"
+        header = MemoryHeader(
+            rel=rel_norm,
+            name=meta.get("name", "").strip() or topic_path.stem,
+            description=" ".join(meta.get("description", "").split()),
+            type=valid_type,
+            mtime=st.st_mtime,
+            scope=store.scope,
+            modified=_valid_iso_date(meta.get("modified", "")),
+        )
+    except (PathTraversalError, OSError):
+        return False
     old_lines = text.splitlines()
     new_entry = _index_entry(header.name, header.rel, header.description)
     found_any = False

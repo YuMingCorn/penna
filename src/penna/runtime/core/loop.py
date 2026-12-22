@@ -94,16 +94,8 @@ def _note_interruption(session: Session) -> None:
 
 
 def _inject_user_note(session: Session, text: str) -> None:
-    """加一段 user 提示：最後一則已是純文字 user 訊息就併進去，嚴格的 chat template 才不會看到兩則連續 user 訊息。
-    合併用 session.replace 寫回，WAL 重播得到的訊息逐字相同。"""
-    if not text.strip():
-        return
-    last = session.messages[-1] if session.messages else None
-    if last is not None and last.get("role") == "user" and isinstance(last.get("content"), str):
-        merged = {**last, "content": f"{last['content']}\n\n{text}" if last["content"] else text}
-        session.replace([*session.messages[:-1], merged])
-        return
-    session.append({"role": "user", "content": text})
+    """加一段 user 提示：交由 Session 以 O(1) 的 append_user_note WAL 紀錄合併進尾端純文字 user 訊息。"""
+    session.append_user_note(text)
 
 
 __all__ = ["CanUseTool", "PermissionResult", "TurnDecision", "TurnOutcome", "TurnRunner", "query"]
