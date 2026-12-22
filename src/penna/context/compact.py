@@ -377,7 +377,8 @@ _NON_SPECIAL_BYTES = bytes(i for i in range(256) if i not in _DIGITS_AND_JSON_ES
 _ESTIMATE_CHUNK = 16_384
 
 
-def _text_quarters(text: str) -> int:
+def text_quarters(text: str) -> int:
+    """Return exact quarter-tokens for `text` (additive across concatenated strings)."""
     n = len(text)
     if n == 0:
         return 0
@@ -427,7 +428,7 @@ def _str_json_body_quarters(text: str) -> int:
 def estimate_text(text: str) -> int:
     """ASCII 數字每個 1 token、其他 ASCII 每 4 字元 1 token、非 ASCII 每字元 1 token。
     數字在 BPE 裡幾乎一個數字一個 token（本機 trace 量測：數字密集文字低估約 1.9 倍），沒有 tokenizer 會把一個數字切成多於 1 token。"""
-    return _text_quarters(text) // 4
+    return text_quarters(text) // 4
 
 
 def estimate_tokens(messages: list[dict[str, Any]]) -> int:
@@ -468,7 +469,7 @@ def _json_quarters_fallback(payload: Any) -> int:
     dumped = json.dumps(payload, ensure_ascii=False)
     if "\\u00" in dumped:
         dumped = _JSON_CONTROL_ESCAPE_RX.sub(r"\1?", dumped)
-    return _text_quarters(dumped)
+    return text_quarters(dumped)
 
 
 def _json_quarters(payload: Any) -> int:
@@ -1238,6 +1239,38 @@ def _preview(text: str, head: int, path: str) -> str:
     return f"{short}\n{ptr}"
 
 
+def _shrink_unread_results(
+    messages: list[dict[str, object]],
+    ordered_unread: list[int],
+    start: int,
+    max_tokens: int,
+    original: dict[int, str],
+    paths: dict[int, str],
+    names: dict[int, str],
+    shortened: list[str],
+) -> int:
+    shrink_head = int_constant("COMPACT_SHRINK_HEAD_CHARS")
+    tail_total = estimate_tokens(messages[start:])
+    for head in (shrink_head, shrink_head // 4, shrink_head // 20, 0):
+        for i in ordered_unread:
+            if tail_total <= max_tokens:
+                return tail_total
+            if head == 0 and names.get(i) == "Read":   # 剛讀到的檔案至少留一段摘錄：換成空白佔位字只會逼模型立刻重讀
+                continue
+            text = cleared_placeholder(paths[i]) if head == 0 else _preview(original[i], head, paths[i])
+            current = messages[i]["content"]
+            if not isinstance(current, str) or len(text) < len(current):   # 還帶圖片的結果：換成文字就是縮短
+                old_est = _estimate_message(messages[i]) if i >= start else 0
+                updated = {**messages[i], "content": text}
+                messages[i] = updated
+                if i >= start:
+                    tail_total += _estimate_message(updated) - old_est
+                call_id = str(messages[i].get("tool_call_id") or "")
+                if call_id not in shortened:
+                    shortened.append(call_id)
+    return tail_total
+
+
 def fit_tool_results(messages: list[dict[str, Any]], max_tokens: int,
                      path_for: Callable[..., str] | None = None,
                      *,
@@ -1275,21 +1308,9 @@ def fit_tool_results(messages: list[dict[str, Any]], max_tokens: int,
     weight = {i: len(original[i]) + image_count(messages[i]["content"]) * int_constant("COMPACT_IMAGE_TOKEN_ESTIMATE") * 4 for i in unread}
     paths = {i: _resolve_path(path_for, str(messages[i].get("tool_call_id") or ""), occ_by_idx.get(i, 0)) for i in unread}
     names = _result_names(messages)
-    shrink_head = int_constant("COMPACT_SHRINK_HEAD_CHARS")
-    for head in (shrink_head, shrink_head // 4, shrink_head // 20, 0):
-        for i in sorted(unread, key=lambda n: weight[n], reverse=True):
-            if estimate_tokens(messages[start:]) <= max_tokens:
-                return shortened
-            if head == 0 and names.get(i) == "Read":   # 剛讀到的檔案至少留一段摘錄：換成空白佔位字只會逼模型立刻重讀
-                continue
-            text = cleared_placeholder(paths[i]) if head == 0 else _preview(original[i], head, paths[i])
-            current = messages[i]["content"]
-            if not isinstance(current, str) or len(text) < len(current):   # 還帶圖片的結果：換成文字就是縮短
-                messages[i] = {**messages[i], "content": text}
-                call_id = str(messages[i].get("tool_call_id") or "")
-                if call_id not in shortened:
-                    shortened.append(call_id)
-    if estimate_tokens(messages[start:]) > max_tokens:
+    ordered_unread = sorted(unread, key=lambda n: weight[n], reverse=True)
+    tail_total = _shrink_unread_results(messages, ordered_unread, start, max_tokens, original, paths, names, shortened)
+    if tail_total > max_tokens:
         tail_ext, tail_ext_count = externalize_tool_call_inputs(
             messages[start:],
             keep_recent_tool_results=0,
@@ -2191,7 +2212,9 @@ def progressive_hard_truncate(
 ) -> tuple[list[dict[str, Any]], int]:
     """Progressively shrink oversized tool inputs, oldest tool payloads, then non-header messages until <= target_tokens."""
     out = [dict(m) for m in messages]
-    if estimate_tokens(out) <= target_tokens:
+    msg_costs = [_estimate_message(m) for m in out]
+    total = sum(msg_costs)
+    if total <= target_tokens:
         return out, 0
 
     truncated: set[int] = set()
@@ -2205,9 +2228,12 @@ def progressive_hard_truncate(
     if ext_count > 0:
         for idx, (old_m, new_m) in enumerate(zip(out, ext_out)):
             if new_m is not old_m:
+                new_cost = _estimate_message(new_m)
+                total += new_cost - msg_costs[idx]
+                msg_costs[idx] = new_cost
                 out[idx] = new_m
                 truncated.add(idx)
-    if estimate_tokens(out) <= target_tokens:
+    if total <= target_tokens:
         return out, len(truncated)
     occ_by_idx = _tool_occurrences(out)
     tool_indices = [i for i, m in enumerate(out) if m.get("role") == "tool"
@@ -2220,7 +2246,7 @@ def progressive_hard_truncate(
 
     for head, tail in _TRUNCATION_BUDGETS:
         for i in tool_indices:
-            if estimate_tokens(out) <= target_tokens:
+            if total <= target_tokens:
                 return out, len(truncated)
             path = tool_paths[i]
             orig = tool_orig[i]
@@ -2228,15 +2254,23 @@ def progressive_hard_truncate(
             candidate = _truncate_with_budget(orig, head, tail, cleared_placeholder(path), pointer=ptr)
             raw = out[i].get("content")
             if not isinstance(raw, str):   # 還帶圖片：先只拿掉圖片，文字留給下一輪預算再截
-                out[i] = {**out[i], "content": tool_orig[i]}
+                updated = {**out[i], "content": tool_orig[i]}
+                new_cost = _estimate_message(updated)
+                total += new_cost - msg_costs[i]
+                msg_costs[i] = new_cost
+                out[i] = updated
                 truncated.add(i)
                 continue
             current = raw
             if len(candidate) < len(current) and estimate_text(candidate) < estimate_text(current):
-                out[i] = {**out[i], "content": candidate}
+                updated = {**out[i], "content": candidate}
+                new_cost = _estimate_message(updated)
+                total += new_cost - msg_costs[i]
+                msg_costs[i] = new_cost
+                out[i] = updated
                 truncated.add(i)
 
-    if estimate_tokens(out) <= target_tokens:
+    if total <= target_tokens:
         return out, len(truncated)
 
     first_content = out[0].get("content") if out else None
@@ -2253,12 +2287,16 @@ def progressive_hard_truncate(
     msg_ptr = context_pointer(session_path, kind="conversation_history") if session_path else ""
     for head, tail in _TRUNCATION_BUDGETS[:-1]:
         for i in msg_indices:
-            if estimate_tokens(out) <= target_tokens:
+            if total <= target_tokens:
                 return out, len(truncated)
             candidate = _truncate_with_budget(msg_orig[i], head, tail, "", pointer=msg_ptr)
             current = str(out[i].get("content") or "")
             if len(candidate) < len(current) and estimate_text(candidate) < estimate_text(current):
-                out[i] = {**out[i], "content": candidate}
+                updated = {**out[i], "content": candidate}
+                new_cost = _estimate_message(updated)
+                total += new_cost - msg_costs[i]
+                msg_costs[i] = new_cost
+                out[i] = updated
                 truncated.add(i)
     return out, len(truncated)
 

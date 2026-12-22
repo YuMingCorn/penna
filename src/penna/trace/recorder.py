@@ -290,7 +290,7 @@ class Trace:
         self._seq = 0
         self._events_file_size = 0
         self._files_known_to_exist: set[str] = set()
-        self._last_messages: dict[str, tuple[list[dict[str, Any]], list[str]]] = {}
+        self._last_messages: dict[str, tuple[list[tuple[object, int, object, dict[str, object]]], list[str]]] = {}
         self._output_paths: dict[tuple[str, str], list[str]] = {}
         self._spilled_bytes: int = 0
         self.write_errors: list[str] = []
@@ -702,16 +702,27 @@ class Trace:
         previous, previous_shas = self._last_messages.get(owner, ([], []))
         shared = 0
         limit = min(len(previous), len(messages))
-        while shared < limit and previous[shared] == messages[shared]:
-            shared += 1
+        while shared < limit:
+            ref, ref_len, ref_content, copy = previous[shared]
+            cur = messages[shared]
+            if ref is cur and ref_len == len(cur) and ref_content is cur.get("content"):
+                shared += 1
+            elif copy == cur:
+                shared += 1
+            else:
+                break
+        if shared == len(previous) == len(messages):
+            return list(previous_shas)
         shas = previous_shas[:shared]
+        new_entries: list[tuple[object, int, object, dict[str, object]]] = []
         for m in messages[shared:]:
             text = dumps_utf8_safe(m, default=str)
             sha = _sha(text)
             self._put_once(f"messages/{sha}.json", text)
             shas.append(sha)
-        # 相同的前段沿用上次的副本，只複製新加的訊息
-        self._last_messages[owner] = (previous[:shared] + [dict(m) for m in messages[shared:]], list(shas))
+            new_entries.append((m, len(m), m.get("content"), dict(m)))
+        # 相同的前段沿用上次的紀錄，只複製新加的訊息
+        self._last_messages[owner] = (previous[:shared] + new_entries, list(shas))
         return shas
 
     def response(self, message: dict[str, Any]) -> str:

@@ -4,13 +4,11 @@
   "complexity_cc": {
     "cli/keymap.py::kitty_key": 44,
     "cli/lifecycle.py::teardown_session": 43,
-    "context/compact.py::fit_tool_results": 42,
     "context/compact.py::rehydrate_modified_files": 46,
     "context/memory/extract.py::MemoryExtractor.extract": 44,
     "context/memory/extract.py::consolidate_project_store": 46,
     "context/plugins/loader.py::_load_pack_skills": 42,
     "context/project.py::discover_skills": 41,
-    "context/session.py::Session._apply": 41,
     "model/pool.py::ModelPool._stream_chain": 53,
     "permission/engine.py::PermissionEngine.suggest_rules": 43,
     "permission/engine.py::_scan_heredoc_line": 49
@@ -220,7 +218,7 @@
     "trace/diagnostics.py": 65,
     "trace/export.py": 60,
     "trace/observability.py": 32,
-    "trace/recorder.py": 64,
+    "trace/recorder.py": 63,
     "utils/async_ops.py": 2,
     "utils/events.py": 9,
     "utils/json_text.py": 4,

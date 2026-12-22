@@ -42,11 +42,11 @@ Five-pillar observability log (lifecycle, path, dataflow, resource, error).
 - Imported by: `context/session.py`, `trace/recorder.py`
 - Tested by: `tests/test_props_forge_v2.py`
 
-## `src/penna/trace/recorder.py` (905L)
+## `src/penna/trace/recorder.py` (916L)
 
 Lossless execution trace recorder for rg/jq post-mortem inspection.
 
-- Types: [NamedTuple] `EventsRead` (`:168`); `Trace` (`:282`) (`flush`, `close`, `lifecycle`, `sample_resources`, `record_error`, `for_session` (+14 more)); `TracedAuxModel` (`:866`) (`stream`)
-- Functions: `spill_ephemeral_output(session: Any, tool_call_id: str, tool: str, text: str, agent: str) -> Path | None` (`:137`); `repetition_label(model: Any) -> dict[str, Any]` (`:742`); `engine_label(model: Any) -> dict[str, Any]` (`:748`); `model_label(model: Any) -> dict[str, Any]` (`:756`); `async trace_stream(trace: Trace, stream: AsyncIterator[Any], *, agent: str, role: str, model...) -> AsyncIterator[Any]` (`:768`); `traced(model: Any, session: Any, role: str, agent: str) -> Any` (`:880`); `judge_scope(session: Any, agent: str) -> Iterator[None]` (`:886`); `traced_when_in_judge_scope(model: Any, role: str) -> Any` (`:898`)
+- Types: [NamedTuple] `EventsRead` (`:168`); `Trace` (`:282`) (`flush`, `close`, `lifecycle`, `sample_resources`, `record_error`, `for_session` (+14 more)); `TracedAuxModel` (`:877`) (`stream`)
+- Functions: `spill_ephemeral_output(session: Any, tool_call_id: str, tool: str, text: str, agent: str) -> Path | None` (`:137`); `repetition_label(model: Any) -> dict[str, Any]` (`:753`); `engine_label(model: Any) -> dict[str, Any]` (`:759`); `model_label(model: Any) -> dict[str, Any]` (`:767`); `async trace_stream(trace: Trace, stream: AsyncIterator[Any], *, agent: str, role: str, model...) -> AsyncIterator[Any]` (`:779`); `traced(model: Any, session: Any, role: str, agent: str) -> Any` (`:891`); `judge_scope(session: Any, agent: str) -> Iterator[None]` (`:897`); `traced_when_in_judge_scope(model: Any, role: str) -> Any` (`:909`)
 - Imported by: `runtime/core/compaction.py`, `runtime/core/executor.py`, `runtime/core/hooks.py`, `runtime/core/loop.py`, `trace/__init__.py`
-- Tested by: `tests/test_error_text_secrets.py`, `tests/test_p1_fixes.py`, `tests/test_phase1_event_loop_and_dock.py`, `tests/test_phase2_clear_status_borderless.py`, `tests/test_private_files.py`, `tests/test_sandbox.py`, `tests/test_structured_outputs.py`, `tests/test_trace_opt_in_and_schema.py`, `tests/test_wave2_startup.py`
+- Tested by: `tests/test_error_text_secrets.py`, `tests/test_p1_fixes.py`, `tests/test_phase1_event_loop_and_dock.py`, `tests/test_phase2_clear_status_borderless.py`, `tests/test_private_files.py`, `tests/test_sandbox.py`, `tests/test_structured_outputs.py`, `tests/test_trace_opt_in_and_schema.py`, `tests/test_wave2_startup.py`, `tests/test_wave3a_perf.py`

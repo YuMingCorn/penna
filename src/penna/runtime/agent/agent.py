@@ -80,6 +80,7 @@ if TYPE_CHECKING:
     from penna.model.client import ModelClient
     from penna.permission.checkpoint import CheckpointManager
     from penna.runtime.agent.defs import AgentDefs
+    from penna.runtime.core.compaction import Tokens
     from penna.sandbox.proxy import SandboxAllowlistProxy
     from penna.sandbox.sandbox import SandboxPolicy, SandboxStatus
     from penna.task.store import TaskStore
@@ -221,6 +222,7 @@ class Agent:
     scope: AgentScope
     _frozen_prompt: tuple[list[Block], list[str]] | None = field(default=None, init=False, repr=False)
     _last_reminded_state: tuple[str, str] | None = field(default=None, init=False, repr=False)
+    _tokens: Tokens | None = field(default=None, init=False, repr=False)
     sidecar: Sidecar | None = field(default=None, init=False, repr=False)
     session_context: str = field(default="", init=False, repr=False)
     _session_open: bool = field(default=False, init=False, repr=False)
@@ -304,6 +306,7 @@ class Agent:
         self.scope.injected_memories.clear()
         self.services.memory_extractor.reset(len(session.messages))
         self._last_reminded_state = None
+        self._tokens = None
         self.refresh_system_prompt()
         self.scope.usage.reset()
         if self.services.checkpoints is not None:

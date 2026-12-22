@@ -33,7 +33,7 @@ from penna.model.client import (
 from penna.model.dialect import WindowFact
 from penna.model.pool import NoModelConfiguredError, evaluate_slot_memory_policy
 from penna.model.structured import OutputSchema
-from penna.runtime.core.compaction import Tokens, compact_context
+from penna.runtime.core.compaction import Tokens, agent_tokens, compact_context
 from penna.runtime.core.executor import (
     CallBreaker,
     EventQueue,
@@ -311,8 +311,15 @@ async def _select_memories(agent: Agent, prompt: str) -> tuple[str, list[ev.Even
     return block, [ev.MemorySelected(memories=memories, candidates=len(headers), method=method)]
 
 
-def suspected_engine_truncation_notice(agent: Agent, model: Any, messages: list[dict[str, Any]],
-                                       schemas: list[dict[str, Any]], usage: ev.Usage) -> ev.Notice | None:
+def suspected_engine_truncation_notice(
+    agent: Agent,
+    model: Any,
+    messages: list[dict[str, Any]],
+    schemas: list[dict[str, Any]],
+    usage: ev.Usage,
+    *,
+    tokens: Tokens | None = None,
+) -> ev.Notice | None:
     fact = getattr(model, "window", None)
     if not isinstance(fact, WindowFact) or fact.source != "engine" or not fact.engine_tokens or usage.prompt_tokens <= 0:
         return None
@@ -320,7 +327,11 @@ def suspected_engine_truncation_notice(agent: Agent, model: Any, messages: list[
     warned = agent.scope.usage.root().truncation_warned
     if key in warned or usage.prompt_tokens > fact.engine_tokens:
         return None
-    sent = estimate_tokens(messages) + estimate_text(json.dumps(schemas, ensure_ascii=False))
+    sent = (
+        tokens.total_with_schemas(messages, schemas)
+        if tokens is not None
+        else estimate_tokens(messages) + estimate_text(json.dumps(schemas, ensure_ascii=False))
+    )
     if sent <= fact.engine_tokens:
         return None
     warned.add(key)
@@ -529,7 +540,7 @@ class TurnRunner:
         self.name = agent.scope.name
         self.origin = HookOrigin(self.session, self.name, agent.scope.depth)
         self.usage_total = {"prompt_tokens": 0, "completion_tokens": 0, "last_prompt_tokens": 0}
-        self.tokens = Tokens()
+        self.tokens = agent_tokens(agent)
         self.turns = 0
         self.final_text = ""
         self.overflow_retried = False
@@ -1157,7 +1168,8 @@ class TurnRunner:
             if e.prompt_tokens:
                 self.tokens.report(e.prompt_tokens, turn.messages_sent_count)
             notice = suspected_engine_truncation_notice(
-                self.agent, served.get("model") or self.agent.scope.model, messages, schemas, e)
+                self.agent, served.get("model") or self.agent.scope.model, messages, schemas, e,
+                tokens=self.tokens)
         turn.got_output = True
         return notice
 

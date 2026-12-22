@@ -6,7 +6,7 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import lru_cache
@@ -486,6 +486,10 @@ class Session:
         self._fsync_dirty = False
         self._fsync_in_flight = False
         self._fsync_thread: threading.Thread | None = None
+        self._sanitized_messages: list[dict[str, object]] = []
+        self._sanitized_src: list[object] = []
+        self._sanitized_list_ref: object = self.messages
+        self.prefix_epoch: int = 0
         self.rewind_epoch: int = 0
         self._branch_cuts: list[tuple[int, int]] = []
         self.ephemeral_root: Path | None = None
@@ -515,6 +519,10 @@ class Session:
         except OSError:
             return
         self.messages = fresh.messages
+        self._sanitized_messages = fresh._sanitized_messages
+        self._sanitized_src = fresh._sanitized_src
+        self._sanitized_list_ref = fresh._sanitized_list_ref
+        self.prefix_epoch += 1
         self._read_only = fresh._read_only
         self._cancelled = fresh._cancelled
         self._checkpoints = fresh._checkpoints
@@ -553,6 +561,64 @@ class Session:
         return cls.load(workdir, candidates[-1][1].stem, traces_root, trace_enabled=trace_enabled,
                         sandbox_status=sandbox_status)
 
+    def _sync_prefix_replace(self, new_messages: Sequence[object], *, force_bump: bool = False) -> None:
+        old = self.messages
+        san = self._sanitized_messages
+        limit = min(len(old), len(new_messages))
+        shared = 0
+        while shared < limit and old[shared] is new_messages[shared]:
+            shared += 1
+        if shared < len(san):
+            del san[shared:]
+        if force_bump or shared < len(old) or len(old) != len(new_messages):
+            self.prefix_epoch += 1
+        self._sanitized_list_ref = new_messages
+        self._sanitized_src = list(new_messages[:len(san)])
+
+    def _apply_rewind(self, rec: dict[str, object]) -> None:
+        raw_msgs = rec.get("messages")
+        new_messages = list(raw_msgs) if isinstance(raw_msgs, list) else []
+        raw_cut = rec.get("cut_at")
+        cut_at = raw_cut if isinstance(raw_cut, int) and not isinstance(raw_cut, bool) else len(new_messages)
+        raw_epoch = rec.get("epoch")
+        bumped = False
+        if isinstance(raw_epoch, int) and not isinstance(raw_epoch, bool):
+            if raw_epoch > self.rewind_epoch:
+                self._branch_cuts.append((self.rewind_epoch, cut_at))
+                self.rewind_epoch = raw_epoch
+                bumped = True
+        else:
+            self._branch_cuts.append((self.rewind_epoch, cut_at))
+            self.rewind_epoch += 1
+            bumped = True
+        self._sync_prefix_replace(new_messages, force_bump=bumped)
+        self.messages = new_messages
+        self._request_unfinished = False
+        self._pending_user_shell.clear()
+
+    def _apply_clear_outputs(self, rec: dict[str, object]) -> None:
+        raw_updates = rec.get("updates")
+        if not isinstance(raw_updates, (list, tuple)):
+            return
+        san = self._sanitized_messages
+        changed = False
+        for item in raw_updates:
+            if not isinstance(item, dict):
+                continue
+            idx, cid, content = item.get("index"), str(item.get("tool_call_id") or ""), item.get("content")
+            if (isinstance(idx, int) and not isinstance(idx, bool) and 0 <= idx < len(self.messages)
+                    and isinstance(content, str) and self.messages[idx].get("role") == "tool"
+                    and str(self.messages[idx].get("tool_call_id") or "") == cid):
+                updated = {**self.messages[idx], "content": content}
+                self.messages[idx] = updated
+                if idx < len(san):
+                    san[idx] = _sanitize_message(updated)
+                    if idx < len(self._sanitized_src):
+                        self._sanitized_src[idx] = updated
+                changed = True
+        if changed:
+            self.prefix_epoch += 1
+
     def _apply(self, rec: dict[str, Any]) -> None:
         kind = rec.get("kind")
         if kind == "message" and isinstance(rec.get("message"), dict):
@@ -561,23 +627,13 @@ class Session:
             if rec["message"].get("role") == "tool":
                 self._forget_call(str(rec["message"].get("tool_call_id")))
         elif kind == "compact":
-            self.messages = list(rec.get("messages") or [])
+            new_messages = list(rec.get("messages") or [])
+            self._sync_prefix_replace(new_messages)
+            self.messages = new_messages
             if not self.messages:
                 self._pending_user_shell.clear()
         elif kind == "rewind":
-            self.messages = list(rec.get("messages") or [])
-            self._request_unfinished = False
-            self._pending_user_shell.clear()
-            raw_cut = rec.get("cut_at")
-            cut_at = raw_cut if isinstance(raw_cut, int) and not isinstance(raw_cut, bool) else len(self.messages)
-            raw_epoch = rec.get("epoch")
-            if isinstance(raw_epoch, int) and not isinstance(raw_epoch, bool):
-                if raw_epoch > self.rewind_epoch:
-                    self._branch_cuts.append((self.rewind_epoch, cut_at))
-                    self.rewind_epoch = raw_epoch
-            else:
-                self._branch_cuts.append((self.rewind_epoch, cut_at))
-                self.rewind_epoch += 1
+            self._apply_rewind(rec)
         elif kind == "user_shell":
             content = rec.get("content")
             if isinstance(content, str) and content.strip():
@@ -585,14 +641,7 @@ class Session:
         elif kind == "user_shell_consumed":
             self._pending_user_shell.clear()
         elif kind == "clear_outputs":
-            for item in rec.get("updates") or ():
-                if not isinstance(item, dict):
-                    continue
-                idx, cid, content = item.get("index"), str(item.get("tool_call_id") or ""), item.get("content")
-                if (isinstance(idx, int) and not isinstance(idx, bool) and 0 <= idx < len(self.messages)
-                        and isinstance(content, str) and self.messages[idx].get("role") == "tool"
-                        and str(self.messages[idx].get("tool_call_id") or "") == cid):
-                    self.messages[idx] = {**self.messages[idx], "content": content}
+            self._apply_clear_outputs(rec)
         elif kind == "event":
             if (rec.get("event") or {}).get("type") == "done":
                 self._request_unfinished = False
@@ -847,7 +896,29 @@ class Session:
                 self.trace.event(event)
 
     def model_messages(self) -> list[dict[str, Any]]:
-        return [_sanitize_message(m) for m in self.messages]
+        msgs = self.messages
+        san = self._sanitized_messages
+        if msgs is not self._sanitized_list_ref:
+            old_src = self._sanitized_src
+            limit = min(len(old_src), len(msgs))
+            shared = 0
+            while shared < limit and old_src[shared] is msgs[shared]:
+                shared += 1
+            if shared < len(san):
+                del san[shared:]
+            if shared < len(old_src) or len(old_src) != len(msgs):
+                self.prefix_epoch += 1
+            self._sanitized_list_ref = msgs
+            del old_src[shared:]
+        if len(san) > len(msgs):
+            del san[len(msgs):]
+            del self._sanitized_src[len(msgs):]
+            self.prefix_epoch += 1
+        elif len(san) < len(msgs):
+            tail = msgs[len(san):]
+            san.extend(_sanitize_message(m) for m in tail)
+            self._sanitized_src.extend(tail)
+        return list(san)
 
     def repair(self) -> list[UnfinishedTool]:
         out: list[UnfinishedTool] = []
