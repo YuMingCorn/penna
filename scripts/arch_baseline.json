@@ -216,7 +216,7 @@
     "trace/_redaction.py": 7,
     "trace/diagnostics.py": 65,
     "trace/export.py": 60,
-    "trace/observability.py": 32,
+    "trace/observability.py": 30,
     "trace/recorder.py": 62,
     "utils/async_ops.py": 2,
     "utils/events.py": 9,

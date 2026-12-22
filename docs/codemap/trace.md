@@ -33,12 +33,12 @@ Trace export to SFT chat JSONL and Harbor ATIF v2.0 training datasets.
 - Imported by: `cli/commands/session_cmd.py`, `cli/trace_cli.py`
 - Tested by: `tests/test_prove_trace_export.py`, `tests/test_runtime_protocol_and_trace_hardening.py`, `tests/test_trace_export.py`
 
-## `src/penna/trace/observability.py` (274L)
+## `src/penna/trace/observability.py` (254L)
 
 Five-pillar observability log (lifecycle, path, dataflow, resource, error).
 
-- Types: `ObservabilityLog` (`:60`) (`emit`, `elapsed_ms`, `lifecycle`, `path_entry`, `path_checkpoint`, `path_exit` (+4 more)); [dataclass] `ResourceSnapshot` (`:155`); [dataclass] `ResourceMonitor` (`:224`) (`observe`, `record`)
-- Functions: `register_trace_factory(factory: Callable[[Any], Any]) -> None` (`:36`); `trace_for_session(session: Any) -> Any` (`:41`); `scrub(value: Any, depth: int) -> Any` (`:45`); `sample_resources(active_children: int, active_tasks: int) -> ResourceSnapshot` (`:214`); `query_observability(events_path: Path) -> dict[str, list[dict[str, Any]]]` (`:259`)
+- Types: `ObservabilityLog` (`:58`) (`emit`, `elapsed_ms`, `lifecycle`, `path_entry`, `path_checkpoint`, `path_exit` (+4 more)); [dataclass] `ResourceSnapshot` (`:153`); [dataclass] `ResourceMonitor` (`:222`) (`observe`, `record`)
+- Functions: `register_trace_factory(factory: Callable[[Any], Any]) -> None` (`:34`); `trace_for_session(session: Any) -> Any` (`:39`); `scrub(value: Any, depth: int) -> Any` (`:43`); `sample_resources(active_children: int, active_tasks: int) -> ResourceSnapshot` (`:212`)
 - Imported by: `context/session.py`, `trace/recorder.py`
 - Tested by: `tests/test_props_forge_v2.py`
 

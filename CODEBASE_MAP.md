@@ -3,7 +3,7 @@
 
 # Penna Codebase Map
 
-Static navigation index for `src/penna/` (191 Python files, 84,507 lines, 11 subpackages). All module paths below are relative to `src/penna/`.
+Static navigation index for `src/penna/` (191 Python files, 84,460 lines, 11 subpackages). All module paths below are relative to `src/penna/`.
 Full signatures, imported-by and tested-by live in `docs/codemap/<subpkg>.md`; signatures there are abbreviated with `...` and long name lists end with `(+N more)`.
 Visual architecture suites: `docs/diagrams/penna/index.html` and `docs/diagrams/guardrails/index.html`.
 
@@ -17,11 +17,11 @@ Enforced acyclic DAG (`scripts/guard.py` + `tests/test_architecture_layers.py`):
 | [`utils/`](docs/codemap/utils.md) | 14 | 1,807 | `config` | `config` | Atomic I/O, file locks, secret redaction, path safety, typed runtime events |
 | [`runtime/`](docs/codemap/runtime.md) | 22 | 11,612 | `config`, `context`, `model`, `permission`, `sandbox`, `task`, `tools`, `trace`, `utils` | `config`, `context`, `model`, `permission`, `sandbox`, `task`, `tools`, `trace`, `utils` | Agent services container, TurnRunner loop, StreamingToolExecutor, LoopGuard, hooks, subagent runner |
 | [`model/`](docs/codemap/model.md) | 17 | 7,180 | `config`, `utils` | `config`, `utils` | OpenAI-compatible & native LLM clients, dialect negotiation, ModelPool, repetition & structured outputs |
-| [`context/`](docs/codemap/context.md) | 23 | 15,116 | `config`, `model`, `trace`, `utils` | `config`, `model`, `trace`, `utils` | Append-only Session WAL, ProjectContext, skills/plugins, scoped memory, prompt prefix & compaction |
+| [`context/`](docs/codemap/context.md) | 23 | 15,089 | `config`, `model`, `trace`, `utils` | `config`, `model`, `trace`, `utils` | Append-only Session WAL, ProjectContext, skills/plugins, scoped memory, prompt prefix & compaction |
 | [`permission/`](docs/codemap/permission.md) | 5 | 3,256 | `config`, `context`, `model`, `sandbox`, `tools`, `utils` | `config`, `context`, `model`, `sandbox`, `tools`, `utils` | Deterministic 6-mode PermissionEngine, Bash lexical policy, trust gate, Git checkpoints |
 | [`task/`](docs/codemap/task.md) | 4 | 1,092 | `config`, `utils` | `config`, `utils` | File-locked session Task DAG store, background runner, and Git worktree isolation |
 | [`tools/`](docs/codemap/tools.md) | 24 | 8,148 | `config`, `context`, `sandbox`, `task`, `utils` | `config`, `context`, `sandbox`, `task`, `utils` | ToolRegistry, built-in file/bash/web/symbol/browser tools, and modern MCP client |
-| [`trace/`](docs/codemap/trace.md) | 6 | 3,433 | `config`, `model`, `utils` | `config`, `model`, `utils` | Lossless execution trace recorder, observability log, cache diagnostics, SFT/ATIF export |
+| [`trace/`](docs/codemap/trace.md) | 6 | 3,413 | `config`, `model`, `utils` | `config`, `model`, `utils` | Lossless execution trace recorder, observability log, cache diagnostics, SFT/ATIF export |
 | [`sandbox/`](docs/codemap/sandbox.md) | 3 | 1,331 | `utils` | `config`, `utils` | OS sandboxing backends (Job Object/bwrap/seatbelt/Docker/WSL) and allowlist proxy |
 | [`cli/`](docs/codemap/cli.md) | 63 | 30,312 | `config`, `context`, `model`, `permission`, `runtime`, `sandbox`, `task`, `tools`, `trace`, `utils` | `config`, `context`, `model`, `permission`, `runtime`, `sandbox`, `task`, `tools`, `trace`, `utils` | Lazy-boot CLI entrypoint, fullscreen prompt_toolkit TUI, renderers, panels, slash commands, trace CLI, ACP |
 
@@ -155,7 +155,7 @@ Enforced acyclic DAG (`scripts/guard.py` + `tests/test_architecture_layers.py`):
 - `context/frontmatter.py` (184L)
 - `context/memory/__init__.py` (1L): Persistent memory store, indexing, and background extraction for Penna.
 - `context/memory/extract.py` (1469L): Background memory extraction and consolidation with zero tool access (ADR 0005).
-- `context/memory/store.py` (2075L) — Protocols `MemoryStore`
+- `context/memory/store.py` (2048L) — Protocols `MemoryStore`
 - `context/plugins/__init__.py` (110L): Global declarative Plugin Packs discovery, containment, and local pack management (ADR 0006). — `__all__` `FOREIGN_KNOWN_FIELDS`, `ITEM_NAME_RX`, `MAX_PLUGIN_PREFIX_LEN`, `PLUGIN_QUALIFIED_RX`, `PREFIX_RX`, `MarketplaceEntry`, `NoticeSeverity`, `PluginAgentAsset` (+36 more)
 - `context/plugins/discovery.py` (579L): Plugin Pack discovery across user, project, plugin_paths, and Claude sources.
 - `context/plugins/install.py` (289L): Local Plugin Pack installation, removal, enable/trust toggles, and exec-approval cleanup.
@@ -221,7 +221,7 @@ Enforced acyclic DAG (`scripts/guard.py` + `tests/test_architecture_layers.py`):
 - `trace/_redaction.py` (93L): Shared secret redaction and safe-path helpers for offline trace tooling.
 - `trace/diagnostics.py` (1358L): Offline diagnostics, prompt-cache attribution, A/B diffing, and static HTML projection for Execution Trace v2.
 - `trace/export.py` (726L): Trace export to SFT chat JSONL and Harbor ATIF v2.0 training datasets.
-- `trace/observability.py` (274L): Five-pillar observability log (lifecycle, path, dataflow, resource, error).
+- `trace/observability.py` (254L): Five-pillar observability log (lifecycle, path, dataflow, resource, error).
 - `trace/recorder.py` (961L): Lossless execution trace recorder for rg/jq post-mortem inspection.
 
 ### `sandbox/` (3 files) — [detail](docs/codemap/sandbox.md)

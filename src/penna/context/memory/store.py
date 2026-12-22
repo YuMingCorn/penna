@@ -1597,33 +1597,6 @@ def find_store_for_path(path: Path | str, stores: Sequence[FileMemoryStore]) -> 
     return None
 
 
-def sync_store_for_path(path: Path | str, stores: Sequence[FileMemoryStore]) -> FileMemoryStore | None:
-    """If path is inside one of stores, record its topic hash (if applicable), sync MEMORY.md under lock, and return the store."""
-    store = find_store_for_path(path, stores)
-    if store is None:
-        return None
-    if not is_safe_memory_root(store):
-        logger.warning("refusing MEMORY.md sync for unsafe memory root %s", store.root)
-        return store
-    if not store.root.is_dir():
-        return store
-    matched = _store_rel_for_path(path, store)
-    try:
-        lock_path = validate_memory_path(store.root / INDEX_LOCK_NAME, store.root)
-        with file_lock(lock_path, INDEX_LOCK_TIMEOUT):
-            if matched is not None:
-                rel_posix, target = matched
-                if _is_topic_rel(rel_posix) and target.is_file():
-                    try:
-                        _record_hash_unlocked(store, rel_posix, file_sha256(target))
-                    except OSError:
-                        pass
-            _sync_index_unlocked(store)
-    except (PathTraversalError, TimeoutError, OSError) as e:
-        logger.warning("failed to lock MEMORY.md for %s: %s", store.root, e)
-    return store
-
-
 def _fits_index(lines: list[str], *, eol: str = "\n", bom: bool = False) -> bool:
     """這些行寫進索引後，index_text 能不能全部顯示（行數、顯示位元組與檔案實際位元組都不超過上限）。"""
     max_lines = int_constant("MEMORY_INDEX_MAX_LINES")
