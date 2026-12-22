@@ -53,10 +53,8 @@ benchmarks/.cache/
 benchmarks/.tools/
 benchmarks/results/
 
-# Internal ADRs, changelog, and agent-workflow meta kept local only
-docs/adr/
-docs/agents/
-docs/arch-audit/
+# Internal ADRs, changelog, docs subdirectories, and agent-workflow meta kept local only
+docs/*/
 docs/TUI_DESIGN_SYSTEM.md
 .agents/
 AGENTS.md
