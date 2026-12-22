@@ -778,19 +778,12 @@ def test_footer_hysteresis_two_stage_fade_and_height_hold_exact_timing():
     assert "main" in lines_run[0].plain
     assert "執行 Read" in lines_run[1].plain
 
-    # Finishes at t=0.0 -> still visible dimmed at t=4.9s, but NOT selectable via Down-arrow.
-    lines_49 = default_hyst.render([main, sub_done], 100, now=4.9)
-    assert len(lines_49) == 2
-    assert "完成" in lines_49[1].plain
-    assert any("dim" in str(sp.style) for sp in lines_49[1].spans)
+    # Finishes at t=0.0 -> immediately removed from Live Deck and auto-collapsed to [].
+    assert default_hyst.render([main, sub_done], 100, now=4.9) == []
+    assert default_hyst.held_rows == 0
     assert default_hyst.selectable_rows([main, sub_done], 4.9) == []
 
-    # At t=5.0s -> directly unmounted and immediately auto-collapsed to [].
-    assert default_hyst.render([main, sub_done], 100, now=5.0) == []
-    assert default_hyst.held_rows == 0
-    assert default_hyst.selectable_rows([main, sub_done], 5.0) == []
-
-    # Opt-in height_hold_s=10.0 still holds blank height from t=5.0s..14.9s and shrinks at t=15.0s.
+    # Opt-in height_hold_s=10.0 still holds blank height until t=10.0s and shrinks after.
     hyst = FooterHysteresis(height_hold_s=10.0)
     assert len(hyst.render([main, sub_run], 100, now=0.0)) == 2
     lines_50 = hyst.render([main, sub_done], 100, now=5.0)
@@ -866,23 +859,15 @@ def test_footer_hysteresis_pause_fade_and_reset_and_fallback_done_seen_at():
     # Missing finished_at exercises _done_seen_at fallback.
     sub_done_no_ts = _make_row("sub1", kind="agent", status=DONE, activity="", title="Runner", finished_at=None)
 
-    # Default FooterHysteresis(): pause_fade=True holds row, resuming pause_fade=False collapses immediately.
+    # Default FooterHysteresis(): terminal rows are immediately excluded from Live Deck.
     default_hyst = FooterHysteresis()
     assert len(default_hyst.render([main, sub_run], 100, now=0.0)) == 2
-    assert len(default_hyst.render([main, sub_done_no_ts], 100, now=10.0)) == 2
-    assert "完成" in default_hyst.render([main, sub_done_no_ts], 100, now=14.9)[1].plain
-    paused_default = default_hyst.render([main, sub_done_no_ts], 100, now=20.0, pause_fade=True)
-    assert len(paused_default) == 2
-    assert "完成" in paused_default[1].plain
-    assert default_hyst.render([main, sub_done_no_ts], 100, now=20.0, pause_fade=False) == []
+    assert default_hyst.render([main, sub_done_no_ts], 100, now=10.0) == []
     assert default_hyst.held_rows == 0
 
     # Opt-in height_hold_s=10.0: pause_fade during Stage 2 prevents shrink, and reset() clears held height.
     hyst = FooterHysteresis(height_hold_s=10.0)
     assert len(hyst.render([main, sub_run], 100, now=0.0)) == 2
-    assert len(hyst.render([main, sub_done_no_ts], 100, now=10.0)) == 2
-    assert len(hyst.render([main, sub_done_no_ts], 100, now=20.0, pause_fade=True)) == 2
-
     faded = hyst.render([main, sub_done_no_ts], 100, now=20.0, pause_fade=False)
     assert len(faded) == 2 and [ln.plain for ln in faded] == ["", ""]
 
@@ -1316,16 +1301,16 @@ def test_dock_active_only_selection_hint_gating_and_focus_handoff():
     # Mixed active + terminal: only active row is selectable.
     assert [r.name for r in hyst.selectable_rows([main, sub_run, sub_done, sub_fail, sub_stop], now=11.0)] == ["sub1"]
 
-    # Terminal-only rows during 5s grace remain visible but NOT selectable and hide `↓ 任務列`.
+    # Terminal-only rows are immediately excluded from Live Deck and hide `↓ 任務列`.
     terminal_only = [main, sub_done, sub_fail, sub_stop]
-    assert len(hyst.render(terminal_only, 100, now=11.0)) == 4
+    assert hyst.render(terminal_only, 100, now=11.0) == []
     assert hyst.selectable_rows(terminal_only, now=11.0) == []
 
     screen = _dummy_screen(cols=100, rows=24)
     screen.footer_fn = lambda w, sel, pause: hyst.render(terminal_only, w, now=11.0, selected=sel, pause_fade=pause)
     screen.footer_selectable_fn = lambda sel, pause: hyst.selectable_rows(terminal_only, 11.0, selected=sel, pause_fade=pause)
     screen._footer_fragments()
-    assert screen._footer_visible_rows == 4
+    assert screen._footer_visible_rows == 0
     assert "↓ 任務列" not in _flat_text(screen._hint_fragments())
 
     # Active focus moves to next active row when focused row transitions to terminal, else exits to None.
@@ -1375,29 +1360,10 @@ async def test_dock_terminal_fade_does_not_pause_when_focused_on_another_active_
     screen.footer_next_expiry_fn = lambda: hyst.next_expiry(rows, now[0], pause_fade=screen._footer_pause_fade())
     screen._footer_sel = "sub_active"
 
-    # Focus in dock (no modal open) must NOT pause terminal row fade-out.
+    # Terminal rows are immediately excluded from Live Deck (only main + active shown; no fade expiry).
     assert screen._footer_pause_fade() is False
-    assert hyst.next_expiry(rows, now[0], pause_fade=False) == pytest.approx(15.0)
+    assert hyst.next_expiry(rows, now[0], pause_fade=False) is None
     assert len(screen._footer_fragments()) > 0
-    assert screen._footer_visible_rows == 3
-
-    # Even while sub_active remains focused, sub_done expires at t=15.0s and _tick() marks footer/status dirty.
-    tick_task = asyncio.create_task(screen._tick())
-    try:
-        now[0] = 15.0
-        screen._dirty.clear()
-        for _ in range(30):
-            if "footer" in screen._dirty and "status" in screen._dirty:
-                break
-            await asyncio.sleep(0.02)
-        assert "footer" in screen._dirty
-        assert "status" in screen._dirty
-    finally:
-        tick_task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await tick_task
-
-    screen._footer_fragments()
     assert screen._footer_visible_rows == 2
     assert screen._footer_sel == "sub_active"
 

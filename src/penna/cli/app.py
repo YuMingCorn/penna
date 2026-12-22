@@ -1351,9 +1351,68 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
 
         if lead is not None and agent.scope.model is None:
             agent.scope.model = lead
+        emitted_window_notes: set[str] = set()
+        emitted_slot_memory_warning = False
+        probe_wait_done = False
+        banner_ready = asyncio.Event()
+
+        async def _probe_models_bg() -> None:
+            nonlocal emitted_slot_memory_warning
+            if lead is None:
+                return
+            try:
+                results = await asyncio.gather(
+                    lead.resolve_name(),
+                    lead.probe_context_window(),
+                    settle_other_nodes(agent),
+                    return_exceptions=True,
+                )
+                for res in results:
+                    if isinstance(res, asyncio.CancelledError):
+                        raise res
+                    if isinstance(res, Exception) and trace is not None:
+                        trace.record_error(res, component="cli", operation="probe_models_bg", fatal=False)
+                if state.in_shutdown or interrupter.quit_requested:
+                    return
+                if not probe_wait_done:
+                    return
+                await banner_ready.wait()
+                if state.in_shutdown or interrupter.quit_requested:
+                    return
+                slot_warn = _apply_slot_memory_policy(agent, cfg, force_warn=True)
+                if slot_warn and not emitted_slot_memory_warning:
+                    emitted_slot_memory_warning = True
+                    console.print(_attr("diagnostic_warning")(slot_warn, console=console), soft_wrap=True)
+                if screen is not None:
+                    screen.invalidate_status()
+                    if hasattr(screen, "mark_dirty"):
+                        screen.mark_dirty("status", "transcript")
+                    diag_warn = _attr("diagnostic_warning")
+                    for note in _attr("window_warnings")(agent):
+                        if note not in emitted_window_notes:
+                            emitted_window_notes.add(note)
+                            console.print(diag_warn(note, console=console), soft_wrap=True)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if trace is not None:
+                    trace.record_error(exc, component="cli", operation="probe_models_bg", fatal=False)
+
+        if lead is not None:
+            probe_task = asyncio.create_task(_probe_models_bg())
+            try:
+                await asyncio.wait_for(asyncio.shield(probe_task), timeout=0.5)
+            except asyncio.TimeoutError:
+                pass
+        probe_wait_done = True
+
         name = (lead.name or cfg.model or "") if lead is not None else ""
-        startup_window_notes = list(_attr("window_warnings")(agent))
-        emitted_window_notes = set(startup_window_notes)
+        raw_window_notes = list(_attr("window_warnings")(agent))
+        if probe_task is not None and not probe_task.done():
+            startup_window_notes = [n for n in raw_window_notes if "尚未探測" not in n]
+        else:
+            startup_window_notes = raw_window_notes
+        emitted_window_notes.update(startup_window_notes)
         startup_slot_note = _attr("single_slot_notice")(agent)
         startup_hook_events = await agent.begin_session("resume" if agent.scope.session.messages else "startup")
         consolidation_task = _attr("prepare_startup_memory")(
@@ -1402,47 +1461,10 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
                 startup_hook_events=startup_hook_events,
                 out=out, attach_ui_callbacks=attach_ui_callbacks,
             )
+        banner_ready.set()
         if screen is not None:
             screen.flush_now()
         await _attr("start_mcp_and_notices")(console, agent, router)
-
-        async def _probe_models_bg() -> None:
-            nonlocal emitted_slot_memory_warning
-            if lead is None:
-                return
-            try:
-                results = await asyncio.gather(
-                    lead.resolve_name(),
-                    lead.probe_context_window(),
-                    settle_other_nodes(agent),
-                    return_exceptions=True,
-                )
-                for res in results:
-                    if isinstance(res, asyncio.CancelledError):
-                        raise res
-                    if isinstance(res, Exception) and trace is not None:
-                        trace.record_error(res, component="cli", operation="probe_models_bg", fatal=False)
-                if state.in_shutdown or interrupter.quit_requested:
-                    return
-                slot_warn = _apply_slot_memory_policy(agent, cfg, force_warn=True)
-                if slot_warn and not emitted_slot_memory_warning:
-                    emitted_slot_memory_warning = True
-                    console.print(_attr("diagnostic_warning")(slot_warn, console=console), soft_wrap=True)
-                if screen is not None:
-                    screen.invalidate_status()
-                    diag_warn = _attr("diagnostic_warning")
-                    for note in _attr("window_warnings")(agent):
-                        if note not in emitted_window_notes:
-                            emitted_window_notes.add(note)
-                            console.print(diag_warn(note, console=console), soft_wrap=True)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                if trace is not None:
-                    trace.record_error(exc, component="cli", operation="probe_models_bg", fatal=False)
-
-        if lead is not None:
-            probe_task = asyncio.create_task(_probe_models_bg())
         await _attr("run_interactive_loop")(
             app, console, agent, renderer, router, screen, interrupter, can_use_tool, boot, trace,
             interactive_tty=interactive_tty,

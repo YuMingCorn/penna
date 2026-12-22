@@ -235,31 +235,11 @@ def test_tray_idle_collapsed_auto_expand_5s_ttl_and_immediate_collapse() -> None
     assert "shell:pytest" in joined
     assert "monitor:server.log" in joined
 
-    # 3. Terminal states (FAILED, STOPPED, DONE) finish at staggered times and each unmounts directly at +5.0s.
+    # 3. Terminal states (FAILED, STOPPED, DONE) are immediately removed from Live Deck -> auto-collapse to [].
     a_fail = _row("a1", kind="agent", status=FAILED, title="Explore", finished_at=10.0)
     s_stop = _row("s1", kind="shell", status=STOPPED, title="pytest", finished_at=11.0)
     m_done = _row("m1", kind="monitor", status=DONE, title="server.log", finished_at=12.0)
 
-    # At t=14.9 -> all 3 still visible (main + 3 = 4 lines, no blank padding).
-    at_149 = hyst.render([main, a_fail, s_stop, m_done], 120, now=14.9)
-    assert len(at_149) == 4
-    assert all(ln.plain != "" for ln in at_149)
-
-    # At t=15.0 -> a_fail (finished_at=10.0) directly removed; 3 lines remain with zero blank padding.
-    # Terminal rows are display-only and never returned by FooterHysteresis.selectable_rows().
-    at_150 = hyst.render([main, a_fail, s_stop, m_done], 120, now=15.0)
-    assert len(at_150) == 3
-    assert all(ln.plain != "" for ln in at_150)
-    assert hyst.selectable_rows([main, a_fail, s_stop, m_done], 15.0) == []
-
-    # At t=16.0 -> s_stop (finished_at=11.0) directly removed; 2 lines remain with zero blank padding.
-    at_160 = hyst.render([main, a_fail, s_stop, m_done], 120, now=16.0)
-    assert len(at_160) == 2
-    assert all(ln.plain != "" for ln in at_160)
-    assert hyst.selectable_rows([main, a_fail, s_stop, m_done], 16.0) == []
-
-    # At t=17.0 -> m_done (finished_at=12.0) directly removed -> immediate auto-collapse to [].
-    at_170 = hyst.render([main, a_fail, s_stop, m_done], 120, now=17.0)
-    assert at_170 == []
+    assert hyst.render([main, a_fail, s_stop, m_done], 120, now=14.9) == []
     assert hyst.held_rows == 0
-    assert hyst.selectable_rows([main, a_fail, s_stop, m_done], 17.0) == []
+    assert hyst.selectable_rows([main, a_fail, s_stop, m_done], 14.9) == []

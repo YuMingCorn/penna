@@ -139,18 +139,19 @@ def _overflow_line(remaining: int, width: int) -> Text:
 
 
 def task_list_lines(tasks: Sequence[Any] | None, width: int, *, hide_completed: bool = False) -> list[Text]:
-    """沒有任務（或只有已取消的）回傳 []，整個清單隱藏。全數完成且 hide_completed=True 時自動收合。
-    顯示時先輸出 header（Tasks done/total），再依「進行中/需注意、待辦/阻塞、完成」挑前 5 項並照 id 排序；
+    """沒有任務（或全數已完成／已取消）回傳 []，整個清單立即收合。
+    顯示時先輸出 header（Tasks done/total），僅列出未完成任務（依進行中/需注意、待辦/阻塞排序，最多 5 項）；
     超過上限時於最後一行顯示「… 另有 N 項（/tasks 查看全部）」。"""
     live = [t for t in (tasks or []) if getattr(t, "status", "") not in _SKIP]
     if not live:
         return []
     done = sum(1 for t in live if getattr(t, "status", "") == _DONE)
-    if hide_completed and done == len(live):
+    incomplete = [t for t in live if getattr(t, "status", "") != _DONE]
+    if not incomplete:
         return []
-    picked = sorted(live, key=_order)[:MAX_TASKS]
+    picked = sorted(incomplete, key=_order)[:MAX_TASKS]
     picked.sort(key=_task_id_key)
     lines = [_header(done, len(live), width), *(_line(t, width) for t in picked)]
-    if len(live) > MAX_TASKS:
-        lines.append(_overflow_line(len(live) - MAX_TASKS, width))
+    if len(incomplete) > MAX_TASKS:
+        lines.append(_overflow_line(len(incomplete) - MAX_TASKS, width))
     return lines

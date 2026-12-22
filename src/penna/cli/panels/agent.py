@@ -244,7 +244,10 @@ def _overflow_priority(row: Any, idx: int, *, selected: str | None) -> tuple[int
         is_long = kind in LONG_LIVED_KINDS or (_row_long_lived(row) and kind not in SYSTEM_ACTIVITY_KINDS)
         if not is_long:
             return (3, 0, 0.0, idx)
-        return (1 if row.status == RUNNING else 2, 0, 0.0, idx)
+        if row.status == RUNNING:
+            sub = 0 if kind == "monitor" else 1
+            return (1, sub, 0.0, idx)
+        return (2, 0, 0.0, idx)
     finished = _row_finished_at(row)
     if finished is not None:
         return (4, 0, -float(finished), idx)
@@ -381,8 +384,8 @@ class FooterHysteresis:
         *,
         pause_fade: bool = False,
     ) -> list[AgentRow]:
-        """保留 main 與符合條件的長任務列：執行中，或結束未滿 DONE_FADE_S（或明確 pause_fade=True）。"""
-        present_done: set[str] = set()
+        """僅保留 main（當仍有執行中長任務時）與執行中／排隊中的長任務列；所有終態列立即移出 Live Deck。"""
+        del now, pause_fade
         main_rows: list[AgentRow] = []
         non_main: list[AgentRow] = []
         for r in rows:
@@ -393,21 +396,9 @@ class FooterHysteresis:
                     main_rows.append(r)
                 continue
             if r.status in ACTIVE_STATUSES:
-                self._done_seen_at.pop(r.name, None)
-                self._faded.discard(r.name)
                 non_main.append(r)
-                continue
-            present_done.add(r.name)
-            fin = self._finished_at(r, now)
-            if r.name in self._faded:
-                continue
-            if pause_fade or (now - fin) < self._done_fade_s:
-                non_main.append(r)
-            else:
-                self._faded.add(r.name)
-        for stale in [k for k in self._done_seen_at if k not in present_done]:
-            del self._done_seen_at[stale]
-        self._faded &= present_done
+        if not non_main:
+            return []
         return [*main_rows, *non_main]
 
     def selectable_rows(
@@ -428,7 +419,7 @@ class FooterHysteresis:
             if selected is not None and any(r.name == selected and r.status in ACTIVE_STATUSES for r in vis)
             else None
         )
-        shown, _ = _plan(vis, shells or {}, selected=active_selected, allow_terminal_grace=True)
+        shown, _ = _plan(vis, shells or {}, selected=active_selected, allow_terminal_grace=False)
         return [
             r for r in shown
             if r.name != MAIN and _row_kind(r) != MAIN and r.status in ACTIVE_STATUSES
@@ -441,20 +432,9 @@ class FooterHysteresis:
         *,
         pause_fade: bool = False,
     ) -> float | None:
-        """回傳目前可見終態列中最早到期的 monotonic 時刻（用於精準喚醒 TTL 退場）。"""
-        if pause_fade or self._done_fade_s <= 0.0:
-            return None
-        earliest: float | None = None
-        for r in rows:
-            if not _is_footer_row(r) or r.name == MAIN or _row_kind(r) == MAIN:
-                continue
-            if r.status in ACTIVE_STATUSES or r.name in self._faded:
-                continue
-            fin = self._finished_at(r, now)
-            exp = fin + self._done_fade_s
-            if earliest is None or exp < earliest:
-                earliest = exp
-        return earliest
+        """Live Deck 僅顯示執行中任務，不再有終態淡出倒數。"""
+        del rows, now, pause_fade
+        return None
 
     def render(
         self,
@@ -474,7 +454,7 @@ class FooterHysteresis:
             else None
         )
         if any(r.name != MAIN and _row_kind(r) != MAIN for r in vis):
-            content_lines = agent_panel_lines(vis, width, shells=shells, selected=active_selected, allow_terminal_grace=True)
+            content_lines = agent_panel_lines(vis, width, shells=shells, selected=active_selected, allow_terminal_grace=False)
         else:
             content_lines = []
 

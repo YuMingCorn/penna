@@ -86,16 +86,19 @@ def test_task_list_all_five_statuses_and_no_strikethrough() -> None:
             _task("5", "Resolve conflict", "needs_attention"),
         ]
         lines = task_list_lines(tasks, 80)
-        assert len(lines) == 6  # 1 header + 5 tasks
+        assert len(lines) == 5  # 1 header + 4 incomplete tasks (completed hidden from live panel)
+        assert lines[0].plain == "  Tasks 1/5  Ctrl+T 隱藏"
 
-        active, done, pending, blocked, attn = lines[1:]
+        active, pending, blocked, attn = lines[1:]
 
         # in_progress: bold accent glyph + bold activeForm label
         assert active.plain == "  ◼ Building parser"
         assert f"bold {theme.accent}" in _span_styles_for(active, "◼")
         assert "bold" in _span_styles_for(active, "Building parser")
 
-        # completed: dim green checkmark + dim label, strictly NO strike
+        # completed: hidden from live panel, and its direct line renderer has strictly NO strike
+        from penna.cli.task_list import _line
+        done = _line(tasks[1], 80)
         assert done.plain == "  ✓ Ship docs"
         assert "dim green" in _span_styles_for(done, "✓")
         assert "dim" in _span_styles_for(done, "Ship docs")
@@ -140,14 +143,14 @@ def test_task_list_auto_collapse_and_done_count_style() -> None:
     ]
     assert all_tasks_completed(tasks) is True
     assert task_list_lines(tasks, 80, hide_completed=True) == []
-
-    visible = task_list_lines(tasks, 80, hide_completed=False)
-    assert visible[0].plain == "  Tasks 2/2  Ctrl+T 隱藏"
-    assert "dim green" in _span_styles_for(visible[0], "2/2")
+    assert task_list_lines(tasks, 80, hide_completed=False) == []
 
     mixed = [*tasks, _task("4", "Still open", "pending")]
     assert all_tasks_completed(mixed) is False
-    assert len(task_list_lines(mixed, 80, hide_completed=True)) == 4
+    mixed_lines = task_list_lines(mixed, 80, hide_completed=True)
+    assert len(mixed_lines) == 2  # header (2/3) + 1 incomplete task
+    assert mixed_lines[0].plain == "  Tasks 2/3  Ctrl+T 隱藏"
+    assert mixed_lines[1].plain == "  ☐ Still open"
 
 
 def test_task_list_smart_window_selection_and_overflow_line() -> None:
@@ -160,12 +163,13 @@ def test_task_list_smart_window_selection_and_overflow_line() -> None:
         _task("7", "Attention 7", "needs_attention"),
         _task("9", "Pending 9", "pending"),
         _task("10", "Active 10", "in_progress"),
+        _task("11", "Pending 11", "pending"),
         _task("12", "Done 12", "completed"),
     ]
     lines = task_list_lines(tasks, 80)
-    # Header + 5 prioritized tasks (#3, #4, #7, #9, #10 sorted numerically) + overflow line.
+    # Header + 5 prioritized incomplete tasks + overflow line for the 6th incomplete task.
     assert len(lines) == 7
-    assert lines[0].plain == "  Tasks 3/8  Ctrl+T 隱藏"
+    assert lines[0].plain == "  Tasks 3/9  Ctrl+T 隱藏"
     body = [ln.plain for ln in lines[1:6]]
     assert body == [
         "  ☐ Pending 3",
@@ -174,11 +178,11 @@ def test_task_list_smart_window_selection_and_overflow_line() -> None:
         "  ☐ Pending 9",
         "  ◼ Active 10",
     ]
-    assert lines[6].plain == "  … 另有 3 項（/tasks 查看全部）"
+    assert lines[6].plain == "  … 另有 1 項（/tasks 查看全部）"
 
     # Narrow terminal sheds verbose overflow message to compact +N.
     narrow = task_list_lines(tasks, 24)
-    assert narrow[-1].plain == "  … +3"
+    assert narrow[-1].plain == "  … +1"
 
 
 # ---- 2. Renderer same-turn TaskChanged batch coalescing ------------------------------------------------------------

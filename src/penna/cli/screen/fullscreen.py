@@ -316,44 +316,57 @@ class FullScreen:
                 interrupt_hint=INTERRUPT_HINT,
             )
 
+        self.memory_activity_fn: Callable[[], list[tuple[str, str]]] | None = None
+
+        def _render_memory_activity() -> FormattedText:
+            return FormattedText(self.memory_activity_fn() if self.memory_activity_fn is not None else [])
+
+        no_panel = Condition(lambda: self.panel is None)
         body = HSplit([
             self._output_window,
             DynamicContainer(lambda: self._panel_field[1] if self._panel_field is not None else _NO_FIELD),
             ConditionalContainer(Window(FormattedTextControl(_render_activity), height=1),
-                                 filter=Condition(lambda: self.ui.store.get().activity is not None)),
+                                 filter=no_panel & Condition(lambda: self.ui.store.get().activity is not None)),
+            ConditionalContainer(Window(FormattedTextControl(_render_memory_activity), dont_extend_height=True),
+                                 filter=no_panel & Condition(lambda: bool(_render_memory_activity()))),
             ConditionalContainer(Window(FormattedTextControl(self._task_fragments), dont_extend_height=True),
-                                 filter=Condition(lambda: bool(self._task_fragments()))),
-            Window(FormattedTextControl(self._rule_fragments), height=1, char="─", style=lambda: f"fg:{current_theme().rule}",
-                   align=WindowAlign.RIGHT),
-            ConditionalContainer(Window(FormattedTextControl(self._choice_fragments), dont_extend_height=True,
-                                        wrap_lines=True),
-                                 filter=Condition(lambda: self.question is not None and bool(self.question.choices))),
+                                 filter=no_panel & Condition(lambda: bool(self._task_fragments()))),
             ConditionalContainer(
-                caret_window(
-                    FormattedTextControl(lambda: self.form.render() if self.form is not None else []),
-                    lambda: self._panel_field[0] if self._panel_field is not None else None,
-                    dont_extend_height=True,
-                    wrap_lines=True,
-                ),
-                filter=Condition(lambda: self.form is not None),
+                HSplit([
+                    Window(FormattedTextControl(self._rule_fragments), height=1, char="─", style=lambda: f"fg:{current_theme().rule}",
+                           align=WindowAlign.RIGHT),
+                    ConditionalContainer(Window(FormattedTextControl(self._choice_fragments), dont_extend_height=True,
+                                                wrap_lines=True),
+                                         filter=Condition(lambda: self.question is not None and bool(self.question.choices))),
+                    ConditionalContainer(
+                        caret_window(
+                            FormattedTextControl(lambda: self.form.render() if self.form is not None else []),
+                            lambda: self._panel_field[0] if self._panel_field is not None else None,
+                            dont_extend_height=True,
+                            wrap_lines=True,
+                        ),
+                        filter=Condition(lambda: self.form is not None),
+                    ),
+                    ConditionalContainer(
+                        Window(FormattedTextControl(self._btw_fragments), dont_extend_height=True),
+                        filter=Condition(lambda: self.btw is not None),
+                    ),
+                    Window(WaitingControl(self), dont_extend_height=True),
+                    self.input_area,
+                    search,
+                    Window(height=1, char="─", style=lambda: f"fg:{current_theme().rule}"),
+                    ConditionalContainer(Window(self._completion_control, dont_extend_height=True),
+                                         filter=showing_completion),
+                    ConditionalContainer(Window(FormattedTextControl(self._hint_fragments), height=1),
+                                         filter=~showing_completion),
+                    ConditionalContainer(Window(FormattedTextControl(self._shortcut_fragments), dont_extend_height=True),
+                                         filter=Condition(lambda: self.show_shortcuts)),
+                    Window(FormattedTextControl(self._status_fragments), height=1),
+                    ConditionalContainer(Window(FormattedTextControl(self._footer_fragments), dont_extend_height=True),
+                                         filter=Condition(lambda: bool(self._footer_fragments()))),
+                ]),
+                filter=no_panel,
             ),
-            ConditionalContainer(
-                Window(FormattedTextControl(self._btw_fragments), dont_extend_height=True),
-                filter=Condition(lambda: self.btw is not None),
-            ),
-            Window(WaitingControl(self), dont_extend_height=True),
-            self.input_area,
-            search,
-            Window(height=1, char="─", style=lambda: f"fg:{current_theme().rule}"),
-            ConditionalContainer(Window(self._completion_control, dont_extend_height=True),
-                                 filter=showing_completion),
-            ConditionalContainer(Window(FormattedTextControl(self._hint_fragments), height=1),
-                                 filter=~showing_completion),
-            ConditionalContainer(Window(FormattedTextControl(self._shortcut_fragments), dont_extend_height=True),
-                                 filter=Condition(lambda: self.show_shortcuts)),
-            Window(FormattedTextControl(self._status_fragments), height=1),
-            ConditionalContainer(Window(FormattedTextControl(self._footer_fragments), dont_extend_height=True),
-                                 filter=Condition(lambda: bool(self._footer_fragments()))),
         ])
         self.app = Application(layout=Layout(body, focused_element=self.input_area), key_bindings=build_key_bindings(self),
                                full_screen=True, mouse_support=Condition(lambda: self._mouse_enabled), input=input,

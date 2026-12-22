@@ -629,6 +629,8 @@ def constant_rows(app: App) -> list[ConstantRow]:
     resolved, settings = constant_resolutions(app)
     rows = []
     for name, spec in CONSTANTS.items():
+        if name == "DEFAULT_CONTEXT_WINDOW":
+            continue
         r = resolved[name]
         fmt = constant_formatter(spec)
         live = constant(name)

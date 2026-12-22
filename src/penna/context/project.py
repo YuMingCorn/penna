@@ -710,8 +710,22 @@ class ProjectContext:
     def find_skill(self, name: str) -> Skill | None:
         if name in self.skills:
             return self.skills[name]
-        folded = [s for n, s in self.skills.items() if n.casefold() == name.casefold()]
-        return folded[0] if len(folded) == 1 else None
+        key = name.casefold()
+        folded = [s for n, s in self.skills.items() if n.casefold() == key]
+        if len(folded) == 1:
+            return folded[0]
+        if ":" not in name:
+            suffix = [s for n, s in self.skills.items() if n.rsplit(":", 1)[-1].casefold() == key]
+            if len(suffix) == 1:
+                return suffix[0]
+        return None
+
+    def ambiguous_skills(self, name: str) -> list[str]:
+        if ":" in name or not name:
+            return []
+        key = name.casefold()
+        matches = sorted(n for n in self.skills if n.rsplit(":", 1)[-1].casefold() == key)
+        return matches if len(matches) > 1 else []
 
     def skill_usage_file(self, source: str) -> Path:
         from penna.context.skills.usage import usage_path

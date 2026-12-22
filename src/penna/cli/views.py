@@ -668,7 +668,7 @@ def project_shell_rows(
         out.append(AgentRow(
             id=jid,
             name=jid,
-            title=jid,
+            title=(summary[:32] if monitor is not None and summary else jid),
             description=desc,
             model="",
             background=True,
@@ -679,7 +679,7 @@ def project_shell_rows(
             prompt_tokens=0,
             completion_tokens=0,
             stoppable=not done,
-            kind="shell",
+            kind="monitor" if monitor is not None else "shell",
             long_lived=True,
             finished_at=fin_m,
         ))

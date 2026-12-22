@@ -32,14 +32,38 @@ def _tool_names(ctx: ToolContext) -> list[str] | None:
 
 
 def skill_tool(project: ProjectContext) -> Tool:
+    import difflib
+
     async def run(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
         name = str(args.get("name", "")).strip()
+        cleaned = name.removeprefix("/")
         live = _current_project(project, ctx)        # 先確認專案沒有過期
-        skill = live.find_skill(name.removeprefix("/"))   # 同 /<skill>：可帶開頭的 /，大小寫不同但只有一個相符也算
+        skill = live.find_skill(cleaned)   # 同 /<skill>：可帶開頭的 /，大小寫不同或唯一短名稱相符也算
         tools = _tool_names(ctx)
         if skill is None:
-            avail = ", ".join(s.name for s in listed_skills(live.skills, tool_names=tools)) or "（沒有）"
-            return ToolOutput(f"Error: unknown skill {name!r}. Available: {avail}", True)
+            ambiguous = live.ambiguous_skills(cleaned)
+            if ambiguous:
+                return ToolOutput(
+                    f"Error: ambiguous skill {name!r}. Specify one of: {', '.join(ambiguous)}",
+                    True,
+                )
+            all_names = [s.name for s in listed_skills(live.skills, tool_names=tools)]
+            if not all_names:
+                return ToolOutput(f"Error: unknown skill {name!r}. No skills are available.", True)
+            key = cleaned.casefold()
+            substr = [n for n in all_names if key and key in n.casefold()]
+            close = difflib.get_close_matches(cleaned, all_names, n=6, cutoff=0.4)
+            suggestions: list[str] = []
+            for cand in [*substr, *close]:
+                if cand not in suggestions:
+                    suggestions.append(cand)
+                if len(suggestions) >= 6:
+                    break
+            hint = f" Did you mean: {', '.join(suggestions)}?" if suggestions else ""
+            return ToolOutput(
+                f"Error: unknown skill {name!r}.{hint} Use /skills to list all {len(all_names)} skills.",
+                True,
+            )
         unmet = skill_unmet(skill, tool_names=tools)
         if unmet:
             return ToolOutput(f"Error: skill {skill.name!r} cannot be loaded on this machine because its requirements "
