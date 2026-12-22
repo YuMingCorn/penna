@@ -32,6 +32,12 @@ from penna.config.primitives import USER_CONFIG_DIR_ENV as USER_CONFIG_DIR_ENV
 from penna.config.primitives import USER_CONFIG_DIR_NAME as USER_CONFIG_DIR_NAME
 from penna.config.primitives import ChildEnv as ChildEnv
 from penna.config.primitives import env_bool as env_bool
+from penna.config.primitives import env_items as env_items
+from penna.config.primitives import env_names as env_names
+from penna.config.primitives import env_pop as env_pop
+from penna.config.primitives import env_present as env_present
+from penna.config.primitives import env_raw as env_raw
+from penna.config.primitives import env_set as env_set
 from penna.config.primitives import env_str as env_str
 from penna.config.primitives import is_placeholder_api_key as is_placeholder_api_key
 from penna.config.primitives import mask_api_key as mask_api_key
@@ -104,7 +110,7 @@ def legacy_dirs(workdir: Path) -> list[Path]:
     """改名前的資料夾（~/.agent、專案的 .agent）還在的話列出來；penna 不再讀它們，也不搬不刪。
     設了 PENNA_HOME 就是你自己指定了位置，不再看 ~/.agent。"""
     found = [Path(workdir) / ".agent"]
-    if not os.environ.get(USER_CONFIG_DIR_ENV):
+    if not env_raw(USER_CONFIG_DIR_ENV):
         home = _safe_home()
         if home is not None:
             found.insert(0, home / ".agent")
@@ -360,7 +366,7 @@ def remove_user_env_var(name: str, home: Path | None = None) -> bool:
             tmp.unlink(missing_ok=True)
             raise
     if name in injected_env_names():
-        os.environ.pop(name, None)
+        env_pop(name, None)
         _INJECTED_ENV.pop(name, None)
     return True
 
@@ -434,13 +440,13 @@ def _apply_env_entries(
 ) -> frozenset[str]:
     ignored: set[str] = set()
     for name, value in entries:
-        if value is None or name in os.environ:
+        if value is None or env_present(name):
             continue
         if check_denied and is_project_env_denied(name):
             ignored.add(name)
             continue
         try:
-            os.environ[name] = value
+            env_set(name, value)
         except (ValueError, OSError) as exc:
             _warn_env_issue(f"略過 {path} 的環境變數 {name}（{exc}）", warnings_out)
     return frozenset(ignored)
@@ -459,9 +465,9 @@ def activate_user_env_var(name: str, value: str) -> bool:
     """Make a variable just written to ~/.penna/.env visible in this session, recorded as copied from a .env file (as
     `load_env` would at startup). False, and nothing changed, when a real environment variable of that name exists:
     it outranks the .env line, and the caller says so."""
-    if name in os.environ and name not in injected_env_names():
+    if env_present(name) and name not in injected_env_names():
         return False
-    os.environ[name] = value.strip()
+    env_set(name, value.strip())
     _INJECTED_ENV[name] = value.strip()
     return True
 
@@ -469,7 +475,7 @@ def activate_user_env_var(name: str, value: str) -> bool:
 def injected_env_names() -> set[str]:
     """Names in os.environ that came from a .env file, not from the real environment: copied in by any earlier
     `load_env` call in this process and still holding the copied value. A second load sees them already set."""
-    return {n for n, v in _INJECTED_ENV.items() if os.environ.get(n) == v}
+    return {n for n, v in _INJECTED_ENV.items() if env_raw(n) == v and env_present(n)}
 
 
 def load_env() -> LoadedEnv:
@@ -479,7 +485,7 @@ def load_env() -> LoadedEnv:
         from dotenv import dotenv_values, find_dotenv
     except ImportError:
         return LoadedEnv([], set())
-    before = set(os.environ)
+    before = env_names()
     loaded: list[str] = []
     project: set[str] = set()
     ignored: frozenset[str] = frozenset()
@@ -503,11 +509,11 @@ def load_env() -> LoadedEnv:
             unreadable.append(path)
             _warn_env_issue(f"略過無法讀取的 .env 檔 {path}（{exc}）", env_warnings)
             continue
-        seen = set(os.environ)
+        seen = env_names()
         try:
             if path == first and not _same_file(path, user_env) and not _same_file(path, package_env):
                 ignored = _load_project_env(path, env_warnings)
-                project |= set(os.environ) - seen
+                project |= env_names() - seen
                 values = {n: v for n, v in raw_no_interp.items() if not is_project_env_denied(n)}
                 files.append(DotenvFile("project_env", path, values))
             else:
@@ -521,8 +527,8 @@ def load_env() -> LoadedEnv:
             _warn_env_issue(f"略過無法讀取的 .env 檔 {path}（{exc}）", env_warnings)
             continue
         loaded.append(path)
-    names = set(os.environ) - before
-    _INJECTED_ENV.update({n: os.environ[n] for n in names})
+    names = env_names() - before
+    _INJECTED_ENV.update({n: env_raw(n) for n in names})
     return LoadedEnv(loaded, names, frozenset(project), ignored, tuple(files), tuple(unreadable), tuple(env_warnings))
 
 
@@ -655,7 +661,7 @@ class Config:
     @classmethod
     def from_env(cls) -> "Config":
         """Only the process environment and built-in defaults. Startup resolves every source (`from_resolved`)."""
-        inputs = SourceInputs(real_env={k: v for k, v in os.environ.items() if k in SETTING_ENV_NAMES})
+        inputs = SourceInputs(real_env={k: v for k, v in env_items() if k in SETTING_ENV_NAMES})
         cfg = cls.from_resolved(resolve_config_settings(inputs))
         cfg.source_inputs = inputs
         return cfg
@@ -949,7 +955,7 @@ def _user_env_maps(inputs: SourceInputs | None, project_env_names: Collection[st
     injected = {n.upper() for n in injected_env_names()}
     real = {
         k.upper(): v
-        for k, v in os.environ.items()
+        for k, v in env_items()
         if k.upper() not in injected and k.upper() not in blocked
     }
     uf = user_dotenv_file()
@@ -970,7 +976,7 @@ def _resolve_custom_env_var(name: str, real: Mapping[str, str], user_env: Mappin
         return val
     injected = {n.upper() for n in injected_env_names()}
     if upper not in injected:
-        raw = os.environ.get(name.strip()) or os.environ.get(upper) or ""
+        raw = env_raw(name.strip()) or env_raw(upper) or ""
         if raw.strip():
             return raw.strip()
     uf = user_dotenv_file()

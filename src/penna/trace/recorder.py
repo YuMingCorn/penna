@@ -171,7 +171,30 @@ class EventsRead(NamedTuple):
     size: int
 
 
-def _read_from(events: Path, offset: int = 0, base: int = 0) -> EventsRead:
+class _RecordJob(NamedTuple):
+    seq: int
+    type_: str
+    file_template: str
+    fields: dict[str, object]
+    ts: float
+
+
+class _PutJob(NamedTuple):
+    rel: str
+    text: str
+    only_if_missing: bool = False
+
+
+_SEQ_PREFIX_RE = re.compile(rb'^\s*\{\s*"seq"\s*:\s*(\d+)\b')
+
+
+def _read_from(
+    events: Path,
+    offset: int = 0,
+    base: int = 0,
+    *,
+    row_types: frozenset[str] | None = None,
+) -> EventsRead:
     with events.open("rb") as f:
         f.seek(offset)
         data = f.read()
@@ -181,17 +204,35 @@ def _read_from(events: Path, offset: int = 0, base: int = 0) -> EventsRead:
             f.write(b"\n")
     top = base
     rows: list[dict[str, Any]] = []
-    for line in data.splitlines():
+    lines = data.splitlines()
+    last_idx = len(lines) - 1
+    type_needles = (
+        tuple(f'"{t}"'.encode() for t in row_types)
+        if row_types is not None
+        else ()
+    )
+    for idx, line in enumerate(lines):
+        if row_types is not None and not (partial and idx == last_idx):
+            if not (type_needles and any(needle in line for needle in type_needles)):
+                m = _SEQ_PREFIX_RE.match(line)
+                if m is not None and line.rstrip().endswith(b"}"):
+                    seq_val = int(m.group(1))
+                    if seq_val > top:
+                        top = seq_val
+                    continue
         try:
             row = json.loads(line)
             top = max(top, int(row["seq"]))
         except (ValueError, KeyError, TypeError):
             continue
-        rows.append(row)
+        if row_types is None or row.get("type") in row_types:
+            rows.append(row)
     return EventsRead(top + partial, rows, offset + len(data) + partial)
 
 
 _SOURCE_SHA = ""
+_SOURCE_SHA_LOCK = threading.Lock()
+_SOURCE_SHA_STARTED = False
 
 
 def _source_sha() -> str:
@@ -202,9 +243,33 @@ def _source_sha() -> str:
         try:
             for p in sorted(pkg.rglob("*.py")):
                 h.update(p.relative_to(pkg).as_posix().encode() + b"\0" + p.read_bytes() + b"\0")
-            _SOURCE_SHA = h.hexdigest()[:12]
+            digest = h.hexdigest()[:12]
         except OSError:
             return ""
+        with _SOURCE_SHA_LOCK:
+            if not _SOURCE_SHA:
+                _SOURCE_SHA = digest
+    return _SOURCE_SHA
+
+
+def _schedule_source_sha() -> None:
+    global _SOURCE_SHA_STARTED
+    if _SOURCE_SHA:
+        return
+    with _SOURCE_SHA_LOCK:
+        if _SOURCE_SHA or _SOURCE_SHA_STARTED:
+            return
+        _SOURCE_SHA_STARTED = True
+    threading.Thread(
+        target=_source_sha,
+        name="penna-trace-source-sha",
+        daemon=True,
+    ).start()
+
+
+def _cached_source_sha() -> str:
+    if not _SOURCE_SHA:
+        _schedule_source_sha()
     return _SOURCE_SHA
 
 
@@ -239,14 +304,14 @@ class Trace:
         self._seq = 0
         self._events_file_size = 0
         self._files_known_to_exist: set[str] = set()
-        self._last_messages: dict[str, tuple[list[dict[str, Any]], list[str]]] = {}
+        self._last_messages: dict[str, tuple[list[tuple[object, int, object, dict[str, object]]], list[str]]] = {}
         self._output_paths: dict[tuple[str, str], list[str]] = {}
         self._spilled_bytes: int = 0
         self.write_errors: list[str] = []
         self._pending_lock = threading.Lock()
         self._pending_cond = threading.Condition(self._pending_lock)
         self._write_lock = threading.Lock()
-        self._queue: deque[tuple[int, str, str, dict[str, Any], float]] = deque()
+        self._queue: deque[_RecordJob | _PutJob] = deque()
         self._writing = False
         self._stop_requested = False
         self._closed = False
@@ -280,10 +345,17 @@ class Trace:
                     self._pending_cond.wait()
                 if not self._queue and self._stop_requested:
                     return
-                seq, type_, file_template, fields, ts = self._queue.popleft()
+                job = self._queue.popleft()
                 self._writing = True
             try:
-                self._write_locked(type_, file_template, fields, seq=seq, ts=ts)
+                if isinstance(job, _PutJob):
+                    if job.only_if_missing and (self.root / job.rel).is_file():
+                        continue
+                    if not self._put_sync(job.rel, job.text) and job.only_if_missing:
+                        with self._pending_lock:
+                            self._files_known_to_exist.discard(job.rel)
+                else:
+                    self._write_locked(job.type_, job.file_template, job.fields, seq=job.seq, ts=job.ts)
             except Exception as exc:  # noqa: BLE001
                 self._fail(exc)
             finally:
@@ -349,6 +421,9 @@ class Trace:
 
     def _open(self, session: Any) -> None:
         events = self._events_path
+        sandbox_meta = getattr(session, "sandbox_status", None)
+        source_sha = _cached_source_sha()
+        version = _harness_version()
         try:
             self.root.mkdir(parents=True, exist_ok=True, mode=PRIVATE_DIR_MODE)
             if events.is_file():
@@ -357,18 +432,19 @@ class Trace:
                         stack.enter_context(file_lock(self._lock_path, 2))
                     except (TimeoutError, OSError):
                         pass
-                    self._seq, rows, self._events_file_size = _read_from(events)
+                    self._seq, rows, self._events_file_size = _read_from(
+                        events, row_types=frozenset({"tool_output"})
+                    )
                 for r in rows:
                     if r.get("type") == "tool_output" and r.get("agent") and r.get("file"):
                         self._remember(r["agent"], str(r.get("tool_call_id") or ""), str(self.root / r["file"]))
             manifest = self.root / "manifest.json"
-            sandbox_meta = getattr(session, "sandbox_status", None)
             if not manifest.is_file():
                 manifest_payload: dict[str, Any] = {
                     "schema": SCHEMA, "run_id": self.root.name, "created": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
                     "workdir": str(session.workdir or ""),
-                    "session_file": str(session.path), "harness_version": _harness_version(),
-                    "harness_source_sha": _source_sha(),
+                    "session_file": str(session.path), "harness_version": version,
+                    "harness_source_sha": source_sha,
                     "python": sys.version.split()[0], "platform": _platform_label(),
                 }
                 if isinstance(sandbox_meta, dict):
@@ -385,8 +461,8 @@ class Trace:
         start_fields: dict[str, Any] = {
             "pid": os.getpid(),
             "session_file": str(session.path),
-            "harness_version": _harness_version(),
-            "harness_source_sha": _source_sha(),
+            "harness_version": version,
+            "harness_source_sha": source_sha,
         }
         if isinstance(sandbox_meta, dict):
             start_fields["sandbox"] = dict(sandbox_meta)
@@ -427,7 +503,7 @@ class Trace:
                     if file_template:
                         fields_copy["file"] = file_template.format(seq=seq)
                     ts = round(time.time(), 3)
-                    self._queue.append((seq, type_, file_template, fields_copy, ts))
+                    self._queue.append(_RecordJob(seq, type_, file_template, fields_copy, ts))
                     self._pending_cond.notify_all()
                 else:
                     seq = -1
@@ -463,7 +539,9 @@ class Trace:
                 from_offset = self._events_file_size if size > self._events_file_size else 0
                 with self._pending_lock:
                     cur_seq = self._seq
-                ext_top, _, self._events_file_size = _read_from(events, from_offset, cur_seq)
+                ext_top, _, self._events_file_size = _read_from(
+                    events, from_offset, cur_seq, row_types=frozenset()
+                )
                 with self._pending_lock:
                     if ext_top > self._seq:
                         self._seq = ext_top
@@ -568,7 +646,7 @@ class Trace:
                 return self.failed
             return ""
 
-    def _put(self, rel: str, text: str) -> bool:
+    def _put_sync(self, rel: str, text: str) -> bool:
         path = self.root / rel
         try:
             data = text.encode("utf-8", errors="surrogatepass")
@@ -579,11 +657,36 @@ class Trace:
             self._fail(e)
             return False
 
+    def _enqueue_put(self, rel: str, text: str, *, only_if_missing: bool = False) -> bool:
+        if _has_running_loop():
+            with self._pending_cond:
+                if not self._closed:
+                    self._ensure_writer_locked()
+                    self._queue.append(_PutJob(rel, text, only_if_missing=only_if_missing))
+                    self._pending_cond.notify_all()
+                    return True
+        self.flush(timeout=5.0)
+        if only_if_missing and (self.root / rel).is_file():
+            return True
+        return self._put_sync(rel, text)
+
+    def _put(self, rel: str, text: str) -> bool:
+        return self._enqueue_put(rel, text, only_if_missing=False)
+
     def _put_once(self, rel: str, text: str) -> None:
-        if rel in self._files_known_to_exist or (self.root / rel).is_file():
-            self._files_known_to_exist.add(rel)
-        elif self._put(rel, text):
-            self._files_known_to_exist.add(rel)
+        with self._pending_lock:
+            if rel in self._files_known_to_exist:
+                return
+        if _has_running_loop():
+            with self._pending_lock:
+                self._files_known_to_exist.add(rel)
+            if not self._enqueue_put(rel, text, only_if_missing=True):
+                with self._pending_lock:
+                    self._files_known_to_exist.discard(rel)
+            return
+        if (self.root / rel).is_file() or self._put(rel, text):
+            with self._pending_lock:
+                self._files_known_to_exist.add(rel)
 
     def tool_output(self, tool_call_id: str, tool: str, text: str, agent: str = "") -> Path:
         name = _SAFE.sub("_", tool)[:40]
@@ -609,7 +712,6 @@ class Trace:
             entries.append(path)
 
     def output_paths(self, agent: str, tool_call_id: str) -> list[str]:
-        self.flush(timeout=5.0)
         return list(self._output_paths.get((agent, tool_call_id), ()))
 
     def output_path(self, agent: str, tool_call_id: str, occurrence: int = -1) -> str:
@@ -645,16 +747,27 @@ class Trace:
         previous, previous_shas = self._last_messages.get(owner, ([], []))
         shared = 0
         limit = min(len(previous), len(messages))
-        while shared < limit and previous[shared] == messages[shared]:
-            shared += 1
+        while shared < limit:
+            ref, ref_len, ref_content, copy = previous[shared]
+            cur = messages[shared]
+            if ref is cur and ref_len == len(cur) and ref_content is cur.get("content"):
+                shared += 1
+            elif copy == cur:
+                shared += 1
+            else:
+                break
+        if shared == len(previous) == len(messages):
+            return list(previous_shas)
         shas = previous_shas[:shared]
+        new_entries: list[tuple[object, int, object, dict[str, object]]] = []
         for m in messages[shared:]:
             text = dumps_utf8_safe(m, default=str)
             sha = _sha(text)
             self._put_once(f"messages/{sha}.json", text)
             shas.append(sha)
-        # 相同的前段沿用上次的副本，只複製新加的訊息
-        self._last_messages[owner] = (previous[:shared] + [dict(m) for m in messages[shared:]], list(shas))
+            new_entries.append((m, len(m), m.get("content"), dict(m)))
+        # 相同的前段沿用上次的紀錄，只複製新加的訊息
+        self._last_messages[owner] = (previous[:shared] + new_entries, list(shas))
         return shas
 
     def response(self, message: dict[str, Any]) -> str:

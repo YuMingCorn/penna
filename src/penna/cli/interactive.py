@@ -19,8 +19,8 @@ from penna.cli.commands import (
     dispatch,
     expand_inline_skills,
     last_assistant_text,
-    refresh_project,
 )
+from penna.cli.commands.registry import refresh_project_async
 from penna.cli.history import mask_command_secrets
 from penna.cli.idle_wake import IdleWake
 from penna.cli.lifecycle import live_background_count
@@ -35,7 +35,7 @@ from penna.cli.render import (
 )
 from penna.cli.shell_escape import USER_SHELL_USAGE, run_user_shell
 from penna.cli.spinner import spinner_spec_from_config
-from penna.cli.task_list import TASK_DONE_GRACE_S, all_tasks_completed, task_list_lines
+from penna.cli.task_list import all_tasks_completed, task_list_lines
 from penna.cli.views import (
     background_summary_label,
     context_estimate,
@@ -162,6 +162,8 @@ class TaskCacheController:
                     self._screen.mark_dirty("tasks", "status")
         finally:
             self._refresh_inflight = False
+            if self._refresh_needed and not self._loop.is_closed():
+                self.schedule_refresh()
 
     def _on_ui_thread(self) -> bool:
         return threading.get_ident() == self._ui_thread_id
@@ -222,20 +224,14 @@ class TaskCacheController:
     def build_lines(self, width: int) -> list[Text]:
         tasks = self.get()
         if all_tasks_completed(tasks):
-            now_m = time.monotonic()
-            if self._all_done_since is None:
-                self._all_done_since = now_m
-            expired = now_m - self._all_done_since >= TASK_DONE_GRACE_S
-            if expired:
-                self._done_dismissed = True
-            return task_list_lines(tasks, width, hide_completed=(self._done_dismissed or expired))
+            self._all_done_since = None
+            self._done_dismissed = True
+            return []
         self._all_done_since = None
         self._done_dismissed = False
         return task_list_lines(tasks, width)
 
     def collapse_due(self) -> float | None:
-        if self._all_done_since is not None and not self._done_dismissed:
-            return self._all_done_since + TASK_DONE_GRACE_S
         return None
 
 
@@ -374,7 +370,10 @@ def build_status_line(
     active_agents = sum(1 for r in non_main if r.kind == "agent" and r.status in ACTIVE_STATUSES)
     running_shells = agent.services.jobs.live_count()
     running_activities = sum(1 for r in non_main if not r.long_lived and r.status == RUNNING)
-    transient_tags = sorted({r.kind for r in non_main if not r.long_lived and r.status == RUNNING})
+    transient_tags = sorted({
+        r.kind for r in non_main
+        if not r.long_lived and r.status == RUNNING and r.kind not in ("memory", "recall")
+    })
     if bits and len(bits) == 1 and bits[0].plain in ("閒置", "idle"):
         if interrupter.request is not None:
             bits = [Text("處理中", style="cyan")]
@@ -457,16 +456,28 @@ async def setup_interactive_ui(
     shell_mono_times: dict[str, tuple[float, float | None]] = {}
     footer_hysteresis = FooterHysteresis()
     shell_rows_fn = project_shell_rows_fn if project_shell_rows_fn is not None else project_shell_rows
+    row_cache_ttl_s = 0.25
+    rows_version = [0]
+    rows_cache: dict[bool, tuple[int, float, list[object]]] = {}
+
+    def _invalidate_rows() -> None:
+        rows_version[0] += 1
 
     def _rows(now: float | None = None, *, pause_eviction: bool = False) -> list[Any]:
-        return _unified_rows(
+        ts = time.monotonic() if now is None else now
+        cached = rows_cache.get(pause_eviction)
+        if cached is not None and cached[0] == rows_version[0] and 0.0 <= ts - cached[1] < row_cache_ttl_s:
+            return cached[2]
+        built = _unified_rows(
             app,
             dismissed_shells,
             shell_mono_times,
             shell_rows_fn,
-            now=now,
+            now=ts,
             pause_eviction=pause_eviction,
         )
+        rows_cache[pause_eviction] = (rows_version[0], ts, built)
+        return built
 
     def _build_status() -> Text | None:
         now = time.monotonic()
@@ -487,6 +498,14 @@ async def setup_interactive_ui(
         pause = screen._footer_pause_fade()
         return footer_hysteresis.next_expiry(_rows(now_m, pause_eviction=pause), now_m, pause_fade=pause)
 
+    def _clear_item(name: str) -> None:
+        clear_background_row(app.agent, name, dismissed_shells)
+        _invalidate_rows()
+
+    def _on_activity_change() -> None:
+        _invalidate_rows()
+        screen.mark_dirty("footer", "status")
+
     def _open_activity_viewer(initial_id: str | None = None, initial_subview: str = "list") -> ActivityPanel:
         subview = "detail" if initial_subview == "detail" else "list"
         pool = getattr(app.agent.services, "model_pool", None)
@@ -497,7 +516,7 @@ async def setup_interactive_ui(
             fetch_timeline=app.agent.services.agent_registry.timeline_snapshot,
             workdir=app.agent.scope.workdir,
             stop_item=lambda name: stop_background_row(app.agent, name),
-            clear_item=lambda name: clear_background_row(app.agent, name, dismissed_shells),
+            clear_item=_clear_item,
             detach_monitor=app.agent.services.jobs.detach_monitor,
             slot_summary_fn=slot_fn if callable(slot_fn) else None,
             fetch_named_agents=lambda: named_agent_defs(app.agent),
@@ -505,11 +524,29 @@ async def setup_interactive_ui(
             initial_subview=subview,
         )
 
+    def _build_memory_activity() -> list[tuple[str, str]]:
+        now = time.monotonic()
+        mem_rows = [
+            r for r in _rows(now)
+            if not r.long_lived and r.status == RUNNING and r.kind in ("memory", "recall")
+        ]
+        if not mem_rows:
+            return []
+        parts: list[tuple[str, str]] = []
+        for idx, r in enumerate(mem_rows):
+            if idx:
+                parts.append(("", "\n"))
+            label = r.activity or r.title or ("檢索相關記憶" if r.kind == "recall" else "記憶處理中")
+            elapsed = f" ({int(r.elapsed_s)}s)" if r.elapsed_s >= 1.0 else ""
+            parts.append(("class:dim", f"  ◦ {label}{elapsed}"))
+        return parts
+
     def attach_ui_callbacks() -> None:
         if screen is None:
             renderer.status_fn = _build_status
             return
         screen.status_fn = _build_status
+        screen.memory_activity_fn = _build_memory_activity
         screen.activity_digest_fn = lambda: compute_activity_digest(
             _rows(),
             app.agent.services.jobs.live_count(),
@@ -523,10 +560,10 @@ async def setup_interactive_ui(
         screen.task_fn = task_cache.build_lines
         screen.task_collapse_due_fn = task_cache.collapse_due
         unsub_ui_listeners.append(
-            app.agent.services.agent_registry.add_listener(lambda: screen.mark_dirty("footer", "status"))
+            app.agent.services.agent_registry.add_listener(_on_activity_change)
         )
         unsub_ui_listeners.append(
-            app.agent.services.jobs.add_listener(lambda: screen.mark_dirty("footer", "status"))
+            app.agent.services.jobs.add_listener(_on_activity_change)
         )
         if app.agent.services.tasks is not None:
             unsub_ui_listeners.append(app.agent.services.tasks.add_listener(task_cache.invalidate))
@@ -632,7 +669,7 @@ async def run_prompt_turn(
             interrupted = True
             handle_interrupt_dequeue(router, screen)
     warn_trace_failure(agent.scope.session, console)
-    if refresh_project(app):
+    if await refresh_project_async(app):
         console.print(Text("· 專案說明檔或 Skill 有變動，已重新載入", style="dim"))
     return interrupted
 

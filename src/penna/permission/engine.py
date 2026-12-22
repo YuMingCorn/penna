@@ -38,6 +38,11 @@ from penna.context.memory.store import (
 )
 from penna.context.project import guard_root, user_home
 from penna.context.settings import add_local_allow, settings_files
+from penna.permission.bash_lex import FINE_SPLIT as _FINE_SPLIT
+from penna.permission.bash_lex import Prose as _Prose
+from penna.permission.bash_lex import UnclosedQuote as _UnclosedQuote
+from penna.permission.bash_lex import inspect_heredocs as _inspect_heredocs
+from penna.permission.bash_lex import lex_shell as _lex
 from penna.permission.bash_policy import ASSIGNMENT_RE as _ASSIGNMENT
 from penna.permission.bash_policy import (
     INPUT_REDIRECT_PREFIX,
@@ -462,7 +467,6 @@ def _spec_matches_under(spec: str, path: PurePath, resolved_workdir: Path,
     return bool(rx.match(rel) or rx.match(rel + "/"))
 
 
-_FINE_SPLIT = re.compile(r"\|\||&&|\|&|\$\(|<\(|>\(|[;|&\n\r`(){}]")
 _LAUNCHERS = {"command", "time", "nohup", "exec", "builtin", "nice", "env", "setsid", "stdbuf"}
 _SHELL_KEYWORDS = {"if", "then", "else", "elif", "fi", "do", "done", "while", "until", "for", "!", "in"}
 _POSIX_SHELLS = {"bash", "sh", "zsh", "dash", "ksh", "fish"}
@@ -491,10 +495,6 @@ def _fragment_tokenizations(fragment: str) -> list[Sequence[str]]:
 
 
 _STDIN_REDIRECT = re.compile(r"^\d*<")
-_HEREDOC_DELIM_QUOTED = re.compile(
-    r"""(?:'([A-Za-z_][A-Za-z0-9_]*)'|"([A-Za-z_][A-Za-z0-9_]*)"|\\([A-Za-z_][A-Za-z0-9_]*))(?=$|[\s;|&()<>#])"""
-)
-_HEREDOC_DELIM_UNQUOTED = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)(?=$|[\s;|&()<>#])")
 _HEREDOC_UNSAFE_COMMANDS = _POSIX_SHELLS | _OPAQUE_HEADS | _COMMAND_RUNNERS | {"source", "ssh", "busybox"}
 
 
@@ -537,153 +537,6 @@ def _header_invokes_unsafe_command(line: str) -> bool:
                 if any(_command_name(w.lstrip("\\")) in _HEREDOC_UNSAFE_COMMANDS for w in rest[1:]):
                     return True
     return False
-
-
-def _scan_heredoc_line(
-    line: str,
-    in_single: bool,
-    in_double: bool,
-    in_backtick: bool,
-    paren_stack: list[str],
-) -> tuple[list[tuple[str, bool, bool]], bool, bool, bool, bool, bool]:
-    heredocs: list[tuple[str, bool, bool]] = []
-    unsafe_syntax = False
-    escaped = False
-    i, n = 0, len(line)
-    while i < n:
-        c = line[i]
-        if escaped:
-            escaped = False
-            i += 1
-            continue
-        if in_single:
-            if c == "'":
-                in_single = False
-            i += 1
-            continue
-        if in_double:
-            if c == "\\":
-                escaped = True
-            elif c == '"':
-                in_double = False
-            i += 1
-            continue
-        if c == "\\":
-            escaped = True
-            i += 1
-            continue
-        if c == "'":
-            in_single = True
-            i += 1
-            continue
-        if c == '"':
-            in_double = True
-            i += 1
-            continue
-        if c == "`":
-            in_backtick = not in_backtick
-            i += 1
-            continue
-        if c == "$" and i + 2 < n and line[i + 1:i + 3] == "((":
-            paren_stack.append("arith")
-            i += 3
-            continue
-        if c == "$" and i + 1 < n and line[i + 1] == "(":
-            paren_stack.append("cmd")
-            i += 2
-            continue
-        if c == "(" and i + 1 < n and line[i + 1] == "(" and "arith" not in paren_stack:
-            paren_stack.append("arith")
-            i += 2
-            continue
-        if c == "(" and paren_stack:
-            paren_stack.append("paren")
-            i += 1
-            continue
-        if c == ")" and paren_stack:
-            if paren_stack[-1] == "arith" and i + 1 < n and line[i + 1] == ")":
-                paren_stack.pop()
-                i += 2
-                continue
-            if paren_stack[-1] in ("cmd", "paren"):
-                paren_stack.pop()
-            i += 1
-            continue
-        if c == "#" and (i == 0 or line[i - 1] in " \t;|&()<>"):
-            break
-        if c == "<" and i + 1 < n and line[i + 1] == "<":
-            if i + 2 < n and line[i + 2] == "<":
-                i += 3
-                continue
-            if "arith" in paren_stack:
-                i += 2
-                continue
-            if "cmd" in paren_stack or in_backtick:
-                unsafe_syntax = True
-            j = i + 2
-            strip_tabs = j < n and line[j] == "-"
-            if strip_tabs:
-                j += 1
-            while j < n and line[j] in " \t":
-                j += 1
-            if m := _HEREDOC_DELIM_QUOTED.match(line, j):
-                delim = m.group(1) or m.group(2) or m.group(3)
-                heredocs.append((delim, strip_tabs, True))
-                i = m.end()
-            elif m := _HEREDOC_DELIM_UNQUOTED.match(line, j):
-                heredocs.append((m.group(1), strip_tabs, False))
-                i = m.end()
-            else:
-                unsafe_syntax = True
-                i = j
-            continue
-        i += 1
-    return heredocs, unsafe_syntax, in_single, in_double, escaped, in_backtick
-
-
-def _inspect_heredocs(command: str) -> tuple[str | None, bool]:
-    """Strip bodies of safe quoted heredocs; return (cleaned_or_None, unterminated)."""
-    if "<<" not in command:
-        return None, False
-    lines = command.replace("\r\n", "\n").split("\n")
-    kept: list[str] = []
-    pending: list[tuple[str, bool]] = []
-    logical_parts: list[str] = []
-    found_heredoc = False
-    safe_to_strip = True
-    in_single = in_double = in_backtick = False
-    paren_stack: list[str] = []
-    for line in lines:
-        if pending:
-            delim, strip_tabs = pending[0]
-            candidate = line.lstrip("\t") if strip_tabs else line
-            if candidate == delim:
-                pending.pop(0)
-            continue
-        heredocs, unsafe_syntax, in_single, in_double, line_continued, in_backtick = _scan_heredoc_line(
-            line, in_single, in_double, in_backtick, paren_stack
-        )
-        kept.append(line)
-        logical_parts.append(line[:-1] if line_continued else line)
-        logical_line = "".join(logical_parts)
-        if not line_continued:
-            logical_parts.clear()
-        if not heredocs:
-            if unsafe_syntax:
-                safe_to_strip = False
-            continue
-        found_heredoc = True
-        if (unsafe_syntax or in_single or in_double or line_continued
-                or logical_line.rstrip().endswith(("|", "|&"))
-                or not all(is_quoted for _, _, is_quoted in heredocs)
-                or _header_invokes_unsafe_command(logical_line)):
-            safe_to_strip = False
-        pending.extend((delim, strip_tabs) for delim, strip_tabs, _ in heredocs)
-    if pending:
-        return None, True
-    if not found_heredoc or not safe_to_strip:
-        return None, False
-    return "\n".join(kept), False
 
 
 class CommandViews(NamedTuple):
@@ -774,7 +627,7 @@ def _match_views(command: str, depth: int, finds: bool) -> CommandViews:
     source = command
     opaque = False
     if depth == 0:
-        cleaned, unterminated = _inspect_heredocs(command)
+        cleaned, unterminated = _inspect_heredocs(command, is_unsafe_header=_header_invokes_unsafe_command)
         if unterminated:
             opaque = True
         elif cleaned is not None:
@@ -794,183 +647,6 @@ def _match_views(command: str, depth: int, finds: bool) -> CommandViews:
         views += found
         opaque = opaque or hidden
     return CommandViews(tuple(dict.fromkeys(views)), opaque)
-
-
-# ---- Read、Edit、Write 的 deny 規則要看的指令段落（Q17）-----------------------------------------------------------
-# 和 _match_views 的差別：Bash 規則寧可多比對（引號裡的文字也當成指令掃），檔案規則寧可少擋（引號裡的 > 與 ( 是字串）。
-_LEX_SPECIAL = re.compile(r"""[\\'"<>$|&;\n\r`(){}]""")
-_DOUBLE_QUOTE_SPECIAL = re.compile(r'[\\"$`]')
-_BODY_SPECIAL = re.compile(r"[\\$`]")
-_HEREDOC_MARK = re.compile(r"""<<(-?)[ \t]*(?:'([^'\n]*)'|"([^"\n]*)"|(\\)?([A-Za-z_][A-Za-z0-9_]*))""")
-
-
-class _UnclosedQuote(Exception):
-    """雙引號沒有收尾，看不出哪裡是字串。呼叫端退回不看引號的寬切法。"""
-
-
-class _Prose(str):
-    """沒有引號的 heredoc 內文的一行。內文是資料，所以只看它像不像檔案指令（cat .env），不看 > 與 <：->、2>1 是文字。"""
-
-
-def _lex(text: str, i: int, out: list[str], nested: bool, in_backtick: bool = False) -> int:
-    """從 text[i] 往後掃，只在引號外的運算子（同 _FINE_SPLIT）切開，每一段放進 out；段落保留引號原樣。
-    - 單引號裡的一切都是字串。雙引號裡的 $( ) 與反引號照樣會執行，所以它們的內容也切成段落放進 out，段落本身只留空殼。
-    - heredoc 內文：引號形式（<<'EOF'）整段是資料；沒有引號的形式只有 $( ) 與反引號會執行；開頭是 bash、sh 這類殼層時，內文就是指令；
-      $( ) 或反引號裡沒有引號的 heredoc 內文，每一行再當成指令看一次，但只看檔案指令、不看重新導向（_Prose）。
-    - 單引號沒有收尾時，當成普通字元，後面的指令照樣掃；雙引號沒有收尾時丟 _UnclosedQuote（往下掃會一層層重掃，時間隨巢狀層數倍增）。
-    nested=True 時，掃到與開頭 $( 配對的 ) 就停。in_backtick=True 表示 text 是反引號裡面的內容。回傳停下來的位置。"""
-    buf: list[str] = []
-    depth = 0                                      # nested 時，已經開了幾個 (
-    pending: list[tuple[str, bool, bool]] = []     # 等著讀內文的 heredoc：(結束字串, <<- 嗎, 有引號嗎)
-    opened: list[bool] = []                        # 最外層才用：還沒關的括號，True 是 $( ) 這類會執行內容的
-    line_start = i
-    n = len(text)
-
-    def flush() -> None:
-        fragment = "".join(buf).strip()
-        buf.clear()
-        if fragment:
-            out.append(fragment)
-
-    while i < n:
-        hit = _LEX_SPECIAL.search(text, i)
-        if hit is None:
-            buf.append(text[i:])
-            break
-        buf.append(text[i:hit.start()])
-        i = hit.start()
-        c = text[i]
-        if c == "\\":
-            buf.append(text[i:i + 2])
-            i += 2
-        elif c == "'" and (end := text.find("'", i + 1)) >= 0:
-            buf.append(text[i:end + 1])
-            i = end + 1
-        elif c == '"':
-            piece, i = _double_quoted(text, i, out)
-            buf.append(piece)
-        elif text.startswith("<<<", i) and not text.startswith("<<<(", i):
-            buf.append("<<<")
-            i += 3
-        elif text.startswith("<<", i) and (mark := _HEREDOC_MARK.match(text, i)) is not None:
-            delimiter = next(g for g in (mark[2], mark[3], mark[5]) if g is not None)
-            pending.append((delimiter, bool(mark[1]), mark[5] is None or bool(mark[4])))
-            buf.append(mark[0])
-            i = mark.end()
-        elif text.startswith(">|", i):                        # >| 是蓋過 noclobber 的重新導向，不是管線：> 與 | 不能切開
-            buf.append(">|")
-            i += 2
-        elif c == "\n" and pending:
-            flush()
-            header = text[line_start:i]
-            # 標頭結尾的 | 把內文接給下一行的指令（cat <<EOF | 之後下一行是 bash）：看不出接給誰，內文當成指令
-            runs_commands = _header_invokes_unsafe_command(header) or header.rstrip().endswith(("|", "|&"))
-            in_substitution = nested or in_backtick or any(opened)
-            i = _skip_heredoc_bodies(text, i + 1, pending, runs_commands, in_substitution, out)
-            pending.clear()
-            line_start = i
-        elif (op := _FINE_SPLIT.match(text, i)) is None:      # 不是運算子的 < > $ 或沒有收尾的單引號
-            buf.append(c)
-            i += 1
-        else:
-            if nested and op[0] == ")":
-                if depth == 0:
-                    flush()
-                    return op.end()
-                depth -= 1
-            elif nested and op[0] in ("(", "$(", "<(", ">("):
-                depth += 1
-            elif not nested and op[0] in ("(", "$(", "<(", ">("):
-                opened.append(op[0] != "(")
-            elif not nested and op[0] == ")" and opened:
-                opened.pop()
-            elif op[0] == "`":
-                in_backtick = not in_backtick
-            flush()
-            i = op.end()
-            if op[0] == "\n":
-                line_start = i
-    flush()
-    return n
-
-
-def _double_quoted(text: str, start: int, out: list[str]) -> tuple[str, int]:
-    """text[start] 是 "。回傳 (這個字串的原文，$( ) 與反引號換成空殼；字串之後的位置)。
-    $( ) 與反引號裡的指令放進 out。沒有收尾的引號丟 _UnclosedQuote。"""
-    parts = ['"']
-    found: list[str] = []
-    i, n = start + 1, len(text)
-    while i < n:
-        hit = _DOUBLE_QUOTE_SPECIAL.search(text, i)
-        if hit is None:
-            raise _UnclosedQuote
-        parts.append(text[i:hit.start()])
-        i = hit.start()
-        c = text[i]
-        if c == '"':
-            out.extend(found)
-            return "".join(parts) + '"', i + 1
-        if c == "\\":
-            parts.append(text[i:i + 2])
-            i += 2
-        elif text.startswith("$(", i):
-            i = _lex(text, i + 2, found, True)
-            parts.append("$()")
-        elif c == "`" and (end := text.find("`", i + 1)) >= 0:
-            _lex(text[i + 1:end], 0, found, False, True)
-            parts.append("``")
-            i = end + 1
-        else:                                                # 單獨的 $ 或沒有收尾的反引號
-            parts.append(c)
-            i += 1
-    raise _UnclosedQuote
-
-
-def _skip_heredoc_bodies(text: str, i: int, pending: list[tuple[str, bool, bool]], runs_commands: bool,
-                         in_substitution: bool, out: list[str]) -> int:
-    """text[i] 是 heredoc 內文的第一行。依序跳過每個 heredoc 到結束字串那一行，回傳之後的位置。
-    in_substitution：這個 heredoc 在 $( ) 或反引號裡（有沒有包在雙引號裡都一樣）。沒有引號的 heredoc 內文在這裡也逐行掃一次，
-    只看檔案指令（_Prose），寧可多擋；有引號的仍是資料，所以 git commit -m "$(cat <<'EOF' … EOF)" 的訊息不受影響。"""
-    n = len(text)
-    for delimiter, strip_tabs, quoted in pending:
-        start = i
-        while i < n:
-            end = n if (found := text.find("\n", i)) < 0 else found
-            line = text[i:end].rstrip("\r")
-            i = min(end + 1, n)
-            if (line.lstrip("\t") if strip_tabs else line) == delimiter:
-                break
-        if runs_commands:                                    # bash <<EOF：內文是要執行的指令
-            _lex(text[start:i], 0, out, False)
-        elif not quoted:                                     # 沒有引號：內文是資料，只有 $( ) 與反引號會執行
-            _body_substitutions(text[start:i], out)
-            if in_substitution:
-                out.extend(_prose_lines(text[start:i]))
-    return i
-
-
-def _prose_lines(body: str) -> list[_Prose]:
-    fragments: list[str] = []
-    try:
-        _lex(body, 0, fragments, False)
-    except (RecursionError, _UnclosedQuote):     # 內文裡有落單的雙引號：退回不看引號的切法
-        fragments = [f for f in (part.strip() for part in _FINE_SPLIT.split(body)) if f]
-    return [_Prose(f) for f in fragments]
-
-
-def _body_substitutions(body: str, out: list[str]) -> None:
-    i = 0
-    while (hit := _BODY_SPECIAL.search(body, i)) is not None:
-        i = hit.start()
-        if body[i] == "\\":
-            i += 2
-        elif body.startswith("$(", i):
-            i = _lex(body, i + 2, out, True)
-        elif body[i] == "`" and (end := body.find("`", i + 1)) >= 0:
-            _lex(body[i + 1:end], 0, out, False, True)
-            i = end + 1
-        else:
-            i += 1
 
 
 def _shell_c_strings(fragment: str) -> list[str]:
@@ -1003,7 +679,7 @@ def _file_deny_views_uncached(command: str, depth: int) -> tuple[tuple[str, bool
     finds = bool(_FIND_WORD.search(_bare(command)))
     fragments: list[str] = []
     try:
-        _lex(command.replace("\r\n", "\n"), 0, fragments, False)
+        _lex(command.replace("\r\n", "\n"), 0, fragments, False, is_unsafe_header=_header_invokes_unsafe_command)
     except (RecursionError, _UnclosedQuote):     # 巢狀幾百層、或雙引號沒有收尾：退回不看引號的切法，寧可多擋
         fragments = [f for f in (part.strip() for part in _FINE_SPLIT.split(command.replace(">|", ">"))) if f]
     views: dict[tuple[str, bool], None] = {}
@@ -1137,6 +813,20 @@ class PermissionEngine:
     _classifier_failures: int = field(default=0, repr=False)
     _classifier_paused_until: float = field(default=0.0, repr=False)
     _clock: "Callable[[], float]" = field(default=time.monotonic, repr=False)
+    _guard_root_cache: dict[tuple[str, str], Path] = field(default_factory=dict, init=False, repr=False, compare=False)
+
+    def _guard_root_resolved(self, at: CheckScope) -> Path:
+        resolved_workdir = at.resolved(at.workdir)
+        home = user_home()
+        key = (str(resolved_workdir), "" if home is None else str(at.resolved(home)))
+        hit = self._guard_root_cache.get(key)
+        if hit is not None:
+            return hit
+        root = at.resolved(guard_root(resolved_workdir, home=home))
+        if len(self._guard_root_cache) >= 64:
+            self._guard_root_cache.clear()
+        self._guard_root_cache[key] = root
+        return root
 
     def is_hard_sandbox(self) -> bool:
         """Return True iff verified hard OS isolation (bwrap/seatbelt/docker/wsl) is active."""
@@ -1191,12 +881,67 @@ class PermissionEngine:
         rules = [r for r in self.deny if self._rule_applies(r, READ_PROBE)]
         if not rules:
             return None
+        if any(r.spec is None for r in rules):
+            return lambda _path: True
         resolved_workdir = at.resolved(at.workdir)
+        abs_rules: list[tuple[re.Pattern[str], tuple[str, re.Pattern[str]] | None]] = []
+        home_rules: list[re.Pattern[str]] = []
+        rel_rules: list[re.Pattern[str]] = []
+        resolved_home: Path | None = None
+        home_checked = False
+        for r in rules:
+            spec = r.spec
+            if spec is None:
+                continue
+            if spec.startswith("//"):
+                pat = spec[2:].lstrip("/")
+                m = _DRIVE_PAT.match(pat)
+                drive_pair = (m.group(1).lower(), _glob_to_regex(m.group(2))) if m else None
+                abs_rules.append((_glob_to_regex(pat), drive_pair))
+            elif spec.startswith("~/"):
+                if not home_checked:
+                    home = user_home()
+                    resolved_home = at.resolved(home) if home is not None else None
+                    home_checked = True
+                if resolved_home is not None:
+                    home_rules.append(_glob_to_regex(spec[2:]))
+            else:
+                pat = spec.lstrip("/").removeprefix("./")
+                if "/" not in pat:
+                    pat = "**/" + pat
+                rel_rules.append(_glob_to_regex(pat))
+        if not abs_rules and not home_rules and not rel_rules:
+            return None
 
         def denied(path: Path) -> bool:
             target = canonical_target(path)
-            return any(r.spec is None or _spec_matches_under(r.spec, target, resolved_workdir, at.resolved)
-                       for r in rules)
+            if rel_rules:
+                rel = _relative_posix(target, resolved_workdir)
+                if rel is not None:
+                    rel_slash = rel + "/"
+                    for rx in rel_rules:
+                        if rx.match(rel) or rx.match(rel_slash):
+                            return True
+            if home_rules and resolved_home is not None:
+                hrel = _relative_posix(target, resolved_home)
+                if hrel is not None:
+                    hrel_slash = hrel + "/"
+                    for rx in home_rules:
+                        if rx.match(hrel) or rx.match(hrel_slash):
+                            return True
+            if abs_rules:
+                drive, arel = _strip_anchor(target)
+                arel_slash = arel + "/"
+                for plain_rx, drive_pair in abs_rules:
+                    if drive and drive_pair is not None:
+                        if drive != drive_pair[0]:
+                            continue
+                        rx = drive_pair[1]
+                    else:
+                        rx = plain_rx
+                    if rx.match(arel) or rx.match(arel_slash):
+                        return True
+            return False
 
         return denied
 
@@ -1309,7 +1054,7 @@ class PermissionEngine:
             return _protected_parts([_norm_part(p) for p in path.relative_to(resolved_workdir).parts])
         except ValueError:
             pass
-        root = at.resolved(guard_root(at.workdir))
+        root = self._guard_root_resolved(at)
         if root != resolved_workdir:
             try:
                 return _protected_parts([_norm_part(p) for p in path.relative_to(root).parts])
@@ -1600,7 +1345,7 @@ class PermissionEngine:
         from penna.model.classifier import ClassifierFacts
 
         cwd = at.resolved(at.workdir)
-        workspace_root = at.resolved(guard_root(at.workdir))
+        workspace_root = self._guard_root_resolved(at)
         inside_workspace: bool | None
         if tool.kind == "read" or self._has_write_target(at, tool, args):
             target = self._target(at, tool, args)
@@ -1799,9 +1544,14 @@ class PermissionEngine:
 
 
 
-def _system_dirs(at: CheckScope) -> list[Path]:
-    roots = [env_raw("SystemRoot"), *_SYSTEM_DIRS]
-    return [at.resolved(Path(d)) for d in dict.fromkeys(roots) if d and Path(d).is_absolute()]
+@lru_cache(maxsize=4)
+def _resolved_system_dirs(system_root: str) -> tuple[Path, ...]:
+    roots = [system_root, *_SYSTEM_DIRS]
+    return tuple(Path(d).resolve() for d in dict.fromkeys(roots) if d and Path(d).is_absolute())
+
+
+def _system_dirs(at: CheckScope) -> tuple[Path, ...]:
+    return _resolved_system_dirs(env_raw("SystemRoot"))
 
 
 def _shell_write_path(at: CheckScope, word: str, workdir: Path) -> Path | None:

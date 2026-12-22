@@ -22,7 +22,7 @@ from penna.runtime.agent.agent import (
     BackgroundPermissionDecision,
     BackgroundPermissionRequest,
 )
-from penna.runtime.core.loop import PermissionResult, install_hook_runners, query
+from penna.runtime.core.loop import PermissionResult, query
 from penna.utils import events as ev
 
 ACP_PROTOCOL_VERSION = 1
@@ -692,7 +692,6 @@ class AcpServer:
     async def _handle_session_new(self, params: dict[str, Any]) -> dict[str, Any]:
         workdir = _resolve_session_workdir(params, self._default_workdir)
         agent = self._agent_factory(workdir, None)
-        install_hook_runners(agent)
         await agent.begin_session("startup")
         await self._start_mcp(agent)
         state = self._register_session(workdir, agent)
@@ -711,7 +710,6 @@ class AcpServer:
                 raise JsonRpcError(SESSION_NOT_FOUND, str(exc)) from exc
             except ValueError as exc:
                 raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
-            install_hook_runners(agent)
             await agent.begin_session("resume")
             await self._start_mcp(agent)
             state = self._register_session(workdir, agent)

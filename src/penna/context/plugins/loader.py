@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal
 
@@ -143,11 +144,13 @@ def _check_manifest_declared_paths(pack_root: Path, prefix: str, manifest: dict[
 def _read_contained_json_dict(
     pack_root: Path,
     candidate: Path,
+    *,
+    resolved_root: Path | None = None,
 ) -> tuple[dict[str, Any] | None, Literal["ok", "missing", "containment", "error"], str | None]:
     try:
-        resolved_root = pack_root.resolve(strict=True)
+        root_resolved = resolved_root if resolved_root is not None else pack_root.resolve(strict=True)
         logical_cand = candidate.resolve(strict=False)
-        lexically_outside = not logical_cand.is_relative_to(resolved_root)
+        lexically_outside = not logical_cand.is_relative_to(root_resolved)
     except (OSError, RuntimeError, ValueError):
         lexically_outside = True
     if lexically_outside:
@@ -192,7 +195,7 @@ def _extract_exec_surface_config(
             severity="error",
         ))
     elif os.path.lexists(default_file):
-        parsed, status, err = _read_contained_json_dict(pack_root, default_file)
+        parsed, status, err = _read_contained_json_dict(pack_root, default_file, resolved_root=pack_root)
         if status == "containment":
             notices.append(PluginNotice(
                 code="security:containment",
@@ -255,7 +258,7 @@ def _extract_exec_surface_config(
             raw_ref = manifest_val.strip()
             if raw_ref:
                 cand = Path(raw_ref) if Path(raw_ref).is_absolute() else (pack_root / raw_ref)
-                parsed, status, err = _read_contained_json_dict(pack_root, cand)
+                parsed, status, err = _read_contained_json_dict(pack_root, cand, resolved_root=pack_root)
                 if status == "containment":
                     notices.append(PluginNotice(
                         code="security:containment",
@@ -370,6 +373,12 @@ def _scan_skill_siblings(
     """Validate sibling files in a skill folder for containment and collect companion scripts without executing them."""
     scripts: list[Path] = []
     scripts_dir = skill_dir / "scripts"
+    scripts_dir_resolved: Path | None = None
+    if scripts_dir.is_dir():
+        try:
+            scripts_dir_resolved = scripts_dir.resolve(strict=True)
+        except OSError:
+            scripts_dir_resolved = None
     for dirpath, dirnames, filenames in os.walk(skill_dir, followlinks=False):
         current = Path(dirpath)
         kept_dirs: list[str] = []
@@ -406,11 +415,8 @@ def _scan_skill_siblings(
                     severity="error",
                 ))
                 continue
-            try:
-                if scripts_dir.is_dir() and resolved.is_relative_to(scripts_dir.resolve(strict=True)):
-                    scripts.append(resolved)
-            except OSError:
-                pass
+            if scripts_dir_resolved is not None and resolved.is_relative_to(scripts_dir_resolved):
+                scripts.append(resolved)
     return tuple(scripts)
 
 
@@ -817,7 +823,7 @@ def _load_pack_agents(
             description=desc,
             prompt=strip_frontmatter(raw_text).strip(),
             path=resolved_md,
-            pack_root=pack_root.resolve(),
+            pack_root=pack_root,
             tools=tools or None,
             disallowed_tools=_tool_list(meta.get("disallowedTools", "")),
             model=meta.get("model", "").strip(),
@@ -840,26 +846,29 @@ def load_plugin_pack(
     removable: bool = False,
     scope: PluginScope = "user",
     exec_approved: bool = False,
+    exec_approved_fn: Callable[[str], bool] | None = None,
+    resolved_root: Path | None = None,
 ) -> tuple[PluginPack | None, list[PluginNotice]]:
     """Load a single Plugin Pack directory with strict containment and trust-gated hooks/MCP."""
     notices: list[PluginNotice] = []
-    if not pack_root.is_dir():
-        notices.append(PluginNotice(
-            code="warning", path=pack_root,
-            message=f"Skipped plugin path {pack_root}: directory does not exist.",
-            severity="warning",
-        ))
-        return None, notices
+    if resolved_root is None:
+        if not pack_root.is_dir():
+            notices.append(PluginNotice(
+                code="warning", path=pack_root,
+                message=f"Skipped plugin path {pack_root}: directory does not exist.",
+                severity="warning",
+            ))
+            return None, notices
 
-    try:
-        resolved_root = pack_root.resolve(strict=True)
-    except (OSError, RuntimeError) as exc:
-        notices.append(PluginNotice(
-            code="error", path=pack_root,
-            message=f"Could not resolve plugin root {pack_root}: {exc}",
-            severity="error",
-        ))
-        return None, notices
+        try:
+            resolved_root = pack_root.resolve(strict=True)
+        except (OSError, RuntimeError) as exc:
+            notices.append(PluginNotice(
+                code="error", path=pack_root,
+                message=f"Could not resolve plugin root {pack_root}: {exc}",
+                severity="error",
+            ))
+            return None, notices
 
     manifest, manifest_path, manifest_notices = load_manifest(resolved_root)
     notices.extend(manifest_notices)
@@ -904,9 +913,11 @@ def load_plugin_pack(
             severity="error",
         ))
 
+    # Never pre-approve by folder name / plugin_id; invoke callback only with validated manifest prefix.
+    is_exec_approved = exec_approved or (exec_approved_fn(prefix) if exec_approved_fn is not None else False)
     notices.extend(_check_manifest_declared_paths(resolved_root, prefix, manifest))
     exec_notices, has_hooks, has_mcp, hooks_cfg, mcp_cfg = _detect_executable_surfaces(
-        resolved_root, prefix, manifest, approved=exec_approved
+        resolved_root, prefix, manifest, approved=is_exec_approved
     )
     notices.extend(exec_notices)
     skills = _load_pack_skills(resolved_root, prefix, notices, manifest=manifest)
@@ -938,9 +949,9 @@ def load_plugin_pack(
         notices=tuple(notices),
         has_hooks=has_hooks,
         has_mcp=has_mcp,
-        hooks_approved=has_hooks and exec_approved,
-        mcp_approved=has_mcp and exec_approved,
-        hooks_config=hooks_cfg if (has_hooks and exec_approved) else {},
-        mcp_servers=mcp_cfg if (has_mcp and exec_approved) else {},
+        hooks_approved=has_hooks and is_exec_approved,
+        mcp_approved=has_mcp and is_exec_approved,
+        hooks_config=hooks_cfg if (has_hooks and is_exec_approved) else {},
+        mcp_servers=mcp_cfg if (has_mcp and is_exec_approved) else {},
     )
     return pack, notices

@@ -128,6 +128,7 @@ NOTICE_TTL_S = 4.0
 FRAME_S = 1 / 30
 TICK_S = COALESCED_TICK_S
 IDLE_POLL_S = 0.5
+DIGEST_POLL_S = 0.25
 BUSY_LINGER_S = 1.0
 _DIRTY_REGIONS = ("status", "footer", "tasks", "activity", "panel", "transcript")
 SPINNER = "·◇◈◆❖"
@@ -315,44 +316,57 @@ class FullScreen:
                 interrupt_hint=INTERRUPT_HINT,
             )
 
+        self.memory_activity_fn: Callable[[], list[tuple[str, str]]] | None = None
+
+        def _render_memory_activity() -> FormattedText:
+            return FormattedText(self.memory_activity_fn() if self.memory_activity_fn is not None else [])
+
+        no_panel = Condition(lambda: self.panel is None)
         body = HSplit([
             self._output_window,
             DynamicContainer(lambda: self._panel_field[1] if self._panel_field is not None else _NO_FIELD),
             ConditionalContainer(Window(FormattedTextControl(_render_activity), height=1),
-                                 filter=Condition(lambda: self.ui.store.get().activity is not None)),
+                                 filter=no_panel & Condition(lambda: self.ui.store.get().activity is not None)),
+            ConditionalContainer(Window(FormattedTextControl(_render_memory_activity), dont_extend_height=True),
+                                 filter=no_panel & Condition(lambda: bool(_render_memory_activity()))),
             ConditionalContainer(Window(FormattedTextControl(self._task_fragments), dont_extend_height=True),
-                                 filter=Condition(lambda: bool(self._task_fragments()))),
-            Window(FormattedTextControl(self._rule_fragments), height=1, char="─", style=lambda: f"fg:{current_theme().rule}",
-                   align=WindowAlign.RIGHT),
-            ConditionalContainer(Window(FormattedTextControl(self._choice_fragments), dont_extend_height=True,
-                                        wrap_lines=True),
-                                 filter=Condition(lambda: self.question is not None and bool(self.question.choices))),
+                                 filter=no_panel & Condition(lambda: bool(self._task_fragments()))),
             ConditionalContainer(
-                caret_window(
-                    FormattedTextControl(lambda: self.form.render() if self.form is not None else []),
-                    lambda: self._panel_field[0] if self._panel_field is not None else None,
-                    dont_extend_height=True,
-                    wrap_lines=True,
-                ),
-                filter=Condition(lambda: self.form is not None),
+                HSplit([
+                    Window(FormattedTextControl(self._rule_fragments), height=1, char="─", style=lambda: f"fg:{current_theme().rule}",
+                           align=WindowAlign.RIGHT),
+                    ConditionalContainer(Window(FormattedTextControl(self._choice_fragments), dont_extend_height=True,
+                                                wrap_lines=True),
+                                         filter=Condition(lambda: self.question is not None and bool(self.question.choices))),
+                    ConditionalContainer(
+                        caret_window(
+                            FormattedTextControl(lambda: self.form.render() if self.form is not None else []),
+                            lambda: self._panel_field[0] if self._panel_field is not None else None,
+                            dont_extend_height=True,
+                            wrap_lines=True,
+                        ),
+                        filter=Condition(lambda: self.form is not None),
+                    ),
+                    ConditionalContainer(
+                        Window(FormattedTextControl(self._btw_fragments), dont_extend_height=True),
+                        filter=Condition(lambda: self.btw is not None),
+                    ),
+                    Window(WaitingControl(self), dont_extend_height=True),
+                    self.input_area,
+                    search,
+                    Window(height=1, char="─", style=lambda: f"fg:{current_theme().rule}"),
+                    ConditionalContainer(Window(self._completion_control, dont_extend_height=True),
+                                         filter=showing_completion),
+                    ConditionalContainer(Window(FormattedTextControl(self._hint_fragments), height=1),
+                                         filter=~showing_completion),
+                    ConditionalContainer(Window(FormattedTextControl(self._shortcut_fragments), dont_extend_height=True),
+                                         filter=Condition(lambda: self.show_shortcuts)),
+                    Window(FormattedTextControl(self._status_fragments), height=1),
+                    ConditionalContainer(Window(FormattedTextControl(self._footer_fragments), dont_extend_height=True),
+                                         filter=Condition(lambda: bool(self._footer_fragments()))),
+                ]),
+                filter=no_panel,
             ),
-            ConditionalContainer(
-                Window(FormattedTextControl(self._btw_fragments), dont_extend_height=True),
-                filter=Condition(lambda: self.btw is not None),
-            ),
-            Window(WaitingControl(self), dont_extend_height=True),
-            self.input_area,
-            search,
-            Window(height=1, char="─", style=lambda: f"fg:{current_theme().rule}"),
-            ConditionalContainer(Window(self._completion_control, dont_extend_height=True),
-                                 filter=showing_completion),
-            ConditionalContainer(Window(FormattedTextControl(self._hint_fragments), height=1),
-                                 filter=~showing_completion),
-            ConditionalContainer(Window(FormattedTextControl(self._shortcut_fragments), dont_extend_height=True),
-                                 filter=Condition(lambda: self.show_shortcuts)),
-            Window(FormattedTextControl(self._status_fragments), height=1),
-            ConditionalContainer(Window(FormattedTextControl(self._footer_fragments), dont_extend_height=True),
-                                 filter=Condition(lambda: bool(self._footer_fragments()))),
         ])
         self.app = Application(layout=Layout(body, focused_element=self.input_area), key_bindings=build_key_bindings(self),
                                full_screen=True, mouse_support=Condition(lambda: self._mouse_enabled), input=input,
@@ -838,6 +852,7 @@ class FullScreen:
         busy = False
         last_footer_sec = int(self.clock())
         last_spin_at = self.clock()
+        last_digest_at = -1e9
         while True:
             spec = self.spinner_spec
             animate_spinner = (
@@ -880,27 +895,9 @@ class FullScreen:
                 else:
                     last_spin_at = now
 
-                digest_changed = False
-                if self.activity_digest_fn is not None:
-                    digest = self.activity_digest_fn()
-                    if digest != self._last_activity_digest:
-                        self._last_activity_digest = digest
-                        digest_changed = True
-
-                dock_now = self.footer_fn is not None and self._footer_visible_rows > 0
-                if digest_changed:
-                    self.mark_dirty("footer", "status")
-                    last_footer_sec = sec
-                elif dock_now:
-                    exp = self.footer_next_expiry_fn() if self.footer_next_expiry_fn is not None else None
-                    if exp is not None and now >= exp:
-                        self.mark_dirty("footer", "status")
-                        last_footer_sec = sec
-                    elif sec != last_footer_sec:
-                        last_footer_sec = sec
-                        self.mark_dirty("footer")
-                else:
-                    last_footer_sec = sec
+                last_footer_sec, last_digest_at = self._poll_activity_and_dock(
+                    now, sec, last_footer_sec, last_digest_at
+                )
 
                 if self.task_collapse_due_fn is not None:
                     due = self.task_collapse_due_fn()
@@ -918,6 +915,35 @@ class FullScreen:
                     self._request_frame()
             except Exception:
                 pass
+
+    def _poll_activity_and_dock(
+        self, now: float, sec: int, last_footer_sec: int, last_digest_at: float
+    ) -> tuple[int, float]:
+        digest_changed = False
+        if self.activity_digest_fn is not None and (
+            now < last_digest_at or now - last_digest_at >= DIGEST_POLL_S
+        ):
+            last_digest_at = now
+            digest = self.activity_digest_fn()
+            if digest != self._last_activity_digest:
+                self._last_activity_digest = digest
+                digest_changed = True
+
+        dock_now = self.footer_fn is not None and self._footer_visible_rows > 0
+        if digest_changed:
+            self.mark_dirty("footer", "status")
+            last_footer_sec = sec
+        elif dock_now:
+            exp = self.footer_next_expiry_fn() if self.footer_next_expiry_fn is not None else None
+            if exp is not None and now >= exp:
+                self.mark_dirty("footer", "status")
+                last_footer_sec = sec
+            elif sec != last_footer_sec:
+                last_footer_sec = sec
+                self.mark_dirty("footer")
+        else:
+            last_footer_sec = sec
+        return last_footer_sec, last_digest_at
 
     def _refresh_status(self, force: bool = False) -> None:
         if self._status_fn is None:
@@ -1061,27 +1087,40 @@ class FullScreen:
         )
 
     def _rule_fragments(self) -> Fragments:
+        at_bottom = self.transcript.at_bottom()
+        state = self.ui.store.get()
         return rule_fragments(
             width=self.transcript.width,
-            at_bottom=self.transcript.at_bottom(),
-            position=self.transcript.position(),
-            pending_approvals=self.ui.store.get().pending_approvals,
-            unseen_output=self.ui.store.get().unseen_output,
+            at_bottom=at_bottom,
+            position=(0, 0) if at_bottom else self.transcript.position(),
+            pending_approvals=state.pending_approvals,
+            unseen_output=state.unseen_output,
             tally=history_tally(self.input_area.buffer),
         )
 
     def _hint_fragments(self) -> Fragments:
         """輸入框下方那一行：有通知時顯示通知，否則顯示目前焦點能用的按鍵。"""
+        focus = self.focus()
+        empty_input = not self.input_area.text
+        in_footer = self._footer_sel is not None
+        has_status = self._status_fn is not None
         selectable_count: int | None = None
-        if self.footer_selectable_fn is not None:
+        if (
+            self.footer_selectable_fn is not None
+            and not self.notice
+            and not (self.starting_up and not has_status and not in_footer)
+            and not in_footer
+            and focus == Focus.COMPOSER
+            and empty_input
+        ):
             selectable_count = len(self._footer_selectable())
         return hint_fragments(
             notice=self.notice,
             starting_up=self.starting_up,
-            has_status=self._status_fn is not None,
-            in_footer=self._footer_sel is not None,
-            focus=self.focus(),
-            empty_input=not self.input_area.text,
+            has_status=has_status,
+            in_footer=in_footer,
+            focus=focus,
+            empty_input=empty_input,
             footer_visible_rows=self._footer_visible_rows,
             footer_selectable_rows=selectable_count,
         )

@@ -15,13 +15,15 @@ from __future__ import annotations
 import asyncio
 import itertools
 import json
+import os
 import re
 import time
+import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path, PurePosixPath
-from typing import Any, Literal, cast
+from typing import Any, Literal
 
 from penna.config.defaults import float_constant, int_constant
 from penna.context.compact import estimate_tokens
@@ -57,6 +59,7 @@ from penna.model.pool import ModelPool, NoModelConfiguredError
 from penna.utils import events as ev
 from penna.utils.file_lock import file_lock
 from penna.utils.json_text import loads_untrusted
+from penna.utils.temp_files import write_atomic
 
 ExtractionBoundary = Literal["turn_batch", "pre_compact", "session_end"]
 MemoryKind = Literal["user", "feedback", "project", "reference"]
@@ -798,6 +801,222 @@ def _resolve_memory_timeout_s(model: object, explicit_timeout_s: float | None = 
     return base
 
 
+def _snapshot_topic_files(store: FileMemoryStore) -> tuple[dict[str, str], dict[str, str]]:
+    """Read SHA-256 digests and contents of existing project topics off the event loop."""
+    pre_hashes: dict[str, str] = {}
+    existing_texts: dict[str, str] = {}
+    for rel, md in iter_topic_files(store):
+        key = rel.lower()
+        try:
+            pre_hashes[key] = file_sha256(md)
+            existing_texts[key] = md.read_text(encoding="utf-8-sig", errors="replace")
+        except OSError:
+            continue
+    return pre_hashes, existing_texts
+
+
+def _write_candidate_sync(
+    store: FileMemoryStore,
+    filename: str,
+    content: str,
+    *,
+    expected: str | None,
+    reject_existing: bool,
+    today: str | None = None,
+) -> Literal["written", "conflict", "unsafe", "error"]:
+    if reject_existing and (store.root / filename).is_file():
+        return "conflict"
+    try:
+        write_memory_checked(
+            store,
+            filename,
+            content,
+            expected_sha256=expected,
+            reject_injection=True,
+            today=today,
+            patch_index=True,
+        )
+    except MemoryConflictError:
+        return "conflict"
+    except MemorySafetyError:
+        return "unsafe"
+    except (PathTraversalError, ValueError, OSError):
+        return "error"
+    return "written"
+
+
+def _apply_consolidation_ops(
+    store: FileMemoryStore,
+    data: dict[str, object],
+    pre_hashes: dict[str, str],
+    rel_by_lower: dict[str, str],
+    date_iso: str,
+) -> ConsolidationResult:
+    updated: list[str] = []
+    deleted: list[str] = []
+    conflicts: list[str] = []
+    unsafe: list[str] = []
+
+    raw_updates = data.get("updates")
+    if isinstance(raw_updates, list):
+        for item in raw_updates:
+            if not isinstance(item, dict):
+                continue
+            raw_fn = str(item.get("filename") or "").strip().replace("\\", "/")
+            existing_rel = rel_by_lower.get(raw_fn.lower())
+            filename = existing_rel or sanitize_topic_filename(raw_fn)
+            if not filename:
+                continue
+            name = " ".join(str(item.get("name") or "").split()).strip()
+            desc = " ".join(str(item.get("description") or "").split()).strip()
+            kind_raw = str(item.get("type") or item.get("kind") or "project").strip().lower()
+            body = str(item.get("body") or "").strip()
+            if not name or not desc or not body or kind_raw not in MEMORY_TYPES:
+                continue
+            kind: MemoryKind = "project"
+            if kind_raw == "user":
+                kind = "user"
+            elif kind_raw == "feedback":
+                kind = "feedback"
+            elif kind_raw == "reference":
+                kind = "reference"
+            cand = MemoryCandidate(filename=filename, name=name, description=desc, kind=kind, body=body)
+            expected = pre_hashes.get(filename.lower())
+            status = _write_candidate_sync(
+                store,
+                filename,
+                format_topic_markdown(cand, today=date_iso),
+                expected=expected,
+                reject_existing=(expected is None),
+                today=date_iso,
+            )
+            if status == "written":
+                updated.append(filename)
+            elif status == "conflict":
+                conflicts.append(filename)
+            elif status == "unsafe":
+                unsafe.append(filename)
+
+    updated_lower = {u.lower() for u in updated}
+    raw_deletes = data.get("deletes")
+    if isinstance(raw_deletes, list):
+        for raw_del in raw_deletes:
+            if not isinstance(raw_del, str):
+                continue
+            key = raw_del.strip().replace("\\", "/").lower()
+            existing_rel = rel_by_lower.get(key)
+            if existing_rel is None or key in updated_lower:
+                continue
+            target_path = store.root / existing_rel
+            try:
+                if not target_path.is_file() or file_sha256(target_path) != pre_hashes.get(key):
+                    conflicts.append(existing_rel)
+                    continue
+                delete_memory(store, existing_rel)
+            except (PathTraversalError, FileNotFoundError, IsADirectoryError, ValueError, OSError):
+                continue
+            else:
+                deleted.append(existing_rel)
+
+    clean_index_dead_links(store)
+    _, _, _, remaining_orphans = index_diagnostics(store)
+    for orphan_rel in remaining_orphans:
+        patch_index_upsert(store, orphan_rel)
+
+    return ConsolidationResult(
+        updated=tuple(updated),
+        deleted=tuple(deleted),
+        skipped_conflicts=tuple(conflicts),
+        skipped_unsafe=tuple(unsafe),
+    )
+
+
+def _consolidation_lease_seconds(timeout_s: float | None = None) -> float:
+    base = float(timeout_s) if timeout_s is not None else float_constant("MEMORY_EXTRACTION_TIMEOUT_S")
+    return max(600.0, base * 2.0)
+
+
+def _consolidation_lease_path(store: FileMemoryStore, lock_path: Path) -> Path:
+    """Return the validated sidecar lease path (kept separate from byte 0 of lock_path for Windows msvcrt locking)."""
+    return validate_memory_path(lock_path.with_name(f"{lock_path.name}.lease"), store.root)
+
+
+def _read_lock_lease(lease_path: Path) -> dict[str, object]:
+    try:
+        if not lease_path.is_file():
+            return {}
+        raw = lease_path.read_text(encoding="utf-8", errors="replace").strip()
+        if not raw:
+            return {}
+        loaded = loads_untrusted(raw)
+        return loaded if isinstance(loaded, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_lock_lease(lease_path: Path, payload: dict[str, object]) -> None:
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    write_atomic(lease_path, data)
+
+
+def _clear_lock_lease(lease_path: Path) -> None:
+    try:
+        lease_path.unlink(missing_ok=True)
+    except OSError:
+        _write_lock_lease(lease_path, {})
+
+
+def _try_claim_consolidation(
+    store: FileMemoryStore,
+    lock_path: Path,
+    now_ts: float,
+    lease_s: float,
+) -> tuple[str, str]:
+    """Briefly acquire the OS lock to check thresholds and write an expiring lease (never held across await)."""
+    try:
+        lease_path = _consolidation_lease_path(store, lock_path)
+        with file_lock(lock_path, -1.0):
+            if not should_consolidate_project_store(store, now=now_ts):
+                return "", "below_threshold"
+            existing = _read_lock_lease(lease_path)
+            expires_at = existing.get("expires_at")
+            if isinstance(expires_at, (int, float)) and not isinstance(expires_at, bool):
+                if float(expires_at) > time.time():
+                    return "", "locked"
+            token = uuid.uuid4().hex
+            _write_lock_lease(
+                lease_path,
+                {"pid": os.getpid(), "token": token, "expires_at": time.time() + lease_s},
+            )
+            return token, ""
+    except TimeoutError:
+        return "", "locked"
+    except (PathTraversalError, OSError):
+        return "", "lock_error"
+
+
+def _release_consolidation_claim(
+    store: FileMemoryStore,
+    lock_path: Path,
+    token: str,
+    save_state_ts: float | None,
+) -> None:
+    """Briefly acquire the OS lock to clear our lease token and optionally persist updated consolidation state."""
+    try:
+        lease_path = _consolidation_lease_path(store, lock_path)
+        with file_lock(lock_path, 5.0):
+            existing = _read_lock_lease(lease_path)
+            if existing.get("token") == token:
+                _clear_lock_lease(lease_path)
+            if save_state_ts is not None:
+                save_consolidation_state(
+                    store,
+                    ConsolidationState(last_consolidated_at=save_state_ts, sessions_since_last=0),
+                )
+    except (PathTraversalError, TimeoutError, OSError):
+        pass
+
+
 @dataclass
 class MemoryExtractor:
     """Tracks deterministic user-turn watermarks and runs zero-tool background project memory extraction."""
@@ -913,7 +1132,7 @@ class MemoryExtractor:
                 return ExtractionResult(boundary, start, self.watermark, skipped_reason="lead_wrote_memory")
 
             # Always scan current project store via shared depth-3 iterator so headers and pre_hashes stay accurate.
-            fresh_headers = project_store.headers() or list(existing_headers)
+            fresh_headers = (await asyncio.to_thread(project_store.headers)) or list(existing_headers)
             prompt_messages = build_extraction_messages(transcript_slice, fresh_headers)
             if not any(m.get("role") == "user" and "<transcript>\n\n</transcript>" not in str(m.get("content", ""))
                        for m in prompt_messages):
@@ -935,15 +1154,7 @@ class MemoryExtractor:
 
             # Snapshot existing project topic SHA-256 digests and bodies BEFORE the async LLM call
             # so concurrent external edits are caught as conflicts and updates merge instead of clobbering.
-            pre_hashes: dict[str, str] = {}
-            existing_texts: dict[str, str] = {}
-            for rel, md in iter_topic_files(project_store):
-                key = rel.lower()
-                try:
-                    pre_hashes[key] = file_sha256(md)
-                    existing_texts[key] = md.read_text(encoding="utf-8-sig", errors="replace")
-                except OSError:
-                    continue
+            pre_hashes, existing_texts = await asyncio.to_thread(_snapshot_topic_files, project_store)
 
             timeout_s = self._effective_timeout_s(model)
             shared = _shared_with_lead(pool, reservation)
@@ -983,35 +1194,28 @@ class MemoryExtractor:
                 conflicts: list[str] = []
                 unsafe: list[str] = []
                 for cand in candidates:
-                    target = project_store.root / cand.filename
                     key = cand.filename.lower()
                     if key in pre_hashes:
                         expected: str | None = pre_hashes[key]
                         cand = await _merge_with_existing(
                             model, existing_texts.get(key, ""), cand, timeout_s=timeout_s
                         )
-                    elif target.is_file():
-                        conflicts.append(cand.filename)
-                        continue
                     else:
                         expected = None
-                    try:
-                        write_memory_checked(
-                            project_store,
-                            cand.filename,
-                            format_topic_markdown(cand),
-                            expected_sha256=expected,
-                            reject_injection=True,
-                            patch_index=True,
-                        )
-                    except MemoryConflictError:
-                        conflicts.append(cand.filename)
-                    except MemorySafetyError:
-                        unsafe.append(cand.filename)
-                    except (PathTraversalError, ValueError, OSError):
-                        continue
-                    else:
+                    status = await asyncio.to_thread(
+                        _write_candidate_sync,
+                        project_store,
+                        cand.filename,
+                        format_topic_markdown(cand),
+                        expected=expected,
+                        reject_existing=(expected is None),
+                    )
+                    if status == "written":
                         written_cands.append(cand)
+                    elif status == "conflict":
+                        conflicts.append(cand.filename)
+                    elif status == "unsafe":
+                        unsafe.append(cand.filename)
                 return None, written_cands, conflicts, unsafe, non_project
 
             try:
@@ -1119,12 +1323,12 @@ async def consolidate_project_store(
         return ConsolidationResult(skipped_reason="unsafe_memory_root")
     if model is None and (pool is None or not pool.is_configured):
         return ConsolidationResult(skipped_reason="no_model")
-    topic_files = iter_topic_files(store)
+    topic_files = await asyncio.to_thread(iter_topic_files, store)
     if len(topic_files) < 2:
         return ConsolidationResult(skipped_reason="too_few_topics")
 
-    prompt_messages, pre_hashes, rel_by_lower, date_iso, block_count = _build_consolidation_prompt(
-        store, topic_files, workspace_root, today
+    prompt_messages, pre_hashes, rel_by_lower, date_iso, block_count = await asyncio.to_thread(
+        _build_consolidation_prompt, store, topic_files, workspace_root, today
     )
     if block_count < 2:
         return ConsolidationResult(skipped_reason="too_few_topics")
@@ -1163,83 +1367,8 @@ async def consolidate_project_store(
     if data is None:
         return ConsolidationResult(skipped_reason="invalid_response")
 
-    updated: list[str] = []
-    deleted: list[str] = []
-    conflicts: list[str] = []
-    unsafe: list[str] = []
-
-    raw_updates = data.get("updates")
-    if isinstance(raw_updates, list):
-        for item in raw_updates:
-            if not isinstance(item, dict):
-                continue
-            raw_fn = str(item.get("filename") or "").strip().replace("\\", "/")
-            existing_rel = rel_by_lower.get(raw_fn.lower())
-            filename = existing_rel or sanitize_topic_filename(raw_fn)
-            if not filename:
-                continue
-            name = " ".join(str(item.get("name") or "").split()).strip()
-            desc = " ".join(str(item.get("description") or "").split()).strip()
-            kind_raw = str(item.get("type") or item.get("kind") or "project").strip().lower()
-            body = str(item.get("body") or "").strip()
-            if not name or not desc or not body or kind_raw not in MEMORY_TYPES:
-                continue
-            kind: MemoryKind = cast(MemoryKind, kind_raw)
-            cand = MemoryCandidate(filename=filename, name=name, description=desc, kind=kind, body=body)
-            expected = pre_hashes.get(filename.lower())
-            if expected is None and (store.root / filename).is_file():
-                conflicts.append(filename)
-                continue
-            try:
-                write_memory_checked(
-                    store,
-                    filename,
-                    format_topic_markdown(cand, today=date_iso),
-                    expected_sha256=expected,
-                    reject_injection=True,
-                    today=date_iso,
-                    patch_index=True,
-                )
-            except MemoryConflictError:
-                conflicts.append(filename)
-            except MemorySafetyError:
-                unsafe.append(filename)
-            except (PathTraversalError, ValueError, OSError):
-                continue
-            else:
-                updated.append(filename)
-
-    updated_lower = {u.lower() for u in updated}
-    raw_deletes = data.get("deletes")
-    if isinstance(raw_deletes, list):
-        for raw_del in raw_deletes:
-            if not isinstance(raw_del, str):
-                continue
-            key = raw_del.strip().replace("\\", "/").lower()
-            existing_rel = rel_by_lower.get(key)
-            if existing_rel is None or key in updated_lower:
-                continue
-            target_path = store.root / existing_rel
-            try:
-                if not target_path.is_file() or file_sha256(target_path) != pre_hashes.get(key):
-                    conflicts.append(existing_rel)
-                    continue
-                delete_memory(store, existing_rel)
-            except (PathTraversalError, FileNotFoundError, IsADirectoryError, ValueError, OSError):
-                continue
-            else:
-                deleted.append(existing_rel)
-
-    clean_index_dead_links(store)
-    _, _, _, remaining_orphans = index_diagnostics(store)
-    for orphan_rel in remaining_orphans:
-        patch_index_upsert(store, orphan_rel)
-
-    return ConsolidationResult(
-        updated=tuple(updated),
-        deleted=tuple(deleted),
-        skipped_conflicts=tuple(conflicts),
-        skipped_unsafe=tuple(unsafe),
+    return await asyncio.to_thread(
+        _apply_consolidation_ops, store, data, pre_hashes, rel_by_lower, date_iso
     )
 
 
@@ -1308,7 +1437,7 @@ async def maybe_consolidate_project_store(
     if not is_safe_memory_root(store):
         return ConsolidationResult(skipped_reason="unsafe_memory_root")
     now_ts = time.time() if now is None else float(now)
-    if not should_consolidate_project_store(store, now=now_ts):
+    if not await asyncio.to_thread(should_consolidate_project_store, store, now=now_ts):
         return ConsolidationResult(skipped_reason="below_threshold")
 
     try:
@@ -1316,25 +1445,25 @@ async def maybe_consolidate_project_store(
     except PathTraversalError:
         return ConsolidationResult(skipped_reason="unsafe_memory_root")
 
+    lease_s = _consolidation_lease_seconds(timeout_s)
+    token, skip_reason = await asyncio.to_thread(_try_claim_consolidation, store, lock_path, now_ts, lease_s)
+    if skip_reason:
+        return ConsolidationResult(skipped_reason=skip_reason)
+
+    save_state_ts: float | None = None
     try:
-        with file_lock(lock_path, -1.0):
-            if not should_consolidate_project_store(store, now=now_ts):
-                return ConsolidationResult(skipped_reason="below_threshold")
-            result = await consolidate_project_store(
-                store,
-                model=model,
-                pool=pool,
-                timeout_s=timeout_s,
-                workspace_root=workspace_root,
-                today=today,
-            )
-            if not result.skipped_reason:
-                save_consolidation_state(
-                    store,
-                    ConsolidationState(last_consolidated_at=now_ts, sessions_since_last=0),
-                )
-            return result
-    except TimeoutError:
-        return ConsolidationResult(skipped_reason="locked")
-    except OSError:
-        return ConsolidationResult(skipped_reason="lock_error")
+        result = await consolidate_project_store(
+            store,
+            model=model,
+            pool=pool,
+            timeout_s=timeout_s,
+            workspace_root=workspace_root,
+            today=today,
+        )
+        if not result.skipped_reason:
+            save_state_ts = now_ts
+        return result
+    finally:
+        await asyncio.shield(
+            asyncio.to_thread(_release_consolidation_claim, store, lock_path, token, save_state_ts)
+        )

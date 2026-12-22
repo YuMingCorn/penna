@@ -291,37 +291,45 @@ def _fit_status_line(
         )
 
     # P3: turns / last, secondary keybind hints (and default-mode Shift+Tab hint)
+    line = compose()
     p3_drops = ["last", "turns", "keybind_hint"]
     if not non_default_mode:
         p3_drops.append("hint")
     for drop in p3_drops:
-        if compose().cell_len <= avail:
+        if line.cell_len <= avail:
             break
         if drop in names:
             names.remove(drop)
+            line = compose()
 
     # P2: tokens (↑in ↓out), ctx budget ratio (69.5k/131.1k)
-    if compose().cell_len > avail and "tokens" in names:
+    if line.cell_len > avail and "tokens" in names:
         names.remove("tokens")
-    if compose().cell_len > avail and show_ctx_ratio:
+        line = compose()
+    if line.cell_len > avail and show_ctx_ratio:
         show_ctx_ratio = False
+        line = compose()
 
     # P1: compact agents badge, shed whole fixed 12-cell Inline Gauge (12 -> 0), shed bg, shed agents
-    if compose().cell_len > avail and "agents" in names and compact_agents_seg is not None:
+    if line.cell_len > avail and "agents" in names and compact_agents_seg is not None:
         compact_agents = True
-    if compose().cell_len > avail and show_ctx_bar:
+        line = compose()
+    if line.cell_len > avail and show_ctx_bar:
         show_ctx_bar = False
-    if compose().cell_len > avail and "bg" in names:
+        line = compose()
+    if line.cell_len > avail and "bg" in names:
         names.remove("bg")
-    if compose().cell_len > avail and "agents" in names:
+        line = compose()
+    if line.cell_len > avail and "agents" in names:
         names.remove("agents")
+        line = compose()
 
     # Compactify P0 mode suffix (drop parenthetical Shift+Tab hint while keeping ⏵⏵ mode)
-    if compose().cell_len > avail and non_default_mode and "hint" in names:
+    if line.cell_len > avail and non_default_mode and "hint" in names:
         compact_hint = True
+        line = compose()
 
     # Preserve all P0 segments down to narrow widths, clipping task if needed
-    line = compose()
     if line.cell_len > avail and "task" in names:
         over = line.cell_len - avail
         task_len = segs["task"].cell_len

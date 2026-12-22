@@ -60,11 +60,12 @@ class OutputControl(UIControl):
             cursor = caret_point(rows)
             self.has_caret = cursor is not None
             return UIContent(get_line=lambda i: rows[i] if i < len(rows) else [], line_count=max(1, len(rows)),
-                             cursor_position=cursor)
+                             cursor_position=cursor, show_cursor=cursor is not None)
         self.has_caret = False
         self.screen.resize(width, height)
         rows = self.screen.transcript.with_dropped_notice(self.screen.transcript.view())
-        return UIContent(get_line=lambda i: rows[i] if i < len(rows) else [], line_count=max(1, len(rows)))
+        return UIContent(get_line=lambda i: rows[i] if i < len(rows) else [], line_count=max(1, len(rows)),
+                         show_cursor=False)
 
     def mouse_handler(self, mouse_event):
         if mouse_event.event_type == MouseEventType.SCROLL_UP:

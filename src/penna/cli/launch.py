@@ -248,9 +248,10 @@ def main(argv: list[str], *, boot: BootstrapState) -> None:
                 and not env_raw("AGENT_TUI").strip()
                 and not _dotenv_may_set_agent_tui(target_workdir, args.restricted)
             )
+            loaded_env: LoadedEnv | None = None
             if not defer_env:
-                loaded = load_startup_env(args.restricted)
-                args.dotenv_names, args.dotenv_project_names = loaded.names, loaded.project_dotenv_names
+                loaded_env = load_startup_env(args.restricted)
+                args.dotenv_names, args.dotenv_project_names = loaded_env.names, loaded_env.project_dotenv_names
                 boot.mark("env_loaded")
             if wants_fullscreen(args):
                 early_alt = _emit_early_startup_frame(saved_theme)
@@ -268,6 +269,7 @@ def main(argv: list[str], *, boot: BootstrapState) -> None:
                             workdir,
                             saved_theme=saved_theme,
                             defer_env=defer_env,
+                            loaded_env=loaded_env,
                             early_handoff=handoff,
                         )
                     )
@@ -340,6 +342,7 @@ async def run_fullscreen(
     *,
     saved_theme: str | None = None,
     defer_env: bool = False,
+    loaded_env: LoadedEnv | None = None,
     early_handoff: list[bool] | None = None,
 ) -> int:
     import asyncio
@@ -374,9 +377,9 @@ async def run_fullscreen(
             early_handoff[0] = True
         screen_task = asyncio.create_task(screen.run())
         await asyncio.wait({drawn, screen_task}, return_when=asyncio.FIRST_COMPLETED)
-        if defer_env:
-            loaded = load_startup_env(args.restricted)
-            args.dotenv_names, args.dotenv_project_names = loaded.names, loaded.project_dotenv_names
+        if defer_env and loaded_env is None:
+            loaded_env = load_startup_env(args.restricted)
+            args.dotenv_names, args.dotenv_project_names = loaded_env.names, loaded_env.project_dotenv_names
             boot.mark("env_loaded")
         app_task = asyncio.create_task(asyncio.to_thread(_import_app))
         preload_tasks = [
@@ -389,7 +392,11 @@ async def run_fullscreen(
         console = screen.console
         startup_buf = app._StartupBufferConsole(console)
         try:
-            built = await asyncio.to_thread(app.try_build, args, startup_buf)
+            built = (
+                await asyncio.to_thread(app.try_build, args, startup_buf, loaded_env=loaded_env)
+                if loaded_env is not None
+                else await asyncio.to_thread(app.try_build, args, startup_buf)
+            )
         except (RuntimeError, OSError) as exc:
             from rich.text import Text
 

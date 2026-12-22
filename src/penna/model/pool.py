@@ -191,18 +191,37 @@ def _priority_for_role(role: str) -> int:
 async def _stream_with_priority(priority: int, stream: AsyncIterator[ev.Event]) -> AsyncIterator[ev.Event]:
     ait = stream.__aiter__()
     try:
+        if current_slot_priority() == priority:
+            async for event in ait:
+                yield event
+            return
+        # Bind priority on slot-acquisition boundaries (initial call and after retry/restart)
+        # instead of entering/exiting the @contextmanager on every streamed delta token.
+        bind_next = True
         while True:
-            with bind_slot_priority(priority):
+            if bind_next:
+                with bind_slot_priority(priority):
+                    try:
+                        event = await ait.__anext__()
+                    except StopAsyncIteration:
+                        return
+                bind_next = isinstance(event, (ev.StreamRestart, ev.Notice))
+            else:
                 try:
                     event = await ait.__anext__()
                 except StopAsyncIteration:
                     return
+                if isinstance(event, (ev.StreamRestart, ev.Notice)):
+                    bind_next = True
             yield event
     finally:
         aclose = getattr(stream, "aclose", None)
         if callable(aclose):
-            with bind_slot_priority(priority):
+            if current_slot_priority() == priority:
                 await aclose()
+            else:
+                with bind_slot_priority(priority):
+                    await aclose()
 
 
 class RoleModel:

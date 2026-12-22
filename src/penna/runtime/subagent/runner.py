@@ -68,6 +68,7 @@ from penna.task.store import TaskError
 from penna.task.worktree import Worktree, WorktreeError, WorktreeManager
 from penna.tools.base import Tool, ToolContext, ToolOutput, obj
 from penna.utils import events as ev
+from penna.utils.humanize import fmt_tokens_si
 
 if TYPE_CHECKING:
     from penna.model.client import ModelClient
@@ -113,7 +114,7 @@ def _progress_reporter(tctx: ToolContext) -> Callable[[Any], None]:
             tokens += e.total_tokens
         else:
             return
-        parts = [f"輪次 {turn}"] + ([f"執行 {tool}"] if tool else []) + [f"{tokens / 1000:.1f}k tokens" if tokens >= 1000 else f"{tokens} tokens"]
+        parts = [f"輪次 {turn}"] + ([f"執行 {tool}"] if tool else []) + [f"{fmt_tokens_si(tokens)} tokens"]
         tctx.send(ev.ToolProgress(tool_call_id=tctx.tool_call_id, name="Agent", message=" · ".join(parts)))
 
     return on

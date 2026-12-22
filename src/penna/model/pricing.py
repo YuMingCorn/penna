@@ -35,23 +35,56 @@ PRICES = MappingProxyType({
     "gemini-3-flash": ModelPricing(0.5, 3.0, 0.05),
     "gemini-3-pro": ModelPricing(2.0, 12.0, 0.2),
     "deepseek-reasoner": ModelPricing(0.55, 2.19, 0.14),
+    "deepseek-r1": ModelPricing(0.55, 2.19, 0.14),
     "deepseek-chat": ModelPricing(0.27, 1.1, 0.07),
+    "deepseek-v3": ModelPricing(0.27, 1.1, 0.07),
     "qwen-max": ModelPricing(1.6, 6.4, 0.0),
     "qwen-plus": ModelPricing(0.4, 1.2, 0.0),
     "qwen-turbo": ModelPricing(0.05, 0.2, 0.0),
+    "qwen3-coder": ModelPricing(0.3, 1.2, 0.0),
+    "qwen3.5": ModelPricing(0.15, 0.6, 0.0),
+    "qwen3": ModelPricing(0.2, 0.8, 0.0),
+    "llama-4-maverick": ModelPricing(0.2, 0.6, 0.0),
+    "llama-4-scout": ModelPricing(0.1, 0.3, 0.0),
+    "llama-3.3": ModelPricing(0.12, 0.3, 0.0),
+    "glm-4": ModelPricing(0.3, 1.2, 0.0),
+    "kimi-k2": ModelPricing(0.6, 2.5, 0.15),
+    "minimax": ModelPricing(0.3, 1.2, 0.0),
 })
 LOCAL_MARKERS = ("local", "ollama", "llama.cpp", "llamacpp", "lmstudio", "gguf", "vllm", "localhost", "127.0.0.1")
+
+
+def lookup_pricing(model_name: str) -> ModelPricing | None:
+    """依模型名稱查出最長前綴／子字串匹配的每百萬 token 價格；未收錄回 None。"""
+    name = (model_name or "").lower()
+    hits = [k for k in PRICES if k in name]
+    if not hits:
+        return None
+    return PRICES[max(hits, key=len)]
+
+
+def format_rate_per_mtok(model_name: str) -> str:
+    """格式化模型單價（每百萬 token 美元），供 /usage 顯示。"""
+    price = lookup_pricing(model_name)
+    if price is None:
+        name = (model_name or "").lower()
+        if any(m in name for m in LOCAL_MARKERS):
+            return "$0 / 1M tokens (local)"
+        return "未收錄定價"
+    base = f"${price.input_per_mtok:g} / ${price.output_per_mtok:g} per 1M tokens (in/out)"
+    if price.cached_input_per_mtok > 0:
+        return f"{base} · cache ${price.cached_input_per_mtok:g}"
+    return base
 
 
 def estimate_cost_usd(model_name: str, prompt_tokens: int, completion_tokens: int,
                       cached_tokens: int = 0) -> float | None:
     """cached_tokens 是 prompt_tokens 裡命中快取的部分。本機模型回 0.0，認不得的模型回 None。
     價格表裡最長、且是模型名稱子字串的鍵勝出。"""
-    name = (model_name or "").lower()
-    hits = [k for k in PRICES if k in name]
-    if not hits:
+    price = lookup_pricing(model_name)
+    if price is None:
+        name = (model_name or "").lower()
         return 0.0 if any(m in name for m in LOCAL_MARKERS) else None
-    price = PRICES[max(hits, key=len)]
     cached = max(0, min(cached_tokens or 0, prompt_tokens or 0))
     fresh = max(0, (prompt_tokens or 0) - cached)
     return (fresh * price.input_per_mtok + cached * price.cached_input_per_mtok

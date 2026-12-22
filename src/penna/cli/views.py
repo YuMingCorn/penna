@@ -31,7 +31,7 @@ from penna.context.compact import MessageTokenMemo, estimate_text, estimate_toke
 from penna.context.config import mask_url_password
 from penna.context.session import Session, is_subagent_session, sessions_dir
 from penna.model.dialect import WindowFact
-from penna.model.pricing import format_cost_usd
+from penna.model.pricing import estimate_cost_usd, format_cost_usd, format_rate_per_mtok
 from penna.utils.humanize import fmt_tokens_si
 
 if TYPE_CHECKING:
@@ -176,9 +176,9 @@ def usage_view(app: App, c: Console) -> list[RenderableType]:
 
     head = _context_head(c, cur, window, min(30, max(12, c.width - 46)), comp)
     rows = [
-        ("壓縮門檻", f"背景寫摘要 ≥ {fmt_k(comp.precompute_at)}，換手 ≥ {fmt_k(comp.summarize_at)}（precompute 策略）"
+        ("壓縮門檻", f"背景寫摘要 ≥ {fmt_tokens_si(comp.precompute_at)}，換手 ≥ {fmt_tokens_si(comp.summarize_at)}（precompute 策略）"
                      if getattr(comp, "strategy", "sync") == "precompute" else
-                     f"清除舊工具輸出 ≥ {fmt_k(comp.clear_at)}，摘要對話 ≥ {fmt_k(comp.summarize_at)}"),
+                     f"清除舊工具輸出 ≥ {fmt_tokens_si(comp.clear_at)}，摘要對話 ≥ {fmt_tokens_si(comp.summarize_at)}"),
         ("已壓縮", f"{usage.compactions} 次"),
     ]
     if usage.last_prompt_tokens:
@@ -186,19 +186,30 @@ def usage_view(app: App, c: Console) -> list[RenderableType]:
     out: list[RenderableType] = [section(c, "上下文", Group(head, kv_table(rows)),
                                          subtitle=_window_source(app, window))]
 
+    lead_name = getattr(agent.lead_model, "name", "") or ""
+    rate_text = format_rate_per_mtok(lead_name)
+    total_cost_usd = usage.total.cost_usd
+    if total_cost_usd <= 0 and lead_name and t["total_tokens"] > 0:
+        est = estimate_cost_usd(lead_name, t["prompt_tokens"], t["completion_tokens"])
+        if est is not None:
+            total_cost_usd = est
+
     body = Text()
     body.append(f"{t['requests']} 次請求 · {t['turns']} 輪 · {t['calls']} 次模型呼叫 · {t['tool_calls']} 次工具\n",
                 style="bold")
-    body.append(f"輸入 {fmt_k(t['prompt_tokens'])} + 輸出 {fmt_k(t['completion_tokens'])} = ")
-    body.append(f"{fmt_k(t['total_tokens'])} tokens", style="bold")
+    body.append(f"輸入 {fmt_tokens_si(t['prompt_tokens'])} + 輸出 {fmt_tokens_si(t['completion_tokens'])} = ")
+    body.append(f"{fmt_tokens_si(t['total_tokens'])} tokens", style="bold")
     if t["turns"]:
-        body.append(f"   平均每輪 {fmt_k(t['prompt_tokens'] // t['turns'])} in", style="dim")
-    if usage.total.cost_usd > 0:
-        body.append(f"   估算費用 {format_cost_usd(usage.total.cost_usd)}", style="dim")
+        body.append(f"   平均每輪 {fmt_tokens_si(t['prompt_tokens'] // t['turns'])} in", style="dim")
+    body.append(f"\n單價：{rate_text}", style="dim")
+    if total_cost_usd > 0:
+        body.append(f"   估算費用 {format_cost_usd(total_cost_usd)}", style="bold")
+    elif lead_name and estimate_cost_usd(lead_name, 0, 0) == 0.0:
+        body.append(f"   估算費用 {format_cost_usd(0.0)}", style="dim")
     last = usage.last_request
     if last:
         dur = fmt_s(last.get("duration_s"))
-        body.append(f"\n最近一次：{fmt_k(last['prompt_tokens'])} in / {fmt_k(last['completion_tokens'])} out · "
+        body.append(f"\n最近一次：{fmt_tokens_si(last['prompt_tokens'])} in / {fmt_tokens_si(last['completion_tokens'])} out · "
                     f"{last['turns']} 輪 · {last['stop_reason']}" + (f" · {dur}" if dur else ""))
     out.append(section(c, f"本會話（{agent.scope.name} 與其他 agent 合計）", body))
 
@@ -207,12 +218,12 @@ def usage_view(app: App, c: Console) -> list[RenderableType]:
         table_rows = []
         for name, u in breakdown:
             cost_col = format_cost_usd(u.cost_usd) if u.cost_usd > 0 else "-"
-            table_rows.append([name, fmt_k(u.prompt_tokens), fmt_k(u.completion_tokens),
-                               fmt_k(u.prompt_tokens + u.completion_tokens), cost_col, str(u.calls), str(u.turns),
+            table_rows.append([name, fmt_tokens_si(u.prompt_tokens), fmt_tokens_si(u.completion_tokens),
+                               fmt_tokens_si(u.prompt_tokens + u.completion_tokens), cost_col, str(u.calls), str(u.turns),
                                str(u.tool_calls)])
-        total_cost = format_cost_usd(usage.total.cost_usd) if usage.total.cost_usd > 0 else "-"
+        total_cost = format_cost_usd(total_cost_usd) if total_cost_usd > 0 else "-"
         table_rows.append([Text(x, style="bold") for x in (
-            "合計", fmt_k(t["prompt_tokens"]), fmt_k(t["completion_tokens"]), fmt_k(t["total_tokens"]),
+            "合計", fmt_tokens_si(t["prompt_tokens"]), fmt_tokens_si(t["completion_tokens"]), fmt_tokens_si(t["total_tokens"]),
             total_cost, str(t["calls"]), str(t["turns"]), str(t["tool_calls"]))])
         out.append(section(c, "依 agent", data_table(["agent", "輸入", "輸出", "合計", "費用", "呼叫", "輪", "工具"], table_rows)))
     return out
@@ -668,7 +679,7 @@ def project_shell_rows(
         out.append(AgentRow(
             id=jid,
             name=jid,
-            title=jid,
+            title=(summary[:32] if monitor is not None and summary else jid),
             description=desc,
             model="",
             background=True,
@@ -679,7 +690,7 @@ def project_shell_rows(
             prompt_tokens=0,
             completion_tokens=0,
             stoppable=not done,
-            kind="shell",
+            kind="monitor" if monitor is not None else "shell",
             long_lived=True,
             finished_at=fin_m,
         ))

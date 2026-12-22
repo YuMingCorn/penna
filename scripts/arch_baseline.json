@@ -4,21 +4,17 @@
   "complexity_cc": {
     "cli/keymap.py::kitty_key": 44,
     "cli/lifecycle.py::teardown_session": 43,
-    "context/compact.py::fit_tool_results": 42,
     "context/compact.py::rehydrate_modified_files": 46,
-    "context/memory/extract.py::MemoryExtractor.extract": 44,
-    "context/memory/extract.py::consolidate_project_store": 46,
+    "context/memory/extract.py::MemoryExtractor.extract": 42,
     "context/plugins/loader.py::_load_pack_skills": 42,
     "context/project.py::discover_skills": 41,
-    "context/session.py::Session._apply": 41,
     "model/pool.py::ModelPool._stream_chain": 53,
-    "permission/engine.py::PermissionEngine.suggest_rules": 43,
-    "permission/engine.py::_scan_heredoc_line": 49
+    "permission/engine.py::PermissionEngine.suggest_rules": 43
   },
   "waivers": [],
   "deferred_imports": {
     "cli/__init__.py": 6,
-    "cli/app.py": 50,
+    "cli/app.py": 48,
     "cli/args.py": 1,
     "cli/ask_form.py": 1,
     "cli/completion.py": 1,
@@ -219,8 +215,8 @@
     "trace/_redaction.py": 7,
     "trace/diagnostics.py": 65,
     "trace/export.py": 60,
-    "trace/observability.py": 32,
-    "trace/recorder.py": 64,
+    "trace/observability.py": 30,
+    "trace/recorder.py": 62,
     "utils/async_ops.py": 2,
     "utils/events.py": 9,
     "utils/json_text.py": 4,
@@ -231,7 +227,6 @@
   "cast_usage": {
     "cli/args.py": 1,
     "context/config.py": 1,
-    "context/memory/extract.py": 1,
     "context/memory/store.py": 1,
     "context/session.py": 2,
     "model/pool.py": 2,
@@ -354,11 +349,10 @@
     "cli/steering.py": 2,
     "permission/engine.py": 2,
     "runtime/core/compaction.py": 2,
-    "runtime/core/loop.py": 1,
     "runtime/subagent/runner.py": 2,
     "sandbox/sandbox.py": 1,
     "tools/bash.py": 1,
-    "tools/mcp/client.py": 4,
+    "tools/mcp/client.py": 3,
     "tools/mcp/oauth.py": 1
   },
   "missing_module_docstrings": {
@@ -402,7 +396,6 @@
     "context/settings.py": 1,
     "context/skills/install.py": 1,
     "context/skills/usage.py": 1,
-    "model/__init__.py": 1,
     "model/classifier.py": 1,
     "model/client.py": 1,
     "model/dialect.py": 1,
@@ -414,7 +407,6 @@
     "permission/checkpoint.py": 1,
     "permission/engine.py": 1,
     "permission/trust.py": 1,
-    "runtime/agent/__init__.py": 1,
     "runtime/agent/agent.py": 1,
     "runtime/agent/config.py": 1,
     "runtime/agent/wiring.py": 1,
@@ -434,7 +426,6 @@
     "tools/bash.py": 1,
     "tools/browser.py": 1,
     "tools/documents.py": 1,
-    "tools/files/__init__.py": 1,
     "tools/files/edit.py": 1,
     "tools/files/read.py": 1,
     "tools/files/search.py": 1,
@@ -527,7 +518,7 @@
       "max_total_modules": 85,
       "max_penna_modules": 1,
       "max_tracemalloc_kib": 381.2,
-      "max_median_ms": 112.0,
+      "max_median_ms": 110.5,
       "known_penna_modules": [
         "penna"
       ]
@@ -554,7 +545,7 @@
       "max_total_modules": 87,
       "max_penna_modules": 2,
       "max_tracemalloc_kib": 399.6,
-      "max_median_ms": 114.5,
+      "max_median_ms": 114.0,
       "known_penna_modules": [
         "penna",
         "penna.cli"
@@ -582,7 +573,7 @@
       "max_total_modules": 134,
       "max_penna_modules": 6,
       "max_tracemalloc_kib": 4358.9,
-      "max_median_ms": 154.6,
+      "max_median_ms": 152.4,
       "known_penna_modules": [
         "penna",
         "penna.cli",
@@ -614,7 +605,7 @@
       "max_total_modules": 140,
       "max_penna_modules": 7,
       "max_tracemalloc_kib": 4390.4,
-      "max_median_ms": 152.2,
+      "max_median_ms": 151.0,
       "known_penna_modules": [
         "penna",
         "penna.cli",
@@ -647,7 +638,7 @@
       "max_total_modules": 143,
       "max_penna_modules": 10,
       "max_tracemalloc_kib": 4633.4,
-      "max_median_ms": 153.4,
+      "max_median_ms": 152.9,
       "known_penna_modules": [
         "penna",
         "penna.cli",
@@ -683,7 +674,7 @@
       "max_total_modules": 399,
       "max_penna_modules": 30,
       "max_tracemalloc_kib": 21637.5,
-      "max_median_ms": 409.7,
+      "max_median_ms": 407.4,
       "known_penna_modules": [
         "penna",
         "penna.cli",
@@ -733,7 +724,7 @@
       "max_total_modules": 87,
       "max_penna_modules": 2,
       "max_tracemalloc_kib": 402.5,
-      "max_median_ms": 114.9,
+      "max_median_ms": 114.4,
       "known_penna_modules": [
         "penna",
         "penna.cli"
@@ -748,8 +739,8 @@
       ],
       "max_total_modules": 124,
       "max_penna_modules": 2,
-      "max_tracemalloc_kib": 3249.9,
-      "max_median_ms": 148.7,
+      "max_tracemalloc_kib": 3249.4,
+      "max_median_ms": 143.5,
       "known_penna_modules": [
         "penna",
         "penna.cli"

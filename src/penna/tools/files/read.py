@@ -32,6 +32,8 @@ from penna.utils.documents import MAX_TEXT_FILE_BYTES, decode_text, looks_binary
 _UTF32_BOMS = (b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")
 _CLEARED_PREFIXES = ("[舊的工具輸出已清除", "<context-pointer")
 _STALE_HASH_MAX_BYTES = 16 * 1024 * 1024
+_READ_LEDGER_MAX_ENTRIES = 64
+_READ_LEDGER_BODY_PROBE_CHARS = 256
 
 READ_FOOTER_RESERVE = 400
 READ_DEDUP_PREFIX = "[already in context:"
@@ -109,8 +111,8 @@ def _list_dir(p: Path, offset: int, limit: int) -> str:
     return _page(iter(rows[start:start + max(limit, 1)]), len(rows), start)
 
 
-def too_large(p: Path, label: str) -> str:
-    size = os.path.getsize(p)
+def too_large(p: Path, label: str, *, file_size: int | None = None) -> str:
+    size = file_size if file_size is not None else os.path.getsize(p)
     if size <= MAX_TEXT_FILE_BYTES:
         return ""
     return (f"Error: {label} is {size:,} bytes; this tool handles text files up to {MAX_TEXT_FILE_BYTES:,} bytes. "
@@ -214,39 +216,61 @@ def memory_store_for(ctx: ToolContext, p: Path) -> FileMemoryStore | None:
     return find_store_for_path(p, stores) if stores else None
 
 
-def seen_memory_hash(ctx: ToolContext, p: Path) -> str | None:
+def seen_memory_hash(ctx: ToolContext, p: Path, *, resolved: Path | None = None) -> str | None:
     try:
-        return read_hashes(ctx).get(p.resolve())
+        res = resolved if resolved is not None else p.resolve()
+        return read_hashes(ctx).get(res)
     except OSError:
         return None
 
 
-def set_memory_hash(ctx: ToolContext, p: Path, digest: str) -> None:
+def set_memory_hash(ctx: ToolContext, p: Path, digest: str, *, resolved: Path | None = None) -> None:
     try:
-        read_hashes(ctx)[p.resolve()] = digest
+        res = resolved if resolved is not None else p.resolve()
+        read_hashes(ctx)[res] = digest
     except OSError:
         pass
 
 
-def remember_memory_hash(ctx: ToolContext, p: Path, raw_bytes: bytes | None = None) -> str | None:
+def remember_memory_hash(
+    ctx: ToolContext,
+    p: Path,
+    raw_bytes: bytes | None = None,
+    *,
+    resolved: Path | None = None,
+    digest: str | None = None,
+) -> str | None:
     if memory_store_for(ctx, p) is None:
         return None
     try:
-        digest = content_sha256(raw_bytes) if raw_bytes is not None else file_sha256(p)
-        read_hashes(ctx)[p.resolve()] = digest
-        return digest
+        res = resolved if resolved is not None else p.resolve()
+        computed = digest if digest is not None else (
+            content_sha256(raw_bytes) if raw_bytes is not None else file_sha256(p)
+        )
+        read_hashes(ctx)[res] = computed
+        return computed
     except OSError:
         return None
 
 
-def memory_hash_conflict(ctx: ToolContext, p: Path, action: str, raw_bytes: bytes | None = None) -> str:
+def memory_hash_conflict(
+    ctx: ToolContext,
+    p: Path,
+    action: str,
+    raw_bytes: bytes | None = None,
+    *,
+    resolved: Path | None = None,
+    digest: str | None = None,
+) -> str:
     if memory_store_for(ctx, p) is None:
         return ""
-    seen = seen_memory_hash(ctx, p)
+    seen = seen_memory_hash(ctx, p, resolved=resolved)
     if seen is None:
         return ""
     try:
-        if raw_bytes is not None:
+        if digest is not None:
+            actual = digest
+        elif raw_bytes is not None:
             actual = content_sha256(raw_bytes)
         else:
             if not p.is_file():
@@ -280,32 +304,58 @@ def file_read_digests(ctx: ToolContext) -> dict[Path, str]:
     return digests
 
 
-def stale_read(ctx: ToolContext, p: Path, action: str) -> str:
+def stale_read(
+    ctx: ToolContext,
+    p: Path,
+    action: str,
+    *,
+    raw_bytes: bytes | None = None,
+    resolved: Path | None = None,
+    digest: str | None = None,
+    stat_result: os.stat_result | None = None,
+) -> str:
     """讀過的檔案在 Read 之後被別處改過就回錯誤訊息；沒讀過的檔案不檢查。"""
-    resolved = p.resolve()
-    seen = ctx.read_mtimes.get(resolved)
+    res = resolved if resolved is not None else p.resolve()
+    seen = ctx.read_mtimes.get(res)
     if seen is None:
         return ""
     try:
-        st = p.stat()
+        st = stat_result if stat_result is not None else p.stat()
         if st.st_mtime > seen + 1e-6:
             return f"Error: file was modified externally since last Read; please Read it again before {action}."
-        seen_digest = file_read_digests(ctx).get(resolved)
+        seen_digest = file_read_digests(ctx).get(res)
         if seen_digest is not None and st.st_size <= _STALE_HASH_MAX_BYTES:
-            if file_sha256(p) != seen_digest:
+            if digest is not None:
+                actual = digest
+            elif raw_bytes is not None:
+                actual = content_sha256(raw_bytes)
+            else:
+                actual = file_sha256(p)
+            if actual != seen_digest:
                 return f"Error: file was modified externally since last Read; please Read it again before {action}."
     except OSError:
         pass
     return ""
 
 
-def remember_mtime(ctx: ToolContext, p: Path) -> None:
+def remember_mtime(
+    ctx: ToolContext,
+    p: Path,
+    *,
+    raw_bytes: bytes | None = None,
+    resolved: Path | None = None,
+    digest: str | None = None,
+    stat_result: os.stat_result | None = None,
+) -> None:
     try:
-        resolved = p.resolve()
-        st = p.stat()
-        ctx.read_mtimes[resolved] = st.st_mtime
-        if p.is_file() and st.st_size <= _STALE_HASH_MAX_BYTES:
-            file_read_digests(ctx)[resolved] = file_sha256(p)
+        res = resolved if resolved is not None else p.resolve()
+        st = stat_result if stat_result is not None else p.stat()
+        ctx.read_mtimes[res] = st.st_mtime
+        if st.st_size <= _STALE_HASH_MAX_BYTES and (raw_bytes is not None or digest is not None or p.is_file()):
+            computed = digest if digest is not None else (
+                content_sha256(raw_bytes) if raw_bytes is not None else file_sha256(p)
+            )
+            file_read_digests(ctx)[res] = computed
     except OSError:
         pass
 
@@ -323,15 +373,18 @@ def read_file(args: dict[str, Any], ctx: ToolContext) -> str | ToolOutput:
         return f"Error: {e}"
     note = ""
     raw_bytes: bytes | None = None
+    st: os.stat_result | None = None
+    resolved = p.resolve()
     try:
         lines = document_lines(p)
         if lines is None:
             if (image := _read_image(p, args["file_path"])) is not None:
                 if isinstance(image, ToolOutput):
-                    remember_mtime(ctx, p)
-                    remember_memory_hash(ctx, p)
+                    remember_mtime(ctx, p, resolved=resolved)
+                    remember_memory_hash(ctx, p, resolved=resolved)
                 return image
-            if refusal := too_large(p, args["file_path"]):
+            st = p.stat()
+            if refusal := too_large(p, args["file_path"], file_size=st.st_size):
                 return refusal
             raw_bytes = p.read_bytes()
             if looks_binary(raw_bytes):
@@ -349,8 +402,13 @@ def read_file(args: dict[str, Any], ctx: ToolContext) -> str | ToolOutput:
             note = f"\n(text extracted from {p.suffix.lower()}; Write/Edit cannot change this file)"
     except (OSError, DocumentError) as e:
         return f"Error: {e}"
-    remember_mtime(ctx, p)
-    cur_hash = remember_memory_hash(ctx, p, raw_bytes)
+    file_digest = (
+        content_sha256(raw_bytes)
+        if raw_bytes is not None and len(raw_bytes) <= _STALE_HASH_MAX_BYTES
+        else None
+    )
+    remember_mtime(ctx, p, raw_bytes=raw_bytes, resolved=resolved, digest=file_digest, stat_result=st)
+    cur_hash = remember_memory_hash(ctx, p, raw_bytes, resolved=resolved, digest=file_digest)
     if not lines:
         return "(empty file)" + note
     start = max(offset, 1) - 1
@@ -358,28 +416,38 @@ def read_file(args: dict[str, Any], ctx: ToolContext) -> str | ToolOutput:
         return f"(offset {offset} is past the end: the file has {len(lines)} lines)" + note
     end = min(len(lines), start + max(limit, 1))
     rows = (f"{i:>6}\t{lines[i - 1]}" for i in range(start + 1, end + 1))
-    key = (str(p.resolve()), offset, limit)
+    key = (str(resolved), offset, limit)
     ledger = _read_ledger(ctx)
-    mtime_ns = _mtime_ns(p)
+    mtime_ns = st.st_mtime_ns if st is not None else _mtime_ns(p)
     seen = ledger.get(key) if ledger is not None else None
-    file_digest = content_sha256(raw_bytes) if raw_bytes is not None else cur_hash
+    ledger_digest = file_digest if file_digest is not None else cur_hash
     same_content = (
         (cur_hash is None or (seen is not None and seen.get("sha256") == cur_hash))
-        and (file_digest is None or (seen is not None and seen.get("content_sha256") == file_digest))
+        and (ledger_digest is None or (seen is not None and seen.get("content_sha256") == ledger_digest))
     )
     if seen is not None and seen["mtime_ns"] == mtime_ns and same_content:
-        if len(seen["body"]) >= 500 and _still_visible(ctx, seen):
+        seen_body_len = seen.get("body_len")
+        if not isinstance(seen_body_len, int):
+            seen_body_len = len(str(seen.get("body") or ""))
+        if seen_body_len >= 500 and _still_visible(ctx, seen):
+            if ledger is not None:
+                ledger.pop(key, None)
+                ledger[key] = seen
             return (f"{READ_DEDUP_PREFIX} {args['file_path']} lines {start + 1}-{seen['end']} is unchanged and still "
                     "visible above; continue without re-reading]")
     body = _page(rows, len(lines), start, note, read_token_budget(_window_of(ctx)))
     seen = {
         "mtime_ns": mtime_ns,
         "sha256": cur_hash,
-        "content_sha256": file_digest,
-        "body": body,
+        "content_sha256": ledger_digest,
+        "body": body[:_READ_LEDGER_BODY_PROBE_CHARS],
+        "body_len": len(body),
         "call_id": ctx.tool_call_id,
         "end": start + sum(1 for row in body.split("\n") if row[:6].strip().isdigit()),
     }
     if ledger is not None:
+        ledger.pop(key, None)
         ledger[key] = seen
+        while len(ledger) > _READ_LEDGER_MAX_ENTRIES:
+            ledger.pop(next(iter(ledger)))
     return body

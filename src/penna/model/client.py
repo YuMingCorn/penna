@@ -103,24 +103,23 @@ def explain_model_error(e: Exception, base_url: str = "") -> str:
     status = getattr(e, "status_code", None)
     text = str(e).lower()
     if isinstance(e, httpx.ConnectError) and "certificate" in text:
-        why = f"模型伺服器{where}的憑證無法驗證。這需要 IT 處理（模型伺服器的憑證設定，或這台電腦信任的憑證）。"
+        why = f"模型伺服器{where}的 TLS 憑證無法驗證，請確認伺服器憑證或本機信任設定。"
     elif isinstance(e, (httpx.ConnectError, httpx.ConnectTimeout)):
-        why = (f"連不到模型伺服器{where}。請確認位址正確、模型伺服器正在執行，而且這台電腦連得到它；"
-               "一直這樣的話，請通知 IT 檢查模型設定。")
+        why = f"連不到模型伺服器{where}。請確認位址正確、模型伺服器正在執行，且網路可達。"
     elif isinstance(e, (httpx.RemoteProtocolError, httpx.ReadError)):
-        why = f"和模型伺服器{where}的連線中途斷掉。請再試一次；一直這樣的話，請通知 IT。"
+        why = f"和模型伺服器{where}的連線中途斷掉，請稍後再試。"
     elif isinstance(e, httpx.PoolTimeout):
         why = "penna 同時送出的模型請求太多，等不到可用的連線。請等一下再試。"
     elif isinstance(e, httpx.TimeoutException):
-        why = f"模型伺服器{where}太久沒有回應。請稍後再試；一直這樣的話，請通知 IT。"
+        why = f"模型伺服器{where}回應逾時，請稍後再試。"
     elif status in (401, 403):
-        why = f"模型伺服器拒絕了這台電腦的 API key（{status}）。請 IT 確認 penna 的 API key 設定。"
+        why = f"模型伺服器拒絕了 API key（{status}），請在 /model 確認 API key 設定。"
     elif isinstance(e, ModelEndpointError) or status == 404:
-        why = f"模型伺服器{where}找不到設定的模型或服務位址（{status or 404}）。請 IT 確認模型名稱與位址。"
+        why = f"模型伺服器{where}找不到設定的模型或服務位址（{status or 404}），請在 /model 確認模型名稱與位址。"
     elif status == 429 or "rate limit" in text:
         why = "模型伺服器現在太忙（429）。請等一下再試。"
     elif isinstance(status, int) and status >= 500:
-        why = f"模型伺服器發生錯誤（{status}）。請稍後再試；一直這樣的話，請通知 IT。"
+        why = f"模型伺服器發生內部錯誤（{status}），請稍後再試。"
     else:
         why = "模型呼叫失敗。"
     return f"{why}\n技術細節：{type(e).__name__}: {scrub_error_text(str(e))}"
@@ -262,6 +261,9 @@ async def _protocol_lines(resp: httpx.Response) -> AsyncIterator[str]:
             yield line
 
 
+_SSE_RESCHEDULE_INTERVAL_S = 0.5
+
+
 async def _sse_chunks(
     resp: httpx.Response,
     secrets: tuple[str, ...] = (),
@@ -271,41 +273,63 @@ async def _sse_chunks(
 ) -> AsyncIterator[dict[str, Any]]:
     timeout = float_constant("MODEL_REQUEST_TIMEOUT_S") if idle_timeout_s is None else float(idle_timeout_s)
     enforce_idle = math.isfinite(timeout) and timeout > 0
-    deadline = time.monotonic() + timeout if enforce_idle else 0.0
     lines = _protocol_lines(resp).__aiter__()
-    while True:
-        try:
-            if enforce_idle:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise httpx.ReadTimeout(f"SSE idle timeout ({timeout:g}s) without data frames")
-                async with asyncio.timeout(remaining):
+    if not enforce_idle:
+        async for line in lines:
+            if not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if data == "[DONE]":
+                if done_flag is not None:
+                    done_flag[0] = True
+                return
+            if not data:
+                continue
+            chunk = loads_untrusted(data)
+            if not isinstance(chunk, dict):
+                raise ModelHTTPError(0, "Invalid SSE data frame: expected JSON object")
+            if chunk.get("error"):
+                err = chunk["error"]
+                message = str(err.get("message") or err) if isinstance(err, dict) else str(err)
+                raise ModelHTTPError(0, scrub_error_text(message, secrets))
+            yield chunk
+        return
+
+    loop = asyncio.get_running_loop()
+    now = loop.time()
+    reschedule_step = min(_SSE_RESCHEDULE_INTERVAL_S, timeout * 0.25)
+    last_reschedule = now
+    timer = asyncio.timeout_at(now + timeout)
+    try:
+        async with timer:
+            while True:
+                try:
                     line = await lines.__anext__()
-            else:
-                line = await lines.__anext__()
-        except StopAsyncIteration:
-            return
-        except TimeoutError as exc:
-            raise httpx.ReadTimeout(f"SSE idle timeout ({timeout:g}s) without data frames") from exc
-        if not line.startswith("data:"):
-            continue
-        data = line[5:].strip()
-        if data == "[DONE]":
-            if done_flag is not None:
-                done_flag[0] = True
-            return
-        if not data:
-            continue
-        chunk = loads_untrusted(data)
-        if not isinstance(chunk, dict):
-            raise ModelHTTPError(0, "Invalid SSE data frame: expected JSON object")
-        if enforce_idle:
-            deadline = time.monotonic() + timeout
-        if chunk.get("error"):
-            err = chunk["error"]
-            message = str(err.get("message") or err) if isinstance(err, dict) else str(err)
-            raise ModelHTTPError(0, scrub_error_text(message, secrets))
-        yield chunk
+                except StopAsyncIteration:
+                    return
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    if done_flag is not None:
+                        done_flag[0] = True
+                    return
+                if not data:
+                    continue
+                chunk = loads_untrusted(data)
+                if not isinstance(chunk, dict):
+                    raise ModelHTTPError(0, "Invalid SSE data frame: expected JSON object")
+                now = loop.time()
+                if now - last_reschedule >= reschedule_step:
+                    timer.reschedule(now + timeout)
+                    last_reschedule = now
+                if chunk.get("error"):
+                    err = chunk["error"]
+                    message = str(err.get("message") or err) if isinstance(err, dict) else str(err)
+                    raise ModelHTTPError(0, scrub_error_text(message, secrets))
+                yield chunk
+    except TimeoutError as exc:
+        raise httpx.ReadTimeout(f"SSE idle timeout ({timeout:g}s) without data frames") from exc
 
 
 _FENCE_RX = re.compile(r"^\s*```(?:json)?\s*\n?(.*?)\n?\s*```\s*$", re.S | re.I)

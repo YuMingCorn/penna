@@ -76,6 +76,65 @@ def test_guard_catches_illegal_cross_layer_dependency(tmp_path: Path) -> None:
     assert "boundary.subpackage_allowlist" in rule_ids
 
 
+def test_guard_catches_deferred_module_runtime_cycle_and_allows_type_checking(tmp_path: Path) -> None:
+    repo = _scaffold_min_repo(tmp_path)
+    mod_a = repo / "src" / "penna" / "utils" / "cycle_a.py"
+    mod_b = repo / "src" / "penna" / "utils" / "cycle_b.py"
+    mod_a.write_text('"""Cycle A."""\n\nfrom penna.utils import cycle_b\n\nVAL = 1\n', encoding="utf-8")
+    mod_b.write_text(
+        '"""Cycle B."""\n\ndef deferred() -> int:\n    from penna.utils import cycle_a\n    return cycle_a.VAL\n',
+        encoding="utf-8",
+    )
+    baseline = guard.build_baseline_from_repo(repo, with_mypy_cli=False)
+    report = guard.evaluate_guard(repo, baseline, with_mypy_cli=False)
+    cycles = [v for v in report.violations if v.rule_id == "boundary.module_cycle"]
+    assert cycles
+    assert "penna.utils.cycle_a" in cycles[0].message
+    assert "penna.utils.cycle_b" in cycles[0].message
+
+    # Deferred import inside match/case is also caught by S8
+    mod_b.write_text(
+        '"""Cycle B."""\n\n'
+        "def via_match(x: int) -> int:\n"
+        "    match x:\n"
+        "        case 1:\n"
+        "            from penna.utils import cycle_a\n"
+        "            return cycle_a.VAL\n"
+        "        case _:\n"
+        "            return 0\n",
+        encoding="utf-8",
+    )
+    report_match = guard.evaluate_guard(repo, baseline, with_mypy_cli=False)
+    assert any(v.rule_id == "boundary.module_cycle" for v in report_match.violations)
+
+    # Deferred import inside except* (TryStar) is also caught by S8
+    mod_b.write_text(
+        '"""Cycle B."""\n\n'
+        "def via_trystar() -> int:\n"
+        "    try:\n"
+        "        return 0\n"
+        "    except* ValueError:\n"
+        "        from penna.utils import cycle_a\n"
+        "        return cycle_a.VAL\n",
+        encoding="utf-8",
+    )
+    report_star = guard.evaluate_guard(repo, baseline, with_mypy_cli=False)
+    assert any(v.rule_id == "boundary.module_cycle" for v in report_star.violations)
+
+    # TYPE_CHECKING-only back-edge clears S8 cycle violation
+    mod_b.write_text(
+        '"""Cycle B."""\n\n'
+        "from typing import TYPE_CHECKING\n"
+        "if TYPE_CHECKING:\n"
+        "    from penna.utils import cycle_a\n\n"
+        "def clean() -> int:\n"
+        "    return 1\n",
+        encoding="utf-8",
+    )
+    report_clean = guard.evaluate_guard(repo, baseline, with_mypy_cli=False)
+    assert not any(v.rule_id == "boundary.module_cycle" for v in report_clean.violations)
+
+
 def test_guard_catches_broken_lazy_target_statically(tmp_path: Path) -> None:
     repo = _scaffold_min_repo(tmp_path)
     baseline = guard.build_baseline_from_repo(repo, with_mypy_cli=False)
@@ -88,6 +147,41 @@ def test_guard_catches_broken_lazy_target_statically(tmp_path: Path) -> None:
     broken = [v for v in report.violations if v.rule_id == "magic.lazy_target_broken"]
     assert broken
     assert "penna.runtime.deleted_mod" in broken[0].message
+
+
+def test_guard_validates_lazy_barrel_exports_and_rejects_broken_targets(tmp_path: Path) -> None:
+    repo = _scaffold_min_repo(tmp_path)
+    model_dir = repo / "src" / "penna" / "model"
+    model_dir.mkdir(parents=True, exist_ok=True)
+    (model_dir / "real.py").write_text('"""Real model helper."""\n\nX = 1\n', encoding="utf-8")
+    init_py = model_dir / "__init__.py"
+    init_py.write_text(
+        '"""Lazy barrel."""\n'
+        "import importlib\n"
+        '_LAZY_IMPORTS = {"X": ("penna.model.real", "X")}\n'
+        '__all__ = ["X"]\n'
+        "def __getattr__(name: str) -> object:\n"
+        "    mod_name, attr = _LAZY_IMPORTS[name]\n"
+        "    return getattr(importlib.import_module(mod_name), attr)\n",
+        encoding="utf-8",
+    )
+    baseline = guard.build_baseline_from_repo(repo, with_mypy_cli=False)
+    assert guard.evaluate_guard(repo, baseline, with_mypy_cli=False).ok
+
+    init_py.write_text(
+        '"""Lazy barrel."""\n'
+        "import importlib\n"
+        '_LAZY_IMPORTS = {"X": ("penna.model.missing", "X")}\n'
+        '__all__ = ["X", "Y"]\n'
+        "def __getattr__(name: str) -> object:\n"
+        "    mod_name, attr = _LAZY_IMPORTS[name]\n"
+        "    return getattr(importlib.import_module(mod_name), attr)\n",
+        encoding="utf-8",
+    )
+    report = guard.evaluate_guard(repo, baseline, with_mypy_cli=False)
+    broken = [v.message for v in report.violations if v.rule_id == "magic.lazy_target_broken"]
+    assert any("penna.model.missing" in m for m in broken)
+    assert any("'Y'" in m and "_LAZY_IMPORTS" in m for m in broken)
 
 
 def test_guard_catches_quality_and_security_redlines_on_new_file(tmp_path: Path) -> None:
