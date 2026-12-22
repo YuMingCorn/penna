@@ -3,7 +3,7 @@
 
 # Penna Codebase Map
 
-Static navigation index for `src/penna/` (192 Python files, 84,682 lines, 11 subpackages). All module paths below are relative to `src/penna/`.
+Static navigation index for `src/penna/` (192 Python files, 84,619 lines, 11 subpackages). All module paths below are relative to `src/penna/`.
 Full signatures, imported-by and tested-by live in `docs/codemap/<subpkg>.md`; signatures there are abbreviated with `...` and long name lists end with `(+N more)`.
 Visual architecture suites: `docs/diagrams/penna/index.html` and `docs/diagrams/guardrails/index.html`.
 
@@ -23,7 +23,7 @@ Enforced acyclic DAG (`scripts/guard.py` + `tests/test_architecture_layers.py`):
 | [`tools/`](docs/codemap/tools.md) | 24 | 8,172 | `config`, `context`, `sandbox`, `task`, `utils` | `config`, `context`, `sandbox`, `task`, `utils` | ToolRegistry, built-in file/bash/web/symbol/browser tools, and modern MCP client |
 | [`trace/`](docs/codemap/trace.md) | 6 | 3,413 | `config`, `model`, `utils` | `config`, `model`, `utils` | Lossless execution trace recorder, observability log, cache diagnostics, SFT/ATIF export |
 | [`sandbox/`](docs/codemap/sandbox.md) | 3 | 1,331 | `utils` | `config`, `utils` | OS sandboxing backends (Job Object/bwrap/seatbelt/Docker/WSL) and allowlist proxy |
-| [`cli/`](docs/codemap/cli.md) | 63 | 30,392 | `config`, `context`, `model`, `permission`, `runtime`, `sandbox`, `task`, `tools`, `trace`, `utils` | `config`, `context`, `model`, `permission`, `runtime`, `sandbox`, `task`, `tools`, `trace`, `utils` | Lazy-boot CLI entrypoint, fullscreen prompt_toolkit TUI, renderers, panels, slash commands, trace CLI, ACP |
+| [`cli/`](docs/codemap/cli.md) | 63 | 30,329 | `config`, `context`, `model`, `permission`, `runtime`, `sandbox`, `task`, `tools`, `trace`, `utils` | `config`, `context`, `model`, `permission`, `runtime`, `sandbox`, `task`, `tools`, `trace`, `utils` | Lazy-boot CLI entrypoint, fullscreen prompt_toolkit TUI, renderers, panels, slash commands, trace CLI, ACP |
 
 ## 2. Business Capability & Feature Quick-Find
 
@@ -238,7 +238,7 @@ Enforced acyclic DAG (`scripts/guard.py` + `tests/test_architecture_layers.py`):
 - `cli/app.py` (1525L)
 - `cli/args.py` (318L)
 - `cli/ask_form.py` (388L)
-- `cli/banner.py` (164L)
+- `cli/banner.py` (163L)
 - `cli/bootstrap.py` (56L)
 - `cli/clipboard.py` (183L): Cross-platform clipboard writer with native OS backends and an OSC 52 fallback.
 - `cli/commands/__init__.py` (183L): Slash command registry and domain command handlers. — `__all__` `ALIASES`, `CLASSIFIER_DISABLED_JUDGES_REASON`, `CLASSIFIER_UNAVAILABLE_ROUTE_REASON`, `COMMANDS`, `HANDLERS`, `HIDDEN_CONFIG_UI_KEYS`, `App`, `Result` (+31 more)
@@ -255,8 +255,8 @@ Enforced acyclic DAG (`scripts/guard.py` + `tests/test_architecture_layers.py`):
 - `cli/history.py` (173L)
 - `cli/idle_wake.py` (59L)
 - `cli/input_layer.py` (1124L)
-- `cli/interactive.py` (1131L): Interactive TUI wiring, task/activity projection, REPL dispatch loop, and session startup helpers.
-- `cli/keymap.py` (500L): Prompt key bindings and VT input parsing, including kitty keyboard protocol detection.
+- `cli/interactive.py` (1130L): Interactive TUI wiring, task/activity projection, REPL dispatch loop, and session startup helpers.
+- `cli/keymap.py` (497L): Prompt key bindings and VT input parsing, including kitty keyboard protocol detection.
 - `cli/launch.py` (461L)
 - `cli/lifecycle.py` (352L): Session and process lifecycle management: SIGINT handling, graceful/forced teardown, WAL fsync.
 - `cli/pager.py` (322L): Fullscreen transcript and long-output pager with themed CJK-aware wrapping.
@@ -272,17 +272,17 @@ Enforced acyclic DAG (`scripts/guard.py` + `tests/test_architecture_layers.py`):
 - `cli/panels/widgets.py` (352L): Shared layout chrome, tab headers, option pickers, and slider controls for CLI panels.
 - `cli/quill.py` (110L)
 - `cli/render/__init__.py` (132L): CLI rendering package façade re-exporting public symbols from render submodules. — `__all__` `AGENT_DOT_STYLE`, `CARD_STATE_STYLE`, `GLYPH_FALLBACK`, `MIN_TASK_CELLS`, `STOP_LABELS`, `THINKING_PUT_INTERVAL_S`, `THINKING_STYLE`, `TOOL_RENDER_SPECS` (+51 more)
-- `cli/render/cards.py` (395L): Transcript card projection, spill-to-disk, and Rich card renderers.
+- `cli/render/cards.py` (394L): Transcript card projection, spill-to-disk, and Rich card renderers.
 - `cli/render/json_out.py` (93L): Structured JSON and streaming-JSON output adapter for headless CLI modes.
 - `cli/render/primitives.py` (227L): Shared Rich display primitives, formatting helpers, and style constants for CLI rendering.
 - `cli/render/renderer.py` (1148L): Stateful terminal Renderer and runtime event dispatch table.
-- `cli/render/status.py` (391L): Status line composition, cell-width cropping, and responsive segment degradation.
+- `cli/render/status.py` (390L): Status line composition, cell-width cropping, and responsive segment degradation.
 - `cli/render/subagent.py` (162L): Rich card projection for SubagentTimeline snapshots (History Inspector detail subview). — `__all__` `render_subagent_detail_lines`, `timeline_tool_cards`
 - `cli/render/tools.py` (552L): Tool-specific rendering registry, diff formatting, argument previews, and result summaries.
 - `cli/screen/__init__.py` (94L): Full-screen TUI package for Penna CLI. — `__all__` `BUSY_LINGER_S`, `CANCEL_ESCALATE_NOTICE`, `CANCEL_ESCALATE_S`, `CHOICE_GUARD_S`, `CHOICE_PLACEHOLDER`, `COALESCED_TICK_S`, `COMPLETION_MAX_ROWS`, `COMPLETION_MIN_TRANSCRIPT_ROWS` (+32 more)
-- `cli/screen/bindings.py` (592L): Key binding registration helpers for FullScreen.
+- `cli/screen/bindings.py` (569L): Key binding registration helpers for FullScreen.
 - `cli/screen/controls.py` (261L): UI controls, Question/UiContext models, and hint/completion constants.
-- `cli/screen/fullscreen.py` (1792L): FullScreen prompt_toolkit application controller for Penna CLI.
+- `cli/screen/fullscreen.py` (1759L): FullScreen prompt_toolkit application controller for Penna CLI.
 - `cli/screen/overlays.py` (391L): Stateless overlay, fragment, paste, clipboard, and completion helpers for FullScreen.
 - `cli/screen/transcript.py` (448L): Transcript buffer, fragment wrapping/formatting helpers, and TranscriptSink.
 - `cli/shell_escape.py` (365L)

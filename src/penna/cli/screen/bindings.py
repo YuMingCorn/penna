@@ -11,7 +11,6 @@ from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.keys import Keys
 
 from penna.cli.keymap import (
-    ACTIVITY_VIEWER_KEY,
     add_ignore_alt_chords,
     add_prompt_bindings,
     add_screen_action_bindings,
@@ -24,7 +23,6 @@ from penna.cli.screen.controls import (
     SECOND_PRESS_S,
 )
 from penna.cli.tui_state import Focus
-from penna.config.primitives import env_first
 
 if TYPE_CHECKING:
     from prompt_toolkit.key_binding import KeyPressEvent
@@ -241,19 +239,6 @@ def bind_composer_keys(screen: FullScreen, kb: KeyBindings, filters: dict[str, A
     def _double_escape_composer(event):
         _handle_escape(double=True)
 
-    @kb.add("c-g", filter=composing & ~in_footer & ~is_searching)
-    async def _open_external_editor(event):
-        if (
-            not screen._vt
-            and screen.editor_runner is None
-            and screen.editor_command is None
-            and not env_first("VISUAL", "EDITOR")
-        ):
-            screen.notice = "非互動終端不支援預設外部編輯器"
-            screen.app.invalidate()
-            return
-        await screen.open_external_editor()
-
     def _finish_exit(*, forced: bool) -> None:
         screen._confirm_exit_count = None
         screen._confirm_exit_forced = False
@@ -328,10 +313,6 @@ def bind_composer_keys(screen: FullScreen, kb: KeyBindings, filters: dict[str, A
             screen._fail_question()
         elif buf.text:
             buf.delete(1)
-        elif second("c-d"):
-            _try_exit(forced=False)
-        else:
-            screen.notice = "再按一次 Ctrl+D 離開"
 
     @kb.add("up", filter=composing & ~in_footer & Condition(lambda: not screen.input_area.text))
     def _pull_back(event):
@@ -440,10 +421,6 @@ def bind_footer_keys(screen: FullScreen, kb: KeyBindings, filters: dict[str, Any
         can_background=Condition(lambda: screen._request_running),
         empty_input=empty_box & ~in_footer,
     )
-
-    @kb.add(*ACTIVITY_VIEWER_KEY, filter=composing)
-    def _open_activity_viewer(event):
-        screen.open_activity_viewer()
 
     @kb.add("c-t", filter=composing)
     def _toggle_tasks(event):
@@ -554,7 +531,7 @@ def bind_exit_confirm_keys(
 
     for cancel_key in ("escape", "enter", "c-d", "up", "down", "left", "right",
                        "tab", "s-tab", "pageup", "pagedown", "c-home", "c-end",
-                       "backspace", "delete", "c-o", "c-t", "c-l", "c-b", ACTIVITY_VIEWER_KEY, "f2", "f3", "f4"):
+                       "backspace", "delete", "c-o", "c-t", "c-l", "c-b", "f2", "f3", "f4"):
         keys = cancel_key if isinstance(cancel_key, tuple) else (cancel_key,)
 
         @kb.add(*keys, filter=confirming_exit & ~shutting_down, eager=True)

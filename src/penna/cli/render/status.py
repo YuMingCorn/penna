@@ -9,7 +9,6 @@ from rich.cells import cell_len
 from rich.console import Console
 from rich.text import Text
 
-from penna.cli.keymap import ACTIVITY_VIEWER_LABEL
 from penna.cli.render.primitives import (
     bar_style,
     can_print,
@@ -130,16 +129,16 @@ def _status_agents_seg(
         compact_bg_parts.append(f"{activities}bg")
 
     if bg_parts:
-        full_txt = f"{sep.join(bg_parts)}{sep}{ACTIVITY_VIEWER_LABEL}"
-        compact_txt = f"{' '.join(compact_bg_parts)}{sep}{ACTIVITY_VIEWER_LABEL}"
+        full_txt = sep.join(bg_parts)
+        compact_txt = " ".join(compact_bg_parts)
         return (
             Text(safe(console, full_txt), style=theme.info, no_wrap=True),
             Text(safe(console, compact_txt), style=theme.info, no_wrap=True),
         )
     if panel_rows > 0:
         return (
-            Text(safe(console, f"{panel_rows} bg{sep}{ACTIVITY_VIEWER_LABEL}"), style="dim", no_wrap=True),
-            Text(safe(console, f"{panel_rows}bg{sep}{ACTIVITY_VIEWER_LABEL}"), style="dim", no_wrap=True),
+            Text(safe(console, f"{panel_rows} bg"), style="dim", no_wrap=True),
+            Text(safe(console, f"{panel_rows}bg"), style="dim", no_wrap=True),
         )
     return None, None
 
