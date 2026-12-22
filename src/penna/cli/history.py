@@ -9,7 +9,7 @@ import time
 from collections.abc import AsyncIterator, Iterable
 from pathlib import Path
 
-from penna.context.config import user_config_dir
+from penna.config.primitives import mask_api_key, user_config_dir
 from penna.utils.file_lock import file_lock
 
 HISTORY_FILE = "input_history.jsonl"
@@ -40,8 +40,6 @@ _API_KEY_FLAG = re.compile(r"(\s--api-key(?:=|\s+))(\S+)", re.IGNORECASE)
 
 def mask_command_secrets(text: str) -> str:
     """畫面回顯用：/model add ... --api-key 金鑰 只顯示遮罩（sk-***1234）。"""
-    from penna.context.config import mask_api_key
-
     if not text.lstrip().startswith("/"):
         return text
     return _API_KEY_FLAG.sub(lambda m: m.group(1) + (mask_api_key(m.group(2)) or "****"), text)

@@ -70,6 +70,7 @@ from penna.tools import ToolRegistry, default_tools
 from penna.tools.bash import JobManager
 from penna.utils.async_ops import accepts_kwarg
 from penna.utils.redact import redact
+from penna.utils.shell import Shell
 
 if TYPE_CHECKING:
     from penna.context.compact import CompactionConfig
@@ -88,6 +89,7 @@ if TYPE_CHECKING:
     from penna.tools.base import Tool
     from penna.tools.browser import BrowserSession
     from penna.tools.mcp import MCPManager
+    from penna.tools.remote.backend import RemoteWorkspace
     from penna.utils import events as ev
 
 
@@ -112,6 +114,7 @@ class RuntimeServices:
     sandbox_policy: SandboxPolicy | None = policy(Inherit.INHERIT, default=None)
     sandbox_status: SandboxStatus | None = policy(Inherit.INHERIT, default=None)
     sandbox_proxy: SandboxAllowlistProxy | None = policy(Inherit.INHERIT, default=None)
+    remote: RemoteWorkspace | None = policy(Inherit.INHERIT, default=None)
     owner_ids: Iterator[int] = policy(Inherit.INHERIT, default_factory=lambda: itertools.count(1), repr=False)
     _background_event_sink: Callable[[ev.Event], None] | None = policy(Inherit.INHERIT, default=None, repr=False)
     _shared_workspace_locks: dict[str, asyncio.Lock] = policy(Inherit.INHERIT, default_factory=dict, repr=False)
@@ -207,6 +210,7 @@ class RuntimeServices:
                 *([self.browser.close] if self.browser is not None else []),
                 *([self.mcp.close_all] if self.mcp is not None else []),
                 *([self.sandbox_proxy.stop] if self.sandbox_proxy is not None else []),
+                *([self.remote.aclose] if self.remote is not None else []),
                 self.background_tasks.shutdown,
                 self.memory_extractor.aclose,
                 self.model_pool.aclose,
@@ -330,6 +334,14 @@ class Agent:
                 return await ask_model(pool.failover(pool.for_role("classifier"), role="classifier"), prompt, on_usage)
 
             hooks.prompt_runner = prompt_runner
+
+    @property
+    def is_remote(self) -> bool:
+        return self.services.remote is not None
+
+    @property
+    def remote(self) -> RemoteWorkspace | None:
+        return self.services.remote
 
     @property
     def lead_model(self) -> ModelClient | None:
@@ -511,6 +523,21 @@ class Agent:
         trace = session.trace
         ephemeral = getattr(session, "ephemeral_root", None)
         extra_read_roots = (ephemeral,) if isinstance(ephemeral, Path) else ()
+        remote = self.services.remote
+        if remote is not None and remote.worker_info is not None:
+            return CheckScope(
+                self.config.mode,
+                self.scope.workdir,
+                trace.root / "outputs" if trace is not None else None,
+                self.config.deny_asks,
+                is_lead=self.scope.is_lead,
+                memory_read_only=self.config.memory_read_only,
+                extra_read_roots=extra_read_roots,
+                remote_workdir=remote.cwd,
+                remote_home=remote.home,
+                remote_repo_root=remote.git_root,
+                remote_platform=remote.platform or "linux",
+            )
         return CheckScope(
             self.config.mode,
             self.scope.workdir,
@@ -765,12 +792,26 @@ class Agent:
         if scope.inherited_static_prefix is not None:
             blocks = list(scope.inherited_static_prefix)
         else:
-            blocks = static_system_blocks(
-                scope.workdir,
-                language=cfg.language,
-                context_tokens=self.window_tokens(),
-                lean=not scope.include_skills and not scope.include_memory,
-            )
+            remote = self.services.remote
+            if remote is not None and remote.worker_info is not None:
+                blocks = static_system_blocks(
+                    scope.workdir,
+                    shell=Shell("bash", remote.shell_label),
+                    language=cfg.language,
+                    context_tokens=self.window_tokens(),
+                    lean=not scope.include_skills and not scope.include_memory,
+                    remote_target=remote.canonical_uri,
+                    remote_workdir=remote.cwd,
+                    remote_platform=remote.platform or "linux",
+                    remote_is_git_repo=remote.is_git_repo,
+                )
+            else:
+                blocks = static_system_blocks(
+                    scope.workdir,
+                    language=cfg.language,
+                    context_tokens=self.window_tokens(),
+                    lean=not scope.include_skills and not scope.include_memory,
+                )
             if self.services.project:
                 blocks += self.services.project.section_texts(
                     tool_names=scope.tools.names(),

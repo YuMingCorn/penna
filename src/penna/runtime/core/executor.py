@@ -351,7 +351,9 @@ class StreamingToolExecutor:
                                 agent=agent, session=self.session, child_env=agent.services.child_env,
                                 max_background_jobs=agent.config.max_background_jobs,
                                 read_mtimes=agent.scope.read_mtimes,
-                                sandbox_policy=agent.services.sandbox_policy)
+                                sandbox_policy=agent.services.sandbox_policy,
+                                remote=agent.services.remote,
+                                remote_mtimes=agent.scope.remote_mtimes)
         self.breaker = breaker if breaker is not None else CallBreaker(agent.config.repeat_failure_limit)
         self.loop_guard = loop_guard
         self.loop_break_stop: str | None = None
@@ -991,7 +993,7 @@ def _discard_task_exception(task: asyncio.Future[Any]) -> None:
 async def _call_tool(tool: Tool, args: dict[str, Any], tctx: ToolContext, *,
                      on_thread: Callable[[asyncio.Future[Any]], None] | None = None) -> ToolOutput:
     try:
-        if on_thread is not None and (sync_fn := _sync_runner(tool.run)) is not None:
+        if on_thread is not None and tctx.remote is None and (sync_fn := _sync_runner(tool.run)) is not None:
             inner = asyncio.ensure_future(asyncio.to_thread(sync_fn, args, tctx))
             inner.add_done_callback(_discard_task_exception)
             on_thread(inner)

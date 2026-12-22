@@ -5,8 +5,10 @@ import bisect
 import difflib
 import json
 import os
+import posixpath
 import re
 import warnings
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -32,15 +34,20 @@ from penna.tools.files.read import (
     memory_stores,
     read_hashes,
     remember_mtime,
+    remember_remote_state,
+    remote_read_digests,
     seen_memory_hash,
     set_memory_hash,
     stale_read,
     too_large,
 )
+from penna.tools.remote.transport import RemoteConnectionError, RemoteRpcError
 from penna.utils.documents import BINARY_DOCUMENTS, document_suffix
+from penna.utils.remote import normalize_remote_posix, validate_remote_posix_input
 from penna.utils.temp_files import write_atomic
 
 SYNTAX_CHECK_MAX_CHARS = 100_000
+_REMOTE_EDIT_MAX_BYTES = 8 * 1024 * 1024
 EOL_SAMPLE_BYTES = 1 << 20
 QUOTE_FOLD = str.maketrans({"‘": "'", "’": "'", "“": '"', "”": '"'})
 
@@ -52,32 +59,38 @@ DOCUMENT_WRITER_HINTS = (
 )
 
 
-def _refuse_document(p: Path) -> str:
-    suffix = document_suffix(p)
+def _refuse_document_suffix(suffix: str) -> str:
     if suffix not in BINARY_DOCUMENTS:
         return ""
     hint = next((hint for suffixes, hint in DOCUMENT_WRITER_HINTS if suffix in suffixes), "Write a .md or .txt file instead.")
     return f"Error: {suffix} is a binary document format; writing text into it would corrupt the file. {hint}"
 
 
-def _syntax_diagnostic(p: Path, text: str) -> str:
+def _refuse_document(p: Path) -> str:
+    return _refuse_document_suffix(document_suffix(p))
+
+
+def _refuse_document_posix(posix_path: str) -> str:
+    base = posixpath.basename(posix_path)
+    return _refuse_document_suffix(posixpath.splitext(base)[1].lower())
+
+
+def _syntax_diagnostic_parts(filename: str, name: str, ext: str, parts: tuple[str, ...], text: str) -> str:
     if len(text) > SYNTAX_CHECK_MAX_CHARS:
         return ""
     clean = text.lstrip("\ufeff")
-    ext = p.suffix.lower()
     if ext == ".py":
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", SyntaxWarning)
-                ast.parse(clean, filename=str(p))
+                ast.parse(clean, filename=filename)
         except SyntaxError as e:
             return f"[diagnostic] Python SyntaxError at line {e.lineno}: {e.msg}"
         except (ValueError, RecursionError, MemoryError):
             return ""
     elif ext == ".json":
-        # 跳過常見允許註解的 JSONC 檔案（如 tsconfig*.json、.vscode/*.json）
-        low_name = p.name.lower()
-        if low_name.startswith("tsconfig") or ".vscode" in {part.lower() for part in p.parts}:
+        low_name = name.lower()
+        if low_name.startswith("tsconfig") or ".vscode" in {part.lower() for part in parts}:
             return ""
         try:
             json.loads(clean)
@@ -86,6 +99,17 @@ def _syntax_diagnostic(p: Path, text: str) -> str:
         except RecursionError:
             return ""
     return ""
+
+
+def _syntax_diagnostic(p: Path, text: str) -> str:
+    return _syntax_diagnostic_parts(str(p), p.name, p.suffix.lower(), p.parts, text)
+
+
+def _syntax_diagnostic_posix(posix_path: str, text: str) -> str:
+    base = posixpath.basename(posix_path)
+    ext = posixpath.splitext(base)[1].lower()
+    parts = tuple(part for part in posix_path.split("/") if part)
+    return _syntax_diagnostic_parts(posix_path, base, ext, parts, text)
 
 
 def _eol_of(text: str) -> str:
@@ -403,7 +427,7 @@ def _diff_snippet(before: str, after: str, label: str, max_lines: int | None = N
     return "\n".join(lines)
 
 
-def validate_edit_args(args: dict[str, Any]) -> str | None:
+def validate_edit_args(args: Mapping[str, object]) -> str | None:
     old = args.get("old_string")
     new = args.get("new_string")
     if isinstance(old, str) and isinstance(new, str) and old == new:
@@ -632,3 +656,226 @@ def edit_file(args: dict[str, Any], ctx: ToolContext, *, reindent: bool = True) 
     if diag:
         out += "\n" + diag
     return out + lint_suffix
+
+
+async def write_file_remote(
+    args: Mapping[str, object],
+    ctx: ToolContext,
+    *,
+    reject_syntax_errors: bool = False,
+) -> str:
+    """Create or overwrite a file atomically on the remote SSH workspace."""
+    if args.get("delete"):
+        return "Error: Memory file deletion (delete=true) is not supported on remote SSH targets in v1 (ADR 0011)."
+    content = args.get("content")
+    if not isinstance(content, str):
+        return "Error: content is required unless delete=true"
+    raw_path = str(args.get("file_path") or "")
+    if not raw_path:
+        return "Error: file_path is required"
+    if bad := validate_remote_posix_input(raw_path):
+        return f"Error: {bad}"
+    remote = ctx.remote
+    if remote is None:
+        return "Error: remote workspace is not configured"
+    try:
+        info = await remote.ensure_connected()
+        target_posix = normalize_remote_posix(info.cwd, raw_path, home=info.home)
+    except (RemoteConnectionError, RemoteRpcError, ValueError) as err:
+        return f"Error: {err}"
+    if refusal := _refuse_document_posix(target_posix):
+        return refusal
+    if reject_syntax_errors:
+        if diag := _syntax_diagnostic_posix(target_posix, content):
+            return f"Error: pre-write syntax check failed; file was not modified.\n{diag}"
+    expected_mtime = ctx.remote_mtimes.get(target_posix)
+    expected_sha256 = remote_read_digests(ctx).get(target_posix)
+    try:
+        res = await remote.write_file(
+            target_posix,
+            content,
+            create_parents=True,
+            expected_mtime=expected_mtime,
+            expected_sha256=expected_sha256,
+        )
+    except RemoteRpcError as err:
+        if err.code == "stale_file":
+            return "Error: file was modified externally since last Read; please Read it again before writing."
+        return f"Error: {err}"
+    except RemoteConnectionError as err:
+        return f"Error: {err}"
+    remember_remote_state(ctx, res.resolved, res.mtime, res.sha256)
+    diag = _syntax_diagnostic_posix(res.resolved, content)
+    out = f"Wrote {len(content)} chars to {raw_path}"
+    if diag:
+        out += f"\n{diag}"
+    return out
+
+
+def _format_remote_edit_output(
+    path_s: str,
+    resolved: str,
+    n_rep: int,
+    before: str,
+    after: str,
+    note: str = "",
+) -> str:
+    out = f"Edited {path_s} ({n_rep} replacement(s))"
+    if note:
+        out += f"\n({note})"
+    diff = _diff_snippet(before, after, path_s)
+    if diff:
+        out += "\n" + diff
+    diag = _syntax_diagnostic_posix(resolved, after)
+    if diag:
+        out += "\n" + diag
+    return out
+
+
+async def _edit_file_remote_fallback(
+    ctx: ToolContext,
+    target_posix: str,
+    path_s: str,
+    old: str,
+    new: str,
+    *,
+    replace_all: bool,
+    reindent: bool,
+    reject_syntax_errors: bool,
+    expected_mtime: float | None,
+    expected_sha256: str | None,
+) -> str:
+    remote = ctx.remote
+    if remote is None:
+        return "Error: remote workspace is not configured"
+    try:
+        read_res = await remote.read_file(target_posix, max_bytes=_REMOTE_EDIT_MAX_BYTES)
+    except (RemoteConnectionError, RemoteRpcError) as err:
+        return f"Error: {err}"
+    if read_res.is_dir:
+        return f"Error: {path_s} is a directory"
+    if read_res.too_large or read_res.data is None:
+        return (
+            f"Error: {path_s} is {read_res.size:,} bytes; this tool handles remote files up to "
+            f"{_REMOTE_EDIT_MAX_BYTES:,} bytes."
+        )
+    if expected_sha256 is not None and read_res.sha256 and read_res.sha256 != expected_sha256:
+        return "Error: file was modified externally since last Read; please Read it again before editing."
+    if expected_sha256 is None and expected_mtime is not None and abs(read_res.mtime - expected_mtime) > 1e-3:
+        return "Error: file was modified externally since last Read; please Read it again before editing."
+    try:
+        text = read_res.data.decode("utf-8")
+    except UnicodeDecodeError as err:
+        return f"Error: {err}"
+
+    computed = _compute_edit(text, old, new, path_s, replace_all=replace_all, reindent=reindent)
+    if isinstance(computed, str):
+        return computed
+    result, n_rep, note = computed
+    if reject_syntax_errors:
+        if diag := _syntax_diagnostic_posix(read_res.resolved, result):
+            return f"Error: pre-write syntax check failed; file was not modified.\n{diag}"
+    encoded_result = result.encode("utf-8")
+    if len(encoded_result) > _REMOTE_EDIT_MAX_BYTES:
+        return (
+            f"Error: edited {path_s} is {len(encoded_result):,} bytes; this tool handles remote files up to "
+            f"{_REMOTE_EDIT_MAX_BYTES:,} bytes."
+        )
+    cas_sha = read_res.sha256 or content_sha256(read_res.data)
+    try:
+        write_res = await remote.write_file(
+            read_res.resolved,
+            encoded_result,
+            create_parents=False,
+            expected_sha256=cas_sha,
+        )
+    except RemoteRpcError as err:
+        if err.code == "stale_file":
+            return "Error: file was modified externally since last Read; please Read it again before editing."
+        return f"Error: {err}"
+    except RemoteConnectionError as err:
+        return f"Error: {err}"
+    remember_remote_state(ctx, write_res.resolved, write_res.mtime, write_res.sha256)
+    return _format_remote_edit_output(path_s, write_res.resolved, n_rep, text, result, note)
+
+
+async def edit_file_remote(
+    args: Mapping[str, object],
+    ctx: ToolContext,
+    *,
+    reindent: bool = True,
+    reject_syntax_errors: bool = False,
+) -> str:
+    """Replace text atomically on the remote SSH workspace with resilient match fallback."""
+    path_s = str(args.get("file_path") or "")
+    if not path_s:
+        return "Error: file_path is required"
+    if bad := validate_remote_posix_input(path_s):
+        return f"Error: {bad}"
+    if invalid := validate_edit_args(args):
+        return invalid
+    raw_old = args.get("old_string", "")
+    raw_new = args.get("new_string", "")
+    old = raw_old if isinstance(raw_old, str) else ""
+    new = raw_new if isinstance(raw_new, str) else ""
+    replace_all = bool(args.get("replace_all"))
+    remote = ctx.remote
+    if remote is None:
+        return "Error: remote workspace is not configured"
+    try:
+        info = await remote.ensure_connected()
+        target_posix = normalize_remote_posix(info.cwd, path_s, home=info.home)
+    except (RemoteConnectionError, RemoteRpcError, ValueError) as err:
+        return f"Error: {err}"
+    if refusal := _refuse_document_posix(target_posix):
+        return refusal
+
+    expected_mtime = ctx.remote_mtimes.get(target_posix)
+    expected_sha256 = remote_read_digests(ctx).get(target_posix)
+
+    if old and not reject_syntax_errors:
+        try:
+            res = await remote.edit_file(
+                target_posix,
+                old,
+                new,
+                replace_all=replace_all,
+                expected_mtime=expected_mtime,
+                expected_sha256=expected_sha256,
+                max_bytes=_REMOTE_EDIT_MAX_BYTES,
+            )
+        except RemoteConnectionError as err:
+            return f"Error: {err}"
+        except RemoteRpcError as err:
+            if err.code == "stale_file":
+                return "Error: file was modified externally since last Read; please Read it again before editing."
+            if err.code == "too_large":
+                return (
+                    f"Error: {path_s} exceeds the remote edit size limit "
+                    f"({_REMOTE_EDIT_MAX_BYTES:,} bytes): {err.message}"
+                )
+            if err.code == "ambiguous_match":
+                return f"Error: {err.message}"
+            if err.code != "not_found_match":
+                return f"Error: {err}"
+        else:
+            before = res.before_bytes.decode("utf-8", errors="replace")
+            after = res.after_bytes.decode("utf-8", errors="replace")
+            remember_remote_state(ctx, res.resolved, res.mtime, res.sha256)
+            return _format_remote_edit_output(path_s, res.resolved, res.replacements, before, after)
+
+    if not old:
+        return f"Error: old_string not found in {path_s}"
+
+    return await _edit_file_remote_fallback(
+        ctx,
+        target_posix,
+        path_s,
+        old,
+        new,
+        replace_all=replace_all,
+        reindent=reindent,
+        reject_syntax_errors=reject_syntax_errors,
+        expected_mtime=expected_mtime,
+        expected_sha256=expected_sha256,
+    )

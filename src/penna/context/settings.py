@@ -112,8 +112,9 @@ class Settings:
     routing_layers: dict[str, dict[str, str]] = field(default_factory=dict)  # 角色 → {範圍: 該範圍分流到的節點}
 
     @classmethod
-    def load(cls, workdir: Path, home: Path | None = None, restrict_project: bool = False) -> Settings:
-        return load_settings(workdir, home=home, restrict_project=restrict_project)
+    def load(cls, workdir: Path, home: Path | None = None, restrict_project: bool = False,
+             *, include_project: bool = True) -> Settings:
+        return load_settings(workdir, home=home, restrict_project=restrict_project, include_project=include_project)
 
     def generated_settings(self) -> frozenset[str]:
         """The /config keys whose User Scope value is a Generated Default (the resolver reads them as the default)."""
@@ -613,10 +614,16 @@ def _strip_project_risks(data: dict[str, Any], path: Path) -> tuple[dict[str, An
     return _strip_unprompted_mode(_strip_project_allow(safe, source, items), source, items), items
 
 
-def load_settings(workdir: Path, home: Path | None = None, restrict_project: bool = False) -> Settings:
+def load_settings(workdir: Path, home: Path | None = None, restrict_project: bool = False,
+                  *, include_project: bool = True) -> Settings:
     s = Settings()
     read: set[str] = set()
-    for scope, path in zip(SCOPES, settings_files(Path(workdir), home)):
+    scoped_paths: list[tuple[Scope, Path]] = (
+        list(zip(SCOPES, settings_files(Path(workdir), home)))
+        if include_project
+        else [("user", penna_home(home) / "settings.json")]
+    )
+    for scope, path in scoped_paths:
         if not path.is_file():
             continue
         same_file = os.path.normcase(os.path.realpath(path))
@@ -648,21 +655,22 @@ def load_settings(workdir: Path, home: Path | None = None, restrict_project: boo
             s.unreadable.append(str(path))
             continue
         s.skipped.extend(skipped)
-    mcp_file = project_dir(workdir) / "mcp.json"
-    if mcp_file.is_file():
-        try:
-            mdata = _read_json(mcp_file)
-            raw_mcp = mdata.get("mcpServers") if isinstance(mdata, dict) else None
-            if raw_mcp is None and isinstance(mdata, dict):
-                raw_mcp = mdata
-            if restrict_project:
-                s.skipped.extend(_mcp_items(raw_mcp, str(mcp_file)))
-            else:
-                _merge_mcp_servers(s, raw_mcp)
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError) as e:
-            if isinstance(e, RecursionError):
-                e = SettingsFormatError("JSON 巢狀層數太深")
-            s.errors.append(f"{mcp_file}: {e}")
+    if include_project:
+        mcp_file = project_dir(workdir) / "mcp.json"
+        if mcp_file.is_file():
+            try:
+                mdata = _read_json(mcp_file)
+                raw_mcp = mdata.get("mcpServers") if isinstance(mdata, dict) else None
+                if raw_mcp is None and isinstance(mdata, dict):
+                    raw_mcp = mdata
+                if restrict_project:
+                    s.skipped.extend(_mcp_items(raw_mcp, str(mcp_file)))
+                else:
+                    _merge_mcp_servers(s, raw_mcp)
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError) as e:
+                if isinstance(e, RecursionError):
+                    e = SettingsFormatError("JSON 巢狀層數太深")
+                s.errors.append(f"{mcp_file}: {e}")
     return s
 
 

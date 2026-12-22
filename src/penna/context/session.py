@@ -22,6 +22,7 @@ from penna.utils.events import Event
 from penna.utils.file_lock import file_lock
 from penna.utils.json_text import dumps_utf8_safe, loads_untrusted
 from penna.utils.private_files import PRIVATE_FILE_MODE
+from penna.utils.remote import canonicalize_remote_uri, is_remote_uri
 
 if TYPE_CHECKING:
     from penna.trace.recorder import Trace
@@ -43,8 +44,15 @@ def is_subagent_session(path: Path) -> bool:
     return "." in path.stem
 
 
-def sessions_dir(workdir: Path) -> Path:
-    return user_project_dir(workdir)
+def _normalize_workspace_key(workspace_key: str | None) -> str | None:
+    if not workspace_key:
+        return None
+    return canonicalize_remote_uri(workspace_key) if is_remote_uri(workspace_key) else workspace_key
+
+
+def sessions_dir(workdir: Path | str, *, workspace_key: str | None = None) -> Path:
+    key = _normalize_workspace_key(workspace_key)
+    return user_project_dir(key if key is not None else workdir)
 
 
 @dataclass(frozen=True)
@@ -428,11 +436,11 @@ def _unanswered(messages: list[dict[str, Any]]) -> list[tuple[str, str]]:
     return open_calls
 
 
-def _resolve_session_path(workdir: Path, session_id: str) -> Path:
+def _resolve_session_path(workdir: Path | str, session_id: str, *, workspace_key: str | None = None) -> Path:
     stem = session_id.removesuffix(".jsonl")
     if not stem or "/" in stem or "\\" in stem or ".." in stem or "\x00" in stem or ":" in stem:
         raise FileNotFoundError(f"無效的對話存檔編號：{session_id!r}")
-    base = sessions_dir(workdir).resolve()
+    base = sessions_dir(workdir, workspace_key=workspace_key).resolve()
     path = (base / f"{stem}.jsonl").resolve()
     if not path.is_relative_to(base):
         raise FileNotFoundError(f"無效的對話存檔編號：{session_id!r}")
@@ -469,9 +477,11 @@ def _load_session_unlocked(
     read_only: bool = False,
     trace_enabled: bool = False,
     sandbox_status: dict[str, Any] | None = None,
+    workspace_key: str | None = None,
 ) -> "Session":
     s = _replay_session(cls, path, warnings)
     s.workdir = Path(workdir)
+    s.workspace_key = _normalize_workspace_key(workspace_key)
     s.sandbox_status = sandbox_status
     if traces_root is not None:
         s.traces_root = traces_root
@@ -504,10 +514,12 @@ def _format_recovery_note(orphans: list[Orphan]) -> str:
 class Session:
     def __init__(self, path: Path, messages: list[dict[str, Any]] | None = None, persist: bool = True,
                  workdir: Path | None = None, traces_root: Path | None = None,
-                 trace_enabled: bool = False, sandbox_status: dict[str, Any] | None = None):
+                 trace_enabled: bool = False, sandbox_status: dict[str, Any] | None = None,
+                 *, workspace_key: str | None = None):
         self.path = path
         self.id = path.stem
         self.workdir = workdir
+        self.workspace_key: str | None = _normalize_workspace_key(workspace_key)
         self.traces_root = traces_root if traces_root is not None else path.parent / "traces"
         self.messages: list[dict[str, Any]] = messages or []
         self.persist = persist
@@ -559,10 +571,13 @@ class Session:
 
     @classmethod
     def create(cls, workdir: Path, persist: bool = True, traces_root: Path | None = None,
-               trace_enabled: bool = False, sandbox_status: dict[str, Any] | None = None) -> "Session":
+               trace_enabled: bool = False, sandbox_status: dict[str, Any] | None = None,
+               *, workspace_key: str | None = None) -> "Session":
+        key = _normalize_workspace_key(workspace_key)
         sid = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
-        return cls(sessions_dir(workdir) / f"{sid}.jsonl", persist=persist, workdir=Path(workdir),
-                   traces_root=traces_root, trace_enabled=trace_enabled, sandbox_status=sandbox_status)
+        return cls(sessions_dir(workdir, workspace_key=key) / f"{sid}.jsonl", persist=persist, workdir=Path(workdir),
+                   traces_root=traces_root, trace_enabled=trace_enabled, sandbox_status=sandbox_status,
+                   workspace_key=key)
 
     def reload_from_disk(self) -> None:
         """Reload persisted records from disk under the active session lock so sequential --continue turns stay ordered."""
@@ -591,24 +606,28 @@ class Session:
 
     @classmethod
     def load(cls, workdir: Path, session_id: str, traces_root: Path | None = None,
-             trace_enabled: bool = False, sandbox_status: dict[str, Any] | None = None) -> "Session":
-        path = _resolve_session_path(workdir, session_id)
+             trace_enabled: bool = False, sandbox_status: dict[str, Any] | None = None,
+             *, workspace_key: str | None = None) -> "Session":
+        key = _normalize_workspace_key(workspace_key)
+        path = _resolve_session_path(workdir, session_id, workspace_key=key)
         _flush_live_sessions_for(path)
         warnings: list[str] = []
         try:
             with _session_file_lock(path):
                 return _load_session_unlocked(cls, workdir, path, traces_root, warnings, trace_enabled=trace_enabled,
-                                              sandbox_status=sandbox_status)
+                                              sandbox_status=sandbox_status, workspace_key=key)
         except OSError as exc:
             warnings.append(f"{path.name}：無法取得存檔鎖定（{exc.strerror or type(exc).__name__}），改以唯讀模式載入。")
             return _load_session_unlocked(cls, workdir, path, traces_root, warnings, read_only=True,
-                                          trace_enabled=trace_enabled, sandbox_status=sandbox_status)
+                                          trace_enabled=trace_enabled, sandbox_status=sandbox_status, workspace_key=key)
 
     @classmethod
     def latest(cls, workdir: Path, traces_root: Path | None = None,
-               trace_enabled: bool = False, sandbox_status: dict[str, Any] | None = None) -> "Session":
+               trace_enabled: bool = False, sandbox_status: dict[str, Any] | None = None,
+               *, workspace_key: str | None = None) -> "Session":
+        key = _normalize_workspace_key(workspace_key)
         try:
-            candidates = [(p.stat().st_mtime, p) for p in sessions_dir(workdir).glob("*.jsonl")
+            candidates = [(p.stat().st_mtime, p) for p in sessions_dir(workdir, workspace_key=key).glob("*.jsonl")
                           if not is_subagent_session(p)]
         except OSError as exc:
             raise FileNotFoundError(f"無法讀取對話存檔目錄：{exc}") from exc
@@ -616,7 +635,7 @@ class Session:
             raise FileNotFoundError("這個工作目錄還沒有對話存檔")
         candidates.sort(key=lambda item: item[0])
         return cls.load(workdir, candidates[-1][1].stem, traces_root, trace_enabled=trace_enabled,
-                        sandbox_status=sandbox_status)
+                        sandbox_status=sandbox_status, workspace_key=key)
 
     def _sync_prefix_replace(self, new_messages: Sequence[object], *, force_bump: bool = False) -> None:
         old = self.messages

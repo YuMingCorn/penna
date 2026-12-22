@@ -5,7 +5,7 @@ import re
 import sys
 from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
 from penna.context.config import PROJECT_DIR_NAME, penna_home, project_dir
@@ -36,8 +36,29 @@ MAX_IMPORT_DEPTH = 5
 
 @dataclass
 class InstructionFile:
-    path: Path
+    path: PurePath | str
     text: str
+
+
+def _user_instruction_paths(home: Path | None = None) -> list[Path]:
+    p = penna_home(home) / "AGENTS.md"
+    try:
+        return [p] if p.is_file() else []
+    except OSError:
+        return []
+
+
+def _load_user_instructions(home: Path | None = None) -> list[InstructionFile]:
+    files: list[InstructionFile] = []
+    for p in _user_instruction_paths(home):
+        try:
+            text = p.read_text(encoding="utf-8-sig", errors="replace")
+        except OSError:
+            continue
+        text = expand_imports(text, p.parent, home, {p.resolve()})
+        if text.strip():
+            files.append(InstructionFile(p, text.strip()))
+    return files
 
 
 def instruction_paths(workdir: Path, home: Path | None = None) -> list[Path]:
@@ -250,7 +271,7 @@ def skill_roots(workdir: Path, home: Path | None = None, extra: Iterable[Path] =
     include_bundled 為 None 時，只有真實環境（home=None）自動載入內建 Skill，隔離測試傳入自訂 home 時不混入。"""
     personal_home = Path(home) if home is not None else user_home()
     work = Path(workdir)
-    scan_roots = project_scan_roots(work, home=home)
+    scan_roots = project_scan_roots(work, home=home) if trusted else ()
     load_bundled = (home is None) if include_bundled is None else bool(include_bundled)
     candidates: list[tuple[Path, SkillSource]] = []
     if load_bundled:
@@ -608,6 +629,8 @@ class ProjectContext:
     include_plugins: bool = True
     plugin_discovery: PluginDiscoveryResult | None = None
     memory_read_only: bool = False
+    remote_workdir: str | None = None
+    remote_instructions: tuple[InstructionFile, ...] = ()
 
     @classmethod
     def load(cls, workdir: Path, home: Path | None = None, max_instruction_chars: int = 12_000,
@@ -617,12 +640,44 @@ class ProjectContext:
              disabled_plugins: Collection[str] = (),
              approved_plugin_exec: Collection[str] = (),
              include_plugins: bool = True,
-             memory_read_only: bool = False) -> "ProjectContext":
-        workdir, home = Path(workdir).resolve(), ((safe_resolve(home) or Path(home)) if home is not None else None)
+             memory_read_only: bool = False,
+             remote_workdir: str | None = None,
+             remote_instructions: Sequence[InstructionFile] = ()) -> "ProjectContext":
+        home = (safe_resolve(home) or Path(home)) if home is not None else None
         extra = tuple(Path(p).expanduser() for p in skill_paths)
         p_paths = tuple(Path(p).expanduser() for p in plugin_paths)
         disabled = tuple(sorted({str(d).strip() for d in disabled_plugins if str(d).strip()}, key=str.casefold))
         approved = tuple(sorted({str(a).strip() for a in approved_plugin_exec if str(a).strip()}, key=str.casefold))
+        if remote_workdir is not None:
+            safe_anchor = penna_home(home)
+            discovery = (
+                discover_plugins(
+                    home=home,
+                    plugin_paths=p_paths,
+                    disabled_plugins=disabled,
+                    workdir=None,
+                    trusted=False,
+                    approved_plugin_exec=approved,
+                )
+                if include_plugins else None
+            )
+            skills, errors = discover_skills(
+                safe_anchor, home, extra, trusted=False, include_bundled=include_bundled,
+                plugin_paths=p_paths, disabled_plugins=disabled,
+                include_plugins=include_plugins, plugin_discovery=discovery,
+            )
+            remote_inst = tuple(remote_instructions)
+            instructions = [*_load_user_instructions(home), *remote_inst]
+            ctx = cls(
+                Path(workdir), home, max_instruction_chars, instructions, skills, errors,
+                [], extra, memory_stores=(), trusted=False, include_bundled=include_bundled,
+                plugin_paths=p_paths, disabled_plugins=disabled, approved_plugin_exec=approved,
+                include_plugins=include_plugins, plugin_discovery=discovery, memory_read_only=True,
+                remote_workdir=remote_workdir, remote_instructions=remote_inst,
+            )
+            ctx.stamp = ctx.source_stamp()
+            return ctx
+        workdir = Path(workdir).resolve()
         trust_root = project_trust_root(workdir, home=home)
         discovery = (
             discover_plugins(
@@ -667,7 +722,9 @@ class ProjectContext:
                                    plugin_paths=p_paths, disabled_plugins=disabled,
                                    approved_plugin_exec=approved,
                                    include_plugins=self.include_plugins,
-                                   memory_read_only=is_mem_ro)
+                                   memory_read_only=is_mem_ro,
+                                   remote_workdir=self.remote_workdir,
+                                   remote_instructions=self.remote_instructions)
 
     def source_stamp(self, skill_paths: Iterable[Path | str] | None = None,
                      *, plugin_paths: Iterable[Path | str] | None = None
@@ -676,14 +733,24 @@ class ProjectContext:
         新增或刪除檔案時清單會變；大小也要比，因為 Windows 上很快的連續寫入可能留下相同的 mtime。"""
         extra = self.skill_paths if skill_paths is None else tuple(Path(p).expanduser() for p in skill_paths)
         p_paths = self.plugin_paths if plugin_paths is None else tuple(Path(p).expanduser() for p in plugin_paths)
-        files = [*instruction_paths(self.workdir, self.home),
-                 *(md for d, _ in skill_roots(self.workdir, self.home, extra, trusted=self.trusted,
-                                              include_bundled=self.include_bundled) for md in skill_files(d)),
-                 *_agent_stamp_paths(self.workdir, self.home, trusted=self.trusted)]
-        if self.include_plugins:
-            files.extend(plugin_stamp_paths(home=self.home, plugin_paths=p_paths,
-                                            workdir=project_trust_root(self.workdir, home=self.home),
-                                            trusted=self.trusted))
+        if self.remote_workdir is not None:
+            safe_anchor = penna_home(self.home)
+            files = [*_user_instruction_paths(self.home),
+                     *(md for d, _ in skill_roots(safe_anchor, self.home, extra, trusted=False,
+                                                  include_bundled=self.include_bundled) for md in skill_files(d)),
+                     *_agent_stamp_paths(safe_anchor, self.home, trusted=False)]
+            if self.include_plugins:
+                files.extend(plugin_stamp_paths(home=self.home, plugin_paths=p_paths,
+                                                workdir=None, trusted=False))
+        else:
+            files = [*instruction_paths(self.workdir, self.home),
+                     *(md for d, _ in skill_roots(self.workdir, self.home, extra, trusted=self.trusted,
+                                                  include_bundled=self.include_bundled) for md in skill_files(d)),
+                     *_agent_stamp_paths(self.workdir, self.home, trusted=self.trusted)]
+            if self.include_plugins:
+                files.extend(plugin_stamp_paths(home=self.home, plugin_paths=p_paths,
+                                                workdir=project_trust_root(self.workdir, home=self.home),
+                                                trusted=self.trusted))
         out = []
         for p in files:
             try:
@@ -730,7 +797,8 @@ class ProjectContext:
     def skill_usage_file(self, source: str) -> Path:
         from penna.context.skills.usage import usage_path
 
-        return usage_path(project_dir(self.workdir) if source == "project" else penna_home(self.home))
+        use_project = source == "project" and self.remote_workdir is None
+        return usage_path(project_dir(self.workdir) if use_project else penna_home(self.home))
 
     def record_skill_use(self, skill: Skill, via: str = "tool") -> None:
         from penna.context.skills.usage import append_use

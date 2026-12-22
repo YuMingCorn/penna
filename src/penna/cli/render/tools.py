@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import json
 import os
+import posixpath
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from rich.console import Console
 from rich.text import Text
@@ -55,11 +56,23 @@ _MODEL_QUANT_SUFFIX_RX = re.compile(
 )
 
 
+class _FormatArgsFn(Protocol):
+    def __call__(
+        self,
+        args: dict[str, Any],
+        workdir: Path | None,
+        /,
+        *,
+        is_remote: bool = False,
+        remote_cwd: str | None = None,
+    ) -> str: ...
+
+
 @dataclass(frozen=True)
 class ToolRenderSpec:
     style: tuple[str, str] | None = None
     extract_meta: Callable[[dict[str, Any]], ToolMeta | None] | None = None
-    format_args: Callable[[dict[str, Any], Path | None], str] | None = None
+    format_args: _FormatArgsFn | None = None
     summarize: Callable[[str, ToolMeta | None], str | None] | None = None
     preview_approval: Callable[[Console, ev.PermissionRequest, Path | None], bool] | None = None
     transform_result: Callable[[str], str] | None = None
@@ -136,9 +149,36 @@ def _rel_if_inside(target: Path, base: Path) -> str | None:
     return None
 
 
-def shorten_path(raw: str, workdir: Path | None = None) -> str:
+def _shorten_remote_posix(raw: str, remote_cwd: str | None = None) -> str:
+    if not raw or not raw.strip() or not raw.startswith("/"):
+        return raw
+    if not remote_cwd or not remote_cwd.startswith("/"):
+        return raw
+    norm_cwd = posixpath.normpath(remote_cwd)
+    if norm_cwd.startswith("//"):
+        norm_cwd = "/" + norm_cwd.lstrip("/")
+    norm_raw = posixpath.normpath(raw)
+    if norm_raw.startswith("//"):
+        norm_raw = "/" + norm_raw.lstrip("/")
+    if norm_raw == norm_cwd:
+        return "."
+    prefix = "/" if norm_cwd == "/" else norm_cwd + "/"
+    if norm_raw.startswith(prefix):
+        return norm_raw[len(prefix):]
+    return raw
+
+
+def shorten_path(
+    raw: str,
+    workdir: Path | None = None,
+    *,
+    is_remote: bool = False,
+    remote_cwd: str | None = None,
+) -> str:
     if not raw or not raw.strip():
         return raw
+    if is_remote:
+        return _shorten_remote_posix(raw, remote_cwd)
     candidate = Path(raw)
     if not candidate.is_absolute():
         return raw
@@ -192,23 +232,41 @@ def _extract_grep_meta(args: dict[str, Any]) -> ToolMeta:
     return ToolMeta(output_mode=mode)
 
 
-def _fmt_ask_user_args(args: dict[str, Any], _workdir: Path | None) -> str:
+def _fmt_ask_user_args(
+    args: dict[str, Any],
+    _workdir: Path | None,
+    *,
+    is_remote: bool = False,
+    remote_cwd: str | None = None,
+) -> str:
     return call_headers(args) or fmt_args(args)
 
 
-def _fmt_glob_args(args: dict[str, Any], workdir: Path | None) -> str:
+def _fmt_glob_args(
+    args: dict[str, Any],
+    workdir: Path | None,
+    *,
+    is_remote: bool = False,
+    remote_cwd: str | None = None,
+) -> str:
     pattern = str(args.get("pattern") or "").strip()
     raw_path = str(args.get("path") or "").strip()
-    path = shorten_path(raw_path, workdir) if raw_path else ""
+    path = shorten_path(raw_path, workdir, is_remote=is_remote, remote_cwd=remote_cwd) if raw_path else ""
     if not pattern:
         return fmt_args(args)
     return _clip_arg(f"{pattern} in {path}" if path and path != "." else pattern)
 
 
-def _fmt_grep_args(args: dict[str, Any], workdir: Path | None) -> str:
+def _fmt_grep_args(
+    args: dict[str, Any],
+    workdir: Path | None,
+    *,
+    is_remote: bool = False,
+    remote_cwd: str | None = None,
+) -> str:
     pattern = str(args.get("pattern") or "")
     raw_path = str(args.get("path") or "").strip()
-    path = shorten_path(raw_path, workdir) if raw_path else ""
+    path = shorten_path(raw_path, workdir, is_remote=is_remote, remote_cwd=remote_cwd) if raw_path else ""
     file_glob = str(args.get("glob") or "").strip()
     if not pattern:
         return fmt_args(args)
@@ -220,11 +278,17 @@ def _fmt_grep_args(args: dict[str, Any], workdir: Path | None) -> str:
     return _clip_arg(result)
 
 
-def _fmt_read_args(args: dict[str, Any], workdir: Path | None) -> str:
+def _fmt_read_args(
+    args: dict[str, Any],
+    workdir: Path | None,
+    *,
+    is_remote: bool = False,
+    remote_cwd: str | None = None,
+) -> str:
     raw_path = str(args.get("file_path") or "").strip()
     if not raw_path:
         return fmt_args(args)
-    file_path = shorten_path(raw_path, workdir)
+    file_path = shorten_path(raw_path, workdir, is_remote=is_remote, remote_cwd=remote_cwd)
     offset = _pos_int(args.get("offset"))
     limit = _pos_int(args.get("limit"))
     if offset is not None and limit is not None:
@@ -238,10 +302,16 @@ def _fmt_read_args(args: dict[str, Any], workdir: Path | None) -> str:
     return _clip_arg(file_path + suffix)
 
 
-def _fmt_file_path_args(args: dict[str, Any], workdir: Path | None) -> str:
+def _fmt_file_path_args(
+    args: dict[str, Any],
+    workdir: Path | None,
+    *,
+    is_remote: bool = False,
+    remote_cwd: str | None = None,
+) -> str:
     raw_path = str(args.get("file_path") or "").strip()
     if raw_path:
-        return _clip_arg(shorten_path(raw_path, workdir))
+        return _clip_arg(shorten_path(raw_path, workdir, is_remote=is_remote, remote_cwd=remote_cwd))
     return fmt_args(args)
 
 
@@ -473,12 +543,19 @@ def extract_tool_meta(name: str, args: dict[str, Any]) -> ToolMeta | None:
     return spec.extract_meta(args)
 
 
-def fmt_tool_args(name: str, args: dict[str, Any], *, workdir: Path | None = None) -> str:
+def fmt_tool_args(
+    name: str,
+    args: dict[str, Any],
+    *,
+    workdir: Path | None = None,
+    is_remote: bool = False,
+    remote_cwd: str | None = None,
+) -> str:
     if "_raw" in args:
         return UNPARSEABLE_ARGS_LABEL
     spec = TOOL_RENDER_SPECS.get(name)
     if spec is not None and spec.format_args is not None:
-        return spec.format_args(args, workdir)
+        return spec.format_args(args, workdir, is_remote=is_remote, remote_cwd=remote_cwd)
     return fmt_args(args)
 
 
@@ -498,7 +575,13 @@ def semantic_summary(card: ToolCard) -> str | None:
     return semantic_summary_for(card.name, card.content, is_error=False, meta=card.meta)
 
 
-def render_approval_preview(console: Console, req: ev.PermissionRequest, workdir: Path | None = None) -> None:
+def render_approval_preview(
+    console: Console,
+    req: ev.PermissionRequest,
+    workdir: Path | None = None,
+    *,
+    is_remote: bool = False,
+) -> None:
     """在權限確認選項之前，輸出可審視的變更影響預覽（Edit/Write 彩色 diff、Bash 完整指令、memory 完整鍵值）。"""
     who = "" if req.agent == "lead" else f"[{req.agent}] "
     if req.source == "memory":
@@ -507,8 +590,9 @@ def render_approval_preview(console: Console, req: ev.PermissionRequest, workdir
             rendered = val if isinstance(val, str) else json.dumps(val, ensure_ascii=False)
             console.print(Text(f"    {key}: {rendered}", style="yellow"), soft_wrap=True)
         return
+    preview_workdir = None if is_remote else workdir
     spec = TOOL_RENDER_SPECS.get(req.tool)
-    if spec is not None and spec.preview_approval is not None and spec.preview_approval(console, req, workdir):
+    if spec is not None and spec.preview_approval is not None and spec.preview_approval(console, req, preview_workdir):
         return
     console.print(Text(f"  {who}{req.tool}({fmt_args(req.args)})", style="yellow"), soft_wrap=True)
 

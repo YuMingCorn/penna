@@ -285,12 +285,18 @@ async def _create_task(store: TaskStore, args: dict[str, Any], tctx: ToolContext
     subject = _first(args, "subject", "title", "name")
     if subject is None:
         return ToolOutput("Error: TaskCreate 需要非空的 subject（簡短的祈使句標題，例如 'Add login test'）", True)
+    isolation = _first(args, "isolation") or "none"
+    if tctx.remote is not None and isolation == "worktree":
+        return ToolOutput(
+            "Error: Worktree isolation is not supported on remote SSH targets in v1 (ADR 0011).",
+            True,
+        )
     metadata, bad_meta = _metadata_value(args.get("metadata"))
     if bad_meta is not None:
         return ToolOutput(f"Error: {bad_meta}", True)
     try:
         t = store.create(subject, _first(args, "description") or "", _ids(args.get("blockedBy")),
-                         _first(args, "isolation") or "none", _first(args, "activeForm") or "",
+                         isolation, _first(args, "activeForm") or "",
                          verification_criteria=_first(args, "verification_criteria") or "",
                          metadata=metadata, owner=_first(args, "owner") or "")
     except TaskError as e:

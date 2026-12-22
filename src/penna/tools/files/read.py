@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import base64
 import os
-from collections.abc import Iterable, Sequence
+import posixpath
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, cast
 
@@ -22,18 +24,28 @@ from penna.tools.base import (
 )
 from penna.tools.documents import DocumentError, document_lines
 from penna.tools.files.images import (
+    IMAGE_EXTENSIONS,
+    SNIFF_BYTES,
+    ImageAttachment,
     extension_note,
+    image_dimensions,
+    is_valid_image,
     load_image,
     oversize_message,
     sniff_image_file,
+    sniff_image_type,
 )
+from penna.tools.remote.transport import RemoteConnectionError, RemoteRpcError
 from penna.utils.documents import MAX_TEXT_FILE_BYTES, decode_text, looks_binary
+from penna.utils.remote import normalize_remote_posix, validate_remote_posix_input
 
 _UTF32_BOMS = (b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")
 _CLEARED_PREFIXES = ("[舊的工具輸出已清除", "<context-pointer")
 _STALE_HASH_MAX_BYTES = 16 * 1024 * 1024
 _READ_LEDGER_MAX_ENTRIES = 64
 _READ_LEDGER_BODY_PROBE_CHARS = 256
+_REMOTE_READ_MAX_BYTES = 16 * 1024 * 1024
+_REMOTE_READ_WIRE_CAP_BYTES = 20 * 1024 * 1024
 
 READ_FOOTER_RESERVE = 400
 READ_DEDUP_PREFIX = "[already in context:"
@@ -451,3 +463,194 @@ def read_file(args: dict[str, Any], ctx: ToolContext) -> str | ToolOutput:
         while len(ledger) > _READ_LEDGER_MAX_ENTRIES:
             ledger.pop(next(iter(ledger)))
     return body
+
+
+def remote_read_digests(ctx: ToolContext) -> dict[str, str]:
+    """Per-session/context map of resolved remote POSIX paths to last-seen SHA-256 hex digests."""
+    holder = ctx.session if ctx.session is not None else (getattr(ctx.agent, "scope", None) or ctx.agent or ctx)
+    digests = getattr(holder, "remote_read_digests", None)
+    if not isinstance(digests, dict):
+        digests = {}
+        try:
+            setattr(holder, "remote_read_digests", digests)
+        except (AttributeError, TypeError):
+            digests = getattr(ctx, "remote_read_digests", None)
+            if not isinstance(digests, dict):
+                digests = {}
+                setattr(ctx, "remote_read_digests", digests)
+    return digests
+
+
+def remember_remote_state(ctx: ToolContext, resolved: str, mtime: float, sha256: str) -> None:
+    """Record remote mtime and optional SHA-256 digest for staleness checks."""
+    ctx.remote_mtimes[resolved] = mtime
+    if sha256:
+        remote_read_digests(ctx)[resolved] = sha256
+
+
+def _int_arg(args: Mapping[str, object], key: str, default: int) -> int:
+    val = args.get(key)
+    if val is None or isinstance(val, bool):
+        return default
+    if isinstance(val, int):
+        return val or default
+    if isinstance(val, (float, str)):
+        return int(val) or default
+    return default
+
+
+def _read_image_bytes(data: bytes, resolved_posix: str, label: str) -> ToolOutput | str | None:
+    media = sniff_image_type(data[:SNIFF_BYTES])
+    if media is None:
+        return None
+    size = len(data)
+    if size > int_constant("MAX_IMAGE_BYTES"):
+        return oversize_message(label, size)
+    if not is_valid_image(data, media):
+        return f"Error: corrupted or truncated image {label} ({media}, binary file, {size} bytes); cannot attach as image."
+    width, height = image_dimensions(data, media)
+    if width is None or height is None:
+        return f"Error: corrupted or truncated image {label} ({media}, binary file, {size} bytes); cannot attach as image."
+    ext = posixpath.splitext(posixpath.basename(resolved_posix))[1].lower()
+    claimed = IMAGE_EXTENSIONS.get(ext)
+    ext_note = "" if (claimed is None or claimed == media) else f"extension {ext} but content is {media}"
+    image = ImageAttachment(
+        media_type=media,
+        data_b64=base64.b64encode(data).decode("ascii"),
+        path=resolved_posix,
+        byte_size=size,
+        width=width,
+        height=height,
+    )
+    return ToolOutput(image.summary(ext_note), images=(image,))
+
+
+def _format_remote_dir(entries: Sequence[object], offset: int, limit: int) -> str:
+    if not entries:
+        return "(empty directory)"
+    rows_dir = [
+        getattr(entry, "name", "") + ("/" if getattr(entry, "is_dir", False) else "")
+        for entry in entries
+    ]
+    start = max(offset, 1) - 1
+    if start >= len(rows_dir):
+        return f"(offset {offset} is past the end: the directory has {len(rows_dir)} entries)"
+    return _page(iter(rows_dir[start:start + max(limit, 1)]), len(rows_dir), start)
+
+
+def _format_remote_text_read(
+    ctx: ToolContext,
+    raw_path: str,
+    resolved: str,
+    mtime_ns: int,
+    file_digest: str,
+    lines: list[str],
+    offset: int,
+    limit: int,
+    note: str,
+) -> str:
+    if not lines:
+        return "(empty file)" + note
+    start = max(offset, 1) - 1
+    if start >= len(lines):
+        return f"(offset {offset} is past the end: the file has {len(lines)} lines)" + note
+    end = min(len(lines), start + max(limit, 1))
+    rows = (f"{i:>6}\t{lines[i - 1]}" for i in range(start + 1, end + 1))
+
+    key = (resolved, offset, limit)
+    ledger = _read_ledger(ctx)
+    seen = ledger.get(key) if ledger is not None else None
+    ledger_digest = file_digest or None
+    same_content = ledger_digest is None or (seen is not None and seen.get("content_sha256") == ledger_digest)
+    if seen is not None and seen["mtime_ns"] == mtime_ns and same_content:
+        seen_body_len = seen.get("body_len")
+        if not isinstance(seen_body_len, int):
+            seen_body_len = len(str(seen.get("body") or ""))
+        if seen_body_len >= 500 and _still_visible(ctx, seen):
+            if ledger is not None:
+                ledger.pop(key, None)
+                ledger[key] = seen
+            return (
+                f"{READ_DEDUP_PREFIX} {raw_path} lines {start + 1}-{seen['end']} is unchanged and still "
+                "visible above; continue without re-reading]"
+            )
+
+    body = _page(rows, len(lines), start, note, read_token_budget(_window_of(ctx)))
+    seen = {
+        "mtime_ns": mtime_ns,
+        "sha256": None,
+        "content_sha256": ledger_digest,
+        "body": body[:_READ_LEDGER_BODY_PROBE_CHARS],
+        "body_len": len(body),
+        "call_id": ctx.tool_call_id,
+        "end": start + sum(1 for row in body.split("\n") if row[:6].strip().isdigit()),
+    }
+    if ledger is not None:
+        ledger.pop(key, None)
+        ledger[key] = seen
+        while len(ledger) > _READ_LEDGER_MAX_ENTRIES:
+            ledger.pop(next(iter(ledger)))
+    return body
+
+
+async def read_file_remote(args: Mapping[str, object], ctx: ToolContext) -> str | ToolOutput:
+    """Read a remote file or directory over the active SSH worker transport."""
+    remote = ctx.remote
+    if remote is None:
+        return ToolOutput("Error: remote workspace is not configured", is_error=True)
+    raw_path = str(args.get("file_path") or "")
+    if not raw_path:
+        return ToolOutput("Error: file_path is required", is_error=True)
+    if bad := validate_remote_posix_input(raw_path):
+        return ToolOutput(f"Error: {bad}", is_error=True)
+    try:
+        offset = _int_arg(args, "offset", 1)
+        limit = _int_arg(args, "limit", 2000)
+    except ValueError as err:
+        return ToolOutput(f"Error: {err}", is_error=True)
+
+    max_bytes = min(_REMOTE_READ_WIRE_CAP_BYTES, max(int_constant("MAX_IMAGE_BYTES"), _REMOTE_READ_MAX_BYTES))
+    try:
+        info = await remote.ensure_connected()
+        target_posix = normalize_remote_posix(info.cwd, raw_path, home=info.home)
+        res = await remote.read_file(target_posix, max_bytes=max_bytes)
+    except (RemoteConnectionError, RemoteRpcError, ValueError) as err:
+        return ToolOutput(f"Error: {err}", is_error=True)
+
+    if res.is_dir:
+        return _format_remote_dir(res.entries, offset, limit)
+
+    if res.too_large or res.data is None:
+        return ToolOutput(
+            f"Error: {raw_path} is {res.size:,} bytes; this tool handles remote files up to {max_bytes:,} bytes. "
+            "Search it with Grep or look at part of it with Bash (head, tail).",
+            is_error=True,
+        )
+
+    if (image := _read_image_bytes(res.data, res.resolved, raw_path)) is not None:
+        if isinstance(image, ToolOutput):
+            remember_remote_state(ctx, res.resolved, res.mtime, res.sha256)
+        return image
+
+    if looks_binary(res.data):
+        return ToolOutput(
+            f"Error: {raw_path} is a binary file ({len(res.data)} bytes); Read shows text only.",
+            is_error=True,
+        )
+
+    text, encoding, nul_count = _decode_read_text(res.data)
+    lines = text.splitlines()
+    notes: list[str] = []
+    if encoding not in ("utf-8", "utf-8-sig"):
+        notes.append(f"(decoded as {encoding}; Edit only works on UTF-8 files)")
+    if nul_count:
+        notes.append(f"(stripped {nul_count} stray NUL byte(s) while reading)")
+    note = ("\n" + "\n".join(notes)) if notes else ""
+
+    file_digest = res.sha256 or (
+        content_sha256(res.data) if len(res.data) <= _STALE_HASH_MAX_BYTES else ""
+    )
+    remember_remote_state(ctx, res.resolved, res.mtime, file_digest)
+    return _format_remote_text_read(
+        ctx, raw_path, res.resolved, res.mtime_ns, file_digest, lines, offset, limit, note
+    )

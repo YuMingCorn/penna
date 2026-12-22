@@ -9,9 +9,11 @@ from rich.text import Text
 
 from penna.cli.commands.registry import (
     MODEL_SCOPE_DEFAULT,
+    REMOTE_PROJECT_SETTINGS_DISABLED_MSG,
     App,
     Result,
     effective_sources,
+    is_remote_app,
     record_setting,
     refresh_screen,
     scope_path,
@@ -359,11 +361,21 @@ async def probe_nodes(app: App, names: list[str]) -> Result:
 
 def _scope_layers(app: App, attr: str, name: str) -> dict[str, Any]:
     """What each JSON layer holds right now for one node (`node_layers`) or one role's route (`routing_layers`)."""
-    settings = load_settings(app.agent.scope.workdir, restrict_project=bool(getattr(app.cfg, "restrict_project", False)))
+    remote = is_remote_app(app)
+    settings = load_settings(
+        app.agent.scope.workdir,
+        restrict_project=True if remote else bool(getattr(app.cfg, "restrict_project", False)),
+        include_project=not remote,
+    )
     return dict(getattr(settings, attr).get(name, {}))
 
 def _all_node_layers(app: App) -> dict[str, dict[str, Any]]:
-    settings = load_settings(app.agent.scope.workdir, restrict_project=bool(getattr(app.cfg, "restrict_project", False)))
+    remote = is_remote_app(app)
+    settings = load_settings(
+        app.agent.scope.workdir,
+        restrict_project=True if remote else bool(getattr(app.cfg, "restrict_project", False)),
+        include_project=not remote,
+    )
     return settings.node_layers
 
 def _node_summary(entry: Any) -> str:
@@ -432,6 +444,9 @@ def _store_node_key(app: App, ncfg: Any) -> tuple[Any, str, str]:
 async def register_node(app: App, scope: str, ncfg: Any) -> None:
     """指令列與引導式 /model add 共用：金鑰另存 ~/.penna/.env、寫進選定範圍的設定檔、加進模型池、重新綁定用到它的角色、
     印出確認並重新探測。高一層的範圍已經有同名節點時，只寫檔並說明生效的是哪一份，這次對話的模型池不動。"""
+    if is_remote_app(app) and scope in ("project", "local"):
+        app.console.print(Text(REMOTE_PROJECT_SETTINGS_DISABLED_MSG, style="red"), soft_wrap=True)
+        return
     pool, c = app.agent.services.model_pool, app.console
     nname = ncfg.name
     path = scope_path(app, scope)
@@ -490,6 +505,9 @@ def _forget_node_key(app: App, key_var: str) -> str:
 
 def remove_node(app: App, scope: str, args: list[str]) -> Result:
     pool, c = app.agent.services.model_pool, app.console
+    if is_remote_app(app) and scope in ("project", "local"):
+        c.print(Text(REMOTE_PROJECT_SETTINGS_DISABLED_MSG, style="red"), soft_wrap=True)
+        return Result(error=True)
     if len(args) != 1:
         c.print(Text("請指定要移除的節點名稱", style="yellow"))
         return Result()
@@ -822,6 +840,8 @@ def _apply_node_probe(app: App, name: str, ncfg: Any, info: Any) -> None:
 
 def _save_model_node_instant(app: App, ncfg: Any, scope: str, original_name: str = "") -> tuple[bool, str, str]:
     """Validate, atomically persist one node to `scope`, and sync live ModelPool (rollback-safe on disk failure)."""
+    if is_remote_app(app) and scope in ("project", "local"):
+        return False, REMOTE_PROJECT_SETTINGS_DISABLED_MSG, "red"
     pool = app.agent.services.model_pool
     clean_cfg, key_err, key_warn = _store_node_key(app, ncfg)
     if key_err:
@@ -898,7 +918,12 @@ def _delete_model_node_instant(app: App, name: str) -> tuple[bool, str, str]:
     old_cfg = pool.configs.get(name)
     key_var = old_cfg.api_key_env if old_cfg is not None else ""
     if res.still_defined_in is not None:
-        fresh_settings = load_settings(workdir, restrict_project=bool(getattr(app.cfg, "restrict_project", False)))
+        remote = is_remote_app(app)
+        fresh_settings = load_settings(
+            workdir,
+            restrict_project=True if remote else bool(getattr(app.cfg, "restrict_project", False)),
+            include_project=not remote,
+        )
         if app.cfg is not None:
             rebuilt = ModelPool.from_settings(fresh_settings, app.cfg)
             if name in rebuilt.configs:
@@ -930,6 +955,8 @@ CLASSIFIER_FAIL_CLOSED_REMINDER = (
 
 def _set_model_route_instant(app: App, role: str, node_name: str, scope: str) -> tuple[bool, str, str]:
     """Atomically save one Role Route to `scope` and sync live ModelPool (strict ADR 0002 fail-closed)."""
+    if is_remote_app(app) and scope in ("project", "local"):
+        return False, REMOTE_PROJECT_SETTINGS_DISABLED_MSG, "red"
     if role not in VALID_ROLES:
         return False, f"未知角色 {role!r}", "red"
     pool = app.agent.services.model_pool

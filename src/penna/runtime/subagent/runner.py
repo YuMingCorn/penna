@@ -199,6 +199,8 @@ def _bg_tool_context(parent: Agent, tool_call_id: str) -> ToolContext:
         tool_call_id=tool_call_id,
         tool_name="Agent",
         sandbox_policy=services.sandbox_policy,
+        remote=services.remote,
+        remote_mtimes=scope.remote_mtimes,
     )
 
 
@@ -866,6 +868,13 @@ async def _prepare_subagent_worktree(
     worktree_disallowed: bool,
     note: str,
 ) -> tuple[WorktreeManager | None, Worktree | None, str, str] | ToolOutput:
+    if parent.services.remote is not None:
+        if iso_mode == "worktree":
+            return ToolOutput(
+                "Error: Git worktree isolation is not supported on remote SSH targets in v1 (ADR 0011).",
+                True,
+            )
+        return None, None, "", note
     wt_mgr: WorktreeManager | None = None
     wt: Worktree | None = None
     wt_id = ""

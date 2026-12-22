@@ -221,9 +221,11 @@ class InputRouter:
         pt_input: Any = None,
         pt_output: Any = None,
         read_denied: Callable[[], Callable[[Path], bool] | None] | None = None,
+        is_remote: bool = False,
     ) -> None:
         self.console = console
         self.read_denied = read_denied      # @ 補全不列出讀取被拒絕的檔案
+        self.is_remote = is_remote
         self._pt_input = pt_input
         self._pt_output = pt_output
         self.workdir = Path(workdir) if workdir is not None else Path.cwd()
@@ -298,6 +300,7 @@ class InputRouter:
         screen.waiting_ordered = self.waiting_ordered
         screen.take_back = self.take_back
         screen.read_denied = self.read_denied
+        screen.is_remote = self.is_remote
         for line in screen.take_pending():
             self._deliver(line)
 
@@ -382,7 +385,7 @@ class InputRouter:
         self._history = make_history()
         return PromptSession(
             history=self._history,
-            completer=make_completer(lambda: self._commands, self.workdir, self.read_denied),
+            completer=make_completer(lambda: self._commands, self.workdir, self.read_denied, is_remote=self.is_remote),
             complete_while_typing=True,
             key_bindings=self._make_key_bindings(),
             bottom_toolbar=lambda: self._toolbar_text or None,

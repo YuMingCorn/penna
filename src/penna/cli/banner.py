@@ -67,6 +67,7 @@ def _welcome_cached(
     configured: bool,
     restricted: bool,
     sandbox: str = "",
+    remote: str = "",
 ) -> RenderableType:
     # 框裡的符號（✻ 與 ·）也要降級：cp950 / ascii 終端機印不出 ✻，
     # 不處理的話 console.print 會直接 UnicodeEncodeError，整個啟動畫面崩掉。
@@ -111,10 +112,14 @@ def _welcome_cached(
         ("Shell", Text(shell, style=t.highlight_fg) if shell else ""),
         ("服務", service_val),
         ("上下文", ctx_val),
+    ]
+    if remote:
+        rows.append(("遠端", Text(remote, style=f"bold {t.highlight_fg}")))
+    rows.extend([
         ("工作目錄", Text(workdir, style=t.secondary)),
         ("權限模式", Text(mode, style=mode_styles.get(mode, f"bold {border}"))),
         ("對話", sess_val),
-    ]
+    ])
     if sandbox:
         sb_style = t.mode_auto if sandbox.startswith("hard") else t.status_warn
         rows.append(("沙盒", Text(sandbox, style=sb_style)))
@@ -137,7 +142,7 @@ def welcome(*, encoding: str | None = "utf-8", version: str, model: str = "", ba
             context_tokens: int = 0, workdir: str, mode: str, shell: str = "", session_id: str,
             resumed_messages: int = 0, context_source: str = "",
             model_configured: bool | None = None, restricted: bool = False,
-            sandbox: str = "") -> RenderableType:
+            sandbox: str = "", remote: str = "") -> RenderableType:
     theme_name = current_theme().name
     configured = bool((model or "").strip() or (base_url or "").strip()) if model_configured is None else bool(model_configured)
     return _welcome_cached(
@@ -156,6 +161,7 @@ def welcome(*, encoding: str | None = "utf-8", version: str, model: str = "", ba
         configured,
         bool(restricted),
         sandbox,
+        remote,
     )
 
 

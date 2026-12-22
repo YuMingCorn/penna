@@ -73,6 +73,7 @@ from penna.utils.file_lock import file_lock
 from penna.utils.gitroot import git_repo_root
 from penna.utils.private_files import PRIVATE_DIR_MODE, create_private_text
 from penna.utils.redact import scrub_error_text as scrub_error_text
+from penna.utils.remote import canonicalize_remote_uri, is_remote_uri
 from penna.utils.temp_files import sibling_temp
 
 if TYPE_CHECKING:
@@ -132,13 +133,14 @@ def legacy_path_key(path: str) -> str:
 
 def sanitize_path_key(path: str) -> str:
     """路徑 → 一個資料夾名：<可讀的名字>-<完整路徑的雜湊>。名字只是給人看的（只留英數與底線、保留尾端、可能被截短），
-    身分全在雜湊裡：它算自 os.path.normcase 之後的整串路徑（Windows 不分大小寫、/ 與 \\ 相同），所以不同的路徑
-    有不同的鍵，同一個路徑的不同寫法有同一個鍵。呼叫的人要先把路徑 resolve 成絕對路徑。"""
+    身分全在雜湊裡：本機路徑算自 os.path.normcase 之後的整串路徑（Windows 不分大小寫、/ 與 \\ 相同）；
+    遠端 ssh:// URI 改用 canonicalize_remote_uri（保留 POSIX 大小寫與 /），確保不同遠端路徑與本機路徑絕不碰撞。
+    呼叫的人要先把本機路徑 resolve 成絕對路徑。"""
     if not path.strip() or "\0" in path:
         raise ValueError("path key must be a non-empty string without NUL")
-    folded = os.path.normcase(path)
-    digest = hashlib.sha256(folded.encode("utf-8", "surrogatepass")).hexdigest()[:PROJECT_KEY_HASH_CHARS]
-    name = re.sub(r"[^A-Za-z0-9_]+", "-", folded).strip("-")
+    key_src = canonicalize_remote_uri(path) if is_remote_uri(path) else os.path.normcase(path)
+    digest = hashlib.sha256(key_src.encode("utf-8", "surrogatepass")).hexdigest()[:PROJECT_KEY_HASH_CHARS]
+    name = re.sub(r"[^A-Za-z0-9_]+", "-", key_src).strip("-")
     name = name[-(PROJECT_KEY_MAX_CHARS - PROJECT_KEY_HASH_CHARS - 1):].lstrip("-")
     return f"{name}-{digest}" if name else digest
 
@@ -254,12 +256,17 @@ def migrate_legacy_project_folders(workdir: Path | str, *, config_dir: Path | No
 
 
 def traces_root(workdir: Path | str, trace_dir: str) -> Path:
-    """trace 的上層資料夾：預設在 ~/.penna/projects/<專案>/traces，設成 project 時在 <專案>/.penna/traces。"""
+    """trace 的上層資料夾：預設在 ~/.penna/projects/<專案>/traces，設成 project 時在 <專案>/.penna/traces。
+    遠端 ssh:// URI 一律放在 ~/.penna/projects/<專案>/traces，不落入本機工作目錄。"""
+    if is_remote_uri(workdir):
+        return user_project_dir(workdir) / "traces"
     return project_dir(workdir) / "traces" if trace_dir == "project" else user_project_dir(workdir) / "traces"
 
 
 def user_project_dir(workdir: Path | str) -> Path:
     """~/.penna/projects/<工作目錄的代號>/：這個工作目錄的對話存檔與預設的 trace 位置。"""
+    if isinstance(workdir, str) and is_remote_uri(workdir):
+        return user_config_dir() / "projects" / sanitize_path_key(canonicalize_remote_uri(workdir))
     return user_config_dir() / "projects" / sanitize_path_key(str(Path(workdir).resolve()))
 
 

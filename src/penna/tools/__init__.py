@@ -14,7 +14,13 @@ if TYPE_CHECKING:
     from penna.tools.web_search import SearchConfig
 
 
-def default_tools(*, edit_reindent: bool = True, web_search: SearchConfig | None = None) -> ToolRegistry:
+def default_tools(
+    *,
+    edit_reindent: bool = True,
+    web_search: SearchConfig | None = None,
+    is_remote: bool = False,
+    remote_shell_label: str | None = None,
+) -> ToolRegistry:
     from dataclasses import replace
 
     from penna.tools.ask_user import ask_user_tools
@@ -24,14 +30,21 @@ def default_tools(*, edit_reindent: bool = True, web_search: SearchConfig | None
     from penna.tools.web import web_tools
 
     reg = ToolRegistry()
-    deferred_symbols = [replace(t, defer=True) for t in symbol_tools()]
+    deferred_symbols = [] if is_remote else [replace(t, defer=True) for t in symbol_tools()]
     extra: list[Tool] = []
     if web_search is not None and web_search.provider.strip():
         from penna.tools.web_search import web_search_tool
 
         extra.append(web_search_tool(web_search, defer=True))
-    reg.add(*file_tools(edit_reindent), *bash_tools(), *web_tools(), *ask_user_tools(), *deferred_symbols,
-            *extra, tool_search_tool(reg))
+    reg.add(
+        *file_tools(edit_reindent),
+        *bash_tools(is_remote=is_remote, shell_label=remote_shell_label),
+        *web_tools(),
+        *ask_user_tools(),
+        *deferred_symbols,
+        *extra,
+        tool_search_tool(reg),
+    )
     return reg
 
 

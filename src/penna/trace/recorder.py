@@ -442,7 +442,7 @@ class Trace:
             if not manifest.is_file():
                 manifest_payload: dict[str, Any] = {
                     "schema": SCHEMA, "run_id": self.root.name, "created": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-                    "workdir": str(session.workdir or ""),
+                    "workdir": str(getattr(session, "workspace_key", None) or session.workdir or ""),
                     "session_file": str(session.path), "harness_version": version,
                     "harness_source_sha": source_sha,
                     "python": sys.version.split()[0], "platform": _platform_label(),

@@ -18,6 +18,7 @@ from collections.abc import Set as AbstractSet
 from functools import lru_cache
 from pathlib import Path
 
+from penna.utils.remote import normalize_remote_posix, remote_is_relative_to
 from penna.utils.shell import current_shell
 
 IS_WINDOWS = sys.platform == "win32"
@@ -400,7 +401,7 @@ def _command_name(word: str) -> str:
     return _PATH_SEP.split(word)[-1].lower().removesuffix(".exe")
 
 
-def prefix_rule_covers(spec: str, segment: str) -> bool:
+def prefix_rule_covers(spec: str, segment: str, *, is_windows: bool | None = None) -> bool:
     """允許規則 spec 能不能自動放行 segment。前綴規則（xxx:*）只寫了開頭，後面的部分使用者沒看過，所以：
     - 有看不出效果的語法（_hides_effects）不放行；
     - 前綴之後有引號外的 NAME=值 不放行：make build SHELL=rm 會換掉執行 recipe 的 shell；
@@ -414,7 +415,7 @@ def prefix_rule_covers(spec: str, segment: str) -> bool:
     整段原文的規則只比對到同一段文字，照常放行。只用在允許規則；ask、deny 規則照原本比對。"""
     if not spec.endswith(":*"):
         return True
-    if _hides_effects(segment):
+    if _hides_effects(segment, is_windows):
         return False
     try:
         words, prefix = split_words(segment), split_words(spec[:-2])
@@ -459,11 +460,12 @@ def _is_read_only_bash_uncached(cmd: str, is_windows: bool) -> bool:
     return True
 
 
-def is_read_only_bash(cmd: str) -> bool:
+def is_read_only_bash(cmd: str, *, is_windows: bool | None = None) -> bool:
     """Return whether every segment in cmd is read-only (outside-workspace paths are checked separately)."""
+    win = IS_WINDOWS if is_windows is None else is_windows
     if len(cmd) <= _CACHED_TEXT_MAX_CHARS:
-        return _is_read_only_bash_cached(cmd, IS_WINDOWS)
-    return _is_read_only_bash_uncached(cmd, IS_WINDOWS)
+        return _is_read_only_bash_cached(cmd, win)
+    return _is_read_only_bash_uncached(cmd, win)
 
 
 def _looks_like_path(word: str) -> bool:
@@ -552,6 +554,75 @@ def bash_outside_paths(cmd: str, workdir: Path, *, resolve: Callable[[Path], Pat
                 base = target
         if head in ("cd", "pushd", "set-location", "sl", "chdir") and len(words) == 1:
             outside.append("~")
+    return outside
+
+
+def bash_outside_posix_paths(cmd: str, workdir: str, *, home: str | None = None) -> list[str]:
+    """Return path arguments (including cd targets and variable paths) pointing outside a remote POSIX workdir."""
+    resolved_workdir = normalize_remote_posix(workdir, ".")
+    outside: list[str] = []
+    base = resolved_workdir
+    safe_redirect = _safe_redirect(is_windows=False)
+    for seg in bash_segments(cmd):
+        try:
+            words = split_words(seg)
+        except ValueError:
+            return [seg]
+        head = _head(words)
+        for w in words[1:]:
+            if safe_redirect.fullmatch(w):
+                continue
+            was_opt = False
+            is_path_opt = False
+            was_redirect = False
+            if w.startswith("-"):
+                sep = _OPT_VALUE_SEP.search(w)
+                if sep is None:
+                    continue
+                was_opt = True
+                is_path_opt = w[:sep.start()].lower() in _PATH_OPTIONS
+                w = _unquote(w[sep.end():])
+            else:
+                stripped = INPUT_REDIRECT_PREFIX.sub("", w)
+                if stripped != w:
+                    was_redirect = True
+                    w = _unquote(stripped)
+            if not w:
+                continue
+            if "$" in w or _WIN_ENV_VAR.search(w):
+                outside.append(w)
+                continue
+            is_cd = head in ("cd", "pushd", "set-location", "sl", "chdir")
+            if not _looks_like_path(w) and (not is_cd or was_redirect or (was_opt and not is_path_opt)):
+                continue
+            if _WIN_DRIVE_ABS.match(w):
+                outside.append(w)
+                continue
+            if w.startswith("~") and w != "~" and not w.startswith("~/"):
+                outside.append(w)
+                continue
+            try:
+                target = normalize_remote_posix(base, w, home=home)
+            except ValueError:
+                outside.append(w)
+                continue
+            if not remote_is_relative_to(target, resolved_workdir):
+                outside.append(w)
+            elif is_cd and not was_redirect and (not was_opt or is_path_opt):
+                base = target
+        if head in ("cd", "pushd", "set-location", "sl", "chdir") and len(words) == 1:
+            if home is None:
+                outside.append("~")
+            else:
+                try:
+                    home_norm = normalize_remote_posix(resolved_workdir, "~", home=home)
+                except ValueError:
+                    outside.append("~")
+                else:
+                    if not remote_is_relative_to(home_norm, resolved_workdir):
+                        outside.append("~")
+                    else:
+                        base = home_norm
     return outside
 
 
@@ -779,17 +850,28 @@ def _file_targets_uncached(view: str, redirects: bool, is_windows: bool) -> tupl
     return tuple(reads), tuple(path for path in writes if not _discarded(path, is_windows))    # tee /dev/null 這類丟掉輸出的運算元不是檔案
 
 
-def _file_targets_tuple(view: str, redirects: bool = True) -> tuple[tuple[str, ...], tuple[str, ...]]:
+def _file_targets_tuple(
+    view: str,
+    redirects: bool = True,
+    *,
+    is_windows: bool | None = None,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    win = IS_WINDOWS if is_windows is None else is_windows
     if len(view) <= _CACHED_TEXT_MAX_CHARS:
-        return _file_targets_cached(view, redirects, IS_WINDOWS)
-    return _file_targets_uncached(view, redirects, IS_WINDOWS)
+        return _file_targets_cached(view, redirects, win)
+    return _file_targets_uncached(view, redirects, win)
 
 
-def file_targets(view: str, redirects: bool = True) -> tuple[list[str], list[str]]:
+def file_targets(
+    view: str,
+    redirects: bool = True,
+    *,
+    is_windows: bool | None = None,
+) -> tuple[list[str], list[str]]:
     """一段指令會讀哪些檔案、寫哪些檔案：重新導向目標（> >> < 與 2> &>），加上認得的檔案指令的運算元。
     view 是管線、&&、; 已拆開的一段。redirects=False 時重新導向只跳過、不算：deny_ask_match_views 為包在 timeout、env 裡
     的指令補的那幾段已經去掉引號（echo 'x > f' 會變成 echo x > f），看不出 > 是不是字串；原樣的段落才看重新導向。"""
-    reads, writes = _file_targets_tuple(view, redirects)
+    reads, writes = _file_targets_tuple(view, redirects, is_windows=is_windows)
     return list(reads), list(writes)
 
 

@@ -10,11 +10,13 @@ from rich.console import Console, Group
 from rich.text import Text
 
 from penna.cli.commands.registry import (
+    REMOTE_PROJECT_SETTINGS_DISABLED_MSG,
     App,
     Result,
     active_screen,
     can_prompt,
     command,
+    is_remote_app,
     print_all,
     refresh_project,
     reload_agent_defs,
@@ -246,8 +248,9 @@ def _reload_plugins_live(app: App) -> Any:
     project = app.agent.services.project
     home = getattr(project, "home", None) if project is not None else None
     workdir = getattr(project, "workdir", None) or app.agent.scope.workdir
-    restricted = bool(getattr(app.cfg, "restrict_project", False))
-    settings = load_settings(workdir, home=home, restrict_project=restricted)
+    is_remote = is_remote_app(app) or (project is not None and getattr(project, "remote_workdir", None) is not None)
+    restricted = True if is_remote else bool(getattr(app.cfg, "restrict_project", False))
+    settings = load_settings(workdir, home=home, restrict_project=restricted, include_project=not is_remote)
     if project is not None:
         fresh = project.reloaded(
             skill_paths=settings.skill_paths if not settings.unreadable else None,
@@ -291,8 +294,8 @@ def _reload_plugins_live(app: App) -> Any:
         home=home,
         plugin_paths=settings.plugin_paths,
         disabled_plugins=settings.disabled_plugins,
-        workdir=workdir,
-        trusted=not restricted,
+        workdir=None if is_remote else workdir,
+        trusted=False if is_remote else not restricted,
         approved_plugin_exec=settings.approved_plugin_exec,
     )
 
@@ -365,14 +368,18 @@ def _plugins_remove_core(
     *,
     home: Path | None = None,
     workdir: Path | None = None,
+    is_remote: bool = False,
 ) -> tuple[str | None, bool]:
     try:
         words, _, scope = _parse_plugin_install_args(rest)
+        if is_remote and scope == "project":
+            console.print(Text(REMOTE_PROJECT_SETTINGS_DISABLED_MSG, style="red"), soft_wrap=True)
+            return None, True
         if len(words) != 1:
             console.print(Text(PLUGINS_USAGE, style="yellow"))
             return None, True
         user_dir = default_plugins_dir(home)
-        project_dir = (Path(workdir) / ".penna" / "plugins") if workdir is not None else None
+        project_dir = None if is_remote else ((Path(workdir) / ".penna" / "plugins") if workdir is not None else None)
         if scope == "project" and project_dir is not None:
             dest = project_dir
             removed = remove_plugin_pack(words[0], dest, home=home)
@@ -608,9 +615,13 @@ async def _plugins_add_async(
     *,
     home: Path | None = None,
     workdir: Path | None = None,
+    is_remote: bool = False,
 ) -> tuple[Any | None, bool]:
     try:
         words, force, scope = _parse_plugin_install_args(rest)
+        if is_remote and scope == "project":
+            console.print(Text(REMOTE_PROJECT_SETTINGS_DISABLED_MSG, style="red"), soft_wrap=True)
+            return None, True
         if len(words) != 1:
             console.print(Text(PLUGINS_USAGE, style="yellow"))
             return None, True
@@ -691,6 +702,7 @@ async def _open_plugins_panel(app: App, *, home: Path | None, workdir: Path) -> 
             f"{pending_install[0]} --force",
             home=home,
             workdir=workdir,
+            is_remote=is_remote_app(app),
         )
         if not err:
             _reload_plugins_live(app)
@@ -728,14 +740,14 @@ async def cmd_plugins(app: App, args: str) -> Result:
         return Result()
 
     if sub_l in ("add", "install"):
-        _, err = await _plugins_add_async(app.console, rest, home=home, workdir=workdir)
+        _, err = await _plugins_add_async(app.console, rest, home=home, workdir=workdir, is_remote=is_remote_app(app))
         if err:
             return Result(error=True)
         _reload_plugins_live(app)
         return Result()
 
     if sub_l in ("remove", "rm", "uninstall"):
-        _, err = _plugins_remove_core(app.console, rest, home=home, workdir=workdir)
+        _, err = _plugins_remove_core(app.console, rest, home=home, workdir=workdir, is_remote=is_remote_app(app))
         if err:
             return Result(error=True)
         _reload_plugins_live(app)
