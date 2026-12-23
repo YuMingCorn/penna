@@ -770,7 +770,7 @@ def bash_tools(*, is_remote: bool = False, shell_label: str | None = None) -> li
     if is_remote:
         active_shell = (shell_label or "").strip() or "bash"
         bash_desc = (
-            f"Run a command in the remote workspace (remote POSIX shell is {active_shell}). "
+            f"Run a command in the remote SSH workspace (remote POSIX shell is {active_shell}). "
             "Use Read/Glob/Grep/Edit/Write instead of shell equivalents for files. "
             "Background jobs are disabled on remote SSH targets in v1; leftover processes are stopped on exit."
         )

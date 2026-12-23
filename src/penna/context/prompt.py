@@ -266,7 +266,7 @@ def static_system_blocks(workdir: Path, extra: str = "", shell: Shell | None = N
         f"<env>\nPlatform: {plat}\n"
         f"Shell for the Bash tool: {shell.label}\n"
         "Create new Penna skills under .penna/skills/<name>/SKILL.md (project) or "
-        "~/.penna/skills/<name>/SKILL.md (personal).\n</env>"
+        "~/.penna/skills/<name>/SKILL.md (personal), not .claude/ unless asked.\n</env>"
     )
 
     # Order strictly static-first, dynamic-last so cross-workdir prefixes stay cacheable.
