@@ -61,7 +61,7 @@ A fresh install starts with an empty model pool. Run `/model` to add an endpoint
 penna --base-url http://127.0.0.1:11434/v1 --model qwen3-coder:30b --api-key ollama
 ```
 
-Common slash commands inside the TUI: `/model`, `/settings`, `/mode`, `/rewind`, `/agents`, `/plugins`, `/memory`, `/mcp`, `/trace`, `/diff`, `/context`, `/trust`, `/help`.
+Common slash commands inside the TUI: `/model`, `/settings`, `/mode`, `/rewind`, `/agents`, `/plugins`, `/memory`, `/mcp`, `/jobs`, `/trace`, `/diff`, `/context`, `/trust`, `/help`. Modal panels use a uniform 6-key D-pad **Slot-Action List** (`↑`/`↓`/`←`/`→`/`Enter`/`Esc`) with inline row actions and cancel-default confirmations (ADR 0012).
 
 ### 2. Headless / CI pipes (`-p`)
 
@@ -151,6 +151,7 @@ install.ps1 / install.cmd / install.sh  Single-command binary installers
 - [Python SDK](docs/python-sdk.md) — embedding `Agent`, `query()`, events, and permission callbacks
 - [Architecture](docs/ARCHITECTURE.md) — package boundaries, turn flow, invariants
 - [Development](docs/development.md) — running tests, `mypy`, benchmarks, and packaging
+- [Benchmarks](benchmarks/README.md) ([繁體中文](benchmarks/README.zh-TW.md)) — reproducible AA Public, Agentic Workspace, and Harbor evaluations, baseline reuse, and offline regrading
 - [Glossary](GLOSSARY.md) — domain terms used across code and docs
 
 ## License

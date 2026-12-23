@@ -167,6 +167,52 @@ uv run python benchmarks/run_bench.py \
 
 To regenerate reports without running tasks, call `--rebuild-report benchmarks/results/<run_name>`.
 
+### Reusing baselines and zero-GPU offline regrading
+
+When iterating on `penna` against the same model and sampling configuration, reuse previously recorded `raw` and `minimal` baselines with `--reuse-from` instead of paying GPU time twice. The runner verifies `model`, `sampling_params`, `timeout_s`, and `web_disabled` fail-closed before importing any record, and logs provenance in `run_meta.json` and `scorecard.md`:
+
+```bash
+# Reuse raw and minimal baselines from a previous run; execute only penna live
+uv run python benchmarks/run_bench.py \
+	--track aa \
+	--profile quick \
+	--harnesses raw,minimal,penna \
+	--reuse-from benchmarks/results/aa_quick_run1 \
+	--base-url http://127.0.0.1:8080/v1 \
+	--model your-model-name \
+	--temperature 0.0 \
+	--seed 42 \
+	--max-tokens 16384 \
+	--timeout 300 \
+	--workers 4 \
+	--results-dir benchmarks/results/aa_quick_run2
+
+# Optional: restrict reuse to specific axes (for example, re-run aa_scicode live for all harnesses)
+uv run python benchmarks/run_bench.py \
+	--track aa \
+	--profile quick \
+	--harnesses raw,minimal,penna \
+	--reuse-from benchmarks/results/aa_quick_run1 \
+	--reuse-harnesses raw,minimal \
+	--reuse-axes aa_livecodebench,aa_aime25,aa_ifbench \
+	--base-url http://127.0.0.1:8080/v1 \
+	--model your-model-name \
+	--temperature 0.0 \
+	--seed 42 \
+	--max-tokens 16384 \
+	--timeout 300 \
+	--workers 4 \
+	--results-dir benchmarks/results/aa_quick_run2
+```
+
+Every runner also snapshots modified sandbox deliverables (`solution.py`, up to 512 KB) to `raw/<harness>__<task_id>.solution.py` before cleanup. After fixing a grader or verifier, re-evaluate an existing result directory offline with zero LLM calls:
+
+```bash
+uv run python benchmarks/run_bench.py --regrade benchmarks/results/<run_name>
+```
+
+Offline `--regrade` preserves Zero-Trust invariants (timeouts, non-zero exit codes, and harness errors remain `FAIL`), prints all `old -> new` flips, and rewrites `results.json`, `summary.json`, `scorecard.md`, and `chart.svg`. SciCode grading includes a built-in fallback shim for `scicode.compare.cmp` when the external `scicode` package is not installed, so only `h5py`, `numpy`, `scipy`, and `test_data.h5` are required.
+
 Track C (Harbor Terminal-Bench official containers, cross-platform Windows and Linux):
 
 ```bash
@@ -221,7 +267,7 @@ Each run writes `run_meta.json`, `results.json`, `summary.json`, `scorecard.md`,
 | McNemar `p`-value | Exact two-sided McNemar test on discordant pairs (`penna_only_pass` vs `baseline_only_pass`) | Values `< 0.05` indicate a statistically significant win or loss skew. On the 60-task Quick Profile, small deltas typically require `--profile full` for statistical power. |
 | `Tokens per Solved Task` | Total prompt and completion tokens consumed divided by solved task count | Catches retry loops that raise pass rate at high token cost. Lower is better at equal `Pass@1`. |
 | SciCode Subproblem vs Main Pass Rate | Fraction of individual scientific subproblems passed vs full main problems solved in sequence | Subproblem pass rate shows local coding accuracy; main pass rate shows multi-step reliability under error propagation. |
-| Operational telemetry | `KV cache hit %`, turns, tool calls, tool error rate, loop and timeout aborts, wall-clock seconds | Diagnoses why a score moved (for example, prompt-prefix churn lowering KV cache hit rate or repetition hitting loop aborts). |
+| Operational telemetry | `Uncached Tok`, `KV Hit %`, `T1 KV %` (Turn-1 cross-task cache hit), turns, tool calls, tool error rate, `Tool Error Samples`, loop and timeout aborts, wall-clock seconds | Separates cross-task Turn-1 prefix reuse (`T1 KV %`) from multi-turn reuse (`KV Hit %`), and surfaces compact tool error details even when `--include-raw` is omitted. |
 
 ## Fairness rules
 

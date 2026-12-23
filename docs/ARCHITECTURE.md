@@ -18,7 +18,7 @@ Penna is a local terminal coding and data-analysis agent harness. This document 
 - `task/`: file-locked session **Task** DAG store with owner handoff, background runner, and git **Worktree Isolation**.
 - `tools/`: built-in tool registry (`files/` for `Read`/`Glob`/`Grep`/`Edit`/`Write`/`images`, `Bash`, `Agent`, `Task*`, `Skill`, `ToolSearch`, `Monitor`, `AskUser`, `MergeWorktree`, `WebFetch`, optional `WebSearch` and `Browser`), modern MCP client package (`mcp/`), AST symbols, and pre-permission `Tool.validate_args`.
 - `runtime/`: `agent/` state container (`RunConfig`, `RuntimeServices`, `AgentScope`, `defs`), `core/` (`TurnRunner` loop, `StreamingToolExecutor`, three-layer **Tiered Loop Guard**, `CompactionManager`, hooks), and `subagent/` (`AgentRegistry`, runner with forced tool-less wrap-up and **Partial Handoff**, policy).
-- `cli/`: lazy-loaded startup (`launch.py` early alt-screen frame + background preload), `screen/` (`prompt_toolkit` fullscreen TUI), `render/` inline turn & card renderer, `panels/` modal panels (`SettingsPanel`, `PluginsPanel`, `ActivityPanel`, `MemoryPanel`, `PagerPanel`), `commands/` slash command dispatcher, `-p` single-shot pipe runner, `trace_cli.py`, and ACP JSON-RPC 2.0 `stdio` adapter (`acp.py`).
+- `cli/`: lazy-loaded startup (`launch.py` early alt-screen frame + background preload), `screen/` (`prompt_toolkit` fullscreen TUI), `render/` inline turn & card renderer, `panels/` 6-key D-pad **Slot-Action List** modal panels (`SettingsPanel`, `PluginsPanel`, `ActivityPanel`, `MemoryPanel`, `PagerPanel`; ADR 0012), `commands/` slash command dispatcher, `-p` single-shot pipe runner (with deferred orchestration tools and zero ephemeral settings writes), `trace_cli.py`, and ACP JSON-RPC 2.0 `stdio` adapter (`acp.py`).
 
 ## Core Turn Flow
 
@@ -36,12 +36,12 @@ User Input -> Slash / Multi-Skill Expansion -> TurnRunner.prepare_turn
 
 1. **Deterministic Control Plane**: Safety boundaries, permissions, workspace trust, OS sandboxing, **Checkpoint** before mutation, pre-permission `Tool.validate_args`, and loop breakers live in deterministic Python code rather than model compliance.
 2. **Policy-Driven Tool Masking & Tiered Loop Guard**: Read-only modes (`plan`, `Explore`, `Plan` subagents) omit mutating tool schemas at source. A peelable three-layer **Tiered Loop Guard** (`Rule`, `State`, `LLM`) bounds exact repeats, cycles, denial/format loops, and runaway thinking.
-3. **KV-Cache Prefix Stability & Context Pointers**: System prompts place slow-changing blocks first and volatile reminders outside the static prefix. Truncated or compacted outputs persist on disk behind structured `<context-pointer>` references readable via `Read(offset, limit)` or `Grep`.
+3. **Cross-Workspace KV-Cache Prefix Stability & Context Pointers**: The frozen `system` message contains only static blocks (`BASE`/`BASE_LEAN`, shell guidance, language, static `<env>`), while volatile per-workspace state (`Working directory`, `Is git repo`, `Remote target`, date, permission mode) lives in late-bound `<system-reminder>` and empty read-only `<memory>` is omitted so `system` and `tools` remain byte-identical across workspaces. Truncated or compacted outputs persist on disk behind structured `<context-pointer>` references readable via `Read(offset, limit)` or `Grep`.
 4. **Non-Blocking UI & Resilient Subagents**: The TUI event loop never runs blocking disk locks or subprocess clones. Subagents run with isolated per-child token budgets, forced tool-less wrap-up on `max_turns`, deterministic **Partial Handoff** on abnormal exit, and default shared-workspace writer serialization when worktrees are unavailable.
 
 ## Verification Layers
 
-1. **Static & Layer Gates**: `mypy --strict` across the eight non-CLI subpackages, `ruff` static checks, and `tests/test_architecture_layers.py` (acyclic package DAG and zero mocks in `tests/e2e/test_*.py`).
+1. **Static & Layer Gates**: `mypy --strict` across all ten non-CLI subpackages, `ruff` static checks, and `tests/test_architecture_layers.py` (acyclic package DAG and zero mocks in `tests/e2e/test_*.py`).
 2. **Unit, Property & Invariant Suites (`tests/test_*.py`)**: Hypothesis property models, compaction/stream/persistence proofs, sandbox and permission boundary tests, WAL crash recovery, and behavioral replay gates.
 3. **Zero-Mock E2E & Real-PTY Suites (`tests/e2e/`, `tests/terminal/`)**: Real subprocess, loopback HTTP, filesystem/git, and ConPTY/PTY tests covering wire failures, recovery, plugins/MCP, failover, and concurrency.
 4. **Live Harness Benchmarks (`benchmarks/`)**: Objective public datasets run against local model endpoints.

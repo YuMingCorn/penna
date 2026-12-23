@@ -61,7 +61,7 @@ penna
 penna --base-url http://127.0.0.1:11434/v1 --model qwen3-coder:30b --api-key ollama
 ```
 
-常用斜線指令：`/model`、`/settings`、`/mode`、`/rewind`、`/agents`、`/plugins`、`/memory`、`/mcp`、`/trace`、`/diff`、`/context`、`/trust`、`/help`。
+常用斜線指令：`/model`、`/settings`、`/mode`、`/rewind`、`/agents`、`/plugins`、`/memory`、`/mcp`、`/jobs`、`/trace`、`/diff`、`/context`、`/trust`、`/help`。互動式面板統一採用 6 鍵方向鍵 **Slot-Action List**（`↑`/`↓`/`←`/`→`/`Enter`/`Esc`），搭配列內動作條與預設取消的就地確認（ADR 0012）。
 
 ### 2. 非互動管線與 CI（`-p`）
 
@@ -151,6 +151,7 @@ install.ps1 / install.cmd / install.sh  單行二進位安裝腳本
 - [Python SDK](docs/python-sdk.zh-TW.md)（[EN](docs/python-sdk.md)）— 嵌入 `Agent`、`query()`、事件串流與權限回呼
 - [系統架構](docs/ARCHITECTURE.zh-TW.md)（[EN](docs/ARCHITECTURE.md)）— 套件邊界、回合流程與核心不變量
 - [開發與測試](docs/development.zh-TW.md)（[EN](docs/development.md)）— 測試指令、`mypy`、基準評測與打包
+- [評測指南](benchmarks/README.zh-TW.md)（[EN](benchmarks/README.md)）— AA 公開、Agentic Workspace 與 Harbor 三軌道評測、基線重用與離線重評
 - [術語表](GLOSSARY.md) — 程式碼與文件共用領域術語
 
 ## 授權

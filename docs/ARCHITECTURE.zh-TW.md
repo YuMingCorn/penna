@@ -18,7 +18,7 @@ Penna 是執行於本機終端機的程式碼與資料分析代理（Agent Harne
 - `task/`：帶檔案鎖的 Session **Task** DAG 儲存、背景執行器與 git **Worktree Isolation**。
 - `tools/`：內建工具註冊表（`files/` 含 `Read`、`Glob`、`Grep`、`Edit`、`Write`、`images`，以及 `Bash`、`Agent`、`Task*`、`Skill`、`ToolSearch`、`Monitor`、`AskUser`、`MergeWorktree`、`WebFetch`、選配 `WebSearch` 與 `Browser`）、現代 MCP 用戶端套件（`mcp/`）、AST 符號大綱與權限前 `Tool.validate_args`。
 - `runtime/`：`agent/` 狀態容器（`RunConfig`、`RuntimeServices`、`AgentScope`、`defs`）、`core/`（`TurnRunner` 主迴圈、`StreamingToolExecutor`、三層 **Tiered Loop Guard**、`CompactionManager`、hooks）與 `subagent/`（`AgentRegistry`、具備無工具收尾與 **Partial Handoff** 的子代理執行器、策略）。
-- `cli/`：延遲載入啟動管線（`launch.py` 首幀快速繪製 + 背景預載）、`screen/`（`prompt_toolkit` 全螢幕 TUI）、`render/` 內嵌回合與卡片渲染器、`panels/` 互動面板（`SettingsPanel`、`PluginsPanel`、`ActivityPanel`、`MemoryPanel`、`PagerPanel`）、`commands/` 斜線指令分派器、`-p` 單次管線執行器、`trace_cli.py` 與 ACP JSON-RPC 2.0 `stdio` 轉接器（`acp.py`）。
+- `cli/`：延遲載入啟動管線（`launch.py` 首幀快速繪製 + 背景預載）、`screen/`（`prompt_toolkit` 全螢幕 TUI）、`render/` 內嵌回合與卡片渲染器、`panels/` 統一 6 鍵方向鍵 **Slot-Action List** 互動面板（`SettingsPanel`、`PluginsPanel`、`ActivityPanel`、`MemoryPanel`、`PagerPanel`；ADR 0012）、`commands/` 斜線指令分派器、`-p` 單次管線執行器（延遲載入非必要編排工具且不寫入暫存預設設定）、`trace_cli.py` 與 ACP JSON-RPC 2.0 `stdio` 轉接器（`acp.py`）。
 
 ## 核心回合資料流
 
@@ -36,12 +36,12 @@ User Input -> Slash / Multi-Skill Expansion -> TurnRunner.prepare_turn
 
 1. **決定性控制面**：安全邊界、權限判斷、工作區信任、OS 沙盒、寫入前 **Checkpoint**、權限前 `Tool.validate_args` 與迴圈斷路器均由決定性 Python 程式碼執行，不依賴模型自律。
 2. **策略驅動工具遮罩與分層迴圈防護**：唯讀模式（`plan`、`Explore` 與 `Plan` 子代理）在源頭省略改動型工具 schema；三層可逐層關閉的 **Tiered Loop Guard**（`Rule`、`State`、`LLM`）攔截完全重複、週期循環、拒絕／格式錯誤迴圈與失控思考。
-3. **KV-Cache 前綴穩定與 Context Pointer**：系統提示詞將低變動區塊置前、易變動提醒置於靜態前綴之外；截斷或壓縮的內容完整落盤並留下 `<context-pointer>`，模型可用 `Read(offset, limit)` 或 `Grep` 取回。
+3. **跨工作區 KV-Cache 前綴穩定與 Context Pointer**：凍結的 `system` 訊息僅放靜態區塊（`BASE`/`BASE_LEAN`、Shell 指引、語言、靜態 `<env>`），會隨工作區變動的欄位（`Working directory`、`Is git repo`、`Remote target`、日期與權限模式）一律移入晚綁定的 `<system-reminder>`，唯讀且空的 `<memory>` 直接省略，使跨工作區的 `system` 與 `tools` 位元組完全一致；截斷或壓縮的內容完整落盤並留下 `<context-pointer>`，模型可用 `Read(offset, limit)` 或 `Grep` 取回。
 4. **非阻塞終端與具韌性的子代理併發**：TUI 事件迴圈不執行阻塞檔案鎖或 `git clone` 子行程；子代理擁有獨立 token 預算、`max_turns` 強制無工具收尾、異常結束時產出零 LLM 的 **Partial Handoff**，且在無 worktree 時自動序列化共區寫入。
 
 ## 驗證分層
 
-1. **靜態與分層閘門**：八個非 CLI 子套件的 `mypy --strict`、`ruff` 靜態檢查，以及 `tests/test_architecture_layers.py`（無循環相依與 `tests/e2e/test_*.py` 禁止 mock）。
+1. **靜態與分層閘門**：全部十個非 CLI 子套件的 `mypy --strict`、`ruff` 靜態檢查，以及 `tests/test_architecture_layers.py`（無循環相依與 `tests/e2e/test_*.py` 禁止 mock）。
 2. **單元、性質與不變量測試（`tests/test_*.py`）**：Hypothesis 性質測試、壓縮／串流／持久化證明、沙盒與權限邊界測試、WAL 崩潰復原與行為重播閘門。
 3. **零 Mock E2E 與真實 PTY 測試（`tests/e2e/`、`tests/terminal/`）**：真實子行程、loopback HTTP、檔案系統／git 與 ConPTY/PTY 測試。
 4. **實機評測基準（`benchmarks/`）**：針對本機模型端點執行公開資料集客觀評分。

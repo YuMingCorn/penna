@@ -287,6 +287,52 @@ uv run python benchmarks/run_bench.py \
 
 程式會略過已完成且已寫入紀錄的題目，只跑尚未完成的題目，最後重新彙整完整報告與圖表。如果只需要重算報告，執行 `uv run python benchmarks/run_bench.py --rebuild-report benchmarks/results/<run_name>`。
 
+### 重用既有基線（`--reuse-from`）與零算力離線重評（`--regrade`）
+
+迭代調整 `penna` 時，只要模型、推論參數（`sampling_params`）、`--timeout` 與網頁停用狀態完全一致，就不需要重跑 `raw` 與 `minimal` 基線。使用 `--reuse-from` 可直接匯入舊基線並只執行 `penna`（條件有任何不一致即 fail-closed 拒絕匯入，且來源會寫入 `run_meta.json` 與 `scorecard.md`）：
+
+```bash
+# 重用舊跑的 raw 與 minimal 基線，只實跑新版 penna
+uv run python benchmarks/run_bench.py \
+	--track aa \
+	--profile quick \
+	--harnesses raw,minimal,penna \
+	--reuse-from benchmarks/results/aa_quick_run1 \
+	--base-url http://127.0.0.1:8080/v1 \
+	--model <your-model-name> \
+	--temperature 0.0 \
+	--seed 42 \
+	--max-tokens 16384 \
+	--timeout 300 \
+	--workers 4 \
+	--results-dir benchmarks/results/aa_quick_run2
+
+# 選配：用 --reuse-axes 指定只重用部分題軸（例如只重跑 aa_scicode）
+uv run python benchmarks/run_bench.py \
+	--track aa \
+	--profile quick \
+	--harnesses raw,minimal,penna \
+	--reuse-from benchmarks/results/aa_quick_run1 \
+	--reuse-harnesses raw,minimal \
+	--reuse-axes aa_livecodebench,aa_aime25,aa_ifbench \
+	--base-url http://127.0.0.1:8080/v1 \
+	--model <your-model-name> \
+	--temperature 0.0 \
+	--seed 42 \
+	--max-tokens 16384 \
+	--timeout 300 \
+	--workers 4 \
+	--results-dir benchmarks/results/aa_quick_run2
+```
+
+所有 runner 在清理暫存沙盒前，會自動將修改過的 `solution.py`（上限 512 KB）快照存至 `raw/<harness>__<task_id>.solution.py`。日後若修正評分器或驗證器，可直接用 `--regrade` 在本地零 LLM 呼叫離線重評並更新全套報告：
+
+```bash
+uv run python benchmarks/run_bench.py --regrade benchmarks/results/<run_name>
+```
+
+離線重評維持零信任原則（原本逾時、非零結束碼或 runner 錯誤仍維持 `FAIL`），並印出所有勝負翻轉清單。SciCode 評分器在未安裝外部 `scicode` 套件時會自動啟用內建 `scicode.compare.cmp` 相容層，測試機只需備妥 `h5py`、`numpy`、`scipy` 與 `test_data.h5`。
+
 ---
 
 ## 步驟 6：打包結果並帶回開發機
@@ -349,7 +395,8 @@ harbor view benchmarks/harbor/jobs
 | `penna_only_pass` 與 `baseline_only_pass` | 成對比較下只有一方通過的題目數 | 即使總體 `Pass@1` 上升，也應逐題檢查 `baseline_only_pass`（成對退步題）。 |
 | McNemar `p`-value | 針對成對不一致題數（`penna_only_pass` 對 `baseline_only_pass`）的雙尾精確檢定 | `p < 0.05` 代表勝負差異具統計顯著性。60 題 Quick 子集樣本數較小，細微差異應以 `--profile full` 判定。 |
 | `Tokens per Solved Task` | 總消耗輸入與輸出 token 除以通過題數 | 檢查是否靠大量重試堆高通過率。相同 `Pass@1` 下越低越好。 |
-| `KV cache hit %` | 快取命中輸入 token 佔總輸入 token 的百分比 | 反映多輪呼叫時前綴快取復用效率。數值偏低通常代表提示詞前綴在回合間被不必要地改動。 |
+| `Uncached Tok` / `KV Hit %` / `T1 KV %` | 未快取輸入 token 數、整體快取命中率、首輪跨任務快取命中率 | `T1 KV %` 獨立揭露跨任務前綴是否命中（避免多輪快取掩蓋首輪 0% 重算），`Uncached Tok` 反映真實 prefill 計算量。 |
+| `Tool Error Samples` | 每題精簡工具錯誤摘要（最多 5 筆，單行 160 字元） | 即使未帶 `--include-raw` 也能直接從 `results.json` 與 `scorecard.md` 判讀工具失敗原因。 |
 | SciCode Subproblem 與 Main 通過率 | 單一科學子題通過率，與整題所有子題連續通過率 | 子題通過率反映單步科學計算正確率；主題通過率反映多步驟累積穩定度。 |
 
 ### 公平性規則
