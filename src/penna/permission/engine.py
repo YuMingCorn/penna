@@ -6,13 +6,12 @@ import os
 import posixpath
 import re
 import shlex
-import socket
 import sys
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
-from pathlib import Path, PurePath
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol
 
 if TYPE_CHECKING:
@@ -67,6 +66,15 @@ from penna.permission.bash_policy import bash_spec_matches as _bash_spec_matches
 from penna.permission.bash_policy import command_name as _command_name
 from penna.permission.bash_policy import file_targets_tuple as _file_targets_tuple
 from penna.permission.bash_policy import looks_like_path as _looks_like_path
+from penna.permission.read_filters import (
+    build_local_read_deny_filter,
+    build_remote_read_deny_filter,
+    canonical_target,
+    relative_posix,
+    relative_posix_str,
+    spec_matches_local,
+    spec_matches_remote,
+)
 from penna.permission.trust import TRUST_FILE_NAME
 from penna.sandbox.sandbox import IsolationTier, SandboxStatus
 from penna.tools.base import Tool
@@ -136,67 +144,12 @@ class Decision:
     rules: tuple[str, ...] = ()          # 放行這個呼叫的 allow 規則，給 /allow 用；只有 allow 規則放得過的才有
 
 
-CASE_INSENSITIVE_PATHS = sys.platform in ("win32", "darwin")
-_EXTENDED_PREFIX = re.compile(r"^\\\\[?.]\\(?:(UNC)\\|(?=[A-Za-z]:))", re.IGNORECASE)
-_ADMIN_SHARE = re.compile(r"^\\\\([^\\]+)\\([A-Za-z])\$(?=\\|$)")
-
-
-def _local_computer_names() -> frozenset[str]:
-    names = {"localhost", "127.0.0.1", socket.gethostname().lower(), env_raw("COMPUTERNAME").lower()}
-    return frozenset(names - {""})
-
-
-def _without_stream_and_trailing_dots(part: str) -> str:
-    return part.split(":")[0].rstrip(" .")
-
-
-def canonical_target(path: Path) -> Path:
-    if os.name != "nt":
-        return path
-    text = str(path)
-    if prefix := _EXTENDED_PREFIX.match(text):
-        text = ("\\\\" if prefix.group(1) else "") + text[prefix.end():]
-    if (share := _ADMIN_SHARE.match(text)) and share.group(1).lower() in _local_computer_names():
-        text = f"{share.group(2)}:" + text[share.end():]
-    canonical = Path(text).resolve() if text != str(path) else path
-    names = [name for name in map(_without_stream_and_trailing_dots, canonical.parts[1:]) if name]
-    return Path(canonical.anchor, *names)
-
-
 def normalized_host(host: str) -> str:
     try:
         host = host.encode("idna").decode("ascii")
     except UnicodeError:
         pass
     return host.lower().rstrip(".")
-
-
-@lru_cache(maxsize=1024)
-def _glob_to_regex(pattern: str, case_insensitive: bool = CASE_INSENSITIVE_PATHS) -> re.Pattern[str]:
-    out, i = "", 0
-    while i < len(pattern):
-        c = pattern[i]
-        if pattern.startswith("**/", i):
-            out += "(?:.*/)?"
-            i += 3
-        elif pattern.startswith("**", i):
-            out += ".*"
-            i += 2
-        elif c == "*":
-            out += "[^/]*"
-            i += 1
-        elif c == "?":
-            out += "[^/]"
-            i += 1
-        else:
-            out += re.escape(c)
-            i += 1
-    return re.compile(out + "$", re.IGNORECASE if case_insensitive else 0)
-
-
-def _strip_anchor(path: PurePath) -> tuple[str, str]:
-    drive = path.drive.rstrip(":").lower()
-    return drive, path.as_posix()[len(path.anchor.replace("\\", "/")):]
 
 
 PROTECTED_NAMES = ("agents.md", "agent.md")
@@ -257,7 +210,6 @@ def _is_key_file(parts: list[str]) -> bool:
 _PATH_SPLIT = re.compile(r"[\\/]")
 _PATH_COLON_SPLIT = re.compile(r"[\\/:]")
 _EQ_COLON = re.compile(r"[=:]")
-_DRIVE_PAT = re.compile(r"^([A-Za-z]):?/(.*)$")
 _SHELL_METACHAR = re.compile(r"[\s;&|()`$]")
 _SUBCOMMAND_WORD = re.compile(r"[A-Za-z][\w:.-]*")
 
@@ -438,102 +390,10 @@ def _bash_mentions_secret_env(cmd: str) -> bool:
     return _bash_mentions_secret_env_uncached(cmd)
 
 
-def _relative_posix(path: PurePath, base: PurePath) -> str | None:
-    path_s = path.as_posix()
-    base_s = base.as_posix()
-    if CASE_INSENSITIVE_PATHS:
-        p_cmp = path_s.casefold()
-        b_cmp = base_s.casefold()
-    else:
-        p_cmp = path_s
-        b_cmp = base_s
-    b_trimmed = b_cmp.rstrip("/")
-    if not b_trimmed:
-        # POSIX root "/"
-        if p_cmp.startswith("/"):
-            return path_s[1:] or "."
-        return None
-    if p_cmp == b_trimmed or p_cmp == b_trimmed + "/":
-        return "."
-    prefix = b_trimmed + "/"
-    if p_cmp.startswith(prefix):
-        return path_s[len(prefix):]
-    return None
-
-
-def _relative_posix_str(target_posix: str, base_posix: str) -> str | None:
-    if not remote_is_relative_to(target_posix, base_posix):
-        return None
-    norm_target = normalize_remote_posix("/", target_posix)
-    norm_base = normalize_remote_posix("/", base_posix)
-    if norm_base == "/":
-        return norm_target[1:] or "."
-    if norm_target == norm_base:
-        return "."
-    return norm_target[len(norm_base) + 1 :]
-
-
-def _spec_matches_remote(
-    spec: str,
-    target_posix: str,
-    remote_workdir: str,
-    remote_home: str | None,
-) -> bool:
-    rel: str | None
-    if spec.startswith("//"):
-        pat = spec[2:].lstrip("/")
-        rel = normalize_remote_posix("/", target_posix).lstrip("/")
-    elif spec.startswith("~/"):
-        if remote_home is None:
-            return False
-        pat = spec[2:]
-        rel = _relative_posix_str(target_posix, remote_home)
-    else:
-        pat = spec.lstrip("/").removeprefix("./")
-        if "/" not in pat:
-            pat = "**/" + pat
-        rel = _relative_posix_str(target_posix, remote_workdir)
-    if rel is None:
-        return False
-    rx = _glob_to_regex(pat, case_insensitive=False)
-    return bool(rx.match(rel) or rx.match(rel + "/"))
-
-
 def _tool_expects_path(tool: Tool, args: Mapping[str, object]) -> bool:
     if tool.kind == "browser":
         return args.get("action") == "screenshot"
     return bool(tool.path_arg) or tool.target_path_fn is not None
-
-
-def _spec_matches_under(spec: str, path: PurePath, resolved_workdir: Path,
-                        resolve: Callable[[Path], Path] = Path.resolve,
-                        *, workdir_rel: str | None = None,
-                        workdir_rel_computed: bool = False) -> bool:
-    rel: str | None
-    if spec.startswith("//"):
-        pat = spec[2:].lstrip("/")
-        drive, rel = _strip_anchor(path)
-        m = _DRIVE_PAT.match(pat)
-        if drive and m:
-            if m.group(1).lower() != drive:
-                return False
-            pat = m.group(2)
-    else:
-        if spec.startswith("~/"):
-            home = user_home()
-            if home is None:     # 找不到家目錄：~/ 規則無從比對
-                return False
-            pat = spec[2:]
-            rel = _relative_posix(path, resolve(home))
-        else:
-            pat = spec.lstrip("/").removeprefix("./")
-            if "/" not in pat:
-                pat = "**/" + pat
-            rel = workdir_rel if workdir_rel_computed else _relative_posix(path, resolved_workdir)
-        if rel is None:
-            return False
-    rx = _glob_to_regex(pat)
-    return bool(rx.match(rel) or rx.match(rel + "/"))
 
 
 _LAUNCHERS = {"command", "time", "nohup", "exec", "builtin", "nice", "env", "setsid", "stdbuf"}
@@ -973,9 +833,9 @@ class PermissionEngine:
         if tool.kind == "browser" and rule.tool in ("Edit", "Write") and rule.spec is not None:
             if at.remote_workdir is not None:
                 target = at.remote_target(tool, args)
-                return target is not None and _spec_matches_remote(rule.spec, target, at.remote_workdir, at.remote_home)
+                return target is not None and spec_matches_remote(rule.spec, target, at.remote_workdir, at.remote_home)
             path = self._target(at, tool, args)
-            return path is not None and _spec_matches_under(rule.spec, path, at.resolved(at.workdir), at.resolved)
+            return path is not None and spec_matches_local(rule.spec, path, at.resolved(at.workdir), at.resolved)
         if not self._rule_applies(rule, tool):
             return False
         if rule.spec is None:
@@ -985,9 +845,9 @@ class PermissionEngine:
         if tool.kind in ("read", "edit"):
             if at.remote_workdir is not None:
                 target = at.remote_target(tool, args)
-                return target is not None and _spec_matches_remote(rule.spec, target, at.remote_workdir, at.remote_home)
+                return target is not None and spec_matches_remote(rule.spec, target, at.remote_workdir, at.remote_home)
             path = self._target(at, tool, args)
-            return path is not None and _spec_matches_under(rule.spec, path, at.resolved(at.workdir), at.resolved)
+            return path is not None and spec_matches_local(rule.spec, path, at.resolved(at.workdir), at.resolved)
         if tool.kind in ("web", "browser") and rule.spec.startswith("domain:"):
             host, dom = self._host(tool, args), normalized_host(rule.spec[7:])
             return bool(host) and (host == dom or host.endswith("." + dom))
@@ -1009,127 +869,13 @@ class PermissionEngine:
             return None
         if any(r.spec is None for r in rules):
             return lambda _path: True
-        resolved_workdir = at.resolved(at.workdir)
-        abs_rules: list[tuple[re.Pattern[str], tuple[str, re.Pattern[str]] | None]] = []
-        home_rules: list[re.Pattern[str]] = []
-        rel_rules: list[re.Pattern[str]] = []
-        resolved_home: Path | None = None
-        home_checked = False
-        for r in rules:
-            spec = r.spec
-            if spec is None:
-                continue
-            if spec.startswith("//"):
-                pat = spec[2:].lstrip("/")
-                m = _DRIVE_PAT.match(pat)
-                drive_pair = (m.group(1).lower(), _glob_to_regex(m.group(2))) if m else None
-                abs_rules.append((_glob_to_regex(pat), drive_pair))
-            elif spec.startswith("~/"):
-                if not home_checked:
-                    home = user_home()
-                    resolved_home = at.resolved(home) if home is not None else None
-                    home_checked = True
-                if resolved_home is not None:
-                    home_rules.append(_glob_to_regex(spec[2:]))
-            else:
-                pat = spec.lstrip("/").removeprefix("./")
-                if "/" not in pat:
-                    pat = "**/" + pat
-                rel_rules.append(_glob_to_regex(pat))
-        if not abs_rules and not home_rules and not rel_rules:
-            return None
-
-        def denied(path: Path) -> bool:
-            target = canonical_target(path)
-            if rel_rules:
-                rel = _relative_posix(target, resolved_workdir)
-                if rel is not None:
-                    rel_slash = rel + "/"
-                    for rx in rel_rules:
-                        if rx.match(rel) or rx.match(rel_slash):
-                            return True
-            if home_rules and resolved_home is not None:
-                hrel = _relative_posix(target, resolved_home)
-                if hrel is not None:
-                    hrel_slash = hrel + "/"
-                    for rx in home_rules:
-                        if rx.match(hrel) or rx.match(hrel_slash):
-                            return True
-            if abs_rules:
-                drive, arel = _strip_anchor(target)
-                arel_slash = arel + "/"
-                for plain_rx, drive_pair in abs_rules:
-                    if drive and drive_pair is not None:
-                        if drive != drive_pair[0]:
-                            continue
-                        rx = drive_pair[1]
-                    else:
-                        rx = plain_rx
-                    if rx.match(arel) or rx.match(arel_slash):
-                        return True
-            return False
-
-        return denied
+        return build_local_read_deny_filter(rules, at.resolved(at.workdir), at.resolved)
 
     def read_deny_filter_remote(self, at: CheckScope) -> Callable[[str], bool] | None:
         if at.remote_workdir is None:
             return None
         rules = [r for r in self.deny if self._rule_applies(r, READ_PROBE)]
-        if not rules:
-            return None
-        if any(r.spec is None for r in rules):
-            return lambda _path: True
-        norm_workdir = normalize_remote_posix("/", at.remote_workdir)
-        norm_home = normalize_remote_posix("/", at.remote_home) if at.remote_home is not None else None
-        abs_rules: list[re.Pattern[str]] = []
-        home_rules: list[re.Pattern[str]] = []
-        rel_rules: list[re.Pattern[str]] = []
-        for r in rules:
-            spec = r.spec
-            if spec is None:
-                continue
-            if spec.startswith("//"):
-                pat = spec[2:].lstrip("/")
-                abs_rules.append(_glob_to_regex(pat, case_insensitive=False))
-            elif spec.startswith("~/"):
-                if norm_home is not None:
-                    home_rules.append(_glob_to_regex(spec[2:], case_insensitive=False))
-            else:
-                pat = spec.lstrip("/").removeprefix("./")
-                if "/" not in pat:
-                    pat = "**/" + pat
-                rel_rules.append(_glob_to_regex(pat, case_insensitive=False))
-        if not abs_rules and not home_rules and not rel_rules:
-            return None
-
-        def denied(path_str: str) -> bool:
-            try:
-                target = normalize_remote_posix(norm_workdir, path_str, home=norm_home)
-            except ValueError:
-                return True
-            if rel_rules:
-                rel = _relative_posix_str(target, norm_workdir)
-                if rel is not None:
-                    rel_slash = rel + "/"
-                    for rx in rel_rules:
-                        if rx.match(rel) or rx.match(rel_slash):
-                            return True
-            if home_rules and norm_home is not None:
-                hrel = _relative_posix_str(target, norm_home)
-                if hrel is not None:
-                    hrel_slash = hrel + "/"
-                    for rx in home_rules:
-                        if rx.match(hrel) or rx.match(hrel_slash):
-                            return True
-            if abs_rules:
-                arel = target.lstrip("/")
-                arel_slash = arel + "/"
-                for rx in abs_rules:
-                    if rx.match(arel) or rx.match(arel_slash):
-                        return True
-            return False
-
-        return denied
+        return build_remote_read_deny_filter(rules, at.remote_workdir, at.remote_home)
 
     def hidden_from_model(self, tool: Tool) -> bool:
         return any(r.spec is None and self._rule_applies(r, tool) for r in self.deny)
@@ -1168,7 +914,7 @@ class PermissionEngine:
                         target_loaded = True
                     if target_posix is None:
                         continue
-                    if _spec_matches_remote(r.spec, target_posix, at.remote_workdir, at.remote_home):
+                    if spec_matches_remote(r.spec, target_posix, at.remote_workdir, at.remote_home):
                         return r
                 return None
             tname = tool.name
@@ -1192,9 +938,9 @@ class PermissionEngine:
                 if path is None or resolved_workdir is None:
                     continue
                 if not wd_rel_loaded and not r.spec.startswith(("//", "~/")):
-                    wd_rel = _relative_posix(path, resolved_workdir)
+                    wd_rel = relative_posix(path, resolved_workdir)
                     wd_rel_loaded = True
-                if _spec_matches_under(
+                if spec_matches_local(
                     r.spec,
                     path,
                     resolved_workdir,
@@ -1259,13 +1005,13 @@ class PermissionEngine:
 
     def _protected_path_remote(self, at: CheckScope, target_posix: str) -> bool:
         if at.remote_workdir is not None:
-            rel = _relative_posix_str(target_posix, at.remote_workdir)
+            rel = relative_posix_str(target_posix, at.remote_workdir)
             if rel is not None:
                 parts = [] if rel == "." else [p.lower() for p in rel.split("/") if p]
                 if _protected_parts(parts):
                     return True
         if at.remote_repo_root is not None and at.remote_repo_root != at.remote_workdir:
-            rel_repo = _relative_posix_str(target_posix, at.remote_repo_root)
+            rel_repo = relative_posix_str(target_posix, at.remote_repo_root)
             if rel_repo is not None:
                 repo_parts = [] if rel_repo == "." else [p.lower() for p in rel_repo.split("/") if p]
                 if _protected_parts(repo_parts):
