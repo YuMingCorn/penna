@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import base64
 import csv
+import inspect
 import io
 import json
 import os
@@ -376,29 +377,45 @@ def _norm_words(text: str) -> list[str]:
     return re.findall(r"\w+", text.lower())
 
 
+def _is_verb_base(base: str) -> bool:
+    if not base or base in _NON_VERB_SUFFIX_FALSE_POSITIVES:
+        return False
+    if base in _COMMON_VERBS:
+        return True
+    if base.endswith(("ize", "ise", "ify")) and len(base) >= 5:
+        return True
+    if base.endswith("ate") and len(base) >= 6:
+        return True
+    return False
+
+
 def _is_likely_verb(word: str) -> bool:
     clean = re.sub(r"^[^A-Za-z]+|[^A-Za-z]+$", "", word).lower()
     if not clean or clean in _NON_VERB_FIRST_WORDS:
         return False
-    if clean in _COMMON_VERBS:
+    if _is_verb_base(clean):
         return True
-    if clean in _NON_VERB_SUFFIX_FALSE_POSITIVES:
-        return False
-    if clean.endswith(("ize", "ise", "ify")) and len(clean) >= 5:
+    if clean.endswith("ies") and len(clean) >= 5 and (clean[:-3] + "y") in _COMMON_VERBS:
         return True
-    if clean.endswith("ate") and len(clean) >= 6:
+    if clean.endswith("s") and len(clean) >= 4 and _is_verb_base(clean[:-1]):
         return True
-    if clean.endswith("s") and len(clean) >= 4 and clean[:-1] in _COMMON_VERBS:
-        return True
-    if clean.endswith("es") and len(clean) >= 5 and clean[:-2] in _COMMON_VERBS:
+    if clean.endswith("es") and len(clean) >= 5 and _is_verb_base(clean[:-2]):
         return True
     if clean.endswith("ing") and len(clean) >= 5:
         base = clean[:-3]
-        if base in _COMMON_VERBS or (base + "e") in _COMMON_VERBS:
+        if _is_verb_base(base) or _is_verb_base(base + "e"):
+            return True
+        if len(base) >= 2 and base[-1] == base[-2] and _is_verb_base(base[:-1]):
+            return True
+        if clean.endswith("ying") and len(clean) >= 5 and (clean[:-4] + "ie") in _COMMON_VERBS:
             return True
     if clean.endswith("ed") and len(clean) >= 4:
         base = clean[:-2]
-        if base in _COMMON_VERBS or (base + "e") in _COMMON_VERBS:
+        if _is_verb_base(base) or _is_verb_base(base + "e"):
+            return True
+        if len(base) >= 2 and base[-1] == base[-2] and _is_verb_base(base[:-1]):
+            return True
+        if clean.endswith("ied") and len(clean) >= 4 and (clean[:-3] + "y") in _COMMON_VERBS:
             return True
     return False
 
@@ -1219,9 +1236,21 @@ def _verify_format_no_whitespace(text: str, kwargs: dict[str, Any]) -> tuple[boo
     return False, "response contains whitespace"
 
 
+def _parse_options(raw_opts: str) -> list[str]:
+    if "/" in raw_opts:
+        parts = raw_opts.split("/")
+    elif "," in raw_opts:
+        parts = raw_opts.split(",")
+    elif re.search(r"\s+or\s+", raw_opts, flags=re.IGNORECASE):
+        parts = re.split(r"\s+or\s+", raw_opts, flags=re.IGNORECASE)
+    else:
+        parts = [raw_opts]
+    return [o.strip().lower() for o in parts if o.strip()]
+
+
 def _verify_format_options(text: str, kwargs: dict[str, Any]) -> tuple[bool, str]:
     raw_opts = str(kwargs["options"])
-    opts = [o.strip().lower() for o in raw_opts.split("/") if o.strip()]
+    opts = _parse_options(raw_opts)
     low = text.strip().lower().strip(".!\"' ")
     if low in opts:
         return True, f"matched option {low!r}"
@@ -1327,10 +1356,10 @@ def _verify_words_no_consecutive(text: str, kwargs: dict[str, Any]) -> tuple[boo
 
 def _verify_words_palindrome(text: str, kwargs: dict[str, Any]) -> tuple[bool, str]:
     words = [w.lower() for w in _alpha_words(text)]
-    pals = [w for w in words if len(w) >= 3 and w == w[::-1]]
+    pals = [w for w in words if len(w) >= 5 and w == w[::-1]]
     if len(pals) >= 10:
-        return True, f"{len(pals)} palindromes found"
-    return False, f"only {len(pals)} palindromes (len>=3) found, need >=10"
+        return True, f"{len(pals)} palindromes (len>=5) found"
+    return False, f"only {len(pals)} palindromes (len>=5) found, need >=10"
 
 
 def _verify_words_prime_lengths(text: str, kwargs: dict[str, Any]) -> tuple[bool, str]:
@@ -1364,40 +1393,43 @@ def _verify_words_repeats(text: str, kwargs: dict[str, Any]) -> tuple[bool, str]
 
 
 def _verify_words_vowel(text: str, kwargs: dict[str, Any]) -> tuple[bool, str]:
-    sents = _split_sentences(text)
-    if not sents:
-        return False, "no sentences found"
     words = _alpha_words(text)
     if not words:
         return False, "no words found"
-    if all(w[0].lower() in "aeiou" for w in words):
-        return True, f"all {len(words)} words start with a vowel"
-    bad = next(w for w in words if w[0].lower() not in "aeiou")
-    return False, f"word {bad!r} does not start with a vowel"
+    vowels = sorted({ch for w in words for ch in w.lower() if ch in "aeiou"})
+    if len(vowels) == 3:
+        return True, f"response uses exactly 3 distinct vowels: {vowels}"
+    return False, f"response uses {len(vowels)} distinct vowel(s) {vowels}, expected exactly 3"
 
 
 def _verify_words_last_first(text: str, kwargs: dict[str, Any]) -> tuple[bool, str]:
-    words = _alpha_words(text)
-    if len(words) < 2:
-        return False, "need at least 2 words"
-    for i in range(1, len(words)):
-        if words[i][0].lower() != words[i - 1][-1].lower():
-            return False, f"{words[i]!r} does not start with last letter of {words[i - 1]!r}"
-    return True, f"all {len(words)} words form a valid last-first chain"
+    sents = _split_sentences(text)
+    if len(sents) < 2:
+        return False, "need at least 2 sentences"
+    for i in range(1, len(sents)):
+        prev_words = _alpha_words(sents[i - 1])
+        curr_words = _alpha_words(sents[i])
+        if not prev_words or not curr_words:
+            return False, f"sentence #{i + 1} has no alphabetic words"
+        if curr_words[0].lower() != prev_words[-1].lower():
+            return (
+                False,
+                f"sentence #{i + 1} first word {curr_words[0]!r} != sentence #{i} last word {prev_words[-1]!r}",
+            )
+    return True, f"all {len(sents)} sentences chain last word to next first word"
 
 
 def _verify_words_paragraph_last_first(text: str, kwargs: dict[str, Any]) -> tuple[bool, str]:
     paras = [p.strip() for p in re.split(r"\r?\n\s*\r?\n", text.strip()) if p.strip()]
-    if len(paras) < 2:
-        return False, "need at least 2 paragraphs"
-    for i in range(1, len(paras)):
-        prev_words = _alpha_words(paras[i - 1])
-        curr_words = _alpha_words(paras[i])
-        if not prev_words or not curr_words:
-            return False, f"paragraph {i + 1} has no alphabetic words"
-        if curr_words[0].lower() != prev_words[-1].lower():
-            return False, f"paragraph {i + 1} first word {curr_words[0]!r} != previous last word {prev_words[-1]!r}"
-    return True, f"all {len(paras)} paragraphs match last-to-first word"
+    if not paras:
+        return False, "need at least 1 paragraph"
+    for i, para in enumerate(paras, start=1):
+        words = _alpha_words(para)
+        if not words:
+            return False, f"paragraph {i} has no alphabetic words"
+        if words[0].lower() != words[-1].lower():
+            return False, f"paragraph {i} starts with {words[0]!r} but ends with {words[-1]!r}"
+    return True, f"all {len(paras)} paragraph(s) start and end with the same word"
 
 
 def _verify_words_alphabet(text: str, kwargs: dict[str, Any]) -> tuple[bool, str]:
@@ -1462,9 +1494,11 @@ def _verify_sentence_alliteration_increment(text: str, kwargs: dict[str, Any]) -
 
 
 def _verify_ratio_sentence_balance(text: str, kwargs: dict[str, Any]) -> tuple[bool, str]:
-    decl = len(re.findall(r"\.(?:\s|$)", text))
-    inter = text.count("?")
-    excl = text.count("!")
+    cleaned = re.sub(r"\\[!,;:]", " ", text)
+    cleaned = re.sub(r"(?<=\d)\.(?=\d)", "", cleaned)
+    decl = len(re.findall(r"\.(?:\s|$|\"|'|”|’|\))", cleaned))
+    inter = cleaned.count("?")
+    excl = cleaned.count("!")
     if decl > 0 and decl == inter == excl:
         return True, f"balanced sentence types ({decl}/{inter}/{excl})"
     return False, f"unbalanced sentence types: declarative={decl}, interrogative={inter}, exclamatory={excl}"
@@ -1889,90 +1923,250 @@ def scicode_runtime_status(cache: Path = CACHE_ROOT) -> tuple[bool, str]:
     return True, "available"
 
 
-_SCICODE_RUNNER = textwrap.dedent(
+_SCICODE_CMP_SHIM = textwrap.dedent(
     """\
-    import json
-    import sys
-    import h5py
-    import numpy as np
+    import cmath as _cmath
+    import sys as _sys
+    import types as _types
 
-    sol_path, h5_path, problem_json_path, out_json_path = sys.argv[1:5]
-    with open(problem_json_path, "r", encoding="utf-8") as fh:
-        prob = json.load(fh)
-    with open(sol_path, "r", encoding="utf-8") as fh:
-        code = fh.read()
+    def _install_scicode_cmp_shim():
+        try:
+            import scicode.compare.cmp  # noqa: F401
+            return
+        except ImportError:
+            pass
 
-    ns = {}
-    deps = prob.get("required_dependencies") or ""
-    if deps.strip():
-        exec(compile(deps, "<scicode_deps>", "exec"), ns)
-    exec(compile(code, "<scicode_solution>", "exec"), ns)
+        try:
+            import numpy as _np
+        except ImportError:
+            _np = None
 
-    def load_targets(h5f, key_prefix, count):
-        targets = []
-        group = h5f.get(key_prefix)
-        if group is None:
-            raise KeyError(f"HDF5 key not found: {key_prefix}")
-        for i in range(1, count + 1):
-            node = group.get(f"test{i}")
-            if node is None:
-                node = group
-            if isinstance(node, h5py.Dataset):
-                targets.append(node[()])
-            else:
-                vals = [node[k][()] for k in sorted(node.keys())]
-                targets.append(vals[0] if len(vals) == 1 else tuple(vals))
-        return targets
+        def _is_sparse(obj):
+            return hasattr(obj, "toarray") and callable(obj.toarray)
 
-    sub_steps = prob.get("sub_steps") or []
-    sub_passed = 0
-    sub_results = []
-    with h5py.File(h5_path, "r") as h5f:
-        for step in sub_steps:
-            step_num = step["step_number"]
-            cases = step.get("test_cases") or []
-            try:
-                targets = load_targets(h5f, f"{prob['problem_id']}.{step_num}", len(cases))
-                ok = True
-                err = ""
-                for tc, target in zip(cases, targets):
-                    step_ns = dict(ns)
-                    step_ns["target"] = target
-                    exec(compile(tc, f"<step_{step_num}>", "exec"), step_ns)
-                if ok:
-                    sub_passed += 1
-            except Exception as exc:
-                ok = False
-                err = f"{type(exc).__name__}: {exc}"
-            sub_results.append({"step_number": step_num, "passed": ok, "error": err})
+        def _values_close(a, b, rtol=1e-5, atol=1e-8):
+            if _is_sparse(a):
+                a = a.toarray()
+            if _is_sparse(b):
+                b = b.toarray()
+            if a is None or b is None:
+                return a is b
+            if isinstance(a, bool) or isinstance(b, bool):
+                return type(a) is type(b) and a is b
+            if isinstance(a, dict) and isinstance(b, dict):
+                return are_dicts_close(a, b, rtol=rtol, atol=atol)
+            if isinstance(a, (tuple, list)) and isinstance(b, (tuple, list)):
+                return cmp_tuple_or_list(a, b, rtol=rtol, atol=atol)
+            if isinstance(a, (str, bytes)) or isinstance(b, (str, bytes)):
+                if isinstance(a, bytes):
+                    a = a.decode("utf-8", errors="replace")
+                if isinstance(b, bytes):
+                    b = b.decode("utf-8", errors="replace")
+                return a == b
+            if _np is not None:
+                arr_a = _np.asarray(a)
+                arr_b = _np.asarray(b)
+                if arr_a.dtype == object or arr_b.dtype == object:
+                    return cmp_tuple_or_list(arr_a.tolist(), arr_b.tolist(), rtol=rtol, atol=atol)
+                if arr_a.shape != arr_b.shape:
+                    return False
+                if arr_a.dtype.kind in ("U", "S"):
+                    return bool(_np.array_equal(arr_a, arr_b))
+                if arr_a.dtype.kind == "b" or arr_b.dtype.kind == "b":
+                    return bool(_np.array_equal(arr_a, arr_b))
+                return bool(_np.allclose(arr_a, arr_b, rtol=rtol, atol=atol, equal_nan=True))
+            if isinstance(a, (int, float, complex)) and isinstance(b, (int, float, complex)):
+                return _cmath.isclose(complex(a), complex(b), rel_tol=rtol, abs_tol=atol)
+            return bool(a == b)
 
-        gen_tests = prob.get("general_tests") or []
-        if gen_tests:
-            try:
-                targets = load_targets(h5f, f"{prob['problem_id']}", len(gen_tests))
-                for tc, target in zip(gen_tests, targets):
-                    main_ns = dict(ns)
-                    main_ns["target"] = target
-                    exec(compile(tc, "<general_test>", "exec"), main_ns)
-                main_passed = True
-                main_err = ""
-            except Exception as exc:
-                main_passed = False
-                main_err = f"{type(exc).__name__}: {exc}"
-        else:
-            main_passed = sub_passed == len(sub_steps)
-            main_err = ""
+        def cmp_tuple_or_list(var1, var2, rtol=1e-5, atol=1e-8):
+            if isinstance(var1, (tuple, list)) and isinstance(var2, (tuple, list)):
+                if len(var1) != len(var2):
+                    return False
+                return all(_values_close(a, b, rtol=rtol, atol=atol) for a, b in zip(var1, var2))
+            return _values_close(var1, var2, rtol=rtol, atol=atol)
 
-    result = {
-        "subproblems_passed": sub_passed,
-        "subproblems_total": len(sub_steps),
-        "main_passed": main_passed,
-        "main_error": main_err,
-        "sub_results": sub_results,
-    }
-    with open(out_json_path, "w", encoding="utf-8") as fh:
-        json.dump(result, fh)
+        def are_dicts_close(dict1, dict2, rtol=1e-5, atol=1e-8):
+            if not isinstance(dict1, dict) or not isinstance(dict2, dict):
+                return False
+            if set(dict1.keys()) != set(dict2.keys()):
+                return False
+            return all(_values_close(dict1[k], dict2[k], rtol=rtol, atol=atol) for k in dict1)
+
+        scicode_mod = _sys.modules.get("scicode") or _types.ModuleType("scicode")
+        compare_mod = _sys.modules.get("scicode.compare") or _types.ModuleType("scicode.compare")
+        cmp_mod = _types.ModuleType("scicode.compare.cmp")
+        cmp_mod.cmp_tuple_or_list = cmp_tuple_or_list
+        cmp_mod.are_dicts_close = are_dicts_close
+        compare_mod.cmp = cmp_mod
+        scicode_mod.compare = compare_mod
+        _sys.modules["scicode"] = scicode_mod
+        _sys.modules["scicode.compare"] = compare_mod
+        _sys.modules["scicode.compare.cmp"] = cmp_mod
+
+    _install_scicode_cmp_shim()
     """
+)
+
+
+def _scicode_step_candidate_keys(problem_id: str, step_number: str) -> tuple[str, ...]:
+    pid = str(problem_id)
+    step = str(step_number)
+    raw = [step, f"{pid}/{step}"]
+    if not step.startswith(f"{pid}."):
+        raw.extend([f"{pid}.{step}", f"{pid}/{pid}.{step}"])
+    return tuple(dict.fromkeys(raw))
+
+
+def _scicode_general_candidate_keys(problem_id: str, sub_steps: list[dict[str, Any]]) -> tuple[str, ...]:
+    pid = str(problem_id)
+    raw = [pid]
+    if sub_steps:
+        last_step = str(sub_steps[-1]["step_number"])
+        raw.extend([last_step, f"{pid}/{last_step}"])
+        if not last_step.startswith(f"{pid}."):
+            raw.extend([f"{pid}.{last_step}", f"{pid}/{pid}.{last_step}"])
+    return tuple(dict.fromkeys(raw))
+
+
+def _scicode_unpack_h5_node(node: Any) -> Any:
+    keys_fn = getattr(node, "keys", None)
+    if callable(keys_fn):
+        keys = [str(k) for k in keys_fn()]
+        if keys and all(re.fullmatch(r"var\d+", k) for k in keys):
+            sorted_keys = sorted(keys, key=lambda k: int(k[3:]))
+            vals = [_scicode_unpack_h5_node(node[k]) for k in sorted_keys]
+            return vals[0] if len(vals) == 1 else tuple(vals)
+        if keys and all(k.isdigit() for k in keys):
+            sorted_keys = sorted(keys, key=int)
+            vals = [_scicode_unpack_h5_node(node[k]) for k in sorted_keys]
+            return vals[0] if len(vals) == 1 else tuple(vals)
+        return {k: _scicode_unpack_h5_node(node[k]) for k in keys}
+    val = node[()]
+    if isinstance(val, (bytes, bytearray)):
+        return val.decode("utf-8", errors="replace")
+    return val
+
+
+def _scicode_load_targets(h5f: Any, candidate_keys: tuple[str, ...], count: int) -> list[Any]:
+    if count <= 0:
+        return []
+    first_existing: Any = None
+    for key in candidate_keys:
+        node = h5f.get(key)
+        if node is None:
+            continue
+        if first_existing is None:
+            first_existing = node
+        keys_fn = getattr(node, "keys", None)
+        if callable(keys_fn):
+            if node.get("test1") is not None:
+                targets: list[Any] = []
+                for i in range(1, count + 1):
+                    item = node.get(f"test{i}")
+                    if item is None:
+                        raise KeyError(f"HDF5 key missing test{i} under {key!r} (tried: {list(candidate_keys)})")
+                    targets.append(_scicode_unpack_h5_node(item))
+                return targets
+        elif count == 1:
+            return [_scicode_unpack_h5_node(node)]
+    if first_existing is not None:
+        return [_scicode_unpack_h5_node(first_existing) for _ in range(count)]
+    raise KeyError(f"HDF5 key not found; tried: {list(candidate_keys)}")
+
+
+_SCICODE_H5_HELPERS = "\n\n".join(
+    inspect.getsource(fn)
+    for fn in (
+        _scicode_step_candidate_keys,
+        _scicode_general_candidate_keys,
+        _scicode_unpack_h5_node,
+        _scicode_load_targets,
+    )
+)
+
+_SCICODE_RUNNER = (
+    "import json\n"
+    "import re\n"
+    "import sys\n"
+    "from typing import Any\n"
+    "import h5py\n"
+    "import numpy as np\n\n"
+    + _SCICODE_CMP_SHIM
+    + "\n"
+    + _SCICODE_H5_HELPERS
+    + "\n"
+    + textwrap.dedent(
+        """\
+        sol_path, h5_path, problem_json_path, out_json_path = sys.argv[1:5]
+        with open(problem_json_path, "r", encoding="utf-8") as fh:
+            prob = json.load(fh)
+        with open(sol_path, "r", encoding="utf-8") as fh:
+            code = fh.read()
+
+        ns = {}
+        deps = prob.get("required_dependencies") or ""
+        if deps.strip():
+            exec(compile(deps, "<scicode_deps>", "exec"), ns)
+        exec(compile(code, "<scicode_solution>", "exec"), ns)
+
+        pid = str(prob["problem_id"])
+        sub_steps = prob.get("sub_steps") or []
+        sub_passed = 0
+        sub_results = []
+        with h5py.File(h5_path, "r") as h5f:
+            for step in sub_steps:
+                step_num = str(step["step_number"])
+                cases = step.get("test_cases") or []
+                if not cases:
+                    sub_passed += 1
+                    sub_results.append({"step_number": step_num, "passed": True, "error": ""})
+                    continue
+                try:
+                    candidates = _scicode_step_candidate_keys(pid, step_num)
+                    targets = _scicode_load_targets(h5f, candidates, len(cases))
+                    ok = True
+                    err = ""
+                    for tc, target in zip(cases, targets):
+                        step_ns = dict(ns)
+                        step_ns["target"] = target
+                        exec(compile(tc, f"<step_{step_num}>", "exec"), step_ns)
+                    if ok:
+                        sub_passed += 1
+                except Exception as exc:
+                    ok = False
+                    err = f"{type(exc).__name__}: {exc}"
+                sub_results.append({"step_number": step_num, "passed": ok, "error": err})
+
+            gen_tests = prob.get("general_tests") or []
+            if gen_tests:
+                try:
+                    gen_candidates = _scicode_general_candidate_keys(pid, sub_steps)
+                    targets = _scicode_load_targets(h5f, gen_candidates, len(gen_tests))
+                    for tc, target in zip(gen_tests, targets):
+                        main_ns = dict(ns)
+                        main_ns["target"] = target
+                        exec(compile(tc, "<general_test>", "exec"), main_ns)
+                    main_passed = True
+                    main_err = ""
+                except Exception as exc:
+                    main_passed = False
+                    main_err = f"{type(exc).__name__}: {exc}"
+            else:
+                main_passed = sub_passed == len(sub_steps)
+                main_err = ""
+
+        result = {
+            "subproblems_passed": sub_passed,
+            "subproblems_total": len(sub_steps),
+            "main_passed": main_passed,
+            "main_error": main_err,
+            "sub_results": sub_results,
+        }
+        with open(out_json_path, "w", encoding="utf-8") as fh:
+            json.dump(result, fh)
+        """
+    )
 )
 
 

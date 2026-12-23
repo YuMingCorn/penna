@@ -24,8 +24,12 @@ from benchmarks import fetch_datasets, render_charts, run_bench, setup_env
 from benchmarks.aa_tasks import (
     DEFAULT_QUICK_MANIFEST,
     IFBENCH_VERIFIERS,
+    _SCICODE_CMP_SHIM,
     _decode_lcb_private_tests,
     _lcb_read_row,
+    _scicode_general_candidate_keys,
+    _scicode_load_targets,
+    _scicode_step_candidate_keys,
     load_aa_tasks,
     scicode_runtime_status,
 )
@@ -34,6 +38,8 @@ from benchmarks.runners import (
     MinimalLoopRunner,
     RawModelRunner,
     RunMetrics,
+    parse_mcode_telemetry,
+    parse_penna_telemetry,
     probe_endpoint,
 )
 from benchmarks.tasks import (
@@ -153,6 +159,41 @@ class _LoopbackOpenAIServer:
                     idx = parent._index
                     parent._index += 1
                     body = parent._responses[idx] if idx < len(parent._responses) else parent._responses[-1]
+                if payload.get("stream"):
+                    choices = body.get("choices") or []
+                    msg = (choices[0].get("message") or {}) if choices else {}
+                    content = msg.get("content") or ""
+                    finish_reason = (choices[0].get("finish_reason") or "stop") if choices else "stop"
+                    usage = body.get("usage") or {
+                        "prompt_tokens": 0,
+                        "completion_tokens": 0,
+                        "total_tokens": 0,
+                    }
+                    chunks = [
+                        {
+                            "id": "chatcmpl-loopback",
+                            "object": "chat.completion.chunk",
+                            "model": payload.get("model", "test-model"),
+                            "choices": [{"index": 0, "delta": {"role": "assistant", "content": content}, "finish_reason": None}],
+                        },
+                        {
+                            "id": "chatcmpl-loopback",
+                            "object": "chat.completion.chunk",
+                            "model": payload.get("model", "test-model"),
+                            "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
+                            "usage": usage,
+                        },
+                    ]
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    for chunk in chunks:
+                        self.wfile.write(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode("utf-8"))
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                    return
                 encoded = json.dumps(body).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -1487,3 +1528,744 @@ def test_workspace_tier3_full_loader_and_unique_ids(tmp_path: Path) -> None:
             ok_text, ok_trace = task.oracle_apply(sb_ok)
             ok_res = task.grade(sb_ok, ok_text, ok_trace)
             assert ok_res.passed, f"oracle failed on {task.id}: {ok_res.reason}"
+
+
+class _FakeH5Dataset:
+    """Minimal duck-typed HDF5 dataset for testing SciCode key resolution without h5py."""
+
+    def __init__(self, value: Any) -> None:
+        self._value = value
+
+    def __getitem__(self, key: Any) -> Any:
+        return self._value
+
+
+class _FakeH5Group:
+    """Minimal duck-typed HDF5 group supporting nested slash-path get() and keys()."""
+
+    def __init__(self, children: dict[str, Any]) -> None:
+        self._children = children
+
+    def keys(self) -> list[str]:
+        return list(self._children.keys())
+
+    def __getitem__(self, key: str) -> Any:
+        if "/" in key:
+            cur: Any = self
+            for part in key.split("/"):
+                cur = cur._children[part]
+            return cur
+        return self._children[key]
+
+    def get(self, key: str) -> Any:
+        try:
+            return self[key]
+        except KeyError:
+            return None
+
+
+def test_scicode_h5_key_resolution_unpacking_and_cmp_shim() -> None:
+    import subprocess
+    import sys
+
+    # Already-prefixed step numbers MUST NOT produce pid.pid.sub
+    assert _scicode_step_candidate_keys("25", "25.1") == ("25.1", "25/25.1")
+    assert _scicode_step_candidate_keys("25", "1") == ("1", "25/1", "25.1", "25/25.1")
+    assert _scicode_general_candidate_keys("25", [{"step_number": "25.1"}, {"step_number": "25.3"}]) == (
+        "25",
+        "25.3",
+        "25/25.3",
+    )
+
+    # Zero-case step (e.g. PID 62 step 62.1) returns empty list without KeyError
+    empty_h5 = _FakeH5Group({})
+    assert _scicode_load_targets(empty_h5, _scicode_step_candidate_keys("62", "62.1"), 0) == []
+
+    # Missing key reports all tried candidate paths
+    with pytest.raises(KeyError) as exc_info:
+        _scicode_load_targets(empty_h5, _scicode_step_candidate_keys("25", "25.1"), 1)
+    assert "25.1" in str(exc_info.value)
+    assert "25/25.1" in str(exc_info.value)
+
+    # Numeric sorting of var0..var10, dict unpacking, and byte decoding
+    var_group = {f"var{i}": _FakeH5Dataset(i) for i in range(11)}
+    h5 = _FakeH5Group(
+        {
+            "25.1": _FakeH5Group(
+                {
+                    "test1": _FakeH5Group(var_group),
+                    "test2": _FakeH5Group({"label": _FakeH5Dataset(b"alpha"), "score": _FakeH5Dataset(1.5)}),
+                }
+            ),
+            "25": _FakeH5Group(
+                {
+                    "25.2": _FakeH5Group({"test1": _FakeH5Dataset(42)}),
+                }
+            ),
+            "25.3": _FakeH5Group(
+                {
+                    "test1": _FakeH5Dataset(99),
+                    "test2": _FakeH5Dataset(100),
+                }
+            ),
+        }
+    )
+
+    targets_1 = _scicode_load_targets(h5, _scicode_step_candidate_keys("25", "25.1"), 2)
+    assert targets_1[0] == tuple(range(11))
+    assert targets_1[1] == {"label": "alpha", "score": 1.5}
+
+    targets_2 = _scicode_load_targets(h5, _scicode_step_candidate_keys("25", "25.2"), 1)
+    assert targets_2 == [42]
+
+    # general_tests skips parent container group '25' (which lacks test1) and resolves '25.3'
+    gen_targets = _scicode_load_targets(
+        h5,
+        _scicode_general_candidate_keys("25", [{"step_number": "25.1"}, {"step_number": "25.3"}]),
+        2,
+    )
+    assert gen_targets == [99, 100]
+
+    # Test scicode.compare.cmp shim inside a real isolated Python subprocess
+    probe_code = (
+        _SCICODE_CMP_SHIM
+        + "\n"
+        + "from scicode.compare.cmp import cmp_tuple_or_list, are_dicts_close\n"
+        + "assert cmp_tuple_or_list((1.0, [2.0, 3.0]), (1.0 + 1e-9, [2.0, 3.0 - 1e-9])) is True\n"
+        + "assert cmp_tuple_or_list((1.0, 2.0), (1.0, 3.0)) is False\n"
+        + "assert cmp_tuple_or_list((1.0,), (1.0, 2.0)) is False\n"
+        + "assert cmp_tuple_or_list(True, True) is True\n"
+        + "assert cmp_tuple_or_list(True, False) is False\n"
+        + "assert are_dicts_close({'a': 1.0, 'b': (2.0, 3.0)}, {'a': 1.0 + 1e-9, 'b': (2.0, 3.0)}) is True\n"
+        + "assert are_dicts_close({'a': 1.0}, {'b': 1.0}) is False\n"
+        + "assert are_dicts_close({'a': 1.0}, {'a': 2.0}) is False\n"
+        + "print('CMP_SHIM_OK')\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", probe_code], capture_output=True, text=True, timeout=15)
+    assert proc.returncode == 0, f"cmp shim failed: {proc.stderr}"
+    assert "CMP_SHIM_OK" in proc.stdout
+
+
+def test_ifbench_verifier_fixes_positive_and_negative() -> None:
+    # format:options (/, comma, and ' or ')
+    v_opt = IFBENCH_VERIFIERS["format:options"]
+    assert v_opt("yes", {"options": "yes/no/maybe"})[0] is True
+    assert v_opt("Maybe.", {"options": "yes/no/maybe"})[0] is True
+    assert v_opt("probably", {"options": "yes/no/maybe"})[0] is False
+    assert v_opt("d)", {"options": "a), b), c), d)"})[0] is True
+    assert v_opt("A).", {"options": "a), b), c), d)"})[0] is True
+    assert v_opt("e)", {"options": "a), b), c), d)"})[0] is False
+    assert v_opt("d) because reasons", {"options": "a), b), c), d)"})[0] is False
+    assert v_opt("I don't know", {"options": "I know or I don't know"})[0] is True
+    assert v_opt("I know.", {"options": "I know or I don't know"})[0] is True
+    assert v_opt("Neither", {"options": "I know or I don't know"})[0] is False
+
+    # words:start_verb (inflected verb-forming suffixes + doubled consonants + -ied)
+    v_verb = IFBENCH_VERIFIERS["words:start_verb"]
+    for good in (
+        "Characterizing the system yields insight.",
+        "Running fast helps everyone.",
+        "Generating examples clarifies the idea.",
+        "Applied methods work cleanly.",
+        "Studies show steady progress.",
+    ):
+        assert v_verb(good, {})[0] is True, f"expected verb pass for {good!r}"
+    for bad in (
+        "The system yields insight.",
+        "Morning light fills the room.",
+        "Something feels off today.",
+        "Galois theory describes symmetry.",
+        "Chocolate melts in heat.",
+    ):
+        assert v_verb(bad, {})[0] is False, f"expected verb fail for {bad!r}"
+
+    # words:vowel (exactly three distinct vowel types across response words)
+    v_vowel = IFBENCH_VERIFIERS["words:vowel"]
+    assert v_vowel("This brief text has neat ideas in plain speech.", {})[0] is True
+    assert v_vowel("This claim holds true about many neural weights.", {})[0] is False
+    assert v_vowel("Cat bad hat map.", {})[0] is False
+
+    # words:palindrome (at least 10 palindromes, each >= 5 chars)
+    v_pal = IFBENCH_VERIFIERS["words:palindrome"]
+    ten_long_pals = "radar level civic kayak madam refer rotor tenet stats sagas"
+    ten_short_pals = "mom dad bob pop wow gig eye ewe nun tot"
+    assert v_pal(ten_long_pals, {})[0] is True
+    assert v_pal(ten_short_pals, {})[0] is False
+
+    # words:last_first (last word of each sentence == first word of next sentence)
+    v_lf = IFBENCH_VERIFIERS["words:last_first"]
+    assert v_lf("Stars shine bright. Bright light guides travelers. Travelers rest safely.", {})[0] is True
+    assert v_lf("Stars shine bright. Dark clouds gather overhead.", {})[0] is False
+
+    # words:paragraph_last_first (each paragraph starts and ends with same word)
+    v_plf = IFBENCH_VERIFIERS["words:paragraph_last_first"]
+    assert v_plf("Hope guides every step toward hope.\n\nPeace follows patient peace.", {})[0] is True
+    assert v_plf("Hope guides every step forward.\n\nPeace follows patient peace.", {})[0] is False
+
+    # ratio:sentence_balance (ignores LaTeX \! spacing commands)
+    v_bal = IFBENCH_VERIFIERS["ratio:sentence_balance"]
+    latex_balanced = (
+        "Flow stays smooth along the axis. "
+        r"$\nabla\!\cdot\!\mathbf{V}=0$"
+        " Does symmetry simplify this equation? Yes, dramatically!"
+    )
+    assert v_bal(latex_balanced, {})[0] is True
+    assert v_bal("One statement. Two statements. One question?", {})[0] is False
+
+
+def test_tool_error_samples_and_turn1_kv_diagnostics(tmp_path: Path) -> None:
+    # 1. Penna telemetry parser captures bounded tool_error_samples + turn1 KV stats
+    penna_stdout = [
+        {"type": "tool_result", "tool_call_id": "c1", "name": "Bash", "content": "Exit 1: ModuleNotFoundError:\n  no module named numpy", "is_error": True, "exit_code": 1},
+        {"type": "tool_result", "tool_call_id": "c2", "name": "Edit", "content": "old_string not found", "is_error": True},
+        {"type": "tool_result", "tool_call_id": "c3", "name": "Read", "content": "ok", "is_error": False},
+        {"type": "tool_result", "tool_call_id": "c4", "name": "Bash", "content": "err4", "is_error": True},
+        {"type": "tool_result", "tool_call_id": "c5", "name": "Bash", "content": "err5", "is_error": True},
+        {"type": "tool_result", "tool_call_id": "c6", "name": "Bash", "content": "err6", "is_error": True},
+        {"type": "tool_result", "tool_call_id": "c7", "name": "Bash", "content": "err7_should_be_capped", "is_error": True},
+        {"type": "done", "final_text": "done", "stop_reason": "end_turn", "turns": 2},
+    ]
+    penna_trace = [
+        {"type": "usage", "prompt_tokens": 5000, "cached_tokens": 0, "completion_tokens": 40},
+        {"type": "usage", "prompt_tokens": 6000, "cached_tokens": 4800, "completion_tokens": 60},
+    ]
+    pt = parse_penna_telemetry(penna_stdout, penna_trace)
+    assert pt["tool_errors"] == 6
+    assert len(pt["tool_error_samples"]) == 5
+    assert pt["tool_error_samples"][0].startswith("Bash: Exit 1: ModuleNotFoundError:")
+    assert "\n" not in pt["tool_error_samples"][0]
+    assert pt["tool_error_samples"][1] == "Edit: old_string not found"
+    assert pt["turn1_prompt_tokens"] == 5000
+    assert pt["turn1_cached_tokens"] == 0
+
+    # 2. mcode telemetry parser captures bounded tool_error_samples
+    mcode_stdout = [
+        {
+            "type": "item.completed",
+            "item": {
+                "id": "m1:tool:0",
+                "type": "tool_call",
+                "toolCall": {"id": "t1", "name": "bash", "status": "failed", "error": {"message": "command failed"}},
+            },
+        },
+        {"type": "turn.completed", "usage": {"inputTokens": 400, "outputTokens": 20, "cacheReadTokens": 300}},
+        {"type": "exec.completed", "result": {"status": "succeeded", "output": "ok", "usage": {"inputTokens": 400, "outputTokens": 20, "cacheReadTokens": 300}}},
+    ]
+    mt = parse_mcode_telemetry(mcode_stdout)
+    assert mt["tool_errors"] == 1
+    assert mt["tool_error_samples"] == ["bash: command failed"]
+
+    # 3. MinimalLoopRunner records tool_error_samples and turn1 KV tokens
+    def prep(sb: Path) -> None:
+        (sb / "ok.txt").write_text("hi", encoding="utf-8")
+
+    task = TaskSpec(
+        id="diag_task",
+        axis="aa_aime25",
+        source_dataset="aime25",
+        prompt="Test tool error telemetry.",
+        prepare_sandbox=prep,
+        grade=lambda sb, text, evs: GradeResult("OK" in text, "ok"),
+    )
+    responses = [
+        {
+            "choices": [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "tc1",
+                                "type": "function",
+                                "function": {"name": "read_file", "arguments": json.dumps({"path": "missing.txt"})},
+                            }
+                        ],
+                    },
+                    "finish_reason": "tool_calls",
+                }
+            ],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 10, "prompt_tokens_details": {"cached_tokens": 25}},
+        },
+        {
+            "choices": [{"message": {"role": "assistant", "content": "OK"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 150, "completion_tokens": 5, "prompt_tokens_details": {"cached_tokens": 120}},
+        },
+    ]
+    with _LoopbackOpenAIServer(responses) as srv:
+        runner = MinimalLoopRunner(base_url=srv.base_url, model="test-model", timeout_s=30.0)
+        metrics = runner.run_task(task, artifact_dir=tmp_path / "raw")
+    assert metrics.passed is True
+    assert metrics.tool_errors == 1
+    assert metrics.tool_error_samples and "read_file:" in metrics.tool_error_samples[0]
+    assert "file not found" in metrics.tool_error_samples[0]
+    assert metrics.turn1_prompt_tokens == 100
+    assert metrics.turn1_cached_tokens == 25
+
+    # 4. Summary & scorecard surface uncached tokens, T1 KV %, and tool error samples even on PASSED tasks
+    meta = {
+        "timestamp_utc": "20261223T000000Z",
+        "git_sha": "abc",
+        "track": "aa",
+        "profile": "quick",
+        "tier": None,
+        "model": "test-model",
+        "base_url": "http://127.0.0.1:8080/v1",
+        "timeout_s": 300.0,
+        "sampling_params": {},
+        "web_disabled": True,
+        "skipped_datasets": [],
+    }
+    legacy_rec = _make_metrics(harness="penna", task_id="t_legacy", axis="aa_aime25", passed=True, prompt_tokens=1000, cached_tokens=0, turns=1)
+    summary = run_bench.build_summary(meta=meta, tasks=[task], harnesses=["minimal", "penna"], results=[metrics, legacy_rec])
+    assert summary["harnesses"]["minimal"]["uncached_prompt_tokens"] == 105
+    assert summary["harnesses"]["minimal"]["turn1_kv_cache_hit_pct"] == pytest.approx(25.0)
+    # Legacy 1-turn checkpoint falls back to prompt_tokens/cached_tokens automatically
+    assert summary["harnesses"]["penna"]["uncached_prompt_tokens"] == 1000
+    assert summary["harnesses"]["penna"]["turn1_kv_cache_hit_pct"] == pytest.approx(0.0)
+
+    md = run_bench.render_scorecard(meta=meta, tasks=[task], harnesses=["minimal", "penna"], results=[metrics, legacy_rec])
+    assert "Uncached Tok" in md
+    assert "T1 KV %" in md
+    assert "## Tool Error Samples" in md
+    assert "read_file:" in md
+    assert "file not found" in md
+
+    # 5. Old JSON checkpoint without tool_error_samples/turn1_* still deserializes cleanly
+    old_payload = legacy_rec.to_dict()
+    old_payload.pop("tool_error_samples", None)
+    old_payload.pop("turn1_prompt_tokens", None)
+    old_payload.pop("turn1_cached_tokens", None)
+    old_path = tmp_path / "penna__t_legacy.json"
+    old_path.write_text(json.dumps(old_payload), encoding="utf-8")
+    loaded = run_bench._load_completed_task(old_path, expected_harness="penna", expected_task_id="t_legacy")
+    assert loaded is not None
+    assert loaded.tool_error_samples == []
+    assert loaded.turn1_prompt_tokens == 0
+    assert loaded.turn1_cached_tokens == 0
+
+
+def _write_prev_run(
+    prev_dir: Path,
+    *,
+    model: str = "test-model",
+    sampling_params: dict[str, Any] | None = None,
+    timeout_s: float = 60.0,
+    web_disabled: bool = True,
+    records: list[RunMetrics],
+    task_ids: list[str],
+    harnesses: list[str],
+) -> None:
+    prev_dir.mkdir(parents=True, exist_ok=True)
+    meta = {
+        "timestamp_utc": "20261220T000000Z",
+        "git_sha": "prevsha",
+        "track": "aa",
+        "tier": None,
+        "profile": "quick",
+        "harnesses": harnesses,
+        "base_url": "http://127.0.0.1:0/v1",
+        "model": model,
+        "timeout_s": timeout_s,
+        "workers": 1,
+        "sampling_params": sampling_params if sampling_params is not None else {"temperature": 0.0, "seed": 42},
+        "web_disabled": web_disabled,
+        "task_ids": task_ids,
+    }
+    (prev_dir / "run_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    (prev_dir / "results.json").write_text(
+        json.dumps([r.to_dict() for r in records], indent=2),
+        encoding="utf-8",
+    )
+
+
+@_SKIP_NO_AA_CACHE
+def test_reuse_from_happy_path_runs_only_penna_and_preserves_provenance(tmp_path: Path) -> None:
+    tasks, _ = load_aa_tasks(profile="quick")
+    aime_task = next(t for t in tasks if t.id == "aa_aime25_3")
+    ifbench_task = next(t for t in tasks if t.id == "aa_ifbench_287")
+    tids = [aime_task.id, ifbench_task.id]
+
+    prev_dir = tmp_path / "prev_run"
+    prev_records = [
+        _make_metrics(harness="raw", task_id=aime_task.id, axis="aa_aime25", passed=False),
+        _make_metrics(harness="raw", task_id=ifbench_task.id, axis="aa_ifbench", passed=False),
+        _make_metrics(harness="minimal", task_id=aime_task.id, axis="aa_aime25", passed=True),
+        _make_metrics(harness="minimal", task_id=ifbench_task.id, axis="aa_ifbench", passed=False),
+    ]
+    _write_prev_run(
+        prev_dir,
+        records=prev_records,
+        task_ids=tids,
+        harnesses=["raw", "minimal"],
+    )
+
+    out_dir = tmp_path / "reused_run"
+    resp = {
+        "choices": [{"message": {"role": "assistant", "content": "FINAL_ANSWER: 0"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 80, "completion_tokens": 12, "total_tokens": 92},
+    }
+    with _LoopbackOpenAIServer([resp]) as srv:
+        rc = run_bench.main([
+            "--track", "aa",
+            "--profile", "quick",
+            "--task-ids", ",".join(tids),
+            "--harnesses", "raw,minimal,penna",
+            "--reuse-from", str(prev_dir),
+            "--results-dir", str(out_dir),
+            "--base-url", srv.base_url,
+            "--model", "test-model",
+            "--temperature", "0.0",
+            "--seed", "42",
+            "--timeout", "60",
+        ])
+
+        assert rc == 0
+        # Only penna should have hit the server (2 tasks => 2 streaming chat requests).
+        assert len(srv.requests) == 2
+        assert all(req.get("stream") is True for req in srv.requests)
+
+    raw_dir = out_dir / "raw"
+    assert sorted(p.name for p in raw_dir.glob("*.stream.jsonl")) == sorted([
+        f"penna__{aime_task.id}.stream.jsonl",
+        f"penna__{ifbench_task.id}.stream.jsonl",
+    ])
+
+    meta = json.loads((out_dir / "run_meta.json").read_text(encoding="utf-8"))
+    assert meta["reused_from"] == {
+        "source_dir": str(prev_dir.resolve()),
+        "harnesses": ["raw", "minimal"],
+        "axes": ["aa_aime25", "aa_ifbench"],
+        "imported_count": 4,
+    }
+
+    summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+    pairs = {f"{p['baseline']}->{p['target']}": p for p in summary["paired_comparisons"]}
+    assert set(pairs) >= {"raw->minimal", "raw->penna", "minimal->penna"}
+    assert all(p["paired_tasks"] == 2 for p in pairs.values())
+
+    scorecard = (out_dir / "scorecard.md").read_text(encoding="utf-8")
+    assert "Reused From" in scorecard
+    assert "imported: `4`" in scorecard
+
+
+@_SKIP_NO_AA_CACHE
+def test_reuse_from_with_reuse_axes_runs_unreused_axis_live(tmp_path: Path) -> None:
+    tids = ["aa_aime25_3", "aa_ifbench_287"]
+    prev_dir = tmp_path / "prev_axes"
+    prev_records = [
+        _make_metrics(harness="raw", task_id="aa_aime25_3", axis="aa_aime25", passed=True),
+        _make_metrics(harness="raw", task_id="aa_ifbench_287", axis="aa_ifbench", passed=False),
+        _make_metrics(harness="minimal", task_id="aa_aime25_3", axis="aa_aime25", passed=True),
+        _make_metrics(harness="minimal", task_id="aa_ifbench_287", axis="aa_ifbench", passed=False),
+    ]
+    _write_prev_run(
+        prev_dir,
+        records=prev_records,
+        task_ids=tids,
+        harnesses=["raw", "minimal"],
+    )
+
+    out_dir = tmp_path / "partial_axis_run"
+    resp = {
+        "choices": [{"message": {"role": "assistant", "content": "plain reply"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 50, "completion_tokens": 10},
+    }
+    with _LoopbackOpenAIServer([resp]) as srv:
+        rc = run_bench.main([
+            "--track", "aa",
+            "--profile", "quick",
+            "--task-ids", ",".join(tids),
+            "--harnesses", "raw,minimal",
+            "--reuse-from", str(prev_dir),
+            "--reuse-harnesses", "raw,minimal",
+            "--reuse-axes", "aa_aime25",
+            "--results-dir", str(out_dir),
+            "--base-url", srv.base_url,
+            "--model", "test-model",
+            "--temperature", "0.0",
+            "--seed", "42",
+            "--timeout", "60",
+        ])
+
+        assert rc == 0
+        # Only aa_ifbench_287 should run live (for raw and minimal => 2 requests total).
+        assert len(srv.requests) == 2
+
+    raw_dir = out_dir / "raw"
+    assert sorted(p.name for p in raw_dir.glob("*.stream.jsonl")) == [
+        "minimal__aa_ifbench_287.stream.jsonl",
+        "raw__aa_ifbench_287.stream.jsonl",
+    ]
+    meta = json.loads((out_dir / "run_meta.json").read_text(encoding="utf-8"))
+    assert meta["reused_from"] == {
+        "source_dir": str(prev_dir.resolve()),
+        "harnesses": ["raw", "minimal"],
+        "axes": ["aa_aime25"],
+        "imported_count": 2,
+    }
+
+
+@_SKIP_NO_AA_CACHE
+def test_reuse_from_fail_closed_on_mismatches(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    prev_dir = tmp_path / "prev_mismatch"
+    rec = _make_metrics(harness="raw", task_id="aa_aime25_3", axis="aa_aime25", passed=True)
+    _write_prev_run(
+        prev_dir,
+        model="model-a",
+        sampling_params={"temperature": 0.0, "seed": 42},
+        timeout_s=60.0,
+        web_disabled=True,
+        records=[rec],
+        task_ids=["aa_aime25_3"],
+        harnesses=["raw"],
+    )
+
+    common = [
+        "--track", "aa",
+        "--profile", "quick",
+        "--task-ids", "aa_aime25_3",
+        "--harnesses", "raw,penna",
+        "--reuse-from", str(prev_dir),
+        "--results-dir", str(tmp_path / "out_should_not_run"),
+        "--base-url", "http://127.0.0.1:0/v1",
+        "--skip-preflight",
+    ]
+
+    # 1. Model mismatch
+    rc_model = run_bench.main([*common, "--model", "model-b", "--temperature", "0.0", "--seed", "42", "--timeout", "60"])
+    assert rc_model == 2
+    err_model = capsys.readouterr().err
+    assert "model" in err_model and "model-a" in err_model and "model-b" in err_model
+
+    # 2. Sampling params mismatch
+    rc_samp = run_bench.main([*common, "--model", "model-a", "--temperature", "0.6", "--seed", "42", "--timeout", "60"])
+    assert rc_samp == 2
+    err_samp = capsys.readouterr().err
+    assert "sampling_params" in err_samp and "0.6" in err_samp
+
+    # 3. Timeout mismatch
+    rc_to = run_bench.main([*common, "--model", "model-a", "--temperature", "0.0", "--seed", "42", "--timeout", "120"])
+    assert rc_to == 2
+    err_to = capsys.readouterr().err
+    assert "timeout_s" in err_to and "120" in err_to
+
+    # 4. web_disabled mismatch
+    prev_web = tmp_path / "prev_web_on"
+    _write_prev_run(
+        prev_web,
+        model="model-a",
+        sampling_params={"temperature": 0.0, "seed": 42},
+        timeout_s=60.0,
+        web_disabled=False,
+        records=[rec],
+        task_ids=["aa_aime25_3"],
+        harnesses=["raw"],
+    )
+    rc_web = run_bench.main([
+        "--track", "aa", "--profile", "quick", "--task-ids", "aa_aime25_3",
+        "--harnesses", "raw,penna", "--reuse-from", str(prev_web),
+        "--model", "model-a", "--temperature", "0.0", "--seed", "42", "--timeout", "60",
+        "--skip-preflight",
+    ])
+    assert rc_web == 2
+    assert "web_disabled" in capsys.readouterr().err
+
+    # 5. Empty resolved reuse_harnesses
+    rc_empty = run_bench.main([
+        "--track", "aa", "--profile", "quick", "--task-ids", "aa_aime25_3",
+        "--harnesses", "penna", "--reuse-from", str(prev_dir),
+        "--model", "model-a", "--temperature", "0.0", "--seed", "42", "--timeout", "60",
+        "--skip-preflight",
+    ])
+    assert rc_empty == 2
+    assert "empty" in capsys.readouterr().err.lower()
+
+    # 6. Reuse harness not present in --harnesses
+    rc_extra = run_bench.main([
+        "--track", "aa", "--profile", "quick", "--task-ids", "aa_aime25_3",
+        "--harnesses", "penna", "--reuse-from", str(prev_dir), "--reuse-harnesses", "raw",
+        "--model", "model-a", "--temperature", "0.0", "--seed", "42", "--timeout", "60",
+        "--skip-preflight",
+    ])
+    assert rc_extra == 2
+    assert "not in --harnesses" in capsys.readouterr().err
+
+
+@_SKIP_NO_AA_CACHE
+def test_deliverable_snapshot_and_offline_regrade(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Part A: deliverable snapshotting on modified solution.py (and skipping unmodified starter)
+    def prepare_with_starter(sb: Path) -> None:
+        (sb / "solution.py").write_text("# starter\n", encoding="utf-8")
+
+    def grade_solution(sb: Path, final_text: str, evs: list[dict[str, Any]]) -> GradeResult:
+        content = (sb / "solution.py").read_text(encoding="utf-8")
+        ok = "ANSWER = 42" in content
+        return GradeResult(ok, "matched" if ok else "missing")
+
+    snap_task = TaskSpec(
+        id="snap_task",
+        axis="aa_livecodebench",
+        source_dataset="livecodebench_v6",
+        prompt="Write ANSWER = 42 to solution.py.",
+        prepare_sandbox=prepare_with_starter,
+        grade=grade_solution,
+    )
+    minimal_responses = [
+        {
+            "choices": [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "tc_write",
+                                "type": "function",
+                                "function": {
+                                    "name": "bash",
+                                    "arguments": json.dumps({"command": "printf 'ANSWER = 42\\n' > solution.py"}),
+                                },
+                            }
+                        ],
+                    },
+                    "finish_reason": "tool_calls",
+                }
+            ],
+            "usage": {"prompt_tokens": 60, "completion_tokens": 15},
+        },
+        {
+            "choices": [{"message": {"role": "assistant", "content": "done"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 80, "completion_tokens": 5},
+        },
+    ]
+    snap_root = tmp_path / "snap_run"
+    with _LoopbackOpenAIServer(minimal_responses) as srv:
+        min_runner = MinimalLoopRunner(base_url=srv.base_url, model="test-model", timeout_s=30.0)
+        min_metrics = min_runner.run_task(snap_task, artifact_dir=snap_root / "raw")
+        raw_runner = RawModelRunner(base_url=srv.base_url, model="test-model", timeout_s=30.0)
+        raw_metrics = raw_runner.run_task(snap_task, artifact_dir=snap_root / "raw")
+
+    assert min_metrics.passed is True
+    assert min_metrics.deliverable_path == "raw/minimal__snap_task.solution.py"
+    assert (snap_root / min_metrics.deliverable_path).read_text(encoding="utf-8") == "ANSWER = 42\n"
+    assert raw_metrics.passed is False
+    assert raw_metrics.deliverable_path == ""
+    assert not (snap_root / "raw" / "raw__snap_task.solution.py").exists()
+
+    # Part B: offline --regrade with real AA tasks (zero HTTP calls)
+    tasks, _ = load_aa_tasks(profile="quick")
+    aime_task = next(t for t in tasks if t.id == "aa_aime25_3")
+    assert aime_task.oracle_apply is not None
+    with tempfile.TemporaryDirectory() as td:
+        sb = Path(td)
+        aime_task.prepare_sandbox(sb)
+        oracle_text, _ = aime_task.oracle_apply(sb)
+
+    regrade_dir = tmp_path / "regrade_run"
+    regrade_raw = regrade_dir / "raw"
+    regrade_raw.mkdir(parents=True, exist_ok=True)
+
+    saved_sol_rel = "raw/penna__aa_lcb_abc387_a.solution.py"
+    (regrade_dir / saved_sol_rel).write_text(
+        "a, b = map(int, input().split())\nprint((a + b) ** 2)\n",
+        encoding="utf-8",
+    )
+
+    def _rec(
+        harness: str,
+        task_id: str,
+        axis: str,
+        *,
+        passed: bool,
+        grade_reason: str,
+        final_text: str,
+        rc: int = 0,
+        timed_out: bool = False,
+        deliverable_path: str = "",
+    ) -> RunMetrics:
+        return RunMetrics(
+            harness=harness,
+            task_id=task_id,
+            axis=axis,
+            source_dataset=axis.removeprefix("aa_"),
+            passed=passed,
+            grade_reason=grade_reason,
+            elapsed_s=1.0,
+            rc=rc,
+            timed_out=timed_out,
+            turns=1,
+            prompt_tokens=10,
+            cached_tokens=0,
+            completion_tokens=10,
+            kv_cache_hit_pct=0.0,
+            tool_calls=0,
+            tool_errors=0,
+            loop_aborted=False,
+            sampling_params={"temperature": 0.0},
+            final_text=final_text,
+            raw_events_path="",
+            stderr_tail="",
+            web_disabled=True,
+            deliverable_path=deliverable_path,
+        )
+
+    records = [
+        # Flips False -> True from oracle final_text
+        _rec("raw", "aa_aime25_3", "aa_aime25", passed=False, grade_reason="old_grader_bug", final_text=oracle_text),
+        # Flips True -> False from wrong final_text
+        _rec("minimal", "aa_aime25_3", "aa_aime25", passed=True, grade_reason="old_false_pos", final_text="FINAL_ANSWER: -999999"),
+        # Must remain FAIL due to timed_out=True even with oracle answer
+        _rec("penna", "aa_aime25_3", "aa_aime25", passed=False, grade_reason="timeout (60s)", final_text=oracle_text, timed_out=True),
+        # Must remain FAIL due to rc != 0 even with oracle answer
+        _rec("raw", "aa_aime25_17", "aa_aime25", passed=False, grade_reason="nonzero_exit (rc=1)", final_text=oracle_text, rc=1),
+        # Must remain FAIL due to existing harness_error even with rc=0 and oracle answer
+        _rec("minimal", "aa_aime25_17", "aa_aime25", passed=False, grade_reason="harness_error: boom", final_text=oracle_text, rc=0),
+        # Flips False -> True by restoring saved solution.py into fresh sandbox (final_text empty!)
+        _rec(
+            "penna",
+            "aa_lcb_abc387_a",
+            "aa_livecodebench",
+            passed=False,
+            grade_reason="old_lcb_bug",
+            final_text="",
+            deliverable_path=saved_sol_rel,
+        ),
+    ]
+    _write_prev_run(
+        regrade_dir,
+        records=records,
+        task_ids=["aa_aime25_3", "aa_aime25_17", "aa_lcb_abc387_a"],
+        harnesses=["raw", "minimal", "penna"],
+    )
+
+    rc = run_bench.main(["--regrade", str(regrade_dir)])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "old=False->new=True: 2" in out
+    assert "old=True->new=False: 1" in out
+    assert "aa_aime25_3" in out
+    assert "aa_lcb_abc387_a" in out
+
+    updated = {
+        (row["harness"], row["task_id"]): row
+        for row in json.loads((regrade_dir / "results.json").read_text(encoding="utf-8"))
+    }
+    assert updated[("raw", "aa_aime25_3")]["passed"] is True
+    assert updated[("minimal", "aa_aime25_3")]["passed"] is False
+    assert updated[("penna", "aa_aime25_3")]["passed"] is False
+    assert "timeout" in updated[("penna", "aa_aime25_3")]["grade_reason"]
+    assert updated[("raw", "aa_aime25_17")]["passed"] is False
+    assert "nonzero_exit" in updated[("raw", "aa_aime25_17")]["grade_reason"]
+    assert updated[("minimal", "aa_aime25_17")]["passed"] is False
+    assert "harness_error" in updated[("minimal", "aa_aime25_17")]["grade_reason"]
+    assert updated[("penna", "aa_lcb_abc387_a")]["passed"] is True
+    assert (regrade_dir / "summary.json").is_file()
+    assert (regrade_dir / "scorecard.md").is_file()
+    assert (regrade_dir / "chart.svg").is_file()
