@@ -28,6 +28,11 @@ from pathlib import Path
 HARBOR_ROOT = Path(__file__).resolve().parent
 BENCH_ROOT = HARBOR_ROOT.parent
 REPO_ROOT = BENCH_ROOT.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from benchmarks.bench_config import load_effective_config  # noqa: E402
+
 JOBS_DIR = HARBOR_ROOT / "jobs"
 DIST_DIR = REPO_ROOT / "dist"
 HOST_PROXY_SCRIPT = HARBOR_ROOT / "host_proxy.py"
@@ -551,25 +556,30 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Override task count (default: 15 for Stage 1, all tasks for Stage 2; pass 0 for all tasks).",
     )
     parser.add_argument(
+        "--config",
+        default="",
+        help="Path to local benchmark config JSON (default: BENCH_CONFIG or benchmarks/bench.local.json).",
+    )
+    parser.add_argument(
         "--base-url",
-        default="http://127.0.0.1:8080/v1",
-        help="Host model server base URL (default: http://127.0.0.1:8080/v1).",
+        default=None,
+        help="Host model server base URL (overrides saved config / BENCH_BASE_URL).",
     )
     parser.add_argument(
         "--model",
-        default="qwen4-35b-a3b-compact",
-        help="Model ID (adds openai/ prefix automatically if missing).",
+        default=None,
+        help="Model ID (overrides saved config / BENCH_MODEL; adds openai/ prefix automatically if missing).",
     )
     parser.add_argument(
         "--api-key",
-        default=os.environ.get("OPENAI_API_KEY", "local"),
-        help="API key forwarded to Harbor agents (default: OPENAI_API_KEY or 'local').",
+        default=None,
+        help="API key forwarded to Harbor agents (overrides saved config / BENCH_API_KEY / OPENAI_API_KEY).",
     )
     parser.add_argument(
         "--concurrency",
         type=int,
-        default=1,
-        help="Harbor n_concurrent_trials (default: 1; use 2-4 on multi-slot servers).",
+        default=None,
+        help="Harbor n_concurrent_trials (default: saved config or 1; use 2-4 on multi-slot servers).",
     )
     parser.add_argument(
         "--proxy-port",
@@ -617,11 +627,28 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="",
         help="Optional destination root directory for --unpack (default: benchmarks/harbor/jobs).",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    cfg, _, _ = load_effective_config(
+        config_path=args.config or None,
+        require_explicit_exists=bool(args.config),
+    )
+    if args.base_url is None:
+        args.base_url = cfg.base_url
+    if args.model is None:
+        args.model = cfg.model
+    if args.api_key is None:
+        args.api_key = cfg.api_key
+    if args.concurrency is None:
+        args.concurrency = cfg.concurrency
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = _parse_args(argv)
+    try:
+        args = _parse_args(argv)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
 
     if args.pack:
         bundle_out = Path(args.bundle_out) if args.bundle_out else None

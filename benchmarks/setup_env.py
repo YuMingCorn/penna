@@ -12,7 +12,6 @@ import importlib
 import importlib.metadata
 import importlib.util
 import json
-import os
 import shutil
 import subprocess
 import sys
@@ -25,6 +24,14 @@ REPO_ROOT = BENCH_ROOT.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from benchmarks.bench_config import (  # noqa: E402
+    BenchConfig,
+    ConfigScalar,
+    clear_config_file,
+    format_config_table,
+    load_effective_config,
+    save_config_file,
+)
 from benchmarks.runners import probe_endpoint as _probe_runner_endpoint  # noqa: E402
 
 CACHE_ROOT = BENCH_ROOT / ".cache"
@@ -604,19 +611,81 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Limit dataset readiness requirements during --check (defaults to fetched track or 'all').",
     )
     parser.add_argument(
-        "--base-url",
+        "--config",
         default="",
-        help="Optional OpenAI-compatible base URL to probe during --check (e.g. http://127.0.0.1:8080/v1).",
+        help="Path to local benchmark config JSON (default: BENCH_CONFIG or benchmarks/bench.local.json).",
+    )
+    parser.add_argument(
+        "--save-config",
+        action="store_true",
+        help="Save passed model, endpoint, sampling, and worker/concurrency flags to the local benchmark config.",
+    )
+    parser.add_argument(
+        "--show-config",
+        action="store_true",
+        help="Print the effective benchmark config (CLI > BENCH_* env > saved file > default) with api_key masked.",
+    )
+    parser.add_argument(
+        "--reset-config",
+        action="store_true",
+        help="Delete the saved local benchmark config file.",
+    )
+    parser.add_argument(
+        "--base-url",
+        default=None,
+        help="OpenAI-compatible base URL to save or probe during --check (e.g. http://127.0.0.1:8080/v1).",
     )
     parser.add_argument(
         "--model",
-        default="",
-        help="Optional model ID to verify on --base-url during --check.",
+        default=None,
+        help="Model ID to save or verify on --base-url during --check.",
     )
     parser.add_argument(
         "--api-key",
-        default=os.environ.get("OPENAI_API_KEY", "local"),
-        help="API key for --base-url endpoint probe (default: OPENAI_API_KEY or 'local').",
+        default=None,
+        help="API key to save or use for --base-url probe (fallback: BENCH_API_KEY, OPENAI_API_KEY, or 'local').",
+    )
+    parser.add_argument(
+        "--temperature",
+        type=float,
+        default=None,
+        help="Locked sampling temperature to save for benchmark runners.",
+    )
+    parser.add_argument(
+        "--top-p",
+        type=float,
+        default=None,
+        help="Locked nucleus sampling top_p to save for benchmark runners.",
+    )
+    parser.add_argument(
+        "--max-tokens",
+        type=int,
+        default=None,
+        help="Locked max_tokens to save for benchmark runners.",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="Locked RNG seed to save for benchmark runners.",
+    )
+    parser.add_argument(
+        "--task-timeout",
+        type=float,
+        default=None,
+        help="Per-task wall-clock timeout in seconds to save for run_bench.py.",
+    )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=None,
+        help="Default concurrent task workers per harness to save for run_bench.py.",
+    )
+    parser.add_argument(
+        "--concurrency",
+        type=int,
+        default=None,
+        help="Default Harbor n_concurrent_trials to save for run_harbor.py.",
     )
     parser.add_argument(
         "--timeout",
@@ -627,8 +696,126 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _collect_config_updates(args: argparse.Namespace) -> dict[str, ConfigScalar]:
+    updates: dict[str, ConfigScalar] = {}
+    mapping: tuple[tuple[str, object], ...] = (
+        ("base_url", args.base_url),
+        ("model", args.model),
+        ("api_key", args.api_key),
+        ("temperature", args.temperature),
+        ("top_p", args.top_p),
+        ("max_tokens", args.max_tokens),
+        ("seed", args.seed),
+        ("timeout", args.task_timeout),
+        ("workers", args.workers),
+        ("concurrency", args.concurrency),
+    )
+    for key, val in mapping:
+        if val is not None:
+            if isinstance(val, (str, int, float)):
+                updates[key] = val
+    return updates
+
+
+def _overlay_cli_preview(
+    cfg: BenchConfig,
+    sources: dict[str, str],
+    updates: dict[str, ConfigScalar],
+) -> tuple[BenchConfig, dict[str, str]]:
+    if not updates:
+        return cfg, sources
+    merged_sources = dict(sources)
+    base_url = cfg.base_url
+    model = cfg.model
+    api_key = cfg.api_key
+    temperature = cfg.temperature
+    top_p = cfg.top_p
+    max_tokens = cfg.max_tokens
+    seed = cfg.seed
+    timeout = cfg.timeout
+    workers = cfg.workers
+    concurrency = cfg.concurrency
+
+    for key, val in updates.items():
+        if key == "base_url" and isinstance(val, str):
+            base_url = val
+        elif key == "model" and isinstance(val, str):
+            model = val
+        elif key == "api_key" and isinstance(val, str):
+            api_key = val
+        elif key == "temperature" and isinstance(val, (int, float)):
+            temperature = float(val)
+        elif key == "top_p" and isinstance(val, (int, float)):
+            top_p = float(val)
+        elif key == "max_tokens" and isinstance(val, int):
+            max_tokens = val
+        elif key == "seed" and isinstance(val, int):
+            seed = val
+        elif key == "timeout" and isinstance(val, (int, float)):
+            timeout = float(val)
+        elif key == "workers" and isinstance(val, int):
+            workers = val
+        elif key == "concurrency" and isinstance(val, int):
+            concurrency = val
+        merged_sources[key] = "cli"
+
+    return (
+        BenchConfig(
+            base_url=base_url,
+            model=model,
+            api_key=api_key,
+            temperature=temperature,
+            top_p=top_p,
+            max_tokens=max_tokens,
+            seed=seed,
+            timeout=timeout,
+            workers=workers,
+            concurrency=concurrency,
+        ),
+        merged_sources,
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
+    config_updates = _collect_config_updates(args)
+
+    if args.reset_config:
+        path, removed = clear_config_file(config_path=args.config or None)
+        if removed:
+            print(f"[config] Removed {path}")
+        else:
+            print(f"[config] No saved config at {path}")
+
+    if args.save_config:
+        if not config_updates:
+            print(
+                "Error: --save-config requires at least one parameter "
+                "(--base-url, --model, --api-key, --temperature, --top-p, "
+                "--max-tokens, --seed, --task-timeout, --workers, or --concurrency).",
+                file=sys.stderr,
+            )
+            return 2
+        try:
+            saved_path = save_config_file(config_updates, config_path=args.config or None)
+            cfg, sources, cfg_path = load_effective_config(config_path=saved_path)
+        except ValueError as err:
+            print(f"Error: {err}", file=sys.stderr)
+            return 2
+        print(f"[config] Saved benchmark config to {saved_path}")
+        print(format_config_table(cfg, sources, cfg_path))
+
+    if args.show_config and not args.save_config:
+        try:
+            cfg, sources, cfg_path = load_effective_config(
+                config_path=args.config or None,
+                require_explicit_exists=False,
+            )
+        except ValueError as err:
+            print(f"Error: {err}", file=sys.stderr)
+            return 2
+        preview_cfg, preview_sources = _overlay_cli_preview(cfg, sources, config_updates)
+        print(format_config_table(preview_cfg, preview_sources, cfg_path))
 
     do_install_deps = args.all or args.install_deps
     do_install_mcode = args.all or args.install_mcode
@@ -643,7 +830,14 @@ def main(argv: list[str] | None = None) -> int:
         elif args.full_workspace:
             fetch_track = "workspace"
 
-    any_action = do_install_deps or do_install_mcode or fetch_track != "none"
+    any_action = (
+        do_install_deps
+        or do_install_mcode
+        or fetch_track != "none"
+        or args.save_config
+        or args.show_config
+        or args.reset_config
+    )
     do_check = args.check or args.all or not any_action
 
     actions_ok = True
@@ -662,13 +856,32 @@ def main(argv: list[str] | None = None) -> int:
         actions_ok = install_mcode(non_fatal_if_no_npm=args.all and not args.install_mcode) and actions_ok
 
     if do_check:
+        try:
+            eff_cfg, eff_sources, _ = load_effective_config(
+                config_path=args.config or None,
+                require_explicit_exists=bool(args.config) and not args.reset_config,
+            )
+        except ValueError as err:
+            print(f"Error: {err}", file=sys.stderr)
+            return 2
+        probe_base_url = (
+            args.base_url
+            if args.base_url is not None
+            else (eff_cfg.base_url if eff_sources["base_url"] != "default" else "")
+        )
+        probe_model = (
+            args.model
+            if args.model is not None
+            else (eff_cfg.model if eff_sources["model"] != "default" else "")
+        )
+        probe_api_key = args.api_key if args.api_key is not None else eff_cfg.api_key
         check_track = args.track or (fetch_track if fetch_track != "none" else "all")
         items = run_checks(
             track=check_track,
             require_scicode_h5=with_h5,
-            base_url=args.base_url,
-            model=args.model,
-            api_key=args.api_key,
+            base_url=probe_base_url,
+            model=probe_model,
+            api_key=probe_api_key,
             timeout_s=args.timeout,
         )
         checks_ok = print_report(items)

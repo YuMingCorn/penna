@@ -2269,3 +2269,177 @@ def test_deliverable_snapshot_and_offline_regrade(
     assert (regrade_dir / "summary.json").is_file()
     assert (regrade_dir / "scorecard.md").is_file()
     assert (regrade_dir / "chart.svg").is_file()
+
+
+def test_bench_config_save_precedence_masking_and_live_runner(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from benchmarks import bench_config
+    from benchmarks.harbor import run_harbor
+
+    for var in (
+        "BENCH_CONFIG",
+        "BENCH_BASE_URL",
+        "BENCH_MODEL",
+        "BENCH_API_KEY",
+        "OPENAI_API_KEY",
+        "BENCH_TEMPERATURE",
+        "BENCH_TOP_P",
+        "BENCH_MAX_TOKENS",
+        "BENCH_SEED",
+        "BENCH_TIMEOUT",
+        "BENCH_WORKERS",
+        "BENCH_CONCURRENCY",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    cfg_file = tmp_path / "bench.local.json"
+    monkeypatch.setenv("BENCH_CONFIG", str(cfg_file))
+
+    assert setup_env.main(["--save-config"]) == 2
+    assert "requires at least one parameter" in capsys.readouterr().err
+
+    rc = setup_env.main(
+        [
+            "--save-config",
+            "--base-url",
+            "http://127.0.0.1:19999/v1",
+            "--model",
+            "saved-model-v1",
+            "--api-key",
+            "sk-secret-token-9999",
+            "--temperature",
+            "0.0",
+            "--top-p",
+            "0.9",
+            "--max-tokens",
+            "2048",
+            "--seed",
+            "42",
+            "--task-timeout",
+            "180",
+            "--workers",
+            "2",
+            "--concurrency",
+            "3",
+        ]
+    )
+    assert rc == 0
+    saved_out = capsys.readouterr().out
+    assert cfg_file.is_file()
+    assert "sk-secret-token-9999" not in saved_out
+    assert "sk-...99" in saved_out
+    assert "saved-model-v1" in saved_out
+
+    assert setup_env.main(["--save-config", "--workers", "4"]) == 0
+    capsys.readouterr()
+
+    parsed_from_file = run_bench.parse_args(["--track", "aa"])
+    assert parsed_from_file.base_url == "http://127.0.0.1:19999/v1"
+    assert parsed_from_file.model == "saved-model-v1"
+    assert parsed_from_file.api_key == "sk-secret-token-9999"
+    assert parsed_from_file.temperature == 0.0
+    assert parsed_from_file.top_p == 0.9
+    assert parsed_from_file.max_tokens == 2048
+    assert parsed_from_file.seed == 42
+    assert parsed_from_file.timeout == 180.0
+    assert parsed_from_file.workers == 4
+
+    harbor_from_file = run_harbor._parse_args(["--stage", "1"])
+    assert harbor_from_file.base_url == "http://127.0.0.1:19999/v1"
+    assert harbor_from_file.model == "saved-model-v1"
+    assert harbor_from_file.api_key == "sk-secret-token-9999"
+    assert harbor_from_file.concurrency == 3
+
+    monkeypatch.setenv("BENCH_MODEL", "env-model-v2")
+    monkeypatch.setenv("BENCH_WORKERS", "5")
+    monkeypatch.setenv("BENCH_CONCURRENCY", "6")
+    parsed_env = run_bench.parse_args(["--track", "aa"])
+    assert parsed_env.model == "env-model-v2"
+    assert parsed_env.workers == 5
+    assert parsed_env.base_url == "http://127.0.0.1:19999/v1"
+    harbor_env = run_harbor._parse_args(["--stage", "1"])
+    assert harbor_env.model == "env-model-v2"
+    assert harbor_env.concurrency == 6
+
+    parsed_cli = run_bench.parse_args(["--track", "aa", "--model", "cli-model-v3", "--workers", "1"])
+    assert parsed_cli.model == "cli-model-v3"
+    assert parsed_cli.workers == 1
+
+    harbor_cli = run_harbor._parse_args(["--stage", "1", "--model", "cli-harbor", "--concurrency", "2"])
+    assert harbor_cli.model == "cli-harbor"
+    assert harbor_cli.concurrency == 2
+
+    monkeypatch.delenv("BENCH_MODEL")
+    monkeypatch.delenv("BENCH_WORKERS")
+    monkeypatch.delenv("BENCH_CONCURRENCY")
+
+    assert setup_env.main(["--show-config"]) == 0
+    shown = capsys.readouterr().out
+    assert "sk-secret-token-9999" not in shown
+    assert "sk-...99" in shown
+    assert "saved-model-v1" in shown
+
+    resp = {
+        "choices": [{"message": {"role": "assistant", "content": "FINAL_ANSWER: 7"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 20, "completion_tokens": 5},
+    }
+    with _LoopbackOpenAIServer([resp], models=["loopback-model"]) as srv:
+        assert (
+            setup_env.main(
+                [
+                    "--save-config",
+                    "--base-url",
+                    srv.base_url,
+                    "--model",
+                    "loopback-model",
+                    "--api-key",
+                    "local",
+                    "--temperature",
+                    "0",
+                    "--seed",
+                    "7",
+                    "--max-tokens",
+                    "512",
+                    "--workers",
+                    "1",
+                ]
+            )
+            == 0
+        )
+        capsys.readouterr()
+
+        task = TaskSpec(
+            id="cfg_e2e_task",
+            axis="aa_aime25",
+            source_dataset="aime25",
+            prompt="Return 7",
+            prepare_sandbox=lambda sb: None,
+            grade=lambda sb, text, evs: GradeResult("7" in text, text),
+            tier=1,
+        )
+        out_dir = tmp_path / "cfg_live_out"
+        args = run_bench.parse_args(["--track", "aa", "--harnesses", "raw", "--results-dir", str(out_dir)])
+        assert run_bench.run_live(args, [task], ["raw"]) == 0
+        assert len(srv.requests) == 1
+        req = srv.requests[0]
+        assert req["model"] == "loopback-model"
+        assert req["temperature"] == 0.0
+        assert req["seed"] == 7
+        assert req["max_tokens"] == 512
+
+    assert run_bench.main(["--config", str(tmp_path / "does_not_exist.json"), "--dry-run"]) == 2
+    assert "not found" in capsys.readouterr().err
+    assert run_harbor.main(["--config", str(tmp_path / "does_not_exist.json"), "--dry-run"]) == 2
+    assert "not found" in capsys.readouterr().err
+
+    bad_cfg = tmp_path / "bad.json"
+    bad_cfg.write_text('{"top_p": 1.5}\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="top_p"):
+        bench_config.load_effective_config(config_path=bad_cfg, require_explicit_exists=True)
+
+    assert setup_env.main(["--reset-config"]) == 0
+    assert not cfg_file.exists()
+    assert "Removed" in capsys.readouterr().out

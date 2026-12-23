@@ -48,9 +48,10 @@ export_trace/
 /trace/
 .scratch/
 
-# Benchmark 外部下載題庫、隔離工具與執行結果（不進版控）
+# Benchmark 外部下載題庫、隔離工具、本機模型參數設定與執行結果（不進版控）
 benchmarks/.cache/
 benchmarks/.tools/
+benchmarks/bench.local.json
 benchmarks/results/
 
 # Internal ADRs, changelog, docs subdirectories, and agent-workflow meta kept local only

@@ -47,6 +47,7 @@ from benchmarks.aa_tasks import (  # noqa: E402
     _lcb_read_row,
     load_aa_tasks,
 )
+from benchmarks.bench_config import load_effective_config  # noqa: E402
 from benchmarks.render_charts import render_chart_svg  # noqa: E402
 from benchmarks.runners import (  # noqa: E402
     RUNNER_REGISTRY,
@@ -1896,11 +1897,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help=f"Comma-separated harnesses ({valid_runners}). Defaults: 'penna,mcode' (workspace), 'raw,minimal,penna' (aa), all 4 (all).",
     )
-    p.add_argument("--base-url", default="http://127.0.0.1:8080/v1", help="OpenAI-compatible endpoint base URL")
-    p.add_argument("--model", default="qwen4-35b-a3b-compact", help="Model ID served by endpoint")
-    p.add_argument("--api-key", default="local", help="API key for local endpoint")
-    p.add_argument("--timeout", type=float, default=300.0, help="Per-task wall-clock timeout in seconds (default: 300)")
-    p.add_argument("--workers", type=int, default=1, help="Concurrent task workers per harness (default: 1, must be >= 1)")
+    p.add_argument(
+        "--config",
+        default="",
+        help="Path to local benchmark config JSON (default: BENCH_CONFIG or benchmarks/bench.local.json).",
+    )
+    p.add_argument("--base-url", default=None, help="OpenAI-compatible endpoint base URL (overrides saved config / BENCH_BASE_URL)")
+    p.add_argument("--model", default=None, help="Model ID served by endpoint (overrides saved config / BENCH_MODEL)")
+    p.add_argument("--api-key", default=None, help="API key for endpoint (overrides saved config / BENCH_API_KEY / OPENAI_API_KEY)")
+    p.add_argument("--timeout", type=float, default=None, help="Per-task wall-clock timeout in seconds (default: saved config or 300)")
+    p.add_argument("--workers", type=int, default=None, help="Concurrent task workers per harness (default: saved config or 1, must be >= 1)")
     p.add_argument("--resume", action="store_true", help="Resume an interrupted run in --results-dir, skipping completed tasks")
     p.add_argument("--skip-preflight", action="store_true", help="Skip endpoint /models preflight probe before launching tasks")
     p.add_argument("--temperature", type=float, default=None, help="Locked sampling temperature passed identically to all runners")
@@ -1926,11 +1932,38 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--include-raw", action="store_true", help="Include raw/ per-task artifacts when packing a bundle")
     p.add_argument("--unpack", default="", help="Unpack and SHA-256 verify a portable .tar.gz results bundle")
     p.add_argument("--dest-dir", default="", help="Optional destination directory for --unpack (default: benchmarks/results/<run_name>)")
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    cfg, _, _ = load_effective_config(
+        config_path=args.config or None,
+        require_explicit_exists=bool(args.config),
+    )
+    if args.base_url is None:
+        args.base_url = cfg.base_url
+    if args.model is None:
+        args.model = cfg.model
+    if args.api_key is None:
+        args.api_key = cfg.api_key
+    if args.timeout is None:
+        args.timeout = cfg.timeout
+    if args.workers is None:
+        args.workers = cfg.workers
+    if args.temperature is None:
+        args.temperature = cfg.temperature
+    if args.top_p is None:
+        args.top_p = cfg.top_p
+    if args.max_tokens is None:
+        args.max_tokens = cfg.max_tokens
+    if args.seed is None:
+        args.seed = cfg.seed
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = parse_args(argv)
+    try:
+        args = parse_args(argv)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
 
     if args.pack:
         try:

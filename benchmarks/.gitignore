@@ -1,5 +1,6 @@
 .cache/
 .tools/
+bench.local.json
 results/
 harbor/jobs/
 *.tar.gz
