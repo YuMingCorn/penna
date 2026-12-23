@@ -1225,7 +1225,7 @@ def test_e2e_compaction_state_survives_session_resume(tmp_path: Path) -> None:
 
 def test_e2e_m01_unsafe_custom_memory_root_blocked_no_pollution_or_deletion(tmp_path: Path) -> None:
     """M-01: Custom memory root pointing to .git, ~/.penna, or home is refused without creating files or deleting AGENTS.md."""
-    from penna.context.config import user_config_dir
+    from penna.config.primitives import user_config_dir
     from penna.context.memory.extract import consolidate_project_store
     from penna.context.memory.store import (
         FileMemoryStore,

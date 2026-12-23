@@ -11,9 +11,9 @@ from penna.permission.trust import (
     TrustDecision,
     TrustStore,
     WorkspaceRiskSummary,
-    project_trust_root,
     scan_workspace_risks,
 )
+from penna.utils.gitroot import project_trust_root
 from penna.utils.remote import canonicalize_remote_uri, is_remote_uri
 
 if TYPE_CHECKING:

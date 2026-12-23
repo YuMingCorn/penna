@@ -165,10 +165,6 @@ _CARRY_FORWARD_RULE = (
     "forward. In section 6, write only the user messages that come after that header.")
 
 
-def _section(number: int) -> SummarySection:
-    return SUMMARY_SECTIONS[number - 1]
-
-
 def precompute_prompt(sections: tuple[int, ...] = SHARD_SECTIONS["full"], *, local: bool = False,
                       carries_previous: bool = False, wrap_user_messages: bool = False) -> str:
     """The nine-section Summary prompt, or the part of it a shard writes. wrap_user_messages: the single request must
@@ -181,7 +177,7 @@ def precompute_prompt(sections: tuple[int, ...] = SHARD_SECTIONS["full"], *, loc
                               "write only your own sections and do not repeat theirs.",
              "Write these sections, each starting with its exact heading line, in this order:", ""]
     for n in sections:
-        sec = _section(n)
+        sec = SUMMARY_SECTIONS[n - 1]
         lines.append(sec.heading)
         lines.append(f"- {sec.guide}")
         if n == 6:

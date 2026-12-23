@@ -84,8 +84,7 @@ class TrustDecision:
         return self.trust is Trust.RESTRICTED
 
 
-from penna.utils.gitroot import project_scan_roots as project_scan_roots
-from penna.utils.gitroot import project_trust_root as project_trust_root
+from penna.utils.gitroot import project_scan_roots, project_trust_root
 from penna.utils.gitroot import resolved_path_key as _resolved_key
 
 

@@ -31,10 +31,10 @@ from penna.model.client import (
 )
 from penna.model.client import guard_event as _guard_event
 from penna.model.dialect import EngineProbe
-from penna.model.repetition import RepetitionAlert, RepetitionDetector
+from penna.model.repetition import RepetitionDetector
 from penna.model.sampling import Sampling
 from penna.model.structured import OutputSchema
-from penna.utils.events import Event
+from penna.utils.events import Event, RepetitionAlert
 from penna.utils.json_text import loads_untrusted
 
 

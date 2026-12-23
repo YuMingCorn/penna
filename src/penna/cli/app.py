@@ -20,7 +20,15 @@ from penna.cli.bootstrap import BootstrapState
 from penna.cli.term import restore_windows_console, setup_windows_console
 from penna.config.defaults import set_constant_overrides
 from penna.config.modes import normalize_mode
-from penna.config.primitives import env_raw, env_str, user_config_dir
+from penna.config.primitives import (
+    LOCAL_PROVIDER,
+    USER_CONFIG_DIR_ENV,
+    ChildEnv,
+    env_raw,
+    env_str,
+    mask_url_password,
+    user_config_dir,
+)
 
 if TYPE_CHECKING:
     import argparse
@@ -35,7 +43,7 @@ if TYPE_CHECKING:
     from penna.cli.render import (
         Renderer,
     )
-    from penna.context.config import ChildEnv, Config, LoadedEnv
+    from penna.context.config import Config, LoadedEnv
     from penna.context.project import InstructionFile
     from penna.context.settings import Settings
     from penna.permission.engine import PermissionEngine
@@ -230,8 +238,6 @@ def _load_config_and_settings(
 ):
     from penna.config.sources import describe, hidden_by_environment
     from penna.context.config import (
-        LOCAL_PROVIDER,
-        ChildEnv,
         Config,
         apply_model_profile,
         collect_sources,
@@ -372,7 +378,7 @@ def _attach_workspace_features(
     remote: RemoteWorkspace | None,
     remote_instructions: Sequence[InstructionFile],
 ) -> None:
-    from penna.context.config import USER_CONFIG_DIR_ENV, legacy_dirs, user_project_dir
+    from penna.context.config import legacy_dirs, user_project_dir
     from penna.context.memory.store import resolve_stores
     from penna.context.plugins import approved_plugin_hooks, approved_plugin_mcp
     from penna.context.project import ProjectContext
@@ -1005,12 +1011,7 @@ def run_init(args: argparse.Namespace, console: Console) -> int:
     Explicit Values, and put only the key into ~/.penna/.env (an existing .env is never touched)."""
     import json
 
-    from penna.context.config import (
-        init_user_env,
-        mask_url_password,
-        user_config_dir,
-        user_dotenv_file,
-    )
+    from penna.context.config import init_user_env, user_dotenv_file
     from penna.context.settings import save_local_node, save_setting
     from penna.context.user_file import sync_user_file
 

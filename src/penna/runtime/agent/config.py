@@ -19,8 +19,8 @@ from penna.config.defaults import (
     int_constant,
 )
 from penna.config.modes import never_asks
+from penna.config.primitives import DEFAULT_LANGUAGE
 from penna.context.compact import CompactionConfig
-from penna.context.config import DEFAULT_LANGUAGE
 from penna.context.session import Session
 from penna.model.dialect import WindowFact
 from penna.model.endpoint import ResizableSemaphore

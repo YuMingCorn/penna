@@ -5,7 +5,7 @@ import sys
 import time
 from pathlib import Path
 
-from penna.context.config import DEFAULT_LANGUAGE, user_config_dir
+from penna.config.primitives import DEFAULT_LANGUAGE, user_config_dir
 from penna.context.project import Block
 from penna.utils.shell import Shell, current_shell
 

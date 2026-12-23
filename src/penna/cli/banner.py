@@ -10,7 +10,7 @@ from rich.text import Text
 from penna.cli.quill import quill
 from penna.cli.render import kv_table, safe
 from penna.cli.theme import current_theme
-from penna.context.config import mask_url_password
+from penna.config.primitives import mask_url_password
 from penna.utils.humanize import fmt_tokens_si
 
 _TIPS = (

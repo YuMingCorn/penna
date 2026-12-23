@@ -20,8 +20,8 @@ from penna.config.defaults import (
     without_overrides,
 )
 from penna.config.sources import SourceInputs
+from penna.config.specs import CONFIG_SPECS
 from penna.context.config import (
-    CONFIG_SPECS,
     PROFILE_REGISTRY,
     SETTING_DEFS,
     USER_SCOPE_KEYS,

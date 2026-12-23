@@ -27,8 +27,8 @@ from penna.cli.render import (
     usage_bar,
 )
 from penna.cli.theme import current_theme
+from penna.config.primitives import mask_url_password
 from penna.context.compact import MessageTokenMemo, estimate_text, estimate_tokens
-from penna.context.config import mask_url_password
 from penna.context.session import Session, is_subagent_session, sessions_dir
 from penna.model.dialect import WindowFact
 from penna.model.pricing import estimate_cost_usd, format_cost_usd, format_rate_per_mtok

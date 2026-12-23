@@ -14,13 +14,9 @@ from pathlib import Path
 
 import pytest
 
-from penna.context.config import (
-    CONFIG_SPECS,
-    init_user_env,
-    legacy_dirs,
-    normalize_base_url,
-    user_config_dir,
-)
+from penna.config.primitives import normalize_base_url, user_config_dir
+from penna.config.specs import CONFIG_SPECS
+from penna.context.config import init_user_env, legacy_dirs
 from penna.context.plugins import (
     PluginInstallError,
     install_plugin_pack,
@@ -223,7 +219,8 @@ def test_unwritable_file_penna_home_and_unset_home_do_not_crash(tmp_path: Path) 
     }
     home_probe = (
         "from pathlib import Path; "
-        "from penna.context.config import user_config_dir, legacy_dirs; "
+        "from penna.config.primitives import user_config_dir; "
+        "from penna.context.config import legacy_dirs; "
         "d = user_config_dir(); "
         "assert isinstance(d, Path); "
         "assert isinstance(legacy_dirs(Path('.')), list)"

@@ -48,7 +48,7 @@ from penna.config.defaults import (
     without_overrides,
 )
 from penna.config.modes import MODES
-from penna.config.primitives import env_str
+from penna.config.primitives import env_str, mask_url_password
 from penna.config.sources import (
     JSON_SOURCES,
     Candidate,
@@ -61,17 +61,18 @@ from penna.config.sources import (
     visible_shadowed,
     written_value_notice,
 )
-from penna.config.specs import CONFIG_GROUPS
-from penna.context.config import (
+from penna.config.specs import (
     CONFIG_FIELD,
+    CONFIG_GROUPS,
     CONFIG_SPECS,
-    PROFILE_REGISTRY,
     SAMPLING_ENV_KEYS,
+)
+from penna.context.config import (
+    PROFILE_REGISTRY,
     SETTING_DEFS,
     USER_SCOPE_KEYS,
     compaction_for,
     config_value,
-    mask_url_password,
     profile_guards,
     resolve_config_settings,
 )

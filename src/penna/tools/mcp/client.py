@@ -31,11 +31,8 @@ from penna.tools.mcp.elicitation import (
     ElicitationHandler,
     handle_elicitation_create,
 )
-from penna.tools.mcp.http import PROTOCOL_VERSION as PROTOCOL_VERSION
 from penna.tools.mcp.http import (
-    SUPPORTED_PROTOCOL_VERSIONS as SUPPORTED_PROTOCOL_VERSIONS,
-)
-from penna.tools.mcp.http import (
+    PROTOCOL_VERSION,
     build_streamable_http_headers,
     iter_sse_messages,
     negotiate_protocol_version,

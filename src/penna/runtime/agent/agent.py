@@ -12,8 +12,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from penna.config.defaults import int_constant
+from penna.config.primitives import ChildEnv
 from penna.context import precompute
-from penna.context.config import ChildEnv
 from penna.context.memory.extract import (
     MemoryExtractor,
     maybe_consolidate_project_store,

@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from penna.config.defaults import float_constant, int_constant
+from penna.config.primitives import is_placeholder_api_key
 from penna.context.compact import (
     CompactionConfig,
     MessageTokenMemo,
@@ -49,7 +50,6 @@ from penna.context.compact import (
     summary_message,
     tool_names_used,
 )
-from penna.context.config import is_placeholder_api_key
 from penna.context.precompute import (
     USER_MESSAGES_REBUILT_NOTE,
     Sidecar,

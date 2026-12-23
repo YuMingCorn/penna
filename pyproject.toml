@@ -73,7 +73,7 @@ select = [
     "B023", "B018", "B904", "B007", "B006",
     "E722",
     "S102", "S301", "S307", "S501", "S602",
-    "I001", "RUF022", "UP035", "TID252",
+    "I001", "PLC0414", "RUF022", "UP035", "TID252",
 ]
 
 [tool.ruff.lint.per-file-ignores]

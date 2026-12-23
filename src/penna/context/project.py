@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePath
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
-from penna.context.config import PROJECT_DIR_NAME, penna_home, project_dir
+from penna.config.primitives import PROJECT_DIR_NAME, penna_home, project_dir
 from penna.context.frontmatter import parse_simple_frontmatter, strip_frontmatter
 from penna.context.memory.store import (
     FileMemoryStore,

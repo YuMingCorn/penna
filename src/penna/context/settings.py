@@ -10,19 +10,20 @@ from typing import Any, Literal
 
 from penna.config.defaults import CONSTANTS
 from penna.config.modes import MODE_ALIASES, UNPROMPTED_MODES
-from penna.config.primitives import env_str
+from penna.config.primitives import (
+    env_str,
+    mask_api_key,
+    mask_url_password,
+    penna_home,
+    project_dir,
+)
 from penna.config.rules import parse_rule
+from penna.config.specs import CONFIG_SPECS, mask_extra_body
 from penna.context.config import (
-    CONFIG_SPECS,
     USER_SCOPE_KEYS,
     WebSearchSettings,
     activate_user_env_var,
-    mask_api_key,
-    mask_extra_body,
-    mask_url_password,
     node_key_env_name,
-    penna_home,
-    project_dir,
     set_user_env_var,
 )
 from penna.context.user_file import (
@@ -171,7 +172,7 @@ def _endpoint_from_dict(d: dict[str, Any], problems: list[str]) -> str:
     the port in the URL is a problem (added to `problems`) and the URL's port wins."""
     from urllib.parse import urlsplit
 
-    from penna.context.config import normalize_base_url
+    from penna.config.primitives import normalize_base_url
 
     raw = str(d.get("base_url") or d.get("baseUrl") or d.get("url") or d.get("ip") or d.get("host") or "").strip()
     if not raw:
@@ -818,7 +819,7 @@ def save_local_model_settings(path: Path, *, base_url: str | None = None,
                               model: str | None = None, context_tokens: int | None = None,
                               provider: str | None = None, after: Callable[[], None] | None = None,
                               strict_existing: bool = False) -> bool:
-    from penna.context.config import normalize_base_url
+    from penna.config.primitives import normalize_base_url
 
     normalized_url = normalize_base_url(base_url) if base_url is not None else None
 

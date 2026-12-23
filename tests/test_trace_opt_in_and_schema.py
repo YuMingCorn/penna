@@ -9,8 +9,8 @@ import httpx
 import pytest
 
 from penna.cli.args import _subcommand_help_text, parse_args
+from penna.config.specs import CONFIG_SPECS
 from penna.context.config import (
-    CONFIG_SPECS,
     Config,
     SourceInputs,
     flags_from_args,
@@ -23,7 +23,7 @@ from penna.model.client import ModelHTTPError
 from penna.model.providers.anthropic import AnthropicModel
 from penna.model.providers.gemini import GeminiModel
 from penna.runtime.agent.agent import Agent, child_session
-from penna.trace.recorder import Trace, trace_stream
+from penna.trace.recorder import trace_stream
 from penna.utils import events as ev
 
 

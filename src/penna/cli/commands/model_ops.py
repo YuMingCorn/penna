@@ -36,19 +36,21 @@ from penna.cli.panels.panel import (
 )
 from penna.cli.render import data_table, section
 from penna.cli.tui_state import Choice
-from penna.config.sources import RANK, describe, effective_rank, scoped_value_notice
-from penna.context.config import (
-    CONFIG_SPECS,
+from penna.config.primitives import (
     LOCAL_PROVIDER,
-    Config,
-    activate_user_env_var,
     mask_api_key,
     mask_url_password,
-    node_key_env_name,
     parse_token_count,
+    valid_env_name,
+)
+from penna.config.sources import RANK, describe, effective_rank, scoped_value_notice
+from penna.config.specs import CONFIG_SPECS
+from penna.context.config import (
+    Config,
+    activate_user_env_var,
+    node_key_env_name,
     remove_user_env_var,
     set_user_env_var,
-    valid_env_name,
 )
 from penna.context.settings import (
     SCOPES,

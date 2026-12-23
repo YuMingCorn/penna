@@ -33,7 +33,7 @@ from penna.cli.panels.widgets import SliderPromptPanel
 from penna.cli.slider import preset_slider, slider_index
 from penna.cli.tui_state import Choice
 from penna.cli.views import model_effort_levels
-from penna.context.config import LOCAL_PROVIDER, mask_url_password
+from penna.config.primitives import LOCAL_PROVIDER, mask_url_password
 from penna.context.settings import save_local_routing
 from penna.model.pool import (
     VALID_ROLES,

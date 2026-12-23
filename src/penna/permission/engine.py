@@ -19,7 +19,6 @@ if TYPE_CHECKING:
     from penna.model.classifier import ClassifierFacts
     from penna.tools.base import ToolContext
 
-from penna.config.modes import MODES as MODES
 from penna.config.modes import never_asks
 from penna.config.primitives import (
     PROJECT_DIR_NAME,
@@ -70,8 +69,9 @@ from penna.permission.bash_policy import file_targets_tuple as _file_targets_tup
 from penna.permission.bash_policy import looks_like_path as _looks_like_path
 from penna.permission.trust import TRUST_FILE_NAME
 from penna.sandbox.sandbox import IsolationTier, SandboxStatus
-from penna.tools.base import Tool, expand_home, is_secret_env_name
+from penna.tools.base import Tool
 from penna.tools.web import url_host
+from penna.utils.path_safety import expand_home, is_secret_env_name
 from penna.utils.remote import (
     is_remote_secret_env_name,
     normalize_remote_posix,

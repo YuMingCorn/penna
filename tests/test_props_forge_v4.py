@@ -34,7 +34,8 @@ from penna.context.session import Session
 from penna.runtime.core.checks import parse_checks
 from penna.runtime.core.loop_guard import LoopGuard, LoopGuardConfig
 from penna.task.store import Task, TaskError, TaskStore
-from penna.tools.base import Tool, limit_output, validate_path_input
+from penna.tools.base import Tool, limit_output
+from penna.utils.path_safety import validate_path_input
 
 _SETTINGS = settings(max_examples=80, deadline=None, suppress_health_check=[HealthCheck.too_slow])
 

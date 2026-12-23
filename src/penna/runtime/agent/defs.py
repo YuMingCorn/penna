@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from penna.config.modes import normalize_mode
-from penna.context.config import penna_home, project_dir
+from penna.config.primitives import penna_home, project_dir
 from penna.context.frontmatter import (
     AGENT_FOREIGN_KNOWN_FIELDS,
     AGENT_KNOWN_FIELDS,
@@ -42,8 +42,8 @@ from penna.context.plugins import (
 )
 from penna.context.project import contained_agent_files, frontmatter_list
 from penna.model.pool import normalize_tier, parse_tier_hint
-from penna.permission.trust import project_scan_roots, project_trust_root
 from penna.runtime.core.hooks import HookOrigin
+from penna.utils.gitroot import project_scan_roots, project_trust_root
 
 if TYPE_CHECKING:
     from penna.runtime.agent.agent import Agent

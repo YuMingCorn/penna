@@ -9,13 +9,8 @@ import pytest
 
 from penna.cli.commands import apply_config, config_rows, live_config_value
 from penna.config.sources import SourceInputs
-from penna.context.config import (
-    CONFIG_SPECS,
-    SETTING_DEFS,
-    THINKING_DISPLAY_CHOICES,
-    Config,
-    resolve_config_settings,
-)
+from penna.config.specs import CONFIG_SPECS, THINKING_DISPLAY_CHOICES
+from penna.context.config import SETTING_DEFS, Config, resolve_config_settings
 from penna.context.settings import load_settings
 from penna.context.user_file import builtin_defaults, slot_for_setting
 from penna.model.providers.anthropic import AnthropicModel

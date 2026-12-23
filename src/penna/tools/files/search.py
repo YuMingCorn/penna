@@ -14,15 +14,15 @@ from typing import Any
 
 from penna.config.defaults import int_constant
 from penna.config.primitives import PROJECT_DIR_NAME, env_present, env_raw
-from penna.tools.base import (
-    ToolContext,
+from penna.tools.base import ToolContext
+from penna.tools.remote.transport import RemoteConnectionError, RemoteRpcError
+from penna.utils.documents import MAX_TEXT_FILE_BYTES, looks_binary
+from penna.utils.path_safety import (
     is_secret_env_name,
     resolve_path,
     validate_path_input,
 )
-from penna.tools.base import rel_path as _rel
-from penna.tools.remote.transport import RemoteConnectionError, RemoteRpcError
-from penna.utils.documents import MAX_TEXT_FILE_BYTES, looks_binary
+from penna.utils.path_safety import rel_path as _rel
 from penna.utils.remote import (
     normalize_remote_posix,
     remote_rel_path,

@@ -42,12 +42,7 @@ from penna.cli.history import (
     PennaHistory,
     is_secret,
 )
-from penna.model.repetition import (
-    CHANNELS,
-    Channel,
-    RepetitionConfig,
-    RepetitionDetector,
-)
+from penna.model.repetition import RepetitionConfig, RepetitionDetector
 from penna.permission.checkpoint import (
     NOT_FOUND,
     NOT_GIT,
@@ -70,6 +65,7 @@ from penna.runtime.usage import UsageTracker
 from penna.task.store import STATUSES, TERMINAL_STATUSES, TaskError, TaskStore
 from penna.tools.bash import MONITOR_LINE_CHARS, Job, JobManager, Monitor
 from penna.utils import events as ev
+from penna.utils.events import CHANNELS, Channel
 from penna.utils.stream_flags import without_runaway_cap
 
 PROPS = settings(

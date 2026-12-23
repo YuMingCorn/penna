@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from penna.config.defaults import float_constant, int_constant
-from penna.context.config import ChildEnv
+from penna.config.primitives import ChildEnv
 from penna.runtime.limits import bounded_gather
 from penna.utils.humanize import fmt_bytes
 from penna.utils.shell import PIPE_CLOSE_GRACE_S, collect, decode, spawn
