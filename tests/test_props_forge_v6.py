@@ -193,13 +193,6 @@ def test_prop_remote_target_canonical_uri_roundtrip_and_idempotence(
     assert argv[sep_idx + 2] == REMOTE_BOOTSTRAP_CMD
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "Real bug in src/penna/utils/remote.py:270: parse_ssh_target rejects "
-        "trailing whitespace in valid POSIX path tails from workdir_override/canonical_uri"
-    ),
-)
 def test_remote_target_canonical_uri_trailing_space_roundtrip_bug() -> None:
     """Valid POSIX paths ending with a space should round-trip canonical_uri/canonicalize_remote_uri."""
     target = parse_ssh_target("devbox", workdir_override="/srv/trail ")

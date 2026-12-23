@@ -473,11 +473,29 @@ def _handle_listdir(params):
     return {"resolved": _to_wire_path(resolved), "entries": entries}, None
 
 
+def _int_param(params, key, default):
+    raw = params.get(key)
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        raise ValueError(key + " must be an integer")
+    try:
+        value = int(raw)
+    except (TypeError, ValueError) as err:
+        raise ValueError(key + " must be an integer") from err
+    if value < 0:
+        raise ValueError(key + " must be non-negative")
+    return value
+
+
 def _handle_read_file(params):
     raw_path = str(params.get("path") or "")
     if not raw_path:
         return None, ("invalid_params", "path is required")
-    max_bytes = int(params.get("max_bytes") or _DEFAULT_READ_MAX_BYTES)
+    try:
+        max_bytes = _int_param(params, "max_bytes", _DEFAULT_READ_MAX_BYTES)
+    except ValueError as err:
+        return None, ("invalid_params", str(err))
     resolved = _resolve_os_path(raw_path)
     if not os.path.exists(resolved):
         return None, ("not_found", "path does not exist: " + raw_path)
@@ -587,7 +605,10 @@ def _handle_edit_file(params):
     replace_all = bool(params.get("replace_all", False))
     expected_mtime = params.get("expected_mtime")
     expected_sha256 = params.get("expected_sha256")
-    max_bytes = int(params.get("max_bytes") or _DEFAULT_EDIT_MAX_BYTES)
+    try:
+        max_bytes = _int_param(params, "max_bytes", _DEFAULT_EDIT_MAX_BYTES)
+    except ValueError as err:
+        return None, ("invalid_params", str(err))
     resolved = _resolve_os_path(raw_path)
     if not os.path.exists(resolved):
         return None, ("not_found", "path does not exist: " + raw_path)
@@ -851,7 +872,10 @@ def _handle_grep(params):
     context = max(0, min(int(params.get("context") or 0), 20)) if mode == "content" else 0
     head_limit = int(params.get("head_limit") if params.get("head_limit") is not None else 200)
     offset = max(0, int(params.get("offset") or 0))
-    max_file_bytes = int(params.get("max_file_bytes") or _DEFAULT_READ_MAX_BYTES)
+    try:
+        max_file_bytes = _int_param(params, "max_file_bytes", _DEFAULT_READ_MAX_BYTES)
+    except ValueError as err:
+        return None, ("invalid_params", str(err))
     root_real = _resolve_os_path(raw_root)
     if not os.path.exists(root_real):
         return None, ("not_found", "root does not exist: " + raw_root)
@@ -955,7 +979,11 @@ def _run_bash_thread(rid, params):
         _send_err(rid, "not_a_directory", "cwd is not a directory: " + str(raw_cwd))
         return
     timeout = float(params.get("timeout") or 120.0)
-    max_stream_bytes = int(params.get("max_stream_bytes") or _DEFAULT_BASH_MAX_STREAM_BYTES)
+    try:
+        max_stream_bytes = _int_param(params, "max_stream_bytes", _DEFAULT_BASH_MAX_STREAM_BYTES)
+    except ValueError as err:
+        _send_err(rid, "invalid_params", str(err))
+        return
     shell = _STATE["shell"]
     if _IS_WINDOWS:
         argv = '"' + shell + '" /d /s /c "' + command + '"'

@@ -32,9 +32,8 @@ duplicating `tests/test_prove_forge_v5.py`, `tests/test_prove_permission.py`, or
   token estimates, valid JSON arguments, `KEPT_TOOLS` protection, and secret /
   symlink / traversal isolation.
 
-Note: Z3/TLA+ are not installed in `.venv`; every check states its exact method
-(pure-Python exhaustive bounded enumeration or Hypothesis property/stateful check)
-and bounds. Real bugs found on HEAD are isolated as `@pytest.mark.xfail(strict=True, ...)`.
+Every check states its exact verification method (pure-Python exhaustive bounded enumeration
+or Hypothesis property/stateful check) and bounds.
 """
 
 from __future__ import annotations
@@ -56,7 +55,9 @@ from hypothesis.stateful import RuleBasedStateMachine, initialize, invariant, ru
 from penna.config.modes import MODES
 from penna.context.compact import (
     KEPT_TOOLS,
+    _truncate_with_budget,
     clear_old_tool_outputs,
+    context_pointer,
     estimate_tokens,
     externalize_tool_call_inputs,
     progressive_hard_truncate,
@@ -71,6 +72,7 @@ from penna.tools.remote import (
     REMOTE_BOOTSTRAP_CMD,
     ConnectionState,
     RemoteConnectionError,
+    RemoteRpcError,
     RemoteWorkspace,
     SshPipeTransport,
     build_ssh_argv,
@@ -417,19 +419,12 @@ def test_a6_backend_workspace_cwd_and_home_fail_closed_disconnected() -> None:
     assert ws.git_root is None
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "Forge prove counterexample in src/penna/tools/remote/worker_src.py:480: "
-        "`max_bytes = int(params.get('max_bytes') or _DEFAULT_READ_MAX_BYTES)` treats max_bytes=0 "
-        "as falsy and silently substitutes 2 MiB instead of returning too_large=True"
-    ),
-)
-def test_a7_worker_read_file_max_bytes_zero_counterexample() -> None:
-    """A7 (Real loopback worker counterexample): read_file(max_bytes=0) on a non-empty file must return too_large=True."""
+def test_a7_worker_read_and_edit_max_bytes_zero_and_negative() -> None:
+    """A7 (Real loopback worker): max_bytes=0 enforces empty-only cap; negative limits return invalid_params."""
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         (root / "nonempty.txt").write_bytes(b"hello")
+        (root / "empty.txt").write_bytes(b"")
         loop = asyncio.new_event_loop()
         ws = RemoteWorkspace(
             RemoteTarget(host="loopback.test", requested_path=str(root)),
@@ -440,6 +435,25 @@ def test_a7_worker_read_file_max_bytes_zero_counterexample() -> None:
             res = loop.run_until_complete(ws.read_file("nonempty.txt", max_bytes=0))
             assert res.too_large is True
             assert res.data is None
+
+            empty = loop.run_until_complete(ws.read_file("empty.txt", max_bytes=0))
+            assert empty.too_large is False
+            assert empty.data == b""
+
+            with pytest.raises(RemoteRpcError) as edit_err:
+                loop.run_until_complete(ws.edit_file("nonempty.txt", "hello", "world", max_bytes=0))
+            assert edit_err.value.code == "too_large"
+            assert (root / "nonempty.txt").read_bytes() == b"hello"
+
+            for method, extra in (
+                ("read_file", {"path": "nonempty.txt", "max_bytes": -1}),
+                ("edit_file", {"path": "nonempty.txt", "old_string": "h", "new_string": "H", "max_bytes": -1}),
+                ("grep", {"pattern": "hello", "max_file_bytes": -1}),
+                ("bash", {"command": "echo hi", "max_stream_bytes": -1}),
+            ):
+                with pytest.raises(RemoteRpcError) as neg_err:
+                    loop.run_until_complete(ws.transport.request(method, extra))
+                assert neg_err.value.code == "invalid_params"
         finally:
             loop.run_until_complete(ws.aclose())
             loop.close()
@@ -534,9 +548,6 @@ def test_b2_paths_conflict_symmetry_and_normalize_consistency_exhaustive() -> No
     """B2 (Exhaustive bounded check over 14 paths = 196 pairs): irreflexive, symmetric, norm-consistent."""
     for p in _CONFLICT_UNIVERSE:
         assert _paths_conflict(p, p) is False
-        # Skip SCP form 'devbox://' tracked by xfail test_b7_parse_scp_target_double_slash_path_counterexample
-        if p == "//":
-            continue
         t = parse_ssh_target(f"devbox:{p}", workdir_override=p)
         assert t.requested_path == p
 
@@ -547,8 +558,6 @@ def test_b2_paths_conflict_symmetry_and_normalize_consistency_exhaustive() -> No
         if a.startswith("/") and b.startswith("/"):
             expected_conflict = normalize_remote_posix("/", a) != normalize_remote_posix("/", b)
             assert ab is expected_conflict, (a, b, ab, expected_conflict)
-        if a == "//":
-            continue
         if ab:
             with pytest.raises(ValueError, match="conflicting remote paths"):
                 parse_ssh_target(f"devbox:{a}", workdir_override=b)
@@ -653,45 +662,48 @@ def test_b4_build_ssh_argv_option_injection_impossible(
             parse_ssh_target(f"ssh://user@{evil}/srv/app")
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "Forge prove counterexample in src/penna/utils/remote.py:190: "
-        "_paths_conflict compares unnormalized relative strings directly, so "
-        "'rel/a' and 'rel/./a' (and '~/app' vs '~/sub/../app') falsely conflict"
-    ),
-)
 def test_b5_paths_conflict_unnormalized_tilde_relative_counterexample() -> None:
-    """B5 (Unit counterexample): '~/app' and '~/sub/../app' denote the same POSIX path and should not conflict."""
+    """B5: normalize tilde and relative paths within their own kind before comparing conflicts."""
     assert _paths_conflict("~/app", "~/sub/../app") is False
+    assert _paths_conflict("~", "~/") is False
+    assert _paths_conflict("~", "~/./") is False
+    assert _paths_conflict("rel/a", "rel/./a") is False
+    assert _paths_conflict("rel/a", "rel/sub/../a") is False
+    assert _paths_conflict("~/../a", "~/a") is True
+    assert _paths_conflict("~/app", "app") is True
+    assert _paths_conflict("~", "/") is True
+    assert _paths_conflict("rel/a", "/rel/a") is True
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "Forge prove counterexample in src/penna/utils/remote.py:19: "
-        "`_INVALID_USER_CHARS` omits `@`, so `_parse_scp_target` lets `a@b@host:/srv/app` "
-        "parse with `user='a@b'` instead of rejecting malformed authority"
-    ),
-)
 def test_b6_parse_scp_target_accepts_at_sign_in_user_counterexample() -> None:
-    """B6 (Unit counterexample): `_INVALID_USER_CHARS` omits `@`, allowing `a@b@host:/srv/app`."""
-    with pytest.raises(ValueError):
-        parse_ssh_target("a@b@host:/srv/app")
+    """B6: reject `@` inside SSH user for both SCP and ssh:// targets."""
+    for bad in ("a@b@host:/srv/app", "ssh://a@b@host/srv/app"):
+        with pytest.raises(ValueError):
+            parse_ssh_target(bad)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "Forge prove counterexample in src/penna/utils/remote.py:155: "
-        "`if '://' in raw:` rejects valid SCP path `devbox://` (and `devbox:/a://b`) as an unsupported URI scheme"
-    ),
-)
 def test_b7_parse_scp_target_double_slash_path_counterexample() -> None:
-    """B7 (Unit counterexample): SCP target `devbox://` has host `devbox` and POSIX path `//`."""
+    """B7: allow valid SCP paths containing `://` while rejecting unsupported URI schemes."""
     target = parse_ssh_target("devbox://")
     assert target.host == "devbox"
     assert target.requested_path == "//"
+
+    colon_path = parse_ssh_target("devbox:/a://b")
+    assert colon_path.host == "devbox"
+    assert colon_path.requested_path == "/a://b"
+
+    user_target = parse_ssh_target("alice@devbox://")
+    assert (user_target.user, user_target.host, user_target.requested_path) == ("alice", "devbox", "//")
+
+    ipv6_target = parse_ssh_target("[::1]://")
+    assert (ipv6_target.host, ipv6_target.requested_path) == ("::1", "//")
+
+    for bad in ("http://devbox/srv/app", "ftp://host/path", "file:///tmp", " devbox", "devbox ", "ssh://devbox ", "[::1] "):
+        with pytest.raises(ValueError):
+            parse_ssh_target(bad)
+
+    assert parse_ssh_target("ssh://devbox/srv/trail ").requested_path == "/srv/trail "
+    assert parse_ssh_target("devbox:/srv/trail ").requested_path == "/srv/trail "
 
 
 _RULE_POOL_READ = ("Read", "Read(src/**)", "Read(src/app.py)", "Read(./**)", "Read(//etc/**)")
@@ -1242,17 +1254,8 @@ def test_d3_progressive_hard_truncate_protects_summary_header() -> None:
     assert estimate_tokens(out1) <= estimate_tokens(msgs)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "Forge prove counterexample in src/penna/context/compact.py:2191: "
-        "`_truncate_with_budget` appends `<context-pointer>` after slicing to (head=80, tail=60), "
-        "leaving content > head+tail+60; a second pass slices the prior `<context-pointer>` tag "
-        "in half and appends a duplicate `<context-pointer>`"
-    ),
-)
 def test_d4_progressive_hard_truncate_idempotence_counterexample() -> None:
-    """D4 (Real counterexample): progressive_hard_truncate is not idempotent with session_path pointer."""
+    """D4: progressive_hard_truncate is idempotent and tightening preserves a single intact context-pointer."""
     header = "<conversation-summary>\nCritical invariant state\n</conversation-summary>"
     msgs: list[dict[str, object]] = [
         {"role": "user", "content": header},
@@ -1283,3 +1286,20 @@ def test_d4_progressive_hard_truncate_idempotence_counterexample() -> None:
     )
     assert changed2 == 0
     assert out2 == out1
+
+    ptr = context_pointer("session.jsonl", kind="conversation_history")
+    pass1 = _truncate_with_budget("alpha " * 300, 600, 300, "", pointer=ptr)
+    assert pass1.count("<context-pointer") == 1
+    assert pass1.count("</context-pointer>") == 1
+    pass2 = _truncate_with_budget(pass1, 80, 60, "", pointer=ptr)
+    assert pass2.count("<context-pointer") == 1
+    assert pass2.count("</context-pointer>") == 1
+    assert pass2.endswith(ptr)
+    pass3 = _truncate_with_budget(pass2, 80, 60, "", pointer=ptr)
+    assert pass3 == pass2
+
+    mid_err = "x" * 400 + "\nError: " + ("detail " * 25) + "\n" + "y" * 400
+    err_pass1 = _truncate_with_budget(mid_err, 80, 60, "", pointer=ptr)
+    assert err_pass1.count("[error summary:") == 1
+    assert err_pass1.count("<context-pointer") == 1
+    assert _truncate_with_budget(err_pass1, 80, 60, "", pointer=ptr) == err_pass1

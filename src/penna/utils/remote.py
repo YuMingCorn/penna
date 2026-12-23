@@ -16,7 +16,7 @@ _REMOTE_ENV_TEMPLATE_NAMES: frozenset[str] = frozenset({
 
 _INVALID_HOST_CHARS: frozenset[str] = frozenset("/\\:@[]?#")
 _INVALID_IPV6_CHARS: frozenset[str] = frozenset("/\\@[]?#")
-_INVALID_USER_CHARS: frozenset[str] = frozenset("/\\:?#")
+_INVALID_USER_CHARS: frozenset[str] = frozenset("/\\:?#@")
 
 __all__ = [
     "SSH_URI_SCHEME",
@@ -150,8 +150,18 @@ def _parse_ssh_uri(raw: str) -> tuple[str, str | None, int | None, str | None]:
     return host, user, port, requested_path
 
 
+def _has_uri_scheme(raw: str) -> bool:
+    idx = raw.find("://")
+    if idx <= 0 or idx + 3 >= len(raw):
+        return False
+    prefix = raw[:idx]
+    if not (prefix[0].isascii() and prefix[0].isalpha()):
+        return False
+    return all(ch.isascii() and (ch.isalnum() or ch in "+-.") for ch in prefix[1:])
+
+
 def _parse_scp_target(raw: str) -> tuple[str, str | None, str | None]:
-    if "://" in raw:
+    if _has_uri_scheme(raw):
         raise ValueError(f"unsupported URI scheme in SSH target: {raw!r}")
 
     user: str | None = None
@@ -187,12 +197,19 @@ def _parse_scp_target(raw: str) -> tuple[str, str | None, str | None]:
     return host, user, requested_path
 
 
+def _normalize_conflict_key(path: str) -> tuple[str, str]:
+    if path.startswith("/"):
+        return ("abs", _normalize_abs_posix(path))
+    if path == "~" or path.startswith("~/"):
+        rest = "" if path == "~" else path[2:].lstrip("/")
+        return ("tilde", posixpath.normpath(rest) if rest else ".")
+    return ("rel", posixpath.normpath(path))
+
+
 def _paths_conflict(existing: str, override: str) -> bool:
     if existing == override:
         return False
-    if existing.startswith("/") and override.startswith("/"):
-        return _normalize_abs_posix(existing) != _normalize_abs_posix(override)
-    return True
+    return _normalize_conflict_key(existing) != _normalize_conflict_key(override)
 
 
 @dataclass(frozen=True, slots=True)
@@ -266,8 +283,8 @@ def validate_remote_posix_input(path: str) -> str | None:
 
 def parse_ssh_target(raw: str, *, workdir_override: str | None = None) -> RemoteTarget:
     """Parse an SSH target string (`[user@]host[:path]` or `ssh://...`) into a RemoteTarget."""
-    if not raw or raw != raw.strip():
-        raise ValueError("SSH target must not be empty or have leading/trailing whitespace")
+    if not raw or raw[0].isspace():
+        raise ValueError("SSH target must not be empty or have leading whitespace")
     if _has_control_chars(raw):
         raise ValueError("SSH target must not contain control characters or NUL bytes")
 
