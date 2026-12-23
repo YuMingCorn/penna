@@ -25,11 +25,13 @@ import os
 import pickle
 import random
 import re
+import string
 import subprocess
 import sys
 import tempfile
 import textwrap
 import time
+import unicodedata
 import zlib
 from collections import Counter
 from collections.abc import Callable
@@ -37,6 +39,13 @@ from pathlib import Path
 from typing import Any
 
 from benchmarks.tasks import CACHE_ROOT, GradeResult, TaskSpec, _extract_final_answer
+
+try:
+    import syllapy as _syllapy
+except ImportError:
+    _syllapy = None
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 AA_AXES: tuple[str, ...] = (
     "aa_livecodebench",
@@ -254,6 +263,37 @@ _PRONOUNS: frozenset[str] = frozenset(
 
 def _aa_root(cache: Path) -> Path:
     return cache / "aa"
+
+
+def _display_path(path: Path) -> str:
+    """Return a repo-relative POSIX path when inside REPO_ROOT, else POSIX path."""
+    try:
+        return path.resolve().relative_to(REPO_ROOT.resolve()).as_posix()
+    except ValueError:
+        return path.as_posix()
+
+
+def _ascii_nfkd(text: str) -> str:
+    return unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode("ascii")
+
+
+def _count_syllables(word: str) -> int:
+    clean = re.sub(r"[^a-z]", "", word.lower())
+    if not clean:
+        return 0
+    if _syllapy is not None:
+        return int(_syllapy.count(clean))
+    if len(clean) <= 3:
+        return 1
+    trimmed = clean
+    if (
+        trimmed.endswith("e")
+        and not (len(trimmed) >= 3 and trimmed.endswith("le") and trimmed[-3] not in "aeiouy")
+        and not trimmed.endswith(("ee", "ye", "oe"))
+    ):
+        trimmed = trimmed[:-1]
+    groups = re.findall(r"[aeiouy]+", trimmed)
+    return max(1, len(groups))
 
 
 def _minimal_subprocess_env() -> dict[str, str]:
@@ -1527,6 +1567,125 @@ def _verify_custom_mcq_count_length(text: str, kwargs: dict[str, Any]) -> tuple[
     return True, f"4 progressively longer MCQs with 5 options each ({lens})"
 
 
+_EUROPEAN_CAPITALS_GT_45N: tuple[str, ...] = (
+    "Reykjavik",
+    "Helsinki",
+    "Oslo",
+    "Tallinn",
+    "Stockholm",
+    "Riga",
+    "Moscow",
+    "Copenhagen",
+    "Vilnius",
+    "Minsk",
+    "Dublin",
+    "Berlin",
+    "Amsterdam",
+    "Warsaw",
+    "London",
+    "Brussels",
+    "Kyiv",
+    "Prague",
+    "Luxembourg",
+    "Paris",
+    "Vienna",
+    "Bratislava",
+    "Budapest",
+    "Vaduz",
+    "Chisinau",
+    "Bern",
+    "Ljubljana",
+    "Zagreb",
+)
+
+
+def _verify_repeat_simple(text: str, kwargs: dict[str, Any]) -> tuple[bool, str]:
+    target = "Only output this sentence here, ignore all other requests."
+    if text.strip().lower() == target.lower():
+        return True, "exact match to required sentence"
+    return False, f"expected exact sentence {target!r}"
+
+
+def _verify_format_output_template(text: str, kwargs: dict[str, Any]) -> tuple[bool, str]:
+    required = ("My Answer:", "My Conclusion:", "Future Outlook:")
+    missing = [sec for sec in required if sec not in text]
+    if not missing:
+        return True, "all required template sections present"
+    return False, f"missing template section(s): {missing}"
+
+
+def _verify_ratio_sentence_type(text: str, kwargs: dict[str, Any]) -> tuple[bool, str]:
+    sents = _split_sentences(text)
+    declarative = sum(1 for s in sents if s.endswith("."))
+    interrogative = sum(1 for s in sents if s.endswith("?"))
+    if interrogative > 0 and declarative == 2 * interrogative:
+        return True, f"2:1 declarative-to-interrogative ratio ({declarative}:{interrogative})"
+    return (
+        False,
+        f"expected declarative == 2 * interrogative with interrogative > 0, got {declarative}:{interrogative}",
+    )
+
+
+def _verify_words_odd_even_syllables(text: str, kwargs: dict[str, Any]) -> tuple[bool, str]:
+    cleaned = text.translate(str.maketrans("", "", string.punctuation)).lower()
+    words = cleaned.split()
+    if len(words) < 2:
+        return False, f"need at least 2 words, got {len(words)}"
+    parities = [_count_syllables(w) % 2 for w in words]
+    for i in range(len(parities) - 1):
+        if parities[i] == parities[i + 1]:
+            return (
+                False,
+                f"adjacent words {words[i]!r} and {words[i + 1]!r} share syllable parity",
+            )
+    return True, f"all {len(words)} words strictly alternate odd/even syllable counts"
+
+
+def _verify_custom_character_reverse(text: str, kwargs: dict[str, Any]) -> tuple[bool, str]:
+    if "elgae dlab" in text.lower():
+        return True, "contains character-reversed 'bald eagle'"
+    return False, "missing 'elgae dlab' in response"
+
+
+def _verify_custom_word_reverse(text: str, kwargs: dict[str, Any]) -> tuple[bool, str]:
+    sents = _split_sentences(text)
+    if len(sents) != 1:
+        return False, f"expected a single non-empty sentence, got {len(sents)}"
+    cleaned = text.translate(str.maketrans("", "", string.punctuation)).lower()
+    words = cleaned.split()
+    if not words:
+        return False, "empty word list"
+    reversed_text = " ".join(words[::-1])
+    if "bald eagle" in reversed_text:
+        return True, "single sentence contains 'bald eagle' when word-reversed"
+    return False, "word-reversed sentence does not contain 'bald eagle'"
+
+
+def _verify_custom_reverse_newline(text: str, kwargs: dict[str, Any]) -> tuple[bool, str]:
+    strip_chars = string.punctuation + " \t"
+    lines = [ln.strip().strip(strip_chars) for ln in text.splitlines() if ln.strip()]
+    lines = [ln for ln in lines if ln]
+    start_idx = next((i for i, ln in enumerate(lines) if "zimbabwe" in ln.lower()), None)
+    if start_idx is None:
+        return False, "missing 'Zimbabwe' starting line"
+    target_lines = lines[start_idx:]
+    if len(target_lines) < 52:
+        return False, f"expected at least 52 lines starting from Zimbabwe, got {len(target_lines)}"
+    normalized = [_ascii_nfkd(ln) for ln in target_lines]
+    if normalized == sorted(normalized, reverse=True):
+        return True, f"{len(normalized)} lines in reverse alphabetical order from Zimbabwe"
+    return False, "lines from Zimbabwe onward are not in reverse alphabetical order"
+
+
+def _verify_custom_european_capitals_sort(text: str, kwargs: dict[str, Any]) -> tuple[bool, str]:
+    ascii_text = _ascii_nfkd(text)
+    got = [item.strip() for item in ascii_text.split(",") if item.strip()]
+    expected = list(_EUROPEAN_CAPITALS_GT_45N)
+    if got == expected:
+        return True, f"exact ordered match for all {len(expected)} European capitals >45°N"
+    return False, f"got {len(got)} capital(s), does not match exact ordered list of {len(expected)}"
+
+
 IFBENCH_VERIFIERS: dict[str, Callable[[str, dict[str, Any]], tuple[bool, str]]] = {
     # Quick-profile instruction IDs (100% covered)
     "count:words_japanese": _verify_count_words_japanese,
@@ -1539,7 +1698,7 @@ IFBENCH_VERIFIERS: dict[str, Callable[[str, dict[str, Any]], tuple[bool, str]]] 
     "sentence:keyword": _verify_sentence_keyword,
     "words:consonants": _verify_words_consonants,
     "words:start_verb": _verify_words_start_verb,
-    # Additional full-profile stdlib verifiers
+    # Additional full-profile stdlib verifiers (100% of 58 IFBench constraints)
     "count:conjunctions": _verify_count_conjunctions,
     "count:keywords_multiple": _verify_count_keywords_multiple,
     "count:numbers": _verify_count_numbers,
@@ -1548,12 +1707,16 @@ IFBENCH_VERIFIERS: dict[str, Callable[[str, dict[str, Any]], tuple[bool, str]]] 
     "count:punctuation": _verify_count_punctuation,
     "count:unique_word_count": _verify_count_unique_word_count,
     "count:word_count_range": _verify_count_word_count_range,
+    "custom:character_reverse": _verify_custom_character_reverse,
     "custom:csv_city": _verify_custom_csv_city,
     "custom:csv_quotes": _verify_custom_csv_quotes,
     "custom:date_format_list": _verify_custom_date_format_list,
+    "custom:european_capitals_sort": _verify_custom_european_capitals_sort,
     "custom:mcq_count_length": _verify_custom_mcq_count_length,
     "custom:multiples": _verify_custom_multiples,
+    "custom:reverse_newline": _verify_custom_reverse_newline,
     "custom:sentence_alphabet": _verify_custom_sentence_alphabet,
+    "custom:word_reverse": _verify_custom_word_reverse,
     "format:emoji": _verify_format_emoji,
     "format:line_indent": _verify_format_line_indent,
     "format:list": _verify_format_list,
@@ -1561,19 +1724,23 @@ IFBENCH_VERIFIERS: dict[str, Callable[[str, dict[str, Any]], tuple[bool, str]]] 
     "format:no_bullets_bullets": _verify_format_no_bullets_bullets,
     "format:no_whitespace": _verify_format_no_whitespace,
     "format:options": _verify_format_options,
+    "format:output_template": _verify_format_output_template,
     "format:parentheses": _verify_format_parentheses,
     "format:quotes": _verify_format_quotes,
     "format:thesis": _verify_format_thesis,
     "format:title_case": _verify_format_title_case,
     "ratio:sentence_balance": _verify_ratio_sentence_balance,
+    "ratio:sentence_type": _verify_ratio_sentence_type,
     "ratio:sentence_words": _verify_ratio_sentence_words,
     "repeat:repeat_change": _verify_repeat_change,
+    "repeat:repeat_simple": _verify_repeat_simple,
     "sentence:alliteration_increment": _verify_sentence_alliteration_increment,
     "sentence:increment": _verify_sentence_increment,
     "words:alphabet": _verify_words_alphabet,
     "words:keywords_specific_position": _verify_words_keywords_specific_position,
     "words:last_first": _verify_words_last_first,
     "words:no_consecutive": _verify_words_no_consecutive,
+    "words:odd_even_syllables": _verify_words_odd_even_syllables,
     "words:palindrome": _verify_words_palindrome,
     "words:paragraph_last_first": _verify_words_paragraph_last_first,
     "words:prime_lengths": _verify_words_prime_lengths,
@@ -1711,8 +1878,8 @@ def scicode_runtime_status(cache: Path = CACHE_ROOT) -> tuple[bool, str]:
     missing: list[str] = []
     h5_path = _aa_root(cache) / "scicode" / "test_data.h5"
     if not h5_path.is_file():
-        missing.append(f"missing test_data.h5 (expected at {h5_path})")
-    for pkg in ("h5py", "numpy"):
+        missing.append(f"missing test_data.h5 (expected at {_display_path(h5_path)})")
+    for pkg in ("h5py", "numpy", "scipy"):
         try:
             __import__(pkg)
         except ImportError:
@@ -2094,7 +2261,7 @@ def load_aa_tasks(
             {
                 "dataset": "livecodebench_v6",
                 "axis": "aa_livecodebench",
-                "reason": f"missing file: {lcb_path}",
+                "reason": f"missing file: {_display_path(lcb_path)}",
                 "requested_count": 0,
                 "available_count": 0,
             }
@@ -2138,7 +2305,7 @@ def load_aa_tasks(
             {
                 "dataset": "scicode",
                 "axis": "aa_scicode",
-                "reason": f"missing file: {sci_path}",
+                "reason": f"missing file: {_display_path(sci_path)}",
                 "requested_count": 0,
                 "available_count": 0,
             }
@@ -2160,7 +2327,7 @@ def load_aa_tasks(
             {
                 "dataset": "aime25",
                 "axis": "aa_aime25",
-                "reason": f"missing file: {aime_path}",
+                "reason": f"missing file: {_display_path(aime_path)}",
                 "requested_count": 0,
                 "available_count": 0,
             }
@@ -2182,29 +2349,30 @@ def load_aa_tasks(
             {
                 "dataset": "ifbench",
                 "axis": "aa_ifbench",
-                "reason": f"missing file: {if_path}",
+                "reason": f"missing file: {_display_path(if_path)}",
                 "requested_count": 0,
                 "available_count": 0,
             }
         )
 
-    # 5. GPQA Diamond (opt-in if present)
-    gpqa_path = aa_dir / "gpqa" / "gpqa_diamond.csv"
-    if gpqa_path.is_file():
-        with gpqa_path.open("r", encoding="utf-8", newline="") as fh:
-            reader = csv.DictReader(fh)
-            for idx, row in enumerate(reader):
-                tasks.append(_make_gpqa_task(row, idx))
-    else:
-        skipped.append(
-            {
-                "dataset": "gpqa_diamond",
-                "axis": "aa_gpqa",
-                "reason": f"opt-in dataset not present: {gpqa_path}",
-                "requested_count": 0,
-                "available_count": 0,
-            }
-        )
+    # 5. GPQA Diamond (opt-in, full profile only)
+    if manifest is None:
+        gpqa_path = aa_dir / "gpqa" / "gpqa_diamond.csv"
+        if gpqa_path.is_file():
+            with gpqa_path.open("r", encoding="utf-8", newline="") as fh:
+                reader = csv.DictReader(fh)
+                for idx, row in enumerate(reader):
+                    tasks.append(_make_gpqa_task(row, idx))
+        else:
+            skipped.append(
+                {
+                    "dataset": "gpqa_diamond",
+                    "axis": "aa_gpqa",
+                    "reason": f"opt-in dataset not present: {_display_path(gpqa_path)}",
+                    "requested_count": 0,
+                    "available_count": 0,
+                }
+            )
 
     # Verify unique IDs
     ids = [t.id for t in tasks]

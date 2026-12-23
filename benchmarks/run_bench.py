@@ -16,16 +16,23 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
+import hashlib
+import io
 import json
 import math
+import platform
 import statistics
 import subprocess
 import sys
+import tarfile
 import tempfile
+import threading
 import time
 from collections import Counter, defaultdict
+from dataclasses import dataclass, fields
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 # Support both `python benchmarks/run_bench.py` and `python -m benchmarks.run_bench`
@@ -39,22 +46,314 @@ from benchmarks.aa_tasks import (  # noqa: E402
     _lcb_read_row,
     load_aa_tasks,
 )
-from benchmarks.render_charts import render_chart_svg
+from benchmarks.render_charts import render_chart_svg  # noqa: E402
 from benchmarks.runners import (  # noqa: E402
-    MCODE_CLI_JS,
-    MCODE_CMD,
     RUNNER_REGISTRY,
+    BenchmarkRunner,
     PennaRunner,
     RunMetrics,
     build_runner,
     parse_mcode_telemetry,
     parse_penna_telemetry,
+    probe_endpoint,
+    resolve_mcode_launch,
 )
-from benchmarks.tasks import AXES, CACHE_ROOT, TaskSpec, load_tasks  # noqa: E402
+from benchmarks.tasks import AXES, CACHE_ROOT, GradeResult, TaskSpec, load_tasks  # noqa: E402
 
 RESULTS_ROOT = Path(__file__).resolve().parent / "results"
 ALL_VALID_AXES: tuple[str, ...] = tuple(dict.fromkeys((*AXES, *AA_AXES)))
 _FORBIDDEN_SANDBOX_NAMES = ("private", "hidden", "expected", "grader")
+BUNDLE_VERSION = 1
+TOP_LEVEL_RESULT_FILES: tuple[str, ...] = (
+    "run_meta.json",
+    "results.json",
+    "summary.json",
+    "scorecard.md",
+    "chart.svg",
+)
+_RUN_METRICS_FIELDS: frozenset[str] = frozenset(f.name for f in fields(RunMetrics))
+_REQUIRED_RUN_METRICS_KEYS: frozenset[str] = frozenset({
+    "harness",
+    "task_id",
+    "passed",
+    "grade_reason",
+    "elapsed_s",
+    "rc",
+    "timed_out",
+    "turns",
+    "prompt_tokens",
+    "cached_tokens",
+    "completion_tokens",
+    "kv_cache_hit_pct",
+    "tool_calls",
+    "tool_errors",
+    "loop_aborted",
+    "sampling_params",
+    "final_text",
+    "raw_events_path",
+    "stderr_tail",
+})
+
+
+@dataclass(frozen=True)
+class BundleFileEntry:
+    path: str
+    bytes: int
+    sha256: str
+
+
+@dataclass(frozen=True)
+class BundleManifest:
+    bundle_version: int
+    run_name: str
+    created_utc: str
+    include_raw: bool
+    files: tuple[BundleFileEntry, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "bundle_version": self.bundle_version,
+            "run_name": self.run_name,
+            "created_utc": self.created_utc,
+            "include_raw": self.include_raw,
+            "files": [
+                {"path": entry.path, "bytes": entry.bytes, "sha256": entry.sha256}
+                for entry in self.files
+            ],
+        }
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".part")
+    try:
+        tmp.write_text(content, encoding="utf-8")
+        tmp.replace(path)
+    except Exception:
+        if tmp.exists():
+            tmp.unlink()
+        raise
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _load_completed_task(
+    per_task_path: Path,
+    *,
+    expected_harness: str,
+    expected_task_id: str,
+) -> RunMetrics | None:
+    """Parse a per-task JSON checkpoint into RunMetrics, returning None if missing or corrupt."""
+    if not per_task_path.is_file():
+        return None
+    try:
+        raw = json.loads(per_task_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    if not _REQUIRED_RUN_METRICS_KEYS.issubset(raw.keys()):
+        return None
+    if raw.get("harness") != expected_harness or raw.get("task_id") != expected_task_id:
+        return None
+    if not isinstance(raw.get("passed"), bool) or not isinstance(raw.get("sampling_params"), dict):
+        return None
+    filtered = {k: v for k, v in raw.items() if k in _RUN_METRICS_FIELDS}
+    try:
+        return RunMetrics(**filtered)
+    except (TypeError, ValueError):
+        return None
+
+
+def _validate_safe_rel_path(raw_name: str) -> str:
+    """Validate that an archive member or manifest path is strictly relative and free of traversal."""
+    if not raw_name or "\x00" in raw_name:
+        raise ValueError(f"Unsafe archive path: {raw_name!r}")
+    normalized = raw_name.replace("\\", "/")
+    if normalized.startswith("/") or PurePosixPath(normalized).is_absolute() or PureWindowsPath(raw_name).is_absolute():
+        raise ValueError(f"Absolute archive path rejected: {raw_name!r}")
+    parts = [p for p in normalized.split("/") if p not in ("", ".")]
+    if not parts:
+        raise ValueError(f"Empty archive path rejected: {raw_name!r}")
+    if any(p == ".." or ":" in p for p in parts):
+        raise ValueError(f"Path traversal rejected: {raw_name!r}")
+    return "/".join(parts)
+
+
+def pack_results_bundle(
+    results_dir: Path,
+    *,
+    bundle_out: Path | None = None,
+    include_raw: bool = False,
+) -> Path:
+    """Pack a benchmark results directory into a portable .tar.gz bundle with SHA-256 manifest."""
+    src_dir = results_dir.resolve()
+    if not src_dir.is_dir():
+        raise FileNotFoundError(f"Results directory not found: {results_dir}")
+
+    collected: list[tuple[str, Path]] = []
+    for name in TOP_LEVEL_RESULT_FILES:
+        fp = src_dir / name
+        if fp.is_file():
+            collected.append((name, fp))
+    if not collected:
+        raise FileNotFoundError(f"No benchmark result files found in {results_dir}")
+
+    if include_raw:
+        raw_root = src_dir / "raw"
+        if raw_root.is_dir():
+            for fp in sorted(p for p in raw_root.rglob("*") if p.is_file() and not p.name.endswith(".part")):
+                rel = fp.relative_to(src_dir).as_posix()
+                collected.append((rel, fp))
+
+    entries: list[BundleFileEntry] = []
+    for rel, fp in collected:
+        entries.append(
+            BundleFileEntry(
+                path=_validate_safe_rel_path(rel),
+                bytes=fp.stat().st_size,
+                sha256=_sha256_file(fp),
+            )
+        )
+
+    manifest = BundleManifest(
+        bundle_version=BUNDLE_VERSION,
+        run_name=src_dir.name,
+        created_utc=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"),
+        include_raw=include_raw,
+        files=tuple(entries),
+    )
+    manifest_bytes = (json.dumps(manifest.to_dict(), indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+
+    out_path = bundle_out if bundle_out is not None else (src_dir.parent / f"{src_dir.name}.tar.gz")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = out_path.with_name(out_path.name + ".part")
+    try:
+        with tarfile.open(tmp_path, mode="w:gz") as tf:
+            info = tarfile.TarInfo(name="bundle_manifest.json")
+            info.size = len(manifest_bytes)
+            info.mtime = int(time.time())
+            tf.addfile(info, io.BytesIO(manifest_bytes))
+            for rel, fp in collected:
+                tf.add(fp, arcname=rel, recursive=False)
+        tmp_path.replace(out_path)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink()
+        raise
+
+    size_mb = out_path.stat().st_size / (1024 * 1024)
+    print(f"Bundle written to: {out_path} ({size_mb:.2f} MB, {len(entries)} files, include_raw={include_raw})")
+    return out_path
+
+
+def unpack_results_bundle(
+    bundle_path: Path,
+    *,
+    dest_dir: Path | None = None,
+) -> Path:
+    """Validate, extract, and SHA-256 verify a portable .tar.gz benchmark bundle."""
+    archive = bundle_path.resolve()
+    if not archive.is_file():
+        raise FileNotFoundError(f"Bundle archive not found: {bundle_path}")
+
+    with tarfile.open(archive, mode="r:gz") as tf:
+        members = tf.getmembers()
+        safe_files: list[tuple[str, tarfile.TarInfo]] = []
+        manifest_member: tarfile.TarInfo | None = None
+
+        for member in members:
+            if member.issym() or member.islnk():
+                raise ValueError(f"Symlink/hardlink member rejected in bundle: {member.name!r}")
+            if not (member.isfile() or member.isdir()):
+                raise ValueError(f"Unsupported archive member type rejected: {member.name!r}")
+            rel = _validate_safe_rel_path(member.name)
+            if member.isfile():
+                safe_files.append((rel, member))
+                if rel == "bundle_manifest.json":
+                    manifest_member = member
+
+        if manifest_member is None:
+            raise ValueError("Bundle is missing bundle_manifest.json")
+
+        manifest_fh = tf.extractfile(manifest_member)
+        if manifest_fh is None:
+            raise ValueError("Could not read bundle_manifest.json from archive")
+        try:
+            manifest_data = json.loads(manifest_fh.read().decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise ValueError(f"Invalid bundle_manifest.json: {exc}") from exc
+
+        if not isinstance(manifest_data, dict) or manifest_data.get("bundle_version") != BUNDLE_VERSION:
+            raise ValueError(f"Unsupported bundle_version: {manifest_data.get('bundle_version') if isinstance(manifest_data, dict) else None}")
+
+        run_name = str(manifest_data.get("run_name") or "").strip()
+        validated_run_name = _validate_safe_rel_path(run_name)
+        if "/" in validated_run_name:
+            raise ValueError(f"Invalid run_name in bundle manifest: {run_name!r}")
+
+        manifest_files = manifest_data.get("files")
+        if not isinstance(manifest_files, list):
+            raise ValueError("bundle_manifest.json missing 'files' list")
+
+        expected_entries: list[BundleFileEntry] = []
+        for item in manifest_files:
+            if not isinstance(item, dict):
+                raise ValueError("Invalid file entry in bundle_manifest.json")
+            rel = _validate_safe_rel_path(str(item.get("path") or ""))
+            expected_entries.append(
+                BundleFileEntry(
+                    path=rel,
+                    bytes=int(item["bytes"]),
+                    sha256=str(item["sha256"]),
+                )
+            )
+
+        target_dir = (dest_dir if dest_dir is not None else (RESULTS_ROOT / validated_run_name)).resolve()
+        target_dir.mkdir(parents=True, exist_ok=True)
+
+        for rel, member in safe_files:
+            dest_file = (target_dir / rel).resolve()
+            try:
+                dest_file.relative_to(target_dir)
+            except ValueError as exc:
+                raise ValueError(f"Extracted path escapes destination: {rel!r}") from exc
+            dest_file.parent.mkdir(parents=True, exist_ok=True)
+            src_fh = tf.extractfile(member)
+            if src_fh is None:
+                raise ValueError(f"Could not extract member: {rel!r}")
+            with src_fh, dest_file.open("wb") as out_fh:
+                while True:
+                    chunk = src_fh.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    out_fh.write(chunk)
+
+    for entry in expected_entries:
+        fp = target_dir / entry.path
+        if not fp.is_file():
+            raise ValueError(f"Bundle missing declared file after unpack: {entry.path}")
+        actual_size = fp.stat().st_size
+        if actual_size != entry.bytes:
+            raise ValueError(f"Size mismatch for {entry.path}: expected {entry.bytes}, got {actual_size}")
+        actual_sha = _sha256_file(fp)
+        if actual_sha.lower() != entry.sha256.lower():
+            raise ValueError(f"SHA-256 mismatch for {entry.path}: expected {entry.sha256}, got {actual_sha}")
+
+    print(f"Unpacked bundle to: {target_dir} ({len(expected_entries)} verified files)")
+    scorecard = target_dir / "scorecard.md"
+    chart = target_dir / "chart.svg"
+    if scorecard.is_file():
+        print(f"Scorecard: {scorecard}")
+    if chart.is_file():
+        print(f"Chart:     {chart}")
+    return target_dir
 
 
 def _git_head_sha() -> str:
@@ -313,8 +612,9 @@ def run_dry_run(
             )
 
     if "mcode" in harnesses:
-        mcode_ok = MCODE_CLI_JS.is_file() or MCODE_CMD.is_file()
-        print(f"[dry-run] mcode binary check: {'OK' if mcode_ok else 'MISSING'} ({MCODE_CLI_JS})")
+        mcode_cmd, mcode_display = resolve_mcode_launch()
+        mcode_ok = mcode_cmd is not None
+        print(f"[dry-run] mcode binary check: {'OK' if mcode_ok else 'MISSING'} ({mcode_display})")
         if not mcode_ok:
             return 1
 
@@ -644,10 +944,12 @@ def render_scorecard(
         lines.append(f"- **Profile**: `{profile}`")
     if tier is not None:
         lines.append(f"- **Tier**: `{tier}`")
+    workers = int(meta.get("workers") or 1)
+    worker_note = "sequential" if workers == 1 else f"{workers} concurrent workers/harness"
     lines.extend([
         f"- **Model**: `{meta['model']}` @ `{meta['base_url']}`",
         f"- **Locked Sampling Params**: `{sampling_str}`",
-        f"- **Timeout**: `{meta['timeout_s']}s` (strictly sequential 1-slot execution)",
+        f"- **Timeout**: `{meta['timeout_s']}s` | **Workers**: `{workers}` ({worker_note})",
         f"- **web_disabled**: `{web_disabled}`",
         f"- **Harnesses**: `{', '.join(harnesses)}`",
         f"- **Skipped Datasets**: {skipped_str}",
@@ -760,8 +1062,167 @@ def render_scorecard(
 
 
 # ---------------------------------------------------------------------------
-# Main Sequential Live Benchmark Execution
+# Report Generation & Live Benchmark Execution
 # ---------------------------------------------------------------------------
+
+def _write_reports(
+    out_dir: Path,
+    *,
+    meta: dict[str, Any],
+    tasks: list[TaskSpec],
+    harnesses: list[str],
+    results: list[RunMetrics],
+) -> dict[str, Any]:
+    """Atomically write results.json, summary.json, scorecard.md, and chart.svg."""
+    _atomic_write_text(
+        out_dir / "results.json",
+        json.dumps([r.to_dict() for r in results], indent=2, ensure_ascii=False) + "\n",
+    )
+    summary_obj = build_summary(meta=meta, tasks=tasks, harnesses=harnesses, results=results)
+    summary_path = out_dir / "summary.json"
+    _atomic_write_text(
+        summary_path,
+        json.dumps(summary_obj, indent=2, ensure_ascii=False) + "\n",
+    )
+    scorecard_md = render_scorecard(meta=meta, tasks=tasks, harnesses=harnesses, results=results)
+    scorecard_path = out_dir / "scorecard.md"
+    _atomic_write_text(scorecard_path, scorecard_md)
+    chart_path = out_dir / "chart.svg"
+    _atomic_write_text(chart_path, render_chart_svg(summary_obj))
+
+    print(f"\nScorecard written to: {scorecard_path}")
+    print(f"Summary written to:   {summary_path}")
+    print(f"Chart written to:     {chart_path}")
+    for h in harnesses:
+        s = summary_obj["harnesses"][h]
+        tps = s["tokens_per_solved_task"]
+        tps_str = f"{tps:,.1f}" if tps is not None else "N/A"
+        print(
+            f"  {h:<8s} Pass@1={s['pass_rate']} ({s['passed']}/{s['total']}) | "
+            f"prompt={s['prompt_tokens']:,} kv={s['kv_cache_hit_pct']:.1f}% | tok/solved={tps_str} | "
+            f"mean_lat={s['mean_latency_s']:.1f}s | timeouts={s['timeouts']} aborts={s['loop_aborts']}"
+        )
+    return summary_obj
+
+
+def rebuild_report(results_dir: Path) -> int:
+    """Regenerate results.json, summary.json, scorecard.md, and chart.svg from run_meta.json + raw/*.json."""
+    out_dir = results_dir.resolve()
+    meta_path = out_dir / "run_meta.json"
+    if not meta_path.is_file():
+        print(f"Error: run_meta.json not found in {out_dir}", file=sys.stderr)
+        return 1
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        print(f"Error: failed to read {meta_path}: {exc}", file=sys.stderr)
+        return 1
+    if not isinstance(meta, dict):
+        print(f"Error: invalid run_meta.json format in {out_dir}", file=sys.stderr)
+        return 1
+
+    harnesses = [str(h) for h in (meta.get("harnesses") or [])]
+    task_ids = [str(tid) for tid in (meta.get("task_ids") or [])]
+    raw_dir = out_dir / "raw"
+    if not harnesses or not raw_dir.is_dir():
+        print(f"Error: missing harnesses metadata or raw/ directory in {out_dir}", file=sys.stderr)
+        return 1
+
+    loaded_results: list[RunMetrics] = []
+    task_meta_map: dict[str, tuple[str, str]] = {}
+    for h in harnesses:
+        for tid in task_ids:
+            rec = _load_completed_task(
+                raw_dir / f"{h}__{tid}.json",
+                expected_harness=h,
+                expected_task_id=tid,
+            )
+            if rec is not None:
+                loaded_results.append(rec)
+                if tid not in task_meta_map:
+                    task_meta_map[tid] = (rec.axis, rec.source_dataset)
+
+    if not loaded_results:
+        print(f"Error: no valid completed task JSON checkpoints found in {raw_dir}", file=sys.stderr)
+        return 1
+
+    def _noop_prepare(sb: Path) -> None:
+        return None
+
+    def _noop_grade(sb: Path, text: str, evs: list[dict[str, Any]]) -> GradeResult:
+        return GradeResult(False, "stub")
+
+    stub_tasks = [
+        TaskSpec(
+            id=tid,
+            axis=task_meta_map.get(tid, ("", ""))[0],
+            source_dataset=task_meta_map.get(tid, ("", ""))[1],
+            prompt="",
+            prepare_sandbox=_noop_prepare,
+            grade=_noop_grade,
+        )
+        for tid in task_ids
+    ]
+    _write_reports(out_dir, meta=meta, tasks=stub_tasks, harnesses=harnesses, results=loaded_results)
+    return 0
+
+
+def _run_single_task(
+    runner: BenchmarkRunner,
+    task: TaskSpec,
+    *,
+    idx: int,
+    total: int,
+    raw_dir: Path,
+    sampling_params: dict[str, Any],
+    print_lock: threading.Lock,
+) -> RunMetrics:
+    with print_lock:
+        print(f"[{runner.name}] ({idx}/{total}) {task.id} ({task.axis}) ...", flush=True)
+    try:
+        metrics = runner.run_task(task, artifact_dir=raw_dir)
+    except Exception as exc:
+        metrics = RunMetrics(
+            harness=runner.name,
+            task_id=task.id,
+            axis=task.axis,
+            source_dataset=task.source_dataset,
+            passed=False,
+            grade_reason=f"runner_exception: {type(exc).__name__}: {exc}",
+            elapsed_s=0.0,
+            rc=-1,
+            timed_out=False,
+            turns=0,
+            prompt_tokens=0,
+            cached_tokens=0,
+            completion_tokens=0,
+            kv_cache_hit_pct=0.0,
+            tool_calls=0,
+            tool_errors=0,
+            loop_aborted=False,
+            sampling_params=dict(sampling_params),
+            final_text="",
+            raw_events_path="",
+            stderr_tail=repr(exc),
+            web_disabled=True,
+        )
+
+    per_task_path = raw_dir / f"{runner.name}__{task.id}.json"
+    _atomic_write_text(
+        per_task_path,
+        json.dumps(metrics.to_dict(), indent=2, ensure_ascii=False) + "\n",
+    )
+    verdict = "PASS" if metrics.passed else "FAIL"
+    with print_lock:
+        print(
+            f"  -> [{runner.name}] {task.id}: {verdict} | {metrics.elapsed_s:.1f}s | turns={metrics.turns} | "
+            f"tok={metrics.prompt_tokens:,}in/{metrics.cached_tokens:,}kv({metrics.kv_cache_hit_pct:.1f}%)/"
+            f"{metrics.completion_tokens:,}out | tools={metrics.tool_calls}(err={metrics.tool_errors}) | "
+            f"{metrics.grade_reason}",
+            flush=True,
+        )
+    return metrics
+
 
 def run_live(
     args: argparse.Namespace,
@@ -770,14 +1231,60 @@ def run_live(
     *,
     skipped_datasets: list[dict[str, Any]] | None = None,
 ) -> int:
+    workers = int(getattr(args, "workers", 1))
+    resume = bool(getattr(args, "resume", False))
+    skip_preflight = bool(getattr(args, "skip_preflight", False))
+    if workers < 1:
+        print(f"Error: --workers must be >= 1 (got {workers})", file=sys.stderr)
+        return 2
+    if resume and not args.results_dir:
+        print("Error: --resume requires --results-dir", file=sys.stderr)
+        return 2
+
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     out_dir = Path(args.results_dir) if args.results_dir else (RESULTS_ROOT / ts)
     raw_dir = out_dir / "raw"
     raw_dir.mkdir(parents=True, exist_ok=True)
 
+    results_by_pair: dict[tuple[str, str], RunMetrics] = {}
+    if resume:
+        for h in harnesses:
+            for task in tasks:
+                loaded = _load_completed_task(
+                    raw_dir / f"{h}__{task.id}.json",
+                    expected_harness=h,
+                    expected_task_id=task.id,
+                )
+                if loaded is not None:
+                    results_by_pair[(h, task.id)] = loaded
+
+    pending_pairs = [(h, t) for h in harnesses for t in tasks if (h, t.id) not in results_by_pair]
+    if pending_pairs and not skip_preflight:
+        ok, diag = probe_endpoint(args.base_url, args.model, args.api_key)
+        if not ok:
+            print(f"Error: endpoint preflight failed: {diag}", file=sys.stderr)
+            return 1
+        print(f"[preflight] OK: {diag}", flush=True)
+    elif resume and not pending_pairs:
+        print(
+            f"[resume] All {len(results_by_pair)}/{len(harnesses) * len(tasks)} task(s) already completed; "
+            "rebuilding reports without endpoint calls.",
+            flush=True,
+        )
+
+    existing_ts = ts
+    meta_path = out_dir / "run_meta.json"
+    if resume and meta_path.is_file():
+        try:
+            prev_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            if isinstance(prev_meta, dict) and prev_meta.get("timestamp_utc"):
+                existing_ts = str(prev_meta["timestamp_utc"])
+        except (OSError, ValueError):
+            pass
+
     sampling_params = _build_sampling_params(args)
     meta = {
-        "timestamp_utc": ts,
+        "timestamp_utc": existing_ts,
         "git_sha": _git_head_sha(),
         "track": args.track,
         "tier": args.tier if args.track in ("workspace", "all") else None,
@@ -786,6 +1293,9 @@ def run_live(
         "base_url": args.base_url,
         "model": args.model,
         "timeout_s": args.timeout,
+        "workers": workers,
+        "host_platform": sys.platform,
+        "python_version": platform.python_version(),
         "sampling_params": sampling_params,
         "web_disabled": True,
         "skipped_datasets": skipped_datasets or [],
@@ -795,9 +1305,9 @@ def run_live(
         "mcode_max_steps": args.mcode_max_steps,
         "task_ids": [t.id for t in tasks],
     }
-    (out_dir / "run_meta.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    _atomic_write_text(meta_path, json.dumps(meta, indent=2, ensure_ascii=False) + "\n")
 
-    all_results: list[RunMetrics] = []
+    harnesses_needing_run = [h for h in harnesses if any((h, t.id) not in results_by_pair for t in tasks)]
     runners = [
         build_runner(
             h,
@@ -812,93 +1322,68 @@ def run_live(
             mcode_max_steps=args.mcode_max_steps,
             minimal_max_steps=args.minimal_max_steps,
         )
-        for h in harnesses
+        for h in harnesses_needing_run
     ]
 
+    print_lock = threading.Lock()
     try:
-        # Strictly sequential execution: one harness at a time, one task at a time (1-slot GPU safe)
         for runner in runners:
-            print(f"\n=== Running harness: {runner.name} ({len(tasks)} tasks, timeout={args.timeout}s) ===", flush=True)
-            for idx, task in enumerate(tasks, 1):
-                print(f"[{runner.name}] ({idx}/{len(tasks)}) {task.id} ({task.axis}) ...", flush=True)
-                try:
-                    metrics = runner.run_task(task, artifact_dir=raw_dir)
-                except Exception as exc:
-                    metrics = RunMetrics(
-                        harness=runner.name,
-                        task_id=task.id,
-                        axis=task.axis,
-                        source_dataset=task.source_dataset,
-                        passed=False,
-                        grade_reason=f"runner_exception: {type(exc).__name__}: {exc}",
-                        elapsed_s=0.0,
-                        rc=-1,
-                        timed_out=False,
-                        turns=0,
-                        prompt_tokens=0,
-                        cached_tokens=0,
-                        completion_tokens=0,
-                        kv_cache_hit_pct=0.0,
-                        tool_calls=0,
-                        tool_errors=0,
-                        loop_aborted=False,
-                        sampling_params=dict(sampling_params),
-                        final_text="",
-                        raw_events_path="",
-                        stderr_tail=repr(exc),
-                        web_disabled=True,
+            pending_tasks = [
+                (idx, task)
+                for idx, task in enumerate(tasks, 1)
+                if (runner.name, task.id) not in results_by_pair
+            ]
+            skipped_count = len(tasks) - len(pending_tasks)
+            print(
+                f"\n=== Running harness: {runner.name} "
+                f"({len(pending_tasks)} pending / {len(tasks)} total, skipped={skipped_count}, "
+                f"workers={workers}, timeout={args.timeout}s) ===",
+                flush=True,
+            )
+            if workers == 1:
+                for idx, task in pending_tasks:
+                    metrics = _run_single_task(
+                        runner,
+                        task,
+                        idx=idx,
+                        total=len(tasks),
+                        raw_dir=raw_dir,
+                        sampling_params=sampling_params,
+                        print_lock=print_lock,
                     )
-                all_results.append(metrics)
-
-                # Save per-task JSON immediately so partial runs survive crashes/interrupts
-                per_task_path = raw_dir / f"{runner.name}__{task.id}.json"
-                per_task_path.write_text(
-                    json.dumps(metrics.to_dict(), indent=2, ensure_ascii=False) + "\n",
-                    encoding="utf-8",
-                )
-                verdict = "PASS" if metrics.passed else "FAIL"
-                print(
-                    f"  -> {verdict} | {metrics.elapsed_s:.1f}s | turns={metrics.turns} | "
-                    f"tok={metrics.prompt_tokens:,}in/{metrics.cached_tokens:,}kv({metrics.kv_cache_hit_pct:.1f}%)/"
-                    f"{metrics.completion_tokens:,}out | tools={metrics.tool_calls}(err={metrics.tool_errors}) | "
-                    f"{metrics.grade_reason}",
-                    flush=True,
-                )
+                    results_by_pair[(runner.name, task.id)] = metrics
+            else:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                    future_map = {
+                        pool.submit(
+                            _run_single_task,
+                            runner,
+                            task,
+                            idx=idx,
+                            total=len(tasks),
+                            raw_dir=raw_dir,
+                            sampling_params=sampling_params,
+                            print_lock=print_lock,
+                        ): task.id
+                        for idx, task in pending_tasks
+                    }
+                    for fut in concurrent.futures.as_completed(future_map):
+                        tid = future_map[fut]
+                        results_by_pair[(runner.name, tid)] = fut.result()
     finally:
         for runner in runners:
             close_fn = getattr(runner, "close", None)
             if callable(close_fn):
                 close_fn()
 
-    # Save combined JSON, structured summary JSON, and Markdown scorecard
-    (out_dir / "results.json").write_text(
-        json.dumps([r.to_dict() for r in all_results], indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-    )
-    summary_obj = build_summary(meta=meta, tasks=tasks, harnesses=harnesses, results=all_results)
-    summary_path = out_dir / "summary.json"
-    summary_path.write_text(
-        json.dumps(summary_obj, indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-    )
-    scorecard_md = render_scorecard(meta=meta, tasks=tasks, harnesses=harnesses, results=all_results)
-    scorecard_path = out_dir / "scorecard.md"
-    scorecard_path.write_text(scorecard_md, encoding="utf-8")
-    chart_path = out_dir / "chart.svg"
-    chart_path.write_text(render_chart_svg(summary_obj), encoding="utf-8")
-
-    print(f"\nScorecard written to: {scorecard_path}")
-    print(f"Summary written to:   {summary_path}")
-    print(f"Chart written to:     {chart_path}")
-    for h in harnesses:
-        s = summary_obj["harnesses"][h]
-        tps = s["tokens_per_solved_task"]
-        tps_str = f"{tps:,.1f}" if tps is not None else "N/A"
-        print(
-            f"  {h:<8s} Pass@1={s['pass_rate']} ({s['passed']}/{s['total']}) | "
-            f"prompt={s['prompt_tokens']:,} kv={s['kv_cache_hit_pct']:.1f}% | tok/solved={tps_str} | "
-            f"mean_lat={s['mean_latency_s']:.1f}s | timeouts={s['timeouts']} aborts={s['loop_aborts']}"
-        )
+    # Collect results in strictly deterministic (harness_order, task_order)
+    all_results = [
+        results_by_pair[(h, t.id)]
+        for h in harnesses
+        for t in tasks
+        if (h, t.id) in results_by_pair
+    ]
+    _write_reports(out_dir, meta=meta, tasks=tasks, harnesses=harnesses, results=all_results)
     return 0
 
 
@@ -913,8 +1398,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="workspace",
         help="Benchmark track: workspace (default), aa (Artificial Analysis Public Track), or all",
     )
-    p.add_argument("--tier", type=int, choices=(1, 2), default=1, help="Workspace benchmark tier: 1 (15 tasks) or 2 (59 tasks)")
-    p.add_argument("--profile", choices=("quick", "full"), default="quick", help="AA Public Track profile: quick (30-task manifest) or full")
+    p.add_argument(
+        "--tier",
+        type=int,
+        choices=(1, 2, 3),
+        default=1,
+        help="Workspace benchmark tier: 1 (15 tasks), 2 (59 tasks), or 3 (full cached workspace, up to 701 tasks)",
+    )
+    p.add_argument("--profile", choices=("quick", "full"), default="quick", help="AA Public Track profile: quick (60-task manifest) or full")
     p.add_argument(
         "--harnesses",
         default=None,
@@ -924,6 +1415,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--model", default="qwen4-35b-a3b-compact", help="Model ID served by endpoint")
     p.add_argument("--api-key", default="local", help="API key for local endpoint")
     p.add_argument("--timeout", type=float, default=300.0, help="Per-task wall-clock timeout in seconds (default: 300)")
+    p.add_argument("--workers", type=int, default=1, help="Concurrent task workers per harness (default: 1, must be >= 1)")
+    p.add_argument("--resume", action="store_true", help="Resume an interrupted run in --results-dir, skipping completed tasks")
+    p.add_argument("--skip-preflight", action="store_true", help="Skip endpoint /models preflight probe before launching tasks")
     p.add_argument("--temperature", type=float, default=None, help="Locked sampling temperature passed identically to all runners")
     p.add_argument("--top-p", type=float, default=None, help="Locked nucleus sampling top_p passed identically to all runners")
     p.add_argument("--max-tokens", type=int, default=None, help="Locked max_tokens passed identically to all runners")
@@ -937,11 +1431,52 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--axes", default="", help=f"Comma-separated axes filter ({','.join(ALL_VALID_AXES)})")
     p.add_argument("--results-dir", default="", help="Override output results directory")
     p.add_argument("--dry-run", action="store_true", help="Verify tasks, sandboxes, fairness invariants, and graders offline (no live LLM calls)")
+    p.add_argument("--rebuild-report", default="", help="Rebuild results.json, summary.json, scorecard.md, and chart.svg from an existing results directory")
+    p.add_argument("--pack", default="", help="Pack a results directory into a portable .tar.gz bundle with SHA-256 manifest")
+    p.add_argument("--bundle-out", default="", help="Optional output archive path for --pack (default: <results_dir>.tar.gz)")
+    p.add_argument("--include-raw", action="store_true", help="Include raw/ per-task artifacts when packing a bundle")
+    p.add_argument("--unpack", default="", help="Unpack and SHA-256 verify a portable .tar.gz results bundle")
+    p.add_argument("--dest-dir", default="", help="Optional destination directory for --unpack (default: benchmarks/results/<run_name>)")
     return p.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+
+    if args.pack:
+        try:
+            pack_results_bundle(
+                Path(args.pack),
+                bundle_out=Path(args.bundle_out) if args.bundle_out else None,
+                include_raw=args.include_raw,
+            )
+        except Exception as exc:
+            print(f"Error: --pack failed: {exc}", file=sys.stderr)
+            return 1
+        return 0
+
+    if args.unpack:
+        try:
+            unpack_results_bundle(
+                Path(args.unpack),
+                dest_dir=Path(args.dest_dir) if args.dest_dir else None,
+            )
+        except Exception as exc:
+            print(f"Error: --unpack failed: {exc}", file=sys.stderr)
+            return 1
+        return 0
+
+    if args.rebuild_report:
+        return rebuild_report(Path(args.rebuild_report))
+
+    if args.workers < 1:
+        print(f"Error: --workers must be >= 1 (got {args.workers})", file=sys.stderr)
+        return 2
+
+    if args.resume and not args.results_dir:
+        print("Error: --resume requires --results-dir", file=sys.stderr)
+        return 2
+
     try:
         harnesses = _resolve_harnesses(args.track, args.harnesses)
     except ValueError as exc:
