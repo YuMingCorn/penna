@@ -101,7 +101,6 @@
     "cli/acp.py": 72,
     "cli/app.py": 33,
     "cli/ask_form.py": 7,
-    "cli/bootstrap.py": 1,
     "cli/clipboard.py": 2,
     "cli/commands/__init__.py": 1,
     "cli/commands/memory_cmd.py": 27,
@@ -145,7 +144,7 @@
     "config/defaults.py": 3,
     "config/sources.py": 12,
     "config/specs.py": 9,
-    "context/compact.py": 85,
+    "context/compact.py": 84,
     "context/config.py": 26,
     "context/memory/extract.py": 26,
     "context/memory/store.py": 6,
@@ -361,7 +360,6 @@
     "cli/args.py": 1,
     "cli/ask_form.py": 1,
     "cli/banner.py": 1,
-    "cli/bootstrap.py": 1,
     "cli/commands/memory_cmd.py": 1,
     "cli/commands/model_cmd.py": 1,
     "cli/commands/model_ops.py": 1,
@@ -457,7 +455,6 @@
     "cli/args.py": 2,
     "cli/ask_form.py": 4,
     "cli/banner.py": 1,
-    "cli/bootstrap.py": 2,
     "cli/commands/memory_cmd.py": 3,
     "cli/commands/model_cmd.py": 7,
     "cli/commands/model_ops.py": 7,
@@ -600,9 +597,9 @@
         "penna.trace",
         "penna.task"
       ],
-      "max_total_modules": 140,
+      "max_total_modules": 117,
       "max_penna_modules": 7,
-      "max_tracemalloc_kib": 4390.4,
+      "max_tracemalloc_kib": 3121.1,
       "max_median_ms": 151.0,
       "known_penna_modules": [
         "penna",
@@ -612,7 +609,10 @@
         "penna.config",
         "penna.config.defaults",
         "penna.config.primitives"
-      ]
+      ],
+      "platform_max_tracemalloc_kib": {
+        "linux": 4390.4
+      }
     },
     "import_cli_app": {
       "label": "import penna.cli.app",
@@ -633,9 +633,9 @@
         "penna.trace",
         "penna.task"
       ],
-      "max_total_modules": 143,
+      "max_total_modules": 120,
       "max_penna_modules": 10,
-      "max_tracemalloc_kib": 4633.4,
+      "max_tracemalloc_kib": 3448.0,
       "max_median_ms": 152.9,
       "known_penna_modules": [
         "penna",
@@ -669,14 +669,13 @@
         "penna.trace",
         "penna.task"
       ],
-      "max_total_modules": 388,
-      "max_penna_modules": 21,
-      "max_tracemalloc_kib": 20934.0,
+      "max_total_modules": 383,
+      "max_penna_modules": 19,
+      "max_tracemalloc_kib": 20398.0,
       "max_median_ms": 407.4,
       "known_penna_modules": [
         "penna",
         "penna.cli",
-        "penna.cli.history",
         "penna.cli.keymap",
         "penna.cli.screen",
         "penna.cli.screen.bindings",
@@ -693,7 +692,6 @@
         "penna.config.primitives",
         "penna.config.spinner",
         "penna.utils",
-        "penna.utils.file_lock",
         "penna.utils.humanize"
       ],
       "platform_max_tracemalloc_kib": {

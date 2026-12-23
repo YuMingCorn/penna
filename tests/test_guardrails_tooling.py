@@ -608,9 +608,9 @@ def test_live_repo_baseline_json_schema_is_valid() -> None:
     assert baseline.schema_version == 1
     budgets = startup_probe.parse_budgets(baseline.startup_budgets)
     assert len(budgets) == len(startup_probe.DEFAULT_PROBES)
-    assert budgets["import_cli_app"].max_tracemalloc_kib == 4633.4
+    assert budgets["import_cli_app"].max_tracemalloc_kib == 3448.0
     assert startup_probe.effective_max_tracemalloc_kib(budgets["import_cli_app"], "linux") == 6201.4
-    assert budgets["import_cli_screen"].max_tracemalloc_kib == 20934.0
+    assert budgets["import_cli_screen"].max_tracemalloc_kib == 20398.0
     assert startup_probe.effective_max_tracemalloc_kib(budgets["import_cli_screen"], "linux") == 31750.1
     raw = json.loads(baseline_path.read_text(encoding="utf-8"))
     assert "startup_budgets" in raw
@@ -666,6 +666,43 @@ def test_warm_bytecode_compiles_external_probe_dependencies(tmp_path: Path) -> N
 
 def test_warm_bytecode_runs_default_probes_cleanly() -> None:
     startup_probe.warm_bytecode(REPO_ROOT, startup_probe.DEFAULT_PROBES)
+
+
+def test_guard_catches_parent_package_cycle_via_from_import(tmp_path: Path) -> None:
+    repo = _scaffold_min_repo(tmp_path)
+    cli_dir = repo / "src" / "penna" / "cli"
+    (cli_dir / "__init__.py").write_text(
+        '"""CLI entry package."""\n\n'
+        "def main() -> int:\n"
+        "    from penna.cli.entry import run\n"
+        "    return run()\n",
+        encoding="utf-8",
+    )
+    (cli_dir / "helper.py").write_text('"""Leaf helper."""\n\nVAL = 1\n', encoding="utf-8")
+    entry_py = cli_dir / "entry.py"
+    entry_py.write_text(
+        '"""CLI entry module."""\n\n'
+        "from penna.cli import helper as _helper\n\n"
+        "def run() -> int:\n"
+        "    return _helper.VAL\n",
+        encoding="utf-8",
+    )
+    baseline = guard.build_baseline_from_repo(repo, with_mypy_cli=False)
+    report = guard.evaluate_guard(repo, baseline, with_mypy_cli=False)
+    cycles = [v for v in report.violations if v.rule_id == "boundary.module_cycle"]
+    assert cycles
+    assert "penna.cli" in cycles[0].message
+    assert "penna.cli.entry" in cycles[0].message
+
+    entry_py.write_text(
+        '"""CLI entry module."""\n\n'
+        "import penna.cli.helper as _helper\n\n"
+        "def run() -> int:\n"
+        "    return _helper.VAL\n",
+        encoding="utf-8",
+    )
+    report_clean = guard.evaluate_guard(repo, baseline, with_mypy_cli=False)
+    assert not any(v.rule_id == "boundary.module_cycle" for v in report_clean.violations)
 
 
 def test_verify_fast_step_runs_cleanly_on_repo() -> None:

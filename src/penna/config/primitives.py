@@ -6,14 +6,16 @@ can use these primitives without importing penna.context.config.
 
 from __future__ import annotations
 
-import ipaddress
 import os
 import re
-import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
-from urllib.parse import urlsplit, urlunsplit
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from ipaddress import IPv4Network, IPv6Network
 
 DEFAULT_BASE_URL = ""
 PLACEHOLDER_LOCAL_BASE_URL = "http://127.0.0.1:8000/v1"
@@ -34,20 +36,7 @@ _MIN_TAILED_KEY_CHARS = 12
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
 _TOKEN_COUNT = re.compile(r"(\d+)\s*([kKmM]?)")
 _PLACEHOLDER_API_KEYS = {"", "local", "none", "empty", "sk-no-key-required"}
-_LOCAL_OR_PRIVATE_V4: tuple[ipaddress.IPv4Network, ...] = (
-    ipaddress.IPv4Network("0.0.0.0/32"),
-    ipaddress.IPv4Network("10.0.0.0/8"),
-    ipaddress.IPv4Network("100.64.0.0/10"),
-    ipaddress.IPv4Network("127.0.0.0/8"),
-    ipaddress.IPv4Network("169.254.0.0/16"),
-    ipaddress.IPv4Network("172.16.0.0/12"),
-    ipaddress.IPv4Network("192.168.0.0/16"),
-)
-_LOCAL_OR_PRIVATE_V6: tuple[ipaddress.IPv6Network, ...] = (
-    ipaddress.IPv6Network("::/128"),
-    ipaddress.IPv6Network("::1/128"),
-    ipaddress.IPv6Network("fe80::/10"),
-)
+_API_KEY_FLAG = re.compile(r"(\s--api-key(?:=|\s+))(\S+)", re.IGNORECASE)
 _BASE_URL_HOST_LABEL = re.compile(r"^[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?$")
 _EXPLICIT_NON_PORT_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:(?!\d+(?:/|$))")
 SECRET_NAME_PATTERN = re.compile(r"KEY|TOKEN(?!S)|SECRET|PASSWORD|PASSWD|CREDENTIAL", re.IGNORECASE)
@@ -72,6 +61,13 @@ def mask_api_key(key: str) -> str:
     return "****" if len(key) < _MIN_TAILED_KEY_CHARS else f"{key[:3]}***{key[-4:]}"
 
 
+def mask_command_secrets(text: str) -> str:
+    """畫面回顯用：/model add ... --api-key 金鑰 只顯示遮罩（sk-***1234）。"""
+    if not text.lstrip().startswith("/"):
+        return text
+    return _API_KEY_FLAG.sub(lambda m: m.group(1) + (mask_api_key(m.group(2)) or "****"), text)
+
+
 def valid_env_name(value: str) -> bool:
     """是環境變數的名稱，不是金鑰本身：全大寫，或是目前已經設定的變數（小寫名稱）。"""
     return bool(_ENV_NAME.fullmatch(value)) and (value == value.upper() or value in os.environ)
@@ -91,6 +87,27 @@ def is_placeholder_api_key(api_key: str | None) -> bool:
     return (api_key or "").strip().lower() in _PLACEHOLDER_API_KEYS
 
 
+@lru_cache(maxsize=1)
+def _private_networks() -> tuple[tuple[IPv4Network, ...], tuple[IPv6Network, ...]]:
+    import ipaddress
+
+    v4 = (
+        ipaddress.IPv4Network("0.0.0.0/32"),
+        ipaddress.IPv4Network("10.0.0.0/8"),
+        ipaddress.IPv4Network("100.64.0.0/10"),
+        ipaddress.IPv4Network("127.0.0.0/8"),
+        ipaddress.IPv4Network("169.254.0.0/16"),
+        ipaddress.IPv4Network("172.16.0.0/12"),
+        ipaddress.IPv4Network("192.168.0.0/16"),
+    )
+    v6 = (
+        ipaddress.IPv6Network("::/128"),
+        ipaddress.IPv6Network("::1/128"),
+        ipaddress.IPv6Network("fe80::/10"),
+    )
+    return v4, v6
+
+
 def is_local_or_private_host(url: str) -> bool:
     """Return True if url targets localhost, *.local, loopback, RFC1918, link-local, CGNAT, or unspecified host."""
     raw = (url or "").replace("\r", "").replace("\n", "").strip()
@@ -102,6 +119,8 @@ def is_local_or_private_host(url: str) -> bool:
         candidate = f"http://[{raw}]"
     else:
         candidate = f"http://{raw}"
+    from urllib.parse import urlsplit
+
     try:
         host = (urlsplit(candidate).hostname or "").strip().lower().rstrip(".")
     except ValueError:
@@ -110,21 +129,26 @@ def is_local_or_private_host(url: str) -> bool:
         return False
     if host == "localhost" or host.endswith(".localhost") or host.endswith(".local"):
         return True
+    import ipaddress
+
     ip_text = host.split("%", 1)[0]
     try:
         addr = ipaddress.ip_address(ip_text)
     except ValueError:
         return False
+    private_v4, private_v6 = _private_networks()
     if isinstance(addr, ipaddress.IPv6Address):
         if addr.ipv4_mapped is not None:
-            return any(addr.ipv4_mapped in net for net in _LOCAL_OR_PRIVATE_V4)
-        return any(addr in net for net in _LOCAL_OR_PRIVATE_V6)
-    return any(addr in net for net in _LOCAL_OR_PRIVATE_V4)
+            return any(addr.ipv4_mapped in net for net in private_v4)
+        return any(addr in net for net in private_v6)
+    return any(addr in net for net in private_v4)
 
 
 def _valid_base_url_host(host: str) -> bool:
     if not host:
         return False
+    import ipaddress
+
     try:
         ipaddress.ip_address(host)
         return True
@@ -159,6 +183,8 @@ def normalize_base_url(url: str) -> str:
         if _EXPLICIT_NON_PORT_SCHEME.match(url):
             raise ValueError(f"base_url 必須使用 http:// 或 https://，收到 {url!r}")
         url = "http://" + url
+    from urllib.parse import urlsplit, urlunsplit
+
     try:
         parts = urlsplit(url)
         port = parts.port
@@ -203,6 +229,8 @@ def user_config_dir() -> Path:
     fallback = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA") or os.environ.get("XDG_CONFIG_HOME")
     if fallback:
         return Path(fallback) / USER_CONFIG_DIR_NAME
+    import tempfile
+
     return Path(tempfile.gettempdir()) / USER_CONFIG_DIR_NAME
 
 

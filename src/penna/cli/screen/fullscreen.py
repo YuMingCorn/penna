@@ -32,7 +32,7 @@ from prompt_toolkit.layout.dimension import Dimension
 from prompt_toolkit.output.color_depth import ColorDepth
 from prompt_toolkit.widgets import SearchToolbar, TextArea
 
-from penna.cli import keymap as _keymap
+import penna.cli.keymap as _keymap
 from penna.cli.keymap import (
     ESC_TIMEOUT_S,
     KITTY_KEYS_OFF,

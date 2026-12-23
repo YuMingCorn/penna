@@ -271,6 +271,7 @@ BUSINESS_CAPABILITY_INDEX: tuple[Capability, ...] = (
         "Deterministic deny>ask>allow rules, lexical Bash analyzer, workspace trust store, temporary-index Git snapshots & rewind",
         (
             "permission/engine.py",
+            "permission/read_filters.py",
             "permission/bash_lex.py",
             "permission/bash_policy.py",
             "permission/trust.py",

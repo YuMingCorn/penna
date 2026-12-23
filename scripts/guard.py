@@ -514,7 +514,7 @@ def _scan_cli_render_boundary(mod: ParsedModule, metrics: ScanMetrics) -> None:
 
 
 def _scan_imports_and_deferred(
-    mod: ParsedModule, all_mods: set[str], metrics: ScanMetrics
+    mod: ParsedModule, all_mods: set[str], non_empty_mods: set[str], metrics: ScanMetrics
 ) -> None:
     if mod.subpkg != "<root>":
         metrics.subpkg_graph.setdefault(mod.subpkg, set())
@@ -553,6 +553,8 @@ def _scan_imports_and_deferred(
                     for dst_mod in _resolve_mod_targets(tgt, names, all_mods):
                         if dst_mod != mod.mod_name:
                             metrics.mod_graph[mod.mod_name].add(dst_mod)
+                    if tgt in non_empty_mods and tgt != mod.mod_name:
+                        metrics.mod_graph[mod.mod_name].add(tgt)
             elif isinstance(node, ast.Import):
                 for alias in node.names:
                     if alias.name == "penna" or alias.name.startswith("penna."):
@@ -1030,13 +1032,14 @@ def scan_repo(root: Path) -> tuple[list[ParsedModule], ScanMetrics]:
     modules = parse_penna_modules(pkg_dir)
     modules_by_name = {m.mod_name: m for m in modules}
     all_mods = set(modules_by_name)
+    non_empty_mods = {m.mod_name for m in modules if m.source.strip()}
 
     for mod in modules:
         _scan_comments_and_chars(mod, metrics)
         _scan_module_docstring(mod, metrics)
         _scan_os_environ(mod, metrics)
         _scan_cli_render_boundary(mod, metrics)
-        _scan_imports_and_deferred(mod, all_mods, metrics)
+        _scan_imports_and_deferred(mod, all_mods, non_empty_mods, metrics)
         _scan_ast_quality_and_magic(mod, metrics)
 
     # Subpackage allowlist & cycle checks

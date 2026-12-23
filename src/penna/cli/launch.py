@@ -8,16 +8,16 @@ from penna.cli.term import flush_stdio, restore_windows_console, setup_windows_c
 from penna.config.primitives import (
     env_bool,
     env_raw,
-    penna_home,
     user_config_dir,
     user_env_path,
 )
 
 if TYPE_CHECKING:
     import argparse
+    from collections.abc import Callable
     from pathlib import Path
 
-    from penna.cli.bootstrap import BootstrapState
+    from penna.cli.bootstrap import BootstrapState, EarlyFrameHandoff
     from penna.cli.screen import FullScreen
     from penna.context.config import LoadedEnv
 
@@ -51,25 +51,19 @@ def load_startup_env(restricted: bool) -> LoadedEnv:
     return load_env()
 
 
-def _read_startup_theme_name() -> str:
-    """Read config.theme directly from ~/.penna/settings.json without importing penna.context.config or penna.cli.theme."""
-    import json
+def _load_bootstrap() -> tuple[type[EarlyFrameHandoff], Callable[[], str]]:
+    from penna.cli.bootstrap import EarlyFrameHandoff, read_startup_theme_name
 
-    try:
-        data = json.loads((penna_home() / "settings.json").read_text(encoding="utf-8-sig"))
-        block = data.get("config") if isinstance(data, dict) else None
-        saved = block.get("theme", "") if isinstance(block, dict) else ""
-    except (OSError, RuntimeError, ValueError, RecursionError):
-        return ""
-    return saved if isinstance(saved, str) else ""
+    return EarlyFrameHandoff, read_startup_theme_name
 
 
 def apply_startup_theme(saved: str | None = None) -> None:
-    """/theme 存在 ~/.penna/settings.json 的 config.theme；PENNA_THEME 優先。全螢幕的第一幀之前就要套用，
-    所以這裡只用 json 直接讀使用者層的設定檔（load_settings 太重）。"""
     from penna.cli.theme import startup_theme
 
-    startup_theme(_read_startup_theme_name() if saved is None else saved)
+    if saved is None:
+        _, read_startup_theme_name = _load_bootstrap()
+        saved = read_startup_theme_name()
+    startup_theme(saved)
 
 
 def _fast_is_trusted(workdir: Path) -> bool:
@@ -212,8 +206,18 @@ def _emit_launch_error(args: argparse.Namespace | None, message: str, *, stop_re
     Console(highlight=False, stderr=True).print(Text(message, style="red"), soft_wrap=True)
 
 
+def _exit_interrupted(*, force: bool = False) -> None:
+    from penna.cli.lifecycle import hard_exit, has_blocking_non_daemon_threads
+
+    if force or has_blocking_non_daemon_threads():
+        hard_exit(130)
+    sys.exit(130)
+
+
 def main(argv: list[str], *, boot: BootstrapState) -> None:
     from penna.cli.args import default_args, parse_args, validate_cli_args
+
+    early_handoff_cls, read_startup_theme_name = _load_bootstrap()
 
     args: argparse.Namespace | None = None
     try:
@@ -225,7 +229,7 @@ def main(argv: list[str], *, boot: BootstrapState) -> None:
             code, msg, stop_reason = arg_err
             _emit_launch_error(args, msg, stop_reason=stop_reason)
             sys.exit(code)
-        saved_theme = _read_startup_theme_name()
+        saved_theme = read_startup_theme_name()
         decision = None
         if not (args.subcommand or args.init) and wants_fullscreen(args):
             from pathlib import Path
@@ -269,7 +273,7 @@ def main(argv: list[str], *, boot: BootstrapState) -> None:
                 early_alt = _emit_early_startup_frame(saved_theme)
                 if early_alt:
                     boot.mark("early_frame")
-                handoff = [False]
+                handoff = early_handoff_cls()
                 try:
                     import asyncio
 
@@ -286,27 +290,21 @@ def main(argv: list[str], *, boot: BootstrapState) -> None:
                         )
                     )
                 except BaseException:
-                    if early_alt and not handoff[0]:
+                    if early_alt and not handoff.handed_off:
                         _leave_early_startup_frame()
                     raise
                 finally:
                     restore_windows_console()
-                if early_alt and not handoff[0]:
+                if early_alt and not handoff.handed_off:
                     _leave_early_startup_frame()
                 if rc == 130:
-                    from penna.cli.lifecycle import hard_exit
-
-                    hard_exit(130)
+                    _exit_interrupted(force=True)
                 sys.exit(rc)
         else:
             apply_startup_theme(saved_theme)
     except KeyboardInterrupt:
         restore_windows_console()
-        from penna.cli.lifecycle import hard_exit, has_blocking_non_daemon_threads
-
-        if has_blocking_non_daemon_threads():
-            hard_exit(130)
-        sys.exit(130)
+        _exit_interrupted()
     except (RuntimeError, OSError) as exc:
         restore_windows_console()
         _emit_launch_error(args, f"啟動失敗：{exc}", stop_reason="error")
@@ -355,7 +353,7 @@ async def run_fullscreen(
     saved_theme: str | None = None,
     defer_env: bool = False,
     loaded_env: LoadedEnv | None = None,
-    early_handoff: list[bool] | None = None,
+    early_handoff: EarlyFrameHandoff | None = None,
 ) -> int:
     import asyncio
 
@@ -386,7 +384,7 @@ async def run_fullscreen(
     rc = 1
     try:
         if early_handoff is not None:
-            early_handoff[0] = True
+            early_handoff.mark_handed_off()
         screen_task = asyncio.create_task(screen.run())
         await asyncio.wait({drawn, screen_task}, return_when=asyncio.FIRST_COMPLETED)
         if defer_env and loaded_env is None:

@@ -15,6 +15,7 @@ import pytest
 from penna.context.memory.store import content_sha256
 from penna.context.session import Session
 from penna.permission import engine as perm_engine
+from penna.permission import read_filters as perm_read_filters
 from penna.permission.engine import CheckScope, PermissionEngine, _system_dirs
 from penna.task.store import TaskStore
 from penna.tools.base import ToolContext
@@ -214,14 +215,14 @@ def test_permission_engine_caches_guard_root_system_dirs_and_read_deny_filter(
     assert dirs_first is dirs_second
 
     rel_calls = 0
-    orig_rel = perm_engine._relative_posix
+    orig_rel = perm_read_filters.relative_posix
 
     def spy_rel(path: Any, base: Any) -> str | None:
         nonlocal rel_calls
         rel_calls += 1
         return orig_rel(path, base)
 
-    monkeypatch.setattr(perm_engine, "_relative_posix", spy_rel)
+    monkeypatch.setattr(perm_read_filters, "relative_posix", spy_rel)
 
     deny_fn = engine.read_deny_filter(scope)
     assert deny_fn is not None

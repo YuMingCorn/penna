@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING, Any
 from prompt_toolkit.output.color_depth import ColorDepth
 from prompt_toolkit.utils import get_cwidth
 
-from penna.cli.history import mask_command_secrets
 from penna.cli.screen.controls import HINTS
 from penna.cli.screen.transcript import (
     Fragments,
@@ -21,7 +20,7 @@ from penna.cli.spinner import SpinnerSpec, frame_at, shimmer_fragments, thinking
 from penna.cli.theme import current_theme
 from penna.cli.tui_state import Focus
 from penna.config.defaults import int_constant
-from penna.config.primitives import env_present, env_raw
+from penna.config.primitives import env_present, env_raw, mask_command_secrets
 
 if TYPE_CHECKING:
     from rich.console import Console

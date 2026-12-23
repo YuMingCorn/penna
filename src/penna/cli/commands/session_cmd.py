@@ -20,8 +20,8 @@ from rich.console import Console
 from rich.markdown import Markdown
 from rich.text import Text
 
+import penna.cli.clipboard as clipboard
 from penna import __version__
-from penna.cli import clipboard
 from penna.cli.banner import print_welcome
 from penna.cli.commands.registry import (
     COMMANDS,
