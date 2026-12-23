@@ -11,12 +11,15 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
@@ -92,6 +95,14 @@ def _compute_kv_cache_hit_pct(prompt_tokens: int, cached_tokens: int) -> float:
     return round(100.0 * cached_tokens / denom, 2)
 
 
+def _relative_artifact_path(artifact_dir: Path, file_path: Path) -> str:
+    """Return POSIX path relative to artifact_dir.parent (e.g. 'raw/penna__task.stream.jsonl')."""
+    try:
+        return file_path.resolve().relative_to(artifact_dir.parent.resolve()).as_posix()
+    except ValueError:
+        return file_path.name
+
+
 def _kill_process_tree(proc: subprocess.Popen[Any]) -> None:
     if proc.poll() is not None:
         return
@@ -105,6 +116,12 @@ def _kill_process_tree(proc: subprocess.Popen[Any]) -> None:
                 timeout=10,
             )
         except Exception:
+            pass
+    else:
+        sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
+        try:
+            os.killpg(proc.pid, sigkill)
+        except (ProcessLookupError, OSError):
             pass
     try:
         proc.kill()
@@ -135,6 +152,7 @@ def _run_subprocess(
         text=True,
         encoding="utf-8",
         errors="replace",
+        start_new_session=(sys.platform != "win32"),
     )
     timed_out = False
     try:
@@ -508,7 +526,7 @@ class PennaRunner:
                 final_text=tel["final_text"],
                 stop_reason=tel["stop_reason"],
                 web_disabled=self.disable_web,
-                raw_events_path=str(raw_stdout_path),
+                raw_events_path=_relative_artifact_path(artifact_dir, raw_stdout_path),
                 stderr_tail=stderr[-1000:],
             )
 
@@ -631,13 +649,26 @@ def parse_mcode_telemetry(stdout_events: list[dict[str, Any]]) -> dict[str, Any]
     }
 
 
+def resolve_mcode_launch() -> tuple[list[str] | None, str]:
+    """Resolve mcode command prefix and display path (local cli.js, local wrapper, or PATH)."""
+    if MCODE_CLI_JS.is_file():
+        return ["node", str(MCODE_CLI_JS)], str(MCODE_CLI_JS)
+    if MCODE_CMD.is_file():
+        return [str(MCODE_CMD)], str(MCODE_CMD)
+    on_path = shutil.which("mcode")
+    if on_path:
+        return [on_path], on_path
+    return None, str(MCODE_CLI_JS)
+
+
 def _mcode_base_cmd() -> list[str]:
     """Prefer direct `node <cli.js>` to avoid Windows cmd.exe metacharacter/newline mangling."""
-    if MCODE_CLI_JS.is_file():
-        return ["node", str(MCODE_CLI_JS)]
-    if MCODE_CMD.is_file():
-        return [str(MCODE_CMD)]
-    raise FileNotFoundError(f"Isolated mcode binary not found at {MCODE_CLI_JS} or {MCODE_CMD}")
+    cmd, _ = resolve_mcode_launch()
+    if cmd is not None:
+        return cmd
+    raise FileNotFoundError(
+        f"mcode binary not found at {MCODE_CLI_JS}, {MCODE_CMD}, or on PATH"
+    )
 
 
 class McodeRunner:
@@ -665,48 +696,50 @@ class McodeRunner:
         self.context_limit = context_limit
         self._provider_home_ctx: tempfile.TemporaryDirectory[str] | None = None
         self._provider_home: Path | None = None
+        self._template_lock = threading.Lock()
 
     def _ensure_provider_template(self) -> Path:
-        if self._provider_home is not None and self._provider_home.is_dir():
-            return self._provider_home
-        self._provider_home_ctx = tempfile.TemporaryDirectory(prefix="mcode_provider_tpl_")
-        tpl_home = Path(self._provider_home_ctx.name)
-        env = os.environ.copy()
-        env["HOME"] = str(tpl_home)
-        env["USERPROFILE"] = str(tpl_home)
-        env["MCODE_LOCAL_KEY"] = self.api_key
+        with self._template_lock:
+            if self._provider_home is not None and self._provider_home.is_dir():
+                return self._provider_home
+            self._provider_home_ctx = tempfile.TemporaryDirectory(prefix="mcode_provider_tpl_")
+            tpl_home = Path(self._provider_home_ctx.name)
+            env = os.environ.copy()
+            env["HOME"] = str(tpl_home)
+            env["USERPROFILE"] = str(tpl_home)
+            env["MCODE_LOCAL_KEY"] = self.api_key
 
-        cmd = [
-            *_mcode_base_cmd(),
-            "provider",
-            "add",
-            "--name",
-            "local-strata",
-            "--base-url",
-            self.base_url,
-            "--api-format",
-            "openai-completions",
-            "--model",
-            self.model,
-            "--api-key-env",
-            "MCODE_LOCAL_KEY",
-            "--context-limit",
-            str(self.context_limit),
-            "--use",
-        ]
-        rc, stdout, stderr, timed_out, _ = _run_subprocess(
-            cmd,
-            cwd=tpl_home,
-            env=env,
-            timeout_s=min(90.0, max(30.0, self.timeout_s)),
-        )
-        if timed_out or rc != 0:
-            raise RuntimeError(
-                f"mcode provider add failed (rc={rc}, timed_out={timed_out}): "
-                f"stdout={stdout[-400:]!r} stderr={stderr[-400:]!r}"
+            cmd = [
+                *_mcode_base_cmd(),
+                "provider",
+                "add",
+                "--name",
+                "local-strata",
+                "--base-url",
+                self.base_url,
+                "--api-format",
+                "openai-completions",
+                "--model",
+                self.model,
+                "--api-key-env",
+                "MCODE_LOCAL_KEY",
+                "--context-limit",
+                str(self.context_limit),
+                "--use",
+            ]
+            rc, stdout, stderr, timed_out, _ = _run_subprocess(
+                cmd,
+                cwd=tpl_home,
+                env=env,
+                timeout_s=min(90.0, max(30.0, self.timeout_s)),
             )
-        self._provider_home = tpl_home
-        return tpl_home
+            if timed_out or rc != 0:
+                raise RuntimeError(
+                    f"mcode provider add failed (rc={rc}, timed_out={timed_out}): "
+                    f"stdout={stdout[-400:]!r} stderr={stderr[-400:]!r}"
+                )
+            self._provider_home = tpl_home
+            return tpl_home
 
     def close(self) -> None:
         if self._provider_home_ctx is not None:
@@ -805,7 +838,7 @@ class McodeRunner:
                 sampling_params=tel["sampling_params"],
                 final_text=tel["final_text"],
                 stop_reason=tel["stop_reason"],
-                raw_events_path=str(raw_stdout_path),
+                raw_events_path=_relative_artifact_path(artifact_dir, raw_stdout_path),
                 stderr_tail=stderr[-1000:],
             )
 
@@ -854,6 +887,92 @@ MINIMAL_TOOLS: list[dict[str, Any]] = [
 
 _MAX_MINIMAL_OUTPUT_CHARS = 200_000
 
+_MINIMAL_STRIPPED_ENV_NAMES = frozenset({
+    "HF_TOKEN",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "SEARXNG_URL",
+    "BRAVE_API_KEY",
+    "TAVILY_API_KEY",
+})
+
+
+def _url_opener(url: str) -> urllib.request.OpenerDirector:
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    if host in ("127.0.0.1", "localhost", "::1"):
+        return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    return urllib.request.build_opener()
+
+
+def probe_endpoint(
+    base_url: str,
+    model: str = "",
+    api_key: str = "local",
+    timeout_s: float = 15.0,
+) -> tuple[bool, str]:
+    """Verify endpoint reachability and advertised model availability before running tasks.
+
+    Queries ``GET {base_url}/models`` first; falls back to a 1-token
+    ``POST {base_url}/chat/completions`` probe if ``/models`` returns 404 or 405.
+    """
+    base = base_url.strip().rstrip("/")
+    parsed_url = urllib.parse.urlparse(base)
+    if parsed_url.scheme not in ("http", "https") or not parsed_url.netloc:
+        return False, f"invalid base_url: {base_url!r}"
+
+    models_url = f"{base}/models"
+    headers: dict[str, str] = {}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    req = urllib.request.Request(models_url, headers=headers, method="GET")
+    opener = _url_opener(models_url)
+    try:
+        with opener.open(req, timeout=timeout_s) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        if exc.code in (404, 405):
+            if not model:
+                return False, f"/models returned HTTP {exc.code} and no model was specified for /chat/completions probe"
+            payload = {
+                "model": model,
+                "messages": [{"role": "user", "content": "ping"}],
+                "max_tokens": 1,
+            }
+            body, err, _ = _post_chat_completions(
+                base_url=base,
+                api_key=api_key,
+                payload=payload,
+                timeout_s=timeout_s,
+            )
+            if body is not None:
+                return True, f"/chat/completions probe ok (model={model!r})"
+            return False, f"/models returned HTTP {exc.code} and /chat/completions probe failed: {err}"
+        err_body = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
+        return False, f"GET {models_url} failed with HTTP {exc.code}: {err_body[:200]}"
+    except (TimeoutError, socket.timeout):
+        return False, f"GET {models_url} timed out after {timeout_s:.1f}s"
+    except urllib.error.URLError as exc:
+        return False, f"GET {models_url} failed: {exc.reason}"
+    except OSError as exc:
+        return False, f"GET {models_url} failed: {exc}"
+
+    try:
+        parsed = json.loads(raw)
+    except ValueError as exc:
+        return False, f"invalid JSON from {models_url}: {exc}"
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("data"), list):
+        return False, f"unexpected /models response shape from {models_url}"
+
+    ids = [
+        str(item["id"])
+        for item in parsed["data"]
+        if isinstance(item, dict) and item.get("id")
+    ]
+    if model and ids and model not in ids:
+        return False, f"model {model!r} not found in /models: {ids[:10]}"
+    return True, f"/models ok ({len(ids)} advertised, model={model!r})"
+
 
 def _build_chat_payload(
     *,
@@ -894,8 +1013,9 @@ def _post_chat_completions(
         headers["Authorization"] = f"Bearer {api_key}"
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+    opener = _url_opener(url)
     try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        with opener.open(req, timeout=timeout_s) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
@@ -992,6 +1112,8 @@ def _execute_minimal_tool(
         cmd_timeout = max(1.0, min(60.0, timeout_s))
         prefix = _find_bash_prefix()
         env = os.environ.copy()
+        for key in _MINIMAL_STRIPPED_ENV_NAMES:
+            env.pop(key, None)
         env["PYTHONIOENCODING"] = "utf-8"
         env["PYTHONUTF8"] = "1"
         rc, stdout, stderr, timed_out, _ = _run_subprocess(
@@ -1123,7 +1245,7 @@ class RawModelRunner:
                 final_text=final_text,
                 stop_reason=stop_reason,
                 web_disabled=True,
-                raw_events_path=str(raw_path),
+                raw_events_path=_relative_artifact_path(artifact_dir, raw_path),
                 stderr_tail=harness_error[-1000:],
             )
 
@@ -1315,7 +1437,7 @@ class MinimalLoopRunner:
                 final_text=final_text,
                 stop_reason=stop_reason,
                 web_disabled=True,
-                raw_events_path=str(raw_path),
+                raw_events_path=_relative_artifact_path(artifact_dir, raw_path),
                 stderr_tail=harness_error[-1000:],
             )
 
