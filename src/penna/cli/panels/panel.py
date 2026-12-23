@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 from penna.cli.keymap import (
     CURSOR_MARK,
@@ -17,9 +17,7 @@ from penna.cli.panels.common import (
     DIM,
     ERROR,
     MUTED,
-    NAV_CHAR_KEYS,
     OK,
-    PICK_CHAR_KEYS,
     PROBING,
     UI_SCOPE_CYCLE,
     UNPROBED,
@@ -35,11 +33,20 @@ from penna.cli.panels.common import (
 )
 from penna.cli.panels.common import cwidth as _cwidth
 from penna.cli.panels.widgets import (
+    ActionButton,
+    ConfirmSpec,
     OptionPicker,
+    RowStripState,
     SliderControl,
+    render_creation_slot,
+    render_inline_strip_row,
     render_panel_frame,
     render_tab_bar,
+    render_toolbar_row,
+    resolve_action_focus,
+    step_action_focus,
     step_option_key,
+    strip_is_narrow,
 )
 from penna.cli.slider import (
     CUSTOM_SENTINEL,
@@ -56,23 +63,23 @@ from penna.model.pool import VALID_ROLES
 
 TABS = ("Status", "Config", "Models", "Usage", "Stats", "Constants")
 TAB_LABELS = {"Status": "狀態", "Config": "設定", "Models": "模型", "Usage": "用量", "Stats": "統計", "Constants": "常數"}
-HINT_VIEW = "←/→ 或 Tab 切換分頁 · ↑/↓/j/k 捲動 · g/G 頂端/尾端 · Esc/q 關閉"
-HINT_CONFIG = "↑/↓/j/k 選擇 · Enter 修改（開關直接切換）· / 篩選 · ←/→ 切換分頁 · Esc/q 關閉"
-HINT_EDIT = "輸入新值後按 Enter 儲存 · Esc 取消 · 可選的設定留空＝清除"
-HINT_CONSTANTS = "↑/↓/j/k 選擇 · Enter 修改 · / 篩選 · r 還原 · ←/→ 分頁 · Esc/q 關閉"
-HINT_FILTER = "輸入名稱或說明的關鍵字 · Enter 套用 · Esc 取消 · 留空＝清除篩選"
-HINT_PICK = "←/→ 或 h/l 選擇 · Enter 確定 · Esc/q 取消"
-HINT_SLIDER = "←/→ 調整  Enter 確認  Esc 取消"
-HINT_SCOPE = "Enter 選擇寫入範圍 · ←/→ 分頁 · Esc/q 關閉"
-HINT_MODELS_NODES = "a 新增 · Enter 編輯 · d 刪除 · p 探測 · 角色分流即時寫入 · Esc/q 關閉"
-HINT_MODELS_ROLES = "Enter 修改（即時寫入） · Tab 切頁 · Esc/q 關閉"
-HINT_MODELS_PICK = "←/→ 切換 · Enter 確認並寫入 · Esc 取消"
-HINT_MODELS_SCOPE = HINT_SCOPE
 UNASSIGNED = "未指派"
 AUTO_ROUTE_LABEL = "自動 (tier1→tier2)"
 MODEL_SCOPE_ROW = "寫入範圍"
 READ_ONLY_USER_SCOPE = "僅 user"
 USER_SCOPE_ONLY_MSG = "此項目僅能寫入 user 範圍"
+CREATE_MODEL_LABEL = "+ 新增模型…"
+BOOL_LABELS: tuple[str, str] = ("開啟", "關閉")
+_NODE_STRIP_BUTTONS: tuple[ActionButton, ...] = (
+    ActionButton("edit", "編輯", primary=True),
+    ActionButton("probe", "探測"),
+    ActionButton("delete", "刪除", warn=True),
+)
+_RESET_STRIP_BUTTONS: tuple[ActionButton, ...] = (
+    ActionButton("reset", "還原預設", warn=True),
+)
+_TOOLBAR_TABS: frozenset[str] = frozenset({"Models", "Config", "Constants"})
+PanelZone = Literal["tabs", "toolbar", "body"]
 
 
 @dataclass(frozen=True)
@@ -214,21 +221,25 @@ class SettingsPanel:
         self.field = Buffer(multiline=False)
         self.picking: int | None = None
         self.sliding: int | None = None
-        self.confirm_reset: str | None = None
+        self.zone: PanelZone = "body"
+        self.toolbar_focus: str | None = None
+        self.strip = RowStripState()
+        self._last_width = 100
         self.message: tuple[str, str] | None = None
         self.closed = False
         self._cache: dict[tuple[str, int], list[Fragments]] = {}
         self._page = 10
+        self._view_has_more = False
         self.redraw: Callable[[], None] = lambda: None
 
         self._models = models
         self.model_scope = (models.default_scope if models and models.default_scope in UI_SCOPE_CYCLE else UI_SCOPE_CYCLE[0])
         self.model_cursor = 0
+        self._selected_node_name: str | None = None
         self.model_changes: list[str] = []
         self.subview = "main"               # "main" | "form"
         self.form: Any = None
-        self.model_picking: tuple[str, str, int] | None = None   # ("role" | "scope", key, candidate_idx)
-        self.confirm_delete: str | None = None
+        self.model_picking: tuple[str, str, int] | None = None   # ("role", role_name, candidate_idx)
         self.probes: dict[str, Any] = {}
         self._probe_gen: dict[str, int] = {}
         self._probe_tasks: set[Any] = set()
@@ -263,22 +274,142 @@ class SettingsPanel:
         self.subview = "main"
         self.model_picking = None
         self.constant_picking = None
-        self.confirm_delete = None
+        self.strip.reset()
+        self.toolbar_focus = None
         self.closed = True
+
+    def _target_model_node(self) -> str | None:
+        if self._models is None or not self.models_snap.nodes:
+            return None
+        kind, value = self.current_model_row()
+        if kind == "node":
+            self._selected_node_name = value
+            return value
+        names = {n.name for n in self.models_snap.nodes}
+        if self._selected_node_name in names:
+            return self._selected_node_name
+        return self.models_snap.nodes[0].name
+
+    def _has_toolbar(self) -> bool:
+        if self.tab == "Models":
+            return self._models is not None
+        return self.tab in _TOOLBAR_TABS
+
+    def _toolbar_buttons(self) -> tuple[ActionButton, ...]:
+        if self.tab == "Models" and self._models is not None:
+            return (
+                ActionButton("scope", f"寫入範圍: {self.model_scope}"),
+                ActionButton("probe_all", "全部探測", enabled=bool(self.models_snap.nodes)),
+            )
+        if self.tab == "Config":
+            btns = [
+                ActionButton("scope", f"寫入範圍: {self.config_scope}"),
+                ActionButton("filter", "篩選…"),
+            ]
+            if self.config_filter:
+                btns.append(ActionButton("clear_filter", "清除篩選"))
+            return tuple(btns)
+        if self.tab == "Constants":
+            btns = [
+                ActionButton("scope", f"寫入範圍: {self.scope}"),
+                ActionButton("filter", "篩選…"),
+            ]
+            if self.filter:
+                btns.append(ActionButton("clear_filter", "清除篩選"))
+            return tuple(btns)
+        return ()
+
+    @staticmethod
+    def _next_scope(current: str) -> str:
+        idx = UI_SCOPE_CYCLE.index(current) if current in UI_SCOPE_CYCLE else 0
+        return UI_SCOPE_CYCLE[(idx + 1) % len(UI_SCOPE_CYCLE)]
+
+    def _activate_toolbar(self) -> None:
+        btns = self._toolbar_buttons()
+        action = resolve_action_focus(btns, self.toolbar_focus)
+        if action is None:
+            return
+        self.toolbar_focus = action
+        if action == "scope":
+            if self.tab == "Models":
+                self.model_scope = self._next_scope(self.model_scope)
+                self.message = (MUTED, f"寫入範圍已切換為 {self.model_scope}")
+            elif self.tab == "Config":
+                self.config_scope = self._next_scope(self.config_scope)
+                self.message = (MUTED, f"寫入範圍已切換為 {self.config_scope}")
+            elif self.tab == "Constants":
+                self.scope = self._next_scope(self.scope)
+                self.message = (MUTED, f"常數寫入範圍：{self.scope}")
+        elif action == "probe_all":
+            self.probe_all()
+        elif action == "filter":
+            if self.tab == "Config":
+                self.config_filtering = self._editing = True
+                self._set_field(self.config_filter)
+                self.message = None
+            elif self.tab == "Constants":
+                self.filtering = self._editing = True
+                self._set_field(self.filter)
+                self.message = None
+        elif action == "clear_filter":
+            if self.tab == "Config":
+                self.config_filter = ""
+                self.cursor = 0
+                self._cache.clear()
+                self.toolbar_focus = resolve_action_focus(self._toolbar_buttons(), "filter")
+            elif self.tab == "Constants":
+                self.filter = ""
+                self.constant_cursor = 0
+                self._cache.clear()
+                self.toolbar_focus = resolve_action_focus(self._toolbar_buttons(), "filter")
+
+    def _enter_toolbar(self) -> None:
+        btns = self._toolbar_buttons()
+        if not btns:
+            self.zone = "tabs"
+            self.toolbar_focus = None
+            return
+        self.zone = "toolbar"
+        self.strip.reset()
+        self.toolbar_focus = resolve_action_focus(btns, self.toolbar_focus)
+
+    def _enter_body(self) -> None:
+        self.zone = "body"
+        self.toolbar_focus = None
+        self.strip.reset()
+
+    def _handle_tabs(self, key: str) -> None:
+        if key in ("escape", "c-c"):
+            self._close()
+        elif key == "right":
+            self._switch(1)
+        elif key == "left":
+            self._switch(-1)
+        elif key in ("down", "enter"):
+            if self._has_toolbar():
+                self._enter_toolbar()
+            else:
+                self._enter_body()
+
+    def _handle_toolbar(self, key: str) -> None:
+        btns = self._toolbar_buttons()
+        if key in ("escape", "c-c"):
+            self._close()
+        elif key == "up":
+            self.zone = "tabs"
+            self.toolbar_focus = None
+        elif key == "down":
+            self._enter_body()
+        elif key in ("left", "right"):
+            self.toolbar_focus = step_action_focus(btns, self.toolbar_focus, -1 if key == "left" else 1)
+        elif key == "enter":
+            self._activate_toolbar()
 
     def handle(self, key: str) -> None:
         if self.tab == "Models" and self.subview == "form" and self.form is not None:
             self.form.handle(key)
             if self.form.done:
                 self._finish_form()
-            return
-        if self.confirm_delete is not None:
-            self.confirm_delete = None
-            self.message = (MUTED, "已取消刪除")
-            return
-        if self.confirm_reset is not None:
-            self.confirm_reset = None
-            self.message = (MUTED, "已取消還原預設值")
             return
         if self.editing:
             self._handle_edit(key)
@@ -295,25 +426,36 @@ class SettingsPanel:
         if self.picking is not None:
             self._handle_pick(key)
             return
+        if key not in ("up", "down", "left", "right", "enter", "escape", "c-c"):
+            return
         if key != "enter":
             self.message = None
-        if key in ("escape", "c-c", "c-d"):
-            self._close()
-        elif key in ("right", "tab"):
-            self._switch(1)
-        elif key in ("left", "s-tab"):
-            self._switch(-1)
-        elif self.tab == "Config":
+        if self.zone == "tabs":
+            self._handle_tabs(key)
+            return
+        if self.zone == "toolbar":
+            self._handle_toolbar(key)
+            return
+        if self.tab == "Config":
             self._handle_config(key)
         elif self.tab == "Models":
             self._handle_models(key)
         elif self.tab == "Constants":
             self._handle_constants(key)
         else:
-            step = {"up": -1, "down": 1, "pageup": -self._page, "pagedown": self._page,
-                    "home": -10 ** 9, "end": 10 ** 9}.get(key)
-            if step is not None:
-                self.offsets[self.tab] = max(0, self.offsets[self.tab] + step)
+            self._handle_scroll_view(key)
+
+    def _handle_scroll_view(self, key: str) -> None:
+        if key in ("escape", "c-c"):
+            self._close()
+        elif key == "up":
+            if self.offsets[self.tab] <= 0:
+                self.zone = "tabs"
+            else:
+                self.offsets[self.tab] = max(0, self.offsets[self.tab] - 1)
+        elif key == "down":
+            if self._view_has_more:
+                self.offsets[self.tab] += 1
 
     def insert(self, text: str, *, pasted: bool = False) -> None:
         if self.tab == "Models" and self.subview == "form" and self.form is not None:
@@ -321,72 +463,18 @@ class SettingsPanel:
             if self.form.done:
                 self._finish_form()
             return
+        if not self.editing:
+            return
         text = paste_as_one_line(text)
         if not text:
             return
-        if self.editing:
-            delete_selection(self.field)
-            self.field.insert_text(text)
-            return
-        if pasted:
-            return
-        if self.confirm_delete is not None:
-            target, self.confirm_delete = self.confirm_delete, None
-            if text.lower() == "y":
-                self._delete_model_node(target)
-            else:
-                self.message = (MUTED, "已取消刪除")
-            return
-        if self.confirm_reset is not None:
-            name, self.confirm_reset = self.confirm_reset, None
-            if text.lower() == "y":
-                self._commit_constant(name, None)
-            else:
-                self.message = (MUTED, "已取消還原預設值")
-            return
-        if self.model_picking is not None:
-            if text == "q":
-                self.model_picking = None
-                self.message = (MUTED, "已取消修改")
-            elif text in PICK_CHAR_KEYS:
-                self._handle_model_pick(PICK_CHAR_KEYS[text])
-            return
-        if self.constant_picking is not None:
-            if text == "q":
-                self.constant_picking = None
-                self.message = (MUTED, "已取消修改")
-            elif text in PICK_CHAR_KEYS:
-                self._handle_constant_pick(PICK_CHAR_KEYS[text])
-            return
-        if self.sliding is not None:
-            if text == "q":
-                self.sliding = None
-            elif text in ("h", "l", "g", "G"):
-                self._handle_slide({"h": "left", "l": "right", "g": "home", "G": "end"}[text])
-            return
-        if self.picking is not None:
-            if text == "q":
-                self.picking = None
-            elif text in PICK_CHAR_KEYS:
-                self._handle_pick(PICK_CHAR_KEYS[text])
-            return
-        if text == "q":
-            self._close()
-        elif text in NAV_CHAR_KEYS:
-            self.handle(NAV_CHAR_KEYS[text])
-        elif text == " " and self.tab == "Config":
-            self._activate_config()
-        elif text == "/" and self.tab == "Config":
-            self.config_filtering = self.editing = True
-            self._set_field(self.config_filter)
-            self.message = None
-        elif self.tab == "Models":
-            self._models_text(text)
-        elif self.tab == "Constants":
-            self._constants_text(text)
+        delete_selection(self.field)
+        self.field.insert_text(text)
 
     def _switch(self, delta: int) -> None:
         self.tab = TABS[(TABS.index(self.tab) + delta) % len(TABS)]
+        self.toolbar_focus = None
+        self.strip.reset()
         self.message = None
         if self.tab == "Models" and self._models is not None:
             self._refresh_models()
@@ -411,27 +499,27 @@ class SettingsPanel:
 
     def _config_row(self) -> ConfigRow | None:
         rows = self.visible_config_rows()
-        if self.cursor <= 0 or self.cursor > len(rows):
+        if not rows or self.cursor < 0 or self.cursor >= len(rows):
             return None
-        return rows[self.cursor - 1]
+        return rows[self.cursor]
 
     def _handle_config(self, key: str) -> None:
-        n = 1 + len(self.visible_config_rows())
-        moves = {"up": -1, "down": 1, "pageup": -self._page, "pagedown": self._page}
-        if key in moves:
-            self.cursor = min(n - 1, max(0, self.cursor + moves[key]))
-        elif key == "home":
-            self.cursor = 0
-        elif key == "end":
-            self.cursor = n - 1
+        if key in ("escape", "c-c"):
+            self._close()
+            return
+        rows = self.visible_config_rows()
+        if key == "up":
+            if not rows or self.cursor <= 0:
+                self._enter_toolbar()
+            else:
+                self.cursor = max(0, self.cursor - 1)
+        elif key == "down":
+            if rows:
+                self.cursor = min(len(rows) - 1, self.cursor + 1)
         elif key == "enter":
             self._activate_config()
 
     def _activate_config(self) -> None:
-        if self.cursor == 0:
-            self.picking = UI_SCOPE_CYCLE.index(self.config_scope) if self.config_scope in UI_SCOPE_CYCLE else 0
-            self.message = None
-            return
         row = self._config_row()
         if row is not None:
             self._activate(row)
@@ -441,7 +529,8 @@ class SettingsPanel:
             self.message = (MUTED, USER_SCOPE_ONLY_MSG)
             return
         if row.kind == "bool":
-            self._commit(row.key, not bool(row.current))
+            self.picking = 0 if bool(row.current) else 1
+            self.message = None
         elif row.kind == "slider" and row.slider is not None:
             self.sliding = slider_index(row.slider, row.current)
             self.message = None
@@ -477,9 +566,12 @@ class SettingsPanel:
     def _handle_pick(self, key: str) -> None:
         if self.picking is None:
             return
-        is_scope = self.cursor == 0
-        row = None if is_scope else self._config_row()
-        choices: tuple[str, ...] = UI_SCOPE_CYCLE if is_scope else (row.choices if row is not None else ())
+        row = self._config_row()
+        if row is None:
+            self.picking = None
+            return
+        is_bool = row.kind == "bool"
+        choices: tuple[str, ...] = BOOL_LABELS if is_bool else row.choices
         if not choices:
             self.picking = None
             return
@@ -489,12 +581,15 @@ class SettingsPanel:
         elif action == "move":
             self.picking = nxt
         elif action == "confirm":
-            value, self.picking = choices[nxt], None
-            if is_scope:
-                self.config_scope = value
-                self.message = (MUTED, f"寫入範圍已切換為 {value}")
-            elif row is not None and value != row.current:
-                self._commit(row.key, value)
+            self.picking = None
+            if is_bool:
+                value: Any = nxt == 0
+                if value != bool(row.current):
+                    self._commit(row.key, value)
+            else:
+                chosen = choices[nxt]
+                if chosen != row.current:
+                    self._commit(row.key, chosen)
 
     def _reset_field(self, row: ConfigRow) -> None:
         from prompt_toolkit.document import Document
@@ -506,32 +601,38 @@ class SettingsPanel:
             self._handle_constant_edit(key)
             return
         if self.config_filtering:
-            if key in ("escape", "c-c", "c-d"):
+            if key in ("escape", "c-c"):
                 self.editing = self.config_filtering = False
                 self.config_filter = ""
                 self._set_field("")
-                self.cursor = min(self.cursor, len(self.rows))
+                self.cursor = 0
+                self.toolbar_focus = resolve_action_focus(self._toolbar_buttons(), "filter")
                 self._cache.clear()
             elif key == "enter":
                 self.config_filter = self.field.text.strip()
                 self.editing = self.config_filtering = False
-                self.cursor = 1 if self.visible_config_rows() else 0
+                self.cursor = 0
+                self.toolbar_focus = resolve_action_focus(self._toolbar_buttons(), "filter")
                 self._cache.clear()
             return
         row = self._config_row()
         if row is None:
             self.editing = False
             return
-        if key in ("escape", "c-c", "c-d"):
+        if key in ("escape", "c-c"):
             self.editing = False
             self._reset_field(row)
         elif key == "enter":
-            value, self.editing = self.field.text, False
-            self._reset_field(row)
+            value = self.field.text
             if row.secret and not value.strip():
+                self.editing = False
+                self._reset_field(row)
                 self.message = (MUTED, f"{row.key} 沒有修改（金鑰留空視為取消）")
-            else:
-                self._commit(row.key, value)
+            elif self._commit(row.key, value):
+                self.editing = False
+                updated = self._config_row()
+                if updated is not None:
+                    self._reset_field(updated)
 
     # ---- Models 分頁 ----
 
@@ -542,6 +643,9 @@ class SettingsPanel:
         all_rows = self.model_rows()
         if all_rows:
             self.model_cursor = max(0, min(self.model_cursor, len(all_rows) - 1))
+        names = {n.name for n in self.models_snap.nodes}
+        if self._selected_node_name not in names:
+            self._selected_node_name = self.models_snap.nodes[0].name if self.models_snap.nodes else None
 
     def _node_row(self, name: str) -> ModelNodeRow | None:
         return next((n for n in self.models_snap.nodes if n.name == name), None)
@@ -551,8 +655,8 @@ class SettingsPanel:
         return {role: str(by_role.get(role) or "") for role in VALID_ROLES}
 
     def model_rows(self) -> list[tuple[str, str]]:
-        out: list[tuple[str, str]] = [("scope", MODEL_SCOPE_ROW)]
-        out += [("node", n.name) for n in self.models_snap.nodes]
+        out: list[tuple[str, str]] = [("node", n.name) for n in self.models_snap.nodes]
+        out.append(("add", CREATE_MODEL_LABEL))
         out += [("role", role) for role in VALID_ROLES]
         return out
 
@@ -568,6 +672,11 @@ class SettingsPanel:
     def move_model_to(self, kind: str, value: str) -> None:
         rows = self.model_rows()
         self.model_cursor = next(i for i, r in enumerate(rows) if r == (kind, value))
+        self.zone = "body"
+        self.toolbar_focus = None
+        self.strip.reset()
+        if kind == "node":
+            self._selected_node_name = value
 
     def _bump_probe_gen(self, name: str) -> int:
         nxt = self._probe_gen.get(name, 0) + 1
@@ -596,7 +705,7 @@ class SettingsPanel:
         from penna.cli.panels.model import NodeForm, blank_node_draft
 
         self.model_picking = None
-        self.confirm_delete = None
+        self.strip.reset()
         self.message = None
         self.form = NodeForm(
             blank_node_draft(),
@@ -656,7 +765,7 @@ class SettingsPanel:
         from penna.cli.panels.model import NodeForm, draft_from_node
 
         self.model_picking = None
-        self.confirm_delete = None
+        self.strip.reset()
         self.message = None
         owning = row.scope if row.scope in UI_SCOPE_CYCLE else self.model_scope
         caps, probed_models = self._node_capabilities(name, row.config)
@@ -708,6 +817,13 @@ class SettingsPanel:
             self.move_model_to("node", cfg.name)
             if self._models.probe_node is not None:
                 self._start_probes([cfg.name])
+        else:
+            self.zone = "body"
+            self.toolbar_focus = None
+            self.strip.reset()
+
+    def _node_strip_narrow(self) -> bool:
+        return strip_is_narrow(self._last_width, _NODE_STRIP_BUTTONS)
 
     def _handle_models(self, key: str) -> None:
         if self._models is None:
@@ -715,45 +831,72 @@ class SettingsPanel:
         rows = self.model_rows()
         if not rows:
             return
-        moves = {"up": -1, "down": 1, "pageup": -self._page, "pagedown": self._page}
-        if key in moves:
-            self.model_cursor = min(len(rows) - 1, max(0, self.model_cursor + moves[key]))
-        elif key == "home":
-            self.model_cursor = 0
-        elif key == "end":
-            self.model_cursor = len(rows) - 1
+        kind, value = self.current_model_row()
+        if kind == "node":
+            narrow = self._node_strip_narrow()
+            if self.strip.confirm is not None:
+                if key in ("left", "right"):
+                    self.strip.step(_NODE_STRIP_BUTTONS, -1 if key == "left" else 1, narrow=narrow)
+                elif key == "enter":
+                    act, aid = self.strip.activate(_NODE_STRIP_BUTTONS, narrow=narrow)
+                    if act == "confirm_ok" and aid == "delete":
+                        self._delete_model_node(value)
+                    else:
+                        self.message = (MUTED, "已取消刪除")
+                elif key in ("escape", "c-c"):
+                    self.strip.escape()
+                    self.message = (MUTED, "已取消刪除")
+                return
+            if key in ("escape", "c-c"):
+                if not self.strip.escape():
+                    self._close()
+                return
+            if key in ("left", "right"):
+                self.strip.step(_NODE_STRIP_BUTTONS, -1 if key == "left" else 1, narrow=narrow)
+                return
+            if key == "enter":
+                act, aid = self.strip.activate(_NODE_STRIP_BUTTONS, narrow=narrow)
+                if act == "action":
+                    if aid == "edit":
+                        self._selected_node_name = value
+                        self.open_edit_form(value)
+                    elif aid == "probe":
+                        self._selected_node_name = value
+                        self._start_probes([value])
+                    elif aid == "delete":
+                        self._selected_node_name = value
+                        self._ask_delete_model_node(value)
+                return
+        elif key in ("escape", "c-c"):
+            self._close()
+            return
+        if key == "up":
+            if self.model_cursor <= 0:
+                self._enter_toolbar()
+                return
+            self.model_cursor -= 1
+            self.strip.reset()
+            nk, nv = self.current_model_row()
+            if nk == "node":
+                self._selected_node_name = nv
+        elif key == "down":
+            if self.model_cursor < len(rows) - 1:
+                self.model_cursor += 1
+                self.strip.reset()
+                nk, nv = self.current_model_row()
+                if nk == "node":
+                    self._selected_node_name = nv
         elif key == "enter":
             self._activate_model_row()
-        elif key == "delete":
-            self._ask_delete_model_node()
-
-    def _models_text(self, text: str) -> None:
-        if self._models is None:
-            return
-        if text == "a":
-            self.open_add_form()
-        elif text == "e":
-            name = self.selected_model_node()
-            if name is not None:
-                self.open_edit_form(name)
-            else:
-                self.message = (MUTED, "先移到要編輯的節點列")
-        elif text == "d":
-            self._ask_delete_model_node()
-        elif text == "p":
-            self.probe_selected()
-        elif text == "P":
-            self.probe_all()
-        elif text == " ":
-            kind, value = self.current_model_row()
-            if kind in ("role", "scope"):
-                self._start_model_pick(kind, value)
 
     def _activate_model_row(self) -> None:
         kind, value = self.current_model_row()
         if kind == "node":
+            self._selected_node_name = value
             self.open_edit_form(value)
-        elif kind in ("role", "scope"):
+        elif kind == "add":
+            self.open_add_form()
+        elif kind == "role":
             self._start_model_pick(kind, value)
 
     def _model_pick_options(self, kind: str) -> list[str]:
@@ -763,7 +906,7 @@ class SettingsPanel:
 
     def _start_model_pick(self, kind: str, target: str) -> None:
         if kind == "role" and not self.models_snap.nodes:
-            self.message = (MUTED, "尚未新增節點，請先按 a 新增")
+            self.message = (MUTED, f"尚未設定模型節點，請先選擇 [ {CREATE_MODEL_LABEL} ]")
             return
         options = self._model_pick_options(kind)
         now = self.model_scope if kind == "scope" else self._routes_dict().get(target, "")
@@ -784,10 +927,7 @@ class SettingsPanel:
         elif action == "confirm":
             chosen = options[nxt]
             self.model_picking = None
-            if kind == "scope":
-                self.model_scope = chosen
-                self.message = (MUTED, f"寫入範圍已切換為 {chosen}")
-            elif self._models is not None:
+            if self._models is not None:
                 ok, msg = _message_from_result(self._models.on_set_route(target, chosen, self.model_scope))
                 self.message = msg
                 if ok:
@@ -797,31 +937,32 @@ class SettingsPanel:
                 self.rows = self._rows_fn()
                 self._cache.clear()
 
-    def _ask_delete_model_node(self) -> None:
+    def _ask_delete_model_node(self, name: str | None = None) -> None:
         if self._models is None:
             return
-        name = self.selected_model_node()
-        if name is None:
+        target = name if name is not None else self.selected_model_node()
+        if target is None:
             self.message = (MUTED, "先移到要刪除的節點列")
             return
-        row = self._node_row(name)
+        row = self._node_row(target)
         owning = row.scope if (row is not None and row.scope) else self.model_scope
         affected: list[tuple[str, str]] = []
         if self._models.inspect_delete is not None:
-            inspected_scope, affected = self._models.inspect_delete(name)
+            inspected_scope, affected = self._models.inspect_delete(target)
             if inspected_scope:
                 owning = inspected_scope
         else:
             routes = self._routes_dict()
-            affected = [(owning or "session", r) for r in VALID_ROLES if routes.get(r) == name]
-        self.confirm_delete = name
+            affected = [(owning or "session", r) for r in VALID_ROLES if routes.get(r) == target]
         scope_tag = f"{owning} " if owning else ""
         if affected:
             refs = "、".join(f"{sc}:{role}" for sc, role in affected)
             extra = f"（將同時清除受影響路由：{refs}）"
         else:
             extra = ""
-        self.message = (WARN, f"刪除 {scope_tag}節點 {name}{extra}？按 y 確認，按 n 或 Esc 取消")
+        msg = f"確定刪除 {scope_tag}節點 {target}{extra}？"
+        self.strip.enter_confirm(ConfirmSpec("delete", "確認刪除", message=msg))
+        self.message = (WARN, msg)
 
     def _delete_model_node(self, name: str) -> None:
         if self._models is None:
@@ -842,7 +983,7 @@ class SettingsPanel:
     def probe_selected(self) -> None:
         name = self.selected_model_node()
         if name is None:
-            self.message = (MUTED, "先移到要探測的節點列，或按 P 探測全部節點")
+            self.message = (MUTED, "請先選擇要探測的節點，或使用 [全部探測]")
             return
         self._start_probes([name])
 
@@ -857,7 +998,7 @@ class SettingsPanel:
         if self._models is None or self._models.probe_node is None:
             self.message = (MUTED, "目前未設定探測函式")
             return
-        items: list[tuple[str, Any, int, tuple[Any, ...]]] = []
+        items: list[tuple[str, Any, int, tuple[object, ...]]] = []
         for n in names:
             row = self._node_row(n)
             if row is None:
@@ -890,13 +1031,13 @@ class SettingsPanel:
         self._probe_tasks.add(handle)
         handle.add_done_callback(self._probe_tasks.discard)
 
-    async def _run_probes_concurrent(self, items: list[tuple[str, Any, int, tuple[Any, ...]]]) -> None:
+    async def _run_probes_concurrent(self, items: list[tuple[str, Any, int, tuple[object, ...]]]) -> None:
         assert self._models is not None and self._models.probe_node is not None
         probe_fn = self._models.probe_node
         fanout = max(1, int_constant("IO_FANOUT"))
         sem = asyncio.Semaphore(fanout)
 
-        async def _probe_one(name: str, cfg: Any, gen: int, fp: tuple[Any, ...]) -> None:
+        async def _probe_one(name: str, cfg: Any, gen: int, fp: tuple[object, ...]) -> None:
             try:
                 async with sem:
                     result: Any = await probe_fn(name, cfg)
@@ -930,30 +1071,63 @@ class SettingsPanel:
             return self.constant_rows
         return [r for r in self.constant_rows if needle in r.name.lower() or needle in r.description.lower()]
 
+    @staticmethod
+    def _is_constant_modified(row: ConstantRow) -> bool:
+        return row.shown != row.default
+
     def _constant_row(self) -> ConstantRow | None:
         rows = self.visible_constants()
-        if self.constant_cursor <= 0 or not rows:
+        if not rows:
             return None
-        self.constant_cursor = min(self.constant_cursor, len(rows))
-        return rows[self.constant_cursor - 1]
+        self.constant_cursor = max(0, min(self.constant_cursor, len(rows) - 1))
+        return rows[self.constant_cursor]
 
     def _handle_constants(self, key: str) -> None:
-        n = 1 + len(self.visible_constants())
-        moves = {"up": -1, "down": 1, "pageup": -self._page, "pagedown": self._page}
-        if key in moves:
-            self.constant_cursor = min(n - 1, max(0, self.constant_cursor + moves[key]))
-        elif key == "home":
-            self.constant_cursor = 0
-        elif key == "end":
-            self.constant_cursor = n - 1
+        rows = self.visible_constants()
+        row = self._constant_row()
+        modified = row is not None and self._is_constant_modified(row) and self.on_constant is not None
+        if self.strip.confirm is not None and row is not None:
+            if key in ("left", "right"):
+                self.strip.step(_RESET_STRIP_BUTTONS, -1 if key == "left" else 1, narrow=False)
+            elif key == "enter":
+                act, aid = self.strip.activate(_RESET_STRIP_BUTTONS, narrow=False)
+                if act == "confirm_ok" and aid == "reset":
+                    self._commit_constant(row.name, None)
+                else:
+                    self.message = (MUTED, "已取消還原預設值")
+            elif key in ("escape", "c-c"):
+                self.strip.escape()
+                self.message = (MUTED, "已取消還原預設值")
+            return
+        if key in ("escape", "c-c"):
+            self._close()
+            return
+        if modified and self.strip.action_id == "reset" and row is not None:
+            if key == "left":
+                self.strip.action_id = None
+                return
+            if key == "enter":
+                msg = f"確定還原 {row.name} 為預設值？"
+                self.strip.enter_confirm(ConfirmSpec("reset", "確認還原", message=msg))
+                self.message = (WARN, msg)
+                return
+        if key == "right" and modified:
+            self.strip.action_id = "reset"
+            return
+        if key == "up":
+            if not rows or self.constant_cursor <= 0:
+                self._enter_toolbar()
+            else:
+                self.constant_cursor -= 1
+                self.strip.reset()
+        elif key == "down":
+            if rows and self.constant_cursor < len(rows) - 1:
+                self.constant_cursor += 1
+                self.strip.reset()
         elif key == "enter":
             self._activate_constant()
 
     def _activate_constant(self) -> None:
-        if self.constant_cursor == 0:
-            self.constant_picking = UI_SCOPE_CYCLE.index(self.scope) if self.scope in UI_SCOPE_CYCLE else 0
-            self.message = None
-            return
         self._edit_constant()
 
     def _handle_constant_pick(self, key: str) -> None:
@@ -970,19 +1144,6 @@ class SettingsPanel:
             self.scope = chosen
             self.message = (MUTED, f"常數寫入範圍：{chosen}")
 
-    def _constants_text(self, text: str) -> None:
-        if text == "/":
-            self.filtering = self.editing = True
-            self._set_field(self.filter)
-            self.message = None
-        elif text == " ":
-            self._activate_constant()
-        elif text == "r":
-            row = self._constant_row()
-            if row is not None and self.on_constant is not None:
-                self.confirm_reset = row.name
-                self.message = (WARN, f"還原 {row.name} 為預設值？按 y 確認，按 n 或 Esc 取消")
-
     def _edit_constant(self) -> None:
         row = self._constant_row()
         if row is not None and self.on_constant is not None:
@@ -996,39 +1157,49 @@ class SettingsPanel:
         self.field.reset(Document(text, len(text)))
 
     def _handle_constant_edit(self, key: str) -> None:
-        if key in ("escape", "c-c", "c-d"):
-            self.editing = self.filtering = False
-            self.constant_cursor = min(self.constant_cursor, len(self.visible_constants()))
-        elif key == "enter":
-            value, was_filtering = self.field.text, self.filtering
+        if key in ("escape", "c-c"):
+            was_filtering = self.filtering
             self.editing = self.filtering = False
             if was_filtering:
+                self.toolbar_focus = resolve_action_focus(self._toolbar_buttons(), "filter")
+        elif key == "enter":
+            value, was_filtering = self.field.text, self.filtering
+            if was_filtering:
+                self.editing = self.filtering = False
                 self.filter = value.strip()
-                self.constant_cursor = 1 if self.visible_constants() else 0
+                self.constant_cursor = 0
+                self.toolbar_focus = resolve_action_focus(self._toolbar_buttons(), "filter")
                 self._cache.clear()
                 return
             row = self._constant_row()
             if row is None:
+                self.editing = False
                 return
             if not value.strip():
+                self.editing = False
                 self.message = (MUTED, f"{row.name} 沒有修改（留空視為取消）")
-            else:
-                self._commit_constant(row.name, value)
+            elif self._commit_constant(row.name, value):
+                self.editing = False
 
-    def _commit_constant(self, name: str, raw: str | None) -> None:
+    def _commit_constant(self, name: str, raw: str | None) -> bool:
         assert self.on_constant is not None
-        _, msg = _message_from_result(self.on_constant(name, raw, self.scope))
+        ok, msg = _message_from_result(self.on_constant(name, raw, self.scope))
         self.message = msg
-        if self._constants_fn is not None:
-            self.constant_rows = self._constants_fn()
-        self._cache.clear()
+        if ok:
+            if self._constants_fn is not None:
+                self.constant_rows = self._constants_fn()
+            self._cache.clear()
+        return ok
 
-    def _commit(self, key: str, value: Any) -> None:
-        _, msg = _message_from_result(self.on_set(key, value, self.config_scope))
+    def _commit(self, key: str, value: Any) -> bool:
+        ok, msg = _message_from_result(self.on_set(key, value, self.config_scope))
         self.message = msg
-        self.rows = self._rows_fn()
-        self.cursor = min(self.cursor, len(self.visible_config_rows()))
-        self._cache.clear()
+        if ok:
+            self.rows = self._rows_fn()
+            rows = self.visible_config_rows()
+            self.cursor = max(0, min(self.cursor, len(rows) - 1)) if rows else 0
+            self._cache.clear()
+        return ok
 
     def view_lines(self, tab: str, width: int) -> list[Fragments]:
         key = (tab, width)
@@ -1039,14 +1210,24 @@ class SettingsPanel:
                 self._cache[key] = [[(ERROR, f"無法顯示這個分頁：{e}")]]
         return self._cache[key]
 
+    def _llm_judges_enabled(self) -> bool | None:
+        for r in self.rows:
+            if r.key == "llm_judges_enabled":
+                return bool(r.current)
+        return None
+
     def render(self, width: int, height: int) -> Fragments:
         if self.tab == "Models" and self.subview == "form" and self.form is not None:
             return self.form.render(width, height)
         width, height = max(30, width), max(8, height)
+        self._last_width = width
         toast: Fragments | None = [self.message] if self.message is not None else None
         toast_h = 1 if toast is not None else 0
-        body_h = max(1, height - 4 - toast_h)
+        toolbar_btns = self._toolbar_buttons()
+        has_toolbar = bool(toolbar_btns)
+        body_h = max(1, height - 3 - (1 if has_toolbar else 0) - toast_h)
         self._page = max(1, body_h - 1)
+        self._view_has_more = False
         if self.tab == "Config":
             body, foot = self._config_lines(width, body_h)
         elif self.tab == "Models":
@@ -1059,13 +1240,28 @@ class SettingsPanel:
             self.offsets[self.tab] = top
             body = content[top:top + body_h]
             more = len(content) - top - body_h
-            foot = [(DIM, f"還有 {more} 行 · ↓/PgDn 往下" if more > 0 else ("↑ 往上捲" if top else ""))]
+            self._view_has_more = more > 0
+            foot = [(MUTED, f"尚有 {more} 行" if more > 0 else ("已在底端" if top else ""))]
+        toolbar: Fragments | None = None
+        if has_toolbar:
+            toolbar_active = self.zone == "toolbar"
+            if toolbar_active:
+                self.toolbar_focus = resolve_action_focus(toolbar_btns, self.toolbar_focus)
+            editing_id = "filter" if (self.editing and (self.config_filtering or self.filtering)) else None
+            toolbar = render_toolbar_row(
+                toolbar_btns,
+                self.toolbar_focus if toolbar_active else None,
+                width,
+                active=toolbar_active,
+                editing_id=editing_id,
+                field=self.field if editing_id is not None else None,
+            )
         return render_panel_frame(
             self._tab_bar(width),
             body,
-            self._hint_line(),
             width,
             body_h,
+            toolbar=toolbar,
             footer=foot,
             toast=toast,
         )
@@ -1080,123 +1276,124 @@ class SettingsPanel:
             style_mode="reverse",
             separator=("", " "),
             hide_prefix_when_narrow=True,
+            focused=(self.zone == "tabs"),
         )
 
-    def _scope_row_fragments(self, label_w: int, value_w: int, on: bool, picking: bool,
-                             current: str, pick_idx: int) -> Fragments:
-        accent = current_theme().accent
-        active_idx = pick_idx if picking else (UI_SCOPE_CYCLE.index(current) if current in UI_SCOPE_CYCLE else -1)
-        line: Fragments = [(f"bold fg:{accent}" if on else "", ("❯ " if on else "  ") + fit(MODEL_SCOPE_ROW, label_w))]
-        line.extend(OptionPicker(UI_SCOPE_CYCLE, active_idx).render_pills(
-            value_w, picking=picking, accent=accent, truncate=False,
-        ))
-        return line
+    def _model_node_label_frags(
+        self,
+        row: ModelNodeRow,
+        *,
+        on: bool,
+        name_w: int,
+        accent: str,
+    ) -> Fragments:
+        status_text, status_style = self.model_status(row.name)
+        lead = "lead" in row.roles
+        scope_tag = f"[{row.scope}]" if row.scope else ""
+        slot_tag = f"{row.slots}槽({row.slot_source})"
+        facts = f"{row.provider} · {row.tier} · {row.model or '(自動)'} · {slot_tag}" + (f" · {scope_tag}" if scope_tag else "")
+        roles_text = ", ".join(row.roles) or "—"
+        return [
+            (f"bold fg:{accent}" if on else ("bold" if lead else ""), fit(row.name, name_w)),
+            ("", f"{facts} "),
+            (DIM, f"{roles_text} "),
+            (status_style, status_text),
+        ]
 
-    def _hint_line(self) -> Fragments:
-        if self.editing and (self.filtering or self.config_filtering):
-            return [(DIM, HINT_FILTER)]
-        if self.editing and self.tab == "Constants":
-            row = self._constant_row()
-            return [(DIM, f"輸入新值後按 Enter 儲存 · Esc 取消 · 範圍 {row.bounds}" if row else HINT_EDIT)]
-        if self.editing:
-            return [(DIM, HINT_EDIT)]
-        if self.sliding is not None:
-            return [(DIM, HINT_SLIDER)]
-        if self.model_picking is not None:
-            return [(DIM, HINT_MODELS_PICK if self.model_picking[0] == "role" else HINT_PICK)]
-        if self.picking is not None or self.constant_picking is not None:
-            return [(DIM, HINT_PICK)]
-        if self.tab == "Models" and self._models is not None:
-            kind, _ = self.current_model_row()
-            if kind == "node":
-                return [(DIM, HINT_MODELS_NODES)]
-            if kind == "role":
-                return [(DIM, HINT_MODELS_ROLES)]
-            return [(DIM, HINT_SCOPE)]
-        if self.tab == "Config" and self.cursor == 0:
-            return [(DIM, HINT_SCOPE)]
-        if self.tab == "Constants" and self.constant_cursor == 0:
-            return [(DIM, HINT_SCOPE)]
-        return [(DIM, {"Config": HINT_CONFIG, "Constants": HINT_CONSTANTS}.get(self.tab, HINT_VIEW))]
+    def _render_model_role_row(
+        self,
+        role: str,
+        *,
+        on: bool,
+        routes: dict[str, str],
+        role_w: int,
+        width: int,
+        accent: str,
+    ) -> Fragments:
+        picking_role = on and self.model_picking is not None and self.model_picking[0] == "role" and self.model_picking[1] == role
+        if picking_role and self.model_picking is not None:
+            opts = self._model_pick_options("role")
+            assigned = opts[self.model_picking[2]] if self.model_picking[2] < len(opts) else ""
+        else:
+            assigned = routes.get(role, "")
+        empty_label = UNASSIGNED if role == "lead" else AUTO_ROUTE_LABEL
+        shown_val = assigned if assigned else empty_label
+        line: Fragments = [(f"bold fg:{accent}" if on else "", ("❯ " if on else "  ") + fit(role, role_w))]
+        if picking_role:
+            val_style, val_text = f"reverse bold fg:{accent}", f" ‹ {shown_val} › "
+        elif on:
+            val_style, val_text = (f"bold fg:{accent}" if assigned else DIM), f"   {shown_val}   "
+        else:
+            val_style, val_text = ("" if assigned else DIM), f"   {shown_val}   "
+        line.append((val_style, val_text))
+        return clip(line, width)
 
     def _models_lines(self, width: int, height: int) -> tuple[list[Fragments], Fragments]:
         if self._models is None:
-            return [[(DIM, "尚未掛載模型管理")]], []
+            return [[(MUTED, "尚未掛載模型管理")]], []
         accent = current_theme().accent
         cur_kind, cur_val = self.current_model_row()
         nodes = self.models_snap.nodes
         routes = self._routes_dict()
-        role_w = max(_cwidth(r) for r in (*VALID_ROLES, MODEL_SCOPE_ROW)) + 2
-        name_w = min(22, max([_cwidth(n.name) for n in nodes] + [4]) + 2)
-        on_scope = cur_kind == "scope"
-        picking_scope = on_scope and self.model_picking is not None and self.model_picking[0] == "scope"
-        scope_idx = self.model_picking[2] if picking_scope and self.model_picking is not None else 0
-        scope_line = self._scope_row_fragments(role_w, max(0, width - 2 - role_w), on_scope, picking_scope,
-                                               self.model_scope, scope_idx)
-        lines: list[Fragments] = [clip(scope_line, width), [],
-                                  [(DIM, " 節點（Enter 編輯 · a 新增 · d 刪除 · p/P 探測 · 編輯後立即原子儲存）")]]
-        cursor_line = 0
+        role_w = max(_cwidth(r) for r in VALID_ROLES) + 2
+        name_w = min(20, max([_cwidth(n.name) for n in nodes] + [4]) + 2)
+        in_body = self.zone == "body"
+        lines: list[Fragments] = [[("bold", " 節點")]]
+        cursor_start = 0
+        cursor_end = 0
         for row in nodes:
-            on = cur_kind == "node" and cur_val == row.name
-            status_text, status_style = self.model_status(row.name)
-            lead = "lead" in row.roles
-            line: Fragments = [(
-                f"bold fg:{accent}" if on else ("bold" if lead else ""),
-                ("❯ " if on else "  ") + fit(row.name, name_w),
-            )]
-            scope_tag = f"[{row.scope}]" if row.scope else ""
-            slot_tag = f"{row.slots}槽({row.slot_source})"
-            facts = f"{row.provider} · {row.tier} · {row.model or '(自動)'} · {slot_tag}" + (f" · {scope_tag}" if scope_tag else "")
-            roles_text = ", ".join(row.roles) or "—"
-            status_w = max(12, _cwidth(status_text) + 1)
-            rest = max(0, width - 2 - name_w - status_w - 1)
-            text_w = (rest * 3) // 4
-            line += [
-                ("", fit(facts, text_w)),
-                (DIM, fit(roles_text, max(0, rest - text_w))),
-                ("", " "),
-                (status_style, fit(status_text, status_w)),
-            ]
+            on = in_body and cur_kind == "node" and cur_val == row.name
+            label_frags = self._model_node_label_frags(row, on=on, name_w=name_w, accent=accent)
+            row_lines = render_inline_strip_row(
+                label_frags,
+                _NODE_STRIP_BUTTONS,
+                self.strip,
+                width,
+                focused=on,
+                accent=accent,
+            )
             if on:
-                cursor_line = len(lines)
-            lines.append(clip(line, width))
+                cursor_start = len(lines)
+                cursor_end = cursor_start + len(row_lines) - 1
+            lines.extend(row_lines)
         if not nodes:
-            lines.append([(MUTED, "  （沒有節點，按 a 新增）")])
+            lines.append([(MUTED, "  （尚未設定模型節點）")])
 
-        lines += [[], [(DIM, " 角色分流（Enter 選取並立即原子儲存）")]]
+        on_add = in_body and cur_kind == "add"
+        if on_add:
+            cursor_start = cursor_end = len(lines)
+        lines.append(render_creation_slot(CREATE_MODEL_LABEL, focused=on_add, width=width, accent=accent))
+
+        lines += [[], [("bold", " 角色分流")]]
+        judges_on = self._llm_judges_enabled()
         for role in VALID_ROLES:
-            on = cur_kind == "role" and cur_val == role
-            picking_role = on and self.model_picking is not None and self.model_picking[0] == "role" and self.model_picking[1] == role
-            if picking_role and self.model_picking is not None:
-                opts = self._model_pick_options("role")
-                assigned = opts[self.model_picking[2]] if self.model_picking[2] < len(opts) else ""
-            else:
-                assigned = routes.get(role, "")
-            empty_label = UNASSIGNED if role == "lead" else AUTO_ROUTE_LABEL
-            shown_val = assigned if assigned else empty_label
-            line = [(f"bold fg:{accent}" if on else "", ("❯ " if on else "  ") + fit(role, role_w))]
-            if picking_role:
-                val_style = f"reverse bold fg:{accent}"
-                val_text = f" ‹ {shown_val} › "
-            elif on:
-                val_style = f"bold fg:{accent}" if assigned else DIM
-                val_text = f"   {shown_val}   "
-            else:
-                val_style = "" if assigned else DIM
-                val_text = f"   {shown_val}   "
-            line.append((val_style, val_text))
+            on = in_body and cur_kind == "role" and cur_val == role
             if on:
-                cursor_line = len(lines)
-            lines.append(clip(line, width))
+                cursor_start = cursor_end = len(lines)
+            lines.append(self._render_model_role_row(
+                role, on=on, routes=routes, role_w=role_w, width=width, accent=accent,
+            ))
+            if role == "classifier" and routes.get("classifier") and judges_on is False:
+                warn_line = clip(
+                    [(WARN, "  ⚠ llm_judges_enabled 目前關閉，classifier 尚未生效（請至 Config 分頁開啟）")],
+                    width,
+                )
+                lines.append(warn_line)
+                if on:
+                    cursor_end = len(lines) - 1
 
         top = self.offsets["Models"]
-        top = min(max(top, cursor_line - height + 1), max(0, cursor_line - 1))
+        top = max(top, cursor_end - height + 1)
+        top = min(top, max(0, cursor_start - 1))
         top = max(0, min(top, max(0, len(lines) - height)))
         self.offsets["Models"] = top
-        shown = lines[top:top + height]
-        return shown, self._models_detail(width)
+        return lines[top:top + height], self._models_detail(width)
 
     def _models_detail(self, width: int) -> Fragments:
+        if self.zone == "toolbar":
+            target_path = self._models.targets.get(self.model_scope, "") if self._models else ""
+            tail = f"：{target_path}" if target_path else ""
+            return [(MUTED, fit(f"寫入範圍 {self.model_scope}{tail}（新增節點與角色分流的目標設定檔）", width))]
         kind, value = self.current_model_row()
         if kind == "node":
             row = self._node_row(value)
@@ -1209,22 +1406,24 @@ class SettingsPanel:
                     scope_note = f" · 範圍 {row.scope}" if row.scope else ""
                     text = f"位址 {url} · {row.slots} 槽（{row.slot_source}）{scope_note}"
                 return [(MUTED, fit(f"{value}：{text}", width))]
+        if kind == "add":
+            target_path = self._models.targets.get(self.model_scope, "") if self._models else ""
+            tail = f"（寫入 {self.model_scope}：{target_path}）" if target_path else f"（寫入 {self.model_scope}）"
+            return [(MUTED, fit(f"按 Enter 開啟空白表單新增模型節點{tail}", width))]
         if kind == "role":
             if value == "classifier":
-                return [(MUTED, fit(f"classifier：按 Enter 選取並立即儲存（可設為 {AUTO_ROUTE_LABEL}）；綁定不會自動開啟 llm_judges_enabled", width))]
+                return [(MUTED, fit(f"classifier：按 Enter 選擇節點（可設為 {AUTO_ROUTE_LABEL}）；綁定不會自動開啟 llm_judges_enabled", width))]
             empty_label = UNASSIGNED if value == "lead" else AUTO_ROUTE_LABEL
-            return [(MUTED, fit(f"{value}：按 Enter 選取此角色分流並立即儲存（可設為 {empty_label}）", width))]
-        target_path = self._models.targets.get(self.model_scope, "") if self._models else ""
-        tail = f"：{target_path}" if target_path else ""
-        return [(MUTED, fit(f"寫入範圍 {self.model_scope}{tail}（新增節點與角色分流的目標設定檔）", width))]
+            return [(MUTED, fit(f"{value}：按 Enter 選擇節點（可設為 {empty_label}）", width))]
+        return [(MUTED, "")]
 
     def _config_filter_line(self, width: int, visible_count: int, total: int) -> Fragments:
         if self.config_filtering:
-            filter_line: Fragments = [(MUTED, " 篩選 /")] + self._field_fragments(max(8, width - 8))
+            filter_line: Fragments = [(MUTED, f" 篩選中（顯示 {visible_count} / {total} 項）")]
         elif self.config_filter:
-            filter_line = [(MUTED, f" 篩選 /{self.config_filter}（顯示 {visible_count} / {total} 項）")]
+            filter_line = [(MUTED, f" 篩選：{self.config_filter}（顯示 {visible_count} / {total} 項）")]
         else:
-            filter_line = [(MUTED, f" 共 {total} 項 · 按 / 篩選")]
+            filter_line = [(MUTED, f" 共 {total} 項")]
         return clip(filter_line, width)
 
     def _config_section_header(self, group_id: str, width: int) -> Fragments:
@@ -1320,27 +1519,21 @@ class SettingsPanel:
         rows = self.visible_config_rows()
         total = len(all_rows)
         accent = current_theme().accent
-        display_cursor = 0 if not rows else max(0, min(self.cursor, len(rows)))
+        in_body = self.zone == "body"
         if not self.config_filtering:
-            self.cursor = display_cursor
-        on_scope = display_cursor == 0
-        picking_scope = on_scope and self.picking is not None
+            self.cursor = max(0, min(self.cursor, len(rows) - 1)) if rows else 0
 
         key_w, value_w, scope_w, mark_w = self._config_column_layout(width)
-        scope_line = self._scope_row_fragments(key_w, value_w, on_scope, picking_scope, self.config_scope,
-                                               self.picking or 0)
-        scope_line.append((DIM, " " + fit("", scope_w)))
         filter_line = self._config_filter_line(width, len(rows), total)
 
         if not rows:
             body: list[Fragments] = [
-                clip(scope_line, width),
                 filter_line,
                 [(DIM, "  沒有符合篩選的設定" if total else "  沒有可調整的設定")],
             ]
             body += [[] for _ in range(max(0, height - len(body) - 1))]
-            body.append([(MUTED, fit(f"寫入範圍 {self.config_scope}（修改設定時寫入的設定檔；按 / 可篩選設定）", width))])
-            return body, [(MUTED, fit("Enter 選擇寫入範圍（user 為全域，project 為專案共用）", width))]
+            body.append([(MUTED, fit(f"寫入範圍 {self.config_scope}（修改設定時寫入的設定檔）", width))])
+            return body, [(MUTED, fit("user 為全域設定，project 為專案共用設定", width))]
 
         entries: list[tuple[str, int]] = []
         last_group: str | None = None
@@ -1350,14 +1543,11 @@ class SettingsPanel:
                 last_group = r.group
             entries.append(("r", i))
 
-        list_h = max(1, height - 3)
-        if on_scope:
-            top, cur_idx = 0, -1
-        else:
-            cur_idx = display_cursor - 1
-            at = next(k for k, (kind, i) in enumerate(entries) if kind == "r" and i == cur_idx)
-            at_top = at - 1 if list_h >= 2 and at > 0 and entries[at - 1][0] == "h" else at
-            top = max(0, min(max(self.offsets["Config"], at - list_h + 1), at_top))
+        list_h = max(1, height - 2)
+        cur_idx = max(0, min(self.cursor, len(rows) - 1))
+        at = next(k for k, (kind, i) in enumerate(entries) if kind == "r" and i == cur_idx)
+        at_top = at - 1 if list_h >= 2 and at > 0 and entries[at - 1][0] == "h" else at
+        top = max(0, min(max(self.offsets["Config"], at - list_h + 1), at_top))
         self.offsets["Config"] = top
 
         out: list[Fragments] = []
@@ -1367,16 +1557,16 @@ class SettingsPanel:
                 out.append(self._config_section_header(r.group, width))
             else:
                 out.append(self._config_row_line(
-                    r, i == cur_idx,
+                    r, in_body and i == cur_idx,
                     key_w=key_w, value_w=value_w, scope_w=scope_w, mark_w=mark_w,
                     accent=accent, width=width,
                 ))
 
-        body = [clip(scope_line, width), filter_line] + out
+        body = [filter_line] + out
         body += [[] for _ in range(max(0, list_h - len(out)))]
-        if on_scope:
-            body.append([(MUTED, fit(f"寫入範圍 {self.config_scope}（修改設定時寫入的設定檔；按 / 可篩選設定）", width))])
-            return body, [(MUTED, fit("Enter 選擇寫入範圍（user 為全域，project 為專案共用）", width))]
+        if self.zone == "toolbar":
+            body.append([(MUTED, fit(f"寫入範圍 {self.config_scope}（修改設定時寫入的設定檔）", width))])
+            return body, [(MUTED, fit("user 為全域設定，project 為專案共用設定", width))]
         cur = rows[cur_idx]
         body.append([(MUTED, fit(f"{cur.key}：{cur.description}", width))])
         return body, self._config_footer(cur, width)
@@ -1394,9 +1584,9 @@ class SettingsPanel:
 
     def _constants_filter_line(self, width: int, visible_count: int, total: int) -> Fragments:
         if self.filtering:
-            filter_line: Fragments = [(MUTED, " 篩選 /")] + self._field_fragments(max(8, width - 8))
+            filter_line: Fragments = [(MUTED, f" 篩選中（{visible_count}/{total}）")]
         else:
-            tail = f" 篩選 /{self.filter}（{visible_count}/{total}）" if self.filter else f" 共 {total} 項"
+            tail = f" 篩選：{self.filter}（{visible_count}/{total}）" if self.filter else f" 共 {total} 項"
             filter_line = [(MUTED, tail)]
         return clip(filter_line, width)
 
@@ -1422,6 +1612,7 @@ class SettingsPanel:
         on: bool,
         layout: tuple[int, int, int, int, int, bool, bool],
         accent: str,
+        width: int,
     ) -> Fragments:
         name_w, val_w, def_w, bounds_w, src_w, show_default, show_bounds = layout
         bad = bool(r.error)
@@ -1442,7 +1633,23 @@ class SettingsPanel:
         if bad:
             marks.append(("fg:#ef4444", "✗" if not marks else " ✗"))
         line += marks
-        return line
+        if on and not self.editing and self._is_constant_modified(r) and self.on_constant is not None:
+            raw_acc = current_theme().accent
+            if self.strip.confirm is not None:
+                ok_style = f"reverse bold fg:{raw_acc}" if self.strip.confirm_focus == "confirm" else f"bold {WARN}"
+                cancel_style = f"reverse bold fg:{raw_acc}" if self.strip.confirm_focus == "cancel" else f"bold fg:{raw_acc}"
+                suffix: Fragments = [("", " "), (ok_style, "[確認還原]"), ("", " "), (cancel_style, "[取消]")]
+            else:
+                rst_style = f"reverse bold fg:{raw_acc}" if self.strip.action_id == "reset" else f"bold {WARN}"
+                suffix = [("", " "), (rst_style, "[還原預設]")]
+            suffix_w = sum(_cwidth(t) for _, t in suffix)
+            left_room = max(0, width - suffix_w)
+            left_frags = clip(line, left_room)
+            used = sum(_cwidth(t) for _, t in left_frags)
+            if used < left_room:
+                left_frags.append(("", " " * (left_room - used)))
+            return clip(left_frags + suffix, width)
+        return clip(line, width)
 
     def _constants_footer(self, cur: ConstantRow, width: int) -> Fragments:
         facts = [f"預設 {cur.default}", f"範圍 {cur.bounds}"]
@@ -1457,23 +1664,19 @@ class SettingsPanel:
         return [(("fg:#ef4444" if cur.error else MUTED), fit("　".join(facts), width))]
 
     def _constants_lines(self, width: int, height: int) -> tuple[list[Fragments], Fragments]:
-        """Row-1 寫入範圍、篩選狀態、欄名、依子系統分組的常數、目前這列的說明；腳註列放這列的預設值、範圍與來源。"""
+        """篩選狀態、欄名、依子系統分組的常數、目前這列的說明；腳註列放這列的預設值、範圍與來源。"""
         accent = f"bold fg:{current_theme().accent}"
-        on_scope = self.constant_cursor == 0
-        picking_scope = on_scope and self.constant_picking is not None
-        scope_label_w = _cwidth(MODEL_SCOPE_ROW) + 2
-        scope_line = clip(self._scope_row_fragments(scope_label_w, max(0, width - 2 - scope_label_w), on_scope,
-                                                    picking_scope, self.scope, self.constant_picking or 0), width)
+        in_body = self.zone == "body"
         rows = self.visible_constants()
         total = len(self.constant_rows)
         filter_line = self._constants_filter_line(width, len(rows), total)
         if not rows:
             self.constant_cursor = 0
-            return (
-                [scope_line, filter_line, [], [(DIM, "沒有符合篩選的常數" if total else "沒有可調整的常數")]],
-                [(MUTED, fit(f"寫入範圍 {self.scope}（修改或還原常數時寫入的設定檔）", width))],
-            )
-        self.constant_cursor = max(0, min(self.constant_cursor, len(rows)))
+            body: list[Fragments] = [filter_line, [], [(DIM, "沒有符合篩選的常數" if total else "沒有可調整的常數")]]
+            body += [[] for _ in range(max(0, height - len(body) - 1))]
+            body.append([(MUTED, fit(f"寫入範圍 {self.scope}（修改或還原常數時寫入的設定檔）", width))])
+            return body, [(MUTED, fit("user 為全域設定，project 為專案共用設定", width))]
+        self.constant_cursor = max(0, min(self.constant_cursor, len(rows) - 1))
         layout = self._constants_column_layout(width)
         name_w, val_w, def_w, bounds_w, src_w, show_default, show_bounds = layout
         header: Fragments = [(DIM, "  " + fit("名稱", name_w) + fit("值", val_w) + fit("來源", src_w)
@@ -1486,14 +1689,11 @@ class SettingsPanel:
                 entries.append(("h", i))
                 last = r.group
             entries.append(("r", i))
-        list_h = max(1, height - 4)
-        if on_scope:
-            top, cur_idx = 0, -1
-        else:
-            cur_idx = self.constant_cursor - 1
-            at = next(k for k, (kind, i) in enumerate(entries) if kind == "r" and i == cur_idx)
-            at_top = at - 1 if list_h >= 2 and at > 0 and entries[at - 1][0] == "h" else at
-            top = max(0, min(max(self.offsets["Constants"], at - list_h + 1), at_top))
+        list_h = max(1, height - 3)
+        cur_idx = self.constant_cursor
+        at = next(k for k, (kind, i) in enumerate(entries) if kind == "r" and i == cur_idx)
+        at_top = at - 1 if list_h >= 2 and at > 0 and entries[at - 1][0] == "h" else at
+        top = max(0, min(max(self.offsets["Constants"], at - list_h + 1), at_top))
         self.offsets["Constants"] = top
         out: list[Fragments] = []
         for kind, i in entries[top:top + list_h]:
@@ -1501,18 +1701,19 @@ class SettingsPanel:
             if kind == "h":
                 out.append([(MUTED, f"── {r.group} " + "─" * max(0, width - 4 - _cwidth(r.group)))])
             else:
-                out.append(self._constant_row_line(r, i == cur_idx, layout, accent))
-        body = [scope_line, filter_line, clip(header, width)] + [clip(line, width) for line in out]
-        body += [[] for _ in range(list_h - len(out))]
-        if on_scope:
-            body.append([(MUTED, fit(f"寫入範圍 {self.scope}（修改或還原常數時寫入的設定檔；按 / 可篩選常數）", width))])
-            return body, [(MUTED, fit("Enter 選擇寫入範圍（user 為全域，project 為專案共用）", width))]
+                out.append(self._constant_row_line(r, in_body and i == cur_idx, layout, accent, width))
+        body = [filter_line, clip(header, width)] + out
+        body += [[] for _ in range(max(0, list_h - len(out)))]
+        if self.zone == "toolbar":
+            body.append([(MUTED, fit(f"寫入範圍 {self.scope}（修改或還原常數時寫入的設定檔）", width))])
+            return body, [(MUTED, fit("user 為全域設定，project 為專案共用設定", width))]
         cur = rows[cur_idx]
         body.append([(MUTED, fit(f"{cur.name}：{cur.description}", width))])
         return body, self._constants_footer(cur, width)
 
     def _choice_fragments(self, r: ConfigRow, width: int) -> Fragments:
-        return OptionPicker(r.choices, self.picking if self.picking is not None else -1).render_pills(
+        choices: tuple[str, ...] = BOOL_LABELS if r.kind == "bool" else r.choices
+        return OptionPicker(choices, self.picking if self.picking is not None else -1).render_pills(
             width, picking=True,
         )
 
@@ -1525,17 +1726,51 @@ def _value_style(r: ConfigRow) -> str:
     return ""
 
 
-_PT_KEYS = {"up": "up", "down": "down", "left": "left", "right": "right", "tab": "c-i", "s-tab": "s-tab",
-            "pageup": "pageup", "pagedown": "pagedown", "home": "home", "end": "end", "enter": "c-m",
-            "escape": "escape", "c-c": "c-c", "c-d": "c-d", "c-o": "c-o", "delete": "delete"}
-_EDIT_KEYS = ("enter", "escape", "c-c", "c-d")
-_EDIT_IGNORED = ("up", "down", "tab", "s-tab", "pageup", "pagedown")
+_NAV_KEYS: dict[str, str] = {
+    "up": "up",
+    "down": "down",
+    "left": "left",
+    "right": "right",
+    "enter": "c-m",
+    "escape": "escape",
+    "c-c": "c-c",
+}
+_NAV_SWALLOWED: tuple[str, ...] = (
+    "c-i",
+    "s-tab",
+    "pageup",
+    "pagedown",
+    "home",
+    "end",
+    "delete",
+    "c-d",
+    "c-o",
+    " ",
+)
+_EDIT_KEYS: dict[str, str] = {
+    "enter": "c-m",
+    "escape": "escape",
+    "c-c": "c-c",
+}
+_EDIT_SWALLOWED: tuple[str, ...] = (
+    "up",
+    "down",
+    "c-i",
+    "s-tab",
+    "pageup",
+    "pagedown",
+    "c-d",
+    "c-o",
+)
 
 
 def add_panel_bindings(kb: Any, get_panel: Callable[[], Any], on_closed: Callable[[Any], None],
                        *, filter: Any = True, on_edit_change: Callable[[Any, bool], None] | None = None) -> None:
-    """要加在其他綁定之後：同一個鍵後加的優先。
-    Esc 不用 eager：prompt_toolkit 會先等一下，確認後面沒有接字元（Alt+鍵）才當成 Esc。"""
+    """Bind strict ADR-0012 6-key D-pad navigation (plus edit-mode Buffer keys) for modal panels.
+
+    Must be added after base bindings so modal handlers win priority; Esc stays non-eager so
+    prompt_toolkit distinguishes standalone Esc from Alt+key sequences.
+    """
     from prompt_toolkit.filters import Condition, to_filter
     from prompt_toolkit.keys import Keys
 
@@ -1561,24 +1796,22 @@ def add_panel_bindings(kb: Any, get_panel: Callable[[], Any], on_closed: Callabl
         if panel.closed:
             on_closed(event)
 
-    for name, pt_key in _PT_KEYS.items():
+    for name, pt_key in _NAV_KEYS.items():
         kb.add(pt_key, filter=nav)(lambda event, n=name: feed(event, n))
-        if name in _EDIT_KEYS:
-            kb.add(pt_key, filter=edit)(lambda event, n=name: feed(event, n))
-    for name in _EDIT_IGNORED:
-        kb.add(_PT_KEYS[name], filter=edit)(lambda event: None)
-    # 導覽模式把所有可列印單字元都交給 panel.insert：各面板自己決定要處理哪些熱鍵
-    # （例如確認提示時按 n 或任意鍵取消、/model 的 a/e/d/p/P/t、背景任務面板的 r/x/d、Constants 的 //r）。
-    # 特殊鍵（如 Ctrl+L、F2 等）在 prompt_toolkit 中由精確綁定優先，不會被 Keys.Any 攔截。
+    for pt_key in _NAV_SWALLOWED:
+        kb.add(pt_key, filter=nav)(lambda event: None)
+
     @kb.add(Keys.Any, filter=nav)
-    def _nav_char(event: Any) -> None:
-        key = event.key_sequence[0].key if event.key_sequence else None
-        data = event.data
-        if not isinstance(key, Keys) and data and len(data) == 1 and data.isprintable():
-            feed(event, text=data)
+    def _nav_char_swallow(event: Any) -> None:
+        return
+
     add_edit_bindings(kb, filter=edit)
+    for pt_key in _EDIT_SWALLOWED:
+        kb.add(pt_key, filter=edit)(lambda event: None)
+    for name, pt_key in _EDIT_KEYS.items():
+        kb.add(pt_key, filter=edit)(lambda event, n=name: feed(event, n))
     add_ignore_alt_chords(kb, filter=base)
 
-    @kb.add(Keys.BracketedPaste, filter=base)
+    @kb.add(Keys.BracketedPaste, filter=edit)
     def _paste(event: Any) -> None:
         feed(event, text=event.data or "", pasted=True)

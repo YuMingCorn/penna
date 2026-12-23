@@ -1,34 +1,57 @@
-"""Declarative Plugin Packs inspection and management panel (ADR 0007 / ADR 0006).
+"""Declarative Plugin Packs inspection and management panel using the 6-key D-pad Slot-Action List contract (ADR 0012).
 
-全域宣告式 Plugin Packs 檢視與管理面板（ADR 0007 / ADR 0006）。
+全域宣告式 Plugin Packs 檢視與管理面板（ADR 0012 純六鍵 D-pad Slot-Action List）。
 
-透過 `fetch_discovery`、`on_toggle` 與 `on_remove` 回呼解耦，不直接耦合命令派發或設定寫入。
+透過 `fetch_discovery`、`on_toggle`、`on_remove`、`on_trust` 與 `on_install` 回呼解耦，不直接耦合命令派發或設定寫入。
 符合 Penna 全螢幕／行內面板協定（render／handle／insert／editing／closed／field／live）。"""
 
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from typing import Any
+from typing import Any, Literal
 
-from prompt_toolkit.utils import get_cwidth
-
-from penna.cli.panels.common import wrap_line
-from penna.cli.panels.panel import DIM, MUTED, NAV_CHAR_KEYS, Fragments, clip, fit
-from penna.cli.panels.widgets import render_panel_frame, render_tab_bar
+from penna.cli.panels.common import (
+    DIM,
+    ERROR,
+    MUTED,
+    OK,
+    WARN,
+    Fragments,
+    clip,
+    cwidth,
+    fit,
+    wrap_line,
+)
+from penna.cli.panels.widgets import (
+    ActionButton,
+    ConfirmSpec,
+    RowStripState,
+    render_inline_strip_row,
+    render_panel_frame,
+    render_tab_bar,
+    render_toolbar_row,
+    resolve_action_focus,
+    step_action_focus,
+    strip_is_narrow,
+)
 from penna.cli.theme import current_theme
 from penna.context.plugins import PluginDiscoveryResult, PluginNotice, PluginPack
 
-OK, WARN, ERROR, INFO = "fg:#22c55e", "fg:#eab308", "fg:#ef4444", "fg:#38bdf8"
+INFO = "fg:#38bdf8"
 _TABS = ("installed", "discover", "marketplaces", "errors")
 _TAB_LABELS = {
-    "installed": "1 Installed",
-    "discover": "2 Discover",
-    "marketplaces": "3 Marketplaces",
-    "errors": "4 Errors",
+    "installed": "Installed",
+    "discover": "Discover",
+    "marketplaces": "Marketplaces",
+    "errors": "Errors",
 }
-
-HINT_LIST = "↑/↓/j/k 選擇 · 1-4/←/→ 頁籤 · Enter 啟用/停用 · Tab 詳情 · t 授權 hooks/MCP · x/d 移除 · r 更新 · Esc/q 關閉"
-HINT_DETAIL = "↑/↓/j/k 捲動詳情 · g/G 頂端/尾端 · Tab/Esc/q 回清單 · Enter 啟用/停用 · t 授權 · x/d 移除"
+_TAB_SHORT_LABELS = {
+    "installed": "Inst",
+    "discover": "Disc",
+    "marketplaces": "Mkt",
+    "errors": "Err",
+}
+_MIN_LABEL_WIDTH = 24
 
 _SOURCE_LABELS: dict[str, str] = {
     "penna_plugins": "penna",
@@ -59,7 +82,7 @@ def _notice_style(notice: PluginNotice) -> str:
 
 
 class PluginsPanel:
-    """Plugin Packs 檢視、啟用/停用切換與本機套件移除面板。"""
+    """Plugin Packs 檢視、啟用/停用切換、授權與本機套件移除面板（純六鍵 D-pad）。"""
 
     live = False
 
@@ -87,24 +110,25 @@ class PluginsPanel:
         self.redraw: Callable[[], None] = lambda: None
 
         self.active_tab: str = "installed"
+        self.zone: Literal["tabs", "toolbar", "body"] = "body"
+        self.toolbar_focus: str | None = None
+        self.detail_open: bool = False
+        self.strip = RowStripState()
+
         self.packs: list[PluginPack] = []
         self.marketplaces: list[Any] = []
         self.discover_entries: list[Any] = []
         self.global_notices: list[PluginNotice] = []
         self.cursor = 0
         self.tab_cursor = 0
-        self.focus_area = "list"                 # "list" | "detail"
-        self.confirm_remove: PluginPack | None = None
-        self.confirm_trust: PluginPack | None = None
         self.message: tuple[str, str] | None = None
 
+        self._last_width = 80
         self._selected_prefix: str | None = None
         self._list_top = 0
         self._tab_top = 0
-        self._tab_page = 10
         self._detail_top = 0
         self._detail_last_max = 0
-        self._detail_page = 10
         self.refresh()
 
     # ---- 資料同步 ----
@@ -134,7 +158,9 @@ class PluginsPanel:
         if not self.packs:
             self.cursor = 0
             self._selected_prefix = None
+            self.detail_open = False
             self._detail_top = 0
+            self.strip.reset()
             return
         if prev_prefix is not None:
             found = next((i for i, p in enumerate(self.packs) if p.prefix.casefold() == prev_prefix.casefold()), None)
@@ -143,6 +169,7 @@ class PluginsPanel:
             else:
                 self.cursor = min(self.cursor, len(self.packs) - 1)
                 self._detail_top = 0
+                self.strip.reset()
         else:
             self.cursor = min(self.cursor, len(self.packs) - 1)
         self._selected_prefix = self.packs[self.cursor].prefix
@@ -153,56 +180,210 @@ class PluginsPanel:
         self.cursor = max(0, min(self.cursor, len(self.packs) - 1))
         return self.packs[self.cursor]
 
+    def _toolbar_buttons(self) -> tuple[ActionButton, ...]:
+        return (ActionButton("refresh", "重新整理"),)
+
+    def _pack_buttons(self, pack: PluginPack) -> tuple[ActionButton, ...]:
+        buttons = [ActionButton("detail", "檢視", primary=True)]
+        if self._on_toggle is not None:
+            buttons.append(ActionButton("toggle", "停用" if pack.enabled else "啟用"))
+        if (pack.has_hooks or pack.has_mcp) and self._on_trust is not None:
+            approved_now = pack.hooks_approved or pack.mcp_approved
+            buttons.append(ActionButton("trust", "撤銷" if approved_now else "授權", warn=True))
+        if pack.removable and self._on_remove is not None:
+            buttons.append(ActionButton("remove", "移除", warn=True))
+        return tuple(buttons)
+
+    def _is_discover_installed(self, entry: object) -> bool:
+        name_cf = str(getattr(entry, "name", "")).casefold()
+        return any(p.prefix.casefold() == name_cf for p in self.packs)
+
+    def _discover_buttons(self, entry: object) -> tuple[ActionButton, ...]:
+        if self._on_install is None or self._is_discover_installed(entry):
+            return ()
+        return (ActionButton("install", "安裝", primary=True),)
+
+    def _strip_is_narrow(self, buttons: Sequence[ActionButton]) -> bool:
+        return strip_is_narrow(
+            self._last_width,
+            buttons,
+            min_label_width=_MIN_LABEL_WIDTH,
+            prefix_width=2,
+        )
+
     # ---- 按鍵 ----
 
     def handle(self, key: str) -> None:
-        if self.confirm_remove is not None:
-            # ADR 0007：破壞性確認時按 Enter / Esc / 其他非 y 鍵一律取消，不關閉面板。
-            self.confirm_remove = None
-            self.message = (MUTED, "已取消移除")
+        if key not in ("up", "down", "left", "right", "enter", "escape", "c-c"):
             return
-        if self.confirm_trust is not None:
-            self.confirm_trust = None
-            self.message = (MUTED, "已取消授權變更")
-            return
-        self.message = None
-        if key == "escape":
-            if self.active_tab != "installed":
-                self.active_tab = "installed"
-                self.tab_cursor = 0
-                self._tab_top = 0
-            elif self.focus_area == "detail":
-                self.focus_area = "list"
-            else:
-                self.closed = True
-            return
-        if key in ("c-c", "c-d"):
+        if key == "c-c":
             self.closed = True
             return
+        if self.zone == "tabs":
+            self._handle_tabs_key(key)
+        elif self.zone == "toolbar":
+            self._handle_toolbar_key(key)
+        elif self.active_tab == "installed":
+            if self.detail_open:
+                self._handle_detail_key(key)
+            else:
+                self._handle_installed_list_key(key)
+        elif self.active_tab == "discover":
+            self._handle_discover_key(key)
+        else:
+            self._handle_readonly_tab_key(key)
+
+    def insert(self, text: str, *, pasted: bool = False) -> None:
+        return
+
+    def _handle_tabs_key(self, key: str) -> None:
+        if key == "escape":
+            self.closed = True
+            return
+        self.message = None
         if key in ("left", "right"):
             idx = _TABS.index(self.active_tab)
             self.active_tab = _TABS[(idx + (1 if key == "right" else -1)) % len(_TABS)]
             self.tab_cursor = 0
             self._tab_top = 0
+            self.detail_open = False
+            self._detail_top = 0
+            self.strip.reset()
+        elif key in ("down", "enter"):
+            self.zone = "toolbar"
+            self.toolbar_focus = resolve_action_focus(self._toolbar_buttons(), self.toolbar_focus)
+
+    def _handle_toolbar_key(self, key: str) -> None:
+        if key == "escape":
+            self.closed = True
             return
-        if self.active_tab != "installed":
-            items_len = (
-                len(self.discover_entries) if self.active_tab == "discover"
-                else len(self.marketplaces) if self.active_tab == "marketplaces"
-                else len(self._all_error_notices())
-            )
-            step = {
-                "up": -1,
-                "down": 1,
-                "pageup": -self._tab_page,
-                "pagedown": self._tab_page,
-                "home": -10 ** 9,
-                "end": 10 ** 9,
-            }.get(key)
-            if step is not None and items_len:
-                self.tab_cursor = max(0, min(self.tab_cursor + step, items_len - 1))
-            elif key == "enter" and self.active_tab == "discover" and self.discover_entries and self._on_install is not None:
-                entry = self.discover_entries[min(self.tab_cursor, len(self.discover_entries) - 1)]
+        self.message = None
+        toolbar = self._toolbar_buttons()
+        if key == "up":
+            self.zone = "tabs"
+        elif key == "down":
+            self.zone = "body"
+        elif key in ("left", "right"):
+            self.toolbar_focus = step_action_focus(toolbar, self.toolbar_focus, -1 if key == "left" else 1)
+        elif key == "enter":
+            focus = resolve_action_focus(toolbar, self.toolbar_focus)
+            if focus == "refresh":
+                self.refresh()
+                self.message = (MUTED, "已重新整理 Plugin Packs")
+
+    def _handle_detail_key(self, key: str) -> None:
+        if key == "escape":
+            self.detail_open = False
+            self._detail_top = 0
+            self.message = None
+            return
+        self.message = None
+        if key == "up":
+            if self._detail_top > 0:
+                self._scroll_detail(-1)
+            else:
+                self.zone = "toolbar"
+                self.toolbar_focus = resolve_action_focus(self._toolbar_buttons(), self.toolbar_focus)
+        elif key == "down":
+            self._scroll_detail(1)
+
+    def _handle_installed_list_key(self, key: str) -> None:
+        pack = self.selected_pack()
+        if pack is None:
+            if key == "escape":
+                self.closed = True
+            elif key == "up":
+                self.zone = "toolbar"
+                self.toolbar_focus = resolve_action_focus(self._toolbar_buttons(), self.toolbar_focus)
+            return
+
+        buttons = self._pack_buttons(pack)
+        narrow = self._strip_is_narrow(buttons)
+
+        if self.strip.confirm is not None:
+            if key in ("left", "right"):
+                self.strip.step(buttons, -1 if key == "left" else 1, narrow=narrow)
+            elif key == "escape":
+                spec = self.strip.confirm
+                self.strip.escape()
+                cancel_msg = "已取消授權變更" if spec.action_id == "trust" else "已取消移除"
+                self.message = (MUTED, cancel_msg)
+            elif key == "enter":
+                act, action_id = self.strip.activate(buttons, narrow=narrow)
+                if act == "confirm_ok":
+                    if action_id == "trust":
+                        self._execute_trust(pack)
+                    elif action_id == "remove":
+                        self._execute_remove(pack)
+                    self.strip.reset()
+                elif act == "confirm_cancel":
+                    cancel_msg = "已取消授權變更" if action_id == "trust" else "已取消移除"
+                    self.message = (MUTED, cancel_msg)
+            return
+
+        if key == "escape":
+            if self.strip.escape():
+                self.message = None
+            else:
+                self.closed = True
+            return
+
+        self.message = None
+        if key in ("left", "right"):
+            self.strip.step(buttons, -1 if key == "left" else 1, narrow=narrow)
+        elif key == "enter":
+            act, action_id = self.strip.activate(buttons, narrow=narrow)
+            if act != "action":
+                return
+            if action_id == "detail":
+                self.detail_open = True
+                self._detail_top = 0
+                self.strip.reset()
+            elif action_id == "toggle":
+                self._execute_toggle(pack)
+            elif action_id == "trust":
+                self._ask_trust(pack)
+            elif action_id == "remove":
+                self._ask_remove(pack)
+        elif key == "up":
+            if self.cursor == 0:
+                self.zone = "toolbar"
+                self.toolbar_focus = resolve_action_focus(self._toolbar_buttons(), self.toolbar_focus)
+                self.strip.reset()
+            else:
+                self.cursor -= 1
+                self._selected_prefix = self.packs[self.cursor].prefix
+                self._detail_top = 0
+                self.strip.reset()
+        elif key == "down" and self.cursor < len(self.packs) - 1:
+            self.cursor += 1
+            self._selected_prefix = self.packs[self.cursor].prefix
+            self._detail_top = 0
+            self.strip.reset()
+
+    def _handle_discover_key(self, key: str) -> None:
+        if key == "escape":
+            if self.strip.escape():
+                self.message = None
+            else:
+                self.closed = True
+            return
+        self.message = None
+        total = len(self.discover_entries)
+        if total == 0:
+            if key == "up":
+                self.zone = "toolbar"
+                self.toolbar_focus = resolve_action_focus(self._toolbar_buttons(), self.toolbar_focus)
+            return
+        self.tab_cursor = max(0, min(self.tab_cursor, total - 1))
+        entry = self.discover_entries[self.tab_cursor]
+        buttons = self._discover_buttons(entry)
+        narrow = self._strip_is_narrow(buttons)
+        if key in ("left", "right"):
+            self.strip.step(buttons, -1 if key == "left" else 1, narrow=narrow)
+        elif key == "enter":
+            act, action_id = self.strip.activate(buttons, narrow=narrow)
+            if act == "action" and action_id == "install" and self._on_install is not None:
                 spec = f"{entry.name}@{entry.marketplace}"
                 self._run_action(
                     self._on_install,
@@ -211,83 +392,35 @@ class PluginsPanel:
                     ok_msg=f"已安裝 {spec}",
                     fail_msg=f"無法安裝 {spec}",
                 )
-            return
-        if key in ("tab", "s-tab"):
-            self.focus_area = "detail" if self.focus_area == "list" else "list"
-            return
-        if key == "enter":
-            if not self.packs:
-                return
-            if self._on_toggle is not None:
-                self._execute_toggle()
+                self.strip.reset()
+        elif key == "up":
+            if self.tab_cursor == 0:
+                self.zone = "toolbar"
+                self.toolbar_focus = resolve_action_focus(self._toolbar_buttons(), self.toolbar_focus)
+                self.strip.reset()
             else:
-                self.focus_area = "detail" if self.focus_area == "list" else "list"
-            return
-        if key == "delete":
-            self._ask_remove()
-            return
-        if key in ("pageup", "pagedown"):
-            self._scroll_detail(-self._detail_page if key == "pageup" else self._detail_page)
-            return
-        if self.focus_area == "detail":
-            step = {"up": -1, "down": 1, "home": -10 ** 9, "end": 10 ** 9}.get(key)
-            if step is not None:
-                self._scroll_detail(step)
-            return
-        step = {"up": -1, "down": 1, "home": -10 ** 9, "end": 10 ** 9}.get(key)
-        if step is not None and self.packs:
-            old = self.cursor
-            self.cursor = max(0, min(self.cursor + step, len(self.packs) - 1))
-            if self.cursor != old:
-                self._selected_prefix = self.packs[self.cursor].prefix
-                self._detail_top = 0
+                self.tab_cursor -= 1
+                self.strip.reset()
+        elif key == "down" and self.tab_cursor < total - 1:
+            self.tab_cursor += 1
+            self.strip.reset()
 
-    def insert(self, text: str, *, pasted: bool = False) -> None:
-        if pasted or not text:
-            return
-        if self.confirm_remove is not None:
-            target, self.confirm_remove = self.confirm_remove, None
-            if text.lower() == "y":
-                self._execute_remove(target)
-            else:
-                self.message = (MUTED, "已取消移除")
-            return
-        if self.confirm_trust is not None:
-            target, self.confirm_trust = self.confirm_trust, None
-            if text.lower() == "y":
-                self._execute_trust(target)
-            else:
-                self.message = (MUTED, "已取消授權變更")
+    def _handle_readonly_tab_key(self, key: str) -> None:
+        if key == "escape":
+            self.closed = True
             return
         self.message = None
-        if text in ("1", "2", "3", "4"):
-            self.active_tab = _TABS[int(text) - 1]
-            self.tab_cursor = 0
-            self._tab_top = 0
-            return
-        if text == "q":
-            if self.active_tab != "installed":
-                self.active_tab = "installed"
-                self.tab_cursor = 0
-                self._tab_top = 0
-            elif self.focus_area == "detail":
-                self.focus_area = "list"
+        total = len(self.marketplaces) if self.active_tab == "marketplaces" else len(self._all_error_notices())
+        if key == "up":
+            if total == 0 or self.tab_cursor == 0:
+                self.zone = "toolbar"
+                self.toolbar_focus = resolve_action_focus(self._toolbar_buttons(), self.toolbar_focus)
             else:
-                self.closed = True
-        elif text in NAV_CHAR_KEYS:
-            self.handle(NAV_CHAR_KEYS[text])
-        elif text == "r":
-            self.refresh()
-            self.message = (MUTED, "已重新整理 Plugin Packs")
-        elif text == "t" and self.active_tab == "installed":
-            self._ask_trust()
-        elif text in ("x", "d") and self.active_tab == "installed":
-            self._ask_remove()
-        elif text == " ":
-            if self.focus_area == "detail":
-                self._scroll_detail(self._detail_page)
-            elif self._on_toggle is not None and self.packs:
-                self._execute_toggle()
+                self.tab_cursor -= 1
+        elif key == "down" and total > 0 and self.tab_cursor < total - 1:
+            self.tab_cursor += 1
+
+    # ---- 操作 ----
 
     def _scroll_detail(self, step: int) -> None:
         target = max(0, self._detail_top + step)
@@ -315,9 +448,8 @@ class PluginsPanel:
         self.refresh()
         self.message = (OK if ok else ERROR, msg)
 
-    def _execute_toggle(self) -> None:
-        pack = self.selected_pack()
-        if pack is None or self._on_toggle is None:
+    def _execute_toggle(self, pack: PluginPack) -> None:
+        if self._on_toggle is None:
             return
         new_enabled = not pack.enabled
         verb = "啟用" if new_enabled else "停用"
@@ -329,35 +461,32 @@ class PluginsPanel:
             fail_msg=f"無法{verb} Plugin Pack {pack.prefix}",
         )
 
-    def _ask_remove(self) -> None:
-        pack = self.selected_pack()
-        if pack is None:
-            self.message = (MUTED, "沒有可移除的 Plugin Pack")
-            return
+    def _ask_remove(self, pack: PluginPack) -> None:
         if not pack.removable:
             self.message = (MUTED, f"{pack.prefix} 不是 ~/.penna/plugins/ 本機安裝套件，無法直接移除")
             return
         if self._on_remove is None:
             self.message = (MUTED, "目前未提供移除 Plugin Pack 的回呼")
             return
-        self.confirm_remove = pack
-        self.message = (WARN, f"確定移除本機 Plugin Pack {pack.prefix}？按 y 確認，按 n / Enter / Esc 取消")
+        self.strip.enter_confirm(
+            ConfirmSpec("remove", "確認移除", message=f"確定移除本機 Plugin Pack {pack.prefix}？")
+        )
+        self.message = (WARN, f"確定移除本機 Plugin Pack {pack.prefix}？")
 
-    def _ask_trust(self) -> None:
-        pack = self.selected_pack()
-        if pack is None:
-            self.message = (MUTED, "沒有可授權的 Plugin Pack")
-            return
+    def _ask_trust(self, pack: PluginPack) -> None:
         if not (pack.has_hooks or pack.has_mcp):
             self.message = (MUTED, f"{pack.prefix} 不包含 bundled hooks 或 MCP servers")
             return
         if self._on_trust is None:
             self.message = (MUTED, "目前未提供信任授權回呼")
             return
-        self.confirm_trust = pack
         approved_now = pack.hooks_approved or pack.mcp_approved
+        confirm_label = "確認撤銷" if approved_now else "確認授權"
         action = "撤銷授權" if approved_now else "授權啟用"
-        self.message = (WARN, f"確定{action} {pack.prefix} 的 hooks/MCP？按 y 確認，其他鍵取消")
+        self.strip.enter_confirm(
+            ConfirmSpec("trust", confirm_label, message=f"確定{action} {pack.prefix} 的 hooks/MCP？")
+        )
+        self.message = (WARN, f"確定{action} {pack.prefix} 的 hooks/MCP？")
 
     def _execute_trust(self, pack: PluginPack) -> None:
         if self._on_trust is None:
@@ -390,9 +519,12 @@ class PluginsPanel:
     # ---- 畫面 ----
 
     def render(self, width: int, height: int) -> Fragments:
-        width, height = max(48, width), max(12, height)
+        width, height = max(24, width), max(10, height)
+        self._last_width = width
         accent = current_theme().accent
-        body_h = height - 3
+        toast: Fragments | None = [self.message] if self.message is not None else None
+        toast_h = 1 if toast is not None else 0
+        body_h = max(4, height - 3 - toast_h)
 
         enabled_n = sum(1 for p in self.packs if p.enabled)
         skills_n = sum(len(p.skills) for p in self.packs if p.enabled)
@@ -402,85 +534,192 @@ class PluginsPanel:
             self.active_tab,
             prefix=" Plugin Packs ",
             suffix=[(DIM, f" · {len(self.packs)} 套 ({enabled_n} 啟用 · {skills_n} skills · {agents_n} agents)")],
+            short_labels=_TAB_SHORT_LABELS,
+            width=width,
             style_mode="bracket",
+            accent=accent,
+            hide_prefix_when_narrow=True,
+            focused=(self.zone == "tabs"),
+        )
+
+        toolbar_buttons = self._toolbar_buttons()
+        self.toolbar_focus = resolve_action_focus(toolbar_buttons, self.toolbar_focus)
+        toolbar_frags = render_toolbar_row(
+            toolbar_buttons,
+            self.toolbar_focus,
+            width,
+            active=(self.zone == "toolbar"),
             accent=accent,
         )
 
         if self.active_tab != "installed":
             body_lines = self._render_secondary_tab(width, body_h)
+        elif self.detail_open:
+            head_bar, detail_lines = self._render_detail(width, max(1, body_h - 1))
+            body_lines = [clip(head_bar, width), *detail_lines]
         else:
-            list_h = max(4, min(10, body_h // 3 + 1))
-            detail_h = max(3, body_h - list_h - 1)
-            self._detail_page = max(1, detail_h - 1)
+            body_lines = self._render_list(width, body_h)
 
-            list_lines = self._render_list(width, list_h)
-            mid_bar, detail_lines = self._render_detail(width, detail_h)
-            body_lines = [*list_lines, clip(mid_bar, width), *detail_lines]
-        return render_panel_frame(title, body_lines, self._hint(width), width, body_h)
+        return render_panel_frame(
+            title,
+            body_lines,
+            width,
+            body_h,
+            toolbar=toolbar_frags,
+            toast=toast,
+        )
 
-    def _secondary_window(self, total: int, height: int) -> tuple[int, int]:
-        rows_h = max(1, height)
-        self._tab_page = max(1, rows_h - 1)
-        if total <= 0:
-            self.tab_cursor = 0
-            self._tab_top = 0
-            return 0, 0
-        self.tab_cursor = max(0, min(self.tab_cursor, total - 1))
-        top = min(max(self._tab_top, self.tab_cursor - rows_h + 1), self.tab_cursor)
-        top = max(0, min(top, max(0, total - rows_h)))
-        self._tab_top = top
-        return top, min(total, top + rows_h)
+    def _window_blocks(self, blocks: list[list[Fragments]], cursor: int, rows_h: int) -> tuple[int, list[Fragments]]:
+        if not blocks:
+            return 0, []
+        cursor = max(0, min(cursor, len(blocks) - 1))
+        top = min(self._tab_top, cursor)
+        top = max(0, min(top, len(blocks) - 1))
+        while top < cursor and sum(len(blocks[i]) for i in range(top, cursor + 1)) > rows_h:
+            top += 1
+        out: list[Fragments] = []
+        used = 0
+        for i in range(top, len(blocks)):
+            block = blocks[i]
+            if used and used + len(block) > rows_h:
+                break
+            out.extend(block[: max(0, rows_h - used)])
+            used += len(block)
+            if used >= rows_h:
+                break
+        return top, out
 
     def _render_secondary_tab(self, width: int, height: int) -> list[Fragments]:
         accent = current_theme().accent
-        out: list[Fragments] = []
+        body_focused = self.zone == "body"
+        blocks: list[list[Fragments]] = []
+
         if self.active_tab == "discover":
             if not self.discover_entries:
-                self._secondary_window(0, height)
-                out.append([(MUTED, "  （尚無可探索的 Marketplace 外掛；請先執行 /plugins marketplace add <owner/repo>）")])
-            else:
-                start, end = self._secondary_window(len(self.discover_entries), height)
-                for idx in range(start, end):
-                    entry = self.discover_entries[idx]
-                    on = idx == self.tab_cursor
-                    ptr = "❯ " if on else "  "
-                    style = f"bold fg:{accent}" if on else ""
-                    ver = f" v{entry.version}" if entry.version else ""
-                    out.append(clip([(style, f"{ptr}{entry.name}@{entry.marketplace}{ver}  {entry.description}")], width))
-        elif self.active_tab == "marketplaces":
+                self.tab_cursor = 0
+                self._tab_top = 0
+                out: list[Fragments] = [[(MUTED, "  （尚無可探索的 Marketplace 外掛；請先執行 /plugins marketplace add <owner/repo>）")]]
+                out += [[] for _ in range(max(0, height - len(out)))]
+                return out[:height]
+            self.tab_cursor = max(0, min(self.tab_cursor, len(self.discover_entries) - 1))
+            for idx, entry in enumerate(self.discover_entries):
+                on = body_focused and idx == self.tab_cursor
+                ver = f" v{entry.version}" if entry.version else ""
+                installed = self._is_discover_installed(entry)
+                desc = f" {entry.description}" if entry.description else ""
+                if not on:
+                    badge = " [已安裝]" if installed else ""
+                    blocks.append([clip([("", f"  {entry.name}@{entry.marketplace}{ver}{badge}{desc}")], width)])
+                else:
+                    label_frags: Fragments = [
+                        (f"bold fg:{accent}", f"{entry.name}@{entry.marketplace}{ver}"),
+                    ]
+                    if installed:
+                        label_frags.append((OK, " [已安裝]"))
+                    if desc:
+                        label_frags.append(("", desc))
+                    blocks.append(
+                        render_inline_strip_row(
+                            label_frags,
+                            self._discover_buttons(entry),
+                            self.strip,
+                            width,
+                            focused=True,
+                            accent=accent,
+                            min_label_width=_MIN_LABEL_WIDTH,
+                        )
+                    )
+            self._tab_top, out = self._window_blocks(blocks, self.tab_cursor, height)
+            out += [[] for _ in range(max(0, height - len(out)))]
+            return out[:height]
+
+        if self.active_tab == "marketplaces":
             if not self.marketplaces:
-                self._secondary_window(0, height)
-                out.append([(MUTED, "  （尚未加入任何 Marketplace；執行 /plugins marketplace add <owner/repo|本機路徑>）")])
-            else:
-                start, end = self._secondary_window(len(self.marketplaces), height)
-                for idx in range(start, end):
-                    m = self.marketplaces[idx]
-                    on = idx == self.tab_cursor
-                    ptr = "❯ " if on else "  "
-                    style = ERROR if m.error else (f"bold fg:{accent}" if on else "")
-                    info = f"錯誤：{m.error}" if m.error else f"{len(m.entries)} 套外掛 · {m.source or m.root}"
-                    out.append(clip([(style, f"{ptr}{m.name}  ({info})")], width))
-        else:
-            errs = self._all_error_notices()
-            if not errs:
-                self._secondary_window(0, height)
-                out.append([(OK, "  （無警告或錯誤）")])
-            else:
-                start, end = self._secondary_window(len(errs), height)
-                for idx in range(start, end):
-                    n = errs[idx]
-                    on = idx == self.tab_cursor
-                    ptr = "❯ " if on else "  "
-                    out.append(clip([(_notice_style(n), f"{ptr}[{n.code}] {n.message}")], width))
+                self.tab_cursor = 0
+                self._tab_top = 0
+                out = [[(MUTED, "  （尚未加入任何 Marketplace；執行 /plugins marketplace add <owner/repo|本機路徑>）")]]
+                out += [[] for _ in range(max(0, height - len(out)))]
+                return out[:height]
+            self.tab_cursor = max(0, min(self.tab_cursor, len(self.marketplaces) - 1))
+            for idx, m in enumerate(self.marketplaces):
+                on = body_focused and idx == self.tab_cursor
+                ptr = "❯ " if on else "  "
+                style = ERROR if m.error else (f"bold fg:{accent}" if on else "")
+                info = f"錯誤：{m.error}" if m.error else f"{len(m.entries)} 套外掛 · {m.source or m.root}"
+                blocks.append([clip([(style, f"{ptr}{m.name}  ({info})")], width)])
+            self._tab_top, out = self._window_blocks(blocks, self.tab_cursor, height)
+            out += [[] for _ in range(max(0, height - len(out)))]
+            return out[:height]
+
+        errs = self._all_error_notices()
+        if not errs:
+            self.tab_cursor = 0
+            self._tab_top = 0
+            out = [[(OK, "  （無警告或錯誤）")]]
+            out += [[] for _ in range(max(0, height - len(out)))]
+            return out[:height]
+        self.tab_cursor = max(0, min(self.tab_cursor, len(errs) - 1))
+        for idx, n in enumerate(errs):
+            on = body_focused and idx == self.tab_cursor
+            ptr = "❯ " if on else "  "
+            blocks.append([clip([(_notice_style(n), f"{ptr}[{n.code}] {n.message}")], width)])
+        self._tab_top, out = self._window_blocks(blocks, self.tab_cursor, height)
         out += [[] for _ in range(max(0, height - len(out)))]
         return out[:height]
 
+    def _pack_row_lines(self, idx: int, width: int, *, focused: bool, accent: str) -> list[Fragments]:
+        pack = self.packs[idx]
+        status_text, status_style = _status_badge(pack)
+        source_text, source_style = _source_badge(pack)
+        skip_n = sum(1 for n in pack.notices if n.code.startswith(("skipped:", "security:")))
+        parts = [f"{len(pack.skills)} skills", f"{len(pack.agents)} agents"]
+        if skip_n:
+            parts.append(f"{skip_n} 通知")
+        if pack.description:
+            parts.append(" ".join(pack.description.split()))
+        summary = " · ".join(parts)
+
+        if not focused:
+            prefix_w = max(12, min(22, max((cwidth(p.prefix) for p in self.packs), default=8) + 2))
+            status_w = 8
+            source_w = 9
+            summary_w = max(6, width - 2 - prefix_w - status_w - source_w)
+            return [
+                clip(
+                    [
+                        ("", "  " + fit(pack.prefix, prefix_w)),
+                        (status_style, fit(status_text, status_w)),
+                        (source_style, fit(source_text, source_w)),
+                        ("", fit(summary, summary_w)),
+                    ],
+                    width,
+                )
+            ]
+
+        label_frags: Fragments = [
+            (f"bold fg:{accent}", pack.prefix),
+            ("", " "),
+            (f"bold {status_style}", f"[{status_text}]"),
+            ("", " "),
+            (source_style, source_text),
+            ("", f" · {summary}"),
+        ]
+        return render_inline_strip_row(
+            label_frags,
+            self._pack_buttons(pack),
+            self.strip,
+            width,
+            focused=True,
+            accent=accent,
+            min_label_width=_MIN_LABEL_WIDTH,
+        )
+
     def _render_list(self, width: int, height: int) -> list[Fragments]:
         accent = current_theme().accent
-        prefix_w = max(12, min(22, max((get_cwidth(p.prefix) for p in self.packs), default=8) + 2))
+        prefix_w = max(12, min(22, max((cwidth(p.prefix) for p in self.packs), default=8) + 2))
         status_w = 8
         source_w = 9
-        summary_w = max(10, width - 2 - prefix_w - status_w - source_w)
+        summary_w = max(6, width - 2 - prefix_w - status_w - source_w)
 
         header: Fragments = [(
             DIM,
@@ -490,35 +729,31 @@ class PluginsPanel:
         out: list[Fragments] = [clip(header, width)]
         if not self.packs:
             out.append([(MUTED, "  （尚未載入任何 Plugin Pack；可用 penna plugin add <來源> 安裝）")])
-            out += [[] for _ in range(height - len(out))]
-            return out
+            out += [[] for _ in range(max(0, height - len(out)))]
+            return out[:height]
 
-        top = min(max(self._list_top, self.cursor - rows_h + 1), self.cursor)
-        self._list_top = top = max(0, min(top, max(0, len(self.packs) - rows_h)))
-        for idx in range(top, min(len(self.packs), top + rows_h)):
-            pack = self.packs[idx]
-            on = idx == self.cursor
-            active = on and self.focus_area == "list"
-            pointer = "❯ " if on else "  "
-            prefix_style = f"bold fg:{accent}" if active else ("bold" if on else "")
-            status_text, status_style = _status_badge(pack)
-            source_text, source_style = _source_badge(pack)
-            skip_n = sum(1 for n in pack.notices if n.code.startswith(("skipped:", "security:")))
-            parts = [f"{len(pack.skills)} skills", f"{len(pack.agents)} agents"]
-            if skip_n:
-                parts.append(f"{skip_n} 通知")
-            if pack.description:
-                parts.append(" ".join(pack.description.split()))
-            summary = " · ".join(parts)
-            line: Fragments = [
-                (prefix_style, pointer + fit(pack.prefix, prefix_w)),
-                (status_style + (" bold" if active else ""), fit(status_text, status_w)),
-                (source_style + (" bold" if active else ""), fit(source_text, source_w)),
-                ("bold" if active else "", fit(summary, summary_w)),
-            ]
-            out.append(clip(line, width))
-        out += [[] for _ in range(height - len(out))]
-        return out
+        body_focused = self.zone == "body"
+        row_blocks: list[list[Fragments]] = [
+            self._pack_row_lines(i, width, focused=(body_focused and i == self.cursor), accent=accent)
+            for i in range(len(self.packs))
+        ]
+        top = min(self._list_top, self.cursor)
+        top = max(0, min(top, len(self.packs) - 1))
+        while top < self.cursor and sum(len(row_blocks[i]) for i in range(top, self.cursor + 1)) > rows_h:
+            top += 1
+        self._list_top = top
+
+        used = 0
+        for i in range(top, len(row_blocks)):
+            block = row_blocks[i]
+            if used and used + len(block) > rows_h:
+                break
+            out.extend(block[: max(0, rows_h - used)])
+            used += len(block)
+            if used >= rows_h:
+                break
+        out += [[] for _ in range(max(0, height - len(out)))]
+        return out[:height]
 
     def _detail_rows(self, pack: PluginPack | None, width: int) -> list[tuple[str, str]]:
         inner_w = max(1, width - 2)
@@ -596,17 +831,9 @@ class PluginsPanel:
         )
         label = pack.prefix if pack is not None else "全域通知"
         head = f"── 詳情：{label} ({pos_note}) "
-        bar_style = f"bold fg:{accent}" if self.focus_area == "detail" else MUTED
-        bar: Fragments = [(bar_style, head + "─" * max(0, width - get_cwidth(head)))]
+        bar: Fragments = [(f"bold fg:{accent}", head + "─" * max(0, width - cwidth(head)))]
 
         shown = rows[top:top + height]
         body: list[Fragments] = [[(style, " " + text)] for style, text in shown]
-        body += [[] for _ in range(height - len(body))]
-        return bar, body
-
-    def _hint(self, width: int) -> Fragments:
-        if self.message is not None:
-            style, text = self.message
-            return [(style, fit(text, width))]
-        hint = HINT_DETAIL if self.focus_area == "detail" else HINT_LIST
-        return [(DIM, fit(hint, width))]
+        body += [[] for _ in range(max(0, height - len(body)))]
+        return bar, body[:height]

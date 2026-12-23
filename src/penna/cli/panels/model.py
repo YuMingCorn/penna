@@ -13,7 +13,7 @@ import json
 import math
 from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Any, Literal
 
 from prompt_toolkit.utils import get_cwidth
 
@@ -27,14 +27,11 @@ from penna.cli.panels.common import (
     DIM,
     ERROR,
     MUTED,
-    NAV_CHAR_KEYS,
     OK,
-    PICK_CHAR_KEYS,
     PROBING,
     UI_SCOPE_CYCLE,
     WARN,
     Fragments,
-    clip,
     config_fingerprint,
     cursor_view,
     fit,
@@ -42,7 +39,15 @@ from penna.cli.panels.common import (
     probe_status,
     selected_view,
 )
-from penna.cli.panels.widgets import OptionPicker, SliderControl, render_panel_frame
+from penna.cli.panels.widgets import (
+    ActionButton,
+    OptionPicker,
+    SliderControl,
+    render_panel_frame,
+    render_toolbar_row,
+    resolve_action_focus,
+    step_action_focus,
+)
 from penna.cli.slider import (
     CUSTOM_SENTINEL,
     SliderSpec,
@@ -139,17 +144,10 @@ STATIC_SLIDERS: dict[str, SliderSpec] = {
 SAVE = "[儲存]"
 TEST_ACTION = "[測試]"
 TEMPLATE_ACTION = "[從範本填入…]"
+CANCEL_ACTION = "[返回]"
 SECRET_DOT = "•"
-HINT_EDIT = "Enter 確認欄位（暫存） · Esc 取消此欄 · Ctrl+Shift+A 全選"
-HINT_PICK = "←/→ 切換 · Enter 確認欄位（暫存） · Esc 取消此欄"
-HINT_SLIDER = "←/→ 調整 · Enter 確認欄位（暫存） · Esc 取消此欄"
-HINT_FORM = "Enter 修改欄位 · 修改後按 [儲存] 寫入 · Esc 返回模型清單"
-HINT_FORM_STANDALONE = "Enter 修改欄位 · 修改後按 [儲存] 寫入 · Esc 關閉表單"
-HINT_TEMPLATE = "↑/↓/j/k 選擇供應商範本 · Enter 套用範本 · Esc/q 返回表單"
-HINT_CONFIRM_DISCARD = "s 儲存並返回 · d 放棄變更 · Esc 繼續編輯"
-HINT_CONFIRM_DISCARD_STANDALONE = "s 儲存並關閉 · d 放棄變更 · Esc 繼續編輯"
-DISCARD_FORM_PROMPT = "表單有未儲存變更：[s] 儲存並返回 · [d] 放棄變更 · [Esc] 繼續編輯"
-DISCARD_FORM_PROMPT_STANDALONE = "表單有未儲存變更：[s] 儲存並關閉 · [d] 放棄變更 · [Esc] 繼續編輯"
+DISCARD_FORM_PROMPT = "表單有未儲存變更，請選擇上方按鈕"
+DISCARD_FORM_PROMPT_STANDALONE = "表單有未儲存變更，請選擇上方按鈕"
 
 ProbeConfig = Callable[[Any], Awaitable[Any]]
 
@@ -180,9 +178,10 @@ PARAM_HELP = {
     "seed": "取樣亂數種子（整數）：留空或 auto 表示不固定",
     TIMEOUT_KEY: "單次請求逾時秒數：auto 使用預設",
     EXTRA_BODY_KEY: "原樣附加的 JSON 物件（例如 {\"mirostat\": 2}）：留空表示不附加",
-    TEST_ACTION: "按 Enter 先探測目前表單設定的連線與可用模型（不寫入磁碟）",
-    SAVE: "按 Enter 驗證並立即原子儲存這個節點；同名的節點會被取代",
+    TEST_ACTION: "先探測目前表單設定的連線與可用模型（不寫入磁碟）",
+    SAVE: "驗證並立即原子儲存這個節點；同名的節點會被取代",
     TEMPLATE_ACTION: "選用常見供應商範本快速填入欄位（Ollama、vLLM、Anthropic、Gemini、OpenAI/Codex）",
+    CANCEL_ACTION: "返回上一層（若有未儲存變更會先確認）",
 }
 
 
@@ -770,6 +769,8 @@ class NodeForm:
         self._probe_gen = 0
         self._probe_task: Any = None
         self.cursor = 0
+        self.zone: Literal["toolbar", "body"] = "body"
+        self.toolbar_focus: str | None = None
         self.editing = False
         self.editing_key = ""
         self.picking_choice: tuple[str, int] | None = None
@@ -777,6 +778,7 @@ class NodeForm:
         self.picking_template = False
         self.template_cursor = 0
         self.confirm_discard = False
+        self._discard_focus: str = "continue"
         self.message: tuple[str, str] | None = None
         self.done = False
         self.cancelled = False
@@ -864,12 +866,7 @@ class NodeForm:
         return SAVE
 
     def rows(self) -> list[tuple[str, str]]:
-        out = [("param", k) for k in self._keys()]
-        if self.templates:
-            out.append(("action", TEMPLATE_ACTION))
-        out.append(("action", TEST_ACTION))
-        out.append(("action", self._submit_label()))
-        return out
+        return [("param", k) for k in self._keys()]
 
     def current_row(self) -> tuple[str, str]:
         rows = self.rows()
@@ -884,10 +881,63 @@ class NodeForm:
             return self.scope
         return ctx_label(self.draft) if key == "context_tokens" else str(getattr(self.draft, key))
 
+    def _toolbar_buttons(self) -> tuple[ActionButton, ...]:
+        btns: list[ActionButton] = []
+        if self.templates:
+            btns.append(ActionButton("template", "套用範本"))
+        btns.append(ActionButton("test", "測試連線"))
+        save_label = "儲存 *" if self.is_dirty else "儲存"
+        btns.append(ActionButton("save", save_label, primary=not self.is_dirty, warn=self.is_dirty))
+        return tuple(btns)
+
+    def _discard_buttons(self) -> tuple[ActionButton, ...]:
+        save_lbl = "儲存並關閉" if self.scope else "儲存並返回"
+        return (
+            ActionButton("save", save_lbl, primary=True),
+            ActionButton("discard", "放棄變更", warn=True),
+            ActionButton("continue", "繼續編輯"),
+        )
+
+    def _activate_toolbar(self) -> None:
+        btns = self._toolbar_buttons()
+        action = resolve_action_focus(btns, self.toolbar_focus)
+        if action is None:
+            return
+        self.toolbar_focus = action
+        if action == "template":
+            self.picking_template = True
+            self.template_cursor = 0
+            self.message = None
+        elif action == "test":
+            self.run_test_probe()
+        elif action == "save":
+            self.submit()
+
     def handle(self, key: str) -> None:
         if self.confirm_discard:
-            self.confirm_discard = False
-            self.message = (MUTED, "繼續編輯表單")
+            btns = self._discard_buttons()
+            focus = self._discard_focus
+            if key in ("left", "right"):
+                delta = -1 if key == "left" else 1
+                self._discard_focus = step_action_focus(btns, focus, delta) or "continue"
+                return
+            if key == "enter":
+                self.confirm_discard = False
+                if focus == "save":
+                    self.submit()
+                elif focus == "discard":
+                    self.cancel_probe()
+                    self.cancelled = self.done = True
+                else:
+                    self.zone = "body"
+                    self.toolbar_focus = None
+                    self.message = (MUTED, "繼續編輯表單")
+                return
+            if key in ("escape", "c-c"):
+                self.confirm_discard = False
+                self.zone = "body"
+                self.toolbar_focus = None
+                self.message = (MUTED, "繼續編輯表單")
             return
         if self.editing:
             self._handle_edit(key)
@@ -901,96 +951,47 @@ class NodeForm:
         if self.picking_template:
             self._handle_template_pick(key)
             return
+        if key not in ("up", "down", "left", "right", "enter", "escape", "c-c"):
+            return
         self.message = None
-        if key in ("escape", "c-c", "c-d"):
+        if key in ("escape", "c-c"):
             self._request_cancel()
-        elif key in ("up", "down", "pageup", "pagedown"):
-            step = {"up": -1, "down": 1, "pageup": -5, "pagedown": 5}[key]
-            self.cursor = max(0, min(self.cursor + step, len(self.rows()) - 1))
-        elif key == "home":
-            self.cursor = 0
-        elif key == "end":
-            self.cursor = len(self.rows()) - 1
-        elif key in ("tab", "s-tab"):
-            step = 1 if key == "tab" else -1
-            self.cursor = (self.cursor + step) % len(self.rows())
-        elif key in ("left", "right"):
-            self._handle_horizontal(key)
+            return
+        if self.zone == "toolbar":
+            btns = self._toolbar_buttons()
+            if key == "down":
+                self.zone = "body"
+                self.toolbar_focus = None
+            elif key in ("left", "right"):
+                self.toolbar_focus = step_action_focus(btns, self.toolbar_focus, -1 if key == "left" else 1)
+            elif key == "enter":
+                self._activate_toolbar()
+            return
+        if key == "up":
+            if self.cursor <= 0:
+                self.zone = "toolbar"
+                self.toolbar_focus = resolve_action_focus(self._toolbar_buttons(), self.toolbar_focus)
+            else:
+                self.cursor -= 1
+        elif key == "down":
+            self.cursor = min(self.cursor + 1, max(0, len(self.rows()) - 1))
         elif key == "enter":
             self._activate()
 
-    def _handle_horizontal(self, key: str) -> None:
-        kind, _ = self.current_row()
-        if kind == "param":
-            self.message = (MUTED, "請先按 Enter 進入編輯或選取模式")
-            return
-        action_indices = [i for i, (row_kind, _) in enumerate(self.rows()) if row_kind == "action"]
-        if not action_indices:
-            return
-        pos = action_indices.index(self.cursor)
-        delta = -1 if key == "left" else 1
-        self.cursor = action_indices[(pos + delta) % len(action_indices)]
-
     def insert(self, text: str, *, pasted: bool = False) -> None:
+        if not self.editing:
+            return
         text = paste_as_one_line(text)
         if not text:
             return
-        if self.editing:
-            delete_selection(self.field)
-            self.field.insert_text(text)
-            return
-        if pasted:
-            return
-        if self.confirm_discard:
-            self.confirm_discard = False
-            low = text.lower()
-            if low == "s":
-                self.submit()
-            elif low == "d":
-                self.cancel_probe()
-                self.cancelled = self.done = True
-            else:
-                self.message = (MUTED, "繼續編輯表單")
-            return
-        if self.picking_slider is not None:
-            if text == "q":
-                key = self.picking_slider[0]
-                self.picking_slider = None
-                self.message = (MUTED, f"{key} 沒有修改")
-            elif text in PICK_CHAR_KEYS:
-                self._handle_slider_pick(PICK_CHAR_KEYS[text])
-            return
-        if self.picking_choice is not None:
-            if text == "q":
-                key = self.picking_choice[0]
-                self.picking_choice = None
-                self.message = (MUTED, f"{key} 沒有修改")
-            elif text in PICK_CHAR_KEYS:
-                self._handle_choice_pick(PICK_CHAR_KEYS[text])
-            return
-        if self.picking_template:
-            if text == "q":
-                self.picking_template = False
-                self.message = (MUTED, "已取消套用範本")
-            elif text in NAV_CHAR_KEYS:
-                self._handle_template_pick(NAV_CHAR_KEYS[text])
-            return
-        if text == "t" and self.templates:
-            self.picking_template = True
-            self.template_cursor = 0
-            self.message = None
-        elif text == "q":
-            self._request_cancel()
-        elif text in ("h", "l") and self.current_row()[0] == "action":
-            self._handle_horizontal("left" if text == "h" else "right")
-        elif text in NAV_CHAR_KEYS:
-            self.handle(NAV_CHAR_KEYS[text])
-        elif text == " ":
-            self._activate()
+        delete_selection(self.field)
+        self.field.insert_text(text)
 
     def _request_cancel(self) -> None:
         if self.is_dirty:
             self.confirm_discard = True
+            self._discard_focus = "continue"
+            self.zone = "toolbar"
             prompt = DISCARD_FORM_PROMPT_STANDALONE if self.scope else DISCARD_FORM_PROMPT
             self.message = (WARN, prompt)
         else:
@@ -998,23 +999,29 @@ class NodeForm:
             self.cancelled = self.done = True
 
     def _handle_template_pick(self, key: str) -> None:
-        if key in ("escape", "c-c", "c-d"):
+        if key in ("escape", "c-c"):
             self.picking_template = False
             self.message = (MUTED, "已取消套用範本")
-        elif key in ("up", "down", "pageup", "pagedown"):
-            step = {"up": -1, "down": 1, "pageup": -5, "pagedown": 5}[key]
-            self.template_cursor = max(0, min(self.template_cursor + step, len(self.templates) - 1))
-        elif key == "home":
-            self.template_cursor = 0
-        elif key == "end":
-            self.template_cursor = len(self.templates) - 1
+        elif key == "up":
+            self.template_cursor = max(0, self.template_cursor - 1)
+        elif key == "down":
+            if self.templates:
+                self.template_cursor = min(self.template_cursor + 1, len(self.templates) - 1)
         elif key == "enter":
-            tpl = self.templates[self.template_cursor]
-            self.draft = apply_template(self.draft, tpl, existing=self.existing)
-            self.cancel_probe()
+            self._apply_selected_template()
+
+    def _apply_selected_template(self) -> None:
+        if not self.templates:
             self.picking_template = False
-            self.cursor = 0
-            self.message = (WARN, f"已套用範本：{tpl.label}（暫存，尚未寫入，請按 [儲存]）")
+            return
+        tpl = self.templates[self.template_cursor]
+        self.draft = apply_template(self.draft, tpl, existing=self.existing)
+        self.cancel_probe()
+        self.picking_template = False
+        self.zone = "body"
+        self.toolbar_focus = None
+        self.cursor = 0
+        self.message = (WARN, f"已套用範本：{tpl.label}（暫存，尚未寫入，請選擇上方 [儲存]）")
 
     def _start_slider_pick(self, key: str) -> None:
         spec = self._slider_spec(key)
@@ -1088,17 +1095,7 @@ class NodeForm:
                 self.message = (WARN, f"{field_key} 已改為 {chosen}（暫存，尚未寫入）")
 
     def _activate(self) -> None:
-        kind, key = self.current_row()
-        if kind == "action":
-            if key == TEMPLATE_ACTION:
-                self.picking_template = True
-                self.template_cursor = 0
-                self.message = None
-            elif key == TEST_ACTION:
-                self.run_test_probe()
-            else:
-                self.submit()
-            return
+        _, key = self.current_row()
         if key == DECODING_TOGGLE:
             self.draft.decoding_expanded = not self.draft.decoding_expanded
             self.message = (MUTED, "已展開解碼參數" if self.draft.decoding_expanded else "已收合解碼參數")
@@ -1135,7 +1132,7 @@ class NodeForm:
         self.editing, self.editing_key = True, key
 
     def _handle_edit(self, key: str) -> None:
-        if key in ("escape", "c-c", "c-d"):
+        if key in ("escape", "c-c"):
             self.editing = False
             self.message = (MUTED, f"{self.editing_key} 沒有修改")
         elif key == "enter":
@@ -1222,6 +1219,8 @@ class NodeForm:
         if not keep_editing:
             self.editing = False
         if key in {k for _, k in self.rows()}:
+            self.zone = "body"
+            self.toolbar_focus = None
             self.cursor = self.row_index(key)
         return False
 
@@ -1302,52 +1301,52 @@ class NodeForm:
         accent = current_theme().accent
         toast: Fragments | None = [self.message] if self.message is not None else None
         toast_h = 1 if toast is not None else 0
-        body_h = max(1, height - 4 - toast_h)
         if self.picking_template:
+            body_h = max(1, height - 3 - toast_h)
             title: Fragments = [
                 (f"bold fg:{accent}", " 選擇供應商範本 "),
-                (DIM, " 選取後會填入欄位，回表單可再自由修改；Esc/q 取消"),
+                (MUTED, " 選取後會填入欄位，回表單可再自由修改"),
             ]
             body, cursor_line = self._template_body(width)
             top = min(max(self._top, cursor_line - body_h + 1), max(0, cursor_line - 1))
             self._top = top = max(0, min(top, max(0, len(body) - body_h)))
             shown_body = body[top:top + body_h]
+            toolbar: Fragments | None = None
         else:
+            body_h = max(1, height - 4 - toast_h)
             label = f" 編輯模型節點 · {self.original_name} " if self.mode == "edit" else " 新增模型節點（空白表單） "
             active_scope = self.scope or self.target_scope
             if active_scope:
                 target = self.targets.get(active_scope, "")
-                note = f" 寫入 {active_scope}" + (f"：{target}" if target else "") + "；按 [儲存] 立即寫入，按 t 可選範本"
+                note = f" 寫入 {active_scope}" + (f"：{target}" if target else "")
             else:
-                note = " 按 [儲存] 驗證並立即寫入；按 t 可選範本"
+                note = ""
             title = [(f"bold fg:{accent}", label)]
             if self.is_dirty:
                 title.append((f"bold {WARN}", " [未儲存變更]"))
-            title.append((DIM, note))
+            if note:
+                title.append((MUTED, note))
+            toolbar = self._render_toolbar(width, accent)
             param_lines, param_cursor = self._param_body(width)
-            param_h = max(0, body_h - 1)
-            if param_cursor is not None and param_h > 0:
-                top = min(max(self._top, param_cursor - param_h + 1), max(0, param_cursor - 1))
+            if param_cursor is not None and body_h > 0:
+                top = min(max(self._top, param_cursor - body_h + 1), max(0, param_cursor - 1))
             else:
                 top = self._top
-            self._top = top = max(0, min(top, max(0, len(param_lines) - param_h)))
-            shown_body = param_lines[top:top + param_h]
-            if len(shown_body) < param_h:
-                shown_body = shown_body + [[] for _ in range(param_h - len(shown_body))]
-            shown_body.append(self._action_bar(width))
+            self._top = top = max(0, min(top, max(0, len(param_lines) - body_h)))
+            shown_body = param_lines[top:top + body_h]
         return render_panel_frame(
             title,
             shown_body,
-            self._hint(width),
             width,
             body_h,
+            toolbar=toolbar,
             footer=self._detail(width),
             toast=toast,
         )
 
     def _template_body(self, width: int) -> tuple[list[Fragments], int]:
         accent = current_theme().accent
-        lines: list[Fragments] = [[(DIM, " 供應商範本（僅在按 Enter 後才填入表單）")]]
+        lines: list[Fragments] = [[("bold", " 供應商範本")]]
         cursor_line = 0
         label_w = min(36, max((get_cwidth(t.label) for t in self.templates), default=10) + 2)
         for i, tpl in enumerate(self.templates):
@@ -1357,7 +1356,7 @@ class NodeForm:
             line: Fragments = [
                 (f"bold fg:{accent}" if on else "", pointer + fit(tpl.label, label_w)),
                 ("", " "),
-                (DIM, fit(tpl.note, note_w)),
+                (MUTED, fit(tpl.note, note_w)),
             ]
             if on:
                 cursor_line = len(lines)
@@ -1376,10 +1375,11 @@ class NodeForm:
         labels = [self._row_display_key(k) for k in keys]
         key_w = max((get_cwidth(lbl) for lbl in labels), default=8) + 2
         value_w = max(8, width - 2 - key_w)
-        lines: list[Fragments] = [[(DIM, " 節點參數")]]
+        lines: list[Fragments] = [[("bold", " 節點參數")]]
         cursor_line: int | None = None
+        in_body = self.zone == "body" and not self.confirm_discard
         for i, (key, display_key) in enumerate(zip(keys, labels)):
-            on = self.cursor == i
+            on = in_body and self.cursor == i
             line: Fragments = [(f"bold fg:{accent}" if on else "", ("❯ " if on else "  ") + fit(display_key, key_w))]
             line += self._value(key, value_w, on, caps)
             if on:
@@ -1387,26 +1387,26 @@ class NodeForm:
             lines.append(line)
         return lines, cursor_line
 
-    def _action_bar(self, width: int) -> Fragments:
-        accent = current_theme().accent
-        submit_text = "[儲存 *]" if self.is_dirty else SAVE
-        frags: Fragments = [("", "  ")]
-        actions = [(idx, action_name) for idx, (kind, action_name) in enumerate(self.rows()) if kind == "action"]
-        for i, (idx, action_name) in enumerate(actions):
-            if i:
-                frags.append(("", "   "))
-            on = self.cursor == idx
-            shown = submit_text if action_name == SAVE else action_name
-            if on:
-                style = f"reverse bold fg:{accent}"
-            elif action_name == SAVE and self.is_dirty:
-                style = f"bold {WARN}"
-            elif action_name == SAVE:
-                style = f"fg:{accent}"
-            else:
-                style = MUTED
-            frags.append((style, f" {shown} "))
-        return clip(frags, width)
+    def _render_toolbar(self, width: int, accent: str) -> Fragments:
+        if self.confirm_discard:
+            return render_toolbar_row(
+                self._discard_buttons(),
+                self._discard_focus,
+                width,
+                active=True,
+                accent=accent,
+            )
+        btns = self._toolbar_buttons()
+        active = self.zone == "toolbar"
+        if active:
+            self.toolbar_focus = resolve_action_focus(btns, self.toolbar_focus)
+        return render_toolbar_row(
+            btns,
+            self.toolbar_focus if active else None,
+            width,
+            active=active,
+            accent=accent,
+        )
 
     def _value(self, key: str, width: int, on: bool, caps: ServerCapabilities) -> Fragments:
         if on and self.editing:
@@ -1496,24 +1496,18 @@ class NodeForm:
         if self.picking_template:
             tpl = self.templates[self.template_cursor]
             text = f"{tpl.label}：{tpl.note}"
+        elif self.confirm_discard:
+            text = "選擇上方確認動作，或按 Esc 繼續編輯表單"
+        elif self.zone == "toolbar":
+            action = resolve_action_focus(self._toolbar_buttons(), self.toolbar_focus)
+            help_map = {
+                "template": PARAM_HELP.get(TEMPLATE_ACTION, ""),
+                "test": PARAM_HELP.get(TEST_ACTION, ""),
+                "save": PARAM_HELP.get(SAVE, ""),
+            }
+            text = help_map.get(action or "", "")
         else:
             kind, key = self.current_row()
             display_key = "解碼參數" if key == DECODING_TOGGLE else key
             text = f"{display_key}：{PARAM_HELP.get(key, '')}" if kind == "param" else PARAM_HELP.get(key, "")
         return [(MUTED, fit(text, width))]
-
-    def _hint(self, width: int) -> Fragments:
-        if self.confirm_discard:
-            hint = HINT_CONFIRM_DISCARD_STANDALONE if self.scope else HINT_CONFIRM_DISCARD
-        elif self.editing:
-            hint = HINT_EDIT
-        elif self.picking_slider is not None:
-            spec = self._slider_spec(self.picking_slider[0])
-            hint = HINT_SLIDER if spec is not None and spec.show_bar else HINT_PICK
-        elif self.picking_choice is not None:
-            hint = HINT_PICK
-        elif self.picking_template:
-            hint = HINT_TEMPLATE
-        else:
-            hint = HINT_FORM_STANDALONE if self.scope else HINT_FORM
-        return [(DIM, fit(hint, width))]

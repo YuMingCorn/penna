@@ -1,8 +1,9 @@
-"""On-demand Alt+J Modal Background Activity Viewer (ADR 0007).
+"""On-demand `/jobs` Background Activity Viewer and single-item Subagent detail viewer (ADR-0012).
 
 Unifies Background Subagents, Background Shell Jobs / Monitor Streams, and transient
-system activities in a single ADR 0007 keyboard-driven modal with internal list and
-detail subviews (never opening a nested modal, avoiding FullScreen._ask_lock deadlocks).
+system activities in a pure 6-key D-pad Slot-Action List modal (top tabs, focusable
+toolbar, Inline Action Strips with in-place confirmation), plus a focused single-item
+transcript mode when opened from the Live Task Dock.
 """
 
 from __future__ import annotations
@@ -17,9 +18,29 @@ from prompt_toolkit.utils import get_cwidth
 from rich.console import Console
 
 from penna.cli.panels.agent import fmt_clock, fmt_tokens
-from penna.cli.panels.common import wrap_line
-from penna.cli.panels.panel import DIM, MUTED, NAV_CHAR_KEYS, Fragments, clip, fit
-from penna.cli.panels.widgets import render_panel_frame, render_tab_bar
+from penna.cli.panels.common import (
+    DIM,
+    ERROR,
+    MUTED,
+    OK,
+    WARN,
+    Fragments,
+    clip,
+    fit,
+    wrap_line,
+)
+from penna.cli.panels.widgets import (
+    ActionButton,
+    ConfirmSpec,
+    RowStripState,
+    render_inline_strip_row,
+    render_panel_frame,
+    render_tab_bar,
+    render_toolbar_row,
+    resolve_action_focus,
+    step_action_focus,
+    strip_is_narrow,
+)
 from penna.cli.render.subagent import render_subagent_detail_lines
 from penna.cli.theme import current_theme
 from penna.runtime.subagent.registry import (
@@ -36,13 +57,7 @@ from penna.runtime.subagent.registry import (
 if TYPE_CHECKING:
     from penna.runtime.subagent.transcript import TimelineSnapshot
 
-OK, WARN, ERROR, MONITOR_COLOR, AGENT_COLOR = (
-    "fg:#22c55e",
-    "fg:#eab308",
-    "fg:#ef4444",
-    "fg:#38bdf8",
-    "fg:#f472b6",
-)
+MONITOR_COLOR, AGENT_COLOR = ("fg:#38bdf8", "fg:#f472b6")
 
 StatusFilter = Literal["all", "active", "done", "failed"]
 STATUS_FILTER_ORDER: tuple[StatusFilter, ...] = ("all", "active", "done", "failed")
@@ -52,13 +67,6 @@ STATUS_FILTER_LABELS: dict[StatusFilter, str] = {
     "done": "成功",
     "failed": "失敗",
 }
-
-HINT_LIST = "Tab/←/→ 切換分頁 · ↑/↓/j/k 選擇 · Enter 詳情 · f 篩選 · u 解除監看 · x 停止 · r 更新 · Esc/q 關閉"
-HINT_LIST_NARROW = "Tab/←→ 分頁 · ↑↓/jk 選 · Enter 詳情 · f 篩選 · x 停 · Esc/q 關"
-HINT_AGENTS = "Tab/←/→ 切換分頁 · ↑/↓/j/k 選擇 · g/G 首尾 · r 更新 · Esc/q 關閉"
-HINT_AGENTS_NARROW = "Tab/←→ 分頁 · ↑↓/jk 選 · r 更新 · Esc/q 關"
-HINT_DETAIL = "↑/↓/j/k 捲動 · ←/→ 切換項目 · o/Ctrl+O 展開/收合 · g/G 首尾 · u 解除監看 · x 停止 · Esc/q 回清單"
-HINT_DETAIL_NARROW = "↑↓/jk 捲動 · ←→ 切換 · o 展開/收合 · x 停 · Esc/q 返回"
 
 _AGENT_SOURCE_LABELS = {
     "builtin": "內建",
@@ -251,7 +259,7 @@ def _item_summary(item: ActivityItem) -> str:
 
 
 class ActivityPanel:
-    """On-demand Alt+J modal viewer for Background Subagents, Shell Jobs, Monitors, and System Activities."""
+    """On-demand `/jobs` modal viewer and focused single-item Subagent transcript viewer."""
 
     live = True
 
@@ -271,6 +279,7 @@ class ActivityPanel:
         clock: Callable[[], float] = time.monotonic,
         initial_id: str | None = None,
         initial_subview: Literal["list", "detail"] = "list",
+        single_item: bool = False,
     ) -> None:
         from prompt_toolkit.buffer import Buffer
 
@@ -285,6 +294,7 @@ class ActivityPanel:
         self._fetch_named_agents = fetch_named_agents
         self._refresh_interval_s = max(0.0, refresh_interval_s)
         self._clock = clock
+        self.single_item = bool(single_item)
 
         self.field = Buffer(multiline=False)
         self.editing = False
@@ -298,17 +308,22 @@ class ActivityPanel:
         self.agent_cursor = 0
         self.tab: Literal["activity", "agents"] = "activity"
         self.status_filter: StatusFilter = "all"
-        self.subview: Literal["list", "detail"] = "list"
-        self.confirm_stop: str | None = None
+        self.subview: Literal["list", "detail"] = "detail" if self.single_item else "list"
+        self.zone: Literal["tabs", "toolbar", "body"] = "body"
+        self.toolbar_focus: str | None = None
+        self.toolbar_confirm: ConfirmSpec | None = None
+        self.toolbar_confirm_focus: Literal["confirm", "cancel"] = "cancel"
+        self.strip = RowStripState()
         self.message: tuple[str, str] | None = None
 
-        self._selected_id: str | None = None
+        self._selected_id: str | None = initial_id if self.single_item else None
+        self._pinned_id: str | None = initial_id if self.single_item else None
+        self._last_width: int = 80
         self._list_top = 0
         self._agent_list_top = 0
         self._detail_top: int | None = None      # None = follow live tail
         self._detail_last_top = 0
         self._detail_last_max = 0
-        self._detail_page = 10
         self._detail_expanded: bool = False
         self._spill_cache: dict[tuple[str, str, int], str] = {}
         self._detail_console = Console(highlight=False)
@@ -321,10 +336,8 @@ class ActivityPanel:
             if found is not None:
                 self.cursor = found
                 self._selected_id = initial_id
-                self.subview = initial_subview
+                self.subview = "detail" if (self.single_item or initial_subview == "detail") else "list"
                 self._detail_top = None
-
-    # ---- Data sync ----
 
     def refresh(self) -> None:
         try:
@@ -352,11 +365,23 @@ class ActivityPanel:
         self._apply_filter(prev_id=prev_id)
 
     def _apply_filter(self, *, prev_id: str | None) -> None:
+        if self.single_item:
+            target = self._pinned_id or prev_id
+            matched = [it for it in self._all_items if target is None or it.id == target]
+            self.items = matched
+            self.cursor = 0
+            self._selected_id = matched[0].id if matched else target
+            self.subview = "detail"
+            if not matched:
+                self._reset_toolbar_confirm()
+            return
         self.items = [it for it in self._all_items if _matches_filter(it, self.status_filter)]
         if not self.items:
             self.cursor = 0
             self._selected_id = None
             self._detail_top = None
+            self.strip.reset()
+            self._reset_toolbar_confirm()
             if self.subview == "detail":
                 self.subview = "list"
             return
@@ -367,9 +392,27 @@ class ActivityPanel:
             else:
                 self.cursor = min(self.cursor, len(self.items) - 1)
                 self._detail_top = None
+                self.strip.reset()
+                self._reset_toolbar_confirm()
         else:
             self.cursor = min(self.cursor, len(self.items) - 1)
-        self._selected_id = self.items[self.cursor].id
+        new_id = self.items[self.cursor].id
+        if prev_id is not None and new_id != prev_id:
+            self.strip.reset()
+            self._reset_toolbar_confirm()
+        self._selected_id = new_id
+        if self.strip.confirm is not None:
+            cur = self.items[self.cursor]
+            if self.strip.confirm.action_id == "stop" and not self._can_stop(cur):
+                self.strip.reset()
+            elif self.strip.confirm.action_id == "clear" and not self._can_clear(cur):
+                self.strip.reset()
+        if self.toolbar_confirm is not None:
+            cur = self.items[self.cursor]
+            if self.toolbar_confirm.action_id == "stop" and not self._can_stop(cur):
+                self._reset_toolbar_confirm()
+            elif self.toolbar_confirm.action_id == "clear" and not self._can_clear(cur):
+                self._reset_toolbar_confirm()
 
     def _cycle_filter(self) -> None:
         idx = STATUS_FILTER_ORDER.index(self.status_filter)
@@ -390,124 +433,291 @@ class ActivityPanel:
         self.cursor = max(0, min(self.cursor, len(self.items) - 1))
         return self.items[self.cursor]
 
-    # ---- Key handling ----
+    def _reset_toolbar_confirm(self) -> None:
+        self.toolbar_confirm = None
+        self.toolbar_confirm_focus = "cancel"
 
-    def handle(self, key: str) -> None:
-        if self.confirm_stop is not None:
-            # Inline y/n confirmation: Enter, Esc, and any navigation key cancel cleanly.
-            self.confirm_stop = None
-            self.message = (MUTED, "已取消中止")
-            return
-        self.message = None
-        if key in ("c-c", "c-d"):
-            self.closed = True
-            return
-        if key == "escape":
-            if self.subview == "detail":
-                self.subview = "list"
-            else:
-                self.closed = True
-            return
-        if key == "delete":
-            self._ask_stop()
-            return
-        if self.subview == "detail":
-            if key == "c-o":
-                self._toggle_detail_expand()
-                return
-            if key == "left":
-                self._cycle_item(-1)
-                return
-            if key == "right":
-                self._cycle_item(1)
-                return
-            if key in ("pageup", "pagedown"):
-                self._scroll_detail(-self._detail_page if key == "pageup" else self._detail_page)
-                return
-            step = {"up": -1, "down": 1, "home": -10 ** 9, "end": 10 ** 9}.get(key)
-            if step is not None:
-                self._scroll_detail(step)
-            return
+    def _can_detach(self, item: ActivityItem | None) -> bool:
+        return bool(
+            item is not None
+            and item.status == RUNNING
+            and item.is_monitor
+            and item.attached_monitor
+            and self._detach_monitor is not None
+        )
 
-        # List subview
-        if key in ("tab", "left", "right"):
-            self.tab = "agents" if self.tab == "activity" else "activity"
-            return
+    def _can_stop(self, item: ActivityItem | None) -> bool:
+        return bool(
+            item is not None
+            and item.status in ACTIVE_STATUSES
+            and self._stop_item is not None
+            and (item.kind != "agent" or item.background or item.stoppable)
+        )
+
+    def _can_clear(self, item: ActivityItem | None) -> bool:
+        return bool(
+            item is not None
+            and item.status not in ACTIVE_STATUSES
+            and self._clear_item is not None
+        )
+
+    def _stop_confirm_message(self, item: ActivityItem) -> str:
+        if item.attached_monitor:
+            return f"中止背景 Shell {item.id} 與底層行程？（僅解除監控請選擇 [解除監控]）"
+        if item.kind in ("shell", "monitor"):
+            return f"中止背景 Shell {item.id}？"
+        if item.kind == "agent":
+            return f"停止子代理 {_item_label(item)}？"
+        return f"取消系統活動 {item.id}？"
+
+    def _row_buttons(self, item: ActivityItem) -> tuple[ActionButton, ...]:
+        btns: list[ActionButton] = [ActionButton("view", "檢視", primary=True)]
+        if item.status in ACTIVE_STATUSES:
+            if self._can_detach(item):
+                btns.append(ActionButton("detach", "解除監控"))
+            if self._can_stop(item):
+                btns.append(ActionButton("stop", "停止", warn=True))
+        elif self._can_clear(item):
+            btns.append(ActionButton("clear", "刪除", warn=True))
+        return tuple(btns)
+
+    def _toolbar_buttons(self) -> tuple[ActionButton, ...]:
+        if self.toolbar_confirm is not None:
+            return (
+                ActionButton("confirm", self.toolbar_confirm.confirm_label, warn=True),
+                ActionButton("cancel", self.toolbar_confirm.cancel_label, primary=True),
+            )
+        if self.subview == "detail" or self.single_item:
+            item = self.selected_item()
+            btns: list[ActionButton] = []
+            if item is not None and item.kind == "agent" and self._fetch_timeline is not None:
+                btns.append(ActionButton("expand", "收合詳情" if self._detail_expanded else "展開詳情"))
+            if not self.single_item and len(self.items) > 1:
+                btns.append(ActionButton("prev", "上一筆"))
+                btns.append(ActionButton("next", "下一筆"))
+            if self._can_detach(item):
+                btns.append(ActionButton("detach", "解除監控"))
+            if self._can_stop(item):
+                btns.append(ActionButton("stop", "停止", warn=True))
+            elif self._can_clear(item):
+                btns.append(ActionButton("clear", "刪除", warn=True))
+            return tuple(btns)
         if self.tab == "agents":
-            step = {
-                "up": -1,
-                "down": 1,
-                "pageup": -self._detail_page,
-                "pagedown": self._detail_page,
-                "home": -10 ** 9,
-                "end": 10 ** 9,
-            }.get(key)
-            if step is not None and self.named_agents:
-                self.agent_cursor = max(0, min(self.agent_cursor + step, len(self.named_agents) - 1))
+            return (ActionButton("refresh", "重新整理"),)
+        return (
+            ActionButton("filter", f"狀態: {STATUS_FILTER_LABELS[self.status_filter]}"),
+            ActionButton("refresh", "重新整理"),
+        )
+
+    def _is_row_narrow(self, buttons: Sequence[ActionButton]) -> bool:
+        return strip_is_narrow(self._last_width, buttons, min_label_width=28, prefix_width=2)
+
+    def _enter_toolbar(self) -> None:
+        buttons = self._toolbar_buttons()
+        if not buttons:
             return
-        if key == "enter":
-            if self.items:
-                self.subview = "detail"
-                self._detail_top = None
+        self.zone = "toolbar"
+        self.toolbar_focus = resolve_action_focus(buttons, self.toolbar_focus)
+
+    def _activate_toolbar(self) -> None:
+        if self.toolbar_confirm is not None:
+            spec = self.toolbar_confirm
+            choice = self.toolbar_confirm_focus
+            self._reset_toolbar_confirm()
+            if choice == "confirm":
+                item = self.selected_item()
+                if item is not None:
+                    if spec.action_id == "stop":
+                        self._execute_stop(item.id)
+                    elif spec.action_id == "clear":
+                        self._execute_clear(item.id)
+            else:
+                self.message = (MUTED, "已取消")
+            self.toolbar_focus = resolve_action_focus(self._toolbar_buttons(), self.toolbar_focus)
             return
-        step = {
-            "up": -1,
-            "down": 1,
-            "pageup": -self._detail_page,
-            "pagedown": self._detail_page,
-            "home": -10 ** 9,
-            "end": 10 ** 9,
-        }.get(key)
-        if step is not None and self.items:
-            old = self.cursor
-            self.cursor = max(0, min(self.cursor + step, len(self.items) - 1))
-            if self.cursor != old:
+        buttons = self._toolbar_buttons()
+        action = resolve_action_focus(buttons, self.toolbar_focus)
+        if action is None:
+            return
+        if action == "filter":
+            self._cycle_filter()
+            self.toolbar_focus = resolve_action_focus(self._toolbar_buttons(), "filter")
+        elif action == "refresh":
+            self.refresh()
+            self.message = (
+                MUTED,
+                "已重新整理具名代理清單" if self.tab == "agents" and self.subview == "list" else "已重新整理背景活動",
+            )
+            self.toolbar_focus = resolve_action_focus(self._toolbar_buttons(), "refresh")
+        elif action == "expand":
+            self._toggle_detail_expand()
+            self.toolbar_focus = resolve_action_focus(self._toolbar_buttons(), "expand")
+        elif action == "prev":
+            self._cycle_item(-1)
+            self.toolbar_focus = resolve_action_focus(self._toolbar_buttons(), "prev")
+        elif action == "next":
+            self._cycle_item(1)
+            self.toolbar_focus = resolve_action_focus(self._toolbar_buttons(), "next")
+        elif action == "detach":
+            self._execute_detach()
+            self.toolbar_focus = resolve_action_focus(self._toolbar_buttons(), "detach")
+        elif action == "stop":
+            item = self.selected_item()
+            if item is not None and self._can_stop(item):
+                msg = self._stop_confirm_message(item)
+                self.toolbar_confirm = ConfirmSpec("stop", "確認停止", message=msg)
+                self.toolbar_confirm_focus = "cancel"
+                self.message = (WARN, msg)
+        elif action == "clear":
+            item = self.selected_item()
+            if item is not None and self._can_clear(item):
+                msg = f"刪除背景活動紀錄 {item.id}？"
+                self.toolbar_confirm = ConfirmSpec("clear", "確認刪除", message=msg)
+                self.toolbar_confirm_focus = "cancel"
+                self.message = (WARN, msg)
+
+    def _handle_tabs_key(self, key: str) -> None:
+        if key in ("left", "right"):
+            self.tab = "agents" if self.tab == "activity" else "activity"
+            self.strip.reset()
+            self.toolbar_focus = None
+            self._reset_toolbar_confirm()
+        elif key in ("down", "enter"):
+            self._enter_toolbar()
+
+    def _handle_toolbar_key(self, key: str) -> None:
+        if self.toolbar_confirm is not None:
+            if key in ("left", "right"):
+                self.toolbar_confirm_focus = "confirm" if self.toolbar_confirm_focus == "cancel" else "cancel"
+            elif key == "enter":
+                self._activate_toolbar()
+            return
+        buttons = self._toolbar_buttons()
+        if not buttons:
+            self.zone = "body"
+            return
+        self.toolbar_focus = resolve_action_focus(buttons, self.toolbar_focus)
+        if key == "up":
+            if not self.single_item and self.subview == "list":
+                self.zone = "tabs"
+        elif key == "down":
+            self.zone = "body"
+        elif key in ("left", "right"):
+            self.toolbar_focus = step_action_focus(buttons, self.toolbar_focus, -1 if key == "left" else 1)
+        elif key == "enter":
+            self._activate_toolbar()
+
+    def _handle_detail_body_key(self, key: str) -> None:
+        if key == "up":
+            cur = self._detail_last_top if self._detail_top is None else self._detail_top
+            if cur <= 0:
+                self._enter_toolbar()
+            else:
+                self._scroll_detail(-1)
+        elif key == "down":
+            self._scroll_detail(1)
+
+    def _handle_list_body_key(self, key: str) -> None:
+        if self.tab == "agents":
+            if key == "up":
+                if self.agent_cursor > 0:
+                    self.agent_cursor -= 1
+                else:
+                    self._enter_toolbar()
+            elif key == "down" and self.agent_cursor + 1 < len(self.named_agents):
+                self.agent_cursor += 1
+            return
+        if not self.items:
+            if key == "up":
+                self._enter_toolbar()
+            return
+        item = self.items[self.cursor]
+        buttons = self._row_buttons(item)
+        narrow = self._is_row_narrow(buttons)
+        if key == "up":
+            if self.strip.confirm is not None or self.strip.expanded:
+                return
+            if self.cursor > 0:
+                self.cursor -= 1
                 self._selected_id = self.items[self.cursor].id
                 self._detail_top = None
-
-    def insert(self, text: str, *, pasted: bool = False) -> None:
-        if pasted or not text:
-            return
-        if self.confirm_stop is not None:
-            target, self.confirm_stop = self.confirm_stop, None
-            if text.lower() == "y":
-                self._execute_stop(target)
+                self.strip.reset()
             else:
-                self.message = (MUTED, "已取消中止")
+                self.strip.reset()
+                self._enter_toolbar()
+        elif key == "down":
+            if self.strip.confirm is not None or self.strip.expanded:
+                return
+            if self.cursor + 1 < len(self.items):
+                self.cursor += 1
+                self._selected_id = self.items[self.cursor].id
+                self._detail_top = None
+                self.strip.reset()
+        elif key in ("left", "right"):
+            self.strip.step(buttons, -1 if key == "left" else 1, narrow=narrow)
+        elif key == "enter":
+            kind, action_id = self.strip.activate(buttons, narrow=narrow)
+            if kind == "confirm_cancel":
+                self.message = (MUTED, "已取消")
+            elif kind == "confirm_ok":
+                if action_id == "stop":
+                    self._execute_stop(item.id)
+                elif action_id == "clear":
+                    self._execute_clear(item.id)
+            elif kind == "action":
+                if action_id == "view":
+                    self.subview = "detail"
+                    self._detail_top = None
+                    self.zone = "body"
+                    self.toolbar_focus = None
+                    self._reset_toolbar_confirm()
+                    self.strip.reset()
+                elif action_id == "detach":
+                    self._execute_detach()
+                elif action_id == "stop" and self._can_stop(item):
+                    msg = self._stop_confirm_message(item)
+                    self.strip.enter_confirm(ConfirmSpec("stop", "確認停止", message=msg))
+                    self.message = (WARN, msg)
+                elif action_id == "clear" and self._can_clear(item):
+                    msg = f"刪除背景活動紀錄 {item.id}？"
+                    self.strip.enter_confirm(ConfirmSpec("clear", "確認刪除", message=msg))
+                    self.message = (WARN, msg)
+
+    def handle(self, key: str) -> None:
+        if key not in ("up", "down", "left", "right", "enter", "escape", "c-c"):
             return
         self.message = None
-        if text == "q":
-            if self.subview == "detail":
+        if key in ("escape", "c-c"):
+            if self.zone == "toolbar" and self.toolbar_confirm is not None:
+                self._reset_toolbar_confirm()
+                self.message = (MUTED, "已取消")
+                return
+            if self.zone == "body" and self.subview == "list" and self.tab == "activity" and self.strip.escape():
+                self.message = (MUTED, "已取消")
+                return
+            if self.subview == "detail" and not self.single_item:
                 self.subview = "list"
+                self.zone = "body"
+                self.toolbar_focus = None
+                self._reset_toolbar_confirm()
+                self.strip.reset()
+                return
+            self.closed = True
+            return
+        if self.zone == "tabs":
+            if self.single_item or self.subview == "detail":
+                self.zone = "body"
             else:
-                self.closed = True
-        elif text in NAV_CHAR_KEYS:
-            self.handle(NAV_CHAR_KEYS[text])
-        elif self.subview == "detail" and text == "h":
-            self._cycle_item(-1)
-        elif self.subview == "detail" and text == "l":
-            self._cycle_item(1)
-        elif self.subview == "detail" and text == "o":
-            self._toggle_detail_expand()
-        elif self.subview == "list" and text == "h":
-            self.handle("left")
-        elif self.subview == "list" and text == "l":
-            self.handle("right")
-        elif self.subview == "list" and self.tab == "activity" and text == "f":
-            self._cycle_filter()
-        elif text == "r":
-            self.refresh()
-            self.message = (MUTED, "已重新整理具名代理清單" if self.tab == "agents" and self.subview == "list" else "已重新整理背景活動")
-        elif text == "u":
-            if self.tab == "agents" and self.subview == "list":
-                return
-            self._execute_detach()
-        elif text == "x":
-            if self.tab == "agents" and self.subview == "list":
-                return
-            self._ask_stop()
-        elif text == " " and self.subview == "detail":
-            self._scroll_detail(self._detail_page)
+                self._handle_tabs_key(key)
+        elif self.zone == "toolbar":
+            self._handle_toolbar_key(key)
+        elif self.subview == "detail" or self.single_item:
+            self._handle_detail_body_key(key)
+        else:
+            self._handle_list_body_key(key)
+
+    def insert(self, text: str, *, pasted: bool = False) -> None:
+        return
 
     def _toggle_detail_expand(self) -> None:
         self._detail_expanded = not self._detail_expanded
@@ -520,6 +730,7 @@ class ActivityPanel:
         self.cursor = (self.cursor + delta) % len(self.items)
         self._selected_id = self.items[self.cursor].id
         self._detail_top = None
+        self._reset_toolbar_confirm()
 
     def _scroll_detail(self, step: int) -> None:
         cur = self._detail_last_top if self._detail_top is None else self._detail_top
@@ -528,39 +739,6 @@ class ActivityPanel:
             self._detail_top = None
         else:
             self._detail_top = min(target, self._detail_last_max)
-
-    def _ask_stop(self) -> None:
-        item = self.selected_item()
-        if item is None:
-            self.message = (MUTED, "沒有可操作的背景活動")
-            return
-        if item.status not in ACTIVE_STATUSES:
-            if self._clear_item is not None:
-                self._run_action(
-                    self._clear_item,
-                    item.id,
-                    error_prefix="清除",
-                    ok_msg=f"已清除 {item.id}",
-                    fail_msg=f"無法清除 {item.id}",
-                )
-            else:
-                self.message = (MUTED, f"{item.id} 已經結束")
-            return
-        if item.kind == "agent" and not item.background and not item.stoppable:
-            self.message = (MUTED, f"{item.title or item.id} 在前景執行，請按 Esc 中斷目前請求")
-            return
-        if self._stop_item is None:
-            self.message = (MUTED, "目前未提供中止活動的回呼")
-            return
-        self.confirm_stop = item.id
-        if item.attached_monitor:
-            self.message = (WARN, f"中止背景 Shell {item.id} 與底層行程？（僅解除監看請按 u）按 y 確認，按 n/Enter/Esc 取消")
-        elif item.kind in ("shell", "monitor"):
-            self.message = (WARN, f"中止背景 Shell {item.id}？按 y 確認，按 n/Enter/Esc 取消")
-        elif item.kind == "agent":
-            self.message = (WARN, f"停止子代理 {_item_label(item)}？按 y 確認，按 n/Enter/Esc 取消")
-        else:
-            self.message = (WARN, f"取消系統活動 {item.id}？按 y 確認，按 n/Enter/Esc 取消")
 
     def _run_action(
         self,
@@ -596,10 +774,20 @@ class ActivityPanel:
                 fail_msg=f"無法停止 {target_id}（可能已結束）",
             )
 
+    def _execute_clear(self, target_id: str) -> None:
+        if self._clear_item is not None:
+            self._run_action(
+                self._clear_item,
+                target_id,
+                error_prefix="刪除",
+                ok_msg=f"已刪除 {target_id}",
+                fail_msg=f"無法刪除 {target_id}",
+            )
+
     def _execute_detach(self) -> None:
         item = self.selected_item()
         if item is None:
-            self.message = (MUTED, "沒有可解除監看的項目")
+            self.message = (MUTED, "沒有可解除監控的項目")
             return
         if item.status != RUNNING:
             self.message = (MUTED, f"{item.id} 已經結束")
@@ -611,69 +799,102 @@ class ActivityPanel:
             self.message = (MUTED, f"{item.id} 目前沒有掛載 Monitor")
             return
         if not item.attached_monitor:
-            self.message = (MUTED, f"{item.id} 是獨立 Monitor，請按 x 中止行程")
+            self.message = (MUTED, f"{item.id} 是獨立 Monitor，請使用 [停止] 中止行程")
             return
         if self._detach_monitor is None:
-            self.message = (MUTED, "目前未提供解除監看的回呼")
+            self.message = (MUTED, "目前未提供解除監控的回呼")
             return
         self._run_action(
             self._detach_monitor,
             item.id,
-            error_prefix="解除監看",
-            ok_msg=f"已解除掛載監看 {item.id}，原背景 Shell 作業持續執行",
-            fail_msg=f"無法解除監看 {item.id}",
+            error_prefix="解除監控",
+            ok_msg=f"已解除掛載監控 {item.id}，原背景 Shell 作業持續執行",
+            fail_msg=f"無法解除監控 {item.id}",
         )
-
-    # ---- Rendering ----
 
     def render(self, width: int, height: int) -> Fragments:
         self._maybe_refresh()
         width, height = max(44, width), max(10, height)
+        self._last_width = width
         accent = current_theme().accent
-        body_h = max(3, height - 3)
-        self._detail_page = max(1, body_h - 2)
+        toast: Fragments | None = [self.message] if self.message is not None else None
+        toast_h = 1 if toast is not None else 0
 
-        running_n = sum(1 for it in self._all_items if it.status in ACTIVE_STATUSES)
-        if self.subview == "detail" and self.items:
-            view_note = f"詳情 {self.cursor + 1}/{len(self.items)}"
+        toolbar_buttons = self._toolbar_buttons()
+        if toolbar_buttons:
+            self.toolbar_focus = resolve_action_focus(toolbar_buttons, self.toolbar_focus)
+            active_focus = (
+                self.toolbar_confirm_focus
+                if self.toolbar_confirm is not None
+                else self.toolbar_focus
+            )
+            toolbar: Fragments | None = render_toolbar_row(
+                toolbar_buttons,
+                active_focus,
+                width,
+                active=(self.zone == "toolbar"),
+                accent=accent,
+            )
         else:
-            view_note = "清單"
-        slot_note = ""
-        if self._slot_summary_fn is not None:
-            try:
-                active_bg, max_bg, _total = self._slot_summary_fn()
-                slot_note = f" · slots {active_bg}/{max_bg}"
-            except Exception:  # noqa: BLE001
-                slot_note = ""
-        filter_label = STATUS_FILTER_LABELS[self.status_filter]
-        filter_note = (
-            f" · 篩選：{filter_label} ({len(self.items)}/{len(self._all_items)}) [f]"
-            if self.status_filter != "all"
-            else f" · 篩選：{filter_label} [f]"
-        )
-        count_note = (
-            f" · {running_n} 執行中{slot_note}{filter_note} · {view_note}"
-            if self.tab == "activity"
-            else f" · {len(self.named_agents)} 個定義"
-        )
-        title = render_tab_bar(
-            [("activity", f"活動 {len(self._all_items)}"), ("agents", f"具名代理 {len(self.named_agents)}")],
-            self.tab,
-            prefix=" 背景活動檢視 ",
-            suffix=[(DIM, count_note)],
-            style_mode="bracket",
-            separator=(DIM, "|"),
-            accent=accent,
-        )
+            self.toolbar_focus = None
+            toolbar = None
+        toolbar_h = 1 if toolbar is not None else 0
+        body_h = max(3, height - 2 - toolbar_h - toast_h)
 
-        if self.subview == "detail":
+        if self.single_item:
+            item = self.selected_item()
+            if item is not None:
+                kind_text, kind_style = _kind_badge(item)
+                title: Fragments = [
+                    (f"bold {kind_style}", f" [{kind_text}] "),
+                    (f"bold fg:{accent}", _item_label(item)),
+                ]
+            else:
+                title = [(f"bold fg:{accent}", f" {self._pinned_id or '子代理詳情'} ")]
             body_lines = self._render_detail(width, body_h)
-        elif self.tab == "agents":
-            body_lines = self._render_named_agents(width, body_h)
         else:
-            body_lines = self._render_list(width, body_h)
+            running_n = sum(1 for it in self._all_items if it.status in ACTIVE_STATUSES)
+            if self.subview == "detail" and self.items:
+                view_note = f"詳情 {self.cursor + 1}/{len(self.items)}"
+            else:
+                view_note = "清單"
+            slot_note = ""
+            if self._slot_summary_fn is not None:
+                try:
+                    active_bg, max_bg, _total = self._slot_summary_fn()
+                    slot_note = f" · slots {active_bg}/{max_bg}"
+                except Exception:  # noqa: BLE001
+                    slot_note = ""
+            filter_label = STATUS_FILTER_LABELS[self.status_filter]
+            filter_note = (
+                f" · 篩選：{filter_label} ({len(self.items)}/{len(self._all_items)})"
+                if self.status_filter != "all"
+                else f" · 篩選：{filter_label}"
+            )
+            count_note = (
+                f" · {running_n} 執行中{slot_note}{filter_note} · {view_note}"
+                if self.tab == "activity"
+                else f" · {len(self.named_agents)} 個定義"
+            )
+            title = render_tab_bar(
+                [("activity", f"執行紀錄 {len(self._all_items)}"), ("agents", f"具名代理 {len(self.named_agents)}")],
+                self.tab,
+                prefix=" 背景活動檢視 ",
+                suffix=[(DIM, count_note)],
+                style_mode="bracket",
+                separator=(DIM, "|"),
+                accent=accent,
+                focused=(self.zone == "tabs"),
+            )
 
-        return render_panel_frame(title, body_lines, self._hint(width), width, body_h)
+            if self.subview == "detail":
+                body_lines = self._render_detail(width, body_h)
+            elif self.tab == "agents":
+                body_lines = self._render_named_agents(width, body_h)
+            else:
+                body_lines = self._render_list(width, body_h)
+
+        return render_panel_frame(title, body_lines, width, body_h, toolbar=toolbar, toast=toast)
 
     def _render_list(self, width: int, height: int) -> list[Fragments]:
         accent = current_theme().accent
@@ -699,18 +920,16 @@ class ActivityPanel:
         if not self.items:
             if self._all_items:
                 label = STATUS_FILTER_LABELS[self.status_filter]
-                out.append([(MUTED, f"  目前篩選「{label}」沒有符合的項目（按 f 切換篩選）")])
+                out.append([(MUTED, f"  目前篩選「{label}」沒有符合的項目，請使用上方 [狀態: {label}] 切換")])
             else:
                 out.append([(MUTED, "  （目前沒有背景子代理、背景 Shell 或系統活動）")])
             out += [[] for _ in range(height - len(out))]
             return out
 
-        top = min(max(self._list_top, self.cursor - rows_h + 1), self.cursor)
-        self._list_top = top = max(0, min(top, max(0, len(self.items) - rows_h)))
-        for idx in range(top, min(len(self.items), top + rows_h)):
-            item = self.items[idx]
+        body_focused = self.zone == "body"
+        rendered_rows: list[list[Fragments]] = []
+        for idx, item in enumerate(self.items):
             on = idx == self.cursor
-            pointer = "❯ " if on else "  "
             g_char, g_style = _glyph(item)
             kind_text, kind_style = _kind_badge(item)
             status_text, status_style = _display_status(item)
@@ -721,8 +940,7 @@ class ActivityPanel:
             summary = _item_summary(item)
             if item.attached_monitor and item.status == RUNNING:
                 summary = f"[掛載 Monitor] {summary}".strip()
-            line: Fragments = [
-                (f"bold fg:{accent}" if on else "", pointer),
+            label_frags: Fragments = [
                 (g_style, f"{g_char} "),
                 (kind_style + (" bold" if on else ""), _col(kind_text, kind_w)),
                 ("bold" if on else "", _col(_item_label(item), name_w)),
@@ -730,9 +948,44 @@ class ActivityPanel:
                 (DIM, _col(elapsed, time_w)),
             ]
             if tok_w:
-                line.append((DIM, _col(toks, tok_w)))
-            line.append(("bold" if on else MUTED, fit(summary, desc_w)))
-            out.append(clip(line, width))
+                label_frags.append((DIM, _col(toks, tok_w)))
+            label_frags.append(("bold" if on else MUTED, fit(summary, desc_w)))
+            buttons = self._row_buttons(item)
+            if on and body_focused:
+                rendered_rows.append(
+                    render_inline_strip_row(
+                        label_frags,
+                        buttons,
+                        self.strip,
+                        width,
+                        focused=True,
+                        accent=accent,
+                        min_label_width=28,
+                    )
+                )
+            elif on:
+                rendered_rows.append([clip([(f"bold fg:{accent}", "› "), *label_frags], width)])
+            else:
+                rendered_rows.append([clip([("", "  "), *label_frags], width)])
+
+        cur_start = sum(len(r) for r in rendered_rows[:self.cursor])
+        cur_len = len(rendered_rows[self.cursor])
+        line_heights = [len(r) for r in rendered_rows]
+        flat: list[Fragments] = [line for row_lines in rendered_rows for line in row_lines]
+        top_line = sum(line_heights[:min(self._list_top, len(line_heights))])
+        if cur_start < top_line:
+            top_line = cur_start
+        elif cur_start + cur_len > top_line + rows_h:
+            top_line = max(0, cur_start + cur_len - rows_h)
+        acc_lines = 0
+        new_top_idx = 0
+        for i, h in enumerate(line_heights):
+            if acc_lines >= top_line:
+                new_top_idx = i
+                break
+            acc_lines += h
+        self._list_top = new_top_idx
+        out.extend(flat[top_line:top_line + rows_h])
         out += [[] for _ in range(height - len(out))]
         return out
 
@@ -762,11 +1015,11 @@ class ActivityPanel:
         if item.kind == "agent" or item.prompt_tokens or item.completion_tokens:
             meta.append((DIM, f" · ↑{fmt_tokens(item.prompt_tokens)} ↓{fmt_tokens(item.completion_tokens)}"))
         if item.attached_monitor:
-            meta.append((MONITOR_COLOR, " · 掛載監看 (u 解除)"))
+            meta.append((MONITOR_COLOR, " · 掛載監看"))
         elif item.is_monitor:
             meta.append((MONITOR_COLOR, f" · {item.monitor_events} 事件"))
-        if len(self.items) > 1:
-            meta.append((DIM, f" · ←/→ 切換 ({self.cursor + 1}/{len(self.items)})"))
+        if not self.single_item and len(self.items) > 1:
+            meta.append((DIM, f" · {self.cursor + 1}/{len(self.items)}"))
 
         wrap_w = max(1, width - 2)
         styled_lines = self._render_agent_timeline(item, wrap_w)
@@ -914,7 +1167,7 @@ class ActivityPanel:
         for idx in range(top, min(len(self.named_agents), top + rows_h)):
             ag = self.named_agents[idx]
             on = idx == self.agent_cursor
-            pointer = "❯ " if on else "  "
+            pointer = ("❯ " if self.zone == "body" else "› ") if on else "  "
             name = str(getattr(ag, "name", "") or "")
             raw_src = str(getattr(ag, "source", "") or "")
             src_label = _AGENT_SOURCE_LABELS.get(raw_src, raw_src or "—")
@@ -931,15 +1184,3 @@ class ActivityPanel:
             out.append(clip(line, width))
         out += [[] for _ in range(height - len(out))]
         return out
-
-    def _hint(self, width: int) -> Fragments:
-        if self.message is not None:
-            style, text = self.message
-            return [(style, fit(text, width))]
-        if self.subview == "detail":
-            hint = HINT_DETAIL if get_cwidth(HINT_DETAIL) <= width else HINT_DETAIL_NARROW
-        elif self.tab == "agents":
-            hint = HINT_AGENTS if get_cwidth(HINT_AGENTS) <= width else HINT_AGENTS_NARROW
-        else:
-            hint = HINT_LIST if get_cwidth(HINT_LIST) <= width else HINT_LIST_NARROW
-        return [(DIM, fit(hint, width))]

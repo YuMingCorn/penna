@@ -3,17 +3,18 @@
 from __future__ import annotations
 
 import io
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from rich.console import Console, RenderableType
 
-from penna.cli.keymap import CURSOR_MARK, with_caret
+if TYPE_CHECKING:
+    from prompt_toolkit.buffer import Buffer
+
+from penna.cli.keymap import CURSOR_MARK, selection_span, with_caret
 from penna.cli.theme import no_color_enabled
 
 Fragments = list[tuple[str, str]]
 UI_SCOPE_CYCLE = ("user", "project")
-NAV_CHAR_KEYS: dict[str, str] = {"j": "down", "k": "up", "g": "home", "G": "end"}
-PICK_CHAR_KEYS: dict[str, str] = {"h": "left", "l": "right", "j": "down", "k": "up"}
 DIM, MUTED = "fg:#6b7280", "fg:#9ca3af"
 ERROR, OK, WARN = "fg:#ef4444", "fg:#22c55e", "fg:#eab308"
 UNPROBED = "未探測"
@@ -167,6 +168,27 @@ def selected_view(text: str, span: tuple[int, int], cursor: int, width: int) -> 
             used += cwidth(part)
     out.append(("", " " * max(0, width - used)))
     return with_caret(out, cursor - start)
+
+
+def inline_field_view(field: Buffer, width: int, *, placeholder: str = "") -> Fragments:
+    """Render a single-line inline editable Buffer field with caret and selection support."""
+    if width <= 0:
+        return []
+    text = field.text
+    if not text and placeholder:
+        return [(CURSOR_MARK, ""), ("reverse", " "), (DIM, head_fit(placeholder, max(0, width - 1)))]
+    span = selection_span(field)
+    if span is not None:
+        return selected_view(text, span, field.cursor_position, width)
+    before, at, after = cursor_view(text, field.cursor_position, width)
+    used = cwidth(before) + cwidth(at) + cwidth(after)
+    return [
+        ("underline", before),
+        (CURSOR_MARK, ""),
+        ("reverse", at),
+        ("underline", after),
+        ("", " " * max(0, width - used)),
+    ]
 
 
 def rich_lines(renderables: list[RenderableType], width: int) -> list[Fragments]:

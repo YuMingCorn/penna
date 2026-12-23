@@ -19,7 +19,6 @@ from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 
 from penna.cli.input_layer import InputRouter
-from penna.cli.panels.panel import HINT_EDIT
 
 from ..helpers.settings_panel import make_panel, text
 from .keys import DOWN, ENTER, ESC
@@ -118,8 +117,8 @@ class PanelHarness:
 
     @property
     def editing(self) -> bool:
-        """畫面上是不是還在編輯（編輯中的提示列是「輸入新值後按 Enter 儲存…」）。"""
-        return HINT_EDIT in self.screen()
+        """Return whether the panel is currently in inline edit mode."""
+        return bool(self.panel.editing)
 
     def field(self, key: str = "model") -> str | None:
         """key 那一列的值（拿掉指標、欄位名稱與右邊的範圍欄；空白也拿掉，免得游標方塊的空格干擾）。"""
@@ -137,7 +136,7 @@ class PanelHarness:
 
     async def edit_model_field(self) -> None:
         """移到 model 那一列、按 Enter 進入編輯：欄位預填目前的值 a。"""
-        await self.send(DOWN * 3)
+        await self.send(DOWN * 2)
         require(await self.wait(lambda: self.field() is not None), "游標沒有移到 model 列")
         await self.send(ENTER)
         require(await self.wait(lambda: self.editing), "沒有進入編輯")

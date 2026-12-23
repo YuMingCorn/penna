@@ -11,14 +11,12 @@ from collections.abc import Callable, Sequence
 from prompt_toolkit.buffer import Buffer
 from prompt_toolkit.utils import get_cwidth
 
-from penna.cli.panels.panel import NAV_CHAR_KEYS
+from penna.cli.panels.widgets import render_panel_frame
 from penna.cli.render import tool_style
 from penna.cli.theme import current_theme
 
 Fragments = list[tuple[str, str]]
 LineItem = str | Fragments
-
-HINT = "↑/↓/j/k 捲動 · g/G 頂端/尾端 · PgUp/PgDn 翻頁 · Esc/q 返回"
 
 _OK_STYLE = "fg:#22c55e"
 _ERROR_STYLE = "fg:#ef4444"
@@ -203,20 +201,6 @@ def _render_header(title: str, status: str, width: int, head_style: str, status_
     return [(head_style, clipped_t), ("", "  "), (status_style, clip_text(s, rem))]
 
 
-def _render_footer(top: int, top_max: int, width: int, muted_style: str, info_style: str) -> Fragments:
-    has_more = top < top_max
-    more = f"（還有 {top_max - top} 行在下面 · End 到尾端）" if has_more else "（已在尾端）"
-    more_style = info_style if has_more else muted_style
-    if get_cwidth(HINT) + 2 + get_cwidth(more) <= width:
-        return [(muted_style, HINT), ("", "  "), (more_style, more)]
-    if has_more:
-        compact = f"（還有 {top_max - top} 行）"
-        if get_cwidth(HINT) + 2 + get_cwidth(compact) <= width:
-            return [(muted_style, HINT), ("", "  "), (more_style, compact)]
-        return [(muted_style, clip_text(HINT + "  " + compact, width))]
-    return [(muted_style, clip_text(HINT + "  " + more, width))]
-
-
 class PagerPanel:
     live = True
 
@@ -237,35 +221,21 @@ class PagerPanel:
         self.closed = False
         self.field = Buffer(multiline=False)
         self.top: int | None = None
-        self._page = 10
         self._last_top = 0
         self._last_max = 0
         self._static_cache: tuple[int, str, list[Fragments]] | None = None
 
     def handle(self, key: str) -> None:
-        if key in ("escape", "c-c", "c-d"):
+        if key in ("escape", "c-c"):
             self.closed = True
             return
-        step = {
-            "up": -1,
-            "down": 1,
-            "pageup": -self._page,
-            "pagedown": self._page,
-            "home": -10**9,
-            "end": 10**9,
-        }.get(key)
-        if step is not None:
-            self._move(step)
+        if key == "up":
+            self._move(-1)
+        elif key == "down":
+            self._move(1)
 
     def insert(self, text: str, *, pasted: bool = False) -> None:
-        if pasted or not text:
-            return
-        if text == "q":
-            self.closed = True
-        elif text == " ":
-            self._move(self._page)
-        elif text in NAV_CHAR_KEYS:
-            self.handle(NAV_CHAR_KEYS[text])
+        return
 
     def _move(self, step: int) -> None:
         cur = self._last_top if self.top is None else min(self.top, self._last_max)
@@ -286,13 +256,10 @@ class PagerPanel:
 
     def render(self, width: int, height: int) -> Fragments:
         width, height = max(4, width), max(4, height)
-        body_h = height - 3
-        self._page = max(1, body_h - 1)
+        body_h = max(1, height - 2)
         theme = current_theme()
         head_style = f"bold fg:{theme.accent}"
-        rule_style = f"fg:{theme.rule}"
         muted_style = f"fg:{theme.muted}"
-        info_style = f"fg:{theme.info}"
 
         if not self.live:
             cached = self._static_cache
@@ -311,12 +278,11 @@ class PagerPanel:
         shown = rows[top:top + body_h]
 
         status = self._status_fn() if self._status_fn is not None else ""
-        out: Fragments = _render_header(self.title, status, width, head_style, muted_style)
-        out += [("", "\n"), (rule_style, "─" * width)]
-        for row in shown:
-            out.append(("", "\n"))
-            if row:
-                out.extend(row)
-        out.append(("", "\n" * (body_h - len(shown) + 1)))
-        out.extend(_render_footer(top, top_max, width, muted_style, info_style))
-        return out
+        if rows:
+            end_line = min(len(rows), top + body_h)
+            pos = f"{top + 1}-{end_line} / {len(rows)}"
+            meta = f"{status} · {pos}" if status else pos
+        else:
+            meta = status
+        header = _render_header(self.title, meta, width, head_style, muted_style)
+        return render_panel_frame(header, shown, width, body_h, toolbar=None)

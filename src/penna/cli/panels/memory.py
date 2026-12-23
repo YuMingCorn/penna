@@ -1,6 +1,6 @@
-"""Interactive memory inspection and management panel (ADR 0007).
+"""Interactive memory inspection and management panel using the 6-key D-pad Slot-Action List contract (ADR 0012).
 
-互動式記憶檢視與管理面板（ADR 0007）。
+互動式記憶檢視與管理面板（ADR 0012 純六鍵 D-pad Slot-Action List）。
 
 透過回呼解耦記憶讀取、刪除、SHA-256 驗證、重建雜湊與專案記憶整併。
 符合 Penna 全螢幕／行內面板協定（render／handle／insert／editing／closed／field／live）。"""
@@ -9,29 +9,34 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
-from prompt_toolkit.utils import get_cwidth
-
-from penna.cli.panels.common import wrap_line
-from penna.cli.panels.panel import (
+from penna.cli.panels.common import (
     DIM,
     ERROR,
     MUTED,
-    NAV_CHAR_KEYS,
     OK,
     WARN,
     Fragments,
     clip,
+    cwidth,
     fit,
+    wrap_line,
 )
-from penna.cli.panels.widgets import render_panel_frame
+from penna.cli.panels.widgets import (
+    ActionButton,
+    ConfirmSpec,
+    RowStripState,
+    render_inline_strip_row,
+    render_panel_frame,
+    render_toolbar_row,
+    resolve_action_focus,
+    step_action_focus,
+    strip_is_narrow,
+)
 from penna.cli.theme import current_theme
-
-HINT_LIST = "↑/↓/j/k 選擇 · g/G 頂端/尾端 · Enter 預覽 · d 刪除 · v 驗證 · r 重建雜湊 · c 整併 · Esc/q 關閉"
-HINT_PREVIEW = "↑/↓/j/k 捲動 · PgUp/PgDn 翻頁 · g/G 頂端/尾端 · d 刪除 · Enter/Esc/q 回清單"
 
 _INTEGRITY_LABELS: dict[str, tuple[str, str]] = {
     "ok": ("相符", OK),
@@ -39,6 +44,7 @@ _INTEGRITY_LABELS: dict[str, tuple[str, str]] = {
     "untracked": ("未追蹤", WARN),
     "missing": ("遺失", ERROR),
 }
+_MIN_LABEL_WIDTH = 26
 
 
 @dataclass(frozen=True)
@@ -73,8 +79,12 @@ def _entry_key(entry: MemoryEntry) -> tuple[str, str]:
     return (entry.scope, entry.rel.lower())
 
 
+def _entry_label(entry: MemoryEntry) -> str:
+    return f"{entry.name} ({entry.rel})" if entry.name and entry.name != entry.rel else entry.rel
+
+
 class MemoryPanel:
-    """專案記憶的互動式瀏覽、預覽、驗證與刪除面板。"""
+    """專案記憶的互動式瀏覽、預覽、驗證與刪除面板（純六鍵 D-pad）。"""
 
     live = False
 
@@ -108,19 +118,22 @@ class MemoryPanel:
         self.missing: tuple[tuple[str, str], ...] = ()
         self.cursor = 0
         self.preview_open = False
-        self.confirm_delete: MemoryEntry | None = None
+        self.zone: Literal["toolbar", "body"] = "body"
+        self.toolbar_focus: str | None = None
+        self.toolbar_confirm: ConfirmSpec | None = None
+        self.toolbar_confirm_focus: Literal["confirm", "cancel"] = "cancel"
+        self.strip = RowStripState()
         self.message: tuple[str, str] | None = None
         self.consolidating = False
 
+        self._last_width = 80
         self._selected_key: tuple[str, str] | None = None
         self._list_top = 0
-        self._list_page = 8
         self._preview_key: tuple[str, str] | None = None
         self._preview_content: str = ""
         self._preview_sha256: str = ""
         self._preview_top = 0
         self._preview_last_max = 0
-        self._preview_page = 8
         self._consolidate_task: Any = None
         self.refresh()
 
@@ -139,6 +152,9 @@ class MemoryPanel:
             self.cursor = 0
             self._selected_key = None
             self.preview_open = False
+            self.toolbar_confirm = None
+            self.toolbar_confirm_focus = "cancel"
+            self.strip.reset()
             self._clear_preview()
             return
         if prev_key is not None:
@@ -148,6 +164,7 @@ class MemoryPanel:
             else:
                 self.cursor = min(self.cursor, len(self.entries) - 1)
                 self._clear_preview()
+                self.strip.reset()
         else:
             self.cursor = min(self.cursor, len(self.entries) - 1)
         self._selected_key = _entry_key(self.entries[self.cursor])
@@ -204,94 +221,215 @@ class MemoryPanel:
             task.cancel()
         self.closed = True
 
-    def _step_back(self) -> None:
+    def _toolbar_buttons(self) -> tuple[ActionButton, ...]:
+        can_write = not self.read_only
         if self.preview_open:
-            self.preview_open = False
-            self._preview_top = 0
-        else:
-            self._close_panel()
+            if self.toolbar_confirm is not None:
+                return (
+                    ActionButton("confirm", self.toolbar_confirm.confirm_label, warn=True),
+                    ActionButton("cancel", self.toolbar_confirm.cancel_label, primary=True),
+                )
+            if can_write and self._on_delete is not None and self.selected_entry() is not None:
+                return (ActionButton("delete", "刪除", warn=True),)
+            return ()
+        return (
+            ActionButton("verify", "驗證"),
+            ActionButton("rehash", "重建雜湊", enabled=can_write and self._on_rehash is not None),
+            ActionButton(
+                "consolidate",
+                "整併",
+                enabled=can_write and self._on_consolidate is not None and not self.consolidating,
+            ),
+        )
+
+    def _entry_buttons(self) -> tuple[ActionButton, ...]:
+        buttons = [ActionButton("preview", "預覽", primary=True)]
+        if not self.read_only and self._on_delete is not None:
+            buttons.append(ActionButton("delete", "刪除", warn=True))
+        return tuple(buttons)
+
+    def _strip_is_narrow(self, buttons: Sequence[ActionButton]) -> bool:
+        return strip_is_narrow(
+            self._last_width,
+            buttons,
+            min_label_width=_MIN_LABEL_WIDTH,
+            prefix_width=2,
+        )
 
     # ---- 按鍵 ----
 
     def handle(self, key: str) -> None:
-        if self.confirm_delete is not None:
-            # ADR 0007：刪除確認時 Enter / Esc / 其他非 y 鍵一律取消，不關閉面板。
-            self.confirm_delete = None
-            self.message = (MUTED, "已取消刪除")
+        if key not in ("up", "down", "left", "right", "enter", "escape", "c-c"):
             return
-        self.message = None
-        if key == "escape":
-            self._step_back()
-            return
-        if key in ("c-c", "c-d"):
+        if key == "c-c":
             self._close_panel()
             return
-        if key == "enter":
-            entry = self.selected_entry()
-            if entry is None:
-                return
-            if self.preview_open:
-                self.preview_open = False
-                self._preview_top = 0
-            else:
-                self._load_preview(entry)
-                self.preview_open = True
-            return
-        if key == "delete":
-            self._ask_delete()
-            return
         if self.preview_open:
-            step = {
-                "up": -1,
-                "down": 1,
-                "pageup": -self._preview_page,
-                "pagedown": self._preview_page,
-                "home": -10 ** 9,
-                "end": 10 ** 9,
-            }.get(key)
-            if step is not None:
-                self._scroll_preview(step)
-            return
-        step = {
-            "up": -1,
-            "down": 1,
-            "pageup": -self._list_page,
-            "pagedown": self._list_page,
-            "home": -10 ** 9,
-            "end": 10 ** 9,
-        }.get(key)
-        if step is not None and self.entries:
-            old = self.cursor
-            self.cursor = max(0, min(self.cursor + step, len(self.entries) - 1))
-            if self.cursor != old:
-                self._selected_key = _entry_key(self.entries[self.cursor])
-                self._preview_top = 0
+            self._handle_preview(key)
+        else:
+            self._handle_list(key)
 
     def insert(self, text: str, *, pasted: bool = False) -> None:
-        if pasted or not text:
-            return
-        if self.confirm_delete is not None:
-            target, self.confirm_delete = self.confirm_delete, None
-            if text.lower() == "y":
-                self._execute_delete(target)
-            else:
+        return
+
+    def _handle_preview(self, key: str) -> None:
+        toolbar = self._toolbar_buttons()
+        if self.toolbar_confirm is not None:
+            if key in ("left", "right"):
+                self.toolbar_confirm_focus = "confirm" if self.toolbar_confirm_focus == "cancel" else "cancel"
+            elif key == "escape":
+                self.toolbar_confirm = None
+                self.toolbar_confirm_focus = "cancel"
+                self.toolbar_focus = "delete"
                 self.message = (MUTED, "已取消刪除")
+            elif key == "enter":
+                confirm_focus = self.toolbar_confirm_focus
+                self.toolbar_confirm = None
+                self.toolbar_confirm_focus = "cancel"
+                if confirm_focus == "confirm":
+                    entry = self.selected_entry()
+                    if entry is not None:
+                        self._execute_delete(entry)
+                else:
+                    self.toolbar_focus = "delete"
+                    self.message = (MUTED, "已取消刪除")
             return
+
+        if key == "escape":
+            self.preview_open = False
+            self._preview_top = 0
+            self.zone = "body"
+            self.toolbar_focus = None
+            self.strip.reset()
+            self.message = None
+            return
+
         self.message = None
-        if text == "q":
-            self._step_back()
-        elif text in NAV_CHAR_KEYS:
-            self.handle(NAV_CHAR_KEYS[text])
-        elif text == "d":
-            self._ask_delete()
-        elif text == "v":
-            self._run_verify()
-        elif text == "r":
-            self._run_rehash()
-        elif text == "c":
-            self._run_consolidate()
-        elif text == " " and self.preview_open:
-            self._scroll_preview(self._preview_page)
+        if not toolbar and self.zone == "toolbar":
+            self.zone = "body"
+            self.toolbar_focus = None
+
+        if self.zone == "toolbar":
+            if key == "down":
+                self.zone = "body"
+                return
+            if key in ("left", "right"):
+                self.toolbar_focus = step_action_focus(toolbar, self.toolbar_focus, -1 if key == "left" else 1)
+                return
+            if key == "enter":
+                focus = resolve_action_focus(toolbar, self.toolbar_focus)
+                if focus == "delete":
+                    entry = self.selected_entry()
+                    if entry is not None and not self.read_only and self._on_delete is not None:
+                        self.toolbar_confirm = ConfirmSpec(
+                            "delete",
+                            "確認刪除",
+                            message=f"確定刪除 {entry.rel}？",
+                        )
+                        self.toolbar_confirm_focus = "cancel"
+                        self.message = (WARN, f"確定刪除 {entry.rel}？")
+            return
+
+        if key == "up":
+            if self._preview_top > 0:
+                self._scroll_preview(-1)
+            elif toolbar:
+                self.zone = "toolbar"
+                self.toolbar_focus = resolve_action_focus(toolbar, self.toolbar_focus)
+        elif key == "down":
+            self._scroll_preview(1)
+
+    def _handle_list(self, key: str) -> None:
+        toolbar = self._toolbar_buttons()
+        if self.zone == "toolbar":
+            if key == "escape":
+                self._close_panel()
+                return
+            self.message = None
+            if key == "down":
+                self.zone = "body"
+                return
+            if key in ("left", "right"):
+                self.toolbar_focus = step_action_focus(toolbar, self.toolbar_focus, -1 if key == "left" else 1)
+                return
+            if key == "enter":
+                focus = resolve_action_focus(toolbar, self.toolbar_focus)
+                if focus == "verify":
+                    self._run_verify()
+                elif focus == "rehash":
+                    self._run_rehash()
+                elif focus == "consolidate":
+                    self._run_consolidate()
+                self.toolbar_focus = resolve_action_focus(self._toolbar_buttons(), focus)
+            return
+
+        if self.strip.confirm is not None:
+            buttons = self._entry_buttons()
+            narrow = self._strip_is_narrow(buttons)
+            if key in ("left", "right"):
+                self.strip.step(buttons, -1 if key == "left" else 1, narrow=narrow)
+            elif key == "escape":
+                self.strip.escape()
+                self.message = (MUTED, "已取消刪除")
+            elif key == "enter":
+                act, action_id = self.strip.activate(buttons, narrow=narrow)
+                if act == "confirm_ok" and action_id == "delete":
+                    entry = self.selected_entry()
+                    if entry is not None:
+                        self._execute_delete(entry)
+                elif act == "confirm_cancel":
+                    self.message = (MUTED, "已取消刪除")
+            return
+
+        if key == "escape":
+            if self.strip.escape():
+                self.message = None
+            else:
+                self._close_panel()
+            return
+
+        self.message = None
+        entry = self.selected_entry()
+        if entry is None:
+            if key == "up" and toolbar:
+                self.zone = "toolbar"
+                self.toolbar_focus = resolve_action_focus(toolbar, self.toolbar_focus)
+            return
+
+        buttons = self._entry_buttons()
+        narrow = self._strip_is_narrow(buttons)
+        if key in ("left", "right"):
+            self.strip.step(buttons, -1 if key == "left" else 1, narrow=narrow)
+            return
+        if key == "enter":
+            act, action_id = self.strip.activate(buttons, narrow=narrow)
+            if act != "action":
+                return
+            if action_id == "preview":
+                self._load_preview(entry)
+                self.preview_open = True
+                self.zone = "body"
+                self.toolbar_focus = None
+                self.strip.reset()
+            elif action_id == "delete":
+                self._ask_delete(entry)
+            return
+        if key == "up":
+            if self.cursor == 0:
+                if toolbar:
+                    self.zone = "toolbar"
+                    self.toolbar_focus = resolve_action_focus(toolbar, self.toolbar_focus)
+                    self.strip.reset()
+            else:
+                self.cursor -= 1
+                self._selected_key = _entry_key(self.entries[self.cursor])
+                self._preview_top = 0
+                self.strip.reset()
+        elif key == "down" and self.cursor < len(self.entries) - 1:
+            self.cursor += 1
+            self._selected_key = _entry_key(self.entries[self.cursor])
+            self._preview_top = 0
+            self.strip.reset()
 
     def _scroll_preview(self, step: int) -> None:
         target = max(0, self._preview_top + step)
@@ -299,19 +437,17 @@ class MemoryPanel:
 
     # ---- 操作 ----
 
-    def _ask_delete(self) -> None:
-        entry = self.selected_entry()
-        if entry is None:
-            self.message = (MUTED, "沒有可刪除的記憶")
-            return
+    def _ask_delete(self, entry: MemoryEntry) -> None:
         if self.read_only:
             self.message = (WARN, "目前為唯讀模式，無法刪除記憶")
             return
         if self._on_delete is None:
             self.message = (MUTED, "未提供刪除回呼")
             return
-        self.confirm_delete = entry
-        self.message = (WARN, f"確定刪除 {entry.rel}？ (y/n)")
+        self.strip.enter_confirm(
+            ConfirmSpec("delete", "確認刪除", message=f"確定刪除 {entry.rel}？")
+        )
+        self.message = (WARN, f"確定刪除 {entry.rel}？")
 
     def _execute_delete(self, entry: MemoryEntry) -> None:
         if self.read_only:
@@ -332,6 +468,11 @@ class MemoryPanel:
         if ok and self._preview_key == _entry_key(entry):
             self.preview_open = False
             self._clear_preview()
+        self.toolbar_confirm = None
+        self.toolbar_confirm_focus = "cancel"
+        self.toolbar_focus = None
+        self.zone = "body"
+        self.strip.reset()
         self.refresh()
         self.message = (OK if ok else ERROR, msg)
 
@@ -452,9 +593,33 @@ class MemoryPanel:
     # ---- 畫面 ----
 
     def render(self, width: int, height: int) -> Fragments:
-        width, height = max(48, width), max(12, height)
+        width, height = max(24, width), max(10, height)
+        self._last_width = width
         accent = current_theme().accent
-        body_h = height - 4
+        toast: Fragments | None = [self.message] if self.message is not None else None
+        toast_h = 1 if toast is not None else 0
+
+        toolbar_buttons = self._toolbar_buttons()
+        toolbar_frags: Fragments | None = None
+        if toolbar_buttons:
+            if self.toolbar_confirm is not None:
+                tb_focus: str | None = self.toolbar_confirm_focus
+            else:
+                self.toolbar_focus = resolve_action_focus(toolbar_buttons, self.toolbar_focus)
+                tb_focus = self.toolbar_focus
+            toolbar_frags = render_toolbar_row(
+                toolbar_buttons,
+                tb_focus,
+                width,
+                active=(self.zone == "toolbar"),
+                accent=accent,
+            )
+        elif self.zone == "toolbar":
+            self.zone = "body"
+            self.toolbar_focus = None
+
+        toolbar_h = 1 if toolbar_frags is not None else 0
+        body_h = max(3, height - 3 - toolbar_h - toast_h)
 
         write_label = "唯讀" if self.status.read_only else "可寫"
         write_style = WARN if self.status.read_only else OK
@@ -472,31 +637,58 @@ class MemoryPanel:
         ]
 
         if self.preview_open:
-            list_h = max(3, min(7, body_h // 3))
-            preview_h = max(3, body_h - list_h - 1)
-            self._preview_page = max(1, preview_h - 1)
-            list_lines = self._render_list(width, list_h)
-            mid_bar, preview_lines = self._render_preview(width, preview_h)
-            body_lines = [*list_lines, clip(mid_bar, width), *preview_lines]
+            head_bar, preview_lines = self._render_preview(width, max(1, body_h - 1))
+            body_lines = [clip(head_bar, width), *preview_lines]
         else:
             body_lines = self._render_list(width, body_h)
 
         return render_panel_frame(
             title,
             body_lines,
-            self._hint(width),
             width,
             body_h,
             subtitle=summary,
+            toolbar=toolbar_frags,
+            toast=toast,
+        )
+
+    def _entry_row_lines(self, idx: int, width: int, *, focused: bool, accent: str) -> list[Fragments]:
+        entry = self.entries[idx]
+        badge_text, badge_style = _integrity_badge(entry.integrity)
+        label = _entry_label(entry)
+        if not focused:
+            badge_w = 10
+            title_w = max(8, width - 2 - badge_w)
+            return [
+                clip(
+                    [
+                        ("", "  " + fit(label, title_w)),
+                        (badge_style, fit(badge_text, badge_w)),
+                    ],
+                    width,
+                )
+            ]
+        buttons = self._entry_buttons()
+        badge_part = f" · {badge_text}"
+        label_frags: Fragments = [
+            (f"bold fg:{accent}", label),
+            (f"bold {badge_style}", badge_part),
+        ]
+        return render_inline_strip_row(
+            label_frags,
+            buttons,
+            self.strip,
+            width,
+            focused=True,
+            accent=accent,
+            min_label_width=_MIN_LABEL_WIDTH,
         )
 
     def _render_list(self, width: int, height: int) -> list[Fragments]:
         accent = current_theme().accent
         badge_w = 10
-        title_w = max(16, width - 2 - badge_w)
+        title_w = max(8, width - 2 - badge_w)
         rows_h = max(1, height - 1)
-        self._list_page = max(1, rows_h - 1)
-
         header: Fragments = [(
             DIM,
             "  " + fit("主題 / 檔案", title_w) + fit("SHA-256", badge_w),
@@ -507,21 +699,26 @@ class MemoryPanel:
             out += [[] for _ in range(max(0, height - len(out)))]
             return out[:height]
 
-        top = min(max(self._list_top, self.cursor - rows_h + 1), self.cursor)
-        self._list_top = top = max(0, min(top, max(0, len(self.entries) - rows_h)))
-        for idx in range(top, min(len(self.entries), top + rows_h)):
-            entry = self.entries[idx]
-            on = idx == self.cursor
-            active = on and not self.preview_open
-            pointer = "❯ " if on else "  "
-            name_style = f"bold fg:{accent}" if active else ("bold" if on else "")
-            badge_text, badge_style = _integrity_badge(entry.integrity)
-            label = f"{entry.name} ({entry.rel})" if entry.name and entry.name != entry.rel else entry.rel
-            line: Fragments = [
-                (name_style, pointer + fit(label, title_w)),
-                (badge_style + (" bold" if active else ""), fit(badge_text, badge_w)),
-            ]
-            out.append(clip(line, width))
+        body_focused = self.zone == "body"
+        row_blocks: list[list[Fragments]] = [
+            self._entry_row_lines(i, width, focused=(body_focused and i == self.cursor), accent=accent)
+            for i in range(len(self.entries))
+        ]
+        top = min(self._list_top, self.cursor)
+        top = max(0, min(top, len(self.entries) - 1))
+        while top < self.cursor and sum(len(row_blocks[i]) for i in range(top, self.cursor + 1)) > rows_h:
+            top += 1
+        self._list_top = top
+
+        used = 0
+        for i in range(top, len(row_blocks)):
+            block = row_blocks[i]
+            if used and used + len(block) > rows_h:
+                break
+            out.extend(block[: max(0, rows_h - used)])
+            used += len(block)
+            if used >= rows_h:
+                break
         out += [[] for _ in range(max(0, height - len(out)))]
         return out[:height]
 
@@ -539,7 +736,7 @@ class MemoryPanel:
         if self._preview_key != _entry_key(entry):
             self._load_preview(entry)
         badge_text, badge_style = _integrity_badge(entry.integrity)
-        add("bold", f"{entry.name} ({entry.rel})")
+        add("bold", _entry_label(entry))
         add(badge_style, f"SHA-256 狀態：{badge_text}" + (f" · {self._preview_sha256[:16]}…" if self._preview_sha256 else ""))
         add("", "")
         for raw_ln in self._preview_content.splitlines() or [""]:
@@ -563,15 +760,8 @@ class MemoryPanel:
         )
         label = entry.rel if entry is not None else "無"
         head = f"── 預覽：{label} ({pos}) "
-        bar: Fragments = [(f"bold fg:{accent}", head + "─" * max(0, width - get_cwidth(head)))]
+        bar: Fragments = [(f"bold fg:{accent}", head + "─" * max(0, width - cwidth(head)))]
         shown = rows[top:top + height]
         body: list[Fragments] = [[(style, " " + text)] for style, text in shown]
         body += [[] for _ in range(max(0, height - len(body)))]
         return bar, body[:height]
-
-    def _hint(self, width: int) -> Fragments:
-        if self.message is not None:
-            style, text = self.message
-            return [(style, fit(text, width))]
-        hint = HINT_PREVIEW if self.preview_open else HINT_LIST
-        return [(DIM, fit(hint, width))]

@@ -12,7 +12,7 @@ from penna.cli.commands.model_cmd import cmd_effort
 from penna.cli.commands.settings_cmd import CONFIG_SLIDERS, config_rows
 from penna.cli.input_layer import InputRouter
 from penna.cli.panels.model import NodeDraft, NodeForm
-from penna.cli.panels.panel import HINT_SLIDER, ConfigRow, SettingsPanel
+from penna.cli.panels.panel import ConfigRow, SettingsPanel
 from penna.cli.panels.widgets import SliderPromptPanel
 from penna.cli.slider import (
     CUSTOM_SENTINEL,
@@ -144,34 +144,26 @@ def test_settings_panel_slider_commit_and_cancel() -> None:
     assert panel.sliding == 1
     rendered_active = _plain(panel.render(80, 10))
     assert render_slider_bar(spec, 1) in rendered_active
-    assert HINT_SLIDER in rendered_active
+    assert "[確認]" not in rendered_active and "[取消]" not in rendered_active
 
     panel.handle("right")
-    panel.insert("l")
+    panel.handle("right")
     assert panel.sliding == 3
     panel.handle("enter")
     assert panel.sliding is None
     assert not panel.closed
     assert commits == [("thinking_display", "full", "user")]
 
-    # Enter -> left -> h -> home -> Esc cancels without committing or closing
+    # Enter -> left -> left -> Esc cancels without committing or closing (strict D-pad ignores home/end)
     panel.handle("enter")
     panel.handle("left")
-    panel.insert("h")
+    panel.handle("left")
     assert panel.sliding == 1
-    panel.insert("g")
-    assert panel.sliding == 0
-    panel.insert("G")
-    assert panel.sliding == 3
+    panel.handle("home")
+    assert panel.sliding == 1
+    panel.handle("end")
+    assert panel.sliding == 1
     panel.handle("escape")
-    assert panel.sliding is None
-    assert not panel.closed
-    assert commits == [("thinking_display", "full", "user")]
-
-    # q cancels slider mode without closing panel
-    panel.handle("enter")
-    panel.handle("left")
-    panel.insert("q")
     assert panel.sliding is None
     assert not panel.closed
     assert commits == [("thinking_display", "full", "user")]
@@ -196,7 +188,8 @@ def test_settings_panel_slider_custom_sentinel_enters_text_edit() -> None:
 
     panel.handle("enter")
     assert panel.sliding == 1
-    panel.handle("end")
+    panel.handle("right")
+    panel.handle("right")
     assert spec.stops[panel.sliding] is CUSTOM_SENTINEL
 
     panel.handle("enter")

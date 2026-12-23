@@ -12,14 +12,9 @@ from penna.cli.commands import COMMANDS, cmd_settings, cmd_theme, open_settings
 from penna.cli.panels.model import CHOICES, SCOPE_ROW, NodeForm
 from penna.cli.panels.panel import (
     _EDIT_KEYS,
-    _PT_KEYS,
+    _NAV_KEYS,
+    CREATE_MODEL_LABEL,
     DIM,
-    HINT_CONSTANTS,
-    HINT_MODELS_NODES,
-    HINT_MODELS_PICK,
-    HINT_MODELS_ROLES,
-    HINT_MODELS_SCOPE,
-    MODEL_SCOPE_ROW,
     MUTED,
     READ_ONLY_USER_SCOPE,
     UI_SCOPE_CYCLE,
@@ -95,7 +90,19 @@ def test_ui_scope_cycle_keeps_context_scopes_intact() -> None:
     assert form.target_scope == "user"
 
 
-def test_config_row1_scope_picker_and_on_set_scope_threading() -> None:
+def _trigger_toolbar(panel: SettingsPanel, action_id: str) -> None:
+    while panel.zone != "toolbar":
+        press(panel, "up")
+    assert panel.toolbar_focus is not None
+    seen: set[str] = set()
+    while panel.toolbar_focus != action_id:
+        assert panel.toolbar_focus not in seen, f"toolbar action {action_id!r} not enabled in {seen}"
+        seen.add(panel.toolbar_focus)
+        press(panel, "right")
+    press(panel, "enter")
+
+
+def test_config_toolbar_scope_picker_and_on_set_scope_threading() -> None:
     calls: list[tuple[str, Any, str]] = []
     rows = [
         ConfigRow(key="max_turns", shown="20", raw="20", kind="text", current=20, scope="user"),
@@ -103,25 +110,16 @@ def test_config_row1_scope_picker_and_on_set_scope_threading() -> None:
     ]
     panel = SettingsPanel(tab="Config", views=_views(), rows=lambda: rows, on_set=lambda k, v, s: (calls.append((k, v, s)) or (True, "ok", "green")))
 
+    assert panel.zone == "body"
     assert panel.cursor == 0
     assert panel.config_scope == "user"
     rendered_top = text(panel.render(100, 20))
-    first_body_line = rendered_top.splitlines()[2]
-    assert MODEL_SCOPE_ROW in first_body_line
-    assert "local" not in first_body_line
+    toolbar_line = rendered_top.splitlines()[1]
+    assert "寫入範圍: user" in toolbar_line
+    assert "local" not in toolbar_line
 
-    # Cancel picker with Esc leaves scope unchanged and does not close panel
-    press(panel, "enter", "right", "escape")
-    assert panel.config_scope == "user"
-    assert not panel.closed
-
-    # Cancel picker with q leaves scope unchanged and does not close panel
-    press(panel, "enter", "l", "q")
-    assert panel.config_scope == "user"
-    assert not panel.closed
-
-    # Two-step Enter switches Config scope to project
-    press(panel, "enter", "right", "enter")
+    # Cycle Config scope to project via top Toolbar
+    _trigger_toolbar(panel, "scope")
     assert panel.config_scope == "project"
 
     # Commit max_turns -> receives scope="project"
@@ -141,42 +139,43 @@ def test_config_user_scope_keys_dimmed_and_read_only_in_project_scope() -> None:
     assert set(USER_SCOPE_KEYS) == {"theme", "llm_judges_enabled"}
     panel = SettingsPanel(tab="Config", views=_views(), rows=lambda: rows, on_set=lambda k, v, s: (calls.append((k, v, s)) or (True, "ok", "green")))
 
-    # Switch to project scope via Row 1
-    press(panel, "enter", "right", "enter")
+    # Switch to project scope via top Toolbar
+    _trigger_toolbar(panel, "scope")
     assert panel.config_scope == "project"
+    press(panel, "down")
 
     frags = panel.render(100, 20)
     rendered = text(frags)
-    assert rendered.count(READ_ONLY_USER_SCOPE) == 2
+    lines = rendered.splitlines()
+    assert sum(line.count(READ_ONLY_USER_SCOPE) for line in lines[:-1]) == 2
+    assert "僅 user 範圍可修改" in lines[-1]
     assert any(DIM in style and "theme" in part for style, part in frags)
     assert any(DIM in style and "llm_judges_enabled" in part for style, part in frags)
 
-    # Enter and Space on theme refuse edit mode and show muted message
-    press(panel, "down")
-    press(panel, "enter")
-    assert panel.picking is None and not panel.editing
-    assert panel.message == (MUTED, USER_SCOPE_ONLY_MSG)
+    # Space is ignored in pure D-pad mode; Enter refuses edit with muted message
     press(panel, " ")
+    assert panel.picking is None and not panel.editing
+    press(panel, "enter")
     assert panel.picking is None and not panel.editing
     assert panel.message == (MUTED, USER_SCOPE_ONLY_MSG)
 
-    # Enter and Space on llm_judges_enabled do not toggle or call on_set
+    # Enter on llm_judges_enabled does not toggle or call on_set
     press(panel, "down")
     press(panel, "enter")
-    assert panel.message == (MUTED, USER_SCOPE_ONLY_MSG)
-    press(panel, " ")
     assert panel.message == (MUTED, USER_SCOPE_ONLY_MSG)
     assert calls == []
 
-    # Switching back to user unlocks both rows
-    press(panel, "home", "enter", "left", "enter")
+    # Switching back to user unlocks both rows; bool uses two-step Enter inline toggle picker
+    _trigger_toolbar(panel, "scope")
     assert panel.config_scope == "user"
     assert READ_ONLY_USER_SCOPE not in text(panel.render(100, 20))
     press(panel, "down", "down", "enter")
+    assert panel.picking == 1  # False -> 關閉
+    press(panel, "left", "enter")  # 關閉 -> 開啟 -> commit
     assert calls == [("llm_judges_enabled", True, "user")]
 
 
-def test_models_row1_scope_and_no_bare_u_shortcut() -> None:
+def test_models_toolbar_scope_inline_strip_and_no_bare_shortcuts() -> None:
     panel = SettingsPanel(
         tab="Models",
         views=_views(),
@@ -186,85 +185,92 @@ def test_models_row1_scope_and_no_bare_u_shortcut() -> None:
     )
 
     assert panel.model_scope == "user"
-    assert panel.model_rows()[0] == ("scope", MODEL_SCOPE_ROW)
+    assert panel.model_rows()[0] == ("node", "n1")
+    assert ("add", CREATE_MODEL_LABEL) in panel.model_rows()
     rendered = text(panel.render(100, 24))
-    assert MODEL_SCOPE_ROW in rendered.splitlines()[2]
-    assert "local" not in rendered.splitlines()[2]
-    assert "u 範圍" not in HINT_MODELS_NODES
-    assert "u 範圍" not in HINT_MODELS_ROLES
-    assert "u " not in HINT_MODELS_SCOPE
+    assert "寫入範圍: user" in rendered.splitlines()[1]
+    assert "[全部探測]" in rendered.splitlines()[1]
+    assert "[編輯]" in rendered and "[探測]" in rendered and "[刪除]" in rendered
+    assert CREATE_MODEL_LABEL in rendered
 
-    # Move away from Row 1 and press bare `u` -> must NOT jump or open picker
-    press(panel, "down")
-    assert panel.current_model_row() == ("node", "n1")
-    press(panel, "u")
+    # Bare `u` / `a` / `d` / `y` / Space are ignored
+    press(panel, "u", "a", "d", "y", " ")
     assert panel.current_model_row() == ("node", "n1")
     assert panel.model_picking is None
+    assert panel.form is None
+    assert panel.strip.confirm is None
 
-    # Space or Enter on Row 1 opens picker over ("user", "project")
-    press(panel, "home", " ")
-    assert panel.model_picking == ("scope", MODEL_SCOPE_ROW, 0)
-    press(panel, "right", "enter")
+    # Scope cycles in top toolbar between ("user", "project")
+    _trigger_toolbar(panel, "scope")
     assert panel.model_scope == "project"
-    assert panel.model_picking is None
-
-    # Wrap around stays within ("user", "project")
-    press(panel, "enter", "right", "enter")
+    _trigger_toolbar(panel, "scope")
     assert panel.model_scope == "user"
 
 
-def test_constants_row1_scope_no_bare_s_and_filter_safe() -> None:
+def test_constants_toolbar_scope_inline_reset_and_filter_safe() -> None:
     commits: list[tuple[str, str | None, str]] = []
+    rows = _make_constants()
     panel = SettingsPanel(
         tab="Constants",
         views=_views(),
         rows=lambda: [],
         on_set=lambda k, v, s: (True, "ok", "green"),
-        constants=_make_constants,
+        constants=lambda: rows,
         on_constant=lambda name, raw, scope: (commits.append((name, raw, scope)) or (True, "ok", "green")),
     )
 
     assert panel.constant_cursor == 0
     assert panel.scope == "user"
-    assert "s 換範圍" not in HINT_CONSTANTS
 
     rendered = text(panel.render(100, 24))
-    first_body_line = rendered.splitlines()[2]
-    assert MODEL_SCOPE_ROW in first_body_line
-    assert "local" not in first_body_line
+    assert "寫入範圍: user" in rendered.splitlines()[1]
+    assert "[篩選…]" in rendered.splitlines()[1]
+    # Unmodified rows do NOT surface [還原預設]
+    assert "[還原預設]" not in rendered
 
-    # Bare `s` must NOT cycle scope
-    press(panel, "s")
+    # Bare `s` / `r` / `/` must NOT trigger hidden actions
+    press(panel, "s", "r", "/")
     assert panel.scope == "user"
-    assert panel.constant_picking is None
+    assert panel.strip.confirm is None
 
-    # `r` on Row 1 must do nothing
-    press(panel, "r")
-    assert panel.confirm_reset is None
-
-    # Two-step Enter on Row 1 picks project
-    press(panel, "enter", "right", "enter")
+    # Cycle scope to project via top toolbar
+    _trigger_toolbar(panel, "scope")
     assert panel.scope == "project"
 
-    # Filter matches BETA_TIMEOUT -> lands on row 1 (BETA_TIMEOUT) without losing Row 1 scope
-    press(panel, "/")
+    # Filter via top toolbar [篩選…] matches BETA_TIMEOUT
+    _trigger_toolbar(panel, "filter")
     panel.field.text = "beta"
     press(panel, "enter")
-    assert panel.constant_cursor == 1
+    assert panel.constant_cursor == 0
     assert panel.scope == "project"
-    press(panel, "enter")
+    press(panel, "down", "enter")
     panel.field.text = "45"
     press(panel, "enter")
     assert commits == [("BETA_TIMEOUT", "45", "project")]
 
-    # Filter matching nothing keeps cursor at Row 1 without crashing
-    press(panel, "/")
+    # Filter matching nothing keeps cursor at 0 safely
+    _trigger_toolbar(panel, "filter")
     panel.field.text = "does-not-exist"
     press(panel, "enter")
     assert panel.constant_cursor == 0
     assert "沒有符合篩選的常數" in text(panel.render(100, 24))
-    press(panel, "enter", "left", "enter")
-    assert panel.scope == "user"
+
+    # Clear filter and verify modified row surfaces inline [還原預設] with safe default [取消]
+    _trigger_toolbar(panel, "clear_filter")
+    rows[0] = ConstantRow("ALPHA_LIMIT", "Alpha", "20", "20", "project", "10", "1 ~ 100", False, "alpha description")
+    panel.constant_rows = list(rows)
+    press(panel, "down")
+    assert panel.constant_cursor == 0
+    assert "[還原預設]" in text(panel.render(100, 24))
+    press(panel, "right", "enter")
+    assert panel.strip.confirm is not None
+    confirm_text = text(panel.render(100, 24))
+    assert "[確認還原]" in confirm_text and "[取消]" in confirm_text
+    press(panel, "enter")  # default [取消]
+    assert panel.strip.confirm is None
+    assert len(commits) == 1
+    press(panel, "enter", "left", "enter")  # [確認還原]
+    assert commits[-1] == ("ALPHA_LIMIT", None, "project")
 
 
 @pytest.mark.asyncio
@@ -278,12 +284,19 @@ async def test_open_settings_wires_scope_to_project_file(tmp_path: Path, monkeyp
         is_interactive_tty = True
 
         async def open_panel(self, panel: SettingsPanel) -> bool:
-            # Switch Row 1 from user -> project, then commit max_turns = 33 via slider custom input
-            press(panel, "enter", "right", "enter")
+            # Switch scope via top toolbar from user -> project, then commit max_turns = 33 via slider custom input
+            _trigger_toolbar(panel, "scope")
             assert panel.config_scope == "project"
-            idx = next(i for i, r in enumerate(panel.rows) if r.key == "max_turns") + 1
+            press(panel, "down")
+            idx = next(i for i, r in enumerate(panel.rows) if r.key == "max_turns")
             panel.cursor = idx
-            press(panel, "enter", "end", "enter")
+            press(panel, "enter")
+            assert panel.sliding is not None
+            row_spec = panel.rows[idx].slider
+            assert row_spec is not None
+            for _ in range(len(row_spec.stops)):
+                press(panel, "right")
+            press(panel, "enter")
             assert panel.editing is True
             panel.field.text = "33"
             press(panel, "enter")
@@ -324,12 +337,12 @@ async def test_settings_cmd_help_descriptions_and_empty_hints_hide_cli_arguments
 
 
 def test_ctrl_s_removed_and_modal_outer_hint_empty() -> None:
-    assert "c-s" not in _PT_KEYS
+    assert "c-s" not in _NAV_KEYS
     assert "c-s" not in _EDIT_KEYS
     assert HINTS[Focus.MODAL] == ()
 
 
-def test_settings_panel_toast_never_overwrites_persistent_hint_and_respects_height() -> None:
+def test_settings_panel_toast_never_overwrites_toolbar_and_respects_height() -> None:
     panel = SettingsPanel(
         tab="Models",
         views=_views(),
@@ -337,25 +350,26 @@ def test_settings_panel_toast_never_overwrites_persistent_hint_and_respects_heig
         on_set=lambda k, v, s: (True, "ok", "green"),
         models=_make_models_callbacks(),
     )
-    panel.model_cursor = 1  # node n1
+    panel.model_cursor = 0  # node n1
     panel.message = ("fg:#22c55e", "已儲存節點 n1（user）")
     lines = text(panel.render(100, 14)).splitlines()
     assert len(lines) == 14
-    assert lines[-2].strip() == "已儲存節點 n1（user）"
-    assert lines[-1].strip() == HINT_MODELS_NODES
+    assert "寫入範圍: user" in lines[1]
+    assert "[編輯]" in "\n".join(lines) and "[探測]" in "\n".join(lines) and "[刪除]" in "\n".join(lines)
+    assert lines[-1].strip() == "已儲存節點 n1（user）"
 
-    panel.model_cursor = 2  # role lead
+    panel.move_model_to("role", "lead")
     panel.message = ("fg:#eab308", "角色分流已寫入")
     lines_role = text(panel.render(100, 14)).splitlines()
     assert len(lines_role) == 14
-    assert lines_role[-2].strip() == "角色分流已寫入"
-    assert lines_role[-1].strip() == HINT_MODELS_ROLES
+    assert lines_role[-1].strip() == "角色分流已寫入"
+    assert CREATE_MODEL_LABEL in "\n".join(lines_role)
 
-    # Role picker hint is distinct while toast remains visible above it
+    # Role picker shows inline ‹ node › pills
     press(panel, "enter")
     lines_pick = text(panel.render(100, 14)).splitlines()
     assert len(lines_pick) == 14
-    assert lines_pick[-1].strip() == HINT_MODELS_PICK
+    assert "‹" in "\n".join(lines_pick) and "›" in "\n".join(lines_pick)
 
 
 @pytest.mark.asyncio
@@ -369,8 +383,9 @@ async def test_open_settings_prints_model_changes_summary(tmp_path: Path, monkey
         is_interactive_tty = True
 
         async def open_panel(self, panel: SettingsPanel) -> bool:
-            # Add a new node via NodeForm
-            press(panel, "a")
+            # Add a new node via tail Creation Slot [+ 新增模型…] -> NodeForm
+            panel.move_model_to("add", CREATE_MODEL_LABEL)
+            press(panel, "enter")
             assert panel.form is not None
             press(panel, "enter")
             panel.form.field.text = "local-add"
@@ -379,22 +394,30 @@ async def test_open_settings_prints_model_changes_summary(tmp_path: Path, monkey
             press(panel, "enter")
             panel.form.field.text = "http://127.0.0.1:8080/v1"
             press(panel, "enter")
-            press(panel, "end", "enter")
+            panel.form.zone = "toolbar"
+            panel.form.toolbar_focus = "save"
+            press(panel, "enter")
             assert panel.subview == "main"
 
-            # Edit the node
-            press(panel, "e")
+            # Edit the node via inline strip default [編輯]
+            panel.move_model_to("node", "local-add")
+            press(panel, "enter")
             assert panel.form is not None
-            press(panel, "end", "enter")
+            panel.form.zone = "toolbar"
+            panel.form.toolbar_focus = "save"
+            press(panel, "enter")
             assert panel.subview == "main"
 
             # Route lead to local-add
             panel.move_model_to("role", "lead")
             press(panel, "enter", "right", "enter")
 
-            # Delete the node
+            # Delete the node via inline strip [刪除] -> [確認刪除] [取消]
             panel.move_model_to("node", "local-add")
-            press(panel, "d", "y")
+            press(panel, "right", "right", "enter")
+            assert panel.strip.confirm is not None
+            assert panel.strip.confirm_focus == "cancel"
+            press(panel, "left", "enter")
             return True
 
     app = make_app(work, input_layer=ModelsEditLayer())

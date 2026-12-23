@@ -11,15 +11,6 @@ from penna.cli.panels.model import (
     DECODING_PARAM_ORDER,
     DECODING_TOGGLE,
     EXTRA_BODY_KEY,
-    HINT_CONFIRM_DISCARD,
-    HINT_CONFIRM_DISCARD_STANDALONE,
-    HINT_EDIT,
-    HINT_FORM,
-    HINT_FORM_STANDALONE,
-    HINT_PICK,
-    SAVE,
-    TEMPLATE_ACTION,
-    TEST_ACTION,
     TIMEOUT_KEY,
     NodeDraft,
     NodeForm,
@@ -41,7 +32,28 @@ def _keys(form: NodeForm) -> list[str]:
     return [k for kind, k in form.rows() if kind == "param"]
 
 
+def _goto_toolbar(form: NodeForm, target_id: str) -> None:
+    form.zone = "toolbar"
+    form.toolbar_focus = form._toolbar_buttons()[0].id
+    seen: set[str] = set()
+    while form.toolbar_focus != target_id:
+        assert form.toolbar_focus not in seen, f"toolbar action {target_id!r} not in {seen}"
+        seen.add(form.toolbar_focus)
+        form.handle("right")
+
+
+def _slider_to_end(form: NodeForm) -> None:
+    assert form.picking_slider is not None
+    key, _ = form.picking_slider
+    spec = form._slider_spec(key)
+    assert spec is not None
+    for _ in range(len(spec.stops)):
+        form.handle("right")
+
+
 def _goto(form: NodeForm, key: str) -> None:
+    form.zone = "body"
+    form.toolbar_focus = None
     form.cursor = form.row_index(key)
 
 
@@ -252,18 +264,18 @@ def test_stepped_slider_effort_and_temperature_adr0009():
     assert form.done is False
     assert form.draft.temperature == pytest.approx(0.1)
 
-    # effort slider with h/l
+    # effort slider with right arrow
     _goto(form, "effort")
     form.handle("enter")
-    form.insert("l")
+    form.handle("right")
     assert form.picking_slider is not None
     form.handle("enter")
     assert form.draft.effort == caps.effort_levels[0]
 
-    # Cancel effort edit restores prior value
+    # Cancel effort edit via Esc restores prior value
     form.handle("enter")
-    form.insert("l")
-    form.insert("q")
+    form.handle("right")
+    form.handle("escape")
     assert form.picking_slider is None
     assert form.draft.effort == caps.effort_levels[0]
 
@@ -286,9 +298,9 @@ def test_slots_stepper_and_context_tokens_hints_and_custom():
     form.handle("enter")
     assert form.draft.max_concurrency == 2
 
-    # slots custom escape hatch
+    # slots custom escape hatch via pure D-pad right stepping
     form.handle("enter")
-    form.handle("end")  # CUSTOM_SENTINEL
+    _slider_to_end(form)
     form.handle("enter")
     assert form.editing is True
     assert form.editing_key == "slots"
@@ -298,10 +310,10 @@ def test_slots_stepper_and_context_tokens_hints_and_custom():
     assert form.editing is False
     assert form.draft.max_concurrency == 24
 
-    # context_tokens custom escape hatch
+    # context_tokens custom escape hatch via pure D-pad right stepping
     _goto(form, "context_tokens")
     form.handle("enter")
-    form.handle("end")  # CUSTOM_SENTINEL
+    _slider_to_end(form)
     form.handle("enter")
     assert form.editing is True
     assert form.editing_key == "context_tokens"
@@ -330,7 +342,7 @@ def test_probed_models_picker_and_custom_fallback():
 
     # Choose custom sentinel -> transitions into text edit
     form.handle("enter")
-    form.handle("end")
+    _slider_to_end(form)
     form.handle("enter")
     assert form.editing is True
     assert form.editing_key == "model"
@@ -477,7 +489,7 @@ def test_submit_action_still_works():
         ),
         capabilities=caps,
     )
-    _goto(form, SAVE)
+    _goto_toolbar(form, "save")
     form.handle("enter")
     assert form.done is True
     assert form.cancelled is False
@@ -485,7 +497,7 @@ def test_submit_action_still_works():
     assert form.submitted.sampling == Sampling()
 
 
-def test_node_form_draft_feedback_badge_toast_separation_and_sticky_action_bar():
+def test_node_form_top_toolbar_draft_feedback_and_no_bottom_action_bar():
     _, caps = _llamacpp_caps()
     form = NodeForm(
         NodeDraft(
@@ -500,20 +512,17 @@ def test_node_form_draft_feedback_badge_toast_separation_and_sticky_action_bar()
     clean_lines = _text(form.render(100, 10)).splitlines()
     assert len(clean_lines) == 10
     assert "[未儲存變更]" not in clean_lines[0]
-    assert "[儲存]" in clean_lines[-3]
-    assert "[從範本填入…]" in clean_lines[-3]
-    assert "[測試]" in clean_lines[-3]
-    assert HINT_FORM in clean_lines[-1]
+    # Top toolbar row is line 1 (no bottom ActionBar, no [返回] button)
+    assert "[套用範本]" in clean_lines[1]
+    assert "[測試連線]" in clean_lines[1]
+    assert "[儲存]" in clean_lines[1]
+    assert "[返回]" not in "\n".join(clean_lines)
 
-    # Edit a field -> honest WARN draft toast (never green OK), hint remains intact, sticky bar shows [儲存 *]
+    # Edit a field -> honest WARN draft toast, top toolbar shows [儲存 *]
     _goto(form, "model")
     form.handle("enter")
-    pick_lines = _text(form.render(100, 10)).splitlines()
-    assert HINT_PICK in pick_lines[-1]
-    form.handle("end")
+    _slider_to_end(form)
     form.handle("enter")
-    edit_lines = _text(form.render(100, 10)).splitlines()
-    assert HINT_EDIT in edit_lines[-1]
     _type_and_enter(form, "qwen3-coder")
     assert form.message is not None
     assert form.message[0] == WARN
@@ -523,83 +532,121 @@ def test_node_form_draft_feedback_badge_toast_separation_and_sticky_action_bar()
     dirty_lines = _text(dirty_frags).splitlines()
     assert len(dirty_lines) == 10
     assert "[未儲存變更]" in dirty_lines[0]
-    assert "[儲存 *]" in dirty_lines[-4]  # pinned directly above footer, toast, hint even at height=10
-    assert "暫存" in dirty_lines[-2]
-    assert HINT_FORM in dirty_lines[-1]
+    assert "[儲存 *]" in dirty_lines[1]
+    assert "暫存" in dirty_lines[-1]
     assert any(style == f"bold {WARN}" and "[未儲存變更]" in txt for style, txt in dirty_frags)
     assert any(style == f"bold {WARN}" and "[儲存 *]" in txt for style, txt in dirty_frags)
 
-    # Ctrl+S does NOT save NodeForm
+    # Ctrl+S, Tab, Space, Home, End do NOT act in pure 6-key D-pad mode
     form.handle("c-s")
-    assert form.done is False
-
-    # Horizontal navigation on sticky action bar works with left/right and h/l
+    form.handle("tab")
+    form.handle("home")
     form.handle("end")
-    assert form.current_row() == ("action", SAVE)
-    form.handle("left")
-    assert form.current_row() == ("action", TEST_ACTION)
-    form.insert("h")
-    assert form.current_row() == ("action", TEMPLATE_ACTION)
-    form.insert("l")
-    assert form.current_row() == ("action", TEST_ACTION)
+    form.insert(" ")
+    assert form.done is False
+    assert form.zone == "body"
+
+    # Horizontal navigation on top toolbar cycles [套用範本] / [測試連線] / [儲存]
+    _goto(form, "name")
+    form.handle("up")
+    assert form.zone == "toolbar"
+    assert form.toolbar_focus == "template"
     form.handle("right")
-    assert form.current_row() == ("action", SAVE)
+    assert form.toolbar_focus == "test"
+    form.handle("right")
+    assert form.toolbar_focus == "save"
+    form.handle("left")
+    assert form.toolbar_focus == "test"
+    form.handle("down")
+    assert form.zone == "body"
 
 
-def test_node_form_three_way_dirty_exit_confirmation():
-    # Standalone mode uses 關閉 wording; embedded uses 返回 wording
+def test_node_form_three_way_dirty_exit_confirmation_and_template_subview():
+    # Standalone mode uses 關閉 wording; confirmation replaces TOP toolbar row in-place
     standalone = NodeForm(NodeDraft(name="n1", base_url="http://127.0.0.1:8080/v1"), scope="user")
-    assert HINT_FORM_STANDALONE in _text(standalone.render(100, 16)).splitlines()[-1]
     _goto(standalone, "name")
     standalone.handle("enter")
     _type_and_enter(standalone, "n2")
     standalone.handle("escape")
     assert standalone.confirm_discard is True
-    assert HINT_CONFIRM_DISCARD_STANDALONE in _text(standalone.render(100, 16)).splitlines()[-1]
+    assert standalone.zone == "toolbar"
+    confirm_bar = _text(standalone.render(100, 16)).splitlines()[1]
+    assert "[儲存並關閉]" in confirm_bar and "[放棄變更]" in confirm_bar and "[繼續編輯]" in confirm_bar
 
-    # Ctrl+C and Ctrl+D must NEVER bypass dirty confirmation to silently discard
+    # Enter on default focus ([繼續編輯]) never discards or saves accidentally
+    standalone.handle("enter")
+    assert standalone.confirm_discard is False
+    assert standalone.zone == "body"
+    assert standalone.done is False
+    assert standalone.cancelled is False
+
+    # Ctrl+D is ignored in strict 6-key D-pad mode
+    standalone.handle("c-d")
+    assert standalone.confirm_discard is False
+    assert standalone.done is False
+
+    # Ctrl+C triggers dirty confirmation and second Ctrl+C cancels back to editing
+    standalone.handle("c-c")
+    assert standalone.confirm_discard is True
     standalone.handle("c-c")
     assert standalone.confirm_discard is False
     assert standalone.done is False
     assert standalone.cancelled is False
 
-    standalone.handle("c-d")
+    # Selecting [儲存並關閉] saves and closes when valid
+    standalone.handle("escape")
     assert standalone.confirm_discard is True
-    standalone.handle("c-d")
-    assert standalone.confirm_discard is False
-    assert standalone.done is False
-    assert standalone.cancelled is False
-
-    # `s` saves and closes when valid
-    standalone.insert("q")
-    assert standalone.confirm_discard is True
-    standalone.insert("s")
+    standalone.handle("right")  # continue -> save
+    standalone.handle("enter")
     assert standalone.done is True
     assert standalone.cancelled is False
     assert standalone.submitted is not None
     assert standalone.submitted.name == "n2"
 
-    # Embedded: `s` stays open and jumps to invalid field when validation fails
+    # Embedded: selecting [儲存並返回] stays open and jumps to invalid field when validation fails
     invalid = NodeForm(NodeDraft(name="", base_url=""))
     _goto(invalid, "name")
     invalid.handle("enter")
     _type_and_enter(invalid, "only-name")
     invalid.handle("escape")
     assert invalid.confirm_discard is True
-    assert HINT_CONFIRM_DISCARD in _text(invalid.render(100, 16)).splitlines()[-1]
-    invalid.insert("s")
+    confirm_emb = _text(invalid.render(100, 16)).splitlines()[1]
+    assert "[儲存並返回]" in confirm_emb and "[放棄變更]" in confirm_emb and "[繼續編輯]" in confirm_emb
+    invalid.handle("right")  # continue -> save
+    invalid.handle("enter")
     assert invalid.done is False
     assert invalid.confirm_discard is False
+    assert invalid.zone == "body"
     assert invalid.current_row() == ("param", "base_url")
     assert invalid.message is not None and "base_url" in invalid.message[1]
 
-    # `d` discards draft and returns
+    # Selecting [放棄變更] discards draft and returns
     invalid.handle("escape")
     assert invalid.confirm_discard is True
-    invalid.insert("d")
+    invalid.handle("left")  # continue -> discard
+    invalid.handle("enter")
     assert invalid.done is True
     assert invalid.cancelled is True
     assert invalid.submitted is None
+
+    # Provider Template subview uses pure D-pad (↑/↓/Enter/Esc) with no ActionBar
+    tpl_form = NodeForm(NodeDraft())
+    _goto_toolbar(tpl_form, "template")
+    tpl_form.handle("enter")
+    assert tpl_form.picking_template is True
+    tpl_screen = _text(tpl_form.render(100, 16))
+    assert "[套用範本]" not in tpl_screen
+    assert "[取消]" not in tpl_screen
+    tpl_form.handle("down")
+    assert tpl_form.template_cursor == 1
+    tpl_form.handle("escape")
+    assert tpl_form.picking_template is False
+    tpl_form.handle("enter")
+    assert tpl_form.picking_template is True
+    tpl_form.handle("enter")
+    assert tpl_form.picking_template is False
+    assert tpl_form.zone == "body"
+    assert tpl_form.draft.base_url != ""
 
 
 @pytest.mark.asyncio

@@ -25,8 +25,6 @@ from penna.cli.keymap import (
 )
 from penna.cli.panels import agent as agent_panel_mod
 from penna.cli.panels.activity import (
-    HINT_LIST,
-    HINT_LIST_NARROW,
     STATUS_FILTER_LABELS,
     STATUS_FILTER_ORDER,
     ActivityItem,
@@ -402,6 +400,42 @@ def test_item6_clear_transcript_resets_renderer_maps():
 # Items #7 & #8: Zero-Jitter Status Bar + Alt+J ActivityPanel + Retire Commands + Monitor
 # ===========================================================================
 
+def _enter_toolbar(panel: ActivityPanel) -> None:
+    if panel.zone == "tabs":
+        panel.handle("down")
+    elif panel.zone == "body":
+        for _ in range(200):
+            if panel.zone == "toolbar":
+                break
+            panel.handle("up")
+    assert panel.zone == "toolbar"
+
+
+def _trigger_toolbar_action(panel: ActivityPanel, action_id: str) -> None:
+    _enter_toolbar(panel)
+    assert panel.toolbar_focus is not None
+    seen: set[str] = set()
+    while panel.toolbar_focus != action_id:
+        assert panel.toolbar_focus not in seen, f"toolbar action {action_id!r} not in {seen}"
+        seen.add(panel.toolbar_focus)
+        panel.handle("right")
+    panel.handle("enter")
+
+
+def _trigger_strip_action(panel: ActivityPanel, action_id: str) -> None:
+    assert panel.zone == "body"
+    item = panel.selected_item()
+    assert item is not None
+    buttons = panel._row_buttons(item)
+    seen: set[str] = set()
+    while panel.strip.resolve(buttons) != action_id:
+        cur = panel.strip.resolve(buttons)
+        assert cur is not None and cur not in seen, f"strip action {action_id!r} not in {seen}"
+        seen.add(cur)
+        panel.handle("right")
+    panel.handle("enter")
+
+
 def test_item7_retired_commands_and_deleted_jobs_panel():
     with pytest.raises(ModuleNotFoundError):
         importlib.import_module("penna.cli.jobs_panel")
@@ -546,58 +580,101 @@ def test_item8_activity_panel_list_detail_cycling_detach_stop_and_single_level_e
     assert "等待核准" in list_text
     assert "閒置" not in list_text
 
-    # j/k/g/G navigation.
-    panel.insert("j")
+    # Arrow navigation (no memorized j/k/g/G/Home/End/Tab shortcuts).
+    panel.handle("down")
     assert panel.selected_item().id == "bg_1"  # type: ignore[union-attr]
-    panel.insert("G")
-    assert panel.selected_item().id == "sub2"  # type: ignore[union-attr]
-    panel.insert("g")
+    panel.handle("end")
+    assert panel.selected_item().id == "bg_1"  # type: ignore[union-attr]
+    panel.handle("home")
+    assert panel.selected_item().id == "bg_1"  # type: ignore[union-attr]
+    panel.handle("up")
     assert panel.selected_item().id == "sub1"  # type: ignore[union-attr]
 
-    # Enter opens internal detail subview (same panel instance!).
+    # Enter executes default safe inline strip action [檢視] -> opens detail subview!
     panel.handle("enter")
     assert panel.subview == "detail"
     detail_1 = _flat_text(panel.render(80, 20))
     assert "● Read(a.py)" in detail_1
-    assert "←/→ 切換 (1/3)" in detail_1
+    assert "1/3" in detail_1
 
-    # Right arrow cycles to bg_1; Left arrow cycles back.
+    # Bare Left/Right in detail body are no-ops (no hidden item-cycling shortcuts).
     panel.handle("right")
+    assert panel.selected_item().id == "sub1"  # type: ignore[union-attr]
+
+    # Toolbar [下一筆] cycles to bg_1.
+    _trigger_toolbar_action(panel, "next")
     assert panel.selected_item().id == "bg_1"  # type: ignore[union-attr]
     detail_2 = _flat_text(panel.render(80, 20))
     assert "ERROR boom" in detail_2
 
-    # u detaches attached Monitor Stream on bg_1.
-    panel.insert("u")
+    # Toolbar [解除監控] detaches attached Monitor Stream on bg_1.
+    _trigger_toolbar_action(panel, "detach")
     assert detached == ["bg_1"]
     assert panel.selected_item().attached_monitor is False  # type: ignore[union-attr]
 
-    # x triggers inline y/n confirm; Enter cancels without stopping!
-    panel.insert("x")
-    assert panel.confirm_stop == "bg_1"
+    # Toolbar [停止] enters in-place confirmation defaulting to [取消]; Enter cancels without stopping!
+    _trigger_toolbar_action(panel, "stop")
+    assert panel.toolbar_confirm is not None
+    assert panel.toolbar_confirm.action_id == "stop"
+    assert panel.toolbar_confirm_focus == "cancel"
     panel.handle("enter")
-    assert panel.confirm_stop is None
+    assert panel.toolbar_confirm is None
     assert stopped == []
 
-    # x + n also cancels.
-    panel.insert("x")
-    assert panel.confirm_stop == "bg_1"
-    panel.insert("n")
-    assert panel.confirm_stop is None
-    assert stopped == []
-
-    # x + y stops bg_1.
-    panel.insert("x")
+    # Neither y nor n acts during confirmation (strict 6-key D-pad); Esc unwinds confirm only.
+    _trigger_toolbar_action(panel, "stop")
+    assert panel.toolbar_confirm is not None
     panel.insert("y")
+    panel.insert("n")
+    assert panel.toolbar_confirm is not None
+    assert stopped == []
+    panel.handle("escape")
+    assert panel.toolbar_confirm is None
+    assert panel.subview == "detail"
+    assert stopped == []
+
+    # Selecting [確認停止] + Enter stops bg_1.
+    _trigger_toolbar_action(panel, "stop")
+    panel.handle("left")
+    assert panel.toolbar_confirm_focus == "confirm"
+    panel.handle("enter")
     assert stopped == ["bg_1"]
     assert panel.selected_item().status == STOPPED  # type: ignore[union-attr]
 
-    # Esc steps back ONE level: detail -> list -> close.
+    # Esc steps back ONE level in /jobs: detail -> list -> close.
     panel.handle("escape")
     assert panel.subview == "list"
     assert panel.closed is False
     panel.handle("escape")
     assert panel.closed is True
+
+
+def test_p1_single_item_subagent_view_hides_jobs_chrome_and_esc_closes_directly():
+    items = [
+        ActivityItem(id="sub1", kind="agent", title="Explore", status=RUNNING, activity="執行 Read"),
+        ActivityItem(id="sub2", kind="agent", title="General", status=RUNNING, activity="思考中"),
+    ]
+    logs = {"sub1": ["● Read(src/app.py)"], "sub2": ["● Grep(foo)"]}
+    panel = ActivityPanel(
+        fetch_items=lambda: list(items),
+        fetch_log=lambda item_id: logs.get(item_id, []),
+        initial_id="sub1",
+        initial_subview="detail",
+        single_item=True,
+    )
+    rendered = _flat_text(panel.render(90, 20))
+    assert "背景活動檢視" not in rendered
+    assert "● Read(src/app.py)" in rendered
+    assert "[返回主對話]" not in rendered
+
+    # Left/Right do NOT cycle to other background activities in single-item mode
+    panel.handle("right")
+    assert panel.selected_item().id == "sub1"  # type: ignore[union-attr]
+
+    # Esc returns directly to main conversation (closes immediately, never drops to list view)
+    panel.handle("escape")
+    assert panel.closed is True
+    assert panel.subview == "detail"
 
 
 @pytest.mark.asyncio
@@ -890,7 +967,7 @@ async def test_footer_keyboard_navigation_detail_jump_safe_keys_and_approval_def
     interrupted = [False]
     rewound = [False]
     reset_called = [False]
-    opened_args: list[tuple[str | None, str]] = []
+    opened_args: list[tuple[str | None, str, bool]] = []
     clock = [100.0]
 
     items = [
@@ -899,14 +976,20 @@ async def test_footer_keyboard_navigation_detail_jump_safe_keys_and_approval_def
     ]
     logs = {"sub1": ["● Read(src/penna/cli/screen.py)"], "sub2": ["思考中…"]}
 
-    def _open_viewer(initial_id: str | None = None, initial_subview: str = "list") -> ActivityPanel:
-        opened_args.append((initial_id, initial_subview))
+    def _open_viewer(
+        initial_id: str | None = None,
+        initial_subview: str = "list",
+        *,
+        single_item: bool = False,
+    ) -> ActivityPanel:
+        opened_args.append((initial_id, initial_subview, single_item))
         return ActivityPanel(
             fetch_items=lambda: list(items),
             fetch_log=lambda iid: logs.get(iid, []),
             refresh_interval_s=0.0,
             initial_id=initial_id,
-            initial_subview="detail" if initial_subview == "detail" else "list",
+            initial_subview="detail" if (single_item or initial_subview == "detail") else "list",
+            single_item=single_item,
         )
 
     out = DummyOutput()
@@ -960,22 +1043,32 @@ async def test_footer_keyboard_navigation_detail_jump_safe_keys_and_approval_def
             await asyncio.sleep(0.03)
             assert not slot_acquired.is_set()
 
-            # Unbound navigation keys (Left, Tab, Shift+Tab, Space) stay in footer & never kick back to composer!
-            for seq in ("\x1b[D", "\t", "\x1b[Z", " "):
+            # Non-dock keys (Left, Right, Tab, Shift+Tab, Space, Home, End, j, k, g, G, q, printable)
+            # are strictly ignored in footer and never kick back to composer or open details!
+            for seq in (
+                "\x1b[D",
+                "\x1b[C",
+                "\t",
+                "\x1b[Z",
+                " ",
+                "\x1b[H",
+                "\x1b[F",
+                "j",
+                "k",
+                "g",
+                "G",
+                "q",
+                "z",
+            ):
                 pipe_in.send_text(seq)
                 await asyncio.sleep(0.02)
             assert screen._footer_sel == "sub1"
+            assert screen.panel is None
             assert screen.input_area.text == ""
 
-            # Down/j moves to sub2; G/g jumps last/first.
-            pipe_in.send_text("j")
+            # Strict ↑/↓ row stepping.
+            pipe_in.send_text("\x1b[B")
             await _wait(lambda: screen._footer_sel == "sub2")
-            pipe_in.send_text("g")
-            await _wait(lambda: screen._footer_sel == "sub1")
-            pipe_in.send_text("G")
-            await _wait(lambda: screen._footer_sel == "sub2")
-
-            # Up moves to sub1; Up at row 0 returns cleanly to composer and wakes approval!
             pipe_in.send_text("\x1b[A")
             await _wait(lambda: screen._footer_sel == "sub1")
             pipe_in.send_text("\x1b[A")
@@ -992,39 +1085,24 @@ async def test_footer_keyboard_navigation_detail_jump_safe_keys_and_approval_def
             assert interrupted[0] is False
             assert rewound[0] is False
 
-            # Enter footer -> move to sub2 -> press Enter -> opens ActivityPanel directly on sub2 detail!
+            # Enter footer -> move to sub2 -> press Enter -> opens ActivityPanel detail on sub2!
             pipe_in.send_text("\x1b[B")
             await _wait(lambda: screen._footer_sel == "sub1")
             pipe_in.send_text("\x1b[B")
             await _wait(lambda: screen._footer_sel == "sub2")
             pipe_in.send_text("\r")
             await _wait(lambda: screen.panel is not None)
-            assert opened_args[-1] == ("sub2", "detail")
+            assert opened_args[-1][:2] == ("sub2", "detail")
             assert screen.panel.subview == "detail"
             assert screen.panel.selected_item().id == "sub2"
             assert screen._footer_sel is None  # cleared so closing modal never traps user
 
-            # Close modal -> lands cleanly back in composer.
-            screen._close_panel()
+            # Pressing ESC in detail view returns to list, second ESC closes cleanly to main conversation.
+            pipe_in.send_text("\x1b")
+            await _wait(lambda: screen.panel is not None and screen.panel.subview == "list")
+            pipe_in.send_text("\x1b")
             await _wait(lambda: screen.panel is None)
             assert screen._footer_sel is None
-
-            # Enter footer -> press Right arrow -> opens ActivityPanel directly on sub1 detail!
-            pipe_in.send_text("\x1b[B")
-            await _wait(lambda: screen._footer_sel == "sub1")
-            pipe_in.send_text("\x1b[C")
-            await _wait(lambda: screen.panel is not None)
-            assert opened_args[-1] == ("sub1", "detail")
-            assert screen.panel.subview == "detail"
-            assert screen.panel.selected_item().id == "sub1"
-            screen._close_panel()
-            await _wait(lambda: screen.panel is None)
-
-            # Printable non-space text inside footer returns to composer and inserts the typed text!
-            pipe_in.send_text("\x1b[B")
-            await _wait(lambda: screen._footer_sel == "sub1")
-            pipe_in.send_text("z")
-            await _wait(lambda: screen._footer_sel is None and screen.input_area.text == "z")
 
             # Neither Ctrl+G nor Alt+J opens ActivityPanel (use /agents instead).
             before_count = len(opened_args)
@@ -1128,11 +1206,14 @@ def test_activity_panel_named_agents_tab_switch_and_render():
     )
     assert panel.tab == "activity"
     initial_text = _flat_text(panel.render(100, 20))
-    assert "[活動 1]" in initial_text
+    assert "[執行紀錄 1]" in initial_text
     assert "具名代理 2" in initial_text
 
-    # Switch to Named Agents tab via Tab
-    panel.handle("tab")
+    # Switch to Named Agents tab via top tab bar (body -> toolbar -> tabs -> right).
+    _enter_toolbar(panel)
+    panel.handle("up")
+    assert panel.zone == "tabs"
+    panel.handle("right")
     assert panel.tab == "agents"
     ag_text = _flat_text(panel.render(100, 20))
     assert "[具名代理 2]" in ag_text
@@ -1143,28 +1224,37 @@ def test_activity_panel_named_agents_tab_switch_and_render():
     assert "planner" in ag_text
     assert "內建" in ag_text
 
-    # Navigate and ensure x/u do not trigger stop/detach on Named Agents tab
-    panel.insert("j")
+    # Enter toolbar -> body, navigate via arrows, ensure x/y/u do not trigger stop/detach.
+    panel.handle("down")
+    assert panel.zone == "toolbar"
+    panel.handle("down")
+    assert panel.zone == "body"
+    panel.handle("down")
     assert panel.agent_cursor == 1
     panel.insert("x")
     panel.insert("y")
     panel.insert("u")
     assert calls["stopped"] == []
 
-    # Refresh reloads named agents
+    # Toolbar [重新整理] reloads named agents.
     before = calls["agents"]
-    panel.insert("r")
+    _trigger_toolbar_action(panel, "refresh")
     assert calls["agents"] == before + 1
 
-    # Left/Right toggle tabs back and forth
+    # Up to tabs, then Left/Right toggle tabs back and forth.
+    panel.handle("up")
+    assert panel.zone == "tabs"
     panel.handle("right")
     assert panel.tab == "activity"
     panel.handle("left")
     assert panel.tab == "agents"
 
-    # Empty state works cleanly when no fetch_named_agents callback is provided
+    # Empty state works cleanly when no fetch_named_agents callback is provided.
     plain_panel = ActivityPanel(fetch_items=lambda: [])
-    plain_panel.handle("tab")
+    plain_panel.handle("up")
+    plain_panel.handle("up")
+    assert plain_panel.zone == "tabs"
+    plain_panel.handle("right")
     assert plain_panel.tab == "agents"
     assert "沒有具名代理定義" in _flat_text(plain_panel.render(80, 16))
     plain_panel.handle("escape")
@@ -1173,8 +1263,6 @@ def test_activity_panel_named_agents_tab_switch_and_render():
 
 def test_activity_panel_status_filter_cycling_and_cursor_preservation():
     assert STATUS_FILTER_ORDER == ("all", "active", "done", "failed")
-    assert "f 篩選" in HINT_LIST
-    assert "f 篩選" in HINT_LIST_NARROW
 
     items = [
         ActivityItem(id="run1", kind="agent", title="Runner", status=RUNNING, activity="思考中"),
@@ -1185,44 +1273,45 @@ def test_activity_panel_status_filter_cycling_and_cursor_preservation():
     ]
     panel = ActivityPanel(fetch_items=lambda: list(items), refresh_interval_s=0.0)
 
-    # Initial state: all items visible, header shows filter state and hint.
+    # Initial state: all items visible, header shows filter state and top toolbar has [狀態: 全部].
     assert panel.status_filter == "all"
     assert [it.id for it in panel.items] == ["run1", "q1", "ok1", "err1", "stop1"]
     all_text = _flat_text(panel.render(110, 20))
-    assert "[活動 5]" in all_text
+    assert "[執行紀錄 5]" in all_text
     assert "2 執行中" in all_text
-    assert "篩選：全部 [f]" in all_text
-    assert "f 篩選" in all_text
+    assert "篩選：全部" in all_text
+    assert "[狀態: 全部]" in all_text
 
-    # Move cursor to q1 (active); cycling all -> active keeps cursor on q1!
-    panel.insert("j")
-    assert panel.selected_item().id == "q1"  # type: ignore[union-attr]
-    panel.insert("f")
+    # Starting on run1 (active, row 0); cycling all -> active via top toolbar keeps cursor on run1!
+    assert panel.selected_item().id == "run1"  # type: ignore[union-attr]
+    _trigger_toolbar_action(panel, "filter")
     assert panel.status_filter == "active"
     assert [it.id for it in panel.items] == ["run1", "q1"]
-    assert panel.selected_item().id == "q1"  # type: ignore[union-attr]
+    assert panel.selected_item().id == "run1"  # type: ignore[union-attr]
     active_text = _flat_text(panel.render(110, 20))
-    assert "[活動 5]" in active_text
+    assert "[執行紀錄 5]" in active_text
     assert "2 執行中" in active_text
-    assert "篩選：執行中 (2/5) [f]" in active_text
+    assert "篩選：執行中 (2/5)" in active_text
 
-    # active -> done: q1 not in done, cursor clamps cleanly to ok1.
-    panel.insert("f")
+    # active -> done: run1 not in done, cursor clamps cleanly to ok1.
+    _trigger_toolbar_action(panel, "filter")
     assert panel.status_filter == "done"
     assert [it.id for it in panel.items] == ["ok1"]
     assert panel.cursor == 0
     assert panel.selected_item().id == "ok1"  # type: ignore[union-attr]
-    assert "篩選：成功 (1/5) [f]" in _flat_text(panel.render(110, 20))
+    assert "篩選：成功 (1/5)" in _flat_text(panel.render(110, 20))
 
     # done -> failed: includes both FAILED and STOPPED items.
-    panel.insert("f")
+    _trigger_toolbar_action(panel, "filter")
     assert panel.status_filter == "failed"
     assert [it.id for it in panel.items] == ["err1", "stop1"]
     assert panel.selected_item().id == "err1"  # type: ignore[union-attr]
-    assert "篩選：失敗 (2/5) [f]" in _flat_text(panel.render(110, 20))
+    assert "篩選：失敗 (2/5)" in _flat_text(panel.render(110, 20))
 
-    # Move cursor to stop1, refresh preserves filter & cursor on stop1.
-    panel.insert("j")
+    # Move to stop1 in list body; refresh with new item preserves filter & cursor on stop1.
+    panel.handle("down")
+    assert panel.zone == "body"
+    panel.handle("down")
     assert panel.selected_item().id == "stop1"  # type: ignore[union-attr]
     items.append(ActivityItem(id="err2", kind="shell", title="Lint", status=FAILED, exit_code=2))
     panel.refresh()
@@ -1230,26 +1319,15 @@ def test_activity_panel_status_filter_cycling_and_cursor_preservation():
     assert [it.id for it in panel.items] == ["err1", "stop1", "err2"]
     assert panel.selected_item().id == "stop1"  # type: ignore[union-attr]
 
-    # f is ignored in detail subview and on agents tab.
-    panel.handle("enter")
-    assert panel.subview == "detail"
+    # Bare `f` is retired across list, detail, and agents tab.
     panel.insert("f")
     assert panel.status_filter == "failed"
-    panel.handle("escape")
-    assert panel.subview == "list"
 
-    panel.handle("tab")
-    assert panel.tab == "agents"
-    panel.insert("f")
-    assert panel.status_filter == "failed"
-    panel.handle("tab")
-    assert panel.tab == "activity"
-
-    # failed -> all restores full list and keeps cursor on stop1.
-    panel.insert("f")
+    # failed -> all via top toolbar restores full list and keeps cursor on err1 (row 0 before stepping to toolbar).
+    _trigger_toolbar_action(panel, "filter")
     assert panel.status_filter == "all"
     assert len(panel.items) == 6
-    assert panel.selected_item().id == "stop1"  # type: ignore[union-attr]
+    assert panel.selected_item().id == "err1"  # type: ignore[union-attr]
 
 
 def test_activity_panel_empty_filter_message():
@@ -1257,17 +1335,17 @@ def test_activity_panel_empty_filter_message():
     panel = ActivityPanel(fetch_items=lambda: list(items), refresh_interval_s=0.0)
 
     # all -> active (1 item) -> done (0 matching items, raw list non-empty)
-    panel.insert("f")
-    panel.insert("f")
+    _trigger_toolbar_action(panel, "filter")
+    _trigger_toolbar_action(panel, "filter")
     assert panel.status_filter == "done"
     assert panel.items == []
     assert panel.selected_item() is None
 
     rendered = _flat_text(panel.render(100, 16))
     expected_label = STATUS_FILTER_LABELS["done"]
-    assert f"目前篩選「{expected_label}」沒有符合的項目（按 f 切換篩選）" in rendered
+    assert f"目前篩選「{expected_label}」沒有符合的項目，請使用上方 [狀態: {expected_label}] 切換" in rendered
     assert "目前沒有背景子代理、背景 Shell 或系統活動" not in rendered
-    assert "[活動 1]" in rendered
+    assert "[執行紀錄 1]" in rendered
     assert "1 執行中" in rendered
 
 
@@ -1457,7 +1535,7 @@ def test_subagent_failure_reason_preserved_and_displayed_in_alt_j():
     assert any("red" in style or "#ef4444" in style for style, txt in detail_frags if "RuntimeError: disk full" in txt or "失敗" in txt)
 
     # Plain-log fallback (no timeline) also renders red failure summary line.
-    panel.handle("right")
+    _trigger_toolbar_action(panel, "next")
     fallback_frags = panel.render(120, 20)
     fallback_txt = _flat_text(fallback_frags)
     assert "PermissionError: denied" in fallback_txt
@@ -1518,3 +1596,141 @@ async def test_execute_bg_job_uncaught_exception_records_error_in_registry(tmp_p
     assert "RuntimeError: boom in bg runner" in snap.error
     assert "RuntimeError: boom in bg runner" in snap.final_result
     assert any("boom in bg runner" in ln for ln in reg.transcript("sub_crash"))
+
+
+def test_activity_panel_inline_strip_actions_narrow_fold_and_confirm():
+    stopped: list[str] = []
+    cleared: list[str] = []
+    detached: list[str] = []
+    items = [
+        ActivityItem(
+            id="mon_att", kind="monitor", title="mon_att", status=RUNNING,
+            stoppable=True, attached_monitor=True, is_monitor=True,
+        ),
+        ActivityItem(
+            id="mon_solo", kind="monitor", title="mon_solo", status=RUNNING,
+            stoppable=True, attached_monitor=False, is_monitor=True,
+        ),
+        ActivityItem(
+            id="fin1", kind="shell", title="fin1", status=DONE, exit_code=0,
+        ),
+    ]
+
+    def _stop(item_id: str) -> bool:
+        stopped.append(item_id)
+        return True
+
+    def _clear(item_id: str) -> bool:
+        cleared.append(item_id)
+        items[:] = [it for it in items if it.id != item_id]
+        return True
+
+    def _detach(item_id: str) -> bool:
+        detached.append(item_id)
+        return True
+
+    panel = ActivityPanel(
+        fetch_items=lambda: list(items),
+        stop_item=_stop,
+        clear_item=_clear,
+        detach_monitor=_detach,
+        refresh_interval_s=0.0,
+    )
+
+    # Wide viewport shows [檢視] [解除監控] [停止] inline on attached monitor row.
+    wide_txt = _flat_text(panel.render(100, 16))
+    assert "[檢視] [解除監控] [停止]" in wide_txt
+    assert "[操作 ▾]" not in wide_txt
+
+    # Non-D-pad keys are ignored.
+    for key in ("tab", "s-tab", "pageup", "pagedown", "home", "end", "c-d", "c-o"):
+        panel.handle(key)
+    panel.insert(" ")
+    panel.insert("x")
+    assert panel.closed is False
+    assert panel.zone == "body"
+    assert panel.cursor == 0
+
+    # Inline [停止] transforms row strip into [確認停止] [取消] defaulting to cancel.
+    _trigger_strip_action(panel, "stop")
+    confirm_txt = _flat_text(panel.render(100, 16))
+    assert "[確認停止] [取消]" in confirm_txt
+    assert panel.strip.confirm_focus == "cancel"
+    panel.handle("enter")
+    assert stopped == []
+
+    # Narrow viewport folds inline strip into [操作 ▾] and expands in place on Enter.
+    narrow_txt = _flat_text(panel.render(48, 16))
+    assert "[操作 ▾]" in narrow_txt
+    panel.handle("enter")
+    assert panel.strip.expanded is True
+    expanded_txt = _flat_text(panel.render(48, 16))
+    assert "↳ [檢視] [解除監控] [停止]" in expanded_txt
+    panel.handle("escape")
+    assert panel.strip.expanded is False
+    assert panel.closed is False
+
+    # Move back to wide, verify standalone monitor detach message has no stale hotkey prose.
+    panel.render(100, 16)
+    panel.handle("down")
+    panel.selected_item()
+    panel._execute_detach()
+    assert panel.message is not None
+    assert "請按 x" not in panel.message[1]
+    assert "[停止]" in panel.message[1]
+
+    # Finished row exposes [檢視] [刪除] with in-place confirmation [確認刪除] [取消].
+    panel.handle("down")
+    assert panel.selected_item().id == "fin1"  # type: ignore[union-attr]
+    fin_txt = _flat_text(panel.render(100, 16))
+    assert "[檢視] [刪除]" in fin_txt
+    _trigger_strip_action(panel, "clear")
+    assert "[確認刪除] [取消]" in _flat_text(panel.render(100, 16))
+    panel.handle("left")
+    panel.handle("enter")
+    assert cleared == ["fin1"]
+    assert all(it.id != "fin1" for it in panel.items)
+
+
+def test_pager_panel_pure_dpad_no_action_bar():
+    from penna.cli.pager import PagerPanel
+
+    lines = [f"line-{i:02d}" for i in range(1, 21)]
+    pager = PagerPanel("逐字稿檢視", lambda: lines, status_fn=lambda: "LIVE", live=False)
+
+    # Height 8 -> title (1) + rule (1) + body (6); starts at live tail (lines 15..20).
+    bottom_txt = _flat_text(pager.render(60, 8))
+    assert "15-20 / 20" in bottom_txt
+    assert "line-20" in bottom_txt
+    assert "line-14" not in bottom_txt
+    for retired in ("[上一頁]", "[下一頁]", "[頂端]", "[尾端]", "[返回]"):
+        assert retired not in bottom_txt
+
+    # Retired navigation keys and insert() are no-ops.
+    for key in ("tab", "s-tab", "pageup", "pagedown", "home", "end", "c-d", "left", "right", "enter"):
+        pager.handle(key)
+    pager.insert(" ")
+    pager.insert("j")
+    assert pager.closed is False
+    assert pager.top is None
+
+    # Pure up/down scrolls line-by-line.
+    pager.handle("up")
+    up_txt = _flat_text(pager.render(60, 8))
+    assert "14-19 / 20" in up_txt
+    assert "line-14" in up_txt
+    assert "line-20" not in up_txt
+
+    pager.handle("down")
+    down_txt = _flat_text(pager.render(60, 8))
+    assert "15-20 / 20" in down_txt
+    assert "line-20" in down_txt
+
+    # Esc closes.
+    pager.handle("escape")
+    assert pager.closed is True
+
+    # Ctrl+C closes.
+    pager2 = PagerPanel("Test", lambda: lines, live=False)
+    pager2.handle("c-c")
+    assert pager2.closed is True

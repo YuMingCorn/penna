@@ -162,6 +162,18 @@ _Avoid_: Synchronous clear, cold runtime re-init
 The inline suggestion list anchored directly below the composer for `/` slash commands, **Skills**, and `@` file paths, separate from approval and question choice pickers.
 _Avoid_: Combobox, floating autocomplete popup, inline choice picker
 
+**Slot-Action List**:
+A D-pad-only interactive list navigated strictly with arrow keys, `Enter`, and `Esc`, pairing an **Inline Action Strip** on each focused item with a **Creation Slot** whenever the collection supports adding items.
+_Avoid_: Vim-hotkey list, bottom ActionBar list, modal CRUD dialog
+
+**Creation Slot**:
+A materialized placeholder row at the end of a **Slot-Action List** that transforms in place into an input control or entity form to append a new item and immediately spawns a fresh placeholder beneath it.
+_Avoid_: Add hotkey, floating add button, draft placeholder item
+
+**Inline Action Strip**:
+The row-local set of visible action buttons rendered beside the focused item in a **Slot-Action List** (or expanded in place on narrow viewports), whose destructive buttons transform in place into a cancel-default confirmation pair.
+_Avoid_: Bottom ActionBar, confirmation popup, hidden shortcut hint
+
 ### Context and reuse
 
 **Settings Scope**:
