@@ -68,7 +68,7 @@ def test_ctrl_left_moves_the_cursor_in_a_settings_field(penna):
     penna.send("/config" + ENTER)
     penna.wait_until(lambda: panel_open(penna), 10, "Settings 頁打開")
     visible_keys = [k for k in CONFIG_SPECS if k not in HIDDEN_CONFIG_UI_KEYS]
-    steps = visible_keys.index("spinner_custom_frames") + 1  # row 0 is the scope selector (寫入範圍)
+    steps = visible_keys.index("spinner_custom_frames")  # body starts at row 0; scope selector is in the toolbar
     if steps:
         penna.send(DOWN * steps)
     penna.wait_for("❯ spinner_custom_frames")
