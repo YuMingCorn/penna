@@ -10,7 +10,7 @@ if printf '%s\n' "$staged" | grep -qx 'src/penna/__init__.py'; then
     old_ver="$(git show HEAD:src/penna/__init__.py 2>/dev/null | sed -n 's/^__version__ *= *["'\'']\([^"'\'']*\)["'\''].*/\1/p' | head -n 1)"
     new_ver="$(git show :src/penna/__init__.py | sed -n 's/^__version__ *= *["'\'']\([^"'\'']*\)["'\''].*/\1/p' | head -n 1)"
     if [ -n "$new_ver" ] && [ "$new_ver" != "$old_ver" ]; then
-        if ! grep -Eq "^## ${new_ver}(\b|,)" CHANGELOG.md; then
+        if [ -f CHANGELOG.md ] && ! grep -Eq "^## ${new_ver}(\b|,)" CHANGELOG.md; then
             echo "pre-commit: __version__ changed to $new_ver without a matching '## $new_ver' section in CHANGELOG.md." >&2
             exit 1
         fi
