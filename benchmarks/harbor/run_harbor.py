@@ -1,0 +1,716 @@
+"""Cross-platform Harbor benchmark launcher and result bundler for Penna.
+
+Generates a runtime Harbor YAML config from CLI flags, manages the optional
+localhost-to-Docker Host-header proxy, builds the Penna wheel, runs Harbor, and
+packs or unpacks portable Harbor job archives with SHA-256 verification.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import io
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.parse
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+
+HARBOR_ROOT = Path(__file__).resolve().parent
+BENCH_ROOT = HARBOR_ROOT.parent
+REPO_ROOT = BENCH_ROOT.parent
+JOBS_DIR = HARBOR_ROOT / "jobs"
+DIST_DIR = REPO_ROOT / "dist"
+HOST_PROXY_SCRIPT = HARBOR_ROOT / "host_proxy.py"
+WIN_DOCKER_BIN = Path(r"C:\Program Files\Docker\Docker\resources\bin")
+
+_LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "0.0.0.0"})
+_BUNDLE_MANIFEST = "bundle_manifest.json"
+_BUNDLE_FORMAT = "penna-harbor-bundle-v1"
+
+
+@dataclass(frozen=True)
+class EndpointPlan:
+    """Resolved host and container endpoint routing plan."""
+
+    host_base_url: str
+    container_base_url: str
+    use_proxy: bool
+    proxy_port: int
+    upstream_host: str
+    upstream_port: int
+
+
+@dataclass(frozen=True)
+class HarborRunConfig:
+    """Complete runtime parameters rendered into a Harbor YAML config."""
+
+    stage: int
+    job_name: str
+    jobs_dir: str
+    dataset_name: str
+    dataset_version: str
+    n_tasks: int | None
+    agents: tuple[str, ...]
+    harbor_model: str
+    endpoint: EndpointPlan
+    api_key: str
+    concurrency: int
+
+
+def normalize_harbor_model(model: str) -> str:
+    """Ensure model_name carries a provider prefix (defaults to openai/)."""
+    cleaned = model.strip()
+    if not cleaned:
+        raise ValueError("--model must not be empty")
+    if "/" in cleaned:
+        return cleaned
+    return f"openai/{cleaned}"
+
+
+def parse_dataset_spec(dataset: str) -> tuple[str, str]:
+    """Parse a Harbor dataset specifier like 'terminal-bench@2.0'."""
+    cleaned = dataset.strip()
+    if not cleaned:
+        raise ValueError("--dataset must not be empty")
+    if "@" in cleaned:
+        name, version = cleaned.split("@", 1)
+        name = name.strip()
+        version = version.strip()
+        if not name:
+            raise ValueError(f"Invalid --dataset specifier: {dataset!r}")
+        return name, version
+    return cleaned, ""
+
+
+def resolve_endpoint_plan(
+    base_url: str,
+    *,
+    proxy_port: int,
+    no_proxy: bool,
+) -> EndpointPlan:
+    """Decide whether Docker containers reach the model via host_proxy or directly."""
+    cleaned = base_url.strip()
+    parsed = urllib.parse.urlparse(cleaned)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError(f"Invalid --base-url: {base_url!r} (expected http(s)://host[:port]/path)")
+    if not (1 <= proxy_port <= 65535):
+        raise ValueError(f"--proxy-port must be between 1 and 65535 (got {proxy_port})")
+
+    host = parsed.hostname.lower()
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    path = parsed.path or ""
+    use_proxy = (host in _LOCAL_HOSTS) and (not no_proxy) and (parsed.scheme == "http")
+
+    if use_proxy:
+        upstream_host = "127.0.0.1" if host == "0.0.0.0" else parsed.hostname
+        container_url = f"http://host.docker.internal:{proxy_port}{path}"
+        return EndpointPlan(
+            host_base_url=cleaned,
+            container_base_url=container_url,
+            use_proxy=True,
+            proxy_port=proxy_port,
+            upstream_host=upstream_host,
+            upstream_port=port,
+        )
+
+    return EndpointPlan(
+        host_base_url=cleaned,
+        container_base_url=cleaned,
+        use_proxy=False,
+        proxy_port=proxy_port,
+        upstream_host=parsed.hostname,
+        upstream_port=port,
+    )
+
+
+def _slugify(text: str) -> str:
+    slug = re.sub(r"[^a-zA-Z0-9]+", "-", text.strip().lower()).strip("-")
+    return slug or "run"
+
+
+def _default_job_name(stage: int, dataset_name: str, dataset_version: str, agents: tuple[str, ...]) -> str:
+    agents_slug = "-vs-".join(_slugify(a) for a in agents)
+    ds_slug = _slugify(f"{dataset_name}-{dataset_version}" if dataset_version else dataset_name)
+    return f"{agents_slug}-{ds_slug}-stage{stage}"
+
+
+def _yaml_str(value: str) -> str:
+    return json.dumps(value, ensure_ascii=False)
+
+
+def render_harbor_yaml(cfg: HarborRunConfig) -> str:
+    """Render a Harbor YAML configuration file using only Python stdlib."""
+    lines: list[str] = [
+        f"job_name: {_yaml_str(cfg.job_name)}",
+        f"jobs_dir: {_yaml_str(cfg.jobs_dir)}",
+        "n_attempts: 1",
+        "orchestrator:",
+        "  type: local",
+        f"  n_concurrent_trials: {cfg.concurrency}",
+        "",
+        "environment:",
+        "  type: docker",
+        "  force_build: false",
+        "  delete: true",
+        "",
+        "datasets:",
+        f"  - name: {_yaml_str(cfg.dataset_name)}",
+    ]
+    if cfg.dataset_version:
+        lines.append(f"    version: {_yaml_str(cfg.dataset_version)}")
+    if cfg.n_tasks is not None and cfg.n_tasks > 0:
+        lines.append(f"    n_tasks: {cfg.n_tasks}")
+
+    lines.append("")
+    lines.append("agents:")
+    for agent in cfg.agents:
+        if agent == "penna":
+            lines.extend(
+                [
+                    '  - import_path: "benchmarks.harbor.penna_agent:PennaAgent"',
+                    f"    model_name: {_yaml_str(cfg.harbor_model)}",
+                    "    kwargs:",
+                    f"      base_url: {_yaml_str(cfg.endpoint.container_base_url)}",
+                    f"      api_key: {_yaml_str(cfg.api_key)}",
+                    '      permission_mode: "bypassPermissions"',
+                ]
+            )
+        else:
+            lines.extend(
+                [
+                    f"  - name: {_yaml_str(agent)}",
+                    f"    model_name: {_yaml_str(cfg.harbor_model)}",
+                    "    kwargs:",
+                    f"      api_base: {_yaml_str(cfg.endpoint.container_base_url)}",
+                ]
+            )
+    return "\n".join(lines) + "\n"
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def pack_job_dir(job_dir: Path, bundle_out: Path | None = None) -> Path:
+    """Pack a Harbor job directory into a SHA-256-verified portable .tar.gz archive."""
+    resolved = job_dir.resolve()
+    if not resolved.is_dir():
+        raise FileNotFoundError(f"Harbor job directory not found: {resolved}")
+
+    out_path = (
+        bundle_out.resolve()
+        if bundle_out is not None
+        else resolved.parent / f"{resolved.name}.tar.gz"
+    )
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    files_meta: list[dict[str, object]] = []
+    file_entries: list[tuple[Path, str]] = []
+    for path in sorted(resolved.rglob("*")):
+        if not path.is_file():
+            continue
+        if path.name.endswith(".tar.gz"):
+            continue
+        rel = path.relative_to(resolved).as_posix()
+        files_meta.append(
+            {
+                "path": rel,
+                "size": path.stat().st_size,
+                "sha256": _sha256_file(path),
+            }
+        )
+        file_entries.append((path, rel))
+
+    manifest = {
+        "format": _BUNDLE_FORMAT,
+        "job_name": resolved.name,
+        "created_at_utc": datetime.now(timezone.utc).isoformat(),
+        "file_count": len(files_meta),
+        "files": files_meta,
+    }
+    manifest_bytes = (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+
+    tmp_path = out_path.with_suffix(out_path.suffix + ".part")
+    try:
+        with tarfile.open(tmp_path, "w:gz") as tar:
+            info = tarfile.TarInfo(name=_BUNDLE_MANIFEST)
+            info.size = len(manifest_bytes)
+            info.mtime = int(time.time())
+            tar.addfile(info, io.BytesIO(manifest_bytes))
+
+            for src_path, rel in file_entries:
+                tar.add(src_path, arcname=f"{resolved.name}/{rel}")
+        tmp_path.replace(out_path)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink()
+        raise
+    return out_path
+
+
+def _validate_tar_member(member: tarfile.TarInfo) -> None:
+    if member.issym() or member.islnk():
+        raise ValueError(f"Archive contains forbidden link member: {member.name!r}")
+    if member.name.startswith("/") or member.name.startswith("\\"):
+        raise ValueError(f"Archive contains absolute path member: {member.name!r}")
+    parts = Path(member.name).parts
+    if ".." in parts:
+        raise ValueError(f"Archive contains path traversal member: {member.name!r}")
+
+
+def unpack_job_bundle(bundle_path: Path, dest_root: Path = JOBS_DIR) -> Path:
+    """Safely extract a Harbor job bundle and verify all file SHA-256 digests."""
+    resolved_bundle = bundle_path.resolve()
+    if not resolved_bundle.is_file():
+        raise FileNotFoundError(f"Harbor bundle not found: {resolved_bundle}")
+
+    with tarfile.open(resolved_bundle, "r:gz") as tar:
+        members = tar.getmembers()
+        for member in members:
+            _validate_tar_member(member)
+
+        manifest_member = next((m for m in members if m.name == _BUNDLE_MANIFEST), None)
+        if manifest_member is None:
+            raise ValueError(f"Missing {_BUNDLE_MANIFEST} in archive: {resolved_bundle}")
+        manifest_fh = tar.extractfile(manifest_member)
+        if manifest_fh is None:
+            raise ValueError(f"Unreadable {_BUNDLE_MANIFEST} in archive: {resolved_bundle}")
+        manifest = json.loads(manifest_fh.read().decode("utf-8"))
+
+        if not isinstance(manifest, dict) or manifest.get("format") != _BUNDLE_FORMAT:
+            raise ValueError(f"Unsupported Harbor bundle format in {resolved_bundle}")
+        job_name = str(manifest.get("job_name") or "").strip()
+        if not job_name or "/" in job_name or "\\" in job_name or job_name in (".", ".."):
+            raise ValueError(f"Invalid job_name in bundle manifest: {job_name!r}")
+
+        dest_root.mkdir(parents=True, exist_ok=True)
+        target_dir = dest_root / job_name
+        with tempfile.TemporaryDirectory(prefix="harbor-unpack-", dir=str(dest_root)) as staging:
+            staging_root = Path(staging)
+            for member in members:
+                if member.name == _BUNDLE_MANIFEST:
+                    continue
+                if not member.isfile() and not member.isdir():
+                    continue
+                if member.name != job_name and not member.name.startswith(f"{job_name}/"):
+                    raise ValueError(f"Unexpected member outside job prefix {job_name!r}: {member.name!r}")
+                tar.extract(member, path=staging_root, filter="data")
+
+            extracted_job = staging_root / job_name
+            extracted_job.mkdir(parents=True, exist_ok=True)
+            files_list = manifest.get("files")
+            if not isinstance(files_list, list):
+                raise ValueError("Invalid files list in bundle manifest")
+
+            extracted_root = extracted_job.resolve()
+            for entry in files_list:
+                if not isinstance(entry, dict):
+                    raise ValueError("Invalid file entry in bundle manifest")
+                rel_path = str(entry.get("path") or "")
+                expected_sha = str(entry.get("sha256") or "")
+                file_path = (extracted_job / rel_path).resolve()
+                if not file_path.is_relative_to(extracted_root):
+                    raise ValueError(f"Manifest path escapes target directory: {rel_path!r}")
+                if not file_path.is_file():
+                    raise ValueError(f"Missing expected file after extraction: {rel_path}")
+                actual_sha = _sha256_file(file_path)
+                if actual_sha != expected_sha:
+                    raise ValueError(
+                        f"SHA-256 mismatch for {rel_path}: expected {expected_sha}, got {actual_sha}"
+                    )
+
+            if target_dir.exists():
+                shutil.rmtree(target_dir)
+            extracted_job.replace(target_dir)
+            return target_dir
+
+
+def _runtime_env(cfg: HarborRunConfig) -> dict[str, str]:
+    env = dict(os.environ)
+    if sys.platform == "win32" and WIN_DOCKER_BIN.is_dir():
+        win_bin = str(WIN_DOCKER_BIN)
+        current_path = env.get("PATH", "")
+        if win_bin.lower() not in current_path.lower():
+            env["PATH"] = f"{win_bin}{os.pathsep}{current_path}"
+
+    repo_str = str(REPO_ROOT)
+    existing_py = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{repo_str}{os.pathsep}{existing_py}" if existing_py else repo_str
+    env["OPENAI_API_KEY"] = cfg.api_key
+    env["OPENAI_BASE_URL"] = cfg.endpoint.container_base_url
+    return env
+
+
+def _find_harbor_cli(env: dict[str, str]) -> str | None:
+    found = shutil.which("harbor", path=env.get("PATH"))
+    if found:
+        return found
+    local_bin = Path.home() / ".local" / "bin" / ("harbor.exe" if sys.platform == "win32" else "harbor")
+    if local_bin.is_file():
+        return str(local_bin)
+    return None
+
+
+def _ensure_docker(env: dict[str, str]) -> None:
+    docker_bin = shutil.which("docker", path=env.get("PATH"))
+    if not docker_bin:
+        raise RuntimeError(
+            "Docker CLI not found on PATH. Install Docker Desktop (Windows/macOS) or Docker Engine (Linux) "
+            "and ensure the daemon is running."
+        )
+    proc = subprocess.run(
+        [docker_bin, "info", "--format", "{{.ServerVersion}}"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=20,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()
+        raise RuntimeError(f"Docker daemon is not reachable: {detail}")
+    print(f"[harbor] Docker Engine {proc.stdout.strip()} ready", flush=True)
+
+
+def _ensure_harbor_cli(env: dict[str, str]) -> str:
+    harbor_bin = _find_harbor_cli(env)
+    if harbor_bin:
+        return harbor_bin
+
+    uv_bin = shutil.which("uv", path=env.get("PATH"))
+    if not uv_bin:
+        raise RuntimeError("harbor CLI not found and uv is unavailable. Install harbor via `uv tool install harbor`.")
+    print("[harbor] harbor CLI not found; installing via `uv tool install harbor` ...", flush=True)
+    proc = subprocess.run([uv_bin, "tool", "install", "harbor"], env=env, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError("Failed to install harbor CLI via `uv tool install harbor`.")
+    harbor_bin = _find_harbor_cli(env)
+    if not harbor_bin:
+        raise RuntimeError(
+            "harbor CLI was installed, but is not on PATH. Add ~/.local/bin to PATH and retry."
+        )
+    return harbor_bin
+
+
+def _ensure_penna_wheel(env: dict[str, str], *, skip_build: bool) -> Path:
+    if not skip_build:
+        uv_bin = shutil.which("uv", path=env.get("PATH"))
+        if not uv_bin:
+            raise RuntimeError(
+                "uv not found on PATH; cannot build dist/penna-*.whl. "
+                "Install uv or build the wheel manually and pass --skip-wheel-build."
+            )
+        print("[harbor] building fresh Penna wheel via `uv build --wheel` ...", flush=True)
+        proc = subprocess.run([uv_bin, "build", "--wheel"], cwd=REPO_ROOT, env=env, check=False)
+        if proc.returncode != 0:
+            raise RuntimeError("`uv build --wheel` failed.")
+
+    wheels = (
+        sorted(DIST_DIR.glob("penna-*.whl"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if DIST_DIR.is_dir()
+        else []
+    )
+    if not wheels:
+        raise FileNotFoundError(
+            f"No dist/penna-*.whl found in {DIST_DIR}. Run without --skip-wheel-build."
+        )
+    print(f"[harbor] wheel ready: {wheels[0]}", flush=True)
+    return wheels[0]
+
+
+def _start_host_proxy(endpoint: EndpointPlan, env: dict[str, str]) -> subprocess.Popen[bytes]:
+    cmd = [
+        sys.executable,
+        str(HOST_PROXY_SCRIPT),
+        "--listen-host",
+        "0.0.0.0",
+        "--listen-port",
+        str(endpoint.proxy_port),
+        "--upstream-host",
+        endpoint.upstream_host,
+        "--upstream-port",
+        str(endpoint.upstream_port),
+    ]
+    print(
+        f"[harbor] starting host proxy: 0.0.0.0:{endpoint.proxy_port} -> "
+        f"{endpoint.upstream_host}:{endpoint.upstream_port}",
+        flush=True,
+    )
+    proc = subprocess.Popen(cmd, cwd=REPO_ROOT, env=env)
+
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            raise RuntimeError(f"host_proxy.py exited prematurely with code {proc.returncode}")
+        try:
+            with socket.create_connection(("127.0.0.1", endpoint.proxy_port), timeout=0.5):
+                return proc
+        except OSError:
+            time.sleep(0.1)
+
+    proc.terminate()
+    raise RuntimeError(f"Timed out waiting for host_proxy.py on port {endpoint.proxy_port}")
+
+
+def _stop_process(proc: subprocess.Popen[bytes] | None) -> None:
+    if proc is None or proc.poll() is not None:
+        return
+    proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
+
+
+def build_run_config(args: argparse.Namespace) -> HarborRunConfig:
+    """Validate CLI arguments and construct an immutable HarborRunConfig."""
+    if args.concurrency < 1:
+        raise ValueError(f"--concurrency must be >= 1 (got {args.concurrency})")
+
+    dataset_name, dataset_version = parse_dataset_spec(args.dataset)
+    harbor_model = normalize_harbor_model(args.model)
+    endpoint = resolve_endpoint_plan(
+        args.base_url,
+        proxy_port=args.proxy_port,
+        no_proxy=args.no_proxy,
+    )
+
+    if args.agents:
+        agents = tuple(a.strip() for a in args.agents.split(",") if a.strip())
+        if not agents:
+            raise ValueError("--agents must name at least one agent")
+    else:
+        agents = ("penna", "terminus-2") if args.stage == 1 else ("penna",)
+
+    if args.n_tasks is not None:
+        if args.n_tasks < 0:
+            raise ValueError("--n-tasks must be >= 0 (0 means all tasks)")
+        n_tasks: int | None = args.n_tasks if args.n_tasks > 0 else None
+    else:
+        n_tasks = 15 if args.stage == 1 else None
+
+    job_name = args.job_name.strip() if args.job_name else _default_job_name(
+        args.stage, dataset_name, dataset_version, agents
+    )
+
+    return HarborRunConfig(
+        stage=args.stage,
+        job_name=job_name,
+        jobs_dir="benchmarks/harbor/jobs",
+        dataset_name=dataset_name,
+        dataset_version=dataset_version,
+        n_tasks=n_tasks,
+        agents=agents,
+        harbor_model=harbor_model,
+        endpoint=endpoint,
+        api_key=args.api_key,
+        concurrency=args.concurrency,
+    )
+
+
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Cross-platform Harbor benchmark launcher and job bundler for Penna.",
+    )
+    parser.add_argument(
+        "--stage",
+        type=int,
+        choices=(1, 2),
+        default=1,
+        help="Stage 1: 15-task Penna vs Terminus-2; Stage 2: full Terminal-Bench Penna run (default: 1).",
+    )
+    parser.add_argument(
+        "--agents",
+        default="",
+        help="Comma-separated agent list override (default: penna,terminus-2 for Stage 1; penna for Stage 2).",
+    )
+    parser.add_argument(
+        "--dataset",
+        default="terminal-bench@2.0",
+        help="Harbor dataset specifier in name@version format (default: terminal-bench@2.0).",
+    )
+    parser.add_argument(
+        "--n-tasks",
+        type=int,
+        default=None,
+        help="Override task count (default: 15 for Stage 1, all tasks for Stage 2; pass 0 for all tasks).",
+    )
+    parser.add_argument(
+        "--base-url",
+        default="http://127.0.0.1:8080/v1",
+        help="Host model server base URL (default: http://127.0.0.1:8080/v1).",
+    )
+    parser.add_argument(
+        "--model",
+        default="qwen4-35b-a3b-compact",
+        help="Model ID (adds openai/ prefix automatically if missing).",
+    )
+    parser.add_argument(
+        "--api-key",
+        default=os.environ.get("OPENAI_API_KEY", "local"),
+        help="API key forwarded to Harbor agents (default: OPENAI_API_KEY or 'local').",
+    )
+    parser.add_argument(
+        "--concurrency",
+        type=int,
+        default=1,
+        help="Harbor n_concurrent_trials (default: 1; use 2-4 on multi-slot servers).",
+    )
+    parser.add_argument(
+        "--proxy-port",
+        type=int,
+        default=18080,
+        help="Localhost-to-Docker proxy listen port (default: 18080).",
+    )
+    parser.add_argument(
+        "--no-proxy",
+        action="store_true",
+        help="Skip host_proxy.py and pass --base-url directly to containers.",
+    )
+    parser.add_argument(
+        "--skip-wheel-build",
+        action="store_true",
+        help="Reuse existing dist/penna-*.whl instead of running `uv build --wheel`.",
+    )
+    parser.add_argument(
+        "--job-name",
+        default="",
+        help="Optional explicit Harbor job_name override.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Generate runtime YAML and validate via `harbor run --print-config` without launching containers.",
+    )
+    parser.add_argument(
+        "--pack",
+        default="",
+        help="Pack a Harbor job directory (e.g. benchmarks/harbor/jobs/<job>) into a portable .tar.gz archive.",
+    )
+    parser.add_argument(
+        "--unpack",
+        default="",
+        help="Unpack and SHA-256 verify a Harbor .tar.gz bundle into benchmarks/harbor/jobs/.",
+    )
+    parser.add_argument(
+        "--bundle-out",
+        default="",
+        help="Optional output archive path for --pack.",
+    )
+    parser.add_argument(
+        "--dest-dir",
+        default="",
+        help="Optional destination root directory for --unpack (default: benchmarks/harbor/jobs).",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parse_args(argv)
+
+    if args.pack:
+        bundle_out = Path(args.bundle_out) if args.bundle_out else None
+        out = pack_job_dir(Path(args.pack), bundle_out=bundle_out)
+        size_mb = out.stat().st_size / (1024 * 1024)
+        print(f"[harbor] packed bundle: {out} ({size_mb:.2f} MB)")
+        return 0
+
+    if args.unpack:
+        dest_root = Path(args.dest_dir) if args.dest_dir else JOBS_DIR
+        target = unpack_job_bundle(Path(args.unpack), dest_root=dest_root)
+        print(f"[harbor] unpacked and verified job: {target}")
+        return 0
+
+    cfg = build_run_config(args)
+    yaml_text = render_harbor_yaml(cfg)
+    env = _runtime_env(cfg)
+
+    if sys.platform.startswith("linux") and cfg.endpoint.use_proxy:
+        print(
+            "[harbor] Linux Docker note: containers use host.docker.internal via host_proxy. "
+            "If your Docker Engine does not map host.docker.internal automatically, bind your model server "
+            "to 0.0.0.0 and pass --base-url http://<host-lan-ip>:<port>/v1 --no-proxy.",
+            flush=True,
+        )
+
+    if args.dry_run:
+        print("=== Generated Harbor Runtime Config ===")
+        print(yaml_text, end="")
+        print("=== Endpoint Plan ===")
+        print(
+            f"host_base_url={cfg.endpoint.host_base_url} | "
+            f"container_base_url={cfg.endpoint.container_base_url} | "
+            f"use_proxy={cfg.endpoint.use_proxy}"
+        )
+        harbor_bin = _find_harbor_cli(env)
+        with tempfile.TemporaryDirectory(prefix="penna-harbor-cfg-") as tmpdir:
+            cfg_path = Path(tmpdir) / f"{cfg.job_name}.yaml"
+            cfg_path.write_text(yaml_text, encoding="utf-8")
+            if harbor_bin:
+                print(f"[harbor] running: {harbor_bin} run --config {cfg_path} --print-config", flush=True)
+                proc = subprocess.run(
+                    [harbor_bin, "run", "--config", str(cfg_path), "--print-config"],
+                    cwd=REPO_ROOT,
+                    env=env,
+                    check=False,
+                )
+                return proc.returncode
+            print(
+                "[harbor] harbor CLI not found on PATH; skipped `harbor run --print-config`. "
+                "Install with: uv tool install harbor"
+            )
+            return 0
+
+    _ensure_docker(env)
+    harbor_bin = _ensure_harbor_cli(env)
+    if "penna" in cfg.agents:
+        _ensure_penna_wheel(env, skip_build=args.skip_wheel_build)
+
+    proxy_proc: subprocess.Popen[bytes] | None = None
+    with tempfile.TemporaryDirectory(prefix="penna-harbor-cfg-") as tmpdir:
+        cfg_path = Path(tmpdir) / f"{cfg.job_name}.yaml"
+        cfg_path.write_text(yaml_text, encoding="utf-8")
+        try:
+            if cfg.endpoint.use_proxy:
+                proxy_proc = _start_host_proxy(cfg.endpoint, env)
+            print(
+                f"[harbor] launching Stage {cfg.stage} ({cfg.job_name}) "
+                f"dataset={cfg.dataset_name}@{cfg.dataset_version or 'latest'} "
+                f"concurrency={cfg.concurrency}",
+                flush=True,
+            )
+            proc = subprocess.run(
+                [harbor_bin, "run", "--config", str(cfg_path), "--yes"],
+                cwd=REPO_ROOT,
+                env=env,
+                check=False,
+            )
+            if proc.returncode == 0:
+                print(
+                    f"[harbor] done. Inspect with: harbor view {cfg.jobs_dir}\n"
+                    f"[harbor] pack with: uv run python benchmarks/harbor/run_harbor.py "
+                    f"--pack {cfg.jobs_dir}/{cfg.job_name}",
+                    flush=True,
+                )
+            return proc.returncode
+        finally:
+            _stop_process(proxy_proc)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
