@@ -10,7 +10,7 @@ import posixpath
 import re
 import stat
 import subprocess
-from collections.abc import Callable, Collection, Iterable, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from itertools import islice
 from pathlib import Path
@@ -372,6 +372,22 @@ _JSON_ESCAPED_BYTES = b'"\\\b\f\n\r\t'
 _DIGITS_AND_JSON_ESCAPED = _DIGITS + _JSON_ESCAPED_BYTES
 _NON_SPECIAL_BYTES = bytes(i for i in range(256) if i not in _DIGITS_AND_JSON_ESCAPED)
 _ESTIMATE_CHUNK = 16_384
+_KNOWN_STR_QUARTERS: dict[str, int] = {
+    "": 0,
+    "role": 4,
+    "content": 7,
+    "user": 4,
+    "assistant": 9,
+    "tool": 4,
+    "system": 6,
+    "function": 8,
+    "tool_calls": 10,
+    "id": 2,
+    "type": 4,
+    "name": 4,
+    "arguments": 9,
+    "tool_call_id": 12,
+}
 
 
 def text_quarters(text: str) -> int:
@@ -379,6 +395,8 @@ def text_quarters(text: str) -> int:
     n = len(text)
     if n == 0:
         return 0
+    if text.isascii():
+        return n + 3 * len(text.encode("ascii").translate(None, _NON_DIGITS))
     if n <= _ESTIMATE_CHUNK:
         ascii_bytes = text.encode("ascii", "ignore")
         ascii_len = len(ascii_bytes)
@@ -395,9 +413,17 @@ def text_quarters(text: str) -> int:
 
 def _str_json_body_quarters(text: str) -> int:
     """Exact quarter-tokens for the body of json.dumps(text, ensure_ascii=False) after \\u00xx -> '?'."""
+    known = _KNOWN_STR_QUARTERS.get(text)
+    if known is not None:
+        return known
     n = len(text)
-    if n == 0:
-        return 0
+    if text.isascii():
+        special = text.encode("ascii").translate(None, _NON_SPECIAL_BYTES)
+        if special:
+            slen = len(special)
+            digits = len(special.translate(None, _NON_DIGITS))
+            return n + 3 * digits + (slen - digits)
+        return n
     if n <= _ESTIMATE_CHUNK:
         ascii_bytes = text.encode("ascii", "ignore")
         ascii_len = len(ascii_bytes)
@@ -473,7 +499,8 @@ def _json_quarters(payload: Any) -> int:
     """Exact quarter-tokens of json.dumps(payload, ensure_ascii=False) after \\u00xx -> '?' without materializing JSON."""
     t = type(payload)
     if t is str:
-        return 2 + _str_json_body_quarters(payload)
+        known = _KNOWN_STR_QUARTERS.get(payload)
+        return 2 + (known if known is not None else _str_json_body_quarters(payload))
     if t is dict:
         n = len(payload)
         if n == 0:
@@ -482,7 +509,8 @@ def _json_quarters(payload: Any) -> int:
         for k, v in payload.items():
             if type(k) is not str:
                 return _json_quarters_fallback(payload)
-            total += 2 + _str_json_body_quarters(k) + _json_quarters(v)
+            known = _KNOWN_STR_QUARTERS.get(k)
+            total += 2 + (known if known is not None else _str_json_body_quarters(k)) + _json_quarters(v)
         return total
     if t is list or t is tuple:
         n = len(payload)
@@ -513,6 +541,21 @@ def _estimate_message(message: dict[str, Any]) -> int:
         rest = [p for p in content if not _is_image_part(p)]
         return _estimate_json({**message, "content": rest}) + 4 + n * int_constant("COMPACT_IMAGE_TOKEN_ESTIMATE")
     return _estimate_json(message) + 4
+
+
+def _msg_quarters_and_cost(message: dict[str, object]) -> tuple[int | None, int]:
+    content = message.get("content")
+    n = image_count(content)
+    if n and isinstance(content, list):
+        rest = [p for p in content if not _is_image_part(p)]
+        return None, _estimate_json({**message, "content": rest}) + 4 + n * int_constant("COMPACT_IMAGE_TOKEN_ESTIMATE")
+    q = _json_quarters(message)
+    if type(message) is dict and type(content) is str:
+        for k in message:
+            if type(k) is not str:
+                return None, q // 4 + 4
+        return q, q // 4 + 4
+    return None, q // 4 + 4
 
 
 def _without_private_keys(message: dict[str, Any]) -> dict[str, Any]:
@@ -565,8 +608,75 @@ def _result_names(messages: list[dict[str, Any]]) -> dict[int, str]:
 
 
 _READ_ROW = re.compile(r"^ *(\d+)\t(.*)$", re.M)
+_READ_ROW_LINE = re.compile(r"^ *(\d+)\t")
+_NON_WS_RUN = re.compile(r"\S+")
 READ_CLEARED_NOTE = ("已讀過並清除以節省上下文；請直接依既有資訊繼續，僅在確實需要特定片段時用 Grep 或小範圍 Read(offset/limit) 查詢，"
                      "勿重複整檔重讀")
+
+
+def _bounded_digest(text: str, limit: int = 100) -> str:
+    """Return the exact same string as ' '.join(text.split())[:limit] without splitting huge inputs."""
+    if limit <= 0 or not text:
+        return ""
+    if len(text) <= limit * 4:
+        return " ".join(text.split())[:limit]
+    parts: list[str] = []
+    used = 0
+    for m in _NON_WS_RUN.finditer(text):
+        tok = m.group()
+        if used:
+            parts.append(" ")
+            used += 1
+            if used >= limit:
+                break
+        room = limit - used
+        if len(tok) >= room:
+            parts.append(tok[:room])
+            break
+        parts.append(tok)
+        used += len(tok)
+    return "".join(parts)
+
+
+def _read_row_bounds(content: str, *, need_first_text: bool = False) -> tuple[str, str, str] | None:
+    """Return (first_lineno, last_lineno, first_nonempty_text) matching _READ_ROW without findall()."""
+    first_num = ""
+    first_text = ""
+    first_pos = 0
+    n = len(content)
+    pos = 0
+    while pos < n:
+        nl = content.find("\n", pos)
+        line = content[pos:] if nl == -1 else content[pos:nl]
+        m = _READ_ROW_LINE.match(line)
+        if m is not None:
+            if not first_num:
+                first_num = m.group(1)
+                first_pos = pos
+            if not need_first_text:
+                break
+            rest = line[m.end():]
+            if rest.strip():
+                first_text = rest
+                break
+        if nl == -1:
+            break
+        pos = nl + 1
+    if not first_num:
+        return None
+    last_num = first_num
+    end = n
+    while end > first_pos:
+        nl = content.rfind("\n", first_pos, end)
+        start = first_pos if nl == -1 else nl + 1
+        m = _READ_ROW_LINE.match(content[start:end])
+        if m is not None:
+            last_num = m.group(1)
+            break
+        if nl == -1:
+            break
+        end = nl
+    return first_num, last_num, first_text
 
 
 def _result_calls(messages: list[dict[str, Any]], *, include_all_args: bool = False) -> dict[int, tuple[str, dict[str, Any]]]:
@@ -590,17 +700,18 @@ def read_cleared_placeholder(
     brief: bool = False,
 ) -> str:
     """清掉的 Read 輸出：回傳指向原始檔案的結構化 <context-pointer>（不指向 traces/），保留行號範圍與精簡摘錄。"""
-    rows = _READ_ROW.findall(content)
+    limit = int_constant("COMPACT_READ_DIGEST_CHARS")
+    bounds = _read_row_bounds(content, need_first_text=not brief)
     file_path = str(args.get("file_path") or "?")
-    if rows:
-        span_nums = f"{rows[0][0]}-{rows[-1][0]}"
+    if bounds is not None:
+        first_num, last_num, first_raw = bounds
+        span_nums = f"{first_num}-{last_num}"
         span = f"lines {span_nums}"
-        first = next((" ".join(t.split()) for _, t in rows if t.strip()), "")
+        first = _bounded_digest(first_raw, limit) if (not brief and first_raw) else ""
     else:
         span_nums = ""
         span = f"offset={args.get('offset') or 1} limit={args.get('limit') or 'default'}"
-        first = " ".join(content.split())
-    limit = int_constant("COMPACT_READ_DIGEST_CHARS")
+        first = _bounded_digest(content, limit) if not brief else ""
     digest = f"{file_path} {span}"
     if not brief:
         room = limit - len(digest) - 3
@@ -1624,7 +1735,7 @@ def normalize_modified_path(raw: str, workdir: Path | None = None) -> str:
     return norm
 
 
-def _parse_prior_modified_files(messages: Sequence[dict[str, Any]], workdir: Path | None = None) -> list[str]:
+def _parse_prior_modified_files(messages: Sequence[Mapping[str, object]], workdir: Path | None = None) -> list[str]:
     """Extract modified_files lists from prior compaction <structured-state> headers (most-recent-first)."""
     prior: list[str] = []
     for m in messages:
@@ -1656,16 +1767,13 @@ def _parse_prior_modified_files(messages: Sequence[dict[str, Any]], workdir: Pat
     return prior
 
 
-def extract_modified_files(
-    messages: Sequence[dict[str, Any]],
+def _extract_modified_files_from_calls(
+    messages: Sequence[Mapping[str, object]],
+    calls: Mapping[int, tuple[str, Mapping[str, object]]],
     *,
     extra: Iterable[str] = (),
     workdir: Path | None = None,
 ) -> list[str]:
-    """Return deduplicated normalized modified file paths ordered most-recently-modified first.
-
-    Carries forward modified_files from prior <structured-state> compaction headers.
-    """
     ordered: dict[str, None] = {}
 
     def touch(raw: str) -> None:
@@ -1677,9 +1785,7 @@ def extract_modified_files(
     for item in reversed(list(extra)):
         touch(item)
 
-    msg_list = list(messages)
-    calls = _result_calls(msg_list, include_all_args=True)
-    for i, m in enumerate(msg_list):
+    for i, m in enumerate(messages):
         role = m.get("role")
         if role == "user":
             for prior_path in reversed(_parse_prior_modified_files([m], workdir)):
@@ -1697,6 +1803,21 @@ def extract_modified_files(
                 touch(target)
 
     return list(reversed(ordered))
+
+
+def extract_modified_files(
+    messages: Sequence[dict[str, Any]],
+    *,
+    extra: Iterable[str] = (),
+    workdir: Path | None = None,
+) -> list[str]:
+    """Return deduplicated normalized modified file paths ordered most-recently-modified first.
+
+    Carries forward modified_files from prior <structured-state> compaction headers.
+    """
+    msg_list = list(messages)
+    calls = _result_calls(msg_list, include_all_args=True)
+    return _extract_modified_files_from_calls(msg_list, calls, extra=extra, workdir=workdir)
 
 
 def extract_tail_file_paths(tail: Sequence[dict[str, Any]], *, workdir: Path | None = None) -> set[str]:
@@ -2088,22 +2209,25 @@ def content_text(content: Any) -> str:
 
 
 def _error_excerpt(text: str, limit: int = 3, line_chars: int = 160) -> str:
+    low_all = text.lower()
+    if not any(k in low_all for k in _ERROR_KEYWORDS):
+        return ""
     hits: list[str] = []
     for line in text.split("\n"):
         low = line.lower()
         if any(k in low for k in _ERROR_KEYWORDS):
-            cleaned = " ".join(line.split())
+            cleaned = _bounded_digest(line, line_chars)
             if cleaned:
-                hits.append(cleaned[:line_chars])
+                hits.append(cleaned)
             if len(hits) >= limit:
                 break
     return f"[error summary: {' | '.join(hits)}]" if hits else ""
 
 
 def _read_span(args: dict[str, Any], content: str) -> str:
-    rows = _READ_ROW.findall(content)
-    if rows:
-        return f"lines {rows[0][0]}-{rows[-1][0]}"
+    bounds = _read_row_bounds(content, need_first_text=False)
+    if bounds is not None:
+        return f"lines {bounds[0]}-{bounds[1]}"
     if args.get("offset") is not None or args.get("limit") is not None:
         return f"offset={args.get('offset') or 1}, limit={args.get('limit') or 'default'}"
     return "read"
@@ -2153,9 +2277,9 @@ def extract_structured_state(
             read_entries[(path, span)] = f"Read {path} ({span})"
         else:
             status = "error" if is_err else "ok"
-            digest = " ".join(content.split())[:100]
+            digest = _bounded_digest(content, 100)
             if name == "Bash":
-                cmd = " ".join(str(args.get("command") or "").split())[:100]
+                cmd = _bounded_digest(str(args.get("command") or ""), 100)
                 desc = f"Bash({cmd})"
             elif name in ("Grep", "Glob"):
                 pat = str(args.get("pattern") or "")
@@ -2168,7 +2292,7 @@ def extract_structured_state(
             other_entries.append(entry)
 
     evidence = list(dict.fromkeys([*read_entries.values(), *other_entries]))[-30:]
-    mod_ordered = extract_modified_files(messages, extra=modified_files, workdir=workdir)
+    mod_ordered = _extract_modified_files_from_calls(messages, calls, extra=modified_files, workdir=workdir)
     evidence_block = "\n".join(f"- {item}" for item in evidence) if evidence else "- none"
     mod_block = "\n".join(f"- {path}" for path in mod_ordered) if mod_ordered else "- none"
     tasks_block = tasks.strip() or "none"
@@ -2212,10 +2336,24 @@ def _split_trailing_pointer(text: str) -> tuple[str, str]:
     return (text[: start - 1] if start > 0 else ""), block
 
 
-def _truncate_with_budget(orig: str, head: int, tail: int, placeholder: str, *, pointer: str = "") -> str:
+def _prepare_truncation_parts(orig: str) -> tuple[str, str, str]:
     existing_err, without_err = _split_error_summary(orig)
     core, existing_pointer = _split_trailing_pointer(without_err)
     err = existing_err or _error_excerpt(core)
+    return err, core, existing_pointer
+
+
+def _format_truncated(
+    orig: str,
+    err: str,
+    core: str,
+    existing_pointer: str,
+    head: int,
+    tail: int,
+    placeholder: str,
+    *,
+    pointer: str = "",
+) -> str:
     if head == 0 and tail == 0:
         return f"{err}\n{placeholder}" if err else placeholder
     if len(core) <= head + tail + 60:
@@ -2226,6 +2364,124 @@ def _truncate_with_budget(orig: str, head: int, tail: int, placeholder: str, *, 
     if active_pointer:
         body = f"{body}\n{active_pointer}"
     return f"{err}\n{body}" if err and err not in body else body
+
+
+def _truncate_with_budget(orig: str, head: int, tail: int, placeholder: str, *, pointer: str = "") -> str:
+    err, core, existing_pointer = _prepare_truncation_parts(orig)
+    return _format_truncated(orig, err, core, existing_pointer, head, tail, placeholder, pointer=pointer)
+
+
+def _truncate_tool_phase(
+    out: list[dict[str, object]],
+    target_tokens: int,
+    total: int,
+    msg_quarters: list[int | None],
+    msg_costs: list[int],
+    cur_body_q: dict[int, int],
+    cur_est: dict[int, int],
+    truncated: set[int],
+    path_for: Callable[..., str] | None,
+) -> int:
+    occ_by_idx = _tool_occurrences(out)
+    tool_indices = [
+        i for i, m in enumerate(out)
+        if m.get("role") == "tool"
+        and (
+            (isinstance((raw_c := m.get("content")), str) and not is_cleared(raw_c))
+            or image_count(raw_c) > 0
+        )
+    ]
+    tool_orig = {i: str(without_images(out[i]["content"])) for i in tool_indices}
+    tool_paths = {
+        i: _resolve_path(path_for, str(out[i].get("tool_call_id") or ""), occ_by_idx.get(i, 0))
+        for i in tool_indices
+    }
+    tool_parts: dict[int, tuple[str, str, str]] = {}
+    tool_ptrs: dict[int, str] = {}
+
+    for head, tail in _TRUNCATION_BUDGETS:
+        need_placeholder = head == 0 and tail == 0
+        for i in tool_indices:
+            if total <= target_tokens:
+                return total
+            orig = tool_orig[i]
+            parts = tool_parts.get(i)
+            if parts is None:
+                parts = tool_parts[i] = _prepare_truncation_parts(orig)
+                path = tool_paths[i]
+                tool_ptrs[i] = (
+                    context_pointer(path, kind="tool_output", bytes_count=len(orig.encode("utf-8", "replace")))
+                    if path else ""
+                )
+            err, core, existing_pointer = parts
+            placeholder = cleared_placeholder(tool_paths[i]) if need_placeholder else ""
+            candidate = _format_truncated(
+                orig,
+                err,
+                core,
+                existing_pointer,
+                head,
+                tail,
+                placeholder,
+                pointer=tool_ptrs[i],
+            )
+            raw = out[i].get("content")
+            if not isinstance(raw, str):
+                updated = {**out[i], "content": orig}
+                new_q, new_cost = _msg_quarters_and_cost(updated)
+                total += new_cost - msg_costs[i]
+                msg_quarters[i] = new_q
+                msg_costs[i] = new_cost
+                out[i] = updated
+                cur_est.pop(i, None)
+                cur_body_q.pop(i, None)
+                truncated.add(i)
+                continue
+            if len(candidate) < len(raw):
+                total = _try_apply_truncation(
+                    out, i, raw, candidate, total, msg_quarters, msg_costs, cur_body_q, cur_est, truncated,
+                )
+    return total
+
+
+def _try_apply_truncation(
+    out: list[dict[str, object]],
+    idx: int,
+    raw: str,
+    candidate: str,
+    total: int,
+    msg_quarters: list[int | None],
+    msg_costs: list[int],
+    cur_body_q: dict[int, int],
+    cur_est: dict[int, int],
+    truncated: set[int],
+) -> int:
+    prev_est = cur_est.get(idx)
+    if prev_est is None:
+        prev_est = estimate_text(raw)
+        cur_est[idx] = prev_est
+    cand_est = estimate_text(candidate)
+    if cand_est >= prev_est:
+        return total
+    updated = {**out[idx], "content": candidate}
+    old_q = msg_quarters[idx]
+    if old_q is not None:
+        old_bq = cur_body_q.get(idx)
+        if old_bq is None:
+            old_bq = _str_json_body_quarters(raw)
+        new_bq = _str_json_body_quarters(candidate)
+        cur_body_q[idx] = new_bq
+        new_q = old_q - old_bq + new_bq
+        msg_quarters[idx] = new_q
+        new_cost = new_q // 4 + 4
+    else:
+        new_cost = _estimate_message(updated)
+    total += new_cost - msg_costs[idx]
+    msg_costs[idx] = new_cost
+    out[idx] = updated
+    cur_est[idx] = cand_est
+    truncated.add(idx)
+    return total
 
 
 def progressive_hard_truncate(
@@ -2239,11 +2495,18 @@ def progressive_hard_truncate(
 ) -> tuple[list[dict[str, Any]], int]:
     """Progressively shrink oversized tool inputs, oldest tool payloads, then non-header messages until <= target_tokens."""
     out = [dict(m) for m in messages]
-    msg_costs = [_estimate_message(m) for m in out]
+    msg_quarters: list[int | None] = []
+    msg_costs: list[int] = []
+    for m in out:
+        q, cost = _msg_quarters_and_cost(m)
+        msg_quarters.append(q)
+        msg_costs.append(cost)
     total = sum(msg_costs)
     if total <= target_tokens:
         return out, 0
 
+    cur_body_q: dict[int, int] = {}
+    cur_est: dict[int, int] = {}
     truncated: set[int] = set()
     ext_out, ext_count = externalize_tool_call_inputs(
         out,
@@ -2255,52 +2518,18 @@ def progressive_hard_truncate(
     if ext_count > 0:
         for idx, (old_m, new_m) in enumerate(zip(out, ext_out)):
             if new_m is not old_m:
-                new_cost = _estimate_message(new_m)
+                new_q, new_cost = _msg_quarters_and_cost(new_m)
                 total += new_cost - msg_costs[idx]
+                msg_quarters[idx] = new_q
                 msg_costs[idx] = new_cost
                 out[idx] = new_m
                 truncated.add(idx)
     if total <= target_tokens:
         return out, len(truncated)
-    occ_by_idx = _tool_occurrences(out)
-    tool_indices = [
-        i for i, m in enumerate(out)
-        if m.get("role") == "tool"
-        and not is_cleared(m.get("content"))
-        and (isinstance(m.get("content"), str) or image_count(m.get("content")))
-    ]
-    tool_orig = {i: str(without_images(out[i]["content"])) for i in tool_indices}
-    tool_paths = {
-        i: _resolve_path(path_for, str(out[i].get("tool_call_id") or ""), occ_by_idx.get(i, 0))
-        for i in tool_indices
-    }
 
-    for head, tail in _TRUNCATION_BUDGETS:
-        for i in tool_indices:
-            if total <= target_tokens:
-                return out, len(truncated)
-            path = tool_paths[i]
-            orig = tool_orig[i]
-            ptr = context_pointer(path, kind="tool_output", bytes_count=len(orig.encode("utf-8", "replace"))) if path else ""
-            candidate = _truncate_with_budget(orig, head, tail, cleared_placeholder(path), pointer=ptr)
-            raw = out[i].get("content")
-            if not isinstance(raw, str):   # 還帶圖片：先只拿掉圖片，文字留給下一輪預算再截
-                updated = {**out[i], "content": tool_orig[i]}
-                new_cost = _estimate_message(updated)
-                total += new_cost - msg_costs[i]
-                msg_costs[i] = new_cost
-                out[i] = updated
-                truncated.add(i)
-                continue
-            current = raw
-            if len(candidate) < len(current) and estimate_text(candidate) < estimate_text(current):
-                updated = {**out[i], "content": candidate}
-                new_cost = _estimate_message(updated)
-                total += new_cost - msg_costs[i]
-                msg_costs[i] = new_cost
-                out[i] = updated
-                truncated.add(i)
-
+    total = _truncate_tool_phase(
+        out, target_tokens, total, msg_quarters, msg_costs, cur_body_q, cur_est, truncated, path_for,
+    )
     if total <= target_tokens:
         return out, len(truncated)
 
@@ -2315,20 +2544,23 @@ def progressive_hard_truncate(
         and isinstance(m.get("content"), str)
     ]
     msg_orig = {i: str(out[i]["content"]) for i in msg_indices}
+    msg_parts: dict[int, tuple[str, str, str]] = {}
     msg_ptr = context_pointer(session_path, kind="conversation_history") if session_path else ""
     for head, tail in _TRUNCATION_BUDGETS[:-1]:
         for i in msg_indices:
             if total <= target_tokens:
                 return out, len(truncated)
-            candidate = _truncate_with_budget(msg_orig[i], head, tail, "", pointer=msg_ptr)
+            orig = msg_orig[i]
+            parts = msg_parts.get(i)
+            if parts is None:
+                parts = msg_parts[i] = _prepare_truncation_parts(orig)
+            err, core, existing_pointer = parts
+            candidate = _format_truncated(orig, err, core, existing_pointer, head, tail, "", pointer=msg_ptr)
             current = str(out[i].get("content") or "")
-            if len(candidate) < len(current) and estimate_text(candidate) < estimate_text(current):
-                updated = {**out[i], "content": candidate}
-                new_cost = _estimate_message(updated)
-                total += new_cost - msg_costs[i]
-                msg_costs[i] = new_cost
-                out[i] = updated
-                truncated.add(i)
+            if len(candidate) < len(current):
+                total = _try_apply_truncation(
+                    out, i, current, candidate, total, msg_quarters, msg_costs, cur_body_q, cur_est, truncated,
+                )
     return out, len(truncated)
 
 

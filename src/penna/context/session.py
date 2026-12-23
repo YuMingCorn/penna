@@ -236,12 +236,9 @@ def _heal_trailing_line(path: Path, warnings: list[str]) -> int | None:
 
 def _stream_records(path: Path, warnings: list[str],
                     only_prefixes: tuple[bytes, ...] | None) -> Iterator[dict[str, Any]]:
-    keep = _heal_trailing_line(path, warnings)
-    if keep == 0:
-        return
-    name = path.name
-    bytes_read = 0
-    with path.open("rb") as f:
+    def _iter_open(f: Iterator[bytes], keep: int | None) -> Iterator[dict[str, object]]:
+        name = path.name
+        bytes_read = 0
         for n, line in enumerate(f, 1):
             if keep is not None:
                 if bytes_read >= keep:
@@ -258,6 +255,22 @@ def _stream_records(path: Path, warnings: list[str],
                 continue
             if isinstance(rec, dict):
                 yield rec
+
+    with path.open("rb") as f:
+        f.seek(0, os.SEEK_END)
+        size = f.tell()
+        if size == 0:
+            return
+        f.seek(size - 1)
+        if f.read(1) == b"\n":
+            f.seek(0)
+            yield from _iter_open(f, None)
+            return
+    keep = _heal_trailing_line(path, warnings)
+    if keep == 0:
+        return
+    with path.open("rb") as f:
+        yield from _iter_open(f, keep)
 
 
 def _read_records(path: Path, warnings: list[str],
@@ -411,16 +424,21 @@ def _extract_user_text(message: dict[str, Any]) -> str:
 
 
 def _unanswered(messages: list[dict[str, Any]]) -> list[tuple[str, str]]:
-    open_calls: list[tuple[str, str]] = []
+    open_calls: list[tuple[str, str] | None] = []
+    by_id: dict[object, list[int]] = {}
     for m in messages:
-        if m.get("role") == "assistant":
-            open_calls += [(tc["id"], str((tc.get("function") or {}).get("name") or "")) for tc in m.get("tool_calls") or []]
-        elif m.get("role") == "tool":
-            newest_first = reversed(range(len(open_calls)))
-            answered = next((i for i in newest_first if open_calls[i][0] == m.get("tool_call_id")), None)
-            if answered is not None:
-                del open_calls[answered]
-    return open_calls
+        role = m.get("role")
+        if role == "assistant":
+            for tc in m.get("tool_calls") or []:
+                tc_id = tc["id"]
+                idx = len(open_calls)
+                open_calls.append((tc_id, str((tc.get("function") or {}).get("name") or "")))
+                by_id.setdefault(tc_id, []).append(idx)
+        elif role == "tool":
+            stack = by_id.get(m.get("tool_call_id"))
+            if stack:
+                open_calls[stack.pop()] = None
+    return [c for c in open_calls if c is not None]
 
 
 def _resolve_session_path(workdir: Path | str, session_id: str, *, workspace_key: str | None = None) -> Path:
