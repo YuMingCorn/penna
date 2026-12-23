@@ -22,6 +22,7 @@ import io
 import json
 import math
 import platform
+import shutil
 import statistics
 import subprocess
 import sys
@@ -30,7 +31,7 @@ import tempfile
 import threading
 import time
 from collections import Counter, defaultdict
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
@@ -52,6 +53,7 @@ from benchmarks.runners import (  # noqa: E402
     BenchmarkRunner,
     PennaRunner,
     RunMetrics,
+    _evaluate_strict,
     build_runner,
     parse_mcode_telemetry,
     parse_penna_telemetry,
@@ -143,6 +145,30 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _parse_run_metrics_dict(
+    raw: object,
+    *,
+    expected_harness: str | None = None,
+    expected_task_id: str | None = None,
+) -> RunMetrics | None:
+    """Validate and convert a JSON dict into RunMetrics, returning None on schema mismatch."""
+    if not isinstance(raw, dict):
+        return None
+    if not _REQUIRED_RUN_METRICS_KEYS.issubset(raw.keys()):
+        return None
+    if expected_harness is not None and raw.get("harness") != expected_harness:
+        return None
+    if expected_task_id is not None and raw.get("task_id") != expected_task_id:
+        return None
+    if not isinstance(raw.get("passed"), bool) or not isinstance(raw.get("sampling_params"), dict):
+        return None
+    filtered = {k: v for k, v in raw.items() if k in _RUN_METRICS_FIELDS}
+    try:
+        return RunMetrics(**filtered)
+    except (TypeError, ValueError):
+        return None
+
+
 def _load_completed_task(
     per_task_path: Path,
     *,
@@ -156,19 +182,177 @@ def _load_completed_task(
         raw = json.loads(per_task_path.read_text(encoding="utf-8"))
     except (OSError, ValueError, TypeError):
         return None
+    return _parse_run_metrics_dict(
+        raw,
+        expected_harness=expected_harness,
+        expected_task_id=expected_task_id,
+    )
+
+
+def _normalize_sampling_params(raw: object) -> dict[str, object]:
+    """Strip None values from a sampling_params mapping for fairness comparison."""
     if not isinstance(raw, dict):
-        return None
-    if not _REQUIRED_RUN_METRICS_KEYS.issubset(raw.keys()):
-        return None
-    if raw.get("harness") != expected_harness or raw.get("task_id") != expected_task_id:
-        return None
-    if not isinstance(raw.get("passed"), bool) or not isinstance(raw.get("sampling_params"), dict):
-        return None
-    filtered = {k: v for k, v in raw.items() if k in _RUN_METRICS_FIELDS}
+        return {}
+    return {str(k): v for k, v in raw.items() if v is not None}
+
+
+def _json_values_equal(left: object, right: object) -> bool:
+    """Compare JSON-like values strictly on bool vs number while treating int/float numerically."""
+    if isinstance(left, bool) or isinstance(right, bool):
+        return isinstance(left, bool) and isinstance(right, bool) and left is right
+    if isinstance(left, (int, float)) and isinstance(right, (int, float)):
+        return float(left) == float(right)
+    if isinstance(left, dict) and isinstance(right, dict):
+        if set(left.keys()) != set(right.keys()):
+            return False
+        return all(_json_values_equal(left[k], right[k]) for k in left)
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(
+            _json_values_equal(a, b) for a, b in zip(left, right)
+        )
+    return left == right
+
+
+def _resolve_reuse_config(
+    *,
+    raw_reuse_harnesses: str,
+    raw_reuse_axes: str,
+    harnesses: list[str],
+    tasks: list[TaskSpec],
+    valid_axes: tuple[str, ...],
+) -> tuple[list[str], list[str]]:
+    """Resolve and validate --reuse-harnesses and --reuse-axes against the active run."""
+    if raw_reuse_harnesses:
+        reuse_harnesses = [h.strip().lower() for h in raw_reuse_harnesses.split(",") if h.strip()]
+    else:
+        reuse_harnesses = [h for h in harnesses if h != "penna"]
+    if not reuse_harnesses:
+        raise ValueError(
+            "--reuse-harnesses resolved to an empty list; specify harnesses to reuse explicitly"
+        )
+    not_in_run = [h for h in reuse_harnesses if h not in harnesses]
+    if not_in_run:
+        raise ValueError(
+            f"--reuse-harnesses contains harness(es) not in --harnesses ({harnesses}): {not_in_run}"
+        )
+    # Deduplicate preserving order
+    reuse_harnesses = list(dict.fromkeys(reuse_harnesses))
+
+    if raw_reuse_axes:
+        reuse_axes = [a.strip().lower() for a in raw_reuse_axes.split(",") if a.strip()]
+        if not reuse_axes:
+            raise ValueError("--reuse-axes must specify at least one axis")
+        unknown_axes = sorted(set(reuse_axes) - set(valid_axes))
+        if unknown_axes:
+            raise ValueError(f"Unknown --reuse-axes: {unknown_axes} (valid: {valid_axes})")
+        reuse_axes = list(dict.fromkeys(reuse_axes))
+    else:
+        reuse_axes = sorted({t.axis for t in tasks if t.axis})
+
+    return reuse_harnesses, reuse_axes
+
+
+def _verify_reuse_fairness(
+    prev_meta: dict[str, object],
+    *,
+    model: str,
+    sampling_params: dict[str, object],
+    timeout_s: float,
+    web_disabled: bool,
+) -> list[str]:
+    """Fail-closed fairness verification comparing source run_meta.json against active config."""
+    mismatches: list[str] = []
+
+    prev_model = prev_meta.get("model")
+    if prev_model != model:
+        mismatches.append(f"model: prev={prev_model!r} != current={model!r}")
+
+    prev_sampling = _normalize_sampling_params(prev_meta.get("sampling_params"))
+    cur_sampling = _normalize_sampling_params(sampling_params)
+    if not _json_values_equal(prev_sampling, cur_sampling):
+        mismatches.append(
+            f"sampling_params: prev={json.dumps(prev_sampling, sort_keys=True)} "
+            f"!= current={json.dumps(cur_sampling, sort_keys=True)}"
+        )
+
+    prev_timeout = prev_meta.get("timeout_s")
+    if isinstance(prev_timeout, bool) or not isinstance(prev_timeout, (int, float)):
+        mismatches.append(f"timeout_s: prev={prev_timeout!r} != current={timeout_s!r}")
+    elif float(prev_timeout) != float(timeout_s):
+        mismatches.append(f"timeout_s: prev={float(prev_timeout)!r} != current={float(timeout_s)!r}")
+
+    prev_web = prev_meta.get("web_disabled")
+    if prev_web is not web_disabled:
+        mismatches.append(f"web_disabled: prev={prev_web!r} != current={web_disabled!r}")
+
+    return mismatches
+
+
+def _load_reuse_records(
+    reuse_dir: Path,
+    *,
+    model: str,
+    sampling_params: dict[str, object],
+    timeout_s: float,
+    web_disabled: bool,
+    reuse_harnesses: list[str],
+    reuse_axes: list[str],
+    tasks: list[TaskSpec],
+) -> tuple[list[RunMetrics], list[str]]:
+    """Validate fairness metadata and load matching RunMetrics from a prior results directory."""
+    src_dir = reuse_dir.resolve()
+    meta_path = src_dir / "run_meta.json"
+    results_path = src_dir / "results.json"
+    if not meta_path.is_file():
+        return [], [f"missing run_meta.json in --reuse-from directory: {src_dir}"]
+    if not results_path.is_file():
+        return [], [f"missing results.json in --reuse-from directory: {src_dir}"]
+
     try:
-        return RunMetrics(**filtered)
-    except (TypeError, ValueError):
-        return None
+        prev_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return [], [f"invalid run_meta.json in {src_dir}: {exc}"]
+    if not isinstance(prev_meta, dict):
+        return [], [f"run_meta.json in {src_dir} must be a JSON object"]
+
+    mismatches = _verify_reuse_fairness(
+        prev_meta,
+        model=model,
+        sampling_params=sampling_params,
+        timeout_s=timeout_s,
+        web_disabled=web_disabled,
+    )
+    if mismatches:
+        return [], mismatches
+
+    try:
+        raw_rows = json.loads(results_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return [], [f"invalid results.json in {src_dir}: {exc}"]
+    if not isinstance(raw_rows, list):
+        return [], [f"results.json in {src_dir} must be a JSON list"]
+
+    reuse_harness_set = set(reuse_harnesses)
+    reuse_axis_set = set(reuse_axes)
+    task_axis_by_id = {t.id: t.axis for t in tasks}
+
+    imported: list[RunMetrics] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    for row in raw_rows:
+        rec = _parse_run_metrics_dict(row)
+        if rec is None:
+            continue
+        if rec.harness not in reuse_harness_set:
+            continue
+        axis = task_axis_by_id.get(rec.task_id)
+        if axis is None or axis not in reuse_axis_set:
+            continue
+        pair = (rec.harness, rec.task_id)
+        if pair in seen_pairs:
+            continue
+        seen_pairs.add(pair)
+        imported.append(rec)
+    return imported, []
 
 
 def _validate_safe_rel_path(raw_name: str) -> str:
@@ -811,6 +995,18 @@ def _summarize_harness(records: list[RunMetrics]) -> dict[str, Any]:
     turns_list = [r.turns for r in records]
     kv_denom = prompt_toks if prompt_toks >= cached_toks else (prompt_toks + cached_toks)
     kv_pct = (100.0 * cached_toks / kv_denom) if kv_denom > 0 else 0.0
+    uncached_prompt_toks = max(0, prompt_toks - cached_toks)
+    t1_prompt_toks = 0
+    t1_cached_toks = 0
+    for r in records:
+        if r.turn1_prompt_tokens > 0:
+            t1_prompt_toks += r.turn1_prompt_tokens
+            t1_cached_toks += r.turn1_cached_tokens
+        elif r.turns == 1 and r.prompt_tokens > 0:
+            t1_prompt_toks += r.prompt_tokens
+            t1_cached_toks += r.cached_tokens
+    t1_kv_denom = t1_prompt_toks if t1_prompt_toks >= t1_cached_toks else (t1_prompt_toks + t1_cached_toks)
+    t1_kv_pct = (100.0 * t1_cached_toks / t1_kv_denom) if t1_kv_denom > 0 else 0.0
     pass_rate_pct = round(100.0 * passed / total, 2) if total > 0 else 0.0
     tokens_per_solved = round(total_toks / passed, 1) if passed > 0 else None
 
@@ -821,10 +1017,14 @@ def _summarize_harness(records: list[RunMetrics]) -> dict[str, Any]:
         "pass_rate_pct": pass_rate_pct,
         "prompt_tokens": prompt_toks,
         "cached_tokens": cached_toks,
+        "uncached_prompt_tokens": uncached_prompt_toks,
         "completion_tokens": comp_toks,
         "total_tokens": total_toks,
         "tokens_per_solved_task": tokens_per_solved,
         "kv_cache_hit_pct": round(kv_pct, 2),
+        "turn1_prompt_tokens": t1_prompt_toks,
+        "turn1_cached_tokens": t1_cached_toks,
+        "turn1_kv_cache_hit_pct": round(t1_kv_pct, 2),
         "mean_turns": round(statistics.mean(turns_list), 2) if turns_list else 0.0,
         "tool_calls": tool_calls,
         "tool_errors": tool_errors,
@@ -953,11 +1153,22 @@ def render_scorecard(
         f"- **web_disabled**: `{web_disabled}`",
         f"- **Harnesses**: `{', '.join(harnesses)}`",
         f"- **Skipped Datasets**: {skipped_str}",
+    ])
+    reused = meta.get("reused_from")
+    if isinstance(reused, dict):
+        r_harnesses = ", ".join(str(h) for h in (reused.get("harnesses") or []))
+        r_axes = ", ".join(str(a) for a in (reused.get("axes") or []))
+        r_count = int(reused.get("imported_count") or 0)
+        r_src = str(reused.get("source_dir") or "")
+        lines.append(
+            f"- **Reused From**: `{r_src}` (harnesses: `{r_harnesses}`; axes: `{r_axes}`; imported: `{r_count}`)"
+        )
+    lines.extend([
         "",
         "## Head-to-Head Summary",
         "",
-        "| Harness | Pass@1 | Passed | Harness Lift (Δpp) | Prompt Tok | KV Hit % | Comp Tok | Tokens/Solved | Turns | Tool Calls | Tool Err | Mean Lat (s) | Timeouts/Aborts |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Harness | Pass@1 | Passed | Harness Lift (Δpp) | Prompt Tok | Uncached Tok | KV Hit % | T1 KV % | Comp Tok | Tokens/Solved | Turns | Tool Calls | Tool Err | Mean Lat (s) | Timeouts/Aborts |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ])
 
     first_baseline = summary["first_baseline"]
@@ -970,10 +1181,11 @@ def render_scorecard(
             lift_cell = f"{lift_val:+.1f}pp" if lift_val is not None else "N/A"
         tps = s["tokens_per_solved_task"]
         tps_cell = f"{tps:,.1f}" if tps is not None else "N/A"
+        t1_kv_cell = f"{s['turn1_kv_cache_hit_pct']:.1f}%" if s["turn1_prompt_tokens"] > 0 else "N/A"
         lines.append(
             f"| `{h}` | **{s['pass_rate']}** | {s['passed']}/{s['total']} | {lift_cell} | "
-            f"{s['prompt_tokens']:,} | {s['kv_cache_hit_pct']:.1f}% | "
-            f"{s['completion_tokens']:,} | {tps_cell} | {s['mean_turns']:.2f} | "
+            f"{s['prompt_tokens']:,} | {s['uncached_prompt_tokens']:,} | {s['kv_cache_hit_pct']:.1f}% | "
+            f"{t1_kv_cell} | {s['completion_tokens']:,} | {tps_cell} | {s['mean_turns']:.2f} | "
             f"{s['tool_calls']} | {s['tool_errors']} ({s['tool_error_rate']}) | "
             f"{s['mean_latency_s']:.1f} | {s['timeouts']}/{s['loop_aborts']} |"
         )
@@ -1042,6 +1254,17 @@ def render_scorecard(
                 )
         lines.append(f"| `{t.id}` | `{t.axis}` | `{t.source_dataset}` | " + " | ".join(cells) + " |")
 
+    # Bounded Tool Error Samples (visible even when include_raw=False or task passed)
+    tool_err_records = [r for r in results if r.tool_error_samples]
+    if tool_err_records:
+        lines.extend(["", "## Tool Error Samples", ""])
+        for r in tool_err_records:
+            verdict = "PASS" if r.passed else "FAIL"
+            lines.append(f"- `{r.harness}` / `{r.task_id}` ({verdict}, {r.tool_errors} err):")
+            for sample in r.tool_error_samples:
+                clean_sample = sample.replace("`", "'")
+                lines.append(f"  - `{clean_sample}`")
+
     # Raw Failure Diagnostics (Zero-Trust: never hide failure evidence)
     failed_records = [r for r in results if not r.passed]
     lines.extend(["", "## Failure Diagnostics (Verbatim)", ""])
@@ -1053,6 +1276,9 @@ def render_scorecard(
             lines.append(f"- **Reason**: `{r.grade_reason}`")
             lines.append(f"- **Exit Code**: `{r.rc}` | **Timed Out**: `{r.timed_out}` | **Stop Reason**: `{r.stop_reason}` | **Elapsed**: `{r.elapsed_s:.2f}s`")
             lines.append(f"- **Raw Events**: `{r.raw_events_path}`")
+            if r.tool_error_samples:
+                joined = "; ".join(s.replace("`", "'") for s in r.tool_error_samples)
+                lines.append(f"- **Tool Error Samples**: `{joined}`")
             if r.stderr_tail.strip():
                 tail_clean = r.stderr_tail.strip().replace("```", "'''")[-400:]
                 lines.append(f"- **Stderr Tail**:\n```text\n{tail_clean}\n```")
@@ -1167,6 +1393,175 @@ def rebuild_report(results_dir: Path) -> int:
     return 0
 
 
+def _make_stub_task(task_id: str, axis: str = "", source_dataset: str = "") -> TaskSpec:
+    def _noop_prepare(sb: Path) -> None:
+        return None
+
+    def _noop_grade(sb: Path, text: str, evs: list[dict[str, Any]]) -> GradeResult:
+        return GradeResult(False, "stub")
+
+    return TaskSpec(
+        id=task_id,
+        axis=axis,
+        source_dataset=source_dataset,
+        prompt="",
+        prepare_sandbox=_noop_prepare,
+        grade=_noop_grade,
+    )
+
+
+def regrade_results(results_dir: Path) -> int:
+    """Re-grade saved results.json offline with zero LLM calls and preserve strict failure invariants."""
+    out_dir = results_dir.resolve()
+    meta_path = out_dir / "run_meta.json"
+    results_path = out_dir / "results.json"
+    if not meta_path.is_file():
+        print(f"Error: run_meta.json not found in {out_dir}", file=sys.stderr)
+        return 1
+    if not results_path.is_file():
+        print(f"Error: results.json not found in {out_dir}", file=sys.stderr)
+        return 1
+
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        print(f"Error: failed to read {meta_path}: {exc}", file=sys.stderr)
+        return 1
+    if not isinstance(meta, dict):
+        print(f"Error: invalid run_meta.json format in {out_dir}", file=sys.stderr)
+        return 1
+
+    try:
+        raw_rows = json.loads(results_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        print(f"Error: failed to read {results_path}: {exc}", file=sys.stderr)
+        return 1
+    if not isinstance(raw_rows, list):
+        print(f"Error: invalid results.json format in {out_dir}", file=sys.stderr)
+        return 1
+
+    records: list[RunMetrics] = []
+    for idx, row in enumerate(raw_rows):
+        rec = _parse_run_metrics_dict(row)
+        if rec is None:
+            print(f"Error: invalid RunMetrics record at results.json[{idx}]", file=sys.stderr)
+            return 1
+        records.append(rec)
+
+    track = str(meta.get("track") or "workspace")
+    tier_raw = meta.get("tier")
+    tier = int(tier_raw) if isinstance(tier_raw, (int, float)) and not isinstance(tier_raw, bool) else 1
+    profile = str(meta.get("profile") or "quick")
+    timeout_raw = meta.get("timeout_s")
+    timeout_s = (
+        float(timeout_raw)
+        if isinstance(timeout_raw, (int, float)) and not isinstance(timeout_raw, bool)
+        else 300.0
+    )
+
+    loaded_tasks, _, _ = _load_track_tasks(track=track, tier=tier, profile=profile)
+    tasks_by_id = {t.id: t for t in loaded_tasks}
+
+    updated_results: list[RunMetrics] = []
+    gained: list[tuple[str, str, str, str]] = []
+    lost: list[tuple[str, str, str, str]] = []
+    skipped_missing = 0
+    unchanged = 0
+    raw_dir = out_dir / "raw"
+
+    for rec in records:
+        task = tasks_by_id.get(rec.task_id)
+        if task is None:
+            skipped_missing += 1
+            updated_results.append(rec)
+            continue
+
+        existing_harness_error = ""
+        if isinstance(rec.grade_details, dict) and rec.grade_details.get("harness_error"):
+            existing_harness_error = str(rec.grade_details["harness_error"])
+        elif rec.grade_reason.startswith("harness_error: "):
+            existing_harness_error = rec.grade_reason.removeprefix("harness_error: ").strip()
+        elif rec.grade_reason.startswith("runner_exception: "):
+            existing_harness_error = rec.grade_reason
+
+        with tempfile.TemporaryDirectory(prefix=f"regrade_{rec.task_id}_") as td:
+            sandbox = Path(td)
+            task.prepare_sandbox(sandbox)
+            if rec.deliverable_path:
+                try:
+                    safe_rel = _validate_safe_rel_path(rec.deliverable_path)
+                    candidate = (out_dir / safe_rel).resolve()
+                    candidate.relative_to(out_dir)
+                except ValueError:
+                    candidate = None
+                if candidate is not None and candidate.is_file() and not candidate.is_symlink():
+                    (sandbox / "solution.py").write_bytes(candidate.read_bytes())
+
+            grade = _evaluate_strict(
+                task,
+                sandbox,
+                final_text=rec.final_text,
+                tool_trace=[],
+                rc=rec.rc,
+                timed_out=rec.timed_out,
+                timeout_s=timeout_s,
+                harness_error=existing_harness_error,
+            )
+
+        updated = replace(
+            rec,
+            passed=grade.passed,
+            grade_reason=grade.reason,
+            grade_details=grade.details,
+        )
+        updated_results.append(updated)
+
+        if raw_dir.is_dir():
+            per_task_path = raw_dir / f"{rec.harness}__{rec.task_id}.json"
+            if per_task_path.is_file():
+                _atomic_write_text(
+                    per_task_path,
+                    json.dumps(updated.to_dict(), indent=2, ensure_ascii=False) + "\n",
+                )
+
+        if (not rec.passed) and updated.passed:
+            gained.append((rec.harness, rec.task_id, rec.grade_reason, updated.grade_reason))
+        elif rec.passed and (not updated.passed):
+            lost.append((rec.harness, rec.task_id, rec.grade_reason, updated.grade_reason))
+        else:
+            unchanged += 1
+
+    harnesses = [str(h) for h in (meta.get("harnesses") or [])]
+    if not harnesses:
+        harnesses = list(dict.fromkeys(r.harness for r in updated_results))
+    meta_task_ids = [str(tid) for tid in (meta.get("task_ids") or [])]
+    if not meta_task_ids:
+        meta_task_ids = list(dict.fromkeys(r.task_id for r in updated_results))
+
+    task_meta_map: dict[str, tuple[str, str]] = {}
+    for r in updated_results:
+        if r.task_id not in task_meta_map:
+            task_meta_map[r.task_id] = (r.axis, r.source_dataset)
+
+    report_tasks = [
+        tasks_by_id.get(tid) or _make_stub_task(tid, *task_meta_map.get(tid, ("", "")))
+        for tid in meta_task_ids
+    ]
+
+    print(
+        f"[regrade] Regraded {len(records) - skipped_missing}/{len(records)} record(s) "
+        f"(skipped_unloaded={skipped_missing}, unchanged={unchanged})"
+    )
+    print(f"[regrade] Flips: old=False->new=True: {len(gained)}, old=True->new=False: {len(lost)}")
+    for harness, tid, old_reason, new_reason in gained:
+        print(f"  + [{harness}] {tid}: {old_reason} -> {new_reason}")
+    for harness, tid, old_reason, new_reason in lost:
+        print(f"  - [{harness}] {tid}: {old_reason} -> {new_reason}")
+
+    _write_reports(out_dir, meta=meta, tasks=report_tasks, harnesses=harnesses, results=updated_results)
+    return 0
+
+
 def _run_single_task(
     runner: BenchmarkRunner,
     task: TaskSpec,
@@ -1230,16 +1625,62 @@ def run_live(
     harnesses: list[str],
     *,
     skipped_datasets: list[dict[str, Any]] | None = None,
+    valid_axes: tuple[str, ...] = ALL_VALID_AXES,
 ) -> int:
     workers = int(getattr(args, "workers", 1))
     resume = bool(getattr(args, "resume", False))
     skip_preflight = bool(getattr(args, "skip_preflight", False))
+    raw_reuse_from = str(getattr(args, "reuse_from", "") or "")
+    raw_reuse_harnesses = str(getattr(args, "reuse_harnesses", "") or "")
+    raw_reuse_axes = str(getattr(args, "reuse_axes", "") or "")
     if workers < 1:
         print(f"Error: --workers must be >= 1 (got {workers})", file=sys.stderr)
         return 2
     if resume and not args.results_dir:
         print("Error: --resume requires --results-dir", file=sys.stderr)
         return 2
+    if (raw_reuse_harnesses or raw_reuse_axes) and not raw_reuse_from:
+        print("Error: --reuse-harnesses and --reuse-axes require --reuse-from", file=sys.stderr)
+        return 2
+
+    sampling_params = _build_sampling_params(args)
+
+    reuse_dir: Path | None = None
+    reuse_harnesses: list[str] = []
+    reuse_axes: list[str] = []
+    reused_records: list[RunMetrics] = []
+    if raw_reuse_from:
+        reuse_dir = Path(raw_reuse_from).resolve()
+        try:
+            reuse_harnesses, reuse_axes = _resolve_reuse_config(
+                raw_reuse_harnesses=raw_reuse_harnesses,
+                raw_reuse_axes=raw_reuse_axes,
+                harnesses=harnesses,
+                tasks=tasks,
+                valid_axes=valid_axes,
+            )
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+
+        reused_records, reuse_errors = _load_reuse_records(
+            reuse_dir,
+            model=args.model,
+            sampling_params=sampling_params,
+            timeout_s=args.timeout,
+            web_disabled=True,
+            reuse_harnesses=reuse_harnesses,
+            reuse_axes=reuse_axes,
+            tasks=tasks,
+        )
+        if reuse_errors:
+            print(
+                f"Error: --reuse-from fairness verification failed for {reuse_dir}:",
+                file=sys.stderr,
+            )
+            for err in reuse_errors:
+                print(f"  - {err}", file=sys.stderr)
+            return 2
 
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     out_dir = Path(args.results_dir) if args.results_dir else (RESULTS_ROOT / ts)
@@ -1258,6 +1699,44 @@ def run_live(
                 if loaded is not None:
                     results_by_pair[(h, task.id)] = loaded
 
+    imported_count = 0
+    if reuse_dir is not None and reused_records:
+        out_dir_resolved = out_dir.resolve()
+        for rec in reused_records:
+            pair = (rec.harness, rec.task_id)
+            if pair in results_by_pair:
+                continue
+            results_by_pair[pair] = rec
+            imported_count += 1
+            if rec.deliverable_path and reuse_dir != out_dir_resolved:
+                try:
+                    safe_rel = _validate_safe_rel_path(rec.deliverable_path)
+                    src_deliv = (reuse_dir / safe_rel).resolve()
+                    src_deliv.relative_to(reuse_dir)
+                    dst_deliv = (out_dir_resolved / safe_rel).resolve()
+                    dst_deliv.relative_to(out_dir_resolved)
+                except ValueError:
+                    src_deliv = None
+                    dst_deliv = None
+                if (
+                    src_deliv is not None
+                    and dst_deliv is not None
+                    and src_deliv.is_file()
+                    and not src_deliv.is_symlink()
+                ):
+                    dst_deliv.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src_deliv, dst_deliv)
+            _atomic_write_text(
+                raw_dir / f"{rec.harness}__{rec.task_id}.json",
+                json.dumps(rec.to_dict(), indent=2, ensure_ascii=False) + "\n",
+            )
+    if reuse_dir is not None:
+        print(
+            f"[reuse] Imported {imported_count} record(s) from {reuse_dir} "
+            f"(harnesses={reuse_harnesses}, axes={reuse_axes})",
+            flush=True,
+        )
+
     pending_pairs = [(h, t) for h in harnesses for t in tasks if (h, t.id) not in results_by_pair]
     if pending_pairs and not skip_preflight:
         ok, diag = probe_endpoint(args.base_url, args.model, args.api_key)
@@ -1265,9 +1744,9 @@ def run_live(
             print(f"Error: endpoint preflight failed: {diag}", file=sys.stderr)
             return 1
         print(f"[preflight] OK: {diag}", flush=True)
-    elif resume and not pending_pairs:
+    elif (resume or reuse_dir is not None) and not pending_pairs:
         print(
-            f"[resume] All {len(results_by_pair)}/{len(harnesses) * len(tasks)} task(s) already completed; "
+            f"[reuse/resume] All {len(results_by_pair)}/{len(harnesses) * len(tasks)} task(s) already populated; "
             "rebuilding reports without endpoint calls.",
             flush=True,
         )
@@ -1282,8 +1761,7 @@ def run_live(
         except (OSError, ValueError):
             pass
 
-    sampling_params = _build_sampling_params(args)
-    meta = {
+    meta: dict[str, Any] = {
         "timestamp_utc": existing_ts,
         "git_sha": _git_head_sha(),
         "track": args.track,
@@ -1305,6 +1783,13 @@ def run_live(
         "mcode_max_steps": args.mcode_max_steps,
         "task_ids": [t.id for t in tasks],
     }
+    if reuse_dir is not None:
+        meta["reused_from"] = {
+            "source_dir": str(reuse_dir),
+            "harnesses": reuse_harnesses,
+            "axes": reuse_axes,
+            "imported_count": imported_count,
+        }
     _atomic_write_text(meta_path, json.dumps(meta, indent=2, ensure_ascii=False) + "\n")
 
     harnesses_needing_run = [h for h in harnesses if any((h, t.id) not in results_by_pair for t in tasks)]
@@ -1432,6 +1917,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--results-dir", default="", help="Override output results directory")
     p.add_argument("--dry-run", action="store_true", help="Verify tasks, sandboxes, fairness invariants, and graders offline (no live LLM calls)")
     p.add_argument("--rebuild-report", default="", help="Rebuild results.json, summary.json, scorecard.md, and chart.svg from an existing results directory")
+    p.add_argument("--regrade", default="", help="Re-grade saved results.json offline with zero LLM calls and rewrite reports")
+    p.add_argument("--reuse-from", default="", help="Reuse baseline results from a prior benchmark directory after strict fairness checks")
+    p.add_argument("--reuse-harnesses", default="", help="Comma-separated harnesses to import from --reuse-from (default: all --harnesses except penna)")
+    p.add_argument("--reuse-axes", default="", help="Optional comma-separated axes to restrict reuse to (default: all axes in current run)")
     p.add_argument("--pack", default="", help="Pack a results directory into a portable .tar.gz bundle with SHA-256 manifest")
     p.add_argument("--bundle-out", default="", help="Optional output archive path for --pack (default: <results_dir>.tar.gz)")
     p.add_argument("--include-raw", action="store_true", help="Include raw/ per-task artifacts when packing a bundle")
@@ -1468,6 +1957,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.rebuild_report:
         return rebuild_report(Path(args.rebuild_report))
+
+    if args.regrade:
+        return regrade_results(Path(args.regrade))
 
     if args.workers < 1:
         print(f"Error: --workers must be >= 1 (got {args.workers})", file=sys.stderr)
@@ -1513,7 +2005,13 @@ def main(argv: list[str] | None = None) -> int:
             profile=args.profile if args.track in ("aa", "all") else None,
             skipped_datasets=skipped_datasets,
         )
-    return run_live(args, tasks, harnesses, skipped_datasets=skipped_datasets)
+    return run_live(
+        args,
+        tasks,
+        harnesses,
+        skipped_datasets=skipped_datasets,
+        valid_axes=valid_axes,
+    )
 
 
 if __name__ == "__main__":

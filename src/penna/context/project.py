@@ -842,7 +842,9 @@ class ProjectContext:
             safe_stores = tuple(s for s in self.memory_stores if is_safe_memory_root(s, self.workdir))
             if safe_stores:
                 effective_ro = self.memory_read_only if memory_read_only is None else bool(memory_read_only)
-                out.append(Block("記憶", memory_prompt_section(safe_stores, verify_hashes=True, read_only=effective_ro)))
+                mem_section = memory_prompt_section(safe_stores, verify_hashes=True, read_only=effective_ro)
+                if mem_section:
+                    out.append(Block("記憶", mem_section))
         return out
 
     def instruction_sizes(self) -> list[tuple[str, str]]:

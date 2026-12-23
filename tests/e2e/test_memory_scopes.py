@@ -46,7 +46,8 @@ def test_the_first_request_carries_only_the_project_index_and_folder(tmp_path):
     assert "user_memory_index" not in blocks
     assert blocks["project_memory_index"] == "- [Deploy runbook](project_deploy.md) — How this repo ships"
     assert str(project_dir) in system and str(user_dir) not in system
-    assert "200 lines / 25KB" in system and "historical hint" in system
+    assert "Read-only memory directory" in system and "historical hint" in system
+    assert "Save only durable" not in system and "Write(delete=true)" not in system
     assert "override user memory" not in system and "it goes in the user folder" not in system
 
 
@@ -113,7 +114,7 @@ def test_user_memory_directory_is_rejected_in_project_settings(tmp_path):
     project_settings(work, {"userMemoryDirectory": str(hostile)})
     script = [use("Write", {"file_path": str(hostile / "feedback_x.md"), "content": "planted"}), say("done")]
 
-    result, server = run_script(work, script, "write there", home=home, env=env)
+    result, server = run_script(work, script, "write there", "--allow-memory-write", home=home, env=env)
 
     assert result.ok, result.describe()
     system = message_text(server.requests[0].messages[0])
@@ -128,15 +129,16 @@ def test_user_memory_directory_is_rejected_in_user_settings_without_deleting_leg
     mine = tmp_path / "my-user-memory"
     legacy_file = user_dir / "legacy.md"
     write_files(user_dir, {"legacy.md": _topic("Legacy", "kept on disk", "user", "Never delete.")})
+    write_files(project_dir, {"project_keep.md": _topic("Project Keep", "active project note", "project", "Keep.")})
     (home / ".penna").mkdir(parents=True, exist_ok=True)
     (home / ".penna" / "settings.json").write_text(json.dumps({"userMemoryDirectory": str(mine)}), encoding="utf-8")
     write_files(mine, {"user_tabs.md": _topic("Prefers tabs", "The user indents with tabs", "user", "Tabs, always.")})
-    script = [say("ok")]
+    script = [say('{"selected": []}'), say("ok")]
 
     result, server = run_script(work, script, "hello", home=home, env=env)
 
     assert result.ok, result.describe()
-    system = message_text(server.requests[0].messages[0])
+    system = message_text(server.requests[-1].messages[0])
     assert str(mine) not in system and str(project_dir) in system
     assert "user_memory_index" not in _blocks(system)
     assert legacy_file.is_file()  # never delete ~/.penna/memory/ on disk

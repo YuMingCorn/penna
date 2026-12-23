@@ -530,11 +530,14 @@ async def test_agent_scope_prompt_executor_aclose_and_subagent_worktree(tmp_path
         assert scope.remote_repo_root == info.git_root
         assert scope.remote_platform == (info.platform or "linux")
 
-        # System prompt includes remote URI, workdir, and platform
+        # System prompt stays machine-static; remote URI and workdir move into <system-reminder>
         prompt = agent.system_prompt()
-        assert f"Remote target: {ws.canonical_uri}" in prompt
-        assert f"Working directory: {info.cwd}" in prompt
         assert f"Platform: {info.platform or 'linux'}" in prompt
+        assert "Remote target:" not in prompt
+        assert "Working directory:" not in prompt
+        reminder = agent.take_system_reminder()
+        assert f"Remote target: {ws.canonical_uri}" in reminder
+        assert f"Working directory: {info.cwd}" in reminder
 
         # StreamingToolExecutor wires remote + remote_mtimes and routes through remote handler
         executor = StreamingToolExecutor(agent.scope.tools, agent, agent.services.hooks)

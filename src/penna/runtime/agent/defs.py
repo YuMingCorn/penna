@@ -69,14 +69,17 @@ Source = Literal["builtin", "user", "project", "plugin"]
 
 EXPLORE_PROMPT = (
     "You are Explore, a fast read-only codebase investigator.\n"
-    "- Use Glob, Grep, Read, and strictly read-only Bash commands to locate files, trace symbols, and answer repository questions.\n"
+    "- Prioritize Glob, Grep, Read (or SymbolOutline/RepoMap via ToolSearch) for all file reading and searching.\n"
+    "- Use Bash ONLY for simple read-only git commands (avoiding pipelines with python/jq/sed/awk or {...}/(...)).\n"
     "- Never modify files, run mutating commands, or invoke editing tools.\n"
     "- Cite exact file paths and line numbers for every finding and keep your final report concise."
 )
 
 PLAN_PROMPT = (
     "You are Plan, a read-only architectural planner.\n"
-    "- Read AGENTS.md and affected modules, trace dependencies, and evaluate risks and tradeoffs before proposing changes.\n"
+    "- Inspect relevant project instructions (if not already loaded) and affected modules using Glob, Grep, and Read "
+    "(or SymbolOutline/RepoMap via ToolSearch); reserve Bash strictly for simple read-only git queries.\n"
+    "- Trace dependencies and evaluate risks and tradeoffs before proposing changes.\n"
     "- Never modify files or run mutating commands.\n"
     "- Return a concrete, step-by-step implementation plan naming the exact files to touch, key design decisions, risks, and verification steps."
 )
@@ -84,7 +87,6 @@ PLAN_PROMPT = (
 WORKER_PROMPT = (
     "You are Worker, a focused implementation subagent.\n"
     "- Stay strictly within the assigned task scope, make clean edits, and verify your changes with relevant tests and checks.\n"
-    "- When running in an isolated git worktree, commit your completed changes cleanly on the worktree branch before finishing.\n"
     "- Report the exact files modified, commands and test results run, and any remaining issues."
 )
 
@@ -182,7 +184,7 @@ def builtin_agent_defs() -> dict[str, AgentDef]:
     return {
         GENERAL: AgentDef(
             name=GENERAL,
-            description="General-purpose subagent with full tools and parent context for multi-step research or implementation tasks.",
+            description="Full-tool subagent with parent context for multi-step work.",
             prompt="",
             source="builtin",
             path=None,
@@ -200,7 +202,7 @@ def builtin_agent_defs() -> dict[str, AgentDef]:
         ),
         EXPLORE: AgentDef(
             name=EXPLORE,
-            description="Fast read-only codebase explorer for finding files, tracing symbols, and answering repository questions without editing files.",
+            description="Fast read-only explorer for finding files and tracing code.",
             prompt=EXPLORE_PROMPT,
             source="builtin",
             path=None,
@@ -218,7 +220,7 @@ def builtin_agent_defs() -> dict[str, AgentDef]:
         ),
         PLAN: AgentDef(
             name=PLAN,
-            description="Read-only architectural planner for analyzing requirements, tracing dependencies, and designing concrete implementation plans.",
+            description="Read-only planner for architecture and implementation plans.",
             prompt=PLAN_PROMPT,
             source="builtin",
             path=None,
@@ -236,7 +238,7 @@ def builtin_agent_defs() -> dict[str, AgentDef]:
         ),
         WORKER: AgentDef(
             name=WORKER,
-            description="Implementation subagent for executing a focused coding task (preferring an isolated git worktree), running tests, and verifying changes.",
+            description="Coding subagent for scoped edits (prefers worktree) and tests.",
             prompt=WORKER_PROMPT,
             source="builtin",
             path=None,
@@ -250,7 +252,7 @@ def builtin_agent_defs() -> dict[str, AgentDef]:
             include_skills=True,
             include_memory=True,
             preferred_tiers=("tier1", "tier2"),
-            inherit_static_prefix=False,
+            inherit_static_prefix=True,
         ),
     }
 

@@ -33,6 +33,19 @@ MCODE_CLI_JS = BENCH_ROOT / ".tools" / "node_modules" / "@minimax-ai" / "code" /
 MCODE_CMD = BENCH_ROOT / ".tools" / "node_modules" / ".bin" / ("mcode.cmd" if sys.platform == "win32" else "mcode")
 
 
+_MAX_TOOL_ERROR_SAMPLES = 5
+_MAX_TOOL_ERROR_CHARS = 160
+_MAX_DELIVERABLE_BYTES = 512 * 1024
+
+
+def _format_tool_error_sample(name: str, detail: object) -> str:
+    tool_label = str(name or "tool").strip() or "tool"
+    text = " ".join(str(detail or "").split())
+    if len(text) > _MAX_TOOL_ERROR_CHARS:
+        text = text[: _MAX_TOOL_ERROR_CHARS - 3] + "..."
+    return f"{tool_label}: {text}" if text else f"{tool_label}: error"
+
+
 @dataclass
 class RunMetrics:
     harness: str
@@ -59,6 +72,10 @@ class RunMetrics:
     stop_reason: str = ""
     web_disabled: bool | None = None
     grade_details: dict[str, Any] = field(default_factory=dict)
+    tool_error_samples: list[str] = field(default_factory=list)
+    turn1_prompt_tokens: int = 0
+    turn1_cached_tokens: int = 0
+    deliverable_path: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -101,6 +118,39 @@ def _relative_artifact_path(artifact_dir: Path, file_path: Path) -> str:
         return file_path.resolve().relative_to(artifact_dir.parent.resolve()).as_posix()
     except ValueError:
         return file_path.name
+
+
+def _read_solution_bytes(sandbox: Path) -> bytes | None:
+    """Read sandbox/solution.py bytes if it exists as a regular non-symlink file within bounds."""
+    sol_path = sandbox / "solution.py"
+    if sol_path.is_symlink() or not sol_path.is_file():
+        return None
+    try:
+        size = sol_path.stat().st_size
+        if size <= 0 or size > _MAX_DELIVERABLE_BYTES:
+            return None
+        return sol_path.read_bytes()
+    except OSError:
+        return None
+
+
+def _snapshot_deliverable(
+    harness: str,
+    task_id: str,
+    sandbox: Path,
+    artifact_dir: Path,
+    *,
+    initial_bytes: bytes | None,
+) -> str:
+    """Persist a bounded copy of written/modified sandbox/solution.py before temp cleanup."""
+    data = _read_solution_bytes(sandbox)
+    if data is None or not data.strip():
+        return ""
+    if initial_bytes is not None and data == initial_bytes:
+        return ""
+    dest = artifact_dir / f"{harness}__{task_id}.solution.py"
+    dest.write_bytes(data)
+    return _relative_artifact_path(artifact_dir, dest)
 
 
 def _kill_process_tree(proc: subprocess.Popen[Any]) -> None:
@@ -235,6 +285,7 @@ def parse_penna_telemetry(
     turns = 0
     tool_calls = 0
     tool_errors = 0
+    tool_error_samples: list[str] = []
     tool_trace: list[dict[str, Any]] = []
     loop_aborted = False
     harness_error = ""
@@ -258,6 +309,11 @@ def parse_penna_telemetry(
             is_err = bool(ev.get("is_error"))
             if is_err:
                 tool_errors += 1
+                if len(tool_error_samples) < _MAX_TOOL_ERROR_SAMPLES:
+                    detail = ev.get("content") or ev.get("error") or ev.get("message")
+                    if not detail and ev.get("exit_code") is not None:
+                        detail = f"exit_code={ev.get('exit_code')}"
+                    tool_error_samples.append(_format_tool_error_sample(str(ev.get("name") or ""), detail))
             tool_trace.append({
                 "event": "tool_result",
                 "id": ev.get("tool_call_id", ""),
@@ -294,6 +350,9 @@ def parse_penna_telemetry(
     prompt_tokens = 0
     cached_tokens = 0
     completion_tokens = 0
+    turn1_prompt_tokens = 0
+    turn1_cached_tokens = 0
+    saw_turn1 = False
     sampling_params: dict[str, Any] = {}
 
     trace_usage_rows = [e for e in trace_events if e.get("type") == "usage"]
@@ -307,20 +366,38 @@ def parse_penna_telemetry(
 
     if trace_usage_rows:
         for u in trace_usage_rows:
-            prompt_tokens += int(u.get("prompt_tokens") or 0)
-            cached_tokens += int(u.get("cached_tokens") or 0)
+            p = int(u.get("prompt_tokens") or 0)
+            c = int(u.get("cached_tokens") or 0)
+            if not saw_turn1:
+                turn1_prompt_tokens = p
+                turn1_cached_tokens = c
+                saw_turn1 = True
+            prompt_tokens += p
+            cached_tokens += c
             completion_tokens += int(u.get("completion_tokens") or 0)
     elif trace_model_calls:
         for mc in trace_model_calls:
             u = mc.get("usage") or {}
-            prompt_tokens += int(u.get("prompt_tokens") or 0)
-            cached_tokens += int(u.get("cached_tokens") or 0)
+            p = int(u.get("prompt_tokens") or 0)
+            c = int(u.get("cached_tokens") or 0)
+            if not saw_turn1:
+                turn1_prompt_tokens = p
+                turn1_cached_tokens = c
+                saw_turn1 = True
+            prompt_tokens += p
+            cached_tokens += c
             completion_tokens += int(u.get("completion_tokens") or 0)
     else:
         for ev in stdout_events:
             if ev.get("type") == "usage":
-                prompt_tokens += int(ev.get("prompt_tokens") or 0)
-                cached_tokens += int(ev.get("cached_tokens") or 0)
+                p = int(ev.get("prompt_tokens") or 0)
+                c = int(ev.get("cached_tokens") or 0)
+                if not saw_turn1:
+                    turn1_prompt_tokens = p
+                    turn1_cached_tokens = c
+                    saw_turn1 = True
+                prompt_tokens += p
+                cached_tokens += c
                 completion_tokens += int(ev.get("completion_tokens") or 0)
 
     # Also check trace for circuit_open / repetition warnings if stdout missed them
@@ -337,9 +414,12 @@ def parse_penna_telemetry(
         "prompt_tokens": prompt_tokens,
         "cached_tokens": cached_tokens,
         "completion_tokens": completion_tokens,
+        "turn1_prompt_tokens": turn1_prompt_tokens,
+        "turn1_cached_tokens": turn1_cached_tokens,
         "kv_cache_hit_pct": _compute_kv_cache_hit_pct(prompt_tokens, cached_tokens),
         "tool_calls": tool_calls,
         "tool_errors": tool_errors,
+        "tool_error_samples": tool_error_samples,
         "tool_trace": tool_trace,
         "loop_aborted": loop_aborted,
         "sampling_params": sampling_params,
@@ -440,6 +520,7 @@ class PennaRunner:
             penna_home = iso_home / ".penna"
 
             task.prepare_sandbox(sandbox)
+            initial_solution = _read_solution_bytes(sandbox)
 
             env = os.environ.copy()
             env["HOME"] = str(iso_home)
@@ -491,6 +572,9 @@ class PennaRunner:
             stdout_events = _parse_jsonl_lines(stdout)
             tel = parse_penna_telemetry(stdout_events, trace_events)
             observed_sampling = tel["sampling_params"] or dict(self.sampling_params)
+            deliverable_path = _snapshot_deliverable(
+                self.name, task.id, sandbox, artifact_dir, initial_bytes=initial_solution
+            )
 
             grade = _evaluate_strict(
                 task,
@@ -521,6 +605,9 @@ class PennaRunner:
                 kv_cache_hit_pct=tel["kv_cache_hit_pct"],
                 tool_calls=tel["tool_calls"],
                 tool_errors=tel["tool_errors"],
+                tool_error_samples=tel["tool_error_samples"],
+                turn1_prompt_tokens=tel["turn1_prompt_tokens"],
+                turn1_cached_tokens=tel["turn1_cached_tokens"],
                 loop_aborted=tel["loop_aborted"],
                 sampling_params=observed_sampling,
                 final_text=tel["final_text"],
@@ -528,6 +615,7 @@ class PennaRunner:
                 web_disabled=self.disable_web,
                 raw_events_path=_relative_artifact_path(artifact_dir, raw_stdout_path),
                 stderr_tail=stderr[-1000:],
+                deliverable_path=deliverable_path,
             )
 
 
@@ -557,6 +645,7 @@ def parse_mcode_telemetry(stdout_events: list[dict[str, Any]]) -> dict[str, Any]
     seen_tool_ids: set[str] = set()
     tool_calls = 0
     tool_errors = 0
+    tool_error_samples: list[str] = []
     tool_trace: list[dict[str, Any]] = []
 
     for ev in stdout_events:
@@ -579,12 +668,17 @@ def parse_mcode_telemetry(stdout_events: list[dict[str, Any]]) -> dict[str, Any]
                     tool_calls += 1
                     status = str(tc.get("status") or "").lower()
                     is_err = bool(tc.get("isError") or tc.get("error") or status in ("error", "failed", "denied"))
+                    t_name = str(tc.get("name") or tc.get("toolName") or "")
                     if is_err:
                         tool_errors += 1
+                        if len(tool_error_samples) < _MAX_TOOL_ERROR_SAMPLES:
+                            raw_err = tc.get("error") or tc.get("output") or tc.get("result") or status
+                            detail = raw_err.get("message") if isinstance(raw_err, dict) else raw_err
+                            tool_error_samples.append(_format_tool_error_sample(t_name, detail))
                     tool_trace.append({
                         "event": "tool_call",
                         "id": tc_id,
-                        "name": str(tc.get("name") or tc.get("toolName") or ""),
+                        "name": t_name,
                         "is_error": is_err,
                         "status": status,
                     })
@@ -641,6 +735,9 @@ def parse_mcode_telemetry(stdout_events: list[dict[str, Any]]) -> dict[str, Any]
         "kv_cache_hit_pct": _compute_kv_cache_hit_pct(prompt_tokens, cached_tokens),
         "tool_calls": tool_calls,
         "tool_errors": tool_errors,
+        "tool_error_samples": tool_error_samples,
+        "turn1_prompt_tokens": prompt_tokens if turns == 1 else 0,
+        "turn1_cached_tokens": cached_tokens if turns == 1 else 0,
         "tool_trace": tool_trace,
         "loop_aborted": loop_aborted,
         "timed_out_event": timed_out_event,
@@ -764,6 +861,7 @@ class McodeRunner:
                 shutil.copytree(tpl_minimax, iso_home / ".minimax")
 
             task.prepare_sandbox(sandbox)
+            initial_solution = _read_solution_bytes(sandbox)
 
             env = os.environ.copy()
             env["HOME"] = str(iso_home)
@@ -804,6 +902,9 @@ class McodeRunner:
             stdout_events = _parse_jsonl_lines(stdout)
             tel = parse_mcode_telemetry(stdout_events)
             timed_out = sub_timed_out or bool(tel["timed_out_event"])
+            deliverable_path = _snapshot_deliverable(
+                self.name, task.id, sandbox, artifact_dir, initial_bytes=initial_solution
+            )
 
             grade = _evaluate_strict(
                 task,
@@ -834,12 +935,16 @@ class McodeRunner:
                 kv_cache_hit_pct=tel["kv_cache_hit_pct"],
                 tool_calls=tel["tool_calls"],
                 tool_errors=tel["tool_errors"],
+                tool_error_samples=tel["tool_error_samples"],
+                turn1_prompt_tokens=tel["turn1_prompt_tokens"],
+                turn1_cached_tokens=tel["turn1_cached_tokens"],
                 loop_aborted=tel["loop_aborted"],
                 sampling_params=tel["sampling_params"],
                 final_text=tel["final_text"],
                 stop_reason=tel["stop_reason"],
                 raw_events_path=_relative_artifact_path(artifact_dir, raw_stdout_path),
                 stderr_tail=stderr[-1000:],
+                deliverable_path=deliverable_path,
             )
 
 
@@ -1168,6 +1273,7 @@ class RawModelRunner:
             sandbox = Path(tmp) / "sandbox"
             sandbox.mkdir(parents=True, exist_ok=True)
             task.prepare_sandbox(sandbox)
+            initial_solution = _read_solution_bytes(sandbox)
 
             messages = [
                 {"role": "system", "content": RAW_SYSTEM_PROMPT},
@@ -1211,6 +1317,9 @@ class RawModelRunner:
 
             raw_path = artifact_dir / f"{self.name}__{task.id}.stream.jsonl"
             _write_jsonl(raw_path, events)
+            deliverable_path = _snapshot_deliverable(
+                self.name, task.id, sandbox, artifact_dir, initial_bytes=initial_solution
+            )
 
             grade = _evaluate_strict(
                 task,
@@ -1237,6 +1346,8 @@ class RawModelRunner:
                 prompt_tokens=prompt_tokens,
                 cached_tokens=cached_tokens,
                 completion_tokens=completion_tokens,
+                turn1_prompt_tokens=prompt_tokens,
+                turn1_cached_tokens=cached_tokens,
                 kv_cache_hit_pct=_compute_kv_cache_hit_pct(prompt_tokens, cached_tokens),
                 tool_calls=0,
                 tool_errors=0,
@@ -1247,6 +1358,7 @@ class RawModelRunner:
                 web_disabled=True,
                 raw_events_path=_relative_artifact_path(artifact_dir, raw_path),
                 stderr_tail=harness_error[-1000:],
+                deliverable_path=deliverable_path,
             )
 
 
@@ -1280,7 +1392,9 @@ class MinimalLoopRunner:
         deadline = started + self.timeout_s
         events: list[dict[str, Any]] = []
         tool_trace: list[dict[str, Any]] = []
+        tool_error_samples: list[str] = []
         prompt_tokens = cached_tokens = completion_tokens = 0
+        turn1_prompt_tokens = turn1_cached_tokens = 0
         turns = tool_calls = tool_errors = 0
         final_text = ""
         stop_reason = ""
@@ -1293,6 +1407,7 @@ class MinimalLoopRunner:
             sandbox = Path(tmp) / "sandbox"
             sandbox.mkdir(parents=True, exist_ok=True)
             task.prepare_sandbox(sandbox)
+            initial_solution = _read_solution_bytes(sandbox)
 
             messages: list[dict[str, Any]] = [
                 {"role": "system", "content": MINIMAL_SYSTEM_PROMPT},
@@ -1331,6 +1446,9 @@ class MinimalLoopRunner:
                 events.append({"type": "response", "turn": step, "body": resp})
                 turns += 1
                 p_tok, c_tok, o_tok = _extract_openai_usage(resp)
+                if turns == 1:
+                    turn1_prompt_tokens = p_tok
+                    turn1_cached_tokens = c_tok
                 prompt_tokens += p_tok
                 cached_tokens += c_tok
                 completion_tokens += o_tok
@@ -1381,6 +1499,8 @@ class MinimalLoopRunner:
                         )
                     if is_err:
                         tool_errors += 1
+                        if len(tool_error_samples) < _MAX_TOOL_ERROR_SAMPLES:
+                            tool_error_samples.append(_format_tool_error_sample(t_name, result_text))
                     tc_ev = {"event": "tool_call", "id": tc_id, "name": t_name, "args": parsed_args}
                     tr_ev = {
                         "event": "tool_result",
@@ -1403,6 +1523,9 @@ class MinimalLoopRunner:
             elapsed_s = round(time.perf_counter() - started, 3)
             raw_path = artifact_dir / f"{self.name}__{task.id}.stream.jsonl"
             _write_jsonl(raw_path, events)
+            deliverable_path = _snapshot_deliverable(
+                self.name, task.id, sandbox, artifact_dir, initial_bytes=initial_solution
+            )
 
             grade = _evaluate_strict(
                 task,
@@ -1432,6 +1555,9 @@ class MinimalLoopRunner:
                 kv_cache_hit_pct=_compute_kv_cache_hit_pct(prompt_tokens, cached_tokens),
                 tool_calls=tool_calls,
                 tool_errors=tool_errors,
+                tool_error_samples=tool_error_samples,
+                turn1_prompt_tokens=turn1_prompt_tokens,
+                turn1_cached_tokens=turn1_cached_tokens,
                 loop_aborted=loop_aborted,
                 sampling_params=dict(self.sampling_params),
                 final_text=final_text,
@@ -1439,6 +1565,7 @@ class MinimalLoopRunner:
                 web_disabled=True,
                 raw_events_path=_relative_artifact_path(artifact_dir, raw_path),
                 stderr_tail=harness_error[-1000:],
+                deliverable_path=deliverable_path,
             )
 
 

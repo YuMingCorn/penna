@@ -272,7 +272,9 @@ def test_ssh_print_mode_tool_loop_and_local_state_isolation(tmp_path: Path) -> N
     assert ssh_argv[3] == REMOTE_BOOTSTRAP_CMD, ssh_argv
 
     system_text = "\n".join(message_text(m) for m in server.requests[0].messages_of("system"))
-    assert f"Remote target: {canonical_uri}" in system_text
+    first_user_text = message_text(server.requests[0].messages_of("user")[0])
+    assert "Remote target:" not in system_text
+    assert f"Remote target: {canonical_uri}" in first_user_text
     assert remote_marker in system_text
     assert "LOCAL_DECOY_AGENTS_MARKER_DO_NOT_LEAK" not in system_text
     assert "LOCAL_ENV_LEAKED_999" not in system_text

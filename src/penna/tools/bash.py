@@ -755,19 +755,13 @@ async def _kill_shell(args: dict[str, Any], ctx: ToolContext) -> str | ToolOutpu
 
 
 _MONITOR_DESCRIPTION = (
-    "Watch a Background Shell Job stdout event stream: either start a shell command in the background or attach to an "
-    "existing running Background Shell Job via job_id (bg_N), and receive each stdout line as a <monitor-event> notice "
-    "while you keep working. Strictly for Background Shell Jobs (do NOT pass a subagent task_id; use Agent(action='status') "
-    "or Agent(action='stop') for Background Subagents). Use it to be told every time something happens in shell output: "
-    "errors in a log, a file or PR changing state, build progress. Provide either 'command' or 'job_id' (not both). "
-    "If you need only ONE notification when a shell job finishes, use Bash with run_in_background and a loop that exits "
-    "when the condition is true; you are notified when that job exits. Lines that arrive within 200 ms come in one notice. "
-    "Only stdout lines are events; stderr is kept for BashOutput. "
-    f"The monitor stops when the shell command exits, after timeout_ms (default {MONITOR_DEFAULT_TIMEOUT_MS}, max "
-    f"{MONITOR_MAX_TIMEOUT_MS}), when it prints more than {MONITOR_RATE_LIMIT} lines in a minute, or when you stop it "
-    "with KillShell. Make the command line-buffered (grep --line-buffered) and make its filter match the failure "
-    "states too (errors, crashes, the process exiting), or silence will look like success. Example: "
-    "tail -f app.log | grep --line-buffered -E 'ERROR|Traceback|FAILED'.")
+    "Watch a Background Shell Job stdout stream: pass either 'command' (starts a new job) or 'job_id' "
+    "(bg_N, attaches to a running job), never both. Never pass a subagent task_id (use Agent action='status'/'stop'). "
+    "Each stdout line arrives as a <monitor-event> notice (batched within 200ms); stderr goes to BashOutput. "
+    f"Stops on exit, timeout_ms (default {MONITOR_DEFAULT_TIMEOUT_MS}, max {MONITOR_MAX_TIMEOUT_MS}), "
+    f">{MONITOR_RATE_LIMIT} lines/min, or KillShell. "
+    "Use line-buffered filters matching failures too (e.g. `tail -f app.log | grep --line-buffered -E 'ERROR|FAILED'`)."
+)
 
 
 def bash_tools(*, is_remote: bool = False, shell_label: str | None = None) -> list[Tool]:
@@ -776,14 +770,9 @@ def bash_tools(*, is_remote: bool = False, shell_label: str | None = None) -> li
     if is_remote:
         active_shell = (shell_label or "").strip() or "bash"
         bash_desc = (
-            "Run a shell command in the remote SSH workspace directory and return stdout+stderr. "
-            f"The remote POSIX shell is {active_shell}; use its syntax. "
-            "Reserve Bash for git, running tests, builds, scripts, and legitimate shell pipelines. "
-            "Do NOT use Bash for file search, directory listing, or file reading "
-            "(avoid grep, rg, find, cat, head, tail, sed -n, ls): "
-            "use Grep, Glob, and Read instead, and call them in parallel in the same turn when inspecting multiple files. "
-            "Background shell jobs (run_in_background) are disabled on remote SSH targets in v1; "
-            "commands run in the foreground and processes left running are stopped when the command ends."
+            f"Run a command in the remote SSH workspace (remote POSIX shell is {active_shell}). "
+            "Use Read/Glob/Grep/Edit/Write instead of shell equivalents for files. "
+            "Background jobs are disabled on remote SSH targets in v1; leftover processes are stopped on exit."
         )
         bg_schema = {
             "type": "boolean",
@@ -791,34 +780,28 @@ def bash_tools(*, is_remote: bool = False, shell_label: str | None = None) -> li
         }
     else:
         bash_desc = (
-            f"Run a shell command in the workspace directory and return stdout+stderr. "
-            f"The shell is {current_shell().label}; use its syntax. "
-            "Reserve Bash for git, running tests, builds, scripts, and legitimate shell pipelines. "
-            "Do NOT use Bash for file search, directory listing, or file reading "
-            "(avoid grep, rg, find, cat, head, tail, sed -n, ls, Select-String, Get-ChildItem, Get-Content): "
-            "use Grep, Glob, and Read instead, and call them in parallel in the same turn when inspecting multiple files. "
-            "Set run_in_background=true for long-running commands (dev servers, long test suites); "
-            "processes a foreground command leaves running are stopped when it ends."
+            f"Run a command in the workspace ({current_shell().label}). "
+            "Use Read/Glob/Grep/Edit/Write instead of shell equivalents for files. "
+            "Use run_in_background=true for long-running commands; foreground leftovers are stopped on exit."
         )
         bg_schema = {"type": "boolean"}
     return [
         Tool("Bash", bash_desc,
              obj({"command": {"type": "string"},
-                  "timeout": {"type": "integer", "description": f"Seconds before the command is killed (default 120, max {bash_max})."},
+                  "timeout": {"type": "integer", "description": f"Kill after seconds (default 120, max {bash_max})."},
                   "run_in_background": bg_schema,
-                  "unsandboxed": {"type": "boolean", "description": "Request execution outside the OS sandbox (always escalates for explicit approval)."}}, ["command"]),
+                  "unsandboxed": {"type": "boolean", "description": "Run outside OS sandbox (requires approval)."}}, ["command"]),
              _bash, kind="bash", timeout_s=bash_tool_timeout),
         Tool("BashOutput", "Read new output (stdout and stderr) from a background job started with Bash "
                            "run_in_background, or from a Monitor.",
              obj({"job_id": {"type": "string"}}, ["job_id"]),
              _bash_output, read_only=True, auto_allow=True, defer=True, needs="Bash"),
         Tool("Monitor", _MONITOR_DESCRIPTION,
-             obj({"command": {"type": "string", "description": "Shell command to run as a Background Shell Job; each stdout line is an event (omit when attaching via job_id)."},
-                  "job_id": {"type": "string", "description": "Existing running Background Shell Job id (bg_N) to attach this stdout monitor stream to (omit when passing command)."},
-                  "description": {"type": "string", "description": "What is being watched in the shell stdout stream; shown with every event."},
+             obj({"command": {"type": "string", "description": "Shell command to run as a monitored job (omit with job_id)."},
+                  "job_id": {"type": "string", "description": "Running shell job id (bg_N) to attach to (omit with command)."},
+                  "description": {"type": "string", "description": "Label shown with each event."},
                   "timeout_ms": {"type": "integer", "description":
-                                 f"Milliseconds before the monitor is stopped (default {MONITOR_DEFAULT_TIMEOUT_MS}, "
-                                 f"max {MONITOR_MAX_TIMEOUT_MS})."}}, ["description"]),
+                                 f"Stop after ms (default {MONITOR_DEFAULT_TIMEOUT_MS}, max {MONITOR_MAX_TIMEOUT_MS})."}}, ["description"]),
              _monitor, kind="bash", needs="Bash",
              changes_files_fn=lambda args, mode: not (bool(str(args.get("job_id") or "").strip())
                                                       and not str(args.get("command") or "").strip())),
