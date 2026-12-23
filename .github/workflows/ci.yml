@@ -3,7 +3,21 @@ name: CI
 on:
   push:
     branches: [master]
+    paths-ignore:
+      - "README.md"
+      - "README.zh-TW.md"
+      - "GLOSSARY.md"
+      - "docs/**"
+      - "benchmarks/**/*.md"
+      - "assets/**"
   pull_request:
+    paths-ignore:
+      - "README.md"
+      - "README.zh-TW.md"
+      - "GLOSSARY.md"
+      - "docs/**"
+      - "benchmarks/**/*.md"
+      - "assets/**"
   workflow_dispatch:
 
 concurrency:
