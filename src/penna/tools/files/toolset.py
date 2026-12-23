@@ -45,15 +45,12 @@ def file_tools(edit_reindent: bool = True) -> list[Tool]:
     reindent_note = (" and a uniformly shifted indentation of whole lines (new_string is re-indented to match)"
                      if edit_reindent else "")
     return [
-        Tool("Read", ("Read a text file, or the text of an Excel (.xlsx), Word (.docx), PowerPoint (.pptx) or PDF file. "
-                      "Image files (PNG, JPG/JPEG, WebP, GIF, BMP; up to 5 MiB) are attached as images you can see. "
-                      "Output lines are prefixed with line numbers (cat -n style). Excel rows keep their sheet row "
-                      "numbers and column letters; dates show as YYYY-MM-DD and formulas as [=...]. "
-                      "Returns whole lines only; when more remain, the last line says which offset to continue with. "
-                      "A directory path lists its entries one level deep (directories end with /)."),
-             obj({"file_path": {"type": "string", "description": "Path, relative to the workspace or absolute."},
-                  "offset": {"type": "integer", "description": "1-based line to start from."},
-                  "limit": {"type": "integer", "description": "Max lines to return (default 2000)."}},
+        Tool("Read", ("Read text, .xlsx, .docx, .pptx, PDF, images (PNG/JPG/WebP/GIF/BMP <=5MiB), or list a directory (1 level). "
+                      "Lines are numbered; .xlsx keeps row/col refs, YYYY-MM-DD dates, [=...] formulas. "
+                      "Truncated output reports the next offset."),
+             obj({"file_path": {"type": "string", "description": "Workspace-relative or absolute path."},
+                  "offset": {"type": "integer", "description": "1-based start line."},
+                  "limit": {"type": "integer", "description": "Max lines (default 2000)."}},
                  ["file_path"]),
              _dispatch_file_tool(read_file, read_file_remote),
              kind="read", read_only=True, path_arg="file_path", max_output_constant="READ_MAX_OUTPUT"),
@@ -82,21 +79,17 @@ def file_tools(edit_reindent: bool = True) -> list[Tool]:
                  ["pattern"]),
              _dispatch_file_tool(glob_files, glob_files_remote),
              kind="read", read_only=True, path_arg="path", target_path_fn=glob_target),
-        Tool("Grep", ("Search file contents with a regular expression (ripgrep syntax). Skips hidden, ignored "
-                      "and binary files, and never searches .env and .env.* files inside a directory; "
-                      "to search one, set path to that file (the user is asked first)."),
+        Tool("Grep", ("Regex content search (ripgrep syntax). Skips hidden, ignored, binary, and .env/.env.* files "
+                      "(set path to a .env file directly to search it with approval)."),
              obj({"pattern": {"type": "string"}, "path": {"type": "string"},
-                  "glob": {"type": "string", "description": 'Only files matching this glob, e.g. "*.py".'},
+                  "glob": {"type": "string", "description": 'File filter, e.g. "*.py".'},
                   "ignore_case": {"type": "boolean"},
                   "output_mode": {"type": "string", "enum": list(GREP_MODES),
-                                  "description": "content (default): matching lines; files_with_matches: paths; "
-                                                 "count: matches per file."},
-                  "context": {"type": "integer", "description": "Lines of context around each match (content mode)."},
-                  "head_limit": {"type": "integer", "description": "Max output lines (default 200, set by the GLOB_MAX_MATCHES constant; 0 = no line "
-                                                                   "limit, the output size limit still applies)."},
-                  "offset": {"type": "integer", "description": "Skip this many output lines first, to page through "
-                                                               "results together with head_limit."},
-                  "files_only": {"type": "boolean", "description": "Same as output_mode=files_with_matches."}},
+                                  "description": "content (default), files_with_matches, or count."},
+                  "context": {"type": "integer", "description": "Context lines (content mode)."},
+                  "head_limit": {"type": "integer", "description": "Max output lines (default 200; 0 = unlimited)."},
+                  "offset": {"type": "integer", "description": "Lines to skip for paging."},
+                  "files_only": {"type": "boolean", "description": "Alias for output_mode=files_with_matches."}},
                  ["pattern"]),
              _dispatch_file_tool(grep_files, grep_files_remote),
              kind="read", read_only=True, path_arg="path"),

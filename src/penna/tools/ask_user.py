@@ -15,14 +15,10 @@ NO_USER = ("沒有使用者可以回答這個問題（non-interactive run: no us
            "Continue with your best judgment and state the assumption you made in your final reply.")
 SKIPPED_TEXT = "略過"
 DESCRIPTION = (
-    "Ask the user 1-4 questions in one call. Use it only for a decision that only the user can make (a preference, "
-    "a missing fact, a choice between real alternatives) when the files and tools cannot settle it. It is NOT for "
-    "confirming your plan, asking \"shall I proceed?\", or asking permission for a tool call: permission prompts "
-    "already exist, so just act. Give 2-4 options when there are clear alternatives, and put your recommended "
-    "option first. The user can always type their own answer, so do not add an \"Other\" option. The result is JSON "
-    "{\"answers\": [{header, question, selected, text, skipped}]}: selected holds the chosen labels, text holds "
-    "what the user typed, and skipped=true means the user did not answer that question: decide yourself and say "
-    "which assumption you made in your final reply.")
+    "Ask the user 1-4 questions only for decisions files/tools cannot settle (preferences, missing facts, "
+    "real tradeoffs)—not to confirm plans or request permission. Put the recommended option first; "
+    "omit \"Other\" (free-text is built in). Returns JSON {\"answers\":[{header,question,selected,text,skipped}]}; "
+    "if skipped=true, decide yourself and note the assumption.")
 
 
 def _text(value: object) -> str:
@@ -154,19 +150,19 @@ async def _run(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
 
 
 def ask_user_tools() -> list[Tool]:
-    option = obj({"label": {"type": "string", "description": "Short choice text (1-5 words)"},
-                  "description": {"type": "string", "description": "One line on what choosing it means"}}, ["label"])
+    option = obj({"label": {"type": "string", "description": "Short choice (1-5 words)"},
+                  "description": {"type": "string", "description": "One-line meaning"}}, ["label"])
     question = obj({
-        "header": {"type": "string", "description": f"Tab label, at most {MAX_HEADER_CHARS} characters"},
-        "question": {"type": "string", "description": "The full question"},
+        "header": {"type": "string", "description": f"Tab label (<={MAX_HEADER_CHARS} chars)"},
+        "question": {"type": "string", "description": "Question text"},
         "options": {"type": "array", "items": option,
-                    "description": f"0-{MAX_OPTIONS} choices; leave out for a free-text question"},
-        "multi_select": {"type": "boolean", "description": "true if several options can be picked"},
+                    "description": f"0-{MAX_OPTIONS} choices; omit for free text"},
+        "multi_select": {"type": "boolean", "description": "Allow multiple selections"},
     }, ["header", "question"])
     return [Tool(
         "AskUser", DESCRIPTION,
         obj({"questions": {"type": "array", "items": question,
-                           "description": f"1-{MAX_QUESTIONS} questions, asked together"}}, ["questions"]),
+                           "description": f"1-{MAX_QUESTIONS} questions"}}, ["questions"]),
         _run, kind="other", read_only=False, auto_allow=True, needs_user=True,
         timeout_s=float_constant("MAX_TOOL_TIMEOUT"),
         render_call_fn=lambda args: f"AskUser({call_headers(args)})", render_result_fn=result_summary)]

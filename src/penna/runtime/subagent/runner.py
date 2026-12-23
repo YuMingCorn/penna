@@ -1218,30 +1218,27 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
         return raw
 
     named = {"subagent_type": {"type": "string", "enum": active_defs.names(),
-                               "description": "Optional named agent to run; its definition sets the system prompt, tools, "
-                                              "model and permission mode"}} if active_defs else {}
-    named_note = ("\n\nNamed agents (set subagent_type to run one; without it you get a general subagent):\n"
-                  + active_defs.listing()) if active_defs else ""
+                               "description": "Named agent (sets prompt, tools, model, mode)"}} if active_defs else {}
+    named_note = ("\nAgents (omit for general):\n" + active_defs.listing()) if active_defs else ""
     return Tool(
         "Agent",
-        "Spawn, inspect, or stop subagents (action='spawn' default, 'status', or 'stop'). "
-        "Waits in foreground by default (background=true runs in background and reports on a later turn); isolation='auto' uses a git worktree on clean repos, warns on dirty repos, and skips non-git dirs or plan mode. "
-        "Use action='status' or action='stop' with task_id instead of KillShell." + named_note,
+        "Spawn, inspect, or stop subagents (action: spawn/status/stop). "
+        "Use action='status'/'stop' with task_id, not KillShell." + named_note,
         obj({"action": {"type": "string", "enum": ["spawn", "status", "stop"],
                         "description": "spawn (default), status, or stop"},
              "task_id": {"type": "string",
-                         "description": "On spawn: optional TaskStore task_id to inject task context and hand off ownership; on status/stop: subagent task_id or name"},
-             "description": {"type": "string", "description": "3-6 word summary (for spawn)"},
-             "prompt": {"type": "string", "description": "Self-contained task prompt (for spawn)"},
-             "node": {"type": "string", "description": "Optional model node name or tier"},
+                         "description": "spawn: TaskStore id to bind; status/stop: subagent task_id or name"},
+             "description": {"type": "string", "description": "3-6 word summary (spawn)"},
+             "prompt": {"type": "string", "description": "Self-contained prompt (spawn)"},
+             "node": {"type": "string", "description": "Model node or tier"},
              "permission_mode": {"type": "string", "enum": list(MODES),
-                                 "description": "Optional stricter permission mode for this subagent"},
+                                 "description": "Stricter permission mode"},
              "background": {"type": "boolean",
-                            "description": "Run in background and report on a later turn (default false; true runs in background)"},
+                            "description": "Run in background and report later (default false)"},
              "isolation": {"type": "string", "enum": ["auto", "worktree", "none", "shared"],
-                           "description": "Worktree isolation: auto (default; uses git worktree when clean, else serializes shared-workspace writers), worktree, none (serializes shared-workspace writers), or shared (opt-in concurrent shared-workspace writes)"},
+                           "description": "auto (default: worktree if clean, warns if dirty, skips non-git/plan), worktree, none (serializes writes), or shared (concurrent writes)"},
              "worktree": {"type": "boolean",
-                          "description": "Shortcut for isolation='worktree' (true) or 'none' (false)"},
+                          "description": "Shorthand for isolation='worktree'/'none'"},
              **named},
             []),
         run, kind="other", read_only=True, auto_allow=True, max_output_constant="SUBAGENT_RESULT_LIMIT",
