@@ -363,14 +363,15 @@ class TestRemoteSystemPrompt:
         by_name = {b.name: b.text for b in blocks}
         assert "<shell-notes> shell 語法" not in by_name
         env_text = by_name["<env> 環境"]
-        assert "Remote target: ssh://dev@box/srv/app" in env_text
-        assert "Working directory: /srv/app" in env_text
-        assert "Is git repo: True" in env_text
+        # static_system_blocks keeps <env> strictly machine-static for cross-workdir KV-cache hits
+        assert "Remote target:" not in env_text
+        assert "Working directory:" not in env_text
+        assert "Is git repo:" not in env_text
         assert "Platform: linux" in env_text
         assert "Platform: windows" not in env_text
         assert "Git Bash on Windows" not in "\n".join(b.text for b in blocks)
 
-        # Reverse check: local workdir HAS .git, while remote_is_git_repo=False.
+        # Reverse check: system_blocks() still exposes workspace info for full-block callers.
         local_git = tmp_path / "local_git_repo"
         (local_git / ".git").mkdir(parents=True)
         full_blocks = system_blocks(
@@ -385,10 +386,13 @@ class TestRemoteSystemPrompt:
             remote_is_git_repo=False,
         )
         full_env = next(b.text for b in full_blocks if b.name == "<env> 環境")
+        assert "Remote target: ssh://dev@box/srv/app" in full_env
+        assert "Working directory: /srv/app" in full_env
         assert "Is git repo: False" in full_env
         assert "Shell for the Bash tool: POSIX sh" in full_env
 
-        # Local behavior (remote_target=None) remains unchanged.
+        # Local behavior (remote_target=None) keeps <env> machine-static in static_system_blocks
+        # and emits workspace info in system_blocks().
         local_blocks = static_system_blocks(
             local_git,
             shell=Shell("bash", "C:\\Program Files\\Git\\bin\\bash.exe"),
@@ -399,5 +403,17 @@ class TestRemoteSystemPrompt:
         assert "<shell-notes> shell 語法" in local_by_name
         assert "Git Bash on Windows" in local_by_name["<shell-notes> shell 語法"]
         assert "Remote target:" not in local_by_name["<env> 環境"]
-        assert f"Working directory: {local_git}" in local_by_name["<env> 環境"]
-        assert "Is git repo: True" in local_by_name["<env> 環境"]
+        assert "Working directory:" not in local_by_name["<env> 環境"]
+        assert "Is git repo:" not in local_by_name["<env> 環境"]
+        local_full_env = next(
+            b.text for b in system_blocks(
+                local_git,
+                "default",
+                shell=Shell("bash", "C:\\Program Files\\Git\\bin\\bash.exe"),
+                language="English",
+                home=home,
+            )
+            if b.name == "<env> 環境"
+        )
+        assert f"Working directory: {local_git}" in local_full_env
+        assert "Is git repo: True" in local_full_env

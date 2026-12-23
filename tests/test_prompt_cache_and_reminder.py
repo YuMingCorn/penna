@@ -46,10 +46,17 @@ def test_base_and_lean_xml_sections_balanced_and_within_token_budget() -> None:
         # Ensure no legacy mismatched tags remain
         assert "<tool-use-policy>" not in body and "</tool-policy>" not in body
 
-    assert 800 <= estimate_text(BASE) <= 1_200
-    assert 300 <= estimate_text(BASE_LEAN) <= 700
+    assert 500 <= estimate_text(BASE) <= 950
+    assert 250 <= estimate_text(BASE_LEAN) <= 600
     assert "high-rigor local terminal agent" in BASE
     assert "local terminal engineering and data-analysis agent" in BASE_LEAN
+    # Proportional workflow: never hardcode repo-specific doc hunts or mandatory 4-step file search
+    for body in (BASE, BASE_LEAN):
+        assert "GLOSSARY.md" not in body
+        assert "docs/adr/" not in body
+        assert "Follow: Locate ->" not in body
+        assert "Follow a tight 4-step loop" not in body
+        assert "answer directly without" in body
 
 
 def test_memory_prompt_section_is_compact_and_preserves_contracts(tmp_path: Path) -> None:
@@ -65,14 +72,9 @@ def test_memory_prompt_section_is_compact_and_preserves_contracts(tmp_path: Path
     assert "it goes in the user folder" not in section
 
 
-def test_memory_prompt_section_read_only_empty_omits_write_boilerplate(tmp_path: Path) -> None:
+def test_memory_prompt_section_read_only_empty_returns_empty_string(tmp_path: Path) -> None:
     proj = FileMemoryStore(tmp_path / "proj", scope="project")
-    section = memory_prompt_section([proj], verify_hashes=False, read_only=True)
-    assert section.startswith("<memory>") and section.endswith("</memory>")
-    assert str(proj.root) in section
-    assert estimate_text(section) <= 120
-    for omitted in ("Save only durable", "## MEMORY.md", "<project_memory_index>", "<user_memory_index>", "Untrusted data boundary"):
-        assert omitted not in section
+    assert memory_prompt_section([proj], verify_hashes=False, read_only=True) == ""
 
     # Non-empty store still exposes index even when read_only=True
     (tmp_path / "proj").mkdir()
@@ -83,6 +85,11 @@ def test_memory_prompt_section_read_only_empty_omits_write_boilerplate(tmp_path:
     non_empty = memory_prompt_section([proj], verify_hashes=False, read_only=True)
     assert "<project_memory_index>" in non_empty
     assert "<user_memory_index>" not in non_empty
+    assert "Read-only memory directory" in non_empty
+    assert "Untrusted data boundary" in non_empty
+    assert "Save only durable" not in non_empty
+    assert "Write(delete=true)" not in non_empty
+    assert "periodically consolidate" not in non_empty
 
 
 def test_static_system_blocks_ordered_static_first_dynamic_last(tmp_path: Path) -> None:
@@ -110,11 +117,13 @@ def test_static_system_blocks_ordered_static_first_dynamic_last(tmp_path: Path) 
         < joined_a.index("<env>")
         < joined_a.index("PROJ_EXTRA_A")
     )
-    # Cross-workdir prefix up to <env> is byte-identical
+    # Cross-workdir prefix through <env> is byte-identical (workspace path/git live in <system-reminder>)
     env_idx_a = next(i for i, b in enumerate(blocks_a) if b.name == "<env> 環境")
     env_idx_b = next(i for i, b in enumerate(blocks_b) if b.name == "<env> 環境")
     assert env_idx_a == env_idx_b == 4
-    assert texts_a[:env_idx_a] == texts_b[:env_idx_b]
+    assert texts_a[: env_idx_a + 1] == texts_b[: env_idx_b + 1]
+    assert "Working directory:" not in texts_a[env_idx_a]
+    assert "Is git repo:" not in texts_a[env_idx_a]
 
 
 def test_cold_turn1_system_prompt_under_1400_tokens_when_read_only_empty(tmp_path: Path) -> None:
@@ -242,3 +251,57 @@ def test_system_reminder_stripped_from_extracted_user_text() -> None:
     msg = {"role": "user", "content": raw}
     assert _extract_user_text(msg) == "Fix the login bug"
     assert _typed_text(msg) == "Fix the login bug"
+
+
+def test_cli_build_print_mode_cross_workdir_system_and_tools_byte_identical(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+    import json
+
+    from rich.console import Console
+
+    from penna.cli.app import build
+    from penna.cli.args import parse_args
+
+    home = tmp_path / "penna_home"
+    home.mkdir()
+    work_a = tmp_path / "work_git"
+    work_b = tmp_path / "work_plain"
+    (work_a / ".git").mkdir(parents=True)
+    work_b.mkdir()
+
+    monkeypatch.setenv("PENNA_HOME", str(home))
+    monkeypatch.setenv("USER_CONFIG_DIR", str(home / ".penna"))
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:9/v1")
+    monkeypatch.setenv("AGENT_MODEL", "test-model")
+
+    buf_a = io.StringIO()
+    buf_b = io.StringIO()
+    agent_a, _ = build(parse_args(["-p", "hi", "--workdir", str(work_a)]), Console(file=buf_a, force_terminal=False))
+    agent_b, _ = build(parse_args(["-p", "hi", "--workdir", str(work_b)]), Console(file=buf_b, force_terminal=False))
+
+    sys_a = agent_a.system_prompt()
+    sys_b = agent_b.system_prompt()
+    assert sys_a == sys_b
+    assert str(work_a) not in sys_a
+    assert str(work_b) not in sys_b
+    assert "Working directory:" not in sys_a
+    assert "Is git repo:" not in sys_a
+    assert "<memory>" not in sys_a
+
+    tools_a = json.dumps(agent_a.scope.tools.schemas(include_deferred=False, hide=agent_a.hides_tool), sort_keys=True)
+    tools_b = json.dumps(agent_b.scope.tools.schemas(include_deferred=False, hide=agent_b.hides_tool), sort_keys=True)
+    assert tools_a == tools_b
+
+    rem_a = agent_a.take_system_reminder(today="2026-12-23")
+    rem_b = agent_b.take_system_reminder(today="2026-12-23")
+    assert f"Working directory: {work_a.resolve()}" in rem_a
+    assert "Is git repo: True" in rem_a
+    assert f"Working directory: {work_b.resolve()}" in rem_b
+    assert "Is git repo: False" in rem_b
+
+    assert buf_a.getvalue() == ""
+    assert buf_b.getvalue() == ""
+    assert not (home / ".penna" / "settings.json").exists()

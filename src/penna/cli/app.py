@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 import sys
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Coroutine, Sequence
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
@@ -46,6 +46,7 @@ if TYPE_CHECKING:
     from penna.context.config import Config, LoadedEnv
     from penna.context.project import InstructionFile
     from penna.context.settings import Settings
+    from penna.model.client import ModelClient
     from penna.permission.engine import PermissionEngine
     from penna.permission.trust import TrustDecision
     from penna.runtime.agent.agent import Agent
@@ -417,7 +418,7 @@ def _attach_workspace_features(
         plugin_paths=settings.plugin_paths,
         disabled_plugins=settings.disabled_plugins,
         approved_plugin_exec=settings.approved_plugin_exec,
-        memory_read_only=True if is_remote else bool(cfg.restrict_project),
+        memory_read_only=True if is_remote else bool(agent.config.memory_read_only),
         remote_workdir=remote.cwd if remote is not None else None,
         remote_instructions=remote_instructions if is_remote else (),
     )
@@ -521,9 +522,11 @@ def build(
     from penna.tools.mcp.oauth import OAuthTokenStore
     from penna.tools.web_search import SearchConfig, SearchError, validate_search_config
 
+    print_mode = getattr(args, "prompt", None) is not None
+    sync_user = (not print_mode) or (user_config_dir() / "settings.baseline.json").is_file()
     (cfg, settings, mode, loaded, child_env, project_env_names,
      default_node, node_errors, node_warnings) = _load_config_and_settings(
-        args, console, resolve_node=True, loaded_env=loaded_env, remote=remote
+        args, console, resolve_node=True, sync_user=sync_user, loaded_env=loaded_env, remote=remote
     )
 
     is_remote = remote is not None
@@ -570,7 +573,11 @@ def build(
     run_config = RunConfig(mode=mode, max_turns=cfg.max_turns, compaction=compaction_for(cfg), language=cfg.language,
                            guards=profile_guards(cfg), memory_select=cfg.memory_select,
                            memory_recall=cfg.memory_recall,
-                           memory_read_only=True if is_remote else bool(cfg.restrict_project),
+                           memory_read_only=(
+                               True
+                               if (is_remote or (print_mode and not bool(getattr(args, "allow_memory_write", False))))
+                               else bool(cfg.restrict_project)
+                           ),
                            memory_extraction_skip_external=cfg.memory_extraction_skip_external,
                            llm_judges_enabled=cfg.llm_judges_enabled,
                            token_budget=cfg.max_query_tokens or "auto")
@@ -645,6 +652,12 @@ def build(
         remote=remote,
         remote_instructions=remote_instructions,
     )
+    if print_mode:
+        defer_in_print = ["TaskCreate", "TaskUpdate", "TaskGet", "KillShell"]
+        if agent.services.project is not None and not agent.services.project.skills:
+            defer_in_print.append("Skill")
+        agent.scope.tools.set_deferred(defer_in_print, True)
+        agent.refresh_system_prompt()
     return agent, cfg
 
 
@@ -787,6 +800,21 @@ async def settle_other_nodes(agent: Agent) -> None:
     pool = agent.services.model_pool
     if len(pool.models) > 1:
         await pool.probe_non_lead(lead=agent.lead_model)
+
+
+async def _probe_print_mode_lead(agent: Agent, lead: ModelClient) -> None:
+    """Probe the lead context window (plus name/secondary nodes only when needed) in -p mode."""
+    import asyncio
+
+    probe_tasks: list[Coroutine[object, object, object]] = [lead.probe_context_window()]
+    if not (getattr(lead, "name", "") or ""):
+        probe_tasks.append(lead.resolve_name())
+    pool = agent.services.model_pool
+    if pool is not None and len(pool.models) > 1:
+        probe_tasks.append(settle_other_nodes(agent))
+    await asyncio.gather(*probe_tasks)
+    if agent.scope.model is None:
+        agent.scope.model = lead
 
 
 def _apply_slot_memory_policy(
@@ -1536,13 +1564,7 @@ async def run_session(args: argparse.Namespace, boot: BootstrapState, console: C
         lead = agent.lead_model
         if print_mode:
             if lead is not None:
-                name, _, _ = await asyncio.gather(
-                    lead.resolve_name(), lead.probe_context_window(), settle_other_nodes(agent),
-                )
-                if agent.scope.model is None:
-                    agent.scope.model = lead
-            else:
-                name = ""
+                await _probe_print_mode_lead(agent, lead)
             return await _run_print_mode(args, console, agent, cfg, out, json_out=json_out)
 
         if lead is not None and agent.scope.model is None:

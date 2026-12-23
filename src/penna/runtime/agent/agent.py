@@ -225,7 +225,7 @@ class Agent:
     services: RuntimeServices
     scope: AgentScope
     _frozen_prompt: tuple[list[Block], list[str]] | None = field(default=None, init=False, repr=False)
-    _last_reminded_state: tuple[str, str] | None = field(default=None, init=False, repr=False)
+    _last_reminded_state: tuple[str, str, str, bool, str] | None = field(default=None, init=False, repr=False)
     _tokens: Tokens | None = field(default=None, init=False, repr=False)
     sidecar: Sidecar | None = field(default=None, init=False, repr=False)
     session_context: str = field(default="", init=False, repr=False)
@@ -370,13 +370,33 @@ class Agent:
             self.services.checkpoints.adopt(session.checkpoint_records())
 
     def take_system_reminder(self, *, today: str | None = None) -> str:
-        """Return a late-bound <system-reminder> on first turn or whenever date/permission mode changes."""
+        """Return a late-bound <system-reminder> on first turn or whenever date, mode, or workspace state changes."""
         date_str = today or time.strftime("%Y-%m-%d")
-        state = (date_str, self.config.mode)
+        remote = self.services.remote
+        if remote is not None and remote.worker_info is not None:
+            remote_target = remote.canonical_uri
+            remote_workdir = remote.cwd
+            is_git_repo = bool(remote.is_git_repo)
+            workdir_str = remote_workdir or str(self.scope.workdir)
+        else:
+            remote_target = ""
+            remote_workdir = None
+            is_git_repo = (self.scope.workdir / ".git").exists()
+            workdir_str = str(self.scope.workdir)
+        state = (date_str, self.config.mode, remote_target, is_git_repo, workdir_str)
         if self._last_reminded_state == state:
             return ""
         self._last_reminded_state = state
-        return system_reminder(self.config.mode, today=date_str)
+        return system_reminder(
+            self.config.mode,
+            today=date_str,
+            is_lead=self.scope.is_lead,
+            workdir=self.scope.workdir,
+            is_git_repo=is_git_repo,
+            remote_target=remote_target or None,
+            remote_workdir=remote_workdir,
+            remote_is_git_repo=is_git_repo if remote_target else None,
+        )
 
     async def begin_session(self, source: str) -> list[ev.HookRan]:
         origin = HookOrigin(self.scope.session, self.scope.name, self.scope.depth)
