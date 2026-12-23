@@ -36,6 +36,7 @@ if TYPE_CHECKING:
 CLEARED = "[舊的工具輸出已清除以節省上下文；需要的話請重新執行工具取得]"
 _CLEARED_HEAD = "[舊的工具輸出已清除以節省上下文"
 _POINTER_HEAD = "<context-pointer"
+_POINTER_END = "</context-pointer>"
 
 
 def context_pointer(
@@ -2184,16 +2185,46 @@ def extract_structured_state(
     )
 
 
+def _split_error_summary(text: str) -> tuple[str, str]:
+    if not text.startswith("[error summary: "):
+        return "", text
+    nl = text.find("\n")
+    if nl == -1:
+        return (text, "") if text.endswith("]") else ("", text)
+    head = text[:nl]
+    if not head.endswith("]"):
+        return "", text
+    return head, text[nl + 1 :]
+
+
+def _split_trailing_pointer(text: str) -> tuple[str, str]:
+    if not text.endswith(_POINTER_END):
+        return text, ""
+    start = text.rfind(_POINTER_HEAD)
+    if start == -1 or (start > 0 and text[start - 1] != "\n"):
+        return text, ""
+    block = text[start:]
+    if block.count(_POINTER_HEAD) != 1 or block.count(_POINTER_END) != 1:
+        return text, ""
+    open_end = block.find(">")
+    if open_end == -1 or open_end >= len(block) - len(_POINTER_END):
+        return text, ""
+    return (text[: start - 1] if start > 0 else ""), block
+
+
 def _truncate_with_budget(orig: str, head: int, tail: int, placeholder: str, *, pointer: str = "") -> str:
-    err = _error_excerpt(orig)
+    existing_err, without_err = _split_error_summary(orig)
+    core, existing_pointer = _split_trailing_pointer(without_err)
+    err = existing_err or _error_excerpt(core)
     if head == 0 and tail == 0:
         return f"{err}\n{placeholder}" if err else placeholder
-    if len(orig) <= head + tail + 60:
+    if len(core) <= head + tail + 60:
         return orig
-    cut = len(orig) - head - tail
-    body = f"{orig[:head]}\n…[省略 {cut} 字]…\n{orig[-tail:]}"
-    if pointer:
-        body = f"{body}\n{pointer}"
+    cut = len(core) - head - tail
+    body = f"{core[:head]}\n…[省略 {cut} 字]…\n{core[-tail:]}"
+    active_pointer = pointer or existing_pointer
+    if active_pointer:
+        body = f"{body}\n{active_pointer}"
     return f"{err}\n{body}" if err and err not in body else body
 
 
@@ -2232,8 +2263,12 @@ def progressive_hard_truncate(
     if total <= target_tokens:
         return out, len(truncated)
     occ_by_idx = _tool_occurrences(out)
-    tool_indices = [i for i, m in enumerate(out) if m.get("role") == "tool"
-                    and (isinstance(m.get("content"), str) or image_count(m.get("content")))]
+    tool_indices = [
+        i for i, m in enumerate(out)
+        if m.get("role") == "tool"
+        and not is_cleared(m.get("content"))
+        and (isinstance(m.get("content"), str) or image_count(m.get("content")))
+    ]
     tool_orig = {i: str(without_images(out[i]["content"])) for i in tool_indices}
     tool_paths = {
         i: _resolve_path(path_for, str(out[i].get("tool_call_id") or ""), occ_by_idx.get(i, 0))
