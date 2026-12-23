@@ -29,7 +29,7 @@ def _bracket_count(text: str | bytes) -> int:
 def loads_untrusted(text: str | bytes) -> Any:
     try:
         value = json.loads(text)
-        if _bracket_count(text) > _BRACKETS_NEEDED_FOR_DEEP_NESTING:
+        if len(text) > _BRACKETS_NEEDED_FOR_DEEP_NESTING and _bracket_count(text) > _BRACKETS_NEEDED_FOR_DEEP_NESTING:
             json.dumps(value)
         return value
     except RecursionError as e:

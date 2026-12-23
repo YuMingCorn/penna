@@ -10,13 +10,13 @@ if TYPE_CHECKING:
     import asyncio
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Activity:
     label: str
     retry_until: float | None = None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class RunningTool:
     id: str
     name: str
@@ -29,7 +29,7 @@ CardState = Literal["running", "success", "error", "canceled"]
 MAX_CARDS = 200
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ToolMeta:
     output_mode: str = ""
     file_path: str = ""
@@ -37,7 +37,7 @@ class ToolMeta:
     limit: int | None = None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ToolCard:
     id: str
     name: str
@@ -53,7 +53,7 @@ class ToolCard:
     coalesced: tuple[ToolCard, ...] = ()
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ThinkingCard:
     id: str
     chars: int = 0
@@ -66,7 +66,7 @@ class ThinkingCard:
 AgentState = Literal["running", "done", "failed", "stopped"]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class AgentCard:
     """逐字稿裡一個子 agent 的區塊：兩行標題＋狀態；它的工具卡收在 children，Ctrl+O 才展開。"""
     id: str
@@ -89,7 +89,7 @@ class AgentCard:
 Card = ToolCard | ThinkingCard | AgentCard
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class AppState:
     activity: Activity | None = None
     request_started: float | None = None
@@ -204,7 +204,7 @@ class AppStateStore:
         return nxt
 
 
-@dataclass
+@dataclass(slots=True)
 class Choice:
     key: str
     label: str
