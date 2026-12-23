@@ -205,38 +205,55 @@ def test_tui_context_recap_tasks_and_clear_commands(tmp_path: Path, case: str):
 # ====================================================================================================================
 
 @pytest.mark.parametrize(
-    ("tab_key", "expected_marker"),
+    ("right_steps", "expected_marker", "expected_body"),
     [
-        ("1", "1 Installed"),
-        ("2", "2 Discover"),
-        ("3", "3 Marketplaces"),
-        ("4", "4 Errors"),
+        (0, "[Installed]", "navpack"),
+        (1, "[Discover]", "Marketplace"),
+        (2, "[Marketplaces]", "尚未加入任何 Marketplace"),
+        (3, "[Errors]", None),
     ],
     ids=["tab-1-installed", "tab-2-discover", "tab-3-marketplaces", "tab-4-errors"],
 )
-def test_tui_plugins_panel_4_tab_navigation_and_esc_close(tmp_path: Path, tab_key: str, expected_marker: str):
+def test_tui_plugins_panel_4_tab_navigation_and_esc_close(
+    tmp_path: Path, right_steps: int, expected_marker: str, expected_body: str | None
+):
     home = tmp_path / "home"
     _make_pack(home / ".penna" / "plugins" / "navpack", name="navpack", skills={"s": ("S desc", "body")}, with_hooks=True)
 
     with TuiModelServer([]) as server:
         with open_tui(tmp_path / "work", server, home=home, memory_extraction=False) as term:
             submit(term, "/plugins", echo=False)
-            term.wait_for("1 Installed", 15)
+            term.wait_for("[Installed]", 15)
+            term.wait_for("[檢視] [停用] [授權] [移除]", 10)
             assert locate(term, "navpack") is not None, term.dump()
 
-            term.send(tab_key)
+            # Move focus from body -> toolbar -> tabs via pure D-pad
+            term.send(UP + UP)
+            term.wait_until(
+                lambda: any(line.startswith("❯") and "Plugin Packs" in line for line in term.screen_lines()),
+                10,
+                "tabs zone focused",
+            )
+            if right_steps:
+                term.send(RIGHT * right_steps)
             term.wait_for(expected_marker, 10)
+            if expected_body is not None:
+                term.wait_for(expected_body, 10)
+            else:
+                term.wait_until(
+                    lambda: "無警告或錯誤" in term.screen_text() or any(line.startswith("  [") for line in term.screen_lines()),
+                    10,
+                    "errors tab body content",
+                )
             term.wait_stable(0.3)
 
-            if tab_key != "1":
-                # First Esc steps back to Installed tab, second Esc closes panel
-                term.send(ESC)
-                term.wait_for("[1 Installed]", 10)
-                term.wait_stable(0.1)
-                term.send(ESC)
-            else:
-                term.send(ESC)
-            term.wait_until(lambda: locate(term, "1-4/←/→ 頁籤") is None, 10, "plugins panel to close")
+            # Under ADR 0012, Esc closes directly from any tab without a silent tab jump
+            term.send(ESC)
+            term.wait_until(
+                lambda: locate(term, "Plugin Packs") is None and locate(term, "[重新整理]") is None,
+                10,
+                "plugins panel to close",
+            )
 
 
 @pytest.mark.parametrize("action", ["trust_confirm_y", "trust_cancel_n", "toggle_disable_enter", "detail_tab_and_esc"])
@@ -247,41 +264,43 @@ def test_tui_plugins_panel_trust_toggle_and_detail_navigation(tmp_path: Path, ac
     with TuiModelServer([]) as server:
         with open_tui(tmp_path / "work", server, home=home, memory_extraction=False) as term:
             submit(term, "/plugins", echo=False)
-            term.wait_for("1-4/←/→ 頁籤", 15)
+            strip = "[檢視] [停用] [授權] [移除]"
+            term.wait_for(strip, 15)
             term.wait_stable(0.3)
 
             if action == "trust_confirm_y":
-                term.send("t")
-                term.wait_until(lambda: "確認" in term.screen_text() or "[y/N]" in term.screen_text() or "y/n" in term.screen_text().lower(), 10, "trust prompt")
-                term.send("y")
+                term.send(RIGHT * 2 + "\r")                             # focus [授權], open in-place confirm pair
+                term.wait_for("[確認授權] [取消]", 10)
+                term.send(LEFT + "\r")                                  # default is [取消]; Left -> [確認授權]
                 term.wait_for("已授權啟用", 10)
                 term.send(ESC)
-                term.wait_until(lambda: locate(term, "1-4/←/→ 頁籤") is None, 10, "panel close")
+                term.wait_until(lambda: locate(term, "Plugin Packs") is None, 10, "panel close")
                 saved = json.loads((home / ".penna" / "settings.json").read_text(encoding="utf-8"))
                 assert "actpack" in saved.get("approvedPluginExec", [])
             elif action == "trust_cancel_n":
-                term.send("t")
-                term.wait_stable(0.3)
-                term.send("n")
-                term.wait_stable(0.3)
+                term.send(RIGHT * 2 + "\r")                             # focus [授權], open in-place confirm pair
+                term.wait_for("[確認授權] [取消]", 10)
+                term.send("\r")                                         # default focus is [取消] -> cancels safely
+                term.wait_for("已取消授權變更", 10)
+                term.wait_for(strip, 10)
                 term.send(ESC)
-                term.wait_until(lambda: locate(term, "1-4/←/→ 頁籤") is None, 10, "panel close")
+                term.wait_until(lambda: locate(term, "Plugin Packs") is None, 10, "panel close")
                 saved = json.loads((home / ".penna" / "settings.json").read_text(encoding="utf-8"))
                 assert "actpack" not in saved.get("approvedPluginExec", [])
             elif action == "toggle_disable_enter":
-                term.send("\r")
+                term.send(RIGHT + "\r")                                 # focus [停用], toggle immediately
                 term.wait_for("已停用 Plugin Pack actpack", 10)
                 term.send(ESC)
-                term.wait_until(lambda: locate(term, "1-4/←/→ 頁籤") is None, 10, "panel close")
+                term.wait_until(lambda: locate(term, "Plugin Packs") is None, 10, "panel close")
                 saved = json.loads((home / ".penna" / "settings.json").read_text(encoding="utf-8"))
                 assert "actpack" in saved.get("disabledPlugins", [])
             else:
-                term.send(TAB)
-                term.wait_for("Tab/Esc/q 回清單", 10)
-                term.send(ESC)
-                term.wait_for("1-4/←/→ 頁籤", 10)
-                term.send(ESC)
-                term.wait_until(lambda: locate(term, "1-4/←/→ 頁籤") is None, 10, "panel close")
+                term.send("\r")                                         # default focus is [檢視] -> open detail view
+                term.wait_for("詳情：actpack", 10)
+                term.send(ESC)                                          # Esc returns from detail view to list
+                term.wait_for(strip, 10)
+                term.send(ESC)                                          # second Esc closes panel
+                term.wait_until(lambda: locate(term, "Plugin Packs") is None, 10, "panel close")
 
 
 @pytest.mark.parametrize("case", ["plugins_list", "plugins_trust_and_untrust", "plugins_install_project_scope", "plugins_marketplace_add_and_list"])

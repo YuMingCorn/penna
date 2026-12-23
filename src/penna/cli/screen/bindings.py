@@ -365,27 +365,14 @@ def bind_footer_keys(screen: FullScreen, kb: KeyBindings, filters: dict[str, Any
         _footer_jump(0)
 
     @kb.add("up", filter=in_footer)
-    @kb.add("k", filter=in_footer)
     def _footer_up(event):
         _footer_step(-1)
 
     @kb.add("down", filter=in_footer)
-    @kb.add("j", filter=in_footer)
     def _footer_down(event):
         _footer_step(1)
 
-    @kb.add("g", filter=in_footer)
-    @kb.add("home", filter=in_footer)
-    def _footer_first(event):
-        _footer_jump(0)
-
-    @kb.add("G", filter=in_footer)
-    @kb.add("end", filter=in_footer)
-    def _footer_last(event):
-        _footer_jump(-1)
-
     @kb.add("enter", filter=in_footer)
-    @kb.add("right", filter=in_footer)
     def _footer_open_detail(event):
         sel = screen._resolve_footer_sel()
         if sel is None:
@@ -393,24 +380,30 @@ def bind_footer_keys(screen: FullScreen, kb: KeyBindings, filters: dict[str, Any
         screen.open_activity_viewer(initial_id=sel, initial_subview="detail")
 
     @kb.add("escape", filter=in_footer, eager=True)
-    @kb.add("q", filter=in_footer)
     def _footer_exit(event):
         screen._select_footer(None)
 
-    for _ignored in ("left", "tab", "s-tab", "space", "backspace", "delete", "insert"):
+    for _ignored in (
+        "left",
+        "right",
+        "tab",
+        "s-tab",
+        "space",
+        "pageup",
+        "pagedown",
+        "home",
+        "end",
+        "backspace",
+        "delete",
+        "insert",
+    ):
         @kb.add(_ignored, filter=in_footer)
         def _footer_ignore(event):
             pass
 
     @kb.add("<any>", filter=in_footer)
     def _footer_any(event):
-        data = event.data or ""
-        if len(data) != 1 or ord(data) <= 32 or not data.isprintable():
-            return
-        screen._select_footer(None)
-        buf = screen.input_area.buffer
-        delete_selection(buf)
-        buf.insert_text(data)
+        pass
 
     add_screen_action_bindings(
         kb,

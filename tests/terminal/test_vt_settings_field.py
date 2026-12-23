@@ -176,7 +176,7 @@ async def test_vt_tab_into_models_picker_commit_node_form_dirty_esc_delete_confi
     )
     from penna.model.pool import VALID_ROLES, ModelNodeConfig
 
-    from .keys import DOWN, RIGHT
+    from .keys import DOWN, LEFT, RIGHT, UP
     from .vt import wait_until
 
     nodes: dict[str, ModelNodeConfig] = {
@@ -232,42 +232,47 @@ async def test_vt_tab_into_models_picker_commit_node_form_dirty_esc_delete_confi
         router._tty_session = object()
         opened = asyncio.create_task(router.open_panel(panel))
         try:
-            # Tab from Config into Models
-            pipe.send_text("\t")
-            assert await wait_until(lambda: panel.tab == "Models")
+            # Pure D-pad: Up from Config body -> Toolbar -> Tabs -> Right to Models -> Down -> Down into body
+            pipe.send_text(UP * 2 + RIGHT + DOWN * 2)
+            assert await wait_until(lambda: panel.tab == "Models" and panel.zone == "body")
 
-            # Move down to subagent role (scope -> n1 -> n2 -> lead -> subagent = 4 DOWN) and commit picker on Enter
+            # Tab is swallowed in strict 6-key D-pad mode
+            pipe.send_text("\t")
+            await asyncio.sleep(0.05)
+            assert panel.zone == "body"
+
+            # Move down to subagent role (n1 -> n2 -> add -> lead -> subagent = 4 DOWN) and commit picker on Enter
             pipe.send_text(DOWN * 4)
             assert await wait_until(lambda: panel.current_model_row() == ("role", "subagent"))
             pipe.send_text(ENTER + RIGHT + ENTER)      # "" -> n1 -> commit immediately
             assert await wait_until(lambda: routes["subagent"] == "n1" and panel.model_picking is None)
 
-            # Open inline NodeForm via `a`, dirty a field, press Esc -> dirty confirm -> d discards and returns to Models
-            pipe.send_text("a")
+            # Open inline NodeForm via Creation Slot (+ 新增模型…): UP * 2 from subagent -> Enter
+            pipe.send_text(UP * 2 + ENTER)
             assert await wait_until(lambda: panel.subview == "form" and panel.form is not None)
             pipe.send_text(ENTER + "dirty-node" + ENTER)
             assert await wait_until(lambda: panel.form is not None and panel.form.draft.name == "dirty-node")
             pipe.send_text(ESC)
             assert await wait_until(lambda: panel.form is not None and panel.form.confirm_discard is True, 3.0)
-            pipe.send_text("d")
+            pipe.send_text(LEFT + ENTER)               # [繼續編輯] -> [放棄變更]
             assert await wait_until(lambda: panel.subview == "main")
             assert not panel.closed
 
-            # Delete n2: d -> n cancels -> d -> y deletes
-            pipe.send_text("g" + DOWN * 2)             # top (scope) -> n1 -> n2
+            # Delete n2 via Inline Action Strip: UP from add -> n2 -> RIGHT * 2 ([刪除]) -> Enter
+            pipe.send_text(UP)
             assert await wait_until(lambda: panel.current_model_row() == ("node", "n2"))
-            pipe.send_text("d")
-            assert await wait_until(lambda: panel.confirm_delete == "n2")
-            pipe.send_text("n")
-            assert await wait_until(lambda: panel.confirm_delete is None)
+            pipe.send_text(RIGHT * 2 + ENTER)          # [編輯] -> [探測] -> [刪除]
+            assert await wait_until(lambda: panel.strip.confirm is not None)
+            pipe.send_text(ENTER)                      # default focus is [取消] -> never destroys!
+            assert await wait_until(lambda: panel.strip.confirm is None)
             assert "n2" in nodes
-            pipe.send_text("d")
-            assert await wait_until(lambda: panel.confirm_delete == "n2")
-            pipe.send_text("y")
+            pipe.send_text(ENTER)                      # [刪除] still focused on n2
+            assert await wait_until(lambda: panel.strip.confirm is not None)
+            pipe.send_text(LEFT + ENTER)               # [取消] -> [確認刪除]
             assert await wait_until(lambda: "n2" not in nodes)
 
-            # q closes panel cleanly
-            pipe.send_text("q")
+            # Esc closes panel cleanly
+            pipe.send_text(ESC)
             assert await asyncio.wait_for(opened, 5.0) is True
             assert panel.closed is True
         finally:

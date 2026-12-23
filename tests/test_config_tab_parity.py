@@ -10,9 +10,6 @@ import pytest
 from penna.cli.commands import HIDDEN_CONFIG_UI_KEYS, config_rows
 from penna.cli.panels.common import cwidth
 from penna.cli.panels.panel import (
-    HINT_CONFIG,
-    HINT_FILTER,
-    MODEL_SCOPE_ROW,
     READ_ONLY_USER_SCOPE,
     ConfigRow,
     ConstantRow,
@@ -138,8 +135,19 @@ def test_config_section_headers_wide_and_narrow_shedding() -> None:
     assert all(cwidth(ln) <= 30 for ln in ultra_narrow_lines)
 
 
+def _open_config_filter(panel: SettingsPanel) -> None:
+    while panel.zone != "toolbar":
+        press(panel, "up")
+    assert panel.toolbar_focus is not None
+    seen: set[str] = set()
+    while panel.toolbar_focus != "filter":
+        assert panel.toolbar_focus not in seen, f"filter not in toolbar: {seen}"
+        seen.add(panel.toolbar_focus)
+        press(panel, "right")
+    press(panel, "enter")
+
+
 def test_config_live_filter_matches_key_group_and_description_and_handles_keys(tmp_path: Path) -> None:
-    assert "/ 篩選" in HINT_CONFIG
     app = make_app(tmp_path)
     constants = [
         ConstantRow("ALPHA", "A", "1", "1", "default", "1", "1 ~ 2", False, "alpha"),
@@ -147,13 +155,16 @@ def test_config_live_filter_matches_key_group_and_description_and_handles_keys(t
     panel = _make_panel(config_rows(app), constants=constants)
 
     initial_text = text(panel.render(100, 20))
-    assert "共 39 項 · 按 / 篩選" in initial_text
+    assert "共 39 項" in initial_text
+    assert "[篩選…]" in initial_text
+    assert "按 / 篩選" not in initial_text
+    assert "寫入範圍: user" in initial_text.splitlines()[1]
 
-    # Enter live filter mode with `/`
-    press(panel, "/")
+    # Enter live filter mode via top Toolbar [篩選…] button (no memorized single-letter `/`)
+    _open_config_filter(panel)
     assert panel.config_filtering is True
     assert panel.editing is True
-    assert HINT_FILTER in text(panel.render(100, 20))
+    assert panel.zone == "toolbar"
 
     # Live match by section title before pressing Enter
     panel.field.text = "執行沙盒"
@@ -162,22 +173,22 @@ def test_config_live_filter_matches_key_group_and_description_and_handles_keys(t
         "sandbox_docker_image", "sandbox_wsl_distro",
     ]
     live_text = text(panel.render(100, 20))
-    assert "篩選 /" in live_text
+    assert "篩選:" in live_text
     assert "sandbox_backend" in live_text
     assert "language" not in live_text
 
-    # Lock filter with Enter -> selects first match, shows active filter count
+    # Lock filter with Enter -> selects first match, shows active filter count and [清除篩選] in toolbar
     press(panel, "enter")
     assert panel.config_filtering is False
     assert panel.editing is False
     assert panel.config_filter == "執行沙盒"
-    assert panel.cursor == 1
+    assert panel.cursor == 0
     locked_text = text(panel.render(100, 20))
-    assert "篩選 /執行沙盒（顯示 5 / 39 項）" in locked_text
-    assert MODEL_SCOPE_ROW in locked_text.splitlines()[2]
+    assert "篩選：執行沙盒（顯示 5 / 39 項）" in locked_text
+    assert "[清除篩選]" in locked_text.splitlines()[1]
 
     # Match by section description
-    press(panel, "/")
+    _open_config_filter(panel)
     panel.field.text = "死循環"
     press(panel, "enter")
     assert {r.key for r in panel.visible_config_rows()} == {
@@ -186,26 +197,26 @@ def test_config_live_filter_matches_key_group_and_description_and_handles_keys(t
     }
 
     # Match by item description (unique to trace_dir)
-    press(panel, "/")
+    _open_config_filter(panel)
     panel.field.text = "家目錄"
     press(panel, "enter")
     assert [r.key for r in panel.visible_config_rows()] == ["trace_dir"]
 
     # Match by key name
-    press(panel, "/")
+    _open_config_filter(panel)
     panel.field.text = "spinner_ping"
     press(panel, "enter")
     assert [r.key for r in panel.visible_config_rows()] == ["spinner_ping_pong"]
 
-    # Empty match keeps cursor at Row 0 (scope selector) safely
-    press(panel, "/")
+    # Empty match keeps cursor at 0 safely
+    _open_config_filter(panel)
     panel.field.text = "no_such_setting_xyz"
     press(panel, "enter")
     assert panel.cursor == 0
     assert "沒有符合篩選的設定" in text(panel.render(100, 20))
 
     # Esc inside filter input clears filter and exits filter mode without closing panel
-    press(panel, "/")
+    _open_config_filter(panel)
     panel.field.text = "theme"
     press(panel, "escape")
     assert panel.config_filtering is False
@@ -215,7 +226,7 @@ def test_config_live_filter_matches_key_group_and_description_and_handles_keys(t
     assert len(panel.visible_config_rows()) == 39
 
     # Independent from Constants tab filter
-    press(panel, "/")
+    _open_config_filter(panel)
     panel.field.text = "trace"
     press(panel, "enter")
     assert panel.config_filter == "trace"
@@ -252,24 +263,23 @@ def test_config_restart_badge_and_two_line_footer() -> None:
     ]
     panel = _make_panel(rows)
 
-    press(panel, "down")
     frags = panel.render(110, 14)
     lines = text(frags).splitlines()
     assert any(style == "fg:#eab308" and "重啟" in part for style, part in frags)
-    # Two-line footer above hint line: line -3 is description, line -2 is defaults/flags, line -1 is hint
-    assert "auto_memory：是否啟用記憶功能" in lines[-3]
-    assert "預設 true" in lines[-2]
-    assert "需重啟／下個對話生效" in lines[-2]
-    assert "被蓋過：project: false" in lines[-2]
+    # Two-line footer at bottom (no ActionBar): line -2 is description, line -1 is defaults/flags
+    assert "auto_memory：是否啟用記憶功能" in lines[-2]
+    assert "預設 true" in lines[-1]
+    assert "需重啟／下個對話生效" in lines[-1]
+    assert "被蓋過：project: false" in lines[-1]
 
-    # Switch to project scope and move to USER_SCOPE_KEYS row
-    press(panel, "home", "enter", "right", "enter")
-    press(panel, "down", "down")
+    # Switch to project scope via top toolbar and move to USER_SCOPE_KEYS row
+    press(panel, "up", "enter", "down", "down")
+    assert panel.config_scope == "project"
     proj_lines = text(panel.render(110, 14)).splitlines()
     assert READ_ONLY_USER_SCOPE in "\n".join(proj_lines)
-    assert "llm_judges_enabled：輔助模型判斷" in proj_lines[-3]
-    assert "預設 false" in proj_lines[-2]
-    assert "僅 user 範圍可修改" in proj_lines[-2]
+    assert "llm_judges_enabled：輔助模型判斷" in proj_lines[-2]
+    assert "預設 false" in proj_lines[-1]
+    assert "僅 user 範圍可修改" in proj_lines[-1]
 
 
 def test_config_scroll_keeps_header_visible_and_handles_tiny_height(tmp_path: Path) -> None:
@@ -277,14 +287,14 @@ def test_config_scroll_keeps_header_visible_and_handles_tiny_height(tmp_path: Pa
     panel = _make_panel(config_rows(app))
 
     # Jump to first sandbox item; its preceding section header stays visible
-    sandbox_idx = next(i for i, r in enumerate(panel.rows) if r.key == "sandbox_backend") + 1
+    sandbox_idx = next(i for i, r in enumerate(panel.rows) if r.key == "sandbox_backend")
     panel.cursor = sandbox_idx
     lines = text(panel.render(100, 14)).splitlines()
     assert any("── 執行沙盒" in ln for ln in lines)
     assert any("❯ sandbox_backend" in ln for ln in lines)
 
-    # At very tight height (body_h=4 -> list_h=1), the focused row itself stays visible
-    panel.cursor = 1
+    # At very tight height (body_h=3 -> list_h=1), the focused row itself stays visible
+    panel.cursor = 0
     tiny_lines = text(panel.render(100, 8)).splitlines()
     assert any("❯ language" in ln for ln in tiny_lines)
 

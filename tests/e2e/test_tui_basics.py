@@ -106,15 +106,21 @@ def test_bare_model_opens_the_keyboard_panel_probes_in_place_and_esc_closes_it(t
     with TuiModelServer([]) as server:                                     # no chat request: the panel only probes
         with open_tui(tmp_path / "work", server) as term:
             submit(term, "/model", echo=False)
-            term.wait_for("寫入範圍", 15)                                  # row 0 is the scope selector
+            term.wait_for("[寫入範圍:", 15)                                # scope selector lives in the toolbar row
             assert locate(term, "Models 模型") is not None, term.dump()
+            assert locate(term, "[全部探測]") is not None, term.dump()
+            assert locate(term, "[ + 新增模型… ]") is not None, term.dump()
             assert locate(term, "角色分流") is not None, term.dump()
-            hint = "a 新增 · Enter 編輯 · d 刪除 · p 探測 · 角色分流即時寫入 · Esc/q 關閉"
-            term.send("\x1b[B")                                            # move down to the first node row
-            term.wait_for(hint, 15)                                        # the panel's key hint row
-            term.send("p")
+            strip = "[編輯] [探測] [刪除]"
+            term.wait_for(strip, 15)                                       # body opens focused on the first node row
+            term.wait_stable(0.2)
+            probes_before = len(server.probes)
+            term.send("\x1b[C\r")                                          # Right focuses [探測], Enter probes in place
+            term.wait_until(lambda: len(server.probes) > probes_before, 20,
+                            "a fresh /v1/models probe request")
             term.wait_until(lambda: any("OK (" in row for row in term.screen_lines()), 20,
                             "the probe result in the node row")
-            assert locate(term, hint) is not None, term.dump()             # the panel stayed open while probing
+            assert locate(term, strip) is not None, term.dump()            # the panel stayed open while probing
             term.send("\x1b")
-            term.wait_until(lambda: locate(term, hint) is None, 10, "the panel to close")
+            term.wait_until(lambda: locate(term, strip) is None and locate(term, "[寫入範圍:") is None, 10,
+                            "the panel to close")

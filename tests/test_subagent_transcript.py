@@ -274,19 +274,31 @@ def test_activity_panel_subagent_renders_styled_cards_toggle_and_preserves_shell
     assert "REPORT-TAIL" in collapsed_txt
     assert "Deep reasoning line 1" not in collapsed_txt
     assert "SECRET_READ_LINE" not in collapsed_txt
-    assert "o/Ctrl+O 展開/收合" in collapsed_txt
+    assert "[展開詳情]" in collapsed_txt
 
-    panel.insert("o")
+    panel.handle("up")
+    assert panel.zone == "toolbar"
+    assert panel.toolbar_focus == "expand"
+    panel.handle("enter")
     expanded_frags = panel.render(100, 40)
     expanded_txt = _flat_text(expanded_frags)
     assert "Deep reasoning line 1" in expanded_txt
     assert "SECRET_READ_LINE" in expanded_txt
+    assert "[收合詳情]" in expanded_txt
 
     panel.handle("c-o")
+    still_expanded_txt = _flat_text(panel.render(100, 40))
+    assert "SECRET_READ_LINE" in still_expanded_txt
+
+    panel.handle("enter")
     recollapsed_txt = _flat_text(panel.render(100, 40))
     assert "SECRET_READ_LINE" not in recollapsed_txt
 
+    # Cycle to bg_1 via toolbar [下一筆].
     panel.handle("right")
+    panel.handle("right")
+    assert panel.toolbar_focus == "next"
+    panel.handle("enter")
     assert panel.selected_item().id == "bg_1"
     shell_frags = panel.render(100, 20)
     shell_txt = _flat_text(shell_frags)
@@ -313,7 +325,13 @@ def test_activity_panel_shows_dropped_banner_and_scrolls_styled_lines():
     bottom_txt = _flat_text(panel.render(90, 18))
     assert f"item-{MAX_TIMELINE_ITEMS + 6}" in bottom_txt
 
-    panel.insert("g")
+    panel.handle("home")
+    assert panel._detail_top is None  # home is retired (strict 6-key D-pad)
+
+    for _ in range(panel._detail_last_max + 2):
+        panel.handle("up")
+        if panel.zone == "toolbar":
+            break
     top_txt = _flat_text(panel.render(90, 18))
     assert "已省略前 7 個早期項目" in top_txt
 
@@ -343,7 +361,7 @@ def test_render_subagent_detail_reuses_spill_cache(tmp_path: Path):
 
 
 @pytest.mark.asyncio
-async def test_add_panel_bindings_routes_ctrl_o_to_panel_handle():
+async def test_add_panel_bindings_ignores_ctrl_o_and_toggles_via_toolbar():
     tl = SubagentTimeline()
     tl.observe(ev.ToolCall(id="r1", name="Read", args={"file_path": "secret.py"}))
     tl.observe(ev.ToolResult(tool_call_id="r1", name="Read", content="1\tSECRET_READ_LINE\n", duration_s=0.1))
@@ -362,6 +380,10 @@ async def test_add_panel_bindings_routes_ctrl_o_to_panel_handle():
     assert "SECRET_READ_LINE" not in _flat_text(panel.render(100, 30))
 
     dispatch_screen_key(screen, "c-o")
+    assert "SECRET_READ_LINE" not in _flat_text(panel.render(100, 30))
+
+    dispatch_screen_key(screen, "up")
+    dispatch_screen_key(screen, "enter")
     assert "SECRET_READ_LINE" in _flat_text(panel.render(100, 30))
 
     dispatch_screen_key(screen, "escape")

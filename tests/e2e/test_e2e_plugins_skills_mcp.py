@@ -1921,7 +1921,7 @@ def test_plugin_manifest_custom_commands_and_malformed_types_emit_error(tmp_path
 
 
 def test_plugins_panel_secondary_tabs_viewport_scrolling(tmp_path: Path):
-    """BUG-14: Discover, Marketplaces, and Errors tabs scroll viewport to follow tab_cursor for 25+ items."""
+    """BUG-14: Discover, Marketplaces, and Errors tabs scroll viewport to follow tab_cursor for 25+ items using pure 6-key D-pad."""
     from penna.cli.panels.plugins import PluginsPanel
     from penna.context.plugins import (
         MarketplaceEntry,
@@ -1950,20 +1950,199 @@ def test_plugins_panel_secondary_tabs_viewport_scrolling(tmp_path: Path):
     def _rendered_text() -> str:
         return "".join(seg for _, seg in panel.render(96, 12))
 
-    for tab_key, expected_prefix in (("2", "plug-"), ("3", "mkt-"), ("4", "err-item-")):
-        panel.insert(tab_key)
-        assert f"❯ {expected_prefix}00" in _rendered_text() or f"{expected_prefix}00" in _rendered_text()
+    # Digit/home/end shortcuts are retired under ADR-0012
+    panel.insert("2")
+    assert panel.active_tab == "installed"
+
+    for expected_prefix in ("plug-", "mkt-", "err-item-"):
+        row_lead = "\u276f [error] " if expected_prefix == "err-item-" else "\u276f "
+        while panel.zone != "tabs":
+            panel.handle("up")
+        panel.handle("right")
+        panel.handle("down")
+        assert panel.zone == "toolbar"
+        assert "[\u91cd\u65b0\u6574\u7406]" in _rendered_text()
+        panel.handle("down")
+        assert panel.zone == "body"
+        assert f"{row_lead}{expected_prefix}00" in _rendered_text()
         for _ in range(25):
             panel.handle("down")
         txt25 = _rendered_text()
-        assert f"❯ {expected_prefix}25" in txt25 or (f"{expected_prefix}25" in txt25 and "❯ " in txt25), txt25
+        assert f"{row_lead}{expected_prefix}25" in txt25, txt25
         panel.handle("end")
+        assert panel.tab_cursor == 25
+        for _ in range(4):
+            panel.handle("down")
         txt29 = _rendered_text()
-        assert f"{expected_prefix}29" in txt29 and "❯ " in txt29, txt29
+        assert f"{row_lead}{expected_prefix}29" in txt29, txt29
         panel.handle("home")
+        assert panel.tab_cursor == 29
+        for _ in range(29):
+            panel.handle("up")
         txt0 = _rendered_text()
-        assert f"{expected_prefix}00" in txt0 and "❯ " in txt0, txt0
+        assert f"{row_lead}{expected_prefix}00" in txt0, txt0
 
+
+def test_plugins_panel_dpad_slot_action_contract(tmp_path: Path):
+    """ADR-0012: PluginsPanel enforces pure 6-key D-pad strips, detail view, narrow fold, and in-place confirms."""
+    from penna.cli.panels.plugins import PluginsPanel
+    from penna.cli.panels.widgets import NARROW_STRIP_BADGE
+    from penna.context.plugins import (
+        MarketplaceEntry,
+        PluginDiscoveryResult,
+        PluginMarketplace,
+        PluginNotice,
+        PluginPack,
+    )
+
+    state: dict[str, Any] = {
+        "enabled": True,
+        "approved": False,
+        "packs": [],
+        "events": [],
+    }
+
+    def _build_pack() -> PluginPack:
+        return PluginPack(
+            prefix="demo",
+            root=tmp_path / "demo",
+            source="penna_plugins",
+            enabled=state["enabled"],
+            description="Demo plugin pack",
+            has_hooks=True,
+            hooks_approved=state["approved"],
+            removable=True,
+        )
+
+    state["packs"] = [_build_pack()]
+
+    def _fetch() -> PluginDiscoveryResult:
+        return PluginDiscoveryResult(
+            packs=tuple(state["packs"]),
+            notices=(PluginNotice(code="warning", message="sample warning", severity="warning"),),
+        )
+
+    def _toggle(pack: PluginPack, enabled: bool) -> tuple[bool, str]:
+        state["enabled"] = enabled
+        state["packs"] = [_build_pack()]
+        state["events"].append(("toggle", pack.prefix, enabled))
+        return True, f"toggled:{enabled}"
+
+    def _trust(pack: PluginPack, approved: bool) -> tuple[bool, str]:
+        state["approved"] = approved
+        state["packs"] = [_build_pack()]
+        state["events"].append(("trust", pack.prefix, approved))
+        return True, f"trusted:{approved}"
+
+    def _remove(pack: PluginPack) -> tuple[bool, str]:
+        state["packs"] = []
+        state["events"].append(("remove", pack.prefix))
+        return True, f"removed:{pack.prefix}"
+
+    def _install(spec: str) -> tuple[bool, str]:
+        state["events"].append(("install", spec))
+        return True, f"installed:{spec}"
+
+    markets = [
+        PluginMarketplace(
+            name="mkt",
+            root=tmp_path / "mkt",
+            source="local",
+            entries=(
+                MarketplaceEntry(name="demo", marketplace="mkt", description="already installed"),
+                MarketplaceEntry(name="fresh", marketplace="mkt", description="new plugin"),
+            ),
+        )
+    ]
+
+    panel = PluginsPanel(
+        fetch_discovery=_fetch,
+        on_toggle=_toggle,
+        on_trust=_trust,
+        on_remove=_remove,
+        on_install=_install,
+        fetch_marketplaces=lambda: markets,
+    )
+
+    wide = "".join(t for _, t in panel.render(100, 18))
+    assert "[\u91cd\u65b0\u6574\u7406]" in wide
+    assert "[\u95dc\u9589]" not in wide
+    assert "[\u6aa2\u8996]" in wide and "[\u505c\u7528]" in wide and "[\u6388\u6b0a]" in wide and "[\u79fb\u9664]" in wide
+
+    # Retired keys are no-ops
+    for retired in ("tab", "s-tab", "pageup", "pagedown", "home", "end", "c-d"):
+        panel.handle(retired)
+    panel.insert(" ")
+    assert not panel.detail_open and not panel.closed and state["events"] == []
+
+    # Default focus is [view]; Enter opens full-body detail view and Esc returns to list
+    panel.handle("enter")
+    assert panel.detail_open
+    detail_text = "".join(t for _, t in panel.render(100, 18))
+    assert "\u8a73\u60c5\uff1ademo" in detail_text
+    panel.handle("escape")
+    assert not panel.detail_open and not panel.closed
+
+    # [disable] toggles immediately
+    panel.handle("right")
+    panel.handle("enter")
+    assert state["events"][-1] == ("toggle", "demo", False)
+
+    # [trust] enters in-place confirm defaulting to [cancel]; y does not confirm
+    panel.handle("right")
+    panel.handle("enter")
+    assert panel.strip.confirm is not None
+    assert panel.strip.confirm_focus == "cancel"
+    panel.insert("y")
+    assert panel.strip.confirm is not None
+    confirm_text = "".join(t for _, t in panel.render(100, 18))
+    assert "[\u78ba\u8a8d\u6388\u6b0a]" in confirm_text and "[\u53d6\u6d88]" in confirm_text
+    panel.handle("left")
+    panel.handle("enter")
+    assert state["events"][-1] == ("trust", "demo", True)
+
+    # Discover tab shows [install] only for uninstalled entries
+    panel.handle("up")
+    panel.handle("up")
+    assert panel.zone == "tabs"
+    panel.handle("right")
+    panel.handle("down")
+    panel.handle("down")
+    assert panel.active_tab == "discover" and panel.zone == "body"
+    disc_installed = "".join(t for _, t in panel.render(100, 18))
+    assert "[\u5df2\u5b89\u88dd]" in disc_installed and "[\u5b89\u88dd]" not in disc_installed
+    panel.handle("down")
+    disc_fresh = "".join(t for _, t in panel.render(100, 18))
+    assert "[\u5b89\u88dd]" in disc_fresh
+    panel.handle("enter")
+    assert state["events"][-1] == ("install", "fresh@mkt")
+
+    # Esc on secondary tab closes panel directly (no silent tab jump)
+    panel.handle("escape")
+    assert panel.closed
+
+    # Narrow viewport on installed tab folds to narrow badge and unwinds confirm -> expanded -> collapsed -> close
+    panel2 = PluginsPanel(
+        fetch_discovery=_fetch,
+        on_toggle=_toggle,
+        on_trust=_trust,
+        on_remove=_remove,
+    )
+    narrow_txt = "".join(t for _, t in panel2.render(40, 16))
+    assert NARROW_STRIP_BADGE in narrow_txt
+    panel2.handle("enter")
+    assert panel2.strip.expanded
+    assert "\u21b3" in "".join(t for _, t in panel2.render(40, 16))
+    # Navigate to [remove] (last button)
+    panel2.handle("left")
+    panel2.handle("enter")
+    assert panel2.strip.confirm is not None and panel2.strip.confirm.action_id == "remove"
+    panel2.handle("escape")
+    assert panel2.strip.confirm is None and panel2.strip.expanded and not panel2.closed
+    panel2.handle("escape")
+    assert not panel2.strip.expanded and not panel2.closed
+    panel2.handle("escape")
+    assert panel2.closed
 
 def test_plugin_project_root_and_hooks_junction_containment_blocked(tmp_path: Path):
     """BUG-15: root-level project plugin junction escape and in-pack hooks junction escape emit security:containment."""
