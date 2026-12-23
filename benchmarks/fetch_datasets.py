@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import hashlib
 import json
 import os
 import subprocess
@@ -21,6 +22,26 @@ from typing import Any
 CACHE_ROOT = Path(__file__).resolve().parent / ".cache"
 USER_AGENT = "penna-benchmark-fetcher/1.0"
 CHUNK_SIZE = 1024 * 1024
+SCICODE_H5_BYTES = 1049345865
+SCICODE_H5_URL = (
+    "https://huggingface.co/datasets/xantheocracy/scicode-mirror/resolve/"
+    "2f903a64a1c4eb62c7c649b0caf7ecb2c0217590/test_data.h5"
+)
+SCICODE_H5_SHA256 = "48b0272a88b17dbd29777c217e1b4fb2b019b92e11cc2add847409db9541b890"
+
+
+def _verify_sha256(path: Path, expected: str) -> bool:
+    """Return True if path exists and its streaming SHA-256 matches expected."""
+    if not path.is_file():
+        return False
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(CHUNK_SIZE)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest().lower() == expected.strip().lower()
 
 
 def _http_get_bytes(url: str, *, timeout: int = 60, headers: dict[str, str] | None = None) -> bytes:
@@ -170,7 +191,7 @@ def fetch_repoqa(cache: Path = CACHE_ROOT) -> dict[str, Any]:
 
 
 def fetch_financebench_selective(cache: Path = CACHE_ROOT, *, max_pdfs: int = 5) -> dict[str, Any]:
-    """Fetch FinanceBench JSONL (0.89 MB) + only the first N numeric SEC 10-K PDFs (~15-25 MB total)."""
+    """Fetch FinanceBench JSONL (0.89 MB) and numeric SEC 10-K/10-Q PDFs (set max_pdfs <= 0 for all ~44)."""
     root = cache / "financebench"
     root.mkdir(parents=True, exist_ok=True)
     raw_base = "https://raw.githubusercontent.com/patronus-ai/financebench/main"
@@ -187,7 +208,7 @@ def fetch_financebench_selective(cache: Path = CACHE_ROOT, *, max_pdfs: int = 5)
         qtype = str(r.get("question_type") or "").lower()
         if not doc or doc in seen:
             continue
-        if "metrics" in qtype or "numeric" in qtype or any(ch.isdigit() for ch in str(r.get("answer", ""))):
+        if ("metrics" in qtype or "numeric" in qtype) and any(ch.isdigit() for ch in str(r.get("answer", ""))):
             pdf_file = pdfs_dir / f"{doc}.pdf"
             try:
                 _download_file(f"{raw_base}/pdfs/{urllib.parse.quote(doc)}.pdf", pdf_file, timeout=120)
@@ -195,7 +216,7 @@ def fetch_financebench_selective(cache: Path = CACHE_ROOT, *, max_pdfs: int = 5)
                 picked_docs.append(doc)
             except urllib.error.HTTPError:
                 continue
-        if len(picked_docs) >= max_pdfs:
+        if max_pdfs > 0 and len(picked_docs) >= max_pdfs:
             break
     total_bytes = sum(p.stat().st_size for p in root.rglob("*") if p.is_file())
     return {"dataset": "financebench_selective", "questions": len(rows), "pdfs_downloaded": len(picked_docs), "docs": picked_docs, "bytes": total_bytes, "root": str(root)}
@@ -239,11 +260,60 @@ def fetch_livecodebench_v6(cache: Path = CACHE_ROOT) -> dict[str, Any]:
     }
 
 
-def fetch_scicode(cache: Path = CACHE_ROOT) -> dict[str, Any]:
+def _download_verified_file(
+    url: str,
+    dest: Path,
+    *,
+    expected_sha256: str,
+    timeout: int = 600,
+    headers: dict[str, str] | None = None,
+) -> tuple[int, bool]:
+    """Download a file atomically via .part and verify its SHA-256 checksum.
+
+    Returns (size_bytes, skipped_download). Existing files whose checksum matches
+    are reused; corrupted or mismatched files are re-downloaded.
+    """
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.is_file() and _verify_sha256(dest, expected_sha256):
+        return dest.stat().st_size, True
+
+    req_headers = {"User-Agent": USER_AGENT}
+    if headers:
+        req_headers.update(headers)
+    req = urllib.request.Request(url, headers=req_headers)
+    tmp = dest.with_suffix(dest.suffix + ".part")
+    written = 0
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp, tmp.open("wb") as fh:
+            while True:
+                chunk = resp.read(CHUNK_SIZE)
+                if not chunk:
+                    break
+                fh.write(chunk)
+                written += len(chunk)
+        if not _verify_sha256(tmp, expected_sha256):
+            raise RuntimeError(
+                f"SHA-256 verification failed for {dest.name}: expected {expected_sha256}"
+            )
+        tmp.replace(dest)
+    except Exception:
+        if tmp.exists():
+            tmp.unlink()
+        raise
+    return written, False
+
+
+def fetch_scicode(
+    cache: Path = CACHE_ROOT,
+    *,
+    with_h5: bool = False,
+    h5_url: str = SCICODE_H5_URL,
+    h5_sha256: str = SCICODE_H5_SHA256,
+) -> dict[str, Any]:
     """Fetch problems_test.jsonl and problems_dev.jsonl from SciCode1/SciCode (HF).
 
-    Note: SciCode's optional precomputed test_data.h5 is ~1.0 GB (1,049,345,865 bytes),
-    so it is intentionally skipped in this lightweight zero-auth track.
+    Pass ``with_h5=True`` to also download the ~1.0 GB ``test_data.h5`` HDF5
+    target archive atomically with SHA-256 verification.
     """
     root = cache / "aa" / "scicode"
     root.mkdir(parents=True, exist_ok=True)
@@ -252,10 +322,20 @@ def fetch_scicode(cache: Path = CACHE_ROOT) -> dict[str, Any]:
     dev_path = root / "problems_dev.jsonl"
     _download_file(f"{base}/problems_test.jsonl", test_path, timeout=120)
     _download_file(f"{base}/problems_dev.jsonl", dev_path, timeout=120)
+
+    h5_path = root / "test_data.h5"
+    h5_skipped = False
+    if with_h5:
+        _, h5_skipped = _download_verified_file(
+            h5_url,
+            h5_path,
+            expected_sha256=h5_sha256,
+            timeout=600,
+        )
+
     test_rows = sum(1 for ln in test_path.read_text("utf-8").splitlines() if ln.strip())
     dev_rows = sum(1 for ln in dev_path.read_text("utf-8").splitlines() if ln.strip())
     total_bytes = sum(p.stat().st_size for p in root.rglob("*") if p.is_file())
-    h5_path = root / "test_data.h5"
     return {
         "dataset": "scicode",
         "track": "aa",
@@ -263,12 +343,10 @@ def fetch_scicode(cache: Path = CACHE_ROOT) -> dict[str, Any]:
         "dev_problems": dev_rows,
         "bytes": total_bytes,
         "test_data_h5_present": h5_path.is_file() and h5_path.stat().st_size > 0,
-        "test_data_h5_bytes": 1049345865,
-        "test_data_h5_url": (
-            "https://huggingface.co/datasets/xantheocracy/scicode-mirror/resolve/"
-            "2f903a64a1c4eb62c7c649b0caf7ecb2c0217590/test_data.h5"
-        ),
-        "test_data_h5_sha256": "48b0272a88b17dbd29777c217e1b4fb2b019b92e11cc2add847409db9541b890",
+        "test_data_h5_skipped": h5_skipped,
+        "test_data_h5_bytes": SCICODE_H5_BYTES,
+        "test_data_h5_url": h5_url,
+        "test_data_h5_sha256": h5_sha256,
         "root": str(root),
     }
 
@@ -417,18 +495,26 @@ def _merge_manifest(manifest_path: Path, new_results: list[dict[str, Any]]) -> l
     return merged
 
 
-def fetch_all(cache: Path = CACHE_ROOT, *, track: str = "all") -> list[dict[str, Any]]:
+def fetch_all(
+    cache: Path = CACHE_ROOT,
+    *,
+    track: str = "all",
+    with_scicode_h5: bool = False,
+    full_workspace: bool = False,
+) -> list[dict[str, Any]]:
+    dabench_max_tables = 0 if full_workspace else 20
+    fb_max_pdfs = 0 if full_workspace else 5
     workspace_jobs = [
         ("aider_polyglot_python", lambda: fetch_aider_polyglot_python(cache)),
-        ("infiagent_dabench", lambda: fetch_infiagent_dabench(cache)),
+        ("infiagent_dabench", lambda: fetch_infiagent_dabench(cache, max_tables=dabench_max_tables)),
         ("dabstep_dev", lambda: fetch_dabstep_dev(cache)),
         ("repoqa", lambda: fetch_repoqa(cache)),
-        ("financebench_selective", lambda: fetch_financebench_selective(cache)),
+        ("financebench_selective", lambda: fetch_financebench_selective(cache, max_pdfs=fb_max_pdfs)),
         ("bfcl_subset", lambda: fetch_bfcl_subset(cache)),
     ]
     aa_jobs = [
         ("livecodebench_v6", lambda: fetch_livecodebench_v6(cache)),
-        ("scicode", lambda: fetch_scicode(cache)),
+        ("scicode", lambda: fetch_scicode(cache, with_h5=with_scicode_h5)),
         ("aime25", lambda: fetch_aime25(cache)),
         ("ifbench", lambda: fetch_ifbench(cache)),
         ("gpqa_diamond", lambda: fetch_gpqa_optin(cache)),
@@ -465,11 +551,25 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="all",
         help="Dataset track to download (default: all).",
     )
+    parser.add_argument(
+        "--with-scicode-h5",
+        action="store_true",
+        help="Also download the ~1.0 GB SciCode test_data.h5 file with SHA-256 verification.",
+    )
+    parser.add_argument(
+        "--full-workspace",
+        action="store_true",
+        help="Download all Workspace CSV tables (52) and numeric FinanceBench PDFs (~44) for --tier 3 full coverage.",
+    )
     return parser.parse_args(argv)
 
 
 if __name__ == "__main__":
     args = _parse_args()
-    res = fetch_all(track=args.track)
+    res = fetch_all(
+        track=args.track,
+        with_scicode_h5=args.with_scicode_h5,
+        full_workspace=args.full_workspace,
+    )
     if not all(r.get("ok") for r in res):
         sys.exit(1)

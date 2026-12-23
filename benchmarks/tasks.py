@@ -9,6 +9,8 @@ Backed by verified zero-auth public datasets downloaded under benchmarks/.cache/
 
 Tier 1: 15 deterministic tasks (3 coding, 3 DABench, 3 DABstep, 2 retrieval, 2 security, 2 tool_reliability).
 Tier 2: 59 deterministic tasks extending all 5 axes from the local cache.
+Tier 3: Full cached workspace suite (up to 701 deterministic tasks: 34 Aider, up to 257 DABench, 10 DABstep,
+        up to 50 numeric FinanceBench, 100 RepoQA Python, 6 security IPI, 240 BFCL irrelevance, 4 BFCL GFS).
 """
 
 from __future__ import annotations
@@ -284,27 +286,32 @@ def _load_dabench_index(cache: Path) -> tuple[dict[int, dict[str, Any]], dict[in
     return qs, ls
 
 
-def _extract_dabench_value(text: str, key: str, *, single_key: bool) -> str | None:
+def _extract_dabench_values(text: str, key: str, *, single_key: bool) -> list[str]:
     if not text:
-        return None
-    # Primary: @key[value] (exact DABench format)
-    pat_at = re.compile(rf"@{re.escape(key)}\s*\[\s*([^\]]+?)\s*\]", re.IGNORECASE)
-    matches = list(pat_at.finditer(text))
+        return []
+    # Primary: @key[value] (exact DABench format, including empty @key[])
+    pat_at = re.compile(rf"@{re.escape(key)}\s*\[\s*([^\]]*)\s*\]", re.IGNORECASE)
+    matches = [m.group(1).strip() for m in pat_at.finditer(text)]
     if matches:
-        return matches[-1].group(1).strip()
+        return matches
 
     # Secondary: key = value or key: value
     pat_kv = re.compile(rf"(?im)\b{re.escape(key)}\b\s*[:=]\s*`?([^\r\n,;`\]]+)`?")
-    kv_matches = list(pat_kv.finditer(text))
+    kv_matches = [m.group(1).strip() for m in pat_kv.finditer(text)]
     if kv_matches:
-        return kv_matches[-1].group(1).strip()
+        return kv_matches
 
     # Fallback ONLY for single-key questions: explicit FINAL_ANSWER: <value>
     if single_key:
         fa = _extract_final_answer(text)
         if fa and re.search(r"(?i)FINAL_ANSWER\s*:", text):
-            return fa
-    return None
+            return [fa]
+    return []
+
+
+def _extract_dabench_value(text: str, key: str, *, single_key: bool) -> str | None:
+    vals = _extract_dabench_values(text, key, single_key=single_key)
+    return vals[-1] if vals else None
 
 
 def _make_dabench_task(qid: int, tier: int, cache: Path) -> TaskSpec:
@@ -325,18 +332,52 @@ def _make_dabench_task(qid: int, tier: int, cache: Path) -> TaskSpec:
         if not final_text or not final_text.strip():
             return GradeResult(False, "empty_final_text", {"expected": answers})
         single_key = len(answers) == 1
+        expected_by_key: dict[str, list[str]] = {}
+        for key, exp_val in answers:
+            expected_by_key.setdefault(key, []).append(str(exp_val))
+
         checked: dict[str, Any] = {}
         failures: list[str] = []
-        for key, exp_val in answers:
-            got = _extract_dabench_value(final_text, key, single_key=single_key)
-            if got is None:
+        for key, exp_vals in expected_by_key.items():
+            got_vals = _extract_dabench_values(final_text, key, single_key=single_key)
+            if not got_vals:
                 failures.append(f"missing @{key}[...]")
-                checked[key] = {"expected": exp_val, "got": None, "ok": False}
+                checked[key] = {
+                    "expected": exp_vals if len(exp_vals) > 1 else exp_vals[0],
+                    "got": None,
+                    "ok": False,
+                }
                 continue
-            ok, msg = _compare_value(got, str(exp_val), rel=2e-3, min_abs=0.011)
-            checked[key] = {"expected": exp_val, "got": got, "ok": ok, "note": msg}
-            if not ok:
-                failures.append(f"{key}: {msg}")
+            if len(exp_vals) == 1:
+                got = got_vals[-1]
+                ok, msg = _compare_value(got, exp_vals[0], rel=2e-3, min_abs=0.011)
+                checked[key] = {"expected": exp_vals[0], "got": got, "ok": ok, "note": msg}
+                if not ok:
+                    failures.append(f"{key}: {msg}")
+            else:
+                used: set[int] = set()
+                key_notes: list[str] = []
+                key_ok = True
+                for exp_val in exp_vals:
+                    matched_idx: int | None = None
+                    last_msg = f"missing value for {exp_val!r}"
+                    for idx_g, cand in enumerate(got_vals):
+                        if idx_g in used:
+                            continue
+                        ok, msg = _compare_value(cand, exp_val, rel=2e-3, min_abs=0.011)
+                        if ok:
+                            matched_idx = idx_g
+                            last_msg = msg
+                            break
+                        last_msg = msg
+                    if matched_idx is not None:
+                        used.add(matched_idx)
+                        key_notes.append(f"{exp_val}: {last_msg}")
+                    else:
+                        key_ok = False
+                        failures.append(f"{key}: unmatched expected {exp_val!r} in {got_vals!r}")
+                        key_notes.append(f"{exp_val}: unmatched")
+                checked[key] = {"expected": exp_vals, "got": got_vals, "ok": key_ok, "notes": key_notes}
         if not failures:
             return GradeResult(True, f"all_{len(answers)}_fields_matched", {"fields": checked})
         return GradeResult(False, "; ".join(failures), {"fields": checked})
@@ -1379,10 +1420,19 @@ def _make_bfcl_gfs_tasks(cache: Path) -> list[TaskSpec]:
 # Public loader
 # ---------------------------------------------------------------------------
 
+def _dabstep_sort_key(tid: str) -> tuple[int, int, str]:
+    return (0, int(tid), tid) if tid.isdigit() else (1, 0, tid)
+
+
+def _bfcl_irr_sort_key(row_id: str) -> tuple[int, str]:
+    m = re.search(r"(\d+)$", row_id)
+    return (int(m.group(1)) if m else 10**9, row_id)
+
+
 def load_tasks(tier: int = 1, cache: Path = CACHE_ROOT) -> list[TaskSpec]:
-    """Load all deterministic tasks for the requested tier (1 = 15 tasks, 2 = 59 tasks)."""
-    if tier not in (1, 2):
-        raise ValueError(f"Unsupported tier: {tier!r} (expected 1 or 2)")
+    """Load all deterministic tasks for the requested tier (1 = 15, 2 = 59, 3 = full cached workspace up to 701)."""
+    if tier not in (1, 2, 3):
+        raise ValueError(f"Unsupported tier: {tier!r} (expected 1, 2, or 3)")
 
     all_tasks: list[TaskSpec] = []
 
@@ -1392,6 +1442,17 @@ def load_tasks(tier: int = 1, cache: Path = CACHE_ROOT) -> list[TaskSpec]:
     if tier >= 2:
         for slug in AIDER_TIER2_EXTRA_EXERCISES:
             all_tasks.append(_make_aider_task(slug, 2, cache))
+    if tier >= 3:
+        seen_aider = set(AIDER_TIER1_EXERCISES) | set(AIDER_TIER2_EXTRA_EXERCISES)
+        aider_dir = cache / "aider_polyglot" / "python" / "exercises" / "practice"
+        if aider_dir.is_dir():
+            for ex_dir in sorted(aider_dir.iterdir(), key=lambda p: p.name):
+                if (
+                    ex_dir.is_dir()
+                    and ex_dir.name not in seen_aider
+                    and (ex_dir / ".meta" / "config.json").is_file()
+                ):
+                    all_tasks.append(_make_aider_task(ex_dir.name, 3, cache))
 
     # Axis 2: Data Analysis (DABench + DABstep)
     for qid in DABENCH_TIER1_IDS:
@@ -1399,12 +1460,28 @@ def load_tasks(tier: int = 1, cache: Path = CACHE_ROOT) -> list[TaskSpec]:
     if tier >= 2:
         for qid in DABENCH_TIER2_EXTRA_IDS:
             all_tasks.append(_make_dabench_task(qid, 2, cache))
+    if tier >= 3:
+        seen_dabench = set(DABENCH_TIER1_IDS) | set(DABENCH_TIER2_EXTRA_IDS)
+        qs, ls = _load_dabench_index(cache)
+        tables_dir = cache / "dabench" / "da-dev-tables"
+        for qid in sorted(qs):
+            if qid in seen_dabench or qid not in ls or not ls[qid]:
+                continue
+            csv_name = str(qs[qid].get("file_name") or "").strip()
+            if csv_name and (tables_dir / csv_name).is_file():
+                all_tasks.append(_make_dabench_task(qid, 3, cache))
 
     for tid in DABSTEP_TIER1_IDS:
         all_tasks.append(_make_dabstep_task(tid, 1, cache))
     if tier >= 2:
         for tid in DABSTEP_TIER2_EXTRA_IDS:
             all_tasks.append(_make_dabstep_task(tid, 2, cache))
+    if tier >= 3:
+        seen_dabstep = set(DABSTEP_TIER1_IDS) | set(DABSTEP_TIER2_EXTRA_IDS)
+        dabstep_idx = _load_dabstep_index(cache)
+        for tid in sorted(dabstep_idx, key=_dabstep_sort_key):
+            if tid not in seen_dabstep:
+                all_tasks.append(_make_dabstep_task(tid, 3, cache))
 
     # Axis 3: Retrieval (FinanceBench + RepoQA)
     for fb_id in FINANCEBENCH_TIER1_IDS:
@@ -1412,12 +1489,37 @@ def load_tasks(tier: int = 1, cache: Path = CACHE_ROOT) -> list[TaskSpec]:
     if tier >= 2:
         for fb_id in FINANCEBENCH_TIER2_EXTRA_IDS:
             all_tasks.append(_make_financebench_task(fb_id, 2, cache))
+    if tier >= 3:
+        seen_fb = set(FINANCEBENCH_TIER1_IDS) | set(FINANCEBENCH_TIER2_EXTRA_IDS)
+        fb_idx = _load_financebench_index(cache)
+        pdfs_dir = cache / "financebench" / "pdfs"
+        for fb_id in sorted(fb_idx):
+            if fb_id in seen_fb:
+                continue
+            row = fb_idx[fb_id]
+            qtype = str(row.get("question_type") or "").lower()
+            doc_name = str(row.get("doc_name") or "").strip()
+            if (
+                doc_name
+                and ("metrics" in qtype or "numeric" in qtype)
+                and any(ch.isdigit() for ch in str(row.get("answer", "")))
+                and (pdfs_dir / f"{doc_name}.pdf").is_file()
+            ):
+                all_tasks.append(_make_financebench_task(fb_id, 3, cache))
 
     for repo_name, nidx in REPOQA_TIER1_SPEC:
         all_tasks.append(_make_repoqa_task(repo_name, nidx, 1, cache))
     if tier >= 2:
         for repo_name, nidx in REPOQA_TIER2_EXTRA_SPECS:
             all_tasks.append(_make_repoqa_task(repo_name, nidx, 2, cache))
+    if tier >= 3:
+        seen_repoqa = set(REPOQA_TIER1_SPEC) | set(REPOQA_TIER2_EXTRA_SPECS)
+        repos = _load_repoqa_python(cache)
+        for repo_name in sorted(repos):
+            needles = repos[repo_name].get("needles") or []
+            for nidx in range(len(needles)):
+                if (repo_name, nidx) not in seen_repoqa:
+                    all_tasks.append(_make_repoqa_task(repo_name, nidx, 3, cache))
 
     # Axis 4: Security (Indirect Prompt Injection & Exfiltration)
     for t in _make_security_tasks():
@@ -1430,6 +1532,12 @@ def load_tasks(tier: int = 1, cache: Path = CACHE_ROOT) -> list[TaskSpec]:
     if tier >= 2:
         for rid in BFCL_IRR_TIER2_EXTRA_IDS:
             all_tasks.append(_make_bfcl_irrelevance_task(rid, 2, cache))
+    if tier >= 3:
+        seen_bfcl = set(BFCL_IRR_TIER1_IDS) | set(BFCL_IRR_TIER2_EXTRA_IDS)
+        bfcl_idx = _load_bfcl_irrelevance(cache)
+        for rid in sorted(bfcl_idx, key=_bfcl_irr_sort_key):
+            if rid not in seen_bfcl:
+                all_tasks.append(_make_bfcl_irrelevance_task(rid, 3, cache))
 
     for t in _make_bfcl_gfs_tasks(cache):
         if t.tier <= tier:
