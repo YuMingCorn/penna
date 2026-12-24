@@ -743,7 +743,8 @@ class StreamingToolExecutor:
                                    persist=perms.persists(tool), source=source)
         yield req
         if self.can_use_tool is None:
-            ans = PermissionResult(False, "非互動模式，無法向使用者確認")
+            msg = f"非互動模式，無法向使用者確認：{reason}" if reason else "非互動模式，無法向使用者確認"
+            ans = PermissionResult(False, msg)
             decided_source = "non_interactive"
         else:
             ans = await self.can_use_tool(req)

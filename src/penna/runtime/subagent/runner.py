@@ -220,7 +220,8 @@ def _make_bg_can_use_tool(parent: Agent, agent_name: str) -> CanUseTool:
             source=req.source,
         )
         if decision is None:
-            return PermissionResult(False, "非互動模式，無法向使用者確認", source="non_interactive")
+            msg = f"非互動模式，無法向使用者確認：{req.reason}" if req.reason else "非互動模式，無法向使用者確認"
+            return PermissionResult(False, msg, source="non_interactive")
         return PermissionResult(decision.allow, decision.message, decision.remember, source="user")
 
     return bg_can_use_tool
@@ -686,7 +687,8 @@ async def _run_foreground_subagent(ctx: _SubagentRun) -> ToolOutput:
 
     async def fg_can_use_tool(req: ev.PermissionRequest) -> PermissionResult:
         if tctx.can_use_tool is None:
-            return PermissionResult(False, "非互動模式，無法向使用者確認", source="non_interactive")
+            msg = f"非互動模式，無法向使用者確認：{req.reason}" if req.reason else "非互動模式，無法向使用者確認"
+            return PermissionResult(False, msg, source="non_interactive")
         return cast(PermissionResult, await tctx.can_use_tool(req))
 
     report = _progress_reporter(tctx)

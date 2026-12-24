@@ -401,3 +401,64 @@ def test_browser_screenshot_enforces_workspace_and_protected_path_guards(workdir
     assert scoped_engine(workdir, "bypassPermissions").check(tool, {"action": "screenshot"}).verdict == "allow"
     assert scoped_engine(workdir, "default", allow=["Browser(domain:example.com)"]).check(
         tool, {"action": "screenshot"}).verdict == "allow"
+
+
+@pytest.mark.parametrize("cmd", [
+    'python3 -c "\nfor x in range(1, 10):\n    ds=list(map(int,str(x))); c+= (eval(\'*\'.join(map(str,ds)))%sum(ds)==0)\n"',
+    "python3 -c 'ds=[1,2]; print(eval(\"*\".join(map(str,ds))))'",
+    'python3 -c "eval(\'1\')" << \'EOF\'\nhi\nEOF',
+])
+def test_quoted_eval_in_python_command_is_not_opaque_under_bypass_permissions(cmd, workdir):
+    from penna.permission.engine import deny_ask_match_views
+
+    bash = default_tools().get("Bash")
+    views = deny_ask_match_views(cmd)
+    assert views.opaque is False
+    assert scoped_engine(workdir, "bypassPermissions").check(bash, {"command": cmd}).verdict == "allow"
+
+
+@pytest.mark.parametrize("cmd", [
+    'bash -c "echo hi"',
+    'timeout 10 bash -c "printf \'1\\n\' | python solution.py"',
+    'eval "echo hi"',
+    'echo "$(eval evil)"',
+    'echo "`bash -c ls`"',
+    "echo a | xargs rm",
+    'python3 -c "eval(\'1\')',
+])
+def test_genuinely_opaque_bash_commands_stay_opaque_and_ask_under_bypass_permissions(cmd, workdir):
+    from penna.permission.engine import deny_ask_match_views
+
+    bash = default_tools().get("Bash")
+    assert deny_ask_match_views(cmd).opaque is True
+    assert scoped_engine(workdir, "bypassPermissions").check(bash, {"command": cmd}).verdict == "ask"
+
+
+def test_non_interactive_denial_preserves_opaque_bash_reason(workdir):
+    import json
+    from types import SimpleNamespace
+
+    from penna.runtime.core.executor import StreamingToolExecutor, ToolCallState
+    from penna.utils import events as ev
+
+    from .agent_factory import make_agent
+
+    agent = make_agent(workdir, SimpleNamespace(), tools=[default_tools().get("Bash")], mode="bypassPermissions")
+    executor = StreamingToolExecutor(agent.scope.tools, agent, agent.services.hooks, can_use_tool=None)
+    call = ToolCallState(id="tc_opaque", name="Bash", raw_args=json.dumps({"command": 'timeout 10 bash -c "echo hi"'}), index=0)
+
+    async def run() -> list[ev.Event]:
+        return [item async for item in executor.finish([call])]
+
+    events = asyncio.run(run())
+    decisions = [e for e in events if isinstance(e, ev.PermissionDecision)]
+    assert len(decisions) == 1
+    decision = decisions[0]
+    assert decision.verdict == "deny"
+    assert decision.source == "non_interactive"
+    assert "非互動模式，無法向使用者確認" in decision.reason
+    assert "bash -c" in decision.reason
+    assert "看不出實際執行的內容" in decision.reason
+    assert call.error is not None
+    assert "非互動模式，無法向使用者確認" in call.error
+    assert "看不出實際執行的內容" in call.error

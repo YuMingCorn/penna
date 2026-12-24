@@ -510,10 +510,12 @@ def _opaque_head(head: str, words: Sequence[str]) -> bool:
 
 
 def _header_invokes_unsafe_command(line: str) -> bool:
-    for fragment in _FINE_SPLIT.split(line):
-        fragment = fragment.strip()
-        if not fragment:
-            continue
+    fragments: list[str] = []
+    try:
+        _lex(line, 0, fragments, False, is_unsafe_header=lambda _: True)
+    except (RecursionError, _UnclosedQuote):
+        return True
+    for fragment in fragments:
         for words in _fragment_tokenizations(fragment):
             i, wide = _command_start(words, strip_escape=True)
             rest = [_bare(w) for w in words[i:]]
@@ -627,7 +629,13 @@ def _match_views(command: str, depth: int, finds: bool) -> CommandViews:
             opaque = True
     views: list[str] = list(bash_segments(source)) if depth == 0 else []
     finds = finds or bool(_FIND_WORD.search(_bare(source)))
-    for fragment in _FINE_SPLIT.split(source):
+    fragments: list[str] = []
+    try:
+        _lex(source.replace("\r\n", "\n"), 0, fragments, False, is_unsafe_header=_header_invokes_unsafe_command)
+    except (RecursionError, _UnclosedQuote):
+        opaque = True
+        fragments = [f for f in (part.strip() for part in _FINE_SPLIT.split(source)) if f]
+    for fragment in fragments:
         fragment = fragment.strip()
         if not fragment:
             continue
