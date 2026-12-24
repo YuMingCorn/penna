@@ -36,6 +36,7 @@ from benchmarks.aa_tasks import (
 from benchmarks.runners import (
     RUNNER_REGISTRY,
     MinimalLoopRunner,
+    PennaRunner,
     RawModelRunner,
     RunMetrics,
     parse_mcode_telemetry,
@@ -2443,3 +2444,216 @@ def test_bench_config_save_precedence_masking_and_live_runner(
     assert setup_env.main(["--reset-config"]) == 0
     assert not cfg_file.exists()
     assert "Removed" in capsys.readouterr().out
+
+
+def test_parse_penna_telemetry_loop_guard_detection() -> None:
+    zh_msg = "工具 Bash 連續 3 次觸發迴圈守衛且沒有任何進展（loop guard / rule），已停止執行以避免空轉；請指示下一步或調整做法。"
+
+    # Real SciCode 69 stream shape: Chinese + English loop guard in notice & done.terminal.message
+    res_real = parse_penna_telemetry(
+        [
+            {"type": "notice", "text": zh_msg},
+            {
+                "type": "done",
+                "stop_reason": "error",
+                "terminal": {"kind": "error", "stop_reason": "error", "message": zh_msg},
+            },
+        ],
+        [],
+    )
+    assert res_real["loop_aborted"] is True
+    assert res_real["stop_reason"] == "error"
+    assert res_real["harness_error"] == zh_msg
+
+    # English "loop guard" only in done.terminal.message
+    res_done_en = parse_penna_telemetry(
+        [
+            {
+                "type": "done",
+                "stop_reason": "error",
+                "terminal": {"kind": "error", "stop_reason": "error", "message": "Stopped by Loop Guard after 3 repeats"},
+            }
+        ],
+        [],
+    )
+    assert res_done_en["loop_aborted"] is True
+
+    # Chinese "迴圈守衛" only in done.terminal.message
+    res_done_zh = parse_penna_telemetry(
+        [
+            {
+                "type": "done",
+                "stop_reason": "error",
+                "terminal": {"kind": "error", "stop_reason": "error", "message": "已觸發迴圈守衛並中止"},
+            }
+        ],
+        [],
+    )
+    assert res_done_zh["loop_aborted"] is True
+
+    # English "loop guard" in notice and error events
+    res_notice_en = parse_penna_telemetry([{"type": "notice", "text": "Triggered loop guard rule"}], [])
+    assert res_notice_en["loop_aborted"] is True
+    res_err_en = parse_penna_telemetry([{"type": "error", "message": "Loop guard halted execution"}], [])
+    assert res_err_en["loop_aborted"] is True
+
+    # Legacy markers still trigger loop_aborted
+    assert parse_penna_telemetry([{"type": "notice", "text": "[circuit_open] tripped"}], [])["loop_aborted"] is True
+    assert parse_penna_telemetry([{"type": "notice", "text": "Infinite loop detected, aborting"}], [])["loop_aborted"] is True
+
+    # Trace-only loop-guard events (stdout missed them)
+    assert parse_penna_telemetry([], [{"type": "notice", "text": "觸發迴圈守衛"}])["loop_aborted"] is True
+    assert parse_penna_telemetry([], [{"type": "error", "message": "loop guard tripped"}])["loop_aborted"] is True
+    assert (
+        parse_penna_telemetry(
+            [],
+            [{"type": "done", "stop_reason": "error", "terminal": {"message": "迴圈守衛停止"}}],
+        )["loop_aborted"]
+        is True
+    )
+
+    # Ordinary non-loop error keeps loop_aborted=False
+    res_http = parse_penna_telemetry(
+        [
+            {"type": "error", "message": "HTTP 500 Internal Server Error"},
+            {
+                "type": "done",
+                "stop_reason": "error",
+                "terminal": {"kind": "error", "stop_reason": "error", "message": "HTTP 500 Internal Server Error"},
+            },
+        ],
+        [],
+    )
+    assert res_http["loop_aborted"] is False
+    assert "HTTP 500" in res_http["harness_error"]
+
+
+def test_penna_runner_preserves_replayable_trace_dir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+
+    from penna.runtime.core.replay import replay_trace
+
+    def _short_sha(text: str) -> str:
+        return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()[:12]
+
+    stub_root = tmp_path / "stub_pkg"
+    penna_pkg = stub_root / "penna"
+    penna_pkg.mkdir(parents=True)
+    (penna_pkg / "__init__.py").write_text("", encoding="utf-8")
+
+    argv_log = tmp_path / "captured_argv.json"
+    (penna_pkg / "__main__.py").write_text(
+        "\n".join(
+            [
+                "import hashlib, json, os, sys",
+                "from pathlib import Path",
+                "def sha(s):",
+                "    return hashlib.sha256(s.encode('utf-8', 'surrogatepass')).hexdigest()[:12]",
+                f"Path({str(argv_log)!r}).write_text(json.dumps(sys.argv[1:]), encoding='utf-8')",
+                "if '--trace' not in sys.argv:",
+                "    print(json.dumps({'type': 'done', 'final_text': 'OK', 'stop_reason': 'end_turn', 'turns': 1}))",
+                "    raise SystemExit(0)",
+                "penna_home = Path(os.environ['PENNA_HOME'])",
+                "run_dir = penna_home / 'projects' / 'proj_x' / 'traces' / 'run_001'",
+                "for sub in ('prompts', 'tools', 'messages', 'outputs'):",
+                "    (run_dir / sub).mkdir(parents=True, exist_ok=True)",
+                "prompt = 'You are a helpful benchmark assistant.'",
+                "p_sha = sha(prompt)",
+                "(run_dir / 'prompts' / f'{p_sha}.txt').write_text(prompt, encoding='utf-8')",
+                "tools = [{'type': 'function', 'function': {'name': 'Read', 'parameters': {'type': 'object'}}}]",
+                "t_raw = json.dumps(tools, ensure_ascii=False)",
+                "t_sha = sha(t_raw)",
+                "(run_dir / 'tools' / f'{t_sha}.json').write_text(t_raw, encoding='utf-8')",
+                "u_msg = {'role': 'user', 'content': 'Reply OK'}",
+                "u_raw = json.dumps(u_msg, ensure_ascii=False)",
+                "u_sha = sha(u_raw)",
+                "(run_dir / 'messages' / f'{u_sha}.json').write_text(u_raw, encoding='utf-8')",
+                "a_msg = {'role': 'assistant', 'content': 'OK'}",
+                "a_raw = json.dumps(a_msg, ensure_ascii=False)",
+                "a_sha = sha(a_raw)",
+                "(run_dir / 'messages' / f'{a_sha}.json').write_text(a_raw, encoding='utf-8')",
+                "(run_dir / 'outputs' / 'sample.txt').write_text('tool output body', encoding='utf-8')",
+                "(run_dir / 'manifest.json').write_text(json.dumps({'schema': 2, 'run_id': 'run_001', 'harness_version': '0.9.0'}), encoding='utf-8')",
+                "events = [",
+                "    {'seq': 1, 'ts': 1700000001.0, 'type': 'request', 'agent': 'lead', 'prompt': 'Reply OK', 'guards': {'loop_guard_rules': True, 'loop_guard_state': True}},",
+                "    {'seq': 2, 'ts': 1700000002.0, 'type': 'model_call', 'agent': 'lead', 'role': 'turn', 'prompt_sha': p_sha, 'tools_sha': t_sha, 'message_shas': [u_sha], 'response_sha': a_sha, 'finish': 'stop', 'sampling': {'temperature': 0.0}, 'usage': {'prompt_tokens': 50, 'cached_tokens': 10, 'completion_tokens': 5}},",
+                "    {'seq': 3, 'ts': 1700000003.0, 'type': 'done', 'agent': 'lead', 'stop_reason': 'end_turn'},",
+                "]",
+                "(run_dir / 'events.jsonl').write_text('\\n'.join(json.dumps(e) for e in events) + '\\n', encoding='utf-8')",
+                "print(json.dumps({'type': 'done', 'final_text': 'OK', 'stop_reason': 'end_turn', 'turns': 1}))",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    existing_pp = os.environ.get("PYTHONPATH", "")
+    new_pp = f"{stub_root}{os.pathsep}{existing_pp}" if existing_pp else str(stub_root)
+    monkeypatch.setenv("PYTHONPATH", new_pp)
+
+    task = TaskSpec(
+        id="trace_test",
+        axis="aa_aime25",
+        source_dataset="aime25",
+        prompt="Reply OK",
+        prepare_sandbox=lambda sb: None,
+        grade=lambda sb, text, evs: GradeResult("OK" in text, text),
+        tier=1,
+    )
+
+    run_root = tmp_path / "bench_run"
+    raw_dir = run_root / "raw"
+    runner = PennaRunner(base_url="http://127.0.0.1:0/v1", model="stub-model", timeout_s=30.0)
+
+    # First run
+    metrics = runner.run_task(task, artifact_dir=raw_dir)
+    captured_argv = json.loads(argv_log.read_text(encoding="utf-8"))
+    assert "--trace" in captured_argv
+    assert metrics.passed is True
+    assert metrics.trace_dir_path == "raw/penna__trace_test.trace"
+    assert metrics.prompt_tokens == 50
+    assert metrics.cached_tokens == 10
+    assert metrics.completion_tokens == 5
+
+    trace_dir = run_root / metrics.trace_dir_path
+    assert (trace_dir / "manifest.json").is_file()
+    assert (trace_dir / "events.jsonl").is_file()
+    assert (trace_dir / "outputs" / "sample.txt").read_text(encoding="utf-8") == "tool output body"
+    assert (trace_dir / "prompts" / f"{_short_sha('You are a helpful benchmark assistant.')}.txt").is_file()
+    assert any((trace_dir / "tools").glob("*.json"))
+    assert any((trace_dir / "messages").glob("*.json"))
+
+    # Second run overwrites cleanly (idempotent)
+    stale_file = trace_dir / "stale.tmp"
+    stale_file.write_text("should be removed", encoding="utf-8")
+    metrics2 = runner.run_task(task, artifact_dir=raw_dir)
+    assert metrics2.trace_dir_path == "raw/penna__trace_test.trace"
+    assert not stale_file.exists()
+    assert (trace_dir / "manifest.json").is_file()
+
+    # Preserved trace directory replays cleanly via replay_trace
+    report = replay_trace(trace_dir)
+    assert report.passed is True
+    assert report.replayed_turns == 1
+
+    # Round-trip through pack_results_bundle / unpack_results_bundle
+    (run_root / "results.json").write_text(json.dumps([metrics2.to_dict()], indent=2), encoding="utf-8")
+    bundle_path = tmp_path / "trace_bundle.tar.gz"
+    run_bench.pack_results_bundle(run_root, bundle_out=bundle_path, include_raw=True)
+    unpacked_dir = tmp_path / "unpacked_run"
+    run_bench.unpack_results_bundle(bundle_path, dest_dir=unpacked_dir)
+
+    unpacked_trace = unpacked_dir / metrics2.trace_dir_path
+    assert (unpacked_trace / "manifest.json").is_file()
+    assert (unpacked_trace / "outputs" / "sample.txt").is_file()
+    assert replay_trace(unpacked_trace).passed is True
+
+    # Backward compatibility: legacy dict without trace_dir_path parses with default ""
+    legacy = metrics2.to_dict()
+    legacy.pop("trace_dir_path", None)
+    parsed_legacy = run_bench._parse_run_metrics_dict(legacy)
+    assert parsed_legacy is not None
+    assert parsed_legacy.trace_dir_path == ""

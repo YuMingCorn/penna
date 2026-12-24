@@ -76,6 +76,7 @@ class RunMetrics:
     turn1_prompt_tokens: int = 0
     turn1_cached_tokens: int = 0
     deliverable_path: str = ""
+    trace_dir_path: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -274,6 +275,16 @@ def _find_latest_penna_trace(penna_home: Path, sandbox: Path) -> Path | None:
     return candidates[0]
 
 
+def _is_loop_abort_text(text: str) -> bool:
+    low = text.lower()
+    return (
+        "[circuit_open]" in text
+        or "loop guard" in low
+        or "迴圈守衛" in text
+        or ("loop" in low and "abort" in low)
+    )
+
+
 def parse_penna_telemetry(
     stdout_events: list[dict[str, Any]],
     trace_events: list[dict[str, Any]],
@@ -327,11 +338,12 @@ def parse_penna_telemetry(
         elif etype == "repetition_warning":
             loop_aborted = True
         elif etype == "notice":
-            ntext = str(ev.get("text") or "")
-            if "[circuit_open]" in ntext or "loop" in ntext.lower() and "abort" in ntext.lower():
+            if _is_loop_abort_text(str(ev.get("text") or "")):
                 loop_aborted = True
         elif etype == "error":
             harness_error = str(ev.get("message") or "penna error")
+            if _is_loop_abort_text(harness_error):
+                loop_aborted = True
         elif etype == "done":
             final_text = str(ev.get("final_text") or "")
             stop_reason = str(ev.get("stop_reason") or "")
@@ -340,8 +352,11 @@ def parse_penna_telemetry(
             if stop_reason in ("max_turns", "token_budget"):
                 loop_aborted = True
             elif stop_reason == "error":
-                term = ev.get("terminal") or {}
+                raw_term = ev.get("terminal")
+                term = raw_term if isinstance(raw_term, dict) else {}
                 harness_error = str(term.get("message") or harness_error or "stop_reason=error")
+                if _is_loop_abort_text(harness_error):
+                    loop_aborted = True
 
     if not final_text and text_chunks:
         final_text = "".join(text_chunks)
@@ -400,12 +415,20 @@ def parse_penna_telemetry(
                 cached_tokens += c
                 completion_tokens += int(ev.get("completion_tokens") or 0)
 
-    # Also check trace for circuit_open / repetition warnings if stdout missed them
+    # Also check trace for circuit_open / loop guard / repetition warnings if stdout missed them
     for ev in trace_events:
-        if ev.get("type") == "repetition_warning":
+        etype = str(ev.get("type") or "")
+        if etype == "repetition_warning":
             loop_aborted = True
-        elif ev.get("type") == "notice" and "[circuit_open]" in str(ev.get("text") or ""):
+        elif etype == "notice" and _is_loop_abort_text(str(ev.get("text") or "")):
             loop_aborted = True
+        elif etype == "error" and _is_loop_abort_text(str(ev.get("message") or "")):
+            loop_aborted = True
+        elif etype == "done" and str(ev.get("stop_reason") or "") == "error":
+            raw_term = ev.get("terminal")
+            term = raw_term if isinstance(raw_term, dict) else {}
+            if _is_loop_abort_text(str(term.get("message") or "")):
+                loop_aborted = True
 
     return {
         "final_text": final_text,
@@ -546,6 +569,7 @@ class PennaRunner:
                 "--mode",
                 "bypassPermissions",
                 "--trust",
+                "--trace",
                 "--output-format",
                 "stream-json",
                 "-p",
@@ -562,12 +586,16 @@ class PennaRunner:
             raw_stdout_path = artifact_dir / f"{self.name}__{task.id}.stream.jsonl"
             raw_stdout_path.write_text(stdout, encoding="utf-8", errors="replace")
 
+            trace_dir_path = ""
             trace_events: list[dict[str, Any]] = []
             trace_file = _find_latest_penna_trace(penna_home, sandbox)
             if trace_file is not None and trace_file.is_file():
-                trace_copy = artifact_dir / f"{self.name}__{task.id}.trace.jsonl"
-                shutil.copy2(trace_file, trace_copy)
-                trace_events = _parse_jsonl_lines(trace_copy.read_text("utf-8", errors="replace"))
+                trace_dir_copy = artifact_dir / f"{self.name}__{task.id}.trace"
+                if trace_dir_copy.exists():
+                    shutil.rmtree(trace_dir_copy)
+                shutil.copytree(trace_file.parent, trace_dir_copy)
+                trace_dir_path = _relative_artifact_path(artifact_dir, trace_dir_copy)
+                trace_events = _parse_jsonl_lines((trace_dir_copy / "events.jsonl").read_text("utf-8", errors="replace"))
 
             stdout_events = _parse_jsonl_lines(stdout)
             tel = parse_penna_telemetry(stdout_events, trace_events)
@@ -616,6 +644,7 @@ class PennaRunner:
                 raw_events_path=_relative_artifact_path(artifact_dir, raw_stdout_path),
                 stderr_tail=stderr[-1000:],
                 deliverable_path=deliverable_path,
+                trace_dir_path=trace_dir_path,
             )
 
 
