@@ -40,13 +40,46 @@
         }
     }
 
+    function Get-SystemProxyUrl {
+        param([Parameter(Mandatory = $true)][string]$TargetUrl)
+        if (-not [string]::IsNullOrWhiteSpace($env:HTTPS_PROXY) -or
+            -not [string]::IsNullOrWhiteSpace($env:HTTP_PROXY) -or
+            -not [string]::IsNullOrWhiteSpace($env:ALL_PROXY)) {
+            return ""
+        }
+        try {
+            $Uri = [System.Uri]$TargetUrl
+            $Proxy = [System.Net.WebRequest]::GetSystemWebProxy()
+            if ($null -eq $Proxy -or $Proxy.IsBypassed($Uri)) {
+                return ""
+            }
+            $ProxyUri = $Proxy.GetProxy($Uri)
+            if ($null -ne $ProxyUri -and $ProxyUri.AbsoluteUri -ne $Uri.AbsoluteUri) {
+                return $ProxyUri.AbsoluteUri.TrimEnd("/")
+            }
+        } catch {
+            return ""
+        }
+        return ""
+    }
+
     function Invoke-CurlDownload {
         param(
             [Parameter(Mandatory = $true)][string]$DownloadUrl,
             [Parameter(Mandatory = $true)][string]$OutFile,
+            [string]$ProxyUrl = "",
             [switch]$NoRevoke
         )
-        $CurlArgs = @("-fsSL", "--connect-timeout", "20")
+        $CurlArgs = @(
+            "-fsSL",
+            "--connect-timeout", "20",
+            "--speed-limit", "1024",
+            "--speed-time", "30",
+            "--max-time", "300"
+        )
+        if (-not [string]::IsNullOrWhiteSpace($ProxyUrl)) {
+            $CurlArgs += @("--proxy", $ProxyUrl)
+        }
         if ($NoRevoke) {
             $CurlArgs += "--ssl-no-revoke"
         }
@@ -150,13 +183,18 @@
         $Downloaded = $false
         $LastError = ""
         $HasCurl = [bool](Get-Command curl.exe -ErrorAction SilentlyContinue)
+        $SystemProxy = if ($HasCurl) { Get-SystemProxyUrl -TargetUrl $Url } else { "" }
+        if ($SystemProxy) {
+            Write-Host "  Detected Windows system proxy: $SystemProxy"
+        }
 
         for ($Attempt = 1; $Attempt -le $MaxAttempts; $Attempt++) {
             Write-Host "Downloading $Url (attempt $Attempt/$MaxAttempts) ..."
 
             if ($HasCurl) {
+                Write-Host "  Using curl.exe (timeout 300s, stall limit 30s)..."
                 Remove-Item -LiteralPath $ZipPath -Force -ErrorAction SilentlyContinue
-                $CurlResult = Invoke-CurlDownload -DownloadUrl $Url -OutFile $ZipPath
+                $CurlResult = Invoke-CurlDownload -DownloadUrl $Url -OutFile $ZipPath -ProxyUrl $SystemProxy
                 if ($CurlResult.Ok -and (Test-PennaZip -Path $ZipPath)) {
                     $Downloaded = $true
                     break
@@ -174,7 +212,7 @@
                 if (-not $CurlResult.Ok -and ($CurlResult.ExitCode -eq 35 -or $CurlResult.Error -match "revok|CRYPT_E_")) {
                     Write-Warning "curl.exe hit a TLS revocation check error; retrying with --ssl-no-revoke ..."
                     Remove-Item -LiteralPath $ZipPath -Force -ErrorAction SilentlyContinue
-                    $CurlResult = Invoke-CurlDownload -DownloadUrl $Url -OutFile $ZipPath -NoRevoke
+                    $CurlResult = Invoke-CurlDownload -DownloadUrl $Url -OutFile $ZipPath -ProxyUrl $SystemProxy -NoRevoke
                     if ($CurlResult.Ok -and (Test-PennaZip -Path $ZipPath)) {
                         $Downloaded = $true
                         break
@@ -193,6 +231,7 @@
                 if ($HasCurl) {
                     Write-Warning "curl.exe failed ($LastError). Falling back to Invoke-WebRequest ..."
                 }
+                Write-Host "  Trying Invoke-WebRequest (Windows system proxy enabled, timeout 120s)..."
                 Remove-Item -LiteralPath $ZipPath -Force -ErrorAction SilentlyContinue
                 Invoke-WebRequest -Uri $Url -OutFile $ZipPath -UseBasicParsing -TimeoutSec 120
                 if (Test-PennaZip -Path $ZipPath) {
@@ -213,7 +252,7 @@
 
         if (-not $Downloaded) {
             throw ("Failed to download $Url after $MaxAttempts attempts: $LastError`n" +
-                "Check your network connection or proxy settings (HTTP_PROXY / HTTPS_PROXY), or install via:`n" +
+                "Check your network connection, proxy settings (HTTP_PROXY / HTTPS_PROXY / Windows system proxy), firewall, or Windows Defender / endpoint security, or install via:`n" +
                 "  uv tool install git+https://github.com/$Repo.git")
         }
 

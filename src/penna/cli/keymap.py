@@ -30,16 +30,11 @@ SELECT_ALL_KEY = "f23"
 # 全螢幕畫面動作鍵（避開 Ctrl/Alt 編輯鍵與 prompt_toolkit Emacs 預設鍵）：
 # - F2：切換終端機原生選取模式（暫停滑鼠擷取，讓使用者用滑鼠拖曳複製文字，Windows Terminal / iTerm2 / GNOME Terminal 皆無衝突）
 # - F3：複製最後一則助理回覆到系統剪貼簿／OSC 52
-# - F4：把前景執行中的子代理轉為背景（輸入框有草稿也能觸發）
-# - Ctrl+B：僅在「請求執行中且輸入框空白」時把前景子代理轉為背景；輸入框有字時保留 Emacs backward-char
 SELECT_MODE_KEY = "f2"
 COPY_LAST_KEY = "f3"
-BACKGROUND_AGENT_KEY = "f4"
-BACKGROUND_AGENT_CTRL_KEY = "c-b"
 SCREEN_ACTION_SHORTCUTS: tuple[tuple[str, str], ...] = (
     ("F2", "切換原生選取模式（滑鼠拖曳複製）"),
     ("F3", "複製最後一則助理回覆"),
-    ("F4 / Ctrl+B", "前景子代理轉背景（Ctrl+B 僅輸入框空白時）"),
 )
 _LEGACY_OVERRIDES = {
     "\x1b[27;2;13~": "c-j",
@@ -420,18 +415,12 @@ def add_screen_action_bindings(
     *,
     on_toggle_select_mode: Callable[[Any], None] | None = None,
     on_copy_last: Callable[[Any], None] | None = None,
-    on_background_agent: Callable[[Any], None] | None = None,
     filter: Any = True,
-    can_background: Any = True,
-    empty_input: Any = False,
 ) -> None:
-    """綁定全螢幕畫面的獨立功能鍵（原生選取模式、複製回覆、前景子代理轉背景）。
+    """綁定全螢幕畫面的獨立功能鍵（原生選取模式、複製回覆）。
 
     - F2（SELECT_MODE_KEY）：切換原生選取模式，套用 `filter`
     - F3（COPY_LAST_KEY）：複製最後一則助理回覆，套用 `filter`
-    - F4（BACKGROUND_AGENT_KEY）：前景子代理轉背景，套用 `filter & can_background`
-    - Ctrl+B（BACKGROUND_AGENT_CTRL_KEY）：只在 `filter & can_background & empty_input` 為真時觸發，
-      保留輸入框有文字時 Emacs backward-char 的原本行為。
     """
     from prompt_toolkit.filters import to_filter
 
@@ -440,10 +429,6 @@ def add_screen_action_bindings(
         kb.add(SELECT_MODE_KEY, filter=base)(on_toggle_select_mode)
     if on_copy_last is not None:
         kb.add(COPY_LAST_KEY, filter=base)(on_copy_last)
-    if on_background_agent is not None:
-        bg = base & to_filter(can_background)
-        kb.add(BACKGROUND_AGENT_KEY, filter=bg)(on_background_agent)
-        kb.add(BACKGROUND_AGENT_CTRL_KEY, filter=bg & to_filter(empty_input))(on_background_agent)
 
 
 def add_ignore_alt_chords(kb: Any, *, filter: Any = True) -> None:

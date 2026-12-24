@@ -810,7 +810,7 @@ class Renderer:
     def _on_permission_decision(self, e: ev.PermissionDecision) -> None:
         if e.verdict == "deny" and e.source != "user":
             allow = "；".join(f"/allow {r}" for r in e.rules)
-            self._line(f"· 已拒絕 {e.tool}：{e.reason}" + (f"。要放行：{allow}" if allow else ""), "red dim")
+            self._line(f"· 已拒絕 {self._prefix(e.agent)}{e.tool}：{e.reason}" + (f"。要放行：{allow}" if allow else ""), "red dim")
         elif e.verdict == "allow" and e.remember and not e.rules:
             self._line(f"· 沒有記住 {e.tool} 的「一律允許」，下次還會再問", "yellow dim")
 

@@ -58,11 +58,13 @@ READ_ONLY_WINDOWS = {
     "get-date", "write-output", "measure-object", "findstr",
     "set-location", "sl", "chdir", "more", "sort", "get-filehash", "get-process", "gps",
     "get-service", "get-itemproperty", "gp", "get-psdrive", "get-host", "get-alias",
-    "select-object", "sort-object", "format-table", "ft", "format-list", "fl", "out-string",
+    "select-object", "select", "sort-object", "format-table", "ft", "format-list", "fl", "out-string",
+    "group-object", "get-member", "get-unique", "where-object",
 }
 READ_ONLY_GIT = {
     "status", "diff", "log", "show", "rev-parse", "blame", "ls-files", "ls-tree",
     "rev-list", "describe", "shortlog", "cat-file", "grep", "show-ref",
+    "merge-base", "check-ignore",
 }
 READ_ONLY_GIT_LISTING = {
     "branch": {"-a", "-r", "-v", "-vv", "--list", "--all", "--remotes", "--show-current", "--merged", "--no-merged"},
@@ -323,6 +325,66 @@ def _has_option(args: Sequence[str], options: tuple[str, ...]) -> bool:
     return False
 
 
+def _git_remote_read_only(rest: Sequence[str]) -> bool:
+    if not rest:
+        return True
+    if rest[0] in ("-v", "--verbose"):
+        return all(w in ("-v", "--verbose") for w in rest)
+    if rest[0] == "show":
+        tail = rest[1:]
+        flags = [w for w in tail if w.startswith("-")]
+        names = [w for w in tail if not w.startswith("-")]
+        # Require -n so `git remote show` stays offline and cannot trigger credential.helper / core.sshCommand.
+        return "-n" in flags and all(w == "-n" for w in flags) and len(names) == 1
+    if rest[0] == "get-url":
+        tail = rest[1:]
+        flags = [w for w in tail if w.startswith("-")]
+        names = [w for w in tail if not w.startswith("-")]
+        return all(w in ("--push", "--all") for w in flags) and len(names) == 1
+    return False
+
+
+def _git_read_only(words: Sequence[str]) -> bool:
+    i = 1
+    while i < len(words):
+        if words[i] == "--no-pager":
+            i += 1
+        elif words[i] == "-C" and i + 1 < len(words) and words[i + 1]:
+            i += 2
+        else:
+            break
+    if i >= len(words):
+        return False
+    sub, rest = words[i], words[i + 1:]
+    if _has_option(rest, SUBCOMMAND_UNSAFE_OPTIONS.get(("git", sub), ())):
+        return False
+    if sub in READ_ONLY_GIT:   # --ext-diff / --textconv 會執行設定裡的外部 diff/filter 程式
+        return not _has_option(rest, ("--output", "--ext-diff", "--textconv"))
+    if sub == "worktree":
+        return bool(rest) and rest[0] == "list" and all(
+            w in ("--porcelain", "-v", "--verbose", "-z") for w in rest[1:]
+        )
+    if sub == "branch":
+        ok = READ_ONLY_GIT_LISTING["branch"]
+        has_list = "--list" in rest
+        return all(w in ok or (has_list and not w.startswith("-")) for w in rest)
+    if sub == "tag":
+        if not rest:
+            return True
+        ok = READ_ONLY_GIT_LISTING["tag"]
+        has_list = "-l" in rest or "--list" in rest
+        return has_list and all(w in ok or not w.startswith("-") for w in rest)
+    if sub == "remote":
+        return _git_remote_read_only(rest)
+    if sub == "stash":
+        return (
+            bool(rest)
+            and rest[0] in ("list", "show")
+            and not _has_option(rest[1:], ("--output", "--ext-diff", "--textconv"))
+        )
+    return False
+
+
 def _segment_read_only(words: Sequence[str]) -> bool:
     head = _head(words)
     if not head or "/" in words[0] or "\\" in words[0]:
@@ -339,15 +401,7 @@ def _segment_read_only(words: Sequence[str]) -> bool:
     if head in READ_ONLY_WINDOWS:
         return True
     if head == "git":
-        if len(words) < 2:
-            return False
-        sub, rest = words[1], words[2:]
-        if sub in READ_ONLY_GIT:   # --ext-diff 會執行設定裡的外部 diff 程式
-            return not _has_option(rest, ("--output", "--ext-diff"))
-        if sub in READ_ONLY_GIT_LISTING:
-            ok = READ_ONLY_GIT_LISTING[sub]
-            return all(w in ok for w in rest) and (sub != "stash" or bool(rest))
-        return False
+        return _git_read_only(words)
     if head in READ_ONLY_SUBCOMMANDS:
         return len(words) >= 2 and words[1] in READ_ONLY_SUBCOMMANDS[head]
     if head in MAX_OPERANDS and sum(not w.startswith("-") for w in args) > MAX_OPERANDS[head]:
@@ -366,6 +420,7 @@ def _safe_redirect(is_windows: bool | None = None) -> re.Pattern[str]:
 
 
 _QUOTED = re.compile(r"'[^']*'|\"(?:[^\"\\`]|[\\`].)*\"", re.S)
+_DOUBLE_QUOTED = re.compile(r"\"(?:[^\"\\`]|[\\`].)*\"", re.S)
 _SUBSHELL_OR_BACKTICK = re.compile(r"\$\(|`|\$'")
 _ESCAPED_DOUBLE_QUOTE = re.compile(r'(?<!\\)(?:\\\\)*\\"')
 _OPT_VALUE_SEP = re.compile(r"[=:]")
@@ -440,14 +495,87 @@ def prefix_rule_covers(spec: str, segment: str, *, is_windows: bool | None = Non
 
 
 @lru_cache(maxsize=256)
-def _is_read_only_bash_cached(cmd: str, is_windows: bool) -> bool:
-    return _is_read_only_bash_uncached(cmd, is_windows)
+def _is_read_only_bash_cached(cmd: str, is_windows: bool, shell_kind: str) -> bool:
+    return _is_read_only_bash_uncached(cmd, is_windows, shell_kind)
 
 
-def _is_read_only_bash_uncached(cmd: str, is_windows: bool) -> bool:
-    if "{" in cmd or _hides_effects(cmd, is_windows):
+def _read_only_segments(cmd: str, is_windows: bool, shell_kind: str) -> tuple[str, ...]:
+    """Quote-aware splitter used ONLY by read-only classification (leaves bash_segments unchanged)."""
+    track_single = (not is_windows) or (shell_kind != "cmd")
+    backslash_escapes = (not is_windows) or (shell_kind == "bash")
+    segments: list[str] = []
+    start = 0
+    quote: str | None = None
+    i = 0
+    n = len(cmd)
+    while i < n:
+        ch = cmd[i]
+        if quote is not None:
+            if ch in ("\n", "\r"):
+                return ()
+            if quote == '"' and backslash_escapes and ch == "\\" and i + 1 < n and cmd[i + 1] == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if backslash_escapes and ch == "\\" and i + 1 < n:
+            nxt = cmd[i + 1]
+            if nxt == "\\":
+                i += 2
+                continue
+            if nxt in ('"', "'"):
+                return ()
+        if ch == '"' or (track_single and ch == "'"):
+            quote = ch
+            i += 1
+        elif ch in ("\n", "\r"):
+            seg = cmd[start:i].strip()
+            if seg:
+                segments.append(seg)
+            i += 1
+            start = i
+        elif cmd[i:i + 2] in ("||", "&&"):
+            seg = cmd[start:i].strip()
+            if seg:
+                segments.append(seg)
+            i += 2
+            start = i
+        elif ch in (";", "|"):
+            seg = cmd[start:i].strip()
+            if seg:
+                segments.append(seg)
+            i += 1
+            start = i
+        else:
+            i += 1
+    if quote is not None:
+        return ()
+    tail = cmd[start:].strip()
+    if tail:
+        segments.append(tail)
+    return tuple(segments)
+
+
+def _is_read_only_bash_uncached(cmd: str, is_windows: bool, shell_kind: str = "") -> bool:
+    if "${" in cmd or _hides_effects(cmd, is_windows):
         return False
-    segments = bash_segments(cmd)
+    effective_shell = shell_kind or (current_shell().kind if is_windows else "bash")
+    track_single = (not is_windows) or (effective_shell != "cmd")
+    bare = _unquoted(cmd) if track_single else _DOUBLE_QUOTED.sub(" ", cmd)
+    if "{" in bare:
+        return False
+    if not track_single:
+        # On cmd.exe, ^ escapes quotes/operators (^", ^&, ^|, ^>) and single quotes do NOT quote.
+        if "^" in cmd:
+            return False
+        if "(" in bare:
+            return False
+        rest = _safe_redirect(is_windows).sub(" ", bare).replace("&&", " ")
+        if ">" in rest or "&" in rest:
+            return False
+    segments = _read_only_segments(cmd, is_windows, effective_shell)
     if not segments:
         return False
     for seg in segments:
@@ -463,9 +591,10 @@ def _is_read_only_bash_uncached(cmd: str, is_windows: bool) -> bool:
 def is_read_only_bash(cmd: str, *, is_windows: bool | None = None) -> bool:
     """Return whether every segment in cmd is read-only (outside-workspace paths are checked separately)."""
     win = IS_WINDOWS if is_windows is None else is_windows
+    shell_kind = current_shell().kind if win else "bash"
     if len(cmd) <= _CACHED_TEXT_MAX_CHARS:
-        return _is_read_only_bash_cached(cmd, win)
-    return _is_read_only_bash_uncached(cmd, win)
+        return _is_read_only_bash_cached(cmd, win, shell_kind)
+    return _is_read_only_bash_uncached(cmd, win, shell_kind)
 
 
 def _looks_like_path(word: str) -> bool:

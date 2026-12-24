@@ -85,7 +85,7 @@ def _submit_long(term, text: str, timeout: float = 10.0) -> None:
     """Send a command that may wrap across prompt rows or change the prompt badge (e.g. `!Shell`), then press Enter."""
     term.send(text)
     tail = text[-20:] if len(text) > 20 else text
-    term.wait_until(lambda: tail in "\n".join(term.screen_lines()[-5:]), timeout, f"tail {tail!r} in prompt area")
+    term.wait_until(lambda: tail in "".join(term.screen_lines()[-6:]), timeout, f"tail {tail!r} in prompt area")
     term.send("\r")
 
 

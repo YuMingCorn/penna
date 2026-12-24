@@ -66,7 +66,11 @@ def test_install_ps1_is_ascii_and_isolated() -> None:
     assert text.lstrip().startswith("& {")
     assert "--progress-bar" not in text
     assert "-fsSL" in text
+    assert "--speed-limit" in text
+    assert "--speed-time" in text
+    assert "--max-time" in text
     assert "--ssl-no-revoke" in text
+    assert "--proxy" in text
     assert "Invoke-WebRequest" in text
     assert "Unblock-File" in text
     assert "uv tool install git+https://github.com/$Repo.git" in text
@@ -90,7 +94,14 @@ def test_install_ps1_ast_valid_and_no_exit_statement() -> None:
     data = json.loads(res.stdout.strip())
     assert data["errorCount"] == 0, data["errors"]
     assert data["exitCount"] == 0, "install.ps1 must use throw instead of exit so irm|iex does not close the shell"
-    assert {"Test-PennaZip", "Invoke-CurlDownload", "Test-PathEntry", "Unblock-Tree", "Invoke-PennaVersion"} <= set(data["funcs"])
+    assert {
+        "Test-PennaZip",
+        "Get-SystemProxyUrl",
+        "Invoke-CurlDownload",
+        "Test-PathEntry",
+        "Unblock-Tree",
+        "Invoke-PennaVersion",
+    } <= set(data["funcs"])
 
 
 def test_install_ps1_helpers_behavior(tmp_path: Path) -> None:
@@ -157,12 +168,45 @@ function curl.exe {{
 }}
 $curlFail = Invoke-CurlDownload -DownloadUrl 'https://example.invalid/a.zip' -OutFile '{out_file}'
 $curlNoRevoke = Invoke-CurlDownload -DownloadUrl 'https://example.invalid/a.zip' -OutFile '{out_file}' -NoRevoke
+$curlProxy = Invoke-CurlDownload -DownloadUrl 'https://example.invalid/a.zip' -OutFile '{out_file}' -ProxyUrl 'http://127.0.0.1:7890'
+
+$origHttpsProxy = $env:HTTPS_PROXY
+$origHttpProxy = $env:HTTP_PROXY
+$origAllProxy = $env:ALL_PROXY
+try {{
+    $env:HTTPS_PROXY = 'http://env-proxy:8080'
+    $env:HTTP_PROXY = ''
+    $env:ALL_PROXY = ''
+    $proxyWithHttpsEnv = Get-SystemProxyUrl -TargetUrl 'https://github.com/YuMingCorn/penna/releases/latest/download/penna-windows-x64.zip'
+
+    $env:HTTPS_PROXY = ''
+    $env:HTTP_PROXY = 'http://env-proxy:8081'
+    $proxyWithHttpEnv = Get-SystemProxyUrl -TargetUrl 'https://github.com/YuMingCorn/penna/releases/latest/download/penna-windows-x64.zip'
+
+    $env:HTTP_PROXY = ''
+    $env:ALL_PROXY = 'socks5://env-proxy:1080'
+    $proxyWithAllEnv = Get-SystemProxyUrl -TargetUrl 'https://github.com/YuMingCorn/penna/releases/latest/download/penna-windows-x64.zip'
+
+    $env:ALL_PROXY = ''
+    $proxyNoEnv = Get-SystemProxyUrl -TargetUrl 'https://github.com/YuMingCorn/penna/releases/latest/download/penna-windows-x64.zip'
+}} finally {{
+    $env:HTTPS_PROXY = $origHttpsProxy
+    $env:HTTP_PROXY = $origHttpProxy
+    $env:ALL_PROXY = $origAllProxy
+}}
 
 @{{
     pathChecks = $pathChecks
     zipChecks = $zipChecks
     curlFail = $curlFail
     curlNoRevoke = $curlNoRevoke
+    curlProxy = $curlProxy
+    proxyChecks = @{{
+        withHttpsEnv = $proxyWithHttpsEnv
+        withHttpEnv = $proxyWithHttpEnv
+        withAllEnv = $proxyWithAllEnv
+        noEnvType = ($proxyNoEnv -is [string])
+    }}
     recordedArgs = $script:recordedArgs
 }} | ConvertTo-Json -Depth 4 -Compress
 """
@@ -189,7 +233,18 @@ $curlNoRevoke = Invoke-CurlDownload -DownloadUrl 'https://example.invalid/a.zip'
     assert "CRYPT_E_NO_REVOCATION_CHECK" in data["curlFail"]["Error"]
     assert data["curlNoRevoke"]["Ok"] is True
     assert data["curlNoRevoke"]["ExitCode"] == 0
+    assert data["curlProxy"]["Ok"] is False
+    for flag in ("--connect-timeout|20", "--speed-limit|1024", "--speed-time|30", "--max-time|300"):
+        assert flag in data["recordedArgs"][0]
+    assert "--proxy" not in data["recordedArgs"][0]
     assert "--ssl-no-revoke" in data["recordedArgs"][1]
+    assert "--proxy|http://127.0.0.1:7890" in data["recordedArgs"][2]
+    assert data["proxyChecks"] == {
+        "withHttpsEnv": "",
+        "withHttpEnv": "",
+        "withAllEnv": "",
+        "noEnvType": True,
+    }
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="install.ps1 installs Windows penna.exe and calls Windows-only Unblock-File")
@@ -220,9 +275,11 @@ $ErrorActionPreference = "Continue"
 $ProgressPreference = "Continue"
 $env:PENNA_INSTALL_DIR = '{install_dir}'
 $script:curlCalls = 0
+$script:curlArgs = @()
 $script:iwrCalls = 0
 function curl.exe {{
     $script:curlCalls++
+    $script:curlArgs += ,($args -join '|')
     [Console]::Error.WriteLine('schannel: CRYPT_E_NO_REVOCATION_CHECK')
     $global:LASTEXITCODE = 35
 }}
@@ -242,6 +299,7 @@ $null = Invoke-Expression $body 2>&1
 $resolved = (Get-Command penna -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
 @{{
     curlCalls = $script:curlCalls
+    curlArgs = $script:curlArgs
     iwrCalls = $script:iwrCalls
     eapAfter = $ErrorActionPreference.ToString()
     progressAfter = $ProgressPreference.ToString()
@@ -257,6 +315,10 @@ $resolved = (Get-Command penna -CommandType Application -ErrorAction Stop | Sele
     data = json.loads(res.stdout.strip().splitlines()[-1])
 
     assert data["curlCalls"] == 2, "Expected initial curl attempt plus --ssl-no-revoke retry"
+    assert "--speed-limit|1024" in data["curlArgs"][0]
+    assert "--speed-time|30" in data["curlArgs"][0]
+    assert "--max-time|300" in data["curlArgs"][0]
+    assert "--ssl-no-revoke" in data["curlArgs"][1]
     assert data["iwrCalls"] == 1, "Expected fallback to Invoke-WebRequest after curl failure"
     assert data["eapAfter"] == "Continue", "install.ps1 must not leak ErrorActionPreference='Stop'"
     assert data["progressAfter"] == "Continue", "install.ps1 must not leak ProgressPreference='SilentlyContinue'"
@@ -338,6 +400,9 @@ try {{
 @{{
     caught = $caught
     hasHint = ($msg -like '*uv tool install*')
+    hasProxyHint = ($msg -like '*proxy*')
+    hasFirewallHint = ($msg -like '*firewall*')
+    hasDefenderHint = ($msg -like '*Defender*')
     installDirExists = (Test-Path -LiteralPath '{install_dir}')
     eapAfter = $ErrorActionPreference.ToString()
 }} | ConvertTo-Json -Compress
@@ -347,6 +412,9 @@ try {{
     data = json.loads(res.stdout.strip().splitlines()[-1])
     assert data["caught"] is True
     assert data["hasHint"] is True
+    assert data["hasProxyHint"] is True
+    assert data["hasFirewallHint"] is True
+    assert data["hasDefenderHint"] is True
     assert data["installDirExists"] is False
     assert data["eapAfter"] == "Continue"
 

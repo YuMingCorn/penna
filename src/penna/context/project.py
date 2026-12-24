@@ -794,6 +794,18 @@ class ProjectContext:
         matches = sorted(n for n in self.skills if n.rsplit(":", 1)[-1].casefold() == key)
         return matches if len(matches) > 1 else []
 
+    def verified_skill_read_roots(self) -> tuple[Path, ...]:
+        """Canonical directories of discovered, validated skills safe for read-only access."""
+        unique: dict[str, Path] = {}
+        for skill in self.skills.values():
+            if not self.trusted and skill.source in PROJECT_SKILL_SOURCES:
+                continue
+            resolved = safe_resolve(skill.path.parent)
+            if resolved is None:
+                continue
+            unique.setdefault(os.path.normcase(str(resolved)), resolved)
+        return tuple(sorted(unique.values(), key=lambda p: os.path.normcase(str(p))))
+
     def skill_usage_file(self, source: str) -> Path:
         from penna.context.skills.usage import usage_path
 

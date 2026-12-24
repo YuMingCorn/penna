@@ -542,7 +542,7 @@ class Agent:
         session = self.scope.session
         trace = session.trace
         ephemeral = getattr(session, "ephemeral_root", None)
-        extra_read_roots = (ephemeral,) if isinstance(ephemeral, Path) else ()
+        base_read_roots = (ephemeral,) if isinstance(ephemeral, Path) else ()
         remote = self.services.remote
         if remote is not None and remote.worker_info is not None:
             return CheckScope(
@@ -552,12 +552,14 @@ class Agent:
                 self.config.deny_asks,
                 is_lead=self.scope.is_lead,
                 memory_read_only=self.config.memory_read_only,
-                extra_read_roots=extra_read_roots,
+                extra_read_roots=base_read_roots,
                 remote_workdir=remote.cwd,
                 remote_home=remote.home,
                 remote_repo_root=remote.git_root,
                 remote_platform=remote.platform or "linux",
             )
+        project = self.services.project
+        skill_read_roots = project.verified_skill_read_roots() if project is not None else ()
         return CheckScope(
             self.config.mode,
             self.scope.workdir,
@@ -565,7 +567,7 @@ class Agent:
             self.config.deny_asks,
             is_lead=self.scope.is_lead,
             memory_read_only=self.config.memory_read_only,
-            extra_read_roots=extra_read_roots,
+            extra_read_roots=base_read_roots + skill_read_roots,
         )
 
     def window_tokens(self) -> int:

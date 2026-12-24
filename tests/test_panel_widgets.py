@@ -297,38 +297,54 @@ def test_render_inline_strip_row_wide_narrow_stack_and_confirm():
     strip = RowStripState()
     label = [("", "本地模型節點 αβγ")]
 
-    # Unfocused hides inline strip
     idle = render_inline_strip_row(label, buttons, strip, 60, focused=False)
     assert len(idle) == 1
+    assert _text(idle[0]) == "  本地模型節點 αβγ"
     assert "[編輯]" not in _text(idle[0])
 
-    # Wide focused keeps single line with right-aligned buttons and exact width
     wide = render_inline_strip_row(label, buttons, strip, 60, focused=True, accent="#00ff00")
     assert len(wide) == 1
     wide_txt = _text(wide[0])
     assert cwidth(wide_txt) == 60
-    assert wide_txt.endswith("[編輯] [探測] [刪除]")
+    assert wide_txt.startswith("❯ [編輯] [探測] [刪除] 本地模型節點 αβγ")
     assert any("reverse" in s and "[編輯]" in t for s, t in wide[0])
 
-    # Wide confirm replaces strip in place with cancel focused
+    long_label = [("", "這是一個非常非常長的本地模型節點名稱用來測試右側截斷行為 αβγ")]
+    wide_long = render_inline_strip_row(long_label, buttons, strip, 60, focused=True, accent="#00ff00")
+    assert len(wide_long) == 1
+    wide_long_txt = _text(wide_long[0])
+    assert cwidth(wide_long_txt) == 60
+    assert wide_long_txt.startswith("❯ [編輯] [探測] [刪除] 這是一個非常")
+    assert wide_long_txt.rstrip().endswith("…")
+
     strip.enter_confirm(ConfirmSpec("delete", "確認刪除"))
     wide_confirm = render_inline_strip_row(label, buttons, strip, 60, focused=True, accent="#00ff00")
     assert len(wide_confirm) == 1
-    assert _text(wide_confirm[0]).endswith("[確認刪除] [取消]")
+    assert cwidth(_text(wide_confirm[0])) == 60
+    assert _text(wide_confirm[0]).startswith("❯ [確認刪除] [取消] 本地模型節點 αβγ")
     assert any("reverse" in s and "[取消]" in t for s, t in wide_confirm[0])
     strip.escape()
 
-    # Narrow collapsed shows [操作 ▾] badge on one line
     narrow_collapsed = render_inline_strip_row(label, buttons, strip, 30, focused=True, accent="#00ff00")
     assert len(narrow_collapsed) == 1
-    assert _text(narrow_collapsed[0]).endswith(NARROW_STRIP_BADGE)
-    assert cwidth(_text(narrow_collapsed[0])) == 30
+    narrow_txt = _text(narrow_collapsed[0])
+    assert narrow_txt.startswith(f"❯ {NARROW_STRIP_BADGE} ")
+    assert narrow_txt[len(f"❯ {NARROW_STRIP_BADGE} "):].startswith("本地模型節點")
+    assert narrow_txt.rstrip().endswith("…") or "αβγ" in narrow_txt
+    assert cwidth(narrow_txt) == 30
 
-    # Narrow expanded shows single sub-row when all buttons fit
     strip.expanded = True
     narrow_exp = render_inline_strip_row(label, buttons, strip, 30, focused=True, accent="#00ff00")
     assert len(narrow_exp) == 2
+    assert _text(narrow_exp[0]).startswith("❯ 本地模型節點")
     assert _text(narrow_exp[1]) == "  ↳ [編輯] [探測] [刪除]"
+
+    strip.enter_confirm(ConfirmSpec("delete", "確認刪除"))
+    narrow_confirm = render_inline_strip_row(label, buttons, strip, 30, focused=True, accent="#00ff00")
+    assert len(narrow_confirm) == 2
+    assert _text(narrow_confirm[0]).startswith("❯ 本地模型節點")
+    assert _text(narrow_confirm[1]) == "  ↳ [確認刪除] [取消]"
+    strip.escape()
 
     # Ultra-narrow stacks each button on its own sub-row so none are clipped
     stacked = render_inline_strip_row(label, buttons, strip, 16, focused=True, accent="#00ff00")

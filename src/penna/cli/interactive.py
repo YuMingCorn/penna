@@ -507,8 +507,13 @@ async def setup_interactive_ui(
         _invalidate_rows()
         screen.mark_dirty("footer", "status")
 
-    def _open_activity_viewer(initial_id: str | None = None, initial_subview: str = "list") -> ActivityPanel:
-        subview = "detail" if initial_subview == "detail" else "list"
+    def _open_activity_viewer(
+        initial_id: str | None = None,
+        initial_subview: str = "list",
+        *,
+        single_item: bool = False,
+    ) -> ActivityPanel:
+        subview = "detail" if (single_item or initial_subview == "detail") else "list"
         pool = getattr(app.agent.services, "model_pool", None)
         slot_fn = getattr(pool, "slot_summary", None)
         return ActivityPanel(
@@ -523,6 +528,7 @@ async def setup_interactive_ui(
             fetch_named_agents=lambda: named_agent_defs(app.agent),
             initial_id=initial_id,
             initial_subview=subview,
+            single_item=single_item,
         )
 
     def _build_memory_activity() -> list[tuple[str, str]]:

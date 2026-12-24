@@ -118,6 +118,85 @@ penna trace export <run-dir> -o out.jsonl --format sft|atif
 | `penna trace [inspect\|cache\|diff\|replay\|export]` | 檢視、分析快取失效、比較、重播與匯出執行軌跡。 |
 | `penna acp` | 啟動 Agent Client Protocol `stdio` 伺服器。 |
 
+## MCP 伺服器
+
+在下列任一檔案的 `mcpServers` 鍵下設定 MCP 伺服器。
+
+- `~/.penna/settings.json`（使用者層）
+- `.penna/settings.json`（專案層）
+- `.penna/settings.local.json`（本機層）
+- `.penna/mcp.json`（僅專案層）。接受 `{"mcpServers": {...}}` 或直接填入伺服器名稱物件對應表。
+
+Plugin Pack 也可以附帶 `.mcp.json`。這些伺服器會保持停用，直到你執行 `/plugins trust <prefix>`。
+
+### 傳輸設定範例
+
+`stdio` 伺服器使用 `command` 與 `args`。`env` 與 `cwd` 為選填欄位。
+
+```json
+{
+  "mcpServers": {
+    "docs": {
+      "command": "npx",
+      "args": ["-y", "@example/mcp-docs"],
+      "env": {
+        "DOCS_MODE": "local"
+      },
+      "cwd": "."
+    }
+  }
+}
+```
+
+Streamable HTTP 伺服器使用 `url`。`headers` 與 `trust` 為選填欄位。
+
+```json
+{
+  "mcpServers": {
+    "api": {
+      "url": "https://example.com/mcp",
+      "headers": {
+        "Authorization": "Bearer YOUR_TOKEN"
+      },
+      "trust": true
+    }
+  }
+}
+```
+
+### 信任、權限與管理
+
+專案 MCP 伺服器預設會略過，直到你在 TUI 執行 `/trust` 或在 `-p` 模式加上 `--trust` 信任工作區。註冊後的工具會成為延遲工具，名稱為 `mcp__<server>__<tool>`。工具預設不是唯讀，因此 `default` 模式執行前會詢問，`plan` 模式會拒絕。只有你在該伺服器設定 `"trust": true` 時，Penna 才會採信伺服器宣告的 `readOnlyHint`。
+
+使用 `/mcp` 檢視伺服器狀態，`/mcp reload` 重新連線全部伺服器，或 `/mcp reconnect <server>` 重新連線單一伺服器。
+
+對於使用 OAuth 2.1 的遠端伺服器，CLI 會從 `~/.penna/mcp_oauth_tokens.json` 讀取並重新整理預先寫入的權杖。CLI 目前未接上互動式瀏覽器 OAuth 授權流程。
+
+## SSH 遠端工作區
+
+透過單一 OpenSSH 管線將 `penna` 連線到遠端 POSIX 工作區。
+
+```bash
+# SCP 格式
+penna --ssh user@host:/path/to/repo
+penna --ssh user@host:~/repo
+
+# URI 格式
+penna --ssh ssh://user@host:2222/path/to/repo
+
+# 在 --ssh 省略路徑並改用 --workdir
+penna --ssh user@host --workdir /path/to/repo
+```
+
+本機 `PATH` 需要有 OpenSSH `ssh`，遠端主機需要有 `python3`（僅使用標準函式庫）。本機 `ssh` 會沿用 `~/.ssh/config`、`ProxyJump` 設定與金鑰。遠端主機不需要安裝 `penna`。
+
+TUI、模型端點、API 金鑰、權限引擎與 session WAL 都保留在本機。工作區工具會透過單一 SSH `stdio` 管線交由內嵌的 Python worker 執行。
+
+### v1 限制
+
+- 遠端專案的 `.penna/settings.json`、hooks、MCP 伺服器、記憶寫入、檢查點（`/rewind`）、worktrees 與背景 shell 工作均已停用。
+- 遠端 `Bash` 沒有遠端 OS 沙盒隔離。本機權限提示仍會強制執行。
+
 ## 目錄架構
 
 ```text

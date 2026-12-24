@@ -1275,30 +1275,31 @@ def cmd_context(app: App, args: str) -> Result | None:
 
     p = agent.services.project
     detail: list[list] = []
-    for path, text in p.instruction_sizes():
-        detail.append([short(path, agent.scope.workdir), fmt_n(estimate_text(text))])
-    if detail:
-        parts.append(section(c, f"專案說明檔（{len(p.instructions)} 個，依優先度由低到高）",
-                             data_table(["檔案", "tokens"], detail)))
-    total_skills = len(p.skills)
-    if total_skills:
-        skill_rows, hidden_skills = build_context_skill_rows(
-            p.skills.values(),
-            show_all=show_all,
-            max_per_prefix=int_constant("SKILL_LISTING_MAX_PER_PREFIX"),
-        )
-        skill_title = (
-            f"Skill（{total_skills} 個，只送名稱與說明；… +{hidden_skills} more）"
-            if hidden_skills > 0
-            else f"Skill（{total_skills} 個，只送名稱與說明）"
-        )
-        parts.append(section(c, skill_title, data_table(["名稱", "說明"], skill_rows, align="left")))
-    if p.memory_stores:
-        counts = (p.memory_counts_by_scope() if hasattr(p, "memory_counts_by_scope")
-                  else {store.scope: len(store.headers()) for store in p.memory_stores})
-        mem_rows = [[store.scope, store.source, f"{counts.get(store.scope, 0)} 個主題", short(store.root, agent.scope.workdir)]
-                    for store in p.memory_stores]
-        parts.append(section(c, "記憶", data_table(["層", "來源", "主題數", "資料夾"], mem_rows, align="left")))
+    if p is not None:
+        for path, text in p.instruction_sizes():
+            detail.append([short(path, agent.scope.workdir), fmt_n(estimate_text(text))])
+        if detail:
+            parts.append(section(c, f"專案說明檔（{len(p.instructions)} 個，依優先度由低到高）",
+                                 data_table(["檔案", "tokens"], detail)))
+        total_skills = len(p.skills)
+        if total_skills:
+            skill_rows, hidden_skills = build_context_skill_rows(
+                p.skills.values(),
+                show_all=show_all,
+                max_per_prefix=int_constant("SKILL_LISTING_MAX_PER_PREFIX"),
+            )
+            skill_title = (
+                f"Skill（{total_skills} 個，只送名稱與說明；… +{hidden_skills} more）"
+                if hidden_skills > 0
+                else f"Skill（{total_skills} 個，只送名稱與說明）"
+            )
+            parts.append(section(c, skill_title, data_table(["名稱", "說明"], skill_rows, align="left")))
+        if p.memory_stores:
+            counts = (p.memory_counts_by_scope() if hasattr(p, "memory_counts_by_scope")
+                      else {store.scope: len(store.headers()) for store in p.memory_stores})
+            mem_rows = [[store.scope, store.source, f"{counts.get(store.scope, 0)} 個主題", short(store.root, agent.scope.workdir)]
+                        for store in p.memory_stores]
+            parts.append(section(c, "記憶", data_table(["層", "來源", "主題數", "資料夾"], mem_rows, align="left")))
     hints = [] if getattr(agent.services, "remote", None) is not None else legacy_memory_hints(agent.scope.workdir)
     if hints:
         print_all(app, parts)       # 搬移指令要整行複製：用 soft_wrap 印，不讓 rich 在中間插換行
@@ -1317,34 +1318,43 @@ def cmd_hooks(app: App, args: str) -> Result | None:
     for spec in app.agent.services.hooks.specs:
         m = f"[{spec.matcher}] " if spec.matcher else ""
         c.print(f"  {spec.event:<17} {m}{spec.name}  ({spec.source})", soft_wrap=True)
+    return None
 
-@command("/agents", "", "開啟背景活動檢視器（含活動與具名代理分頁）", "config")
+@command("/jobs", "", "開啟背景活動檢視器（檢視背景子代理、背景 Shell 與系統活動）", "config")
+def cmd_jobs(app: App, args: str) -> Result | None:
+    arg = args.strip().lower()
+    c = app.console
+    if arg:
+        c.print(Text("未知的選項，請直接輸入 /jobs 開啟背景活動檢視器", style="yellow"))
+        return Result(error=True)
+    screen = getattr(getattr(app, "input_layer", None), "screen", None)
+    open_viewer = getattr(screen, "open_activity_viewer", None)
+    if callable(open_viewer) and open_viewer():
+        return Result()
+    now = time.monotonic()
+    reg = getattr(app.agent.services, "agent_registry", None)
+    jobs_mgr = getattr(app.agent.services, "jobs", None)
+    reg_rows = [r for r in (reg.snapshot(now) if reg is not None else ()) if r.name != MAIN]
+    sh_rows = project_shell_rows(jobs_mgr.jobs, now) if jobs_mgr is not None else []
+    rows_all = [*reg_rows, *sh_rows]
+    if not rows_all:
+        c.print(Text("目前沒有背景活動紀錄", style="dim"))
+        return Result()
+    table_rows = [
+        [r.title or r.name, r.kind, r.status, r.activity or "—"]
+        for r in rows_all
+    ]
+    c.print(section(c, f"背景活動摘要（{len(table_rows)} 項）",
+                    data_table(["名稱", "類型", "狀態", "活動"], table_rows, align="left", wrap_columns=(3,))))
+    return Result()
+
+
+@command("/agents", "", "列出所有具名代理（Named Agents）定義", "config")
 def cmd_agents(app: App, args: str) -> Result | None:
     arg = args.strip().lower()
     c = app.console
-    if not arg:
-        screen = getattr(getattr(app, "input_layer", None), "screen", None)
-        open_viewer = getattr(screen, "open_activity_viewer", None)
-        if callable(open_viewer) and open_viewer():
-            return Result()
-        now = time.monotonic()
-        reg = getattr(app.agent.services, "agent_registry", None)
-        jobs_mgr = getattr(app.agent.services, "jobs", None)
-        reg_rows = [r for r in (reg.snapshot(now) if reg is not None else ()) if r.name != MAIN]
-        sh_rows = project_shell_rows(jobs_mgr.jobs, now) if jobs_mgr is not None else []
-        rows_all = [*reg_rows, *sh_rows]
-        if not rows_all:
-            c.print(Text("目前沒有背景活動紀錄", style="dim"))
-            return Result()
-        table_rows = [
-            [r.title or r.name, r.kind, r.status, r.activity or "—"]
-            for r in rows_all
-        ]
-        c.print(section(c, f"背景活動摘要（{len(table_rows)} 項）",
-                        data_table(["名稱", "類型", "狀態", "活動"], table_rows, align="left", wrap_columns=(3,))))
-        return Result()
-    if arg not in ("list", "--defs"):
-        c.print(Text("未知的選項，請直接輸入 /agents 開啟檢視器", style="yellow"))
+    if arg not in ("", "list", "--defs"):
+        c.print(Text("未知的選項，請輸入 /agents 列出具名代理，或輸入 /jobs 開啟背景活動檢視器", style="yellow"))
         return Result(error=True)
     refresh_project(app)
     defs = app.agent.services.agent_defs
@@ -1378,6 +1388,7 @@ def cmd_worktrees(app: App, args: str) -> Result | None:
     rows = [[f"#{w.task_id}", w.branch, str(w.path)] for w in wts]
     c.print(section(c, f"任務 worktree（{len(wts)} 個）",
                     data_table(["任務", "分支", "路徑"], rows, align="left", wrap_columns=(2,))))
+    return None
 
 @command("/tasks", "", "列出任務清單", "plan")
 def cmd_tasks(app: App, args: str) -> Result | None:
@@ -1385,10 +1396,12 @@ def cmd_tasks(app: App, args: str) -> Result | None:
         app.console.print("這個工作階段尚未啟用任務清單。")
         return Result()
     app.console.print(app.agent.services.tasks.render(), soft_wrap=True)
+    return None
 
 @command("/session", "", "顯示對話存檔位置", "info")
 def cmd_session(app: App, args: str) -> Result | None:
     app.console.print(str(app.agent.scope.session.path), soft_wrap=True)
+    return None
 
 
 @command("/trace", "", "管理本場 Execution Trace 錄製與匯出（SFT / ATIF）", "session")
@@ -1577,3 +1590,4 @@ async def cmd_trust(app: App, args: str) -> Result | None:
         ("狀態檔位置", str(store.path)),
     ]
     app.console.print(section(app.console, "工作區信任狀態", kv_table(rows)))
+    return None

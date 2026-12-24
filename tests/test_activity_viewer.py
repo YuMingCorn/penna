@@ -436,13 +436,16 @@ def _trigger_strip_action(panel: ActivityPanel, action_id: str) -> None:
     panel.handle("enter")
 
 
-def test_item7_retired_commands_and_deleted_jobs_panel():
+def test_item7_retired_commands_and_jobs_restored():
     with pytest.raises(ModuleNotFoundError):
         importlib.import_module("penna.cli.jobs_panel")
 
     cmd_names = {c.name for c in COMMANDS}
     slash_names = {name for name, _ in all_slash_commands(None)}
-    for retired in ("/jobs", "/bg", "/menu"):
+    assert "/jobs" in cmd_names
+    assert "/jobs" in HANDLERS
+    assert "/jobs" in slash_names
+    for retired in ("/bg", "/menu"):
         assert retired not in cmd_names
         assert retired not in HANDLERS
         assert retired not in slash_names
@@ -514,7 +517,7 @@ def test_item7_fixed_single_line_status_bar_80_col_badges_and_no_footer_panel():
 def test_item7_bare_down_arrow_never_opens_modal():
     screen = _dummy_screen()
     opened = [False]
-    screen.on_open_activity_viewer = lambda: (opened.__setitem__(0, True), None)[1]
+    screen.on_open_activity_viewer = lambda *_a, **_kw: (opened.__setitem__(0, True), None)[1]
     down_handlers = [
         b for b in screen._kb.bindings
         if len(b.keys) == 1 and str(b.keys[0]).lower().endswith("down")
@@ -1085,21 +1088,18 @@ async def test_footer_keyboard_navigation_detail_jump_safe_keys_and_approval_def
             assert interrupted[0] is False
             assert rewound[0] is False
 
-            # Enter footer -> move to sub2 -> press Enter -> opens ActivityPanel detail on sub2!
             pipe_in.send_text("\x1b[B")
             await _wait(lambda: screen._footer_sel == "sub1")
             pipe_in.send_text("\x1b[B")
             await _wait(lambda: screen._footer_sel == "sub2")
             pipe_in.send_text("\r")
             await _wait(lambda: screen.panel is not None)
-            assert opened_args[-1][:2] == ("sub2", "detail")
+            assert opened_args[-1] == ("sub2", "detail", True)
+            assert screen.panel.single_item is True
             assert screen.panel.subview == "detail"
             assert screen.panel.selected_item().id == "sub2"
             assert screen._footer_sel is None  # cleared so closing modal never traps user
 
-            # Pressing ESC in detail view returns to list, second ESC closes cleanly to main conversation.
-            pipe_in.send_text("\x1b")
-            await _wait(lambda: screen.panel is not None and screen.panel.subview == "list")
             pipe_in.send_text("\x1b")
             await _wait(lambda: screen.panel is None)
             assert screen._footer_sel is None
@@ -1128,7 +1128,7 @@ def test_activity_viewer_shortcuts_removed_while_search_keeps_ctrl_g():
 
     bg_card = AgentCard("a1", "sub1", "explore", background=True, status="running", activity="思考中")
     status = agent_status_text(bg_card)
-    assert "/agents" in status
+    assert "/jobs" in status
     assert "Alt+J" not in status
     assert "Ctrl+G" not in status
 
@@ -1637,9 +1637,9 @@ def test_activity_panel_inline_strip_actions_narrow_fold_and_confirm():
         refresh_interval_s=0.0,
     )
 
-    # Wide viewport shows [檢視] [解除監控] [停止] inline on attached monitor row.
     wide_txt = _flat_text(panel.render(100, 16))
-    assert "[檢視] [解除監控] [停止]" in wide_txt
+    assert any(line.startswith("❯ [檢視] [解除監控] [停止] ") and "mon_att" in line for line in wide_txt.splitlines())
+    assert any(line.startswith("  ") and "mon_solo" in line and "[檢視]" not in line for line in wide_txt.splitlines())
     assert "[操作 ▾]" not in wide_txt
 
     # Non-D-pad keys are ignored.
@@ -1651,17 +1651,15 @@ def test_activity_panel_inline_strip_actions_narrow_fold_and_confirm():
     assert panel.zone == "body"
     assert panel.cursor == 0
 
-    # Inline [停止] transforms row strip into [確認停止] [取消] defaulting to cancel.
     _trigger_strip_action(panel, "stop")
     confirm_txt = _flat_text(panel.render(100, 16))
-    assert "[確認停止] [取消]" in confirm_txt
+    assert any(line.startswith("❯ [確認停止] [取消] ") and "mon_att" in line for line in confirm_txt.splitlines())
     assert panel.strip.confirm_focus == "cancel"
     panel.handle("enter")
     assert stopped == []
 
-    # Narrow viewport folds inline strip into [操作 ▾] and expands in place on Enter.
     narrow_txt = _flat_text(panel.render(48, 16))
-    assert "[操作 ▾]" in narrow_txt
+    assert any(line.startswith("❯ [操作 ▾] ") for line in narrow_txt.splitlines())
     panel.handle("enter")
     assert panel.strip.expanded is True
     expanded_txt = _flat_text(panel.render(48, 16))
@@ -1679,13 +1677,12 @@ def test_activity_panel_inline_strip_actions_narrow_fold_and_confirm():
     assert "請按 x" not in panel.message[1]
     assert "[停止]" in panel.message[1]
 
-    # Finished row exposes [檢視] [刪除] with in-place confirmation [確認刪除] [取消].
     panel.handle("down")
     assert panel.selected_item().id == "fin1"  # type: ignore[union-attr]
     fin_txt = _flat_text(panel.render(100, 16))
-    assert "[檢視] [刪除]" in fin_txt
+    assert any(line.startswith("❯ [檢視] [刪除] ") and "fin1" in line for line in fin_txt.splitlines())
     _trigger_strip_action(panel, "clear")
-    assert "[確認刪除] [取消]" in _flat_text(panel.render(100, 16))
+    assert any(line.startswith("❯ [確認刪除] [取消] ") and "fin1" in line for line in _flat_text(panel.render(100, 16)).splitlines())
     panel.handle("left")
     panel.handle("enter")
     assert cleared == ["fin1"]

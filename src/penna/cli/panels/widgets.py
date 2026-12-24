@@ -293,12 +293,12 @@ def render_inline_strip_row(
 
     active_w = strip_buttons_width(active_buttons)
     if not narrow and prefix_w + min_label_width + 1 + active_w <= width:
-        label_room = width - prefix_w - 1 - active_w
+        label_room = width - prefix_w - active_w - 1
         row: Fragments = [
             *pref,
-            *_fit_frags(label_frags, label_room),
-            ("", " "),
             *_strip_buttons_frags(active_buttons, active_focus, active=True, acc=acc),
+            ("", " "),
+            *_fit_frags(label_frags, label_room),
         ]
         return [clip(row, width)]
 
@@ -306,12 +306,12 @@ def render_inline_strip_row(
         badge_w = cwidth(NARROW_STRIP_BADGE)
         if prefix_w + badge_w >= width:
             return [clip([*pref, *label_frags], width)]
-        label_room = max(0, width - prefix_w - 1 - badge_w)
+        label_room = max(0, width - prefix_w - badge_w - 1)
         row = [
             *pref,
-            *_fit_frags(label_frags, label_room),
-            ("", " "),
             (f"reverse bold fg:{acc}", NARROW_STRIP_BADGE),
+            ("", " "),
+            *_fit_frags(label_frags, label_room),
         ]
         return [clip(row, width)]
 

@@ -580,6 +580,7 @@ def build(
                            ),
                            memory_extraction_skip_external=cfg.memory_extraction_skip_external,
                            llm_judges_enabled=cfg.llm_judges_enabled,
+                           default_subagent_background=not print_mode,
                            token_budget=cfg.max_query_tokens or "auto")
     checkpoints = (
         CheckpointManager(cfg.workdir, disabled_reason="Checkpoints are not supported on remote SSH targets in v1 (ADR 0011).")

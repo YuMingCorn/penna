@@ -190,7 +190,7 @@ def test_models_toolbar_scope_inline_strip_and_no_bare_shortcuts() -> None:
     rendered = text(panel.render(100, 24))
     assert "寫入範圍: user" in rendered.splitlines()[1]
     assert "[全部探測]" in rendered.splitlines()[1]
-    assert "[編輯]" in rendered and "[探測]" in rendered and "[刪除]" in rendered
+    assert any(line.startswith("❯ [編輯] [探測] [刪除] n1") for line in rendered.splitlines())
     assert CREATE_MODEL_LABEL in rendered
 
     # Bare `u` / `a` / `d` / `y` / Space are ignored
@@ -355,7 +355,7 @@ def test_settings_panel_toast_never_overwrites_toolbar_and_respects_height() -> 
     lines = text(panel.render(100, 14)).splitlines()
     assert len(lines) == 14
     assert "寫入範圍: user" in lines[1]
-    assert "[編輯]" in "\n".join(lines) and "[探測]" in "\n".join(lines) and "[刪除]" in "\n".join(lines)
+    assert any(line.startswith("❯ [編輯] [探測] [刪除] n1") for line in lines)
     assert lines[-1].strip() == "已儲存節點 n1（user）"
 
     panel.move_model_to("role", "lead")

@@ -295,7 +295,7 @@ def agent_status_text(card: AgentCard) -> str:
     if card.status == "running":
         if card.background:
             act = card.activity or "思考中"
-            base = f"背景執行中 · {act}（/agents 管理 · Ctrl+O 展開）"
+            base = f"背景執行中 · {act}（/jobs 管理 · Ctrl+O 展開）"
         else:
             base = card.activity or "思考中"
     else:

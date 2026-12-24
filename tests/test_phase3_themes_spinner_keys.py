@@ -24,7 +24,7 @@ from rich.text import Text
 
 from penna.cli.app import CYCLE_MODES, cycle_permission_mode
 from penna.cli.banner import print_welcome
-from penna.cli.commands import App, apply_config, cmd_agents
+from penna.cli.commands import App, apply_config, cmd_agents, cmd_jobs
 from penna.cli.panels.common import rich_lines
 from penna.cli.render import Renderer, status_line, task_status_bits, tool_head
 from penna.cli.screen import FullScreen
@@ -319,7 +319,7 @@ async def test_phase3_keybindings_esc_shift_tab_ctrl_g_and_agents(
             editor_runner=_fake_editor_runner,
         )
         screen.on_rewind = lambda: rewound.append(True)
-        screen.on_open_activity_viewer = lambda: (opened_viewer.append(True), object())[1]
+        screen.on_open_activity_viewer = lambda *_a, **_kw: (opened_viewer.append(True), object())[1]
 
         # Wire real 4-mode cycle_permission_mode with diagnostic_warning capture.
         workdir = tmp_path / "repo"
@@ -386,7 +386,6 @@ async def test_phase3_keybindings_esc_shift_tab_ctrl_g_and_agents(
             screen.close()
             await run_task
 
-    # 6) /agents in fullscreen opens ActivityPanel; non-fullscreen prints borderless summary; /agents list prints defs.
     home = tmp_path / "home"
     agent_dir = workdir / ".penna" / "agents"
     agent_dir.mkdir(parents=True)
@@ -402,17 +401,21 @@ async def test_phase3_keybindings_esc_shift_tab_ctrl_g_and_agents(
     fs_screen = SimpleNamespace(open_activity_viewer=lambda: (viewer_calls.append(True), True)[1])
     fs_con = Console(file=io.StringIO(), force_terminal=False, width=100)
     fs_app = App(console=fs_con, agent=agent, renderer=Renderer(fs_con), cfg=Cfg(), input_layer=SimpleNamespace(screen=fs_screen))
-    res_open = cmd_agents(fs_app, "")
+    res_agents_fs = cmd_agents(fs_app, "")
+    assert not res_agents_fs.error
+    assert viewer_calls == []
+    assert "reviewer" in out(fs_con)
+
+    res_open = cmd_jobs(fs_app, "")
     assert not res_open.error
     assert viewer_calls == [True]
 
-    # Non-fullscreen /agents prints borderless recent Background Activity summary.
     agent.services.agent_registry.start("a1", title="Explore", description="inspect files", model="m1", background=True)
     agent.services.agent_registry.finish("a1", DONE)
     agent.services.agent_registry.start("a2", title="Worker", description="running task", model="m1", background=True)
     nf_con = Console(file=io.StringIO(), force_terminal=False, width=100)
     nf_app = App(console=nf_con, agent=agent, renderer=Renderer(nf_con), cfg=Cfg())
-    res_nf = cmd_agents(nf_app, "")
+    res_nf = cmd_jobs(nf_app, "")
     assert not res_nf.error
     nf_out = out(nf_con)
     assert "背景活動摘要" in nf_out

@@ -94,7 +94,8 @@ def test_navigation_toolbar_and_summary_header():
     # Top toolbar has verify / rehash / consolidate and NO close button; focused row has inline strip
     assert "[驗證]" in rendered and "[重建雜湊]" in rendered and "[整併]" in rendered
     assert "[關閉]" not in rendered
-    assert "[預覽]" in rendered and "[刪除]" in rendered
+    assert any(line.startswith("❯ [預覽] [刪除] Architecture (arch.md)") for line in rendered.splitlines())
+    assert any(line.startswith("  Preferences (prefs.md)") and "[預覽]" not in line for line in rendered.splitlines())
 
     assert panel.zone == "body"
     assert panel.selected_entry() == snap.entries[0]
@@ -220,7 +221,7 @@ def test_delete_confirmation_in_place_and_retired_insert_shortcuts():
     assert panel.strip.confirm_focus == "cancel"
     rendered_confirm = _plain(panel.render(100, 18))
     assert "確定刪除 arch.md？" in rendered_confirm
-    assert "[確認刪除]" in rendered_confirm and "[取消]" in rendered_confirm
+    assert any(line.startswith("❯ [確認刪除] [取消] Architecture (arch.md)") for line in rendered_confirm.splitlines())
 
     # `y` does NOT confirm deletion anymore
     panel.insert("y")
@@ -258,7 +259,7 @@ def test_narrow_viewport_folds_strip_and_unwinds_escape_layers():
         on_delete=lambda _e: True,
     )
     collapsed = _plain(panel.render(36, 14))
-    assert NARROW_STRIP_BADGE in collapsed
+    assert any(line.startswith(f"❯ {NARROW_STRIP_BADGE} ") for line in collapsed.splitlines())
     assert not panel.strip.expanded
 
     # Enter expands sub-row in place

@@ -94,7 +94,7 @@ class RunConfig:
     memory_recall: Literal["auto", "index_only", "keyword", "llm"] | None = policy(Inherit.INHERIT, default=None)
     memory_read_only: bool = policy(Inherit.INHERIT, default=False)
     llm_judges_enabled: bool = policy(Inherit.INHERIT, default=False)
-    default_subagent_background: bool = policy(Inherit.INHERIT, default=False)
+    default_subagent_background: bool = policy(Inherit.INHERIT, default=True)
     memory_extraction: bool = policy(Inherit.RESET, default=False)
     memory_extraction_skip_external: bool = policy(Inherit.INHERIT, default=True)
     max_depth: int = policy(Inherit.INHERIT, default_factory=lambda: int_constant("DEFAULT_MAX_DEPTH"))

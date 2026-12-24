@@ -301,16 +301,76 @@ def _config_dir_prefixes(workdir: Path, resolve: Callable[[Path], Path] = Path.r
     return [p for p in prefixes if p]
 
 
+_CONFIG_SKILLS_MUTATORS: frozenset[str] = frozenset({
+    "mkdir", "md", "rmdir", "rd", "unlink", "shred", "chmod", "chown", "ln", "install",
+})
+
+
+def _is_config_skills_subpath(parts: list[str], prefix: list[str]) -> bool:
+    if not _is_prefix(prefix, parts):
+        return False
+    rest = [p for p in parts[len(prefix):] if p != "."]
+    return len(rest) >= 2 and rest[0] == "skills" and ".." not in rest[1:]
+
+
+def _expand_config_word_parts(word: str) -> list[str]:
+    text = shell_drive_path(word)
+    home = user_home()
+    if home is not None:
+        text = _HOME_VARS.sub(lambda _: str(home).replace("\\", "/"), text)
+        if text == "~" or text.startswith(("~/", "~\\")):
+            text = str(home) + text[1:]
+    return _word_parts(text)
+
+
+def _bash_writes_config_dir(cmd: str, prefixes: list[list[str]]) -> bool:
+    for view, redirects in _file_deny_views_tuple(cmd):
+        for word in _file_targets_tuple(view, redirects)[1]:
+            parts = _expand_config_word_parts(word)
+            if any(_is_prefix(p, parts) for p in prefixes):
+                return True
+    for seg in bash_segments(cmd):
+        for words in _fragment_tokenizations(seg):
+            start, _ = _command_start(words, strip_escape=True)
+            if start >= len(words):
+                continue
+            head = _command_name(_bare(words[start]).lstrip("\\"))
+            if head not in _CONFIG_SKILLS_MUTATORS:
+                continue
+            for word in words[start + 1:]:
+                parts = _expand_config_word_parts(_bare(word))
+                if any(_is_prefix(p, parts) for p in prefixes):
+                    return True
+    return False
+
+
 def _cmd_contains_config_dir_literal(cmd: str, resolve: Callable[[Path], Path] = Path.resolve) -> bool:
     cfg = _squash(str(resolve(user_config_dir())))
-    return bool(cfg) and re.search(re.escape(cfg) + r"(?![\w.-])", _squash(cmd)) is not None
+    if not cfg:
+        return False
+    squashed = _squash(cmd)
+    for m in re.finditer(re.escape(cfg) + r"(?![\w.-])", squashed):
+        tail = squashed[m.end():]
+        if not tail.startswith("/skills/"):
+            return True
+        token_end = re.search(r"[\s;&|()<>\"',]", tail)
+        rel = tail[:token_end.start()] if token_end is not None else tail
+        rest = [p for p in _word_parts("x" + rel)[1:] if p != "."]
+        if len(rest) < 2 or rest[0] != "skills" or ".." in rest[1:]:
+            return True
+    return False
 
 
 def _bash_touches_config_dir(cmd: str, workdir: Path, resolve: Callable[[Path], Path] = Path.resolve) -> bool:
     prefixes = _config_dir_prefixes(workdir, resolve)
-    if any(_USER_CONFIG_ENV_REF.search(w) or any(_is_prefix(p, _word_parts(w)) for p in prefixes)
-           for w in _bash_path_words(cmd)):
+    if _bash_writes_config_dir(cmd, prefixes):
         return True
+    for w in _bash_path_words(cmd):
+        if _USER_CONFIG_ENV_REF.search(w):
+            return True
+        parts = _word_parts(w)
+        if any(_is_prefix(p, parts) and not _is_config_skills_subpath(parts, p) for p in prefixes):
+            return True
     return _cmd_contains_config_dir_literal(cmd, resolve)
 
 
@@ -1127,7 +1187,7 @@ class PermissionEngine:
             return False
         if tool.kind != "read" or not tool.path_arg or self._read_source(tool, args):
             return False
-        if _search_args_have_parent_segment(args):
+        if _search_args_have_parent_segment(args) or self._secret_env(at, tool, args):
             return False
         roots = ((at.trace_outputs,) if at.trace_outputs is not None else ()) + at.extra_read_roots
         if not roots:
@@ -1221,6 +1281,22 @@ class PermissionEngine:
             return Decision("deny", f"命中硬拒絕清單：{pat}", "hard_deny")
         return None
 
+    @staticmethod
+    def _plan_deny_reason(at: CheckScope, tool: Tool) -> str:
+        if tool.kind == "bash":
+            if at.is_lead:
+                return (
+                    "plan 模式只允許唯讀操作（檔案讀取與搜尋請改用 Read / Glob / Grep，"
+                    "Bash 僅允許簡單唯讀 git 或查詢指令）；若需執行修改或腳本，請先提出計畫等使用者切換模式"
+                )
+            return (
+                "唯讀子代理（plan 模式）只允許唯讀操作；檔案讀取與搜尋請改用 Read / Glob / Grep，"
+                "Bash 僅允許簡單唯讀 git 或查詢指令"
+            )
+        if at.is_lead:
+            return "plan 模式只允許唯讀操作；請先提出計畫，等使用者切換模式"
+        return "唯讀子代理（plan 模式）只允許唯讀操作"
+
     def _rule_check(self, at: CheckScope, tool: Tool, args: dict[str, Any]) -> Decision | None:
         if r := self._any(at, self.deny, tool, args):
             return Decision("deny", f"命中 deny 規則 {r.with_source_label()}", "rule")
@@ -1235,7 +1311,7 @@ class PermissionEngine:
                                     "dontAsk mode）：自己決定，或把問題寫在最後的回覆裡", "mode")
         plan_ok = self._is_read_only_call(tool, args, is_remote=at.is_remote) or tool.needs_user
         if at.mode == "plan" and not plan_ok:
-            return Decision("deny", "plan 模式只允許唯讀操作；請先提出計畫，等使用者切換模式", "mode")
+            return Decision("deny", self._plan_deny_reason(at, tool), "mode")
         if (unsandboxed := self._unsandboxed_decision(tool, args)) is not None:
             return unsandboxed
         if tool.auto_allow:

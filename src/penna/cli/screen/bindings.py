@@ -377,7 +377,7 @@ def bind_footer_keys(screen: FullScreen, kb: KeyBindings, filters: dict[str, Any
         sel = screen._resolve_footer_sel()
         if sel is None:
             return
-        screen.open_activity_viewer(initial_id=sel, initial_subview="detail")
+        screen.open_activity_viewer(initial_id=sel, initial_subview="detail", single_item=True)
 
     @kb.add("escape", filter=in_footer, eager=True)
     def _footer_exit(event):
@@ -409,10 +409,7 @@ def bind_footer_keys(screen: FullScreen, kb: KeyBindings, filters: dict[str, Any
         kb,
         on_toggle_select_mode=lambda event: screen.toggle_select_mode(),
         on_copy_last=lambda event: screen.copy_last_response(),
-        on_background_agent=lambda event: screen._background_foreground_agents(),
         filter=~paneling,
-        can_background=Condition(lambda: screen._request_running),
-        empty_input=empty_box & ~in_footer,
     )
 
     @kb.add("c-t", filter=composing)
@@ -524,7 +521,7 @@ def bind_exit_confirm_keys(
 
     for cancel_key in ("escape", "enter", "c-d", "up", "down", "left", "right",
                        "tab", "s-tab", "pageup", "pagedown", "c-home", "c-end",
-                       "backspace", "delete", "c-o", "c-t", "c-l", "c-b", "f2", "f3", "f4"):
+                       "backspace", "delete", "c-o", "c-t", "c-l", "f2", "f3"):
         keys = cancel_key if isinstance(cancel_key, tuple) else (cancel_key,)
 
         @kb.add(*keys, filter=confirming_exit & ~shutting_down, eager=True)

@@ -118,6 +118,85 @@ penna trace export <run-dir> -o out.jsonl --format sft|atif
 | `penna trace [inspect\|cache\|diff\|replay\|export]` | Inspect, diagnose cache misses, diff, replay, and export recorded traces. |
 | `penna acp` | Run the Agent Client Protocol `stdio` server. |
 
+## MCP servers
+
+Configure MCP servers under the `mcpServers` key in one of these files.
+
+- `~/.penna/settings.json` (user scope)
+- `.penna/settings.json` (project scope)
+- `.penna/settings.local.json` (local scope)
+- `.penna/mcp.json` (project only). It accepts `{"mcpServers": {...}}` or a bare map of server objects.
+
+Plugin packs can also bundle a `.mcp.json` file. Those servers stay disabled until you run `/plugins trust <prefix>`.
+
+### Transport examples
+
+Use `command` and `args` for a `stdio` server. The `env` and `cwd` fields are optional.
+
+```json
+{
+  "mcpServers": {
+    "docs": {
+      "command": "npx",
+      "args": ["-y", "@example/mcp-docs"],
+      "env": {
+        "DOCS_MODE": "local"
+      },
+      "cwd": "."
+    }
+  }
+}
+```
+
+Use `url` for a Streamable HTTP server. The `headers` and `trust` fields are optional.
+
+```json
+{
+  "mcpServers": {
+    "api": {
+      "url": "https://example.com/mcp",
+      "headers": {
+        "Authorization": "Bearer YOUR_TOKEN"
+      },
+      "trust": true
+    }
+  }
+}
+```
+
+### Trust, permissions, and management
+
+Project MCP servers stay skipped until you trust the workspace with `/trust` in the TUI or `--trust` in `-p` mode. Registered tools load as deferred tools named `mcp__<server>__<tool>`. Tools are not read-only by default, so `default` mode prompts before running them and `plan` mode denies them. Penna honors a server's `readOnlyHint` annotation only when you set `"trust": true` on that server.
+
+Use `/mcp` to inspect server status, `/mcp reload` to reconnect all servers, or `/mcp reconnect <server>` to reconnect one server.
+
+For remote servers that use OAuth 2.1, the CLI reads and refreshes pre-populated tokens from `~/.penna/mcp_oauth_tokens.json`. Interactive browser OAuth login is not wired in the CLI.
+
+## SSH remote targets
+
+Run `penna` against a remote POSIX workspace over a single OpenSSH pipe.
+
+```bash
+# SCP-style
+penna --ssh user@host:/path/to/repo
+penna --ssh user@host:~/repo
+
+# URI-style
+penna --ssh ssh://user@host:2222/path/to/repo
+
+# Omit the path from --ssh and pass --workdir
+penna --ssh user@host --workdir /path/to/repo
+```
+
+You need OpenSSH `ssh` on your local `PATH` and `python3` (standard library only) on the remote host. Local `ssh` uses your `~/.ssh/config`, `ProxyJump` settings, and keys. You do not need to install `penna` on the remote host.
+
+The TUI, model endpoints, API keys, permission engine, and session WAL stay local. Workspace tools run through an inline Python worker over a single SSH `stdio` pipe.
+
+### v1 limitations
+
+- Remote project `.penna/settings.json`, hooks, MCP servers, memory writes, checkpoints (`/rewind`), worktrees, and background shell jobs are disabled.
+- Remote `Bash` runs without a remote OS sandbox. Local permission prompts remain enforced.
+
 ## Repository layout
 
 ```text

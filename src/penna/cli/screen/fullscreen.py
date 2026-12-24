@@ -192,7 +192,6 @@ class FullScreen:
         self.on_cycle_mode: Callable[[], str] | None = None
         self.on_toggle_expand: Callable[[], Any] | None = None
         self.get_last_assistant_text: Callable[[], str | None] | None = None
-        self.on_background_agent: Callable[[], list[str]] | None = None
         self.on_open_activity_viewer: Callable[..., Any] | None = None
         self.on_clear_transcript: Callable[[], None] | None = None
         self.on_reset_footer: Callable[[], None] | None = None
@@ -827,18 +826,13 @@ class FullScreen:
         *,
         initial_id: str | None = None,
         initial_subview: str = "list",
+        single_item: bool = False,
     ) -> bool:
-        """Alt+J（或底部面板 Enter/→）：開啟背景活動檢視器（單一模態，內建清單／詳情子檢視，不巢狀開面板）。"""
+        """開啟背景活動檢視器（/jobs）或單項 Subagent 逐字稿檢視（Live Task Dock Enter）。"""
         if self.panel is not None or self.on_open_activity_viewer is None:
             return False
         cb = self.on_open_activity_viewer
-        if initial_id is not None or initial_subview != "list":
-            try:
-                panel = cb(initial_id=initial_id, initial_subview=initial_subview)
-            except TypeError:
-                panel = cb()
-        else:
-            panel = cb()
+        panel = cb(initial_id=initial_id, initial_subview=initial_subview, single_item=single_item)
         if panel is None:
             return False
         if self._footer_sel is not None:
@@ -1192,25 +1186,6 @@ class FullScreen:
         self.notice = notice
         self.app.invalidate()
         return ok
-
-    def _background_foreground_agents(self) -> list[str]:
-        """F4 / Ctrl+B（空白輸入框）：將目前前景執行中的子代理轉入背景執行。"""
-        if self.on_background_agent is None:
-            self.notice = "目前沒有執行中的前景子代理"
-            self.app.invalidate()
-            return []
-        promoted = list(self.on_background_agent() or ())
-        if promoted:
-            from rich.text import Text
-
-            ids = "、".join(promoted)
-            self.notice = f"已將前景子代理轉為背景：{ids}（/agents 開啟背景活動檢視）"
-            self.console.print(Text(f"· 已將前景子代理轉為背景：{ids}", style="cyan"), soft_wrap=True)
-        else:
-            self.notice = "目前沒有執行中的前景子代理"
-        self.invalidate_status()
-        self.app.invalidate()
-        return promoted
 
     def _status_fragments(self) -> Fragments:
         prefix, prefix_cells = self._status_prefix()

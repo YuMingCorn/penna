@@ -1234,7 +1234,7 @@ def agent_tool(max_turns: int = 50, defs: AgentDefs | None = None) -> Tool:
              "permission_mode": {"type": "string", "enum": list(MODES),
                                  "description": "Stricter permission mode"},
              "background": {"type": "boolean",
-                            "description": "Run in background and report later (default false)"},
+                            "description": "Run in background and report later (default true)"},
              "isolation": {"type": "string", "enum": ["auto", "worktree", "none", "shared"],
                            "description": "auto (default: worktree if clean, warns if dirty, skips non-git/plan), worktree, none (serializes writes), or shared (concurrent writes)"},
              "worktree": {"type": "boolean",
