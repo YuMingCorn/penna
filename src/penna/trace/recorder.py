@@ -189,6 +189,65 @@ class _PutJob(NamedTuple):
 
 
 _SEQ_PREFIX_RE = re.compile(rb'^\s*\{\s*"seq"\s*:\s*(\d+)\b')
+_MAX_KNOWN_FILES = 4096
+_MAX_OUTPUT_PATHS = 2048
+
+
+def _value_sig(val: object) -> int:
+    if isinstance(val, str):
+        return hash((1, len(val), val))
+    if val is None:
+        return 0
+    if isinstance(val, bool):
+        return 3 if val else 2
+    if isinstance(val, int):
+        return hash((4, val))
+    if isinstance(val, float):
+        return hash((5, val))
+    if isinstance(val, list):
+        return hash((6, tuple(_value_sig(x) for x in val)))
+    if isinstance(val, dict):
+        return hash((7, tuple((k, _value_sig(val[k])) for k in sorted(val))))
+    return hash((8, dumps_utf8_safe(val, default=str)))
+
+
+def _message_digest(msg: dict[str, object]) -> int:
+    """Compute a compact integer structural fingerprint for prefix-diffing without retaining payloads.
+
+    Uses CPython's cached ``str`` hashes (O(1) on repeat scans) plus content length and type tags
+    so compacted or old message dicts are garbage-collected immediately.
+    """
+    n = len(msg)
+    role = msg.get("role")
+    c = msg.get("content")
+    if isinstance(c, str) and isinstance(role, str):
+        if n == 2 and "content" in msg:
+            return (len(c) << 68) | (2 << 64) | (hash((10, role, c)) & 0xFFFFFFFFFFFFFFFF)
+        if n == 3:
+            tcid = msg.get("tool_call_id")
+            if isinstance(tcid, str) and "content" in msg:
+                return (len(c) << 68) | (3 << 64) | (hash((11, role, tcid, c)) & 0xFFFFFFFFFFFFFFFF)
+            tcs = msg.get("tool_calls")
+            if isinstance(tcs, list) and "content" in msg:
+                if len(tcs) == 1:
+                    tc = tcs[0]
+                    if isinstance(tc, dict) and len(tc) == 3:
+                        fn = tc.get("function")
+                        tc_id = tc.get("id")
+                        tc_type = tc.get("type")
+                        if (
+                            isinstance(fn, dict) and len(fn) == 2
+                            and isinstance(tc_id, str) and isinstance(tc_type, str)
+                        ):
+                            fn_name = fn.get("name")
+                            fn_args = fn.get("arguments")
+                            if isinstance(fn_name, str) and isinstance(fn_args, str):
+                                return (len(c) << 68) | (3 << 64) | (
+                                    hash((12, role, c, tc_id, tc_type, fn_name, fn_args)) & 0xFFFFFFFFFFFFFFFF
+                                )
+    sig = _value_sig(msg) & 0xFFFFFFFFFFFFFFFF
+    c_len = len(c) if isinstance(c, str) else -1
+    return (c_len << 68) | ((n & 0xF) << 64) | sig
 
 
 def _read_from(
@@ -198,39 +257,43 @@ def _read_from(
     *,
     row_types: frozenset[str] | None = None,
 ) -> EventsRead:
-    with events.open("rb") as f:
-        f.seek(offset)
-        data = f.read()
-    partial = bool(data) and not data.endswith(b"\n")
-    if partial:
-        with events.open("ab") as f:
-            f.write(b"\n")
     top = base
     rows: list[dict[str, Any]] = []
-    lines = data.splitlines()
-    last_idx = len(lines) - 1
     type_needles = (
         tuple(f'"{t}"'.encode() for t in row_types)
         if row_types is not None
         else ()
     )
-    for idx, line in enumerate(lines):
-        if row_types is not None and not (partial and idx == last_idx):
-            if not (type_needles and any(needle in line for needle in type_needles)):
-                m = _SEQ_PREFIX_RE.match(line)
-                if m is not None and line.rstrip().endswith(b"}"):
-                    seq_val = int(m.group(1))
-                    if seq_val > top:
-                        top = seq_val
-                    continue
-        try:
-            row = json.loads(line)
-            top = max(top, int(row["seq"]))
-        except (ValueError, KeyError, TypeError):
-            continue
-        if row_types is None or row.get("type") in row_types:
-            rows.append(row)
-    return EventsRead(top + partial, rows, offset + len(data) + partial)
+    bytes_read = 0
+    last_ended_nl = True
+    with events.open("rb") as f:
+        f.seek(offset)
+        for raw_line in f:
+            bytes_read += len(raw_line)
+            last_ended_nl = raw_line.endswith(b"\n")
+            line = raw_line.rstrip(b"\r\n")
+            if not line:
+                continue
+            if row_types is not None and last_ended_nl:
+                if not (type_needles and any(needle in line for needle in type_needles)):
+                    m = _SEQ_PREFIX_RE.match(line)
+                    if m is not None and line.rstrip().endswith(b"}"):
+                        seq_val = int(m.group(1))
+                        if seq_val > top:
+                            top = seq_val
+                        continue
+            try:
+                row = json.loads(line)
+                top = max(top, int(row["seq"]))
+            except (ValueError, KeyError, TypeError):
+                continue
+            if row_types is None or row.get("type") in row_types:
+                rows.append(row)
+    partial = bytes_read > 0 and not last_ended_nl
+    if partial:
+        with events.open("ab") as f:
+            f.write(b"\n")
+    return EventsRead(top + partial, rows, offset + bytes_read + partial)
 
 
 _SOURCE_SHA = ""
@@ -306,8 +369,8 @@ class Trace:
         self._failure_already_reported = ""
         self._seq = 0
         self._events_file_size = 0
-        self._files_known_to_exist: set[str] = set()
-        self._last_messages: dict[str, tuple[list[tuple[object, int, object, dict[str, object]]], list[str]]] = {}
+        self._files_known_to_exist: dict[str, None] = {}
+        self._last_messages: dict[str, tuple[list[int], list[str]]] = {}
         self._output_paths: dict[tuple[str, str], list[str]] = {}
         self._spilled_bytes: int = 0
         self.write_errors: list[str] = []
@@ -356,7 +419,7 @@ class Trace:
                         continue
                     if not self._put_sync(job.rel, job.text) and job.only_if_missing:
                         with self._pending_lock:
-                            self._files_known_to_exist.discard(job.rel)
+                            self._files_known_to_exist.pop(job.rel, None)
                 else:
                     self._write_locked(job.type_, job.file_template, job.fields, seq=job.seq, ts=job.ts)
             except Exception as exc:  # noqa: BLE001
@@ -676,20 +739,25 @@ class Trace:
     def _put(self, rel: str, text: str) -> bool:
         return self._enqueue_put(rel, text, only_if_missing=False)
 
+    def _mark_file_known(self, rel: str) -> None:
+        self._files_known_to_exist[rel] = None
+        if len(self._files_known_to_exist) > _MAX_KNOWN_FILES:
+            self._files_known_to_exist.pop(next(iter(self._files_known_to_exist)))
+
     def _put_once(self, rel: str, text: str) -> None:
         with self._pending_lock:
             if rel in self._files_known_to_exist:
                 return
         if _has_running_loop():
             with self._pending_lock:
-                self._files_known_to_exist.add(rel)
+                self._mark_file_known(rel)
             if not self._enqueue_put(rel, text, only_if_missing=True):
                 with self._pending_lock:
-                    self._files_known_to_exist.discard(rel)
+                    self._files_known_to_exist.pop(rel, None)
             return
         if (self.root / rel).is_file() or self._put(rel, text):
             with self._pending_lock:
-                self._files_known_to_exist.add(rel)
+                self._mark_file_known(rel)
 
     def tool_output(self, tool_call_id: str, tool: str, text: str, agent: str = "") -> Path:
         name = _SAFE.sub("_", tool)[:40]
@@ -713,6 +781,8 @@ class Trace:
         entries = self._output_paths.setdefault(key, [])
         if not entries or entries[-1] != path:
             entries.append(path)
+        while len(self._output_paths) > _MAX_OUTPUT_PATHS:
+            self._output_paths.pop(next(iter(self._output_paths)))
 
     def output_paths(self, agent: str, tool_call_id: str) -> list[str]:
         return list(self._output_paths.get((agent, tool_call_id), ()))
@@ -750,27 +820,26 @@ class Trace:
         previous, previous_shas = self._last_messages.get(owner, ([], []))
         shared = 0
         limit = min(len(previous), len(messages))
+        cur_digests: list[int] = []
         while shared < limit:
-            ref, ref_len, ref_content, copy = previous[shared]
-            cur = messages[shared]
-            if ref is cur and ref_len == len(cur) and ref_content is cur.get("content"):
-                shared += 1
-            elif copy == cur:
+            dig = _message_digest(messages[shared])
+            if previous[shared] == dig:
                 shared += 1
             else:
+                cur_digests.append(dig)
                 break
         if shared == len(previous) == len(messages):
             return list(previous_shas)
         shas = previous_shas[:shared]
-        new_entries: list[tuple[object, int, object, dict[str, object]]] = []
-        for m in messages[shared:]:
+        new_digests: list[int] = []
+        for idx, m in enumerate(messages[shared:]):
             text = dumps_utf8_safe(m, default=str)
             sha = _sha(text)
             self._put_once(f"messages/{sha}.json", text)
             shas.append(sha)
-            new_entries.append((m, len(m), m.get("content"), dict(m)))
-        # 相同的前段沿用上次的紀錄，只複製新加的訊息
-        self._last_messages[owner] = (previous[:shared] + new_entries, list(shas))
+            new_digests.append(cur_digests[0] if idx == 0 and cur_digests else _message_digest(m))
+        # Retain only compact structural fingerprints so compacted/old message payloads are GC'd immediately.
+        self._last_messages[owner] = (previous[:shared] + new_digests, list(shas))
         return shas
 
     def response(self, message: dict[str, Any]) -> str:

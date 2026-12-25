@@ -134,7 +134,7 @@ EDIT_PROBE = Tool("Edit", "", {}, run=_probe_run, kind="edit", path_arg="file_pa
 WRITE_PROBE = Tool("Write", "", {}, run=_probe_run, kind="edit", path_arg="file_path")
 
 
-@dataclass
+@dataclass(slots=True)
 class Decision:
     verdict: Verdict
     reason: str = ""
@@ -706,7 +706,7 @@ def _file_deny_views(command: str, depth: int = 0) -> list[tuple[str, bool]]:
     return list(_file_deny_views_uncached(command, depth))
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class CheckScope:
     mode: str
     workdir: Path

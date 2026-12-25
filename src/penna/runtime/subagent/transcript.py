@@ -17,6 +17,14 @@ from penna.utils import events as ev
 from penna.utils.humanize import fmt_tokens_si
 
 MAX_TIMELINE_ITEMS = 200
+MAX_COALESCED_ITEMS = 32
+MAX_TOOL_ITEM_CONTENT_CHARS = 4096
+
+
+def _bound_tool_content(content: str) -> str:
+    if len(content) <= MAX_TOOL_ITEM_CONTENT_CHARS:
+        return content
+    return content[:MAX_TOOL_ITEM_CONTENT_CHARS] + f"\n… (truncated; {len(content)} chars total)"
 
 ToolState = Literal["running", "success", "error", "canceled"]
 AgentStatus = Literal["running", "done", "failed", "stopped"]
@@ -63,6 +71,7 @@ class ToolItem:
     is_error: bool
     duration_s: float | None
     coalesced: tuple[ToolItem, ...] = ()
+    coalesced_total: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,7 +122,7 @@ def _fmt_clock(sec: float) -> str:
     return f"{m}m {s}s" if m else f"{s}s"
 
 
-def _aggregate_tool_group(group: ToolItem, subs: tuple[ToolItem, ...]) -> ToolItem:
+def _aggregate_tool_group(group: ToolItem, subs: tuple[ToolItem, ...], *, total: int | None = None) -> ToolItem:
     if any(s.state == "running" for s in subs):
         state: ToolState = "running"
     elif any(s.state == "error" for s in subs):
@@ -125,7 +134,10 @@ def _aggregate_tool_group(group: ToolItem, subs: tuple[ToolItem, ...]) -> ToolIt
     total_dur = sum((s.duration_s or 0.0) for s in subs if s.state in ("success", "error") and s.duration_s)
     duration_s = total_dur if state in ("success", "error") and total_dur > 0 else None
     is_error = any(s.is_error for s in subs)
-    return replace(group, state=state, is_error=is_error, duration_s=duration_s, coalesced=subs)
+    coalesced_total = max(len(subs), total if total is not None else group.coalesced_total)
+    if len(subs) > MAX_COALESCED_ITEMS:
+        subs = subs[-MAX_COALESCED_ITEMS:]
+    return replace(group, state=state, is_error=is_error, duration_s=duration_s, coalesced=subs, coalesced_total=coalesced_total)
 
 
 def _cancel_tool_item(item: ToolItem) -> tuple[ToolItem, bool]:
@@ -429,11 +441,13 @@ class SubagentTimeline:
             prev = self._items[-1]
             if isinstance(prev, ToolItem) and prev.name == "Read" and prev.state != "canceled":
                 if prev.coalesced:
+                    new_total = max(len(prev.coalesced), prev.coalesced_total) + 1
                     subs = (*prev.coalesced, new_item)
                 else:
-                    prev_sub = replace(prev, id=f"{prev.id}:0", coalesced=())
+                    prev_sub = replace(prev, id=f"{prev.id}:0", coalesced=(), coalesced_total=0)
+                    new_total = 2
                     subs = (prev_sub, new_item)
-                self._items[-1] = _aggregate_tool_group(prev, subs)
+                self._items[-1] = _aggregate_tool_group(prev, subs, total=new_total)
                 return True
         self._append_and_trim(new_item)
         return True
@@ -441,6 +455,7 @@ class SubagentTimeline:
     def _handle_tool_result(self, e: ev.ToolResult) -> bool:
         state: ToolState = "error" if e.is_error else "success"
         dur = float(e.duration_s) if e.duration_s is not None else None
+        bounded = _bound_tool_content(e.content)
         for i in range(len(self._items) - 1, -1, -1):
             item = self._items[i]
             if not isinstance(item, ToolItem):
@@ -450,14 +465,14 @@ class SubagentTimeline:
                     sub = item.coalesced[j]
                     if sub.call_id == e.tool_call_id:
                         updated_sub = replace(
-                            sub, state=state, content=e.content, is_error=bool(e.is_error), duration_s=dur
+                            sub, state=state, content=bounded, is_error=bool(e.is_error), duration_s=dur
                         )
                         subs = (*item.coalesced[:j], updated_sub, *item.coalesced[j + 1:])
                         self._items[i] = _aggregate_tool_group(item, subs)
                         return True
             elif item.call_id == e.tool_call_id:
                 self._items[i] = replace(
-                    item, state=state, content=e.content, is_error=bool(e.is_error), duration_s=dur
+                    item, state=state, content=bounded, is_error=bool(e.is_error), duration_s=dur
                 )
                 return True
         return False
@@ -630,7 +645,9 @@ class SubagentTimeline:
 
 
 __all__ = [
+    "MAX_COALESCED_ITEMS",
     "MAX_TIMELINE_ITEMS",
+    "MAX_TOOL_ITEM_CONTENT_CHARS",
     "NestedAgentItem",
     "NoticeItem",
     "SubagentTimeline",

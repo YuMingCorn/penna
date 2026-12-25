@@ -351,7 +351,7 @@ def _as_memory_type(kind: str) -> MemoryType | None:
     return None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class MemoryHeader:
     rel: str
     name: str

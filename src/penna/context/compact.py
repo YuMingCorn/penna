@@ -971,7 +971,7 @@ def shrink_for_summary(messages: list[dict[str, Any]], max_tokens: int, *, sessi
     return [{"role": "user", "content": note}, *rest]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class KeptItem:
     kind: Literal["skill", "ask"]
     key: str

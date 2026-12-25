@@ -55,7 +55,7 @@ def sessions_dir(workdir: Path | str, *, workspace_key: str | None = None) -> Pa
     return user_project_dir(key if key is not None else workdir)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class UnfinishedTool:
     tool_call_id: str
     name: str
@@ -63,7 +63,7 @@ class UnfinishedTool:
     may_have_changed_files: bool
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Orphan:
     kind: OrphanKind
     id: str
@@ -76,7 +76,7 @@ class Orphan:
         return f"- {self.kind} {self.id} ({self.name}){changes}"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Recovery:
     warnings: tuple[str, ...] = ()
     unfinished: tuple[UnfinishedTool, ...] = ()

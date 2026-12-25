@@ -15,6 +15,7 @@ from penna.cli.panels.agent import fmt_clock, fmt_tokens
 from penna.cli.render.cards import (
     agent_text,
     card_text,
+    compact_spilled_preview,
     is_collapsible,
     spill_if_needed,
     spill_output,
@@ -45,6 +46,7 @@ from penna.cli.render.tools import (
 )
 from penna.cli.theme import current_theme
 from penna.cli.tui_state import (
+    MAX_CARDS,
     Activity,
     AgentCard,
     AppState,
@@ -83,6 +85,7 @@ def format_model_retry(e: ev.ModelRetry) -> str:
 
 
 _TASK_TOOLS = frozenset({"TaskCreate", "TaskUpdate", "TaskList", "TaskGet"})
+_MAX_AGENT_SPILL_CACHE = 256
 
 
 @dataclass(frozen=True, slots=True)
@@ -353,14 +356,24 @@ class Renderer:
                         )
                         if kids:
                             card = replace(card, children=kids)
-                    if snap.final_result and len(snap.final_result) > len(card.result):
+                    if snap.final_result and len(snap.final_result) > (card.result_total_chars or len(card.result)):
                         spill_path = spill_if_needed(
                             snap.final_result,
                             False,
                             cache=self._agent_spill_cache,
                             cache_key=(card.name, "__final__", len(snap.final_result)),
                         )
-                        card = replace(card, result=snap.final_result, spill_path=spill_path or card.spill_path)
+                        final_spill = spill_path or card.spill_path
+                        preview, r_chars, r_lines = compact_spilled_preview(
+                            snap.final_result, False, final_spill, keep_tail=True
+                        )
+                        card = replace(
+                            card,
+                            result=preview,
+                            spill_path=final_spill,
+                            result_total_chars=r_chars,
+                            result_total_lines=r_lines,
+                        )
                 elif self.agent_log_fn is not None:
                     log = self.agent_log_fn(card.name)
             elif expanded and self.agent_log_fn is not None:
@@ -372,8 +385,26 @@ class Renderer:
                              diff_lines=self.diff_preview_lines)
         self.card_sink(card.id, text)
 
+    def _evict_stale_agent_caches(self) -> None:
+        if self._agent_cards:
+            live_ids = {c.id for c in self.ui_store.get().cards}
+            stale_names = [name for name, cid in self._agent_cards.items() if cid not in live_ids]
+            for name in stale_names:
+                self._agent_cards.pop(name, None)
+            if stale_names and self._agent_spill_cache:
+                stale_set = set(stale_names)
+                for key in [k for k in self._agent_spill_cache if k[0] in stale_set]:
+                    self._agent_spill_cache.pop(key, None)
+        while len(self._agent_spill_cache) > _MAX_AGENT_SPILL_CACHE:
+            self._agent_spill_cache.pop(next(iter(self._agent_spill_cache)))
+
     def _set_card(self, card: Card) -> None:
         self.ui_store.update(put_card(card))
+        if (
+            (self._agent_cards and len(self.ui_store.get().cards) >= MAX_CARDS)
+            or len(self._agent_spill_cache) > _MAX_AGENT_SPILL_CACHE
+        ):
+            self._evict_stale_agent_caches()
         self._show_card(card)
 
     def _tool_card_by_id(self, card_id: str) -> ToolCard | None:
@@ -431,9 +462,12 @@ class Renderer:
                 matched = True
                 title = f"{self._prefix(e.agent)}{e.name}" + (f"({sub.args_summary})" if sub.args_summary else "")
                 spill_path = self.maybe_spill(title, content, is_diff)
+                sem = (semantic_summary_for(e.name, content, is_error=e.is_error, meta=sub.meta) or "") if spill_path else ""
+                preview, total_chars, total_lines = compact_spilled_preview(content, is_diff, spill_path)
                 updated_subs.append(replace(
-                    sub, state=state, content=content, is_diff=is_diff, progress="",
+                    sub, state=state, content=preview, is_diff=is_diff, progress="",
                     duration_s=e.duration_s, spill_path=spill_path,
+                    total_chars=total_chars, total_lines=total_lines, summary=sem,
                 ))
             else:
                 updated_subs.append(sub)
@@ -485,9 +519,18 @@ class Renderer:
             return False
         content, is_diff = classify_result(e)
         spill_path = self.maybe_spill(f"[{found[0]}] {e.name}", content, is_diff)
-        kids = tuple(replace(k, state="error" if e.is_error else "success", content=content, is_diff=is_diff,
-                             progress="", duration_s=e.duration_s, spill_path=spill_path) if k.id == found[1] else k
-                     for k in parent.children)
+        preview, total_chars, total_lines = compact_spilled_preview(content, is_diff, spill_path)
+        kids = tuple(
+            replace(
+                k, state="error" if e.is_error else "success", content=preview, is_diff=is_diff,
+                progress="", duration_s=e.duration_s, spill_path=spill_path,
+                total_chars=total_chars, total_lines=total_lines,
+                summary=(semantic_summary_for(e.name, content, is_error=e.is_error, meta=k.meta) or "") if spill_path else "",
+            )
+            if k.id == found[1]
+            else k
+            for k in parent.children
+        )
         self._set_card(replace(parent, children=kids))
         return True
 
@@ -552,10 +595,14 @@ class Renderer:
         label = STOP_LABELS.get(e.stop_reason, e.stop_reason) if not ok else "完成"
         result = card.result or e.result_preview
         spill_path = card.spill_path
+        r_chars = card.result_total_chars
+        r_lines = card.result_total_lines
         if result and not spill_path:
             spill_path = self.maybe_spill(card.title or card.name, result, False)
+            result, r_chars, r_lines = compact_spilled_preview(result, False, spill_path, keep_tail=True)
         self._set_card(replace(card, status=status, activity="", summary=" · ".join(meta), label=label,
-                               result=result, spill_path=spill_path))
+                               result=result, spill_path=spill_path,
+                               result_total_chars=r_chars, result_total_lines=r_lines))
 
     def toggle_all_cards(self) -> bool:
         """Ctrl+O：全部可展開的卡片一起展開或收合；沒有可展開的卡片就什麼都不做。"""
@@ -742,16 +789,22 @@ class Renderer:
                 if acard.background:
                     if e.is_error:
                         spill_path = self.maybe_spill(acard.title or acard.name, e.content, False)
+                        preview, r_chars, r_lines = compact_spilled_preview(e.content, False, spill_path, keep_tail=True)
                         self._set_card(replace(
                             acard, status="failed", activity="", label="失敗",
-                            result=e.content, spill_path=spill_path, meta_note=meta_note,
+                            result=preview, spill_path=spill_path, meta_note=meta_note,
+                            result_total_chars=r_chars, result_total_lines=r_lines,
                         ))
                     elif meta_note != acard.meta_note:
                         self._set_card(replace(acard, meta_note=meta_note))
                 else:
                     full_body = self._extract_agent_report_body(e.content) or e.content
                     spill_path = self.maybe_spill(acard.title or acard.name, full_body, False) or acard.spill_path
-                    updates: dict[str, Any] = {"result": full_body, "spill_path": spill_path, "meta_note": meta_note}
+                    preview, r_chars, r_lines = compact_spilled_preview(full_body, False, spill_path, keep_tail=True)
+                    updates: dict[str, Any] = {
+                        "result": preview, "spill_path": spill_path, "meta_note": meta_note,
+                        "result_total_chars": r_chars, "result_total_lines": r_lines,
+                    }
                     if acard.status == "running":
                         updates["status"] = "failed" if e.is_error else "done"
                         updates["activity"] = ""
@@ -771,8 +824,14 @@ class Renderer:
             self._card_id_by_call_id.pop(e.tool_call_id, None)
             title = f"{self._prefix(e.agent)}{e.name}" + (f"({card.args_summary})" if card.args_summary else "")
             spill_path = self.maybe_spill(title, content, is_diff)
-            self._set_card(replace(card, state=state, content=content, is_diff=is_diff, progress="",
-                                   duration_s=e.duration_s, spill_path=spill_path))
+            card_summary = (
+                (semantic_summary_for(e.name, content, is_error=e.is_error, meta=card.meta) or "")
+                if spill_path else ""
+            )
+            preview, total_chars, total_lines = compact_spilled_preview(content, is_diff, spill_path)
+            self._set_card(replace(card, state=state, content=preview, is_diff=is_diff, progress="",
+                                   duration_s=e.duration_s, spill_path=spill_path,
+                                   total_chars=total_chars, total_lines=total_lines, summary=card_summary))
         else:
             if e.name not in _TASK_TOOLS:
                 self._reset_task_batch()

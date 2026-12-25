@@ -220,7 +220,7 @@ def extract_tail_file_paths(
     return paths
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class RehydratedFile:
     path: str
     mode: Literal["full", "diff", "outline_pointer"]

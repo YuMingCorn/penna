@@ -569,8 +569,8 @@
       ],
       "max_total_modules": 120,
       "max_penna_modules": 10,
-      "max_tracemalloc_kib": 3417.0,
-      "max_median_ms": 147.1,
+      "max_tracemalloc_kib": 3416.9,
+      "max_median_ms": 146.2,
       "known_penna_modules": [
         "penna",
         "penna.cli",

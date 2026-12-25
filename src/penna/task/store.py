@@ -146,7 +146,7 @@ def _metadata_arg(metadata: Any) -> dict[str, Any]:
     return metadata
 
 
-@dataclass
+@dataclass(slots=True)
 class Task:
     id: str
     subject: str

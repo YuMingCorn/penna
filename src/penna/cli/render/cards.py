@@ -27,7 +27,9 @@ from penna.cli.render.tools import (
     output_lines,
     result_rows,
     semantic_summary,
+    semantic_summary_for,
     short_model_label,
+    strip_diff_headers,
     tool_head,
     tool_style,
 )
@@ -80,6 +82,64 @@ def spill_if_needed(
     return path
 
 
+_MAX_SPILLED_PREVIEW_LINES = 16
+_MAX_SPILLED_PREVIEW_CHARS = 2048
+
+
+def compact_spilled_preview(
+    content: str,
+    is_diff: bool,
+    spill_path: str,
+    *,
+    keep_tail: bool = False,
+) -> tuple[str, int, int]:
+    """Return ``(preview, total_chars, total_lines)`` when output has been spilled to disk.
+
+    If ``spill_path`` is empty, returns ``(content, 0, 0)`` untouched.
+    """
+    if not spill_path or not content:
+        return content, 0, 0
+    total_chars = len(content)
+    lines = output_lines(content, is_diff)
+    total_lines = len(lines)
+    if total_chars <= _MAX_SPILLED_PREVIEW_CHARS and total_lines <= _MAX_SPILLED_PREVIEW_LINES:
+        return content, 0, 0
+    head_lines = lines[:_MAX_SPILLED_PREVIEW_LINES]
+    if keep_tail and total_lines > _MAX_SPILLED_PREVIEW_LINES:
+        tail_lines = lines[-2:]
+        preview = "\n".join(head_lines) + "\n…\n" + "\n".join(tail_lines)
+    else:
+        preview = "\n".join(head_lines)
+    if len(preview) > _MAX_SPILLED_PREVIEW_CHARS:
+        if keep_tail and lines:
+            tail = lines[-1][:256]
+            head_cap = max(0, _MAX_SPILLED_PREVIEW_CHARS - len(tail) - 3)
+            preview = preview[:head_cap] + "\n…\n" + tail
+        else:
+            preview = preview[:_MAX_SPILLED_PREVIEW_CHARS]
+    return preview, total_chars, total_lines
+
+
+def _read_spill_head(spill_path: str, max_lines: int, is_diff: bool) -> list[str] | None:
+    """Read up to ``max_lines`` from a spilled temp file on demand for expanded cards."""
+    if not spill_path or max_lines <= 0:
+        return None
+    collected: list[str] = []
+    # Read a couple of extra lines in case diff headers are stripped.
+    read_cap = max_lines + (6 if is_diff else 0)
+    try:
+        with open(spill_path, "r", encoding="utf-8", errors="replace") as f:
+            for raw in f:
+                collected.append(raw.rstrip("\r\n"))
+                if len(collected) >= read_cap:
+                    break
+    except OSError:
+        return None
+    if not collected:
+        return None
+    return strip_diff_headers(collected) if is_diff else collected
+
+
 def tool_item_to_card(
     item: ToolItem,
     *,
@@ -103,6 +163,7 @@ def tool_item_to_card(
             is_diff=False,
             duration_s=item.duration_s,
             coalesced=subs,
+            coalesced_total=item.coalesced_total or len(subs),
         )
     summary = fmt_tool_args(item.name, item.args, workdir=workdir)
     meta = extract_tool_meta(item.name, item.args)
@@ -118,19 +179,24 @@ def tool_item_to_card(
         )
         key = (agent_id, item.call_id, len(content)) if agent_id or item.call_id else None
         spill_path = spill_if_needed(content, is_diff, cache=spill_cache, cache_key=key)
+        sem = (semantic_summary_for(item.name, content, is_error=item.is_error, meta=meta) or "") if spill_path else ""
+        preview, total_chars, total_lines = compact_spilled_preview(content, is_diff, spill_path)
     else:
-        content, is_diff, spill_path = item.content, False, ""
+        preview, is_diff, spill_path, total_chars, total_lines, sem = item.content, False, "", 0, 0, ""
     return ToolCard(
         id=item.id,
         name=item.name,
         agent="lead",
         args_summary=summary,
         state=item.state,
-        content=content,
+        content=preview,
         is_diff=is_diff,
         duration_s=item.duration_s,
         spill_path=spill_path,
         meta=meta,
+        total_chars=total_chars,
+        total_lines=total_lines,
+        summary=sem,
     )
 
 
@@ -152,23 +218,25 @@ def timeline_tool_cards(
 def _coalesced_card_text(console: Console, card: ToolCard, expanded: bool, *, preview_lines: int | None,
                          diff_lines: int | None) -> Text:
     subs = card.coalesced
+    total_files = max(len(subs), card.coalesced_total)
     _, name_style = tool_style(card.name)
     t = Text()
     t.append(glyph(console, "⏺") + " ", style=CARD_STATE_STYLE[card.state])
     who = "" if card.agent == "lead" else f"[{card.agent}] "
-    t.append(f"{who}{card.name} {len(subs)} files", style=name_style)
+    t.append(f"{who}{card.name} {total_files} files", style=name_style)
     if card.state in ("success", "error") and card.duration_s and card.duration_s > 0:
         t.append(f" ({fmt_s(card.duration_s)})", style="dim")
 
     if not expanded:
         paths = [s.args_summary or (s.meta.file_path if s.meta else "") for s in subs]
         paths = [p for p in paths if p]
-        preview = ", ".join(paths[:3]) + (f" +{len(paths) - 3}" if len(paths) > 3 else "")
+        extra = total_files - len(paths[:3])
+        preview = ", ".join(paths[:3]) + (f" +{extra}" if extra > 0 else "")
         running_n = sum(1 for s in subs if s.state == "running")
         error_n = sum(1 for s in subs if s.state == "error")
         lead = f"  {glyph(console, '⎿')} "
         if running_n > 0:
-            detail = f"{preview} · 執行中 {running_n}/{len(subs)}" if preview else f"執行中 {running_n}/{len(subs)}"
+            detail = f"{preview} · 執行中 {running_n}/{total_files}" if preview else f"執行中 {running_n}/{total_files}"
             style = "dim"
         elif error_n > 0:
             detail = f"{safe(console, '✗ ')}{error_n} 個失敗" + (f" · {preview}" if preview else "")
@@ -177,7 +245,7 @@ def _coalesced_card_text(console: Console, card: ToolCard, expanded: bool, *, pr
             detail = f"已中斷 · {preview}" if preview else "已中斷"
             style = "dim"
         else:
-            detail = preview or f"已讀取 {len(subs)} 個檔案"
+            detail = preview or f"已讀取 {total_files} 個檔案"
             style = "dim"
         t.append("\n")
         t.append(f"{lead}{detail}（Ctrl+O 展開）", style=style)
@@ -196,8 +264,8 @@ def _coalesced_card_text(console: Console, card: ToolCard, expanded: bool, *, pr
     for ln in sub_lines:
         t.append("\n")
         t.append_text(ln)
-    if omitted > 0:
-        t.append(f"\n  {glyph(console, '…')} 另 {omitted} 行未顯示（共 {len(subs)} 個檔案）", style="dim")
+    if omitted > 0 or total_files > len(subs):
+        t.append(f"\n  {glyph(console, '…')} 另 {omitted} 行未顯示（共 {total_files} 個檔案）", style="dim")
     t.append("\n  （Ctrl+O 收合）", style="dim")
     return t
 
@@ -219,23 +287,41 @@ def card_text(console: Console, card: ToolCard, expanded: bool, *, preview_lines
         body.append((f"  {glyph(console, '⎿')} 已中斷", "dim"))
     else:
         lines = output_lines(card.content, card.is_diff)
-        summary = semantic_summary(card)
-        cut = summary is not None or len(lines) > (diff_lines if card.is_diff else preview_lines)
+        total_lines = card.total_lines or len(lines)
+        total_chars = card.total_chars or len(card.content)
+        summary = card.summary or semantic_summary(card)
+        cut = summary is not None or total_lines > (diff_lines if card.is_diff else preview_lines)
         error = card.state == "error"
         if expanded and cut:
             cap = int_constant("CARD_EXPANDED_LINES")
+            display_lines = lines
+            if card.spill_path and total_lines > len(lines) and len(lines) < cap:
+                disk_lines = _read_spill_head(card.spill_path, cap, card.is_diff)
+                if disk_lines is not None:
+                    display_lines = disk_lines
             hint = "（Ctrl+O 收合）"
-            if len(lines) > cap and card.spill_path:
+            if total_lines > cap and card.spill_path:
                 hint = f"（Ctrl+O 收合）· 完整輸出已存至 {card.spill_path}（/pager 檢視）"
-            body, more = result_rows(console, lines, is_diff=card.is_diff, is_error=error, limit=cap,
-                                     chars=len(card.content), left_out="另 {n} 行未顯示", hint=hint)
-            more = more or (f"    {glyph(console, '…')} 已全部展開（共 {fmt_n(len(card.content))} 字）（Ctrl+O 收合）", "dim")
+            body, more = result_rows(console, display_lines, is_diff=card.is_diff, is_error=error, limit=cap,
+                                     chars=total_chars, left_out="另 {n} 行未顯示", hint=hint)
+            if more is None and total_lines > cap:
+                more = (
+                    f"    {glyph(console, '…')} 另 {total_lines - cap} 行未顯示（共 {fmt_n(total_chars)} 字）{hint}",
+                    "dim",
+                )
+            more = more or (f"    {glyph(console, '…')} 已全部展開（共 {fmt_n(total_chars)} 字）（Ctrl+O 收合）", "dim")
         elif summary is not None:
             body = [(f"  {glyph(console, '⎿')} {summary}（Ctrl+O 展開）", "dim")]
             more = None
         else:
-            body, more = result_rows(console, lines, is_diff=card.is_diff, is_error=error, chars=len(card.content),
+            body, more = result_rows(console, lines, is_diff=card.is_diff, is_error=error, chars=total_chars,
                                      limit=diff_lines if card.is_diff else preview_lines, hint="（Ctrl+O 展開）")
+            if more is None and total_lines > (diff_lines if card.is_diff else preview_lines):
+                lim = diff_lines if card.is_diff else preview_lines
+                more = (
+                    f"    {glyph(console, '…')} 另 {total_lines - lim} 行（共 {fmt_n(total_chars)} 字）（Ctrl+O 展開）",
+                    "dim",
+                )
         if more is not None:
             body.append(more)
     for text, style in body:
@@ -363,14 +449,21 @@ def agent_text(console: Console, card: AgentCard, expanded: bool, *, log: list[s
             out_lines.append(Text(f"    {glyph(console, '…')} 另 {len(log) - child_budget} 行紀錄未顯示", style="dim"))
 
     if result_lines:
-        for i, ln in enumerate(result_lines[:result_budget]):
+        total_res_lines = card.result_total_lines or len(result_lines)
+        total_res_chars = card.result_total_chars or len(card.result)
+        display_res = result_lines
+        if card.spill_path and total_res_lines > len(result_lines) and len(result_lines) < result_budget:
+            disk_lines = _read_spill_head(card.spill_path, result_budget, False)
+            if disk_lines is not None:
+                display_res = disk_lines
+        for i, ln in enumerate(display_res[:result_budget]):
             prefix = "    ■ " if i == 0 else "      "
             out_lines.append(Text(prefix + ln, style="dim"))
-        if len(result_lines) > result_budget:
+        if total_res_lines > result_budget:
             spill_hint = f" · 完整輸出已存至 {card.spill_path}（/pager 檢視）" if card.spill_path else ""
             out_lines.append(
                 Text(
-                    f"    {glyph(console, '…')} 另 {len(result_lines) - result_budget} 行報告未顯示（共 {fmt_n(len(card.result))} 字）{spill_hint}",
+                    f"    {glyph(console, '…')} 另 {total_res_lines - result_budget} 行報告未顯示（共 {fmt_n(total_res_chars)} 字）{spill_hint}",
                     style="dim",
                 )
             )
