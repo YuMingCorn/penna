@@ -305,6 +305,7 @@ BUSINESS_CAPABILITY_INDEX: tuple[Capability, ...] = (
             "tools/web_search.py",
             "tools/documents.py",
             "tools/symbols.py",
+            "tools/archive.py",
             "tools/browser.py",
             "tools/ask_user.py",
             "tools/project.py",
