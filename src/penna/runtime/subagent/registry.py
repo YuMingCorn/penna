@@ -59,7 +59,7 @@ class AgentEntry:
     status: str = RUNNING
     finished: float | None = None  # time.monotonic()
     activity: str = ""            # 例如「執行 Read」
-    blocked_reason: str = ""      # "" | "waiting_slot" | "waiting_shared_workspace" | "queued"
+    blocked_reason: str = ""      # "" | "waiting_slot" | "waiting_shared_workspace"
     error: str = ""
     kind: str = "agent"           # "main" | "agent" | "shell" | "summary" | "memory" | "classifier" | "recall" | "hook"
     long_lived: bool = True

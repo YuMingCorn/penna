@@ -255,7 +255,7 @@ class SubagentSpawned(Event):
 
 @dataclass(kw_only=True, slots=True)
 class SubagentBackgrounded(Event):
-    """前景子 agent 被 F4 / Ctrl+B 轉為背景執行時送出，讓就地合併卡片改標為背景而不被回合結束誤判中斷。"""
+    """將既有子 agent 卡片改標為背景執行的保留事件（供渲染器與 SDK 相容；ADR 0003 已移除 F4 / Ctrl+B 互動升級熱鍵）。"""
     name: str
     tool_call_id: str = ""
 
