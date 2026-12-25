@@ -24,12 +24,12 @@ from penna.context.plugins.models import (
     PluginScope,
     PluginSkillAsset,
     PluginSource,
-    is_link,
     resolve_contained,
     valid_plugin_item_name,
     valid_plugin_prefix,
     valid_plugin_qualified_name,
 )
+from penna.utils.path_safety import is_link
 
 _PAREN_RX = re.compile(r"\([^)]*\)")
 
@@ -468,17 +468,45 @@ def _declared_dirs(pack_root: Path, manifest: dict[str, Any], key: str, defaults
     return out
 
 
-def _load_pack_skills(
+def _read_contained_plugin_md(
     pack_root: Path,
+    md_path: Path,
     prefix: str,
     notices: list[PluginNotice],
-    manifest: dict[str, Any] | None = None,
-) -> tuple[PluginSkillAsset, ...]:
-    assets: list[PluginSkillAsset] = []
-    seen_folds: dict[str, PluginSkillAsset] = {}
-    manifest = manifest or {}
+    kind: str,
+) -> tuple[Path, str] | None:
+    if not os.path.lexists(md_path):
+        return None
+    resolved_md = resolve_contained(pack_root, md_path)
+    if resolved_md is None:
+        notices.append(PluginNotice(
+            code="security:containment",
+            pack=prefix,
+            path=md_path,
+            message=f"Rejected {kind} file {md_path}: escapes pack root {pack_root}.",
+            severity="error",
+        ))
+        return None
+    if not resolved_md.is_file():
+        return None
+    try:
+        return resolved_md, resolved_md.read_text(encoding="utf-8-sig", errors="replace")
+    except OSError as exc:
+        notices.append(PluginNotice(
+            code="error", pack=prefix, path=resolved_md,
+            message=f"Could not read {resolved_md}: {exc}", severity="error",
+        ))
+        return None
 
-    skill_roots = _declared_dirs(pack_root, manifest, "skills", ("skills", ".agents/skills", ".claude/skills"))
+
+def _load_pack_skill_entries(
+    pack_root: Path,
+    prefix: str,
+    skill_roots: list[Path],
+    seen_folds: dict[str, PluginSkillAsset],
+    assets: list[PluginSkillAsset],
+    notices: list[PluginNotice],
+) -> None:
     for skills_dir in skill_roots:
         if not os.path.lexists(skills_dir):
             continue
@@ -491,106 +519,106 @@ def _load_pack_skills(
                 message=f"Rejected skills directory {skills_dir}: escapes pack root {pack_root}.",
                 severity="error",
             ))
-        elif resolved_skills.is_dir():
-            candidates: list[Path] = []
-            if os.path.lexists(skills_dir / "SKILL.md"):
-                candidates.append(skills_dir)
-            for entry in sorted(skills_dir.iterdir(), key=lambda p: p.name.casefold()):
-                if entry.name.startswith("."):
-                    continue
-                candidates.append(entry)
-            for entry in candidates:
-                resolved_entry = resolve_contained(pack_root, entry)
-                if resolved_entry is None:
-                    notices.append(PluginNotice(
-                        code="security:containment",
-                        pack=prefix,
-                        path=entry,
-                        message=f"Rejected skill directory {entry}: escapes pack root {pack_root}.",
-                        severity="error",
-                    ))
-                    continue
-                if not resolved_entry.is_dir():
-                    continue
-                md = entry / "SKILL.md"
-                if not os.path.lexists(md):
-                    continue
-                resolved_md = resolve_contained(pack_root, md)
-                if resolved_md is None:
-                    notices.append(PluginNotice(
-                        code="security:containment",
-                        pack=prefix,
-                        path=md,
-                        message=f"Rejected skill file {md}: escapes pack root {pack_root}.",
-                        severity="error",
-                    ))
-                    continue
-                if not resolved_md.is_file():
-                    continue
-                try:
-                    raw_text = resolved_md.read_text(encoding="utf-8-sig", errors="replace")
-                except OSError as exc:
-                    notices.append(PluginNotice(
-                        code="error", pack=prefix, path=resolved_md,
-                        message=f"Could not read {resolved_md}: {exc}", severity="error",
-                    ))
-                    continue
-                meta = parse_simple_frontmatter(raw_text)
-                item_name = (meta.get("name") or entry.name).strip()
-                if not valid_plugin_item_name(item_name):
-                    notices.append(PluginNotice(
-                        code="warning", pack=prefix, path=resolved_md,
-                        message=f"Skipped skill {item_name!r} in {prefix!r}: invalid item name.",
-                        severity="warning",
-                    ))
-                    continue
-                desc = meta.get("description", "").strip()
-                if not desc:
-                    notices.append(PluginNotice(
-                        code="warning", pack=prefix, path=resolved_md,
-                        message=f"Skipped skill {item_name!r} in {prefix!r}: missing frontmatter description.",
-                        severity="warning",
-                    ))
-                    continue
-                qualified = f"{prefix}:{item_name}"
-                if not valid_plugin_qualified_name(qualified):
-                    notices.append(PluginNotice(
-                        code="warning", pack=prefix, path=resolved_md,
-                        message=f"Skipped skill {qualified!r}: invalid qualified name.",
-                        severity="warning",
-                    ))
-                    continue
-                fold = item_name.casefold()
-                if fold in seen_folds:
-                    prev = seen_folds[fold]
-                    notices.append(PluginNotice(
-                        code="collision", pack=prefix, path=resolved_md,
-                        message=(
-                            f"Case-insensitive skill collision in {prefix!r}: {qualified!r} "
-                            f"skipped because {prev.qualified_name!r} already registered."
-                        ),
-                        severity="warning",
-                    ))
-                    continue
-                scripts = _scan_skill_siblings(pack_root, resolved_entry, prefix, notices)
-                platforms = _parse_platforms(meta.get("platforms", ""), resolved_md, prefix, notices)
-                tools = tuple(_frontmatter_list(meta.get("requires-tools") or meta.get("requires_tools", "")))
-                asset = PluginSkillAsset(
-                    qualified_name=qualified,
-                    prefix=prefix,
-                    item_name=item_name,
-                    description=desc,
-                    path=resolved_md,
-                    pack_root=pack_root.resolve(),
-                    asset_kind="skill",
-                    platforms=platforms,
-                    requires_tools=tools,
-                    companion_scripts=scripts,
-                )
-                seen_folds[fold] = asset
+            continue
+        if not resolved_skills.is_dir():
+            continue
+        candidates: list[Path] = [skills_dir] if os.path.lexists(skills_dir / "SKILL.md") else []
+        candidates.extend(
+            entry for entry in sorted(skills_dir.iterdir(), key=lambda p: p.name.casefold())
+            if not entry.name.startswith(".")
+        )
+        for entry in candidates:
+            asset = _load_single_pack_skill(pack_root, entry, prefix, seen_folds, notices)
+            if asset is not None:
+                seen_folds[asset.item_name.casefold()] = asset
                 assets.append(asset)
 
-    command_roots = _declared_dirs(pack_root, manifest, "commands", ("commands",))
+
+def _load_single_pack_skill(
+    pack_root: Path,
+    entry: Path,
+    prefix: str,
+    seen_folds: dict[str, PluginSkillAsset],
+    notices: list[PluginNotice],
+) -> PluginSkillAsset | None:
+    resolved_entry = resolve_contained(pack_root, entry)
+    if resolved_entry is None:
+        notices.append(PluginNotice(
+            code="security:containment",
+            pack=prefix,
+            path=entry,
+            message=f"Rejected skill directory {entry}: escapes pack root {pack_root}.",
+            severity="error",
+        ))
+        return None
+    if not resolved_entry.is_dir():
+        return None
+    loaded_md = _read_contained_plugin_md(pack_root, entry / "SKILL.md", prefix, notices, "skill")
+    if loaded_md is None:
+        return None
+    resolved_md, raw_text = loaded_md
+    meta = parse_simple_frontmatter(raw_text)
+    item_name = (meta.get("name") or entry.name).strip()
+    if not valid_plugin_item_name(item_name):
+        notices.append(PluginNotice(
+            code="warning", pack=prefix, path=resolved_md,
+            message=f"Skipped skill {item_name!r} in {prefix!r}: invalid item name.",
+            severity="warning",
+        ))
+        return None
+    desc = meta.get("description", "").strip()
+    if not desc:
+        notices.append(PluginNotice(
+            code="warning", pack=prefix, path=resolved_md,
+            message=f"Skipped skill {item_name!r} in {prefix!r}: missing frontmatter description.",
+            severity="warning",
+        ))
+        return None
+    qualified = f"{prefix}:{item_name}"
+    if not valid_plugin_qualified_name(qualified):
+        notices.append(PluginNotice(
+            code="warning", pack=prefix, path=resolved_md,
+            message=f"Skipped skill {qualified!r}: invalid qualified name.",
+            severity="warning",
+        ))
+        return None
+    fold = item_name.casefold()
+    if fold in seen_folds:
+        prev = seen_folds[fold]
+        notices.append(PluginNotice(
+            code="collision", pack=prefix, path=resolved_md,
+            message=(
+                f"Case-insensitive skill collision in {prefix!r}: {qualified!r} "
+                f"skipped because {prev.qualified_name!r} already registered."
+            ),
+            severity="warning",
+        ))
+        return None
+    scripts = _scan_skill_siblings(pack_root, resolved_entry, prefix, notices)
+    platforms = _parse_platforms(meta.get("platforms", ""), resolved_md, prefix, notices)
+    tools = tuple(_frontmatter_list(meta.get("requires-tools") or meta.get("requires_tools", "")))
+    return PluginSkillAsset(
+        qualified_name=qualified,
+        prefix=prefix,
+        item_name=item_name,
+        description=desc,
+        path=resolved_md,
+        pack_root=pack_root.resolve(),
+        asset_kind="skill",
+        platforms=platforms,
+        requires_tools=tools,
+        companion_scripts=scripts,
+    )
+
+
+def _load_pack_command_entries(
+    pack_root: Path,
+    prefix: str,
+    command_roots: list[Path],
+    seen_folds: dict[str, PluginSkillAsset],
+    assets: list[PluginSkillAsset],
+    notices: list[PluginNotice],
+) -> None:
     for commands_dir in command_roots:
         if not os.path.lexists(commands_dir):
             continue
@@ -604,7 +632,6 @@ def _load_pack_skills(
                 severity="error",
             ))
             continue
-        cmd_entries: list[Path]
         if resolved_cmds.is_dir():
             cmd_entries = sorted(commands_dir.iterdir(), key=lambda p: p.name.casefold())
         elif resolved_cmds.is_file() and resolved_cmds.suffix.lower() == ".md":
@@ -612,79 +639,88 @@ def _load_pack_skills(
         else:
             continue
         for entry in cmd_entries:
-            if entry.name.startswith(".") or entry.suffix.lower() != ".md":
-                continue
-            resolved_md = resolve_contained(pack_root, entry)
-            if resolved_md is None:
-                notices.append(PluginNotice(
-                    code="security:containment",
-                    pack=prefix,
-                    path=entry,
-                    message=f"Rejected command file {entry}: escapes pack root {pack_root}.",
-                    severity="error",
-                ))
-                continue
-            if not resolved_md.is_file():
-                continue
-            try:
-                raw_text = resolved_md.read_text(encoding="utf-8-sig", errors="replace")
-            except OSError as exc:
-                notices.append(PluginNotice(
-                    code="error", pack=prefix, path=resolved_md,
-                    message=f"Could not read {resolved_md}: {exc}", severity="error",
-                ))
-                continue
-            meta = parse_simple_frontmatter(raw_text)
-            body = strip_frontmatter(raw_text).strip()
-            item_name = (meta.get("name") or entry.stem).strip()
-            if not valid_plugin_item_name(item_name):
-                notices.append(PluginNotice(
-                    code="warning", pack=prefix, path=resolved_md,
-                    message=f"Skipped command {item_name!r} in {prefix!r}: invalid item name.",
-                    severity="warning",
-                ))
-                continue
-            desc = meta.get("description", "").strip() or _fallback_command_description(body)
-            if not desc:
-                notices.append(PluginNotice(
-                    code="warning", pack=prefix, path=resolved_md,
-                    message=f"Skipped command {item_name!r} in {prefix!r}: missing description.",
-                    severity="warning",
-                ))
-                continue
-            qualified = f"{prefix}:{item_name}"
-            if not valid_plugin_qualified_name(qualified):
-                continue
-            fold = item_name.casefold()
-            if fold in seen_folds:
-                prev = seen_folds[fold]
-                reason = (
-                    f"skills/{prev.item_name} wins over commands/{entry.name}"
-                    if prev.asset_kind == "skill"
-                    else f"command {prev.qualified_name!r} already registered"
-                )
-                notices.append(PluginNotice(
-                    code="collision", pack=prefix, path=resolved_md,
-                    message=f"Collision in {prefix!r}: skipped {qualified!r} ({reason}).",
-                    severity="warning",
-                ))
-                continue
-            platforms = _parse_platforms(meta.get("platforms", ""), resolved_md, prefix, notices)
-            tools = tuple(_frontmatter_list(meta.get("requires-tools") or meta.get("requires_tools", "")))
-            asset = PluginSkillAsset(
-                qualified_name=qualified,
-                prefix=prefix,
-                item_name=item_name,
-                description=desc,
-                path=resolved_md,
-                pack_root=pack_root.resolve(),
-                asset_kind="command",
-                platforms=platforms,
-                requires_tools=tools,
-            )
-            seen_folds[fold] = asset
-            assets.append(asset)
+            asset = _load_single_pack_command(pack_root, entry, prefix, seen_folds, notices)
+            if asset is not None:
+                seen_folds[asset.item_name.casefold()] = asset
+                assets.append(asset)
 
+
+def _load_single_pack_command(
+    pack_root: Path,
+    entry: Path,
+    prefix: str,
+    seen_folds: dict[str, PluginSkillAsset],
+    notices: list[PluginNotice],
+) -> PluginSkillAsset | None:
+    if entry.name.startswith(".") or entry.suffix.lower() != ".md":
+        return None
+    loaded_md = _read_contained_plugin_md(pack_root, entry, prefix, notices, "command")
+    if loaded_md is None:
+        return None
+    resolved_md, raw_text = loaded_md
+    meta = parse_simple_frontmatter(raw_text)
+    body = strip_frontmatter(raw_text).strip()
+    item_name = (meta.get("name") or entry.stem).strip()
+    if not valid_plugin_item_name(item_name):
+        notices.append(PluginNotice(
+            code="warning", pack=prefix, path=resolved_md,
+            message=f"Skipped command {item_name!r} in {prefix!r}: invalid item name.",
+            severity="warning",
+        ))
+        return None
+    desc = meta.get("description", "").strip() or _fallback_command_description(body)
+    if not desc:
+        notices.append(PluginNotice(
+            code="warning", pack=prefix, path=resolved_md,
+            message=f"Skipped command {item_name!r} in {prefix!r}: missing description.",
+            severity="warning",
+        ))
+        return None
+    qualified = f"{prefix}:{item_name}"
+    if not valid_plugin_qualified_name(qualified):
+        return None
+    fold = item_name.casefold()
+    if fold in seen_folds:
+        prev = seen_folds[fold]
+        reason = (
+            f"skills/{prev.item_name} wins over commands/{entry.name}"
+            if prev.asset_kind == "skill"
+            else f"command {prev.qualified_name!r} already registered"
+        )
+        notices.append(PluginNotice(
+            code="collision", pack=prefix, path=resolved_md,
+            message=f"Collision in {prefix!r}: skipped {qualified!r} ({reason}).",
+            severity="warning",
+        ))
+        return None
+    platforms = _parse_platforms(meta.get("platforms", ""), resolved_md, prefix, notices)
+    tools = tuple(_frontmatter_list(meta.get("requires-tools") or meta.get("requires_tools", "")))
+    return PluginSkillAsset(
+        qualified_name=qualified,
+        prefix=prefix,
+        item_name=item_name,
+        description=desc,
+        path=resolved_md,
+        pack_root=pack_root.resolve(),
+        asset_kind="command",
+        platforms=platforms,
+        requires_tools=tools,
+    )
+
+
+def _load_pack_skills(
+    pack_root: Path,
+    prefix: str,
+    notices: list[PluginNotice],
+    manifest: dict[str, Any] | None = None,
+) -> tuple[PluginSkillAsset, ...]:
+    assets: list[PluginSkillAsset] = []
+    seen_folds: dict[str, PluginSkillAsset] = {}
+    manifest = manifest or {}
+    skill_roots = _declared_dirs(pack_root, manifest, "skills", ("skills", ".agents/skills", ".claude/skills"))
+    command_roots = _declared_dirs(pack_root, manifest, "commands", ("commands",))
+    _load_pack_skill_entries(pack_root, prefix, skill_roots, seen_folds, assets, notices)
+    _load_pack_command_entries(pack_root, prefix, command_roots, seen_folds, assets, notices)
     return tuple(assets)
 
 

@@ -78,7 +78,6 @@ from penna.context.settings import (
 )
 from penna.model.client import ModelHTTPError, OpenAIModel
 from penna.model.pool import (
-    MODEL_TIERS,
     VALID_ROLES,
     CircuitBreaker,
     ModelNodeConfig,
@@ -89,8 +88,8 @@ from penna.model.pool import (
     _parse_limit,
     _parse_timeout,
     default_node_config,
-    normalize_tier,
 )
+from penna.model.tiers import MODEL_TIERS, normalize_tier
 from penna.model.sampling import (
     RESERVED_BODY_KEYS,
     SERVER_FIELDS,

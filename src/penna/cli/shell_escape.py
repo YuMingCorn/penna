@@ -315,7 +315,8 @@ async def run_user_shell(command: str, app: App) -> UserShellResult:
             else:
                 async def _read_output() -> None:
                     nonlocal total_bytes, reported_bytes, reported_at, stream_truncated, card
-                    assert proc is not None and tree is not None
+                    if proc is None or tree is None:
+                        raise RuntimeError("shell process was not started")
                     stream = proc.stdout
                     if stream is None:
                         return

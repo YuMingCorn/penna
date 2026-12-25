@@ -327,7 +327,7 @@ class ActivityPanel:
         self._detail_expanded: bool = False
         self._spill_cache: dict[tuple[str, str, int], str] = {}
         self._detail_console = Console(highlight=False)
-        self._detail_wrap_cache: tuple[str, int, int, tuple[Any, ...], list[str]] | None = None
+        self._detail_wrap_cache: tuple[str, int, int, tuple[Any, ...], list[Fragments]] | None = None
         self._detail_timeline_cache: tuple[str, int, int, bool, str, list[Fragments]] | None = None
         self._last_refresh = -1e9
         self.refresh()
@@ -1050,18 +1050,18 @@ class ActivityPanel:
             and cached[2] == text_len
             and cached[3] == tail_fp
         ):
-            wrapped = cached[4]
+            plain_lines = cached[4]
         else:
             sliced, truncated = _bounded_tail_lines(raw_lines)
             wrapped = ["…（已略過較早輸出，僅顯示最後部分）"] if truncated else []
             for raw_line in sliced:
-                for sub in raw_line.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+                normalized = raw_line.replace("\r\n", "\n").replace("\r", "\n") if "\r" in raw_line else raw_line
+                for sub in normalized.split("\n"):
                     wrapped.extend(wrap_line(sub, wrap_w))
             if not wrapped:
                 wrapped = ["（尚無輸出或工具紀錄）"]
-            self._detail_wrap_cache = (item.id, wrap_w, text_len, tail_fp, wrapped)
-
-        plain_lines: list[Fragments] = [[("", line)] for line in wrapped]
+            plain_lines = [[("", line)] for line in wrapped]
+            self._detail_wrap_cache = (item.id, wrap_w, text_len, tail_fp, plain_lines)
         err_text = " ".join(item.error.split())
         if item.status == FAILED and err_text:
             err_lines: list[Fragments] = [

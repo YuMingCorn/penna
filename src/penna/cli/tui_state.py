@@ -51,6 +51,10 @@ class ToolCard:
     spill_path: str = ""
     meta: ToolMeta | None = None
     coalesced: tuple[ToolCard, ...] = ()
+    total_chars: int = 0
+    total_lines: int = 0
+    summary: str = ""
+    coalesced_total: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,6 +88,8 @@ class AgentCard:
     compaction_note: str = ""        # 折疊在卡片狀態列裡的子代理壓縮狀態
     meta_note: str = ""              # 附加資訊（[note: ...] / worktree=... 等）
     spill_path: str = ""             # 完整報告超過展開上限時的暫存檔路徑（供 /pager 檢視）
+    result_total_chars: int = 0
+    result_total_lines: int = 0
 
 
 Card = ToolCard | ThinkingCard | AgentCard

@@ -39,8 +39,8 @@ def bind_slot_priority(priority: int) -> Iterator[None]:
 
 
 class ResizableSemaphore:
-    """可以隨時調整上限、並支援優先權排隊（數值越小越優先，同優先權 FIFO）的 semaphore。
-    調低時執行中的呼叫不受影響，只是新的要等；調高時等待中的立刻放行。"""
+    """實作領域術語 Resizable Slot Pool 的可調上限與優先權排隊 semaphore（搭配 SlotReservation 與 Endpoint）。
+    數值越小越優先、同優先權 FIFO；調低時執行中的呼叫不受影響，調高時等待中的立刻放行。"""
 
     def __init__(self, limit: int) -> None:
         self._limit = max(1, limit)

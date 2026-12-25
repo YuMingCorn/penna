@@ -635,7 +635,8 @@ class MCPHttpClient(_MCPBaseClient):
         auth: str | None,
     ) -> tuple[dict[str, Any] | None, str | None]:
         """Execute one POST. Returns `(result, www_authenticate)` where `www_authenticate` signals a 401 retry."""
-        assert self._client is not None
+        if self._client is None:
+            raise MCPError(f"MCP HTTP server {self.name!r} is not started")
         import httpx
         try:
             async with self._client.stream(
@@ -673,7 +674,8 @@ class MCPHttpClient(_MCPBaseClient):
         auth = await self._resolve_auth_header()
         result, www_auth = await self._send_request_once(method, payload, rid, auth)
         if www_auth is None:
-            assert result is not None
+            if result is None:
+                raise MCPError(f"MCP {self.name!r}: empty response")
             return result
         if self.oauth is None:
             raise MCPError(f"MCP {self.name!r}: HTTP 401")
@@ -692,7 +694,8 @@ class MCPHttpClient(_MCPBaseClient):
         retry_result, retry_www_auth = await self._send_request_once(method, payload, rid, retry_auth)
         if retry_www_auth is not None:
             raise MCPError(f"MCP {self.name!r}: HTTP 401")
-        assert retry_result is not None
+        if retry_result is None:
+            raise MCPError(f"MCP {self.name!r}: empty response")
         return retry_result
 
     async def _delete_session(self, client: httpx.AsyncClient, session_id: str) -> None:

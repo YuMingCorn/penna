@@ -379,3 +379,20 @@ def test_a_record_nested_too_deeply_is_skipped_with_a_warning_instead_of_crashin
     loaded = Session.load(tmp_path, "s1")
     assert [m["content"] for m in loaded.messages][0] == "ok"
     assert loaded.recovery.warnings
+
+
+def test_first_append_creates_session_file_before_returning_inside_event_loop(tmp_path: Path) -> None:
+    s = new_session(tmp_path, "fresh_crash_safe")
+
+    async def _run() -> None:
+        s.append({"role": "user", "content": "must survive immediate kill"})
+        assert s.path.is_file(), "initial user append must materialize session JSONL before returning"
+        raw = s.path.read_text(encoding="utf-8")
+        assert "must survive immediate kill" in raw
+        s.append({"role": "assistant", "content": "queued reply"})
+        assert s.flush(timeout=5.0)
+
+    asyncio.run(_run())
+    s.close(timeout=5.0)
+    loaded = Session.load(tmp_path, "fresh_crash_safe")
+    assert [m["content"] for m in loaded.messages] == ["must survive immediate kill", "queued reply"]

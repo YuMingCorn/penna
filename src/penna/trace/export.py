@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import sys
 from collections.abc import Iterable, Iterator
 from pathlib import Path
@@ -34,26 +33,11 @@ from penna.trace._redaction import (
 from penna.trace._redaction import (
     valid_sha as _valid_sha,
 )
-from penna.trace.diagnostics import load_trace_json
+from penna.trace.diagnostics import load_trace_json, safe_int
 
 ExportFormat = Literal["sft", "atif"]
 _EXPORT_FORMATS = ("sft", "atif")
 _TITO_KEYS = ("prompt_token_ids", "completion_token_ids", "logprobs")
-
-
-def _safe_token_int(raw: Any) -> int:
-    if isinstance(raw, bool):
-        return 0
-    if isinstance(raw, int):
-        return raw
-    if isinstance(raw, float):
-        return int(raw) if math.isfinite(raw) else 0
-    if isinstance(raw, str):
-        try:
-            return int(raw)
-        except ValueError:
-            return 0
-    return 0
 
 
 def _subdir_ready(
@@ -413,9 +397,9 @@ def _build_agent_step(
     raw_usage = row.get("usage")
     usage: dict[str, Any] = raw_usage if isinstance(raw_usage, dict) else {}
     metrics: dict[str, Any] = {
-        "prompt_tokens": _safe_token_int(usage.get("prompt_tokens")),
-        "completion_tokens": _safe_token_int(usage.get("completion_tokens")),
-        "cached_tokens": _safe_token_int(usage.get("cached_tokens")),
+        "prompt_tokens": safe_int(usage.get("prompt_tokens")),
+        "completion_tokens": safe_int(usage.get("completion_tokens")),
+        "cached_tokens": safe_int(usage.get("cached_tokens")),
         "finish_reason": str(row.get("finish") or row.get("finish_reason") or ""),
         "sampling": row.get("sampling") if isinstance(row.get("sampling"), dict) else {},
     }

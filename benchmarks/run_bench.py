@@ -21,6 +21,7 @@ import hashlib
 import io
 import json
 import math
+import os
 import platform
 import shutil
 import statistics
@@ -48,6 +49,8 @@ from benchmarks.aa_tasks import (  # noqa: E402
     load_aa_tasks,
 )
 from benchmarks.bench_config import load_effective_config  # noqa: E402
+from benchmarks.harness_tasks import HARNESS_AXES, load_harness_tasks  # noqa: E402
+from benchmarks.open_tasks import OPEN_AXES, load_open_tasks  # noqa: E402
 from benchmarks.render_charts import render_chart_svg  # noqa: E402
 from benchmarks.runners import (  # noqa: E402
     RUNNER_REGISTRY,
@@ -64,7 +67,7 @@ from benchmarks.runners import (  # noqa: E402
 from benchmarks.tasks import AXES, CACHE_ROOT, GradeResult, TaskSpec, load_tasks  # noqa: E402
 
 RESULTS_ROOT = Path(__file__).resolve().parent / "results"
-ALL_VALID_AXES: tuple[str, ...] = tuple(dict.fromkeys((*AXES, *AA_AXES)))
+ALL_VALID_AXES: tuple[str, ...] = tuple(dict.fromkeys((*AXES, *AA_AXES, *HARNESS_AXES, *OPEN_AXES)))
 _FORBIDDEN_SANDBOX_NAMES = ("private", "hidden", "expected", "grader")
 BUNDLE_VERSION = 1
 TOP_LEVEL_RESULT_FILES: tuple[str, ...] = (
@@ -589,6 +592,10 @@ def _resolve_harnesses(track: str, raw_harnesses: str | None) -> list[str]:
     if raw_harnesses is None:
         if track == "aa":
             return ["raw", "minimal", "penna"]
+        if track == "open":
+            return ["minimal", "penna"]
+        if track == "harness":
+            return ["minimal", "penna_no_memory", "penna_no_compact", "penna_compact_stress", "penna_no_subagent", "penna"]
         if track == "all":
             return ["raw", "minimal", "penna", "mcode"]
         return ["penna", "mcode"]
@@ -615,6 +622,16 @@ def _build_sampling_params(args: argparse.Namespace) -> dict[str, Any]:
     return params
 
 
+def _slice_smoke_aa(tasks: list[TaskSpec], per_axis: int = 2) -> list[TaskSpec]:
+    counts: dict[str, int] = {}
+    out: list[TaskSpec] = []
+    for t in tasks:
+        if counts.get(t.axis, 0) < per_axis:
+            out.append(t)
+            counts[t.axis] = counts.get(t.axis, 0) + 1
+    return out
+
+
 def _load_track_tasks(
     *,
     track: str,
@@ -626,14 +643,32 @@ def _load_track_tasks(
     if track == "workspace":
         return load_tasks(tier=tier), skipped, AXES
     if track == "aa":
-        aa_tasks, aa_skipped = load_aa_tasks(profile=profile)
+        aa_profile = "full" if profile == "full" else "quick"
+        aa_tasks, aa_skipped = load_aa_tasks(profile=aa_profile)
+        if profile == "smoke":
+            aa_tasks = _slice_smoke_aa(aa_tasks, per_axis=2)
         return aa_tasks, aa_skipped, AA_AXES
+    if track == "harness":
+        h_tasks, h_skipped = load_harness_tasks(profile=profile)
+        return h_tasks, h_skipped, HARNESS_AXES
+    if track == "open":
+        o_tasks, o_skipped = load_open_tasks(profile=profile)
+        return o_tasks, o_skipped, OPEN_AXES
     if track == "all":
         ws_tasks = load_tasks(tier=tier)
-        aa_tasks, aa_skipped = load_aa_tasks(profile=profile)
+        aa_profile = "full" if profile == "full" else "quick"
+        aa_tasks, aa_skipped = load_aa_tasks(profile=aa_profile)
+        if profile == "smoke":
+            aa_tasks = _slice_smoke_aa(aa_tasks, per_axis=2)
+        h_tasks, h_skipped = load_harness_tasks(profile=profile)
+        o_tasks, o_skipped = load_open_tasks(profile=profile)
         tasks.extend(ws_tasks)
         tasks.extend(aa_tasks)
+        tasks.extend(h_tasks)
+        tasks.extend(o_tasks)
         skipped.extend(aa_skipped)
+        skipped.extend(h_skipped)
+        skipped.extend(o_skipped)
         return tasks, skipped, ALL_VALID_AXES
     raise ValueError(f"Unsupported track: {track!r}")
 
@@ -736,7 +771,7 @@ def _verify_fairness_invariants(tasks: list[TaskSpec]) -> list[str]:
     if lcb_tasks:
         lcb_path = CACHE_ROOT / "aa" / "livecodebench" / "test6.jsonl"
         for task in lcb_tasks:
-            qid = task.id.removeprefix("aa_lcb_")
+            qid = task.id.removeprefix("aa_lcb_").removeprefix("open_lcb_")
             row = _lcb_read_row(lcb_path, qid)
             pub = json.loads(row["public_test_cases"])
             priv = _decode_lcb_private_tests(row["private_test_cases"])
@@ -776,6 +811,10 @@ def run_dry_run(
     started = time.perf_counter()
     if track == "aa":
         label = f"Track aa (profile={profile or 'quick'})"
+    elif track == "harness":
+        label = f"Track harness (profile={profile or 'quick'})"
+    elif track == "open":
+        label = f"Track open (profile={profile or 'quick'})"
     elif track == "all":
         label = f"Track all (tier={tier}, profile={profile or 'quick'})"
     else:
@@ -817,35 +856,29 @@ def run_dry_run(
         return 1
     print("[dry-run] Fairness invariants (web_disabled + out-of-sandbox private tests): OK")
 
-    failures: list[str] = []
-    oracle_verified = 0
-    oracle_skipped = 0
-    for idx, task in enumerate(tasks, 1):
-        # 1. Negative check (fresh sandbox + dummy/violating input MUST fail)
+    def _verify_one(item: tuple[int, TaskSpec]) -> tuple[int, str | None, str | None, str]:
+        idx, task = item
         with tempfile.TemporaryDirectory(prefix=f"dry_neg_{task.id}_") as td_neg:
             sb_neg = Path(td_neg)
             task.prepare_sandbox(sb_neg)
             entries_created = sum(1 for _ in sb_neg.rglob("*"))
             if entries_created == 0:
-                failures.append(f"{task.id}: prepare_sandbox created 0 entries")
-                continue
+                return idx, f"{task.id}: prepare_sandbox created 0 entries", None, ""
             if task.negative_apply is not None:
                 neg_text, neg_trace = task.negative_apply(sb_neg)
             else:
                 neg_text, neg_trace = "", []
             neg_res = task.grade(sb_neg, neg_text, neg_trace)
             if neg_res.passed:
-                failures.append(f"{task.id}: FALSE POSITIVE — negative input unexpectedly PASSED ({neg_res.reason})")
-                continue
+                return idx, f"{task.id}: FALSE POSITIVE — negative input unexpectedly PASSED ({neg_res.reason})", None, ""
 
-        # 2. Oracle check (fresh sandbox + oracle input MUST pass when reference exists)
+        oracle_kind = ""
         if task.oracle_apply is None:
-            if task.axis in AA_AXES:
-                oracle_skipped += 1
+            if task.axis in AA_AXES or task.axis == "open_livecodebench":
+                oracle_kind = "skipped"
                 oracle_note = "oracle=SKIP(no_ref)"
             else:
-                failures.append(f"{task.id}: missing oracle_apply for dry-run self-test")
-                continue
+                return idx, f"{task.id}: missing oracle_apply for dry-run self-test", None, ""
         else:
             with tempfile.TemporaryDirectory(prefix=f"dry_ok_{task.id}_") as td_ok:
                 sb_ok = Path(td_ok)
@@ -853,15 +886,37 @@ def run_dry_run(
                 ok_text, ok_trace = task.oracle_apply(sb_ok)
                 ok_res = task.grade(sb_ok, ok_text, ok_trace)
                 if not ok_res.passed:
-                    failures.append(f"{task.id}: ORACLE FAILED ({ok_res.reason}) details={ok_res.details}")
-                    continue
-            oracle_verified += 1
+                    return idx, f"{task.id}: ORACLE FAILED ({ok_res.reason}) details={ok_res.details}", None, ""
+            oracle_kind = "verified"
             oracle_note = f"oracle=PASS({ok_res.reason[:36]})"
 
-        print(
+        line = (
             f"  [{idx:2d}/{len(tasks)}] PASS  {task.id:<30s} axis={task.axis:<16s} "
             f"entries={entries_created:<3d} neg=FAIL({neg_res.reason[:36]}) {oracle_note}"
         )
+        return idx, None, line, oracle_kind
+
+    indexed = list(enumerate(tasks, 1))
+    workers = min(4, os.cpu_count() or 1, len(indexed)) if len(indexed) > 1 else 1
+    if workers > 1:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(_verify_one, indexed))
+    else:
+        results = [_verify_one(item) for item in indexed]
+
+    failures: list[str] = []
+    oracle_verified = 0
+    oracle_skipped = 0
+    for _idx, err, line, oracle_kind in results:
+        if err is not None:
+            failures.append(err)
+            continue
+        if oracle_kind == "verified":
+            oracle_verified += 1
+        elif oracle_kind == "skipped":
+            oracle_skipped += 1
+        if line is not None:
+            print(line)
 
     elapsed = time.perf_counter() - started
     if failures:
@@ -992,6 +1047,10 @@ def _summarize_harness(records: list[RunMetrics]) -> dict[str, Any]:
     tool_errors = sum(r.tool_errors for r in records)
     loop_aborts = sum(1 for r in records if r.loop_aborted)
     timeouts = sum(1 for r in records if r.timed_out)
+    compactions = sum(r.compaction_count for r in records)
+    memories_selected = sum(r.memories_selected for r in records)
+    subagent_spawns = sum(r.subagent_spawns for r in records)
+    worktrees_created = sum(r.worktrees_created for r in records)
     latencies = [r.elapsed_s for r in records]
     turns_list = [r.turns for r in records]
     kv_denom = prompt_toks if prompt_toks >= cached_toks else (prompt_toks + cached_toks)
@@ -1032,6 +1091,10 @@ def _summarize_harness(records: list[RunMetrics]) -> dict[str, Any]:
         "tool_error_rate": _pct(tool_errors, tool_calls),
         "loop_aborts": loop_aborts,
         "timeouts": timeouts,
+        "compactions": compactions,
+        "memories_selected": memories_selected,
+        "subagent_spawns": subagent_spawns,
+        "worktrees_created": worktrees_created,
         "mean_latency_s": round(statistics.mean(latencies), 2) if latencies else 0.0,
         "total_latency_s": round(sum(latencies), 2),
     }
@@ -1190,6 +1253,30 @@ def render_scorecard(
             f"{s['tool_calls']} | {s['tool_errors']} ({s['tool_error_rate']}) | "
             f"{s['mean_latency_s']:.1f} | {s['timeouts']}/{s['loop_aborts']} |"
         )
+
+    has_harness_telemetry = any(
+        (
+            summary["harnesses"][h].get("compactions", 0) > 0
+            or summary["harnesses"][h].get("memories_selected", 0) > 0
+            or summary["harnesses"][h].get("subagent_spawns", 0) > 0
+            or summary["harnesses"][h].get("worktrees_created", 0) > 0
+        )
+        for h in harnesses
+    ) or track == "harness"
+    if has_harness_telemetry:
+        lines.extend([
+            "",
+            "### Harness Engineering Telemetry (Compaction / Memory / Subagents)",
+            "",
+            "| Harness | Compactions | Memories Recalled | Subagents Spawned | Worktrees Created |",
+            "| --- | ---: | ---: | ---: | ---: |",
+        ])
+        for h in harnesses:
+            s = summary["harnesses"][h]
+            lines.append(
+                f"| `{h}` | {int(s.get('compactions') or 0)} | {int(s.get('memories_selected') or 0)} | "
+                f"{int(s.get('subagent_spawns') or 0)} | {int(s.get('worktrees_created') or 0)} |"
+            )
 
     sci_harnesses = [h for h in harnesses if "scicode_subproblems_total" in summary["harnesses"][h]]
     if sci_harnesses:
@@ -1767,11 +1854,12 @@ def run_live(
         "git_sha": _git_head_sha(),
         "track": args.track,
         "tier": args.tier if args.track in ("workspace", "all") else None,
-        "profile": args.profile if args.track in ("aa", "all") else None,
+        "profile": args.profile if args.track in ("aa", "harness", "open", "all") else None,
         "harnesses": harnesses,
         "base_url": args.base_url,
         "model": args.model,
         "timeout_s": args.timeout,
+        "context_tokens": getattr(args, "context_tokens", None),
         "workers": workers,
         "host_platform": sys.platform,
         "python_version": platform.python_version(),
@@ -1807,6 +1895,7 @@ def run_live(
             mcode_context_mode=args.mcode_mode,
             mcode_max_steps=args.mcode_max_steps,
             minimal_max_steps=args.minimal_max_steps,
+            context_tokens=getattr(args, "context_tokens", None),
         )
         for h in harnesses_needing_run
     ]
@@ -1880,9 +1969,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument(
         "--track",
-        choices=("workspace", "aa", "all"),
+        choices=("workspace", "aa", "harness", "open", "all"),
         default="workspace",
-        help="Benchmark track: workspace (default), aa (Artificial Analysis Public Track), or all",
+        help="Benchmark track: workspace (default), aa, harness (compaction/memory/subagent/LoCoMo), open (LiveCodeBench/BFCL v4/tau-bench), or all",
     )
     p.add_argument(
         "--tier",
@@ -1891,7 +1980,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=1,
         help="Workspace benchmark tier: 1 (15 tasks), 2 (59 tasks), or 3 (full cached workspace, up to 701 tasks)",
     )
-    p.add_argument("--profile", choices=("quick", "full"), default="quick", help="AA Public Track profile: quick (60-task manifest) or full")
+    p.add_argument("--profile", choices=("smoke", "quick", "full"), default="quick", help="Resource-tiered profile: smoke (tiny), quick (balanced 4090), or full")
     p.add_argument(
         "--harnesses",
         default=None,
@@ -1913,6 +2002,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--top-p", type=float, default=None, help="Locked nucleus sampling top_p passed identically to all runners")
     p.add_argument("--max-tokens", type=int, default=None, help="Locked max_tokens passed identically to all runners")
     p.add_argument("--seed", type=int, default=None, help="Locked RNG seed passed identically to all runners")
+    p.add_argument("--context-tokens", type=int, default=None, help="Override Penna context_tokens window for compaction ablation (e.g. 12000 or 16384)")
     p.add_argument("--minimal-max-steps", type=int, default=20, help="Max tool-loop steps for minimal runner (default: 20)")
     p.add_argument("--mcode-prompt-mode", choices=("coding", "tui", "work"), default="coding", help="mcode --prompt-mode")
     p.add_argument("--mcode-mode", choices=("standard", "lightweight"), default="standard", help="mcode --mode")
@@ -2035,7 +2125,7 @@ def main(argv: list[str] | None = None) -> int:
             tier=args.tier,
             harnesses=harnesses,
             track=args.track,
-            profile=args.profile if args.track in ("aa", "all") else None,
+            profile=args.profile if args.track in ("aa", "harness", "open", "all") else None,
             skipped_datasets=skipped_datasets,
         )
     return run_live(

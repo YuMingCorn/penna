@@ -134,7 +134,7 @@ EDIT_PROBE = Tool("Edit", "", {}, run=_probe_run, kind="edit", path_arg="file_pa
 WRITE_PROBE = Tool("Write", "", {}, run=_probe_run, kind="edit", path_arg="file_path")
 
 
-@dataclass
+@dataclass(slots=True)
 class Decision:
     verdict: Verdict
     reason: str = ""
@@ -706,7 +706,7 @@ def _file_deny_views(command: str, depth: int = 0) -> list[tuple[str, bool]]:
     return list(_file_deny_views_uncached(command, depth))
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class CheckScope:
     mode: str
     workdir: Path
@@ -1582,7 +1582,8 @@ class PermissionEngine:
                 and not self._guarded(at, tool, args)
                 and not at.bash_outside(cmd)
             ):
-                assert self.sandbox_status is not None
+                if self.sandbox_status is None:
+                    raise RuntimeError("sandbox_status must be set for sandboxed allow")
                 return Decision(
                     "allow",
                     f"auto 模式：硬沙盒隔離（{self.sandbox_status.backend.value}）內工作區指令",
@@ -1649,49 +1650,68 @@ class PermissionEngine:
         prefix = "//" if folder == "/" else ("/" if folder.startswith("/") else "//")
         return [Rule(tool.name, prefix + folder.rstrip("/") + "/**")]
 
+    @staticmethod
+    def _bash_suggestion_prefix_len(cmd: list[str] | tuple[str, ...]) -> tuple[int, int]:
+        k = known_test_command(cmd)
+        if k and plain_test_args(cmd[:k], cmd[k:]):
+            return k, k
+        n = 1
+        while n < len(cmd) and _SUBCOMMAND_WORD.fullmatch(cmd[n]) and not _looks_like_path(cmd[n]):
+            n += 1
+        stop = cmd[n] if n < len(cmd) else ""
+        if stop and _looks_like_path(stop) and not stop.startswith("-"):
+            n += 1
+        elif stop and not stop.startswith("-"):
+            n = 0
+        return k, n
+
+    def _suggest_bash_rules(
+        self,
+        at: CheckScope,
+        tool: Tool,
+        raw_cmd: str,
+        is_allowed: Callable[[str], bool],
+    ) -> list[Rule]:
+        if deny_ask_match_views(raw_cmd).opaque:
+            return []
+        rules: list[Rule] = []
+        for seg in bash_segments(raw_cmd):
+            try:
+                words = split_words(seg)
+            except ValueError:
+                return []
+            if not words:
+                continue
+            if runs_never_always(seg, words) or match_deny_pattern(seg) is not None:
+                return []
+            if self._plain_read_only(at, seg):
+                continue
+            if is_allowed(seg):
+                continue
+            start = command_index(words)
+            cmd = words[start:] if start >= 0 else ()
+            k, n = self._bash_suggestion_prefix_len(cmd)
+            rule = Rule(tool.name, exact_rule_spec(seg))
+            if not runs_other_commands(cmd) and not exact_only(cmd) and (n >= 2 or (k and n == k)):
+                spec = " ".join(words[:start + n]) + ":*"
+                if _bash_spec_matches(spec, seg) and prefix_rule_covers(
+                    spec, seg, is_windows=False if at.is_remote else None
+                ):
+                    rule = Rule(tool.name, spec)
+            if rule not in rules:
+                rules.append(rule)
+        return rules
+
     def suggest_rules(self, at: CheckScope, tool: Tool, args: dict[str, Any]) -> list[Rule]:
         if self._guarded(at, tool, args):
             return []
         if tool.kind == "bash":
-            if deny_ask_match_views(str(args.get("command", ""))).opaque:
-                return []
-            rules: list[Rule] = []
-            for seg in bash_segments(str(args.get("command", ""))):
-                try:
-                    words = split_words(seg)
-                except ValueError:
-                    return []
-                if not words:
-                    continue
-                if (runs_never_always(seg, words)
-                        or match_deny_pattern(seg) is not None):
-                    return []
-                if self._plain_read_only(at, seg):
-                    continue
-                if any(self._allows(at, r, tool, args, seg) for r in self.allow + self.session_allow):
-                    continue
-                start = command_index(words)
-                cmd = words[start:] if start >= 0 else ()
-                k = known_test_command(cmd)
-                n = 1
-                if k and plain_test_args(cmd[:k], cmd[k:]):
-                    n = k
-                else:
-                    while n < len(cmd) and _SUBCOMMAND_WORD.fullmatch(cmd[n]) and not _looks_like_path(cmd[n]):
-                        n += 1
-                    stop = cmd[n] if n < len(cmd) else ""
-                    if stop and _looks_like_path(stop) and not stop.startswith("-"):
-                        n += 1
-                    elif stop and not stop.startswith("-"):
-                        n = 0
-                rule = Rule(tool.name, exact_rule_spec(seg))
-                if not runs_other_commands(cmd) and not exact_only(cmd) and (n >= 2 or (k and n == k)):
-                    spec = " ".join(words[:start + n]) + ":*"
-                    if _bash_spec_matches(spec, seg) and prefix_rule_covers(spec, seg, is_windows=False if at.is_remote else None):
-                        rule = Rule(tool.name, spec)
-                if rule not in rules:
-                    rules.append(rule)
-            return rules
+            return self._suggest_bash_rules(
+                at,
+                tool,
+                str(args.get("command", "")),
+                lambda seg: any(self._allows(at, r, tool, args, seg) for r in self.allow + self.session_allow),
+            )
         if tool.kind in ("web", "browser"):
             return self._suggest_web_rules(at, tool, args)
         if tool.kind == "edit":

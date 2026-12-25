@@ -9,7 +9,7 @@ import re
 from collections.abc import AsyncIterator, Collection, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 from penna.utils.async_ops import accepts_kwarg
 from penna.utils.json_text import loads_untrusted
@@ -178,7 +178,8 @@ def call_stream(
         kwargs["sampling"] = sampling
     if output_schema is not None and accepts_kwarg(model.stream, "output_schema"):
         kwargs["output_schema"] = output_schema
-    return cast(AsyncIterator[Any], model.stream(messages, tools, **kwargs))
+    stream: AsyncIterator[Any] = model.stream(messages, tools, **kwargs)
+    return stream
 
 
 def extract_structured_json(text: str) -> Any:

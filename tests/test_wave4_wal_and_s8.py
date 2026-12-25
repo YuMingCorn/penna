@@ -59,10 +59,14 @@ async def test_session_async_wal_batches_and_flushes_on_barriers(tmp_path: Path)
 
     s._write_batch_locked = _gated_write  # type: ignore[method-assign]
 
-    # Enqueue first message to occupy the writer thread, then enqueue a burst
+    # First append on a brand-new session materializes the .jsonl file synchronously for crash durability.
     s.append({"role": "user", "content": "m0"})
+    assert s.path.is_file()
+
+    # Next append occupies the async WAL writer thread; enqueue a burst behind it to exercise batching.
+    s.append({"role": "assistant", "content": "m1"})
     assert entered_write.wait(timeout=2.0)
-    for i in range(1, 6):
+    for i in range(2, 6):
         s.append({"role": "assistant", "content": f"m{i}"})
         s.record(ev.Notice(text=f"n{i}"))
     s.append_user_note("tail-note")

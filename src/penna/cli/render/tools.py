@@ -631,6 +631,7 @@ def is_cut(card: ToolCard, preview_lines: int | None = None, diff_lines: int | N
     diff_lines = int_constant("DIFF_PREVIEW_LINES") if diff_lines is None else diff_lines
     if card.state not in ("success", "error"):
         return False
-    if card.state == "success" and semantic_summary(card) is not None:
+    if card.state == "success" and (card.summary or semantic_summary(card) is not None):
         return True
-    return len(output_lines(card.content, card.is_diff)) > (diff_lines if card.is_diff else preview_lines)
+    line_count = card.total_lines or len(output_lines(card.content, card.is_diff))
+    return line_count > (diff_lines if card.is_diff else preview_lines)

@@ -9,12 +9,12 @@ import time
 import uuid
 import weakref
 from collections import deque
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal
 
 from penna.context.config import user_project_dir
 from penna.trace.observability import trace_for_session
@@ -55,7 +55,7 @@ def sessions_dir(workdir: Path | str, *, workspace_key: str | None = None) -> Pa
     return user_project_dir(key if key is not None else workdir)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class UnfinishedTool:
     tool_call_id: str
     name: str
@@ -63,7 +63,7 @@ class UnfinishedTool:
     may_have_changed_files: bool
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Orphan:
     kind: OrphanKind
     id: str
@@ -76,7 +76,7 @@ class Orphan:
         return f"- {self.kind} {self.id} ({self.name}){changes}"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Recovery:
     warnings: tuple[str, ...] = ()
     unfinished: tuple[UnfinishedTool, ...] = ()
@@ -423,21 +423,39 @@ def _extract_user_text(message: dict[str, Any]) -> str:
     return re.sub(r"\n{3,}", "\n\n", text).strip()
 
 
+def _apply_open_call_msg(
+    msg: Mapping[str, object],
+    open_calls: list[tuple[str, str] | None],
+    by_id: dict[str, list[int]],
+) -> None:
+    role = msg.get("role")
+    if role == "assistant":
+        tcs = msg.get("tool_calls")
+        if isinstance(tcs, (list, tuple)):
+            for tc in tcs:
+                if not isinstance(tc, dict):
+                    continue
+                tc_id = str(tc["id"])
+                fn = tc.get("function")
+                name = str(fn.get("name") or "") if isinstance(fn, dict) else ""
+                idx = len(open_calls)
+                open_calls.append((tc_id, name))
+                stack = by_id.get(tc_id)
+                if stack is None:
+                    by_id[tc_id] = [idx]
+                else:
+                    stack.append(idx)
+    elif role == "tool" and "tool_call_id" in msg:
+        stack = by_id.get(str(msg["tool_call_id"]))
+        if stack:
+            open_calls[stack.pop()] = None
+
+
 def _unanswered(messages: list[dict[str, Any]]) -> list[tuple[str, str]]:
     open_calls: list[tuple[str, str] | None] = []
-    by_id: dict[object, list[int]] = {}
+    by_id: dict[str, list[int]] = {}
     for m in messages:
-        role = m.get("role")
-        if role == "assistant":
-            for tc in m.get("tool_calls") or []:
-                tc_id = tc["id"]
-                idx = len(open_calls)
-                open_calls.append((tc_id, str((tc.get("function") or {}).get("name") or "")))
-                by_id.setdefault(tc_id, []).append(idx)
-        elif role == "tool":
-            stack = by_id.get(m.get("tool_call_id"))
-            if stack:
-                open_calls[stack.pop()] = None
+        _apply_open_call_msg(m, open_calls, by_id)
     return [c for c in open_calls if c is not None]
 
 
@@ -456,6 +474,7 @@ def _resolve_session_path(workdir: Path | str, session_id: str, *, workspace_key
 
 def _replay_session(cls: type["Session"], path: Path, warnings: list[str]) -> "Session":
     s = cls(path)
+    s._folder_made = path.parent
     for rec in _read_records(path, warnings):
         s._apply(rec)
     return s
@@ -532,7 +551,7 @@ class Session:
         self.sandbox_status: dict[str, Any] | None = sandbox_status
         self._trace: Trace | None = None
         if self.persist and self.trace_enabled:
-            self._trace = cast("Trace | None", trace_for_session(self))
+            self._trace = trace_for_session(self)
         self.recovery = Recovery()
         self._read_only: dict[str, bool] = {}
         self._cancelled: set[str] = set()
@@ -545,6 +564,11 @@ class Session:
         self._persist_warned: bool = False
         self._io_lock = threading.Lock()
         self._pending_disk: list[dict[str, Any]] = []
+        self._open_calls: list[tuple[str, str] | None] = []
+        self._open_by_id: dict[str, list[int]] = {}
+        self._open_calls_msg_len: int = len(self.messages)
+        if self.messages:
+            self._rebuild_open_calls()
         self._wal_lock = threading.Lock()
         self._wal_cond = threading.Condition(self._wal_lock)
         self._wal_queue: deque[dict[str, object]] = deque()
@@ -586,9 +610,11 @@ class Session:
 
     def reload_from_disk(self) -> None:
         """Reload persisted records from disk under the active session lock so sequential --continue turns stay ordered."""
-        if not self.persist or not self.path.exists():
+        if not self.persist:
             return
-        self.flush(timeout=5.0)
+        self.flush_pending_disk()
+        if not self.path.exists():
+            return
         warnings: list[str] = []
         try:
             fresh = _replay_session(Session, self.path, warnings)
@@ -606,6 +632,9 @@ class Session:
         self._request_unfinished = fresh._request_unfinished
         self.rewind_epoch = fresh.rewind_epoch
         self._branch_cuts = fresh._branch_cuts
+        self._open_calls = fresh._open_calls
+        self._open_by_id = fresh._open_by_id
+        self._open_calls_msg_len = fresh._open_calls_msg_len
         if _unanswered(self.messages):
             self.repair()
 
@@ -674,6 +703,7 @@ class Session:
             bumped = True
         self._sync_prefix_replace(new_messages, force_bump=bumped)
         self.messages = new_messages
+        self._rebuild_open_calls()
         self._request_unfinished = False
         self._pending_user_shell.clear()
 
@@ -699,6 +729,8 @@ class Session:
                 changed = True
         if changed:
             self.prefix_epoch += 1
+        if self._open_calls_msg_len != len(self.messages):
+            self._rebuild_open_calls()
 
     def _apply_append_user_note(self, rec: dict[str, object]) -> None:
         text = rec.get("text")
@@ -715,8 +747,14 @@ class Session:
                 if idx < len(self._sanitized_src):
                     self._sanitized_src[idx] = merged
             self.prefix_epoch += 1
+            if self._open_calls_msg_len != len(self.messages):
+                self._rebuild_open_calls()
         else:
             self.messages.append({"role": "user", "content": text})
+            if self._open_calls_msg_len == len(self.messages) - 1:
+                self._open_calls_msg_len += 1
+            else:
+                self._rebuild_open_calls()
         self._request_unfinished = True
 
     def _apply_misc(self, kind: object, rec: dict[str, object]) -> None:
@@ -739,23 +777,44 @@ class Session:
         elif kind == "tool_started":
             self._read_only[str(rec.get("tool_call_id"))] = bool(rec.get("read_only"))
         elif kind == "turn_cancelled":
-            self._cancelled.update(tc_id for tc_id, _ in _unanswered(self.messages))
+            if self._open_calls_msg_len != len(self.messages):
+                self._rebuild_open_calls()
+            self._cancelled.update(c[0] for c in self._open_calls if c is not None)
         elif kind == "checkpoint":
             self._checkpoints.append({k: v for k, v in rec.items() if k != "kind"})
         elif kind in LIFECYCLE_KINDS:
             self._apply_lifecycle(str(kind), rec)
 
+    def _track_message_calls(self, msg: dict[str, object]) -> None:
+        if self._open_calls_msg_len != len(self.messages) - 1:
+            self._rebuild_open_calls()
+            return
+        _apply_open_call_msg(msg, self._open_calls, self._open_by_id)
+        self._open_calls_msg_len += 1
+
+    def _rebuild_open_calls(self) -> None:
+        open_calls: list[tuple[str, str] | None] = []
+        by_id: dict[str, list[int]] = {}
+        for m in self.messages:
+            _apply_open_call_msg(m, open_calls, by_id)
+        self._open_calls = open_calls
+        self._open_by_id = by_id
+        self._open_calls_msg_len = len(self.messages)
+
     def _apply(self, rec: dict[str, Any]) -> None:
         kind = rec.get("kind")
         if kind == "message" and isinstance(rec.get("message"), dict):
-            self.messages.append(rec["message"])
+            msg = rec["message"]
+            self.messages.append(msg)
+            self._track_message_calls(msg)
             self._request_unfinished = True
-            if rec["message"].get("role") == "tool":
-                self._forget_call(str(rec["message"].get("tool_call_id")))
+            if msg.get("role") == "tool":
+                self._forget_call(str(msg.get("tool_call_id")))
         elif kind == "compact":
             new_messages = list(rec.get("messages") or [])
             self._sync_prefix_replace(new_messages)
             self.messages = new_messages
+            self._rebuild_open_calls()
             if not self.messages:
                 self._pending_user_shell.clear()
         elif kind == "rewind":
@@ -902,7 +961,12 @@ class Session:
         self._wait_bg_fsync(timeout=min(1.0, max(0.0, timeout)))
 
     def _enqueue_or_commit(self, rec: dict[str, object]) -> None:
-        if self.persist and _has_running_loop() and not _is_session_lock_held(self.path):
+        if (
+            self.persist
+            and self._folder_made is not None
+            and _has_running_loop()
+            and not _is_session_lock_held(self.path)
+        ):
             enqueued = False
             with self._io_lock:
                 pending = list(self._pending_disk)
@@ -985,10 +1049,15 @@ class Session:
             return False
 
     def _flush_pending_locked(self, *, force_sync: bool = False) -> None:
-        while self.persist and self._pending_disk:
-            if not self._write_record_locked(self._pending_disk[0], force_sync=force_sync):
+        drained = 0
+        pending = self._pending_disk
+        total = len(pending)
+        while self.persist and drained < total:
+            if not self._write_record_locked(pending[drained], force_sync=force_sync):
                 break
-            del self._pending_disk[0]
+            drained += 1
+        if drained:
+            del pending[:drained]
 
     def flush_pending_disk(self) -> None:
         if not self.persist:
@@ -1116,7 +1185,7 @@ class Session:
             self.trace_enabled = True
             return self._trace
         self.trace_enabled = True
-        self._trace = cast("Trace | None", trace_for_session(self))
+        self._trace = trace_for_session(self)
         return self._trace
 
     def disable_trace(self) -> None:

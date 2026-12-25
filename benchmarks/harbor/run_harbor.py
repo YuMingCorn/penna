@@ -42,6 +42,17 @@ _LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "0.0.0.0"})
 _BUNDLE_MANIFEST = "bundle_manifest.json"
 _BUNDLE_FORMAT = "penna-harbor-bundle-v1"
 
+HARBOR_PRESETS: dict[str, str] = {
+    "terminal-bench-2": "terminal-bench@2.0",
+    "swebench-lite": "swebench-lite",
+    "swebench-verified": "swebench-verified",
+}
+HARBOR_PROFILE_TASKS: dict[str, int | None] = {
+    "smoke": 3,
+    "quick": 15,
+    "full": None,
+}
+
 
 @dataclass(frozen=True)
 class EndpointPlan:
@@ -487,7 +498,9 @@ def build_run_config(args: argparse.Namespace) -> HarborRunConfig:
     if args.concurrency < 1:
         raise ValueError(f"--concurrency must be >= 1 (got {args.concurrency})")
 
-    dataset_name, dataset_version = parse_dataset_spec(args.dataset)
+    preset = str(getattr(args, "preset", "") or "").strip().lower()
+    raw_dataset = HARBOR_PRESETS[preset] if preset in HARBOR_PRESETS else args.dataset
+    dataset_name, dataset_version = parse_dataset_spec(raw_dataset)
     harbor_model = normalize_harbor_model(args.model)
     endpoint = resolve_endpoint_plan(
         args.base_url,
@@ -500,12 +513,15 @@ def build_run_config(args: argparse.Namespace) -> HarborRunConfig:
         if not agents:
             raise ValueError("--agents must name at least one agent")
     else:
-        agents = ("penna", "terminus-2") if args.stage == 1 else ("penna",)
+        agents = ("penna", "terminus-2") if args.stage == 1 and not preset.startswith("swebench") else ("penna",)
 
+    profile = str(getattr(args, "profile", "") or "").strip().lower()
     if args.n_tasks is not None:
         if args.n_tasks < 0:
             raise ValueError("--n-tasks must be >= 0 (0 means all tasks)")
         n_tasks: int | None = args.n_tasks if args.n_tasks > 0 else None
+    elif profile in HARBOR_PROFILE_TASKS:
+        n_tasks = HARBOR_PROFILE_TASKS[profile]
     else:
         n_tasks = 15 if args.stage == 1 else None
 
@@ -543,6 +559,18 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--agents",
         default="",
         help="Comma-separated agent list override (default: penna,terminus-2 for Stage 1; penna for Stage 2).",
+    )
+    parser.add_argument(
+        "--preset",
+        choices=tuple(sorted(HARBOR_PRESETS)),
+        default="",
+        help="Named Docker benchmark preset: terminal-bench-2, swebench-lite, or swebench-verified.",
+    )
+    parser.add_argument(
+        "--profile",
+        choices=("smoke", "quick", "full"),
+        default="",
+        help="Resource-tiered Docker slice: smoke (3 tasks, ~3-5 GB), quick (15 tasks), or full (all tasks).",
     )
     parser.add_argument(
         "--dataset",

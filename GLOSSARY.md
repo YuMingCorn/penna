@@ -49,8 +49,8 @@ A child agent spawned by a parent agent with an isolated context window and tool
 _Avoid_: Shell job, helper thread
 
 **Foreground Subagent**:
-A **Subagent** that pauses the parent's tool call until it finishes or is promoted into a **Background Subagent**.
-_Avoid_: Blocking-only subagent, synchronous shell job
+A **Subagent** explicitly opted into synchronous execution that pauses the parent's tool call until it finishes, with no mid-run promotion to background.
+_Avoid_: Default subagent mode, synchronous shell job
 
 **Background Subagent**:
 A **Subagent** that runs outside the main conversation turn while the user and parent continue working. It submits approval requests to the **Permission Queue** and delivers its result when finished.
@@ -147,7 +147,7 @@ A hot-reloadable concurrency quota pool that dynamically resizes active executio
 _Avoid_: Static startup semaphore, stale slot snapshot
 
 **Blocked Reason**:
-A structured scheduling state surfaced on queued **Background Activity** entries explaining why execution has not started, distinguishing concurrency slot exhaustion, shared-workspace serialization, and queue ordering.
+A structured scheduling state surfaced on queued **Background Activity** entries explaining why execution has not started, distinguishing concurrency slot exhaustion from shared-workspace serialization.
 _Avoid_: Generic pending state, silent stall
 
 **Single Coalesced Render Tick**:

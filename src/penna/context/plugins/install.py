@@ -22,13 +22,13 @@ from penna.context.plugins.marketplace import (
 from penna.context.plugins.models import (
     PluginInstallError,
     PluginPack,
-    is_link,
     remove_path,
     replace_pack_tree,
     resolve_contained,
     valid_plugin_prefix,
 )
 from penna.utils.file_lock import file_lock
+from penna.utils.path_safety import is_link
 from penna.utils.temp_files import sibling_temp
 
 

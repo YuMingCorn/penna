@@ -1,77 +1,79 @@
+"""Compaction configuration, token estimation, summarization, tail selection, and recovery header assembly."""
+
 from __future__ import annotations
 
 import hashlib
 import html
-import itertools
 import json
 import math
-import os
-import posixpath
 import re
-import stat
-import subprocess
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from itertools import islice
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 from penna.config.defaults import float_constant, int_constant
-from penna.utils import events as ev
-from penna.utils.documents import (
-    BINARY_DOCUMENTS,
-    MAX_TEXT_FILE_BYTES,
-    decode_text,
-    document_suffix,
-    looks_binary,
+from penna.context.compact_clearing import (
+    CLEARED,
+    EXTERNALIZABLE_INPUT_TOOLS,
+    IMAGE_OMITTED_MARKER,
+    KEPT_TOOLS,
+    KNOWN_STR_QUARTERS,
+    OVERSIZED_TOOL_INPUT_CHARS,
+    POINTER_END,
+    POINTER_HEAD,
+    READ_CLEARED_NOTE,
+    OccurrencePathResolver,
+    bounded_digest,
+    clear_old_tool_outputs,
+    cleared_placeholder,
+    content_text,
+    context_pointer,
+    estimate_text,
+    externalize_tool_call_inputs,
+    image_count,
+    is_cleared,
+    is_dedup_stub_result,
+    is_image_part,
+    is_permission_denial_result,
+    read_cleared_placeholder,
+    read_row_bounds,
+    resolve_path,
+    result_calls,
+    result_names,
+    str_json_body_quarters,
+    text_quarters,
+    tool_args,
+    tool_call_list,
+    tool_occurrences,
+    unread_results,
+    without_images,
 )
+from penna.context.rehydration import (
+    RECOVERY_HEADER_END,
+    RehydratedFile,
+    RehydrationResult,
+    compute_rehydration_budget,
+    extract_modified_files,
+    extract_modified_files_from_calls,
+    extract_tail_file_paths,
+    normalize_modified_path,
+    rehydrate_modified_files,
+    render_rehydrated_files,
+)
+from penna.utils import events as ev
 from penna.utils.json_text import loads_untrusted
-from penna.utils.path_safety import is_secret_env_name, validate_path_input
-from penna.utils.redact import redact_secrets
 from penna.utils.stream_flags import without_runaway_cap
 
 if TYPE_CHECKING:
     from penna.model.client import ModelClient
 
-CLEARED = "[舊的工具輸出已清除以節省上下文；需要的話請重新執行工具取得]"
-_CLEARED_HEAD = "[舊的工具輸出已清除以節省上下文"
-_POINTER_HEAD = "<context-pointer"
-_POINTER_END = "</context-pointer>"
-
-
-def context_pointer(
-    path: str,
-    *,
-    kind: str = "tool_output",
-    lines: str = "",
-    bytes_count: int = 0,
-    messages: str = "",
-    preview: str = "",
-) -> str:
-    """Unified structured Context Pointer retrievable via Read(offset, limit) or Grep."""
-    attrs: list[str] = []
-    if path:
-        attrs.append(f'path="{path}"')
-    attrs.append(f'kind="{kind}"')
-    if lines:
-        attrs.append(f'lines="{lines}"')
-    if bytes_count > 0:
-        attrs.append(f'bytes="{bytes_count}"')
-    if messages:
-        attrs.append(f'messages="{messages}"')
-    hint = "Use Read(offset, limit) or Grep on path to inspect." if path else "Original content omitted from context."
-    body = f"{preview}\n{hint}" if preview else hint
-    return f"<context-pointer {' '.join(attrs)}>\n{body}\n</context-pointer>"
-
-
-def cleared_placeholder(path: str = "", *, lines: str = "", bytes_count: int = 0) -> str:
-    if not path:
-        return CLEARED
-    return context_pointer(path, kind="tool_output", lines=lines, bytes_count=bytes_count)
-
-
-def is_cleared(content: str | list[Any] | None) -> bool:
-    return isinstance(content, str) and (content.startswith(_CLEARED_HEAD) or content.startswith(_POINTER_HEAD))
+# Retained for equivalence tests comparing helpers against reference implementations.
+_READ_ROW = re.compile(r"^ *(\d+)\t(.*)$", re.M)
+_bounded_digest = bounded_digest
+_read_row_bounds = read_row_bounds
+_str_json_body_quarters = str_json_body_quarters
 
 FOCUS_HINT_SLOT = "{{OPTIONAL_FOCUS_HINT}}"
 SUMMARY_PROMPT = """## Context Compaction
@@ -100,7 +102,6 @@ Do NOT execute tools or answer the user — output ONLY the structured summary b
 COMPACTION_STRATEGIES = ("sync", "precompute")   # the synchronous strategy is the default; precompute is opt-in
 ALL_USER_MESSAGES_TAG = "all-user-messages"   # section 6 sits inside this tag in the Summary, so code can find it again
 USER_MESSAGE_TAG = "user-message"             # one user message inside section 6
-RECOVERY_HEADER_END = "<end-of-recovery-header/>"   # last line of a Recovery Header; text after it in a message is the user's
 
 
 @dataclass(frozen=True)
@@ -366,123 +367,8 @@ class CompactionConfig:
                        clear_at_least=fresh.clear_at_least, precompute_at=fresh.precompute_at)
 
 
-_DIGITS = b"0123456789"
-_NON_DIGITS = bytes(i for i in range(256) if i not in _DIGITS)
-_JSON_ESCAPED_BYTES = b'"\\\b\f\n\r\t'
-_DIGITS_AND_JSON_ESCAPED = _DIGITS + _JSON_ESCAPED_BYTES
-_NON_SPECIAL_BYTES = bytes(i for i in range(256) if i not in _DIGITS_AND_JSON_ESCAPED)
-_ESTIMATE_CHUNK = 16_384
-_KNOWN_STR_QUARTERS: dict[str, int] = {
-    "": 0,
-    "role": 4,
-    "content": 7,
-    "user": 4,
-    "assistant": 9,
-    "tool": 4,
-    "system": 6,
-    "function": 8,
-    "tool_calls": 10,
-    "id": 2,
-    "type": 4,
-    "name": 4,
-    "arguments": 9,
-    "tool_call_id": 12,
-}
-
-
-def text_quarters(text: str) -> int:
-    """Return exact quarter-tokens for `text` (additive across concatenated strings)."""
-    n = len(text)
-    if n == 0:
-        return 0
-    if text.isascii():
-        return n + 3 * len(text.encode("ascii").translate(None, _NON_DIGITS))
-    if n <= _ESTIMATE_CHUNK:
-        ascii_bytes = text.encode("ascii", "ignore")
-        ascii_len = len(ascii_bytes)
-        digits = len(ascii_bytes.translate(None, _NON_DIGITS))
-        return ascii_len + 3 * digits + 4 * (n - ascii_len)
-    ascii_len = 0
-    digits = 0
-    for i in range(0, n, _ESTIMATE_CHUNK):
-        ascii_bytes = text[i : i + _ESTIMATE_CHUNK].encode("ascii", "ignore")
-        ascii_len += len(ascii_bytes)
-        digits += len(ascii_bytes.translate(None, _NON_DIGITS))
-    return ascii_len + 3 * digits + 4 * (n - ascii_len)
-
-
-def _str_json_body_quarters(text: str) -> int:
-    """Exact quarter-tokens for the body of json.dumps(text, ensure_ascii=False) after \\u00xx -> '?'."""
-    known = _KNOWN_STR_QUARTERS.get(text)
-    if known is not None:
-        return known
-    n = len(text)
-    if text.isascii():
-        special = text.encode("ascii").translate(None, _NON_SPECIAL_BYTES)
-        if special:
-            slen = len(special)
-            digits = len(special.translate(None, _NON_DIGITS))
-            return n + 3 * digits + (slen - digits)
-        return n
-    if n <= _ESTIMATE_CHUNK:
-        ascii_bytes = text.encode("ascii", "ignore")
-        ascii_len = len(ascii_bytes)
-        special = ascii_bytes.translate(None, _NON_SPECIAL_BYTES)
-        if special:
-            slen = len(special)
-            digits = len(special.translate(None, _NON_DIGITS))
-            return n + 3 * (digits + (n - ascii_len)) + (slen - digits)
-        return n + 3 * (n - ascii_len)
-    ascii_len = 0
-    digits = 0
-    escaped = 0
-    for i in range(0, n, _ESTIMATE_CHUNK):
-        ascii_bytes = text[i : i + _ESTIMATE_CHUNK].encode("ascii", "ignore")
-        ascii_len += len(ascii_bytes)
-        special = ascii_bytes.translate(None, _NON_SPECIAL_BYTES)
-        if special:
-            slen = len(special)
-            sd = len(special.translate(None, _NON_DIGITS))
-            digits += sd
-            escaped += slen - sd
-    return n + 3 * (digits + (n - ascii_len)) + escaped
-
-
-def estimate_text(text: str) -> int:
-    """ASCII 數字每個 1 token、其他 ASCII 每 4 字元 1 token、非 ASCII 每字元 1 token。
-    數字在 BPE 裡幾乎一個數字一個 token（本機 trace 量測：數字密集文字低估約 1.9 倍），沒有 tokenizer 會把一個數字切成多於 1 token。"""
-    return text_quarters(text) // 4
-
-
 def estimate_tokens(messages: list[dict[str, Any]]) -> int:
     return sum(_estimate_message(m) for m in messages)
-
-
-IMAGE_OMITTED_MARKER = "[image omitted from earlier turn]"
-
-
-def _is_image_part(part: Any) -> bool:
-    return isinstance(part, dict) and part.get("type") == "image_url"
-
-
-def image_count(content: Any) -> int:
-    return sum(1 for p in content if _is_image_part(p)) if isinstance(content, list) else 0
-
-
-def without_images(content: Any) -> Any:
-    """含圖片的 list content 換成純文字：文字段落照順序接起來，每張圖留一行 IMAGE_OMITTED_MARKER。
-    沒有圖片的內容原樣回傳。結果是 str，session WAL 的 clear_outputs 才能重播。"""
-    n = image_count(content)
-    return _with_image_markers(_list_text(content), n) if n else content
-
-
-def _list_text(content: list[Any]) -> str:
-    return "\n".join(t for t in (str(p.get("text") or "") for p in content
-                                 if isinstance(p, dict) and p.get("type") == "text") if t)
-
-
-def _with_image_markers(text: str, images: int) -> str:
-    return "\n".join(([text] if text else []) + [IMAGE_OMITTED_MARKER] * images)
 
 
 _JSON_CONTROL_ESCAPE_RX = re.compile(r"(?<!\\)((?:\\\\)*)\\u00[0-9a-fA-F]{2}")
@@ -499,8 +385,8 @@ def _json_quarters(payload: Any) -> int:
     """Exact quarter-tokens of json.dumps(payload, ensure_ascii=False) after \\u00xx -> '?' without materializing JSON."""
     t = type(payload)
     if t is str:
-        known = _KNOWN_STR_QUARTERS.get(payload)
-        return 2 + (known if known is not None else _str_json_body_quarters(payload))
+        known = KNOWN_STR_QUARTERS.get(payload)
+        return 2 + (known if known is not None else str_json_body_quarters(payload))
     if t is dict:
         n = len(payload)
         if n == 0:
@@ -509,8 +395,8 @@ def _json_quarters(payload: Any) -> int:
         for k, v in payload.items():
             if type(k) is not str:
                 return _json_quarters_fallback(payload)
-            known = _KNOWN_STR_QUARTERS.get(k)
-            total += 2 + (known if known is not None else _str_json_body_quarters(k)) + _json_quarters(v)
+            known = KNOWN_STR_QUARTERS.get(k)
+            total += 2 + (known if known is not None else str_json_body_quarters(k)) + _json_quarters(v)
         return total
     if t is list or t is tuple:
         n = len(payload)
@@ -538,7 +424,7 @@ def _estimate_message(message: dict[str, Any]) -> int:
     content = message.get("content")
     n = image_count(content)
     if n and isinstance(content, list):
-        rest = [p for p in content if not _is_image_part(p)]
+        rest = [p for p in content if not is_image_part(p)]
         return _estimate_json({**message, "content": rest}) + 4 + n * int_constant("COMPACT_IMAGE_TOKEN_ESTIMATE")
     return _estimate_json(message) + 4
 
@@ -547,7 +433,7 @@ def _msg_quarters_and_cost(message: dict[str, object]) -> tuple[int | None, int]
     content = message.get("content")
     n = image_count(content)
     if n and isinstance(content, list):
-        rest = [p for p in content if not _is_image_part(p)]
+        rest = [p for p in content if not is_image_part(p)]
         return None, _estimate_json({**message, "content": rest}) + 4 + n * int_constant("COMPACT_IMAGE_TOKEN_ESTIMATE")
     q = _json_quarters(message)
     if type(message) is dict and type(content) is str:
@@ -570,6 +456,14 @@ class MessageTokenMemo:
     def clear(self) -> None:
         self._entries.clear()
 
+    def estimate_one(self, message: dict[str, object]) -> int:
+        entries = self._entries
+        key = id(message)
+        entry = entries.get(key)
+        if entry is None or entry[0] is not message or entry[1] != len(message) or entry[2] is not message.get("content"):
+            entry = entries[key] = (message, len(message), message.get("content"), self._estimate(message))
+        return entry[3]
+
     def total(self, messages: list[dict[str, Any]], start: int = 0) -> int:
         entries = self._entries
         total = 0
@@ -590,190 +484,7 @@ class MessageTokenMemo:
         self._entries = {key: entry for key, entry in self._entries.items() if key in live}
 
 
-KEPT_TOOLS = ("Skill", "AskUser")
-
-
-def _result_names(messages: list[dict[str, Any]]) -> dict[int, str]:
-    """每則工具結果訊息（索引）-> 發出它的工具名稱：往前找最近一則帶同一個 id 的 assistant tool_calls。
-    工具結果自己不帶名稱；本機模型常重用 call id（每輪都是 call_0），所以要依序解析，不能用一張全域的 id 對照表。"""
-    bound: dict[str, str] = {}
-    out: dict[int, str] = {}
-    for i, m in enumerate(messages):
-        if m.get("role") == "assistant":
-            for tc in m.get("tool_calls") or []:
-                bound[str(tc.get("id") or "")] = str((tc.get("function") or {}).get("name") or "")
-        elif m.get("role") == "tool":
-            out[i] = bound.get(str(m.get("tool_call_id") or ""), "")
-    return out
-
-
-_READ_ROW = re.compile(r"^ *(\d+)\t(.*)$", re.M)
-_READ_ROW_LINE = re.compile(r"^ *(\d+)\t")
-_NON_WS_RUN = re.compile(r"\S+")
-READ_CLEARED_NOTE = ("已讀過並清除以節省上下文；請直接依既有資訊繼續，僅在確實需要特定片段時用 Grep 或小範圍 Read(offset/limit) 查詢，"
-                     "勿重複整檔重讀")
-
-
-def _bounded_digest(text: str, limit: int = 100) -> str:
-    """Return the exact same string as ' '.join(text.split())[:limit] without splitting huge inputs."""
-    if limit <= 0 or not text:
-        return ""
-    if len(text) <= limit * 4:
-        return " ".join(text.split())[:limit]
-    parts: list[str] = []
-    used = 0
-    for m in _NON_WS_RUN.finditer(text):
-        tok = m.group()
-        if used:
-            parts.append(" ")
-            used += 1
-            if used >= limit:
-                break
-        room = limit - used
-        if len(tok) >= room:
-            parts.append(tok[:room])
-            break
-        parts.append(tok)
-        used += len(tok)
-    return "".join(parts)
-
-
-def _read_row_bounds(content: str, *, need_first_text: bool = False) -> tuple[str, str, str] | None:
-    """Return (first_lineno, last_lineno, first_nonempty_text) matching _READ_ROW without findall()."""
-    first_num = ""
-    first_text = ""
-    first_pos = 0
-    n = len(content)
-    pos = 0
-    while pos < n:
-        nl = content.find("\n", pos)
-        line = content[pos:] if nl == -1 else content[pos:nl]
-        m = _READ_ROW_LINE.match(line)
-        if m is not None:
-            if not first_num:
-                first_num = m.group(1)
-                first_pos = pos
-            if not need_first_text:
-                break
-            rest = line[m.end():]
-            if rest.strip():
-                first_text = rest
-                break
-        if nl == -1:
-            break
-        pos = nl + 1
-    if not first_num:
-        return None
-    last_num = first_num
-    end = n
-    while end > first_pos:
-        nl = content.rfind("\n", first_pos, end)
-        start = first_pos if nl == -1 else nl + 1
-        m = _READ_ROW_LINE.match(content[start:end])
-        if m is not None:
-            last_num = m.group(1)
-            break
-        if nl == -1:
-            break
-        end = nl
-    return first_num, last_num, first_text
-
-
-def _result_calls(messages: list[dict[str, Any]], *, include_all_args: bool = False) -> dict[int, tuple[str, dict[str, Any]]]:
-    """同 _result_names，但連參數一起：工具結果訊息索引 -> (工具名稱, 呼叫參數)。"""
-    bound: dict[str, tuple[str, Any]] = {}
-    out: dict[int, tuple[str, dict[str, Any]]] = {}
-    for i, m in enumerate(messages):
-        if m.get("role") == "assistant":
-            for tc in m.get("tool_calls") or []:
-                fn = tc.get("function") or {}
-                bound[str(tc.get("id") or "")] = (str(fn.get("name") or ""), fn.get("arguments"))
-        elif m.get("role") == "tool":
-            name, raw = bound.get(str(m.get("tool_call_id") or ""), ("", None))
-            out[i] = (name, _tool_args(raw) if (include_all_args or name == "Read") else {})
-    return out
-
-
-def read_cleared_placeholder(
-    args: dict[str, Any],
-    content: str,
-    brief: bool = False,
-) -> str:
-    """清掉的 Read 輸出：回傳指向原始檔案的結構化 <context-pointer>（不指向 traces/），保留行號範圍與精簡摘錄。"""
-    limit = int_constant("COMPACT_READ_DIGEST_CHARS")
-    bounds = _read_row_bounds(content, need_first_text=not brief)
-    file_path = str(args.get("file_path") or "?")
-    if bounds is not None:
-        first_num, last_num, first_raw = bounds
-        span_nums = f"{first_num}-{last_num}"
-        span = f"lines {span_nums}"
-        first = _bounded_digest(first_raw, limit) if (not brief and first_raw) else ""
-    else:
-        span_nums = ""
-        span = f"offset={args.get('offset') or 1} limit={args.get('limit') or 'default'}"
-        first = _bounded_digest(content, limit) if not brief else ""
-    digest = f"{file_path} {span}"
-    if not brief:
-        room = limit - len(digest) - 3
-        if room > 10 and first:
-            digest += f"：{first[:room]}"
-    if file_path and file_path != "?":
-        byte_len = len(content.encode("utf-8", errors="replace"))
-        return context_pointer(
-            file_path,
-            kind="file_read",
-            lines=span_nums,
-            bytes_count=byte_len,
-            preview="" if brief else digest[:limit],
-        )
-    if brief:
-        return f"{_CLEARED_HEAD}；已讀過 {digest[:limit]}]"
-    return f"{_CLEARED_HEAD}；{digest[:limit]}；{READ_CLEARED_NOTE}]"
-
-
-def _unread_results(messages: list[dict[str, Any]]) -> list[int]:
-    """模型要求過、還沒讀到的那一批：最後一則 assistant 之後的所有工具結果。沒有 assistant 就沒有要求過的結果。"""
-    last = max((i for i, m in enumerate(messages) if m.get("role") == "assistant"), default=len(messages))
-    return [i for i in range(last + 1, len(messages)) if messages[i].get("role") == "tool"]
-
-
-def _tool_occurrences(messages: list[dict[str, Any]]) -> dict[int, int]:
-    """Map each tool message index to the 0-based occurrence count of its tool_call_id."""
-    counts: dict[str, int] = {}
-    out: dict[int, int] = {}
-    for i, m in enumerate(messages):
-        if m.get("role") == "tool":
-            cid = str(m.get("tool_call_id") or "")
-            occ = counts.get(cid, 0)
-            counts[cid] = occ + 1
-            out[i] = occ
-    return out
-
-
-def _resolve_path(path_for: Callable[..., str] | None, call_id: str, occurrence: int) -> str:
-    if path_for is None or not call_id:
-        return ""
-    if getattr(path_for, "_supports_occurrence", False):
-        return path_for(call_id, occurrence)
-    return path_for(call_id)
-
-
-OVERSIZED_TOOL_INPUT_CHARS = 4_096
-EXTERNALIZABLE_INPUT_TOOLS = frozenset({"Write", "Edit", "MultiEdit", "Bash"})
 MAX_TAIL_TOOL_ROUNDS = 6
-_SAFE_SPILL_NAME = re.compile(r"[^A-Za-z0-9_.-]+")
-_TOOL_ERROR_PREFIXES = (
-    "error:",
-    "error(",
-    "error ",
-    "permission denied",
-    "invalid arguments",
-    "json parse error",
-    "parse error",
-    "jsondecodeerror",
-    "failed:",
-)
-_DEDUP_STUB_PREFIX = "[already in context:"
 _SUMMARY_CONTROL_TAG_RX = re.compile(r"</?\s*(?:conversation-summary|end-of-recovery-header)\s*/?>", re.IGNORECASE)
 
 
@@ -783,262 +494,6 @@ def sanitize_summary_tags(text: str) -> str:
         return text
     cleaned = _SUMMARY_CONTROL_TAG_RX.sub("", text)
     return re.sub(r"\n{3,}", "\n\n", cleaned).strip()
-
-
-def _is_tool_error_result(content: Any) -> bool:
-    text = content_text(content).lstrip()
-    if not text:
-        return False
-    low = text.lower()
-    return low.startswith(_TOOL_ERROR_PREFIXES)
-
-
-def _is_permission_denial_result(content: Any) -> bool:
-    low = content_text(content).lstrip().lower()
-    return low.startswith("permission denied") or low.startswith("error: [denied_repeat]")
-
-
-def _is_dedup_stub_result(content: Any) -> bool:
-    return content_text(content).lstrip().startswith(_DEDUP_STUB_PREFIX)
-
-
-def _is_valid_json_object(raw: str) -> bool:
-    try:
-        parsed = loads_untrusted(raw)
-    except ValueError:
-        return False
-    return isinstance(parsed, dict)
-
-
-def _pair_tool_calls(messages: Sequence[dict[str, Any]]) -> dict[tuple[int, int], int]:
-    """Map (assistant_msg_index, tool_call_index) -> matching tool_result_index sequentially."""
-    pairs: dict[tuple[int, int], int] = {}
-    open_calls: dict[str, list[tuple[int, int]]] = {}
-    for i, m in enumerate(messages):
-        role = m.get("role")
-        if role == "assistant":
-            for j, tc in enumerate(m.get("tool_calls") or ()):
-                cid = str(tc.get("id") or "")
-                open_calls.setdefault(cid, []).append((i, j))
-        elif role == "tool":
-            cid = str(m.get("tool_call_id") or "")
-            queue = open_calls.get(cid)
-            if queue:
-                pairs[queue.pop(0)] = i
-    return pairs
-
-
-def _display_spill_path(path: Path, workdir: Path | None) -> str:
-    if workdir is not None:
-        try:
-            rel = path.resolve().relative_to(workdir.resolve())
-            return rel.as_posix()
-        except (OSError, ValueError):
-            pass
-    return path.as_posix()
-
-
-def _spill_tool_input(
-    raw_args: str,
-    *,
-    call_id: str,
-    tool_name: str,
-    spill_dir: Path | None,
-    workdir: Path | None,
-) -> str:
-    if spill_dir is None:
-        return ""
-    digest = hashlib.sha256(raw_args.encode("utf-8", errors="replace")).hexdigest()[:12]
-    safe_tool = _SAFE_SPILL_NAME.sub("_", tool_name or "tool")[:32]
-    safe_id = _SAFE_SPILL_NAME.sub("_", call_id or "call")[:32]
-    target = spill_dir / f"tool_input-{safe_tool}-{safe_id}-{digest}.txt"
-    try:
-        spill_dir.mkdir(parents=True, exist_ok=True)
-        if not target.exists():
-            target.write_text(raw_args, encoding="utf-8", errors="replace")
-    except OSError:
-        return ""
-    return _display_spill_path(target, workdir)
-
-
-def _build_externalized_input_stub(
-    raw_args: str,
-    *,
-    tool_name: str,
-    reason: str,
-    spill_path: str,
-    session_path: str,
-) -> str:
-    byte_len = len(raw_args.encode("utf-8", errors="replace"))
-    preview = " ".join(raw_args[:240].split())[:200]
-    ptr_path = spill_path or session_path
-    ptr = context_pointer(
-        ptr_path,
-        kind="tool_input",
-        bytes_count=byte_len,
-        preview=f"{tool_name} args preview: {preview}" if preview else f"{tool_name} oversized args",
-    )
-    stub: dict[str, Any] = {
-        "_externalized": True,
-        "tool": tool_name,
-        "reason": reason,
-        "original_chars": len(raw_args),
-        "original_bytes": byte_len,
-        "context_pointer": ptr,
-    }
-    parsed = _tool_args(raw_args)
-    target_file = str(parsed.get("file_path") or parsed.get("path") or "").strip()
-    if target_file:
-        stub["file_path"] = target_file
-    return json.dumps(stub, ensure_ascii=False)
-
-
-def externalize_tool_call_inputs(
-    messages: Sequence[dict[str, Any]],
-    *,
-    max_chars: int = OVERSIZED_TOOL_INPUT_CHARS,
-    keep_recent_tool_results: int = 0,
-    old_input_tools: Collection[str] = EXTERNALIZABLE_INPUT_TOOLS,
-    spill_dir: Path | None = None,
-    workdir: Path | None = None,
-    session_path: str = "",
-    failed_only: bool = False,
-) -> tuple[list[dict[str, Any]], int]:
-    """Rewrite oversized failed/malformed or old Write/Edit/Bash assistant tool_calls arguments into valid JSON stubs
-    with a <context-pointer>, preserving exact assistant.tool_calls <-> tool pairing."""
-    out = list(messages)
-    if not out:
-        return out, 0
-    pairs = _pair_tool_calls(out)
-    tool_idx = [i for i, m in enumerate(out) if m.get("role") == "tool"]
-    kept = max(keep_recent_tool_results, len(_unread_results(out))) if keep_recent_tool_results > 0 else 0
-    protected_tools = set(tool_idx[-kept:]) if kept > 0 else set()
-    changed = 0
-
-    for i, msg in enumerate(out):
-        if msg.get("role") != "assistant":
-            continue
-        raw_calls = msg.get("tool_calls")
-        if not raw_calls:
-            continue
-        new_calls: list[dict[str, Any]] | None = None
-        for j, tc in enumerate(raw_calls):
-            fn = tc.get("function") or {}
-            raw_args = fn.get("arguments")
-            if not isinstance(raw_args, str) or len(raw_args) <= max_chars:
-                if new_calls is not None:
-                    new_calls.append(tc)
-                continue
-            existing = _tool_args(raw_args)
-            if existing.get("_externalized") is True:
-                if new_calls is not None:
-                    new_calls.append(tc)
-                continue
-            tool_name = str(fn.get("name") or "")
-            call_id = str(tc.get("id") or "")
-            res_idx = pairs.get((i, j))
-            res_content = out[res_idx].get("content") if res_idx is not None else None
-            is_failed = (res_content is not None and _is_tool_error_result(res_content)) or not _is_valid_json_object(raw_args)
-            is_old_write = (
-                not failed_only
-                and tool_name in old_input_tools
-                and res_idx is not None
-                and res_idx not in protected_tools
-            )
-            if not (is_failed or is_old_write):
-                if new_calls is not None:
-                    new_calls.append(tc)
-                continue
-            reason = "failed_oversized_input" if is_failed else "cleared_old_input"
-            spilled = _spill_tool_input(
-                raw_args,
-                call_id=call_id,
-                tool_name=tool_name,
-                spill_dir=spill_dir,
-                workdir=workdir,
-            )
-            stub = _build_externalized_input_stub(
-                raw_args,
-                tool_name=tool_name,
-                reason=reason,
-                spill_path=spilled,
-                session_path=session_path,
-            )
-            if len(stub) < len(raw_args) and estimate_text(stub) < estimate_text(raw_args):
-                if new_calls is None:
-                    new_calls = list(raw_calls[:j])
-                new_calls.append({**tc, "function": {**fn, "arguments": stub}})
-                changed += 1
-            elif new_calls is not None:
-                new_calls.append(tc)
-        if new_calls is not None:
-            out[i] = {**msg, "tool_calls": new_calls}
-    return out, changed
-
-
-def clear_old_tool_outputs(messages: list[dict[str, Any]], keep: int,
-                           path_for: Callable[..., str] | None = None,
-                           protect: tuple[str, ...] = KEPT_TOOLS,
-                           *,
-                           spill_dir: Path | None = None,
-                           workdir: Path | None = None,
-                           session_path: str = "",
-                           externalize_inputs: bool = True) -> list[str]:
-    tool_idx = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
-    occ_by_idx = _tool_occurrences(messages)
-    # 保留「最後 keep 筆」與「還沒讀的一批」兩者較大的那段；keep=0（溢位）是內容本來就放不進去，全清
-    kept = max(keep, len(_unread_results(messages))) if keep > 0 else 0
-    old = tool_idx[:-kept] if kept > 0 else tool_idx
-    calls = _result_calls(messages)
-    cleared: list[str] = []
-    for i in old:
-        content = messages[i].get("content") or ""
-        call_id = str(messages[i].get("tool_call_id") or "")
-        occ = occ_by_idx.get(i, 0)
-        name, args = calls.get(i, ("", {}))
-        images = image_count(content)
-        if images and isinstance(content, list):   # 舊結果裡的圖片一律拿掉（每張約 1k token）；文字也太長時再換成佔位字
-            if name in protect:
-                continue
-            text = _list_text(content)
-            if len(text) > int_constant("COMPACT_MIN_CLEAR_CONTENT_CHARS"):
-                placeholder = (read_cleared_placeholder(args, text, brief=True) if name == "Read"
-                               else cleared_placeholder(_resolve_path(path_for, call_id, occ)))
-                text = placeholder if len(placeholder) < len(text) else text
-            messages[i] = {**messages[i], "content": _with_image_markers(text, images)}
-            cleared.append(call_id)
-            continue
-        if not isinstance(content, str) or is_cleared(content) or len(content) <= int_constant("COMPACT_MIN_CLEAR_CONTENT_CHARS"):
-            continue
-        if name in protect:
-            continue
-        if name == "Read":
-            placeholder = read_cleared_placeholder(args, content)
-            if estimate_text(placeholder) >= estimate_text(content):   # 中文說明比短的 ASCII 輸出還貴：用短版
-                placeholder = read_cleared_placeholder(args, content, brief=True)
-        else:
-            path = _resolve_path(path_for, call_id, occ)
-            line_count = content.count("\n") + 1
-            placeholder = cleared_placeholder(path, lines=f"1-{line_count}", bytes_count=len(content.encode("utf-8", "replace")))
-        if len(placeholder) < len(content) and estimate_text(placeholder) < estimate_text(content):
-            messages[i] = {**messages[i], "content": placeholder}
-            cleared.append(call_id)
-    if externalize_inputs:
-        ext_msgs, ext_count = externalize_tool_call_inputs(
-            messages,
-            keep_recent_tool_results=keep,
-            spill_dir=spill_dir,
-            workdir=workdir,
-            session_path=session_path,
-        )
-        if ext_count > 0:
-            for idx, (old_m, new_m) in enumerate(zip(messages, ext_msgs)):
-                if new_m is not old_m:
-                    messages[idx] = new_m
-                    for old_tc, new_tc in zip(old_m.get("tool_calls") or (), new_m.get("tool_calls") or ()):
-                        if new_tc is not old_tc:
-                            cleared.append(str(new_tc.get("id") or ""))
-    return cleared
 
 
 def is_context_overflow(exc: BaseException) -> bool:
@@ -1190,16 +645,20 @@ def _turn_starts(messages: list[dict[str, Any]]) -> list[int]:
     return [i for i, m in enumerate(messages) if i > 0 and m.get("role") in ("user", "assistant")]
 
 
-def _suffix_tokens(messages: list[dict[str, Any]]) -> list[int]:
+def _suffix_tokens(messages: list[dict[str, Any]], *, memo: MessageTokenMemo | None = None) -> list[int]:
     suffix = [0] * (len(messages) + 1)
+    est = memo.estimate_one if memo is not None else _estimate_message
     for i in range(len(messages) - 1, -1, -1):
-        suffix[i] = suffix[i + 1] + _estimate_message(messages[i])
+        suffix[i] = suffix[i + 1] + est(messages[i])
     return suffix
 
 
-def _tool_round_count(messages: Sequence[dict[str, Any]], start: int) -> int:
-    return sum(1 for m in islice(messages, start, None)
-               if m.get("role") == "assistant" and m.get("tool_calls"))
+def _tool_round_suffix(messages: Sequence[dict[str, Any]]) -> list[int]:
+    suffix = [0] * (len(messages) + 1)
+    for i in range(len(messages) - 1, -1, -1):
+        m = messages[i]
+        suffix[i] = suffix[i + 1] + (1 if m.get("role") == "assistant" and m.get("tool_calls") else 0)
+    return suffix
 
 
 def select_recent_tail(
@@ -1208,15 +667,17 @@ def select_recent_tail(
     max_tokens: int = 0,
     *,
     max_tail_rounds: int = MAX_TAIL_TOOL_ROUNDS,
+    memo: MessageTokenMemo | None = None,
 ) -> list[dict[str, Any]]:
     if keep_turns <= 0 or not messages:
         return []
-    suffix = _suffix_tokens(messages) if max_tokens > 0 else None
+    suffix = _suffix_tokens(messages, memo=memo) if max_tokens > 0 else None
+    rounds_suffix = _tool_round_suffix(messages) if max_tail_rounds > 0 else None
 
     def fits(start: int) -> bool:
         if suffix is not None and suffix[start] > max_tokens:
             return False
-        if max_tail_rounds > 0 and _tool_round_count(messages, start) > max_tail_rounds:
+        if rounds_suffix is not None and rounds_suffix[start] > max_tail_rounds:
             return False
         return True
 
@@ -1233,7 +694,7 @@ def select_recent_tail(
     # 還沒讀的那一輪（最後一則 assistant 與它的結果）一定要在尾段裡：後面接的插話或背景通知不能讓尾段從它之後開始；
     # 這一輪自己就放不進預算時寧可超出預算，也不丟掉（一般壓縮已先用 fit_tool_results 縮過；溢位時沒有，那時只靠截短與清除）。
     last_assistant = max((i for i, m in enumerate(messages) if m.get("role") == "assistant"), default=None)
-    unread_round = last_assistant if _unread_results(messages) else None
+    unread_round = last_assistant if unread_results(messages) else None
     if unread_round is not None:
         candidates = [i for i in candidates if i <= unread_round]
     start = next((i for i in candidates if fits(i)), unread_round)
@@ -1244,7 +705,7 @@ def _denial_signature(tc: dict[str, Any], result_content: Any) -> tuple[str, str
     fn = tc.get("function") or {}
     name = str(fn.get("name") or "")
     raw_args = str(fn.get("arguments") or "")
-    parsed = _tool_args(raw_args)
+    parsed = tool_args(raw_args)
     canon_args = json.dumps(parsed, sort_keys=True, separators=(",", ":"), ensure_ascii=False) if parsed else raw_args.strip()
     first_line = (content_text(result_content).strip().splitlines() or [""])[0][:160].lower()
     return name, canon_args, first_line
@@ -1302,9 +763,9 @@ def strip_tail_noise(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         kept_tools: list[dict[str, Any]] = []
         for tc, tool_msg in zip(raw_calls, following):
             res = tool_msg.get("content")
-            if _is_dedup_stub_result(res):
+            if is_dedup_stub_result(res):
                 continue
-            if _is_permission_denial_result(res):
+            if is_permission_denial_result(res):
                 sig = _denial_signature(tc, res)
                 if sig in seen_denials:
                     continue
@@ -1327,7 +788,6 @@ def strip_tail_noise(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         i = end
 
     return _drop_dangling_stripped_assistants(kept_blocks)
-
 
 
 def _shorten_text(text: str, head: int | None = None, tail: int | None = None) -> str:
@@ -1400,22 +860,22 @@ def fit_tool_results(messages: list[dict[str, Any]], max_tokens: int,
         for idx, (old_m, new_m) in enumerate(zip(messages, ext_msgs)):
             if new_m is not old_m:
                 messages[idx] = new_m
-                for old_tc, new_tc in zip(old_m.get("tool_calls") or (), new_m.get("tool_calls") or ()):
+                for old_tc, new_tc in zip(tool_call_list(old_m.get("tool_calls")), tool_call_list(new_m.get("tool_calls"))):
                     if new_tc is not old_tc:
                         cid = str(new_tc.get("id") or "")
                         if cid and cid not in shortened:
                             shortened.append(cid)
 
-    unread = [i for i in _unread_results(messages)
+    unread = [i for i in unread_results(messages)
               if isinstance(messages[i].get("content"), str) or image_count(messages[i].get("content"))]
     if not unread:
         return shortened
-    occ_by_idx = _tool_occurrences(messages)
+    occ_by_idx = tool_occurrences(messages)
     start = max(i for i, m in enumerate(messages) if m.get("role") == "assistant")
     original = {i: str(without_images(messages[i]["content"])) for i in unread}
     weight = {i: len(original[i]) + image_count(messages[i]["content"]) * int_constant("COMPACT_IMAGE_TOKEN_ESTIMATE") * 4 for i in unread}
-    paths = {i: _resolve_path(path_for, str(messages[i].get("tool_call_id") or ""), occ_by_idx.get(i, 0)) for i in unread}
-    names = _result_names(messages)
+    paths = {i: resolve_path(path_for, str(messages[i].get("tool_call_id") or ""), occ_by_idx.get(i, 0)) for i in unread}
+    names = result_names(messages)
     ordered_unread = sorted(unread, key=lambda n: weight[n], reverse=True)
     tail_total = _shrink_unread_results(messages, ordered_unread, start, max_tokens, original, paths, names, shortened)
     if tail_total > max_tokens:
@@ -1430,7 +890,7 @@ def fit_tool_results(messages: list[dict[str, Any]], max_tokens: int,
             for offset, (old_m, new_m) in enumerate(zip(messages[start:], tail_ext)):
                 if new_m is not old_m:
                     messages[start + offset] = new_m
-                    for old_tc, new_tc in zip(old_m.get("tool_calls") or (), new_m.get("tool_calls") or ()):
+                    for old_tc, new_tc in zip(tool_call_list(old_m.get("tool_calls")), tool_call_list(new_m.get("tool_calls"))):
                         if new_tc is not old_tc:
                             cid = str(new_tc.get("id") or "")
                             if cid and cid not in shortened:
@@ -1525,7 +985,7 @@ def shrink_for_summary(messages: list[dict[str, Any]], max_tokens: int, *, sessi
     return [{"role": "user", "content": note}, *rest]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class KeptItem:
     kind: Literal["skill", "ask"]
     key: str
@@ -1560,14 +1020,6 @@ def _unesc(text: str) -> str:
     return _UNESC.sub(lambda m: f"<{m.group(1)}/{m.group(2)}>", text)
 
 
-def _tool_args(raw: str | dict[str, Any] | None) -> dict[str, Any]:
-    try:
-        data = loads_untrusted(raw) if isinstance(raw, str) else raw
-    except ValueError:
-        return {}
-    return data if isinstance(data, dict) else {}
-
-
 def collect_kept(messages: list[dict[str, Any]]) -> list[KeptItem]:
     calls: dict[str, tuple[str, dict[str, Any]]] = {}
     items: dict[str, KeptItem] = {}
@@ -1581,7 +1033,7 @@ def collect_kept(messages: list[dict[str, Any]]) -> list[KeptItem]:
         if role == "assistant":
             for tc in m.get("tool_calls") or []:
                 fn = tc.get("function") or {}
-                calls[str(tc.get("id") or "")] = (str(fn.get("name") or ""), _tool_args(fn.get("arguments")))
+                calls[str(tc.get("id") or "")] = (str(fn.get("name") or ""), tool_args(fn.get("arguments")))
         elif role == "tool" and isinstance(content, str):
             call_id = str(m.get("tool_call_id") or "")
             name, args = calls.get(call_id, ("", {}))
@@ -1689,523 +1141,6 @@ def kept_context(items: list[KeptItem], budget: int, path_for: Callable[[str], s
 
 _ERROR_KEYWORDS = ("error", "traceback", "exception", "failed")
 _TRUNCATION_BUDGETS = ((600, 300), (200, 120), (80, 60), (0, 0))
-_MUTATING_FILE_TOOLS = frozenset({"Write", "Edit", "MultiEdit", "DocumentWrite"})
-_STRUCTURED_STATE_RX = re.compile(r"<structured-state>\n?(.*?)\n?</structured-state>", re.S)
-_KEY_FILE_SUFFIXES = frozenset({".pem", ".key", ".p12", ".pfx"})
-_SSH_KEY_PREFIXES = ("id_rsa", "id_ed25519", "id_ecdsa", "id_dsa")
-_REHYDRATED_ESC = re.compile(r"<(\\*)/(rehydrated-files|rehydrated-file)>")
-_OUTLINE_LINE_RX = re.compile(
-    r"^(?:"
-    r"[ \t]{0,4}(?:async\s+)?def\s+\w+"
-    r"|[ \t]{0,4}class\s+\w+"
-    r"|(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s+\w+"
-    r"|(?:export\s+)?(?:const|let|var|type|interface|enum)\s+\w+"
-    r"|(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:fn|struct|enum|trait|impl|mod)\s+\w+"
-    r"|func\s+(?:\([^)]+\)\s+)?\w+"
-    r"|#{1,4}\s+\S"
-    r")"
-)
-_REHYDRATE_MAX_OUTLINE_LINES = 30
-_REHYDRATE_MAX_DIFF_CHARS = 400
-_REHYDRATE_GIT_TIMEOUT_S = 2.0
-
-
-def _norm_segment(name: str) -> str:
-    return name.split(":", 1)[0].rstrip(" .").lower()
-
-
-def normalize_modified_path(raw: str, workdir: Path | None = None) -> str:
-    """Normalize a tool file_path for deduplication (POSIX slashes, no leading './')."""
-    s = str(raw or "").strip()
-    if not s or s.lower() == "none":
-        return ""
-    if workdir is not None:
-        raw_p = Path(s)
-        if raw_p.is_absolute():
-            for base in (workdir, workdir.resolve()):
-                try:
-                    s = Path(os.path.normpath(s)).relative_to(Path(os.path.normpath(str(base)))).as_posix()
-                    break
-                except ValueError:
-                    continue
-    s = s.replace("\\", "/")
-    norm = posixpath.normpath(s)
-    if norm == ".":
-        return ""
-    return norm
-
-
-def _parse_prior_modified_files(messages: Sequence[Mapping[str, object]], workdir: Path | None = None) -> list[str]:
-    """Extract modified_files lists from prior compaction <structured-state> headers (most-recent-first)."""
-    prior: list[str] = []
-    for m in messages:
-        if m.get("role") != "user":
-            continue
-        text = content_text(m.get("content")).lstrip()
-        if not text.startswith(("<conversation-summary>", "<structured-state>")):
-            continue
-        if RECOVERY_HEADER_END in text:
-            text, _, _ = text.partition(RECOVERY_HEADER_END)
-        hit = _STRUCTURED_STATE_RX.search(text)
-        if hit is None:
-            continue
-        in_mod = False
-        for line in hit.group(1).splitlines():
-            stripped = line.strip()
-            if stripped == "modified_files:":
-                in_mod = True
-                continue
-            if in_mod:
-                if stripped.endswith(":") and not stripped.startswith("-"):
-                    break
-                if stripped.startswith("- "):
-                    entry = stripped[2:].strip()
-                    if entry and entry.lower() != "none":
-                        norm = normalize_modified_path(entry, workdir)
-                        if norm:
-                            prior.append(norm)
-    return prior
-
-
-def _extract_modified_files_from_calls(
-    messages: Sequence[Mapping[str, object]],
-    calls: Mapping[int, tuple[str, Mapping[str, object]]],
-    *,
-    extra: Iterable[str] = (),
-    workdir: Path | None = None,
-) -> list[str]:
-    ordered: dict[str, None] = {}
-
-    def touch(raw: str) -> None:
-        norm = normalize_modified_path(raw, workdir)
-        if norm:
-            ordered.pop(norm, None)
-            ordered[norm] = None
-
-    for item in reversed(list(extra)):
-        touch(item)
-
-    for i, m in enumerate(messages):
-        role = m.get("role")
-        if role == "user":
-            for prior_path in reversed(_parse_prior_modified_files([m], workdir)):
-                touch(prior_path)
-            continue
-        if role != "tool":
-            continue
-        content = content_text(m.get("content"))
-        if content.startswith("Error"):
-            continue
-        name, args = calls.get(i, ("", {}))
-        if name in _MUTATING_FILE_TOOLS:
-            target = str(args.get("file_path") or args.get("path") or "").strip()
-            if target:
-                touch(target)
-
-    return list(reversed(ordered))
-
-
-def extract_modified_files(
-    messages: Sequence[dict[str, Any]],
-    *,
-    extra: Iterable[str] = (),
-    workdir: Path | None = None,
-) -> list[str]:
-    """Return deduplicated normalized modified file paths ordered most-recently-modified first.
-
-    Carries forward modified_files from prior <structured-state> compaction headers.
-    """
-    msg_list = list(messages)
-    calls = _result_calls(msg_list, include_all_args=True)
-    return _extract_modified_files_from_calls(msg_list, calls, extra=extra, workdir=workdir)
-
-
-def extract_tail_file_paths(tail: Sequence[dict[str, Any]], *, workdir: Path | None = None) -> set[str]:
-    """Paths already read verbatim or modified inside recent_tail (used to dedup post-compaction rehydration)."""
-    if not tail:
-        return set()
-    msg_list = list(tail)
-    calls = _result_calls(msg_list, include_all_args=True)
-    answered_ids: set[str] = set()
-    paths: set[str] = set()
-    for i, m in enumerate(msg_list):
-        if m.get("role") != "tool":
-            continue
-        answered_ids.add(str(m.get("tool_call_id") or ""))
-        content = content_text(m.get("content"))
-        if content.startswith("Error"):
-            continue
-        name, args = calls.get(i, ("", {}))
-        if name in _MUTATING_FILE_TOOLS:
-            target = str(args.get("file_path") or args.get("path") or "").strip()
-            norm = normalize_modified_path(target, workdir)
-            if norm:
-                paths.add(norm)
-        elif name == "Read" and not is_cleared(content) and "[TRUNCATED:" not in content:
-            target = str(args.get("file_path") or args.get("path") or "").strip()
-            norm = normalize_modified_path(target, workdir)
-            if norm:
-                paths.add(norm)
-    for m in msg_list:
-        if m.get("role") != "assistant":
-            continue
-        for tc in m.get("tool_calls") or []:
-            cid = str(tc.get("id") or "")
-            if cid in answered_ids:
-                continue
-            fn = tc.get("function") or {}
-            if str(fn.get("name") or "") in _MUTATING_FILE_TOOLS:
-                args = _tool_args(fn.get("arguments"))
-                target = str(args.get("file_path") or args.get("path") or "").strip()
-                norm = normalize_modified_path(target, workdir)
-                if norm:
-                    paths.add(norm)
-    return paths
-
-
-@dataclass(frozen=True)
-class RehydratedFile:
-    path: str
-    mode: Literal["full", "diff", "outline_pointer"]
-    line_count: int
-    content: str
-    tokens: int
-
-
-@dataclass(frozen=True)
-class RehydrationResult:
-    files: tuple[RehydratedFile, ...]
-    total_tokens: int
-    skipped: tuple[str, ...]
-
-
-def compute_rehydration_budget(*, window: int, summarize_at: int, before_msgs: int, overflow: bool) -> int:
-    """Adaptive token budget for post-compaction file rehydration (0 on overflow or unknown window)."""
-    if overflow or window <= 0:
-        return 0
-    return max(0, min(int(window * 0.10), int(summarize_at * 0.10), int(before_msgs * 0.15)))
-
-
-def _is_sensitive_filename(name: str) -> bool:
-    if is_secret_env_name(name):
-        return True
-    norm = _norm_segment(name)
-    if not norm:
-        return False
-    suffix = Path(norm).suffix
-    if suffix in _KEY_FILE_SUFFIXES:
-        return True
-    if norm.startswith(_SSH_KEY_PREFIXES):
-        return True
-    if "credentials" in norm or "secret" in norm:
-        return True
-    return False
-
-
-def _is_sensitive_rehydration_path(candidate: Path, resolved: Path, rel_path: Path) -> bool:
-    if _is_sensitive_filename(candidate.name) or _is_sensitive_filename(resolved.name):
-        return True
-    rel_parts = [_norm_segment(p) for p in rel_path.parts]
-    if ".git" in rel_parts:
-        return True
-    if any(a == ".penna" and b == "settings.local.json" for a, b in itertools.pairwise(rel_parts)):
-        return True
-    cand_parts = [_norm_segment(p) for p in candidate.parts]
-    if any(a == ".penna" and b == "settings.local.json" for a, b in itertools.pairwise(cand_parts)):
-        return True
-    return False
-
-
-def _cap_oversized_lines(lines: list[str], max_line_chars: int) -> str:
-    cap = max(80, max_line_chars)
-    out: list[str] = []
-    for line in lines:
-        if len(line) > cap:
-            out.append(f"{line[:max(cap - 80, 40)]} ... [line cut: it has {len(line)} chars; the rest is not shown]")
-        else:
-            out.append(line)
-    return "\n".join(out)
-
-
-def _extract_outline(lines: list[str], *, max_lines: int = _REHYDRATE_MAX_OUTLINE_LINES) -> list[str]:
-    out: list[str] = []
-    for lineno, line in enumerate(lines, 1):
-        if _OUTLINE_LINE_RX.match(line):
-            out.append(f"L{lineno}: {line.rstrip()[:120]}")
-            if len(out) >= max_lines:
-                break
-    return out
-
-
-def _in_git_repo(root: Path) -> bool:
-    for d in (root, *root.parents):
-        dotgit = d / ".git"
-        try:
-            if dotgit.exists():
-                return True
-        except OSError:
-            continue
-    return False
-
-
-def _git_diff_stat(root: Path, rel_posix: str, known_secrets: Iterable[str] = ()) -> str:
-    if not _in_git_repo(root):
-        return ""
-    for args in (
-        ["git", "-C", str(root), "diff", "--stat", "HEAD", "--", rel_posix],
-        ["git", "-C", str(root), "diff", "--stat", "--", rel_posix],
-    ):
-        try:
-            proc = subprocess.run(
-                args,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=_REHYDRATE_GIT_TIMEOUT_S,
-            )
-        except (OSError, subprocess.SubprocessError, ValueError):
-            return ""
-        if proc.returncode == 0:
-            stat_text = proc.stdout.strip()
-            if not stat_text:
-                return ""
-            stat_lines = stat_text.splitlines()[:5]
-            bounded = "\n".join(stat_lines)[:_REHYDRATE_MAX_DIFF_CHARS]
-            return redact_secrets(bounded, known_secrets)
-    return ""
-
-
-def _esc_rehydrated(text: str) -> str:
-    return _REHYDRATED_ESC.sub(lambda m: f"<\\{m.group(1)}/{m.group(2)}>", text)
-
-
-def _render_rehydrated_file(item: RehydratedFile) -> str:
-    safe_path = html.escape(item.path, quote=True)
-    body = _esc_rehydrated(item.content)
-    return (
-        f'<rehydrated-file path="{safe_path}" mode="{item.mode}" lines="{item.line_count}">\n'
-        f"{body}\n"
-        "</rehydrated-file>"
-    )
-
-
-def render_rehydrated_files(result: RehydrationResult) -> str:
-    if not result.files:
-        return ""
-    intro = (
-        "Current on-disk state of recently modified files (rehydrated after compaction; "
-        "this is the ground truth, superseding any earlier edit history):"
-    )
-    blocks = [_render_rehydrated_file(f) for f in result.files]
-    return "<rehydrated-files>\n" + intro + "\n" + "\n".join(blocks) + "\n</rehydrated-files>"
-
-
-def rehydrate_modified_files(
-    modified_paths: Sequence[str],
-    workdir: Path,
-    *,
-    budget_tokens: int,
-    max_files: int = 5,
-    exclude_paths: Collection[str] = (),
-    deny_filter: Callable[[Path], bool] | None = None,
-    known_secrets: Iterable[str] = (),
-) -> RehydrationResult:
-    """Read live on-disk final state of top-N recently modified files under strict security and token budgets."""
-    if budget_tokens <= 0 or max_files <= 0 or not modified_paths:
-        return RehydrationResult(files=(), total_tokens=0, skipped=())
-    try:
-        root = Path(workdir).resolve(strict=True)
-    except OSError:
-        return RehydrationResult(files=(), total_tokens=0, skipped=tuple(str(p) for p in modified_paths))
-
-    secrets = tuple(known_secrets)
-    excluded_norms: set[str] = set()
-    excluded_resolved: set[str] = set()
-    for ep in exclude_paths:
-        norm = normalize_modified_path(str(ep), root)
-        if norm:
-            excluded_norms.add(os.path.normcase(norm))
-        try:
-            cand = Path(ep) if Path(ep).is_absolute() else (root / ep)
-            excluded_resolved.add(os.path.normcase(str(cand.resolve(strict=True))))
-        except OSError:
-            pass
-
-    wrapper_overhead = 35
-    if budget_tokens <= wrapper_overhead:
-        return RehydrationResult(files=(), total_tokens=0, skipped=tuple(str(p) for p in modified_paths))
-
-    per_file_cap = min(2000, max(400, budget_tokens // 2))
-    used_tokens = wrapper_overhead
-    files: list[RehydratedFile] = []
-    skipped: list[str] = []
-    seen_norms: set[str] = set()
-    seen_resolved: set[str] = set()
-    is_git: bool | None = None
-
-    for raw in modified_paths:
-        raw_str = str(raw or "").strip()
-        if not raw_str:
-            continue
-        norm_key = normalize_modified_path(raw_str, root)
-        display = norm_key or raw_str
-        norm_cmp = os.path.normcase(display)
-        if norm_cmp in seen_norms:
-            continue
-        seen_norms.add(norm_cmp)
-
-        if len(files) >= max_files:
-            skipped.append(display)
-            continue
-
-        if validate_path_input(raw_str) is not None:
-            skipped.append(display)
-            continue
-
-        raw_p = Path(raw_str)
-        candidate = raw_p if raw_p.is_absolute() else (root / raw_p)
-        try:
-            resolved = candidate.resolve(strict=True)
-        except OSError:
-            skipped.append(display)
-            continue
-
-        try:
-            rel_path = resolved.relative_to(root)
-        except ValueError:
-            skipped.append(display)
-            continue
-
-        rel_posix = rel_path.as_posix()
-        resolved_cmp = os.path.normcase(str(resolved))
-        if resolved_cmp in seen_resolved:
-            continue
-        seen_resolved.add(resolved_cmp)
-
-        if os.path.normcase(rel_posix) in excluded_norms or resolved_cmp in excluded_resolved:
-            skipped.append(rel_posix)
-            continue
-
-        try:
-            st = resolved.stat()
-        except OSError:
-            skipped.append(rel_posix)
-            continue
-        if not stat.S_ISREG(st.st_mode):
-            skipped.append(rel_posix)
-            continue
-
-        if _is_sensitive_rehydration_path(candidate, resolved, rel_path):
-            skipped.append(rel_posix)
-            continue
-
-        if deny_filter is not None and (deny_filter(resolved) or deny_filter(candidate)):
-            skipped.append(rel_posix)
-            continue
-
-        if st.st_size > MAX_TEXT_FILE_BYTES or document_suffix(resolved) in BINARY_DOCUMENTS:
-            skipped.append(rel_posix)
-            continue
-
-        try:
-            with resolved.open("rb") as fh:
-                head_bytes = fh.read(8192)
-                if looks_binary(head_bytes):
-                    skipped.append(rel_posix)
-                    continue
-                raw_bytes = head_bytes + fh.read()
-        except OSError:
-            skipped.append(rel_posix)
-            continue
-
-        remaining = budget_tokens - used_tokens
-        if remaining <= 24:
-            skipped.append(rel_posix)
-            continue
-        file_budget = min(per_file_cap, remaining)
-
-        decoded, _ = decode_text(raw_bytes)
-        text = redact_secrets(decoded.replace("\r\n", "\n").replace("\r", "\n"), secrets)
-        lines = text.splitlines()
-        line_count = len(lines)
-        max_line_chars = min(1200, max(240, file_budget * 2))
-        capped_full = _cap_oversized_lines(lines, max_line_chars)
-
-        full_item = RehydratedFile(path=rel_posix, mode="full", line_count=line_count, content=capped_full, tokens=0)
-        full_cost = estimate_text(_render_rehydrated_file(full_item))
-        if full_cost <= file_budget:
-            files.append(replace(full_item, tokens=full_cost))
-            used_tokens += full_cost
-            continue
-
-        outline = _extract_outline(lines)
-        if is_git is None:
-            is_git = _in_git_repo(root)
-        diff_stat = _git_diff_stat(root, rel_posix, secrets) if is_git else ""
-        pointer = context_pointer(
-            rel_posix,
-            kind="file_read",
-            lines=f"1-{line_count}" if line_count > 0 else "0",
-            bytes_count=st.st_size,
-        )
-
-        def _compose_outline(
-            outline_slice: list[str],
-            include_diff: bool,
-            *,
-            _line_count: int = line_count,
-            _file_size: int = st.st_size,
-            _diff_stat: str = diff_stat,
-            _pointer: str = pointer,
-        ) -> str:
-            parts = [f"Lines: {_line_count} ({_file_size} bytes)"]
-            if outline_slice:
-                parts.append("Outline:\n" + "\n".join(outline_slice))
-            if include_diff and _diff_stat:
-                parts.append("Git diff stat:\n" + _diff_stat)
-            parts.append(_pointer)
-            return "\n".join(parts)
-
-        chosen_content = ""
-        chosen_cost = 0
-        for include_diff in (True, False):
-            hi = len(outline)
-            for count in (hi, min(hi, 15), min(hi, 8), min(hi, 3), 0):
-                body = _compose_outline(outline[:count], include_diff)
-                probe = RehydratedFile(path=rel_posix, mode="outline_pointer", line_count=line_count, content=body, tokens=0)
-                cost = estimate_text(_render_rehydrated_file(probe))
-                if cost <= file_budget:
-                    chosen_content = body
-                    chosen_cost = cost
-                    break
-            if chosen_content:
-                break
-
-        if not chosen_content:
-            skipped.append(rel_posix)
-            continue
-
-        files.append(RehydratedFile(
-            path=rel_posix,
-            mode="outline_pointer",
-            line_count=line_count,
-            content=chosen_content,
-            tokens=chosen_cost,
-        ))
-        used_tokens += chosen_cost
-
-    total_tokens = sum(f.tokens for f in files)
-    return RehydrationResult(files=tuple(files), total_tokens=total_tokens, skipped=tuple(skipped))
-
-
-def content_text(content: Any) -> str:
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        return " ".join(str(p.get("text") or "") for p in content if isinstance(p, dict))
-    return ""
 
 
 def _error_excerpt(text: str, limit: int = 3, line_chars: int = 160) -> str:
@@ -2216,7 +1151,7 @@ def _error_excerpt(text: str, limit: int = 3, line_chars: int = 160) -> str:
     for line in text.split("\n"):
         low = line.lower()
         if any(k in low for k in _ERROR_KEYWORDS):
-            cleaned = _bounded_digest(line, line_chars)
+            cleaned = bounded_digest(line, line_chars)
             if cleaned:
                 hits.append(cleaned)
             if len(hits) >= limit:
@@ -2225,7 +1160,7 @@ def _error_excerpt(text: str, limit: int = 3, line_chars: int = 160) -> str:
 
 
 def _read_span(args: dict[str, Any], content: str) -> str:
-    bounds = _read_row_bounds(content, need_first_text=False)
+    bounds = read_row_bounds(content, need_first_text=False)
     if bounds is not None:
         return f"lines {bounds[0]}-{bounds[1]}"
     if args.get("offset") is not None or args.get("limit") is not None:
@@ -2259,7 +1194,7 @@ def extract_structured_state(
                     break
     goal = goal or "none"
 
-    calls = _result_calls(messages, include_all_args=True)
+    calls = result_calls(messages, include_all_args=True)
     read_entries: dict[tuple[str, str], str] = {}
     other_entries: list[str] = []
 
@@ -2277,9 +1212,9 @@ def extract_structured_state(
             read_entries[(path, span)] = f"Read {path} ({span})"
         else:
             status = "error" if is_err else "ok"
-            digest = _bounded_digest(content, 100)
+            digest = bounded_digest(content, 100)
             if name == "Bash":
-                cmd = _bounded_digest(str(args.get("command") or ""), 100)
+                cmd = bounded_digest(str(args.get("command") or ""), 100)
                 desc = f"Bash({cmd})"
             elif name in ("Grep", "Glob"):
                 pat = str(args.get("pattern") or "")
@@ -2292,7 +1227,7 @@ def extract_structured_state(
             other_entries.append(entry)
 
     evidence = list(dict.fromkeys([*read_entries.values(), *other_entries]))[-30:]
-    mod_ordered = _extract_modified_files_from_calls(messages, calls, extra=modified_files, workdir=workdir)
+    mod_ordered = extract_modified_files_from_calls(messages, calls, extra=modified_files, workdir=workdir)
     evidence_block = "\n".join(f"- {item}" for item in evidence) if evidence else "- none"
     mod_block = "\n".join(f"- {path}" for path in mod_ordered) if mod_ordered else "- none"
     tasks_block = tasks.strip() or "none"
@@ -2322,16 +1257,16 @@ def _split_error_summary(text: str) -> tuple[str, str]:
 
 
 def _split_trailing_pointer(text: str) -> tuple[str, str]:
-    if not text.endswith(_POINTER_END):
+    if not text.endswith(POINTER_END):
         return text, ""
-    start = text.rfind(_POINTER_HEAD)
+    start = text.rfind(POINTER_HEAD)
     if start == -1 or (start > 0 and text[start - 1] != "\n"):
         return text, ""
     block = text[start:]
-    if block.count(_POINTER_HEAD) != 1 or block.count(_POINTER_END) != 1:
+    if block.count(POINTER_HEAD) != 1 or block.count(POINTER_END) != 1:
         return text, ""
     open_end = block.find(">")
-    if open_end == -1 or open_end >= len(block) - len(_POINTER_END):
+    if open_end == -1 or open_end >= len(block) - len(POINTER_END):
         return text, ""
     return (text[: start - 1] if start > 0 else ""), block
 
@@ -2382,7 +1317,7 @@ def _truncate_tool_phase(
     truncated: set[int],
     path_for: Callable[..., str] | None,
 ) -> int:
-    occ_by_idx = _tool_occurrences(out)
+    occ_by_idx = tool_occurrences(out)
     tool_indices = [
         i for i, m in enumerate(out)
         if m.get("role") == "tool"
@@ -2393,7 +1328,7 @@ def _truncate_tool_phase(
     ]
     tool_orig = {i: str(without_images(out[i]["content"])) for i in tool_indices}
     tool_paths = {
-        i: _resolve_path(path_for, str(out[i].get("tool_call_id") or ""), occ_by_idx.get(i, 0))
+        i: resolve_path(path_for, str(out[i].get("tool_call_id") or ""), occ_by_idx.get(i, 0))
         for i in tool_indices
     }
     tool_parts: dict[int, tuple[str, str, str]] = {}
@@ -2468,8 +1403,8 @@ def _try_apply_truncation(
     if old_q is not None:
         old_bq = cur_body_q.get(idx)
         if old_bq is None:
-            old_bq = _str_json_body_quarters(raw)
-        new_bq = _str_json_body_quarters(candidate)
+            old_bq = str_json_body_quarters(raw)
+        new_bq = str_json_body_quarters(candidate)
         cur_body_q[idx] = new_bq
         new_q = old_q - old_bq + new_bq
         msg_quarters[idx] = new_q
@@ -2620,3 +1555,84 @@ def recovery_header(summary: str, current_request: str, tasks: str = "", sources
             f"<conversation-summary>\n{tools_block}{clean_summary}{record}\n\n{notes}\n</conversation-summary>\n\n"
             f"{blocks}{task_block}The earlier conversation was compacted into the summary above to save context.\n"
             f"{request}{RECOVERY_CONTINUE}\n{RECOVERY_HEADER_END}"}
+
+
+__all__ = [
+    "ALL_USER_MESSAGES_TAG",
+    "CLEARED",
+    "COMPACTION_STRATEGIES",
+    "CUT_FINISH_REASONS",
+    "EXTERNALIZABLE_INPUT_TOOLS",
+    "FOCUS_HINT_SLOT",
+    "IMAGE_OMITTED_MARKER",
+    "KEPT_INTRO",
+    "KEPT_TOOLS",
+    "MAX_TAIL_TOOL_ROUNDS",
+    "NOT_A_USER_MESSAGE_RULE",
+    "OVERFLOW_MARKERS",
+    "OVERSIZED_TOOL_INPUT_CHARS",
+    "READ_CLEARED_NOTE",
+    "RECOVERY_BOUNDARY_NOTES",
+    "RECOVERY_CONTINUE",
+    "RECOVERY_HEADER_END",
+    "SHARD_SECTIONS",
+    "SUMMARY_PROMPT",
+    "SUMMARY_SECTIONS",
+    "USER_MESSAGE_EXCLUSIONS",
+    "USER_MESSAGE_TAG",
+    "CompactionConfig",
+    "KeptItem",
+    "MessageTokenMemo",
+    "OccurrencePathResolver",
+    "RehydratedFile",
+    "RehydrationResult",
+    "StreamReply",
+    "SummaryCut",
+    "SummarySection",
+    "WindowPolicy",
+    "clear_old_tool_outputs",
+    "cleared_placeholder",
+    "collect_kept",
+    "compute_compaction_thresholds",
+    "compute_rehydration_budget",
+    "content_text",
+    "context_pointer",
+    "estimate_text",
+    "estimate_tokens",
+    "externalize_tool_call_inputs",
+    "extract_modified_files",
+    "extract_structured_state",
+    "extract_tail_file_paths",
+    "fit_tool_results",
+    "image_count",
+    "is_cleared",
+    "is_context_overflow",
+    "is_cut_reason",
+    "join_instruction",
+    "kept_context",
+    "kept_tail_note",
+    "merge_kept",
+    "normalize_modified_path",
+    "parse_kept",
+    "precompute_instruction",
+    "precompute_prompt",
+    "progressive_hard_truncate",
+    "read_cleared_placeholder",
+    "read_summary_reply",
+    "recovery_header",
+    "rehydrate_modified_files",
+    "render_rehydrated_files",
+    "sanitize_summary_tags",
+    "select_recent_tail",
+    "shard_instruction",
+    "shorten_message",
+    "shrink_for_summary",
+    "strip_tail_noise",
+    "summarize",
+    "summarize_on_main_prefix",
+    "summary_instruction",
+    "summary_message",
+    "text_quarters",
+    "tool_names_used",
+    "without_images",
+]

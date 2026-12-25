@@ -79,27 +79,29 @@ model_call.engine 是回答那次呼叫的節點的方言名稱（走備援時�
 
 from __future__ import annotations
 
-import asyncio
 import atexit
 import hashlib
 import json
+import logging
 import os
 import re
 import sys
 import tempfile
 import threading
+
+logger = logging.getLogger(__name__)
 import time
 import weakref
 from collections import deque
-from collections.abc import AsyncIterator, Iterator
-from contextlib import ExitStack, contextmanager
+from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from contextvars import ContextVar
+from functools import partial
 from pathlib import Path
 from typing import Any, NamedTuple
 
 from penna import __version__ as _PENNA_VERSION
 from penna.config.primitives import mask_url_password
-from penna.model.client import unwrap_model
 from penna.model.structured import OutputSchema, call_stream
 from penna.trace.observability import (
     OBS_TYPE,
@@ -127,8 +129,8 @@ def _flush_all_traces() -> None:
     for t in list({*list(_OPEN.values()), *list(_ALL_TRACES)}):
         try:
             t.close(timeout=5.0)
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception:  # noqa: BLE001 - continue flushing remaining traces on exit
+            logger.debug("trace close failed during atexit", exc_info=True)
 
 
 atexit.register(_flush_all_traces)
@@ -186,6 +188,65 @@ class _PutJob(NamedTuple):
 
 
 _SEQ_PREFIX_RE = re.compile(rb'^\s*\{\s*"seq"\s*:\s*(\d+)\b')
+_MAX_KNOWN_FILES = 4096
+_MAX_OUTPUT_PATHS = 2048
+
+
+def _value_sig(val: object) -> int:
+    if isinstance(val, str):
+        return hash((1, len(val), val))
+    if val is None:
+        return 0
+    if isinstance(val, bool):
+        return 3 if val else 2
+    if isinstance(val, int):
+        return hash((4, val))
+    if isinstance(val, float):
+        return hash((5, val))
+    if isinstance(val, list):
+        return hash((6, tuple(_value_sig(x) for x in val)))
+    if isinstance(val, dict):
+        return hash((7, tuple((k, _value_sig(val[k])) for k in sorted(val))))
+    return hash((8, dumps_utf8_safe(val, default=str)))
+
+
+def _message_digest(msg: dict[str, object]) -> int:
+    """Compute a compact integer structural fingerprint for prefix-diffing without retaining payloads.
+
+    Uses CPython's cached ``str`` hashes (O(1) on repeat scans) plus content length and type tags
+    so compacted or old message dicts are garbage-collected immediately.
+    """
+    n = len(msg)
+    role = msg.get("role")
+    c = msg.get("content")
+    if isinstance(c, str) and isinstance(role, str):
+        if n == 2 and "content" in msg:
+            return (len(c) << 68) | (2 << 64) | (hash((10, role, c)) & 0xFFFFFFFFFFFFFFFF)
+        if n == 3:
+            tcid = msg.get("tool_call_id")
+            if isinstance(tcid, str) and "content" in msg:
+                return (len(c) << 68) | (3 << 64) | (hash((11, role, tcid, c)) & 0xFFFFFFFFFFFFFFFF)
+            tcs = msg.get("tool_calls")
+            if isinstance(tcs, list) and "content" in msg:
+                if len(tcs) == 1:
+                    tc = tcs[0]
+                    if isinstance(tc, dict) and len(tc) == 3:
+                        fn = tc.get("function")
+                        tc_id = tc.get("id")
+                        tc_type = tc.get("type")
+                        if (
+                            isinstance(fn, dict) and len(fn) == 2
+                            and isinstance(tc_id, str) and isinstance(tc_type, str)
+                        ):
+                            fn_name = fn.get("name")
+                            fn_args = fn.get("arguments")
+                            if isinstance(fn_name, str) and isinstance(fn_args, str):
+                                return (len(c) << 68) | (3 << 64) | (
+                                    hash((12, role, c, tc_id, tc_type, fn_name, fn_args)) & 0xFFFFFFFFFFFFFFFF
+                                )
+    sig = _value_sig(msg) & 0xFFFFFFFFFFFFFFFF
+    c_len = len(c) if isinstance(c, str) else -1
+    return (c_len << 68) | ((n & 0xF) << 64) | sig
 
 
 def _read_from(
@@ -195,39 +256,43 @@ def _read_from(
     *,
     row_types: frozenset[str] | None = None,
 ) -> EventsRead:
-    with events.open("rb") as f:
-        f.seek(offset)
-        data = f.read()
-    partial = bool(data) and not data.endswith(b"\n")
-    if partial:
-        with events.open("ab") as f:
-            f.write(b"\n")
     top = base
     rows: list[dict[str, Any]] = []
-    lines = data.splitlines()
-    last_idx = len(lines) - 1
     type_needles = (
         tuple(f'"{t}"'.encode() for t in row_types)
         if row_types is not None
         else ()
     )
-    for idx, line in enumerate(lines):
-        if row_types is not None and not (partial and idx == last_idx):
-            if not (type_needles and any(needle in line for needle in type_needles)):
-                m = _SEQ_PREFIX_RE.match(line)
-                if m is not None and line.rstrip().endswith(b"}"):
-                    seq_val = int(m.group(1))
-                    if seq_val > top:
-                        top = seq_val
-                    continue
-        try:
-            row = json.loads(line)
-            top = max(top, int(row["seq"]))
-        except (ValueError, KeyError, TypeError):
-            continue
-        if row_types is None or row.get("type") in row_types:
-            rows.append(row)
-    return EventsRead(top + partial, rows, offset + len(data) + partial)
+    bytes_read = 0
+    last_ended_nl = True
+    with events.open("rb") as f:
+        f.seek(offset)
+        for raw_line in f:
+            bytes_read += len(raw_line)
+            last_ended_nl = raw_line.endswith(b"\n")
+            line = raw_line.rstrip(b"\r\n")
+            if not line:
+                continue
+            if row_types is not None and last_ended_nl:
+                if not (type_needles and any(needle in line for needle in type_needles)):
+                    m = _SEQ_PREFIX_RE.match(line)
+                    if m is not None and line.rstrip().endswith(b"}"):
+                        seq_val = int(m.group(1))
+                        if seq_val > top:
+                            top = seq_val
+                        continue
+            try:
+                row = json.loads(line)
+                top = max(top, int(row["seq"]))
+            except (ValueError, KeyError, TypeError):
+                continue
+            if row_types is None or row.get("type") in row_types:
+                rows.append(row)
+    partial = bytes_read > 0 and not last_ended_nl
+    if partial:
+        with events.open("ab") as f:
+            f.write(b"\n")
+    return EventsRead(top + partial, rows, offset + bytes_read + partial)
 
 
 _SOURCE_SHA = ""
@@ -302,9 +367,10 @@ class Trace:
         self.failed = ""
         self._failure_already_reported = ""
         self._seq = 0
+        self._disk_seq = 0
         self._events_file_size = 0
-        self._files_known_to_exist: set[str] = set()
-        self._last_messages: dict[str, tuple[list[tuple[object, int, object, dict[str, object]]], list[str]]] = {}
+        self._files_known_to_exist: dict[str, None] = {}
+        self._last_messages: dict[str, tuple[list[int], list[str]]] = {}
         self._output_paths: dict[tuple[str, str], list[str]] = {}
         self._spilled_bytes: int = 0
         self.write_errors: list[str] = []
@@ -338,26 +404,50 @@ class Trace:
         self._writer_thread = t
         t.start()
 
+    def _try_step(self, step: Callable[[], None]) -> bool:
+        try:
+            step()
+            return True
+        except Exception as exc:  # noqa: BLE001 - isolate failing trace job from sibling jobs
+            self._fail(exc)
+            return False
+
+    def _run_put_job(self, job: _PutJob) -> None:
+        if job.only_if_missing and (self.root / job.rel).is_file():
+            return
+        if not self._put_sync(job.rel, job.text) and job.only_if_missing:
+            with self._pending_lock:
+                self._files_known_to_exist.pop(job.rel, None)
+
+    def _drain_batch(self, batch: list[_RecordJob | _PutJob]) -> None:
+        rec_batch: list[_RecordJob] = []
+        for job in batch:
+            if isinstance(job, _PutJob):
+                if rec_batch:
+                    pending_recs = rec_batch
+                    rec_batch = []
+                    self._try_step(partial(self._write_records_locked, pending_recs))
+                if not self._try_step(partial(self._run_put_job, job)) and job.only_if_missing:
+                    with self._pending_lock:
+                        self._files_known_to_exist.pop(job.rel, None)
+            else:
+                rec_batch.append(job)
+        if rec_batch:
+            self._try_step(partial(self._write_records_locked, rec_batch))
+
     def _writer_loop(self) -> None:
         while True:
+            batch: list[_RecordJob | _PutJob] = []
             with self._pending_cond:
                 while not self._queue and not self._stop_requested:
                     self._pending_cond.wait()
                 if not self._queue and self._stop_requested:
                     return
-                job = self._queue.popleft()
+                while self._queue:
+                    batch.append(self._queue.popleft())
                 self._writing = True
             try:
-                if isinstance(job, _PutJob):
-                    if job.only_if_missing and (self.root / job.rel).is_file():
-                        continue
-                    if not self._put_sync(job.rel, job.text) and job.only_if_missing:
-                        with self._pending_lock:
-                            self._files_known_to_exist.discard(job.rel)
-                else:
-                    self._write_locked(job.type_, job.file_template, job.fields, seq=job.seq, ts=job.ts)
-            except Exception as exc:  # noqa: BLE001
-                self._fail(exc)
+                self._drain_batch(batch)
             finally:
                 with self._pending_cond:
                     self._writing = False
@@ -435,6 +525,7 @@ class Trace:
                     self._seq, rows, self._events_file_size = _read_from(
                         events, row_types=frozenset({"tool_output"})
                     )
+                    self._disk_seq = self._seq
                 for r in rows:
                     if r.get("type") == "tool_output" and r.get("agent") and r.get("file"):
                         self._remember(r["agent"], str(r.get("tool_call_id") or ""), str(self.root / r["file"]))
@@ -467,6 +558,73 @@ class Trace:
         if isinstance(sandbox_meta, dict):
             start_fields["sandbox"] = dict(sandbox_meta)
         self.record("process_start", **start_fields)
+
+    def _write_records_locked(self, jobs: list[_RecordJob]) -> None:
+        if len(jobs) == 1:
+            j = jobs[0]
+            self._write_locked(j.type_, j.file_template, j.fields, seq=j.seq, ts=j.ts)
+            return
+        with self._write_lock:
+            raw_lock: AbstractContextManager[object] = file_lock(self._lock_path, 2)
+            lock: AbstractContextManager[object] | None = raw_lock
+            try:
+                raw_lock.__enter__()
+            except (TimeoutError, OSError):
+                lock = None
+            try:
+                self._append_batch(jobs)
+            finally:
+                if lock is not None:
+                    lock.__exit__(None, None, None)
+
+    def _append_batch(self, jobs: list[_RecordJob]) -> None:
+        events = self._events_path
+        try:
+            size = events.stat().st_size if events.is_file() else 0
+            if size != self._events_file_size:
+                from_offset = self._events_file_size if size > self._events_file_size else 0
+                ext_top, _, self._events_file_size = _read_from(
+                    events, from_offset, 0, row_types=frozenset()
+                )
+                if ext_top > self._disk_seq:
+                    self._disk_seq = ext_top
+                with self._pending_lock:
+                    if self._disk_seq > self._seq:
+                        self._seq = self._disk_seq
+        except OSError as e:
+            self._fail(e)
+
+        lines: list[str] = []
+        last_seq = self._disk_seq
+        for job in jobs:
+            def _encode_one(rec: _RecordJob = job) -> None:
+                nonlocal last_seq
+                seq = rec.seq
+                fields = rec.fields
+                if seq <= last_seq:
+                    new_seq = last_seq + 1
+                    with self._pending_lock:
+                        if new_seq > self._seq:
+                            self._seq = new_seq
+                    seq = new_seq
+                    if rec.file_template:
+                        fields["file"] = rec.file_template.format(seq=seq)
+                line = dumps_utf8_safe({"seq": seq, "ts": rec.ts, "type": rec.type_, **fields}, default=str)
+                last_seq = seq
+                lines.append(line)
+
+            self._try_step(_encode_one)
+        if not lines:
+            return
+
+        payload = ("\n".join(lines) + "\n").encode("utf-8", errors="replace")
+        try:
+            with events.open("ab") as f:
+                f.write(payload)
+                self._events_file_size = f.tell()
+                self._disk_seq = last_seq
+        except (OSError, ValueError) as e:
+            self._fail(e)
 
     def _write_locked(
         self,
@@ -537,30 +695,26 @@ class Trace:
             size = events.stat().st_size if events.is_file() else 0
             if size != self._events_file_size:
                 from_offset = self._events_file_size if size > self._events_file_size else 0
-                with self._pending_lock:
-                    cur_seq = self._seq
                 ext_top, _, self._events_file_size = _read_from(
-                    events, from_offset, cur_seq, row_types=frozenset()
+                    events, from_offset, 0, row_types=frozenset()
                 )
+                if ext_top > self._disk_seq:
+                    self._disk_seq = ext_top
                 with self._pending_lock:
-                    if ext_top > self._seq:
-                        self._seq = ext_top
-                    if seq is None:
-                        self._seq += 1
-                        seq = self._seq
-                    elif seq <= ext_top:
-                        self._seq = max(self._seq, ext_top) + 1
-                        seq = self._seq
-            elif seq is None:
-                with self._pending_lock:
-                    self._seq += 1
-                    seq = self._seq
+                    if self._disk_seq > self._seq:
+                        self._seq = self._disk_seq
         except OSError as e:
             self._fail(e)
-            if seq is None:
-                with self._pending_lock:
-                    self._seq += 1
-                    seq = self._seq
+        if seq is None:
+            with self._pending_lock:
+                self._seq = max(self._seq, self._disk_seq) + 1
+                seq = self._seq
+        elif seq <= self._disk_seq:
+            new_seq = self._disk_seq + 1
+            with self._pending_lock:
+                if new_seq > self._seq:
+                    self._seq = new_seq
+            seq = new_seq
         if file_template:
             fields["file"] = file_template.format(seq=seq)
         ts_val = round(time.time(), 3) if ts is None else ts
@@ -569,6 +723,7 @@ class Trace:
             with events.open("ab") as f:
                 f.write((line + "\n").encode("utf-8", errors="replace"))
                 self._events_file_size = f.tell()
+                self._disk_seq = seq
         except (OSError, ValueError) as e:
             self._fail(e)
         return seq
@@ -673,20 +828,25 @@ class Trace:
     def _put(self, rel: str, text: str) -> bool:
         return self._enqueue_put(rel, text, only_if_missing=False)
 
+    def _mark_file_known(self, rel: str) -> None:
+        self._files_known_to_exist[rel] = None
+        if len(self._files_known_to_exist) > _MAX_KNOWN_FILES:
+            self._files_known_to_exist.pop(next(iter(self._files_known_to_exist)))
+
     def _put_once(self, rel: str, text: str) -> None:
         with self._pending_lock:
             if rel in self._files_known_to_exist:
                 return
         if _has_running_loop():
             with self._pending_lock:
-                self._files_known_to_exist.add(rel)
+                self._mark_file_known(rel)
             if not self._enqueue_put(rel, text, only_if_missing=True):
                 with self._pending_lock:
-                    self._files_known_to_exist.discard(rel)
+                    self._files_known_to_exist.pop(rel, None)
             return
         if (self.root / rel).is_file() or self._put(rel, text):
             with self._pending_lock:
-                self._files_known_to_exist.add(rel)
+                self._mark_file_known(rel)
 
     def tool_output(self, tool_call_id: str, tool: str, text: str, agent: str = "") -> Path:
         name = _SAFE.sub("_", tool)[:40]
@@ -710,6 +870,8 @@ class Trace:
         entries = self._output_paths.setdefault(key, [])
         if not entries or entries[-1] != path:
             entries.append(path)
+        while len(self._output_paths) > _MAX_OUTPUT_PATHS:
+            self._output_paths.pop(next(iter(self._output_paths)))
 
     def output_paths(self, agent: str, tool_call_id: str) -> list[str]:
         return list(self._output_paths.get((agent, tool_call_id), ()))
@@ -747,27 +909,26 @@ class Trace:
         previous, previous_shas = self._last_messages.get(owner, ([], []))
         shared = 0
         limit = min(len(previous), len(messages))
+        cur_digests: list[int] = []
         while shared < limit:
-            ref, ref_len, ref_content, copy = previous[shared]
-            cur = messages[shared]
-            if ref is cur and ref_len == len(cur) and ref_content is cur.get("content"):
-                shared += 1
-            elif copy == cur:
+            dig = _message_digest(messages[shared])
+            if previous[shared] == dig:
                 shared += 1
             else:
+                cur_digests.append(dig)
                 break
         if shared == len(previous) == len(messages):
             return list(previous_shas)
         shas = previous_shas[:shared]
-        new_entries: list[tuple[object, int, object, dict[str, object]]] = []
-        for m in messages[shared:]:
+        new_digests: list[int] = []
+        for idx, m in enumerate(messages[shared:]):
             text = dumps_utf8_safe(m, default=str)
             sha = _sha(text)
             self._put_once(f"messages/{sha}.json", text)
             shas.append(sha)
-            new_entries.append((m, len(m), m.get("content"), dict(m)))
-        # 相同的前段沿用上次的紀錄，只複製新加的訊息
-        self._last_messages[owner] = (previous[:shared] + new_entries, list(shas))
+            new_digests.append(cur_digests[0] if idx == 0 and cur_digests else _message_digest(m))
+        # Retain only compact structural fingerprints so compacted/old message payloads are GC'd immediately.
+        self._last_messages[owner] = (previous[:shared] + new_digests, list(shas))
         return shas
 
     def response(self, message: dict[str, Any]) -> str:
@@ -797,7 +958,7 @@ def _response_message(text: str, reasoning: str, calls: dict[int, dict[str, Any]
 
 def repetition_label(model: Any) -> dict[str, Any]:
     """The repetition guard's runaway char cap of the model, so a trace shows why a long reply was cut."""
-    cfg = getattr(model, "repetition_config", None) or getattr(unwrap_model(model), "repetition_config", None)
+    cfg = getattr(model, "repetition_config", None) or getattr(_unwrap_model(model), "repetition_config", None)
     return {} if cfg is None else {"repetition_max_chars": cfg.max_channel_chars}
 
 
@@ -807,6 +968,12 @@ def engine_label(model: Any) -> dict[str, Any]:
         return {}
     return {"engine": {"name": dialect.name, "source": getattr(model, "engine_source", ""),
                        "max_concurrency": getattr(model, "max_concurrency", 0)}}
+
+
+def _unwrap_model(model: object) -> object:
+    """Unwrap a wrapper model exposing `.base` to its underlying model instance."""
+    base = getattr(model, "base", None)
+    return model if base is None else base
 
 
 def model_label(model: Any) -> dict[str, Any]:
@@ -877,6 +1044,8 @@ async def trace_stream(trace: Trace, stream: AsyncIterator[Any], *, agent: str, 
                     arg_parts[e.index] = []
             yield e
     except BaseException as e:
+        import asyncio
+
         error = scrub_error_text(f"{type(e).__name__}: {e}")
         non_cancel_error = not isinstance(e, asyncio.CancelledError)
         raise

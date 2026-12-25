@@ -7,6 +7,7 @@ tokens 不複製，直接讀子 agent 的 UsageTracker，所以數字永遠和�
 snapshot 是純函式（now 由呼叫端傳入），隱藏規則（長任務完成／停止／失敗 5 秒後淡出；短促系統活動完成／停止 3 秒後淡出、失敗留到清除）都在這裡。"""
 from __future__ import annotations
 
+import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -16,6 +17,8 @@ from penna.runtime.subagent.transcript import SubagentTimeline, TimelineSnapshot
 from penna.runtime.usage import UsageTracker
 from penna.utils import events as ev
 from penna.utils.humanize import fmt_tokens_si
+
+logger = logging.getLogger(__name__)
 
 DONE_VISIBLE_S = 5.0
 SYSTEM_DONE_VISIBLE_S = 3.0
@@ -59,7 +62,7 @@ class AgentEntry:
     status: str = RUNNING
     finished: float | None = None  # time.monotonic()
     activity: str = ""            # 例如「執行 Read」
-    blocked_reason: str = ""      # "" | "waiting_slot" | "waiting_shared_workspace" | "queued"
+    blocked_reason: str = ""      # "" | "waiting_slot" | "waiting_shared_workspace"
     error: str = ""
     kind: str = "agent"           # "main" | "agent" | "shell" | "summary" | "memory" | "classifier" | "recall" | "hook"
     long_lived: bool = True
@@ -108,8 +111,8 @@ class AgentRegistry:
         for cb in list(self._listeners):
             try:
                 cb()
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception:  # noqa: BLE001 - isolate registry listener errors
+                logger.debug("subagent registry listener failed", exc_info=True)
 
     def attach_main(self, usage: UsageTracker, *, model: str = "") -> None:
         """登記 lead；重複呼叫不會重置開始時間。"""

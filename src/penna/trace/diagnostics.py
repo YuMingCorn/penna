@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import bisect
 import html
 import json
 import math
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -43,6 +44,7 @@ _LOOP_GUARD_MARKERS = (
     "重讀／重複搜尋飽和",
     "語意迴圈裁判",
 )
+_LOOP_GUARD_MARKERS_LOW = tuple(marker.lower() for marker in _LOOP_GUARD_MARKERS)
 _PREVIEW_CHARS = 180
 _CACHE_DROP_RATIO = 0.5
 
@@ -142,7 +144,7 @@ def is_loop_guard_text(text: Any) -> bool:
     if not isinstance(text, str) or not text:
         return False
     low = text.lower()
-    return any(marker.lower() in low for marker in _LOOP_GUARD_MARKERS)
+    return any(marker in low for marker in _LOOP_GUARD_MARKERS_LOW)
 
 
 def resolve_run_dir(path: Path | str) -> Path:
@@ -816,25 +818,68 @@ def _common_prefix_len(prev: tuple[str, ...], curr: tuple[str, ...]) -> int:
     return idx
 
 
+def _index_events_by_seq(
+    events: tuple[dict[str, object], ...],
+) -> tuple[list[int], Sequence[dict[str, object]], list[int] | None]:
+    seqs: list[int] = []
+    is_sorted = True
+    prev = 0
+    for i, row in enumerate(events):
+        seq = safe_int(row.get("seq"))
+        if i and seq < prev:
+            is_sorted = False
+        prev = seq
+        seqs.append(seq)
+    if is_sorted:
+        return seqs, events, None
+    order = sorted(range(len(events)), key=seqs.__getitem__)
+    return [seqs[i] for i in order], [events[i] for i in order], order
+
+
 def _intervening_events(
-    events: tuple[dict[str, Any], ...],
+    events: tuple[dict[str, object], ...],
     agent: str,
     prev_seq: int,
     curr_seq: int,
-) -> list[dict[str, Any]]:
+    *,
+    seq_index: tuple[list[int], Sequence[dict[str, object]], list[int] | None] | None = None,
+) -> list[dict[str, object]]:
+    if curr_seq <= prev_seq + 1:
+        return []
     matched: list[dict[str, Any]] = []
-    for row in events:
-        seq = safe_int(row.get("seq"))
-        if seq <= prev_seq or seq >= curr_seq:
-            continue
+    if seq_index is None:
+        for row in events:
+            seq = safe_int(row.get("seq"))
+            if seq <= prev_seq or seq >= curr_seq:
+                continue
+            row_agent = str(row.get("agent") or "")
+            etype = str(row.get("type") or "")
+            if row_agent in ("", agent) or etype in ("setting_changed", "workspace_rewound"):
+                matched.append(row)
+        return matched
+    seqs, rows, orig_order = seq_index
+    lo = bisect.bisect_right(seqs, prev_seq)
+    hi = bisect.bisect_left(seqs, curr_seq)
+    if orig_order is None:
+        for idx in range(lo, hi):
+            row = rows[idx]
+            row_agent = str(row.get("agent") or "")
+            etype = str(row.get("type") or "")
+            if row_agent in ("", agent) or etype in ("setting_changed", "workspace_rewound"):
+                matched.append(row)
+        return matched
+    matched_idx: list[int] = []
+    for idx in range(lo, hi):
+        row = rows[idx]
         row_agent = str(row.get("agent") or "")
         etype = str(row.get("type") or "")
         if row_agent in ("", agent) or etype in ("setting_changed", "workspace_rewound"):
-            matched.append(row)
-    return matched
+            matched_idx.append(idx)
+    matched_idx.sort(key=orig_order.__getitem__)
+    return [rows[i] for i in matched_idx]
 
 
-def _find_event(rows: list[dict[str, Any]], predicate_types: frozenset[str], *, tool_name: str = "") -> dict[str, Any] | None:
+def _find_event(rows: list[dict[str, object]], predicate_types: frozenset[str], *, tool_name: str = "") -> dict[str, object] | None:
     for row in rows:
         etype = str(row.get("type") or "")
         if etype in predicate_types:
@@ -844,7 +889,7 @@ def _find_event(rows: list[dict[str, Any]], predicate_types: frozenset[str], *, 
     return None
 
 
-def _attribute_prompt_change(intervening: list[dict[str, Any]]) -> CacheBustCause:
+def _attribute_prompt_change(intervening: list[dict[str, object]]) -> CacheBustCause:
     for etype, label in (
         ("setting_changed", "setting_changed"),
         ("memory_selected", "memory_selected"),
@@ -870,7 +915,7 @@ def _attribute_tools_change(
     root: Path,
     prev_sha: str,
     curr_sha: str,
-    intervening: list[dict[str, Any]],
+    intervening: list[dict[str, object]],
     tool_name_cache: dict[str, set[str] | None],
 ) -> CacheBustCause:
     prev_names = _tool_names_for_sha(root, prev_sha, tool_name_cache)
@@ -913,7 +958,7 @@ def _attribute_tools_change(
 
 
 def _attribute_prefix_break(
-    intervening: list[dict[str, Any]],
+    intervening: list[dict[str, object]],
     common_len: int,
     prev_len: int,
 ) -> CacheBustCause:
@@ -949,7 +994,7 @@ def _analyze_turn_causes(
     root: Path,
     prev: ModelCallRecord,
     curr: ModelCallRecord,
-    intervening: list[dict[str, Any]],
+    intervening: list[dict[str, object]],
     common_len: int,
     tool_name_cache: dict[str, set[str] | None],
 ) -> tuple[bool, bool, bool, list[CacheBustCause]]:
@@ -983,6 +1028,7 @@ def analyze_cache(
     root = resolve_run_dir(run_dir)
     secrets = tuple(known_secrets) if known_secrets is not None else (env_known_secrets() if redact else ())
     run = load_trace_run(root, redact=redact, known_secrets=secrets)
+    seq_index = _index_events_by_seq(run.events)
     tool_name_cache: dict[str, set[str] | None] = {}
     prev_by_agent: dict[str, ModelCallRecord] = {}
     turn_idx_by_agent: dict[str, int] = {}
@@ -1022,7 +1068,7 @@ def analyze_cache(
             continue
 
         common_len = _common_prefix_len(prev.message_shas, call.message_shas)
-        intervening = _intervening_events(run.events, agent, prev.seq, call.seq)
+        intervening = _intervening_events(run.events, agent, prev.seq, call.seq, seq_index=seq_index)
         prompt_changed, tools_changed, prefix_broken, causes_list = _analyze_turn_causes(
             root, prev, call, intervening, common_len, tool_name_cache,
         )

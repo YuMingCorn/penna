@@ -49,13 +49,35 @@ def _is_local_settings_path(path: str | Path) -> bool:
     )
 
 
+_IGNORED_DIRS_CACHE: dict[str, tuple[tuple[int, int] | None, frozenset[str]]] = {}
+_IGNORED_DIRS_CACHE_MAX = 64
+
+
 def ignored_dirs(workdir: Path) -> frozenset[str]:
+    gi = workdir / ".gitignore"
     try:
-        lines = (workdir / ".gitignore").read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeDecodeError):
-        return PRUNE_DIRS
-    names = {ln.strip().rstrip("/") for ln in lines}
-    return PRUNE_DIRS | {n for n in names if n and n[0] not in "#!" and not any(c in n for c in "*?[]/\\")}
+        st = gi.stat()
+        sig: tuple[int, int] | None = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        sig = None
+    key = str(workdir)
+    cached = _IGNORED_DIRS_CACHE.get(key)
+    if cached is not None and cached[0] == sig:
+        return cached[1]
+    if sig is None:
+        result = PRUNE_DIRS
+    else:
+        try:
+            lines = gi.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeDecodeError):
+            result = PRUNE_DIRS
+        else:
+            names = {ln.strip().rstrip("/") for ln in lines}
+            result = PRUNE_DIRS | {n for n in names if n and n[0] not in "#!" and not any(c in n for c in "*?[]/\\")}
+    if len(_IGNORED_DIRS_CACHE) >= _IGNORED_DIRS_CACHE_MAX:
+        _IGNORED_DIRS_CACHE.clear()
+    _IGNORED_DIRS_CACHE[key] = (sig, result)
+    return result
 
 
 def _is_junction_path(path: str | Path) -> bool:
@@ -276,7 +298,7 @@ def glob_files(args: dict[str, Any], ctx: ToolContext) -> str:
 
     for entry in walk_files(root, skip, max_depth=depth, denied=denied_reads(ctx), file_filter=_match_entry):
         try:
-            matches.append((entry.stat().st_mtime, entry.path))
+            matches.append((entry.stat(follow_symlinks=False).st_mtime, entry.path))
         except OSError:
             continue
     matches.sort(reverse=True)
@@ -295,10 +317,6 @@ def glob_files(args: dict[str, Any], ctx: ToolContext) -> str:
 @functools.lru_cache(maxsize=8)
 def _ripgrep_found(which: Callable[[str], str | None], path_env: str | None) -> bool:
     return bool(which("rg"))
-
-
-def _ripgrep_available(which: Callable[[str], str | None]) -> bool:
-    return _ripgrep_found(which, env_raw("PATH") if env_present("PATH") else None)
 
 
 def _resolve_rg_candidate(raw_file: str, workdir: Path, workdir_resolved: Path) -> Path:
@@ -498,7 +516,7 @@ def grep_files(args: dict[str, Any], ctx: ToolContext) -> str:
     limit = None if raw_limit is not None and int(raw_limit) == 0 else max(1, min(int(raw_limit or int_constant("GLOB_MAX_MATCHES")), 2000))
     skip = max(0, int(args.get("offset") or 0))
     denied = denied_reads(ctx)
-    if _ripgrep_available(shutil.which) and denied is None:
+    if _ripgrep_found(shutil.which, env_raw("PATH") if env_present("PATH") else None) and denied is None:
         # --sort path：rg 預設並行、檔案順序每次不同；分頁（offset）要每次都是同一個順序
         cmd = ["rg", "--no-heading", "--with-filename", "--line-number", "--color=never", "--path-separator", "/",
                "--sort", "path"]

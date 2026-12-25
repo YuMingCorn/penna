@@ -12,13 +12,13 @@ from typing import (
     TYPE_CHECKING,
     Any,
     NamedTuple,
-    cast,
 )
 
 from penna.config.defaults import int_constant
-from penna.model.client import repair_tool_json
+from penna.model.json_repair import repair_tool_json
 from penna.permission.engine import CheckScope, Decision
-from penna.runtime.core.hooks import HookDispatcher, HookOrigin, ToolGate
+from penna.runtime.core.hook_origin import HookOrigin
+from penna.runtime.core.hooks import HookDispatcher, ToolGate
 from penna.runtime.core.loop_guard import LoopBreak, LoopGuard
 from penna.runtime.limits import bounded_gather, settle
 from penna.tools.base import Tool, ToolContext, ToolOutput, ToolRegistry, limit_output
@@ -981,9 +981,13 @@ class StreamingToolExecutor:
 
 def _sync_runner(run: Any) -> Callable[[dict[str, Any], ToolContext], Any] | None:
     fn = getattr(run, "sync_fn", None)
-    if callable(fn):
-        return cast(Callable[[dict[str, Any], ToolContext], Any], fn)
-    return None
+    if not callable(fn):
+        return None
+
+    def _call(args: dict[str, Any], ctx: ToolContext) -> Any:
+        return fn(args, ctx)
+
+    return _call
 
 
 def _discard_task_exception(task: asyncio.Future[Any]) -> None:

@@ -73,14 +73,15 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, Literal
 
 import httpx
 
 from penna.config.defaults import int_constant
 from penna.config.primitives import ChildEnv
-from penna.model.client import repair_tool_json
+from penna.model.json_repair import repair_tool_json
 from penna.model.structured import OutputSchema, call_stream, extract_structured_json
+from penna.runtime.core.hook_origin import HookOrigin
 from penna.runtime.limits import bounded_gather
 from penna.sandbox.sandbox import SandboxPolicy, spawn_sandboxed_shell
 from penna.trace.recorder import judge_scope, traced_when_in_judge_scope
@@ -88,7 +89,7 @@ from penna.utils import events as ev
 from penna.utils.humanize import fmt_bytes
 from penna.utils.json_text import loads_untrusted
 from penna.utils.redact import scrub_error_text
-from penna.utils.shell import ProcessTree, collect, decode
+from penna.utils.shell import collect, decode
 
 HookEvent = Literal["before_tool", "after_tool", "after_edit", "on_stop", "on_error", "on_permission_denied",
                     "session_start", "session_end", "user_prompt_submit", "subagent_start", "subagent_stop",
@@ -255,13 +256,6 @@ class PromptGate:
     blocked: bool = False
     reason: str = ""
     context: str = ""
-
-
-@dataclass(frozen=True)
-class HookOrigin:
-    session: Any
-    agent_name: str
-    depth: int = 0
 
 
 def _loads_object(text: str) -> dict[str, Any] | None:
@@ -625,7 +619,7 @@ class HookDispatcher:
             return HookOutcome(error=f"無法執行：{e}"), None
         # 用 ASCII 跳脫：Windows 上的 hook 程式常以 cp950 讀 stdin，非 ASCII 字元會解碼失敗
         data = json.dumps(payload, ensure_ascii=True).encode("ascii")
-        res = await collect(proc, cast(ProcessTree, tree), spec.timeout, data)
+        res = await collect(proc, tree, spec.timeout, data)
         if res.timed_out:
             return HookOutcome(error=f"逾時（{spec.timeout} 秒）"), None
         if res.output_truncated:

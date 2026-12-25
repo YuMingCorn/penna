@@ -19,6 +19,7 @@ from penna.config.primitives import is_placeholder_api_key
 from penna.context.compact import (
     CompactionConfig,
     MessageTokenMemo,
+    OccurrencePathResolver,
     RehydrationResult,
     SummaryCut,
     clear_old_tool_outputs,
@@ -69,7 +70,7 @@ from penna.model.client import (
 )
 from penna.model.pool import NoModelConfiguredError
 from penna.runtime.core.executor import workdir_relative_path as _workdir_relative_path
-from penna.runtime.core.hooks import HookOrigin
+from penna.runtime.core.hook_origin import HookOrigin
 from penna.trace.recorder import traced
 from penna.utils import events as ev
 from penna.utils.redact import MIN_LITERAL_SECRET_CHARS, redact
@@ -197,8 +198,7 @@ def _output_path_for(agent: Agent) -> Callable[..., str] | None:
         full = entries[occurrence] if 0 <= occurrence < len(entries) else entries[-1]
         return _workdir_relative_path(Path(full), workdir) if full else ""
 
-    setattr(path_for, "_supports_occurrence", True)
-    return path_for
+    return OccurrencePathResolver(path_for)
 
 
 _SAFE_SPILL_SID = re.compile(r"[^A-Za-z0-9_.-]+")
@@ -1075,7 +1075,8 @@ async def _execute_summary_call(
                     reservation.release()
                     reservation = None
                 fallback = await _dispatch_summary(agent, deferrable=False, background=False, explicit="tier1")
-                assert fallback is not None
+                if fallback is None:
+                    raise RuntimeError("tier1 compaction dispatch returned None")
                 dispatched = fallback
                 reservation = fallback.reservation
         timeout_s = _effective_summary_timeout_s(dispatched.model)
@@ -1190,7 +1191,8 @@ class LLMSummarizer:
                                protect=(), spill_dir=spill_dir, workdir=agent.scope.workdir, session_path=session_path)
         try:
             dispatched = await _dispatch_summary(agent, deferrable=False, background=False)
-            assert dispatched is not None
+            if dispatched is None:
+                raise RuntimeError("non-deferrable compaction dispatch returned None")
         except NoModelConfiguredError as e:
             session.log("summary_failed", agent=name, error=redact(f"{type(e).__name__}: {e}"))
             tokens.low_yield_clears = 0

@@ -55,7 +55,6 @@ _BINARY_MAGICS = (
     b"\xff\xd8\xff",
     b"SQLite format 3\x00",
 )
-_TEXT_WHITESPACE = frozenset("\r\n\t\f\v")
 _CONTROL_BYTES = frozenset((*range(0x00, 0x09), *range(0x0E, 0x20), 0x7F))
 _CONTROL_BYTES_TABLE = bytes(_CONTROL_BYTES)
 # U+3000 (ideographic space) is excluded because it is not printable.

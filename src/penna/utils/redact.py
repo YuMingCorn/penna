@@ -157,7 +157,7 @@ def redact(text: str) -> str:
         updated = patterns[0][0].sub(patterns[0][1], text)
         if updated is not text:
             text = updated
-            if is_ascii:
+            if is_ascii and ("=" in text or ":" in text):
                 low = text.lower()
     if ("=" in text or ":" in text) and (
         any(h in low for h in _KV_HINTS) or ("key" in low and ("api" in low or "access" in low))

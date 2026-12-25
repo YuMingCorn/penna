@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import itertools
 import json
@@ -15,7 +14,7 @@ from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path, PurePosixPath
-from typing import Any, Literal, Protocol, cast, get_args
+from typing import Any, Literal, Protocol, get_args
 from urllib.parse import quote, unquote
 
 from penna.config.defaults import int_constant
@@ -30,7 +29,7 @@ from penna.context.frontmatter import (
     read_frontmatter_head,
     strip_frontmatter,
 )
-from penna.model.client import repair_tool_json
+from penna.model.json_repair import repair_tool_json
 from penna.model.structured import OutputSchema, call_stream, extract_structured_json
 from penna.utils.file_lock import file_lock
 from penna.utils.gitroot import git_repo_root
@@ -339,7 +338,46 @@ def file_sha256(path: Path | str) -> str:
     return h.hexdigest()
 
 
-@dataclass(frozen=True)
+_MAX_STORE_CACHE_ENTRIES = 64
+_MAX_TOKEN_CACHE_ENTRIES = 4096
+_MAX_SAFE_ROOT_CACHE_ENTRIES = 128
+
+_HEADERS_FILE_CACHE: dict[str, dict[str, tuple[int, int, int, MemoryHeader]]] = {}
+_HEADER_TOKENS_CACHE: dict[tuple[str, str, str], tuple[frozenset[str], frozenset[str]]] = {}
+_SAFE_ROOT_CACHE: dict[tuple[str, str, str, str, str, str], bool] = {}
+
+
+def _invalidate_store_cache(root: Path | str) -> None:
+    key = os.path.normcase(os.path.abspath(root))
+    _HEADERS_FILE_CACHE.pop(key, None)
+
+
+def _header_token_sets(h: MemoryHeader) -> tuple[frozenset[str], frozenset[str]]:
+    key = (h.rel, h.name, h.description)
+    cached = _HEADER_TOKENS_CACHE.get(key)
+    if cached is not None:
+        return cached
+    strong = frozenset(_tokens(h.name))
+    weak = frozenset(_tokens(h.description + " " + h.rel.removesuffix(".md").replace("-", " ").replace("/", " ")) - strong)
+    if len(_HEADER_TOKENS_CACHE) >= _MAX_TOKEN_CACHE_ENTRIES:
+        _HEADER_TOKENS_CACHE.clear()
+    _HEADER_TOKENS_CACHE[key] = (strong, weak)
+    return strong, weak
+
+
+def _as_memory_type(kind: str) -> MemoryType | None:
+    if kind == "user":
+        return "user"
+    if kind == "feedback":
+        return "feedback"
+    if kind == "project":
+        return "project"
+    if kind == "reference":
+        return "reference"
+    return None
+
+
+@dataclass(frozen=True, slots=True)
 class MemoryHeader:
     rel: str
     name: str
@@ -390,11 +428,19 @@ class FileMemoryStore:
             root_real = os.path.normcase(_realpath_with_missing_tail(root_abs))
         except PathTraversalError:
             return []
+        cache_key = os.path.normcase(root_abs)
+        prev_files = _HEADERS_FILE_CACHE.get(cache_key)
+        if prev_files is None:
+            if len(_HEADERS_FILE_CACHE) >= _MAX_STORE_CACHE_ENTRIES:
+                _HEADERS_FILE_CACHE.clear()
+            prev_files = {}
+            _HEADERS_FILE_CACHE[cache_key] = prev_files
+        new_files: dict[str, tuple[int, int, int, MemoryHeader]] = {}
         found: list[MemoryHeader] = []
         scope = self.scope
         reserved = _RESERVED_ROOT_FILES
-        valid_types = MEMORY_TYPES
         reparse_attr = _REPARSE_POINT_ATTR
+        max_headers = int_constant("MEMORY_MAX_HEADERS")
         stack: list[tuple[str, str, int]] = [(root_abs, "", 0)]
         while stack:
             cur_dir, rel_prefix, depth = stack.pop()
@@ -437,34 +483,54 @@ class FileMemoryStore:
                                 is_sym = True
                         if is_sym:
                             path = _contain(entry.path, root_abs, root_real)
-                            mtime = os.stat(path).st_mtime
+                            st = os.stat(path)
                             rel = path.relative_to(root_abs).as_posix()
-                            read_target = path
+                            read_target: Path | None = path
                             fallback_name = path.stem
                         else:
-                            _reject_unsafe_path_syntax(name)
-                            mtime = (st if st is not None else entry.stat(follow_symlinks=False)).st_mtime
+                            st = st if st is not None else entry.stat(follow_symlinks=False)
                             rel = f"{rel_prefix}{name}"
-                            read_target = Path(entry.path)
+                            read_target = None
                             fallback_name = ""
-                        meta = parse_simple_frontmatter(_read_head(read_target))
+                        mtime_ns = st.st_mtime_ns
+                        file_size = st.st_size
+                        cached_entry = prev_files.get(rel)
+                        if (
+                            cached_entry is not None
+                            and cached_entry[0] == mtime_ns
+                            and cached_entry[1] == file_size
+                            and cached_entry[3].scope == scope
+                            and cached_entry[2] == int(is_sym)
+                        ):
+                            hdr = cached_entry[3]
+                            new_files[rel] = cached_entry
+                            found.append(hdr)
+                            continue
+                        if not is_sym:
+                            _reject_unsafe_path_syntax(name)
+                            read_target = Path(entry.path)
+                        target_path = read_target if read_target is not None else Path(entry.path)
+                        meta = parse_simple_frontmatter(_read_head(target_path))
                     except (PathTraversalError, OSError):
                         continue
                     head_name = meta.get("name", "").strip()
                     if not head_name:
                         head_name = fallback_name or Path(name).stem
                     kind = meta.get("type", "").strip().lower()
-                    found.append(MemoryHeader(
+                    hdr = MemoryHeader(
                         rel=rel,
                         name=head_name,
                         description=" ".join(meta.get("description", "").split()),
-                        type=cast(MemoryType, kind) if kind in valid_types else None,
-                        mtime=mtime,
+                        type=_as_memory_type(kind),
+                        mtime=st.st_mtime,
                         scope=scope,
                         modified=_valid_iso_date(meta.get("modified", "")),
-                    ))
+                    )
+                    new_files[rel] = (mtime_ns, file_size, int(is_sym), hdr)
+                    found.append(hdr)
+        _HEADERS_FILE_CACHE[cache_key] = new_files
         found.sort(key=lambda h: (-h.mtime, h.rel))
-        return found[:int_constant("MEMORY_MAX_HEADERS")]
+        return found[:max_headers]
 
     def read(self, rel: str) -> str | None:
         try:
@@ -528,26 +594,48 @@ def is_safe_memory_root(store: FileMemoryStore, workdir: Path | None = None) -> 
         root_real = _realpath_with_missing_tail(root_abs)
     except (PathTraversalError, OSError, ValueError):
         return False
-    for candidate in (Path(root_abs), Path(root_real)):
-        for part in candidate.parts:
-            if part.split(":", 1)[0].rstrip(" .").lower() == ".git":
-                return False
     guarded_penna: list[Path] = []
+    cfg_dir_str = ""
     try:
-        guarded_penna.append(user_config_dir())
+        cfg_dir = user_config_dir()
+        guarded_penna.append(cfg_dir)
+        cfg_dir_str = os.path.normcase(os.path.abspath(cfg_dir))
     except (RuntimeError, OSError):
         pass
     home_dir: Path | None = None
+    home_str = ""
     try:
         home_dir = Path.home()
+        home_str = os.path.normcase(os.path.abspath(home_dir))
     except (RuntimeError, OSError):
         home_dir = None
     if home_dir is not None:
         guarded_penna.append(home_dir / ".penna")
+    wd_str = os.path.normcase(os.path.abspath(workdir)) if workdir is not None else ""
+    safe_key = (
+        store.source,
+        os.path.normcase(root_abs),
+        os.path.normcase(root_real),
+        wd_str,
+        cfg_dir_str,
+        home_str,
+    )
+    cached_safe = _SAFE_ROOT_CACHE.get(safe_key)
+    if cached_safe is not None:
+        return cached_safe
+    def _cache_safe(val: bool) -> bool:
+        if len(_SAFE_ROOT_CACHE) >= _MAX_SAFE_ROOT_CACHE_ENTRIES:
+            _SAFE_ROOT_CACHE.clear()
+        _SAFE_ROOT_CACHE[safe_key] = val
+        return val
+    for candidate in (Path(root_abs), Path(root_real)):
+        for part in candidate.parts:
+            if part.split(":", 1)[0].rstrip(" .").lower() == ".git":
+                return _cache_safe(False)
     root_path = Path(root_abs)
     for pdir in guarded_penna:
         if _overlaps(root_path, pdir):
-            return False
+            return _cache_safe(False)
     root_abs_norm = os.path.normcase(root_abs)
     root_real_norm = os.path.normcase(root_real)
     if home_dir is not None:
@@ -555,9 +643,9 @@ def is_safe_memory_root(store: FileMemoryStore, workdir: Path | None = None) -> 
             home_abs = os.path.normcase(os.path.abspath(home_dir))
             home_real = os.path.normcase(_realpath_with_missing_tail(os.path.abspath(home_dir)))
         except (PathTraversalError, OSError, ValueError):
-            return False
+            return _cache_safe(False)
         if _within(home_abs, root_abs_norm) or _within(home_real, root_real_norm):
-            return False
+            return _cache_safe(False)
     if workdir is not None:
         try:
             wd_roots = {Path(os.path.abspath(workdir)), Path(os.path.abspath(git_repo_root(workdir)))}
@@ -565,17 +653,17 @@ def is_safe_memory_root(store: FileMemoryStore, workdir: Path | None = None) -> 
             wd_roots = {Path(os.path.abspath(workdir))}
         for wd in wd_roots:
             if _overlaps(root_path, wd / ".git"):
-                return False
+                return _cache_safe(False)
             wd_penna_abs = os.path.abspath(wd / ".penna")
             if _within(root_abs_norm, os.path.normcase(wd_penna_abs)):
-                return False
+                return _cache_safe(False)
             try:
                 wd_penna_real = os.path.normcase(_realpath_with_missing_tail(wd_penna_abs))
                 if _within(root_real_norm, wd_penna_real):
-                    return False
+                    return _cache_safe(False)
             except (PathTraversalError, OSError, ValueError):
-                return False
-    return True
+                return _cache_safe(False)
+    return _cache_safe(True)
 
 
 def resolve_stores(
@@ -1544,6 +1632,7 @@ def write_memory_checked(
         write_atomic(target, data)
         digest = content_sha256(data)
         _record_hash_unlocked(store, rel_posix, digest)
+        _invalidate_store_cache(store.root)
         if patch_index:
             _patch_index_upsert_unlocked(store, rel_posix)
     return digest
@@ -1572,6 +1661,7 @@ def delete_memory(store: FileMemoryStore, rel_path: str | Path) -> Path:
         if target.is_dir():
             raise IsADirectoryError(f"cannot delete directory: {rel_path}")
         target.unlink()
+        _invalidate_store_cache(store.root)
         rel_posix = rel.as_posix()
         _remove_hash_unlocked(store, rel_posix)
         _patch_index_remove_unlocked(store, rel_posix)
@@ -1784,9 +1874,8 @@ def keyword_select(headers: list[MemoryHeader], user_prompt: str, limit: int) ->
         return []
     scored: list[tuple[int, int, MemoryHeader]] = []
     for i, h in enumerate(headers):
-        strong = _tokens(h.name)
-        weak = _tokens(h.description + " " + h.rel.removesuffix(".md").replace("-", " ").replace("/", " "))
-        score = 2 * len(want & strong) + len(want & (weak - strong))
+        strong, weak_only = _header_token_sets(h)
+        score = 2 * len(want & strong) + len(want & weak_only)
         if score > 0:
             scored.append((-score, i, h))
     scored.sort(key=lambda t: (t[0], t[1]))
@@ -1905,6 +1994,8 @@ async def select_relevant_memories(headers: list[MemoryHeader], user_prompt: str
     if max_selected <= 0 or not headers:
         return MemorySelection([], "none")
     if model is not None:
+        import asyncio
+
         act_id = ""
         if activity_registry is not None and hasattr(activity_registry, "register_activity"):
             act_id = f"recall-{next(_RECALL_ACTIVITY_IDS)}"

@@ -320,7 +320,8 @@ class WindowsJobObject:
 
     def _configure(self) -> None:
         if sys.platform == "win32":
-            assert self._handle is not None
+            if self._handle is None:
+                raise RuntimeError("WindowsJobObject handle is not initialized")
             info = _JobExtendedLimits()
             flags = _JOB_LIMIT_KILL_ON_JOB_CLOSE
             if self.memory_limit_bytes is not None and self.memory_limit_bytes > 0:

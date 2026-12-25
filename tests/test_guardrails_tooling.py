@@ -608,7 +608,7 @@ def test_live_repo_baseline_json_schema_is_valid() -> None:
     assert baseline.schema_version == 1
     budgets = startup_probe.parse_budgets(baseline.startup_budgets)
     assert len(budgets) == len(startup_probe.DEFAULT_PROBES)
-    assert budgets["import_cli_app"].max_tracemalloc_kib == 3448.0
+    assert budgets["import_cli_app"].max_tracemalloc_kib == 3416.8
     assert startup_probe.effective_max_tracemalloc_kib(budgets["import_cli_app"], "linux") == 6201.4
     assert budgets["import_cli_screen"].max_tracemalloc_kib == 20389.5
     assert startup_probe.effective_max_tracemalloc_kib(budgets["import_cli_screen"], "linux") == 31750.1
@@ -703,6 +703,58 @@ def test_guard_catches_parent_package_cycle_via_from_import(tmp_path: Path) -> N
     )
     report_clean = guard.evaluate_guard(repo, baseline, with_mypy_cli=False)
     assert not any(v.rule_id == "boundary.module_cycle" for v in report_clean.violations)
+
+
+def test_guard_catches_worker_source_syntax_security_and_undefined_names(tmp_path: Path) -> None:
+    repo = _scaffold_min_repo(tmp_path)
+    remote_dir = repo / "src" / "penna" / "tools" / "remote"
+    remote_dir.mkdir(parents=True, exist_ok=True)
+    worker_py = remote_dir / "worker_src.py"
+
+    worker_py.write_text(
+        '"""Embedded worker."""\n\n'
+        "WORKER_SOURCE: str = r'''\n"
+        "import json\n"
+        "def run(x):\n"
+        "    return json.dumps({'x': x})\n"
+        "'''\n",
+        encoding="utf-8",
+    )
+    baseline = guard.build_baseline_from_repo(repo, with_mypy_cli=False)
+    assert guard.evaluate_guard(repo, baseline, with_mypy_cli=False).ok
+
+    worker_py.write_text(
+        '"""Embedded worker."""\n\n'
+        "WORKER_SOURCE: str = r'''\n"
+        "def broken(:\n"
+        "    pass\n"
+        "'''\n",
+        encoding="utf-8",
+    )
+    syntax_report = guard.evaluate_guard(repo, baseline, with_mypy_cli=False)
+    assert any(v.rule_id == "security.worker_source_syntax" for v in syntax_report.violations)
+
+    worker_py.write_text(
+        '"""Embedded worker."""\n\n'
+        "WORKER_SOURCE: str = r'''\n"
+        "import subprocess\n"
+        "def bad():\n"
+        "    try:\n"
+        "        eval('1+1')\n"
+        "        subprocess.run(['echo', 'hi'], shell=True)\n"
+        "        return MISSING_CONST\n"
+        "    except:\n"
+        "        return None\n"
+        "'''\n",
+        encoding="utf-8",
+    )
+    report = guard.evaluate_guard(repo, baseline, with_mypy_cli=False)
+    rule_ids = {v.rule_id for v in report.violations}
+    assert "security.dangerous_calls" in rule_ids
+    assert "security.shell_true" in rule_ids
+    assert "quality.bare_except" in rule_ids
+    assert "security.worker_source_undefined_name" in rule_ids
+    assert any("MISSING_CONST" in v.message for v in report.violations)
 
 
 def test_verify_fast_step_runs_cleanly_on_repo() -> None:

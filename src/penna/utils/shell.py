@@ -12,7 +12,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from penna.config.primitives import env_raw, env_setdefault, env_str
 
@@ -194,7 +194,12 @@ async def wait_exited(proc: asyncio.subprocess.Process, interval: float = 0.05) 
         await asyncio.sleep(interval)
 
 
-async def collect(proc: asyncio.subprocess.Process, tree: "ProcessTree", timeout: float,
+class ProcessTreeLike(Protocol):
+    async def terminate(self, grace: float = ...) -> None: ...
+    def kill(self) -> None: ...
+
+
+async def collect(proc: asyncio.subprocess.Process, tree: ProcessTreeLike, timeout: float,
                   data: bytes | None = None, *, max_bytes: int | None = MAX_STREAM_BYTES,
                   on_progress: Callable[[int], None] | None = None) -> Collected:
     """讀 proc 的 stdout/stderr（各留頭尾共 CAPTURE_LIMIT），等它結束，最後一定結束整棵樹。

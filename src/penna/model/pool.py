@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from functools import partial
-from typing import TYPE_CHECKING, Any, Literal, Protocol, cast, runtime_checkable
+from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
 import httpx
+
+logger = logging.getLogger(__name__)
 
 from penna.config.defaults import float_constant, int_constant
 from penna.config.primitives import (
@@ -57,15 +60,12 @@ if TYPE_CHECKING:
     from penna.context.config import Config
     from penna.context.settings import Settings
 
+from penna.model.tiers import MODEL_TIERS as _MODEL_TIERS
+from penna.model.tiers import normalize_tier, parse_tier_hint
+
+MODEL_TIERS = _MODEL_TIERS
+
 VALID_ROLES = ("lead", "subagent", "classifier", "compact")
-MODEL_TIERS = ("tier1", "tier2")
-_TIER_ALIASES: dict[str, str] = {
-    "tier1": "tier1",
-    "primary": "tier1",
-    "tier2": "tier2",
-    "fast": "tier2",
-    "low": "tier2",
-}
 _WORKLOAD_ROLES: dict[str, str] = {
     "subagent": "subagent",
     "summary": "compact",
@@ -75,22 +75,11 @@ _WORKLOAD_ROLES: dict[str, str] = {
 }
 
 
-def parse_tier_hint(raw: Any) -> str | None:
-    """Parse a canonical or legacy tier name (`tier1`/`primary`, `tier2`/`fast`/`low`); None if not a tier."""
-    key = str(raw or "").strip().lower()
-    return _TIER_ALIASES.get(key)
-
-
-def normalize_tier(raw: Any) -> str:
-    """Normalize any configured or legacy tier value to `tier1` or `tier2` (default `tier1`)."""
-    return parse_tier_hint(raw) or "tier1"
-
-
 @dataclass(frozen=True)
 class DispatchDecision:
     """Result of unified auxiliary slot-aware dispatch (ADR 0004)."""
     node_name: str
-    model: OpenAIModel | RoleModel
+    model: OpenAIModel | RoleModel | ModelClient
     reservation: SlotReservation | None = None
     pinned: bool = False
     overflowed: bool = False
@@ -225,12 +214,12 @@ async def _stream_with_priority(priority: int, stream: AsyncIterator[ev.Event]) 
 
 
 class RoleModel:
-    base: OpenAIModel
+    base: OpenAIModel | ModelClient
     overrides: Sampling
     name: str
     priority: int | None
 
-    def __init__(self, base: OpenAIModel, overrides: Sampling, *, priority: int | None = None) -> None:
+    def __init__(self, base: OpenAIModel | ModelClient, overrides: Sampling, *, priority: int | None = None) -> None:
         object.__setattr__(self, "base", base)
         object.__setattr__(self, "overrides", overrides)
         object.__setattr__(self, "priority", priority)
@@ -243,11 +232,15 @@ class RoleModel:
 
     @property
     def sampling(self) -> Sampling:
-        return self.overrides.over(self.base.sampling)
+        base_sampling = self.base.sampling if isinstance(self.base, OpenAIModel) else Sampling()
+        return self.overrides.over(base_sampling)
 
     def stream(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], *,
                output_schema: OutputSchema | None = None) -> AsyncIterator[ev.Event]:
-        stream = self.base.stream(messages, tools, sampling=self.overrides, output_schema=output_schema)
+        if isinstance(self.base, OpenAIModel):
+            stream = self.base.stream(messages, tools, sampling=self.overrides, output_schema=output_schema)
+        else:
+            stream = call_stream(self.base, messages, tools, sampling=self.overrides, output_schema=output_schema)
         if self.priority is None:
             return stream
         return _stream_with_priority(self.priority, stream)
@@ -454,7 +447,7 @@ def _entry_url(entry: dict[str, Any]) -> str:
     return str(entry.get("base_url") or entry.get("url") or entry.get("ip") or "").strip()
 
 
-def _node_from_entry(nname: str, entry: dict[str, Any], cfg: "Config", errors: list[str], *, base_url: str,
+def _node_from_entry(nname: str, entry: dict[str, Any], default_temperature: float, errors: list[str], *, base_url: str,
                      model: str, api_key: str, api_key_env: str, engine: str,
                      provider: str = LOCAL_PROVIDER) -> ModelNodeConfig:
     where = f"models.nodes.{nname}"
@@ -469,7 +462,7 @@ def _node_from_entry(nname: str, entry: dict[str, Any], cfg: "Config", errors: l
         tier=normalize_tier(entry.get("tier") or "tier1"),
         context_tokens=_parse_context_tokens(where, entry.get("context_tokens"), errors),
         max_concurrency=_parse_limit(where, entry.get("max_concurrency"), errors),
-        temperature=_node_temperature(entry.get("temperature"), cfg.temperature),
+        temperature=_node_temperature(entry.get("temperature"), default_temperature),
         sampling=_parse_sampling(where, entry, errors),
         provider=provider,
     )
@@ -673,7 +666,7 @@ def default_node_config(settings: "Settings", cfg: "Config", errors: list[str] |
     engine = _parse_engine_setting("models.nodes.default", entry, errors)
     if engine == AUTO:
         engine = getattr(cfg, "engine", AUTO) or AUTO
-    return _node_from_entry("default", entry, cfg, errors, base_url=base_url, model=model, api_key=api_key,
+    return _node_from_entry("default", entry, cfg.temperature, errors, base_url=base_url, model=model, api_key=api_key,
                             api_key_env=api_key_env, engine=engine, provider=provider)
 
 
@@ -780,7 +773,7 @@ class ModelPool:
         routing: RoleRouting | None = None,
         fallback_order: list[str] | None = None,
         *,
-        instances: dict[str, OpenAIModel] | None = None,
+        instances: dict[str, OpenAIModel | ModelClient] | None = None,
         repetition_config: RepetitionConfig | None = None,
         base_sampling: Sampling | None = None,
         role_sampling: dict[str, Sampling] | None = None,
@@ -811,7 +804,7 @@ class ModelPool:
         self.configs: dict[str, ModelNodeConfig] = dict(nodes or {})
         self.routing: RoleRouting = routing or RoleRouting()
         self.fallback_order: list[str] = list(fallback_order or [])
-        self.models: dict[str, OpenAIModel] = {}
+        self.models: dict[str, OpenAIModel | ModelClient] = {}
         self.attached: list[OpenAIModel] = []
         provided = instances or {}
         for name, cfg in self.configs.items():
@@ -847,8 +840,8 @@ class ModelPool:
         for cb in list(self._slot_listeners):
             try:
                 cb()
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception:  # noqa: BLE001 - isolate slot listener errors
+                logger.debug("slot listener callback failed", exc_info=True)
 
     def apply_window_settings(self) -> None:
         for name, m in self.models.items():
@@ -898,6 +891,8 @@ class ModelPool:
     def set_base_sampling(self, base: Sampling) -> None:
         self.base_sampling = base
         for name, m in self.models.items():
+            if not isinstance(m, OpenAIModel):
+                continue
             node = self.configs.get(name)
             node_sampling = node.sampling if node is not None else Sampling()
             m.sampling = replace(node_sampling.over(base), temperature=m.temperature)
@@ -922,7 +917,7 @@ class ModelPool:
             context_tokens=context_tokens,
             provider=getattr(model, "provider", "") or LOCAL_PROVIDER,
         )
-        return cls({name: cfg}, RoleRouting(lead=name), instances={name: cast(OpenAIModel, model)},
+        return cls({name: cfg}, RoleRouting(lead=name), instances={name: model},
                    repetition_config=repetition_config, global_concurrency=getattr(model, "global_concurrency", None),
                    child_env=child_env)
 
@@ -952,7 +947,7 @@ class ModelPool:
             if not raw_url and provider == LOCAL_PROVIDER:      # 雲端節點可以不寫位址（用該 provider 的預設位址）
                 continue
             pool_nodes[nname] = _node_from_entry(
-                nname, ncfg, cfg, errors,
+                nname, ncfg, cfg.temperature, errors,
                 base_url=node_base_url(provider, raw_url),
                 model=str(ncfg.get("model") or ncfg.get("name") or "").strip(),
                 api_key=str(ncfg.get("api_key") or ncfg.get("apiKey") or "local").strip(),
@@ -999,26 +994,27 @@ class ModelPool:
             return target
         return self.lead_node_name()
 
-    def for_node(self, name: str) -> OpenAIModel:
+    def for_node(self, name: str) -> OpenAIModel | ModelClient:
         if name not in self.models:
             raise KeyError(f"Unknown model node {name!r}; available: {', '.join(self.models)}")
         return self.models[name]
 
-    def _role_model(self, role: str, node: str) -> OpenAIModel | RoleModel:
+    def _role_model(self, role: str, node: str) -> OpenAIModel | RoleModel | ModelClient:
         overrides = self.role_sampling.get(role)
         priority = PRIORITY_LEAD if role == "lead" else None
+        base = self.models[node]
         if overrides is None and priority is None:
-            return self.models[node]
+            return base
         view = self._role_views.get((role, node))
         if view is None:
             view = self._role_views[(role, node)] = RoleModel(
-                self.models[node],
+                base,
                 overrides if overrides is not None else Sampling(),
                 priority=priority,
             )
         return view
 
-    def for_role(self, role: str) -> OpenAIModel | RoleModel:
+    def for_role(self, role: str) -> OpenAIModel | RoleModel | ModelClient:
         """角色的模型；這個角色有取樣覆寫時回傳快取的 RoleModel（同一角色與節點永遠是同一個物件）。
         模型池為空或該角色沒有可用節點時丟出 NoModelConfiguredError。"""
         node = self.role_node_name(role)
@@ -1419,7 +1415,7 @@ class ModelPool:
         explicit: str = "",
         preferred_tiers: Sequence[str] = ("tier1", "tier2"),
         background: bool = False,
-    ) -> OpenAIModel | RoleModel:
+    ) -> OpenAIModel | RoleModel | ModelClient:
         """統一 tier1/tier2 子代理派發（同步入口）：
         explicit（指定節點名或 tier）> settings 明確指派 routing.subagent（健康時固定）> 依可用性、空閒槽位與偏好 tier 自動選擇。"""
         if not self.models:
@@ -1457,7 +1453,7 @@ class ModelPool:
         chosen = min(self.models, key=_score)
         return self._role_model("subagent", chosen)
 
-    def for_tier(self, tier: str) -> OpenAIModel | RoleModel:
+    def for_tier(self, tier: str) -> OpenAIModel | RoleModel | ModelClient:
         raw = (tier or "").strip()
         matched = self._match_node_name(raw)
         if matched is not None:
@@ -1546,10 +1542,6 @@ class ModelPool:
         raw_nodes = getattr(settings, "nodes", None) or {}
         target_nodes: dict[str, ModelNodeConfig] = {}
 
-        class _TempCfg:
-            def __init__(self, temperature: float) -> None:
-                self.temperature = temperature
-
         base_temp = (
             float(getattr(cfg, "temperature", 0.0))
             if cfg is not None
@@ -1584,7 +1576,7 @@ class ModelPool:
                 _node_from_entry(
                     nname,
                     raw_entry,
-                    cast(Any, _TempCfg(node_temp)),
+                    node_temp,
                     parse_errors,
                     base_url=node_base_url(provider, raw_url),
                     model=str(raw_entry.get("model") or raw_entry.get("name") or "").strip(),
@@ -1775,7 +1767,7 @@ class ModelPool:
             while name in self.configs:
                 name, n = f"{node_name}-{role}{n}", n + 1
             clone = self.add_node(replace(src_cfg, name=name, model=model_name))
-        if isinstance(src, OpenAIModel):
+        if isinstance(src, OpenAIModel) and isinstance(clone, OpenAIModel):
             if clone.base_url != src.base_url or (not src_cfg.api_key_env and clone.api_key != src.api_key):
                 clone.reconfigure(base_url=src.base_url, api_key=src.api_key)
             clone.engine, clone.sampling = src.engine, src.sampling
@@ -1802,7 +1794,7 @@ class ModelPool:
         self.configs[node_name] = replace(self.configs[node_name], model=m.name)
         return node_name
 
-    def switch_role(self, role: str, target: str) -> tuple[str, OpenAIModel | RoleModel]:
+    def switch_role(self, role: str, target: str) -> tuple[str, OpenAIModel | RoleModel | ModelClient]:
         """熱切換某角色的節點或模型：支援 `<node>`、`<node>:<model>` 或 `<model>`。
         只動這個角色：換模型時，若別的角色也用同一個節點，就複製成這個角色自己的節點，不去改共用的節點。
         回傳 (節點名稱, for_role(role))：角色有取樣覆寫時是同一個 RoleModel，loop 的 failover 判斷才認得它。"""
@@ -1849,12 +1841,18 @@ class ModelPool:
             ep = getattr(self.models[n], "endpoint", None)
             if ep is not None and hasattr(ep, "clear_slots_cache"):
                 ep.clear_slots_cache()
-        infos = await bounded_gather(int_constant("IO_FANOUT"), [partial(self.models[n].probe_engine, timeout=timeout) for n in names])
-        for n, info in zip(names, infos):
+        probe_calls = [
+            partial(m.probe_engine, timeout=timeout)
+            for n in names
+            if isinstance((m := self.models[n]), OpenAIModel)
+        ]
+        probe_names = [n for n in names if isinstance(self.models[n], OpenAIModel)]
+        infos = await bounded_gather(int_constant("IO_FANOUT"), probe_calls)
+        for n, info in zip(probe_names, infos):
             apply = getattr(self.models[n], "apply_probe", None)
             if apply is not None:
                 apply(info)
-        return dict(zip(names, infos))
+        return dict(zip(probe_names, infos))
 
     def breaker(self, node_name: str) -> CircuitBreaker:
         br = self._breakers.get(node_name)
@@ -1932,19 +1930,78 @@ class ModelPool:
                                on_retry=on_retry, output_schema=output_schema),
         )
 
+    def _disable_connect_retries(self, names: list[str]) -> None:
+        for each in names:
+            node_model = self.models[each]
+            if isinstance(node_model, OpenAIModel):
+                node_model.connect_retry_budget_s = 0.0
+
+    @staticmethod
+    def _wrap_role_override(
+        model: OpenAIModel | ModelClient,
+        overrides: Sampling | None,
+    ) -> OpenAIModel | RoleModel | ModelClient:
+        if overrides is None:
+            return model
+        return RoleModel(model, overrides)
+
+    def _build_stream_chain(self, primary: str, role: str) -> list[str]:
+        if not self.models or primary not in self.models:
+            raise NoModelConfiguredError(role=role)
+        full = [primary] + [n for n in self.fallback_order if n in self.models and n != primary]
+        chain = [n for n in full if self.breaker(n).usable()] or full
+        if len(full) > 1:
+            self._disable_connect_retries(full)
+        return chain
+
+    @staticmethod
+    def _scoped_retry_cb(retry_cb: RetryCallback | None, node_name: str, role: str) -> RetryCallback | None:
+        if retry_cb is None:
+            return None
+
+        def _forward(status: RetryStatus, _node: str = node_name) -> None:
+            retry_cb(replace(status, node=status.node or _node, role=status.role or role))
+
+        return _forward
+
+    @staticmethod
+    def _single_node_retry_exhausted(chain: list[str], emitted: bool, model: ModelClient, exc: Exception) -> bool:
+        if len(chain) != 1 or emitted or not isinstance(model, OpenAIModel):
+            return False
+        if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
+            budget = (
+                float_constant("MODEL_CONNECT_RETRY_BUDGET_S")
+                if model.connect_retry_budget_s is None
+                else model.connect_retry_budget_s
+            )
+            return budget > 0
+        return isinstance(exc, ModelHTTPError) and exc.status_code in (0, 429, 500, 502, 503, 504)
+
+    def _next_retry_node(self, chain: list[str], untried: list[str], node_name: str, role: str, exc: Exception) -> str:
+        live_chain = [n for n in chain if n in self.models]
+        if not live_chain:
+            raise NoModelConfiguredError(role=role) from exc
+        if untried:
+            return untried[0]
+        if node_name in live_chain:
+            return live_chain[(live_chain.index(node_name) + 1) % len(live_chain)]
+        return live_chain[0]
+
+    def _pick_live_node(self, chain: list[str], tried: list[str], node_name: str, role: str) -> str:
+        if node_name in self.models:
+            return node_name
+        live = [n for n in chain if n in self.models and n not in tried]
+        if not live:
+            raise NoModelConfiguredError(role=role)
+        return live[0]
+
     async def _stream_chain(
         self, primary: str, overrides: Sampling | None, messages: list[dict[str, Any]], tools: list[dict[str, Any]],
         served: dict[str, Any] | None, notify: Callable[[ev.Notice], None] | None, role: str,
         *, on_retry: RetryCallback | None = None,
         output_schema: OutputSchema | None = None,
     ) -> AsyncIterator[ev.Event]:
-        if not self.models or primary not in self.models:
-            raise NoModelConfiguredError(role=role)
-        full = [primary] + [n for n in self.fallback_order if n in self.models and n != primary]
-        chain = [n for n in full if self.breaker(n).usable()] or full
-        if len(full) > 1:   # another node can answer: do not wait for this one to come back, switch at once
-            for each in full:
-                self.models[each].connect_retry_budget_s = 0.0
+        chain = self._build_stream_chain(primary, role)
         retry_cb = on_retry or self.on_retry
 
         def say(text: str) -> list[ev.Event]:
@@ -1958,27 +2015,16 @@ class ModelPool:
         retries = 0
         node_name = chain[0]
         while True:
-            if node_name not in self.models:
-                live = [n for n in chain if n in self.models and n not in tried]
-                if not live:
-                    raise NoModelConfiguredError(role=role)
-                node_name = live[0]
+            node_name = self._pick_live_node(chain, tried, node_name, role)
             tried.append(node_name)
             model = self.models[node_name]
             br = self.breaker(node_name)
             br.begin()
             outcome_recorded = False
             if served is not None:
-                served.update(node=node_name, model=model if overrides is None else RoleModel(model, overrides))
+                served.update(node=node_name, model=self._wrap_role_override(model, overrides))
             emitted = False
-            scoped_cb: RetryCallback | None = None
-            if retry_cb is not None:
-                cur_node = node_name
-
-                def _forward(status: RetryStatus, _node: str = cur_node) -> None:
-                    retry_cb(replace(status, node=status.node or _node, role=status.role or role))
-
-                scoped_cb = _forward
+            scoped_cb = self._scoped_retry_cb(retry_cb, node_name, role)
             try:
                 with bind_retry_callback(scoped_cb):
                     stream = call_stream(model, messages, tools, output_schema=output_schema, sampling=overrides)
@@ -2004,27 +2050,12 @@ class ModelPool:
                         yield n
                     node_name = untried[0]
                     continue
-                if (len(chain) == 1 and not emitted
-                        and isinstance(model, OpenAIModel)):
-                    if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
-                        budget = (float_constant("MODEL_CONNECT_RETRY_BUDGET_S")
-                                  if model.connect_retry_budget_s is None else model.connect_retry_budget_s)
-                        if budget > 0:
-                            raise       # _open_stream 已在這個單一節點上用完連線重試預算，不再放大 3 倍
-                    if isinstance(exc, ModelHTTPError) and exc.status_code in (0, 429, 500, 502, 503, 504):
-                        raise           # _open_stream 已在這個單一節點上用完 HTTP 429/5xx 或內嵌串流錯誤重試，不再放大 3 倍
+                if self._single_node_retry_exhausted(chain, emitted, model, exc):
+                    raise
                 if retries >= self.stream_retries:
                     raise
                 retries += 1
-                live_chain = [n for n in chain if n in self.models]
-                if not live_chain:
-                    raise NoModelConfiguredError(role=role) from exc
-                if untried:
-                    nxt = untried[0]
-                elif node_name in live_chain:
-                    nxt = live_chain[(live_chain.index(node_name) + 1) % len(live_chain)]
-                else:
-                    nxt = live_chain[0]
+                nxt = self._next_retry_node(chain, untried, node_name, role, exc)
                 delay = float_constant("MODEL_RETRY_BACKOFF_S") * 2 ** (retries - 1)
                 if retry_cb is not None:
                     retry_cb(RetryStatus(

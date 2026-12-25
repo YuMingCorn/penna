@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import logging
 import re
 import shlex
 import time
@@ -19,6 +20,8 @@ if TYPE_CHECKING:
 from rich.console import Console
 from rich.markdown import Markdown
 from rich.text import Text
+
+logger = logging.getLogger(__name__)
 
 import penna.cli.clipboard as clipboard
 from penna import __version__
@@ -498,8 +501,8 @@ async def cmd_clear(app: App, args: str) -> Result | None:
                     mark_dirty("status")
         except asyncio.CancelledError:
             raise
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception:  # noqa: BLE001 - best-effort background teardown
+            logger.debug("background session teardown failed", exc_info=True)
 
     app.spawn_background_task(_teardown())
 
@@ -677,13 +680,29 @@ def _strip_incomplete_trailing_tool_group(messages: list[dict[str, object]]) -> 
     return out
 
 
+def _clone_json_value(val: object) -> object:
+    """Clone mutable JSON-like containers without copy.deepcopy memo overhead on immutable scalars."""
+    if val is None or isinstance(val, (str, bytes, int, float, bool)):
+        return val
+    if isinstance(val, dict):
+        return {k: _clone_json_value(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_clone_json_value(item) for item in val]
+    if isinstance(val, tuple):
+        return tuple(_clone_json_value(item) for item in val)
+    return copy.deepcopy(val)
+
+
 def _snapshot_prefix_messages(
     system_prompt: str,
     session_messages: Sequence[Mapping[str, object]],
     question: str,
 ) -> list[dict[str, object]]:
-    """Create a deep read-only prefix snapshot for KV-cache reuse, trimming incomplete trailing tool calls."""
-    copied = [copy.deepcopy(dict(m)) for m in session_messages]
+    """Create a read-only isolated prefix snapshot for KV-cache reuse, trimming incomplete trailing tool calls."""
+    copied: list[dict[str, object]] = [
+        {k: _clone_json_value(v) for k, v in m.items()}
+        for m in session_messages
+    ]
     clean_prefix = _strip_incomplete_trailing_tool_group(copied)
     wrapped = _BTW_SIDE_QUESTION_TEMPLATE.format(question=question.strip())
     return [

@@ -199,6 +199,47 @@ async def test_notice_auto_expires_and_drops_on_typing() -> None:
 
 
 @pytest.mark.asyncio
+async def test_tick_does_not_spin_redraw_with_non_live_panel_or_select_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from rich.text import Text
+
+    screen = _screen()
+    screen.status_fn = lambda: Text("處理中 · 1s")
+    screen.is_idle = lambda: False
+    screen._status_drawn = [("", "閒置")]
+
+    frames = 0
+
+    def _count_frame() -> None:
+        nonlocal frames
+        frames += 1
+
+    monkeypatch.setattr(screen, "_request_frame", _count_frame)
+
+    class _StaticPanel:
+        live = False
+
+    screen.panel = _StaticPanel()
+    tick_task = asyncio.create_task(screen._tick())
+    try:
+        await asyncio.sleep(0.75)
+        assert frames == 0, f"Non-live panel triggered {frames} background redraws"
+    finally:
+        tick_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await tick_task
+
+    # In F2 select mode (mouse capture off, non-empty status prefix), stable status must not spin redraws.
+    screen.panel = None
+    screen._mouse_enabled = False
+    screen._status_fragments()
+    frames = 0
+    screen._refresh_status(force=True)
+    assert frames == 0, f"F2 select-mode status prefix triggered spurious redraw ({frames})"
+
+
+@pytest.mark.asyncio
 async def test_shift_tab_does_not_leak_into_modal_search_or_picker() -> None:
     cycled: list[int] = []
     with create_pipe_input() as pipe_in:

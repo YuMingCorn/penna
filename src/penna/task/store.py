@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import builtins
 import json
+import logging
 import math
 import os
 import re
@@ -18,6 +19,8 @@ from typing import Any
 
 from penna.utils.file_lock import file_lock
 from penna.utils.temp_files import sibling_temp
+
+logger = logging.getLogger(__name__)
 
 if sys.platform == "win32":
     import ctypes
@@ -143,7 +146,7 @@ def _metadata_arg(metadata: Any) -> dict[str, Any]:
     return metadata
 
 
-@dataclass
+@dataclass(slots=True)
 class Task:
     id: str
     subject: str
@@ -219,8 +222,8 @@ class TaskStore:
         for cb in list(self._listeners):
             try:
                 cb()
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception:  # noqa: BLE001 - isolate task store listener errors
+                logger.debug("task store listener failed", exc_info=True)
 
     @classmethod
     def for_workdir(cls, workdir: Path, list_name: str = "default") -> "TaskStore":

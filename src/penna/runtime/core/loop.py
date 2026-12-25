@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, field, replace
@@ -13,6 +14,8 @@ from typing import (
 )
 
 import httpx
+
+logger = logging.getLogger(__name__)
 
 from penna.context.compact import estimate_text, estimate_tokens, is_context_overflow
 from penna.context.memory.store import (
@@ -41,7 +44,7 @@ from penna.runtime.core.executor import (
     StreamingToolExecutor,
     ToolCallState,
 )
-from penna.runtime.core.hooks import HookOrigin
+from penna.runtime.core.hook_origin import HookOrigin
 from penna.runtime.core.loop_guard import (
     LoopGuard,
     LoopGuardConfig,
@@ -1235,8 +1238,8 @@ class TurnRunner:
     def _record_end(self, terminal: ev.Terminal) -> None:
         try:
             self.finalize(terminal)
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception:  # noqa: BLE001 - do not mask turn outcome on finalize error
+            logger.debug("turn finalize failed", exc_info=True)
 
 
 async def query(prompt: str, agent: Agent, *, can_use_tool: CanUseTool | None = None,

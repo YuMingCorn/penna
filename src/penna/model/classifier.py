@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import itertools
 import json
+import logging
 import os
 import re
 import sys
@@ -11,11 +12,14 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from penna.config.defaults import int_constant
-from penna.model.client import ModelClient, repair_tool_json
+from penna.model.client import ModelClient
+from penna.model.json_repair import repair_tool_json
 from penna.model.pool import ModelPool
 from penna.model.structured import OutputSchema, call_stream, extract_structured_json
 from penna.utils import events as ev
 from penna.utils.stream_flags import traced_when_in_judge_scope
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from penna.tools.base import Tool
@@ -223,6 +227,6 @@ class PermissionClassifier:
                     aclose = getattr(stream, "aclose", None)
                     if callable(aclose):
                         await aclose()
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception:  # noqa: BLE001 - best-effort stream close
+                    logger.debug("classifier stream close failed", exc_info=True)
         return verdict, reason

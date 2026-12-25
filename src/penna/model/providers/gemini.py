@@ -29,11 +29,11 @@ import httpx
 
 from penna.model.client import (
     ModelHTTPError,
-    repair_tool_json,
     safe_token_count,
     usage_event,
 )
 from penna.model.client import sse_chunks as _sse_chunks
+from penna.model.json_repair import repair_tool_json
 from penna.model.providers.base import (
     ProviderModel,
     content_text,

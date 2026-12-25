@@ -464,6 +464,207 @@ def fetch_gpqa_optin(cache: Path = CACHE_ROOT) -> dict[str, Any]:
     }
 
 
+def fetch_locomo(cache: Path = CACHE_ROOT) -> dict[str, Any]:
+    """Fetch open-source LoCoMo multi-session dialogue memory dataset (~2.8 MB, zero-auth)."""
+    root = cache / "locomo"
+    root.mkdir(parents=True, exist_ok=True)
+    dest = root / "locomo10.json"
+    url = "https://raw.githubusercontent.com/snap-research/locomo/main/data/locomo10.json"
+    _download_file(url, dest, timeout=120)
+    raw = json.loads(dest.read_text(encoding="utf-8"))
+    convs = len(raw) if isinstance(raw, list) else 0
+    qa_count = sum(len(item.get("qa") or []) for item in raw if isinstance(item, dict)) if isinstance(raw, list) else 0
+    return {
+        "dataset": "locomo",
+        "track": "harness",
+        "conversations": convs,
+        "qa_pairs": qa_count,
+        "bytes": dest.stat().st_size,
+        "root": str(root),
+    }
+
+
+def fetch_bfcl_v4(cache: Path = CACHE_ROOT, *, size: str = "compact") -> dict[str, Any]:
+    """Fetch zero-paywall BFCL v4 Memory + Irrelevance + Multi-Turn subsets from ShishirPatil/gorilla.
+
+    Sizes:
+      - smoke   (~0.1 MB): BFCL_v4_memory + 2 prereq scenarios (customer, finance) + BFCL_v4_irrelevance
+      - compact (~1.1 MB): BFCL_v4_memory + all 5 prereq scenarios + irrelevance + multi_turn_base
+      - full    (~1.1 MB): same as compact (excludes paid SerpAPI web_search subsets)
+    """
+    root = cache / "bfcl_v4"
+    root.mkdir(parents=True, exist_ok=True)
+    base = "https://raw.githubusercontent.com/ShishirPatil/gorilla/main/berkeley-function-call-leaderboard/bfcl_eval/data"
+    scenarios = ("customer", "finance") if size == "smoke" else ("customer", "finance", "healthcare", "notetaker", "student")
+    rel_files = [
+        "BFCL_v4_memory.json",
+        "possible_answer/BFCL_v4_memory.json",
+        "BFCL_v4_irrelevance.json",
+        *[f"memory_prereq_conversation/memory_{sc}.json" for sc in scenarios],
+    ]
+    if size != "smoke":
+        rel_files.extend([
+            "BFCL_v4_multi_turn_base.json",
+            "possible_answer/BFCL_v4_multi_turn_base.json",
+        ])
+    fetched: list[str] = []
+    for rel in rel_files:
+        _download_file(f"{base}/{rel}", root / rel, timeout=90)
+        fetched.append(rel)
+    total_bytes = sum(p.stat().st_size for p in root.rglob("*") if p.is_file())
+    return {
+        "dataset": "bfcl_v4",
+        "track": "open",
+        "size": size,
+        "files": len(fetched),
+        "scenarios": list(scenarios),
+        "bytes": total_bytes,
+        "root": str(root),
+    }
+
+
+def fetch_tau_bench(cache: Path = CACHE_ROOT, *, size: str = "compact") -> dict[str, Any]:
+    """Fetch official Sierra tau-bench retail/airline DBs, policies, tasks, and pure-Python tools.
+
+    Sizes:
+      - smoke   (~2.5 MB): retail domain only (115 test tasks + DB + tools)
+      - compact (~7.8 MB): retail + airline domains (165 test tasks + DBs + tools)
+      - full    (~7.8 MB): retail + airline domains
+    """
+    root = cache / "tau_bench"
+    root.mkdir(parents=True, exist_ok=True)
+    raw_base = "https://raw.githubusercontent.com/sierra-research/tau-bench/main/tau_bench/envs"
+    api_base = "https://api.github.com/repos/sierra-research/tau-bench/contents/tau_bench/envs"
+
+    domains = ("retail",) if size == "smoke" else ("retail", "airline")
+    data_files_by_domain = {
+        "retail": ("orders.json", "products.json", "users.json"),
+        "airline": ("flights.json", "reservations.json", "users.json"),
+    }
+    tool_files_by_domain = {
+        "retail": (
+            "calculate.py", "cancel_pending_order.py", "exchange_delivered_order_items.py",
+            "find_user_id_by_email.py", "find_user_id_by_name_zip.py", "get_order_details.py",
+            "get_product_details.py", "get_user_details.py", "list_all_product_types.py",
+            "modify_pending_order_address.py", "modify_pending_order_items.py",
+            "modify_pending_order_payment.py", "modify_user_address.py",
+            "return_delivered_order_items.py", "think.py", "transfer_to_human_agents.py",
+        ),
+        "airline": (
+            "book_reservation.py", "calculate.py", "cancel_reservation.py",
+            "get_reservation_details.py", "get_user_details.py", "list_all_airports.py",
+            "search_direct_flight.py", "search_onestop_flight.py", "send_certificate.py",
+            "think.py", "transfer_to_human_agents.py", "update_reservation_baggages.py",
+            "update_reservation_flights.py", "update_reservation_passengers.py",
+        ),
+    }
+
+    _download_file(f"{raw_base}/tool.py", root / "tool.py", timeout=60)
+    fetched_domains: list[str] = []
+    for dom in domains:
+        dom_dir = root / dom
+        _download_file(f"{raw_base}/{dom}/wiki.md", dom_dir / "wiki.md", timeout=60)
+        _download_file(f"{raw_base}/{dom}/tasks_test.py", dom_dir / "tasks_test.py", timeout=90)
+        for df in data_files_by_domain[dom]:
+            _download_file(f"{raw_base}/{dom}/data/{df}", dom_dir / "data" / df, timeout=120)
+        tool_list = tool_files_by_domain[dom]
+        # Avoid GitHub API rate limits by using known tool filenames directly, with API fallback if missing.
+        for tf in tool_list:
+            try:
+                _download_file(f"{raw_base}/{dom}/tools/{tf}", dom_dir / "tools" / tf, timeout=60)
+            except urllib.error.HTTPError:
+                continue
+        if not list((dom_dir / "tools").glob("*.py")):
+            entries = json.loads(_http_get_bytes(f"{api_base}/{dom}/tools").decode("utf-8"))
+            for item in entries:
+                name = str(item.get("name") or "")
+                if name.endswith(".py") and name != "__init__.py":
+                    _download_file(f"{raw_base}/{dom}/tools/{name}", dom_dir / "tools" / name, timeout=60)
+        fetched_domains.append(dom)
+
+    total_bytes = sum(p.stat().st_size for p in root.rglob("*") if p.is_file())
+    return {
+        "dataset": "tau_bench",
+        "track": "open",
+        "size": size,
+        "domains": fetched_domains,
+        "bytes": total_bytes,
+        "root": str(root),
+    }
+
+
+def fetch_swebench(cache: Path = CACHE_ROOT, *, variant: str = "lite", size: str = "compact") -> dict[str, Any]:
+    """Fetch zero-auth SWE-bench Lite (300) or Verified (500) slices via HF datasets-server.
+
+    Sizes:
+      - smoke   : 5 instances (~60 KB)
+      - compact : 30 instances (~350 KB)
+      - full    : all 300 (lite) or 500 (verified) instances (~2-4 MB)
+    """
+    variant_low = variant.strip().lower()
+    if variant_low == "lite":
+        hf_ds = "princeton-nlp/SWE-bench_Lite"
+        full_count = 300
+    elif variant_low == "verified":
+        hf_ds = "princeton-nlp/SWE-bench_Verified"
+        full_count = 500
+    else:
+        raise ValueError(f"Unsupported SWE-bench variant: {variant!r}")
+
+    target_rows = 5 if size == "smoke" else 30 if size == "compact" else full_count
+    root = cache / "swebench"
+    root.mkdir(parents=True, exist_ok=True)
+    dest = root / f"swebench_{variant_low}.jsonl"
+
+    # Reuse existing file only if it already has >= target_rows.
+    existing_rows = 0
+    if dest.is_file():
+        existing_rows = sum(1 for ln in dest.read_text(encoding="utf-8").splitlines() if ln.strip())
+    if existing_rows >= target_rows:
+        return {
+            "dataset": f"swebench_{variant_low}",
+            "track": "open",
+            "size": size,
+            "rows": existing_rows,
+            "bytes": dest.stat().st_size,
+            "root": str(root),
+        }
+
+    rows: list[dict[str, Any]] = []
+    offset = 0
+    page_size = 100
+    while len(rows) < target_rows:
+        length = min(page_size, target_rows - len(rows))
+        url = (
+            "https://datasets-server.huggingface.co/rows"
+            f"?dataset={urllib.parse.quote(hf_ds, safe='')}&config=default&split=test"
+            f"&offset={offset}&length={length}"
+        )
+        payload = json.loads(_http_get_bytes(url, timeout=90).decode("utf-8"))
+        batch = payload.get("rows") or []
+        if not batch:
+            break
+        for entry in batch:
+            row = entry.get("row") if isinstance(entry, dict) else None
+            if isinstance(row, dict):
+                rows.append(row)
+        offset += len(batch)
+        if len(batch) < length:
+            break
+
+    tmp = dest.with_suffix(".jsonl.part")
+    tmp.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
+    tmp.replace(dest)
+    return {
+        "dataset": f"swebench_{variant_low}",
+        "track": "open",
+        "size": size,
+        "rows": len(rows),
+        "bytes": dest.stat().st_size,
+        "root": str(root),
+    }
+
+
 def _merge_manifest(manifest_path: Path, new_results: list[dict[str, Any]]) -> list[dict[str, Any]]:
     existing: list[dict[str, Any]] = []
     if manifest_path.is_file():
@@ -499,38 +700,73 @@ def fetch_all(
     cache: Path = CACHE_ROOT,
     *,
     track: str = "all",
+    size: str = "compact",
+    datasets: list[str] | None = None,
     with_scicode_h5: bool = False,
     full_workspace: bool = False,
 ) -> list[dict[str, Any]]:
-    dabench_max_tables = 0 if full_workspace else 20
-    fb_max_pdfs = 0 if full_workspace else 5
-    workspace_jobs = [
-        ("aider_polyglot_python", lambda: fetch_aider_polyglot_python(cache)),
-        ("infiagent_dabench", lambda: fetch_infiagent_dabench(cache, max_tables=dabench_max_tables)),
-        ("dabstep_dev", lambda: fetch_dabstep_dev(cache)),
-        ("repoqa", lambda: fetch_repoqa(cache)),
-        ("financebench_selective", lambda: fetch_financebench_selective(cache, max_pdfs=fb_max_pdfs)),
-        ("bfcl_subset", lambda: fetch_bfcl_subset(cache)),
+    eff_size = "full" if full_workspace else size
+    if eff_size not in ("smoke", "compact", "full"):
+        raise ValueError(f"Unknown --size: {eff_size!r} (expected 'smoke', 'compact', or 'full')")
+
+    dabench_max_tables = 5 if eff_size == "smoke" else (0 if eff_size == "full" else 20)
+    fb_max_pdfs = 2 if eff_size == "smoke" else (0 if eff_size == "full" else 5)
+
+    all_job_map: dict[str, Any] = {
+        "aider_polyglot_python": lambda: fetch_aider_polyglot_python(cache),
+        "infiagent_dabench": lambda: fetch_infiagent_dabench(cache, max_tables=dabench_max_tables),
+        "dabstep_dev": lambda: fetch_dabstep_dev(cache),
+        "repoqa": lambda: fetch_repoqa(cache),
+        "financebench_selective": lambda: fetch_financebench_selective(cache, max_pdfs=fb_max_pdfs),
+        "bfcl_subset": lambda: fetch_bfcl_subset(cache),
+        "livecodebench_v6": lambda: fetch_livecodebench_v6(cache),
+        "scicode": lambda: fetch_scicode(cache, with_h5=with_scicode_h5),
+        "aime25": lambda: fetch_aime25(cache),
+        "ifbench": lambda: fetch_ifbench(cache),
+        "gpqa_diamond": lambda: fetch_gpqa_optin(cache),
+        "locomo": lambda: fetch_locomo(cache),
+        "bfcl_v4": lambda: fetch_bfcl_v4(cache, size=eff_size),
+        "tau_bench": lambda: fetch_tau_bench(cache, size=eff_size),
+        "swebench_lite": lambda: fetch_swebench(cache, variant="lite", size=eff_size),
+        "swebench_verified": lambda: fetch_swebench(cache, variant="verified", size=eff_size),
+    }
+
+    workspace_names = [
+        "aider_polyglot_python", "infiagent_dabench", "dabstep_dev",
+        "repoqa", "financebench_selective", "bfcl_subset",
     ]
-    aa_jobs = [
-        ("livecodebench_v6", lambda: fetch_livecodebench_v6(cache)),
-        ("scicode", lambda: fetch_scicode(cache, with_h5=with_scicode_h5)),
-        ("aime25", lambda: fetch_aime25(cache)),
-        ("ifbench", lambda: fetch_ifbench(cache)),
-        ("gpqa_diamond", lambda: fetch_gpqa_optin(cache)),
-    ]
-    if track == "workspace":
-        jobs = workspace_jobs
+    aa_names = ["scicode", "aime25", "ifbench", "gpqa_diamond"]
+    if eff_size != "smoke":
+        aa_names.insert(0, "livecodebench_v6")
+    harness_names = ["locomo"]
+    open_names = ["bfcl_v4", "tau_bench", "swebench_lite", "swebench_verified", "locomo"]
+    if eff_size != "smoke":
+        open_names.insert(0, "livecodebench_v6")
+
+    if datasets:
+        wanted = [d.strip().lower() for d in datasets if d.strip()]
+        unknown = sorted(set(wanted) - set(all_job_map))
+        if unknown:
+            raise ValueError(f"Unknown --datasets: {unknown} (valid: {sorted(all_job_map)})")
+        selected_names = list(dict.fromkeys(wanted))
+    elif track == "workspace":
+        selected_names = workspace_names
     elif track == "aa":
-        jobs = aa_jobs
+        selected_names = aa_names
+    elif track == "harness":
+        selected_names = harness_names
+    elif track == "open":
+        selected_names = open_names
     elif track == "all":
-        jobs = workspace_jobs + aa_jobs
+        selected_names = list(dict.fromkeys(workspace_names + aa_names + open_names + harness_names))
     else:
-        raise ValueError(f"Unknown track: {track!r} (expected 'all', 'workspace', or 'aa')")
+        raise ValueError(f"Unknown track: {track!r} (expected 'all', 'workspace', 'aa', 'harness', or 'open')")
+
+    jobs = [(name, all_job_map[name]) for name in selected_names]
 
     results: list[dict[str, Any]] = []
     for name, fn in jobs:
-        print(f"[fetch] {name} ...", flush=True)
+        print(f"[fetch] {name} (size={eff_size}) ...", flush=True)
         try:
             info = fn()
             info.setdefault("ok", True)
@@ -547,9 +783,20 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Fetch zero-auth benchmark datasets into benchmarks/.cache/.")
     parser.add_argument(
         "--track",
-        choices=("all", "workspace", "aa"),
+        choices=("all", "workspace", "aa", "harness", "open"),
         default="all",
         help="Dataset track to download (default: all).",
+    )
+    parser.add_argument(
+        "--size",
+        choices=("smoke", "compact", "full"),
+        default="compact",
+        help="Resource-tiered download size: smoke (<15 MB), compact (~180 MB, 4090 default), or full.",
+    )
+    parser.add_argument(
+        "--datasets",
+        default="",
+        help="Optional comma-separated dataset subset (e.g. bfcl_v4,tau_bench,swebench_lite,locomo).",
     )
     parser.add_argument(
         "--with-scicode-h5",
@@ -566,8 +813,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 if __name__ == "__main__":
     args = _parse_args()
+    ds_list = [d.strip() for d in args.datasets.split(",") if d.strip()] if args.datasets else None
     res = fetch_all(
         track=args.track,
+        size=args.size,
+        datasets=ds_list,
         with_scicode_h5=args.with_scicode_h5,
         full_workspace=args.full_workspace,
     )

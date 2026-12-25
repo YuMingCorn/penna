@@ -5,10 +5,13 @@ Alt+Enter 與 Ctrl+J 在所有終端機都能換行。"""
 
 from __future__ import annotations
 
+import logging
 import re
 import warnings
 from collections.abc import Callable
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 _CSI_COMPLETE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]\Z")
 _CSI_PARTIAL = re.compile(r"\x1b\[[0-?]*[ -/]*\Z")
@@ -51,6 +54,41 @@ _KP_NAV = {57417: "left", 57418: "right", 57419: "up", 57420: "down", 57421: "pa
            57423: "home", 57424: "end", 57425: "insert", 57426: "delete"}
 
 
+def _kitty_ctrl_key(code: int, shift: int, alt: int) -> str | None:
+    if shift and not alt and code in (97, 65):
+        return SELECT_ALL_KEY
+    if 97 <= code <= 122:
+        return "c-" + chr(code)
+    if not shift and 65 <= code <= 90:
+        return "c-" + chr(code + 32)
+    if 48 <= code <= 57 and code != 54:
+        return "c-" + chr(code)
+    return _CTRL_PUNCT.get(code)
+
+
+def _kitty_alt_char(code: int, shift: int, shifted_raw: str | None) -> str:
+    ch = chr(code)
+    if not shift:
+        return ch
+    shifted = int(shifted_raw) if shifted_raw else 0
+    return chr(shifted) if 32 <= shifted < 127 else ch.upper()
+
+
+def _kitty_special_code(code: int, shift: int, alt: int, ctrl: int) -> tuple[str, str] | str | None:
+    if code == 13:
+        if alt:
+            return ("escape", "c-m")
+        return "c-j" if shift else "c-m"
+    if code == 127:
+        return ("escape", "c-h") if ctrl or alt else "c-h"
+    if code == 27:
+        return ("escape", "escape") if alt else "escape"
+    if code == 9:
+        key = "s-tab" if shift else "c-i"
+        return ("escape", key) if alt else key
+    return None
+
+
 def kitty_key(sequence: str) -> Any:
     """kitty 鍵盤協定的 CSI u 序列換成 prompt_toolkit 的按鍵（或按鍵組）。不是 CSI u 時回傳 None，認不得的組合回傳 Keys.Ignore。
 
@@ -68,7 +106,6 @@ def kitty_key(sequence: str) -> Any:
     if mods & ~(_KITTY_SHIFT | _KITTY_ALT | _KITTY_CTRL):
         return Keys.Ignore                              # Super、Hyper、Meta：penna 沒有這類綁定
     shift, alt, ctrl = mods & _KITTY_SHIFT, mods & _KITTY_ALT, mods & _KITTY_CTRL
-    key: Any
     if code in _KP_NAV:
         prefix = ("c-" if ctrl else "") + ("s-" if shift else "")
         key = Keys(prefix + _KP_NAV[code])
@@ -79,35 +116,22 @@ def kitty_key(sequence: str) -> Any:
         if not (ctrl or alt):
             return _KP_TEXT[code]
         code = ord(_KP_TEXT[code])
-    if code == 13:
-        if alt:
-            return (Keys.Escape, Keys.ControlM)
-        return Keys.ControlJ if shift else Keys.ControlM
-    if code == 127:
-        return (Keys.Escape, Keys.ControlH) if ctrl or alt else Keys.ControlH
-    if code == 27:
-        key = Keys.Escape
-    elif code == 9:
-        key = Keys.BackTab if shift else Keys.ControlI
-    elif ctrl and shift and not alt and code in (97, 65):
-        return Keys(SELECT_ALL_KEY)
-    elif ctrl and 97 <= code <= 122:
-        key = Keys("c-" + chr(code))
-    elif ctrl and not shift and 65 <= code <= 90:
-        key = Keys("c-" + chr(code + 32))
-    elif ctrl and 48 <= code <= 57 and code != 54:
-        key = Keys("c-" + chr(code))
-    elif ctrl and code in _CTRL_PUNCT:
-        key = Keys(_CTRL_PUNCT[code])
-    elif alt and not ctrl and 32 <= code < 127:
-        ch = chr(code)
-        if shift:                                       # 旗標 4 帶了按 Shift 的字元就用它（Alt+Shift+1 是 Esc !）
-            shifted = int(m.group(2)) if m.group(2) else 0
-            ch = chr(shifted) if 32 <= shifted < 127 else ch.upper()
-        return (Keys.Escape, ch)
-    else:
-        return Keys.Ignore
-    return (Keys.Escape, key) if alt else key
+    special = _kitty_special_code(code, shift, alt, ctrl)
+    if special is not None:
+        if isinstance(special, tuple):
+            return (Keys(special[0]), Keys(special[1]))
+        return Keys(special)
+    if ctrl:
+        ctrl_name = _kitty_ctrl_key(code, shift, alt)
+        if ctrl_name is None:
+            return Keys.Ignore
+        key = Keys(ctrl_name)
+        if ctrl_name == SELECT_ALL_KEY:
+            return key
+        return (Keys.Escape, key) if alt else key
+    if alt and 32 <= code < 127:
+        return (Keys.Escape, _kitty_alt_char(code, shift, m.group(2)))
+    return Keys.Ignore
 
 # 單獨按 Esc 時，prompt_toolkit 要先等 ttimeoutlen（0.5 秒）確認後面沒有接序列，Esc 綁成「不 eager」之後
 # 還要再等 timeoutlen（預設 1 秒）看看是不是 Esc 加某個鍵。Alt+鍵是一次寫進來的，不受 timeoutlen 影響，
@@ -129,8 +153,8 @@ def _report_unhandled(sequence: str) -> None:
         return
     try:
         hook(sequence)
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception:  # noqa: BLE001 - isolate debug hook errors
+        logger.debug("VT sequence hook failed", exc_info=True)
 
 
 def install_vt_parser_guard() -> bool:

@@ -39,6 +39,7 @@ class WorktreeManager:
     def __init__(self, workdir: Path, git: str = "git"):
         self.workdir = Path(workdir).resolve()
         self.git_cmd = git
+        self._toplevel_cache: Path | None = None
 
     def _git(self, *args: str, cwd: Path | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
         try:
@@ -53,12 +54,19 @@ class WorktreeManager:
         return p
 
     def toplevel(self) -> Path:
-        p = self._git("rev-parse", "--show-toplevel", check=False)
+        if self._toplevel_cache is not None:
+            return self._toplevel_cache
+        p = self._git("rev-parse", "--show-toplevel", "--verify", "HEAD", check=False)
+        lines = [ln.strip() for ln in p.stdout.splitlines() if ln.strip()]
         if p.returncode != 0:
+            if lines:
+                raise WorktreeError("git repo 還沒有任何 commit，無法建立 worktree；請先 commit 一次")
             raise WorktreeError(f"工作目錄 {self.workdir} 不是 git repo，無法建立隔離工作區（不會退回主目錄工作）")
-        if self._git("rev-parse", "--verify", "-q", "HEAD", check=False).returncode != 0:
+        if len(lines) < 2:
             raise WorktreeError("git repo 還沒有任何 commit，無法建立 worktree；請先 commit 一次")
-        return Path(p.stdout.strip()).resolve()
+        top = Path(lines[0]).resolve()
+        self._toplevel_cache = top
+        return top
 
     def is_git(self) -> bool:
         try:
@@ -92,18 +100,25 @@ class WorktreeManager:
                 res[cur] = (res[cur][0], line[7:].removeprefix("refs/heads/"))
         return res
 
-    def get(self, task_id: str) -> Worktree | None:
+    def get(
+        self,
+        task_id: str,
+        *,
+        _registered: dict[str, tuple[Path, str]] | None = None,
+        _top: Path | None = None,
+    ) -> Worktree | None:
         path = self.path_for(task_id).resolve()
-        if self._key(path) not in self._registered():
+        registered = _registered if _registered is not None else self._registered()
+        if self._key(path) not in registered:
             return None
-        return Worktree(task_id, path, self._sub(path), self.branch_for(task_id))
+        return Worktree(task_id, path, self._sub(path, _top), self.branch_for(task_id))
 
-    def _sub(self, wt_root: Path) -> Path:
-        top = self.toplevel()
+    def _sub(self, wt_root: Path, top: Path | None = None) -> Path:
+        resolved_top = top if top is not None else self.toplevel()
         try:
-            rel = self.workdir.relative_to(top)
+            rel = self.workdir.relative_to(resolved_top)
         except ValueError:      # Windows 大小寫不同
-            rel = Path(os.path.relpath(self._key(self.workdir), self._key(top)))
+            rel = Path(os.path.relpath(self._key(self.workdir), self._key(resolved_top)))
             rel = Path() if str(rel) == "." else rel
         return wt_root / rel
 
@@ -137,10 +152,7 @@ class WorktreeManager:
         wt.created = True
         return wt
 
-    def main_dirty(self) -> list[str]:
-        """Return uncommitted changes in the main working tree (excluding `.penna/`)."""
-        top = self.toplevel()
-        out = self._git("status", "--porcelain", cwd=top).stdout
+    def _parse_main_dirty(self, out: str) -> list[str]:
         items: list[str] = []
         for line in out.splitlines():
             if not line.strip():
@@ -152,8 +164,32 @@ class WorktreeManager:
             items.append(entry)
         return items
 
-    def dirty(self, task_id: str) -> list[str]:
-        wt = self.get(task_id)
+    def main_dirty(self) -> list[str]:
+        """Return uncommitted changes in the main working tree (excluding `.penna/`)."""
+        top = self.toplevel()
+        out = self._git("status", "--porcelain", cwd=top).stdout
+        return self._parse_main_dirty(out)
+
+    def repo_status(self) -> tuple[bool, list[str]]:
+        """Check git+HEAD validity and fresh uncommitted changes in the main working tree.
+
+        Reuses cached immutable ``toplevel()`` without caching mutable dirty state.
+        """
+        try:
+            top = self.toplevel()
+        except WorktreeError:
+            return False, []
+        out = self._git("status", "--porcelain", cwd=top).stdout
+        return True, self._parse_main_dirty(out)
+
+    def dirty(
+        self,
+        task_id: str,
+        *,
+        _registered: dict[str, tuple[Path, str]] | None = None,
+        _top: Path | None = None,
+    ) -> list[str]:
+        wt = self.get(task_id, _registered=_registered, _top=_top)
         if wt is None:
             return []
         out = self._git("status", "--porcelain", cwd=wt.path).stdout
@@ -168,7 +204,7 @@ class WorktreeManager:
         branch = self.branch_for(task_id)
         if self._git("rev-parse", "--verify", "-q", f"refs/heads/{branch}", check=False).returncode != 0:
             raise WorktreeError(f"找不到分支 {branch}")
-        dirty = self.dirty(task_id)
+        dirty = self.dirty(task_id, _top=top)
         if dirty:
             raise WorktreeError(f"worktree 還有未 commit 的變更：{', '.join(dirty[:10])}")
         main_dirty = self._git("status", "--porcelain", "--untracked-files=no", cwd=top).stdout.strip()
@@ -192,7 +228,8 @@ class WorktreeManager:
         wt = self.get(task_id)
         if wt is None:
             return False
-        dirty = self.dirty(task_id)
+        out = self._git("status", "--porcelain", cwd=wt.path).stdout
+        dirty = [line[3:] for line in out.splitlines() if line.strip()]
         if dirty:
             raise WorktreeError(f"worktree 有未 commit 的變更，不刪除：{', '.join(dirty[:10])}")
         self._git("worktree", "remove", str(wt.path))
@@ -200,12 +237,12 @@ class WorktreeManager:
 
     def list(self) -> list[Worktree]:
         try:
-            self.toplevel()
+            top = self.toplevel()
         except WorktreeError:
             return []
         root = self._key(self.workdir / ".penna" / "worktrees")
         out = []
         for path, branch in self._registered().values():
             if self._key(path.parent) == root and path.name.startswith("task-"):
-                out.append(Worktree(path.name[5:], path, self._sub(path), branch))
+                out.append(Worktree(path.name[5:], path, self._sub(path, top), branch))
         return out

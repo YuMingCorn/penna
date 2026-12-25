@@ -24,10 +24,15 @@ TEXT_SECONDARY = "#475569"
 TEXT_MUTED = "#64748B"
 
 HARNESS_COLORS: dict[str, str] = {
-    "raw": "#64748B",      # slate
-    "minimal": "#3B82F6",  # blue
-    "penna": "#10B981",    # emerald
-    "mcode": "#F59E0B",    # amber
+    "raw": "#64748B",                  # slate
+    "minimal": "#3B82F6",              # blue
+    "penna": "#10B981",                # emerald
+    "penna_no_memory": "#EF4444",      # rose
+    "penna_no_compact": "#F97316",     # orange
+    "penna_compact_stress": "#8B5CF6", # violet
+    "penna_no_guard": "#EC4899",       # pink
+    "penna_no_subagent": "#06B6D4",    # cyan
+    "mcode": "#F59E0B",                # amber
 }
 FALLBACK_COLORS: tuple[str, ...] = ("#8B5CF6", "#06B6D4", "#EC4899", "#84CC16")
 
@@ -54,6 +59,14 @@ AXIS_LABELS: dict[str, str] = {
     "debugging": "Debugging",
     "refactoring": "Refactoring",
     "cli": "CLI",
+    "compaction_retention": "Compaction Retention",
+    "memory_cross_session": "Cross-Session Memory",
+    "open_memory_locomo": "LoCoMo (Open Memory)",
+    "subagent_collab": "Subagent Collab",
+    "open_livecodebench": "LiveCodeBench v6",
+    "open_bfcl_v4_memory": "BFCL v4 Memory",
+    "open_bfcl_v4_irr": "BFCL v4 Irrelevance",
+    "open_tau_bench": "tau-bench (DB State)",
 }
 
 

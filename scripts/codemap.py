@@ -90,7 +90,7 @@ BUSINESS_CAPABILITY_INDEX: tuple[Capability, ...] = (
     Capability(
         "CLI Fast Launch, Bootstrapping & Composition Root",
         "Fast --version/--help dispatch, early alt-screen frame, background preload, Agent wiring, -p pipe mode",
-        ("cli/__init__.py", "cli/args.py", "cli/bootstrap.py", "cli/launch.py", "cli/app.py", "cli/trust_gate.py"),
+        ("cli/__init__.py", "cli/args.py", "cli/bootstrap.py", "cli/launch.py", "cli/app.py", "cli/session_runner.py", "cli/trust_gate.py"),
     ),
     Capability(
         "Fullscreen TUI, Keymap, Input Routing & Steering",
@@ -165,7 +165,7 @@ BUSINESS_CAPABILITY_INDEX: tuple[Capability, ...] = (
     Capability(
         "Tiered Loop Guard, Lifecycle Hooks & Trace Replay",
         "Peelable Rule/State/LLM doom-loop guard, 13-event HookDispatcher (command/http/prompt/python), post-edit checks, offline replay",
-        ("runtime/core/loop_guard.py", "runtime/core/hooks.py", "runtime/core/checks.py", "runtime/core/replay.py"),
+        ("runtime/core/loop_guard.py", "runtime/core/hooks.py", "runtime/core/hook_origin.py", "runtime/core/checks.py", "runtime/core/replay.py"),
         ("Tiered Loop Guard", "Lifecycle Hook"),
     ),
     Capability(
@@ -197,7 +197,14 @@ BUSINESS_CAPABILITY_INDEX: tuple[Capability, ...] = (
     Capability(
         "Three-Stage Compaction, Sidecar Precompute & Recap",
         "Tool-output clearing with Context Pointers, background sharded Sidecar summary, LLM summarizer, read-only /recap",
-        ("runtime/core/compaction.py", "context/compact.py", "context/precompute.py", "context/recap.py"),
+        (
+            "runtime/core/compaction.py",
+            "context/compact.py",
+            "context/compact_clearing.py",
+            "context/rehydration.py",
+            "context/precompute.py",
+            "context/recap.py",
+        ),
         ("Context Pointer", "Post-Compaction File Rehydration", "Session Recap"),
     ),
     Capability(
@@ -230,6 +237,7 @@ BUSINESS_CAPABILITY_INDEX: tuple[Capability, ...] = (
         "Role routing (lead/subagent/classifier/compact), CircuitBreaker, Endpoint semaphore/slots, local engine dialects, pricing & capabilities",
         (
             "model/pool.py",
+            "model/tiers.py",
             "model/endpoint.py",
             "model/dialect.py",
             "model/capabilities.py",
@@ -249,6 +257,7 @@ BUSINESS_CAPABILITY_INDEX: tuple[Capability, ...] = (
             "model/providers/gemini.py",
             "model/providers/codex.py",
             "model/structured.py",
+            "model/json_repair.py",
             "model/repetition.py",
             "model/thinking.py",
             "model/classifier.py",

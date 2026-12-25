@@ -4,6 +4,7 @@ from functools import lru_cache
 
 from rich.console import Console, Group, RenderableType
 from rich.padding import Padding
+from rich.segment import Segment, Segments
 from rich.table import Table
 from rich.text import Text
 
@@ -134,8 +135,15 @@ def _welcome_cached(
     return Padding(Group(grid, Text(""), _tips_line(encoding), hairline), (1, 1, 0, 1))
 
 
+_WELCOME_SEGMENTS_CACHE: dict[
+    tuple[int, int, str, bool, bool, str | None, bool],
+    tuple[RenderableType, tuple[Segment, ...]],
+] = {}
+
+
 def clear_welcome_cache() -> None:
     _welcome_cached.cache_clear()
+    _WELCOME_SEGMENTS_CACHE.clear()
 
 
 def welcome(*, encoding: str | None = "utf-8", version: str, model: str = "", base_url: str = "",
@@ -165,5 +173,57 @@ def welcome(*, encoding: str | None = "utf-8", version: str, model: str = "", ba
     )
 
 
-def print_welcome(console: Console, **kw) -> None:
-    console.print(welcome(encoding=console.encoding, **kw))
+def print_welcome(
+    console: Console,
+    *,
+    version: str,
+    model: str = "",
+    base_url: str = "",
+    context_tokens: int = 0,
+    workdir: str,
+    mode: str,
+    shell: str = "",
+    session_id: str,
+    resumed_messages: int = 0,
+    context_source: str = "",
+    model_configured: bool | None = None,
+    restricted: bool = False,
+    sandbox: str = "",
+    remote: str = "",
+) -> None:
+    renderable = welcome(
+        encoding=console.encoding,
+        version=version,
+        model=model,
+        base_url=base_url,
+        context_tokens=context_tokens,
+        workdir=workdir,
+        mode=mode,
+        shell=shell,
+        session_id=session_id,
+        resumed_messages=resumed_messages,
+        context_source=context_source,
+        model_configured=model_configured,
+        restricted=restricted,
+        sandbox=sandbox,
+        remote=remote,
+    )
+    opts = console.options
+    key = (
+        id(renderable),
+        opts.max_width,
+        opts.encoding,
+        opts.legacy_windows,
+        opts.ascii_only,
+        console.color_system,
+        console.no_color,
+    )
+    entry = _WELCOME_SEGMENTS_CACHE.get(key)
+    if entry is not None and entry[0] is renderable:
+        segs = entry[1]
+    else:
+        segs = tuple(console.render(renderable, opts))
+        if len(_WELCOME_SEGMENTS_CACHE) >= 16:
+            _WELCOME_SEGMENTS_CACHE.pop(next(iter(_WELCOME_SEGMENTS_CACHE)))
+        _WELCOME_SEGMENTS_CACHE[key] = (renderable, segs)
+    console.print(Segments(segs), end="")

@@ -17,12 +17,12 @@ from penna.context.plugins.models import (
     MarketplaceEntry,
     PluginInstallError,
     PluginMarketplace,
-    is_link,
     remove_path,
     resolve_contained,
     valid_plugin_prefix,
 )
 from penna.utils.file_lock import file_lock
+from penna.utils.path_safety import is_link
 from penna.utils.shell import spawn_tree
 
 _ALLOWED_GIT_SCHEMES = ("https://", "http://", "ssh://")

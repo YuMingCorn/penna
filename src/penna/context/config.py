@@ -14,7 +14,6 @@ from typing import (
     TYPE_CHECKING,
     Any,
     NamedTuple,
-    cast,
 )
 from urllib.parse import urlsplit
 
@@ -798,7 +797,12 @@ def _theme_name(raw: str) -> str:
 
 def _field_default(name: str) -> Any:
     f = Config.__dataclass_fields__[name]
-    return f.default if f.default is not MISSING else cast(Callable[[], Any], f.default_factory)()
+    if f.default is not MISSING:
+        return f.default
+    factory = f.default_factory
+    if callable(factory):
+        return factory()
+    raise ValueError(f"Config field {name!r} has no default or default_factory")
 
 
 def _default_of(name: str) -> Callable[[], Any]:

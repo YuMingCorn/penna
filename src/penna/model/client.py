@@ -244,18 +244,53 @@ def _rejected_param(body: dict[str, Any], message: str) -> str | None:
 _LINE_END = re.compile(r"\r\n|\r|\n")
 
 
-async def _protocol_lines(resp: httpx.Response) -> AsyncIterator[str]:
-    buffer = ""
+async def iter_response_lines(resp: httpx.Response) -> AsyncIterator[str]:
+    """Split a streamed HTTP response into lines across CRLF, CR, and LF boundaries."""
+    pending: list[str] = []
+    saw_cr = False
     async for text in resp.aiter_text():
-        buffer += text
-        if buffer.endswith("\r"):
+        if not text:
             continue
-        *lines, buffer = _LINE_END.split(buffer)
-        for line in lines:
-            yield line
-    if buffer:
-        for line in _LINE_END.split(buffer):
-            yield line
+        if saw_cr:
+            if pending:
+                yield pending[0] if len(pending) == 1 else "".join(pending)
+                pending.clear()
+            else:
+                yield ""
+            saw_cr = False
+            if text[0] == "\n":
+                text = text[1:]
+                if not text:
+                    continue
+        if "\r" not in text and "\n" not in text:
+            pending.append(text)
+            continue
+        if text[-1] == "\r":
+            saw_cr = True
+            text = text[:-1]
+            if not text:
+                continue
+            if "\r" not in text and "\n" not in text:
+                pending.append(text)
+                continue
+        parts = text.split("\n") if "\r" not in text else _LINE_END.split(text)
+        if pending:
+            pending.append(parts[0])
+            yield "".join(pending)
+            pending.clear()
+        else:
+            yield parts[0]
+        last = len(parts) - 1
+        for i in range(1, last):
+            yield parts[i]
+        tail = parts[last]
+        if tail:
+            pending.append(tail)
+    if saw_cr:
+        yield pending[0] if len(pending) == 1 else ("".join(pending) if pending else "")
+        yield ""
+    elif pending:
+        yield pending[0] if len(pending) == 1 else "".join(pending)
 
 
 _SSE_RESCHEDULE_INTERVAL_S = 0.5
@@ -270,7 +305,7 @@ async def _sse_chunks(
 ) -> AsyncIterator[dict[str, Any]]:
     timeout = float_constant("MODEL_REQUEST_TIMEOUT_S") if idle_timeout_s is None else float(idle_timeout_s)
     enforce_idle = math.isfinite(timeout) and timeout > 0
-    lines = _protocol_lines(resp).__aiter__()
+    lines = iter_response_lines(resp).__aiter__()
     if not enforce_idle:
         async for line in lines:
             if not line.startswith("data:"):
@@ -329,8 +364,8 @@ async def _sse_chunks(
         raise httpx.ReadTimeout(f"SSE idle timeout ({timeout:g}s) without data frames") from exc
 
 
-_FENCE_RX = re.compile(r"^\s*```(?:json)?\s*\n?(.*?)\n?\s*```\s*$", re.S | re.I)
-_TRAILING_COMMA_RX = re.compile(r",\s*([}\]])")
+from penna.model.json_repair import repair_tool_json
+
 _INLINE_TOOL_CALL_RX = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.S | re.I)
 
 
@@ -385,49 +420,6 @@ def split_tool_images(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         else:
             out.append({"role": "user", "content": lead})
     return out
-
-
-def repair_tool_json(raw: str) -> dict[str, Any]:
-    s = (raw or "").strip()
-    if not s:
-        return {}
-    last_err: Exception | None = None
-    try:
-        parsed = loads_untrusted(s)
-        if isinstance(parsed, str):
-            parsed = loads_untrusted(parsed)
-        if isinstance(parsed, dict):
-            return parsed
-        last_err = ValueError("arguments must be a JSON object")
-    except (json.JSONDecodeError, ValueError) as e:
-        last_err = e
-
-    candidates: list[str] = []
-    m = _FENCE_RX.match(s)
-    if m:
-        candidates.append(m.group(1).strip())
-    for cand in (s, *candidates):
-        cleaned = _TRAILING_COMMA_RX.sub(r"\1", cand)
-        if cleaned != cand:
-            candidates.append(cleaned)
-    first_brace = s.find("{")
-    last_brace = s.rfind("}")
-    if first_brace != -1 and last_brace > first_brace:
-        sub = s[first_brace:last_brace + 1]
-        candidates.append(sub)
-        candidates.append(_TRAILING_COMMA_RX.sub(r"\1", sub))
-
-    for cand in candidates:
-        try:
-            parsed = loads_untrusted(cand)
-            if isinstance(parsed, str):
-                parsed = loads_untrusted(parsed)
-            if isinstance(parsed, dict):
-                return parsed
-            last_err = ValueError("arguments must be a JSON object")
-        except (json.JSONDecodeError, ValueError) as e:
-            last_err = e
-    raise last_err or ValueError("arguments must be a JSON object")
 
 
 UNNAMED_INLINE_CALL = "tool_call"

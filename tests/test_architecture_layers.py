@@ -338,16 +338,7 @@ def test_no_module_level_runtime_cycles():
 _COMPLEXITY_CAP = 40
 # Frozen S8 ratchet ceiling (exclusive McCabe CC) for legacy functions > _COMPLEXITY_CAP.
 # Shrink or delete entries as functions are refactored; never raise a ceiling or add new entries.
-_LEGACY_COMPLEXITY_RATCHET: dict[str, int] = {
-    "cli/keymap.py::kitty_key": 44,
-    "cli/lifecycle.py::teardown_session": 43,
-    "context/compact.py::rehydrate_modified_files": 46,
-    "context/memory/extract.py::MemoryExtractor.extract": 45,
-    "context/plugins/loader.py::_load_pack_skills": 42,
-    "context/project.py::discover_skills": 41,
-    "model/pool.py::ModelPool._stream_chain": 54,
-    "permission/engine.py::PermissionEngine.suggest_rules": 44,
-}
+_LEGACY_COMPLEXITY_RATCHET: dict[str, int] = {}
 
 # Expiring S8 waiver registry. Every temporary exception requires:
 # {"rule": str, "target": str, "owner": str, "reason": str, "expires_at": "YYYY-MM-DD", ...}
@@ -431,9 +422,7 @@ def test_complexity_ratchet_and_waiver_expiry():
 
 # Frozen S8 allowlist for dynamic _private attribute access inside src/penna/runtime/.
 # Format: (relative_file_under_runtime, attr_name).
-_RUNTIME_PRIVATE_DYN_ATTR_ALLOWLIST: frozenset[tuple[str, str]] = frozenset({
-    ("core/compaction.py", "_supports_occurrence"),  # callback capability flag read by context/compact.py
-})
+_RUNTIME_PRIVATE_DYN_ATTR_ALLOWLIST: frozenset[tuple[str, str]] = frozenset()
 
 
 def test_no_private_dynamic_attr_probing_in_runtime():

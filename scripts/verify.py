@@ -24,11 +24,13 @@ if str(REPO_ROOT / "scripts") not in sys.path:
 
 import codemap
 import guard
+import harness_audit
 import startup_probe
 
 GUARD_SCRIPTS: tuple[str, ...] = (
     "scripts/guard.py",
     "scripts/codemap.py",
+    "scripts/harness_audit.py",
     "scripts/startup_probe.py",
     "scripts/verify.py",
 )
@@ -52,10 +54,18 @@ def _resolve_ruff_cmd() -> list[str]:
     raise RuntimeError("Neither 'ruff' nor 'uvx' was found on PATH; cannot run static lint.")
 
 
-def _run_step(name: str, cmd: list[str], *, cwd: Path = REPO_ROOT) -> StepResult:
+def _run_step(
+    name: str,
+    cmd: list[str],
+    *,
+    cwd: Path = REPO_ROOT,
+    extra_env: dict[str, str] | None = None,
+) -> StepResult:
     t0 = time.perf_counter()
     env = dict(os.environ)
     env.setdefault("PYTHONUTF8", "1")
+    if extra_env:
+        env.update(extra_env)
     proc = subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True, env=env, check=False)
     elapsed = time.perf_counter() - t0
     ok = proc.returncode == 0
@@ -107,6 +117,32 @@ def _run_ast_and_codemap_step(root: Path, *, with_mypy_cli: bool) -> list[StepRe
         )
     )
     return results
+
+
+def _run_harness_audit_step(root: Path, *, fast: bool) -> StepResult:
+    t0 = time.perf_counter()
+    checks = harness_audit.run_audit(root, fast=fast)
+    elapsed = time.perf_counter() - t0
+    failed = [c for c in checks if not c.ok]
+    if not failed:
+        summary = ", ".join(f"{c.check_id}" for c in checks)
+        return StepResult(
+            name="harness-audit",
+            ok=True,
+            elapsed_s=elapsed,
+            detail=f"OK ({len(checks)} checks: {summary})",
+        )
+    lines = [f"FAILED ({len(failed)}/{len(checks)} checks)"]
+    for c in failed:
+        lines.append(f"  [{c.check_id}] {c.title}: {c.detail}")
+        for f in c.findings:
+            lines.append(f"    {f.location}: {f.message}")
+    return StepResult(
+        name="harness-audit",
+        ok=False,
+        elapsed_s=elapsed,
+        detail="\n".join(lines),
+    )
 
 
 def _run_startup_step(root: Path, *, mode: str, runs: int) -> StepResult:
@@ -180,19 +216,33 @@ def run_tier(
 
     # 3. Strict mypy on all 10 clean subpackages + package root (from pyproject.toml)
     results.append(_run_step("mypy-core", [sys.executable, "-m", "mypy"], cwd=root))
+    mypy_path = str(root / "src")
+    if existing_mypy_path := os.environ.get("MYPYPATH"):
+        mypy_path = f"{mypy_path}{os.pathsep}{existing_mypy_path}"
     results.append(
         _run_step(
             "mypy-guard-scripts",
-            [sys.executable, "-m", "mypy", "--strict", "--no-warn-unused-configs", *GUARD_SCRIPTS],
+            [
+                sys.executable,
+                "-m",
+                "mypy",
+                "--strict",
+                "--no-warn-unused-configs",
+                "--follow-imports=silent",
+                *GUARD_SCRIPTS,
+            ],
             cwd=root,
+            extra_env={"MYPYPATH": mypy_path},
         )
     )
 
-    # 4. Startup & eager-loading checks (Tier 1 deterministic, Tier 2 timing)
+    # 4. Startup & eager-loading checks (Tier 1 deterministic, Tier 2 timing) + harness audit (H1-H6)
     if tier == "precommit":
         results.append(_run_startup_step(root, mode="deterministic", runs=timing_runs))
+        results.append(_run_harness_audit_step(root, fast=True))
     elif tier == "full":
         results.append(_run_startup_step(root, mode="timing", runs=timing_runs))
+        results.append(_run_harness_audit_step(root, fast=False))
 
     # 5. Tests (optional testmon in Tier 0, full offline pytest in Tier 2)
     if with_testmon and tier in ("fast", "precommit"):
