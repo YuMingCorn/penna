@@ -38,6 +38,7 @@ from penna.model.endpoint import (
     PRIORITY_BACKGROUND,
     PRIORITY_LEAD,
     PRIORITY_LOW,
+    Endpoint,
     SlotReservation,
     bind_slot_priority,
     current_slot_priority,
@@ -224,10 +225,10 @@ class RoleModel:
         object.__setattr__(self, "overrides", overrides)
         object.__setattr__(self, "priority", priority)
 
-    def __getattr__(self, name: str) -> Any:
+    def __getattr__(self, name: str) -> object:
         return getattr(self.base, name)
 
-    def __setattr__(self, name: str, value: Any) -> None:
+    def __setattr__(self, name: str, value: object) -> None:
         setattr(self.base, name, value)
 
     @property
@@ -379,10 +380,13 @@ def _parse_engine_setting(where: str, ncfg: dict[str, Any], errors: list[str]) -
         return AUTO
 
 
-def _parse_limit(where: str, raw: Any, errors: list[str]) -> int | None:
+def _parse_limit(where: str, raw: object, errors: list[str]) -> int | None:
     if raw in (None, ""):
         return None
     if isinstance(raw, bool) or (isinstance(raw, float) and not math.isfinite(raw)):
+        errors.append(f"{where}：max_concurrency 需要整數，收到 {raw!r}")
+        return None
+    if not isinstance(raw, (int, float, str, bytes, bytearray)):
         errors.append(f"{where}：max_concurrency 需要整數，收到 {raw!r}")
         return None
     try:
@@ -392,7 +396,7 @@ def _parse_limit(where: str, raw: Any, errors: list[str]) -> int | None:
         return None
 
 
-def _parse_provider(where: str, raw: Any, errors: list[str]) -> str:
+def _parse_provider(where: str, raw: object, errors: list[str]) -> str:
     text = "" if raw is None else str(raw).strip()
     if not text:
         return LOCAL_PROVIDER
@@ -403,26 +407,32 @@ def _parse_provider(where: str, raw: Any, errors: list[str]) -> str:
         return LOCAL_PROVIDER
 
 
-def _parse_timeout(where: str, raw: Any, errors: list[str]) -> float | None:
+def _parse_timeout(where: str, raw: object, errors: list[str]) -> float | None:
     if raw in (None, ""):
         return None
     if isinstance(raw, bool):
         errors.append(f"{where}：timeout_s 需要大於 0 的秒數，收到 {raw!r}")
         return None
-    try:
-        value = float(raw)
-    except (TypeError, ValueError):
+    if not isinstance(raw, (int, float, str, bytes, bytearray)):
         value = 0.0
+    else:
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            value = 0.0
     if not math.isfinite(value) or value <= 0:
         errors.append(f"{where}：timeout_s 需要大於 0 的有限秒數，收到 {raw!r}")
         return None
     return value
 
 
-def _parse_context_tokens(where: str, raw: Any, errors: list[str]) -> int:
+def _parse_context_tokens(where: str, raw: object, errors: list[str]) -> int:
     if raw in (None, ""):
         return 0
     if isinstance(raw, bool) or (isinstance(raw, float) and not math.isfinite(raw)):
+        errors.append(f"{where}：context_tokens 需要整數，收到 {raw!r}；視為未設定")
+        return 0
+    if not isinstance(raw, (int, float, str, bytes, bytearray)):
         errors.append(f"{where}：context_tokens 需要整數，收到 {raw!r}；視為未設定")
         return 0
     try:
@@ -432,12 +442,15 @@ def _parse_context_tokens(where: str, raw: Any, errors: list[str]) -> int:
         return 0
 
 
-def _node_temperature(raw: Any, default: float) -> float:
+def _node_temperature(raw: object, default: float) -> float:
     """節點的 temperature；不是有限數字就用預設值。錯誤訊息由 _parse_sampling 報（它用 /config 同一套規則驗證 temperature）。"""
     if isinstance(raw, bool):
         return float(default)
+    candidate = default if raw is None else raw
+    if not isinstance(candidate, (int, float, str, bytes, bytearray)):
+        return float(default)
     try:
-        val = float(default if raw is None else raw)
+        val = float(candidate)
         return val if math.isfinite(val) else float(default)
     except (TypeError, ValueError):
         return float(default)
@@ -757,7 +770,7 @@ class FailoverModel:
     def __init__(self, pool: "ModelPool", model: ModelClient, role: str) -> None:
         self._pool, self._model, self._role = pool, model, role
 
-    def __getattr__(self, name: str) -> Any:
+    def __getattr__(self, name: str) -> object:
         return getattr(self._model, name)
 
     def stream(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], *,
@@ -1059,11 +1072,11 @@ class ModelPool:
         win = self._node_context_tokens(name)
         return win <= 0 or win >= min_context_tokens
 
-    def lead_endpoint(self) -> Any:
+    def lead_endpoint(self) -> Endpoint | None:
         lead_model = self.models.get(self.lead_node_name())
         return unwrap_model_endpoint(lead_model) if lead_model is not None else None
 
-    def _free_slots(self, name: str, *, lead_ep: Any, background: bool) -> int:
+    def _free_slots(self, name: str, *, lead_ep: Endpoint | None, background: bool) -> int:
         m = self.models[name]
         ep = unwrap_model_endpoint(m)
         if ep is not None:
@@ -1129,7 +1142,7 @@ class ModelPool:
         candidates: list[str],
         *,
         lead_name: str,
-        lead_ep: Any,
+        lead_ep: Endpoint | None,
         background: bool,
         order_map: dict[str, int],
         prefer_lead: bool = False,
@@ -1157,7 +1170,7 @@ class ModelPool:
         *,
         role: str,
         lead_name: str,
-        lead_ep: Any,
+        lead_ep: Endpoint | None,
         order_map: dict[str, int],
         deferrable: bool,
         min_context_tokens: int,
@@ -1212,7 +1225,7 @@ class ModelPool:
         self,
         role: str,
         *,
-        lead_ep: Any,
+        lead_ep: Endpoint | None,
         deferrable: bool,
         min_context_tokens: int,
         background: bool,
@@ -1235,7 +1248,7 @@ class ModelPool:
         *,
         role: str,
         lead_name: str,
-        lead_ep: Any,
+        lead_ep: Endpoint | None,
         order_map: dict[str, int],
         deferrable: bool,
         min_context_tokens: int,
@@ -1534,8 +1547,8 @@ class ModelPool:
 
     def _parse_reload_nodes(
         self,
-        settings: Any,
-        cfg: Any,
+        settings: Settings,
+        cfg: Config | None,
     ) -> tuple[dict[str, ModelNodeConfig], list[str], list[str]]:
         parse_errors: list[str] = []
         parse_notes: list[str] = []
@@ -1615,7 +1628,7 @@ class ModelPool:
                     changes.append(f"更新模型節點 {nname}")
         return changes
 
-    def _sync_reload_routing(self, settings: Any) -> list[str]:
+    def _sync_reload_routing(self, settings: Settings) -> list[str]:
         changes: list[str] = []
         raw_routing = getattr(settings, "routing", None) or {}
         new_routing = RoleRouting(
@@ -1640,10 +1653,10 @@ class ModelPool:
 
     def reload_from_settings(
         self,
-        settings: Any,
+        settings: Settings,
         *,
         global_concurrency: int | None = None,
-        cfg: Any = None,
+        cfg: Config | None = None,
     ) -> list[str]:
         """從重讀後的 Settings 增量同步節點、分流、備援順序與並行上限，保留未變更節點的即時狀態。"""
         changes: list[str] = []

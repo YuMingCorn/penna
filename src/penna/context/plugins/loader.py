@@ -178,7 +178,7 @@ def _extract_exec_surface_config(
     kind: Literal["hooks", "mcpServers"],
     default_file: Path,
     default_dir: Path | None,
-    manifest_val: Any,
+    manifest_val: object,
     notices: list[PluginNotice],
 ) -> tuple[bool, dict[str, Any], str, Path | None]:
     cfg: dict[str, Any] = {}

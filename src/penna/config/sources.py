@@ -34,7 +34,7 @@ class Candidate:
     """One value a source supplies for a key. `name` is the variable or flag it came from; `origin` the file path."""
 
     source: str
-    value: Any
+    value: object
     name: str = ""
     origin: str = ""
     generated: bool = False     # User Scope 檔裡的自動產生預設值（Generated Default），不是使用者自己選的
@@ -45,13 +45,13 @@ class Resolved:
     """The record kept per setting: value in force, Effective Source, and the lower values it hides."""
 
     key: str
-    value: Any
+    value: object
     source: str
     name: str = ""
     origin: str = ""
     shadowed: tuple[Candidate, ...] = ()        # 被蓋過的較低來源（不含內建預設值），由高到低
     rejected: tuple[tuple[Candidate, str], ...] = ()    # 不採用的值與原因（型別不合格、或雲端 provider 不用 OPENAI_*）
-    default: Any = None                         # 內建預設值
+    default: object = None                         # 內建預設值
     generated: bool = False                     # 生效的值是 Generated Default：照樣佔 user 的順位，但不算使用者的選擇
 
     @property

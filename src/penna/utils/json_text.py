@@ -3,12 +3,11 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Callable
-from typing import Any
 
 _LONE_SURROGATE = re.compile("[\ud800-\udfff]")
 
 
-def dumps_utf8_safe(obj: Any, default: Callable[[Any], Any] | None = None) -> str:
+def dumps_utf8_safe(obj: object, default: Callable[[object], object] | None = None) -> str:
     text = json.dumps(obj, ensure_ascii=False, default=default)
     try:
         text.encode("utf-8")
@@ -26,7 +25,7 @@ def _bracket_count(text: str | bytes) -> int:
     return text.count("[") + text.count("{")
 
 
-def loads_untrusted(text: str | bytes) -> Any:
+def loads_untrusted(text: str | bytes) -> object:
     try:
         value = json.loads(text)
         if len(text) > _BRACKETS_NEEDED_FOR_DEEP_NESTING and _bracket_count(text) > _BRACKETS_NEEDED_FOR_DEEP_NESTING:

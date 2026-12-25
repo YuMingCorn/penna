@@ -702,7 +702,7 @@ class SliderControl:
     def step(self, key: str) -> tuple[KeyAction, int]:
         return step_slider_key(self.spec, self.index, key)
 
-    def value_label(self, current: Any, *, format_custom: Callable[[Any], str] | None = None) -> str:
+    def value_label(self, current: object, *, format_custom: Callable[[Any], str] | None = None) -> str:
         return slider_value_label(self.spec, current, format_custom=format_custom)
 
     def render(
@@ -748,7 +748,7 @@ class SliderPromptPanel:
         self.index = max(0, min(len(self.spec.stops) - 1, self.index))
 
     @property
-    def selected_value(self) -> Any:
+    def selected_value(self) -> object:
         return self.spec.stops[self.index]
 
     def render(self, width: int, height: int) -> Fragments:

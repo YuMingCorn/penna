@@ -268,7 +268,7 @@ class AgentRegistry:
         if removed:
             self._notify()
 
-    def observe(self, name: str, e: Any) -> None:
+    def observe(self, name: str, e: ev.Event) -> None:
         """把子 agent 的事件轉成目前活動：ToolCall → 「執行 <工具>」，新一輪 → 「思考中」，壓縮／核准同步更新與寫入逐字稿。"""
         entry = self._entries.get(name)
         if entry is None or entry.status not in ACTIVE_STATUSES:

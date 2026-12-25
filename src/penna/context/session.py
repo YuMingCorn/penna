@@ -335,7 +335,7 @@ def _append_record(path: Path, rec: dict[str, Any]) -> bool:
 _CACHED_ARGUMENTS_MAX_CHARS = 4096   # 比這長的參數（Write 的檔案內容）不進快取，免得快取留住大量文字
 
 
-def safe_tool_arguments(raw: Any) -> str:
+def safe_tool_arguments(raw: object) -> str:
     if raw is None:
         return "{}"
     if isinstance(raw, str):
@@ -363,7 +363,7 @@ def _safe_string_arguments(raw: str) -> str:
     return dumps_utf8_safe({"_raw": raw})
 
 
-def _sanitize_tool_call(tc: Any) -> Any:
+def _sanitize_tool_call(tc: object) -> object:
     if not isinstance(tc, dict):
         return tc
     fn = tc.get("function")

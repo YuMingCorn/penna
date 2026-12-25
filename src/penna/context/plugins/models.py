@@ -173,7 +173,7 @@ def resolve_contained(pack_root: Path, candidate: Path) -> Path | None:
 
 
 def filter_plugin_paths_by_scope(
-    raw_paths: Any,
+    raw_paths: object,
     *,
     scope: str = "user",
     home: Path | None = None,

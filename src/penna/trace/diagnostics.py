@@ -49,14 +49,14 @@ _PREVIEW_CHARS = 180
 _CACHE_DROP_RATIO = 0.5
 
 
-def valid_sha(raw: Any) -> str | None:
+def valid_sha(raw: object) -> str | None:
     try:
         return _require_valid_sha(raw)
     except ValueError:
         return None
 
 
-def load_trace_json(root: Path, rel: str, *, _root_resolved: bool = False) -> Any:
+def load_trace_json(root: Path, rel: str, *, _root_resolved: bool = False) -> object:
     return json.loads(
         safe_trace_path(root, rel, _root_resolved=_root_resolved).read_text(encoding="utf-8", errors="surrogatepass")
     )
@@ -95,7 +95,7 @@ def read_manifest_and_events(root: Path) -> tuple[dict[str, Any], list[dict[str,
     return manifest, rows, skipped
 
 
-def safe_int(raw: Any) -> int:
+def safe_int(raw: object) -> int:
     if isinstance(raw, bool):
         return 0
     if isinstance(raw, int):
@@ -110,7 +110,7 @@ def safe_int(raw: Any) -> int:
     return 0
 
 
-def safe_float(raw: Any) -> float:
+def safe_float(raw: object) -> float:
     if isinstance(raw, bool):
         return 0.0
     if isinstance(raw, (int, float)):
@@ -131,7 +131,7 @@ def _ratio(num: int, den: int) -> float:
     return round(num / den, 4)
 
 
-def _preview(text: Any, *, redact: bool, secrets: tuple[str, ...], limit: int = _PREVIEW_CHARS) -> str:
+def _preview(text: object, *, redact: bool, secrets: tuple[str, ...], limit: int = _PREVIEW_CHARS) -> str:
     cleaned = " ".join(str(text or "").split())
     if redact:
         cleaned = redact_secrets(cleaned, secrets)
@@ -140,7 +140,7 @@ def _preview(text: Any, *, redact: bool, secrets: tuple[str, ...], limit: int = 
     return cleaned[: max(1, limit - 3)] + "..."
 
 
-def is_loop_guard_text(text: Any) -> bool:
+def is_loop_guard_text(text: object) -> bool:
     if not isinstance(text, str) or not text:
         return False
     low = text.lower()
@@ -378,9 +378,9 @@ class CacheAttributionReport:
 @dataclass(frozen=True, slots=True)
 class FieldDiff:
     field: str
-    run_a: Any
-    run_b: Any
-    delta: Any = None
+    run_a: object
+    run_b: object
+    delta: object = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -1193,7 +1193,7 @@ def diff_traces(
     )
 
 
-def _esc(value: Any) -> str:
+def _esc(value: object) -> str:
     return html.escape(str(value if value is not None else ""), quote=True)
 
 

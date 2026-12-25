@@ -199,7 +199,7 @@ def _raw_answer_value(answer: ev.QuestionAnswer | None) -> str | None:
     return None
 
 
-def _coerce_enum(raw: str, prop: dict[str, Any]) -> Any:
+def _coerce_enum(raw: str, prop: dict[str, Any]) -> object:
     enum_vals = prop.get("enum")
     if not isinstance(enum_vals, list):
         return raw
@@ -214,7 +214,7 @@ def _coerce_enum(raw: str, prop: dict[str, Any]) -> Any:
     raise ValueError(f"value must be one of {enum_vals!r}")
 
 
-def _coerce_field_value(raw: str, prop: dict[str, Any]) -> Any:
+def _coerce_field_value(raw: str, prop: dict[str, Any]) -> object:
     ptype = prop.get("type", "string")
     if ptype == "boolean":
         low = raw.lower()

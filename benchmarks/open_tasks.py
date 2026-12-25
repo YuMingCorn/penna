@@ -408,7 +408,7 @@ def _load_tau_tools(domain_dir: Path) -> dict[str, Any]:
 
         class _BaseTool:
             @staticmethod
-            def invoke(*_args: Any, **_kwargs: Any) -> str:
+            def invoke(*_args: object, **_kwargs: object) -> str:
                 raise NotImplementedError
 
             @staticmethod

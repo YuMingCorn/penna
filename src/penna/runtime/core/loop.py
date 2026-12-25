@@ -35,7 +35,12 @@ from penna.model.client import (
 from penna.model.dialect import WindowFact
 from penna.model.pool import NoModelConfiguredError, evaluate_slot_memory_policy
 from penna.model.structured import OutputSchema
-from penna.runtime.core.compaction import Tokens, agent_tokens, compact_context
+from penna.runtime.core.compaction import (
+    Tokens,
+    adapt_traced_model,
+    agent_tokens,
+    compact_context,
+)
 from penna.runtime.core.executor import (
     CallBreaker,
     EventQueue,
@@ -62,6 +67,10 @@ from penna.utils import events as ev
 from penna.utils.async_ops import settle
 
 if TYPE_CHECKING:
+    from penna.context.memory.store import MemoryHeader
+    from penna.model.client import ModelClient
+    from penna.model.endpoint import SlotReservation
+    from penna.model.pool import DispatchDecision
     from penna.runtime.agent.agent import Agent
     from penna.task.runner import TaskRecord
     from penna.tools.bash import JobNotice
@@ -177,7 +186,7 @@ def _render_memories(picked: list[Any], stores: Sequence[Any]) -> tuple[str, lis
     if not block:
         return "", []
 
-    def _included(m: Any) -> bool:
+    def _included(m: MemoryHeader) -> bool:
         path = display_path(by_scope[m.scope], m.rel)
         escaped = path.replace("&", "&amp;").replace('"', "&quot;").replace("<", "&lt;")
         return path in block or escaped in block
@@ -211,8 +220,8 @@ async def _select_memories(agent: Agent, prompt: str) -> tuple[str, list[ev.Even
     candidates = [h for h in headers if (h.scope, h.rel) not in injected]
     if not candidates:
         return "", []
-    model: Any = None
-    reservation: Any = None
+    model: ModelClient | None = None
+    reservation: SlotReservation | None = None
     shared_ep = False
     if recall_mode == "llm":
         pool = agent.services.model_pool
@@ -230,7 +239,11 @@ async def _select_memories(agent: Agent, prompt: str) -> tuple[str, list[ev.Even
             except NoModelConfiguredError:
                 model = None
     try:
-        traced_model = traced(model, agent.scope.session, "memory_select", agent.scope.name) if model is not None else None
+        traced_model: ModelClient | None = (
+            adapt_traced_model(traced(model, agent.scope.session, "memory_select", agent.scope.name), model)
+            if model is not None
+            else None
+        )
         if reservation is not None:
             async with reservation.hold(shared_with_lead=shared_ep, background=False):
                 selection = await select_relevant_memories(
@@ -265,7 +278,7 @@ async def _select_memories(agent: Agent, prompt: str) -> tuple[str, list[ev.Even
 
 def suspected_engine_truncation_notice(
     agent: Agent,
-    model: Any,
+    model: ModelClient | None,
     messages: list[dict[str, Any]],
     schemas: list[dict[str, Any]],
     usage: ev.Usage,
@@ -350,7 +363,7 @@ def _cut_repetition(text: str, pattern: str) -> str:
     return text if idx < 0 else text[:idx + len(pattern)].rstrip()
 
 
-def _repetition_warning(alert: Any) -> ev.RepetitionWarning:
+def _repetition_warning(alert: ev.RepetitionAlert | None) -> ev.RepetitionWarning:
     try:
         count = int(getattr(alert, "repeat_count", 0) or 0)
     except (TypeError, ValueError):
@@ -694,7 +707,7 @@ class TurnRunner:
         if not self.loop_guard.should_run_llm_judge(single_slot=single_slot):
             return None
 
-        decision: Any = None
+        decision: DispatchDecision | None = None
         try:
             if hasattr(pool, "dispatch_auxiliary"):
                 if not self.agent.scope.is_lead:

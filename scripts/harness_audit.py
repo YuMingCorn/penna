@@ -23,6 +23,7 @@ import re
 import sys
 import tempfile
 import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Literal
@@ -176,6 +177,7 @@ def check_h2_trace_seq_reconciliation() -> CheckResult:
 
 def check_h3_tui_redraw_quiescence(*, fast: bool = False) -> CheckResult:
     """H3: FullScreen must not spin-redraw when a non-live panel is open or F2 select mode is active."""
+    from prompt_toolkit.buffer import Buffer
     from prompt_toolkit.data_structures import Size
     from prompt_toolkit.output import DummyOutput
     from rich.text import Text
@@ -191,6 +193,12 @@ def check_h3_tui_redraw_quiescence(*, fast: bool = False) -> CheckResult:
 
     class _StaticPanel:
         live = False
+        editing = False
+        field = Buffer()
+        redraw: Callable[[], None] = staticmethod(lambda: None)
+
+        def render(self, width: int, height: int) -> list[tuple[str, str]]:
+            return []
 
     t0 = time.perf_counter()
     findings: list[AuditFinding] = []

@@ -121,7 +121,7 @@ class Settings:
         """The /config keys whose User Scope value is a Generated Default (the resolver reads them as the default)."""
         return setting_keys(self.generated)
 
-    def saved_value(self, key: str) -> Any:
+    def saved_value(self, key: str) -> object:
         if key == "permission_mode" and self.default_mode:
             return self.default_mode        # 只有生效的那一層的 defaultMode 會留著（同層也比 config 區塊優先）
         if key in self.config:
@@ -133,7 +133,7 @@ class Settings:
         return None
 
 
-def _read_config_block(s: Settings, block: Any, path: Path, scope: str) -> None:
+def _read_config_block(s: Settings, block: object, path: Path, scope: str) -> None:
     if block is None:
         return
     if not isinstance(block, dict):
@@ -196,14 +196,14 @@ def _endpoint_from_dict(d: dict[str, Any], problems: list[str]) -> str:
         return ""
 
 
-def _merge_mcp_servers(s: Settings, raw: Any) -> None:
+def _merge_mcp_servers(s: Settings, raw: object) -> None:
     if isinstance(raw, dict):
         for sname, scfg in raw.items():
             if isinstance(scfg, dict):
                 s.mcp_servers[str(sname).strip()] = dict(scfg)
 
 
-def _read_constants_block(s: Settings, block: Any, path: Path, scope: str, skip: frozenset[str] = frozenset()) -> None:
+def _read_constants_block(s: Settings, block: object, path: Path, scope: str, skip: frozenset[str] = frozenset()) -> None:
     """constants 區塊：每個鍵驗證型別與上下限；不合格的略過並記警告，生效值維持較低層（或內建預設）。
     skip：自動產生的預設值（等於內建預設值，不當成覆寫）。"""
     if block is None:
@@ -232,7 +232,7 @@ def _read_constants_block(s: Settings, block: Any, path: Path, scope: str, skip:
 _MEMORY_DIRECTORY_KEYS = {"autoMemoryDirectory": "auto_memory_directory"}
 
 
-def _read_memory_directory(s: Settings, raw: Any, path: Path, scope: str, key: str) -> None:
+def _read_memory_directory(s: Settings, raw: object, path: Path, scope: str, key: str) -> None:
     if scope in UNTRUSTED_SCOPES:
         s.errors.append(f"{path}: {key} 只在使用者的設定檔有效，專案設定檔裡的這一項已忽略")
     elif isinstance(raw, str) and raw.strip():
@@ -245,7 +245,7 @@ def _read_memory_directory(s: Settings, raw: Any, path: Path, scope: str, key: s
 
 def _read_user_plugin_list(
     s: Settings,
-    raw: Any,
+    raw: object,
     path: Path,
     scope: str,
     key: str,
@@ -272,7 +272,7 @@ def _read_user_plugin_list(
     return tuple(out)
 
 
-def _set_model_field(s: Settings, key: str, value: Any, scope: str) -> None:
+def _set_model_field(s: Settings, key: str, value: object, scope: str) -> None:
     """層由低到高讀（user、project、local）。這層 model 區塊寫的鍵蓋過較低層 config 區塊的同名鍵；
     同一層 config 區塊比 model 區塊晚讀，所以同層仍是 config 區塊優先。"""
     setattr(s.model, key, value)
@@ -497,13 +497,13 @@ def _mcp_start(cfg: dict[str, Any]) -> str:
     return url
 
 
-def _mcp_items(servers: Any, source: str) -> list[RiskItem]:
+def _mcp_items(servers: object, source: str) -> list[RiskItem]:
     return [RiskItem("mcp", clean_detail(f"{name}：{start}"), source)
             for name, cfg in (servers.items() if isinstance(servers, dict) else [])
             if isinstance(cfg, dict) and (start := _mcp_start(cfg))]
 
 
-def _strip_all_hooks_record_risky(hooks: Any, source: str, items: list[RiskItem]) -> Any:
+def _strip_all_hooks_record_risky(hooks: object, source: str, items: list[RiskItem]) -> dict[str, Any]:
     if not isinstance(hooks, dict):
         return {}
     for event, groups in hooks.items():
@@ -542,7 +542,7 @@ def _strip_endpoint(block: dict[str, Any], source: str, items: list[RiskItem],
     return out
 
 
-def _is_unprompted_mode(value: Any) -> bool:
+def _is_unprompted_mode(value: object) -> bool:
     if value is None:
         return False
     mode = str(value).strip()
@@ -1217,7 +1217,7 @@ def save_endpoint_key(path: Path, key: str, home: Path | None = None, *,
     return _write_local_json(path, _mutate, strict_existing=strict_existing)
 
 
-def save_setting(key: str, value: Any, scope: Scope = "local", workdir: Path | None = None,
+def save_setting(key: str, value: object, scope: Scope = "local", workdir: Path | None = None,
                  home: Path | None = None, path: Path | None = None) -> bool:
     """Write one setting into the file of `scope` (`path` names that file when it is not the standard one)."""
     spec = CONFIG_SPECS.get(key)
@@ -1234,7 +1234,15 @@ def save_setting(key: str, value: Any, scope: Scope = "local", workdir: Path | N
     slot = slot_for_setting(key) if is_user_file else None
     after = (lambda: record_explicit(path.parent, [slot.id])) if slot is not None else None   # 你選的值，升級時不動
     if key in _MODEL_BLOCK_KEYS:
-        return save_local_model_settings(path, after=after, strict_existing=True, **{key: val})
+        return save_local_model_settings(
+            path,
+            base_url=val if key == "base_url" and isinstance(val, str) else None,
+            model=val if key == "model" and isinstance(val, str) else None,
+            context_tokens=val if key == "context_tokens" and isinstance(val, int) else None,
+            provider=val if key == "provider" and isinstance(val, str) else None,
+            after=after,
+            strict_existing=True,
+        )
 
     def _mutate(data: dict[str, Any]) -> bool:
         if key == "permission_mode":
@@ -1275,7 +1283,7 @@ def reset_setting(key: str, scope: Scope = "local", workdir: Path | None = None,
     def _mutate(data: dict[str, Any]) -> bool:
         removed = False
 
-        def _pop(d: Any, names: tuple[str, ...]) -> None:
+        def _pop(d: object, names: tuple[str, ...]) -> None:
             nonlocal removed
             if isinstance(d, dict):
                 for name in names:
@@ -1304,7 +1312,7 @@ def reset_setting(key: str, scope: Scope = "local", workdir: Path | None = None,
     return _reset_in_scope(path, user_slot=(slot.id, default) if slot is not None else None, mutate=_mutate)
 
 
-def save_constant(name: str, value: Any, scope: Scope = "local", workdir: Path | None = None,
+def save_constant(name: str, value: object, scope: Scope = "local", workdir: Path | None = None,
                   home: Path | None = None, path: Path | None = None) -> bool:
     """Write one Operational Constant into the `constants` block of the file of `scope`. The value is validated against
     the registry first (ValueError, nothing written). In User Scope the value becomes an Explicit Value."""

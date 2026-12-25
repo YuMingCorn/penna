@@ -4,9 +4,12 @@ import os
 import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING
 
 from penna.tools.files import ignored_dirs, walk_files
+
+if TYPE_CHECKING:
+    from prompt_toolkit.completion import Completer
 
 AT_PATH_MAX_ENTRIES = 200
 AT_SCAN_MAX_FILES = 20_000      # 遞迴找檔案最多看這麼多個，大型專案也不會卡住輸入
@@ -175,7 +178,7 @@ DEFAULT_ALIASES: dict[str, str] = {
 def make_completer(commands: SlashCommands, workdir: Path,
                    read_denied: Callable[[], Denied] | None = None,
                    aliases: Mapping[str, str] | None = None,
-                   *, is_remote: bool | Callable[[], bool] = False) -> Any:
+                   *, is_remote: bool | Callable[[], bool] = False) -> Completer:
     """commands 可以是固定的清單，也可以是每次補全時才呼叫的函式（Skill 熱載入後，補全清單馬上跟著變）。
     read_denied 每次掃描前取一次讀取拒絕規則（規則可能在對話中改變）。
     aliases 是別名 → 指令名稱；沒給時用內建指令的別名表。"""

@@ -15,12 +15,12 @@ class JsonOutput:
         self.stream, self.session_id = stream, session_id
         self.write = write or (lambda line: print(line, flush=True))
         self._last_error: str = ""
-        self.structured_output: Any = None
+        self.structured_output: object = None
         self._has_structured_output: bool = False
         self.defer_done: bool = False
         self._pending_done: ev.Done | None = None
 
-    def set_structured_output(self, value: Any) -> None:
+    def set_structured_output(self, value: object) -> None:
         self.structured_output = value
         self._has_structured_output = True
 

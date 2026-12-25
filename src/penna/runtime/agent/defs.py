@@ -24,7 +24,7 @@ import re
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Literal, Protocol
 
 from penna.config.modes import normalize_mode
 from penna.config.primitives import penna_home, project_dir
@@ -46,8 +46,16 @@ from penna.runtime.core.hook_origin import HookOrigin
 from penna.utils.gitroot import project_scan_roots, project_trust_root
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+    from penna.model.pool import ModelNodeConfig, ModelPool
     from penna.runtime.agent.agent import Agent
     from penna.tools.base import ToolContext
+
+
+class _PoolHintLike(Protocol):
+    models: Mapping[str, object]
+    configs: Mapping[str, ModelNodeConfig]
 
 GENERAL = "General"
 GENERAL_ALIAS = "general-purpose"
@@ -149,7 +157,7 @@ class AgentDefs:
     def names(self) -> list[str]:
         return sorted(self.agents, key=str.casefold)
 
-    def get(self, name: Any) -> AgentDef | None:
+    def get(self, name: object) -> AgentDef | None:
         key = str(name or "").strip()
         if key in self.agents:
             return self.agents[key]
@@ -420,7 +428,7 @@ def load_agent_defs(
     return defs
 
 
-def resolve_agent_type(defs: AgentDefs | None, requested: Any, available_tools: Iterable[str]
+def resolve_agent_type(defs: AgentDefs | None, requested: object, available_tools: Iterable[str]
                        ) -> tuple[AgentDef | None, set[str], str]:
     """Agent 工具的 subagent_type：回傳 (定義, 要從子 agent 拿掉的工具, 附註)。沒給 subagent_type 時若 defs 含 General 則回 General，否則 (None, 空, "")。
     名稱不認得或允許清單對不上任何工具時丟 ValueError（訊息給模型看）。"""
@@ -440,7 +448,7 @@ def resolve_agent_type(defs: AgentDefs | None, requested: Any, available_tools: 
     return adef, removed, note
 
 
-def definition_model_hint(pool: Any, adef: AgentDef) -> tuple[str, str]:
+def definition_model_hint(pool: ModelPool | _PoolHintLike | None, adef: AgentDef) -> tuple[str, str]:
     """(給 pool 派發的節點名稱或階層提示, 附註)。支援節點名稱、tier1/tier2 與舊版 primary/fast/low；
     inherit 或對不上時回 ("", …)，呼叫端改用預設的子 agent 模型。"""
     wanted = adef.model.strip()

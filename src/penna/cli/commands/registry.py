@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import re
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Coroutine, Iterable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from rich.console import Console
 from rich.text import Text
@@ -22,6 +22,9 @@ from penna.runtime.agent.defs import load_agent_defs
 from penna.utils import events as ev
 
 if TYPE_CHECKING:
+    from penna.cli.input_layer import InputRouter
+    from penna.cli.screen.fullscreen import FullScreen
+    from penna.context.config import Config
     from penna.context.project import ProjectContext
     from penna.context.session import Session
     from penna.runtime.agent.agent import Agent
@@ -32,18 +35,18 @@ class App:
     console: Console
     agent: Agent
     renderer: Renderer
-    cfg: Any = None
-    input_layer: Any = None
+    cfg: Config | None = None
+    input_layer: InputRouter | None = None
     slash_commands: list[tuple[str, str]] | None = None    # 上次送給輸入框補全的指令清單（含 /<skill>）
-    _bg_tasks: set[asyncio.Task[Any]] = field(default_factory=set, repr=False)
+    _bg_tasks: set[asyncio.Task[object]] = field(default_factory=set, repr=False)
 
-    def spawn_background_task(self, coro: Any) -> asyncio.Task[Any]:
+    def spawn_background_task(self, coro: Coroutine[object, object, object]) -> asyncio.Task[object]:
         task = asyncio.create_task(coro)
         self._bg_tasks.add(task)
         task.add_done_callback(self._bg_tasks.discard)
         return task
 
-    def snapshot_background_tasks(self) -> tuple[asyncio.Task[Any], ...]:
+    def snapshot_background_tasks(self) -> tuple[asyncio.Task[object], ...]:
         return tuple(self._bg_tasks)
 
     async def drain_background_tasks(self) -> None:
@@ -51,7 +54,7 @@ class App:
             pending = tuple(self._bg_tasks)
             await asyncio.gather(*pending, return_exceptions=True)
 
-def repetition_config(cfg: Any, base: RepetitionConfig | None = None) -> RepetitionConfig:
+def repetition_config(cfg: Config, base: RepetitionConfig | None = None) -> RepetitionConfig:
     return replace(base or RepetitionConfig(), enabled=bool(cfg.repetition_guard),
                    max_repeats=int(cfg.repetition_max_repeats),
                    max_channel_chars=int(cfg.repetition_max_chars))
@@ -74,7 +77,7 @@ class Result:
     run_prompt: str = ""
     error: bool = False
 
-def reload_agent_defs(app: App, project: Any) -> None:
+def reload_agent_defs(app: App, project: ProjectContext) -> None:
     """重新載入 AgentDefs（含 Plugin Pack 具名代理）並同步 Agent 工具；僅在代理已啟用子代理時更新工具。"""
     agent = app.agent
     services = getattr(agent, "services", None)
@@ -119,7 +122,7 @@ def is_remote_app(app: App) -> bool:
     return getattr(getattr(agent, "services", None), "remote", None) is not None
 
 
-def settings_reload_inputs(project: Any) -> tuple[tuple[Path, ...], tuple[str, ...], tuple[str, ...]] | None:
+def settings_reload_inputs(project: ProjectContext) -> tuple[tuple[Path, ...], tuple[str, ...], tuple[str, ...]] | None:
     """設定檔目前的 skillPaths / pluginPaths / disabledPlugins。設定檔無法讀取時回 None：沿用原設定。"""
     workdir = getattr(project, "workdir", None)
     if workdir is None:
@@ -219,7 +222,7 @@ def all_slash_commands(project: ProjectContext | None) -> list[tuple[str, str]]:
         out.append((slash, f"[skill] {desc}"))
     return out
 
-def sync_slash_commands(app: Any, project: Any) -> None:
+def sync_slash_commands(app: App, project: ProjectContext | None) -> None:
     """把 all_slash_commands 送給有 set_commands 的輸入元件（app.screen、app.input、輸入層與它的全螢幕畫面）。
     清單和上次送的一樣就不送。"""
     layer = getattr(app, "input_layer", None)
@@ -236,7 +239,7 @@ def sync_slash_commands(app: Any, project: Any) -> None:
         obj.set_commands(list(commands))
     app.slash_commands = commands
 
-def _masked(key: str, value: Any) -> Any:
+def _masked(key: str, value: object) -> object:
     spec = CONFIG_SPECS.get(key)
     if spec is not None and spec.secret:
         return spec.format(value)
@@ -246,7 +249,7 @@ def _masked(key: str, value: Any) -> Any:
         return mask_extra_body(value)
     return value
 
-def record_setting(app: App, scope: str, key: str, old: Any, new: Any, source: str) -> None:
+def record_setting(app: App, scope: str, key: str, old: object, new: object, source: str) -> None:
     app.agent.scope.session.record(ev.SettingChanged(scope=scope, key=key, old=_masked(key, old), new=_masked(key, new),
                                          source=source))
 
@@ -288,6 +291,8 @@ ALIASES: dict[str, str] = {}
 
 HANDLERS: dict[str, Callable[[App, str], Any]] = {}
 
+_CmdFnT = TypeVar("_CmdFnT", bound=Callable[[App, str], object])
+
 def command(
     name: str,
     args: str = "",
@@ -296,8 +301,8 @@ def command(
     *,
     aliases: tuple[str, ...] = (),
     interactive_empty: bool = False,
-):
-    def _wrap(fn: Callable[[App, str], Any]):
+) -> Callable[[_CmdFnT], _CmdFnT]:
+    def _wrap(fn: _CmdFnT) -> _CmdFnT:
         COMMANDS.append(Cmd(name, args, desc, group, aliases=aliases, interactive_empty=interactive_empty))
         HANDLERS[name] = fn
         for alias in aliases:
@@ -323,7 +328,7 @@ def one_line_snippet(text: str, limit: int = 48) -> str:
     flat = " ".join(text.split())
     return flat if len(flat) <= limit else flat[: max(1, limit - 1)] + "…"
 
-def active_screen(app: App) -> Any:
+def active_screen(app: App) -> FullScreen | None:
     return getattr(app, "screen", None) or getattr(getattr(app, "input_layer", None), "screen", None)
 
 MODEL_SCOPE_DEFAULT = "user"        # Q7：/model add|remove|route 與舊的 /settings ip|api-key|model 預設寫進 User Scope
@@ -368,7 +373,7 @@ _INLINE_SLASH_RX = re.compile(r"(?:^|(?<=\s))(/[^\s]+)")
 
 def expand_inline_skills(
     line: str,
-    project: Any,
+    project: ProjectContext | None,
     session: Session,
     *,
     tool_names: Iterable[str] | None = None,
@@ -447,7 +452,7 @@ def expand_inline_skills(
         blocks.append(remainder)
     return "\n\n".join(blocks)
 
-def skill_command_prompt(line: str, project: Any, session: Session, *, tool_names: Iterable[str] | None = None,
+def skill_command_prompt(line: str, project: ProjectContext | None, session: Session, *, tool_names: Iterable[str] | None = None,
                          notify: Callable[[str], None] | None = None) -> str | None:
     """「/名稱 參數」或多 Skill 行內載入，回傳要送給模型的訊息；不是 Skill 時回 None。"""
     stripped = line.strip()

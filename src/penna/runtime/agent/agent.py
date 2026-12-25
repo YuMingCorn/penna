@@ -122,7 +122,7 @@ class RuntimeServices:
     owner_ids: Iterator[int] = policy(Inherit.INHERIT, default_factory=lambda: itertools.count(1), repr=False)
     _background_event_sink: Callable[[ev.Event], None] | None = policy(Inherit.INHERIT, default=None, repr=False)
     _shared_workspace_locks: dict[str, asyncio.Lock] = policy(Inherit.INHERIT, default_factory=dict, repr=False)
-    _bg_subagent_slots: Any = policy(Inherit.INHERIT, default=None, repr=False)
+    _bg_subagent_slots: ResizableSemaphore | None = policy(Inherit.INHERIT, default=None, repr=False)
 
     def __post_init__(self) -> None:
         if getattr(self.memory_extractor, "activity_registry", None) is None:
@@ -163,7 +163,7 @@ class RuntimeServices:
             self._shared_workspace_locks[key] = lock
         return lock
 
-    def bg_subagent_slots(self, limit: int) -> Any:
+    def bg_subagent_slots(self, limit: int) -> ResizableSemaphore:
         cap = max(1, int(limit))
         sem = self._bg_subagent_slots
         if sem is None:
@@ -176,8 +176,8 @@ class RuntimeServices:
     def sync_concurrency(
         self,
         *,
-        pool: Any,
-        cfg: Any,
+        pool: ModelPool | None,
+        cfg: RunConfig,
         fg_slots: ResizableSemaphore | None = None,
     ) -> int:
         active_pool = self.model_pool if pool is None else pool

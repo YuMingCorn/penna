@@ -8,7 +8,7 @@ import sys
 from collections.abc import Callable, Iterable
 from itertools import chain, groupby
 from operator import itemgetter
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from prompt_toolkit.formatted_text import ANSI, to_formatted_text
 from prompt_toolkit.utils import get_cwidth
@@ -57,7 +57,7 @@ def wrap_fragments(frags: Fragments, width: int) -> list[Fragments]:
     return rows
 
 
-def output_encoding(output: Any, console: Any = None) -> str:
+def output_encoding(output: object, console: object = None) -> str:
     enc = getattr(output, "encoding", None)
     if callable(enc):
         enc = enc()

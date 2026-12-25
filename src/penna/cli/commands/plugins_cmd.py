@@ -4,7 +4,6 @@ import asyncio
 import shlex
 import time
 from pathlib import Path
-from typing import Any
 
 from rich.console import Console, Group
 from rich.text import Text
@@ -243,7 +242,7 @@ def _parse_plugin_tokens(rest: str) -> tuple[list[str], bool]:
     words = [t for t in tokens if t != "--force"]
     return words, force
 
-def _reload_plugins_live(app: App) -> Any:
+def _reload_plugins_live(app: App) -> PluginDiscoveryResult:
     """強制重新讀取使用者設定、ProjectContext、AgentDefs、Hooks、MCP 與斜線補全，回傳最新 PluginDiscoveryResult。"""
     project = app.agent.services.project
     home = getattr(project, "home", None) if project is not None else None
@@ -299,7 +298,7 @@ def _reload_plugins_live(app: App) -> Any:
         approved_plugin_exec=settings.approved_plugin_exec,
     )
 
-def _print_plugins_summary(console: Console, discovery: Any) -> None:
+def _print_plugins_summary(console: Console, discovery: PluginDiscoveryResult) -> None:
     packs = getattr(discovery, "packs", ())
     notices = getattr(discovery, "notices", ())
     if not packs:
@@ -338,7 +337,7 @@ def _plugins_add_core(
     *,
     home: Path | None = None,
     workdir: Path | None = None,
-) -> tuple[Any | None, bool]:
+) -> tuple[PluginPack | None, bool]:
     try:
         words, force, scope = _parse_plugin_install_args(rest)
         if len(words) != 1:
@@ -616,7 +615,7 @@ async def _plugins_add_async(
     home: Path | None = None,
     workdir: Path | None = None,
     is_remote: bool = False,
-) -> tuple[Any | None, bool]:
+) -> tuple[PluginPack | None, bool]:
     try:
         words, force, scope = _parse_plugin_install_args(rest)
         if is_remote and scope == "project":

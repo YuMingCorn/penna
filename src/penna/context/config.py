@@ -14,6 +14,7 @@ from typing import (
     TYPE_CHECKING,
     Any,
     NamedTuple,
+    Protocol,
 )
 from urllib.parse import urlsplit
 
@@ -650,7 +651,7 @@ class Config:
     provider_from_settings: bool = False   # provider 來自 settings（/config set provider）而不是 AGENT_PROVIDER
     provider_explicit: bool = field(default=False, compare=False)  # AGENT_PROVIDER 在環境變數或 .env 有設（即使首次同步進 settings.json）
     restrict_project: bool = False    # 專案尚未受信任：/config 重新讀設定檔時也要拿掉專案的風險項目
-    source_inputs: Any = field(default=None, repr=False)    # 啟動時的來源快照（.env 檔、真實環境變數、旗標；只含設定用的名稱），/config 用它重新解析來源
+    source_inputs: SourceInputs | None = field(default=None, repr=False)    # 啟動時的來源快照（.env 檔、真實環境變數、旗標；只含設定用的名稱），/config 用它重新解析來源
     resolved_values: dict[str, Any] = field(default_factory=dict, repr=False)    # 設定檔目前生效的值（設定鍵 → 值），/config reload 用它判斷哪些鍵被檔案改過
 
     @classmethod
@@ -701,8 +702,8 @@ class Config:
 
 
 class ProfileRow(NamedTuple):
-    local: Any
-    frontier: Any
+    local: bool | int
+    frontier: bool | int
     env: str
 
 
@@ -751,7 +752,7 @@ def compaction_for(cfg: Config, context_tokens: int | None = None) -> "Compactio
 USER_SCOPE_KEYS = ("theme", "llm_judges_enabled")
 
 
-def config_value(cfg: Any, key: str) -> Any:
+def config_value(cfg: Config, key: str) -> object:
     return getattr(cfg, CONFIG_FIELD.get(key, key), None)
 
 
@@ -795,7 +796,7 @@ def _theme_name(raw: str) -> str:
     return low
 
 
-def _field_default(name: str) -> Any:
+def _field_default(name: str) -> object:
     f = Config.__dataclass_fields__[name]
     if f.default is not MISSING:
         return f.default
@@ -809,11 +810,11 @@ def _default_of(name: str) -> Callable[[], Any]:
     return lambda: _field_default(name)
 
 
-def _constant(value: Any) -> Callable[[], Any]:
+def _constant(value: object) -> Callable[[], Any]:
     return lambda: value
 
 
-def _by_type(sample: Any) -> Callable[[str], Any]:
+def _by_type(sample: object) -> Callable[[str], Any]:
     return {bool: _bool, int: _int, float: _float}.get(type(sample), _text)
 
 
@@ -1082,7 +1083,14 @@ def resolve_web_search_settings(
     ), errors
 
 
-def flags_from_args(args: Any) -> dict[str, Any]:
+class _FlagsArgs(Protocol):
+    base_url: str | None
+    model: str | None
+    api_key: str | None
+    mode: str | None
+
+
+def flags_from_args(args: _FlagsArgs) -> dict[str, Any]:
     flags: dict[str, Any] = {}
     if args.base_url:
         flags["base_url"] = normalize_base_url(args.base_url)
@@ -1090,8 +1098,9 @@ def flags_from_args(args: Any) -> dict[str, Any]:
         flags["model"] = args.model
     if args.api_key:
         flags["api_key"] = args.api_key
-    if getattr(args, "effort", None) is not None:
-        flags["effort"] = CONFIG_SPECS["effort"].coerce(args.effort)
+    effort = getattr(args, "effort", None)
+    if effort is not None:
+        flags["effort"] = CONFIG_SPECS["effort"].coerce(effort)
     if args.mode:
         flags["permission_mode"] = args.mode
     if getattr(args, "trace", False):

@@ -120,7 +120,7 @@ def _clip_arg(s: str) -> str:
     return s if len(s) <= limit else s[: limit - 1] + "…"
 
 
-def _pos_int(val: Any) -> int | None:
+def _pos_int(val: object) -> int | None:
     if val is None or isinstance(val, bool):
         return None
     if isinstance(val, int):

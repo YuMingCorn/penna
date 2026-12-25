@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import time
 from collections.abc import Mapping, Sequence
-from typing import Any
 
 from rich.cells import cell_len
 from rich.text import Text
@@ -56,16 +55,16 @@ def fmt_clock(seconds: float) -> str:
     return f"{hours}h {minutes}m"
 
 
-def _row_kind(row: Any) -> str:
+def _row_kind(row: AgentRow) -> str:
     return str(getattr(row, "kind", MAIN if row.name == MAIN else "agent") or "agent")
 
 
-def _row_long_lived(row: Any) -> bool:
+def _row_long_lived(row: AgentRow) -> bool:
     kind = _row_kind(row)
     return bool(getattr(row, "long_lived", kind not in SYSTEM_ACTIVITY_KINDS))
 
 
-def _is_footer_row(row: Any) -> bool:
+def _is_footer_row(row: AgentRow) -> bool:
     """底部即時面板只顯示 main 與長任務（agent、shell、monitor），排除所有短促系統活動。"""
     kind = _row_kind(row)
     if row.name == MAIN or kind == MAIN:
@@ -73,7 +72,7 @@ def _is_footer_row(row: Any) -> bool:
     return kind in LONG_LIVED_KINDS and kind not in SYSTEM_ACTIVITY_KINDS
 
 
-def _row_finished_at(row: Any) -> float | None:
+def _row_finished_at(row: AgentRow) -> float | None:
     return getattr(row, "finished_at", None)
 
 
@@ -229,7 +228,7 @@ def _line(row: AgentRow, shells: int, name_w: int, width: int, level: int,
     return left, cut
 
 
-def _overflow_priority(row: Any, idx: int, *, selected: str | None) -> tuple[int, int, float, int]:
+def _overflow_priority(row: AgentRow, idx: int, *, selected: str | None) -> tuple[int, int, float, int]:
     """嚴格滿溢優先序（main 錨點列恆置頂，其餘依優先序 0 → 4 保留至 MAX_ROWS 上限）：
     0: 目前鍵盤焦點所在列
     1: 執行中（RUNNING）長任務（agent、shell、monitor）— 嚴格高於 QUEUED，絕不餓死

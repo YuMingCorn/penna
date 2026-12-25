@@ -122,7 +122,7 @@ class _Ids:
         self.queues: dict[str, list[str]] = {}
         self.used: set[str] = set()
 
-    def allocate(self, raw: Any) -> str:
+    def allocate(self, raw: object) -> str:
         key = str(raw or "")
         base = _ID_CHARS.sub("_", key) or "toolu_unknown"
         safe, n = base, 1
@@ -133,7 +133,7 @@ class _Ids:
         self.queues.setdefault(key, []).append(safe)
         return safe
 
-    def resolve(self, raw: Any) -> str:
+    def resolve(self, raw: object) -> str:
         key = str(raw or "")
         queue = self.queues.get(key)
         if queue:
@@ -163,7 +163,7 @@ def _image_block(url: str) -> dict[str, Any] | None:
     return None
 
 
-def _parts(content: Any) -> list[dict[str, Any]]:
+def _parts(content: object) -> list[dict[str, Any]]:
     """OpenAI 的 content（字串或 parts 清單）→ Anthropic 的文字／圖片區塊（全是新的 dict，不和輸入共用）。"""
     if content is None:
         return []
@@ -184,7 +184,7 @@ def _parts(content: Any) -> list[dict[str, Any]]:
     return out
 
 
-def _tool_input(arguments: Any) -> dict[str, Any]:
+def _tool_input(arguments: object) -> dict[str, Any]:
     if isinstance(arguments, dict):
         return dict(arguments)
     try:
@@ -193,7 +193,7 @@ def _tool_input(arguments: Any) -> dict[str, Any]:
         return {}
 
 
-def _echo_thinking(block: Any, stale: set[str]) -> dict[str, Any] | None:
+def _echo_thinking(block: object, stale: set[str]) -> dict[str, Any] | None:
     """把先前抓到的思考區塊原樣還原（thinking 文字為空也要送，簽章才驗得過）；簽章遺失或已失效的就略過。"""
     if not isinstance(block, dict):
         return None
@@ -382,7 +382,7 @@ def _tool_defs(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
 # --- 串流解析 ----------------------------------------------------------------------------
 
 
-def _int_fields(raw: Any) -> dict[str, int]:
+def _int_fields(raw: object) -> dict[str, int]:
     if not isinstance(raw, dict):
         return {}
     return {k: v for k, v in raw.items() if isinstance(v, int) and not isinstance(v, bool)}
@@ -399,7 +399,7 @@ class _Reader:
         self.seen_tool = False
         self.usage: dict[str, int] = {}
         self.stop_reason = ""
-        self.stop_details: Any = None
+        self.stop_details: object = None
         self.stopped = False
 
     def feed(self, evt: dict[str, Any]) -> list[Event]:

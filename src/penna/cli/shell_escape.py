@@ -6,7 +6,7 @@ import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from rich.console import Console
 from rich.text import Text
@@ -40,6 +40,7 @@ from penna.utils.shell import HeadAndTail as _HeadAndTail
 if TYPE_CHECKING:
     from penna.cli.commands import App
     from penna.tools.remote import RemoteWorkspace
+    from penna.utils.shell import ProcessTreeLike
 
 USER_SHELL_USAGE = "用法：!<指令> 直接執行本機 Shell 並將輸出納入上下文"
 USER_SHELL_ACTIVITY = "執行本機 Shell…"
@@ -56,7 +57,7 @@ class UserShellResult:
     duration_s: float
 
 
-def _known_secrets(app: Any) -> tuple[str, ...]:
+def _known_secrets(app: object) -> tuple[str, ...]:
     secrets: list[str] = []
     agent = getattr(app, "agent", None)
     services = getattr(agent, "services", None)
@@ -296,7 +297,7 @@ async def run_user_shell(command: str, app: App) -> UserShellResult:
     remote_output: str | None = None
 
     proc: asyncio.subprocess.Process | None = None
-    tree: Any = None
+    tree: ProcessTreeLike | None = None
     reader: asyncio.Task[None] | None = None
 
     try:

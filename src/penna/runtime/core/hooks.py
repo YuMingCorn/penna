@@ -73,7 +73,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
 import httpx
 
@@ -90,6 +90,32 @@ from penna.utils.humanize import fmt_bytes
 from penna.utils.json_text import loads_untrusted
 from penna.utils.redact import scrub_error_text
 from penna.utils.shell import collect, decode
+
+if TYPE_CHECKING:
+    from penna.model.client import ModelClient
+    from penna.trace.recorder import Trace
+
+
+@runtime_checkable
+class _TraceHolder(Protocol):
+    @property
+    def trace(self) -> Trace | None: ...
+
+
+class _ActivityRegistry(Protocol):
+    def register_activity(
+        self,
+        activity_id: str,
+        *,
+        kind: str,
+        model: str = "",
+        summary: str = "",
+        cancel_fn: Callable[[], None] | None = None,
+        long_lived: bool | None = None,
+    ) -> str: ...
+
+    def finish_activity(self, activity_id: str, *, status: str = ..., summary: str = "") -> None: ...
+
 
 HookEvent = Literal["before_tool", "after_tool", "after_edit", "on_stop", "on_error", "on_permission_denied",
                     "session_start", "session_end", "user_prompt_submit", "subagent_start", "subagent_stop",
@@ -329,7 +355,7 @@ def render_template(template: str, payload: dict[str, Any]) -> str:
     def fill(m: re.Match[str]) -> str:
         if m.group(1) is None:
             return json.dumps(payload, ensure_ascii=False)
-        cur: Any = payload
+        cur: object = payload
         for part in m.group(1).split("."):
             if not isinstance(cur, dict) or part not in cur:
                 return m.group(0)
@@ -347,7 +373,7 @@ def hook_prompt(template: str, payload: dict[str, Any]) -> str:
     return f"{text}\n\n<hook-input>\n{json.dumps(payload, ensure_ascii=False)}\n</hook-input>"
 
 
-def _coerce(event: str, result: Any) -> HookOutcome:
+def _coerce(event: str, result: object) -> HookOutcome:
     if result is None:
         return HookOutcome()
     if isinstance(result, HookOutcome):
@@ -380,7 +406,7 @@ class HookDispatcher:
     http_transport: httpx.AsyncBaseTransport | None = None
     child_env: ChildEnv = field(default_factory=ChildEnv)
     sandbox_policy: SandboxPolicy | None = None
-    activity_registry: Any = field(default=None, repr=False)
+    activity_registry: _ActivityRegistry | None = field(default=None, repr=False)
     prompt_model_name: Callable[[], str] | None = field(default=None, repr=False)
     _output_warned: bool = field(default=False, repr=False)
 
@@ -587,7 +613,8 @@ class HookDispatcher:
                 "transcript_path": str(getattr(origin.session, "path", "")),
                 "cwd": str(self.workdir), "hook_event_name": event, "agent_name": origin.agent_name,
                 "depth": origin.depth, **payload}
-        with judge_scope(origin.session, origin.agent_name):
+        trace_session = origin.session if isinstance(origin.session, _TraceHolder) else None
+        with judge_scope(trace_session, origin.agent_name):
             runs = await bounded_gather(int_constant("IO_FANOUT"), [partial(self._run_one, s, full) for s in specs])
         results = HookResults(list(runs))
         return results, _ran_events(results, event, origin.agent_name)
@@ -634,15 +661,15 @@ def _with_code(outcome: HookOutcome) -> tuple[HookOutcome, int | None]:
     return outcome, (None if outcome.error else 0)
 
 
-async def _call_in_daemon_thread(func: Callable[[dict[str, Any]], Any], payload: dict[str, Any],
-                                 timeout: float) -> Any:
+async def _call_in_daemon_thread(func: Callable[[dict[str, Any]], object], payload: dict[str, Any],
+                                 timeout: float) -> object:
     """在 daemon 執行緒跑同步函式，最多等 timeout 秒。卡住的函式會被放棄：daemon 執行緒不會擋住行程結束
     （預設 executor 的執行緒會在 asyncio.run 結束時被 join）。"""
     loop = asyncio.get_running_loop()
-    fut: asyncio.Future[Any] = loop.create_future()
+    fut: asyncio.Future[object] = loop.create_future()
     context = contextvars.copy_context()
 
-    def settle(value: Any, error: BaseException | None) -> None:
+    def settle(value: object, error: BaseException | None) -> None:
         if fut.done():
             return
         if error is not None:
@@ -651,7 +678,7 @@ async def _call_in_daemon_thread(func: Callable[[dict[str, Any]], Any], payload:
             fut.set_result(value)
 
     def target() -> None:
-        value: Any = None
+        value: object = None
         error: BaseException | None = None
         try:
             value = context.run(func, payload)
@@ -682,7 +709,7 @@ async def _run_python(manager: HookDispatcher, spec: HookSpec,
     return _coerce(spec.event, res), 0
 
 
-async def ask_model(model: Any, prompt: str, on_usage: Callable[[ev.Usage], None] | None = None) -> str:
+async def ask_model(model: ModelClient, prompt: str, on_usage: Callable[[ev.Usage], None] | None = None) -> str:
     messages = [{"role": "system", "content": PROMPT_HOOK_SYSTEM}, {"role": "user", "content": prompt}]
     stream = call_stream(
         traced_when_in_judge_scope(model, "hook_prompt"),

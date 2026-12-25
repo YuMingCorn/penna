@@ -14,7 +14,6 @@ import shutil
 import subprocess
 import sys
 import time
-from typing import Any
 
 from penna.config.primitives import env_raw
 
@@ -38,7 +37,7 @@ def osc52_sequence(text: str, *, selection: str = "c", tmux: bool | None = None)
     return seq
 
 
-def write_osc52(text: str, stream: Any, *, selection: str = "c", tmux: bool | None = None) -> tuple[bool, str]:
+def write_osc52(text: str, stream: object, *, selection: str = "c", tmux: bool | None = None) -> tuple[bool, str]:
     """把 OSC 52 序列寫入終端機輸出串流。"""
     if stream is None:
         return False, "未提供終端機輸出串流，無法送出 OSC 52"
@@ -48,7 +47,10 @@ def write_osc52(text: str, stream: Any, *, selection: str = "c", tmux: bool | No
         if callable(write_raw):
             write_raw(seq)
         else:
-            stream.write(seq)
+            write = getattr(stream, "write", None)
+            if not callable(write):
+                return False, "OSC 52 寫入失敗：輸出串流缺少 write 方法"
+            write(seq)
         flush = getattr(stream, "flush", None)
         if callable(flush):
             flush()
@@ -167,7 +169,7 @@ def _copy_os_clipboard(text: str, *, platform: str | None = None) -> tuple[bool,
     return False, "；".join(errors) if errors else "沒有可用的系統剪貼簿工具"
 
 
-def copy_text(text: str, *, stream: Any = None) -> tuple[bool, str]:
+def copy_text(text: str, *, stream: object = None) -> tuple[bool, str]:
     """把文字複製到系統剪貼簿；若系統剪貼簿不可用且提供 stream，則退回 OSC 52。
 
     回傳 (ok, method_or_error)，例如 (True, "win32")、(True, "pbcopy")、(True, "osc52")。

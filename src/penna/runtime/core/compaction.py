@@ -69,6 +69,7 @@ from penna.model.client import (
     is_endpoint_failure,
 )
 from penna.model.pool import NoModelConfiguredError
+from penna.model.structured import OutputSchema, call_stream
 from penna.runtime.core.executor import workdir_relative_path as _workdir_relative_path
 from penna.runtime.core.hook_origin import HookOrigin
 from penna.trace.recorder import traced
@@ -76,8 +77,41 @@ from penna.utils import events as ev
 from penna.utils.redact import MIN_LITERAL_SECRET_CHARS, redact
 
 if TYPE_CHECKING:
+    from penna.model.client import ModelClient
+    from penna.model.endpoint import SlotReservation
     from penna.model.pool import ModelPool
     from penna.runtime.agent.agent import Agent
+
+
+class _StreamableModelLike(Protocol):
+    def stream(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> AsyncIterator[ev.Event]: ...
+
+
+class _NamedTracedModel:
+    """Adapts a traced stream wrapper to `ModelClient`/`SummaryModel` without losing model metadata or `output_schema`."""
+
+    def __init__(self, inner: _StreamableModelLike, base: ModelClient) -> None:
+        self._inner = inner
+        self.name = base.name
+        self.window = getattr(base, "window", None)
+        self.base_url = str(getattr(base, "base_url", "") or "")
+        self.timeout_s = getattr(base, "timeout_s", None)
+
+    def stream(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        *,
+        output_schema: OutputSchema | None = None,
+    ) -> AsyncIterator[ev.Event]:
+        return call_stream(self._inner, messages, tools, output_schema=output_schema)
+
+
+def adapt_traced_model(wrapped: _StreamableModelLike, base: ModelClient) -> ModelClient:
+    """Return `base` directly when untraced, or a `ModelClient`-compatible metadata wrapper around `wrapped`."""
+    if wrapped is base:
+        return base
+    return _NamedTracedModel(wrapped, base)
 
 
 def _task_state(agent: Agent) -> str:
@@ -264,7 +298,7 @@ def _contains_text(messages: list[dict[str, Any]], text: str) -> bool:
     return False
 
 
-def _compact_model(agent: Agent) -> Any:
+def _compact_model(agent: Agent) -> ModelClient:
     """The model that writes Summaries: the pool's compact role with failover, traced under the session."""
     pool: ModelPool | None = agent.services.model_pool
     if pool is not None:
@@ -273,10 +307,10 @@ def _compact_model(agent: Agent) -> Any:
         model = agent.scope.model
     else:
         raise NoModelConfiguredError(role="compact")
-    return traced(model, agent.scope.session, "compact", agent.scope.name)
+    return adapt_traced_model(traced(model, agent.scope.session, "compact", agent.scope.name), model)
 
 
-def _model_window_tokens(model: Any, fallback: int = 0) -> int:
+def _model_window_tokens(model: object, fallback: int = 0) -> int:
     fact = getattr(model, "window", None)
     tokens = getattr(fact, "tokens", 0)
     if isinstance(tokens, int) and tokens > 0:
@@ -293,7 +327,7 @@ def _effective_summary_timeout_s(model: object) -> float:
     return base
 
 
-def _shared_with_lead_ep(pool: Any, reservation: Any) -> bool:
+def _shared_with_lead_ep(pool: ModelPool | None, reservation: SlotReservation | None) -> bool:
     if pool is None or reservation is None:
         return False
     lead_ep = pool.lead_endpoint() if hasattr(pool, "lead_endpoint") else None
@@ -302,8 +336,8 @@ def _shared_with_lead_ep(pool: Any, reservation: Any) -> bool:
 
 @dataclass(frozen=True)
 class _SummaryDispatch:
-    model: Any
-    reservation: Any
+    model: ModelClient
+    reservation: SlotReservation | None
     shares_for_prefix: bool
     worker_window: int
     overflowed: bool
@@ -336,7 +370,10 @@ async def _dispatch_summary(
         worker_window = _model_window_tokens(raw_model, fallback=lead_window)
         shares_srv = pool.shares_server(raw_model, lead) if lead is not None else False
         window_matches = (worker_window == lead_window) or (worker_window <= 0) or (lead_window <= 0)
-        traced_model = traced(pool.failover(raw_model, role="compact"), agent.scope.session, "compact", agent.scope.name)
+        failover_model = pool.failover(raw_model, role="compact")
+        traced_model = adapt_traced_model(
+            traced(failover_model, agent.scope.session, "compact", agent.scope.name), failover_model
+        )
         return _SummaryDispatch(
             model=traced_model,
             reservation=decision.reservation,
@@ -544,7 +581,7 @@ def _shares_server(agent: Agent) -> bool:
         return False
 
 
-async def _summary_on_main_prefix(agent: Agent, model: Any, system: str, used: int, extra: str,
+async def _summary_on_main_prefix(agent: Agent, model: ModelClient, system: str, used: int, extra: str,
                                   first_kept: dict[str, Any] | None, kept: int, nine: bool = False,
                                   *, shares_for_prefix: bool | None = None, window: int | None = None) -> str | None:
     """門檻與手動壓縮的摘要請求：沿用主對話的請求（同樣的系統提示、訊息、工具清單），本機伺服器的前綴快取整段吃得到，

@@ -70,7 +70,7 @@ AXIS_LABELS: dict[str, str] = {
 }
 
 
-def _esc(value: Any) -> str:
+def _esc(value: object) -> str:
     return html.escape(str(value), quote=True)
 
 
@@ -96,7 +96,7 @@ def _fmt_tokens(val: float) -> str:
     return f"{val:.0f}"
 
 
-def _parse_pct(value: Any) -> float:
+def _parse_pct(value: object) -> float:
     if isinstance(value, (int, float)):
         return max(0.0, min(100.0, float(value)))
     if isinstance(value, str):
@@ -107,7 +107,7 @@ def _parse_pct(value: Any) -> float:
     return 0.0
 
 
-def _fmt_p(p_val: Any) -> str:
+def _fmt_p(p_val: object) -> str:
     if not isinstance(p_val, (int, float)):
         return "p=N/A"
     if p_val < 0.0001:

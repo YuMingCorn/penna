@@ -86,7 +86,7 @@ def _read_manifest_and_events(root: Path, *, _root_resolved: bool = False) -> tu
     return manifest, rows
 
 
-def _parse_tool_arguments(raw: Any) -> Any:
+def _parse_tool_arguments(raw: object) -> object:
     if isinstance(raw, dict):
         return raw
     if isinstance(raw, str):
@@ -113,7 +113,7 @@ def _extract_tito(row: dict[str, Any]) -> dict[str, Any]:
     return tito
 
 
-def _format_tool_calls(raw_calls: Any) -> list[dict[str, Any]]:
+def _format_tool_calls(raw_calls: object) -> list[dict[str, Any]]:
     if not isinstance(raw_calls, list):
         return []
     out: list[dict[str, Any]] = []
@@ -208,7 +208,7 @@ def samples(
         yield redact_value({"messages": messages, "tools": tools, "meta": meta}, redact=redact, known_secrets=secrets)
 
 
-def _compaction_boundary_step(row: dict[str, Any], rtype: str, ts: Any) -> dict[str, Any]:
+def _compaction_boundary_step(row: dict[str, Any], rtype: str, ts: object) -> dict[str, Any]:
     boundary: dict[str, Any] = {
         "kind": row.get("kind") or rtype,
         "seq": row.get("seq"),
@@ -224,7 +224,7 @@ def _compaction_boundary_step(row: dict[str, Any], rtype: str, ts: Any) -> dict[
     }
 
 
-def _rewind_boundary_step(row: dict[str, Any], ts: Any) -> dict[str, Any]:
+def _rewind_boundary_step(row: dict[str, Any], ts: object) -> dict[str, Any]:
     rewind: dict[str, Any] = {
         "checkpoint_id": row.get("checkpoint_id"),
         "label": row.get("label", ""),
@@ -242,7 +242,7 @@ def _rewind_boundary_step(row: dict[str, Any], ts: Any) -> dict[str, Any]:
 
 def _append_tool_result(
     row: dict[str, Any],
-    ts: Any,
+    ts: object,
     steps: list[dict[str, Any]],
     call_id_to_step: dict[str, dict[str, Any]],
     last_agent_step: dict[str, Any] | None,
@@ -273,8 +273,8 @@ def _append_tool_result(
 
 def _load_system_prompt_step(
     root_resolved: Path,
-    raw_prompt_sha: Any,
-    ts: Any,
+    raw_prompt_sha: object,
+    ts: object,
     *,
     subdir_cache: dict[str, bool] | None = None,
     _root_resolved: bool = False,
@@ -301,11 +301,11 @@ def _load_system_prompt_step(
 
 def _load_tools_payload(
     root_resolved: Path,
-    raw_tools_sha: Any,
+    raw_tools_sha: object,
     *,
     subdir_cache: dict[str, bool] | None = None,
     _root_resolved: bool = False,
-) -> Any:
+) -> object:
     if not isinstance(raw_tools_sha, str):
         return None
     if not _subdir_ready(root_resolved, "tools", subdir_cache, _root_resolved=_root_resolved):
@@ -319,9 +319,9 @@ def _load_tools_payload(
 
 def _append_new_user_steps(
     root_resolved: Path,
-    raw_msg_shas: Any,
+    raw_msg_shas: object,
     prev_msg_shas: list[str],
-    ts: Any,
+    ts: object,
     steps: list[dict[str, Any]],
     *,
     subdir_cache: dict[str, bool] | None = None,
@@ -361,7 +361,7 @@ def _append_new_user_steps(
 
 def _load_response_message(
     root_resolved: Path,
-    raw_resp_sha: Any,
+    raw_resp_sha: object,
     *,
     failed: bool,
     subdir_cache: dict[str, bool] | None = None,
@@ -389,7 +389,7 @@ def _load_response_message(
 def _build_agent_step(
     row: dict[str, Any],
     resp_msg: dict[str, Any],
-    ts: Any,
+    ts: object,
     *,
     failed: bool,
     call_id_to_step: dict[str, dict[str, Any]],
@@ -451,7 +451,7 @@ def _build_agent_trajectory(
     primary_model = ""
     parent_agent: str | None = spawn_parent[0] if spawn_parent else None
     parent_tool_call_id: str | None = spawn_parent[1] if spawn_parent and spawn_parent[1] else None
-    tools_payload: Any = None
+    tools_payload: object = None
 
     for row in rows:
         rtype = row.get("type")

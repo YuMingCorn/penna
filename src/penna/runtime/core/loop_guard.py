@@ -42,7 +42,7 @@ def _norm_path(path: str) -> str:
     return os.path.normcase(cleaned.rstrip("/"))
 
 
-def _norm_pattern(pattern: Any) -> str:
+def _norm_pattern(pattern: object) -> str:
     return " ".join(str(pattern or "").strip().split())
 
 

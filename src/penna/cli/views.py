@@ -3,7 +3,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -63,7 +63,7 @@ def context_estimate(agent: Agent) -> int:
     return est
 
 
-def effective_window(agent: Agent, cfg: Any = None) -> int:
+def effective_window(agent: Agent, cfg: object = None) -> int:
     return agent.window_tokens() or int(getattr(cfg, "context_tokens", 0) or 0)
 
 
@@ -118,7 +118,7 @@ def _context_head(c: Console, cur: int, window: int, bar_width: int, comp) -> Te
     return head
 
 
-def model_effort_levels(model: Any) -> tuple[str, ...]:
+def model_effort_levels(model: object) -> tuple[str, ...]:
     target = getattr(model, "base", model)
     fn = getattr(target, "effort_levels", None)
     return tuple(fn()) if callable(fn) else ()
@@ -164,7 +164,7 @@ def status_view(app: App, c: Console) -> list[RenderableType]:
     return [Group(*parts)]
 
 
-def background_summary_label(agent: Any) -> str | None:
+def background_summary_label(agent: object) -> str | None:
     """狀態列上背景摘要的文字：寫的時候「背景摘要中」，寫好了「背景摘要已就緒」；沒有就不顯示。直接讀 agent.sidecar。"""
     sidecar = getattr(agent, "sidecar", None)
     if sidecar is None:
@@ -597,10 +597,10 @@ def build_context_skill_rows(
 
 
 def project_shell_rows(
-    jobs: Any,
+    jobs: Mapping[str, object],
     now: float,
     *,
-    dismissed: Any = (),
+    dismissed: Iterable[str] = (),
     mono_times: dict[str, tuple[float, float | None]] | None = None,
     wall_now: float | None = None,
     pause_eviction: bool = False,

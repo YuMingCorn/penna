@@ -159,7 +159,7 @@ def _image_part(part: dict[str, Any]) -> dict[str, Any]:
             "detail": detail if detail in _IMAGE_DETAILS else "auto"}
 
 
-def _user_parts(content: Any) -> list[dict[str, Any]]:
+def _user_parts(content: object) -> list[dict[str, Any]]:
     if isinstance(content, str) or content is None:
         return [{"type": "input_text", "text": content or ""}]
     parts: list[dict[str, Any]] = []
@@ -173,14 +173,14 @@ def _user_parts(content: Any) -> list[dict[str, Any]]:
     return parts or [{"type": "input_text", "text": ""}]
 
 
-def _tool_output(content: Any) -> str | list[dict[str, Any]]:
+def _tool_output(content: object) -> str | list[dict[str, Any]]:
     """工具結果：純文字就送字串；有圖才送 input_text／input_image 清單（function_call_output 的 output 兩種都收）。"""
     if isinstance(content, list) and any(isinstance(p, dict) and p.get("type") == "image_url" for p in content):
         return _user_parts(content)
     return content_text(content)
 
 
-def _args_text(arguments: Any) -> str:
+def _args_text(arguments: object) -> str:
     if isinstance(arguments, str):
         return arguments or "{}"
     return "{}" if arguments is None else json.dumps(arguments, ensure_ascii=False)
@@ -316,7 +316,7 @@ class _ResponseReader:
             carried["phase"], self.phase = self.phase, ""
         return {EXTRA_KEY: carried} if carried else None
 
-    def _start_call(self, item: dict[str, Any], output_index: Any) -> list[Event]:
+    def _start_call(self, item: dict[str, Any], output_index: object) -> list[Event]:
         item_id = str(item.get("id") or "")
         index, self.calls = self.calls, self.calls + 1
         if item_id:
@@ -332,7 +332,7 @@ class _ResponseReader:
             events.append(ToolCallArgsDelta(index=index, text=arguments))
         return events
 
-    def _args(self, ev: dict[str, Any], text: Any, *, only_if_empty: bool = False) -> list[Event]:
+    def _args(self, ev: dict[str, Any], text: object, *, only_if_empty: bool = False) -> list[Event]:
         index = self._slot(ev)
         if index is None or not isinstance(text, str) or not text:
             return []

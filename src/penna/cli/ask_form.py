@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable
-from typing import Any
+from typing import TYPE_CHECKING
 
 from rich.console import Console
 from rich.text import Text
@@ -10,6 +10,10 @@ from rich.text import Text
 from penna.cli.keymap import delete_selection, field_fragments, paste_as_one_line
 from penna.cli.theme import current_theme
 from penna.utils import events as ev
+
+if TYPE_CHECKING:
+    from prompt_toolkit.filters import FilterOrBool
+    from prompt_toolkit.key_binding import KeyBindings, KeyPressEvent
 
 Fragments = list[tuple[str, str]]
 
@@ -327,8 +331,8 @@ class QuestionForm:
 FORM_KEYS = ("up", "down", "left", "right", "tab", "s-tab", "enter", "escape", "c-d", "c-c")
 
 
-def add_form_bindings(kb: Any, get_form: Callable[[], QuestionForm | None],
-                      after: Callable[[Any, QuestionForm], None], *, filter: Any = True,
+def add_form_bindings(kb: KeyBindings, get_form: Callable[[], QuestionForm | None],
+                      after: Callable[[KeyPressEvent, QuestionForm], None], *, filter: FilterOrBool = True,
                       held: Callable[[str], bool] | None = None) -> None:
     """QuestionForm 的按鍵：行內模式（input_layer._tty_form_sync）和全螢幕（FullScreen.ask_form）共用。
     after(event, form) 在按鍵改變表單之後呼叫：表單結束就收尾，否則把焦點移到目前的文字欄位或頁面。
@@ -347,14 +351,14 @@ def add_form_bindings(kb: Any, get_form: Callable[[], QuestionForm | None],
     def holds(data: str) -> bool:
         return held is not None and held(data)
 
-    def dispatch(event: Any, key: str) -> None:
+    def dispatch(event: KeyPressEvent, key: str) -> None:
         form = live()
         if form is None or ((key == "enter" or len(key) == 1) and holds("\r" if key == "enter" else key)):
             return
         form.handle(key)
         after(event, form)
 
-    def text(event: Any, data: str) -> None:
+    def text(event: KeyPressEvent, data: str) -> None:
         form = live()
         if form is None or holds(data):
             return
@@ -365,11 +369,11 @@ def add_form_bindings(kb: Any, get_form: Callable[[], QuestionForm | None],
         kb.add(name, filter=base)(lambda event, name=name: dispatch(event, name))
 
     @kb.add(Keys.BracketedPaste, filter=base)
-    def _paste(event: Any) -> None:
+    def _paste(event: KeyPressEvent) -> None:
         text(event, event.data)
 
     @kb.add("<any>", filter=base)
-    def _any(event: Any) -> None:
+    def _any(event: KeyPressEvent) -> None:
         data = event.data
         if len(data) == 1:
             dispatch(event, data)

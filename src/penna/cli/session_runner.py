@@ -14,7 +14,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Protocol, TextIO
+from typing import TYPE_CHECKING, Protocol, TextIO
 
 from rich.console import Console
 from rich.text import Text
@@ -70,6 +70,10 @@ from penna.tools.remote import RemoteWorkspace
 from penna.trace.recorder import Trace
 from penna.utils import events as ev
 from penna.utils.redact import redact
+
+if TYPE_CHECKING:
+    from penna.cli.input_layer import InputRouter
+    from penna.cli.screen.fullscreen import FullScreen
 
 PRINT_STDIN_MAX_CHARS = 1_000_000
 
@@ -144,7 +148,7 @@ class SessionHost(Protocol):
         agent: Agent,
         cfg: Config,
         *,
-        screen: ScreenProto | None = None,
+        screen: FullScreen | None = None,
         startup_notices: StartupBufferProto | None = None,
     ) -> Awaitable[int]: ...
     def run_print_mode(
@@ -194,13 +198,13 @@ class SessionHost(Protocol):
         app: App,
         console: Console,
         cfg: Config,
-        renderer: Renderer | JsonOutput,
-        screen: ScreenProto | None,
+        renderer: Renderer,
+        screen: FullScreen | None,
         interrupter: RequestInterrupter,
         loop: asyncio.AbstractEventLoop,
         unsub_ui_listeners: list[Callable[[], None]],
     ) -> Awaitable[_SetupUiResult]: ...
-    def get_input_router_cls(self) -> type[object]: ...
+    def get_input_router_cls(self) -> type[InputRouter]: ...
     def get_renderer_cls(self) -> type[Renderer]: ...
 
 
@@ -211,7 +215,7 @@ class SessionRunState:
     state: ShutdownState
     console: Console
     agent: Agent
-    renderer: Renderer | JsonOutput
+    renderer: Renderer
     out: Renderer | JsonOutput
     interrupter: RequestInterrupter
     loop: asyncio.AbstractEventLoop
@@ -220,7 +224,7 @@ class SessionRunState:
     interactive_tty: bool
     startup_notices: StartupBufferProto | None
     app: App | None = None
-    router: _RouterProto | None = None
+    router: InputRouter | None = None
     consolidation_task: asyncio.Task[None] | None = None
     probe_task: asyncio.Task[None] | None = None
     unsub_ui_listeners: list[Callable[[], None]] = field(default_factory=list)
@@ -771,8 +775,8 @@ async def setup_interactive_ui_impl(
     app: App,
     console: Console,
     cfg: Config,
-    renderer: Renderer | JsonOutput,
-    screen: ScreenProto | None,
+    renderer: Renderer,
+    screen: FullScreen | None,
     interrupter: RequestInterrupter,
     loop: asyncio.AbstractEventLoop,
     unsub_ui_listeners: list[Callable[[], None]],
@@ -798,7 +802,7 @@ def init_session_run_state(
     agent: Agent,
     cfg: Config,
     *,
-    screen: ScreenProto | None,
+    screen: FullScreen | None,
     startup_notices: StartupBufferProto | None,
     host: SessionHost,
 ) -> SessionRunState:
@@ -818,7 +822,7 @@ def init_session_run_state(
     )
     interrupter = RequestInterrupter()
     router_cls = host.get_input_router_cls()
-    router: _RouterProto | None = (
+    router: InputRouter | None = (
         create_session_router(console, agent, router_cls=router_cls, screen=screen, interrupter=interrupter)
         if screen is not None
         else None
@@ -904,7 +908,7 @@ async def run_session_body(
     cfg: Config,
     ctx: SessionRunState,
     *,
-    screen: ScreenProto | None,
+    screen: FullScreen | None,
     host: SessionHost,
 ) -> int:
     """Run remote diagnostics, model probes, print mode, or interactive TUI loop for a session."""
@@ -1081,7 +1085,7 @@ async def run_session_body(
     return state.exit_code
 
 
-async def teardown_session_run(ctx: SessionRunState, *, screen: ScreenProto | None) -> None:
+async def teardown_session_run(ctx: SessionRunState, *, screen: FullScreen | None) -> None:
     """Cancel background probe tasks and execute graceful session teardown."""
     if ctx.probe_task is not None and not ctx.probe_task.done():
         ctx.probe_task.cancel()

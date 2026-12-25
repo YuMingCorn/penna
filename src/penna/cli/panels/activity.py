@@ -109,7 +109,7 @@ class ActivityItem:
     error: str = ""
 
 
-def coerce_activity_item(raw: Any) -> ActivityItem:
+def coerce_activity_item(raw: object) -> ActivityItem:
     if isinstance(raw, ActivityItem):
         return raw
     kind = str(getattr(raw, "kind", "agent") or "agent")

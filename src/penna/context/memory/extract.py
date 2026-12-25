@@ -23,7 +23,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path, PurePosixPath
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from penna.config.defaults import float_constant, int_constant
 from penna.context.compact import estimate_tokens
@@ -33,6 +33,7 @@ from penna.context.memory.store import (
     INDEX_NAME,
     MEMORY_TYPES,
     RESERVED_MEMORY_FILES,
+    ActivityRegistry,
     ConsolidationState,
     FileMemoryStore,
     MemoryConflictError,
@@ -60,6 +61,10 @@ from penna.utils import events as ev
 from penna.utils.file_lock import file_lock
 from penna.utils.json_text import loads_untrusted
 from penna.utils.temp_files import write_atomic
+
+if TYPE_CHECKING:
+    from penna.model.client import ModelClient
+    from penna.model.endpoint import SlotReservation
 
 ExtractionBoundary = Literal["turn_batch", "pre_compact", "session_end"]
 MemoryKind = Literal["user", "feedback", "project", "reference"]
@@ -186,7 +191,7 @@ class MemoryCandidate:
         }
 
     @classmethod
-    def from_dict(cls, raw: Any) -> MemoryCandidate | None:
+    def from_dict(cls, raw: object) -> MemoryCandidate | None:
         if not isinstance(raw, dict):
             return None
         scope_raw = str(raw.get("scope") or "project").strip().lower()
@@ -600,7 +605,7 @@ def _fallback_merge_candidate(existing_markdown: str, candidate: MemoryCandidate
 
 
 async def _merge_with_existing(
-    model: Any,
+    model: ModelClient,
     existing_markdown: str,
     candidate: MemoryCandidate,
     *,
@@ -628,7 +633,7 @@ async def _merge_with_existing(
     return merged if merged is not None else _fallback_merge_candidate(existing_markdown, candidate)
 
 
-def _shared_with_lead(pool: ModelPool | None, reservation: Any) -> bool:
+def _shared_with_lead(pool: ModelPool | None, reservation: SlotReservation | None) -> bool:
     if pool is None or reservation is None:
         return False
     lead_ep = pool.lead_endpoint() if hasattr(pool, "lead_endpoint") else None
@@ -649,7 +654,7 @@ def _memory_skip_reason(pool: ModelPool | None, min_context_tokens: int) -> str:
 
 def resolve_extraction_route(
     pool: ModelPool | None, *, min_context_tokens: int = 0
-) -> tuple[str | None, str | None, Any | None]:
+) -> tuple[str | None, str | None, ModelClient | None]:
     """Resolve an automatic `tier1 -> tier2` route for memory extraction without contending with lead (ADR 0004)."""
     if pool is None or not pool.is_configured:
         return None, None, None
@@ -676,7 +681,7 @@ def resolve_extraction_route(
     return None, None, None
 
 
-def resolve_extraction_model(pool: ModelPool | None, *, min_context_tokens: int = 0) -> Any | None:
+def resolve_extraction_model(pool: ModelPool | None, *, min_context_tokens: int = 0) -> ModelClient | None:
     """Resolve the model client for background memory extraction (`tier1 -> tier2`)."""
     _, _, model = resolve_extraction_route(pool, min_context_tokens=min_context_tokens)
     return model
@@ -687,8 +692,8 @@ async def _acquire_extraction_model(
     *,
     boundary: ExtractionBoundary,
     min_context_tokens: int,
-    model_override: object | None,
-) -> tuple[Any | None, Any | None, str]:
+    model_override: ModelClient | None,
+) -> tuple[ModelClient | None, SlotReservation | None, str]:
     """Acquire an extraction model + optional slot reservation; allow idle lead fallback on single-slot boundaries."""
     if model_override is not None:
         return model_override, None, ""
@@ -1031,7 +1036,7 @@ class MemoryExtractor:
     _generation: int = field(default=0, repr=False)
     _last_boundary: ExtractionBoundary | None = field(default=None, repr=False)
     _last_skipped_reason: str = field(default="", repr=False)
-    activity_registry: Any = field(default=None, repr=False)
+    activity_registry: ActivityRegistry | None = field(default=None, repr=False)
 
     def reset(self, message_count: int = 0) -> None:
         self._generation += 1
@@ -1069,7 +1074,7 @@ class MemoryExtractor:
             return turns >= max(1, int(self.turn_batch_turns))
         return turns >= MIN_BOUNDARY_TURNS
 
-    def _effective_timeout_s(self, model: Any) -> float:
+    def _effective_timeout_s(self, model: ModelClient) -> float:
         return _resolve_memory_timeout_s(model, self.timeout_s)
 
     def _record_outcome(self, boundary: ExtractionBoundary, skipped_reason: str = "") -> None:
@@ -1123,7 +1128,7 @@ class MemoryExtractor:
         return act_id
 
     @staticmethod
-    def _finish_extract_activity(act_reg: object, act_id: str, *, status: str, summary: str) -> None:
+    def _finish_extract_activity(act_reg: ActivityRegistry | None, act_id: str, *, status: str, summary: str) -> None:
         if act_reg is not None and act_id and hasattr(act_reg, "finish_activity"):
             act_reg.finish_activity(act_id, status=status, summary=summary)
 
@@ -1142,7 +1147,7 @@ class MemoryExtractor:
 
     @staticmethod
     async def _apply_extraction_candidates(
-        model: object,
+        model: ModelClient,
         project_store: FileMemoryStore,
         candidates: Sequence[MemoryCandidate],
         pre_hashes: dict[str, str],
@@ -1189,7 +1194,7 @@ class MemoryExtractor:
         pool: ModelPool | None,
         boundary: ExtractionBoundary,
         existing_headers: Sequence[MemoryHeader] = (),
-        model_override: object | None = None,
+        model_override: ModelClient | None = None,
         workdir: Path | None = None,
     ) -> ExtractionResult:
         """Run one deterministic project-only extraction pass with zero tools and read-before-merge writes."""
@@ -1301,7 +1306,7 @@ class MemoryExtractor:
         pool: ModelPool | None,
         boundary: ExtractionBoundary,
         existing_headers: Sequence[MemoryHeader] = (),
-        model_override: object | None = None,
+        model_override: ModelClient | None = None,
         workdir: Path | None = None,
         on_written: Callable[[ExtractionResult], None] | None = None,
     ) -> asyncio.Task[ExtractionResult] | None:
@@ -1342,7 +1347,7 @@ class MemoryExtractor:
 
 async def consolidate_project_store(
     store: FileMemoryStore,
-    model: Any = None,
+    model: ModelClient | None = None,
     *,
     pool: ModelPool | None = None,
     timeout_s: float | None = None,
@@ -1365,7 +1370,7 @@ async def consolidate_project_store(
     )
     if block_count < 2:
         return ConsolidationResult(skipped_reason="too_few_topics")
-    reservation: Any = None
+    reservation: SlotReservation | None = None
     if model is None:
         min_context_tokens = estimate_tokens(prompt_messages) + MEMORY_OUTPUT_RESERVE_TOKENS
         if pool is not None and hasattr(pool, "dispatch_auxiliary"):
@@ -1460,7 +1465,7 @@ async def maybe_consolidate_project_store(
     *,
     workspace_root: Path | None = None,
     now: float | None = None,
-    model: Any = None,
+    model: ModelClient | None = None,
     timeout_s: float | None = None,
     today: str | None = None,
 ) -> ConsolidationResult:

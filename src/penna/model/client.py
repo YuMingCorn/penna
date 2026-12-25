@@ -372,7 +372,7 @@ _INLINE_TOOL_CALL_RX = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.S | 
 TOOL_IMAGES_NOTE = "Images returned by the tool call(s) above:"
 
 
-def _is_image_part(part: Any) -> bool:
+def _is_image_part(part: object) -> bool:
     return isinstance(part, dict) and part.get("type") == "image_url"
 
 
@@ -426,7 +426,7 @@ UNNAMED_INLINE_CALL = "tool_call"
 _INLINE_NAME_RX = re.compile(r'"name"\s*:\s*"([A-Za-z0-9_-]{1,64})"')
 
 
-def _inline_arguments_text(arguments: Any) -> str:
+def _inline_arguments_text(arguments: object) -> str:
     if arguments is None:
         return "{}"
     if isinstance(arguments, str):
@@ -549,7 +549,7 @@ async def _probe_context_window(
                     ctx_tokens = context_from_ps(body, target)
                     exact = ctx_tokens is not None
                     # 答了、清單看得懂、卻沒有這個模型：模型還沒載入。是「未知」，不是 0
-                    pending = ctx_tokens is None and ps_lists_models(body)
+                    pending = ctx_tokens is None and isinstance(body, dict) and ps_lists_models(body)
             except (httpx.HTTPError, ValueError, AttributeError) as e:
                 last_err = last_err or str(e)
         elif src == "show" and target and remaining > 0:
@@ -596,15 +596,18 @@ def _validated_engine(engine: str) -> str:
     return engine
 
 
-def unwrap_model(model: Any) -> Any:
+def unwrap_model(model: object) -> object:
     """Unwrap a wrapper model exposing `.base` to its underlying model instance."""
     base = getattr(model, "base", None)
     return model if base is None else base
 
 
-def unwrap_model_endpoint(model: Any) -> Any:
+def unwrap_model_endpoint(model: object) -> Endpoint | None:
     """Return the shared Endpoint of a model or wrapped model, or None."""
-    return getattr(unwrap_model(model), "endpoint", None) if model is not None else None
+    if model is None:
+        return None
+    ep = getattr(unwrap_model(model), "endpoint", None)
+    return ep if isinstance(ep, Endpoint) else None
 
 
 class OpenAIModel:
@@ -1223,7 +1226,7 @@ def _build_usage_event(usage: dict[str, Any], cache_n: int | None) -> Event:
 
 
 def _parse_tool_call_deltas(
-    raw_tool_calls: Any,
+    raw_tool_calls: object,
     seen: dict[int, str],
     seen_names: dict[int, str] | None = None,
 ) -> list[Event]:
@@ -1312,13 +1315,13 @@ def _parse_choice_delta(
     return pending, finish_reason
 
 
-def safe_token_count(value: Any) -> int:
+def safe_token_count(value: object) -> int:
     """只認整數（排除 bool）；非整數或 None 一律當 0。"""
     return value if isinstance(value, int) and not isinstance(value, bool) else 0
 
 
-def usage_event(prompt_tokens: Any, completion_tokens: Any, *, total_tokens: Any = None,
-                cached_tokens: Any = None, sum_total: bool = True) -> Usage:
+def usage_event(prompt_tokens: object, completion_tokens: object, *, total_tokens: object = None,
+                cached_tokens: object = None, sum_total: bool = True) -> Usage:
     """把各家 provider 拆出來的 token 數包成 Usage 事件。
     sum_total=True 時，total_tokens 沒給或為 0 就取 prompt + completion；
     OpenAI 相容端點沿用伺服器原值（沒給就是 0）。"""

@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING
 
-from rich.console import Group
+from rich.console import Group, RenderableType
 from rich.text import Text
 
 from penna.cli.commands.registry import (
@@ -30,6 +30,12 @@ from penna.context.memory.store import (
     verify_memory_hashes,
 )
 
+if TYPE_CHECKING:
+    from penna.context.memory.extract import ConsolidationResult, ExtractionStatus
+    from penna.context.memory.store import FileMemoryStore, MemoryIntegrityReport
+    from penna.context.project import ProjectContext
+    from penna.model.client import ModelClient
+
 _MEMORY_USAGE = "用法：/memory [list | status | show <檔案或名稱> | delete <檔案或名稱> | verify | rehash | consolidate]"
 
 _MEMORY_SCOPE_LABELS = {"project": "專案記憶"}
@@ -42,7 +48,7 @@ def _parse_memory_args(rest: str) -> list[str]:
         words.append(tok)
     return words
 
-def _memory_integrity_label(report: Any) -> Text:
+def _memory_integrity_label(report: MemoryIntegrityReport) -> Text:
     bits: list[str] = []
     if report.modified:
         bits.append(f"外部修改 {len(report.modified)} 個")
@@ -55,13 +61,13 @@ def _memory_integrity_label(report: Any) -> Text:
     style = "red" if (report.modified or report.missing) else "yellow"
     return Text("、".join(bits), style=style)
 
-def _find_memory_targets(stores: list[Any], target: str, scope: str | None = None) -> list[tuple[Any, str, str]]:
+def _find_memory_targets(stores: list[FileMemoryStore], target: str, scope: str | None = None) -> list[tuple[FileMemoryStore, str, str]]:
     """在記憶 store 尋找目標，回傳 [(store, rel, name), ...]。比對相對路徑（含/不含 .md）或主題名稱。"""
     needle = target.strip().replace("\\", "/")
     low = needle.lower()
     low_md = low if low.endswith(".md") else f"{low}.md"
     chosen = [s for s in stores if scope is None or s.scope == scope]
-    matches: list[tuple[Any, str, str]] = []
+    matches: list[tuple[FileMemoryStore, str, str]] = []
     for store in chosen:
         headers = store.headers()
         hit = next((h for h in headers if h.rel.lower() in (low, low_md)), None)
@@ -81,7 +87,7 @@ def _find_memory_targets(stores: list[Any], target: str, scope: str | None = Non
                 break
     return matches
 
-def _extraction_label(app: App) -> tuple[Any, str]:
+def _extraction_label(app: App) -> tuple[ExtractionStatus, str]:
     agent = app.agent
     st = agent.services.memory_extractor.status(
         agent.services.model_pool,
@@ -114,7 +120,7 @@ def _memory_status_rows(app: App) -> list[tuple[str, str]]:
     return rows
 
 
-def _read_memory_with_digest(store: Any, rel: str, *, fallback_digest: str = "") -> tuple[str, str] | None:
+def _read_memory_with_digest(store: FileMemoryStore, rel: str, *, fallback_digest: str = "") -> tuple[str, str] | None:
     body = store.read(rel)
     if body is None:
         return None
@@ -125,21 +131,21 @@ def _read_memory_with_digest(store: Any, rel: str, *, fallback_digest: str = "")
     return body, digest
 
 
-def _delete_from_store(project: Any, store: Any, rel: str) -> str | None:
+def _delete_from_store(project: ProjectContext | None, store: FileMemoryStore, rel: str) -> str | None:
     try:
         delete_memory(store, rel)
     except (FileNotFoundError, ValueError, PathTraversalError, IsADirectoryError, OSError) as exc:
         return f"刪除失敗：{exc}"
-    if hasattr(project, "rescan_memories"):
+    if project is not None and hasattr(project, "rescan_memories"):
         project.rescan_memories()
     return None
 
 
-def _rehash_stores(stores: list[Any]) -> list[tuple[Any, int]]:
+def _rehash_stores(stores: list[FileMemoryStore]) -> list[tuple[FileMemoryStore, int]]:
     return [(store, len(rehash_store(store))) for store in stores]
 
 
-def _format_consolidate_summary(res: Any, header: str, unit: str = "") -> str:
+def _format_consolidate_summary(res: ConsolidationResult, header: str, unit: str = "") -> str:
     parts = [f"更新 {len(res.updated)}{unit}", f"刪除 {len(res.deleted)}{unit}"]
     if res.skipped_conflicts:
         parts.append(f"衝突略過 {len(res.skipped_conflicts)}{unit}")
@@ -148,21 +154,21 @@ def _format_consolidate_summary(res: Any, header: str, unit: str = "") -> str:
     return f"{header}{'、'.join(parts)}"
 
 
-async def _run_consolidate_store(project: Any, proj_store: Any, model: Any) -> Any:
+async def _run_consolidate_store(project: ProjectContext | None, proj_store: FileMemoryStore, model: ModelClient) -> ConsolidationResult:
     workspace_root = getattr(project, "workdir", None)
     res = await memory_extract.consolidate_project_store(proj_store, model, workspace_root=workspace_root)
-    if not res.skipped_reason and hasattr(project, "rescan_memories"):
+    if not res.skipped_reason and project is not None and hasattr(project, "rescan_memories"):
         project.rescan_memories()
     return res
 
 
-def _build_memory_panel(app: App, project: Any) -> Any:
+def _build_memory_panel(app: App, project: ProjectContext | None) -> MemoryPanel:
     import asyncio
 
-    def _current_stores() -> list[Any]:
+    def _current_stores() -> list[FileMemoryStore]:
         return list(project.memory_stores) if project is not None else []
 
-    def _find_store(scope: str) -> Any | None:
+    def _find_store(scope: str) -> FileMemoryStore | None:
         return next((s for s in _current_stores() if s.scope == scope), None)
 
     def _snapshot() -> MemorySnapshot:
@@ -246,7 +252,7 @@ def _build_memory_panel(app: App, project: Any) -> Any:
     )
 
 
-async def _cmd_memory_consolidate(app: App, project: Any, stores: list[Any]) -> Result:
+async def _cmd_memory_consolidate(app: App, project: ProjectContext | None, stores: list[FileMemoryStore]) -> Result:
     c = app.console
     if app.agent.config.memory_read_only:
         c.print(Text("目前模式對記憶為唯讀，無法執行整併。", style="yellow"))
@@ -269,7 +275,7 @@ async def _cmd_memory_consolidate(app: App, project: Any, stores: list[Any]) -> 
     return Result()
 
 
-def _cmd_memory_list(app: App, stores: list[Any]) -> Result:
+def _cmd_memory_list(app: App, stores: list[FileMemoryStore]) -> Result:
     c = app.console
     parts = [section(c, "記憶運作狀態", kv_table(_memory_status_rows(app)))]
     for store in stores:
@@ -281,7 +287,7 @@ def _cmd_memory_list(app: App, stores: list[Any]) -> Result:
         badge = _memory_integrity_label(report)
         sub_text = f"資料夾 {short(store.root, app.agent.scope.workdir)} · SHA-256：{badge.plain}"
         if not headers:
-            body: Any = Text(f"（尚無記憶主題）  SHA-256：{badge.plain}", style="dim")
+            body: RenderableType = Text(f"（尚無記憶主題）  SHA-256：{badge.plain}", style="dim")
         else:
             rows = []
             for h in headers:
@@ -300,7 +306,7 @@ def _cmd_memory_list(app: App, stores: list[Any]) -> Result:
     return Result()
 
 
-def _cmd_memory_verify(app: App, stores: list[Any]) -> Result:
+def _cmd_memory_verify(app: App, stores: list[FileMemoryStore]) -> Result:
     c = app.console
     any_issue = False
     for store in stores:
@@ -324,7 +330,7 @@ def _cmd_memory_verify(app: App, stores: list[Any]) -> Result:
     return Result()
 
 
-def _cmd_memory_rehash(app: App, stores: list[Any]) -> Result:
+def _cmd_memory_rehash(app: App, stores: list[FileMemoryStore]) -> Result:
     c = app.console
     if bool(getattr(app.agent.config, "memory_read_only", False)):
         c.print(Text("目前模式對記憶為唯讀（未信任工作區或 -p 預設），無法重建雜湊。", style="yellow"))
@@ -337,7 +343,7 @@ def _cmd_memory_rehash(app: App, stores: list[Any]) -> Result:
     return Result()
 
 
-def _cmd_memory_show_or_delete(app: App, project: Any, stores: list[Any], sub_l: str, rest: str) -> Result:
+def _cmd_memory_show_or_delete(app: App, project: ProjectContext | None, stores: list[FileMemoryStore], sub_l: str, rest: str) -> Result:
     c = app.console
     if sub_l == "delete" and bool(getattr(app.agent.config, "memory_read_only", False)):
         c.print(Text("目前模式對記憶為唯讀（未信任工作區或 -p 預設），無法刪除記憶。", style="yellow"))

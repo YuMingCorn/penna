@@ -25,8 +25,8 @@ from penna.cli.tui_state import AppStateStore, Focus
 
 if TYPE_CHECKING:
     from penna.cli.bootstrap import BootstrapState
-    from penna.cli.input_layer import Choice
     from penna.cli.screen.fullscreen import FullScreen
+    from penna.cli.tui_state import Choice
 
 COALESCED_TICK_S = 0.1
 WHEEL_ROWS = 3

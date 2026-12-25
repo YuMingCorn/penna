@@ -12,7 +12,31 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, Protocol, TypeVar
+
+if TYPE_CHECKING:
+    from typing import TextIO
+
+    from prompt_toolkit import PromptSession
+    from prompt_toolkit.buffer import Buffer
+    from prompt_toolkit.formatted_text import AnyFormattedText
+    from prompt_toolkit.history import History
+    from prompt_toolkit.input import Input
+    from prompt_toolkit.key_binding import KeyBindings
+    from prompt_toolkit.output import Output
+
+    from penna.cli.history import PennaHistory
+    from penna.cli.screen.fullscreen import FullScreen
+
+_T = TypeVar("_T")
+
+
+class _PanelProto(Protocol):
+    editing: bool
+    field: Buffer
+    redraw: Callable[[], None]
+
+    def render(self, width: int, height: int) -> AnyFormattedText: ...
 
 from rich.console import Console
 from rich.text import Text
@@ -137,7 +161,7 @@ class WaitingLines(asyncio.Queue):
         self._local_seq = 0
         self._alloc_seq = alloc_seq or self._next_local_seq
         self._seqs: deque[int | None] = deque()
-        self._pending_seq: Any = _UNSET
+        self._pending_seq: int | None | object = _UNSET
         self._last_get_seq: int | None = None
 
     def _next_local_seq(self) -> int:
@@ -149,9 +173,13 @@ class WaitingLines(asyncio.Queue):
             self._on_change()
 
     def _put(self, item: str | None) -> None:
-        seq = self._pending_seq
-        if seq is _UNSET:
-            seq = None if item is None else self._alloc_seq()
+        raw_seq = self._pending_seq
+        if raw_seq is _UNSET:
+            seq: int | None = None if item is None else self._alloc_seq()
+        elif raw_seq is None or isinstance(raw_seq, int):
+            seq = raw_seq
+        else:
+            seq = None
         super()._put(item)
         self._seqs.append(seq)
         self._changed()
@@ -219,10 +247,10 @@ class InputRouter:
         *,
         commands: list[tuple[str, str]] | None = None,
         force_fallback: bool = False,
-        stdin: Any = None,
+        stdin: TextIO | None = None,
         workdir: Path | None = None,
-        pt_input: Any = None,
-        pt_output: Any = None,
+        pt_input: Input | None = None,
+        pt_output: Output | None = None,
         read_denied: Callable[[], Callable[[Path], bool] | None] | None = None,
         is_remote: bool = False,
     ) -> None:
@@ -247,12 +275,12 @@ class InputRouter:
         self._force_fallback = force_fallback
         self._stdin = stdin
         self._started = False
-        self._tty_session: Any = None
-        self._history: Any = None
-        self._ask_session: Any = None
+        self._tty_session: PromptSession[str] | None = None
+        self._history: History | PennaHistory | None = None
+        self._ask_session: PromptSession[str] | None = None
         self._tty_executor: ThreadPoolExecutor | None = None
         self._tty_lock: asyncio.Lock | None = None
-        self.screen: Any = None
+        self.screen: FullScreen | None = None
         self.prompt_lock: asyncio.Lock | None = None
         self.on_notice: Callable[[str], None] | None = None
         self.on_status_flush: Callable[[], None] | None = None
@@ -284,7 +312,7 @@ class InputRouter:
         finally:
             self._steering_depth = max(0, self._steering_depth - 1)
 
-    def take_status(self, bar: Any) -> bool:
+    def take_status(self, bar: Text) -> bool:
         return self._steer.take_status(bar)
 
     @property
@@ -298,7 +326,7 @@ class InputRouter:
     def set_commands(self, commands: list[tuple[str, str]]) -> None:
         self._commands = list(commands)
 
-    def attach_screen(self, screen: Any) -> None:
+    def attach_screen(self, screen: FullScreen) -> None:
         self.screen = screen
         screen.on_submit = self._deliver
         screen.on_interrupt = lambda: bool(self.on_interrupt is not None and self.on_interrupt())
@@ -350,7 +378,7 @@ class InputRouter:
             return
         threading.Thread(target=self._reader, daemon=True).start()
 
-    def _make_key_bindings(self) -> Any:
+    def _make_key_bindings(self) -> KeyBindings | None:
         try:
             from prompt_toolkit.key_binding import KeyBindings
         except ImportError:
@@ -384,7 +412,7 @@ class InputRouter:
         except (RuntimeError, concurrent.futures.TimeoutError):
             return None
 
-    def _build_prompt_session(self) -> Any:
+    def _build_prompt_session(self) -> PromptSession[str]:
         from prompt_toolkit import PromptSession
 
         from penna.cli.completion import make_completer
@@ -462,7 +490,7 @@ class InputRouter:
         if executor is not None:
             executor.shutdown(wait=False, cancel_futures=True)
 
-    async def _run_tty(self, fn) -> Any:
+    async def _run_tty(self, fn: Callable[[], _T]) -> _T:
         if self._tty_executor is None:
             self._tty_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="penna-tty-input")
         if self._tty_lock is None:
@@ -480,7 +508,7 @@ class InputRouter:
                 finally:
                     self._active_guard = None
 
-    def _ask_prompt_session(self) -> Any:
+    def _ask_prompt_session(self) -> PromptSession[str]:
         if self._ask_session is None:
             from prompt_toolkit import PromptSession
             from prompt_toolkit.history import InMemoryHistory
@@ -843,16 +871,16 @@ class InputRouter:
             answers.append(parse_reply(raw, q))
         return answers
 
-    async def open_panel(self, panel: Any) -> bool:
+    async def open_panel(self, panel: _PanelProto) -> bool:
         if self.eof:
             return False
         if self.screen is not None:
             return await self.screen.open_panel(panel)
         if not (self.is_interactive_tty and self._started):
             return False
-        wrapped: list[tuple[Any, str, Any]] = []
+        wrapped: list[tuple[object, str, object]] = []
 
-        def _marshal(obj: Any, attr: str) -> None:
+        def _marshal(obj: object, attr: str) -> None:
             fn = getattr(obj, attr, None)
             if callable(fn):
                 wrapped.append((obj, attr, fn))
@@ -871,11 +899,11 @@ class InputRouter:
                 setattr(obj, attr, orig)
         return True
 
-    def _call_on_loop(self, fn: Callable[..., Any], *args: Any, timeout: float = 30.0) -> Any:
+    def _call_on_loop(self, fn: Callable[..., Any], *args: Any, timeout: float = 30.0) -> object:
         loop = self._loop
         if loop is None or not loop.is_running():
             return fn(*args)
-        done: concurrent.futures.Future[Any] = concurrent.futures.Future()
+        done: concurrent.futures.Future[object] = concurrent.futures.Future()
 
         def _run() -> None:
             try:
@@ -886,7 +914,7 @@ class InputRouter:
         loop.call_soon_threadsafe(_run)
         return done.result(timeout)
 
-    def _tty_panel_sync(self, panel: Any) -> None:
+    def _tty_panel_sync(self, panel: _PanelProto) -> None:
         from prompt_toolkit.application import Application
         from prompt_toolkit.key_binding import KeyBindings
         from prompt_toolkit.layout import HSplit, Layout

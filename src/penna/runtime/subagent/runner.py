@@ -6,7 +6,7 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 from penna.config.defaults import float_constant
 from penna.config.modes import MODES, never_asks
@@ -71,8 +71,50 @@ from penna.utils import events as ev
 from penna.utils.humanize import fmt_tokens_si
 
 if TYPE_CHECKING:
+    from penna.context.session import Session
     from penna.model.client import ModelClient
+    from penna.model.endpoint import Endpoint, ResizableSemaphore, SlotReservation
+    from penna.model.pool import ModelPool
     from penna.runtime.agent.agent import Agent
+    from penna.runtime.agent.config import AgentScope
+    from penna.runtime.agent.defs import AgentDef
+    from penna.runtime.subagent.registry import AgentEntry, AgentRow
+    from penna.task.runner import BackgroundTaskRunner, TaskRecord
+    from penna.task.store import Task
+    from penna.tools.bash import JobManager
+
+
+class _EndpointSemBusyFn(Protocol):
+    def __call__(self, ep: Endpoint | None, *, is_bg: bool) -> bool: ...
+
+
+class _DriveWithSlotFn(Protocol):
+    async def __call__(
+        self,
+        child_agent: Agent,
+        child_prompt: str,
+        can_use_tool: CanUseTool,
+        forward: Forward | None,
+        progress: Callable[[ev.Event], None] | None,
+        *,
+        is_background: bool,
+        on_waiting: Callable[[], None] | None = None,
+        on_acquired: Callable[[], None] | None = None,
+    ) -> ev.Done | None: ...
+
+
+class _EmitFinishedFn(Protocol):
+    def __call__(
+        self,
+        emitter: ToolContext,
+        *,
+        stop_reason: str,
+        turns: int,
+        result_preview: str,
+        is_bg: bool,
+        stopped_jobs: Sequence[str],
+        metrics: Mapping[str, Any],
+    ) -> None: ...
 
 CanUseTool = Callable[[ev.PermissionRequest], Awaitable[PermissionResult]]
 
@@ -104,7 +146,7 @@ def _progress_reporter(tctx: ToolContext) -> Callable[[Any], None]:
     """把子 agent 的 TurnStart／ToolCall／Usage 轉成父工具卡上的 ToolProgress，例如「輪次 2 · 執行 Read · 1.2k tokens」。"""
     turn, tool, tokens = 0, "", 0
 
-    def on(e: Any) -> None:
+    def on(e: ev.Event) -> None:
         nonlocal turn, tool, tokens
         if isinstance(e, ev.TurnStart):
             turn, tool = e.turn, ""
@@ -120,7 +162,7 @@ def _progress_reporter(tctx: ToolContext) -> Callable[[Any], None]:
     return on
 
 
-async def _drive(child: Agent, prompt: str, can_use_tool: Any, forward: Forward | None,
+async def _drive(child: Agent, prompt: str, can_use_tool: CanUseTool, forward: Forward | None,
                  progress: Callable[[Any], None] | None = None) -> ev.Done | None:
     done: ev.Done | None = None
     async for e in query(prompt, child, can_use_tool=can_use_tool):
@@ -141,7 +183,7 @@ def _metrics(child: Agent, model: str, started: float) -> dict[str, Any]:
             "duration_s": round(time.perf_counter() - started, 3), "model": model}
 
 
-def _resolved_model_name(child: Agent, child_model: Any, fallback: str = "") -> str:
+def _resolved_model_name(child: Agent, child_model: ModelClient | None, fallback: str = "") -> str:
     for candidate in (child.scope.model, child_model):
         name = str(getattr(candidate, "name", "") or "").strip()
         if name:
@@ -180,7 +222,7 @@ def _bg_tool_context(parent: Agent, tool_call_id: str) -> ToolContext:
     """Decoupled ToolContext for background subagents so finished turns never leak events into a closed EventQueue."""
     scope, services = parent.scope, parent.services
 
-    def emit(event: Any) -> None:
+    def emit(event: ev.Event) -> None:
         event.agent = scope.name
         scope.session.record(event)
         if scope.name != "lead" and isinstance(event, (ev.SubagentSpawned, ev.SubagentFinished)):
@@ -245,14 +287,14 @@ async def _finalize_worktree(wt_mgr: WorktreeManager | None, wt: Worktree | None
         return f"worktree {wt.workdir} (branch {wt.branch}) cleanup note: {e}"
 
 
-def _effective_display_state(rec: Any, row: Any) -> str:
+def _effective_display_state(rec: TaskRecord, row: AgentRow | None) -> str:
     eff_state = "failed" if getattr(rec.result, "failed", False) else rec.state
     if row is not None and row.status == QUEUED and not rec.done:
         return "queued"
     return eff_state
 
 
-def _format_single_subagent_status(rec: Any, row: Any) -> str:
+def _format_single_subagent_status(rec: TaskRecord | None, row: AgentRow | None) -> str:
     parts: list[str] = []
     if rec is not None:
         disp_state = _effective_display_state(rec, row)
@@ -274,7 +316,7 @@ def _format_single_subagent_status(rec: Any, row: Any) -> str:
     return "\n".join(parts)
 
 
-def _format_subagent_status_line(rec: Any, row: Any) -> str:
+def _format_subagent_status_line(rec: TaskRecord, row: AgentRow | None) -> str:
     disp_state = _effective_display_state(rec, row)
     act = f", activity={row.activity}" if row is not None and row.activity else ""
     reason_part = (
@@ -329,13 +371,13 @@ def _subagent_stop(parent: Agent, target: str) -> ToolOutput:
 
 @dataclass
 class _SubagentRun:
-    parent: Any
+    parent: Agent
     tctx: ToolContext
     bg_tctx: ToolContext
-    scope: Any
-    child: Any
-    child_model: Any
-    child_ep: Any
+    scope: AgentScope
+    child: Agent
+    child_model: ModelClient
+    child_ep: Endpoint | None
     name: str
     title: str
     desc: str
@@ -344,25 +386,25 @@ class _SubagentRun:
     model_name: str
     prompt: str
     effective_prompt: str
-    wal: Any
-    registry: Any
-    runner: Any
-    jobs: Any
-    bg_can_use_tool: Any
+    wal: Session
+    registry: AgentRegistry
+    runner: BackgroundTaskRunner
+    jobs: JobManager
+    bg_can_use_tool: CanUseTool
     bg_concurrency: int
     bg_limit: int
     needs_shared_write_lock: bool
     started: float
     note: str
-    wt: Any
-    wt_id: Any
-    wt_mgr: Any
-    endpoint_sem_busy: Any
-    drive_with_endpoint_slot: Any
-    emit_finished: Any
-    observe: Any
-    release_reservation: Any
-    release_task_on_exit: Any
+    wt: Worktree | None
+    wt_id: str
+    wt_mgr: WorktreeManager | None
+    endpoint_sem_busy: _EndpointSemBusyFn
+    drive_with_endpoint_slot: _DriveWithSlotFn
+    emit_finished: _EmitFinishedFn
+    observe: Callable[[ev.Event], None]
+    release_reservation: Callable[[], None]
+    release_task_on_exit: Callable[[], None]
     turns_seen: int = 0
 
 
@@ -383,7 +425,7 @@ def _set_bg_queued(ctx: _SubagentRun, reason: str) -> None:
         )
 
 
-def _initial_bg_queued_reason(ctx: _SubagentRun, write_lock: Any, bg_slots: Any) -> str:
+def _initial_bg_queued_reason(ctx: _SubagentRun, write_lock: asyncio.Lock | None, bg_slots: ResizableSemaphore) -> str:
     if write_lock is not None and write_lock.locked():
         _set_bg_queued(ctx, "shared_workspace")
         return "shared_workspace"
@@ -421,15 +463,15 @@ def _record_bg_killed(
 def _finalize_bg_job_resources(
     ctx: _SubagentRun,
     *,
-    rec_owner: Any,
+    rec_owner: str,
     state: str,
-    done: Any,
-    write_lock: Any,
-    bg_slots: Any,
+    done: ev.Done | None,
+    write_lock: asyncio.Lock | None,
+    bg_slots: ResizableSemaphore,
     acquired_write_lock: bool,
     acquired_bg_slot: bool,
     finish_registry: Callable[[], None],
-) -> tuple[dict[str, Any], Any, Any]:
+) -> tuple[dict[str, Any], list[str], list[str]]:
     if acquired_bg_slot:
         bg_slots.release()
     if acquired_write_lock and write_lock is not None:
@@ -461,10 +503,10 @@ def _finalize_bg_job_resources(
 async def _finish_bg_job_report(
     ctx: _SubagentRun,
     *,
-    done: Any,
+    done: ev.Done | None,
     metrics: dict[str, Any],
-    handed: Any,
-    stopped: Any,
+    handed: list[str],
+    stopped: list[str],
     wt_note: str,
 ) -> SubagentReport:
     final_note = with_stopped_jobs(with_handover(ctx.note, handed), stopped)
@@ -491,9 +533,9 @@ async def _finish_bg_job_report(
 async def _execute_bg_job(
     ctx: _SubagentRun,
     *,
-    get_rec: Callable[[], Any],
-    write_lock: Any,
-    bg_slots: Any,
+    get_rec: Callable[[], TaskRecord],
+    write_lock: asyncio.Lock | None,
+    bg_slots: ResizableSemaphore,
 ) -> SubagentReport:
     state = "failed"
     done = None
@@ -568,8 +610,8 @@ async def _execute_bg_job(
 
 def _build_bg_launch_output(
     ctx: _SubagentRun,
-    rec: Any,
-    entry: Any,
+    rec: TaskRecord,
+    entry: AgentEntry,
     *,
     queued_reason: str,
 ) -> ToolOutput:
@@ -696,7 +738,7 @@ async def _run_foreground_subagent(ctx: _SubagentRun) -> ToolOutput:
 
     report = _progress_reporter(tctx)
 
-    def fg_on_event(e: Any) -> None:
+    def fg_on_event(e: ev.Event) -> None:
         report(e)
         observe(e)
 
@@ -832,19 +874,19 @@ async def _run_foreground_subagent(ctx: _SubagentRun) -> ToolOutput:
 
 
 async def _acquire_subagent_model(
-    pool: Any,
-    adef: Any,
+    pool: ModelPool,
+    adef: AgentDef | None,
     args: dict[str, Any],
     *,
     background: bool,
     note: str,
-) -> tuple[ModelClient, Any, str] | ToolOutput:
+) -> tuple[ModelClient, SlotReservation | None, str] | ToolOutput:
     node_hint = str(args.get("node") or args.get("tier") or "").strip()
     if adef is not None and not node_hint:      # 呼叫明確給的 node 優先於定義檔的 model
         node_hint, model_note = definition_model_hint(pool, adef)
         note = append_note(note, model_note) if model_note else note
     preferred_tiers = adef.preferred_tiers if adef is not None else ("tier1", "tier2")
-    reservation: Any = None
+    reservation: SlotReservation | None = None
     try:
         if hasattr(pool, "dispatch_auxiliary"):
             decision = await pool.dispatch_auxiliary(
@@ -925,7 +967,7 @@ async def _prepare_subagent_worktree(
 
 def _bind_subagent_task(
     parent: Agent,
-    bound_task: Any,
+    bound_task: Task | None,
     *,
     name: str,
     mode: str,
@@ -973,7 +1015,7 @@ def _spawn_child_agent(
     parent: Agent,
     *,
     name: str,
-    child_model: Any,
+    child_model: ModelClient,
     plan: SubagentSpawnPlan,
     wt: Worktree | None,
     max_turns: int,
@@ -1027,8 +1069,8 @@ def _build_subagent_run(
     *,
     parent: Agent,
     tctx: ToolContext,
-    child_model: Any,
-    reservation: Any,
+    child_model: ModelClient,
+    reservation: SlotReservation | None,
     plan: SubagentSpawnPlan,
     name: str,
     title: str,
@@ -1078,7 +1120,7 @@ def _build_subagent_run(
             stopped_jobs=list(stopped_jobs), **metrics,
         ))
 
-    def observe(e: Any) -> None:
+    def observe(e: ev.Event) -> None:
         if isinstance(e, ev.TurnStart):
             turns_box[0] = max(turns_box[0], e.turn + 1)
         resolved_now = _resolved_model_name(child, child_model, "")
@@ -1102,7 +1144,7 @@ def _build_subagent_run(
         release_reservation=release_reservation, release_task_on_exit=release_task_on_exit,
     )
 
-    def _synced_observe(e: Any) -> None:
+    def _synced_observe(e: ev.Event) -> None:
         observe(e)
         run_ctx.turns_seen = turns_box[0]
 
@@ -1135,7 +1177,7 @@ async def _run_subagent(max_turns: int, active_defs: AgentDefs, args: dict[str, 
             f"(max_total_subagents {cfg.max_total_subagents}); do the remaining work yourself",
             True,
         )
-    reservation: Any = None
+    reservation: SlotReservation | None = None
     name = ""
     handed_off = False
     release_task_on_exit: Callable[[], None] | None = None

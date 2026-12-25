@@ -123,7 +123,7 @@ def builtin_defaults() -> dict[str, Any]:
         return out
 
 
-def same(a: Any, b: Any) -> bool:
+def same(a: object, b: object) -> bool:
     """JSON-level equality: 1 equals 1.0, but True is not 1."""
     if isinstance(a, bool) or isinstance(b, bool):
         return isinstance(a, bool) and isinstance(b, bool) and a == b
@@ -155,7 +155,7 @@ class Baseline:
                 and all(same(v, other.generated[i]) for i, v in self.generated.items()))
 
 
-def read_json(path: Path) -> Any:
+def read_json(path: Path) -> object:
     raw = path.read_bytes()
     text = raw.decode("utf-16") if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else raw.decode("utf-8-sig")
     return json.loads(text)
@@ -241,7 +241,7 @@ def slot_value(data: Mapping[str, Any], slot: Slot) -> tuple[bool, Any]:
     return True, block[slot.name]
 
 
-def classify(slot_id: str, value: Any, baseline: Baseline, default: Any) -> str:
+def classify(slot_id: str, value: object, baseline: Baseline, default: object) -> str:
     """'generated' when Penna wrote this value (the recorded one, or the built-in default now) and the user has not
     pinned it; otherwise 'explicit'. Without a baseline file everything in the User file is the user's."""
     if not baseline.present or slot_id in baseline.explicit:
@@ -309,7 +309,7 @@ def _join_labels(ids: list[str], limit: int = 6) -> str:
     return shown + (f"…共 {len(ids)} 項" if len(ids) > limit else "")
 
 
-def _show(value: Any) -> str:
+def _show(value: object) -> str:
     return json.dumps(value, ensure_ascii=False) if not isinstance(value, str) else value
 
 
@@ -409,7 +409,7 @@ def _add_containers(out: dict[str, Any]) -> None:
 
 # ---- what ~/.penna/.env supplies ----------------------------------------------------------------------------------
 
-def _looks_secret(value: Any) -> bool:
+def _looks_secret(value: object) -> bool:
     """A value that holds a password or key (URL userinfo, a ?key= query, an sk- token, an api_key field): never copy it into JSON."""
     text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
     return mask_url_password(text) != text or redact(text) != text

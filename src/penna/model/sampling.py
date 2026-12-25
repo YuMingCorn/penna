@@ -56,8 +56,46 @@ class Sampling:
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any]) -> "Sampling":
         """從節點或角色設定物件取出取樣欄位（其他鍵略過），用 /config 同一套規則驗證；不合法丟 ValueError。"""
-        return cls(**{k: SAMPLING_SPECS[k].coerce(data[k]) for k in SAMPLING_KEYS if k in data})
+        coerced = {k: SAMPLING_SPECS[k].coerce(data[k]) for k in SAMPLING_KEYS if k in data}
+        return cls(
+            temperature=_opt_float(coerced.get("temperature")),
+            top_p=_opt_float(coerced.get("top_p")),
+            top_k=_opt_int(coerced.get("top_k")),
+            min_p=_opt_float(coerced.get("min_p")),
+            presence_penalty=_opt_float(coerced.get("presence_penalty")),
+            repetition_penalty=_opt_float(coerced.get("repetition_penalty")),
+            max_tokens=_opt_int(coerced.get("max_tokens")),
+            seed=_opt_int(coerced.get("seed")),
+            extra_body=_opt_mapping(coerced.get("extra_body")),
+            effort=_opt_str(coerced.get("effort")),
+        )
 
     @classmethod
-    def from_config(cls, cfg: Any) -> "Sampling":
-        return cls(**{k: getattr(cfg, k, None) for k in SAMPLING_KEYS if k != "temperature"})
+    def from_config(cls, cfg: object) -> "Sampling":
+        return cls(
+            top_p=_opt_float(getattr(cfg, "top_p", None)),
+            top_k=_opt_int(getattr(cfg, "top_k", None)),
+            min_p=_opt_float(getattr(cfg, "min_p", None)),
+            presence_penalty=_opt_float(getattr(cfg, "presence_penalty", None)),
+            repetition_penalty=_opt_float(getattr(cfg, "repetition_penalty", None)),
+            max_tokens=_opt_int(getattr(cfg, "max_tokens", None)),
+            seed=_opt_int(getattr(cfg, "seed", None)),
+            extra_body=_opt_mapping(getattr(cfg, "extra_body", None)),
+            effort=_opt_str(getattr(cfg, "effort", None)),
+        )
+
+
+def _opt_float(v: object) -> float | None:
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+
+def _opt_int(v: object) -> int | None:
+    return v if isinstance(v, int) and not isinstance(v, bool) else None
+
+
+def _opt_str(v: object) -> str | None:
+    return v if isinstance(v, str) else None
+
+
+def _opt_mapping(v: object) -> Mapping[str, Any] | None:
+    return v if isinstance(v, Mapping) else None

@@ -54,7 +54,7 @@ def has_running_loop() -> bool:
         return False
 
 
-def accepts_kwarg(fn: Any, kw: str) -> bool:
+def accepts_kwarg(fn: Callable[..., object], kw: str) -> bool:
     import inspect
 
     try:

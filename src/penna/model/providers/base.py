@@ -221,7 +221,7 @@ def system_text(messages: list[dict[str, Any]]) -> tuple[str, list[dict[str, Any
     return "\n\n".join(p for p in parts if p), rest
 
 
-def content_text(content: Any) -> str:
+def content_text(content: object) -> str:
     """OpenAI 訊息的 content 可能是字串或 parts 清單；取出所有文字。"""
     if content is None:
         return ""
@@ -249,7 +249,7 @@ def parse_data_url(url: str) -> tuple[str, str] | None:
     return m.group(1).strip().lower().replace("image/jpg", "image/jpeg"), m.group(2)
 
 
-def _strip_none(value: Any) -> Any:
+def _strip_none(value: object) -> object:
     if isinstance(value, Mapping):
         return {k: _strip_none(v) for k, v in value.items() if v is not None}
     if isinstance(value, list):

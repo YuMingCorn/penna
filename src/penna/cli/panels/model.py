@@ -14,7 +14,7 @@ import logging
 import math
 from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass, replace
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from prompt_toolkit.utils import get_cwidth
 
@@ -75,6 +75,13 @@ from penna.model.capabilities import ServerCapabilities, capabilities_for_node
 from penna.model.dialect import EngineProbe
 from penna.model.sampling import Sampling
 from penna.model.tiers import MODEL_TIERS, normalize_tier
+
+if TYPE_CHECKING:
+    from concurrent.futures import Future
+
+    from prompt_toolkit.buffer import Buffer
+
+    from penna.model.pool import ModelNodeConfig
 
 TIERS = MODEL_TIERS
 AUTH_MODES = ("env", "api_key", "none")
@@ -303,7 +310,7 @@ class NodeDraft:
     max_tokens: int | None = None
     seed: int | None = None
     extra_body: str = ""
-    base: Any = None
+    base: ModelNodeConfig | None = None
 
     def __post_init__(self) -> None:
         self.tier = normalize_tier(self.tier)
@@ -355,7 +362,7 @@ def _node_dialect(d: NodeDraft) -> str:
     return text if text and text != "auto" else "generic"
 
 
-def _fmt_default(value: Any) -> str:
+def _fmt_default(value: object) -> str:
     if isinstance(value, float):
         text = f"{value:.6f}".rstrip("0").rstrip(".")
         return "0" if text == "-0" else text
@@ -386,7 +393,7 @@ def _decoding_summary(d: NodeDraft, caps: ServerCapabilities) -> tuple[str, str]
     return "auto", DIM
 
 
-def draft_from_node(cfg: Any) -> NodeDraft:
+def draft_from_node(cfg: ModelNodeConfig) -> NodeDraft:
     literal = mask_api_key(getattr(cfg, "api_key", "")) != ""
     env = getattr(cfg, "api_key_env", "") or ""
     mode = "env" if env else ("api_key" if literal else "none")
@@ -644,7 +651,7 @@ def _key_envs(provider: str) -> tuple[str, ...]:
     return tuple(getattr(PROVIDERS[provider], "key_envs", ()))
 
 
-def _render_edit_fragments(field: Any, editing_key: str, width: int) -> Fragments:
+def _render_edit_fragments(field: Buffer, editing_key: str, width: int) -> Fragments:
     text = field.text
     if editing_key == "api_key":
         text = SECRET_DOT * len(text)
@@ -725,7 +732,7 @@ class NodeForm:
         mode: str = "add",
         original_name: str = "",
         existing: Collection[str] = (),
-        field: Any = None,
+        field: Buffer | None = None,
         templates: tuple[ProviderTemplate, ...] = PROVIDER_TEMPLATES,
         scope: str = "",
         target_scope: str = "",
@@ -770,7 +777,7 @@ class NodeForm:
         self.loop = loop
         self.redraw: Callable[[], None] = redraw if redraw is not None else (lambda: None)
         self._probe_gen = 0
-        self._probe_task: Any = None
+        self._probe_task: asyncio.Task[None] | Future[None] | None = None
         self.cursor = 0
         self.zone: Literal["toolbar", "body"] = "body"
         self.toolbar_focus: str | None = None
@@ -785,7 +792,7 @@ class NodeForm:
         self.message: tuple[str, str] | None = None
         self.done = False
         self.cancelled = False
-        self.submitted: Any = None
+        self.submitted: ModelNodeConfig | None = None
         self._top = 0
 
     @property
@@ -793,7 +800,7 @@ class NodeForm:
         return self.done
 
     @property
-    def result(self) -> Any:
+    def result(self) -> ModelNodeConfig | None:
         return self.submitted
 
     @property
@@ -833,7 +840,7 @@ class NodeForm:
             return preset_slider(((None, "auto"), *((lvl, lvl) for lvl in levels)), show_bar=True)
         return STATIC_SLIDERS.get(key)
 
-    def _slider_current(self, key: str) -> Any:
+    def _slider_current(self, key: str) -> object:
         if key == "slots":
             return self.draft.max_concurrency
         if key == "context_tokens":
@@ -1255,7 +1262,7 @@ class NodeForm:
         else:
             self._probe_task = asyncio.run_coroutine_threadsafe(coro, loop)
 
-    async def _execute_test_probe(self, cfg: Any, gen: int, fp: tuple[Any, ...]) -> None:
+    async def _execute_test_probe(self, cfg: object, gen: int, fp: tuple[object, ...]) -> None:
         if self.probe_config is None:
             raise RuntimeError("probe_config is not configured")
         try:

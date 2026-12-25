@@ -39,7 +39,7 @@ class TaskRecord:
     created_at: float = field(default_factory=time.time)
     started_at: float | None = None
     finished_at: float | None = None
-    result: Any = None
+    result: object = None
     error: str = ""
     depth: int = 0
     permission_mode: str = ""

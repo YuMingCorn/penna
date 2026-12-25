@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING
 
 from rich.console import Console
 from rich.text import Text
@@ -27,6 +27,9 @@ from penna.runtime.subagent.transcript import (
     ToolItem,
 )
 
+if TYPE_CHECKING:
+    from rich.console import RenderableType
+
 _NOTICE_STYLES = {
     "compaction": "#a78bfa",
     "permission": "yellow",
@@ -42,7 +45,7 @@ def _render_notice(console: Console, item: NoticeItem) -> Text:
 
 
 def _render_block(
-    renderable: Any,
+    renderable: RenderableType,
     width: int,
 ) -> list[Fragments]:
     return rich_lines([renderable], width)

@@ -6,13 +6,21 @@ import copy
 import json
 import math
 import re
-from collections.abc import AsyncIterator, Collection, Mapping
+from collections.abc import AsyncIterator, Callable, Collection, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 from penna.utils.async_ops import accepts_kwarg
 from penna.utils.json_text import loads_untrusted
+
+if TYPE_CHECKING:
+    from penna.model.sampling import Sampling
+
+
+class _StreamableModel(Protocol):
+    @property
+    def stream(self) -> Callable[..., AsyncIterator[Any]]: ...
 
 STRUCTURED_OUTPUT_REJECTED_KEYS: frozenset[str] = frozenset({
     "response_format",
@@ -34,7 +42,7 @@ _SCHEMA_REJECT_PHRASE_RX = re.compile(
 )
 
 
-def _strip_meta_schema(value: Any) -> Any:
+def _strip_meta_schema(value: object) -> object:
     """Deep-copy a schema dict while removing top-level `$schema` metadata."""
     copied = copy.deepcopy(value)
     if isinstance(copied, dict):
@@ -104,7 +112,7 @@ class OutputSchema:
             f"`{self.name}`:\n{compact}"
         )
 
-    def validate(self, value: Any) -> list[str]:
+    def validate(self, value: object) -> list[str]:
         """Validate a decoded Python value against this schema using core JSON Schema keywords."""
         return validate_json_schema(value, self.schema)
 
@@ -165,12 +173,12 @@ def append_system_instruction(messages: list[dict[str, Any]], instruction: str) 
 
 
 def call_stream(
-    model: Any,
+    model: _StreamableModel,
     messages: list[dict[str, Any]],
     tools: list[dict[str, Any]],
     *,
     output_schema: OutputSchema | None = None,
-    sampling: Any = None,
+    sampling: Sampling | None = None,
 ) -> AsyncIterator[Any]:
     """Invoke `model.stream(...)`, forwarding optional kwargs only when accepted by the model."""
     kwargs: dict[str, Any] = {}
@@ -182,7 +190,7 @@ def call_stream(
     return stream
 
 
-def extract_structured_json(text: str) -> Any:
+def extract_structured_json(text: str) -> object:
     """Extract a JSON object or array from raw model text (handles fences, prose wrappers, trailing commas)."""
     raw = (text or "").strip()
     if not raw:
@@ -214,7 +222,7 @@ def extract_structured_json(text: str) -> Any:
     raise last_err or ValueError("no valid JSON found in model reply")
 
 
-def _matches_type(value: Any, expected: str) -> bool:
+def _matches_type(value: object, expected: str) -> bool:
     if expected == "null":
         return value is None
     if expected == "boolean":
@@ -232,7 +240,7 @@ def _matches_type(value: Any, expected: str) -> bool:
     return True
 
 
-def _check_type(value: Any, expected: Any, path: str) -> list[str]:
+def _check_type(value: object, expected: object, path: str) -> list[str]:
     if isinstance(expected, str):
         return [] if _matches_type(value, expected) else [f"{path}: expected type {expected}, got {type(value).__name__}"]
     if isinstance(expected, list) and all(isinstance(t, str) for t in expected):
@@ -309,13 +317,13 @@ def _check_number(value: int | float, schema: Mapping[str, Any], path: str) -> l
     return errors
 
 
-def _json_equal(a: Any, b: Any) -> bool:
+def _json_equal(a: object, b: object) -> bool:
     if isinstance(a, bool) or isinstance(b, bool):
         return type(a) is type(b) and a == b
     return bool(a == b)
 
 
-def validate_json_schema(value: Any, schema: Any, *, path: str = "$") -> list[str]:
+def validate_json_schema(value: object, schema: object, *, path: str = "$") -> list[str]:
     """Validate `value` against core JSON Schema keywords (pure Python, zero external deps)."""
     if not isinstance(schema, Mapping):
         return []

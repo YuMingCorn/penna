@@ -1,20 +1,31 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Mapping
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 from penna.model.client import unwrap_model_endpoint
 from penna.tools.base import ToolOutput
 
 if TYPE_CHECKING:
+    from penna.model.endpoint import Endpoint, SlotReservation
+    from penna.model.pool import ModelNodeConfig, ModelPool
     from penna.runtime.agent.agent import Agent
+    from penna.runtime.core.executor import PermissionResult
     from penna.utils import events as ev
+
+    CanUseTool = Callable[[ev.PermissionRequest], Awaitable[PermissionResult]]
+
+
+class _SlotPoolLike(Protocol):
+    models: Mapping[str, object]
+    configs: Mapping[str, ModelNodeConfig]
+
 
 Forward = Callable[[Any], Awaitable[None]]
 DriveFn = Callable[..., Awaitable["ev.Done | None"]]
 
 
-def effective_max_background_tasks(pool: Any, configured_limit: int, *, explicit: bool = False) -> int:
+def effective_max_background_tasks(pool: ModelPool | _SlotPoolLike | None, configured_limit: int, *, explicit: bool = False) -> int:
     """Compute effective background subagent cap from healthy tier1/tier2 endpoint slots clamped to [2, 8]."""
     limit = max(1, int(configured_limit))
     if explicit:
@@ -23,7 +34,8 @@ def effective_max_background_tasks(pool: Any, configured_limit: int, *, explicit
     if not isinstance(models, Mapping) or not models:
         return min(4, limit)
     configs = getattr(pool, "configs", {}) or {}
-    lead_ep = pool.lead_endpoint() if callable(getattr(pool, "lead_endpoint", None)) else None
+    lead_ep_fn = getattr(pool, "lead_endpoint", None)
+    lead_ep = lead_ep_fn() if callable(lead_ep_fn) else None
     node_usable = getattr(pool, "is_node_usable", None)
 
     seen_eps: set[int] = set()
@@ -74,13 +86,13 @@ def bg_limit_error(live: int, limit: int) -> ToolOutput:
 
 def make_endpoint_slot_helpers(
     parent: Agent,
-    child_ep: Any,
-    reservation: Any,
+    child_ep: Endpoint | None,
+    reservation: SlotReservation | None,
     *,
     shared_with_lead: bool,
     drive: DriveFn,
 ) -> tuple[Callable[..., bool], Callable[..., Any]]:
-    def endpoint_sem_busy(ep: Any, *, is_bg: bool) -> bool:
+    def endpoint_sem_busy(ep: Endpoint | None, *, is_bg: bool) -> bool:
         if ep is None:
             return False
         sub_sem = getattr(ep, "subagent_semaphore", None)
@@ -99,7 +111,7 @@ def make_endpoint_slot_helpers(
     async def drive_with_endpoint_slot(
         child_agent: Agent,
         child_prompt: str,
-        can_use_tool: Any,
+        can_use_tool: CanUseTool,
         forward: Forward | None,
         progress: Callable[[Any], None] | None,
         *,

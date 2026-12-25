@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import importlib
 import threading
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from penna.cli.commands.memory_cmd import cmd_memory
@@ -130,7 +130,7 @@ def _ensure_commands_loaded() -> None:
         _commands_loaded = True
 
 
-def __getattr__(name: str) -> Any:
+def __getattr__(name: str) -> object:
     if name in _REQUIRES_ALL_COMMANDS:
         _ensure_commands_loaded()
     mod_name = _EXPORT_MAP.get(name)

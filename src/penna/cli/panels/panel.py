@@ -4,7 +4,7 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +64,16 @@ from penna.config.specs import CONFIG_GROUP_MAP
 from penna.context.config import USER_SCOPE_KEYS
 from penna.model.pool import VALID_ROLES
 
+if TYPE_CHECKING:
+    from concurrent.futures import Future
+
+    from prompt_toolkit.filters import FilterOrBool
+    from prompt_toolkit.key_binding import KeyBindings, KeyPressEvent
+
+    from penna.cli.panels.model import NodeForm
+    from penna.model.capabilities import ServerCapabilities
+    from penna.model.pool import ModelNodeConfig
+
 TABS = ("Status", "Config", "Models", "Usage", "Stats", "Constants")
 TAB_LABELS = {"Status": "狀態", "Config": "設定", "Models": "模型", "Usage": "用量", "Stats": "統計", "Constants": "常數"}
 UNASSIGNED = "未指派"
@@ -97,7 +107,7 @@ class ModelNodeRow:
     slots: int = 1
     slot_source: str = "預設"
     scope: str = ""
-    config: Any = None
+    config: ModelNodeConfig | None = None
 
 
 @dataclass(frozen=True)
@@ -119,7 +129,7 @@ class ModelsCallbacks:
     targets: dict[str, str] = field(default_factory=dict)
     loop: asyncio.AbstractEventLoop | None = None
     default_scope: str = "user"
-    model_pool: Any = None
+    model_pool: object = None
 
 
 def _normalize_initial_status(raw: str) -> str:
@@ -143,9 +153,11 @@ _STYLE_MAP = {
 }
 
 
-def _message_from_result(result: Any) -> tuple[bool, tuple[str, str]]:
+def _message_from_result(result: object) -> tuple[bool, tuple[str, str]]:
     """Normalize `(ok, text)` or `(ok, text, level)` callback results into `(ok, (style, text))`."""
-    if isinstance(result, tuple) and len(result) >= 3:
+    if not isinstance(result, tuple):
+        raise TypeError(f"Expected callback result tuple, got {type(result).__name__}")
+    if len(result) >= 3:
         ok, text, raw_style = bool(result[0]), str(result[1]), str(result[2] or "")
         if raw_style.startswith("fg:"):
             style = raw_style
@@ -163,7 +175,7 @@ class ConfigRow:
     raw: str
     kind: str
     choices: tuple[str, ...] = ()
-    current: Any = None
+    current: object = None
     scope: str = "—"
     description: str = ""
     secret: bool = False
@@ -241,7 +253,7 @@ class SettingsPanel:
         self._selected_node_name: str | None = None
         self.model_changes: list[str] = []
         self.subview = "main"               # "main" | "form"
-        self.form: Any = None
+        self.form: NodeForm | None = None
         self.model_picking: tuple[str, str, int] | None = None   # ("role", role_name, candidate_idx)
         self.probes: dict[str, Any] = {}
         self._probe_gen: dict[str, int] = {}
@@ -574,7 +586,7 @@ class SettingsPanel:
         elif action == "confirm":
             self.picking = None
             if is_bool:
-                value: Any = nxt == 0
+                value: object = nxt == 0
                 if value != bool(row.current):
                     self._commit(row.key, value)
             else:
@@ -711,7 +723,7 @@ class SettingsPanel:
         )
         self.subview = "form"
 
-    def _node_capabilities(self, name: str, cfg: Any) -> tuple[Any, tuple[str, ...]]:
+    def _node_capabilities(self, name: str, cfg: object) -> tuple[ServerCapabilities, tuple[str, ...]]:
         from penna.model.capabilities import capabilities_for_node
 
         probe = self.probes.get(name)
@@ -1017,7 +1029,7 @@ class SettingsPanel:
         except RuntimeError:
             running = None
         if running is loop:
-            handle: Any = loop.create_task(coro)
+            handle: asyncio.Task[None] | Future[None] = loop.create_task(coro)
         else:
             handle = asyncio.run_coroutine_threadsafe(coro, loop)
         self._probe_tasks.add(handle)
@@ -1030,10 +1042,10 @@ class SettingsPanel:
         fanout = max(1, int_constant("IO_FANOUT"))
         sem = asyncio.Semaphore(fanout)
 
-        async def _probe_one(name: str, cfg: Any, gen: int, fp: tuple[object, ...]) -> None:
+        async def _probe_one(name: str, cfg: object, gen: int, fp: tuple[object, ...]) -> None:
             try:
                 async with sem:
-                    result: Any = await probe_fn(name, cfg)
+                    result: object = await probe_fn(name, cfg)
             except asyncio.CancelledError:
                 if self._probe_gen.get(name) == gen and self.probes.get(name) is PROBING:
                     self.probes.pop(name, None)
@@ -1185,7 +1197,7 @@ class SettingsPanel:
             self._cache.clear()
         return ok
 
-    def _commit(self, key: str, value: Any) -> bool:
+    def _commit(self, key: str, value: object) -> bool:
         ok, msg = _message_from_result(self.on_set(key, value, self.config_scope))
         self.message = msg
         if ok:
@@ -1758,8 +1770,8 @@ _EDIT_SWALLOWED: tuple[str, ...] = (
 )
 
 
-def add_panel_bindings(kb: Any, get_panel: Callable[[], Any], on_closed: Callable[[Any], None],
-                       *, filter: Any = True, on_edit_change: Callable[[Any, bool], None] | None = None) -> None:
+def add_panel_bindings(kb: KeyBindings, get_panel: Callable[[], Any], on_closed: Callable[[Any], None],
+                       *, filter: FilterOrBool = True, on_edit_change: Callable[[Any, bool], None] | None = None) -> None:
     """Bind strict ADR-0012 6-key D-pad navigation (plus edit-mode Buffer keys) for modal panels.
 
     Must be added after base bindings so modal handlers win priority; Esc stays non-eager so
@@ -1776,7 +1788,7 @@ def add_panel_bindings(kb: Any, get_panel: Callable[[], Any], on_closed: Callabl
     nav = base & ~Condition(is_editing)
     edit = base & Condition(is_editing)
 
-    def feed(event: Any, key: str | None = None, text: str = "", pasted: bool = False) -> None:
+    def feed(event: KeyPressEvent, key: str | None = None, text: str = "", pasted: bool = False) -> None:
         panel = get_panel()
         if panel is None:
             return
@@ -1796,7 +1808,7 @@ def add_panel_bindings(kb: Any, get_panel: Callable[[], Any], on_closed: Callabl
         kb.add(pt_key, filter=nav)(lambda event: None)
 
     @kb.add(Keys.Any, filter=nav)
-    def _nav_char_swallow(event: Any) -> None:
+    def _nav_char_swallow(event: KeyPressEvent) -> None:
         return
 
     add_edit_bindings(kb, filter=edit)
@@ -1807,5 +1819,5 @@ def add_panel_bindings(kb: Any, get_panel: Callable[[], Any], on_closed: Callabl
     add_ignore_alt_chords(kb, filter=base)
 
     @kb.add(Keys.BracketedPaste, filter=edit)
-    def _paste(event: Any) -> None:
+    def _paste(event: KeyPressEvent) -> None:
         feed(event, text=event.data or "", pasted=True)

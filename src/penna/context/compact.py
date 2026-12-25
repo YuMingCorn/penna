@@ -7,7 +7,7 @@ import html
 import json
 import math
 import re
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import AsyncIterator, Callable, Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from itertools import islice
 from pathlib import Path
@@ -374,31 +374,31 @@ def estimate_tokens(messages: list[dict[str, Any]]) -> int:
 _JSON_CONTROL_ESCAPE_RX = re.compile(r"(?<!\\)((?:\\\\)*)\\u00[0-9a-fA-F]{2}")
 
 
-def _json_quarters_fallback(payload: Any) -> int:
+def _json_quarters_fallback(payload: object) -> int:
     dumped = json.dumps(payload, ensure_ascii=False)
     if "\\u00" in dumped:
         dumped = _JSON_CONTROL_ESCAPE_RX.sub(r"\1?", dumped)
     return text_quarters(dumped)
 
 
-def _json_quarters(payload: Any) -> int:
+def _json_quarters(payload: object) -> int:
     """Exact quarter-tokens of json.dumps(payload, ensure_ascii=False) after \\u00xx -> '?' without materializing JSON."""
     t = type(payload)
-    if t is str:
+    if t is str and isinstance(payload, str):
         known = KNOWN_STR_QUARTERS.get(payload)
         return 2 + (known if known is not None else str_json_body_quarters(payload))
-    if t is dict:
+    if t is dict and isinstance(payload, dict):
         n = len(payload)
         if n == 0:
             return 2
         total = 4 * n
         for k, v in payload.items():
-            if type(k) is not str:
+            if type(k) is not str or not isinstance(k, str):
                 return _json_quarters_fallback(payload)
             known = KNOWN_STR_QUARTERS.get(k)
             total += 2 + (known if known is not None else str_json_body_quarters(k)) + _json_quarters(v)
         return total
-    if t is list or t is tuple:
+    if (t is list or t is tuple) and isinstance(payload, (list, tuple)):
         n = len(payload)
         if n == 0:
             return 2
@@ -408,15 +408,15 @@ def _json_quarters(payload: Any) -> int:
         return total
     if payload is None:
         return 4
-    if t is bool:
+    if t is bool and isinstance(payload, bool):
         return 4 if payload else 5
-    if t is int:
+    if t is int and isinstance(payload, int):
         s = str(payload)
         return 4 * len(s) - 3 if payload < 0 else 4 * len(s)
     return _json_quarters_fallback(payload)
 
 
-def _estimate_json(payload: Any) -> int:
+def _estimate_json(payload: object) -> int:
     return _json_quarters(payload) // 4
 
 
@@ -578,7 +578,7 @@ def is_cut_reason(why: str) -> bool:
     return why.startswith("the reply was cut")
 
 
-async def _read_stream(stream: Any, on_usage: Callable[[int, int, int], None] | None = None,
+async def _read_stream(stream: AsyncIterator[ev.Event], on_usage: Callable[[int, int, int], None] | None = None,
                        on_first_event: Callable[[], None] | None = None) -> StreamReply:
     """Read a summary reply to its end. A StreamRestart throws away what came before it, the cut mark included."""
     parts: list[str] = []
@@ -701,7 +701,7 @@ def select_recent_tail(
     return [] if start is None else [dict(m) for m in messages[start:]]
 
 
-def _denial_signature(tc: dict[str, Any], result_content: Any) -> tuple[str, str, str]:
+def _denial_signature(tc: dict[str, Any], result_content: object) -> tuple[str, str, str]:
     fn = tc.get("function") or {}
     name = str(fn.get("name") or "")
     raw_args = str(fn.get("arguments") or "")
@@ -978,7 +978,7 @@ def shrink_for_summary(messages: list[dict[str, Any]], max_tokens: int, *, sessi
     if rest and rest[0].get("role") == "user":   # 不產生兩則連續的 user 訊息（嚴格的 chat template 會報錯）
         first_content = rest[0].get("content")
         if isinstance(first_content, list):
-            merged_content: Any = [{"type": "text", "text": note}, *first_content]
+            merged_content: str | list[Any] = [{"type": "text", "text": note}, *first_content]
         else:
             merged_content = f"{note}\n\n{first_content or ''}"
         return [{**rest[0], "content": merged_content}, *rest[1:]]
@@ -1051,7 +1051,7 @@ def collect_kept(messages: list[dict[str, Any]]) -> list[KeptItem]:
     return list(items.values())
 
 
-def _as_list(value: Any) -> list[Any]:
+def _as_list(value: object) -> list[Any]:
     return value if isinstance(value, list) else []
 
 

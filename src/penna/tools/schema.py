@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import math
 import re
-from typing import Any
+from typing import Any, TypeGuard
 
 KNOWN_TYPES = frozenset({"string", "integer", "number", "boolean", "array", "object", "null"})
 PASSTHROUGH_KEYS = ("$ref", "anyOf", "oneOf", "allOf", "not", "if", "then", "else", "const")
@@ -13,7 +13,7 @@ _INT_RX = re.compile(r"[+-]?[0-9]+")
 _NUM_RX = re.compile(r"[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
 
 
-def _show(value: Any) -> str:
+def _show(value: object) -> str:
     try:
         text = json.dumps(value, ensure_ascii=False, default=str)
     except (ValueError, RecursionError):
@@ -21,11 +21,11 @@ def _show(value: Any) -> str:
     return text if len(text) <= ERROR_VALUE_MAX_CHARS else text[:ERROR_VALUE_MAX_CHARS - 1] + "…"
 
 
-def _is_number(value: Any) -> bool:
+def _is_number(value: object) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
-def _parsed(text: str, opener: str) -> Any:
+def _parsed(text: str, opener: str) -> object:
     s = text.strip()
     if not s.startswith(opener):
         return None
@@ -35,7 +35,7 @@ def _parsed(text: str, opener: str) -> Any:
         return None
 
 
-def _coerce_lossless(kind: str, value: Any) -> tuple[bool, Any]:
+def _coerce_lossless(kind: str, value: object) -> tuple[bool, object]:
     if kind == "string":
         if isinstance(value, str):
             return True, value
@@ -80,11 +80,11 @@ def _coerce_lossless(kind: str, value: Any) -> tuple[bool, Any]:
     return False, value
 
 
-def _is_checkable_schema(schema: Any) -> bool:
+def _is_checkable_schema(schema: object) -> TypeGuard[dict[str, Any]]:
     return isinstance(schema, dict) and not any(k in schema for k in PASSTHROUGH_KEYS)
 
 
-def _check(schema: Any, value: Any, path: str, check_items: bool) -> tuple[Any, list[str]]:
+def _check(schema: object, value: object, path: str, check_items: bool) -> tuple[object, list[str]]:
     if not _is_checkable_schema(schema):
         return value, []
     kind = schema.get("type")
@@ -104,13 +104,13 @@ def _check(schema: Any, value: Any, path: str, check_items: bool) -> tuple[Any, 
         value = fitted
     errors: list[str] = []
     items = schema.get("items")
-    if kind == "array" and check_items and _is_checkable_schema(items):
-        fitted = []
+    if kind == "array" and check_items and _is_checkable_schema(items) and isinstance(value, list):
+        fitted_items: list[object] = []
         for i, element in enumerate(value):
             element, problems = _check(items, element, f"{path}[{i}]", False)
-            fitted.append(element)
+            fitted_items.append(element)
             errors += problems
-        value = fitted
+        value = fitted_items
     enum = schema.get("enum")
     if isinstance(enum, list) and not any(isinstance(value, bool) == isinstance(e, bool) and value == e for e in enum):
         shown = ", ".join(_show(e) for e in enum[:ERROR_ENUM_MAX_CHOICES]) + (", …" if len(enum) > ERROR_ENUM_MAX_CHOICES else "")
@@ -140,7 +140,7 @@ def validate_args(schema: dict[str, Any], args: dict[str, Any]) -> tuple[dict[st
     return out, errors
 
 
-def _example_value(prop_schema: Any) -> Any:
+def _example_value(prop_schema: object) -> object:
     if not isinstance(prop_schema, dict):
         return "..."
     enum = prop_schema.get("enum")

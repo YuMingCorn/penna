@@ -52,7 +52,7 @@ class Constant:
     def kind(self) -> type:
         return type(self.default)
 
-    def parse(self, raw: Any) -> int | float:
+    def parse(self, raw: object) -> int | float:
         """Return `raw` as this constant's type, or raise ValueError saying what is wrong."""
         if isinstance(raw, bool) or not isinstance(raw, (int, float)):
             raise ValueError(f"{self.name} 必須是{'整數' if self.kind is int else '數字'}，收到 {raw!r}")

@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from rich.text import Text
 
@@ -77,18 +78,25 @@ from penna.model.pool import (
 )
 from penna.model.providers import make_model
 
+if TYPE_CHECKING:
+    from penna.model.client import ModelClient
+    from penna.model.repetition import RepetitionConfig
 
-async def reprobe_node(app: App, model: Any) -> None:
+
+async def reprobe_node(app: App, model: ModelClient) -> None:
     refresh = getattr(model, "refresh_probe", None)
     if refresh is None:
         return
     info = await refresh()
-    fact = model.window
+    fact = getattr(model, "window", None)
+    if fact is None:
+        return
     app.console.print(Text(f"· 上下文視窗 {fact.tokens:,} tokens（{fact.label}）", style="dim"))
     if fact.warning:
         app.console.print(Text(fact.warning, style="yellow"), soft_wrap=True)
     elif not info.healthy:
-        app.console.print(Text(f"無法探測 {mask_url_password(model.base_url)}（{info.error or '沒有回應'}）", style="yellow"),
+        base_url = str(getattr(model, "base_url", ""))
+        app.console.print(Text(f"無法探測 {mask_url_password(base_url)}（{info.error or '沒有回應'}）", style="yellow"),
                           soft_wrap=True)
 
 MODEL_ADD_USAGE = ("用法：/model add <節點名稱> <位址> [模型名稱] [tier1|tier2] "
@@ -167,7 +175,7 @@ def parse_model_add(tokens: list[str]) -> tuple[list[str], dict, str]:
         return [], {}, "--api-key 和 --key-env 只能擇一：金鑰直接給（寫進 ~/.penna/.env），或從你指定的環境變數讀。"
     return positional, opts, ""
 
-def _key_label(ncfg: Any) -> str:
+def _key_label(ncfg: ModelNodeConfig) -> str:
     """節點金鑰的顯示方式：env:變數名稱、遮罩後的字面金鑰（sk-***1234），或 —。絕不顯示原始金鑰。"""
     if ncfg.api_key_env:
         return f"env:{ncfg.api_key_env}"
@@ -183,7 +191,7 @@ def _classifier_timeout(app: App) -> float:
         val = getattr(getattr(app.agent, "config", None), "classifier_timeout", None)
     return float(val) if val is not None else float(Config.classifier_timeout)
 
-def resolve_classifier_model(pool: Any, cfg: Any, *, rep_cfg: Any = None) -> Any | None:
+def resolve_classifier_model(pool: ModelPool | None, cfg: Config | None, *, rep_cfg: RepetitionConfig | None = None) -> ModelClient | None:
     """Resolve the runtime classifier model.
 
     Precedence: explicit `models.routing.classifier` Role Route > legacy `cfg.classifier_model` > pool fallback.
@@ -228,7 +236,7 @@ def resolve_classifier_model(pool: Any, cfg: Any, *, rep_cfg: Any = None) -> Any
         return clf_model
     return pool.for_role("classifier")
 
-def model_setting_value(node_name: str, model: Any) -> str:
+def model_setting_value(node_name: str, model: ModelClient | None) -> str:
     name = str(getattr(model, "name", "") or "")
     node = (node_name or "").strip()
     if node and name and node != name:
@@ -380,7 +388,7 @@ def _all_node_layers(app: App) -> dict[str, dict[str, Any]]:
     )
     return settings.node_layers
 
-def _node_summary(entry: Any) -> str:
+def _node_summary(entry: object) -> str:
     if not isinstance(entry, dict):
         return str(entry)
     return str(entry.get("model") or entry.get("base_url") or entry.get("provider") or "(未指定)")
@@ -414,7 +422,7 @@ def route_shadow(app: App, role: str, scope: str, node: str) -> str:
     layers[scope] = node
     return scoped_value_notice(f"models.routing.{role}", layers, scope)
 
-def _store_node_key(app: App, ncfg: Any) -> tuple[Any, str, str]:
+def _store_node_key(app: App, ncfg: ModelNodeConfig) -> tuple[ModelNodeConfig, str, str]:
     """Q21: a key given as text goes to ~/.penna/.env as PENNA_KEY_<NODE> and the node keeps only `api_key_env`.
     Returns (node config without the key, error text, note text). The key is never printed; the session sees it at once."""
     secret = (ncfg.api_key or "").strip()
@@ -443,7 +451,7 @@ def _store_node_key(app: App, ncfg: Any) -> tuple[Any, str, str]:
         child_env.dotenv_names.add(env_name)
     return replace(ncfg, api_key="local", api_key_env=env_name), "", note
 
-async def register_node(app: App, scope: str, ncfg: Any) -> None:
+async def register_node(app: App, scope: str, ncfg: ModelNodeConfig) -> None:
     """指令列與引導式 /model add 共用：金鑰另存 ~/.penna/.env、寫進選定範圍的設定檔、加進模型池、重新綁定用到它的角色、
     印出確認並重新探測。高一層的範圍已經有同名節點時，只寫檔並說明生效的是哪一份，這次對話的模型池不動。"""
     if is_remote_app(app) and scope in ("project", "local"):
@@ -552,7 +560,7 @@ _OFFICIAL_ENDPOINT = "(官方端點)"
 
 _ASK_ATTEMPTS = 3
 
-def _node_presets() -> tuple[Any, ...]:
+def _node_presets() -> tuple[ProviderTemplate, ...]:
     return (
         *PROVIDER_TEMPLATES,
         ProviderTemplate(
@@ -574,15 +582,17 @@ _TIER_CHOICES = (("tier1", "主力模型（優先）"), ("tier2", "輕量／輔�
 class _AddCancelled(Exception):
     """引導式 /model add 裡按了 Esc（或輸入已經結束）。"""
 
-async def _ask_step(ask: Any, prompt: str, *args: Any, **kwargs: Any) -> str:
+async def _ask_step(ask: Callable[..., Awaitable[object]], prompt: str, *args: Any, **kwargs: Any) -> str:
     try:
         answer = await ask(prompt, *args, **kwargs)
     except EOFError as exc:
         raise _AddCancelled from exc
     return str(answer or "").strip()
 
-async def _ask_node_name(app: App, preset: Any) -> str:
+async def _ask_node_name(app: App, preset: ProviderTemplate) -> str:
     pool, c, layer = app.agent.services.model_pool, app.console, app.input_layer
+    if layer is None:
+        raise _AddCancelled
     default, n = preset.default_name, 2
     while default in pool.configs:
         default, n = f"{preset.default_name}-{n}", n + 1
@@ -594,9 +604,11 @@ async def _ask_node_name(app: App, preset: Any) -> str:
         c.print(Text("節點名稱不能有空白或冒號，請再輸入一次。", style="yellow"))
     raise _AddCancelled
 
-async def _ask_node_url(app: App, preset: Any) -> str:
+async def _ask_node_url(app: App, preset: ProviderTemplate) -> str:
     """雲端預設是官方端點（回傳空字串，使用者不必知道 - 的寫法）；本機預設是類型的位址；自訂類型一定要輸入位址。"""
     c, layer = app.console, app.input_layer
+    if layer is None:
+        raise _AddCancelled
     if preset.cloud:
         raw = await _ask_step(layer.ask_text, "服務位址（Enter 使用官方端點；要自訂就輸入位址，Esc 取消）",
                               default=_OFFICIAL_ENDPOINT)
@@ -613,11 +625,13 @@ async def _ask_node_url(app: App, preset: Any) -> str:
         c.print(Text("這個類型一定要填服務位址。", style="yellow"))
     raise _AddCancelled
 
-async def _ask_key_env(app: App, preset: Any) -> str:
+async def _ask_key_env(app: App, preset: ProviderTemplate) -> str:
     """雲端一定問（預設是慣用的變數）；自訂位址可以留空；本機伺服器不問。只收變數名稱，貼上金鑰會被擋下，也不會顯示。"""
     if not preset.cloud and preset.key != "custom":
         return ""
     c, layer = app.console, app.input_layer
+    if layer is None:
+        raise _AddCancelled
     if preset.cloud:
         prompt = (f"API key 的環境變數名稱（Enter 套用預設 {preset.api_key_env}，Esc 取消）。"
                   "penna 每次從這個環境變數讀金鑰，不會把金鑰寫進設定檔")
@@ -635,6 +649,8 @@ async def _ask_key_env(app: App, preset: Any) -> str:
 
 async def _ask_window(app: App) -> int:
     c, layer = app.console, app.input_layer
+    if layer is None:
+        raise _AddCancelled
     for _ in range(_ASK_ATTEMPTS):
         raw = await _ask_step(layer.ask_text, "上下文視窗 tokens（64000 / 128000 / 256000，留空自動偵測；Esc 取消）",
                               default="")
@@ -650,6 +666,9 @@ async def guided_model_add(app: App, scope: str) -> None:
     """不帶參數的 /model add：一步步問類型、名稱、位址、模型、層級，雲端再問金鑰的環境變數，最後問上下文視窗。
     預覽之後走和指令列同一條路新增（_register_node）。任何一步按 Esc 都會取消，什麼都不寫。"""
     c, layer = app.console, app.input_layer
+    if layer is None:
+        c.print(Text("已取消新增模型", style="yellow"))
+        return
     pool = app.agent.services.model_pool
     c.print(Text("新增模型節點：每一步按 Enter 套用預設值，按 Esc 取消。", style="dim"))
     presets = _node_presets()
@@ -707,7 +726,7 @@ async def panel_model_add(app: App, scope: str, edit: str = "") -> bool:
     if opener is None:
         return False
     c, pool = app.console, app.agent.services.model_pool
-    targets = {s: str(scope_path(app, s)) for s in SCOPES}
+    targets: dict[str, str] = {s: str(scope_path(app, s)) for s in SCOPES}
     try:
         loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
     except RuntimeError:
@@ -745,7 +764,7 @@ async def panel_model_add(app: App, scope: str, edit: str = "") -> bool:
 def _scope_paths_map(app: App) -> dict[str, Path]:
     return {s: scope_path(app, s) for s in SCOPES}
 
-def _models_snapshot(app: App) -> Any:
+def _models_snapshot(app: App) -> ModelsSnapshot:
     pool = app.agent.services.model_pool
     scope_paths = _scope_paths_map(app)
     workdir = app.agent.scope.workdir
@@ -782,15 +801,21 @@ def _models_snapshot(app: App) -> Any:
     )
     return ModelsSnapshot(nodes=tuple(nodes), routes=routes)
 
-async def _probe_node_config(app: App, ncfg: Any) -> Any:
+async def _probe_node_config(app: App, ncfg: ModelNodeConfig) -> EngineProbe:
     """唯讀探測單一節點設定（絕不先修改 live ModelPool，由呼叫端驗證 generation 後才套用）。"""
+    async def _run(fn: Callable[[], Awaitable[object]]) -> EngineProbe:
+        probe = await fn()
+        if not isinstance(probe, EngineProbe):
+            raise TypeError(f"Expected EngineProbe, got {type(probe).__name__}")
+        return probe
+
     pool = app.agent.services.model_pool
     existing_cfg = pool.configs.get(ncfg.name)
     existing_model = pool.models.get(ncfg.name)
     if existing_cfg is not None and config_fingerprint(existing_cfg) == config_fingerprint(ncfg) and existing_model is not None:
         probe_fn = getattr(existing_model, "probe_engine", None)
         if probe_fn is not None:
-            return await probe_fn()
+            return await _run(probe_fn)
     api_key, _ = resolve_api_key(ncfg)
     temp = make_model(
         ncfg.provider,
@@ -805,17 +830,17 @@ async def _probe_node_config(app: App, ncfg: Any) -> Any:
     try:
         probe_fn = getattr(temp, "probe_engine", None)
         if probe_fn is not None:
-            return await probe_fn()
+            return await _run(probe_fn)
         refresh = getattr(temp, "refresh_probe", None)
         if refresh is not None:
-            return await refresh()
+            return await _run(refresh)
         raise LookupError("這個節點不支援探測")
     finally:
         aclose = getattr(temp, "aclose", None)
         if callable(aclose):
             await aclose()
 
-def _apply_node_probe(app: App, name: str, ncfg: Any, info: Any) -> None:
+def _apply_node_probe(app: App, name: str, ncfg: ModelNodeConfig, info: EngineProbe) -> None:
     """Apply a fresh probe result to live ModelPool only if the node config still matches."""
     pool = app.agent.services.model_pool
     cur_cfg = pool.configs.get(name)
@@ -840,7 +865,7 @@ def _apply_node_probe(app: App, name: str, ncfg: Any, info: Any) -> None:
             fg_slots=getattr(getattr(app.agent, "scope", None), "subagent_slots", None),
         )
 
-def _save_model_node_instant(app: App, ncfg: Any, scope: str, original_name: str = "") -> tuple[bool, str, str]:
+def _save_model_node_instant(app: App, ncfg: ModelNodeConfig, scope: str, original_name: str = "") -> tuple[bool, str, str]:
     """Validate, atomically persist one node to `scope`, and sync live ModelPool (rollback-safe on disk failure)."""
     if is_remote_app(app) and scope in ("project", "local"):
         return False, REMOTE_PROJECT_SETTINGS_DISABLED_MSG, "red"
@@ -990,7 +1015,7 @@ def _set_model_route_instant(app: App, role: str, node_name: str, scope: str) ->
         return True, f"已將 classifier 設為 {shown}（{scope}）；{CLASSIFIER_FAIL_CLOSED_REMINDER}", "yellow"
     return True, f"已將 {role} 設為 {shown}（{scope}）", "green"
 
-def build_models_callbacks(app: App) -> Any:
+def build_models_callbacks(app: App) -> ModelsCallbacks:
     try:
         loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
     except RuntimeError:
