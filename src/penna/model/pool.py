@@ -1959,18 +1959,63 @@ class ModelPool:
             return model
         return RoleModel(model, overrides)
 
+    def _build_stream_chain(self, primary: str, role: str) -> list[str]:
+        if not self.models or primary not in self.models:
+            raise NoModelConfiguredError(role=role)
+        full = [primary] + [n for n in self.fallback_order if n in self.models and n != primary]
+        chain = [n for n in full if self.breaker(n).usable()] or full
+        if len(full) > 1:
+            self._disable_connect_retries(full)
+        return chain
+
+    @staticmethod
+    def _scoped_retry_cb(retry_cb: RetryCallback | None, node_name: str, role: str) -> RetryCallback | None:
+        if retry_cb is None:
+            return None
+
+        def _forward(status: RetryStatus, _node: str = node_name) -> None:
+            retry_cb(replace(status, node=status.node or _node, role=status.role or role))
+
+        return _forward
+
+    @staticmethod
+    def _single_node_retry_exhausted(chain: list[str], emitted: bool, model: ModelClient, exc: Exception) -> bool:
+        if len(chain) != 1 or emitted or not isinstance(model, OpenAIModel):
+            return False
+        if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
+            budget = (
+                float_constant("MODEL_CONNECT_RETRY_BUDGET_S")
+                if model.connect_retry_budget_s is None
+                else model.connect_retry_budget_s
+            )
+            return budget > 0
+        return isinstance(exc, ModelHTTPError) and exc.status_code in (0, 429, 500, 502, 503, 504)
+
+    def _next_retry_node(self, chain: list[str], untried: list[str], node_name: str, role: str, exc: Exception) -> str:
+        live_chain = [n for n in chain if n in self.models]
+        if not live_chain:
+            raise NoModelConfiguredError(role=role) from exc
+        if untried:
+            return untried[0]
+        if node_name in live_chain:
+            return live_chain[(live_chain.index(node_name) + 1) % len(live_chain)]
+        return live_chain[0]
+
+    def _pick_live_node(self, chain: list[str], tried: list[str], node_name: str, role: str) -> str:
+        if node_name in self.models:
+            return node_name
+        live = [n for n in chain if n in self.models and n not in tried]
+        if not live:
+            raise NoModelConfiguredError(role=role)
+        return live[0]
+
     async def _stream_chain(
         self, primary: str, overrides: Sampling | None, messages: list[dict[str, Any]], tools: list[dict[str, Any]],
         served: dict[str, Any] | None, notify: Callable[[ev.Notice], None] | None, role: str,
         *, on_retry: RetryCallback | None = None,
         output_schema: OutputSchema | None = None,
     ) -> AsyncIterator[ev.Event]:
-        if not self.models or primary not in self.models:
-            raise NoModelConfiguredError(role=role)
-        full = [primary] + [n for n in self.fallback_order if n in self.models and n != primary]
-        chain = [n for n in full if self.breaker(n).usable()] or full
-        if len(full) > 1:   # another node can answer: do not wait for this one to come back, switch at once
-            self._disable_connect_retries(full)
+        chain = self._build_stream_chain(primary, role)
         retry_cb = on_retry or self.on_retry
 
         def say(text: str) -> list[ev.Event]:
@@ -1984,11 +2029,7 @@ class ModelPool:
         retries = 0
         node_name = chain[0]
         while True:
-            if node_name not in self.models:
-                live = [n for n in chain if n in self.models and n not in tried]
-                if not live:
-                    raise NoModelConfiguredError(role=role)
-                node_name = live[0]
+            node_name = self._pick_live_node(chain, tried, node_name, role)
             tried.append(node_name)
             model = self.models[node_name]
             br = self.breaker(node_name)
@@ -1997,14 +2038,7 @@ class ModelPool:
             if served is not None:
                 served.update(node=node_name, model=self._wrap_role_override(model, overrides))
             emitted = False
-            scoped_cb: RetryCallback | None = None
-            if retry_cb is not None:
-                cur_node = node_name
-
-                def _forward(status: RetryStatus, _node: str = cur_node) -> None:
-                    retry_cb(replace(status, node=status.node or _node, role=status.role or role))
-
-                scoped_cb = _forward
+            scoped_cb = self._scoped_retry_cb(retry_cb, node_name, role)
             try:
                 with bind_retry_callback(scoped_cb):
                     stream = call_stream(model, messages, tools, output_schema=output_schema, sampling=overrides)
@@ -2030,27 +2064,12 @@ class ModelPool:
                         yield n
                     node_name = untried[0]
                     continue
-                if (len(chain) == 1 and not emitted
-                        and isinstance(model, OpenAIModel)):
-                    if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
-                        budget = (float_constant("MODEL_CONNECT_RETRY_BUDGET_S")
-                                  if model.connect_retry_budget_s is None else model.connect_retry_budget_s)
-                        if budget > 0:
-                            raise       # _open_stream 已在這個單一節點上用完連線重試預算，不再放大 3 倍
-                    if isinstance(exc, ModelHTTPError) and exc.status_code in (0, 429, 500, 502, 503, 504):
-                        raise           # _open_stream 已在這個單一節點上用完 HTTP 429/5xx 或內嵌串流錯誤重試，不再放大 3 倍
+                if self._single_node_retry_exhausted(chain, emitted, model, exc):
+                    raise
                 if retries >= self.stream_retries:
                     raise
                 retries += 1
-                live_chain = [n for n in chain if n in self.models]
-                if not live_chain:
-                    raise NoModelConfiguredError(role=role) from exc
-                if untried:
-                    nxt = untried[0]
-                elif node_name in live_chain:
-                    nxt = live_chain[(live_chain.index(node_name) + 1) % len(live_chain)]
-                else:
-                    nxt = live_chain[0]
+                nxt = self._next_retry_node(chain, untried, node_name, role, exc)
                 delay = float_constant("MODEL_RETRY_BACKOFF_S") * 2 ** (retries - 1)
                 if retry_cb is not None:
                     retry_cb(RetryStatus(

@@ -357,6 +357,77 @@ def _agent_stamp_paths(workdir: Path, home: Path | None = None, *, trusted: bool
     return out
 
 
+def _warn_untrusted_project_skills(workdir: Path, home: Path | None, errors: list[str]) -> None:
+    personal_home = Path(home) if home is not None else user_home()
+    personal_roots: set[str] = set()
+    personal_candidates = [penna_home(home) / "skills"]
+    if personal_home is not None:
+        personal_candidates.extend(personal_home / dotdir / "skills" for dotdir, _, _ in EXTERNAL_SKILL_FAMILIES)
+    for pdir in personal_candidates:
+        resolved_p = safe_resolve(pdir)
+        personal_roots.add(os.path.normcase(str(resolved_p if resolved_p is not None else pdir)))
+    seen_skipped: set[str] = set()
+    for sr in project_scan_roots(workdir, home=home):
+        cand_dirs = [project_dir(sr) / "skills", *(sr / dotdir / "skills" for dotdir, _, _ in EXTERNAL_SKILL_FAMILIES)]
+        for folder in cand_dirs:
+            resolved_f = safe_resolve(folder)
+            key = os.path.normcase(str(resolved_f if resolved_f is not None else folder))
+            if key in personal_roots or key in seen_skipped:
+                continue
+            seen_skipped.add(key)
+            if skipped := skill_files(folder):
+                errors.append(
+                    f"{folder}: 專案尚未受信任，{len(skipped)} 個專案 Skill 已略過"
+                    "（信任這個資料夾後才會載入，見 /trust）"
+                )
+
+
+def _load_skill_from_md(
+    md: Path,
+    root_dir: Path,
+    source: SkillSource,
+    *,
+    is_project_source: bool,
+    plugin_prefixes_folded: set[str],
+    existing: dict[str, Skill],
+    errors: list[str],
+) -> Skill | None:
+    try:
+        meta = parse_simple_frontmatter(md.read_text(encoding="utf-8-sig", errors="replace"))
+    except OSError as e:
+        errors.append(f"{md}: {e}")
+        return None
+    rel_parts = md.relative_to(root_dir).parts[:-1]
+    leaf_name = (meta.get("name") or md.parent.name).strip()
+    if len(rel_parts) >= 2:
+        group = rel_parts[0]
+        if is_project_source and group.casefold() in plugin_prefixes_folded:
+            errors.append(f"{md}: 專案巢狀 Skill 前綴 {group!r} 與已安裝外掛衝突，已略過")
+            return None
+        name = f"{group}:{leaf_name}" if ":" not in leaf_name else leaf_name
+    else:
+        name = leaf_name
+    if is_project_source and ":" in name:
+        prefix_part = name.split(":", 1)[0].strip()
+        if prefix_part.casefold() in plugin_prefixes_folded:
+            errors.append(f"{md}: 專案 Skill 名稱 {name!r} 不可冒用已安裝外掛前綴 {prefix_part!r}，已略過")
+            return None
+    desc = meta.get("description", "")
+    if not desc:
+        errors.append(f"{md}: frontmatter 缺少 description，已略過")
+        return None
+    platforms: list[str] = []
+    for raw in frontmatter_list(meta.get("platforms", "")):
+        known = PLATFORM_ALIASES.get(raw.lower())
+        if known is None:
+            errors.append(f"{md}: frontmatter platforms 有無法辨識的值 {raw!r}"
+                          "（可用 windows、macos、linux、posix）")
+            known = (f"unknown:{raw}",)
+        platforms += [x for x in known if x not in platforms]
+    tools = frontmatter_list(meta.get("requires-tools") or meta.get("requires_tools", ""))
+    return Skill(name, desc, md, source, existing.get(name), tuple(platforms), tuple(tools))
+
+
 def discover_skills(workdir: Path, home: Path | None = None, extra: Iterable[Path] = (),
                     *, trusted: bool = True, include_bundled: bool | None = None,
                     plugin_paths: Iterable[Path | str] = (),
@@ -376,66 +447,22 @@ def discover_skills(workdir: Path, home: Path | None = None, extra: Iterable[Pat
     plugin_prefixes_folded = {p.prefix.casefold() for p in discovery.packs} if discovery is not None else set()
 
     if not trusted:
-        personal_home = Path(home) if home is not None else user_home()
-        personal_roots: set[str] = set()
-        personal_candidates = [penna_home(home) / "skills"]
-        if personal_home is not None:
-            personal_candidates.extend(personal_home / dotdir / "skills" for dotdir, _, _ in EXTERNAL_SKILL_FAMILIES)
-        for pdir in personal_candidates:
-            resolved_p = safe_resolve(pdir)
-            personal_roots.add(os.path.normcase(str(resolved_p if resolved_p is not None else pdir)))
-        seen_skipped: set[str] = set()
-        for sr in project_scan_roots(workdir, home=home):
-            cand_dirs = [project_dir(sr) / "skills", *(sr / dotdir / "skills" for dotdir, _, _ in EXTERNAL_SKILL_FAMILIES)]
-            for folder in cand_dirs:
-                resolved_f = safe_resolve(folder)
-                key = os.path.normcase(str(resolved_f if resolved_f is not None else folder))
-                if key in personal_roots or key in seen_skipped:
-                    continue
-                seen_skipped.add(key)
-                if skipped := skill_files(folder):
-                    errors.append(
-                        f"{folder}: 專案尚未受信任，{len(skipped)} 個專案 Skill 已略過"
-                        "（信任這個資料夾後才會載入，見 /trust）"
-                    )
+        _warn_untrusted_project_skills(workdir, home, errors)
 
     for d, source in skill_roots(workdir, home, extra, trusted=trusted, include_bundled=include_bundled):
         is_project_source = source.endswith("_project") or source == "project"
         for md in skill_files(d):
-            try:
-                meta = parse_simple_frontmatter(md.read_text(encoding="utf-8-sig", errors="replace"))
-            except OSError as e:
-                errors.append(f"{md}: {e}")
-                continue
-            rel_parts = md.relative_to(d).parts[:-1]
-            leaf_name = (meta.get("name") or md.parent.name).strip()
-            if len(rel_parts) >= 2:
-                group = rel_parts[0]
-                if is_project_source and group.casefold() in plugin_prefixes_folded:
-                    errors.append(f"{md}: 專案巢狀 Skill 前綴 {group!r} 與已安裝外掛衝突，已略過")
-                    continue
-                name = f"{group}:{leaf_name}" if ":" not in leaf_name else leaf_name
-            else:
-                name = leaf_name
-            if is_project_source and ":" in name:
-                prefix_part = name.split(":", 1)[0].strip()
-                if prefix_part.casefold() in plugin_prefixes_folded:
-                    errors.append(f"{md}: 專案 Skill 名稱 {name!r} 不可冒用已安裝外掛前綴 {prefix_part!r}，已略過")
-                    continue
-            desc = meta.get("description", "")
-            if not desc:
-                errors.append(f"{md}: frontmatter 缺少 description，已略過")
-                continue
-            platforms: list[str] = []
-            for raw in frontmatter_list(meta.get("platforms", "")):
-                known = PLATFORM_ALIASES.get(raw.lower())
-                if known is None:
-                    errors.append(f"{md}: frontmatter platforms 有無法辨識的值 {raw!r}"
-                                  "（可用 windows、macos、linux、posix）")
-                    known = (f"unknown:{raw}",)
-                platforms += [x for x in known if x not in platforms]
-            tools = frontmatter_list(meta.get("requires-tools") or meta.get("requires_tools", ""))
-            skills[name] = Skill(name, desc, md, source, skills.get(name), tuple(platforms), tuple(tools))
+            skill = _load_skill_from_md(
+                md,
+                d,
+                source,
+                is_project_source=is_project_source,
+                plugin_prefixes_folded=plugin_prefixes_folded,
+                existing=skills,
+                errors=errors,
+            )
+            if skill is not None:
+                skills[skill.name] = skill
     if include_plugins and discovery is not None:
         for asset in discovery.skills.values():
             if asset.qualified_name not in skills:

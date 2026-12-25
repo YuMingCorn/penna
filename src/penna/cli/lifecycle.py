@@ -10,7 +10,7 @@ import threading
 from collections.abc import Callable
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 from penna.cli.term import flush_stdio, restore_windows_console
 
@@ -90,7 +90,7 @@ async def drain_default_executor(loop: asyncio.AbstractEventLoop, timeout_s: flo
                     try:
                         loop.call_soon_threadsafe(_set_done)
                     except RuntimeError:
-                        return
+                        pass
 
         thread = threading.Thread(target=_do_shutdown, daemon=True)
         thread.start()
@@ -240,14 +240,126 @@ class ShutdownState:
         self.normal_end_task: Any = None
 
 
+class _TeardownOutProto(Protocol):
+    def handle(self, event: object) -> object: ...
+
+
+class _TeardownAppProto(Protocol):
+    async def drain_background_tasks(self) -> object: ...
+
+
+class _TeardownTraceProto(Protocol):
+    def record_error(self, exc: BaseException, *, component: str, operation: str, fatal: bool) -> object: ...
+
+
+class _TeardownScreenProto(Protocol):
+    def restore_terminal_now(self, *, replay: bool) -> object: ...
+    def close(self) -> object: ...
+
+
+async def _run_normal_end_session(
+    state: ShutdownState,
+    agent: Agent,
+    out: _TeardownOutProto,
+    app: _TeardownAppProto | None,
+    trace: _TeardownTraceProto | None,
+) -> None:
+    import asyncio
+
+    async def _run_end_session() -> None:
+        try:
+            async with asyncio.timeout(NORMAL_END_SESSION_TIMEOUT_S):
+                if app is not None:
+                    await app.drain_background_tasks()
+                for ran in await agent.end_session("exit"):
+                    out.handle(ran)
+        except TimeoutError:
+            pass
+        except Exception as exc:
+            if trace is not None:
+                trace.record_error(exc, component="cli", operation="end_session", fatal=False)
+
+    state.normal_end_task = asyncio.create_task(_run_end_session())
+    try:
+        await state.normal_end_task
+    except asyncio.CancelledError:
+        state.mode = ShutdownMode.FORCED_CTRL_C
+        state.exit_code = 130
+        if not state.normal_end_task.done():
+            state.normal_end_task.cancel()
+        try:
+            async with asyncio.timeout(0.1):
+                await asyncio.gather(state.normal_end_task, return_exceptions=True)
+        except TimeoutError:
+            pass
+    finally:
+        state.normal_end_task = None
+
+
+def _stop_running_background_work(console: Console, agent: Agent, *, print_mode: bool) -> None:
+    from rich.text import Text
+
+    running_subs = [r for r in agent.services.background_tasks.list_records() if not r.done]
+    running_jobs = [j for j in agent.services.jobs.jobs.values() if not j.done]
+    stopped_labels: list[str] = []
+    for rec in running_subs:
+        agent.services.background_tasks.kill(rec.id)
+        stopped_labels.append(f"{rec.id} ({rec.agent_name or rec.name})")
+    for job in running_jobs:
+        job.notify = False
+        job.tree.kill()
+        stopped_labels.append(f"{job.id} ({job.command[:40]})")
+    if stopped_labels and not print_mode:
+        console.print(
+            Text(f"· 已中止 {len(stopped_labels)} 個背景工作：{'、'.join(stopped_labels)}", style="dim"),
+            soft_wrap=True,
+        )
+
+
+def _cancel_pending_tasks(app: object, consolidation_task: object) -> None:
+    if app is not None:
+        raw_bg = getattr(app, "_bg_tasks", ())
+        for bg_task in list(raw_bg) if isinstance(raw_bg, (list, tuple, set)) else ():
+            if hasattr(bg_task, "done") and hasattr(bg_task, "cancel") and not bg_task.done():
+                bg_task.cancel()
+    if (
+        consolidation_task is not None
+        and hasattr(consolidation_task, "done")
+        and hasattr(consolidation_task, "cancel")
+        and not consolidation_task.done()
+    ):
+        consolidation_task.cancel()
+
+
+async def _finalize_teardown_ui(
+    state: ShutdownState,
+    screen: _TeardownScreenProto | None,
+    loop: asyncio.AbstractEventLoop,
+    unsub_ui_listeners: list[Callable[[], None]],
+) -> None:
+    for unsub in unsub_ui_listeners:
+        try:
+            unsub()
+        except Exception:  # noqa: BLE001 - continue teardown if unsubscribe fails
+            logger.debug("UI listener unsubscribe failed", exc_info=True)
+    if screen is not None:
+        if state.mode is ShutdownMode.FORCED_CTRL_C:
+            screen.restore_terminal_now(replay=True)
+        screen.close()
+    if state.mode is ShutdownMode.FORCED_CTRL_C and screen is None:
+        restore_windows_console()
+        flush_stdio()
+        await drain_default_executor(loop, timeout_s=0.1)
+        if has_blocking_non_daemon_threads():
+            hard_exit(130)
+
+
 async def teardown_session(
     state: ShutdownState, console: Console, agent: Agent, out: Any, app: Any, router: Any, screen: Any,
     interrupter: RequestInterrupter, loop: Any, trace: Any, consolidation_task: Any,
     unsub_ui_listeners: list[Callable[[], None]], *,
     print_mode: bool, interactive_tty: bool, startup_notices: Any | None,
 ) -> None:
-    import asyncio
-
     from rich.text import Text
 
     state.in_shutdown = True
@@ -261,34 +373,7 @@ async def teardown_session(
         elif interactive_tty:
             console.print(Text(f"· {SHUTDOWN_NOTICE}", style="dim"))
     if state.mode is ShutdownMode.NORMAL:
-        async def _run_end_session() -> None:
-            try:
-                async with asyncio.timeout(NORMAL_END_SESSION_TIMEOUT_S):
-                    if app is not None:
-                        await app.drain_background_tasks()
-                    for ran in await agent.end_session("exit"):
-                        out.handle(ran)
-            except TimeoutError:
-                pass
-            except Exception as exc:
-                if trace is not None:
-                    trace.record_error(exc, component="cli", operation="end_session", fatal=False)
-
-        state.normal_end_task = asyncio.create_task(_run_end_session())
-        try:
-            await state.normal_end_task
-        except asyncio.CancelledError:
-            state.mode = ShutdownMode.FORCED_CTRL_C
-            state.exit_code = 130
-            if not state.normal_end_task.done():
-                state.normal_end_task.cancel()
-            try:
-                async with asyncio.timeout(0.1):
-                    await asyncio.gather(state.normal_end_task, return_exceptions=True)
-            except TimeoutError:
-                pass
-        finally:
-            state.normal_end_task = None
+        await _run_normal_end_session(state, agent, out, app, trace)
     try:
         forced = state.mode is ShutdownMode.FORCED_CTRL_C
         if trace is not None:
@@ -296,32 +381,13 @@ async def teardown_session(
             trace.sample_resources(active_children=agent.services.jobs.live_count(),
                                    active_tasks=agent.services.background_tasks.live_count(), phase="shutdown")
         if forced or not print_mode:
-            running_subs = [r for r in agent.services.background_tasks.list_records() if not r.done]
-            running_jobs = [j for j in agent.services.jobs.jobs.values() if not j.done]
-            stopped_labels: list[str] = []
-            for r in running_subs:
-                agent.services.background_tasks.kill(r.id)
-                stopped_labels.append(f"{r.id} ({r.agent_name or r.name})")
-            for j in running_jobs:
-                j.notify = False
-                j.tree.kill()
-                stopped_labels.append(f"{j.id} ({j.command[:40]})")
-            if stopped_labels and not print_mode:
-                console.print(
-                    Text(f"· 已中止 {len(stopped_labels)} 個背景工作：{'、'.join(stopped_labels)}", style="dim"),
-                    soft_wrap=True,
-                )
+            _stop_running_background_work(console, agent, print_mode=print_mode)
         interrupter.release()
         agent.services.permission_queue.set_handler(None)
         agent.services.set_background_event_sink(None)
         close_router(router)
         agent.discard_sidecar("shutdown")   # 還在背景跑的摘要請求隨程式結束取消
-        if app is not None:
-            for bg_task in list(getattr(app, "_bg_tasks", ())):
-                if not bg_task.done():
-                    bg_task.cancel()
-        if consolidation_task is not None and not consolidation_task.done():
-            consolidation_task.cancel()
+        _cancel_pending_tasks(app, consolidation_task)
         closer_timeout = FORCED_ACLOSE_TIMEOUT_S if forced else NORMAL_ACLOSE_TIMEOUT_S
         try:
             await call_aclose(agent.services, closer_timeout_s=closer_timeout)
@@ -338,18 +404,4 @@ async def teardown_session(
             trace.lifecycle("shutdown_complete", status="error" if state.exit_code else "ok", exit_code=state.exit_code)
             trace.close()
     finally:
-        for unsub in unsub_ui_listeners:
-            try:
-                unsub()
-            except Exception:  # noqa: BLE001 - continue teardown if unsubscribe fails
-                logger.debug("UI listener unsubscribe failed", exc_info=True)
-        if screen is not None:
-            if state.mode is ShutdownMode.FORCED_CTRL_C:
-                screen.restore_terminal_now(replay=True)
-            screen.close()
-        if state.mode is ShutdownMode.FORCED_CTRL_C and screen is None:
-            restore_windows_console()
-            flush_stdio()
-            await drain_default_executor(loop, timeout_s=0.1)
-            if has_blocking_non_daemon_threads():
-                hard_exit(130)
+        await _finalize_teardown_ui(state, screen, loop, unsub_ui_listeners)

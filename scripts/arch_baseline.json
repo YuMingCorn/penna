@@ -1,15 +1,7 @@
 {
   "schema_version": 1,
   "complexity_cap": 40,
-  "complexity_cc": {
-    "cli/keymap.py::kitty_key": 44,
-    "cli/lifecycle.py::teardown_session": 43,
-    "context/memory/extract.py::MemoryExtractor.extract": 42,
-    "context/plugins/loader.py::_load_pack_skills": 42,
-    "context/project.py::discover_skills": 41,
-    "model/pool.py::ModelPool._stream_chain": 51,
-    "permission/engine.py::PermissionEngine.suggest_rules": 41
-  },
+  "complexity_cc": {},
   "waivers": [],
   "deferred_imports": {
     "cli/__init__.py": 6,
@@ -109,7 +101,7 @@
     "cli/completion.py": 1,
     "cli/input_layer.py": 26,
     "cli/interactive.py": 96,
-    "cli/keymap.py": 59,
+    "cli/keymap.py": 58,
     "cli/lifecycle.py": 15,
     "cli/panels/activity.py": 7,
     "cli/panels/agent.py": 6,

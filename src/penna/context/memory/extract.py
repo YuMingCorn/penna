@@ -1076,6 +1076,111 @@ class MemoryExtractor:
         self._last_boundary = boundary
         self._last_skipped_reason = skipped_reason
 
+    def _precheck_extract(
+        self,
+        messages: Sequence[dict[str, Any]],
+        stores: Sequence[FileMemoryStore],
+        pool: ModelPool | None,
+        boundary: ExtractionBoundary,
+        model_override: object | None,
+    ) -> tuple[FileMemoryStore | None, str]:
+        total = len(messages)
+        if not self.enabled:
+            return None, "disabled"
+        project_store = next((s for s in stores if s.scope == "project"), None)
+        if project_store is None:
+            return None, "no_project_store"
+        if not is_safe_memory_root(project_store):
+            return None, "unsafe_memory_root"
+        if total < self.watermark:
+            self._generation += 1
+            self.watermark = 0
+        if not self.should_extract(messages, boundary):
+            return None, "below_watermark"
+        if model_override is None and (pool is None or not pool.is_configured):
+            return None, "no_model"
+        return project_store, ""
+
+    def _register_extract_activity(self, model: object, boundary: ExtractionBoundary) -> str:
+        act_reg = self.activity_registry
+        if act_reg is None or not hasattr(act_reg, "register_activity"):
+            return ""
+        act_id = f"memory-{next(_MEMORY_ACTIVITY_IDS)}"
+        cur_task = asyncio.current_task()
+        in_flight = self._in_flight
+
+        def _cancel_memory(t: asyncio.Task[object] | None = in_flight or cur_task) -> None:
+            if t is not None and not t.done():
+                t.cancel()
+
+        act_reg.register_activity(
+            act_id,
+            kind="memory",
+            model=str(getattr(model, "name", "") or ""),
+            summary=f"記憶萃取 ({boundary})",
+            cancel_fn=_cancel_memory,
+        )
+        return act_id
+
+    @staticmethod
+    def _finish_extract_activity(act_reg: object, act_id: str, *, status: str, summary: str) -> None:
+        if act_reg is not None and act_id and hasattr(act_reg, "finish_activity"):
+            act_reg.finish_activity(act_id, status=status, summary=summary)
+
+    def _slice_skip_reason(
+        self,
+        transcript_slice: Sequence[dict[str, object]],
+        project_store: FileMemoryStore,
+        *,
+        workdir: Path | None,
+    ) -> str:
+        if self.skip_external_taint and has_external_context_taint(transcript_slice):
+            return "external_context_tainted"
+        if _lead_wrote_memory(transcript_slice, project_store, workdir=workdir):
+            return "lead_wrote_memory"
+        return ""
+
+    @staticmethod
+    async def _apply_extraction_candidates(
+        model: object,
+        project_store: FileMemoryStore,
+        candidates: Sequence[MemoryCandidate],
+        pre_hashes: dict[str, str],
+        existing_texts: dict[str, str],
+        timeout_s: float,
+    ) -> tuple[list[MemoryCandidate], list[str], list[str]]:
+        written_cands: list[MemoryCandidate] = []
+        conflicts: list[str] = []
+        unsafe: list[str] = []
+        for cand in candidates:
+            key = cand.filename.lower()
+            if key in pre_hashes:
+                expected: str | None = pre_hashes[key]
+                cand = await _merge_with_existing(
+                    model, existing_texts.get(key, ""), cand, timeout_s=timeout_s
+                )
+            else:
+                expected = None
+            status = await asyncio.to_thread(
+                _write_candidate_sync,
+                project_store,
+                cand.filename,
+                format_topic_markdown(cand),
+                expected=expected,
+                reject_existing=(expected is None),
+            )
+            if status == "written":
+                written_cands.append(cand)
+            elif status == "conflict":
+                conflicts.append(cand.filename)
+            elif status == "unsafe":
+                unsafe.append(cand.filename)
+        return written_cands, conflicts, unsafe
+
+    def _advance_watermark_if_current(self, gen_before: int, end: int) -> None:
+        if self._generation == gen_before:
+            self.watermark = max(self.watermark, end)
+
     async def extract(
         self,
         *,
@@ -1088,26 +1193,10 @@ class MemoryExtractor:
         workdir: Path | None = None,
     ) -> ExtractionResult:
         """Run one deterministic project-only extraction pass with zero tools and read-before-merge writes."""
-        total = len(messages)
-        if not self.enabled:
-            self._record_outcome(boundary, "disabled")
-            return ExtractionResult(boundary, self.watermark, self.watermark, skipped_reason="disabled")
-        project_store = next((s for s in stores if s.scope == "project"), None)
-        if project_store is None:
-            self._record_outcome(boundary, "no_project_store")
-            return ExtractionResult(boundary, self.watermark, self.watermark, skipped_reason="no_project_store")
-        if not is_safe_memory_root(project_store):
-            self._record_outcome(boundary, "unsafe_memory_root")
-            return ExtractionResult(boundary, self.watermark, self.watermark, skipped_reason="unsafe_memory_root")
-        if total < self.watermark:
-            self._generation += 1
-            self.watermark = 0
-        if not self.should_extract(messages, boundary):
-            self._record_outcome(boundary, "below_watermark")
-            return ExtractionResult(boundary, self.watermark, self.watermark, skipped_reason="below_watermark")
-        if model_override is None and (pool is None or not pool.is_configured):
-            self._record_outcome(boundary, "no_model")
-            return ExtractionResult(boundary, self.watermark, self.watermark, skipped_reason="no_model")
+        project_store, pre_err = self._precheck_extract(messages, stores, pool, boundary, model_override)
+        if pre_err or project_store is None:
+            self._record_outcome(boundary, pre_err)
+            return ExtractionResult(boundary, self.watermark, self.watermark, skipped_reason=pre_err)
 
         async with self._lock:
             if len(messages) < self.watermark:
@@ -1120,24 +1209,17 @@ class MemoryExtractor:
                 self._record_outcome(boundary, "below_watermark")
                 return ExtractionResult(boundary, start, start, skipped_reason="below_watermark")
             transcript_slice = list(messages[start:end])
-            if self.skip_external_taint and has_external_context_taint(transcript_slice):
-                if self._generation == gen_before:
-                    self.watermark = max(self.watermark, end)
-                self._record_outcome(boundary, "external_context_tainted")
-                return ExtractionResult(boundary, start, self.watermark, skipped_reason="external_context_tainted")
-            if _lead_wrote_memory(transcript_slice, project_store, workdir=workdir):
-                if self._generation == gen_before:
-                    self.watermark = max(self.watermark, end)
-                self._record_outcome(boundary, "lead_wrote_memory")
-                return ExtractionResult(boundary, start, self.watermark, skipped_reason="lead_wrote_memory")
+            skip_reason = self._slice_skip_reason(transcript_slice, project_store, workdir=workdir)
+            if skip_reason:
+                self._advance_watermark_if_current(gen_before, end)
+                self._record_outcome(boundary, skip_reason)
+                return ExtractionResult(boundary, start, self.watermark, skipped_reason=skip_reason)
 
-            # Always scan current project store via shared depth-3 iterator so headers and pre_hashes stay accurate.
             fresh_headers = (await asyncio.to_thread(project_store.headers)) or list(existing_headers)
             prompt_messages = build_extraction_messages(transcript_slice, fresh_headers)
             if not any(m.get("role") == "user" and "<transcript>\n\n</transcript>" not in str(m.get("content", ""))
                        for m in prompt_messages):
-                if self._generation == gen_before:
-                    self.watermark = max(self.watermark, end)
+                self._advance_watermark_if_current(gen_before, end)
                 self._record_outcome(boundary, "empty_transcript")
                 return ExtractionResult(boundary, start, self.watermark, skipped_reason="empty_transcript")
 
@@ -1152,30 +1234,11 @@ class MemoryExtractor:
                 self._record_outcome(boundary, acq_err)
                 return ExtractionResult(boundary, start, start, skipped_reason=acq_err)
 
-            # Snapshot existing project topic SHA-256 digests and bodies BEFORE the async LLM call
-            # so concurrent external edits are caught as conflicts and updates merge instead of clobbering.
             pre_hashes, existing_texts = await asyncio.to_thread(_snapshot_topic_files, project_store)
-
             timeout_s = self._effective_timeout_s(model)
             shared = _shared_with_lead(pool, reservation)
             act_reg = self.activity_registry
-            act_id = ""
-            if act_reg is not None and hasattr(act_reg, "register_activity"):
-                act_id = f"memory-{next(_MEMORY_ACTIVITY_IDS)}"
-                cur_task = asyncio.current_task()
-                in_flight = self._in_flight
-
-                def _cancel_memory(t: asyncio.Task[Any] | None = in_flight or cur_task) -> None:
-                    if t is not None and not t.done():
-                        t.cancel()
-
-                act_reg.register_activity(
-                    act_id,
-                    kind="memory",
-                    model=str(getattr(model, "name", "") or ""),
-                    summary=f"記憶萃取 ({boundary})",
-                    cancel_fn=_cancel_memory,
-                )
+            act_id = self._register_extract_activity(model, boundary)
 
             async def _run_llm() -> tuple[str | None, list[MemoryCandidate], list[str], list[str], list[str]]:
                 try:
@@ -1188,34 +1251,10 @@ class MemoryExtractor:
                     raise
                 except Exception:  # noqa: BLE001
                     return "model_error", [], [], [], []
-
                 candidates, non_project = _parse_extraction_ops_detailed(reply)
-                written_cands: list[MemoryCandidate] = []
-                conflicts: list[str] = []
-                unsafe: list[str] = []
-                for cand in candidates:
-                    key = cand.filename.lower()
-                    if key in pre_hashes:
-                        expected: str | None = pre_hashes[key]
-                        cand = await _merge_with_existing(
-                            model, existing_texts.get(key, ""), cand, timeout_s=timeout_s
-                        )
-                    else:
-                        expected = None
-                    status = await asyncio.to_thread(
-                        _write_candidate_sync,
-                        project_store,
-                        cand.filename,
-                        format_topic_markdown(cand),
-                        expected=expected,
-                        reject_existing=(expected is None),
-                    )
-                    if status == "written":
-                        written_cands.append(cand)
-                    elif status == "conflict":
-                        conflicts.append(cand.filename)
-                    elif status == "unsafe":
-                        unsafe.append(cand.filename)
+                written_cands, conflicts, unsafe = await self._apply_extraction_candidates(
+                    model, project_store, candidates, pre_hashes, existing_texts, timeout_s
+                )
                 return None, written_cands, conflicts, unsafe, non_project
 
             try:
@@ -1225,26 +1264,20 @@ class MemoryExtractor:
                 else:
                     err_reason, written_cands, conflicts, unsafe, non_project = await _run_llm()
             except asyncio.CancelledError:
-                if act_reg is not None and act_id:
-                    act_reg.finish_activity(act_id, status="stopped", summary="已取消")
+                self._finish_extract_activity(act_reg, act_id, status="stopped", summary="已取消")
                 raise
             finally:
                 if reservation is not None:
                     reservation.release()
 
             if err_reason is not None:
-                if act_reg is not None and act_id:
-                    act_reg.finish_activity(act_id, status="failed", summary=err_reason)
+                self._finish_extract_activity(act_reg, act_id, status="failed", summary=err_reason)
                 self._record_outcome(boundary, err_reason)
                 return ExtractionResult(boundary, start, start, skipped_reason=err_reason)
 
-            if act_reg is not None and act_id:
-                done_summary = f"已更新 {len(written_cands)} 則記憶" if written_cands else "無新增記憶"
-                act_reg.finish_activity(act_id, status="done", summary=done_summary)
-
-            if self._generation == gen_before:
-                self.watermark = max(self.watermark, end)
-            watermark_after = self.watermark
+            done_summary = f"已更新 {len(written_cands)} 則記憶" if written_cands else "無新增記憶"
+            self._finish_extract_activity(act_reg, act_id, status="done", summary=done_summary)
+            self._advance_watermark_if_current(gen_before, end)
             notice = _format_rich_notice(written_cands)
             if notice:
                 self._notices.append(notice)
@@ -1252,7 +1285,7 @@ class MemoryExtractor:
             return ExtractionResult(
                 boundary=boundary,
                 watermark_before=start,
-                watermark_after=watermark_after,
+                watermark_after=self.watermark,
                 written_project=tuple(c.filename for c in written_cands),
                 skipped_conflicts=tuple(conflicts),
                 skipped_unsafe=tuple(unsafe),

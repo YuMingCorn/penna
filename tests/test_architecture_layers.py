@@ -338,15 +338,7 @@ def test_no_module_level_runtime_cycles():
 _COMPLEXITY_CAP = 40
 # Frozen S8 ratchet ceiling (exclusive McCabe CC) for legacy functions > _COMPLEXITY_CAP.
 # Shrink or delete entries as functions are refactored; never raise a ceiling or add new entries.
-_LEGACY_COMPLEXITY_RATCHET: dict[str, int] = {
-    "cli/keymap.py::kitty_key": 44,
-    "cli/lifecycle.py::teardown_session": 43,
-    "context/memory/extract.py::MemoryExtractor.extract": 45,
-    "context/plugins/loader.py::_load_pack_skills": 42,
-    "context/project.py::discover_skills": 41,
-    "model/pool.py::ModelPool._stream_chain": 54,
-    "permission/engine.py::PermissionEngine.suggest_rules": 44,
-}
+_LEGACY_COMPLEXITY_RATCHET: dict[str, int] = {}
 
 # Expiring S8 waiver registry. Every temporary exception requires:
 # {"rule": str, "target": str, "owner": str, "reason": str, "expires_at": "YYYY-MM-DD", ...}
