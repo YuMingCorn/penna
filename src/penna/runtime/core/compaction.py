@@ -240,15 +240,18 @@ def _session_path_str(agent: Agent) -> str:
 
 def _record_sources(agent: Agent) -> str:
     session, workdir = agent.scope.session, agent.scope.workdir
-    parts = []
+    parts: list[str] = []
     if session.persist:
-        parts.append(f"the conversation file {_workdir_relative_path(Path(session.path), workdir)}")
+        parts.append(
+            "Use ToolSearch to load ReadSessionArchive when you need to inspect or search "
+            "original pre-compaction conversation turns."
+        )
     if session.trace is not None:
-        parts.append(f"the trace directory {_workdir_relative_path(Path(session.trace.root), workdir)} "
-                     "(full tool outputs and model requests)")
-    if not parts:
-        return ""
-    return f"The full original record is in {' and '.join(parts)}; read it with Read if you need an exact detail."
+        parts.append(
+            f"Full tool outputs and model requests are in the trace directory "
+            f"{_workdir_relative_path(Path(session.trace.root), workdir)}."
+        )
+    return " ".join(parts)
 
 
 def _contains_text(messages: list[dict[str, Any]], text: str) -> bool:
