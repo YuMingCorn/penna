@@ -24,12 +24,12 @@ from penna.context.plugins.models import (
     PluginScope,
     PluginSkillAsset,
     PluginSource,
-    is_link,
     resolve_contained,
     valid_plugin_item_name,
     valid_plugin_prefix,
     valid_plugin_qualified_name,
 )
+from penna.utils.path_safety import is_link
 
 _PAREN_RX = re.compile(r"\([^)]*\)")
 

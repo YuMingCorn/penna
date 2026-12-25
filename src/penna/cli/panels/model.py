@@ -865,9 +865,6 @@ class NodeForm:
             [SCOPE_ROW] if self.scope else []
         )
 
-    def _submit_label(self) -> str:
-        return SAVE
-
     def rows(self) -> list[tuple[str, str]]:
         return [("param", k) for k in self._keys()]
 

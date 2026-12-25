@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 import re
 import shutil
-import stat
 import sys
 import time
 from dataclasses import dataclass, field
@@ -14,7 +13,7 @@ from typing import Any, Literal
 
 from penna.config.primitives import penna_home
 from penna.context.frontmatter import AGENT_FOREIGN_KNOWN_FIELDS
-from penna.utils.path_safety import clear_readonly
+from penna.utils.path_safety import clear_readonly, is_link
 
 PluginSource = Literal["penna_plugins", "project_plugins", "plugin_paths", "claude_installed"]
 PluginScope = Literal["user", "project"]
@@ -159,18 +158,6 @@ def effective_user_home(home: Path | None = None) -> Path | None:
         return Path.home()
     except (RuntimeError, KeyError, OSError):
         return None
-
-
-def is_link(path: Path) -> bool:
-    """Detect symlink or Windows NTFS junction without following it."""
-    try:
-        st = os.lstat(path)
-    except OSError:
-        return False
-    if stat.S_ISLNK(st.st_mode):
-        return True
-    tag = getattr(st, "st_reparse_tag", 0)
-    return bool(tag) and tag == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", None)
 
 
 def resolve_contained(pack_root: Path, candidate: Path) -> Path | None:

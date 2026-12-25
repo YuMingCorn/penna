@@ -244,7 +244,8 @@ def _rejected_param(body: dict[str, Any], message: str) -> str | None:
 _LINE_END = re.compile(r"\r\n|\r|\n")
 
 
-async def _protocol_lines(resp: httpx.Response) -> AsyncIterator[str]:
+async def iter_response_lines(resp: httpx.Response) -> AsyncIterator[str]:
+    """Split a streamed HTTP response into lines across CRLF, CR, and LF boundaries."""
     buffer = ""
     async for text in resp.aiter_text():
         buffer += text
@@ -270,7 +271,7 @@ async def _sse_chunks(
 ) -> AsyncIterator[dict[str, Any]]:
     timeout = float_constant("MODEL_REQUEST_TIMEOUT_S") if idle_timeout_s is None else float(idle_timeout_s)
     enforce_idle = math.isfinite(timeout) and timeout > 0
-    lines = _protocol_lines(resp).__aiter__()
+    lines = iter_response_lines(resp).__aiter__()
     if not enforce_idle:
         async for line in lines:
             if not line.startswith("data:"):

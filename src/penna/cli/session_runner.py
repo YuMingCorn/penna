@@ -94,17 +94,6 @@ class _RouterProto(Protocol):
     has_waiters: bool
 
 
-class _SlotListenerPoolProto(Protocol):
-    def add_slot_listener(self, cb: Callable[[], None]) -> object: ...
-
-
-class _ProbeableModelProto(Protocol):
-    name: str
-
-    def resolve_name(self) -> Awaitable[str]: ...
-    def probe_context_window(self) -> Awaitable[object]: ...
-
-
 _SetupUiResult = tuple[Callable[[], None], Callable[[], None], Callable[[], None]]
 
 
@@ -340,6 +329,8 @@ def compose_print_prompt(cli_prompt: str, stdin_text: str) -> str:
 
 
 def _win32_pipe_has_data(fd: int, wait_s: float) -> bool:
+    if sys.platform != "win32":
+        return True
     import ctypes
     import msvcrt
 

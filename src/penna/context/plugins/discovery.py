@@ -21,8 +21,8 @@ from penna.context.plugins.models import (
     default_plugins_dir,
     effective_user_home,
     filter_plugin_paths_by_scope,
-    is_link,
 )
+from penna.utils.path_safety import is_link
 
 
 def _read_claude_enabled_plugins(claude_home: Path) -> tuple[dict[str, bool], list[PluginNotice]]:

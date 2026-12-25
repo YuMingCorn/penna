@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import stat
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -73,9 +74,19 @@ def rel_path(workdir: Path, p: Path) -> str:
         return p.as_posix()
 
 
-def clear_readonly(func: Callable[..., Any], path: str, exc: object) -> None:
-    import stat
+def is_link(path: Path) -> bool:
+    """Detect symlink or Windows NTFS junction without following it."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    tag = getattr(st, "st_reparse_tag", 0)
+    return bool(tag) and tag == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", None)
 
+
+def clear_readonly(func: Callable[..., Any], path: str, exc: object) -> None:
     if func not in (os.unlink, os.remove, os.rmdir):
         err = exc[1] if isinstance(exc, tuple) and len(exc) > 1 else exc
         if isinstance(err, BaseException):

@@ -10,10 +10,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 from penna.config.defaults import float_constant, int_constant
 from penna.config.primitives import ChildEnv
-from penna.utils.path_safety import (
-    rel_path,
-    resolve_path,
-)
+from penna.utils.path_safety import resolve_path
 
 if TYPE_CHECKING:
     from penna.runtime.agent.agent import Agent
@@ -192,10 +189,6 @@ class Tool:
             return resolve_path(workdir, str(args.get(self.path_arg) or "."))
         except (OSError, ValueError):
             return None
-
-
-_rel = rel_path
-_async = async_handler
 
 
 def truncate(text: str, limit: int | None = None) -> str:

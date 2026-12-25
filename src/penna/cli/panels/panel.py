@@ -281,18 +281,6 @@ class SettingsPanel:
         self.toolbar_focus = None
         self.closed = True
 
-    def _target_model_node(self) -> str | None:
-        if self._models is None or not self.models_snap.nodes:
-            return None
-        kind, value = self.current_model_row()
-        if kind == "node":
-            self._selected_node_name = value
-            return value
-        names = {n.name for n in self.models_snap.nodes}
-        if self._selected_node_name in names:
-            return self._selected_node_name
-        return self.models_snap.nodes[0].name
-
     def _has_toolbar(self) -> bool:
         if self.tab == "Models":
             return self._models is not None

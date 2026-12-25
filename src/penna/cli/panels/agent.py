@@ -353,29 +353,15 @@ class FooterHysteresis:
         done_fade_s: float = DONE_FADE_S,
         height_hold_s: float = HEIGHT_HOLD_S,
     ) -> None:
-        self._done_fade_s = max(0.0, float(done_fade_s))
+        del done_fade_s
         self._height_hold_s = max(0.0, float(height_hold_s))
         self.held_rows: int = 0
         self._shrink_due_at: float | None = None
-        self._done_seen_at: dict[str, float] = {}
-        self._faded: set[str] = set()
 
     def reset(self) -> None:
-        """立即清除保留高度與淡出計時（例如 /clear 時呼叫）。"""
+        """立即清除保留高度（例如 /clear 時呼叫）。"""
         self.held_rows = 0
         self._shrink_due_at = None
-        self._done_seen_at.clear()
-        self._faded.clear()
-
-    def _finished_at(self, row: Any, now: float) -> float:
-        fin = _row_finished_at(row)
-        if fin is not None:
-            return float(fin)
-        seen = self._done_seen_at.get(row.name)
-        if seen is None:
-            self._done_seen_at[row.name] = now
-            return now
-        return seen
 
     def visible_rows(
         self,

@@ -3,7 +3,6 @@ from __future__ import annotations
 import os
 import re
 import shutil
-import stat
 import subprocess
 import sys
 import tempfile
@@ -12,6 +11,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from penna.context.frontmatter import parse_simple_frontmatter
+from penna.utils.path_safety import clear_readonly as _clear_readonly
+from penna.utils.path_safety import is_link as _is_link
 
 _NAME_RX = re.compile(r"[\w][\w.-]*")
 _GITHUB_SHORTHAND_RX = re.compile(r"[\w.-]+/[\w.-]+")
@@ -114,21 +115,6 @@ def _clone(url: str, into: Path) -> None:
         raise SkillInstallError(f"git clone {url} 超過 300 秒") from None
     if proc.returncode != 0:
         raise SkillInstallError(f"git clone {url} 失敗：{(proc.stderr or proc.stdout).strip()}")
-
-
-def _is_link(path: Path) -> bool:
-    """symlink 或 Windows junction。Python 3.11 沒有 os.path.isjunction，改看 reparse tag。"""
-    try:
-        st = os.lstat(path)
-    except OSError:
-        return False
-    if stat.S_ISLNK(st.st_mode):
-        return True
-    tag = getattr(st, "st_reparse_tag", 0)
-    return bool(tag) and tag == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", None)
-
-
-from penna.utils.path_safety import clear_readonly as _clear_readonly
 
 
 def _remove(path: Path) -> None:

@@ -297,10 +297,6 @@ def _ripgrep_found(which: Callable[[str], str | None], path_env: str | None) -> 
     return bool(which("rg"))
 
 
-def _ripgrep_available(which: Callable[[str], str | None]) -> bool:
-    return _ripgrep_found(which, env_raw("PATH") if env_present("PATH") else None)
-
-
 def _resolve_rg_candidate(raw_file: str, workdir: Path, workdir_resolved: Path) -> Path:
     p = Path(raw_file)
     if p.is_absolute():
@@ -498,7 +494,7 @@ def grep_files(args: dict[str, Any], ctx: ToolContext) -> str:
     limit = None if raw_limit is not None and int(raw_limit) == 0 else max(1, min(int(raw_limit or int_constant("GLOB_MAX_MATCHES")), 2000))
     skip = max(0, int(args.get("offset") or 0))
     denied = denied_reads(ctx)
-    if _ripgrep_available(shutil.which) and denied is None:
+    if _ripgrep_found(shutil.which, env_raw("PATH") if env_present("PATH") else None) and denied is None:
         # --sort path：rg 預設並行、檔案順序每次不同；分頁（offset）要每次都是同一個順序
         cmd = ["rg", "--no-heading", "--with-filename", "--line-number", "--color=never", "--path-separator", "/",
                "--sort", "path"]

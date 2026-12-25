@@ -32,6 +32,9 @@ from penna.model.client import (
     emit_retry_status,
     repair_tool_json,
 )
+from penna.model.client import (
+    iter_response_lines as _lines,
+)
 from penna.model.providers.base import (
     ProviderModel,
     content_text,
@@ -59,7 +62,6 @@ _CACHEABLE = frozenset({"text", "image", "tool_use", "tool_result", "document"})
 _EPHEMERAL: dict[str, str] = {"type": "ephemeral"}
 _NO_RESULT = "[no result recorded for this tool call; it may have been interrupted]"
 _ID_CHARS = re.compile(r"[^A-Za-z0-9_-]")
-_LINE_END = re.compile(r"\r\n|\r|\n")
 _MODE_MARKER = "\n\nPermission mode: "   # system 文字以 \n\n 串接區塊；權限模式區塊永遠排在最後（agent.py、prompt.py）
 
 # 舊的思考區塊和現在的對話對不上（或簽章壞了）時，API 回的 400 內文；結尾那句的措辭會變，只比對固定的片語
@@ -378,21 +380,6 @@ def _tool_defs(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 # --- 串流解析 ----------------------------------------------------------------------------
-
-async def _lines(resp: httpx.Response) -> AsyncIterator[str]:
-    """把串流文字切成行：CRLF、CR、LF 都算換行；結尾的 CR 先留著，等下一塊確認是不是 CRLF。
-    （和 client.py 的同名工具做一樣的事；那個是 client 的私有函式，架構檢查不讓別的模組直接用。）"""
-    buffer = ""
-    async for text in resp.aiter_text():
-        buffer += text
-        if buffer.endswith("\r"):
-            continue
-        *done, buffer = _LINE_END.split(buffer)
-        for line in done:
-            yield line
-    if buffer:
-        for line in _LINE_END.split(buffer):
-            yield line
 
 
 def _int_fields(raw: Any) -> dict[str, int]:
