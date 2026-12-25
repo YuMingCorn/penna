@@ -586,9 +586,11 @@ class Session:
 
     def reload_from_disk(self) -> None:
         """Reload persisted records from disk under the active session lock so sequential --continue turns stay ordered."""
-        if not self.persist or not self.path.exists():
+        if not self.persist:
             return
-        self.flush(timeout=5.0)
+        self.flush_pending_disk()
+        if not self.path.exists():
+            return
         warnings: list[str] = []
         try:
             fresh = _replay_session(Session, self.path, warnings)
