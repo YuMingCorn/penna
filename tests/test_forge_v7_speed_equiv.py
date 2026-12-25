@@ -644,3 +644,106 @@ def test_s8_cold_start_no_heavy_imports() -> None:
         code = f"import sys, {mod}; bad = [x for x in {forbidden!r} if x in sys.modules]; assert not bad, bad"
         p = subprocess.run([sys.executable, "-c", code], cwd=str(REPO_ROOT), env=env, capture_output=True, text=True)
         assert p.returncode == 0, f"{mod} unexpectedly imported heavy module(s): {p.stderr}"
+
+
+def test_s8_model_pool_reexports_model_tiers() -> None:
+    from penna.model.pool import MODEL_TIERS, normalize_tier, parse_tier_hint
+
+    assert MODEL_TIERS == ("tier1", "tier2")
+    assert normalize_tier("fast") == "tier2"
+    assert parse_tier_hint("primary") == "tier1"
+
+
+def test_s2_writer_loop_isolates_failing_job_and_serialization_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _ExplodingStr:
+        def __str__(self) -> str:
+            raise RuntimeError("boom-serialize")
+
+    root = tmp_path / "trace_isolate"
+    root.mkdir()
+    tr = Trace(root)
+    real_put_sync = tr._put_sync
+
+    def _flaky_put(rel: str, text: str) -> bool:
+        if rel == "prompts/bad.txt":
+            raise RuntimeError("boom-put")
+        return real_put_sync(rel, text)
+
+    monkeypatch.setattr(tr, "_put_sync", _flaky_put)
+
+    async def _run() -> None:
+        tr.record("obs", agent="lead", idx=0)
+        tr._put_once("prompts/bad.txt", "bad")
+        tr._put_once("prompts/good.txt", "good")
+        tr.record("obs", agent="lead", idx=1)
+        tr.record("obs", agent="lead", idx=2, payload=_ExplodingStr())
+        tr.record("obs", agent="lead", idx=3)
+        assert tr.flush(timeout=10.0)
+        tr.close(timeout=5.0)
+
+    asyncio.run(_run())
+    assert "prompts/bad.txt" not in tr._files_known_to_exist
+    assert (root / "prompts" / "good.txt").read_text(encoding="utf-8") == "good"
+    rows = [json.loads(ln) for ln in (root / "events.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert [int(r["idx"]) for r in rows] == [0, 1, 3]
+    assert any("boom-put" in err for err in tr.write_errors)
+    assert any("boom-serialize" in err for err in tr.write_errors)
+
+
+def test_s7_session_open_calls_normalizes_ids_and_resyncs_mutations(tmp_path: Path) -> None:
+    from penna.context.session import Session, _unanswered
+
+    s = Session(tmp_path / "norm.jsonl", persist=False)
+    s._apply({"kind": "message", "message": {
+        "role": "assistant", "content": "",
+        "tool_calls": [
+            {"id": 101, "function": {"name": "Read", "arguments": "{}"}},
+            {"id": "102", "function": {"name": "Edit", "arguments": "{}"}},
+            {"id": 103, "function": {"name": "Bash", "arguments": "{}"}},
+        ],
+    }})
+    s._apply({"kind": "message", "message": {"role": "tool", "tool_call_id": 101, "content": "ok"}})
+    s._apply({"kind": "message", "message": {"role": "tool", "tool_call_id": 102, "content": "ok"}})
+    assert _unanswered(s.messages) == [("103", "Bash")]
+    s._apply({"kind": "turn_cancelled"})
+    assert s._cancelled == {"103"}
+
+    s._rebuild_open_calls()
+    s._apply({"kind": "turn_cancelled"})
+    assert s._cancelled == {"103"}
+
+    s.messages.append({
+        "role": "assistant", "content": "",
+        "tool_calls": [{"id": 104, "function": {"name": "Grep", "arguments": "{}"}}],
+    })
+    s._apply({"kind": "append_user_note", "text": "note"})
+    s._apply({"kind": "turn_cancelled"})
+    assert "104" in s._cancelled
+
+    s.messages.append({
+        "role": "assistant", "content": "",
+        "tool_calls": [{"id": 105, "function": {"name": "Glob", "arguments": "{}"}}],
+    })
+    s.clear_outputs([{"index": 1, "tool_call_id": "101", "content": "cleared"}])
+    s._apply({"kind": "turn_cancelled"})
+    assert "105" in s._cancelled
+
+    s.messages.append({
+        "role": "assistant", "content": "",
+        "tool_calls": [{"id": 106, "function": {"name": "Write", "arguments": "{}"}}],
+    })
+    s.replace([
+        {"role": "assistant", "content": "", "tool_calls": [{"id": 201, "function": {"name": "Read", "arguments": "{}"}}]},
+    ])
+    s._apply({"kind": "turn_cancelled"})
+    assert "106" not in s._cancelled
+    assert "201" in s._cancelled
+
+    s.rewind(0)
+    assert _unanswered(s.messages) == []
+    s._cancelled.clear()
+    s._apply({"kind": "turn_cancelled"})
+    assert s._cancelled == set()

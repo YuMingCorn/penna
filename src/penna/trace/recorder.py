@@ -93,9 +93,10 @@ logger = logging.getLogger(__name__)
 import time
 import weakref
 from collections import deque
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from contextvars import ContextVar
+from functools import partial
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -402,6 +403,37 @@ class Trace:
         self._writer_thread = t
         t.start()
 
+    def _try_step(self, step: Callable[[], None]) -> bool:
+        try:
+            step()
+            return True
+        except Exception as exc:  # noqa: BLE001 - isolate failing trace job from sibling jobs
+            self._fail(exc)
+            return False
+
+    def _run_put_job(self, job: _PutJob) -> None:
+        if job.only_if_missing and (self.root / job.rel).is_file():
+            return
+        if not self._put_sync(job.rel, job.text) and job.only_if_missing:
+            with self._pending_lock:
+                self._files_known_to_exist.pop(job.rel, None)
+
+    def _drain_batch(self, batch: list[_RecordJob | _PutJob]) -> None:
+        rec_batch: list[_RecordJob] = []
+        for job in batch:
+            if isinstance(job, _PutJob):
+                if rec_batch:
+                    pending_recs = rec_batch
+                    rec_batch = []
+                    self._try_step(partial(self._write_records_locked, pending_recs))
+                if not self._try_step(partial(self._run_put_job, job)) and job.only_if_missing:
+                    with self._pending_lock:
+                        self._files_known_to_exist.pop(job.rel, None)
+            else:
+                rec_batch.append(job)
+        if rec_batch:
+            self._try_step(partial(self._write_records_locked, rec_batch))
+
     def _writer_loop(self) -> None:
         while True:
             batch: list[_RecordJob | _PutJob] = []
@@ -414,23 +446,7 @@ class Trace:
                     batch.append(self._queue.popleft())
                 self._writing = True
             try:
-                rec_batch: list[_RecordJob] = []
-                for job in batch:
-                    if isinstance(job, _PutJob):
-                        if rec_batch:
-                            self._write_records_locked(rec_batch)
-                            rec_batch = []
-                        if job.only_if_missing and (self.root / job.rel).is_file():
-                            continue
-                        if not self._put_sync(job.rel, job.text) and job.only_if_missing:
-                            with self._pending_lock:
-                                self._files_known_to_exist.pop(job.rel, None)
-                    else:
-                        rec_batch.append(job)
-                if rec_batch:
-                    self._write_records_locked(rec_batch)
-            except Exception as exc:  # noqa: BLE001
-                self._fail(exc)
+                self._drain_batch(batch)
             finally:
                 with self._pending_cond:
                     self._writing = False
@@ -578,18 +594,25 @@ class Trace:
         lines: list[str] = []
         last_seq = ext_top
         for job in jobs:
-            seq = job.seq
-            fields = job.fields
-            if last_seq is not None and seq <= last_seq:
-                with self._pending_lock:
-                    self._seq = max(self._seq, last_seq) + 1
-                    seq = self._seq
-                if job.file_template:
-                    fields["file"] = job.file_template.format(seq=seq)
-                last_seq = seq
-            elif last_seq is not None:
-                last_seq = seq
-            lines.append(dumps_utf8_safe({"seq": seq, "ts": job.ts, "type": job.type_, **fields}, default=str))
+            def _encode_one(rec: _RecordJob = job) -> None:
+                nonlocal last_seq
+                seq = rec.seq
+                fields = rec.fields
+                if last_seq is not None and seq <= last_seq:
+                    with self._pending_lock:
+                        new_seq = max(self._seq, last_seq) + 1
+                        self._seq = new_seq
+                    seq = new_seq
+                    if rec.file_template:
+                        fields["file"] = rec.file_template.format(seq=seq)
+                line = dumps_utf8_safe({"seq": seq, "ts": rec.ts, "type": rec.type_, **fields}, default=str)
+                if last_seq is not None:
+                    last_seq = seq
+                lines.append(line)
+
+            self._try_step(_encode_one)
+        if not lines:
+            return
 
         payload = ("\n".join(lines) + "\n").encode("utf-8", errors="replace")
         try:

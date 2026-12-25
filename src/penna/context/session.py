@@ -9,7 +9,7 @@ import time
 import uuid
 import weakref
 from collections import deque
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import lru_cache
@@ -423,21 +423,39 @@ def _extract_user_text(message: dict[str, Any]) -> str:
     return re.sub(r"\n{3,}", "\n\n", text).strip()
 
 
+def _apply_open_call_msg(
+    msg: Mapping[str, object],
+    open_calls: list[tuple[str, str] | None],
+    by_id: dict[str, list[int]],
+) -> None:
+    role = msg.get("role")
+    if role == "assistant":
+        tcs = msg.get("tool_calls")
+        if isinstance(tcs, (list, tuple)):
+            for tc in tcs:
+                if not isinstance(tc, dict):
+                    continue
+                tc_id = str(tc["id"])
+                fn = tc.get("function")
+                name = str(fn.get("name") or "") if isinstance(fn, dict) else ""
+                idx = len(open_calls)
+                open_calls.append((tc_id, name))
+                stack = by_id.get(tc_id)
+                if stack is None:
+                    by_id[tc_id] = [idx]
+                else:
+                    stack.append(idx)
+    elif role == "tool" and "tool_call_id" in msg:
+        stack = by_id.get(str(msg["tool_call_id"]))
+        if stack:
+            open_calls[stack.pop()] = None
+
+
 def _unanswered(messages: list[dict[str, Any]]) -> list[tuple[str, str]]:
     open_calls: list[tuple[str, str] | None] = []
-    by_id: dict[object, list[int]] = {}
+    by_id: dict[str, list[int]] = {}
     for m in messages:
-        role = m.get("role")
-        if role == "assistant":
-            for tc in m.get("tool_calls") or []:
-                tc_id = tc["id"]
-                idx = len(open_calls)
-                open_calls.append((tc_id, str((tc.get("function") or {}).get("name") or "")))
-                by_id.setdefault(tc_id, []).append(idx)
-        elif role == "tool":
-            stack = by_id.get(m.get("tool_call_id"))
-            if stack:
-                open_calls[stack.pop()] = None
+        _apply_open_call_msg(m, open_calls, by_id)
     return [c for c in open_calls if c is not None]
 
 
@@ -546,7 +564,7 @@ class Session:
         self._io_lock = threading.Lock()
         self._pending_disk: list[dict[str, Any]] = []
         self._open_calls: list[tuple[str, str] | None] = []
-        self._open_by_id: dict[object, list[int]] = {}
+        self._open_by_id: dict[str, list[int]] = {}
         self._open_calls_msg_len: int = len(self.messages)
         if self.messages:
             self._rebuild_open_calls()
@@ -710,6 +728,8 @@ class Session:
                 changed = True
         if changed:
             self.prefix_epoch += 1
+        if self._open_calls_msg_len != len(self.messages):
+            self._rebuild_open_calls()
 
     def _apply_append_user_note(self, rec: dict[str, object]) -> None:
         text = rec.get("text")
@@ -726,9 +746,14 @@ class Session:
                 if idx < len(self._sanitized_src):
                     self._sanitized_src[idx] = merged
             self.prefix_epoch += 1
+            if self._open_calls_msg_len != len(self.messages):
+                self._rebuild_open_calls()
         else:
             self.messages.append({"role": "user", "content": text})
-            self._open_calls_msg_len += 1
+            if self._open_calls_msg_len == len(self.messages) - 1:
+                self._open_calls_msg_len += 1
+            else:
+                self._rebuild_open_calls()
         self._request_unfinished = True
 
     def _apply_misc(self, kind: object, rec: dict[str, object]) -> None:
@@ -760,52 +785,17 @@ class Session:
             self._apply_lifecycle(str(kind), rec)
 
     def _track_message_calls(self, msg: dict[str, object]) -> None:
-        role = msg.get("role")
-        if role == "assistant":
-            tcs = msg.get("tool_calls")
-            if isinstance(tcs, list):
-                open_calls = self._open_calls
-                by_id = self._open_by_id
-                for tc in tcs:
-                    if not isinstance(tc, dict):
-                        continue
-                    tc_id = str(tc["id"])
-                    fn = tc.get("function")
-                    name = str(fn.get("name") or "") if isinstance(fn, dict) else ""
-                    idx = len(open_calls)
-                    open_calls.append((tc_id, name))
-                    stack = by_id.get(tc_id)
-                    if stack is None:
-                        by_id[tc_id] = [idx]
-                    else:
-                        stack.append(idx)
-        elif role == "tool":
-            stack = self._open_by_id.get(msg.get("tool_call_id"))
-            if stack:
-                self._open_calls[stack.pop()] = None
+        if self._open_calls_msg_len != len(self.messages) - 1:
+            self._rebuild_open_calls()
+            return
+        _apply_open_call_msg(msg, self._open_calls, self._open_by_id)
         self._open_calls_msg_len += 1
 
     def _rebuild_open_calls(self) -> None:
         open_calls: list[tuple[str, str] | None] = []
-        by_id: dict[object, list[int]] = {}
+        by_id: dict[str, list[int]] = {}
         for m in self.messages:
-            role = m.get("role")
-            if role == "assistant":
-                tcs = m.get("tool_calls")
-                if tcs:
-                    for tc in tcs:
-                        tc_id = tc["id"]
-                        idx = len(open_calls)
-                        open_calls.append((tc_id, str((tc.get("function") or {}).get("name") or "")))
-                        stack = by_id.get(tc_id)
-                        if stack is None:
-                            by_id[tc_id] = [idx]
-                        else:
-                            stack.append(idx)
-            elif role == "tool":
-                stack = by_id.get(m.get("tool_call_id"))
-                if stack:
-                    open_calls[stack.pop()] = None
+            _apply_open_call_msg(m, open_calls, by_id)
         self._open_calls = open_calls
         self._open_by_id = by_id
         self._open_calls_msg_len = len(self.messages)

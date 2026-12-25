@@ -235,7 +235,7 @@
     "runtime/core/loop.py": 3,
     "tools/browser.py": 1,
     "tools/mcp/client.py": 2,
-    "trace/recorder.py": 3
+    "trace/recorder.py": 2
   },
   "broad_except": {
     "cli/acp.py": 3,
@@ -569,7 +569,7 @@
       ],
       "max_total_modules": 120,
       "max_penna_modules": 10,
-      "max_tracemalloc_kib": 3416.9,
+      "max_tracemalloc_kib": 3416.8,
       "max_median_ms": 146.2,
       "known_penna_modules": [
         "penna",
