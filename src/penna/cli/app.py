@@ -1,20 +1,14 @@
 from __future__ import annotations
 
-import os
 import sys
-import time
-from collections.abc import Callable, Coroutine, Sequence
-from contextlib import nullcontext
+from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
-from penna import __version__
 from penna.cli.args import (
     parse_args,
     truncate_flag_value,
-    validate_base_url,
-    validate_cli_args,
 )
 from penna.cli.bootstrap import BootstrapState
 from penna.cli.term import restore_windows_console, setup_windows_console
@@ -26,7 +20,6 @@ from penna.config.primitives import (
     ChildEnv,
     env_raw,
     env_str,
-    mask_url_password,
     user_config_dir,
 )
 
@@ -36,12 +29,18 @@ if TYPE_CHECKING:
 
     from rich.console import Console
 
-    from penna.cli.input_layer import InputRouter
     from penna.cli.lifecycle import (
         RequestInterrupter,
     )
     from penna.cli.render import (
+        JsonOutput,
         Renderer,
+    )
+    from penna.cli.session_runner import (
+        ScreenProto,
+        SessionHost,
+        SessionRunState,
+        StartupBufferProto,
     )
     from penna.context.config import Config, LoadedEnv
     from penna.context.project import InstructionFile
@@ -103,6 +102,7 @@ _LAZY_IMPORTS: dict[str, tuple[str, str | None]] = {
     "_ShutdownState": ("penna.cli.lifecycle", "ShutdownState"),
     "_hard_exit": ("penna.cli.lifecycle", "hard_exit"),
     "_teardown_session": ("penna.cli.lifecycle", "teardown_session"),
+    "_session_runner": ("penna.cli.session_runner", None),
 }
 
 _MISSING = object()
@@ -708,7 +708,7 @@ def cycle_permission_mode(agent: Agent, *, console: Console | None = None) -> st
     return f"權限模式：{nxt}（Shift+Tab 切換）"
 
 
-def make_permission_prompt(console: Console, renderer: Renderer, router: InputRouter,
+def make_permission_prompt(console: Console, renderer: Renderer, router: object,
                            lock: asyncio.Lock | None = None, *, interrupt_on_cancel: bool = True,
                            workdir: Path | None = None, defer_when_drafting: bool = False):
     import asyncio
@@ -758,7 +758,7 @@ def make_permission_prompt(console: Console, renderer: Renderer, router: InputRo
     return can_use_tool
 
 
-def make_background_permission_handler(can_use_tool):
+def make_background_permission_handler(can_use_tool: object) -> object:
     """將背景子代理的 ask 權限請求轉交給互動式權限確認介面（共用同一把 prompt_lock）。"""
     from penna.runtime.agent.agent import (
         BackgroundPermissionDecision,
@@ -788,7 +788,7 @@ def make_background_permission_handler(can_use_tool):
     return handle_bg_permission
 
 
-def make_user_asker(renderer: Renderer, router: InputRouter, lock: asyncio.Lock):
+def make_user_asker(renderer: Renderer, router: object, lock: asyncio.Lock):
     async def ask_user(q: ev.UserQuestion) -> list[ev.QuestionAnswer]:
         async with lock:
             renderer.end_stream()
@@ -933,7 +933,7 @@ class _StartupBufferConsole:
 
 def try_build(
     args: argparse.Namespace,
-    console: Console,
+    console: Console | StartupBufferProto,
     *,
     loaded_env: LoadedEnv | None = None,
     remote: RemoteWorkspace | None = None,
@@ -1035,684 +1035,291 @@ def _try_config_subcommand(args: argparse.Namespace, boot: BootstrapState, conso
     return 1 if res is not None and res.error else 0
 
 
-def run_init(args: argparse.Namespace, console: Console) -> int:
-    """`penna --init` / `penna setup`: write the complete User file, put endpoint and model from the flags into it as
-    Explicit Values, and put only the key into ~/.penna/.env (an existing .env is never touched)."""
-    import json
+class _AppHost:
+    """Thin composition-root adapter passing cli.app callables into cli.session_runner."""
 
-    from penna.context.config import init_user_env, user_dotenv_file
-    from penna.context.settings import save_local_node, save_setting
-    from penna.context.user_file import sync_user_file
+    def print_errors(self, console: Console, errors: Sequence[str], label: str = "設定檔讀取失敗") -> None:
+        _print_errors(console, errors, label)
 
-    text_cls = _attr("Text")
-    redact_fn = _attr("redact")
-    for flag, value in (("--base-url", args.base_url), ("--model", args.model)):
-        if value and (mask_url_password(value) != value or redact_fn(value) != value):
-            console.print(text_cls(f"{flag} 的值含密碼或金鑰，不能寫進 settings.json（金鑰只放 .env 或環境變數）", style="red"))
-            return 1
-    normalized_base_url = ""
-    if getattr(args, "base_url", None) is not None:
-        try:
-            normalized_base_url = validate_base_url(str(args.base_url))
-        except ValueError as e:
-            console.print(text_cls(str(e), style="red"), soft_wrap=True)
-            return 1
-    try:
-        folder = user_config_dir()
-        env_path, env_created = init_user_env(args.api_key or "")
-        report = sync_user_file(folder, user_dotenv_file())
-        _print_errors(console, report.errors, "使用者設定檔")
-        if report.errors:
-            return 1
-        settings_path = Path(report.path)
-        given = {key: value for key, value in (("base_url", normalized_base_url),
-                                               ("model", (args.model or "").strip())) if value}
-        written = [key for key, value in given.items() if save_setting(key, value, "user", Path.cwd(), path=settings_path)]
-        if failed := [key for key in given if key not in written]:
-            console.print(text_cls(f"{'、'.join(failed)} 沒有寫進 {report.path}（檔案寫入失敗）", style="red"), soft_wrap=True)
-            return 1
-        existing_default: dict[str, Any] | None = None
-        try:
-            raw_settings = json.loads(settings_path.read_text(encoding="utf-8-sig"))
-            nodes = raw_settings.get("models", {}).get("nodes", {}) if isinstance(raw_settings, dict) else {}
-            if isinstance(nodes, dict) and isinstance(nodes.get("default"), dict):
-                existing_default = dict(nodes["default"])
-        except (OSError, ValueError):
-            existing_default = None
-        if "base_url" in given or ("model" in given and existing_default is not None):
-            node_dict = dict(existing_default) if existing_default is not None else {"tier": "tier1"}
-            node_dict.setdefault("tier", "tier1")
-            if "base_url" in given:
-                node_dict["base_url"] = given["base_url"]
-            if "model" in given:
-                node_dict["model"] = given["model"]
-            if not save_local_node(settings_path, "default", node_dict):
-                console.print(text_cls(f"default 模型節點沒有寫進 {report.path}（檔案寫入失敗）", style="red"), soft_wrap=True)
-                return 1
-    except (ValueError, RuntimeError, OSError) as e:
-        console.print(text_cls(f"初始化失敗：{e}", style="red"), soft_wrap=True)
-        return 1
-    console.print(f"{'已建立' if report.created else '已更新' if report.changed else '已存在，沒有變動'}：{report.path}"
-                  + ("（每個設定與常數都寫出內建預設值）" if report.created else ""), soft_wrap=True)
-    console.print(f"{'已建立（只放金鑰）' if env_created else '已存在，未覆寫'}：{env_path}", soft_wrap=True)
-    if args.api_key and not env_created:
-        console.print(text_cls(f"{env_path} 已存在，--api-key 沒有寫入；請自己在裡面加上 OPENAI_API_KEY=…", style="yellow"), soft_wrap=True)
-    if written:
-        console.print("已寫入 " + "、".join(f"{key} = {given[key]}" for key in written) + "（你的選擇，升級時不會被預設值取代）", soft_wrap=True)
-    console.print("用文字編輯器打開 settings.json 調整設定（端點位址用 model.base_url），金鑰放在 .env 的 OPENAI_API_KEY；"
-                  "之後執行 penna。", soft_wrap=True)
-    return 0
+    def setup_console(self) -> None:
+        setup_windows_console()
+
+    def emit_cli_error(
+        self,
+        args: argparse.Namespace | None,
+        console: Console | None,
+        message: str,
+        *,
+        stop_reason: str = "error",
+    ) -> None:
+        _emit_cli_error(args, console, message, stop_reason=stop_reason)
+
+    def try_plugin_subcommand(self, args: argparse.Namespace, boot: BootstrapState, console: Console) -> int | None:
+        return _try_plugin_subcommand(args, boot, console)
+
+    def try_config_subcommand(self, args: argparse.Namespace, boot: BootstrapState, console: Console) -> int | None:
+        return _try_config_subcommand(args, boot, console)
+
+    def connect_remote_target(
+        self, args: argparse.Namespace
+    ) -> Awaitable[tuple[RemoteWorkspace, list[InstructionFile]]]:
+        return connect_remote_target(args)
+
+    def make_startup_buffer(self, console: Console) -> _StartupBufferConsole:
+        return _StartupBufferConsole(console)
+
+    def try_build(
+        self,
+        args: argparse.Namespace,
+        console: Console | StartupBufferProto,
+        *,
+        remote: RemoteWorkspace | None = None,
+        remote_instructions: Sequence[InstructionFile] = (),
+    ) -> tuple[Agent, Config] | None:
+        return try_build(args, console, remote=remote, remote_instructions=remote_instructions)
+
+    def start_sandbox_proxy(self, agent: Agent) -> Awaitable[object]:
+        return _start_sandbox_proxy(agent)
+
+    def prepare_main(
+        self,
+        argv: Sequence[str] | None = None,
+        *,
+        boot: BootstrapState | None = None,
+        args: argparse.Namespace | None = None,
+        decision: TrustDecision | None = None,
+    ) -> int | tuple[argparse.Namespace, BootstrapState, Console]:
+        return _prepare_main(argv, boot=boot, args=args, decision=decision)
+
+    def run_init(self, args: argparse.Namespace, console: Console) -> int:
+        return run_init(args, console)
+
+    def run_session(
+        self,
+        args: argparse.Namespace,
+        boot: BootstrapState,
+        console: Console,
+        agent: Agent,
+        cfg: Config,
+        *,
+        screen: ScreenProto | None = None,
+        startup_notices: StartupBufferProto | None = None,
+    ) -> Awaitable[int]:
+        return run_session(args, boot, console, agent, cfg, screen=screen, startup_notices=startup_notices)
+
+    def run_print_mode(
+        self,
+        args: argparse.Namespace,
+        console: Console,
+        agent: Agent,
+        cfg: Config,
+        out: Renderer | JsonOutput,
+        *,
+        json_out: bool,
+    ) -> Awaitable[int]:
+        return _run_print_mode(args, console, agent, cfg, out, json_out=json_out)
+
+    def settle_other_nodes(self, agent: Agent) -> Awaitable[None]:
+        return settle_other_nodes(agent)
+
+    def probe_print_mode_lead(self, agent: Agent, lead: ModelClient) -> Awaitable[None]:
+        return _probe_print_mode_lead(agent, lead)
+
+    def apply_slot_memory_policy(
+        self,
+        agent: Agent,
+        cfg: Config,
+        *,
+        force_warn: bool = False,
+        allow_memory_extraction: bool = True,
+    ) -> str | None:
+        return _apply_slot_memory_policy(
+            agent,
+            cfg,
+            force_warn=force_warn,
+            allow_memory_extraction=allow_memory_extraction,
+        )
+
+    def schedule_startup_memory_consolidation(
+        self,
+        proj_store: object,
+        pool: object,
+        *,
+        workspace_root: Path,
+        session: object = None,
+    ) -> asyncio.Task[None]:
+        res: asyncio.Task[None] = _schedule_startup_memory_consolidation(
+            proj_store,
+            pool,
+            workspace_root=workspace_root,
+            session=session,
+        )
+        return res
+
+    def cycle_permission_mode(self, agent: Agent, *, console: Console | None = None) -> str:
+        return cycle_permission_mode(agent, console=console)
+
+    def make_permission_prompt(
+        self,
+        console: Console,
+        renderer: Renderer,
+        router: object,
+        lock: asyncio.Lock | None = None,
+        *,
+        interrupt_on_cancel: bool = True,
+        workdir: Path | None = None,
+        defer_when_drafting: bool = False,
+    ) -> object:
+        return make_permission_prompt(
+            console,
+            renderer,
+            router,
+            lock,
+            interrupt_on_cancel=interrupt_on_cancel,
+            workdir=workdir,
+            defer_when_drafting=defer_when_drafting,
+        )
+
+    def make_background_permission_handler(self, can_use_tool: object) -> object:
+        return make_background_permission_handler(can_use_tool)
+
+    def make_user_asker(self, renderer: Renderer, router: object, lock: asyncio.Lock) -> object:
+        return make_user_asker(renderer, router, lock)
+
+    def setup_interactive_ui(
+        self,
+        app: object,
+        console: Console,
+        cfg: Config,
+        renderer: Renderer | JsonOutput,
+        screen: ScreenProto | None,
+        interrupter: RequestInterrupter,
+        loop: asyncio.AbstractEventLoop,
+        unsub_ui_listeners: list[Callable[[], None]],
+    ) -> Awaitable[tuple[Callable[[], None], Callable[[], None], Callable[[], None]]]:
+        return _setup_interactive_ui(app, console, cfg, renderer, screen, interrupter, loop, unsub_ui_listeners)
+
+    def get_input_router_cls(self) -> type[object]:
+        cls: type[object] = _attr("InputRouter")
+        return cls
+
+    def get_renderer_cls(self) -> type[Renderer]:
+        cls: type[Renderer] = _attr("Renderer")
+        return cls
 
 
+_APP_HOST: SessionHost = _AppHost()
 PRINT_STDIN_MAX_CHARS = 1_000_000
+
+
+def _sr() -> ModuleType:
+    mod: ModuleType = _attr("_session_runner")
+    return mod
+
+
+def run_init(args: argparse.Namespace, console: Console) -> int:
+    """Delegate `penna --init` / `penna setup` to cli.session_runner."""
+    result: int = _sr().run_init(args, console, host=_APP_HOST)
+    return result
 
 
 def compose_print_prompt(cli_prompt: str, stdin_text: str) -> str:
     """Combine `-p` prompt argument with piped stdin content for Unix pipe composability (ADR 0001)."""
-    head = (cli_prompt or "").strip()
-    piped = (stdin_text or "").strip()
-    if head and piped:
-        return f"{head}\n\n<stdin>\n{stdin_text.rstrip()}\n</stdin>"
-    if piped:
-        return piped
-    return head
+    result: str = _sr().compose_print_prompt(cli_prompt, stdin_text)
+    return result
 
 
-def _stdin_pipe_has_data(stream: Any, wait_s: float = 0.05) -> bool:
-    """Return True if a non-TTY stdin stream has immediate data or is a regular file/in-memory stream.
-    Returns False when stdin is an idle open pipe (e.g. parent subprocess.PIPE left open without EOF)."""
-    import select
-    import stat
-
-    try:
-        fd = stream.fileno()
-        mode = os.fstat(fd).st_mode
-    except (OSError, ValueError, AttributeError):
-        return True  # StringIO or custom test stream: read normally
-    if stat.S_ISREG(mode):
-        return True
-    if sys.platform == "win32":
-        if not stat.S_ISFIFO(mode):
-            return True
-        try:
-            import ctypes
-            import msvcrt
-
-            handle = msvcrt.get_osfhandle(fd)
-            avail = ctypes.c_ulong(0)
-            kernel32 = ctypes.windll.kernel32
-            deadline = time.monotonic() + max(0.0, wait_s)
-            while True:
-                ok = kernel32.PeekNamedPipe(ctypes.c_void_p(handle), None, 0, None, ctypes.byref(avail), None)
-                if avail.value > 0:
-                    return True
-                if not ok:
-                    # ERROR_BROKEN_PIPE (109) means writer closed EOF with no unread bytes.
-                    return kernel32.GetLastError() != 109
-                if time.monotonic() >= deadline:
-                    return False
-                time.sleep(0.01)
-        except (OSError, ValueError, AttributeError):
-            return True
-    try:
-        ready, _, _ = select.select([fd], [], [], max(0.0, wait_s))
-        return bool(ready)
-    except (OSError, ValueError):
-        return True
-
-
-def _read_piped_stdin(max_chars: int = PRINT_STDIN_MAX_CHARS, *, has_cli_prompt: bool = False) -> str:
-    stream = sys.stdin
-    if stream is None:
-        return ""
-    try:
-        if stream.isatty():
-            return ""
-        if has_cli_prompt and not _stdin_pipe_has_data(stream):
-            return ""
-        return stream.read(max_chars)
-    except (OSError, ValueError):
-        return ""
-
-
-def _prepare_main(argv=None, *, boot: BootstrapState | None = None, args: argparse.Namespace | None = None,
-                  decision: TrustDecision | None = None) -> int | tuple[argparse.Namespace, BootstrapState, Console]:
-    boot = boot if boot is not None else BootstrapState.start()
-    args = args if args is not None else parse_args(argv)
-    setup_windows_console()
-    print_mode = args.prompt is not None
-    console = _attr("RichConsole")(highlight=False, stderr=print_mode)            # -p：stdout 只留答案（或 json），其餘一律走 stderr
-    if (arg_err := validate_cli_args(args)) is not None:
-        code, msg, stop_reason = arg_err
-        _emit_cli_error(args, console, msg, stop_reason=stop_reason)
-        return code
-    if decision is None:
-        boot.mark("args_parsed")
-    try:
-        cfg_dir = user_config_dir()
-        if cfg_dir.exists() and not cfg_dir.is_dir():
-            raise FileExistsError(f"PENNA_HOME 必須是資料夾，不能是檔案：{cfg_dir}")
-        if args.init:
-            return run_init(args, console)
-        if getattr(args, "ssh", None):
-            args.restricted = True
-            return args, boot, console
-        if args.subcommand:
-            plugin_rc = _try_plugin_subcommand(args, boot, console)
-            if plugin_rc is not None:
-                return plugin_rc
-        target_workdir = Path(args.workdir or env_raw("AGENT_WORKDIR") or os.getcwd()).expanduser().resolve()
-        non_interactive = print_mode or not sys.stdin.isatty()
-        boot.workdir = target_workdir
-        if decision is None:
-            decision = _attr("ensure_workspace_trust")(
-                target_workdir,
-                _attr("RichConsole")(highlight=False, stderr=True) if non_interactive else console,
-                explicit_trust=bool(args.trust),
-                interactive=not non_interactive,
-            )
-            boot.mark("trust_checked")
-        args.restricted = decision.restricted
-        if args.subcommand:
-            fast_rc = _try_config_subcommand(args, boot, console)
-            if fast_rc is not None:
-                return fast_rc
-    except (RuntimeError, OSError) as exc:
-        _emit_cli_error(args, console, f"啟動失敗：{exc}", stop_reason="error")
-        return 1
-    return args, boot, console
-
-
-async def amain(argv=None, *, boot: BootstrapState | None = None, args: argparse.Namespace | None = None,
-                decision: TrustDecision | None = None) -> int:
-    prepared = _prepare_main(argv, boot=boot, args=args, decision=decision)
-    if isinstance(prepared, int):
-        return prepared
-    args, boot, console = prepared
-    remote: RemoteWorkspace | None = None
-    remote_instructions: list[InstructionFile] = []
-    if getattr(args, "ssh", None):
-        try:
-            remote, remote_instructions = await connect_remote_target(args)
-        except (RuntimeError, ValueError, OSError) as exc:
-            _emit_cli_error(args, console, f"SSH 連線失敗：{exc}", stop_reason="error")
-            return 1
-    interactive = not args.prompt and not args.subcommand
-    startup_buf = _StartupBufferConsole(console) if interactive else None
-    try:
-        if remote is not None:
-            non_interactive = (args.prompt is not None) or not sys.stdin.isatty()
-            trust_decision = _attr("ensure_remote_workspace_trust")(
-                remote.canonical_uri,
-                _attr("RichConsole")(highlight=False, stderr=True) if non_interactive else console,
-                explicit_trust=bool(args.trust),
-                interactive=not non_interactive,
-            )
-            args.restricted = trust_decision.restricted
-            boot.mark("trust_checked")
-        built = try_build(
-            args,
-            startup_buf if startup_buf is not None else console,
-            remote=remote,
-            remote_instructions=remote_instructions,
-        )
-    except (RuntimeError, OSError) as exc:
-        if remote is not None:
-            await remote.aclose()
-        if startup_buf is not None:
-            startup_buf.flush()
-        _emit_cli_error(args, console, f"啟動失敗：{exc}", stop_reason="error")
-        return 1
-    except BaseException:
-        if remote is not None:
-            await remote.aclose()
-        if startup_buf is not None:
-            startup_buf.flush()
-        raise
-    if built is None:
-        if remote is not None:
-            await remote.aclose()
-        if startup_buf is not None:
-            startup_buf.flush()
-        return 2
-    agent, cfg = built
-    boot.mark("agent_built")
-    if args.subcommand:
-        agent.scope.session.persist = False
-        sub_remote = getattr(agent.services, "remote", None)
-        app = _attr("App")(
-            console=console,
-            agent=agent,
-            renderer=_attr("Renderer")(
-                console,
-                workdir=None if sub_remote is not None else cfg.workdir,
-                is_remote=sub_remote is not None,
-                remote_cwd=sub_remote.cwd if sub_remote is not None else None,
-                show_turn_telemetry=cfg.show_turn_telemetry,
-                thinking_display=cfg.thinking_display,
-            ),
-            cfg=cfg,
-        )
-        try:
-            if sub_remote is None:
-                await _start_sandbox_proxy(agent)
-            return 1 if (await _attr("dispatch")(args.subcommand, app)).error else 0
-        finally:
-            agent.discard_sidecar("shutdown")
-            await agent.services.aclose()
-    return await run_session(args, boot, console, agent, cfg, startup_notices=startup_buf)
-
-
-def _load_cli_output_schema(args: argparse.Namespace, console: Console, out: Any, *,
-                            json_out: bool) -> tuple[Any, int | None]:
-    raw_path = getattr(args, "output_schema", None)
-    if not raw_path:
-        return None, None
-    from penna.model.structured import load_output_schema
-
-    try:
-        schema = load_output_schema(raw_path)
-    except (OSError, ValueError) as exc:
-        msg = f"無法載入 --output-schema：{exc}"
-        if json_out:
-            out.emit_error(msg, stop_reason="invalid_input")
-        else:
-            console.print(_attr("Text")(msg, style="red"), soft_wrap=True)
-        return None, 2
-    if hasattr(out, "defer_done"):
-        out.defer_done = True
-    return schema, None
-
-
-def _finalize_cli_output_schema(schema: Any, done: Any, console: Console, out: Any, *,
-                                json_out: bool) -> int:
-    if schema is None:
-        return 0 if done and done.stop_reason == "end_turn" else 1
-    if not done or done.stop_reason != "end_turn":
-        if hasattr(out, "flush_done"):
-            out.flush_done()
-        return 1
-    from penna.model.client import repair_tool_json
-    from penna.model.structured import extract_structured_json
-
-    text_cls = _attr("Text")
-    try:
-        parsed = extract_structured_json(done.final_text)
-    except ValueError as exc:
-        try:
-            parsed = repair_tool_json(done.final_text)
-        except ValueError:
-            msg = f"模型輸出不是有效的 JSON：{exc}"
-            if json_out:
-                out.emit_error(msg, stop_reason="schema_validation_failed")
-            else:
-                console.print(text_cls(msg, style="red"), soft_wrap=True)
-            return 1
-    errors = schema.validate(parsed)
-    if errors:
-        msg = "模型輸出不符合 JSON Schema：" + "; ".join(errors[:5])
-        if json_out:
-            out.emit_error(msg, stop_reason="schema_validation_failed")
-        else:
-            console.print(text_cls(msg, style="red"), soft_wrap=True)
-        return 1
-    if hasattr(out, "set_structured_output"):
-        out.set_structured_output(parsed)
-        out.flush_done()
-    return 0
-
-
-def _emit_print_mode_slot_warnings(agent: Agent, cfg: Config, console: Console) -> None:
-    text_cls = _attr("Text")
-    diag_warn = _attr("diagnostic_warning")
-    for note in _attr("window_warnings")(agent):
-        console.print(diag_warn(note, console=console), soft_wrap=True)
-    if (slot_note := _attr("single_slot_notice")(agent)) is not None:
-        console.print(text_cls(slot_note, style="dim"))
-    if (slot_mem_warn := _apply_slot_memory_policy(agent, cfg, force_warn=True, allow_memory_extraction=False)) is not None:
-        console.print(diag_warn(slot_mem_warn, console=console), soft_wrap=True)
-
-
-async def _run_print_mode(args: argparse.Namespace, console: Console, agent: Agent, cfg: Config, out: Any, *,
-                          json_out: bool) -> int:
-    text_cls = _attr("Text")
-    ev_mod = _attr("ev")
-    output_schema, schema_rc = _load_cli_output_schema(args, console, out, json_out=json_out)
-    if schema_rc is not None:
-        return schema_rc
-
-    _emit_print_mode_slot_warnings(agent, cfg, console)
-
-    for ran in await agent.begin_session("resume" if agent.scope.session.messages else "startup"):
-        out.handle(ran)
-    from penna.permission.trust import TrustStore
-
-    is_remote = getattr(agent.services, "remote", None) is not None
-    explicitly_trusted = (
-        False
-        if is_remote
-        else (bool(getattr(args, "trust", False)) or TrustStore.load().is_trusted(cfg.workdir))
+def _prepare_main(
+    argv: Sequence[str] | None = None,
+    *,
+    boot: BootstrapState | None = None,
+    args: argparse.Namespace | None = None,
+    decision: TrustDecision | None = None,
+) -> int | tuple[argparse.Namespace, BootstrapState, Console]:
+    result: int | tuple[argparse.Namespace, BootstrapState, Console] = _sr().prepare_main(
+        argv, boot=boot, args=args, decision=decision, host=_APP_HOST
     )
-    allow_print_mem_write = (
-        not is_remote
-        and bool(getattr(args, "allow_memory_write", False))
-        and explicitly_trusted
-        and not cfg.restrict_project
-    )
-    agent.reconfigure(
-        memory_extraction=False,
-        memory_read_only=not allow_print_mem_write,
-    )
-    if agent.services.mcp is not None and agent.services.mcp.configs:
-        await agent.services.mcp.start_all(agent.scope.tools)
-    raw_cli_prompt = str(args.prompt or "")
-    piped_stdin = _read_piped_stdin(has_cli_prompt=bool(raw_cli_prompt.strip()))
-    prompt = compose_print_prompt(raw_cli_prompt, piped_stdin)
-    if not prompt:
-        msg = "-p 需要提供提示文字或從標準輸入管線傳入內容。"
-        if json_out:
-            out.emit_error(msg, stop_reason="invalid_input")
-        else:
-            console.print(text_cls(msg, style="red"))
-        return 2
-    expanded_skill = False
-    if "/" in prompt:
-        proj = agent.services.project
-        if proj is not None and proj.is_stale():
-            agent.use_project(proj.reloaded())
-        try:
-            replaced = (
-                _attr("skill_command_prompt")(
-                    prompt, agent.services.project, agent.scope.session,
-                    tool_names=agent.scope.tools.names(),
-                    notify=lambda msg: console.print(text_cls(msg, style="yellow"), soft_wrap=True))
-                if prompt.lstrip().startswith("/") else None
-            )
-            if not replaced:
-                replaced = _attr("expand_inline_skills")(
-                    prompt, agent.services.project, agent.scope.session,
-                    tool_names=agent.scope.tools.names(),
-                    notify=lambda msg: console.print(text_cls(msg, style="yellow"), soft_wrap=True))
-        except OSError as e:
-            msg = f"無法讀取 skill：{e}"
-            if json_out:
-                out.emit_error(msg)
-            else:
-                console.print(text_cls(msg, style="red"))
-            return 1
-        if replaced:
-            prompt = replaced
-            expanded_skill = True
-    if not expanded_skill and (head := prompt.split(None, 1)[0] if prompt.strip() else "").startswith("/"):
-        aliases = _attr("ALIASES")
-        handlers = _attr("HANDLERS")
-        if aliases.get(head.lower(), head.lower()) in handlers:
-            msg = f"-p 不支援內建指令 {head}；請在互動模式使用，或把它寫成一般的問題。"
-            if json_out:
-                out.emit_error(msg, stop_reason="invalid_input")
-            else:
-                console.print(text_cls(msg, style="red"))
-            return 2
-    run_once_fn = _attr("run_once")
-    if (args.cont or args.resume) and agent.scope.session.persist:
-        from penna.context.session import session_turn_lock
+    return result
 
-        with session_turn_lock(agent.scope.session.path):
-            agent.scope.session.reload_from_disk()
-            done = await run_once_fn(prompt, agent, out, None, output_schema=output_schema)
-    else:
-        done = await run_once_fn(prompt, agent, out, None, output_schema=output_schema)
-    if running_jobs := [j for j in agent.services.jobs.jobs.values() if not j.done]:   # -p does not wait for them
-        out.handle(ev_mod.Notice(text=f"{len(running_jobs)} background job(s) and monitor(s) were still running and are "
-                                      "stopped now: " + ", ".join(f"{j.id} ({j.command[:60]})" for j in running_jobs)))
-    if running_subs := [r for r in agent.services.background_tasks.list_records() if not r.done]:
-        for r in running_subs:
-            agent.services.background_tasks.kill(r.id)
-        out.handle(ev_mod.Notice(text=f"{len(running_subs)} detached background subagent(s) were still running in -p mode "
-                                      "and were cancelled on exit: "
-                                      + ", ".join(f"{r.id} ({r.agent_name or r.name})" for r in running_subs)))
-    _attr("warn_trace_failure")(agent.scope.session, console)
-    return _finalize_cli_output_schema(output_schema, done, console, out, json_out=json_out)
 
+async def amain(
+    argv: Sequence[str] | None = None,
+    *,
+    boot: BootstrapState | None = None,
+    args: argparse.Namespace | None = None,
+    decision: TrustDecision | None = None,
+) -> int:
+    result: int = await _sr().amain_impl(argv, boot=boot, args=args, decision=decision, host=_APP_HOST)
+    return result
+
+
+async def _run_print_mode(
+    args: argparse.Namespace,
+    console: Console,
+    agent: Agent,
+    cfg: Config,
+    out: Renderer | JsonOutput,
+    *,
+    json_out: bool,
+) -> int:
+    result: int = await _sr().run_print_mode(
+        args, console, agent, cfg, out, json_out=json_out, host=_APP_HOST
+    )
+    return result
 
 
 async def _setup_interactive_ui(
-    app: Any, console: Console, cfg: Config, renderer: Any, screen: Any,
-    interrupter: RequestInterrupter, loop: Any, unsub_ui_listeners: list[Callable[[], None]],
+    app: object,
+    console: Console,
+    cfg: Config,
+    renderer: Renderer | JsonOutput,
+    screen: ScreenProto | None,
+    interrupter: RequestInterrupter,
+    loop: asyncio.AbstractEventLoop,
+    unsub_ui_listeners: list[Callable[[], None]],
 ) -> tuple[Callable[[], None], Callable[[], None], Callable[[], None]]:
-    return await _attr("setup_interactive_ui")(
-        app,
-        console,
-        cfg,
-        renderer,
-        screen,
-        interrupter,
-        loop,
-        unsub_ui_listeners,
-        project_shell_rows_fn=_attr("project_shell_rows"),
+    result: tuple[Callable[[], None], Callable[[], None], Callable[[], None]] = await _sr().setup_interactive_ui_impl(
+        app, console, cfg, renderer, screen, interrupter, loop, unsub_ui_listeners
     )
+    return result
 
 
-async def run_session(args: argparse.Namespace, boot: BootstrapState, console: Console, agent: Agent, cfg: Config, *,
-                      screen=None, startup_notices: _StartupBufferConsole | None = None) -> int:
+async def run_session(
+    args: argparse.Namespace,
+    boot: BootstrapState,
+    console: Console,
+    agent: Agent,
+    cfg: Config,
+    *,
+    screen: ScreenProto | None = None,
+    startup_notices: StartupBufferProto | None = None,
+) -> int:
     import asyncio
 
-    shutdown_mode = _attr("ShutdownMode")
-    print_mode = args.prompt is not None
-    json_out = print_mode and args.output_format != "text"
-    renderer, out = _attr("build_session_renderer")(
-        console, agent, cfg, screen,
-        renderer_cls=_attr("Renderer"),
-        print_mode=print_mode,
-        json_out=json_out,
-        stream_json=args.output_format == "stream-json",
-        session_id=agent.scope.session.id,
+    runner = _sr()
+    ctx: SessionRunState = runner.init_session_run_state(
+        args, boot, console, agent, cfg, screen=screen, startup_notices=startup_notices, host=_APP_HOST
     )
-    interrupter = _attr("RequestInterrupter")()
-    create_router = _attr("create_session_router")
-    router = (
-        create_router(console, agent, router_cls=_attr("InputRouter"), screen=screen, interrupter=interrupter)
-        if screen is not None else None
-    )
-    trace = agent.scope.session.trace
-    if trace is not None:
-        boot.flush_to(trace)
-        trace.sample_resources(active_children=agent.services.jobs.live_count(),
-                               active_tasks=agent.services.background_tasks.live_count(), phase="startup")
-    state = _attr("_ShutdownState")()
     main_task = asyncio.current_task()
-    loop = asyncio.get_running_loop()
-    interactive_tty = screen is not None or sys.stdin.isatty()
-
-    def _request_forced_exit(*, from_screen: bool = False) -> None:
-        state.mode = shutdown_mode.FORCED_CTRL_C
-        state.exit_code = 130
-        interrupter.quit_requested = True
-        interrupter.forced_exit = True
-        if state.in_shutdown:
-            if state.normal_end_task is not None and not state.normal_end_task.done():
-                state.normal_end_task.cancel()
-            return
-        if from_screen and router is not None and getattr(router, "_waiters", None):
-            return
-        if not state.main_cancel_sent and main_task is not None and not main_task.done():
-            state.main_cancel_sent = True
-            main_task.cancel()
-
-    if screen is not None:
-        screen.starting_up = True
-        screen.on_force_exit = lambda: _request_forced_exit(from_screen=True)
-    if main_task is not None:
-        interrupter.serve(loop, main_task, on_quit=lambda: _request_forced_exit(from_screen=False))
-    agent.services.set_background_event_sink(out.handle)
-    app: Any = None
-    consolidation_task: asyncio.Task[Any] | None = None
-    probe_task: asyncio.Task[Any] | None = None
-    unsub_ui_listeners: list[Callable[[], None]] = []
+    shutdown_mode = _attr("ShutdownMode")
     try:
-        if screen is not None and screen.forced_exit_requested:
-            state.mode = shutdown_mode.FORCED_CTRL_C
-            state.exit_code = 130
-            return 130
-        remote = getattr(agent.services, "remote", None)
-        if remote is not None:
-            ev_mod = _attr("ev")
-            remote.set_diagnostic_callback(
-                lambda msg: agent.services.emit_background_event(ev_mod.Notice(text=msg))
-            )
-        else:
-            await _start_sandbox_proxy(agent)
-        lead = agent.lead_model
-        if print_mode:
-            if lead is not None:
-                await _probe_print_mode_lead(agent, lead)
-            return await _run_print_mode(args, console, agent, cfg, out, json_out=json_out)
-
-        if lead is not None and agent.scope.model is None:
-            agent.scope.model = lead
-        emitted_window_notes: set[str] = set()
-        emitted_slot_memory_warning = False
-        probe_wait_done = False
-        banner_ready = asyncio.Event()
-
-        async def _probe_models_bg() -> None:
-            nonlocal emitted_slot_memory_warning
-            if lead is None:
-                return
-            try:
-                results = await asyncio.gather(
-                    lead.resolve_name(),
-                    lead.probe_context_window(),
-                    settle_other_nodes(agent),
-                    return_exceptions=True,
-                )
-                for res in results:
-                    if isinstance(res, asyncio.CancelledError):
-                        raise res
-                    if isinstance(res, Exception) and trace is not None:
-                        trace.record_error(res, component="cli", operation="probe_models_bg", fatal=False)
-                if state.in_shutdown or interrupter.quit_requested:
-                    return
-                if not probe_wait_done:
-                    return
-                await banner_ready.wait()
-                if state.in_shutdown or interrupter.quit_requested:
-                    return
-                slot_warn = _apply_slot_memory_policy(agent, cfg, force_warn=True)
-                if slot_warn and not emitted_slot_memory_warning:
-                    emitted_slot_memory_warning = True
-                    console.print(_attr("diagnostic_warning")(slot_warn, console=console), soft_wrap=True)
-                if screen is not None:
-                    screen.invalidate_status()
-                    if hasattr(screen, "mark_dirty"):
-                        screen.mark_dirty("status", "transcript")
-                    diag_warn = _attr("diagnostic_warning")
-                    for note in _attr("window_warnings")(agent):
-                        if note not in emitted_window_notes:
-                            emitted_window_notes.add(note)
-                            console.print(diag_warn(note, console=console), soft_wrap=True)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                if trace is not None:
-                    trace.record_error(exc, component="cli", operation="probe_models_bg", fatal=False)
-
-        if lead is not None:
-            probe_task = asyncio.create_task(_probe_models_bg())
-            try:
-                await asyncio.wait_for(asyncio.shield(probe_task), timeout=0.5)
-            except asyncio.TimeoutError:
-                pass
-        probe_wait_done = True
-
-        name = (lead.name or cfg.model or "") if lead is not None else ""
-        raw_window_notes = list(_attr("window_warnings")(agent))
-        if probe_task is not None and not probe_task.done():
-            startup_window_notes = [n for n in raw_window_notes if "尚未探測" not in n]
-        else:
-            startup_window_notes = raw_window_notes
-        emitted_window_notes.update(startup_window_notes)
-        startup_slot_note = _attr("single_slot_notice")(agent)
-        startup_hook_events = await agent.begin_session("resume" if agent.scope.session.messages else "startup")
-        consolidation_task = _attr("prepare_startup_memory")(
-            agent, cfg, schedule_consolidation_fn=_schedule_startup_memory_consolidation,
-        )
-        startup_slot_memory_warn = _apply_slot_memory_policy(agent, cfg, force_warn=False)
-        emitted_slot_memory_warning = bool(startup_slot_memory_warn)
-        if startup_slot_memory_warn:
-            startup_window_notes.append(startup_slot_memory_warn)
-        pool_obj = getattr(getattr(agent, "services", None), "model_pool", None)
-        if pool_obj is not None and hasattr(pool_obj, "add_slot_listener"):
-            def _on_slots_changed() -> None:
-                nonlocal emitted_slot_memory_warning
-                if state.in_shutdown or interrupter.quit_requested:
-                    return
-                warn = _apply_slot_memory_policy(agent, cfg, force_warn=False)
-                if warn and not emitted_slot_memory_warning:
-                    emitted_slot_memory_warning = True
-                    console.print(_attr("diagnostic_warning")(warn, console=console), soft_wrap=True)
-
-            pool_obj.add_slot_listener(_on_slots_changed)
-        if router is None:
-            router = create_router(console, agent, router_cls=_attr("InputRouter"))
-        app, can_use_tool = _attr("wire_interactive_session")(
-            console, agent, cfg, renderer, router, interrupter,
-            screen=screen,
-            make_permission_prompt_fn=make_permission_prompt,
-            make_bg_handler_fn=make_background_permission_handler,
-            make_user_asker_fn=make_user_asker,
-            cycle_mode_fn=cycle_permission_mode,
-        )
-        attach_ui_callbacks: Callable[[], None] | None = None
-        invalidate_tasks: Callable[[], None] | None = None
-        mark_tasks_turn_boundary: Callable[[], None] | None = None
-        if interactive_tty:
-            attach_ui_callbacks, invalidate_tasks, mark_tasks_turn_boundary = await _setup_interactive_ui(
-                app, console, cfg, renderer, screen, interrupter, loop, unsub_ui_listeners,
-            )
-        with (screen.suspend_frames() if screen is not None else nullcontext()):
-            _attr("print_startup_banner")(
-                console, agent, cfg,
-                version=__version__, model_name=name, screen=screen,
-                startup_notices=startup_notices,
-                startup_window_notes=startup_window_notes,
-                startup_slot_note=startup_slot_note,
-                startup_hook_events=startup_hook_events,
-                out=out, attach_ui_callbacks=attach_ui_callbacks,
-            )
-        banner_ready.set()
-        if screen is not None:
-            screen.flush_now()
-        await _attr("start_mcp_and_notices")(console, agent, router)
-        await _attr("run_interactive_loop")(
-            app, console, agent, renderer, router, screen, interrupter, can_use_tool, boot, trace,
-            interactive_tty=interactive_tty,
-            invalidate_tasks=invalidate_tasks,
-            mark_tasks_turn_boundary=mark_tasks_turn_boundary,
-            probe_task=probe_task,
-        )
+        exit_code: int = await runner.run_session_body(args, boot, cfg, ctx, screen=screen, host=_APP_HOST)
+        return exit_code
     except asyncio.CancelledError:
-        if not interrupter.quit_requested:
+        if not ctx.interrupter.quit_requested:
             raise
         if main_task is not None:
             main_task.uncancel()
-        state.mode = shutdown_mode.FORCED_CTRL_C
-        state.exit_code = 130
+        ctx.state.mode = shutdown_mode.FORCED_CTRL_C
+        ctx.state.exit_code = 130
     except Exception as exc:
-        state.exit_code = 1
-        if trace is not None:
-            trace.record_error(exc, component="cli", operation="run_session", fatal=True)
+        ctx.state.exit_code = 1
+        if ctx.trace is not None:
+            ctx.trace.record_error(exc, component="cli", operation="run_session", fatal=True)
         raise
     finally:
-        if probe_task is not None and not probe_task.done():
-            probe_task.cancel()
-            await asyncio.gather(probe_task, return_exceptions=True)
-        await _attr("_teardown_session")(
-            state, console, agent, out, app, router, screen, interrupter, loop, trace,
-            consolidation_task, unsub_ui_listeners,
-            print_mode=print_mode, interactive_tty=interactive_tty, startup_notices=startup_notices,
-        )
-    return state.exit_code
+        await runner.teardown_session_run(ctx, screen=screen)
+    return ctx.state.exit_code
 
 
 def main(argv=None, *, boot: BootstrapState | None = None, args: argparse.Namespace | None = None,

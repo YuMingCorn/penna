@@ -13,7 +13,7 @@
   "waivers": [],
   "deferred_imports": {
     "cli/__init__.py": 6,
-    "cli/app.py": 48,
+    "cli/app.py": 40,
     "cli/args.py": 1,
     "cli/ask_form.py": 1,
     "cli/completion.py": 1,
@@ -63,7 +63,6 @@
     "cli/commands/__init__.py": 1
   },
   "private_dyn_attr": {
-    "cli/app.py::_waiters": 1,
     "cli/args.py::_tui_conflict": 1,
     "cli/input_layer.py::_models": 1,
     "cli/keymap.py::_fragments": 1,
@@ -96,7 +95,7 @@
   },
   "any_usage": {
     "cli/acp.py": 72,
-    "cli/app.py": 33,
+    "cli/app.py": 18,
     "cli/ask_form.py": 7,
     "cli/clipboard.py": 2,
     "cli/commands/__init__.py": 1,
@@ -248,7 +247,7 @@
   },
   "broad_except": {
     "cli/acp.py": 3,
-    "cli/app.py": 3,
+    "cli/app.py": 1,
     "cli/commands/session_cmd.py": 5,
     "cli/input_layer.py": 4,
     "cli/keymap.py": 1,

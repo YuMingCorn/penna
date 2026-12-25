@@ -90,7 +90,7 @@ BUSINESS_CAPABILITY_INDEX: tuple[Capability, ...] = (
     Capability(
         "CLI Fast Launch, Bootstrapping & Composition Root",
         "Fast --version/--help dispatch, early alt-screen frame, background preload, Agent wiring, -p pipe mode",
-        ("cli/__init__.py", "cli/args.py", "cli/bootstrap.py", "cli/launch.py", "cli/app.py", "cli/trust_gate.py"),
+        ("cli/__init__.py", "cli/args.py", "cli/bootstrap.py", "cli/launch.py", "cli/app.py", "cli/session_runner.py", "cli/trust_gate.py"),
     ),
     Capability(
         "Fullscreen TUI, Keymap, Input Routing & Steering",

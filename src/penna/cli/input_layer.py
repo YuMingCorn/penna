@@ -260,6 +260,11 @@ class InputRouter:
         self._steering_depth = 0
         self._steer = SteerInput(self, on_take_back=self.take_back)
 
+    @property
+    def has_waiters(self) -> bool:
+        """Return True when an approval or question prompt is awaiting user input."""
+        return bool(self._waiters)
+
     def _next_seq(self) -> int:
         self._seq += 1
         return self._seq
