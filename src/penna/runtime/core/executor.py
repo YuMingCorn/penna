@@ -15,9 +15,10 @@ from typing import (
 )
 
 from penna.config.defaults import int_constant
-from penna.model.client import repair_tool_json
+from penna.model.json_repair import repair_tool_json
 from penna.permission.engine import CheckScope, Decision
-from penna.runtime.core.hooks import HookDispatcher, HookOrigin, ToolGate
+from penna.runtime.core.hook_origin import HookOrigin
+from penna.runtime.core.hooks import HookDispatcher, ToolGate
 from penna.runtime.core.loop_guard import LoopBreak, LoopGuard
 from penna.runtime.limits import bounded_gather, settle
 from penna.tools.base import Tool, ToolContext, ToolOutput, ToolRegistry, limit_output

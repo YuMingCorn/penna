@@ -165,7 +165,7 @@ BUSINESS_CAPABILITY_INDEX: tuple[Capability, ...] = (
     Capability(
         "Tiered Loop Guard, Lifecycle Hooks & Trace Replay",
         "Peelable Rule/State/LLM doom-loop guard, 13-event HookDispatcher (command/http/prompt/python), post-edit checks, offline replay",
-        ("runtime/core/loop_guard.py", "runtime/core/hooks.py", "runtime/core/checks.py", "runtime/core/replay.py"),
+        ("runtime/core/loop_guard.py", "runtime/core/hooks.py", "runtime/core/hook_origin.py", "runtime/core/checks.py", "runtime/core/replay.py"),
         ("Tiered Loop Guard", "Lifecycle Hook"),
     ),
     Capability(
@@ -237,6 +237,7 @@ BUSINESS_CAPABILITY_INDEX: tuple[Capability, ...] = (
         "Role routing (lead/subagent/classifier/compact), CircuitBreaker, Endpoint semaphore/slots, local engine dialects, pricing & capabilities",
         (
             "model/pool.py",
+            "model/tiers.py",
             "model/endpoint.py",
             "model/dialect.py",
             "model/capabilities.py",
@@ -256,6 +257,7 @@ BUSINESS_CAPABILITY_INDEX: tuple[Capability, ...] = (
             "model/providers/gemini.py",
             "model/providers/codex.py",
             "model/structured.py",
+            "model/json_repair.py",
             "model/repetition.py",
             "model/thinking.py",
             "model/classifier.py",

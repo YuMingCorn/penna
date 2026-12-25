@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import json
 import re
 from collections.abc import Awaitable, Callable, Iterable
@@ -25,6 +24,8 @@ _Res = TypeVar("_Res")
 
 def async_handler(fn: Callable[[_Args, _Ctx], _Res]) -> Callable[[_Args, _Ctx], Awaitable[_Res]]:
     async def run(args: _Args, ctx: _Ctx) -> _Res:
+        import asyncio
+
         return await asyncio.to_thread(fn, args, ctx)
 
     setattr(run, "sync_fn", fn)

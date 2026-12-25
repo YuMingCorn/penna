@@ -39,8 +39,8 @@ from penna.model.pool import (
     VALID_ROLES,
     ModelNodeConfig,
     NoModelConfiguredError,
-    parse_tier_hint,
 )
+from penna.model.tiers import parse_tier_hint
 
 
 async def _cmd_model_add(app: App, scope: str, args_parts: list[str]) -> Result:

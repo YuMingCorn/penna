@@ -12,7 +12,8 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from penna.config.defaults import int_constant
-from penna.model.client import ModelClient, repair_tool_json
+from penna.model.client import ModelClient
+from penna.model.json_repair import repair_tool_json
 from penna.model.pool import ModelPool
 from penna.model.structured import OutputSchema, call_stream, extract_structured_json
 from penna.utils import events as ev

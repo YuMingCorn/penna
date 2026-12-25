@@ -79,8 +79,9 @@ import httpx
 
 from penna.config.defaults import int_constant
 from penna.config.primitives import ChildEnv
-from penna.model.client import repair_tool_json
+from penna.model.json_repair import repair_tool_json
 from penna.model.structured import OutputSchema, call_stream, extract_structured_json
+from penna.runtime.core.hook_origin import HookOrigin
 from penna.runtime.limits import bounded_gather
 from penna.sandbox.sandbox import SandboxPolicy, spawn_sandboxed_shell
 from penna.trace.recorder import judge_scope, traced_when_in_judge_scope
@@ -255,13 +256,6 @@ class PromptGate:
     blocked: bool = False
     reason: str = ""
     context: str = ""
-
-
-@dataclass(frozen=True)
-class HookOrigin:
-    session: Any
-    agent_name: str
-    depth: int = 0
 
 
 def _loads_object(text: str) -> dict[str, Any] | None:

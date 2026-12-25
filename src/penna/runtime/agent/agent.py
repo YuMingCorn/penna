@@ -64,7 +64,8 @@ from penna.runtime.agent.wiring import (
     attach_tasks,
     attach_worktrees,
 )
-from penna.runtime.core.hooks import HookDispatcher, HookOrigin, ask_model
+from penna.runtime.core.hook_origin import HookOrigin
+from penna.runtime.core.hooks import HookDispatcher, ask_model
 from penna.runtime.subagent.registry import DONE, FAILED, STOPPED, AgentRegistry
 from penna.runtime.subagent.slots import effective_max_background_tasks
 from penna.runtime.usage import UsageTracker

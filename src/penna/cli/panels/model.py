@@ -73,8 +73,8 @@ from penna.config.primitives import (
 from penna.config.specs import SAMPLING_SPECS, mask_extra_body
 from penna.model.capabilities import ServerCapabilities, capabilities_for_node
 from penna.model.dialect import EngineProbe
-from penna.model.pool import MODEL_TIERS, normalize_tier
 from penna.model.sampling import Sampling
+from penna.model.tiers import MODEL_TIERS, normalize_tier
 
 TIERS = MODEL_TIERS
 AUTH_MODES = ("env", "api_key", "none")

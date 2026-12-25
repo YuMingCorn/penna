@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -379,3 +380,293 @@ def test_s4_worktree_caching_never_caches_failures_or_dirty_state(
     assert mgr.remove("1") is True
     assert mgr.get("1") is None
     assert mgr.remove("1") is False
+
+
+def _ref_fit_row(text: str, width: int) -> list[tuple[str, str]]:
+    import re as _re
+
+    from penna.cli.screen.transcript import MUTED, wrap_fragments
+
+    ctrl = _re.compile(r"[\x00-\x1f\x7f-\x9f]")
+    frags = [(MUTED, ctrl.sub(" ", text.replace("\r\n", "⏎").replace("\n", "⏎")))]
+    if len(wrap_fragments(frags, width)) == 1:
+        return frags
+    return wrap_fragments(frags, width - 1)[0] + [(MUTED, "…")]
+
+
+def test_s5_transcript_streaming_cjk_ansi_fit_and_cut_parity() -> None:
+    from penna.cli.screen.transcript import (
+        Transcript,
+        _coalesce_fragments,
+        cut_cells,
+        fit_row,
+        wrap_fragments,
+    )
+
+    tr = Transcript(max_lines=10, width=20, height=6)
+    stream = [
+        "hello ",
+        "世界測試",
+        "\x1b[31mRED",
+        "text\x1b[0m",
+        " 長行換行測試abc",
+        "xyz\r\nsecond ",
+        "line\rmid\n",
+    ]
+    for chunk in stream:
+        tr.write(chunk)
+        # Incremental open_rows must match fresh coalesce+wrap byte-for-byte
+        expected = wrap_fragments(_coalesce_fragments(tr.open), tr.width) if tr.open else [[]]
+        assert tr._ensure_open_rows() == expected
+
+    # Resize triggers full re-wrap cleanly
+    for w in (1, 5, 13, 40, 20):
+        tr.resize(w, 6)
+        tr.write("中a")
+        expected = wrap_fragments(_coalesce_fragments(tr.open), tr.width) if tr.open else [[]]
+        assert tr._ensure_open_rows() == expected
+
+    # Trim keeps exact max_lines and dropped count
+    for i in range(25):
+        tr.write(f"line-{i}\n")
+    assert len(tr.lines) == 10
+    assert tr.dropped > 0
+
+    samples = [
+        "",
+        "abc",
+        "中a",
+        "這是一段混合 English 與\n換行\r\n\t控制字元的文字",
+        "x" * 60,
+    ]
+    for s in samples:
+        for w in (1, 2, 5, 10, 40):
+            assert fit_row(s, w) == _ref_fit_row(s, w), f"fit_row mismatch for {s!r}, w={w}"
+
+    assert cut_cells("hello", 10) == "hello"
+    assert cut_cells("hello", 0) == ""
+    assert cut_cells("中文字測試", 1) == "…"
+    assert cut_cells("中文字測試", 5) == "中文…"
+    assert cut_cells("ab中cd", 4) == "ab…"
+
+
+def test_s6_iter_response_lines_split_crlf_and_200kb_frame() -> None:
+    import re as _re
+
+    import httpx
+
+    from penna.model.client import iter_response_lines
+
+    line_end = _re.compile(r"\r\n|\r|\n")
+
+    class _Stream(httpx.AsyncByteStream):
+        def __init__(self, chunks: list[bytes]) -> None:
+            self._chunks = chunks
+
+        async def __aiter__(self):
+            for c in self._chunks:
+                yield c
+
+    def _ref_lines(chunks: list[str]) -> list[str]:
+        out: list[str] = []
+        buf = ""
+        for text in chunks:
+            buf += text
+            if buf.endswith("\r"):
+                continue
+            *lines, buf = line_end.split(buf)
+            out.extend(lines)
+        if buf:
+            out.extend(line_end.split(buf))
+        return out
+
+    cases = [
+        ["hello\r", "\nworld\n"],
+        ["a\r", "b\r", "c"],
+        ["a\r", "\r", "\nb\n"],
+        ["a\n\r", "\n"],
+        ["a\r"],
+        ["\r"],
+        ["\r", "\n"],
+        ["", "abc", "", "\n", ""],
+        ["prefix\u2028mid\u2029end\x85tail\n"],
+        ["a\r\nb\rc\nd\r", "\ne\r"],
+        ["data: " + ("x" * 200_000) + "\n\n"],
+    ]
+
+    async def _collect(chunks: list[str]) -> list[str]:
+        resp = httpx.Response(200, stream=_Stream([c.encode("utf-8") for c in chunks]))
+        return [ln async for ln in iter_response_lines(resp)]
+
+    for chunks in cases:
+        assert asyncio.run(_collect(chunks)) == _ref_lines(chunks), f"mismatch on {chunks!r}"
+
+    # 1-byte chunk splitting of tricky CRLF/CR/LF string
+    tricky = "a\r\nb\rc\n\nd\r\n\re"
+    assert asyncio.run(_collect(list(tricky))) == _ref_lines(list(tricky))
+
+    # 200KB single line in 512-byte chunks
+    big = "data: " + ("a" * 200_000) + "\n\n"
+    big_chunks = [big[i:i + 512] for i in range(0, len(big), 512)]
+    assert asyncio.run(_collect(big_chunks)) == _ref_lines(big_chunks)
+
+
+def test_s6_repetition_detector_parity() -> None:
+    from penna.model.repetition import RepetitionConfig, RepetitionDetector
+
+    # Phrase loop caught across 1-char, 3-char, and whole-string feeds
+    phrase = "repeating-phrase-with-enough-distinct-chars-123456! "
+    full_phrase = ("unique lead-in header 0123456789 " * 50) + (phrase * 5)
+    for step in (1, 3, len(full_phrase)):
+        det = RepetitionDetector(RepetitionConfig(max_repeats=4, min_pattern_chars=24))
+        alert = None
+        for i in range(0, len(full_phrase), step):
+            alert = det.feed("text", full_phrase[i:i + step])
+            if alert is not None:
+                break
+        assert alert is not None
+        assert alert.reason == "phrase_loop"
+
+    # Line loop caught identically across chunking
+    line = "duplicate status line 98765\n"
+    full_lines = line * 6
+    for step in (2, 7, len(full_lines)):
+        det = RepetitionDetector(RepetitionConfig(max_line_repeats=6))
+        alert = None
+        for i in range(0, len(full_lines), step):
+            alert = det.feed("text", full_lines[i:i + step])
+            if alert is not None:
+                break
+        assert alert is not None
+        assert alert.reason == "line_loop"
+
+    # Runaway cap still triggers
+    det_run = RepetitionDetector(RepetitionConfig(max_channel_chars=100))
+    res = det_run.feed("text", "".join(f"{i:02d}" for i in range(60)))
+    assert res is not None and res.reason.startswith("runaway:")
+
+
+def test_s7_session_incremental_replay_matches_unanswered_oracle(tmp_path: Path) -> None:
+    from penna.context.session import Session, _unanswered
+
+    wal = tmp_path / "inc_replay.jsonl"
+    recs: list[dict[str, object]] = [
+        {"kind": "message", "message": {"role": "user", "content": "start"}},
+        {"kind": "message", "message": {
+            "role": "assistant", "content": "",
+            "tool_calls": [{"id": "c1", "function": {"name": "Read", "arguments": "{}"}},
+                           {"id": "c2", "function": {"name": "Edit", "arguments": "{}"}}],
+        }},
+        {"kind": "message", "message": {"role": "tool", "tool_call_id": "c1", "content": "ok"}},
+        {"kind": "turn_cancelled"},
+        {"kind": "message", "message": {"role": "tool", "tool_call_id": "c2", "content": "done"}},
+        {"kind": "append_user_note", "text": "note-1"},
+        {"kind": "message", "message": {
+            "role": "assistant", "content": "",
+            "tool_calls": [{"id": "c3", "function": {"name": "Bash", "arguments": "{}"}}],
+        }},
+        {"kind": "turn_cancelled"},
+        {"kind": "compact", "messages": [{"role": "user", "content": "summary"}]},
+        {"kind": "message", "message": {
+            "role": "assistant", "content": "",
+            "tool_calls": [{"id": "c4", "function": {"name": "Grep", "arguments": "{}"}}],
+        }},
+        {"kind": "turn_cancelled"},
+        {"kind": "rewind", "messages": [{"role": "user", "content": "start"}], "cut_at": 1, "epoch": 1},
+        {"kind": "turn_cancelled"},
+    ]
+    wal.write_text("\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8")
+
+    s_inc = Session(tmp_path / "inc.jsonl", persist=False)
+    s_ref = Session(tmp_path / "ref.jsonl", persist=False)
+    expected_cancelled: set[str] = set()
+    for r in recs:
+        s_inc._apply(r)
+        if r["kind"] == "message" and isinstance(r.get("message"), dict) and r["message"].get("role") == "tool":
+            expected_cancelled.discard(str(r["message"].get("tool_call_id")))
+        if r["kind"] == "turn_cancelled":
+            expected_cancelled.update(tc_id for tc_id, _ in _unanswered(s_ref.messages))
+        s_ref._apply(r)
+        if r["kind"] == "turn_cancelled":
+            assert s_inc._cancelled == expected_cancelled
+
+    # Direct external mutation safety check
+    s_inc.messages.append({
+        "role": "assistant", "content": "",
+        "tool_calls": [{"id": "ext1", "function": {"name": "Read", "arguments": "{}"}}],
+    })
+    s_inc._apply({"kind": "turn_cancelled"})
+    assert "ext1" in s_inc._cancelled
+    assert isinstance(s_inc._pending_disk, list)
+
+
+def test_s7_compact_search_and_redact_parity(tmp_path: Path) -> None:
+    from penna.context.compact import MessageTokenMemo, select_recent_tail
+    from penna.context.compact_clearing import externalize_tool_call_inputs
+    from penna.tools.files.search import ignored_dirs
+    from penna.utils.redact import redact
+
+    msgs: list[dict[str, object]] = []
+    for i in range(60):
+        msgs.append({"role": "user", "content": f"u{i}"})
+        if i % 3 == 0:
+            cid = f"tc{i}"
+            msgs.append({"role": "assistant", "content": "", "tool_calls": [{"id": cid, "function": {"name": "Read", "arguments": "{}"}}]})
+            msgs.append({"role": "tool", "tool_call_id": cid, "content": f"res-{i}" * 20})
+        else:
+            msgs.append({"role": "assistant", "content": f"a{i}" * 10})
+
+    memo = MessageTokenMemo()
+    for max_tok in (0, 200, 1000):
+        for max_rounds in (0, 2, 6):
+            a = select_recent_tail(msgs, keep_turns=10, max_tokens=max_tok, max_tail_rounds=max_rounds)
+            b = select_recent_tail(msgs, keep_turns=10, max_tokens=max_tok, max_tail_rounds=max_rounds, memo=memo)
+            assert a == b
+            if max_rounds > 0 and len(a) > 0:
+                # Never exceeds max_rounds unless forced by unread round
+                rounds = sum(1 for m in a if m.get("role") == "assistant" and m.get("tool_calls"))
+                assert rounds <= max_rounds
+
+    # Single-parse externalize_tool_call_inputs handles malformed & oversized Write
+    bad_msgs: list[dict[str, object]] = [
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "m1", "function": {"name": "Write", "arguments": "{bad json" + ("x" * 2000)}}]},
+        {"role": "tool", "tool_call_id": "m1", "content": "error: bad json"},
+    ]
+    out, changed = externalize_tool_call_inputs(bad_msgs, max_chars=200, spill_dir=tmp_path / "spill", workdir=tmp_path)
+    assert changed == 1
+    assert "_externalized" in str(out[0]["tool_calls"][0]["function"]["arguments"])  # type: ignore[index]
+
+    # ignored_dirs cache observes .gitignore edits with same byte length and bumped mtime_ns
+    gi = tmp_path / ".gitignore"
+    gi.write_text("alpha/\n", encoding="utf-8")
+    assert "alpha" in ignored_dirs(tmp_path)
+    old_ns = gi.stat().st_mtime_ns
+    gi.write_text("bravo/\n", encoding="utf-8")
+    os.utime(gi, ns=(old_ns + 10_000_000, old_ns + 10_000_000))
+    res = ignored_dirs(tmp_path)
+    assert "bravo" in res and "alpha" not in res
+
+    # redact parity for Bearer + kv secret in same line and clean text
+    mixed = "Authorization: Bearer abcdef123456 token=supersecret999"
+    red = redact(mixed)
+    assert "abcdef123456" not in red and "supersecret999" not in red
+    plain = "ordinary log line 1234567890 src/foo/bar.py\n" * 50
+    assert redact(plain) == plain
+
+
+def test_s8_cold_start_no_heavy_imports() -> None:
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(REPO_ROOT / "src")
+    checks = {
+        "penna.context.session": ("httpx", "asyncio", "ssl"),
+        "penna.context.memory.store": ("httpx", "asyncio", "ssl"),
+        "penna.model.tiers": ("httpx", "asyncio", "ssl"),
+        "penna.model.json_repair": ("httpx", "asyncio", "ssl"),
+        "penna.runtime.core.hook_origin": ("httpx", "asyncio", "ssl"),
+        "penna.runtime.agent.defs": ("httpx",),
+        "penna.tools.files.read": ("httpx",),
+    }
+    for mod, forbidden in checks.items():
+        code = f"import sys, {mod}; bad = [x for x in {forbidden!r} if x in sys.modules]; assert not bad, bad"
+        p = subprocess.run([sys.executable, "-c", code], cwd=str(REPO_ROOT), env=env, capture_output=True, text=True)
+        assert p.returncode == 0, f"{mod} unexpectedly imported heavy module(s): {p.stderr}"

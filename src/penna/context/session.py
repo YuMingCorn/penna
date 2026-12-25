@@ -545,6 +545,11 @@ class Session:
         self._persist_warned: bool = False
         self._io_lock = threading.Lock()
         self._pending_disk: list[dict[str, Any]] = []
+        self._open_calls: list[tuple[str, str] | None] = []
+        self._open_by_id: dict[object, list[int]] = {}
+        self._open_calls_msg_len: int = len(self.messages)
+        if self.messages:
+            self._rebuild_open_calls()
         self._wal_lock = threading.Lock()
         self._wal_cond = threading.Condition(self._wal_lock)
         self._wal_queue: deque[dict[str, object]] = deque()
@@ -608,6 +613,9 @@ class Session:
         self._request_unfinished = fresh._request_unfinished
         self.rewind_epoch = fresh.rewind_epoch
         self._branch_cuts = fresh._branch_cuts
+        self._open_calls = fresh._open_calls
+        self._open_by_id = fresh._open_by_id
+        self._open_calls_msg_len = fresh._open_calls_msg_len
         if _unanswered(self.messages):
             self.repair()
 
@@ -676,6 +684,7 @@ class Session:
             bumped = True
         self._sync_prefix_replace(new_messages, force_bump=bumped)
         self.messages = new_messages
+        self._rebuild_open_calls()
         self._request_unfinished = False
         self._pending_user_shell.clear()
 
@@ -719,6 +728,7 @@ class Session:
             self.prefix_epoch += 1
         else:
             self.messages.append({"role": "user", "content": text})
+            self._open_calls_msg_len += 1
         self._request_unfinished = True
 
     def _apply_misc(self, kind: object, rec: dict[str, object]) -> None:
@@ -741,23 +751,79 @@ class Session:
         elif kind == "tool_started":
             self._read_only[str(rec.get("tool_call_id"))] = bool(rec.get("read_only"))
         elif kind == "turn_cancelled":
-            self._cancelled.update(tc_id for tc_id, _ in _unanswered(self.messages))
+            if self._open_calls_msg_len != len(self.messages):
+                self._rebuild_open_calls()
+            self._cancelled.update(c[0] for c in self._open_calls if c is not None)
         elif kind == "checkpoint":
             self._checkpoints.append({k: v for k, v in rec.items() if k != "kind"})
         elif kind in LIFECYCLE_KINDS:
             self._apply_lifecycle(str(kind), rec)
 
+    def _track_message_calls(self, msg: dict[str, object]) -> None:
+        role = msg.get("role")
+        if role == "assistant":
+            tcs = msg.get("tool_calls")
+            if isinstance(tcs, list):
+                open_calls = self._open_calls
+                by_id = self._open_by_id
+                for tc in tcs:
+                    if not isinstance(tc, dict):
+                        continue
+                    tc_id = str(tc["id"])
+                    fn = tc.get("function")
+                    name = str(fn.get("name") or "") if isinstance(fn, dict) else ""
+                    idx = len(open_calls)
+                    open_calls.append((tc_id, name))
+                    stack = by_id.get(tc_id)
+                    if stack is None:
+                        by_id[tc_id] = [idx]
+                    else:
+                        stack.append(idx)
+        elif role == "tool":
+            stack = self._open_by_id.get(msg.get("tool_call_id"))
+            if stack:
+                self._open_calls[stack.pop()] = None
+        self._open_calls_msg_len += 1
+
+    def _rebuild_open_calls(self) -> None:
+        open_calls: list[tuple[str, str] | None] = []
+        by_id: dict[object, list[int]] = {}
+        for m in self.messages:
+            role = m.get("role")
+            if role == "assistant":
+                tcs = m.get("tool_calls")
+                if tcs:
+                    for tc in tcs:
+                        tc_id = tc["id"]
+                        idx = len(open_calls)
+                        open_calls.append((tc_id, str((tc.get("function") or {}).get("name") or "")))
+                        stack = by_id.get(tc_id)
+                        if stack is None:
+                            by_id[tc_id] = [idx]
+                        else:
+                            stack.append(idx)
+            elif role == "tool":
+                stack = by_id.get(m.get("tool_call_id"))
+                if stack:
+                    open_calls[stack.pop()] = None
+        self._open_calls = open_calls
+        self._open_by_id = by_id
+        self._open_calls_msg_len = len(self.messages)
+
     def _apply(self, rec: dict[str, Any]) -> None:
         kind = rec.get("kind")
         if kind == "message" and isinstance(rec.get("message"), dict):
-            self.messages.append(rec["message"])
+            msg = rec["message"]
+            self.messages.append(msg)
+            self._track_message_calls(msg)
             self._request_unfinished = True
-            if rec["message"].get("role") == "tool":
-                self._forget_call(str(rec["message"].get("tool_call_id")))
+            if msg.get("role") == "tool":
+                self._forget_call(str(msg.get("tool_call_id")))
         elif kind == "compact":
             new_messages = list(rec.get("messages") or [])
             self._sync_prefix_replace(new_messages)
             self.messages = new_messages
+            self._rebuild_open_calls()
             if not self.messages:
                 self._pending_user_shell.clear()
         elif kind == "rewind":
@@ -987,10 +1053,15 @@ class Session:
             return False
 
     def _flush_pending_locked(self, *, force_sync: bool = False) -> None:
-        while self.persist and self._pending_disk:
-            if not self._write_record_locked(self._pending_disk[0], force_sync=force_sync):
+        drained = 0
+        pending = self._pending_disk
+        total = len(pending)
+        while self.persist and drained < total:
+            if not self._write_record_locked(pending[drained], force_sync=force_sync):
                 break
-            del self._pending_disk[0]
+            drained += 1
+        if drained:
+            del pending[:drained]
 
     def flush_pending_disk(self) -> None:
         if not self.persist:

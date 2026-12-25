@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Awaitable, Callable, Iterable
-from typing import Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar
+
+if TYPE_CHECKING:
+    import asyncio
 
 T = TypeVar("T")
 
 
 async def bounded_gather(limit: int, factories: Iterable[Callable[[], Awaitable[T]]]) -> list[T]:
+    import asyncio
+
     if limit < 1:
         raise ValueError(f"limit must be >= 1, got {limit}")
     slots = asyncio.Semaphore(limit)
@@ -29,6 +33,8 @@ async def bounded_gather(limit: int, factories: Iterable[Callable[[], Awaitable[
 
 
 async def settle(tasks: Iterable[asyncio.Future[Any]]) -> None:
+    import asyncio
+
     items = list(tasks)
     pending = [t for t in items if not t.done()]
     if pending:
@@ -39,6 +45,8 @@ async def settle(tasks: Iterable[asyncio.Future[Any]]) -> None:
 
 
 def has_running_loop() -> bool:
+    import asyncio
+
     try:
         asyncio.get_running_loop()
         return True

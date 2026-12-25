@@ -79,7 +79,6 @@ model_call.engine 是回答那次呼叫的節點的方言名稱（走備援時�
 
 from __future__ import annotations
 
-import asyncio
 import atexit
 import hashlib
 import json
@@ -102,7 +101,6 @@ from typing import Any, NamedTuple
 
 from penna import __version__ as _PENNA_VERSION
 from penna.config.primitives import mask_url_password
-from penna.model.client import unwrap_model
 from penna.model.structured import OutputSchema, call_stream
 from penna.trace.observability import (
     OBS_TYPE,
@@ -934,7 +932,7 @@ def _response_message(text: str, reasoning: str, calls: dict[int, dict[str, Any]
 
 def repetition_label(model: Any) -> dict[str, Any]:
     """The repetition guard's runaway char cap of the model, so a trace shows why a long reply was cut."""
-    cfg = getattr(model, "repetition_config", None) or getattr(unwrap_model(model), "repetition_config", None)
+    cfg = getattr(model, "repetition_config", None) or getattr(_unwrap_model(model), "repetition_config", None)
     return {} if cfg is None else {"repetition_max_chars": cfg.max_channel_chars}
 
 
@@ -944,6 +942,12 @@ def engine_label(model: Any) -> dict[str, Any]:
         return {}
     return {"engine": {"name": dialect.name, "source": getattr(model, "engine_source", ""),
                        "max_concurrency": getattr(model, "max_concurrency", 0)}}
+
+
+def _unwrap_model(model: object) -> object:
+    """Unwrap a wrapper model exposing `.base` to its underlying model instance."""
+    base = getattr(model, "base", None)
+    return model if base is None else base
 
 
 def model_label(model: Any) -> dict[str, Any]:
@@ -1014,6 +1018,8 @@ async def trace_stream(trace: Trace, stream: AsyncIterator[Any], *, agent: str, 
                     arg_parts[e.index] = []
             yield e
     except BaseException as e:
+        import asyncio
+
         error = scrub_error_text(f"{type(e).__name__}: {e}")
         non_cancel_error = not isinstance(e, asyncio.CancelledError)
         raise

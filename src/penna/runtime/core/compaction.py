@@ -70,7 +70,7 @@ from penna.model.client import (
 )
 from penna.model.pool import NoModelConfiguredError
 from penna.runtime.core.executor import workdir_relative_path as _workdir_relative_path
-from penna.runtime.core.hooks import HookOrigin
+from penna.runtime.core.hook_origin import HookOrigin
 from penna.trace.recorder import traced
 from penna.utils import events as ev
 from penna.utils.redact import MIN_LITERAL_SECRET_CHARS, redact

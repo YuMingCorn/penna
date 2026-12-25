@@ -30,11 +30,11 @@ from penna.model.client import (
     RetryCallback,
     RetryStatus,
     emit_retry_status,
-    repair_tool_json,
 )
 from penna.model.client import (
     iter_response_lines as _lines,
 )
+from penna.model.json_repair import repair_tool_json
 from penna.model.providers.base import (
     ProviderModel,
     content_text,

@@ -456,6 +456,14 @@ class MessageTokenMemo:
     def clear(self) -> None:
         self._entries.clear()
 
+    def estimate_one(self, message: dict[str, object]) -> int:
+        entries = self._entries
+        key = id(message)
+        entry = entries.get(key)
+        if entry is None or entry[0] is not message or entry[1] != len(message) or entry[2] is not message.get("content"):
+            entry = entries[key] = (message, len(message), message.get("content"), self._estimate(message))
+        return entry[3]
+
     def total(self, messages: list[dict[str, Any]], start: int = 0) -> int:
         entries = self._entries
         total = 0
@@ -637,16 +645,20 @@ def _turn_starts(messages: list[dict[str, Any]]) -> list[int]:
     return [i for i, m in enumerate(messages) if i > 0 and m.get("role") in ("user", "assistant")]
 
 
-def _suffix_tokens(messages: list[dict[str, Any]]) -> list[int]:
+def _suffix_tokens(messages: list[dict[str, Any]], *, memo: MessageTokenMemo | None = None) -> list[int]:
     suffix = [0] * (len(messages) + 1)
+    est = memo.estimate_one if memo is not None else _estimate_message
     for i in range(len(messages) - 1, -1, -1):
-        suffix[i] = suffix[i + 1] + _estimate_message(messages[i])
+        suffix[i] = suffix[i + 1] + est(messages[i])
     return suffix
 
 
-def _tool_round_count(messages: Sequence[dict[str, Any]], start: int) -> int:
-    return sum(1 for m in islice(messages, start, None)
-               if m.get("role") == "assistant" and m.get("tool_calls"))
+def _tool_round_suffix(messages: Sequence[dict[str, Any]]) -> list[int]:
+    suffix = [0] * (len(messages) + 1)
+    for i in range(len(messages) - 1, -1, -1):
+        m = messages[i]
+        suffix[i] = suffix[i + 1] + (1 if m.get("role") == "assistant" and m.get("tool_calls") else 0)
+    return suffix
 
 
 def select_recent_tail(
@@ -655,15 +667,17 @@ def select_recent_tail(
     max_tokens: int = 0,
     *,
     max_tail_rounds: int = MAX_TAIL_TOOL_ROUNDS,
+    memo: MessageTokenMemo | None = None,
 ) -> list[dict[str, Any]]:
     if keep_turns <= 0 or not messages:
         return []
-    suffix = _suffix_tokens(messages) if max_tokens > 0 else None
+    suffix = _suffix_tokens(messages, memo=memo) if max_tokens > 0 else None
+    rounds_suffix = _tool_round_suffix(messages) if max_tail_rounds > 0 else None
 
     def fits(start: int) -> bool:
         if suffix is not None and suffix[start] > max_tokens:
             return False
-        if max_tail_rounds > 0 and _tool_round_count(messages, start) > max_tail_rounds:
+        if rounds_suffix is not None and rounds_suffix[start] > max_tail_rounds:
             return False
         return True
 

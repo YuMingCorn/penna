@@ -57,7 +57,8 @@ from penna.context.project import InstructionFile
 from penna.context.session import session_turn_lock
 from penna.context.settings import save_local_node, save_setting
 from penna.context.user_file import sync_user_file
-from penna.model.client import ModelClient, repair_tool_json
+from penna.model.client import ModelClient
+from penna.model.json_repair import repair_tool_json
 from penna.model.structured import (
     OutputSchema,
     extract_structured_json,

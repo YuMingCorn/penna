@@ -422,14 +422,6 @@ def is_dedup_stub_result(content: object) -> bool:
     return content_text(content).lstrip().startswith(_DEDUP_STUB_PREFIX)
 
 
-def _is_valid_json_object(raw: str) -> bool:
-    try:
-        parsed: object = loads_untrusted(raw)
-    except ValueError:
-        return False
-    return isinstance(parsed, dict)
-
-
 def _pair_tool_calls(messages: Sequence[Mapping[str, object]]) -> dict[tuple[int, int], int]:
     """Map (assistant_msg_index, tool_call_index) -> matching tool_result_index sequentially."""
     pairs: dict[tuple[int, int], int] = {}
@@ -549,7 +541,17 @@ def externalize_tool_call_inputs(
                 if new_calls is not None:
                     new_calls.append(tc)
                 continue
-            existing = tool_args(raw_args)
+            try:
+                parsed: object = loads_untrusted(raw_args)
+                is_valid_obj = isinstance(parsed, dict)
+                existing: dict[str, object] = (
+                    parsed if isinstance(parsed, dict)
+                    else {str(k): v for k, v in parsed.items()} if isinstance(parsed, Mapping)
+                    else {}
+                )
+            except ValueError:
+                is_valid_obj = False
+                existing = {}
             if existing.get("_externalized") is True:
                 if new_calls is not None:
                     new_calls.append(tc)
@@ -558,9 +560,7 @@ def externalize_tool_call_inputs(
             call_id = str(tc.get("id") or "")
             res_idx = pairs.get((i, j))
             res_content = out[res_idx].get("content") if res_idx is not None else None
-            is_failed = (res_content is not None and _is_tool_error_result(res_content)) or not _is_valid_json_object(
-                raw_args
-            )
+            is_failed = (res_content is not None and _is_tool_error_result(res_content)) or not is_valid_obj
             is_old_write = (
                 not failed_only
                 and tool_name in old_input_tools

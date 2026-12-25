@@ -44,6 +44,8 @@ class RepetitionDetector:
         self._max_line_repeats = max(2, cfg.max_line_repeats)
         self._block_repeats = max(self._max_repeats, self._max_line_repeats)
         self._tail_cap = self._window * self._block_repeats
+        self._tail_trim_at = self._tail_cap * 2
+        self._min_phrase_len = self._min_pattern * self._max_repeats
         self._states: dict[str, _ChannelState] = {ch: _ChannelState() for ch in CHANNELS}
         self._no_runaway_cap = NO_RUNAWAY_CAP.get()
 
@@ -54,7 +56,29 @@ class RepetitionDetector:
         if state is None:
             raise ValueError(f"unknown repetition channel: {channel!r}")
         state.total_chars += len(delta)
-        state.tail = (state.tail + delta)[-self._tail_cap:]
+        state.tail += delta
+        tail_len = len(state.tail)
+        if tail_len > self._tail_trim_at:
+            state.tail = state.tail[-self._tail_cap:]
+            tail_len = self._tail_cap
+
+        if channel != "tool_args" and "\n" not in delta:
+            state.partial_line += delta
+            if len(state.partial_line) > self._tail_trim_at:
+                state.partial_line = state.partial_line[-self._tail_cap:]
+            if tail_len >= self._min_phrase_len:
+                alert = self._check_phrase(channel, state)
+                if alert is not None:
+                    return alert
+            limit = self.config.max_channel_chars
+            if not self._no_runaway_cap and limit > 0 and state.total_chars > limit:
+                return RepetitionAlert(
+                    channel=channel,
+                    pattern=state.tail[-_RUNAWAY_SAMPLE_CHARS:],
+                    repeat_count=0,
+                    reason=f"runaway: {state.total_chars} chars > {limit}",
+                )
+            return None
 
         return (self._check_lines(channel, state, delta)
                 or self._check_phrase(channel, state)
@@ -85,14 +109,18 @@ class RepetitionDetector:
         if channel != "tool_args":
             if "\n" not in delta:
                 partial = state.partial_line + delta
-                state.partial_line = partial[-self._tail_cap:] if len(partial) > self._tail_cap else partial
+                if len(partial) > self._tail_trim_at:
+                    partial = partial[-self._tail_cap:]
+                state.partial_line = partial
                 return None
             norm = delta
         else:
             norm = self._normalize_lines(channel, state, delta)
             if "\n" not in norm:
                 partial = state.partial_line + norm
-                state.partial_line = partial[-self._tail_cap:] if len(partial) > self._tail_cap else partial
+                if len(partial) > self._tail_trim_at:
+                    partial = partial[-self._tail_cap:]
+                state.partial_line = partial
                 return None
         text = state.partial_line + norm
         *complete, state.partial_line = text.split("\n")

@@ -41,8 +41,8 @@ from penna.context.plugins import (
     discover_plugins,
 )
 from penna.context.project import contained_agent_files, frontmatter_list
-from penna.model.pool import normalize_tier, parse_tier_hint
-from penna.runtime.core.hooks import HookOrigin
+from penna.model.tiers import normalize_tier, parse_tier_hint
+from penna.runtime.core.hook_origin import HookOrigin
 from penna.utils.gitroot import project_scan_roots, project_trust_root
 
 if TYPE_CHECKING:

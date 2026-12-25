@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import itertools
 import json
@@ -30,7 +29,7 @@ from penna.context.frontmatter import (
     read_frontmatter_head,
     strip_frontmatter,
 )
-from penna.model.client import repair_tool_json
+from penna.model.json_repair import repair_tool_json
 from penna.model.structured import OutputSchema, call_stream, extract_structured_json
 from penna.utils.file_lock import file_lock
 from penna.utils.gitroot import git_repo_root
@@ -1995,6 +1994,8 @@ async def select_relevant_memories(headers: list[MemoryHeader], user_prompt: str
     if max_selected <= 0 or not headers:
         return MemorySelection([], "none")
     if model is not None:
+        import asyncio
+
         act_id = ""
         if activity_registry is not None and hasattr(activity_registry, "register_activity"):
             act_id = f"recall-{next(_RECALL_ACTIVITY_IDS)}"

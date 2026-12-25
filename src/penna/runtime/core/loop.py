@@ -44,7 +44,7 @@ from penna.runtime.core.executor import (
     StreamingToolExecutor,
     ToolCallState,
 )
-from penna.runtime.core.hooks import HookOrigin
+from penna.runtime.core.hook_origin import HookOrigin
 from penna.runtime.core.loop_guard import (
     LoopGuard,
     LoopGuardConfig,
