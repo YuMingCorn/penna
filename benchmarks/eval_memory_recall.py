@@ -267,7 +267,7 @@ def _build_llm_client(args: argparse.Namespace) -> Any:
         base_url=args.base_url,
         model=args.model,
         api_key=args.api_key,
-        timeout=float(args.timeout),
+        timeout_s=float(args.timeout),
     )
 
 
