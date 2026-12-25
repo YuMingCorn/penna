@@ -19,6 +19,7 @@ from penna.config.primitives import is_placeholder_api_key
 from penna.context.compact import (
     CompactionConfig,
     MessageTokenMemo,
+    OccurrencePathResolver,
     RehydrationResult,
     SummaryCut,
     clear_old_tool_outputs,
@@ -197,8 +198,7 @@ def _output_path_for(agent: Agent) -> Callable[..., str] | None:
         full = entries[occurrence] if 0 <= occurrence < len(entries) else entries[-1]
         return _workdir_relative_path(Path(full), workdir) if full else ""
 
-    setattr(path_for, "_supports_occurrence", True)
-    return path_for
+    return OccurrencePathResolver(path_for)
 
 
 _SAFE_SPILL_SID = re.compile(r"[^A-Za-z0-9_.-]+")

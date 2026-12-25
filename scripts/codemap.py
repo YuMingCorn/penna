@@ -197,7 +197,14 @@ BUSINESS_CAPABILITY_INDEX: tuple[Capability, ...] = (
     Capability(
         "Three-Stage Compaction, Sidecar Precompute & Recap",
         "Tool-output clearing with Context Pointers, background sharded Sidecar summary, LLM summarizer, read-only /recap",
-        ("runtime/core/compaction.py", "context/compact.py", "context/precompute.py", "context/recap.py"),
+        (
+            "runtime/core/compaction.py",
+            "context/compact.py",
+            "context/compact_clearing.py",
+            "context/rehydration.py",
+            "context/precompute.py",
+            "context/recap.py",
+        ),
         ("Context Pointer", "Post-Compaction File Rehydration", "Session Recap"),
     ),
     Capability(

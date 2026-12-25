@@ -4,7 +4,6 @@
   "complexity_cc": {
     "cli/keymap.py::kitty_key": 44,
     "cli/lifecycle.py::teardown_session": 43,
-    "context/compact.py::rehydrate_modified_files": 46,
     "context/memory/extract.py::MemoryExtractor.extract": 42,
     "context/plugins/loader.py::_load_pack_skills": 42,
     "context/project.py::discover_skills": 41,
@@ -72,9 +71,7 @@
     "cli/launch.py::_ensure_commands_loaded": 1,
     "cli/lifecycle.py::_bg_tasks": 1,
     "cli/lifecycle.py::_tty_executor": 1,
-    "cli/render/renderer.py::_buffer_index": 1,
-    "context/compact.py::_supports_occurrence": 1,
-    "runtime/core/compaction.py::_supports_occurrence": 1
+    "cli/render/renderer.py::_buffer_index": 1
   },
   "dynamic_attr_key": {
     "__init__.py": 1,
@@ -144,7 +141,7 @@
     "config/defaults.py": 3,
     "config/sources.py": 12,
     "config/specs.py": 9,
-    "context/compact.py": 84,
+    "context/compact.py": 56,
     "context/config.py": 25,
     "context/memory/extract.py": 26,
     "context/memory/store.py": 6,
@@ -333,7 +330,6 @@
     "cli/trust_gate.py": 1,
     "cli/tui_state.py": 1,
     "cli/views.py": 1,
-    "context/compact.py": 1,
     "context/config.py": 1,
     "context/frontmatter.py": 1,
     "context/memory/store.py": 1,
@@ -619,7 +615,7 @@
       "max_total_modules": 383,
       "max_penna_modules": 19,
       "max_tracemalloc_kib": 20389.5,
-      "max_median_ms": 401.6,
+      "max_median_ms": 389.6,
       "known_penna_modules": [
         "penna",
         "penna.cli",

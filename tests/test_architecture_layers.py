@@ -341,7 +341,6 @@ _COMPLEXITY_CAP = 40
 _LEGACY_COMPLEXITY_RATCHET: dict[str, int] = {
     "cli/keymap.py::kitty_key": 44,
     "cli/lifecycle.py::teardown_session": 43,
-    "context/compact.py::rehydrate_modified_files": 46,
     "context/memory/extract.py::MemoryExtractor.extract": 45,
     "context/plugins/loader.py::_load_pack_skills": 42,
     "context/project.py::discover_skills": 41,
@@ -431,9 +430,7 @@ def test_complexity_ratchet_and_waiver_expiry():
 
 # Frozen S8 allowlist for dynamic _private attribute access inside src/penna/runtime/.
 # Format: (relative_file_under_runtime, attr_name).
-_RUNTIME_PRIVATE_DYN_ATTR_ALLOWLIST: frozenset[tuple[str, str]] = frozenset({
-    ("core/compaction.py", "_supports_occurrence"),  # callback capability flag read by context/compact.py
-})
+_RUNTIME_PRIVATE_DYN_ATTR_ALLOWLIST: frozenset[tuple[str, str]] = frozenset()
 
 
 def test_no_private_dynamic_attr_probing_in_runtime():
