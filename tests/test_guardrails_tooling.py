@@ -711,7 +711,6 @@ def test_guard_catches_worker_source_syntax_security_and_undefined_names(tmp_pat
     remote_dir.mkdir(parents=True, exist_ok=True)
     worker_py = remote_dir / "worker_src.py"
 
-    # Clean standalone WORKER_SOURCE passes
     worker_py.write_text(
         '"""Embedded worker."""\n\n'
         "WORKER_SOURCE: str = r'''\n"
@@ -724,7 +723,6 @@ def test_guard_catches_worker_source_syntax_security_and_undefined_names(tmp_pat
     baseline = guard.build_baseline_from_repo(repo, with_mypy_cli=False)
     assert guard.evaluate_guard(repo, baseline, with_mypy_cli=False).ok
 
-    # SyntaxError is caught
     worker_py.write_text(
         '"""Embedded worker."""\n\n'
         "WORKER_SOURCE: str = r'''\n"
@@ -736,7 +734,6 @@ def test_guard_catches_worker_source_syntax_security_and_undefined_names(tmp_pat
     syntax_report = guard.evaluate_guard(repo, baseline, with_mypy_cli=False)
     assert any(v.rule_id == "security.worker_source_syntax" for v in syntax_report.violations)
 
-    # Dangerous eval(), shell=True, bare except:, and undefined name are caught
     worker_py.write_text(
         '"""Embedded worker."""\n\n'
         "WORKER_SOURCE: str = r'''\n"

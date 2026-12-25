@@ -48,18 +48,15 @@ def test_spilled_tool_card_keeps_bounded_preview_and_reads_disk_on_expand() -> N
     assert isinstance(card, ToolCard)
     assert card.spill_path and Path(card.spill_path).is_file()
     try:
-        # Full content persisted byte-for-byte on disk, NOT retained in card.content.
         assert Path(card.spill_path).read_text(encoding="utf-8") == payload
         assert len(card.content) <= 2048
         assert card.total_chars == len(payload)
         assert card.total_lines == 600
 
-        # Collapsed card shows preview and exact totals.
         collapsed = card_text(con, card, expanded=False).plain
         assert "row=0000" in collapsed
         assert "Ctrl+O" in collapsed
 
-        # Expanded card lazily reads past the 16-line in-memory preview from disk.
         expanded = card_text(con, card, expanded=True).plain
         assert "row=0050" in expanded
         assert "row=0200" in expanded
@@ -116,7 +113,6 @@ def test_spilled_agent_card_keeps_bounded_head_tail_and_evicts_stale_caches() ->
     finally:
         _cleanup_path(card.spill_path)
 
-    # Seed spill cache for sub_0 and push MAX_CARDS new tool cards to force eviction.
     renderer._agent_spill_cache[("sub_0", "call_x", 1234)] = "/tmp/fake"
     for i in range(MAX_CARDS + 10):
         renderer.handle(ev.ToolCall(id=f"fill_{i}", name="Bash", args={"command": f"echo {i}"}))
@@ -189,7 +185,6 @@ def test_trace_read_from_streams_and_messages_uses_compact_digests() -> None:
             prev_digests, _ = tr._last_messages["lead"]
             assert all(isinstance(d, int) for d in prev_digests)
 
-            # Equal fresh copies match identically and preserve digest list object identity.
             copies = [
                 {"role": "user", "content": "start"},
                 {"role": "assistant", "content": "plan", "tool_calls": [{"id": "t1", "type": "function", "function": {"name": "Read", "arguments": '{"path":"a"}'}}]},
@@ -198,18 +193,15 @@ def test_trace_read_from_streams_and_messages_uses_compact_digests() -> None:
             assert tr.messages(copies, owner="lead") == shas1
             assert tr._last_messages["lead"][0] is prev_digests
 
-            # In-place mutation of nested tool_calls is detected.
             msgs[1]["tool_calls"][0]["function"]["name"] = "Write"
             shas2 = tr.messages(msgs, owner="lead")
             assert shas2[0] == shas1[0]
             assert shas2[1] != shas1[1]
 
-            # In-place mutation of tool content is detected.
             msgs[2]["content"] = "M" * 8191 + "Z"
             shas3 = tr.messages(msgs, owner="lead")
             assert shas3[2] != shas2[2]
 
-            # Internal lookup caches remain bounded.
             for i in range(_MAX_KNOWN_FILES + 25):
                 tr._mark_file_known(f"messages/{i}.json")
             assert len(tr._files_known_to_exist) <= _MAX_KNOWN_FILES
@@ -234,10 +226,8 @@ def test_btw_snapshot_isolates_nested_containers_without_copying_strings() -> No
     ]
     snap = _snapshot_prefix_messages("SYS", source, "question?")
     assert len(snap) == 5
-    # Immutable string payload is shared (zero copy of 16KB string).
     assert snap[3]["content"] is big
 
-    # Mutating top-level list, message dict, and nested tool_calls leaves source untouched.
     snap[3]["content"] = "changed"
     snap[2]["tool_calls"][0]["function"]["name"] = "Mutated"
     snap.append({"role": "assistant", "content": "extra"})

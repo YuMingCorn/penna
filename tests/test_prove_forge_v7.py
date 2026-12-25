@@ -79,11 +79,6 @@ _STATEFUL_SETTINGS = settings(
 )
 
 
-# ---------------------------------------------------------------------------
-# Family 1: Session WAL Async Single-Writer & Crash Recovery (ADR-0010)
-# ---------------------------------------------------------------------------
-
-
 def _reference_repair(messages: list[dict[str, object]]) -> list[dict[str, object]]:
     out = copy.deepcopy(messages)
     for tc_id, _name in _unanswered(out):
@@ -208,7 +203,6 @@ class SessionWALStateMachine(RuleBasedStateMachine):
         assert self.session.messages == self.model_messages
         assert self.session.rewind_epoch == self.model_rewind_epoch
         assert self.session.branch_cuts == tuple(self.model_branch_cuts)
-        # Cached sanitized view must always stay aligned with messages length and roles.
         model_msgs = self.session.model_messages()
         assert len(model_msgs) == len(self.model_messages)
         for got, exp in zip(model_msgs, self.model_messages):
@@ -267,7 +261,6 @@ def test_session_wal_async_single_writer_replay_equivalence(tmp_path: Path) -> N
                 s.record(ev.Notice(text=f"notice-{i}"))
                 s.append({"role": "tool", "tool_call_id": f"c{i}", "content": f"out-{i}"})
             assert s._wal_thread is not None
-            # Exercise deferred compaction followed immediately by async append (must preserve order).
             kept: list[dict[str, object]] = [
                 {"role": "user", "content": "compacted-summary"},
                 {"role": "assistant", "content": "ready"},
@@ -316,7 +309,6 @@ def test_session_wal_torn_line_crash_recovery(tmp_path: Path, torn_bytes: bytes)
     assert len(replayed.messages) == 2
     assert [m["content"] for m in replayed.messages] == ["before-crash-1", "before-crash-2"]
     assert any("截掉" in w or "略過" in w for w in warnings)
-    # File must now end cleanly on a newline so subsequent appends stay valid JSONL.
     raw = path.read_bytes()
     assert raw.endswith(b"\n")
 
@@ -374,17 +366,11 @@ def test_session_reload_from_disk_flushes_pending_disk(tmp_path: Path) -> None:
         s.close(timeout=5.0)
 
 
-# ---------------------------------------------------------------------------
-# Family 2: Resizable Slot Pool Concurrency & Priority Fairness (ADR-0004)
-# ---------------------------------------------------------------------------
-
-
 def test_resizable_semaphore_priority_and_fifo_exhaustive() -> None:
     """Strict (priority, seq) ordering holds across all priority tiers with duplicate ties."""
     tiers = (PRIORITY_LEAD, PRIORITY_FOREGROUND, PRIORITY_BACKGROUND, PRIORITY_LOW)
 
     async def _run() -> None:
-        # Exhaustively test all 24 permutations of the 4 tiers plus same-priority FIFO pairs.
         for perm in itertools.permutations(tiers):
             sem = ResizableSemaphore(1)
             await sem.acquire(PRIORITY_LEAD)
@@ -410,7 +396,6 @@ def test_resizable_semaphore_priority_and_fifo_exhaustive() -> None:
                 sem.release()
                 await asyncio.sleep(0)
             await asyncio.gather(*tasks)
-            # Release the initial holder and the waiters' permits.
             sem.release()
             for _ in range(len(tasks) - 1):
                 sem.release()
@@ -443,7 +428,6 @@ def test_resizable_semaphore_dynamic_limit_wake_and_conservation() -> None:
         await asyncio.sleep(0)
         assert entered == []
 
-        # Jump limit 1 -> 2 -> 4: waiters must wake without any release().
         sem.set_limit(2)
         await asyncio.sleep(0)
         assert len(entered) == 1
@@ -454,27 +438,23 @@ def test_resizable_semaphore_dynamic_limit_wake_and_conservation() -> None:
         assert len(entered) == 3
         assert sem.active == 4
 
-        # Shrink 4 -> 1 while 4 holders are active: no new waiter may enter until active drops below 1.
         sem.set_limit(1)
         await asyncio.sleep(0)
         assert len(entered) == 3
         assert sem.active == 4
         assert sem.free == 0
 
-        # Release the 3 entered workers; active drops 4 -> 1, still no new waiter may enter.
         for idx in list(entered):
             releases[idx].set()
         await asyncio.sleep(0)
         assert sem.active == 1
         assert len(entered) == 3
 
-        # Release initial holder -> exactly 1 more waiter enters.
         sem.release()
         await asyncio.sleep(0)
         assert sem.active == 1
         assert len(entered) == 4
 
-        # Raise limit back to 4 -> remaining 3 of the 4 left enter immediately.
         sem.set_limit(4)
         await asyncio.sleep(0)
         assert len(entered) == 7
@@ -485,7 +465,6 @@ def test_resizable_semaphore_dynamic_limit_wake_and_conservation() -> None:
         assert sem.free == 4
         assert sem._waiters == []
 
-        # Lower bound clamping.
         sem.set_limit(0)
         assert sem.limit == 1
         sem.set_limit(-5)
@@ -515,7 +494,6 @@ def test_resizable_semaphore_cancel_waiters_and_post_wake_cancel_conservation() 
             waiters.append(asyncio.create_task(_w()))
         await asyncio.sleep(0)
 
-        # Cancel head (0), middle (2), and tail (4) before waking.
         for cancel_idx in (0, 2, 4):
             waiters[cancel_idx].cancel()
         # Also release 1 permit and immediately cancel the NEXT task (1) BEFORE it resumes,
@@ -561,11 +539,6 @@ def test_slot_reservation_conservation_under_cancel() -> None:
         assert ep.subagent_semaphore.active == 0
 
     asyncio.run(_run())
-
-
-# ---------------------------------------------------------------------------
-# Family 3: Tiered Loop Guard Peelability & Fail-Open Isolation (ADR-0002)
-# ---------------------------------------------------------------------------
 
 
 def _run_rule_repeat_trajectory(cfg: LoopGuardConfig) -> bool:
@@ -636,7 +609,6 @@ def test_loop_guard_exhaustive_peelability_lattice() -> None:
         assert _run_llm_cadence_trajectory(cfg) is llm
         assert _run_progressing_trajectory(cfg) is False
 
-    # (False, False, False) must also silence format error and permission denial rules.
     silent = LoopGuard(LoopGuardConfig(rules=False, state=False, llm=False))
     for _ in range(5):
         assert silent.record_format_error("Read", "bad json") is None
@@ -781,11 +753,6 @@ def test_turn_runner_llm_loop_judge_parses_valid_and_propagates_cancellation(tmp
     asyncio.run(_run())
 
 
-# ---------------------------------------------------------------------------
-# Family 4: Slot-Action List `Esc` 1-Layer Unwind Graph (ADR-0012)
-# ---------------------------------------------------------------------------
-
-
 def _strip_layer(s: RowStripState) -> int:
     if s.confirm is not None:
         return 2
@@ -826,7 +793,6 @@ def test_row_strip_escape_exhaustive_state_graph() -> None:
                         assert handled is False
                         assert after_layer == 0
                         assert state.action_id == action_id
-                    # Repeated Esc always reaches idle layer 0 within at most 2 total presses.
                     if after_layer > 0:
                         assert state.escape() is True
                         assert _strip_layer(state) == 0
@@ -857,7 +823,6 @@ def test_plugins_panel_escape_one_layer_unwind(tmp_path: Path) -> None:
             else:
                 assert panel.closed is True
 
-    # Detail subview unwinds to list without closing panel.
     panel_detail = PluginsPanel(lambda: [pack])
     panel_detail.refresh()
     panel_detail.detail_open = True
@@ -957,7 +922,6 @@ def test_settings_panel_and_node_form_escape_and_validation() -> None:
             else:
                 assert sp.closed is True
 
-    # Config inline editing: Esc cancels edit without closing panel.
     sp_cfg = SettingsPanel(tab="Config", views={}, rows=lambda: [row], on_set=lambda _k, _v, _s: None)
     sp_cfg.editing = True
     sp_cfg.handle("escape")
@@ -966,9 +930,7 @@ def test_settings_panel_and_node_form_escape_and_validation() -> None:
     sp_cfg.handle("escape")
     assert sp_cfg.closed is True
 
-    # NodeForm empty creation name + validation errors preserve input and unwind strictly 1 layer.
     form = NodeForm(blank_node_draft(), mode="add", scope="user")
-    # Enter edit mode on "name" field.
     form._start_edit("name")
     form.field.text = "   "
     form.handle("enter")
@@ -977,7 +939,6 @@ def test_settings_panel_and_node_form_escape_and_validation() -> None:
     assert form.draft.name == ""
     assert form.done is False
 
-    # Invalid numeric slots input preserves exact user input and keeps editing open.
     form._start_edit("slots")
     form.field.text = "not-a-number"
     form.handle("enter")
@@ -985,17 +946,14 @@ def test_settings_panel_and_node_form_escape_and_validation() -> None:
     assert form.field.text == "not-a-number"
     assert form.done is False
 
-    # Esc cancels inline edit without discarding the form.
     form.handle("escape")
     assert form.editing is False
     assert form.done is False
 
-    # Esc on clean form cancels cleanly without creating a blank node.
     form.handle("escape")
     assert form.done is True
     assert form.cancelled is True
 
-    # Exhaustive NodeForm single-layer overlay unwind check.
     for overlay in ("editing", "picking_template", "picking_choice", "picking_slider", "confirm_discard"):
         f = NodeForm(blank_node_draft(), mode="add", scope="user")
         if overlay == "editing":

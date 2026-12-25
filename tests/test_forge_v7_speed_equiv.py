@@ -167,7 +167,6 @@ def test_s2_batched_trace_reconciles_external_append(tmp_path: Path) -> None:
     root = tmp_path / "trace_ext"
     root.mkdir()
     events_path = root / "events.jsonl"
-    # Pre-seed an external line with seq=10 before Trace opens without _open()
     events_path.write_text(json.dumps({"seq": 10, "ts": 1.0, "type": "obs", "agent": "ext"}) + "\n", encoding="utf-8")
 
     async def _run() -> None:
@@ -198,7 +197,6 @@ def test_s3_memory_headers_cache_observes_external_and_internal_edits(tmp_path: 
     assert len(h1) == 1
     assert h1[0].description == "first version"
 
-    # Second call hits cache with identical result
     h2 = store.headers()
     assert h2 == h1
 
@@ -209,7 +207,6 @@ def test_s3_memory_headers_cache_observes_external_and_internal_edits(tmp_path: 
     h3 = store.headers()
     assert h3[0].description == "secnd version"
 
-    # Internal write invalidates immediately
     write_memory_checked(
         store,
         "beta.md",
@@ -219,12 +216,10 @@ def test_s3_memory_headers_cache_observes_external_and_internal_edits(tmp_path: 
     h4 = store.headers()
     assert {h.rel for h in h4} == {"alpha.md", "beta.md"}
 
-    # Internal delete invalidates immediately
     delete_memory(store, "beta.md")
     h5 = store.headers()
     assert [h.rel for h in h5] == ["alpha.md"]
 
-    # External file removal observed immediately
     topic.unlink()
     assert store.headers() == []
 
@@ -252,7 +247,6 @@ def test_s3_keyword_recall_matches_reference_and_safe_root_cache(tmp_path: Path)
             assert actual == expected
             sel = await select_relevant_memories(headers, prompt, None, recent_tools=list(q.get("recent_tools") or []))
             assert sel.headers == expected
-            # Sanity check token cache matches raw _tokens
             if actual:
                 strong, weak_only = _header_token_sets(actual[0])
                 raw_s = _tokens(actual[0].name)
@@ -280,7 +274,6 @@ def test_s3_keyword_recall_matches_reference_and_safe_root_cache(tmp_path: Path)
     assert round(micro_f1, 4) == 0.1779
     assert round(macro_f1, 4) == 0.1700
 
-    # is_safe_memory_root caches consistently and rejects .git override
     good_store = FileMemoryStore(root=tmp_path / "safe_mem", scope="project", source="env")
     bad_store = FileMemoryStore(root=tmp_path / ".git" / "mem", scope="project", source="env")
     assert is_safe_memory_root(good_store, tmp_path) is True
@@ -301,18 +294,15 @@ def test_s4_worktree_caching_never_caches_failures_or_dirty_state(
     repo.mkdir()
     mgr = WorktreeManager(repo)
 
-    # Non-git dir: must NOT cache failure
     assert mgr.is_git() is False
     assert mgr.repo_status() == (False, [])
 
-    # Initialized empty repo (no commits yet): still False, still NOT cached
     _git(repo, "init")
     _git(repo, "config", "user.email", "test@example.com")
     _git(repo, "config", "user.name", "Test")
     assert mgr.is_git() is False
     assert mgr.repo_status() == (False, [])
 
-    # First commit: same WorktreeManager instance immediately succeeds
     (repo / "README.md").write_text("hello\n", encoding="utf-8")
     _git(repo, "add", "README.md")
     _git(repo, "commit", "-m", "init")
@@ -340,14 +330,12 @@ def test_s4_worktree_caching_never_caches_failures_or_dirty_state(
         )
 
     monkeypatch.setattr(wt_mod.subprocess, "run", counting_run)
-    # Warm single-call repo_status(): exactly 1 git subprocess
     count = 0
     ok, dirty = mgr.repo_status()
     assert ok is True
     assert dirty == []
     assert count == 1
 
-    # Dirty state must NEVER be cached
     (repo / "untracked.txt").write_text("dirty\n", encoding="utf-8")
     count = 0
     ok2, dirty2 = mgr.repo_status()
@@ -356,7 +344,6 @@ def test_s4_worktree_caching_never_caches_failures_or_dirty_state(
     assert count == 1
     (repo / "untracked.txt").unlink()
 
-    # Repeated 5x check cycle on fresh WorktreeManager: <= 16 spawns (down from 75)
     fresh = WorktreeManager(repo)
     count = 0
     for _ in range(5):
@@ -367,7 +354,6 @@ def test_s4_worktree_caching_never_caches_failures_or_dirty_state(
     assert count <= 16
     monkeypatch.undo()
 
-    # remove() refuses dirty worktree and deletes clean worktree
     wt1 = mgr.get("1")
     assert wt1 is not None
     (wt1.path / "dirty.txt").write_text("x\n", encoding="utf-8")
@@ -415,18 +401,15 @@ def test_s5_transcript_streaming_cjk_ansi_fit_and_cut_parity() -> None:
     ]
     for chunk in stream:
         tr.write(chunk)
-        # Incremental open_rows must match fresh coalesce+wrap byte-for-byte
         expected = wrap_fragments(_coalesce_fragments(tr.open), tr.width) if tr.open else [[]]
         assert tr._ensure_open_rows() == expected
 
-    # Resize triggers full re-wrap cleanly
     for w in (1, 5, 13, 40, 20):
         tr.resize(w, 6)
         tr.write("中a")
         expected = wrap_fragments(_coalesce_fragments(tr.open), tr.width) if tr.open else [[]]
         assert tr._ensure_open_rows() == expected
 
-    # Trim keeps exact max_lines and dropped count
     for i in range(25):
         tr.write(f"line-{i}\n")
     assert len(tr.lines) == 10
@@ -501,11 +484,9 @@ def test_s6_iter_response_lines_split_crlf_and_200kb_frame() -> None:
     for chunks in cases:
         assert asyncio.run(_collect(chunks)) == _ref_lines(chunks), f"mismatch on {chunks!r}"
 
-    # 1-byte chunk splitting of tricky CRLF/CR/LF string
     tricky = "a\r\nb\rc\n\nd\r\n\re"
     assert asyncio.run(_collect(list(tricky))) == _ref_lines(list(tricky))
 
-    # 200KB single line in 512-byte chunks
     big = "data: " + ("a" * 200_000) + "\n\n"
     big_chunks = [big[i:i + 512] for i in range(0, len(big), 512)]
     assert asyncio.run(_collect(big_chunks)) == _ref_lines(big_chunks)
@@ -514,7 +495,6 @@ def test_s6_iter_response_lines_split_crlf_and_200kb_frame() -> None:
 def test_s6_repetition_detector_parity() -> None:
     from penna.model.repetition import RepetitionConfig, RepetitionDetector
 
-    # Phrase loop caught across 1-char, 3-char, and whole-string feeds
     phrase = "repeating-phrase-with-enough-distinct-chars-123456! "
     full_phrase = ("unique lead-in header 0123456789 " * 50) + (phrase * 5)
     for step in (1, 3, len(full_phrase)):
@@ -527,7 +507,6 @@ def test_s6_repetition_detector_parity() -> None:
         assert alert is not None
         assert alert.reason == "phrase_loop"
 
-    # Line loop caught identically across chunking
     line = "duplicate status line 98765\n"
     full_lines = line * 6
     for step in (2, 7, len(full_lines)):
@@ -540,7 +519,6 @@ def test_s6_repetition_detector_parity() -> None:
         assert alert is not None
         assert alert.reason == "line_loop"
 
-    # Runaway cap still triggers
     det_run = RepetitionDetector(RepetitionConfig(max_channel_chars=100))
     res = det_run.feed("text", "".join(f"{i:02d}" for i in range(60)))
     assert res is not None and res.reason.startswith("runaway:")
@@ -590,7 +568,6 @@ def test_s7_session_incremental_replay_matches_unanswered_oracle(tmp_path: Path)
         if r["kind"] == "turn_cancelled":
             assert s_inc._cancelled == expected_cancelled
 
-    # Direct external mutation safety check
     s_inc.messages.append({
         "role": "assistant", "content": "",
         "tool_calls": [{"id": "ext1", "function": {"name": "Read", "arguments": "{}"}}],
@@ -623,11 +600,9 @@ def test_s7_compact_search_and_redact_parity(tmp_path: Path) -> None:
             b = select_recent_tail(msgs, keep_turns=10, max_tokens=max_tok, max_tail_rounds=max_rounds, memo=memo)
             assert a == b
             if max_rounds > 0 and len(a) > 0:
-                # Never exceeds max_rounds unless forced by unread round
                 rounds = sum(1 for m in a if m.get("role") == "assistant" and m.get("tool_calls"))
                 assert rounds <= max_rounds
 
-    # Single-parse externalize_tool_call_inputs handles malformed & oversized Write
     bad_msgs: list[dict[str, object]] = [
         {"role": "assistant", "content": "", "tool_calls": [{"id": "m1", "function": {"name": "Write", "arguments": "{bad json" + ("x" * 2000)}}]},
         {"role": "tool", "tool_call_id": "m1", "content": "error: bad json"},
@@ -646,7 +621,6 @@ def test_s7_compact_search_and_redact_parity(tmp_path: Path) -> None:
     res = ignored_dirs(tmp_path)
     assert "bravo" in res and "alpha" not in res
 
-    # redact parity for Bearer + kv secret in same line and clean text
     mixed = "Authorization: Bearer abcdef123456 token=supersecret999"
     red = redact(mixed)
     assert "abcdef123456" not in red and "supersecret999" not in red
