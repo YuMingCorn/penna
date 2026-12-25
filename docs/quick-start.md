@@ -72,9 +72,11 @@ A fresh install starts with an empty model pool so nothing connects until you co
 
 ### Option A: Interactive setup (`/model`)
 
+All interactive panels use six-key D-pad navigation (`↑`/`↓`/`←`/`→`, `Enter`, `Esc`) with inline action strips and no single-letter hotkeys:
+
 1. Type `/model` to open the **Models** tab in `/settings`.
-2. Press `a` to add a **Model Node** (pick a provider template or enter your own OpenAI-compatible, Anthropic, Gemini, or OpenAI Codex endpoint).
-3. Press `p` to run a 5-second `GET /models` health probe.
+2. Navigate to the bottom `[+ 新增模型…]` Creation Slot and press `Enter` to add a **Model Node** (pick a provider template or enter your own OpenAI-compatible, Anthropic, Gemini, or OpenAI Codex endpoint).
+3. Use a node's inline `[探測]` action or the top toolbar `[全部探測]` button to run a 5-second `GET /models` health probe.
 4. Assign a role route (`lead`, `subagent`, `classifier`, `compact`) or `tier1`/`tier2` tiers.
 
 API keys are stored only in `~/.penna/.env` and never written to `settings.json`.
@@ -107,7 +109,8 @@ Type `/help` inside a session to list every slash command. Common zero-argument 
 - `/settings` — edit `Config`, `Models`, and `Constants` across `user` and `project` scopes
 - `/mode` — switch permission modes
 - `/rewind` — branch conversation history and/or restore workspace files from a checkpoint
-- `/agents` — inspect running/recent background activity and named agents (`Alt+J`)
+- `/jobs` — open the History Inspector for running/recent background activity
+- `/agents` — list named agent definitions
 - `/plugins`, `/memory`, `/mcp`, `/trace`, `/diff`, `/context`, `/trust`
 
 ### Single-shot & Unix pipe mode (`-p`)
@@ -116,7 +119,7 @@ Run penna headlessly in scripts or CI:
 
 ```bash
 penna -p "Summarize the failing tests" --output-format text
-penna -p "List public functions in src/" --output-format json
+penna -p "Extract API routes" --output-format json --output-schema schema.json
 penna -p "Inspect build logs" --output-format stream-json
 ```
 
@@ -124,7 +127,7 @@ Single-shot mode denies interactive prompts and exits `0` on `end_turn` or `1` o
 
 ### CLI flags & subcommands
 
-Common flags: `--workdir`, `--mode`, `--base-url`, `--model`, `--effort`, `--api-key`, `--continue`, `--resume <id>`, `--tui`, `--no-tui`, `--trust`, `--allow-memory-write`, `--trace`, `--version`.
+Common flags: `--workdir`, `--mode`, `--base-url`, `--model`, `--effort`, `--api-key`, `--output-format`, `--output-schema`, `--continue`, `--resume <id>`, `--tui`, `--no-tui`, `--trust`, `--allow-memory-write`, `--trace`, `--version`.
 
 | Subcommand | Purpose |
 |---|---|
@@ -132,7 +135,8 @@ Common flags: `--workdir`, `--mode`, `--base-url`, `--model`, `--effort`, `--api
 | `penna config [list\|get\|set\|reset]` | Read or write layered settings (`user`, `project`, `local`). |
 | `penna plugin [list\|add\|install\|remove\|enable\|disable\|trust\|untrust\|marketplace]` | Manage plugin packs and marketplaces (alias: `plugins`). |
 | `penna skills [name\|add\|remove]` | List, inspect, install, or remove skills. |
-| `penna trace export <path> -o <out.jsonl> --format sft\|atif` | Export opt-in execution traces to OpenAI Chat SFT JSONL or Harbor ATIF v2.0 NDJSON (redacted by default; pass `--no-redact` to disable). |
+| `penna trace [inspect\|cache\|diff\|replay\|export]` | Inspect, attribute KV-cache hits, diff, deterministically replay, or export execution traces (redacted by default; pass `--no-redact` to disable). |
+| `penna acp` | Start the Agent Client Protocol (`stdio`) server. |
 
 ---
 
@@ -163,9 +167,12 @@ penna --trace
 PENNA_TRACE=1 penna
 ```
 
-You can also toggle tracing mid-session with `/trace`, and export recorded runs with:
+You can also toggle tracing mid-session with `/trace`, then inspect, analyze, replay, or export recorded runs (secret redaction is enabled by default):
 
 ```bash
+penna trace inspect ~/.penna/projects/<workdir>/traces/<run-id> --html report.html
+penna trace cache ~/.penna/projects/<workdir>/traces/<run-id>
+penna trace replay ~/.penna/projects/<workdir>/traces/<run-id> --strict
 penna trace export ~/.penna/projects/<workdir>/traces/<run-id> -o out.jsonl --format sft
 penna trace export ~/.penna/projects/<workdir>/traces/<run-id> -o out.ndjson --format atif
 ```

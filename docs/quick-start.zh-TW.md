@@ -72,9 +72,11 @@ penna
 
 ### 方式 A：互動式設定（`/model`）
 
+所有互動管理面板皆採 6 鍵方向鍵導覽（`↑`/`↓`/`←`/`→`、`Enter`、`Esc`）搭配行內動作條，不使用單鍵熱鍵：
+
 1. 輸入 `/model` 開啟 `/settings` 內的 **Models** 分頁。
-2. 按 `a` 新增模型節點（可選供應商範本，或手動填入 OpenAI 相容、Anthropic、Gemini、OpenAI Codex 端點）。
-3. 按 `p` 執行 5 秒 `GET /models` 健康探測。
+2. 移至列表尾端的 `[+ 新增模型…]` 建立槽位按 `Enter` 新增模型節點（可選供應商範本，或手動填入 OpenAI 相容、Anthropic、Gemini、OpenAI Codex 端點）。
+3. 選取節點行內 `[探測]` 或頂端工具列 `[全部探測]` 執行 5 秒 `GET /models` 健康探測。
 4. 指派角色路由（`lead`、`subagent`、`classifier`、`compact`）或 `tier1`/`tier2` 層級。
 
 API 金鑰只存放於 `~/.penna/.env`，不會寫入 `settings.json`。
@@ -107,7 +109,8 @@ penna --base-url http://127.0.0.1:11434/v1 --model qwen3-coder:30b --api-key oll
 - `/settings` — 編輯 `user` 與 `project` 範圍的 `Config`、`Models`、`Constants`
 - `/mode` — 切換權限模式
 - `/rewind` — 回溯對話分支與／或從檢查點還原工作區檔案
-- `/agents` — 檢視背景活動與具名子代理（`Alt+J`）
+- `/jobs` — 開啟背景活動紀錄檢視器（執行中／近期背景任務與子代理）
+- `/agents` — 檢視具名子代理（Named Agents）定義清單
 - `/plugins`、`/memory`、`/mcp`、`/trace`、`/diff`、`/context`、`/trust`
 
 ### 單次執行與管線模式（`-p`）
