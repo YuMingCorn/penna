@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import logging
 import os
 import signal
 import threading
@@ -12,6 +13,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from penna.cli.term import flush_stdio, restore_windows_console
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     import asyncio
@@ -338,8 +341,8 @@ async def teardown_session(
         for unsub in unsub_ui_listeners:
             try:
                 unsub()
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception:  # noqa: BLE001 - continue teardown if unsubscribe fails
+                logger.debug("UI listener unsubscribe failed", exc_info=True)
         if screen is not None:
             if state.mode is ShutdownMode.FORCED_CTRL_C:
                 screen.restore_terminal_now(replay=True)

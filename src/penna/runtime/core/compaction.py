@@ -1075,7 +1075,8 @@ async def _execute_summary_call(
                     reservation.release()
                     reservation = None
                 fallback = await _dispatch_summary(agent, deferrable=False, background=False, explicit="tier1")
-                assert fallback is not None
+                if fallback is None:
+                    raise RuntimeError("tier1 compaction dispatch returned None")
                 dispatched = fallback
                 reservation = fallback.reservation
         timeout_s = _effective_summary_timeout_s(dispatched.model)
@@ -1190,7 +1191,8 @@ class LLMSummarizer:
                                protect=(), spill_dir=spill_dir, workdir=agent.scope.workdir, session_path=session_path)
         try:
             dispatched = await _dispatch_summary(agent, deferrable=False, background=False)
-            assert dispatched is not None
+            if dispatched is None:
+                raise RuntimeError("non-deferrable compaction dispatch returned None")
         except NoModelConfiguredError as e:
             session.log("summary_failed", agent=name, error=redact(f"{type(e).__name__}: {e}"))
             tokens.low_yield_clears = 0

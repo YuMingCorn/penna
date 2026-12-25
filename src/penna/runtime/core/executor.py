@@ -12,7 +12,6 @@ from typing import (
     TYPE_CHECKING,
     Any,
     NamedTuple,
-    cast,
 )
 
 from penna.config.defaults import int_constant
@@ -981,9 +980,13 @@ class StreamingToolExecutor:
 
 def _sync_runner(run: Any) -> Callable[[dict[str, Any], ToolContext], Any] | None:
     fn = getattr(run, "sync_fn", None)
-    if callable(fn):
-        return cast(Callable[[dict[str, Any], ToolContext], Any], fn)
-    return None
+    if not callable(fn):
+        return None
+
+    def _call(args: dict[str, Any], ctx: ToolContext) -> Any:
+        return fn(args, ctx)
+
+    return _call
 
 
 def _discard_task_exception(task: asyncio.Future[Any]) -> None:

@@ -144,7 +144,8 @@ class PennaHistory:
 
     def _trim(self) -> None:
         """裁回最新 size 筆：先寫同一資料夾的暫存檔（mkstemp 在 POSIX 上是 0600，os.replace 會把這個權限帶過去），再整個換上。"""
-        assert self.path is not None
+        if self.path is None:
+            raise RuntimeError("PennaHistory._trim requires a path")
         with file_lock(self.path.with_suffix(".lock"), 5.0):
             records, _ = self._scan()
             kept = records[-self.size:]

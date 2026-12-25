@@ -73,7 +73,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, Literal
 
 import httpx
 
@@ -88,7 +88,7 @@ from penna.utils import events as ev
 from penna.utils.humanize import fmt_bytes
 from penna.utils.json_text import loads_untrusted
 from penna.utils.redact import scrub_error_text
-from penna.utils.shell import ProcessTree, collect, decode
+from penna.utils.shell import collect, decode
 
 HookEvent = Literal["before_tool", "after_tool", "after_edit", "on_stop", "on_error", "on_permission_denied",
                     "session_start", "session_end", "user_prompt_submit", "subagent_start", "subagent_stop",
@@ -625,7 +625,7 @@ class HookDispatcher:
             return HookOutcome(error=f"無法執行：{e}"), None
         # 用 ASCII 跳脫：Windows 上的 hook 程式常以 cp950 讀 stdin，非 ASCII 字元會解碼失敗
         data = json.dumps(payload, ensure_ascii=True).encode("ascii")
-        res = await collect(proc, cast(ProcessTree, tree), spec.timeout, data)
+        res = await collect(proc, tree, spec.timeout, data)
         if res.timed_out:
             return HookOutcome(error=f"逾時（{spec.timeout} 秒）"), None
         if res.output_truncated:

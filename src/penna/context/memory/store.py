@@ -15,7 +15,7 @@ from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path, PurePosixPath
-from typing import Any, Literal, Protocol, cast, get_args
+from typing import Any, Literal, Protocol, get_args
 from urllib.parse import quote, unquote
 
 from penna.config.defaults import int_constant
@@ -339,6 +339,18 @@ def file_sha256(path: Path | str) -> str:
     return h.hexdigest()
 
 
+def _as_memory_type(kind: str) -> MemoryType | None:
+    if kind == "user":
+        return "user"
+    if kind == "feedback":
+        return "feedback"
+    if kind == "project":
+        return "project"
+    if kind == "reference":
+        return "reference"
+    return None
+
+
 @dataclass(frozen=True)
 class MemoryHeader:
     rel: str
@@ -393,7 +405,6 @@ class FileMemoryStore:
         found: list[MemoryHeader] = []
         scope = self.scope
         reserved = _RESERVED_ROOT_FILES
-        valid_types = MEMORY_TYPES
         reparse_attr = _REPARSE_POINT_ATTR
         stack: list[tuple[str, str, int]] = [(root_abs, "", 0)]
         while stack:
@@ -458,7 +469,7 @@ class FileMemoryStore:
                         rel=rel,
                         name=head_name,
                         description=" ".join(meta.get("description", "").split()),
-                        type=cast(MemoryType, kind) if kind in valid_types else None,
+                        type=_as_memory_type(kind),
                         mtime=mtime,
                         scope=scope,
                         modified=_valid_iso_date(meta.get("modified", "")),

@@ -137,7 +137,8 @@ class OAuthTokenStore:
             self._load()
 
     def _load(self) -> None:
-        assert self._path is not None
+        if self._path is None:
+            raise RuntimeError("OAuthTokenStore._load requires a path")
         try:
             raw = json.loads(self._path.read_text(encoding="utf-8"))
         except (OSError, ValueError):

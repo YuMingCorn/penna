@@ -14,7 +14,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal
 
 from penna.context.config import user_project_dir
 from penna.trace.observability import trace_for_session
@@ -532,7 +532,7 @@ class Session:
         self.sandbox_status: dict[str, Any] | None = sandbox_status
         self._trace: Trace | None = None
         if self.persist and self.trace_enabled:
-            self._trace = cast("Trace | None", trace_for_session(self))
+            self._trace = trace_for_session(self)
         self.recovery = Recovery()
         self._read_only: dict[str, bool] = {}
         self._cancelled: set[str] = set()
@@ -1118,7 +1118,7 @@ class Session:
             self.trace_enabled = True
             return self._trace
         self.trace_enabled = True
-        self._trace = cast("Trace | None", trace_for_session(self))
+        self._trace = trace_for_session(self)
         return self._trace
 
     def disable_trace(self) -> None:

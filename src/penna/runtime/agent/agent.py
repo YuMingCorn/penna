@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import itertools
+import logging
 import os
 import threading
 import time
@@ -10,6 +11,8 @@ from collections.abc import Callable, Collection, Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+
+logger = logging.getLogger(__name__)
 
 from penna.config.defaults import int_constant
 from penna.config.primitives import ChildEnv
@@ -199,8 +202,8 @@ class RuntimeServices:
         if sink is not None:
             try:
                 sink(event)
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception:  # noqa: BLE001 - isolate background event sink errors
+                logger.debug("background event sink failed", exc_info=True)
 
     async def aclose(self, closer_timeout_s: float = 2.5) -> None:
         self.permission_queue.deny_all("shutdown")

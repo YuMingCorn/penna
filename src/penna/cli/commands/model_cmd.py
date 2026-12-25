@@ -114,7 +114,7 @@ async def _cmd_model_route(app: App, scope: str, args_parts: list[str]) -> Resul
         "/model route",
     )
     note = f"（已寫入 {scope}：{path}）" if saved else "（僅本次對話有效）"
-    c.print(Text(f"已將角色 {role} 分流至節點 {node_name}（{new_model.name or mask_url_password(new_model.base_url)}）{note}",
+    c.print(Text(f"已將角色 {role} 分流至節點 {node_name}（{new_model.name or mask_url_password(str(getattr(new_model, 'base_url', '')))}）{note}",
                  style="green"))
     if role == "classifier" and not bool(getattr(app.cfg, "llm_judges_enabled", False)):
         c.print(Text(CLASSIFIER_FAIL_CLOSED_REMINDER, style="yellow"), soft_wrap=True)

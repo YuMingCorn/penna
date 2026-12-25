@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import logging
 import re
 import shlex
 import time
@@ -19,6 +20,8 @@ if TYPE_CHECKING:
 from rich.console import Console
 from rich.markdown import Markdown
 from rich.text import Text
+
+logger = logging.getLogger(__name__)
 
 import penna.cli.clipboard as clipboard
 from penna import __version__
@@ -498,8 +501,8 @@ async def cmd_clear(app: App, args: str) -> Result | None:
                     mark_dirty("status")
         except asyncio.CancelledError:
             raise
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception:  # noqa: BLE001 - best-effort background teardown
+            logger.debug("background session teardown failed", exc_info=True)
 
     app.spawn_background_task(_teardown())
 

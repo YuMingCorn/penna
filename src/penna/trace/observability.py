@@ -18,7 +18,10 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from penna.trace.recorder import Trace
 
 from penna.config.defaults import float_constant, int_constant
 from penna.utils.json_text import dumps_utf8_safe
@@ -36,8 +39,11 @@ def register_trace_factory(factory: Callable[[Any], Any]) -> None:
     _TRACE_FACTORY = factory
 
 
-def trace_for_session(session: Any) -> Any:
-    return _TRACE_FACTORY(session) if _TRACE_FACTORY is not None else None
+def trace_for_session(session: Any) -> Trace | None:
+    if _TRACE_FACTORY is None:
+        return None
+    trace: Trace | None = _TRACE_FACTORY(session)
+    return trace
 
 
 def scrub(value: Any, depth: int = 0) -> Any:

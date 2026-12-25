@@ -5,7 +5,7 @@ import os
 import posixpath
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 from penna.config.defaults import int_constant
 from penna.context.compact import estimate_text
@@ -199,11 +199,13 @@ def memory_stores(ctx: ToolContext) -> Sequence[FileMemoryStore]:
     agent = ctx.agent
     if agent is None:
         return ()
-    stores = getattr(agent.services.permissions, "memory_stores", ())
-    if stores:
-        return cast(Sequence[FileMemoryStore], stores)
-    project = getattr(agent.services, "project", None)
-    return cast(Sequence[FileMemoryStore], getattr(project, "memory_stores", ())) if project is not None else ()
+    raw_stores = getattr(agent.services.permissions, "memory_stores", ())
+    if not raw_stores:
+        project = getattr(agent.services, "project", None)
+        raw_stores = getattr(project, "memory_stores", ()) if project is not None else ()
+    if not isinstance(raw_stores, Sequence) or isinstance(raw_stores, (str, bytes)):
+        return ()
+    return tuple(s for s in raw_stores if isinstance(s, FileMemoryStore))
 
 
 def read_hashes(ctx: ToolContext) -> dict[Path, str]:

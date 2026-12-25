@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import importlib.util
+import logging
 import sys
 import threading
 from collections import deque
@@ -15,6 +16,8 @@ from typing import Any
 
 from rich.console import Console
 from rich.text import Text
+
+logger = logging.getLogger(__name__)
 
 from penna.cli.ask_form import (
     QuestionForm,
@@ -742,8 +745,8 @@ class InputRouter:
                 )
             except EOFError:
                 raise
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception:  # noqa: BLE001 - fall back to console prompt
+                logger.debug("TTY prompt failed; falling back to console", exc_info=True)
 
         if self.console is not None:
             if prompt:
@@ -819,8 +822,8 @@ class InputRouter:
             form = QuestionForm(questions, who=who)
             try:
                 return await self._run_tty(lambda: self._tty_form_sync(form))
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception:  # noqa: BLE001 - fall back to console form
+                logger.debug("TTY form failed; falling back to console", exc_info=True)
         answers: list[ev.QuestionAnswer] = []
         for index, q in enumerate(questions, 1):
             if self.eof:
@@ -1100,7 +1103,8 @@ class InputRouter:
             return None
         if p is not None and (h_idx is None or p[0] >= h_seq):
             return str(self.prompts.pop_at(p[1]))
-        assert h_idx is not None
+        if h_idx is None:
+            raise RuntimeError("expected held prompt index")
         item = self._held.pop(h_idx)
         self._waiting_changed()
         return str(item.line)

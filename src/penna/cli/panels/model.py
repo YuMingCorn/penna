@@ -10,12 +10,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
 from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 
 from prompt_toolkit.utils import get_cwidth
+
+logger = logging.getLogger(__name__)
 
 from penna.cli.keymap import (
     CURSOR_MARK,
@@ -854,8 +857,8 @@ class NodeForm:
         if task is not None:
             try:
                 task.cancel()
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception:  # noqa: BLE001 - ignore cancel failures on closing loop
+                logger.debug("probe task cancel failed", exc_info=True)
 
     def _keys(self) -> list[str]:
         return param_keys(self.draft, capabilities=self._effective_capabilities()) + (
@@ -1032,7 +1035,8 @@ class NodeForm:
         self.message = None
 
     def _handle_slider_pick(self, key: str) -> None:
-        assert self.picking_slider is not None
+        if self.picking_slider is None:
+            raise RuntimeError("picking_slider is not active")
         field_key, idx = self.picking_slider
         spec = self._slider_spec(field_key)
         if spec is None:
@@ -1072,7 +1076,8 @@ class NodeForm:
         self.message = None
 
     def _handle_choice_pick(self, key: str) -> None:
-        assert self.picking_choice is not None
+        if self.picking_choice is None:
+            raise RuntimeError("picking_choice is not active")
         field_key, idx = self.picking_choice
         options = CHOICES[field_key]
         action, nxt = OptionPicker(options, idx).step(key)
@@ -1254,7 +1259,8 @@ class NodeForm:
             self._probe_task = asyncio.run_coroutine_threadsafe(coro, loop)
 
     async def _execute_test_probe(self, cfg: Any, gen: int, fp: tuple[Any, ...]) -> None:
-        assert self.probe_config is not None
+        if self.probe_config is None:
+            raise RuntimeError("probe_config is not configured")
         try:
             info = await self.probe_config(cfg)
         except asyncio.CancelledError:

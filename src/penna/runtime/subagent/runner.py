@@ -6,7 +6,7 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 from penna.config.defaults import float_constant
 from penna.config.modes import MODES, never_asks
@@ -689,7 +689,10 @@ async def _run_foreground_subagent(ctx: _SubagentRun) -> ToolOutput:
         if tctx.can_use_tool is None:
             msg = f"非互動模式，無法向使用者確認：{req.reason}" if req.reason else "非互動模式，無法向使用者確認"
             return PermissionResult(False, msg, source="non_interactive")
-        return cast(PermissionResult, await tctx.can_use_tool(req))
+        res = await tctx.can_use_tool(req)
+        if not isinstance(res, PermissionResult):
+            raise TypeError(f"can_use_tool must return PermissionResult, got {type(res).__name__}")
+        return res
 
     report = _progress_reporter(tctx)
 
@@ -847,7 +850,8 @@ async def _acquire_subagent_model(
             decision = await pool.dispatch_auxiliary(
                 "subagent", explicit=node_hint, deferrable=False, background=background,
             )
-            assert decision is not None
+            if decision is None:
+                raise RuntimeError("non-deferrable subagent dispatch returned None")
             child_model: ModelClient = decision.model
             reservation = decision.reservation
         elif hasattr(pool, "for_subagent"):
@@ -932,7 +936,8 @@ def _bind_subagent_task(
     handed_task_id = ""
     if bound_task is not None:
         if mode != "plan":
-            assert parent.services.tasks is not None
+            if parent.services.tasks is None:
+                raise RuntimeError("task store required to update bound task")
             try:
                 bound_task, _ = parent.services.tasks.update(
                     bound_task.id, agent=name, status="in_progress", owner=name,

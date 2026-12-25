@@ -239,7 +239,7 @@ class TaskChanged(Event):
     subject: str
     status: str
     owner: str = ""
-    action: Literal["created", "updated"] = "updated"
+    action: Literal["created", "updated", "deleted"] = "updated"
 
 
 @dataclass(kw_only=True, slots=True)

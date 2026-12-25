@@ -3,13 +3,14 @@ from __future__ import annotations
 import asyncio
 import codecs
 import itertools
+import logging
 import re
 import time
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 from penna.config.defaults import float_constant, int_constant
 from penna.sandbox.sandbox import (
@@ -20,6 +21,8 @@ from penna.sandbox.sandbox import (
 from penna.tools.base import Tool, ToolContext, ToolOutput, obj
 from penna.tools.remote.transport import RemoteConnectionError, RemoteRpcError
 from penna.utils.humanize import fmt_bytes
+
+logger = logging.getLogger(__name__)
 from penna.utils.shell import (
     MAX_STREAM_BYTES,
     PIPE_CLOSE_GRACE_S,
@@ -228,8 +231,8 @@ class JobManager:
         for cb in list(self._listeners):
             try:
                 cb()
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception:  # noqa: BLE001 - isolate job store listener errors
+                logger.debug("job store listener failed", exc_info=True)
 
     def live_count(self) -> int:
         return sum(1 for j in self.jobs.values() if not j.done) + self._reserved_slots
@@ -287,7 +290,8 @@ class JobManager:
 
     async def _pump(self, job: Job) -> None:
         stdout = job.proc.stdout
-        assert stdout is not None
+        if stdout is None:
+            raise RuntimeError("background job stdout pipe is missing")
         dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
 
         async def read() -> None:
@@ -577,10 +581,15 @@ def _effective_bash_policy(args: dict[str, Any], ctx: ToolContext) -> SandboxPol
 async def _start_job(command: str, ctx: ToolContext, monitor: Monitor | None = None,
                      *, sandbox_policy: SandboxPolicy | None = None) -> Job:
     policy = ctx.sandbox_policy if sandbox_policy is None else sandbox_policy
-    return cast(Job, await ctx.jobs.start(command, ctx.workdir, ctx.agent_name, ctx.child_env.environ_without_secrets(),
-                                limit=ctx.max_background_jobs,
-                                wal=ctx.session.log if ctx.session is not None else None, monitor=monitor,
-                                sandbox_policy=policy))
+    job = await ctx.jobs.start(
+        command, ctx.workdir, ctx.agent_name, ctx.child_env.environ_without_secrets(),
+        limit=ctx.max_background_jobs,
+        wal=ctx.session.log if ctx.session is not None else None, monitor=monitor,
+        sandbox_policy=policy,
+    )
+    if not isinstance(job, Job):
+        raise TypeError(f"jobs.start must return Job, got {type(job).__name__}")
+    return job
 
 
 async def _monitor(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
@@ -709,7 +718,7 @@ async def _run_bash(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
     timeout = max(1, min(int(args.get("timeout") or 120), int_constant("BASH_MAX_TIMEOUT")))
     proc, tree = await spawn_sandboxed_shell(command, ctx.workdir, env=ctx.child_env.environ_without_secrets(),
                                              policy=policy)
-    res = await collect(proc, cast(ProcessTree, tree), timeout,
+    res = await collect(proc, tree, timeout,
                         on_progress=lambda n: ctx.report_progress(f"已讀取 {fmt_bytes(n)}"))
     raw_output = decode(res.stdout)
     nul_count = raw_output.count("\x00")

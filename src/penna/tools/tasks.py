@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Awaitable, Callable, Sequence
-from typing import Any, Literal, cast
+from typing import Any, Literal
 
 from penna.task.store import STATUSES, Task, TaskError, TaskStore
 from penna.task.worktree import WorktreeError, WorktreeManager
@@ -336,7 +336,7 @@ async def _update_task(store: TaskStore, args: dict[str, Any], tctx: ToolContext
         except TaskError as e:
             return ToolOutput(f"Error: {e}", True)
         tctx.send(ev.TaskChanged(task_id=gone.id, subject=gone.subject, status="deleted", owner=gone.owner,
-                                 action=cast(Literal["created", "updated"], "deleted")))
+                                 action="deleted"))
         return ToolOutput(f"Deleted task #{gone.id}: {gone.subject}\n\n{store.render()}")
     add = [b for b in _ids(args.get("addBlockedBy")) if b != tid]
     remove = _ids(args.get("removeBlockedBy"))

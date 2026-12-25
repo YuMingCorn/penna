@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import logging
 import os
 import sys
 import threading
@@ -12,6 +13,8 @@ from collections.abc import Callable, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
+
+logger = logging.getLogger(__name__)
 
 from prompt_toolkit.application import Application
 from prompt_toolkit.application.current import set_app
@@ -908,7 +911,7 @@ class FullScreen:
                     self._notice_until = None
                     self._request_frame()
             except Exception:
-                pass
+                logger.debug("status tick failed", exc_info=True)
 
     def _poll_activity_and_dock(
         self, now: float, sec: int, last_footer_sec: int, last_digest_at: float

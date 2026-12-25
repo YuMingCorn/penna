@@ -319,7 +319,7 @@ def print_model_table(app: App) -> None:
             "—" if cloud else engine,
             ncfg.tier,
             m.name or "(自動)",
-            mask_url_password(m.base_url),
+            mask_url_password(str(getattr(m, "base_url", ""))),
             *([_key_label(ncfg)] if any_key else []),
             ", ".join(roles) or "—",
             pool.circuit_label(nname),
@@ -482,7 +482,7 @@ async def register_node(app: App, scope: str, ncfg: Any) -> None:
     key_note = ""
     if ncfg.api_key_env:
         key_note = f"，API key 讀自環境變數 {ncfg.api_key_env}" + ("（你給的金鑰存在 ~/.penna/.env）" if stored else "")
-    shown = mask_url_password(pool.configs[nname].base_url or pool.models[nname].base_url)   # 雲端官方端點：設定是空的
+    shown = mask_url_password(pool.configs[nname].base_url or str(getattr(pool.models[nname], "base_url", "")))   # 雲端官方端點：設定是空的
     c.print(Text(f"已新增節點 {nname} → {shown} [{ncfg.tier}]{key_note} {note}", style="green"))
     if key_warning:
         c.print(Text(key_warning, style="yellow"), soft_wrap=True)

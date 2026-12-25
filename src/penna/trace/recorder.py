@@ -83,11 +83,14 @@ import asyncio
 import atexit
 import hashlib
 import json
+import logging
 import os
 import re
 import sys
 import tempfile
 import threading
+
+logger = logging.getLogger(__name__)
 import time
 import weakref
 from collections import deque
@@ -127,8 +130,8 @@ def _flush_all_traces() -> None:
     for t in list({*list(_OPEN.values()), *list(_ALL_TRACES)}):
         try:
             t.close(timeout=5.0)
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception:  # noqa: BLE001 - continue flushing remaining traces on exit
+            logger.debug("trace close failed during atexit", exc_info=True)
 
 
 atexit.register(_flush_all_traces)

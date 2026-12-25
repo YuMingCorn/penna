@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
+
+logger = logging.getLogger(__name__)
 
 from penna.cli.keymap import (
     CURSOR_MARK,
@@ -265,8 +268,8 @@ class SettingsPanel:
         for task in tasks:
             try:
                 task.cancel()
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception:  # noqa: BLE001 - ignore cancel failures on closing loop
+                logger.debug("probe task cancel failed", exc_info=True)
 
     def _close(self) -> None:
         self._cancel_probes()
@@ -915,7 +918,8 @@ class SettingsPanel:
         self.message = None
 
     def _handle_model_pick(self, key: str) -> None:
-        assert self.model_picking is not None
+        if self.model_picking is None:
+            raise RuntimeError("model_picking is not active")
         kind, target, idx = self.model_picking
         options = self._model_pick_options(kind)
         action, nxt = step_option_key(len(options), idx, key)
@@ -1032,7 +1036,8 @@ class SettingsPanel:
         handle.add_done_callback(self._probe_tasks.discard)
 
     async def _run_probes_concurrent(self, items: list[tuple[str, Any, int, tuple[object, ...]]]) -> None:
-        assert self._models is not None and self._models.probe_node is not None
+        if self._models is None or self._models.probe_node is None:
+            raise RuntimeError("probe_node is not configured")
         probe_fn = self._models.probe_node
         fanout = max(1, int_constant("IO_FANOUT"))
         sem = asyncio.Semaphore(fanout)
@@ -1182,7 +1187,8 @@ class SettingsPanel:
                 self.editing = False
 
     def _commit_constant(self, name: str, raw: str | None) -> bool:
-        assert self.on_constant is not None
+        if self.on_constant is None:
+            raise RuntimeError("on_constant callback is not configured")
         ok, msg = _message_from_result(self.on_constant(name, raw, self.scope))
         self.message = msg
         if ok:

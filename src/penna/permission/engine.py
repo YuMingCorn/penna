@@ -1582,7 +1582,8 @@ class PermissionEngine:
                 and not self._guarded(at, tool, args)
                 and not at.bash_outside(cmd)
             ):
-                assert self.sandbox_status is not None
+                if self.sandbox_status is None:
+                    raise RuntimeError("sandbox_status must be set for sandboxed allow")
                 return Decision(
                     "allow",
                     f"auto 模式：硬沙盒隔離（{self.sandbox_status.backend.value}）內工作區指令",

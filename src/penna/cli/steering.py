@@ -322,7 +322,8 @@ class SteerInput:
                 if self._writer is not None:
                     await self._writer.drain()
                 self._leave()
-            assert self._idle is not None
+            if self._idle is None:
+                raise RuntimeError("steering idle event is not initialized")
             await self._idle.wait()
             had_draft = bool(self._draft_text)
             yield guard
@@ -360,7 +361,8 @@ class SteerInput:
         from prompt_toolkit.document import Document
 
         session = self._session
-        assert self._idle is not None
+        if self._idle is None:
+            raise RuntimeError("steering idle event is not initialized")
         self._idle.clear()
         self._yield_flag = False
         self._app = session.app

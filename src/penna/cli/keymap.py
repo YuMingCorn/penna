@@ -5,10 +5,13 @@ Alt+Enter 與 Ctrl+J 在所有終端機都能換行。"""
 
 from __future__ import annotations
 
+import logging
 import re
 import warnings
 from collections.abc import Callable
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 _CSI_COMPLETE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]\Z")
 _CSI_PARTIAL = re.compile(r"\x1b\[[0-?]*[ -/]*\Z")
@@ -129,8 +132,8 @@ def _report_unhandled(sequence: str) -> None:
         return
     try:
         hook(sequence)
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception:  # noqa: BLE001 - isolate debug hook errors
+        logger.debug("VT sequence hook failed", exc_info=True)
 
 
 def install_vt_parser_guard() -> bool:
