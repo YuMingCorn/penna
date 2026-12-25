@@ -215,6 +215,35 @@ def test_s2_batched_trace_reconciles_external_append_across_split_batches(tmp_pa
     ]
 
 
+def test_s2_batched_trace_reconciles_concurrent_enqueue_without_seq_gaps(tmp_path: Path) -> None:
+    from penna.trace.recorder import _RecordJob
+
+    root = tmp_path / "trace_ext_concurrent"
+    root.mkdir()
+    events_path = root / "events.jsonl"
+    events_path.write_text(json.dumps({"seq": 10, "ts": 1.0, "type": "obs", "agent": "ext"}) + "\n", encoding="utf-8")
+
+    # Batch 1 writes seq=11 (updating _disk_seq=11, _seq=11) while an older queued job(seq=2)
+    # sits ahead of newly enqueued jobs(seq=12, 13) in Batch 2.
+    tr = Trace(root)
+    tr._drain_batch([_RecordJob(1, "obs", "outputs/{seq:06d}.txt", {"agent": "lead", "idx": 0}, 1.1)])
+    tr._seq = 13
+    tr._drain_batch([
+        _RecordJob(2, "obs", "outputs/{seq:06d}.txt", {"agent": "lead", "idx": 1}, 1.2),
+        _RecordJob(12, "obs", "outputs/{seq:06d}.txt", {"agent": "lead", "idx": 2}, 1.3),
+        _RecordJob(13, "obs", "outputs/{seq:06d}.txt", {"agent": "lead", "idx": 3}, 1.4),
+    ])
+    tr.close(timeout=5.0)
+    rows = [json.loads(ln) for ln in events_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert [int(r["seq"]) for r in rows] == [10, 11, 12, 13, 14]
+    assert [r.get("file") for r in rows[1:]] == [
+        "outputs/000011.txt",
+        "outputs/000012.txt",
+        "outputs/000013.txt",
+        "outputs/000014.txt",
+    ]
+
+
 def test_s3_memory_headers_cache_observes_external_and_internal_edits(tmp_path: Path) -> None:
     mem_dir = tmp_path / "memories"
     mem_dir.mkdir()

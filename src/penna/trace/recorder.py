@@ -602,9 +602,10 @@ class Trace:
                 seq = rec.seq
                 fields = rec.fields
                 if seq <= last_seq:
+                    new_seq = last_seq + 1
                     with self._pending_lock:
-                        new_seq = max(self._seq, last_seq) + 1
-                        self._seq = new_seq
+                        if new_seq > self._seq:
+                            self._seq = new_seq
                     seq = new_seq
                     if rec.file_template:
                         fields["file"] = rec.file_template.format(seq=seq)
@@ -704,10 +705,16 @@ class Trace:
                         self._seq = self._disk_seq
         except OSError as e:
             self._fail(e)
-        if seq is None or seq <= self._disk_seq:
+        if seq is None:
             with self._pending_lock:
                 self._seq = max(self._seq, self._disk_seq) + 1
                 seq = self._seq
+        elif seq <= self._disk_seq:
+            new_seq = self._disk_seq + 1
+            with self._pending_lock:
+                if new_seq > self._seq:
+                    self._seq = new_seq
+            seq = new_seq
         if file_template:
             fields["file"] = file_template.format(seq=seq)
         ts_val = round(time.time(), 3) if ts is None else ts

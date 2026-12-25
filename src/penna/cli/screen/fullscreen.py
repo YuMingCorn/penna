@@ -851,18 +851,20 @@ class FullScreen:
         last_spin_at = self.clock()
         last_digest_at = -1e9
         while True:
+            panel_open = self.panel is not None
+            live_panel = panel_open and getattr(self.panel, "live", False)
             spec = self.spinner_spec
             animate_spinner = (
-                self.ui.store.get().activity is not None
+                not panel_open
+                and self.ui.store.get().activity is not None
                 and not spec.reduced_motion
                 and spec.visual != "minimal"
             )
-            live_panel = self.panel is not None and getattr(self.panel, "live", False)
-            dock_active = self.footer_fn is not None and self._footer_visible_rows > 0
+            dock_active = not panel_open and self.footer_fn is not None and self._footer_visible_rows > 0
             if animate_spinner:
                 spin_s = max(0.06, min(0.5, spec.interval_ms / 1000.0))
-                sleep_s = min(COALESCED_TICK_S, spin_s) if (busy or live_panel or dock_active) else spin_s
-            elif busy or live_panel or dock_active:
+                sleep_s = min(COALESCED_TICK_S, spin_s) if (busy or dock_active) else spin_s
+            elif live_panel or (not panel_open and (busy or dock_active)):
                 sleep_s = COALESCED_TICK_S
             else:
                 sleep_s = IDLE_POLL_S
@@ -870,13 +872,16 @@ class FullScreen:
             try:
                 now = self.clock()
                 sec = int(now)
+                if self.panel is not None:
+                    busy = False
+                    if getattr(self.panel, "live", False):
+                        self._request_frame()
+                    continue
                 was, busy = busy, self._status_fn is not None and (
                     self._request_running or time.monotonic() - self._last_write < BUSY_LINGER_S
                 )
                 if busy or was:
                     self._refresh_status(force=busy != was)
-                if self.panel is not None and getattr(self.panel, "live", False):
-                    self._request_frame()
                 spec = self.spinner_spec
                 animate_now = (
                     self.ui.store.get().activity is not None
@@ -943,13 +948,14 @@ class FullScreen:
         return last_footer_sec, last_digest_at
 
     def _refresh_status(self, force: bool = False) -> None:
-        if self._status_fn is None:
+        if self._status_fn is None or self.panel is not None:
             return
-        _, prefix_cells = self._status_prefix()
+        prefix, prefix_cells = self._status_prefix()
         at, _, cached_reserved, frags = self._status_cache
         if force or cached_reserved != prefix_cells or time.monotonic() - at >= STATUS_TTL_S:
             frags = self._compute_status(prefix_cells)
-        if frags != self._status_drawn:
+        out = [*prefix, *frags] if prefix else frags
+        if out != self._status_drawn:
             self._request_frame()
 
     def resize(self, width: int, height: int) -> None:
@@ -1391,7 +1397,7 @@ class FullScreen:
                 self._panel_done = None
                 self._footer_sel = None
                 self._footer_order = []
-                self.mark_dirty("footer")
+                self.mark_dirty("status", "footer")
                 focus_window(self.app, self.input_area.window)
                 self._panel_field = None
                 self._wake_deferred_approvals()
