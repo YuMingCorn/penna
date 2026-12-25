@@ -10,10 +10,12 @@ from __future__ import annotations
 
 import argparse
 import ast
+import builtins
 import io
 import json
 import re
 import subprocess
+import symtable
 import sys
 import tokenize
 from collections import defaultdict
@@ -964,6 +966,135 @@ def _check_static_lazy_maps(modules_by_name: dict[str, ParsedModule], metrics: S
                         )
 
 
+def _find_undefined_names(source: str, filename: str) -> list[tuple[int, str, str]]:
+    """Return (lineno, scope_name, var_name) for unresolved global/top-level names."""
+    table = symtable.symtable(source, filename, "exec")
+    known_builtins = frozenset(dir(builtins)) | frozenset(
+        {"__name__", "__file__", "__doc__", "__package__", "__spec__", "__builtins__"}
+    )
+    mod_defs: set[str] = set()
+
+    def collect_mod_defs(tbl: symtable.SymbolTable, is_root: bool) -> None:
+        for sym in tbl.get_symbols():
+            if is_root and (sym.is_assigned() or sym.is_imported() or sym.is_namespace()):
+                mod_defs.add(sym.get_name())
+            elif not is_root and sym.is_declared_global() and sym.is_assigned():
+                mod_defs.add(sym.get_name())
+        for child in tbl.get_children():
+            collect_mod_defs(child, False)
+
+    collect_mod_defs(table, True)
+    # Also respect any `import *` fallback at module scope? Wait: worker_src is pure stdlib,
+    # flag unresolved references strictly so undefined names cannot hide behind wildcards.
+    undefined: list[tuple[int, str, str]] = []
+
+    def check_scope(tbl: symtable.SymbolTable, is_root: bool) -> None:
+        for sym in tbl.get_symbols():
+            name = sym.get_name()
+            if not sym.is_referenced() or name in known_builtins or name in mod_defs:
+                continue
+            if is_root or (sym.is_global() and not sym.is_free()):
+                undefined.append((tbl.get_lineno(), tbl.get_name(), name))
+        for child in tbl.get_children():
+            check_scope(child, False)
+
+    check_scope(table, True)
+    return undefined
+
+
+def _scan_worker_source(modules_by_name: dict[str, ParsedModule], metrics: ScanMetrics) -> None:
+    """Statically parse and security-check embedded WORKER_SOURCE in tools/remote/worker_src.py."""
+    worker_mod = modules_by_name.get("penna.tools.remote.worker_src")
+    if worker_mod is None:
+        return
+    found = _find_top_assignment(worker_mod.tree, "WORKER_SOURCE")
+    if found is None:
+        metrics.hard_violations.append(
+            Violation(
+                rule_id="security.worker_source_syntax",
+                location=f"src/penna/{worker_mod.rel_posix}:1",
+                message="missing top-level WORKER_SOURCE assignment",
+                hint="Assign WORKER_SOURCE to a static string literal containing the remote worker script.",
+            )
+        )
+        return
+    lineno, expr = found
+    if not (isinstance(expr, ast.Constant) and isinstance(expr.value, str)):
+        metrics.hard_violations.append(
+            Violation(
+                rule_id="security.worker_source_syntax",
+                location=f"src/penna/{worker_mod.rel_posix}:{lineno}",
+                message="WORKER_SOURCE must be a static string literal",
+                hint="Use a plain triple-quoted string literal so guard.py can verify its AST.",
+            )
+        )
+        return
+
+    worker_src = expr.value
+    line_offset = lineno - 1
+    virtual_name = f"src/penna/{worker_mod.rel_posix}::WORKER_SOURCE"
+    try:
+        tree = ast.parse(worker_src, filename=virtual_name)
+        compile(tree, virtual_name, "exec")
+    except SyntaxError as exc:
+        err_line = line_offset + (exc.lineno or 1)
+        metrics.hard_violations.append(
+            Violation(
+                rule_id="security.worker_source_syntax",
+                location=f"src/penna/{worker_mod.rel_posix}:{err_line}",
+                message=f"invalid Python syntax in WORKER_SOURCE: {exc.msg}",
+                hint="Fix the syntax error inside WORKER_SOURCE.",
+            )
+        )
+        return
+
+    for node in ast.walk(tree):
+        node_line = line_offset + (
+            node.lineno if isinstance(node, (ast.stmt, ast.expr, ast.excepthandler)) else 1
+        )
+        loc = f"src/penna/{worker_mod.rel_posix}:{node_line}"
+        if isinstance(node, ast.ExceptHandler) and node.type is None:
+            metrics.hard_violations.append(
+                Violation(
+                    rule_id="quality.bare_except",
+                    location=loc,
+                    message="bare 'except:' inside WORKER_SOURCE swallows SystemExit and KeyboardInterrupt",
+                    hint="Catch specific exception types inside WORKER_SOURCE.",
+                )
+            )
+        if isinstance(node, ast.Call):
+            fn = _call_name(node)
+            if fn in ("eval", "exec", "pickle.loads", "pickle.load"):
+                metrics.hard_violations.append(
+                    Violation(
+                        rule_id="security.dangerous_calls",
+                        location=loc,
+                        message=f"forbidden dangerous call {fn!r} inside WORKER_SOURCE",
+                        hint="Use safe structured parsers instead of dynamic code execution or pickle.",
+                    )
+                )
+            for kw in node.keywords:
+                if kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
+                    metrics.hard_violations.append(
+                        Violation(
+                            rule_id="security.shell_true",
+                            location=loc,
+                            message="forbidden shell=True subprocess call inside WORKER_SOURCE",
+                            hint="Pass an explicit argv sequence without shell=True.",
+                        )
+                    )
+
+    for scope_line, scope_name, var_name in _find_undefined_names(worker_src, virtual_name):
+        metrics.hard_violations.append(
+            Violation(
+                rule_id="security.worker_source_undefined_name",
+                location=f"src/penna/{worker_mod.rel_posix}:{line_offset + scope_line}",
+                message=f"undefined name {var_name!r} referenced in WORKER_SOURCE scope {scope_name!r}",
+                hint="Import or define the symbol inside WORKER_SOURCE (it runs standalone without penna).",
+            )
+        )
+
+
 def _scan_tests_integrity(tests_dir: Path, metrics: ScanMetrics) -> None:
     if not tests_dir.is_dir():
         return
@@ -1079,6 +1210,7 @@ def scan_repo(root: Path) -> tuple[list[ParsedModule], ScanMetrics]:
         )
 
     _check_static_lazy_maps(modules_by_name, metrics)
+    _scan_worker_source(modules_by_name, metrics)
     _scan_tests_integrity(root / "tests", metrics)
     return modules, metrics
 

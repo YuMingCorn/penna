@@ -705,6 +705,61 @@ def test_guard_catches_parent_package_cycle_via_from_import(tmp_path: Path) -> N
     assert not any(v.rule_id == "boundary.module_cycle" for v in report_clean.violations)
 
 
+def test_guard_catches_worker_source_syntax_security_and_undefined_names(tmp_path: Path) -> None:
+    repo = _scaffold_min_repo(tmp_path)
+    remote_dir = repo / "src" / "penna" / "tools" / "remote"
+    remote_dir.mkdir(parents=True, exist_ok=True)
+    worker_py = remote_dir / "worker_src.py"
+
+    # Clean standalone WORKER_SOURCE passes
+    worker_py.write_text(
+        '"""Embedded worker."""\n\n'
+        "WORKER_SOURCE: str = r'''\n"
+        "import json\n"
+        "def run(x):\n"
+        "    return json.dumps({'x': x})\n"
+        "'''\n",
+        encoding="utf-8",
+    )
+    baseline = guard.build_baseline_from_repo(repo, with_mypy_cli=False)
+    assert guard.evaluate_guard(repo, baseline, with_mypy_cli=False).ok
+
+    # SyntaxError is caught
+    worker_py.write_text(
+        '"""Embedded worker."""\n\n'
+        "WORKER_SOURCE: str = r'''\n"
+        "def broken(:\n"
+        "    pass\n"
+        "'''\n",
+        encoding="utf-8",
+    )
+    syntax_report = guard.evaluate_guard(repo, baseline, with_mypy_cli=False)
+    assert any(v.rule_id == "security.worker_source_syntax" for v in syntax_report.violations)
+
+    # Dangerous eval(), shell=True, bare except:, and undefined name are caught
+    worker_py.write_text(
+        '"""Embedded worker."""\n\n'
+        "WORKER_SOURCE: str = r'''\n"
+        "import subprocess\n"
+        "def bad():\n"
+        "    try:\n"
+        "        eval('1+1')\n"
+        "        subprocess.run(['echo', 'hi'], shell=True)\n"
+        "        return MISSING_CONST\n"
+        "    except:\n"
+        "        return None\n"
+        "'''\n",
+        encoding="utf-8",
+    )
+    report = guard.evaluate_guard(repo, baseline, with_mypy_cli=False)
+    rule_ids = {v.rule_id for v in report.violations}
+    assert "security.dangerous_calls" in rule_ids
+    assert "security.shell_true" in rule_ids
+    assert "quality.bare_except" in rule_ids
+    assert "security.worker_source_undefined_name" in rule_ids
+    assert any("MISSING_CONST" in v.message for v in report.violations)
+
+
 def test_verify_fast_step_runs_cleanly_on_repo() -> None:
     results = verify.run_tier(REPO_ROOT, "fast")
     failed = [r for r in results if not r.ok]
