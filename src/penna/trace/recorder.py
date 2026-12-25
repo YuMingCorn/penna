@@ -95,7 +95,7 @@ import time
 import weakref
 from collections import deque
 from collections.abc import AsyncIterator, Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -406,22 +406,31 @@ class Trace:
 
     def _writer_loop(self) -> None:
         while True:
+            batch: list[_RecordJob | _PutJob] = []
             with self._pending_cond:
                 while not self._queue and not self._stop_requested:
                     self._pending_cond.wait()
                 if not self._queue and self._stop_requested:
                     return
-                job = self._queue.popleft()
+                while self._queue:
+                    batch.append(self._queue.popleft())
                 self._writing = True
             try:
-                if isinstance(job, _PutJob):
-                    if job.only_if_missing and (self.root / job.rel).is_file():
-                        continue
-                    if not self._put_sync(job.rel, job.text) and job.only_if_missing:
-                        with self._pending_lock:
-                            self._files_known_to_exist.pop(job.rel, None)
-                else:
-                    self._write_locked(job.type_, job.file_template, job.fields, seq=job.seq, ts=job.ts)
+                rec_batch: list[_RecordJob] = []
+                for job in batch:
+                    if isinstance(job, _PutJob):
+                        if rec_batch:
+                            self._write_records_locked(rec_batch)
+                            rec_batch = []
+                        if job.only_if_missing and (self.root / job.rel).is_file():
+                            continue
+                        if not self._put_sync(job.rel, job.text) and job.only_if_missing:
+                            with self._pending_lock:
+                                self._files_known_to_exist.pop(job.rel, None)
+                    else:
+                        rec_batch.append(job)
+                if rec_batch:
+                    self._write_records_locked(rec_batch)
             except Exception as exc:  # noqa: BLE001
                 self._fail(exc)
             finally:
@@ -534,6 +543,64 @@ class Trace:
             start_fields["sandbox"] = dict(sandbox_meta)
         self.record("process_start", **start_fields)
 
+    def _write_records_locked(self, jobs: list[_RecordJob]) -> None:
+        if len(jobs) == 1:
+            j = jobs[0]
+            self._write_locked(j.type_, j.file_template, j.fields, seq=j.seq, ts=j.ts)
+            return
+        with self._write_lock:
+            raw_lock: AbstractContextManager[object] = file_lock(self._lock_path, 2)
+            lock: AbstractContextManager[object] | None = raw_lock
+            try:
+                raw_lock.__enter__()
+            except (TimeoutError, OSError):
+                lock = None
+            try:
+                self._append_batch(jobs)
+            finally:
+                if lock is not None:
+                    lock.__exit__(None, None, None)
+
+    def _append_batch(self, jobs: list[_RecordJob]) -> None:
+        events = self._events_path
+        ext_top: int | None = None
+        try:
+            size = events.stat().st_size if events.is_file() else 0
+            if size != self._events_file_size:
+                from_offset = self._events_file_size if size > self._events_file_size else 0
+                ext_top, _, self._events_file_size = _read_from(
+                    events, from_offset, 0, row_types=frozenset()
+                )
+                with self._pending_lock:
+                    if ext_top > self._seq:
+                        self._seq = ext_top
+        except OSError as e:
+            self._fail(e)
+
+        lines: list[str] = []
+        last_seq = ext_top
+        for job in jobs:
+            seq = job.seq
+            fields = job.fields
+            if last_seq is not None and seq <= last_seq:
+                with self._pending_lock:
+                    self._seq = max(self._seq, last_seq) + 1
+                    seq = self._seq
+                if job.file_template:
+                    fields["file"] = job.file_template.format(seq=seq)
+                last_seq = seq
+            elif last_seq is not None:
+                last_seq = seq
+            lines.append(dumps_utf8_safe({"seq": seq, "ts": job.ts, "type": job.type_, **fields}, default=str))
+
+        payload = ("\n".join(lines) + "\n").encode("utf-8", errors="replace")
+        try:
+            with events.open("ab") as f:
+                f.write(payload)
+                self._events_file_size = f.tell()
+        except (OSError, ValueError) as e:
+            self._fail(e)
+
     def _write_locked(
         self,
         type_: str,
@@ -603,10 +670,8 @@ class Trace:
             size = events.stat().st_size if events.is_file() else 0
             if size != self._events_file_size:
                 from_offset = self._events_file_size if size > self._events_file_size else 0
-                with self._pending_lock:
-                    cur_seq = self._seq
                 ext_top, _, self._events_file_size = _read_from(
-                    events, from_offset, cur_seq, row_types=frozenset()
+                    events, from_offset, 0, row_types=frozenset()
                 )
                 with self._pending_lock:
                     if ext_top > self._seq:

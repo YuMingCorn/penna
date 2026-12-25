@@ -896,11 +896,11 @@ async def _prepare_subagent_worktree(
             tctx.send(ev.WorktreeCreated(task_id=wt_id, path=str(wt.path), branch=wt.branch))
     elif iso_mode == "auto" and not worktree_disallowed and parent.services.worktrees is not None:
         candidate = parent.services.worktrees
-        if await asyncio.to_thread(candidate.is_git):
-            try:
-                dirty_main = await asyncio.to_thread(candidate.main_dirty)
-            except WorktreeError:
-                dirty_main = []
+        try:
+            is_git_repo, dirty_main = await asyncio.to_thread(candidate.repo_status)
+        except WorktreeError:
+            is_git_repo, dirty_main = False, []
+        if is_git_repo:
             if dirty_main:
                 sample = ", ".join(dirty_main[:5])
                 note = append_note(
