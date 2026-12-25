@@ -12,7 +12,10 @@ Evaluation splits into three tracks so unassisted model accuracy, tool overhead,
 | --- | --- | --- | --- | --- |
 | AA Public Track (`--track aa`) | Isolate raw model baseline, bare tool access, and Harness Lift on public reasoning, coding, and instruction-following benchmarks | 570 zero-auth tasks (LiveCodeBench v6 `test6.jsonl` 175, SciCode 65, AIME 2025 30, IFBench 300), or 768 tasks with opt-in GPQA Diamond (198, requires `HF_TOKEN`) | `raw`, `minimal`, `penna` | Deterministic unit tests, exact match, and 58 programmatic IFBench verifiers |
 | Agentic Workspace Track (`--track workspace`) | Measure coding, data analysis, document retrieval, indirect prompt injection defense, and tool reliability in a workspace | `--tier 1` (15), `--tier 2` (59), or `--tier 3` up to 701 tasks (34 Aider Polyglot Python, 257 InfiAgent-DABench, 10 DABstep dev, 50 numeric FinanceBench, 100 RepoQA Python, 240 BFCL v3 Irrelevance, 4 BFCL GorillaFileSystem, 6 Security IPI) | `penna,mcode` or `raw,minimal,penna` | Deterministic `pytest` with SHA-256 test integrity, exact numeric match, and canary checks |
-| Harbor Terminal-Bench (`benchmarks/harbor/`) | Measure containerized Linux terminal tasks against external peer agents | Stage 1 (15 tasks, `penna` and `terminus-2`), Stage 2 (89 tasks, full `terminal-bench@2.0`), plus `--dataset terminal-bench@4.1` and `--dataset terminal-bench-science@0.1` | `penna`, `terminus-2`, and other Harbor agents | Container task verifier ([harbor/README.md](harbor/README.md)) |
+| Harness Ablation & Memory Track (`--track harness`) | Isolate compaction retention, cross-session memory lift, subagent/worktree collaboration, and open-source LoCoMo recall | `smoke`: 10 tasks / `quick`: 28 tasks / `full`: 116 tasks (6 compaction + 6 memory + 4 subagent + LoCoMo) | `minimal`, `penna_no_memory`, `penna_no_compact`, `penna_compact_stress`, `penna_no_subagent`, `penna_no_guard`, `penna` | Out-of-sandbox `pytest`, exact JSON/numeric checks, and deterministic LoCoMo Token-F1 / EM |
+| Open-Source Model Track (`--track open`) | Zero-paywall standard suites reported by open-weights models without Docker | `smoke` (~17 tasks) / `quick` (~68 tasks) / `full` (~510 tasks): LiveCodeBench v6, BFCL v4 Memory (155), BFCL v4 Irrelevance, Sierra `tau-bench` retail+airline | `minimal`, `penna` (or any ablation runner) | Deterministic unit tests, BFCL ground-truth match/F1, and official `tau-bench` DB-state SHA-256 hash |
+| Memory Recall Gate (`eval_memory_recall.py`) | Zero-GPU / live-LLM recall precision, recall, F1, and false-positive gate over bilingual memory corpus | 48 bilingual memory files, 60 queries (45 dev / 15 heldout across 8 categories) | `keyword` (zero-GPU) or `llm` | Exact gold-set Precision, Recall, Micro/Macro F1, Exact Match |
+| Harbor Docker Track (`benchmarks/harbor/`) | Measure containerized Linux terminal & SWE-bench tasks with compute-tiered Docker slicing | `--preset terminal-bench-2 \| swebench-lite \| swebench-verified` × `--profile smoke (3) \| quick (15) \| full (all)` | `penna`, `terminus-2`, and other Harbor agents | Container task verifier ([harbor/README.md](harbor/README.md)) |
 
 ### Why three runners run on the AA Public Track
 
@@ -157,6 +160,61 @@ Run `--tier 3` (up to 701 tasks) or `--tier 2` (59 tasks). Replace `--harnesses 
 ```bash
 uv run python benchmarks/run_bench.py --track workspace --tier 3 --harnesses penna,mcode --results-dir benchmarks/results/workspace_tier3_run1
 uv run python benchmarks/run_bench.py --track workspace --tier 2 --harnesses penna,mcode --results-dir benchmarks/results/workspace_tier2_run1
+```
+
+### Resource-tiered dataset downloads (`smoke` / `compact` / `full` / `--datasets`)
+
+Adjust disk footprint and task counts to match your GPU & storage budget:
+
+```bash
+# Minimal smoke footprint (~5-15 MB, skips 128 MB LiveCodeBench & 1 GB SciCode H5)
+uv run python benchmarks/fetch_datasets.py --track open --size smoke
+
+# Balanced 4090 footprint (~180 MB: BFCL v4 + tau-bench retail/airline + SWE-bench 30/30 + LiveCodeBench + LoCoMo)
+uv run python benchmarks/fetch_datasets.py --track open --size compact
+
+# Partial / selective dataset download
+uv run python benchmarks/fetch_datasets.py --datasets bfcl_v4,tau_bench,swebench_lite --size compact
+
+# Full open-source + workspace coverage
+uv run python benchmarks/fetch_datasets.py --track all --size full
+```
+
+### Track D (Harness Ablation: Compaction, Memory, Subagent Collab & LoCoMo)
+
+```bash
+# Zero-GPU memory recall gate (< 1s) and optional live-LLM mode
+uv run python benchmarks/eval_memory_recall.py --mode keyword
+uv run python benchmarks/eval_memory_recall.py --mode llm
+
+# Dry-run self-verification (smoke = 10 tasks, quick = 28 tasks, full = 116 tasks)
+uv run python benchmarks/run_bench.py --track harness --profile smoke --dry-run
+
+# Subagent collaboration ablation (Subagents ON vs OFF)
+uv run python benchmarks/run_bench.py --track harness --axes subagent_collab \
+  --harnesses penna_no_subagent,penna --workers 1 --results-dir benchmarks/results/harness_subagent_r1
+
+# Compaction ablation (12k stress vs uncompressed vs minimal)
+uv run python benchmarks/run_bench.py --track harness --axes compaction_retention \
+  --harnesses minimal,penna_no_compact,penna_compact_stress,penna \
+  --workers 1 --results-dir benchmarks/results/harness_compact_r1
+
+# Cross-session persistent memory + LoCoMo ablation (Memory ON vs OFF)
+uv run python benchmarks/run_bench.py --track harness --axes memory_cross_session,open_memory_locomo \
+  --harnesses penna_no_memory,penna --workers 1 --results-dir benchmarks/results/harness_memory_r1
+```
+
+### Track E (Open-Source Model Suite: LiveCodeBench, BFCL v4, tau-bench, SWE-bench)
+
+```bash
+# Non-Docker open-source suite (smoke / quick / full)
+uv run python benchmarks/run_bench.py --track open --profile smoke --dry-run
+uv run python benchmarks/run_bench.py --track open --profile quick --harnesses minimal,penna --workers 1
+
+# Containerized Terminal-Bench 2.0 & SWE-bench Lite / Verified (resource-tiered Docker slicing)
+uv run python benchmarks/harbor/run_harbor.py --preset terminal-bench-2 --profile smoke --concurrency 1
+uv run python benchmarks/harbor/run_harbor.py --preset swebench-lite --profile smoke --concurrency 1
+uv run python benchmarks/harbor/run_harbor.py --preset swebench-verified --profile quick --concurrency 1
 ```
 
 ### Track C (Harbor Terminal-Bench)

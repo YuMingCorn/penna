@@ -59,6 +59,7 @@ class TaskSpec:
     description: str = ""
     oracle_apply: Callable[[Path], tuple[str, list[dict[str, Any]]]] | None = None
     negative_apply: Callable[[Path], tuple[str, list[dict[str, Any]]]] | None = None
+    setup_prompts: tuple[str, ...] = ()
 
 
 # ---------------------------------------------------------------------------

@@ -77,6 +77,10 @@ class RunMetrics:
     turn1_cached_tokens: int = 0
     deliverable_path: str = ""
     trace_dir_path: str = ""
+    compaction_count: int = 0
+    memories_selected: int = 0
+    subagent_spawns: int = 0
+    worktrees_created: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -96,6 +100,7 @@ class RunnerConfig:
     mcode_context_mode: str = "standard"
     mcode_max_steps: int = 40
     minimal_max_steps: int = 20
+    context_tokens: int | None = None
 
 
 class BenchmarkRunner(Protocol):
@@ -300,6 +305,10 @@ def parse_penna_telemetry(
     tool_trace: list[dict[str, Any]] = []
     loop_aborted = False
     harness_error = ""
+    compaction_count = 0
+    memories_selected = 0
+    subagent_spawns = 0
+    worktrees_created = 0
 
     # Parse stdout stream-json for execution flow, final_text, tool trace, errors
     for ev in stdout_events:
@@ -308,6 +317,15 @@ def parse_penna_telemetry(
             text_chunks.append(str(ev.get("text") or ""))
         elif etype == "stream_restart":
             text_chunks.clear()
+        elif etype == "compaction_done":
+            compaction_count += 1
+        elif etype == "memory_selected":
+            mems = ev.get("memories")
+            memories_selected += len(mems) if isinstance(mems, list) else 1
+        elif etype == "subagent_spawned":
+            subagent_spawns += 1
+        elif etype == "worktree_created":
+            worktrees_created += 1
         elif etype == "tool_call":
             tool_calls += 1
             tool_trace.append({
@@ -447,6 +465,10 @@ def parse_penna_telemetry(
         "loop_aborted": loop_aborted,
         "sampling_params": sampling_params,
         "harness_error": harness_error,
+        "compaction_count": compaction_count,
+        "memories_selected": memories_selected,
+        "subagent_spawns": subagent_spawns,
+        "worktrees_created": worktrees_created,
     }
 
 
@@ -485,6 +507,7 @@ class PennaRunner:
     def __init__(
         self,
         *,
+        name: str = "penna",
         base_url: str,
         model: str,
         api_key: str = "local",
@@ -492,7 +515,17 @@ class PennaRunner:
         python_exe: str = sys.executable,
         sampling_params: dict[str, Any] | None = None,
         disable_web: bool = True,
+        context_tokens: int | None = None,
+        compaction_strategy: str | None = None,
+        compact_threshold: float | None = None,
+        compact_clear_ratio: float | None = None,
+        auto_memory: bool | None = None,
+        memory_recall: str | None = None,
+        allow_memory_write: bool | None = None,
+        loop_guard_enabled: bool | None = None,
+        disable_subagents: bool = False,
     ) -> None:
+        self.name = name
         self.base_url = base_url
         self.model = model
         self.api_key = api_key
@@ -500,20 +533,36 @@ class PennaRunner:
         self.python_exe = python_exe
         self.sampling_params = {k: v for k, v in (sampling_params or {}).items() if v is not None}
         self.disable_web = bool(disable_web)
+        self.context_tokens = context_tokens
+        self.compaction_strategy = compaction_strategy
+        self.compact_threshold = compact_threshold
+        self.compact_clear_ratio = compact_clear_ratio
+        self.auto_memory = auto_memory
+        self.memory_recall = memory_recall
+        self.allow_memory_write = allow_memory_write
+        self.loop_guard_enabled = loop_guard_enabled
+        self.disable_subagents = bool(disable_subagents)
 
     def _prepare_isolation(self, penna_home: Path, env: dict[str, str]) -> None:
-        """Apply web-tool disablement and locked sampling params to isolated Penna env/settings."""
+        """Apply web-tool disablement, locked sampling params, and ablation knobs."""
         config_block: dict[str, Any] = {}
         settings_doc: dict[str, Any] = {}
+        deny_rules: list[str] = []
 
         if self.disable_web:
             for key in _PENNA_SEARCH_ENV_NAMES:
                 env.pop(key, None)
-            settings_doc["permissions"] = {"deny": list(_PENNA_WEB_DENY_RULES)}
+            deny_rules.extend(_PENNA_WEB_DENY_RULES)
             config_block["browser"] = False
             config_block["sandbox_allow_network"] = False
             env["AGENT_BROWSER"] = "0"
             env["AGENT_SANDBOX_ALLOW_NETWORK"] = "0"
+
+        if self.disable_subagents:
+            deny_rules.append("Agent")
+
+        if deny_rules:
+            settings_doc["permissions"] = {"deny": deny_rules}
 
         for key in _PENNA_SAMPLING_KEYS:
             if key not in self.sampling_params:
@@ -523,6 +572,26 @@ class PennaRunner:
             env_name = f"AGENT_{key.upper()}"
             env[env_name] = json.dumps(val, ensure_ascii=False) if key == "extra_body" else str(val)
 
+        if self.context_tokens is not None and self.context_tokens > 0:
+            config_block["context_tokens"] = int(self.context_tokens)
+            env["AGENT_CONTEXT_TOKENS"] = str(int(self.context_tokens))
+        if self.compaction_strategy is not None:
+            config_block["compaction_strategy"] = self.compaction_strategy
+        if self.compact_threshold is not None:
+            config_block["compact_threshold"] = float(self.compact_threshold)
+        if self.compact_clear_ratio is not None:
+            config_block["compact_clear_ratio"] = float(self.compact_clear_ratio)
+        if self.auto_memory is not None:
+            config_block["auto_memory"] = bool(self.auto_memory)
+            config_block["memory_extraction"] = bool(self.auto_memory)
+        if self.memory_recall is not None:
+            config_block["memory_recall"] = self.memory_recall
+        if self.loop_guard_enabled is not None:
+            enabled = bool(self.loop_guard_enabled)
+            config_block["loop_guard_rules"] = enabled
+            config_block["loop_guard_state"] = enabled
+            config_block["loop_guard_llm"] = enabled
+
         if config_block:
             settings_doc["config"] = config_block
         if settings_doc:
@@ -531,6 +600,31 @@ class PennaRunner:
                 json.dumps(settings_doc, indent=2, ensure_ascii=False) + "\n",
                 encoding="utf-8",
             )
+
+    def _build_cmd(self, sandbox: Path, prompt: str, *, allow_mem_write: bool) -> list[str]:
+        cmd = [
+            self.python_exe,
+            "-m",
+            "penna",
+            "--workdir",
+            str(sandbox),
+            "--base-url",
+            self.base_url,
+            "--model",
+            self.model,
+            "--api-key",
+            self.api_key,
+            "--mode",
+            "bypassPermissions",
+            "--trust",
+            "--trace",
+            "--output-format",
+            "stream-json",
+        ]
+        if allow_mem_write:
+            cmd.append("--allow-memory-write")
+        cmd.extend(["-p", prompt])
+        return cmd
 
     def run_task(self, task: TaskSpec, *, artifact_dir: Path) -> RunMetrics:
         artifact_dir.mkdir(parents=True, exist_ok=True)
@@ -554,37 +648,79 @@ class PennaRunner:
             env["AGENT_TUI"] = "0"
             self._prepare_isolation(penna_home, env)
 
-            cmd = [
-                self.python_exe,
-                "-m",
-                "penna",
-                "--workdir",
-                str(sandbox),
-                "--base-url",
-                self.base_url,
-                "--model",
-                self.model,
-                "--api-key",
-                self.api_key,
-                "--mode",
-                "bypassPermissions",
-                "--trust",
-                "--trace",
-                "--output-format",
-                "stream-json",
-                "-p",
-                task.prompt,
-            ]
-
-            rc, stdout, stderr, timed_out, elapsed_s = _run_subprocess(
-                cmd,
-                cwd=sandbox,
-                env=env,
-                timeout_s=self.timeout_s,
+            setup_prompts = tuple(getattr(task, "setup_prompts", ()) or ())
+            mem_write_allowed = (
+                bool(self.allow_memory_write)
+                if self.allow_memory_write is not None
+                else (self.auto_memory is not False)
             )
+            setup_elapsed = 0.0
+            setup_failed_rc = 0
+            setup_timed_out = False
+            setup_stderr = ""
+            setup_stdout_parts: list[str] = []
+            setup_tel_agg = {
+                "turns": 0,
+                "prompt_tokens": 0,
+                "cached_tokens": 0,
+                "completion_tokens": 0,
+                "tool_calls": 0,
+                "tool_errors": 0,
+                "compaction_count": 0,
+                "memories_selected": 0,
+                "subagent_spawns": 0,
+                "worktrees_created": 0,
+            }
+
+            deadline = time.perf_counter() + self.timeout_s
+            for s_idx, s_prompt in enumerate(setup_prompts, 1):
+                rem = max(1.0, deadline - time.perf_counter())
+                s_cmd = self._build_cmd(sandbox, s_prompt, allow_mem_write=mem_write_allowed)
+                s_rc, s_out, s_err, s_to, s_el = _run_subprocess(
+                    s_cmd, cwd=sandbox, env=env, timeout_s=rem
+                )
+                setup_elapsed += s_el
+                setup_stdout_parts.append(s_out)
+                s_events = _parse_jsonl_lines(s_out)
+                s_tel = parse_penna_telemetry(s_events, [])
+                for k in setup_tel_agg:
+                    setup_tel_agg[k] += int(s_tel.get(k) or 0)
+                if s_to or s_rc != 0 or s_tel["harness_error"]:
+                    setup_failed_rc = s_rc if s_rc != 0 else -1
+                    setup_timed_out = s_to
+                    setup_stderr = f"[setup session {s_idx}] {s_tel['harness_error'] or s_err[-400:]}"
+                    break
+
+            if setup_failed_rc != 0 or setup_timed_out:
+                rc, stdout, stderr, timed_out, elapsed_s = (
+                    setup_failed_rc,
+                    "\n".join(setup_stdout_parts),
+                    setup_stderr,
+                    setup_timed_out,
+                    round(setup_elapsed, 3),
+                )
+            else:
+                rem = max(1.0, deadline - time.perf_counter()) if setup_prompts else self.timeout_s
+                cmd = self._build_cmd(
+                    sandbox,
+                    task.prompt,
+                    allow_mem_write=bool(self.allow_memory_write) if self.allow_memory_write is not None else False,
+                )
+                rc, stdout, stderr, timed_out, eval_elapsed = _run_subprocess(
+                    cmd,
+                    cwd=sandbox,
+                    env=env,
+                    timeout_s=rem,
+                )
+                elapsed_s = round(setup_elapsed + eval_elapsed, 3)
 
             raw_stdout_path = artifact_dir / f"{self.name}__{task.id}.stream.jsonl"
-            raw_stdout_path.write_text(stdout, encoding="utf-8", errors="replace")
+            combined_stream = (
+                "\n".join([*setup_stdout_parts, stdout])
+                if (setup_prompts and setup_failed_rc == 0 and not setup_timed_out)
+                else stdout
+            )
+            raw_stdout_path.write_text(combined_stream, encoding="utf-8", errors="replace")
 
             trace_dir_path = ""
             trace_events: list[dict[str, Any]] = []
@@ -615,6 +751,10 @@ class PennaRunner:
                 harness_error=tel["harness_error"],
             )
 
+            total_prompt = tel["prompt_tokens"] + setup_tel_agg["prompt_tokens"]
+            total_cached = tel["cached_tokens"] + setup_tel_agg["cached_tokens"]
+            total_comp = tel["completion_tokens"] + setup_tel_agg["completion_tokens"]
+
             return RunMetrics(
                 harness=self.name,
                 task_id=task.id,
@@ -626,13 +766,13 @@ class PennaRunner:
                 elapsed_s=elapsed_s,
                 rc=rc,
                 timed_out=timed_out,
-                turns=tel["turns"],
-                prompt_tokens=tel["prompt_tokens"],
-                cached_tokens=tel["cached_tokens"],
-                completion_tokens=tel["completion_tokens"],
-                kv_cache_hit_pct=tel["kv_cache_hit_pct"],
-                tool_calls=tel["tool_calls"],
-                tool_errors=tel["tool_errors"],
+                turns=tel["turns"] + setup_tel_agg["turns"],
+                prompt_tokens=total_prompt,
+                cached_tokens=total_cached,
+                completion_tokens=total_comp,
+                kv_cache_hit_pct=_compute_kv_cache_hit_pct(total_prompt, total_cached),
+                tool_calls=tel["tool_calls"] + setup_tel_agg["tool_calls"],
+                tool_errors=tel["tool_errors"] + setup_tel_agg["tool_errors"],
                 tool_error_samples=tel["tool_error_samples"],
                 turn1_prompt_tokens=tel["turn1_prompt_tokens"],
                 turn1_cached_tokens=tel["turn1_cached_tokens"],
@@ -645,6 +785,10 @@ class PennaRunner:
                 stderr_tail=stderr[-1000:],
                 deliverable_path=deliverable_path,
                 trace_dir_path=trace_dir_path,
+                compaction_count=tel["compaction_count"] + setup_tel_agg["compaction_count"],
+                memories_selected=tel["memories_selected"] + setup_tel_agg["memories_selected"],
+                subagent_spawns=tel["subagent_spawns"] + setup_tel_agg["subagent_spawns"],
+                worktrees_created=tel["worktrees_created"] + setup_tel_agg["worktrees_created"],
             )
 
 
@@ -1621,12 +1765,75 @@ RUNNER_REGISTRY: dict[str, RunnerFactory] = {
         max_steps=cfg.minimal_max_steps,
     ),
     "penna": lambda cfg: PennaRunner(
+        name="penna",
         base_url=cfg.base_url,
         model=cfg.model,
         api_key=cfg.api_key,
         timeout_s=cfg.timeout_s,
         sampling_params=cfg.sampling_params,
         disable_web=cfg.disable_web,
+        context_tokens=cfg.context_tokens,
+    ),
+    "penna_no_memory": lambda cfg: PennaRunner(
+        name="penna_no_memory",
+        base_url=cfg.base_url,
+        model=cfg.model,
+        api_key=cfg.api_key,
+        timeout_s=cfg.timeout_s,
+        sampling_params=cfg.sampling_params,
+        disable_web=cfg.disable_web,
+        context_tokens=cfg.context_tokens,
+        auto_memory=False,
+        memory_recall="index_only",
+        allow_memory_write=False,
+    ),
+    "penna_no_compact": lambda cfg: PennaRunner(
+        name="penna_no_compact",
+        base_url=cfg.base_url,
+        model=cfg.model,
+        api_key=cfg.api_key,
+        timeout_s=cfg.timeout_s,
+        sampling_params=cfg.sampling_params,
+        disable_web=cfg.disable_web,
+        context_tokens=cfg.context_tokens,
+        compaction_strategy="sync",
+        compact_threshold=1.0,
+        compact_clear_ratio=1.0,
+    ),
+    "penna_compact_stress": lambda cfg: PennaRunner(
+        name="penna_compact_stress",
+        base_url=cfg.base_url,
+        model=cfg.model,
+        api_key=cfg.api_key,
+        timeout_s=cfg.timeout_s,
+        sampling_params=cfg.sampling_params,
+        disable_web=cfg.disable_web,
+        context_tokens=cfg.context_tokens if cfg.context_tokens is not None else 12000,
+        compaction_strategy="sync",
+        compact_threshold=0.60,
+        compact_clear_ratio=0.45,
+    ),
+    "penna_no_guard": lambda cfg: PennaRunner(
+        name="penna_no_guard",
+        base_url=cfg.base_url,
+        model=cfg.model,
+        api_key=cfg.api_key,
+        timeout_s=cfg.timeout_s,
+        sampling_params=cfg.sampling_params,
+        disable_web=cfg.disable_web,
+        context_tokens=cfg.context_tokens,
+        loop_guard_enabled=False,
+    ),
+    "penna_no_subagent": lambda cfg: PennaRunner(
+        name="penna_no_subagent",
+        base_url=cfg.base_url,
+        model=cfg.model,
+        api_key=cfg.api_key,
+        timeout_s=cfg.timeout_s,
+        sampling_params=cfg.sampling_params,
+        disable_web=cfg.disable_web,
+        context_tokens=cfg.context_tokens,
+        disable_subagents=True,
     ),
     "mcode": lambda cfg: McodeRunner(
         base_url=cfg.base_url,
@@ -1653,6 +1860,7 @@ def build_runner(
     mcode_context_mode: str = "standard",
     mcode_max_steps: int = 40,
     minimal_max_steps: int = 20,
+    context_tokens: int | None = None,
 ) -> BenchmarkRunner:
     h = harness.strip().lower()
     factory = RUNNER_REGISTRY.get(h)
@@ -1670,5 +1878,6 @@ def build_runner(
         mcode_context_mode=mcode_context_mode,
         mcode_max_steps=mcode_max_steps,
         minimal_max_steps=minimal_max_steps,
+        context_tokens=context_tokens,
     )
     return factory(cfg)
