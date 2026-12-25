@@ -218,7 +218,23 @@ def _make_aider_task(exercise_slug: str, tier: int, cache: Path) -> TaskSpec:
                 )
         try:
             proc = subprocess.run(
-                [sys.executable, "-m", "pytest", "-q", *test_files],
+                [
+                    sys.executable,
+                    "-m",
+                    "pytest",
+                    "-q",
+                    "-p",
+                    "no:cov",
+                    "-p",
+                    "no:xdist",
+                    "-p",
+                    "no:hypothesis",
+                    "-p",
+                    "no:testmon",
+                    "-p",
+                    "no:asyncio",
+                    *test_files,
+                ],
                 cwd=workdir,
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
