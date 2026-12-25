@@ -73,6 +73,9 @@ def test_h6_catches_tight_unguarded_wall_clock_and_scalar_mtime_sort(tmp_path: P
         "def test_tight_timer():\n"
         "    elapsed_ms = 12.0\n"
         "    assert elapsed_ms < 50.0\n\n"
+        "def test_tight_cpu_timer():\n"
+        "    cpu_ms = 12.0\n"
+        "    assert cpu_ms < 100.0\n\n"
         "def test_mtime_order(items):\n"
         "    ordered = sorted(items, key=lambda h: h.mtime)\n"
         "    assert ordered\n",
@@ -82,6 +85,7 @@ def test_h6_catches_tight_unguarded_wall_clock_and_scalar_mtime_sort(tmp_path: P
     assert not res.ok
     msgs = [f.message for f in res.findings]
     assert any("elapsed_ms < 50.0" in m for m in msgs)
+    assert any("cpu_ms < 100.0" in m for m in msgs)
     assert any("h.mtime" in m or "x.mtime" in m for m in msgs)
 
 

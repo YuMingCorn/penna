@@ -34,7 +34,14 @@ if str(SRC_DIR) not in sys.path:
 
 MAX_CI_CONCURRENT_JOBS = 20
 MAX_E2E_SHARD_IMBALANCE = 1.35
-TIGHT_WALL_CLOCK_MS = 50.0
+TIGHT_WALL_CLOCK_MS = 100.0
+TIGHT_TIMING_VARS: tuple[str, ...] = (
+    "elapsed_ms",
+    "duration_ms",
+    "latency_ms",
+    "cpu_ms",
+    "ttfp_ms",
+)
 
 
 @dataclass(frozen=True)
@@ -545,7 +552,7 @@ def check_h6_test_determinism(root: Path) -> CheckResult:
         for path in sorted(tests_dir.rglob("test_*.py")):
             files_scanned += 1
             src = path.read_text(encoding="utf-8", errors="replace")
-            if not any(tok in src for tok in ("elapsed_ms", "duration_ms", "latency_ms", "mtime")):
+            if not any(tok in src for tok in (*TIGHT_TIMING_VARS, "mtime")):
                 continue
             try:
                 tree = ast.parse(src, filename=str(path))
@@ -559,12 +566,12 @@ def check_h6_test_determinism(root: Path) -> CheckResult:
                     continue
                 has_ci_headroom = _func_uses_ci_env(node)
                 for sub in ast.walk(node):
-                    # 1. Bare tight wall-clock assert: `assert elapsed_ms < 50.0` without CI headroom
+                    # 1. Bare tight timing assert (`<= 100ms`) without CI headroom
                     if isinstance(sub, ast.Assert) and isinstance(sub.test, ast.Compare):
                         left = sub.test.left
                         if (
                             isinstance(left, ast.Name)
-                            and left.id in ("elapsed_ms", "duration_ms", "latency_ms")
+                            and left.id in TIGHT_TIMING_VARS
                             and len(sub.test.ops) == 1
                             and isinstance(sub.test.ops[0], (ast.Lt, ast.LtE))
                             and len(sub.test.comparators) == 1
@@ -578,7 +585,7 @@ def check_h6_test_determinism(root: Path) -> CheckResult:
                                     "H6",
                                     "error",
                                     f"{rel}:{sub.lineno}",
-                                    f"Bare wall-clock assertion `{left.id} < {sub.test.comparators[0].value}` lacks CI xdist headroom.",
+                                    f"Bare timing assertion `{left.id} < {sub.test.comparators[0].value}` lacks CI xdist headroom.",
                                 )
                             )
                     # 2. `sorted(..., key=lambda x: x.mtime)` returning scalar mtime (OS coarse-mtime tie flake)

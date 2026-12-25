@@ -392,7 +392,6 @@
     "cli/app.py": 18,
     "cli/args.py": 2,
     "cli/ask_form.py": 4,
-    "cli/banner.py": 1,
     "cli/commands/memory_cmd.py": 3,
     "cli/commands/model_cmd.py": 7,
     "cli/commands/model_ops.py": 7,
