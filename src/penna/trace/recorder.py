@@ -367,6 +367,7 @@ class Trace:
         self.failed = ""
         self._failure_already_reported = ""
         self._seq = 0
+        self._disk_seq = 0
         self._events_file_size = 0
         self._files_known_to_exist: dict[str, None] = {}
         self._last_messages: dict[str, tuple[list[int], list[str]]] = {}
@@ -524,6 +525,7 @@ class Trace:
                     self._seq, rows, self._events_file_size = _read_from(
                         events, row_types=frozenset({"tool_output"})
                     )
+                    self._disk_seq = self._seq
                 for r in rows:
                     if r.get("type") == "tool_output" and r.get("agent") and r.get("file"):
                         self._remember(r["agent"], str(r.get("tool_call_id") or ""), str(self.root / r["file"]))
@@ -577,7 +579,6 @@ class Trace:
 
     def _append_batch(self, jobs: list[_RecordJob]) -> None:
         events = self._events_path
-        ext_top: int | None = None
         try:
             size = events.stat().st_size if events.is_file() else 0
             if size != self._events_file_size:
@@ -585,20 +586,22 @@ class Trace:
                 ext_top, _, self._events_file_size = _read_from(
                     events, from_offset, 0, row_types=frozenset()
                 )
+                if ext_top > self._disk_seq:
+                    self._disk_seq = ext_top
                 with self._pending_lock:
-                    if ext_top > self._seq:
-                        self._seq = ext_top
+                    if self._disk_seq > self._seq:
+                        self._seq = self._disk_seq
         except OSError as e:
             self._fail(e)
 
         lines: list[str] = []
-        last_seq = ext_top
+        last_seq = self._disk_seq
         for job in jobs:
             def _encode_one(rec: _RecordJob = job) -> None:
                 nonlocal last_seq
                 seq = rec.seq
                 fields = rec.fields
-                if last_seq is not None and seq <= last_seq:
+                if seq <= last_seq:
                     with self._pending_lock:
                         new_seq = max(self._seq, last_seq) + 1
                         self._seq = new_seq
@@ -606,8 +609,7 @@ class Trace:
                     if rec.file_template:
                         fields["file"] = rec.file_template.format(seq=seq)
                 line = dumps_utf8_safe({"seq": seq, "ts": rec.ts, "type": rec.type_, **fields}, default=str)
-                if last_seq is not None:
-                    last_seq = seq
+                last_seq = seq
                 lines.append(line)
 
             self._try_step(_encode_one)
@@ -619,6 +621,7 @@ class Trace:
             with events.open("ab") as f:
                 f.write(payload)
                 self._events_file_size = f.tell()
+                self._disk_seq = last_seq
         except (OSError, ValueError) as e:
             self._fail(e)
 
@@ -694,25 +697,17 @@ class Trace:
                 ext_top, _, self._events_file_size = _read_from(
                     events, from_offset, 0, row_types=frozenset()
                 )
+                if ext_top > self._disk_seq:
+                    self._disk_seq = ext_top
                 with self._pending_lock:
-                    if ext_top > self._seq:
-                        self._seq = ext_top
-                    if seq is None:
-                        self._seq += 1
-                        seq = self._seq
-                    elif seq <= ext_top:
-                        self._seq = max(self._seq, ext_top) + 1
-                        seq = self._seq
-            elif seq is None:
-                with self._pending_lock:
-                    self._seq += 1
-                    seq = self._seq
+                    if self._disk_seq > self._seq:
+                        self._seq = self._disk_seq
         except OSError as e:
             self._fail(e)
-            if seq is None:
-                with self._pending_lock:
-                    self._seq += 1
-                    seq = self._seq
+        if seq is None or seq <= self._disk_seq:
+            with self._pending_lock:
+                self._seq = max(self._seq, self._disk_seq) + 1
+                seq = self._seq
         if file_template:
             fields["file"] = file_template.format(seq=seq)
         ts_val = round(time.time(), 3) if ts is None else ts
@@ -721,6 +716,7 @@ class Trace:
             with events.open("ab") as f:
                 f.write((line + "\n").encode("utf-8", errors="replace"))
                 self._events_file_size = f.tell()
+                self._disk_seq = seq
         except (OSError, ValueError) as e:
             self._fail(e)
         return seq

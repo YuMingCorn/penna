@@ -23,14 +23,27 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from benchmarks import eval_memory_recall, harness_tasks, run_bench
+import pytest
+
+from benchmarks import eval_memory_recall, harness_tasks, open_tasks, run_bench
 from benchmarks.runners import (
     RUNNER_REGISTRY,
     PennaRunner,
     build_runner,
     parse_penna_telemetry,
 )
-from benchmarks.tasks import GradeResult, TaskSpec
+from benchmarks.tasks import CACHE_ROOT, GradeResult, TaskSpec
+
+_HAS_OPEN_CACHE = any(
+    p.is_file()
+    for root in (CACHE_ROOT / "bfcl_v4", CACHE_ROOT / "tau_bench", CACHE_ROOT / "aa" / "livecodebench")
+    if root.is_dir()
+    for p in root.rglob("*")
+)
+_SKIP_NO_OPEN_CACHE = pytest.mark.skipif(
+    not _HAS_OPEN_CACHE,
+    reason=f"Open-track benchmark datasets not cached under {CACHE_ROOT}",
+)
 
 
 def test_harness_track_dry_run_verifies_all_tasks() -> None:
@@ -124,9 +137,47 @@ def test_parse_penna_telemetry_counts_compaction_and_memory() -> None:
     assert tel["final_text"] == "FINAL_ANSWER: ok"
 
 
-def test_harness_smoke_profile_and_open_track_dry_run() -> None:
+def test_harness_smoke_profile_dry_run() -> None:
     assert run_bench.main(["--track", "harness", "--profile", "smoke", "--dry-run"]) == 0
+
+
+@_SKIP_NO_OPEN_CACHE
+def test_open_track_smoke_profile_dry_run() -> None:
     assert run_bench.main(["--track", "open", "--profile", "smoke", "--dry-run"]) == 0
+
+
+def test_open_track_loader_and_dry_run_with_synthetic_cache(tmp_path: Path) -> None:
+    bfcl_dir = tmp_path / "bfcl_v4"
+    (bfcl_dir / "possible_answer").mkdir(parents=True)
+    (bfcl_dir / "memory_prereq_conversation").mkdir(parents=True)
+    (bfcl_dir / "BFCL_v4_memory.json").write_text(
+        json.dumps([
+            {
+                "id": "mem_demo_1",
+                "scenario": "customer",
+                "question": [[{"role": "user", "content": "What color did Alex pick for the mug?"}]],
+            }
+        ]),
+        encoding="utf-8",
+    )
+    (bfcl_dir / "possible_answer" / "BFCL_v4_memory.json").write_text(
+        json.dumps([{"id": "mem_demo_1", "ground_truth": ["cobalt blue"]}]),
+        encoding="utf-8",
+    )
+    (bfcl_dir / "memory_prereq_conversation" / "memory_customer.json").write_text(
+        json.dumps([
+            {
+                "topic": "Order",
+                "question": [[{"role": "user", "content": "Alex ordered a cobalt blue mug."}]],
+            }
+        ]),
+        encoding="utf-8",
+    )
+    tasks, skipped = open_tasks.load_open_tasks(profile="smoke", cache=tmp_path)
+    assert len(tasks) == 1
+    assert tasks[0].axis == "open_bfcl_v4_memory"
+    assert any(s["dataset"] == "livecodebench_v6" for s in skipped)
+    assert run_bench.run_dry_run(tasks, tier=1, harnesses=["penna"], track="open", profile="smoke") == 0
 
 
 def test_harbor_presets_and_profiles_yaml() -> None:

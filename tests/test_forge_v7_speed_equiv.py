@@ -186,6 +186,35 @@ def test_s2_batched_trace_reconciles_external_append(tmp_path: Path) -> None:
     assert rows[3]["file"] == "outputs/000013.txt"
 
 
+def test_s2_batched_trace_reconciles_external_append_across_split_batches(tmp_path: Path) -> None:
+    root = tmp_path / "trace_ext_split"
+    root.mkdir()
+    events_path = root / "events.jsonl"
+    events_path.write_text(json.dumps({"seq": 10, "ts": 1.0, "type": "obs", "agent": "ext"}) + "\n", encoding="utf-8")
+
+    async def _run() -> None:
+        tr = Trace(root)
+        tr.record("obs", file_template="outputs/{seq:06d}.txt", agent="lead", idx=0)
+        tr._put_once("prompts/split1.txt", "body-1")
+        tr.record("obs", file_template="outputs/{seq:06d}.txt", agent="lead", idx=1)
+        tr.record("obs", file_template="outputs/{seq:06d}.txt", agent="lead", idx=2)
+        tr._put_once("prompts/split2.txt", "body-2")
+        tr.record("obs", file_template="outputs/{seq:06d}.txt", agent="lead", idx=3)
+        assert tr.flush(timeout=10.0)
+        assert not tr.write_errors
+        tr.close(timeout=5.0)
+
+    asyncio.run(_run())
+    rows = [json.loads(ln) for ln in events_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert [int(r["seq"]) for r in rows] == [10, 11, 12, 13, 14]
+    assert [r.get("file") for r in rows[1:]] == [
+        "outputs/000011.txt",
+        "outputs/000012.txt",
+        "outputs/000013.txt",
+        "outputs/000014.txt",
+    ]
+
+
 def test_s3_memory_headers_cache_observes_external_and_internal_edits(tmp_path: Path) -> None:
     mem_dir = tmp_path / "memories"
     mem_dir.mkdir()
@@ -237,15 +266,15 @@ def test_s3_keyword_recall_matches_reference_and_safe_root_cache(tmp_path: Path)
     ]
     assert len(queries) == 60
 
-    async def _check() -> tuple[int, int, int, list[float]]:
+    async def _check(ordered: list[MemoryHeader]) -> tuple[int, int, int, list[float]]:
         tp = fp = fn = 0
         qf1s: list[float] = []
         for q in queries:
             prompt = str(q["query"])
-            expected = _ref_keyword_select(headers, prompt, 5)
-            actual = keyword_select(headers, prompt, 5)
+            expected = _ref_keyword_select(ordered, prompt, 5)
+            actual = keyword_select(ordered, prompt, 5)
             assert actual == expected
-            sel = await select_relevant_memories(headers, prompt, None, recent_tools=list(q.get("recent_tools") or []))
+            sel = await select_relevant_memories(ordered, prompt, None, recent_tools=list(q.get("recent_tools") or []))
             assert sel.headers == expected
             if actual:
                 strong, weak_only = _header_token_sets(actual[0])
@@ -266,13 +295,15 @@ def test_s3_keyword_recall_matches_reference_and_safe_root_cache(tmp_path: Path)
             qf1s.append((2 * p * r / (p + r)) if (p + r) else 0.0)
         return tp, fp, fn, qf1s
 
-    tp, fp, fn, qf1s = asyncio.run(_check())
+    asyncio.run(_check(headers))
+    canonical_headers = sorted(headers, key=lambda h: h.rel)
+    tp, fp, fn, qf1s = asyncio.run(_check(canonical_headers))
     p = tp / (tp + fp)
     r = tp / (tp + fn)
     micro_f1 = 2 * p * r / (p + r)
     macro_f1 = sum(qf1s) / len(qf1s)
-    assert round(micro_f1, 4) == 0.1779
-    assert round(macro_f1, 4) == 0.1700
+    assert round(micro_f1, 4) == 0.1840
+    assert round(macro_f1, 4) == 0.1756
 
     good_store = FileMemoryStore(root=tmp_path / "safe_mem", scope="project", source="env")
     bad_store = FileMemoryStore(root=tmp_path / ".git" / "mem", scope="project", source="env")

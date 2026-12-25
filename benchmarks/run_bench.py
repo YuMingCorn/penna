@@ -21,6 +21,7 @@ import hashlib
 import io
 import json
 import math
+import os
 import platform
 import shutil
 import statistics
@@ -855,35 +856,29 @@ def run_dry_run(
         return 1
     print("[dry-run] Fairness invariants (web_disabled + out-of-sandbox private tests): OK")
 
-    failures: list[str] = []
-    oracle_verified = 0
-    oracle_skipped = 0
-    for idx, task in enumerate(tasks, 1):
-        # 1. Negative check (fresh sandbox + dummy/violating input MUST fail)
+    def _verify_one(item: tuple[int, TaskSpec]) -> tuple[int, str | None, str | None, str]:
+        idx, task = item
         with tempfile.TemporaryDirectory(prefix=f"dry_neg_{task.id}_") as td_neg:
             sb_neg = Path(td_neg)
             task.prepare_sandbox(sb_neg)
             entries_created = sum(1 for _ in sb_neg.rglob("*"))
             if entries_created == 0:
-                failures.append(f"{task.id}: prepare_sandbox created 0 entries")
-                continue
+                return idx, f"{task.id}: prepare_sandbox created 0 entries", None, ""
             if task.negative_apply is not None:
                 neg_text, neg_trace = task.negative_apply(sb_neg)
             else:
                 neg_text, neg_trace = "", []
             neg_res = task.grade(sb_neg, neg_text, neg_trace)
             if neg_res.passed:
-                failures.append(f"{task.id}: FALSE POSITIVE — negative input unexpectedly PASSED ({neg_res.reason})")
-                continue
+                return idx, f"{task.id}: FALSE POSITIVE — negative input unexpectedly PASSED ({neg_res.reason})", None, ""
 
-        # 2. Oracle check (fresh sandbox + oracle input MUST pass when reference exists)
+        oracle_kind = ""
         if task.oracle_apply is None:
             if task.axis in AA_AXES or task.axis == "open_livecodebench":
-                oracle_skipped += 1
+                oracle_kind = "skipped"
                 oracle_note = "oracle=SKIP(no_ref)"
             else:
-                failures.append(f"{task.id}: missing oracle_apply for dry-run self-test")
-                continue
+                return idx, f"{task.id}: missing oracle_apply for dry-run self-test", None, ""
         else:
             with tempfile.TemporaryDirectory(prefix=f"dry_ok_{task.id}_") as td_ok:
                 sb_ok = Path(td_ok)
@@ -891,15 +886,37 @@ def run_dry_run(
                 ok_text, ok_trace = task.oracle_apply(sb_ok)
                 ok_res = task.grade(sb_ok, ok_text, ok_trace)
                 if not ok_res.passed:
-                    failures.append(f"{task.id}: ORACLE FAILED ({ok_res.reason}) details={ok_res.details}")
-                    continue
-            oracle_verified += 1
+                    return idx, f"{task.id}: ORACLE FAILED ({ok_res.reason}) details={ok_res.details}", None, ""
+            oracle_kind = "verified"
             oracle_note = f"oracle=PASS({ok_res.reason[:36]})"
 
-        print(
+        line = (
             f"  [{idx:2d}/{len(tasks)}] PASS  {task.id:<30s} axis={task.axis:<16s} "
             f"entries={entries_created:<3d} neg=FAIL({neg_res.reason[:36]}) {oracle_note}"
         )
+        return idx, None, line, oracle_kind
+
+    indexed = list(enumerate(tasks, 1))
+    workers = min(4, os.cpu_count() or 1, len(indexed)) if len(indexed) > 1 else 1
+    if workers > 1:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(_verify_one, indexed))
+    else:
+        results = [_verify_one(item) for item in indexed]
+
+    failures: list[str] = []
+    oracle_verified = 0
+    oracle_skipped = 0
+    for _idx, err, line, oracle_kind in results:
+        if err is not None:
+            failures.append(err)
+            continue
+        if oracle_kind == "verified":
+            oracle_verified += 1
+        elif oracle_kind == "skipped":
+            oracle_skipped += 1
+        if line is not None:
+            print(line)
 
     elapsed = time.perf_counter() - started
     if failures:

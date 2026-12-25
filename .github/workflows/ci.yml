@@ -60,7 +60,7 @@ jobs:
       - name: Protocol hardening, failover invariants and mid-stream retry
         run: uv run --python 3.13 pytest -q tests/test_props_forge_v2.py tests/test_props_model_engine.py tests/test_props_model.py tests/test_prove_stream.py tests/test_runtime_protocol_and_trace_hardening.py
 
-  test-and-package:
+  unit-and-package:
     strategy:
       fail-fast: false
       matrix:
@@ -68,7 +68,7 @@ jobs:
         python-version: ["3.11", "3.12", "3.13"]
 
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 10
 
     steps:
       - name: Checkout repository
@@ -83,9 +83,9 @@ jobs:
       - name: Sync workspace dependencies
         run: uv sync --python ${{ matrix.python-version }} --extra test
 
-      - name: Run test suite with coverage
+      - name: Run unit, property, proof, and terminal tests
         run: |
-          uv run --python ${{ matrix.python-version }} pytest tests -n auto -m "not live_llm" --cov=penna --cov-branch --cov-report=term-missing --cov-report=json:temp/coverage.json --junitxml=temp/junit.xml -q
+          uv run --python ${{ matrix.python-version }} pytest tests --ignore=tests/e2e -n auto -m "not live_llm" -q
 
       - name: Build penna wheel
         run: uv build --out-dir dist
@@ -110,3 +110,47 @@ jobs:
           test -f "$PENNA_HOME/.env"
           "$BIN_DIR/penna" setup
           test -f "$PENNA_HOME/.env"
+
+  e2e:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.11", "3.13"]
+        shard: [1, 2, 3]
+
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Install Python ${{ matrix.python-version }}
+        run: uv python install ${{ matrix.python-version }}
+
+      - name: Sync workspace dependencies
+        run: uv sync --python ${{ matrix.python-version }} --extra test
+
+      - name: Run E2E test shard ${{ matrix.shard }}/3
+        shell: bash
+        run: |
+          uv run --python ${{ matrix.python-version }} python -c '
+          import sys
+          from pathlib import Path
+          import pytest
+          shard, total = int(sys.argv[1]), int(sys.argv[2])
+          files = sorted(Path("tests/e2e").rglob("test_*.py"), key=lambda p: (-p.stat().st_size, p.as_posix()))
+          bins = [[] for _ in range(total)]
+          sizes = [0] * total
+          for f in files:
+              i = min(range(total), key=lambda k: sizes[k])
+              bins[i].append(f.as_posix())
+              sizes[i] += f.stat().st_size
+          selected = bins[shard - 1]
+          print(f"E2E shard {shard}/{total} ({len(selected)} files): {selected}", flush=True)
+          raise SystemExit(pytest.main([*selected, "-n", "auto", "-m", "not live_llm", "-q"]))
+          ' ${{ matrix.shard }} 3

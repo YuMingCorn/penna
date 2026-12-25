@@ -474,6 +474,7 @@ def _resolve_session_path(workdir: Path | str, session_id: str, *, workspace_key
 
 def _replay_session(cls: type["Session"], path: Path, warnings: list[str]) -> "Session":
     s = cls(path)
+    s._folder_made = path.parent
     for rec in _read_records(path, warnings):
         s._apply(rec)
     return s
@@ -960,7 +961,12 @@ class Session:
         self._wait_bg_fsync(timeout=min(1.0, max(0.0, timeout)))
 
     def _enqueue_or_commit(self, rec: dict[str, object]) -> None:
-        if self.persist and _has_running_loop() and not _is_session_lock_held(self.path):
+        if (
+            self.persist
+            and self._folder_made is not None
+            and _has_running_loop()
+            and not _is_session_lock_held(self.path)
+        ):
             enqueued = False
             with self._io_lock:
                 pending = list(self._pending_disk)

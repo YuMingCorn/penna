@@ -127,22 +127,23 @@ class CheckpointManager:
         self._last_error = "" if done.returncode == 0 else _first_line(done.stderr)
         return done
 
-    def _toplevel(self) -> Path | None:
-        p = self._git("rev-parse", "--show-toplevel")
+    def _repo_paths(self) -> tuple[Path, Path | None] | None:
+        p = self._git("rev-parse", "--show-toplevel", "--git-dir")
         if p is None or p.returncode != 0:
             return None
-        out = p.stdout.strip()
-        return Path(out).resolve() if out else None
+        lines = [ln.strip() for ln in p.stdout.splitlines() if ln.strip()]
+        if not lines:
+            return None
+        toplevel = Path(lines[0]).resolve()
+        if len(lines) < 2:
+            return toplevel, None
+        gdir = Path(lines[1])
+        git_dir = gdir.resolve() if gdir.is_absolute() else (self.workdir / gdir).resolve()
+        return toplevel, git_dir
 
-    def _git_dir(self, toplevel: Path) -> Path | None:
-        p = self._git("rev-parse", "--git-dir", cwd=toplevel)
-        if p is None or p.returncode != 0:
-            return None
-        raw = p.stdout.strip()
-        if not raw:
-            return None
-        gdir = Path(raw)
-        return gdir.resolve() if gdir.is_absolute() else (toplevel / gdir).resolve()
+    def _toplevel(self) -> Path | None:
+        paths = self._repo_paths()
+        return paths[0] if paths is not None else None
 
     def is_git(self) -> bool:
         if self._disabled_reason:
@@ -153,11 +154,24 @@ class CheckpointManager:
                  msg_index: int | None = None, epoch: int = 0) -> Checkpoint | None:
         if self._disabled_reason:
             return None
-        toplevel = self._toplevel()
-        if toplevel is None:
+        paths = self._repo_paths()
+        if paths is None:
             return None
+        return self._snapshot_with_paths(
+            paths[0], paths[1], label=label, turn=turn, undo=undo, msg_index=msg_index, epoch=epoch,
+        )
 
-        git_dir = self._git_dir(toplevel)
+    def _snapshot_with_paths(
+        self,
+        toplevel: Path,
+        git_dir: Path | None,
+        *,
+        label: str = "",
+        turn: int = 0,
+        undo: bool = False,
+        msg_index: int | None = None,
+        epoch: int = 0,
+    ) -> Checkpoint | None:
         with tempfile.TemporaryDirectory(prefix="agent-cp-") as tmpdir:
             temp_index = Path(tmpdir) / "index"
             if git_dir is not None:
@@ -223,17 +237,18 @@ class CheckpointManager:
             target = next((c for c in reversed(self._checkpoints) if not c.undo), None)
         else:
             target = next((c for c in self._checkpoints if c.id == checkpoint_id), None)
-        toplevel = self._toplevel()
-        if toplevel is None:
+        paths = self._repo_paths()
+        if paths is None:
             if self._last_error == CANNOT_RUN_GIT:
                 return RewindResult(problem=GIT_FAILED, detail=CANNOT_RUN_GIT)
             return RewindResult(problem=NOT_GIT, detail=self._last_error)
+        toplevel, git_dir = paths
         if target is None:
             return RewindResult(problem=NOT_FOUND)
 
         undo: Checkpoint | None = None
         if undo_label is not None:       # 目標先決定再拍：不然 latest 會指到剛拍的這一張
-            undo = self.snapshot(undo_label, undo_turn, undo=True)
+            undo = self._snapshot_with_paths(toplevel, git_dir, label=undo_label, turn=undo_turn, undo=True)
             if undo is None:
                 return RewindResult(problem=GIT_FAILED,
                                     detail=f"還原前存不下目前的工作區，沒有動任何檔案（{self._last_error or '原因不明'}）")
