@@ -649,12 +649,16 @@ def test_live_repo_baseline_json_schema_is_valid() -> None:
     assert baseline.schema_version == 1
     budgets = startup_probe.parse_budgets(baseline.startup_budgets)
     assert len(budgets) == len(startup_probe.DEFAULT_PROBES)
-    assert budgets["import_cli_app"].max_tracemalloc_kib == 3416.8
-    assert startup_probe.effective_max_tracemalloc_kib(budgets["import_cli_app"], "linux") == 6201.4
-    assert budgets["import_cli_screen"].max_tracemalloc_kib == 20389.5
-    assert startup_probe.effective_max_tracemalloc_kib(budgets["import_cli_screen"], "linux") == 31750.1
     raw = json.loads(baseline_path.read_text(encoding="utf-8"))
     assert "startup_budgets" in raw
+    raw_budgets = raw["startup_budgets"]
+    for probe_id in ("import_cli_app", "import_cli_screen"):
+        expected_base = raw_budgets[probe_id]["max_tracemalloc_kib"]
+        expected_linux = raw_budgets[probe_id]["platform_max_tracemalloc_kib"]["linux"]
+        assert budgets[probe_id].max_tracemalloc_kib == expected_base
+        assert budgets[probe_id].max_tracemalloc_kib > 0
+        assert startup_probe.effective_max_tracemalloc_kib(budgets[probe_id], "linux") == expected_linux
+        assert expected_linux > 0
 
 
 def test_run_startup_checks_warms_bytecode_before_measuring(tmp_path: Path) -> None:

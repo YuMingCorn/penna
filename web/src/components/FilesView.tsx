@@ -11,6 +11,8 @@ import {
   FolderOpen,
   FolderPlus,
   GitBranch,
+  Image as ImageIcon,
+  Paperclip,
   Pencil,
   RefreshCw,
   Save,
@@ -18,6 +20,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { api } from "../api/client";
+import { formatByteSize, isRasterImagePath } from "../api/imagePrep";
 import type { FileEntry, FileReadPayload, GitDiffPayload } from "../types";
 import { VirtualizedBlock } from "./VirtualizedBlock";
 
@@ -25,11 +28,17 @@ interface FilesViewProps {
   projectId: string;
   projectName: string;
   onNotify: (msg: string, isError?: boolean) => void;
+  onAttachToChat?: (workspacePath: string) => void;
 }
 
 type RightTab = "editor" | "diff" | "preview";
 
-export const FilesView: React.FC<FilesViewProps> = ({ projectId, projectName, onNotify }) => {
+export const FilesView: React.FC<FilesViewProps> = ({
+  projectId,
+  projectName,
+  onNotify,
+  onAttachToChat,
+}) => {
   const [treeMap, setTreeMap] = useState<Record<string, FileEntry[]>>({});
   const [expanded, setExpanded] = useState<Record<string, boolean>>({ "": true });
   const [loadingDir, setLoadingDir] = useState<Record<string, boolean>>({});
@@ -241,6 +250,8 @@ export const FilesView: React.FC<FilesViewProps> = ({ projectId, projectName, on
               ) : (
                 <Folder size={14} color="var(--amber)" />
               )
+            ) : isRasterImagePath(entry.path) ? (
+              <ImageIcon size={14} color="var(--accent)" />
             ) : (
               <FileCode2 size={14} color="var(--accent)" />
             )}
@@ -343,6 +354,17 @@ export const FilesView: React.FC<FilesViewProps> = ({ projectId, projectName, on
             </button>
           </div>
 
+          {selectedPath && onAttachToChat && (
+            <button
+              type="button"
+              className="btn"
+              onClick={() => onAttachToChat(selectedPath)}
+              title="將目前選取的工作區檔案附加到對話"
+            >
+              <Paperclip size={13} /> 附加到對話
+            </button>
+          )}
+
           {rightTab === "editor" && fileData && !fileData.isBinary && (
             <button
               type="button"
@@ -406,7 +428,23 @@ export const FilesView: React.FC<FilesViewProps> = ({ projectId, projectName, on
                   <FileCode2 size={24} />
                   <div className="empty-pane-title">選擇檔案以檢視或編輯</div>
                   <div className="empty-pane-sub">
-                    支援直接修改儲存（Ctrl+S）以及 HTML / SVG 沙盒預覽。
+                    支援直接修改儲存（Ctrl+S）、圖片預覽以及 HTML / SVG 沙盒預覽。
+                  </div>
+                </div>
+              ) : fileData.imagePreviewable || isRasterImagePath(selectedPath) ? (
+                <div className="image-preview-pane">
+                  <div className="image-preview-meta">
+                    <span className="mono">{selectedPath}</span>
+                    <span className="mono" style={{ color: "var(--text-muted)" }}>
+                      {formatByteSize(fileData.size)}
+                    </span>
+                  </div>
+                  <div className="image-preview-stage">
+                    <img
+                      src={api.previewUrl(projectId, selectedPath)}
+                      alt={selectedPath}
+                      className="image-preview-img"
+                    />
                   </div>
                 </div>
               ) : fileData.isBinary ? (

@@ -13,15 +13,53 @@ import ctypes
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
+from dataclasses import dataclass
+from pathlib import Path
 
 from penna.config.primitives import env_raw
+from penna.utils.attachments import (
+    MAX_ATTACHMENTS_PER_MESSAGE,
+    AttachmentError,
+    UserAttachment,
+    dib_to_png,
+    load_file_attachment,
+    load_image_bytes,
+)
 
+CF_DIB = 8
 CF_UNICODETEXT = 13
+CF_HDROP = 15
+CF_DIBV5 = 17
 GMEM_MOVEABLE = 0x0002
 _CLIPBOARD_TIMEOUT_S = 5.0
 _WIN32_RETRIES = 5
 _WIN32_RETRY_DELAY_S = 0.01
+_IMAGE_MIME_PRIORITY: tuple[str, ...] = (
+    "image/png",
+    "image/jpeg",
+    "image/webp",
+    "image/gif",
+    "image/bmp",
+)
+_EXT_FOR_MIME: dict[str, str] = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+    "image/bmp": ".bmp",
+}
+
+
+@dataclass(frozen=True, slots=True)
+class ClipboardReadResult:
+    """Structured result returned when reading images, files, or text from the OS clipboard."""
+
+    attachments: tuple[UserAttachment, ...] = ()
+    text: str | None = None
+    error: str | None = None
+    source: str = ""
 
 
 def osc52_sequence(text: str, *, selection: str = "c", tmux: bool | None = None) -> str:
@@ -183,3 +221,287 @@ def copy_text(text: str, *, stream: object = None) -> tuple[bool, str]:
             return True, info_osc
         return False, f"{info}；{info_osc}"
     return False, info
+
+
+def _run_read_cmd(cmd: list[str]) -> tuple[bool, bytes, str]:
+    exe = shutil.which(cmd[0])
+    if exe is None:
+        return False, b"", f"找不到 {cmd[0]}"
+    try:
+        proc = subprocess.run(
+            [exe, *cmd[1:]],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=_CLIPBOARD_TIMEOUT_S,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, b"", f"{cmd[0]} 失敗：{exc}"
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", errors="replace").strip()
+        return False, b"", err or f"{cmd[0]} 回傳 {proc.returncode}"
+    return True, proc.stdout, ""
+
+
+def _pick_image_mime(types_text: str) -> str | None:
+    available = {tok.strip().lower() for tok in types_text.splitlines() if tok.strip()}
+    for mime in _IMAGE_MIME_PRIORITY:
+        if mime in available:
+            return mime
+    return None
+
+
+def _read_hglobal_bytes(kernel32: object, handle: int) -> bytes:
+    size_fn = getattr(kernel32, "GlobalSize")
+    lock_fn = getattr(kernel32, "GlobalLock")
+    unlock_fn = getattr(kernel32, "GlobalUnlock")
+    size = int(size_fn(handle))
+    if size <= 0:
+        return b""
+    locked = lock_fn(handle)
+    if not locked:
+        return b""
+    try:
+        return ctypes.string_at(locked, size)
+    finally:
+        unlock_fn(handle)
+
+
+def _read_win32_hdrop(shell32: object, handle: int) -> ClipboardReadResult:
+    drag_query = getattr(shell32, "DragQueryFileW")
+    count = int(drag_query(handle, 0xFFFFFFFF, None, 0))
+    if count <= 0:
+        return ClipboardReadResult(source="win32-hdrop")
+    loaded: list[UserAttachment] = []
+    first_error: str | None = None
+    for idx in range(count):
+        if len(loaded) >= MAX_ATTACHMENTS_PER_MESSAGE:
+            break
+        length = int(drag_query(handle, idx, None, 0))
+        if length <= 0:
+            continue
+        buf = ctypes.create_unicode_buffer(length + 1)
+        drag_query(handle, idx, buf, length + 1)
+        path = Path(buf.value)
+        if not path.is_file():
+            continue
+        try:
+            loaded.append(load_file_attachment(path))
+        except AttachmentError as err:
+            if first_error is None:
+                first_error = err.message
+    if loaded:
+        return ClipboardReadResult(attachments=tuple(loaded), error=first_error, source="win32-hdrop")
+    if first_error is not None:
+        return ClipboardReadResult(error=first_error, source="win32-hdrop")
+    return ClipboardReadResult(source="win32-hdrop")
+
+
+def _configure_win32_read_apis(user32: object, kernel32: object, shell32: object) -> None:
+    getattr(kernel32, "GlobalLock").argtypes = [ctypes.c_void_p]
+    getattr(kernel32, "GlobalLock").restype = ctypes.c_void_p
+    getattr(kernel32, "GlobalUnlock").argtypes = [ctypes.c_void_p]
+    getattr(kernel32, "GlobalUnlock").restype = ctypes.c_int
+    getattr(kernel32, "GlobalSize").argtypes = [ctypes.c_void_p]
+    getattr(kernel32, "GlobalSize").restype = ctypes.c_size_t
+
+    getattr(user32, "OpenClipboard").argtypes = [ctypes.c_void_p]
+    getattr(user32, "OpenClipboard").restype = ctypes.c_int
+    getattr(user32, "CloseClipboard").argtypes = []
+    getattr(user32, "CloseClipboard").restype = ctypes.c_int
+    getattr(user32, "RegisterClipboardFormatW").argtypes = [ctypes.c_wchar_p]
+    getattr(user32, "RegisterClipboardFormatW").restype = ctypes.c_uint
+    getattr(user32, "IsClipboardFormatAvailable").argtypes = [ctypes.c_uint]
+    getattr(user32, "IsClipboardFormatAvailable").restype = ctypes.c_int
+    getattr(user32, "GetClipboardData").argtypes = [ctypes.c_uint]
+    getattr(user32, "GetClipboardData").restype = ctypes.c_void_p
+
+    getattr(shell32, "DragQueryFileW").argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint,
+        ctypes.c_wchar_p,
+        ctypes.c_uint,
+    ]
+    getattr(shell32, "DragQueryFileW").restype = ctypes.c_uint
+
+
+def _read_windows_clipboard() -> ClipboardReadResult:
+    windll = getattr(ctypes, "windll", None)
+    if windll is None:
+        return ClipboardReadResult(error="Win32 API 不可用", source="win32")
+    user32 = windll.user32
+    kernel32 = windll.kernel32
+    shell32 = windll.shell32
+    _configure_win32_read_apis(user32, kernel32, shell32)
+
+    opened = False
+    for attempt in range(_WIN32_RETRIES):
+        if user32.OpenClipboard(None):
+            opened = True
+            break
+        if attempt + 1 < _WIN32_RETRIES:
+            time.sleep(_WIN32_RETRY_DELAY_S)
+    if not opened:
+        return ClipboardReadResult(error="無法開啟 Windows 剪貼簿（正被其他程式占用）", source="win32")
+
+    try:
+        png_fmt = int(user32.RegisterClipboardFormatW("PNG"))
+        if png_fmt and user32.IsClipboardFormatAvailable(png_fmt):
+            handle = user32.GetClipboardData(png_fmt)
+            if handle:
+                raw = _read_hglobal_bytes(kernel32, handle)
+                if raw:
+                    try:
+                        att = load_image_bytes(raw, name="clipboard.png")
+                    except AttachmentError as err:
+                        return ClipboardReadResult(error=err.message, source="win32-png")
+                    return ClipboardReadResult(attachments=(att,), source="win32-png")
+
+        dib_error: ClipboardReadResult | None = None
+        for fmt, src in ((CF_DIBV5, "win32-dibv5"), (CF_DIB, "win32-dib")):
+            if not user32.IsClipboardFormatAvailable(fmt):
+                continue
+            handle = user32.GetClipboardData(fmt)
+            if not handle:
+                continue
+            raw = _read_hglobal_bytes(kernel32, handle)
+            if not raw:
+                continue
+            try:
+                png = dib_to_png(raw)
+                att = load_image_bytes(png, name="clipboard.png")
+                return ClipboardReadResult(attachments=(att,), source=src)
+            except AttachmentError as err:
+                dib_error = ClipboardReadResult(error=err.message, source=src)
+        if dib_error is not None and not user32.IsClipboardFormatAvailable(CF_HDROP):
+            return dib_error
+
+        if user32.IsClipboardFormatAvailable(CF_HDROP):
+            handle = user32.GetClipboardData(CF_HDROP)
+            if handle:
+                hdrop_res = _read_win32_hdrop(shell32, handle)
+                if hdrop_res.attachments or hdrop_res.error is not None:
+                    return hdrop_res
+
+        if user32.IsClipboardFormatAvailable(CF_UNICODETEXT):
+            handle = user32.GetClipboardData(CF_UNICODETEXT)
+            if handle:
+                raw = _read_hglobal_bytes(kernel32, handle)
+                if raw:
+                    text = raw.decode("utf-16-le", errors="replace").split("\x00", 1)[0]
+                    return ClipboardReadResult(text=text, source="win32-text")
+        if dib_error is not None:
+            return dib_error
+        return ClipboardReadResult(source="win32")
+    finally:
+        user32.CloseClipboard()
+
+
+def _read_macos_clipboard() -> ClipboardReadResult:
+    if shutil.which("pngpaste") is not None:
+        ok, stdout, _err = _run_read_cmd(["pngpaste", "-"])
+        if ok and stdout:
+            try:
+                att = load_image_bytes(stdout, name="clipboard.png")
+            except AttachmentError as err:
+                return ClipboardReadResult(error=err.message, source="pngpaste")
+            return ClipboardReadResult(attachments=(att,), source="pngpaste")
+    elif shutil.which("osascript") is not None:
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
+                tmp_path = Path(tmp.name)
+            escaped = str(tmp_path).replace("\\", "\\\\").replace('"', '\\"')
+            script = (
+                f'set f to open for access POSIX file "{escaped}" with write permission\n'
+                "set eof of f to 0\n"
+                "try\n"
+                "  write (the clipboard as «class PNGf») to f\n"
+                "  close access f\n"
+                "on error\n"
+                "  close access f\n"
+                "  error\n"
+                "end try"
+            )
+            ok, _stdout, _err = _run_read_cmd(["osascript", "-e", script])
+            if ok and tmp_path.is_file():
+                data = tmp_path.read_bytes()
+                if data:
+                    try:
+                        att = load_image_bytes(data, name="clipboard.png")
+                    except AttachmentError as err:
+                        return ClipboardReadResult(error=err.message, source="osascript")
+                    return ClipboardReadResult(attachments=(att,), source="osascript")
+        except OSError:
+            pass
+        finally:
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    if shutil.which("pbpaste") is not None:
+        ok, stdout, _err = _run_read_cmd(["pbpaste"])
+        if ok and stdout:
+            return ClipboardReadResult(
+                text=stdout.decode("utf-8", errors="replace"),
+                source="pbpaste",
+            )
+    return ClipboardReadResult(source="darwin")
+
+
+def _read_linux_clipboard() -> ClipboardReadResult:
+    if shutil.which("wl-paste") is not None:
+        ok, types_raw, _err = _run_read_cmd(["wl-paste", "--list-types"])
+        if ok:
+            mime = _pick_image_mime(types_raw.decode("utf-8", errors="replace"))
+            if mime is not None:
+                ok_img, img_raw, _img_err = _run_read_cmd(["wl-paste", "--no-newline", "--type", mime])
+                if ok_img and img_raw:
+                    name = f"clipboard{_EXT_FOR_MIME.get(mime, '.png')}"
+                    try:
+                        att = load_image_bytes(img_raw, name=name)
+                    except AttachmentError as err:
+                        return ClipboardReadResult(error=err.message, source="wl-paste")
+                    return ClipboardReadResult(attachments=(att,), source="wl-paste")
+        ok_txt, txt_raw, _txt_err = _run_read_cmd(["wl-paste", "--no-newline"])
+        if ok_txt and txt_raw:
+            return ClipboardReadResult(
+                text=txt_raw.decode("utf-8", errors="replace"),
+                source="wl-paste-text",
+            )
+        return ClipboardReadResult(source="wl-paste")
+
+    if shutil.which("xclip") is not None:
+        ok, types_raw, _err = _run_read_cmd(["xclip", "-selection", "clipboard", "-t", "TARGETS", "-o"])
+        if ok:
+            mime = _pick_image_mime(types_raw.decode("utf-8", errors="replace"))
+            if mime is not None:
+                ok_img, img_raw, _img_err = _run_read_cmd(["xclip", "-selection", "clipboard", "-t", mime, "-o"])
+                if ok_img and img_raw:
+                    name = f"clipboard{_EXT_FOR_MIME.get(mime, '.png')}"
+                    try:
+                        att = load_image_bytes(img_raw, name=name)
+                    except AttachmentError as err:
+                        return ClipboardReadResult(error=err.message, source="xclip")
+                    return ClipboardReadResult(attachments=(att,), source="xclip")
+        ok_txt, txt_raw, _txt_err = _run_read_cmd(["xclip", "-selection", "clipboard", "-o"])
+        if ok_txt and txt_raw:
+            return ClipboardReadResult(
+                text=txt_raw.decode("utf-8", errors="replace"),
+                source="xclip-text",
+            )
+        return ClipboardReadResult(source="xclip")
+
+    return ClipboardReadResult(source="linux")
+
+
+def read_clipboard_content(*, platform: str | None = None) -> ClipboardReadResult:
+    """Read image, copied files, or plain text from the OS clipboard without raising AttachmentError."""
+    plat = sys.platform if platform is None else platform
+    if plat == "win32":
+        return _read_windows_clipboard()
+    if plat == "darwin":
+        return _read_macos_clipboard()
+    return _read_linux_clipboard()

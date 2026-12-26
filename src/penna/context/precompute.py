@@ -41,6 +41,7 @@ from penna.context.compact import (
     shrink_for_summary,
     text_quarters,
 )
+from penna.utils.attachments import extract_text_from_content
 from penna.utils.redact import redact
 
 
@@ -302,8 +303,10 @@ def parse_user_messages(messages: list[dict[str, Any]]) -> str | None:
     """Section 6 of the Recovery Header the conversation starts with, word for word; None when it does not start
     with one that carries section 6 (a conversation never compacted, or compacted by the synchronous strategy)."""
     first = messages[0] if messages else {}
-    content = first.get("content")
-    if first.get("role") != "user" or not isinstance(content, str) or not content.startswith("<conversation-summary>"):
+    if first.get("role") != "user":
+        return None
+    content = extract_text_from_content(first.get("content"))
+    if not content.startswith("<conversation-summary>"):
         return None
     hit = _ALL_USER_MESSAGES_RX.search(content)
     return _unesc_tag(hit.group(1), ALL_USER_MESSAGES_TAG) if hit else None

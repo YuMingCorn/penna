@@ -15,9 +15,11 @@ import type {
   SettingsViewPayload,
   SubagentDetail,
   SubagentRow,
+  WebAttachment,
   WorkspaceTrustInfo,
   WsFrame,
 } from "../types";
+import { prepareAttachmentBlob } from "./imagePrep";
 
 export class ApiError extends Error {
   status: number;
@@ -125,12 +127,61 @@ export const api = {
       { method: "PATCH", body: JSON.stringify(patch) }
     ),
 
+  uploadAttachment: async (
+    projectId: string,
+    sessionId: string,
+    file: File | Blob,
+    filename?: string
+  ): Promise<WebAttachment> => {
+    const prepared = await prepareAttachmentBlob(file, filename);
+    const url = `/api/projects/${encodeURIComponent(projectId)}/sessions/${encodeURIComponent(
+      sessionId
+    )}/attachments`;
+    const res = await fetch(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": prepared.contentType || "application/octet-stream",
+        "X-Attachment-Filename": encodeURIComponent(prepared.filename),
+      },
+      body: prepared.blob,
+    });
+    const text = await res.text();
+    let parsed: unknown = {};
+    if (text) {
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = { error: text };
+      }
+    }
+    if (!res.ok) {
+      const errMsg =
+        typeof parsed === "object" && parsed !== null && "error" in parsed
+          ? String((parsed as { error: unknown }).error)
+          : `HTTP ${res.status}`;
+      throw new ApiError(res.status, errMsg);
+    }
+    return parsed as WebAttachment;
+  },
+
   sendMessage: (
     projectId: string,
     sessionId: string,
-    payload: { text: string; optimisticId: string; mode?: PermissionMode; modelNode?: string }
+    payload: {
+      text: string;
+      optimisticId: string;
+      mode?: PermissionMode;
+      modelNode?: string;
+      attachmentIds?: string[];
+      workspacePaths?: string[];
+    }
   ) =>
-    requestJson<{ accepted: boolean; duplicate: boolean; optimisticId: string }>(
+    requestJson<{
+      accepted: boolean;
+      duplicate: boolean;
+      optimisticId: string;
+      attachments?: WebAttachment[];
+    }>(
       `/api/projects/${encodeURIComponent(projectId)}/sessions/${encodeURIComponent(sessionId)}/messages`,
       { method: "POST", body: JSON.stringify(payload) }
     ),

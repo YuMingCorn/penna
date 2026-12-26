@@ -26,6 +26,16 @@ __all__ = ["file_routes"]
 _MAX_EDIT_BYTES = 2 * 1024 * 1024
 _MAX_PREVIEW_BYTES = 4 * 1024 * 1024
 _PREVIEWABLE_SUFFIXES: frozenset[str] = frozenset({".html", ".htm", ".svg"})
+_IMAGE_PREVIEW_MIME: dict[str, str] = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".jpe": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".bmp": "image/bmp",
+}
+_IMAGE_PREVIEW_SUFFIXES: frozenset[str] = frozenset(_IMAGE_PREVIEW_MIME.keys())
 _MAX_DIFF_BYTES = 48 * 1024
 _DEFAULT_SKIP_DIRS: frozenset[str] = frozenset(
     {".git", "node_modules", "__pycache__", ".venv", ".mypy_cache", ".pytest_cache", ".ruff_cache"}
@@ -130,7 +140,27 @@ async def read_file_api(request: Request) -> JSONResponse:
     if not target.is_file():
         return JSONResponse({"error": "File not found."}, status_code=404)
     st = target.stat()
-    previewable = target.suffix.lower() in _PREVIEWABLE_SUFFIXES
+    suffix = target.suffix.lower()
+    previewable = suffix in _PREVIEWABLE_SUFFIXES
+    image_previewable = suffix in _IMAGE_PREVIEW_SUFFIXES and not is_sensitive_preview_path(root, target)
+    preview_kind = "image" if image_previewable else ("html" if previewable else "none")
+    if image_previewable:
+        return JSONResponse(
+            {
+                "path": target.relative_to(root).as_posix(),
+                "binary": True,
+                "isBinary": True,
+                "tooLarge": st.st_size > _MAX_PREVIEW_BYTES,
+                "truncated": False,
+                "previewable": False,
+                "imagePreviewable": True,
+                "previewKind": preview_kind,
+                "size": st.st_size,
+                "mtime": st.st_mtime,
+                "sha256": "",
+                "content": "",
+            }
+        )
     if st.st_size > _MAX_EDIT_BYTES:
         return JSONResponse(
             {
@@ -140,6 +170,8 @@ async def read_file_api(request: Request) -> JSONResponse:
                 "tooLarge": True,
                 "truncated": True,
                 "previewable": previewable,
+                "imagePreviewable": False,
+                "previewKind": preview_kind,
                 "size": st.st_size,
                 "mtime": st.st_mtime,
                 "sha256": "",
@@ -156,6 +188,8 @@ async def read_file_api(request: Request) -> JSONResponse:
                 "tooLarge": False,
                 "truncated": False,
                 "previewable": False,
+                "imagePreviewable": False,
+                "previewKind": "none",
                 "size": st.st_size,
                 "mtime": st.st_mtime,
                 "sha256": "",
@@ -172,6 +206,8 @@ async def read_file_api(request: Request) -> JSONResponse:
             "tooLarge": False,
             "truncated": False,
             "previewable": previewable,
+            "imagePreviewable": False,
+            "previewKind": preview_kind,
             "size": st.st_size,
             "mtime": st.st_mtime,
             "sha256": digest,
@@ -374,7 +410,7 @@ async def sandboxed_preview(request: Request) -> Response:
         return JSONResponse({"error": "Preview file exceeds 4 MB limit."}, status_code=413)
 
     mime, _ = mimetypes.guess_type(target.name)
-    media_type = mime or "application/octet-stream"
+    media_type = _IMAGE_PREVIEW_MIME.get(target.suffix.lower()) or mime or "application/octet-stream"
     data = target.read_bytes()
     headers = {
         "Content-Security-Policy": _PREVIEW_CSP,

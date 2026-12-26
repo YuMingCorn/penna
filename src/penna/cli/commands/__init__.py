@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     from penna.cli.commands.rewind_cmd import cmd_rewind
     from penna.cli.commands.session_cmd import (
         cmd_agents,
+        cmd_attach,
         cmd_btw,
         cmd_clear,
         cmd_context,
@@ -92,6 +93,7 @@ _EXPORT_MAP: dict[str, str] = {
     "skill_command_prompt": "registry",
     "cmd_rewind": "rewind_cmd",
     "cmd_agents": "session_cmd",
+    "cmd_attach": "session_cmd",
     "cmd_btw": "session_cmd",
     "cmd_clear": "session_cmd",
     "cmd_context": "session_cmd",
@@ -152,6 +154,7 @@ __all__ = [
     "all_slash_commands",
     "apply_config",
     "cmd_agents",
+    "cmd_attach",
     "cmd_btw",
     "cmd_clear",
     "cmd_context",

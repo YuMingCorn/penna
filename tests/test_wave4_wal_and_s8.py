@@ -165,8 +165,7 @@ def test_session_append_user_note_after_non_text_user_or_assistant(tmp_path: Pat
     loaded = Session.load(tmp_path, "notes-edge")
     assert loaded.messages == [
         {"role": "user", "content": "leading"},
-        {"role": "user", "content": [{"type": "text", "text": "multi"}]},
-        {"role": "user", "content": "after-list"},
+        {"role": "user", "content": [{"type": "text", "text": "multi"}, {"type": "text", "text": "after-list"}]},
         {"role": "user", "content": "into-empty"},
     ]
 
