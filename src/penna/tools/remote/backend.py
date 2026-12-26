@@ -244,6 +244,12 @@ class RemoteWorkspace:
                 connect_timeout_s=connect_timeout_s,
             )
         )
+        self._active_cwd: str | None = None
+        self._last_connected_info: RemoteWorkerInfo | None = (
+            self._transport.worker_info
+            if self._transport.state is ConnectionState.READY
+            else None
+        )
 
     @classmethod
     def from_transport(cls, transport: SshPipeTransport) -> RemoteWorkspace:
@@ -267,13 +273,37 @@ class RemoteWorkspace:
         return self._transport.state
 
     @property
-    def cwd(self) -> str:
+    def base_cwd(self) -> str:
+        """Return the immutable initial working directory reported by the remote worker."""
         info = self._transport.worker_info
         if info is not None:
             return info.cwd
         if self._transport.target.resolved_path is not None:
             return self._transport.target.resolved_path
         raise RemoteConnectionError("remote workspace is not connected")
+
+    @property
+    def active_cwd(self) -> str:
+        """Return the active working directory (lead worktree if set, otherwise base_cwd)."""
+        return self._active_cwd if self._active_cwd is not None else self.base_cwd
+
+    @property
+    def cwd(self) -> str:
+        return self.active_cwd
+
+    def set_active_cwd(self, posix_path: str) -> str:
+        """Set the host-tracked active POSIX working directory and return its normalized path."""
+        info = self._transport.worker_info
+        base = info.cwd if info is not None else (self._transport.target.resolved_path or "/")
+        home = info.home if info is not None else None
+        normalized = normalize_remote_posix(base, posix_path, home=home)
+        self._active_cwd = normalized
+        return normalized
+
+    def reset_active_cwd(self) -> str:
+        """Reset active_cwd back to base_cwd and return base_cwd."""
+        self._active_cwd = None
+        return self.base_cwd
 
     @property
     def home(self) -> str:
@@ -316,18 +346,52 @@ class RemoteWorkspace:
     def set_diagnostic_callback(self, cb: DiagnosticCallback | None) -> None:
         self._transport.set_diagnostic_callback(cb)
 
+    async def _verify_active_cwd_after_reconnect(self, info: RemoteWorkerInfo) -> None:
+        active = self._active_cwd
+        if active is None or active == info.cwd:
+            return
+        try:
+            res = await self._transport.request("stat", {"path": active}, allow_lazy_reconnect=False)
+            exists = _req_bool(res, "exists", "stat")
+            is_dir = _req_bool(res, "is_dir", "stat")
+        except (RemoteConnectionError, RemoteRpcError):
+            exists = False
+            is_dir = False
+        if exists and is_dir:
+            return
+        if self._active_cwd == active:
+            self._active_cwd = None
+            self._transport.emit_diagnostic(
+                f"Remote worktree directory {active} no longer exists after reconnect; "
+                f"restored working directory to {info.cwd}"
+            )
+
     async def connect(self) -> RemoteWorkerInfo:
         """Connect to the remote SSH worker and complete the hello handshake."""
-        return await self._transport.connect()
+        was_disconnected = (
+            self._transport.state is not ConnectionState.READY
+            or self._transport.worker_info is None
+        )
+        info = await self._transport.connect()
+        reconnected = was_disconnected or info is not self._last_connected_info
+        self._last_connected_info = info
+        if reconnected and self._active_cwd is not None and self._active_cwd != info.cwd:
+            await self._verify_active_cwd_after_reconnect(info)
+        return info
 
     async def ensure_connected(self) -> RemoteWorkerInfo:
         """Return active worker metadata, connecting lazily when disconnected or broken."""
         info = self._transport.worker_info
         if self._transport.state is ConnectionState.READY and info is not None:
+            if info is not self._last_connected_info:
+                self._last_connected_info = info
+                if self._active_cwd is not None and self._active_cwd != info.cwd:
+                    await self._verify_active_cwd_after_reconnect(info)
             return info
-        return await self._transport.connect()
+        return await self.connect()
 
     async def stat(self, path: str) -> RemoteStatResult:
+        await self.ensure_connected()
         res = await self._transport.request("stat", {"path": path})
         ctx = "stat"
         return RemoteStatResult(
@@ -341,6 +405,7 @@ class RemoteWorkspace:
         )
 
     async def listdir(self, path: str) -> tuple[RemoteDirEntry, ...]:
+        await self.ensure_connected()
         res = await self._transport.request("listdir", {"path": path})
         return _parse_dir_entries(res, "entries", "listdir")
 
@@ -350,6 +415,7 @@ class RemoteWorkspace:
         *,
         max_bytes: int = _DEFAULT_READ_MAX_BYTES,
     ) -> RemoteReadResult:
+        await self.ensure_connected()
         res = await self._transport.request(
             "read_file",
             {"path": path, "max_bytes": max_bytes},
@@ -378,6 +444,7 @@ class RemoteWorkspace:
         expected_mtime: float | None = None,
         expected_sha256: str | None = None,
     ) -> RemoteWriteResult:
+        await self.ensure_connected()
         raw = data.encode("utf-8") if isinstance(data, str) else data
         res = await self._transport.request(
             "write_file",
@@ -409,6 +476,7 @@ class RemoteWorkspace:
         expected_sha256: str | None = None,
         max_bytes: int = _DEFAULT_EDIT_MAX_BYTES,
     ) -> RemoteEditResult:
+        await self.ensure_connected()
         res = await self._transport.request(
             "edit_file",
             {
@@ -439,6 +507,7 @@ class RemoteWorkspace:
         *,
         max_matches: int = 200,
     ) -> RemoteGlobResult:
+        await self.ensure_connected()
         res = await self._transport.request(
             "glob",
             {"root": root, "pattern": pattern, "max_matches": max_matches},
@@ -465,6 +534,7 @@ class RemoteWorkspace:
         offset: int = 0,
         max_file_bytes: int = _DEFAULT_READ_MAX_BYTES,
     ) -> RemoteGrepResult:
+        await self.ensure_connected()
         res = await self._transport.request(
             "grep",
             {
@@ -497,6 +567,7 @@ class RemoteWorkspace:
         max_stream_bytes: int = _DEFAULT_BASH_MAX_STREAM_BYTES,
         on_chunk: BashChunkCallback | None = None,
     ) -> RemoteBashResult:
+        await self.ensure_connected()
         chunks: list[str] = []
 
         async def _handle_stream(_stream: str, data: str) -> None:

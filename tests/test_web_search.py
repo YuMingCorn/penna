@@ -175,7 +175,7 @@ def test_tavily_request_and_parsing(tmp_path: Path) -> None:
                 "results": [
                     {
                         "title": "Tavily Hit",
-                        "url": "https://tavily.example/doc",
+                        "url": "https://docs.example.org/doc",
                         "content": "Concise answer snippet.",
                         "published_date": "2026-11-15",
                     }

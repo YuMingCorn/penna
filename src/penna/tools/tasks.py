@@ -8,6 +8,7 @@ from typing import Any, Literal
 from penna.task.store import STATUSES, Task, TaskError, TaskStore
 from penna.task.worktree import WorktreeError, WorktreeManager
 from penna.tools.base import Tool, ToolContext, ToolOutput, obj
+from penna.tools.remote.worktree import RemoteWorktreeManager
 from penna.tools.worktree import prepare_worktree, worktree_note
 from penna.utils import events as ev
 
@@ -305,14 +306,21 @@ async def _create_task(store: TaskStore, args: dict[str, Any], tctx: ToolContext
     return ToolOutput(f"Created task #{t.id}: {t.subject}\n\n{store.render()}")
 
 
-async def _check_dirty_worktree_before_complete(store: TaskStore, tid: str, mgr: WorktreeManager) -> ToolOutput | None:
+async def _check_dirty_worktree_before_complete(
+    store: TaskStore,
+    tid: str,
+    mgr: WorktreeManager | RemoteWorktreeManager,
+) -> ToolOutput | None:
     try:
         cur = store.get(tid)
     except TaskError as e:
         return ToolOutput(f"Error: {e}", True)
     if cur.isolation == "worktree" and cur.status != "completed":
         try:
-            dirty = await asyncio.to_thread(mgr.dirty, tid)
+            if isinstance(mgr, WorktreeManager):
+                dirty = await asyncio.to_thread(mgr.dirty, tid)
+            else:
+                dirty = await mgr.dirty(tid)
         except WorktreeError:
             dirty = []
         if dirty:
@@ -358,7 +366,7 @@ async def _update_task(store: TaskStore, args: dict[str, Any], tctx: ToolContext
     except TaskError as e:
         return ToolOutput(f"Error: {e}", True)
     note = ""
-    if t.status == "in_progress" and old != "in_progress" and t.isolation == "worktree" and mgr is not None:
+    if t.status == "in_progress" and old != "in_progress" and t.isolation == "worktree" and isinstance(mgr, WorktreeManager):
         wt, err = await prepare_worktree(mgr, store, t, tctx)
         if wt is None:
             t = store.get(t.id)

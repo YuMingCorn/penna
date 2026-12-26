@@ -35,7 +35,9 @@ if TYPE_CHECKING:
     from penna.model.pool import SlotMemoryPolicy
     from penna.runtime.agent.agent import Agent
     from penna.runtime.usage import UsageTracker
+    from penna.task.worktree import ActiveWorktreeState
     from penna.tools import ToolRegistry
+    from penna.tools.plan_mode import ApprovePlanExitFn, OnModeChangeFn
     from penna.utils import events as ev
 
     AskUserFn = Callable[[ev.UserQuestion], Awaitable[list[ev.QuestionAnswer] | None]]
@@ -352,6 +354,9 @@ class AgentScope:
     task_owner: str = policy(Inherit.DERIVE, default="lead")
     system_prompt_extra: str = policy(Inherit.DERIVE, default="")
     ask_user: AskUserFn | None = policy(Inherit.DERIVE, default=None)
+    active_worktree: ActiveWorktreeState | None = policy(Inherit.RESET, default=None)
+    on_mode_change: OnModeChangeFn | None = policy(Inherit.RESET, default=None)
+    approve_plan_exit: ApprovePlanExitFn | None = policy(Inherit.RESET, default=None)
     steer: SteerFn | None = policy(Inherit.RESET, default=None)
     steer_return: Callable[[list[str]], None] | None = policy(Inherit.RESET, default=None)
     read_mtimes: dict[Path, float] = policy(Inherit.DERIVE, default_factory=dict)

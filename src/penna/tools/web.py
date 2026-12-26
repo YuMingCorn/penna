@@ -75,6 +75,12 @@ def _url_origin(raw_url: str) -> tuple[str, str, int | None]:
 
 MAX_REDIRECTS = 5
 FETCH_TOTAL_TIMEOUT_S = 30.0
+WEB_FETCH_ACCEPT = "text/markdown, text/html;q=0.9, text/plain;q=0.8, */*;q=0.5"
+_MARKDOWN_MEDIA_TYPES = frozenset({"text/markdown", "text/x-markdown"})
+
+
+def _media_type(content_type: str) -> str:
+    return content_type.split(";", 1)[0].strip().lower()
 
 
 def _decode(response: httpx.Response, data: bytes) -> str:
@@ -99,8 +105,11 @@ async def _web_fetch(args: dict[str, Any], ctx: ToolContext, *, timeout_s: float
     total_timeout = FETCH_TOTAL_TIMEOUT_S if timeout_s is None else max(0.05, float(timeout_s))
     try:
         async with asyncio.timeout(total_timeout):
-            async with httpx.AsyncClient(follow_redirects=False, timeout=30,
-                                         headers={"User-Agent": f"penna/{__version__}"}) as client:
+            async with httpx.AsyncClient(
+                follow_redirects=False,
+                timeout=30,
+                headers={"User-Agent": f"penna/{__version__}", "Accept": WEB_FETCH_ACCEPT},
+            ) as client:
                 current = url
                 for _ in range(MAX_REDIRECTS + 1):
                     async with client.stream("GET", current) as r:
@@ -132,7 +141,13 @@ async def _web_fetch(args: dict[str, Any], ctx: ToolContext, *, timeout_s: float
     nul_count = text.count("\x00")
     if nul_count:
         text = text.replace("\x00", "")
-    body = html_to_text(text) if "html" in ctype.lower() else text
+    media_type = _media_type(ctype)
+    if media_type in _MARKDOWN_MEDIA_TYPES:
+        body = text
+    elif "html" in media_type:
+        body = html_to_text(text)
+    else:
+        body = text
     full = f"[{r.status_code} {current}]\n" + body
     if nul_count:
         full += f"\n(stripped {nul_count} NUL byte(s) from response)"

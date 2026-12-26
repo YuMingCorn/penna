@@ -243,6 +243,7 @@ def _bg_tool_context(parent: Agent, tool_call_id: str) -> ToolContext:
         sandbox_policy=services.sandbox_policy,
         remote=services.remote,
         remote_mtimes=scope.remote_mtimes,
+        web_search_counter=services.web_search_counter,
     )
 
 
@@ -916,6 +917,14 @@ async def _prepare_subagent_worktree(
     worktree_disallowed: bool,
     note: str,
 ) -> tuple[WorktreeManager | None, Worktree | None, str, str] | ToolOutput:
+    active_lead_wt = parent.scope.active_worktree
+    if active_lead_wt is not None:
+        note = append_note(
+            note,
+            f"parent lead agent is already in worktree {active_lead_wt.path} "
+            f"(branch {active_lead_wt.branch}); subagent inherits it directly without creating a nested worktree",
+        )
+        return None, None, "", note
     if parent.services.remote is not None:
         if iso_mode == "worktree":
             return ToolOutput(
@@ -923,12 +932,13 @@ async def _prepare_subagent_worktree(
                 True,
             )
         return None, None, "", note
+    local_mgr = parent.services.worktrees if isinstance(parent.services.worktrees, WorktreeManager) else None
     wt_mgr: WorktreeManager | None = None
     wt: Worktree | None = None
     wt_id = ""
     wt_prefix = name.replace(".", "-")
     if iso_mode == "worktree":
-        wt_mgr = parent.services.worktrees or WorktreeManager(parent.scope.workdir)
+        wt_mgr = local_mgr or WorktreeManager(parent.scope.workdir)
         wt_id = f"{wt_prefix}-{uuid.uuid4().hex[:8]}"
         try:
             wt = await asyncio.to_thread(wt_mgr.ensure, wt_id)
@@ -936,8 +946,8 @@ async def _prepare_subagent_worktree(
             return ToolOutput(f"Error: {e}", True)
         if wt.created:
             tctx.send(ev.WorktreeCreated(task_id=wt_id, path=str(wt.path), branch=wt.branch))
-    elif iso_mode == "auto" and not worktree_disallowed and parent.services.worktrees is not None:
-        candidate = parent.services.worktrees
+    elif iso_mode == "auto" and not worktree_disallowed and local_mgr is not None:
+        candidate = local_mgr
         try:
             is_git_repo, dirty_main = await asyncio.to_thread(candidate.repo_status)
         except WorktreeError:

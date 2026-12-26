@@ -5,7 +5,7 @@ import os
 import posixpath
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import NamedTuple, TypedDict
 
 from penna.config.defaults import int_constant
 from penna.context.compact import estimate_text
@@ -16,7 +16,12 @@ from penna.context.memory.store import (
     find_store_for_path,
 )
 from penna.tools.base import ToolContext, ToolOutput
-from penna.tools.documents import DocumentError, document_lines
+from penna.tools.documents import (
+    MAX_IPYNB_BYTES,
+    DocumentError,
+    document_lines,
+    document_lines_from_bytes,
+)
 from penna.tools.files.images import (
     IMAGE_EXTENSIONS,
     SNIFF_BYTES,
@@ -151,8 +156,24 @@ def _mtime_ns(p: Path) -> int:
         return -1
 
 
-def _read_ledger(ctx: ToolContext) -> dict[tuple[str, int, int], dict[str, Any]] | None:
-    """Per-session ledger mapping (resolved_path, offset, limit) to mtime, call_id, and rendered body."""
+class _ReadLedgerKey(NamedTuple):
+    resolved: str
+    offset: int
+    limit: int
+    pages: str
+
+
+class _ReadLedgerEntry(TypedDict):
+    mtime_ns: int
+    sha256: str | None
+    content_sha256: str | None
+    body: str
+    body_len: int
+    call_id: str
+    end: int
+
+
+def _read_ledger(ctx: ToolContext) -> dict[_ReadLedgerKey, _ReadLedgerEntry] | None:
     session = ctx.session
     if session is None or not hasattr(session, "messages"):
         return None
@@ -172,7 +193,7 @@ def _tool_text(content: object) -> str:
     return "".join(str(p.get("text") or "") for p in content if isinstance(p, dict) and p.get("type") == "text")
 
 
-def _still_visible(ctx: ToolContext, seen: dict[str, Any] | str) -> bool:
+def _still_visible(ctx: ToolContext, seen: _ReadLedgerEntry | str) -> bool:
     messages = getattr(ctx.session, "messages", None) or []
     if isinstance(seen, str):
         body = seen
@@ -373,54 +394,94 @@ def remember_mtime(
         pass
 
 
-def read_file(args: dict[str, Any], ctx: ToolContext) -> str | ToolOutput:
+def _parse_pages_arg(args: Mapping[str, object]) -> str | None:
+    raw = args.get("pages")
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise ValueError("pages must be a string (e.g. '1-5' or '1,3,5-7')")
+    cleaned = raw.strip()
+    return cleaned or None
+
+
+def _load_local_read_lines(
+    p: Path,
+    raw_path: str,
+    resolved: Path,
+    suffix: str,
+    pages: str | None,
+    ctx: ToolContext,
+) -> tuple[list[str], str, bytes | None, os.stat_result | None] | str | ToolOutput:
+    if suffix == ".ipynb":
+        st = p.stat()
+        if st.st_size > MAX_IPYNB_BYTES:
+            return (
+                f"Error: .ipynb file is too large ({st.st_size:,} bytes; "
+                f"limit {MAX_IPYNB_BYTES:,} bytes)"
+            )
+        raw_bytes = p.read_bytes()
+        lines = document_lines_from_bytes(suffix, raw_bytes)
+        note = "\n(notebook parsed from .ipynb; use NotebookEdit to modify cells)"
+        return (lines or [], note, raw_bytes, st)
+    lines = document_lines(p, pages=pages)
+    if lines is not None:
+        return (lines, f"\n(text extracted from {suffix}; Write/Edit cannot change this file)", None, None)
+    if (image := _read_image(p, raw_path)) is not None:
+        if isinstance(image, ToolOutput):
+            remember_mtime(ctx, p, resolved=resolved)
+            remember_memory_hash(ctx, p, resolved=resolved)
+        return image
+    st = p.stat()
+    if refusal := too_large(p, raw_path, file_size=st.st_size):
+        return refusal
+    raw_bytes = p.read_bytes()
+    if looks_binary(raw_bytes):
+        return f"Error: {raw_path} is a binary file ({len(raw_bytes)} bytes); Read shows text only."
+    text, encoding, nul_count = _decode_read_text(raw_bytes)
+    notes: list[str] = []
+    if encoding not in ("utf-8", "utf-8-sig"):
+        notes.append(f"(decoded as {encoding}; Edit only works on UTF-8 files)")
+    if nul_count:
+        notes.append(f"(stripped {nul_count} stray NUL byte(s) while reading)")
+    note = ("\n" + "\n".join(notes)) if notes else ""
+    return (text.splitlines(), note, raw_bytes, st)
+
+
+def read_file(args: Mapping[str, object], ctx: ToolContext) -> str | ToolOutput:
     raw_path = str(args["file_path"])
     if bad := validate_path_input(raw_path):
         return f"Error: {bad}"
     try:
         p = resolve_path(ctx.workdir, raw_path)
-        offset, limit = int(args.get("offset") or 1), int(args.get("limit") or 2000)
+        offset = _int_arg(args, "offset", 1)
+        limit = _int_arg(args, "limit", 2000)
+        pages = _parse_pages_arg(args)
         if p.is_dir():
+            if pages is not None:
+                return "Error: pages parameter is only supported for PDF files"
             return _list_dir(p, offset, limit)
     except (OSError, ValueError) as e:
         return f"Error: {e}"
-    note = ""
-    raw_bytes: bytes | None = None
-    st: os.stat_result | None = None
     resolved = p.resolve()
+    suffix = p.suffix.lower()
+    if pages is not None and suffix != ".pdf":
+        return "Error: pages parameter is only supported for PDF files"
     try:
-        lines = document_lines(p)
-        if lines is None:
-            if (image := _read_image(p, args["file_path"])) is not None:
-                if isinstance(image, ToolOutput):
-                    remember_mtime(ctx, p, resolved=resolved)
-                    remember_memory_hash(ctx, p, resolved=resolved)
-                return image
-            st = p.stat()
-            if refusal := too_large(p, args["file_path"], file_size=st.st_size):
-                return refusal
-            raw_bytes = p.read_bytes()
-            if looks_binary(raw_bytes):
-                return f"Error: {args['file_path']} is a binary file ({len(raw_bytes)} bytes); Read shows text only."
-            text, encoding, nul_count = _decode_read_text(raw_bytes)
-            lines = text.splitlines()
-            notes: list[str] = []
-            if encoding not in ("utf-8", "utf-8-sig"):
-                notes.append(f"(decoded as {encoding}; Edit only works on UTF-8 files)")
-            if nul_count:
-                notes.append(f"(stripped {nul_count} stray NUL byte(s) while reading)")
-            if notes:
-                note = "\n" + "\n".join(notes)
-        else:
-            note = f"\n(text extracted from {p.suffix.lower()}; Write/Edit cannot change this file)"
+        loaded = _load_local_read_lines(p, raw_path, resolved, suffix, pages, ctx)
     except (OSError, DocumentError) as e:
         return f"Error: {e}"
-    file_digest = (
-        content_sha256(raw_bytes)
-        if raw_bytes is not None and len(raw_bytes) <= _STALE_HASH_MAX_BYTES
-        else None
-    )
+    if not isinstance(loaded, tuple):
+        return loaded
+    lines, note, raw_bytes, st = loaded
+    if suffix == ".ipynb" and raw_bytes is not None:
+        file_digest: str | None = content_sha256(raw_bytes)
+    elif raw_bytes is not None and len(raw_bytes) <= _STALE_HASH_MAX_BYTES:
+        file_digest = content_sha256(raw_bytes)
+    else:
+        file_digest = None
     remember_mtime(ctx, p, raw_bytes=raw_bytes, resolved=resolved, digest=file_digest, stat_result=st)
+    if suffix == ".ipynb" and file_digest is not None:
+        file_read_digests(ctx)[resolved] = file_digest
     cur_hash = remember_memory_hash(ctx, p, raw_bytes, resolved=resolved, digest=file_digest)
     if not lines:
         return "(empty file)" + note
@@ -429,7 +490,7 @@ def read_file(args: dict[str, Any], ctx: ToolContext) -> str | ToolOutput:
         return f"(offset {offset} is past the end: the file has {len(lines)} lines)" + note
     end = min(len(lines), start + max(limit, 1))
     rows = (f"{i:>6}\t{lines[i - 1]}" for i in range(start + 1, end + 1))
-    key = (str(resolved), offset, limit)
+    key = _ReadLedgerKey(str(resolved), offset, limit, pages or "")
     ledger = _read_ledger(ctx)
     mtime_ns = st.st_mtime_ns if st is not None else _mtime_ns(p)
     seen = ledger.get(key) if ledger is not None else None
@@ -446,7 +507,7 @@ def read_file(args: dict[str, Any], ctx: ToolContext) -> str | ToolOutput:
             if ledger is not None:
                 ledger.pop(key, None)
                 ledger[key] = seen
-            return (f"{READ_DEDUP_PREFIX} {args['file_path']} lines {start + 1}-{seen['end']} is unchanged and still "
+            return (f"{READ_DEDUP_PREFIX} {raw_path} lines {start + 1}-{seen['end']} is unchanged and still "
                     "visible above; continue without re-reading]")
     body = _page(rows, len(lines), start, note, read_token_budget(_window_of(ctx)))
     seen = {
@@ -549,6 +610,8 @@ def _format_remote_text_read(
     offset: int,
     limit: int,
     note: str,
+    *,
+    pages: str = "",
 ) -> str:
     if not lines:
         return "(empty file)" + note
@@ -558,7 +621,7 @@ def _format_remote_text_read(
     end = min(len(lines), start + max(limit, 1))
     rows = (f"{i:>6}\t{lines[i - 1]}" for i in range(start + 1, end + 1))
 
-    key = (resolved, offset, limit)
+    key = _ReadLedgerKey(resolved, offset, limit, pages)
     ledger = _read_ledger(ctx)
     seen = ledger.get(key) if ledger is not None else None
     ledger_digest = file_digest or None
@@ -607,18 +670,21 @@ async def read_file_remote(args: Mapping[str, object], ctx: ToolContext) -> str 
     try:
         offset = _int_arg(args, "offset", 1)
         limit = _int_arg(args, "limit", 2000)
+        pages = _parse_pages_arg(args)
     except ValueError as err:
         return ToolOutput(f"Error: {err}", is_error=True)
 
     max_bytes = min(_REMOTE_READ_WIRE_CAP_BYTES, max(int_constant("MAX_IMAGE_BYTES"), _REMOTE_READ_MAX_BYTES))
     try:
         info = await remote.ensure_connected()
-        target_posix = normalize_remote_posix(info.cwd, raw_path, home=info.home)
+        target_posix = normalize_remote_posix(remote.active_cwd, raw_path, home=info.home)
         res = await remote.read_file(target_posix, max_bytes=max_bytes)
     except (RemoteConnectionError, RemoteRpcError, ValueError) as err:
         return ToolOutput(f"Error: {err}", is_error=True)
 
     if res.is_dir:
+        if pages is not None:
+            return ToolOutput("Error: pages parameter is only supported for PDF files", is_error=True)
         return _format_remote_dir(res.entries, offset, limit)
 
     if res.too_large or res.data is None:
@@ -629,9 +695,36 @@ async def read_file_remote(args: Mapping[str, object], ctx: ToolContext) -> str 
         )
 
     if (image := _read_image_bytes(res.data, res.resolved, raw_path)) is not None:
+        if pages is not None:
+            return ToolOutput("Error: pages parameter is only supported for PDF files", is_error=True)
         if isinstance(image, ToolOutput):
             remember_remote_state(ctx, res.resolved, res.mtime, res.sha256)
         return image
+
+    suffix = posixpath.splitext(posixpath.basename(res.resolved))[1].lower()
+    try:
+        doc_lines = document_lines_from_bytes(suffix, res.data, pages=pages)
+    except DocumentError as err:
+        return ToolOutput(f"Error: {err}", is_error=True)
+    if doc_lines is not None:
+        file_digest = res.sha256 or content_sha256(res.data)
+        remember_remote_state(ctx, res.resolved, res.mtime, file_digest)
+        if suffix == ".ipynb":
+            doc_note = "\n(notebook parsed from .ipynb; use NotebookEdit to modify cells)"
+        else:
+            doc_note = f"\n(text extracted from {suffix}; Write/Edit cannot change this file)"
+        return _format_remote_text_read(
+            ctx,
+            raw_path,
+            res.resolved,
+            res.mtime_ns,
+            file_digest,
+            doc_lines,
+            offset,
+            limit,
+            doc_note,
+            pages=pages or "",
+        )
 
     if looks_binary(res.data):
         return ToolOutput(

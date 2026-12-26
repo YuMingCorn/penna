@@ -104,6 +104,10 @@ class CheckpointManager:
     def disabled_reason(self) -> str:
         return self._disabled_reason
 
+    def set_workdir(self, workdir: Path) -> None:
+        """Update the target workspace directory for subsequent checkpoints."""
+        self.workdir = workdir if self._disabled_reason else Path(workdir).resolve()
+
     def _git(
         self,
         *args: str,

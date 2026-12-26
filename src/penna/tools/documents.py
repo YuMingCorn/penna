@@ -1,5 +1,9 @@
+"""In-memory and file-based parsers for Office documents, PDFs, and Jupyter notebooks."""
+
 from __future__ import annotations
 
+import io
+import json
 import math
 import posixpath
 import re
@@ -14,9 +18,16 @@ from penna.utils.documents import LEGACY_FORMATS
 
 MAX_XML_BYTES = 32 * 1024 * 1024
 MAX_PACKAGE_BYTES = 256 * 1024 * 1024
+MAX_IPYNB_BYTES = 100 * 1024 * 1024
+MAX_PDF_PAGES_PER_CALL = 20
 EXCEL_MAX_COLUMNS = 16_384
 MAX_SHEET_CELLS = 1_000_000
 MAX_LINES = 200_000
+
+_MAX_IPYNB_OUTPUT_LINES = 40
+_MAX_IPYNB_TRACEBACK_LINES = 20
+_MAX_IPYNB_OUTPUT_LINE_CHARS = 1_000
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 
 _BUILTIN_DATE_FMTS = set(range(14, 23)) | set(range(27, 37)) | set(range(45, 48)) | set(range(50, 59)) \
     | set(range(71, 82))
@@ -260,12 +271,12 @@ def _sheet_rows(zf: zipfile.ZipFile, part: str, strings: list[str], dates: set[i
 
 
 def _take_rows(rows: Iterator[tuple[int, list[str]]], max_rows: int,
-               max_cells: int) -> tuple[list[tuple[int, list[str]]], str]:
+               max_cells: int, *, max_lines: int = MAX_LINES) -> tuple[list[tuple[int, list[str]]], str]:
     taken: list[tuple[int, list[str]]] = []
     cells = 0
     for row in rows:
         if len(taken) >= max_rows:
-            return taken, f"... (stopped after {MAX_LINES} lines)"
+            return taken, f"... (stopped after {max_lines} lines)"
         cells += len(row[1])
         if cells > max_cells:
             return taken, f"... (stopped after {MAX_SHEET_CELLS:,} cells)"
@@ -273,8 +284,10 @@ def _take_rows(rows: Iterator[tuple[int, list[str]]], max_rows: int,
     return taken, ""
 
 
-def read_xlsx(path: Path) -> list[str]:
-    with zipfile.ZipFile(path) as zf:
+def read_xlsx_bytes(data: bytes, *, max_lines: int = MAX_LINES) -> list[str]:
+    if len(data) > MAX_PACKAGE_BYTES:
+        raise DocumentError(f".xlsx file is too large ({len(data):,} bytes; limit {MAX_PACKAGE_BYTES:,} bytes)")
+    with zipfile.ZipFile(io.BytesIO(data)) as zf:
         book_part = next((n for n in ("xl/workbook.xml",) if n in zf.namelist()), None)
         if book_part is None:
             raise DocumentError("not an Excel workbook (xl/workbook.xml missing)")
@@ -286,8 +299,8 @@ def read_xlsx(path: Path) -> list[str]:
         cells_left = MAX_SHEET_CELLS
         sheets = [el for el in book.iter() if _local(el.tag) == "sheet"]
         for sheet in sheets:
-            if len(lines) >= MAX_LINES:
-                lines.append(f"... (stopped after {MAX_LINES} lines)")
+            if len(lines) >= max_lines:
+                lines.append(f"... (stopped after {max_lines} lines)")
                 break
             title = sheet.get("name", "?")
             state = sheet.get("state", "visible")
@@ -295,8 +308,13 @@ def read_xlsx(path: Path) -> list[str]:
             if part not in names:
                 lines.append(f'=== Sheet "{title}" (not a worksheet; skipped) ===')
                 continue
-            budget = max(MAX_LINES - len(lines) - 2, 0)
-            rows, stop_note = _take_rows(_sheet_rows(zf, part, strings, dates, date1904), budget, cells_left)
+            budget = max(max_lines - len(lines) - 2, 0)
+            rows, stop_note = _take_rows(
+                _sheet_rows(zf, part, strings, dates, date1904),
+                budget,
+                cells_left,
+                max_lines=max_lines,
+            )
             cells_left -= sum(len(cells) for _, cells in rows)
             hidden = f", {state}" if state != "visible" else ""
             if not rows and stop_note:
@@ -314,6 +332,13 @@ def read_xlsx(path: Path) -> list[str]:
                 lines.append(stop_note)
                 break
         return lines
+
+
+def read_xlsx(path: Path, *, max_lines: int = MAX_LINES) -> list[str]:
+    size = path.stat().st_size
+    if size > MAX_PACKAGE_BYTES:
+        raise DocumentError(f"{path.suffix.lower() or '.xlsx'} file is too large ({size:,} bytes; limit {MAX_PACKAGE_BYTES:,} bytes)")
+    return read_xlsx_bytes(path.read_bytes(), max_lines=max_lines)
 
 
 def _attr(el: ET.Element, name: str) -> str:
@@ -368,15 +393,17 @@ def _docx_block(el: ET.Element, lines: list[str], styles: dict[str, str]) -> Non
                 _docx_block(child, lines, styles)
 
 
-def read_docx(path: Path) -> list[str]:
-    with zipfile.ZipFile(path) as zf:
+def read_docx_bytes(data: bytes, *, max_lines: int = MAX_LINES) -> list[str]:
+    if len(data) > MAX_PACKAGE_BYTES:
+        raise DocumentError(f".docx file is too large ({len(data):,} bytes; limit {MAX_PACKAGE_BYTES:,} bytes)")
+    with zipfile.ZipFile(io.BytesIO(data)) as zf:
         root = _xml(zf, "word/document.xml")
         styles = _docx_style_names(zf)
         body = next((el for el in root if _local(el.tag) == "body"), None)
         lines: list[str] = []
         for el in body if body is not None else []:
-            if len(lines) >= MAX_LINES:
-                lines.append(f"... (stopped after {MAX_LINES} lines)")
+            if len(lines) >= max_lines:
+                lines.append(f"... (stopped after {max_lines} lines)")
                 break
             _docx_block(el, lines, styles)
         while lines and lines[-1] == "":
@@ -384,15 +411,24 @@ def read_docx(path: Path) -> list[str]:
         return lines
 
 
-def read_pptx(path: Path) -> list[str]:
-    with zipfile.ZipFile(path) as zf:
+def read_docx(path: Path, *, max_lines: int = MAX_LINES) -> list[str]:
+    size = path.stat().st_size
+    if size > MAX_PACKAGE_BYTES:
+        raise DocumentError(f"{path.suffix.lower() or '.docx'} file is too large ({size:,} bytes; limit {MAX_PACKAGE_BYTES:,} bytes)")
+    return read_docx_bytes(path.read_bytes(), max_lines=max_lines)
+
+
+def read_pptx_bytes(data: bytes, *, max_lines: int = MAX_LINES) -> list[str]:
+    if len(data) > MAX_PACKAGE_BYTES:
+        raise DocumentError(f".pptx file is too large ({len(data):,} bytes; limit {MAX_PACKAGE_BYTES:,} bytes)")
+    with zipfile.ZipFile(io.BytesIO(data)) as zf:
         pres = _xml(zf, "ppt/presentation.xml")
         rels = _rels(zf, "ppt/presentation.xml")
         order = [rels.get(_rel_id(el), "") for el in pres.iter() if _local(el.tag) == "sldId"]
         lines: list[str] = []
         for n, part in enumerate((p for p in order if p in zf.namelist()), 1):
-            if len(lines) >= MAX_LINES:
-                lines.append(f"... (stopped after {MAX_LINES} lines)")
+            if len(lines) >= max_lines:
+                lines.append(f"... (stopped after {max_lines} lines)")
                 break
             lines.append(f"=== Slide {n} ===")
             for para in (el for el in _xml(zf, part).iter() if _local(el.tag) == "p"):
@@ -402,26 +438,112 @@ def read_pptx(path: Path) -> list[str]:
         return lines
 
 
-def read_pdf(path: Path, *, max_lines: int = MAX_LINES) -> list[str]:
+def read_pptx(path: Path, *, max_lines: int = MAX_LINES) -> list[str]:
     size = path.stat().st_size
     if size > MAX_PACKAGE_BYTES:
-        raise DocumentError(f"PDF is too large ({size:,} bytes; limit {MAX_PACKAGE_BYTES:,} bytes)")
+        raise DocumentError(f"{path.suffix.lower() or '.pptx'} file is too large ({size:,} bytes; limit {MAX_PACKAGE_BYTES:,} bytes)")
+    return read_pptx_bytes(path.read_bytes(), max_lines=max_lines)
+
+
+def parse_pdf_pages(
+    spec: str,
+    total_pages: int,
+    *,
+    max_pages: int = MAX_PDF_PAGES_PER_CALL,
+) -> list[int]:
+    """Parse a 1-based PDF page spec like '5', '1-5', or '1,3,5-7' into unique page numbers."""
+    if max_pages < 1:
+        raise DocumentError("max_pages must be at least 1")
+    if total_pages < 1:
+        raise DocumentError("PDF has no pages")
+    cleaned = spec.strip()
+    if not cleaned:
+        raise DocumentError("pages specification cannot be empty")
+    selected: list[int] = []
+    seen: set[int] = set()
+    for part in cleaned.split(","):
+        token = part.strip()
+        if not token:
+            raise DocumentError(f"invalid pages specification {spec!r}: empty entry")
+        if token.startswith("-"):
+            raise DocumentError(f"invalid page number {token!r}: pages must be positive 1-based integers")
+        if "-" in token:
+            bounds = token.split("-")
+            if len(bounds) != 2:
+                raise DocumentError(f"invalid page range {token!r}")
+            start_s, end_s = bounds[0].strip(), bounds[1].strip()
+            if not (start_s.isascii() and start_s.isdigit() and end_s.isascii() and end_s.isdigit()):
+                raise DocumentError(f"invalid page range {token!r}: expected positive integers")
+            start_page, end_page = int(start_s), int(end_s)
+            if start_page < 1 or end_page < 1:
+                raise DocumentError(f"invalid page range {token!r}: page numbers are 1-based")
+            if start_page > end_page:
+                raise DocumentError(
+                    f"invalid page range {token!r}: start page {start_page} exceeds end page {end_page}"
+                )
+            if end_page > total_pages:
+                raise DocumentError(f"page {end_page} is out of range (PDF has {total_pages} page(s))")
+            if end_page - start_page + 1 > max_pages:
+                raise DocumentError(
+                    f"requested {end_page - start_page + 1} pages exceeds the limit of {max_pages} pages per call"
+                )
+            for page_no in range(start_page, end_page + 1):
+                if page_no not in seen:
+                    seen.add(page_no)
+                    selected.append(page_no)
+                    if len(selected) > max_pages:
+                        raise DocumentError(
+                            f"requested more than {max_pages} pages (limit {max_pages} pages per call)"
+                        )
+        else:
+            if not (token.isascii() and token.isdigit()):
+                raise DocumentError(f"invalid page number {token!r}: expected a positive integer")
+            page_no = int(token)
+            if page_no < 1:
+                raise DocumentError(f"invalid page number {page_no}: page numbers are 1-based")
+            if page_no > total_pages:
+                raise DocumentError(f"page {page_no} is out of range (PDF has {total_pages} page(s))")
+            if page_no not in seen:
+                seen.add(page_no)
+                selected.append(page_no)
+                if len(selected) > max_pages:
+                    raise DocumentError(
+                        f"requested more than {max_pages} pages (limit {max_pages} pages per call)"
+                    )
+    return selected
+
+
+def read_pdf_bytes(
+    data: bytes,
+    *,
+    pages: str | None = None,
+    max_lines: int = MAX_LINES,
+) -> list[str]:
+    if len(data) > MAX_PACKAGE_BYTES:
+        raise DocumentError(f"PDF is too large ({len(data):,} bytes; limit {MAX_PACKAGE_BYTES:,} bytes)")
     try:
         from pypdf import PdfReader
     except ImportError as e:
         raise DocumentError("reading PDF needs the pypdf package (pip install pypdf)") from e
     try:
-        reader = PdfReader(path)
+        reader = PdfReader(io.BytesIO(data))
         if reader.is_encrypted and not reader.decrypt(""):
             raise DocumentError("the PDF is password-protected")
+        total_pages = len(reader.pages)
+        pages_spec = pages.strip() if pages is not None else ""
+        page_numbers: list[int] | range
+        if pages_spec:
+            page_numbers = parse_pdf_pages(pages_spec, total_pages)
+        else:
+            page_numbers = range(1, total_pages + 1)
         lines: list[str] = []
         found_text = False
         truncated = False
-        for n, page in enumerate(reader.pages, 1):
+        for n in page_numbers:
             if len(lines) >= max_lines:
                 truncated = True
                 break
-            text = page.extract_text() or ""
+            text = reader.pages[n - 1].extract_text() or ""
             found_text = found_text or bool(text.strip())
             lines.append(f"=== Page {n} ===")
             page_lines = text.splitlines()
@@ -442,6 +564,146 @@ def read_pdf(path: Path, *, max_lines: int = MAX_LINES) -> list[str]:
     return lines
 
 
+def read_pdf(path: Path, *, pages: str | None = None, max_lines: int = MAX_LINES) -> list[str]:
+    size = path.stat().st_size
+    if size > MAX_PACKAGE_BYTES:
+        raise DocumentError(f"PDF is too large ({size:,} bytes; limit {MAX_PACKAGE_BYTES:,} bytes)")
+    return read_pdf_bytes(path.read_bytes(), pages=pages, max_lines=max_lines)
+
+
+def _nb_text_field(value: object) -> str:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list) and all(isinstance(part, str) for part in value):
+        return "".join(value)
+    return ""
+
+
+def _bounded_nb_lines(text: str, *, max_output_lines: int = _MAX_IPYNB_OUTPUT_LINES) -> list[str]:
+    raw_lines = _ANSI_ESCAPE_RE.sub("", text).splitlines()
+    if not raw_lines:
+        return []
+    capped = raw_lines[:max_output_lines]
+    out = [
+        (line[:_MAX_IPYNB_OUTPUT_LINE_CHARS] + "... [truncated]")
+        if len(line) > _MAX_IPYNB_OUTPUT_LINE_CHARS
+        else line
+        for line in capped
+    ]
+    extra = len(raw_lines) - len(capped)
+    if extra > 0:
+        out.append(f"... ({extra} more output line(s) omitted)")
+    return out
+
+
+def _render_nb_outputs(outputs: list[object]) -> list[str]:
+    rendered: list[str] = []
+    for item in outputs:
+        if not isinstance(item, dict):
+            continue
+        out_type = item.get("output_type")
+        if out_type == "stream":
+            raw_name = item.get("name")
+            label = raw_name if isinstance(raw_name, str) and raw_name else "stdout"
+            out_lines = _bounded_nb_lines(_nb_text_field(item.get("text")))
+            if len(out_lines) == 1:
+                rendered.append(f"[{label}] {out_lines[0]}")
+            elif out_lines:
+                rendered.append(f"[{label}]")
+                rendered.extend(out_lines)
+        elif out_type in ("execute_result", "display_data"):
+            data_map = item.get("data")
+            if not isinstance(data_map, dict):
+                continue
+            tag = "result" if out_type == "execute_result" else "display"
+            plain = _nb_text_field(data_map.get("text/plain"))
+            plain_lines = _bounded_nb_lines(plain)
+            if len(plain_lines) == 1:
+                rendered.append(f"[{tag}] {plain_lines[0]}")
+            elif plain_lines:
+                rendered.append(f"[{tag}]")
+                rendered.extend(plain_lines)
+            for mime in data_map:
+                if isinstance(mime, str) and mime != "text/plain":
+                    rendered.append(f"[{mime} output omitted]")
+        elif out_type == "error":
+            raw_ename = item.get("ename")
+            raw_evalue = item.get("evalue")
+            ename = raw_ename if isinstance(raw_ename, str) and raw_ename else "Error"
+            evalue = _ANSI_ESCAPE_RE.sub("", raw_evalue) if isinstance(raw_evalue, str) else ""
+            rendered.append(f"[error] {ename}: {evalue}" if evalue else f"[error] {ename}")
+            tb = item.get("traceback")
+            if isinstance(tb, list):
+                tb_text = "\n".join(line for line in tb if isinstance(line, str))
+                rendered.extend(_bounded_nb_lines(tb_text, max_output_lines=_MAX_IPYNB_TRACEBACK_LINES))
+    return rendered
+
+
+def _append_capped(lines: list[str], chunk: list[str], max_lines: int) -> bool:
+    remaining = max_lines - len(lines)
+    if remaining <= 0:
+        return True
+    if len(chunk) > remaining:
+        lines.extend(chunk[:remaining])
+        return True
+    lines.extend(chunk)
+    return False
+
+
+def read_ipynb_bytes(data: bytes, *, max_lines: int = MAX_LINES) -> list[str]:
+    """Parse a Jupyter .ipynb payload from UTF-8 JSON bytes into structured cell lines."""
+    if len(data) > MAX_IPYNB_BYTES:
+        raise DocumentError(f".ipynb file is too large ({len(data):,} bytes; limit {MAX_IPYNB_BYTES:,} bytes)")
+    try:
+        decoded = data.decode("utf-8-sig")
+        notebook: object = json.loads(decoded)
+    except (UnicodeDecodeError, json.JSONDecodeError) as e:
+        raise DocumentError(f"invalid .ipynb JSON: {e}") from e
+    if not isinstance(notebook, dict):
+        raise DocumentError("invalid .ipynb file: top-level JSON value must be an object")
+    cells = notebook.get("cells")
+    if not isinstance(cells, list):
+        raise DocumentError("invalid .ipynb file: missing or invalid 'cells' list")
+
+    lines: list[str] = []
+    truncated = False
+    for idx, cell in enumerate(cells):
+        if len(lines) >= max_lines:
+            truncated = True
+            break
+        if not isinstance(cell, dict):
+            raise DocumentError(f"invalid .ipynb file: cell {idx} must be a JSON object")
+        raw_type = cell.get("cell_type")
+        cell_type = raw_type if isinstance(raw_type, str) and raw_type else "unknown"
+        raw_id = cell.get("id")
+        cell_id = raw_id if isinstance(raw_id, str) and raw_id else "(none)"
+
+        raw_source = cell.get("source")
+        if raw_source is None:
+            source_text = ""
+        elif isinstance(raw_source, str):
+            source_text = raw_source
+        elif isinstance(raw_source, list):
+            if not all(isinstance(part, str) for part in raw_source):
+                raise DocumentError(f"invalid .ipynb file: cell {idx} 'source' list must contain strings")
+            source_text = "".join(raw_source)
+        else:
+            raise DocumentError(f"invalid .ipynb file: cell {idx} has invalid 'source'")
+
+        cell_lines = [f"=== Cell {idx} [{cell_type}] id={cell_id} ===", *source_text.splitlines()]
+        outputs = cell.get("outputs")
+        if cell_type == "code" and isinstance(outputs, list) and outputs:
+            cell_lines.extend(_render_nb_outputs(outputs))
+
+        if _append_capped(lines, cell_lines, max_lines):
+            truncated = True
+            break
+
+    if truncated:
+        lines.append(f"... (stopped after {max_lines} lines)")
+    return lines
+
+
 READERS: dict[str, Callable[[Path], list[str]]] = {
     ".xlsx": read_xlsx, ".xlsm": read_xlsx, ".xltx": read_xlsx, ".xltm": read_xlsx,
     ".docx": read_docx, ".docm": read_docx, ".dotx": read_docx,
@@ -449,23 +711,72 @@ READERS: dict[str, Callable[[Path], list[str]]] = {
     ".pdf": read_pdf,
 }
 
+_XLSX_SUFFIXES = frozenset({".xlsx", ".xlsm", ".xltx", ".xltm"})
+_DOCX_SUFFIXES = frozenset({".docx", ".docm", ".dotx"})
+_PPTX_SUFFIXES = frozenset({".pptx", ".pptm"})
+_PACKAGE_SUFFIXES = _XLSX_SUFFIXES | _DOCX_SUFFIXES | _PPTX_SUFFIXES | frozenset({".pdf"})
 
-def document_lines(path: Path) -> list[str] | None:
+
+def document_lines_from_bytes(
+    suffix: str,
+    data: bytes,
+    *,
+    pages: str | None = None,
+    max_lines: int = MAX_LINES,
+) -> list[str] | None:
+    """Parse supported document or notebook bytes on the host; return None for non-document suffixes."""
+    ext = suffix.lower()
+    pages_spec = pages.strip() if pages is not None else ""
+    if pages_spec and ext != ".pdf":
+        raise DocumentError("pages parameter is only supported for PDF files")
+    if ext in LEGACY_FORMATS:
+        raise DocumentError(f"the old binary {ext} format is not supported; save it as "
+                            f"{LEGACY_FORMATS[ext]} first")
+    if ext == ".ipynb":
+        return read_ipynb_bytes(data, max_lines=max_lines)
+    if ext not in _PACKAGE_SUFFIXES:
+        return None
+    if len(data) > MAX_PACKAGE_BYTES:
+        raise DocumentError(f"{ext} file is too large ({len(data):,} bytes; limit {MAX_PACKAGE_BYTES:,} bytes)")
+    try:
+        if ext == ".pdf":
+            return read_pdf_bytes(data, pages=pages_spec or None, max_lines=max_lines)
+        if ext in _XLSX_SUFFIXES:
+            return read_xlsx_bytes(data, max_lines=max_lines)
+        if ext in _DOCX_SUFFIXES:
+            return read_docx_bytes(data, max_lines=max_lines)
+        return read_pptx_bytes(data, max_lines=max_lines)
+    except DocumentError:
+        raise
+    except zipfile.BadZipFile as e:
+        raise DocumentError(f"not a valid {ext} file ({e})") from e
+    except ET.ParseError as e:
+        raise DocumentError(f"broken XML inside {ext} file ({e})") from e
+    except (ValueError, KeyError, IndexError, RecursionError) as e:
+        raise DocumentError(f"unexpected content in {ext} file ({e})") from e
+
+
+def document_lines(
+    path: Path,
+    *,
+    pages: str | None = None,
+    max_lines: int = MAX_LINES,
+) -> list[str] | None:
     suffix = path.suffix.lower()
+    pages_spec = pages.strip() if pages is not None else ""
+    if pages_spec and suffix != ".pdf":
+        raise DocumentError("pages parameter is only supported for PDF files")
     if suffix in LEGACY_FORMATS:
         raise DocumentError(f"the old binary {suffix} format is not supported; save it as "
                             f"{LEGACY_FORMATS[suffix]} first")
-    reader = READERS.get(suffix)
-    if reader is None:
+    if suffix == ".ipynb":
+        size = path.stat().st_size
+        if size > MAX_IPYNB_BYTES:
+            raise DocumentError(f".ipynb file is too large ({size:,} bytes; limit {MAX_IPYNB_BYTES:,} bytes)")
+        return document_lines_from_bytes(suffix, path.read_bytes(), max_lines=max_lines)
+    if suffix not in _PACKAGE_SUFFIXES:
         return None
     size = path.stat().st_size
     if size > MAX_PACKAGE_BYTES:
         raise DocumentError(f"{suffix} file is too large ({size:,} bytes; limit {MAX_PACKAGE_BYTES:,} bytes)")
-    try:
-        return reader(path)
-    except zipfile.BadZipFile as e:
-        raise DocumentError(f"not a valid {suffix} file ({e})") from e
-    except ET.ParseError as e:
-        raise DocumentError(f"broken XML inside {suffix} file ({e})") from e
-    except (ValueError, KeyError, IndexError, RecursionError) as e:
-        raise DocumentError(f"unexpected content in {suffix} file ({e})") from e
+    return document_lines_from_bytes(suffix, path.read_bytes(), pages=pages_spec or None, max_lines=max_lines)

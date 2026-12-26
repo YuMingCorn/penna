@@ -410,6 +410,16 @@ async def teardown_session(
                                    active_tasks=agent.services.background_tasks.live_count(), phase="shutdown")
         if forced or not print_mode:
             _stop_running_background_work(console, agent, print_mode=print_mode)
+        active_wt = agent.scope.active_worktree
+        if active_wt is not None:
+            console.print(
+                Text(
+                    f"· 保留進行中的 worktree：{active_wt.path}（分支 {active_wt.branch}，"
+                    "可用 MergeWorktree 或手動合併）",
+                    style="yellow",
+                ),
+                soft_wrap=True,
+            )
         interrupter.release()
         agent.services.permission_queue.set_handler(None)
         agent.services.set_background_event_sink(None)

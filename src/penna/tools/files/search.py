@@ -685,7 +685,8 @@ async def glob_files_remote(args: Mapping[str, object], ctx: ToolContext) -> str
     fetch_limit = max_matches * 4 if denied is not None else max_matches
     try:
         info = await remote.ensure_connected()
-        root = normalize_remote_posix(info.cwd, raw_base, home=info.home)
+        active_cwd = remote.active_cwd
+        root = normalize_remote_posix(active_cwd, raw_base, home=info.home)
         res = await remote.glob(root, pattern, max_matches=fetch_limit)
     except RemoteRpcError as err:
         if err.code in ("not_found", "not_a_directory"):
@@ -702,7 +703,7 @@ async def glob_files_remote(args: Mapping[str, object], ctx: ToolContext) -> str
             continue
         if denied is not None and denied(abs_match):
             continue
-        matched_rel.append(remote_rel_path(info.cwd, abs_match))
+        matched_rel.append(remote_rel_path(active_cwd, abs_match))
 
     if not matched_rel:
         return "(no matches)"
@@ -756,7 +757,7 @@ async def grep_files_remote(args: Mapping[str, object], ctx: ToolContext) -> str
     req_offset = 0 if denied is not None else skip
     try:
         info = await remote.ensure_connected()
-        target = normalize_remote_posix(info.cwd, raw_base, home=info.home)
+        target = normalize_remote_posix(remote.active_cwd, raw_base, home=info.home)
         res = await remote.grep(
             target,
             pattern,

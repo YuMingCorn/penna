@@ -9,6 +9,7 @@ from collections.abc import Callable, Coroutine
 from typing import TYPE_CHECKING, Any, Protocol, TypeVar
 
 from rich.console import Console
+from rich.markdown import Markdown
 from rich.text import Text
 
 from penna.cli.banner import print_welcome
@@ -20,7 +21,7 @@ from penna.cli.commands import (
     expand_inline_skills,
     last_assistant_text,
 )
-from penna.cli.commands.registry import refresh_project_async
+from penna.cli.commands.registry import mode_changes, refresh_project_async
 from penna.cli.history import mask_command_secrets
 from penna.cli.idle_wake import IdleWake
 from penna.cli.lifecycle import live_background_count
@@ -30,12 +31,14 @@ from penna.cli.render import (
     JsonOutput,
     diagnostic_warning,
     safe,
+    section,
     status_line,
     task_status_bits,
 )
 from penna.cli.shell_escape import USER_SHELL_USAGE, run_user_shell
 from penna.cli.spinner import spinner_spec_from_config
 from penna.cli.task_list import all_tasks_completed, task_list_lines
+from penna.cli.tui_state import Choice
 from penna.cli.views import (
     background_summary_label,
     context_estimate,
@@ -49,6 +52,13 @@ from penna.runtime.subagent.registry import (
     MAIN,
     QUEUED,
     RUNNING,
+)
+from penna.tools.plan_mode import (
+    PlanExitAction,
+    PlanExitDecision,
+    PlanExitRequest,
+    plan_file_path,
+    write_plan_file,
 )
 from penna.utils import events as ev
 from penna.utils.redact import redact
@@ -1073,6 +1083,78 @@ def wire_interactive_session(
     agent.scope.ask_user = ask_user_cb
     if agent.services.mcp is not None:
         agent.services.mcp.ask_user = ask_user_cb
+
+    def _on_mode_change(new_mode: str, source: str) -> None:
+        old = agent.config.mode
+        agent.reconfigure(mode=new_mode, **mode_changes(old, new_mode))
+        agent.scope.session.record(
+            ev.SettingChanged(
+                scope="session",
+                key="permission_mode",
+                old=old,
+                new=new_mode,
+                source=source,
+            )
+        )
+        if screen is not None:
+            screen.invalidate_status()
+
+    async def _approve_plan_exit(req: PlanExitRequest) -> PlanExitDecision:
+        async with prompt_lock:
+            renderer.end_stream()
+            heading = req.title.strip() or "實作計畫（Plan）"
+            console.print(section(console, heading, Markdown(req.plan)))
+            restore = req.pre_plan_mode or "default"
+            choices = [
+                Choice(
+                    "1",
+                    f"批准並恢復原本模式（{restore}）",
+                    "建立 pre-build 檢查點、儲存計畫並切回原模式",
+                    value="approve_restore",
+                ),
+                Choice(
+                    "2",
+                    "批准並切到 acceptEdits",
+                    "建立 pre-build 檢查點、儲存計畫並自動允許工作區檔案編輯",
+                    value="approve_accept_edits",
+                ),
+                Choice(
+                    "3",
+                    "留在 Plan 模式（或直接輸入修改意見）",
+                    "不寫入任何檔案，繼續調整計畫",
+                    value="reject",
+                ),
+            ]
+            try:
+                raw = await router.ask_choice(
+                    "審核計畫並選擇後續動作：",
+                    choices,
+                    default="1",
+                    allow_free_text=True,
+                )
+            except EOFError:
+                return PlanExitDecision(action="reject")
+            picked = raw.strip()
+            if picked in ("approve_restore", "approve_accept_edits"):
+                action: PlanExitAction = "approve_restore" if picked == "approve_restore" else "approve_accept_edits"
+                cp_id = await agent.take_pre_build_checkpoint()
+                if cp_id is not None:
+                    console.print(Text(f"· 已建立 pre-build 檢查點 #{cp_id}（可用 /rewind 還原）", style="dim"))
+                remote = getattr(agent.services, "remote", None)
+                target = plan_file_path(
+                    agent.scope.workdir,
+                    agent.scope.session.id,
+                    is_remote=remote is not None,
+                    remote_uri=remote.canonical_uri if remote is not None else "",
+                )
+                saved = await asyncio.to_thread(write_plan_file, target, req.plan, title=req.title)
+                return PlanExitDecision(action=action, saved_path=str(saved), checkpoint_id=cp_id)
+            feedback = "" if picked in ("", "reject") else picked
+            return PlanExitDecision(action="reject", feedback=feedback)
+
+    agent.scope.on_mode_change = _on_mode_change
+    agent.scope.approve_plan_exit = _approve_plan_exit
+    agent.use_plan_mode()
     app = App(console=console, agent=agent, renderer=renderer, cfg=cfg, input_layer=router)
     agent.scope.steer = router.drain_steer
     agent.scope.steer_return = router.return_steers

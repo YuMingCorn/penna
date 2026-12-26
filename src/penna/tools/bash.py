@@ -653,8 +653,10 @@ async def _run_bash_remote(command: str, timeout: int, ctx: ToolContext) -> Tool
             ctx.report_progress(f"已讀取 {fmt_bytes(received)}")
 
     try:
+        await remote.ensure_connected()
         res = await remote.run_bash(
             command,
+            cwd=remote.active_cwd,
             timeout=float(timeout),
             max_stream_bytes=MAX_STREAM_BYTES,
             on_chunk=_on_chunk,

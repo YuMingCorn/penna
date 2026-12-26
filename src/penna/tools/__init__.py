@@ -11,6 +11,7 @@ from penna.tools.base import (
     ToolRegistry,
     tool_search_tool,
 )
+from penna.tools.notebook import notebook_tools
 
 if TYPE_CHECKING:
     from penna.tools.web_search import SearchConfig
@@ -38,6 +39,7 @@ def default_tools(
         extra.append(web_search_tool(web_search, defer=True))
     reg.add(
         *file_tools(edit_reindent),
+        *notebook_tools(defer=True),
         *bash_tools(is_remote=is_remote, shell_label=remote_shell_label),
         *web_tools(),
         *ask_user_tools(),
