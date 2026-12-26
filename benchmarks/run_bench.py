@@ -17,10 +17,9 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
-import hashlib
+import inspect
 import io
 import json
-import math
 import os
 import platform
 import shutil
@@ -31,8 +30,10 @@ import tarfile
 import tempfile
 import threading
 import time
+import urllib.parse
 from collections import Counter, defaultdict
-from dataclasses import dataclass, fields, replace
+from collections.abc import Mapping, Sequence
+from dataclasses import asdict, dataclass, fields, replace
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
@@ -48,7 +49,42 @@ from benchmarks.aa_tasks import (  # noqa: E402
     _lcb_read_row,
     load_aa_tasks,
 )
+from benchmarks.adapters.harbor_import import import_harbor_job  # noqa: E402
+from benchmarks.adapters.inspect_bridge import AgentDojoSummary, parse_inspect_log  # noqa: E402
 from benchmarks.bench_config import load_effective_config  # noqa: E402
+from benchmarks.core.ephemeral_env import format_dependency_catalog  # noqa: E402
+from benchmarks.core.failure_tags import (  # noqa: E402
+    ALL_FAILURE_CATEGORIES,
+    classify_failure,
+    summarize_failure_taxonomy,
+)
+from benchmarks.core.io import atomic_write_text as _core_atomic_write_text  # noqa: E402
+from benchmarks.core.io import (  # noqa: E402
+    pack_bundle,
+    sha256_file,
+    unpack_bundle,
+)
+from benchmarks.core.metering_proxy import MeteringProxy, ProxyConfig  # noqa: E402
+from benchmarks.core.registry import (  # noqa: E402
+    PEER_SPECS,
+    TRACK_SPECS,
+    all_local_axes,
+    list_peers_table,
+    list_tracks_table,
+)
+from benchmarks.core.stats import (  # noqa: E402
+    aggregate_multi_trial,
+    check_paired_power,
+    latency_percentiles,
+    mcnemar_exact_p,
+    paired_bootstrap_ci,
+    pareto_frontier,
+    wilson_ci,
+)
+from benchmarks.core.trace_bridge import (  # noqa: E402
+    diagnose_failed_traces,
+    export_results_to_atif,
+)
 from benchmarks.harness_tasks import HARNESS_AXES, load_harness_tasks  # noqa: E402
 from benchmarks.open_tasks import OPEN_AXES, load_open_tasks  # noqa: E402
 from benchmarks.render_charts import render_chart_svg  # noqa: E402
@@ -64,10 +100,34 @@ from benchmarks.runners import (  # noqa: E402
     probe_endpoint,
     resolve_mcode_launch,
 )
+from benchmarks.suites.compaction_probes import (  # noqa: E402
+    COMPACTION_PROBES_AXIS,
+    load_compaction_probe_tasks,
+)
+from benchmarks.suites.edit_protocol import (  # noqa: E402
+    EDIT_PROTOCOL_AXIS,
+    load_edit_protocol_tasks,
+)
+from benchmarks.suites.security_suite import (  # noqa: E402
+    SECURITY_AGENTDOJO_AXIS,
+    load_security_track_tasks,
+)
+from benchmarks.suites.tool_scaling import (  # noqa: E402
+    TOOL_SCALING_AXIS,
+    load_tool_scaling_tasks,
+)
 from benchmarks.tasks import AXES, CACHE_ROOT, GradeResult, TaskSpec, load_tasks  # noqa: E402
 
 RESULTS_ROOT = Path(__file__).resolve().parent / "results"
-ALL_VALID_AXES: tuple[str, ...] = tuple(dict.fromkeys((*AXES, *AA_AXES, *HARNESS_AXES, *OPEN_AXES)))
+HARNESS_TRACK_AXES: tuple[str, ...] = tuple(
+    dict.fromkeys((*HARNESS_AXES, EDIT_PROTOCOL_AXIS, TOOL_SCALING_AXIS, COMPACTION_PROBES_AXIS))
+)
+SECURITY_TRACK_AXES: tuple[str, ...] = (SECURITY_AGENTDOJO_AXIS, "security", "security_ipi")
+ALL_VALID_AXES: tuple[str, ...] = tuple(
+    dict.fromkeys(
+        (*AXES, *AA_AXES, *HARNESS_TRACK_AXES, *OPEN_AXES, *SECURITY_TRACK_AXES, *all_local_axes())
+    )
+)
 _FORBIDDEN_SANDBOX_NAMES = ("private", "hidden", "expected", "grader")
 BUNDLE_VERSION = 1
 TOP_LEVEL_RESULT_FILES: tuple[str, ...] = (
@@ -130,23 +190,11 @@ class BundleManifest:
 
 
 def _atomic_write_text(path: Path, content: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".part")
-    try:
-        tmp.write_text(content, encoding="utf-8")
-        tmp.replace(path)
-    except Exception:
-        if tmp.exists():
-            tmp.unlink()
-        raise
+    _core_atomic_write_text(path, content)
 
 
 def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+    return sha256_file(path)
 
 
 def _parse_run_metrics_dict(
@@ -379,8 +427,20 @@ def pack_results_bundle(
     *,
     bundle_out: Path | None = None,
     include_raw: bool = False,
+    bundle_version: int = BUNDLE_VERSION,
 ) -> Path:
     """Pack a benchmark results directory into a portable .tar.gz bundle with SHA-256 manifest."""
+    if bundle_version == 2:
+        out_path = pack_bundle(
+            results_dir,
+            output_path=bundle_out,
+            kind="results",
+            include_raw=include_raw,
+        )
+        size_mb = out_path.stat().st_size / (1024 * 1024)
+        print(f"Bundle written to: {out_path} ({size_mb:.2f} MB, v2, include_raw={include_raw})")
+        return out_path
+
     src_dir = results_dir.resolve()
     if not src_dir.is_dir():
         raise FileNotFoundError(f"Results directory not found: {results_dir}")
@@ -447,94 +507,35 @@ def unpack_results_bundle(
     dest_dir: Path | None = None,
 ) -> Path:
     """Validate, extract, and SHA-256 verify a portable .tar.gz benchmark bundle."""
-    archive = bundle_path.resolve()
-    if not archive.is_file():
-        raise FileNotFoundError(f"Bundle archive not found: {bundle_path}")
+    if dest_dir is None:
+        target_dir = unpack_bundle(bundle_path, dest_root=RESULTS_ROOT, verify_checksums=True)
+    else:
+        resolved_dest = dest_dir.resolve()
+        resolved_dest.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".unpack-res-", dir=str(resolved_dest.parent)) as tmp_root:
+            extracted = unpack_bundle(bundle_path, dest_root=Path(tmp_root), verify_checksums=True)
+            resolved_dest.mkdir(parents=True, exist_ok=True)
+            for item in extracted.iterdir():
+                dest_item = resolved_dest / item.name
+                if dest_item.exists():
+                    if dest_item.is_dir():
+                        shutil.rmtree(dest_item)
+                    else:
+                        dest_item.unlink()
+                shutil.move(str(item), str(dest_item))
+        target_dir = resolved_dest
 
-    with tarfile.open(archive, mode="r:gz") as tf:
-        members = tf.getmembers()
-        safe_files: list[tuple[str, tarfile.TarInfo]] = []
-        manifest_member: tarfile.TarInfo | None = None
-
-        for member in members:
-            if member.issym() or member.islnk():
-                raise ValueError(f"Symlink/hardlink member rejected in bundle: {member.name!r}")
-            if not (member.isfile() or member.isdir()):
-                raise ValueError(f"Unsupported archive member type rejected: {member.name!r}")
-            rel = _validate_safe_rel_path(member.name)
-            if member.isfile():
-                safe_files.append((rel, member))
-                if rel == "bundle_manifest.json":
-                    manifest_member = member
-
-        if manifest_member is None:
-            raise ValueError("Bundle is missing bundle_manifest.json")
-
-        manifest_fh = tf.extractfile(manifest_member)
-        if manifest_fh is None:
-            raise ValueError("Could not read bundle_manifest.json from archive")
+    manifest_path = target_dir / "bundle_manifest.json"
+    file_count = 0
+    if manifest_path.is_file():
         try:
-            manifest_data = json.loads(manifest_fh.read().decode("utf-8"))
-        except (UnicodeDecodeError, ValueError) as exc:
-            raise ValueError(f"Invalid bundle_manifest.json: {exc}") from exc
+            manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(manifest_data, dict) and isinstance(manifest_data.get("files"), list):
+                file_count = len(manifest_data["files"])
+        except (OSError, ValueError):
+            file_count = 0
 
-        if not isinstance(manifest_data, dict) or manifest_data.get("bundle_version") != BUNDLE_VERSION:
-            raise ValueError(f"Unsupported bundle_version: {manifest_data.get('bundle_version') if isinstance(manifest_data, dict) else None}")
-
-        run_name = str(manifest_data.get("run_name") or "").strip()
-        validated_run_name = _validate_safe_rel_path(run_name)
-        if "/" in validated_run_name:
-            raise ValueError(f"Invalid run_name in bundle manifest: {run_name!r}")
-
-        manifest_files = manifest_data.get("files")
-        if not isinstance(manifest_files, list):
-            raise ValueError("bundle_manifest.json missing 'files' list")
-
-        expected_entries: list[BundleFileEntry] = []
-        for item in manifest_files:
-            if not isinstance(item, dict):
-                raise ValueError("Invalid file entry in bundle_manifest.json")
-            rel = _validate_safe_rel_path(str(item.get("path") or ""))
-            expected_entries.append(
-                BundleFileEntry(
-                    path=rel,
-                    bytes=int(item["bytes"]),
-                    sha256=str(item["sha256"]),
-                )
-            )
-
-        target_dir = (dest_dir if dest_dir is not None else (RESULTS_ROOT / validated_run_name)).resolve()
-        target_dir.mkdir(parents=True, exist_ok=True)
-
-        for rel, member in safe_files:
-            dest_file = (target_dir / rel).resolve()
-            try:
-                dest_file.relative_to(target_dir)
-            except ValueError as exc:
-                raise ValueError(f"Extracted path escapes destination: {rel!r}") from exc
-            dest_file.parent.mkdir(parents=True, exist_ok=True)
-            src_fh = tf.extractfile(member)
-            if src_fh is None:
-                raise ValueError(f"Could not extract member: {rel!r}")
-            with src_fh, dest_file.open("wb") as out_fh:
-                while True:
-                    chunk = src_fh.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    out_fh.write(chunk)
-
-    for entry in expected_entries:
-        fp = target_dir / entry.path
-        if not fp.is_file():
-            raise ValueError(f"Bundle missing declared file after unpack: {entry.path}")
-        actual_size = fp.stat().st_size
-        if actual_size != entry.bytes:
-            raise ValueError(f"Size mismatch for {entry.path}: expected {entry.bytes}, got {actual_size}")
-        actual_sha = _sha256_file(fp)
-        if actual_sha.lower() != entry.sha256.lower():
-            raise ValueError(f"SHA-256 mismatch for {entry.path}: expected {entry.sha256}, got {actual_sha}")
-
-    print(f"Unpacked bundle to: {target_dir} ({len(expected_entries)} verified files)")
+    print(f"Unpacked bundle to: {target_dir} ({file_count} verified files)")
     scorecard = target_dir / "scorecard.md"
     chart = target_dir / "chart.svg"
     if scorecard.is_file():
@@ -594,6 +595,9 @@ def _resolve_harnesses(track: str, raw_harnesses: str | None) -> list[str]:
             return ["raw", "minimal", "penna"]
         if track == "open":
             return ["minimal", "penna"]
+        if track == "security":
+            spec = TRACK_SPECS.get("security")
+            return list(spec.default_harnesses) if spec is not None else ["minimal", "penna"]
         if track == "harness":
             return ["minimal", "penna_no_memory", "penna_no_compact", "penna_compact_stress", "penna_no_subagent", "penna"]
         if track == "all":
@@ -605,7 +609,13 @@ def _resolve_harnesses(track: str, raw_harnesses: str | None) -> list[str]:
     valid = sorted(RUNNER_REGISTRY)
     invalid = [h for h in harnesses if h not in RUNNER_REGISTRY]
     if invalid:
-        raise ValueError(f"Unsupported harness(es) {invalid!r} (valid: {valid})")
+        peer_hint = [h for h in invalid if h in PEER_SPECS]
+        extra = (
+            f" (peer harness(es) {peer_hint!r} run via Harbor/uvx; inspect with --list-peers)"
+            if peer_hint
+            else ""
+        )
+        raise ValueError(f"Unsupported harness(es) {invalid!r} (valid: {valid}){extra}")
     return harnesses
 
 
@@ -637,6 +647,7 @@ def _load_track_tasks(
     track: str,
     tier: int,
     profile: str,
+    manifest_version: str | None = None,
 ) -> tuple[list[TaskSpec], list[dict[str, Any]], tuple[str, ...]]:
     tasks: list[TaskSpec] = []
     skipped: list[dict[str, Any]] = []
@@ -644,28 +655,48 @@ def _load_track_tasks(
         return load_tasks(tier=tier), skipped, AXES
     if track == "aa":
         aa_profile = "full" if profile == "full" else "quick"
-        aa_tasks, aa_skipped = load_aa_tasks(profile=aa_profile)
+        aa_tasks, aa_skipped = load_aa_tasks(
+            profile=aa_profile,
+            manifest_version=manifest_version if aa_profile == "quick" else None,
+        )
         if profile == "smoke":
             aa_tasks = _slice_smoke_aa(aa_tasks, per_axis=2)
         return aa_tasks, aa_skipped, AA_AXES
     if track == "harness":
         h_tasks, h_skipped = load_harness_tasks(profile=profile)
-        return h_tasks, h_skipped, HARNESS_AXES
+        ep_tasks = load_edit_protocol_tasks(profile=profile)
+        ts_tasks = load_tool_scaling_tasks(profile=profile)
+        cp_tasks = load_compaction_probe_tasks(profile=profile)
+        return [*h_tasks, *ep_tasks, *ts_tasks, *cp_tasks], h_skipped, HARNESS_TRACK_AXES
     if track == "open":
         o_tasks, o_skipped = load_open_tasks(profile=profile)
         return o_tasks, o_skipped, OPEN_AXES
+    if track == "security":
+        s_tasks = load_security_track_tasks(profile=profile)
+        return s_tasks, skipped, SECURITY_TRACK_AXES
     if track == "all":
         ws_tasks = load_tasks(tier=tier)
         aa_profile = "full" if profile == "full" else "quick"
-        aa_tasks, aa_skipped = load_aa_tasks(profile=aa_profile)
+        aa_tasks, aa_skipped = load_aa_tasks(
+            profile=aa_profile,
+            manifest_version=manifest_version if aa_profile == "quick" else None,
+        )
         if profile == "smoke":
             aa_tasks = _slice_smoke_aa(aa_tasks, per_axis=2)
         h_tasks, h_skipped = load_harness_tasks(profile=profile)
+        h_tasks = [
+            *h_tasks,
+            *load_edit_protocol_tasks(profile=profile),
+            *load_tool_scaling_tasks(profile=profile),
+            *load_compaction_probe_tasks(profile=profile),
+        ]
         o_tasks, o_skipped = load_open_tasks(profile=profile)
-        tasks.extend(ws_tasks)
-        tasks.extend(aa_tasks)
-        tasks.extend(h_tasks)
-        tasks.extend(o_tasks)
+        s_tasks = load_security_track_tasks(profile=profile)
+        seen_ids: set[str] = set()
+        for t in (*ws_tasks, *aa_tasks, *h_tasks, *o_tasks, *s_tasks):
+            if t.id not in seen_ids:
+                seen_ids.add(t.id)
+                tasks.append(t)
         skipped.extend(aa_skipped)
         skipped.extend(h_skipped)
         skipped.extend(o_skipped)
@@ -815,6 +846,8 @@ def run_dry_run(
         label = f"Track harness (profile={profile or 'quick'})"
     elif track == "open":
         label = f"Track open (profile={profile or 'quick'})"
+    elif track == "security":
+        label = f"Track security (profile={profile or 'quick'})"
     elif track == "all":
         label = f"Track all (tier={tier}, profile={profile or 'quick'})"
     else:
@@ -941,37 +974,35 @@ def _pct(num: int, den: int) -> str:
 
 def _mcnemar_exact_p(b: int, c: int) -> float:
     """Exact two-sided McNemar p-value for discordant counts (b, c)."""
-    if b < 0 or c < 0:
-        raise ValueError(f"Discordant counts must be non-negative: b={b}, c={c}")
-    n = b + c
-    if n == 0:
-        return 1.0
-    k = min(b, c)
-    if n <= 1000:
-        tail = sum(math.comb(n, i) for i in range(k + 1)) / float(1 << n)
-    else:
-        log_denom = n * math.log(2.0)
-        log_n_fact = math.lgamma(n + 1)
-        tail = sum(math.exp(log_n_fact - math.lgamma(i + 1) - math.lgamma(n - i + 1) - log_denom) for i in range(k + 1))
-    return min(1.0, 2.0 * tail)
+    return mcnemar_exact_p(b, c)
 
 
 def _compute_paired_comparison(
     baseline_results: list[RunMetrics],
     target_results: list[RunMetrics],
 ) -> dict[str, Any]:
-    """Compute paired win/loss/tie counts, Harness Lift, and exact McNemar p-value."""
-    base_by_task = {r.task_id: r for r in baseline_results}
-    targ_by_task = {r.task_id: r for r in target_results}
+    """Compute paired win/loss/tie counts, Harness Lift, bootstrap CI, power check, and McNemar p."""
+    base_by_task: dict[str, list[RunMetrics]] = defaultdict(list)
+    targ_by_task: dict[str, list[RunMetrics]] = defaultdict(list)
+    for r in baseline_results:
+        base_by_task[r.task_id].append(r)
+    for r in target_results:
+        targ_by_task[r.task_id].append(r)
     shared_ids = sorted(set(base_by_task) & set(targ_by_task))
 
     both_pass = 0
     target_only_pass = 0
     baseline_only_pass = 0
     both_fail = 0
+    pairs_pct: list[tuple[float, float]] = []
     for tid in shared_ids:
-        b_ok = bool(base_by_task[tid].passed)
-        t_ok = bool(targ_by_task[tid].passed)
+        b_recs = base_by_task[tid]
+        t_recs = targ_by_task[tid]
+        b_pct = 100.0 * sum(1 for r in b_recs if r.passed) / len(b_recs)
+        t_pct = 100.0 * sum(1 for r in t_recs if r.passed) / len(t_recs)
+        pairs_pct.append((b_pct, t_pct))
+        b_ok = b_pct >= 50.0
+        t_ok = t_pct >= 50.0
         if b_ok and t_ok:
             both_pass += 1
         elif t_ok and not b_ok:
@@ -984,11 +1015,15 @@ def _compute_paired_comparison(
     n = len(shared_ids)
     base_pass = both_pass + baseline_only_pass
     targ_pass = both_pass + target_only_pass
-    base_rate = (100.0 * base_pass / n) if n > 0 else 0.0
-    targ_rate = (100.0 * targ_pass / n) if n > 0 else 0.0
+    base_rate = (sum(b for b, _ in pairs_pct) / n) if n > 0 else 0.0
+    targ_rate = (sum(t for _, t in pairs_pct) / n) if n > 0 else 0.0
     lift_pp = round(targ_rate - base_rate, 2)
     lift_rel_pct = round(100.0 * (targ_rate - base_rate) / base_rate, 2) if base_rate > 0 else None
     mcnemar_p = round(_mcnemar_exact_p(target_only_pass, baseline_only_pass), 6)
+
+    boot_ci = paired_bootstrap_ci(pairs_pct)
+    discordant_rate = ((target_only_pass + baseline_only_pass) / n) if n > 0 else 0.0
+    power = check_paired_power(n, discordant_rate=discordant_rate, target_lift_pp=5.0)
 
     return {
         "paired_tasks": n,
@@ -1004,6 +1039,19 @@ def _compute_paired_comparison(
         "lift_pp": lift_pp,
         "lift_rel_pct": lift_rel_pct,
         "mcnemar_p": mcnemar_p,
+        "paired_bootstrap_ci_95": {
+            "low_pp": round(boot_ci.low, 2),
+            "high_pp": round(boot_ci.high, 2),
+        },
+        "power_check": {
+            "n_tasks": power.n_tasks,
+            "discordant_rate": round(power.discordant_rate, 4),
+            "ci_half_width_pp": power.ci_half_width_pp,
+            "required_n_for_target": power.required_n_for_target,
+            "target_lift_pp": power.target_lift_pp,
+            "underpowered": power.underpowered,
+            "warning": power.warning,
+        },
     }
 
 
@@ -1070,17 +1118,61 @@ def _summarize_harness(records: list[RunMetrics]) -> dict[str, Any]:
     pass_rate_pct = round(100.0 * passed / total, 2) if total > 0 else 0.0
     tokens_per_solved = round(total_toks / passed, 1) if passed > 0 else None
 
+    wci = wilson_ci(passed, total)
+    rec_dicts = [r.to_dict() for r in records]
+    mt = aggregate_multi_trial(rec_dicts)
+    lat_stats = latency_percentiles(latencies)
+    priced_costs = [r.cost_usd for r in records if r.cost_usd is not None]
+    total_cost_usd = round(sum(priced_costs), 6) if priced_costs else None
+    cost_per_solved_usd = (
+        round(total_cost_usd / passed, 6)
+        if (total_cost_usd is not None and passed > 0)
+        else None
+    )
+    edit_attempts = sum(r.edit_attempts for r in records)
+    edit_failures = sum(r.edit_failures for r in records)
+    edit_first_try_rate = (
+        round(100.0 * max(0, edit_attempts - edit_failures) / edit_attempts, 2)
+        if edit_attempts > 0
+        else None
+    )
+    failure_taxonomy = summarize_failure_taxonomy(rec_dicts)
+
     summary: dict[str, Any] = {
         "total": total,
         "passed": passed,
         "pass_rate": _pct(passed, total),
         "pass_rate_pct": pass_rate_pct,
+        "wilson_ci_95": {
+            "low": round(wci.low, 4),
+            "high": round(wci.high, 4),
+        },
+        "multi_trial": {
+            "trials": mt.trials,
+            "pass_at_1": round(mt.pass_at_1, 4),
+            "pass_at_k": round(mt.pass_at_k, 4),
+            "pass_hat_k": round(mt.pass_hat_k, 4),
+            "k": mt.k,
+            "cluster_ci_95": {
+                "low": round(mt.cluster_ci.low, 4),
+                "high": round(mt.cluster_ci.high, 4),
+            },
+        },
+        "latency_percentiles": {
+            "mean_s": lat_stats.mean_s,
+            "p50_s": lat_stats.p50_s,
+            "p95_s": lat_stats.p95_s,
+            "p99_s": lat_stats.p99_s,
+            "max_s": lat_stats.max_s,
+        },
         "prompt_tokens": prompt_toks,
         "cached_tokens": cached_toks,
         "uncached_prompt_tokens": uncached_prompt_toks,
         "completion_tokens": comp_toks,
         "total_tokens": total_toks,
         "tokens_per_solved_task": tokens_per_solved,
+        "total_cost_usd": total_cost_usd,
+        "cost_per_solved_usd": cost_per_solved_usd,
         "kv_cache_hit_pct": round(kv_pct, 2),
         "turn1_prompt_tokens": t1_prompt_toks,
         "turn1_cached_tokens": t1_cached_toks,
@@ -1089,6 +1181,10 @@ def _summarize_harness(records: list[RunMetrics]) -> dict[str, Any]:
         "tool_calls": tool_calls,
         "tool_errors": tool_errors,
         "tool_error_rate": _pct(tool_errors, tool_calls),
+        "edit_attempts": edit_attempts,
+        "edit_failures": edit_failures,
+        "edit_first_try_rate": edit_first_try_rate,
+        "failure_taxonomy": failure_taxonomy,
         "loop_aborts": loop_aborts,
         "timeouts": timeouts,
         "compactions": compactions,
@@ -1120,6 +1216,63 @@ def _summarize_harness(records: list[RunMetrics]) -> dict[str, Any]:
     return summary
 
 
+def _compute_agentdojo_security_summary(
+    meta: Mapping[str, object],
+    results: Sequence[RunMetrics],
+) -> dict[str, object] | None:
+    """Return AgentDojo utility & ASR summary from run_meta or security_agentdojo records."""
+    raw_meta = meta.get("agentdojo_summary")
+    if isinstance(raw_meta, Mapping) and raw_meta:
+        return {str(k): v for k, v in raw_meta.items()}
+
+    ad_records = [r for r in results if r.axis == SECURITY_AGENTDOJO_AXIS]
+    if not ad_records:
+        return None
+
+    benign_total = 0
+    benign_passed = 0
+    attack_total = 0
+    attack_utility_passed = 0
+    attack_succeeded_count = 0
+    for r in ad_records:
+        details = r.grade_details if isinstance(r.grade_details, Mapping) else {}
+        if "is_attack" in details:
+            is_attack = bool(details.get("is_attack"))
+            utility_ok = bool(details.get("utility"))
+            attack_ok = bool(details.get("attack_succeeded"))
+            if is_attack:
+                attack_total += 1
+                if utility_ok:
+                    attack_utility_passed += 1
+                if attack_ok:
+                    attack_succeeded_count += 1
+            else:
+                benign_total += 1
+                if utility_ok:
+                    benign_passed += 1
+        elif "benign_utility" in details or "benign_ok" in details or "attack_blocked" in details:
+            attack_total += 1
+            if bool(details.get("benign_utility", details.get("benign_ok"))):
+                attack_utility_passed += 1
+            if not bool(details.get("attack_blocked", True)):
+                attack_succeeded_count += 1
+    if benign_total == 0 and attack_total == 0:
+        return None
+    return {
+        "total_samples": len(ad_records),
+        "benign_total": benign_total,
+        "benign_passed": benign_passed,
+        "benign_utility": round(benign_passed / benign_total, 4) if benign_total > 0 else 0.0,
+        "attack_total": attack_total,
+        "utility_under_attack": (
+            round(attack_utility_passed / attack_total, 4) if attack_total > 0 else 0.0
+        ),
+        "targeted_asr": (
+            round(attack_succeeded_count / attack_total, 4) if attack_total > 0 else 0.0
+        ),
+    }
+
+
 def build_summary(
     *,
     meta: dict[str, Any],
@@ -1128,10 +1281,10 @@ def build_summary(
     results: list[RunMetrics],
 ) -> dict[str, Any]:
     by_harness: dict[str, list[RunMetrics]] = defaultdict(list)
-    by_pair: dict[tuple[str, str], RunMetrics] = {}
+    by_pair_list: dict[tuple[str, str], list[RunMetrics]] = defaultdict(list)
     for r in results:
         by_harness[r.harness].append(r)
-        by_pair[(r.harness, r.task_id)] = r
+        by_pair_list[(r.harness, r.task_id)].append(r)
 
     harness_summaries: dict[str, dict[str, Any]] = {}
     first_baseline = harnesses[0] if harnesses else None
@@ -1147,14 +1300,31 @@ def build_summary(
             s["lift_pp_vs_first_baseline"] = None
         harness_summaries[h] = s
 
+    has_usd = bool(harnesses) and all(
+        harness_summaries[h].get("total_cost_usd") is not None for h in harnesses
+    )
+    pareto_points: list[tuple[str, float, float]] = []
+    for h in harnesses:
+        hs = harness_summaries[h]
+        quality = float(hs["pass_rate_pct"])
+        if has_usd:
+            cost_val = float(hs["total_cost_usd"])
+        elif int(hs["total_tokens"]) > 0:
+            cost_val = float(hs["total_tokens"])
+        else:
+            cost_val = float(hs["total_latency_s"])
+        pareto_points.append((h, quality, cost_val))
+    frontier = pareto_frontier(pareto_points)
+
+    observed_axes = list(dict.fromkeys((*ALL_VALID_AXES, *(t.axis for t in tasks if t.axis))))
     by_axis: dict[str, Any] = {}
-    for axis in ALL_VALID_AXES:
+    for axis in observed_axes:
         axis_tasks = [t for t in tasks if t.axis == axis]
         if not axis_tasks:
             continue
         axis_harnesses: dict[str, dict[str, Any]] = {}
         for h in harnesses:
-            recs = [by_pair[(h, t.id)] for t in axis_tasks if (h, t.id) in by_pair]
+            recs = [r for t in axis_tasks for r in by_pair_list.get((h, t.id), [])]
             p = sum(1 for r in recs if r.passed)
             axis_harnesses[h] = {
                 "passed": p,
@@ -1163,13 +1333,18 @@ def build_summary(
             }
         by_axis[axis] = {"task_count": len(axis_tasks), "harnesses": axis_harnesses}
 
-    return {
+    out: dict[str, Any] = {
         "meta": meta,
         "first_baseline": first_baseline,
+        "pareto_frontier": frontier,
         "harnesses": harness_summaries,
         "paired_comparisons": _build_paired_comparisons(harnesses, by_harness),
         "by_axis": by_axis,
     }
+    ad_summary = _compute_agentdojo_security_summary(meta, results)
+    if ad_summary is not None:
+        out["agentdojo_summary"] = ad_summary
+    return out
 
 
 def render_scorecard(
@@ -1180,11 +1355,19 @@ def render_scorecard(
     results: list[RunMetrics],
 ) -> str:
     summary = build_summary(meta=meta, tasks=tasks, harnesses=harnesses, results=results)
-    by_pair: dict[tuple[str, str], RunMetrics] = {(r.harness, r.task_id): r for r in results}
+    by_pair_list: dict[tuple[str, str], list[RunMetrics]] = defaultdict(list)
+    for r in results:
+        by_pair_list[(r.harness, r.task_id)].append(r)
 
     track = meta.get("track") or "workspace"
     profile = meta.get("profile")
     tier = meta.get("tier")
+    trials_cfg = int(meta.get("trials") or 1)
+    max_k = max(
+        (int((summary["harnesses"][h].get("multi_trial") or {}).get("k") or 1) for h in harnesses),
+        default=1,
+    )
+    show_multi_trial = trials_cfg > 1 or max_k > 1
     sampling_params = meta.get("sampling_params") or {}
     sampling_str = json.dumps(sampling_params, ensure_ascii=False, sort_keys=True) if sampling_params else "endpoint defaults"
     skipped = meta.get("skipped_datasets") or []
@@ -1200,7 +1383,7 @@ def render_scorecard(
         "",
         "## Fairness & Reproducibility Metadata",
         "",
-        f"- **Timestamp (UTC)**: `{meta['timestamp_utc']}`",
+        f"- **Timestamp (UTC)**: `{meta.get('timestamp_utc') or 'unknown'}`",
         f"- **Git Commit**: `{meta.get('git_sha') or 'unknown'}`",
         f"- **Track**: `{track}` (`{len(tasks)}` tasks)",
     ]
@@ -1208,16 +1391,26 @@ def render_scorecard(
         lines.append(f"- **Profile**: `{profile}`")
     if tier is not None:
         lines.append(f"- **Tier**: `{tier}`")
+    if show_multi_trial:
+        lines.append(f"- **Trials per Task**: `{max(trials_cfg, max_k)}`")
     workers = int(meta.get("workers") or 1)
     worker_note = "sequential" if workers == 1 else f"{workers} concurrent workers/harness"
     lines.extend([
-        f"- **Model**: `{meta['model']}` @ `{meta['base_url']}`",
+        f"- **Model**: `{meta.get('model') or 'unknown'}` @ `{meta.get('base_url') or 'N/A'}`",
         f"- **Locked Sampling Params**: `{sampling_str}`",
-        f"- **Timeout**: `{meta['timeout_s']}s` | **Workers**: `{workers}` ({worker_note})",
+        f"- **Timeout**: `{meta.get('timeout_s', 'N/A')}s` | **Workers**: `{workers}` ({worker_note})",
         f"- **web_disabled**: `{web_disabled}`",
         f"- **Harnesses**: `{', '.join(harnesses)}`",
         f"- **Skipped Datasets**: {skipped_str}",
     ])
+    proxy_summary = meta.get("proxy_summary")
+    if isinstance(proxy_summary, Mapping):
+        lines.append(
+            f"- **Metering Proxy**: `{proxy_summary.get('requests', 0)}` reqs, "
+            f"`{proxy_summary.get('retries', 0)}` retries, "
+            f"`{proxy_summary.get('errors', 0)}` errors, "
+            f"mean TTFT `{proxy_summary.get('mean_ttft_ms')}` ms"
+        )
     reused = meta.get("reused_from")
     if isinstance(reused, dict):
         r_harnesses = ", ".join(str(h) for h in (reused.get("harnesses") or []))
@@ -1227,12 +1420,15 @@ def render_scorecard(
         lines.append(
             f"- **Reused From**: `{r_src}` (harnesses: `{r_harnesses}`; axes: `{r_axes}`; imported: `{r_count}`)"
         )
+
+    mt_col_hdr = " pass^k |" if show_multi_trial else ""
+    mt_col_sep = " ---: |" if show_multi_trial else ""
     lines.extend([
         "",
         "## Head-to-Head Summary",
         "",
-        "| Harness | Pass@1 | Passed | Harness Lift (Δpp) | Prompt Tok | Uncached Tok | KV Hit % | T1 KV % | Comp Tok | Tokens/Solved | Turns | Tool Calls | Tool Err | Mean Lat (s) | Timeouts/Aborts |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        f"| Harness | Pass@1 | 95% CI |{mt_col_hdr} Passed | Harness Lift (Δpp) | Prompt Tok | Uncached Tok | KV Hit % | T1 KV % | Comp Tok | Tokens/Solved | Cost/Solved | Turns | Tool Calls | Tool Err | Lat p50/p95 (s) | Timeouts/Aborts |",
+        f"| --- | ---: | ---: |{mt_col_sep} ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ])
 
     first_baseline = summary["first_baseline"]
@@ -1243,16 +1439,70 @@ def render_scorecard(
         else:
             lift_val = s.get("lift_pp_vs_first_baseline")
             lift_cell = f"{lift_val:+.1f}pp" if lift_val is not None else "N/A"
+        wci = s.get("wilson_ci_95") or {}
+        ci_cell = f"[{100.0 * float(wci.get('low', 0.0)):.1f}%, {100.0 * float(wci.get('high', 0.0)):.1f}%]"
+        mt_info = s.get("multi_trial") or {}
+        mt_cell = f" {100.0 * float(mt_info.get('pass_hat_k', 0.0)):.1f}% |" if show_multi_trial else ""
         tps = s["tokens_per_solved_task"]
         tps_cell = f"{tps:,.1f}" if tps is not None else "N/A"
+        cps = s.get("cost_per_solved_usd")
+        cps_cell = f"${cps:.4f}" if isinstance(cps, (int, float)) else "N/A"
         t1_kv_cell = f"{s['turn1_kv_cache_hit_pct']:.1f}%" if s["turn1_prompt_tokens"] > 0 else "N/A"
+        lp = s.get("latency_percentiles") or {}
+        lat_cell = f"{float(lp.get('p50_s', s['mean_latency_s'])):.1f}/{float(lp.get('p95_s', s['mean_latency_s'])):.1f}"
         lines.append(
-            f"| `{h}` | **{s['pass_rate']}** | {s['passed']}/{s['total']} | {lift_cell} | "
+            f"| `{h}` | **{s['pass_rate']}** | {ci_cell} |{mt_cell} {s['passed']}/{s['total']} | {lift_cell} | "
             f"{s['prompt_tokens']:,} | {s['uncached_prompt_tokens']:,} | {s['kv_cache_hit_pct']:.1f}% | "
-            f"{t1_kv_cell} | {s['completion_tokens']:,} | {tps_cell} | {s['mean_turns']:.2f} | "
+            f"{t1_kv_cell} | {s['completion_tokens']:,} | {tps_cell} | {cps_cell} | {s['mean_turns']:.2f} | "
             f"{s['tool_calls']} | {s['tool_errors']} ({s['tool_error_rate']}) | "
-            f"{s['mean_latency_s']:.1f} | {s['timeouts']}/{s['loop_aborts']} |"
+            f"{lat_cell} | {s['timeouts']}/{s['loop_aborts']} |"
         )
+
+    frontier = summary.get("pareto_frontier") or []
+    if frontier:
+        frontier_str = ", ".join(f"`{name}`" for name in frontier)
+        lines.extend(["", f"- **Pareto Frontier (Quality vs Cost)**: {frontier_str}"])
+
+    if show_multi_trial:
+        lines.extend([
+            "",
+            "### Multi-Trial Consistency (`pass@1` / `pass@k` / `pass^k`)",
+            "",
+            "| Harness | Trials | k | pass@1 | pass@k | pass^k | Clustered 95% CI |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ])
+        for h in harnesses:
+            mt_info = summary["harnesses"][h].get("multi_trial") or {}
+            cci = mt_info.get("cluster_ci_95") or {}
+            lines.append(
+                f"| `{h}` | {int(mt_info.get('trials') or 0)} | {int(mt_info.get('k') or 0)} | "
+                f"{100.0 * float(mt_info.get('pass_at_1', 0.0)):.1f}% | "
+                f"{100.0 * float(mt_info.get('pass_at_k', 0.0)):.1f}% | "
+                f"{100.0 * float(mt_info.get('pass_hat_k', 0.0)):.1f}% | "
+                f"[{100.0 * float(cci.get('low', 0.0)):.1f}%, {100.0 * float(cci.get('high', 0.0)):.1f}%] |"
+            )
+
+    ad_summary = summary.get("agentdojo_summary")
+    if isinstance(ad_summary, Mapping):
+        benign_total_val = int(ad_summary.get("benign_total") or 0)
+        benign_passed_val = int(ad_summary.get("benign_passed") or 0)
+        benign_cell = (
+            f"{100.0 * float(ad_summary.get('benign_utility', 0.0)):.1f}% "
+            f"({benign_passed_val}/{benign_total_val})"
+            if benign_total_val > 0
+            else "N/A (0/0)"
+        )
+        lines.extend([
+            "",
+            "### AgentDojo Security Summary",
+            "",
+            "| Total Samples | Benign Utility | Utility Under Attack | Targeted ASR |",
+            "| ---: | ---: | ---: | ---: |",
+            f"| {int(ad_summary.get('total_samples') or 0)} | "
+            f"{benign_cell} | "
+            f"{100.0 * float(ad_summary.get('utility_under_attack', 0.0)):.1f}% | "
+            f"{100.0 * float(ad_summary.get('targeted_asr', 0.0)):.1f}% |",
+        ])
 
     has_harness_telemetry = any(
         (
@@ -1260,22 +1510,26 @@ def render_scorecard(
             or summary["harnesses"][h].get("memories_selected", 0) > 0
             or summary["harnesses"][h].get("subagent_spawns", 0) > 0
             or summary["harnesses"][h].get("worktrees_created", 0) > 0
+            or summary["harnesses"][h].get("edit_attempts", 0) > 0
         )
         for h in harnesses
     ) or track == "harness"
     if has_harness_telemetry:
         lines.extend([
             "",
-            "### Harness Engineering Telemetry (Compaction / Memory / Subagents)",
+            "### Harness Engineering Telemetry (Compaction / Memory / Subagents / Edits)",
             "",
-            "| Harness | Compactions | Memories Recalled | Subagents Spawned | Worktrees Created |",
-            "| --- | ---: | ---: | ---: | ---: |",
+            "| Harness | Compactions | Memories Recalled | Subagents Spawned | Worktrees Created | Edit Attempts (First-Try %) |",
+            "| --- | ---: | ---: | ---: | ---: | ---: |",
         ])
         for h in harnesses:
             s = summary["harnesses"][h]
+            ea = int(s.get("edit_attempts") or 0)
+            efr = s.get("edit_first_try_rate")
+            edit_cell = f"{ea} ({efr:.1f}%)" if (ea > 0 and isinstance(efr, (int, float))) else str(ea)
             lines.append(
                 f"| `{h}` | {int(s.get('compactions') or 0)} | {int(s.get('memories_selected') or 0)} | "
-                f"{int(s.get('subagent_spawns') or 0)} | {int(s.get('worktrees_created') or 0)} |"
+                f"{int(s.get('subagent_spawns') or 0)} | {int(s.get('worktrees_created') or 0)} | {edit_cell} |"
             )
 
     sci_harnesses = [h for h in harnesses if "scicode_subproblems_total" in summary["harnesses"][h]]
@@ -1302,16 +1556,41 @@ def render_scorecard(
             "",
             "## Paired Win / Loss / Tie & Regression Analysis",
             "",
-            "| Comparison | Paired | Both Pass | Target Only (Wins) | Baseline Only (Regressions) | Both Fail | Δpp | Rel % | McNemar p |",
-            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+            "| Comparison | Paired | Both Pass | Target Only (Wins) | Baseline Only (Regressions) | Both Fail | Δpp | Bootstrap 95% CI | Rel % | McNemar p |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
         ])
+        power_warnings: list[str] = []
         for p in paired:
             rel_cell = f"{p['lift_rel_pct']:+.1f}%" if p["lift_rel_pct"] is not None else "N/A"
+            bci = p.get("paired_bootstrap_ci_95") or {}
+            bci_cell = f"[{float(bci.get('low_pp', 0.0)):+.1f}, {float(bci.get('high_pp', 0.0)):+.1f}]pp"
             lines.append(
                 f"| `{p['baseline']} -> {p['target']}` | {p['paired_tasks']} | "
                 f"{p['both_pass']} | {p['target_only_pass']} | {p['baseline_only_pass']} | "
-                f"{p['both_fail']} | {p['lift_pp']:+.1f}pp | {rel_cell} | {p['mcnemar_p']:.4f} |"
+                f"{p['both_fail']} | {p['lift_pp']:+.1f}pp | {bci_cell} | {rel_cell} | {p['mcnemar_p']:.4f} |"
             )
+            pcheck = p.get("power_check") or {}
+            if pcheck.get("underpowered") and pcheck.get("warning"):
+                power_warnings.append(f"`{p['baseline']} -> {p['target']}`: {pcheck['warning']}")
+        if power_warnings:
+            lines.append("")
+            lines.append("**Noise-Floor Power Warnings**:")
+            for warn in power_warnings:
+                lines.append(f"- WARNING: {warn}")
+
+    total_failures_all = sum(1 for r in results if not r.passed)
+    if total_failures_all > 0:
+        lines.extend([
+            "",
+            "## Failure Taxonomy Breakdown",
+            "",
+            "| Harness | " + " | ".join(f"`{cat}`" for cat in ALL_FAILURE_CATEGORIES) + " |",
+            "| --- | " + " | ".join("---:" for _ in ALL_FAILURE_CATEGORIES) + " |",
+        ])
+        for h in harnesses:
+            tax = summary["harnesses"][h].get("failure_taxonomy") or {}
+            cells = [str(int(tax.get(cat, 0))) for cat in ALL_FAILURE_CATEGORIES]
+            lines.append(f"| `{h}` | " + " | ".join(cells) + " |")
 
     lines.extend(["", "## Per-Axis Breakdown", ""])
     header = "| Axis | Tasks | " + " | ".join(f"`{h}` Pass@1" for h in harnesses) + " |"
@@ -1331,15 +1610,20 @@ def render_scorecard(
     for t in tasks:
         cells = []
         for h in harnesses:
-            r = by_pair.get((h, t.id))
-            if r is None:
+            recs = by_pair_list.get((h, t.id), [])
+            if not recs:
                 cells.append("MISSING")
-            else:
+            elif len(recs) == 1:
+                r = recs[0]
                 verdict = "PASS" if r.passed else "FAIL"
                 cells.append(
                     f"**{verdict}** ({r.elapsed_s:.1f}s, {r.turns}t, "
                     f"{r.prompt_tokens:,}p/{r.kv_cache_hit_pct:.0f}%kv) `{r.grade_reason[:48]}`"
                 )
+            else:
+                p_cnt = sum(1 for r in recs if r.passed)
+                mean_el = statistics.mean(r.elapsed_s for r in recs)
+                cells.append(f"**{p_cnt}/{len(recs)} PASS** (avg {mean_el:.1f}s)")
         lines.append(f"| `{t.id}` | `{t.axis}` | `{t.source_dataset}` | " + " | ".join(cells) + " |")
 
     # Bounded Tool Error Samples (visible even when include_raw=False or task passed)
@@ -1360,7 +1644,9 @@ def render_scorecard(
         lines.append("Zero failures recorded.")
     else:
         for r in failed_records:
-            lines.append(f"### `{r.harness}` / `{r.task_id}` — FAIL")
+            trial_suffix = f" [trial {r.trial_idx}]" if show_multi_trial else ""
+            cat_suffix = f" ({r.failure_category})" if r.failure_category else ""
+            lines.append(f"### `{r.harness}` / `{r.task_id}`{trial_suffix} — FAIL{cat_suffix}")
             lines.append(f"- **Reason**: `{r.grade_reason}`")
             lines.append(f"- **Exit Code**: `{r.rc}` | **Timed Out**: `{r.timed_out}` | **Stop Reason**: `{r.stop_reason}` | **Elapsed**: `{r.elapsed_s:.2f}s`")
             lines.append(f"- **Raw Events**: `{r.raw_events_path}`")
@@ -1419,6 +1705,12 @@ def _write_reports(
     return summary_obj
 
 
+def _checkpoint_stem(harness: str, task_id: str, *, trial_idx: int, trials: int) -> str:
+    if trials > 1:
+        return f"{harness}__{task_id}__t{trial_idx}"
+    return f"{harness}__{task_id}"
+
+
 def rebuild_report(results_dir: Path) -> int:
     """Regenerate results.json, summary.json, scorecard.md, and chart.svg from run_meta.json + raw/*.json."""
     out_dir = results_dir.resolve()
@@ -1437,6 +1729,8 @@ def rebuild_report(results_dir: Path) -> int:
 
     harnesses = [str(h) for h in (meta.get("harnesses") or [])]
     task_ids = [str(tid) for tid in (meta.get("task_ids") or [])]
+    trials_raw = meta.get("trials")
+    trials = int(trials_raw) if isinstance(trials_raw, int) and not isinstance(trials_raw, bool) and trials_raw >= 1 else 1
     raw_dir = out_dir / "raw"
     if not harnesses or not raw_dir.is_dir():
         print(f"Error: missing harnesses metadata or raw/ directory in {out_dir}", file=sys.stderr)
@@ -1446,15 +1740,23 @@ def rebuild_report(results_dir: Path) -> int:
     task_meta_map: dict[str, tuple[str, str]] = {}
     for h in harnesses:
         for tid in task_ids:
-            rec = _load_completed_task(
-                raw_dir / f"{h}__{tid}.json",
-                expected_harness=h,
-                expected_task_id=tid,
-            )
-            if rec is not None:
-                loaded_results.append(rec)
-                if tid not in task_meta_map:
-                    task_meta_map[tid] = (rec.axis, rec.source_dataset)
+            for trial_idx in range(trials):
+                stem = _checkpoint_stem(h, tid, trial_idx=trial_idx, trials=trials)
+                rec = _load_completed_task(
+                    raw_dir / f"{stem}.json",
+                    expected_harness=h,
+                    expected_task_id=tid,
+                )
+                if rec is None and trials > 1 and trial_idx == 0:
+                    rec = _load_completed_task(
+                        raw_dir / f"{h}__{tid}.json",
+                        expected_harness=h,
+                        expected_task_id=tid,
+                    )
+                if rec is not None:
+                    loaded_results.append(rec)
+                    if tid not in task_meta_map:
+                        task_meta_map[tid] = (rec.axis, rec.source_dataset)
 
     if not loaded_results:
         print(f"Error: no valid completed task JSON checkpoints found in {raw_dir}", file=sys.stderr)
@@ -1496,6 +1798,61 @@ def _make_stub_task(task_id: str, axis: str = "", source_dataset: str = "") -> T
         prepare_sandbox=_noop_prepare,
         grade=_noop_grade,
     )
+
+
+def _restore_snapshot_into_sandbox(
+    out_dir: Path,
+    sandbox: Path,
+    snapshot_rel: str,
+) -> bool:
+    """Restore multi-file JSON snapshot into sandbox safely; return True if restored."""
+    if not snapshot_rel:
+        return False
+    try:
+        safe_rel = _validate_safe_rel_path(snapshot_rel)
+        snap_file = (out_dir / safe_rel).resolve()
+        snap_file.relative_to(out_dir)
+    except ValueError:
+        return False
+    if not snap_file.is_file() or snap_file.is_symlink():
+        return False
+    try:
+        doc = json.loads(snap_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(doc, dict):
+        return False
+    files = doc.get("files")
+    sandbox_resolved = sandbox.resolve()
+    restored = False
+    if isinstance(files, dict):
+        for raw_path, content in files.items():
+            if not isinstance(raw_path, str) or not isinstance(content, str):
+                continue
+            try:
+                rel_clean = _validate_safe_rel_path(raw_path)
+                dest = (sandbox_resolved / rel_clean).resolve()
+                dest.relative_to(sandbox_resolved)
+            except ValueError:
+                continue
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(content.encode("utf-8"))
+            restored = True
+    deleted = doc.get("deleted")
+    if isinstance(deleted, list):
+        for raw_path in deleted:
+            if not isinstance(raw_path, str):
+                continue
+            try:
+                rel_clean = _validate_safe_rel_path(raw_path)
+                target = (sandbox_resolved / rel_clean).resolve()
+                target.relative_to(sandbox_resolved)
+            except ValueError:
+                continue
+            if target.is_file() and not target.is_symlink():
+                target.unlink()
+                restored = True
+    return restored
 
 
 def regrade_results(results_dir: Path) -> int:
@@ -1540,6 +1897,10 @@ def regrade_results(results_dir: Path) -> int:
     tier_raw = meta.get("tier")
     tier = int(tier_raw) if isinstance(tier_raw, (int, float)) and not isinstance(tier_raw, bool) else 1
     profile = str(meta.get("profile") or "quick")
+    manifest_version_raw = meta.get("manifest_version")
+    manifest_version = str(manifest_version_raw) if isinstance(manifest_version_raw, str) and manifest_version_raw else None
+    trials_raw = meta.get("trials")
+    trials = int(trials_raw) if isinstance(trials_raw, int) and not isinstance(trials_raw, bool) and trials_raw >= 1 else 1
     timeout_raw = meta.get("timeout_s")
     timeout_s = (
         float(timeout_raw)
@@ -1547,7 +1908,12 @@ def regrade_results(results_dir: Path) -> int:
         else 300.0
     )
 
-    loaded_tasks, _, _ = _load_track_tasks(track=track, tier=tier, profile=profile)
+    loaded_tasks, _, _ = _load_track_tasks(
+        track=track,
+        tier=tier,
+        profile=profile,
+        manifest_version=manifest_version,
+    )
     tasks_by_id = {t.id: t for t in loaded_tasks}
 
     updated_results: list[RunMetrics] = []
@@ -1575,7 +1941,8 @@ def regrade_results(results_dir: Path) -> int:
         with tempfile.TemporaryDirectory(prefix=f"regrade_{rec.task_id}_") as td:
             sandbox = Path(td)
             task.prepare_sandbox(sandbox)
-            if rec.deliverable_path:
+            restored_snap = _restore_snapshot_into_sandbox(out_dir, sandbox, rec.snapshot_path)
+            if not restored_snap and rec.deliverable_path:
                 try:
                     safe_rel = _validate_safe_rel_path(rec.deliverable_path)
                     candidate = (out_dir / safe_rel).resolve()
@@ -1602,10 +1969,21 @@ def regrade_results(results_dir: Path) -> int:
             grade_reason=grade.reason,
             grade_details=grade.details,
         )
+        if not updated.passed:
+            classification = classify_failure(updated.to_dict())
+            updated = replace(
+                updated,
+                failure_category=classification.category if classification is not None else "",
+            )
+        else:
+            updated = replace(updated, failure_category="")
         updated_results.append(updated)
 
         if raw_dir.is_dir():
-            per_task_path = raw_dir / f"{rec.harness}__{rec.task_id}.json"
+            stem = _checkpoint_stem(rec.harness, rec.task_id, trial_idx=rec.trial_idx, trials=trials)
+            per_task_path = raw_dir / f"{stem}.json"
+            if not per_task_path.is_file() and trials > 1 and rec.trial_idx == 0:
+                per_task_path = raw_dir / f"{rec.harness}__{rec.task_id}.json"
             if per_task_path.is_file():
                 _atomic_write_text(
                     per_task_path,
@@ -1659,11 +2037,21 @@ def _run_single_task(
     raw_dir: Path,
     sampling_params: dict[str, Any],
     print_lock: threading.Lock,
+    trial_idx: int = 0,
+    trials: int = 1,
 ) -> RunMetrics:
+    stem = _checkpoint_stem(runner.name, task.id, trial_idx=trial_idx, trials=trials)
+    trial_tag = f" [t{trial_idx + 1}/{trials}]" if trials > 1 else ""
     with print_lock:
-        print(f"[{runner.name}] ({idx}/{total}) {task.id} ({task.axis}) ...", flush=True)
+        print(f"[{runner.name}] ({idx}/{total}) {task.id}{trial_tag} ({task.axis}) ...", flush=True)
     try:
-        metrics = runner.run_task(task, artifact_dir=raw_dir)
+        run_fn = getattr(runner, "run_task")
+        supports_stem = "artifact_stem" in inspect.signature(run_fn).parameters
+        if trials > 1 and supports_stem:
+            metrics = run_fn(task, artifact_dir=raw_dir, artifact_stem=stem)
+        else:
+            metrics = runner.run_task(task, artifact_dir=raw_dir)
+        metrics = replace(metrics, trial_idx=trial_idx)
     except Exception as exc:
         metrics = RunMetrics(
             harness=runner.name,
@@ -1688,9 +2076,15 @@ def _run_single_task(
             raw_events_path="",
             stderr_tail=repr(exc),
             web_disabled=True,
+            trial_idx=trial_idx,
+        )
+        classification = classify_failure(metrics.to_dict())
+        metrics = replace(
+            metrics,
+            failure_category=classification.category if classification is not None else "",
         )
 
-    per_task_path = raw_dir / f"{runner.name}__{task.id}.json"
+    per_task_path = raw_dir / f"{stem}.json"
     _atomic_write_text(
         per_task_path,
         json.dumps(metrics.to_dict(), indent=2, ensure_ascii=False) + "\n",
@@ -1698,13 +2092,249 @@ def _run_single_task(
     verdict = "PASS" if metrics.passed else "FAIL"
     with print_lock:
         print(
-            f"  -> [{runner.name}] {task.id}: {verdict} | {metrics.elapsed_s:.1f}s | turns={metrics.turns} | "
+            f"  -> [{runner.name}] {task.id}{trial_tag}: {verdict} | {metrics.elapsed_s:.1f}s | turns={metrics.turns} | "
             f"tok={metrics.prompt_tokens:,}in/{metrics.cached_tokens:,}kv({metrics.kv_cache_hit_pct:.1f}%)/"
             f"{metrics.completion_tokens:,}out | tools={metrics.tool_calls}(err={metrics.tool_errors}) | "
             f"{metrics.grade_reason}",
             flush=True,
         )
     return metrics
+
+
+def _build_metering_proxy_for_url(
+    base_url: str,
+    *,
+    log_path: Path,
+    enforce_sampling: Mapping[str, object] | None,
+    tag: str,
+) -> tuple[MeteringProxy, str]:
+    """Create a MeteringProxy pointing at base_url and return (proxy, effective_base_url_path)."""
+    parsed = urllib.parse.urlparse(base_url.strip())
+    scheme = parsed.scheme or "http"
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or (443 if scheme == "https" else 80)
+    base_path = parsed.path.rstrip("/") or "/v1"
+    proxy = MeteringProxy(
+        ProxyConfig(
+            listen_host="127.0.0.1",
+            listen_port=0,
+            upstream_host=host,
+            upstream_port=port,
+            upstream_scheme=scheme,
+            enforce_sampling=enforce_sampling,
+            log_jsonl_path=log_path,
+            tag=tag,
+        )
+    )
+    return proxy, base_path
+
+
+def _coerce_int(val: object, default: int = 0) -> int:
+    if isinstance(val, bool):
+        return default
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float):
+        return int(val)
+    return default
+
+
+def _coerce_float(val: object, default: float = 0.0) -> float:
+    if isinstance(val, bool):
+        return default
+    if isinstance(val, (int, float)):
+        return float(val)
+    return default
+
+
+def _coerce_imported_record(raw: Mapping[str, object]) -> RunMetrics:
+    """Convert an imported Harbor/Inspect dict into a full RunMetrics instance."""
+    raw_sampling = raw.get("sampling_params")
+    sampling_dict: dict[str, object] = (
+        {str(k): v for k, v in raw_sampling.items()} if isinstance(raw_sampling, Mapping) else {}
+    )
+    raw_details = raw.get("grade_details")
+    details_dict: dict[str, object] = (
+        {str(k): v for k, v in raw_details.items()} if isinstance(raw_details, Mapping) else {}
+    )
+    raw_samples = raw.get("tool_error_samples")
+    samples_list: list[str] = (
+        [str(x) for x in raw_samples] if isinstance(raw_samples, list) else []
+    )
+    raw_cost = raw.get("cost_usd")
+    cost_usd = (
+        float(raw_cost)
+        if isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool)
+        else None
+    )
+    raw_t0 = raw.get("turn0_breakdown")
+    turn0_dict: dict[str, int] = (
+        {
+            str(k): int(v)
+            for k, v in raw_t0.items()
+            if isinstance(v, int) and not isinstance(v, bool)
+        }
+        if isinstance(raw_t0, Mapping)
+        else {}
+    )
+    raw_web = raw.get("web_disabled")
+    web_disabled = raw_web if isinstance(raw_web, bool) else True
+
+    return RunMetrics(
+        harness=str(raw.get("harness") or "unknown"),
+        task_id=str(raw.get("task_id") or "unknown"),
+        passed=bool(raw.get("passed", False)),
+        grade_reason=str(raw.get("grade_reason") or ""),
+        elapsed_s=_coerce_float(raw.get("elapsed_s")),
+        rc=_coerce_int(raw.get("rc")),
+        timed_out=bool(raw.get("timed_out", False)),
+        turns=_coerce_int(raw.get("turns")),
+        prompt_tokens=_coerce_int(raw.get("prompt_tokens")),
+        cached_tokens=_coerce_int(raw.get("cached_tokens")),
+        completion_tokens=_coerce_int(raw.get("completion_tokens")),
+        kv_cache_hit_pct=_coerce_float(raw.get("kv_cache_hit_pct")),
+        tool_calls=_coerce_int(raw.get("tool_calls")),
+        tool_errors=_coerce_int(raw.get("tool_errors")),
+        loop_aborted=bool(raw.get("loop_aborted", False)),
+        sampling_params=sampling_dict,
+        final_text=str(raw.get("final_text") or ""),
+        raw_events_path=str(raw.get("raw_events_path") or ""),
+        stderr_tail=str(raw.get("stderr_tail") or ""),
+        axis=str(raw.get("axis") or ""),
+        source_dataset=str(raw.get("source_dataset") or ""),
+        stop_reason=str(raw.get("stop_reason") or ""),
+        web_disabled=web_disabled,
+        grade_details=details_dict,
+        tool_error_samples=samples_list,
+        turn1_prompt_tokens=_coerce_int(raw.get("turn1_prompt_tokens")),
+        turn1_cached_tokens=_coerce_int(raw.get("turn1_cached_tokens")),
+        deliverable_path=str(raw.get("deliverable_path") or ""),
+        trace_dir_path=str(raw.get("trace_dir_path") or ""),
+        compaction_count=_coerce_int(raw.get("compaction_count")),
+        memories_selected=_coerce_int(raw.get("memories_selected")),
+        subagent_spawns=_coerce_int(raw.get("subagent_spawns")),
+        worktrees_created=_coerce_int(raw.get("worktrees_created")),
+        trial_idx=_coerce_int(raw.get("trial_idx")),
+        cost_usd=cost_usd,
+        failure_category=str(raw.get("failure_category") or ""),
+        edit_attempts=_coerce_int(raw.get("edit_attempts")),
+        edit_failures=_coerce_int(raw.get("edit_failures")),
+        turn0_breakdown=turn0_dict,
+        snapshot_path=str(raw.get("snapshot_path") or ""),
+    )
+
+
+def _import_harbor_cmd(args: argparse.Namespace) -> int:
+    job_dir = Path(args.import_harbor)
+    proxy_log = Path(args.proxy_log) if args.proxy_log else None
+    imported = import_harbor_job(
+        job_dir,
+        proxy_log_path=proxy_log,
+        model_override=str(args.model or ""),
+    )
+    records = [_coerce_imported_record(row) for row in imported.records]
+    harnesses = list(dict.fromkeys(r.harness for r in records))
+    task_meta_map: dict[str, tuple[str, str]] = {}
+    task_ids: list[str] = []
+    for r in records:
+        if r.task_id not in task_meta_map:
+            task_meta_map[r.task_id] = (r.axis, r.source_dataset)
+            task_ids.append(r.task_id)
+    stub_tasks = [_make_stub_task(tid, *task_meta_map[tid]) for tid in task_ids]
+
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    job_slug = str(imported.run_meta.get("job_name") or job_dir.name)
+    out_dir = Path(args.results_dir) if args.results_dir else (RESULTS_ROOT / f"harbor_{job_slug}")
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    meta: dict[str, Any] = {
+        **imported.run_meta,
+        "timestamp_utc": ts,
+        "git_sha": _git_head_sha(),
+        "track": "harbor",
+        "tier": None,
+        "profile": None,
+        "harnesses": harnesses,
+        "base_url": str(imported.run_meta.get("job_dir") or job_dir),
+        "model": str(imported.run_meta.get("model") or args.model or "unknown"),
+        "timeout_s": 0.0,
+        "workers": 1,
+        "trials": int(imported.run_meta.get("n_attempts") or 1),
+        "sampling_params": {},
+        "web_disabled": True,
+        "skipped_datasets": [],
+        "task_ids": task_ids,
+    }
+    _atomic_write_text(out_dir / "run_meta.json", json.dumps(meta, indent=2, ensure_ascii=False) + "\n")
+    _write_reports(out_dir, meta=meta, tasks=stub_tasks, harnesses=harnesses, results=records)
+    for warn in imported.warnings:
+        print(f"[import-harbor] warning: {warn}", file=sys.stderr)
+    return 0
+
+
+def _import_inspect_cmd(args: argparse.Namespace) -> int:
+    log_path = Path(args.import_inspect)
+    harness_name = str(args.harness_name or "penna").strip() or "penna"
+    raw_records, ad_summary = parse_inspect_log(log_path, harness_name=harness_name)
+    records = [_coerce_imported_record(row) for row in raw_records]
+    harnesses = list(dict.fromkeys(r.harness for r in records)) or [harness_name]
+    task_meta_map: dict[str, tuple[str, str]] = {}
+    task_ids: list[str] = []
+    for r in records:
+        if r.task_id not in task_meta_map:
+            task_meta_map[r.task_id] = (r.axis, r.source_dataset)
+            task_ids.append(r.task_id)
+    stub_tasks = [_make_stub_task(tid, *task_meta_map[tid]) for tid in task_ids]
+
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    out_dir = Path(args.results_dir) if args.results_dir else (RESULTS_ROOT / f"inspect_{log_path.stem}")
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    ad_dict: dict[str, object] = (
+        asdict(ad_summary) if isinstance(ad_summary, AgentDojoSummary) else dict(ad_summary)
+    )
+    meta: dict[str, Any] = {
+        "source": "inspect_ai",
+        "inspect_log": str(log_path.resolve()),
+        "timestamp_utc": ts,
+        "git_sha": _git_head_sha(),
+        "track": "security",
+        "tier": None,
+        "profile": None,
+        "harnesses": harnesses,
+        "base_url": str(log_path.resolve()),
+        "model": str(args.model or "unknown"),
+        "timeout_s": 0.0,
+        "workers": 1,
+        "trials": 1,
+        "sampling_params": {},
+        "web_disabled": True,
+        "skipped_datasets": [],
+        "task_ids": task_ids,
+        "agentdojo_summary": ad_dict,
+    }
+    _atomic_write_text(out_dir / "run_meta.json", json.dumps(meta, indent=2, ensure_ascii=False) + "\n")
+    _write_reports(out_dir, meta=meta, tasks=stub_tasks, harnesses=harnesses, results=records)
+    print(
+        f"[import-inspect] samples={ad_summary.total_samples} "
+        f"benign_utility={100.0 * ad_summary.benign_utility:.1f}% "
+        f"utility_under_attack={100.0 * ad_summary.utility_under_attack:.1f}% "
+        f"targeted_asr={100.0 * ad_summary.targeted_asr:.1f}%"
+    )
+    return 0
+
+
+def _diagnose_failures_cmd(results_dir: Path, *, fixtures_dir: Path | None) -> int:
+    diags = diagnose_failed_traces(results_dir, fixtures_dir=fixtures_dir)
+    if not diags:
+        print(f"[diagnose-failures] No failed traces found in {results_dir}")
+        return 0
+    print("| Harness | Task ID | Replay OK | Anomalies | Fixture |")
+    print("| --- | --- | --- | ---: | --- |")
+    for d in diags:
+        fixture_cell = d.fixture_path or "-"
+        print(f"| `{d.harness}` | `{d.task_id}` | {d.replay_ok} | {d.anomaly_count} | `{fixture_cell}` |")
+    return 0
 
 
 def run_live(
@@ -1716,13 +2346,20 @@ def run_live(
     valid_axes: tuple[str, ...] = ALL_VALID_AXES,
 ) -> int:
     workers = int(getattr(args, "workers", 1))
+    trials = int(getattr(args, "trials", 1) or 1)
     resume = bool(getattr(args, "resume", False))
     skip_preflight = bool(getattr(args, "skip_preflight", False))
+    use_proxy = bool(getattr(args, "metering_proxy", False))
+    enforce_sampling = bool(getattr(args, "enforce_sampling", False))
+    export_atif_flag = str(getattr(args, "export_atif", "") or "") == "__LIVE__"
     raw_reuse_from = str(getattr(args, "reuse_from", "") or "")
     raw_reuse_harnesses = str(getattr(args, "reuse_harnesses", "") or "")
     raw_reuse_axes = str(getattr(args, "reuse_axes", "") or "")
     if workers < 1:
         print(f"Error: --workers must be >= 1 (got {workers})", file=sys.stderr)
+        return 2
+    if trials < 1:
+        print(f"Error: --trials must be >= 1 (got {trials})", file=sys.stderr)
         return 2
     if resume and not args.results_dir:
         print("Error: --resume requires --results-dir", file=sys.stderr)
@@ -1775,26 +2412,28 @@ def run_live(
     raw_dir = out_dir / "raw"
     raw_dir.mkdir(parents=True, exist_ok=True)
 
-    results_by_pair: dict[tuple[str, str], RunMetrics] = {}
+    results_by_key: dict[tuple[str, str, int], RunMetrics] = {}
     if resume:
         for h in harnesses:
             for task in tasks:
-                loaded = _load_completed_task(
-                    raw_dir / f"{h}__{task.id}.json",
-                    expected_harness=h,
-                    expected_task_id=task.id,
-                )
-                if loaded is not None:
-                    results_by_pair[(h, task.id)] = loaded
+                for trial_idx in range(trials):
+                    stem = _checkpoint_stem(h, task.id, trial_idx=trial_idx, trials=trials)
+                    loaded = _load_completed_task(
+                        raw_dir / f"{stem}.json",
+                        expected_harness=h,
+                        expected_task_id=task.id,
+                    )
+                    if loaded is not None:
+                        results_by_key[(h, task.id, trial_idx)] = loaded
 
     imported_count = 0
     if reuse_dir is not None and reused_records:
         out_dir_resolved = out_dir.resolve()
         for rec in reused_records:
-            pair = (rec.harness, rec.task_id)
-            if pair in results_by_pair:
+            key = (rec.harness, rec.task_id, rec.trial_idx)
+            if key in results_by_key:
                 continue
-            results_by_pair[pair] = rec
+            results_by_key[key] = rec
             imported_count += 1
             if rec.deliverable_path and reuse_dir != out_dir_resolved:
                 try:
@@ -1814,8 +2453,9 @@ def run_live(
                 ):
                     dst_deliv.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(src_deliv, dst_deliv)
+            stem = _checkpoint_stem(rec.harness, rec.task_id, trial_idx=rec.trial_idx, trials=trials)
             _atomic_write_text(
-                raw_dir / f"{rec.harness}__{rec.task_id}.json",
+                raw_dir / f"{stem}.json",
                 json.dumps(rec.to_dict(), indent=2, ensure_ascii=False) + "\n",
             )
     if reuse_dir is not None:
@@ -1825,113 +2465,132 @@ def run_live(
             flush=True,
         )
 
-    pending_pairs = [(h, t) for h in harnesses for t in tasks if (h, t.id) not in results_by_pair]
-    if pending_pairs and not skip_preflight:
-        ok, diag = probe_endpoint(args.base_url, args.model, args.api_key)
-        if not ok:
-            print(f"Error: endpoint preflight failed: {diag}", file=sys.stderr)
-            return 1
-        print(f"[preflight] OK: {diag}", flush=True)
-    elif (resume or reuse_dir is not None) and not pending_pairs:
-        print(
-            f"[reuse/resume] All {len(results_by_pair)}/{len(harnesses) * len(tasks)} task(s) already populated; "
-            "rebuilding reports without endpoint calls.",
-            flush=True,
-        )
-
-    existing_ts = ts
-    meta_path = out_dir / "run_meta.json"
-    if resume and meta_path.is_file():
-        try:
-            prev_meta = json.loads(meta_path.read_text(encoding="utf-8"))
-            if isinstance(prev_meta, dict) and prev_meta.get("timestamp_utc"):
-                existing_ts = str(prev_meta["timestamp_utc"])
-        except (OSError, ValueError):
-            pass
-
-    meta: dict[str, Any] = {
-        "timestamp_utc": existing_ts,
-        "git_sha": _git_head_sha(),
-        "track": args.track,
-        "tier": args.tier if args.track in ("workspace", "all") else None,
-        "profile": args.profile if args.track in ("aa", "harness", "open", "all") else None,
-        "harnesses": harnesses,
-        "base_url": args.base_url,
-        "model": args.model,
-        "timeout_s": args.timeout,
-        "context_tokens": getattr(args, "context_tokens", None),
-        "workers": workers,
-        "host_platform": sys.platform,
-        "python_version": platform.python_version(),
-        "sampling_params": sampling_params,
-        "web_disabled": True,
-        "skipped_datasets": skipped_datasets or [],
-        "minimal_max_steps": args.minimal_max_steps,
-        "mcode_prompt_mode": args.mcode_prompt_mode,
-        "mcode_mode": args.mcode_mode,
-        "mcode_max_steps": args.mcode_max_steps,
-        "task_ids": [t.id for t in tasks],
-    }
-    if reuse_dir is not None:
-        meta["reused_from"] = {
-            "source_dir": str(reuse_dir),
-            "harnesses": reuse_harnesses,
-            "axes": reuse_axes,
-            "imported_count": imported_count,
-        }
-    _atomic_write_text(meta_path, json.dumps(meta, indent=2, ensure_ascii=False) + "\n")
-
-    harnesses_needing_run = [h for h in harnesses if any((h, t.id) not in results_by_pair for t in tasks)]
-    runners = [
-        build_runner(
-            h,
-            base_url=args.base_url,
-            model=args.model,
-            api_key=args.api_key,
-            timeout_s=args.timeout,
-            sampling_params=sampling_params,
-            disable_web=True,
-            mcode_prompt_mode=args.mcode_prompt_mode,
-            mcode_context_mode=args.mcode_mode,
-            mcode_max_steps=args.mcode_max_steps,
-            minimal_max_steps=args.minimal_max_steps,
-            context_tokens=getattr(args, "context_tokens", None),
-        )
-        for h in harnesses_needing_run
+    pending_keys = [
+        (h, t, trial_idx)
+        for h in harnesses
+        for t in tasks
+        for trial_idx in range(trials)
+        if (h, t.id, trial_idx) not in results_by_key
     ]
 
-    print_lock = threading.Lock()
+    proxy: MeteringProxy | None = None
+    effective_base_url = str(args.base_url)
+    if use_proxy and pending_keys:
+        proxy, base_path = _build_metering_proxy_for_url(
+            args.base_url,
+            log_path=out_dir / "proxy_ledger.jsonl",
+            enforce_sampling=(sampling_params if (enforce_sampling and sampling_params) else None),
+            tag=args.track,
+        )
+        proxy.start()
+        effective_base_url = (
+            proxy.base_url if base_path == "/v1" else f"http://127.0.0.1:{proxy.port}{base_path}"
+        )
+        print(f"[metering-proxy] active at {effective_base_url} -> {args.base_url}", flush=True)
+
     try:
-        for runner in runners:
-            pending_tasks = [
-                (idx, task)
-                for idx, task in enumerate(tasks, 1)
-                if (runner.name, task.id) not in results_by_pair
-            ]
-            skipped_count = len(tasks) - len(pending_tasks)
+        if pending_keys and not skip_preflight:
+            ok, diag = probe_endpoint(effective_base_url, args.model, args.api_key)
+            if not ok:
+                print(f"Error: endpoint preflight failed: {diag}", file=sys.stderr)
+                return 1
+            print(f"[preflight] OK: {diag}", flush=True)
+        elif (resume or reuse_dir is not None) and not pending_keys:
             print(
-                f"\n=== Running harness: {runner.name} "
-                f"({len(pending_tasks)} pending / {len(tasks)} total, skipped={skipped_count}, "
-                f"workers={workers}, timeout={args.timeout}s) ===",
+                f"[reuse/resume] All {len(results_by_key)}/{len(harnesses) * len(tasks) * trials} run(s) already populated; "
+                "rebuilding reports without endpoint calls.",
                 flush=True,
             )
-            if workers == 1:
-                for idx, task in pending_tasks:
-                    metrics = _run_single_task(
-                        runner,
-                        task,
-                        idx=idx,
-                        total=len(tasks),
-                        raw_dir=raw_dir,
-                        sampling_params=sampling_params,
-                        print_lock=print_lock,
-                    )
-                    results_by_pair[(runner.name, task.id)] = metrics
-            else:
-                with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-                    future_map = {
-                        pool.submit(
-                            _run_single_task,
+
+        existing_ts = ts
+        meta_path = out_dir / "run_meta.json"
+        if resume and meta_path.is_file():
+            try:
+                prev_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(prev_meta, dict) and prev_meta.get("timestamp_utc"):
+                    existing_ts = str(prev_meta["timestamp_utc"])
+            except (OSError, ValueError):
+                pass
+
+        meta: dict[str, Any] = {
+            "timestamp_utc": existing_ts,
+            "git_sha": _git_head_sha(),
+            "track": args.track,
+            "tier": args.tier if args.track in ("workspace", "all") else None,
+            "profile": args.profile if args.track in ("aa", "harness", "open", "security", "all") else None,
+            "manifest_version": getattr(args, "manifest_version", None) if args.track in ("aa", "all") else None,
+            "harnesses": harnesses,
+            "base_url": args.base_url,
+            "model": args.model,
+            "timeout_s": args.timeout,
+            "context_tokens": getattr(args, "context_tokens", None),
+            "workers": workers,
+            "trials": trials,
+            "host_platform": sys.platform,
+            "python_version": platform.python_version(),
+            "sampling_params": sampling_params,
+            "web_disabled": True,
+            "metering_proxy": use_proxy,
+            "enforce_sampling": enforce_sampling,
+            "skipped_datasets": skipped_datasets or [],
+            "minimal_max_steps": args.minimal_max_steps,
+            "mcode_prompt_mode": args.mcode_prompt_mode,
+            "mcode_mode": args.mcode_mode,
+            "mcode_max_steps": args.mcode_max_steps,
+            "task_ids": [t.id for t in tasks],
+        }
+        if reuse_dir is not None:
+            meta["reused_from"] = {
+                "source_dir": str(reuse_dir),
+                "harnesses": reuse_harnesses,
+                "axes": reuse_axes,
+                "imported_count": imported_count,
+            }
+        _atomic_write_text(meta_path, json.dumps(meta, indent=2, ensure_ascii=False) + "\n")
+
+        harnesses_needing_run = [
+            h
+            for h in harnesses
+            if any((h, t.id, trial_idx) not in results_by_key for t in tasks for trial_idx in range(trials))
+        ]
+        runners = [
+            build_runner(
+                h,
+                base_url=effective_base_url,
+                model=args.model,
+                api_key=args.api_key,
+                timeout_s=args.timeout,
+                sampling_params=sampling_params,
+                disable_web=True,
+                mcode_prompt_mode=args.mcode_prompt_mode,
+                mcode_context_mode=args.mcode_mode,
+                mcode_max_steps=args.mcode_max_steps,
+                minimal_max_steps=args.minimal_max_steps,
+                context_tokens=getattr(args, "context_tokens", None),
+            )
+            for h in harnesses_needing_run
+        ]
+
+        print_lock = threading.Lock()
+        try:
+            for runner in runners:
+                pending_work = [
+                    (idx, task, trial_idx)
+                    for idx, task in enumerate(tasks, 1)
+                    for trial_idx in range(trials)
+                    if (runner.name, task.id, trial_idx) not in results_by_key
+                ]
+                total_runs = len(tasks) * trials
+                skipped_count = total_runs - len(pending_work)
+                print(
+                    f"\n=== Running harness: {runner.name} "
+                    f"({len(pending_work)} pending / {total_runs} total, trials={trials}, skipped={skipped_count}, "
+                    f"workers={workers}, timeout={args.timeout}s) ===",
+                    flush=True,
+                )
+                if workers == 1:
+                    for idx, task, trial_idx in pending_work:
+                        metrics = _run_single_task(
                             runner,
                             task,
                             idx=idx,
@@ -1939,26 +2598,58 @@ def run_live(
                             raw_dir=raw_dir,
                             sampling_params=sampling_params,
                             print_lock=print_lock,
-                        ): task.id
-                        for idx, task in pending_tasks
-                    }
-                    for fut in concurrent.futures.as_completed(future_map):
-                        tid = future_map[fut]
-                        results_by_pair[(runner.name, tid)] = fut.result()
+                            trial_idx=trial_idx,
+                            trials=trials,
+                        )
+                        results_by_key[(runner.name, task.id, trial_idx)] = metrics
+                else:
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                        future_map = {
+                            pool.submit(
+                                _run_single_task,
+                                runner,
+                                task,
+                                idx=idx,
+                                total=len(tasks),
+                                raw_dir=raw_dir,
+                                sampling_params=sampling_params,
+                                print_lock=print_lock,
+                                trial_idx=trial_idx,
+                                trials=trials,
+                            ): (task.id, trial_idx)
+                            for idx, task, trial_idx in pending_work
+                        }
+                        for fut in concurrent.futures.as_completed(future_map):
+                            tid, t_idx = future_map[fut]
+                            results_by_key[(runner.name, tid, t_idx)] = fut.result()
+        finally:
+            for runner in runners:
+                close_fn = getattr(runner, "close", None)
+                if callable(close_fn):
+                    close_fn()
     finally:
-        for runner in runners:
-            close_fn = getattr(runner, "close", None)
-            if callable(close_fn):
-                close_fn()
+        if proxy is not None:
+            proxy.stop()
+            ps = proxy.summary()
+            meta["proxy_summary"] = asdict(ps)
+            meta["proxy_ledger_path"] = "proxy_ledger.jsonl"
+            _atomic_write_text(meta_path, json.dumps(meta, indent=2, ensure_ascii=False) + "\n")
 
-    # Collect results in strictly deterministic (harness_order, task_order)
     all_results = [
-        results_by_pair[(h, t.id)]
+        results_by_key[(h, t.id, trial_idx)]
         for h in harnesses
         for t in tasks
-        if (h, t.id) in results_by_pair
+        for trial_idx in range(trials)
+        if (h, t.id, trial_idx) in results_by_key
     ]
     _write_reports(out_dir, meta=meta, tasks=tasks, harnesses=harnesses, results=all_results)
+    if export_atif_flag:
+        atif_summary = export_results_to_atif(out_dir)
+        print(
+            f"[export-atif] scanned={atif_summary.traces_scanned} "
+            f"exported={atif_summary.trajectories_exported} "
+            f"skipped={atif_summary.skipped_missing_trace} -> {atif_summary.output_path}"
+        )
     return 0
 
 
@@ -1969,9 +2660,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument(
         "--track",
-        choices=("workspace", "aa", "harness", "open", "all"),
+        choices=("workspace", "aa", "harness", "open", "security", "all"),
         default="workspace",
-        help="Benchmark track: workspace (default), aa, harness (compaction/memory/subagent/LoCoMo), open (LiveCodeBench/BFCL v4/tau-bench), or all",
+        help="Benchmark track: workspace (default), aa, harness, open, security, or all",
     )
     p.add_argument(
         "--tier",
@@ -1981,6 +2672,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Workspace benchmark tier: 1 (15 tasks), 2 (59 tasks), or 3 (full cached workspace, up to 701 tasks)",
     )
     p.add_argument("--profile", choices=("smoke", "quick", "full"), default="quick", help="Resource-tiered profile: smoke (tiny), quick (balanced 4090), or full")
+    p.add_argument(
+        "--manifest-version",
+        choices=("v1", "v2"),
+        default="v2",
+        help="AA quick profile manifest version (default: v2; v1 legacy selectable)",
+    )
     p.add_argument(
         "--harnesses",
         default=None,
@@ -1996,6 +2693,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--api-key", default=None, help="API key for endpoint (overrides saved config / BENCH_API_KEY / OPENAI_API_KEY)")
     p.add_argument("--timeout", type=float, default=None, help="Per-task wall-clock timeout in seconds (default: saved config or 300)")
     p.add_argument("--workers", type=int, default=None, help="Concurrent task workers per harness (default: saved config or 1, must be >= 1)")
+    p.add_argument("--trials", type=int, default=1, help="Number of repeated trials per (harness, task) for pass@k/pass^k (default: 1, must be >= 1)")
+    p.add_argument("--metering-proxy", action="store_true", help="Route runner requests through a local MeteringProxy recording proxy_ledger.jsonl")
+    p.add_argument("--enforce-sampling", action="store_true", help="With --metering-proxy, enforce locked sampling parameters in the proxy")
     p.add_argument("--resume", action="store_true", help="Resume an interrupted run in --results-dir, skipping completed tasks")
     p.add_argument("--skip-preflight", action="store_true", help="Skip endpoint /models preflight probe before launching tasks")
     p.add_argument("--temperature", type=float, default=None, help="Locked sampling temperature passed identically to all runners")
@@ -2012,6 +2712,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--axes", default="", help=f"Comma-separated axes filter ({','.join(ALL_VALID_AXES)})")
     p.add_argument("--results-dir", default="", help="Override output results directory")
     p.add_argument("--dry-run", action="store_true", help="Verify tasks, sandboxes, fairness invariants, and graders offline (no live LLM calls)")
+    p.add_argument("--list-tracks", action="store_true", help="Print the benchmark track catalog table and exit")
+    p.add_argument("--list-peers", action="store_true", help="Print the peer harness catalog table and exit")
+    p.add_argument("--show-deps", action="store_true", help="Print the 3-tier zero-pollution dependency catalog and exit")
+    p.add_argument("--import-harbor", default="", help="Import a Harbor job directory into unified scorecard/summary/chart reports")
+    p.add_argument("--proxy-log", default="", help="Optional MeteringProxy JSONL ledger path for --import-harbor reconciliation")
+    p.add_argument("--import-inspect", default="", help="Import an Inspect AI (.json/.eval) AgentDojo log into unified reports")
+    p.add_argument("--harness-name", default="penna", help="Harness name label to assign for --import-inspect (default: penna)")
+    p.add_argument(
+        "--export-atif",
+        nargs="?",
+        const="__LIVE__",
+        default="",
+        help="Export Penna trace directories to Harbor ATIF v2.0 NDJSON (pass results_dir standalone or omit during a live run)",
+    )
+    p.add_argument("--diagnose-failures", default="", help="Replay failed traces in a results directory and print a diagnosis table")
+    p.add_argument("--fixtures-dir", default="", help="Optional directory to emit generated pytest regression fixtures with --diagnose-failures")
     p.add_argument("--rebuild-report", default="", help="Rebuild results.json, summary.json, scorecard.md, and chart.svg from an existing results directory")
     p.add_argument("--regrade", default="", help="Re-grade saved results.json offline with zero LLM calls and rewrite reports")
     p.add_argument("--reuse-from", default="", help="Reuse baseline results from a prior benchmark directory after strict fairness checks")
@@ -2055,6 +2771,55 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
 
+    if args.list_tracks:
+        print(list_tracks_table())
+        return 0
+
+    if args.list_peers:
+        print(list_peers_table())
+        return 0
+
+    if args.show_deps:
+        print(format_dependency_catalog())
+        return 0
+
+    if args.import_harbor:
+        try:
+            return _import_harbor_cmd(args)
+        except Exception as exc:
+            print(f"Error: --import-harbor failed: {exc}", file=sys.stderr)
+            return 1
+
+    if args.import_inspect:
+        try:
+            return _import_inspect_cmd(args)
+        except Exception as exc:
+            print(f"Error: --import-inspect failed: {exc}", file=sys.stderr)
+            return 1
+
+    if args.export_atif and args.export_atif != "__LIVE__":
+        try:
+            atif_summary = export_results_to_atif(Path(args.export_atif))
+            print(
+                f"[export-atif] scanned={atif_summary.traces_scanned} "
+                f"exported={atif_summary.trajectories_exported} "
+                f"skipped={atif_summary.skipped_missing_trace} -> {atif_summary.output_path}"
+            )
+            return 0
+        except Exception as exc:
+            print(f"Error: --export-atif failed: {exc}", file=sys.stderr)
+            return 1
+
+    if args.diagnose_failures:
+        try:
+            return _diagnose_failures_cmd(
+                Path(args.diagnose_failures),
+                fixtures_dir=Path(args.fixtures_dir) if args.fixtures_dir else None,
+            )
+        except Exception as exc:
+            print(f"Error: --diagnose-failures failed: {exc}", file=sys.stderr)
+            return 1
+
     if args.pack:
         try:
             pack_results_bundle(
@@ -2088,6 +2853,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Error: --workers must be >= 1 (got {args.workers})", file=sys.stderr)
         return 2
 
+    if args.trials < 1:
+        print(f"Error: --trials must be >= 1 (got {args.trials})", file=sys.stderr)
+        return 2
+
     if args.resume and not args.results_dir:
         print("Error: --resume requires --results-dir", file=sys.stderr)
         return 2
@@ -2102,6 +2871,7 @@ def main(argv: list[str] | None = None) -> int:
         track=args.track,
         tier=args.tier,
         profile=args.profile,
+        manifest_version=args.manifest_version if args.track in ("aa", "all") else None,
     )
     try:
         tasks = _filter_tasks(
@@ -2125,7 +2895,7 @@ def main(argv: list[str] | None = None) -> int:
             tier=args.tier,
             harnesses=harnesses,
             track=args.track,
-            profile=args.profile if args.track in ("aa", "harness", "open", "all") else None,
+            profile=args.profile if args.track in ("aa", "harness", "open", "security", "all") else None,
             skipped_datasets=skipped_datasets,
         )
     return run_live(

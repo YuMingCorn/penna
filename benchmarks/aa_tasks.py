@@ -23,7 +23,7 @@ import inspect
 import io
 import json
 import os
-import pickle
+import pickletools
 import random
 import re
 import string
@@ -57,6 +57,22 @@ AA_AXES: tuple[str, ...] = (
 )
 
 DEFAULT_QUICK_MANIFEST = Path(__file__).resolve().parent / "manifests" / "aa_quick_v1.json"
+QUICK_MANIFEST_V2 = Path(__file__).resolve().parent / "manifests" / "aa_quick_v2.json"
+
+
+def load_aa_quick_manifest(version: str = "v2") -> dict[str, object]:
+    """Load the deterministic AA Quick Profile manifest (`v2` default, `v1` legacy)."""
+    norm = version.strip().lower()
+    if norm in ("v2", "aa_quick_v2"):
+        path = QUICK_MANIFEST_V2
+    elif norm in ("v1", "aa_quick_v1"):
+        path = DEFAULT_QUICK_MANIFEST
+    else:
+        raise ValueError(f"Unsupported AA quick manifest version: {version!r} (expected 'v1' or 'v2')")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"Invalid AA quick manifest JSON object: {path}")
+    return data
 
 _LCB_PER_TEST_TIMEOUT_S = 5.0
 _LCB_TOTAL_BUDGET_S = 60.0
@@ -463,6 +479,158 @@ def _lcb_read_row(path: Path, qid: str) -> dict[str, Any]:
         return json.loads(fh.readline())
 
 
+_PICKLE_MARK = object()
+_SAFE_PUSH_LITERAL_OPS = frozenset(
+    {
+        "INT",
+        "BININT",
+        "BININT1",
+        "BININT2",
+        "LONG",
+        "LONG1",
+        "LONG4",
+        "FLOAT",
+        "BINFLOAT",
+        "STRING",
+        "BINSTRING",
+        "SHORT_BINSTRING",
+        "UNICODE",
+        "SHORT_BINUNICODE",
+        "BINUNICODE",
+        "BINUNICODE8",
+        "BINBYTES",
+        "SHORT_BINBYTES",
+        "BINBYTES8",
+        "BYTEARRAY8",
+    }
+)
+
+
+def _pop_to_mark(stack: list[object]) -> list[object]:
+    for idx in range(len(stack) - 1, -1, -1):
+        if stack[idx] is _PICKLE_MARK:
+            items = stack[idx + 1 :]
+            del stack[idx:]
+            return items
+    raise ValueError("Malformed pickle stream: MARK not found on stack")
+
+
+def _safe_decode_pickled_json(payload: bytes) -> object:
+    """Safely decode primitive/container-only pickle payloads using pickletools without executing callables."""
+    stack: list[object] = []
+    memo: dict[int, object] = {}
+    stopped = False
+
+    for op, arg, _pos in pickletools.genops(payload):
+        name = op.name
+        if name in ("PROTO", "FRAME"):
+            continue
+        if name == "STOP":
+            stopped = True
+            break
+        if name == "NONE":
+            stack.append(None)
+        elif name == "NEWTRUE":
+            stack.append(True)
+        elif name == "NEWFALSE":
+            stack.append(False)
+        elif name in _SAFE_PUSH_LITERAL_OPS:
+            stack.append(bytes(arg) if isinstance(arg, bytearray) else arg)
+        elif name == "MARK":
+            stack.append(_PICKLE_MARK)
+        elif name == "EMPTY_LIST":
+            stack.append([])
+        elif name == "EMPTY_DICT":
+            stack.append({})
+        elif name == "EMPTY_TUPLE":
+            stack.append(())
+        elif name == "TUPLE1":
+            if not stack:
+                raise ValueError("Malformed pickle stream: stack underflow on TUPLE1")
+            stack.append((stack.pop(),))
+        elif name == "TUPLE2":
+            if len(stack) < 2:
+                raise ValueError("Malformed pickle stream: stack underflow on TUPLE2")
+            b = stack.pop()
+            a = stack.pop()
+            stack.append((a, b))
+        elif name == "TUPLE3":
+            if len(stack) < 3:
+                raise ValueError("Malformed pickle stream: stack underflow on TUPLE3")
+            c = stack.pop()
+            b = stack.pop()
+            a = stack.pop()
+            stack.append((a, b, c))
+        elif name == "TUPLE":
+            stack.append(tuple(_pop_to_mark(stack)))
+        elif name == "LIST":
+            stack.append(_pop_to_mark(stack))
+        elif name == "DICT":
+            items = _pop_to_mark(stack)
+            if len(items) % 2 != 0:
+                raise ValueError("Malformed pickle stream: odd key/value count for DICT")
+            out_dict: dict[object, object] = {}
+            for i in range(0, len(items), 2):
+                out_dict[items[i]] = items[i + 1]
+            stack.append(out_dict)
+        elif name == "APPEND":
+            if len(stack) < 2 or not isinstance(stack[-2], list):
+                raise ValueError("Malformed pickle stream: invalid APPEND target")
+            val = stack.pop()
+            target_list = stack[-1]
+            if isinstance(target_list, list):
+                target_list.append(val)
+        elif name == "APPENDS":
+            items = _pop_to_mark(stack)
+            if not stack or not isinstance(stack[-1], list):
+                raise ValueError("Malformed pickle stream: invalid APPENDS target")
+            stack[-1].extend(items)
+        elif name == "SETITEM":
+            if len(stack) < 3 or not isinstance(stack[-3], dict):
+                raise ValueError("Malformed pickle stream: invalid SETITEM target")
+            val = stack.pop()
+            key = stack.pop()
+            target_dict = stack[-1]
+            if isinstance(target_dict, dict):
+                target_dict[key] = val
+        elif name == "SETITEMS":
+            items = _pop_to_mark(stack)
+            if len(items) % 2 != 0 or not stack or not isinstance(stack[-1], dict):
+                raise ValueError("Malformed pickle stream: invalid SETITEMS target")
+            target_dict = stack[-1]
+            for i in range(0, len(items), 2):
+                target_dict[items[i]] = items[i + 1]
+        elif name == "MEMOIZE":
+            if not stack:
+                raise ValueError("Malformed pickle stream: stack underflow on MEMOIZE")
+            memo[len(memo)] = stack[-1]
+        elif name in ("PUT", "BINPUT", "LONG_BINPUT"):
+            if not stack:
+                raise ValueError(f"Malformed pickle stream: stack underflow on {name}")
+            memo[int(arg)] = stack[-1]
+        elif name in ("GET", "BINGET", "LONG_BINGET"):
+            idx = int(arg)
+            if idx not in memo:
+                raise ValueError(f"Malformed pickle stream: missing memo index {idx}")
+            stack.append(memo[idx])
+        elif name == "POP":
+            if not stack:
+                raise ValueError("Malformed pickle stream: stack underflow on POP")
+            stack.pop()
+        elif name == "POP_MARK":
+            _pop_to_mark(stack)
+        elif name == "DUP":
+            if not stack:
+                raise ValueError("Malformed pickle stream: stack underflow on DUP")
+            stack.append(stack[-1])
+        else:
+            raise ValueError(f"Disallowed pickle opcode: {name}")
+
+    if not stopped or len(stack) != 1:
+        raise ValueError(f"Malformed pickle stream: stopped={stopped}, stack_size={len(stack)}")
+    return stack[0]
+
+
 def _decode_lcb_private_tests(raw: str | list[dict[str, Any]]) -> list[dict[str, Any]]:
     if isinstance(raw, list):
         return raw
@@ -472,7 +640,9 @@ def _decode_lcb_private_tests(raw: str | list[dict[str, Any]]) -> list[dict[str,
             return parsed
     except (json.JSONDecodeError, TypeError):
         pass
-    decoded = pickle.loads(zlib.decompress(base64.b64decode(raw)))
+    decoded = _safe_decode_pickled_json(zlib.decompress(base64.b64decode(raw)))
+    if isinstance(decoded, bytes):
+        decoded = decoded.decode("utf-8")
     if isinstance(decoded, str):
         decoded = json.loads(decoded)
     if not isinstance(decoded, list):
@@ -2425,6 +2595,7 @@ def load_aa_tasks(
     profile: str = "quick",
     cache: Path = CACHE_ROOT,
     manifest_path: Path | None = None,
+    manifest_version: str | None = None,
     include_unavailable: bool = False,
 ) -> tuple[list[TaskSpec], list[dict[str, Any]]]:
     """Load Artificial Analysis Public Track tasks for `quick` (manifest) or `full` profile.
@@ -2437,8 +2608,12 @@ def load_aa_tasks(
     aa_dir = _aa_root(cache)
     manifest: dict[str, Any] | None = None
     if profile == "quick":
-        mpath = manifest_path or DEFAULT_QUICK_MANIFEST
-        manifest = json.loads(mpath.read_text(encoding="utf-8"))
+        if manifest_path is not None:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        elif manifest_version is not None:
+            manifest = dict(load_aa_quick_manifest(manifest_version))
+        else:
+            manifest = json.loads(DEFAULT_QUICK_MANIFEST.read_text(encoding="utf-8"))
 
     tasks: list[TaskSpec] = []
     skipped: list[dict[str, Any]] = []

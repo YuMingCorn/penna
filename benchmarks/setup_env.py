@@ -32,6 +32,10 @@ from benchmarks.bench_config import (  # noqa: E402
     load_effective_config,
     save_config_file,
 )
+from benchmarks.core.ephemeral_env import (  # noqa: E402
+    clean_ephemeral_tools,
+    format_dependency_catalog,
+)
 from benchmarks.runners import probe_endpoint as _probe_runner_endpoint  # noqa: E402
 
 CACHE_ROOT = BENCH_ROOT / ".cache"
@@ -141,6 +145,12 @@ def install_mcode(*, non_fatal_if_no_npm: bool = False) -> bool:
 
 def run_fetch(*, track: str, with_scicode_h5: bool, full_workspace: bool = False) -> bool:
     """Invoke benchmarks/fetch_datasets.py for the requested dataset track."""
+    if track == "security":
+        print(
+            "[setup] security track uses built-in offline AgentDojo + IPI suites; no download required.",
+            flush=True,
+        )
+        return True
     if not FETCH_SCRIPT.is_file():
         print(f"[error] fetch script not found: {FETCH_SCRIPT}", file=sys.stderr)
         return False
@@ -302,6 +312,9 @@ def _check_datasets(
     items: list[CheckItem] = []
     require_aa = track in ("all", "aa")
     require_ws = track in ("all", "workspace")
+    require_harness = track in ("all", "harness")
+    require_open = track in ("all", "open")
+    require_security = track in ("all", "security")
 
     lcb_file = cache / "aa" / "livecodebench" / "test6.jsonl"
     items.append(
@@ -488,6 +501,83 @@ def _check_datasets(
         )
     )
 
+    locomo_file = cache / "locomo" / "locomo10.json"
+    items.append(
+        CheckItem(
+            name="data:harness/locomo",
+            ok=_nonempty_file(locomo_file),
+            detail=_fmt_mb(locomo_file.stat().st_size) if _nonempty_file(locomo_file) else "missing",
+            required=require_harness,
+            fix_hint="uv run python benchmarks/setup_env.py --fetch harness",
+        )
+    )
+
+    longmem_file = cache / "longmemeval" / "longmemeval_s_cleaned.json"
+    items.append(
+        CheckItem(
+            name="data:harness/longmemeval",
+            ok=_nonempty_file(longmem_file),
+            detail=_fmt_mb(longmem_file.stat().st_size) if _nonempty_file(longmem_file) else "optional",
+            required=False,
+            fix_hint="uv run python benchmarks/fetch_datasets.py --datasets longmemeval",
+        )
+    )
+
+    bfcl_v4_mem = cache / "bfcl_v4" / "BFCL_v4_memory.json"
+    bfcl_v4_irr = cache / "bfcl_v4" / "BFCL_v4_irrelevance.json"
+    bfcl_v4_ok = _nonempty_file(bfcl_v4_mem) and _nonempty_file(bfcl_v4_irr)
+    items.append(
+        CheckItem(
+            name="data:open/bfcl_v4",
+            ok=bfcl_v4_ok,
+            detail="memory + irrelevance present" if bfcl_v4_ok else "missing",
+            required=require_open,
+            fix_hint="uv run python benchmarks/setup_env.py --fetch open",
+        )
+    )
+
+    tau_retail = cache / "tau_bench" / "retail" / "tasks_test.py"
+    items.append(
+        CheckItem(
+            name="data:open/tau_bench",
+            ok=_nonempty_file(tau_retail),
+            detail="retail domain present" if _nonempty_file(tau_retail) else "missing",
+            required=require_open,
+            fix_hint="uv run python benchmarks/setup_env.py --fetch open",
+        )
+    )
+
+    canitedit_file = cache / "canitedit" / "canitedit.jsonl"
+    items.append(
+        CheckItem(
+            name="data:open/canitedit",
+            ok=_nonempty_file(canitedit_file),
+            detail=_fmt_mb(canitedit_file.stat().st_size) if _nonempty_file(canitedit_file) else "optional",
+            required=False,
+            fix_hint="uv run python benchmarks/fetch_datasets.py --datasets canitedit",
+        )
+    )
+
+    refactor_file = cache / "refactorbench" / "refactorbench.jsonl"
+    items.append(
+        CheckItem(
+            name="data:open/refactorbench",
+            ok=_nonempty_file(refactor_file),
+            detail=_fmt_mb(refactor_file.stat().st_size) if _nonempty_file(refactor_file) else "optional",
+            required=False,
+            fix_hint="uv run python benchmarks/fetch_datasets.py --datasets refactorbench",
+        )
+    )
+
+    items.append(
+        CheckItem(
+            name="data:security/builtin",
+            ok=True,
+            detail="built-in offline AgentDojo + IPI canary suite (zero downloads)",
+            required=require_security,
+        )
+    )
+
     return items
 
 
@@ -585,7 +675,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--fetch",
-        choices=("none", "all", "aa", "workspace"),
+        choices=("none", "all", "aa", "workspace", "harness", "open", "security"),
         default="none",
         help="Download benchmark datasets via benchmarks/fetch_datasets.py (default: none).",
     )
@@ -606,9 +696,29 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--track",
-        choices=("all", "aa", "workspace"),
+        choices=("all", "aa", "workspace", "harness", "open", "security"),
         default=None,
         help="Limit dataset readiness requirements during --check (defaults to fetched track or 'all').",
+    )
+    parser.add_argument(
+        "--show-deps",
+        action="store_true",
+        help="Print the 3-tier zero-pollution ephemeral dependency catalog and exit.",
+    )
+    parser.add_argument(
+        "--clean-tools",
+        action="store_true",
+        help="Remove disposable benchmark peer tools under benchmarks/.tools/ and exit.",
+    )
+    parser.add_argument(
+        "--clean-all",
+        action="store_true",
+        help="Remove disposable benchmark .tools/, .cache/, and harbor/jobs/ directories and exit.",
+    )
+    parser.add_argument(
+        "--bench-root",
+        default="",
+        help="Optional benchmark root override for --clean-tools / --clean-all (defaults to benchmarks/).",
     )
     parser.add_argument(
         "--config",
@@ -780,6 +890,25 @@ def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
     config_updates = _collect_config_updates(args)
 
+    if args.show_deps:
+        print(format_dependency_catalog())
+
+    if args.clean_tools or args.clean_all:
+        target_root = Path(args.bench_root) if args.bench_root else BENCH_ROOT
+        report = clean_ephemeral_tools(
+            target_root,
+            include_cache=bool(args.clean_all),
+            include_jobs=bool(args.clean_all),
+        )
+        freed_mb = report.freed_bytes / (1024 * 1024)
+        if report.removed_paths:
+            print(
+                f"[clean] Removed {len(report.removed_paths)} path(s) "
+                f"({freed_mb:.2f} MB freed): {', '.join(report.removed_paths)}"
+            )
+        else:
+            print(f"[clean] Nothing to remove under {target_root}")
+
     if args.reset_config:
         path, removed = clear_config_file(config_path=args.config or None)
         if removed:
@@ -837,6 +966,9 @@ def main(argv: list[str] | None = None) -> int:
         or args.save_config
         or args.show_config
         or args.reset_config
+        or args.show_deps
+        or args.clean_tools
+        or args.clean_all
     )
     do_check = args.check or args.all or not any_action
 

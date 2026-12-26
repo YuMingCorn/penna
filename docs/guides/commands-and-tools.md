@@ -1,5 +1,7 @@
 # Commands, shortcuts, and tools
 
+[繁體中文](commands-and-tools.zh-TW.md)
+
 This reference lists all 44 registered slash commands, interactive TUI shortcuts, and built-in, deferred, and optional tools in Penna.
 
 ## Slash commands
@@ -76,7 +78,8 @@ Type `/help` inside an interactive session to print the command list. Typing `/`
 
 - **Local shell escape (`!cmd`)**: Prefix a prompt with `!` to run a shell command directly in the active local workspace or remote SSH target. Local shell escapes bypass `plan` mode, redact detected secrets, and inject bounded output into the next conversation turn.
 - **File path completion (`@path`)**: Type `@` to open the inline completion menu for workspace file paths.
-- **Turn queue**: Submit follow-up input while a turn is running. Penna holds it in an ordered queue and delivers it at the next turn boundary without aborting active work.
+- **Multimodal attachments (`/attach`, drag-and-drop, clipboard paste).** Run `/attach <path> [prompt]`, drop files onto the fullscreen composer, or press `Ctrl+V` or `Alt+V` to paste clipboard images and file paths into the next turn.
+- **Turn queue.** Submit follow-up input while a turn is running. Penna holds it in an ordered queue and delivers it at the next turn boundary without aborting active work.
 - **Multiline input**: Press `Alt+Enter` or `Ctrl+J` in any terminal. `Shift+Enter` also inserts a newline when the terminal supports the kitty keyboard protocol.
 
 ### Key bindings
@@ -118,13 +121,14 @@ Tools marked **Deferred** keep their full schemas out of the initial system prom
 
 | Tool | Deferred | Purpose |
 |---|---|---|
-| `Read` | No | Reads text files, line ranges, documents, and images (magic-byte detected base64 attachments). |
+| `Read` | No | Reads text files, line ranges, Office and PDF documents, Jupyter notebooks, and images (magic-byte detected base64 attachments). |
 | `Write` | No | Creates, overwrites, or deletes workspace files (and memory topic files inside configured memory directories). |
 | `Edit` | No | Performs exact string replacements with CRLF/LF, trailing-whitespace, quote-folding, and optional reindent tolerance. |
 | `Glob` | No | Finds files by glob pattern sorted newest first, skipping ignored directories and `.env` files. |
 | `Grep` | No | Runs regex content search with `content`, `files_with_matches`, and `count` modes. |
+| `NotebookEdit` | Yes | Performs cell-level replace, insert, and delete edits on Jupyter (`.ipynb`) notebooks locally and over SSH. |
 | `Bash` | No | Executes shell commands inside the active OS sandbox (or over the SSH remote pipe when `--ssh` is set). |
-| `BashOutput` | No | Reads output from a detached background shell job. |
+| `BashOutput` | Yes | Reads output from a detached background shell job. |
 | `Monitor` | No | Streams new stdout lines from a command or background shell job into the active turn. |
 | `KillShell` | No | Terminates a running background shell job. |
 | `WebFetch` | No | Fetches HTTP or HTTPS content with byte limits (`WEB_FETCH_MAX_BYTES`). |
@@ -168,6 +172,12 @@ Override keys across providers use `PENNA_SEARCH_PROVIDER`, `PENNA_SEARCH_BASE_U
 | `TaskUpdate` | `attach_tasks()` | Updates task status, ownership, result, or dependencies. |
 | `TaskList` | `attach_tasks()` | Lists all tasks in the current session. |
 | `TaskGet` | `attach_tasks()` | Reads full details for a single task ID. |
+| `EnterPlanMode` | `attach_plan_mode()` | Switches the session into read-only `plan` mode to draft a plan before mutating files. |
+| `ExitPlanMode` | `attach_plan_mode()` | Presents the saved plan and requests user approval before leaving `plan` mode. |
 | `MergeWorktree` | `attach_worktrees()` | Merges a completed `agent/task-<id>` branch with `git merge --no-ff` after mandatory user approval. |
+| `EnterWorktree` | `attach_worktrees()` | Creates and switches into an isolated Git worktree branch locally or over a remote SSH target. |
+| `ExitWorktree` | `attach_worktrees()` | Exits the active isolated Git worktree and returns to the primary workspace, keeping or removing the branch. |
 | `Browser` | `attach_browser()` | Optional Playwright browser automation tool. Requires `pip install "penna[browser]"` and `playwright install chromium` (omitted from standalone bundles). |
+| `ListMcpResources` | `MCPManager` | Deferred tool listing readable resources exposed by connected MCP servers. |
+| `ReadMcpResource` | `MCPManager` | Deferred tool reading a single MCP resource URI from a connected server. |
 | `mcp__<server>__<tool>` | `MCPManager` | Dynamically registered deferred tools from configured MCP servers. |

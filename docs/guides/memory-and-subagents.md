@@ -1,5 +1,7 @@
 # Memory, subagents, and worktrees
 
+[繁體中文](memory-and-subagents.zh-TW.md)
+
 This guide explains Penna's repository-scoped memory store, foreground and background subagents, named agent definitions, task DAG tools, and Git worktree isolation.
 
 ## Persistent memory store
@@ -103,6 +105,7 @@ Toggle the inline task checklist above the composer with `Ctrl+T`. Run `/tasks` 
 Tasks and subagents can run in isolated Git worktrees on branches named `agent/task-<worktree_id>` so concurrent edits never collide in the main directory.
 
 - Run `/worktrees` to list active worktrees.
+- Call `EnterWorktree` and `ExitWorktree` to switch the lead session into or out of an isolated worktree (locally or over SSH).
 - Call `MergeWorktree` with a `worktree_id` (or `taskId`) to merge a completed branch with `git merge --no-ff`. Every merge requires explicit user approval. On conflict, Penna runs `git merge --abort`, leaves the main workspace untouched, and marks any linked task `needs_attention`.
 
 ### History inspector (`/jobs`)

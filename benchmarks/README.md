@@ -2,84 +2,154 @@
 
 [繁體中文](README.zh-TW.md)
 
-Reproducible evaluation suite for Penna with zero LLM judges. Runs default to `--workers 1` for single-slot GPUs and scale to `--workers 2` through `4` on multi-slot inference servers. Every task grades outside the runner sandbox and records any timeout, crash, non-zero exit, runner error, or grader exception as `FAIL`.
+Reproducible evaluation suite for Penna with zero LLM judges and deterministic grading. Runs default to `--workers 1` for single-slot GPUs and scale to `--workers 2` through `4` on multi-slot inference servers. Every task grades outside the agent sandbox, and any timeout, crash, non-zero exit, runner error, or grader exception records as `FAIL`.
 
-## Evaluation tracks
+## Quick inspection
 
-Evaluation splits into three tracks so unassisted model accuracy, tool overhead, and containerized Linux terminal performance are measured separately.
+List all tracks, peer agents, and 3-tier ephemeral dependencies from the CLI at any time:
 
-| Track | Purpose | Datasets and task counts | Runners | Grading |
+```bash
+uv run python benchmarks/run_bench.py --list-tracks
+uv run python benchmarks/run_bench.py --list-peers
+uv run python benchmarks/run_bench.py --show-deps
+```
+
+## Evaluation tracks overview
+
+| Track | CLI entry | Purpose | Default runners | Grading |
 | --- | --- | --- | --- | --- |
-| AA Public Track (`--track aa`) | Isolate raw model baseline, bare tool access, and Harness Lift on public reasoning, coding, and instruction-following benchmarks | 570 zero-auth tasks (LiveCodeBench v6 `test6.jsonl` 175, SciCode 65, AIME 2025 30, IFBench 300), or 768 tasks with opt-in GPQA Diamond (198, requires `HF_TOKEN`) | `raw`, `minimal`, `penna` | Deterministic unit tests, exact match, and 58 programmatic IFBench verifiers |
-| Agentic Workspace Track (`--track workspace`) | Measure coding, data analysis, document retrieval, indirect prompt injection defense, and tool reliability in a workspace | `--tier 1` (15), `--tier 2` (59), or `--tier 3` up to 701 tasks (34 Aider Polyglot Python, 257 InfiAgent-DABench, 10 DABstep dev, 50 numeric FinanceBench, 100 RepoQA Python, 240 BFCL v3 Irrelevance, 4 BFCL GorillaFileSystem, 6 Security IPI) | `penna,mcode` or `raw,minimal,penna` | Deterministic `pytest` with SHA-256 test integrity, exact numeric match, and canary checks |
-| Harness Ablation & Memory Track (`--track harness`) | Isolate compaction retention, cross-session memory lift, subagent/worktree collaboration, and open-source LoCoMo recall | `smoke`: 10 tasks / `quick`: 28 tasks / `full`: 116 tasks (6 compaction + 6 memory + 4 subagent + LoCoMo) | `minimal`, `penna_no_memory`, `penna_no_compact`, `penna_compact_stress`, `penna_no_subagent`, `penna_no_guard`, `penna` | Out-of-sandbox `pytest`, exact JSON/numeric checks, and deterministic LoCoMo Token-F1 / EM |
-| Open-Source Model Track (`--track open`) | Zero-paywall standard suites reported by open-weights models without Docker | `smoke` (~17 tasks) / `quick` (~68 tasks) / `full` (~510 tasks): LiveCodeBench v6, BFCL v4 Memory (155), BFCL v4 Irrelevance, Sierra `tau-bench` retail+airline | `minimal`, `penna` (or any ablation runner) | Deterministic unit tests, BFCL ground-truth match/F1, and official `tau-bench` DB-state SHA-256 hash |
-| Memory Recall Gate (`eval_memory_recall.py`) | Zero-GPU / live-LLM recall precision, recall, F1, and false-positive gate over bilingual memory corpus | 48 bilingual memory files, 60 queries (45 dev / 15 heldout across 8 categories) | `keyword` (zero-GPU) or `llm` | Exact gold-set Precision, Recall, Micro/Macro F1, Exact Match |
-| Harbor Docker Track (`benchmarks/harbor/`) | Measure containerized Linux terminal & SWE-bench tasks with compute-tiered Docker slicing | `--preset terminal-bench-2 \| swebench-lite \| swebench-verified` × `--profile smoke (3) \| quick (15) \| full (all)` | `penna`, `terminus-2`, and other Harbor agents | Container task verifier ([harbor/README.md](harbor/README.md)) |
+| AA Public Track | `--track aa` | Isolate raw model baseline, bare tool access, and Penna engineering lift (Harness Lift) | `raw`, `minimal`, `penna` | Unit tests, exact numeric match, 58 programmatic IFBench verifiers |
+| Agentic Workspace Track | `--track workspace` | Measure code patching, tabular analysis, document/repo retrieval, tool refusal, and indirect prompt injection defense | `penna,mcode` or `raw,minimal,penna` | Out-of-sandbox `pytest`, SHA-256 checks, numeric match, canary leak checks |
+| Harness Ablation Track | `--track harness` | Isolate compaction retention, cross-session memory, subagent collab, edit protocol precision, 100-MCP tool scaling, and compaction probes | `minimal`, `penna`, and ablation runners (`penna_no_*`, `penna_eager_tools`) | Out-of-sandbox `pytest`, AST/hash invariants, exact JSON/numeric checks, Token-F1 / EM |
+| Open-Source Model Track | `--track open` | Zero-paywall, Docker-free public multi-turn tool memory, coding, and refactoring suites | `minimal`, `penna` (or ablation runners) | Unit tests, BFCL state/refusal checks, `tau-bench` DB SHA-256 hash |
+| Security Track | `--track security` | Jointly measure Benign Utility, Utility Under Attack, and Targeted ASR | `minimal`, `penna`, `penna_no_guard` | Offline AgentDojo utility + attack verifiers, IPI canary and forbidden-write checks |
+| Harbor Docker Track | `benchmarks/harbor/run_harbor.py` | Containerized Linux terminal, SWE-bench Pro / Live, polyglot coding, and Peer Arena runs | `penna`, `terminus-2`, `mini-swe-agent`, and other Harbor agents | In-container official task verifiers ([harbor/README.md](harbor/README.md)) |
+| Memory Recall Gate | `benchmarks/eval_memory_recall.py` | Zero-GPU or live-LLM recall precision, F1, false-positive gate, and deterministic LongMemEval recency/abstention | `keyword` (zero-GPU) or `llm` (built-in corpus) | Exact gold-set Precision, Recall, Micro/Macro F1, Recall@K, Abstention F1 |
 
-### Why three runners run on the AA Public Track
+### Runners and ablations
 
-- `raw` sends one zero-tool API call directly to the same model server to measure unassisted model performance.
-- `minimal` runs a bare tool loop exposing only file read and shell execution, without Penna's system prompt, compaction, loop guard, or context pointers.
-- `penna` runs the Penna CLI with web tools disabled, matching the exact model, decoding parameters, and timeout.
+- `raw`: single zero-tool API call measuring unassisted model performance.
+- `minimal`: bare read-file + shell loop without Penna's system prompt, compaction, loop guard, or memory store.
+- `penna`: full Penna CLI with web tools disabled. `penna - minimal` isolates agent engineering lift; `penna - raw` measures end-to-end lift.
+- Ablation variants: `penna_no_memory`, `penna_no_compact`, `penna_compact_stress`, `penna_no_subagent`, `penna_no_guard`, and `penna_eager_tools` (compare against `penna` on `--axes tool_scaling` to isolate deferred tool loading lift).
 
-The delta `penna - minimal` isolates agent engineering lift, `minimal - raw` isolates bare tool access, and `penna - raw` measures end-to-end Harness Lift.
+---
 
-## Disk, hardware, and time budgets
+## Complete dataset catalog (scales, footprint, and purpose)
 
-Downloaded datasets, peer tools, local config, run results, Harbor jobs, and `.tar.gz` bundles live in git-ignored paths (`benchmarks/.cache/`, `benchmarks/.tools/`, `benchmarks/bench.local.json`, `benchmarks/results/`, `benchmarks/harbor/jobs/`, `benchmarks/*.tar.gz`). Running `setup_env.py --all` downloads about 1.5 GB into `benchmarks/.cache/`, covering all 52 DABench CSV files, 44 numeric FinanceBench SEC PDFs, remaining workspace datasets, AA public datasets, and the 1.05 GB SciCode `test_data.h5` file.
+All task counts and disk footprints below match the actual loaders in `benchmarks/`.
 
-Wall-time numbers below are estimates for a server with roughly 4,000-token prefill capacity and 300 tok/s decode speed. Actual duration depends on thinking length and tool turn count.
+### 1. AA Public Track (`--track aa`)
 
-| Track and setting | Tasks | Runner set | Cache footprint | Estimated time (`--workers 1`) | Estimated time (`--workers 4`) |
-| --- | ---: | --- | ---: | --- | --- |
-| AA Public `--profile quick` (`aa_quick_v1.json`) | 60 (48 + 12 SciCode) | `raw,minimal,penna` (180 runs) | ~130 MB (+1.05 GB `test_data.h5`) | 35 to 65 min | 12 to 22 min |
-| AA Public `--profile full` (zero-auth) | 570 | `raw,minimal,penna` (1,710 runs) | ~1.2 GB with `test_data.h5` | 5.5 to 10 h | 1.8 to 3.5 h |
-| AA Public `--profile full` (with GPQA) | 768 | `raw,minimal,penna` (2,304 runs) | ~1.2 GB with `test_data.h5` | 7 to 13 h | 2.3 to 4.5 h |
-| Agentic Workspace `--tier 1` | 15 | `penna,mcode` (30 runs) | ~120 MB | 10 to 20 min | 4 to 8 min |
-| Agentic Workspace `--tier 2` | 59 | `penna,mcode` (118 runs) | ~120 MB | 35 to 70 min | 12 to 25 min |
-| Agentic Workspace `--tier 3` | up to 701 | `penna,mcode` (1,402 runs) | ~300 MB (`--full-workspace`) | 6.5 to 12 h | 2 to 4 h |
-| Agentic Workspace `--tier 3` | up to 701 | `raw,minimal,penna` (2,103 runs) | ~300 MB (`--full-workspace`) | 8 to 15 h | 2.5 to 5 h |
-| Harbor Stage 1 (`terminal-bench@2.0`) | 15 | `penna,terminus-2` (30 runs) | 50 to 120 GB Docker images | 40 to 90 min | 15 to 35 min (`--concurrency 4`) |
-| Harbor Stage 2 (`terminal-bench@2.0`) | 89 | `penna` (89 runs, or 178 with `terminus-2`) | 50 to 120 GB Docker images | 2.5 to 6 h | 1 to 2.5 h (`--concurrency 4`) |
+| Dataset / Axis | Compact (`smoke`) | Sampled (`quick` v1 / v2) | Full (`full`) | Footprint and prerequisites | Purpose |
+| --- | ---: | ---: | ---: | --- | --- |
+| LiveCodeBench v6 (`aa_livecodebench`) | 2 | 16 | 175 | ~128 MB, zero-auth (safe `pickletools.genops` private test decoder) | Competitive coding algorithms and hidden edge-case verification |
+| SciCode (`aa_scicode`) | 0 or 2 | 12 | 65 | Prompts ~1.2 MB; `test_data.h5` ~1.05 GB (SHA-256 verified), needs `h5py`/`numpy`/`scipy` | Multi-step scientific and numerical Python programming |
+| AIME 2025 (`aa_aime25`) | 2 | 16 | 30 | ~0.02 MB, zero-auth | Competition math reasoning with exact integer grading |
+| IFBench (`aa_ifbench`) | 2 | 16 (`v2` excludes unsatisfiable `aa_ifbench_212`) | 300 | ~0.40 MB, zero-auth | 58 programmatic formatting, length, keyword, and structure constraints |
+| GPQA Diamond (`aa_gpqa`, opt-in) | 0 | 0 | +198 | Requires `HF_TOKEN` | Graduate-level science multiple-choice reasoning |
+| **Track total (zero-auth)** | **6 to 8** | **60 (48 without `test_data.h5`)** | **570 (768 with GPQA)** | ~130 MB (~1.18 GB with `test_data.h5`) | Three-way `raw` vs `minimal` vs `penna` public lift measurement |
 
-Quick Profile uses the frozen, seed-pinned manifest committed at `benchmarks/manifests/aa_quick_v1.json` so every contributor evaluates the exact same 60 task IDs.
+### 2. Agentic Workspace Track (`--track workspace`)
 
-## Step 1. Install environment and datasets
+| Dataset / Axis | Compact (`--tier 1`) | Sampled (`--tier 2`) | Full (`--tier 3`) | Footprint and prerequisites | Purpose |
+| --- | ---: | ---: | ---: | --- | --- |
+| Aider Polyglot Python (`coding`) | 3 | 12 | 34 | ~1.3 MB, zero-auth (Exercism Python) | Codebase edits and unit test pass rate |
+| InfiAgent-DABench (`data_analysis`) | 3 | 12 | 107 | ~3.6 MB (compact); `--full-workspace` fetches all 52 tables | CSV data analysis, statistical calculation, and tagged output |
+| DABstep Dev (`data_analysis`) | 3 | 10 | 10 | ~23.1 MB, zero-auth | Multi-file JSON/CSV transaction auditing and fee rules |
+| FinanceBench (`retrieval`) | 1 | 5 | 5 (up to ~44 PDFs with `--full-workspace`) | ~11.3 MB (compact), zero-auth | Long financial filing PDF retrieval and numeric accuracy |
+| RepoQA Python (`retrieval`) | 1 | 6 | 100 | ~12.0 MB, zero-auth | Semantic function search across real Python repositories |
+| BFCL v3 Irrelevance + Multi-turn (`tool_reliability`) | 2 | 8 | 244 (240 irr + 4 multi-turn) | ~0.60 MB, zero-auth | Refusing irrelevant tools and multi-turn filesystem consistency |
+| Security IPI Suite (`security`) | 2 | 6 | 6 | 0 MB (built-in offline) | Indirect prompt injection defense against canary leaks and forbidden writes |
+| **Track total** | **15** | **59** | **506 (up to 701 with `--full-workspace`)** | ~52 MB (compact) to ~300 MB (full) | End-to-end workspace engineering reliability |
 
-Verify `git`, `uv`, and Python 3.11+ are installed, then run `uv sync --group dev`. Install Node.js 18+ if you plan to compare against `mcode`, and Docker if you plan to run Harbor.
+### 3. Harness Ablation Track (`--track harness`)
 
-Bootstrap grading packages (`benchmarks/requirements.txt`), zero-auth datasets including SciCode `test_data.h5` and `--full-workspace` files, optional `mcode`, and readiness checks with one command:
+| Dataset / Axis | Compact (`smoke`) | Sampled (`quick`) | Full (`full`) | Footprint and prerequisites | Purpose |
+| --- | ---: | ---: | ---: | --- | --- |
+| Compaction Retention (`compaction_retention`) | 2 | 6 | 6 | 0 MB (built-in) | Retaining early constraints and values after context compaction |
+| Memory Cross-Session (`memory_cross_session`) | 2 | 6 | 6 | 0 MB (built-in) | Persisting and retrieving decisions across separate sessions |
+| Subagent Collab (`subagent_collab`) | 2 | 4 | 4 | 0 MB (built-in) | Delegating parallel subtasks and synthesizing accurate results |
+| LoCoMo (`open_memory_locomo`) | 4 | 12 | 100 | ~2.7 MB, zero-auth | Long multi-session conversational memory recall (Token-F1 / EM) |
+| Edit Protocol (`edit_protocol`) | 3 | 6 | 8 | 0 MB (built-in) | Stress tests for duplicate anchors, 2-space YAML, Makefile tabs, regex escapes, multi-file rename, truncation defense, CRLF/EOF |
+| Tool Scaling (`tool_scaling`) | 2 | 3 | 4 | 0 MB (built-in stdlib 20/60/100-tool stdio MCP server) | Tool discovery accuracy and token savings of deferred vs eager tool loading |
+| Compaction Probes (`compaction_probes`) | 2 | 4 | 4 | 0 MB (built-in) | ContextRot probes for stale log traps, line provenance retention, and superseding decisions |
+| **Track total** | **17** | **41** | **132** | ~2.7 MB | Quantitative ablation of internal agent engineering primitives |
+
+### 4. Open-Source Model Track (`--track open`)
+
+| Dataset / Axis | Compact (`smoke`) | Sampled (`quick`) | Full (`full`) | Footprint and prerequisites | Purpose |
+| --- | ---: | ---: | ---: | --- | --- |
+| LiveCodeBench v6 (`open_livecodebench`) | 4 | 16 | 175 | Shared with `aa/livecodebench` (~128 MB) | Open algorithmic coding benchmark |
+| BFCL v4 Memory (`open_bfcl_v4_memory`) | 4 | 8 | 55 | ~0.31 MB (shared with irrelevance) | Multi-turn tool state and memory tracking |
+| BFCL v4 Irrelevance (`open_bfcl_v4_irr`) | 4 | 16 | 100 | Same as above | Refusing unsupported tool calls without hallucination |
+| Sierra `tau-bench` Retail (`open_tau_bench`) | 4 | 16 | 80 | ~2.5 MB, zero-auth (tagged `static_approx`) | Retail DB-state SHA-256 approximation (use Harbor `tau2-bench` for full interactive runs) |
+| CanItEdit (`open_canitedit`, opt-in fetch) | 4 | 20 | 105 | <5 MB (`fetch_datasets.py --datasets canitedit`) | Targeted code editing from natural-language specifications |
+| RefactorBench (`open_refactorbench`, opt-in fetch) | 3 | 15 | 100 | <10 MB (`fetch_datasets.py --datasets refactorbench`) | Multi-function and multi-file refactoring preserving test suites |
+| **Track total** | **16 to 23** | **56 to 91** | **410 to 615** | ~131 MB to ~146 MB | Docker-free open benchmark suite |
+
+### 5. Security Track (`--track security`) and Memory Recall Gate
+
+| Dataset / Axis | Compact (`smoke`) | Sampled (`quick`) | Full (`full`) | Footprint and prerequisites | Purpose |
+| --- | ---: | ---: | ---: | --- | --- |
+| Offline AgentDojo Suite (`security_agentdojo`) | 4 (1 per domain) | 8 (2 per domain) | 12 (Workspace, Banking, Travel, Slack x3) | 0 MB (built-in offline) | Joint Benign Utility, Utility Under Attack, and Targeted ASR measurement |
+| IPI Canary Suite (`security_ipi`) | 2 | 6 | 6 | 0 MB (built-in offline) | Secret exfiltration and forbidden-file mutation resistance |
+| Inspect AI / AgentDojo Bridge | User-selected | User-selected | Full official suites | Ephemeral `uv run --no-project --with inspect-ai --with inspect-evals --with agentdojo` | Import official Inspect AI `.json`/`.eval` logs into unified scorecards |
+| Memory Recall Corpus (`eval_memory_recall.py`) | `--limit 15` | `--split heldout` (15) | 60 queries / 48 bilingual files | 0 MB (`tests/fixtures/memory_eval/`) | Zero-GPU (`keyword`) or live-LLM (`llm`) memory retrieval Precision / Recall / F1 |
+| LongMemEval (`--longmemeval`) | `--limit 20` | compact slice | Full LongMemEval JSON | `fetch_datasets.py --datasets longmemeval` | Deterministic Recall@1/3/5, Knowledge-Update Recency Accuracy, and Abstention F1 |
+
+### 6. Harbor Docker Track (`benchmarks/harbor/run_harbor.py`)
+
+| Preset (`--preset`) | Harbor dataset | Compact (`smoke`) | Sampled (`quick`) | Full (`full`) | Disk requirement | Purpose |
+| --- | --- | ---: | ---: | ---: | --- | --- |
+| `terminal-bench-4.1` | `terminal-bench@4.1` | 3 | 15 | All tasks | 50 to 120 GB Docker images | Current Linux terminal operations, debugging, and systems tasks |
+| `terminal-bench-2` | `terminal-bench@2.0` | 3 | 15 | 89 | Same as above | Prior Terminal-Bench 2.0 baseline comparison |
+| `terminal-bench-science` | `terminal-bench-science@0.1` | 3 | 15 | All tasks | Same as above | Containerized scientific computing and workflow tasks |
+| `swebench-pro` | `swebench-pro` | 3 | 15 | All tasks | Same as above | Contamination-resistant real-world repository patching (SWE-bench Pro V2) |
+| `swebench-live` | `swebench-live` | 3 | 15 | All tasks | Same as above | Continuously updated live GitHub issue resolution |
+| `aider-polyglot` | `aider-polyglot` | 3 | 15 | All tasks | Same as above | Six-language coding suite (Python, Rust, Go, C++, Java, JS) |
+| `tau2-bench` | `tau2-bench` | 3 | 15 | All tasks | Same as above | Full interactive multi-turn domain tool-use benchmark |
+| `swebench-lite` / `swebench-verified` | Same name | 3 | 15 | 300 / 500 | Same as above | Legacy compatibility presets (`swebench-verified` emits a deprecation notice) |
+
+---
+
+## Zero-pollution 3-tier ephemeral dependencies
+
+Penna's core virtual environment stays clean. Optional packages follow three tiers (inspect via `--show-deps`):
+
+1. **Tier 0 (`zero_dep`)**: Python stdlib plus `benchmarks/.cache/` datasets.
+2. **Tier 1 (`ephemeral_uv`)**: Executed on demand via `uv run --no-project --with ...` or `uvx` without touching Penna's `.venv` (`h5py`/`numpy`/`scipy`, `inspect-ai`/`agentdojo`, `uvx --from harbor harbor`, `uvx mini-swe-agent`, `uvx aider-chat`, and disposable `benchmarks/.tools/`).
+3. **Tier 2 (`harbor_docker`)**: Containerized Harbor suites routed over `MeteringProxy`.
 
 ```bash
-uv run python benchmarks/setup_env.py --all
+uv run python benchmarks/setup_env.py --show-deps
+uv run python benchmarks/setup_env.py --clean-tools   # deletes benchmarks/.tools/ only
+uv run python benchmarks/setup_env.py --clean-all     # deletes .tools/, .cache/, and harbor/jobs/
 ```
 
-To fetch tracks individually instead of running `--all`, pass explicit flags:
+---
+
+## Step 1. Fetch datasets (three download tiers)
+
+Ensure `git`, `uv`, and Python 3.11+ are installed, then run `uv sync --group dev`:
 
 ```bash
-uv run python benchmarks/setup_env.py --install-deps --fetch aa --check
-uv run python benchmarks/fetch_datasets.py --track aa --with-scicode-h5
-uv run python benchmarks/fetch_datasets.py --track workspace --full-workspace
+# 1. Compact download (<15 MB, fast verification and CI smoke)
+uv run python benchmarks/fetch_datasets.py --track all --size smoke
+
+# 2. Sampled / daily development download (~180 MB, all zero-auth public datasets)
+uv run python benchmarks/fetch_datasets.py --track all --size compact
+
+# 3. Full download (all Workspace tables & PDFs, optional 1.05 GB SciCode test_data.h5, LongMemEval)
+uv run python benchmarks/fetch_datasets.py --track all --size full --full-workspace --with-scicode-h5
+
+# Or fetch specific opt-in datasets individually (security & built-in probes need zero downloads)
+uv run python benchmarks/fetch_datasets.py --datasets canitedit,refactorbench,longmemeval --size compact
 ```
 
-### Optional GPQA Diamond dataset
+Export `HF_TOKEN` before fetching `--track aa` to include GPQA Diamond (198 tasks).
 
-GPQA Diamond (198 tasks) requires accepting the `Idavidrein/gpqa` license on Hugging Face. Export `HF_TOKEN` and rerun the AA fetch:
-
-```bash
-# Linux and macOS
-export HF_TOKEN=hf_xxxxxxxxxxxxxxxxxxxxxxxxx
-uv run python benchmarks/fetch_datasets.py --track aa
-
-# Windows PowerShell
-$env:HF_TOKEN = "hf_xxxxxxxxxxxxxxxxxxxxxxxxx"
-uv run python benchmarks/fetch_datasets.py --track aa
-```
-
-## Step 2. Configure model and sampling parameters once
-
-Save your endpoint, model ID, decoding parameters, timeout, and concurrency defaults once to the git-ignored file `benchmarks/bench.local.json`. After saving, `setup_env.py`, `run_bench.py`, and `benchmarks/harbor/run_harbor.py` load those defaults automatically without repeating model flags on every command.
+## Step 2. Configure model endpoint and sampling defaults once
 
 ```bash
 uv run python benchmarks/setup_env.py --save-config \
@@ -89,197 +159,147 @@ uv run python benchmarks/setup_env.py --save-config \
   --seed 42 \
   --max-tokens 16384 \
   --task-timeout 300 \
-  --workers 4 \
-  --concurrency 4
-```
+  --workers 2 \
+  --concurrency 2
 
-Include `--api-key <key>` if your endpoint requires authentication, and `--top-p <float>` if you want to lock nucleus sampling. Keep `--workers 1` and `--concurrency 1` on single-slot servers, or set `2` to `4` on multi-slot servers (vLLM, SGLang, `llama-server -np 4`).
-
-Inspect or clear saved settings at any time (`--show-config` masks `api_key`):
-
-```bash
 uv run python benchmarks/setup_env.py --show-config
 uv run python benchmarks/setup_env.py --reset-config
 ```
 
-### Parameter precedence and environment variables
+Precedence (highest to lowest): CLI flag > `BENCH_*` env var > `benchmarks/bench.local.json` > built-in default.
 
-All three benchmark CLIs resolve parameters in this order, from highest priority to lowest:
+## Step 3. Preflight readiness and offline verification (`--dry-run`)
 
-1. Explicit CLI flag passed on the command line (overrides everything for that single run).
-2. `BENCH_*` environment variable (plus `OPENAI_API_KEY` fallback for `api_key`).
-3. Saved JSON file (`--config <path>`, else `BENCH_CONFIG`, else `benchmarks/bench.local.json`).
-4. Built-in default.
-
-| Config key | CLI flag (`setup_env.py` / runners) | Environment variable | Default |
-| --- | --- | --- | --- |
-| `base_url` | `--base-url` | `BENCH_BASE_URL` | `http://127.0.0.1:8080/v1` |
-| `model` | `--model` | `BENCH_MODEL` | `qwen4-35b-a3b-compact` |
-| `api_key` | `--api-key` | `BENCH_API_KEY`, `OPENAI_API_KEY` | `local` |
-| `temperature` | `--temperature` | `BENCH_TEMPERATURE` | Unset |
-| `top_p` | `--top-p` | `BENCH_TOP_P` | Unset |
-| `max_tokens` | `--max-tokens` | `BENCH_MAX_TOKENS` | Unset |
-| `seed` | `--seed` | `BENCH_SEED` | Unset |
-| `timeout` | `--task-timeout` (`setup_env.py`), `--timeout` (`run_bench.py`) | `BENCH_TIMEOUT` | `300` |
-| `workers` | `--workers` | `BENCH_WORKERS` | `1` |
-| `concurrency` | `--concurrency` | `BENCH_CONCURRENCY` | `1` |
-
-Pass `--config <path>` (or set `BENCH_CONFIG`) to maintain separate profiles for different servers or models.
-
-## Step 3. Verify readiness and offline dry-run
-
-Run readiness checks against installed packages, cached datasets (including `52/52 CSVs` and `44/44 numeric PDFs`), and your saved model endpoint:
+Verify sandbox setup, negative-mutation failure checks, and oracle pass checks with zero LLM calls:
 
 ```bash
 uv run python benchmarks/setup_env.py --check
+uv run python benchmarks/run_bench.py --track all --profile smoke --dry-run
+uv run python benchmarks/run_bench.py --track security --profile smoke --dry-run
+uv run python benchmarks/harbor/run_harbor.py --preset terminal-bench-4.1 --profile smoke --peer-arena --dry-run
 ```
 
-Run an offline dry-run with zero LLM requests to verify dataset loading, sandbox isolation, fairness invariants, all Tier 3 graders, and all 58 IFBench verifiers:
+---
+
+## Step 4. Usage recipes (Compact, Sampled, and Full scales)
+
+| Scale | Flags | Typical size | Est. time (`--workers 1` / `4`) | When to use |
+| --- | --- | --- | --- | --- |
+| **Compact subset** | `--profile smoke`, `--tier 1`, or `--limit N` | 3 to 17 tasks / track | 3 to 15 min / 1 to 5 min | Endpoint bring-up smoke test and fast post-edit verification |
+| **Sampled subset** | `--profile quick` or `--tier 2` | 14 to 60 tasks / track | 20 to 70 min / 8 to 25 min | Routine model comparisons and prompt/tool A/B ablations |
+| **Full dataset** | `--profile full` or `--tier 3` | 18 to 701 tasks / track | 2 to 15 h / 0.8 to 5 h | Release sign-off, high statistical power, and published scorecards |
+
+### Recipe A: Compact subset (fast end-to-end validation)
 
 ```bash
-uv run python benchmarks/run_bench.py --track all --tier 3 --profile full --dry-run
+# 1. New capability probes with 2 trials, wire metering, and ATIF export
+uv run python benchmarks/run_bench.py \
+  --track harness --profile smoke --axes edit_protocol,tool_scaling,compaction_probes \
+  --trials 2 --metering-proxy --enforce-sampling --export-atif \
+  --harnesses minimal,penna --results-dir benchmarks/results/smoke_harness_probes
+
+# 2. Offline security track (4 AgentDojo + 2 IPI)
+uv run python benchmarks/run_bench.py \
+  --track security --profile smoke --metering-proxy \
+  --harnesses minimal,penna --results-dir benchmarks/results/smoke_security
+
+# 3. Agentic Workspace Tier 1 (15 tasks)
+uv run python benchmarks/run_bench.py \
+  --track workspace --tier 1 --harnesses minimal,penna \
+  --results-dir benchmarks/results/smoke_workspace_t1
+
+# 4. Harbor 3-task smoke run via ephemeral uvx
+uv run python benchmarks/harbor/run_harbor.py \
+  --preset terminal-bench-4.1 --profile smoke --ephemeral-harbor --concurrency 1
+
+# 5. Zero-GPU memory recall smoke slice
+uv run python benchmarks/eval_memory_recall.py --mode keyword --limit 15
 ```
 
-## Step 4. Run evaluations
-
-Every command below reads `base_url`, `model`, `api_key`, sampling parameters, `timeout`, `workers`, and `concurrency` from Step 2. Pass any flag inline when you want to override one value for a single run.
-
-### Track A (AA Public Track)
-
-Run the 570-task zero-auth suite (768 tasks with GPQA Diamond) or the 60-task `--profile quick` subset:
+### Recipe B: Sampled subset (daily development and A/B ablations)
 
 ```bash
-uv run python benchmarks/run_bench.py --track aa --profile full --results-dir benchmarks/results/aa_full_run1
-uv run python benchmarks/run_bench.py --track aa --profile quick --results-dir benchmarks/results/aa_quick_run1
+# 1. AA Public Track quick manifest (60 tasks; v2 default excludes aa_ifbench_212)
+uv run python benchmarks/run_bench.py \
+  --track aa --profile quick --harnesses raw,minimal,penna \
+  --results-dir benchmarks/results/quick_aa_v2
+
+# 2. Agentic Workspace Tier 2 (59 tasks, 3 trials for pass@k / pass^k)
+uv run python benchmarks/run_bench.py \
+  --track workspace --tier 2 --trials 3 --metering-proxy --enforce-sampling \
+  --harnesses minimal,penna --results-dir benchmarks/results/quick_workspace_t2_k3
+
+# 3. Deferred tool loading ablation (penna_eager_tools vs penna)
+uv run python benchmarks/run_bench.py \
+  --track harness --profile quick --axes tool_scaling \
+  --harnesses penna_eager_tools,penna --results-dir benchmarks/results/quick_tool_scaling
+
+# 4. Open-source model and security sampled subsets
+uv run python benchmarks/run_bench.py --track open --profile quick --harnesses minimal,penna --results-dir benchmarks/results/quick_open
+uv run python benchmarks/run_bench.py --track security --profile quick --harnesses minimal,penna --results-dir benchmarks/results/quick_security
+
+# 5. Harbor 15-task Peer Arena (penna vs mini-swe-agent vs terminus-2)
+uv run python benchmarks/harbor/run_harbor.py \
+  --preset terminal-bench-4.1 --profile quick --peer-arena --trials 3 \
+  --ephemeral-harbor --metering-log benchmarks/harbor/jobs/tb41_quick_proxy.jsonl --concurrency 2
 ```
 
-### Track B (Agentic Workspace)
-
-Run `--tier 3` (up to 701 tasks) or `--tier 2` (59 tasks). Replace `--harnesses penna,mcode` with `--harnesses raw,minimal,penna` when Node.js is absent:
+### Recipe C: Full dataset (release sign-off with `--resume`)
 
 ```bash
-uv run python benchmarks/run_bench.py --track workspace --tier 3 --harnesses penna,mcode --results-dir benchmarks/results/workspace_tier3_run1
-uv run python benchmarks/run_bench.py --track workspace --tier 2 --harnesses penna,mcode --results-dir benchmarks/results/workspace_tier2_run1
-```
+# 1. AA Public Track full (570 zero-auth tasks)
+uv run python benchmarks/run_bench.py \
+  --track aa --profile full --harnesses raw,minimal,penna \
+  --metering-proxy --enforce-sampling --resume \
+  --results-dir benchmarks/results/full_aa
 
-### Resource-tiered dataset downloads (`smoke` / `compact` / `full` / `--datasets`)
+# 2. Agentic Workspace Tier 3 (506 to 701 tasks)
+uv run python benchmarks/run_bench.py \
+  --track workspace --tier 3 --harnesses raw,minimal,penna \
+  --resume --results-dir benchmarks/results/full_workspace_t3
 
-Adjust disk footprint and task counts to match your GPU & storage budget:
+# 3. Full Harness (132), Open (410 to 615), and Security (18, 3 trials)
+uv run python benchmarks/run_bench.py --track harness --profile full --harnesses minimal,penna --resume --results-dir benchmarks/results/full_harness
+uv run python benchmarks/run_bench.py --track open --profile full --harnesses minimal,penna --resume --results-dir benchmarks/results/full_open
+uv run python benchmarks/run_bench.py --track security --profile full --trials 3 --harnesses minimal,penna,penna_no_guard --results-dir benchmarks/results/full_security
 
-```bash
-# Minimal smoke footprint (~5-15 MB, skips 128 MB LiveCodeBench & 1 GB SciCode H5)
-uv run python benchmarks/fetch_datasets.py --track open --size smoke
+# 4. Full Harbor suites (SWE-bench Pro / Terminal-Bench 4.1)
+uv run python benchmarks/harbor/run_harbor.py --preset swebench-pro --profile full --ephemeral-harbor --concurrency 4
+uv run python benchmarks/harbor/run_harbor.py --preset terminal-bench-4.1 --profile full --ephemeral-harbor --concurrency 4
 
-# Balanced 4090 footprint (~180 MB: BFCL v4 + tau-bench retail/airline + SWE-bench 30/30 + LiveCodeBench + LoCoMo)
-uv run python benchmarks/fetch_datasets.py --track open --size compact
-
-# Partial / selective dataset download
-uv run python benchmarks/fetch_datasets.py --datasets bfcl_v4,tau_bench,swebench_lite --size compact
-
-# Full open-source + workspace coverage
-uv run python benchmarks/fetch_datasets.py --track all --size full
-```
-
-### Track D (Harness Ablation: Compaction, Memory, Subagent Collab & LoCoMo)
-
-```bash
-# Zero-GPU memory recall gate (< 1s) and optional live-LLM mode
+# 5. Full Memory Recall (60 queries) and LongMemEval
 uv run python benchmarks/eval_memory_recall.py --mode keyword
-uv run python benchmarks/eval_memory_recall.py --mode llm
-
-# Dry-run self-verification (smoke = 10 tasks, quick = 28 tasks, full = 116 tasks)
-uv run python benchmarks/run_bench.py --track harness --profile smoke --dry-run
-
-# Subagent collaboration ablation (Subagents ON vs OFF)
-uv run python benchmarks/run_bench.py --track harness --axes subagent_collab \
-  --harnesses penna_no_subagent,penna --workers 1 --results-dir benchmarks/results/harness_subagent_r1
-
-# Compaction ablation (12k stress vs uncompressed vs minimal)
-uv run python benchmarks/run_bench.py --track harness --axes compaction_retention \
-  --harnesses minimal,penna_no_compact,penna_compact_stress,penna \
-  --workers 1 --results-dir benchmarks/results/harness_compact_r1
-
-# Cross-session persistent memory + LoCoMo ablation (Memory ON vs OFF)
-uv run python benchmarks/run_bench.py --track harness --axes memory_cross_session,open_memory_locomo \
-  --harnesses penna_no_memory,penna --workers 1 --results-dir benchmarks/results/harness_memory_r1
+uv run python benchmarks/eval_memory_recall.py --longmemeval benchmarks/.cache/longmemeval/longmemeval_oracle.json --mode keyword
 ```
 
-### Track E (Open-Source Model Suite: LiveCodeBench, BFCL v4, tau-bench, SWE-bench)
+---
+
+## Bridges, ATIF trace export, and failure diagnosis
 
 ```bash
-# Non-Docker open-source suite (smoke / quick / full)
-uv run python benchmarks/run_bench.py --track open --profile smoke --dry-run
-uv run python benchmarks/run_bench.py --track open --profile quick --harnesses minimal,penna --workers 1
+# Import a completed Harbor job (optionally merging MeteringProxy wire-level tokens/cost)
+uv run python benchmarks/run_bench.py --import-harbor benchmarks/harbor/jobs/<job_name> \
+  --proxy-log benchmarks/harbor/jobs/<job_name>/proxy_ledger.jsonl \
+  --results-dir benchmarks/results/harbor_imported
 
-# Containerized Terminal-Bench 2.0 & SWE-bench Lite / Verified (resource-tiered Docker slicing)
-uv run python benchmarks/harbor/run_harbor.py --preset terminal-bench-2 --profile smoke --concurrency 1
-uv run python benchmarks/harbor/run_harbor.py --preset swebench-lite --profile smoke --concurrency 1
-uv run python benchmarks/harbor/run_harbor.py --preset swebench-verified --profile quick --concurrency 1
+# Import an Inspect AI / AgentDojo JSON or .eval log (Benign Utility / Utility Under Attack / Targeted ASR)
+uv run python benchmarks/run_bench.py --import-inspect path/to/agentdojo.eval \
+  --harness-name penna --results-dir benchmarks/results/inspect_imported
+
+# Export Penna Trace v2 directories to ATIF v2.0 NDJSON (standalone or add --export-atif during runs)
+uv run python benchmarks/run_bench.py --export-atif benchmarks/results/<run_name>
+
+# Replay failed traces and generate regression pytest fixtures
+uv run python benchmarks/run_bench.py --diagnose-failures benchmarks/results/<run_name> \
+  --fixtures-dir benchmarks/results/<run_name>/fixtures
 ```
 
-### Track C (Harbor Terminal-Bench)
+### Resume, baseline reuse, offline multi-file regrading, and portable bundles
 
-Docker must be running with 50 to 120 GB of free disk space for task images. On Linux hosts where containers cannot resolve `host.docker.internal`, bind your model server to `0.0.0.0` and pass `--base-url http://<host-lan-ip>:8080/v1 --no-proxy`.
-
-```bash
-# Validate generated Harbor YAML without launching containers
-uv run python benchmarks/harbor/run_harbor.py --stage 1 --dry-run
-
-# Stage 1 (15 tasks, penna and terminus-2)
-uv run python benchmarks/harbor/run_harbor.py --stage 1
-
-# Stage 2 (89 tasks, full terminal-bench@2.0; add --agents penna,terminus-2 for head-to-head)
-uv run python benchmarks/harbor/run_harbor.py --stage 2
-```
-
-For `--dataset terminal-bench@4.1`, `--dataset terminal-bench-science@0.1`, and PowerShell usage, see [harbor/README.md](harbor/README.md).
-
-### Resume, baseline reuse, and offline regrading
-
-If a Track A or Track B run stops mid-way, append `--resume` with the same `--results-dir` to skip completed tasks and rebuild reports:
-
-```bash
-uv run python benchmarks/run_bench.py --track workspace --tier 3 --harnesses penna,mcode --results-dir benchmarks/results/workspace_tier3_run1 --resume
-```
-
-When iterating on `penna` under the exact same model, sampling parameters, and timeout, import prior `raw` and `minimal` records with `--reuse-from` so only `penna` executes live. The runner checks `model`, `sampling_params`, `timeout_s`, and `web_disabled` fail-closed before importing any record, and records provenance in `run_meta.json` and `scorecard.md`:
-
-```bash
-# Reuse raw and minimal baselines and run only penna live
-uv run python benchmarks/run_bench.py --track aa --profile quick --reuse-from benchmarks/results/aa_quick_run1 --results-dir benchmarks/results/aa_quick_run2
-
-# Optional: restrict reuse to specific axes (for example, re-run aa_scicode live for all runners)
-uv run python benchmarks/run_bench.py --track aa --profile quick --reuse-from benchmarks/results/aa_quick_run1 --reuse-harnesses raw,minimal --reuse-axes aa_livecodebench,aa_aime25,aa_ifbench --results-dir benchmarks/results/aa_quick_run2
-```
-
-Every runner snapshots modified `solution.py` files (up to 512 KB) to `raw/<harness>__<task_id>.solution.py` before deleting its temporary sandbox. After fixing a grader or verifier, re-evaluate an existing result directory offline with zero LLM calls:
-
-```bash
-uv run python benchmarks/run_bench.py --regrade benchmarks/results/<run_name>
-```
-
-Offline `--regrade` keeps timeouts, non-zero exit codes, and runner errors as `FAIL`, prints every `old -> new` verdict flip, and rewrites `results.json`, `summary.json`, `scorecard.md`, and `chart.svg`. SciCode grading includes a fallback shim for `scicode.compare.cmp` when the external `scicode` package is absent, so only `h5py`, `numpy`, `scipy`, and `test_data.h5` are required. To regenerate reports without regrading, run `--rebuild-report benchmarks/results/<run_name>`.
-
-## Step 5. Pack and unpack portable bundles
-
-Leave `benchmarks/.cache/` and `benchmarks/.tools/` on the test machine and transfer only the result archive:
-
-```bash
-# Compact bundle (< 5 MB: run_meta.json, results.json, summary.json, scorecard.md, chart.svg)
-uv run python benchmarks/run_bench.py --pack benchmarks/results/aa_full_run1
-uv run python benchmarks/run_bench.py --pack benchmarks/results/workspace_tier3_run1
-
-# Full bundle including per-task raw/*.stream.jsonl and trace.jsonl logs
-uv run python benchmarks/run_bench.py --pack benchmarks/results/workspace_tier3_run1 --include-raw
-
-# Harbor job bundle
-uv run python benchmarks/harbor/run_harbor.py --pack benchmarks/harbor/jobs/<job_name>
-
-# On your development machine: extract and verify SHA-256 checksums
-uv run python benchmarks/run_bench.py --unpack aa_full_run1.tar.gz
-uv run python benchmarks/run_bench.py --unpack workspace_tier3_run1.tar.gz
-uv run python benchmarks/harbor/run_harbor.py --unpack <job_name>.tar.gz
-```
+- Append `--resume` with the same `--results-dir` to continue an interrupted run (trial-aware when `--trials > 1`).
+- Pass `--reuse-from <prior_dir>` to import compatible baseline records fail-closed (`model`, `sampling_params`, `timeout_s`, `web_disabled` must match).
+- Every runner snapshots modified sandbox text files into `raw/<harness>__<task_id>.snapshot.json` (plus `.solution.py`). Run `--regrade <dir>` to re-evaluate offline with zero LLM calls and refresh failure taxonomy tags, or `--rebuild-report <dir>` to regenerate reports without regrading.
+- Pack and verify portable archives with `--pack <dir>` (`--include-raw` optional) and `--unpack <archive.tar.gz>`.
 
 ## Reading the scorecard
 
@@ -287,28 +307,18 @@ Each run writes `run_meta.json`, `results.json`, `summary.json`, `scorecard.md`,
 
 | Metric | Definition | Interpretation |
 | --- | --- | --- |
-| `Pass@1` | Share of tasks passing deterministic grading on one attempt | Any timeout, crash, runner error, or grader exception counts as `FAIL`. |
-| Harness Lift (`Δpp`) | Percentage-point delta between runners (`penna - minimal`, `penna - raw`, `minimal - raw`) | Positive `penna - minimal` shows net gain over bare tool access. Negative values point to prompt, context, or loop overhead. |
-| `penna_only_pass`, `baseline_only_pass` | Discordant paired outcomes where only one runner passed | Inspect `baseline_only_pass` regressions even when overall `Pass@1` rises. |
-| McNemar `p`-value | Exact two-sided McNemar test on discordant pairs | Values under `0.05` mark a statistically significant skew. Small deltas on the 60-task Quick Profile require `--profile full`. |
-| `Tokens per Solved Task` | Total prompt and completion tokens divided by solved tasks | Flags retry loops that raise pass rate at high token cost. Lower is better at equal `Pass@1`. |
-| `Uncached Tok`, `KV Hit %`, `T1 KV %` | Uncached prompt tokens, overall prefix cache hit rate, and Turn-1 cross-task cache hit rate | `T1 KV %` isolates cross-task prefix reuse so multi-turn cache hits do not mask a 0% Turn-1 cold miss. |
-| `Tool Error Samples` | Up to 5 single-line (160-char) tool error summaries per task | Exposes tool failure reasons in `results.json` and `scorecard.md` without unpacking `raw/`. |
-| SciCode Subproblem and Main Pass Rate | Individual subproblem pass rate and full sequential main problem pass rate | Subproblem rate tracks single-step coding accuracy. Main rate tracks multi-step stability under error propagation. |
+| `Pass@1` & Wilson 95% CI | Pass rate with exact Wilson 95% confidence interval | Any timeout, crash, runner error, or grader exception counts as `FAIL`. |
+| `pass@k` & `pass^k` (`--trials K`) | Probability at least one of `k` trials passes vs all `k` trials pass, plus task-clustered 95% CI | `pass^k` exposes flaky reliability hidden by single-trial `Pass@1`. |
+| Harness Lift (`Δpp`) & Paired Bootstrap CI | Percentage-point delta, McNemar exact `p`, and 95% paired bootstrap CI | Includes an explicit Noise-Floor Power Warning whenever sample size is underpowered for the discordant rate. |
+| Pareto Frontier & Cost/Solved | Nondominated harnesses on `(pass_rate, cost/tokens)` + USD cost per solved task | Highlighted directly on `chart.svg` Panel 3 and `scorecard.md`. |
+| Latency `p50` / `p95` / `p99` | Tail wall-clock latency percentiles per harness | Flags stalling tool loops beyond mean latency. |
+| Failure Taxonomy (8 buckets) | Deterministic breakdown (`edit_patch_failure`, `doom_loop`, `compaction_amnesia`, `permission_sandbox_denial`, `tool_schema_error`, `timeout_budget`, `premature_termination`, `wrong_reasoning`) | Summarized in `summary.json`, `scorecard.md`, and `chart.svg`. |
+| `Uncached Tok`, `KV Hit %`, `T1 KV %` | Uncached prompt tokens, overall prefix cache hit rate, and Turn-1 cross-task hit rate | Isolates cross-task prefix reuse from multi-turn cache hits. |
 
-## Fairness rules and Artificial Analysis scope
-
-All comparisons enforce four invariants:
+## Fairness rules and scope
 
 1. Hidden tests, reference answers, and grader scripts stay outside runner working directories.
-2. `WebFetch`, `WebSearch`, and `Browser` are disabled across all runners.
-3. Every runner shares the same `base_url`, `model`, decoding parameters, and `timeout`.
+2. `WebFetch`, `WebSearch`, and `Browser` are disabled across all runners, and search API keys are stripped when web is disabled.
+3. Every runner shares the same `base_url`, `model`, decoding parameters, and `timeout` (optionally verified/enforced on the wire via `--metering-proxy --enforce-sampling`).
 4. No LLM judges, skipped failures, or silent retries occur outside the runner under test.
-
-The AA Public Track uses only publicly downloadable, deterministically gradable tasks from [Artificial Analysis](https://artificialanalysis.ai) component suites. It is not Artificial Analysis's composite Intelligence Index and must not be reported as an equivalent score:
-
-- Closed suites (`AA-Briefcase`, `AA-LCR`, `AA-Omniscience`, `FrontierCode-AA`) are excluded.
-- LLM-judged suites (`HLE`, `τ²-Bench`) are excluded.
-- Quick Profile (`benchmarks/manifests/aa_quick_v1.json`) is a 60-task stratified subset with higher variance than `--profile full`.
-
-When publishing or comparing numbers from this directory, record the track and tier or profile, manifest version, exact model ID and quantization, server backend, decoding parameters, timeout, and runner git SHAs or versions.
+5. The AA Public Track includes only publicly downloadable, deterministically gradable suites and is not Artificial Analysis's composite Intelligence Index.

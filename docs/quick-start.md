@@ -2,7 +2,7 @@
 
 [繁體中文](quick-start.zh-TW.md)
 
-This guide covers installing **penna**, connecting your first model endpoint, and using the CLI.
+This guide covers installing `penna`, connecting your first model endpoint, launching the TUI or local Web Studio, and running offline trace analysis.
 
 > **Single-user design:** Install penna on your own machine and point it at your own model server. Do not run penna as a shared multi-user service.
 
@@ -105,13 +105,25 @@ penna --base-url http://127.0.0.1:11434/v1 --model qwen3-coder:30b --api-key oll
 
 Type `/help` inside a session to list every slash command. Common zero-argument commands open interactive pickers or panels:
 
-- `/model` — manage model nodes and role routes
-- `/settings` — edit `Config`, `Models`, and `Constants` across `user` and `project` scopes
-- `/mode` — switch permission modes
-- `/rewind` — branch conversation history and/or restore workspace files from a checkpoint
-- `/jobs` — open the History Inspector for running/recent background activity
-- `/agents` — list named agent definitions
-- `/plugins`, `/memory`, `/mcp`, `/trace`, `/diff`, `/context`, `/trust`
+- `/model`: manage model nodes and role routes.
+- `/settings`: edit `Config`, `Models`, and `Constants` across `user` and `project` scopes.
+- `/mode`: switch permission modes.
+- `/attach <path> [prompt]`: attach an image or file to the next message (drag-and-drop and `Ctrl+V` or `Alt+V` clipboard paste also work in the fullscreen composer).
+- `/rewind`: branch conversation history, restore workspace files from a checkpoint, or both.
+- `/jobs`: open the History Inspector for running and recent background activity.
+- `/agents`: list named agent definitions.
+- `/plugins`, `/memory`, `/mcp`, `/trace`, `/diff`, `/context`, `/trust`.
+
+### Local Web Studio (`penna web`)
+
+Launch the local browser interface bound to loopback (`127.0.0.1:8765` by default):
+
+```bash
+penna web
+penna web --workdir /path/to/repo --port 8765 --no-browser
+```
+
+The Web Studio shares the same `~/.penna/` state, model pool, memory store, and approval queue as the TUI. Drag-and-drop, clipboard paste, and image preview work directly in the browser composer.
 
 ### Single-shot & Unix pipe mode (`-p`)
 
@@ -136,6 +148,7 @@ Common flags: `--workdir`, `--ssh`, `--mode`, `--base-url`, `--model`, `--effort
 | `penna plugin [list\|add\|install\|remove\|enable\|disable\|trust\|untrust\|marketplace]` | Manage plugin packs and marketplaces (alias: `plugins`). |
 | `penna skills [name\|add\|remove]` | List, inspect, install, or remove skills. |
 | `penna trace [inspect\|cache\|diff\|replay\|export]` | Inspect, attribute KV-cache hits, diff, deterministically replay, or export execution traces (redacted by default; pass `--no-redact` to disable). |
+| `penna web [--host] [--port] [--workdir] [--no-browser]` | Start the local loopback Web Studio UI (`127.0.0.1:8765` by default). |
 | `penna acp` | Start the Agent Client Protocol (`stdio`) server. |
 
 ---

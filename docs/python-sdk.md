@@ -94,7 +94,8 @@ Start minimal and attach only the modules your workflow needs:
 | `agent.use_project(project)` | Attach project instructions (`AGENTS.md`), skills, and scoped memory stores (`ProjectContext`). |
 | `agent.use_tasks(store, reminder_every=3)` | Enable session task-graph tools (`TaskCreate`, `TaskUpdate`, `TaskList`, `TaskGet`). |
 | `agent.enable_subagents(max_turns=50, defs=None)` | Enable foreground and background subagents (`Agent` tool) with built-in or custom `AgentDefs`. |
-| `agent.use_worktrees(manager)` | Enable git worktree isolation (`WorktreeManager`) and `MergeWorktree`. |
+| `agent.use_worktrees(manager)` | Enable git worktree isolation (`WorktreeManager`) with `MergeWorktree`, `EnterWorktree`, and `ExitWorktree`. |
+| `attach_plan_mode(agent, ...)` | Register model-initiated `EnterPlanMode` and `ExitPlanMode` tools (`penna.runtime.agent.wiring`). |
 | `agent.use_browser(session=None)` | Attach the optional Playwright `Browser` tool (requires `penna[browser]`). |
 
 ---
@@ -126,6 +127,10 @@ async def can_use_tool(req) -> PermissionResult:
 If you omit `can_use_tool` in non-interactive runs, use `RunConfig(mode="plan")` or `RunConfig(mode="dontAsk", deny_asks=True)` so unapproved mutations fail closed.
 
 ---
+
+## Multimodal attachments
+
+Pass a list of `UserAttachment` objects (`penna.utils.attachments.load_file_attachment`) to `query(..., attachments=...)` to include images or workspace files in a user turn. Images are validated by magic bytes and encoded as multimodal content blocks; non-image files are inlined within `MAX_INLINE_TEXT_CHARS` or referenced safely on disk.
 
 ## Structured JSON output (`output_schema`)
 

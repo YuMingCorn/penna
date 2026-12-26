@@ -2,7 +2,7 @@
 
 [English](quick-start.md)
 
-本指南說明如何安裝 **penna**、連線第一個模型端點，以及日常 CLI 與 Trace 的使用方式。
+本指南說明如何安裝 `penna`、連線第一個模型端點、啟動 TUI 或本機 Web Studio，以及使用 CLI 與 Trace。
 
 > **單人本機設計：** 請將 penna 安裝在個人電腦並連線自選的模型伺服器，勿部署為多人共用服務。
 
@@ -105,13 +105,25 @@ penna --base-url http://127.0.0.1:11434/v1 --model qwen3-coder:30b --api-key oll
 
 在互動畫面輸入 `/help` 可列出全部斜線指令。常用無參數指令會直接開啟選單或面板：
 
-- `/model` — 管理模型節點與角色路由
-- `/settings` — 編輯 `user` 與 `project` 範圍的 `Config`、`Models`、`Constants`
-- `/mode` — 切換權限模式
-- `/rewind` — 回溯對話分支與／或從檢查點還原工作區檔案
-- `/jobs` — 開啟背景活動紀錄檢視器（執行中／近期背景任務與子代理）
-- `/agents` — 檢視具名子代理（Named Agents）定義清單
-- `/plugins`、`/memory`、`/mcp`、`/trace`、`/diff`、`/context`、`/trust`
+- `/model`：管理模型節點與角色路由。
+- `/settings`：編輯 `user` 與 `project` 範圍的 `Config`、`Models`、`Constants`。
+- `/mode`：切換權限模式。
+- `/attach <路徑> [問題文字]`：附加圖片或檔案到下一則訊息（全螢幕輸入框亦支援直接拖曳檔案，或以 `Ctrl+V`、`Alt+V` 貼上剪貼簿圖片與檔案）。
+- `/rewind`：回溯對話分支、從檢查點還原工作區檔案，或同時執行兩者。
+- `/jobs`：開啟背景活動紀錄檢視器，檢視執行中與近期的背景任務與子代理。
+- `/agents`：檢視具名子代理（Named Agents）定義清單。
+- `/plugins`、`/memory`、`/mcp`、`/trace`、`/diff`、`/context`、`/trust`。
+
+### 本機 Web Studio（`penna web`）
+
+啟動僅限本機迴路的瀏覽器介面（預設監聽 `127.0.0.1:8765`）：
+
+```bash
+penna web
+penna web --workdir /path/to/repo --port 8765 --no-browser
+```
+
+Web Studio 與 TUI 共用同一份 `~/.penna/` 狀態、模型池、記憶庫與審批佇列，並在瀏覽器輸入框支援拖曳檔案、剪貼簿貼上與圖片預覽。
 
 ### 單次執行與管線模式（`-p`）
 
@@ -136,6 +148,7 @@ penna -p "Inspect build logs" --output-format stream-json
 | `penna plugin [list\|add\|install\|remove\|enable\|disable\|trust\|untrust\|marketplace]` | 管理 Plugin Packs 與 Marketplaces（別名：`plugins`）。 |
 | `penna skills [name\|add\|remove]` | 列出、檢視、安裝或移除 Skills。 |
 | `penna trace [inspect\|cache\|diff\|replay\|export]` | 檢視、Cache 歸因、比較、確定性重播與匯出執行軌跡。 |
+| `penna web [--host] [--port] [--workdir] [--no-browser]` | 啟動本機迴路 Web Studio 介面（預設監聽 `127.0.0.1:8765`）。 |
 | `penna acp` | 啟動 Agent Client Protocol (`stdio`) 伺服器。 |
 
 ---
@@ -183,8 +196,8 @@ penna trace export ~/.penna/projects/<workdir>/traces/<run-id> -o out.ndjson --f
 
 完整指令參考與進階設定請見 `docs/guides/`：
 
-- [指令、快捷鍵與工具](guides/commands-and-tools.md)
-- [Lifecycle Hooks 與 OS 沙盒](guides/hooks-and-sandbox.md)
-- [Skills 與 Plugin Packs](guides/skills-and-plugins.md)
-- [記憶、子代理與 Worktrees](guides/memory-and-subagents.md)
-- [編輯器 ACP 整合](guides/editor-acp.md)
+- [指令、快捷鍵與工具](guides/commands-and-tools.zh-TW.md)
+- [Lifecycle Hooks 與 OS 沙盒](guides/hooks-and-sandbox.zh-TW.md)
+- [Skills 與 Plugin Packs](guides/skills-and-plugins.zh-TW.md)
+- [記憶、子代理與 Worktrees](guides/memory-and-subagents.zh-TW.md)
+- [編輯器 ACP 整合](guides/editor-acp.zh-TW.md)

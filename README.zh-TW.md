@@ -10,7 +10,7 @@
   <a href="README.md">English</a>
 </p>
 
-`penna` 可於互動式全螢幕終端（TUI）、Unix 管線單次執行（`-p`）、ACP 編輯器協定（`penna acp`）與 Python SDK（`query()`）中執行。可連線本機 OpenAI 相容伺服器（vLLM、SGLang、Ollama、llama.cpp、LM Studio），以及 Anthropic、Gemini、OpenAI Codex 原生端點。請安裝在個人電腦並連線自選模型伺服器，勿部署為多人共用服務。
+`penna` 可於互動式全螢幕終端（TUI）、本機瀏覽器介面（`penna web`）、Unix 管線單次執行（`-p`）、ACP 編輯器協定（`penna acp`）與 Python SDK（`query()`）中執行。可連線本機 OpenAI 相容伺服器（vLLM、SGLang、Ollama、llama.cpp、LM Studio），以及 Anthropic、Gemini、OpenAI Codex 原生端點。請安裝在個人電腦並連線自選模型伺服器，勿部署為多人共用服務。
 
 ## 安裝
 
@@ -55,7 +55,18 @@ penna --base-url http://127.0.0.1:11434/v1 --model qwen3-coder:30b --api-key oll
 
 首次啟動時模型池為空。進入互動終端後輸入 `/model` 儲存端點，或先執行 `penna setup`。
 
-常用斜線指令包含 `/model`、`/settings`、`/mode`、`/rewind`、`/agents`、`/plugins`、`/memory`、`/mcp`、`/jobs`、`/trace`、`/diff`、`/context`、`/trust` 與 `/help`。互動面板統一使用 6 鍵方向鍵 **Slot-Action List**（`↑`、`↓`、`←`、`→`、`Enter`、`Esc`），搭配列內動作條與預設取消的就地確認。
+常用斜線指令包含 `/model`、`/settings`、`/mode`、`/attach`、`/rewind`、`/agents`、`/plugins`、`/memory`、`/mcp`、`/jobs`、`/trace`、`/diff`、`/context`、`/trust` 與 `/help`。TUI 與 Web UI 共用同一套 Sunset 暗色主題，皆支援拖曳檔案、剪貼簿貼圖與多模態附件。互動面板統一使用 6 鍵方向鍵 **Slot-Action List**（`↑`、`↓`、`←`、`→`、`Enter`、`Esc`），搭配列內動作條與預設取消的就地確認。
+
+### 本機 Web Studio（`penna web`）
+
+啟動僅限本機迴路（loopback）的瀏覽器介面，在多專案與多工作階段之間共用同一份 `~/.penna/` 狀態與權限審批佇列：
+
+```bash
+penna web
+penna web --workdir /path/to/repo --port 8765 --no-browser
+```
+
+`penna web` 嚴格繫結於 `127.0.0.1`（或 `localhost` 與 `::1`），直接由 `src/penna/web/static/` 提供已編譯的 React 前端，執行期不需安裝 Node.js。
 
 ### 非互動管線
 
@@ -88,11 +99,11 @@ penna trace export <run-dir> -o out.jsonl --format sft|atif
 
 | 領域 | 摘要 | 指南 |
 |---|---|---|
-| 斜線指令與工具 | 44 個斜線指令、TUI 快捷鍵、`!cmd` 跳脫、內建與延遲工具、`WebSearch`。 | [指令與工具](docs/guides/commands-and-tools.md) |
-| Lifecycle Hooks 與沙盒 | 13 個事件、4 種處理器類型、OS 沙盒後端、網域白名單代理。 | [Hooks 與沙盒](docs/guides/hooks-and-sandbox.md) |
-| Skills 與 Plugin Packs | 排序 Skill 來源、`SKILL.md` frontmatter、Marketplace、信任閘門。 | [Skills 與外掛](docs/guides/skills-and-plugins.md) |
-| 記憶、子代理與 Worktrees | 儲存庫範圍記憶與 SHA-256 清單、具名代理、Task DAG、Git worktree 隔離。 | [記憶與子代理](docs/guides/memory-and-subagents.md) |
-| 編輯器 ACP 伺服器 | JSON-RPC 2.0 `stdio` 協定、權限選項對應、客戶端設定範例。 | [編輯器 ACP](docs/guides/editor-acp.md) |
+| 斜線指令與工具 | 44 個斜線指令、TUI 快捷鍵、`!cmd` 跳脫、`/attach` 多模態附件、內建與延遲工具、`WebSearch`。 | [指令與工具](docs/guides/commands-and-tools.zh-TW.md) |
+| Lifecycle Hooks 與沙盒 | 13 個事件、4 種處理器類型、OS 沙盒後端、網域白名單代理。 | [Hooks 與沙盒](docs/guides/hooks-and-sandbox.zh-TW.md) |
+| Skills 與 Plugin Packs | 排序 Skill 來源、`SKILL.md` frontmatter、Marketplace、信任閘門。 | [Skills 與外掛](docs/guides/skills-and-plugins.zh-TW.md) |
+| 記憶、子代理與 Worktrees | 儲存庫範圍記憶與 SHA-256 清單、具名代理、Task DAG、Git worktree 隔離。 | [記憶與子代理](docs/guides/memory-and-subagents.zh-TW.md) |
+| 編輯器 ACP 伺服器 | JSON-RPC 2.0 `stdio` 協定、權限選項對應、客戶端設定範例。 | [編輯器 ACP](docs/guides/editor-acp.zh-TW.md) |
 
 ## 指令與旗標
 
@@ -126,6 +137,7 @@ penna trace export <run-dir> -o out.jsonl --format sft|atif
 | `penna plugin [list\|add\|install\|remove\|enable\|disable\|trust\|untrust\|marketplace]` | 管理 Plugin Packs 與 Marketplaces（別名 `plugins`）。 |
 | `penna skills [name\|add\|remove]` | 列出、檢視、安裝或移除 Skills。 |
 | `penna trace [inspect\|cache\|diff\|replay\|export]` | 檢視、分析快取失效、比較、重播與匯出執行軌跡。 |
+| `penna web [--host] [--port] [--workdir] [--no-browser]` | 啟動本機迴路 Web Studio 介面（預設監聽 `127.0.0.1:8765`）。 |
 | `penna acp` | 啟動 Agent Client Protocol `stdio` 伺服器。 |
 
 ## MCP 伺服器
@@ -220,11 +232,13 @@ src/penna/
 ├── runtime/             Agent 容器、回合主迴圈、串流執行器、LoopGuard、子代理
 ├── sandbox/             OS 沙盒（Job Object、bubblewrap、seatbelt、Docker、WSL）與代理
 ├── task/                Task DAG 儲存、背景執行器、git worktree 隔離
-├── tools/               檔案、文件、Bash、Monitor、WebFetch、WebSearch、Browser、AST、MCP
+├── tools/               檔案、Notebook、文件、Bash、Monitor、WebFetch、WebSearch、Browser、AST、MCP、SSH 遠端
 ├── trace/               無損執行軌跡記錄器、診斷、遮罩、SFT 與 ATIF 匯出
-└── utils/               檔案鎖、密鑰遮罩、路徑安全、Shell 輔助、強型別事件
+├── utils/               檔案鎖、多模態附件、密鑰遮罩、路徑安全、Shell 輔助、強型別事件
+└── web/                 本機迴路 Starlette 與 Uvicorn ASGI 伺服器、WebSocket Hub、審批代理、內嵌 SPA 靜態檔
 
-docs/                    快速開始、Python SDK、系統架構、開發與測試指南
+web/                     TypeScript、React 與 Vite 前端原始碼（編譯輸出至 src/penna/web/static/）
+docs/                    快速開始、Python SDK、系統架構、開發與測試指南與功能手冊
 tests/                   單元、性質、零 mock E2E 與實機 PTY 終端測試
 benchmarks/              本機模型端點公開評測套件
 packaging/               PyInstaller 規格與獨立安裝程式建置腳本
@@ -237,16 +251,16 @@ install.sh               Linux 與 macOS 獨立安裝腳本
 
 | 文件 | 內容 |
 |---|---|
-| [快速開始](docs/quick-start.zh-TW.md) | 安裝、模型設定、權限模式與 Trace。 |
-| [指令與工具](docs/guides/commands-and-tools.md) | 全部 44 個斜線指令、TUI 快捷鍵與內建、延遲、選配工具。 |
-| [Hooks 與沙盒](docs/guides/hooks-and-sandbox.md) | 13 個生命週期事件、處理器類型、OS 沙盒後端與白名單代理。 |
-| [Skills 與外掛](docs/guides/skills-and-plugins.md) | Skill 來源優先序、`SKILL.md` 格式、Plugin Packs、Marketplace 與信任閘門。 |
-| [記憶與子代理](docs/guides/memory-and-subagents.md) | 專案記憶庫、背景萃取、具名代理、Task DAG、Worktrees 與 `/jobs`。 |
-| [編輯器 ACP](docs/guides/editor-acp.md) | 透過 JSON-RPC 2.0 `stdio` 執行 `penna acp` 與編輯器設定。 |
+| [快速開始](docs/quick-start.zh-TW.md) | 安裝、模型設定、Web Studio、權限模式與 Trace。 |
+| [指令與工具](docs/guides/commands-and-tools.zh-TW.md) | 全部 44 個斜線指令、TUI 快捷鍵與內建、延遲、選配工具。 |
+| [Hooks 與沙盒](docs/guides/hooks-and-sandbox.zh-TW.md) | 13 個生命週期事件、處理器類型、OS 沙盒後端與白名單代理。 |
+| [Skills 與外掛](docs/guides/skills-and-plugins.zh-TW.md) | Skill 來源優先序、`SKILL.md` 格式、Plugin Packs、Marketplace 與信任閘門。 |
+| [記憶與子代理](docs/guides/memory-and-subagents.zh-TW.md) | 專案記憶庫、背景萃取、具名代理、Task DAG、Worktrees 與 `/jobs`。 |
+| [編輯器 ACP](docs/guides/editor-acp.zh-TW.md) | 透過 JSON-RPC 2.0 `stdio` 執行 `penna acp` 與編輯器設定。 |
 | [Python SDK](docs/python-sdk.zh-TW.md) | 嵌入 `Agent`、`query()`、事件串流與權限回呼。 |
-| [系統架構](docs/ARCHITECTURE.zh-TW.md) | 十一個子套件邊界、回合資料流與執行期不變量。 |
+| [系統架構](docs/ARCHITECTURE.zh-TW.md) | 十二個子套件邊界、回合資料流與執行期不變量。 |
 | [開發與測試](docs/development.zh-TW.md) | 測試指令、`mypy`、驗證閘門與打包流程。 |
-| [評測指南](benchmarks/README.zh-TW.md) | 一次性模型設定、AA 公開、Agentic Workspace 與 Harbor 三軌道評測、基線重用與離線重評。 |
+| [評測指南](benchmarks/README.zh-TW.md) | 六大評測軌跡（AA 公開、Agentic Workspace、Harness 消融、開源模型、安全與 Harbor 容器）、多次試跑 `pass@k`/`pass^k`、`MeteringProxy` 與三層零污染依賴。 |
 | [術語表](GLOSSARY.md) | 程式碼與文件共用的領域術語定義。 |
 | [更新日誌](CHANGELOG.md) | 版本發布紀錄與變更摘要。 |
 | [貢獻指南](CONTRIBUTING.md) | 貢獻流程、驗證閘門與 PR 檢查清單。 |
