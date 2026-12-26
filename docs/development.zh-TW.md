@@ -32,7 +32,7 @@ playwright install chromium
 ```bash
 # 統一驗證閘門入口（與 CI 一致）
 uv run python scripts/verify.py --tier fast       # Ruff（含 ANN401）、AST 護欄、codemap、mypy-core、mypy-guard-scripts
-uv run python scripts/verify.py --tier precommit  # + mypy-cli 棘輪、決定性啟動預算探針、H1-H6 harness audit
+uv run python scripts/verify.py --tier precommit  # + mypy-cli 棘輪、決定性啟動預算探針、H1-H7 harness audit
 uv run python scripts/verify.py --tier full       # + 啟動耗時探針、完整 harness audit、全量離線 pytest
 uv run python scripts/verify.py --tighten         # 重建 codemap 並單調收緊 scripts/arch_baseline.json 上限
 
@@ -55,7 +55,7 @@ CI（`.github/workflows/ci.yml`）會於 Ubuntu 與 Windows 的 Python 3.11、3.
 
 ## 驗證與架構閘門
 
-- **統一靜態與分層護欄**：`scripts/verify.py` 串接 `ruff`（含禁止函式裸 `Any` 的 `ANN401`）、`scripts/guard.py`（檢查十一個子套件無循環 DAG、零執行期模組循環、零容忍裸 `Any` 紅線 `quality.bare_any`、圈複雜度上限 `<= 40`、`scripts/arch_baseline.json` 單調棘輪，以及 `tests/e2e/test_*.py` 與 `tests/terminal/test_*.py` 零 mock 規則）、`mypy --strict`、`scripts/startup_probe.py` 冷啟動預算與 `scripts/harness_audit.py`（H1–H6 WAL／Trace／TUI／渲染快取／CI 決定性檢查）。
+- **統一靜態與分層護欄**：`scripts/verify.py` 串接 `ruff`（含禁止函式裸 `Any` 的 `ANN401`）、`scripts/guard.py`（檢查十一個子套件無循環 DAG、零執行期模組循環、零容忍裸 `Any` 紅線 `quality.bare_any`、圈複雜度上限 `<= 40`、`scripts/arch_baseline.json` 單調棘輪，以及 `tests/e2e/test_*.py` 與 `tests/terminal/test_*.py` 零 mock 規則）、`mypy --strict`、`scripts/startup_probe.py` 冷啟動預算與 `scripts/harness_audit.py`（H1–H7 WAL／Trace／TUI／渲染快取／CI 與跨 OS 決定性檢查）。
 - **性質與證明測試**：Hypothesis 性質測試（`tests/test_props_*.py`）與不變量測試（`tests/test_prove_*.py`）涵蓋權限、密鑰遮罩、WAL 重播、rewind 隔離、壓縮、記憶完整性、plugins 與設定檔。
 
 ---

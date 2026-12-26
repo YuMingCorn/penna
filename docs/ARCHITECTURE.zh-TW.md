@@ -43,7 +43,7 @@ User Input -> Slash 與多 Skill 展開 -> TurnRunner.prepare_turn
 
 ## 驗證分層
 
-1. **靜態、分層、啟動預算與 Harness 閘門（`scripts/verify.py`）。** 全部十個非 CLI 子套件與 guard scripts 通過 `mypy --strict`，`cli/` 錯誤採逐檔單調棘輪控管。`ruff`（含 `ANN401`）與 `scripts/guard.py` 強制零顯式裸 `Any`（`quality.bare_any`）、無循環套件與模組依賴、單調收緊的技術債上限（`scripts/arch_baseline.json`），以及 `tests/e2e/test_*.py` 與 `tests/terminal/test_*.py` 零 mock 規則。`scripts/startup_probe.py` 守住冷啟動模組與記憶體預算，`scripts/harness_audit.py` 驗證 WAL、Trace、TUI 靜止、渲染快取與 CI 決定性不變量（H1–H6）。
+1. **靜態、分層、啟動預算與 Harness 閘門（`scripts/verify.py`）。** 全部十個非 CLI 子套件與 guard scripts 通過 `mypy --strict`，`cli/` 錯誤採逐檔單調棘輪控管。`ruff`（含 `ANN401`）與 `scripts/guard.py` 強制零顯式裸 `Any`（`quality.bare_any`）、無循環套件與模組依賴、單調收緊的技術債上限（`scripts/arch_baseline.json`），以及 `tests/e2e/test_*.py` 與 `tests/terminal/test_*.py` 零 mock 規則。`scripts/startup_probe.py` 守住冷啟動模組與記憶體預算，`scripts/harness_audit.py` 驗證 WAL、Trace、TUI 靜止、渲染快取、CI 與跨 OS 決定性不變量（H1–H7）。
 2. **單元、性質與不變量測試（`tests/test_*.py`）。** Hypothesis 性質測試、壓縮與串流證明、沙盒與權限邊界測試、WAL 崩潰復原與行為重播閘門。
 3. **零 Mock E2E 與真實 PTY 測試（`tests/e2e/`、`tests/terminal/`）。** 真實子行程、loopback HTTP、檔案系統、git 與 ConPTY 或 PTY 測試，覆蓋連線異常、復原、Plugins、MCP、備援切換與併發。
 4. **本機模型實機評測（`benchmarks/`）。** 針對本機模型端點執行公開資料集的確定性評分。

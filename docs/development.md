@@ -32,7 +32,7 @@ Offline tests run without a live model server. On Windows consoles with non-UTF-
 ```bash
 # Unified verification gate (single source of truth matching CI)
 uv run python scripts/verify.py --tier fast       # Ruff (incl. ANN401), AST guard, codemap, mypy-core, mypy-guard-scripts
-uv run python scripts/verify.py --tier precommit  # + mypy-cli ratchet, deterministic startup probes, H1-H6 harness audit
+uv run python scripts/verify.py --tier precommit  # + mypy-cli ratchet, deterministic startup probes, H1-H7 harness audit
 uv run python scripts/verify.py --tier full       # + startup timing probes, full harness audit, full offline pytest
 uv run python scripts/verify.py --tighten         # Regenerate codemap and monotonically lower arch_baseline.json ceilings
 
@@ -55,7 +55,7 @@ CI (`.github/workflows/ci.yml`) runs on Ubuntu and Windows across Python 3.11, 3
 
 ## Verification & architecture gates
 
-- **Unified static & layer guardrails:** `scripts/verify.py` orchestrates `ruff` (including `ANN401` banning bare `Any` in function annotations), `scripts/guard.py` (enforcing the eleven-package DAG, zero runtime cycles, hard `quality.bare_any` zero-tolerance across params/returns/`AnnAssign`/unions, complexity cap `<= 40`, monotonic baselines in `scripts/arch_baseline.json`, and zero mocks in `tests/e2e/test_*.py` and `tests/terminal/test_*.py`), `mypy --strict`, `scripts/startup_probe.py` cold-start budgets, and `scripts/harness_audit.py` (H1–H6 WAL/trace/TUI/cache/CI invariants).
+- **Unified static & layer guardrails:** `scripts/verify.py` orchestrates `ruff` (including `ANN401` banning bare `Any` in function annotations), `scripts/guard.py` (enforcing the eleven-package DAG, zero runtime cycles, hard `quality.bare_any` zero-tolerance across params/returns/`AnnAssign`/unions, complexity cap `<= 40`, monotonic baselines in `scripts/arch_baseline.json`, and zero mocks in `tests/e2e/test_*.py` and `tests/terminal/test_*.py`), `mypy --strict`, `scripts/startup_probe.py` cold-start budgets, and `scripts/harness_audit.py` (H1–H7 WAL/trace/TUI/cache/CI/cross-OS invariants).
 - **Property & proof tests:** Hypothesis property suites (`tests/test_props_*.py`) and invariant checks (`tests/test_prove_*.py`) cover permissions, redaction, WAL replay, rewind isolation, compaction, memory integrity, plugins, and settings.
 
 ---

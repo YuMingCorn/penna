@@ -1,4 +1,4 @@
-"""Behavioral and negative-mutation tests for scripts/harness_audit.py (H1-H6)."""
+"""Behavioral and negative-mutation tests for scripts/harness_audit.py (H1-H7)."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ import harness_audit
 
 def test_harness_audit_passes_all_checks_on_repo() -> None:
     results = harness_audit.run_audit(REPO_ROOT, fast=False)
-    assert [r.check_id for r in results] == ["H1", "H2", "H3", "H4", "H5", "H6"]
+    assert [r.check_id for r in results] == ["H1", "H2", "H3", "H4", "H5", "H6", "H7"]
     failed = [(r.check_id, r.detail, r.findings) for r in results if not r.ok]
     assert not failed, f"Harness audit failed on repo: {failed}"
 
@@ -104,4 +104,74 @@ def test_h6_allows_ci_guarded_timer_and_tuple_mtime_tiebreaker(tmp_path: Path) -
         encoding="utf-8",
     )
     res = harness_audit.check_h6_test_determinism(tmp_path)
+    assert res.ok, res.findings
+
+
+def test_h7_catches_workflow_yaml_tag_bash_pytest_missing_ctrl_c_and_get_filehash(tmp_path: Path) -> None:
+    wf = tmp_path / ".github" / "workflows" / "ci.yml"
+    wf.parent.mkdir(parents=True)
+    wf.write_text(
+        "jobs:\n"
+        "  unit-and-package:\n"
+        "    strategy:\n"
+        "      matrix:\n"
+        "        os: [ubuntu-latest, windows-latest]\n"
+        "    steps:\n"
+        "      - name: Run tests\n"
+        "        if: !(matrix.os == 'ubuntu-latest')\n"
+        "        shell: bash\n"
+        "        run: uv run pytest tests -q\n",
+        encoding="utf-8",
+    )
+    term_py = tmp_path / "src" / "penna" / "cli" / "term.py"
+    term_py.parent.mkdir(parents=True)
+    term_py.write_text(
+        "def setup_windows_console() -> None:\n"
+        "    pass\n",
+        encoding="utf-8",
+    )
+    ps1 = tmp_path / "install.ps1"
+    ps1.write_text(
+        "$ActualHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $ZipPath).Hash\n",
+        encoding="utf-8",
+    )
+
+    res = harness_audit.check_h7_cross_os_ci_hygiene(tmp_path)
+    assert not res.ok
+    msgs = " | ".join(f.message for f in res.findings)
+    assert "YAML tag" in msgs
+    assert "shell: bash" in msgs
+    assert "SetConsoleCtrlHandler(None, False)" in msgs
+    assert "Get-FileHash" in msgs
+
+
+def test_h7_passes_clean_cross_os_ci_and_installer(tmp_path: Path) -> None:
+    wf = tmp_path / ".github" / "workflows" / "ci.yml"
+    wf.parent.mkdir(parents=True)
+    wf.write_text(
+        "jobs:\n"
+        "  unit-and-package:\n"
+        "    strategy:\n"
+        "      matrix:\n"
+        "        os: [ubuntu-latest, windows-latest]\n"
+        "    steps:\n"
+        "      - name: Run tests\n"
+        "        if: matrix.os != 'ubuntu-latest'\n"
+        "        run: uv run pytest tests -q\n",
+        encoding="utf-8",
+    )
+    term_py = tmp_path / "src" / "penna" / "cli" / "term.py"
+    term_py.parent.mkdir(parents=True)
+    term_py.write_text(
+        "def setup_windows_console() -> None:\n"
+        "    k32.SetConsoleCtrlHandler(None, False)\n",
+        encoding="utf-8",
+    )
+    ps1 = tmp_path / "install.ps1"
+    ps1.write_text(
+        "$Hasher = [System.Security.Cryptography.SHA256]::Create()\n",
+        encoding="utf-8",
+    )
+
+    res = harness_audit.check_h7_cross_os_ci_hygiene(tmp_path)
     assert res.ok, res.findings

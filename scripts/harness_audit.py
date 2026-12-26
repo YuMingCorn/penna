@@ -1,12 +1,13 @@
 """Deterministic harness audit encoding recurring CI, WAL, trace, TUI, and test-hygiene failure modes.
 
-Checks H1-H6 turn concrete regressions caught during PR #18 into fast, rerunnable probes:
+Checks H1-H7 turn concrete regressions caught during PR #18 and PR #20 into fast, rerunnable probes:
   H1  wal-first-write        Fresh Session.append() creates .jsonl synchronously inside an event loop.
   H2  trace-seq-reconcile    Trace batched writes stay monotonic and gap-free across external appends.
   H3  tui-redraw-quiescence  FullScreen emits 0 redraws on non-live modal panels and F2 select mode.
   H4  render-cache-decouple  ActivityPanel 500KB detail render reuses cached Fragments without O(N) churn.
   H5  ci-budget-sharding     CI job count <= 20, E2E shards balanced, benchmark pytest disables heavy plugins.
   H6  test-determinism       Tests avoid unguarded <50ms CI timers and scalar-mtime tie-break sorts.
+  H7  cross-os-ci-hygiene    Workflow YAML valid, Windows pytest avoids Git Bash, TUI restores CTRL_C_EVENT, install.ps1 avoids Get-FileHash.
 
 Usage:
     uv run python scripts/harness_audit.py [--fast] [--json] [--root PATH]
@@ -627,8 +628,232 @@ def check_h6_test_determinism(root: Path) -> CheckResult:
     )
 
 
+def _check_workflow_yaml_hygiene(root: Path) -> tuple[list[AuditFinding], int]:
+    """Validate .github/workflows/*.yml syntax traps (leading '!' YAML tags, tabs, unbalanced expressions, PyYAML)."""
+    findings: list[AuditFinding] = []
+    wf_dir = root / ".github" / "workflows"
+    scanned = 0
+    if not wf_dir.is_dir():
+        return findings, scanned
+
+    yaml_mod: object | None = None
+    try:
+        import importlib
+
+        yaml_mod = importlib.import_module("yaml")
+    except ImportError:
+        yaml_mod = None
+
+    for wf in sorted(list(wf_dir.glob("*.yml")) + list(wf_dir.glob("*.yaml"))):
+        scanned += 1
+        rel = wf.relative_to(root).as_posix()
+        text = wf.read_text(encoding="utf-8", errors="replace")
+        for lineno, raw in enumerate(text.splitlines(), start=1):
+            leading = raw[: len(raw) - len(raw.lstrip(" \t"))]
+            if "\t" in leading:
+                findings.append(
+                    AuditFinding(
+                        "H7",
+                        "error",
+                        f"{rel}:{lineno}",
+                        "YAML indentation contains a tab character (GitHub Actions rejects tabs).",
+                    )
+                )
+            stripped = raw.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            m_if = re.match(r"^if:\s*(.+)$", stripped)
+            if m_if:
+                expr = m_if.group(1).strip()
+                if expr.startswith("!"):
+                    findings.append(
+                        AuditFinding(
+                            "H7",
+                            "error",
+                            f"{rel}:{lineno}",
+                            "Unquoted 'if:' expression starting with '!' is parsed as a YAML tag; use '!=' / '||' or wrap in quotes/${{ ... }}.",
+                        )
+                    )
+            if "${{" in stripped or "}}" in stripped:
+                if stripped.count("${{") != stripped.count("}}"):
+                    findings.append(
+                        AuditFinding(
+                            "H7",
+                            "error",
+                            f"{rel}:{lineno}",
+                            "Unbalanced '${{' / '}}' GitHub Actions expression delimiters on line.",
+                        )
+                    )
+        if yaml_mod is not None:
+            safe_load = getattr(yaml_mod, "safe_load", None)
+            if callable(safe_load):
+                try:
+                    safe_load(text)
+                except Exception as exc:
+                    findings.append(
+                        AuditFinding(
+                            "H7",
+                            "error",
+                            rel,
+                            f"YAML parse error: {exc}",
+                        )
+                    )
+    return findings, scanned
+
+
+def _check_ci_windows_pytest_shell(root: Path) -> list[AuditFinding]:
+    """Flag shell: bash on Windows-matrix steps that run 'pytest tests' (Git Bash drops CTRL_C_EVENT)."""
+    findings: list[AuditFinding] = []
+    ci_file = root / ".github" / "workflows" / "ci.yml"
+    if not ci_file.is_file():
+        return findings
+    lines = ci_file.read_text(encoding="utf-8", errors="replace").splitlines()
+    in_jobs = False
+    current_job: str | None = None
+    job_has_windows = False
+    step_shell_bash = False
+    step_shell_line = 0
+    in_step_run = False
+    step_run_indent = -1
+
+    for lineno, raw in enumerate(lines, start=1):
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        if indent == 0:
+            in_jobs = stripped == "jobs:"
+            current_job = None
+            job_has_windows = False
+            step_shell_bash = False
+            in_step_run = False
+            continue
+        if not in_jobs:
+            continue
+        if indent == 2 and stripped.endswith(":"):
+            current_job = stripped[:-1]
+            job_has_windows = False
+            step_shell_bash = False
+            in_step_run = False
+            continue
+        if current_job is None:
+            continue
+        if "windows-latest" in stripped or "windows-20" in stripped:
+            job_has_windows = True
+        if stripped.startswith("- "):
+            step_shell_bash = False
+            step_shell_line = 0
+            in_step_run = False
+        if re.match(r"^(?:-\s+)?shell:\s*bash\b", stripped):
+            step_shell_bash = True
+            step_shell_line = lineno
+        if re.match(r"^(?:-\s+)?run:\s*", stripped):
+            in_step_run = True
+            step_run_indent = indent
+            if job_has_windows and step_shell_bash and re.search(r"\bpytest\s+tests\b", stripped):
+                findings.append(
+                    AuditFinding(
+                        "H7",
+                        "error",
+                        f".github/workflows/ci.yml:{step_shell_line or lineno}",
+                        "Windows-matrix 'pytest tests' step must not use 'shell: bash' (Git Bash inherits SetConsoleCtrlHandler(NULL, TRUE) and drops ConPTY Ctrl+C).",
+                    )
+                )
+            continue
+        if in_step_run:
+            if indent <= step_run_indent:
+                in_step_run = False
+            elif job_has_windows and step_shell_bash and re.search(r"\bpytest\s+tests\b", stripped):
+                findings.append(
+                    AuditFinding(
+                        "H7",
+                        "error",
+                        f".github/workflows/ci.yml:{step_shell_line or lineno}",
+                        "Windows-matrix 'pytest tests' step must not use 'shell: bash' (Git Bash inherits SetConsoleCtrlHandler(NULL, TRUE) and drops ConPTY Ctrl+C).",
+                    )
+                )
+    return findings
+
+
+def _check_windows_console_ctrl_c_restore(root: Path) -> list[AuditFinding]:
+    """Ensure setup_windows_console() re-enables CTRL_C_EVENT via SetConsoleCtrlHandler(None, False)."""
+    term_file = root / "src" / "penna" / "cli" / "term.py"
+    if not term_file.is_file():
+        return []
+    src = term_file.read_text(encoding="utf-8", errors="replace")
+    try:
+        tree = ast.parse(src, filename=str(term_file))
+    except SyntaxError:
+        return []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == "setup_windows_console":
+            for sub in ast.walk(node):
+                if (
+                    isinstance(sub, ast.Call)
+                    and isinstance(sub.func, ast.Attribute)
+                    and sub.func.attr == "SetConsoleCtrlHandler"
+                    and len(sub.args) == 2
+                    and isinstance(sub.args[0], ast.Constant)
+                    and sub.args[0].value is None
+                    and isinstance(sub.args[1], ast.Constant)
+                    and sub.args[1].value is False
+                ):
+                    return []
+            return [
+                AuditFinding(
+                    "H7",
+                    "error",
+                    f"src/penna/cli/term.py:{node.lineno}",
+                    "setup_windows_console() must call SetConsoleCtrlHandler(None, False) so TUI startup Ctrl+C works when launched from Git Bash/MSYS2.",
+                )
+            ]
+    return []
+
+
+def _check_install_ps1_module_free_hash(root: Path) -> list[AuditFinding]:
+    """Forbid Get-FileHash in install.ps1 (breaks under pwsh -> powershell.exe PSModulePath inheritance)."""
+    ps1 = root / "install.ps1"
+    if not ps1.is_file():
+        return []
+    findings: list[AuditFinding] = []
+    for lineno, raw in enumerate(ps1.read_text(encoding="utf-8", errors="replace").splitlines(), start=1):
+        code = raw.split("#", 1)[0]
+        if re.search(r"\bGet-FileHash\b", code, re.IGNORECASE):
+            findings.append(
+                AuditFinding(
+                    "H7",
+                    "error",
+                    f"install.ps1:{lineno}",
+                    "Avoid Get-FileHash in install.ps1 (breaks when Windows PowerShell 5.1 inherits pwsh PSModulePath); use [System.Security.Cryptography.SHA256]::Create().",
+                )
+            )
+    return findings
+
+
+def check_h7_cross_os_ci_hygiene(root: Path) -> CheckResult:
+    """H7: Guard workflow YAML syntax, Windows ConPTY shell/SIGINT hygiene, and PSModulePath-free install.ps1."""
+    t0 = time.perf_counter()
+    wf_findings, wf_scanned = _check_workflow_yaml_hygiene(root)
+    findings: list[AuditFinding] = [
+        *wf_findings,
+        *_check_ci_windows_pytest_shell(root),
+        *_check_windows_console_ctrl_c_restore(root),
+        *_check_install_ps1_module_free_hash(root),
+    ]
+    dt = time.perf_counter() - t0
+    ok = not any(f.severity == "error" for f in findings)
+    return CheckResult(
+        "H7",
+        "cross-os-ci-hygiene",
+        ok,
+        dt,
+        f"OK ({wf_scanned} workflow(s), Windows shell/CTRL_C_EVENT, and install.ps1 clean)" if ok else findings[0].message,
+        tuple(findings),
+    )
+
+
 def run_audit(root: Path, *, fast: bool = False) -> list[CheckResult]:
-    """Run all H1-H6 harness audit checks against `root`."""
+    """Run all H1-H7 harness audit checks against `root`."""
     return [
         check_h1_wal_first_write(),
         check_h2_trace_seq_reconciliation(),
@@ -636,11 +861,12 @@ def run_audit(root: Path, *, fast: bool = False) -> list[CheckResult]:
         check_h4_render_cache_decoupling(),
         check_h5_ci_budget_and_sharding(root),
         check_h6_test_determinism(root),
+        check_h7_cross_os_ci_hygiene(root),
     ]
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Run Penna harness audit checks (H1-H6).")
+    parser = argparse.ArgumentParser(description="Run Penna harness audit checks (H1-H7).")
     parser.add_argument("--root", type=Path, default=REPO_ROOT, help="Repository root path")
     parser.add_argument("--fast", action="store_true", help="Skip 0.75s live _tick() sleep (for precommit)")
     parser.add_argument("--json", action="store_true", dest="as_json", help="Emit machine-readable JSON")
