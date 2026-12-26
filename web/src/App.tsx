@@ -13,7 +13,7 @@ import {
 } from "lucide-react";
 import { api, PennaWsClient, type WsStatus } from "./api/client";
 import { isRasterImagePath } from "./api/imagePrep";
-import { ChatView } from "./components/ChatView";
+import { ChatView, type DraftOverride } from "./components/ChatView";
 import { CommandPalette, type PaletteCommand } from "./components/CommandPalette";
 import { FilesView } from "./components/FilesView";
 import { FolderPickerModal } from "./components/FolderPickerModal";
@@ -59,6 +59,10 @@ interface PendingDeltas {
   thinking: Record<string, string>;
 }
 
+const EMPTY_ATTACHMENTS: PendingAttachment[] = [];
+const EMPTY_APPROVALS: PendingApproval[] = [];
+const EMPTY_QUESTIONS: PendingQuestion[] = [];
+
 const TAB_SHORTCUT_ORDER: ViewTab[] = [
   "chat",
   "files",
@@ -87,7 +91,7 @@ export const App: React.FC = () => {
   const [runningSessions, setRunningSessions] = useState<Set<string>>(new Set());
   const [approvals, setApprovals] = useState<PendingApproval[]>([]);
   const [questions, setQuestions] = useState<PendingQuestion[]>([]);
-  const [draft, setDraft] = useState("");
+  const [draftOverride, setDraftOverride] = useState<DraftOverride | null>(null);
   const [pendingAttachmentsBySession, setPendingAttachmentsBySession] = useState<
     Record<string, PendingAttachment[]>
   >({});
@@ -103,8 +107,11 @@ export const App: React.FC = () => {
   const deltaTimerRef = useRef<number | null>(null);
   const activeProjectRef = useRef(activeProjectId);
   const activeSessionRef = useRef(activeSessionId);
+  const activeTabRef = useRef(activeTab);
+  const draftRevRef = useRef(0);
   activeProjectRef.current = activeProjectId;
   activeSessionRef.current = activeSessionId;
+  activeTabRef.current = activeTab;
 
   const notify = useCallback((text: string, isError = false) => {
     const id = Date.now() + Math.random();
@@ -563,14 +570,12 @@ export const App: React.FC = () => {
         if (firstProj.sessions.length > 0) {
           const firstSess = firstProj.sessions[0];
           setActiveSessionId(firstSess.id);
-          setDraft(draftStore.get(firstSess.id));
           await loadSessionDetail(firstProj.id, firstSess.id);
         } else {
           try {
             const created = await api.createSession(firstProj.id);
             await refreshProjects();
             setActiveSessionId(created.sessionId);
-            setDraft("");
             await loadSessionDetail(firstProj.id, created.sessionId);
           } catch {
             // Leave empty state
@@ -613,27 +618,30 @@ export const App: React.FC = () => {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
-  const handleSelectProject = (projectId: string) => {
-    setActiveProjectId(projectId);
-    const proj = projects.find((p) => p.id === projectId);
-    maybePromptTrustForProject(proj);
-    if (proj && proj.sessions.length > 0) {
-      const sid = proj.sessions[0].id;
-      setActiveSessionId(sid);
-      setDraft(draftStore.get(sid));
-      void loadSessionDetail(projectId, sid);
-    } else {
-      setActiveSessionId("");
-      setDraft("");
-    }
-  };
+  const handleSelectProject = useCallback(
+    (projectId: string) => {
+      setActiveProjectId(projectId);
+      const proj = projects.find((p) => p.id === projectId);
+      maybePromptTrustForProject(proj);
+      if (proj && proj.sessions.length > 0) {
+        const sid = proj.sessions[0].id;
+        setActiveSessionId(sid);
+        void loadSessionDetail(projectId, sid);
+      } else {
+        setActiveSessionId("");
+      }
+    },
+    [loadSessionDetail, maybePromptTrustForProject, projects]
+  );
 
-  const handleSelectSession = (projectId: string, sessionId: string) => {
-    setActiveProjectId(projectId);
-    setActiveSessionId(sessionId);
-    setDraft(draftStore.get(sessionId));
-    void loadSessionDetail(projectId, sessionId);
-  };
+  const handleSelectSession = useCallback(
+    (projectId: string, sessionId: string) => {
+      setActiveProjectId(projectId);
+      setActiveSessionId(sessionId);
+      void loadSessionDetail(projectId, sessionId);
+    },
+    [loadSessionDetail]
+  );
 
   const handleCreateSession = useCallback(
     async (projectId: string) => {
@@ -643,7 +651,6 @@ export const App: React.FC = () => {
         await refreshProjects();
         setActiveProjectId(projectId);
         setActiveSessionId(res.sessionId);
-        setDraft("");
         setActiveTab("chat");
         await loadSessionDetail(projectId, res.sessionId);
       } catch (err) {
@@ -653,36 +660,37 @@ export const App: React.FC = () => {
     [loadSessionDetail, notify, refreshProjects]
   );
 
-  const handleDeleteSession = async (projectId: string, sessionId: string) => {
-    if (!window.confirm("確定要刪除此對話嗎？本地 WAL 檔案將被移除。")) return;
-    tombstonesRef.current.add(sessionId);
-    try {
-      await api.deleteSession(projectId, sessionId);
-      draftStore.clear(sessionId);
-      setLedger((prev) => {
-        const copy = { ...prev };
-        delete copy[sessionId];
-        return copy;
-      });
-      const updated = await refreshProjects();
-      if (activeSessionId === sessionId) {
-        const proj = updated.find((p) => p.id === projectId);
-        const nextSess = proj?.sessions[0];
-        if (nextSess) {
-          setActiveSessionId(nextSess.id);
-          setDraft(draftStore.get(nextSess.id));
-          await loadSessionDetail(projectId, nextSess.id);
-        } else {
-          setActiveSessionId("");
-          setDraft("");
+  const handleDeleteSession = useCallback(
+    async (projectId: string, sessionId: string) => {
+      if (!window.confirm("確定要刪除此對話嗎？本地 WAL 檔案將被移除。")) return;
+      tombstonesRef.current.add(sessionId);
+      try {
+        await api.deleteSession(projectId, sessionId);
+        draftStore.clear(sessionId);
+        setLedger((prev) => {
+          const copy = { ...prev };
+          delete copy[sessionId];
+          return copy;
+        });
+        const updated = await refreshProjects();
+        if (activeSessionRef.current === sessionId) {
+          const proj = updated.find((p) => p.id === projectId);
+          const nextSess = proj?.sessions[0];
+          if (nextSess) {
+            setActiveSessionId(nextSess.id);
+            await loadSessionDetail(projectId, nextSess.id);
+          } else {
+            setActiveSessionId("");
+          }
         }
+        notify("已刪除對話");
+      } catch (err) {
+        tombstonesRef.current.delete(sessionId);
+        notify(err instanceof Error ? err.message : "刪除對話失敗", true);
       }
-      notify("已刪除對話");
-    } catch (err) {
-      tombstonesRef.current.delete(sessionId);
-      notify(err instanceof Error ? err.message : "刪除對話失敗", true);
-    }
-  };
+    },
+    [loadSessionDetail, notify, refreshProjects]
+  );
 
   const handleAddProject = async (path: string, name?: string) => {
     const res = await api.addProject(path, name);
@@ -691,7 +699,6 @@ export const App: React.FC = () => {
     if (res.project.sessions.length > 0) {
       const sid = res.project.sessions[0].id;
       setActiveSessionId(sid);
-      setDraft(draftStore.get(sid));
       await loadSessionDetail(res.project.id, sid);
     } else {
       await handleCreateSession(res.project.id);
@@ -729,32 +736,52 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleRemoveProject = async (projectId: string) => {
-    if (!window.confirm("從側邊欄移除此專案？（不會刪除磁碟上的任何檔案）")) return;
-    try {
-      await api.removeProject(projectId);
-      const list = await refreshProjects();
-      if (activeProjectId === projectId) {
-        const fallback = list[0];
-        if (fallback) {
-          handleSelectProject(fallback.id);
-        } else {
-          setActiveProjectId("");
-          setActiveSessionId("");
+  const handleRemoveProject = useCallback(
+    async (projectId: string) => {
+      if (!window.confirm("從側邊欄移除此專案？（不會刪除磁碟上的任何檔案）")) return;
+      try {
+        await api.removeProject(projectId);
+        const list = await refreshProjects();
+        if (activeProjectRef.current === projectId) {
+          const fallback = list[0];
+          if (fallback) {
+            handleSelectProject(fallback.id);
+          } else {
+            setActiveProjectId("");
+            setActiveSessionId("");
+          }
         }
+        notify("已從工作區清單移除");
+      } catch (err) {
+        notify(err instanceof Error ? err.message : "移除專案失敗", true);
       }
-      notify("已從工作區清單移除");
-    } catch (err) {
-      notify(err instanceof Error ? err.message : "移除專案失敗", true);
-    }
-  };
+    },
+    [handleSelectProject, notify, refreshProjects]
+  );
 
-  const handleDraftChange = (val: string) => {
-    setDraft(val);
-    if (activeSessionId) {
-      draftStore.set(activeSessionId, val);
-    }
-  };
+  const handleOpenFolder = useCallback(() => setFolderPickerOpen(true), []);
+  const handleOpenPalette = useCallback(() => setPaletteOpen(true), []);
+  const handleInspectTrust = useCallback((proj: ProjectEntry) => {
+    setTrustModalProjectId(proj.id);
+  }, []);
+  const handleCreateSessionVoid = useCallback(
+    (pid: string) => {
+      void handleCreateSession(pid);
+    },
+    [handleCreateSession]
+  );
+  const handleDeleteSessionVoid = useCallback(
+    (pid: string, sid: string) => {
+      void handleDeleteSession(pid, sid);
+    },
+    [handleDeleteSession]
+  );
+  const handleRemoveProjectVoid = useCallback(
+    (pid: string) => {
+      void handleRemoveProject(pid);
+    },
+    [handleRemoveProject]
+  );
 
   const handleAddFiles = useCallback(
     (files: File[]) => {
@@ -875,145 +902,205 @@ export const App: React.FC = () => {
     });
   }, []);
 
-  const handleSend = async (rawText: string) => {
-    const text = rawText.trim();
-    const sid = activeSessionId;
-    const pid = activeProjectId;
-    if (!pid || !sid) return;
-    const curAtts = pendingAttachmentsBySession[sid] ?? [];
-    if (curAtts.some((a) => a.uploading)) return;
-    if (!text && curAtts.length === 0) return;
+  const handleAddWorkspaceFileInline = useCallback(
+    (wp: string) => handleAddWorkspaceFile(wp, false),
+    [handleAddWorkspaceFile]
+  );
 
-    const attachmentIds = curAtts
-      .map((a) => a.attachmentId)
-      .filter((x): x is string => Boolean(x));
-    const workspacePaths = curAtts
-      .map((a) => a.workspacePath)
-      .filter((x): x is string => Boolean(x));
-    const optimisticAttachments = curAtts.map(toOptimisticWebAttachment);
-    const optimisticId = `opt-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    const now = Date.now();
-
-    setDraft("");
-    draftStore.clear(sid);
-    setPendingAttachmentsBySession((prev) => ({ ...prev, [sid]: [] }));
+  const handleClearAttachmentError = useCallback(() => {
+    const sid = activeSessionRef.current;
+    if (!sid) return;
     setAttachmentErrorBySession((prev) => ({ ...prev, [sid]: "" }));
+  }, []);
 
-    const optimisticMsg: WebMessage = {
-      slotId: `optimistic:${optimisticId}`,
-      role: "user",
-      content: text,
-      attachments: optimisticAttachments.length > 0 ? optimisticAttachments : undefined,
-      optimisticId,
-      pending: true,
-    };
+  const handleSend = useCallback(
+    async (rawText: string) => {
+      const text = rawText.trim();
+      const sid = activeSessionRef.current;
+      const pid = activeProjectRef.current;
+      if (!pid || !sid) return;
+      const curAtts = pendingAttachmentsBySession[sid] ?? [];
+      if (curAtts.some((a) => a.uploading)) return;
+      if (!text && curAtts.length === 0) return;
 
-    setLedger((prev) => {
-      const cur = prev[sid] ?? createEmptyEntry(pid, sid);
-      return {
-        ...prev,
-        [sid]: {
-          ...cur,
-          messages: [...cur.messages, optimisticMsg],
-          entryFence: Math.max(cur.entryFence, now),
-          lastError: "",
-        },
-      };
-    });
+      const attachmentIds = curAtts
+        .map((a) => a.attachmentId)
+        .filter((x): x is string => Boolean(x));
+      const workspacePaths = curAtts
+        .map((a) => a.workspacePath)
+        .filter((x): x is string => Boolean(x));
+      const optimisticAttachments = curAtts.map(toOptimisticWebAttachment);
+      const optimisticId = `opt-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const now = Date.now();
 
-    try {
-      await api.sendMessage(pid, sid, {
-        text,
+      draftStore.clear(sid);
+      setPendingAttachmentsBySession((prev) => ({ ...prev, [sid]: [] }));
+      setAttachmentErrorBySession((prev) => ({ ...prev, [sid]: "" }));
+
+      const optimisticMsg: WebMessage = {
+        slotId: `optimistic:${optimisticId}`,
+        role: "user",
+        content: text,
+        attachments: optimisticAttachments.length > 0 ? optimisticAttachments : undefined,
         optimisticId,
-        attachmentIds: attachmentIds.length > 0 ? attachmentIds : undefined,
-        workspacePaths: workspacePaths.length > 0 ? workspacePaths : undefined,
-      });
-    } catch (err) {
+        pending: true,
+      };
+
       setLedger((prev) => {
-        const cur = prev[sid];
-        if (!cur) return prev;
+        const cur = prev[sid] ?? createEmptyEntry(pid, sid);
         return {
           ...prev,
           [sid]: {
             ...cur,
-            messages: cur.messages.filter((m) => m.optimisticId !== optimisticId),
-            lastError: err instanceof Error ? err.message : "送出訊息失敗",
+            messages: [...cur.messages, optimisticMsg],
+            entryFence: Math.max(cur.entryFence, now),
+            lastError: "",
           },
         };
       });
-      if (text) {
-        const restored = draftStore.giveBack(sid, text);
-        if (activeSessionRef.current === sid) {
-          setDraft(restored);
-        }
-      }
-      if (curAtts.length > 0) {
-        setPendingAttachmentsBySession((prev) => ({
-          ...prev,
-          [sid]: giveBackAttachments(prev[sid] ?? [], curAtts),
-        }));
-      }
-      notify(err instanceof Error ? err.message : "送出訊息失敗", true);
-    }
-  };
 
-  const handleStop = async () => {
-    if (!activeProjectId || !activeSessionId) return;
+      try {
+        await api.sendMessage(pid, sid, {
+          text,
+          optimisticId,
+          attachmentIds: attachmentIds.length > 0 ? attachmentIds : undefined,
+          workspacePaths: workspacePaths.length > 0 ? workspacePaths : undefined,
+        });
+      } catch (err) {
+        setLedger((prev) => {
+          const cur = prev[sid];
+          if (!cur) return prev;
+          return {
+            ...prev,
+            [sid]: {
+              ...cur,
+              messages: cur.messages.filter((m) => m.optimisticId !== optimisticId),
+              lastError: err instanceof Error ? err.message : "送出訊息失敗",
+            },
+          };
+        });
+        if (text) {
+          if (activeSessionRef.current === sid && activeTabRef.current === "chat") {
+            draftRevRef.current += 1;
+            setDraftOverride({
+              sessionId: sid,
+              text,
+              rev: draftRevRef.current,
+              prepend: true,
+            });
+          } else {
+            draftStore.giveBack(sid, text);
+          }
+        }
+        if (curAtts.length > 0) {
+          setPendingAttachmentsBySession((prev) => ({
+            ...prev,
+            [sid]: giveBackAttachments(prev[sid] ?? [], curAtts),
+          }));
+        }
+        notify(err instanceof Error ? err.message : "送出訊息失敗", true);
+      }
+    },
+    [notify, pendingAttachmentsBySession]
+  );
+
+  const handleSendVoid = useCallback(
+    (text: string) => {
+      void handleSend(text);
+    },
+    [handleSend]
+  );
+
+  const handleStop = useCallback(async () => {
+    const pid = activeProjectRef.current;
+    const sid = activeSessionRef.current;
+    if (!pid || !sid) return;
     wsRef.current?.sendImmediate({
       type: "stop",
-      projectId: activeProjectId,
-      sessionId: activeSessionId,
+      projectId: pid,
+      sessionId: sid,
     });
     try {
-      await api.stopSession(activeProjectId, activeSessionId);
+      await api.stopSession(pid, sid);
     } catch (err) {
       notify(err instanceof Error ? err.message : "停止執行失敗", true);
     }
-  };
+  }, [notify]);
+
+  const handleStopVoid = useCallback(() => {
+    void handleStop();
+  }, [handleStop]);
 
   const handleChangeMode = useCallback(
     async (mode: PermissionMode) => {
-      if (!activeProjectId || !activeSessionId) return;
+      const pid = activeProjectRef.current;
+      const sid = activeSessionRef.current;
+      if (!pid || !sid) return;
       try {
-        await api.patchSession(activeProjectId, activeSessionId, { mode });
+        await api.patchSession(pid, sid, { mode });
       } catch (err) {
         notify(err instanceof Error ? err.message : "切換模式失敗", true);
       }
     },
-    [activeProjectId, activeSessionId, notify]
+    [notify]
   );
 
-  const handleChangeModel = async (modelNode: string) => {
-    if (!activeProjectId || !activeSessionId || !modelNode) return;
-    try {
-      await api.patchSession(activeProjectId, activeSessionId, { modelNode });
-    } catch (err) {
-      notify(err instanceof Error ? err.message : "切換模型節點失敗", true);
-    }
-  };
+  const handleChangeModeVoid = useCallback(
+    (mode: PermissionMode) => {
+      void handleChangeMode(mode);
+    },
+    [handleChangeMode]
+  );
 
-  const handleDecideApproval = async (
-    requestId: string,
-    action: "allow_once" | "allow_always" | "deny",
-    note = ""
-  ) => {
-    try {
-      await api.decideApproval(requestId, action, note);
-    } catch (err) {
-      notify(err instanceof Error ? err.message : "送出核准決定失敗", true);
-    }
-  };
+  const handleChangeModel = useCallback(
+    async (modelNode: string) => {
+      const pid = activeProjectRef.current;
+      const sid = activeSessionRef.current;
+      if (!pid || !sid || !modelNode) return;
+      try {
+        await api.patchSession(pid, sid, { modelNode });
+      } catch (err) {
+        notify(err instanceof Error ? err.message : "切換模型節點失敗", true);
+      }
+    },
+    [notify]
+  );
 
-  const handleAnswerQuestion = async (
-    requestId: string,
-    answers: { selected: string[]; text?: string; skipped?: boolean }[]
-  ) => {
-    try {
-      await api.answerQuestion(requestId, answers);
-    } catch (err) {
-      notify(err instanceof Error ? err.message : "送出回答失敗", true);
-    }
-  };
+  const handleChangeModelVoid = useCallback(
+    (modelNode: string) => {
+      void handleChangeModel(modelNode);
+    },
+    [handleChangeModel]
+  );
+
+  const handleDecideApproval = useCallback(
+    async (
+      requestId: string,
+      action: "allow_once" | "allow_always" | "deny",
+      note = ""
+    ) => {
+      try {
+        await api.decideApproval(requestId, action, note);
+      } catch (err) {
+        notify(err instanceof Error ? err.message : "送出核准決定失敗", true);
+      }
+    },
+    [notify]
+  );
+
+  const handleAnswerQuestion = useCallback(
+    async (
+      requestId: string,
+      answers: { selected: string[]; text?: string; skipped?: boolean }[]
+    ) => {
+      try {
+        await api.answerQuestion(requestId, answers);
+      } catch (err) {
+        notify(err instanceof Error ? err.message : "送出回答失敗", true);
+      }
+    },
+    [notify]
+  );
 
   const pendingBySession = useMemo(() => {
     const map: Record<string, number> = {};
@@ -1032,8 +1119,24 @@ export const App: React.FC = () => {
     ? projects.find((p) => p.id === trustModalProjectId) ?? null
     : null;
   const activeEntry = activeSessionId ? ledger[activeSessionId] : undefined;
-  const sessionApprovals = approvals.filter((a) => a.sessionId === activeSessionId);
-  const sessionQuestions = questions.filter((q) => q.sessionId === activeSessionId);
+  const activePendingAttachments = activeSessionId
+    ? (pendingAttachmentsBySession[activeSessionId] ?? EMPTY_ATTACHMENTS)
+    : EMPTY_ATTACHMENTS;
+  const activeAttachmentError = activeSessionId
+    ? (attachmentErrorBySession[activeSessionId] ?? "")
+    : "";
+
+  const sessionApprovals = useMemo(() => {
+    if (!activeSessionId || approvals.length === 0) return EMPTY_APPROVALS;
+    const filtered = approvals.filter((a) => a.sessionId === activeSessionId);
+    return filtered.length > 0 ? filtered : EMPTY_APPROVALS;
+  }, [approvals, activeSessionId]);
+
+  const sessionQuestions = useMemo(() => {
+    if (!activeSessionId || questions.length === 0) return EMPTY_QUESTIONS;
+    const filtered = questions.filter((q) => q.sessionId === activeSessionId);
+    return filtered.length > 0 ? filtered : EMPTY_QUESTIONS;
+  }, [questions, activeSessionId]);
 
   const paletteCommands: PaletteCommand[] = useMemo(() => {
     const cmds: PaletteCommand[] = [
@@ -1195,12 +1298,12 @@ export const App: React.FC = () => {
           onSelectTab={setActiveTab}
           onSelectProject={handleSelectProject}
           onSelectSession={handleSelectSession}
-          onCreateSession={(pid) => void handleCreateSession(pid)}
-          onDeleteSession={(pid, sid) => void handleDeleteSession(pid, sid)}
-          onOpenFolder={() => setFolderPickerOpen(true)}
-          onOpenPalette={() => setPaletteOpen(true)}
-          onInspectTrust={(proj) => setTrustModalProjectId(proj.id)}
-          onRemoveProject={(pid) => void handleRemoveProject(pid)}
+          onCreateSession={handleCreateSessionVoid}
+          onDeleteSession={handleDeleteSessionVoid}
+          onOpenFolder={handleOpenFolder}
+          onOpenPalette={handleOpenPalette}
+          onInspectTrust={handleInspectTrust}
+          onRemoveProject={handleRemoveProjectVoid}
         />
 
         <div className={`stage-frame${sidebarCollapsed ? " sidebar-collapsed" : ""}`}>
@@ -1229,26 +1332,21 @@ export const App: React.FC = () => {
             <ChatView
               project={activeProject}
               entry={activeEntry}
-              draft={draft}
-              pendingAttachments={activeSessionId ? pendingAttachmentsBySession[activeSessionId] ?? [] : []}
-              attachmentError={activeSessionId ? attachmentErrorBySession[activeSessionId] ?? "" : ""}
+              draftOverride={draftOverride}
+              pendingAttachments={activePendingAttachments}
+              attachmentError={activeAttachmentError}
               approvals={sessionApprovals}
               questions={sessionQuestions}
-              onDraftChange={handleDraftChange}
-              onSend={(text) => void handleSend(text)}
-              onStop={() => void handleStop()}
+              onSend={handleSendVoid}
+              onStop={handleStopVoid}
               onAddFiles={handleAddFiles}
-              onAddWorkspaceFile={(wp) => handleAddWorkspaceFile(wp, false)}
+              onAddWorkspaceFile={handleAddWorkspaceFileInline}
               onRemoveAttachment={handleRemoveAttachment}
-              onClearAttachmentError={() => {
-                if (activeSessionId) {
-                  setAttachmentErrorBySession((prev) => ({ ...prev, [activeSessionId]: "" }));
-                }
-              }}
-              onChangeMode={(m) => void handleChangeMode(m)}
-              onChangeModel={(n) => void handleChangeModel(n)}
-              onOpenFolder={() => setFolderPickerOpen(true)}
-              onOpenPalette={() => setPaletteOpen(true)}
+              onClearAttachmentError={handleClearAttachmentError}
+              onChangeMode={handleChangeModeVoid}
+              onChangeModel={handleChangeModelVoid}
+              onOpenFolder={handleOpenFolder}
+              onOpenPalette={handleOpenPalette}
               onSelectTab={setActiveTab}
               onDecideApproval={handleDecideApproval}
               onAnswerQuestion={handleAnswerQuestion}
@@ -1272,7 +1370,12 @@ export const App: React.FC = () => {
               onRewindCompleted={(restoredPrompt) => {
                 if (restoredPrompt && activeSessionId) {
                   draftStore.set(activeSessionId, restoredPrompt);
-                  setDraft(restoredPrompt);
+                  draftRevRef.current += 1;
+                  setDraftOverride({
+                    sessionId: activeSessionId,
+                    text: restoredPrompt,
+                    rev: draftRevRef.current,
+                  });
                 }
                 if (activeProjectId && activeSessionId) {
                   void loadSessionDetail(activeProjectId, activeSessionId);

@@ -5,7 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -25,6 +27,9 @@ __all__ = [
 
 _REGISTRY_FILENAME = "web_projects.json"
 _MAX_SCAN_BYTES = 128 * 1024
+_SESSION_SUMMARY_CACHE_MAX = 2048
+_SESSION_SUMMARY_CACHE_LOCK = threading.Lock()
+_SESSION_SUMMARY_CACHE: OrderedDict[tuple[str, int, int], SessionSummary] = OrderedDict()
 
 
 def make_project_id(resolved_path: Path) -> str:
@@ -102,6 +107,12 @@ def _scan_one_session(project_id: str, layout: SessionLayout) -> SessionSummary 
         st = path.stat()
     except OSError:
         return None
+    cache_key = (str(path), st.st_mtime_ns, st.st_size)
+    with _SESSION_SUMMARY_CACHE_LOCK:
+        cached = _SESSION_SUMMARY_CACHE.get(cache_key)
+        if cached is not None and cached.project_id == project_id:
+            _SESSION_SUMMARY_CACHE.move_to_end(cache_key)
+            return cached
     title = ""
     msg_count = 0
     try:
@@ -133,7 +144,7 @@ def _scan_one_session(project_id: str, layout: SessionLayout) -> SessionSummary 
     except OSError:
         return None
 
-    return SessionSummary(
+    summary = SessionSummary(
         id=layout.session_id,
         project_id=project_id,
         title=title or f"Session {layout.session_id[:15]}",
@@ -141,6 +152,12 @@ def _scan_one_session(project_id: str, layout: SessionLayout) -> SessionSummary 
         message_count=msg_count,
         size_bytes=st.st_size,
     )
+    with _SESSION_SUMMARY_CACHE_LOCK:
+        _SESSION_SUMMARY_CACHE[cache_key] = summary
+        _SESSION_SUMMARY_CACHE.move_to_end(cache_key)
+        while len(_SESSION_SUMMARY_CACHE) > _SESSION_SUMMARY_CACHE_MAX:
+            _SESSION_SUMMARY_CACHE.popitem(last=False)
+    return summary
 
 
 def scan_session_summaries(project_id: str, workdir: Path, *, limit: int = 200) -> list[SessionSummary]:

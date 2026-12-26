@@ -988,7 +988,7 @@ class SessionManager:
                 running=bool(managed and managed.running),
                 pending_count=pending_counts.get(summary.id, 0),
             )
-        for (pid, sid), managed in self._sessions.items():
+        for (pid, sid), managed in list(self._sessions.items()):
             if pid != project_id or sid in by_id:
                 continue
             first_user = next(

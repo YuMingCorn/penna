@@ -1,6 +1,6 @@
 /** Chunked virtualized code/diff/log block and XSS-safe Markdown renderer. */
 
-import React, { useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Check, Copy } from "lucide-react";
 
 const MAX_INLINE_LINE_CHARS = 4000;
@@ -16,7 +16,7 @@ interface VirtualizedBlockProps {
   title?: string;
 }
 
-export const VirtualizedBlock: React.FC<VirtualizedBlockProps> = ({
+export const VirtualizedBlock: React.FC<VirtualizedBlockProps> = React.memo(({
   text,
   language = "",
   maxHeight = 420,
@@ -28,6 +28,16 @@ export const VirtualizedBlock: React.FC<VirtualizedBlockProps> = ({
   const [expandedLines, setExpandedLines] = useState<Set<number>>(() => new Set());
   const [copied, setCopied] = useState(false);
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const scrollRafRef = useRef<number | null>(null);
+  const pendingScrollTopRef = useRef(0);
+
+  useEffect(() => {
+    return () => {
+      if (scrollRafRef.current !== null) {
+        window.cancelAnimationFrame(scrollRafRef.current);
+      }
+    };
+  }, []);
 
   const virtualized = lines.length > VIRTUALIZE_THRESHOLD;
   const visibleCount = Math.ceil(maxHeight / LINE_HEIGHT_PX);
@@ -101,7 +111,14 @@ export const VirtualizedBlock: React.FC<VirtualizedBlockProps> = ({
         className="vblock-scroll"
         style={{ maxHeight }}
         onScroll={(e) => {
-          if (virtualized) setScrollTop(e.currentTarget.scrollTop);
+          if (!virtualized) return;
+          pendingScrollTopRef.current = e.currentTarget.scrollTop;
+          if (scrollRafRef.current === null) {
+            scrollRafRef.current = window.requestAnimationFrame(() => {
+              scrollRafRef.current = null;
+              setScrollTop(pendingScrollTopRef.current);
+            });
+          }
         }}
       >
         {virtualized && topPad > 0 && <div style={{ height: topPad }} />}
@@ -110,7 +127,7 @@ export const VirtualizedBlock: React.FC<VirtualizedBlockProps> = ({
       </div>
     </div>
   );
-};
+});
 
 /** Safe inline markdown formatter (inline code, bold, links) without innerHTML. */
 function renderInline(text: string): React.ReactNode[] {
@@ -153,8 +170,8 @@ function renderInline(text: string): React.ReactNode[] {
   return nodes;
 }
 
-export const MarkdownContent: React.FC<{ text: string }> = ({ text }) => {
-  const blocks = useMemo(() => {
+export const MarkdownContent: React.FC<{ text: string }> = React.memo(({ text }) => {
+  const renderedBlocks = useMemo(() => {
     const out: ({ kind: "code"; lang: string; content: string } | { kind: "text"; content: string })[] = [];
     const fenceRe = /```([^\n`]*)\n([\s\S]*?)```/g;
     let last = 0;
@@ -169,58 +186,54 @@ export const MarkdownContent: React.FC<{ text: string }> = ({ text }) => {
     if (last < text.length) {
       out.push({ kind: "text", content: text.slice(last) });
     }
-    return out;
+    return out.map((block, idx) => {
+      if (block.kind === "code") {
+        const isDiff = block.lang === "diff" || block.lang === "patch";
+        return (
+          <VirtualizedBlock
+            key={idx}
+            text={block.content}
+            language={block.lang || "code"}
+            isDiff={isDiff}
+            maxHeight={360}
+          />
+        );
+      }
+      const paragraphs = block.content.split(/\n{2,}/);
+      return (
+        <React.Fragment key={idx}>
+          {paragraphs.map((para, pIdx) => {
+            const trimmed = para.trim();
+            if (!trimmed) return null;
+            if (trimmed.startsWith("### ")) {
+              return <h3 key={pIdx}>{renderInline(trimmed.slice(4))}</h3>;
+            }
+            if (trimmed.startsWith("## ")) {
+              return <h2 key={pIdx}>{renderInline(trimmed.slice(3))}</h2>;
+            }
+            if (trimmed.startsWith("# ")) {
+              return <h1 key={pIdx}>{renderInline(trimmed.slice(2))}</h1>;
+            }
+            const lines = trimmed.split("\n");
+            if (lines.every((ln) => /^[-*]\s+/.test(ln.trim()))) {
+              return (
+                <ul key={pIdx}>
+                  {lines.map((ln, lIdx) => (
+                    <li key={lIdx}>{renderInline(ln.trim().replace(/^[-*]\s+/, ""))}</li>
+                  ))}
+                </ul>
+              );
+            }
+            return (
+              <p key={pIdx} style={{ whiteSpace: "pre-wrap" }}>
+                {renderInline(trimmed)}
+              </p>
+            );
+          })}
+        </React.Fragment>
+      );
+    });
   }, [text]);
 
-  return (
-    <div className="md-body">
-      {blocks.map((block, idx) => {
-        if (block.kind === "code") {
-          const isDiff = block.lang === "diff" || block.lang === "patch";
-          return (
-            <VirtualizedBlock
-              key={idx}
-              text={block.content}
-              language={block.lang || "code"}
-              isDiff={isDiff}
-              maxHeight={360}
-            />
-          );
-        }
-        const paragraphs = block.content.split(/\n{2,}/);
-        return (
-          <React.Fragment key={idx}>
-            {paragraphs.map((para, pIdx) => {
-              const trimmed = para.trim();
-              if (!trimmed) return null;
-              if (trimmed.startsWith("### ")) {
-                return <h3 key={pIdx}>{renderInline(trimmed.slice(4))}</h3>;
-              }
-              if (trimmed.startsWith("## ")) {
-                return <h2 key={pIdx}>{renderInline(trimmed.slice(3))}</h2>;
-              }
-              if (trimmed.startsWith("# ")) {
-                return <h1 key={pIdx}>{renderInline(trimmed.slice(2))}</h1>;
-              }
-              const lines = trimmed.split("\n");
-              if (lines.every((ln) => /^[-*]\s+/.test(ln.trim()))) {
-                return (
-                  <ul key={pIdx}>
-                    {lines.map((ln, lIdx) => (
-                      <li key={lIdx}>{renderInline(ln.trim().replace(/^[-*]\s+/, ""))}</li>
-                    ))}
-                  </ul>
-                );
-              }
-              return (
-                <p key={pIdx} style={{ whiteSpace: "pre-wrap" }}>
-                  {renderInline(trimmed)}
-                </p>
-              );
-            })}
-          </React.Fragment>
-        );
-      })}
-    </div>
-  );
-};
+  return <div className="md-body">{renderedBlocks}</div>;
+});

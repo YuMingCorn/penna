@@ -5,9 +5,12 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Protocol
+
+from starlette.websockets import WebSocketDisconnect
 
 __all__ = [
     "HARD_QUEUE_BYTES",
@@ -42,11 +45,13 @@ class WsClient:
     hard_frames: int = HARD_QUEUE_FRAMES
     soft_bytes: int = SOFT_QUEUE_BYTES
     hard_bytes: int = HARD_QUEUE_BYTES
-    _queue: asyncio.Queue[str | None] = field(init=False, repr=False)
+    _queue: asyncio.Queue[tuple[str, int] | None] = field(init=False, repr=False)
     _queued_bytes: int = field(default=0, init=False)
     _closed: bool = field(default=False, init=False)
     _dropped_count: int = field(default=0, init=False)
     _writer_task: asyncio.Task[None] | None = field(default=None, init=False, repr=False)
+    _loop: asyncio.AbstractEventLoop | None = field(default=None, init=False, repr=False)
+    _loop_thread_id: int | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self._queue = asyncio.Queue(maxsize=self.hard_frames + 8)
@@ -62,13 +67,13 @@ class WsClient:
     def start(self, on_disconnect: Callable[[WsClient], None]) -> None:
         """Start the dedicated background writer loop for this WebSocket client."""
         if self._writer_task is None:
+            self._loop = asyncio.get_running_loop()
+            self._loop_thread_id = threading.get_ident()
             self._writer_task = asyncio.create_task(self._write_loop(on_disconnect))
 
-    def enqueue(self, serialized: str, *, droppable: bool) -> bool:
-        """Queue a JSON text frame; drops droppable frames above soft cap and closes client above hard cap."""
+    def _enqueue_on_loop(self, serialized: str, frame_bytes: int, droppable: bool) -> bool:
         if self._closed:
             return False
-        frame_bytes = len(serialized.encode("utf-8"))
         qsize = self._queue.qsize()
         if droppable and (qsize >= self.soft_frames or self._queued_bytes + frame_bytes >= self.soft_bytes):
             self._dropped_count += 1
@@ -77,12 +82,25 @@ class WsClient:
             self.mark_slow_and_close()
             return False
         try:
-            self._queue.put_nowait(serialized)
+            self._queue.put_nowait((serialized, frame_bytes))
         except asyncio.QueueFull:
             self.mark_slow_and_close()
             return False
         self._queued_bytes += frame_bytes
         return True
+
+    def enqueue(self, serialized: str, *, droppable: bool) -> bool:
+        """Queue a JSON text frame; drops droppable frames above soft cap and closes client above hard cap."""
+        if self._closed:
+            return False
+        frame_bytes = len(serialized.encode("utf-8"))
+        loop = self._loop
+        if loop is not None and self._loop_thread_id is not None and threading.get_ident() != self._loop_thread_id:
+            if loop.is_closed():
+                return False
+            loop.call_soon_threadsafe(self._enqueue_on_loop, serialized, frame_bytes, droppable)
+            return True
+        return self._enqueue_on_loop(serialized, frame_bytes, droppable)
 
     def mark_slow_and_close(self) -> None:
         """Close a stalled subscriber with policy-violation status 1008 without blocking broadcast."""
@@ -111,19 +129,20 @@ class WsClient:
         await self._close_socket(code, reason)
 
     async def _close_socket(self, code: int, reason: str) -> None:
-        with contextlib.suppress(OSError, RuntimeError):
+        with contextlib.suppress(OSError, RuntimeError, WebSocketDisconnect):
             await self.socket.close(code=code, reason=reason)
 
     async def _write_loop(self, on_disconnect: Callable[[WsClient], None]) -> None:
         try:
             while True:
-                payload = await self._queue.get()
-                if payload is None:
+                item = await self._queue.get()
+                if item is None:
                     break
-                self._queued_bytes = max(0, self._queued_bytes - len(payload.encode("utf-8")))
+                payload, frame_bytes = item
+                self._queued_bytes = max(0, self._queued_bytes - frame_bytes)
                 async with asyncio.timeout(WRITE_TIMEOUT_S):
                     await self.socket.send_text(payload)
-        except (asyncio.CancelledError, TimeoutError, OSError, RuntimeError):
+        except (asyncio.CancelledError, TimeoutError, OSError, RuntimeError, WebSocketDisconnect):
             pass
         finally:
             self._closed = True

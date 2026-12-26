@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import mimetypes
@@ -73,26 +74,22 @@ async def _json_body(request: Request) -> dict[str, object]:
     return {str(k): v for k, v in raw.items()}
 
 
-async def file_tree(request: Request) -> JSONResponse:
+def _list_file_tree_sync(project_path: str, rel: str, show_hidden: bool) -> tuple[int, dict[str, object]]:
+    root = Path(project_path).resolve()
     try:
-        root = _project_root(request)
-        rel = request.query_params.get("path", "").strip()
-        show_hidden = request.query_params.get("hidden", "") in {"1", "true"}
         target = contain_path(root, rel or ".", mode="follow_all", allow_root=True)
-    except KeyError as exc:
-        return JSONResponse({"error": str(exc)}, status_code=404)
     except PathContainmentError as exc:
-        return JSONResponse({"error": str(exc)}, status_code=403)
+        return 403, {"error": str(exc)}
 
     if not target.is_dir():
-        return JSONResponse({"error": "Not a directory."}, status_code=400)
+        return 400, {"error": "Not a directory."}
 
     entries: list[dict[str, object]] = []
     truncated = False
     try:
         children = sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
     except OSError as exc:
-        return JSONResponse({"error": f"Failed to read directory: {exc}"}, status_code=500)
+        return 500, {"error": f"Failed to read directory: {exc}"}
 
     for child in children:
         if not show_hidden and child.name in _DEFAULT_SKIP_DIRS:
@@ -118,142 +115,166 @@ async def file_tree(request: Request) -> JSONResponse:
                 "mtime": st.st_mtime,
             }
         )
-    return JSONResponse(
-        {
-            "path": "" if target == root else target.relative_to(root).as_posix(),
-            "entries": entries,
-            "truncated": truncated,
-        }
-    )
+    return 200, {
+        "path": "" if target == root else target.relative_to(root).as_posix(),
+        "entries": entries,
+        "truncated": truncated,
+    }
 
 
-async def read_file_api(request: Request) -> JSONResponse:
+async def file_tree(request: Request) -> JSONResponse:
+    pid = str(request.path_params["project_id"])
+    entry = _manager(request).registry.get(pid)
+    if entry is None:
+        return JSONResponse({"error": f"Unknown project: {pid}"}, status_code=404)
+    rel = request.query_params.get("path", "").strip()
+    show_hidden = request.query_params.get("hidden", "") in {"1", "true"}
+    status_code, payload = await asyncio.to_thread(_list_file_tree_sync, entry.path, rel, show_hidden)
+    return JSONResponse(payload, status_code=status_code)
+
+
+def _read_file_sync(project_path: str, rel: str) -> tuple[int, dict[str, object]]:
+    root = Path(project_path).resolve()
     try:
-        root = _project_root(request)
-        rel = request.query_params.get("path", "").strip()
         target = contain_path(root, rel, mode="follow_all", allow_root=False)
-    except KeyError as exc:
-        return JSONResponse({"error": str(exc)}, status_code=404)
     except PathContainmentError as exc:
-        return JSONResponse({"error": str(exc)}, status_code=403)
+        return 403, {"error": str(exc)}
 
     if not target.is_file():
-        return JSONResponse({"error": "File not found."}, status_code=404)
+        return 404, {"error": "File not found."}
     st = target.stat()
     suffix = target.suffix.lower()
     previewable = suffix in _PREVIEWABLE_SUFFIXES
     image_previewable = suffix in _IMAGE_PREVIEW_SUFFIXES and not is_sensitive_preview_path(root, target)
     preview_kind = "image" if image_previewable else ("html" if previewable else "none")
     if image_previewable:
-        return JSONResponse(
-            {
-                "path": target.relative_to(root).as_posix(),
-                "binary": True,
-                "isBinary": True,
-                "tooLarge": st.st_size > _MAX_PREVIEW_BYTES,
-                "truncated": False,
-                "previewable": False,
-                "imagePreviewable": True,
-                "previewKind": preview_kind,
-                "size": st.st_size,
-                "mtime": st.st_mtime,
-                "sha256": "",
-                "content": "",
-            }
-        )
+        return 200, {
+            "path": target.relative_to(root).as_posix(),
+            "binary": True,
+            "isBinary": True,
+            "tooLarge": st.st_size > _MAX_PREVIEW_BYTES,
+            "truncated": False,
+            "previewable": False,
+            "imagePreviewable": True,
+            "previewKind": preview_kind,
+            "size": st.st_size,
+            "mtime": st.st_mtime,
+            "sha256": "",
+            "content": "",
+        }
     if st.st_size > _MAX_EDIT_BYTES:
-        return JSONResponse(
-            {
-                "path": target.relative_to(root).as_posix(),
-                "binary": False,
-                "isBinary": False,
-                "tooLarge": True,
-                "truncated": True,
-                "previewable": previewable,
-                "imagePreviewable": False,
-                "previewKind": preview_kind,
-                "size": st.st_size,
-                "mtime": st.st_mtime,
-                "sha256": "",
-                "content": "",
-            }
-        )
-    raw = target.read_bytes()
-    if b"\x00" in raw[:8192]:
-        return JSONResponse(
-            {
-                "path": target.relative_to(root).as_posix(),
-                "binary": True,
-                "isBinary": True,
-                "tooLarge": False,
-                "truncated": False,
-                "previewable": False,
-                "imagePreviewable": False,
-                "previewKind": "none",
-                "size": st.st_size,
-                "mtime": st.st_mtime,
-                "sha256": "",
-                "content": "",
-            }
-        )
-    text = raw.decode("utf-8", errors="replace")
-    digest = hashlib.sha256(raw).hexdigest()
-    return JSONResponse(
-        {
+        return 200, {
             "path": target.relative_to(root).as_posix(),
             "binary": False,
             "isBinary": False,
-            "tooLarge": False,
-            "truncated": False,
+            "tooLarge": True,
+            "truncated": True,
             "previewable": previewable,
             "imagePreviewable": False,
             "previewKind": preview_kind,
             "size": st.st_size,
             "mtime": st.st_mtime,
-            "sha256": digest,
-            "content": text,
+            "sha256": "",
+            "content": "",
         }
-    )
+    raw = target.read_bytes()
+    if b"\x00" in raw[:8192]:
+        return 200, {
+            "path": target.relative_to(root).as_posix(),
+            "binary": True,
+            "isBinary": True,
+            "tooLarge": False,
+            "truncated": False,
+            "previewable": False,
+            "imagePreviewable": False,
+            "previewKind": "none",
+            "size": st.st_size,
+            "mtime": st.st_mtime,
+            "sha256": "",
+            "content": "",
+        }
+    text = raw.decode("utf-8", errors="replace")
+    digest = hashlib.sha256(raw).hexdigest()
+    return 200, {
+        "path": target.relative_to(root).as_posix(),
+        "binary": False,
+        "isBinary": False,
+        "tooLarge": False,
+        "truncated": False,
+        "previewable": previewable,
+        "imagePreviewable": False,
+        "previewKind": preview_kind,
+        "size": st.st_size,
+        "mtime": st.st_mtime,
+        "sha256": digest,
+        "content": text,
+    }
+
+
+async def read_file_api(request: Request) -> JSONResponse:
+    pid = str(request.path_params["project_id"])
+    entry = _manager(request).registry.get(pid)
+    if entry is None:
+        return JSONResponse({"error": f"Unknown project: {pid}"}, status_code=404)
+    rel = request.query_params.get("path", "").strip()
+    status_code, payload = await asyncio.to_thread(_read_file_sync, entry.path, rel)
+    return JSONResponse(payload, status_code=status_code)
+
+
+def _write_file_sync(
+    project_path: str,
+    rel: str,
+    content: str,
+    expected_sha: object,
+) -> tuple[int, dict[str, object]]:
+    root = Path(project_path).resolve()
+    try:
+        target = contain_path(root, rel, mode="follow_all", allow_root=False)
+    except PathContainmentError as exc:
+        return 403, {"error": str(exc)}
+
+    if isinstance(expected_sha, str) and expected_sha and target.is_file():
+        current_sha = hashlib.sha256(target.read_bytes()).hexdigest()
+        if current_sha != expected_sha:
+            return 409, {"error": "File changed on disk since it was opened. Reload before saving."}
+
+    encoded = content.encode("utf-8")
+    if len(encoded) > _MAX_EDIT_BYTES:
+        return 413, {"error": "File exceeds 2 MB editor save limit."}
+    target.parent.mkdir(parents=True, exist_ok=True)
+    write_atomic(target, encoded)
+    st = target.stat()
+    return 200, {
+        "ok": True,
+        "path": target.relative_to(root).as_posix(),
+        "size": st.st_size,
+        "mtime": st.st_mtime,
+        "sha256": hashlib.sha256(encoded).hexdigest(),
+    }
 
 
 async def write_file_api(request: Request) -> JSONResponse:
     """User-initiated direct file save inside the selected workspace (no AI approval gate)."""
+    pid = str(request.path_params["project_id"])
+    entry = _manager(request).registry.get(pid)
+    if entry is None:
+        return JSONResponse({"error": f"Unknown project: {pid}"}, status_code=404)
     try:
-        root = _project_root(request)
         body = await _json_body(request)
-        rel = str(body.get("path") or "").strip()
-        content = body.get("content")
-        if not isinstance(content, str):
-            return JSONResponse({"error": "content must be a string."}, status_code=400)
-        target = contain_path(root, rel, mode="follow_all", allow_root=False)
-    except KeyError as exc:
-        return JSONResponse({"error": str(exc)}, status_code=404)
-    except PathContainmentError as exc:
-        return JSONResponse({"error": str(exc)}, status_code=403)
     except ValueError as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)
-
-    expected_sha = body.get("expectedSha256")
-    if isinstance(expected_sha, str) and expected_sha and target.is_file():
-        current_sha = hashlib.sha256(target.read_bytes()).hexdigest()
-        if current_sha != expected_sha:
-            return JSONResponse({"error": "File changed on disk since it was opened. Reload before saving."}, status_code=409)
-
-    encoded = content.encode("utf-8")
-    if len(encoded) > _MAX_EDIT_BYTES:
-        return JSONResponse({"error": "File exceeds 2 MB editor save limit."}, status_code=413)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    write_atomic(target, encoded)
-    st = target.stat()
-    return JSONResponse(
-        {
-            "ok": True,
-            "path": target.relative_to(root).as_posix(),
-            "size": st.st_size,
-            "mtime": st.st_mtime,
-            "sha256": hashlib.sha256(encoded).hexdigest(),
-        }
+    rel = str(body.get("path") or "").strip()
+    content = body.get("content")
+    if not isinstance(content, str):
+        return JSONResponse({"error": "content must be a string."}, status_code=400)
+    status_code, payload = await asyncio.to_thread(
+        _write_file_sync,
+        entry.path,
+        rel,
+        content,
+        body.get("expectedSha256"),
     )
+    return JSONResponse(payload, status_code=status_code)
 
 
 async def create_entry_api(request: Request) -> JSONResponse:
@@ -340,15 +361,11 @@ def _run_git(root: Path, *args: str) -> tuple[int, str]:
         return 1, ""
 
 
-async def git_diff_api(request: Request) -> JSONResponse:
-    try:
-        root = _project_root(request)
-    except KeyError as exc:
-        return JSONResponse({"error": str(exc)}, status_code=404)
-
+def _git_diff_sync(project_path: str, target_file: str) -> tuple[int, dict[str, object]]:
+    root = Path(project_path).resolve()
     code, status_out = _run_git(root, "status", "--porcelain=v1")
     if code != 0:
-        return JSONResponse({"isGit": False, "branch": "", "statusLines": [], "files": [], "diff": "", "truncated": False})
+        return 200, {"isGit": False, "branch": "", "statusLines": [], "files": [], "diff": "", "truncated": False}
 
     _bc, branch_out = _run_git(root, "rev-parse", "--abbrev-ref", "HEAD")
     branch = branch_out.strip() or "HEAD"
@@ -359,13 +376,12 @@ async def git_diff_api(request: Request) -> JSONResponse:
             continue
         files.append({"status": line[:2].strip() or "M", "path": line[3:].strip()})
 
-    target_file = request.query_params.get("path", "").strip()
     if target_file:
         try:
             contained = contain_path(root, target_file, mode="follow_all", allow_root=False)
             rel = contained.relative_to(root).as_posix()
         except PathContainmentError as exc:
-            return JSONResponse({"error": str(exc)}, status_code=403)
+            return 403, {"error": str(exc)}
         _dc, diff_out = _run_git(root, "diff", "HEAD", "--", rel)
         if not diff_out:
             _dc2, diff_out = _run_git(root, "diff", "--", rel)
@@ -379,16 +395,24 @@ async def git_diff_api(request: Request) -> JSONResponse:
     if len(raw_diff) > _MAX_DIFF_BYTES:
         diff_out = raw_diff[:_MAX_DIFF_BYTES].decode("utf-8", errors="ignore")
         truncated = True
-    return JSONResponse(
-        {
-            "isGit": True,
-            "branch": branch,
-            "statusLines": status_lines,
-            "files": files,
-            "diff": diff_out,
-            "truncated": truncated,
-        }
-    )
+    return 200, {
+        "isGit": True,
+        "branch": branch,
+        "statusLines": status_lines,
+        "files": files,
+        "diff": diff_out,
+        "truncated": truncated,
+    }
+
+
+async def git_diff_api(request: Request) -> JSONResponse:
+    pid = str(request.path_params["project_id"])
+    entry = _manager(request).registry.get(pid)
+    if entry is None:
+        return JSONResponse({"error": f"Unknown project: {pid}"}, status_code=404)
+    target_file = request.query_params.get("path", "").strip()
+    status_code, payload = await asyncio.to_thread(_git_diff_sync, entry.path, target_file)
+    return JSONResponse(payload, status_code=status_code)
 
 
 async def sandboxed_preview(request: Request) -> Response:

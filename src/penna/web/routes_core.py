@@ -100,8 +100,7 @@ async def health(request: Request) -> JSONResponse:
     )
 
 
-async def list_projects(request: Request) -> JSONResponse:
-    mgr = _get_manager(request)
+def _list_projects_sync(mgr: SessionManager) -> list[dict[str, object]]:
     projects: list[dict[str, object]] = []
     for entry in mgr.registry.list_projects():
         payload = entry.to_payload()
@@ -117,15 +116,25 @@ async def list_projects(request: Request) -> JSONResponse:
             if isinstance(raw_pending, int):
                 pending_total += raw_pending
         payload["pendingCount"] = pending_total
-        payload["trust"] = mgr.workspace_trust_payload(Path(entry.path)) if Path(entry.path).is_dir() else {
-            "status": "restricted",
-            "restricted": True,
-            "trustRoot": entry.path,
-            "hasRisks": False,
-            "risks": [],
-            "trustFile": "",
-        }
+        payload["trust"] = (
+            mgr.workspace_trust_payload(Path(entry.path))
+            if payload.get("exists")
+            else {
+                "status": "restricted",
+                "restricted": True,
+                "trustRoot": entry.path,
+                "hasRisks": False,
+                "risks": [],
+                "trustFile": "",
+            }
+        )
         projects.append(payload)
+    return projects
+
+
+async def list_projects(request: Request) -> JSONResponse:
+    mgr = _get_manager(request)
+    projects = await asyncio.to_thread(_list_projects_sync, mgr)
     return JSONResponse({"projects": projects})
 
 
@@ -210,36 +219,31 @@ def _breadcrumbs_for(target: Path) -> list[dict[str, str]]:
     return crumbs
 
 
-async def browse_system_dirs(request: Request) -> JSONResponse:
-    """List local directories for the IDE-style Open Folder browser modal."""
-    mgr = _get_manager(request)
-    raw_path = request.query_params.get("path", "").strip()
-    quick = _quick_access_dirs(mgr.initial_workdir)
+def _browse_system_dirs_sync(initial_workdir: Path, raw_path: str) -> tuple[int, dict[str, object]]:
+    quick = _quick_access_dirs(initial_workdir)
     if not raw_path:
         if sys.platform == "win32":
-            return JSONResponse(
-                {
-                    "current": "",
-                    "parent": "",
-                    "breadcrumbs": [],
-                    "quickAccess": quick,
-                    "entries": _windows_drives(),
-                }
-            )
+            return 200, {
+                "current": "",
+                "parent": "",
+                "breadcrumbs": [],
+                "quickAccess": quick,
+                "entries": _windows_drives(),
+            }
         target = Path.home().resolve()
     else:
         try:
             target = Path(raw_path).expanduser().resolve()
         except OSError as exc:
-            return JSONResponse({"error": f"Invalid path: {exc}"}, status_code=400)
+            return 400, {"error": f"Invalid path: {exc}"}
         if not target.is_dir():
-            return JSONResponse({"error": f"Directory not found: {target}"}, status_code=404)
+            return 404, {"error": f"Directory not found: {target}"}
 
     entries: list[dict[str, object]] = []
     try:
         children = sorted(target.iterdir(), key=lambda p: p.name.lower())
     except OSError as exc:
-        return JSONResponse({"error": f"Cannot list directory: {exc}"}, status_code=403)
+        return 403, {"error": f"Cannot list directory: {exc}"}
 
     for child in children:
         if len(entries) >= 300:
@@ -259,15 +263,21 @@ async def browse_system_dirs(request: Request) -> JSONResponse:
             continue
 
     parent_path = "" if target.parent == target else str(target.parent)
-    return JSONResponse(
-        {
-            "current": str(target),
-            "parent": parent_path,
-            "breadcrumbs": _breadcrumbs_for(target),
-            "quickAccess": quick,
-            "entries": entries,
-        }
-    )
+    return 200, {
+        "current": str(target),
+        "parent": parent_path,
+        "breadcrumbs": _breadcrumbs_for(target),
+        "quickAccess": quick,
+        "entries": entries,
+    }
+
+
+async def browse_system_dirs(request: Request) -> JSONResponse:
+    """List local directories for the IDE-style Open Folder browser modal."""
+    mgr = _get_manager(request)
+    raw_path = request.query_params.get("path", "").strip()
+    status_code, payload = await asyncio.to_thread(_browse_system_dirs_sync, mgr.initial_workdir, raw_path)
+    return JSONResponse(payload, status_code=status_code)
 
 
 def _pick_folder_native_sync() -> tuple[str, str]:
@@ -363,7 +373,7 @@ async def get_session(request: Request) -> JSONResponse:
     pid = str(request.path_params["project_id"])
     sid = str(request.path_params["session_id"])
     try:
-        payload = mgr.session_detail_payload(pid, sid)
+        payload = await asyncio.to_thread(mgr.session_detail_payload, pid, sid)
     except (KeyError, FileNotFoundError) as exc:
         return JSONResponse({"error": str(exc)}, status_code=404)
     return JSONResponse(payload)
@@ -638,6 +648,29 @@ async def answer_question(request: Request) -> JSONResponse:
     return JSONResponse({"ok": True, "requestId": req_id})
 
 
+def _read_tool_output_sync(raw_path: str, offset: int) -> tuple[int, dict[str, object]]:
+    candidate = Path(os.path.realpath(raw_path))
+    allowed_root = Path(os.path.realpath(str(user_config_dir())))
+    try:
+        candidate.relative_to(allowed_root)
+    except ValueError:
+        return 403, {"error": "Tool output path outside Penna storage directory."}
+    if not candidate.is_file():
+        return 404, {"error": "Output file not found."}
+    total = candidate.stat().st_size
+    with candidate.open("rb") as fh:
+        fh.seek(offset)
+        chunk = fh.read(_MAX_CHUNK_BYTES)
+    return 200, {
+        "path": str(candidate),
+        "offset": offset,
+        "nextOffset": offset + len(chunk),
+        "totalBytes": total,
+        "eof": offset + len(chunk) >= total,
+        "content": chunk.decode("utf-8", errors="replace"),
+    }
+
+
 async def read_tool_output(request: Request) -> JSONResponse:
     """On-demand paginated reader for spilled/truncated tool output files under ~/.penna or temp."""
     raw_path = request.query_params.get("path", "").strip()
@@ -648,28 +681,8 @@ async def read_tool_output(request: Request) -> JSONResponse:
         offset = max(0, int(offset_raw))
     except ValueError:
         offset = 0
-    candidate = Path(os.path.realpath(raw_path))
-    allowed_root = Path(os.path.realpath(str(user_config_dir())))
-    try:
-        candidate.relative_to(allowed_root)
-    except ValueError:
-        return JSONResponse({"error": "Tool output path outside Penna storage directory."}, status_code=403)
-    if not candidate.is_file():
-        return JSONResponse({"error": "Output file not found."}, status_code=404)
-    total = candidate.stat().st_size
-    with candidate.open("rb") as fh:
-        fh.seek(offset)
-        chunk = fh.read(_MAX_CHUNK_BYTES)
-    return JSONResponse(
-        {
-            "path": str(candidate),
-            "offset": offset,
-            "nextOffset": offset + len(chunk),
-            "totalBytes": total,
-            "eof": offset + len(chunk) >= total,
-            "content": chunk.decode("utf-8", errors="replace"),
-        }
-    )
+    status_code, payload = await asyncio.to_thread(_read_tool_output_sync, raw_path, offset)
+    return JSONResponse(payload, status_code=status_code)
 
 
 def core_routes() -> list[Route]:

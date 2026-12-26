@@ -62,7 +62,7 @@ interface SidebarProps {
   onRemoveProject: (projectId: string) => void;
 }
 
-export const Sidebar: React.FC<SidebarProps> = ({
+export const Sidebar: React.FC<SidebarProps> = React.memo(({
   collapsed,
   projects,
   activeProjectId,
@@ -323,4 +323,4 @@ export const Sidebar: React.FC<SidebarProps> = ({
       </div>
     </aside>
   );
-};
+});
