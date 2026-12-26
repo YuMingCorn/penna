@@ -474,7 +474,28 @@ class _MeteringRequestHandler(BaseHTTPRequestHandler):
         ttft_ms: float | None = None
         error_msg = ""
         usage = _UsageAccumulator()
+        recorded = False
 
+        def _commit_record() -> None:
+            nonlocal recorded
+            if recorded:
+                return
+            recorded = True
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+            proxy._record_call(
+                method=self.command,
+                path=self.path,
+                status=status,
+                usage=usage,
+                ttft_ms=ttft_ms,
+                elapsed_ms=elapsed_ms,
+                is_stream=is_stream,
+                body_hash=body_hash,
+                has_retry_header=has_retry_hdr,
+                error=error_msg,
+            )
+
+        proxy._begin_request()
         try:
             conn.request(
                 self.command,
@@ -509,6 +530,17 @@ class _MeteringRequestHandler(BaseHTTPRequestHandler):
                 sniffer.finish()
             else:
                 resp_body = resp.read()
+                if resp_body and (
+                    "json" in content_type or resp_body.lstrip().startswith(b"{")
+                ):
+                    try:
+                        parsed_resp = json.loads(resp_body.decode("utf-8", errors="replace"))
+                        usage.ingest_payload(parsed_resp)
+                    except ValueError:
+                        pass
+
+                _commit_record()
+
                 self.send_response(resp.status, resp.reason)
                 for k, v in resp.getheaders():
                     if k.lower() in _HOP_BY_HOP_RESPONSE_HEADERS:
@@ -520,19 +552,11 @@ class _MeteringRequestHandler(BaseHTTPRequestHandler):
                 if self.command.upper() != "HEAD" and resp_body:
                     self.wfile.write(resp_body)
                     self.wfile.flush()
-
-                if resp_body and (
-                    "json" in content_type or resp_body.lstrip().startswith(b"{")
-                ):
-                    try:
-                        parsed_resp = json.loads(resp_body.decode("utf-8", errors="replace"))
-                        usage.ingest_payload(parsed_resp)
-                    except ValueError:
-                        pass
         except (OSError, http.client.HTTPException) as exc:
             error_msg = str(exc)
             if status == 0:
                 status = 502
+                _commit_record()
                 msg = f"Proxy error: {exc}\n".encode("utf-8")
                 try:
                     self.send_response(502, "Bad Gateway")
@@ -546,19 +570,8 @@ class _MeteringRequestHandler(BaseHTTPRequestHandler):
                     pass
         finally:
             conn.close()
-            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
-            proxy._record_call(
-                method=self.command,
-                path=self.path,
-                status=status,
-                usage=usage,
-                ttft_ms=ttft_ms,
-                elapsed_ms=elapsed_ms,
-                is_stream=is_stream,
-                body_hash=body_hash,
-                has_retry_header=has_retry_hdr,
-                error=error_msg,
-            )
+            _commit_record()
+            proxy._end_request()
 
     do_GET = _forward
     do_POST = _forward
@@ -575,6 +588,8 @@ class MeteringProxy:
     def __init__(self, config: ProxyConfig | None = None) -> None:
         self._config = config if config is not None else ProxyConfig()
         self._lock = threading.Lock()
+        self._in_flight_cond = threading.Condition(self._lock)
+        self._in_flight = 0
         self._records: list[ProxyCallRecord] = []
         self._seq = 0
         self._last_body_hash: str | None = None
@@ -582,6 +597,16 @@ class MeteringProxy:
         self._server: _MeteringHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self._bound_port = 0
+
+    def _begin_request(self) -> None:
+        with self._in_flight_cond:
+            self._in_flight += 1
+
+    def _end_request(self) -> None:
+        with self._in_flight_cond:
+            self._in_flight = max(0, self._in_flight - 1)
+            if self._in_flight == 0:
+                self._in_flight_cond.notify_all()
 
     @property
     def config(self) -> ProxyConfig:
@@ -646,6 +671,8 @@ class MeteringProxy:
             server.server_close()
         if thread is not None and thread.is_alive():
             thread.join(timeout=5.0)
+        with self._in_flight_cond:
+            self._in_flight_cond.wait_for(lambda: self._in_flight == 0, timeout=5.0)
 
     def records(self) -> list[ProxyCallRecord]:
         """Return a snapshot list of all recorded calls."""
