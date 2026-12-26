@@ -76,7 +76,11 @@ export const RewindPanel: React.FC<RewindPanelProps> = ({
   if (!projectId || !sessionId) {
     return (
       <div className="main-pane">
-        <div className="chat-empty">請先在左側選擇對話以檢視 Rewind 時間軸。</div>
+        <div className="empty-pane-state">
+          <History size={24} />
+          <div className="empty-pane-title">尚未選擇對話</div>
+          <div className="empty-pane-sub">從左側選擇一個對話以檢視 Rewind 時間軸與檔案快照。</div>
+        </div>
       </div>
     );
   }
@@ -86,7 +90,7 @@ export const RewindPanel: React.FC<RewindPanelProps> = ({
       <div className="topbar">
         <div className="topbar-left">
           <History size={16} color="var(--accent)" />
-          <strong>視覺化 /rewind 時間軸</strong>
+          <span className="topbar-title">Rewind 時間軸</span>
           {data && !data.isGit && (
             <span className="badge badge-warn">非 Git 專案：僅支援對話回溯</span>
           )}
@@ -110,15 +114,13 @@ export const RewindPanel: React.FC<RewindPanelProps> = ({
             <span className="card-title">對話輪次與對應檔案快照（{data?.points.length ?? 0}）</span>
           </div>
           {!data || data.points.length === 0 ? (
-            <div style={{ color: "var(--text-muted)", fontSize: 13 }}>此對話尚無使用者輪次。</div>
+            <div style={{ color: "var(--text-muted)", fontSize: 13 }}>
+              此對話尚無使用者輪次，送出訊息後會自動記錄可回溯時間點。
+            </div>
           ) : (
-            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            <div className="timeline-list">
               {data.points.map((pt) => (
-                <div
-                  key={pt.msgIndex}
-                  className="card"
-                  style={{ marginBottom: 0, background: "var(--bg-subtle)" }}
-                >
+                <div key={pt.msgIndex} className="timeline-node">
                   <div className="card-head">
                     <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                       <span className="badge badge-info">訊息 #{pt.msgIndex}</span>
@@ -139,7 +141,7 @@ export const RewindPanel: React.FC<RewindPanelProps> = ({
                         fontSize: 12,
                         color: "var(--text-muted)",
                         fontFamily: "var(--font-mono)",
-                        marginBottom: 8,
+                        marginBottom: 10,
                       }}
                     >
                       影響檔案：{pt.files.slice(0, 6).join(", ")}
@@ -198,19 +200,16 @@ export const RewindPanel: React.FC<RewindPanelProps> = ({
           {!data || data.checkpoints.length === 0 ? (
             <div style={{ color: "var(--text-muted)", fontSize: 13 }}>尚未建立任何檔案 Checkpoint。</div>
           ) : (
-            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            <div className="flat-list">
               {data.checkpoints.map((cp) => (
                 <div
                   key={cp.id}
+                  className="flat-row"
                   style={{
                     display: "flex",
                     alignItems: "center",
                     justifyContent: "space-between",
                     gap: 10,
-                    padding: "8px 10px",
-                    border: "1px solid var(--border)",
-                    borderRadius: 8,
-                    background: "var(--bg-subtle)",
                   }}
                 >
                   <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>

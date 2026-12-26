@@ -1,4 +1,4 @@
-"""Startup milestone tracking, early-frame handoff state, and fast theme lookup for CLI launch."""
+"""Startup milestone tracking and early-frame handoff state for CLI launch."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
-from penna.config.primitives import env_raw, penna_home
+from penna.config.primitives import env_raw
 
 
 class _RenderEvent(Protocol):
@@ -32,19 +32,6 @@ class EarlyFrameHandoff:
 
     def mark_handed_off(self) -> None:
         self.handed_off = True
-
-
-def read_startup_theme_name() -> str:
-    """Read config.theme directly from ~/.penna/settings.json without importing context.config or cli.theme."""
-    import json
-
-    try:
-        data = json.loads((penna_home() / "settings.json").read_text(encoding="utf-8-sig"))
-        block = data.get("config") if isinstance(data, dict) else None
-        saved = block.get("theme", "") if isinstance(block, dict) else ""
-    except (OSError, RuntimeError, ValueError, RecursionError):
-        return ""
-    return saved if isinstance(saved, str) else ""
 
 
 @dataclass

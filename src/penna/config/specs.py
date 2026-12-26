@@ -29,7 +29,6 @@ ConfigSpecKind = Literal["str", "int", "float", "bool", "json"]
 TRACE_DIR_CHOICES = ("user", "project")
 SANDBOX_BACKEND_CHOICES: tuple[str, ...] = ("auto", "bwrap", "seatbelt", "docker", "wsl", "windows_job", "none")
 THINKING_DISPLAY_CHOICES: tuple[str, ...] = ("hidden", "collapsed", "summary", "full")
-THEME_NAMES = ("nebula", "sunset", "forest", "sakura")      # 和 penna.cli.theme.THEMES 一致（測試檢查）
 _MIN_PARTIALLY_SHOWN_KEY_CHARS = 16
 _SECRET_BODY_KEYS = ("key", "token", "secret", "password", "passwd", "auth", "authorization", "credential")
 
@@ -83,7 +82,7 @@ CONFIG_GROUPS: tuple[ConfigGroup, ...] = (
     ConfigGroup("capabilities", "工具與進階能力", "瀏覽器、Worktree 隔離與輔助模型審查"),
     ConfigGroup("sandbox", "執行沙盒", "限制指令執行邊界、網路存取與容器環境"),
     ConfigGroup("observability", "追蹤與觀測", "Execution Trace 錄製與每輪耗時統計"),
-    ConfigGroup("appearance", "外觀與動畫", "配色主題、思考區塊展開與轉輪動態效果"),
+    ConfigGroup("appearance", "外觀與動畫", "思考區塊展開與轉輪動態效果"),
 )
 CONFIG_GROUP_MAP: Mapping[str, ConfigGroup] = MappingProxyType({g.id: g for g in CONFIG_GROUPS})
 _HIDDEN_GROUP_IDS: frozenset[str] = frozenset({"model"})
@@ -170,7 +169,7 @@ class ConfigSpec:
             norm_td = val.replace("\\", "/")
             if ".." in norm_td.split("/"):
                 raise ValueError(f"{self.key} 不可包含上層目錄穿越 '..'")
-        if self.key in ("provider", "effort", "theme", "memory_recall", "thinking_display",
+        if self.key in ("provider", "effort", "memory_recall", "thinking_display",
                         "thinking_visual", "spinner_preset", "sandbox_backend"):
             val = val.lower()
         if self.choices and val not in self.choices:
@@ -266,8 +265,6 @@ CONFIG_SPECS: dict[str, ConfigSpec] = {key: spec for key, spec in [
     _spec("trace_dir", "str", "執行紀錄位置：user（家目錄）或 project（專案目錄，下個對話生效）",
           choices=TRACE_DIR_CHOICES, group="observability", restart_bound=True),
     _spec("show_turn_telemetry", "bool", "每輪回覆上方顯示耗時與 token 數（預設關）", group="observability"),
-    _spec("theme", "str", "終端機配色主題（存於使用者設定，環境變數 PENNA_THEME 優先）",
-          choices=THEME_NAMES, optional=True, group="appearance"),
     _spec("thinking_display", "str",
           "思考內容顯示方式：hidden（隱藏）、collapsed（單行折疊）、summary（摘要）、full（展開）",
           choices=THINKING_DISPLAY_CHOICES, allow_empty=False, group="appearance"),

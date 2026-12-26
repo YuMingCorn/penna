@@ -68,6 +68,7 @@ from penna.cli.keymap import (
 from penna.cli.steering import InputGuard, SteerInput
 from penna.cli.tui_state import Choice
 from penna.utils import events as ev
+from penna.utils.attachments import PromptInput
 
 CHOICE_PLACEHOLDER = "(type something)"
 CHOICE_HINT = "↑↓ 選擇 · Enter 確認 · Esc 取消"
@@ -129,8 +130,45 @@ def parse_btw_command(line: str) -> tuple[bool, str]:
     return True, parts[1].strip() if len(parts) > 1 else ""
 
 
-class DeferredEchoLine(str):
-    ...
+from penna.cli.screen.controls import DeferredEchoLine, DeferredEchoPrompt
+
+QueueItem = str | PromptInput | DeferredEchoPrompt
+
+
+def _item_has_attachments(item: QueueItem) -> bool:
+    if isinstance(item, DeferredEchoPrompt):
+        return bool(item.attachments)
+    if isinstance(item, str):
+        return False
+    return bool(item.attachments)
+
+
+def _item_text(item: QueueItem) -> str:
+    if isinstance(item, str):
+        return str(item)
+    return item.text
+
+
+def _item_display(item: QueueItem) -> str:
+    if isinstance(item, DeferredEchoPrompt):
+        return item.echo_text or item.text or f"[{len(item.attachments)} 個附件]"
+    if isinstance(item, str):
+        return str(item)
+    if item.attachments:
+        chips = " ".join(
+            f"[圖片: {a.display_name()}]" if hasattr(a, "display_name") else f"[檔案: {a.name}]"
+            for a in item.attachments
+        )
+        return f"{chips} {item.text}".strip() if item.text else chips
+    return item.text
+
+
+def _item_is_blank(item: QueueItem) -> bool:
+    return not _item_has_attachments(item) and not _item_text(item).strip()
+
+
+def _item_is_command(item: QueueItem) -> bool:
+    return not _item_has_attachments(item) and _is_command(_item_text(item))
 
 
 _UNSET = object()
@@ -139,14 +177,14 @@ _UNSET = object()
 @dataclass(frozen=True)
 class _HeldItem:
     seq: int
-    line: str
+    line: QueueItem
 
 
 @dataclass(frozen=True)
 class _DrainedMeta:
     seq: int
     key: str
-    raw: str
+    raw: QueueItem
     deferred: bool
 
 
@@ -172,7 +210,7 @@ class WaitingLines(asyncio.Queue):
         if self._on_change is not None:
             self._on_change()
 
-    def _put(self, item: str | None) -> None:
+    def _put(self, item: QueueItem | None) -> None:
         raw_seq = self._pending_seq
         if raw_seq is _UNSET:
             seq: int | None = None if item is None else self._alloc_seq()
@@ -184,27 +222,27 @@ class WaitingLines(asyncio.Queue):
         self._seqs.append(seq)
         self._changed()
 
-    def _get(self) -> str | None:
+    def _get(self) -> QueueItem | None:
         item = super()._get()
         self._last_get_seq = self._seqs.popleft() if self._seqs else None
         self._changed()
         return item
 
-    def put_with_seq(self, item: str | None, seq: int | None) -> None:
+    def put_with_seq(self, item: QueueItem | None, seq: int | None) -> None:
         self._pending_seq = seq
         try:
             self.put_nowait(item)
         finally:
             self._pending_seq = _UNSET
 
-    def get_nowait_with_seq(self) -> tuple[str | None, int | None]:
+    def get_nowait_with_seq(self) -> tuple[QueueItem | None, int | None]:
         item = self.get_nowait()
         return item, self._last_get_seq
 
-    def snapshot(self) -> list[str]:
+    def snapshot(self) -> list[QueueItem]:
         return [line for line in self._queue if line is not None]
 
-    def snapshot_with_seq(self) -> list[tuple[int, str]]:
+    def snapshot_with_seq(self) -> list[tuple[int, QueueItem]]:
         return [
             (seq if seq is not None else 0, line)
             for line, seq in zip(self._queue, self._seqs)
@@ -215,7 +253,7 @@ class WaitingLines(asyncio.Queue):
         seqs = [seq for line, seq in zip(self._queue, self._seqs) if line is not None and seq is not None]
         return min(seqs) if seqs else None
 
-    def peek_highest(self, accept: Callable[[str], bool] = lambda line: True) -> tuple[int, int] | None:
+    def peek_highest(self, accept: Callable[[QueueItem], bool] = lambda line: True) -> tuple[int, int] | None:
         best_i: int | None = None
         best_seq = -1
         for i, (line, seq) in enumerate(zip(self._queue, self._seqs)):
@@ -226,14 +264,14 @@ class WaitingLines(asyncio.Queue):
                     best_seq = s
         return None if best_i is None else (best_seq, best_i)
 
-    def pop_at(self, index: int) -> str:
+    def pop_at(self, index: int) -> QueueItem:
         line = self._queue[index]
         del self._queue[index]
         del self._seqs[index]
         self._changed()
         return line
 
-    def pop_last(self, accept: Callable[[str], bool] = lambda line: True) -> str | None:
+    def pop_last(self, accept: Callable[[QueueItem], bool] = lambda line: True) -> QueueItem | None:
         found = self.peek_highest(accept)
         if found is None:
             return None
@@ -467,7 +505,7 @@ class InputRouter:
         self.on_btw(question)
         return True
 
-    def _deliver(self, line: str | None) -> None:
+    def _deliver(self, line: QueueItem | None) -> None:
         if line is None:
             self.eof = True
             for fut in self._waiters:
@@ -476,12 +514,12 @@ class InputRouter:
             self._waiters.clear()
             self.prompts.put_nowait(None)
             return
-        if self._try_handle_btw(line):
+        if isinstance(line, str) and self._try_handle_btw(line):
             return
         while self._waiters:
             fut = self._waiters.pop(0)
             if not fut.done():
-                fut.set_result(line)
+                fut.set_result(_item_text(line))
                 return
         self.prompts.put_nowait(line)
 
@@ -957,7 +995,7 @@ class InputRouter:
                     pass
             return ""
 
-    async def next_prompt(self) -> str:
+    async def next_prompt(self) -> str | PromptInput:
         self._drained_meta.clear()
         if not self.prompts.empty():
             line = self.prompts.get_nowait()
@@ -977,13 +1015,19 @@ class InputRouter:
             raise EOFError
         return self.show_consumed(line)
 
-    def show_consumed(self, line: str) -> str:
+    def show_consumed(self, line: QueueItem) -> str | PromptInput:
+        if isinstance(line, DeferredEchoPrompt):
+            if self.screen is not None:
+                self.screen.echo_prompt(line.echo_text or _item_display(line))
+            return PromptInput(text=line.text, attachments=line.attachments)
         if isinstance(line, DeferredEchoLine) and self.screen is not None:
             self.screen.echo_prompt(line)
-        return str(line)
+        if isinstance(line, str):
+            return str(line)
+        return line
 
-    def _drain_prompts_raw(self) -> tuple[list[tuple[int, str]], int]:
-        items: list[tuple[int, str]] = []
+    def _drain_prompts_raw(self) -> tuple[list[tuple[int, QueueItem]], int]:
+        items: list[tuple[int, QueueItem]] = []
         eof_count = 0
         while not self.prompts.empty():
             line, seq = self.prompts.get_nowait_with_seq()
@@ -993,7 +1037,7 @@ class InputRouter:
                 items.append((seq if seq is not None else self._next_seq(), line))
         return items, eof_count
 
-    def _rebuild_prompts(self, items: list[tuple[int, str]], eof_count: int) -> None:
+    def _rebuild_prompts(self, items: list[tuple[int, QueueItem]], eof_count: int) -> None:
         items.sort(key=lambda pair: pair[0])
         for seq, line in items:
             self.prompts.put_with_seq(line, seq)
@@ -1018,27 +1062,30 @@ class InputRouter:
         """請求停了但沒注入的待送訊息依原提交序號放回單一佇列，並將其後暫留指令併回保持 FIFO。"""
         existing, eof_count = self._drain_prompts_raw()
         meta, self._drained_meta = self._drained_meta, []
-        matched: list[tuple[int | None, str]] = [(None, "") for _ in lines]
+        matched: list[tuple[int | None, QueueItem]] = [(None, "") for _ in lines]
         for idx in range(len(lines) - 1, -1, -1):
             line = lines[idx]
             key = line.strip()
             hit = next((m_i for m_i in range(len(meta) - 1, -1, -1) if meta[m_i].key == key), None)
             if hit is not None:
                 m = meta.pop(hit)
-                restored: str = DeferredEchoLine(m.raw) if m.deferred else m.raw
+                if isinstance(m.raw, str):
+                    restored: QueueItem = DeferredEchoLine(m.raw) if m.deferred else m.raw
+                else:
+                    restored = m.raw
                 matched[idx] = (m.seq, restored)
             else:
                 matched[idx] = (None, line)
         min_existing = min((s for s, _ in existing), default=1)
         unmatched_count = sum(1 for seq, _ in matched if seq is None)
         next_synth = min_existing - unmatched_count
-        returned: list[tuple[int, str]] = []
-        for seq, line in matched:
+        returned: list[tuple[int, QueueItem]] = []
+        for seq, item in matched:
             if seq is None:
-                returned.append((next_synth, line))
+                returned.append((next_synth, item))
                 next_synth += 1
             else:
-                returned.append((seq, line))
+                returned.append((seq, item))
         combined = [*returned, *existing]
         earliest = min((s for s, _ in combined), default=None)
         if earliest is not None and self._held:
@@ -1051,7 +1098,7 @@ class InputRouter:
         self._waiting_changed()
 
     def drain_steer(self) -> list[str]:
-        """從單一佇列取出待注入的一般訊息；斜線與 ! 本機指令移至 _held，EOF 記號（None）留在佇列。"""
+        """從單一佇列取出待注入的一般訊息；斜線與 ! 本機指令及含附件訊息移至 _held，EOF 記號（None）留在佇列。"""
         out: list[str] = []
         eof_count = 0
         while True:
@@ -1062,16 +1109,19 @@ class InputRouter:
             if line is None:
                 eof_count += 1
                 continue
-            quiet = isinstance(line, DeferredEchoLine)
-            stripped = line.strip()
-            if not stripped:
+            if _item_is_blank(line):
                 continue
             item_seq = seq if seq is not None else self._next_seq()
+            if _item_has_attachments(line):
+                self._held.append(_HeldItem(item_seq, line))
+                continue
+            quiet = isinstance(line, DeferredEchoLine)
+            stripped = _item_text(line).strip()
             if _is_command(stripped):
                 cmd: str = DeferredEchoLine(stripped) if quiet else stripped
                 self._held.append(_HeldItem(item_seq, cmd))
                 continue
-            self._drained_meta.append(_DrainedMeta(item_seq, str(stripped), str(line), quiet))
+            self._drained_meta.append(_DrainedMeta(item_seq, str(stripped), _item_text(line), quiet))
             out.append(str(stripped))
         for _ in range(eof_count):
             self.prompts.put_with_seq(None, None)
@@ -1080,7 +1130,7 @@ class InputRouter:
             self._waiting_changed()
         return out
 
-    def take_held(self) -> list[str]:
+    def take_held(self) -> list[QueueItem]:
         self._requeue_later_held()
         self._held.sort(key=lambda h: h.seq)
         out = [h.line for h in self._held]
@@ -1088,7 +1138,7 @@ class InputRouter:
         self._waiting_changed()
         return out
 
-    def take_next_held(self) -> str | None:
+    def take_next_held(self) -> QueueItem | None:
         self._requeue_later_held()
         if not self._held:
             return None
@@ -1104,15 +1154,14 @@ class InputRouter:
         return self.screen is not None and self.screen.has_draft()
 
     def waiting_ordered(self) -> list[tuple[str, str]]:
-        combined: list[tuple[int, str]] = [
-            (h.seq, h.line.strip()) for h in self._held if h.line.strip()
+        combined: list[tuple[int, QueueItem]] = [
+            (h.seq, h.line) for h in self._held if not _item_is_blank(h.line)
         ]
         for seq, line in self.prompts.snapshot_with_seq():
-            stripped = line.strip()
-            if stripped:
-                combined.append((seq, stripped))
+            if not _item_is_blank(line):
+                combined.append((seq, line))
         combined.sort(key=lambda pair: pair[0])
-        return [("待執行" if _is_command(text) else "待送", text) for _, text in combined]
+        return [("待執行" if _item_is_command(item) else "待送", _item_display(item).strip()) for _, item in combined]
 
     def waiting(self) -> tuple[list[str], list[str]]:
         lines: list[str] = []
@@ -1124,33 +1173,42 @@ class InputRouter:
                 lines.append(text)
         return lines, commands
 
+    def _restore_taken_item(self, item: QueueItem) -> str:
+        if isinstance(item, str):
+            return str(item)
+        if item.attachments and self.screen is not None:
+            markers = self.screen.attach_items(item.attachments, insert_markers=False)
+            prefix = " ".join(markers)
+            return f"{prefix} {item.text}".strip() if (prefix and item.text) else (prefix or item.text)
+        return item.text
+
     def take_back(self) -> str | None:
-        p = self.prompts.peek_highest(lambda line: bool(line.strip()))
+        p = self.prompts.peek_highest(lambda line: not _item_is_blank(line))
         h_idx: int | None = None
         h_seq = -1
         for i, item in enumerate(self._held):
-            if item.line.strip() and (h_idx is None or item.seq >= h_seq):
+            if not _item_is_blank(item.line) and (h_idx is None or item.seq >= h_seq):
                 h_idx = i
                 h_seq = item.seq
         if p is None and h_idx is None:
             return None
         if p is not None and (h_idx is None or p[0] >= h_seq):
-            return str(self.prompts.pop_at(p[1]))
+            return self._restore_taken_item(self.prompts.pop_at(p[1]))
         if h_idx is None:
             raise RuntimeError("expected held prompt index")
         item = self._held.pop(h_idx)
         self._waiting_changed()
-        return str(item.line)
+        return self._restore_taken_item(item.line)
 
     def drain_pending_on_interrupt(self) -> list[str]:
         """中斷時原子退隊所有待送訊息、待執行指令與暫留指令（依原提交序回傳），保留 EOF 記號。"""
         raw_prompts, eof_count = self._drain_prompts_raw()
         collected: list[tuple[int, str]] = [
-            (seq, str(line)) for seq, line in raw_prompts if line.strip()
+            (seq, _item_display(line)) for seq, line in raw_prompts if not _item_is_blank(line)
         ]
         for item in self._held:
-            if item.line.strip():
-                collected.append((item.seq, str(item.line)))
+            if not _item_is_blank(item.line):
+                collected.append((item.seq, _item_display(item.line)))
         self._held.clear()
         self._drained_meta.clear()
         for _ in range(eof_count):

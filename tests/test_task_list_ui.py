@@ -10,7 +10,7 @@ from rich.text import Text
 
 from penna.cli.render import Renderer
 from penna.cli.task_list import MAX_TASKS, TASK_DONE_GRACE_S, all_tasks_completed, task_list_lines
-from penna.cli.theme import current_theme, set_theme
+from penna.cli.theme import current_theme
 from penna.utils import events as ev
 
 
@@ -75,54 +75,50 @@ def test_task_list_header_progress_and_narrow_width_hint_shedding() -> None:
 
 
 def test_task_list_all_five_statuses_and_no_strikethrough() -> None:
-    original_theme = current_theme().name
-    try:
-        theme = set_theme("forest")
-        tasks = [
-            _task("1", "Build parser", "in_progress", active_form="Building parser"),
-            _task("2", "Ship docs", "completed"),
-            _task("3", "Add CLI flag", "pending"),
-            _task("4", "Wait on API", "blocked"),
-            _task("5", "Resolve conflict", "needs_attention"),
-        ]
-        lines = task_list_lines(tasks, 80)
-        assert len(lines) == 5  # 1 header + 4 incomplete tasks (completed hidden from live panel)
-        assert lines[0].plain == "  Tasks 1/5  Ctrl+T 隱藏"
+    theme = current_theme()
+    tasks = [
+        _task("1", "Build parser", "in_progress", active_form="Building parser"),
+        _task("2", "Ship docs", "completed"),
+        _task("3", "Add CLI flag", "pending"),
+        _task("4", "Wait on API", "blocked"),
+        _task("5", "Resolve conflict", "needs_attention"),
+    ]
+    lines = task_list_lines(tasks, 80)
+    assert len(lines) == 5  # 1 header + 4 incomplete tasks (completed hidden from live panel)
+    assert lines[0].plain == "  Tasks 1/5  Ctrl+T 隱藏"
 
-        active, pending, blocked, attn = lines[1:]
+    active, pending, blocked, attn = lines[1:]
 
-        # in_progress: bold accent glyph + bold activeForm label
-        assert active.plain == "  ◼ Building parser"
-        assert f"bold {theme.accent}" in _span_styles_for(active, "◼")
-        assert "bold" in _span_styles_for(active, "Building parser")
+    # in_progress: bold accent glyph + bold activeForm label
+    assert active.plain == "  ◼ Building parser"
+    assert f"bold {theme.accent}" in _span_styles_for(active, "◼")
+    assert "bold" in _span_styles_for(active, "Building parser")
 
-        # completed: hidden from live panel, and its direct line renderer has strictly NO strike
-        from penna.cli.task_list import _line
-        done = _line(tasks[1], 80)
-        assert done.plain == "  ✓ Ship docs"
-        assert "dim green" in _span_styles_for(done, "✓")
-        assert "dim" in _span_styles_for(done, "Ship docs")
-        for span in done.spans:
-            assert "strike" not in str(span.style)
+    # completed: hidden from live panel, and its direct line renderer has strictly NO strike
+    from penna.cli.task_list import _line
+    done = _line(tasks[1], 80)
+    assert done.plain == "  ✓ Ship docs"
+    assert "dim green" in _span_styles_for(done, "✓")
+    assert "dim" in _span_styles_for(done, "Ship docs")
+    for span in done.spans:
+        assert "strike" not in str(span.style)
 
-        # pending: dim hollow box + normal label
-        assert pending.plain == "  ☐ Add CLI flag"
-        assert "dim" in _span_styles_for(pending, "☐")
-        assert all("dim" not in s for s in _span_styles_for(pending, "Add CLI flag"))
+    # pending: dim hollow box + normal label
+    assert pending.plain == "  ☐ Add CLI flag"
+    assert "dim" in _span_styles_for(pending, "☐")
+    assert all("dim" not in s for s in _span_styles_for(pending, "Add CLI flag"))
 
-        # blocked: dim yellow slashed circle + dim label + （阻塞） suffix
-        assert blocked.plain == "  ⊘ Wait on API （阻塞）"
-        assert "dim yellow" in _span_styles_for(blocked, "⊘")
-        assert "dim" in _span_styles_for(blocked, "Wait on API")
-        assert "dim" in _span_styles_for(blocked, "（阻塞）")
+    # blocked: dim yellow slashed circle + dim label + （阻塞） suffix
+    assert blocked.plain == "  ⊘ Wait on API （阻塞）"
+    assert "dim yellow" in _span_styles_for(blocked, "⊘")
+    assert "dim" in _span_styles_for(blocked, "Wait on API")
+    assert "dim" in _span_styles_for(blocked, "（阻塞）")
 
-        # needs_attention: bold yellow ! + yellow label + （需注意） suffix
-        assert attn.plain == "  ! Resolve conflict （需注意）"
-        assert "bold yellow" in _span_styles_for(attn, "!")
-        assert "yellow" in _span_styles_for(attn, "Resolve conflict")
-        assert "yellow" in _span_styles_for(attn, "（需注意）")
-    finally:
-        set_theme(original_theme)
+    # needs_attention: bold yellow ! + yellow label + （需注意） suffix
+    assert attn.plain == "  ! Resolve conflict （需注意）"
+    assert "bold yellow" in _span_styles_for(attn, "!")
+    assert "yellow" in _span_styles_for(attn, "Resolve conflict")
+    assert "yellow" in _span_styles_for(attn, "（需注意）")
 
 
 def test_task_list_in_progress_falls_back_to_subject_and_unknown_status() -> None:

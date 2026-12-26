@@ -411,6 +411,7 @@ BUSINESS_CAPABILITY_INDEX: tuple[Capability, ...] = (
             "utils/temp_files.py",
             "utils/shell.py",
             "utils/async_ops.py",
+            "utils/attachments.py",
             "utils/documents.py",
             "utils/gitroot.py",
             "utils/humanize.py",

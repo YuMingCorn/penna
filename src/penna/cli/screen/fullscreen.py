@@ -42,6 +42,7 @@ from penna.cli.keymap import (
     KITTY_KEYS_ON,
     SCREEN_ACTION_SHORTCUTS,
     caret_window,
+    delete_selection,
     focus_window,
     hidden_field,
     install_vt_parser_guard,
@@ -57,6 +58,8 @@ from penna.cli.screen.bindings import (
 from penna.cli.screen.controls import (
     COALESCED_TICK_S,
     CompletionMenuControl,
+    DeferredEchoLine,
+    DeferredEchoPrompt,
     OutputControl,
     Question,
     UiContext,
@@ -69,6 +72,8 @@ from penna.cli.screen.overlays import (
     collapse_paste,
     copy_response_with_notice,
     expand_pastes,
+    extract_attachments_from_text,
+    format_attachment_marker,
     format_echo_prompt,
     hint_fragments,
     history_tally,
@@ -79,6 +84,7 @@ from penna.cli.screen.overlays import (
     rule_fragments,
     shortcut_fragments,
     status_prefix,
+    strip_stale_attachments,
     unambiguous_completion,
 )
 from penna.cli.screen.transcript import (
@@ -128,6 +134,15 @@ if TYPE_CHECKING:
     from penna.cli.panels.btw import BtwOverlayState
     from penna.cli.tui_state import Choice
     from penna.utils import events as ev
+    from penna.utils.attachments import AttachmentError, PromptInput, UserAttachment
+
+    class _AttachmentsApi(Protocol):
+        MAX_ATTACHMENTS_PER_MESSAGE: int
+        AttachmentError: type[AttachmentError]
+        PromptInput: type[PromptInput]
+
+        def detect_dropped_paths(self, text: str) -> list[Path] | None: ...
+        def load_file_attachment(self, path: Path) -> UserAttachment: ...
 
     class _PanelLike(Protocol):
         editing: bool
@@ -156,6 +171,7 @@ SHORTCUTS: tuple[tuple[str, str], ...] = (
     ("Esc", "關補全 · 中斷 · 清空輸入 · 空白連按兩下回溯"), ("Ctrl+C", "清空輸入 · 中斷 · 按兩次離開"),
     ("↑ / ↓", "歷史 · 取回排隊的訊息"), ("Ctrl+R", "搜尋歷史"),
     ("Shift+Tab", "切換模式"), ("Ctrl+O", "展開/收合全部工具輸出"), ("Ctrl+T", "顯示/隱藏任務清單"),
+    ("Ctrl+V / Alt+V", "貼上剪貼簿圖片或檔案（支援拖曳）"),
     ("Alt+A", "處理待核准背景權限"),
     ("/", "斜線指令"), ("@", "插入檔案路徑"),
     ("!", "行首 ! 直接執行本機 Shell（輸出注入上下文）"),
@@ -204,8 +220,8 @@ class FullScreen:
         self._console: Console | None = None
         self._status_con: Console | None = None
         self._status_fn: Callable[[], Text | None] | None = None
-        self.on_submit: Callable[[str | None], None] | None = None
-        self._pending: list[str | None] = []
+        self.on_submit: Callable[[str | PromptInput | DeferredEchoPrompt | None], None] | None = None
+        self._pending: list[str | PromptInput | DeferredEchoPrompt | None] = []
         self.on_interrupt: Callable[[], bool] | None = None
         self.on_cycle_mode: Callable[[], str] | None = None
         self.on_toggle_expand: Callable[[], Any] | None = None
@@ -312,6 +328,8 @@ class FullScreen:
         self.show_shortcuts = False
         self._pastes: dict[str, str] = {}       # 收合的標記 → 原文
         self._paste_count = 0
+        self._attachments: dict[str, UserAttachment] = {}
+        self._attachment_count = 0
         self._completion_control = CompletionMenuControl(self)
         showing_completion = Condition(lambda: self.question is None and menu_open(self.input_area.buffer))
 
@@ -424,6 +442,7 @@ class FullScreen:
             self.app.before_render += self.sync.begin
         self.app.after_render += self._on_frame
         self.input_area.buffer.on_text_changed += self._drop_notice   # 提示（已中斷、模式）一打字就過時了
+        self.input_area.buffer.on_text_changed += self._prune_stale_attachments
         self.input_area.buffer.on_text_changed += self._on_draft_changed
 
     @property
@@ -486,8 +505,10 @@ class FullScreen:
         record = getattr(history, "record", None)
         if record is not None:
             for line in self._pending:
-                if line is not None:
+                if isinstance(line, str):
                     record(line)
+                elif line is not None and line.text.strip():
+                    record(line.text)
         buf.reset(document=buf.document)
         if self.app.is_running:
             buf.load_history_if_not_yet_loaded()
@@ -495,9 +516,9 @@ class FullScreen:
             self._complete_draft()
 
     def has_draft(self) -> bool:
-        return bool(self.input_area.buffer.text.strip())
+        return bool(self.input_area.buffer.text.strip()) or bool(self._attachments)
 
-    def take_pending(self) -> list[str | None]:
+    def take_pending(self) -> list[str | PromptInput | DeferredEchoPrompt | None]:
         pending, self._pending = self._pending, []
         return pending
 
@@ -1007,12 +1028,119 @@ class FullScreen:
         self._notice_until: float | None = None
         self.show_shortcuts = False
 
+    def _prune_stale_attachments(self, buf: Buffer) -> None:
+        if self._swapping_draft or self.question is not None or not self._attachments:
+            return
+        strip_stale_attachments(buf.text, self._attachments)
+
+    @staticmethod
+    def _attachments_api() -> _AttachmentsApi:
+        import penna.utils.attachments as attachments_mod
+
+        return attachments_mod
+
+    def try_attach_dropped_paths(self, text: str) -> bool:
+        """Convert pasted terminal drag-and-drop file paths into composer attachment chips."""
+        api = self._attachments_api()
+        paths = api.detect_dropped_paths(text)
+        if not paths:
+            return False
+        loaded: list[UserAttachment] = []
+        errors: list[str] = []
+        for path in paths[:api.MAX_ATTACHMENTS_PER_MESSAGE]:
+            try:
+                loaded.append(api.load_file_attachment(path))
+            except api.AttachmentError as err:
+                msg = f"[附加失敗] {path.name}: {err}"
+                errors.append(str(err))
+                self.write(msg + "\n")
+        if loaded:
+            self.attach_items(loaded)
+        elif errors:
+            self.notice = f"附加失敗：{errors[0]}"
+        if self._loop is not None and not self.closed and self.app.is_running:
+            self.app.invalidate()
+        return True
+
+    def attach_items(
+        self,
+        items: Sequence[UserAttachment],
+        *,
+        insert_markers: bool = True,
+    ) -> list[str]:
+        """Register validated attachments as composer chips and optionally insert markers into the buffer."""
+        if not items:
+            return []
+        max_items = self._attachments_api().MAX_ATTACHMENTS_PER_MESSAGE
+        buf = self.input_area.buffer
+        if self.question is None and self._attachments and insert_markers:
+            strip_stale_attachments(buf.text, self._attachments)
+        room = max_items - len(self._attachments)
+        if room <= 0:
+            self.notice = f"每則訊息最多附加 {max_items} 個圖片或檔案"
+            if self._loop is not None and not self.closed and self.app.is_running:
+                self.app.invalidate()
+            return []
+        accepted = list(items)[:room]
+        dropped = len(items) - len(accepted)
+        markers: list[str] = []
+        for att in accepted:
+            self._attachment_count += 1
+            marker = format_attachment_marker(att, self._attachment_count)
+            self._attachments[marker] = att
+            markers.append(marker)
+        if insert_markers and markers:
+            delete_selection(buf)
+            before = buf.document.text_before_cursor
+            after = buf.document.text_after_cursor
+            sep = " " if (before and not before[-1].isspace()) else ""
+            chunk = sep + " ".join(markers) + " "
+            buf.set_document(
+                Document(before + chunk + after, cursor_position=len(before) + len(chunk)),
+                bypass_readonly=True,
+            )
+            self._on_draft_changed(buf)
+        if dropped > 0:
+            self.notice = f"已附加 {len(markers)} 項（超過上限 {max_items}，略過 {dropped} 項）"
+        else:
+            self.notice = f"已附加 {len(markers)} 項（刪除標記可移除，按 Enter 送出）"
+        if self._loop is not None and not self.closed and self.app.is_running:
+            self.app.invalidate()
+        return markers
+
+    def clear_attachments(self) -> int:
+        """Remove all pending attachment markers from the composer buffer and internal map."""
+        if not self._attachments:
+            return 0
+        count = len(self._attachments)
+        buf = self.input_area.buffer
+        cleaned, _ = extract_attachments_from_text(buf.text, self._attachments)
+        self._attachments.clear()
+        self._swapping_draft = True
+        try:
+            buf.set_document(Document(cleaned, cursor_position=len(cleaned)), bypass_readonly=True)
+        finally:
+            self._swapping_draft = False
+        self._on_draft_changed(buf)
+        if self._loop is not None and not self.closed and self.app.is_running:
+            self.app.invalidate()
+        return count
+
+    def _has_attachments_only(self) -> bool:
+        if not self._attachments:
+            return False
+        buf = self.input_area.buffer
+        if not buf.text:
+            return True
+        clean, _ = extract_attachments_from_text(buf.text, self._attachments)
+        return not clean.strip()
+
     def _has_composer_draft(self) -> bool:
         if self._saved_draft_nonempty:
             return True
         if self.question is not None:
             return False
-        return bool(self.input_area.text.strip())
+        return bool(self.input_area.text.strip()) or bool(self._attachments)
 
     def _on_draft_changed(self, _buf: Buffer) -> None:
         if self._swapping_draft:
@@ -1283,21 +1411,24 @@ class FullScreen:
 
     def _submit(self) -> None:
         buf = self.input_area.buffer
-        text = buf.text
+        raw_text = buf.text
         if self.question is not None:
             if self._settled():
-                self._answer(text.strip() if self.question.choices else text, text.strip())
+                self._answer(raw_text.strip() if self.question.choices else raw_text, raw_text.strip())
             return
-        continued = strip_continuation(text)
+        continued = strip_continuation(raw_text)
         if continued is not None:
             buf.document = Document(continued + "\n")
             return
-        text = self.expand_pastes(text)
-        blank = not text.strip()
+        clean_raw, attachments = extract_attachments_from_text(raw_text, self._attachments)
+        clean_text = self.expand_pastes(clean_raw)
+        has_text = bool(clean_text.strip())
+        blank = not has_text and not attachments
         record = getattr(buf.history, "record", None)
-        if record is not None and not blank and self.is_idle():
-            record(text)
-        buf.reset(append_to_history=not blank)
+        if record is not None and has_text and self.is_idle():
+            record(clean_text)
+        self._attachments.clear()
+        buf.reset(append_to_history=has_text)
         self._on_draft_changed(buf)
         # reset 會清空可搜尋的歷史，prompt_toolkit 要等下次重繪才重新載入；
         # 送出後馬上按 Ctrl-R（或貼上一串按鍵）時會搜不到剛剛那一行，所以現在就開始載入
@@ -1308,21 +1439,34 @@ class FullScreen:
         self._notice_until: float | None = None
         self.reset_cancel_state()
         self.scroll_to_bottom()
+        echo_text = self.collapse_known_pastes(raw_text) if raw_text.strip() else ""
         if self._request_running or any(self.waiting()):
-            from penna.cli.input_layer import DeferredEchoLine
-            self._deliver(DeferredEchoLine(text))        # 單一佇列：執行中排入下個回合邊界注入
+            if attachments:
+                self._deliver(DeferredEchoPrompt(text=clean_text, attachments=attachments, echo_text=echo_text))
+            else:
+                self._deliver(DeferredEchoLine(clean_text))        # 單一佇列：執行中排入下個回合邊界注入
             return
-        parts = text.strip().split(None, 1)
-        is_ephemeral_btw = bool(parts) and parts[0].lower() == "/btw" and len(parts) > 1 and bool(parts[1].strip())
+        parts = clean_text.strip().split(None, 1)
+        is_ephemeral_btw = (
+            not attachments
+            and bool(parts)
+            and parts[0].lower() == "/btw"
+            and len(parts) > 1
+            and bool(parts[1].strip())
+        )
         if not is_ephemeral_btw:
-            self.echo_prompt(text)
-        self._deliver(text)
+            self.echo_prompt(echo_text if attachments else clean_text)
+        if attachments:
+            prompt_cls = self._attachments_api().PromptInput
+            self._deliver(prompt_cls(text=clean_text, attachments=attachments))
+        else:
+            self._deliver(clean_text)
 
     def echo_prompt(self, text: str) -> None:
         shown = self.collapse_known_pastes(text)
         self.console.print(format_echo_prompt(shown, self.console.encoding), soft_wrap=True)
 
-    def _deliver(self, line: str | None) -> None:
+    def _deliver(self, line: str | PromptInput | DeferredEchoPrompt | None) -> None:
         if self.on_submit is not None:
             self.on_submit(line)
         else:

@@ -34,14 +34,32 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     window.setTimeout(() => inputRef.current?.focus(), 0);
   }, [open]);
 
-  const filtered = useMemo(() => {
+  const { grouped, flatList } = useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return commands;
-    return commands.filter(
-      (cmd) =>
-        cmd.label.toLowerCase().includes(q) ||
-        cmd.section.toLowerCase().includes(q)
-    );
+    const matched = !q
+      ? commands
+      : commands.filter(
+          (cmd) =>
+            cmd.label.toLowerCase().includes(q) ||
+            cmd.section.toLowerCase().includes(q)
+        );
+    const bySection = new Map<string, PaletteCommand[]>();
+    for (const cmd of matched) {
+      const bucket = bySection.get(cmd.section);
+      if (bucket) bucket.push(cmd);
+      else bySection.set(cmd.section, [cmd]);
+    }
+    const orderedFlat: PaletteCommand[] = [];
+    const sections: { section: string; items: { cmd: PaletteCommand; flatIdx: number }[] }[] = [];
+    for (const [section, list] of bySection.entries()) {
+      const items = list.map((cmd) => {
+        const flatIdx = orderedFlat.length;
+        orderedFlat.push(cmd);
+        return { cmd, flatIdx };
+      });
+      sections.push({ section, items });
+    }
+    return { grouped: sections, flatList: orderedFlat };
   }, [commands, query]);
 
   useEffect(() => {
@@ -64,19 +82,19 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     }
     if (e.key === "ArrowDown") {
       e.preventDefault();
-      setSelectedIdx((i) => (filtered.length > 0 ? (i + 1) % filtered.length : 0));
+      setSelectedIdx((i) => (flatList.length > 0 ? (i + 1) % flatList.length : 0));
       return;
     }
     if (e.key === "ArrowUp") {
       e.preventDefault();
       setSelectedIdx((i) =>
-        filtered.length > 0 ? (i - 1 + filtered.length) % filtered.length : 0
+        flatList.length > 0 ? (i - 1 + flatList.length) % flatList.length : 0
       );
       return;
     }
     if (e.key === "Enter") {
       e.preventDefault();
-      execute(filtered[selectedIdx]);
+      execute(flatList[selectedIdx]);
     }
   };
 
@@ -103,36 +121,38 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         </div>
 
         <div className="palette-list">
-          {filtered.length === 0 ? (
+          {flatList.length === 0 ? (
             <div style={{ padding: "18px 14px", color: "var(--text-muted)", fontSize: 13 }}>
               找不到符合「{query}」的指令
             </div>
           ) : (
-            filtered.map((cmd, idx) => (
-              <button
-                key={cmd.id}
-                type="button"
-                className={`palette-item${idx === selectedIdx ? " selected" : ""}`}
-                onMouseEnter={() => setSelectedIdx(idx)}
-                onClick={() => execute(cmd)}
-              >
-                <span style={{ display: "flex", alignItems: "center", gap: 9, minWidth: 0 }}>
-                  {cmd.icon}
-                  <span
-                    style={{
-                      overflow: "hidden",
-                      textOverflow: "ellipsis",
-                      whiteSpace: "nowrap",
-                    }}
+            grouped.map((group) => (
+              <div key={group.section}>
+                <div className="palette-section-title">{group.section}</div>
+                {group.items.map(({ cmd, flatIdx }) => (
+                  <button
+                    key={cmd.id}
+                    type="button"
+                    className={`palette-item${flatIdx === selectedIdx ? " selected" : ""}`}
+                    onMouseEnter={() => setSelectedIdx(flatIdx)}
+                    onClick={() => execute(cmd)}
                   >
-                    {cmd.label}
-                  </span>
-                  <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-                    {cmd.section}
-                  </span>
-                </span>
-                {cmd.shortcut && <span className="kbd">{cmd.shortcut}</span>}
-              </button>
+                    <span style={{ display: "flex", alignItems: "center", gap: 9, minWidth: 0 }}>
+                      {cmd.icon}
+                      <span
+                        style={{
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        {cmd.label}
+                      </span>
+                    </span>
+                    {cmd.shortcut && <span className="kbd">{cmd.shortcut}</span>}
+                  </button>
+                ))}
+              </div>
             ))
           )}
         </div>

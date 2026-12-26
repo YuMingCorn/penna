@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from penna.cli.commands import COMMANDS, cmd_settings, cmd_theme, open_settings
+from penna.cli.commands import COMMANDS, cmd_settings, open_settings
 from penna.cli.panels.model import CHOICES, SCOPE_ROW, NodeForm
 from penna.cli.panels.panel import (
     _EDIT_KEYS,
@@ -106,7 +106,7 @@ def test_config_toolbar_scope_picker_and_on_set_scope_threading() -> None:
     calls: list[tuple[str, Any, str]] = []
     rows = [
         ConfigRow(key="max_turns", shown="20", raw="20", kind="text", current=20, scope="user"),
-        ConfigRow(key="theme", shown="nebula", raw="nebula", kind="choice", choices=("nebula", "sunset"), current="nebula", scope="user"),
+        ConfigRow(key="thinking_display", shown="collapsed", raw="collapsed", kind="choice", choices=("hidden", "collapsed", "summary", "full"), current="collapsed", scope="user"),
     ]
     panel = SettingsPanel(tab="Config", views=_views(), rows=lambda: rows, on_set=lambda k, v, s: (calls.append((k, v, s)) or (True, "ok", "green")))
 
@@ -132,11 +132,10 @@ def test_config_toolbar_scope_picker_and_on_set_scope_threading() -> None:
 def test_config_user_scope_keys_dimmed_and_read_only_in_project_scope() -> None:
     calls: list[tuple[str, Any, str]] = []
     rows = [
-        ConfigRow(key="theme", shown="nebula", raw="nebula", kind="choice", choices=("nebula", "sunset"), current="nebula", scope="user"),
         ConfigRow(key="llm_judges_enabled", shown="False", raw="False", kind="bool", current=False, scope="user"),
         ConfigRow(key="max_turns", shown="20", raw="20", kind="text", current=20, scope="user"),
     ]
-    assert set(USER_SCOPE_KEYS) == {"theme", "llm_judges_enabled"}
+    assert set(USER_SCOPE_KEYS) == {"llm_judges_enabled"}
     panel = SettingsPanel(tab="Config", views=_views(), rows=lambda: rows, on_set=lambda k, v, s: (calls.append((k, v, s)) or (True, "ok", "green")))
 
     # Switch to project scope via top Toolbar
@@ -147,9 +146,8 @@ def test_config_user_scope_keys_dimmed_and_read_only_in_project_scope() -> None:
     frags = panel.render(100, 20)
     rendered = text(frags)
     lines = rendered.splitlines()
-    assert sum(line.count(READ_ONLY_USER_SCOPE) for line in lines[:-1]) == 2
+    assert sum(line.count(READ_ONLY_USER_SCOPE) for line in lines[:-1]) == 1
     assert "僅 user 範圍可修改" in lines[-1]
-    assert any(DIM in style and "theme" in part for style, part in frags)
     assert any(DIM in style and "llm_judges_enabled" in part for style, part in frags)
 
     # Space is ignored in pure D-pad mode; Enter refuses edit with muted message
@@ -158,18 +156,13 @@ def test_config_user_scope_keys_dimmed_and_read_only_in_project_scope() -> None:
     press(panel, "enter")
     assert panel.picking is None and not panel.editing
     assert panel.message == (MUTED, USER_SCOPE_ONLY_MSG)
-
-    # Enter on llm_judges_enabled does not toggle or call on_set
-    press(panel, "down")
-    press(panel, "enter")
-    assert panel.message == (MUTED, USER_SCOPE_ONLY_MSG)
     assert calls == []
 
-    # Switching back to user unlocks both rows; bool uses two-step Enter inline toggle picker
+    # Switching back to user unlocks the row; bool uses two-step Enter inline toggle picker
     _trigger_toolbar(panel, "scope")
     assert panel.config_scope == "user"
     assert READ_ONLY_USER_SCOPE not in text(panel.render(100, 20))
-    press(panel, "down", "down", "enter")
+    press(panel, "down", "enter")
     assert panel.picking == 1  # False -> 關閉
     press(panel, "left", "enter")  # 關閉 -> 開啟 -> commit
     assert calls == [("llm_judges_enabled", True, "user")]
@@ -314,13 +307,12 @@ async def test_open_settings_wires_scope_to_project_file(tmp_path: Path, monkeyp
 @pytest.mark.asyncio
 async def test_settings_cmd_help_descriptions_and_empty_hints_hide_cli_arguments(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     by_name = {cmd.name: cmd for cmd in COMMANDS}
-    for name in ("/settings", "/theme"):
-        cmd = by_name[name]
-        assert cmd.args == ""
-        assert "--scope" not in cmd.desc
-        assert "list/get/set" not in cmd.desc
-        assert "nebula / sunset" not in cmd.desc
-    assert "/config" in by_name["/settings"].aliases
+    assert "/theme" not in by_name
+    cmd = by_name["/settings"]
+    assert cmd.args == ""
+    assert "--scope" not in cmd.desc
+    assert "list/get/set" not in cmd.desc
+    assert "/config" in cmd.aliases
 
     monkeypatch.setenv("PENNA_HOME", str(tmp_path / "home"))
     app = make_app(tmp_path)
@@ -330,10 +322,21 @@ async def test_settings_cmd_help_descriptions_and_empty_hints_hide_cli_arguments
     assert "/settings ip" not in settings_out
     assert "list | /config get" not in settings_out
 
-    app2 = make_app(tmp_path)
-    await cmd_theme(app2, "")
-    theme_out = app2.console.file.getvalue()
-    assert "/theme <名稱>" not in theme_out
+
+def test_legacy_theme_key_in_settings_json_is_silently_ignored(tmp_path: Path) -> None:
+    from penna.context.settings import load_settings, settings_files
+
+    home = tmp_path / "home"
+    user_path = settings_files(tmp_path, home)[0]
+    user_path.parent.mkdir(parents=True, exist_ok=True)
+    user_path.write_text(
+        json.dumps({"config": {"theme": "nebula", "max_turns": 42}}),
+        encoding="utf-8",
+    )
+    loaded = load_settings(tmp_path, home=home)
+    assert loaded.errors == []
+    assert "theme" not in loaded.config
+    assert loaded.config["max_turns"] == 42
 
 
 def test_ctrl_s_removed_and_modal_outer_hint_empty() -> None:

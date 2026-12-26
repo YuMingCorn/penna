@@ -135,7 +135,11 @@ export const PluginsPanel: React.FC<PluginsPanelProps> = ({ projectId, onNotify 
   if (!projectId) {
     return (
       <div className="main-pane">
-        <div className="chat-empty">請先在左側選擇專案。</div>
+        <div className="empty-pane-state">
+          <Puzzle size={24} />
+          <div className="empty-pane-title">尚未選擇專案</div>
+          <div className="empty-pane-sub">從左側選擇專案以管理插件套件與 Marketplaces。</div>
+        </div>
       </div>
     );
   }
@@ -145,7 +149,7 @@ export const PluginsPanel: React.FC<PluginsPanelProps> = ({ projectId, onNotify 
       <div className="topbar">
         <div className="topbar-left">
           <Puzzle size={16} color="var(--accent)" />
-          <strong>插件套件與 Marketplaces</strong>
+          <span className="topbar-title">插件與 Marketplaces</span>
           {data && <span className="badge badge-muted">{data.packs.length} 套件</span>}
         </div>
         <div className="topbar-right">
@@ -164,6 +168,21 @@ export const PluginsPanel: React.FC<PluginsPanelProps> = ({ projectId, onNotify 
       </div>
 
       <div className="panel-scroll">
+        {data && data.notices.length > 0 && (
+          <div className="card" style={{ borderColor: "rgba(251, 191, 36, 0.4)" }}>
+            <div className="card-head" style={{ marginBottom: 6 }}>
+              <span className="card-title">插件載入通知</span>
+            </div>
+            <div style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12.5, color: "var(--text-secondary)" }}>
+              {data.notices.map((notice, idx) => (
+                <div key={idx}>
+                  <span className="badge badge-warn" style={{ marginRight: 6 }}>{notice.severity}</span>
+                  {notice.message}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
         <div className="card">
           <div className="card-head">
             <span className="card-title">安裝插件套件</span>
@@ -194,17 +213,13 @@ export const PluginsPanel: React.FC<PluginsPanelProps> = ({ projectId, onNotify 
           {!data || data.packs.length === 0 ? (
             <div style={{ color: "var(--text-muted)", fontSize: 13 }}>目前尚未安裝任何插件套件。</div>
           ) : (
-            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            <div className="flat-list">
               {data.packs.map((pack) => (
-                <div
-                  key={pack.prefix}
-                  className="card"
-                  style={{ marginBottom: 0, background: "var(--bg-subtle)" }}
-                >
-                  <div className="card-head">
+                <div key={pack.prefix} className="flat-row">
+                  <div className="card-head" style={{ marginBottom: 6 }}>
                     <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                       <strong>{pack.name}</strong>
-                      <code>{pack.prefix}</code>
+                      <code style={{ fontSize: 12 }}>{pack.prefix}</code>
                       {pack.version && <span className="badge badge-muted">v{pack.version}</span>}
                       <span className={`badge ${pack.enabled ? "badge-ok" : "badge-muted"}`}>
                         {pack.enabled ? "已啟用" : "已停用"}
@@ -261,8 +276,8 @@ export const PluginsPanel: React.FC<PluginsPanelProps> = ({ projectId, onNotify 
 
         <div className="card">
           <div className="card-head">
-            <span className="card-title">
-              <Store size={14} style={{ verticalAlign: "middle", marginRight: 6 }} />
+            <span className="card-title" style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+              <Store size={14} color="var(--accent)" />
               Plugin Marketplaces（{data?.marketplaces.length ?? 0}）
             </span>
           </div>
@@ -283,64 +298,68 @@ export const PluginsPanel: React.FC<PluginsPanelProps> = ({ projectId, onNotify 
             </button>
           </form>
 
-          {data?.marketplaces.map((mp) => (
-            <div
-              key={mp.name}
-              className="card"
-              style={{ marginBottom: 8, background: "var(--bg-subtle)" }}
-            >
-              <div className="card-head">
-                <div>
-                  <strong>{mp.name}</strong>
-                  <span style={{ marginLeft: 8, fontSize: 12, color: "var(--text-muted)" }}>
-                    {mp.source}
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  className="btn btn-danger"
-                  onClick={() => void handleRemoveMarketplace(mp.name)}
-                >
-                  <Trash2 size={12} /> 移除
-                </button>
-              </div>
-              {mp.error && <div className="badge badge-danger">{mp.error}</div>}
-              {mp.entries.length > 0 && (
-                <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 8 }}>
-                  {mp.entries.map((entry) => (
-                    <div
-                      key={`${mp.name}:${entry.name}`}
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        gap: 8,
-                        fontSize: 12.5,
-                      }}
-                    >
-                      <div>
-                        <strong>{entry.name}</strong>
-                        {entry.version && <span className="badge badge-muted"> v{entry.version}</span>}
-                        {entry.description && (
-                          <span style={{ marginLeft: 8, color: "var(--text-muted)" }}>
-                            {entry.description}
-                          </span>
-                        )}
-                      </div>
-                      <button
-                        type="button"
-                        className="btn"
-                        disabled={busy}
-                        onClick={() => void handleInstall(`${entry.name}@${mp.name}`)}
-                      >
-                        <Download size={12} /> 安裝
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              )}
+          {!data || data.marketplaces.length === 0 ? (
+            <div style={{ color: "var(--text-muted)", fontSize: 13 }}>
+              尚未設定 Plugin Marketplace，可輸入 Git URL 或本機目錄新增來源。
             </div>
-          ))}
+          ) : (
+            <div className="flat-list">
+              {data.marketplaces.map((mp) => (
+                <div key={mp.name} className="flat-row">
+                  <div className="card-head" style={{ marginBottom: 6 }}>
+                    <div>
+                      <strong>{mp.name}</strong>
+                      <span style={{ marginLeft: 8, fontSize: 12, color: "var(--text-muted)" }}>
+                        {mp.source}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-danger"
+                      onClick={() => void handleRemoveMarketplace(mp.name)}
+                    >
+                      <Trash2 size={12} /> 移除
+                    </button>
+                  </div>
+                  {mp.error && <div className="badge badge-danger">{mp.error}</div>}
+                  {mp.entries.length > 0 && (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 8 }}>
+                      {mp.entries.map((entry) => (
+                        <div
+                          key={`${mp.name}:${entry.name}`}
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 8,
+                            fontSize: 12.5,
+                          }}
+                        >
+                          <div>
+                            <strong>{entry.name}</strong>
+                            {entry.version && <span className="badge badge-muted"> v{entry.version}</span>}
+                            {entry.description && (
+                              <span style={{ marginLeft: 8, color: "var(--text-muted)" }}>
+                                {entry.description}
+                              </span>
+                            )}
+                          </div>
+                          <button
+                            type="button"
+                            className="btn"
+                            disabled={busy}
+                            onClick={() => void handleInstall(`${entry.name}@${mp.name}`)}
+                          >
+                            <Download size={12} /> 安裝
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       </div>
     </div>

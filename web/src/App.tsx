@@ -2,31 +2,36 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  Command,
-  Cpu,
-  FolderGit2,
   FolderOpen,
+  GitBranch,
+  PanelLeft,
   Plus,
+  Search,
   Shield,
   ShieldAlert,
   ShieldCheck,
 } from "lucide-react";
 import { api, PennaWsClient, type WsStatus } from "./api/client";
+import { isRasterImagePath } from "./api/imagePrep";
 import { ChatView } from "./components/ChatView";
 import { CommandPalette, type PaletteCommand } from "./components/CommandPalette";
 import { FilesView } from "./components/FilesView";
 import { FolderPickerModal } from "./components/FolderPickerModal";
 import { MemoryPanel } from "./components/MemoryPanel";
 import { ModelsSettingsPanel } from "./components/ModelsSettingsPanel";
+import { PennaWordmark, PixelQuill } from "./components/PixelQuill";
 import { PluginsPanel } from "./components/PluginsPanel";
 import { RewindPanel } from "./components/RewindPanel";
-import { ActivityRail, NAV_ITEMS, Sidebar } from "./components/Sidebar";
+import { NAV_ITEMS, Sidebar } from "./components/Sidebar";
 import { SubagentsPanel } from "./components/SubagentsPanel";
 import { WorkspaceTrustModal } from "./components/WorkspaceTrustModal";
 import {
   createEmptyEntry,
   draftStore,
+  giveBackAttachments,
   reconcileSessionSnapshot,
+  toOptimisticWebAttachment,
+  type PendingAttachment,
   type SessionLedgerEntry,
 } from "./state/ledger";
 import type {
@@ -37,6 +42,7 @@ import type {
   RunningSnapshotPayload,
   SubagentRow,
   ViewTab,
+  WebAttachment,
   WebMessage,
   WorkspaceTrustInfo,
   WsFrame,
@@ -68,6 +74,7 @@ export const App: React.FC = () => {
   const [activeProjectId, setActiveProjectId] = useState("");
   const [activeSessionId, setActiveSessionId] = useState("");
   const [activeTab, setActiveTab] = useState<ViewTab>("chat");
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [wsStatus, setWsStatus] = useState<WsStatus>("connecting");
 
   // Modals & Command Palette
@@ -81,6 +88,12 @@ export const App: React.FC = () => {
   const [approvals, setApprovals] = useState<PendingApproval[]>([]);
   const [questions, setQuestions] = useState<PendingQuestion[]>([]);
   const [draft, setDraft] = useState("");
+  const [pendingAttachmentsBySession, setPendingAttachmentsBySession] = useState<
+    Record<string, PendingAttachment[]>
+  >({});
+  const [attachmentErrorBySession, setAttachmentErrorBySession] = useState<
+    Record<string, string>
+  >({});
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
   const tombstonesRef = useRef<Set<string>>(new Set());
@@ -284,6 +297,28 @@ export const App: React.FC = () => {
         return;
       }
 
+      if (type === "user_message") {
+        const optId = String(frame.optimisticId ?? "");
+        const serverAtts = Array.isArray(frame.attachments)
+          ? (frame.attachments as WebAttachment[])
+          : null;
+        if (!optId || !serverAtts) return;
+        setLedger((prev) => {
+          const cur = prev[sid];
+          if (!cur) return prev;
+          return {
+            ...prev,
+            [sid]: {
+              ...cur,
+              messages: cur.messages.map((m) =>
+                m.optimisticId === optId ? { ...m, attachments: serverAtts } : m
+              ),
+            },
+          };
+        });
+        return;
+      }
+
       if (type === "session_running") {
         const running = Boolean(frame.running);
         const now = Date.now();
@@ -299,6 +334,10 @@ export const App: React.FC = () => {
           const serverMessages = Array.isArray(frame.messages)
             ? (frame.messages as WebMessage[])
             : null;
+          const startOptId = String(frame.optimisticId ?? "");
+          const startAtts = Array.isArray(frame.attachments)
+            ? (frame.attachments as WebAttachment[])
+            : null;
           const nextEntry: SessionLedgerEntry = {
             ...cur,
             running,
@@ -312,6 +351,11 @@ export const App: React.FC = () => {
           nextEntry.streamThinking = "";
           nextEntry.streamToolCalls = [];
           nextEntry.streamToolResults = {};
+          if (running && startOptId && startAtts) {
+            nextEntry.messages = cur.messages.map((m) =>
+              m.optimisticId === startOptId ? { ...m, attachments: startAtts } : m
+            );
+          }
           if (!running && serverMessages) {
             nextEntry.messages = serverMessages;
           }
@@ -712,21 +756,154 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleAddFiles = useCallback(
+    (files: File[]) => {
+      const pid = activeProjectRef.current;
+      const sid = activeSessionRef.current;
+      if (!pid || !sid || files.length === 0) return;
+      setAttachmentErrorBySession((prev) => ({ ...prev, [sid]: "" }));
+
+      for (const file of files) {
+        const localId = `att-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        const isImg =
+          file.type.startsWith("image/") || isRasterImagePath(file.name || "");
+        const previewUrl = isImg ? URL.createObjectURL(file) : undefined;
+        const placeholder: PendingAttachment = {
+          localId,
+          kind: isImg ? "image" : "file",
+          name: file.name || (isImg ? "clipboard.png" : "upload.bin"),
+          mediaType: file.type || "application/octet-stream",
+          byteSize: file.size,
+          previewUrl,
+          uploading: true,
+        };
+        setPendingAttachmentsBySession((prev) => ({
+          ...prev,
+          [sid]: [...(prev[sid] ?? []), placeholder],
+        }));
+
+        void (async () => {
+          try {
+            const uploaded = await api.uploadAttachment(pid, sid, file, file.name);
+            setPendingAttachmentsBySession((prev) => ({
+              ...prev,
+              [sid]: (prev[sid] ?? []).map((item) =>
+                item.localId === localId
+                  ? {
+                      ...item,
+                      kind: uploaded.kind,
+                      name: uploaded.name,
+                      mediaType: uploaded.mediaType,
+                      byteSize: uploaded.byteSize,
+                      width: uploaded.width,
+                      height: uploaded.height,
+                      url: uploaded.url,
+                      attachmentId: uploaded.id,
+                      uploading: false,
+                    }
+                  : item
+              ),
+            }));
+            if (previewUrl) {
+              URL.revokeObjectURL(previewUrl);
+            }
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : "附件上傳失敗";
+            if (previewUrl) {
+              URL.revokeObjectURL(previewUrl);
+            }
+            setPendingAttachmentsBySession((prev) => ({
+              ...prev,
+              [sid]: (prev[sid] ?? []).filter((item) => item.localId !== localId),
+            }));
+            setAttachmentErrorBySession((prev) => ({ ...prev, [sid]: msg }));
+            notify(msg, true);
+          }
+        })();
+      }
+    },
+    [notify]
+  );
+
+  const handleAddWorkspaceFile = useCallback(
+    (workspacePath: string, switchToChat = false) => {
+      const pid = activeProjectRef.current;
+      const sid = activeSessionRef.current;
+      if (!pid || !sid || !workspacePath.trim()) return;
+      const rel = workspacePath.trim();
+      const isImg = isRasterImagePath(rel);
+      const name = rel.split("/").pop() || rel;
+      setAttachmentErrorBySession((prev) => ({ ...prev, [sid]: "" }));
+      setPendingAttachmentsBySession((prev) => {
+        const cur = prev[sid] ?? [];
+        if (cur.some((a) => a.workspacePath === rel)) return prev;
+        return {
+          ...prev,
+          [sid]: [
+            ...cur,
+            {
+              localId: `ws-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+              kind: isImg ? "image" : "file",
+              name,
+              mediaType: isImg ? "image/*" : "application/octet-stream",
+              byteSize: 0,
+              workspacePath: rel,
+              previewUrl: isImg ? api.previewUrl(pid, rel) : undefined,
+              uploading: false,
+            },
+          ],
+        };
+      });
+      if (switchToChat) {
+        setActiveTab("chat");
+        notify(`已附加 ${rel} 至對話`);
+      }
+    },
+    [notify]
+  );
+
+  const handleRemoveAttachment = useCallback((localId: string) => {
+    const sid = activeSessionRef.current;
+    if (!sid) return;
+    setPendingAttachmentsBySession((prev) => {
+      const cur = prev[sid] ?? [];
+      const removed = cur.find((a) => a.localId === localId);
+      if (removed?.previewUrl && removed.previewUrl.startsWith("blob:")) {
+        URL.revokeObjectURL(removed.previewUrl);
+      }
+      return { ...prev, [sid]: cur.filter((a) => a.localId !== localId) };
+    });
+  }, []);
+
   const handleSend = async (rawText: string) => {
     const text = rawText.trim();
-    if (!text || !activeProjectId || !activeSessionId) return;
     const sid = activeSessionId;
     const pid = activeProjectId;
+    if (!pid || !sid) return;
+    const curAtts = pendingAttachmentsBySession[sid] ?? [];
+    if (curAtts.some((a) => a.uploading)) return;
+    if (!text && curAtts.length === 0) return;
+
+    const attachmentIds = curAtts
+      .map((a) => a.attachmentId)
+      .filter((x): x is string => Boolean(x));
+    const workspacePaths = curAtts
+      .map((a) => a.workspacePath)
+      .filter((x): x is string => Boolean(x));
+    const optimisticAttachments = curAtts.map(toOptimisticWebAttachment);
     const optimisticId = `opt-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const now = Date.now();
 
     setDraft("");
     draftStore.clear(sid);
+    setPendingAttachmentsBySession((prev) => ({ ...prev, [sid]: [] }));
+    setAttachmentErrorBySession((prev) => ({ ...prev, [sid]: "" }));
 
     const optimisticMsg: WebMessage = {
       slotId: `optimistic:${optimisticId}`,
       role: "user",
       content: text,
+      attachments: optimisticAttachments.length > 0 ? optimisticAttachments : undefined,
       optimisticId,
       pending: true,
     };
@@ -745,7 +922,12 @@ export const App: React.FC = () => {
     });
 
     try {
-      await api.sendMessage(pid, sid, { text, optimisticId });
+      await api.sendMessage(pid, sid, {
+        text,
+        optimisticId,
+        attachmentIds: attachmentIds.length > 0 ? attachmentIds : undefined,
+        workspacePaths: workspacePaths.length > 0 ? workspacePaths : undefined,
+      });
     } catch (err) {
       setLedger((prev) => {
         const cur = prev[sid];
@@ -759,9 +941,17 @@ export const App: React.FC = () => {
           },
         };
       });
-      const restored = draftStore.giveBack(sid, text);
-      if (activeSessionRef.current === sid) {
-        setDraft(restored);
+      if (text) {
+        const restored = draftStore.giveBack(sid, text);
+        if (activeSessionRef.current === sid) {
+          setDraft(restored);
+        }
+      }
+      if (curAtts.length > 0) {
+        setPendingAttachmentsBySession((prev) => ({
+          ...prev,
+          [sid]: giveBackAttachments(prev[sid] ?? [], curAtts),
+        }));
       }
       notify(err instanceof Error ? err.message : "送出訊息失敗", true);
     }
@@ -904,62 +1094,133 @@ export const App: React.FC = () => {
     return cmds;
   }, [activeProject, activeProjectId, handleChangeMode, handleCreateSession]);
 
-  const totalTokens = activeEntry
-    ? activeEntry.usage.promptTokens + activeEntry.usage.completionTokens
-    : 0;
-
   return (
     <div className="ide-root">
-      <div className="ide-body">
-        <ActivityRail
-          activeTab={activeTab}
-          totalPending={totalPending}
-          onSelectTab={setActiveTab}
-          onOpenFolder={() => setFolderPickerOpen(true)}
-          onOpenPalette={() => setPaletteOpen(true)}
-        />
+      <header className="app-header">
+        <div className="app-header-left">
+          <button
+            type="button"
+            className="app-brand"
+            onClick={() => setActiveTab("chat")}
+            title="回到對話主頁"
+          >
+            <PixelQuill size={20} />
+            <PennaWordmark />
+          </button>
+          <div className="app-header-tools">
+            <button
+              type="button"
+              className={`header-icon-btn${sidebarCollapsed ? "" : " active"}`}
+              onClick={() => setSidebarCollapsed((v) => !v)}
+              title={sidebarCollapsed ? "展開側邊欄" : "收合側邊欄"}
+              aria-label={sidebarCollapsed ? "展開側邊欄" : "收合側邊欄"}
+            >
+              <PanelLeft size={16} />
+            </button>
+            <button
+              type="button"
+              className="header-icon-btn"
+              onClick={() => setPaletteOpen(true)}
+              title="搜尋與指令面板 (Ctrl+K)"
+              aria-label="搜尋與指令面板"
+            >
+              <Search size={15} />
+            </button>
+          </div>
+        </div>
 
+        <div className="app-header-center">
+          {activeProject && (
+            <>
+              <span style={{ color: "var(--text-primary)", fontWeight: 500 }}>
+                {activeProject.name}
+              </span>
+              {activeSessionId && activeTab === "chat" && (
+                <>
+                  <span style={{ opacity: 0.4 }}>/</span>
+                  <span className="mono" style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                    {activeSessionId.slice(0, 12)}
+                  </span>
+                </>
+              )}
+            </>
+          )}
+        </div>
+
+        <div className="app-header-right">
+          {activeProject?.trust && (
+            <button
+              type="button"
+              className={`header-pill-btn${activeProject.trust.restricted ? " warn" : ""}`}
+              onClick={() => setTrustModalProjectId(activeProject.id)}
+              title="管理工作區信任狀態"
+            >
+              {activeProject.trust.restricted ? (
+                <ShieldAlert size={13} />
+              ) : (
+                <ShieldCheck size={13} color="var(--emerald)" />
+              )}
+              <span>
+                {activeProject.trust.restricted
+                  ? "受限模式"
+                  : activeProject.trust.status === "trusted"
+                    ? "已信任"
+                    : "開放"}
+              </span>
+            </button>
+          )}
+          <button
+            type="button"
+            className={`header-icon-btn${activeTab === "files" ? " active" : ""}`}
+            onClick={() => setActiveTab(activeTab === "files" ? "chat" : "files")}
+            title="切換檔案與 Git Diff (Alt+2)"
+            aria-label="切換檔案與 Git Diff"
+          >
+            <GitBranch size={15} />
+          </button>
+        </div>
+      </header>
+
+      <div className="ide-body">
         <Sidebar
+          collapsed={sidebarCollapsed}
           projects={projects}
           activeProjectId={activeProjectId}
           activeSessionId={activeSessionId}
           activeTab={activeTab}
           runningSessions={runningSessions}
           pendingBySession={pendingBySession}
+          totalPending={totalPending}
+          wsStatus={wsStatus}
           onSelectTab={setActiveTab}
           onSelectProject={handleSelectProject}
           onSelectSession={handleSelectSession}
           onCreateSession={(pid) => void handleCreateSession(pid)}
           onDeleteSession={(pid, sid) => void handleDeleteSession(pid, sid)}
           onOpenFolder={() => setFolderPickerOpen(true)}
+          onOpenPalette={() => setPaletteOpen(true)}
           onInspectTrust={(proj) => setTrustModalProjectId(proj.id)}
           onRemoveProject={(pid) => void handleRemoveProject(pid)}
         />
 
-        <div className="main-pane">
-          {/* Persistent VS Code-style Restricted Mode Banner */}
+        <div className={`stage-frame${sidebarCollapsed ? " sidebar-collapsed" : ""}`}>
+          {/* Slim Restricted Mode Banner */}
           {activeProject?.trust?.restricted && (
             <div className="restricted-banner">
               <div className="restricted-banner-left">
-                <ShieldAlert size={15} color="var(--amber)" style={{ flexShrink: 0 }} />
+                <ShieldAlert size={14} color="var(--amber)" style={{ flexShrink: 0 }} />
                 <span>
-                  <strong>受限模式</strong>：偵測到 {activeProject.trust.risks.length}{" "}
-                  項專案設定，已暫時停用 Hooks、MCP、自訂端點與自動放行規則以保護本機安全。
+                  <strong>受限模式</strong> · 偵測到 {activeProject.trust.risks.length}{" "}
+                  項專案設定，已停用 Hooks、MCP、自訂端點與自動放行規則。
                 </span>
               </div>
               <button
                 type="button"
-                className="btn"
-                style={{
-                  padding: "3px 10px",
-                  fontSize: 12,
-                  borderColor: "rgba(251, 191, 36, 0.45)",
-                  background: "rgba(251, 191, 36, 0.14)",
-                  color: "#fde68a",
-                }}
+                className="btn btn-warn"
+                style={{ height: 26, padding: "0 10px", fontSize: 12 }}
                 onClick={() => setTrustModalProjectId(activeProject.id)}
               >
-                檢視並管理信任
+                管理信任
               </button>
             </div>
           )}
@@ -969,15 +1230,25 @@ export const App: React.FC = () => {
               project={activeProject}
               entry={activeEntry}
               draft={draft}
+              pendingAttachments={activeSessionId ? pendingAttachmentsBySession[activeSessionId] ?? [] : []}
+              attachmentError={activeSessionId ? attachmentErrorBySession[activeSessionId] ?? "" : ""}
               approvals={sessionApprovals}
               questions={sessionQuestions}
               onDraftChange={handleDraftChange}
               onSend={(text) => void handleSend(text)}
               onStop={() => void handleStop()}
+              onAddFiles={handleAddFiles}
+              onAddWorkspaceFile={(wp) => handleAddWorkspaceFile(wp, false)}
+              onRemoveAttachment={handleRemoveAttachment}
+              onClearAttachmentError={() => {
+                if (activeSessionId) {
+                  setAttachmentErrorBySession((prev) => ({ ...prev, [activeSessionId]: "" }));
+                }
+              }}
               onChangeMode={(m) => void handleChangeMode(m)}
               onChangeModel={(n) => void handleChangeModel(n)}
               onOpenFolder={() => setFolderPickerOpen(true)}
-              onInspectTrust={(proj) => setTrustModalProjectId(proj.id)}
+              onOpenPalette={() => setPaletteOpen(true)}
               onSelectTab={setActiveTab}
               onDecideApproval={handleDecideApproval}
               onAnswerQuestion={handleAnswerQuestion}
@@ -989,6 +1260,7 @@ export const App: React.FC = () => {
               projectId={activeProjectId}
               projectName={activeProject?.name ?? ""}
               onNotify={notify}
+              onAttachToChat={(wp) => handleAddWorkspaceFile(wp, true)}
             />
           )}
 
@@ -1040,89 +1312,6 @@ export const App: React.FC = () => {
           )}
         </div>
       </div>
-
-      {/* IDE Bottom Status Bar */}
-      <footer className="status-bar">
-        <div className="status-bar-left">
-          {activeProject?.trust && (
-            <button
-              type="button"
-              className={`status-item ${
-                activeProject.trust.restricted ? "restricted" : "trusted"
-              }`}
-              onClick={() => setTrustModalProjectId(activeProject.id)}
-              title="點擊管理 Workspace Trust（與 Penna TUI 共用 ~/.penna/trust.json）"
-            >
-              {activeProject.trust.restricted ? (
-                <>
-                  <ShieldAlert size={13} /> 受限模式
-                </>
-              ) : (
-                <>
-                  <ShieldCheck size={13} />
-                  {activeProject.trust.status === "trusted" ? "已信任工作區" : "工作區信任正常"}
-                </>
-              )}
-            </button>
-          )}
-
-          {activeProject && (
-            <button
-              type="button"
-              className="status-item"
-              onClick={() => setFolderPickerOpen(true)}
-              title={`${activeProject.path}（點擊切換或開啟資料夾）`}
-            >
-              <FolderGit2 size={13} />
-              <span>{activeProject.name}</span>
-            </button>
-          )}
-        </div>
-
-        <div className="status-bar-right">
-          {activeEntry && (
-            <>
-              <button
-                type="button"
-                className="status-item"
-                onClick={() => setActiveTab("models")}
-                title="點擊開啟模型與設定"
-              >
-                <Cpu size={12} />
-                <span>{activeEntry.modelNode || "未設定模型"}</span>
-              </button>
-              <span style={{ color: "var(--text-muted)" }}>{activeEntry.mode}</span>
-              {totalTokens > 0 && (
-                <span title="累計 Prompt / Completion / Cached tokens">
-                  ↑{activeEntry.usage.promptTokens.toLocaleString()} ↓
-                  {activeEntry.usage.completionTokens.toLocaleString()}
-                </span>
-              )}
-            </>
-          )}
-
-          <button
-            type="button"
-            className="status-item"
-            onClick={() => setPaletteOpen(true)}
-            title="開啟指令面板 (Ctrl+K)"
-          >
-            <Command size={12} />
-            <span>Ctrl+K</span>
-          </button>
-
-          <span className="status-item" style={{ cursor: "default" }} title={`WebSocket: ${wsStatus}`}>
-            <span className={`ws-dot ${wsStatus}`} />
-            <span>
-              {wsStatus === "connected"
-                ? "已連線"
-                : wsStatus === "reconnecting"
-                  ? "重新連線中"
-                  : "連線中"}
-            </span>
-          </span>
-        </div>
-      </footer>
 
       {/* Modals */}
       <FolderPickerModal

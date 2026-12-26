@@ -17,7 +17,6 @@ from penna.cli.commands.registry import (
     REMOTE_PROJECT_SETTINGS_DISABLED_MSG,
     App,
     Result,
-    ask,
     can_prompt,
     command,
     effective_sources,
@@ -30,12 +29,10 @@ from penna.cli.commands.registry import (
 )
 from penna.cli.panels.common import Fragments, rich_lines
 from penna.cli.panels.panel import UI_SCOPE_CYCLE, ConfigRow, ConstantRow, SettingsPanel
-from penna.cli.quill import quill
-from penna.cli.render import data_table, kv_table, safe, section
+from penna.cli.render import data_table, kv_table, section
 from penna.cli.slider import SliderSpec, numeric_slider, preset_slider
 from penna.cli.spinner import spinner_spec_from_config
-from penna.cli.theme import DEFAULT_THEME, THEMES, current_theme, list_themes, set_theme
-from penna.cli.tui_state import Choice
+from penna.cli.theme import current_theme
 from penna.cli.views import effective_window, stats_view, status_view, usage_view
 from penna.config.defaults import (
     CONSTANTS,
@@ -48,7 +45,7 @@ from penna.config.defaults import (
     without_overrides,
 )
 from penna.config.modes import MODES
-from penna.config.primitives import env_str, mask_url_password
+from penna.config.primitives import mask_url_password
 from penna.config.sources import (
     JSON_SOURCES,
     Candidate,
@@ -95,63 +92,13 @@ if TYPE_CHECKING:
     from penna.runtime.agent.agent import Agent
 
 
-@command("/theme", "", "檢視或切換 TUI 配色主題", "config")
-async def cmd_theme(app: App, args: str) -> Result | None:
-    name = args.strip().lower()
-    if not name and can_prompt(app) and app.input_layer is not None:
-        start = current_theme()
-        choices = [Choice(th.name, th.name, th.label, value=th.name) for th in list_themes()]
-
-        def preview(choice: Choice) -> None:
-            set_theme(choice.resolved_value())          # 上下移動就換顏色；Esc 時換回 start
-            refresh_screen(app)
-
-        name = await ask(app.input_layer.ask_choice, "選擇 TUI 主題：", choices, default=start.name,
-                          on_highlight=preview)
-        if not name:
-            set_theme(start.name)
-            refresh_screen(app)
-            return Result()
-    if not name:
-        cur = current_theme()
-        app.console.print(Text(f"目前主題：{cur.name}（{cur.label}）", style=f"bold {cur.accent}"))
-        for th in list_themes():
-            mark = safe(app.console, "● ") if th.name == cur.name else safe(app.console, "○ ")
-            row = Text()
-            row.append("  " + mark, style=th.accent if th.name == cur.name else "dim")
-            row.append(f"{th.name:<8}", style=f"bold {th.accent}" if th.name == cur.name else th.accent)
-            for col in th.brand_colors:
-                row.append(safe(app.console, "█"), style=col)
-            row.append(f"  {th.label}", style="dim")
-            app.console.print(row)
-        app.console.print(Text("主題會存到使用者設定（~/.penna/settings.json）；"
-                               "環境變數 PENNA_THEME 優先。", style="dim"))
-        return Result()
-    if name not in THEMES:
-        names = " / ".join(t.name for t in list_themes())
-        app.console.print(Text(f"未知主題：{name}。可用主題：{names}", style="yellow"))
-        return Result(error=True)
-    ch = change_config(app, "theme", name, "user", "/theme")
-    if ch.error:
-        app.console.print(Text(ch.message, style="red"), soft_wrap=True)
-        return Result(error=True)
-    th = current_theme()
-    app.console.print(quill(app.console.encoding, ascii_style=f"bold {th.accent}"))
-    app.console.print(Text(f"已切換 TUI 主題為 {th.name}（{th.label}）", style=f"bold {th.accent}"))
-    app.console.print(Text(ch.message, style="dim" if ch.style == "green" else ch.style), soft_wrap=True)
-    return Result()
-
 _LIVE_VALUES: dict[str, Callable[[App], object]] = {
     "model": lambda app: getattr(app.agent.scope.model, "name", "") or (config_value(app.cfg, "model") if app.cfg is not None else ""),
     "effort": lambda app: config_value(app.cfg, "effort") if app.cfg is not None else "",
     "permission_mode": lambda app: app.agent.config.mode,
     "language": lambda app: app.agent.config.language,
     "max_turns": lambda app: app.agent.config.max_turns,
-    "theme": lambda app: _current_theme_name(),
 }
-
-def _current_theme_name() -> str:
-    return current_theme().name
 
 _NEXT_START_KEYS = ("browser", "worktrees", "classifier_model", "provider")
 
@@ -195,14 +142,6 @@ _SPINNER_KEYS: frozenset[str] = frozenset({
 })
 
 _MODEL_ENDPOINT_KEYS: frozenset[str] = frozenset({"model", "base_url", "api_key"})
-
-def _apply_theme(app: App, value: object) -> str:
-    theme_name = str(value) if value else DEFAULT_THEME
-    if app.cfg is not None:
-        app.cfg.theme = str(value) if value is not None else ""
-    set_theme(theme_name)
-    refresh_screen(app)
-    return "" if not env_str("PENNA_THEME") else "（PENNA_THEME 有設：下次啟動仍以環境變數為準）"
 
 def _apply_memory_setting(cfg: Config, agent: Agent, key: str, value: object) -> str | None:
     if key in PROFILE_REGISTRY:
@@ -278,8 +217,6 @@ def apply_config(app: App, key: str, value: object) -> str:
                     "雲端金鑰只送到官方位址，或啟動時 --base-url 指定的位址）")
     if key == "provider":
         return "（下次啟動生效）"
-    if key == "theme":
-        return _apply_theme(app, value)
     if cfg is None:
         raise RuntimeError("app.cfg is not initialized")
     setattr(cfg, CONFIG_FIELD.get(key, key), value)

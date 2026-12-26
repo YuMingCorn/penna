@@ -63,6 +63,7 @@ from penna.context.rehydration import (
     render_rehydrated_files,
 )
 from penna.utils import events as ev
+from penna.utils.attachments import extract_text_from_content
 from penna.utils.json_text import loads_untrusted
 from penna.utils.stream_flags import without_runaway_cap
 
@@ -1045,9 +1046,11 @@ def collect_kept(messages: list[dict[str, Any]]) -> list[KeptItem]:
                              options=tuple(str(o.get("label") or "") for q in qs for o in _as_list(q.get("options"))
                                            if isinstance(o, dict)),
                              call_id=call_id))
-        elif role == "user" and isinstance(content, str) and _COMMAND_MARK in content:
-            for skill_name, body in _COMMAND_SKILL_RX.findall(content):
-                put(KeptItem("skill", skill_name, body))
+        elif role == "user":
+            text = extract_text_from_content(content)
+            if _COMMAND_MARK in text:
+                for skill_name, body in _COMMAND_SKILL_RX.findall(text):
+                    put(KeptItem("skill", skill_name, body))
     return list(items.values())
 
 
@@ -1068,8 +1071,10 @@ def _kept_options(raw: str) -> tuple[str, ...]:
 def parse_kept(messages: list[dict[str, Any]]) -> list[KeptItem]:
     items: list[KeptItem] = []
     for m in messages:
-        content = m.get("content")
-        if m.get("role") != "user" or not isinstance(content, str) or not content.startswith("<conversation-summary>"):
+        if m.get("role") != "user":
+            continue
+        content = extract_text_from_content(m.get("content"))
+        if not content.startswith("<conversation-summary>"):
             continue
         start, end = content.find("<kept-context>"), content.find("</kept-context>")
         if start == -1 or end == -1:
@@ -1469,16 +1474,37 @@ def progressive_hard_truncate(
         return out, len(truncated)
 
     first_content = out[0].get("content") if out else None
-    protect_zero = isinstance(first_content, str) and (
-        "<conversation-summary>" in first_content or "<structured-state>" in first_content
-    )
+    first_text = extract_text_from_content(first_content)
+    protect_zero = "<conversation-summary>" in first_text or "<structured-state>" in first_text
+    for i, m in enumerate(out):
+        if total <= target_tokens:
+            return out, len(truncated)
+        if i == 0 and protect_zero:
+            continue
+        if m.get("role") not in ("assistant", "user"):
+            continue
+        content = m.get("content")
+        if isinstance(content, list) and image_count(content) > 0:
+            stripped = str(without_images(content))
+            updated = {**m, "content": stripped}
+            new_q, new_cost = _msg_quarters_and_cost(updated)
+            if new_cost < msg_costs[i]:
+                total += new_cost - msg_costs[i]
+                msg_quarters[i] = new_q
+                msg_costs[i] = new_cost
+                out[i] = updated
+                cur_est.pop(i, None)
+                cur_body_q.pop(i, None)
+                truncated.add(i)
+    if total <= target_tokens:
+        return out, len(truncated)
     msg_indices = [
         i for i, m in enumerate(out)
         if not (i == 0 and protect_zero)
         and m.get("role") in ("assistant", "user")
-        and isinstance(m.get("content"), str)
+        and isinstance(m.get("content"), (str, list))
     ]
-    msg_orig = {i: str(out[i]["content"]) for i in msg_indices}
+    msg_orig = {i: extract_text_from_content(out[i]["content"]) for i in msg_indices}
     msg_parts: dict[int, tuple[str, str, str]] = {}
     msg_ptr = context_pointer(session_path, kind="conversation_history") if session_path else ""
     for head, tail in _TRUNCATION_BUDGETS[:-1]:
@@ -1491,11 +1517,23 @@ def progressive_hard_truncate(
                 parts = msg_parts[i] = _prepare_truncation_parts(orig)
             err, core, existing_pointer = parts
             candidate = _format_truncated(orig, err, core, existing_pointer, head, tail, "", pointer=msg_ptr)
-            current = str(out[i].get("content") or "")
-            if len(candidate) < len(current):
-                total = _try_apply_truncation(
-                    out, i, current, candidate, total, msg_quarters, msg_costs, cur_body_q, cur_est, truncated,
-                )
+            raw = out[i].get("content")
+            if isinstance(raw, str):
+                if len(candidate) < len(raw):
+                    total = _try_apply_truncation(
+                        out, i, raw, candidate, total, msg_quarters, msg_costs, cur_body_q, cur_est, truncated,
+                    )
+            elif isinstance(raw, list) and len(candidate) < len(orig):
+                updated = {**out[i], "content": candidate}
+                new_q, new_cost = _msg_quarters_and_cost(updated)
+                if new_cost < msg_costs[i]:
+                    total += new_cost - msg_costs[i]
+                    msg_quarters[i] = new_q
+                    msg_costs[i] = new_cost
+                    out[i] = updated
+                    cur_est.pop(i, None)
+                    cur_body_q.pop(i, None)
+                    truncated.add(i)
     return out, len(truncated)
 
 

@@ -133,6 +133,9 @@ class Settings:
         return None
 
 
+_DEPRECATED_IGNORED_CONFIG_KEYS: frozenset[str] = frozenset({"theme"})
+
+
 def _read_config_block(s: Settings, block: object, path: Path, scope: str) -> None:
     if block is None:
         return
@@ -140,6 +143,8 @@ def _read_config_block(s: Settings, block: object, path: Path, scope: str) -> No
         s.errors.append(f"{path}: config 區塊必須是物件")
         return
     for key, raw in block.items():
+        if key in _DEPRECATED_IGNORED_CONFIG_KEYS:
+            continue
         spec = CONFIG_SPECS.get(key)
         if spec is None:
             s.errors.append(f"{path}: 未知設定鍵 {key}")

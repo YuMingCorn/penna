@@ -18,7 +18,7 @@ from rich.text import Text
 from penna.cli.banner import clear_welcome_cache, welcome
 from penna.cli.commands import App, cmd_clear
 from penna.cli.screen import FullScreen
-from penna.cli.theme import current_theme, set_theme
+from penna.cli.theme import SUNSET, current_theme
 from penna.context.session import Session
 from penna.runtime.agent.agent import Agent, RunConfig
 from penna.utils import events as ev
@@ -223,9 +223,8 @@ def test_session_deferred_compact_concurrent_flush_and_append(tmp_path: Path) ->
 
 def test_welcome_banner_memoization_and_cache_busting() -> None:
     clear_welcome_cache()
-    orig_theme = current_theme().name
     try:
-        set_theme("nebula")
+        assert current_theme() is SUNSET
         base_kwargs = dict(
             encoding="utf-8",
             version="1.2.3",
@@ -254,22 +253,10 @@ def test_welcome_banner_memoization_and_cache_busting() -> None:
         p_shell = welcome(**{**base_kwargs, "shell": "pwsh"})
         assert p_shell is not p1
 
-        set_theme("sunset")
-        p_theme = welcome(**base_kwargs)
-        assert p_theme is not p1
-
-        def _render_ansi(renderable: Any) -> str:
-            b = io.StringIO()
-            c = Console(file=b, force_terminal=True, color_system="truecolor", width=100)
-            c.print(renderable)
-            return b.getvalue()
-
-        assert _render_ansi(p_theme) != _render_ansi(p1)
         plain_b = io.StringIO()
-        Console(file=plain_b, force_terminal=False, width=100).print(p_theme)
+        Console(file=plain_b, force_terminal=False, width=100).print(p1)
         assert not any(ch in plain_b.getvalue() for ch in "╭╮╰╯┌┐└┘│")
     finally:
-        set_theme(orig_theme)
         clear_welcome_cache()
 
 

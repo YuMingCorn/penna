@@ -84,8 +84,14 @@ from penna.task.worktree import WorktreeManager
 from penna.tools.plan_mode import plan_file_path, write_plan_file
 from penna.tools.remote import RemoteError
 from penna.trace.export import export_trace
+from penna.utils.attachments import (
+    AttachmentError,
+    ImageAttachment,
+    load_file_attachment,
+)
 from penna.utils.events import stream_text
 from penna.utils.gitroot import project_trust_root
+from penna.utils.humanize import fmt_bytes
 from penna.utils.remote import normalize_remote_posix
 from penna.utils.shell import current_shell
 
@@ -574,6 +580,78 @@ async def cmd_copy(app: App, args: str) -> Result | None:
     what = "最後一段程式碼區塊" if mode == "code" else "最後一則助理回覆"
     c.print(Text(f"已複製{what}（{len(text):,} 字，{info}）", style="green"))
     return Result()
+
+def _parse_attach_args(raw: str, workdir: Path) -> tuple[str, str]:
+    stripped = raw.strip()
+    if not stripped:
+        return "", ""
+    if stripped[0] in ('"', "'"):
+        quote = stripped[0]
+        end = stripped.find(quote, 1)
+        if end > 0:
+            return stripped[1:end], stripped[end + 1 :].strip()
+        return stripped[1:].strip(), ""
+    whole = Path(stripped).expanduser()
+    if not whole.is_absolute():
+        whole = workdir / whole
+    try:
+        if whole.is_file():
+            return stripped, ""
+    except OSError:
+        pass
+    is_win_drive = len(stripped) >= 3 and stripped[1] == ":" and stripped[2] in ("\\", "/")
+    if is_win_drive or stripped.startswith("\\\\"):
+        parts = stripped.split(None, 1)
+        return parts[0], parts[1].strip() if len(parts) > 1 else ""
+    i = 0
+    n = len(stripped)
+    buf: list[str] = []
+    while i < n:
+        ch = stripped[i]
+        if ch == "\\" and i + 1 < n and stripped[i + 1] == " ":
+            buf.append(" ")
+            i += 2
+            continue
+        if ch.isspace():
+            break
+        buf.append(ch)
+        i += 1
+    return "".join(buf), stripped[i:].strip()
+
+
+@command("/attach", "<路徑> [問題文字]", "附加圖片或檔案到下一則訊息（支援拖曳與 Ctrl+V / Alt+V）", "session")
+def cmd_attach(app: App, args: str) -> Result:
+    c = app.console
+    if not args.strip():
+        c.print(Text("用法：/attach <路徑> [問題文字]", style="yellow"))
+        c.print(Text("提示：在全螢幕輸入框也支援直接拖曳檔案，或按 Ctrl+V / Alt+V 貼上剪貼簿圖片與檔案。", style="dim"))
+        return Result()
+    path_str, prompt_text = _parse_attach_args(args, app.agent.scope.workdir)
+    if not path_str:
+        c.print(Text("用法：/attach <路徑> [問題文字]", style="yellow"))
+        return Result(error=True)
+    target = Path(path_str).expanduser()
+    if not target.is_absolute():
+        target = app.agent.scope.workdir / target
+    try:
+        att = load_file_attachment(target)
+    except AttachmentError as err:
+        c.print(Text(f"無法附加 {target}：{err.message}", style="red"), soft_wrap=True)
+        return Result(error=True)
+
+    screen = active_screen(app)
+    if not prompt_text and screen is not None:
+        markers = screen.attach_items((att,))
+        if isinstance(att, ImageAttachment):
+            dims = f" {att.width}x{att.height}" if att.width and att.height else ""
+            label = f"{att.display_name()}{dims}"
+        else:
+            label = f"{att.name} ({fmt_bytes(att.byte_size)})"
+        if markers:
+            c.print(Text(f"已附加 {label}，請輸入訊息並按 Enter 送出", style="dim"), soft_wrap=True)
+        return Result()
+    return Result(run_prompt=prompt_text, attachments=(att,))
+
 
 @command("/compact", "[指示]", "立刻摘要壓縮目前對話", "session")
 async def cmd_compact(app: App, args: str) -> Result | None:

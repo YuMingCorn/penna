@@ -77,10 +77,24 @@ export interface WebToolCall {
   progress?: string;
 }
 
+export interface WebAttachment {
+  id: string;
+  kind: "image" | "file";
+  name: string;
+  mediaType: string;
+  byteSize: number;
+  width?: number;
+  height?: number;
+  url?: string;
+  path?: string;
+  workspacePath?: string;
+}
+
 export interface WebMessage {
   slotId: string;
   role: "user" | "assistant" | "tool" | "system";
   content: string;
+  attachments?: WebAttachment[];
   thinking?: string;
   toolCalls?: WebToolCall[];
   toolCallId?: string;
@@ -218,6 +232,8 @@ export interface FileReadPayload {
   truncated?: boolean;
   isBinary?: boolean;
   previewable?: boolean;
+  imagePreviewable?: boolean;
+  previewKind?: "image" | "html" | "none";
 }
 
 export interface GitDiffPayload {
