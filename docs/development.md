@@ -1,31 +1,31 @@
-# Development, Testing, and Packaging
+# Development, testing, and packaging
 
 [繁體中文](development.zh-TW.md)
 
-This guide is for contributors working on **penna** itself.
+This guide explains how contributors set up a local development environment, run verification gates and benchmarks, build packages, and publish releases for `penna`.
 
----
+## Set up the environment
 
-## Environment setup
+Clone the repository and install test dependencies with `uv` or `pip`:
 
 ```bash
 git clone https://github.com/YuMingCorn/penna.git
 cd penna
 uv sync --extra test
-# or
+# Or install with pip
 pip install -e ".[test]"
 ```
 
-Optional Playwright browser tests require:
+If you run optional Playwright browser tests, install the `browser` extra and Chromium:
 
 ```bash
 pip install -e ".[browser,test]"
 playwright install chromium
 ```
 
-### Web Studio frontend build (`web/`)
+### Build the Web Studio frontend (`web/`)
 
-The local Web Studio frontend lives under `web/` (TypeScript 5.8, React 19, Vite 6). Building it requires Node.js and outputs bundled assets directly into `src/penna/web/static/`, which Python packaging and PyInstaller include as package data:
+The local Web Studio frontend lives under `web/` and uses TypeScript 5.8, React 19, and Vite 6. Building it requires Node.js. The build writes bundled assets into `src/penna/web/static/`, which Python packaging and PyInstaller include as package data:
 
 ```bash
 cd web
@@ -34,48 +34,44 @@ npm run typecheck   # tsc --noEmit
 npm run build       # tsc --noEmit && vite build -> ../src/penna/web/static/
 ```
 
-For hot-reloading development, run `penna web --no-browser` on port `8765` in one terminal and `npm run dev` on port `5173` in another. Vite proxies `/api` and `/ws` to `127.0.0.1:8765`.
+For hot-reloading development, start `penna web --no-browser` on port `8765` in one terminal and `npm run dev` on port `5173` in another. Vite proxies `/api` and `/ws` to `127.0.0.1:8765`.
 
----
-
-## Running checks and tests
+## Run checks and tests
 
 Offline tests run without a live model server. On Windows consoles with non-UTF-8 locales, set `PYTHONUTF8=1` before running `pytest`.
 
 ```bash
-# Unified verification gate (single source of truth matching CI)
+# Unified verification gate matching CI
 uv run python scripts/verify.py --tier fast       # Ruff (incl. ANN401), AST guard, codemap, mypy-core, mypy-guard-scripts
-uv run python scripts/verify.py --tier precommit  # + mypy-cli ratchet, deterministic startup probes, H1-H8 harness audit
+uv run python scripts/verify.py --tier precommit  # + mypy-cli caps, deterministic startup probes, H1-H8 harness audit
 uv run python scripts/verify.py --tier full       # + startup timing probes, full harness audit, full offline pytest
-uv run python scripts/verify.py --tighten         # Regenerate codemap and monotonically lower arch_baseline.json ceilings
+uv run python scripts/verify.py --tighten         # Regenerate codemap and lower arch_baseline.json ceilings
 
 # Unit, property, proof, and architecture-layer tests
 uv run pytest -n auto -m "not e2e and not terminal and not live_llm"
 
-# Zero-mock E2E suites (real penna process + scripted HTTP model server)
+# Zero-mock E2E suites (real penna process and scripted HTTP model server)
 uv run pytest -n auto tests/e2e -m "not e2e_tui and not terminal"
 
-# Full-screen interactive TUI E2E tests (lower concurrency recommended)
+# Fullscreen interactive TUI E2E tests (lower concurrency recommended)
 uv run pytest -n 6 tests/e2e -m "e2e_tui or terminal"
 
 # Real PTY terminal tests
 uv run pytest -n auto tests/terminal
 ```
 
-CI (`.github/workflows/ci.yml`) runs on Ubuntu and Windows across Python 3.11, 3.12, and 3.13.
-
----
+CI in `.github/workflows/ci.yml` runs on Ubuntu and Windows across Python 3.11, 3.12, and 3.13.
 
 ## Verification and architecture gates
 
-- **Unified static and layer guardrails.** `scripts/verify.py` orchestrates `ruff` (including `ANN401` banning bare `Any` in function annotations), `scripts/guard.py` (enforcing the twelve-package DAG, zero runtime cycles, hard `quality.bare_any` zero-tolerance across params, returns, `AnnAssign`, and unions, complexity cap `<= 40`, monotonic baselines in `scripts/arch_baseline.json`, and zero mocks in `tests/e2e/test_*.py` and `tests/terminal/test_*.py`), `mypy --strict` across all eleven non-CLI subpackages, `scripts/startup_probe.py` cold-start budgets, and `scripts/harness_audit.py` (H1 through H8 WAL, trace, TUI, cache, CI, barrel, and cross-OS invariants).
-- **Property and proof tests.** Hypothesis property suites (`tests/test_props_*.py`) and invariant checks (`tests/test_prove_*.py`) cover permissions, redaction, WAL replay, rewind isolation, compaction, memory integrity, plugins, Web UI protocol invariants, and settings.
+- **Static and layer checks (`scripts/verify.py`).** Runs `ruff` (including `ANN401` banning bare `Any` in annotations) and `mypy --strict` across all 11 non-CLI subpackages.
+- **AST and baseline guard (`scripts/guard.py`).** Enforces the 12-package acyclic DAG, zero runtime cycles, zero bare `Any` (`quality.bare_any`), a complexity cap of `40`, non-increasing ceilings in `scripts/arch_baseline.json`, and zero mocks in `tests/e2e/test_*.py` and `tests/terminal/test_*.py`.
+- **Startup and audit probes.** `scripts/startup_probe.py` enforces cold-start module and memory budgets. `scripts/harness_audit.py` checks H1 through H8 invariants across WAL, trace, TUI quiescence, render caches, CI, lazy barrels, and cross-OS behavior.
+- **Property and proof suites.** Hypothesis suites (`tests/test_props_*.py`) and invariant checks (`tests/test_prove_*.py`) test permissions, redaction, WAL replay, rewind isolation, compaction, memory integrity, plugins, Web UI protocols, and settings.
 
----
+## Run live benchmarks
 
-## Live benchmarks
-
-Run the deterministic evaluation suite against any local OpenAI-compatible server (see [benchmarks/README.md](../benchmarks/README.md) for all six tracks, Harbor presets, and 3-tier ephemeral dependencies):
+Run the deterministic benchmark suite against any local OpenAI-compatible server. See [the benchmark guide](../benchmarks/README.md) for all six tracks, Harbor presets, and three-tier ephemeral dependencies.
 
 ```bash
 uv run python benchmarks/run_bench.py --list-tracks
@@ -89,11 +85,9 @@ uv run python benchmarks/run_bench.py \
   --timeout 300
 ```
 
----
+## Packaging and releases
 
-## Packaging & releases
-
-Penna uses SemVer `0.x` versioning: minor versions introduce features or breaking changes, and patch versions ship fixes.
+Penna follows SemVer `0.x` versioning. Minor versions add features or breaking changes, and patch versions ship fixes.
 
 Build a pure-Python wheel and source distribution:
 
@@ -101,25 +95,21 @@ Build a pure-Python wheel and source distribution:
 uv build --out-dir dist
 ```
 
-Release workflow:
+Follow these steps to publish a release:
 
 1. Update `__version__` in `src/penna/__init__.py`.
 2. Add the release entry to `CHANGELOG.md`.
-3. Create an annotated tag and push it (for example, `git tag -a v0.10.0 -m "v0.10.0"` and `git push origin v0.10.0`).
+3. Create an annotated Git tag and push it, for example `git tag -a v0.10.0 -m "v0.10.0"` followed by `git push origin v0.10.0`.
 
-Pushing a version tag (for example, `v0.10.0`) triggers `.github/workflows/release.yml`, which builds the wheel, sdist, and Windows, Linux, and macOS standalone bundles (`onedir` archives plus `SHA256SUMS.txt`) from `packaging/penna.spec` and publishes them to [GitHub Releases](https://github.com/YuMingCorn/penna/releases).
+Pushing a version tag triggers `.github/workflows/release.yml`. That workflow builds the wheel, source distribution, and Windows, Linux, and macOS standalone `onedir` archives plus `SHA256SUMS.txt` from `packaging/penna.spec`, then publishes them to [GitHub Releases](https://github.com/YuMingCorn/penna/releases).
 
-Legacy local Windows-only bundler (separate from `.github/workflows/release.yml`):
+To build and smoke-test a local Windows bundle under `dist/release/` outside the automated workflow, run the legacy local bundler:
 
 ```bash
 uv run --python 3.12 --no-project --with pyinstaller --with . python packaging/build_exe.py
 ```
 
-`packaging/build_exe.py` builds and smoke-tests a local Windows bundle under `dist/release/` only and is not used by the automated release workflow.
+## Code reading paths
 
----
-
-## Suggested code reading paths
-
-- **Top-down.** Start at `src/penna/cli/__init__.py::main`, then follow `src/penna/cli/launch.py`, `src/penna/cli/app.py`, `src/penna/cli/session_runner.py` (`build`, `run_session`), `src/penna/web/server.py` and `src/penna/web/manager.py` (for the Web Studio path), `src/penna/runtime/core/loop.py::TurnRunner`, `src/penna/model/pool.py`, `src/penna/runtime/core/executor.py`, `src/penna/permission/engine.py`, and `src/penna/context/` (`session.py`, `compact.py`, `compact_clearing.py`, `rehydration.py`).
-- **Bottom-up.** Start at `src/penna/config/` and `src/penna/utils/` (`events.py`, `attachments.py`), then read `src/penna/context/config.py`, `src/penna/tools/base.py` and `src/penna/tools/archive.py`, `src/penna/model/client.py`, `src/penna/permission/engine.py`, `src/penna/runtime/core/executor.py`, `src/penna/runtime/agent/agent.py`, `src/penna/runtime/core/loop.py`, `src/penna/web/`, and `src/penna/cli/`.
+- **Top-down.** Start at `src/penna/cli/__init__.py::main`, then follow `src/penna/cli/launch.py`, `src/penna/cli/app.py`, and `src/penna/cli/session_runner.py` (`build` and `run_session`). For the Web Studio path, read `src/penna/web/server.py` and `src/penna/web/manager.py`. Continue to `src/penna/runtime/core/loop.py::TurnRunner`, `src/penna/model/pool.py`, `src/penna/runtime/core/executor.py`, `src/penna/permission/engine.py`, and `src/penna/context/` (`session.py`, `compact.py`, `compact_clearing.py`, and `rehydration.py`).
+- **Bottom-up.** Start at `src/penna/config/` and `src/penna/utils/` (`events.py` and `attachments.py`). Next, read `src/penna/context/config.py`, `src/penna/tools/base.py`, `src/penna/tools/archive.py`, `src/penna/model/client.py`, `src/penna/permission/engine.py`, `src/penna/runtime/core/executor.py`, `src/penna/runtime/agent/agent.py`, `src/penna/runtime/core/loop.py`, `src/penna/web/`, and `src/penna/cli/`.
