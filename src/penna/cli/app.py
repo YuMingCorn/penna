@@ -55,7 +55,7 @@ if TYPE_CHECKING:
     from penna.runtime.agent.agent import Agent
     from penna.sandbox.proxy import SandboxAllowlistProxy
     from penna.sandbox.sandbox import SandboxPolicy, SandboxStatus
-    from penna.tools.remote import RemoteWorkspace
+    from penna.tools.remote import RemoteWorkspace, RemoteWorktreeManager
     from penna.utils import events as ev
 
 
@@ -108,6 +108,7 @@ _LAZY_IMPORTS: dict[str, tuple[str, str | None]] = {
     "_hard_exit": ("penna.cli.lifecycle", "hard_exit"),
     "_teardown_session": ("penna.cli.lifecycle", "teardown_session"),
     "_session_runner": ("penna.cli.session_runner", None),
+    "RemoteWorktreeManager": ("penna.tools.remote.worktree", "RemoteWorktreeManager"),
 }
 
 _MISSING = object()
@@ -138,6 +139,8 @@ def _attr(name: Literal["Renderer"]) -> type[Renderer]: ...
 def _attr(name: Literal["InputRouter"]) -> type[InputRouter]: ...
 @overload
 def _attr(name: Literal["App"]) -> Callable[..., App]: ...
+@overload
+def _attr(name: Literal["RemoteWorktreeManager"]) -> type[RemoteWorktreeManager]: ...
 @overload
 def _attr(name: Literal["ShutdownMode"]) -> type[ShutdownMode]: ...
 @overload
@@ -499,10 +502,13 @@ def _attach_workspace_features(
     for warning in agent_defs.warnings:
         console.print(text_cls(f"Agent 定義提示：{warning}", style="yellow"), soft_wrap=True)
     agent.enable_subagents(cfg.subagent_max_turns, agent_defs)
-    if cfg.worktrees and not is_remote:
-        from penna.task.worktree import WorktreeManager
+    if cfg.worktrees:
+        if is_remote and remote is not None:
+            agent.use_worktrees(_attr("RemoteWorktreeManager")(remote))
+        elif not is_remote:
+            from penna.task.worktree import WorktreeManager
 
-        agent.use_worktrees(WorktreeManager(cfg.workdir))
+            agent.use_worktrees(WorktreeManager(cfg.workdir))
     if cfg.browser:
         from penna.tools.browser import (
             BrowserSession,

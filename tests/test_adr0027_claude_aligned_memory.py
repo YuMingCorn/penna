@@ -699,12 +699,13 @@ async def test_single_slot_extraction_skips_turn_batch_runs_pre_compact_and_clea
             "body": "Tags use `vX.Y.Z`.",
         }],
     })
-    # 3 chat turns + 1 pre_compact extraction + 1 chat turn + 1 clean session_end extraction
+    # 3 chat turns + 1 pre_compact extraction + 1 compaction summary + 1 chat turn + 1 clean session_end extraction
     lead_model = _ScriptedFakeModel(
         fake_text("r1"),
         fake_text("r2"),
         fake_text("r3"),
         fake_text(extract_reply),  # pre_compact extraction on 1-slot via lead fallback
+        fake_text("compacted summary of turn 1"),  # deterministic compaction summary
         fake_text("r4"),
         fake_text(exit_reply),     # clean /exit session_end extraction on 1-slot via lead fallback
         slots=1,
@@ -715,13 +716,13 @@ async def test_single_slot_extraction_skips_turn_batch_runs_pre_compact_and_clea
         RoleRouting(lead="lead"),
         instances={"lead": lead_model},  # type: ignore[dict-item]
     )
-    # Keep all 3 turns in the compaction tail so compact_now stays deterministic
-    # regardless of OS tmp_path length (e.g. long macOS /private/var/folders/...).
+    # Turn 1 is always outside _turn_starts() raw_tail; pad turn 1 well past the
+    # summary floor so compact_now always summarizes regardless of OS tmp_path length.
     agent = make_agent(
         tmp_path,
         pool.for_role("lead"),
         model_pool=pool,
-        compaction=CompactionConfig(keep_recent_turns=10),
+        compaction=CompactionConfig(keep_recent_turns=2),
     )
     proj = ProjectContext.load(tmp_path, memory_stores=[store])
     agent.use_project(proj)
@@ -729,17 +730,22 @@ async def test_single_slot_extraction_skips_turn_batch_runs_pre_compact_and_clea
     await agent.begin_session("startup")
 
     # 3 user turns -> turn_batch MUST NOT fire on 1-slot
-    for i in range(1, 4):
-        async for _ in query(f"user turn {i}", agent):
+    turns = [
+        f"user turn 1 {'context ' * 160}",
+        "user turn 2",
+        "user turn 3",
+    ]
+    for prompt in turns:
+        async for _ in query(prompt, agent):
             pass
     await asyncio.sleep(0.05)
     assert len(lead_model.recorded_calls) == 3
     assert not (store.root / "ci_rule.md").exists()
 
-    # pre_compact DOES fire on 1-slot via lead fallback
+    # pre_compact DOES fire on 1-slot via lead fallback, followed by compaction summary
     async for _ in compact_now(agent):
         pass
-    assert len(lead_model.recorded_calls) == 4
+    assert len(lead_model.recorded_calls) == 5
     assert (store.root / "ci_rule.md").is_file()
     assert "[CI Rule](ci_rule.md)" in (store.root / INDEX_NAME).read_text(encoding="utf-8")
 
@@ -755,7 +761,7 @@ async def test_single_slot_extraction_skips_turn_batch_runs_pre_compact_and_clea
         asyncio.get_running_loop(), None, None, [],
         print_mode=False, interactive_tty=False, startup_notices=None,
     )
-    assert len(lead_model.recorded_calls) == 6
+    assert len(lead_model.recorded_calls) == 7
     assert (store.root / "release_note.md").is_file()
 
     # Forced Ctrl+C teardown skips session_end extraction completely

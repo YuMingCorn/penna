@@ -104,6 +104,10 @@ class CheckpointManager:
     def disabled_reason(self) -> str:
         return self._disabled_reason
 
+    def set_workdir(self, workdir: Path) -> None:
+        """Update the target workspace directory for subsequent checkpoints."""
+        self.workdir = workdir if self._disabled_reason else Path(workdir).resolve()
+
     def _git(
         self,
         *args: str,
@@ -112,7 +116,7 @@ class CheckpointManager:
     ) -> subprocess.CompletedProcess[str] | None:
         try:
             done = subprocess.run(
-                [self.git_cmd, *args],
+                [self.git_cmd, "-c", "core.longpaths=true", *args],
                 cwd=str(cwd or self.workdir),
                 env=env,
                 capture_output=True,

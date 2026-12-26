@@ -2,13 +2,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, Protocol
 from urllib.parse import urlparse, urlsplit
 
 from penna import __version__
-from penna.tools.base import Tool, ToolContext, ToolOutput, obj, truncate
+from penna.config.defaults import int_constant
+from penna.tools.base import CallCounter, Tool, ToolContext, ToolOutput, obj, truncate
 from penna.utils.json_text import loads_untrusted
 from penna.utils.redact import scrub_error_text
 
@@ -31,6 +33,9 @@ RECENCY_VALUES: tuple[str, ...] = ("day", "week", "month", "year")
 
 _BRAVE_FRESHNESS = {"day": "pd", "week": "pw", "month": "pm", "year": "py"}
 _RECENCY_DAYS = {"day": 1, "week": 7, "month": 30, "year": 365}
+_DOMAIN_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+_DOMAIN_SPLIT_RE = re.compile(r"[/?#]")
+_MAX_DOMAIN_LEN = 253
 
 
 class SearchError(ValueError):
@@ -42,7 +47,19 @@ class SearchQuery:
     query: str
     max_results: int = DEFAULT_SEARCH_RESULTS
     domains: tuple[str, ...] = ()
+    allowed_domains: tuple[str, ...] = ()
+    blocked_domains: tuple[str, ...] = ()
     recency: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.effective_allowed_domains and self.blocked_domains:
+            raise SearchError("cannot specify both allowed_domains and blocked_domains")
+
+    @property
+    def effective_allowed_domains(self) -> tuple[str, ...]:
+        if self.allowed_domains and self.domains:
+            return tuple(dict.fromkeys((*self.domains, *self.allowed_domains)))
+        return self.allowed_domains or self.domains
 
 
 @dataclass(frozen=True)
@@ -118,11 +135,45 @@ def _is_http_url(raw: object) -> bool:
     return parts.scheme.lower() in ("http", "https") and bool(parts.hostname)
 
 
-def _with_domain_filter(query: str, domains: tuple[str, ...]) -> str:
-    if not domains:
-        return query
-    clauses = " OR ".join(f"site:{d}" for d in domains)
-    return f"{query} ({clauses})" if len(domains) > 1 else f"{query} {clauses}"
+def _with_domain_filter(
+    query: str,
+    allowed_domains: tuple[str, ...] = (),
+    blocked_domains: tuple[str, ...] = (),
+) -> str:
+    if allowed_domains:
+        clauses = " OR ".join(f"site:{d}" for d in allowed_domains)
+        return f"{query} ({clauses})" if len(allowed_domains) > 1 else f"{query} {clauses}"
+    if blocked_domains:
+        exclusions = " ".join(f"-site:{d}" for d in blocked_domains)
+        return f"{query} {exclusions}"
+    return query
+
+
+def domain_matches(url: str, domain: str) -> bool:
+    """Return True when url's host equals domain or is a strict subdomain of domain."""
+    norm_domain = domain.strip().lower().strip(".")
+    if not norm_domain:
+        return False
+    try:
+        raw_host = urlparse(url).hostname
+    except ValueError:
+        return False
+    if not raw_host:
+        return False
+    host = raw_host.lower().rstrip(".")
+    return host == norm_domain or host.endswith("." + norm_domain)
+
+
+def _filter_results_by_domains(results: list[SearchResult], query: SearchQuery) -> list[SearchResult]:
+    allowed = query.effective_allowed_domains
+    blocked = query.blocked_domains
+    if allowed:
+        filtered = [item for item in results if any(domain_matches(item.url, dom) for dom in allowed)]
+    elif blocked:
+        filtered = [item for item in results if not any(domain_matches(item.url, dom) for dom in blocked)]
+    else:
+        filtered = results
+    return filtered[: query.max_results]
 
 
 def _parse_entry_list(items: object, *, snippet_keys: tuple[str, ...], date_keys: tuple[str, ...],
@@ -184,7 +235,7 @@ class SearXNGProvider:
         self, query: SearchQuery, config: SearchConfig
     ) -> tuple[str, str, dict[str, str], dict[str, Any] | None, dict[str, Any] | None]:
         params: dict[str, Any] = {
-            "q": _with_domain_filter(query.query, query.domains),
+            "q": _with_domain_filter(query.query, query.effective_allowed_domains, query.blocked_domains),
             "format": "json",
         }
         if query.recency:
@@ -220,7 +271,7 @@ class BraveProvider:
         self, query: SearchQuery, config: SearchConfig
     ) -> tuple[str, str, dict[str, str], dict[str, Any] | None, dict[str, Any] | None]:
         params: dict[str, Any] = {
-            "q": _with_domain_filter(query.query, query.domains),
+            "q": _with_domain_filter(query.query, query.effective_allowed_domains, query.blocked_domains),
             "count": query.max_results,
         }
         if query.recency:
@@ -268,8 +319,11 @@ class TavilyProvider:
             "search_depth": "basic",
             "include_raw_content": False,
         }
-        if query.domains:
-            body["include_domains"] = list(query.domains)
+        allowed = query.effective_allowed_domains
+        if allowed:
+            body["include_domains"] = list(allowed)
+        if query.blocked_domains:
+            body["exclude_domains"] = list(query.blocked_domains)
         if query.recency:
             body["time_range"] = query.recency
         headers = _base_headers({
@@ -310,8 +364,11 @@ class ExaProvider:
             "numResults": query.max_results,
             "contents": {"text": {"maxCharacters": MAX_SNIPPET_CHARS}},
         }
-        if query.domains:
-            body["includeDomains"] = list(query.domains)
+        allowed = query.effective_allowed_domains
+        if allowed:
+            body["includeDomains"] = list(allowed)
+        if query.blocked_domains:
+            body["excludeDomains"] = list(query.blocked_domains)
         if query.recency:
             cutoff = datetime.now(timezone.utc) - timedelta(days=_RECENCY_DAYS[query.recency])
             body["startPublishedDate"] = cutoff.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -376,16 +433,35 @@ def search_endpoint_host(config: SearchConfig) -> str:
     return (urlparse(endpoint).hostname or "").lower()
 
 
-def _parse_domain(raw: object) -> str:
+def _parse_domain(raw: object, *, field_name: str = "domains") -> str:
     if not isinstance(raw, str):
-        raise SearchError("domains entries must be strings")
+        raise SearchError(f"{field_name} entries must be strings")
     dom = raw.strip().lower()
+    if not dom or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 or ch == "\\" for ch in dom):
+        raise SearchError(f"invalid domain filter: {raw!r}")
     if "://" in dom:
-        dom = (urlsplit(dom).hostname or "").lower()
-    dom = dom.lstrip(".").rstrip("/")
-    if not dom or any(ch.isspace() or ord(ch) < 32 or ch in "/\\?#" for ch in dom):
+        scheme, rest = dom.split("://", 1)
+        if scheme not in ("http", "https"):
+            raise SearchError(f"invalid domain filter: {raw!r}")
+        dom = rest
+    dom = _DOMAIN_SPLIT_RE.split(dom, maxsplit=1)[0]
+    if not dom or "@" in dom or ":" in dom or ".." in dom:
+        raise SearchError(f"invalid domain filter: {raw!r}")
+    dom = dom.strip(".")
+    if not dom or len(dom) > _MAX_DOMAIN_LEN or "." not in dom:
+        raise SearchError(f"invalid domain filter: {raw!r}")
+    labels = dom.split(".")
+    if any(not _DOMAIN_LABEL_RE.match(label) for label in labels):
         raise SearchError(f"invalid domain filter: {raw!r}")
     return dom
+
+
+def _parse_domain_list(raw: object, *, field_name: str) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise SearchError(f"{field_name} must be a list of domain strings")
+    return tuple(dict.fromkeys(_parse_domain(item, field_name=field_name) for item in raw))
 
 
 def parse_search_query(args: dict[str, Any]) -> SearchQuery:
@@ -406,13 +482,12 @@ def parse_search_query(args: dict[str, Any]) -> SearchQuery:
     else:
         max_results = max(1, min(MAX_SEARCH_RESULTS, raw_max))
 
-    raw_domains = args.get("domains")
-    domains: tuple[str, ...] = ()
-    if raw_domains is not None:
-        if not isinstance(raw_domains, list):
-            raise SearchError("domains must be a list of domain strings")
-        parsed = [_parse_domain(item) for item in raw_domains]
-        domains = tuple(dict.fromkeys(parsed))
+    legacy_domains = _parse_domain_list(args.get("domains"), field_name="domains")
+    explicit_allowed = _parse_domain_list(args.get("allowed_domains"), field_name="allowed_domains")
+    allowed_domains = tuple(dict.fromkeys((*legacy_domains, *explicit_allowed)))
+    blocked_domains = _parse_domain_list(args.get("blocked_domains"), field_name="blocked_domains")
+    if allowed_domains and blocked_domains:
+        raise SearchError("cannot specify both allowed_domains and blocked_domains")
 
     raw_recency = args.get("recency")
     recency: str | None = None
@@ -422,7 +497,14 @@ def parse_search_query(args: dict[str, Any]) -> SearchQuery:
             raise SearchError(f"recency must be one of {', '.join(RECENCY_VALUES)}, got {raw_recency!r}")
         recency = candidate
 
-    return SearchQuery(query=query, max_results=max_results, domains=domains, recency=recency)
+    return SearchQuery(
+        query=query,
+        max_results=max_results,
+        domains=allowed_domains,
+        allowed_domains=allowed_domains,
+        blocked_domains=blocked_domains,
+        recency=recency,
+    )
 
 
 def format_search_results(
@@ -503,7 +585,10 @@ async def run_search(
         payload = loads_untrusted(text)
     except (json.JSONDecodeError, ValueError) as exc:
         raise SearchError(scrub_error_text(f"{provider.name} returned invalid JSON: {exc}", secrets)) from exc
-    return provider.parse_response(payload, query.max_results)
+    has_domain_filter = bool(query.effective_allowed_domains or query.blocked_domains)
+    parse_limit = max(query.max_results * 5, 50) if has_domain_filter else query.max_results
+    parsed = provider.parse_response(payload, parse_limit)
+    return _filter_results_by_domains(parsed, query)
 
 
 def web_search_tool(
@@ -514,10 +599,19 @@ def web_search_tool(
 ) -> Tool:
     secrets = (config.api_key,) if config.api_key else ()
     provider_label = (config.provider or "").strip().lower() or "unconfigured"
+    fallback_counter = CallCounter()
 
-    async def _run(args: dict[str, Any], _ctx: ToolContext) -> ToolOutput:
+    async def _run(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
         try:
             query = parse_search_query(args)
+        except SearchError as exc:
+            return ToolOutput(f"Error: {scrub_error_text(str(exc), secrets)}", is_error=True)
+        limit = int_constant("WEB_SEARCH_SESSION_LIMIT")
+        counter = ctx.web_search_counter if ctx.web_search_counter is not None else fallback_counter
+        allowed, _count = counter.try_consume(limit)
+        if not allowed:
+            return ToolOutput(f"Error: WebSearch session limit reached ({limit} calls).", is_error=True)
+        try:
             results = await run_search(query, config, transport=transport)
         except SearchError as exc:
             return ToolOutput(f"Error: {scrub_error_text(str(exc), secrets)}", is_error=True)
@@ -538,10 +632,20 @@ def web_search_tool(
                     "minimum": 1,
                     "maximum": MAX_SEARCH_RESULTS,
                 },
+                "allowed_domains": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional list of domains to include (cannot be combined with blocked_domains).",
+                },
+                "blocked_domains": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional list of domains to exclude (cannot be combined with allowed_domains).",
+                },
                 "domains": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Optional list of domains to restrict results to.",
+                    "description": "Legacy alias for allowed_domains (cannot be combined with blocked_domains).",
                 },
                 "recency": {
                     "type": "string",

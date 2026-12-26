@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import json
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, replace
@@ -25,6 +27,15 @@ from penna.tools.base import (
     ToolContext,
     ToolOutput,
     ToolRegistry,
+    limit_output,
+    obj,
+)
+from penna.tools.files.images import (
+    SNIFF_BYTES,
+    ImageAttachment,
+    image_dimensions,
+    is_valid_image,
+    sniff_image_type,
 )
 from penna.tools.mcp.elicitation import (
     AskUserCallback,
@@ -48,7 +59,7 @@ from penna.tools.mcp.oauth import (
 )
 from penna.utils.async_ops import bounded_gather
 from penna.utils.json_text import loads_untrusted
-from penna.utils.redact import scrub_error_text
+from penna.utils.redact import redact, scrub_error_text
 from penna.utils.shell import ProcessTree
 
 CLIENT_INFO = {"name": "penna", "version": __version__}
@@ -59,6 +70,9 @@ _JSONRPC_METHOD_NOT_FOUND = -32601
 _JSONRPC_INVALID_PARAMS = -32602
 _JSONRPC_INTERNAL_ERROR = -32603
 _JsonDict = dict[str, Any]
+MCP_RESOURCE_TOOL_NAMES: tuple[str, str] = ("ListMcpResources", "ReadMcpResource")
+_MCP_UI_MIME_TYPE = "text/html+mcp"
+_MCP_UI_URI_PREFIX = "ui://"
 
 
 class MCPError(RuntimeError):
@@ -188,6 +202,10 @@ class _MCPBaseClient:
         await self.notify("notifications/initialized")
         return result
 
+    @property
+    def supports_resources(self) -> bool:
+        return isinstance(self.server_capabilities.get("resources"), dict)
+
     async def list_tools(self) -> list[dict[str, Any]]:
         tools: list[dict[str, Any]] = []
         cursor = None
@@ -197,6 +215,30 @@ class _MCPBaseClient:
             cursor = result.get("nextCursor")
             if not cursor:
                 return tools
+
+    async def list_resources(self) -> list[dict[str, object]]:
+        resources: list[dict[str, object]] = []
+        cursor: str | None = None
+        seen_cursors: set[str] = set()
+        while True:
+            params: dict[str, object] = {"cursor": cursor} if cursor else {}
+            result = await self.request("resources/list", params)
+            raw_items = result.get("resources")
+            if isinstance(raw_items, list):
+                for item in raw_items:
+                    if isinstance(item, dict):
+                        resources.append({str(k): v for k, v in item.items()})
+            next_cursor = result.get("nextCursor")
+            if not isinstance(next_cursor, str) or not next_cursor or next_cursor in seen_cursors:
+                return resources
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
+
+    async def read_resource(self, uri: str) -> dict[str, object]:
+        result = await self.request("resources/read", {"uri": uri})
+        if not isinstance(result, dict):
+            return {}
+        return {str(k): v for k, v in result.items()}
 
     async def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
         return await self.request("tools/call", {"name": name, "arguments": arguments or {}})
@@ -758,6 +800,18 @@ class MCPManager:
         self.http_transport = http_transport
         self.clients: dict[str, MCPClient | MCPHttpClient] = {}
         self.statuses: dict[str, MCPServerStatus] = {}
+        self._registry: ToolRegistry | None = None
+
+    def _sync_resource_tools(self, registry: ToolRegistry | None = None) -> None:
+        if registry is not None:
+            self._registry = registry
+        target = registry if registry is not None else self._registry
+        if target is None:
+            return
+        if any(client.supports_resources for client in self.clients.values()):
+            target.add(*mcp_resource_tools(self))
+        else:
+            target.unregister(*MCP_RESOURCE_TOOL_NAMES)
 
     def _record(self, name: str, **fields: Any) -> MCPServerStatus:
         st = self.statuses[name] = MCPServerStatus(name=name, **fields)
@@ -840,10 +894,13 @@ class MCPManager:
         )
 
     async def start_one(self, name: str, cfg: dict[str, Any], registry: ToolRegistry) -> MCPServerStatus:
+        self._registry = registry
         if cfg.get("disabled"):
+            self._sync_resource_tools(registry)
             return self._record(name, connected=False, error="disabled")
         built = self._build_client(name, cfg)
         if isinstance(built, str):
+            self._sync_resource_tools(registry)
             return self._record(name, connected=False, error=scrub_error_text(built))
         client = built
         try:
@@ -855,30 +912,44 @@ class MCPManager:
         except Exception as e:  # noqa: BLE001
             await client.close()
             return self._record(name, connected=False, error=scrub_error_text(str(e)))
+        finally:
+            self._sync_resource_tools(registry)
 
     async def start_all(self, registry: ToolRegistry) -> list[MCPServerStatus]:
+        self._registry = registry
         if not self.configs:
+            self._sync_resource_tools(registry)
             return []
-        return await bounded_gather(int_constant("IO_FANOUT"), [partial(self.start_one, name, cfg, registry)
-                                                for name, cfg in self.configs.items()])
+        try:
+            return await bounded_gather(
+                int_constant("IO_FANOUT"),
+                [partial(self.start_one, name, cfg, registry) for name, cfg in self.configs.items()],
+            )
+        finally:
+            self._sync_resource_tools(registry)
 
     async def reconnect(self, registry: ToolRegistry, name: str | None = None) -> list[MCPServerStatus]:
+        self._registry = registry
         if name is not None:
             if name not in self.configs:
+                self._sync_resource_tools(registry)
                 return [MCPServerStatus(name=name, connected=False, error=f"unknown MCP server {name!r}")]
             targets = [name]
         else:
             targets = list(self.configs)
         out: list[MCPServerStatus] = []
-        for n in targets:
-            old = self.clients.pop(n, None)
-            if old is not None:
-                await old.close()
-            prefix = f"{MCP_TOOL_PREFIX}{n}__"
-            for stale in [k for k in registry.tools if k.startswith(prefix)]:
-                registry.tools.pop(stale, None)
-            out.append(await self.start_one(n, self.configs[n], registry))
-        return out
+        try:
+            for n in targets:
+                old = self.clients.pop(n, None)
+                if old is not None:
+                    await old.close()
+                prefix = f"{MCP_TOOL_PREFIX}{n}__"
+                for stale in [k for k in registry.tools if k.startswith(prefix)]:
+                    registry.tools.pop(stale, None)
+                out.append(await self.start_one(n, self.configs[n], registry))
+            return out
+        finally:
+            self._sync_resource_tools(registry)
 
     def status_list(self) -> list[MCPServerStatus]:
         return [self._live_status(name) for name in self.configs]
@@ -891,9 +962,12 @@ class MCPManager:
             return replace(st, connected=False, error="server stopped; use /mcp reconnect")
         return st
 
-    def drop_server(self, name: str) -> None:
+    def drop_server(self, name: str, registry: ToolRegistry | None = None) -> None:
+        if registry is not None:
+            self._registry = registry
         client = self.clients.pop(name, None)
         self.statuses.pop(name, None)
+        self._sync_resource_tools(registry)
         if client is None:
             return
         try:
@@ -905,6 +979,7 @@ class MCPManager:
     async def close_all(self) -> None:
         clients = list(self.clients.items())
         self.clients.clear()
+        self._sync_resource_tools()
         async def close_one(name: str, c: MCPClient | MCPHttpClient) -> None:
             try:
                 await c.close()
@@ -916,3 +991,232 @@ class MCPManager:
         if not clients:
             return
         await bounded_gather(int_constant("IO_FANOUT"), [partial(close_one, name, c) for name, c in clients])
+
+
+def _is_mcp_ui_resource(uri: str, mime_type: str) -> bool:
+    base_mime = mime_type.strip().lower().split(";", 1)[0].strip()
+    return uri.strip().lower().startswith(_MCP_UI_URI_PREFIX) or base_mime == _MCP_UI_MIME_TYPE
+
+
+def _is_server_trusted(manager: MCPManager, name: str) -> bool:
+    cfg = manager.configs.get(name)
+    return isinstance(cfg, Mapping) and cfg.get("trust") is True
+
+
+def _format_resource_line(server: str, item: Mapping[str, object]) -> str:
+    uri = str(item.get("uri") or "").strip()
+    name = str(item.get("name") or "").strip()
+    mime = str(item.get("mimeType") or "").strip()
+    desc = " ".join(str(item.get("description") or "").split()).strip()
+    head = f"- [{server}] {uri}"
+    meta: list[str] = []
+    if name:
+        meta.append(name)
+    if mime:
+        meta.append(mime)
+    if meta:
+        head += f" ({', '.join(meta)})"
+    if desc:
+        head += f" - {desc}"
+    return head
+
+
+def _decode_resource_blob(
+    blob_str: str,
+    entry_uri: str,
+    entry_mime: str,
+) -> tuple[str, ImageAttachment | None]:
+    cleaned = "".join(blob_str.split())
+    try:
+        raw = base64.b64decode(cleaned, validate=True)
+    except (ValueError, binascii.Error):
+        mime_label = entry_mime or "application/octet-stream"
+        return f"[binary resource: {mime_label}, invalid base64]", None
+    max_img = int_constant("MAX_IMAGE_BYTES")
+    sniffed = sniff_image_type(raw[:SNIFF_BYTES])
+    if sniffed is not None and len(raw) <= max_img and is_valid_image(raw, sniffed):
+        width, height = image_dimensions(raw, sniffed)
+        if width is not None and height is not None:
+            attachment = ImageAttachment(
+                media_type=sniffed,
+                data_b64=base64.b64encode(raw).decode("ascii"),
+                path=entry_uri,
+                byte_size=len(raw),
+                width=width,
+                height=height,
+            )
+            return attachment.summary(), attachment
+    mime_label = entry_mime or sniffed or "application/octet-stream"
+    return f"[binary resource: {mime_label}, {len(raw)} bytes]", None
+
+
+def mcp_resource_tools(manager: MCPManager) -> list[Tool]:
+    """Build deferred MCP resource tools (`ListMcpResources`, `ReadMcpResource`) with per-server trust gating."""
+
+    def _list_is_read_only(args: Mapping[str, object]) -> bool:
+        raw_server = args.get("server")
+        if raw_server is not None:
+            if not isinstance(raw_server, str):
+                return False
+            server = raw_server.strip()
+            if server:
+                return _is_server_trusted(manager, server)
+        targets = [name for name, client in manager.clients.items() if client.supports_resources]
+        return bool(targets) and all(_is_server_trusted(manager, name) for name in targets)
+
+    def _read_is_read_only(args: Mapping[str, object]) -> bool:
+        raw_server = args.get("server")
+        if not isinstance(raw_server, str):
+            return False
+        server = raw_server.strip()
+        return bool(server) and _is_server_trusted(manager, server)
+
+    async def _run_list(args: Mapping[str, object], _ctx: ToolContext) -> ToolOutput:
+        raw_server = args.get("server")
+        targets: list[tuple[str, MCPClient | MCPHttpClient]] = []
+        single_server = False
+        if raw_server is not None:
+            if not isinstance(raw_server, str):
+                return ToolOutput("Error: server must be a string", is_error=True)
+            server = raw_server.strip()
+            if server:
+                single_server = True
+                selected = manager.clients.get(server)
+                if selected is None:
+                    if server in manager.configs:
+                        return ToolOutput(f"Error: MCP server {server!r} is not connected", is_error=True)
+                    return ToolOutput(f"Error: unknown MCP server {server!r}", is_error=True)
+                if not selected.supports_resources:
+                    return ToolOutput(
+                        f"Error: MCP server {server!r} does not advertise resources capability",
+                        is_error=True,
+                    )
+                targets = [(server, selected)]
+        if not targets:
+            targets = [
+                (name, srv_client)
+                for name, srv_client in sorted(manager.clients.items())
+                if srv_client.supports_resources
+            ]
+        if not targets:
+            return ToolOutput("(no resource-capable MCP servers connected)")
+
+        lines: list[str] = []
+        errors: list[str] = []
+        for srv_name, target_client in targets:
+            try:
+                items = await target_client.list_resources()
+            except MCPError as exc:
+                err_msg = scrub_error_text(str(exc))
+                if single_server:
+                    return ToolOutput(f"Error: {err_msg}", is_error=True)
+                errors.append(f"[{srv_name}] Error: {err_msg}")
+                continue
+            for item in items:
+                uri = str(item.get("uri") or "").strip()
+                mime = str(item.get("mimeType") or "").strip()
+                if _is_mcp_ui_resource(uri, mime):
+                    continue
+                lines.append(_format_resource_line(srv_name, item))
+
+        all_lines = [*lines, *errors]
+        if not all_lines:
+            return ToolOutput("(no resources available)")
+        all_failed = bool(errors) and not lines and len(errors) == len(targets)
+        return ToolOutput(limit_output(redact("\n".join(all_lines))), is_error=all_failed)
+
+    async def _run_read(args: Mapping[str, object], _ctx: ToolContext) -> ToolOutput:
+        raw_server = args.get("server")
+        raw_uri = args.get("uri")
+        if not isinstance(raw_server, str) or not isinstance(raw_uri, str):
+            return ToolOutput("Error: server and uri are required strings", is_error=True)
+        server = raw_server.strip()
+        uri = raw_uri.strip()
+        if not server or not uri:
+            return ToolOutput("Error: server and uri are required", is_error=True)
+        if uri.lower().startswith(_MCP_UI_URI_PREFIX):
+            return ToolOutput(f"Error: MCP Apps UI resource {uri!r} is not supported", is_error=True)
+        client = manager.clients.get(server)
+        if client is None:
+            if server in manager.configs:
+                return ToolOutput(f"Error: MCP server {server!r} is not connected", is_error=True)
+            return ToolOutput(f"Error: unknown MCP server {server!r}", is_error=True)
+        if not client.supports_resources:
+            return ToolOutput(
+                f"Error: MCP server {server!r} does not advertise resources capability",
+                is_error=True,
+            )
+        try:
+            result = await client.read_resource(uri)
+        except MCPError as exc:
+            return ToolOutput(f"Error: {scrub_error_text(str(exc))}", is_error=True)
+
+        raw_contents = result.get("contents")
+        if not isinstance(raw_contents, list) or not raw_contents:
+            return ToolOutput("(empty resource)")
+
+        text_parts: list[str] = []
+        images: list[ImageAttachment] = []
+        excluded_ui = 0
+        for entry in raw_contents:
+            if not isinstance(entry, Mapping):
+                continue
+            entry_uri = str(entry.get("uri") or uri).strip()
+            entry_mime = str(entry.get("mimeType") or "").strip()
+            if _is_mcp_ui_resource(entry_uri, entry_mime):
+                excluded_ui += 1
+                continue
+            raw_text = entry.get("text")
+            if isinstance(raw_text, str):
+                text_parts.append(redact(raw_text))
+            raw_blob = entry.get("blob")
+            if isinstance(raw_blob, str):
+                summary, attachment = _decode_resource_blob(raw_blob, entry_uri, entry_mime)
+                text_parts.append(summary)
+                if attachment is not None:
+                    images.append(attachment)
+
+        if not text_parts and not images:
+            if excluded_ui > 0:
+                return ToolOutput("Error: MCP Apps UI resource is not supported", is_error=True)
+            return ToolOutput("(empty resource)")
+        return ToolOutput(limit_output("\n\n".join(text_parts)), images=tuple(images))
+
+    max_client_timeout = max(
+        (c.timeout for c in manager.clients.values() if c.timeout > 0),
+        default=30.0,
+    )
+    tool_timeout = min(float_constant("MAX_TOOL_TIMEOUT"), max_client_timeout + _SERVER_ERROR_MARGIN_S)
+
+    return [
+        Tool(
+            name="ListMcpResources",
+            description="List available MCP resources from connected resource-capable servers (optionally filtered by server).",
+            parameters=obj({
+                "server": {
+                    "type": "string",
+                    "description": "Optional MCP server name. Omit to list resources across all connected resource-capable servers.",
+                },
+            }),
+            run=_run_list,
+            kind="other",
+            read_only=False,
+            read_only_fn=_list_is_read_only,
+            defer=True,
+            timeout_s=tool_timeout,
+        ),
+        Tool(
+            name="ReadMcpResource",
+            description="Read a specific MCP resource by server name and URI.",
+            parameters=obj({
+                "server": {"type": "string", "description": "Connected MCP server name."},
+                "uri": {"type": "string", "description": "Resource URI to read."},
+            }, ["server", "uri"]),
+            run=_run_read,
+            kind="other",
+            read_only=False,
+            read_only_fn=_read_is_read_only,
+            defer=True,
+            timeout_s=tool_timeout,
+        ),
+    ]

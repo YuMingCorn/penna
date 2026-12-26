@@ -9,6 +9,7 @@ from penna.tools.mcp.client import (
     MCPHttpClient,
     MCPManager,
     MCPServerStatus,
+    mcp_resource_tools,
     mcp_tools_from_client,
 )
 from penna.tools.mcp.http import (
@@ -27,5 +28,6 @@ __all__ = [
     "MCPHttpClient",
     "MCPManager",
     "MCPServerStatus",
+    "mcp_resource_tools",
     "mcp_tools_from_client",
 ]

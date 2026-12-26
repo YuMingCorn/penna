@@ -38,7 +38,12 @@ from penna.context.project import InstructionFile
 from penna.model.pool import ModelNodeConfig
 from penna.permission.checkpoint import NOT_GIT
 from penna.permission.trust import Trust, TrustStore
-from penna.tools.remote import LOCAL_LOOPBACK_ARGS, RemoteConnectionError, RemoteWorkspace
+from penna.tools.remote import (
+    LOCAL_LOOPBACK_ARGS,
+    RemoteConnectionError,
+    RemoteWorkspace,
+    RemoteWorktreeManager,
+)
 from penna.utils import events as ev
 from penna.utils.remote import RemoteTarget, normalize_remote_posix, parse_ssh_target
 
@@ -187,7 +192,7 @@ def test_build_remote_isolates_local_project_and_wires_remote_invariants(
                 assert agent.services.project is not None
                 assert agent.services.project.memory_stores == ()
                 assert agent.config.memory_read_only is True
-                assert agent.services.worktrees is None
+                assert isinstance(agent.services.worktrees, RemoteWorktreeManager)
 
                 # Local CWD hooks, MCP servers, and postEditChecks were NOT loaded.
                 assert [s for s in agent.services.hooks.specs if s.kind != "python"] == []

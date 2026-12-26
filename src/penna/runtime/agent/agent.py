@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 logger = logging.getLogger(__name__)
 
 from penna.config.defaults import int_constant
+from penna.config.modes import never_asks
 from penna.config.primitives import ChildEnv
 from penna.context import precompute
 from penna.context.memory.extract import (
@@ -59,6 +60,7 @@ from penna.runtime.agent.config import (
 )
 from penna.runtime.agent.wiring import (
     attach_browser,
+    attach_plan_mode,
     attach_project,
     attach_subagents,
     attach_tasks,
@@ -71,6 +73,7 @@ from penna.runtime.subagent.slots import effective_max_background_tasks
 from penna.runtime.usage import UsageTracker
 from penna.task.runner import BackgroundTaskRunner
 from penna.tools import ToolRegistry, default_tools
+from penna.tools.base import CallCounter
 from penna.tools.bash import JobManager
 from penna.utils.async_ops import accepts_kwarg
 from penna.utils.redact import redact
@@ -94,7 +97,12 @@ if TYPE_CHECKING:
     from penna.tools.browser import BrowserSession
     from penna.tools.mcp import MCPManager
     from penna.tools.remote.backend import RemoteWorkspace
+    from penna.tools.remote.worktree import RemoteWorktreeManager
     from penna.utils import events as ev
+
+
+_PLAN_MODE_TOOLS = frozenset({"EnterPlanMode", "ExitPlanMode"})
+_LEAD_WORKTREE_TOOLS = frozenset({"EnterWorktree", "ExitWorktree"})
 
 
 @dataclass(eq=False)
@@ -103,6 +111,7 @@ class RuntimeServices:
     hooks: HookDispatcher = policy(Inherit.INHERIT)
     model_pool: ModelPool = policy(Inherit.INHERIT)
     jobs: JobManager = policy(Inherit.INHERIT, default_factory=JobManager)
+    web_search_counter: CallCounter = policy(Inherit.INHERIT, default_factory=CallCounter)
     background_tasks: BackgroundTaskRunner = policy(Inherit.INHERIT, default_factory=BackgroundTaskRunner)
     agent_registry: AgentRegistry = policy(Inherit.INHERIT, default_factory=AgentRegistry)
     permission_queue: BackgroundPermissionQueue = policy(Inherit.INHERIT, default_factory=BackgroundPermissionQueue)
@@ -111,7 +120,7 @@ class RuntimeServices:
     agent_defs: AgentDefs | None = policy(Inherit.INHERIT, default=None)
     tasks: TaskStore | None = policy(Inherit.INHERIT, default=None)
     browser: BrowserSession | None = policy(Inherit.INHERIT, default=None)
-    worktrees: WorktreeManager | None = policy(Inherit.INHERIT, default=None)
+    worktrees: WorktreeManager | RemoteWorktreeManager | None = policy(Inherit.INHERIT, default=None)
     checkpoints: CheckpointManager | None = policy(Inherit.INHERIT, default=None)
     mcp: MCPManager | None = policy(Inherit.INHERIT, default=None)
     child_env: ChildEnv = policy(Inherit.INHERIT, default_factory=ChildEnv)
@@ -366,6 +375,7 @@ class Agent:
         self.scope.session = session
         self.scope.injected_memories.clear()
         self.services.memory_extractor.reset(len(session.messages))
+        self.services.web_search_counter.reset()
         self._last_reminded_state = None
         self._tokens = None
         self.refresh_system_prompt()
@@ -716,14 +726,28 @@ class Agent:
     def use_browser(self, session: BrowserSession | None = None) -> None:
         attach_browser(self, session)
 
-    def use_worktrees(self, manager: WorktreeManager) -> None:
+    def use_worktrees(self, manager: WorktreeManager | RemoteWorktreeManager) -> None:
         attach_worktrees(self, manager)
+
+    def use_plan_mode(self) -> None:
+        attach_plan_mode(self)
 
     def use_project(self, project: ProjectContext) -> None:
         attach_project(self, project)
 
     def enable_subagents(self, max_turns: int = 50, defs: AgentDefs | None = None) -> None:
         attach_subagents(self, max_turns=max_turns, defs=defs)
+
+    async def take_pre_build_checkpoint(self) -> str | None:
+        """Create a local git ``pre-build`` checkpoint when enabled and return its string id."""
+        mgr = self.services.checkpoints
+        if mgr is None or mgr.disabled_reason or self.services.remote is not None:
+            return None
+        cp = await asyncio.to_thread(mgr.snapshot, "pre-build", len(self.scope.session.messages))
+        if cp is None:
+            return None
+        self.scope.session.log("checkpoint", **cp.record())
+        return str(cp.id)
 
     def spawn_child(
         self,
@@ -786,6 +810,17 @@ class Agent:
         )
 
     def hides_tool(self, tool: Tool) -> bool:
+        if tool.name in _PLAN_MODE_TOOLS:
+            if (
+                not self.scope.is_lead
+                or self.scope.approve_plan_exit is None
+                or self.scope.on_mode_change is None
+                or never_asks(self.config.mode, self.config.deny_asks)
+            ):
+                return True
+            return self.services.permissions.hidden_from_model(tool)
+        if tool.name in _LEAD_WORKTREE_TOOLS and not self.scope.is_lead:
+            return True
         if tool.needs_user and self.scope.ask_user is None:
             return True
         if self.config.mode == "plan" and self.services.permissions.hidden_in_plan(tool):

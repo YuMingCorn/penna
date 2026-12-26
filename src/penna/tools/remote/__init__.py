@@ -31,6 +31,7 @@ from penna.tools.remote.worker_src import (
     WORKER_BOOTSTRAP_LINE,
     WORKER_SOURCE,
 )
+from penna.tools.remote.worktree import RemoteWorktree, RemoteWorktreeManager
 
 __all__ = [
     "LOCAL_LOOPBACK_ARGS",
@@ -52,6 +53,8 @@ __all__ = [
     "RemoteRpcError",
     "RemoteStatResult",
     "RemoteWorkspace",
+    "RemoteWorktree",
+    "RemoteWorktreeManager",
     "RemoteWriteResult",
     "SshPipeTransport",
     "StreamCallback",

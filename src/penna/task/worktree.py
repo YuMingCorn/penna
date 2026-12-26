@@ -27,6 +27,16 @@ class Worktree:
     created: bool = False
 
 
+@dataclass(frozen=True)
+class ActiveWorktreeState:
+    worktree_id: str
+    path: str
+    branch: str
+    original_workdir: str
+    is_remote: bool = False
+    created_by_enter: bool = True
+
+
 @dataclass
 class MergeResult:
     ok: bool
@@ -99,6 +109,15 @@ class WorktreeManager:
             elif line.startswith("branch ") and cur is not None:
                 res[cur] = (res[cur][0], line[7:].removeprefix("refs/heads/"))
         return res
+
+    def list_all_worktrees(self) -> list[tuple[Path, str]]:
+        """Return (resolved_path, branch_name) for all registered worktrees of this repo."""
+        return list(self._registered().values())
+
+    def dirty_path(self, path: Path) -> list[str]:
+        """Return uncommitted porcelain paths inside the given working tree path."""
+        out = self._git("status", "--porcelain", cwd=Path(path).resolve()).stdout
+        return [line[3:] for line in out.splitlines() if line.strip()]
 
     def get(
         self,
@@ -223,16 +242,50 @@ class WorktreeManager:
         commit = self._git("rev-parse", "--short", "HEAD", cwd=top).stdout.strip()
         return MergeResult(True, f"已把 {branch} 的 {ahead} 個 commit 合併進主目錄（{commit}）", [], commit)
 
-    def remove(self, task_id: str) -> bool:
-        """刪除 worktree（保留分支）。有未 commit 變更時拒絕。回傳是否真的刪了。"""
+    def _delete_branch_if_unused(self, branch: str, *, force: bool = False) -> None:
+        if not branch:
+            return
+        if any(b == branch for _, b in self._registered().values()):
+            return
+        if self._git("rev-parse", "--verify", "-q", f"refs/heads/{branch}", check=False).returncode != 0:
+            return
+        self._git("branch", "-D" if force else "-d", branch, check=False)
+
+    def remove(self, task_id: str, *, force: bool = False) -> bool:
+        """刪除 worktree（force=False 時保留分支且有未 commit 變更時拒絕；force=True 時強制移除並刪除分支）。"""
         wt = self.get(task_id)
         if wt is None:
             return False
-        out = self._git("status", "--porcelain", cwd=wt.path).stdout
-        dirty = [line[3:] for line in out.splitlines() if line.strip()]
-        if dirty:
-            raise WorktreeError(f"worktree 有未 commit 的變更，不刪除：{', '.join(dirty[:10])}")
-        self._git("worktree", "remove", str(wt.path))
+        if not force:
+            dirty = self.dirty_path(wt.path)
+            if dirty:
+                raise WorktreeError(f"worktree 有未 commit 的變更，不刪除：{', '.join(dirty[:10])}")
+            self._git("worktree", "remove", str(wt.path))
+        else:
+            self._git("worktree", "remove", "--force", str(wt.path))
+            self._delete_branch_if_unused(wt.branch, force=True)
+        return True
+
+    def remove_path(self, path: Path, branch: str = "", *, force: bool = False) -> bool:
+        """Remove a registered git worktree by path, optionally deleting its branch if unused."""
+        target = Path(path).resolve()
+        registered = self._registered()
+        entry = registered.get(self._key(target))
+        if entry is None:
+            return False
+        if self._key(target) == self._key(self.toplevel()):
+            raise WorktreeError("無法刪除主 repo 工作目錄")
+        wt_path, reg_branch = entry
+        if not force:
+            dirty = self.dirty_path(wt_path)
+            if dirty:
+                raise WorktreeError(f"worktree 有未 commit 的變更，不刪除：{', '.join(dirty[:10])}")
+            self._git("worktree", "remove", str(wt_path))
+        else:
+            self._git("worktree", "remove", "--force", str(wt_path))
+        target_branch = branch or reg_branch
+        if target_branch:
+            self._delete_branch_if_unused(target_branch, force=force)
         return True
 
     def list(self) -> list[Worktree]:

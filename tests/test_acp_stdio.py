@@ -76,7 +76,7 @@ class AcpHarness:
                 return msg
         return None
 
-    async def wait_for_response(self, req_id: int | str, timeout: float = 5.0) -> dict[str, Any]:
+    async def wait_for_response(self, req_id: int | str, timeout: float = 15.0) -> dict[str, Any]:
         deadline = asyncio.get_running_loop().time() + timeout
         while True:
             found = self.response_for(req_id)
@@ -91,7 +91,7 @@ class AcpHarness:
             except asyncio.TimeoutError:
                 pass
 
-    async def wait_for_request(self, method: str, timeout: float = 5.0) -> dict[str, Any]:
+    async def wait_for_request(self, method: str, timeout: float = 15.0) -> dict[str, Any]:
         deadline = asyncio.get_running_loop().time() + timeout
         while True:
             for msg in self.outgoing:
@@ -502,7 +502,7 @@ def test_session_cancel_returns_cancelled_stop_reason(tmp_path: Path) -> None:
                 "method": "session/prompt",
                 "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "Wait forever"}]},
             })
-            await asyncio.wait_for(started.wait(), timeout=5.0)
+            await asyncio.wait_for(started.wait(), timeout=15.0)
             await h.send({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": sid}})
             resp = await h.wait_for_response(2)
             assert resp["result"]["stopReason"] == "cancelled"

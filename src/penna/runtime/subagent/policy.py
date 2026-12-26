@@ -32,7 +32,14 @@ class _ChildSessionLike(Protocol):
     @property
     def path(self) -> Path | str | None: ...
 
-EXCLUDED_TOOLS: frozenset[str] = frozenset({"Agent", "MergeWorktree"})
+EXCLUDED_TOOLS: frozenset[str] = frozenset({
+    "Agent",
+    "MergeWorktree",
+    "EnterPlanMode",
+    "ExitPlanMode",
+    "EnterWorktree",
+    "ExitWorktree",
+})
 TRUE_STRINGS: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 
 SUBAGENT_PROMPT = """You are a subagent launched by another agent to handle one focused task.

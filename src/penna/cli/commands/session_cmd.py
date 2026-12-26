@@ -69,7 +69,7 @@ from penna.cli.views import (
 )
 from penna.config.defaults import int_constant
 from penna.config.modes import MODES, normalize_mode
-from penna.config.primitives import penna_home, project_dir
+from penna.config.primitives import penna_home
 from penna.config.rules import parse_rule
 from penna.context.compact import content_text, estimate_text, estimate_tokens
 from penna.context.config import legacy_memory_hints
@@ -80,6 +80,8 @@ from penna.permission.trust import TrustStore, normalize_dir, scan_workspace_ris
 from penna.runtime.core.compaction import compact_now
 from penna.runtime.core.loop import ERROR_NOTE, INTERRUPTED_NOTE
 from penna.runtime.subagent.registry import MAIN
+from penna.task.worktree import WorktreeManager
+from penna.tools.plan_mode import plan_file_path, write_plan_file
 from penna.tools.remote import RemoteError
 from penna.trace.export import export_trace
 from penna.utils.events import stream_text
@@ -960,7 +962,13 @@ async def cmd_btw(app: App, args: str) -> Result:
     return Result()
 
 def _plan_path(app: App) -> Path:
-    return project_dir(app.agent.scope.workdir) / "plans" / f"{app.agent.scope.session.id}.md"
+    remote = _remote_workspace(app)
+    return plan_file_path(
+        app.agent.scope.workdir,
+        app.agent.scope.session.id,
+        is_remote=remote is not None,
+        remote_uri=remote.canonical_uri if remote is not None else "",
+    )
 
 @command("/plan", "[需求]", "切到 plan 模式並請模型提出計畫（唯讀，存檔至 .penna/plans/）", "plan")
 def cmd_plan(app: App, args: str) -> Result:
@@ -1022,16 +1030,11 @@ async def cmd_init(app: App, args: str) -> Result:
 
 @command("/build", "", "離開 plan 模式，自動建立檢查點並照計畫實作", "plan")
 async def cmd_build(app: App, args: str) -> Result:
-    import asyncio
-
     cfg = app.agent.config
     was_plan = cfg.mode == "plan"
-    mgr = app.agent.services.checkpoints
-    if mgr is not None:   # 先拍檢查點再換模式：Esc 落在等待快照時，仍留在 plan 模式
-        cp = await asyncio.to_thread(mgr.snapshot, "pre-build", len(app.agent.scope.session.messages))
-        if cp is not None:
-            app.agent.scope.session.log("checkpoint", **cp.record())
-            app.console.print(Text(f"· 已建立 pre-build 檢查點 #{cp.id}（可用 /rewind 還原）", style="dim"))
+    cp_id = await app.agent.take_pre_build_checkpoint()
+    if cp_id is not None:
+        app.console.print(Text(f"· 已建立 pre-build 檢查點 #{cp_id}（可用 /rewind 還原）", style="dim"))
     if was_plan:
         back = cfg.pre_plan_mode or "default"
         set_mode(app, back, "/build")
@@ -1043,8 +1046,7 @@ async def cmd_build(app: App, args: str) -> Result:
         for m in reversed(app.agent.scope.session.messages):
             if m.get("role") == "assistant" and str(m.get("content") or "").strip() \
                     and m.get("content") not in (INTERRUPTED_NOTE, ERROR_NOTE):
-                plan_file.parent.mkdir(parents=True, exist_ok=True)
-                plan_file.write_text(str(m["content"]).strip() + "\n", encoding="utf-8")
+                write_plan_file(plan_file, str(m["content"]))
                 has_assistant_plan = True
                 break
     plan_note = ""
@@ -1075,7 +1077,8 @@ async def _run_remote_diff(
     else:
         remote_argv = ["git", "diff"]
     try:
-        res = await remote.run_bash(shlex.join(remote_argv), timeout=30.0)
+        await remote.ensure_connected()
+        res = await remote.run_bash(shlex.join(remote_argv), cwd=remote.active_cwd, timeout=30.0)
     except (RemoteError, OSError) as e:
         console.print(Text(f"無法執行遠端 git diff：{e}", style="red"))
         return None, stat_only, False
@@ -1394,15 +1397,20 @@ def cmd_agents(app: App, args: str) -> Result | None:
 @command("/worktrees", "", "列出任務的 worktree", "config")
 def cmd_worktrees(app: App, args: str) -> Result | None:
     c = app.console
-    if getattr(app.agent.services, "remote", None) is not None:
-        c.print("遠端 SSH 工作階段不支援本機 git worktree（ADR 0011）")
-        return Result()
-    wts = app.agent.services.worktrees.list() if app.agent.services.worktrees else []
-    if app.agent.services.worktrees is None:
+    wt_mgr = app.agent.services.worktrees
+    if wt_mgr is None:
         c.print("worktree 功能已關閉（AGENT_WORKTREES=false）")
         return Result()
+    if not isinstance(wt_mgr, WorktreeManager):
+        active = app.agent.scope.active_worktree
+        if active is not None and active.is_remote:
+            c.print(f"目前位於遠端 SSH worktree：{active.path}（分支 {active.branch}）")
+        else:
+            c.print("遠端 SSH worktree 可由 EnterWorktree / ExitWorktree / MergeWorktree 管理")
+        return Result()
+    wts = wt_mgr.list()
     if not wts:
-        c.print("沒有任務 worktree" + ("" if app.agent.services.worktrees.is_git() else "（工作目錄不是 git repo）"))
+        c.print("沒有任務 worktree" + ("" if wt_mgr.is_git() else "（工作目錄不是 git repo）"))
         return Result()
     rows = [[f"#{w.task_id}", w.branch, str(w.path)] for w in wts]
     c.print(section(c, f"任務 worktree（{len(wts)} 個）",

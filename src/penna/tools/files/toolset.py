@@ -45,12 +45,15 @@ def file_tools(edit_reindent: bool = True) -> list[Tool]:
     reindent_note = (" and a uniformly shifted indentation of whole lines (new_string is re-indented to match)"
                      if edit_reindent else "")
     return [
-        Tool("Read", ("Read text, .xlsx, .docx, .pptx, PDF, images (PNG/JPG/WebP/GIF/BMP <=5MiB), or list a directory (1 level). "
-                      "Lines are numbered; .xlsx keeps row/col refs, YYYY-MM-DD dates, [=...] formulas. "
+        Tool("Read", ("Read text, .ipynb notebooks, .xlsx, .docx, .pptx, PDF (with optional pages range), "
+                      "images (PNG/JPG/WebP/GIF/BMP <=5MiB), or list a directory (1 level). "
+                      "Lines are numbered; .xlsx keeps row/col refs, YYYY-MM-DD dates, [=...] formulas; "
+                      ".ipynb renders cell headers, source, and bounded outputs. "
                       "Truncated output reports the next offset."),
              obj({"file_path": {"type": "string", "description": "Workspace-relative or absolute path."},
                   "offset": {"type": "integer", "description": "1-based start line."},
-                  "limit": {"type": "integer", "description": "Max lines (default 2000)."}},
+                  "limit": {"type": "integer", "description": "Max lines (default 2000)."},
+                  "pages": {"type": "string", "description": "Page range for PDF files (1-based, e.g. '1-5' or '1,3,5-7'; max 20 pages per call)."}},
                  ["file_path"]),
              _dispatch_file_tool(read_file, read_file_remote),
              kind="read", read_only=True, path_arg="file_path", max_output_constant="READ_MAX_OUTPUT"),

@@ -1,4 +1,4 @@
-"""Behavioral and negative-mutation tests for scripts/harness_audit.py (H1-H7)."""
+"""Behavioral and negative-mutation tests for scripts/harness_audit.py (H1-H8)."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ import harness_audit
 
 def test_harness_audit_passes_all_checks_on_repo() -> None:
     results = harness_audit.run_audit(REPO_ROOT, fast=False)
-    assert [r.check_id for r in results] == ["H1", "H2", "H3", "H4", "H5", "H6", "H7"]
+    assert [r.check_id for r in results] == ["H1", "H2", "H3", "H4", "H5", "H6", "H7", "H8"]
     failed = [(r.check_id, r.detail, r.findings) for r in results if not r.ok]
     assert not failed, f"Harness audit failed on repo: {failed}"
 
@@ -175,3 +175,84 @@ def test_h7_passes_clean_cross_os_ci_and_installer(tmp_path: Path) -> None:
 
     res = harness_audit.check_h7_cross_os_ci_hygiene(tmp_path)
     assert res.ok, res.findings
+
+
+def test_h6_catches_high_example_subprocess_hypothesis_and_allows_bounded(tmp_path: Path) -> None:
+    bad_test = tmp_path / "tests" / "test_props_slow.py"
+    bad_test.parent.mkdir(parents=True)
+    bad_test.write_text(
+        "from hypothesis import given, settings, strategies as st\n"
+        "PROPS = settings(max_examples=40)\n"
+        "@PROPS\n"
+        "@given(x=st.integers())\n"
+        "def test_prop_git_slow(x):\n"
+        "    CheckpointManager(x)\n",
+        encoding="utf-8",
+    )
+    res_bad = harness_audit.check_h6_test_determinism(tmp_path)
+    assert not res_bad.ok
+    assert any("max_examples=40" in f.message for f in res_bad.findings)
+
+    bad_test.write_text(
+        "from hypothesis import given, settings, strategies as st\n"
+        "PROPS = settings(max_examples=40)\n"
+        "SUBPROCESS_PROPS = settings(PROPS, max_examples=8)\n"
+        "@SUBPROCESS_PROPS\n"
+        "@given(x=st.integers())\n"
+        "def test_prop_git_fast(x):\n"
+        "    CheckpointManager(x)\n",
+        encoding="utf-8",
+    )
+    res_ok = harness_audit.check_h6_test_determinism(tmp_path)
+    assert res_ok.ok, res_ok.findings
+
+
+def test_h7_catches_checkpoint_git_missing_longpaths(tmp_path: Path) -> None:
+    cp_py = tmp_path / "src" / "penna" / "permission" / "checkpoint.py"
+    cp_py.parent.mkdir(parents=True)
+    cp_py.write_text(
+        "import subprocess\n"
+        "class CheckpointManager:\n"
+        "    def _git(self, *args):\n"
+        "        return subprocess.run([self.git_cmd, *args])\n",
+        encoding="utf-8",
+    )
+    res_bad = harness_audit.check_h7_cross_os_ci_hygiene(tmp_path)
+    assert not res_bad.ok
+    assert any("core.longpaths=true" in f.message for f in res_bad.findings)
+
+    cp_py.write_text(
+        "import subprocess\n"
+        "class CheckpointManager:\n"
+        "    def _git(self, *args):\n"
+        "        return subprocess.run([self.git_cmd, '-c', 'core.longpaths=true', *args])\n",
+        encoding="utf-8",
+    )
+    res_ok = harness_audit.check_h7_cross_os_ci_hygiene(tmp_path)
+    assert res_ok.ok, res_ok.findings
+
+
+def test_h8_catches_eager_tools_barrel_import_and_allows_lazy(tmp_path: Path) -> None:
+    tools_init = tmp_path / "src" / "penna" / "tools" / "__init__.py"
+    tools_init.parent.mkdir(parents=True)
+    tools_init.write_text(
+        "from penna.tools.base import ToolRegistry\n"
+        "from penna.tools.notebook import notebook_tools\n",
+        encoding="utf-8",
+    )
+    res_bad = harness_audit.check_h8_lazy_barrel_isolation(tmp_path)
+    assert not res_bad.ok
+    assert any("penna.tools.notebook" in f.message for f in res_bad.findings)
+
+    tools_init.write_text(
+        "from typing import TYPE_CHECKING\n"
+        "from penna.tools.base import ToolRegistry\n"
+        "if TYPE_CHECKING:\n"
+        "    from penna.tools.web_search import SearchConfig\n"
+        "def default_tools():\n"
+        "    from penna.tools import notebook\n"
+        "    return notebook\n",
+        encoding="utf-8",
+    )
+    res_ok = harness_audit.check_h8_lazy_barrel_isolation(tmp_path)
+    assert res_ok.ok, res_ok.findings

@@ -5,15 +5,17 @@ from typing import TYPE_CHECKING
 from penna.runtime.agent.defs import AgentDefs, default_agent_defs
 from penna.runtime.subagent.runner import agent_tool
 from penna.tools.browser import BrowserSession, browser_tool
+from penna.tools.plan_mode import plan_mode_tools
 from penna.tools.project import skill_tool
 from penna.tools.tasks import task_reminder_hook, task_tools
-from penna.tools.worktree import merge_tool
+from penna.tools.worktree import lead_worktree_tools, merge_tool
 
 if TYPE_CHECKING:
     from penna.context.project import ProjectContext
     from penna.runtime.agent.agent import Agent
     from penna.task.store import TaskStore
     from penna.task.worktree import WorktreeManager
+    from penna.tools.remote.worktree import RemoteWorktreeManager
 
 
 def attach_tasks(agent: Agent, store: TaskStore, reminder_every: int = 3) -> None:
@@ -28,9 +30,9 @@ def attach_browser(agent: Agent, session: BrowserSession | None = None) -> None:
     agent.scope.tools.add(browser_tool(agent.services.browser))
 
 
-def attach_worktrees(agent: Agent, manager: WorktreeManager) -> None:
+def attach_worktrees(agent: Agent, manager: WorktreeManager | RemoteWorktreeManager) -> None:
     agent.services.worktrees = manager
-    agent.scope.tools.add(merge_tool(manager, agent.services.tasks))
+    agent.scope.tools.add(merge_tool(manager, agent.services.tasks), *lead_worktree_tools(manager))
 
 
 def attach_project(agent: Agent, project: ProjectContext) -> None:
@@ -48,8 +50,13 @@ def attach_subagents(agent: Agent, max_turns: int = 50, defs: AgentDefs | None =
     agent.scope.tools.add(agent_tool(max_turns, defs))
 
 
+def attach_plan_mode(agent: Agent) -> None:
+    agent.scope.tools.add(*plan_mode_tools())
+
+
 __all__ = [
     "attach_browser",
+    "attach_plan_mode",
     "attach_project",
     "attach_subagents",
     "attach_tasks",

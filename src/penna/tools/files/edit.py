@@ -681,7 +681,7 @@ async def write_file_remote(
         return "Error: remote workspace is not configured"
     try:
         info = await remote.ensure_connected()
-        target_posix = normalize_remote_posix(info.cwd, raw_path, home=info.home)
+        target_posix = normalize_remote_posix(remote.active_cwd, raw_path, home=info.home)
     except (RemoteConnectionError, RemoteRpcError, ValueError) as err:
         return f"Error: {err}"
     if refusal := _refuse_document_posix(target_posix):
@@ -825,7 +825,7 @@ async def edit_file_remote(
         return "Error: remote workspace is not configured"
     try:
         info = await remote.ensure_connected()
-        target_posix = normalize_remote_posix(info.cwd, path_s, home=info.home)
+        target_posix = normalize_remote_posix(remote.active_cwd, path_s, home=info.home)
     except (RemoteConnectionError, RemoteRpcError, ValueError) as err:
         return f"Error: {err}"
     if refusal := _refuse_document_posix(target_posix):

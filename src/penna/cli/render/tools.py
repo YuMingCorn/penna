@@ -6,7 +6,7 @@ import json
 import os
 import posixpath
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -315,6 +315,64 @@ def _fmt_file_path_args(
     return fmt_args(args)
 
 
+def _fmt_list_mcp_resources_args(
+    args: Mapping[str, object],
+    _workdir: Path | None,
+    *,
+    is_remote: bool = False,
+    remote_cwd: str | None = None,
+) -> str:
+    server = str(args.get("server") or "").strip()
+    return _clip_arg(server) if server else "all"
+
+
+def _fmt_read_mcp_resource_args(
+    args: Mapping[str, object],
+    _workdir: Path | None,
+    *,
+    is_remote: bool = False,
+    remote_cwd: str | None = None,
+) -> str:
+    server = str(args.get("server") or "").strip()
+    uri = str(args.get("uri") or "").strip()
+    if server and uri:
+        return _clip_arg(f"{server}: {uri}")
+    if uri:
+        return _clip_arg(uri)
+    if server:
+        return _clip_arg(server)
+    return fmt_args(dict(args))
+
+
+def _summarize_list_mcp_resources(content: str, _meta: ToolMeta | None) -> str | None:
+    lines = [ln for ln in content.strip().splitlines() if ln.strip()]
+    if not lines or lines[0] in ("(no resources available)", "(no resource-capable MCP servers connected)"):
+        return "無可用資源"
+    count = sum(1 for ln in lines if ln.startswith("- ["))
+    if count > 0:
+        return f"列出 {count} 個資源"
+    return None
+
+
+def _summarize_read_mcp_resource(content: str, _meta: ToolMeta | None) -> str | None:
+    lines = [ln for ln in content.strip().splitlines() if ln.strip()]
+    if not lines or lines[0] == "(empty resource)":
+        return "空資源"
+    first = lines[0].strip()
+    if first.startswith("[Image:"):
+        if m := _READ_IMAGE_RX.match(first):
+            media = m.group(1).strip()
+            dims = m.group(2)
+            if dims:
+                return f"讀取圖片（{media}，{dims}）"
+            if media:
+                return f"讀取圖片（{media}）"
+        return "讀取圖片"
+    if first.startswith("[binary resource:"):
+        return first
+    return None
+
+
 def _summarize_glob(content: str, _meta: ToolMeta | None) -> str | None:
     lines = [ln for ln in content.strip().splitlines() if ln.strip()]
     if not lines or lines[0] == "(no matches)":
@@ -415,7 +473,11 @@ def _summarize_read(content: str, _meta: ToolMeta | None) -> str | None:
     if body and (m := _READ_PAGING_RX.match(body[-1])):
         rest = int(m.group(1))
         body.pop()
-    while body and (body[-1].startswith("(decoded as ") or body[-1].startswith("(text extracted from ")):
+    while body and (
+        body[-1].startswith("(decoded as ")
+        or body[-1].startswith("(text extracted from ")
+        or body[-1].startswith("(notebook parsed from ")
+    ):
         body.pop()
     if body and _READ_NUMBERED_RX.match(body[0]):
         n = sum(1 for ln in body if _READ_NUMBERED_RX.match(ln))
@@ -463,6 +525,105 @@ def _transform_ask_user_result(content: str) -> str:
     return result_summary(content) or content
 
 
+def _fmt_notebook_edit_args(
+    args: Mapping[str, object],
+    workdir: Path | None,
+    *,
+    is_remote: bool = False,
+    remote_cwd: str | None = None,
+) -> str:
+    raw_path = str(args.get("notebook_path") or "")
+    path_str = shorten_path(raw_path, workdir, is_remote=is_remote, remote_cwd=remote_cwd) if raw_path else ""
+    edit_mode = str(args.get("edit_mode") or "replace")
+    target = ""
+    raw_cell_id = args.get("cell_id")
+    raw_cell_num = args.get("cell_number")
+    if isinstance(raw_cell_id, str) and raw_cell_id.strip():
+        target = f"cell={raw_cell_id.strip()}"
+    elif isinstance(raw_cell_num, int) and not isinstance(raw_cell_num, bool):
+        target = f"cell#{raw_cell_num}"
+    parts = [p for p in (path_str, edit_mode, target) if p]
+    return _clip_arg(" ".join(parts))
+
+
+def _fmt_enter_plan_mode_args(
+    args: Mapping[str, object],
+    _workdir: Path | None,
+    *,
+    is_remote: bool = False,
+    remote_cwd: str | None = None,
+) -> str:
+    raw_reason = args.get("reason")
+    if isinstance(raw_reason, str) and raw_reason.strip():
+        return _clip_arg(raw_reason.strip())
+    return "plan"
+
+
+def _fmt_exit_plan_mode_args(
+    args: Mapping[str, object],
+    _workdir: Path | None,
+    *,
+    is_remote: bool = False,
+    remote_cwd: str | None = None,
+) -> str:
+    raw_title = args.get("title")
+    if isinstance(raw_title, str) and raw_title.strip():
+        return _clip_arg(raw_title.strip())
+    raw_plan = args.get("plan")
+    if isinstance(raw_plan, str) and raw_plan.strip():
+        lines = [ln.strip() for ln in raw_plan.strip().splitlines() if ln.strip()]
+        first = lines[0].lstrip("#").strip() if lines else ""
+        if first:
+            return _clip_arg(f"{first} ({len(lines)} lines)")
+        return f"{len(lines)} lines"
+    return "plan"
+
+
+def _summarize_plan_mode(content: str, _meta: ToolMeta | None) -> str | None:
+    stripped = content.strip()
+    if not stripped:
+        return None
+    first = stripped.splitlines()[0].strip()
+    return first[:96] + ("…" if len(first) > 96 else "")
+
+
+def _fmt_enter_worktree_args(
+    args: Mapping[str, object],
+    workdir: Path | None,
+    *,
+    is_remote: bool = False,
+    remote_cwd: str | None = None,
+) -> str:
+    raw_path = args.get("path")
+    if isinstance(raw_path, str) and raw_path.strip():
+        return _clip_arg(shorten_path(raw_path.strip(), workdir, is_remote=is_remote, remote_cwd=remote_cwd))
+    raw_name = args.get("name")
+    if isinstance(raw_name, str) and raw_name.strip():
+        return _clip_arg(raw_name.strip())
+    return "new"
+
+
+def _fmt_exit_worktree_args(
+    args: Mapping[str, object],
+    _workdir: Path | None,
+    *,
+    is_remote: bool = False,
+    remote_cwd: str | None = None,
+) -> str:
+    action = str(args.get("action") or "keep")
+    if args.get("discard_changes") is True:
+        return f"{action} (discard)"
+    return action
+
+
+def _summarize_worktree(content: str, _meta: ToolMeta | None) -> str | None:
+    stripped = content.strip()
+    if not stripped:
+        return None
+    first = stripped.splitlines()[0].strip()
+    return first[:96] + ("…" if len(first) > 96 else "")
+
+
 TOOL_RENDER_SPECS: dict[str, ToolRenderSpec] = {
     "Read": ToolRenderSpec(
         style=_STYLE_READ,
@@ -484,6 +645,10 @@ TOOL_RENDER_SPECS: dict[str, ToolRenderSpec] = {
         format_args=_fmt_file_path_args,
         preview_approval=_preview_file_change,
     ),
+    "NotebookEdit": ToolRenderSpec(
+        style=_STYLE_EDIT,
+        format_args=_fmt_notebook_edit_args,
+    ),
     "Bash": ToolRenderSpec(
         style=_STYLE_EXEC,
         preview_approval=_preview_bash,
@@ -503,6 +668,36 @@ TOOL_RENDER_SPECS: dict[str, ToolRenderSpec] = {
         style=_STYLE_AGENT,
         format_args=_fmt_ask_user_args,
         transform_result=_transform_ask_user_result,
+    ),
+    "EnterPlanMode": ToolRenderSpec(
+        style=_STYLE_AGENT,
+        format_args=_fmt_enter_plan_mode_args,
+        summarize=_summarize_plan_mode,
+    ),
+    "ExitPlanMode": ToolRenderSpec(
+        style=_STYLE_AGENT,
+        format_args=_fmt_exit_plan_mode_args,
+        summarize=_summarize_plan_mode,
+    ),
+    "EnterWorktree": ToolRenderSpec(
+        style=_STYLE_AGENT,
+        format_args=_fmt_enter_worktree_args,
+        summarize=_summarize_worktree,
+    ),
+    "ExitWorktree": ToolRenderSpec(
+        style=_STYLE_AGENT,
+        format_args=_fmt_exit_worktree_args,
+        summarize=_summarize_worktree,
+    ),
+    "ListMcpResources": ToolRenderSpec(
+        style=_STYLE_NET,
+        format_args=_fmt_list_mcp_resources_args,
+        summarize=_summarize_list_mcp_resources,
+    ),
+    "ReadMcpResource": ToolRenderSpec(
+        style=_STYLE_NET,
+        format_args=_fmt_read_mcp_resource_args,
+        summarize=_summarize_read_mcp_resource,
     ),
 }
 

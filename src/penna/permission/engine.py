@@ -1328,6 +1328,8 @@ class PermissionEngine:
             return Decision("ask", f"命中 ask 規則 {r}", "rule")
         if source is not None and (r := self._any(at, self.ask, READ_PROBE, source)):
             return Decision("ask", f"來源檔命中 ask 規則 {r}", "rule")
+        if tool.name == "ExitPlanMode":
+            return Decision("allow", "interactive plan exit approval", "tool")
         if tool.kind == "bash" and deny_ask_match_views(str(args.get("command", ""))).opaque:
             return Decision("ask", "指令包在 bash -c、xargs、eval 裡或無法解析，看不出實際執行的內容", "rule")
         if (memory := self._memory_decision(at, tool, args)) is not None:

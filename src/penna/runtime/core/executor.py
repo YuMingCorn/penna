@@ -31,7 +31,7 @@ if TYPE_CHECKING:
     from penna.runtime.agent.agent import Agent
     from penna.tools.base import Runner
 
-NO_EARLY_LAUNCH = frozenset({"Agent"})
+NO_EARLY_LAUNCH = frozenset({"Agent", "EnterPlanMode", "EnterWorktree", "ExitWorktree"})
 
 DONT_ASK_NOTE = ("This call was not run: dontAsk mode does not ask the user. Do not retry it: continue without it, "
                  "or tell the user it needs approval.")
@@ -354,7 +354,8 @@ class StreamingToolExecutor:
                                 read_mtimes=agent.scope.read_mtimes,
                                 sandbox_policy=agent.services.sandbox_policy,
                                 remote=agent.services.remote,
-                                remote_mtimes=agent.scope.remote_mtimes)
+                                remote_mtimes=agent.scope.remote_mtimes,
+                                web_search_counter=agent.services.web_search_counter)
         self.breaker = breaker if breaker is not None else CallBreaker(agent.config.repeat_failure_limit)
         self.loop_guard = loop_guard
         self.loop_break_stop: str | None = None
@@ -375,11 +376,17 @@ class StreamingToolExecutor:
 
     def _scope_for(self, scope: CheckScope | None = None) -> CheckScope:
         cfg = self.agent.config
+        remote = self.agent.services.remote
+        expected_remote_workdir = (
+            remote.active_cwd if (remote is not None and remote.worker_info is not None) else None
+        )
         if (
             scope is not None
             and scope.mode == cfg.mode
             and scope.deny_asks == cfg.deny_asks
             and scope.memory_read_only == cfg.memory_read_only
+            and scope.workdir == self.agent.scope.workdir
+            and scope.remote_workdir == expected_remote_workdir
         ):
             return scope
         return self.agent.check_scope()
@@ -462,7 +469,13 @@ class StreamingToolExecutor:
             self.queue.put(ev.ToolProgress(tool_call_id=call_id, name=name, message=message, percent=percent,
                                            agent=self.agent_name))
 
-        return replace(self.tctx, tool_call_id=call_id, tool_name=name, on_progress=progress)
+        return replace(
+            self.tctx,
+            workdir=self.agent.scope.workdir,
+            tool_call_id=call_id,
+            tool_name=name,
+            on_progress=progress,
+        )
 
     def _pending(self) -> list[asyncio.Future[Any]]:
         early = [t for p in self._launched.values() for t in (p.prep, p.task) if t is not None]

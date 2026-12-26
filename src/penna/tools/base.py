@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -53,6 +54,28 @@ class ToolOutput:
 
 
 @dataclass
+class CallCounter:
+    _count: int = 0
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
+
+    @property
+    def count(self) -> int:
+        with self._lock:
+            return self._count
+
+    def try_consume(self, limit: int) -> tuple[bool, int]:
+        with self._lock:
+            if limit > 0 and self._count >= limit:
+                return False, self._count
+            self._count += 1
+            return True, self._count
+
+    def reset(self) -> None:
+        with self._lock:
+            self._count = 0
+
+
+@dataclass
 class ToolContext:
     workdir: Path
     agent_name: str
@@ -71,6 +94,7 @@ class ToolContext:
     sandbox_policy: SandboxPolicy | None = None
     remote: RemoteWorkspace | None = None
     remote_mtimes: dict[str, float] = field(default_factory=dict)
+    web_search_counter: CallCounter | None = None
 
     def report_progress(self, message: str, percent: float | None = None) -> None:
         """報告執行中的進度（例如已讀了多少輸出）。沒有接收者時什麼都不做。"""
@@ -250,6 +274,11 @@ class ToolRegistry:
         for t in tools:
             self.tools[t.name] = t
         return self
+
+    def unregister(self, *names: str) -> None:
+        for name in names:
+            self.tools.pop(name, None)
+            self._activated.discard(name)
 
     def get(self, name: str) -> Tool | None:
         return self.tools.get(name)

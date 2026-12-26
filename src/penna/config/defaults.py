@@ -147,6 +147,7 @@ _ENTRIES: tuple[Constant, ...] = (
     _c("HOOK_PROMPT_TIMEOUT_CAP_S", 60, 1, 86_400, "tools", "prompt hook 逾時的最大秒數", True),
     _c("POST_EDIT_CHECK_TIMEOUT_S", 60, 1, 86_400, "tools", "編輯後檢查指令沒寫逾時時的預設秒數", True),
     _c("WEB_FETCH_MAX_BYTES", 5_000_000, KB, 1_000 * MB, "tools", "WebFetch 最多讀取的位元組"),
+    _c("WEB_SEARCH_SESSION_LIMIT", 200, 0, 100_000, "tools", "Max WebSearch calls per session across lead and subagents (0 disables cap)."),
     _c("BROWSER_TEXT_LIMIT", 20_000, 1_000, 10_000_000, "tools", "瀏覽器工具回傳頁面文字的字元上限"),
     _c("BROWSER_NAV_TIMEOUT_MS", 30_000, 1_000, 3_600_000, "tools", "瀏覽器開啟網頁的逾時（毫秒）"),
     _c("GLOB_MAX_MATCHES", 200, 1, 100_000, "tools", "Glob 與 Grep 預設最多回傳幾筆"),

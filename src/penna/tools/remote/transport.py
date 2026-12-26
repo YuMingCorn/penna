@@ -186,6 +186,10 @@ class SshPipeTransport:
     def set_diagnostic_callback(self, cb: DiagnosticCallback | None) -> None:
         self._on_diagnostic = cb
 
+    def emit_diagnostic(self, message: str) -> None:
+        """Emit a non-fatal diagnostic warning through the configured callback."""
+        self._emit_diagnostic(message)
+
     def _emit_diagnostic(self, message: str) -> None:
         if self._on_diagnostic is not None:
             self._on_diagnostic(message)

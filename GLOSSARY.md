@@ -77,8 +77,8 @@ An ordered queue of pending tool approval requests from a **Background Subagent*
 _Avoid_: Silent non-interactive denial
 
 **Worktree Isolation**:
-A dedicated git working tree and branch assigned to a **Subagent** or **Task** so concurrent file edits stay isolated from the main workspace until merged. When unavailable, mutating **Background Subagents** serialize by default unless explicitly opted into shared-workspace execution.
-_Avoid_: Shared dirty workspace, separate agent vs task worktree
+A dedicated git working tree and branch assigned to the lead agent, a **Subagent**, or a **Task** so isolated edits stay separated from the main workspace until merged. When unavailable, mutating **Background Subagents** serialize by default unless explicitly opted into shared-workspace execution.
+_Avoid_: Shared dirty workspace, separate agent vs task worktree, nested worktree
 
 **Monitor Stream**:
 A live stdout event feed attached to a new command or an existing **Background Shell Job**. It sends new output lines as events into the active agent loop.
