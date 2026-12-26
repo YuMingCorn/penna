@@ -1,0 +1,876 @@
+"""Management HTTP routes for models, settings, memory store, plugins, rewind, and subagents."""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+from starlette.routing import Route
+
+from penna.config.defaults import CONSTANTS, GROUPS, constant, set_constant_overrides
+from penna.config.primitives import PROVIDER_NAMES, mask_url_password
+from penna.config.specs import CONFIG_GROUPS, CONFIG_SPECS
+from penna.context.config import (
+    activate_user_env_var,
+    node_key_env_name,
+    set_user_env_var,
+)
+from penna.context.memory.extract import consolidate_project_store
+from penna.context.memory.store import (
+    INDEX_NAME,
+    FileMemoryStore,
+    MemoryConflictError,
+    MemoryFormatError,
+    MemorySafetyError,
+    PathTraversalError,
+    delete_memory,
+    file_sha256,
+    index_diagnostics,
+    iter_topic_files,
+    memory_age_label,
+    memory_modified_date,
+    rehash_store,
+    resolve_stores,
+    verify_memory_hashes,
+    write_memory_checked,
+    write_memory_index_checked,
+)
+from penna.context.plugins import (
+    PluginInstallError,
+    async_add_marketplace,
+    async_install_plugin_pack,
+    async_refresh_marketplaces,
+    default_plugins_dir,
+    discover_plugins,
+    list_marketplaces,
+    remove_marketplace,
+    remove_plugin_pack,
+    set_plugin_enabled,
+    set_plugin_exec_approved,
+)
+from penna.context.settings import (
+    Scope,
+    delete_node_across_scopes,
+    load_settings,
+    node_owning_scope,
+    rename_node_across_scopes,
+    reset_constant,
+    reset_setting,
+    save_constant,
+    save_local_node,
+    save_local_routing,
+    save_setting,
+    settings_path_for_scope,
+)
+from penna.model.pool import VALID_ROLES, ModelNodeConfig, ModelPool
+from penna.web.manager import SessionManager
+
+
+async def _json_body(request: Request) -> dict[str, object]:
+    raw: object = await request.json()
+    if not isinstance(raw, dict):
+        raise ValueError("JSON body must be an object.")
+    return {str(k): v for k, v in raw.items()}
+
+
+def _as_scope(raw: object, default: Scope = "user") -> Scope:
+    text = str(raw or default).strip().lower()
+    if text == "user":
+        return "user"
+    if text == "project":
+        return "project"
+    if text == "local":
+        return "local"
+    raise ValueError(f"Unsupported settings scope: {raw!r}")
+
+
+def _resolve_workdir(manager: SessionManager, project_id: str | None) -> Path:
+    if project_id:
+        entry = manager.registry.get(project_id)
+        if entry is None:
+            raise KeyError(f"Unknown project: {project_id}")
+        return Path(entry.path)
+    return manager.initial_workdir
+
+
+def _serialize_probe(probe: object | None) -> dict[str, object] | None:
+    if probe is None:
+        return None
+    return {
+        "healthy": bool(getattr(probe, "healthy", False)),
+        "engine": str(getattr(probe, "engine", "") or ""),
+        "model": str(getattr(probe, "model", "") or ""),
+        "contextTokens": int(getattr(probe, "context_tokens", 0) or 0),
+        "slots": getattr(probe, "slots", None),
+        "latencyMs": round(float(getattr(probe, "latency_ms", 0.0) or 0.0), 1),
+        "error": str(getattr(probe, "error", "") or ""),
+    }
+
+
+def _serialize_node(
+    pool: ModelPool,
+    name: str,
+    cfg: ModelNodeConfig,
+    workdir: Path,
+) -> dict[str, object]:
+    slots, slot_source = pool.node_slot_info(name)
+    model_obj = pool.models.get(name)
+    last_probe = getattr(model_obj, "last_probe", None) if model_obj is not None else None
+    owner = node_owning_scope(name, workdir)
+    return {
+        "name": name,
+        "provider": cfg.provider,
+        "baseUrl": mask_url_password(cfg.base_url),
+        "rawBaseUrl": cfg.base_url,
+        "model": cfg.model,
+        "apiKeyEnv": cfg.api_key_env,
+        "hasApiKey": bool(cfg.api_key and cfg.api_key != "local") or bool(cfg.api_key_env),
+        "engine": cfg.engine,
+        "tier": cfg.tier,
+        "contextTokens": cfg.context_tokens,
+        "maxConcurrency": cfg.max_concurrency,
+        "timeoutS": cfg.timeout_s,
+        "temperature": cfg.temperature,
+        "scope": owner or "user",
+        "slots": slots,
+        "slotSource": slot_source,
+        "circuit": pool.circuit_label(name),
+        "usable": pool.is_node_usable(name),
+        "lastProbe": _serialize_probe(last_probe),
+    }
+
+
+def _build_node_dict(body: dict[str, object], name: str) -> dict[str, object]:
+    provider = str(body.get("provider") or "openai").strip().lower()
+    if provider == "local":
+        provider = "openai"
+    if provider not in PROVIDER_NAMES:
+        raise ValueError(f"Unsupported provider {provider!r}; valid: {', '.join(PROVIDER_NAMES)}")
+    base_url = str(body.get("baseUrl") or "").strip()
+    model_name = str(body.get("model") or "").strip()
+    if provider == "openai" and not base_url:
+        raise ValueError("baseUrl is required for openai-compatible model nodes.")
+    node: dict[str, object] = {"provider": provider}
+    if base_url:
+        node["base_url"] = base_url
+    if model_name:
+        node["model"] = model_name
+    engine = str(body.get("engine") or "").strip()
+    if engine:
+        node["engine"] = engine
+    tier = str(body.get("tier") or "").strip()
+    if tier:
+        node["tier"] = tier
+    for src_key, dst_key in (
+        ("contextTokens", "context_tokens"),
+        ("maxConcurrency", "max_concurrency"),
+    ):
+        raw_num = body.get(src_key)
+        if raw_num is not None and raw_num != "":
+            val = int(str(raw_num))
+            if val > 0:
+                node[dst_key] = val
+    for src_key, dst_key in (("timeoutS", "timeout_s"), ("temperature", "temperature")):
+        raw_flt = body.get(src_key)
+        if raw_flt is not None and raw_flt != "":
+            node[dst_key] = float(str(raw_flt))
+    api_key_literal = str(body.get("apiKey") or "").strip()
+    api_key_env = str(body.get("apiKeyEnv") or "").strip()
+    if api_key_literal:
+        env_name = api_key_env or node_key_env_name(name)
+        set_user_env_var(env_name, api_key_literal)
+        activate_user_env_var(env_name, api_key_literal)
+        node["api_key_env"] = env_name
+    elif api_key_env:
+        node["api_key_env"] = api_key_env
+    return node
+
+
+def _project_memory_store(workdir: Path) -> FileMemoryStore:
+    settings = load_settings(workdir)
+    stores = resolve_stores(workdir, trusted_dir=settings.auto_memory_directory)
+    return stores[0]
+
+
+def build_manage_routes(manager: SessionManager) -> list[Route]:
+    """Build management, models, settings, memory, plugins, rewind, and subagents routes."""
+
+    async def get_settings_view(request: Request) -> JSONResponse:
+        project_id = request.query_params.get("projectId") or None
+        try:
+            workdir = _resolve_workdir(manager, project_id)
+        except KeyError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=404)
+        settings = load_settings(workdir)
+        set_constant_overrides(settings.constants)
+        pool = manager.get_shared_pool(workdir)
+
+        config_items: list[dict[str, object]] = []
+        for key, spec in CONFIG_SPECS.items():
+            if spec.group == "model":
+                continue
+            val = settings.saved_value(key)
+            config_items.append(
+                {
+                    "key": key,
+                    "kind": spec.kind,
+                    "group": spec.group,
+                    "description": spec.description,
+                    "choices": list(spec.choices),
+                    "minValue": spec.min_value,
+                    "maxValue": spec.max_value,
+                    "secret": spec.secret,
+                    "optional": spec.optional,
+                    "restartBound": spec.restart_bound,
+                    "value": None if spec.secret else val,
+                    "displayValue": spec.format(val),
+                    "scope": settings.config_scopes.get(key, "default"),
+                }
+            )
+
+        constant_items: list[dict[str, object]] = []
+        for name, cspec in CONSTANTS.items():
+            cur = constant(name)
+            constant_items.append(
+                {
+                    "name": name,
+                    "kind": "int" if cspec.kind is int else "float",
+                    "group": cspec.group,
+                    "description": cspec.description,
+                    "default": cspec.default,
+                    "minimum": cspec.minimum,
+                    "maximum": cspec.maximum,
+                    "value": cur,
+                    "scope": settings.constant_scopes.get(name, "default"),
+                    "restartBound": cspec.restart_bound,
+                }
+            )
+
+        nodes_payload = [_serialize_node(pool, n, cfg, workdir) for n, cfg in pool.nodes.items()]
+        routing_payload = {
+            role: {
+                "assigned": pool.routing.get(role) or "",
+                "effective": pool.role_node_name(role),
+            }
+            for role in VALID_ROLES
+        }
+        return JSONResponse(
+            {
+                "workdir": str(workdir),
+                "providers": list(PROVIDER_NAMES),
+                "roles": list(VALID_ROLES),
+                "configGroups": [{"id": g.id, "title": g.title, "description": g.description} for g in CONFIG_GROUPS],
+                "constantGroups": [{"id": k, "title": v} for k, v in GROUPS.items()],
+                "config": config_items,
+                "constants": constant_items,
+                "nodes": nodes_payload,
+                "routing": routing_payload,
+                "fallbackOrder": list(pool.fallback_order),
+                "errors": list(settings.errors),
+                "warnings": list(pool.warnings),
+            }
+        )
+
+    async def put_config_setting(request: Request) -> JSONResponse:
+        try:
+            body = await _json_body(request)
+            key = str(body.get("key") or "").strip()
+            scope = _as_scope(body.get("scope"), default="user")
+            project_id = str(body.get("projectId") or "").strip() or None
+            workdir = _resolve_workdir(manager, project_id)
+            if not key or key not in CONFIG_SPECS:
+                return JSONResponse({"error": f"Unknown config key: {key!r}"}, status_code=400)
+            ok = save_setting(key, body.get("value"), scope=scope, workdir=workdir)
+            if not ok:
+                return JSONResponse({"error": f"Failed to persist setting {key!r}."}, status_code=500)
+        except KeyError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=404)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        await manager.reload_shared_pool(workdir)
+        return JSONResponse({"ok": True, "key": key, "scope": scope})
+
+    async def delete_config_setting(request: Request) -> JSONResponse:
+        key = request.path_params["key"]
+        scope_raw = request.query_params.get("scope", "user")
+        project_id = request.query_params.get("projectId") or None
+        try:
+            scope = _as_scope(scope_raw, default="user")
+            workdir = _resolve_workdir(manager, project_id)
+            changed = reset_setting(key, scope=scope, workdir=workdir)
+        except KeyError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=404)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        await manager.reload_shared_pool(workdir)
+        return JSONResponse({"ok": True, "changed": changed, "key": key, "scope": scope})
+
+    async def put_constant_setting(request: Request) -> JSONResponse:
+        name = request.path_params["name"]
+        try:
+            body = await _json_body(request)
+            scope = _as_scope(body.get("scope"), default="user")
+            project_id = str(body.get("projectId") or "").strip() or None
+            workdir = _resolve_workdir(manager, project_id)
+            ok = save_constant(name, body.get("value"), scope=scope, workdir=workdir)
+            if not ok:
+                return JSONResponse({"error": f"Failed to persist constant {name!r}."}, status_code=500)
+            settings = load_settings(workdir)
+            set_constant_overrides(settings.constants)
+        except KeyError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=404)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        return JSONResponse({"ok": True, "name": name, "scope": scope, "value": constant(name)})
+
+    async def delete_constant_setting(request: Request) -> JSONResponse:
+        name = request.path_params["name"]
+        scope_raw = request.query_params.get("scope", "user")
+        project_id = request.query_params.get("projectId") or None
+        try:
+            scope = _as_scope(scope_raw, default="user")
+            workdir = _resolve_workdir(manager, project_id)
+            changed = reset_constant(name, scope=scope, workdir=workdir)
+            settings = load_settings(workdir)
+            set_constant_overrides(settings.constants)
+        except KeyError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=404)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        return JSONResponse({"ok": True, "changed": changed, "name": name, "value": constant(name)})
+
+    async def upsert_model_node(request: Request) -> JSONResponse:
+        try:
+            body = await _json_body(request)
+            name = str(body.get("name") or "").strip()
+            old_name = str(body.get("oldName") or "").strip()
+            if not name:
+                return JSONResponse({"error": "Node name is required."}, status_code=400)
+            scope = _as_scope(body.get("scope"), default="user")
+            project_id = str(body.get("projectId") or "").strip() or None
+            workdir = _resolve_workdir(manager, project_id)
+            node_dict = _build_node_dict(body, name)
+            if old_name and old_name != name:
+                ok, err = rename_node_across_scopes(old_name, name, node_dict, scope, workdir)
+                if not ok:
+                    return JSONResponse({"error": err or "Rename failed."}, status_code=400)
+            else:
+                path = settings_path_for_scope(scope, workdir)
+                if not save_local_node(path, name, node_dict):
+                    return JSONResponse({"error": f"Failed to write node {name!r}."}, status_code=500)
+        except KeyError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=404)
+        except (ValueError, OSError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        pool = await manager.reload_shared_pool(workdir)
+        cfg = pool.nodes.get(name)
+        return JSONResponse({"ok": True, "node": _serialize_node(pool, name, cfg, workdir) if cfg else {"name": name}})
+
+    async def delete_model_node(request: Request) -> JSONResponse:
+        name = request.path_params["name"]
+        scope_param = request.query_params.get("scope")
+        project_id = request.query_params.get("projectId") or None
+        try:
+            workdir = _resolve_workdir(manager, project_id)
+            target_scope: Scope | None = _as_scope(scope_param) if scope_param else None
+        except KeyError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=404)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        res = delete_node_across_scopes(name, workdir, target_scope=target_scope)
+        if not res.ok:
+            return JSONResponse({"error": res.error or f"Failed to delete node {name!r}."}, status_code=400)
+        await manager.reload_shared_pool(workdir)
+        return JSONResponse(
+            {
+                "ok": True,
+                "deletedFrom": res.deleted_from,
+                "clearedRoutes": [[sc, role] for sc, role in res.cleared_routes],
+                "stillDefinedIn": res.still_defined_in,
+            }
+        )
+
+    async def put_model_routes(request: Request) -> JSONResponse:
+        try:
+            body = await _json_body(request)
+            role = str(body.get("role") or "").strip()
+            node_name = str(body.get("nodeName") or "").strip()
+            scope = _as_scope(body.get("scope"), default="user")
+            project_id = str(body.get("projectId") or "").strip() or None
+            if role not in VALID_ROLES:
+                return JSONResponse({"error": f"Invalid role {role!r}; valid: {', '.join(VALID_ROLES)}"}, status_code=400)
+            workdir = _resolve_workdir(manager, project_id)
+            path = settings_path_for_scope(scope, workdir)
+            if not save_local_routing(path, role, node_name):
+                return JSONResponse({"error": f"Failed to update route for {role!r}."}, status_code=500)
+        except KeyError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=404)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        pool = await manager.reload_shared_pool(workdir)
+        return JSONResponse(
+            {
+                "ok": True,
+                "routing": {
+                    r: {"assigned": pool.routing.get(r) or "", "effective": pool.role_node_name(r)}
+                    for r in VALID_ROLES
+                },
+            }
+        )
+
+    async def probe_models(request: Request) -> JSONResponse:
+        try:
+            body = await _json_body(request) if await request.body() else {}
+            node_name = str(body.get("name") or "").strip()
+            project_id = str(body.get("projectId") or "").strip() or None
+            workdir = _resolve_workdir(manager, project_id)
+        except KeyError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=404)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        pool = manager.get_shared_pool(workdir)
+        if node_name:
+            if node_name not in pool.models:
+                return JSONResponse({"error": f"Unknown model node: {node_name}"}, status_code=404)
+            probe = await pool.probe_node(node_name)
+            results = {node_name: _serialize_probe(probe)}
+        else:
+            raw_results = await pool.probe_all()
+            results = {k: _serialize_probe(v) for k, v in raw_results.items()}
+        nodes_payload = [_serialize_node(pool, n, cfg, workdir) for n, cfg in pool.nodes.items()]
+        return JSONResponse({"results": results, "nodes": nodes_payload})
+
+    async def list_memory(request: Request) -> JSONResponse:
+        project_id = request.path_params["project_id"]
+        try:
+            workdir = _resolve_workdir(manager, project_id)
+        except KeyError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=404)
+        store = _project_memory_store(workdir)
+        headers = store.headers()
+        integrity = verify_memory_hashes(store)
+        line_count, byte_count, broken_links, orphans = index_diagnostics(store)
+        index_path = store.root / INDEX_NAME
+        index_content = index_path.read_text(encoding="utf-8-sig", errors="replace") if index_path.is_file() else ""
+        index_sha = file_sha256(index_path) if index_path.is_file() else ""
+        topics = [
+            {
+                "rel": h.rel,
+                "name": h.name,
+                "type": h.type,
+                "description": h.description,
+                "modified": memory_modified_date(h),
+                "age": memory_age_label(memory_modified_date(h)),
+                "mtime": h.mtime,
+            }
+            for h in headers
+        ]
+        # Ensure topic files without frontmatter headers are still visible
+        known = {t["rel"] for t in topics}
+        for rel, path in iter_topic_files(store):
+            if rel not in known:
+                st = path.stat()
+                topics.append(
+                    {
+                        "rel": rel,
+                        "name": path.stem,
+                        "type": "project",
+                        "description": "",
+                        "modified": "",
+                        "age": "",
+                        "mtime": st.st_mtime,
+                    }
+                )
+        return JSONResponse(
+            {
+                "root": str(store.root),
+                "source": store.source,
+                "index": {
+                    "content": index_content,
+                    "sha256": index_sha,
+                    "lineCount": line_count,
+                    "byteCount": byte_count,
+                    "brokenLinks": broken_links,
+                    "orphans": orphans,
+                },
+                "integrity": {
+                    "modified": list(integrity.modified),
+                    "untracked": list(integrity.untracked),
+                    "missing": list(integrity.missing),
+                },
+                "topics": topics,
+            }
+        )
+
+    async def read_memory_entry(request: Request) -> JSONResponse:
+        project_id = request.path_params["project_id"]
+        rel = request.query_params.get("rel", "").strip()
+        if not rel:
+            return JSONResponse({"error": "Query parameter 'rel' is required."}, status_code=400)
+        try:
+            workdir = _resolve_workdir(manager, project_id)
+        except KeyError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=404)
+        store = _project_memory_store(workdir)
+        content = store.read(rel) if rel != INDEX_NAME else None
+        if rel == INDEX_NAME:
+            idx = store.root / INDEX_NAME
+            content = idx.read_text(encoding="utf-8-sig", errors="replace") if idx.is_file() else ""
+            sha = file_sha256(idx) if idx.is_file() else ""
+            return JSONResponse({"rel": INDEX_NAME, "content": content, "sha256": sha})
+        if content is None:
+            return JSONResponse({"error": f"Memory entry not found: {rel}"}, status_code=404)
+        path = store.root / rel
+        sha = file_sha256(path) if path.is_file() else ""
+        return JSONResponse({"rel": rel, "content": content, "sha256": sha})
+
+    async def write_memory_entry(request: Request) -> JSONResponse:
+        project_id = request.path_params["project_id"]
+        try:
+            workdir = _resolve_workdir(manager, project_id)
+            body = await _json_body(request)
+            rel = str(body.get("rel") or "").strip()
+            content = body.get("content")
+            if not rel or not isinstance(content, str):
+                return JSONResponse({"error": "rel and content strings are required."}, status_code=400)
+            expected_sha = str(body.get("expectedSha256") or "").strip() or None
+            store = _project_memory_store(workdir)
+            if rel == INDEX_NAME:
+                digest = write_memory_index_checked(store, content, expected_sha256=expected_sha)
+            else:
+                digest = write_memory_checked(
+                    store,
+                    rel,
+                    content,
+                    expected_sha256=expected_sha,
+                    patch_index=True,
+                )
+        except KeyError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=404)
+        except MemoryConflictError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=409)
+        except (PathTraversalError, MemoryFormatError, MemorySafetyError, ValueError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        return JSONResponse({"ok": True, "rel": rel, "sha256": digest})
+
+    async def delete_memory_entry(request: Request) -> JSONResponse:
+        project_id = request.path_params["project_id"]
+        rel = request.query_params.get("rel", "").strip()
+        if not rel:
+            return JSONResponse({"error": "Query parameter 'rel' is required."}, status_code=400)
+        try:
+            workdir = _resolve_workdir(manager, project_id)
+            store = _project_memory_store(workdir)
+            delete_memory(store, rel)
+        except KeyError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=404)
+        except FileNotFoundError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=404)
+        except (PathTraversalError, ValueError, IsADirectoryError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        return JSONResponse({"ok": True, "rel": rel})
+
+    async def verify_memory_route(request: Request) -> JSONResponse:
+        project_id = request.path_params["project_id"]
+        try:
+            workdir = _resolve_workdir(manager, project_id)
+        except KeyError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=404)
+        store = _project_memory_store(workdir)
+        report = verify_memory_hashes(store)
+        return JSONResponse(
+            {
+                "ok": not (report.modified or report.missing),
+                "modified": list(report.modified),
+                "untracked": list(report.untracked),
+                "missing": list(report.missing),
+            }
+        )
+
+    async def rehash_memory_route(request: Request) -> JSONResponse:
+        project_id = request.path_params["project_id"]
+        try:
+            workdir = _resolve_workdir(manager, project_id)
+            store = _project_memory_store(workdir)
+            files = rehash_store(store)
+        except KeyError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=404)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        return JSONResponse({"ok": True, "count": len(files), "files": files})
+
+    async def consolidate_memory_route(request: Request) -> JSONResponse:
+        project_id = request.path_params["project_id"]
+        try:
+            workdir = _resolve_workdir(manager, project_id)
+        except KeyError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=404)
+        store = _project_memory_store(workdir)
+        pool = manager.get_shared_pool(workdir)
+        res = await consolidate_project_store(store, pool=pool, workspace_root=workdir)
+        return JSONResponse(
+            {
+                "ok": not res.skipped_reason,
+                "skippedReason": res.skipped_reason,
+                "updated": list(res.updated),
+                "deleted": list(res.deleted),
+                "skippedConflicts": list(res.skipped_conflicts),
+                "skippedUnsafe": list(res.skipped_unsafe),
+            }
+        )
+
+    async def list_plugins_route(request: Request) -> JSONResponse:
+        project_id = request.path_params["project_id"]
+        try:
+            workdir = _resolve_workdir(manager, project_id)
+        except KeyError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=404)
+        settings = load_settings(workdir)
+        discovered = discover_plugins(
+            plugin_paths=settings.plugin_paths,
+            disabled_plugins=settings.disabled_plugins,
+            workdir=workdir,
+            trusted=True,
+            approved_plugin_exec=settings.approved_plugin_exec,
+        )
+        mkts = list_marketplaces()
+        return JSONResponse(
+            {
+                "pluginsDir": str(default_plugins_dir()),
+                "packs": [
+                    {
+                        "prefix": p.prefix,
+                        "name": p.name or p.prefix,
+                        "version": p.version,
+                        "description": p.description,
+                        "root": str(p.root),
+                        "source": p.source,
+                        "scope": p.scope,
+                        "enabled": p.enabled,
+                        "removable": p.removable,
+                        "hasHooks": p.has_hooks,
+                        "hasMcp": p.has_mcp,
+                        "hooksApproved": p.hooks_approved,
+                        "mcpApproved": p.mcp_approved,
+                        "skills": [{"qualifiedName": s.qualified_name, "description": s.description, "kind": s.asset_kind} for s in p.skills],
+                        "agents": [{"qualifiedName": a.qualified_name, "description": a.description} for a in p.agents],
+                        "notices": [{"code": n.code, "severity": n.severity, "message": n.message} for n in p.notices],
+                    }
+                    for p in discovered.packs
+                ],
+                "notices": [{"code": n.code, "severity": n.severity, "pack": n.pack, "message": n.message} for n in discovered.notices],
+                "marketplaces": [
+                    {
+                        "name": m.name,
+                        "source": m.source,
+                        "error": m.error,
+                        "entries": [
+                            {"name": e.name, "marketplace": e.marketplace, "version": e.version, "description": e.description}
+                            for e in m.entries
+                        ],
+                    }
+                    for m in mkts
+                ],
+            }
+        )
+
+    async def toggle_plugin_route(request: Request) -> JSONResponse:
+        prefix = request.path_params["prefix"]
+        try:
+            body = await _json_body(request)
+            enabled = bool(body.get("enabled", True))
+            disabled_list = set_plugin_enabled(prefix, enabled)
+        except (ValueError, OSError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        return JSONResponse({"ok": True, "prefix": prefix, "enabled": enabled, "disabledPlugins": disabled_list})
+
+    async def approve_plugin_exec_route(request: Request) -> JSONResponse:
+        prefix = request.path_params["prefix"]
+        try:
+            body = await _json_body(request)
+            approved = bool(body.get("approved", True))
+            scope_prefix = str(body.get("scope") or "user").strip().lower()
+            key = f"project:{prefix}" if scope_prefix == "project" else prefix
+            approved_list = set_plugin_exec_approved(key, approved)
+        except (ValueError, OSError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        return JSONResponse({"ok": True, "prefix": prefix, "approved": approved, "approvedPluginExec": approved_list})
+
+    async def install_plugin_route(request: Request) -> JSONResponse:
+        try:
+            body = await _json_body(request)
+            source = str(body.get("source") or "").strip()
+            force = bool(body.get("force", False))
+            if not source:
+                return JSONResponse({"error": "Plugin source is required."}, status_code=400)
+            pack = await async_install_plugin_pack(source, default_plugins_dir(), force=force)
+        except (PluginInstallError, ValueError, OSError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        return JSONResponse({"ok": True, "prefix": pack.prefix, "name": pack.name, "version": pack.version})
+
+    async def remove_plugin_route(request: Request) -> JSONResponse:
+        prefix = request.path_params["prefix"]
+        try:
+            removed = await asyncio.to_thread(remove_plugin_pack, prefix, default_plugins_dir())
+        except (PluginInstallError, ValueError, OSError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        if not removed:
+            return JSONResponse({"error": f"Plugin pack {prefix!r} not found in user plugins directory."}, status_code=404)
+        return JSONResponse({"ok": True, "prefix": prefix})
+
+    async def add_marketplace_route(request: Request) -> JSONResponse:
+        try:
+            body = await _json_body(request)
+            source = str(body.get("source") or "").strip()
+            force = bool(body.get("force", False))
+            if not source:
+                return JSONResponse({"error": "Marketplace source is required."}, status_code=400)
+            mkt = await async_add_marketplace(source, force=force)
+        except (PluginInstallError, ValueError, OSError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        return JSONResponse({"ok": True, "name": mkt.name, "entries": len(mkt.entries)})
+
+    async def remove_marketplace_route(request: Request) -> JSONResponse:
+        name = request.path_params["name"]
+        try:
+            removed = await asyncio.to_thread(remove_marketplace, name)
+        except (PluginInstallError, ValueError, OSError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        if not removed:
+            return JSONResponse({"error": f"Marketplace {name!r} not found."}, status_code=404)
+        return JSONResponse({"ok": True, "name": name})
+
+    async def refresh_marketplaces_route(_request: Request) -> JSONResponse:
+        refreshed, errors = await async_refresh_marketplaces()
+        return JSONResponse({"ok": not errors, "refreshed": refreshed, "errors": errors})
+
+    async def get_rewind_route(request: Request) -> JSONResponse:
+        project_id = request.path_params["project_id"]
+        session_id = request.path_params["session_id"]
+        try:
+            payload = manager.rewind_timeline_payload(project_id, session_id)
+        except KeyError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=404)
+        return JSONResponse(payload)
+
+    async def execute_rewind_route(request: Request) -> JSONResponse:
+        project_id = request.path_params["project_id"]
+        session_id = request.path_params["session_id"]
+        try:
+            body = await _json_body(request)
+            scope = str(body.get("scope") or "both").strip().lower()
+            raw_msg = body.get("msgIndex")
+            raw_cp = body.get("checkpointId")
+            msg_index = int(str(raw_msg)) if raw_msg is not None and raw_msg != "" else None
+            cp_id = int(str(raw_cp)) if raw_cp is not None and raw_cp != "" else None
+            result = manager.execute_rewind(
+                project_id,
+                session_id,
+                scope=scope,
+                msg_index=msg_index,
+                checkpoint_id=cp_id,
+            )
+        except KeyError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=404)
+        except RuntimeError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=409)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        return JSONResponse(result)
+
+    async def list_subagents_route(request: Request) -> JSONResponse:
+        project_id = request.path_params["project_id"]
+        session_id = request.path_params["session_id"]
+        try:
+            managed = manager.get_or_load_session(project_id, session_id)
+        except KeyError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=404)
+        rows = managed.agent.services.agent_registry.snapshot(pause_eviction=True)
+        return JSONResponse(
+            {
+                "subagents": [
+                    {
+                        "id": r.id,
+                        "name": r.name,
+                        "title": r.title,
+                        "description": r.description,
+                        "model": r.model,
+                        "background": r.background,
+                        "status": r.status,
+                        "activity": r.activity,
+                        "sinceWall": r.since_wall,
+                        "elapsedS": round(r.elapsed_s, 2),
+                        "promptTokens": r.prompt_tokens,
+                        "completionTokens": r.completion_tokens,
+                        "stoppable": r.stoppable,
+                        "kind": r.kind,
+                        "longLived": r.long_lived,
+                        "blockedReason": r.blocked_reason,
+                        "error": r.error,
+                    }
+                    for r in rows
+                ]
+            }
+        )
+
+    async def get_subagent_detail_route(request: Request) -> JSONResponse:
+        project_id = request.path_params["project_id"]
+        session_id = request.path_params["session_id"]
+        agent_id = request.path_params["agent_id"]
+        try:
+            payload = manager.subagent_detail_payload(project_id, session_id, agent_id)
+        except KeyError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=404)
+        return JSONResponse(payload)
+
+    async def stop_subagent_route(request: Request) -> JSONResponse:
+        project_id = request.path_params["project_id"]
+        session_id = request.path_params["session_id"]
+        agent_id = request.path_params["agent_id"]
+        try:
+            stopped = manager.stop_subagent(project_id, session_id, agent_id)
+        except KeyError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=404)
+        return JSONResponse({"ok": True, "stopped": stopped})
+
+    return [
+        Route("/api/settings", get_settings_view, methods=["GET"]),
+        Route("/api/settings/config", put_config_setting, methods=["PUT"]),
+        Route("/api/settings/config/{key}", delete_config_setting, methods=["DELETE"]),
+        Route("/api/settings/constants/{name}", put_constant_setting, methods=["PUT"]),
+        Route("/api/settings/constants/{name}", delete_constant_setting, methods=["DELETE"]),
+        Route("/api/models/nodes", upsert_model_node, methods=["POST", "PUT"]),
+        Route("/api/models/nodes/{name}", delete_model_node, methods=["DELETE"]),
+        Route("/api/models/routes", put_model_routes, methods=["PUT"]),
+        Route("/api/models/probe", probe_models, methods=["POST"]),
+        Route("/api/projects/{project_id}/memory", list_memory, methods=["GET"]),
+        Route("/api/projects/{project_id}/memory/entry", read_memory_entry, methods=["GET"]),
+        Route("/api/projects/{project_id}/memory/entry", write_memory_entry, methods=["PUT"]),
+        Route("/api/projects/{project_id}/memory/entry", delete_memory_entry, methods=["DELETE"]),
+        Route("/api/projects/{project_id}/memory/verify", verify_memory_route, methods=["POST"]),
+        Route("/api/projects/{project_id}/memory/rehash", rehash_memory_route, methods=["POST"]),
+        Route("/api/projects/{project_id}/memory/consolidate", consolidate_memory_route, methods=["POST"]),
+        Route("/api/projects/{project_id}/plugins", list_plugins_route, methods=["GET"]),
+        Route("/api/plugins/{prefix}/toggle", toggle_plugin_route, methods=["POST"]),
+        Route("/api/plugins/{prefix}/approve-exec", approve_plugin_exec_route, methods=["POST"]),
+        Route("/api/plugins/install", install_plugin_route, methods=["POST"]),
+        Route("/api/plugins/{prefix}", remove_plugin_route, methods=["DELETE"]),
+        Route("/api/plugins/marketplaces", add_marketplace_route, methods=["POST"]),
+        Route("/api/plugins/marketplaces/{name}", remove_marketplace_route, methods=["DELETE"]),
+        Route("/api/plugins/marketplaces/refresh", refresh_marketplaces_route, methods=["POST"]),
+        Route("/api/projects/{project_id}/sessions/{session_id}/rewind", get_rewind_route, methods=["GET"]),
+        Route("/api/projects/{project_id}/sessions/{session_id}/rewind", execute_rewind_route, methods=["POST"]),
+        Route("/api/projects/{project_id}/sessions/{session_id}/subagents", list_subagents_route, methods=["GET"]),
+        Route(
+            "/api/projects/{project_id}/sessions/{session_id}/subagents/{agent_id}",
+            get_subagent_detail_route,
+            methods=["GET"],
+        ),
+        Route(
+            "/api/projects/{project_id}/sessions/{session_id}/subagents/{agent_id}/stop",
+            stop_subagent_route,
+            methods=["POST"],
+        ),
+    ]

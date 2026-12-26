@@ -1,7 +1,11 @@
+"""Lazy CLI entrypoint dispatching version, help, ACP, Trace, Web Studio, and fullscreen TUI."""
+
 from __future__ import annotations
 
+import io
 import sys
 import time
+from collections.abc import Sequence
 
 _IMPORTED_AT = time.perf_counter()
 
@@ -21,6 +25,17 @@ _TRACE_USAGE = (
 )
 
 
+def _reconfigure_win32_stdio(*streams: object) -> None:
+    if sys.platform != "win32":
+        return
+    for stream in streams:
+        if isinstance(stream, io.TextIOWrapper):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, AttributeError):
+                pass
+
+
 def _has_help_flag(args: list[str]) -> bool:
     for arg in args:
         if arg == "--":
@@ -30,18 +45,13 @@ def _has_help_flag(args: list[str]) -> bool:
     return False
 
 
-def main(argv=None) -> None:
+def main(argv: Sequence[str] | None = None) -> None:
     args = list(sys.argv[1:] if argv is None else argv)
     if args == ["--version"]:
         print(f"penna {__version__}")
         raise SystemExit(0)
     if args[:1] == ["acp"]:
-        if sys.platform == "win32":
-            for stream in (sys.stdin, sys.stdout, sys.stderr):
-                try:
-                    stream.reconfigure(encoding="utf-8", errors="replace")
-                except (OSError, AttributeError):
-                    pass
+        _reconfigure_win32_stdio(sys.stdin, sys.stdout, sys.stderr)
         acp_args = args[1:]
         if _has_help_flag(acp_args):
             import argparse
@@ -56,13 +66,13 @@ def main(argv=None) -> None:
         from penna.cli.acp import run_acp_cli
 
         raise SystemExit(run_acp_cli(acp_args))
+    if args[:1] == ["web"]:
+        _reconfigure_win32_stdio(sys.stdin, sys.stdout, sys.stderr)
+        from penna.web.cli_entry import run_web_cli
+
+        raise SystemExit(run_web_cli(args[1:]))
     if args[:1] == ["trace"]:                        # 不連線模型、不讀設定：離線分析、重播與轉檔
-        if sys.platform == "win32":
-            for stream in (sys.stdout, sys.stderr):
-                try:
-                    stream.reconfigure(encoding="utf-8", errors="replace")
-                except (OSError, AttributeError):
-                    pass
+        _reconfigure_win32_stdio(sys.stdout, sys.stderr)
         trace_args = args[1:]
         if not trace_args or trace_args[0] in ("-h", "--help"):
             sys.stdout.write(_TRACE_USAGE)
@@ -72,12 +82,7 @@ def main(argv=None) -> None:
 
         raise SystemExit(run_trace_cli(trace_args))
     if {"-h", "--help", "--version"} & set(args):
-        if sys.platform == "win32":   # 輸出 UTF-8；不然接到管線時是 cp950
-            for stream in (sys.stdout, sys.stderr):
-                try:
-                    stream.reconfigure(encoding="utf-8", errors="replace")
-                except (OSError, AttributeError):
-                    pass
+        _reconfigure_win32_stdio(sys.stdout, sys.stderr)
         from penna.cli.args import parse_args
 
         parse_args(args)
@@ -89,8 +94,4 @@ def main(argv=None) -> None:
     try:
         run(args, boot=boot)
     finally:
-        from penna.config.primitives import env_raw
-
-        if env_raw("PENNA_PROFILE_STARTUP") == "1":
-            boot.mark("exit")
-            print(boot.report(), file=sys.__stderr__)
+        boot.maybe_report_exit()

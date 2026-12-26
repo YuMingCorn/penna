@@ -1,0 +1,281 @@
+"""Persistent local project registry and lightweight session-WAL metadata scanner."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+from penna.config.primitives import user_config_dir
+from penna.context.session import is_subagent_session, sessions_dir
+from penna.utils.gitroot import git_repo_root
+from penna.utils.json_text import loads_untrusted
+from penna.utils.temp_files import write_atomic
+
+__all__ = [
+    "ProjectEntry",
+    "ProjectRegistry",
+    "SessionSummary",
+    "make_project_id",
+    "scan_session_summaries",
+]
+
+_REGISTRY_FILENAME = "web_projects.json"
+_MAX_SCAN_BYTES = 128 * 1024
+
+
+def make_project_id(resolved_path: Path) -> str:
+    """Return a deterministic short project ID derived from its canonical filesystem path."""
+    norm = os.path.normcase(os.path.abspath(str(resolved_path)))
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:12]
+
+
+@dataclass(frozen=True, slots=True)
+class ProjectEntry:
+    """Registered local workspace project displayed in the Web sidebar."""
+
+    id: str
+    name: str
+    path: str
+    added_at: float
+    last_opened_at: float
+
+    def to_payload(self) -> dict[str, object]:
+        p = Path(self.path)
+        return {
+            "id": self.id,
+            "name": self.name,
+            "path": self.path,
+            "exists": p.is_dir(),
+            "isGit": ((p / ".git").exists() or git_repo_root(p) != p.resolve()) if p.is_dir() else False,
+            "addedAt": self.added_at,
+            "lastOpenedAt": self.last_opened_at,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class SessionSummary:
+    """Lightweight session list entry scanned without hydrating the full WAL into memory."""
+
+    id: str
+    project_id: str
+    title: str
+    updated_at: float
+    message_count: int
+    size_bytes: int
+
+    def to_payload(self, *, running: bool = False, pending_count: int = 0) -> dict[str, object]:
+        return {
+            "id": self.id,
+            "projectId": self.project_id,
+            "title": self.title,
+            "updatedAt": self.updated_at,
+            "messageCount": self.message_count,
+            "sizeBytes": self.size_bytes,
+            "running": running,
+            "pendingCount": pending_count,
+        }
+
+
+def _extract_preview_text(content: object) -> str:
+    if isinstance(content, str):
+        text = " ".join(content.split())
+        return text[:96]
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, dict) and item.get("type") == "text":
+                raw = item.get("text")
+                if isinstance(raw, str) and raw.strip():
+                    parts.append(raw.strip())
+        if parts:
+            return " ".join(" ".join(parts).split())[:96]
+    return ""
+
+
+def _scan_one_session(project_id: str, path: Path) -> SessionSummary | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    title = ""
+    msg_count = 0
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(_MAX_SCAN_BYTES).decode("utf-8", errors="replace")
+        for line in head.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = loads_untrusted(line)
+            except ValueError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            kind = rec.get("kind")
+            if kind == "message":
+                msg = rec.get("message")
+                if isinstance(msg, dict):
+                    msg_count += 1
+                    if not title and msg.get("role") == "user":
+                        cand = _extract_preview_text(msg.get("content"))
+                        if cand and not cand.startswith("<system-reminder>"):
+                            title = cand
+            elif kind in {"compact", "rewind"}:
+                msgs = rec.get("messages")
+                if isinstance(msgs, list):
+                    msg_count = len(msgs)
+    except OSError:
+        return None
+
+    return SessionSummary(
+        id=path.stem,
+        project_id=project_id,
+        title=title or f"Session {path.stem[:15]}",
+        updated_at=st.st_mtime,
+        message_count=msg_count,
+        size_bytes=st.st_size,
+    )
+
+
+def scan_session_summaries(project_id: str, workdir: Path, *, limit: int = 200) -> list[SessionSummary]:
+    """Scan session WAL files for a workspace ordered newest-first without loading full histories."""
+    folder = sessions_dir(workdir)
+    if not folder.is_dir():
+        return []
+    candidates: list[tuple[float, Path]] = []
+    try:
+        for entry in folder.iterdir():
+            if not entry.is_file() or entry.suffix != ".jsonl" or is_subagent_session(entry):
+                continue
+            try:
+                candidates.append((entry.stat().st_mtime, entry))
+            except OSError:
+                continue
+    except OSError:
+        return []
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    summaries: list[SessionSummary] = []
+    for _mtime, path in candidates[:limit]:
+        summary = _scan_one_session(project_id, path)
+        if summary is not None:
+            summaries.append(summary)
+    return summaries
+
+
+def _is_forbidden_project_root(candidate: Path) -> bool:
+    if candidate.parent == candidate:
+        return True
+    try:
+        if candidate == Path.home().resolve():
+            return True
+    except RuntimeError:
+        pass
+    return False
+
+
+class ProjectRegistry:
+    """File-backed registry of local workspaces exposed in the Web sidebar."""
+
+    def __init__(self, initial_workdir: Path, *, config_dir: Path | None = None) -> None:
+        self._config_dir = config_dir if config_dir is not None else user_config_dir()
+        self._registry_path = self._config_dir / _REGISTRY_FILENAME
+        self._projects: dict[str, ProjectEntry] = {}
+        self._load()
+        self.ensure_project(initial_workdir)
+
+    def _load(self) -> None:
+        if not self._registry_path.is_file():
+            return
+        try:
+            raw = loads_untrusted(self._registry_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(raw, list):
+            return
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            raw_path = item.get("path")
+            if not isinstance(raw_path, str) or not raw_path.strip():
+                continue
+            resolved = Path(raw_path).resolve()
+            pid = make_project_id(resolved)
+            name = str(item.get("name") or resolved.name or str(resolved))
+            added_raw = item.get("addedAt")
+            opened_raw = item.get("lastOpenedAt")
+            added = float(added_raw) if isinstance(added_raw, (int, float)) else time.time()
+            opened = float(opened_raw) if isinstance(opened_raw, (int, float)) else added
+            self._projects[pid] = ProjectEntry(
+                id=pid,
+                name=name,
+                path=str(resolved),
+                added_at=added,
+                last_opened_at=opened,
+            )
+
+    def _save(self) -> None:
+        self._config_dir.mkdir(parents=True, exist_ok=True)
+        payload = [
+            {
+                "id": p.id,
+                "name": p.name,
+                "path": p.path,
+                "addedAt": p.added_at,
+                "lastOpenedAt": p.last_opened_at,
+            }
+            for p in self._projects.values()
+        ]
+        write_atomic(self._registry_path, (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+
+    def list_projects(self) -> list[ProjectEntry]:
+        return sorted(self._projects.values(), key=lambda p: p.last_opened_at, reverse=True)
+
+    def get(self, project_id: str) -> ProjectEntry | None:
+        return self._projects.get(project_id)
+
+    def ensure_project(self, path_input: str | Path, *, name: str | None = None) -> ProjectEntry:
+        """Register or refresh a local workspace directory, rejecting filesystem roots and non-dirs."""
+        candidate = Path(path_input).expanduser().resolve()
+        if not candidate.is_dir():
+            raise ValueError(f"Directory does not exist: {candidate}")
+        if _is_forbidden_project_root(candidate):
+            raise ValueError(f"Cannot register root or home directory as a project: {candidate}")
+        now = time.time()
+        pid = make_project_id(candidate)
+        existing = self._projects.get(pid)
+        entry = ProjectEntry(
+            id=pid,
+            name=(name.strip() if isinstance(name, str) and name.strip() else None)
+            or (existing.name if existing is not None else candidate.name),
+            path=str(candidate),
+            added_at=existing.added_at if existing is not None else now,
+            last_opened_at=now,
+        )
+        self._projects[pid] = entry
+        self._save()
+        return entry
+
+    def touch(self, project_id: str) -> None:
+        existing = self._projects.get(project_id)
+        if existing is None:
+            return
+        self._projects[project_id] = ProjectEntry(
+            id=existing.id,
+            name=existing.name,
+            path=existing.path,
+            added_at=existing.added_at,
+            last_opened_at=time.time(),
+        )
+        self._save()
+
+    def remove_project(self, project_id: str) -> bool:
+        if project_id not in self._projects:
+            return False
+        self._projects.pop(project_id, None)
+        self._save()
+        return True

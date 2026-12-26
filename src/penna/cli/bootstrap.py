@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
-from penna.config.primitives import penna_home
+from penna.config.primitives import env_raw, penna_home
 
 
 class _RenderEvent(Protocol):
@@ -94,3 +95,8 @@ class BootstrapState:
             sink.lifecycle(name, phase="startup", elapsed_ms=round((at - first) * 1000, 3))
         self.flushed = len(self.marks)
         return len(pending)
+
+    def maybe_report_exit(self) -> None:
+        if env_raw("PENNA_PROFILE_STARTUP") == "1":
+            self.mark("exit")
+            print(self.report(), file=sys.__stderr__)

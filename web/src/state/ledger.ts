@@ -1,0 +1,175 @@
+/** Single Reconciliation Ledger for multi-session messages, streaming deltas, tombstones, and drafts. */
+
+import type {
+  PendingApproval,
+  PendingQuestion,
+  PermissionMode,
+  SubagentRow,
+  UsageInfo,
+  WebMessage,
+  WebToolCall,
+} from "../types";
+
+export interface SessionLedgerEntry {
+  projectId: string;
+  sessionId: string;
+  messages: WebMessage[];
+  running: boolean;
+  mode: PermissionMode;
+  modelNode: string;
+  availableModels: string[];
+  usage: UsageInfo;
+  subagents: SubagentRow[];
+  /** Live streaming assistant text/thinking buffer before turn completes. */
+  streamText: string;
+  streamThinking: string;
+  streamToolCalls: WebToolCall[];
+  streamToolResults: Record<
+    string,
+    {
+      content: string;
+      isError: boolean;
+      exitCode?: number | null;
+      durationS?: number;
+      outputPath?: string;
+      truncated?: boolean;
+      fullLength?: number;
+    }
+  >;
+  entryFence: number;
+  lastNotice: string;
+  lastError: string;
+}
+
+export function createEmptyEntry(projectId: string, sessionId: string): SessionLedgerEntry {
+  return {
+    projectId,
+    sessionId,
+    messages: [],
+    running: false,
+    mode: "default",
+    modelNode: "",
+    availableModels: [],
+    usage: { promptTokens: 0, completionTokens: 0, cachedTokens: 0 },
+    subagents: [],
+    streamText: "",
+    streamThinking: "",
+    streamToolCalls: [],
+    streamToolResults: {},
+    entryFence: 0,
+    lastNotice: "",
+    lastError: "",
+  };
+}
+
+/**
+ * Reconcile a REST session snapshot against the live ledger entry.
+ * Enforces the fetch fence invariant: stale responses (fetchRequestedAt <= entryFence)
+ * never overwrite newer live turns, optimistic messages, or deletes.
+ */
+export function reconcileSessionSnapshot(
+  prev: SessionLedgerEntry | undefined,
+  incoming: {
+    projectId: string;
+    sessionId: string;
+    messages: WebMessage[];
+    running: boolean;
+    mode: PermissionMode;
+    modelNode: string;
+    availableModels: string[];
+    usage: UsageInfo;
+    subagents: SubagentRow[];
+  },
+  fetchRequestedAt: number,
+  tombstones: Set<string>
+): SessionLedgerEntry | null {
+  if (tombstones.has(incoming.sessionId)) {
+    return null;
+  }
+  const base = prev ?? createEmptyEntry(incoming.projectId, incoming.sessionId);
+  if (prev && fetchRequestedAt < prev.entryFence) {
+    // Metadata-only refresh is safe; do not clobber newer message list
+    return {
+      ...base,
+      availableModels: incoming.availableModels.length ? incoming.availableModels : base.availableModels,
+      subagents: incoming.subagents,
+      usage: incoming.usage,
+    };
+  }
+
+  // Keep any still-pending optimistic user messages not yet echoed in server snapshot
+  const echoedOptimisticIds = new Set(
+    incoming.messages.map((m) => m.optimisticId).filter((x): x is string => Boolean(x))
+  );
+  const stillPending = base.messages.filter(
+    (m) => m.pending && m.optimisticId && !echoedOptimisticIds.has(m.optimisticId)
+  );
+
+  return {
+    ...base,
+    messages: [...incoming.messages, ...stillPending],
+    running: incoming.running,
+    mode: incoming.mode,
+    modelNode: incoming.modelNode,
+    availableModels: incoming.availableModels,
+    usage: incoming.usage,
+    subagents: incoming.subagents,
+    streamText: incoming.running ? base.streamText : "",
+    streamThinking: incoming.running ? base.streamThinking : "",
+    streamToolCalls: incoming.running ? base.streamToolCalls : [],
+    streamToolResults: incoming.running ? base.streamToolResults : {},
+    entryFence: Math.max(base.entryFence, fetchRequestedAt),
+  };
+}
+
+/** Persistent per-session composer draft store with giveBack on failed send. */
+const DRAFT_PREFIX = "penna_web_draft:";
+
+export const draftStore = {
+  get(sessionId: string): string {
+    if (!sessionId) return "";
+    try {
+      return window.localStorage.getItem(`${DRAFT_PREFIX}${sessionId}`) ?? "";
+    } catch {
+      return "";
+    }
+  },
+  set(sessionId: string, value: string): void {
+    if (!sessionId) return;
+    try {
+      if (!value) {
+        window.localStorage.removeItem(`${DRAFT_PREFIX}${sessionId}`);
+      } else {
+        window.localStorage.setItem(`${DRAFT_PREFIX}${sessionId}`, value);
+      }
+    } catch {
+      // Ignore storage quota errors
+    }
+  },
+  clear(sessionId: string): void {
+    draftStore.set(sessionId, "");
+  },
+  /** Prepend failed send text back into any text the user already started typing. */
+  giveBack(sessionId: string, failedText: string): string {
+    const current = draftStore.get(sessionId);
+    const merged = current ? `${failedText}\n${current}` : failedText;
+    draftStore.set(sessionId, merged);
+    return merged;
+  },
+};
+
+export interface ApprovalState {
+  approvals: PendingApproval[];
+  questions: PendingQuestion[];
+}
+
+export function pendingCountForSession(state: ApprovalState, sessionId: string): number {
+  let count = 0;
+  for (const a of state.approvals) {
+    if (a.sessionId === sessionId) count += 1;
+  }
+  for (const q of state.questions) {
+    if (q.sessionId === sessionId) count += 1;
+  }
+  return count;
+}

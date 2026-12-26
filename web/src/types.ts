@@ -1,0 +1,411 @@
+/** Strict TypeScript data contracts matching Penna Web Backend REST & WebSocket APIs. */
+
+export type ViewTab =
+  | "chat"
+  | "files"
+  | "rewind"
+  | "subagents"
+  | "models"
+  | "memory"
+  | "plugins";
+
+export type PermissionMode = "default" | "acceptEdits" | "auto" | "plan";
+
+export interface SessionSummary {
+  id: string;
+  projectId: string;
+  title: string;
+  updatedAt: number;
+  messageCount: number;
+  sizeBytes: number;
+  running: boolean;
+  pendingCount: number;
+}
+
+export type TrustStatus = "trusted" | "session" | "open" | "restricted";
+
+export interface WorkspaceRiskItem {
+  kind: string;
+  label: string;
+  detail: string;
+  source: string;
+}
+
+export interface WorkspaceTrustInfo {
+  status: TrustStatus;
+  restricted: boolean;
+  trustRoot: string;
+  hasRisks: boolean;
+  risks: WorkspaceRiskItem[];
+  trustFile: string;
+}
+
+export interface BrowseDirEntry {
+  name: string;
+  path: string;
+  isGit: boolean;
+  hasPenna: boolean;
+}
+
+export interface BrowseDirsPayload {
+  current: string;
+  parent: string;
+  breadcrumbs: { name: string; path: string }[];
+  quickAccess: { label: string; path: string }[];
+  entries: BrowseDirEntry[];
+}
+
+export interface ProjectEntry {
+  id: string;
+  name: string;
+  path: string;
+  exists: boolean;
+  isGit: boolean;
+  addedAt: number;
+  lastOpenedAt: number;
+  sessions: SessionSummary[];
+  runningCount: number;
+  pendingCount: number;
+  trust?: WorkspaceTrustInfo;
+}
+
+export interface WebToolCall {
+  id: string;
+  name: string;
+  args: Record<string, unknown>;
+  startedAt?: number;
+  progress?: string;
+}
+
+export interface WebMessage {
+  slotId: string;
+  role: "user" | "assistant" | "tool" | "system";
+  content: string;
+  thinking?: string;
+  toolCalls?: WebToolCall[];
+  toolCallId?: string;
+  toolName?: string;
+  isError?: boolean;
+  exitCode?: number | null;
+  durationS?: number;
+  outputPath?: string;
+  truncated?: boolean;
+  fullLength?: number;
+  optimisticId?: string;
+  pending?: boolean;
+}
+
+export interface PendingApproval {
+  requestId: string;
+  projectId: string;
+  sessionId: string;
+  toolCallId: string;
+  tool: string;
+  args: Record<string, unknown>;
+  reason: string;
+  suggestion: string[];
+  source: string;
+  agentName: string;
+  destructive: boolean;
+  allowAlwaysEligible: boolean;
+  createdAt: number;
+}
+
+export interface QuestionOption {
+  label: string;
+  description: string;
+}
+
+export interface AskQuestionItem {
+  header: string;
+  question: string;
+  options: QuestionOption[];
+  multiSelect: boolean;
+}
+
+export interface PendingQuestion {
+  requestId: string;
+  projectId: string;
+  sessionId: string;
+  toolCallId: string;
+  questions: AskQuestionItem[];
+  createdAt: number;
+}
+
+export interface SubagentRow {
+  id: string;
+  name: string;
+  title: string;
+  description: string;
+  model: string;
+  background: boolean;
+  status: string;
+  activity: string;
+  sinceWall: number;
+  elapsedS: number;
+  promptTokens: number;
+  completionTokens: number;
+  stoppable: boolean;
+  kind: string;
+  longLived: boolean;
+  blockedReason: string;
+  error: string;
+}
+
+export interface TimelineItem {
+  kind: string;
+  [key: string]: unknown;
+}
+
+export interface SubagentDetail {
+  id: string;
+  name: string;
+  title: string;
+  description: string;
+  model: string;
+  kind: string;
+  status: string;
+  activity: string;
+  blockedReason: string;
+  error: string;
+  stoppable: boolean;
+  log: string[];
+  timeline: {
+    version: number;
+    droppedCount: number;
+    finalStop: string;
+    finalResult: string;
+    error: string;
+    items: TimelineItem[];
+  };
+}
+
+export interface UsageInfo {
+  promptTokens: number;
+  completionTokens: number;
+  cachedTokens: number;
+}
+
+export interface SessionDetailPayload {
+  projectId: string;
+  sessionId: string;
+  serverTime: number;
+  running: boolean;
+  mode: PermissionMode;
+  modelNode: string;
+  availableModels: string[];
+  messages: WebMessage[];
+  pendingApprovals: PendingApproval[];
+  pendingQuestions: PendingQuestion[];
+  subagents: SubagentRow[];
+  usage: UsageInfo;
+}
+
+export interface FileEntry {
+  name: string;
+  path: string;
+  kind: "dir" | "file" | "symlink";
+  size: number;
+  mtime: number;
+}
+
+export interface FileReadPayload {
+  path: string;
+  content: string;
+  size: number;
+  mtime: number;
+  sha256: string;
+  truncated?: boolean;
+  isBinary?: boolean;
+  previewable?: boolean;
+}
+
+export interface GitDiffPayload {
+  isGit: boolean;
+  branch: string;
+  statusLines: string[];
+  diff: string;
+  truncated?: boolean;
+}
+
+export interface ProbeResult {
+  healthy: boolean;
+  engine: string;
+  model: string;
+  contextTokens: number;
+  slots: number | null;
+  latencyMs: number;
+  error: string;
+}
+
+export interface ModelNodeInfo {
+  name: string;
+  provider: string;
+  baseUrl: string;
+  rawBaseUrl: string;
+  model: string;
+  apiKeyEnv: string;
+  hasApiKey: boolean;
+  engine: string;
+  tier: string;
+  contextTokens: number;
+  maxConcurrency: number | null;
+  timeoutS: number | null;
+  temperature: number | null;
+  scope: "user" | "project" | "local";
+  slots: number;
+  slotSource: string;
+  circuit: string;
+  usable: boolean;
+  lastProbe: ProbeResult | null;
+}
+
+export interface ConfigItem {
+  key: string;
+  kind: "str" | "int" | "float" | "bool" | "json";
+  group: string;
+  description: string;
+  choices: string[];
+  minValue: number | null;
+  maxValue: number | null;
+  secret: boolean;
+  optional: boolean;
+  restartBound: boolean;
+  value: unknown;
+  displayValue: string;
+  scope: string;
+}
+
+export interface ConstantItem {
+  name: string;
+  kind: "int" | "float";
+  group: string;
+  description: string;
+  default: number;
+  minimum: number;
+  maximum: number;
+  value: number;
+  scope: string;
+  restartBound: boolean;
+}
+
+export interface SettingsViewPayload {
+  workdir: string;
+  providers: string[];
+  roles: string[];
+  configGroups: { id: string; title: string; description: string }[];
+  constantGroups: { id: string; title: string }[];
+  config: ConfigItem[];
+  constants: ConstantItem[];
+  nodes: ModelNodeInfo[];
+  routing: Record<string, { assigned: string; effective: string }>;
+  fallbackOrder: string[];
+  errors: string[];
+  warnings: string[];
+}
+
+export interface MemoryTopic {
+  rel: string;
+  name: string;
+  type: string;
+  description: string;
+  modified: string;
+  age: string;
+  mtime: number;
+}
+
+export interface MemoryStorePayload {
+  root: string;
+  source: string;
+  index: {
+    content: string;
+    sha256: string;
+    lineCount: number;
+    byteCount: number;
+    brokenLinks: string[];
+    orphans: string[];
+  };
+  integrity: {
+    modified: string[];
+    untracked: string[];
+    missing: string[];
+  };
+  topics: MemoryTopic[];
+}
+
+export interface PluginPackInfo {
+  prefix: string;
+  name: string;
+  version: string;
+  description: string;
+  root: string;
+  source: string;
+  scope: string;
+  enabled: boolean;
+  removable: boolean;
+  hasHooks: boolean;
+  hasMcp: boolean;
+  hooksApproved: boolean;
+  mcpApproved: boolean;
+  skills: { qualifiedName: string; description: string; kind: string }[];
+  agents: { qualifiedName: string; description: string }[];
+  notices: { code: string; severity: string; message: string }[];
+}
+
+export interface MarketplaceInfo {
+  name: string;
+  source: string;
+  error: string;
+  entries: { name: string; marketplace: string; version: string; description: string }[];
+}
+
+export interface PluginsPayload {
+  pluginsDir: string;
+  packs: PluginPackInfo[];
+  notices: { code: string; severity: string; pack: string; message: string }[];
+  marketplaces: MarketplaceInfo[];
+}
+
+export interface RewindPoint {
+  msgIndex: number;
+  label: string;
+  checkpointId: number | null;
+  checkpointLabel: string;
+  checkpointTree: string;
+  checkpointFiles: number;
+  files: string[];
+}
+
+export interface CheckpointItem {
+  id: number;
+  treeSha: string;
+  label: string;
+  turn: number;
+  msgIndex: number;
+  fileCount: number;
+  files: string[];
+  undo: boolean;
+}
+
+export interface RewindTimelinePayload {
+  projectId: string;
+  sessionId: string;
+  isGit: boolean;
+  disabledReason: string;
+  points: RewindPoint[];
+  checkpoints: CheckpointItem[];
+}
+
+export interface RunningSnapshotPayload {
+  serverTime: number;
+  runningSessions: { projectId: string; sessionId: string; modelNode: string; mode: string }[];
+  pendingApprovals: PendingApproval[];
+  pendingQuestions: PendingQuestion[];
+  subagentsBySession: Record<string, SubagentRow[]>;
+}
+
+export interface WsFrame {
+  type: string;
+  seq?: number;
+  [key: string]: unknown;
+}

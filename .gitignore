@@ -61,3 +61,7 @@ docs/*/
 docs/TUI_DESIGN_SYSTEM.md
 .agents/
 AGENTS.md
+
+# Web frontend build dependencies
+web/node_modules/
+web/.vite/

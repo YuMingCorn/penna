@@ -35,6 +35,7 @@ DOMAIN_SUBPKGS: tuple[str, ...] = (
     "tools",
     "trace",
     "sandbox",
+    "web",
     "cli",
 )
 ALL_SUBPKGS: tuple[str, ...] = ("config", "utils", *DOMAIN_SUBPKGS)
@@ -52,6 +53,20 @@ SUBPACKAGE_ALLOWLIST: dict[str, frozenset[str]] = {
     "runtime": frozenset(
         {"config", "context", "model", "permission", "sandbox", "task", "tools", "trace", "utils"}
     ),
+    "web": frozenset(
+        {
+            "config",
+            "context",
+            "model",
+            "permission",
+            "runtime",
+            "sandbox",
+            "task",
+            "tools",
+            "trace",
+            "utils",
+        }
+    ),
     "cli": frozenset(
         {
             "config",
@@ -64,6 +79,7 @@ SUBPACKAGE_ALLOWLIST: dict[str, frozenset[str]] = {
             "tools",
             "trace",
             "utils",
+            "web",
         }
     ),
 }

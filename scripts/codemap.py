@@ -52,6 +52,7 @@ SUBPKG_ROLES: dict[str, str] = {
     "permission": "Deterministic 6-mode PermissionEngine, Bash lexical policy, trust gate, Git checkpoints",
     "runtime": "Agent services container, TurnRunner loop, StreamingToolExecutor, LoopGuard, hooks, subagent runner",
     "cli": "Lazy-boot CLI entrypoint, fullscreen prompt_toolkit TUI, renderers, panels, slash commands, trace CLI, ACP",
+    "web": "Local loopback ASGI/WebSocket Web UI backend, OriginGuard, ApprovalBroker, and bundled React SPA surface",
 }
 
 
@@ -178,6 +179,24 @@ BUSINESS_CAPABILITY_INDEX: tuple[Capability, ...] = (
         "Standard Agent Client Protocol stdio server and offline inspect/cache/diff/replay/export CLI",
         ("cli/acp.py", "cli/trace_cli.py"),
         ("Execution Trace",),
+    ),
+    Capability(
+        "Local Web Studio Surface (ASGI, WebSocket & Management APIs)",
+        "Loopback-only Starlette/Uvicorn server, OriginGuardMiddleware, backpressure WsHub, ApprovalBroker, multi-project SessionManager, file/git/preview, models/memory/plugins/rewind/subagents routes",
+        (
+            "web/__init__.py",
+            "web/cli_entry.py",
+            "web/server.py",
+            "web/security.py",
+            "web/hub.py",
+            "web/approvals.py",
+            "web/projects.py",
+            "web/manager.py",
+            "web/routes_core.py",
+            "web/routes_files.py",
+            "web/routes_manage.py",
+        ),
+        ("Web Surface", "Approval Bar"),
     ),
     Capability(
         "Agent Container, Scope Derivation & Wiring",
@@ -413,6 +432,7 @@ ENTRYPOINTS: tuple[Entrypoint, ...] = (
         "cli/app.py", "build", "`build(...)` / `main(...)`", "Composition root wiring `Agent`, `ModelPool`, `PermissionEngine`, `ToolRegistry`"
     ),
     Entrypoint("runtime/core/loop.py", "query", "`query(...)`", "Async Python SDK & runtime turn event stream"),
+    Entrypoint("web/cli_entry.py", "run_web_cli", "`penna web`", "Foreground loopback ASGI/WebSocket Web Studio server"),
 )
 
 LAZY_TABLES: tuple[LazyTable, ...] = (

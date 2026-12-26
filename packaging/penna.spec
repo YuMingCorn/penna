@@ -20,9 +20,20 @@ a = Analysis(
             if os.path.isdir(os.path.join(ROOT, "src", "penna", "skills"))
             else []
         ),
+        *(
+            [(os.path.join(ROOT, "src", "penna", "web", "static"), os.path.join("penna", "web", "static"))]
+            if os.path.isdir(os.path.join(ROOT, "src", "penna", "web", "static"))
+            else []
+        ),
     ],
     # penna imports some modules only when a command needs them; rich loads its Unicode tables by name.
-    hiddenimports=collect_submodules("penna") + collect_submodules("rich"),
+    hiddenimports=(
+        collect_submodules("penna")
+        + collect_submodules("rich")
+        + collect_submodules("starlette")
+        + collect_submodules("uvicorn")
+        + collect_submodules("websockets")
+    ),
     excludes=["playwright", "pytest", "hypothesis", "mypy"],
 )
 pyz = PYZ(a.pure)
