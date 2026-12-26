@@ -87,7 +87,7 @@ jobs:
         run: uv run --python ${{ matrix.python-version }} pytest tests --ignore=tests/e2e -n auto -m "not live_llm" --cov=penna --cov-report=term-missing:skip-covered -q
 
       - name: Run unit, property, proof, and terminal tests
-        if: !(matrix.os == 'ubuntu-latest' && matrix.python-version == '3.13')
+        if: matrix.os != 'ubuntu-latest' || matrix.python-version != '3.13'
         run: uv run --python ${{ matrix.python-version }} pytest tests --ignore=tests/e2e -n auto -m "not live_llm" -q
 
       - name: Build penna wheel
