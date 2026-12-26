@@ -1,0 +1,85 @@
+/* Penna Sunset Dark Design Tokens — Single Source of Truth matching src/penna/cli/theme.py */
+
+:root {
+  /* Surfaces (Warm Charcoal) */
+  --bg-canvas: #100c0a;
+  --bg-panel: #16100d;
+  --bg-raised: #1e1612;
+  --bg-hover: #281d18;
+  --bg-subtle: #140f0c;
+  --bg-active: #4d2215;
+
+  /* Legacy surface aliases for secondary panels */
+  --bg-rail: var(--bg-panel);
+  --bg-sidebar: var(--bg-panel);
+  --bg-surface: var(--bg-raised);
+  --bg-elevated: var(--bg-hover);
+
+  /* Borders */
+  --border: #3f281f;
+  --border-strong: #5c3a2c;
+  --specular: inset 0 1px 0 rgba(255, 237, 213, 0.04);
+
+  /* Typography colors */
+  --text-primary: #f3ece7;
+  --text-secondary: #baa89d;
+  --text-muted: #84746b;
+
+  /* Accents (Bright Warm Coral / Amber on Dark) */
+  --accent: #fb923c;
+  --accent-solid: #ea580c;
+  --accent-hover: #f97316;
+  --accent-text: #fdba74;
+  --accent-soft: rgba(251, 146, 60, 0.14);
+  --hi-fg: #fde047;
+  --hi-bg: #4d2215;
+  --echo-bar: #f43f5e;
+  --thinking: #fb923c;
+  --nib-gold: #facc15;
+  --nib-brass: #d97706;
+
+  /* Signature gradient (ONLY for quill emblem & streaming 2px rachis line) */
+  --vane-gradient: linear-gradient(
+    90deg,
+    #fde047 0%,
+    #fb923c 28%,
+    #f43f5e 60%,
+    #d946ef 85%,
+    #a855f7 100%
+  );
+
+  /* Semantic status / diff / mode colors */
+  --emerald: #34d399;
+  --emerald-soft: rgba(52, 211, 153, 0.12);
+  --amber: #fbbf24;
+  --amber-soft: rgba(251, 191, 36, 0.13);
+  --rose: #f87171;
+  --rose-soft: rgba(248, 113, 113, 0.13);
+
+  --diff-add: #22c55e;
+  --diff-add-bg: rgba(22, 163, 74, 0.12);
+  --diff-del: #f87171;
+  --diff-del-bg: rgba(220, 38, 38, 0.13);
+
+  --mode-plan: #a855f7;
+  --mode-auto: #d97706;
+  --mode-accept: #10b981;
+
+  /* Typography */
+  --font-sans: "IBM Plex Sans", "Noto Sans TC", "PingFang TC", "Microsoft JhengHei UI", system-ui,
+    -apple-system, sans-serif;
+  --font-mono: "IBM Plex Mono", "JetBrains Mono", "Cascadia Code", Consolas, "Noto Sans TC",
+    monospace;
+
+  /* Sharp terminal radii */
+  --radius-sm: 2px;
+  --radius-md: 4px;
+  --radius-lg: 6px;
+
+  /* Motion */
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+
+  /* Elevation (restraint for flat terminal instrument) */
+  --shadow-modal: 0 20px 56px rgba(0, 0, 0, 0.72), 0 0 0 1px var(--border-strong);
+  --shadow-toast: 0 10px 28px rgba(0, 0, 0, 0.58);
+}

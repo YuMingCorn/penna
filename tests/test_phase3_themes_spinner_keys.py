@@ -37,7 +37,7 @@ from penna.cli.spinner import (
     shimmer_fragments,
     validate_custom_frames,
 )
-from penna.cli.theme import THEMES, Theme, no_color_enabled, set_theme
+from penna.cli.theme import SUNSET, Theme, current_theme, no_color_enabled
 from penna.cli.tui_state import Activity, set_pending_approvals
 from penna.config.specs import CONFIG_SPECS
 from penna.context.config import SETTING_DEFS, Config
@@ -91,15 +91,19 @@ def _walk_windows(container: Any) -> list[Window]:
 # ===========================================================================
 
 
-def test_phase3_all_themes_expose_semantic_tokens_and_no_color_disables_ansi(
+def test_phase3_sunset_palette_exposes_semantic_tokens_and_no_color_disables_ansi(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    assert set(THEMES) == {"nebula", "sunset", "forest", "sakura"}
-    for name, theme in THEMES.items():
-        assert isinstance(theme, Theme)
-        for token in _SEMANTIC_TOKENS:
-            val = getattr(theme, token)
-            assert isinstance(val, str) and val.strip(), f"{name}.{token} missing"
+    theme = current_theme()
+    assert theme is SUNSET
+    assert isinstance(theme, Theme)
+    assert theme.name == "sunset"
+    assert theme.accent == "#fb923c"
+    assert theme.echo_bar == "#f43f5e"
+    assert theme.rule == "#4a2c22"
+    for token in _SEMANTIC_TOKENS:
+        val = getattr(theme, token)
+        assert isinstance(val, str) and val.strip(), f"sunset.{token} missing"
 
     # Legacy dark-background badge styles and pale #cbd5e1 are gone in screen & renderers.
     screen = _dummy_screen()
@@ -110,7 +114,6 @@ def test_phase3_all_themes_expose_semantic_tokens_and_no_color_disables_ansi(
     assert all("bg:#991b1b" not in s for s, _ in screen._rule_fragments())
     assert all("bg:#991b1b" not in s and "bg:#78350f" not in s for s, _ in screen._status_prefix()[0])
 
-    set_theme("sunset")
     buf = io.StringIO()
     con = Console(file=buf, force_terminal=True, color_system="truecolor", width=100)
     print_welcome(
@@ -444,10 +447,10 @@ def test_phase3_composer_chevron_double_hairline_and_status_p3_ctrl_g() -> None:
 
     # Prompt uses ❯ in accent + bold; ASCII encoding falls back cleanly to "> ".
     frags = screen._prompt_fragments()
-    assert frags == [(f"bold fg:{THEMES['nebula'].accent}", "❯ ")]
+    assert frags == [(f"bold fg:{SUNSET.accent}", "❯ ")]
 
     ascii_screen = _dummy_screen(encoding="ascii")
-    assert ascii_screen._prompt_fragments() == [(f"bold fg:{THEMES['nebula'].accent}", "> ")]
+    assert ascii_screen._prompt_fragments() == [(f"bold fg:{SUNSET.accent}", "> ")]
 
     # Echo prefix uses "❯ " (not "▎> ").
     screen.echo_prompt("hello echo")

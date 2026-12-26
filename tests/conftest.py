@@ -25,15 +25,6 @@ def _isolated_penna_home(tmp_path_factory, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _default_theme(monkeypatch):
-    """PENNA_THEME 是使用者自己的設定：測試看到的一律是預設主題（子行程也是），測試裡用 /theme 或 set_theme
-    換掉的主題，測試結束就還原。要測別的主題的測試自己 set_theme 或給子行程 PENNA_THEME。"""
-    from penna.cli import theme
-    monkeypatch.delenv("PENNA_THEME", raising=False)
-    monkeypatch.setattr(theme, "_active", theme.THEMES[theme.DEFAULT_THEME])
-
-
-@pytest.fixture(autouse=True)
 def _no_dotenv_names_carried_between_tests(monkeypatch):
     """load_env 會記下它從 .env 檔複製進 os.environ 的名稱（同一個行程裡第二次載入時用來分辨真實環境變數）。
     測試之間不共用這份紀錄，免得上一個測試載入的 .env 值，讓下一個測試設的同名同值環境變數被當成 .env 的。"""

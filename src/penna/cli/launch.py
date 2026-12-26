@@ -14,7 +14,6 @@ from penna.config.primitives import (
 
 if TYPE_CHECKING:
     import argparse
-    from collections.abc import Callable
     from pathlib import Path
     from types import ModuleType
 
@@ -52,19 +51,10 @@ def load_startup_env(restricted: bool) -> LoadedEnv:
     return load_env()
 
 
-def _load_bootstrap() -> tuple[type[EarlyFrameHandoff], Callable[[], str]]:
-    from penna.cli.bootstrap import EarlyFrameHandoff, read_startup_theme_name
+def _load_bootstrap() -> type[EarlyFrameHandoff]:
+    from penna.cli.bootstrap import EarlyFrameHandoff
 
-    return EarlyFrameHandoff, read_startup_theme_name
-
-
-def apply_startup_theme(saved: str | None = None) -> None:
-    from penna.cli.theme import startup_theme
-
-    if saved is None:
-        _, read_startup_theme_name = _load_bootstrap()
-        saved = read_startup_theme_name()
-    startup_theme(saved)
+    return EarlyFrameHandoff
 
 
 def _fast_is_trusted(workdir: Path) -> bool:
@@ -125,12 +115,8 @@ def _dotenv_may_set_agent_tui(workdir: Path, restricted: bool) -> bool:
     return False
 
 
-_EARLY_THEME_RGB: dict[str, tuple[str, str]] = {
-    "nebula": ("51;65;85", "148;163;184"),
-    "sunset": ("74;44;34", "168;162;158"),
-    "forest": ("30;58;54", "153;180;173"),
-    "sakura": ("74;39;65", "180;161;184"),
-}
+_EARLY_RULE_RGB = "74;44;34"
+_EARLY_MUTED_RGB = "168;162;158"
 
 
 def _stdout_supports_vt() -> bool:
@@ -148,7 +134,7 @@ def _stdout_supports_vt() -> bool:
         return False
 
 
-def _emit_early_startup_frame(saved_theme: str) -> bool:
+def _emit_early_startup_frame() -> bool:
     """Paint the initial muted alt-screen startup chrome before importing prompt_toolkit/FullScreen."""
     if not _stdout_supports_vt():
         return False
@@ -157,13 +143,11 @@ def _emit_early_startup_frame(saved_theme: str) -> bool:
         cols, rows = max(20, size.columns), max(6, size.lines)
     except (OSError, ValueError, AttributeError):
         return False
-    theme_key = (env_raw("PENNA_THEME") or saved_theme).strip().lower()
-    rule_rgb, muted_rgb = _EARLY_THEME_RGB.get(theme_key, _EARLY_THEME_RGB["nebula"])
     if env_raw("NO_COLOR"):
         rule_open = muted_open = reset = ""
     else:
-        rule_open = f"\x1b[38;2;{rule_rgb}m"
-        muted_open = f"\x1b[38;2;{muted_rgb}m"
+        rule_open = f"\x1b[38;2;{_EARLY_RULE_RGB}m"
+        muted_open = f"\x1b[38;2;{_EARLY_MUTED_RGB}m"
         reset = "\x1b[0m"
     rule = "─" * cols
     frame = (
@@ -270,7 +254,7 @@ def _import_asyncio_deferring_sigint() -> ModuleType:
 def main(argv: list[str], *, boot: BootstrapState) -> None:
     from penna.cli.args import default_args, parse_args, validate_cli_args
 
-    early_handoff_cls, read_startup_theme_name = _load_bootstrap()
+    early_handoff_cls = _load_bootstrap()
 
     args: argparse.Namespace | None = None
     try:
@@ -282,7 +266,6 @@ def main(argv: list[str], *, boot: BootstrapState) -> None:
             code, msg, stop_reason = arg_err
             _emit_launch_error(args, msg, stop_reason=stop_reason)
             sys.exit(code)
-        saved_theme = read_startup_theme_name()
         decision = None
         if not (args.subcommand or args.init) and wants_fullscreen(args):
             from pathlib import Path
@@ -326,7 +309,7 @@ def main(argv: list[str], *, boot: BootstrapState) -> None:
                 handoff = early_handoff_cls()
                 early_alt = False
                 try:
-                    early_alt = _emit_early_startup_frame(saved_theme)
+                    early_alt = _emit_early_startup_frame()
                     if early_alt:
                         boot.mark("early_frame")
                     asyncio = _import_asyncio_deferring_sigint()
@@ -337,7 +320,6 @@ def main(argv: list[str], *, boot: BootstrapState) -> None:
                             args,
                             boot,
                             workdir,
-                            saved_theme=saved_theme,
                             defer_env=defer_env,
                             loaded_env=loaded_env,
                             early_handoff=handoff,
@@ -350,8 +332,6 @@ def main(argv: list[str], *, boot: BootstrapState) -> None:
                 if rc == 130:
                     _exit_interrupted(force=True)
                 sys.exit(rc)
-        else:
-            apply_startup_theme(saved_theme)
     except KeyboardInterrupt:
         restore_windows_console()
         _exit_interrupted()
@@ -400,7 +380,6 @@ async def run_fullscreen(
     boot: BootstrapState,
     workdir: Path,
     *,
-    saved_theme: str | None = None,
     defer_env: bool = False,
     loaded_env: LoadedEnv | None = None,
     early_handoff: EarlyFrameHandoff | None = None,
@@ -408,8 +387,6 @@ async def run_fullscreen(
     import asyncio
 
     screen = open_screen(workdir, boot=boot)
-    if saved_theme is not None:
-        apply_startup_theme(saved_theme)
     screen.starting_up = True
     loop = asyncio.get_running_loop()
     screen.ui.store.bind(loop)
