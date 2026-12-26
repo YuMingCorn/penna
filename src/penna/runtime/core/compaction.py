@@ -74,6 +74,7 @@ from penna.runtime.core.executor import workdir_relative_path as _workdir_relati
 from penna.runtime.core.hook_origin import HookOrigin
 from penna.trace.recorder import traced
 from penna.utils import events as ev
+from penna.utils.attachments import extract_text_from_content
 from penna.utils.redact import MIN_LITERAL_SECRET_CHARS, redact
 
 if TYPE_CHECKING:
@@ -292,7 +293,7 @@ def _contains_text(messages: list[dict[str, Any]], text: str) -> bool:
     if not text:
         return True
     for m in messages:
-        content = str(m.get("content") or "") if m.get("role") == "user" else ""
+        content = extract_text_from_content(m.get("content")) if m.get("role") == "user" else ""
         if f"\n\n{content}\n\n".find(f"\n\n{text}\n\n") != -1:
             return True
     return False
@@ -878,8 +879,8 @@ class ToolOutputClearer:
             # 省下的 token 不足或清除後仍高於 75%／summarize_at：不破壞前綴快取，同一輪立即升級為摘要
             p.escalate = True
             return
-        modified_assistant = any(
-            candidate[i] is not session.messages[i] and candidate[i].get("role") == "assistant"
+        modified_non_tool = any(
+            candidate[i] is not session.messages[i] and candidate[i].get("role") != "tool"
             for i in range(len(candidate))
         )
         updates = [{"index": i, "tool_call_id": str(candidate[i].get("tool_call_id") or ""),
@@ -887,7 +888,7 @@ class ToolOutputClearer:
                    for i in range(len(candidate))
                    if candidate[i] is not session.messages[i] and candidate[i].get("role") == "tool"]
         yield ev.CompactionStarted(kind="clear", reason=reason, tokens_before=before)   # before_compact hook: nothing is cleared yet
-        if modified_assistant:
+        if modified_non_tool:
             session.replace(candidate)
         else:
             session.clear_outputs(updates)

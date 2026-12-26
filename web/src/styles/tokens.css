@@ -1,0 +1,96 @@
+/* Penna Web Studio Design Tokens — AGY-refined Obsidian Chrome + Penna Sunset Accents */
+
+:root {
+  color-scheme: dark;
+
+  /* Surfaces (Layered Warm Obsidian Chrome -> Deep Pure Stage -> Elevated Controls) */
+  --bg-chrome: #131110;
+  --bg-canvas: #090808;
+  --bg-panel: #141211;
+  --bg-raised: #1a1816;
+  --bg-hover: rgba(255, 255, 255, 0.055);
+  --bg-subtle: #110f0e;
+  --bg-active: rgba(255, 255, 255, 0.09);
+
+  /* Surface aliases for secondary panels */
+  --bg-rail: var(--bg-chrome);
+  --bg-sidebar: var(--bg-chrome);
+  --bg-surface: var(--bg-raised);
+  --bg-elevated: #23201e;
+
+  /* Hairline Borders */
+  --border: rgba(255, 255, 255, 0.075);
+  --border-strong: rgba(255, 255, 255, 0.13);
+  --border-focus: rgba(251, 146, 60, 0.55);
+  --specular: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+
+  /* Typography Colors */
+  --text-primary: #f3f1ef;
+  --text-secondary: #a8a29e;
+  --text-muted: #706b67;
+
+  /* Brand Accents (Penna Warm Coral / Sunset) */
+  --accent: #fb923c;
+  --accent-solid: #ea580c;
+  --accent-hover: #f97316;
+  --accent-text: #fdba74;
+  --accent-soft: rgba(251, 146, 60, 0.13);
+  --hi-fg: #f8fafc;
+  --hi-bg: rgba(255, 255, 255, 0.09);
+  --echo-bar: #fb923c;
+  --thinking: #fb923c;
+  --nib-gold: #facc15;
+  --nib-brass: #d97706;
+
+  /* Signature gradient (ONLY for quill emblem & streaming 2px rachis line) */
+  --vane-gradient: linear-gradient(
+    90deg,
+    #fde047 0%,
+    #fb923c 28%,
+    #f43f5e 60%,
+    #d946ef 85%,
+    #a855f7 100%
+  );
+
+  /* Semantic Status / Diff / Mode Colors */
+  --emerald: #34d399;
+  --emerald-soft: rgba(52, 211, 153, 0.12);
+  --amber: #fbbf24;
+  --amber-soft: rgba(251, 191, 36, 0.12);
+  --rose: #f87171;
+  --rose-soft: rgba(248, 113, 113, 0.12);
+
+  --diff-add: #22c55e;
+  --diff-add-bg: rgba(22, 163, 74, 0.13);
+  --diff-del: #f87171;
+  --diff-del-bg: rgba(220, 38, 38, 0.13);
+
+  --mode-plan: #c084fc;
+  --mode-auto: #fbbf24;
+  --mode-accept: #34d399;
+
+  /* Typography Families */
+  --font-sans: "Inter", "Segoe UI Variable", "Noto Sans TC", "PingFang TC", "Microsoft JhengHei UI",
+    system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Code", "IBM Plex Mono", Consolas, "Noto Sans TC",
+    monospace;
+
+  /* Layout Rhythm & Radii */
+  --sidebar-w: 256px;
+  --split-left-w: 260px;
+  --header-h: 44px;
+  --panel-header-h: 48px;
+
+  --radius-sm: 6px;
+  --radius-md: 9px;
+  --radius-lg: 12px;
+  --radius-xl: 18px;
+
+  /* Motion */
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+
+  /* Elevation */
+  --shadow-modal: 0 24px 64px rgba(0, 0, 0, 0.72), 0 0 0 1px var(--border-strong);
+  --shadow-composer: 0 12px 36px rgba(0, 0, 0, 0.45);
+  --shadow-toast: 0 12px 32px rgba(0, 0, 0, 0.6);
+}

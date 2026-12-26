@@ -11,7 +11,6 @@ from pathlib import Path
 import pytest
 
 from penna.cli import acp, trace_cli
-from penna.cli.theme import DEFAULT_THEME, startup_theme
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -25,34 +24,6 @@ def _run_probe(code: str) -> dict[str, object]:
         check=True,
     )
     return json.loads(proc.stdout)  # type: ignore[no-any-return]
-
-
-@pytest.mark.parametrize(
-    ("env_val", "saved", "expected"),
-    [
-        (None, "", DEFAULT_THEME),
-        (None, "sunset", "sunset"),
-        (None, "FOREST", "forest"),
-        (None, "unknown", DEFAULT_THEME),
-        ("", "sunset", "sunset"),
-        ("   ", "sunset", "sunset"),
-        ("sakura", "sunset", "sakura"),
-        ("SAKURA", "sunset", "sakura"),
-        ("bogus", "sunset", "sunset"),
-        ("bogus", "also_bogus", DEFAULT_THEME),
-    ],
-)
-def test_startup_theme_precedence_and_fallback(
-    monkeypatch: pytest.MonkeyPatch,
-    env_val: str | None,
-    saved: str,
-    expected: str,
-) -> None:
-    if env_val is None:
-        monkeypatch.delenv("PENNA_THEME", raising=False)
-    else:
-        monkeypatch.setenv("PENNA_THEME", env_val)
-    assert startup_theme(saved).name == expected
 
 
 def test_import_theme_skips_context_config_and_sources() -> None:

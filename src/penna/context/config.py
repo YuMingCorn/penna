@@ -57,7 +57,6 @@ from penna.config.specs import (
     CONFIG_FIELD,
     CONFIG_SPECS,
     SAMPLING_ENV_KEYS,
-    THEME_NAMES,
 )
 from penna.utils.file_lock import file_lock
 from penna.utils.gitroot import git_repo_root
@@ -597,7 +596,6 @@ class Config:
     sandbox_allowed_domains: str = ""
     sandbox_docker_image: str = "alpine:latest"
     sandbox_wsl_distro: str = ""
-    theme: str | None = None            # /theme 存的主題；生效中的主題看 penna.cli.theme.current_theme()
     task_reminder_turns: int = 3
     subagent_max_turns: int = 50
     browser: bool = True
@@ -677,7 +675,6 @@ class Config:
         values.update(workdir=env_workdir(),
                       max_concurrent_model_calls=resolved["max_concurrent_model_calls"].value or None,
                       auto_memory=auto_memory_val,
-                      theme=resolved["theme"].value,
                       context_explicit=_context_explicit(resolved["context_tokens"]),
                       base_url_explicit=any(c.source in ENV_SOURCES for c in (
                           base_url.effective, *base_url.shadowed, *(c for c, _why in base_url.rejected))),
@@ -749,7 +746,7 @@ def compaction_for(cfg: Config, context_tokens: int | None = None) -> "Compactio
 
 
 # 跟著使用者走、不跟著專案走的設定：/settings 與 /config set 沒指定範圍時一律寫到使用者層 ~/.penna/settings.json
-USER_SCOPE_KEYS = ("theme", "llm_judges_enabled")
+USER_SCOPE_KEYS = ("llm_judges_enabled",)
 
 
 def config_value(cfg: Config, key: str) -> object:
@@ -787,13 +784,6 @@ def _bool(raw: str) -> bool:
     if low in _FALSE:
         return False
     raise ValueError(f"需要布林值（true/false、on/off、1/0），收到 {raw!r}")
-
-
-def _theme_name(raw: str) -> str:
-    low = raw.strip().lower()
-    if low not in THEME_NAMES:
-        raise ValueError(f"{raw.strip()} 不是 {'、'.join(THEME_NAMES)} 之一")
-    return low
 
 
 def _field_default(name: str) -> object:
@@ -843,7 +833,6 @@ def _build_setting_defs() -> dict[str, SettingDef]:
     add("max_concurrent_model_calls", "AGENT_MAX_CONCURRENT_MODEL_CALLS", _spec_parse("max_concurrent_model_calls", _int), _constant(0))
     add("auto_memory", "", _bool, _constant(True))
     add("disable_auto_memory", "PENNA_DISABLE_AUTO_MEMORY", _bool, _constant(False))
-    add("theme", "PENNA_THEME", _theme_name, _constant(None))
     add("llm_judges_enabled", "", _bool, _constant(False))
     for key, env in _ENV_NAMES.items():
         add(key, env, _spec_parse(key, _by_type(_field_default(key))), _default_of(key))
@@ -868,7 +857,7 @@ SEARCH_ENV_NAMES = frozenset({
 })
 
 SETTING_DEFS: dict[str, SettingDef] = _build_setting_defs()
-SETTING_KEYS: tuple[str, ...] = tuple(dict.fromkeys([*SETTING_DEFS, *CONFIG_SPECS]))     # CONFIG_SPECS 的 theme 只有設定檔
+SETTING_KEYS: tuple[str, ...] = tuple(dict.fromkeys([*SETTING_DEFS, *CONFIG_SPECS]))
 SETTING_ENV_NAMES = frozenset(d.env for d in SETTING_DEFS.values()) | {"AGENT_TRACE"} | SEARCH_ENV_NAMES
 
 

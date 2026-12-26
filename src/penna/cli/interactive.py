@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Sequence
 from typing import TYPE_CHECKING, Any, Protocol, TypeVar
 
 from rich.console import Console
@@ -67,7 +67,7 @@ from penna.utils.shell import current_shell
 if TYPE_CHECKING:
     from penna.cli.bootstrap import BootstrapState
     from penna.cli.commands.registry import Result
-    from penna.cli.input_layer import InputRouter
+    from penna.cli.input_layer import InputRouter, QueueItem
     from penna.cli.lifecycle import RequestInterrupter
     from penna.cli.render import Renderer
     from penna.cli.screen.fullscreen import FullScreen
@@ -81,6 +81,7 @@ if TYPE_CHECKING:
     from penna.task.store import Task, TaskStore
     from penna.tools.bash import Job
     from penna.trace.recorder import Trace
+    from penna.utils.attachments import PromptInput, UserAttachment
 
 
 _T = TypeVar("_T")
@@ -123,6 +124,7 @@ async def run_once(
     can_use_tool: CanUseTool | None,
     *,
     output_schema: OutputSchema | None = None,
+    attachments: Sequence[UserAttachment] = (),
 ) -> ev.Done | None:
     from penna.runtime.core.loop import query
 
@@ -131,7 +133,13 @@ async def run_once(
         return None
     done = None
     renderer.begin_request()
-    gen = query(prompt, agent, can_use_tool=can_use_tool, output_schema=output_schema)
+    gen = query(
+        prompt,
+        agent,
+        can_use_tool=can_use_tool,
+        output_schema=output_schema,
+        attachments=attachments,
+    )
     try:
         async for e in gen:
             renderer.handle(e)
@@ -678,11 +686,12 @@ async def run_prompt_turn(
     interrupter: RequestInterrupter,
     can_use_tool: CanUseTool | None,
     probe_task: asyncio.Task[Any] | None = None,
+    attachments: Sequence[UserAttachment] = (),
 ) -> bool:
     if agent.lead_model is None and not agent.services.model_pool.is_configured:
         console.print(Text(NO_MODEL_HINT, style="yellow"), soft_wrap=True)
         return False
-    if text.strip():
+    if text.strip() or attachments:
         agent.services.agent_registry.clear_failed_system_activities()
         if screen is not None:
             screen.invalidate_status()
@@ -691,7 +700,7 @@ async def run_prompt_turn(
         if probe_task is not None and not probe_task.done():
             await asyncio.shield(probe_task)
         await app.drain_background_tasks()
-        return await run_once(text, agent, renderer, can_use_tool)
+        return await run_once(text, agent, renderer, can_use_tool, attachments=attachments)
 
     task = await run_interruptible_work(_turn(), interrupter=interrupter, router=router, screen=screen)
     interrupted = task.cancelled()
@@ -746,7 +755,7 @@ async def run_slash_command(
     warn_trace_failure(agent.scope.session, console)
     if res.exit:
         return True, False
-    if res.run_prompt:
+    if res.run_prompt or res.attachments:
         return False, await run_prompt_turn(
             res.run_prompt,
             app=app,
@@ -758,6 +767,7 @@ async def run_slash_command(
             interrupter=interrupter,
             can_use_tool=can_use_tool,
             probe_task=probe_task,
+            attachments=res.attachments,
         )
     return False, False
 
@@ -808,7 +818,7 @@ def expand_line_skills(line: str, *, console: Console, agent: Agent) -> str:
     return expanded or line
 
 
-def next_held_provider(router: InputRouter) -> Callable[[], str | None]:
+def next_held_provider(router: InputRouter) -> Callable[[], QueueItem | None]:
     take_next_held = getattr(router, "take_next_held", None)
     if callable(take_next_held):
         return take_next_held
@@ -830,6 +840,31 @@ async def drain_held_commands(
 ) -> bool:
     next_held = next_held_provider(router)
     while (held := next_held()) is not None:
+        if not isinstance(held, str):
+            consumed = router.show_consumed(held)
+            if isinstance(consumed, str):
+                prompt_text = consumed
+                prompt_attachments: tuple[UserAttachment, ...] = ()
+            else:
+                prompt_text = consumed.text.strip()
+                prompt_attachments = consumed.attachments
+            if prompt_text:
+                prompt_text = expand_line_skills(prompt_text, console=console, agent=agent)
+            if await run_prompt_turn(
+                prompt_text,
+                app=app,
+                console=console,
+                agent=agent,
+                renderer=renderer,
+                router=router,
+                screen=screen,
+                interrupter=interrupter,
+                can_use_tool=can_use_tool,
+                probe_task=probe_task,
+                attachments=prompt_attachments,
+            ):
+                return False
+            continue
         if screen is None:
             shown_held = redact(held) if held.startswith("!") else mask_command_secrets(held)
             console.print(Text(f"· 執行你剛才排的指令 {shown_held}", style="dim"))
@@ -906,13 +941,49 @@ async def run_interactive_loop(
             console.print("\n[bold]>[/bold] ", end="")
         try:
             if screen is None and router.is_interactive_tty:  # the thread that reads this prompt cannot be cancelled
-                line: str | None = await router.next_prompt()
+                incoming: str | PromptInput | None = await router.next_prompt()
             else:
-                line = await wake.next_line(router.next_prompt)
+                incoming = await wake.next_line(router.next_prompt)
         except EOFError:
             break
-        woken = line is None  # notices for the lead arrived while idle: run a turn whose message is just them
-        line = (line or "").strip()
+        woken = incoming is None  # notices for the lead arrived while idle: run a turn whose message is just them
+        if incoming is not None and not isinstance(incoming, str):
+            text = incoming.text.strip()
+            attachments = incoming.attachments
+            if not text and not attachments:
+                continue
+            if interactive_tty and mark_tasks_turn_boundary is not None:
+                mark_tasks_turn_boundary()
+            if text:
+                text = expand_line_skills(text, console=console, agent=agent)
+            if await run_prompt_turn(
+                text,
+                app=app,
+                console=console,
+                agent=agent,
+                renderer=renderer,
+                router=router,
+                screen=screen,
+                interrupter=interrupter,
+                can_use_tool=can_use_tool,
+                probe_task=probe_task,
+                attachments=attachments,
+            ):
+                continue
+            if await drain_held_commands(
+                app=app,
+                console=console,
+                agent=agent,
+                renderer=renderer,
+                router=router,
+                screen=screen,
+                interrupter=interrupter,
+                can_use_tool=can_use_tool,
+                probe_task=probe_task,
+            ):
+                break
+            continue
+        line = (incoming or "").strip()
         if not line and not woken:
             continue
         if interactive_tty and not woken and mark_tasks_turn_boundary is not None:

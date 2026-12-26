@@ -163,6 +163,23 @@ def model_subcommand_matches(text: str) -> list[tuple[str, str]] | None:
     return [(name, desc) for name, desc in MODEL_SUBCOMMANDS if name.startswith(low)]
 
 
+def attach_path_partial(text: str) -> str | None:
+    """Return the first-argument path prefix for '/attach <path>', or None outside that position."""
+    head, sep, rest = text.partition(" ")
+    if head.lower() != "/attach" or not sep:
+        return None
+    stripped = rest.lstrip(" ")
+    if stripped.startswith(('"', "'")):
+        quote = stripped[0]
+        inner = stripped[1:]
+        if quote in inner:
+            return None
+        return inner
+    if any(ch.isspace() for ch in stripped):
+        return None
+    return stripped
+
+
 DEFAULT_ALIASES: dict[str, str] = {
     "/quit": "/exit",
     "/q": "/exit",
@@ -198,9 +215,10 @@ def make_completer(commands: SlashCommands, workdir: Path,
 
     class ReplCompleter(Completer):
         async def get_completions_async(self, document, complete_event):
-            """要重新掃描專案的 @ 查詢才放到背景執行緒（大型專案第一次掃描不卡住打字）；
+            """要重新掃描專案的 @ 或 /attach 查詢才放到背景執行緒（大型專案第一次掃描不卡住打字）；
             其餘照常同步算完：背景執行時補全狀態會先空著，↑ 這類按鍵會被那個空狀態攔走。"""
-            if last_word(document.text_before_cursor).startswith("@"):
+            text = document.text_before_cursor
+            if last_word(text).startswith("@") or attach_path_partial(text) is not None:
                 if at_disabled():
                     return
                 if not scan_is_cached(workdir):
@@ -221,6 +239,21 @@ def make_completer(commands: SlashCommands, workdir: Path,
                 for rel, is_dir in at_path_candidates(workdir, word[1:], denied):
                     yield Completion("@" + rel, start_position=-len(word),
                                      display_meta="目錄" if is_dir else "")
+                return
+            attach_partial = attach_path_partial(text)
+            if attach_partial is not None:
+                if at_disabled():
+                    return
+                denied = read_denied() if read_denied is not None else None
+                quoted = text.partition(" ")[2].lstrip(" ").startswith(('"', "'"))
+                for rel, is_dir in at_path_candidates(workdir, attach_partial, denied):
+                    inserted = f'"{rel}"' if (" " in rel and not quoted and not is_dir) else rel
+                    yield Completion(
+                        inserted,
+                        start_position=-len(attach_partial),
+                        display=rel,
+                        display_meta="目錄" if is_dir else "",
+                    )
                 return
             subs = model_subcommand_matches(text)
             if subs is not None:

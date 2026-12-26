@@ -136,9 +136,7 @@ export const FolderPickerModal: React.FC<FolderPickerModalProps> = ({
         <div className="card-head" style={{ marginBottom: 12 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 9 }}>
             <FolderOpen size={18} color="var(--accent)" />
-            <h3 className="card-title" style={{ fontSize: 15 }}>
-              開啟專案資料夾
-            </h3>
+            <h3 className="modal-title">開啟專案資料夾</h3>
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <button
@@ -232,7 +230,7 @@ export const FolderPickerModal: React.FC<FolderPickerModalProps> = ({
                 key={qa.path || "roots"}
                 type="button"
                 className={`tree-row${data?.current === qa.path ? " selected" : ""}`}
-                style={{ border: "none", background: "transparent", width: "100%", textAlign: "left" }}
+                style={{ border: "none", width: "100%", textAlign: "left" }}
                 onClick={() => void loadDir(qa.path)}
                 title={qa.path}
               >

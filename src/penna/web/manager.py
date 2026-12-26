@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
+import html
 import json
+import re
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
+from urllib.parse import quote
 
 import httpx
 
@@ -77,15 +81,32 @@ from penna.tools import default_tools
 from penna.tools.bash import JobManager
 from penna.tools.plan_mode import PlanExitDecision, PlanExitRequest
 from penna.utils import events as ev
+from penna.utils.attachments import (
+    MAX_ATTACHMENTS_PER_MESSAGE,
+    AttachmentError,
+    ImageAttachment,
+    SessionAttachmentStore,
+    StoredAttachment,
+    UserAttachment,
+    load_file_attachment,
+    sniff_image_file,
+)
 from penna.utils.gitroot import project_trust_root
 from penna.web.approvals import ApprovalBroker
 from penna.web.hub import WsHub
 from penna.web.projects import ProjectEntry, ProjectRegistry, scan_session_summaries
+from penna.web.security import (
+    PathContainmentError,
+    contain_path,
+    is_sensitive_preview_path,
+)
 
 __all__ = [
     "MAX_LIVE_PAYLOAD_CHARS",
+    "RASTER_IMAGE_MEDIA_TYPES",
     "ManagedSession",
     "SessionManager",
+    "attachment_url",
     "cap_payload_text",
     "project_messages_for_web",
 ]
@@ -93,6 +114,142 @@ __all__ = [
 MAX_LIVE_PAYLOAD_CHARS = 48_000
 IDLE_EVICT_SECONDS = 30 * 60.0
 _SUPPORTED_MODES: frozenset[str] = frozenset({"default", "acceptEdits", "auto", "plan"})
+RASTER_IMAGE_MEDIA_TYPES: frozenset[str] = frozenset(
+    {"image/png", "image/jpeg", "image/webp", "image/gif", "image/bmp"}
+)
+_ATTACHED_FILE_RE = re.compile(
+    r"<attached-file\s+([^>]+)>(.*?)</attached-file>",
+    re.DOTALL,
+)
+_XML_ATTR_RE = re.compile(r'([a-zA-Z_][a-zA-Z0-9_-]*)="([^"]*)"')
+_IMAGE_SUMMARY_LINE_RE = re.compile(r"^\[Image:\s[^\n]+\]\s*$", re.MULTILINE)
+
+
+def attachment_url(project_id: str, session_id: str, attachment_id: str) -> str:
+    """Build the loopback REST URL serving a stored session attachment."""
+    return (
+        f"/api/projects/{quote(project_id, safe='')}"
+        f"/sessions/{quote(session_id, safe='')}"
+        f"/attachments/{quote(attachment_id, safe='')}"
+    )
+
+
+def _serialize_stored_attachment(
+    record: StoredAttachment,
+    *,
+    project_id: str,
+    session_id: str,
+    workspace_path: str = "",
+) -> dict[str, object]:
+    payload: dict[str, object] = {
+        "id": record.id,
+        "kind": "image" if record.kind == "image" else "file",
+        "name": record.name,
+        "mediaType": record.media_type,
+        "byteSize": record.byte_size,
+        "url": attachment_url(project_id, session_id, record.id),
+    }
+    if record.width is not None:
+        payload["width"] = record.width
+    if record.height is not None:
+        payload["height"] = record.height
+    if workspace_path:
+        payload["workspacePath"] = workspace_path
+        payload["path"] = workspace_path
+    return payload
+
+
+def _serialize_user_attachment_meta(
+    att: UserAttachment,
+    *,
+    project_id: str,
+    session_id: str,
+    workspace_path: str = "",
+    url_override: str = "",
+) -> dict[str, object]:
+    if isinstance(att, ImageAttachment):
+        resolved_url = url_override or (
+            attachment_url(project_id, session_id, att.attachment_id)
+            if att.attachment_id and project_id and session_id
+            else ""
+        )
+        payload: dict[str, object] = {
+            "id": att.attachment_id or f"img-{hashlib.sha256(att.display_name().encode('utf-8')).hexdigest()[:12]}",
+            "kind": "image",
+            "name": att.display_name(),
+            "mediaType": att.media_type,
+            "byteSize": att.byte_size,
+        }
+        if att.width is not None:
+            payload["width"] = att.width
+        if att.height is not None:
+            payload["height"] = att.height
+        if resolved_url:
+            payload["url"] = resolved_url
+        if workspace_path:
+            payload["workspacePath"] = workspace_path
+            payload["path"] = workspace_path
+        return payload
+
+    resolved_url = url_override or (
+        attachment_url(project_id, session_id, att.attachment_id)
+        if att.attachment_id and project_id and session_id
+        else ""
+    )
+    file_payload: dict[str, object] = {
+        "id": att.attachment_id or f"file-{hashlib.sha256((workspace_path or att.path or att.name).encode('utf-8')).hexdigest()[:12]}",
+        "kind": "file",
+        "name": att.name,
+        "mediaType": att.media_type,
+        "byteSize": att.byte_size,
+    }
+    if resolved_url:
+        file_payload["url"] = resolved_url
+    if workspace_path:
+        file_payload["workspacePath"] = workspace_path
+        file_payload["path"] = workspace_path
+    elif att.path:
+        file_payload["path"] = att.path
+    return file_payload
+
+
+def _parse_attached_file_blocks(text: str) -> tuple[str, list[dict[str, object]]]:
+    chips: list[dict[str, object]] = []
+
+    def _replace(match: re.Match[str]) -> str:
+        raw_attrs = match.group(1)
+        attrs = {k: html.unescape(v) for k, v in _XML_ATTR_RE.findall(raw_attrs)}
+        name = attrs.get("name") or "file"
+        path = attrs.get("path") or ""
+        media_type = attrs.get("media_type") or "application/octet-stream"
+        raw_bytes = attrs.get("bytes") or "0"
+        try:
+            byte_size = max(0, int(raw_bytes))
+        except ValueError:
+            byte_size = 0
+        chip_id = f"file-{len(chips)}-{hashlib.sha256(f'{name}:{path}:{byte_size}'.encode('utf-8')).hexdigest()[:10]}"
+        chip: dict[str, object] = {
+            "id": chip_id,
+            "kind": "file",
+            "name": name,
+            "mediaType": media_type,
+            "byteSize": byte_size,
+        }
+        if path:
+            chip["path"] = path
+        if attrs.get("mode") == "workspace_ref" and path:
+            chip["workspacePath"] = path
+        chips.append(chip)
+        return ""
+
+    cleaned = _ATTACHED_FILE_RE.sub(_replace, text)
+    if chips:
+        cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    return cleaned, chips
+
+
+def _strip_image_summaries(text: str) -> str:
+    return re.sub(r"\n{3,}", "\n\n", _IMAGE_SUMMARY_LINE_RE.sub("", text)).strip()
 
 
 def cap_payload_text(text: str, limit: int = MAX_LIVE_PAYLOAD_CHARS) -> tuple[str, bool]:
@@ -157,10 +314,93 @@ def _serialize_tool_calls(raw: object) -> list[dict[str, object]]:
     return out
 
 
+def _project_user_content_and_store_images(
+    session_id: str,
+    content: object,
+    *,
+    project_id: str = "",
+    attachment_store: SessionAttachmentStore | None = None,
+) -> tuple[str, list[dict[str, object]]]:
+    attachments: list[dict[str, object]] = []
+    has_image = False
+
+    if isinstance(content, str):
+        raw_text = content
+    elif isinstance(content, list):
+        text_parts: list[str] = []
+        image_idx = 0
+        for item in content:
+            if not isinstance(item, dict):
+                continue
+            item_type = item.get("type")
+            if item_type == "text":
+                raw = item.get("text")
+                if isinstance(raw, str):
+                    text_parts.append(raw)
+            elif item_type == "image_url":
+                has_image = True
+                image_idx += 1
+                img_obj = item.get("image_url")
+                raw_url = img_obj.get("url") if isinstance(img_obj, dict) else None
+                if isinstance(raw_url, str) and raw_url.startswith("data:image/"):
+                    stored = (
+                        attachment_store.ensure_data_url_stored(
+                            session_id,
+                            raw_url,
+                            name=f"image-{image_idx}",
+                        )
+                        if attachment_store is not None and project_id and session_id
+                        else None
+                    )
+                    if stored is not None:
+                        attachments.append(
+                            _serialize_stored_attachment(
+                                stored,
+                                project_id=project_id,
+                                session_id=session_id,
+                            )
+                        )
+                    else:
+                        head = raw_url.split(";", 1)[0]
+                        media_type = head.removeprefix("data:") or "image/png"
+                        attachments.append(
+                            {
+                                "id": f"img-{image_idx}-{hashlib.sha256(raw_url[:128].encode('utf-8')).hexdigest()[:10]}",
+                                "kind": "image",
+                                "name": f"image-{image_idx}",
+                                "mediaType": media_type,
+                                "byteSize": 0,
+                            }
+                        )
+                elif isinstance(raw_url, str) and raw_url and not raw_url.startswith("data:"):
+                    attachments.append(
+                        {
+                            "id": f"img-{image_idx}-{hashlib.sha256(raw_url.encode('utf-8')).hexdigest()[:10]}",
+                            "kind": "image",
+                            "name": f"image-{image_idx}",
+                            "mediaType": "image/*",
+                            "byteSize": 0,
+                            "url": raw_url,
+                        }
+                    )
+        raw_text = "\n".join(text_parts)
+    else:
+        return "", []
+
+    cleaned_text, file_chips = _parse_attached_file_blocks(raw_text)
+    if has_image:
+        cleaned_text = _strip_image_summaries(cleaned_text)
+    attachments.extend(file_chips)
+    return cleaned_text, attachments
+
+
 def project_messages_for_web(
     session_id: str,
     messages: Sequence[Mapping[str, object]],
     optimistic_map: Mapping[int, str] | None = None,
+    *,
+    project_id: str = "",
+    attachment_store: SessionAttachmentStore | None = None,
 ) -> list[dict[str, object]]:
     """Project Session WAL messages into stable Web UI records with slotId and bounded payloads."""
     projected: list[dict[str, object]] = []
@@ -168,7 +408,16 @@ def project_messages_for_web(
         role = str(msg.get("role") or "")
         if role == "system":
             continue
-        raw_text = _extract_text_content(msg.get("content"))
+        attachments: list[dict[str, object]] = []
+        if role == "user":
+            raw_text, attachments = _project_user_content_and_store_images(
+                session_id,
+                msg.get("content"),
+                project_id=project_id,
+                attachment_store=attachment_store,
+            )
+        else:
+            raw_text = _extract_text_content(msg.get("content"))
         text, truncated = cap_payload_text(raw_text)
         item: dict[str, object] = {
             "slotId": f"{session_id}:{idx}",
@@ -178,6 +427,8 @@ def project_messages_for_web(
             "truncated": truncated,
             "fullLength": len(raw_text),
         }
+        if attachments:
+            item["attachments"] = attachments
         if optimistic_map and idx in optimistic_map:
             item["optimisticId"] = optimistic_map[idx]
         reasoning = msg.get("reasoning_content")
@@ -361,12 +612,19 @@ class SessionManager:
         approvals: ApprovalBroker,
         registry: ProjectRegistry | None = None,
         config_dir: Path | None = None,
+        attachments_dir: Path | None = None,
         model_pool_override: ModelPool | None = None,
     ) -> None:
         self.initial_workdir = initial_workdir.resolve()
         self.hub = hub
         self.approvals = approvals
         self._config_dir = config_dir
+        resolved_attachments_dir = (
+            attachments_dir
+            if attachments_dir is not None
+            else (config_dir / "attachments" if config_dir is not None else None)
+        )
+        self.attachments = SessionAttachmentStore(base_dir=resolved_attachments_dir)
         self.registry = registry if registry is not None else ProjectRegistry(self.initial_workdir, config_dir=config_dir)
         self._sessions: dict[tuple[str, str], ManagedSession] = {}
         self._session_trusted: set[str] = set()
@@ -862,6 +1120,30 @@ class SessionManager:
             )
         return existed
 
+    def upload_attachment(
+        self,
+        project_id: str,
+        session_id: str,
+        data: bytes,
+        *,
+        name: str,
+        media_type: str = "",
+    ) -> dict[str, object]:
+        """Validate and persist a session-scoped uploaded attachment, returning lightweight WebAttachment metadata."""
+        self.get_or_load_session(project_id, session_id)
+        record = self.attachments.save_bytes(session_id, data, name=name, media_type=media_type)
+        return _serialize_stored_attachment(record, project_id=project_id, session_id=session_id)
+
+    def read_attachment(
+        self,
+        project_id: str,
+        session_id: str,
+        attachment_id: str,
+    ) -> tuple[StoredAttachment, bytes]:
+        """Load persisted metadata and raw bytes for a session attachment."""
+        self._require_project(project_id)
+        return self.attachments.load_bytes(session_id, attachment_id)
+
     def session_detail_payload(self, project_id: str, session_id: str) -> dict[str, object]:
         managed = self.get_or_load_session(project_id, session_id)
         session = managed.agent.scope.session
@@ -876,7 +1158,13 @@ class SessionManager:
             "mode": managed.agent.config.mode,
             "modelNode": managed.model_node,
             "availableModels": pool.node_names() if pool is not None else [],
-            "messages": project_messages_for_web(session_id, session.messages, managed.optimistic_indices),
+            "messages": project_messages_for_web(
+                session_id,
+                session.messages,
+                managed.optimistic_indices,
+                project_id=project_id,
+                attachment_store=self.attachments,
+            ),
             "pendingApprovals": self.approvals.list_approvals(session_id),
             "pendingQuestions": self.approvals.list_questions(session_id),
             "subagents": rows,
@@ -942,6 +1230,84 @@ class SessionManager:
             "subagentsBySession": subagents_by_session,
         }
 
+    def _resolve_turn_attachments(
+        self,
+        project_id: str,
+        session_id: str,
+        project_root: Path,
+        attachment_ids: Sequence[str],
+        workspace_paths: Sequence[str],
+    ) -> tuple[tuple[UserAttachment, ...], list[dict[str, object]]]:
+        total = len(attachment_ids) + len(workspace_paths)
+        if total > MAX_ATTACHMENTS_PER_MESSAGE:
+            raise AttachmentError(
+                "too_many",
+                f"Too many attachments ({total}); maximum is {MAX_ATTACHMENTS_PER_MESSAGE} per message.",
+            )
+        resolved_items: list[UserAttachment] = []
+        meta_items: list[dict[str, object]] = []
+
+        for raw_id in attachment_ids:
+            att_id = raw_id.strip()
+            if not att_id:
+                continue
+            att = self.attachments.to_user_attachment(session_id, att_id)
+            resolved_items.append(att)
+            meta_items.append(
+                _serialize_user_attachment_meta(
+                    att,
+                    project_id=project_id,
+                    session_id=session_id,
+                )
+            )
+
+        for raw_rel in workspace_paths:
+            rel = raw_rel.strip()
+            if not rel:
+                continue
+            try:
+                target = contain_path(project_root, rel, mode="follow_all", allow_root=False)
+            except PathContainmentError as exc:
+                raise PermissionError(str(exc)) from exc
+            if is_sensitive_preview_path(project_root, target):
+                raise PermissionError(f"Attaching hidden or sensitive workspace file is forbidden: {rel!r}")
+            if not target.is_file():
+                raise FileNotFoundError(f"Workspace file not found: {rel!r}")
+            rel_posix = target.relative_to(project_root).as_posix()
+            is_image = sniff_image_file(target) is not None
+            att = load_file_attachment(target, workspace_ref_only=not is_image)
+            url_override = ""
+            if isinstance(att, ImageAttachment):
+                stored = self.attachments.save_bytes(
+                    session_id,
+                    target.read_bytes(),
+                    name=target.name,
+                    media_type=att.media_type,
+                )
+                url_override = attachment_url(project_id, session_id, stored.id)
+                att = ImageAttachment(
+                    media_type=att.media_type,
+                    data_b64=att.data_b64,
+                    path=rel_posix,
+                    byte_size=att.byte_size,
+                    width=att.width,
+                    height=att.height,
+                    attachment_id=stored.id,
+                    name=target.name,
+                )
+            resolved_items.append(att)
+            meta_items.append(
+                _serialize_user_attachment_meta(
+                    att,
+                    project_id=project_id,
+                    session_id=session_id,
+                    workspace_path=rel_posix,
+                    url_override=url_override,
+                )
+            )
+
+        return tuple(resolved_items), meta_items
+
     def start_turn(
         self,
         project_id: str,
@@ -951,11 +1317,13 @@ class SessionManager:
         optimistic_id: str = "",
         mode: str | None = None,
         model_node: str | None = None,
+        attachment_ids: Sequence[str] = (),
+        workspace_paths: Sequence[str] = (),
     ) -> dict[str, object]:
         """Atomically start a turn, echoing optimisticId and broadcasting running state + model."""
         prompt = text.strip()
-        if not prompt:
-            raise ValueError("Message text must not be empty.")
+        if not prompt and not attachment_ids and not workspace_paths:
+            raise ValueError("Message text or at least one attachment is required.")
         managed = self.get_or_load_session(project_id, session_id)
         if optimistic_id and optimistic_id in managed.seen_optimistic_ids:
             return {
@@ -967,6 +1335,17 @@ class SessionManager:
             }
         if managed.running:
             raise RuntimeError("Session is already generating; wait for completion or stop it first.")
+
+        project_root = Path(self._require_project(project_id).path).resolve()
+        resolved_attachments, attachment_metas = self._resolve_turn_attachments(
+            project_id,
+            session_id,
+            project_root,
+            attachment_ids,
+            workspace_paths,
+        )
+        if not prompt and not resolved_attachments:
+            raise ValueError("Message text or at least one valid attachment is required.")
 
         if mode is not None or model_node is not None:
             self.update_session_settings(project_id, session_id, mode=mode, model_node=model_node)
@@ -987,21 +1366,35 @@ class SessionManager:
         managed.cancel_event = asyncio.Event()
         managed.touch()
 
-        self.hub.broadcast(
-            "session_running",
-            {
-                "projectId": project_id,
-                "sessionId": session_id,
-                "running": True,
-                "reason": "turn_start",
-                "modelNode": managed.model_node,
-                "mode": managed.agent.config.mode,
-                "optimisticId": optimistic_id,
-                "serverTime": time.time(),
-            },
-            droppable=False,
+        start_payload: dict[str, object] = {
+            "projectId": project_id,
+            "sessionId": session_id,
+            "running": True,
+            "reason": "turn_start",
+            "modelNode": managed.model_node,
+            "mode": managed.agent.config.mode,
+            "optimisticId": optimistic_id,
+            "serverTime": time.time(),
+        }
+        if attachment_metas:
+            start_payload["attachments"] = attachment_metas
+        self.hub.broadcast("session_running", start_payload, droppable=False)
+        if optimistic_id or attachment_metas:
+            self.hub.broadcast(
+                "user_message",
+                {
+                    "projectId": project_id,
+                    "sessionId": session_id,
+                    "optimisticId": optimistic_id,
+                    "content": prompt,
+                    "attachments": attachment_metas,
+                    "serverTime": time.time(),
+                },
+                droppable=False,
+            )
+        managed.active_task = asyncio.create_task(
+            self._run_turn(managed, prompt, optimistic_id, resolved_attachments)
         )
-        managed.active_task = asyncio.create_task(self._run_turn(managed, prompt, optimistic_id))
         return {
             "accepted": True,
             "duplicate": False,
@@ -1010,6 +1403,7 @@ class SessionManager:
             "modelNode": managed.model_node,
             "mode": managed.agent.config.mode,
             "running": True,
+            "attachments": attachment_metas,
         }
 
     async def stop_session(self, project_id: str, session_id: str) -> bool:
@@ -1049,7 +1443,13 @@ class SessionManager:
             )
         return was_running
 
-    async def _run_turn(self, managed: ManagedSession, prompt: str, optimistic_id: str) -> None:
+    async def _run_turn(
+        self,
+        managed: ManagedSession,
+        prompt: str,
+        optimistic_id: str,
+        attachments: Sequence[UserAttachment] = (),
+    ) -> None:
         pid = managed.project_id
         sid = managed.session_id
         agent = managed.agent
@@ -1073,6 +1473,7 @@ class SessionManager:
                 prompt,
                 agent=agent,
                 can_use_tool=_can_use_tool,
+                attachments=attachments,
             ):
                 managed.touch()
                 self._broadcast_runtime_event(managed, event)
@@ -1112,7 +1513,13 @@ class SessionManager:
                     "modelNode": managed.model_node,
                     "mode": agent.config.mode,
                     "optimisticId": optimistic_id,
-                    "messages": project_messages_for_web(sid, agent.scope.session.messages, managed.optimistic_indices),
+                    "messages": project_messages_for_web(
+                        sid,
+                        agent.scope.session.messages,
+                        managed.optimistic_indices,
+                        project_id=pid,
+                        attachment_store=self.attachments,
+                    ),
                     "serverTime": time.time(),
                 },
                 droppable=False,
@@ -1291,7 +1698,13 @@ class SessionManager:
             managed.optimistic_indices = {k: v for k, v in managed.optimistic_indices.items() if k < len(session.messages)}
 
         managed.touch()
-        messages = project_messages_for_web(session_id, session.messages, managed.optimistic_indices)
+        messages = project_messages_for_web(
+            session_id,
+            session.messages,
+            managed.optimistic_indices,
+            project_id=project_id,
+            attachment_store=self.attachments,
+        )
         self.hub.broadcast(
             "session_rewound",
             {

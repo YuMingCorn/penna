@@ -109,6 +109,18 @@ export const ModelsSettingsPanel: React.FC<ModelsSettingsPanelProps> = ({
     void load();
   }, [load]);
 
+  useEffect(() => {
+    if (!showForm) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setShowForm(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [showForm]);
+
   const openEditNode = (node: ModelNodeInfo) => {
     setForm({
       oldName: node.name,
@@ -266,15 +278,17 @@ export const ModelsSettingsPanel: React.FC<ModelsSettingsPanelProps> = ({
     <div className="main-pane">
       <div className="topbar">
         <div className="topbar-left">
-          <Settings2 size={16} color="var(--accent)" />
-          <strong>模型池、層級設定與系統常數</strong>
+          <span className="topbar-title">
+            <Settings2 size={15} color="var(--accent)" />
+            設定與模型
+          </span>
           <div className="subtabs">
             <button
               type="button"
               className={`subtab${subTab === "models" ? " active" : ""}`}
               onClick={() => setSubTab("models")}
             >
-              <Cpu size={13} /> 模型節點與路由
+              <Cpu size={13} /> 模型與路由
             </button>
             <button
               type="button"
@@ -293,15 +307,16 @@ export const ModelsSettingsPanel: React.FC<ModelsSettingsPanelProps> = ({
           </div>
         </div>
         <div className="topbar-right">
-          <label style={{ fontSize: 12, color: "var(--text-muted)" }}>寫入範圍：</label>
+          <span style={{ fontSize: 12, color: "var(--text-muted)" }}>層級</span>
           <select
             className="select"
             value={scope}
+            title="設定寫入範圍：User (~/.penna/settings.json)、Project (.penna/settings.json)、Local (.penna/settings.local.json)"
             onChange={(e) => setScope(e.target.value as Scope)}
           >
-            <option value="user">User（~/.penna/settings.json）</option>
-            <option value="project">Project（.penna/settings.json）</option>
-            <option value="local">Local（.penna/settings.local.json）</option>
+            <option value="user">User（全域）</option>
+            <option value="project">Project（專案）</option>
+            <option value="local">Local（本機）</option>
           </select>
           <button type="button" className="btn" onClick={() => void load()} disabled={loading}>
             <RefreshCw size={13} /> 重新載入
@@ -353,16 +368,12 @@ export const ModelsSettingsPanel: React.FC<ModelsSettingsPanelProps> = ({
                   尚未設定任何模型節點，請點擊「新增節點」新增本機或雲端端點。
                 </div>
               ) : (
-                <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                <div className="flat-list">
                   {data.nodes.map((node) => (
-                    <div
-                      key={node.name}
-                      className="card"
-                      style={{ marginBottom: 0, background: "var(--bg-subtle)" }}
-                    >
-                      <div className="card-head">
+                    <div key={node.name} className="flat-row">
+                      <div className="card-head" style={{ marginBottom: 4 }}>
                         <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                          <strong>{node.name}</strong>
+                          <strong style={{ fontSize: 13.5 }}>{node.name}</strong>
                           <span className="badge badge-info">{node.provider}</span>
                           <span className="badge badge-muted">{node.scope}</span>
                           {node.usable ? (
@@ -379,7 +390,7 @@ export const ModelsSettingsPanel: React.FC<ModelsSettingsPanelProps> = ({
                             disabled={probing !== null}
                             onClick={() => void handleProbe(node.name)}
                           >
-                            <Activity size={12} /> {probing === node.name ? "探測中..." : "Probe"}
+                            <Activity size={12} /> {probing === node.name ? "探測中..." : "探測"}
                           </button>
                           <button type="button" className="btn" onClick={() => openEditNode(node)}>
                             編輯
@@ -388,6 +399,7 @@ export const ModelsSettingsPanel: React.FC<ModelsSettingsPanelProps> = ({
                             type="button"
                             className="btn btn-danger"
                             onClick={() => void handleDeleteNode(node)}
+                            title="刪除節點"
                           >
                             <Trash2 size={12} />
                           </button>
@@ -456,7 +468,7 @@ export const ModelsSettingsPanel: React.FC<ModelsSettingsPanelProps> = ({
             <div style={{ marginBottom: 12 }}>
               <input
                 className="input"
-                style={{ width: 320 }}
+                style={{ width: "100%", maxWidth: 340 }}
                 value={filterText}
                 onChange={(e) => setFilterText(e.target.value)}
                 placeholder="搜尋設定鍵名或說明..."
@@ -583,7 +595,7 @@ export const ModelsSettingsPanel: React.FC<ModelsSettingsPanelProps> = ({
             <div style={{ marginBottom: 12 }}>
               <input
                 className="input"
-                style={{ width: 320 }}
+                style={{ width: "100%", maxWidth: 340 }}
                 value={filterText}
                 onChange={(e) => setFilterText(e.target.value)}
                 placeholder="搜尋常數名稱或說明..."
@@ -668,10 +680,17 @@ export const ModelsSettingsPanel: React.FC<ModelsSettingsPanelProps> = ({
 
       {showForm && (
         <div className="modal-backdrop" onClick={() => setShowForm(false)}>
-          <div className="modal-card" style={{ width: 620 }} onClick={(e) => e.stopPropagation()}>
+          <div
+            className="modal-card"
+            style={{ width: 620 }}
+            onClick={(e) => e.stopPropagation()}
+            role="dialog"
+            aria-modal="true"
+            aria-label={form.oldName ? `編輯節點：${form.oldName}` : "新增模型節點"}
+          >
             <div className="card-head">
-              <h3 className="card-title">{form.oldName ? `編輯節點：${form.oldName}` : "新增模型節點"}</h3>
-              <button type="button" className="btn-icon" onClick={() => setShowForm(false)}>
+              <h3 className="modal-title">{form.oldName ? `編輯節點：${form.oldName}` : "新增模型節點"}</h3>
+              <button type="button" className="btn-icon" onClick={() => setShowForm(false)} title="關閉 (Esc)">
                 <X size={16} />
               </button>
             </div>

@@ -5,24 +5,69 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import shutil
 import string
 import subprocess
 import sys
 from pathlib import Path
+from urllib.parse import unquote
 
 from starlette.requests import Request
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from penna import __version__
 from penna.config.primitives import user_config_dir
+from penna.utils.attachments import (
+    MAX_ATTACHMENT_FILE_BYTES,
+    SNIFF_BYTES,
+    AttachmentError,
+    sniff_image_type,
+)
 from penna.web.approvals import ApprovalAction
-from penna.web.manager import SessionManager
+from penna.web.manager import RASTER_IMAGE_MEDIA_TYPES, SessionManager
 
 __all__ = ["core_routes"]
 
 _MAX_CHUNK_BYTES = 128 * 1024
+_HEADER_SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def _attachment_error_status(err: AttachmentError) -> int:
+    if err.code == "too_large":
+        return 413
+    if err.code == "not_found":
+        return 404
+    return 400
+
+
+def _sanitize_upload_filename(raw: str) -> str:
+    decoded = unquote(raw).replace("\\", "/").strip()
+    name = Path(decoded).name.strip()
+    if not name or name in (".", ".."):
+        return "upload.bin"
+    return name
+
+
+def _content_disposition_name(name: str) -> str:
+    cleaned = _HEADER_SAFE_NAME_RE.sub("_", name).strip("._")
+    return cleaned or "download"
+
+
+def _parse_str_list(raw: object, *, field: str) -> list[str]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ValueError(f"{field} must be a list of strings.")
+    out: list[str] = []
+    for item in raw:
+        if not isinstance(item, str):
+            raise ValueError(f"{field} must contain only strings.")
+        cleaned = item.strip()
+        if cleaned:
+            out.append(cleaned)
+    return out
 
 
 async def _json_body(request: Request) -> dict[str, object]:
@@ -352,20 +397,115 @@ async def patch_session(request: Request) -> JSONResponse:
     return JSONResponse(payload)
 
 
+async def upload_attachment(request: Request) -> JSONResponse:
+    """Accept raw binary attachment bytes via streaming request body without python-multipart."""
+    mgr = _get_manager(request)
+    pid = str(request.path_params["project_id"])
+    sid = str(request.path_params["session_id"])
+    raw_name = (
+        request.headers.get("x-attachment-filename")
+        or request.query_params.get("filename")
+        or "upload.bin"
+    )
+    safe_name = _sanitize_upload_filename(raw_name)
+    media_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+
+    buf = bytearray()
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        if len(buf) + len(chunk) > MAX_ATTACHMENT_FILE_BYTES:
+            return JSONResponse(
+                {"error": f"Attachment exceeds {MAX_ATTACHMENT_FILE_BYTES:,} byte limit."},
+                status_code=413,
+            )
+        buf.extend(chunk)
+
+    try:
+        meta = mgr.upload_attachment(pid, sid, bytes(buf), name=safe_name, media_type=media_type)
+    except AttachmentError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=_attachment_error_status(exc))
+    except (KeyError, FileNotFoundError) as exc:
+        return JSONResponse({"error": str(exc)}, status_code=404)
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    return JSONResponse(meta, status_code=201)
+
+
+async def get_attachment(request: Request) -> Response:
+    """Serve stored session attachment bytes safely (inline only for verified raster images)."""
+    mgr = _get_manager(request)
+    pid = str(request.path_params["project_id"])
+    sid = str(request.path_params["session_id"])
+    att_id = str(request.path_params["attachment_id"])
+    try:
+        meta, data = mgr.read_attachment(pid, sid, att_id)
+    except AttachmentError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=_attachment_error_status(exc))
+    except KeyError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=404)
+
+    sniffed = sniff_image_type(data[:SNIFF_BYTES])
+    safe_disp_name = _content_disposition_name(meta.name)
+    is_safe_raster = (
+        meta.kind == "image"
+        and sniffed is not None
+        and sniffed in RASTER_IMAGE_MEDIA_TYPES
+        and meta.media_type in RASTER_IMAGE_MEDIA_TYPES
+    )
+    if is_safe_raster and sniffed is not None:
+        resp_media = sniffed
+        disposition = f'inline; filename="{safe_disp_name}"'
+    else:
+        resp_media = "application/octet-stream"
+        disposition = f'attachment; filename="{safe_disp_name}"'
+
+    return Response(
+        content=data,
+        media_type=resp_media,
+        headers={
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "no-store",
+            "Referrer-Policy": "no-referrer",
+            "Content-Disposition": disposition,
+        },
+    )
+
+
 async def send_message(request: Request) -> JSONResponse:
     mgr = _get_manager(request)
     pid = str(request.path_params["project_id"])
     sid = str(request.path_params["session_id"])
     try:
         body = await _json_body(request)
-        text = body.get("text")
-        if not isinstance(text, str) or not text.strip():
-            return JSONResponse({"error": "text is required."}, status_code=400)
+        raw_text = body.get("text", "")
+        if not isinstance(raw_text, str):
+            return JSONResponse({"error": "text must be a string."}, status_code=400)
+        attachment_ids = _parse_str_list(body.get("attachmentIds"), field="attachmentIds")
+        workspace_paths = _parse_str_list(body.get("workspacePaths"), field="workspacePaths")
+        if not raw_text.strip() and not attachment_ids and not workspace_paths:
+            return JSONResponse(
+                {"error": "text or at least one attachment is required."},
+                status_code=400,
+            )
         optimistic_id = str(body.get("optimisticId") or "")
         mode = str(body["mode"]) if isinstance(body.get("mode"), str) else None
         model_node = str(body["modelNode"]) if isinstance(body.get("modelNode"), str) else None
-        res = mgr.start_turn(pid, sid, text=text, optimistic_id=optimistic_id, mode=mode, model_node=model_node)
-    except KeyError as exc:
+        res = mgr.start_turn(
+            pid,
+            sid,
+            text=raw_text,
+            optimistic_id=optimistic_id,
+            mode=mode,
+            model_node=model_node,
+            attachment_ids=attachment_ids,
+            workspace_paths=workspace_paths,
+        )
+    except AttachmentError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=_attachment_error_status(exc))
+    except PermissionError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=403)
+    except (KeyError, FileNotFoundError) as exc:
         return JSONResponse({"error": str(exc)}, status_code=404)
     except ValueError as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)
@@ -480,6 +620,8 @@ def core_routes() -> list[Route]:
         Route("/api/projects/{project_id}/sessions/{session_id}", get_session, methods=["GET"]),
         Route("/api/projects/{project_id}/sessions/{session_id}", patch_session, methods=["PATCH"]),
         Route("/api/projects/{project_id}/sessions/{session_id}", delete_session, methods=["DELETE"]),
+        Route("/api/projects/{project_id}/sessions/{session_id}/attachments", upload_attachment, methods=["POST"]),
+        Route("/api/projects/{project_id}/sessions/{session_id}/attachments/{attachment_id}", get_attachment, methods=["GET"]),
         Route("/api/projects/{project_id}/sessions/{session_id}/messages", send_message, methods=["POST"]),
         Route("/api/projects/{project_id}/sessions/{session_id}/stop", stop_session, methods=["POST"]),
         Route("/api/approvals", list_approvals, methods=["GET"]),

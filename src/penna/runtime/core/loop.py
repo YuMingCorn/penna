@@ -65,6 +65,7 @@ from penna.trace.recorder import (
 )
 from penna.utils import events as ev
 from penna.utils.async_ops import settle
+from penna.utils.attachments import UserAttachment, build_user_content
 
 if TYPE_CHECKING:
     from penna.context.memory.store import MemoryHeader
@@ -314,6 +315,7 @@ def inject_turn_inputs(
     *,
     turn: int,
     prompt: str = "",
+    attachments: Sequence[UserAttachment] = (),
     memory_context: str = "",
     pending_steers: Sequence[str] = (),
     session_context: str = "",
@@ -349,7 +351,8 @@ def inject_turn_inputs(
                                       sys_reminder, prompt,
                                       memory_context, _hook_block("user-prompt-submit-hook", prompt_context)) if x)
     if turn == 0:
-        scope.session.append({"role": "user", "content": content})
+        msg_content: str | list[dict[str, object]] = build_user_content(content, attachments) if attachments else content
+        scope.session.append({"role": "user", "content": msg_content})
     elif content:   # 同一輪前面可能已注入 gate／hook 回饋：併進同一則 user 訊息
         _inject_user_note(scope.session, content)
     return events
@@ -494,11 +497,13 @@ class _StreamItem:
 
 class TurnRunner:
     def __init__(self, agent: Agent, prompt: str, can_use_tool: CanUseTool | None = None, *,
-                 output_schema: OutputSchema | None = None) -> None:
+                 output_schema: OutputSchema | None = None,
+                 attachments: Sequence[UserAttachment] = ()) -> None:
         if agent.scope.is_lead:
             agent.start_request()
         self.agent = agent
         self.prompt = prompt
+        self.attachments: tuple[UserAttachment, ...] = tuple(attachments)
         self.can_use_tool = can_use_tool
         self.output_schema = output_schema
         self.session = agent.scope.session
@@ -519,7 +524,11 @@ class TurnRunner:
         self._unknown_tool_streak: int = 0
         self.started = time.perf_counter()
         self.cp_taken = [False]
-        self.cp_label = prompt.strip().splitlines()[0][:60] if prompt.strip() else "turn"
+        self.cp_label = (
+            prompt.strip().splitlines()[0][:60]
+            if prompt.strip()
+            else (self.attachments[0].summary()[:60] if self.attachments else "turn")
+        )
         self.blocked: ev.TerminalHookStop | None = None   # user_prompt_submit hook 擋下了這則訊息：query 到此為止
         self.executor: StreamingToolExecutor | None = None
         self.pending: list[ToolCallState] = []
@@ -532,25 +541,30 @@ class TurnRunner:
 
     async def start(self) -> AsyncIterator[ev.Event]:
         agent, scope, cfg = self.agent, self.agent.scope, self.agent.config
+        effective_prompt = (
+            self.prompt
+            if self.prompt.strip()
+            else "\n".join(att.summary() for att in self.attachments)
+        )
         trace = self.session.trace
         if trace is not None:
-            trace.obs.path_entry("query", "loop", agent=self.name, prompt_chars=len(self.prompt))
+            trace.obs.path_entry("query", "loop", agent=self.name, prompt_chars=len(effective_prompt))
         install_hook_runners(agent)
         self.session.repair()
         if self.session.trace is not None:
             eff = agent.effective_compaction()
             active_model = agent.lead_model
-            self.session.trace.record("request", agent=self.name, depth=scope.depth, prompt=self.prompt,
+            self.session.trace.record("request", agent=self.name, depth=scope.depth, prompt=effective_prompt,
                                       **model_label(active_model), permission_mode=cfg.mode,
                                       language=cfg.language, max_turns=cfg.max_turns, workdir=str(scope.workdir),
                                       guards=dict(cfg.guards), window_tokens=agent.window_tokens(),
                                       compact_clear_at=eff.clear_at, compact_summarize_at=eff.summarize_at,
                                       **engine_label(active_model), **repetition_label(active_model))
         prompt_context = session_context = ""
-        if scope.is_lead and not self.prompt.strip():   # 閒置喚醒：沒有使用者訊息，只送背景通知，不跑 user_prompt_submit
+        if scope.is_lead and not effective_prompt.strip():   # 閒置喚醒：沒有使用者訊息，只送背景通知，不跑 user_prompt_submit
             session_context = agent.take_session_context()
         elif scope.is_lead:   # 擋下的訊息不送模型、不寫進對話、不用掉背景工作通知與復原提示，連記憶挑選的那次模型呼叫都省掉
-            gate, gate_events = await agent.services.hooks.user_prompt_submit(self.origin, prompt=self.prompt)
+            gate, gate_events = await agent.services.hooks.user_prompt_submit(self.origin, prompt=effective_prompt)
             for ran in gate_events:
                 yield self.out(ran)
             if gate.blocked:
@@ -559,10 +573,11 @@ class TurnRunner:
                 yield self.out(ev.Notice(text=f"user_prompt_submit hook 擋下了這則訊息，沒有送給模型：{reason}"))
                 return
             prompt_context, session_context = gate.context, agent.take_session_context()
-        memory_block, memory_events = await _select_memories(agent, self.prompt)
+        memory_block, memory_events = await _select_memories(agent, effective_prompt)
         for e in memory_events:
             yield self.out(e)
-        for e in inject_turn_inputs(agent, turn=0, prompt=self.prompt, memory_context=memory_block,
+        for e in inject_turn_inputs(agent, turn=0, prompt=self.prompt, attachments=self.attachments,
+                                    memory_context=memory_block,
                                     session_context=session_context, prompt_context=prompt_context):
             yield self.out(e)
 
@@ -1256,10 +1271,11 @@ class TurnRunner:
 
 
 async def query(prompt: str, agent: Agent, *, can_use_tool: CanUseTool | None = None,
-                output_schema: OutputSchema | None = None) -> AsyncIterator[ev.Event]:
+                output_schema: OutputSchema | None = None,
+                attachments: Sequence[UserAttachment] = ()) -> AsyncIterator[ev.Event]:
     """跑一次使用者請求，產生事件流。對話是 agent.scope.session；agent.config 在每個用到的地方才讀，
     所以執行中改設定（例如權限模式）下一次判定就看得到。每一輪的結果由 evaluate_termination 決定要不要結束。"""
-    run = TurnRunner(agent, prompt, can_use_tool, output_schema=output_schema)
+    run = TurnRunner(agent, prompt, can_use_tool, output_schema=output_schema, attachments=attachments)
     async for e in run.start():
         yield e
     if run.blocked is not None:

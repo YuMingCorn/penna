@@ -97,7 +97,7 @@ def test_help_lists_the_slash_commands(tmp_path):
                 time.sleep(0.15)
                 screens.append(term.screen_text())
             combined = "\n".join(screens)
-            for command in ("/clear", "/compact", "/theme", "/mode"):
+            for command in ("/clear", "/compact", "/mode"):
                 assert command in combined, f"{command} is missing from /help\n{term.dump()}"
             assert "Esc" in combined and "Ctrl-D" in combined
 
