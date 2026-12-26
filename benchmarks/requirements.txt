@@ -1,6 +1,6 @@
 pytest>=8
 numpy>=1.26
-scipy>=1.11
+scipy>=1.17.1
 h5py>=3.10
 sympy>=1.12
 matplotlib>=3.8
