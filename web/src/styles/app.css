@@ -2178,14 +2178,35 @@ pre,
 }
 
 @media (max-width: 680px) {
+  .app-header {
+    padding: 0 10px;
+    gap: 6px;
+  }
+  .app-header-center {
+    display: none;
+  }
   .ide-body {
     flex-direction: column;
   }
   .sidebar {
     width: 100%;
     min-width: 0;
-    max-height: 150px;
+    height: auto;
+    flex-shrink: 0;
     border-bottom: 1px solid var(--border);
+  }
+  .sidebar.collapsed {
+    height: 0;
+    border-bottom: none;
+  }
+  .sidebar-scroll {
+    padding: 0 10px 8px;
+    overflow: hidden;
+  }
+  .sidebar-sec-head,
+  .project-list,
+  .session-list {
+    display: none;
   }
   .stage-frame {
     border-left: none;
@@ -2202,6 +2223,9 @@ pre,
   }
   .sidebar-footer {
     display: none;
+  }
+  .composer-input {
+    min-height: 44px;
   }
   .topbar {
     padding: 0 12px;
