@@ -31,6 +31,9 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({ projectId, onNotify })
   const loadEntry = useCallback(
     async (rel: string) => {
       if (!projectId) return;
+      if (dirty && !window.confirm("目前記憶檔有未儲存的修改，確定要切換並捨棄變更嗎？")) {
+        return;
+      }
       try {
         const res = await api.readMemory(projectId, rel);
         setSelectedRel(res.rel);
@@ -41,7 +44,7 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({ projectId, onNotify })
         onNotify(err instanceof Error ? err.message : "讀取記憶檔失敗", true);
       }
     },
-    [projectId, onNotify]
+    [dirty, projectId, onNotify]
   );
 
   const loadStore = useCallback(async () => {
@@ -65,7 +68,7 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({ projectId, onNotify })
     void loadStore();
   }, [loadStore]);
 
-  const handleSave = async () => {
+  const handleSave = useCallback(async () => {
     if (!projectId || !selectedRel || saving) return;
     setSaving(true);
     try {
@@ -80,7 +83,18 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({ projectId, onNotify })
     } finally {
       setSaving(false);
     }
-  };
+  }, [content, onNotify, projectId, saving, selectedRel, sha256]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s" && dirty) {
+        e.preventDefault();
+        void handleSave();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [dirty, handleSave]);
 
   const handleCreateTopic = async () => {
     const raw = window.prompt("輸入新記憶主題檔名（例：conventions.md）");
@@ -147,7 +161,11 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({ projectId, onNotify })
   if (!projectId) {
     return (
       <div className="main-pane">
-        <div className="chat-empty">請先在左側選擇專案。</div>
+        <div className="empty-pane-state">
+          <Brain size={24} />
+          <div className="empty-pane-title">尚未選擇專案</div>
+          <div className="empty-pane-sub">從左側選擇專案以管理持久化記憶與主題索引。</div>
+        </div>
       </div>
     );
   }
@@ -163,7 +181,7 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({ projectId, onNotify })
       <div className="topbar">
         <div className="topbar-left">
           <Brain size={16} color="var(--accent)" />
-          <strong>專案持久化記憶（Memory Store）</strong>
+          <span className="topbar-title">專案記憶</span>
           {store && <span className="badge badge-muted">{store.topics.length} 主題</span>}
           {integrityIssues > 0 ? (
             <span className="badge badge-warn">雜湊差異：{integrityIssues}</span>
@@ -178,7 +196,7 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({ projectId, onNotify })
             disabled={Boolean(busyAction)}
             onClick={() => void runAction("verify")}
           >
-            <ShieldCheck size={13} /> Verify
+            <ShieldCheck size={13} /> 驗證
           </button>
           <button
             type="button"
@@ -186,7 +204,7 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({ projectId, onNotify })
             disabled={Boolean(busyAction)}
             onClick={() => void runAction("rehash")}
           >
-            Rehash
+            重算雜湊
           </button>
           <button
             type="button"
@@ -194,9 +212,15 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({ projectId, onNotify })
             disabled={Boolean(busyAction)}
             onClick={() => void runAction("consolidate")}
           >
-            <Sparkles size={13} /> {busyAction === "consolidate" ? "整併中..." : "Consolidate"}
+            <Sparkles size={13} /> {busyAction === "consolidate" ? "整理中..." : "整理合併"}
           </button>
-          <button type="button" className="btn" onClick={() => void loadStore()} disabled={loading}>
+          <button
+            type="button"
+            className="btn"
+            onClick={() => void loadStore()}
+            disabled={loading}
+            title="重新整理"
+          >
             <RefreshCw size={13} />
           </button>
         </div>
@@ -257,7 +281,7 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({ projectId, onNotify })
               </div>
               <button
                 type="button"
-                className="btn-icon"
+                className="btn-icon tree-row-actions"
                 title="刪除主題"
                 onClick={(e) => {
                   e.stopPropagation();
@@ -270,13 +294,19 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({ projectId, onNotify })
           ))}
         </div>
 
-        <div className="split-right" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              <code>{selectedRel}</code>
+        <div className="split-right" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+              <span className="tag">{selectedRel}</span>
               {dirty && <span className="badge badge-warn">未儲存</span>}
               {store?.root && (
-                <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>{store.root}</span>
+                <span
+                  className="topbar-subtitle mono"
+                  style={{ fontSize: 11.5 }}
+                  title={store.root}
+                >
+                  {store.root}
+                </span>
               )}
             </div>
             <button
@@ -285,12 +315,12 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({ projectId, onNotify })
               disabled={!dirty || saving}
               onClick={() => void handleSave()}
             >
-              <Save size={14} /> {saving ? "儲存中..." : "儲存"}
+              <Save size={14} /> {saving ? "儲存中..." : "儲存 (Ctrl+S)"}
             </button>
           </div>
 
           {store && (store.index.brokenLinks.length > 0 || store.index.orphans.length > 0) && (
-            <div className="card" style={{ marginBottom: 0, borderColor: "var(--amber)", fontSize: 12.5 }}>
+            <div className="card" style={{ marginBottom: 0, borderColor: "rgba(251, 191, 36, 0.4)", fontSize: 12.5 }}>
               {store.index.brokenLinks.length > 0 && (
                 <div>失效連結：{store.index.brokenLinks.join(", ")}</div>
               )}
@@ -307,6 +337,7 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({ projectId, onNotify })
               setContent(e.target.value);
               setDirty(true);
             }}
+            placeholder="在此撰寫專案記憶索引或主題說明（支援 Markdown 與 Ctrl+S 儲存）…"
             spellCheck={false}
           />
         </div>

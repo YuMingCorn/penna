@@ -137,7 +137,6 @@ function renderInline(text: string): React.ReactNode[] {
             href={m[2]}
             target="_blank"
             rel="noopener noreferrer"
-            style={{ color: "var(--accent)" }}
           >
             {m[1]}
           </a>

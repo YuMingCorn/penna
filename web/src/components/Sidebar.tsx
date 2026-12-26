@@ -1,12 +1,12 @@
-/** Unified Quill Transcript left terminal index sidebar with surfaces, workspaces, sessions, and live status footer. */
+/** AGY-proportioned Penna sidebar with New Conversation CTA, icon-led workspace views, quiet Projects/Conversations lists, and bottom Settings/Status footer. */
 
 import React from "react";
 import {
   Bot,
   Brain,
-  Command,
   FolderGit2,
   FolderOpen,
+  FolderPlus,
   History,
   MessageSquare,
   Plus,
@@ -19,10 +19,9 @@ import {
 } from "lucide-react";
 import type { WsStatus } from "../api/client";
 import type { ProjectEntry, ViewTab } from "../types";
-import { PennaWordmark, PixelQuill } from "./PixelQuill";
 
 export const NAV_ITEMS: { id: ViewTab; label: string; shortcut: string; icon: React.ReactNode }[] = [
-  { id: "chat", label: "對話 Transcript", shortcut: "Alt+1", icon: <MessageSquare size={15} /> },
+  { id: "chat", label: "對話", shortcut: "Alt+1", icon: <MessageSquare size={15} /> },
   { id: "files", label: "檔案 & 預覽", shortcut: "Alt+2", icon: <FolderOpen size={15} /> },
   { id: "rewind", label: "Rewind 時間軸", shortcut: "Alt+3", icon: <History size={15} /> },
   { id: "subagents", label: "Subagents", shortcut: "Alt+4", icon: <Bot size={15} /> },
@@ -31,7 +30,19 @@ export const NAV_ITEMS: { id: ViewTab; label: string; shortcut: string; icon: Re
   { id: "plugins", label: "插件", shortcut: "Alt+7", icon: <Puzzle size={15} /> },
 ];
 
+const PRIMARY_SIDEBAR_TABS: ViewTab[] = ["files", "rewind", "subagents", "memory", "plugins"];
+
+function formatRelativeAge(updatedAt?: number): string {
+  if (!updatedAt) return "";
+  const diffSec = Math.max(0, Math.floor(Date.now() / 1000 - updatedAt));
+  if (diffSec < 60) return "now";
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h`;
+  return `${Math.floor(diffSec / 86400)}d`;
+}
+
 interface SidebarProps {
+  collapsed: boolean;
   projects: ProjectEntry[];
   activeProjectId: string;
   activeSessionId: string;
@@ -52,6 +63,7 @@ interface SidebarProps {
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
+  collapsed,
   projects,
   activeProjectId,
   activeSessionId,
@@ -70,29 +82,42 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onInspectTrust,
   onRemoveProject,
 }) => {
+  const activeProject = projects.find((p) => p.id === activeProjectId) ?? projects[0];
+  const primaryNavItems = NAV_ITEMS.filter((item) => PRIMARY_SIDEBAR_TABS.includes(item.id));
   const wsLabel =
     wsStatus === "connected"
-      ? "ws:ok"
+      ? "Local Web"
       : wsStatus === "reconnecting"
-        ? "ws:retry"
-        : "ws:connecting";
+        ? "重新連線中…"
+        : "連線中…";
 
   return (
-    <aside className="sidebar" aria-label="導覽與工作區清單">
-      <div className="brand-row">
-        <PixelQuill size={26} />
-        <div className="brand-meta">
-          <div className="brand-title">
-            <PennaWordmark />
-          </div>
-          <div className="brand-sub">local web</div>
-        </div>
+    <aside
+      className={`sidebar${collapsed ? " collapsed" : ""}`}
+      aria-label="導覽與工作區清單"
+      aria-hidden={collapsed}
+    >
+      <div className="sidebar-top-cta">
+        <button
+          type="button"
+          className="new-chat-btn"
+          onClick={() => {
+            if (activeProject) {
+              onCreateSession(activeProject.id);
+            } else {
+              onOpenFolder();
+            }
+          }}
+          title={activeProject ? `在 ${activeProject.name} 開新對話` : "開啟專案資料夾"}
+        >
+          <Plus size={15} />
+          <span>新對話</span>
+        </button>
       </div>
 
       <div className="sidebar-scroll">
-        <div className="sidebar-sec-label">SURFACES</div>
         <nav className="surface-nav" aria-label="主導覽列">
-          {NAV_ITEMS.map((item) => {
+          {primaryNavItems.map((item) => {
             const isActive = activeTab === item.id;
             return (
               <button
@@ -102,61 +127,53 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 onClick={() => onSelectTab(item.id)}
                 title={`${item.label} (${item.shortcut})`}
               >
-                <span className="surface-label">{item.label}</span>
-                <span className="surface-right">
-                  {item.id === "chat" && totalPending > 0 && (
-                    <span className="pending-bang" title={`${totalPending} 筆等待處理`}>
-                      !{totalPending}
-                    </span>
-                  )}
-                  <span className="surface-kbd">{item.shortcut}</span>
+                <span className="surface-left">
+                  <span className="surface-icon">{item.icon}</span>
+                  <span className="surface-label">{item.label}</span>
                 </span>
               </button>
             );
           })}
         </nav>
 
-        <div className="sidebar-sec-label sidebar-sec-row">
-          <span>WORKSPACES</span>
-          <span>{projects.length}</span>
+        <div className="sidebar-sec-head">
+          <span>Projects</span>
+          <span className="sidebar-sec-actions">
+            <button
+              type="button"
+              className="btn-icon"
+              onClick={onOpenFolder}
+              title="開啟本機資料夾作為工作區 (Ctrl+O)"
+            >
+              <FolderPlus size={14} />
+            </button>
+          </span>
         </div>
 
-        <button
-          type="button"
-          className="open-folder-cta"
-          onClick={onOpenFolder}
-          title="開啟本機資料夾作為工作區 (Ctrl+O)"
-        >
-          <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-            <FolderOpen size={13} />
-            開啟資料夾…
-          </span>
-          <span className="kbd">Ctrl+O</span>
-        </button>
+        <div className="project-list">
+          {projects.map((proj) => {
+            const isSelected = proj.id === activeProjectId;
+            const isRestricted = Boolean(proj.trust?.restricted);
+            const trustLabel =
+              proj.trust?.status === "restricted"
+                ? "受限模式（點擊檢視 Workspace Trust）"
+                : proj.trust?.status === "trusted"
+                  ? "已永久信任（點擊管理）"
+                  : proj.trust?.status === "session"
+                    ? "本次工作階段已信任（點擊管理）"
+                    : "工作區信任狀態（點擊檢視）";
 
-        {projects.map((proj) => {
-          const isSelected = proj.id === activeProjectId;
-          const isRestricted = Boolean(proj.trust?.restricted);
-          const trustLabel =
-            proj.trust?.status === "restricted"
-              ? "受限模式（點擊檢視 Workspace Trust）"
-              : proj.trust?.status === "trusted"
-                ? "已永久信任（點擊管理）"
-                : proj.trust?.status === "session"
-                  ? "本次工作階段已信任（點擊管理）"
-                  : "工作區信任狀態（點擊檢視）";
-
-          return (
-            <div key={proj.id} className="project-group">
+            return (
               <div
+                key={proj.id}
                 className={`project-row${isSelected ? " selected" : ""}`}
                 onClick={() => onSelectProject(proj.id)}
                 title={proj.path}
               >
                 <div className="project-meta">
                   <FolderGit2
-                    size={13}
-                    color={proj.isGit ? "var(--accent)" : "var(--text-muted)"}
+                    size={14}
+                    color={isSelected ? "var(--accent)" : "var(--text-muted)"}
                     style={{ flexShrink: 0 }}
                   />
                   <span className="project-name">{proj.name}</span>
@@ -196,85 +213,113 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   )}
                 </div>
               </div>
+            );
+          })}
+        </div>
 
-              <div className="session-list">
-                {proj.sessions.length === 0 ? (
-                  <div className="session-empty">尚無對話，點 + 開始</div>
-                ) : (
-                  proj.sessions.map((sess) => {
-                    const isRunning = runningSessions.has(sess.id) || sess.running;
-                    const pendingCount = pendingBySession[sess.id] ?? sess.pendingCount ?? 0;
-                    const isActive = isSelected && sess.id === activeSessionId;
-                    return (
-                      <div
-                        key={sess.id}
-                        className={`session-item${isActive ? " active" : ""}`}
-                        onClick={() => {
-                          onSelectSession(proj.id, sess.id);
-                          if (
-                            activeTab !== "chat" &&
-                            activeTab !== "rewind" &&
-                            activeTab !== "subagents"
-                          ) {
-                            onSelectTab("chat");
-                          }
-                        }}
-                      >
-                        <span
-                          className={`session-glyph${isRunning ? " running" : ""}`}
-                          aria-hidden="true"
-                        >
-                          {isRunning ? "●" : "○"}
-                        </span>
-                        <span className="session-title" title={sess.title}>
-                          {sess.title}
-                        </span>
-                        {pendingCount > 0 && (
-                          <span className="pending-bang" title="等待核准 / 提問">
-                            !{pendingCount}
-                          </span>
-                        )}
-                        <button
-                          type="button"
-                          className="btn-icon session-del"
-                          title="刪除對話"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onDeleteSession(proj.id, sess.id);
-                          }}
-                        >
-                          <Trash2 size={11} />
-                        </button>
-                      </div>
-                    );
-                  })
-                )}
-              </div>
-            </div>
-          );
-        })}
+        <div className="sidebar-sec-head">
+          <span>Conversations</span>
+          <span className="sidebar-sec-actions">
+            {totalPending > 0 && (
+              <span className="pending-pill" title={`${totalPending} 筆等待處理`}>
+                !{totalPending}
+              </span>
+            )}
+            {activeProject && (
+              <button
+                type="button"
+                className="btn-icon"
+                onClick={() => onCreateSession(activeProject.id)}
+                title="在此專案開新對話"
+              >
+                <Plus size={14} />
+              </button>
+            )}
+          </span>
+        </div>
+
+        <div className="session-list">
+          {!activeProject || activeProject.sessions.length === 0 ? (
+            <div className="session-empty">尚無對話，點擊上方「新對話」開始</div>
+          ) : (
+            activeProject.sessions.map((sess) => {
+              const isRunning = runningSessions.has(sess.id) || sess.running;
+              const pendingCount = pendingBySession[sess.id] ?? sess.pendingCount ?? 0;
+              const isActive = activeTab === "chat" && sess.id === activeSessionId;
+              const age = formatRelativeAge(sess.updatedAt);
+
+              return (
+                <div
+                  key={sess.id}
+                  className={`session-item${isActive ? " active" : ""}`}
+                  onClick={() => {
+                    onSelectSession(activeProject.id, sess.id);
+                    if (
+                      activeTab !== "chat" &&
+                      activeTab !== "rewind" &&
+                      activeTab !== "subagents"
+                    ) {
+                      onSelectTab("chat");
+                    }
+                  }}
+                >
+                  <span className="session-title" title={sess.title}>
+                    {sess.title}
+                  </span>
+                  <span className="session-right">
+                    {pendingCount > 0 && (
+                      <span className="pending-pill" title="等待核准 / 提問">
+                        !{pendingCount}
+                      </span>
+                    )}
+                    {isRunning && <span className="session-dot" title="執行中" />}
+                    {!isRunning && age && <span className="session-time">{age}</span>}
+                    <button
+                      type="button"
+                      className="btn-icon session-del"
+                      title="刪除對話"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onDeleteSession(activeProject.id, sess.id);
+                      }}
+                    >
+                      <Trash2 size={12} />
+                    </button>
+                  </span>
+                </div>
+              );
+            })
+          )}
+        </div>
       </div>
 
       <div className="sidebar-footer">
         <button
           type="button"
-          className="sidebar-palette-btn"
-          onClick={onOpenPalette}
-          title="開啟指令面板 (Ctrl+K)"
+          className={`surface-item${activeTab === "models" ? " active" : ""}`}
+          onClick={() => onSelectTab("models")}
+          title="模型與系統設定 (Alt+5)"
         >
-          <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
-            <Command size={12} />
-            指令面板
+          <span className="surface-left">
+            <span className="surface-icon">
+              <Settings2 size={15} />
+            </span>
+            <span className="surface-label">設定與模型</span>
+          </span>
+        </button>
+
+        <button
+          type="button"
+          className="sidebar-status-pill"
+          onClick={onOpenPalette}
+          title={`開啟指令面板 (Ctrl+K) · WebSocket: ${wsStatus}`}
+        >
+          <span className={`ws-state ${wsStatus}`}>
+            <span className={`ws-dot ${wsStatus}`} />
+            <span>{wsLabel}</span>
           </span>
           <span className="kbd">Ctrl+K</span>
         </button>
-        <div className="sidebar-status-row" title={`WebSocket: ${wsStatus}`}>
-          <span className="sidebar-status-label">link</span>
-          <span className={`ws-state ${wsStatus}`}>
-            <span className={`ws-dot ${wsStatus}`} />
-            {wsLabel}
-          </span>
-        </div>
       </div>
     </aside>
   );
