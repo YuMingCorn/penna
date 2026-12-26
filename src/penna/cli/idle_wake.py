@@ -3,9 +3,11 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from typing import TypeVar
 
 MAX_AUTO_WAKES = 5       # turns started by notices alone, in a row, before the REPL waits for the user again
 POLL_S = 0.25
+_LineT = TypeVar("_LineT")
 
 
 @dataclass
@@ -34,7 +36,7 @@ class IdleWake:
             return False
         return True
 
-    async def next_line(self, next_prompt: Callable[[], Awaitable[str]]) -> str | None:
+    async def next_line(self, next_prompt: Callable[[], Awaitable[_LineT]]) -> _LineT | None:
         """The user's next line, or None when notices woke the REPL first (counted in `streak`). Input that is
         already queued wins over a wake."""
         task = asyncio.ensure_future(next_prompt())
@@ -54,6 +56,7 @@ class IdleWake:
             if not task.done():
                 task.cancel()
         line = task.result()
-        if line.strip():                   # a real message: the next notices may wake the REPL again
+        has_content = bool(line.strip()) if isinstance(line, str) else bool(getattr(line, "text", "").strip() or getattr(line, "attachments", ()))
+        if has_content:                    # a real message: the next notices may wake the REPL again
             self.streak, self.capped = 0, False
         return line

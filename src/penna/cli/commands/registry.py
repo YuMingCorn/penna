@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from penna.context.project import ProjectContext
     from penna.context.session import Session
     from penna.runtime.agent.agent import Agent
+    from penna.utils.attachments import UserAttachment
 
 
 @dataclass
@@ -76,6 +77,7 @@ class Result:
     exit: bool = False
     run_prompt: str = ""
     error: bool = False
+    attachments: tuple[UserAttachment, ...] = ()
 
 def reload_agent_defs(app: App, project: ProjectContext) -> None:
     """重新載入 AgentDefs（含 Plugin Pack 具名代理）並同步 Agent 工具；僅在代理已啟用子代理時更新工具。"""
