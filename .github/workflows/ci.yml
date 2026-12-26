@@ -82,14 +82,13 @@ jobs:
       - name: Sync workspace dependencies
         run: uv sync --python ${{ matrix.python-version }} --extra test
 
+      - name: Run unit, property, proof, and terminal tests (with coverage)
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.13'
+        run: uv run --python ${{ matrix.python-version }} pytest tests --ignore=tests/e2e -n auto -m "not live_llm" --cov=penna --cov-report=term-missing:skip-covered -q
+
       - name: Run unit, property, proof, and terminal tests
-        shell: bash
-        run: |
-          if [ "${{ matrix.os }}" = "ubuntu-latest" ] && [ "${{ matrix.python-version }}" = "3.13" ]; then
-            uv run --python ${{ matrix.python-version }} pytest tests --ignore=tests/e2e -n auto -m "not live_llm" --cov=penna --cov-report=term-missing:skip-covered -q
-          else
-            uv run --python ${{ matrix.python-version }} pytest tests --ignore=tests/e2e -n auto -m "not live_llm" -q
-          fi
+        if: !(matrix.os == 'ubuntu-latest' && matrix.python-version == '3.13')
+        run: uv run --python ${{ matrix.python-version }} pytest tests --ignore=tests/e2e -n auto -m "not live_llm" -q
 
       - name: Build penna wheel
         run: uv build --out-dir dist

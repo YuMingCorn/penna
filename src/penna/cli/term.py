@@ -194,8 +194,10 @@ def setup_windows_console() -> None:
         k32 = ctypes.windll.kernel32
         if not _SAVED_CODE_PAGES:
             _SAVED_CODE_PAGES.update(input=int(k32.GetConsoleCP()), output=int(k32.GetConsoleOutputCP()))
-        ctypes.windll.kernel32.SetConsoleOutputCP(65001)
-        ctypes.windll.kernel32.SetConsoleCP(65001)
+        k32.SetConsoleOutputCP(65001)
+        k32.SetConsoleCP(65001)
+        # Re-enable CTRL_C_EVENT if a parent wrapper (e.g. Git Bash / MSYS2) inherited SetConsoleCtrlHandler(NULL, TRUE).
+        k32.SetConsoleCtrlHandler(None, False)
     except (OSError, AttributeError):
         pass
     for stream in (sys.stdout, sys.stderr, sys.stdin):
