@@ -567,3 +567,66 @@ def test_safe_win32_handles_delivers_live_event_and_survives_shutdown_during_cal
     count, errors = asyncio.run(_scenario())
     assert errors == [], errors
     assert count >= 1
+
+
+def test_launch_defers_sigint_during_asyncio_import_and_restores_handler(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import builtins
+    import signal
+
+    from penna.cli import launch
+    from penna.cli.bootstrap import BootstrapState
+
+    real_import = builtins.__import__
+    prev_calls: list[int] = []
+    interrupted_calls: list[bool] = []
+    left_frame: list[bool] = []
+    saw_deferred_handler: list[bool] = []
+
+    def _prev_handler(signum: int, _frame: object) -> None:
+        prev_calls.append(signum)
+
+    def _fake_exit_interrupted(*, force: bool = False) -> None:
+        interrupted_calls.append(force)
+        raise SystemExit(130)
+
+    def _import_with_sigint(
+        name: str,
+        globals_: dict[str, object] | None = None,
+        locals_: dict[str, object] | None = None,
+        fromlist: tuple[str, ...] = (),
+        level: int = 0,
+    ) -> object:
+        if name == "asyncio":
+            active = signal.getsignal(signal.SIGINT)
+            saw_deferred_handler.append(active is not _prev_handler and callable(active))
+            if callable(active):
+                active(signal.SIGINT, None)
+        return real_import(name, globals_, locals_, fromlist, level)
+
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.setattr(launch, "wants_fullscreen", lambda _args: True)
+    monkeypatch.setattr(launch, "_fast_is_trusted", lambda _wd: True)
+    monkeypatch.setattr(launch, "_dotenv_may_set_agent_tui", lambda _wd, _r: False)
+    monkeypatch.setattr(launch, "_emit_early_startup_frame", lambda _theme: True)
+    monkeypatch.setattr(launch, "_leave_early_startup_frame", lambda: left_frame.append(True))
+    monkeypatch.setattr(launch, "setup_windows_console", lambda: None)
+    monkeypatch.setattr(launch, "restore_windows_console", lambda: None)
+    monkeypatch.setattr(launch, "_exit_interrupted", _fake_exit_interrupted)
+    monkeypatch.setattr(builtins, "__import__", _import_with_sigint)
+
+    old = signal.getsignal(signal.SIGINT)
+    signal.signal(signal.SIGINT, _prev_handler)
+    try:
+        with pytest.raises(SystemExit) as exc_info:
+            launch.main(["--tui", "--trust", "--workdir", str(work)], boot=BootstrapState.start())
+        assert exc_info.value.code == 130
+        assert saw_deferred_handler == [True]
+        assert prev_calls == []
+        assert interrupted_calls == [False]
+        assert left_frame == [True]
+        assert signal.getsignal(signal.SIGINT) is _prev_handler
+    finally:
+        signal.signal(signal.SIGINT, old)

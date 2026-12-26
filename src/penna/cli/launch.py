@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     import argparse
     from collections.abc import Callable
     from pathlib import Path
+    from types import ModuleType
 
     from penna.cli.bootstrap import BootstrapState, EarlyFrameHandoff
     from penna.cli.screen import FullScreen
@@ -214,6 +215,35 @@ def _exit_interrupted(*, force: bool = False) -> None:
     sys.exit(130)
 
 
+def _import_asyncio_deferring_sigint() -> ModuleType:
+    """Import asyncio while deferring SIGINT to avoid the Windows Python 3.11 ssl import TypeError."""
+    import signal
+
+    interrupted = False
+    prev_handler = None
+    installed = False
+    try:
+        prev_handler = signal.getsignal(signal.SIGINT)
+        if prev_handler is not None and prev_handler != signal.SIG_IGN:
+
+            def _defer_sigint(_signum: int, _frame: object) -> None:
+                nonlocal interrupted
+                interrupted = True
+
+            signal.signal(signal.SIGINT, _defer_sigint)
+            installed = True
+    except (ValueError, OSError):
+        pass
+    try:
+        import asyncio
+    finally:
+        if installed and prev_handler is not None:
+            signal.signal(signal.SIGINT, prev_handler)
+    if interrupted:
+        raise KeyboardInterrupt
+    return asyncio
+
+
 def main(argv: list[str], *, boot: BootstrapState) -> None:
     from penna.cli.args import default_args, parse_args, validate_cli_args
 
@@ -275,7 +305,7 @@ def main(argv: list[str], *, boot: BootstrapState) -> None:
                     boot.mark("early_frame")
                 handoff = early_handoff_cls()
                 try:
-                    import asyncio
+                    asyncio = _import_asyncio_deferring_sigint()
 
                     workdir = target_workdir
                     rc = asyncio.run(
