@@ -1,13 +1,14 @@
 """Deterministic harness audit encoding recurring CI, WAL, trace, TUI, and test-hygiene failure modes.
 
-Checks H1-H7 turn concrete regressions caught during PR #18 and PR #20 into fast, rerunnable probes:
+Checks H1-H8 turn concrete regressions caught during PR #18, PR #20, and PR #30 into fast, rerunnable probes:
   H1  wal-first-write        Fresh Session.append() creates .jsonl synchronously inside an event loop.
   H2  trace-seq-reconcile    Trace batched writes stay monotonic and gap-free across external appends.
   H3  tui-redraw-quiescence  FullScreen emits 0 redraws on non-live modal panels and F2 select mode.
   H4  render-cache-decouple  ActivityPanel 500KB detail render reuses cached Fragments without O(N) churn.
   H5  ci-budget-sharding     CI job count <= 20, E2E shards balanced, benchmark pytest disables heavy plugins.
-  H6  test-determinism       Tests avoid unguarded <50ms CI timers and scalar-mtime tie-break sorts.
-  H7  cross-os-ci-hygiene    Workflow YAML valid, Windows pytest avoids Git Bash, TUI restores CTRL_C_EVENT, install.ps1 avoids Get-FileHash.
+  H6  test-determinism       Tests avoid unguarded <100ms CI timers, scalar-mtime sorts, and high-example subprocess Hypothesis tests.
+  H7  cross-os-ci-hygiene    Workflow YAML valid, Windows pytest avoids Git Bash, TUI restores CTRL_C_EVENT, install.ps1 avoids Get-FileHash, CheckpointManager enables git core.longpaths.
+  H8  lazy-barrel-isolation  src/penna/tools/__init__.py stays lazy and penna.cli.completion avoids heavy tool/memory/httpx imports.
 
 Usage:
     uv run python scripts/harness_audit.py [--fast] [--json] [--root PATH]
@@ -21,6 +22,7 @@ import asyncio
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import time
@@ -36,6 +38,8 @@ if str(SRC_DIR) not in sys.path:
 
 MAX_CI_CONCURRENT_JOBS = 20
 MAX_E2E_SHARD_IMBALANCE = 1.35
+MAX_SUBPROCESS_HYPOTHESIS_EXAMPLES = 15
+DEFAULT_HYPOTHESIS_EXAMPLES = 100
 TIGHT_WALL_CLOCK_MS = 100.0
 TIGHT_TIMING_VARS: tuple[str, ...] = (
     "elapsed_ms",
@@ -43,6 +47,14 @@ TIGHT_TIMING_VARS: tuple[str, ...] = (
     "latency_ms",
     "cpu_ms",
     "ttfp_ms",
+)
+COMPLETION_FORBIDDEN_IMPORTS: tuple[str, ...] = (
+    "penna.tools.files.edit",
+    "penna.tools.files.read",
+    "penna.tools.notebook",
+    "penna.tools.archive",
+    "penna.context.memory.store",
+    "httpx",
 )
 
 
@@ -551,8 +563,81 @@ def _func_uses_ci_env(func: ast.AST) -> bool:
     return False
 
 
+def _extract_settings_max_examples(call: ast.Call, aliases: dict[str, int]) -> int | None:
+    for kw in call.keywords:
+        if kw.arg == "max_examples" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, int):
+            return kw.value.value
+    if call.args and isinstance(call.args[0], ast.Name) and call.args[0].id in aliases:
+        return aliases[call.args[0].id]
+    return None
+
+
+def _collect_hypothesis_settings_aliases(tree: ast.Module) -> dict[str, int]:
+    aliases: dict[str, int] = {}
+    for stmt in tree.body:
+        if not isinstance(stmt, ast.Assign) or not isinstance(stmt.value, ast.Call):
+            continue
+        func = stmt.value.func
+        func_name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
+        if func_name not in ("settings", "h_settings"):
+            continue
+        examples = _extract_settings_max_examples(stmt.value, aliases)
+        if examples is None:
+            continue
+        for target in stmt.targets:
+            if isinstance(target, ast.Name):
+                aliases[target.id] = examples
+    return aliases
+
+
+def _decorator_is_given(dec: ast.expr) -> bool:
+    if isinstance(dec, ast.Call):
+        func = dec.func
+        return (isinstance(func, ast.Name) and func.id == "given") or (
+            isinstance(func, ast.Attribute) and func.attr == "given"
+        )
+    return False
+
+
+def _effective_hypothesis_examples(
+    node: ast.FunctionDef | ast.AsyncFunctionDef,
+    aliases: dict[str, int],
+) -> int:
+    for dec in node.decorator_list:
+        if isinstance(dec, ast.Name) and dec.id in aliases:
+            return aliases[dec.id]
+        if isinstance(dec, ast.Call):
+            func = dec.func
+            func_name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
+            if func_name in ("settings", "h_settings"):
+                val = _extract_settings_max_examples(dec, aliases)
+                if val is not None:
+                    return val
+            if func_name == "props" and dec.args:
+                if isinstance(dec.args[0], ast.Constant) and isinstance(dec.args[0].value, int):
+                    return dec.args[0].value
+    return DEFAULT_HYPOTHESIS_EXAMPLES
+
+
+def _func_invokes_heavy_subprocess(func: ast.AST) -> bool:
+    for sub in ast.walk(func):
+        if not isinstance(sub, ast.Call):
+            continue
+        f = sub.func
+        if isinstance(f, ast.Name) and f.id == "CheckpointManager":
+            return True
+        if (
+            isinstance(f, ast.Attribute)
+            and f.attr in ("run", "check_output", "check_call", "Popen")
+            and isinstance(f.value, ast.Name)
+            and f.value.id == "subprocess"
+        ):
+            return True
+    return False
+
+
 def check_h6_test_determinism(root: Path) -> CheckResult:
-    """H6: Detect tight unguarded wall-clock budgets and scalar-mtime sorts in tests/."""
+    """H6: Detect tight unguarded wall-clock budgets, scalar-mtime sorts, and subprocess-heavy Hypothesis tests."""
     t0 = time.perf_counter()
     findings: list[AuditFinding] = []
     tests_dir = root / "tests"
@@ -561,19 +646,31 @@ def check_h6_test_determinism(root: Path) -> CheckResult:
         for path in sorted(tests_dir.rglob("test_*.py")):
             files_scanned += 1
             src = path.read_text(encoding="utf-8", errors="replace")
-            if not any(tok in src for tok in (*TIGHT_TIMING_VARS, "mtime")):
+            if not any(tok in src for tok in (*TIGHT_TIMING_VARS, "mtime", "@given", "hypothesis")):
                 continue
             try:
                 tree = ast.parse(src, filename=str(path))
             except SyntaxError:
                 continue
             rel = path.relative_to(root).as_posix()
+            settings_aliases = _collect_hypothesis_settings_aliases(tree)
             for node in ast.walk(tree):
                 if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     continue
                 if not node.name.startswith("test_"):
                     continue
                 has_ci_headroom = _func_uses_ci_env(node)
+                if any(_decorator_is_given(d) for d in node.decorator_list) and _func_invokes_heavy_subprocess(node):
+                    max_ex = _effective_hypothesis_examples(node, settings_aliases)
+                    if max_ex > MAX_SUBPROCESS_HYPOTHESIS_EXAMPLES:
+                        findings.append(
+                            AuditFinding(
+                                "H6",
+                                "error",
+                                f"{rel}:{node.lineno}",
+                                f"Subprocess-heavy Hypothesis test `{node.name}` uses max_examples={max_ex} (> {MAX_SUBPROCESS_HYPOTHESIS_EXAMPLES}), risking 60s faulthandler_timeout on Windows CI.",
+                            )
+                        )
                 for sub in ast.walk(node):
                     # 1. Bare tight timing assert (`<= 100ms`) without CI headroom
                     if isinstance(sub, ast.Assert) and isinstance(sub.test, ast.Compare):
@@ -830,8 +927,40 @@ def _check_install_ps1_module_free_hash(root: Path) -> list[AuditFinding]:
     return findings
 
 
+def _check_checkpoint_git_longpaths(root: Path) -> list[AuditFinding]:
+    """Ensure CheckpointManager._git() enables core.longpaths=true for Windows >260-char paths."""
+    cp_file = root / "src" / "penna" / "permission" / "checkpoint.py"
+    if not cp_file.is_file():
+        return []
+    src = cp_file.read_text(encoding="utf-8", errors="replace")
+    try:
+        tree = ast.parse(src, filename=str(cp_file))
+    except SyntaxError:
+        return []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef) and node.name == "CheckpointManager":
+            for item in node.body:
+                if isinstance(item, ast.FunctionDef) and item.name == "_git":
+                    str_lits = {
+                        sub.value
+                        for sub in ast.walk(item)
+                        if isinstance(sub, ast.Constant) and isinstance(sub.value, str)
+                    }
+                    if "-c" in str_lits and "core.longpaths=true" in str_lits:
+                        return []
+                    return [
+                        AuditFinding(
+                            "H7",
+                            "error",
+                            f"src/penna/permission/checkpoint.py:{item.lineno}",
+                            "CheckpointManager._git() must pass '-c', 'core.longpaths=true' so Windows repos with >260-char paths do not fail snapshot().",
+                        )
+                    ]
+    return []
+
+
 def check_h7_cross_os_ci_hygiene(root: Path) -> CheckResult:
-    """H7: Guard workflow YAML syntax, Windows ConPTY shell/SIGINT hygiene, and PSModulePath-free install.ps1."""
+    """H7: Guard workflow YAML syntax, Windows ConPTY shell/SIGINT hygiene, install.ps1, and git longpaths."""
     t0 = time.perf_counter()
     wf_findings, wf_scanned = _check_workflow_yaml_hygiene(root)
     findings: list[AuditFinding] = [
@@ -839,6 +968,7 @@ def check_h7_cross_os_ci_hygiene(root: Path) -> CheckResult:
         *_check_ci_windows_pytest_shell(root),
         *_check_windows_console_ctrl_c_restore(root),
         *_check_install_ps1_module_free_hash(root),
+        *_check_checkpoint_git_longpaths(root),
     ]
     dt = time.perf_counter() - t0
     ok = not any(f.severity == "error" for f in findings)
@@ -847,13 +977,121 @@ def check_h7_cross_os_ci_hygiene(root: Path) -> CheckResult:
         "cross-os-ci-hygiene",
         ok,
         dt,
-        f"OK ({wf_scanned} workflow(s), Windows shell/CTRL_C_EVENT, and install.ps1 clean)" if ok else findings[0].message,
+        f"OK ({wf_scanned} workflow(s), Windows shell/CTRL_C_EVENT, install.ps1, and git longpaths clean)"
+        if ok
+        else findings[0].message,
+        tuple(findings),
+    )
+
+
+def _is_type_checking_guard(test: ast.expr) -> bool:
+    if isinstance(test, ast.Name) and test.id == "TYPE_CHECKING":
+        return True
+    if isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING":
+        return True
+    return False
+
+
+def check_h8_lazy_barrel_isolation(root: Path) -> CheckResult:
+    """H8: Keep src/penna/tools/__init__.py lazy and prevent penna.cli.completion from eager heavy imports."""
+    t0 = time.perf_counter()
+    findings: list[AuditFinding] = []
+    tools_init = root / "src" / "penna" / "tools" / "__init__.py"
+    if tools_init.is_file():
+        src = tools_init.read_text(encoding="utf-8", errors="replace")
+        try:
+            tree = ast.parse(src, filename=str(tools_init))
+        except SyntaxError:
+            tree = None
+        if tree is not None:
+            for stmt in tree.body:
+                if isinstance(stmt, ast.If) and _is_type_checking_guard(stmt.test):
+                    continue
+                if isinstance(stmt, ast.ImportFrom) and stmt.module:
+                    if stmt.module.startswith("penna.tools.") and stmt.module != "penna.tools.base":
+                        findings.append(
+                            AuditFinding(
+                                "H8",
+                                "error",
+                                f"src/penna/tools/__init__.py:{stmt.lineno}",
+                                f"Top-level import from '{stmt.module}' makes penna.tools eager and pulls heavy modules into penna.cli.completion; import inside default_tools() instead.",
+                            )
+                        )
+                    elif stmt.module == "penna.tools":
+                        bad_names = [a.name for a in stmt.names if a.name != "base"]
+                        if bad_names:
+                            findings.append(
+                                AuditFinding(
+                                    "H8",
+                                    "error",
+                                    f"src/penna/tools/__init__.py:{stmt.lineno}",
+                                    f"Top-level import of {bad_names} from 'penna.tools' makes penna.tools eager; import inside default_tools() instead.",
+                                )
+                            )
+                elif isinstance(stmt, ast.Import):
+                    for alias in stmt.names:
+                        if alias.name.startswith("penna.tools.") and alias.name != "penna.tools.base":
+                            findings.append(
+                                AuditFinding(
+                                    "H8",
+                                    "error",
+                                    f"src/penna/tools/__init__.py:{stmt.lineno}",
+                                    f"Top-level import of '{alias.name}' makes penna.tools eager; import inside default_tools() instead.",
+                                )
+                            )
+
+    if root.resolve() == REPO_ROOT and not findings:
+        probe = (
+            "import json, sys; "
+            "import penna.cli.completion; "
+            f"forbidden = {COMPLETION_FORBIDDEN_IMPORTS!r}; "
+            "bad = sorted(m for m in sys.modules if m in forbidden); "
+            "print(json.dumps(bad))"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", probe],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        if proc.returncode != 0:
+            findings.append(
+                AuditFinding(
+                    "H8",
+                    "error",
+                    "src/penna/cli/completion.py",
+                    f"Clean-subprocess completion import probe failed (rc={proc.returncode}): {proc.stderr.strip()[:200]}",
+                )
+            )
+        else:
+            loaded_raw = json.loads(proc.stdout.strip() or "[]")
+            loaded = [str(m) for m in loaded_raw] if isinstance(loaded_raw, list) else []
+            if loaded:
+                findings.append(
+                    AuditFinding(
+                        "H8",
+                        "error",
+                        "src/penna/tools/__init__.py",
+                        f"Importing penna.cli.completion eagerly loaded forbidden modules: {loaded}",
+                    )
+                )
+
+    dt = time.perf_counter() - t0
+    ok = not any(f.severity == "error" for f in findings)
+    return CheckResult(
+        "H8",
+        "lazy-barrel-isolation",
+        ok,
+        dt,
+        "OK (penna.tools barrel lazy and penna.cli.completion skips heavy imports)" if ok else findings[0].message,
         tuple(findings),
     )
 
 
 def run_audit(root: Path, *, fast: bool = False) -> list[CheckResult]:
-    """Run all H1-H7 harness audit checks against `root`."""
+    """Run all H1-H8 harness audit checks against `root`."""
     return [
         check_h1_wal_first_write(),
         check_h2_trace_seq_reconciliation(),
@@ -862,11 +1100,12 @@ def run_audit(root: Path, *, fast: bool = False) -> list[CheckResult]:
         check_h5_ci_budget_and_sharding(root),
         check_h6_test_determinism(root),
         check_h7_cross_os_ci_hygiene(root),
+        check_h8_lazy_barrel_isolation(root),
     ]
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Run Penna harness audit checks (H1-H7).")
+    parser = argparse.ArgumentParser(description="Run Penna harness audit checks (H1-H8).")
     parser.add_argument("--root", type=Path, default=REPO_ROOT, help="Repository root path")
     parser.add_argument("--fast", action="store_true", help="Skip 0.75s live _tick() sleep (for precommit)")
     parser.add_argument("--json", action="store_true", dest="as_json", help="Emit machine-readable JSON")
