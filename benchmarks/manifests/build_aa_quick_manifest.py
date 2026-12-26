@@ -14,8 +14,10 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
-MANIFEST_VERSION = "aa_quick_v1"
+MANIFEST_VERSION = "aa_quick_v2"
 SEED = 42
+EXCLUDED_KNOWN_BAD_IFBENCH_KEYS: tuple[str, ...] = ("212",)
+EXCLUDED_KNOWN_BAD_IDS: tuple[str, ...] = ("aa_ifbench_212",)
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CACHE_ROOT = REPO_ROOT / "benchmarks" / ".cache" / "aa"
 DEFAULT_OUTPUT = Path(__file__).resolve().parent / f"{MANIFEST_VERSION}.json"
@@ -238,9 +240,15 @@ def _sample_aime25(cache_root: Path, rng: random.Random) -> dict[str, Any]:
     }
 
 
-def _sample_ifbench(cache_root: Path, rng: random.Random) -> dict[str, Any]:
+def _sample_ifbench(
+    cache_root: Path,
+    rng: random.Random,
+    *,
+    exclude_keys: frozenset[str] = frozenset(EXCLUDED_KNOWN_BAD_IFBENCH_KEYS),
+) -> dict[str, Any]:
     path = cache_root / "ifbench" / "IFBench_test.jsonl"
-    rows = _read_jsonl(path)
+    raw_rows = _read_jsonl(path)
+    rows = [r for r in raw_rows if str(r.get("key")) not in exclude_keys]
     by_prefix: dict[str, list[dict[str, Any]]] = defaultdict(list)
     prefix_counts: Counter[str] = Counter()
     multi_pool: list[dict[str, Any]] = []
@@ -301,47 +309,69 @@ def _sample_ifbench(cache_root: Path, rng: random.Random) -> dict[str, Any]:
     }
 
 
-def build_manifest(cache_root: Path = DEFAULT_CACHE_ROOT, *, seed: int = SEED) -> dict[str, Any]:
+def build_manifest(
+    cache_root: Path = DEFAULT_CACHE_ROOT,
+    *,
+    seed: int = SEED,
+    version: str = "v2",
+) -> dict[str, Any]:
+    norm = version.strip().lower()
+    if norm in ("v2", "aa_quick_v2"):
+        manifest_ver = "aa_quick_v2"
+        exclude_if_keys = frozenset(EXCLUDED_KNOWN_BAD_IFBENCH_KEYS)
+        excluded_ids = list(EXCLUDED_KNOWN_BAD_IDS)
+    elif norm in ("v1", "aa_quick_v1"):
+        manifest_ver = "aa_quick_v1"
+        exclude_if_keys = frozenset()
+        excluded_ids = []
+    else:
+        raise ValueError(f"Unsupported manifest version: {version!r} (expected 'v1' or 'v2')")
+
     rng = random.Random(seed)
     datasets = {
         "livecodebench_v6": _sample_livecodebench(cache_root, rng),
         "scicode": _sample_scicode(cache_root, rng),
         "aime25": _sample_aime25(cache_root, rng),
-        "ifbench": _sample_ifbench(cache_root, rng),
+        "ifbench": _sample_ifbench(cache_root, rng, exclude_keys=exclude_if_keys),
     }
     counts = {name: len(block["selected"]) for name, block in datasets.items()}
-    return {
-        "version": MANIFEST_VERSION,
+    manifest: dict[str, Any] = {
+        "version": manifest_ver,
+        "manifest_version": manifest_ver,
         "seed": seed,
         "total_tasks": sum(counts.values()),
         "counts": counts,
+        "excluded_known_bad_ids": excluded_ids,
         "sampling_rule": (
             "Deterministic stratified sampling via random.Random(42) after sorting each stratum by canonical ID. "
             "livecodebench_v6: 4 easy, 8 medium, 4 hard (16). "
             "scicode: 2 problems from each of 6 explicitly mapped scientific domains (12). "
             "aime25: 6 early (pos 0-4), 4 mid (pos 5-9), 6 late (pos 10-14) mod 15 across AIME I & II (16). "
-            "ifbench: 2 tasks from each of 7 instruction constraint prefixes (rarest-first, deduplicated) "
-            "plus 2 multi-constraint tasks (16)."
+            "ifbench: 2 tasks from each of 7 instruction constraint prefixes (rarest-first, deduplicated, "
+            "excluding known-unsatisfiable IDs in v2) plus 2 multi-constraint tasks (16)."
         ),
         "datasets": datasets,
     }
+    return manifest
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Generate deterministic AA Quick Profile manifest.")
     parser.add_argument("--cache-root", type=Path, default=DEFAULT_CACHE_ROOT)
-    parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
+    parser.add_argument("--version", choices=("v1", "v2"), default="v2")
+    parser.add_argument("--output", type=Path, default=None)
     parser.add_argument("--seed", type=int, default=SEED)
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
-    manifest = build_manifest(args.cache_root, seed=args.seed)
-    args.output.parent.mkdir(parents=True, exist_ok=True)
+    manifest = build_manifest(args.cache_root, seed=args.seed, version=args.version)
+    output_path = args.output or (Path(__file__).resolve().parent / f"{manifest['version']}.json")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
     rendered = json.dumps(manifest, indent=2, ensure_ascii=False) + "\n"
-    args.output.write_text(rendered, encoding="utf-8", newline="\n")
-    print(f"Wrote {args.output} ({manifest['total_tasks']} tasks: {manifest['counts']})")
+    output_path.write_text(rendered, encoding="utf-8", newline="\n")
+    print(f"Wrote {output_path} ({manifest['total_tasks']} tasks: {manifest['counts']})")
     return 0
 
 

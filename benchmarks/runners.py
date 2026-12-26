@@ -21,11 +21,19 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
+from benchmarks.adapters.peer_cli import STRIPPED_SEARCH_ENV_KEYS
+from benchmarks.core.failure_tags import classify_failure
+from benchmarks.core.telemetry import (
+    Turn0Breakdown,
+    estimate_cost_usd,
+    parse_penna_stream_events,
+)
+from benchmarks.core.trace_bridge import attach_verifier_signal
 from benchmarks.tasks import GradeResult, TaskSpec
 
 BENCH_ROOT = Path(__file__).resolve().parent
@@ -36,6 +44,9 @@ MCODE_CMD = BENCH_ROOT / ".tools" / "node_modules" / ".bin" / ("mcode.cmd" if sy
 _MAX_TOOL_ERROR_SAMPLES = 5
 _MAX_TOOL_ERROR_CHARS = 160
 _MAX_DELIVERABLE_BYTES = 512 * 1024
+_MAX_SNAPSHOT_FILE_BYTES = 512 * 1024
+_MAX_SNAPSHOT_TOTAL_BYTES = 2 * 1024 * 1024
+_SNAPSHOT_SKIP_DIRS = frozenset({".git", "__pycache__", ".penna", ".venv", "node_modules"})
 
 
 def _format_tool_error_sample(name: str, detail: object) -> str:
@@ -81,6 +92,13 @@ class RunMetrics:
     memories_selected: int = 0
     subagent_spawns: int = 0
     worktrees_created: int = 0
+    trial_idx: int = 0
+    cost_usd: float | None = None
+    failure_category: str = ""
+    edit_attempts: int = 0
+    edit_failures: int = 0
+    turn0_breakdown: dict[str, int] = field(default_factory=dict)
+    snapshot_path: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -141,8 +159,7 @@ def _read_solution_bytes(sandbox: Path) -> bytes | None:
 
 
 def _snapshot_deliverable(
-    harness: str,
-    task_id: str,
+    stem: str,
     sandbox: Path,
     artifact_dir: Path,
     *,
@@ -154,9 +171,99 @@ def _snapshot_deliverable(
         return ""
     if initial_bytes is not None and data == initial_bytes:
         return ""
-    dest = artifact_dir / f"{harness}__{task_id}.solution.py"
+    dest = artifact_dir / f"{stem}.solution.py"
     dest.write_bytes(data)
     return _relative_artifact_path(artifact_dir, dest)
+
+
+def _capture_sandbox_text_files(sandbox: Path) -> dict[str, str]:
+    """Capture UTF-8 text files inside sandbox (<= 512KB/file) for pre/post diffing."""
+    captured: dict[str, str] = {}
+    if not sandbox.is_dir():
+        return captured
+    root = sandbox.resolve()
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in _SNAPSHOT_SKIP_DIRS)
+        cur_dir = Path(dirpath)
+        for fname in sorted(filenames):
+            fpath = cur_dir / fname
+            if fpath.is_symlink() or not fpath.is_file():
+                continue
+            try:
+                size = fpath.stat().st_size
+                if size > _MAX_SNAPSHOT_FILE_BYTES:
+                    continue
+                raw = fpath.read_bytes()
+            except OSError:
+                continue
+            if b"\x00" in raw:
+                continue
+            try:
+                text = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+            rel = fpath.relative_to(root).as_posix()
+            captured[rel] = text
+    return captured
+
+
+def _snapshot_workspace_files(
+    stem: str,
+    sandbox: Path,
+    artifact_dir: Path,
+    *,
+    initial_files: Mapping[str, str],
+) -> str:
+    """Persist modified/created sandbox UTF-8 text files (<= 512KB/file, <= 2MB total) for --regrade."""
+    post_files = _capture_sandbox_text_files(sandbox)
+    changed: dict[str, str] = {}
+    total_bytes = 0
+    for rel in sorted(post_files):
+        text = post_files[rel]
+        if initial_files.get(rel) == text:
+            continue
+        encoded_len = len(text.encode("utf-8"))
+        if encoded_len > _MAX_SNAPSHOT_FILE_BYTES:
+            continue
+        if total_bytes + encoded_len > _MAX_SNAPSHOT_TOTAL_BYTES:
+            continue
+        changed[rel] = text
+        total_bytes += encoded_len
+
+    deleted = sorted(rel for rel in initial_files if rel not in post_files)
+    if not changed and not deleted:
+        return ""
+
+    payload: dict[str, object] = {
+        "schema_version": 1,
+        "files": changed,
+    }
+    if deleted:
+        payload["deleted"] = deleted
+    dest = artifact_dir / f"{stem}.snapshot.json"
+    dest.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return _relative_artifact_path(artifact_dir, dest)
+
+
+def _finalize_run_metrics(
+    metrics: RunMetrics,
+    *,
+    model: str,
+    tool_trace: Sequence[Mapping[str, object]] = (),
+) -> RunMetrics:
+    """Populate derived USD cost and failure taxonomy classification on RunMetrics."""
+    metrics.cost_usd = estimate_cost_usd(
+        model,
+        prompt_tokens=metrics.prompt_tokens,
+        cached_tokens=metrics.cached_tokens,
+        completion_tokens=metrics.completion_tokens,
+    )
+    if not metrics.passed:
+        classification = classify_failure(metrics.to_dict(), tool_trace=tool_trace)
+        metrics.failure_category = classification.category if classification is not None else ""
+    else:
+        metrics.failure_category = ""
+    return metrics
 
 
 def _kill_process_tree(proc: subprocess.Popen[Any]) -> None:
@@ -290,185 +397,86 @@ def _is_loop_abort_text(text: str) -> bool:
     )
 
 
+def _turn0_breakdown_to_dict(breakdown: Turn0Breakdown | None) -> dict[str, int]:
+    if breakdown is None:
+        return {}
+    return {
+        "system_tokens": breakdown.system_tokens,
+        "tool_schema_tokens": breakdown.tool_schema_tokens,
+        "memory_tokens": breakdown.memory_tokens,
+        "user_tokens": breakdown.user_tokens,
+        "total_turn1_prompt_tokens": breakdown.total_turn1_prompt_tokens,
+    }
+
+
 def parse_penna_telemetry(
     stdout_events: list[dict[str, Any]],
     trace_events: list[dict[str, Any]],
 ) -> dict[str, Any]:
     """Extract normalized metrics from Penna stream-json + trace events.jsonl."""
-    final_text = ""
-    text_chunks: list[str] = []
-    stop_reason = ""
-    turns = 0
-    tool_calls = 0
-    tool_errors = 0
-    tool_error_samples: list[str] = []
-    tool_trace: list[dict[str, Any]] = []
-    loop_aborted = False
-    harness_error = ""
-    compaction_count = 0
-    memories_selected = 0
-    subagent_spawns = 0
-    worktrees_created = 0
+    tool_trace: list[dict[str, object]] = []
+    stdout_tel = parse_penna_stream_events(stdout_events, tool_trace=tool_trace)
+    trace_tel = parse_penna_stream_events(trace_events) if trace_events else None
 
-    # Parse stdout stream-json for execution flow, final_text, tool trace, errors
+    harness_error = ""
     for ev in stdout_events:
         etype = str(ev.get("type") or "")
-        if etype == "text_delta":
-            text_chunks.append(str(ev.get("text") or ""))
-        elif etype == "stream_restart":
-            text_chunks.clear()
-        elif etype == "compaction_done":
-            compaction_count += 1
-        elif etype == "memory_selected":
-            mems = ev.get("memories")
-            memories_selected += len(mems) if isinstance(mems, list) else 1
-        elif etype == "subagent_spawned":
-            subagent_spawns += 1
-        elif etype == "worktree_created":
-            worktrees_created += 1
-        elif etype == "tool_call":
-            tool_calls += 1
-            tool_trace.append({
-                "event": "tool_call",
-                "id": ev.get("id", ""),
-                "name": ev.get("name", ""),
-                "args": ev.get("args", {}),
-            })
-        elif etype == "tool_result":
-            is_err = bool(ev.get("is_error"))
-            if is_err:
-                tool_errors += 1
-                if len(tool_error_samples) < _MAX_TOOL_ERROR_SAMPLES:
-                    detail = ev.get("content") or ev.get("error") or ev.get("message")
-                    if not detail and ev.get("exit_code") is not None:
-                        detail = f"exit_code={ev.get('exit_code')}"
-                    tool_error_samples.append(_format_tool_error_sample(str(ev.get("name") or ""), detail))
-            tool_trace.append({
-                "event": "tool_result",
-                "id": ev.get("tool_call_id", ""),
-                "name": ev.get("name", ""),
-                "is_error": is_err,
-                "exit_code": ev.get("exit_code"),
-            })
-        elif etype == "turn_end":
-            t = int(ev.get("turn") or 0) + 1
-            turns = max(turns, t)
-        elif etype == "repetition_warning":
-            loop_aborted = True
-        elif etype == "notice":
-            if _is_loop_abort_text(str(ev.get("text") or "")):
-                loop_aborted = True
-        elif etype == "error":
+        if etype == "error":
             harness_error = str(ev.get("message") or "penna error")
-            if _is_loop_abort_text(harness_error):
-                loop_aborted = True
-        elif etype == "done":
-            final_text = str(ev.get("final_text") or "")
-            stop_reason = str(ev.get("stop_reason") or "")
-            if int(ev.get("turns") or 0) > 0:
-                turns = int(ev["turns"])
-            if stop_reason in ("max_turns", "token_budget"):
-                loop_aborted = True
-            elif stop_reason == "error":
-                raw_term = ev.get("terminal")
-                term = raw_term if isinstance(raw_term, dict) else {}
-                harness_error = str(term.get("message") or harness_error or "stop_reason=error")
-                if _is_loop_abort_text(harness_error):
-                    loop_aborted = True
-
-    if not final_text and text_chunks:
-        final_text = "".join(text_chunks)
-
-    # Parse real usage & sampling from trace events.jsonl (preferred), falling back to stdout stream-json
-    prompt_tokens = 0
-    cached_tokens = 0
-    completion_tokens = 0
-    turn1_prompt_tokens = 0
-    turn1_cached_tokens = 0
-    saw_turn1 = False
-    sampling_params: dict[str, Any] = {}
-
-    trace_usage_rows = [e for e in trace_events if e.get("type") == "usage"]
-    trace_model_calls = [e for e in trace_events if e.get("type") == "model_call"]
-
-    for mc in trace_model_calls:
-        if isinstance(mc.get("sampling"), dict) and mc["sampling"]:
-            # Prefer lead turn sampling over aux roles
-            if mc.get("role") == "turn" or not sampling_params:
-                sampling_params = dict(mc["sampling"])
-
-    if trace_usage_rows:
-        for u in trace_usage_rows:
-            p = int(u.get("prompt_tokens") or 0)
-            c = int(u.get("cached_tokens") or 0)
-            if not saw_turn1:
-                turn1_prompt_tokens = p
-                turn1_cached_tokens = c
-                saw_turn1 = True
-            prompt_tokens += p
-            cached_tokens += c
-            completion_tokens += int(u.get("completion_tokens") or 0)
-    elif trace_model_calls:
-        for mc in trace_model_calls:
-            u = mc.get("usage") or {}
-            p = int(u.get("prompt_tokens") or 0)
-            c = int(u.get("cached_tokens") or 0)
-            if not saw_turn1:
-                turn1_prompt_tokens = p
-                turn1_cached_tokens = c
-                saw_turn1 = True
-            prompt_tokens += p
-            cached_tokens += c
-            completion_tokens += int(u.get("completion_tokens") or 0)
-    else:
-        for ev in stdout_events:
-            if ev.get("type") == "usage":
-                p = int(ev.get("prompt_tokens") or 0)
-                c = int(ev.get("cached_tokens") or 0)
-                if not saw_turn1:
-                    turn1_prompt_tokens = p
-                    turn1_cached_tokens = c
-                    saw_turn1 = True
-                prompt_tokens += p
-                cached_tokens += c
-                completion_tokens += int(ev.get("completion_tokens") or 0)
-
-    # Also check trace for circuit_open / loop guard / repetition warnings if stdout missed them
-    for ev in trace_events:
-        etype = str(ev.get("type") or "")
-        if etype == "repetition_warning":
-            loop_aborted = True
-        elif etype == "notice" and _is_loop_abort_text(str(ev.get("text") or "")):
-            loop_aborted = True
-        elif etype == "error" and _is_loop_abort_text(str(ev.get("message") or "")):
-            loop_aborted = True
         elif etype == "done" and str(ev.get("stop_reason") or "") == "error":
             raw_term = ev.get("terminal")
-            term = raw_term if isinstance(raw_term, dict) else {}
-            if _is_loop_abort_text(str(term.get("message") or "")):
-                loop_aborted = True
+            term = raw_term if isinstance(raw_term, Mapping) else {}
+            harness_error = str(term.get("message") or harness_error or "stop_reason=error")
+
+    sampling_params: dict[str, object] = {}
+    trace_has_usage = False
+    for ev in trace_events:
+        etype = str(ev.get("type") or "")
+        if etype in ("usage", "turn_usage"):
+            trace_has_usage = True
+        elif etype == "model_call":
+            raw_usage = ev.get("usage")
+            if isinstance(raw_usage, Mapping):
+                trace_has_usage = True
+            raw_sampling = ev.get("sampling")
+            if isinstance(raw_sampling, Mapping) and raw_sampling:
+                if ev.get("role") == "turn" or not sampling_params:
+                    sampling_params = {str(k): v for k, v in raw_sampling.items()}
+
+    usage_tel = trace_tel if (trace_tel is not None and trace_has_usage) else stdout_tel
+    loop_aborted = stdout_tel.loop_aborted or (trace_tel.loop_aborted if trace_tel is not None else False)
+    breakdown = (
+        trace_tel.turn0_breakdown
+        if (trace_tel is not None and trace_tel.turn0_breakdown is not None)
+        else stdout_tel.turn0_breakdown
+    )
 
     return {
-        "final_text": final_text,
-        "stop_reason": stop_reason,
-        "turns": turns,
-        "prompt_tokens": prompt_tokens,
-        "cached_tokens": cached_tokens,
-        "completion_tokens": completion_tokens,
-        "turn1_prompt_tokens": turn1_prompt_tokens,
-        "turn1_cached_tokens": turn1_cached_tokens,
-        "kv_cache_hit_pct": _compute_kv_cache_hit_pct(prompt_tokens, cached_tokens),
-        "tool_calls": tool_calls,
-        "tool_errors": tool_errors,
-        "tool_error_samples": tool_error_samples,
+        "final_text": stdout_tel.final_text,
+        "stop_reason": stdout_tel.stop_reason,
+        "turns": stdout_tel.turns,
+        "prompt_tokens": usage_tel.prompt_tokens,
+        "cached_tokens": usage_tel.cached_tokens,
+        "completion_tokens": usage_tel.completion_tokens,
+        "turn1_prompt_tokens": usage_tel.turn1_prompt_tokens,
+        "turn1_cached_tokens": usage_tel.turn1_cached_tokens,
+        "kv_cache_hit_pct": usage_tel.kv_cache_hit_pct,
+        "tool_calls": stdout_tel.tool_calls,
+        "tool_errors": stdout_tel.tool_errors,
+        "tool_error_samples": list(stdout_tel.tool_error_samples),
         "tool_trace": tool_trace,
         "loop_aborted": loop_aborted,
         "sampling_params": sampling_params,
         "harness_error": harness_error,
-        "compaction_count": compaction_count,
-        "memories_selected": memories_selected,
-        "subagent_spawns": subagent_spawns,
-        "worktrees_created": worktrees_created,
+        "compaction_count": stdout_tel.compaction_count,
+        "memories_selected": stdout_tel.memories_selected,
+        "subagent_spawns": stdout_tel.subagent_spawns,
+        "worktrees_created": stdout_tel.worktrees_created,
+        "edit_attempts": stdout_tel.edit_attempts,
+        "edit_failures": stdout_tel.edit_failures,
+        "per_tool_calls": dict(stdout_tel.per_tool_calls),
+        "per_tool_errors": dict(stdout_tel.per_tool_errors),
+        "turn0_breakdown": _turn0_breakdown_to_dict(breakdown),
     }
 
 
@@ -524,6 +532,7 @@ class PennaRunner:
         allow_memory_write: bool | None = None,
         loop_guard_enabled: bool | None = None,
         disable_subagents: bool = False,
+        eager_tools: bool = False,
     ) -> None:
         self.name = name
         self.base_url = base_url
@@ -542,6 +551,7 @@ class PennaRunner:
         self.allow_memory_write = allow_memory_write
         self.loop_guard_enabled = loop_guard_enabled
         self.disable_subagents = bool(disable_subagents)
+        self.eager_tools = bool(eager_tools)
 
     def _prepare_isolation(self, penna_home: Path, env: dict[str, str]) -> None:
         """Apply web-tool disablement, locked sampling params, and ablation knobs."""
@@ -591,6 +601,9 @@ class PennaRunner:
             config_block["loop_guard_rules"] = enabled
             config_block["loop_guard_state"] = enabled
             config_block["loop_guard_llm"] = enabled
+        if self.eager_tools:
+            config_block["deferred_tools"] = False
+            env["AGENT_DEFERRED_TOOLS"] = "0"
 
         if config_block:
             settings_doc["config"] = config_block
@@ -626,8 +639,15 @@ class PennaRunner:
         cmd.extend(["-p", prompt])
         return cmd
 
-    def run_task(self, task: TaskSpec, *, artifact_dir: Path) -> RunMetrics:
+    def run_task(
+        self,
+        task: TaskSpec,
+        *,
+        artifact_dir: Path,
+        artifact_stem: str | None = None,
+    ) -> RunMetrics:
         artifact_dir.mkdir(parents=True, exist_ok=True)
+        stem = artifact_stem or f"{self.name}__{task.id}"
         with tempfile.TemporaryDirectory(prefix=f"penna_bench_{task.id}_") as tmp:
             tmp_root = Path(tmp)
             sandbox = tmp_root / "sandbox"
@@ -638,6 +658,7 @@ class PennaRunner:
 
             task.prepare_sandbox(sandbox)
             initial_solution = _read_solution_bytes(sandbox)
+            initial_files = _capture_sandbox_text_files(sandbox)
 
             env = os.environ.copy()
             env["HOME"] = str(iso_home)
@@ -666,6 +687,8 @@ class PennaRunner:
                 "completion_tokens": 0,
                 "tool_calls": 0,
                 "tool_errors": 0,
+                "edit_attempts": 0,
+                "edit_failures": 0,
                 "compaction_count": 0,
                 "memories_selected": 0,
                 "subagent_spawns": 0,
@@ -714,7 +737,7 @@ class PennaRunner:
                 )
                 elapsed_s = round(setup_elapsed + eval_elapsed, 3)
 
-            raw_stdout_path = artifact_dir / f"{self.name}__{task.id}.stream.jsonl"
+            raw_stdout_path = artifact_dir / f"{stem}.stream.jsonl"
             combined_stream = (
                 "\n".join([*setup_stdout_parts, stdout])
                 if (setup_prompts and setup_failed_rc == 0 and not setup_timed_out)
@@ -723,10 +746,11 @@ class PennaRunner:
             raw_stdout_path.write_text(combined_stream, encoding="utf-8", errors="replace")
 
             trace_dir_path = ""
+            trace_dir_copy: Path | None = None
             trace_events: list[dict[str, Any]] = []
             trace_file = _find_latest_penna_trace(penna_home, sandbox)
             if trace_file is not None and trace_file.is_file():
-                trace_dir_copy = artifact_dir / f"{self.name}__{task.id}.trace"
+                trace_dir_copy = artifact_dir / f"{stem}.trace"
                 if trace_dir_copy.exists():
                     shutil.rmtree(trace_dir_copy)
                 shutil.copytree(trace_file.parent, trace_dir_copy)
@@ -737,7 +761,10 @@ class PennaRunner:
             tel = parse_penna_telemetry(stdout_events, trace_events)
             observed_sampling = tel["sampling_params"] or dict(self.sampling_params)
             deliverable_path = _snapshot_deliverable(
-                self.name, task.id, sandbox, artifact_dir, initial_bytes=initial_solution
+                stem, sandbox, artifact_dir, initial_bytes=initial_solution
+            )
+            snapshot_path = _snapshot_workspace_files(
+                stem, sandbox, artifact_dir, initial_files=initial_files
             )
 
             grade = _evaluate_strict(
@@ -751,11 +778,20 @@ class PennaRunner:
                 harness_error=tel["harness_error"],
             )
 
+            if trace_dir_copy is not None and trace_dir_copy.is_dir():
+                attach_verifier_signal(
+                    trace_dir_copy,
+                    task_id=task.id,
+                    passed=grade.passed,
+                    reason=grade.reason,
+                    details=grade.details,
+                )
+
             total_prompt = tel["prompt_tokens"] + setup_tel_agg["prompt_tokens"]
             total_cached = tel["cached_tokens"] + setup_tel_agg["cached_tokens"]
             total_comp = tel["completion_tokens"] + setup_tel_agg["completion_tokens"]
 
-            return RunMetrics(
+            metrics = RunMetrics(
                 harness=self.name,
                 task_id=task.id,
                 axis=task.axis,
@@ -789,7 +825,12 @@ class PennaRunner:
                 memories_selected=tel["memories_selected"] + setup_tel_agg["memories_selected"],
                 subagent_spawns=tel["subagent_spawns"] + setup_tel_agg["subagent_spawns"],
                 worktrees_created=tel["worktrees_created"] + setup_tel_agg["worktrees_created"],
+                edit_attempts=int(tel.get("edit_attempts") or 0) + setup_tel_agg["edit_attempts"],
+                edit_failures=int(tel.get("edit_failures") or 0) + setup_tel_agg["edit_failures"],
+                turn0_breakdown=dict(tel.get("turn0_breakdown") or {}),
+                snapshot_path=snapshot_path,
             )
+            return _finalize_run_metrics(metrics, model=self.model, tool_trace=tel["tool_trace"])
 
 
 # ---------------------------------------------------------------------------
@@ -813,6 +854,9 @@ def parse_mcode_telemetry(stdout_events: list[dict[str, Any]]) -> dict[str, Any]
     loop_aborted = False
 
     usage_dict: dict[str, Any] = {}
+    turn1_prompt_tokens = 0
+    turn1_cached_tokens = 0
+    saw_turn1_usage = False
     assistant_steps: set[str] = set()
     turn_events = 0
     seen_tool_ids: set[str] = set()
@@ -857,8 +901,17 @@ def parse_mcode_telemetry(stdout_events: list[dict[str, Any]]) -> dict[str, Any]
                     })
         elif etype == "turn.completed":
             turn_events += 1
-            if isinstance(ev.get("usage"), dict) and ev["usage"]:
-                usage_dict = dict(ev["usage"])
+            raw_usage = ev.get("usage")
+            if isinstance(raw_usage, dict) and raw_usage:
+                usage_dict = dict(raw_usage)
+                if not saw_turn1_usage:
+                    turn1_prompt_tokens = int(
+                        raw_usage.get("inputTokens") or raw_usage.get("prompt_tokens") or 0
+                    )
+                    turn1_cached_tokens = int(
+                        raw_usage.get("cacheReadTokens") or raw_usage.get("cached_tokens") or 0
+                    )
+                    saw_turn1_usage = True
         elif etype == "turn.failed":
             turn_events += 1
             st = str(ev.get("status") or "failed")
@@ -897,6 +950,9 @@ def parse_mcode_telemetry(stdout_events: list[dict[str, Any]]) -> dict[str, Any]
     cached_tokens = int(usage_dict.get("cacheReadTokens") or usage_dict.get("cached_tokens") or 0)
     completion_tokens = int(usage_dict.get("outputTokens") or usage_dict.get("completion_tokens") or 0)
     turns = max(len(assistant_steps), turn_events)
+    if not saw_turn1_usage and turns == 1:
+        turn1_prompt_tokens = prompt_tokens
+        turn1_cached_tokens = cached_tokens
 
     return {
         "final_text": final_text,
@@ -909,8 +965,8 @@ def parse_mcode_telemetry(stdout_events: list[dict[str, Any]]) -> dict[str, Any]
         "tool_calls": tool_calls,
         "tool_errors": tool_errors,
         "tool_error_samples": tool_error_samples,
-        "turn1_prompt_tokens": prompt_tokens if turns == 1 else 0,
-        "turn1_cached_tokens": cached_tokens if turns == 1 else 0,
+        "turn1_prompt_tokens": turn1_prompt_tokens,
+        "turn1_cached_tokens": turn1_cached_tokens,
         "tool_trace": tool_trace,
         "loop_aborted": loop_aborted,
         "timed_out_event": timed_out_event,
@@ -955,6 +1011,8 @@ class McodeRunner:
         prompt_mode: str = "coding",
         context_mode: str = "standard",
         context_limit: int = 131072,
+        disable_web: bool = True,
+        sampling_params: Mapping[str, object] | None = None,
     ) -> None:
         self.base_url = base_url
         self.model = model
@@ -964,6 +1022,10 @@ class McodeRunner:
         self.prompt_mode = prompt_mode
         self.context_mode = context_mode
         self.context_limit = context_limit
+        self.disable_web = bool(disable_web)
+        self.sampling_params = {
+            str(k): v for k, v in (sampling_params or {}).items() if v is not None
+        }
         self._provider_home_ctx: tempfile.TemporaryDirectory[str] | None = None
         self._provider_home: Path | None = None
         self._template_lock = threading.Lock()
@@ -1017,8 +1079,15 @@ class McodeRunner:
             self._provider_home_ctx = None
             self._provider_home = None
 
-    def run_task(self, task: TaskSpec, *, artifact_dir: Path) -> RunMetrics:
+    def run_task(
+        self,
+        task: TaskSpec,
+        *,
+        artifact_dir: Path,
+        artifact_stem: str | None = None,
+    ) -> RunMetrics:
         artifact_dir.mkdir(parents=True, exist_ok=True)
+        stem = artifact_stem or f"{self.name}__{task.id}"
         tpl_home = self._ensure_provider_template()
 
         with tempfile.TemporaryDirectory(prefix=f"mcode_bench_{task.id}_") as tmp:
@@ -1035,8 +1104,12 @@ class McodeRunner:
 
             task.prepare_sandbox(sandbox)
             initial_solution = _read_solution_bytes(sandbox)
+            initial_files = _capture_sandbox_text_files(sandbox)
 
             env = os.environ.copy()
+            if self.disable_web:
+                for key in STRIPPED_SEARCH_ENV_KEYS | _PENNA_SEARCH_ENV_NAMES:
+                    env.pop(key, None)
             env["HOME"] = str(iso_home)
             env["USERPROFILE"] = str(iso_home)
             env["MCODE_LOCAL_KEY"] = self.api_key
@@ -1069,14 +1142,17 @@ class McodeRunner:
                 timeout_s=self.timeout_s + 15.0,
             )
 
-            raw_stdout_path = artifact_dir / f"{self.name}__{task.id}.stream.jsonl"
+            raw_stdout_path = artifact_dir / f"{stem}.stream.jsonl"
             raw_stdout_path.write_text(stdout, encoding="utf-8", errors="replace")
 
             stdout_events = _parse_jsonl_lines(stdout)
             tel = parse_mcode_telemetry(stdout_events)
             timed_out = sub_timed_out or bool(tel["timed_out_event"])
             deliverable_path = _snapshot_deliverable(
-                self.name, task.id, sandbox, artifact_dir, initial_bytes=initial_solution
+                stem, sandbox, artifact_dir, initial_bytes=initial_solution
+            )
+            snapshot_path = _snapshot_workspace_files(
+                stem, sandbox, artifact_dir, initial_files=initial_files
             )
 
             grade = _evaluate_strict(
@@ -1089,15 +1165,18 @@ class McodeRunner:
                 timeout_s=self.timeout_s,
                 harness_error=tel["harness_error"],
             )
+            grade_details = dict(grade.details)
+            if self.sampling_params:
+                grade_details["mcode_sampling_unverified"] = True
 
-            return RunMetrics(
+            metrics = RunMetrics(
                 harness=self.name,
                 task_id=task.id,
                 axis=task.axis,
                 source_dataset=task.source_dataset,
                 passed=grade.passed,
                 grade_reason=grade.reason,
-                grade_details=grade.details,
+                grade_details=grade_details,
                 elapsed_s=elapsed_s,
                 rc=rc,
                 timed_out=timed_out,
@@ -1115,10 +1194,13 @@ class McodeRunner:
                 sampling_params=tel["sampling_params"],
                 final_text=tel["final_text"],
                 stop_reason=tel["stop_reason"],
+                web_disabled=self.disable_web,
                 raw_events_path=_relative_artifact_path(artifact_dir, raw_stdout_path),
                 stderr_tail=stderr[-1000:],
                 deliverable_path=deliverable_path,
+                snapshot_path=snapshot_path,
             )
+            return _finalize_run_metrics(metrics, model=self.model, tool_trace=tel["tool_trace"])
 
 
 # ---------------------------------------------------------------------------
@@ -1438,8 +1520,15 @@ class RawModelRunner:
         self.timeout_s = timeout_s
         self.sampling_params = {k: v for k, v in (sampling_params or {}).items() if v is not None}
 
-    def run_task(self, task: TaskSpec, *, artifact_dir: Path) -> RunMetrics:
+    def run_task(
+        self,
+        task: TaskSpec,
+        *,
+        artifact_dir: Path,
+        artifact_stem: str | None = None,
+    ) -> RunMetrics:
         artifact_dir.mkdir(parents=True, exist_ok=True)
+        stem = artifact_stem or f"{self.name}__{task.id}"
         started = time.perf_counter()
         events: list[dict[str, Any]] = []
         with tempfile.TemporaryDirectory(prefix=f"raw_bench_{task.id}_") as tmp:
@@ -1447,6 +1536,7 @@ class RawModelRunner:
             sandbox.mkdir(parents=True, exist_ok=True)
             task.prepare_sandbox(sandbox)
             initial_solution = _read_solution_bytes(sandbox)
+            initial_files = _capture_sandbox_text_files(sandbox)
 
             messages = [
                 {"role": "system", "content": RAW_SYSTEM_PROMPT},
@@ -1488,10 +1578,13 @@ class RawModelRunner:
                 events.append({"type": "error", "turn": 1, "message": err, "timed_out": timed_out})
                 rc = -1
 
-            raw_path = artifact_dir / f"{self.name}__{task.id}.stream.jsonl"
+            raw_path = artifact_dir / f"{stem}.stream.jsonl"
             _write_jsonl(raw_path, events)
             deliverable_path = _snapshot_deliverable(
-                self.name, task.id, sandbox, artifact_dir, initial_bytes=initial_solution
+                stem, sandbox, artifact_dir, initial_bytes=initial_solution
+            )
+            snapshot_path = _snapshot_workspace_files(
+                stem, sandbox, artifact_dir, initial_files=initial_files
             )
 
             grade = _evaluate_strict(
@@ -1504,7 +1597,7 @@ class RawModelRunner:
                 timeout_s=self.timeout_s,
                 harness_error=harness_error,
             )
-            return RunMetrics(
+            metrics = RunMetrics(
                 harness=self.name,
                 task_id=task.id,
                 axis=task.axis,
@@ -1532,7 +1625,9 @@ class RawModelRunner:
                 raw_events_path=_relative_artifact_path(artifact_dir, raw_path),
                 stderr_tail=harness_error[-1000:],
                 deliverable_path=deliverable_path,
+                snapshot_path=snapshot_path,
             )
+            return _finalize_run_metrics(metrics, model=self.model)
 
 
 # ---------------------------------------------------------------------------
@@ -1559,8 +1654,15 @@ class MinimalLoopRunner:
         self.sampling_params = {k: v for k, v in (sampling_params or {}).items() if v is not None}
         self.max_steps = max_steps
 
-    def run_task(self, task: TaskSpec, *, artifact_dir: Path) -> RunMetrics:
+    def run_task(
+        self,
+        task: TaskSpec,
+        *,
+        artifact_dir: Path,
+        artifact_stem: str | None = None,
+    ) -> RunMetrics:
         artifact_dir.mkdir(parents=True, exist_ok=True)
+        stem = artifact_stem or f"{self.name}__{task.id}"
         started = time.perf_counter()
         deadline = started + self.timeout_s
         events: list[dict[str, Any]] = []
@@ -1581,6 +1683,7 @@ class MinimalLoopRunner:
             sandbox.mkdir(parents=True, exist_ok=True)
             task.prepare_sandbox(sandbox)
             initial_solution = _read_solution_bytes(sandbox)
+            initial_files = _capture_sandbox_text_files(sandbox)
 
             messages: list[dict[str, Any]] = [
                 {"role": "system", "content": MINIMAL_SYSTEM_PROMPT},
@@ -1694,10 +1797,13 @@ class MinimalLoopRunner:
                 stop_reason = "max_steps"
 
             elapsed_s = round(time.perf_counter() - started, 3)
-            raw_path = artifact_dir / f"{self.name}__{task.id}.stream.jsonl"
+            raw_path = artifact_dir / f"{stem}.stream.jsonl"
             _write_jsonl(raw_path, events)
             deliverable_path = _snapshot_deliverable(
-                self.name, task.id, sandbox, artifact_dir, initial_bytes=initial_solution
+                stem, sandbox, artifact_dir, initial_bytes=initial_solution
+            )
+            snapshot_path = _snapshot_workspace_files(
+                stem, sandbox, artifact_dir, initial_files=initial_files
             )
 
             grade = _evaluate_strict(
@@ -1710,7 +1816,7 @@ class MinimalLoopRunner:
                 timeout_s=self.timeout_s,
                 harness_error=harness_error,
             )
-            return RunMetrics(
+            metrics = RunMetrics(
                 harness=self.name,
                 task_id=task.id,
                 axis=task.axis,
@@ -1739,7 +1845,9 @@ class MinimalLoopRunner:
                 raw_events_path=_relative_artifact_path(artifact_dir, raw_path),
                 stderr_tail=harness_error[-1000:],
                 deliverable_path=deliverable_path,
+                snapshot_path=snapshot_path,
             )
+            return _finalize_run_metrics(metrics, model=self.model, tool_trace=tool_trace)
 
 
 # ---------------------------------------------------------------------------
@@ -1835,6 +1943,17 @@ RUNNER_REGISTRY: dict[str, RunnerFactory] = {
         context_tokens=cfg.context_tokens,
         disable_subagents=True,
     ),
+    "penna_eager_tools": lambda cfg: PennaRunner(
+        name="penna_eager_tools",
+        base_url=cfg.base_url,
+        model=cfg.model,
+        api_key=cfg.api_key,
+        timeout_s=cfg.timeout_s,
+        sampling_params=cfg.sampling_params,
+        disable_web=cfg.disable_web,
+        context_tokens=cfg.context_tokens,
+        eager_tools=True,
+    ),
     "mcode": lambda cfg: McodeRunner(
         base_url=cfg.base_url,
         model=cfg.model,
@@ -1843,6 +1962,8 @@ RUNNER_REGISTRY: dict[str, RunnerFactory] = {
         max_steps=cfg.mcode_max_steps,
         prompt_mode=cfg.mcode_prompt_mode,
         context_mode=cfg.mcode_context_mode,
+        disable_web=cfg.disable_web,
+        sampling_params=cfg.sampling_params,
     ),
 }
 

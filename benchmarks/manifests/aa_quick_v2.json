@@ -1,0 +1,534 @@
+{
+  "version": "aa_quick_v2",
+  "manifest_version": "aa_quick_v2",
+  "seed": 42,
+  "total_tasks": 60,
+  "counts": {
+    "livecodebench_v6": 16,
+    "scicode": 12,
+    "aime25": 16,
+    "ifbench": 16
+  },
+  "excluded_known_bad_ids": [
+    "aa_ifbench_212"
+  ],
+  "sampling_rule": "Deterministic stratified sampling via random.Random(42) after sorting each stratum by canonical ID. livecodebench_v6: 4 easy, 8 medium, 4 hard (16). scicode: 2 problems from each of 6 explicitly mapped scientific domains (12). aime25: 6 early (pos 0-4), 4 mid (pos 5-9), 6 late (pos 10-14) mod 15 across AIME I & II (16). ifbench: 2 tasks from each of 7 instruction constraint prefixes (rarest-first, deduplicated, excluding known-unsatisfiable IDs in v2) plus 2 multi-constraint tasks (16).",
+  "datasets": {
+    "livecodebench_v6": {
+      "source_file": "benchmarks/.cache/aa/livecodebench/test6.jsonl",
+      "pool_size": 175,
+      "stratum_counts": {
+        "easy": 43,
+        "hard": 80,
+        "medium": 52
+      },
+      "target_quotas": {
+        "easy": 4,
+        "medium": 8,
+        "hard": 4
+      },
+      "selected": [
+        {
+          "task_id": "abc399_b",
+          "stratum": "easy",
+          "difficulty": "easy",
+          "platform": "atcoder",
+          "contest_date": "2025-03-29T00:00:00",
+          "question_title": "Ranking with Ties"
+        },
+        {
+          "task_id": "3747",
+          "stratum": "easy",
+          "difficulty": "easy",
+          "platform": "leetcode",
+          "contest_date": "2025-01-18T06:30:00",
+          "question_title": "maximum-difference-between-adjacent-elements-in-a-circular-array"
+        },
+        {
+          "task_id": "3705",
+          "stratum": "easy",
+          "difficulty": "easy",
+          "platform": "leetcode",
+          "contest_date": "2025-03-01T18:30:00",
+          "question_title": "find-the-largest-almost-missing-integer"
+        },
+        {
+          "task_id": "abc387_a",
+          "stratum": "easy",
+          "difficulty": "easy",
+          "platform": "atcoder",
+          "contest_date": "2025-01-04T00:00:00",
+          "question_title": "Happy New Year 2025"
+        },
+        {
+          "task_id": "3771",
+          "stratum": "medium",
+          "difficulty": "medium",
+          "platform": "leetcode",
+          "contest_date": "2025-02-15T18:30:00",
+          "question_title": "select-k-disjoint-special-substrings"
+        },
+        {
+          "task_id": "3764",
+          "stratum": "medium",
+          "difficulty": "medium",
+          "platform": "leetcode",
+          "contest_date": "2025-02-22T18:30:00",
+          "question_title": "maximum-sum-with-at-most-k-elements"
+        },
+        {
+          "task_id": "3750",
+          "stratum": "medium",
+          "difficulty": "medium",
+          "platform": "leetcode",
+          "contest_date": "2025-03-15T19:30:00",
+          "question_title": "closest-equal-element-queries"
+        },
+        {
+          "task_id": "abc400_d",
+          "stratum": "medium",
+          "difficulty": "medium",
+          "platform": "atcoder",
+          "contest_date": "2025-04-05T00:00:00",
+          "question_title": "Takahashi the Wall Breaker"
+        },
+        {
+          "task_id": "3743",
+          "stratum": "medium",
+          "difficulty": "medium",
+          "platform": "leetcode",
+          "contest_date": "2025-02-01T06:30:00",
+          "question_title": "reschedule-meetings-for-maximum-free-time-i"
+        },
+        {
+          "task_id": "abc398_c",
+          "stratum": "medium",
+          "difficulty": "medium",
+          "platform": "atcoder",
+          "contest_date": "2025-03-22T00:00:00",
+          "question_title": "Uniqueness"
+        },
+        {
+          "task_id": "abc392_d",
+          "stratum": "medium",
+          "difficulty": "medium",
+          "platform": "atcoder",
+          "contest_date": "2025-02-08T00:00:00",
+          "question_title": "Doubles"
+        },
+        {
+          "task_id": "3737",
+          "stratum": "medium",
+          "difficulty": "medium",
+          "platform": "leetcode",
+          "contest_date": "2025-01-18T18:30:00",
+          "question_title": "paint-house-iv"
+        },
+        {
+          "task_id": "arc195_e",
+          "stratum": "hard",
+          "difficulty": "hard",
+          "platform": "atcoder",
+          "contest_date": "2025-03-23T00:00:00",
+          "question_title": "Random Tree Distance"
+        },
+        {
+          "task_id": "abc399_f",
+          "stratum": "hard",
+          "difficulty": "hard",
+          "platform": "atcoder",
+          "contest_date": "2025-03-29T00:00:00",
+          "question_title": "Range Power Sum"
+        },
+        {
+          "task_id": "3697",
+          "stratum": "hard",
+          "difficulty": "hard",
+          "platform": "leetcode",
+          "contest_date": "2025-02-01T18:30:00",
+          "question_title": "minimum-increments-for-target-multiples-in-an-array"
+        },
+        {
+          "task_id": "3696",
+          "stratum": "hard",
+          "difficulty": "hard",
+          "platform": "leetcode",
+          "contest_date": "2025-02-08T18:30:00",
+          "question_title": "count-substrings-divisible-by-last-digit"
+        }
+      ]
+    },
+    "scicode": {
+      "source_file": "benchmarks/.cache/aa/scicode/problems_test.jsonl",
+      "pool_size": 65,
+      "stratum_counts": {
+        "biology_ecology": 6,
+        "chemistry_md": 8,
+        "materials_condensed": 14,
+        "math_numerical": 12,
+        "physics_optics_em": 15,
+        "physics_quantum": 10
+      },
+      "target_quotas": {
+        "biology_ecology": 2,
+        "chemistry_md": 2,
+        "materials_condensed": 2,
+        "math_numerical": 2,
+        "physics_optics_em": 2,
+        "physics_quantum": 2
+      },
+      "selected": [
+        {
+          "task_id": "25",
+          "stratum": "biology_ecology",
+          "domain": "biology_ecology",
+          "problem_name": "CRM_in_chemostat",
+          "num_sub_steps": 3
+        },
+        {
+          "task_id": "26",
+          "stratum": "biology_ecology",
+          "domain": "biology_ecology",
+          "problem_name": "CRM_in_serial_dilution",
+          "num_sub_steps": 3
+        },
+        {
+          "task_id": "64",
+          "stratum": "chemistry_md",
+          "domain": "chemistry_md",
+          "problem_name": "GCMC",
+          "num_sub_steps": 6
+        },
+        {
+          "task_id": "68",
+          "stratum": "chemistry_md",
+          "domain": "chemistry_md",
+          "problem_name": "helium_atom_dmc",
+          "num_sub_steps": 8
+        },
+        {
+          "task_id": "66",
+          "stratum": "materials_condensed",
+          "domain": "materials_condensed",
+          "problem_name": "kolmogorov_crespi_potential",
+          "num_sub_steps": 6
+        },
+        {
+          "task_id": "12",
+          "stratum": "materials_condensed",
+          "domain": "materials_condensed",
+          "problem_name": "Schrodinger_DFT_with_SCF",
+          "num_sub_steps": 14
+        },
+        {
+          "task_id": "54",
+          "stratum": "math_numerical",
+          "domain": "math_numerical",
+          "problem_name": "SUPG",
+          "num_sub_steps": 4
+        },
+        {
+          "task_id": "18",
+          "stratum": "math_numerical",
+          "domain": "math_numerical",
+          "problem_name": "NURBS",
+          "num_sub_steps": 2
+        },
+        {
+          "task_id": "43",
+          "stratum": "physics_optics_em",
+          "domain": "physics_optics_em",
+          "problem_name": "two_end_fiber_laser_generator",
+          "num_sub_steps": 3
+        },
+        {
+          "task_id": "42",
+          "stratum": "physics_optics_em",
+          "domain": "physics_optics_em",
+          "problem_name": "The_threshold_current_for_multi_quantum_well_lasers",
+          "num_sub_steps": 3
+        },
+        {
+          "task_id": "65",
+          "stratum": "physics_quantum",
+          "domain": "physics_quantum",
+          "problem_name": "GHZ_protocol_fidelity",
+          "num_sub_steps": 6
+        },
+        {
+          "task_id": "59",
+          "stratum": "physics_quantum",
+          "domain": "physics_quantum",
+          "problem_name": "VQE",
+          "num_sub_steps": 5
+        }
+      ]
+    },
+    "aime25": {
+      "source_file": "benchmarks/.cache/aa/aime25/test.jsonl",
+      "pool_size": 30,
+      "stratum_counts": {
+        "early": 10,
+        "mid": 10,
+        "late": 10
+      },
+      "target_quotas": {
+        "early": 6,
+        "mid": 4,
+        "late": 6
+      },
+      "selected": [
+        {
+          "task_id": "3",
+          "stratum": "early",
+          "exam": "AIME_2025_I",
+          "exam_problem_num": 4
+        },
+        {
+          "task_id": "17",
+          "stratum": "early",
+          "exam": "AIME_2025_II",
+          "exam_problem_num": 3
+        },
+        {
+          "task_id": "4",
+          "stratum": "early",
+          "exam": "AIME_2025_I",
+          "exam_problem_num": 5
+        },
+        {
+          "task_id": "16",
+          "stratum": "early",
+          "exam": "AIME_2025_II",
+          "exam_problem_num": 2
+        },
+        {
+          "task_id": "0",
+          "stratum": "early",
+          "exam": "AIME_2025_I",
+          "exam_problem_num": 1
+        },
+        {
+          "task_id": "1",
+          "stratum": "early",
+          "exam": "AIME_2025_I",
+          "exam_problem_num": 2
+        },
+        {
+          "task_id": "21",
+          "stratum": "mid",
+          "exam": "AIME_2025_II",
+          "exam_problem_num": 7
+        },
+        {
+          "task_id": "20",
+          "stratum": "mid",
+          "exam": "AIME_2025_II",
+          "exam_problem_num": 6
+        },
+        {
+          "task_id": "9",
+          "stratum": "mid",
+          "exam": "AIME_2025_I",
+          "exam_problem_num": 10
+        },
+        {
+          "task_id": "6",
+          "stratum": "mid",
+          "exam": "AIME_2025_I",
+          "exam_problem_num": 7
+        },
+        {
+          "task_id": "13",
+          "stratum": "late",
+          "exam": "AIME_2025_I",
+          "exam_problem_num": 14
+        },
+        {
+          "task_id": "25",
+          "stratum": "late",
+          "exam": "AIME_2025_II",
+          "exam_problem_num": 11
+        },
+        {
+          "task_id": "11",
+          "stratum": "late",
+          "exam": "AIME_2025_I",
+          "exam_problem_num": 12
+        },
+        {
+          "task_id": "10",
+          "stratum": "late",
+          "exam": "AIME_2025_I",
+          "exam_problem_num": 11
+        },
+        {
+          "task_id": "29",
+          "stratum": "late",
+          "exam": "AIME_2025_II",
+          "exam_problem_num": 15
+        },
+        {
+          "task_id": "26",
+          "stratum": "late",
+          "exam": "AIME_2025_II",
+          "exam_problem_num": 12
+        }
+      ]
+    },
+    "ifbench": {
+      "source_file": "benchmarks/.cache/aa/ifbench/IFBench_test.jsonl",
+      "pool_size": 299,
+      "instruction_occurrence_counts": {
+        "count": 65,
+        "custom": 11,
+        "format": 98,
+        "ratio": 43,
+        "repeat": 9,
+        "sentence": 28,
+        "words": 88
+      },
+      "stratum_counts": {
+        "repeat": 9,
+        "custom": 11,
+        "sentence": 28,
+        "ratio": 43,
+        "count": 62,
+        "words": 84,
+        "format": 96,
+        "multi_constraint": 43
+      },
+      "target_quotas": {
+        "repeat": 2,
+        "custom": 2,
+        "sentence": 2,
+        "ratio": 2,
+        "count": 2,
+        "words": 2,
+        "format": 2,
+        "multi_constraint": 2
+      },
+      "selected": [
+        {
+          "task_id": "284",
+          "stratum": "repeat",
+          "instruction_id_list": [
+            "repeat:repeat_span"
+          ]
+        },
+        {
+          "task_id": "287",
+          "stratum": "repeat",
+          "instruction_id_list": [
+            "repeat:repeat_span"
+          ]
+        },
+        {
+          "task_id": "282",
+          "stratum": "custom",
+          "instruction_id_list": [
+            "custom:sentence_alphabet"
+          ]
+        },
+        {
+          "task_id": "277",
+          "stratum": "custom",
+          "instruction_id_list": [
+            "custom:date_format_list"
+          ]
+        },
+        {
+          "task_id": "197",
+          "stratum": "sentence",
+          "instruction_id_list": [
+            "sentence:keyword",
+            "count:word_count_range"
+          ]
+        },
+        {
+          "task_id": "72",
+          "stratum": "sentence",
+          "instruction_id_list": [
+            "format:emoji",
+            "sentence:keyword"
+          ]
+        },
+        {
+          "task_id": "166",
+          "stratum": "ratio",
+          "instruction_id_list": [
+            "ratio:sentence_words"
+          ]
+        },
+        {
+          "task_id": "171",
+          "stratum": "ratio",
+          "instruction_id_list": [
+            "ratio:stop_words"
+          ]
+        },
+        {
+          "task_id": "7",
+          "stratum": "count",
+          "instruction_id_list": [
+            "count:conjunctions"
+          ]
+        },
+        {
+          "task_id": "271",
+          "stratum": "count",
+          "instruction_id_list": [
+            "words:vowel",
+            "count:pronouns"
+          ]
+        },
+        {
+          "task_id": "237",
+          "stratum": "words",
+          "instruction_id_list": [
+            "words:palindrome"
+          ]
+        },
+        {
+          "task_id": "158",
+          "stratum": "words",
+          "instruction_id_list": [
+            "ratio:sentence_balance",
+            "words:consonants"
+          ]
+        },
+        {
+          "task_id": "135",
+          "stratum": "format",
+          "instruction_id_list": [
+            "format:sub-bullets",
+            "ratio:stop_words"
+          ]
+        },
+        {
+          "task_id": "102",
+          "stratum": "format",
+          "instruction_id_list": [
+            "format:options"
+          ]
+        },
+        {
+          "task_id": "189",
+          "stratum": "multi_constraint",
+          "instruction_id_list": [
+            "sentence:increment",
+            "format:thesis"
+          ]
+        },
+        {
+          "task_id": "270",
+          "stratum": "multi_constraint",
+          "instruction_id_list": [
+            "words:vowel",
+            "count:pronouns"
+          ]
+        }
+      ]
+    }
+  }
+}

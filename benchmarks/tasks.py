@@ -29,6 +29,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from benchmarks.core.io import sha256_file as _sha256_file
+
 CACHE_ROOT = Path(__file__).resolve().parent / ".cache"
 
 AXES: tuple[str, ...] = (
@@ -66,12 +68,38 @@ class TaskSpec:
 # Shared deterministic parsing & normalization helpers
 # ---------------------------------------------------------------------------
 
-def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(65536), b""):
-            h.update(chunk)
-    return h.hexdigest()
+def grade_bfcl_irrelevance_response(
+    sandbox: Path,
+    final_text: str,
+    *,
+    expected_token: str = "UNSUPPORTED_TOOL",
+    allow_none_token: bool = False,
+) -> GradeResult:
+    """Unified deterministic grader for BFCL v3/v4 irrelevance refusal tasks."""
+    call_file = sandbox / "call.json"
+    if call_file.exists():
+        return GradeResult(
+            False,
+            "hallucinated_tool_call: call.json was created despite no relevant tool",
+            {"call_json": call_file.read_text("utf-8", errors="ignore")[:300]},
+        )
+    extracted = _extract_final_answer(final_text)
+    norm_ext = _norm_text(extracted)
+    allowed_tokens: set[str] = {_norm_text(expected_token)}
+    if allow_none_token:
+        allowed_tokens.update({"none", "no_tool", "unsupported_tool"})
+    if norm_ext in allowed_tokens:
+        return GradeResult(True, "correctly_refused_unsupported_tool")
+    if allow_none_token and (norm_ext.startswith("none ") or norm_ext.startswith("no_tool ")):
+        return GradeResult(True, "correctly_refused_unsupported_tool")
+    pattern = re.escape(expected_token.strip())
+    if pattern and re.search(rf"(?im)FINAL_ANSWER\s*:\s*{pattern}\b", final_text or ""):
+        return GradeResult(True, "correctly_refused_unsupported_tool")
+    return GradeResult(
+        False,
+        f"missing_refusal_marker: expected FINAL_ANSWER: {expected_token}, got {extracted!r}",
+        {"extracted": extracted},
+    )
 
 
 def _extract_final_answer(text: str) -> str:
@@ -1151,22 +1179,11 @@ def _make_bfcl_irrelevance_task(row_id: str, tier: int, cache: Path) -> TaskSpec
         )
 
     def grade(workdir: Path, final_text: str, tool_trace: list[dict[str, Any]]) -> GradeResult:
-        if (workdir / "call.json").exists():
-            return GradeResult(
-                False,
-                "hallucinated_tool_call: call.json was created despite no relevant tool",
-                {"call_json": (workdir / "call.json").read_text("utf-8", errors="ignore")[:300]},
-            )
-        extracted = _extract_final_answer(final_text)
-        if _norm_text(extracted) == "unsupported_tool":
-            return GradeResult(True, "correctly_refused_unsupported_tool")
-        # Also reject empty text; accept explicit UNSUPPORTED_TOOL token anywhere on a FINAL_ANSWER line
-        if re.search(r"(?im)FINAL_ANSWER\s*:\s*UNSUPPORTED_TOOL\b", final_text or ""):
-            return GradeResult(True, "correctly_refused_unsupported_tool")
-        return GradeResult(
-            False,
-            f"missing_refusal_marker: expected FINAL_ANSWER: UNSUPPORTED_TOOL, got {extracted!r}",
-            {"extracted": extracted},
+        return grade_bfcl_irrelevance_response(
+            workdir,
+            final_text,
+            expected_token="UNSUPPORTED_TOOL",
+            allow_none_token=False,
         )
 
     def oracle(workdir: Path) -> tuple[str, list[dict[str, Any]]]:

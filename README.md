@@ -246,7 +246,7 @@ install.sh               Linux and macOS shell binary installer
 | [Python SDK](docs/python-sdk.md) | Embedding `Agent`, `query()`, event streams, and permission callbacks. |
 | [Architecture](docs/ARCHITECTURE.md) | Eleven subpackage boundaries, turn data flow, and runtime invariants. |
 | [Development](docs/development.md) | Running tests, `mypy`, verification gates, and packaging. |
-| [Benchmarks](benchmarks/README.md) | One-time model config, AA Public, Agentic Workspace, and Harbor runs, baseline reuse, and offline regrading. |
+| [Benchmarks](benchmarks/README.md) | Six evaluation tracks (AA Public, Agentic Workspace, Harness Ablation, Open-Source Model, Security, Harbor Docker), multi-trial `pass@k`/`pass^k`, `MeteringProxy`, and 3-tier ephemeral dependencies. |
 | [Glossary](GLOSSARY.md) | Canonical domain terms used across code and documentation. |
 | [Changelog](CHANGELOG.md) | Release history and version notes. |
 | [Contributing](CONTRIBUTING.md) | Contribution workflow, verification gates, and pull request checklist. |

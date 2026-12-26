@@ -62,13 +62,15 @@ CI（`.github/workflows/ci.yml`）會於 Ubuntu 與 Windows 的 Python 3.11、3.
 
 ## 實機評測基準
 
-針對任一本機 OpenAI 相容伺服器執行公開基準評測：
+針對任一本機 OpenAI 相容伺服器執行確定性基準評測（六大軌跡、三種測試規模、Harbor 預設組合與三層零污染依賴請見 [benchmarks/README.zh-TW.md](../benchmarks/README.zh-TW.md)）：
 
 ```bash
-uv run python benchmarks/fetch_datasets.py --core
+uv run python benchmarks/run_bench.py --list-tracks
+uv run python benchmarks/run_bench.py --show-deps
+uv run python benchmarks/run_bench.py --track all --profile smoke --dry-run
 uv run python benchmarks/run_bench.py \
-  --tier 1 \
-  --harnesses penna,mcode \
+  --track workspace --tier 1 --trials 3 --metering-proxy \
+  --harnesses minimal,penna \
   --base-url http://127.0.0.1:8080/v1 \
   --model <model-id> \
   --timeout 300

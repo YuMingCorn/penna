@@ -62,13 +62,15 @@ CI (`.github/workflows/ci.yml`) runs on Ubuntu and Windows across Python 3.11, 3
 
 ## Live benchmarks
 
-Run the objective benchmark suite against any local OpenAI-compatible server:
+Run the deterministic evaluation suite against any local OpenAI-compatible server (see [benchmarks/README.md](../benchmarks/README.md) for all six tracks, Harbor presets, and 3-tier ephemeral dependencies):
 
 ```bash
-uv run python benchmarks/fetch_datasets.py --core
+uv run python benchmarks/run_bench.py --list-tracks
+uv run python benchmarks/run_bench.py --show-deps
+uv run python benchmarks/run_bench.py --track all --profile smoke --dry-run
 uv run python benchmarks/run_bench.py \
-  --tier 1 \
-  --harnesses penna,mcode \
+  --track workspace --tier 1 --trials 3 --metering-proxy \
+  --harnesses minimal,penna \
   --base-url http://127.0.0.1:8080/v1 \
   --model <model-id> \
   --timeout 300

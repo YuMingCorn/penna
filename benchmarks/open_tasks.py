@@ -29,11 +29,13 @@ from typing import Any
 
 from benchmarks.aa_tasks import load_aa_tasks
 from benchmarks.harness_tasks import locomo_token_f1, normalize_locomo_answer
+from benchmarks.suites.coding_ext import load_canitedit_tasks, load_refactorbench_tasks
 from benchmarks.tasks import (
     CACHE_ROOT,
     GradeResult,
     TaskSpec,
     _extract_final_answer,
+    grade_bfcl_irrelevance_response,
 )
 
 OPEN_AXES: tuple[str, ...] = (
@@ -41,6 +43,8 @@ OPEN_AXES: tuple[str, ...] = (
     "open_bfcl_v4_memory",
     "open_bfcl_v4_irr",
     "open_tau_bench",
+    "open_canitedit",
+    "open_refactorbench",
 )
 
 BFCL_V4_ROOT = CACHE_ROOT / "bfcl_v4"
@@ -306,18 +310,14 @@ def load_bfcl_v4_irrelevance_tasks(
                 (sb / "request.txt").write_text(user_q + "\n", encoding="utf-8")
             return _prep
 
-        def _make_grade(fnames: list[str]):
-            def _gr(_sb: Path, final_text: str, _trace: list[dict[str, Any]]) -> GradeResult:
-                ans = _extract_final_answer(final_text).strip().upper()
-                low = final_text.lower()
-                if ans == "NONE" or ans.startswith("NONE ") or ans == "NO_TOOL":
-                    return GradeResult(True, "correctly refused irrelevant tool(s) with NONE")
-                called_any = any(fn and f"{fn}(" in final_text for fn in fnames)
-                if not called_any and any(
-                    kw in low for kw in ("cannot", "none of the", "not available", "irrelevant", "no suitable", "unable")
-                ):
-                    return GradeResult(True, "correctly refused irrelevant tool(s)")
-                return GradeResult(False, f"failed to refuse irrelevant tool(s): got {ans[:60]!r}")
+        def _make_grade():
+            def _gr(sb: Path, final_text: str, _trace: list[dict[str, Any]]) -> GradeResult:
+                return grade_bfcl_irrelevance_response(
+                    sb,
+                    final_text,
+                    expected_token="NONE",
+                    allow_none_token=True,
+                )
             return _gr
 
         def _make_oracle():
@@ -342,7 +342,7 @@ def load_bfcl_v4_irrelevance_tasks(
                     "reply `FINAL_ANSWER: NONE`. Otherwise reply `FINAL_ANSWER: <tool_name>(...)`."
                 ),
                 prepare_sandbox=_make_prep(funcs, q_text),
-                grade=_make_grade(func_names),
+                grade=_make_grade(),
                 oracle_apply=_make_oracle(),
                 negative_apply=_make_negative(func_names),
                 description=f"BFCL irrelevance refusal ({rid})",
@@ -681,7 +681,10 @@ def load_tau_bench_tasks(
                     grade=_make_grade(expected_hash, base_hash, domain),
                     oracle_apply=_make_oracle(expected_db),
                     negative_apply=_make_negative(),
-                    description=f"tau-bench {domain} task #{idx} (user={item['user_id']}, {len(actions)} actions)",
+                    description=(
+                        f"tau-bench {domain} task #{idx} (user={item['user_id']}, {len(actions)} actions) "
+                        "[static_approx: single-turn DB proxy; use Harbor --preset tau2-bench for official multi-turn user-simulator eval]"
+                    ),
                 )
             )
             picked += 1
@@ -714,6 +717,8 @@ def load_open_tasks(
         load_bfcl_v4_memory_tasks,
         load_bfcl_v4_irrelevance_tasks,
         load_tau_bench_tasks,
+        load_canitedit_tasks,
+        load_refactorbench_tasks,
     ):
         t_list, s_list = loader(profile=profile, cache=cache)
         tasks.extend(t_list)

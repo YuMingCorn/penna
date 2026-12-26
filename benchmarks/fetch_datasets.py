@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import argparse
 import gzip
-import hashlib
 import json
 import os
 import subprocess
@@ -18,6 +17,8 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
+
+from benchmarks.core.io import sha256_file
 
 CACHE_ROOT = Path(__file__).resolve().parent / ".cache"
 USER_AGENT = "penna-benchmark-fetcher/1.0"
@@ -34,14 +35,7 @@ def _verify_sha256(path: Path, expected: str) -> bool:
     """Return True if path exists and its streaming SHA-256 matches expected."""
     if not path.is_file():
         return False
-    digest = hashlib.sha256()
-    with path.open("rb") as fh:
-        while True:
-            chunk = fh.read(CHUNK_SIZE)
-            if not chunk:
-                break
-            digest.update(chunk)
-    return digest.hexdigest().lower() == expected.strip().lower()
+    return sha256_file(path).lower() == expected.strip().lower()
 
 
 def _http_get_bytes(url: str, *, timeout: int = 60, headers: dict[str, str] | None = None) -> bytes:
@@ -665,6 +659,125 @@ def fetch_swebench(cache: Path = CACHE_ROOT, *, variant: str = "lite", size: str
     }
 
 
+def _fetch_hf_rows_jsonl(
+    *,
+    dataset_name: str,
+    hf_dataset: str,
+    config: str,
+    split: str,
+    dest: Path,
+    target_rows: int,
+    track: str,
+    size: str,
+) -> dict[str, object]:
+    """Fetch rows from HuggingFace datasets-server into a deterministic JSONL cache file."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    existing_rows = 0
+    if dest.is_file():
+        existing_rows = sum(1 for ln in dest.read_text(encoding="utf-8").splitlines() if ln.strip())
+    if existing_rows >= target_rows:
+        return {
+            "dataset": dataset_name,
+            "track": track,
+            "size": size,
+            "rows": existing_rows,
+            "bytes": dest.stat().st_size,
+            "root": str(dest.parent),
+        }
+
+    rows: list[dict[str, object]] = []
+    offset = 0
+    page_size = 100
+    while len(rows) < target_rows:
+        length = min(page_size, target_rows - len(rows))
+        url = (
+            "https://datasets-server.huggingface.co/rows"
+            f"?dataset={urllib.parse.quote(hf_dataset, safe='')}"
+            f"&config={urllib.parse.quote(config, safe='')}"
+            f"&split={urllib.parse.quote(split, safe='')}"
+            f"&offset={offset}&length={length}"
+        )
+        payload = json.loads(_http_get_bytes(url, timeout=90).decode("utf-8"))
+        batch = payload.get("rows") or []
+        if not batch:
+            break
+        for entry in batch:
+            row = entry.get("row") if isinstance(entry, dict) else None
+            if isinstance(row, dict):
+                rows.append(row)
+        offset += len(batch)
+        if len(batch) < length:
+            break
+
+    tmp = dest.with_suffix(".jsonl.part")
+    tmp.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
+    tmp.replace(dest)
+    return {
+        "dataset": dataset_name,
+        "track": track,
+        "size": size,
+        "rows": len(rows),
+        "bytes": dest.stat().st_size,
+        "root": str(dest.parent),
+    }
+
+
+def fetch_canitedit(cache: Path = CACHE_ROOT, *, size: str = "compact") -> dict[str, object]:
+    """Fetch zero-auth CanItEdit Python editing benchmark rows into benchmarks/.cache/canitedit/."""
+    target_rows = 4 if size == "smoke" else 20 if size == "compact" else 105
+    dest = cache / "canitedit" / "canitedit.jsonl"
+    return _fetch_hf_rows_jsonl(
+        dataset_name="canitedit",
+        hf_dataset="nuprl/CanItEdit",
+        config="default",
+        split="test",
+        dest=dest,
+        target_rows=target_rows,
+        track="open",
+        size=size,
+    )
+
+
+def fetch_refactorbench(cache: Path = CACHE_ROOT, *, size: str = "compact") -> dict[str, object]:
+    """Fetch zero-auth RefactorBench multi-file refactoring rows into benchmarks/.cache/refactorbench/."""
+    target_rows = 3 if size == "smoke" else 15 if size == "compact" else 100
+    dest = cache / "refactorbench" / "refactorbench.jsonl"
+    return _fetch_hf_rows_jsonl(
+        dataset_name="refactorbench",
+        hf_dataset="microsoft/RefactorBench",
+        config="default",
+        split="test",
+        dest=dest,
+        target_rows=target_rows,
+        track="open",
+        size=size,
+    )
+
+
+def fetch_longmemeval(cache: Path = CACHE_ROOT, *, size: str = "compact") -> dict[str, object]:
+    """Fetch zero-auth LongMemEval-S cleaned dataset into benchmarks/.cache/longmemeval/."""
+    root = cache / "longmemeval"
+    root.mkdir(parents=True, exist_ok=True)
+    dest = root / "longmemeval_s_cleaned.json"
+    url = "https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned/resolve/main/longmemeval_s_cleaned.json"
+    _download_file(url, dest, timeout=180)
+    rows = 0
+    try:
+        parsed = json.loads(dest.read_text(encoding="utf-8"))
+        if isinstance(parsed, list):
+            rows = len(parsed)
+    except ValueError:
+        rows = 0
+    return {
+        "dataset": "longmemeval",
+        "track": "harness",
+        "size": size,
+        "rows": rows,
+        "bytes": dest.stat().st_size,
+        "root": str(root),
+    }
+
+
 def _merge_manifest(manifest_path: Path, new_results: list[dict[str, Any]]) -> list[dict[str, Any]]:
     existing: list[dict[str, Any]] = []
     if manifest_path.is_file():
@@ -729,6 +842,9 @@ def fetch_all(
         "tau_bench": lambda: fetch_tau_bench(cache, size=eff_size),
         "swebench_lite": lambda: fetch_swebench(cache, variant="lite", size=eff_size),
         "swebench_verified": lambda: fetch_swebench(cache, variant="verified", size=eff_size),
+        "canitedit": lambda: fetch_canitedit(cache, size=eff_size),
+        "refactorbench": lambda: fetch_refactorbench(cache, size=eff_size),
+        "longmemeval": lambda: fetch_longmemeval(cache, size=eff_size),
     }
 
     workspace_names = [
@@ -739,9 +855,12 @@ def fetch_all(
     if eff_size != "smoke":
         aa_names.insert(0, "livecodebench_v6")
     harness_names = ["locomo"]
+    if eff_size == "full":
+        harness_names.append("longmemeval")
     open_names = ["bfcl_v4", "tau_bench", "swebench_lite", "swebench_verified", "locomo"]
     if eff_size != "smoke":
         open_names.insert(0, "livecodebench_v6")
+        open_names.extend(["canitedit", "refactorbench"])
 
     if datasets:
         wanted = [d.strip().lower() for d in datasets if d.strip()]

@@ -1,88 +1,95 @@
 # Penna Harbor benchmarks
 
-This directory integrates Penna with [Harbor](https://harborframework.com) (`harbor>=0.30.0`) so you can run containerized terminal evaluations against `terminus-2` and other Harbor agents on the same model endpoint.
+This directory integrates Penna with [Harbor](https://harborframework.com) (`harbor>=0.30.0`) so you can run containerized terminal, SWE-bench, polyglot, and peer-arena evaluations against `terminus-2`, `mini-swe-agent`, and other Harbor agents on the same pinned model endpoint.
 
 ## Files
 
-- `penna_agent.py`: `PennaAgent(BaseInstalledAgent)` adapter. Installs `dist/penna-*.whl` into `/opt/penna-venv` inside each container, runs `penna -p ... --output-format stream-json --mode bypassPermissions --trust`, and records token counts, KV cache hit percentage, and first-turn prompt size in `AgentContext`.
-- `run_harbor.py`: Cross-platform launcher for Windows and Linux. Generates a runtime Harbor YAML config from CLI flags, builds `dist/penna-*.whl`, starts `host_proxy.py` when pointing at a localhost server, runs Harbor, and packs or unpacks job archives with SHA-256 verification.
+- `penna_agent.py`: `PennaAgent(BaseInstalledAgent)` adapter. Installs `dist/penna-*.whl` (or an offline `--wheelhouse-dir`) into `/opt/penna-venv` inside each container, runs `penna -p ... --output-format stream-json --mode bypassPermissions --trust`, and records token counts, KV cache hit percentage, and first-turn prompt size in `AgentContext`.
+- `run_harbor.py`: Cross-platform launcher for Windows, Linux, and macOS. Supports named presets, `--peer-arena`, ephemeral `uvx` execution (`--ephemeral-harbor`), `MeteringProxy` host bridging, v2 SHA-256 job bundling, and unified scorecard export (`--export-scorecard`).
 - `run_harbor.ps1`: PowerShell wrapper that forwards flags to `run_harbor.py`.
-- `host_proxy.py`: Lightweight HTTP proxy that forwards `0.0.0.0:18080` to a local model server while rewriting the `Host` header.
-- `stage1_smoke.yaml` and `stage2_full.yaml`: Static reference configs for Stage 1 (15 tasks, `penna` vs `terminus-2`) and Stage 2 (89 tasks, `penna`).
+- `host_proxy.py`: `MeteringProxy` host bridge forwarding `0.0.0.0:18080` to a local model server while rewriting `Host`, recording wire-level token/cost JSONL (`--metering-log`), and optionally enforcing pinned sampling parameters.
+- `stage1_smoke.yaml` and `stage2_full.yaml`: Static reference configs for Stage 1 and Stage 2.
 
 ## Prerequisites
 
 1. Install and start Docker Desktop (Windows or macOS) or Docker Engine (Linux). Reserve 50 to 120 GB of free disk space for task container images.
 2. Start an OpenAI-compatible model server (for example on `http://127.0.0.1:8080/v1`).
-3. Install the `harbor` CLI with `uv tool install harbor`. If `harbor` is missing when you run `run_harbor.py`, the script installs it automatically via `uv tool install harbor`.
+3. Run Harbor ephemerally via `--ephemeral-harbor` (`uvx --from harbor harbor`, zero venv pollution) or install once with `uv tool install harbor`.
 
-On Linux Docker Engine, containers might not resolve `host.docker.internal` by default. Bind your model server to `0.0.0.0` and pass `--base-url http://<host-lan-ip>:8080/v1 --no-proxy`.
+On Linux Docker Engine, `run_harbor.py` injects `host.docker.internal:host-gateway` and detects the Docker bridge gateway IP automatically. If containers still cannot reach localhost, bind your model server to `0.0.0.0` and pass `--base-url http://<host-lan-ip>:8080/v1 --no-proxy`.
 
-## Run evaluations
+## Supported presets and profiles
 
-Use `run_harbor.py` on Windows, Linux, and macOS:
+| Preset (`--preset`) | Harbor dataset | Compact (`smoke`) | Sampled (`quick`) | Full (`full`) | Purpose |
+| --- | --- | ---: | ---: | ---: | --- |
+| `terminal-bench-4.1` | `terminal-bench@4.1` | 3 | 15 | All tasks | Current Linux terminal operations, debugging, and systems engineering |
+| `terminal-bench-2` | `terminal-bench@2.0` | 3 | 15 | 89 | Prior Terminal-Bench 2.0 historical baseline comparison |
+| `terminal-bench-science` | `terminal-bench-science@0.1` | 3 | 15 | All tasks | Containerized scientific computing and experiment workflows |
+| `swebench-pro` | `swebench-pro` | 3 | 15 | All tasks | Contamination-resistant real-world repository patching (SWE-bench Pro V2) |
+| `swebench-live` | `swebench-live` | 3 | 15 | All tasks | Continuously updated GitHub issue resolution |
+| `aider-polyglot` | `aider-polyglot` | 3 | 15 | All tasks | Six-language coding suite (Python, Rust, Go, C++, Java, JS) |
+| `tau2-bench` | `tau2-bench` | 3 | 15 | All tasks | Full interactive multi-turn domain tool-use benchmark |
+| `swebench-lite` / `swebench-verified` | Same name | 3 | 15 | 300 / 500 | Legacy compatibility presets (`swebench-verified` emits a deprecation notice) |
+
+## Run evaluations (Compact, Sampled, and Full scales)
 
 ```bash
-# Dry-run: print generated config and validate via harbor --print-config (no containers started)
+# Preflight validation: print generated config via harbor --print-config (no containers started)
 uv run python benchmarks/harbor/run_harbor.py \
-	--stage 1 \
-	--base-url http://127.0.0.1:8080/v1 \
-	--model your-model-name \
-	--concurrency 1 \
+	--preset terminal-bench-4.1 \
+	--profile smoke \
+	--ephemeral-harbor \
 	--dry-run
 
-# Stage 1: 15-task head-to-head (Penna vs Terminus-2 on terminal-bench@2.0)
+# 1. Compact subset (smoke = 3 tasks, fast endpoint and Docker verification)
 uv run python benchmarks/harbor/run_harbor.py \
-	--stage 1 \
-	--base-url http://127.0.0.1:8080/v1 \
-	--model your-model-name \
+	--preset terminal-bench-4.1 \
+	--profile smoke \
+	--ephemeral-harbor \
+	--concurrency 1
+
+# 2. Sampled subset (quick = 15 tasks, Peer Arena head-to-head with wire-level metering)
+uv run python benchmarks/harbor/run_harbor.py \
+	--preset terminal-bench-4.1 \
+	--profile quick \
+	--peer-arena \
+	--trials 3 \
+	--ephemeral-harbor \
+	--metering-log benchmarks/harbor/jobs/tb41_arena_proxy.jsonl \
 	--concurrency 2
 
-# Stage 2: Full 89-task terminal-bench@2.0 run for Penna
+# 3. Full dataset (all tasks in the preset, high statistical power)
 uv run python benchmarks/harbor/run_harbor.py \
-	--stage 2 \
-	--base-url http://127.0.0.1:8080/v1 \
-	--model your-model-name \
+	--preset swebench-pro \
+	--profile full \
+	--ephemeral-harbor \
 	--concurrency 4
+
+# Other presets (switch --profile between smoke, quick, and full)
+uv run python benchmarks/harbor/run_harbor.py --preset terminal-bench-science --profile smoke --concurrency 1
+uv run python benchmarks/harbor/run_harbor.py --preset swebench-live --profile smoke --concurrency 1
+uv run python benchmarks/harbor/run_harbor.py --preset aider-polyglot --profile quick --concurrency 2
+uv run python benchmarks/harbor/run_harbor.py --preset tau2-bench --profile smoke --concurrency 1
 ```
 
-To run a different Harbor dataset, pass `--dataset` in `name@version` format:
-
-```bash
-# Terminal-Bench 4.1
-uv run python benchmarks/harbor/run_harbor.py \
-	--stage 2 \
-	--dataset terminal-bench@4.1 \
-	--base-url http://127.0.0.1:8080/v1 \
-	--model your-model-name \
-	--concurrency 4
-
-# Terminal-Bench Science 0.1
-uv run python benchmarks/harbor/run_harbor.py \
-	--stage 2 \
-	--dataset terminal-bench-science@0.1 \
-	--base-url http://127.0.0.1:8080/v1 \
-	--model your-model-name \
-	--concurrency 4
-```
-
-On Windows PowerShell, you can also call the wrapper script:
+On Windows PowerShell:
 
 ```powershell
 .\benchmarks\harbor\run_harbor.ps1 -Stage 1 -BaseUrl http://127.0.0.1:8080/v1 -Model your-model-name -Concurrency 2 -DryRun
-.\benchmarks\harbor\run_harbor.ps1 -Stage 1 -BaseUrl http://127.0.0.1:8080/v1 -Model your-model-name -Concurrency 2
-.\benchmarks\harbor\run_harbor.ps1 -Stage 2 -Dataset terminal-bench@2.0 -BaseUrl http://127.0.0.1:8080/v1 -Model your-model-name -Concurrency 4
 ```
 
-## Inspect and transport job results
+## Export unified scorecards and transport job results
 
-Inspect local trajectories and pass rates with Harbor:
+Import any Harbor job (with optional `--proxy-log` wire metering) into Penna's unified `summary.json`, `scorecard.md`, and `chart.svg`:
 
 ```bash
-harbor view benchmarks/harbor/jobs
+uv run python benchmarks/run_bench.py \
+	--import-harbor benchmarks/harbor/jobs/<job_name> \
+	--proxy-log benchmarks/harbor/jobs/tb41_arena_proxy.jsonl \
+	--results-dir benchmarks/results/<job_name>_scorecard
 ```
 
-To move a completed job from a remote test machine back to your development machine, pack it into a SHA-256-verified `.tar.gz` archive:
+Pack or unpack a SHA-256-verified v2 `.tar.gz` job archive:
 
 ```bash
 # On the test machine

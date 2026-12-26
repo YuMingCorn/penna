@@ -246,7 +246,7 @@ install.sh               Linux 與 macOS 獨立安裝腳本
 | [Python SDK](docs/python-sdk.zh-TW.md) | 嵌入 `Agent`、`query()`、事件串流與權限回呼。 |
 | [系統架構](docs/ARCHITECTURE.zh-TW.md) | 十一個子套件邊界、回合資料流與執行期不變量。 |
 | [開發與測試](docs/development.zh-TW.md) | 測試指令、`mypy`、驗證閘門與打包流程。 |
-| [評測指南](benchmarks/README.zh-TW.md) | 一次性模型設定、AA 公開、Agentic Workspace 與 Harbor 三軌道評測、基線重用與離線重評。 |
+| [評測指南](benchmarks/README.zh-TW.md) | 六大評測軌跡（AA 公開、Agentic Workspace、Harness 消融、開源模型、安全與 Harbor 容器）、多次試跑 `pass@k`/`pass^k`、`MeteringProxy` 與三層零污染依賴。 |
 | [術語表](GLOSSARY.md) | 程式碼與文件共用的領域術語定義。 |
 | [更新日誌](CHANGELOG.md) | 版本發布紀錄與變更摘要。 |
 | [貢獻指南](CONTRIBUTING.md) | 貢獻流程、驗證閘門與 PR 檢查清單。 |

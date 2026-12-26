@@ -1,15 +1,14 @@
-"""Cross-platform Harbor benchmark launcher and result bundler for Penna.
+"""Cross-platform Harbor benchmark launcher, fairness orchestrator, and result bundler for Penna.
 
-Generates a runtime Harbor YAML config from CLI flags, manages the optional
-localhost-to-Docker Host-header proxy, builds the Penna wheel, runs Harbor, and
-packs or unpacks portable Harbor job archives with SHA-256 verification.
+Generates a runtime Harbor YAML config from CLI flags, manages the MeteringProxy
+host bridge, builds the Penna wheel, runs Harbor (optionally via ephemeral `uvx`),
+packs/unpacks v2 portable bundles via `benchmarks.core.io`, and exports unified
+scorecard JSON via `benchmarks.adapters.harbor_import`.
 """
 
 from __future__ import annotations
 
 import argparse
-import hashlib
-import io
 import json
 import os
 import re
@@ -17,12 +16,11 @@ import shutil
 import socket
 import subprocess
 import sys
-import tarfile
 import tempfile
 import time
 import urllib.parse
-from dataclasses import dataclass
-from datetime import datetime, timezone
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 
 HARBOR_ROOT = Path(__file__).resolve().parent
@@ -31,7 +29,11 @@ REPO_ROOT = BENCH_ROOT.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from benchmarks.adapters.harbor_import import import_harbor_job  # noqa: E402
+from benchmarks.adapters.peer_cli import build_harbor_agent_entry  # noqa: E402
 from benchmarks.bench_config import load_effective_config  # noqa: E402
+from benchmarks.core.ephemeral_env import build_uvx_cmd  # noqa: E402
+from benchmarks.core.io import atomic_write_json, pack_bundle, unpack_bundle  # noqa: E402
 
 JOBS_DIR = HARBOR_ROOT / "jobs"
 DIST_DIR = REPO_ROOT / "dist"
@@ -39,14 +41,21 @@ HOST_PROXY_SCRIPT = HARBOR_ROOT / "host_proxy.py"
 WIN_DOCKER_BIN = Path(r"C:\Program Files\Docker\Docker\resources\bin")
 
 _LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "0.0.0.0"})
-_BUNDLE_MANIFEST = "bundle_manifest.json"
-_BUNDLE_FORMAT = "penna-harbor-bundle-v1"
+PEER_ARENA_AGENTS: tuple[str, ...] = ("penna", "mini-swe-agent", "terminus-2")
 
 HARBOR_PRESETS: dict[str, str] = {
+    "terminal-bench-4.1": "terminal-bench@4.1",
     "terminal-bench-2": "terminal-bench@2.0",
+    "terminal-bench-science": "terminal-bench-science@0.1",
+    "swebench-pro": "swebench-pro",
+    "swebench-live": "swebench-live",
     "swebench-lite": "swebench-lite",
     "swebench-verified": "swebench-verified",
+    "aider-polyglot": "aider-polyglot",
+    "tau2-bench": "tau2-bench",
 }
+LEGACY_HARBOR_PRESETS: frozenset[str] = frozenset({"swebench-verified"})
+
 HARBOR_PROFILE_TASKS: dict[str, int | None] = {
     "smoke": 3,
     "quick": 15,
@@ -64,6 +73,8 @@ class EndpointPlan:
     proxy_port: int
     upstream_host: str
     upstream_port: int
+    extra_hosts: tuple[str, ...] = ()
+    linux_bridge_ip: str = ""
 
 
 @dataclass(frozen=True)
@@ -81,6 +92,11 @@ class HarborRunConfig:
     endpoint: EndpointPlan
     api_key: str
     concurrency: int
+    n_attempts: int = 1
+    sampling_params: dict[str, object] = field(default_factory=dict)
+    disable_web: bool = True
+    metering_log: str = ""
+    wheelhouse_dir: str = ""
 
 
 def normalize_harbor_model(model: str) -> str:
@@ -108,11 +124,57 @@ def parse_dataset_spec(dataset: str) -> tuple[str, str]:
     return cleaned, ""
 
 
+def legacy_preset_warning(preset: str) -> str | None:
+    """Return a deprecation warning string if `preset` is in LEGACY_HARBOR_PRESETS."""
+    cleaned = preset.strip().lower()
+    if cleaned in LEGACY_HARBOR_PRESETS:
+        return (
+            f"[harbor] Deprecation notice: preset {cleaned!r} is marked legacy due to known "
+            "contamination and saturation concerns; prefer 'swebench-pro' or 'swebench-live' "
+            "for modern evaluations. Continuing without failing."
+        )
+    return None
+
+
+def detect_linux_docker_bridge_ip(*, platform_name: str | None = None) -> str | None:
+    """Best-effort detection of the Linux Docker default bridge gateway IP."""
+    plat = platform_name if platform_name is not None else sys.platform
+    if not plat.startswith("linux"):
+        return None
+    docker_bin = shutil.which("docker")
+    if not docker_bin:
+        return None
+    try:
+        proc = subprocess.run(
+            [
+                docker_bin,
+                "network",
+                "inspect",
+                "bridge",
+                "--format",
+                "{{(index .IPAM.Config 0).Gateway}}",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    candidate = proc.stdout.strip()
+    if re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", candidate):
+        return candidate
+    return None
+
+
 def resolve_endpoint_plan(
     base_url: str,
     *,
     proxy_port: int,
     no_proxy: bool,
+    platform_name: str | None = None,
 ) -> EndpointPlan:
     """Decide whether Docker containers reach the model via host_proxy or directly."""
     cleaned = base_url.strip()
@@ -126,9 +188,17 @@ def resolve_endpoint_plan(
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
     path = parsed.path or ""
     use_proxy = (host in _LOCAL_HOSTS) and (not no_proxy) and (parsed.scheme == "http")
+    plat = platform_name if platform_name is not None else sys.platform
 
     if use_proxy:
         upstream_host = "127.0.0.1" if host == "0.0.0.0" else parsed.hostname
+        extra_hosts: tuple[str, ...] = ()
+        bridge_ip = ""
+        if plat.startswith("linux"):
+            extra_hosts = ("host.docker.internal:host-gateway",)
+            detected = detect_linux_docker_bridge_ip(platform_name=plat)
+            if detected:
+                bridge_ip = detected
         container_url = f"http://host.docker.internal:{proxy_port}{path}"
         return EndpointPlan(
             host_base_url=cleaned,
@@ -137,6 +207,8 @@ def resolve_endpoint_plan(
             proxy_port=proxy_port,
             upstream_host=upstream_host,
             upstream_port=port,
+            extra_hosts=extra_hosts,
+            linux_bridge_ip=bridge_ip,
         )
 
     return EndpointPlan(
@@ -154,205 +226,151 @@ def _slugify(text: str) -> str:
     return slug or "run"
 
 
-def _default_job_name(stage: int, dataset_name: str, dataset_version: str, agents: tuple[str, ...]) -> str:
+def _default_job_name(
+    stage: int,
+    dataset_name: str,
+    dataset_version: str,
+    agents: tuple[str, ...],
+) -> str:
     agents_slug = "-vs-".join(_slugify(a) for a in agents)
     ds_slug = _slugify(f"{dataset_name}-{dataset_version}" if dataset_version else dataset_name)
     return f"{agents_slug}-{ds_slug}-stage{stage}"
 
 
-def _yaml_str(value: str) -> str:
-    return json.dumps(value, ensure_ascii=False)
+def _yaml_scalar(value: object) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return str(value)
+    return json.dumps(str(value), ensure_ascii=False)
+
+
+def _append_yaml_mapping(
+    lines: list[str],
+    mapping: Mapping[str, object],
+    *,
+    indent: int,
+) -> None:
+    pad = " " * indent
+    for key, val in mapping.items():
+        if isinstance(val, Mapping):
+            lines.append(f"{pad}{key}:")
+            _append_yaml_mapping(lines, {str(k): v for k, v in val.items()}, indent=indent + 2)
+        elif isinstance(val, (list, tuple)):
+            lines.append(f"{pad}{key}:")
+            for item in val:
+                lines.append(f"{pad}  - {_yaml_scalar(item)}")
+        else:
+            lines.append(f"{pad}{key}: {_yaml_scalar(val)}")
 
 
 def render_harbor_yaml(cfg: HarborRunConfig) -> str:
     """Render a Harbor YAML configuration file using only Python stdlib."""
-    lines: list[str] = [
-        f"job_name: {_yaml_str(cfg.job_name)}",
-        f"jobs_dir: {_yaml_str(cfg.jobs_dir)}",
-        "n_attempts: 1",
-        "orchestrator:",
-        "  type: local",
-        f"  n_concurrent_trials: {cfg.concurrency}",
-        "",
-        "environment:",
-        "  type: docker",
-        "  force_build: false",
-        "  delete: true",
-        "",
-        "datasets:",
-        f"  - name: {_yaml_str(cfg.dataset_name)}",
-    ]
+    lines: list[str] = []
+    if cfg.metering_log:
+        lines.append(f"# metering_log: {_yaml_scalar(cfg.metering_log)}")
+    if cfg.endpoint.extra_hosts:
+        lines.append(f"# linux_extra_hosts: {', '.join(cfg.endpoint.extra_hosts)}")
+    if cfg.endpoint.linux_bridge_ip:
+        lines.append(f"# linux_docker_bridge_ip: {cfg.endpoint.linux_bridge_ip}")
+
+    lines.extend(
+        [
+            f"job_name: {_yaml_scalar(cfg.job_name)}",
+            f"jobs_dir: {_yaml_scalar(cfg.jobs_dir)}",
+            f"n_attempts: {cfg.n_attempts}",
+            "orchestrator:",
+            "  type: local",
+            f"  n_concurrent_trials: {cfg.concurrency}",
+            "",
+            "environment:",
+            "  type: docker",
+            "  force_build: false",
+            "  delete: true",
+            "",
+            "datasets:",
+            f"  - name: {_yaml_scalar(cfg.dataset_name)}",
+        ]
+    )
     if cfg.dataset_version:
-        lines.append(f"    version: {_yaml_str(cfg.dataset_version)}")
+        lines.append(f"    version: {_yaml_scalar(cfg.dataset_version)}")
     if cfg.n_tasks is not None and cfg.n_tasks > 0:
         lines.append(f"    n_tasks: {cfg.n_tasks}")
 
     lines.append("")
     lines.append("agents:")
     for agent in cfg.agents:
+        extra_kwargs: dict[str, object] = {}
         if agent == "penna":
-            lines.extend(
-                [
-                    '  - import_path: "benchmarks.harbor.penna_agent:PennaAgent"',
-                    f"    model_name: {_yaml_str(cfg.harbor_model)}",
-                    "    kwargs:",
-                    f"      base_url: {_yaml_str(cfg.endpoint.container_base_url)}",
-                    f"      api_key: {_yaml_str(cfg.api_key)}",
-                    '      permission_mode: "bypassPermissions"',
-                ]
+            extra_kwargs["disable_web"] = cfg.disable_web
+            extra_kwargs["enable_trace"] = True
+            if cfg.sampling_params:
+                extra_kwargs["sampling_params"] = dict(cfg.sampling_params)
+            if cfg.wheelhouse_dir:
+                extra_kwargs["wheelhouse_dir"] = cfg.wheelhouse_dir
+
+        try:
+            entry = build_harbor_agent_entry(
+                agent,
+                model=cfg.harbor_model,
+                base_url=cfg.endpoint.container_base_url,
+                api_key=cfg.api_key,
+                extra_kwargs=extra_kwargs or None,
             )
+        except ValueError:
+            entry = {
+                "name": agent,
+                "model_name": cfg.harbor_model,
+                "kwargs": {"api_base": cfg.endpoint.container_base_url},
+            }
+
+        if "import_path" in entry:
+            lines.append(f"  - import_path: {_yaml_scalar(entry['import_path'])}")
         else:
-            lines.extend(
-                [
-                    f"  - name: {_yaml_str(agent)}",
-                    f"    model_name: {_yaml_str(cfg.harbor_model)}",
-                    "    kwargs:",
-                    f"      api_base: {_yaml_str(cfg.endpoint.container_base_url)}",
-                ]
+            lines.append(f"  - name: {_yaml_scalar(entry['name'])}")
+        lines.append(f"    model_name: {_yaml_scalar(entry['model_name'])}")
+        raw_kwargs = entry.get("kwargs")
+        if isinstance(raw_kwargs, Mapping) and raw_kwargs:
+            lines.append("    kwargs:")
+            _append_yaml_mapping(
+                lines,
+                {str(k): v for k, v in raw_kwargs.items()},
+                indent=6,
             )
+
     return "\n".join(lines) + "\n"
 
 
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(65536), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def pack_job_dir(job_dir: Path, bundle_out: Path | None = None) -> Path:
-    """Pack a Harbor job directory into a SHA-256-verified portable .tar.gz archive."""
-    resolved = job_dir.resolve()
-    if not resolved.is_dir():
-        raise FileNotFoundError(f"Harbor job directory not found: {resolved}")
-
-    out_path = (
-        bundle_out.resolve()
-        if bundle_out is not None
-        else resolved.parent / f"{resolved.name}.tar.gz"
-    )
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-
-    files_meta: list[dict[str, object]] = []
-    file_entries: list[tuple[Path, str]] = []
-    for path in sorted(resolved.rglob("*")):
-        if not path.is_file():
-            continue
-        if path.name.endswith(".tar.gz"):
-            continue
-        rel = path.relative_to(resolved).as_posix()
-        files_meta.append(
-            {
-                "path": rel,
-                "size": path.stat().st_size,
-                "sha256": _sha256_file(path),
-            }
-        )
-        file_entries.append((path, rel))
-
-    manifest = {
-        "format": _BUNDLE_FORMAT,
-        "job_name": resolved.name,
-        "created_at_utc": datetime.now(timezone.utc).isoformat(),
-        "file_count": len(files_meta),
-        "files": files_meta,
-    }
-    manifest_bytes = (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
-
-    tmp_path = out_path.with_suffix(out_path.suffix + ".part")
-    try:
-        with tarfile.open(tmp_path, "w:gz") as tar:
-            info = tarfile.TarInfo(name=_BUNDLE_MANIFEST)
-            info.size = len(manifest_bytes)
-            info.mtime = int(time.time())
-            tar.addfile(info, io.BytesIO(manifest_bytes))
-
-            for src_path, rel in file_entries:
-                tar.add(src_path, arcname=f"{resolved.name}/{rel}")
-        tmp_path.replace(out_path)
-    except Exception:
-        if tmp_path.exists():
-            tmp_path.unlink()
-        raise
-    return out_path
-
-
-def _validate_tar_member(member: tarfile.TarInfo) -> None:
-    if member.issym() or member.islnk():
-        raise ValueError(f"Archive contains forbidden link member: {member.name!r}")
-    if member.name.startswith("/") or member.name.startswith("\\"):
-        raise ValueError(f"Archive contains absolute path member: {member.name!r}")
-    parts = Path(member.name).parts
-    if ".." in parts:
-        raise ValueError(f"Archive contains path traversal member: {member.name!r}")
+    """Pack a Harbor job directory into a SHA-256-verified unified v2 .tar.gz bundle."""
+    return pack_bundle(job_dir, output_path=bundle_out, kind="harbor")
 
 
 def unpack_job_bundle(bundle_path: Path, dest_root: Path = JOBS_DIR) -> Path:
-    """Safely extract a Harbor job bundle and verify all file SHA-256 digests."""
-    resolved_bundle = bundle_path.resolve()
-    if not resolved_bundle.is_file():
-        raise FileNotFoundError(f"Harbor bundle not found: {resolved_bundle}")
+    """Safely extract a v2 or legacy v1 Harbor job bundle and verify all SHA-256 digests."""
+    return unpack_bundle(bundle_path, dest_root=dest_root, verify_checksums=True)
 
-    with tarfile.open(resolved_bundle, "r:gz") as tar:
-        members = tar.getmembers()
-        for member in members:
-            _validate_tar_member(member)
 
-        manifest_member = next((m for m in members if m.name == _BUNDLE_MANIFEST), None)
-        if manifest_member is None:
-            raise ValueError(f"Missing {_BUNDLE_MANIFEST} in archive: {resolved_bundle}")
-        manifest_fh = tar.extractfile(manifest_member)
-        if manifest_fh is None:
-            raise ValueError(f"Unreadable {_BUNDLE_MANIFEST} in archive: {resolved_bundle}")
-        manifest = json.loads(manifest_fh.read().decode("utf-8"))
-
-        if not isinstance(manifest, dict) or manifest.get("format") != _BUNDLE_FORMAT:
-            raise ValueError(f"Unsupported Harbor bundle format in {resolved_bundle}")
-        job_name = str(manifest.get("job_name") or "").strip()
-        if not job_name or "/" in job_name or "\\" in job_name or job_name in (".", ".."):
-            raise ValueError(f"Invalid job_name in bundle manifest: {job_name!r}")
-
-        dest_root.mkdir(parents=True, exist_ok=True)
-        target_dir = dest_root / job_name
-        with tempfile.TemporaryDirectory(prefix="harbor-unpack-", dir=str(dest_root)) as staging:
-            staging_root = Path(staging)
-            for member in members:
-                if member.name == _BUNDLE_MANIFEST:
-                    continue
-                if not member.isfile() and not member.isdir():
-                    continue
-                if member.name != job_name and not member.name.startswith(f"{job_name}/"):
-                    raise ValueError(f"Unexpected member outside job prefix {job_name!r}: {member.name!r}")
-                tar.extract(member, path=staging_root, filter="data")
-
-            extracted_job = staging_root / job_name
-            extracted_job.mkdir(parents=True, exist_ok=True)
-            files_list = manifest.get("files")
-            if not isinstance(files_list, list):
-                raise ValueError("Invalid files list in bundle manifest")
-
-            extracted_root = extracted_job.resolve()
-            for entry in files_list:
-                if not isinstance(entry, dict):
-                    raise ValueError("Invalid file entry in bundle manifest")
-                rel_path = str(entry.get("path") or "")
-                expected_sha = str(entry.get("sha256") or "")
-                file_path = (extracted_job / rel_path).resolve()
-                if not file_path.is_relative_to(extracted_root):
-                    raise ValueError(f"Manifest path escapes target directory: {rel_path!r}")
-                if not file_path.is_file():
-                    raise ValueError(f"Missing expected file after extraction: {rel_path}")
-                actual_sha = _sha256_file(file_path)
-                if actual_sha != expected_sha:
-                    raise ValueError(
-                        f"SHA-256 mismatch for {rel_path}: expected {expected_sha}, got {actual_sha}"
-                    )
-
-            if target_dir.exists():
-                shutil.rmtree(target_dir)
-            extracted_job.replace(target_dir)
-            return target_dir
+def export_scorecard_dir(
+    job_dir: Path,
+    out_dir: Path,
+    *,
+    proxy_log_path: Path | None = None,
+    model_override: str = "",
+) -> tuple[Path, Path, int]:
+    """Import a Harbor job directory and write unified run_meta.json + results.json."""
+    imported = import_harbor_job(
+        job_dir,
+        proxy_log_path=proxy_log_path,
+        model_override=model_override,
+    )
+    resolved_out = out_dir.resolve()
+    resolved_out.mkdir(parents=True, exist_ok=True)
+    meta_path = resolved_out / "run_meta.json"
+    results_path = resolved_out / "results.json"
+    atomic_write_json(meta_path, imported.run_meta)
+    atomic_write_json(results_path, imported.records)
+    return meta_path, results_path, imported.trials_imported
 
 
 def _runtime_env(cfg: HarborRunConfig) -> dict[str, str]:
@@ -371,14 +389,34 @@ def _runtime_env(cfg: HarborRunConfig) -> dict[str, str]:
     return env
 
 
-def _find_harbor_cli(env: dict[str, str]) -> str | None:
+def _find_harbor_cli(env: Mapping[str, str]) -> str | None:
     found = shutil.which("harbor", path=env.get("PATH"))
     if found:
         return found
-    local_bin = Path.home() / ".local" / "bin" / ("harbor.exe" if sys.platform == "win32" else "harbor")
+    local_bin = (
+        Path.home()
+        / ".local"
+        / "bin"
+        / ("harbor.exe" if sys.platform == "win32" else "harbor")
+    )
     if local_bin.is_file():
         return str(local_bin)
     return None
+
+
+def build_harbor_invocation(
+    harbor_args: Sequence[str],
+    *,
+    env: Mapping[str, str],
+    ephemeral: bool,
+) -> list[str]:
+    """Resolve the command prefix for running Harbor (global CLI or ephemeral `uvx`)."""
+    if ephemeral:
+        return build_uvx_cmd("harbor", harbor_args, from_spec="harbor")
+    harbor_bin = _find_harbor_cli(env)
+    if harbor_bin:
+        return [harbor_bin, *(str(a) for a in harbor_args)]
+    return build_uvx_cmd("harbor", harbor_args, from_spec="harbor")
 
 
 def _ensure_docker(env: dict[str, str]) -> None:
@@ -402,14 +440,28 @@ def _ensure_docker(env: dict[str, str]) -> None:
     print(f"[harbor] Docker Engine {proc.stdout.strip()} ready", flush=True)
 
 
-def _ensure_harbor_cli(env: dict[str, str]) -> str:
+def _ensure_harbor_cmd(env: dict[str, str], *, ephemeral: bool) -> list[str]:
+    if ephemeral:
+        if not shutil.which("uvx", path=env.get("PATH")) and not shutil.which("uv", path=env.get("PATH")):
+            raise RuntimeError("--ephemeral-harbor requires `uvx` / `uv` on PATH.")
+        return build_uvx_cmd("harbor", [], from_spec="harbor")
+
     harbor_bin = _find_harbor_cli(env)
     if harbor_bin:
-        return harbor_bin
+        return [harbor_bin]
+
+    if shutil.which("uvx", path=env.get("PATH")):
+        print(
+            "[harbor] harbor CLI not globally installed; running ephemerally via `uvx --from harbor harbor`",
+            flush=True,
+        )
+        return build_uvx_cmd("harbor", [], from_spec="harbor")
 
     uv_bin = shutil.which("uv", path=env.get("PATH"))
     if not uv_bin:
-        raise RuntimeError("harbor CLI not found and uv is unavailable. Install harbor via `uv tool install harbor`.")
+        raise RuntimeError(
+            "harbor CLI not found and uv is unavailable. Install harbor via `uv tool install harbor`."
+        )
     print("[harbor] harbor CLI not found; installing via `uv tool install harbor` ...", flush=True)
     proc = subprocess.run([uv_bin, "tool", "install", "harbor"], env=env, check=False)
     if proc.returncode != 0:
@@ -419,7 +471,7 @@ def _ensure_harbor_cli(env: dict[str, str]) -> str:
         raise RuntimeError(
             "harbor CLI was installed, but is not on PATH. Add ~/.local/bin to PATH and retry."
         )
-    return harbor_bin
+    return [harbor_bin]
 
 
 def _ensure_penna_wheel(env: dict[str, str], *, skip_build: bool) -> Path:
@@ -448,7 +500,8 @@ def _ensure_penna_wheel(env: dict[str, str], *, skip_build: bool) -> Path:
     return wheels[0]
 
 
-def _start_host_proxy(endpoint: EndpointPlan, env: dict[str, str]) -> subprocess.Popen[bytes]:
+def _start_host_proxy(cfg: HarborRunConfig, env: dict[str, str]) -> subprocess.Popen[bytes]:
+    endpoint = cfg.endpoint
     cmd = [
         sys.executable,
         str(HOST_PROXY_SCRIPT),
@@ -460,9 +513,16 @@ def _start_host_proxy(endpoint: EndpointPlan, env: dict[str, str]) -> subprocess
         endpoint.upstream_host,
         "--upstream-port",
         str(endpoint.upstream_port),
+        "--tag",
+        cfg.job_name,
     ]
+    if cfg.sampling_params:
+        cmd.extend(["--enforce-sampling-json", json.dumps(cfg.sampling_params, ensure_ascii=False)])
+    if cfg.metering_log:
+        cmd.extend(["--log-jsonl", cfg.metering_log])
+
     print(
-        f"[harbor] starting host proxy: 0.0.0.0:{endpoint.proxy_port} -> "
+        f"[harbor] starting MeteringProxy host bridge: 0.0.0.0:{endpoint.proxy_port} -> "
         f"{endpoint.upstream_host}:{endpoint.upstream_port}",
         flush=True,
     )
@@ -493,12 +553,46 @@ def _stop_process(proc: subprocess.Popen[bytes] | None) -> None:
         proc.wait(timeout=5)
 
 
+def _extract_sampling_params(args: argparse.Namespace) -> dict[str, object]:
+    params: dict[str, object] = {}
+    raw_json = str(getattr(args, "sampling_json", "") or "").strip()
+    if raw_json:
+        try:
+            parsed = json.loads(raw_json)
+        except ValueError as exc:
+            raise ValueError(f"Invalid --sampling-json payload: {exc}") from exc
+        if not isinstance(parsed, dict):
+            raise ValueError("--sampling-json must decode to a JSON object")
+        for key, val in parsed.items():
+            if val is not None:
+                params[str(key)] = val
+
+    for attr, key in (
+        ("temperature", "temperature"),
+        ("top_p", "top_p"),
+        ("max_tokens", "max_tokens"),
+        ("seed", "seed"),
+    ):
+        val = getattr(args, attr, None)
+        if val is not None:
+            params[key] = val
+    return params
+
+
 def build_run_config(args: argparse.Namespace) -> HarborRunConfig:
     """Validate CLI arguments and construct an immutable HarborRunConfig."""
     if args.concurrency < 1:
         raise ValueError(f"--concurrency must be >= 1 (got {args.concurrency})")
 
+    n_attempts = int(getattr(args, "trials", 1) or 1)
+    if n_attempts < 1:
+        raise ValueError(f"--trials must be >= 1 (got {n_attempts})")
+
     preset = str(getattr(args, "preset", "") or "").strip().lower()
+    deprecation = legacy_preset_warning(preset)
+    if deprecation:
+        print(deprecation, file=sys.stderr, flush=True)
+
     raw_dataset = HARBOR_PRESETS[preset] if preset in HARBOR_PRESETS else args.dataset
     dataset_name, dataset_version = parse_dataset_spec(raw_dataset)
     harbor_model = normalize_harbor_model(args.model)
@@ -512,8 +606,14 @@ def build_run_config(args: argparse.Namespace) -> HarborRunConfig:
         agents = tuple(a.strip() for a in args.agents.split(",") if a.strip())
         if not agents:
             raise ValueError("--agents must name at least one agent")
+    elif bool(getattr(args, "peer_arena", False)):
+        agents = PEER_ARENA_AGENTS
     else:
-        agents = ("penna", "terminus-2") if args.stage == 1 and not preset.startswith("swebench") else ("penna",)
+        agents = (
+            ("penna", "terminus-2")
+            if args.stage == 1 and not preset.startswith("swebench")
+            else ("penna",)
+        )
 
     profile = str(getattr(args, "profile", "") or "").strip().lower()
     if args.n_tasks is not None:
@@ -525,9 +625,16 @@ def build_run_config(args: argparse.Namespace) -> HarborRunConfig:
     else:
         n_tasks = 15 if args.stage == 1 else None
 
-    job_name = args.job_name.strip() if args.job_name else _default_job_name(
-        args.stage, dataset_name, dataset_version, agents
+    job_name = (
+        args.job_name.strip()
+        if args.job_name
+        else _default_job_name(args.stage, dataset_name, dataset_version, agents)
     )
+
+    sampling_params = _extract_sampling_params(args)
+    disable_web = not bool(getattr(args, "allow_web", False))
+    metering_log = str(getattr(args, "metering_log", "") or "").strip()
+    wheelhouse_dir = str(getattr(args, "wheelhouse_dir", "") or "").strip()
 
     return HarborRunConfig(
         stage=args.stage,
@@ -541,6 +648,11 @@ def build_run_config(args: argparse.Namespace) -> HarborRunConfig:
         endpoint=endpoint,
         api_key=args.api_key,
         concurrency=args.concurrency,
+        n_attempts=n_attempts,
+        sampling_params=sampling_params,
+        disable_web=disable_web,
+        metering_log=metering_log,
+        wheelhouse_dir=wheelhouse_dir,
     )
 
 
@@ -561,10 +673,19 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Comma-separated agent list override (default: penna,terminus-2 for Stage 1; penna for Stage 2).",
     )
     parser.add_argument(
+        "--peer-arena",
+        action="store_true",
+        help="Run the standard peer arena (penna, mini-swe-agent, terminus-2) when --agents is not given.",
+    )
+    parser.add_argument(
         "--preset",
         choices=tuple(sorted(HARBOR_PRESETS)),
         default="",
-        help="Named Docker benchmark preset: terminal-bench-2, swebench-lite, or swebench-verified.",
+        help=(
+            "Named Docker benchmark preset: "
+            + ", ".join(sorted(HARBOR_PRESETS))
+            + "."
+        ),
     )
     parser.add_argument(
         "--profile",
@@ -582,6 +703,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=int,
         default=None,
         help="Override task count (default: 15 for Stage 1, all tasks for Stage 2; pass 0 for all tasks).",
+    )
+    parser.add_argument(
+        "--trials",
+        type=int,
+        default=1,
+        help="Number of attempts/trials per task (maps to Harbor n_attempts; default: 1).",
     )
     parser.add_argument(
         "--config",
@@ -610,6 +737,55 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Harbor n_concurrent_trials (default: saved config or 1; use 2-4 on multi-slot servers).",
     )
     parser.add_argument(
+        "--temperature",
+        type=float,
+        default=None,
+        help="Optional pinned sampling temperature passed to Penna and MeteringProxy.",
+    )
+    parser.add_argument(
+        "--top-p",
+        type=float,
+        default=None,
+        help="Optional pinned top_p passed to Penna and MeteringProxy.",
+    )
+    parser.add_argument(
+        "--max-tokens",
+        type=int,
+        default=None,
+        help="Optional pinned max_tokens passed to Penna and MeteringProxy.",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="Optional pinned RNG seed passed to Penna and MeteringProxy.",
+    )
+    parser.add_argument(
+        "--sampling-json",
+        default="",
+        help="Optional JSON object of pinned sampling parameters (overridden by explicit flags).",
+    )
+    parser.add_argument(
+        "--allow-web",
+        action="store_true",
+        help="Allow web/browser tools inside Penna containers (default: disabled for fair offline grading).",
+    )
+    parser.add_argument(
+        "--metering-log",
+        default="",
+        help="Optional JSONL file path for MeteringProxy wire-level call logging.",
+    )
+    parser.add_argument(
+        "--wheelhouse-dir",
+        default="",
+        help="Optional host wheelhouse directory uploaded to containers to avoid PyPI downloads.",
+    )
+    parser.add_argument(
+        "--ephemeral-harbor",
+        action="store_true",
+        help="Invoke Harbor via `uvx --from harbor harbor` instead of a globally installed CLI.",
+    )
+    parser.add_argument(
         "--proxy-port",
         type=int,
         default=18080,
@@ -631,6 +807,16 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Optional explicit Harbor job_name override.",
     )
     parser.add_argument(
+        "--job-dir",
+        default="",
+        help="Optional Harbor job directory path used with --export-scorecard.",
+    )
+    parser.add_argument(
+        "--export-scorecard",
+        default="",
+        help="Export a Harbor job into unified run_meta.json + results.json in this output directory.",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Generate runtime YAML and validate via `harbor run --print-config` without launching containers.",
@@ -638,7 +824,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--pack",
         default="",
-        help="Pack a Harbor job directory (e.g. benchmarks/harbor/jobs/<job>) into a portable .tar.gz archive.",
+        help="Pack a Harbor job directory (e.g. benchmarks/harbor/jobs/<job>) into a portable v2 .tar.gz archive.",
     )
     parser.add_argument(
         "--unpack",
@@ -682,7 +868,7 @@ def main(argv: list[str] | None = None) -> int:
         bundle_out = Path(args.bundle_out) if args.bundle_out else None
         out = pack_job_dir(Path(args.pack), bundle_out=bundle_out)
         size_mb = out.stat().st_size / (1024 * 1024)
-        print(f"[harbor] packed bundle: {out} ({size_mb:.2f} MB)")
+        print(f"[harbor] packed v2 bundle: {out} ({size_mb:.2f} MB)")
         return 0
 
     if args.unpack:
@@ -691,15 +877,39 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[harbor] unpacked and verified job: {target}")
         return 0
 
+    if args.export_scorecard and args.job_dir:
+        proxy_log = Path(args.metering_log) if args.metering_log else None
+        meta_path, results_path, count = export_scorecard_dir(
+            Path(args.job_dir),
+            Path(args.export_scorecard),
+            proxy_log_path=proxy_log,
+            model_override=args.model or "",
+        )
+        print(
+            f"[harbor] exported {count} trials -> {meta_path} and {results_path}",
+            flush=True,
+        )
+        return 0
+
     cfg = build_run_config(args)
     yaml_text = render_harbor_yaml(cfg)
     env = _runtime_env(cfg)
 
     if sys.platform.startswith("linux") and cfg.endpoint.use_proxy:
+        bridge_hint = (
+            f" Detected Docker bridge IP: {cfg.endpoint.linux_bridge_ip} "
+            f"(alternative: --base-url http://{cfg.endpoint.linux_bridge_ip}:{cfg.endpoint.proxy_port}/v1 --no-proxy)."
+            if cfg.endpoint.linux_bridge_ip
+            else ""
+        )
+        extra_hint = (
+            f" Ensure container extra_hosts includes {list(cfg.endpoint.extra_hosts)}."
+            if cfg.endpoint.extra_hosts
+            else ""
+        )
         print(
-            "[harbor] Linux Docker note: containers use host.docker.internal via host_proxy. "
-            "If your Docker Engine does not map host.docker.internal automatically, bind your model server "
-            "to 0.0.0.0 and pass --base-url http://<host-lan-ip>:<port>/v1 --no-proxy.",
+            "[harbor] Linux Docker networking note: containers target host.docker.internal "
+            f"via MeteringProxy.{extra_hint}{bridge_hint}",
             flush=True,
         )
 
@@ -716,23 +926,23 @@ def main(argv: list[str] | None = None) -> int:
         with tempfile.TemporaryDirectory(prefix="penna-harbor-cfg-") as tmpdir:
             cfg_path = Path(tmpdir) / f"{cfg.job_name}.yaml"
             cfg_path.write_text(yaml_text, encoding="utf-8")
-            if harbor_bin:
-                print(f"[harbor] running: {harbor_bin} run --config {cfg_path} --print-config", flush=True)
-                proc = subprocess.run(
-                    [harbor_bin, "run", "--config", str(cfg_path), "--print-config"],
-                    cwd=REPO_ROOT,
+            if harbor_bin or args.ephemeral_harbor:
+                cmd = build_harbor_invocation(
+                    ["run", "--config", str(cfg_path), "--print-config"],
                     env=env,
-                    check=False,
+                    ephemeral=bool(args.ephemeral_harbor),
                 )
+                print(f"[harbor] running: {' '.join(cmd)}", flush=True)
+                proc = subprocess.run(cmd, cwd=REPO_ROOT, env=env, check=False)
                 return proc.returncode
             print(
                 "[harbor] harbor CLI not found on PATH; skipped `harbor run --print-config`. "
-                "Install with: uv tool install harbor"
+                "Pass --ephemeral-harbor or install with: uv tool install harbor"
             )
             return 0
 
     _ensure_docker(env)
-    harbor_bin = _ensure_harbor_cli(env)
+    harbor_prefix = _ensure_harbor_cmd(env, ephemeral=bool(args.ephemeral_harbor))
     if "penna" in cfg.agents:
         _ensure_penna_wheel(env, skip_build=args.skip_wheel_build)
 
@@ -742,26 +952,39 @@ def main(argv: list[str] | None = None) -> int:
         cfg_path.write_text(yaml_text, encoding="utf-8")
         try:
             if cfg.endpoint.use_proxy:
-                proxy_proc = _start_host_proxy(cfg.endpoint, env)
+                proxy_proc = _start_host_proxy(cfg, env)
             print(
                 f"[harbor] launching Stage {cfg.stage} ({cfg.job_name}) "
                 f"dataset={cfg.dataset_name}@{cfg.dataset_version or 'latest'} "
-                f"concurrency={cfg.concurrency}",
+                f"trials={cfg.n_attempts} concurrency={cfg.concurrency}",
                 flush=True,
             )
             proc = subprocess.run(
-                [harbor_bin, "run", "--config", str(cfg_path), "--yes"],
+                [*harbor_prefix, "run", "--config", str(cfg_path), "--yes"],
                 cwd=REPO_ROOT,
                 env=env,
                 check=False,
             )
             if proc.returncode == 0:
+                job_path = Path(cfg.jobs_dir) / cfg.job_name
                 print(
                     f"[harbor] done. Inspect with: harbor view {cfg.jobs_dir}\n"
                     f"[harbor] pack with: uv run python benchmarks/harbor/run_harbor.py "
                     f"--pack {cfg.jobs_dir}/{cfg.job_name}",
                     flush=True,
                 )
+                if args.export_scorecard and job_path.is_dir():
+                    proxy_log = Path(cfg.metering_log) if cfg.metering_log else None
+                    meta_path, results_path, count = export_scorecard_dir(
+                        job_path,
+                        Path(args.export_scorecard),
+                        proxy_log_path=proxy_log,
+                        model_override=cfg.harbor_model,
+                    )
+                    print(
+                        f"[harbor] exported {count} trials -> {meta_path} and {results_path}",
+                        flush=True,
+                    )
             return proc.returncode
         finally:
             _stop_process(proxy_proc)

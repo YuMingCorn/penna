@@ -1,108 +1,110 @@
-"""Lightweight streaming HTTP proxy for Docker-to-host model server access.
+"""Backwards-compatible Docker-to-host HTTP/SSE proxy CLI delegating to MeteringProxy.
 
-Forwards http://0.0.0.0:18080/* -> http://127.0.0.1:8080/* while rewriting
-the Host header to `127.0.0.1:8080` so local servers that enforce localhost
-Host checks (e.g. Strata / llama-swap) accept requests from Harbor Docker
-containers via `http://host.docker.internal:18080/v1`.
+Forwards requests from Harbor Docker containers (for example via
+`http://host.docker.internal:18080/v1`) to a local model server while rewriting
+the Host header, enforcing pinned sampling parameters, streaming SSE chunks
+incrementally, and optionally logging metered calls to JSONL.
 """
 
 from __future__ import annotations
 
 import argparse
-import http.client
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import sys
+import time
+from collections.abc import Sequence
+from pathlib import Path
 
-UPSTREAM_HOST = "127.0.0.1"
-UPSTREAM_PORT = 8080
+HARBOR_ROOT = Path(__file__).resolve().parent
+BENCH_ROOT = HARBOR_ROOT.parent
+REPO_ROOT = BENCH_ROOT.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
+from benchmarks.core.metering_proxy import MeteringProxy, ProxyConfig  # noqa: E402
 
-class _ProxyHandler(BaseHTTPRequestHandler):
-    protocol_version = "HTTP/1.1"
-
-    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-        pass
-
-    def _forward(self) -> None:
-        length = int(self.headers.get("Content-Length") or 0)
-        body = self.rfile.read(length) if length > 0 else None
-
-        headers: dict[str, str] = {}
-        for k, v in self.headers.items():
-            lk = k.lower()
-            if lk in ("host", "connection", "proxy-connection", "keep-alive", "transfer-encoding"):
-                continue
-            headers[k] = v
-        headers["Host"] = f"{UPSTREAM_HOST}:{UPSTREAM_PORT}"
-        headers["Connection"] = "close"
-
-        conn = http.client.HTTPConnection(UPSTREAM_HOST, UPSTREAM_PORT, timeout=600)
-        try:
-            conn.request(self.command, self.path, body=body, headers=headers)
-            resp = conn.getresponse()
-            self.send_response(resp.status, resp.reason)
-            is_chunked = False
-            for k, v in resp.getheaders():
-                lk = k.lower()
-                if lk in ("connection", "keep-alive", "proxy-connection"):
-                    continue
-                if lk == "transfer-encoding" and "chunked" in v.lower():
-                    is_chunked = True
-                    continue
-                self.send_header(k, v)
-            self.send_header("Connection", "close")
-            self.end_headers()
-
-            while True:
-                chunk = resp.read(4096)
-                if not chunk:
-                    break
-                self.wfile.write(chunk)
-                self.wfile.flush()
-            _ = is_chunked
-        except Exception as exc:
-            msg = f"Proxy error: {exc}\n".encode("utf-8")
-            self.send_response(502)
-            self.send_header("Content-Type", "text/plain; charset=utf-8")
-            self.send_header("Content-Length", str(len(msg)))
-            self.send_header("Connection", "close")
-            self.end_headers()
-            self.wfile.write(msg)
-        finally:
-            conn.close()
-
-    do_GET = _forward
-    do_POST = _forward
-    do_PUT = _forward
-    do_DELETE = _forward
-    do_OPTIONS = _forward
-    do_HEAD = _forward
+__all__ = [
+    "build_proxy_config",
+    "main",
+]
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Docker host proxy for local model endpoint")
+def _parse_sampling_json(raw: str) -> dict[str, object] | None:
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    try:
+        parsed = json.loads(cleaned)
+    except ValueError as exc:
+        raise ValueError(f"Invalid --enforce-sampling-json payload: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError("--enforce-sampling-json must decode to a JSON object")
+    return {str(k): v for k, v in parsed.items()}
+
+
+def build_proxy_config(argv: Sequence[str] | None = None) -> ProxyConfig:
+    """Parse host_proxy CLI arguments and return an immutable ProxyConfig."""
+    parser = argparse.ArgumentParser(
+        description="Docker host proxy for local model endpoint (backed by MeteringProxy)"
+    )
     parser.add_argument("--listen-host", default="0.0.0.0")
     parser.add_argument("--listen-port", type=int, default=18080)
     parser.add_argument("--upstream-host", default="127.0.0.1")
     parser.add_argument("--upstream-port", type=int, default=8080)
-    args = parser.parse_args()
+    parser.add_argument(
+        "--enforce-sampling-json",
+        default="",
+        help="Optional JSON object of sampling parameters to enforce on chat/responses/messages POST bodies.",
+    )
+    parser.add_argument(
+        "--log-jsonl",
+        default="",
+        help="Optional JSONL file path for metered per-request proxy logs.",
+    )
+    parser.add_argument(
+        "--tag",
+        default="",
+        help="Optional tag attached to every metered proxy log record.",
+    )
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    enforce_sampling = _parse_sampling_json(str(args.enforce_sampling_json))
+    log_path = Path(str(args.log_jsonl)) if str(args.log_jsonl).strip() else None
 
-    global UPSTREAM_HOST, UPSTREAM_PORT
-    UPSTREAM_HOST = args.upstream_host
-    UPSTREAM_PORT = args.upstream_port
+    return ProxyConfig(
+        listen_host=str(args.listen_host),
+        listen_port=int(args.listen_port),
+        upstream_host=str(args.upstream_host),
+        upstream_port=int(args.upstream_port),
+        upstream_scheme="http",
+        enforce_sampling=enforce_sampling,
+        log_jsonl_path=log_path,
+        tag=str(args.tag),
+    )
 
-    srv = ThreadingHTTPServer((args.listen_host, args.listen_port), _ProxyHandler)
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Start the MeteringProxy server and serve until interrupted."""
+    try:
+        cfg = build_proxy_config(argv)
+    except ValueError as exc:
+        print(f"[host_proxy] Error: {exc}", file=sys.stderr, flush=True)
+        return 2
+
+    proxy = MeteringProxy(cfg)
+    listen_url = proxy.start()
     print(
-        f"[host_proxy] listening on http://{args.listen_host}:{args.listen_port} -> "
-        f"http://{UPSTREAM_HOST}:{UPSTREAM_PORT}",
+        f"[host_proxy] listening on {listen_url} -> "
+        f"{cfg.upstream_scheme}://{cfg.upstream_host}:{cfg.upstream_port}",
         flush=True,
     )
     try:
-        srv.serve_forever()
+        while True:
+            time.sleep(0.5)
     except KeyboardInterrupt:
-        pass
+        return 0
     finally:
-        srv.server_close()
+        proxy.stop()
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
