@@ -1,6 +1,6 @@
 # Commands, shortcuts, and tools
 
-This reference lists all 43 registered slash commands, interactive TUI shortcuts, and built-in, deferred, and optional tools in Penna.
+This reference lists all 44 registered slash commands, interactive TUI shortcuts, and built-in, deferred, and optional tools in Penna.
 
 ## Slash commands
 
@@ -17,6 +17,7 @@ Type `/help` inside an interactive session to print the command list. Typing `/`
 | `/resume` | None | None | Opens a picker to resume a saved session in the current workspace. |
 | `/sessions` | `/ls-sessions` | None | Lists saved sessions for the current workspace. |
 | `/session` | None | None | Prints the current session WAL file path. |
+| `/attach` | None | `<path> [prompt]` | Attaches an image or file to the next user message. Drag-and-drop and `Ctrl+V` or `Alt+V` clipboard paste work in the fullscreen composer. |
 | `/copy` | None | None | Copies the last assistant reply or the last fenced code block to the clipboard. |
 | `/pager` | None | None | Opens the fullscreen pager for the most recently spilled long tool output file. |
 | `/select` | None | None | Toggles native terminal mouse selection mode (same as `F2`). |
