@@ -207,6 +207,52 @@ def test_h6_catches_high_example_subprocess_hypothesis_and_allows_bounded(tmp_pa
     assert res_ok.ok, res_ok.findings
 
 
+def test_h6_catches_unisolated_test_mypy_cache_and_allows_cache_dir(tmp_path: Path) -> None:
+    bad_test = tmp_path / "tests" / "test_mypy_helper.py"
+    bad_test.parent.mkdir(parents=True)
+    bad_test.write_text(
+        "import subprocess, sys\n"
+        "def _run_mypy():\n"
+        "    return subprocess.run([sys.executable, '-m', 'mypy', '--strict', 'src/penna/cli'])\n",
+        encoding="utf-8",
+    )
+    res_bad = harness_audit.check_h6_test_determinism(tmp_path)
+    assert not res_bad.ok
+    assert any("--cache-dir" in f.message for f in res_bad.findings)
+
+    bad_test.write_text(
+        "import subprocess, sys\n"
+        "def _run_mypy(cache_dir):\n"
+        "    return subprocess.run([sys.executable, '-m', 'mypy', '--cache-dir', str(cache_dir), 'src/penna/cli'])\n",
+        encoding="utf-8",
+    )
+    res_ok = harness_audit.check_h6_test_determinism(tmp_path)
+    assert res_ok.ok, res_ok.findings
+
+
+def test_h6_catches_float_subtraction_ttl_and_allows_deadline_addition(tmp_path: Path) -> None:
+    src_file = tmp_path / "src" / "penna" / "runtime" / "ttl_demo.py"
+    src_file.parent.mkdir(parents=True)
+    src_file.write_text(
+        "DONE_VISIBLE_S = 5.0\n"
+        "def expired(now: float, fin: float) -> bool:\n"
+        "    return now - fin >= DONE_VISIBLE_S\n",
+        encoding="utf-8",
+    )
+    res_bad = harness_audit.check_h6_test_determinism(tmp_path)
+    assert not res_bad.ok
+    assert any("DONE_VISIBLE_S" in f.message for f in res_bad.findings)
+
+    src_file.write_text(
+        "DONE_VISIBLE_S = 5.0\n"
+        "def expired(now: float, fin: float) -> bool:\n"
+        "    return now >= fin + DONE_VISIBLE_S\n",
+        encoding="utf-8",
+    )
+    res_ok = harness_audit.check_h6_test_determinism(tmp_path)
+    assert res_ok.ok, res_ok.findings
+
+
 def test_h7_catches_checkpoint_git_missing_longpaths(tmp_path: Path) -> None:
     cp_py = tmp_path / "src" / "penna" / "permission" / "checkpoint.py"
     cp_py.parent.mkdir(parents=True)

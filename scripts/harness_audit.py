@@ -1,12 +1,12 @@
 """Deterministic harness audit encoding recurring CI, WAL, trace, TUI, and test-hygiene failure modes.
 
-Checks H1-H8 turn concrete regressions caught during PR #18, PR #20, and PR #30 into fast, rerunnable probes:
+Checks H1-H8 turn concrete regressions caught during PR #18, PR #20, PR #30, and PR #44 into fast, rerunnable probes:
   H1  wal-first-write        Fresh Session.append() creates .jsonl synchronously inside an event loop.
   H2  trace-seq-reconcile    Trace batched writes stay monotonic and gap-free across external appends.
   H3  tui-redraw-quiescence  FullScreen emits 0 redraws on non-live modal panels and F2 select mode.
   H4  render-cache-decouple  ActivityPanel 500KB detail render reuses cached Fragments without O(N) churn.
   H5  ci-budget-sharding     CI job count <= 20, E2E shards balanced, benchmark pytest disables heavy plugins.
-  H6  test-determinism       Tests avoid unguarded <100ms CI timers, scalar-mtime sorts, and high-example subprocess Hypothesis tests.
+  H6  test-determinism       Tests avoid unguarded <100ms CI timers, scalar-mtime sorts, high-example subprocess Hypothesis tests, shared .mypy_cache calls, and float-subtraction TTL checks.
   H7  cross-os-ci-hygiene    Workflow YAML valid, Windows pytest avoids Git Bash, TUI restores CTRL_C_EVENT, install.ps1 avoids Get-FileHash, CheckpointManager enables git core.longpaths.
   H8  lazy-barrel-isolation  src/penna/tools/__init__.py stays lazy and penna.cli.completion avoids heavy tool/memory/httpx imports.
 
@@ -47,6 +47,11 @@ TIGHT_TIMING_VARS: tuple[str, ...] = (
     "latency_ms",
     "cpu_ms",
     "ttfp_ms",
+)
+TTL_DEADLINE_CONSTS: tuple[str, ...] = (
+    "DONE_VISIBLE_S",
+    "DONE_FADE_S",
+    "SYSTEM_DONE_VISIBLE_S",
 )
 COMPLETION_FORBIDDEN_IMPORTS: tuple[str, ...] = (
     "penna.tools.files.edit",
@@ -636,8 +641,97 @@ def _func_invokes_heavy_subprocess(func: ast.AST) -> bool:
     return False
 
 
+def _extract_cmd_strings(node: ast.AST) -> list[str]:
+    if not isinstance(node, (ast.List, ast.Tuple)):
+        return []
+    out: list[str] = []
+    for elt in node.elts:
+        if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+            out.append(elt.value)
+        elif isinstance(elt, ast.JoinedStr):
+            parts = [v.value for v in elt.values if isinstance(v, ast.Constant) and isinstance(v.value, str)]
+            if parts:
+                out.append("".join(parts))
+    return out
+
+
+def _check_test_mypy_cache_isolation(tree: ast.AST, rel: str) -> list[AuditFinding]:
+    findings: list[AuditFinding] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not node.args:
+            continue
+        func = node.func
+        if not (
+            isinstance(func, ast.Attribute)
+            and func.attr in ("run", "check_output", "check_call", "Popen")
+            and isinstance(func.value, ast.Name)
+            and func.value.id == "subprocess"
+        ):
+            continue
+        cmd_strings = _extract_cmd_strings(node.args[0])
+        if "mypy" not in cmd_strings:
+            continue
+        has_isolation = any(
+            tok in ("--cache-dir", "--no-incremental") or tok.startswith("--cache-dir=")
+            for tok in cmd_strings
+        )
+        if not has_isolation:
+            findings.append(
+                AuditFinding(
+                    "H6",
+                    "error",
+                    f"{rel}:{node.lineno}",
+                    "subprocess mypy call in tests/ must pass --cache-dir or --no-incremental to prevent xdist .mypy_cache corruption.",
+                )
+            )
+    return findings
+
+
+def _ttl_const_name(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Name) and node.id in TTL_DEADLINE_CONSTS:
+        return node.id
+    if isinstance(node, ast.Attribute) and node.attr in TTL_DEADLINE_CONSTS:
+        return node.attr
+    return None
+
+
+def _check_ttl_float_subtraction(root: Path) -> list[AuditFinding]:
+    findings: list[AuditFinding] = []
+    src_dir = root / "src" / "penna"
+    if not src_dir.is_dir():
+        return findings
+    for path in sorted(src_dir.rglob("*.py")):
+        src = path.read_text(encoding="utf-8", errors="replace")
+        if not any(const in src for const in TTL_DEADLINE_CONSTS):
+            continue
+        try:
+            tree = ast.parse(src, filename=str(path))
+        except SyntaxError:
+            continue
+        rel = path.relative_to(root).as_posix()
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Compare) or len(node.ops) != 1 or len(node.comparators) != 1:
+                continue
+            left, right = node.left, node.comparators[0]
+            const_name: str | None = None
+            if isinstance(left, ast.BinOp) and isinstance(left.op, ast.Sub):
+                const_name = _ttl_const_name(right)
+            elif isinstance(right, ast.BinOp) and isinstance(right.op, ast.Sub):
+                const_name = _ttl_const_name(left)
+            if const_name is not None:
+                findings.append(
+                    AuditFinding(
+                        "H6",
+                        "error",
+                        f"{rel}:{node.lineno}",
+                        f"Compare against `{const_name}` as `now >= start + {const_name}` instead of subtracting timestamps (avoids IEEE 754 rounding across power-of-2 boundaries).",
+                    )
+                )
+    return findings
+
+
 def check_h6_test_determinism(root: Path) -> CheckResult:
-    """H6: Detect tight unguarded wall-clock budgets, scalar-mtime sorts, and subprocess-heavy Hypothesis tests."""
+    """H6: Detect tight unguarded wall-clock budgets, scalar-mtime sorts, subprocess Hypothesis tests, shared mypy caches, and float-subtraction TTL checks."""
     t0 = time.perf_counter()
     findings: list[AuditFinding] = []
     tests_dir = root / "tests"
@@ -646,13 +740,14 @@ def check_h6_test_determinism(root: Path) -> CheckResult:
         for path in sorted(tests_dir.rglob("test_*.py")):
             files_scanned += 1
             src = path.read_text(encoding="utf-8", errors="replace")
-            if not any(tok in src for tok in (*TIGHT_TIMING_VARS, "mtime", "@given", "hypothesis")):
+            if not any(tok in src for tok in (*TIGHT_TIMING_VARS, "mtime", "@given", "hypothesis", "mypy")):
                 continue
             try:
                 tree = ast.parse(src, filename=str(path))
             except SyntaxError:
                 continue
             rel = path.relative_to(root).as_posix()
+            findings.extend(_check_test_mypy_cache_isolation(tree, rel))
             settings_aliases = _collect_hypothesis_settings_aliases(tree)
             for node in ast.walk(tree):
                 if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -713,6 +808,7 @@ def check_h6_test_determinism(root: Path) -> CheckResult:
                                         )
                                     )
 
+    findings.extend(_check_ttl_float_subtraction(root))
     dt = time.perf_counter() - t0
     ok = not any(f.severity == "error" for f in findings)
     return CheckResult(
