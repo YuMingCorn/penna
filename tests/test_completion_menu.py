@@ -172,14 +172,21 @@ async def test_tab_commits_and_collapses_without_submitting_and_retriggers_dir(t
 
             # 1) Type "/se" -> Tab commits first match ("/settings"), collapses menu, does NOT submit
             pipe_in.send_text("/se")
-            for _ in range(50):
-                if menu_open(screen.input_area.buffer):
+            for _ in range(200):
+                st = screen.input_area.buffer.complete_state
+                if (
+                    screen.input_area.text == "/se"
+                    and st is not None
+                    and st.completions
+                    and st.completions[0].text == "/settings"
+                ):
                     break
                 await asyncio.sleep(0.01)
+            assert screen.input_area.text == "/se"
             assert menu_open(screen.input_area.buffer)
 
             pipe_in.send_text("\t")
-            for _ in range(50):
+            for _ in range(200):
                 if screen.input_area.text == "/settings" and not menu_open(screen.input_area.buffer):
                     break
                 await asyncio.sleep(0.01)
@@ -190,14 +197,20 @@ async def test_tab_commits_and_collapses_without_submitting_and_retriggers_dir(t
             # 2) Clear and test @dir Tab -> commits "@src_dir/" and re-triggers next level ("@src_dir/app.py")
             screen.input_area.buffer.reset()
             pipe_in.send_text("@src_")
-            for _ in range(50):
-                if menu_open(screen.input_area.buffer):
+            for _ in range(200):
+                st = screen.input_area.buffer.complete_state
+                if (
+                    screen.input_area.text == "@src_"
+                    and st is not None
+                    and any(c.text == "@src_dir/" for c in st.completions)
+                ):
                     break
                 await asyncio.sleep(0.01)
+            assert screen.input_area.text == "@src_"
             assert menu_open(screen.input_area.buffer)
 
             pipe_in.send_text("\t")
-            for _ in range(50):
+            for _ in range(200):
                 st = screen.input_area.buffer.complete_state
                 if (
                     screen.input_area.text == "@src_dir/"
@@ -212,7 +225,7 @@ async def test_tab_commits_and_collapses_without_submitting_and_retriggers_dir(t
 
             # 3) Esc collapses menu without clearing typed draft
             pipe_in.send_text("\x1b")
-            for _ in range(50):
+            for _ in range(200):
                 if not menu_open(screen.input_area.buffer):
                     break
                 await asyncio.sleep(0.02)

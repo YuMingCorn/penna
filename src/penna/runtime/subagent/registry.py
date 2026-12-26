@@ -382,10 +382,10 @@ class AgentRegistry:
         for entry in sorted(self._entries.values(), key=lambda x: (x.name != MAIN, x.started)):
             if entry.finished is not None and not pause_eviction:
                 if entry.long_lived and entry.status in (DONE, STOPPED, FAILED):
-                    if now - entry.finished >= DONE_VISIBLE_S:
+                    if now >= entry.finished + DONE_VISIBLE_S:
                         continue
                 elif not entry.long_lived and entry.status in (DONE, STOPPED):
-                    if now - entry.finished >= SYSTEM_DONE_VISIBLE_S:
+                    if now >= entry.finished + SYSTEM_DONE_VISIBLE_S:
                         continue
             end = entry.finished if entry.finished is not None else now
             own = entry.usage.total if entry.usage is not None else None

@@ -1472,6 +1472,37 @@ def test_status_bar_and_registry_ttl_synced_to_5s_while_alt_j_retains_history(tm
     assert line_after is not None and "1 bg" not in line_after.plain
 
 
+def test_registry_and_status_bar_evict_at_exact_ttl_across_float_power_of_two_boundary(tmp_path: Path):
+    from penna.cli.interactive import build_status_line
+    from penna.context.session import Session
+
+    # (127.930363705 + 5.0) - 127.930363705 == 4.999999999999986 < 5.0 in IEEE 754 float64.
+    fin = 127.930363705
+    reg = AgentRegistry()
+    reg.start("sub1", title="Explore", model="m1", background=True, usage=UsageTracker())
+    reg.finish("sub1", FAILED, reason="HTTP 502 Bad Gateway")
+    reg._entries["sub1"].finished = fin
+
+    assert [r.name for r in reg.snapshot(fin + 4.9)] == ["sub1"]
+    assert reg.snapshot(fin + 5.0) == []
+    paused = reg.snapshot(fin + 5.0, pause_eviction=True)
+
+    con = Console(file=io.StringIO(), force_terminal=False, width=120)
+    fake_agent = SimpleNamespace(
+        effective_compaction=lambda: SimpleNamespace(clear_at=0, summarize_at=0),
+        services=SimpleNamespace(jobs=SimpleNamespace(live_count=lambda: 0)),
+        scope=SimpleNamespace(usage=UsageTracker(), session=Session(tmp_path / "sess.jsonl"), model=None),
+        config=SimpleNamespace(mode="default"),
+        sidecar=None,
+        system_prompt=lambda: "",
+        window_tokens=lambda: 100000,
+    )
+    line_before = build_status_line(con, SimpleNamespace(context_tokens=100000), fake_agent, SimpleNamespace(request=None), None, None, paused, now=fin + 4.9)
+    line_after = build_status_line(con, SimpleNamespace(context_tokens=100000), fake_agent, SimpleNamespace(request=None), None, None, paused, now=fin + 5.0)
+    assert line_before is not None and "1 bg" in line_before.plain
+    assert line_after is not None and "1 bg" not in line_after.plain
+
+
 def test_subagent_failure_reason_preserved_and_displayed_in_alt_j():
     from penna.runtime.subagent.policy import format_subagent_report
     from penna.runtime.subagent.transcript import SubagentTimeline

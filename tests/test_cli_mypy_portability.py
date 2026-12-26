@@ -16,7 +16,7 @@ BASELINE_PATH = REPO_ROOT / "scripts" / "arch_baseline.json"
 MYPY_ERROR_RE = re.compile(r"^([^:]+):(\d+):\s+error:")
 
 
-def _measure_cli_mypy_errors(platform: str) -> tuple[dict[str, int], dict[str, list[str]]]:
+def _measure_cli_mypy_errors(platform: str, cache_dir: Path) -> tuple[dict[str, int], dict[str, list[str]]]:
     proc = subprocess.run(
         [
             sys.executable,
@@ -25,6 +25,8 @@ def _measure_cli_mypy_errors(platform: str) -> tuple[dict[str, int], dict[str, l
             "--strict",
             "--platform",
             platform,
+            "--cache-dir",
+            str(cache_dir),
             "--no-error-summary",
             "src/penna/cli",
         ],
@@ -51,10 +53,10 @@ def _measure_cli_mypy_errors(platform: str) -> tuple[dict[str, int], dict[str, l
 
 
 @pytest.mark.parametrize("platform", ("linux", "win32"))
-def test_cli_mypy_errors_within_baseline_on_platform(platform: str) -> None:
+def test_cli_mypy_errors_within_baseline_on_platform(platform: str, tmp_path: Path) -> None:
     baseline = json.loads(BASELINE_PATH.read_text(encoding="utf-8"))
     ceilings: dict[str, int] = baseline["mypy_cli_errors"]
-    actual, details = _measure_cli_mypy_errors(platform)
+    actual, details = _measure_cli_mypy_errors(platform, tmp_path / f"mypy-cache-{platform}")
 
     exceeded: list[str] = []
     for rel in sorted(set(actual) | set(ceilings)):

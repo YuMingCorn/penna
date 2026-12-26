@@ -383,7 +383,7 @@ def _is_recent_panel_row(row: object, now: float) -> bool:
     if not getattr(row, "long_lived", True):
         return True
     fin = getattr(row, "finished_at", None)
-    return fin is None or (now - float(fin)) < DONE_FADE_S
+    return fin is None or now < float(fin) + DONE_FADE_S
 
 
 def build_status_line(
