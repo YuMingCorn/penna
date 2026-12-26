@@ -31,7 +31,7 @@
     "model/pool.py": 1,
     "permission/engine.py": 1,
     "permission/trust.py": 2,
-    "tools/__init__.py": 6
+    "tools/__init__.py": 2
   },
   "dynamic_imports": {
     "__init__.py": 1,

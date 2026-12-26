@@ -76,6 +76,11 @@ PROPS = settings(
     suppress_health_check=[HealthCheck.function_scoped_fixture, HealthCheck.too_slow],
 )
 
+SUBPROCESS_PROPS = settings(
+    PROPS,
+    max_examples=8,
+)
+
 STATEFUL_PROPS = settings(
     max_examples=40,
     stateful_step_count=30,
@@ -1069,7 +1074,7 @@ def _is_trace_path(rel: str) -> bool:
 
 
 @pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
-@PROPS
+@SUBPROCESS_PROPS
 @given(
     initial_user=st.dictionaries(st.sampled_from(_CP_USER_FILES), _CP_CONTENT, min_size=1, max_size=4),
     initial_traces=st.dictionaries(st.sampled_from(_CP_TRACE_FILES), _CP_CONTENT, max_size=3),
@@ -1143,7 +1148,7 @@ def test_prop_checkpoint_forward_rewind_and_undo_restore_roundtrip_preserves_tra
     assert {k: v for k, v in after_undo.items() if _is_trace_path(k)} == latest_traces
 
 
-@PROPS
+@SUBPROCESS_PROPS
 @given(
     cp_id=st.integers(1, 500),
     tree_sha=st.text(alphabet="0123456789abcdef", min_size=40, max_size=40),

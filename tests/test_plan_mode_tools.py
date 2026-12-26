@@ -127,7 +127,7 @@ def _wire_session(
     extra_args: list[str] | None = None,
     screen: _StubScreen | None = None,
 ) -> tuple[Agent, App, _StubRouter, _StubRenderer, Console]:
-    home = workdir / ".test_penna_home"
+    home = workdir.parent / ".test_penna_home"
     monkeypatch.setenv("PENNA_HOME", str(home))
     cli_args = ["--workdir", str(workdir), "--mode", mode, *(extra_args or [])]
     args = parse_args(cli_args)
@@ -324,7 +324,7 @@ async def test_exit_plan_mode_strict_read_only_invariant_on_reject(
     assert len(router.choice_calls) == 1
     assert agent.config.mode == "plan"
     assert not (repo / ".penna" / "plans").exists()
-    assert not (repo / ".test_penna_home" / "plans").exists()
+    assert not (repo.parent / ".test_penna_home" / "plans").exists()
     assert cp_mgr.list() == []
 
 
@@ -388,6 +388,24 @@ async def test_exit_plan_mode_approval_creates_checkpoint_saves_plan_and_switche
     assert checkpoints[0].label == "pre-build"
 
 
+def test_checkpoint_snapshot_handles_windows_long_paths_when_repo_longpaths_disabled(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    subprocess.run(["git", "config", "core.longpaths", "false"], cwd=repo, check=True, capture_output=True)
+    deep_dir = repo / ("nested_segment_" * 6) / ("deeper_segment_" * 6)
+    deep_dir.mkdir(parents=True)
+    deep_file = deep_dir / ("session_record_" * 5 + ".jsonl")
+    assert len(str(deep_file)) > 260
+    deep_file.write_text('{"role":"user","content":"long"}\n', encoding="utf-8")
+
+    cp_mgr = CheckpointManager(repo)
+    cp = cp_mgr.snapshot("pre-build", turn=1)
+    assert cp is not None, f"Checkpoint snapshot failed on >260-char path: {cp_mgr._last_error}"
+    assert cp.label == "pre-build"
+
+
 @pytest.mark.asyncio
 async def test_exit_plan_mode_on_remote_target_writes_only_locally(
     tmp_path: Path,
@@ -435,7 +453,7 @@ async def test_exit_plan_mode_on_remote_target_writes_only_locally(
         remote_uri="ssh://edge@10.0.0.5/srv/app",
     )
     assert expected_remote_plan.is_file()
-    assert expected_remote_plan.parent == (local_dir / ".test_penna_home" / "plans")
+    assert expected_remote_plan.parent == (local_dir.parent / ".test_penna_home" / "plans")
     assert "Patch remote service" in expected_remote_plan.read_text(encoding="utf-8")
     assert not (local_dir / ".penna" / "plans").exists()
     assert cp_mgr.list() == []

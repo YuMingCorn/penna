@@ -116,7 +116,7 @@ class CheckpointManager:
     ) -> subprocess.CompletedProcess[str] | None:
         try:
             done = subprocess.run(
-                [self.git_cmd, *args],
+                [self.git_cmd, "-c", "core.longpaths=true", *args],
                 cwd=str(cwd or self.workdir),
                 env=env,
                 capture_output=True,
