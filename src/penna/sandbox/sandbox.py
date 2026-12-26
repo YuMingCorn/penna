@@ -615,12 +615,17 @@ def _linux_runtime_ro_binds(
             visited.add(cur)
 
             # Check ancestor path components for symlinks (top-down) so bwrap
-            # can traverse every intermediate symlink hop along the path.
+            # can traverse intermediate symlink hops along the path. Never mount
+            # top-level root symlinks (idx == 1, e.g. /home -> /var/home on
+            # OSTree/Silverblue or /home -> /System/Volumes/Data/home on macOS)
+            # wholesale, which would expose unrelated host trees into the sandbox.
             parts = cur.split("/")
             prefix_acc = ""
             ancestor_resolved: str | None = None
             for idx in range(1, len(parts) - 1):
                 prefix_acc = f"{prefix_acc}/{parts[idx]}"
+                if idx == 1:
+                    continue
                 if os.path.islink(prefix_acc):
                     consider(prefix_acc)
                     try:

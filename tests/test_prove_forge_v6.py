@@ -187,6 +187,25 @@ def test_a1_transport_handshake_failure_states_and_zero_leaked_pending() -> None
         assert t_crash._proc is None
         assert t_crash.worker_info is None
 
+        # Simulate fast pipe reset (e.g. macOS kqueue closing stdin before hello RPC starts):
+        # connect() must still drain stderr_task and include stderr_tail in the error.
+        t_fast_reset = SshPipeTransport(
+            target,
+            command_factory=lambda _t: [
+                sys.executable,
+                "-u",
+                "-c",
+                "import sys; sys.stdin.close(); sys.stderr.write('boom-reset\\n'); sys.stderr.flush(); sys.exit(9)",
+            ],
+        )
+        with pytest.raises(RemoteConnectionError, match="boom-reset"):
+            await t_fast_reset.connect()
+        assert t_fast_reset.state is ConnectionState.BROKEN
+        assert t_fast_reset._pending == {}
+        assert t_fast_reset._proc is None
+        assert t_fast_reset.worker_info is None
+        await t_fast_reset.aclose()
+
         t_badhello = SshPipeTransport(
             target,
             command_factory=lambda _t: [

@@ -173,20 +173,43 @@ def _emit_early_startup_frame(saved_theme: str) -> bool:
         f"\x1b[{rows - 2};1H{rule_open}{rule}{reset}"
         f"\x1b[{rows - 1};1H{muted_open}  啟動中…{reset}"
     )
+    wrote = False
     try:
         sys.stdout.write(frame)
+        wrote = True
         sys.stdout.flush()
     except (OSError, ValueError):
         return False
+    except BaseException:
+        if wrote:
+            _leave_early_startup_frame()
+        raise
     return True
 
 
 def _leave_early_startup_frame() -> None:
+    import signal
+
+    prev_handler = None
+    installed = False
+    try:
+        prev_handler = signal.getsignal(signal.SIGINT)
+        if prev_handler is not None and prev_handler != signal.SIG_IGN:
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+            installed = True
+    except (ValueError, OSError):
+        pass
     try:
         sys.stdout.write("\x1b[?25h\x1b[?1049l")
         sys.stdout.flush()
     except (OSError, ValueError):
         pass
+    finally:
+        if installed and prev_handler is not None:
+            try:
+                signal.signal(signal.SIGINT, prev_handler)
+            except (ValueError, OSError):
+                pass
 
 
 def open_screen(workdir: Path, boot: BootstrapState | None = None) -> FullScreen:
@@ -300,11 +323,12 @@ def main(argv: list[str], *, boot: BootstrapState) -> None:
                 args.dotenv_names, args.dotenv_project_names = loaded_env.names, loaded_env.project_dotenv_names
                 boot.mark("env_loaded")
             if wants_fullscreen(args):
-                early_alt = _emit_early_startup_frame(saved_theme)
-                if early_alt:
-                    boot.mark("early_frame")
                 handoff = early_handoff_cls()
+                early_alt = False
                 try:
+                    early_alt = _emit_early_startup_frame(saved_theme)
+                    if early_alt:
+                        boot.mark("early_frame")
                     asyncio = _import_asyncio_deferring_sigint()
 
                     workdir = target_workdir
@@ -319,14 +343,10 @@ def main(argv: list[str], *, boot: BootstrapState) -> None:
                             early_handoff=handoff,
                         )
                     )
-                except BaseException:
+                finally:
                     if early_alt and not handoff.handed_off:
                         _leave_early_startup_frame()
-                    raise
-                finally:
                     restore_windows_console()
-                if early_alt and not handoff.handed_off:
-                    _leave_early_startup_frame()
                 if rc == 130:
                     _exit_interrupted(force=True)
                 sys.exit(rc)
@@ -396,7 +416,14 @@ async def run_fullscreen(
     boot.mark("screen_opened")
     boot.mark_first_frame(screen.app.after_render)
     drawn: asyncio.Future[None] = loop.create_future()
-    screen.app.after_render.add_handler(lambda _app: drawn.done() or drawn.set_result(None))
+
+    def _on_first_render(_app: object) -> None:
+        if early_handoff is not None:
+            early_handoff.mark_handed_off()
+        if not drawn.done():
+            drawn.set_result(None)
+
+    screen.app.after_render.add_handler(_on_first_render)
     main_task = asyncio.current_task()
     startup_aborted = False
     screen_task: asyncio.Task[None] | None = None
@@ -413,8 +440,6 @@ async def run_fullscreen(
     screen.on_force_exit = _abort_startup
     rc = 1
     try:
-        if early_handoff is not None:
-            early_handoff.mark_handed_off()
         screen_task = asyncio.create_task(screen.run())
         await asyncio.wait({drawn, screen_task}, return_when=asyncio.FIRST_COMPLETED)
         if defer_env and loaded_env is None:
@@ -507,6 +532,9 @@ async def run_fullscreen(
                 screen.replay()
             screen.close()
         elif startup_aborted or screen.forced_exit_requested or rc == 130:
+            if early_handoff is not None and not early_handoff.handed_off:
+                _leave_early_startup_frame()
+                early_handoff.mark_handed_off()
             screen.restore_terminal_now(replay=True)
             screen.close()
             try:

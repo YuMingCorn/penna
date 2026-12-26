@@ -256,6 +256,32 @@ def test_bwrap_argv_walks_intermediate_and_ancestor_symlink_chains(
     assert ro_pairs.count(("/opt/loop2", "/opt/loop2")) == 1
 
 
+def test_bwrap_argv_never_mounts_top_level_root_symlink_wholesale(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Top-level symlinks like /home -> /var/home (OSTree) or /System/Volumes/Data/home (macOS) must not expose /home."""
+    links: dict[str, str] = {"/home": "/System/Volumes/Data/home"}
+    monkeypatch.setattr("os.path.islink", lambda p: str(p) in links)
+    monkeypatch.setattr("os.readlink", lambda p: links[str(p)])
+    monkeypatch.setattr("os.path.exists", lambda _p: False)
+
+    ws = _make_workspace(tmp_path)
+    policy = SandboxPolicy(workspace_root=ws, allow_network=False)
+    venv = "/home/runner/work/agent_harness/agent_harness/.venv"
+    argv = build_bwrap_argv(
+        policy,
+        [f"{venv}/bin/python", "-V"],
+        only_existing=False,
+        runtime_executable=f"{venv}/bin/python",
+        runtime_prefixes=(venv,),
+    )
+    ro_pairs = [(argv[i + 1], argv[i + 2]) for i, tok in enumerate(argv) if tok == "--ro-bind"]
+    assert (venv, venv) in ro_pairs
+    assert ("/home", "/home") not in ro_pairs
+    assert ("/System/Volumes/Data/home", "/System/Volumes/Data/home") not in ro_pairs
+
+
 def test_seatbelt_profile_protects_control_paths_and_allows_only_proxy_port(tmp_path: Path) -> None:
     ws = _make_workspace(tmp_path)
     deny_net_policy = SandboxPolicy(workspace_root=ws, allow_network=False)

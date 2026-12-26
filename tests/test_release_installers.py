@@ -435,6 +435,7 @@ def test_install_cmd_is_ascii_and_updates_caller_path(tmp_path: Path) -> None:
     assert Path(resolved_lines[0]).resolve() == (install_dir / "penna.exe").resolve()
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="install.ps1 targets Windows x64")
 def test_install_ps1_failure_throws_without_killing_host(tmp_path: Path) -> None:
     ps_exe = _find_powershell()
     if ps_exe is None:

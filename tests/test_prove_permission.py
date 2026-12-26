@@ -462,3 +462,32 @@ def test_non_interactive_denial_preserves_opaque_bash_reason(workdir):
     assert call.error is not None
     assert "非互動模式，無法向使用者確認" in call.error
     assert "看不出實際執行的內容" in call.error
+
+
+def test_bypass_permissions_allows_workdir_under_system_dir_but_still_asks_outside(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """macOS TMPDIR lives under /private/var/folders (... inside resolved /var).
+
+    In bypassPermissions, Bash writes inside workdir must be allowed while writes
+    targeting the enclosing system dir or sibling paths outside workdir still ask.
+    """
+    from penna.permission import engine as perm_engine
+
+    fake_sys_root = (tmp_path / "private_var").resolve()
+    wd = fake_sys_root / "folders" / "work"
+    sibling = fake_sys_root / "log" / "system.log"
+    wd.mkdir(parents=True)
+    sibling.parent.mkdir(parents=True)
+    (wd / "a.txt").write_text("x", encoding="utf-8")
+
+    monkeypatch.setattr(perm_engine, "_system_dirs", lambda _at: (fake_sys_root,))
+    bash = default_tools().get("Bash")
+    eng = scoped_engine(wd, "bypassPermissions")
+
+    assert eng.check(bash, {"command": "touch a.txt"}).verdict == "allow"
+    assert eng.check(bash, {"command": "rm a.txt"}).verdict == "allow"
+    assert eng.check(bash, {"command": "rm -rf ../.."}).verdict == "ask"
+    assert eng.check(bash, {"command": "rm ../../log/system.log"}).verdict == "ask"
+    assert eng.check(bash, {"command": f'rm "{sibling.as_posix()}"'}).verdict == "ask"

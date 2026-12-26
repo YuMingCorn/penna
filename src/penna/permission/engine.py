@@ -1403,7 +1403,10 @@ class PermissionEngine:
                 if (
                     any(remote_is_relative_to(c, path) for c in controls)
                     or path in git_dirs
-                    or any(remote_is_relative_to(path, d) for d in _POSIX_SYSTEM_DIRS)
+                    or (
+                        not remote_is_relative_to(path, wd)
+                        and any(remote_is_relative_to(path, d) for d in _POSIX_SYSTEM_DIRS)
+                    )
                 ):
                     return f"Bash 指令刪改關鍵路徑 {path}"
         return None
@@ -1439,8 +1442,14 @@ class PermissionEngine:
                     continue
                 if path in controls:
                     return "Bash 指令修改 penna 的設定或信任檔"
-                if (any(c.is_relative_to(path) for c in controls) or path == workdir / ".git"
-                        or any(path.is_relative_to(d) for d in _system_dirs(at))):
+                if (
+                    any(c.is_relative_to(path) for c in controls)
+                    or path == workdir / ".git"
+                    or (
+                        not path.is_relative_to(workdir)
+                        and any(path.is_relative_to(d) for d in _system_dirs(at))
+                    )
+                ):
                     return f"Bash 指令刪改關鍵路徑 {path}"
         return None
 

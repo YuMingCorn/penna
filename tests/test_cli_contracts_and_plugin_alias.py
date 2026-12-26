@@ -248,6 +248,40 @@ def test_tui_startup_ctrl_c_exits_130_without_executor_crash(tmp_path: Path) -> 
         assert "Executor shutdown has been called" not in term.raw, term.raw[-2000:]
 
 
+def test_early_startup_frame_restores_alt_screen_on_flush_interrupt(monkeypatch: pytest.MonkeyPatch) -> None:
+    """If KeyboardInterrupt arrives mid-flush after writing alt-screen enter, leave sequence is still emitted."""
+    import penna.cli.launch as launch_mod
+
+    written: list[str] = []
+    flushes = 0
+
+    class _FakeStdout:
+        def isatty(self) -> bool:
+            return True
+
+        def fileno(self) -> int:
+            return 1
+
+        def write(self, data: str) -> int:
+            written.append(data)
+            return len(data)
+
+        def flush(self) -> None:
+            nonlocal flushes
+            flushes += 1
+            if flushes == 1:
+                raise KeyboardInterrupt
+
+    monkeypatch.setattr(launch_mod.sys, "stdout", _FakeStdout())
+    monkeypatch.setattr(launch_mod, "_stdout_supports_vt", lambda: True)
+    monkeypatch.setattr(launch_mod.os, "get_terminal_size", lambda _fd=1: os.terminal_size((80, 24)))
+    with pytest.raises(KeyboardInterrupt):
+        launch_mod._emit_early_startup_frame("nebula")
+    combined = "".join(written)
+    assert "\x1b[?1049h" in combined
+    assert "\x1b[?1049l" in combined
+
+
 # ---- 3. Subcommand --help (zero disk writes, exit 0) + read-only config list -----------------------------------
 
 @pytest.mark.parametrize(

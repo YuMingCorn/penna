@@ -254,11 +254,25 @@ class SshPipeTransport:
                 self._worker_info = info
                 self._state = ConnectionState.READY
             except (RemoteError, OSError, ValueError) as err:
+                if self._stderr_task is not None and not self._stderr_task.done():
+                    try:
+                        await asyncio.wait_for(asyncio.shield(self._stderr_task), _STDERR_SETTLE_S)
+                    except (asyncio.TimeoutError, asyncio.CancelledError):
+                        pass
+                tail = self.stderr_tail
                 await self._teardown_process()
                 self._state = ConnectionState.BROKEN
+                if isinstance(err, RemoteConnectionError):
+                    if tail and tail not in str(err):
+                        raise RemoteConnectionError(
+                            f"{err} (stderr: {tail})",
+                            in_flight=err.in_flight,
+                        ) from err
+                    raise
                 if isinstance(err, RemoteError):
                     raise
-                raise RemoteConnectionError(f"remote handshake failed: {err}") from err
+                suffix = f" (stderr: {tail})" if tail else ""
+                raise RemoteConnectionError(f"remote handshake failed: {err}{suffix}") from err
 
             if was_broken:
                 self._emit_diagnostic(
@@ -326,9 +340,16 @@ class SshPipeTransport:
                 await proc.stdin.drain()
         except OSError as err:
             self._pending.pop(rid, None)
+            if self._stderr_task is not None and not self._stderr_task.done():
+                try:
+                    await asyncio.wait_for(asyncio.shield(self._stderr_task), _STDERR_SETTLE_S)
+                except (asyncio.TimeoutError, asyncio.CancelledError):
+                    pass
             self._mark_broken(f"remote SSH pipe write failed during {method!r}: {err}")
+            tail = self.stderr_tail
+            suffix = f" (stderr: {tail})" if tail else ""
             raise RemoteConnectionError(
-                f"remote SSH pipe write failed during {method!r}: {err}",
+                f"remote SSH pipe write failed during {method!r}: {err}{suffix}",
                 in_flight=True,
             ) from err
 
