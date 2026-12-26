@@ -1,28 +1,36 @@
 /** Quill Transcript chat view with authentic CLI welcome banner, box-drawing tool spine, 2px rachis progress line, docked Approval Bar, and compact TUI status bar. */
 
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  AtSign,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  FileText,
   FolderOpen,
   GitBranch,
   HelpCircle,
+  Image as ImageIcon,
   Loader2,
+  Paperclip,
   Settings2,
   ShieldAlert,
   ShieldCheck,
   Square,
+  Upload,
+  X,
 } from "lucide-react";
 import { api, type WsStatus } from "../api/client";
-import type { SessionLedgerEntry } from "../state/ledger";
+import { formatByteSize, isRasterImagePath } from "../api/imagePrep";
+import type { PendingAttachment, SessionLedgerEntry } from "../state/ledger";
 import type {
   PendingApproval,
   PendingQuestion,
   PermissionMode,
   ProjectEntry,
   ViewTab,
+  WebAttachment,
   WebMessage,
   WebToolCall,
 } from "../types";
@@ -33,12 +41,18 @@ interface ChatViewProps {
   project: ProjectEntry | undefined;
   entry: SessionLedgerEntry | undefined;
   draft: string;
+  pendingAttachments: PendingAttachment[];
+  attachmentError: string;
   approvals: PendingApproval[];
   questions: PendingQuestion[];
   wsStatus: WsStatus;
   onDraftChange: (value: string) => void;
   onSend: (text: string) => void;
   onStop: () => void;
+  onAddFiles: (files: File[]) => void;
+  onAddWorkspaceFile: (workspacePath: string) => void;
+  onRemoveAttachment: (localId: string) => void;
+  onClearAttachmentError: () => void;
   onChangeMode: (mode: PermissionMode) => void;
   onChangeModel: (nodeName: string) => void;
   onOpenFolder: () => void;
@@ -54,6 +68,127 @@ interface ChatViewProps {
     answers: { selected: string[]; text?: string; skipped?: boolean }[]
   ) => Promise<void>;
 }
+
+const SENSITIVE_NAME_SET = new Set([".git", ".ssh", ".gnupg", ".aws", ".penna", ".env"]);
+
+function isSensitiveRelPath(relPath: string): boolean {
+  const segs = relPath.split("/");
+  for (const seg of segs) {
+    const low = seg.toLowerCase();
+    if (
+      SENSITIVE_NAME_SET.has(low) ||
+      low.startsWith(".env.") ||
+      low.endsWith(".pem") ||
+      low.endsWith(".key")
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+interface MentionMatch {
+  start: number;
+  end: number;
+  query: string;
+}
+
+function findMentionAtCaret(text: string, caret: number): MentionMatch | null {
+  const before = text.slice(0, caret);
+  const atIdx = before.lastIndexOf("@");
+  if (atIdx < 0) return null;
+  if (atIdx > 0 && !/\s/.test(before[atIdx - 1])) return null;
+  const query = before.slice(atIdx + 1);
+  if (/\s/.test(query)) return null;
+  return { start: atIdx, end: caret, query };
+}
+
+const AttachmentLightbox: React.FC<{
+  item: WebAttachment;
+  onClose: () => void;
+}> = ({ item, onClose }) => {
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
+  return (
+    <div className="lightbox-backdrop" onClick={onClose} role="dialog" aria-modal="true">
+      <div className="lightbox-card" onClick={(e) => e.stopPropagation()}>
+        <div className="lightbox-head">
+          <div className="lightbox-meta">
+            <strong>{item.name}</strong>
+            <span className="mono" style={{ color: "var(--text-muted)", fontSize: 11.5 }}>
+              {item.width && item.height ? `${item.width}×${item.height} · ` : ""}
+              {formatByteSize(item.byteSize)}
+            </span>
+          </div>
+          <button type="button" className="btn-icon" onClick={onClose} title="關閉 (Esc)">
+            <X size={16} />
+          </button>
+        </div>
+        <div className="lightbox-body">
+          <img src={item.url} alt={item.name} className="lightbox-img" />
+        </div>
+      </div>
+    </div>
+  );
+};
+
+const MessageAttachments: React.FC<{
+  attachments: WebAttachment[];
+  onOpenLightbox: (att: WebAttachment) => void;
+}> = ({ attachments, onOpenLightbox }) => {
+  const images = attachments.filter((a) => a.kind === "image");
+  const files = attachments.filter((a) => a.kind === "file");
+
+  return (
+    <div className="msg-attachments">
+      {images.length > 0 && (
+        <div className="msg-image-grid">
+          {images.map((img) =>
+            img.url ? (
+              <button
+                key={img.id}
+                type="button"
+                className="msg-image-thumb"
+                onClick={() => onOpenLightbox(img)}
+                title={`${img.name}${img.width && img.height ? ` (${img.width}×${img.height})` : ""}`}
+              >
+                <img src={img.url} alt={img.name} loading="lazy" />
+                <span className="msg-image-cap">{img.name}</span>
+              </button>
+            ) : (
+              <div key={img.id} className="att-chip">
+                <ImageIcon size={12} color="var(--accent)" />
+                <span className="att-chip-name">{img.name}</span>
+                {img.byteSize > 0 && (
+                  <span className="att-chip-size">{formatByteSize(img.byteSize)}</span>
+                )}
+              </div>
+            )
+          )}
+        </div>
+      )}
+      {files.length > 0 && (
+        <div className="msg-file-chips">
+          {files.map((f) => (
+            <div key={f.id} className="att-chip" title={f.workspacePath || f.path || f.name}>
+              <FileText size={12} color="var(--accent)" />
+              <span className="att-chip-name">{f.workspacePath || f.name}</span>
+              {f.byteSize > 0 && (
+                <span className="att-chip-size">{formatByteSize(f.byteSize)}</span>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+};
 
 const MODES: { value: PermissionMode; label: string }[] = [
   { value: "default", label: "DEFAULT · 逐一詢問" },
@@ -530,12 +665,18 @@ export const ChatView: React.FC<ChatViewProps> = ({
   project,
   entry,
   draft,
+  pendingAttachments,
+  attachmentError,
   approvals,
   questions,
   wsStatus,
   onDraftChange,
   onSend,
   onStop,
+  onAddFiles,
+  onAddWorkspaceFile,
+  onRemoveAttachment,
+  onClearAttachmentError,
   onChangeMode,
   onChangeModel,
   onOpenFolder,
@@ -546,6 +687,65 @@ export const ChatView: React.FC<ChatViewProps> = ({
 }) => {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const dragDepthRef = useRef(0);
+  const [dragActive, setDragActive] = useState(false);
+  const [lightboxItem, setLightboxItem] = useState<WebAttachment | null>(null);
+
+  const [workspaceFilesCache, setWorkspaceFilesCache] = useState<Record<string, string[]>>({});
+  const [loadingWorkspaceFiles, setLoadingWorkspaceFiles] = useState(false);
+  const [mentionMatch, setMentionMatch] = useState<MentionMatch | null>(null);
+  const [mentionIdx, setMentionIdx] = useState(0);
+
+  const loadWorkspaceFiles = useCallback(
+    async (projectId: string) => {
+      if (!projectId || workspaceFilesCache[projectId] || loadingWorkspaceFiles) return;
+      setLoadingWorkspaceFiles(true);
+      try {
+        const collected: string[] = [];
+        const queue: { path: string; depth: number }[] = [{ path: "", depth: 0 }];
+        while (queue.length > 0 && collected.length < 300) {
+          const batch = queue.splice(0, 4);
+          const results = await Promise.all(
+            batch.map((item) => api.listFiles(projectId, item.path).catch(() => null))
+          );
+          for (let i = 0; i < batch.length; i += 1) {
+            const res = results[i];
+            const depth = batch[i].depth;
+            if (!res) continue;
+            for (const ent of res.entries) {
+              if (isSensitiveRelPath(ent.path)) continue;
+              if (ent.kind === "dir") {
+                if (depth < 3 && queue.length < 40) {
+                  queue.push({ path: ent.path, depth: depth + 1 });
+                }
+              } else if (ent.kind === "file") {
+                collected.push(ent.path);
+                if (collected.length >= 300) break;
+              }
+            }
+          }
+        }
+        collected.sort((a, b) => a.localeCompare(b));
+        setWorkspaceFilesCache((prev) => ({ ...prev, [projectId]: collected }));
+      } finally {
+        setLoadingWorkspaceFiles(false);
+      }
+    },
+    [loadingWorkspaceFiles, workspaceFilesCache]
+  );
+
+  const filteredMentions = useMemo(() => {
+    if (!mentionMatch || !project?.id) return [];
+    const list = workspaceFilesCache[project.id] ?? [];
+    const q = mentionMatch.query.toLowerCase();
+    if (!q) return list.slice(0, 10);
+    return list.filter((p) => p.toLowerCase().includes(q)).slice(0, 10);
+  }, [mentionMatch, project?.id, workspaceFilesCache]);
+
+  const anyUploading = pendingAttachments.some((a) => a.uploading);
+  const canSend =
+    !entry?.running && !anyUploading && (draft.trim().length > 0 || pendingAttachments.length > 0);
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -562,10 +762,145 @@ export const ChatView: React.FC<ChatViewProps> = ({
     }
   }, [draft]);
 
+  useEffect(() => {
+    setMentionMatch(null);
+    setMentionIdx(0);
+  }, [entry?.sessionId]);
+
+  const selectMention = (relPath: string) => {
+    if (mentionMatch) {
+      const nextDraft = `${draft.slice(0, mentionMatch.start)}${draft.slice(mentionMatch.end)}`.replace(
+        /\s{2,}/g,
+        " "
+      );
+      onDraftChange(nextDraft);
+    }
+    setMentionMatch(null);
+    setMentionIdx(0);
+    onAddWorkspaceFile(relPath);
+    textareaRef.current?.focus();
+  };
+
+  const handleComposerChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
+    const val = e.target.value;
+    const caret = e.target.selectionStart ?? val.length;
+    onDraftChange(val);
+    const match = findMentionAtCaret(val, caret);
+    setMentionMatch(match);
+    setMentionIdx(0);
+    if (match && project?.id) {
+      void loadWorkspaceFiles(project.id);
+    }
+  };
+
+  const handleOpenMentionPicker = () => {
+    if (!project?.id) return;
+    const ta = textareaRef.current;
+    const caret = ta?.selectionStart ?? draft.length;
+    const prefix = caret > 0 && !/\s/.test(draft[caret - 1]) ? " @" : "@";
+    const next = `${draft.slice(0, caret)}${prefix}${draft.slice(caret)}`;
+    onDraftChange(next);
+    const nextCaret = caret + prefix.length;
+    setMentionMatch({ start: nextCaret - 1, end: nextCaret, query: "" });
+    setMentionIdx(0);
+    void loadWorkspaceFiles(project.id);
+    window.requestAnimationFrame(() => {
+      ta?.focus();
+      ta?.setSelectionRange(nextCaret, nextCaret);
+    });
+  };
+
+  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const dt = e.clipboardData;
+    if (!dt) return;
+    const pastedFiles: File[] = [];
+    for (let i = 0; i < dt.items.length; i += 1) {
+      const item = dt.items[i];
+      if (item.kind === "file") {
+        const f = item.getAsFile();
+        if (f) pastedFiles.push(f);
+      }
+    }
+    if (pastedFiles.length === 0 && dt.files.length > 0) {
+      for (let i = 0; i < dt.files.length; i += 1) {
+        pastedFiles.push(dt.files[i]);
+      }
+    }
+    if (pastedFiles.length > 0) {
+      const hasPlainText = Boolean(dt.getData("text/plain"));
+      if (!hasPlainText) {
+        e.preventDefault();
+      }
+      onAddFiles(pastedFiles);
+    }
+  };
+
+  const hasDraggedFiles = (dt: DataTransfer | null): boolean =>
+    Boolean(dt && Array.from(dt.types).includes("Files"));
+
+  const handleDragEnter = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!hasDraggedFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    dragDepthRef.current += 1;
+    setDragActive(true);
+  };
+
+  const handleDragOver = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!hasDraggedFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "copy";
+  };
+
+  const handleDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!hasDraggedFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) {
+      setDragActive(false);
+    }
+  };
+
+  const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!hasDraggedFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    dragDepthRef.current = 0;
+    setDragActive(false);
+    const files = Array.from(e.dataTransfer.files);
+    if (files.length > 0) {
+      onAddFiles(files);
+    }
+  };
+
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (mentionMatch && filteredMentions.length > 0) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        setMentionIdx((i) => (i + 1) % filteredMentions.length);
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        setMentionIdx((i) => (i - 1 + filteredMentions.length) % filteredMentions.length);
+        return;
+      }
+      if (e.key === "Enter" || e.key === "Tab") {
+        e.preventDefault();
+        selectMention(filteredMentions[mentionIdx] ?? filteredMentions[0]);
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setMentionMatch(null);
+        return;
+      }
+    }
+    if (e.key === "Escape" && mentionMatch) {
+      setMentionMatch(null);
+      return;
+    }
     if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
-      if (draft.trim() && !entry?.running) {
+      if (canSend) {
         onSend(draft);
       }
     }
@@ -622,7 +957,23 @@ export const ChatView: React.FC<ChatViewProps> = ({
     : "—";
 
   return (
-    <div className="main-pane">
+    <div
+      className="main-pane chat-drop-root"
+      onDragEnter={handleDragEnter}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+    >
+      {dragActive && (
+        <div className="drop-overlay">
+          <div className="drop-overlay-box">
+            <Upload size={26} color="var(--accent)" />
+            <strong>放開以上傳圖片或檔案</strong>
+            <span>自動最佳化過大圖片 · 安全儲存於本機 Session</span>
+          </div>
+        </div>
+      )}
+
       {/* Ultra-slim transcript topbar */}
       <div className="topbar">
         <div className="topbar-left">
@@ -735,9 +1086,27 @@ export const ChatView: React.FC<ChatViewProps> = ({
               const msg = block.msg;
               return (
                 <div key={msg.slotId} className="user-band">
-                  <div className="user-band-text">
-                    <span className="user-prompt">❯</span>
-                    <span style={{ whiteSpace: "pre-wrap" }}>{msg.content}</span>
+                  <div className="user-band-main">
+                    {msg.content && (
+                      <div className="user-band-text">
+                        <span className="user-prompt">❯</span>
+                        <span style={{ whiteSpace: "pre-wrap" }}>{msg.content}</span>
+                      </div>
+                    )}
+                    {!msg.content && msg.attachments && msg.attachments.length > 0 && (
+                      <div className="user-band-text">
+                        <span className="user-prompt">❯</span>
+                        <span style={{ color: "var(--text-muted)", fontSize: 12 }}>
+                          已附加 {msg.attachments.length} 個項目
+                        </span>
+                      </div>
+                    )}
+                    {msg.attachments && msg.attachments.length > 0 && (
+                      <MessageAttachments
+                        attachments={msg.attachments}
+                        onOpenLightbox={setLightboxItem}
+                      />
+                    )}
                   </div>
                   {msg.pending && <span className="user-band-meta">sending…</span>}
                 </div>
@@ -865,15 +1234,135 @@ export const ChatView: React.FC<ChatViewProps> = ({
           />
 
           <div className="composer-strip">
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              style={{ display: "none" }}
+              onChange={(e) => {
+                const picked = Array.from(e.target.files ?? []);
+                e.target.value = "";
+                if (picked.length > 0) onAddFiles(picked);
+              }}
+            />
+
+            {attachmentError && (
+              <div className="att-error-bar">
+                <span>{attachmentError}</span>
+                <button
+                  type="button"
+                  className="btn-icon"
+                  onClick={onClearAttachmentError}
+                  title="關閉提示"
+                >
+                  <X size={12} />
+                </button>
+              </div>
+            )}
+
+            {pendingAttachments.length > 0 && (
+              <div className="pending-att-tray">
+                {pendingAttachments.map((att) => {
+                  const thumbSrc = att.url ?? att.previewUrl;
+                  return (
+                    <div
+                      key={att.localId}
+                      className={`pending-att-item${att.kind === "image" ? " is-image" : ""}${
+                        att.uploading ? " is-uploading" : ""
+                      }`}
+                      title={att.workspacePath || att.name}
+                    >
+                      {att.kind === "image" && thumbSrc ? (
+                        <div className="pending-att-thumb-wrap">
+                          <img src={thumbSrc} alt={att.name} className="pending-att-thumb" />
+                          {att.uploading && (
+                            <div className="pending-att-spinner">
+                              <Loader2 size={14} className="spin" color="var(--accent)" />
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        <span className="pending-att-icon">
+                          {att.uploading ? (
+                            <Loader2 size={13} className="spin" color="var(--accent)" />
+                          ) : att.kind === "image" ? (
+                            <ImageIcon size={13} color="var(--accent)" />
+                          ) : (
+                            <FileText size={13} color="var(--accent)" />
+                          )}
+                        </span>
+                      )}
+                      <div className="pending-att-info">
+                        <span className="pending-att-name">
+                          {att.workspacePath ? `@${att.workspacePath}` : att.name}
+                        </span>
+                        <span className="pending-att-meta">
+                          {att.uploading
+                            ? "上傳中…"
+                            : att.width && att.height
+                              ? `${att.width}×${att.height} · ${formatByteSize(att.byteSize)}`
+                              : att.workspacePath && !isRasterImagePath(att.workspacePath)
+                                ? "workspace ref"
+                                : formatByteSize(att.byteSize)}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        className="pending-att-remove"
+                        onClick={() => onRemoveAttachment(att.localId)}
+                        title="移除附件"
+                      >
+                        <X size={11} />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {mentionMatch && (
+              <div className="mention-popover">
+                <div className="mention-head">
+                  <span>工作區檔案（@ 引用）</span>
+                  {loadingWorkspaceFiles && <Loader2 size={11} className="spin" />}
+                </div>
+                {filteredMentions.length === 0 ? (
+                  <div className="mention-empty">
+                    {loadingWorkspaceFiles ? "掃描工作區檔案中…" : "找不到符合的工作區檔案"}
+                  </div>
+                ) : (
+                  filteredMentions.map((relPath, idx) => (
+                    <button
+                      key={relPath}
+                      type="button"
+                      className={`mention-item${idx === mentionIdx ? " active" : ""}`}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        selectMention(relPath);
+                      }}
+                    >
+                      {isRasterImagePath(relPath) ? (
+                        <ImageIcon size={12} color="var(--accent)" />
+                      ) : (
+                        <FileText size={12} color="var(--text-muted)" />
+                      )}
+                      <span>{relPath}</span>
+                    </button>
+                  ))
+                )}
+              </div>
+            )}
+
             <div className="composer-line">
               <span className="composer-prompt">❯</span>
               <textarea
                 ref={textareaRef}
                 className="composer-input"
                 value={draft}
-                onChange={(e) => onDraftChange(e.target.value)}
+                onChange={handleComposerChange}
+                onPaste={handlePaste}
                 onKeyDown={handleKeyDown}
-                placeholder="輸入指令給 Penna…（Enter 送出 · Shift+Enter 換行 · Ctrl+K 指令面板）"
+                placeholder="輸入指令…（支援拖放、貼上圖片、@ 引用檔案）"
                 rows={1}
               />
               {entry.running ? (
@@ -884,16 +1373,34 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 <button
                   type="button"
                   className="btn-term primary"
-                  onClick={() => draft.trim() && onSend(draft)}
-                  disabled={!draft.trim()}
-                  title="送出 (Enter)"
+                  onClick={() => canSend && onSend(draft)}
+                  disabled={!canSend}
+                  title={anyUploading ? "附件上傳中…" : "送出 (Enter)"}
                 >
-                  送出 ↵
+                  {anyUploading ? "上傳中…" : "送出 ↵"}
                 </button>
               )}
             </div>
 
             <div className="composer-meta">
+              <button
+                type="button"
+                className="composer-tool-btn"
+                onClick={() => fileInputRef.current?.click()}
+                title="附加圖片或檔案"
+              >
+                <Paperclip size={12} /> 附件
+              </button>
+
+              <button
+                type="button"
+                className="composer-tool-btn"
+                onClick={handleOpenMentionPicker}
+                title="引用工作區檔案 (@)"
+              >
+                <AtSign size={12} /> 檔案
+              </button>
+
               <select
                 className="composer-select"
                 value={entry.mode}
@@ -952,6 +1459,10 @@ export const ChatView: React.FC<ChatViewProps> = ({
           </span>
         </footer>
       </div>
+
+      {lightboxItem && (
+        <AttachmentLightbox item={lightboxItem} onClose={() => setLightboxItem(null)} />
+      )}
     </div>
   );
 };

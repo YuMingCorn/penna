@@ -17,6 +17,7 @@ from starlette.staticfiles import StaticFiles
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from penna.model.pool import ModelPool
+from penna.utils.attachments import AttachmentError
 from penna.web.approvals import ApprovalAction, ApprovalBroker
 from penna.web.hub import WsHub
 from penna.web.manager import SessionManager
@@ -50,52 +51,68 @@ def _coerce_approval_action(raw: str) -> ApprovalAction | None:
     return None
 
 
+def _parse_ws_str_list(raw: object, field: str) -> list[str]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or not all(isinstance(x, str) for x in raw):
+        raise ValueError(f"{field} must be a list of strings.")
+    return [x.strip() for x in raw if x.strip()]
+
+
+async def _send_ws_turn_error(
+    ws: WebSocket,
+    project_id: str,
+    session_id: str,
+    optimistic_id: str,
+    message: str,
+) -> None:
+    await ws.send_text(
+        json.dumps(
+            {
+                "type": "turn_error",
+                "projectId": project_id,
+                "sessionId": session_id,
+                "optimisticId": optimistic_id,
+                "message": message,
+            }
+        )
+    )
+
+
+async def _handle_ws_send_frame(manager: SessionManager, raw: dict[str, object], ws: WebSocket) -> None:
+    project_id = str(raw.get("projectId") or "").strip()
+    session_id = str(raw.get("sessionId") or "").strip()
+    raw_text = raw.get("text", "")
+    text = raw_text if isinstance(raw_text, str) else ""
+    optimistic_id = str(raw.get("optimisticId") or "").strip()
+    try:
+        attachment_ids = _parse_ws_str_list(raw.get("attachmentIds"), "attachmentIds")
+        workspace_paths = _parse_ws_str_list(raw.get("workspacePaths"), "workspacePaths")
+        if not project_id or not session_id or (not text.strip() and not attachment_ids and not workspace_paths):
+            raise ValueError("projectId, sessionId, and text or attachments are required.")
+        mode_raw = str(raw.get("mode") or "").strip() or None
+        model_raw = str(raw.get("modelNode") or "").strip() or None
+        manager.start_turn(
+            project_id,
+            session_id,
+            text=text,
+            optimistic_id=optimistic_id,
+            mode=mode_raw,
+            model_node=model_raw,
+            attachment_ids=attachment_ids,
+            workspace_paths=workspace_paths,
+        )
+    except (AttachmentError, KeyError, FileNotFoundError, PermissionError, RuntimeError, ValueError) as exc:
+        await _send_ws_turn_error(ws, project_id, session_id, optimistic_id, str(exc))
+
+
 async def _handle_ws_client_frame(manager: SessionManager, raw: dict[str, object], ws: WebSocket) -> None:
     msg_type = str(raw.get("type") or "").strip()
     if msg_type == "ping":
         await ws.send_text(json.dumps({"type": "pong"}))
         return
     if msg_type == "send":
-        project_id = str(raw.get("projectId") or "").strip()
-        session_id = str(raw.get("sessionId") or "").strip()
-        text = str(raw.get("text") or "")
-        optimistic_id = str(raw.get("optimisticId") or "").strip()
-        if not project_id or not session_id or not text.strip():
-            await ws.send_text(
-                json.dumps(
-                    {
-                        "type": "turn_error",
-                        "projectId": project_id,
-                        "sessionId": session_id,
-                        "optimisticId": optimistic_id,
-                        "message": "projectId, sessionId, and non-empty text are required.",
-                    }
-                )
-            )
-            return
-        mode_raw = str(raw.get("mode") or "").strip() or None
-        model_raw = str(raw.get("modelNode") or "").strip() or None
-        try:
-            manager.start_turn(
-                project_id,
-                session_id,
-                text=text,
-                optimistic_id=optimistic_id,
-                mode=mode_raw,
-                model_node=model_raw,
-            )
-        except (KeyError, RuntimeError, ValueError) as exc:
-            await ws.send_text(
-                json.dumps(
-                    {
-                        "type": "turn_error",
-                        "projectId": project_id,
-                        "sessionId": session_id,
-                        "optimisticId": optimistic_id,
-                        "message": str(exc),
-                    }
-                )
-            )
+        await _handle_ws_send_frame(manager, raw, ws)
         return
     if msg_type == "stop":
         project_id = str(raw.get("projectId") or "").strip()

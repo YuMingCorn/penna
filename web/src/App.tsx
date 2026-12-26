@@ -8,6 +8,7 @@ import {
   ShieldAlert,
 } from "lucide-react";
 import { api, PennaWsClient, type WsStatus } from "./api/client";
+import { isRasterImagePath } from "./api/imagePrep";
 import { ChatView } from "./components/ChatView";
 import { CommandPalette, type PaletteCommand } from "./components/CommandPalette";
 import { FilesView } from "./components/FilesView";
@@ -22,7 +23,10 @@ import { WorkspaceTrustModal } from "./components/WorkspaceTrustModal";
 import {
   createEmptyEntry,
   draftStore,
+  giveBackAttachments,
   reconcileSessionSnapshot,
+  toOptimisticWebAttachment,
+  type PendingAttachment,
   type SessionLedgerEntry,
 } from "./state/ledger";
 import type {
@@ -33,6 +37,7 @@ import type {
   RunningSnapshotPayload,
   SubagentRow,
   ViewTab,
+  WebAttachment,
   WebMessage,
   WorkspaceTrustInfo,
   WsFrame,
@@ -77,6 +82,12 @@ export const App: React.FC = () => {
   const [approvals, setApprovals] = useState<PendingApproval[]>([]);
   const [questions, setQuestions] = useState<PendingQuestion[]>([]);
   const [draft, setDraft] = useState("");
+  const [pendingAttachmentsBySession, setPendingAttachmentsBySession] = useState<
+    Record<string, PendingAttachment[]>
+  >({});
+  const [attachmentErrorBySession, setAttachmentErrorBySession] = useState<
+    Record<string, string>
+  >({});
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
   const tombstonesRef = useRef<Set<string>>(new Set());
@@ -280,6 +291,28 @@ export const App: React.FC = () => {
         return;
       }
 
+      if (type === "user_message") {
+        const optId = String(frame.optimisticId ?? "");
+        const serverAtts = Array.isArray(frame.attachments)
+          ? (frame.attachments as WebAttachment[])
+          : null;
+        if (!optId || !serverAtts) return;
+        setLedger((prev) => {
+          const cur = prev[sid];
+          if (!cur) return prev;
+          return {
+            ...prev,
+            [sid]: {
+              ...cur,
+              messages: cur.messages.map((m) =>
+                m.optimisticId === optId ? { ...m, attachments: serverAtts } : m
+              ),
+            },
+          };
+        });
+        return;
+      }
+
       if (type === "session_running") {
         const running = Boolean(frame.running);
         const now = Date.now();
@@ -295,6 +328,10 @@ export const App: React.FC = () => {
           const serverMessages = Array.isArray(frame.messages)
             ? (frame.messages as WebMessage[])
             : null;
+          const startOptId = String(frame.optimisticId ?? "");
+          const startAtts = Array.isArray(frame.attachments)
+            ? (frame.attachments as WebAttachment[])
+            : null;
           const nextEntry: SessionLedgerEntry = {
             ...cur,
             running,
@@ -308,6 +345,11 @@ export const App: React.FC = () => {
           nextEntry.streamThinking = "";
           nextEntry.streamToolCalls = [];
           nextEntry.streamToolResults = {};
+          if (running && startOptId && startAtts) {
+            nextEntry.messages = cur.messages.map((m) =>
+              m.optimisticId === startOptId ? { ...m, attachments: startAtts } : m
+            );
+          }
           if (!running && serverMessages) {
             nextEntry.messages = serverMessages;
           }
@@ -708,21 +750,154 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleAddFiles = useCallback(
+    (files: File[]) => {
+      const pid = activeProjectRef.current;
+      const sid = activeSessionRef.current;
+      if (!pid || !sid || files.length === 0) return;
+      setAttachmentErrorBySession((prev) => ({ ...prev, [sid]: "" }));
+
+      for (const file of files) {
+        const localId = `att-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        const isImg =
+          file.type.startsWith("image/") || isRasterImagePath(file.name || "");
+        const previewUrl = isImg ? URL.createObjectURL(file) : undefined;
+        const placeholder: PendingAttachment = {
+          localId,
+          kind: isImg ? "image" : "file",
+          name: file.name || (isImg ? "clipboard.png" : "upload.bin"),
+          mediaType: file.type || "application/octet-stream",
+          byteSize: file.size,
+          previewUrl,
+          uploading: true,
+        };
+        setPendingAttachmentsBySession((prev) => ({
+          ...prev,
+          [sid]: [...(prev[sid] ?? []), placeholder],
+        }));
+
+        void (async () => {
+          try {
+            const uploaded = await api.uploadAttachment(pid, sid, file, file.name);
+            setPendingAttachmentsBySession((prev) => ({
+              ...prev,
+              [sid]: (prev[sid] ?? []).map((item) =>
+                item.localId === localId
+                  ? {
+                      ...item,
+                      kind: uploaded.kind,
+                      name: uploaded.name,
+                      mediaType: uploaded.mediaType,
+                      byteSize: uploaded.byteSize,
+                      width: uploaded.width,
+                      height: uploaded.height,
+                      url: uploaded.url,
+                      attachmentId: uploaded.id,
+                      uploading: false,
+                    }
+                  : item
+              ),
+            }));
+            if (previewUrl) {
+              URL.revokeObjectURL(previewUrl);
+            }
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : "附件上傳失敗";
+            if (previewUrl) {
+              URL.revokeObjectURL(previewUrl);
+            }
+            setPendingAttachmentsBySession((prev) => ({
+              ...prev,
+              [sid]: (prev[sid] ?? []).filter((item) => item.localId !== localId),
+            }));
+            setAttachmentErrorBySession((prev) => ({ ...prev, [sid]: msg }));
+            notify(msg, true);
+          }
+        })();
+      }
+    },
+    [notify]
+  );
+
+  const handleAddWorkspaceFile = useCallback(
+    (workspacePath: string, switchToChat = false) => {
+      const pid = activeProjectRef.current;
+      const sid = activeSessionRef.current;
+      if (!pid || !sid || !workspacePath.trim()) return;
+      const rel = workspacePath.trim();
+      const isImg = isRasterImagePath(rel);
+      const name = rel.split("/").pop() || rel;
+      setAttachmentErrorBySession((prev) => ({ ...prev, [sid]: "" }));
+      setPendingAttachmentsBySession((prev) => {
+        const cur = prev[sid] ?? [];
+        if (cur.some((a) => a.workspacePath === rel)) return prev;
+        return {
+          ...prev,
+          [sid]: [
+            ...cur,
+            {
+              localId: `ws-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+              kind: isImg ? "image" : "file",
+              name,
+              mediaType: isImg ? "image/*" : "application/octet-stream",
+              byteSize: 0,
+              workspacePath: rel,
+              previewUrl: isImg ? api.previewUrl(pid, rel) : undefined,
+              uploading: false,
+            },
+          ],
+        };
+      });
+      if (switchToChat) {
+        setActiveTab("chat");
+        notify(`已附加 ${rel} 至對話`);
+      }
+    },
+    [notify]
+  );
+
+  const handleRemoveAttachment = useCallback((localId: string) => {
+    const sid = activeSessionRef.current;
+    if (!sid) return;
+    setPendingAttachmentsBySession((prev) => {
+      const cur = prev[sid] ?? [];
+      const removed = cur.find((a) => a.localId === localId);
+      if (removed?.previewUrl && removed.previewUrl.startsWith("blob:")) {
+        URL.revokeObjectURL(removed.previewUrl);
+      }
+      return { ...prev, [sid]: cur.filter((a) => a.localId !== localId) };
+    });
+  }, []);
+
   const handleSend = async (rawText: string) => {
     const text = rawText.trim();
-    if (!text || !activeProjectId || !activeSessionId) return;
     const sid = activeSessionId;
     const pid = activeProjectId;
+    if (!pid || !sid) return;
+    const curAtts = pendingAttachmentsBySession[sid] ?? [];
+    if (curAtts.some((a) => a.uploading)) return;
+    if (!text && curAtts.length === 0) return;
+
+    const attachmentIds = curAtts
+      .map((a) => a.attachmentId)
+      .filter((x): x is string => Boolean(x));
+    const workspacePaths = curAtts
+      .map((a) => a.workspacePath)
+      .filter((x): x is string => Boolean(x));
+    const optimisticAttachments = curAtts.map(toOptimisticWebAttachment);
     const optimisticId = `opt-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const now = Date.now();
 
     setDraft("");
     draftStore.clear(sid);
+    setPendingAttachmentsBySession((prev) => ({ ...prev, [sid]: [] }));
+    setAttachmentErrorBySession((prev) => ({ ...prev, [sid]: "" }));
 
     const optimisticMsg: WebMessage = {
       slotId: `optimistic:${optimisticId}`,
       role: "user",
       content: text,
+      attachments: optimisticAttachments.length > 0 ? optimisticAttachments : undefined,
       optimisticId,
       pending: true,
     };
@@ -741,7 +916,12 @@ export const App: React.FC = () => {
     });
 
     try {
-      await api.sendMessage(pid, sid, { text, optimisticId });
+      await api.sendMessage(pid, sid, {
+        text,
+        optimisticId,
+        attachmentIds: attachmentIds.length > 0 ? attachmentIds : undefined,
+        workspacePaths: workspacePaths.length > 0 ? workspacePaths : undefined,
+      });
     } catch (err) {
       setLedger((prev) => {
         const cur = prev[sid];
@@ -755,9 +935,17 @@ export const App: React.FC = () => {
           },
         };
       });
-      const restored = draftStore.giveBack(sid, text);
-      if (activeSessionRef.current === sid) {
-        setDraft(restored);
+      if (text) {
+        const restored = draftStore.giveBack(sid, text);
+        if (activeSessionRef.current === sid) {
+          setDraft(restored);
+        }
+      }
+      if (curAtts.length > 0) {
+        setPendingAttachmentsBySession((prev) => ({
+          ...prev,
+          [sid]: giveBackAttachments(prev[sid] ?? [], curAtts),
+        }));
       }
       notify(err instanceof Error ? err.message : "送出訊息失敗", true);
     }
@@ -950,12 +1138,22 @@ export const App: React.FC = () => {
               project={activeProject}
               entry={activeEntry}
               draft={draft}
+              pendingAttachments={activeSessionId ? pendingAttachmentsBySession[activeSessionId] ?? [] : []}
+              attachmentError={activeSessionId ? attachmentErrorBySession[activeSessionId] ?? "" : ""}
               approvals={sessionApprovals}
               questions={sessionQuestions}
               wsStatus={wsStatus}
               onDraftChange={handleDraftChange}
               onSend={(text) => void handleSend(text)}
               onStop={() => void handleStop()}
+              onAddFiles={handleAddFiles}
+              onAddWorkspaceFile={(wp) => handleAddWorkspaceFile(wp, false)}
+              onRemoveAttachment={handleRemoveAttachment}
+              onClearAttachmentError={() => {
+                if (activeSessionId) {
+                  setAttachmentErrorBySession((prev) => ({ ...prev, [activeSessionId]: "" }));
+                }
+              }}
               onChangeMode={(m) => void handleChangeMode(m)}
               onChangeModel={(n) => void handleChangeModel(n)}
               onOpenFolder={() => setFolderPickerOpen(true)}
@@ -971,6 +1169,7 @@ export const App: React.FC = () => {
               projectId={activeProjectId}
               projectName={activeProject?.name ?? ""}
               onNotify={notify}
+              onAttachToChat={(wp) => handleAddWorkspaceFile(wp, true)}
             />
           )}
 
