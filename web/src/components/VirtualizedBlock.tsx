@@ -2,6 +2,13 @@
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Check, Copy } from "lucide-react";
+import {
+  type MdBlock,
+  type MdInline,
+  parseInlineTokens,
+  parseMarkdownBlocks,
+} from "../markdown/parser";
+import { tokenizeCodeLine } from "../markdown/highlight";
 
 const MAX_INLINE_LINE_CHARS = 4000;
 const LINE_HEIGHT_PX = 20;
@@ -14,6 +21,23 @@ interface VirtualizedBlockProps {
   maxHeight?: number;
   isDiff?: boolean;
   title?: string;
+}
+
+function renderHighlightedLine(line: string, language: string): React.ReactNode {
+  if (!line || !language) return line;
+  const spans = tokenizeCodeLine(line, language);
+  if (spans.length === 1 && spans[0].kind === "plain") {
+    return spans[0].text;
+  }
+  return spans.map((span, idx) =>
+    span.kind === "plain" ? (
+      span.text
+    ) : (
+      <span key={idx} className={`tok-${span.kind}`}>
+        {span.text}
+      </span>
+    )
+  );
 }
 
 export const VirtualizedBlock: React.FC<VirtualizedBlockProps> = React.memo(({
@@ -74,7 +98,7 @@ export const VirtualizedBlock: React.FC<VirtualizedBlockProps> = React.memo(({
       >
         <span className="vblock-ln">{idx + 1}</span>
         <span>
-          {shown}
+          {isDiff ? shown : renderHighlightedLine(shown, language)}
           {tooLong && (
             <button
               type="button"
@@ -129,69 +153,138 @@ export const VirtualizedBlock: React.FC<VirtualizedBlockProps> = React.memo(({
   );
 });
 
-/** Safe inline markdown formatter (inline code, bold, links) without innerHTML. */
-function renderInline(text: string): React.ReactNode[] {
-  const nodes: React.ReactNode[] = [];
-  const regex = /(`[^`]+`|\*\*[^*]+\*\*|\[[^\]]+\]\(https?:\/\/[^)]+\))/g;
-  let lastIndex = 0;
-  let match: RegExpExecArray | null;
-  let key = 0;
-  while ((match = regex.exec(text)) !== null) {
-    if (match.index > lastIndex) {
-      nodes.push(text.slice(lastIndex, match.index));
-    }
-    const token = match[0];
-    if (token.startsWith("`")) {
-      nodes.push(<code key={key++}>{token.slice(1, -1)}</code>);
-    } else if (token.startsWith("**")) {
-      nodes.push(<strong key={key++}>{token.slice(2, -2)}</strong>);
-    } else if (token.startsWith("[")) {
-      const m = /^\[([^\]]+)\]\((https?:\/\/[^)]+)\)$/.exec(token);
-      if (m) {
-        nodes.push(
+function renderInlineNodes(tokens: MdInline[], keyPrefix: string): React.ReactNode[] {
+  return tokens.map((tok, i) => {
+    const k = `${keyPrefix}-${i}`;
+    switch (tok.kind) {
+      case "text":
+        return tok.text;
+      case "code":
+        return <code key={k}>{tok.text}</code>;
+      case "bold":
+        return <strong key={k}>{renderInlineNodes(tok.children, k)}</strong>;
+      case "italic":
+        return <em key={k}>{renderInlineNodes(tok.children, k)}</em>;
+      case "bold_italic":
+        return (
+          <strong key={k}>
+            <em>{renderInlineNodes(tok.children, k)}</em>
+          </strong>
+        );
+      case "strike":
+        return <del key={k}>{renderInlineNodes(tok.children, k)}</del>;
+      case "break":
+        return <br key={k} />;
+      case "link": {
+        const isExternal = /^https?:\/\//i.test(tok.href);
+        return (
           <a
-            key={key++}
-            href={m[2]}
-            target="_blank"
-            rel="noopener noreferrer"
+            key={k}
+            href={tok.href}
+            target={isExternal ? "_blank" : undefined}
+            rel={isExternal ? "noopener noreferrer" : undefined}
           >
-            {m[1]}
+            {renderInlineNodes(tok.children, k)}
           </a>
         );
-      } else {
-        nodes.push(token);
       }
     }
-    lastIndex = regex.lastIndex;
-  }
-  if (lastIndex < text.length) {
-    nodes.push(text.slice(lastIndex));
-  }
-  return nodes;
+  });
 }
 
-export const MarkdownContent: React.FC<{ text: string }> = React.memo(({ text }) => {
-  const renderedBlocks = useMemo(() => {
-    const out: ({ kind: "code"; lang: string; content: string } | { kind: "text"; content: string })[] = [];
-    const fenceRe = /```([^\n`]*)\n([\s\S]*?)```/g;
-    let last = 0;
-    let m: RegExpExecArray | null;
-    while ((m = fenceRe.exec(text)) !== null) {
-      if (m.index > last) {
-        out.push({ kind: "text", content: text.slice(last, m.index) });
+function renderInlineText(text: string, streaming: boolean, keyPrefix: string): React.ReactNode[] {
+  return renderInlineNodes(parseInlineTokens(text, { streaming }), keyPrefix);
+}
+
+function blocksEqual(a: MdBlock, b: MdBlock): boolean {
+  if (a === b) return true;
+  if (a.kind !== b.kind || a.key !== b.key) return false;
+  switch (a.kind) {
+    case "hr":
+      return true;
+    case "heading":
+      return b.kind === "heading" && a.level === b.level && a.text === b.text;
+    case "paragraph":
+      return b.kind === "paragraph" && a.text === b.text;
+    case "code":
+      return (
+        b.kind === "code" &&
+        a.lang === b.lang &&
+        a.content === b.content &&
+        a.closed === b.closed
+      );
+    case "blockquote":
+      return (
+        b.kind === "blockquote" &&
+        a.blocks.length === b.blocks.length &&
+        a.blocks.every((child, i) => blocksEqual(child, b.blocks[i]))
+      );
+    case "list":
+      return (
+        b.kind === "list" &&
+        a.ordered === b.ordered &&
+        a.start === b.start &&
+        a.items.length === b.items.length &&
+        a.items.every((item, i) => {
+          const other = b.items[i];
+          return (
+            item.text === other.text &&
+            item.checked === other.checked &&
+            item.children.length === other.children.length &&
+            item.children.every((child, ci) => blocksEqual(child, other.children[ci]))
+          );
+        })
+      );
+    case "table":
+      return (
+        b.kind === "table" &&
+        a.headers.length === b.headers.length &&
+        a.alignments.length === b.alignments.length &&
+        a.rows.length === b.rows.length &&
+        a.headers.every((h, i) => h === b.headers[i]) &&
+        a.alignments.every((al, i) => al === b.alignments[i]) &&
+        a.rows.every(
+          (row, ri) =>
+            row.length === b.rows[ri].length &&
+            row.every((cell, ci) => cell === b.rows[ri][ci])
+        )
+      );
+  }
+}
+
+interface MarkdownBlockViewProps {
+  block: MdBlock;
+  streaming: boolean;
+}
+
+const MarkdownBlockView: React.FC<MarkdownBlockViewProps> = React.memo(
+  ({ block, streaming }) => {
+    switch (block.kind) {
+      case "heading": {
+        const content = renderInlineText(block.text, streaming, block.key);
+        switch (block.level) {
+          case 1:
+            return <h1>{content}</h1>;
+          case 2:
+            return <h2>{content}</h2>;
+          case 3:
+            return <h3>{content}</h3>;
+          case 4:
+            return <h4>{content}</h4>;
+          case 5:
+            return <h5>{content}</h5>;
+          case 6:
+            return <h6>{content}</h6>;
+        }
       }
-      out.push({ kind: "code", lang: (m[1] || "").trim(), content: m[2].replace(/\n$/, "") });
-      last = fenceRe.lastIndex;
-    }
-    if (last < text.length) {
-      out.push({ kind: "text", content: text.slice(last) });
-    }
-    return out.map((block, idx) => {
-      if (block.kind === "code") {
+      case "paragraph":
+        return <p>{renderInlineText(block.text, streaming, block.key)}</p>;
+      case "hr":
+        return <hr />;
+      case "code": {
         const isDiff = block.lang === "diff" || block.lang === "patch";
         return (
           <VirtualizedBlock
-            key={idx}
             text={block.content}
             language={block.lang || "code"}
             isDiff={isDiff}
@@ -199,41 +292,135 @@ export const MarkdownContent: React.FC<{ text: string }> = React.memo(({ text })
           />
         );
       }
-      const paragraphs = block.content.split(/\n{2,}/);
-      return (
-        <React.Fragment key={idx}>
-          {paragraphs.map((para, pIdx) => {
-            const trimmed = para.trim();
-            if (!trimmed) return null;
-            if (trimmed.startsWith("### ")) {
-              return <h3 key={pIdx}>{renderInline(trimmed.slice(4))}</h3>;
-            }
-            if (trimmed.startsWith("## ")) {
-              return <h2 key={pIdx}>{renderInline(trimmed.slice(3))}</h2>;
-            }
-            if (trimmed.startsWith("# ")) {
-              return <h1 key={pIdx}>{renderInline(trimmed.slice(2))}</h1>;
-            }
-            const lines = trimmed.split("\n");
-            if (lines.every((ln) => /^[-*]\s+/.test(ln.trim()))) {
-              return (
-                <ul key={pIdx}>
-                  {lines.map((ln, lIdx) => (
-                    <li key={lIdx}>{renderInline(ln.trim().replace(/^[-*]\s+/, ""))}</li>
-                  ))}
-                </ul>
-              );
-            }
-            return (
-              <p key={pIdx} style={{ whiteSpace: "pre-wrap" }}>
-                {renderInline(trimmed)}
-              </p>
-            );
-          })}
-        </React.Fragment>
-      );
-    });
-  }, [text]);
+      case "blockquote":
+        return (
+          <blockquote>
+            {block.blocks.map((child, idx) => (
+              <MarkdownBlockView
+                key={child.key}
+                block={child}
+                streaming={streaming && idx === block.blocks.length - 1}
+              />
+            ))}
+          </blockquote>
+        );
+      case "list": {
+        const items = block.items.map((item, idx) => {
+          const itemKey = `${block.key}-i${idx}`;
+          const itemStreaming = streaming && idx === block.items.length - 1;
+          const textStreaming = itemStreaming && item.children.length === 0;
+          const children = item.children.map((child, cIdx) => (
+            <MarkdownBlockView
+              key={child.key}
+              block={child}
+              streaming={itemStreaming && cIdx === item.children.length - 1}
+            />
+          ));
 
-  return <div className="md-body">{renderedBlocks}</div>;
-});
+          if (item.checked !== undefined) {
+            return (
+              <li key={itemKey} className="md-task-item">
+                <span
+                  className={`md-task-box${item.checked ? " checked" : ""}`}
+                  role="checkbox"
+                  aria-checked={item.checked}
+                >
+                  {item.checked ? <Check size={11} /> : null}
+                </span>
+                <span className="md-task-content">
+                  {renderInlineText(item.text, textStreaming, itemKey)}
+                  {children}
+                </span>
+              </li>
+            );
+          }
+
+          return (
+            <li key={itemKey}>
+              {renderInlineText(item.text, textStreaming, itemKey)}
+              {children}
+            </li>
+          );
+        });
+
+        if (block.ordered) {
+          return <ol start={block.start !== 1 ? block.start : undefined}>{items}</ol>;
+        }
+        const isTaskList = block.items.some((item) => item.checked !== undefined);
+        return <ul className={isTaskList ? "md-task-list" : undefined}>{items}</ul>;
+      }
+      case "table":
+        return (
+          <div className="md-table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  {block.headers.map((header, ci) => (
+                    <th
+                      key={ci}
+                      style={
+                        block.alignments[ci]
+                          ? { textAlign: block.alignments[ci] ?? undefined }
+                          : undefined
+                      }
+                    >
+                      {renderInlineText(header, false, `${block.key}-h-${ci}`)}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              {block.rows.length > 0 && (
+                <tbody>
+                  {block.rows.map((row, ri) => {
+                    const isLastRow = ri === block.rows.length - 1;
+                    return (
+                      <tr key={ri}>
+                        {block.headers.map((_, ci) => {
+                          const isLastCell = ci === block.headers.length - 1;
+                          return (
+                            <td
+                              key={ci}
+                              style={
+                                block.alignments[ci]
+                                  ? { textAlign: block.alignments[ci] ?? undefined }
+                                  : undefined
+                              }
+                            >
+                              {renderInlineText(
+                                row[ci] ?? "",
+                                streaming && isLastRow && isLastCell,
+                                `${block.key}-r-${ri}-c-${ci}`
+                              )}
+                            </td>
+                          );
+                        })}
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              )}
+            </table>
+          </div>
+        );
+    }
+  },
+  (prev, next) => prev.streaming === next.streaming && blocksEqual(prev.block, next.block)
+);
+
+export const MarkdownContent: React.FC<{ text: string; streaming?: boolean }> = React.memo(
+  ({ text, streaming = false }) => {
+    const blocks = useMemo(() => parseMarkdownBlocks(text, { streaming }), [text, streaming]);
+
+    return (
+      <div className="md-body">
+        {blocks.map((block, idx) => (
+          <MarkdownBlockView
+            key={block.key}
+            block={block}
+            streaming={streaming && idx === blocks.length - 1}
+          />
+        ))}
+      </div>
+    );
+  }
+);

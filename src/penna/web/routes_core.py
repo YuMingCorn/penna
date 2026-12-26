@@ -178,6 +178,49 @@ async def update_project_trust(request: Request) -> JSONResponse:
     return JSONResponse({"ok": True, "projectId": pid, "trust": trust})
 
 
+async def get_slash_catalog(request: Request) -> JSONResponse:
+    """Return built-in slash commands and discoverable Skills for a project/session."""
+    mgr = _get_manager(request)
+    pid = str(request.path_params["project_id"])
+    session_id = request.query_params.get("sessionId", "").strip() or None
+    try:
+        payload = await asyncio.to_thread(mgr.slash_catalog_payload, pid, session_id)
+    except KeyError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=404)
+    return JSONResponse(payload)
+
+
+async def exec_slash_command(request: Request) -> JSONResponse:
+    """Execute a server-side slash command (`/skills`, `/recap`, `/compact`)."""
+    mgr = _get_manager(request)
+    pid = str(request.path_params["project_id"])
+    sid = str(request.path_params["session_id"])
+    try:
+        body = await _json_body(request)
+        raw_input = body.get("input")
+        if isinstance(raw_input, str) and raw_input.strip():
+            parts = raw_input.strip().split(None, 1)
+            command = parts[0]
+            args = parts[1] if len(parts) > 1 else ""
+        else:
+            raw_cmd = body.get("command")
+            raw_args = body.get("args", "")
+            command = raw_cmd.strip() if isinstance(raw_cmd, str) else ""
+            args = raw_args if isinstance(raw_args, str) else ""
+        if not command:
+            return JSONResponse({"error": "command or input is required."}, status_code=400)
+        res = await mgr.execute_slash_command(pid, sid, command=command, args=args)
+    except SessionControllerError as exc:
+        return _controller_conflict_response(exc)
+    except KeyError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=404)
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    except RuntimeError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=409)
+    return JSONResponse(res)
+
+
 def _windows_drives() -> list[dict[str, object]]:
     drives: list[dict[str, object]] = []
     for letter in string.ascii_uppercase:
@@ -696,6 +739,7 @@ def core_routes() -> list[Route]:
         Route("/api/projects/{project_id}", remove_project, methods=["DELETE"]),
         Route("/api/projects/{project_id}/trust", get_project_trust, methods=["GET"]),
         Route("/api/projects/{project_id}/trust", update_project_trust, methods=["POST"]),
+        Route("/api/projects/{project_id}/slash", get_slash_catalog, methods=["GET"]),
         Route("/api/projects/{project_id}/sessions", list_sessions, methods=["GET"]),
         Route("/api/projects/{project_id}/sessions", create_session, methods=["POST"]),
         Route("/api/projects/{project_id}/sessions/{session_id}", get_session, methods=["GET"]),
@@ -704,6 +748,7 @@ def core_routes() -> list[Route]:
         Route("/api/projects/{project_id}/sessions/{session_id}/attachments", upload_attachment, methods=["POST"]),
         Route("/api/projects/{project_id}/sessions/{session_id}/attachments/{attachment_id}", get_attachment, methods=["GET"]),
         Route("/api/projects/{project_id}/sessions/{session_id}/messages", send_message, methods=["POST"]),
+        Route("/api/projects/{project_id}/sessions/{session_id}/slash", exec_slash_command, methods=["POST"]),
         Route("/api/projects/{project_id}/sessions/{session_id}/takeover", takeover_session, methods=["POST"]),
         Route("/api/sessions/{session_id}/takeover", takeover_session_by_id, methods=["POST"]),
         Route("/api/projects/{project_id}/sessions/{session_id}/stop", stop_session, methods=["POST"]),

@@ -253,10 +253,24 @@ def _write_file_sync(
     }
 
 
+def _is_skill_or_project_config_path(rel: str) -> bool:
+    norm = rel.replace("\\", "/").strip().lower()
+    if not norm:
+        return False
+    parts = [p for p in norm.split("/") if p]
+    if not parts:
+        return False
+    name = parts[-1]
+    if name in {"skill.md", "agents.md", "agent.md", "plugin.json", "settings.json", "settings.local.json"}:
+        return True
+    return any(p in {"skills", ".penna", ".agents", ".claude", ".gemini", ".claude-plugin"} for p in parts)
+
+
 async def write_file_api(request: Request) -> JSONResponse:
     """User-initiated direct file save inside the selected workspace (no AI approval gate)."""
     pid = str(request.path_params["project_id"])
-    entry = _manager(request).registry.get(pid)
+    mgr = _manager(request)
+    entry = mgr.registry.get(pid)
     if entry is None:
         return JSONResponse({"error": f"Unknown project: {pid}"}, status_code=404)
     try:
@@ -274,10 +288,13 @@ async def write_file_api(request: Request) -> JSONResponse:
         content,
         body.get("expectedSha256"),
     )
+    if status_code == 200 and _is_skill_or_project_config_path(rel):
+        await asyncio.to_thread(mgr.refresh_and_broadcast_skills, pid, force=True)
     return JSONResponse(payload, status_code=status_code)
 
 
 async def create_entry_api(request: Request) -> JSONResponse:
+    pid = str(request.path_params["project_id"])
     try:
         root = _project_root(request)
         body = await _json_body(request)
@@ -298,10 +315,13 @@ async def create_entry_api(request: Request) -> JSONResponse:
     else:
         target.parent.mkdir(parents=True, exist_ok=True)
         write_atomic(target, b"")
+    if _is_skill_or_project_config_path(rel):
+        await asyncio.to_thread(_manager(request).refresh_and_broadcast_skills, pid, force=True)
     return JSONResponse({"ok": True, "path": target.relative_to(root).as_posix(), "kind": kind}, status_code=201)
 
 
 async def rename_entry_api(request: Request) -> JSONResponse:
+    pid = str(request.path_params["project_id"])
     try:
         root = _project_root(request)
         body = await _json_body(request)
@@ -322,10 +342,13 @@ async def rename_entry_api(request: Request) -> JSONResponse:
         return JSONResponse({"error": "Destination already exists."}, status_code=409)
     dst.parent.mkdir(parents=True, exist_ok=True)
     src.rename(dst)
+    if _is_skill_or_project_config_path(src_rel) or _is_skill_or_project_config_path(dst_rel):
+        await asyncio.to_thread(_manager(request).refresh_and_broadcast_skills, pid, force=True)
     return JSONResponse({"ok": True, "from": src_rel, "to": dst.relative_to(root).as_posix()})
 
 
 async def delete_entry_api(request: Request) -> JSONResponse:
+    pid = str(request.path_params["project_id"])
     try:
         root = _project_root(request)
         rel = request.query_params.get("path", "").strip()
@@ -341,6 +364,8 @@ async def delete_entry_api(request: Request) -> JSONResponse:
         target.unlink()
     else:
         shutil.rmtree(target)
+    if _is_skill_or_project_config_path(rel):
+        await asyncio.to_thread(_manager(request).refresh_and_broadcast_skills, pid, force=True)
     return JSONResponse({"ok": True, "path": rel})
 
 

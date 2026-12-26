@@ -167,7 +167,17 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
               <div
                 key={proj.id}
                 className={`project-row${isSelected ? " selected" : ""}`}
+                tabIndex={0}
+                role="button"
+                aria-pressed={isSelected}
                 onClick={() => onSelectProject(proj.id)}
+                onKeyDown={(e) => {
+                  if (e.target !== e.currentTarget) return;
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    onSelectProject(proj.id);
+                  }
+                }}
                 title={proj.path}
               >
                 <div className="project-meta">
@@ -248,18 +258,30 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
               const isActive = activeTab === "chat" && sess.id === activeSessionId;
               const age = formatRelativeAge(sess.updatedAt);
 
+              const handleSelectSession = () => {
+                onSelectSession(activeProject.id, sess.id);
+                if (
+                  activeTab !== "chat" &&
+                  activeTab !== "rewind" &&
+                  activeTab !== "subagents"
+                ) {
+                  onSelectTab("chat");
+                }
+              };
+
               return (
                 <div
                   key={sess.id}
                   className={`session-item${isActive ? " active" : ""}`}
-                  onClick={() => {
-                    onSelectSession(activeProject.id, sess.id);
-                    if (
-                      activeTab !== "chat" &&
-                      activeTab !== "rewind" &&
-                      activeTab !== "subagents"
-                    ) {
-                      onSelectTab("chat");
+                  tabIndex={0}
+                  role="button"
+                  aria-current={isActive ? "page" : undefined}
+                  onClick={handleSelectSession}
+                  onKeyDown={(e) => {
+                    if (e.target !== e.currentTarget) return;
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      handleSelectSession();
                     }
                   }}
                 >

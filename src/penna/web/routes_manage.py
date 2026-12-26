@@ -399,6 +399,8 @@ def build_manage_routes(manager: SessionManager) -> list[Route]:
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
         await manager.reload_shared_pool(workdir)
+        if key.lower() in {"skillpaths", "skill_paths", "pluginpaths", "plugin_paths", "disabledplugins", "disabled_plugins", "approvedpluginexec", "approved_plugin_exec"}:
+            await asyncio.to_thread(manager.refresh_and_broadcast_skills, project_id, force=True)
         return JSONResponse({"ok": True, "key": key, "scope": scope})
 
     async def delete_config_setting(request: Request) -> JSONResponse:
@@ -414,6 +416,8 @@ def build_manage_routes(manager: SessionManager) -> list[Route]:
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
         await manager.reload_shared_pool(workdir)
+        if key.lower() in {"skillpaths", "skill_paths", "pluginpaths", "plugin_paths", "disabledplugins", "disabled_plugins", "approvedpluginexec", "approved_plugin_exec"}:
+            await asyncio.to_thread(manager.refresh_and_broadcast_skills, project_id, force=True)
         return JSONResponse({"ok": True, "changed": changed, "key": key, "scope": scope})
 
     async def put_constant_setting(request: Request) -> JSONResponse:
@@ -694,6 +698,7 @@ def build_manage_routes(manager: SessionManager) -> list[Route]:
             disabled_list = set_plugin_enabled(prefix, enabled)
         except (ValueError, OSError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
+        await asyncio.to_thread(manager.refresh_and_broadcast_skills, None, force=True)
         return JSONResponse({"ok": True, "prefix": prefix, "enabled": enabled, "disabledPlugins": disabled_list})
 
     async def approve_plugin_exec_route(request: Request) -> JSONResponse:
@@ -706,6 +711,7 @@ def build_manage_routes(manager: SessionManager) -> list[Route]:
             approved_list = set_plugin_exec_approved(key, approved)
         except (ValueError, OSError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
+        await asyncio.to_thread(manager.refresh_and_broadcast_skills, None, force=True)
         return JSONResponse({"ok": True, "prefix": prefix, "approved": approved, "approvedPluginExec": approved_list})
 
     async def install_plugin_route(request: Request) -> JSONResponse:
@@ -718,6 +724,7 @@ def build_manage_routes(manager: SessionManager) -> list[Route]:
             pack = await async_install_plugin_pack(source, default_plugins_dir(), force=force)
         except (PluginInstallError, ValueError, OSError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
+        await asyncio.to_thread(manager.refresh_and_broadcast_skills, None, force=True)
         return JSONResponse({"ok": True, "prefix": pack.prefix, "name": pack.name, "version": pack.version})
 
     async def remove_plugin_route(request: Request) -> JSONResponse:
@@ -728,6 +735,7 @@ def build_manage_routes(manager: SessionManager) -> list[Route]:
             return JSONResponse({"error": str(exc)}, status_code=400)
         if not removed:
             return JSONResponse({"error": f"Plugin pack {prefix!r} not found in user plugins directory."}, status_code=404)
+        await asyncio.to_thread(manager.refresh_and_broadcast_skills, None, force=True)
         return JSONResponse({"ok": True, "prefix": prefix})
 
     async def add_marketplace_route(request: Request) -> JSONResponse:

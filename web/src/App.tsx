@@ -13,7 +13,12 @@ import {
 } from "lucide-react";
 import { api, PennaWsClient, type WsStatus } from "./api/client";
 import { isRasterImagePath } from "./api/imagePrep";
-import { ChatView, type DraftOverride } from "./components/ChatView";
+import {
+  BUILTIN_SLASH_COMMANDS,
+  ChatView,
+  type ChatViewHandle,
+  type DraftOverride,
+} from "./components/ChatView";
 import { CommandPalette, type PaletteCommand } from "./components/CommandPalette";
 import { FilesView } from "./components/FilesView";
 import { FolderPickerModal } from "./components/FolderPickerModal";
@@ -35,11 +40,14 @@ import {
   type SessionLedgerEntry,
 } from "./state/ledger";
 import type {
+  LoadedSkillRef,
   PendingApproval,
   PendingQuestion,
   PermissionMode,
   ProjectEntry,
   RunningSnapshotPayload,
+  SlashCatalogPayload,
+  SlashResultCardData,
   SubagentRow,
   ViewTab,
   WebAttachment,
@@ -57,6 +65,39 @@ interface ToastItem {
 interface PendingDeltas {
   text: Record<string, string>;
   thinking: Record<string, string>;
+}
+
+function findCleanBreak(buf: string, target: number): number {
+  let idx = Math.min(buf.length, Math.max(1, target));
+  if (idx >= buf.length) return buf.length;
+  const minBack = Math.max(1, idx - 20);
+  for (let i = idx; i >= minBack; i -= 1) {
+    if (/\s/.test(buf[i - 1])) {
+      idx = i;
+      break;
+    }
+  }
+  // Avoid splitting a UTF-16 surrogate pair.
+  if (idx > 0 && idx < buf.length) {
+    const code = buf.charCodeAt(idx - 1);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      idx += 1;
+    }
+  }
+  return Math.min(buf.length, Math.max(1, idx));
+}
+
+function splitPacedDelta(buf: string): [string, string] {
+  if (buf.length <= 64) return [buf, ""];
+  if (buf.length > 2000) {
+    const fastLen = Math.min(buf.length, Math.ceil(buf.length * 0.35));
+    const cut = findCleanBreak(buf, fastLen);
+    return [buf.slice(0, cut), buf.slice(cut)];
+  }
+  const target = Math.min(160, Math.max(48, Math.round(48 + (buf.length - 64) * 0.08)));
+  if (target >= buf.length) return [buf, ""];
+  const cut = findCleanBreak(buf, target);
+  return [buf.slice(0, cut), buf.slice(cut)];
 }
 
 const EMPTY_ATTACHMENTS: PendingAttachment[] = [];
@@ -89,6 +130,7 @@ export const App: React.FC = () => {
   // Single Reconciliation Ledger keyed by sessionId
   const [ledger, setLedger] = useState<Record<string, SessionLedgerEntry>>({});
   const [runningSessions, setRunningSessions] = useState<Set<string>>(new Set());
+  const [stoppingSessions, setStoppingSessions] = useState<Set<string>>(new Set());
   const [approvals, setApprovals] = useState<PendingApproval[]>([]);
   const [questions, setQuestions] = useState<PendingQuestion[]>([]);
   const [draftOverride, setDraftOverride] = useState<DraftOverride | null>(null);
@@ -98,20 +140,42 @@ export const App: React.FC = () => {
   const [attachmentErrorBySession, setAttachmentErrorBySession] = useState<
     Record<string, string>
   >({});
+  const [slashResultBySession, setSlashResultBySession] = useState<
+    Record<string, SlashResultCardData | null>
+  >({});
+  const [slashCatalogVersion, setSlashCatalogVersion] = useState(0);
+  const [liveSlashCatalogs, setLiveSlashCatalogs] = useState<
+    Record<string, SlashCatalogPayload>
+  >({});
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
+  const chatViewRef = useRef<ChatViewHandle | null>(null);
   const tombstonesRef = useRef<Set<string>>(new Set());
   const promptedTrustIdsRef = useRef<Set<string>>(new Set());
   const wsRef = useRef<PennaWsClient | null>(null);
   const deltaBufRef = useRef<PendingDeltas>({ text: {}, thinking: {} });
-  const deltaTimerRef = useRef<number | null>(null);
+  const deltaRafRef = useRef<number | null>(null);
+  const runningSessionsRef = useRef<Set<string>>(new Set());
   const activeProjectRef = useRef(activeProjectId);
   const activeSessionRef = useRef(activeSessionId);
   const activeTabRef = useRef(activeTab);
+  const prevTabRef = useRef<ViewTab>(activeTab);
   const draftRevRef = useRef(0);
   activeProjectRef.current = activeProjectId;
   activeSessionRef.current = activeSessionId;
   activeTabRef.current = activeTab;
+
+  useEffect(() => {
+    if (
+      (prevTabRef.current === "plugins" ||
+        prevTabRef.current === "files" ||
+        prevTabRef.current === "models") &&
+      activeTab === "chat"
+    ) {
+      setSlashCatalogVersion((v) => v + 1);
+    }
+    prevTabRef.current = activeTab;
+  }, [activeTab]);
 
   const notify = useCallback((text: string, isError = false) => {
     const id = Date.now() + Math.random();
@@ -155,12 +219,22 @@ export const App: React.FC = () => {
           if (!next) return prev;
           return { ...prev, [sessionId]: next };
         });
+        if (detail.running) runningSessionsRef.current.add(sessionId);
+        else runningSessionsRef.current.delete(sessionId);
         setRunningSessions((prev) => {
           const copy = new Set(prev);
           if (detail.running) copy.add(sessionId);
           else copy.delete(sessionId);
           return copy;
         });
+        if (!detail.running) {
+          setStoppingSessions((prev) => {
+            if (!prev.has(sessionId)) return prev;
+            const copy = new Set(prev);
+            copy.delete(sessionId);
+            return copy;
+          });
+        }
       } catch (err) {
         notify(err instanceof Error ? err.message : "載入對話失敗", true);
       }
@@ -168,38 +242,100 @@ export const App: React.FC = () => {
     [notify]
   );
 
-  // Flush coalesced streaming deltas at ~30fps (33ms cadence)
+  const hasBufferedDeltas = useCallback(() => {
+    const { text, thinking } = deltaBufRef.current;
+    for (const k in text) {
+      if (text[k]) return true;
+    }
+    for (const k in thinking) {
+      if (thinking[k]) return true;
+    }
+    return false;
+  }, []);
+
+  const clearSessionDeltaBuf = useCallback(
+    (sid: string) => {
+      delete deltaBufRef.current.text[sid];
+      delete deltaBufRef.current.thinking[sid];
+      if (!hasBufferedDeltas() && deltaRafRef.current !== null) {
+        window.cancelAnimationFrame(deltaRafRef.current);
+        deltaRafRef.current = null;
+      }
+    },
+    [hasBufferedDeltas]
+  );
+
+  // Flush coalesced streaming deltas on animation frames with gentle burst pacing.
   const flushDeltas = useCallback(() => {
-    deltaTimerRef.current = null;
+    deltaRafRef.current = null;
     const textMap = deltaBufRef.current.text;
     const thinkMap = deltaBufRef.current.thinking;
     const sids = new Set([...Object.keys(textMap), ...Object.keys(thinkMap)]);
     if (sids.size === 0) return;
-    deltaBufRef.current = { text: {}, thinking: {} };
 
-    setLedger((prev) => {
-      let changed = false;
-      const next = { ...prev };
-      for (const sid of sids) {
-        const cur = next[sid];
-        if (!cur) continue;
-        changed = true;
-        next[sid] = {
-          ...cur,
-          streamText: cur.streamText + (textMap[sid] ?? ""),
-          streamThinking: cur.streamThinking + (thinkMap[sid] ?? ""),
-        };
+    const emitText: Record<string, string> = {};
+    const emitThink: Record<string, string> = {};
+    const nextTextBuf: Record<string, string> = {};
+    const nextThinkBuf: Record<string, string> = {};
+    let hasMore = false;
+
+    for (const sid of sids) {
+      if (!runningSessionsRef.current.has(sid)) continue;
+      const rawT = textMap[sid] ?? "";
+      const rawTh = thinkMap[sid] ?? "";
+      if (rawT) {
+        const [head, rest] = splitPacedDelta(rawT);
+        emitText[sid] = head;
+        if (rest) {
+          nextTextBuf[sid] = rest;
+          hasMore = true;
+        }
       }
-      return changed ? next : prev;
-    });
-  }, []);
+      if (rawTh) {
+        const [head, rest] = splitPacedDelta(rawTh);
+        emitThink[sid] = head;
+        if (rest) {
+          nextThinkBuf[sid] = rest;
+          hasMore = true;
+        }
+      }
+    }
+
+    deltaBufRef.current = { text: nextTextBuf, thinking: nextThinkBuf };
+
+    const emitSids = new Set([...Object.keys(emitText), ...Object.keys(emitThink)]);
+    if (emitSids.size > 0) {
+      setLedger((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const sid of emitSids) {
+          const cur = next[sid];
+          if (!cur || !cur.running) continue;
+          const addT = emitText[sid] ?? "";
+          const addTh = emitThink[sid] ?? "";
+          if (!addT && !addTh) continue;
+          changed = true;
+          next[sid] = {
+            ...cur,
+            streamText: cur.streamText + addT,
+            streamThinking: cur.streamThinking + addTh,
+          };
+        }
+        return changed ? next : prev;
+      });
+    }
+
+    if (hasMore && hasBufferedDeltas()) {
+      deltaRafRef.current = window.requestAnimationFrame(flushDeltas);
+    }
+  }, [hasBufferedDeltas]);
 
   const queueDelta = useCallback(
     (kind: "text" | "thinking", sid: string, chunk: string) => {
-      if (!chunk) return;
+      if (!chunk || !runningSessionsRef.current.has(sid)) return;
       deltaBufRef.current[kind][sid] = (deltaBufRef.current[kind][sid] ?? "") + chunk;
-      if (deltaTimerRef.current === null) {
-        deltaTimerRef.current = window.setTimeout(flushDeltas, 33);
+      if (deltaRafRef.current === null) {
+        deltaRafRef.current = window.requestAnimationFrame(flushDeltas);
       }
     },
     [flushDeltas]
@@ -211,7 +347,19 @@ export const App: React.FC = () => {
       if (type === "running_snapshot") {
         const snap = frame as unknown as RunningSnapshotPayload;
         const runSet = new Set(snap.runningSessions.map((r) => r.sessionId));
+        runningSessionsRef.current = runSet;
         setRunningSessions(runSet);
+        setStoppingSessions((prev) => {
+          let changed = false;
+          const copy = new Set(prev);
+          for (const sid of copy) {
+            if (!runSet.has(sid)) {
+              copy.delete(sid);
+              changed = true;
+            }
+          }
+          return changed ? copy : prev;
+        });
         setApprovals(snap.pendingApprovals ?? []);
         setQuestions(snap.pendingQuestions ?? []);
         setLedger((prev) => {
@@ -242,6 +390,25 @@ export const App: React.FC = () => {
           setProjects((prev) =>
             prev.map((p) => (p.id === pid ? { ...p, trust } : p))
           );
+          setSlashCatalogVersion((v) => v + 1);
+        }
+        return;
+      }
+
+      if (type === "skills_updated") {
+        const pid = String(frame.projectId ?? "");
+        if (pid && Array.isArray(frame.skills) && Array.isArray(frame.commands)) {
+          const payload: SlashCatalogPayload = {
+            projectId: pid,
+            trusted: Boolean(frame.trusted),
+            commands: frame.commands as SlashCatalogPayload["commands"],
+            skills: frame.skills as SlashCatalogPayload["skills"],
+            errors: Array.isArray(frame.errors)
+              ? frame.errors.map((e) => String(e))
+              : [],
+          };
+          setLiveSlashCatalogs((prev) => ({ ...prev, [pid]: payload }));
+          setSlashCatalogVersion((v) => v + 1);
         }
         return;
       }
@@ -282,6 +449,14 @@ export const App: React.FC = () => {
       if (type === "session_created" || type === "session_deleted") {
         if (type === "session_deleted" && sid) {
           tombstonesRef.current.add(sid);
+          runningSessionsRef.current.delete(sid);
+          clearSessionDeltaBuf(sid);
+          setStoppingSessions((prev) => {
+            if (!prev.has(sid)) return prev;
+            const copy = new Set(prev);
+            copy.delete(sid);
+            return copy;
+          });
           setLedger((prev) => {
             const copy = { ...prev };
             delete copy[sid];
@@ -309,7 +484,12 @@ export const App: React.FC = () => {
         const serverAtts = Array.isArray(frame.attachments)
           ? (frame.attachments as WebAttachment[])
           : null;
-        if (!optId || !serverAtts) return;
+        const serverSkills = Array.isArray(frame.skills)
+          ? (frame.skills as LoadedSkillRef[])
+          : null;
+        const displayContent =
+          typeof frame.displayContent === "string" ? frame.displayContent : null;
+        if (!optId || (!serverAtts && !serverSkills && displayContent === null)) return;
         setLedger((prev) => {
           const cur = prev[sid];
           if (!cur) return prev;
@@ -318,7 +498,14 @@ export const App: React.FC = () => {
             [sid]: {
               ...cur,
               messages: cur.messages.map((m) =>
-                m.optimisticId === optId ? { ...m, attachments: serverAtts } : m
+                m.optimisticId === optId
+                  ? {
+                      ...m,
+                      ...(serverAtts ? { attachments: serverAtts } : {}),
+                      ...(serverSkills ? { skills: serverSkills } : {}),
+                      ...(displayContent !== null ? { content: displayContent } : {}),
+                    }
+                  : m
               ),
             },
           };
@@ -329,6 +516,24 @@ export const App: React.FC = () => {
       if (type === "session_running") {
         const running = Boolean(frame.running);
         const now = Date.now();
+        const serverMessages = Array.isArray(frame.messages)
+          ? (frame.messages as WebMessage[])
+          : null;
+
+        if (running) {
+          runningSessionsRef.current.add(sid);
+          clearSessionDeltaBuf(sid);
+        } else {
+          runningSessionsRef.current.delete(sid);
+          clearSessionDeltaBuf(sid);
+          setStoppingSessions((prev) => {
+            if (!prev.has(sid)) return prev;
+            const copy = new Set(prev);
+            copy.delete(sid);
+            return copy;
+          });
+        }
+
         setRunningSessions((prev) => {
           const copy = new Set(prev);
           if (running) copy.add(sid);
@@ -338,13 +543,15 @@ export const App: React.FC = () => {
 
         setLedger((prev) => {
           const cur = prev[sid] ?? createEmptyEntry(pid, sid);
-          const serverMessages = Array.isArray(frame.messages)
-            ? (frame.messages as WebMessage[])
-            : null;
           const startOptId = String(frame.optimisticId ?? "");
           const startAtts = Array.isArray(frame.attachments)
             ? (frame.attachments as WebAttachment[])
             : null;
+          const startSkills = Array.isArray(frame.skills)
+            ? (frame.skills as LoadedSkillRef[])
+            : null;
+          const startDisplayContent =
+            typeof frame.displayContent === "string" ? frame.displayContent : null;
           const nextEntry: SessionLedgerEntry = {
             ...cur,
             running,
@@ -358,9 +565,20 @@ export const App: React.FC = () => {
           nextEntry.streamThinking = "";
           nextEntry.streamToolCalls = [];
           nextEntry.streamToolResults = {};
-          if (running && startOptId && startAtts) {
+          if (
+            running &&
+            startOptId &&
+            (startAtts || startSkills || startDisplayContent !== null)
+          ) {
             nextEntry.messages = cur.messages.map((m) =>
-              m.optimisticId === startOptId ? { ...m, attachments: startAtts } : m
+              m.optimisticId === startOptId
+                ? {
+                    ...m,
+                    ...(startAtts ? { attachments: startAtts } : {}),
+                    ...(startSkills ? { skills: startSkills } : {}),
+                    ...(startDisplayContent !== null ? { content: startDisplayContent } : {}),
+                  }
+                : m
             );
           }
           if (!running && serverMessages) {
@@ -392,8 +610,7 @@ export const App: React.FC = () => {
       }
 
       if (type === "stream_restart") {
-        delete deltaBufRef.current.text[sid];
-        delete deltaBufRef.current.thinking[sid];
+        clearSessionDeltaBuf(sid);
         setLedger((prev) => {
           const cur = prev[sid];
           if (!cur) return prev;
@@ -552,7 +769,13 @@ export const App: React.FC = () => {
         });
       }
     },
-    [loadSessionDetail, notify, queueDelta, refreshProjects]
+    [
+      clearSessionDeltaBuf,
+      loadSessionDetail,
+      notify,
+      queueDelta,
+      refreshProjects,
+    ]
   );
 
   // Initial load + WebSocket lifecycle
@@ -585,8 +808,9 @@ export const App: React.FC = () => {
     })();
 
     return () => {
-      if (deltaTimerRef.current !== null) {
-        window.clearTimeout(deltaTimerRef.current);
+      if (deltaRafRef.current !== null) {
+        window.cancelAnimationFrame(deltaRafRef.current);
+        deltaRafRef.current = null;
       }
       client.close();
     };
@@ -664,6 +888,8 @@ export const App: React.FC = () => {
     async (projectId: string, sessionId: string) => {
       if (!window.confirm("確定要刪除此對話嗎？本地 WAL 檔案將被移除。")) return;
       tombstonesRef.current.add(sessionId);
+      runningSessionsRef.current.delete(sessionId);
+      clearSessionDeltaBuf(sessionId);
       try {
         await api.deleteSession(projectId, sessionId);
         draftStore.clear(sessionId);
@@ -689,7 +915,7 @@ export const App: React.FC = () => {
         notify(err instanceof Error ? err.message : "刪除對話失敗", true);
       }
     },
-    [loadSessionDetail, notify, refreshProjects]
+    [clearSessionDeltaBuf, loadSessionDetail, notify, refreshProjects]
   );
 
   const handleAddProject = async (path: string, name?: string) => {
@@ -719,6 +945,7 @@ export const App: React.FC = () => {
       setProjects((prev) =>
         prev.map((p) => (p.id === projectId ? { ...p, trust: res.trust } : p))
       );
+      setSlashCatalogVersion((v) => v + 1);
       if (decision === "remember") {
         notify("已永久信任此工作區並寫入 trust.json");
       } else if (decision === "session") {
@@ -913,6 +1140,250 @@ export const App: React.FC = () => {
     setAttachmentErrorBySession((prev) => ({ ...prev, [sid]: "" }));
   }, []);
 
+  const handleChangeMode = useCallback(
+    async (mode: PermissionMode) => {
+      const pid = activeProjectRef.current;
+      const sid = activeSessionRef.current;
+      if (!pid || !sid) return;
+      try {
+        await api.patchSession(pid, sid, { mode });
+      } catch (err) {
+        notify(err instanceof Error ? err.message : "切換模式失敗", true);
+      }
+    },
+    [notify]
+  );
+
+  const handleChangeModel = useCallback(
+    async (modelNode: string) => {
+      const pid = activeProjectRef.current;
+      const sid = activeSessionRef.current;
+      if (!pid || !sid || !modelNode) return;
+      try {
+        await api.patchSession(pid, sid, { modelNode });
+      } catch (err) {
+        notify(err instanceof Error ? err.message : "切換模型節點失敗", true);
+      }
+    },
+    [notify]
+  );
+
+  const ledgerRef = useRef(ledger);
+  ledgerRef.current = ledger;
+  const projectsRef = useRef(projects);
+  projectsRef.current = projects;
+
+  const handleDismissSlashResult = useCallback(() => {
+    const sid = activeSessionRef.current;
+    if (!sid) return;
+    setSlashResultBySession((prev) => ({ ...prev, [sid]: null }));
+  }, []);
+
+  const handleRunSlashCommand = useCallback(
+    async (command: string, args: string) => {
+      const rawCmd = command.trim().toLowerCase();
+      const cmd = rawCmd.startsWith("/") ? rawCmd : `/${rawCmd}`;
+      const trimmedArgs = args.trim();
+      const pid = activeProjectRef.current;
+      const sid = activeSessionRef.current;
+
+      if (cmd === "/new" || cmd === "/clear") {
+        if (!pid) return;
+        if (sid) {
+          setSlashResultBySession((prev) => ({ ...prev, [sid]: null }));
+        }
+        await handleCreateSession(pid);
+        return;
+      }
+
+      if (cmd === "/mode") {
+        if (!trimmedArgs) {
+          setActiveTab("chat");
+          window.requestAnimationFrame(() => chatViewRef.current?.openModeMenu());
+          return;
+        }
+        const key = trimmedArgs.toLowerCase();
+        const modeMap: Record<string, PermissionMode> = {
+          default: "default",
+          acceptedits: "acceptEdits",
+          auto: "auto",
+          plan: "plan",
+        };
+        const norm = modeMap[key];
+        if (!norm) {
+          notify("無效的權限模式，可用：default、acceptEdits、auto、plan", true);
+          return;
+        }
+        await handleChangeMode(norm);
+        notify(`已切換權限模式為 ${norm}`);
+        return;
+      }
+
+      if (cmd === "/plan") {
+        await handleChangeMode("plan");
+        notify("已切換權限模式為 plan（唯讀規劃）");
+        return;
+      }
+
+      if (cmd === "/model") {
+        const available = sid ? ledgerRef.current[sid]?.availableModels ?? [] : [];
+        if (!trimmedArgs) {
+          if (available.length === 0) {
+            setActiveTab("models");
+            return;
+          }
+          setActiveTab("chat");
+          window.requestAnimationFrame(() => chatViewRef.current?.openModelMenu());
+          return;
+        }
+        const matched = available.find((m) => m.toLowerCase() === trimmedArgs.toLowerCase());
+        if (!matched) {
+          notify(`找不到模型節點「${trimmedArgs}」`, true);
+          return;
+        }
+        await handleChangeModel(matched);
+        notify(`已切換模型節點為 ${matched}`);
+        return;
+      }
+
+      if (
+        cmd === "/files" ||
+        cmd === "/rewind" ||
+        cmd === "/subagents" ||
+        cmd === "/memory" ||
+        cmd === "/plugins"
+      ) {
+        setActiveTab(cmd.slice(1) as ViewTab);
+        return;
+      }
+
+      if (cmd === "/trust") {
+        const proj = projectsRef.current.find((p) => p.id === pid);
+        if (proj) setTrustModalProjectId(proj.id);
+        return;
+      }
+
+      if (cmd === "/help") {
+        if (!sid) return;
+        setSlashResultBySession((prev) => ({
+          ...prev,
+          [sid]: { command: "/help", title: "Slash 指令與 Skills", markdown: "", loading: true },
+        }));
+        try {
+          const catalog = pid ? await api.getSlashCatalog(pid, sid) : null;
+          const lines: string[] = [];
+          lines.push("### 內建指令");
+          if (catalog && catalog.commands.length > 0) {
+            lines.push("| 指令 | 參數 | 分組 | 說明 |");
+            lines.push("| --- | --- | --- | --- |");
+            for (const c of catalog.commands) {
+              lines.push(
+                `| \`${c.name}\` | ${c.args || "-"} | ${c.group || "-"} | ${c.description || ""} |`
+              );
+            }
+          } else {
+            lines.push(
+              "- `/new`、`/clear`：建立新對話",
+              "- `/mode [default|acceptEdits|auto|plan]`：切換權限模式",
+              "- `/plan`：切換至唯讀規劃模式",
+              "- `/model [node]`：切換模型節點",
+              "- `/compact [重點]`：壓縮目前對話上下文",
+              "- `/recap`：整理目前對話摘要",
+              "- `/skills`：列出已載入 Skills",
+              "- `/files`、`/rewind`、`/subagents`、`/memory`、`/plugins`：切換工作面板",
+              "- `/trust`：管理工作區信任設定"
+            );
+          }
+          lines.push("");
+          lines.push("### 已載入 Skills");
+          if (catalog && catalog.skills.length > 0) {
+            lines.push("| Skill | 來源 | 說明 |");
+            lines.push("| --- | --- | --- |");
+            for (const s of catalog.skills) {
+              const sName = s.name.startsWith("/") ? s.name : `/${s.skillName}`;
+              lines.push(`| \`${sName}\` | ${s.source} | ${s.description || ""} |`);
+            }
+          } else {
+            lines.push("_目前沒有可用的 Skills。_");
+          }
+          if (catalog && !catalog.trusted) {
+            lines.push("");
+            lines.push("> 目前為受限模式，專案層級 Skills 已停用。可使用 `/trust` 管理信任設定。");
+          }
+          setSlashResultBySession((prev) => ({
+            ...prev,
+            [sid]: {
+              command: "/help",
+              title: "Slash 指令與 Skills 說明",
+              markdown: lines.join("\n"),
+              loading: false,
+            },
+          }));
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : "無法取得指令清單";
+          setSlashResultBySession((prev) => ({
+            ...prev,
+            [sid]: {
+              command: "/help",
+              title: "無法載入說明",
+              markdown: `載入失敗：${msg}`,
+              loading: false,
+            },
+          }));
+        }
+        return;
+      }
+
+      if (!pid || !sid) return;
+      setSlashResultBySession((prev) => ({
+        ...prev,
+        [sid]: {
+          command: cmd,
+          title: `${cmd} 執行中…`,
+          markdown: "",
+          loading: true,
+        },
+      }));
+      try {
+        const res = await api.execSlashCommand(pid, sid, cmd, trimmedArgs);
+        setSlashResultBySession((prev) => ({
+          ...prev,
+          [sid]: {
+            command: res.command || cmd,
+            title: res.title || cmd,
+            markdown: res.markdown || "",
+            notice: res.notice,
+            fallbackReason: res.fallbackReason,
+            loading: false,
+          },
+        }));
+        if (res.refreshSession) {
+          await loadSessionDetail(pid, sid);
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Slash 指令執行失敗";
+        setSlashResultBySession((prev) => ({
+          ...prev,
+          [sid]: {
+            command: cmd,
+            title: `${cmd} 執行失敗`,
+            markdown: msg,
+            loading: false,
+          },
+        }));
+        notify(msg, true);
+      }
+    },
+    [handleChangeMode, handleChangeModel, handleCreateSession, loadSessionDetail, notify]
+  );
+
+  const handleRunSlashCommandVoid = useCallback(
+    (command: string, args: string) => {
+      void handleRunSlashCommand(command, args);
+    },
+    [handleRunSlashCommand]
+  );
+
   const handleSend = useCallback(
     async (rawText: string) => {
       const text = rawText.trim();
@@ -922,6 +1393,12 @@ export const App: React.FC = () => {
       const curAtts = pendingAttachmentsBySession[sid] ?? [];
       if (curAtts.some((a) => a.uploading)) return;
       if (!text && curAtts.length === 0) return;
+
+      const slashParts = /^(\/[a-zA-Z0-9_-]+)(?:\s+([\s\S]*))?$/.exec(text);
+      if (slashParts && BUILTIN_SLASH_COMMANDS.has(slashParts[1].toLowerCase())) {
+        await handleRunSlashCommand(slashParts[1], slashParts[2] ?? "");
+        return;
+      }
 
       const attachmentIds = curAtts
         .map((a) => a.attachmentId)
@@ -960,12 +1437,38 @@ export const App: React.FC = () => {
       });
 
       try {
-        await api.sendMessage(pid, sid, {
+        const res = await api.sendMessage(pid, sid, {
           text,
           optimisticId,
           attachmentIds: attachmentIds.length > 0 ? attachmentIds : undefined,
           workspacePaths: workspacePaths.length > 0 ? workspacePaths : undefined,
         });
+        if (
+          (res.skills && res.skills.length > 0) ||
+          typeof res.displayContent === "string"
+        ) {
+          setLedger((prev) => {
+            const cur = prev[sid];
+            if (!cur) return prev;
+            return {
+              ...prev,
+              [sid]: {
+                ...cur,
+                messages: cur.messages.map((m) =>
+                  m.optimisticId === optimisticId
+                    ? {
+                        ...m,
+                        ...(res.skills && res.skills.length > 0 ? { skills: res.skills } : {}),
+                        ...(typeof res.displayContent === "string"
+                          ? { content: res.displayContent }
+                          : {}),
+                      }
+                    : m
+                ),
+              },
+            };
+          });
+        }
       } catch (err) {
         setLedger((prev) => {
           const cur = prev[sid];
@@ -1001,7 +1504,7 @@ export const App: React.FC = () => {
         notify(err instanceof Error ? err.message : "送出訊息失敗", true);
       }
     },
-    [notify, pendingAttachmentsBySession]
+    [handleRunSlashCommand, notify, pendingAttachmentsBySession]
   );
 
   const handleSendVoid = useCallback(
@@ -1015,6 +1518,12 @@ export const App: React.FC = () => {
     const pid = activeProjectRef.current;
     const sid = activeSessionRef.current;
     if (!pid || !sid) return;
+    setStoppingSessions((prev) => {
+      if (prev.has(sid)) return prev;
+      const copy = new Set(prev);
+      copy.add(sid);
+      return copy;
+    });
     wsRef.current?.sendImmediate({
       type: "stop",
       projectId: pid,
@@ -1023,6 +1532,12 @@ export const App: React.FC = () => {
     try {
       await api.stopSession(pid, sid);
     } catch (err) {
+      setStoppingSessions((prev) => {
+        if (!prev.has(sid)) return prev;
+        const copy = new Set(prev);
+        copy.delete(sid);
+        return copy;
+      });
       notify(err instanceof Error ? err.message : "停止執行失敗", true);
     }
   }, [notify]);
@@ -1031,39 +1546,11 @@ export const App: React.FC = () => {
     void handleStop();
   }, [handleStop]);
 
-  const handleChangeMode = useCallback(
-    async (mode: PermissionMode) => {
-      const pid = activeProjectRef.current;
-      const sid = activeSessionRef.current;
-      if (!pid || !sid) return;
-      try {
-        await api.patchSession(pid, sid, { mode });
-      } catch (err) {
-        notify(err instanceof Error ? err.message : "切換模式失敗", true);
-      }
-    },
-    [notify]
-  );
-
   const handleChangeModeVoid = useCallback(
     (mode: PermissionMode) => {
       void handleChangeMode(mode);
     },
     [handleChangeMode]
-  );
-
-  const handleChangeModel = useCallback(
-    async (modelNode: string) => {
-      const pid = activeProjectRef.current;
-      const sid = activeSessionRef.current;
-      if (!pid || !sid || !modelNode) return;
-      try {
-        await api.patchSession(pid, sid, { modelNode });
-      } catch (err) {
-        notify(err instanceof Error ? err.message : "切換模型節點失敗", true);
-      }
-    },
-    [notify]
   );
 
   const handleChangeModelVoid = useCallback(
@@ -1125,6 +1612,9 @@ export const App: React.FC = () => {
   const activeAttachmentError = activeSessionId
     ? (attachmentErrorBySession[activeSessionId] ?? "")
     : "";
+  const activeSlashResult = activeSessionId
+    ? (slashResultBySession[activeSessionId] ?? null)
+    : null;
 
   const sessionApprovals = useMemo(() => {
     if (!activeSessionId || approvals.length === 0) return EMPTY_APPROVALS;
@@ -1330,13 +1820,21 @@ export const App: React.FC = () => {
 
           {activeTab === "chat" && (
             <ChatView
+              ref={chatViewRef}
               project={activeProject}
               entry={activeEntry}
+              stopping={Boolean(activeSessionId && stoppingSessions.has(activeSessionId))}
+              modalOpen={folderPickerOpen || paletteOpen || Boolean(trustModalProjectId)}
               draftOverride={draftOverride}
               pendingAttachments={activePendingAttachments}
               attachmentError={activeAttachmentError}
               approvals={sessionApprovals}
               questions={sessionQuestions}
+              slashCatalogVersion={slashCatalogVersion}
+              liveSlashCatalog={activeProjectId ? liveSlashCatalogs[activeProjectId] : undefined}
+              slashResult={activeSlashResult}
+              onDismissSlashResult={handleDismissSlashResult}
+              onRunSlashCommand={handleRunSlashCommandVoid}
               onSend={handleSendVoid}
               onStop={handleStopVoid}
               onAddFiles={handleAddFiles}
@@ -1411,7 +1909,11 @@ export const App: React.FC = () => {
           )}
 
           {activeTab === "plugins" && (
-            <PluginsPanel projectId={activeProjectId} onNotify={notify} />
+            <PluginsPanel
+              projectId={activeProjectId}
+              onNotify={notify}
+              onPluginsChanged={() => setSlashCatalogVersion((v) => v + 1)}
+            />
           )}
         </div>
       </div>

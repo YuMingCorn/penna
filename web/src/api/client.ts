@@ -5,6 +5,7 @@ import type {
   FileEntry,
   FileReadPayload,
   GitDiffPayload,
+  LoadedSkillRef,
   MemoryStorePayload,
   PermissionMode,
   PluginsPayload,
@@ -13,6 +14,8 @@ import type {
   SessionDetailPayload,
   SessionSummary,
   SettingsViewPayload,
+  SlashCatalogPayload,
+  SlashExecResponse,
   SubagentDetail,
   SubagentRow,
   WebAttachment,
@@ -37,10 +40,12 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, { ...init, headers });
   const text = await res.text();
   let parsed: unknown = {};
+  let jsonInvalid = false;
   if (text) {
     try {
       parsed = JSON.parse(text);
     } catch {
+      jsonInvalid = true;
       parsed = { error: text };
     }
   }
@@ -50,6 +55,12 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
         ? String((parsed as { error: unknown }).error)
         : `HTTP ${res.status}`;
     throw new ApiError(res.status, errMsg);
+  }
+  if (jsonInvalid) {
+    throw new ApiError(
+      res.status,
+      "後端回傳非 JSON 格式回應（可能是 penna web 版本過舊，請重新啟動 penna web）。"
+    );
   }
   return parsed as T;
 }
@@ -181,9 +192,24 @@ export const api = {
       duplicate: boolean;
       optimisticId: string;
       attachments?: WebAttachment[];
+      skills?: LoadedSkillRef[];
+      displayContent?: string;
     }>(
       `/api/projects/${encodeURIComponent(projectId)}/sessions/${encodeURIComponent(sessionId)}/messages`,
       { method: "POST", body: JSON.stringify(payload) }
+    ),
+
+  getSlashCatalog: (projectId: string, sessionId?: string) =>
+    requestJson<SlashCatalogPayload>(
+      `/api/projects/${encodeURIComponent(projectId)}/slash${
+        sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : ""
+      }`
+    ),
+
+  execSlashCommand: (projectId: string, sessionId: string, command: string, args = "") =>
+    requestJson<SlashExecResponse>(
+      `/api/projects/${encodeURIComponent(projectId)}/sessions/${encodeURIComponent(sessionId)}/slash`,
+      { method: "POST", body: JSON.stringify({ command, args }) }
     ),
 
   stopSession: (projectId: string, sessionId: string) =>

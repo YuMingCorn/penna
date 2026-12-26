@@ -11,7 +11,7 @@ import logging
 import re
 import time
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
@@ -35,6 +35,7 @@ from penna.context.config import (
 )
 from penna.context.memory.store import resolve_stores
 from penna.context.project import ProjectContext
+from penna.context.recap import RECAP_TITLE, build_recap, pick_models
 from penna.context.session import (
     ControllerLease,
     Session,
@@ -73,6 +74,7 @@ from penna.runtime.agent.wiring import (
     attach_tasks,
     attach_worktrees,
 )
+from penna.runtime.core.compaction import compact_now
 from penna.runtime.core.hooks import HookDispatcher
 from penna.runtime.core.loop import PermissionResult, query
 from penna.runtime.subagent.registry import AgentRow
@@ -113,6 +115,13 @@ from penna.web.security import (
     contain_path,
     is_sensitive_preview_path,
 )
+from penna.web.slash import (
+    expand_web_skills,
+    extract_loaded_skills_from_user_text,
+    format_skills_markdown,
+    serialize_project_skills,
+    serialize_slash_commands,
+)
 
 __all__ = [
     "MAX_LIVE_PAYLOAD_CHARS",
@@ -127,6 +136,7 @@ __all__ = [
 MAX_LIVE_PAYLOAD_CHARS = 48_000
 IDLE_EVICT_SECONDS = 30 * 60.0
 TEMP_SWEEP_INTERVAL_SECONDS = 24 * 60 * 60.0
+SKILLS_WATCH_INTERVAL_SECONDS = 2.0
 logger = logging.getLogger(__name__)
 
 
@@ -145,6 +155,39 @@ _ATTACHED_FILE_RE = re.compile(
 )
 _XML_ATTR_RE = re.compile(r'([a-zA-Z_][a-zA-Z0-9_-]*)="([^"]*)"')
 _IMAGE_SUMMARY_LINE_RE = re.compile(r"^\[Image:\s[^\n]+\]\s*$", re.MULTILINE)
+_SYNTHETIC_USER_BLOCK_RE = re.compile(
+    r"<(session-recovered|background-job-done|background-task-done|monitor-event|selected-memories|"
+    r"rehydrated-files|memory-extracted|session-start-hook|user-prompt-submit-hook|system-reminder|"
+    r"stop-hook-feedback|completion-gate-feedback|loop-guard-warning|loop-guard-strategy|"
+    r"repetition-warning|convergence-mode|task-reminder)\b[^>]*>.*?</\1>",
+    re.DOTALL,
+)
+_STEERING_BLOCK_RE = re.compile(r"<user-steering>\s*(.*?)\s*</user-steering>", re.DOTALL)
+_RECOVERY_HEADER_END = "<end-of-recovery-header/>"
+
+
+def _strip_synthetic_user_envelopes(text: str) -> str:
+    if text.lstrip().startswith("<conversation-summary>"):
+        _, found, rest = text.partition(_RECOVERY_HEADER_END)
+        if not found:
+            return ""
+        text = rest
+    text = _SYNTHETIC_USER_BLOCK_RE.sub("", text)
+    text = _STEERING_BLOCK_RE.sub(r"\1", text)
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
+
+
+def _first_user_preview(messages: Sequence[Mapping[str, object]]) -> str:
+    for msg in messages:
+        if msg.get("role") != "user":
+            continue
+        cleaned = _strip_synthetic_user_envelopes(_extract_text_content(msg.get("content")))
+        cleaned, _ = _parse_attached_file_blocks(cleaned)
+        cleaned, _ = extract_loaded_skills_from_user_text(cleaned)
+        cleaned = cleaned.strip()
+        if cleaned:
+            return cleaned[:96]
+    return ""
 
 
 def attachment_url(project_id: str, session_id: str, attachment_id: str) -> str:
@@ -479,6 +522,7 @@ def project_messages_for_web(
         if role == "system":
             continue
         attachments: list[dict[str, object]] = []
+        loaded_skills: list[dict[str, object]] = []
         if role == "user":
             raw_text, attachments = _project_user_content_and_store_images(
                 session_id,
@@ -487,6 +531,11 @@ def project_messages_for_web(
                 attachment_store=attachment_store,
                 fallback_attachment_store=fallback_attachment_store,
             )
+            raw_text = _strip_synthetic_user_envelopes(raw_text)
+            raw_text, loaded_skills = extract_loaded_skills_from_user_text(raw_text)
+            raw_text = raw_text.strip()
+            if not raw_text and not attachments and not loaded_skills:
+                continue
         else:
             raw_text = _extract_text_content(msg.get("content"))
         text, truncated = cap_payload_text(raw_text)
@@ -500,6 +549,8 @@ def project_messages_for_web(
         }
         if attachments:
             item["attachments"] = attachments
+        if loaded_skills:
+            item["skills"] = loaded_skills
         if optimistic_map and idx in optimistic_map:
             item["optimisticId"] = optimistic_map[idx]
         reasoning = msg.get("reasoning_content")
@@ -729,6 +780,8 @@ class SessionManager:
         self._pool_lock = asyncio.Lock()
         self._evict_task: asyncio.Task[None] | None = None
         self._sweep_task: asyncio.Task[None] | None = None
+        self._skills_watch_task: asyncio.Task[None] | None = None
+        self._project_skill_stamps: dict[str, tuple[object, ...]] = {}
         self._last_sweep_at: float = 0.0
 
     def _trust_store(self) -> TrustStore:
@@ -836,6 +889,7 @@ class SessionManager:
             {"projectId": project_id, "trust": payload},
             droppable=False,
         )
+        await asyncio.to_thread(self.refresh_and_broadcast_skills, project_id, force=True)
         return payload
 
     def start_background_tasks(self) -> None:
@@ -844,6 +898,8 @@ class SessionManager:
             self._sweep_task = asyncio.create_task(asyncio.to_thread(_sweep_stale_temp_best_effort))
         if self._evict_task is None:
             self._evict_task = asyncio.create_task(self._idle_eviction_loop())
+        if self._skills_watch_task is None:
+            self._skills_watch_task = asyncio.create_task(self._skills_watch_loop())
 
     async def aclose(self) -> None:
         """Stop all active runs, close agents, and tear down background tasks cleanly."""
@@ -857,8 +913,21 @@ class SessionManager:
             with contextlib.suppress(asyncio.CancelledError):
                 await self._evict_task
             self._evict_task = None
+        if self._skills_watch_task is not None:
+            self._skills_watch_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._skills_watch_task
+            self._skills_watch_task = None
         for key, managed in list(self._sessions.items()):
             await self._teardown_session(key, managed)
+
+    async def _skills_watch_loop(self) -> None:
+        while True:
+            await asyncio.sleep(SKILLS_WATCH_INTERVAL_SECONDS)
+            if self.hub.client_count <= 0:
+                continue
+            with contextlib.suppress(OSError, RuntimeError):
+                await asyncio.to_thread(self.refresh_and_broadcast_skills)
 
     async def _idle_eviction_loop(self) -> None:
         while True:
@@ -991,14 +1060,7 @@ class SessionManager:
         for (pid, sid), managed in list(self._sessions.items()):
             if pid != project_id or sid in by_id:
                 continue
-            first_user = next(
-                (
-                    _extract_text_content(m.get("content"))[:96]
-                    for m in managed.agent.scope.session.messages
-                    if m.get("role") == "user"
-                ),
-                "",
-            )
+            first_user = _first_user_preview(managed.agent.scope.session.messages)
             by_id[sid] = {
                 "id": sid,
                 "projectId": project_id,
@@ -1568,6 +1630,317 @@ class SessionManager:
 
         return tuple(resolved_items), meta_items
 
+    @staticmethod
+    def _project_skill_fingerprint(project: ProjectContext) -> tuple[object, ...]:
+        return (
+            project.trusted,
+            project.disabled_plugins,
+            project.approved_plugin_exec,
+            project.stamp,
+        )
+
+    def _refresh_session_project(self, managed: ManagedSession) -> ProjectContext | None:
+        cfg, settings, _, _ = self._load_workspace_env_and_settings(managed.workdir)
+        trusted = not cfg.restrict_project
+        wanted_approved = tuple(
+            sorted(
+                {str(a).strip() for a in settings.approved_plugin_exec if str(a).strip()},
+                key=str.casefold,
+            )
+        )
+        proj = managed.agent.services.project
+        stale = (
+            proj is None
+            or proj.trusted != trusted
+            or proj.approved_plugin_exec != wanted_approved
+            or proj.is_stale(
+                skill_paths=settings.skill_paths,
+                plugin_paths=settings.plugin_paths,
+                disabled_plugins=settings.disabled_plugins,
+            )
+        )
+        if not stale:
+            return proj
+        stores = proj.memory_stores if proj is not None else ()
+        fresh = ProjectContext.load(
+            managed.workdir,
+            max_instruction_chars=cfg.instruction_max_chars,
+            skill_paths=settings.skill_paths,
+            memory_stores=stores,
+            trusted=trusted,
+            include_bundled=True,
+            plugin_paths=settings.plugin_paths,
+            disabled_plugins=settings.disabled_plugins,
+            approved_plugin_exec=settings.approved_plugin_exec,
+            memory_read_only=bool(cfg.restrict_project),
+        )
+        if not managed.running:
+            managed.cfg = cfg
+            managed.settings = settings
+            managed.agent.use_project(fresh)
+            agent_defs = load_agent_defs(managed.workdir, plugin_discovery=fresh.plugin_discovery)
+            attach_subagents(managed.agent, max_turns=cfg.max_turns, defs=agent_defs)
+        return fresh
+
+    def _build_slash_catalog_from_project(
+        self,
+        project_id: str,
+        project: ProjectContext | None,
+        *,
+        tool_names: Iterable[str] | None,
+        trusted: bool,
+    ) -> dict[str, object]:
+        errors = list(project.errors) if project is not None else []
+        if project is not None:
+            self._project_skill_stamps[project_id] = self._project_skill_fingerprint(project)
+        return {
+            "projectId": project_id,
+            "trusted": trusted,
+            "commands": serialize_slash_commands(),
+            "skills": serialize_project_skills(project, tool_names=tool_names),
+            "errors": errors,
+        }
+
+    def refresh_and_broadcast_skills(
+        self,
+        project_id: str | None = None,
+        *,
+        force: bool = False,
+    ) -> list[str]:
+        """Scan target projects for Skill/Plugin/Instruction changes, reload idle sessions, and push WS updates."""
+        if project_id is not None:
+            entry = self.registry.get(project_id)
+            targets = [entry] if entry is not None else []
+        else:
+            targets = self.registry.list_projects()
+
+        changed_ids: list[str] = []
+        for entry in targets:
+            pid = entry.id
+            workdir = Path(entry.path).resolve()
+            if not workdir.is_dir():
+                continue
+            cfg, settings, _, _ = self._load_workspace_env_and_settings(workdir)
+            trusted = not cfg.restrict_project
+            loaded_sessions = [m for (mpid, _), m in list(self._sessions.items()) if mpid == pid]
+            proj: ProjectContext | None = None
+            tool_names: Iterable[str] | None = None
+            for managed in loaded_sessions:
+                refreshed = self._refresh_session_project(managed)
+                if proj is None and refreshed is not None:
+                    proj = refreshed
+                    tool_names = managed.agent.scope.tools.names()
+            if proj is None:
+                proj = ProjectContext.load(
+                    workdir,
+                    max_instruction_chars=cfg.instruction_max_chars,
+                    skill_paths=settings.skill_paths,
+                    memory_stores=[],
+                    trusted=trusted,
+                    include_bundled=True,
+                    plugin_paths=settings.plugin_paths,
+                    disabled_plugins=settings.disabled_plugins,
+                    approved_plugin_exec=settings.approved_plugin_exec,
+                    memory_read_only=bool(cfg.restrict_project),
+                )
+                tool_names = default_tools(edit_reindent=cfg.edit_reindent).names()
+
+            fp = self._project_skill_fingerprint(proj)
+            prev_fp = self._project_skill_stamps.get(pid)
+            self._project_skill_stamps[pid] = fp
+            if force or (prev_fp is not None and prev_fp != fp):
+                changed_ids.append(pid)
+                payload = self._build_slash_catalog_from_project(
+                    pid,
+                    proj,
+                    tool_names=tool_names,
+                    trusted=bool(proj.trusted),
+                )
+                payload["serverTime"] = time.time()
+                self.hub.broadcast("skills_updated", payload, droppable=False)
+        return changed_ids
+
+    def slash_catalog_payload(self, project_id: str, session_id: str | None = None) -> dict[str, object]:
+        """Return built-in Web Studio slash commands and discoverable workspace Skills."""
+        managed = self._sessions.get((project_id, session_id)) if session_id else None
+        if managed is not None:
+            project = self._refresh_session_project(managed)
+            tool_names = managed.agent.scope.tools.names()
+            trusted = bool(project.trusted) if project is not None else not managed.cfg.restrict_project
+            return self._build_slash_catalog_from_project(
+                project_id,
+                project,
+                tool_names=tool_names,
+                trusted=trusted,
+            )
+        entry = self._require_project(project_id)
+        workdir = Path(entry.path).resolve()
+        cfg, settings, _, _ = self._load_workspace_env_and_settings(workdir)
+        project = ProjectContext.load(
+            workdir,
+            max_instruction_chars=cfg.instruction_max_chars,
+            skill_paths=settings.skill_paths,
+            memory_stores=[],
+            trusted=not cfg.restrict_project,
+            include_bundled=True,
+            plugin_paths=settings.plugin_paths,
+            disabled_plugins=settings.disabled_plugins,
+            approved_plugin_exec=settings.approved_plugin_exec,
+            memory_read_only=bool(cfg.restrict_project),
+        )
+        tool_names = default_tools(edit_reindent=cfg.edit_reindent).names()
+        return self._build_slash_catalog_from_project(
+            project_id,
+            project,
+            tool_names=tool_names,
+            trusted=bool(project.trusted),
+        )
+
+    async def execute_slash_command(
+        self,
+        project_id: str,
+        session_id: str,
+        *,
+        command: str,
+        args: str = "",
+    ) -> dict[str, object]:
+        """Execute a server-side Web Studio slash command (`/skills`, `/recap`, `/compact`)."""
+        cmd = command.strip().lower()
+        if cmd and not cmd.startswith("/"):
+            cmd = f"/{cmd}"
+
+        if cmd == "/skills":
+            managed = self.get_or_load_session(project_id, session_id)
+            proj = self._refresh_session_project(managed)
+            tool_names = managed.agent.scope.tools.names()
+            skills = serialize_project_skills(proj, tool_names=tool_names)
+            trusted = bool(proj.trusted) if proj is not None else not managed.cfg.restrict_project
+            md = format_skills_markdown(skills, query=args.strip(), trusted=trusted)
+            return {
+                "ok": True,
+                "command": "/skills",
+                "title": "已載入的 Skills",
+                "markdown": md,
+                "skills": skills,
+                "refreshSession": False,
+            }
+
+        if cmd == "/recap":
+            managed = self.get_or_load_session(project_id, session_id)
+            session = managed.agent.scope.session
+            messages = list(session.messages)
+            if not messages:
+                return {
+                    "ok": True,
+                    "command": "/recap",
+                    "title": RECAP_TITLE,
+                    "markdown": "目前還沒有對話可以整理摘要。",
+                    "fallbackReason": "",
+                    "refreshSession": False,
+                }
+            tasks_store = managed.agent.services.tasks
+            tasks = tasks_store.list() if tasks_store is not None else ()
+            pool = managed.agent.services.model_pool
+            model = managed.agent.scope.model
+            recap = await build_recap(
+                messages,
+                tasks,
+                pick_models(pool, model),
+                ev.stream_text,
+                args.strip(),
+                edit_tools=managed.agent.scope.tools.edit_names(),
+            )
+            return {
+                "ok": True,
+                "command": "/recap",
+                "title": RECAP_TITLE,
+                "markdown": recap.text,
+                "fallbackReason": recap.fallback_reason,
+                "refreshSession": False,
+            }
+
+        if cmd == "/compact":
+            managed = self.get_or_load_session(project_id, session_id)
+            self._ensure_controller_writable(managed)
+            if managed.running:
+                raise RuntimeError("Session is already generating; stop it first before compacting.")
+            session = managed.agent.scope.session
+            if not session.messages:
+                return {
+                    "ok": True,
+                    "command": "/compact",
+                    "title": "脈絡壓縮",
+                    "markdown": "目前還沒有對話可以壓縮。",
+                    "notice": "",
+                    "refreshSession": False,
+                }
+            managed.running = True
+            notices: list[str] = []
+            errors: list[str] = []
+            done_event: ev.CompactionDone | None = None
+            lock_ctx = session_turn_lock(session.path) if session.persist else contextlib.nullcontext()
+            try:
+                with lock_ctx:
+                    if session.persist:
+                        session.reload_from_disk()
+                    async for event in compact_now(managed.agent, extra=args.strip()):
+                        if isinstance(event, ev.Notice) and event.text:
+                            notices.append(event.text)
+                        elif isinstance(event, ev.Error) and event.message:
+                            errors.append(event.message)
+                        elif isinstance(event, ev.CompactionDone):
+                            done_event = event
+                    with contextlib.suppress(OSError):
+                        session.flush()
+            finally:
+                managed.running = False
+                managed.touch()
+                with contextlib.suppress(OSError):
+                    session.flush_pending_disk()
+                self.hub.broadcast(
+                    "session_running",
+                    {
+                        "projectId": project_id,
+                        "sessionId": session_id,
+                        "running": False,
+                        "reason": "compact",
+                        "modelNode": managed.model_node,
+                        "mode": managed.agent.config.mode,
+                        "messages": project_messages_for_web(
+                            session_id,
+                            session.messages,
+                            managed.optimistic_indices,
+                            project_id=project_id,
+                            attachment_store=self._store_for_layout(session.layout),
+                            fallback_attachment_store=self.attachments,
+                        ),
+                        "serverTime": time.time(),
+                    },
+                    droppable=False,
+                )
+            lines: list[str] = []
+            if done_event is not None:
+                lines.append(
+                    f"已完成脈絡壓縮（{done_event.kind}）：約 `{done_event.tokens_before:,}` → `{done_event.tokens_after:,}` tokens。"
+                )
+                if done_event.detail:
+                    lines.append(done_event.detail)
+            lines.extend(notices)
+            if errors:
+                lines.extend(f"錯誤：{msg}" for msg in errors)
+            notice_text = "\n".join(notices) if notices else (done_event.detail if done_event is not None else "")
+            md = "\n\n".join(lines) if lines else "脈絡壓縮已完成。"
+            return {
+                "ok": not errors,
+                "command": "/compact",
+                "title": "脈絡壓縮",
+                "markdown": md,
+                "notice": notice_text,
+                "refreshSession": True,
+            }
+
+        raise ValueError(f"Unsupported server slash command: {cmd!r}")
+
     def start_turn(
         self,
         project_id: str,
@@ -1618,6 +1991,36 @@ class SessionManager:
             managed.agent.scope.model = pool.for_role("lead")
             managed.model_node = pool.role_node_name("lead")
 
+        proj = self._refresh_session_project(managed)
+        expanded = expand_web_skills(
+            prompt,
+            proj,
+            managed.agent.scope.session,
+            tool_names=managed.agent.scope.tools.names(),
+        )
+        if expanded is not None:
+            model_prompt = expanded.model_prompt
+            display_prompt = expanded.display_prompt
+            loaded_skills: list[dict[str, object]] = [
+                {"name": s.name, "command": s.command, "source": s.source}
+                for s in expanded.skills
+            ]
+            for warning in expanded.warnings:
+                self.hub.broadcast(
+                    "session_notice",
+                    {
+                        "projectId": project_id,
+                        "sessionId": session_id,
+                        "text": warning,
+                        "serverTime": time.time(),
+                    },
+                    droppable=False,
+                )
+        else:
+            model_prompt = prompt
+            display_prompt = prompt
+            loaded_skills = []
+
         if optimistic_id:
             managed.seen_optimistic_ids.add(optimistic_id)
             expected_idx = len(managed.agent.scope.session.messages)
@@ -1635,26 +2038,28 @@ class SessionManager:
             "modelNode": managed.model_node,
             "mode": managed.agent.config.mode,
             "optimisticId": optimistic_id,
+            "displayContent": display_prompt,
             "serverTime": time.time(),
         }
         if attachment_metas:
             start_payload["attachments"] = attachment_metas
+        if loaded_skills:
+            start_payload["skills"] = loaded_skills
         self.hub.broadcast("session_running", start_payload, droppable=False)
-        if optimistic_id or attachment_metas:
-            self.hub.broadcast(
-                "user_message",
-                {
-                    "projectId": project_id,
-                    "sessionId": session_id,
-                    "optimisticId": optimistic_id,
-                    "content": prompt,
-                    "attachments": attachment_metas,
-                    "serverTime": time.time(),
-                },
-                droppable=False,
-            )
+        if optimistic_id or attachment_metas or loaded_skills:
+            user_msg_payload: dict[str, object] = {
+                "projectId": project_id,
+                "sessionId": session_id,
+                "optimisticId": optimistic_id,
+                "content": display_prompt,
+                "attachments": attachment_metas,
+                "serverTime": time.time(),
+            }
+            if loaded_skills:
+                user_msg_payload["skills"] = loaded_skills
+            self.hub.broadcast("user_message", user_msg_payload, droppable=False)
         managed.active_task = asyncio.create_task(
-            self._run_turn(managed, prompt, optimistic_id, resolved_attachments)
+            self._run_turn(managed, model_prompt, optimistic_id, resolved_attachments)
         )
         return {
             "accepted": True,
@@ -1665,6 +2070,8 @@ class SessionManager:
             "mode": managed.agent.config.mode,
             "running": True,
             "attachments": attachment_metas,
+            "skills": loaded_skills,
+            "displayContent": display_prompt,
         }
 
     async def stop_session(self, project_id: str, session_id: str) -> bool:

@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  ArrowDown,
   ArrowUp,
   AtSign,
   CheckCircle2,
@@ -16,10 +17,11 @@ import {
   Loader2,
   Paperclip,
   Plus,
-  Shield,
-  Sparkles,
+  RefreshCw,
   Square,
+  Terminal,
   Upload,
+  Wand2,
   X,
 } from "lucide-react";
 import { api } from "../api/client";
@@ -30,11 +32,21 @@ import type {
   PendingQuestion,
   PermissionMode,
   ProjectEntry,
+  SlashCatalogPayload,
+  SlashCommandItem,
+  SlashResultCardData,
+  SlashSkillItem,
   ViewTab,
   WebAttachment,
   WebMessage,
   WebToolCall,
 } from "../types";
+import {
+  ModelNodeMenu,
+  PERMISSION_MODES,
+  PermissionModeMenu,
+  type ComposerMenuHandle,
+} from "./ComposerSelectMenu";
 import { PixelQuill } from "./PixelQuill";
 import { MarkdownContent, VirtualizedBlock } from "./VirtualizedBlock";
 
@@ -45,14 +57,48 @@ export interface DraftOverride {
   prepend?: boolean;
 }
 
+export interface ChatViewHandle {
+  openModeMenu: () => void;
+  openModelMenu: () => void;
+}
+
+export const CLIENT_SLASH_COMMANDS = new Set([
+  "/new",
+  "/clear",
+  "/mode",
+  "/plan",
+  "/model",
+  "/files",
+  "/rewind",
+  "/subagents",
+  "/memory",
+  "/plugins",
+  "/trust",
+  "/help",
+]);
+
+export const SERVER_SLASH_COMMANDS = new Set(["/compact", "/recap", "/skills"]);
+
+export const BUILTIN_SLASH_COMMANDS = new Set([
+  ...CLIENT_SLASH_COMMANDS,
+  ...SERVER_SLASH_COMMANDS,
+]);
+
 interface ChatViewProps {
   project: ProjectEntry | undefined;
   entry: SessionLedgerEntry | undefined;
+  stopping?: boolean;
+  modalOpen?: boolean;
   draftOverride: DraftOverride | null;
   pendingAttachments: PendingAttachment[];
   attachmentError: string;
   approvals: PendingApproval[];
   questions: PendingQuestion[];
+  slashCatalogVersion?: number;
+  liveSlashCatalog?: SlashCatalogPayload;
+  slashResult: SlashResultCardData | null;
+  onDismissSlashResult: () => void;
+  onRunSlashCommand: (command: string, args: string) => void;
   onSend: (text: string) => void;
   onStop: () => void;
   onAddFiles: (files: File[]) => void;
@@ -109,13 +155,75 @@ function findMentionAtCaret(text: string, caret: number): MentionMatch | null {
   return { start: atIdx, end: caret, query };
 }
 
+interface SlashMatch {
+  start: number;
+  end: number;
+  query: string;
+  leading: boolean;
+}
+
+function findSlashAtCaret(text: string, caret: number): SlashMatch | null {
+  let start = caret;
+  while (start > 0 && !/\s/.test(text[start - 1])) {
+    start -= 1;
+  }
+  const tokenBeforeCaret = text.slice(start, caret);
+  if (!/^\/[^\s]*$/.test(tokenBeforeCaret)) return null;
+  let end = caret;
+  while (end < text.length && !/\s/.test(text[end])) {
+    end += 1;
+  }
+  return {
+    start,
+    end,
+    query: tokenBeforeCaret.slice(1),
+    leading: start === 0,
+  };
+}
+
+function scoreSlashSkill(item: SlashSkillItem, q: string): number {
+  if (!q) return 0;
+  const nameLow = item.name.toLowerCase();
+  const skillLow = item.skillName.toLowerCase();
+  const bareName = nameLow.replace(/^\//, "");
+  if (bareName === q || skillLow === q || nameLow === `/${q}`) return 0;
+  if (skillLow.startsWith(q) || bareName.startsWith(q)) return 1;
+  if (skillLow.includes(q) || bareName.includes(q)) return 3;
+  if (item.description.toLowerCase().includes(q) || item.source.toLowerCase().includes(q)) {
+    return 4;
+  }
+  return -1;
+}
+
+function scoreSlashCommand(item: SlashCommandItem, q: string): number {
+  if (!q) return 0;
+  const nameLow = item.name.toLowerCase();
+  const bareName = nameLow.replace(/^\//, "");
+  const aliasLows = item.aliases.map((a) => a.toLowerCase().replace(/^\//, ""));
+  if (bareName === q || nameLow === `/${q}` || aliasLows.includes(q)) return 0;
+  if (bareName.startsWith(q)) return 1;
+  if (aliasLows.some((a) => a.startsWith(q))) return 2;
+  if (bareName.includes(q) || aliasLows.some((a) => a.includes(q))) return 3;
+  if (item.description.toLowerCase().includes(q) || item.group.toLowerCase().includes(q)) {
+    return 4;
+  }
+  return -1;
+}
+
+function isImeComposing(e: React.KeyboardEvent): boolean {
+  return Boolean(e.nativeEvent.isComposing || e.keyCode === 229);
+}
+
 const AttachmentLightbox: React.FC<{
   item: WebAttachment;
   onClose: () => void;
 }> = ({ item, onClose }) => {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -196,13 +304,6 @@ const MessageAttachments: React.FC<{
   );
 });
 
-const MODES: { value: PermissionMode; label: string; shortLabel: string; color: string }[] = [
-  { value: "default", label: "Default · 逐一詢問", shortLabel: "Default", color: "var(--text-secondary)" },
-  { value: "acceptEdits", label: "Accept Edits · 編輯放行", shortLabel: "Accept Edits", color: "var(--mode-accept)" },
-  { value: "auto", label: "Auto · 分類器", shortLabel: "Auto", color: "var(--mode-auto)" },
-  { value: "plan", label: "Plan · 唯讀規劃", shortLabel: "Plan", color: "var(--mode-plan)" },
-];
-
 const STARTER_PROMPTS = [
   "快速導覽這個專案的架構與進入點",
   "檢查目前 Git 變更並做 Code Review",
@@ -254,50 +355,258 @@ function summarizeToolIntent(name: string, args: Record<string, unknown>): {
   return { tool: name, detail: "" };
 }
 
-const ToolCallStep: React.FC<{ tc: WebToolCall }> = React.memo(({ tc }) => {
-  const [expanded, setExpanded] = useState(false);
-  const safeArgs = tc.args ?? {};
-  const { tool, detail } = summarizeToolIntent(tc.name, safeArgs);
-  const hasArgs = Object.keys(safeArgs).length > 0;
+type SpineEntry =
+  | { kind: "thinking"; key: string; text: string; durationS?: number }
+  | { kind: "paired_tool"; key: string; tc: WebToolCall; result?: WebMessage }
+  | { kind: "orphan_tool"; key: string; msg: WebMessage };
+
+function buildTurnSpineItems(messages: WebMessage[]): SpineEntry[] {
+  const resultByCallId = new Map<string, WebMessage>();
+  for (const m of messages) {
+    if (m.role === "tool" && m.toolCallId && !resultByCallId.has(m.toolCallId)) {
+      resultByCallId.set(m.toolCallId, m);
+    }
+  }
+
+  const consumedToolSlotIds = new Set<string>();
+  for (const m of messages) {
+    if (m.role === "tool" || !m.toolCalls) continue;
+    for (const tc of m.toolCalls) {
+      const matched = tc.id ? resultByCallId.get(tc.id) : undefined;
+      if (matched) {
+        consumedToolSlotIds.add(matched.slotId);
+      }
+    }
+  }
+
+  const entries: SpineEntry[] = [];
+  for (const m of messages) {
+    if (m.role === "tool") {
+      if (!consumedToolSlotIds.has(m.slotId)) {
+        entries.push({ kind: "orphan_tool", key: m.slotId, msg: m });
+      }
+      continue;
+    }
+    if (m.thinking) {
+      entries.push({
+        kind: "thinking",
+        key: `${m.slotId}:thinking`,
+        text: m.thinking,
+        durationS: m.durationS,
+      });
+    }
+    if (m.toolCalls) {
+      for (const tc of m.toolCalls) {
+        const matched = tc.id ? resultByCallId.get(tc.id) : undefined;
+        entries.push({
+          kind: "paired_tool",
+          key: `${m.slotId}:tc:${tc.id}`,
+          tc,
+          result: matched,
+        });
+      }
+    }
+  }
+  return entries;
+}
+
+const ThinkingStep: React.FC<{
+  text: string;
+  live?: boolean;
+  hasProse?: boolean;
+  durationS?: number;
+  startTimeMs?: number | null;
+}> = React.memo(({ text, live = false, hasProse = false, durationS, startTimeMs }) => {
+  const [isOpen, setIsOpen] = useState(false);
+  const [elapsedMs, setElapsedMs] = useState(0);
+  const frozenElapsedRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!live || !startTimeMs) {
+      return;
+    }
+    if (hasProse) {
+      if (frozenElapsedRef.current === null) {
+        const finalMs = Math.max(0, Date.now() - startTimeMs);
+        frozenElapsedRef.current = finalMs;
+        setElapsedMs(finalMs);
+      }
+      return;
+    }
+    frozenElapsedRef.current = null;
+    const update = () => {
+      setElapsedMs(Math.max(0, Date.now() - startTimeMs));
+    };
+    update();
+    const timer = window.setInterval(update, 500);
+    return () => window.clearInterval(timer);
+  }, [live, hasProse, startTimeMs]);
+
+  const handleToggle = (e: React.MouseEvent<HTMLElement>) => {
+    e.preventDefault();
+    setIsOpen((v) => !v);
+  };
+
+  let summaryText: string;
+  if (live) {
+    const secs = startTimeMs ? (elapsedMs / 1000).toFixed(1) : null;
+    if (!hasProse) {
+      summaryText = secs !== null ? `thought · ${secs}s · live` : "thought · live";
+    } else {
+      summaryText = secs !== null ? `thought · ${secs}s` : "thought";
+    }
+  } else {
+    const charsPart = `${text.length.toLocaleString()} chars`;
+    summaryText =
+      typeof durationS === "number"
+        ? `thought · ${durationS.toFixed(1)}s · ${charsPart}`
+        : `thought · ${charsPart}`;
+  }
 
   return (
     <div className="spine-item">
-      <button
-        type="button"
-        className="spine-btn"
-        onClick={() => hasArgs && setExpanded((v) => !v)}
-        disabled={!hasArgs}
-      >
-        <span className="spine-main">
-          {hasArgs ? (
-            expanded ? (
-              <ChevronDown size={13} color="var(--text-muted)" />
-            ) : (
-              <ChevronRight size={13} color="var(--text-muted)" />
-            )
-          ) : null}
-          <strong className="spine-tool">{tool}</strong>
-          {detail && (
-            <span className="spine-arg" title={detail}>
-              {detail}
-            </span>
-          )}
-        </span>
-        <span className="spine-meta">call</span>
-      </button>
-      {expanded && hasArgs && (
-        <div className="spine-detail">
-          <VirtualizedBlock
-            text={JSON.stringify(safeArgs, null, 2)}
-            language="json"
-            maxHeight={180}
-            title="args"
-          />
+      <details className="thinking-line" open={isOpen}>
+        <summary onClick={handleToggle}>{summaryText}</summary>
+        <div className="thinking-content">
+          <MarkdownContent text={text} streaming={live} />
         </div>
-      )}
+      </details>
     </div>
   );
 });
+
+const PairedToolStep: React.FC<{ tc: WebToolCall; result?: WebMessage }> = React.memo(
+  ({ tc, result }) => {
+    const [expanded, setExpanded] = useState(Boolean(result?.isError));
+    const [fullContent, setFullContent] = useState<string | null>(null);
+    const [loadingFull, setLoadingFull] = useState(false);
+
+    useEffect(() => {
+      if (result?.isError) setExpanded(true);
+    }, [result?.isError]);
+
+    const safeArgs = tc.args ?? {};
+    const hasArgs = Object.keys(safeArgs).length > 0;
+    const canExpand = hasArgs || Boolean(result);
+    const { tool, detail } = summarizeToolIntent(tc.name, safeArgs);
+
+    const loadFull = async () => {
+      if (!result?.outputPath || loadingFull) return;
+      setLoadingFull(true);
+      try {
+        let offset = 0;
+        let combined = "";
+        for (let i = 0; i < 8; i++) {
+          const res = await api.readToolOutput(result.outputPath, offset);
+          combined += res.content;
+          if (res.eof) break;
+          offset = res.nextOffset;
+        }
+        setFullContent(combined);
+        setExpanded(true);
+      } finally {
+        setLoadingFull(false);
+      }
+    };
+
+    const display = fullContent ?? result?.content ?? "";
+    let statusText = "call";
+    let statusClass = "";
+    if (result) {
+      const base = result.isError
+        ? typeof result.exitCode === "number"
+          ? `err · exit ${result.exitCode}`
+          : "err"
+        : typeof result.exitCode === "number" && result.exitCode !== 0
+          ? `exit ${result.exitCode}`
+          : "ok";
+      statusText =
+        typeof result.durationS === "number"
+          ? `${base} · ${result.durationS.toFixed(2)}s`
+          : base;
+      statusClass = result.isError ? " is-error" : " is-ok";
+    }
+
+    return (
+      <div className="spine-item">
+        <button
+          type="button"
+          className="spine-btn"
+          onClick={() => canExpand && setExpanded((v) => !v)}
+          disabled={!canExpand}
+        >
+          <span className="spine-main">
+            {canExpand ? (
+              expanded ? (
+                <ChevronDown size={13} color="var(--text-muted)" />
+              ) : (
+                <ChevronRight size={13} color="var(--text-muted)" />
+              )
+            ) : null}
+            {result ? (
+              <CheckCircle2
+                size={13}
+                color={result.isError ? "var(--rose)" : "var(--emerald)"}
+              />
+            ) : (
+              <span
+                aria-hidden="true"
+                style={{
+                  width: 6,
+                  height: 6,
+                  borderRadius: "50%",
+                  background: "var(--text-muted)",
+                  opacity: 0.7,
+                  flexShrink: 0,
+                  marginLeft: 3,
+                  marginRight: 3,
+                }}
+              />
+            )}
+            <strong className={`spine-tool${result?.isError ? " is-error" : ""}`}>
+              {tool}
+            </strong>
+            {detail && (
+              <span className="spine-arg" title={detail}>
+                {detail}
+              </span>
+            )}
+          </span>
+          <span className={`spine-meta${statusClass}`}>[{statusText}]</span>
+        </button>
+        {expanded && canExpand && (
+          <div className="spine-detail">
+            {hasArgs && (
+              <VirtualizedBlock
+                text={JSON.stringify(safeArgs, null, 2)}
+                language="json"
+                maxHeight={160}
+                title="args"
+              />
+            )}
+            {result && (
+              <>
+                <VirtualizedBlock
+                  text={display || "(無輸出)"}
+                  language={result.toolName || tc.name || "output"}
+                  maxHeight={280}
+                  title={result.isError ? "stderr" : "stdout"}
+                />
+                {result.outputPath && (result.truncated || result.outputPath) && !fullContent && (
+                  <div style={{ padding: "8px 10px" }}>
+                    <button type="button" className="btn" onClick={loadFull} disabled={loadingFull}>
+                      {loadingFull ? "載入中..." : "載入完整工具輸出"}
+                    </button>
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  }
+);
 
 const ToolMessageCard: React.FC<{ msg: WebMessage }> = React.memo(({ msg }) => {
   const [expanded, setExpanded] = useState(Boolean(msg.isError));
@@ -449,9 +758,10 @@ const LiveToolStep: React.FC<{
 const ApprovalBar: React.FC<{
   approvals: PendingApproval[];
   questions: PendingQuestion[];
+  modalOpen: boolean;
   onDecideApproval: ChatViewProps["onDecideApproval"];
   onAnswerQuestion: ChatViewProps["onAnswerQuestion"];
-}> = React.memo(({ approvals, questions, onDecideApproval, onAnswerQuestion }) => {
+}> = React.memo(({ approvals, questions, modalOpen, onDecideApproval, onAnswerQuestion }) => {
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
   const [questionSelections, setQuestionSelections] = useState<Record<number, string[]>>({});
@@ -460,24 +770,66 @@ const ApprovalBar: React.FC<{
   const activeApproval = approvals[0];
   const activeQuestion = !activeApproval ? questions[0] : undefined;
 
+  const decideRef = useRef<(action: "allow_once" | "allow_always" | "deny") => Promise<void>>(
+    async () => {}
+  );
+
+  decideRef.current = async (action: "allow_once" | "allow_always" | "deny") => {
+    if (!activeApproval) return;
+    setBusy(true);
+    try {
+      await onDecideApproval(activeApproval.requestId, action, note);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   useEffect(() => {
     setNote("");
     setQuestionSelections({});
     setQuestionTexts({});
   }, [activeApproval?.requestId, activeQuestion?.requestId]);
 
+  useEffect(() => {
+    if (!activeApproval || modalOpen || busy) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const target = document.activeElement;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          (target instanceof HTMLElement && target.isContentEditable))
+      ) {
+        return;
+      }
+      const key = e.key.toLowerCase();
+      if (key === "n") {
+        e.preventDefault();
+        void decideRef.current("deny");
+      } else if (key === "y" && !activeApproval.destructive) {
+        e.preventDefault();
+        void decideRef.current("allow_once");
+      } else if (
+        key === "a" &&
+        activeApproval.allowAlwaysEligible &&
+        !activeApproval.destructive
+      ) {
+        e.preventDefault();
+        void decideRef.current("allow_always");
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [activeApproval, modalOpen, busy]);
+
   if (!activeApproval && !activeQuestion) return null;
 
   if (activeApproval) {
     const argsJson = JSON.stringify(activeApproval.args, null, 2);
-    const decide = async (action: "allow_once" | "allow_always" | "deny") => {
-      setBusy(true);
-      try {
-        await onDecideApproval(activeApproval.requestId, action, note);
-      } finally {
-        setBusy(false);
-      }
-    };
+    const decide = (action: "allow_once" | "allow_always" | "deny") => decideRef.current(action);
     return (
       <div className={`approval-dock${activeApproval.destructive ? " destructive" : ""}`}>
         <div className="approval-head">
@@ -508,6 +860,7 @@ const ApprovalBar: React.FC<{
             onClick={() => void decide("allow_once")}
           >
             允許這次
+            {!activeApproval.destructive && <span className="kbd">Y</span>}
           </button>
           {activeApproval.allowAlwaysEligible && !activeApproval.destructive && (
             <button
@@ -517,6 +870,7 @@ const ApprovalBar: React.FC<{
               onClick={() => void decide("allow_always")}
             >
               永遠允許此規則
+              <span className="kbd">A</span>
             </button>
           )}
           <button
@@ -526,12 +880,24 @@ const ApprovalBar: React.FC<{
             onClick={() => void decide("deny")}
           >
             拒絕
+            <span className="kbd">N</span>
           </button>
           <input
             className="input"
             style={{ flex: 1, minWidth: 160 }}
             value={note}
             onChange={(e) => setNote(e.target.value)}
+            onKeyDown={(e) => {
+              if (isImeComposing(e) || busy) return;
+              if (e.key === "Enter" && !e.shiftKey) {
+                e.preventDefault();
+                if (activeApproval.destructive) {
+                  if (note.trim()) void decide("deny");
+                  return;
+                }
+                void decide("allow_once");
+              }
+            }}
             placeholder="選填拒絕理由或補充說明…"
           />
         </div>
@@ -563,6 +929,7 @@ const ApprovalBar: React.FC<{
             </span>
             <span className="approval-tool">Agent 詢問需要你的決定</span>
           </div>
+          {questions.length > 1 && <span className="tag tag-accent">+{questions.length - 1}</span>}
         </div>
         <div className="question-stack">
           {activeQuestion.questions.map((q, qIdx) => {
@@ -609,6 +976,13 @@ const ApprovalBar: React.FC<{
                   onChange={(e) =>
                     setQuestionTexts((prev) => ({ ...prev, [qIdx]: e.target.value }))
                   }
+                  onKeyDown={(e) => {
+                    if (isImeComposing(e) || busy) return;
+                    if (e.key === "Enter" && !e.shiftKey) {
+                      e.preventDefault();
+                      void submitAnswers();
+                    }
+                  }}
                   placeholder="可自行補充或輸入文字回答…"
                 />
               </div>
@@ -664,6 +1038,7 @@ const TranscriptHistory: React.FC<{
       {blocks.map((block) => {
         if (block.kind === "user") {
           const msg = block.msg;
+          const hasSkills = Boolean(msg.skills && msg.skills.length > 0);
           return (
             <div key={msg.slotId} className="user-band">
               <div className="user-band-main">
@@ -673,7 +1048,25 @@ const TranscriptHistory: React.FC<{
                     <span style={{ whiteSpace: "pre-wrap" }}>{msg.content}</span>
                   </div>
                 )}
-                {!msg.content && msg.attachments && msg.attachments.length > 0 && (
+                {hasSkills && (
+                  <div className="msg-skill-chips">
+                    {!msg.content && <span className="user-prompt">❯</span>}
+                    {msg.skills!.map((s, idx) => {
+                      const label = s.name.startsWith("/") ? s.name : `/${s.name}`;
+                      return (
+                        <span
+                          key={`${s.command || label}-${idx}`}
+                          className="skill-chip"
+                          title={s.source ? `已載入 Skill（來源：${s.source}）` : "已載入 Skill"}
+                        >
+                          <Wand2 size={11} />
+                          <span>{label}</span>
+                        </span>
+                      );
+                    })}
+                  </div>
+                )}
+                {!msg.content && !hasSkills && msg.attachments && msg.attachments.length > 0 && (
                   <div className="user-band-text">
                     <span className="user-prompt">❯</span>
                     <span style={{ color: "var(--text-muted)", fontSize: 12 }}>
@@ -693,12 +1086,7 @@ const TranscriptHistory: React.FC<{
           );
         }
 
-        const hasSpineItems = block.messages.some(
-          (m) =>
-            m.role === "tool" ||
-            Boolean(m.thinking) ||
-            (m.toolCalls && m.toolCalls.length > 0)
-        );
+        const spineEntries = buildTurnSpineItems(block.messages);
         const proseMessages = block.messages.filter(
           (m) => m.role !== "tool" && Boolean(m.content)
         );
@@ -714,29 +1102,28 @@ const TranscriptHistory: React.FC<{
               </span>
             </div>
 
-            {hasSpineItems && (
+            {spineEntries.length > 0 && (
               <div className="spine">
-                {block.messages.map((m) => {
-                  if (m.role === "tool") {
-                    return <ToolMessageCard key={m.slotId} msg={m} />;
+                {spineEntries.map((item) => {
+                  if (item.kind === "thinking") {
+                    return (
+                      <ThinkingStep
+                        key={item.key}
+                        text={item.text}
+                        durationS={item.durationS}
+                      />
+                    );
                   }
-                  return (
-                    <React.Fragment key={m.slotId}>
-                      {m.thinking && (
-                        <div className="spine-item">
-                          <details className="thinking-line">
-                            <summary>
-                              thought · {m.thinking.length.toLocaleString()} chars
-                            </summary>
-                            <div className="thinking-content">{m.thinking}</div>
-                          </details>
-                        </div>
-                      )}
-                      {m.toolCalls?.map((tc) => (
-                        <ToolCallStep key={tc.id} tc={tc} />
-                      ))}
-                    </React.Fragment>
-                  );
+                  if (item.kind === "paired_tool") {
+                    return (
+                      <PairedToolStep
+                        key={item.key}
+                        tc={item.tc}
+                        result={item.result}
+                      />
+                    );
+                  }
+                  return <ToolMessageCard key={item.key} msg={item.msg} />;
                 })}
               </div>
             )}
@@ -753,14 +1140,60 @@ const TranscriptHistory: React.FC<{
   );
 });
 
+const SlashResultCard: React.FC<{
+  data: SlashResultCardData;
+  onDismiss: () => void;
+}> = React.memo(({ data, onDismiss }) => {
+  return (
+    <section className="slash-result-card" aria-label={`${data.command} 執行結果`}>
+      <div className="slash-result-head">
+        <div className="slash-result-head-left">
+          <span className="tag tag-accent">{data.command}</span>
+          <span className="slash-result-title">{data.title}</span>
+        </div>
+        <button
+          type="button"
+          className="btn-icon"
+          onClick={onDismiss}
+          title="關閉結果卡片"
+          aria-label="關閉結果卡片"
+        >
+          <X size={14} />
+        </button>
+      </div>
+      {(data.fallbackReason || data.notice) && (
+        <div className="slash-result-notice">
+          {data.fallbackReason && <span>{data.fallbackReason}</span>}
+          {data.notice && <span>{data.notice}</span>}
+        </div>
+      )}
+      <div className="slash-result-body">
+        {data.loading ? (
+          <div className="slash-result-loading">
+            <Loader2 size={14} className="spin" color="var(--accent)" />
+            <span>執行中…</span>
+          </div>
+        ) : (
+          <MarkdownContent text={data.markdown} />
+        )}
+      </div>
+    </section>
+  );
+});
+
 interface ChatComposerHandle {
   setDraftAndFocus: (text: string) => void;
+  openModeMenu: () => void;
+  openModelMenu: () => void;
 }
 
 interface ChatComposerProps {
   project: ProjectEntry | undefined;
   sessionId: string;
   running: boolean;
+  stopping: boolean;
+  modalOpen: boolean;
+  lightboxOpen: boolean;
   mode: PermissionMode;
   modelNode: string;
   availableModels: string[];
@@ -768,6 +1201,9 @@ interface ChatComposerProps {
   draftOverride: DraftOverride | null;
   pendingAttachments: PendingAttachment[];
   attachmentError: string;
+  slashCatalogVersion: number;
+  liveSlashCatalog?: SlashCatalogPayload;
+  onRunSlashCommand: (command: string, args: string) => void;
   onSend: (text: string) => void;
   onStop: () => void;
   onAddFiles: (files: File[]) => void;
@@ -781,6 +1217,10 @@ interface ChatComposerProps {
   onSelectTab: (tab: ViewTab) => void;
 }
 
+type FlatSlashItem =
+  | { kind: "skill"; item: SlashSkillItem }
+  | { kind: "command"; item: SlashCommandItem };
+
 const ChatComposer = React.memo(
   React.forwardRef<ChatComposerHandle, ChatComposerProps>(
     (
@@ -788,6 +1228,9 @@ const ChatComposer = React.memo(
         project,
         sessionId,
         running,
+        stopping,
+        modalOpen,
+        lightboxOpen,
         mode,
         modelNode,
         availableModels,
@@ -795,6 +1238,9 @@ const ChatComposer = React.memo(
         draftOverride,
         pendingAttachments,
         attachmentError,
+        slashCatalogVersion,
+        liveSlashCatalog,
+        onRunSlashCommand,
         onSend,
         onStop,
         onAddFiles,
@@ -812,6 +1258,8 @@ const ChatComposer = React.memo(
       const [localDraft, setLocalDraft] = useState(() => draftStore.get(sessionId));
       const textareaRef = useRef<HTMLTextAreaElement | null>(null);
       const fileInputRef = useRef<HTMLInputElement | null>(null);
+      const modeMenuRef = useRef<ComposerMenuHandle | null>(null);
+      const modelMenuRef = useRef<ComposerMenuHandle | null>(null);
       const draftPersistTimerRef = useRef<number | null>(null);
       const pendingPersistRef = useRef<{ sessionId: string; value: string } | null>(null);
       const lastOverrideRevRef = useRef<number>(draftOverride?.rev ?? -1);
@@ -823,6 +1271,26 @@ const ChatComposer = React.memo(
       const [loadingWorkspaceFiles, setLoadingWorkspaceFiles] = useState(false);
       const [mentionMatch, setMentionMatch] = useState<MentionMatch | null>(null);
       const [mentionIdx, setMentionIdx] = useState(0);
+      const mentionOptionRefs = useRef<(HTMLButtonElement | null)[]>([]);
+
+      const [slashCatalogCache, setSlashCatalogCache] = useState<Record<string, SlashCatalogPayload>>({});
+      const slashCatalogCacheRef = useRef(slashCatalogCache);
+      slashCatalogCacheRef.current = slashCatalogCache;
+      const slashVersionByProjectRef = useRef<Record<string, number>>({});
+      const slashLastFetchedAtRef = useRef<Record<string, number>>({});
+      const prevSlashOpenRef = useRef(false);
+      const prevRunningRef = useRef(running);
+      const slashReqSeqRef = useRef(0);
+      const [loadingSlashCatalog, setLoadingSlashCatalog] = useState(false);
+      const [slashFetchError, setSlashFetchError] = useState("");
+      const [slashMatch, setSlashMatch] = useState<SlashMatch | null>(null);
+      const [slashIdx, setSlashIdx] = useState(0);
+      const slashOptionRefs = useRef<(HTMLButtonElement | null)[]>([]);
+
+      const [stopArmed, setStopArmed] = useState(false);
+      const stopArmTimerRef = useRef<number | null>(null);
+      const mentionListboxId = "chat-mention-listbox";
+      const slashListboxId = "chat-slash-listbox";
 
       const flushDraftPersist = useCallback(() => {
         if (draftPersistTimerRef.current !== null) {
@@ -863,6 +1331,8 @@ const ChatComposer = React.memo(
           setLocalDraft(draftStore.get(sessionId));
           setMentionMatch(null);
           setMentionIdx(0);
+          setSlashMatch(null);
+          setSlashIdx(0);
         }
       }, [sessionId, flushDraftPersist]);
 
@@ -892,6 +1362,12 @@ const ChatComposer = React.memo(
             scheduleDraftPersist(sessionId, text);
             textareaRef.current?.focus();
           },
+          openModeMenu() {
+            modeMenuRef.current?.openMenu();
+          },
+          openModelMenu() {
+            modelMenuRef.current?.openMenu();
+          },
         }),
         [sessionId, scheduleDraftPersist]
       );
@@ -907,6 +1383,87 @@ const ChatComposer = React.memo(
         const nextHeight = `${Math.min(180, Math.max(28, ta.scrollHeight))}px`;
         if (ta.style.height !== nextHeight) ta.style.height = nextHeight;
       }, [localDraft]);
+
+      const loadSlashCatalog = useCallback(
+        async (projectId: string, force = false, minIntervalMs = 0) => {
+          if (!projectId) return;
+          const cached = slashCatalogCacheRef.current[projectId];
+          const cachedVer = slashVersionByProjectRef.current[projectId];
+          const lastAt = slashLastFetchedAtRef.current[projectId] ?? 0;
+          const now = Date.now();
+          if (!force && cached && cachedVer === slashCatalogVersion) return;
+          if (force && minIntervalMs > 0 && cached && now - lastAt < minIntervalMs) return;
+          const reqId = slashReqSeqRef.current + 1;
+          slashReqSeqRef.current = reqId;
+          slashLastFetchedAtRef.current[projectId] = now;
+          if (!cached || minIntervalMs === 0) {
+            setLoadingSlashCatalog(true);
+          }
+          try {
+            const payload = await api.getSlashCatalog(projectId, sessionId || undefined);
+            if (reqId !== slashReqSeqRef.current) return;
+            slashVersionByProjectRef.current[projectId] = slashCatalogVersion;
+            slashLastFetchedAtRef.current[projectId] = Date.now();
+            setSlashFetchError("");
+            setSlashCatalogCache((prev) => ({ ...prev, [projectId]: payload }));
+          } catch (err) {
+            if (reqId === slashReqSeqRef.current) {
+              setSlashFetchError(
+                err instanceof Error ? err.message : "無法載入 Slash 指令與 Skills 清單"
+              );
+            }
+          } finally {
+            if (reqId === slashReqSeqRef.current) {
+              setLoadingSlashCatalog(false);
+            }
+          }
+        },
+        [sessionId, slashCatalogVersion]
+      );
+
+      useEffect(() => {
+        if (!liveSlashCatalog || !liveSlashCatalog.projectId) return;
+        const pid = liveSlashCatalog.projectId;
+        slashVersionByProjectRef.current[pid] = slashCatalogVersion;
+        slashLastFetchedAtRef.current[pid] = Date.now();
+        setSlashFetchError("");
+        setSlashCatalogCache((prev) => ({ ...prev, [pid]: liveSlashCatalog }));
+      }, [liveSlashCatalog, slashCatalogVersion]);
+
+      useEffect(() => {
+        if (!project?.id) return;
+        void loadSlashCatalog(project.id, false);
+      }, [project?.id, slashCatalogVersion, loadSlashCatalog]);
+
+      // Automatic Skills hot-reload: always revalidate (stale-while-revalidate) whenever `/` opens,
+      // when an agent turn completes (e.g. agent created/edited SKILL.md),
+      // or when the browser tab regains focus after external edits.
+      useEffect(() => {
+        const isOpen = Boolean(slashMatch);
+        const wasOpen = prevSlashOpenRef.current;
+        prevSlashOpenRef.current = isOpen;
+        if (isOpen && !wasOpen && project?.id) {
+          void loadSlashCatalog(project.id, true, 0);
+        }
+      }, [slashMatch, project?.id, loadSlashCatalog]);
+
+      useEffect(() => {
+        const wasRunning = prevRunningRef.current;
+        prevRunningRef.current = running;
+        if (wasRunning && !running && project?.id) {
+          void loadSlashCatalog(project.id, true, 0);
+        }
+      }, [running, project?.id, loadSlashCatalog]);
+
+      useEffect(() => {
+        if (!project?.id) return;
+        const pid = project.id;
+        const onFocus = () => {
+          void loadSlashCatalog(pid, true, 800);
+        };
+        window.addEventListener("focus", onFocus);
+        return () => window.removeEventListener("focus", onFocus);
+      }, [project?.id, loadSlashCatalog]);
 
       const loadWorkspaceFiles = useCallback(
         async (projectId: string) => {
@@ -946,6 +1503,64 @@ const ChatComposer = React.memo(
         [loadingWorkspaceFiles, workspaceFilesCache]
       );
 
+      const activeSlashCatalog = project?.id ? slashCatalogCache[project.id] : undefined;
+
+      const { visibleSkills, visibleCommands, flatSlashItems } = useMemo(() => {
+        if (!slashMatch) {
+          return {
+            visibleSkills: [] as SlashSkillItem[],
+            visibleCommands: [] as SlashCommandItem[],
+            flatSlashItems: [] as FlatSlashItem[],
+          };
+        }
+        const q = slashMatch.query.toLowerCase();
+        const rawSkills = activeSlashCatalog?.skills ?? [];
+        const rawCommands = slashMatch.leading ? activeSlashCatalog?.commands ?? [] : [];
+
+        const scoredSkills = rawSkills
+          .map((item) => ({ item, score: scoreSlashSkill(item, q) }))
+          .filter((x) => x.score >= 0)
+          .sort((a, b) => a.score - b.score || a.item.skillName.localeCompare(b.item.skillName))
+          .map((x) => x.item);
+
+        const scoredCommands = rawCommands
+          .map((item) => ({ item, score: scoreSlashCommand(item, q) }))
+          .filter((x) => x.score >= 0)
+          .sort((a, b) => a.score - b.score || a.item.name.localeCompare(b.item.name))
+          .map((x) => x.item);
+
+        const flat: FlatSlashItem[] = [
+          ...scoredSkills.map((item) => ({ kind: "skill" as const, item })),
+          ...scoredCommands.map((item) => ({ kind: "command" as const, item })),
+        ];
+
+        return {
+          visibleSkills: scoredSkills,
+          visibleCommands: scoredCommands,
+          flatSlashItems: flat,
+        };
+      }, [slashMatch, activeSlashCatalog]);
+
+      const safeSlashIdx =
+        flatSlashItems.length > 0 ? Math.min(slashIdx, flatSlashItems.length - 1) : 0;
+
+      const activeSlashOptionId =
+        slashMatch && flatSlashItems.length > 0 ? `chat-slash-opt-${safeSlashIdx}` : undefined;
+
+      useEffect(() => {
+        if (flatSlashItems.length === 0) {
+          if (slashIdx !== 0) setSlashIdx(0);
+        } else if (slashIdx >= flatSlashItems.length) {
+          setSlashIdx(flatSlashItems.length - 1);
+        }
+      }, [flatSlashItems.length, slashIdx]);
+
+      useEffect(() => {
+        if (!slashMatch || flatSlashItems.length === 0) return;
+        const el = slashOptionRefs.current[safeSlashIdx];
+        el?.scrollIntoView({ block: "nearest" });
+      }, [slashMatch, safeSlashIdx, flatSlashItems.length]);
+
       const filteredMentions = useMemo(() => {
         if (!mentionMatch || !project?.id) return [];
         const list = workspaceFilesCache[project.id] ?? [];
@@ -954,15 +1569,80 @@ const ChatComposer = React.memo(
         return list.filter((p) => p.toLowerCase().includes(q)).slice(0, 10);
       }, [mentionMatch, project?.id, workspaceFilesCache]);
 
+      const safeMentionIdx =
+        filteredMentions.length > 0 ? Math.min(mentionIdx, filteredMentions.length - 1) : 0;
+
+      const activeMentionOptionId =
+        mentionMatch && filteredMentions.length > 0
+          ? `chat-mention-opt-${safeMentionIdx}`
+          : undefined;
+
+      useEffect(() => {
+        if (filteredMentions.length === 0) {
+          if (mentionIdx !== 0) setMentionIdx(0);
+        } else if (mentionIdx >= filteredMentions.length) {
+          setMentionIdx(filteredMentions.length - 1);
+        }
+      }, [filteredMentions.length, mentionIdx]);
+
+      useEffect(() => {
+        if (!mentionMatch || filteredMentions.length === 0) return;
+        const el = mentionOptionRefs.current[safeMentionIdx];
+        el?.scrollIntoView({ block: "nearest" });
+      }, [mentionMatch, safeMentionIdx, filteredMentions.length]);
+
+      useEffect(() => {
+        if (!running || stopping || modalOpen || lightboxOpen) {
+          if (stopArmTimerRef.current !== null) {
+            window.clearTimeout(stopArmTimerRef.current);
+            stopArmTimerRef.current = null;
+          }
+          setStopArmed(false);
+          return;
+        }
+        const onKeyDown = (e: KeyboardEvent) => {
+          if (e.key !== "Escape") return;
+          if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+          if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
+          if (mentionMatch || slashMatch) return;
+          if (stopArmed) {
+            e.preventDefault();
+            if (stopArmTimerRef.current !== null) {
+              window.clearTimeout(stopArmTimerRef.current);
+              stopArmTimerRef.current = null;
+            }
+            setStopArmed(false);
+            onStop();
+          } else {
+            setStopArmed(true);
+            if (stopArmTimerRef.current !== null) {
+              window.clearTimeout(stopArmTimerRef.current);
+            }
+            stopArmTimerRef.current = window.setTimeout(() => {
+              stopArmTimerRef.current = null;
+              setStopArmed(false);
+            }, 1800);
+          }
+        };
+        window.addEventListener("keydown", onKeyDown);
+        return () => window.removeEventListener("keydown", onKeyDown);
+      }, [running, stopping, modalOpen, lightboxOpen, mentionMatch, slashMatch, stopArmed, onStop]);
+
+      useEffect(() => {
+        return () => {
+          if (stopArmTimerRef.current !== null) {
+            window.clearTimeout(stopArmTimerRef.current);
+            stopArmTimerRef.current = null;
+          }
+        };
+      }, []);
+
       const anyUploading = pendingAttachments.some((a) => a.uploading);
       const canSend =
         !running && !anyUploading && (localDraft.trim().length > 0 || pendingAttachments.length > 0);
       const totalTokens = usage.promptTokens + usage.completionTokens;
-      const activeMode = MODES.find((m) => m.value === mode) ?? MODES[0];
 
-      const submitDraft = () => {
-        if (!canSend) return;
-        const text = localDraft;
+      const clearDraftState = () => {
         if (draftPersistTimerRef.current !== null) {
           window.clearTimeout(draftPersistTimerRef.current);
           draftPersistTimerRef.current = null;
@@ -972,7 +1652,66 @@ const ChatComposer = React.memo(
         setLocalDraft("");
         setMentionMatch(null);
         setMentionIdx(0);
+        setSlashMatch(null);
+        setSlashIdx(0);
+      };
+
+      const submitDraft = () => {
+        if (!canSend) return;
+        const text = localDraft;
+        clearDraftState();
         onSend(text);
+      };
+
+      const insertSlashToken = (entryItem: FlatSlashItem) => {
+        if (!slashMatch) return;
+        const token =
+          entryItem.kind === "skill"
+            ? entryItem.item.name.startsWith("/")
+              ? entryItem.item.name
+              : `/${entryItem.item.skillName}`
+            : entryItem.item.name;
+        const before = localDraft.slice(0, slashMatch.start);
+        const after = localDraft.slice(slashMatch.end);
+        const spacer = after.startsWith(" ") ? "" : " ";
+        const next = `${before}${token}${spacer}${after}`;
+        const nextCaret = before.length + token.length + spacer.length;
+        setLocalDraft(next);
+        scheduleDraftPersist(sessionId, next);
+        setSlashMatch(null);
+        setSlashIdx(0);
+        window.requestAnimationFrame(() => {
+          const ta = textareaRef.current;
+          ta?.focus();
+          ta?.setSelectionRange(nextCaret, nextCaret);
+        });
+      };
+
+      const selectSlashItem = (entryItem: FlatSlashItem) => {
+        if (!slashMatch) return;
+        if (entryItem.kind === "skill") {
+          insertSlashToken(entryItem);
+          return;
+        }
+        const cmd = entryItem.item;
+        const remainder = `${localDraft.slice(0, slashMatch.start)}${localDraft.slice(
+          slashMatch.end
+        )}`.trim();
+        if (slashMatch.leading && remainder === "") {
+          clearDraftState();
+          const low = cmd.name.toLowerCase();
+          if (low === "/mode") {
+            window.requestAnimationFrame(() => modeMenuRef.current?.openMenu());
+            return;
+          }
+          if (low === "/model") {
+            window.requestAnimationFrame(() => modelMenuRef.current?.openMenu());
+            return;
+          }
+          onRunSlashCommand(cmd.name, "");
+          return;
+        }
+        insertSlashToken(entryItem);
       };
 
       const selectMention = (relPath: string) => {
@@ -994,12 +1733,50 @@ const ChatComposer = React.memo(
         const caret = e.target.selectionStart ?? val.length;
         setLocalDraft(val);
         scheduleDraftPersist(sessionId, val);
-        const match = findMentionAtCaret(val, caret);
-        setMentionMatch(match);
+        const sMatch = findSlashAtCaret(val, caret);
+        if (sMatch) {
+          setSlashMatch(sMatch);
+          setSlashIdx(0);
+          setMentionMatch(null);
+          if (project?.id && !slashCatalogCacheRef.current[project.id]) {
+            void loadSlashCatalog(project.id, false);
+          }
+          return;
+        }
+        setSlashMatch(null);
+        const mMatch = findMentionAtCaret(val, caret);
+        setMentionMatch(mMatch);
         setMentionIdx(0);
-        if (match && project?.id) {
+        if (mMatch && project?.id) {
           void loadWorkspaceFiles(project.id);
         }
+      };
+
+      const handleOpenSlashPicker = () => {
+        const ta = textareaRef.current;
+        const caret = ta?.selectionStart ?? localDraft.length;
+        const needsLeadingSpace = caret > 0 && !/\s/.test(localDraft[caret - 1]);
+        const prefix = needsLeadingSpace ? " /" : "/";
+        const slashStart = caret + (needsLeadingSpace ? 1 : 0);
+        const next = `${localDraft.slice(0, caret)}${prefix}${localDraft.slice(caret)}`;
+        setLocalDraft(next);
+        scheduleDraftPersist(sessionId, next);
+        const nextCaret = caret + prefix.length;
+        setMentionMatch(null);
+        setSlashMatch({
+          start: slashStart,
+          end: nextCaret,
+          query: "",
+          leading: slashStart === 0,
+        });
+        setSlashIdx(0);
+        if (project?.id) {
+          void loadSlashCatalog(project.id, false);
+        }
+        window.requestAnimationFrame(() => {
+          ta?.focus();
+          ta?.setSelectionRange(nextCaret, nextCaret);
+        });
       };
 
       const handleOpenMentionPicker = () => {
@@ -1011,6 +1788,7 @@ const ChatComposer = React.memo(
         setLocalDraft(next);
         scheduleDraftPersist(sessionId, next);
         const nextCaret = caret + prefix.length;
+        setSlashMatch(null);
         setMentionMatch({ start: nextCaret - 1, end: nextCaret, query: "" });
         setMentionIdx(0);
         void loadWorkspaceFiles(project.id);
@@ -1046,6 +1824,37 @@ const ChatComposer = React.memo(
       };
 
       const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+        if (isImeComposing(e)) return;
+        if (slashMatch) {
+          if (flatSlashItems.length > 0) {
+            if (e.key === "ArrowDown") {
+              e.preventDefault();
+              setSlashIdx((i) => (i + 1) % flatSlashItems.length);
+              return;
+            }
+            if (e.key === "ArrowUp") {
+              e.preventDefault();
+              setSlashIdx((i) => (i - 1 + flatSlashItems.length) % flatSlashItems.length);
+              return;
+            }
+            if (e.key === "Tab") {
+              e.preventDefault();
+              insertSlashToken(flatSlashItems[safeSlashIdx] ?? flatSlashItems[0]);
+              return;
+            }
+            if (e.key === "Enter" && !e.shiftKey) {
+              e.preventDefault();
+              selectSlashItem(flatSlashItems[safeSlashIdx] ?? flatSlashItems[0]);
+              return;
+            }
+          }
+          if (e.key === "Escape") {
+            e.preventDefault();
+            e.stopPropagation();
+            setSlashMatch(null);
+            return;
+          }
+        }
         if (mentionMatch && filteredMentions.length > 0) {
           if (e.key === "ArrowDown") {
             e.preventDefault();
@@ -1059,24 +1868,35 @@ const ChatComposer = React.memo(
           }
           if (e.key === "Enter" || e.key === "Tab") {
             e.preventDefault();
-            selectMention(filteredMentions[mentionIdx] ?? filteredMentions[0]);
+            selectMention(filteredMentions[safeMentionIdx] ?? filteredMentions[0]);
             return;
           }
           if (e.key === "Escape") {
             e.preventDefault();
+            e.stopPropagation();
             setMentionMatch(null);
             return;
           }
         }
         if (e.key === "Escape" && mentionMatch) {
+          e.preventDefault();
+          e.stopPropagation();
           setMentionMatch(null);
           return;
         }
-        if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+        if (e.key === "Enter" && !e.shiftKey) {
           e.preventDefault();
           submitDraft();
         }
       };
+
+      const activeControlsId = slashMatch
+        ? slashListboxId
+        : mentionMatch
+          ? mentionListboxId
+          : undefined;
+      const activeDescendantId = slashMatch ? activeSlashOptionId : activeMentionOptionId;
+      const skillCount = activeSlashCatalog?.skills.length ?? 0;
 
       return (
         <div className="composer-shell">
@@ -1201,48 +2021,242 @@ const ChatComposer = React.memo(
                 </div>
               )}
 
+              {slashMatch && (
+                <div className="slash-popover">
+                  <div className="slash-head">
+                    <div className="slash-head-left">
+                      <span>
+                        {slashMatch.leading
+                          ? "Slash 指令與 Skills"
+                          : "載入 Skill（行內 /skill）"}
+                      </span>
+                      <span className="slash-count-pill">{skillCount} skills</span>
+                      {activeSlashCatalog && !activeSlashCatalog.trusted && (
+                        <span
+                          className="slash-warn-pill"
+                          title="受限模式下專案 Skills 停用，請管理 Workspace Trust"
+                        >
+                          受限模式
+                        </span>
+                      )}
+                    </div>
+                    <div className="slash-head-actions">
+                      <button
+                        type="button"
+                        className="slash-refresh-btn"
+                        disabled={loadingSlashCatalog || !project?.id}
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          if (project?.id) void loadSlashCatalog(project.id, true);
+                        }}
+                        title="重新掃描 Slash 指令與 Skills"
+                        aria-label="重新掃描 Slash 指令與 Skills"
+                      >
+                        <RefreshCw size={12} className={loadingSlashCatalog ? "spin" : undefined} />
+                      </button>
+                    </div>
+                  </div>
+                  {(slashFetchError || (activeSlashCatalog?.errors && activeSlashCatalog.errors.length > 0)) && (
+                    <div className="slash-errors-banner" role="status">
+                      {slashFetchError && (
+                        <div className="slash-error-line is-error">{slashFetchError}</div>
+                      )}
+                      {activeSlashCatalog?.errors?.slice(0, 3).map((err, idx) => (
+                        <div key={idx} className="slash-error-line">
+                          {err}
+                        </div>
+                      ))}
+                      {activeSlashCatalog && !activeSlashCatalog.trusted && (
+                        <button
+                          type="button"
+                          className="slash-trust-inline-btn"
+                          onMouseDown={(e) => {
+                            e.preventDefault();
+                            setSlashMatch(null);
+                            onRunSlashCommand("/trust", "");
+                          }}
+                        >
+                          開啟 /trust 管理信任
+                        </button>
+                      )}
+                    </div>
+                  )}
+                  <div
+                    id={slashListboxId}
+                    role="listbox"
+                    aria-label="Slash 指令與 Skills 清單"
+                    className="slash-list"
+                  >
+                    {loadingSlashCatalog && !activeSlashCatalog ? (
+                      <div className="mention-empty">載入指令與 Skills 清單中…</div>
+                    ) : flatSlashItems.length === 0 ? (
+                      <div className="mention-empty">找不到符合的指令或 Skill</div>
+                    ) : (
+                      <>
+                        {visibleSkills.length > 0 && (
+                          <>
+                            <div className="slash-section-label">Skills</div>
+                            {visibleSkills.map((skill, sIdx) => {
+                              const idx = sIdx;
+                              const active = idx === safeSlashIdx;
+                              const displayName = skill.name.startsWith("/")
+                                ? skill.name
+                                : `/${skill.skillName}`;
+                              return (
+                                <button
+                                  key={`skill:${skill.source}:${skill.skillName}`}
+                                  id={`chat-slash-opt-${idx}`}
+                                  ref={(el) => {
+                                    slashOptionRefs.current[idx] = el;
+                                  }}
+                                  type="button"
+                                  role="option"
+                                  aria-selected={active}
+                                  className={`slash-item${active ? " active" : ""}`}
+                                  onMouseEnter={() => setSlashIdx(idx)}
+                                  onMouseDown={(e) => {
+                                    e.preventDefault();
+                                    selectSlashItem({ kind: "skill", item: skill });
+                                  }}
+                                >
+                                  <span className="slash-item-icon is-skill">
+                                    <Wand2 size={13} />
+                                  </span>
+                                  <span className="slash-item-main">
+                                    <span className="slash-item-top">
+                                      <span className="slash-item-name">{displayName}</span>
+                                      <span className="slash-source-badge">{skill.source}</span>
+                                      {skill.unmet.length > 0 && (
+                                        <span
+                                          className="slash-unmet-badge"
+                                          title={`缺少依賴：${skill.unmet.join(", ")}`}
+                                        >
+                                          缺少依賴
+                                        </span>
+                                      )}
+                                    </span>
+                                    {skill.description && (
+                                      <span className="slash-item-desc">{skill.description}</span>
+                                    )}
+                                  </span>
+                                </button>
+                              );
+                            })}
+                          </>
+                        )}
+                        {visibleCommands.length > 0 && (
+                          <>
+                            <div className="slash-section-label">指令 (Commands)</div>
+                            {visibleCommands.map((cmd, cIdx) => {
+                              const idx = visibleSkills.length + cIdx;
+                              const active = idx === safeSlashIdx;
+                              return (
+                                <button
+                                  key={`cmd:${cmd.name}`}
+                                  id={`chat-slash-opt-${idx}`}
+                                  ref={(el) => {
+                                    slashOptionRefs.current[idx] = el;
+                                  }}
+                                  type="button"
+                                  role="option"
+                                  aria-selected={active}
+                                  className={`slash-item${active ? " active" : ""}`}
+                                  onMouseEnter={() => setSlashIdx(idx)}
+                                  onMouseDown={(e) => {
+                                    e.preventDefault();
+                                    selectSlashItem({ kind: "command", item: cmd });
+                                  }}
+                                >
+                                  <span className="slash-item-icon">
+                                    <Terminal size={13} />
+                                  </span>
+                                  <span className="slash-item-main">
+                                    <span className="slash-item-top">
+                                      <span className="slash-item-name">{cmd.name}</span>
+                                      {cmd.args && (
+                                        <span className="slash-item-args">{cmd.args}</span>
+                                      )}
+                                      {cmd.group && (
+                                        <span className="slash-group-badge">{cmd.group}</span>
+                                      )}
+                                    </span>
+                                    {cmd.description && (
+                                      <span className="slash-item-desc">{cmd.description}</span>
+                                    )}
+                                  </span>
+                                </button>
+                              );
+                            })}
+                          </>
+                        )}
+                      </>
+                    )}
+                  </div>
+                  <div className="slash-footer-hint">
+                    Tab 補全 · Enter 選擇 · Esc 關閉
+                  </div>
+                </div>
+              )}
+
               {mentionMatch && (
                 <div className="mention-popover">
                   <div className="mention-head">
                     <span>工作區檔案（@ 引用）</span>
                     {loadingWorkspaceFiles && <Loader2 size={11} className="spin" />}
                   </div>
-                  {filteredMentions.length === 0 ? (
-                    <div className="mention-empty">
-                      {loadingWorkspaceFiles ? "掃描工作區檔案中…" : "找不到符合的工作區檔案"}
-                    </div>
-                  ) : (
-                    filteredMentions.map((relPath, idx) => (
-                      <button
-                        key={relPath}
-                        type="button"
-                        className={`mention-item${idx === mentionIdx ? " active" : ""}`}
-                        onMouseDown={(e) => {
-                          e.preventDefault();
-                          selectMention(relPath);
-                        }}
-                      >
-                        {isRasterImagePath(relPath) ? (
-                          <ImageIcon size={12} color="var(--accent)" />
-                        ) : (
-                          <FileText size={12} color="var(--text-muted)" />
-                        )}
-                        <span>{relPath}</span>
-                      </button>
-                    ))
-                  )}
+                  <div
+                    id={mentionListboxId}
+                    role="listbox"
+                    aria-label="工作區檔案提及清單"
+                  >
+                    {filteredMentions.length === 0 ? (
+                      <div className="mention-empty">
+                        {loadingWorkspaceFiles ? "掃描工作區檔案中…" : "找不到符合的工作區檔案"}
+                      </div>
+                    ) : (
+                      filteredMentions.map((relPath, idx) => (
+                        <button
+                          key={relPath}
+                          id={`chat-mention-opt-${idx}`}
+                          ref={(el) => {
+                            mentionOptionRefs.current[idx] = el;
+                          }}
+                          type="button"
+                          role="option"
+                          aria-selected={idx === safeMentionIdx}
+                          className={`mention-item${idx === safeMentionIdx ? " active" : ""}`}
+                          onMouseDown={(e) => {
+                            e.preventDefault();
+                            selectMention(relPath);
+                          }}
+                        >
+                          {isRasterImagePath(relPath) ? (
+                            <ImageIcon size={12} color="var(--accent)" />
+                          ) : (
+                            <FileText size={12} color="var(--text-muted)" />
+                          )}
+                          <span>{relPath}</span>
+                        </button>
+                      ))
+                    )}
+                  </div>
                 </div>
               )}
 
               <textarea
                 ref={textareaRef}
                 className="composer-input"
+                role="combobox"
+                aria-autocomplete="list"
+                aria-expanded={Boolean(slashMatch || mentionMatch)}
+                aria-controls={activeControlsId}
+                aria-activedescendant={activeDescendantId}
                 value={localDraft}
                 onChange={handleComposerChange}
                 onBlur={flushDraftPersist}
                 onPaste={handlePaste}
                 onKeyDown={handleKeyDown}
-                placeholder="輸入任何問題或指令…（支援拖放、貼上圖片、@ 引用檔案，Ctrl+K 指令面板）"
+                placeholder="輸入問題，或用 / 執行指令與載入 Skill、@ 引用檔案（Ctrl+K 指令面板）"
                 rows={1}
               />
 
@@ -1278,64 +2292,57 @@ const ChatComposer = React.memo(
                     <AtSign size={15} />
                   </button>
 
-                  <label className="pill-select-wrap" title="切換模型節點">
-                    <span className="pill-select-icon">
-                      <Sparkles size={13} color="var(--accent)" />
-                    </span>
-                    <select
-                      className="pill-select"
-                      value={modelNode}
-                      onChange={(e) => onChangeModel(e.target.value)}
-                    >
-                      {availableModels.length === 0 ? (
-                        <option value="">尚未設定模型</option>
-                      ) : (
-                        availableModels.map((node) => (
-                          <option key={node} value={node}>
-                            {node}
-                          </option>
-                        ))
-                      )}
-                    </select>
-                    <span className="pill-select-chevron">
-                      <ChevronDown size={12} />
-                    </span>
-                  </label>
+                  <button
+                    type="button"
+                    className="composer-plus-btn"
+                    onClick={handleOpenSlashPicker}
+                    title="Slash 指令與 Skills (/)"
+                    aria-label="開啟 Slash 指令與 Skills 選單"
+                  >
+                    <Terminal size={15} />
+                  </button>
+
+                  <ModelNodeMenu
+                    ref={modelMenuRef}
+                    modelNode={modelNode}
+                    availableModels={availableModels}
+                    onChangeModel={onChangeModel}
+                    onManageModels={() => onSelectTab("models")}
+                  />
                 </div>
 
                 <div className="composer-toolbar-right">
-                  <label
-                    className="pill-select-wrap"
-                    title={`切換權限模式（目前：${activeMode.label}）`}
-                  >
-                    <span className="pill-select-icon">
-                      <Shield size={13} color={activeMode.color} />
+                  <PermissionModeMenu
+                    ref={modeMenuRef}
+                    mode={mode}
+                    onChangeMode={onChangeMode}
+                  />
+
+                  {running && stopping && (
+                    <span className="stop-confirm-hint" aria-live="polite">
+                      正在停止…
                     </span>
-                    <select
-                      className="pill-select"
-                      value={mode}
-                      onChange={(e) => onChangeMode(e.target.value as PermissionMode)}
-                    >
-                      {MODES.map((m) => (
-                        <option key={m.value} value={m.value}>
-                          {m.shortLabel}
-                        </option>
-                      ))}
-                    </select>
-                    <span className="pill-select-chevron">
-                      <ChevronDown size={12} />
+                  )}
+                  {running && !stopping && stopArmed && (
+                    <span className="stop-confirm-hint" aria-live="polite">
+                      再按一次 Esc 中斷執行
                     </span>
-                  </label>
+                  )}
 
                   {running ? (
                     <button
                       type="button"
                       className="composer-send-btn stop"
                       onClick={onStop}
-                      title="停止執行"
-                      aria-label="停止執行"
+                      disabled={stopping}
+                      title={stopping ? "正在停止…" : "停止執行（或連按兩次 Esc）"}
+                      aria-label={stopping ? "正在停止" : "停止執行"}
                     >
-                      <Square size={12} fill="currentColor" />
+                      {stopping ? (
+                        <Loader2 size={13} className="spin" />
+                      ) : (
+                        <Square size={12} fill="currentColor" />
+                      )}
                     </button>
                   ) : (
                     <button
@@ -1359,62 +2366,160 @@ const ChatComposer = React.memo(
   )
 );
 
-export const ChatView: React.FC<ChatViewProps> = React.memo(({
-  project,
-  entry,
-  draftOverride,
-  pendingAttachments,
-  attachmentError,
-  approvals,
-  questions,
-  onSend,
-  onStop,
-  onAddFiles,
-  onAddWorkspaceFile,
-  onRemoveAttachment,
-  onClearAttachmentError,
-  onChangeMode,
-  onChangeModel,
-  onOpenFolder,
-  onOpenPalette,
-  onSelectTab,
-  onDecideApproval,
-  onAnswerQuestion,
-}) => {
+export const ChatView = React.memo(
+  React.forwardRef<ChatViewHandle, ChatViewProps>(
+    (
+      {
+        project,
+        entry,
+        stopping = false,
+        modalOpen = false,
+        draftOverride,
+        pendingAttachments,
+        attachmentError,
+        approvals,
+        questions,
+        slashCatalogVersion = 0,
+        liveSlashCatalog,
+        slashResult,
+        onDismissSlashResult,
+        onRunSlashCommand,
+        onSend,
+        onStop,
+        onAddFiles,
+        onAddWorkspaceFile,
+        onRemoveAttachment,
+        onClearAttachmentError,
+        onChangeMode,
+        onChangeModel,
+        onOpenFolder,
+        onOpenPalette,
+        onSelectTab,
+        onDecideApproval,
+        onAnswerQuestion,
+      },
+      ref
+    ) => {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<ChatComposerHandle | null>(null);
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      openModeMenu() {
+        composerRef.current?.openModeMenu();
+      },
+      openModelMenu() {
+        composerRef.current?.openModelMenu();
+      },
+    }),
+    []
+  );
   const dragDepthRef = useRef(0);
   const stickToBottomRef = useRef(true);
   const lastScrollTopRef = useRef(0);
   const scrollRafRef = useRef<number | null>(null);
+  const showJumpRef = useRef(false);
+  const [showJumpToLatest, setShowJumpToLatest] = useState(false);
+  const [thinkingStartMs, setThinkingStartMs] = useState<number | null>(null);
   const [dragActive, setDragActive] = useState(false);
   const [lightboxItem, setLightboxItem] = useState<WebAttachment | null>(null);
   const hasEntry = Boolean(entry);
+  const hasStreamThinking = Boolean(entry?.streamThinking);
+  const streamToolResultsCount = entry ? Object.keys(entry.streamToolResults).length : 0;
+
+  const setJumpVisible = useCallback((next: boolean) => {
+    if (showJumpRef.current !== next) {
+      showJumpRef.current = next;
+      setShowJumpToLatest(next);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (entry?.running && hasStreamThinking) {
+      setThinkingStartMs((prev) => prev ?? Date.now());
+    } else {
+      setThinkingStartMs(null);
+    }
+  }, [entry?.sessionId, entry?.running, hasStreamThinking]);
 
   useEffect(() => {
     stickToBottomRef.current = true;
     lastScrollTopRef.current = 0;
-  }, [entry?.sessionId]);
+    setJumpVisible(false);
+  }, [entry?.sessionId, setJumpVisible]);
 
   useEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
     lastScrollTopRef.current = el.scrollTop;
+    let touchStartY = 0;
     const onScroll = () => {
       const curTop = el.scrollTop;
       const distFromBottom = el.scrollHeight - curTop - el.clientHeight;
       if (distFromBottom < 80) {
-        stickToBottomRef.current = true;
-      } else if (curTop < lastScrollTopRef.current - 2) {
-        stickToBottomRef.current = false;
+        if (curTop >= lastScrollTopRef.current) {
+          stickToBottomRef.current = true;
+          setJumpVisible(false);
+        }
+      } else {
+        if (curTop < lastScrollTopRef.current - 2) {
+          stickToBottomRef.current = false;
+        }
+        if (!stickToBottomRef.current) {
+          setJumpVisible(true);
+        }
       }
       lastScrollTopRef.current = curTop;
     };
+    const onWheel = (e: WheelEvent) => {
+      if (e.deltaY < 0 && el.scrollHeight > el.clientHeight + 4) {
+        stickToBottomRef.current = false;
+        const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+        if (distFromBottom >= 40) {
+          setJumpVisible(true);
+        }
+      }
+    };
+    const onTouchStart = (e: TouchEvent) => {
+      touchStartY = e.touches[0]?.clientY ?? 0;
+    };
+    const onTouchMove = (e: TouchEvent) => {
+      const y = e.touches[0]?.clientY ?? touchStartY;
+      if (y > touchStartY + 8 && el.scrollHeight > el.clientHeight + 4) {
+        stickToBottomRef.current = false;
+        const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+        if (distFromBottom >= 40) {
+          setJumpVisible(true);
+        }
+      }
+    };
     el.addEventListener("scroll", onScroll, { passive: true });
+    el.addEventListener("wheel", onWheel, { passive: true });
+    el.addEventListener("touchstart", onTouchStart, { passive: true });
+    el.addEventListener("touchmove", onTouchMove, { passive: true });
     return () => {
       el.removeEventListener("scroll", onScroll);
+      el.removeEventListener("wheel", onWheel);
+      el.removeEventListener("touchstart", onTouchStart);
+      el.removeEventListener("touchmove", onTouchMove);
     };
-  }, [hasEntry]);
+  }, [hasEntry, setJumpVisible]);
+
+  const handleJumpToLatest = useCallback(() => {
+    const el = scrollRef.current;
+    stickToBottomRef.current = true;
+    setJumpVisible(false);
+    if (!el) return;
+    const prefersReduced =
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    el.scrollTo({
+      top: el.scrollHeight,
+      behavior: prefersReduced ? "auto" : "smooth",
+    });
+    lastScrollTopRef.current = el.scrollHeight;
+  }, [setJumpVisible]);
 
   useEffect(() => {
     return () => {
@@ -1425,7 +2530,7 @@ export const ChatView: React.FC<ChatViewProps> = React.memo(({
   }, []);
 
   useEffect(() => {
-    if (!entry || (entry.messages.length === 0 && !entry.running)) return;
+    if (!entry || (entry.messages.length === 0 && !entry.running && !slashResult)) return;
     if (!stickToBottomRef.current || scrollRafRef.current !== null) return;
     scrollRafRef.current = window.requestAnimationFrame(() => {
       scrollRafRef.current = null;
@@ -1446,7 +2551,11 @@ export const ChatView: React.FC<ChatViewProps> = React.memo(({
     entry?.streamText,
     entry?.streamThinking,
     entry?.streamToolCalls.length,
+    streamToolResultsCount,
+    entry?.streamToolResults,
     approvals.length,
+    questions.length,
+    slashResult,
   ]);
 
   const hasDraggedFiles = (dt: DataTransfer | null): boolean =>
@@ -1510,8 +2619,8 @@ export const ChatView: React.FC<ChatViewProps> = React.memo(({
     );
   }
 
-  const isEmpty = entry.messages.length === 0 && !entry.running;
-  const activeMode = MODES.find((m) => m.value === entry.mode) ?? MODES[0];
+  const isEmpty = entry.messages.length === 0 && !entry.running && !slashResult;
+  const activeMode = PERMISSION_MODES.find((m) => m.value === entry.mode) ?? PERMISSION_MODES[0];
 
   return (
     <div
@@ -1532,93 +2641,116 @@ export const ChatView: React.FC<ChatViewProps> = React.memo(({
       )}
 
       {/* Main Transcript or Vertically Centered AGY Welcome Stage */}
-      <div className="chat-scroll" ref={scrollRef}>
-        <div className="chat-col">
-          {isEmpty && (
-            <section className="welcome-stage">
-              <div className="welcome-emblem">
-                <PixelQuill size={56} />
-              </div>
-              <h1 className="welcome-hero">準備好繼續了，接下來要做什麼？</h1>
-              <div className="welcome-meta">
-                <span>{project?.name ?? "No Project"}</span>
-                <span className="welcome-meta-sep">·</span>
-                <span>{entry.modelNode || "尚未設定模型"}</span>
-                <span className="welcome-meta-sep">·</span>
-                <span style={{ color: activeMode.color }}>{activeMode.shortLabel}</span>
-              </div>
+      <div className="chat-scroll-host">
+        <div className="chat-scroll" ref={scrollRef}>
+          <div className="chat-col">
+            {isEmpty && (
+              <section className="welcome-stage">
+                <div className="welcome-emblem">
+                  <PixelQuill size={56} />
+                </div>
+                <h1 className="welcome-hero">準備好繼續了，接下來要做什麼？</h1>
+                <div className="welcome-meta">
+                  <span>{project?.name ?? "No Project"}</span>
+                  <span className="welcome-meta-sep">·</span>
+                  <span>{entry.modelNode || "尚未設定模型"}</span>
+                  <span className="welcome-meta-sep">·</span>
+                  <span style={{ color: activeMode.color }}>{activeMode.shortLabel}</span>
+                </div>
 
-              <div className="starter-chips">
-                {STARTER_PROMPTS.map((prompt) => (
-                  <button
-                    key={prompt}
-                    type="button"
-                    className="starter-chip"
-                    onClick={() => composerRef.current?.setDraftAndFocus(prompt)}
-                  >
-                    <span>{prompt}</span>
-                  </button>
-                ))}
-              </div>
-            </section>
-          )}
-
-          <TranscriptHistory
-            messages={entry.messages}
-            modelNode={entry.modelNode}
-            onOpenLightbox={setLightboxItem}
-          />
-
-          {entry.running && (
-            <article className="assistant-turn">
-              <div className="turn-head">
-                <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
-                  <Loader2 size={13} className="spin" color="var(--accent)" />
-                  <strong style={{ color: "var(--accent-text)" }}>Penna</strong>
-                  <span style={{ color: "var(--text-muted)" }}>思考與執行中…</span>
-                </span>
-              </div>
-
-              {(entry.streamThinking || entry.streamToolCalls.length > 0) && (
-                <div className="spine">
-                  {entry.streamThinking && (
-                    <div className="spine-item">
-                      <details className="thinking-line" open>
-                        <summary>thought · live</summary>
-                        <div className="thinking-content">{entry.streamThinking}</div>
-                      </details>
-                    </div>
-                  )}
-                  {entry.streamToolCalls.map((tc) => (
-                    <LiveToolStep
-                      key={tc.id}
-                      tc={tc}
-                      res={entry.streamToolResults[tc.id]}
-                    />
+                <div className="starter-chips">
+                  {STARTER_PROMPTS.map((prompt) => (
+                    <button
+                      key={prompt}
+                      type="button"
+                      className="starter-chip"
+                      onClick={() => composerRef.current?.setDraftAndFocus(prompt)}
+                    >
+                      <span>{prompt}</span>
+                    </button>
                   ))}
                 </div>
-              )}
+              </section>
+            )}
 
-              {entry.streamText && (
-                <div className="turn-prose">
-                  <MarkdownContent text={entry.streamText} />
+            <TranscriptHistory
+              messages={entry.messages}
+              modelNode={entry.modelNode}
+              onOpenLightbox={setLightboxItem}
+            />
+
+            {entry.running && (
+              <article className="assistant-turn">
+                <div className="turn-head">
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
+                    <Loader2 size={13} className="spin" color="var(--accent)" />
+                    <strong style={{ color: "var(--accent-text)" }}>Penna</strong>
+                    <span style={{ color: "var(--text-muted)" }}>
+                      {stopping ? "正在停止…" : "思考與執行中…"}
+                    </span>
+                  </span>
                 </div>
-              )}
-            </article>
-          )}
 
-          {entry.lastNotice && (
-            <div className="transcript-alert notice">
-              <span>{entry.lastNotice}</span>
-            </div>
-          )}
+                {(entry.streamThinking || entry.streamToolCalls.length > 0) && (
+                  <div className="spine">
+                    {entry.streamThinking && (
+                      <ThinkingStep
+                        key={`${entry.sessionId}:live-thinking`}
+                        text={entry.streamThinking}
+                        live
+                        hasProse={Boolean(entry.streamText)}
+                        startTimeMs={thinkingStartMs}
+                      />
+                    )}
+                    {entry.streamToolCalls.map((tc) => (
+                      <LiveToolStep
+                        key={tc.id}
+                        tc={tc}
+                        res={entry.streamToolResults[tc.id]}
+                      />
+                    ))}
+                  </div>
+                )}
 
-          {entry.lastError && (
-            <div className="transcript-alert error">
-              <span>{entry.lastError}</span>
-            </div>
-          )}
+                {entry.streamText && (
+                  <div className="turn-prose">
+                    <MarkdownContent text={entry.streamText} streaming />
+                  </div>
+                )}
+              </article>
+            )}
+
+            {slashResult && (
+              <SlashResultCard data={slashResult} onDismiss={onDismissSlashResult} />
+            )}
+
+            {entry.lastNotice && (
+              <div className="transcript-alert notice">
+                <span>{entry.lastNotice}</span>
+              </div>
+            )}
+
+            {entry.lastError && (
+              <div className="transcript-alert error">
+                <span>{entry.lastError}</span>
+              </div>
+            )}
+          </div>
         </div>
+
+        {showJumpToLatest && (
+          <div className="jump-to-latest-anchor">
+            <button
+              type="button"
+              className="jump-to-latest-btn"
+              onClick={handleJumpToLatest}
+              aria-label="回到底部"
+            >
+              <ArrowDown size={13} />
+              <span>回到底部</span>
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Bottom Floating Two-Tier AGY-Style Composer Dock */}
@@ -1627,6 +2759,7 @@ export const ChatView: React.FC<ChatViewProps> = React.memo(({
           <ApprovalBar
             approvals={approvals}
             questions={questions}
+            modalOpen={modalOpen}
             onDecideApproval={onDecideApproval}
             onAnswerQuestion={onAnswerQuestion}
           />
@@ -1636,6 +2769,9 @@ export const ChatView: React.FC<ChatViewProps> = React.memo(({
             project={project}
             sessionId={entry.sessionId}
             running={entry.running}
+            stopping={stopping}
+            modalOpen={modalOpen}
+            lightboxOpen={Boolean(lightboxItem)}
             mode={entry.mode}
             modelNode={entry.modelNode}
             availableModels={entry.availableModels}
@@ -1643,6 +2779,9 @@ export const ChatView: React.FC<ChatViewProps> = React.memo(({
             draftOverride={draftOverride}
             pendingAttachments={pendingAttachments}
             attachmentError={attachmentError}
+            slashCatalogVersion={slashCatalogVersion}
+            liveSlashCatalog={liveSlashCatalog}
+            onRunSlashCommand={onRunSlashCommand}
             onSend={onSend}
             onStop={onStop}
             onAddFiles={onAddFiles}
@@ -1663,4 +2802,8 @@ export const ChatView: React.FC<ChatViewProps> = React.memo(({
       )}
     </div>
   );
-});
+    }
+  )
+);
+
+ChatView.displayName = "ChatView";
