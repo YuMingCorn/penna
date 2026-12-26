@@ -162,6 +162,22 @@
         return ""
     }
 
+    function Get-FileSha256 {
+        param([Parameter(Mandatory = $true)][string]$Path)
+        $Hasher = [System.Security.Cryptography.SHA256]::Create()
+        $Stream = $null
+        try {
+            $Stream = [System.IO.File]::OpenRead($Path)
+            $HashBytes = $Hasher.ComputeHash($Stream)
+            return ([System.BitConverter]::ToString($HashBytes) -replace "-", "").ToLowerInvariant()
+        } finally {
+            if ($null -ne $Stream) {
+                $Stream.Dispose()
+            }
+            $Hasher.Dispose()
+        }
+    }
+
     function Invoke-PennaVersion {
         param([Parameter(Mandatory = $true)][string]$ExePath)
         $PrevEap = $ErrorActionPreference
@@ -329,7 +345,7 @@
                 throw ("Checksum entry for $Asset not found in SHA256SUMS.txt.`n" +
                     "Refusing to install unverified archive. Set PENNA_SKIP_CHECKSUM=1 to bypass (not recommended).")
             }
-            $ActualHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $ZipPath).Hash.ToLowerInvariant()
+            $ActualHash = Get-FileSha256 -Path $ZipPath
             if ($ActualHash -cne $ExpectedHash) {
                 throw ("SHA-256 checksum mismatch for $Asset.`n" +
                     "  Expected: $ExpectedHash`n" +
