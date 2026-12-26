@@ -74,8 +74,26 @@ _RETRY_HEADER_NAMES: tuple[str, ...] = (
     "retry-attempt",
 )
 
+_DISCOVERY_PROBE_PATHS: frozenset[str] = frozenset({
+    "/get_model_info",
+    "/api/tags",
+    "/api/v1/models",
+    "/props",
+    "/v1/models",
+    "/models",
+})
+
+_EMPTY_BODY_SHA256 = hashlib.sha256(b"").hexdigest()
+
 _DEFAULT_UPSTREAM_TIMEOUT_S = 600.0
 _STREAM_CHUNK_SIZE = 4096
+
+
+def _is_discovery_probe_404(method: str, path: str, status: int) -> bool:
+    if method.upper() != "GET" or status != 404:
+        return False
+    clean_path = urllib.parse.urlsplit(path).path.rstrip("/") or "/"
+    return clean_path in _DISCOVERY_PROBE_PATHS
 
 
 @dataclass(frozen=True)
@@ -656,7 +674,14 @@ class MeteringProxy:
         errors = sum(
             1
             for rec in items
-            if rec.error or rec.status == 0 or rec.status >= 400
+            if (
+                rec.error
+                or rec.status == 0
+                or (
+                    rec.status >= 400
+                    and not _is_discovery_probe_404(rec.method, rec.path, rec.status)
+                )
+            )
         )
         return ProxySummary(
             requests=len(items),
@@ -684,14 +709,21 @@ class MeteringProxy:
         has_retry_header: bool,
         error: str,
     ) -> ProxyCallRecord:
-        failed = bool(error) or status < 200 or status >= 300
+        failed = bool(error) or (
+            (status < 200 or status >= 300)
+            and not _is_discovery_probe_404(method, path, status)
+        )
+        can_match_body_retry = method.upper() == "POST" and body_hash != _EMPTY_BODY_SHA256
         with self._lock:
             self._seq += 1
             is_retry = has_retry_header or (
-                self._last_failed and self._last_body_hash == body_hash
+                can_match_body_retry
+                and self._last_failed
+                and self._last_body_hash == body_hash
             )
-            self._last_body_hash = body_hash
-            self._last_failed = failed
+            if can_match_body_retry:
+                self._last_body_hash = body_hash
+                self._last_failed = failed
 
             record = ProxyCallRecord(
                 seq=self._seq,

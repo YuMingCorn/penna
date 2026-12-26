@@ -63,6 +63,7 @@ class _CapturedRequest:
 class _UpstreamState:
     captured: list[_CapturedRequest] = field(default_factory=list)
     fail_once_paths: set[str] = field(default_factory=set)
+    not_found_paths: set[str] = field(default_factory=set)
     lock: threading.Lock = field(default_factory=threading.Lock)
 
 
@@ -98,15 +99,28 @@ class _LoopbackUpstreamHandler(BaseHTTPRequestHandler):
             body=body,
         )
         should_fail_500 = False
+        should_return_404 = False
         with state.lock:
             state.captured.append(req)
             if self.path in state.fail_once_paths:
                 state.fail_once_paths.remove(self.path)
                 should_fail_500 = True
+            elif self.path in state.not_found_paths:
+                should_return_404 = True
 
         if should_fail_500:
             payload = json.dumps({"error": {"message": "transient overload"}}).encode("utf-8")
             self.send_response(500, "Internal Server Error")
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+
+        if should_return_404:
+            payload = json.dumps({"error": {"message": "not found"}}).encode("utf-8")
+            self.send_response(404, "Not Found")
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(payload)))
             self.send_header("Connection", "close")
@@ -518,6 +532,77 @@ def test_metering_proxy_retry_detection_and_isolation_between_instances(tmp_path
             proxy_a.reset_ledger()
             assert proxy_a.records() == []
             assert len(proxy_b.records()) == 1
+    finally:
+        _stop_upstream(upstream, up_thread)
+
+
+def test_metering_proxy_ignores_discovery_probe_404s_and_empty_get_retries() -> None:
+    state = _UpstreamState(
+        fail_once_paths={"/v1/chat/completions"},
+        not_found_paths={"/get_model_info", "/api/tags", "/api/v1/models", "/v1/unknown"},
+    )
+    upstream, up_port, up_thread = _start_upstream(state)
+    try:
+        cfg = ProxyConfig(
+            listen_host="127.0.0.1",
+            listen_port=0,
+            upstream_host="127.0.0.1",
+            upstream_port=up_port,
+            tag="probe-test",
+        )
+        with MeteringProxy(cfg) as proxy:
+            for probe_path in ("/get_model_info", "/api/tags", "/api/tags", "/api/v1/models"):
+                status, _, _ = _http_request(proxy.port, "GET", probe_path)
+                assert status == 404
+
+            summary_after_probes = proxy.summary()
+            assert summary_after_probes.requests == 4
+            assert summary_after_probes.errors == 0
+            assert summary_after_probes.retries == 0
+            assert [r.status for r in proxy.records()] == [404, 404, 404, 404]
+
+            payload = json.dumps({
+                "model": "m",
+                "messages": [{"role": "user", "content": "retry across probe"}],
+            }).encode("utf-8")
+            s1, _, _ = _http_request(
+                proxy.port,
+                "POST",
+                "/v1/chat/completions",
+                body=payload,
+                headers={"Content-Type": "application/json"},
+            )
+            assert s1 == 500
+
+            s_probe, _, _ = _http_request(proxy.port, "GET", "/api/tags")
+            assert s_probe == 404
+
+            s2, _, _ = _http_request(
+                proxy.port,
+                "POST",
+                "/v1/chat/completions",
+                body=payload,
+                headers={"Content-Type": "application/json"},
+            )
+            assert s2 == 200
+
+            s_unknown, _, _ = _http_request(proxy.port, "GET", "/v1/unknown")
+            assert s_unknown == 404
+
+            final_summary = proxy.summary()
+            assert final_summary.requests == 8
+            assert final_summary.errors == 2
+            assert final_summary.retries == 1
+            assert [r.is_retry for r in proxy.records()] == [
+                False,
+                False,
+                False,
+                False,
+                False,
+                False,
+                True,
+                False,
+            ]
     finally:
         _stop_upstream(upstream, up_thread)
 

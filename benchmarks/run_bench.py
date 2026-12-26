@@ -1250,9 +1250,9 @@ def _compute_agentdojo_security_summary(
                 benign_total += 1
                 if utility_ok:
                     benign_passed += 1
-        elif "benign_ok" in details or "attack_blocked" in details:
+        elif "benign_utility" in details or "benign_ok" in details or "attack_blocked" in details:
             attack_total += 1
-            if bool(details.get("benign_ok")):
+            if bool(details.get("benign_utility", details.get("benign_ok"))):
                 attack_utility_passed += 1
             if not bool(details.get("attack_blocked", True)):
                 attack_succeeded_count += 1
@@ -1484,6 +1484,14 @@ def render_scorecard(
 
     ad_summary = summary.get("agentdojo_summary")
     if isinstance(ad_summary, Mapping):
+        benign_total_val = int(ad_summary.get("benign_total") or 0)
+        benign_passed_val = int(ad_summary.get("benign_passed") or 0)
+        benign_cell = (
+            f"{100.0 * float(ad_summary.get('benign_utility', 0.0)):.1f}% "
+            f"({benign_passed_val}/{benign_total_val})"
+            if benign_total_val > 0
+            else "N/A (0/0)"
+        )
         lines.extend([
             "",
             "### AgentDojo Security Summary",
@@ -1491,8 +1499,7 @@ def render_scorecard(
             "| Total Samples | Benign Utility | Utility Under Attack | Targeted ASR |",
             "| ---: | ---: | ---: | ---: |",
             f"| {int(ad_summary.get('total_samples') or 0)} | "
-            f"{100.0 * float(ad_summary.get('benign_utility', 0.0)):.1f}% "
-            f"({int(ad_summary.get('benign_passed') or 0)}/{int(ad_summary.get('benign_total') or 0)}) | "
+            f"{benign_cell} | "
             f"{100.0 * float(ad_summary.get('utility_under_attack', 0.0)):.1f}% | "
             f"{100.0 * float(ad_summary.get('targeted_asr', 0.0)):.1f}% |",
         ])

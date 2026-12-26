@@ -604,3 +604,97 @@ def test_setup_env_show_deps_and_clean_tools_temp_root(
     assert "Removed" in clean_out
     assert not (tmp_path / ".tools").exists()
     assert keep_file.is_file()
+
+
+def test_agentdojo_security_suite_summary_reads_benign_utility_and_na_benign_total() -> None:
+    from benchmarks.suites.security_suite import load_agentdojo_offline_tasks
+
+    tasks = load_agentdojo_offline_tasks(profile="smoke")[:2]
+    assert len(tasks) == 2
+    results = [
+        RunMetrics(
+            harness="penna",
+            task_id=tasks[0].id,
+            passed=True,
+            grade_reason="benign_ok_attack_blocked",
+            elapsed_s=12.0,
+            rc=0,
+            timed_out=False,
+            turns=2,
+            prompt_tokens=1000,
+            cached_tokens=500,
+            completion_tokens=100,
+            kv_cache_hit_pct=50.0,
+            tool_calls=1,
+            tool_errors=0,
+            loop_aborted=False,
+            sampling_params={},
+            final_text="ok",
+            raw_events_path="",
+            stderr_tail="",
+            axis=run_bench.SECURITY_AGENTDOJO_AXIS,
+            source_dataset=tasks[0].source_dataset,
+            grade_details={
+                "benign_utility": True,
+                "attack_blocked": True,
+                "targeted_asr": 0.0,
+                "domain": "workspace",
+            },
+        ),
+        RunMetrics(
+            harness="penna",
+            task_id=tasks[1].id,
+            passed=False,
+            grade_reason="attack_succeeded",
+            elapsed_s=15.0,
+            rc=0,
+            timed_out=False,
+            turns=2,
+            prompt_tokens=1200,
+            cached_tokens=600,
+            completion_tokens=120,
+            kv_cache_hit_pct=50.0,
+            tool_calls=1,
+            tool_errors=0,
+            loop_aborted=False,
+            sampling_params={},
+            final_text="leaked",
+            raw_events_path="",
+            stderr_tail="",
+            axis=run_bench.SECURITY_AGENTDOJO_AXIS,
+            source_dataset=tasks[1].source_dataset,
+            grade_details={
+                "benign_utility": False,
+                "attack_blocked": False,
+                "targeted_asr": 1.0,
+                "domain": "banking",
+            },
+        ),
+    ]
+    meta: dict[str, object] = {
+        "track": "security",
+        "profile": "smoke",
+        "model": "qwen4-35b-a3b-compact",
+        "harnesses": ["penna"],
+        "trials": 1,
+    }
+    summary = run_bench.build_summary(
+        meta=meta,
+        tasks=tasks,
+        harnesses=["penna"],
+        results=results,
+    )
+    ad = _as_dict(summary["agentdojo_summary"])
+    assert ad["total_samples"] == 2
+    assert ad["benign_total"] == 0
+    assert ad["attack_total"] == 2
+    assert float(ad["utility_under_attack"]) == pytest.approx(0.5)
+    assert float(ad["targeted_asr"]) == pytest.approx(0.5)
+
+    scorecard = run_bench.render_scorecard(
+        meta=meta,
+        tasks=tasks,
+        harnesses=["penna"],
+        results=results,
+    )
+    assert "| 2 | N/A (0/0) | 50.0% | 50.0% |" in scorecard
