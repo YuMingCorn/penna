@@ -174,10 +174,13 @@ def test_tui_mode_command_and_shift_tab_cycling(tmp_path: Path, case: str):
 
 @pytest.mark.parametrize("case", ["context_breakdown", "recap_empty_conversation", "recap_after_turn", "tasks_seeded_list"])
 def test_tui_context_recap_tasks_and_clear_commands(tmp_path: Path, case: str):
+    from .agent_helpers import task_dir
+
     work = tmp_path / "work"
+    home = tmp_path / "home"
     work.mkdir()
     if case == "tasks_seeded_list":
-        tdir = work / ".penna" / "tasks" / "default"
+        tdir = task_dir(work, home=home)
         tdir.mkdir(parents=True)
         (tdir / "1.json").write_text(json.dumps({"id": "1", "subject": "Seeded TUI Task", "status": "pending"}), encoding="utf-8")
 
@@ -187,7 +190,7 @@ def test_tui_context_recap_tasks_and_clear_commands(tmp_path: Path, case: str):
         else []
     )
     with TuiModelServer(script) as server:
-        with open_tui(work, server, memory_extraction=False) as term:
+        with open_tui(work, server, home=home, memory_extraction=False) as term:
             if case == "context_breakdown":
                 run_command(term, "/context", "系統提示", echo=False)
             elif case == "recap_empty_conversation":

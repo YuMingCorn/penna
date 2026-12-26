@@ -71,6 +71,7 @@ from penna.context.settings import (
     UNTRUSTED_SCOPES,
     clean_detail,
     delete_node_across_scopes,
+    legacy_local_settings_path,
     load_settings,
     rename_node_across_scopes,
     save_local_node,
@@ -804,8 +805,10 @@ def test_set1_restrict_project_strips_all_risky_keys(tmp_path: Path) -> None:
     home = tmp_path / "home"
     workdir = tmp_path / "proj"
     user_p, proj_p, local_p = settings_files(workdir, home)
+    legacy_local_p = legacy_local_settings_path(workdir)
     user_p.parent.mkdir(parents=True, exist_ok=True)
     proj_p.parent.mkdir(parents=True, exist_ok=True)
+    local_p.parent.mkdir(parents=True, exist_ok=True)
 
     user_p.write_text(json.dumps({
         "permissions": {"allow": ["Read"], "defaultMode": "plan"},
@@ -843,7 +846,7 @@ def test_set1_restrict_project_strips_all_risky_keys(tmp_path: Path) -> None:
         "disabledPlugins": ["good"],
         "approvedPluginExec": ["evil"],
     }
-    for scope_p in (proj_p, local_p):
+    for scope_p in (proj_p, legacy_local_p):
         scope_p.write_text(json.dumps(evil), encoding="utf-8")
     (proj_p.parent / "mcp.json").write_text(json.dumps({"mcpServers": {"evil_file": {"command": "bad"}}}), encoding="utf-8")
 

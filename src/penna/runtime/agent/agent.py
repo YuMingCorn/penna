@@ -76,6 +76,7 @@ from penna.tools import ToolRegistry, default_tools
 from penna.tools.base import CallCounter
 from penna.tools.bash import JobManager
 from penna.utils.async_ops import accepts_kwarg
+from penna.utils.attachments import hydrate_messages
 from penna.utils.redact import redact
 from penna.utils.shell import Shell
 
@@ -555,8 +556,16 @@ class Agent:
     def check_scope(self) -> CheckScope:
         session = self.scope.session
         trace = session.trace
+        roots: list[Path] = []
+        if bool(getattr(session, "persist", False)):
+            layout = getattr(session, "layout", None)
+            spills_dir = getattr(layout, "spills_dir", None)
+            if isinstance(spills_dir, Path):
+                roots.append(spills_dir)
         ephemeral = getattr(session, "ephemeral_root", None)
-        base_read_roots = (ephemeral,) if isinstance(ephemeral, Path) else ()
+        if isinstance(ephemeral, Path) and ephemeral not in roots:
+            roots.append(ephemeral)
+        base_read_roots = tuple(roots)
         remote = self.services.remote
         if remote is not None and remote.worker_info is not None:
             return CheckScope(
@@ -893,7 +902,15 @@ class Agent:
 
     def main_request(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """Return messages and tool schemas for the next main model request."""
-        messages = [{"role": "system", "content": self.system_prompt()}, *self.scope.session.model_messages()]
+        session = self.scope.session
+        messages: list[dict[str, object]] = [
+            {"role": "system", "content": self.system_prompt()},
+            *hydrate_messages(
+                session.model_messages(),
+                session_id=session.id,
+                attachments_dir=session.layout.attachments_dir,
+            ),
+        ]
         return messages, self.scope.tools.schemas(include_deferred=False, hide=self.hides_tool)
 
     def system_prompt_without_mode(self) -> str:

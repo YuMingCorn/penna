@@ -70,6 +70,7 @@ class ToolItem:
     content: str
     is_error: bool
     duration_s: float | None
+    output_path: str = ""
     coalesced: tuple[ToolItem, ...] = ()
     coalesced_total: int = 0
 
@@ -465,14 +466,24 @@ class SubagentTimeline:
                     sub = item.coalesced[j]
                     if sub.call_id == e.tool_call_id:
                         updated_sub = replace(
-                            sub, state=state, content=bounded, is_error=bool(e.is_error), duration_s=dur
+                            sub,
+                            state=state,
+                            content=bounded,
+                            is_error=bool(e.is_error),
+                            duration_s=dur,
+                            output_path=e.output_path,
                         )
                         subs = (*item.coalesced[:j], updated_sub, *item.coalesced[j + 1:])
                         self._items[i] = _aggregate_tool_group(item, subs)
                         return True
             elif item.call_id == e.tool_call_id:
                 self._items[i] = replace(
-                    item, state=state, content=bounded, is_error=bool(e.is_error), duration_s=dur
+                    item,
+                    state=state,
+                    content=bounded,
+                    is_error=bool(e.is_error),
+                    duration_s=dur,
+                    output_path=e.output_path,
                 )
                 return True
         return False

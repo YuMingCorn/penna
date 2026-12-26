@@ -51,10 +51,20 @@ def load_startup_env(restricted: bool) -> LoadedEnv:
     return load_env()
 
 
-def _load_bootstrap() -> type[EarlyFrameHandoff]:
-    from penna.cli.bootstrap import EarlyFrameHandoff
+def _load_bootstrap() -> tuple[type[BootstrapState], type[EarlyFrameHandoff]]:
+    from penna.cli.bootstrap import BootstrapState, EarlyFrameHandoff
 
-    return EarlyFrameHandoff
+    return BootstrapState, EarlyFrameHandoff
+
+
+def run_with_bootstrap(argv: list[str], *, imported_at: float) -> None:
+    """Start bootstrap timing, invoke CLI launch, and optionally report startup profile on exit."""
+    bootstrap_cls, _ = _load_bootstrap()
+    boot = bootstrap_cls.start(imported_at)
+    try:
+        main(argv, boot=boot)
+    finally:
+        boot.maybe_report_exit()
 
 
 def _fast_is_trusted(workdir: Path) -> bool:
@@ -254,7 +264,7 @@ def _import_asyncio_deferring_sigint() -> ModuleType:
 def main(argv: list[str], *, boot: BootstrapState) -> None:
     from penna.cli.args import default_args, parse_args, validate_cli_args
 
-    early_handoff_cls = _load_bootstrap()
+    _, early_handoff_cls = _load_bootstrap()
 
     args: argparse.Namespace | None = None
     try:
@@ -366,6 +376,17 @@ def _load_commands_list() -> list[tuple[str, str]]:
     return [(c.name, c.desc) for c in COMMANDS]
 
 
+def _run_background_temp_sweep(app_mod: ModuleType) -> None:
+    import logging
+
+    try:
+        sweep_fn = app_mod._attr("sweep_stale_temp_artifacts")
+        if callable(sweep_fn):
+            sweep_fn()
+    except OSError as exc:
+        logging.getLogger(__name__).debug("background stale temp sweep failed: %s", exc)
+
+
 # Avoid preloading penna.runtime.agent.agent concurrently with penna.cli.commands:
 # registry.py imports penna.runtime.agent.defs, which collides on _ModuleLock('penna.runtime.agent').
 _BACKGROUND_PRELOAD_MODULES = (
@@ -430,6 +451,14 @@ async def run_fullscreen(
         ]
         app = await app_task
         boot.mark("app_imported")
+        import threading
+
+        threading.Thread(
+            target=_run_background_temp_sweep,
+            args=(app,),
+            name="penna-temp-sweep",
+            daemon=True,
+        ).start()
         remote = None
         remote_instructions: list[object] = []
         if getattr(args, "ssh", None):

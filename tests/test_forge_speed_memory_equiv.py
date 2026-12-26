@@ -219,6 +219,7 @@ def test_session_load_invalid_utf8_empty_and_truncated_wal(tmp_path: Path) -> No
     assert loaded_empty.recovery.warnings == ()
 
     bad_utf8 = Session.create(tmp_path, persist=True)
+    bad_utf8.path.parent.mkdir(parents=True, exist_ok=True)
     valid_rec = json.dumps({"kind": "message", "message": {"role": "user", "content": "ok"}}).encode("utf-8")
     invalid_utf8_rec = b'{"kind": "message", "message": {"role": "assistant", "content": "hi \xff\xfe"}}'
     bad_utf8.path.write_bytes(valid_rec + b"\n" + invalid_utf8_rec + b"\n")
@@ -228,6 +229,7 @@ def test_session_load_invalid_utf8_empty_and_truncated_wal(tmp_path: Path) -> No
     assert "\ufffd" in str(loaded_utf8.messages[1]["content"])
 
     trunc = Session.create(tmp_path, persist=True)
+    trunc.path.parent.mkdir(parents=True, exist_ok=True)
     trunc.path.write_bytes(valid_rec + b"\n" + b'{"kind": "message", "partial": ')
     loaded_trunc = Session.load(tmp_path, trunc.id)
     assert loaded_trunc.messages[0]["content"] == "ok"

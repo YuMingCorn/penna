@@ -14,6 +14,16 @@ from penna import __version__
 __all__ = ["main"]
 
 
+_ACP_USAGE = (
+    "usage: penna acp [-h] [--workdir WORKDIR]\n"
+    "\n"
+    "Run Penna as an ACP JSON-RPC 2.0 stdio server.\n"
+    "\n"
+    "options:\n"
+    "  -h, --help         show this help message and exit\n"
+    "  --workdir WORKDIR  Default working directory for new/loaded ACP sessions.\n"
+)
+
 _TRACE_USAGE = (
     "用法：\n"
     "  penna trace inspect <run-dir> [--json] [--html <path>] [--no-redact]\n"
@@ -22,6 +32,13 @@ _TRACE_USAGE = (
     "  penna trace replay <run-dir> [--strict] [--export-pytest <path>] [--json] [--no-redact]\n"
     "  penna trace export <目錄> -o <out.jsonl> [--agents lead|all] [--include-errors] "
     "[--format sft|atif] [--no-redact]\n"
+)
+
+_GC_USAGE = (
+    "用法：\n"
+    "  penna gc [--dry-run] [--older-than <days>] [--traces] [--all-projects] [--yes] [--workdir <path>]\n"
+    "\n"
+    "說明：清理未使用的對話存檔（略過仍有作用中 controller lock 的對話，預設保留 traces）。\n"
 )
 
 
@@ -54,14 +71,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         _reconfigure_win32_stdio(sys.stdin, sys.stdout, sys.stderr)
         acp_args = args[1:]
         if _has_help_flag(acp_args):
-            import argparse
-
-            p = argparse.ArgumentParser(
-                prog="penna acp",
-                description="Run Penna as an ACP JSON-RPC 2.0 stdio server.",
-            )
-            p.add_argument("--workdir", help="Default working directory for new/loaded ACP sessions.")
-            p.parse_args(acp_args)
+            sys.stdout.write(_ACP_USAGE)
+            sys.stdout.flush()
             raise SystemExit(0)
         from penna.cli.acp import run_acp_cli
 
@@ -81,17 +92,21 @@ def main(argv: Sequence[str] | None = None) -> None:
         from penna.cli.trace_cli import run_trace_cli
 
         raise SystemExit(run_trace_cli(trace_args))
+    if args[:1] == ["gc"]:
+        _reconfigure_win32_stdio(sys.stdout, sys.stderr)
+        gc_args = args[1:]
+        if _has_help_flag(gc_args):
+            sys.stdout.write(_GC_USAGE)
+            sys.stdout.flush()
+            raise SystemExit(0)
+        from penna.cli.gc_cli import run_gc_cli
+
+        raise SystemExit(run_gc_cli(gc_args))
     if {"-h", "--help", "--version"} & set(args):
         _reconfigure_win32_stdio(sys.stdout, sys.stderr)
         from penna.cli.args import parse_args
 
         parse_args(args)
-    from penna.cli.bootstrap import BootstrapState
+    from penna.cli.launch import run_with_bootstrap
 
-    boot = BootstrapState.start(_IMPORTED_AT)
-    from penna.cli.launch import main as run
-
-    try:
-        run(args, boot=boot)
-    finally:
-        boot.maybe_report_exit()
+    run_with_bootstrap(args, imported_at=_IMPORTED_AT)

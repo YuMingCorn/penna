@@ -4,7 +4,7 @@
 
 一個主對話一個目錄（子 agent 的對話存檔是 <主對話id>.<名稱>.jsonl，共用主對話的目錄）：
 
-  ~/.penna/projects/<工作目錄的代號>/traces/<run-id>/   （預設；trace_dir=project 時是 <專案>/.penna/traces/<run-id>/）
+  ~/.penna/projects/<工作目錄的代號>/traces/<run-id>/   （trace_dir=project 為舊設定相容參數，統一寫入家目錄）
     manifest.json             schema、run id、對話存檔、工作目錄、harness 版本與原始碼雜湊、Python、平台
     events.jsonl              每個非增量事件一行（扁平：type、agent、seq、ts 與事件欄位），
                               另有 process_start、request、model_call、compaction_cleared、
@@ -151,29 +151,49 @@ def _flush_all_traces() -> None:
 atexit.register(_flush_all_traces)
 
 
-def spill_ephemeral_output(session: _EphemeralSession, tool_call_id: str, tool: str, text: str, agent: str = "") -> Path | None:
-    """Persist oversized tool output to a session-scoped temp dir when session.persist is False."""
+def _resolve_spill_root(session: _EphemeralSession) -> Path:
+    if bool(getattr(session, "persist", False)):
+        layout = getattr(session, "layout", None)
+        spills_dir = getattr(layout, "spills_dir", None)
+        if isinstance(spills_dir, Path):
+            session.ephemeral_root = spills_dir
+            return spills_dir
+    root = session.ephemeral_root
+    if isinstance(root, Path):
+        return root
+    sid = _SAFE.sub("_", str(session.id or "ephemeral"))[:48]
+    root = Path(tempfile.gettempdir()) / "penna-artifacts" / sid
+    session.ephemeral_root = root
+    return root
+
+
+def spill_ephemeral_output(
+    session: _EphemeralSession,
+    tool_call_id: str,
+    tool: str,
+    text: str,
+    agent: str = "",
+    *,
+    record_lookup: bool = True,
+) -> Path | None:
+    """Persist oversized or cleared tool output to bundle/spills/ (persistent) or temp dir (ephemeral)."""
     raw = text.encode("utf-8", errors="surrogatepass")
     used = int(session.ephemeral_bytes or 0)
     if used + len(raw) > MAX_SPILL_BYTES:
         return None
-    root = session.ephemeral_root
-    if not isinstance(root, Path):
-        sid = _SAFE.sub("_", str(session.id or "ephemeral"))[:48]
-        root = Path(tempfile.gettempdir()) / "penna-artifacts" / sid
-        session.ephemeral_root = root
+    root = _resolve_spill_root(session)
     seq = int(session.ephemeral_seq or 0) + 1
     session.ephemeral_seq = seq
     name = _SAFE.sub("_", tool)[:40]
     path = root / f"{seq:06d}-{name}.txt"
     try:
-        root.mkdir(parents=True, exist_ok=True)
+        root.mkdir(parents=True, exist_ok=True, mode=PRIVATE_DIR_MODE)
         path.write_bytes(raw)
     except OSError:
         return None
     session.ephemeral_bytes = used + len(raw)
-    store: dict[tuple[str, str], list[str]] = session.ephemeral_outputs
-    if tool_call_id:
+    if record_lookup and tool_call_id:
+        store: dict[tuple[str, str], list[str]] = session.ephemeral_outputs
         store.setdefault((agent, tool_call_id), []).append(str(path))
     return path
 

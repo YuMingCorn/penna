@@ -36,7 +36,11 @@ from penna.context.memory.store import (
     memory_target,
 )
 from penna.context.project import guard_root, user_home
-from penna.context.settings import add_local_allow, settings_files
+from penna.context.settings import (
+    add_local_allow,
+    legacy_local_settings_path,
+    settings_files,
+)
 from penna.permission.bash_lex import FINE_SPLIT as _FINE_SPLIT
 from penna.permission.bash_lex import Prose as _Prose
 from penna.permission.bash_lex import UnclosedQuote as _UnclosedQuote
@@ -1426,6 +1430,7 @@ class PermissionEngine:
             at.resolved(f)
             for f in (
                 *settings_files(at.workdir),
+                legacy_local_settings_path(at.workdir),
                 at.workdir / PROJECT_DIR_NAME / "mcp.json",
                 user_config_dir() / ".env",
                 user_config_dir() / TRUST_FILE_NAME,

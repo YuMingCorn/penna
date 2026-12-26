@@ -3,7 +3,9 @@ from __future__ import annotations
 import atexit
 import os
 import re
+import shutil
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -17,7 +19,38 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from penna.context.config import user_project_dir
+from penna.context.session_controller import (
+    CONTROLLER_LEASE_FILENAME,
+    ControllerAcquireResult,
+    ControllerInterface,
+    ControllerLease,
+    SessionControllerError,
+    acquire_controller,
+    controller_lease_path,
+    inspect_controller,
+    is_controller_pid_alive,
+    release_controller,
+    takeover_controller,
+    verify_controller_lease,
+)
+from penna.context.session_layout import (
+    ATTACHMENTS_DIR_NAME,
+    BUNDLE_LOCK_NAME,
+    BUNDLE_WAL_NAME,
+    DELETING_PREFIX,
+    RESERVED_PROJECT_DIRS,
+    SPILLS_DIR_NAME,
+    SUBAGENTS_DIR_NAME,
+    SessionLayout,
+    is_valid_session_id,
+    list_session_layouts,
+    resolve_session_layout,
+)
+from penna.context.session_layout import (
+    delete_session_data as _delete_session_data_impl,
+)
 from penna.trace.observability import trace_for_session
+from penna.utils.attachments import ATTACHMENT_REF_TYPE, externalize_content_blocks
 from penna.utils.events import Event
 from penna.utils.file_lock import file_lock
 from penna.utils.json_text import dumps_utf8_safe, loads_untrusted
@@ -41,7 +74,7 @@ TASK_KIND_LABEL: dict[str, OrphanKind] = {"subagent": "background subagent", "ba
 
 
 def is_subagent_session(path: Path) -> bool:
-    return "." in path.stem
+    return path.parent.name == SUBAGENTS_DIR_NAME or "." in path.stem
 
 
 def _normalize_workspace_key(workspace_key: str | None) -> str | None:
@@ -123,8 +156,8 @@ def _warn_session_io(path: Path, exc: OSError) -> None:
 
 @contextmanager
 def _session_file_lock(session_path: Path, timeout_s: float = SESSION_LOCK_SECONDS) -> Iterator[None]:
-    """Cross-process lock (`<session_id>.lock`), re-entrant within the same thread."""
-    lock_path = session_path.with_name(f"{session_path.stem}.lock")
+    """Cross-process lock (`session.lock` or legacy `<session_id>.lock`), re-entrant within the same thread."""
+    lock_path = SessionLayout.from_wal_path(session_path).lock_path
     held: dict[str, int] | None = getattr(_SESSION_LOCK_STATE, "held", None)
     if held is None:
         held = {}
@@ -155,7 +188,7 @@ def _is_session_lock_held(session_path: Path) -> bool:
     held: dict[str, int] | None = getattr(_SESSION_LOCK_STATE, "held", None)
     if not held:
         return False
-    lock_path = session_path.with_name(f"{session_path.stem}.lock")
+    lock_path = SessionLayout.from_wal_path(session_path).lock_path
     key = os.path.normcase(os.path.abspath(str(lock_path)))
     return held.get(key, 0) > 0
 
@@ -172,6 +205,57 @@ def _flush_live_sessions_for(session_path: Path, timeout: float = 5.0) -> None:
     for sess in list(_ALL_SESSIONS):
         if _norm_session_key(sess.path) == target and not _is_session_lock_held(sess.path):
             sess.flush(timeout=timeout)
+
+
+def _close_live_sessions_for_deletion(session_path: Path, timeout: float = 5.0) -> None:
+    layout = SessionLayout.from_wal_path(session_path)
+    bundle_resolved = layout.bundle_dir.resolve() if layout.is_bundle and layout.bundle_dir is not None else None
+    sessions_root_resolved = layout.sessions_root.resolve()
+    lead_sid = layout.session_id.split(".", 1)[0]
+    for sess in list(_ALL_SESSIONS):
+        try:
+            sess_resolved = sess.path.resolve()
+        except OSError:
+            continue
+        match = False
+        if bundle_resolved is not None and sess_resolved.is_relative_to(bundle_resolved):
+            match = True
+        elif (
+            sess_resolved.parent == sessions_root_resolved
+            and sess_resolved.suffix == ".jsonl"
+            and (sess_resolved.stem == lead_sid or sess_resolved.stem.startswith(f"{lead_sid}."))
+        ):
+            match = True
+        if match:
+            sess.close(timeout=timeout)
+            if sess.trace is not None:
+                sess.disable_trace()
+
+
+def _ensure_session_deletable(wal_path: Path) -> None:
+    holder = inspect_controller(wal_path)
+    if holder is not None:
+        sid = SessionLayout.from_wal_path(wal_path).session_id
+        raise SessionControllerError(
+            f"Session {sid} is actively controlled by {holder.display_label()}",
+            holder=holder,
+        )
+
+
+def delete_session_data(
+    sessions_root: Path,
+    session_id: str,
+    *,
+    with_traces: bool = False,
+) -> bool:
+    """Delete a Session Bundle or legacy flat session after flushing and closing live handles."""
+    return _delete_session_data_impl(
+        sessions_root,
+        session_id,
+        with_traces=with_traces,
+        flush_hook=_close_live_sessions_for_deletion,
+        check_deletable=_ensure_session_deletable,
+    )
 
 
 def _flush_all_sessions() -> None:
@@ -409,7 +493,7 @@ def _extract_user_text(message: dict[str, Any]) -> str:
         for item in content:
             if isinstance(item, dict) and item.get("type") == "text":
                 parts.append(str(item.get("text") or ""))
-            elif isinstance(item, dict) and item.get("type") == "image_url":
+            elif isinstance(item, dict) and item.get("type") in ("image_url", ATTACHMENT_REF_TYPE):
                 has_image = True
             elif isinstance(item, str):
                 parts.append(item)
@@ -466,16 +550,14 @@ def _unanswered(messages: list[dict[str, Any]]) -> list[tuple[str, str]]:
 
 
 def _resolve_session_path(workdir: Path | str, session_id: str, *, workspace_key: str | None = None) -> Path:
-    stem = session_id.removesuffix(".jsonl")
-    if not stem or "/" in stem or "\\" in stem or ".." in stem or "\x00" in stem or ":" in stem:
-        raise FileNotFoundError(f"無效的對話存檔編號：{session_id!r}")
-    base = sessions_dir(workdir, workspace_key=workspace_key).resolve()
-    path = (base / f"{stem}.jsonl").resolve()
-    if not path.is_relative_to(base):
-        raise FileNotFoundError(f"無效的對話存檔編號：{session_id!r}")
-    if not path.is_file():
-        raise FileNotFoundError(f"找不到對話存檔 {path}")
-    return path
+    root = sessions_dir(workdir, workspace_key=workspace_key)
+    layout = resolve_session_layout(root, session_id)
+    if layout is None:
+        stem = session_id.removesuffix(".jsonl")
+        if not is_valid_session_id(stem):
+            raise FileNotFoundError(f"無效的對話存檔編號：{session_id!r}")
+        raise FileNotFoundError(f"找不到對話存檔 {root / stem}")
+    return layout.wal_path
 
 
 def _replay_session(cls: type["Session"], path: Path, warnings: list[str]) -> "Session":
@@ -527,8 +609,13 @@ def _load_session_unlocked(
             s.append({"role": "assistant", "content": CUT_OFF_NOTE})
         s.log("request_lost")
     orphans = s._orphans()
-    for child in sorted(path.parent.glob(f"{path.stem}.*.jsonl")):
-        orphans += _scan_live_work(cls, child, warnings)
+    if s.layout.is_bundle:
+        if s.layout.subagents_dir.is_dir():
+            for child in sorted(s.layout.subagents_dir.glob("*.jsonl")):
+                orphans += _scan_live_work(cls, child, warnings)
+    else:
+        for child in sorted(path.parent.glob(f"{path.stem}.*.jsonl")):
+            orphans += _scan_live_work(cls, child, warnings)
     s._unreported = orphans
     s.recovery = Recovery(tuple(warnings), tuple(unfinished), tuple(orphans), cut_off)
     return s
@@ -545,12 +632,16 @@ class Session:
     def __init__(self, path: Path, messages: list[dict[str, Any]] | None = None, persist: bool = True,
                  workdir: Path | None = None, traces_root: Path | None = None,
                  trace_enabled: bool = False, sandbox_status: dict[str, Any] | None = None,
-                 *, workspace_key: str | None = None):
+                 *, workspace_key: str | None = None, layout: SessionLayout | None = None):
+        self.layout: SessionLayout = layout if layout is not None else SessionLayout.from_wal_path(
+            path,
+            traces_root=traces_root,
+        )
         self.path = path
-        self.id = path.stem
+        self.id = self.layout.session_id
         self.workdir = workdir
         self.workspace_key: str | None = _normalize_workspace_key(workspace_key)
-        self.traces_root = traces_root if traces_root is not None else path.parent / "traces"
+        self.traces_root = self.layout.traces_root
         self.messages: list[dict[str, Any]] = messages or []
         self.persist = persist
         self.trace_enabled: bool = bool(trace_enabled)
@@ -598,7 +689,65 @@ class Session:
         self.ephemeral_seq: int = 0
         self.ephemeral_bytes: int = 0
         self.subagent_counters: dict[str, int] = {}
+        self.controller_lease: ControllerLease | None = None
+        self.controller_read_only: bool = False
+        self.controller_holder: ControllerLease | None = None
+        self._read_only_for_controller: bool = False
         _ALL_SESSIONS.add(self)
+
+    def acquire_controller(self, interface: ControllerInterface) -> ControllerAcquireResult:
+        """Acquire or renew the Session Controller Lock for this session."""
+        res = acquire_controller(self.layout, interface)
+        if res.acquired:
+            self.controller_lease = res.lease
+            self.controller_holder = res.lease
+            self.controller_read_only = False
+            if self._read_only_for_controller:
+                self._read_only_for_controller = False
+                self.persist = True
+                self.reload_from_disk()
+        else:
+            self.controller_lease = None
+            self.controller_holder = res.holder
+            self.controller_read_only = True
+            self._read_only_for_controller = True
+            self.persist = False
+        return res
+
+    def takeover_controller(self, interface: ControllerInterface) -> ControllerLease:
+        """Explicitly take over write control, bump epoch, and reload latest WAL from disk."""
+        lease = takeover_controller(self.layout, interface)
+        self.controller_lease = lease
+        self.controller_holder = lease
+        self.controller_read_only = False
+        if self._read_only_for_controller:
+            self._read_only_for_controller = False
+            self.persist = True
+        self.reload_from_disk()
+        return lease
+
+    def verify_controller(self) -> tuple[bool, ControllerLease | None]:
+        """Verify this handle still owns the live controller lease; flip read-only if displaced."""
+        if self.controller_lease is None:
+            holder = inspect_controller(self.layout)
+            self.controller_holder = holder
+            return False, holder
+        valid, holder = verify_controller_lease(self.layout, self.controller_lease.lease_id)
+        if not valid:
+            self.controller_lease = None
+            self.controller_holder = holder
+            self.controller_read_only = True
+            self._read_only_for_controller = True
+            self.persist = False
+        return valid, holder
+
+    def release_controller(self) -> bool:
+        """Release this handle's controller lease if currently owned."""
+        lease = self.controller_lease
+        if lease is None:
+            return False
+        self.controller_lease = None
+        return release_controller(self.layout, lease.lease_id)
 
     @property
     def branch_cuts(self) -> tuple[tuple[int, int], ...]:
@@ -610,9 +759,21 @@ class Session:
                *, workspace_key: str | None = None) -> "Session":
         key = _normalize_workspace_key(workspace_key)
         sid = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
-        return cls(sessions_dir(workdir, workspace_key=key) / f"{sid}.jsonl", persist=persist, workdir=Path(workdir),
-                   traces_root=traces_root, trace_enabled=trace_enabled, sandbox_status=sandbox_status,
-                   workspace_key=key)
+        layout = SessionLayout.for_new_bundle(
+            sessions_dir(workdir, workspace_key=key),
+            sid,
+            traces_root=traces_root,
+        )
+        return cls(
+            layout.wal_path,
+            persist=persist,
+            workdir=Path(workdir),
+            traces_root=layout.traces_root,
+            trace_enabled=trace_enabled,
+            sandbox_status=sandbox_status,
+            workspace_key=key,
+            layout=layout,
+        )
 
     def reload_from_disk(self) -> None:
         """Reload persisted records from disk under the active session lock so sequential --continue turns stay ordered."""
@@ -650,8 +811,39 @@ class Session:
              *, workspace_key: str | None = None) -> "Session":
         key = _normalize_workspace_key(workspace_key)
         path = _resolve_session_path(workdir, session_id, workspace_key=key)
+        holder = inspect_controller(path)
         _flush_live_sessions_for(path)
         warnings: list[str] = []
+        if holder is not None:
+            try:
+                with _session_file_lock(path):
+                    s = _load_session_unlocked(
+                        cls,
+                        workdir,
+                        path,
+                        traces_root,
+                        warnings,
+                        read_only=True,
+                        trace_enabled=False,
+                        sandbox_status=sandbox_status,
+                        workspace_key=key,
+                    )
+            except OSError:
+                s = _load_session_unlocked(
+                    cls,
+                    workdir,
+                    path,
+                    traces_root,
+                    warnings,
+                    read_only=True,
+                    trace_enabled=False,
+                    sandbox_status=sandbox_status,
+                    workspace_key=key,
+                )
+            s.controller_holder = holder
+            s.controller_read_only = True
+            s._read_only_for_controller = True
+            return s
         try:
             with _session_file_lock(path):
                 return _load_session_unlocked(cls, workdir, path, traces_root, warnings, trace_enabled=trace_enabled,
@@ -666,15 +858,14 @@ class Session:
                trace_enabled: bool = False, sandbox_status: dict[str, Any] | None = None,
                *, workspace_key: str | None = None) -> "Session":
         key = _normalize_workspace_key(workspace_key)
+        root = sessions_dir(workdir, workspace_key=key)
         try:
-            candidates = [(p.stat().st_mtime, p) for p in sessions_dir(workdir, workspace_key=key).glob("*.jsonl")
-                          if not is_subagent_session(p)]
+            layouts = list_session_layouts(root, traces_root=traces_root)
         except OSError as exc:
             raise FileNotFoundError(f"無法讀取對話存檔目錄：{exc}") from exc
-        if not candidates:
+        if not layouts:
             raise FileNotFoundError("這個工作目錄還沒有對話存檔")
-        candidates.sort(key=lambda item: item[0])
-        return cls.load(workdir, candidates[-1][1].stem, traces_root, trace_enabled=trace_enabled,
+        return cls.load(workdir, layouts[0].session_id, traces_root, trace_enabled=trace_enabled,
                         sandbox_status=sandbox_status, workspace_key=key)
 
     def _sync_prefix_replace(self, new_messages: Sequence[object], *, force_bump: bool = False) -> None:
@@ -956,8 +1147,22 @@ class Session:
                 self._wal_cond.wait(timeout=rem)
             return True
 
+    def _cleanup_ephemeral_root(self) -> None:
+        root = self.ephemeral_root
+        if not isinstance(root, Path):
+            return
+        base = Path(tempfile.gettempdir()) / "penna-artifacts"
+        try:
+            root_resolved = root.resolve()
+            base_resolved = base.resolve()
+            if root_resolved != base_resolved and root_resolved.is_relative_to(base_resolved):
+                shutil.rmtree(root_resolved, ignore_errors=True)
+                self.ephemeral_root = None
+        except OSError:
+            return
+
     def close(self, timeout: float = 5.0) -> None:
-        """Flush queued WAL writes, wait for pending fsyncs, and stop the background writer thread."""
+        """Flush queued WAL writes, wait for pending fsyncs, stop writer thread, and clean ephemeral spills."""
         self.flush(timeout=timeout)
         if self.persist:
             self.flush_pending_disk()
@@ -970,6 +1175,13 @@ class Session:
         if t is not None and t is not threading.current_thread():
             t.join(timeout=min(1.0, max(0.0, timeout)))
         self._wait_bg_fsync(timeout=min(1.0, max(0.0, timeout)))
+        if not self.persist and self.ephemeral_root is not None:
+            self._cleanup_ephemeral_root()
+        if self.controller_lease is not None:
+            try:
+                self.release_controller()
+            except OSError as exc:
+                _warn_session_io(self.path, exc)
 
     def _enqueue_or_commit(self, rec: dict[str, object]) -> None:
         if (
@@ -1107,8 +1319,27 @@ class Session:
                 self._pending_disk.append(rec)
         self._apply(rec)
 
+    def _externalize_message(self, message: Mapping[str, object]) -> dict[str, object] | None:
+        content = message.get("content")
+        if not isinstance(content, list):
+            return None
+        try:
+            externalized = externalize_content_blocks(
+                content,
+                session_id=self.id,
+                attachments_dir=self.layout.attachments_dir,
+            )
+        except OSError as exc:
+            _warn_session_io(self.path, exc)
+            return None
+        if externalized is content:
+            return None
+        return {**message, "content": externalized}
+
     def append(self, message: dict[str, Any]) -> None:
-        self._enqueue_or_commit({"kind": "message", "message": message})
+        ext = self._externalize_message(message) if self.persist else None
+        msg: dict[str, object] = ext if ext is not None else message
+        self._enqueue_or_commit({"kind": "message", "message": msg})
 
     def append_user_note(self, text: str) -> None:
         """Append an O(1) incremental user-note WAL record, merging into a trailing plain-text user message."""
@@ -1117,7 +1348,15 @@ class Session:
         self._enqueue_or_commit({"kind": "append_user_note", "text": text})
 
     def replace(self, messages: list[dict[str, Any]], *, defer_disk: bool = False) -> None:
-        rec: dict[str, Any] = {"kind": "compact", "messages": list(messages)}
+        prepared: list[dict[str, object]]
+        if self.persist:
+            prepared = []
+            for m in messages:
+                ext = self._externalize_message(m)
+                prepared.append(ext if ext is not None else m)
+        else:
+            prepared = list(messages)
+        rec: dict[str, Any] = {"kind": "compact", "messages": prepared}
         if not defer_disk:
             self._commit(rec)
             return
@@ -1277,3 +1516,49 @@ class Session:
             elif self.persist:
                 _append_record(o.file, o.close)
         return _format_recovery_note(orphans)
+
+
+__all__ = [
+    "ATTACHMENTS_DIR_NAME",
+    "BUNDLE_LOCK_NAME",
+    "BUNDLE_WAL_NAME",
+    "CONTROLLER_LEASE_FILENAME",
+    "CRASHED",
+    "CUT_OFF_NOTE",
+    "DELETING_PREFIX",
+    "DURABLE_KINDS",
+    "INTERRUPTED",
+    "LIFECYCLE_KINDS",
+    "PROCESS_ID",
+    "RESERVED_PROJECT_DIRS",
+    "SESSION_LOCK_SECONDS",
+    "SIDE_EFFECTS_UNKNOWN",
+    "SPILLS_DIR_NAME",
+    "SUBAGENTS_DIR_NAME",
+    "TASK_KIND_LABEL",
+    "ControllerAcquireResult",
+    "ControllerInterface",
+    "ControllerLease",
+    "Orphan",
+    "OrphanKind",
+    "Recovery",
+    "Session",
+    "SessionControllerError",
+    "SessionLayout",
+    "UnfinishedTool",
+    "acquire_controller",
+    "controller_lease_path",
+    "delete_session_data",
+    "inspect_controller",
+    "is_controller_pid_alive",
+    "is_subagent_session",
+    "is_valid_session_id",
+    "list_session_layouts",
+    "release_controller",
+    "resolve_session_layout",
+    "safe_tool_arguments",
+    "session_turn_lock",
+    "sessions_dir",
+    "takeover_controller",
+    "verify_controller_lease",
+]

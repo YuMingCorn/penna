@@ -176,8 +176,8 @@ BUSINESS_CAPABILITY_INDEX: tuple[Capability, ...] = (
     ),
     Capability(
         "ACP JSON-RPC 2.0 & Offline Trace CLI",
-        "Standard Agent Client Protocol stdio server and offline inspect/cache/diff/replay/export CLI",
-        ("cli/acp.py", "cli/trace_cli.py"),
+        "Standard Agent Client Protocol stdio server, offline inspect/cache/diff/replay/export CLI, and explicit session GC CLI",
+        ("cli/acp.py", "cli/trace_cli.py", "cli/gc_cli.py"),
         ("Execution Trace",),
     ),
     Capability(
@@ -232,6 +232,9 @@ BUSINESS_CAPABILITY_INDEX: tuple[Capability, ...] = (
         "Append-only JSONL WAL + crash recovery, frozen KV-cache system prompt, layered settings.json & baseline sync",
         (
             "context/session.py",
+            "context/session_layout.py",
+            "context/session_controller.py",
+            "context/session_gc.py",
             "context/prompt.py",
             "context/config.py",
             "context/settings.py",
@@ -408,6 +411,7 @@ BUSINESS_CAPABILITY_INDEX: tuple[Capability, ...] = (
             "utils/file_lock.py",
             "utils/redact.py",
             "utils/path_safety.py",
+            "utils/project_paths.py",
             "utils/temp_files.py",
             "utils/shell.py",
             "utils/async_ops.py",

@@ -1,11 +1,39 @@
 from __future__ import annotations
 
+import ctypes
+import hashlib
 import os
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+from penna.config.primitives import penna_home
 from penna.task.store import is_valid_task_id
+from penna.utils.project_paths import user_project_dir
+
+_WIN_LONG_PATH_THRESHOLD = 180
+_WIN_WORKTREE_FALLBACK_LEN = 240
+
+
+def _win_short_path(path: Path) -> str:
+    raw = str(path)
+    if os.name != "nt" or len(raw) < _WIN_LONG_PATH_THRESHOLD:
+        return raw
+    win_dll = getattr(ctypes, "WinDLL", None)
+    if not callable(win_dll):
+        return raw
+    kernel32 = win_dll("kernel32", use_last_error=True)
+    get_short = getattr(kernel32, "GetShortPathNameW", None)
+    if not callable(get_short):
+        return raw
+    buf = ctypes.create_unicode_buffer(4096)
+    query = f"\\\\?\\{raw}" if len(raw) >= 248 and not raw.startswith("\\\\?\\") else raw
+    n = get_short(query, buf, len(buf))
+    if isinstance(n, int) and 0 < n < len(buf):
+        short = buf.value.removeprefix("\\\\?\\")
+        if short:
+            return short
+    return raw
 
 
 class WorktreeError(RuntimeError):
@@ -52,8 +80,9 @@ class WorktreeManager:
         self._toplevel_cache: Path | None = None
 
     def _git(self, *args: str, cwd: Path | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
+        run_cwd = _win_short_path(cwd or self.workdir)
         try:
-            p = subprocess.run([self.git_cmd, *args], cwd=str(cwd or self.workdir), capture_output=True,
+            p = subprocess.run([self.git_cmd, "-c", "core.longpaths=true", *args], cwd=run_cwd, capture_output=True,
                                text=True, encoding="utf-8", errors="replace", timeout=120)
         except FileNotFoundError as e:
             raise WorktreeError("找不到 git 指令；worktree 隔離需要安裝 git") from e
@@ -89,9 +118,26 @@ class WorktreeManager:
         tid = _check_task_id(task_id)
         return f"agent/task-{tid}"
 
+    @staticmethod
+    def _short_worktree_root(top: Path) -> Path:
+        digest = hashlib.sha256(str(top).encode("utf-8", errors="replace")).hexdigest()[:16]
+        return penna_home() / "worktrees" / digest
+
     def path_for(self, task_id: str) -> Path:
         tid = _check_task_id(task_id)
-        return self.workdir / ".penna" / "worktrees" / f"task-{tid}"
+        top = self.toplevel()
+        preferred = user_project_dir(top) / "worktrees" / f"task-{tid}"
+        if os.name == "nt" and len(str(preferred)) >= _WIN_WORKTREE_FALLBACK_LEN:
+            return self._short_worktree_root(top) / f"task-{tid}"
+        return preferred
+
+    def _worktree_roots(self, top: Path) -> tuple[Path, ...]:
+        roots: list[Path] = [user_project_dir(top) / "worktrees"]
+        if os.name == "nt":
+            roots.append(self._short_worktree_root(top))
+        roots.append(self.workdir / ".penna" / "worktrees")
+        roots.append(top / ".penna" / "worktrees")
+        return tuple(roots)
 
     @staticmethod
     def _key(p: Path) -> str:
@@ -126,11 +172,16 @@ class WorktreeManager:
         _registered: dict[str, tuple[Path, str]] | None = None,
         _top: Path | None = None,
     ) -> Worktree | None:
-        path = self.path_for(task_id).resolve()
+        tid = _check_task_id(task_id)
+        top = _top if _top is not None else self.toplevel()
         registered = _registered if _registered is not None else self._registered()
-        if self._key(path) not in registered:
-            return None
-        return Worktree(task_id, path, self._sub(path, _top), self.branch_for(task_id))
+        for root in self._worktree_roots(top):
+            cand = (root / f"task-{tid}").resolve()
+            entry = registered.get(self._key(cand))
+            if entry is not None:
+                reg_path, reg_branch = entry
+                return Worktree(task_id, reg_path, self._sub(reg_path, top), reg_branch or self.branch_for(task_id))
+        return None
 
     def _sub(self, wt_root: Path, top: Path | None = None) -> Path:
         resolved_top = top if top is not None else self.toplevel()
@@ -141,15 +192,6 @@ class WorktreeManager:
             rel = Path() if str(rel) == "." else rel
         return wt_root / rel
 
-    def _add_agent_dir_to_git_exclude(self) -> None:
-        common = self._git("rev-parse", "--git-common-dir").stdout.strip()
-        exclude = (self.workdir / common).resolve() / "info" / "exclude" if not Path(common).is_absolute() \
-            else Path(common) / "info" / "exclude"
-        exclude.parent.mkdir(parents=True, exist_ok=True)
-        text = exclude.read_text(encoding="utf-8") if exclude.exists() else ""
-        if not any(line.strip() in (".penna/", ".penna", "/.penna/") for line in text.splitlines()):
-            exclude.write_text(text + ("" if text.endswith("\n") or not text else "\n") + ".penna/\n", encoding="utf-8")
-
     def ensure(self, task_id: str) -> Worktree:
         self.toplevel()
         existing = self.get(task_id)
@@ -158,13 +200,12 @@ class WorktreeManager:
         path, branch = self.path_for(task_id), self.branch_for(task_id)
         if path.exists() and any(path.iterdir()):
             raise WorktreeError(f"{path} 已存在但不是這個 repo 的 worktree；請手動處理後再認領")
-        self._add_agent_dir_to_git_exclude()
         path.parent.mkdir(parents=True, exist_ok=True)
         has_branch = self._git("rev-parse", "--verify", "-q", f"refs/heads/{branch}", check=False).returncode == 0
-        if has_branch:
-            self._git("worktree", "add", str(path), branch)
-        else:
-            self._git("worktree", "add", "-b", branch, str(path), "HEAD")
+        branch_args = (branch,) if has_branch else ("-b", branch)
+        ref_args = () if has_branch else ("HEAD",)
+        target_arg = str(Path(_win_short_path(path.parent)) / path.name) if os.name == "nt" and len(str(path)) >= _WIN_LONG_PATH_THRESHOLD else str(path)
+        self._git("worktree", "add", *branch_args, target_arg, *ref_args)
         wt = self.get(task_id)
         if wt is None:
             raise WorktreeError(f"建立 worktree 後在 git worktree list 找不到 {path}")
@@ -251,6 +292,13 @@ class WorktreeManager:
             return
         self._git("branch", "-D" if force else "-d", branch, check=False)
 
+    def _git_remove_worktree(self, wt_path: Path, *, already_clean: bool) -> None:
+        target = _win_short_path(wt_path)
+        if already_clean and not (os.name == "nt" and len(str(wt_path)) >= _WIN_LONG_PATH_THRESHOLD):
+            self._git("worktree", "remove", target)
+        else:
+            self._git("worktree", "remove", "--force", target)
+
     def remove(self, task_id: str, *, force: bool = False) -> bool:
         """刪除 worktree（force=False 時保留分支且有未 commit 變更時拒絕；force=True 時強制移除並刪除分支）。"""
         wt = self.get(task_id)
@@ -260,9 +308,9 @@ class WorktreeManager:
             dirty = self.dirty_path(wt.path)
             if dirty:
                 raise WorktreeError(f"worktree 有未 commit 的變更，不刪除：{', '.join(dirty[:10])}")
-            self._git("worktree", "remove", str(wt.path))
+            self._git_remove_worktree(wt.path, already_clean=True)
         else:
-            self._git("worktree", "remove", "--force", str(wt.path))
+            self._git_remove_worktree(wt.path, already_clean=False)
             self._delete_branch_if_unused(wt.branch, force=True)
         return True
 
@@ -280,9 +328,9 @@ class WorktreeManager:
             dirty = self.dirty_path(wt_path)
             if dirty:
                 raise WorktreeError(f"worktree 有未 commit 的變更，不刪除：{', '.join(dirty[:10])}")
-            self._git("worktree", "remove", str(wt_path))
+            self._git_remove_worktree(wt_path, already_clean=True)
         else:
-            self._git("worktree", "remove", "--force", str(wt_path))
+            self._git_remove_worktree(wt_path, already_clean=False)
         target_branch = branch or reg_branch
         if target_branch:
             self._delete_branch_if_unused(target_branch, force=force)
@@ -293,9 +341,9 @@ class WorktreeManager:
             top = self.toplevel()
         except WorktreeError:
             return []
-        root = self._key(self.workdir / ".penna" / "worktrees")
+        roots = {self._key(root) for root in self._worktree_roots(top)}
         out = []
         for path, branch in self._registered().values():
-            if self._key(path.parent) == root and path.name.startswith("task-"):
+            if self._key(path.parent) in roots and path.name.startswith("task-"):
                 out.append(Worktree(path.name[5:], path, self._sub(path, top), branch))
         return out

@@ -389,30 +389,30 @@ def test_s4_worktree_caching_never_caches_failures_or_dirty_state(
             timeout=timeout if isinstance(timeout, (int, float)) else None,
         )
 
-    monkeypatch.setattr(wt_mod.subprocess, "run", counting_run)
-    count = 0
-    ok, dirty = mgr.repo_status()
-    assert ok is True
-    assert dirty == []
-    assert count == 1
+    with monkeypatch.context() as mp:
+        mp.setattr(wt_mod.subprocess, "run", counting_run)
+        count = 0
+        ok, dirty = mgr.repo_status()
+        assert ok is True
+        assert dirty == []
+        assert count == 1
 
-    (repo / "untracked.txt").write_text("dirty\n", encoding="utf-8")
-    count = 0
-    ok2, dirty2 = mgr.repo_status()
-    assert ok2 is True
-    assert "untracked.txt" in dirty2
-    assert count == 1
-    (repo / "untracked.txt").unlink()
+        (repo / "untracked.txt").write_text("dirty\n", encoding="utf-8")
+        count = 0
+        ok2, dirty2 = mgr.repo_status()
+        assert ok2 is True
+        assert "untracked.txt" in dirty2
+        assert count == 1
+        (repo / "untracked.txt").unlink()
 
-    fresh = WorktreeManager(repo)
-    count = 0
-    for _ in range(5):
-        assert fresh.is_git() is True
-        assert fresh.main_dirty() == []
-        assert len(fresh.list()) == 2
-        assert fresh.get("1") is not None
-    assert count <= 16
-    monkeypatch.undo()
+        fresh = WorktreeManager(repo)
+        count = 0
+        for _ in range(5):
+            assert fresh.is_git() is True
+            assert fresh.main_dirty() == []
+            assert len(fresh.list()) == 2
+            assert fresh.get("1") is not None
+        assert count <= 16
 
     wt1 = mgr.get("1")
     assert wt1 is not None

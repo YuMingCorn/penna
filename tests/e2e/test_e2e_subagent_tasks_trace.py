@@ -22,6 +22,7 @@ from .agent_helpers import (
     all_text,
     project_settings,
     py_command,
+    task_dir,
     read_task,
     run_script,
     seed_live_task,
@@ -587,7 +588,7 @@ def test_tasks_crud_and_persistence_across_restart(tmp_path: Path, case: str):
         assert r1.ok and "Details here" in r1.tool_results("TaskGet")[0]["content"]
         r2, _ = run_script(work, [use("TaskList", {}), say("listed")], "list after restart", "--continue", home=home)
         assert r2.ok and "Build feature" in r2.tool_results("TaskList")[0]["content"]
-        assert read_task(work, "1")["status"] == "completed"
+        assert read_task(work, "1", home=home)["status"] == "completed"
     elif case == "delete_removes_file":
         s = [
             use("TaskCreate", {"subject": "Temp task"}),
@@ -596,7 +597,7 @@ def test_tasks_crud_and_persistence_across_restart(tmp_path: Path, case: str):
             say("deleted"),
         ]
         res, _ = run_script(work, s, "create and delete", home=home)
-        assert res.ok and not (work / ".penna" / "tasks" / "default" / "1.json").exists()
+        assert res.ok and not (task_dir(work, home=home) / "1.json").exists()
     elif case == "metadata_merge_and_null_delete":
         s = [
             use("TaskCreate", {"subject": "Meta task", "metadata": {"priority": "high", "drop_me": 1}}),
@@ -605,12 +606,12 @@ def test_tasks_crud_and_persistence_across_restart(tmp_path: Path, case: str):
         ]
         res, _ = run_script(work, s, "meta", home=home)
         assert res.ok
-        meta = read_task(work, "1")["metadata"]
+        meta = read_task(work, "1", home=home)["metadata"]
         assert meta == {"priority": "high", "owner_team": "core"}
     else:
         subj = "Fix 'quote' \"dbl\" <tag> \\path/ 🚀 任務"
         res, _ = run_script(work, [use("TaskCreate", {"subject": subj}), use("TaskGet", {"taskId": "1"}), say("OK")], "emoji", home=home)
-        assert res.ok and read_task(work, "1")["subject"] == subj
+        assert res.ok and read_task(work, "1", home=home)["subject"] == subj
         assert subj in res.tool_results("TaskGet")[0]["content"]
 
 
@@ -767,7 +768,7 @@ def test_tasks_list_filtering_and_error_cases(tmp_path: Path, case: str):
 @pytest.mark.parametrize("case", ["dead_pid_released", "live_pid_preserved", "remote_host_preserved", "multiple_dead_pids_released"])
 def test_tasks_dead_pid_claim_release_on_startup_and_live_pid_preservation(tmp_path: Path, case: str):
     work = tmp_path / "work"
-    tdir = work / ".penna" / "tasks" / "default"
+    tdir = task_dir(work)
     tdir.mkdir(parents=True)
     host = socket.gethostname()
 
@@ -997,9 +998,11 @@ def test_trace_directory_structure_and_artifacts_complete(tmp_path: Path, case: 
     res, _ = run_script(work, [use("Read", {"file_path": "sample.txt"}), say("DONE")], "trace test", home=home, env=env)
     assert res.ok, res.describe()
 
-    search_root = (work / ".penna" / "traces") if case == "project_trace_dir_layout" else (home / ".penna" / "projects")
+    search_root = home / ".penna" / "projects"
     dirs = _find_trace_dirs(search_root)
     assert len(dirs) == 1, f"expected 1 trace dir under {search_root}, found {dirs}"
+    if case == "project_trace_dir_layout":
+        assert not (work / ".penna" / "traces").exists()
     tdir = dirs[0]
 
     if case in ("default_user_trace_layout", "project_trace_dir_layout"):
@@ -1041,7 +1044,7 @@ def test_trace_export_cli_single_run_and_parent_traces_dir(tmp_path: Path, case:
         script = [Turn(text="Answer", reasoning="Thinking step 1")]
         res, _ = run_script(work, script, "question 1", home=home, env=env)
         assert res.ok
-        tdir = _find_trace_dirs(work / ".penna" / "traces")[0]
+        tdir = _find_trace_dirs(home / ".penna" / "projects")[0]
         out = tmp_path / "single.jsonl"
         proc = _run_cli(["trace", "export", str(tdir), "-o", str(out)], cwd=work, home=home)
         assert proc.returncode == 0, proc.stdout + proc.stderr
@@ -1056,14 +1059,15 @@ def test_trace_export_cli_single_run_and_parent_traces_dir(tmp_path: Path, case:
         time.sleep(0.05)
         assert run_script(work, [say("R2")], "p2", home=home, env=env)[0].ok
         out = tmp_path / "all_runs.jsonl"
-        proc = _run_cli(["trace", "export", str(work / ".penna" / "traces"), "-o", str(out)], cwd=work, home=home)
+        traces_parent = _find_trace_dirs(home / ".penna" / "projects")[0].parent
+        proc = _run_cli(["trace", "export", str(traces_parent), "-o", str(out)], cwd=work, home=home)
         assert proc.returncode == 0
         rows = [json.loads(ln) for ln in out.read_text(encoding="utf-8").splitlines() if ln.strip()]
         assert len(rows) == 2
     elif case in ("export_agents_lead_excludes_subagent", "export_agents_all_includes_subagent"):
         script = [use("Agent", {"description": "sub", "prompt": "say hi"}), say("SUB-HI"), say("LEAD-HI")]
         assert run_script(work, script, "spawn", home=home, env=env)[0].ok
-        tdir = _find_trace_dirs(work / ".penna" / "traces")[0]
+        tdir = _find_trace_dirs(home / ".penna" / "projects")[0]
         out = tmp_path / "agents.jsonl"
         agents_flag = "lead" if case == "export_agents_lead_excludes_subagent" else "all"
         proc = _run_cli(["trace", "export", str(tdir), "-o", str(out), "--agents", agents_flag], cwd=work, home=home)
@@ -1079,7 +1083,7 @@ def test_trace_export_cli_single_run_and_parent_traces_dir(tmp_path: Path, case:
         script = [fail(500, "transient"), say("RECOVERED")]
         res, _ = run_script(work, script, "retry test", home=home, env=env)
         assert res.ok
-        tdir = _find_trace_dirs(work / ".penna" / "traces")[0]
+        tdir = _find_trace_dirs(home / ".penna" / "projects")[0]
         out_default = tmp_path / "default.jsonl"
         out_err = tmp_path / "with_err.jsonl"
         assert _run_cli(["trace", "export", str(tdir), "-o", str(out_default)], cwd=work, home=home).returncode == 0
@@ -1096,7 +1100,7 @@ def test_trace_export_corrupted_tail_and_unicode_resilience(tmp_path: Path, case
 
     if case == "corrupted_tail_skipped":
         assert run_script(work, [say("CLEAN")], "hello", home=home, env=env)[0].ok
-        tdir = _find_trace_dirs(work / ".penna" / "traces")[0]
+        tdir = _find_trace_dirs(home / ".penna" / "projects")[0]
         with (tdir / "events.jsonl").open("a", encoding="utf-8") as f:
             f.write('{"type": "model_call", "broken\n')
         out = tmp_path / "out.jsonl"
@@ -1106,7 +1110,7 @@ def test_trace_export_corrupted_tail_and_unicode_resilience(tmp_path: Path, case
     elif case == "emoji_unicode_roundtrip":
         prompt = "測試 '單引號' \"雙引號\" <tag> \\path/ 🎯"
         assert run_script(work, [say("回覆 🎯")], prompt, home=home, env=env)[0].ok
-        tdir = _find_trace_dirs(work / ".penna" / "traces")[0]
+        tdir = _find_trace_dirs(home / ".penna" / "projects")[0]
         out = tmp_path / "unicode.jsonl"
         assert _run_cli(["trace", "export", str(tdir), "-o", str(out)], cwd=work, home=home).returncode == 0
         row = json.loads(out.read_text(encoding="utf-8").splitlines()[0])
@@ -1115,14 +1119,14 @@ def test_trace_export_corrupted_tail_and_unicode_resilience(tmp_path: Path, case
         assert row["messages"][-1]["content"] == "回覆 🎯"
     elif case == "nested_output_parent_created":
         assert run_script(work, [say("OK")], "hi", home=home, env=env)[0].ok
-        tdir = _find_trace_dirs(work / ".penna" / "traces")[0]
+        tdir = _find_trace_dirs(home / ".penna" / "projects")[0]
         out = tmp_path / "deep" / "nested" / "dir" / "export.jsonl"
         assert _run_cli(["trace", "export", str(tdir), "-o", str(out)], cwd=work, home=home).returncode == 0
         assert out.is_file()
     else:
         script = [use("Read", {"file_path": "u.txt"}), say("READ-IT")]
         assert run_script(work, script, "read u.txt", home=home, env=env)[0].ok
-        tdir = _find_trace_dirs(work / ".penna" / "traces")[0]
+        tdir = _find_trace_dirs(home / ".penna" / "projects")[0]
         out = tmp_path / "chain.jsonl"
         assert _run_cli(["trace", "export", str(tdir), "-o", str(out)], cwd=work, home=home).returncode == 0
         rows = [json.loads(ln) for ln in out.read_text(encoding="utf-8").splitlines() if ln.strip()]
@@ -1158,7 +1162,7 @@ def test_trace_events_record_skills_hooks_tasks_and_checkpoints(tmp_path: Path, 
     else:
         assert run_script(work, [say("OK")], "check manifest and shas", home=home, env=env)[0].ok
 
-    tdir = _find_trace_dirs(work / ".penna" / "traces")[0]
+    tdir = _find_trace_dirs(home / ".penna" / "projects")[0]
     rows = [json.loads(ln) for ln in (tdir / "events.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
     types = [r.get("type") for r in rows]
 

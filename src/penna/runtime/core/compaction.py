@@ -72,7 +72,7 @@ from penna.model.pool import NoModelConfiguredError
 from penna.model.structured import OutputSchema, call_stream
 from penna.runtime.core.executor import workdir_relative_path as _workdir_relative_path
 from penna.runtime.core.hook_origin import HookOrigin
-from penna.trace.recorder import traced
+from penna.trace.recorder import spill_ephemeral_output, traced
 from penna.utils import events as ev
 from penna.utils.attachments import extract_text_from_content
 from penna.utils.redact import MIN_LITERAL_SECRET_CHARS, redact
@@ -230,10 +230,31 @@ def _output_path_for(agent: Agent) -> Callable[..., str] | None:
             entries = list(ephemeral.get((name, call_id), ()))
         if not entries:
             return ""
-        full = entries[occurrence] if 0 <= occurrence < len(entries) else entries[-1]
+        if occurrence >= 0:
+            full = entries[occurrence] if occurrence < len(entries) else ""
+        else:
+            full = entries[-1]
         return _workdir_relative_path(Path(full), workdir) if full else ""
 
     return OccurrencePathResolver(path_for)
+
+
+def _lazy_spill_for(agent: Agent) -> Callable[[str, str, str], str]:
+    session = agent.scope.session
+    agent_name = agent.scope.name
+
+    def spill(call_id: str, tool_name: str, text: str) -> str:
+        spilled = spill_ephemeral_output(
+            session,
+            call_id,
+            tool_name,
+            text,
+            agent=agent_name,
+            record_lookup=False,
+        )
+        return spilled.as_posix() if spilled is not None else ""
+
+    return spill
 
 
 _SAFE_SPILL_SID = re.compile(r"[^A-Za-z0-9_.-]+")
@@ -241,9 +262,13 @@ _SAFE_SPILL_SID = re.compile(r"[^A-Za-z0-9_.-]+")
 
 def _input_spill_dir(agent: Agent) -> Path | None:
     session = agent.scope.session
-    trace = getattr(session, "trace", None)
-    if trace is not None and getattr(trace, "root", None):
-        return Path(trace.root) / "tool_inputs"
+    if bool(getattr(session, "persist", False)):
+        layout = getattr(session, "layout", None)
+        spills_dir = getattr(layout, "spills_dir", None)
+        if isinstance(spills_dir, Path):
+            if session.ephemeral_root is None:
+                session.ephemeral_root = spills_dir
+            return spills_dir / "tool_inputs"
     root = session.ephemeral_root
     if not isinstance(root, Path):
         sid = _SAFE_SPILL_SID.sub("_", str(session.id or "ephemeral"))[:48]
@@ -864,6 +889,7 @@ class ToolOutputClearer:
             spill_dir=_input_spill_dir(agent),
             workdir=agent.scope.workdir,
             session_path=_session_path_str(agent),
+            lazy_spill=_lazy_spill_for(agent),
         )
         if not cleared:   # 沒有可清的舊輸出：若已高於 75% 水位則直接升級摘要，否則不動作
             if window > 0 and before >= high_watermark:
@@ -1228,8 +1254,16 @@ class LLMSummarizer:
         session_path = _session_path_str(agent)
         overflow = reason == "overflow"
         # protect=()：Skill、AskUser 的舊結果在摘要的輸入裡也清成佔位字（原文另外帶進標頭，摘要不必再讀一遍）
-        clear_old_tool_outputs(msgs, 0 if overflow else cfg.keep_tool_results, _output_path_for(agent),
-                               protect=(), spill_dir=spill_dir, workdir=agent.scope.workdir, session_path=session_path)
+        clear_old_tool_outputs(
+            msgs,
+            0 if overflow else cfg.keep_tool_results,
+            _output_path_for(agent),
+            protect=(),
+            spill_dir=spill_dir,
+            workdir=agent.scope.workdir,
+            session_path=session_path,
+            lazy_spill=_lazy_spill_for(agent),
+        )
         try:
             dispatched = await _dispatch_summary(agent, deferrable=False, background=False)
             if dispatched is None:

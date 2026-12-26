@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -11,8 +10,8 @@ from pathlib import Path
 from typing import Literal
 
 from penna.config.defaults import float_constant
-from penna.config.primitives import penna_home, project_dir
 from penna.tools.base import Tool, ToolContext, ToolOutput, obj
+from penna.utils.project_paths import user_project_dir
 from penna.utils.temp_files import write_atomic
 
 PlanExitAction = Literal["approve_restore", "approve_accept_edits", "reject"]
@@ -68,19 +67,13 @@ def plan_file_path(
 ) -> Path:
     """Return the local markdown file path for persisting an approved session plan.
 
-    Local workspaces store plans under ``<workdir>/.penna/plans/<session>.md``.
-    Remote Targets always store plans locally under ``~/.penna/plans/<remote-key>-<session>.md``
-    so remote SSH edge devices are never mutated for plan storage.
+    Both local and remote workspaces store plans under
+    ``~/.penna/projects/<project_key>/plans/<session>.md`` so neither local
+    repositories nor remote SSH hosts are mutated for plan storage.
     """
     safe_session = _safe_segment(session_id, fallback="session", max_len=96)
-    if not is_remote:
-        return project_dir(workdir) / "plans" / f"{safe_session}.md"
-    raw_remote = remote_uri.strip()
-    digest_input = raw_remote or str(workdir)
-    digest = hashlib.sha256(digest_input.encode("utf-8")).hexdigest()[:12]
-    stripped = raw_remote.removeprefix("ssh://")
-    slug = _safe_segment(stripped, fallback="remote", max_len=32)
-    return penna_home() / "plans" / f"{slug}-{digest}-{safe_session}.md"
+    target_key: Path | str = remote_uri.strip() if is_remote and remote_uri.strip() else workdir
+    return user_project_dir(target_key) / "plans" / f"{safe_session}.md"
 
 
 def write_plan_file(path: Path, plan: str, *, title: str = "") -> Path:

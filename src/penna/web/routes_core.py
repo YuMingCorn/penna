@@ -19,6 +19,7 @@ from starlette.routing import Route
 
 from penna import __version__
 from penna.config.primitives import user_config_dir
+from penna.context.session_controller import ControllerLease, SessionControllerError
 from penna.utils.attachments import (
     MAX_ATTACHMENT_FILE_BYTES,
     SNIFF_BYTES,
@@ -368,17 +369,42 @@ async def get_session(request: Request) -> JSONResponse:
     return JSONResponse(payload)
 
 
+def _controller_conflict_response(exc: SessionControllerError) -> JSONResponse:
+    holder: ControllerLease | None = exc.holder
+    controller_payload: dict[str, object] | None = (
+        {
+            "interface": holder.interface,
+            "pid": holder.pid,
+            "leaseId": holder.lease_id,
+            "acquiredAt": holder.acquired_at,
+            "epoch": holder.epoch,
+            "hostname": holder.hostname,
+            "label": holder.display_label(),
+        }
+        if holder is not None
+        else None
+    )
+    return JSONResponse(
+        {"error": str(exc), "readOnly": True, "controller": controller_payload},
+        status_code=409,
+    )
+
+
 async def delete_session(request: Request) -> JSONResponse:
     mgr = _get_manager(request)
     pid = str(request.path_params["project_id"])
     sid = str(request.path_params["session_id"])
+    raw_wt = request.query_params.get("with_traces", "").strip().lower()
+    with_traces = raw_wt in ("1", "true", "yes")
     try:
-        deleted = await mgr.delete_session(pid, sid)
+        deleted = await mgr.delete_session(pid, sid, with_traces=with_traces)
+    except SessionControllerError as exc:
+        return _controller_conflict_response(exc)
     except KeyError as exc:
         return JSONResponse({"error": str(exc)}, status_code=404)
     if not deleted:
         return JSONResponse({"error": "Session not found."}, status_code=404)
-    return JSONResponse({"ok": True, "sessionId": sid})
+    return JSONResponse({"ok": True, "sessionId": sid, "withTraces": with_traces})
 
 
 async def patch_session(request: Request) -> JSONResponse:
@@ -390,10 +416,50 @@ async def patch_session(request: Request) -> JSONResponse:
         mode = str(body["mode"]) if isinstance(body.get("mode"), str) else None
         model_node = str(body["modelNode"]) if isinstance(body.get("modelNode"), str) else None
         payload = mgr.update_session_settings(pid, sid, mode=mode, model_node=model_node)
+    except SessionControllerError as exc:
+        return _controller_conflict_response(exc)
     except KeyError as exc:
         return JSONResponse({"error": str(exc)}, status_code=404)
     except ValueError as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)
+    return JSONResponse(payload)
+
+
+async def takeover_session(request: Request) -> JSONResponse:
+    mgr = _get_manager(request)
+    pid = str(request.path_params["project_id"])
+    sid = str(request.path_params["session_id"])
+    try:
+        payload = mgr.takeover_session(pid, sid)
+    except (KeyError, FileNotFoundError) as exc:
+        return JSONResponse({"error": str(exc)}, status_code=404)
+    except RuntimeError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=409)
+    return JSONResponse(payload)
+
+
+async def takeover_session_by_id(request: Request) -> JSONResponse:
+    mgr = _get_manager(request)
+    sid = str(request.path_params["session_id"])
+    raw_pid = request.query_params.get("projectId", "").strip()
+    if not raw_pid:
+        raw_bytes = await request.body()
+        if raw_bytes.strip():
+            try:
+                body = json.loads(raw_bytes)
+            except (ValueError, json.JSONDecodeError) as exc:
+                return JSONResponse({"error": f"Invalid JSON request body: {exc}"}, status_code=400)
+            if isinstance(body, dict) and isinstance(body.get("projectId"), str):
+                raw_pid = body["projectId"].strip()
+    pid = raw_pid or mgr.find_project_for_session(sid) or ""
+    if not pid:
+        return JSONResponse({"error": f"Session not found: {sid}"}, status_code=404)
+    try:
+        payload = mgr.takeover_session(pid, sid)
+    except (KeyError, FileNotFoundError) as exc:
+        return JSONResponse({"error": str(exc)}, status_code=404)
+    except RuntimeError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=409)
     return JSONResponse(payload)
 
 
@@ -501,6 +567,8 @@ async def send_message(request: Request) -> JSONResponse:
             attachment_ids=attachment_ids,
             workspace_paths=workspace_paths,
         )
+    except SessionControllerError as exc:
+        return _controller_conflict_response(exc)
     except AttachmentError as exc:
         return JSONResponse({"error": str(exc)}, status_code=_attachment_error_status(exc))
     except PermissionError as exc:
@@ -623,6 +691,8 @@ def core_routes() -> list[Route]:
         Route("/api/projects/{project_id}/sessions/{session_id}/attachments", upload_attachment, methods=["POST"]),
         Route("/api/projects/{project_id}/sessions/{session_id}/attachments/{attachment_id}", get_attachment, methods=["GET"]),
         Route("/api/projects/{project_id}/sessions/{session_id}/messages", send_message, methods=["POST"]),
+        Route("/api/projects/{project_id}/sessions/{session_id}/takeover", takeover_session, methods=["POST"]),
+        Route("/api/sessions/{session_id}/takeover", takeover_session_by_id, methods=["POST"]),
         Route("/api/projects/{project_id}/sessions/{session_id}/stop", stop_session, methods=["POST"]),
         Route("/api/approvals", list_approvals, methods=["GET"]),
         Route("/api/approvals/{request_id}/decide", decide_approval, methods=["POST"]),

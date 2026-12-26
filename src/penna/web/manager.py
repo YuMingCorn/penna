@@ -7,6 +7,7 @@ import contextlib
 import hashlib
 import html
 import json
+import logging
 import re
 import time
 import uuid
@@ -34,7 +35,17 @@ from penna.context.config import (
 )
 from penna.context.memory.store import resolve_stores
 from penna.context.project import ProjectContext
-from penna.context.session import Session, sessions_dir
+from penna.context.session import (
+    ControllerLease,
+    Session,
+    SessionControllerError,
+    delete_session_data,
+    inspect_controller,
+    session_turn_lock,
+    sessions_dir,
+)
+from penna.context.session_gc import sweep_stale_temp_artifacts
+from penna.context.session_layout import SessionLayout, resolve_session_layout
 from penna.context.settings import Settings, load_settings, local_settings_path
 from penna.model.client import ModelHTTPError
 from penna.model.pool import ModelPool, NoModelConfiguredError, default_node_config
@@ -82,8 +93,10 @@ from penna.tools.bash import JobManager
 from penna.tools.plan_mode import PlanExitDecision, PlanExitRequest
 from penna.utils import events as ev
 from penna.utils.attachments import (
+    ATTACHMENT_REF_TYPE,
     MAX_ATTACHMENTS_PER_MESSAGE,
     AttachmentError,
+    AttachmentRef,
     ImageAttachment,
     SessionAttachmentStore,
     StoredAttachment,
@@ -113,6 +126,15 @@ __all__ = [
 
 MAX_LIVE_PAYLOAD_CHARS = 48_000
 IDLE_EVICT_SECONDS = 30 * 60.0
+TEMP_SWEEP_INTERVAL_SECONDS = 24 * 60 * 60.0
+logger = logging.getLogger(__name__)
+
+
+def _sweep_stale_temp_best_effort() -> None:
+    try:
+        sweep_stale_temp_artifacts()
+    except OSError as exc:
+        logger.debug("background stale temp sweep failed: %s", exc)
 _SUPPORTED_MODES: frozenset[str] = frozenset({"default", "acceptEdits", "auto", "plan"})
 RASTER_IMAGE_MEDIA_TYPES: frozenset[str] = frozenset(
     {"image/png", "image/jpeg", "image/webp", "image/gif", "image/bmp"}
@@ -314,12 +336,46 @@ def _serialize_tool_calls(raw: object) -> list[dict[str, object]]:
     return out
 
 
+def _serialize_attachment_ref(
+    ref: AttachmentRef,
+    *,
+    project_id: str,
+    session_id: str,
+    attachment_store: SessionAttachmentStore | None = None,
+    fallback_attachment_store: SessionAttachmentStore | None = None,
+) -> dict[str, object]:
+    payload: dict[str, object] = {
+        "id": ref.att_id,
+        "kind": "image" if ref.media_type.startswith("image/") else "file",
+        "name": ref.filename or ref.att_id,
+        "mediaType": ref.media_type,
+        "byteSize": ref.size_bytes,
+    }
+    if ref.width is not None:
+        payload["width"] = ref.width
+    if ref.height is not None:
+        payload["height"] = ref.height
+    present = False
+    if session_id:
+        if attachment_store is not None and attachment_store.has_blob(session_id, ref.att_id):
+            present = True
+        elif fallback_attachment_store is not None and fallback_attachment_store.has_blob(session_id, ref.att_id):
+            present = True
+    if present and project_id and session_id:
+        payload["url"] = attachment_url(project_id, session_id, ref.att_id)
+    elif not present and (attachment_store is not None or fallback_attachment_store is not None):
+        payload["missing"] = True
+        payload["notice"] = ref.missing_notice()
+    return payload
+
+
 def _project_user_content_and_store_images(
     session_id: str,
     content: object,
     *,
     project_id: str = "",
     attachment_store: SessionAttachmentStore | None = None,
+    fallback_attachment_store: SessionAttachmentStore | None = None,
 ) -> tuple[str, list[dict[str, object]]]:
     attachments: list[dict[str, object]] = []
     has_image = False
@@ -337,6 +393,19 @@ def _project_user_content_and_store_images(
                 raw = item.get("text")
                 if isinstance(raw, str):
                     text_parts.append(raw)
+            elif item_type == ATTACHMENT_REF_TYPE:
+                ref = AttachmentRef.from_block(item)
+                if ref is not None:
+                    has_image = has_image or ref.media_type.startswith("image/")
+                    attachments.append(
+                        _serialize_attachment_ref(
+                            ref,
+                            project_id=project_id,
+                            session_id=session_id,
+                            attachment_store=attachment_store,
+                            fallback_attachment_store=fallback_attachment_store,
+                        )
+                    )
             elif item_type == "image_url":
                 has_image = True
                 image_idx += 1
@@ -401,6 +470,7 @@ def project_messages_for_web(
     *,
     project_id: str = "",
     attachment_store: SessionAttachmentStore | None = None,
+    fallback_attachment_store: SessionAttachmentStore | None = None,
 ) -> list[dict[str, object]]:
     """Project Session WAL messages into stable Web UI records with slotId and bounded payloads."""
     projected: list[dict[str, object]] = []
@@ -415,6 +485,7 @@ def project_messages_for_web(
                 msg.get("content"),
                 project_id=project_id,
                 attachment_store=attachment_store,
+                fallback_attachment_store=fallback_attachment_store,
             )
         else:
             raw_text = _extract_text_content(msg.get("content"))
@@ -577,6 +648,27 @@ def _match_checkpoint_for_turn(
     return None
 
 
+def _serialize_controller(lease: ControllerLease | None) -> dict[str, object] | None:
+    if lease is None:
+        return None
+    return {
+        "interface": lease.interface,
+        "pid": lease.pid,
+        "leaseId": lease.lease_id,
+        "acquiredAt": lease.acquired_at,
+        "epoch": lease.epoch,
+        "hostname": lease.hostname,
+        "label": lease.display_label(),
+    }
+
+
+def _sync_controller_state(managed: ManagedSession) -> None:
+    session = managed.agent.scope.session
+    managed.controller_lease = session.controller_lease
+    managed.read_only = session.controller_read_only
+    managed.controller_holder = session.controller_holder
+
+
 @dataclass
 class ManagedSession:
     """In-memory runtime controller for a single Web session (never stored globally)."""
@@ -595,6 +687,9 @@ class ManagedSession:
     optimistic_indices: dict[int, str] = field(default_factory=dict)
     seen_optimistic_ids: set[str] = field(default_factory=set)
     tool_started_at: dict[str, float] = field(default_factory=dict)
+    controller_lease: ControllerLease | None = None
+    read_only: bool = False
+    controller_holder: ControllerLease | None = None
     _remove_registry_listener: Callable[[], None] | None = field(default=None, repr=False)
 
     def touch(self) -> None:
@@ -633,6 +728,8 @@ class SessionManager:
         self._shared_pool: ModelPool | None = model_pool_override
         self._pool_lock = asyncio.Lock()
         self._evict_task: asyncio.Task[None] | None = None
+        self._sweep_task: asyncio.Task[None] | None = None
+        self._last_sweep_at: float = 0.0
 
     def _trust_store(self) -> TrustStore:
         if self._config_dir is not None:
@@ -742,11 +839,19 @@ class SessionManager:
         return payload
 
     def start_background_tasks(self) -> None:
+        if self._sweep_task is None:
+            self._last_sweep_at = time.time()
+            self._sweep_task = asyncio.create_task(asyncio.to_thread(_sweep_stale_temp_best_effort))
         if self._evict_task is None:
             self._evict_task = asyncio.create_task(self._idle_eviction_loop())
 
     async def aclose(self) -> None:
         """Stop all active runs, close agents, and tear down background tasks cleanly."""
+        if self._sweep_task is not None:
+            self._sweep_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._sweep_task
+            self._sweep_task = None
         if self._evict_task is not None:
             self._evict_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -759,6 +864,9 @@ class SessionManager:
         while True:
             await asyncio.sleep(120.0)
             now = time.time()
+            if now - self._last_sweep_at >= TEMP_SWEEP_INTERVAL_SECONDS:
+                self._last_sweep_at = now
+                await asyncio.to_thread(_sweep_stale_temp_best_effort)
             for key, managed in list(self._sessions.items()):
                 if managed.running:
                     continue
@@ -780,6 +888,10 @@ class SessionManager:
                 managed._remove_registry_listener()
         with contextlib.suppress(OSError, RuntimeError):
             managed.agent.scope.session.flush_pending_disk()
+        with contextlib.suppress(OSError, RuntimeError):
+            if managed.controller_lease is not None:
+                managed.agent.scope.session.release_controller()
+        managed.controller_lease = None
 
     def _load_workspace_env_and_settings(self, workdir: Path) -> tuple[Config, Settings, ChildEnv, frozenset[str]]:
         restricted = self.is_workspace_restricted(workdir)
@@ -1011,6 +1123,16 @@ class SessionManager:
             cfg=cfg,
             model_node=model_node,
         )
+        if session.persist or session.controller_read_only:
+            res = session.acquire_controller("web")
+            if res.acquired:
+                managed.controller_lease = res.lease
+                managed.read_only = False
+                managed.controller_holder = res.lease
+            else:
+                managed.controller_lease = None
+                managed.read_only = True
+                managed.controller_holder = res.holder
         self._wire_session_callbacks(managed)
         self._sessions[(project_id, sid)] = managed
         return managed
@@ -1101,17 +1223,106 @@ class SessionManager:
             return existing
         return self._build_managed_session(project_id, session_id)
 
-    async def delete_session(self, project_id: str, session_id: str) -> bool:
+    def _ensure_controller_writable(self, managed: ManagedSession) -> None:
+        session = managed.agent.scope.session
+        if not session.persist and not session.controller_read_only:
+            return
+        if managed.read_only or session.controller_read_only or managed.controller_lease is None:
+            holder = inspect_controller(session.path)
+            session.controller_holder = holder
+            _sync_controller_state(managed)
+            label = holder.display_label() if holder is not None else "another process"
+            raise SessionControllerError(
+                f"Session {managed.session_id} is read-only (controlled by {label}). Take over control to write.",
+                holder=holder,
+            )
+        valid, holder = session.verify_controller()
+        if not valid:
+            _sync_controller_state(managed)
+            self.hub.broadcast(
+                "controller_changed",
+                {
+                    "projectId": managed.project_id,
+                    "sessionId": managed.session_id,
+                    "readOnly": True,
+                    "controller": _serialize_controller(holder),
+                    "serverTime": time.time(),
+                },
+                droppable=False,
+            )
+            label = holder.display_label() if holder is not None else "another controller"
+            raise SessionControllerError(
+                f"Session {managed.session_id} control was taken over by {label}. Refresh or take over control to write.",
+                holder=holder,
+            )
+
+    def takeover_session(self, project_id: str, session_id: str) -> dict[str, object]:
+        """Explicitly take over write control of a session, reload its WAL, and broadcast ownership change."""
+        managed = self.get_or_load_session(project_id, session_id)
+        if managed.running:
+            raise RuntimeError("Session is already generating; stop it first before taking over.")
+        session = managed.agent.scope.session
+        lease = session.takeover_controller("web")
+        _sync_controller_state(managed)
+        managed.touch()
+        messages = project_messages_for_web(
+            session_id,
+            session.messages,
+            managed.optimistic_indices,
+            project_id=project_id,
+            attachment_store=self._store_for_layout(session.layout),
+            fallback_attachment_store=self.attachments,
+        )
+        ctrl_payload = _serialize_controller(lease)
+        self.hub.broadcast(
+            "controller_changed",
+            {
+                "projectId": project_id,
+                "sessionId": session_id,
+                "readOnly": False,
+                "controller": ctrl_payload,
+                "serverTime": time.time(),
+            },
+            droppable=False,
+        )
+        return {
+            "projectId": project_id,
+            "sessionId": session_id,
+            "readOnly": False,
+            "controller": ctrl_payload,
+            "messages": messages,
+            "serverTime": time.time(),
+        }
+
+    def find_project_for_session(self, session_id: str) -> str | None:
+        """Locate the registered project ID owning ``session_id`` (in-memory or on disk)."""
+        for (pid, sid) in self._sessions:
+            if sid == session_id:
+                return pid
+        for entry in self.registry.list_projects():
+            if resolve_session_layout(sessions_dir(Path(entry.path)), session_id) is not None:
+                return entry.id
+        return None
+
+    async def delete_session(self, project_id: str, session_id: str, *, with_traces: bool = False) -> bool:
         key = (project_id, session_id)
         managed = self._sessions.get(key)
         if managed is not None:
+            if managed.read_only:
+                holder = inspect_controller(managed.agent.scope.session.path)
+                if holder is not None:
+                    raise SessionControllerError(
+                        f"Session {session_id} is actively controlled by {holder.display_label()}",
+                        holder=holder,
+                    )
             await self._teardown_session(key, managed)
         project = self._require_project(project_id)
-        target = sessions_dir(Path(project.path)) / f"{session_id}.jsonl"
-        existed = managed is not None
-        if target.is_file():
-            target.unlink()
-            existed = True
+        deleted = delete_session_data(
+            sessions_dir(Path(project.path)),
+            session_id,
+            with_traces=with_traces,
+        )
+        existed = managed is not None or deleted
         if existed:
             self.hub.broadcast(
                 "session_deleted",
@@ -1119,6 +1330,18 @@ class SessionManager:
                 droppable=False,
             )
         return existed
+
+    def _layout_for_session(self, project_id: str, session_id: str) -> SessionLayout | None:
+        existing = self._sessions.get((project_id, session_id))
+        if existing is not None:
+            return existing.agent.scope.session.layout
+        project = self._require_project(project_id)
+        return resolve_session_layout(sessions_dir(Path(project.path)), session_id)
+
+    def _store_for_layout(self, layout: SessionLayout | None) -> SessionAttachmentStore:
+        if layout is not None and layout.is_bundle:
+            return SessionAttachmentStore.for_directory(layout.attachments_dir)
+        return self.attachments
 
     def upload_attachment(
         self,
@@ -1130,8 +1353,9 @@ class SessionManager:
         media_type: str = "",
     ) -> dict[str, object]:
         """Validate and persist a session-scoped uploaded attachment, returning lightweight WebAttachment metadata."""
-        self.get_or_load_session(project_id, session_id)
-        record = self.attachments.save_bytes(session_id, data, name=name, media_type=media_type)
+        managed = self.get_or_load_session(project_id, session_id)
+        store = self._store_for_layout(managed.agent.scope.session.layout)
+        record = store.save_bytes(session_id, data, name=name, media_type=media_type)
         return _serialize_stored_attachment(record, project_id=project_id, session_id=session_id)
 
     def read_attachment(
@@ -1140,13 +1364,39 @@ class SessionManager:
         session_id: str,
         attachment_id: str,
     ) -> tuple[StoredAttachment, bytes]:
-        """Load persisted metadata and raw bytes for a session attachment."""
-        self._require_project(project_id)
+        """Load persisted metadata and raw bytes for a session attachment (bundle first, legacy fallback)."""
+        layout = self._layout_for_session(project_id, session_id)
+        store = self._store_for_layout(layout)
+        if store is not self.attachments:
+            try:
+                return store.load_bytes(session_id, attachment_id)
+            except AttachmentError as exc:
+                if exc.code != "not_found":
+                    raise
         return self.attachments.load_bytes(session_id, attachment_id)
 
     def session_detail_payload(self, project_id: str, session_id: str) -> dict[str, object]:
         managed = self.get_or_load_session(project_id, session_id)
         session = managed.agent.scope.session
+        if managed.read_only or session.controller_read_only:
+            holder = inspect_controller(session.path)
+            session.controller_holder = holder
+            _sync_controller_state(managed)
+        elif managed.controller_lease is not None:
+            valid, holder = session.verify_controller()
+            if not valid:
+                _sync_controller_state(managed)
+                self.hub.broadcast(
+                    "controller_changed",
+                    {
+                        "projectId": project_id,
+                        "sessionId": session_id,
+                        "readOnly": True,
+                        "controller": _serialize_controller(holder),
+                        "serverTime": time.time(),
+                    },
+                    droppable=False,
+                )
         usage = managed.agent.scope.usage.root().total
         rows = [_serialize_agent_row(r) for r in managed.agent.services.agent_registry.snapshot()]
         pool = managed.agent.services.model_pool
@@ -1155,6 +1405,8 @@ class SessionManager:
             "sessionId": session_id,
             "serverTime": time.time(),
             "running": managed.running,
+            "readOnly": managed.read_only,
+            "controller": _serialize_controller(managed.controller_holder),
             "mode": managed.agent.config.mode,
             "modelNode": managed.model_node,
             "availableModels": pool.node_names() if pool is not None else [],
@@ -1163,7 +1415,8 @@ class SessionManager:
                 session.messages,
                 managed.optimistic_indices,
                 project_id=project_id,
-                attachment_store=self.attachments,
+                attachment_store=self._store_for_layout(session.layout),
+                fallback_attachment_store=self.attachments,
             ),
             "pendingApprovals": self.approvals.list_approvals(session_id),
             "pendingQuestions": self.approvals.list_questions(session_id),
@@ -1184,6 +1437,7 @@ class SessionManager:
         model_node: str | None = None,
     ) -> dict[str, object]:
         managed = self.get_or_load_session(project_id, session_id)
+        self._ensure_controller_writable(managed)
         if mode is not None:
             norm = normalize_mode(mode)
             if norm not in _SUPPORTED_MODES:
@@ -1246,12 +1500,18 @@ class SessionManager:
             )
         resolved_items: list[UserAttachment] = []
         meta_items: list[dict[str, object]] = []
+        store = self._store_for_layout(self._layout_for_session(project_id, session_id))
 
         for raw_id in attachment_ids:
             att_id = raw_id.strip()
             if not att_id:
                 continue
-            att = self.attachments.to_user_attachment(session_id, att_id)
+            try:
+                att = store.to_user_attachment(session_id, att_id)
+            except AttachmentError as exc:
+                if store is self.attachments or exc.code != "not_found":
+                    raise
+                att = self.attachments.to_user_attachment(session_id, att_id)
             resolved_items.append(att)
             meta_items.append(
                 _serialize_user_attachment_meta(
@@ -1278,7 +1538,7 @@ class SessionManager:
             att = load_file_attachment(target, workspace_ref_only=not is_image)
             url_override = ""
             if isinstance(att, ImageAttachment):
-                stored = self.attachments.save_bytes(
+                stored = store.save_bytes(
                     session_id,
                     target.read_bytes(),
                     name=target.name,
@@ -1325,6 +1585,7 @@ class SessionManager:
         if not prompt and not attachment_ids and not workspace_paths:
             raise ValueError("Message text or at least one attachment is required.")
         managed = self.get_or_load_session(project_id, session_id)
+        self._ensure_controller_writable(managed)
         if optimistic_id and optimistic_id in managed.seen_optimistic_ids:
             return {
                 "accepted": True,
@@ -1468,17 +1729,26 @@ class SessionManager:
                 agent_name="lead",
             )
 
+        session = agent.scope.session
+        lock_ctx = session_turn_lock(session.path) if session.persist else contextlib.nullcontext()
         try:
-            async for event in query(
-                prompt,
-                agent=agent,
-                can_use_tool=_can_use_tool,
-                attachments=attachments,
-            ):
-                managed.touch()
-                self._broadcast_runtime_event(managed, event)
-                if isinstance(event, ev.Done):
-                    stop_reason = event.stop_reason
+            with lock_ctx:
+                if session.persist:
+                    session.reload_from_disk()
+                try:
+                    async for event in query(
+                        prompt,
+                        agent=agent,
+                        can_use_tool=_can_use_tool,
+                        attachments=attachments,
+                    ):
+                        managed.touch()
+                        self._broadcast_runtime_event(managed, event)
+                        if isinstance(event, ev.Done):
+                            stop_reason = event.stop_reason
+                finally:
+                    with contextlib.suppress(OSError):
+                        session.flush()
         except asyncio.CancelledError:
             stop_reason = "interrupted"
         except NoModelConfiguredError as exc:
@@ -1500,7 +1770,7 @@ class SessionManager:
             managed.active_task = None
             self.approvals.cancel_session(sid)
             with contextlib.suppress(OSError):
-                agent.scope.session.flush_pending_disk()
+                session.flush_pending_disk()
             reason_tag = "cancelled" if stop_reason == "interrupted" else "turn_end"
             self.hub.broadcast(
                 "session_running",
@@ -1518,7 +1788,8 @@ class SessionManager:
                         agent.scope.session.messages,
                         managed.optimistic_indices,
                         project_id=pid,
-                        attachment_store=self.attachments,
+                        attachment_store=self._store_for_layout(agent.scope.session.layout),
+                        fallback_attachment_store=self.attachments,
                     ),
                     "serverTime": time.time(),
                 },
@@ -1659,6 +1930,7 @@ class SessionManager:
     ) -> dict[str, object]:
         """Rewind conversation history, workspace files from a Checkpoint, or both."""
         managed = self.get_or_load_session(project_id, session_id)
+        self._ensure_controller_writable(managed)
         if managed.running:
             raise RuntimeError("Stop the active turn before rewinding.")
         if scope not in {"both", "conversation", "files"}:
@@ -1703,7 +1975,8 @@ class SessionManager:
             session.messages,
             managed.optimistic_indices,
             project_id=project_id,
-            attachment_store=self.attachments,
+            attachment_store=self._store_for_layout(session.layout),
+            fallback_attachment_store=self.attachments,
         )
         self.hub.broadcast(
             "session_rewound",

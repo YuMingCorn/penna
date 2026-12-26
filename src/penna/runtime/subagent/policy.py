@@ -376,11 +376,16 @@ def next_subagent_id(parent: Agent) -> str:
 
     if prefix not in counters:
         max_n = 0
-        file_rx = re.compile(rf"^{re.escape(session.id)}\.{re.escape(prefix)}sub(\d+)\.jsonl$")
-        parent_dir = getattr(session.path, "parent", None)
-        if parent_dir is not None and parent_dir.is_dir():
+        layout = getattr(session, "layout", None)
+        if layout is not None and layout.is_bundle:
+            file_rx = re.compile(rf"^{re.escape(prefix)}sub(\d+)\.jsonl$")
+            scan_dir: Path | None = layout.subagents_dir
+        else:
+            file_rx = re.compile(rf"^{re.escape(session.id)}\.{re.escape(prefix)}sub(\d+)\.jsonl$")
+            scan_dir = getattr(session.path, "parent", None)
+        if scan_dir is not None and scan_dir.is_dir():
             try:
-                for p in parent_dir.iterdir():
+                for p in scan_dir.iterdir():
                     m = file_rx.match(p.name)
                     if m is not None:
                         max_n = max(max_n, int(m.group(1)))

@@ -26,6 +26,7 @@ from penna.context.plugins import set_plugin_exec_approved as plugins_set_exec_a
 from penna.context.session import Session, _append_record, sessions_dir
 from penna.context.settings import (
     load_settings,
+    local_settings_path,
     save_setting,
     set_plugin_disabled,
 )
@@ -414,9 +415,10 @@ def test_cli_config_set_rejects_bad_base_url_and_preserves_settings(tmp_path: Pa
 def test_broken_settings_json_never_mutated_on_load_and_rejected_on_save(tmp_path: Path, broken_content: str) -> None:
     work = tmp_path / "work"
     home = tmp_path / "home"
-    (work / ".penna").mkdir(parents=True)
+    work.mkdir(parents=True)
     (home / ".penna").mkdir(parents=True)
-    local_settings = work / ".penna" / "settings.local.json"
+    local_settings = local_settings_path(work, home)
+    local_settings.parent.mkdir(parents=True, exist_ok=True)
     local_settings.write_text(broken_content, encoding="utf-8")
 
     loaded = load_settings(work, home=home)

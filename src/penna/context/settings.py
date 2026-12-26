@@ -38,6 +38,7 @@ from penna.context.user_file import (
     slot_for_setting,
 )
 from penna.utils.file_lock import file_lock
+from penna.utils.project_paths import user_project_dir
 from penna.utils.temp_files import sibling_temp
 
 Scope = Literal["user", "project", "local"]
@@ -48,10 +49,18 @@ _MODEL_BLOCK_KEYS = {"model": ("name", "model"), "base_url": ("base_url", "baseU
                      "provider": ("provider",)}
 
 
+def local_settings_path(workdir: Path, home: Path | None = None) -> Path:
+    return user_project_dir(workdir, home=home) / "settings.local.json"
+
+
+def legacy_local_settings_path(workdir: Path) -> Path:
+    return project_dir(workdir) / "settings.local.json"
+
+
 def settings_files(workdir: Path, home: Path | None = None) -> list[Path]:
     return [penna_home(home) / "settings.json",
             project_dir(workdir) / "settings.json",
-            project_dir(workdir) / "settings.local.json"]
+            local_settings_path(workdir, home)]
 
 
 def settings_path_for_scope(scope: Scope, workdir: Path, home: Path | None = None) -> Path:
@@ -624,12 +633,17 @@ def load_settings(workdir: Path, home: Path | None = None, restrict_project: boo
                   *, include_project: bool = True) -> Settings:
     s = Settings()
     read: set[str] = set()
-    scoped_paths: list[tuple[Scope, Path]] = (
-        list(zip(SCOPES, settings_files(Path(workdir), home)))
+    scoped_paths: list[tuple[Scope, Path, bool]] = (
+        [
+            ("user", penna_home(home) / "settings.json", True),
+            ("project", project_dir(workdir) / "settings.json", not restrict_project),
+            ("local", legacy_local_settings_path(workdir), not restrict_project),
+            ("local", local_settings_path(workdir, home), True),
+        ]
         if include_project
-        else [("user", penna_home(home) / "settings.json")]
+        else [("user", penna_home(home) / "settings.json", True)]
     )
-    for scope, path in scoped_paths:
+    for scope, path, trusted in scoped_paths:
         if not path.is_file():
             continue
         same_file = os.path.normcase(os.path.realpath(path))
@@ -645,10 +659,10 @@ def load_settings(workdir: Path, home: Path | None = None, restrict_project: boo
             if "llmJudgesEnabled" in data:
                 generated = generated - {"config.llm_judges_enabled"}
             raw_constants = data.get("constants")
-            if restrict_project and scope in UNTRUSTED_SCOPES:
+            if not trusted:
                 data, skipped = _strip_project_risks(data, path)
             _read_layer(s, data, path, scope, Path(workdir))
-            if restrict_project and scope in UNTRUSTED_SCOPES and raw_constants is not None:
+            if not trusted and raw_constants is not None:
                 skipped.append(RiskItem("constants", clean_detail("constants"), str(path)))
                 s.errors.append(f"{path}: 專案尚未受信任，constants 區塊已忽略")
             else:
@@ -678,10 +692,6 @@ def load_settings(workdir: Path, home: Path | None = None, restrict_project: boo
                     e = SettingsFormatError("JSON 巢狀層數太深")
                 s.errors.append(f"{mcp_file}: {e}")
     return s
-
-
-def local_settings_path(workdir: Path) -> Path:
-    return project_dir(workdir) / "settings.local.json"
 
 
 LOCAL_SETTINGS_LOCK_SECONDS = 10

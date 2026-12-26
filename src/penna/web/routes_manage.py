@@ -50,6 +50,7 @@ from penna.context.plugins import (
     set_plugin_enabled,
     set_plugin_exec_approved,
 )
+from penna.context.session_controller import SessionControllerError
 from penna.context.settings import (
     Scope,
     delete_node_across_scopes,
@@ -771,6 +772,25 @@ def build_manage_routes(manager: SessionManager) -> list[Route]:
                 scope=scope,
                 msg_index=msg_index,
                 checkpoint_id=cp_id,
+            )
+        except SessionControllerError as exc:
+            holder = exc.holder
+            ctrl_payload: dict[str, object] | None = (
+                {
+                    "interface": holder.interface,
+                    "pid": holder.pid,
+                    "leaseId": holder.lease_id,
+                    "acquiredAt": holder.acquired_at,
+                    "epoch": holder.epoch,
+                    "hostname": holder.hostname,
+                    "label": holder.display_label(),
+                }
+                if holder is not None
+                else None
+            )
+            return JSONResponse(
+                {"error": str(exc), "readOnly": True, "controller": ctrl_payload},
+                status_code=409,
             )
         except KeyError as exc:
             return JSONResponse({"error": str(exc)}, status_code=404)

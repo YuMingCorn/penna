@@ -38,6 +38,7 @@ from penna.tools.plan_mode import (
     plan_mode_tools,
 )
 from penna.utils import events as ev
+from penna.utils.project_paths import user_project_dir
 from tests.agent_factory import make_agent, scoped_engine
 from tests.fake import FakeModel, call, text
 
@@ -453,7 +454,7 @@ async def test_exit_plan_mode_on_remote_target_writes_only_locally(
         remote_uri="ssh://edge@10.0.0.5/srv/app",
     )
     assert expected_remote_plan.is_file()
-    assert expected_remote_plan.parent == (local_dir.parent / ".test_penna_home" / "plans")
+    assert expected_remote_plan.parent == user_project_dir("ssh://edge@10.0.0.5/srv/app") / "plans"
     assert "Patch remote service" in expected_remote_plan.read_text(encoding="utf-8")
     assert not (local_dir / ".penna" / "plans").exists()
     assert cp_mgr.list() == []

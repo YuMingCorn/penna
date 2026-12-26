@@ -2,7 +2,7 @@
 
 [繁體中文](commands-and-tools.zh-TW.md)
 
-This reference lists all 44 registered slash commands, interactive TUI shortcuts, and built-in, deferred, and optional tools in Penna.
+This reference lists all 45 registered slash commands, interactive TUI shortcuts, and built-in, deferred, and optional tools in Penna.
 
 ## Slash commands
 
@@ -17,8 +17,9 @@ Run `/help` inside an interactive session to print the command list. Type `/` to
 | `/new` | None | None | Starts a new session and keeps the previous session WAL on disk. |
 | `/clear` | None | None | Clears the viewport and conversation context without restarting runtime services. |
 | `/resume` | None | None | Opens a picker to resume a saved session in the current workspace. |
-| `/sessions` | `/ls-sessions` | None | Lists saved sessions for the current workspace. |
+| `/sessions` | `/ls-sessions` | None | Lists saved sessions for the current workspace, or deletes an inactive session via `/sessions delete <id> [--with-traces]`. |
 | `/session` | None | None | Prints the current session WAL file path. |
+| `/takeover` | None | None | Acquires write controller ownership of a read-only session and reloads its latest WAL state from disk. |
 | `/attach` | None | `<path> [prompt]` | Attaches an image or file to the next user message. Drag-and-drop and `Ctrl+V` or `Alt+V` clipboard paste also work in the fullscreen composer. |
 | `/copy` | None | None | Copies the last assistant reply or the last fenced code block to the clipboard. |
 | `/pager` | None | None | Opens the fullscreen pager for the most recent spilled tool output file. |

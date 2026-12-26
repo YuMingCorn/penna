@@ -220,6 +220,14 @@ _Avoid_: Transcript replay
 The ordered sequence of user, assistant, and tool messages belonging to a single session.
 _Avoid_: Input history, prompt recall
 
+**Session Bundle**:
+The single per-session container that owns a session's **Conversation History**, **Subagent** logs, spilled tool outputs, attachments, and lock state as one atomic unit for archiving and deletion, separate from opt-in **Execution Trace** data.
+_Avoid_: Flat session files, scattered session artifacts
+
+**Session Controller Lock**:
+An active-owner lease bound to a **Session Bundle** that identifies which interface (terminal or **Web Surface**) holds interactive write control, defaulting secondary viewers to read-only until explicit takeover.
+_Avoid_: Write-only file lock, silent dual-writer
+
 **Execution Trace**:
 An opt-in, lossless execution log stored per user workspace that captures full prompts, tool schemas, raw tool outputs, model calls, compaction boundaries, and **Subagent** links separately from the always-on session recovery log.
 _Avoid_: Session WAL, debug log, training dataset

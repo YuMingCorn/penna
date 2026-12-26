@@ -18,6 +18,7 @@ from types import MappingProxyType
 from typing import Any
 
 from penna.utils.file_lock import file_lock
+from penna.utils.project_paths import user_project_dir
 from penna.utils.temp_files import sibling_temp
 
 logger = logging.getLogger(__name__)
@@ -226,8 +227,8 @@ class TaskStore:
                 logger.debug("task store listener failed", exc_info=True)
 
     @classmethod
-    def for_workdir(cls, workdir: Path, list_name: str = "default") -> "TaskStore":
-        return cls(Path(workdir) / ".penna" / "tasks" / list_name)
+    def for_workdir(cls, workdir: Path | str, list_name: str = "default") -> "TaskStore":
+        return cls(user_project_dir(workdir) / "tasks" / list_name)
 
     @contextmanager
     def _locked(self) -> Iterator[None]:

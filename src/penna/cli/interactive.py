@@ -6,6 +6,7 @@ import asyncio
 import threading
 import time
 from collections.abc import Callable, Coroutine, Sequence
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, TypeVar
 
 from rich.console import Console
@@ -46,6 +47,7 @@ from penna.cli.views import (
     project_shell_rows,
     window_fact,
 )
+from penna.context.session import inspect_controller, session_turn_lock
 from penna.model.pool import NoModelConfiguredError
 from penna.runtime.subagent.registry import (
     ACTIVE_STATUSES,
@@ -691,6 +693,27 @@ async def run_prompt_turn(
     if agent.lead_model is None and not agent.services.model_pool.is_configured:
         console.print(Text(NO_MODEL_HINT, style="yellow"), soft_wrap=True)
         return False
+    session = agent.scope.session
+    if getattr(session, "controller_read_only", False):
+        sess_path = getattr(session, "path", None)
+        holder = inspect_controller(sess_path) if isinstance(sess_path, Path) else getattr(session, "controller_holder", None)
+        session.controller_holder = holder
+        label = holder.display_label() if holder is not None else "unknown"
+        console.print(
+            Text(f"[read-only: controlled by {label}] — 輸入 /takeover 取得寫入控制權", style="yellow"),
+            soft_wrap=True,
+        )
+        return False
+    verify_fn = getattr(session, "verify_controller", None)
+    if getattr(session, "controller_lease", None) is not None and callable(verify_fn):
+        valid, holder = verify_fn()
+        if not valid:
+            label = holder.display_label() if holder is not None else "unknown"
+            console.print(
+                Text(f"[read-only: controlled by {label}] — 輸入 /takeover 取得寫入控制權", style="yellow"),
+                soft_wrap=True,
+            )
+            return False
     if text.strip() or attachments:
         agent.services.agent_registry.clear_failed_system_activities()
         if screen is not None:
@@ -700,6 +723,24 @@ async def run_prompt_turn(
         if probe_task is not None and not probe_task.done():
             await asyncio.shield(probe_task)
         await app.drain_background_tasks()
+        sess_path = getattr(session, "path", None)
+        if getattr(session, "persist", False) and isinstance(sess_path, Path):
+            with session_turn_lock(sess_path):
+                v_fn = getattr(session, "verify_controller", None)
+                if getattr(session, "controller_lease", None) is not None and callable(v_fn):
+                    still_valid, cur_holder = v_fn()
+                    if not still_valid:
+                        cur_label = cur_holder.display_label() if cur_holder is not None else "unknown"
+                        console.print(
+                            Text(f"[read-only: controlled by {cur_label}] — 輸入 /takeover 取得寫入控制權", style="yellow"),
+                            soft_wrap=True,
+                        )
+                        return None
+                res = await run_once(text, agent, renderer, can_use_tool, attachments=attachments)
+                flush_fn = getattr(session, "flush", None)
+                if callable(flush_fn):
+                    flush_fn()
+                return res
         return await run_once(text, agent, renderer, can_use_tool, attachments=attachments)
 
     task = await run_interruptible_work(_turn(), interrupter=interrupter, router=router, screen=screen)
@@ -1061,6 +1102,10 @@ def build_session_renderer(
         return comp.clear_at, comp.summarize_at
 
     is_remote = getattr(agent.services, "remote", None) is not None
+    session = getattr(agent.scope, "session", None)
+    session_layout = getattr(session, "layout", None)
+    raw_spills = getattr(session_layout, "spills_dir", None) if getattr(session, "persist", False) else None
+    spills_dir = raw_spills if isinstance(raw_spills, Path) else None
     renderer = renderer_cls(
         console,
         window=lambda: effective_window(agent, cfg),
@@ -1068,6 +1113,7 @@ def build_session_renderer(
         thresholds_fn=compaction_thresholds,
         ui_store=screen.ui.store if screen is not None else None,
         workdir=None if is_remote else cfg.workdir,
+        spills_dir=spills_dir,
         is_remote=is_remote,
         show_turn_telemetry=cfg.show_turn_telemetry,
         thinking_display=cfg.thinking_display,

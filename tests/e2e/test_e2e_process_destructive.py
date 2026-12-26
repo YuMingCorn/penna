@@ -397,7 +397,8 @@ def test_resume_empty_zero_byte_session_jsonl_survives(tmp_path: Path):
     with ScriptedModelServer([say("SEED")]) as s1:
         r1 = run_penna(work, s1, "seed", home=home, timeout=20.0)
     assert r1.ok, r1.describe()
-    sdir = _session_files(home)[0].parent
+    first_sfile = _session_files(home)[0]
+    sdir = first_sfile.parent.parent if first_sfile.name == "session.jsonl" else first_sfile.parent
     empty_s = sdir / "zero-byte-session.jsonl"
     empty_s.write_bytes(b"")
 
@@ -414,7 +415,8 @@ def test_resume_totally_corrupt_garbage_session_jsonl_warns_and_survives(tmp_pat
     with ScriptedModelServer([say("SEED")]) as s1:
         r1 = run_penna(work, s1, "seed", home=home, timeout=20.0)
     assert r1.ok, r1.describe()
-    sdir = _session_files(home)[0].parent
+    first_sfile = _session_files(home)[0]
+    sdir = first_sfile.parent.parent if first_sfile.name == "session.jsonl" else first_sfile.parent
     bad_s = sdir / "corrupt-garbage.jsonl"
     bad_s.write_bytes(b"not json line 1\n\xff\xfe{broken\n[1,2,3]\nhalf_no_newline")
 
@@ -433,7 +435,8 @@ def test_resume_by_session_id_with_and_without_jsonl_suffix(tmp_path: Path, with
         r1 = run_penna(work, s1, "turn 1", home=home, timeout=20.0)
     assert r1.ok, r1.describe()
     sfile = _session_files(home)[0]
-    arg = sfile.name if with_ext else sfile.stem
+    sid = sfile.parent.name if sfile.name == "session.jsonl" else sfile.stem
+    arg = f"{sid}.jsonl" if with_ext else sid
 
     with ScriptedModelServer([say("SECOND_ANSWER_TOKEN")]) as s2:
         r2 = run_penna(work, s2, "turn 2", "--resume", arg, home=home, timeout=20.0)

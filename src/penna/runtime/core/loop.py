@@ -65,7 +65,12 @@ from penna.trace.recorder import (
 )
 from penna.utils import events as ev
 from penna.utils.async_ops import settle
-from penna.utils.attachments import UserAttachment, build_user_content
+from penna.utils.attachments import (
+    UserAttachment,
+    build_user_content,
+    hydrate_messages,
+    store_image_attachment,
+)
 
 if TYPE_CHECKING:
     from penna.context.memory.store import MemoryHeader
@@ -351,7 +356,18 @@ def inject_turn_inputs(
                                       sys_reminder, prompt,
                                       memory_context, _hook_block("user-prompt-submit-hook", prompt_context)) if x)
     if turn == 0:
-        msg_content: str | list[dict[str, object]] = build_user_content(content, attachments) if attachments else content
+        if attachments and scope.session.persist:
+            try:
+                msg_content = build_user_content(
+                    content,
+                    attachments,
+                    session_id=scope.session.id,
+                    attachments_dir=scope.session.layout.attachments_dir,
+                )
+            except OSError:
+                msg_content = build_user_content(content, attachments)
+        else:
+            msg_content = build_user_content(content, attachments) if attachments else content
         scope.session.append({"role": "user", "content": msg_content})
     elif content:   # 同一輪前面可能已注入 gate／hook 回饋：併進同一則 user 訊息
         _inject_user_note(scope.session, content)
@@ -1014,7 +1030,14 @@ class TurnRunner:
         ):
             return
         _inject_user_note(session, SUBAGENT_WRAPUP_PROMPT)
-        messages = [{"role": "system", "content": agent.system_prompt()}, *session.model_messages()]
+        messages: list[dict[str, object]] = [
+            {"role": "system", "content": agent.system_prompt()},
+            *hydrate_messages(
+                session.model_messages(),
+                session_id=session.id,
+                attachments_dir=session.layout.attachments_dir,
+            ),
+        ]
         schemas: list[dict[str, Any]] = []
         served: dict[str, Any] = {}
         retry_q: asyncio.Queue[Any] = asyncio.Queue()
@@ -1225,7 +1248,22 @@ class TurnRunner:
             return {"role": "tool", "tool_call_id": c.id, "content": result.content}
         # 帶圖片的結果：文字摘要在前、圖片在後；各 provider 再轉成自己的格式（OpenAI 相容端點會把圖片移到合成的 user 訊息）
         parts: list[dict[str, Any]] = [{"type": "text", "text": result.content}]
-        parts += [{"type": "image_url", "image_url": {"url": image.data_url()}} for image in result.images]
+        if self.session.persist:
+            for image in result.images:
+                try:
+                    ref = store_image_attachment(
+                        image,
+                        session_id=self.session.id,
+                        attachments_dir=self.session.layout.attachments_dir,
+                    )
+                except OSError:
+                    ref = None
+                if ref is not None:
+                    parts.append(ref.to_block())
+                else:
+                    parts.append({"type": "image_url", "image_url": {"url": image.data_url()}})
+        else:
+            parts += [{"type": "image_url", "image_url": {"url": image.data_url()}} for image in result.images]
         return {"role": "tool", "tool_call_id": c.id, "content": parts}
 
     def finalize(self, terminal: ev.Terminal) -> ev.Done:

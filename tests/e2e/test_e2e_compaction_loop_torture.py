@@ -593,23 +593,32 @@ def test_e2e_duplicate_tool_call_id_occurrence_indexed_output_paths(
     results = res.tool_results("Bash")
     assert len(results) == repeat_count
     output_paths = [str(r.get("output_path") or "") for r in results]
-    assert all(output_paths), f"Missing output_path on Bash results: {results}"
-    assert len(set(output_paths)) == repeat_count, f"Duplicate tool_call_id collided output paths: {output_paths}"
-    for idx, rel_p in enumerate(output_paths):
-        disk_text = _resolve_pointer_file(work, rel_p).read_text(encoding="utf-8", errors="replace")
-        assert f"OCCURRENCE_MARKER_{idx}" in disk_text
-        for other in range(repeat_count):
-            if other != idx:
-                assert f"OCCURRENCE_MARKER_{other}" not in disk_text
+    if via_oversized_spill:
+        assert all(output_paths), f"Missing output_path on Bash results: {results}"
+        assert len(set(output_paths)) == repeat_count, f"Duplicate tool_call_id collided output paths: {output_paths}"
+        for idx, rel_p in enumerate(output_paths):
+            disk_text = _resolve_pointer_file(work, rel_p).read_text(encoding="utf-8", errors="replace")
+            assert f"OCCURRENCE_MARKER_{idx}" in disk_text
+            for other in range(repeat_count):
+                if other != idx:
+                    assert f"OCCURRENCE_MARKER_{other}" not in disk_text
+    else:
+        assert not any(output_paths), f"Expected lazy spill without trace for under-limit outputs: {output_paths}"
 
     final_tool_msgs = [message_text(m) for m in server.requests[-1].messages if m.get("role") == "tool"]
     pointer_paths = [_POINTER_RE.search(txt).group(1) for txt in final_tool_msgs if _POINTER_RE.search(txt)]
-    if len(pointer_paths) >= 2:
+    if not via_oversized_spill:
+        assert len(pointer_paths) == repeat_count - 1, (
+            f"Expected {repeat_count - 1} lazy-spilled context pointers, got {pointer_paths}"
+        )
+    if len(pointer_paths) >= 1:
         assert len(set(pointer_paths)) == len(pointer_paths), f"Pointers collided across occurrences: {pointer_paths}"
         for idx, p in enumerate(pointer_paths):
-            assert f"OCCURRENCE_MARKER_{idx}" in _resolve_pointer_file(work, p).read_text(
-                encoding="utf-8", errors="replace"
-            )
+            disk_text = _resolve_pointer_file(work, p).read_text(encoding="utf-8", errors="replace")
+            assert f"OCCURRENCE_MARKER_{idx}" in disk_text
+            for other in range(repeat_count):
+                if other != idx:
+                    assert f"OCCURRENCE_MARKER_{other}" not in disk_text
 
 
 # ==================================================================================================

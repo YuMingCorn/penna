@@ -343,17 +343,33 @@ def test_render_subagent_detail_reuses_spill_cache(tmp_path: Path):
     tl.observe(ev.ToolResult(tool_call_id="big1", name="Bash", content=big_content))
     snap = tl.snapshot()
     spill_cache: dict[tuple[str, str, int], str] = {}
+    spills_dir = tmp_path / "spills"
     console = Console(highlight=False)
 
     render_subagent_detail_lines(
-        snap, 90, expanded=True, console=console, agent_id="sub_s", workdir=tmp_path, spill_cache=spill_cache
+        snap,
+        90,
+        expanded=True,
+        console=console,
+        agent_id="sub_s",
+        workdir=tmp_path,
+        spills_dir=spills_dir,
+        spill_cache=spill_cache,
     )
     assert len(spill_cache) == 1
     first_path = next(iter(spill_cache.values()))
     assert first_path and Path(first_path).is_file()
+    assert Path(first_path).parent == spills_dir
 
     render_subagent_detail_lines(
-        snap, 90, expanded=True, console=console, agent_id="sub_s", workdir=tmp_path, spill_cache=spill_cache
+        snap,
+        90,
+        expanded=True,
+        console=console,
+        agent_id="sub_s",
+        workdir=tmp_path,
+        spills_dir=spills_dir,
+        spill_cache=spill_cache,
     )
     assert len(spill_cache) == 1
     assert next(iter(spill_cache.values())) == first_path

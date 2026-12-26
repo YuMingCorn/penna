@@ -13,6 +13,7 @@ from typing import Literal
 from penna.config.defaults import int_constant
 from penna.config.primitives import is_placeholder_api_key
 from penna.tools.base import Tool, ToolContext, ToolOutput, obj
+from penna.utils.attachments import ATTACHMENT_REF_TYPE, AttachmentRef
 from penna.utils.json_text import loads_untrusted
 from penna.utils.redact import MIN_LITERAL_SECRET_CHARS, redact_secrets
 
@@ -172,7 +173,10 @@ def _render_content_blocks(content: object) -> str:
                     parts.append(block)
             elif isinstance(block, Mapping):
                 btype = block.get("type")
-                if btype in ("image", "image_url") or "image_url" in block:
+                if btype == ATTACHMENT_REF_TYPE:
+                    ref = AttachmentRef.from_block(block)
+                    parts.append(ref.archive_marker() if ref is not None else "[attachment]")
+                elif btype in ("image", "image_url") or "image_url" in block:
                     parts.append("[image]")
                 elif isinstance(block.get("text"), str):
                     text_val = str(block["text"])

@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from penna.config.primitives import user_config_dir
-from penna.context.session import is_subagent_session, sessions_dir
+from penna.context.session import SessionLayout, list_session_layouts, sessions_dir
 from penna.utils.gitroot import git_repo_root
 from penna.utils.json_text import loads_untrusted
 from penna.utils.temp_files import write_atomic
@@ -96,7 +96,8 @@ def _extract_preview_text(content: object) -> str:
     return ""
 
 
-def _scan_one_session(project_id: str, path: Path) -> SessionSummary | None:
+def _scan_one_session(project_id: str, layout: SessionLayout) -> SessionSummary | None:
+    path = layout.wal_path
     try:
         st = path.stat()
     except OSError:
@@ -133,9 +134,9 @@ def _scan_one_session(project_id: str, path: Path) -> SessionSummary | None:
         return None
 
     return SessionSummary(
-        id=path.stem,
+        id=layout.session_id,
         project_id=project_id,
-        title=title or f"Session {path.stem[:15]}",
+        title=title or f"Session {layout.session_id[:15]}",
         updated_at=st.st_mtime,
         message_count=msg_count,
         size_bytes=st.st_size,
@@ -145,23 +146,13 @@ def _scan_one_session(project_id: str, path: Path) -> SessionSummary | None:
 def scan_session_summaries(project_id: str, workdir: Path, *, limit: int = 200) -> list[SessionSummary]:
     """Scan session WAL files for a workspace ordered newest-first without loading full histories."""
     folder = sessions_dir(workdir)
-    if not folder.is_dir():
-        return []
-    candidates: list[tuple[float, Path]] = []
     try:
-        for entry in folder.iterdir():
-            if not entry.is_file() or entry.suffix != ".jsonl" or is_subagent_session(entry):
-                continue
-            try:
-                candidates.append((entry.stat().st_mtime, entry))
-            except OSError:
-                continue
+        layouts = list_session_layouts(folder)
     except OSError:
         return []
-    candidates.sort(key=lambda item: item[0], reverse=True)
     summaries: list[SessionSummary] = []
-    for _mtime, path in candidates[:limit]:
-        summary = _scan_one_session(project_id, path)
+    for layout in layouts[:limit]:
+        summary = _scan_one_session(project_id, layout)
         if summary is not None:
             summaries.append(summary)
     return summaries
