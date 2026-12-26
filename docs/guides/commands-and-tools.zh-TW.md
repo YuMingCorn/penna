@@ -15,7 +15,7 @@
 | `/help` | 無 | 無 | 印出斜線指令摘要。 |
 | `/exit` | `/quit`、`/q` | 無 | 結束 Penna。全螢幕模式下於空白輸入框連按兩次 `Ctrl+D` 亦可結束。 |
 | `/new` | 無 | 無 | 開啟新工作階段，並在磁碟保留前一份 Session WAL。 |
-| `/clear` | 無 | 無 | 立即清空畫面與目前對話脈絡，不重新啟動背景服務。 |
+| `/clear` | 無 | 無 | 清空畫面與目前對話脈絡，不重新啟動執行期服務。 |
 | `/resume` | 無 | 無 | 開啟選單以接續目前工作區的既有工作階段。 |
 | `/sessions` | `/ls-sessions` | 無 | 列出目前工作區已儲存的工作階段。 |
 | `/session` | 無 | 無 | 印出目前工作階段的 WAL 檔案路徑。 |
@@ -46,7 +46,7 @@
 
 | 指令 | 別名 | 參數 | 行為 |
 |---|---|---|---|
-| `/mode` | 無 | 無 | 切換權限模式（`default`、`acceptEdits`、`plan`、`auto`、`dontAsk`、`bypassPermissions`）。 |
+| `/mode` | 無 | 無 | 切換權限模式（`default`、`acceptEdits`、`plan`、`auto`、`dontAsk` 或 `bypassPermissions`）。 |
 | `/permissions` | `/perm`、`/rules` | 無 | 列出現行權限模式與 `allow`、`ask`、`deny` 規則。 |
 | `/allow` | 無 | `<規則>` | 新增單次工作階段允許規則，例如 `/allow Bash(git *)`。 |
 | `/deny` | 無 | `<規則>` | 新增單次工作階段拒絕規則，例如 `/deny Bash(rm *)`。 |
@@ -70,16 +70,18 @@
 | `/tasks` | 無 | 無 | 顯示本次工作階段的完整計畫任務清單。 |
 | `/worktrees` | 無 | 無 | 列出作用中的任務與子代理 Git worktree。 |
 | `/jobs` | 無 | 無 | 開啟 **History Inspector**，檢視執行中與已完成的背景子代理、背景 shell 工作與系統活動。 |
-| `/trace` | 無 | 無 | 切換可選無損執行軌跡記錄，並匯出 SFT 或 ATIF 格式資料集。 |
+| `/trace` | 無 | 無 | 切換選用無損執行軌跡記錄，並匯出 SFT 或 ATIF 格式資料集。 |
 
 ## 互動式 TUI 工作流與快捷鍵
 
 ### 輸入框工作流
 
-- **本機 Shell 跳脫（`!cmd`）。** 在輸入開頭加上 `!`，即可於現行本機工作區或遠端 SSH 目標直接執行 shell 指令。此操作繞過 `plan` 模式、遮罩偵測到的密鑰，並將截斷後的輸出注入下一輪對話。
+在互動工作階段中使用以下輸入框功能：
+
+- **本機 Shell 跳脫（`!cmd`）。** 在輸入開頭加上 `!`，即可於本機工作區或遠端 SSH 目標直接執行 shell 指令。此操作繞過 `plan` 模式、遮罩偵測到的密鑰，並將截斷後的輸出注入下一輪對話。
 - **檔案路徑補全（`@path`）。** 輸入 `@` 會開啟工作區檔案路徑的行內補全選單。
-- **多模態附件（`/attach`、拖曳檔案、剪貼簿貼上）。** 執行 `/attach <路徑> [問題文字]`、將檔案拖曳進全螢幕輸入框，或按 `Ctrl+V`、`Alt+V` 貼上剪貼簿圖片與路徑。
-- **回合佇列（Turn Queue）。** 回合執行期間送出的後續訊息會排入單一有序佇列，於下個回合邊界送出而不中斷進行中的工作。
+- **多模態附件（`/attach`）。** 執行 `/attach <路徑> [問題文字]`、將檔案拖曳進全螢幕輸入框，或按 `Ctrl+V`、`Alt+V` 貼上剪貼簿圖片與檔案路徑。
+- **回合佇列（Turn Queue）。** 回合執行期間送出的後續輸入會排入單一有序佇列，於下個回合邊界送出而不中斷進行中的工作。
 - **多行輸入。** 任何終端機皆可按 `Alt+Enter` 或 `Ctrl+J` 換行。支援 kitty 鍵盤協定的終端機也支援 `Shift+Enter`。
 
 ### 鍵盤快捷鍵
@@ -94,20 +96,20 @@
 | `Ctrl+T` | 輸入框 | 切換顯示輸入框上方的任務清單。 |
 | `Ctrl+L` | 任意處 | 清除殘留畫面並重繪全螢幕。 |
 | `Ctrl+C` | 執行中或輸入框 | 清空輸入、關閉補全選單、中斷執行中回合，或閒置時連按兩次結束。 |
-| `Ctrl+D` | 輸入框 | 輸入非空時向後刪除字元；輸入空白時結束（全螢幕須連按兩次）。 |
+| `Ctrl+D` | 輸入框 | 輸入非空時向後刪除字元。輸入空白時結束（全螢幕須連按兩次）。 |
 | 連按兩次 `Esc` | 閒置空白輸入框 | 開啟 `/rewind`。 |
 | `?` | 空白輸入框 | 切換鍵盤快捷鍵說明覆蓋層。 |
-| `PageUp` / `PageDown` | 任意處 | 依視窗高度捲動對話紀錄。 |
-| `Ctrl+Home` / `Ctrl+End` | 非文字欄位 | 跳至對話紀錄頂端或底端。 |
+| `PageUp` 或 `PageDown` | 任意處 | 依視窗高度捲動對話紀錄。 |
+| `Ctrl+Home` 或 `Ctrl+End` | 非文字欄位 | 跳至對話紀錄頂端或底端。 |
 | `Up` | 空白輸入框 | 從輸入歷史叫回上一則送出的指令。 |
 | `Down` | 空白輸入框 | 若底部 Live Task Dock 有項目，將焦點移入該面板。 |
 
 ### 模態面板操作契約
 
-所有互動管理面板（`/settings`、`/model`、`/memory`、`/plugins`、`/jobs`）統一採用 6 鍵方向鍵 **Slot-Action List**，不設單鍵字母熱鍵：
+互動管理面板（`/settings`、`/model`、`/memory`、`/plugins` 與 `/jobs`）統一採用 6 鍵方向鍵 **Slot-Action List**，不設單鍵字母熱鍵：
 
 - `Up` 與 `Down` 切換列。
-- `Left` 與 `Right` 選擇焦點列的行內動作按鈕。
+- `Left` 與 `Right` 選擇焦點列的列內動作按鈕。
 - `Enter` 執行焦點列、建立槽位或動作按鈕。
 - `Esc` 取消目前子檢視或關閉面板。
 
@@ -123,15 +125,15 @@
 |---|---|---|
 | `Read` | 否 | 讀取文字檔、指定行範圍、Office 與 PDF 文件、Jupyter Notebook，以及圖片（依 magic bytes 驗證並編碼為 base64）。 |
 | `Write` | 否 | 建立、覆寫或刪除工作區檔案，以及已設定記憶目錄中的主題筆記。 |
-| `Edit` | 否 | 精確字串替換，具 CRLF/LF、尾端空白、引號折疊與選用縮排容錯。 |
+| `Edit` | 否 | 精確字串替換，具 CRLF 與 LF、尾端空白、引號折疊與選用縮排容錯。 |
 | `Glob` | 否 | 以 glob 樣式搜尋檔案並按最新修改時間排序，略過忽略目錄與 `.env` 檔。 |
 | `Grep` | 否 | 執行正規表達式搜尋，支援 `content`、`files_with_matches` 與 `count` 模式。 |
 | `NotebookEdit` | 是 | 於本機或遠端 SSH 目標對 Jupyter（`.ipynb`）執行儲存格層級替換、插入與刪除。 |
-| `Bash` | 否 | 於作用中 OS 沙盒內執行 shell 指令；設定 `--ssh` 時則透過 SSH 遠端管線執行。 |
+| `Bash` | 否 | 於作用中 OS 沙盒內執行 shell 指令。設定 `--ssh` 時則透過 SSH 遠端管線執行。 |
 | `BashOutput` | 是 | 讀取背景 shell 工作的輸出。 |
 | `Monitor` | 否 | 將指令或背景 shell 工作的即時 stdout 新行串流為回合事件。 |
 | `KillShell` | 否 | 終止執行中的背景 shell 工作。 |
-| `WebFetch` | 否 | 抓取 HTTP 或 HTTPS 內容，受 `WEB_FETCH_MAX_BYTES` 位元組上限限制。 |
+| `WebFetch` | 否 | 在 `WEB_FETCH_MAX_BYTES` 上限內抓取 HTTP 或 HTTPS 內容。 |
 | `AskUser` | 否 | 以結構化問題或選項選單詢問使用者。 |
 | `ToolSearch` | 否 | 搜尋並按需啟用延遲工具的完整 Schema。 |
 | `ReadSessionArchive` | 是 | 脈絡壓縮後從 Session WAL 檢索原始歷史對話回合。 |
@@ -141,7 +143,7 @@
 
 ### `WebSearch` 供應商設定
 
-請在使用者層 `~/.penna/settings.json` 的 `webSearch` 鍵下設定單一供應商（專案層設定不可配置 `webSearch`），或使用環境變數設定。
+在使用者層 `~/.penna/settings.json` 的 `webSearch` 鍵下設定單一供應商，或使用環境變數設定。專案層設定不可配置 `webSearch`。
 
 | 供應商 | 預設端點 | 需要驗證 | 環境變數 |
 |---|---|---|---|
@@ -150,7 +152,7 @@
 | `tavily` | `https://api.tavily.com/search` | 是 | `TAVILY_API_KEY` |
 | `exa` | `https://api.exa.ai/search` | 是 | `EXA_API_KEY` |
 
-通用覆寫環境變數為 `PENNA_SEARCH_PROVIDER`、`PENNA_SEARCH_BASE_URL` 與 `PENNA_SEARCH_API_KEY`。`webSearch` JSON 支援 `provider`、`base_url`（別名 `baseUrl`、`url`、`endpoint`）、`api_key`（別名 `apiKey`）、`api_key_env`（別名 `apiKeyEnv`）與 `timeout_s`（別名 `timeoutS`、`timeout`，預設 `15.0`）。
+通用覆寫環境變數為 `PENNA_SEARCH_PROVIDER`、`PENNA_SEARCH_BASE_URL` 與 `PENNA_SEARCH_API_KEY`。`webSearch` JSON 支援 `provider`、`base_url`（別名 `baseUrl`、`url` 與 `endpoint`）、`api_key`（別名 `apiKey`）、`api_key_env`（別名 `apiKeyEnv`）與 `timeout_s`（別名 `timeoutS` 與 `timeout`，預設 `15.0`）。
 
 ```json
 {

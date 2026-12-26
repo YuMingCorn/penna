@@ -44,7 +44,7 @@ Check that `pyproject.toml`, `CHANGELOG.md`, and the release tag match.
 |---|---|---|
 | `name` | No | Defaults to the parent directory name. |
 | `description` | Yes | Shown in the skill catalog. Files missing `description` are skipped with an error. |
-| `platforms` | No | Filters availability using `windows`, `macos`, `linux`, or `posix` (aliases such as `win`, `darwin`, `unix` are accepted). |
+| `platforms` | No | Filters availability using `windows`, `macos`, `linux`, or `posix` (aliases such as `win`, `darwin`, and `unix` are accepted). |
 | `requires-tools` | No | Lists tool names required for the skill (also accepts `requires_tools`). |
 
 Manage skills with `/skills [name|add|remove]` inside the TUI or `penna skills [name|add|remove]` from the shell.
@@ -73,7 +73,7 @@ my-pack/
 └── .mcp.json
 ```
 
-All declared paths are strictly verified to stay inside the pack root. Symlinks or paths that escape the pack root are rejected with a `security:containment` error.
+Penna verifies that every declared path stays inside the pack root. Symlinks or paths that escape the pack root fail with a `security:containment` error.
 
 Example `plugin.json`:
 
@@ -91,20 +91,20 @@ Penna discovers plugin packs from four sources:
 
 1. User-installed packs under `~/.penna/plugins/`.
 2. Project-scoped packs (skipped until the workspace is trusted).
-3. Directories configured via `plugin_paths`.
-4. Claude Code installed packs from `~/.claude/plugins/installed_plugins.json` (respecting `enabledPlugins` in `~/.claude/settings.json`).
+3. Directories configured in `plugin_paths`.
+4. Claude Code packs listed in `~/.claude/plugins/installed_plugins.json` (respecting `enabledPlugins` in `~/.claude/settings.json`).
 
 ### Marketplaces
 
 A plugin marketplace is a Git repository containing `.claude-plugin/marketplace.json` or `marketplace.json` with a `plugins` list. Penna caches cloned marketplaces under `~/.penna/marketplaces/` with a `.penna-marketplace.json` metadata file.
 
-Git URLs are restricted to `https://`, `http://`, `ssh://`, and `git@` SCP syntax. `file://`, `ext::`, local filesystem paths, and `..` path traversal are rejected.
+Allowed Git URLs use `https://`, `http://`, `ssh://`, or `git@` SCP syntax. Penna rejects `file://`, `ext::`, local filesystem paths, and `..` path traversal.
 
 ### Trust gating for executable assets
 
-Declarative assets (skills, commands, and named agents) load immediately under the pack prefix (`<Prefix>:<name>`).
+Declarative assets (skills, commands, and named agents) load under the pack prefix (`<Prefix>:<name>`) when the pack is enabled.
 
-Executable surfaces stay inactive until you explicitly approve the pack prefix:
+Executable hooks and MCP servers stay inactive until you approve the pack prefix:
 
 - `hooks` (`hooks/hooks.json`, `hooks/` directory, or manifest `hooks`)
 - `mcpServers` (`.mcp.json` or manifest `mcpServers`)
@@ -113,11 +113,11 @@ Approve or revoke execution rights with `/plugins trust <prefix>` or `/plugins u
 
 ### Plugin commands
 
-Run these commands inside the TUI with `/plugins` (alias `/plugin`) or from the shell with `penna plugin` (alias `penna plugins`):
+Run these actions inside the TUI with `/plugins` (alias `/plugin`) or from the shell with `penna plugin` (alias `penna plugins`):
 
-- `list` or `reload`: list discovered packs, notices, and trust status.
-- `add <source>` or `install <source>`: install from a git URL, local directory, or `<plugin>@<marketplace>`.
-- `remove <name>`: remove a user-installed pack.
-- `enable <name>` or `disable <name>`: toggle a pack without deleting it.
-- `trust <prefix>` or `untrust <prefix>`: approve or revoke executable hooks and MCP servers for `<prefix>`.
-- `marketplace [list|add|remove|update]`: manage cached plugin marketplaces.
+- `list` and `reload` list discovered packs, notices, and trust status.
+- `add <source>` and `install <source>` install a pack from a Git URL, local directory, or `<plugin>@<marketplace>`.
+- `remove <name>` removes a user-installed pack.
+- `enable <name>` and `disable <name>` toggle a pack without deleting its files.
+- `trust <prefix>` and `untrust <prefix>` approve or revoke executable hooks and MCP servers for `<prefix>`.
+- `marketplace [list|add|remove|update]` manages cached plugin marketplaces.

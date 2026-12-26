@@ -6,17 +6,17 @@ This guide explains how to run Penna as an Agent Client Protocol (ACP) server ov
 
 ## Start the ACP server
 
-Launch Penna with the `acp` subcommand:
+Configure at least one model node in `~/.penna/settings.json` before starting a prompt. Then start the ACP server with the `acp` subcommand:
 
 ```bash
 penna acp
 ```
 
-The server speaks line-delimited JSON-RPC 2.0 on `stdin` and `stdout`, and writes diagnostic logs prefixed with `[penna-acp]` to `stderr`. Make sure you have at least one configured model node in `~/.penna/settings.json` before starting a prompt.
+The server exchanges line-delimited JSON-RPC 2.0 messages on `stdin` and `stdout`. Diagnostic logs prefixed with `[penna-acp]` go to `stderr`.
 
 ## Protocol version and capabilities
 
-Penna implements `ACP_PROTOCOL_VERSION = 1` in `src/penna/cli/acp.py`. In response to `initialize`, it returns:
+Penna implements `ACP_PROTOCOL_VERSION = 1` in `src/penna/cli/acp.py`. In response to `initialize`, it returns this payload:
 
 ```json
 {
@@ -40,18 +40,18 @@ Penna implements `ACP_PROTOCOL_VERSION = 1` in `src/penna/cli/acp.py`. In respon
 
 ### Supported JSON-RPC methods
 
-Client-to-server requests and notifications:
+The server accepts these client requests and notifications:
 
-- `initialize`: negotiates protocol version and capabilities.
-- `session/new`: creates a new session for `cwd` (defaults to the server working directory), begins the session, starts configured MCP servers, and returns `sessionId` and `modes`.
-- `session/load`: resumes an existing session by `sessionId`, replays history as `session/update` notifications, and returns `modes`.
-- `session/prompt`: starts a turn and streams updates until returning `stopReason`.
-- `session/cancel`: cancels an active prompt in the given session.
+- `initialize` negotiates protocol version and capabilities.
+- `session/new` creates a session for `cwd` (defaulting to the server working directory), starts configured MCP servers, and returns `sessionId` and `modes`.
+- `session/load` resumes an existing session by `sessionId`, replays history as `session/update` notifications, and returns `modes`.
+- `session/prompt` starts a turn and streams updates until returning `stopReason`.
+- `session/cancel` cancels an active prompt in the target session.
 
-Server-to-client messages:
+The server sends these messages to the client:
 
-- `session/update` notifications: emits `agent_message_chunk`, `agent_thought_chunk`, `tool_call`, `tool_call_update`, and `plan` updates.
-- `session/request_permission` requests: forwards foreground and background permission prompts to the client.
+- `session/update` notifications emit `agent_message_chunk`, `agent_thought_chunk`, `tool_call`, `tool_call_update`, and `plan` updates.
+- `session/request_permission` requests forward foreground and background permission prompts to the client.
 
 ## Modes, permissions, and stop reasons
 
@@ -66,15 +66,15 @@ Server-to-client messages:
 
 ### Permission option mapping
 
-`AcpPermissionBridge` translates client `optionId` selections back to Penna `PermissionResult` values:
+`AcpPermissionBridge` translates client `optionId` selections into Penna `PermissionResult` values.
 
 | Client `optionId` | Penna result |
 |---|---|
-| `allow_once` | Allow once. |
-| `allow_always` | Allow and persist the suggested rule when present. |
-| `reject_once` | Deny once. |
-| `reject_always` | Deny and remember the rejection. |
-| Cancelled outcome | Deny with cancellation message. |
+| `allow_once` | Allows once. |
+| `allow_always` | Allows and persists the suggested rule when present. |
+| `reject_once` | Denies once. |
+| `reject_always` | Denies and remembers the rejection. |
+| Cancelled outcome | Denies with a cancellation message. |
 
 ### Stop reason mapping
 
@@ -90,7 +90,7 @@ Server-to-client messages:
 
 ## Client configuration example
 
-Configure your ACP-compatible editor to spawn `penna acp`. For example, in Zed (`settings.json`):
+Configure your ACP editor to spawn `penna acp`. This example configures Zed in `settings.json`:
 
 ```json
 {
@@ -103,4 +103,4 @@ Configure your ACP-compatible editor to spawn `penna acp`. For example, in Zed (
 }
 ```
 
-If Penna is installed inside a virtual environment or via `uv`, set `command` to the absolute path of the `penna` binary or run `uv run penna acp` with the working directory set to your repository.
+If Penna lives inside a virtual environment or runs through `uv`, set `command` to the absolute path of the `penna` binary. You can also run `uv run penna acp` from your repository root.

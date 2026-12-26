@@ -6,7 +6,7 @@ This reference lists all 44 registered slash commands, interactive TUI shortcuts
 
 ## Slash commands
 
-Type `/help` inside an interactive session to print the command list. Typing `/` opens the inline completion menu.
+Run `/help` inside an interactive session to print the command list. Type `/` to open the inline completion menu.
 
 ### Session and navigation
 
@@ -15,18 +15,18 @@ Type `/help` inside an interactive session to print the command list. Typing `/`
 | `/help` | None | None | Prints the slash command summary. |
 | `/exit` | `/quit`, `/q` | None | Exits Penna. In fullscreen mode, pressing `Ctrl+D` twice on an empty composer also exits. |
 | `/new` | None | None | Starts a new session and keeps the previous session WAL on disk. |
-| `/clear` | None | None | Clears the current viewport and conversation context without restarting runtime services. |
+| `/clear` | None | None | Clears the viewport and conversation context without restarting runtime services. |
 | `/resume` | None | None | Opens a picker to resume a saved session in the current workspace. |
 | `/sessions` | `/ls-sessions` | None | Lists saved sessions for the current workspace. |
 | `/session` | None | None | Prints the current session WAL file path. |
-| `/attach` | None | `<path> [prompt]` | Attaches an image or file to the next user message. Drag-and-drop and `Ctrl+V` or `Alt+V` clipboard paste work in the fullscreen composer. |
+| `/attach` | None | `<path> [prompt]` | Attaches an image or file to the next user message. Drag-and-drop and `Ctrl+V` or `Alt+V` clipboard paste also work in the fullscreen composer. |
 | `/copy` | None | None | Copies the last assistant reply or the last fenced code block to the clipboard. |
-| `/pager` | None | None | Opens the fullscreen pager for the most recently spilled long tool output file. |
+| `/pager` | None | None | Opens the fullscreen pager for the most recent spilled tool output file. |
 | `/select` | None | None | Toggles native terminal mouse selection mode (same as `F2`). |
 | `/rewind` | None | None | Rolls back conversation history, workspace files from a checkpoint, or both, without changing Git history. |
-| `/compact` | None | `[instructions]` | Runs context compaction immediately, optionally guided by focus instructions. |
+| `/compact` | None | `[instructions]` | Runs context compaction immediately, with optional focus instructions. |
 | `/recap` | None | `[focus]` | Generates a read-only summary of goals, changes, open tasks, and next steps. |
-| `/btw` | None | `<question>` | Asks a read-only side question on an auxiliary node without adding it to the main conversation history. |
+| `/btw` | None | `<question>` | Asks a read-only side question on an auxiliary node without adding it to conversation history. |
 | `/diff` | None | None | Displays uncommitted `git diff` changes in the current workspace. |
 
 ### Models, settings, and telemetry
@@ -38,7 +38,7 @@ Type `/help` inside an interactive session to print the command list. Typing `/`
 | `/language` | None | None | Shows or switches the assistant reply language. |
 | `/settings` | `/config` | None | Opens the interactive **Settings** panel (`Config`, `Models`, and `Constants` across `user` and `project` scopes). |
 | `/usage` | `/tokens`, `/cost` | None | Opens the **Usage** tab in **Settings** showing token usage and context occupancy. |
-| `/status` | None | None | Opens the **Status** tab in **Settings** showing active model, mode, and runtime state. |
+| `/status` | None | None | Opens the **Status** tab in **Settings** showing active model, permission mode, and runtime state. |
 | `/stats` | None | None | Opens the **Stats** tab in **Settings** showing cumulative session metrics and daily activity. |
 | `/context` | None | None | Breaks down token usage by prompt source, instructions, skills, and memory. |
 
@@ -46,7 +46,7 @@ Type `/help` inside an interactive session to print the command list. Typing `/`
 
 | Command | Aliases | Arguments | Behavior |
 |---|---|---|---|
-| `/mode` | None | None | Switches the active permission mode (`default`, `acceptEdits`, `plan`, `auto`, `dontAsk`, `bypassPermissions`). |
+| `/mode` | None | None | Switches the active permission mode (`default`, `acceptEdits`, `plan`, `auto`, `dontAsk`, or `bypassPermissions`). |
 | `/permissions` | `/perm`, `/rules` | None | Lists the active permission mode and `allow`, `ask`, and `deny` rules. |
 | `/allow` | None | `<rule>` | Adds a session-scoped allow rule, for example `/allow Bash(git *)`. |
 | `/deny` | None | `<rule>` | Adds a session-scoped deny rule, for example `/deny Bash(rm *)`. |
@@ -64,7 +64,7 @@ Type `/help` inside an interactive session to print the command list. Typing `/`
 | `/hooks` | None | None | Lists loaded lifecycle hooks and configuration errors. |
 | `/mcp` | None | None | Inspects MCP servers, runs `/mcp reload` to reconnect all servers, or runs `/mcp reconnect <server>`. |
 | `/skills` | None | `[name\|add\|remove]` | Lists skill sources, availability, and usage counts, prints a skill body, or installs and removes skills. |
-| `/plugins` | `/plugin` | None | Opens the plugins panel or runs `list`, `reload`, `add`, `install`, `remove`, `enable`, `disable`, `trust`, `untrust`, or `marketplace` actions. |
+| `/plugins` | `/plugin` | None | Opens the plugins panel or runs `list`, `reload`, `add`, `install`, `remove`, `enable`, `disable`, `trust`, `untrust`, or `marketplace`. |
 | `/memory` | None | None | Opens the memory panel or runs `status`, `list`, `show`, `delete`, `verify`, `rehash`, or `consolidate`. |
 | `/agents` | None | None | Lists built-in, user, project, and plugin named agent definitions. |
 | `/tasks` | None | None | Displays the full planned task list for the session. |
@@ -76,11 +76,13 @@ Type `/help` inside an interactive session to print the command list. Typing `/`
 
 ### Composer workflows
 
-- **Local shell escape (`!cmd`)**: Prefix a prompt with `!` to run a shell command directly in the active local workspace or remote SSH target. Local shell escapes bypass `plan` mode, redact detected secrets, and inject bounded output into the next conversation turn.
-- **File path completion (`@path`)**: Type `@` to open the inline completion menu for workspace file paths.
-- **Multimodal attachments (`/attach`, drag-and-drop, clipboard paste).** Run `/attach <path> [prompt]`, drop files onto the fullscreen composer, or press `Ctrl+V` or `Alt+V` to paste clipboard images and file paths into the next turn.
+Use these composer shortcuts inside an interactive session:
+
+- **Local shell escape (`!cmd`).** Prefix a prompt with `!` to run a shell command in the local workspace or remote SSH target. Local shell escapes bypass `plan` mode, redact detected secrets, and inject bounded output into the next turn.
+- **File path completion (`@path`).** Type `@` to open the inline completion menu for workspace file paths.
+- **Multimodal attachments (`/attach`).** Run `/attach <path> [prompt]`, drop files onto the fullscreen composer, or press `Ctrl+V` or `Alt+V` to paste clipboard images and file paths into the next turn.
 - **Turn queue.** Submit follow-up input while a turn is running. Penna holds it in an ordered queue and delivers it at the next turn boundary without aborting active work.
-- **Multiline input**: Press `Alt+Enter` or `Ctrl+J` in any terminal. `Shift+Enter` also inserts a newline when the terminal supports the kitty keyboard protocol.
+- **Multiline input.** Press `Alt+Enter` or `Ctrl+J` in any terminal. `Shift+Enter` also inserts a newline when the terminal supports the kitty keyboard protocol.
 
 ### Key bindings
 
@@ -97,14 +99,14 @@ Type `/help` inside an interactive session to print the command list. Typing `/`
 | `Ctrl+D` | Composer | Deletes forward when input is non-empty, or exits when empty (press twice in fullscreen mode). |
 | `Esc` twice | Idle empty composer | Opens `/rewind`. |
 | `?` | Empty composer | Toggles the keyboard shortcuts overlay. |
-| `PageUp` / `PageDown` | Anywhere | Scrolls the transcript by one viewport height. |
-| `Ctrl+Home` / `Ctrl+End` | Outside text fields | Jumps to the top or bottom of the transcript. |
+| `PageUp` or `PageDown` | Anywhere | Scrolls the transcript by one viewport height. |
+| `Ctrl+Home` or `Ctrl+End` | Outside text fields | Jumps to the top or bottom of the transcript. |
 | `Up` | Empty composer | Recalls the previous submitted prompt from input history. |
 | `Down` | Empty composer | Moves focus into the live task dock below the status bar when items exist. |
 
 ### Modal panel navigation
 
-Interactive panels (`/settings`, `/model`, `/memory`, `/plugins`, `/jobs`) use a six-key directional **Slot-Action List** with no single-letter hotkeys:
+Interactive panels (`/settings`, `/model`, `/memory`, `/plugins`, and `/jobs`) use a six-key directional **Slot-Action List** with no single-letter hotkeys:
 
 - `Up` and `Down` move between rows.
 - `Left` and `Right` select actions in the focused row's inline action strip.
@@ -121,17 +123,17 @@ Tools marked **Deferred** keep their full schemas out of the initial system prom
 
 | Tool | Deferred | Purpose |
 |---|---|---|
-| `Read` | No | Reads text files, line ranges, Office and PDF documents, Jupyter notebooks, and images (magic-byte detected base64 attachments). |
-| `Write` | No | Creates, overwrites, or deletes workspace files (and memory topic files inside configured memory directories). |
-| `Edit` | No | Performs exact string replacements with CRLF/LF, trailing-whitespace, quote-folding, and optional reindent tolerance. |
+| `Read` | No | Reads text files, line ranges, Office and PDF documents, Jupyter notebooks, and images (magic-byte verified base64 attachments). |
+| `Write` | No | Creates, overwrites, or deletes workspace files and memory topic files inside configured memory directories. |
+| `Edit` | No | Performs exact string replacements with CRLF and LF, trailing-whitespace, quote-folding, and optional reindent tolerance. |
 | `Glob` | No | Finds files by glob pattern sorted newest first, skipping ignored directories and `.env` files. |
 | `Grep` | No | Runs regex content search with `content`, `files_with_matches`, and `count` modes. |
 | `NotebookEdit` | Yes | Performs cell-level replace, insert, and delete edits on Jupyter (`.ipynb`) notebooks locally and over SSH. |
-| `Bash` | No | Executes shell commands inside the active OS sandbox (or over the SSH remote pipe when `--ssh` is set). |
+| `Bash` | No | Executes shell commands inside the active OS sandbox, or over the SSH remote pipe when `--ssh` is set. |
 | `BashOutput` | Yes | Reads output from a detached background shell job. |
 | `Monitor` | No | Streams new stdout lines from a command or background shell job into the active turn. |
 | `KillShell` | No | Terminates a running background shell job. |
-| `WebFetch` | No | Fetches HTTP or HTTPS content with byte limits (`WEB_FETCH_MAX_BYTES`). |
+| `WebFetch` | No | Fetches HTTP or HTTPS content within `WEB_FETCH_MAX_BYTES`. |
 | `AskUser` | No | Prompts the user with structured questions or choice pickers. |
 | `ToolSearch` | No | Searches and activates deferred tool schemas on demand. |
 | `ReadSessionArchive` | Yes | Retrieves original conversation turns from the session WAL after compaction. |
@@ -141,7 +143,7 @@ Tools marked **Deferred** keep their full schemas out of the initial system prom
 
 ### `WebSearch` provider configuration
 
-Configure one provider under `webSearch` in user-scoped `~/.penna/settings.json` (project settings cannot set `webSearch`) or through environment variables.
+Configure one provider under `webSearch` in user-scoped `~/.penna/settings.json` or through environment variables. Project settings cannot set `webSearch`.
 
 | Provider | Default endpoint | Auth required | Environment variables |
 |---|---|---|---|
@@ -150,7 +152,7 @@ Configure one provider under `webSearch` in user-scoped `~/.penna/settings.json`
 | `tavily` | `https://api.tavily.com/search` | Yes | `TAVILY_API_KEY` |
 | `exa` | `https://api.exa.ai/search` | Yes | `EXA_API_KEY` |
 
-Override keys across providers use `PENNA_SEARCH_PROVIDER`, `PENNA_SEARCH_BASE_URL`, and `PENNA_SEARCH_API_KEY`. Supported JSON fields inside `webSearch` are `provider`, `base_url` (aliases `baseUrl`, `url`, `endpoint`), `api_key` (alias `apiKey`), `api_key_env` (alias `apiKeyEnv`), and `timeout_s` (aliases `timeoutS`, `timeout`, default `15.0`).
+Cross-provider override environment variables are `PENNA_SEARCH_PROVIDER`, `PENNA_SEARCH_BASE_URL`, and `PENNA_SEARCH_API_KEY`. Supported JSON fields inside `webSearch` are `provider`, `base_url` (aliases `baseUrl`, `url`, and `endpoint`), `api_key` (alias `apiKey`), `api_key_env` (alias `apiKeyEnv`), and `timeout_s` (aliases `timeoutS` and `timeout`, default `15.0`).
 
 ```json
 {

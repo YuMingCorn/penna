@@ -6,13 +6,13 @@
 
 ## 啟動 ACP 伺服器
 
-以 `acp` 子指令啟動 Penna：
+送出第一個提示前，先在 `~/.penna/settings.json` 設定至少一個模型節點。接著執行 `acp` 子指令啟動伺服器：
 
 ```bash
 penna acp
 ```
 
-伺服器在 `stdin` 與 `stdout` 上交換逐行分隔的 JSON-RPC 2.0 訊息，並將帶有 `[penna-acp]` 前綴的診斷紀錄寫入 `stderr`。送出第一個提示前，請先在 `~/.penna/settings.json` 設定至少一個模型節點。
+伺服器在 `stdin` 與 `stdout` 上交換逐行分隔的 JSON-RPC 2.0 訊息。帶有 `[penna-acp]` 前綴的診斷紀錄會寫入 `stderr`。
 
 ## 協定版本與能力宣告
 
@@ -40,18 +40,18 @@ Penna 於 `src/penna/cli/acp.py` 實作 `ACP_PROTOCOL_VERSION = 1`。回應 `ini
 
 ### 支援的 JSON-RPC 方法
 
-客戶端送往伺服器的請求與通知：
+伺服器接受以下客戶端請求與通知：
 
-- `initialize`：協商協定版本與能力。
-- `session/new`：針對 `cwd`（預設為伺服器工作目錄）建立新工作階段、啟動已設定的 MCP 伺服器，並回傳 `sessionId` 與 `modes`。
-- `session/load`：依 `sessionId` 恢復既有工作階段、透過 `session/update` 重播歷史訊息，並回傳 `modes`。
-- `session/prompt`：啟動回合並持續串流更新，直到回傳 `stopReason`。
-- `session/cancel`：取消指定工作階段進行中的提示。
+- `initialize` 協商協定版本與能力。
+- `session/new` 針對 `cwd`（預設為伺服器工作目錄）建立新工作階段、啟動已設定的 MCP 伺服器，並回傳 `sessionId` 與 `modes`。
+- `session/load` 依 `sessionId` 恢復既有工作階段、透過 `session/update` 重播歷史訊息，並回傳 `modes`。
+- `session/prompt` 啟動回合並持續串流更新，直到回傳 `stopReason`。
+- `session/cancel` 取消目標工作階段進行中的提示。
 
-伺服器送往客戶端的訊息：
+伺服器會送出以下訊息給客戶端：
 
-- `session/update` 通知：推送 `agent_message_chunk`、`agent_thought_chunk`、`tool_call`、`tool_call_update` 與 `plan` 更新。
-- `session/request_permission` 請求：將前景與背景權限詢問轉送給客戶端。
+- `session/update` 通知推送 `agent_message_chunk`、`agent_thought_chunk`、`tool_call`、`tool_call_update` 與 `plan` 更新。
+- `session/request_permission` 請求將前景與背景權限詢問轉送給客戶端。
 
 ## 權限模式、審批與停止原因
 
@@ -66,7 +66,7 @@ Penna 於 `src/penna/cli/acp.py` 實作 `ACP_PROTOCOL_VERSION = 1`。回應 `ini
 
 ### 權限選項對應
 
-`AcpPermissionBridge` 會將客戶端回傳的 `optionId` 轉換為 Penna `PermissionResult`：
+`AcpPermissionBridge` 將客戶端回傳的 `optionId` 轉換為 Penna `PermissionResult`。
 
 | 客戶端 `optionId` | Penna 裁決 |
 |---|---|
@@ -90,7 +90,7 @@ Penna 於 `src/penna/cli/acp.py` 實作 `ACP_PROTOCOL_VERSION = 1`。回應 `ini
 
 ## 客戶端設定範例
 
-設定支援 ACP 的編輯器啟動 `penna acp`。以 Zed（`settings.json`）為例：
+設定支援 ACP 的編輯器啟動 `penna acp`。以下為 Zed（`settings.json`）設定範例：
 
 ```json
 {
@@ -103,4 +103,4 @@ Penna 於 `src/penna/cli/acp.py` 實作 `ACP_PROTOCOL_VERSION = 1`。回應 `ini
 }
 ```
 
-若 Penna 安裝於虛擬環境或透過 `uv` 管理，請將 `command` 設為 `penna` 執行檔的絕對路徑，或在目標儲存庫目錄執行 `uv run penna acp`。
+若 Penna 安裝於虛擬環境或透過 `uv` 執行，將 `command` 設為 `penna` 執行檔的絕對路徑。你也可以在目標儲存庫根目錄執行 `uv run penna acp`。
