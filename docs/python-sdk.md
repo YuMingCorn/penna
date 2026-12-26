@@ -2,17 +2,19 @@
 
 [繁體中文](python-sdk.zh-TW.md)
 
-The `penna` package exposes the same async `query()` event stream that powers the TUI and CLI, so you can embed penna inside Python scripts, automation pipelines, or custom frontends.
+The `penna` package exposes the async `query()` event stream used by the TUI and CLI. You can embed it in Python scripts, automation pipelines, or custom frontends.
 
 ## Public top-level exports
+
+Import the public SDK symbols from the top-level `penna` package:
 
 ```python
 from penna import Agent, Event, OutputSchema, PermissionResult, query, __version__
 ```
 
----
+## Run a minimal query
 
-## Minimal example
+Create a model client, a session, and an `Agent`, then iterate over the events from `query()`:
 
 ```python
 import asyncio
@@ -34,7 +36,7 @@ async def main() -> None:
     agent = Agent.create(workdir, model, session)
 
     async def can_use_tool(req) -> PermissionResult:
-        # Inspect req.tool / req.args and decide whether to allow
+        # Inspect req.tool and req.args to decide whether to allow the call
         return PermissionResult(allow=True)
 
     try:
@@ -52,13 +54,11 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-Always call `await agent.services.aclose()` in a `finally` block to cleanly close HTTP clients, background shell jobs, MCP servers, and browser sessions.
+Call `await agent.services.aclose()` inside a `finally` block so HTTP clients, background shell jobs, MCP servers, and browser sessions close when the run ends.
 
----
+## Configure the agent
 
-## Configuring the agent
-
-`Agent.create(...)` accepts optional keyword arguments for full control:
+Pass `RunConfig`, `RuntimeServices`, and `system_prompt_extra` to `Agent.create(...)` for explicit control:
 
 ```python
 from penna.runtime.agent import Agent, RunConfig, RuntimeServices
@@ -73,49 +73,43 @@ agent = Agent.create(
 )
 ```
 
-### Updating settings between turns
+### Update settings between turns
 
-`agent.config` is frozen; update it safely with `agent.reconfigure(...)`:
+`agent.config` is immutable. Call `agent.reconfigure(...)` between turns to change settings:
 
 ```python
 agent.reconfigure(mode="acceptEdits", max_turns=40)
 ```
 
-`reconfigure` automatically invalidates the frozen system prompt cache or sidecar state whenever a prompt-affecting setting changes.
+Whenever a change affects the system prompt, `reconfigure()` invalidates the frozen system prefix cache and sidecar state.
 
----
+## Attach optional capabilities
 
-## Attaching optional capabilities
-
-Start minimal and attach only the modules your workflow needs:
+Start with a minimal `Agent` and attach only the capabilities your workflow uses.
 
 | Method | Purpose |
 |---|---|
-| `agent.use_project(project)` | Attach project instructions (`AGENTS.md`), skills, and scoped memory stores (`ProjectContext`). |
-| `agent.use_tasks(store, reminder_every=3)` | Enable session task-graph tools (`TaskCreate`, `TaskUpdate`, `TaskList`, `TaskGet`). |
-| `agent.enable_subagents(max_turns=50, defs=None)` | Enable foreground and background subagents (`Agent` tool) with built-in or custom `AgentDefs`. |
-| `agent.use_worktrees(manager)` | Enable git worktree isolation (`WorktreeManager`) with `MergeWorktree`, `EnterWorktree`, and `ExitWorktree`. |
-| `attach_plan_mode(agent, ...)` | Register model-initiated `EnterPlanMode` and `ExitPlanMode` tools (`penna.runtime.agent.wiring`). |
-| `agent.use_browser(session=None)` | Attach the optional Playwright `Browser` tool (requires `penna[browser]`). |
+| `agent.use_project(project)` | Attaches project instructions (`AGENTS.md`), skills, and scoped memory stores (`ProjectContext`). |
+| `agent.use_tasks(store, reminder_every=3)` | Enables session task-graph tools (`TaskCreate`, `TaskUpdate`, `TaskList`, and `TaskGet`). |
+| `agent.enable_subagents(max_turns=50, defs=None)` | Enables foreground and background subagents (`Agent` tool) with built-in or custom `AgentDefs`. |
+| `agent.use_worktrees(manager)` | Enables Git worktree isolation (`WorktreeManager`) with `MergeWorktree`, `EnterWorktree`, and `ExitWorktree`. |
+| `attach_plan_mode(agent, ...)` | Registers model-initiated `EnterPlanMode` and `ExitPlanMode` tools from `penna.runtime.agent.wiring`. |
+| `agent.use_browser(session=None)` | Attaches the optional Playwright `Browser` tool (requires `penna[browser]`). |
 
----
+## Consume typed events
 
-## Consuming typed events
+Every item yielded by `query()` is a typed `Event` subclass defined in `penna.utils.events`. Each event exposes `.type` and `.to_dict()`:
 
-Every item yielded by `query()` is a typed `Event` subclass (see `penna.utils.events`) with `.type` and `.to_dict()`:
+- **Streaming output.** `ThinkingDelta`, `TextDelta`, `ToolCallStart`, and `ToolCallArgsDelta`.
+- **Tool lifecycle.** `ToolCall`, `PermissionRequest`, `PermissionDecision`, `ToolProgress`, and `ToolResult`.
+- **Turn and session lifecycle.** `TurnStart`, `TurnEnd`, `Usage`, `CompactionStarted`, `CompactionDone`, `Notice`, `Error`, and `Done`.
+- **Background and orchestration.** `SubagentSpawned`, `SubagentBackgrounded`, `SubagentFinished`, `BackgroundJobDone`, `MonitorEvent`, `TaskChanged`, `WorktreeCreated`, and `WorktreeRemoved`.
 
-- **Streaming output:** `ThinkingDelta`, `TextDelta`, `ToolCallStart`, `ToolCallArgsDelta`
-- **Tool lifecycle:** `ToolCall`, `PermissionRequest`, `PermissionDecision`, `ToolProgress`, `ToolResult`
-- **Turn & session lifecycle:** `TurnStart`, `TurnEnd`, `Usage`, `CompactionStarted`, `CompactionDone`, `Notice`, `Error`, `Done`
-- **Background & orchestration:** `SubagentSpawned`, `SubagentBackgrounded`, `SubagentFinished`, `BackgroundJobDone`, `MonitorEvent`, `TaskChanged`, `WorktreeCreated`, `WorktreeRemoved`
+Call `event.to_dict()` on any event for serialization or structured logging.
 
-For serialization or logging, call `event.to_dict()` on any event.
+## Handle permission callbacks
 
----
-
-## Permission callback (`can_use_tool`)
-
-When a tool call requires user approval under the active permission mode, `query()` invokes your `can_use_tool(req)` callback:
+When a tool call requires approval under the active permission mode, `query()` calls `can_use_tool(req)`:
 
 ```python
 async def can_use_tool(req) -> PermissionResult:
@@ -124,15 +118,13 @@ async def can_use_tool(req) -> PermissionResult:
     return PermissionResult(allow=False, message="Read-only automation run")
 ```
 
-If you omit `can_use_tool` in non-interactive runs, use `RunConfig(mode="plan")` or `RunConfig(mode="dontAsk", deny_asks=True)` so unapproved mutations fail closed.
+If you omit `can_use_tool` in non-interactive runs, set `RunConfig(mode="plan")` or `RunConfig(mode="dontAsk", deny_asks=True)` so unapproved mutations fail closed.
 
----
+## Send multimodal attachments
 
-## Multimodal attachments
+Load workspace files or images with `penna.utils.attachments.load_file_attachment` and pass a list of `UserAttachment` objects to `query(..., attachments=...)`. Penna validates images by magic bytes and encodes them as multimodal content blocks. Non-image files are inlined up to `MAX_INLINE_TEXT_CHARS` or passed as disk references.
 
-Pass a list of `UserAttachment` objects (`penna.utils.attachments.load_file_attachment`) to `query(..., attachments=...)` to include images or workspace files in a user turn. Images are validated by magic bytes and encoded as multimodal content blocks; non-image files are inlined within `MAX_INLINE_TEXT_CHARS` or referenced safely on disk.
-
-## Structured JSON output (`output_schema`)
+## Constrain output with a JSON Schema
 
 Pass an `OutputSchema` to `query()` to constrain the final response to a JSON Schema:
 

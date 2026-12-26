@@ -1,18 +1,18 @@
-# Quick Start
+# Quick start
 
 [繁體中文](quick-start.zh-TW.md)
 
-This guide covers installing `penna`, connecting your first model endpoint, launching the TUI or local Web Studio, and running offline trace analysis.
+This guide shows how to install `penna`, connect your first model endpoint, launch the terminal UI or local Web Studio, and run offline trace analysis.
 
-> **Single-user design:** Install penna on your own machine and point it at your own model server. Do not run penna as a shared multi-user service.
+Install `penna` on your own machine and connect it to your own model server. Do not run `penna` as a shared multi-user service.
 
----
+## Install penna
 
-## 1. Install
+Source installations require Python 3.11 or newer. Prebuilt standalone executables require no Python runtime.
 
-penna requires **Python 3.11+** when installed from source. Prebuilt standalone executables require no Python runtime.
+### Install a prebuilt executable
 
-### One-line install (prebuilt executable, no Python required)
+Run the command for your operating system to install the standalone binary:
 
 ```powershell
 # Windows (PowerShell)
@@ -20,34 +20,37 @@ irm https://raw.githubusercontent.com/YuMingCorn/penna/master/install.ps1 | iex
 ```
 
 ```cmd
-:: Windows (Command Prompt / CMD)
+:: Windows (Command Prompt)
 curl -fsSL https://raw.githubusercontent.com/YuMingCorn/penna/master/install.cmd -o "%TEMP%\penna-install.cmd" && call "%TEMP%\penna-install.cmd" && del "%TEMP%\penna-install.cmd"
 ```
 
 ```bash
-# Linux (x64) / macOS (Apple Silicon)
+# Linux (x64) and macOS (Apple Silicon)
 curl -fsSL https://raw.githubusercontent.com/YuMingCorn/penna/master/install.sh | sh
 ```
 
-### From source (`uv` or `pip`)
+When the installer exits, run `penna --version` to verify the installation. The command prints the installed version number.
+
+### Install from source
+
+Install from source with `uv` or `pip`:
 
 ```bash
 uv tool install git+https://github.com/YuMingCorn/penna.git
-# or from a local clone
+# Or install from a local clone
 uv tool install .
 pip install -e .
 ```
 
-Optional extras:
+If you need the optional Playwright `Browser` tool, install the `browser` extra and Chromium:
 
 ```bash
-# Optional Playwright browser automation tool
 pip install "penna[browser] @ git+https://github.com/YuMingCorn/penna.git" && playwright install chromium
 ```
 
-### Prebuilt binaries & Windows installer
+### Download prebuilt binaries
 
-Download directly from [GitHub Releases](https://github.com/YuMingCorn/penna/releases/latest):
+Download release archives directly from [GitHub Releases](https://github.com/YuMingCorn/penna/releases/latest).
 
 | Platform | Archive |
 |---|---|
@@ -55,79 +58,75 @@ Download directly from [GitHub Releases](https://github.com/YuMingCorn/penna/rel
 | Linux x64 | `penna-linux-x64.tar.gz` (`penna`) |
 | macOS Apple Silicon | `penna-macos-arm64.tar.gz` (`penna`) |
 
-Note that standalone executables omit the optional Playwright `Browser` tool.
+Standalone executables omit the optional Playwright `Browser` tool.
 
----
+## Connect a model and start
 
-## 2. Connect a model and start
-
-Open a project directory and launch penna:
+Open a project directory and start `penna`:
 
 ```bash
 cd your-project
 penna
 ```
 
-A fresh install starts with an empty model pool so nothing connects until you configure an endpoint.
+A fresh installation starts with an empty model pool. Nothing connects to a remote endpoint until you configure one.
 
-### Option A: Interactive setup (`/model`)
+Your model server must support streaming `/chat/completions` with function calling, or implement a supported native Anthropic, Gemini, or OpenAI Codex API.
 
-All interactive panels use six-key D-pad navigation (`↑`/`↓`/`←`/`→`, `Enter`, `Esc`) with inline action strips and no single-letter hotkeys:
+### Configure a model interactively with `/model`
 
-1. Type `/model` to open the **Models** tab in `/settings`.
-2. Navigate to the bottom `[+ 新增模型…]` Creation Slot and press `Enter` to add a **Model Node** (pick a provider template or enter your own OpenAI-compatible, Anthropic, Gemini, or OpenAI Codex endpoint).
-3. Use a node's inline `[探測]` action or the top toolbar `[全部探測]` button to run a 5-second `GET /models` health probe.
-4. Assign a role route (`lead`, `subagent`, `classifier`, `compact`) or `tier1`/`tier2` tiers.
+Interactive panels use six-key directional navigation (`Up`, `Down`, `Left`, `Right`, `Enter`, and `Esc`) with inline row actions and no single-letter hotkeys.
 
-API keys are stored only in `~/.penna/.env` and never written to `settings.json`.
+1. Run `/model` to open the **Models** tab in **Settings**.
+2. Move to the bottom **[+ 新增模型…]** creation slot and press `Enter` to add a **Model Node**. Pick a provider template or enter an OpenAI-compatible, Anthropic, Gemini, or OpenAI Codex endpoint.
+3. Select the node's inline **[探測]** action or the toolbar **[全部探測]** button to run a 5-second `GET /models` health probe. The panel shows the measured latency or failure reason.
+4. Assign a role route (`lead`, `subagent`, `classifier`, or `compact`) or a model tier (`tier1` or `tier2`).
 
-### Option B: CLI setup wizard or launch flags
+Penna stores API keys in `~/.penna/.env` and never writes them to `settings.json`.
 
-Initialize `~/.penna/settings.json` and `~/.penna/.env` non-interactively:
+### Configure a model from the command line
+
+Initialize `~/.penna/settings.json` and `~/.penna/.env` without opening the TUI:
 
 ```bash
 penna setup --base-url http://127.0.0.1:11434/v1 --model qwen3-coder:30b --api-key ollama
 ```
 
-Or pass connection flags directly for a single run:
+To test a model for one session without saving it, pass connection flags directly:
 
 ```bash
 penna --base-url http://127.0.0.1:11434/v1 --model qwen3-coder:30b --api-key ollama
 ```
 
-> Your model server must support streaming `/chat/completions` with function calling, or implement a supported native Anthropic, Gemini, or OpenAI Codex API.
-
----
-
-## 3. Everyday CLI usage
+## Everyday CLI usage
 
 ### Interactive slash commands
 
-Type `/help` inside a session to list every slash command. Common zero-argument commands open interactive pickers or panels:
+Run `/help` inside a session to list every registered slash command. Common zero-argument commands open interactive pickers or panels:
 
-- `/model`: manage model nodes and role routes.
-- `/settings`: edit `Config`, `Models`, and `Constants` across `user` and `project` scopes.
-- `/mode`: switch permission modes.
-- `/attach <path> [prompt]`: attach an image or file to the next message (drag-and-drop and `Ctrl+V` or `Alt+V` clipboard paste also work in the fullscreen composer).
-- `/rewind`: branch conversation history, restore workspace files from a checkpoint, or both.
-- `/jobs`: open the History Inspector for running and recent background activity.
-- `/agents`: list named agent definitions.
-- `/plugins`, `/memory`, `/mcp`, `/trace`, `/diff`, `/context`, `/trust`.
+- `/model` manages model nodes and role routes.
+- `/settings` edits `Config`, `Models`, and `Constants` across `user` and `project` scopes.
+- `/mode` switches the active permission mode.
+- `/attach <path> [prompt]` attaches an image or file to the next message. You can also drop files onto the fullscreen composer or press `Ctrl+V` or `Alt+V` to paste from the clipboard.
+- `/rewind` branches conversation history, restores workspace files from a checkpoint, or performs both.
+- `/jobs` opens the **History Inspector** for running and recent background activity.
+- `/agents` lists named agent definitions.
+- `/plugins`, `/memory`, `/mcp`, `/trace`, `/diff`, `/context`, and `/trust` manage extensions, memory, diagnostics, and workspace trust.
 
 ### Local Web Studio (`penna web`)
 
-Launch the local browser interface bound to loopback (`127.0.0.1:8765` by default):
+Start the loopback browser interface on `127.0.0.1:8765`:
 
 ```bash
 penna web
 penna web --workdir /path/to/repo --port 8765 --no-browser
 ```
 
-The Web Studio shares the same `~/.penna/` state, model pool, memory store, and approval queue as the TUI. Drag-and-drop, clipboard paste, and image preview work directly in the browser composer.
+Web Studio shares `~/.penna/` state, the model pool, the memory store, and the approval queue with the TUI. Drag-and-drop, clipboard paste, and image previews work in the browser composer.
 
-### Single-shot & Unix pipe mode (`-p`)
+### Single-shot and Unix pipe mode (`-p`)
 
-Run penna headlessly in scripts or CI:
+Run a single prompt non-interactively in scripts or automation:
 
 ```bash
 penna -p "Summarize the failing tests" --output-format text
@@ -135,52 +134,48 @@ penna -p "Extract API routes" --output-format json --output-schema schema.json
 penna -p "Inspect build logs" --output-format stream-json
 ```
 
-Single-shot mode denies interactive prompts and exits `0` on `end_turn` or `1` otherwise. Untrusted project hooks, MCP servers, and rules are skipped unless you pass `--trust` or set `AGENT_TRUST=1`.
+Single-shot mode denies calls that require interactive approval. It exits `0` on `end_turn` and `1` otherwise. Project hooks, MCP servers, and project rules stay skipped in untrusted workspaces unless you pass `--trust` or set `AGENT_TRUST=1`.
 
-### CLI flags & subcommands
+### Common flags and subcommands
 
-Common flags: `--workdir`, `--ssh`, `--mode`, `--base-url`, `--model`, `--effort`, `--api-key`, `--output-format`, `--output-schema`, `--continue`, `--resume <id>`, `--tui`, `--no-tui`, `--trust`, `--allow-memory-write`, `--trace`, `--version`.
+Common flags are `--workdir`, `--ssh`, `--mode`, `--base-url`, `--model`, `--effort`, `--api-key`, `--output-format`, `--output-schema`, `--continue`, `--resume <id>`, `--tui`, `--no-tui`, `--trust`, `--allow-memory-write`, `--trace`, and `--version`.
 
 | Subcommand | Purpose |
 |---|---|
-| `penna setup` | Initialize `~/.penna/settings.json` and `~/.penna/.env` (alias: `--init`). |
-| `penna config [list\|get\|set\|reset]` | Read or write layered settings (`user`, `project`, `local`). |
-| `penna plugin [list\|add\|install\|remove\|enable\|disable\|trust\|untrust\|marketplace]` | Manage plugin packs and marketplaces (alias: `plugins`). |
-| `penna skills [name\|add\|remove]` | List, inspect, install, or remove skills. |
-| `penna trace [inspect\|cache\|diff\|replay\|export]` | Inspect, attribute KV-cache hits, diff, deterministically replay, or export execution traces (redacted by default; pass `--no-redact` to disable). |
-| `penna web [--host] [--port] [--workdir] [--no-browser]` | Start the local loopback Web Studio UI (`127.0.0.1:8765` by default). |
-| `penna acp` | Start the Agent Client Protocol (`stdio`) server. |
+| `penna setup` | Initializes `~/.penna/settings.json` and `~/.penna/.env` (alias `--init`). |
+| `penna config [list\|get\|set\|reset]` | Reads or writes layered settings (`user`, `project`, and `local`). |
+| `penna plugin [list\|add\|install\|remove\|enable\|disable\|trust\|untrust\|marketplace]` | Manages plugin packs and marketplaces (alias `plugins`). |
+| `penna skills [name\|add\|remove]` | Lists, inspects, installs, or removes skills. |
+| `penna trace [inspect\|cache\|diff\|replay\|export]` | Inspects, attributes KV-cache misses, diffs, replays, or exports traces. Secret redaction is on by default, and `--no-redact` disables it. |
+| `penna web [--host] [--port] [--workdir] [--no-browser]` | Starts the loopback Web Studio UI (`127.0.0.1:8765` by default). |
+| `penna acp` | Starts the Agent Client Protocol `stdio` server. |
 
----
+## Permission modes
 
-## 4. Permission modes
-
-Explicit allow/deny/ask rules always run before the mode default:
+Explicit `allow`, `deny`, and `ask` rules always evaluate before the mode default.
 
 | Mode | Behavior |
 |---|---|
-| `default` | Prompts before every mutating tool call. |
-| `acceptEdits` | Auto-approves ordinary workspace edits (excluding `.git`, `.penna/`, `~/.penna/`, `.env`, `AGENTS.md`); prompts for shell and other mutations. |
-| `plan` | Read-only mode. Hides mutating tools from the model and blocks all workspace changes. |
-| `auto` | Auto-approves read-only calls and non-sensitive workspace edits (backed by checkpoints/git); routes `Bash`, network, MCP, and external calls to the fail-closed `PermissionClassifier`. |
-| `dontAsk` | Denies any call that would prompt; read-only and rule-approved calls still run. |
-| `bypassPermissions` | Allows ordinary calls without prompting (`--mode bypass`). Hard deny rules, protected control-path guards, opaque shell wrappers, and worktree merges still require confirmation. |
+| `default` | Prompts before every state-mutating tool call. |
+| `acceptEdits` | Auto-approves ordinary workspace edits except `.git`, `.penna/`, `~/.penna/`, `.env`, and `AGENTS.md`. Prompts for shell commands and other mutations. |
+| `plan` | Enforces read-only access. Hides mutating tools from the model and blocks all workspace changes. |
+| `auto` | Auto-approves read-only calls and non-sensitive workspace edits backed by checkpoints and Git. Routes `Bash`, network, MCP, and external calls to the fail-closed `PermissionClassifier`. |
+| `dontAsk` | Denies any call that would prompt. Read-only and rule-approved calls still run. |
+| `bypassPermissions` | Allows ordinary calls without prompting (alias `--mode bypass`). Hard deny rules, protected control paths, opaque shell wrappers, and worktree merges still require confirmation. |
 
----
+## Opt-in execution tracing
 
-## 5. Opt-in execution tracing
+Execution trace recording is off by default (`trace_enabled = false`). Session WAL persistence stays on for `/resume`, `/rewind`, and crash recovery.
 
-Execution trace recording is **off by default** (`trace_enabled = false`), while lightweight session WAL persistence remains on for `/resume`, `/rewind`, and crash recovery.
-
-Enable full lossless tracing when debugging or collecting trajectories:
+Enable lossless tracing when debugging or collecting trajectories:
 
 ```bash
 penna --trace
-# or
+# Or set the environment variable
 PENNA_TRACE=1 penna
 ```
 
-You can also toggle tracing mid-session with `/trace`, then inspect, analyze, replay, or export recorded runs (secret redaction is enabled by default):
+You can toggle tracing mid-session with `/trace`. Inspect, analyze, replay, or export recorded runs with `penna trace` (secret redaction is on by default):
 
 ```bash
 penna trace inspect ~/.penna/projects/<workdir>/traces/<run-id> --html report.html
@@ -190,11 +185,9 @@ penna trace export ~/.penna/projects/<workdir>/traces/<run-id> -o out.jsonl --fo
 penna trace export ~/.penna/projects/<workdir>/traces/<run-id> -o out.ndjson --format atif
 ```
 
----
+## Next steps
 
-## 6. Next steps
-
-Read the feature guides under `docs/guides/` for full reference and setup details:
+Read the feature guides under `docs/guides/` for full command references and configuration details:
 
 - [Commands, shortcuts, and tools](guides/commands-and-tools.md)
 - [Hooks and OS sandboxing](guides/hooks-and-sandbox.md)

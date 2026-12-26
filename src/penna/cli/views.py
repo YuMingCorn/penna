@@ -671,7 +671,7 @@ def project_shell_rows(
         else:
             status = FAILED
 
-        if not pause_eviction and status in (DONE, STOPPED, FAILED) and fin_m is not None and now - fin_m > DONE_VISIBLE_S:
+        if not pause_eviction and status in (DONE, STOPPED, FAILED) and fin_m is not None and now > fin_m + DONE_VISIBLE_S:
             continue
 
         elapsed = max(0.0, (fin_m if fin_m is not None else now) - start_m)

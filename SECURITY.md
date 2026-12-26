@@ -2,18 +2,18 @@
 
 ## Supported versions
 
-Only the latest `0.10.x` release receives security fixes.
+Only the latest `0.11.x` release receives security fixes.
 
 | Version | Supported |
 |---|---|
-| `0.10.x` | Yes |
-| `< 0.10.0` | No |
+| `0.11.x` | Yes |
+| `< 0.11.0` | No |
 
 ## Deployment model
 
 Penna is a single-user local terminal agent. Do not expose Penna as a shared multi-user service or behind an unauthenticated network endpoint.
 
-The interactive TUI, model credentials, permission engine, and Session WAL stay on your local machine.
+The interactive TUI, local loopback Web Studio (`penna web`), model credentials, permission engine, and Session WAL stay on your local machine. `penna web` binds to `127.0.0.1` by default and validates request origins through `OriginGuardMiddleware`.
 
 ## Trust boundaries
 
