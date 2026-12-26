@@ -153,7 +153,11 @@ def content_text(content: object) -> str:
     if isinstance(content, str):
         return content
     if isinstance(content, list):
-        return " ".join(str(p.get("text") or "") for p in content if isinstance(p, dict))
+        return " ".join(
+            t
+            for p in content
+            if isinstance(p, dict) and p.get("type") == "text" and (t := str(p.get("text") or ""))
+        )
     return ""
 
 
@@ -625,6 +629,35 @@ def _apply_externalized_inputs(
                 cleared.append(str(new_tc.get("id") or ""))
 
 
+def _clear_old_user_images(
+    messages: list[dict[str, object]],
+    *,
+    tool_idx: Sequence[int],
+    kept: int,
+    cleared: list[str],
+) -> None:
+    user_img_idx = [
+        i for i, m in enumerate(messages) if m.get("role") == "user" and image_count(m.get("content")) > 0
+    ]
+    if not user_img_idx:
+        return
+    if kept > 0 and tool_idx:
+        cutoff = tool_idx[-kept] if len(tool_idx) > kept else 0
+    elif kept > 0:
+        user_all_idx = [i for i, m in enumerate(messages) if m.get("role") == "user"]
+        cutoff = user_all_idx[-kept] if len(user_all_idx) > kept else 0
+    else:
+        cutoff = len(messages)
+    last_user = max((i for i, m in enumerate(messages) if m.get("role") == "user"), default=-1)
+    for i in user_img_idx:
+        if i >= cutoff or (kept > 0 and i == last_user):
+            continue
+        new_content = without_images(messages[i].get("content"))
+        if new_content != messages[i].get("content"):
+            messages[i] = {**messages[i], "content": new_content}
+            cleared.append(f"user:{i}")
+
+
 def clear_old_tool_outputs(
     messages: list[dict[str, object]],
     keep: int,
@@ -683,6 +716,7 @@ def clear_old_tool_outputs(
         if len(placeholder) < len(content) and estimate_text(placeholder) < estimate_text(content):
             messages[i] = {**messages[i], "content": placeholder}
             cleared.append(call_id)
+    _clear_old_user_images(messages, tool_idx=tool_idx, kept=kept, cleared=cleared)
     if externalize_inputs:
         _apply_externalized_inputs(
             messages,
