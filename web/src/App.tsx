@@ -3,9 +3,13 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   FolderOpen,
+  GitBranch,
+  PanelLeft,
   Plus,
+  Search,
   Shield,
   ShieldAlert,
+  ShieldCheck,
 } from "lucide-react";
 import { api, PennaWsClient, type WsStatus } from "./api/client";
 import { isRasterImagePath } from "./api/imagePrep";
@@ -15,6 +19,7 @@ import { FilesView } from "./components/FilesView";
 import { FolderPickerModal } from "./components/FolderPickerModal";
 import { MemoryPanel } from "./components/MemoryPanel";
 import { ModelsSettingsPanel } from "./components/ModelsSettingsPanel";
+import { PennaWordmark, PixelQuill } from "./components/PixelQuill";
 import { PluginsPanel } from "./components/PluginsPanel";
 import { RewindPanel } from "./components/RewindPanel";
 import { NAV_ITEMS, Sidebar } from "./components/Sidebar";
@@ -69,6 +74,7 @@ export const App: React.FC = () => {
   const [activeProjectId, setActiveProjectId] = useState("");
   const [activeSessionId, setActiveSessionId] = useState("");
   const [activeTab, setActiveTab] = useState<ViewTab>("chat");
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [wsStatus, setWsStatus] = useState<WsStatus>("connecting");
 
   // Modals & Command Palette
@@ -1090,8 +1096,94 @@ export const App: React.FC = () => {
 
   return (
     <div className="ide-root">
+      <header className="app-header">
+        <div className="app-header-left">
+          <button
+            type="button"
+            className="app-brand"
+            onClick={() => setActiveTab("chat")}
+            title="回到對話主頁"
+          >
+            <PixelQuill size={20} />
+            <PennaWordmark />
+          </button>
+          <div className="app-header-tools">
+            <button
+              type="button"
+              className={`header-icon-btn${sidebarCollapsed ? "" : " active"}`}
+              onClick={() => setSidebarCollapsed((v) => !v)}
+              title={sidebarCollapsed ? "展開側邊欄" : "收合側邊欄"}
+              aria-label={sidebarCollapsed ? "展開側邊欄" : "收合側邊欄"}
+            >
+              <PanelLeft size={16} />
+            </button>
+            <button
+              type="button"
+              className="header-icon-btn"
+              onClick={() => setPaletteOpen(true)}
+              title="搜尋與指令面板 (Ctrl+K)"
+              aria-label="搜尋與指令面板"
+            >
+              <Search size={15} />
+            </button>
+          </div>
+        </div>
+
+        <div className="app-header-center">
+          {activeProject && (
+            <>
+              <span style={{ color: "var(--text-primary)", fontWeight: 500 }}>
+                {activeProject.name}
+              </span>
+              {activeSessionId && activeTab === "chat" && (
+                <>
+                  <span style={{ opacity: 0.4 }}>/</span>
+                  <span className="mono" style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                    {activeSessionId.slice(0, 12)}
+                  </span>
+                </>
+              )}
+            </>
+          )}
+        </div>
+
+        <div className="app-header-right">
+          {activeProject?.trust && (
+            <button
+              type="button"
+              className={`header-pill-btn${activeProject.trust.restricted ? " warn" : ""}`}
+              onClick={() => setTrustModalProjectId(activeProject.id)}
+              title="管理工作區信任狀態"
+            >
+              {activeProject.trust.restricted ? (
+                <ShieldAlert size={13} />
+              ) : (
+                <ShieldCheck size={13} color="var(--emerald)" />
+              )}
+              <span>
+                {activeProject.trust.restricted
+                  ? "受限模式"
+                  : activeProject.trust.status === "trusted"
+                    ? "已信任"
+                    : "開放"}
+              </span>
+            </button>
+          )}
+          <button
+            type="button"
+            className={`header-icon-btn${activeTab === "files" ? " active" : ""}`}
+            onClick={() => setActiveTab(activeTab === "files" ? "chat" : "files")}
+            title="切換檔案與 Git Diff (Alt+2)"
+            aria-label="切換檔案與 Git Diff"
+          >
+            <GitBranch size={15} />
+          </button>
+        </div>
+      </header>
+
       <div className="ide-body">
         <Sidebar
+          collapsed={sidebarCollapsed}
           projects={projects}
           activeProjectId={activeProjectId}
           activeSessionId={activeSessionId}
@@ -1111,24 +1203,24 @@ export const App: React.FC = () => {
           onRemoveProject={(pid) => void handleRemoveProject(pid)}
         />
 
-        <div className="main-pane">
-          {/* Persistent VS Code-style Restricted Mode Banner */}
+        <div className={`stage-frame${sidebarCollapsed ? " sidebar-collapsed" : ""}`}>
+          {/* Slim Restricted Mode Banner */}
           {activeProject?.trust?.restricted && (
             <div className="restricted-banner">
               <div className="restricted-banner-left">
                 <ShieldAlert size={14} color="var(--amber)" style={{ flexShrink: 0 }} />
                 <span>
-                  <strong>受限模式</strong>：偵測到 {activeProject.trust.risks.length}{" "}
-                  項專案設定，已暫時停用 Hooks、MCP、自訂端點與自動放行規則以保護本機安全。
+                  <strong>受限模式</strong> · 偵測到 {activeProject.trust.risks.length}{" "}
+                  項專案設定，已停用 Hooks、MCP、自訂端點與自動放行規則。
                 </span>
               </div>
               <button
                 type="button"
                 className="btn btn-warn"
-                style={{ padding: "3px 10px", fontSize: 11.5 }}
+                style={{ height: 26, padding: "0 10px", fontSize: 12 }}
                 onClick={() => setTrustModalProjectId(activeProject.id)}
               >
-                檢視並管理信任
+                管理信任
               </button>
             </div>
           )}
@@ -1142,7 +1234,6 @@ export const App: React.FC = () => {
               attachmentError={activeSessionId ? attachmentErrorBySession[activeSessionId] ?? "" : ""}
               approvals={sessionApprovals}
               questions={sessionQuestions}
-              wsStatus={wsStatus}
               onDraftChange={handleDraftChange}
               onSend={(text) => void handleSend(text)}
               onStop={() => void handleStop()}
@@ -1157,7 +1248,7 @@ export const App: React.FC = () => {
               onChangeMode={(m) => void handleChangeMode(m)}
               onChangeModel={(n) => void handleChangeModel(n)}
               onOpenFolder={() => setFolderPickerOpen(true)}
-              onInspectTrust={(proj) => setTrustModalProjectId(proj.id)}
+              onOpenPalette={() => setPaletteOpen(true)}
               onSelectTab={setActiveTab}
               onDecideApproval={handleDecideApproval}
               onAnswerQuestion={handleAnswerQuestion}

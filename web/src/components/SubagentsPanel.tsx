@@ -26,7 +26,7 @@ const renderTimelineItem = (item: TimelineItem, idx: number): React.ReactNode =>
   const toolName = typeof item.tool === "string" ? item.tool : typeof item.name === "string" ? item.name : "";
 
   return (
-    <div key={idx} className="card" style={{ marginBottom: 8, padding: "10px 12px", background: "var(--bg-subtle)" }}>
+    <div key={idx} className="flat-row">
       <div className="card-head" style={{ marginBottom: 6 }}>
         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
           <span className="badge badge-info">{kind}</span>
@@ -118,7 +118,11 @@ export const SubagentsPanel: React.FC<SubagentsPanelProps> = ({
   if (!projectId || !sessionId) {
     return (
       <div className="main-pane">
-        <div className="chat-empty">請先在左側選擇對話。</div>
+        <div className="empty-pane-state">
+          <Bot size={24} />
+          <div className="empty-pane-title">尚未選擇對話</div>
+          <div className="empty-pane-sub">從左側選擇一個對話以檢視背景 Subagents 與執行記錄。</div>
+        </div>
       </div>
     );
   }
@@ -128,7 +132,7 @@ export const SubagentsPanel: React.FC<SubagentsPanelProps> = ({
       <div className="topbar">
         <div className="topbar-left">
           <Bot size={16} color="var(--accent)" />
-          <strong>Subagents & 背景任務（History Inspector）</strong>
+          <span className="topbar-title">Subagents & 背景任務</span>
           <span className="badge badge-muted">{rows.length} 筆</span>
         </div>
         <div className="topbar-right">
@@ -139,9 +143,9 @@ export const SubagentsPanel: React.FC<SubagentsPanelProps> = ({
       </div>
 
       <div className="split-pane">
-        <div className="split-left" style={{ width: 320 }}>
+        <div className="split-left">
           {rows.length === 0 ? (
-            <div style={{ padding: 14, color: "var(--text-muted)", fontSize: 13 }}>
+            <div style={{ padding: "14px 8px", color: "var(--text-muted)", fontSize: 12.5 }}>
               目前此對話沒有執行中或已完成的 Subagent / 背景任務。
             </div>
           ) : (
@@ -214,9 +218,15 @@ export const SubagentsPanel: React.FC<SubagentsPanelProps> = ({
 
         <div className="split-right">
           {!detail ? (
-            <div className="chat-empty">點選左側任一 Subagent 檢視其結構化 Timeline 與完整輸出。</div>
+            <div className="empty-pane-state">
+              <Bot size={24} />
+              <div className="empty-pane-title">檢視 Subagent 執行軌跡</div>
+              <div className="empty-pane-sub">
+                點選左側任一 Subagent 或背景任務，即可檢視結構化 Timeline 與完整輸出。
+              </div>
+            </div>
           ) : (
-            <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
               <div className="card" style={{ marginBottom: 0 }}>
                 <div className="card-head">
                   <div>
@@ -225,28 +235,30 @@ export const SubagentsPanel: React.FC<SubagentsPanelProps> = ({
                       {detail.description || detail.activity}
                     </div>
                   </div>
-                  <div style={{ display: "flex", gap: 8 }}>
-                    <button
-                      type="button"
-                      className={`btn${!showRawLog ? " btn-primary" : ""}`}
-                      onClick={() => setShowRawLog(false)}
-                    >
-                      Timeline（{detail.timeline.items.length}）
-                    </button>
-                    <button
-                      type="button"
-                      className={`btn${showRawLog ? " btn-primary" : ""}`}
-                      onClick={() => setShowRawLog(true)}
-                    >
-                      <Terminal size={13} /> Raw Log（{detail.log.length}）
-                    </button>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                    <div className="subtabs">
+                      <button
+                        type="button"
+                        className={`subtab${!showRawLog ? " active" : ""}`}
+                        onClick={() => setShowRawLog(false)}
+                      >
+                        Timeline ({detail.timeline.items.length})
+                      </button>
+                      <button
+                        type="button"
+                        className={`subtab${showRawLog ? " active" : ""}`}
+                        onClick={() => setShowRawLog(true)}
+                      >
+                        <Terminal size={12} /> Raw Log ({detail.log.length})
+                      </button>
+                    </div>
                     {detail.stoppable && detail.status === "running" && (
                       <button
                         type="button"
                         className="btn btn-danger"
                         onClick={() => void handleStop(detail.id)}
                       >
-                        <Square size={13} /> 停止
+                        <Square size={12} /> 停止
                       </button>
                     )}
                   </div>
@@ -292,7 +304,7 @@ export const SubagentsPanel: React.FC<SubagentsPanelProps> = ({
                   {detail.timeline.items.length === 0 ? (
                     <div style={{ color: "var(--text-muted)", fontSize: 13 }}>尚無結構化 Timeline 事件。</div>
                   ) : (
-                    detail.timeline.items.map(renderTimelineItem)
+                    <div className="flat-list">{detail.timeline.items.map(renderTimelineItem)}</div>
                   )}
                 </div>
               )}

@@ -219,7 +219,7 @@ export const FilesView: React.FC<FilesViewProps> = ({
     const entries = treeMap[parentPath] ?? [];
     if (loadingDir[parentPath] && entries.length === 0) {
       return (
-        <div style={{ paddingLeft: 12 + depth * 14, fontSize: 12, color: "var(--text-muted)" }}>
+        <div style={{ paddingLeft: 8 + depth * 14, fontSize: 12, color: "var(--text-muted)" }}>
           載入中...
         </div>
       );
@@ -268,6 +268,7 @@ export const FilesView: React.FC<FilesViewProps> = ({
               {entry.kind === "symlink" ? " →" : ""}
             </span>
             <span
+              className="tree-row-actions"
               style={{ display: "inline-flex", gap: 2 }}
               onClick={(e) => e.stopPropagation()}
             >
@@ -298,7 +299,11 @@ export const FilesView: React.FC<FilesViewProps> = ({
   if (!projectId) {
     return (
       <div className="main-pane">
-        <div className="chat-empty">請先在左側選擇專案。</div>
+        <div className="empty-pane-state">
+          <FolderOpen size={24} />
+          <div className="empty-pane-title">尚未選擇專案</div>
+          <div className="empty-pane-sub">從左側 Projects 清單選擇或開啟一個本機資料夾。</div>
+        </div>
       </div>
     );
   }
@@ -306,10 +311,13 @@ export const FilesView: React.FC<FilesViewProps> = ({
   return (
     <div className="main-pane">
       <div className="topbar">
-        <div className="topbar-left">
-          <strong>{projectName}</strong>
-          <span className="badge badge-muted">工作區檔案（手動編輯不受 AI 權限鎖阻擋）</span>
-          {selectedPath && <code style={{ fontSize: 12.5 }}>{selectedPath}</code>}
+        <div className="topbar-left" title="手動編輯工作區檔案不受 AI 權限模式阻擋">
+          <span className="topbar-title">{projectName}</span>
+          {selectedPath ? (
+            <span className="tag">{selectedPath}</span>
+          ) : (
+            <span className="topbar-subtitle">檔案與 Git Diff</span>
+          )}
           {dirty && <span className="badge badge-warn">未儲存</span>}
         </div>
         <div className="topbar-right">
@@ -349,11 +357,11 @@ export const FilesView: React.FC<FilesViewProps> = ({
           {selectedPath && onAttachToChat && (
             <button
               type="button"
-              className="btn-term"
+              className="btn"
               onClick={() => onAttachToChat(selectedPath)}
               title="將目前選取的工作區檔案附加到對話"
             >
-              <Paperclip size={12} /> 附加到對話
+              <Paperclip size={13} /> 附加到對話
             </button>
           )}
 
@@ -416,7 +424,13 @@ export const FilesView: React.FC<FilesViewProps> = ({
           {rightTab === "editor" && (
             <>
               {!fileData ? (
-                <div className="chat-empty">從左側選擇一個檔案開始檢視或直接編輯。</div>
+                <div className="empty-pane-state">
+                  <FileCode2 size={24} />
+                  <div className="empty-pane-title">選擇檔案以檢視或編輯</div>
+                  <div className="empty-pane-sub">
+                    支援直接修改儲存（Ctrl+S）、圖片預覽以及 HTML / SVG 沙盒預覽。
+                  </div>
+                </div>
               ) : fileData.imagePreviewable || isRasterImagePath(selectedPath) ? (
                 <div className="image-preview-pane">
                   <div className="image-preview-meta">
@@ -434,8 +448,12 @@ export const FilesView: React.FC<FilesViewProps> = ({
                   </div>
                 </div>
               ) : fileData.isBinary ? (
-                <div className="chat-empty">
-                  此檔案為二進位檔案（{(fileData.size / 1024).toFixed(1)} KB），不提供文字編輯。
+                <div className="empty-pane-state">
+                  <FileCode2 size={24} />
+                  <div className="empty-pane-title">二進位檔案</div>
+                  <div className="empty-pane-sub">
+                    此檔案大小為 {(fileData.size / 1024).toFixed(1)} KB，不提供純文字編輯。
+                  </div>
                 </div>
               ) : (
                 <div style={{ display: "flex", flexDirection: "column", height: "100%", gap: 8 }}>
