@@ -178,19 +178,25 @@ async def test_ws_hub_soft_drop_and_hard_disconnect_without_blocking_sibling() -
     fast_client = hub.register("fast", fast_ws)
     slow_client = hub.register("slow", slow_ws)
 
-    # Exceed soft threshold with droppable frames, yielding periodically so the fast client drains
+    # Exceed soft threshold with droppable frames, letting the fast sibling drain between batches
     for i in range(SOFT_QUEUE_FRAMES + 20):
         hub.broadcast("text_delta", {"text": f"chunk-{i}"}, droppable=True)
         if i % 32 == 0:
-            await asyncio.sleep(0)
+            async with asyncio.timeout(2.0):
+                while len(fast_ws.sent) <= i:
+                    await asyncio.sleep(0)
     hub.broadcast("session_running", {"running": False}, droppable=False)
 
-    await asyncio.sleep(0.05)
+    expected_fast = SOFT_QUEUE_FRAMES + 21
+    async with asyncio.timeout(2.0):
+        while len(fast_ws.sent) < expected_fast:
+            await asyncio.sleep(0)
 
     # Fast sibling receives every frame including critical event
     fast_types = [json.loads(raw)["type"] for raw in fast_ws.sent]
     assert "session_running" in fast_types
-    assert len(fast_ws.sent) == SOFT_QUEUE_FRAMES + 21
+    assert fast_client.dropped_count == 0
+    assert len(fast_ws.sent) == expected_fast
 
     # Slow client dropped excess droppable frames above SOFT_QUEUE_FRAMES
     assert slow_client.dropped_count > 0
@@ -199,9 +205,13 @@ async def test_ws_hub_soft_drop_and_hard_disconnect_without_blocking_sibling() -
     for i in range(HARD_QUEUE_FRAMES + 10):
         hub.broadcast("tool_result", {"i": i}, droppable=False)
         if i % 64 == 0:
-            await asyncio.sleep(0)
+            async with asyncio.timeout(2.0):
+                while len(fast_ws.sent) < expected_fast + i + 1:
+                    await asyncio.sleep(0)
 
-    await asyncio.sleep(0.05)
+    async with asyncio.timeout(2.0):
+        while slow_ws.closed_code is None:
+            await asyncio.sleep(0)
     assert slow_ws.closed_code == 1008
     assert fast_ws.closed_code is None
 

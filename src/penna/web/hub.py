@@ -121,7 +121,8 @@ class WsClient:
                 if payload is None:
                     break
                 self._queued_bytes = max(0, self._queued_bytes - len(payload.encode("utf-8")))
-                await asyncio.wait_for(self.socket.send_text(payload), timeout=WRITE_TIMEOUT_S)
+                async with asyncio.timeout(WRITE_TIMEOUT_S):
+                    await self.socket.send_text(payload)
         except (asyncio.CancelledError, TimeoutError, OSError, RuntimeError):
             pass
         finally:
