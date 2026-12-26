@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import os
 import shutil
@@ -260,6 +261,10 @@ def test_install_ps1_iex_fallback_scope_and_session_path(tmp_path: Path) -> None
         zf.write(sys.executable, arcname="penna.exe")
         zf.writestr("_internal/runtime_marker.txt", "v2")
 
+    payload_sha = hashlib.sha256(payload_zip.read_bytes()).hexdigest()
+    checksums_file = tmp_path / "SHA256SUMS.txt"
+    checksums_file.write_text(f"{payload_sha}  penna-windows-x64.zip\n", encoding="ascii")
+
     install_dir = tmp_path / "installed_penna"
     # Seed a prior install to verify idempotent replacement of both penna.exe and _internal/.
     (install_dir / "_internal").mkdir(parents=True)
@@ -269,6 +274,7 @@ def test_install_ps1_iex_fallback_scope_and_session_path(tmp_path: Path) -> None
 
     # Run inside an isolated PowerShell child process:
     # - curl.exe always fails with exit 35 (revocation offline), verifying --ssl-no-revoke retry AND IWR fallback.
+    # - Invoke-WebRequest serves the real payload zip and matching SHA256SUMS.txt.
     # - User PATH calls are intercepted so HKCU:\Environment\Path is never mutated.
     harness = f"""
 $ErrorActionPreference = "Continue"
@@ -286,7 +292,11 @@ function curl.exe {{
 function Invoke-WebRequest {{
     param([string]$Uri, [string]$OutFile, [switch]$UseBasicParsing, [int]$TimeoutSec)
     $script:iwrCalls++
-    Copy-Item -LiteralPath '{payload_zip}' -Destination $OutFile -Force
+    if ($Uri -like '*SHA256SUMS.txt') {{
+        Copy-Item -LiteralPath '{checksums_file}' -Destination $OutFile -Force
+    }} else {{
+        Copy-Item -LiteralPath '{payload_zip}' -Destination $OutFile -Force
+    }}
 }}
 
 $body = Get-Content -Raw -LiteralPath '{INSTALL_PS1}'
@@ -310,16 +320,17 @@ $resolved = (Get-Command penna -CommandType Application -ErrorAction Stop | Sele
 """
     env = os.environ.copy()
     env.pop("PENNA_VERSION", None)
+    env.pop("PENNA_SKIP_CHECKSUM", None)
     res = _run_ps(ps_exe, harness, env=env)
     assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
     data = json.loads(res.stdout.strip().splitlines()[-1])
 
-    assert data["curlCalls"] == 2, "Expected initial curl attempt plus --ssl-no-revoke retry"
+    assert data["curlCalls"] == 4, "Expected curl + --ssl-no-revoke retry for both archive and SHA256SUMS.txt"
     assert "--speed-limit|1024" in data["curlArgs"][0]
     assert "--speed-time|30" in data["curlArgs"][0]
     assert "--max-time|300" in data["curlArgs"][0]
     assert "--ssl-no-revoke" in data["curlArgs"][1]
-    assert data["iwrCalls"] == 1, "Expected fallback to Invoke-WebRequest after curl failure"
+    assert data["iwrCalls"] == 2, "Expected Invoke-WebRequest fallback for both archive and SHA256SUMS.txt"
     assert data["eapAfter"] == "Continue", "install.ps1 must not leak ErrorActionPreference='Stop'"
     assert data["progressAfter"] == "Continue", "install.ps1 must not leak ProgressPreference='SilentlyContinue'"
     assert data["exeExists"] is True
@@ -328,6 +339,60 @@ $resolved = (Get-Command penna -CommandType Application -ErrorAction Stop | Sele
     assert (install_dir / "_internal" / "runtime_marker.txt").read_text(encoding="utf-8") == "v2"
 
     assert "throw" in script_text
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="install.ps1 installs Windows penna.exe")
+def test_install_ps1_fails_closed_on_sha256_mismatch(tmp_path: Path) -> None:
+    ps_exe = _find_powershell()
+    if ps_exe is None:
+        pytest.skip("PowerShell not available")
+
+    payload_zip = tmp_path / "payload.zip"
+    with zipfile.ZipFile(payload_zip, "w") as zf:
+        zf.write(sys.executable, arcname="penna.exe")
+
+    bad_checksums = tmp_path / "SHA256SUMS.txt"
+    bad_checksums.write_text(("0" * 64) + "  penna-windows-x64.zip\n", encoding="ascii")
+
+    install_dir = tmp_path / "never_installed"
+    harness = f"""
+$ErrorActionPreference = "Continue"
+$env:PENNA_INSTALL_DIR = '{install_dir}'
+function curl.exe {{
+    $global:LASTEXITCODE = 22
+}}
+function Invoke-WebRequest {{
+    param([string]$Uri, [string]$OutFile, [switch]$UseBasicParsing, [int]$TimeoutSec)
+    if ($Uri -like '*SHA256SUMS.txt') {{
+        Copy-Item -LiteralPath '{bad_checksums}' -Destination $OutFile -Force
+    }} else {{
+        Copy-Item -LiteralPath '{payload_zip}' -Destination $OutFile -Force
+    }}
+}}
+$body = Get-Content -Raw -LiteralPath '{INSTALL_PS1}'
+$body = $body -replace 'Start-Sleep -Seconds \\$Delay', 'Start-Sleep -Milliseconds 1'
+$caught = $false
+$msg = ""
+try {{
+    Invoke-Expression $body 2>&1 | Out-Null
+}} catch {{
+    $caught = $true
+    $msg = $_.Exception.Message
+}}
+@{{
+    caught = $caught
+    msg = $msg
+    installDirExists = (Test-Path -LiteralPath '{install_dir}')
+}} | ConvertTo-Json -Compress
+"""
+    env = os.environ.copy()
+    env.pop("PENNA_SKIP_CHECKSUM", None)
+    res = _run_ps(ps_exe, harness, env=env)
+    assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
+    data = json.loads(res.stdout.strip().splitlines()[-1])
+    assert data["caught"] is True
+    assert "SHA-256" in data["msg"] or "mismatch" in data["msg"].lower()
+    assert data["installDirExists"] is False
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="install.cmd runs under Windows cmd.exe")
@@ -370,6 +435,7 @@ def test_install_cmd_is_ascii_and_updates_caller_path(tmp_path: Path) -> None:
     assert Path(resolved_lines[0]).resolve() == (install_dir / "penna.exe").resolve()
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="install.ps1 targets Windows x64")
 def test_install_ps1_failure_throws_without_killing_host(tmp_path: Path) -> None:
     ps_exe = _find_powershell()
     if ps_exe is None:
@@ -427,6 +493,9 @@ def test_install_sh_lf_syntax_and_fallback() -> None:
     assert "set -eu" in text
     assert "command -v curl" in text
     assert "command -v wget" in text
+    assert "SHA256SUMS.txt" in text
+    assert "sha256sum" in text
+    assert "shasum" in text
     assert "_internal" in text
     assert "ln -sfn" in text
     assert "uv tool install git+https://github.com/$REPO.git" in text

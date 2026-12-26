@@ -4,7 +4,7 @@ import sys
 from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal, overload
 
 from penna.cli.args import (
     parse_args,
@@ -29,19 +29,23 @@ if TYPE_CHECKING:
 
     from rich.console import Console
 
+    from penna.cli.commands import App
+    from penna.cli.input_layer import InputRouter
     from penna.cli.lifecycle import (
         RequestInterrupter,
+        ShutdownMode,
     )
     from penna.cli.render import (
         JsonOutput,
         Renderer,
     )
+    from penna.cli.screen.fullscreen import FullScreen
     from penna.cli.session_runner import (
-        ScreenProto,
         SessionHost,
         SessionRunState,
         StartupBufferProto,
     )
+    from penna.cli.tui_state import Choice
     from penna.context.config import Config, LoadedEnv
     from penna.context.project import InstructionFile
     from penna.context.settings import Settings
@@ -49,6 +53,7 @@ if TYPE_CHECKING:
     from penna.permission.engine import PermissionEngine
     from penna.permission.trust import TrustDecision
     from penna.runtime.agent.agent import Agent
+    from penna.sandbox.proxy import SandboxAllowlistProxy
     from penna.sandbox.sandbox import SandboxPolicy, SandboxStatus
     from penna.tools.remote import RemoteWorkspace
     from penna.utils import events as ev
@@ -108,7 +113,7 @@ _LAZY_IMPORTS: dict[str, tuple[str, str | None]] = {
 _MISSING = object()
 
 
-def __getattr__(name: str) -> Any:
+def __getattr__(name: str) -> object:
     spec = _LAZY_IMPORTS.get(name)
     if spec is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
@@ -119,12 +124,44 @@ def __getattr__(name: str) -> Any:
     return mod if attr_name is None else getattr(mod, attr_name)
 
 
-def _attr(name: str) -> Any:
+@overload
+def _attr(name: Literal["Text"]) -> Callable[..., object]: ...
+@overload
+def _attr(name: Literal["RichConsole"]) -> type[Console]: ...
+@overload
+def _attr(name: Literal["Choice"]) -> type[Choice]: ...
+@overload
+def _attr(name: Literal["JsonOutput"]) -> type[JsonOutput]: ...
+@overload
+def _attr(name: Literal["Renderer"]) -> type[Renderer]: ...
+@overload
+def _attr(name: Literal["InputRouter"]) -> type[InputRouter]: ...
+@overload
+def _attr(name: Literal["App"]) -> Callable[..., App]: ...
+@overload
+def _attr(name: Literal["ShutdownMode"]) -> type[ShutdownMode]: ...
+@overload
+def _attr(name: Literal["ev", "_session_runner"]) -> ModuleType: ...
+@overload
+def _attr(name: Literal["CLASSIFIER_DISABLED_JUDGES_REASON", "CLASSIFIER_UNAVAILABLE_ROUTE_REASON"]) -> str: ...
+@overload
+def _attr(name: Literal["load_env"]) -> Callable[[], LoadedEnv]: ...
+@overload
+def _attr(name: Literal["load_settings"]) -> Callable[..., Settings]: ...
+@overload
+def _attr(name: Literal["mode_changes"]) -> Callable[[str, str], dict[str, Any]]: ...
+@overload
+def _attr(name: Literal["run_plugin_subcommand"]) -> Callable[..., int | None]: ...
+@overload
+def _attr(name: Literal["repetition_config", "resolve_classifier_model", "diagnostic_warning", "render_approval_preview", "evaluate_slot_memory_policy", "run_config_subcommand", "has_blocking_non_daemon_threads", "_hard_exit"]) -> Callable[..., Any]: ...
+@overload
+def _attr(name: str) -> object: ...
+def _attr(name: str) -> object:
     val = globals().get(name, _MISSING)
     return __getattr__(name) if val is _MISSING else val
 
 
-def _print_errors(console: Console, errors, label: str = "設定檔讀取失敗") -> None:
+def _print_errors(console: Console, errors: Sequence[str], label: str = "設定檔讀取失敗") -> None:
     if not errors:
         return
     text_cls = _attr("Text")
@@ -155,7 +192,7 @@ async def connect_remote_target(args: argparse.Namespace) -> tuple[RemoteWorkspa
     return remote, instructions
 
 
-def _sync_user_file(console: Console, loaded: Any) -> None:
+def _sync_user_file(console: Console, loaded: LoadedEnv) -> None:
     """Create or update the complete User file (~/.penna/settings.json) and its baseline before settings are read.
     Never stops startup: a failure is printed and the file is read as it is."""
     from penna.context.user_file import sync_user_file
@@ -177,7 +214,7 @@ _SANDBOX_CONFIG_DEFAULTS: dict[str, Any] = {
 }
 
 
-def _resolve_sandbox_config(cfg: Any, settings: Any) -> dict[str, Any]:
+def _resolve_sandbox_config(cfg: Config, settings: Settings) -> dict[str, Any]:
     """Return sandbox config values with project/local overrides ignored when restrict_project is True."""
     values = {key: getattr(cfg, key) for key in _SANDBOX_CONFIG_DEFAULTS}
     if not getattr(cfg, "restrict_project", False):
@@ -189,7 +226,7 @@ def _resolve_sandbox_config(cfg: Any, settings: Any) -> dict[str, Any]:
     }
     safe_resolved = (
         resolve_config_settings(cfg.source_inputs, safe_layers, settings.generated_settings())
-        if getattr(cfg, "source_inputs", None) is not None
+        if cfg.source_inputs is not None
         else None
     )
     user_layer = settings.layers.get("user", {})
@@ -202,12 +239,12 @@ def _resolve_sandbox_config(cfg: Any, settings: Any) -> dict[str, Any]:
     return values
 
 
-async def _start_sandbox_proxy(agent: Agent) -> Any:
+async def _start_sandbox_proxy(agent: Agent) -> SandboxAllowlistProxy | None:
     """Start SandboxAllowlistProxy when network is disabled and allowed_domains is configured."""
     policy = agent.services.sandbox_policy
     if policy is None or policy.allow_network or not policy.allowed_domains or policy.proxy_url:
         return None
-    existing = getattr(agent.services, "sandbox_proxy", None)
+    existing = agent.services.sandbox_proxy
     if existing is not None:
         return existing
     from dataclasses import replace
@@ -663,12 +700,12 @@ def build(
 
 
 def _schedule_startup_memory_consolidation(
-    proj_store: Any,
-    pool: Any,
+    proj_store: object,
+    pool: object,
     *,
     workspace_root: Path,
-    session: Any = None,
-) -> Any:
+    session: object = None,
+) -> asyncio.Task[None]:
     import asyncio
 
     from penna.context.memory.extract import maybe_consolidate_project_store
@@ -681,9 +718,10 @@ def _schedule_startup_memory_consolidation(
         except asyncio.CancelledError:
             raise
         except (OSError, TimeoutError, RuntimeError, ValueError) as exc:
-            if session is not None:
+            log = getattr(session, "log", None)
+            if callable(log):
                 try:
-                    session.log("memory_consolidation_error", error=f"{type(exc).__name__}: {exc}")
+                    log("memory_consolidation_error", error=f"{type(exc).__name__}: {exc}")
                 except OSError:
                     pass
 
@@ -927,7 +965,7 @@ class _StartupBufferConsole:
         for args, kwargs in pending:
             self._console.print(*args, **kwargs)
 
-    def __getattr__(self, name: str) -> Any:
+    def __getattr__(self, name: str) -> object:
         return getattr(self._console, name)
 
 
@@ -1102,7 +1140,7 @@ class _AppHost:
         agent: Agent,
         cfg: Config,
         *,
-        screen: ScreenProto | None = None,
+        screen: FullScreen | None = None,
         startup_notices: StartupBufferProto | None = None,
     ) -> Awaitable[int]:
         return run_session(args, boot, console, agent, cfg, screen=screen, startup_notices=startup_notices)
@@ -1188,19 +1226,19 @@ class _AppHost:
 
     def setup_interactive_ui(
         self,
-        app: object,
+        app: App,
         console: Console,
         cfg: Config,
-        renderer: Renderer | JsonOutput,
-        screen: ScreenProto | None,
+        renderer: Renderer,
+        screen: FullScreen | None,
         interrupter: RequestInterrupter,
         loop: asyncio.AbstractEventLoop,
         unsub_ui_listeners: list[Callable[[], None]],
     ) -> Awaitable[tuple[Callable[[], None], Callable[[], None], Callable[[], None]]]:
         return _setup_interactive_ui(app, console, cfg, renderer, screen, interrupter, loop, unsub_ui_listeners)
 
-    def get_input_router_cls(self) -> type[object]:
-        cls: type[object] = _attr("InputRouter")
+    def get_input_router_cls(self) -> type[InputRouter]:
+        cls: type[InputRouter] = _attr("InputRouter")
         return cls
 
     def get_renderer_cls(self) -> type[Renderer]:
@@ -1269,11 +1307,11 @@ async def _run_print_mode(
 
 
 async def _setup_interactive_ui(
-    app: object,
+    app: App,
     console: Console,
     cfg: Config,
-    renderer: Renderer | JsonOutput,
-    screen: ScreenProto | None,
+    renderer: Renderer,
+    screen: FullScreen | None,
     interrupter: RequestInterrupter,
     loop: asyncio.AbstractEventLoop,
     unsub_ui_listeners: list[Callable[[], None]],
@@ -1291,7 +1329,7 @@ async def run_session(
     agent: Agent,
     cfg: Config,
     *,
-    screen: ScreenProto | None = None,
+    screen: FullScreen | None = None,
     startup_notices: StartupBufferProto | None = None,
 ) -> int:
     import asyncio
@@ -1322,7 +1360,7 @@ async def run_session(
     return ctx.state.exit_code
 
 
-def main(argv=None, *, boot: BootstrapState | None = None, args: argparse.Namespace | None = None,
+def main(argv: Sequence[str] | None = None, *, boot: BootstrapState | None = None, args: argparse.Namespace | None = None,
          decision: TrustDecision | None = None) -> None:
     import asyncio
 

@@ -242,7 +242,7 @@ def cmd_sessions(app: App, args: str) -> Result | None:
         c.print(Text(f"  … 只列最近 20 個（共 {len(files)} 個）", style="dim"))
     c.print(Text("輸入 /resume 可選擇並接續對話", style="dim"))
 
-def _message_text(content: Any) -> str:
+def _message_text(content: object) -> str:
     if isinstance(content, str):
         return content
     if isinstance(content, list):

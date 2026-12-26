@@ -9,7 +9,7 @@ import re
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 from penna.config.defaults import int_constant
 from penna.model.client import ModelClient
@@ -122,8 +122,28 @@ def context_window(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
+class ActivityRegistry(Protocol):
+    def register_activity(
+        self,
+        activity_id: str,
+        *,
+        kind: str,
+        model: str = ...,
+        summary: str = ...,
+        cancel_fn: Callable[[], None] | None = ...,
+    ) -> object: ...
+
+    def finish_activity(
+        self,
+        activity_id: str,
+        *,
+        status: str = ...,
+        summary: str = ...,
+    ) -> None: ...
+
+
 def _parse_json_verdict(text: str) -> tuple[str, str] | None:
-    data: Any = None
+    data: object = None
     try:
         data = extract_structured_json(text)
     except ValueError:
@@ -163,7 +183,7 @@ class PermissionClassifier:
     timeout: float = 20.0
     on_usage: Callable[[int, int], None] | None = None
     pool: ModelPool | None = None
-    activity_registry: Any = field(default=None, repr=False)
+    activity_registry: ActivityRegistry | None = field(default=None, repr=False)
     _sem: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(1), repr=False)
 
     async def classify(

@@ -9,7 +9,7 @@ from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from types import TracebackType
-from typing import Any, Literal
+from typing import Any, Literal, Protocol
 from urllib.parse import urlsplit
 
 PRIORITY_LEAD = 0
@@ -204,6 +204,12 @@ class SlotReservation:
             raise
 
 
+class EndpointMember(Protocol):
+    endpoint: Endpoint
+
+    def derived_concurrency(self) -> int: ...
+
+
 class Endpoint:
     def __init__(self) -> None:
         self.semaphore = ResizableSemaphore(1)
@@ -211,7 +217,7 @@ class Endpoint:
         self.background_subagent_semaphore = ResizableSemaphore(1)
         self.detected_dialect: str | None = None
         self.reported_slots: int | None = None
-        self.members: list[Any] = []
+        self.members: list[EndpointMember] = []
         self._reserved: int = 0
         self.slots_cache: SlotsProbeCache = SlotsProbeCache()
 
@@ -376,7 +382,7 @@ class Endpoint:
             async with self.subagent_semaphore:
                 yield
 
-    def adopt(self, member: Any) -> None:
+    def adopt(self, member: EndpointMember) -> None:
         old = member.endpoint
         if old is self:
             return
@@ -387,12 +393,12 @@ class Endpoint:
         self.members.append(member)
         self.refresh()
 
-    def detach(self, member: Any) -> None:
+    def detach(self, member: EndpointMember) -> None:
         if member in self.members:
             self.members.remove(member)
         self.refresh()
 
-    def replace_member(self, old_member: Any, new_member: Any) -> None:
+    def replace_member(self, old_member: EndpointMember, new_member: EndpointMember) -> None:
         if old_member in self.members:
             self.members.remove(old_member)
         prev = getattr(new_member, "endpoint", None)

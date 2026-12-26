@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from dataclasses import asdict, dataclass, field, fields
 from typing import Any, ClassVar, Literal
 
@@ -362,8 +362,8 @@ class SettingChanged(Event):
     old / new：改前改後的值（秘密欄位與網址密碼已遮掉）；source：誰改的（/mode、/config set、settings_panel、shift_tab …）。"""
     scope: str
     key: str
-    old: Any = None
-    new: Any = None
+    old: object = None
+    new: object = None
     source: str = ""
 
 
@@ -489,7 +489,7 @@ class Done(Event):
             self.terminal = make_terminal(self.stop_reason)
 
 
-async def stream_text(stream: Any, on_usage: Callable[[Usage], None] | None = None) -> str:
+async def stream_text(stream: AsyncIterator[Event], on_usage: Callable[[Usage], None] | None = None) -> str:
     parts: list[str] = []
     async for e in stream:
         if isinstance(e, TextDelta):

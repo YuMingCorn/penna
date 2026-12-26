@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import io
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from rich.console import Console, RenderableType
 
@@ -27,7 +27,7 @@ def cwidth(text: str) -> int:
     return get_cwidth(text)
 
 
-def probe_status(info: Any) -> str:
+def probe_status(info: object) -> str:
     """Format a probe result into status text without ever faking `OK (0ms)`."""
     if info is None:
         return UNPROBED
@@ -41,8 +41,9 @@ def probe_status(info: Any) -> str:
     return f"ERR {reason}"
 
 
-def probe_detail(info: Any) -> str:
-    ctx = f"{info.context_tokens:,} tokens" if getattr(info, "context_tokens", 0) else "視窗未知"
+def probe_detail(info: object) -> str:
+    ctx_val = getattr(info, "context_tokens", 0)
+    ctx = f"{ctx_val:,} tokens" if ctx_val else "視窗未知"
     raw_models = getattr(info, "models", None) or ()
     models = ", ".join(raw_models[:3]) + ("…" if len(raw_models) > 3 else "")
     slots = getattr(info, "slots", None)
@@ -50,7 +51,7 @@ def probe_detail(info: Any) -> str:
     return f"引擎 {getattr(info, 'dialect', '') or '—'} · {ctx}{slot_part} · 可用模型 {models or '(無)'}"
 
 
-def config_fingerprint(cfg: Any) -> tuple[Any, ...]:
+def config_fingerprint(cfg: object) -> tuple[object, ...]:
     """Stable hashable fingerprint of a node configuration for stale async probe rejection."""
     if cfg is None:
         return ()

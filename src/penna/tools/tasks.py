@@ -76,7 +76,7 @@ def _first(args: dict[str, Any], *keys: str) -> str | None:
     return None
 
 
-def _pick_raw(args: dict[str, Any], *keys: str) -> Any:
+def _pick_raw(args: dict[str, Any], *keys: str) -> object:
     for k in keys:
         if k in args and args[k] is not None:
             return args[k]
@@ -112,7 +112,7 @@ def _copy_text_field(args: dict[str, Any], out: dict[str, Any], target: str, *al
         out[target] = raw
 
 
-def _normalize_id(val: Any) -> str | None:
+def _normalize_id(val: object) -> str | None:
     if isinstance(val, bool) or not isinstance(val, (str, int)):
         return None
     s = str(val).strip().lstrip("#").strip()
@@ -132,7 +132,7 @@ def _ids(v: object) -> list[str]:
     return list(dict.fromkeys(i for i in out if i))
 
 
-def _status(v: Any) -> str | None:
+def _status(v: object) -> str | None:
     s = _text(v)
     if s is None:
         return None
@@ -140,7 +140,7 @@ def _status(v: Any) -> str | None:
     return STATUS_ALIASES.get(s, s)
 
 
-def _args(args: Any) -> dict[str, Any]:
+def _args(args: object) -> dict[str, Any]:
     return args if isinstance(args, dict) else {}
 
 
@@ -188,7 +188,7 @@ def _normalize_task_list_args(args: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def _metadata_value(raw: Any) -> tuple[dict[str, Any] | None, str | None]:
+def _metadata_value(raw: object) -> tuple[dict[str, Any] | None, str | None]:
     """回傳 (metadata, 錯誤訊息)。接受 dict 或內容是 JSON 物件的字串；None 表示沒給。"""
     if raw is None:
         return None, None

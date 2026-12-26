@@ -515,7 +515,7 @@ class SubagentTimeline:
                 return True
         return False
 
-    def observe(self, e: Any) -> None:
+    def observe(self, e: ev.Event) -> None:
         with self._lock:
             changed = False
             if isinstance(e, ev.ThinkingDelta):

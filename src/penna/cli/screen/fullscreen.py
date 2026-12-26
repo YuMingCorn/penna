@@ -111,15 +111,30 @@ from penna.config.primitives import env_raw
 
 if TYPE_CHECKING:
     from pathlib import Path
+    from typing import Protocol
 
+    from prompt_toolkit.buffer import Buffer
+    from prompt_toolkit.completion import Completer, Completion
+    from prompt_toolkit.history import History
+    from prompt_toolkit.input import Input
+    from prompt_toolkit.key_binding import KeyPressEvent
+    from prompt_toolkit.output import Output
     from rich.console import Console
     from rich.text import Text
 
     from penna.cli.ask_form import QuestionForm
     from penna.cli.bootstrap import BootstrapState
-    from penna.cli.input_layer import Choice
+    from penna.cli.history import PennaHistory
     from penna.cli.panels.btw import BtwOverlayState
+    from penna.cli.tui_state import Choice
     from penna.utils import events as ev
+
+    class _PanelLike(Protocol):
+        editing: bool
+        field: Buffer
+        redraw: Callable[[], None]
+
+        def render(self, width: int, height: int) -> Fragments: ...
 
 _NO_FIELD = ConditionalContainer(Window(), filter=Never())
 
@@ -157,7 +172,7 @@ CHOICE_PLACEHOLDER = "(type something)"
 
 class FullScreen:
     def __init__(self, *, commands: list[tuple[str, str]] | None = None, workdir: Path | None = None,
-                 history: Any = None, input: Any = None, output: Any = None, mouse: bool = True,
+                 history: History | PennaHistory | None = None, input: Input | None = None, output: Output | None = None, mouse: bool = True,
                  guard_s: float = CHOICE_GUARD_S, clock: Callable[[], float] = time.monotonic,
                  defer_completion: bool = False, boot: BootstrapState | None = None,
                  spinner_spec: SpinnerSpec | None = None,
@@ -215,7 +230,7 @@ class FullScreen:
         self.status_reserved_cells: int = 0
         self._mouse_enabled = bool(mouse)
         self.waiting: Callable[[], tuple[list[str], list[str]]] = lambda: ([], [])
-        self._default_waiting: Any = None
+        self._default_waiting: Callable[[], tuple[list[str], list[str]]] | None = None
         self.waiting_ordered: Callable[[], list[tuple[str, str]]] | None = None
         self.take_back: Callable[[], str | None] = lambda: None
         self.is_idle: Callable[[], bool] = lambda: True
@@ -223,9 +238,9 @@ class FullScreen:
         self.guard_s = guard_s
         self.clock = clock
         self.question: Question | None = None
-        self.panel: Any = None
+        self.panel: _PanelLike | None = None
         self.btw: BtwOverlayState | None = None
-        self._panel_done: asyncio.Future | None = None
+        self._panel_done: asyncio.Future[bool] | None = None
         self._panel_bound = False
         self._form_bound = False
         self._notice = ""
@@ -243,7 +258,7 @@ class FullScreen:
         self._dirty_epoch: dict[str, int] = {r: 0 for r in _DIRTY_REGIONS}
         self._status_cache: tuple[float, int, int, Fragments] = (-1e9, -1, 0, [])
         self.activity_digest_fn: Callable[[], Any] | None = None    # 閒置時檢查背景活動是否變動（更新狀態列與底部面板）
-        self._last_activity_digest: Any = None
+        self._last_activity_digest: object = None
         self._footer_fn: Callable[[int, str | None, bool], list[Text]] | None = None
         self.footer_selectable_fn: Callable[[str | None, bool], list[Any]] | None = None
         self.footer_next_expiry_fn: Callable[[], float | None] | None = None
@@ -260,7 +275,7 @@ class FullScreen:
         self._last_frame = -1e9
         self._frame_timer: asyncio.TimerHandle | None = None
         self._rendered_writes = 0
-        self._ticker: asyncio.Task | None = None
+        self._ticker: asyncio.Task[None] | None = None
         self._spin = 0
         self.spinner_spec: SpinnerSpec = spinner_spec or SpinnerSpec()
         self.editor_command: str | Sequence[str] | None = editor_command
@@ -273,7 +288,7 @@ class FullScreen:
         self._workdir = os.fspath(workdir) if workdir else os.getcwd()
         self.read_denied: Callable[[], Callable[[Path], bool] | None] | None = None
         self.is_remote: bool = False
-        self._completer_obj: Any = None
+        self._completer_obj: Completer | None = None
         # 啟動時指令清單還沒有（cli.app 在背景執行緒匯入）：每個按鍵都會要補全，補全器第一次建要匯入 input_layer，
         # 事件迴圈執行緒會卡在匯入鎖等背景執行緒。所以先不補全，set_commands 到了才開始
         self._completion_deferred = defer_completion
@@ -292,7 +307,7 @@ class FullScreen:
         self._panel_field: tuple[Window, Any] | None = None
         self.form: QuestionForm | None = None           # 全螢幕的 AskUser 表單，畫在輸出區
         self._form_fields: list[tuple[Window, Any]] = []
-        self._form_done: asyncio.Future | None = None
+        self._form_done: asyncio.Future[object] | None = None
         self._form_quiet = 0.0
         self.show_shortcuts = False
         self._pastes: dict[str, str] = {}       # 收合的標記 → 原文
@@ -453,7 +468,7 @@ class FullScreen:
             with set_app(self.app):   # start_completion 用 get_app()；啟動協程不在應用程式的 context 裡
                 buf.start_completion(select_first=False, complete_event=CompleteEvent(text_inserted=True))
 
-    def _completer(self) -> Any:
+    def _completer(self) -> Completer | None:
         if self.question is not None or self._completion_deferred:
             return None
         if self._completer_obj is None:
@@ -465,7 +480,7 @@ class FullScreen:
                                                  is_remote=lambda: self.is_remote)
         return self._completer_obj
 
-    def set_history(self, history: Any) -> None:
+    def set_history(self, history: History | PennaHistory) -> None:
         buf = self.input_area.buffer
         buf.history = history
         record = getattr(history, "record", None)
@@ -688,10 +703,10 @@ class FullScreen:
         self._frame_timer = None
         self.app.invalidate()
 
-    def _on_render_start(self, _app: Application) -> None:
+    def _on_render_start(self, _app: Application[object]) -> None:
         self._rendered_writes = self._writes
 
-    def _on_frame(self, _app: Application) -> None:
+    def _on_frame(self, _app: Application[object]) -> None:
         self._last_frame = time.monotonic()
         if self._kitty_pending and not self.closed and not self._exiting():
             self._kitty_pending = False
@@ -986,7 +1001,7 @@ class FullScreen:
         if self.ui.store.get().unseen_output and self.transcript.at_bottom():
             self.ui.store.update(unseen(False))
 
-    def _drop_notice(self, _buf: Any) -> None:
+    def _drop_notice(self, _buf: Buffer) -> None:
         self._armed = None
         self._notice = ""
         self._notice_until: float | None = None
@@ -999,7 +1014,7 @@ class FullScreen:
             return False
         return bool(self.input_area.text.strip())
 
-    def _on_draft_changed(self, _buf: Any) -> None:
+    def _on_draft_changed(self, _buf: Buffer) -> None:
         if self._swapping_draft:
             return
         if self._deferred_approvals > 0 and not self._has_composer_draft():
@@ -1219,7 +1234,7 @@ class FullScreen:
             return True
         return False
 
-    def _after_form_key(self, _event: Any, form: QuestionForm) -> None:
+    def _after_form_key(self, _event: KeyPressEvent, form: QuestionForm) -> None:
         if form.done:
             if self._form_done is not None and not self._form_done.done():
                 self._form_done.set_result(None)
@@ -1248,7 +1263,7 @@ class FullScreen:
             return False
         return True
 
-    def _commit_completion(self, chosen: Any, *, submit_if_command: bool) -> None:
+    def _commit_completion(self, chosen: Completion, *, submit_if_command: bool) -> None:
         buf = self.input_area.buffer
         had_space = " " in buf.text.strip()
         buf.apply_completion(chosen)
@@ -1261,7 +1276,7 @@ class FullScreen:
         self._submit()
 
     @staticmethod
-    def _unambiguous(buf: Any, completions: list[Any]) -> Any:
+    def _unambiguous(buf: Buffer, completions: list[Completion]) -> Completion | None:
         """沒有用方向鍵選的時候，Enter 只在不會改掉使用者打的字時才補全：@ 路徑照舊補第一個；
         斜線指令要是唯一的候選、而且是打的字往後補，不然照打的送出（/<skill> 不會被換成相近的內建指令）。"""
         return unambiguous_completion(buf, completions)
@@ -1376,7 +1391,7 @@ class FullScreen:
                 self.notice = notice
                 self.app.invalidate()
 
-    async def open_panel(self, panel: Any) -> bool:
+    async def open_panel(self, panel: _PanelLike) -> bool:
         async with self._ask_lock:
             if self.closed:
                 return False

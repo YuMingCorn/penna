@@ -7,7 +7,7 @@
 ## 公開頂層匯出
 
 ```python
-from penna import Agent, Event, PermissionResult, query, __version__
+from penna import Agent, Event, OutputSchema, PermissionResult, query, __version__
 ```
 
 ---
@@ -122,3 +122,25 @@ async def can_use_tool(req) -> PermissionResult:
 ```
 
 非互動腳本若不提供 `can_use_tool`，建議使用 `RunConfig(mode="plan")` 或 `RunConfig(mode="dontAsk", deny_asks=True)`，確保未核准的寫入預設失敗關閉。
+
+---
+
+## 結構化 JSON 輸出（`output_schema`）
+
+傳入 `OutputSchema` 給 `query()`，即可將最終回應限制為指定的 JSON Schema：
+
+```python
+from penna import OutputSchema, query
+
+schema = OutputSchema(
+    name="summary",
+    schema={
+        "type": "object",
+        "properties": {"status": {"type": "string"}, "issues": {"type": "array", "items": {"type": "string"}}},
+        "required": ["status", "issues"],
+    },
+)
+
+async for event in query("Inspect test failures", agent, output_schema=schema):
+    ...
+```

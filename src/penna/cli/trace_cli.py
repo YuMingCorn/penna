@@ -6,7 +6,7 @@ import argparse
 import json
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TextIO
 
 from penna.runtime.core.replay import (
     ReplayReport,
@@ -29,7 +29,7 @@ if TYPE_CHECKING:
     from rich.console import Console
 
 
-def _make_console(stream: Any = None) -> Console:
+def _make_console(stream: TextIO | None = None) -> Console:
     from rich.console import Console
 
     return Console(file=stream or sys.stdout, highlight=False, soft_wrap=True)
@@ -265,13 +265,13 @@ def _print_replay_rich(report: ReplayReport, console: Console, exported_path: Pa
         console.print(tbl)
 
 
-def _emit_json(payload: dict[str, Any], stream: Any = None) -> None:
+def _emit_json(payload: dict[str, Any], stream: TextIO | None = None) -> None:
     out = stream or sys.stdout
     out.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
     out.flush()
 
 
-def _cmd_inspect(argv: list[str], stream: Any) -> int:
+def _cmd_inspect(argv: list[str], stream: TextIO | None) -> int:
     ns = _build_inspect_parser().parse_args(argv)
     redact = not ns.no_redact
     secrets = env_known_secrets() if redact else ()
@@ -294,7 +294,7 @@ def _cmd_inspect(argv: list[str], stream: Any) -> int:
     return 0
 
 
-def _cmd_cache(argv: list[str], stream: Any) -> int:
+def _cmd_cache(argv: list[str], stream: TextIO | None) -> int:
     ns = _build_cache_parser().parse_args(argv)
     redact = not ns.no_redact
     secrets = env_known_secrets() if redact else ()
@@ -306,7 +306,7 @@ def _cmd_cache(argv: list[str], stream: Any) -> int:
     return 0
 
 
-def _cmd_diff(argv: list[str], stream: Any) -> int:
+def _cmd_diff(argv: list[str], stream: TextIO | None) -> int:
     ns = _build_diff_parser().parse_args(argv)
     redact = not ns.no_redact
     secrets = env_known_secrets() if redact else ()
@@ -318,7 +318,7 @@ def _cmd_diff(argv: list[str], stream: Any) -> int:
     return 0
 
 
-def _cmd_replay(argv: list[str], stream: Any) -> int:
+def _cmd_replay(argv: list[str], stream: TextIO | None) -> int:
     ns = _build_replay_parser().parse_args(argv)
     redact = not ns.no_redact
     secrets = env_known_secrets() if redact else ()
@@ -340,7 +340,7 @@ def _cmd_replay(argv: list[str], stream: Any) -> int:
     return 0
 
 
-def run_trace_cli(argv: list[str], *, stream: Any = None) -> int:
+def run_trace_cli(argv: list[str], *, stream: TextIO | None = None) -> int:
     """Dispatch `penna trace <subcommand> ...` without connecting to any model or loading config."""
     out = stream or sys.stdout
     if not argv or argv[0] in ("-h", "--help"):

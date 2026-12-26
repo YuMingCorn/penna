@@ -57,7 +57,7 @@ DIALECTS: dict[str, EngineDialect] = {d.name: d for d in (
 AUTO = "auto"
 
 
-def parse_engine(raw: Any) -> str:
+def parse_engine(raw: object) -> str:
     value = str(raw or "").strip().lower() or AUTO
     if value != AUTO and value not in DIALECTS:
         raise ValueError(f"引擎必須是 {AUTO}、{'、'.join(DIALECTS)} 之一，收到 {raw!r}")
@@ -130,7 +130,7 @@ class WindowFact:
         return WINDOW_SOURCE_LABELS.get(self.source, self.source)
 
 
-def _positive(value: Any) -> int | None:
+def _positive(value: object) -> int | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     if isinstance(value, float) and not math.isfinite(value):
@@ -139,7 +139,7 @@ def _positive(value: Any) -> int | None:
     return n if n > 0 else None
 
 
-def _positive_slot(value: Any) -> int | None:
+def _positive_slot(value: object) -> int | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     if isinstance(value, float) and not math.isfinite(value):
@@ -221,7 +221,7 @@ _PROPS_SAMPLING_MAP: tuple[tuple[str, str], ...] = (
 )
 
 
-def _finite_number(value: Any) -> int | float | None:
+def _finite_number(value: object) -> int | float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     if isinstance(value, float) and not math.isfinite(value):

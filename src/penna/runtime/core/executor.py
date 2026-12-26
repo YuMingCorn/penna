@@ -29,6 +29,7 @@ from penna.utils.json_text import loads_untrusted
 
 if TYPE_CHECKING:
     from penna.runtime.agent.agent import Agent
+    from penna.tools.base import Runner
 
 NO_EARLY_LAUNCH = frozenset({"Agent"})
 
@@ -148,8 +149,8 @@ class EventQueue:
 
     def __init__(self, maxsize: int | None = None):
         self.maxsize = max(0, int_constant("EVENT_QUEUE_MAXSIZE") if maxsize is None else int(maxsize))
-        self._queue: asyncio.Queue[Any] = asyncio.Queue(self.maxsize)
-        self._overflow: deque[Any] = deque()
+        self._queue: asyncio.Queue[ev.Event] = asyncio.Queue(self.maxsize)
+        self._overflow: deque[ev.Event] = deque()
         self._space = asyncio.Event()
         self._space.set()
         self._closed = False
@@ -176,7 +177,7 @@ class EventQueue:
     def empty(self) -> bool:
         return self._queue.empty() and not self._overflow
 
-    def put(self, event: Any) -> None:
+    def put(self, event: ev.Event) -> None:
         if self._closed:
             return
         if self._overflow:
@@ -192,7 +193,7 @@ class EventQueue:
             for cb in tuple(self._item_waiters):
                 cb()
 
-    async def aput(self, event: Any) -> None:
+    async def aput(self, event: ev.Event) -> None:
         if self._closed:
             return
         while not self._closed and self.maxsize and (self._overflow or self._queue.full()):
@@ -200,12 +201,12 @@ class EventQueue:
             await self._space.wait()
         self.put(event)
 
-    def get_nowait(self) -> Any:
+    def get_nowait(self) -> ev.Event:
         item = self._queue.get_nowait()
         self._refill()
         return item
 
-    async def get(self) -> Any:
+    async def get(self) -> ev.Event:
         item = await self._queue.get()
         self._refill()
         return item
@@ -881,7 +882,7 @@ class StreamingToolExecutor:
 
         runner.add_done_callback(_on_done)
         unsub = self.queue._subscribe_item(wake.set)
-        result: Any = None
+        result: object = None
         try:
             while True:
                 while not self.queue.empty():
@@ -979,13 +980,16 @@ class StreamingToolExecutor:
                        duration_s=round(time.perf_counter() - started, 3), untruncated=None)
 
 
-def _sync_runner(run: Any) -> Callable[[dict[str, Any], ToolContext], Any] | None:
+def _sync_runner(run: Runner) -> Callable[[dict[str, Any], ToolContext], str | ToolOutput] | None:
     fn = getattr(run, "sync_fn", None)
     if not callable(fn):
         return None
 
-    def _call(args: dict[str, Any], ctx: ToolContext) -> Any:
-        return fn(args, ctx)
+    def _call(args: dict[str, Any], ctx: ToolContext) -> str | ToolOutput:
+        res = fn(args, ctx)
+        if not isinstance(res, (str, ToolOutput)):
+            raise TypeError(f"sync tool runner must return str or ToolOutput, got {type(res).__name__}")
+        return res
 
     return _call
 

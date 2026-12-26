@@ -18,7 +18,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol, overload
 
 if TYPE_CHECKING:
     from penna.trace.recorder import Trace
@@ -31,22 +31,42 @@ CATEGORIES = ("lifecycle", "path", "dataflow", "resource", "error")
 OBS_TYPE = "obs"
 _MAX_DEPTH = 6
 
-_TRACE_FACTORY: Callable[[Any], Any] | None = None
+class TraceableSession(Protocol):
+    @property
+    def persist(self) -> bool: ...
+    @property
+    def id(self) -> str: ...
+    @property
+    def traces_root(self) -> Path: ...
+    @property
+    def path(self) -> Path: ...
+    @property
+    def workdir(self) -> Path | None: ...
+    @property
+    def workspace_key(self) -> str | None: ...
+    @property
+    def sandbox_status(self) -> dict[str, Any] | None: ...
 
 
-def register_trace_factory(factory: Callable[[Any], Any]) -> None:
+_TRACE_FACTORY: Callable[[TraceableSession], Trace | None] | None = None
+
+
+def register_trace_factory(factory: Callable[[TraceableSession], Trace | None]) -> None:
     global _TRACE_FACTORY
     _TRACE_FACTORY = factory
 
 
-def trace_for_session(session: Any) -> Trace | None:
+def trace_for_session(session: TraceableSession) -> Trace | None:
     if _TRACE_FACTORY is None:
         return None
-    trace: Trace | None = _TRACE_FACTORY(session)
-    return trace
+    return _TRACE_FACTORY(session)
 
 
-def scrub(value: Any, depth: int = 0) -> Any:
+@overload
+def scrub(value: dict[str, Any], depth: int = 0) -> dict[str, Any]: ...
+@overload
+def scrub(value: object, depth: int = 0) -> object: ...
+def scrub(value: object, depth: int = 0) -> object:
     """把值轉成可寫進 JSON 的形式，字串都遮掉秘密。"""
     if isinstance(value, str):
         return redact(value)

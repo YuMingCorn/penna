@@ -11,7 +11,7 @@ import asyncio
 import inspect
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Literal
 
 from penna.cli.panels.common import (
     DIM,
@@ -37,6 +37,9 @@ from penna.cli.panels.widgets import (
     strip_is_narrow,
 )
 from penna.cli.theme import current_theme
+
+if TYPE_CHECKING:
+    from concurrent.futures import Future
 
 _INTEGRITY_LABELS: dict[str, tuple[str, str]] = {
     "ok": ("相符", OK),
@@ -134,7 +137,7 @@ class MemoryPanel:
         self._preview_sha256: str = ""
         self._preview_top = 0
         self._preview_last_max = 0
-        self._consolidate_task: Any = None
+        self._consolidate_task: asyncio.Task[object] | Future[object] | None = None
         self.refresh()
 
     @property
@@ -519,7 +522,7 @@ class MemoryPanel:
         self.refresh()
         self.message = (OK if ok else ERROR, msg)
 
-    def _apply_consolidate_result(self, res: Any) -> None:
+    def _apply_consolidate_result(self, res: object) -> None:
         ok, msg = (bool(res[0]), str(res[1])) if isinstance(res, tuple) else (
             bool(res),
             "整併完成" if res else "整併失敗",
@@ -551,10 +554,10 @@ class MemoryPanel:
         self.consolidating = True
         self.message = (MUTED, "正在整併專案記憶…")
 
-        async def _runner(awaitable: Awaitable[Any]) -> Any:
+        async def _runner(awaitable: Awaitable[object]) -> object:
             return await awaitable
 
-        def _done(fut: Any) -> None:
+        def _done(fut: asyncio.Future[object] | Future[object]) -> None:
             self.consolidating = False
             self._consolidate_task = None
             if self.closed or fut.cancelled():

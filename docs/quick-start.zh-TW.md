@@ -10,7 +10,7 @@
 
 ## 1. 安裝
 
-從原始碼安裝需要 **Python 3.11+**；預先建置的單檔執行檔不需 Python 環境。
+從原始碼安裝需要 **Python 3.11+**；預先建置的獨立執行檔不需 Python 環境。
 
 ### 一行安裝（預建執行檔，免安裝 Python）
 
@@ -55,7 +55,7 @@ pip install "penna[browser] @ git+https://github.com/YuMingCorn/penna.git" && pl
 | Linux x64 | `penna-linux-x64.tar.gz`（`penna`） |
 | macOS Apple Silicon | `penna-macos-arm64.tar.gz`（`penna`） |
 
-單檔執行檔不包含選配的 Playwright `Browser` 工具。
+獨立執行檔不包含選配的 Playwright `Browser` 工具。
 
 ---
 
@@ -72,9 +72,11 @@ penna
 
 ### 方式 A：互動式設定（`/model`）
 
+所有互動管理面板皆採 6 鍵方向鍵導覽（`↑`/`↓`/`←`/`→`、`Enter`、`Esc`）搭配行內動作條，不使用單鍵熱鍵：
+
 1. 輸入 `/model` 開啟 `/settings` 內的 **Models** 分頁。
-2. 按 `a` 新增模型節點（可選供應商範本，或手動填入 OpenAI 相容、Anthropic、Gemini、OpenAI Codex 端點）。
-3. 按 `p` 執行 5 秒 `GET /models` 健康探測。
+2. 移至列表尾端的 `[+ 新增模型…]` 建立槽位按 `Enter` 新增模型節點（可選供應商範本，或手動填入 OpenAI 相容、Anthropic、Gemini、OpenAI Codex 端點）。
+3. 選取節點行內 `[探測]` 或頂端工具列 `[全部探測]` 執行 5 秒 `GET /models` 健康探測。
 4. 指派角色路由（`lead`、`subagent`、`classifier`、`compact`）或 `tier1`/`tier2` 層級。
 
 API 金鑰只存放於 `~/.penna/.env`，不會寫入 `settings.json`。
@@ -107,7 +109,8 @@ penna --base-url http://127.0.0.1:11434/v1 --model qwen3-coder:30b --api-key oll
 - `/settings` — 編輯 `user` 與 `project` 範圍的 `Config`、`Models`、`Constants`
 - `/mode` — 切換權限模式
 - `/rewind` — 回溯對話分支與／或從檢查點還原工作區檔案
-- `/agents` — 檢視背景活動與具名子代理（`Alt+J`）
+- `/jobs` — 開啟背景活動紀錄檢視器（執行中／近期背景任務與子代理）
+- `/agents` — 檢視具名子代理（Named Agents）定義清單
 - `/plugins`、`/memory`、`/mcp`、`/trace`、`/diff`、`/context`、`/trust`
 
 ### 單次執行與管線模式（`-p`）
@@ -124,7 +127,7 @@ penna -p "Inspect build logs" --output-format stream-json
 
 ### 常用旗標與子指令
 
-常用旗標：`--workdir`、`--mode`、`--base-url`、`--model`、`--effort`、`--api-key`、`--output-format`、`--output-schema`、`--continue`、`--resume <id>`、`--tui`、`--no-tui`、`--trust`、`--allow-memory-write`、`--trace`、`--version`。
+常用旗標：`--workdir`、`--ssh`、`--mode`、`--base-url`、`--model`、`--effort`、`--api-key`、`--output-format`、`--output-schema`、`--continue`、`--resume <id>`、`--tui`、`--no-tui`、`--trust`、`--allow-memory-write`、`--trace`、`--version`。
 
 | 子指令 | 用途 |
 |---|---|
@@ -173,3 +176,15 @@ penna trace replay ~/.penna/projects/<workdir>/traces/<run-id> --strict
 penna trace export ~/.penna/projects/<workdir>/traces/<run-id> -o out.jsonl --format sft
 penna trace export ~/.penna/projects/<workdir>/traces/<run-id> -o out.ndjson --format atif
 ```
+
+---
+
+## 6. 延伸閱讀
+
+完整指令參考與進階設定請見 `docs/guides/`：
+
+- [指令、快捷鍵與工具](guides/commands-and-tools.md)
+- [Lifecycle Hooks 與 OS 沙盒](guides/hooks-and-sandbox.md)
+- [Skills 與 Plugin Packs](guides/skills-and-plugins.md)
+- [記憶、子代理與 Worktrees](guides/memory-and-subagents.md)
+- [編輯器 ACP 整合](guides/editor-acp.md)

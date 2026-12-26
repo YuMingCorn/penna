@@ -54,10 +54,10 @@ benchmarks/.tools/
 benchmarks/bench.local.json
 benchmarks/results/
 
-# Internal ADRs, changelog, docs subdirectories, and agent-workflow meta kept local only
+# Internal ADRs, internal docs subdirectories, and agent-workflow meta kept local only
 CODEBASE_MAP.md
 docs/*/
+!docs/guides/
 docs/TUI_DESIGN_SYSTEM.md
 .agents/
 AGENTS.md
-CHANGELOG.md

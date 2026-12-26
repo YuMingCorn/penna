@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
 
 from penna.config.spinner import (
     DEFAULT_SPINNER_PRESET,
@@ -117,7 +116,7 @@ def shimmer_fragments(
     return out
 
 
-def spinner_spec_from_config(cfg: Any) -> SpinnerSpec:
+def spinner_spec_from_config(cfg: object) -> SpinnerSpec:
     """Build a SpinnerSpec from a Config or config-like namespace."""
     if cfg is None:
         return SpinnerSpec()

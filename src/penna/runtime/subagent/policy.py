@@ -5,7 +5,7 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 from penna.config.defaults import int_constant
 from penna.config.modes import normalize_mode
@@ -22,6 +22,15 @@ from penna.utils import events as ev
 
 if TYPE_CHECKING:
     from penna.runtime.agent.agent import Agent
+    from penna.runtime.agent.config import AgentScope
+
+
+class _ChildSessionLike(Protocol):
+    @property
+    def messages(self) -> Sequence[Mapping[str, Any]]: ...
+
+    @property
+    def path(self) -> Path | str | None: ...
 
 EXCLUDED_TOOLS: frozenset[str] = frozenset({"Agent", "MergeWorktree"})
 TRUE_STRINGS: frozenset[str] = frozenset({"1", "true", "yes", "on"})
@@ -57,7 +66,7 @@ _SYNTHETIC_ASSISTANT_NOTES = frozenset({
 })
 
 
-def child_permission_mode(parent_mode: str, requested: Any) -> tuple[str | None, str]:
+def child_permission_mode(parent_mode: str, requested: object) -> tuple[str | None, str]:
     """決定子 agent 的權限模式，回傳 (模式, 說明)。
     沒指定時沿用父 agent；不認得的模式回傳 (None, 錯誤訊息)。這裡比 Claude Code 嚴：Claude Code 的子 agent 用自己定義裡
     寫的模式，只擋 bypassPermissions；penna 的模式是模型呼叫時自己挑的，所以父 agent 在 PARENT_MODE_WINS 裡的模式時，
@@ -106,7 +115,7 @@ def child_mode(parent_mode: str, args: dict[str, Any], adef: AgentDef | None) ->
     return (file_mode, file_note) if file_mode is not None and strictness(file_mode) > strictness(mode) else (mode, note)
 
 
-def truthy(value: Any) -> bool:
+def truthy(value: object) -> bool:
     if isinstance(value, str):
         return value.strip().lower() in TRUE_STRINGS
     return bool(value)
@@ -142,7 +151,7 @@ def escape_subagent_control_tags(text: str) -> str:
     return _CONTROL_TAG_RE.sub(r"&lt;\1>", text)
 
 
-def _message_text(content: Any) -> str:
+def _message_text(content: object) -> str:
     if isinstance(content, str):
         return content
     if isinstance(content, list):
@@ -180,7 +189,7 @@ def _compact_arg_hint(args: Mapping[str, Any]) -> str:
     return ""
 
 
-def _parse_tool_call_entry(tc: Any) -> tuple[str, str, dict[str, Any]] | None:
+def _parse_tool_call_entry(tc: object) -> tuple[str, str, dict[str, Any]] | None:
     if not isinstance(tc, Mapping):
         return None
     tc_id = str(tc.get("id") or "")
@@ -312,7 +321,7 @@ def format_subagent_report(
     note: str,
     *,
     metrics: Mapping[str, Any] | None = None,
-    child_session: Any = None,
+    child_session: _ChildSessionLike | None = None,
 ) -> tuple[str, str, int, str]:
     final = (done.final_text if done else "").strip()
     stop = done.stop_reason if done else "error"
@@ -418,7 +427,7 @@ def format_assigned_task(task: Task, *, read_only: bool) -> str:
 class SubagentSpawnPlan:
     desc: str
     prompt: str
-    adef: Any
+    adef: AgentDef | None
     dropped_tools: frozenset[str]
     mode: str
     note: str
@@ -430,7 +439,7 @@ class SubagentSpawnPlan:
     bound_task: Task | None
 
 
-def _resolve_isolation_mode(args: Mapping[str, Any], mode: str, adef: Any) -> tuple[str, bool] | ToolOutput:
+def _resolve_isolation_mode(args: Mapping[str, Any], mode: str, adef: AgentDef | None) -> tuple[str, bool] | ToolOutput:
     raw_iso = str(args.get("isolation") or "").strip().lower()
     if raw_iso and raw_iso not in ("auto", "worktree", "none", "shared"):
         return ToolOutput(
@@ -450,7 +459,7 @@ def _resolve_isolation_mode(args: Mapping[str, Any], mode: str, adef: Any) -> tu
     return iso_mode, worktree_disallowed
 
 
-def _check_budget_available(scope: Any) -> ToolOutput | None:
+def _check_budget_available(scope: AgentScope) -> ToolOutput | None:
     if scope.run.ledger.exhausted:
         return ToolOutput(
             f"Error: token budget exhausted ({scope.run.ledger.used}/{scope.run.ledger.budget} tokens); "

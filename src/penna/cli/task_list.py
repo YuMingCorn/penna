@@ -116,11 +116,12 @@ def _header(done: int, total: int, width: int) -> Text:
     return _crop_line(line, width)
 
 
-def _line(task: Any, width: int) -> Text:
+def _line(task: object, width: int) -> Text:
     status = str(getattr(task, "status", "pending"))
     visual = _visual_for(status)
     glyph_style = f"bold {current_theme().accent}" if visual.accent_glyph else visual.glyph_style
-    label = (getattr(task, "activeForm", "") or task.subject) if visual.use_active_form else task.subject
+    subject = str(getattr(task, "subject", ""))
+    label = (str(getattr(task, "activeForm", "") or subject)) if visual.use_active_form else subject
     line = Text(no_wrap=True)
     line.append(INDENT)
     line.append(visual.glyph, style=glyph_style)

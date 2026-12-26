@@ -86,7 +86,7 @@ _STOP_REASON_MAP: dict[str, str] = {
 class JsonRpcError(Exception):
     """Structured JSON-RPC 2.0 protocol error."""
 
-    def __init__(self, code: int, message: str, data: Any = None) -> None:
+    def __init__(self, code: int, message: str, data: object = None) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
@@ -99,11 +99,11 @@ class JsonRpcError(Exception):
         return err
 
 
-def jsonrpc_result(req_id: Any, result: Any) -> dict[str, Any]:
+def jsonrpc_result(req_id: object, result: object) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "id": req_id, "result": result}
 
 
-def jsonrpc_error(req_id: Any, code: int, message: str, data: Any = None) -> dict[str, Any]:
+def jsonrpc_error(req_id: object, code: int, message: str, data: object = None) -> dict[str, Any]:
     err: dict[str, Any] = {"code": code, "message": message}
     if data is not None:
         err["data"] = data
@@ -143,7 +143,7 @@ def _tool_title(name: str, args: dict[str, Any] | None = None) -> str:
     return name
 
 
-def _resolve_tool_path(workdir: Path, raw_path: Any) -> str | None:
+def _resolve_tool_path(workdir: Path, raw_path: object) -> str | None:
     if not isinstance(raw_path, str) or not raw_path.strip():
         return None
     p = Path(raw_path.strip())
@@ -254,7 +254,7 @@ def _tool_call_update_payload(
     return update
 
 
-def _extract_prompt_text(blocks: Any) -> str:
+def _extract_prompt_text(blocks: object) -> str:
     if isinstance(blocks, str):
         return blocks
     if not isinstance(blocks, list) or not blocks:
@@ -319,7 +319,7 @@ def _parse_permission_options(req: ev.PermissionRequest) -> list[dict[str, str]]
     return options
 
 
-def _translate_permission_response(req: ev.PermissionRequest, response: Any) -> PermissionResult:
+def _translate_permission_response(req: ev.PermissionRequest, response: object) -> PermissionResult:
     if not isinstance(response, dict):
         return PermissionResult(False, "Malformed permission response from ACP client", source="acp")
     outcome = response.get("outcome")
@@ -395,7 +395,7 @@ class AcpPermissionBridge:
         return handle_bg
 
 
-def _parse_tool_call_args(raw: Any) -> dict[str, Any]:
+def _parse_tool_call_args(raw: object) -> dict[str, Any]:
     if isinstance(raw, dict):
         return raw
     if isinstance(raw, str):
@@ -416,7 +416,7 @@ class AcpSessionState:
     tool_calls: dict[str, AcpToolCallMeta] = field(default_factory=dict)
     plan_entries: dict[str, dict[str, str]] = field(default_factory=dict)
     active_prompt: asyncio.Task[None] | None = None
-    active_prompt_id: Any = None
+    active_prompt_id: object = None
     cancelled: bool = False
 
     def mode_state(self) -> dict[str, Any]:
@@ -474,7 +474,7 @@ class AcpSessionState:
         return updates
 
 
-def _content_to_text(content: Any) -> str:
+def _content_to_text(content: object) -> str:
     if isinstance(content, str):
         return content
     if isinstance(content, list):
@@ -717,7 +717,7 @@ class AcpServer:
             self.send_update(state.session_id, update)
         return {"sessionId": state.session_id, "modes": state.mode_state()}
 
-    def _start_prompt(self, req_id: Any, params: dict[str, Any]) -> None:
+    def _start_prompt(self, req_id: object, params: dict[str, Any]) -> None:
         state = self._require_session(params)
         if state.active_prompt is not None and not state.active_prompt.done():
             raise JsonRpcError(INVALID_REQUEST, f"Session {state.session_id} already has an active prompt")
@@ -729,7 +729,7 @@ class AcpServer:
         self._prompt_tasks.add(task)
         task.add_done_callback(self._prompt_tasks.discard)
 
-    async def _run_prompt(self, req_id: Any, state: AcpSessionState, prompt_text: str) -> None:
+    async def _run_prompt(self, req_id: object, state: AcpSessionState, prompt_text: str) -> None:
         done: ev.Done | None = None
         agent = state.agent
         gen = None
@@ -772,7 +772,7 @@ class AcpServer:
             task.cancel()
         return {}
 
-    async def handle_message(self, msg: Any) -> None:
+    async def handle_message(self, msg: object) -> None:
         if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
             req_id = msg.get("id") if isinstance(msg, dict) else None
             self._emit(jsonrpc_error(req_id, INVALID_REQUEST, "Invalid JSON-RPC 2.0 message"))

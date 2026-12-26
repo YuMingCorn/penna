@@ -74,10 +74,10 @@ class SearchProvider(Protocol):
     ) -> tuple[str, str, dict[str, str], dict[str, Any] | None, dict[str, Any] | None]:
         ...
 
-    def parse_response(self, payload: Any, max_results: int) -> list[SearchResult]: ...
+    def parse_response(self, payload: object, max_results: int) -> list[SearchResult]: ...
 
 
-def _clean_text(raw: Any, limit: int) -> str:
+def _clean_text(raw: object, limit: int) -> str:
     if raw is None:
         return ""
     text = str(raw).replace("\x00", "")
@@ -108,7 +108,7 @@ def _append_path_if_bare(base_url: str, default_path: str) -> str:
     return base_url.rstrip("/")
 
 
-def _is_http_url(raw: Any) -> bool:
+def _is_http_url(raw: object) -> bool:
     if not isinstance(raw, str):
         return False
     try:
@@ -125,7 +125,7 @@ def _with_domain_filter(query: str, domains: tuple[str, ...]) -> str:
     return f"{query} ({clauses})" if len(domains) > 1 else f"{query} {clauses}"
 
 
-def _parse_entry_list(items: Any, *, snippet_keys: tuple[str, ...], date_keys: tuple[str, ...],
+def _parse_entry_list(items: object, *, snippet_keys: tuple[str, ...], date_keys: tuple[str, ...],
                       max_results: int, provider: str) -> list[SearchResult]:
     if not isinstance(items, list):
         raise SearchError(f"{provider} response results must be a list")
@@ -192,7 +192,7 @@ class SearXNGProvider:
         extra = {"Authorization": f"Bearer {config.api_key}"} if config.api_key else None
         return ("GET", self.endpoint_url(config), _base_headers(extra), params, None)
 
-    def parse_response(self, payload: Any, max_results: int) -> list[SearchResult]:
+    def parse_response(self, payload: object, max_results: int) -> list[SearchResult]:
         if not isinstance(payload, dict) or "results" not in payload:
             raise SearchError("searxng response must be a JSON object with a 'results' list")
         return _parse_entry_list(
@@ -228,7 +228,7 @@ class BraveProvider:
         headers = _base_headers({"X-Subscription-Token": config.api_key})
         return ("GET", self.endpoint_url(config), headers, params, None)
 
-    def parse_response(self, payload: Any, max_results: int) -> list[SearchResult]:
+    def parse_response(self, payload: object, max_results: int) -> list[SearchResult]:
         if not isinstance(payload, dict):
             raise SearchError("brave response must be a JSON object")
         web = payload.get("web")
@@ -278,7 +278,7 @@ class TavilyProvider:
         })
         return ("POST", self.endpoint_url(config), headers, None, body)
 
-    def parse_response(self, payload: Any, max_results: int) -> list[SearchResult]:
+    def parse_response(self, payload: object, max_results: int) -> list[SearchResult]:
         if not isinstance(payload, dict) or "results" not in payload:
             raise SearchError("tavily response must be a JSON object with a 'results' list")
         return _parse_entry_list(
@@ -321,7 +321,7 @@ class ExaProvider:
         })
         return ("POST", self.endpoint_url(config), headers, None, body)
 
-    def parse_response(self, payload: Any, max_results: int) -> list[SearchResult]:
+    def parse_response(self, payload: object, max_results: int) -> list[SearchResult]:
         if not isinstance(payload, dict) or "results" not in payload:
             raise SearchError("exa response must be a JSON object with a 'results' list")
         return _parse_entry_list(
@@ -376,7 +376,7 @@ def search_endpoint_host(config: SearchConfig) -> str:
     return (urlparse(endpoint).hostname or "").lower()
 
 
-def _parse_domain(raw: Any) -> str:
+def _parse_domain(raw: object) -> str:
     if not isinstance(raw, str):
         raise SearchError("domains entries must be strings")
     dom = raw.strip().lower()

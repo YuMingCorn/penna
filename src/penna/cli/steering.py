@@ -6,7 +6,7 @@ import threading
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 from rich.text import Text
 
@@ -24,7 +24,18 @@ from penna.cli.term import is_vt_output
 from penna.config.primitives import env_raw
 
 if TYPE_CHECKING:
+    from prompt_toolkit import PromptSession
+    from prompt_toolkit.application import Application
+    from prompt_toolkit.formatted_text import StyleAndTextTuples
+    from prompt_toolkit.key_binding import KeyBindings
+    from prompt_toolkit.output import Output
+    from rich.console import Console
+
     from penna.cli.input_layer import InputRouter
+
+
+class _WritableStream(Protocol):
+    def write(self, data: str) -> int: ...
 
 GUARD_S = 0.5
 EMIT_GAP_S = 0.05
@@ -58,7 +69,7 @@ class InputGuard:
 
 
 class AboveInputWriter:
-    def __init__(self, loop: asyncio.AbstractEventLoop, emit: Callable[[str], None], real: Any,
+    def __init__(self, loop: asyncio.AbstractEventLoop, emit: Callable[[str], None], real: _WritableStream,
                  *, gap_s: float = EMIT_GAP_S) -> None:
         self._loop = loop
         self._emit_text = emit
@@ -67,7 +78,7 @@ class AboveInputWriter:
         self._lock = threading.Lock()
         self._partial = ""
         self._ready: list[str] = []
-        self._pump: asyncio.Task | None = None
+        self._pump: asyncio.Task[None] | None = None
         self._flushing = False
         self._hurry = asyncio.Event()
         self._closed = False
@@ -100,7 +111,7 @@ class AboveInputWriter:
     def writable(self) -> bool:
         return True
 
-    def __getattr__(self, name: str) -> Any:
+    def __getattr__(self, name: str) -> object:
         return getattr(self._real, name)
 
     def _take(self) -> str:
@@ -191,16 +202,16 @@ class SteerInput:
         self._draft_text = ""
         self._draft_cursor = 0
         self._owners = 0
-        self._app: Any = None
-        self._session: Any = None
+        self._app: Application[str] | None = None
+        self._session: PromptSession[str] | None = None
         self._idle: asyncio.Event | None = None
         self._yield_flag = False
         self._suppress_leftover = False
-        self._task: asyncio.Task | None = None
+        self._task: asyncio.Task[None] | None = None
         self._writer: AboveInputWriter | None = None
-        self._out: Any = None
+        self._out: Output | None = None
         self._status: Text | None = None
-        self._status_console: Any = None
+        self._status_console: Console | None = None
 
     def take_status(self, bar: Text) -> bool:
         if not self.active:
@@ -361,6 +372,8 @@ class SteerInput:
         from prompt_toolkit.document import Document
 
         session = self._session
+        if session is None:
+            raise RuntimeError("steering session is not initialized")
         if self._idle is None:
             raise RuntimeError("steering idle event is not initialized")
         self._idle.clear()
@@ -401,7 +414,7 @@ class SteerInput:
         self._draft_text += text
         self._draft_cursor = len(self._draft_text)
 
-    def _fold_typeahead(self, session: Any) -> None:
+    def _fold_typeahead(self, session: PromptSession[str]) -> None:
         """輸入框收起時，prompt_toolkit 會把還沒處理的鍵存成 typeahead，下一個應用程式一開就先吃掉。"""
         from prompt_toolkit.input.typeahead import get_typeahead
 
@@ -442,14 +455,14 @@ class SteerInput:
         if hook is not None:
             hook()
 
-    def _message(self) -> Any:
+    def _message(self) -> list[tuple[str, str]]:
         mark = "↳" if can_print(self.router.console, "↳") else "->"
         return [("fg:ansicyan", f"{mark} ")]
 
-    def _toolbar(self) -> Any:
+    def _toolbar(self) -> StyleAndTextTuples:
         from prompt_toolkit.formatted_text import ANSI, to_formatted_text
 
-        hint = [("fg:#888888", self.hint or HINT)]
+        hint: StyleAndTextTuples = [("fg:#888888", self.hint or HINT)]
         if self._status is None:
             return hint
         if self._status_console is None:
@@ -476,7 +489,7 @@ class SteerInput:
         word = text.rsplit(None, 1)[-1] if text.strip() and not text[-1].isspace() else ""
         return text.startswith("/") or word.startswith("/") or word.startswith("@")
 
-    def _build_session(self) -> Any:
+    def _build_session(self) -> PromptSession[str]:
         from prompt_toolkit import PromptSession
         from prompt_toolkit.filters import Condition
         from prompt_toolkit.history import InMemoryHistory
@@ -501,7 +514,7 @@ class SteerInput:
         session.app.timeoutlen = session.app.ttimeoutlen = ESC_TIMEOUT_S   # 單按 Esc 立刻算數，和全螢幕一樣
         return session
 
-    def _key_bindings(self) -> Any:
+    def _key_bindings(self) -> KeyBindings:
         from prompt_toolkit.application import get_app
         from prompt_toolkit.filters import Condition
         from prompt_toolkit.key_binding import KeyBindings
@@ -560,6 +573,8 @@ class SteerInput:
 
     def _write_terminal(self, text: str) -> None:
         out = self._out
+        if out is None:
+            raise RuntimeError("steering output is not initialized")
         out.enable_autowrap()
         out.write_raw(text)
         out.flush()

@@ -84,6 +84,16 @@ penna trace export <run-dir> -o out.jsonl --format sft|atif
 - Start the JSON-RPC 2.0 `stdio` editor server with `penna acp`.
 - Embed the agent in Python with `from penna import Agent, PermissionResult, query`. See [docs/python-sdk.md](docs/python-sdk.md).
 
+## Feature overview
+
+| Area | Summary | Guide |
+|---|---|---|
+| Slash commands & tools | 44 slash commands, TUI shortcuts, `!cmd` escape, built-in and deferred tools, `WebSearch`. | [Commands and tools](docs/guides/commands-and-tools.md) |
+| Lifecycle hooks & sandbox | 13 deterministic hook events, 4 handler types, OS sandboxing, domain-allowlist proxy. | [Hooks and sandbox](docs/guides/hooks-and-sandbox.md) |
+| Skills & plugin packs | Ranked skill discovery, `SKILL.md` frontmatter, marketplaces, trust-gated hooks and MCP. | [Skills and plugins](docs/guides/skills-and-plugins.md) |
+| Memory, subagents & worktrees | Repo-scoped memory with SHA-256 manifest, named agents, task DAG, Git worktree isolation. | [Memory and subagents](docs/guides/memory-and-subagents.md) |
+| Editor ACP server | JSON-RPC 2.0 `stdio` server, permission option mapping, client config. | [Editor ACP](docs/guides/editor-acp.md) |
+
 ## Commands and flags
 
 ### Flags
@@ -228,11 +238,19 @@ install.sh               Linux and macOS shell binary installer
 | Guide | Contents |
 |---|---|
 | [Quick start](docs/quick-start.md) | Installation, model setup, permission modes, and tracing. |
+| [Commands and tools](docs/guides/commands-and-tools.md) | All 44 slash commands, TUI shortcuts, and built-in, deferred, and optional tools. |
+| [Hooks and sandbox](docs/guides/hooks-and-sandbox.md) | 13 lifecycle hook events, handler types, OS sandboxing backends, and allowlist proxy. |
+| [Skills and plugins](docs/guides/skills-and-plugins.md) | Ranked skill sources, `SKILL.md` frontmatter, plugin packs, marketplaces, and trust gates. |
+| [Memory and subagents](docs/guides/memory-and-subagents.md) | Scoped memory store, extraction, named agents, task DAG, worktrees, and `/jobs`. |
+| [Editor ACP](docs/guides/editor-acp.md) | Running `penna acp` over JSON-RPC 2.0 `stdio` with editor configuration. |
 | [Python SDK](docs/python-sdk.md) | Embedding `Agent`, `query()`, event streams, and permission callbacks. |
 | [Architecture](docs/ARCHITECTURE.md) | Eleven subpackage boundaries, turn data flow, and runtime invariants. |
 | [Development](docs/development.md) | Running tests, `mypy`, verification gates, and packaging. |
 | [Benchmarks](benchmarks/README.md) | One-time model config, AA Public, Agentic Workspace, and Harbor runs, baseline reuse, and offline regrading. |
 | [Glossary](GLOSSARY.md) | Canonical domain terms used across code and documentation. |
+| [Changelog](CHANGELOG.md) | Release history and version notes. |
+| [Contributing](CONTRIBUTING.md) | Contribution workflow, verification gates, and pull request checklist. |
+| [Security](SECURITY.md) | Threat model and vulnerability reporting guidance. |
 
 ## License
 

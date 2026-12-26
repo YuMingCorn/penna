@@ -30,9 +30,11 @@ playwright install chromium
 Offline tests run without a live model server. On Windows consoles with non-UTF-8 locales, set `PYTHONUTF8=1` before running `pytest`.
 
 ```bash
-# Strict type checking and ruff static gates (matches CI)
-uv run mypy
-uvx ruff check --select F821,F401,F811,F841,F823,B023,B018,B904,B007,I001,RUF022,UP035,TID252 src/penna benchmarks
+# Unified verification gate (single source of truth matching CI)
+uv run python scripts/verify.py --tier fast       # Ruff (incl. ANN401), AST guard, codemap, mypy-core, mypy-guard-scripts
+uv run python scripts/verify.py --tier precommit  # + mypy-cli ratchet, deterministic startup probes, H1-H7 harness audit
+uv run python scripts/verify.py --tier full       # + startup timing probes, full harness audit, full offline pytest
+uv run python scripts/verify.py --tighten         # Regenerate codemap and monotonically lower arch_baseline.json ceilings
 
 # Unit, property, proof, and architecture-layer tests
 uv run pytest -n auto -m "not e2e and not terminal and not live_llm"
@@ -53,7 +55,7 @@ CI (`.github/workflows/ci.yml`) runs on Ubuntu and Windows across Python 3.11, 3
 
 ## Verification & architecture gates
 
-- **Package & complexity guardrails:** `tests/test_architecture_layers.py` enforces the eleven-package boundaries under `src/penna/`, complexity/deferred-import ratchets, and forbids mocks in `tests/e2e/test_*.py`.
+- **Unified static & layer guardrails:** `scripts/verify.py` orchestrates `ruff` (including `ANN401` banning bare `Any` in function annotations), `scripts/guard.py` (enforcing the eleven-package DAG, zero runtime cycles, hard `quality.bare_any` zero-tolerance across params/returns/`AnnAssign`/unions, complexity cap `<= 40`, monotonic baselines in `scripts/arch_baseline.json`, and zero mocks in `tests/e2e/test_*.py` and `tests/terminal/test_*.py`), `mypy --strict`, `scripts/startup_probe.py` cold-start budgets, and `scripts/harness_audit.py` (H1–H7 WAL/trace/TUI/cache/CI/cross-OS invariants).
 - **Property & proof tests:** Hypothesis property suites (`tests/test_props_*.py`) and invariant checks (`tests/test_prove_*.py`) cover permissions, redaction, WAL replay, rewind isolation, compaction, memory integrity, plugins, and settings.
 
 ---
@@ -76,23 +78,33 @@ uv run python benchmarks/run_bench.py \
 
 ## Packaging & releases
 
+Penna uses SemVer `0.x` versioning: minor versions introduce features or breaking changes, and patch versions ship fixes.
+
 Build a pure-Python wheel and source distribution:
 
 ```bash
 uv build --out-dir dist
 ```
 
-Build and smoke-test the Windows standalone installer bundle (`dist/release/`) with PyInstaller:
+Release workflow:
+
+1. Update `__version__` in `src/penna/__init__.py`.
+2. Add the release entry to `CHANGELOG.md`.
+3. Create an annotated tag and push it (for example, `git tag -a v0.10.0 -m "v0.10.0"` and `git push origin v0.10.0`).
+
+Pushing a version tag (for example, `v0.10.0`) triggers `.github/workflows/release.yml`, which builds the wheel, sdist, and Windows, Linux, and macOS standalone bundles (`onedir` archives plus `SHA256SUMS.txt`) from `packaging/penna.spec` and publishes them to [GitHub Releases](https://github.com/YuMingCorn/penna/releases).
+
+Legacy local Windows-only bundler (separate from `.github/workflows/release.yml`):
 
 ```bash
 uv run --python 3.12 --no-project --with pyinstaller --with . python packaging/build_exe.py
 ```
 
-Pushing a version tag (e.g., `v0.8.0`) triggers `.github/workflows/release.yml`, which builds the wheel, sdist, and Windows / Linux / macOS single-file executables from `packaging/penna.spec` and publishes them to [GitHub Releases](https://github.com/YuMingCorn/penna/releases).
+`packaging/build_exe.py` builds and smoke-tests a local Windows bundle under `dist/release/` only and is not used by the automated release workflow.
 
 ---
 
 ## Suggested code reading paths
 
-- **Top-down:** `src/penna/cli/__init__.py::main` -> `src/penna/cli/launch.py` -> `src/penna/cli/app.py` (`build`, `run_session`) -> `src/penna/runtime/core/loop.py::TurnRunner` -> `src/penna/model/pool.py`, `src/penna/runtime/core/executor.py`, `src/penna/permission/engine.py`, `src/penna/context/`.
-- **Bottom-up:** `src/penna/utils/` -> `src/penna/utils/events.py` -> `src/penna/context/config.py` -> `src/penna/tools/base.py` -> `src/penna/model/client.py` -> `src/penna/permission/engine.py` -> `src/penna/runtime/core/executor.py` -> `src/penna/runtime/agent/agent.py` -> `src/penna/runtime/core/loop.py` -> `src/penna/cli/`.
+- **Top-down:** `src/penna/cli/__init__.py::main` -> `src/penna/cli/launch.py` -> `src/penna/cli/app.py` & `src/penna/cli/session_runner.py` (`build`, `run_session`) -> `src/penna/runtime/core/loop.py::TurnRunner` -> `src/penna/model/pool.py`, `src/penna/runtime/core/executor.py`, `src/penna/permission/engine.py`, `src/penna/context/` (`session.py`, `compact.py`, `compact_clearing.py`, `rehydration.py`).
+- **Bottom-up:** `src/penna/utils/` -> `src/penna/utils/events.py` -> `src/penna/context/config.py` -> `src/penna/tools/base.py` & `src/penna/tools/archive.py` -> `src/penna/model/client.py` -> `src/penna/permission/engine.py` -> `src/penna/runtime/core/executor.py` -> `src/penna/runtime/agent/agent.py` -> `src/penna/runtime/core/loop.py` -> `src/penna/cli/`.

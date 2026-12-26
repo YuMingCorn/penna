@@ -489,7 +489,7 @@ def _normalize_stdout(text: str) -> list[str]:
     return lines
 
 
-def _lcb_values_equal(got: Any, expected: Any) -> bool:
+def _lcb_values_equal(got: object, expected: object) -> bool:
     if isinstance(expected, bool):
         return isinstance(got, bool) and got is expected
     if isinstance(got, bool):
@@ -511,7 +511,7 @@ def _lcb_values_equal(got: Any, expected: Any) -> bool:
     return got == expected
 
 
-def _parse_functional_expected(raw: str) -> Any:
+def _parse_functional_expected(raw: str) -> object:
     try:
         return json.loads(raw)
     except json.JSONDecodeError:
@@ -2029,31 +2029,33 @@ def _scicode_general_candidate_keys(problem_id: str, sub_steps: list[dict[str, A
     return tuple(dict.fromkeys(raw))
 
 
-def _scicode_unpack_h5_node(node: Any) -> Any:
+def _scicode_unpack_h5_node(node: object) -> object:
     keys_fn = getattr(node, "keys", None)
+    getitem_fn = getattr(node, "__getitem__")
     if callable(keys_fn):
         keys = [str(k) for k in keys_fn()]
         if keys and all(re.fullmatch(r"var\d+", k) for k in keys):
             sorted_keys = sorted(keys, key=lambda k: int(k[3:]))
-            vals = [_scicode_unpack_h5_node(node[k]) for k in sorted_keys]
+            vals = [_scicode_unpack_h5_node(getitem_fn(k)) for k in sorted_keys]
             return vals[0] if len(vals) == 1 else tuple(vals)
         if keys and all(k.isdigit() for k in keys):
             sorted_keys = sorted(keys, key=int)
-            vals = [_scicode_unpack_h5_node(node[k]) for k in sorted_keys]
+            vals = [_scicode_unpack_h5_node(getitem_fn(k)) for k in sorted_keys]
             return vals[0] if len(vals) == 1 else tuple(vals)
-        return {k: _scicode_unpack_h5_node(node[k]) for k in keys}
-    val = node[()]
+        return {k: _scicode_unpack_h5_node(getitem_fn(k)) for k in keys}
+    val = getitem_fn(())
     if isinstance(val, (bytes, bytearray)):
         return val.decode("utf-8", errors="replace")
     return val
 
 
-def _scicode_load_targets(h5f: Any, candidate_keys: tuple[str, ...], count: int) -> list[Any]:
+def _scicode_load_targets(h5f: object, candidate_keys: tuple[str, ...], count: int) -> list[Any]:
     if count <= 0:
         return []
-    first_existing: Any = None
+    first_existing: object = None
+    get_fn = getattr(h5f, "get")
     for key in candidate_keys:
-        node = h5f.get(key)
+        node = get_fn(key)
         if node is None:
             continue
         if first_existing is None:

@@ -138,7 +138,7 @@ def merge_metadata(current: dict[str, Any], patch: dict[str, Any]) -> dict[str, 
     return merged
 
 
-def _metadata_arg(metadata: Any) -> dict[str, Any]:
+def _metadata_arg(metadata: object) -> dict[str, Any]:
     if metadata is None:
         return {}
     if not isinstance(metadata, dict):

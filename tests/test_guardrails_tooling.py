@@ -200,6 +200,7 @@ def test_guard_catches_quality_and_security_redlines_on_new_file(tmp_path: Path)
     )
     report = guard.evaluate_guard(repo, baseline, with_mypy_cli=False)
     rule_ids = {v.rule_id for v in report.violations}
+    assert "quality.bare_any" in rule_ids
     assert "quality.mutable_default" in rule_ids
     assert "security.dangerous_calls" in rule_ids
     assert "ratchet.any_usage" in rule_ids
@@ -208,12 +209,52 @@ def test_guard_catches_quality_and_security_redlines_on_new_file(tmp_path: Path)
     assert "ratchet.assert_in_src" in rule_ids
 
 
+def test_guard_blocks_bare_any_annotations_and_allows_container_generics(tmp_path: Path) -> None:
+    repo = _scaffold_min_repo(tmp_path)
+    (repo / "src" / "penna" / "utils" / "generics_ok.py").write_text(
+        '"""Allowed container generics and star-arg forwarding."""\n'
+        "from typing import Any\n"
+        "def forward(*args: Any, **kwargs: Any) -> dict[str, Any]:\n"
+        "    items: list[Any] = list(args)\n"
+        "    return {'items': items, **kwargs}\n",
+        encoding="utf-8",
+    )
+    baseline = guard.build_baseline_from_repo(repo, with_mypy_cli=False)
+    assert guard.evaluate_guard(repo, baseline, with_mypy_cli=False).ok
+
+    (repo / "src" / "penna" / "utils" / "bare_any_bad.py").write_text(
+        '"""Bare Any cases that must fail hard."""\n'
+        "from typing import Any, Optional\n"
+        "class Holder:\n"
+        "    field_val: Any = None\n"
+        "    opt_val: Any | None = None\n"
+        "def _helper(x: Any) -> int:\n"
+        "    return 0\n"
+        "def ret_any(flag: bool) -> Any:\n"
+        "    return flag\n"
+        "def union_any(x: Any | None) -> Optional[Any]:\n"
+        "    return x\n"
+        "def forward_ref(x: 'Any') -> None:\n"
+        "    return None\n",
+        encoding="utf-8",
+    )
+    report = guard.evaluate_guard(repo, baseline, with_mypy_cli=False)
+    bare_msgs = [v.message for v in report.violations if v.rule_id == "quality.bare_any"]
+    assert any("field_val" in m for m in bare_msgs)
+    assert any("opt_val" in m for m in bare_msgs)
+    assert any("parameter 'x' of '_helper'" in m for m in bare_msgs)
+    assert any("return type of 'ret_any'" in m for m in bare_msgs)
+    assert any("parameter 'x' of 'union_any'" in m for m in bare_msgs)
+    assert any("return type of 'union_any'" in m for m in bare_msgs)
+    assert any("parameter 'x' of 'forward_ref'" in m for m in bare_msgs)
+
+
 def test_guard_ratchet_allows_frozen_debt_blocks_growth_and_tightens(tmp_path: Path) -> None:
     repo = _scaffold_min_repo(tmp_path)
     target = repo / "src" / "penna" / "utils" / "legacy.py"
     target.write_text(
         "from typing import Any\n"
-        "def a(x: Any) -> Any:\n"
+        "def a(x: dict[str, Any]) -> dict[str, Any]:\n"
         "    return x\n",
         encoding="utf-8",
     )
@@ -227,7 +268,7 @@ def test_guard_ratchet_allows_frozen_debt_blocks_growth_and_tightens(tmp_path: P
     # Adding one more Any fails hard
     target.write_text(
         "from typing import Any\n"
-        "def a(x: Any, y: Any) -> Any:\n"
+        "def a(x: dict[str, Any], y: list[Any]) -> dict[str, Any]:\n"
         "    return x\n",
         encoding="utf-8",
     )

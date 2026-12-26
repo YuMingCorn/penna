@@ -104,7 +104,7 @@ def _normalize_stop_reason(raw: str) -> str:
     return _STOP_REASON_ALIASES.get(cleaned.lower(), cleaned)
 
 
-def _parse_args_dict(raw: Any) -> dict[str, Any]:
+def _parse_args_dict(raw: object) -> dict[str, Any]:
     if isinstance(raw, dict):
         return raw
     if isinstance(raw, str):

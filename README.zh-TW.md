@@ -84,6 +84,16 @@ penna trace export <run-dir> -o out.jsonl --format sft|atif
 - 執行 `penna acp` 啟動 JSON-RPC 2.0 `stdio` 編輯器協定伺服器。
 - 在 Python 程式內以 `from penna import Agent, PermissionResult, query` 嵌入代理。詳見 [docs/python-sdk.zh-TW.md](docs/python-sdk.zh-TW.md)。
 
+## 功能總覽
+
+| 領域 | 摘要 | 指南 |
+|---|---|---|
+| 斜線指令與工具 | 44 個斜線指令、TUI 快捷鍵、`!cmd` 跳脫、內建與延遲工具、`WebSearch`。 | [指令與工具](docs/guides/commands-and-tools.md) |
+| Lifecycle Hooks 與沙盒 | 13 個事件、4 種處理器類型、OS 沙盒後端、網域白名單代理。 | [Hooks 與沙盒](docs/guides/hooks-and-sandbox.md) |
+| Skills 與 Plugin Packs | 排序 Skill 來源、`SKILL.md` frontmatter、Marketplace、信任閘門。 | [Skills 與外掛](docs/guides/skills-and-plugins.md) |
+| 記憶、子代理與 Worktrees | 儲存庫範圍記憶與 SHA-256 清單、具名代理、Task DAG、Git worktree 隔離。 | [記憶與子代理](docs/guides/memory-and-subagents.md) |
+| 編輯器 ACP 伺服器 | JSON-RPC 2.0 `stdio` 協定、權限選項對應、客戶端設定範例。 | [編輯器 ACP](docs/guides/editor-acp.md) |
+
 ## 指令與旗標
 
 ### 旗標
@@ -228,11 +238,19 @@ install.sh               Linux 與 macOS 獨立安裝腳本
 | 文件 | 內容 |
 |---|---|
 | [快速開始](docs/quick-start.zh-TW.md) | 安裝、模型設定、權限模式與 Trace。 |
+| [指令與工具](docs/guides/commands-and-tools.md) | 全部 44 個斜線指令、TUI 快捷鍵與內建、延遲、選配工具。 |
+| [Hooks 與沙盒](docs/guides/hooks-and-sandbox.md) | 13 個生命週期事件、處理器類型、OS 沙盒後端與白名單代理。 |
+| [Skills 與外掛](docs/guides/skills-and-plugins.md) | Skill 來源優先序、`SKILL.md` 格式、Plugin Packs、Marketplace 與信任閘門。 |
+| [記憶與子代理](docs/guides/memory-and-subagents.md) | 專案記憶庫、背景萃取、具名代理、Task DAG、Worktrees 與 `/jobs`。 |
+| [編輯器 ACP](docs/guides/editor-acp.md) | 透過 JSON-RPC 2.0 `stdio` 執行 `penna acp` 與編輯器設定。 |
 | [Python SDK](docs/python-sdk.zh-TW.md) | 嵌入 `Agent`、`query()`、事件串流與權限回呼。 |
 | [系統架構](docs/ARCHITECTURE.zh-TW.md) | 十一個子套件邊界、回合資料流與執行期不變量。 |
 | [開發與測試](docs/development.zh-TW.md) | 測試指令、`mypy`、驗證閘門與打包流程。 |
 | [評測指南](benchmarks/README.zh-TW.md) | 一次性模型設定、AA 公開、Agentic Workspace 與 Harbor 三軌道評測、基線重用與離線重評。 |
 | [術語表](GLOSSARY.md) | 程式碼與文件共用的領域術語定義。 |
+| [更新日誌](CHANGELOG.md) | 版本發布紀錄與變更摘要。 |
+| [貢獻指南](CONTRIBUTING.md) | 貢獻流程、驗證閘門與 PR 檢查清單。 |
+| [安全性政策](SECURITY.md) | 威脅模型與漏洞通報說明。 |
 
 ## 授權
 

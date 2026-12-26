@@ -30,9 +30,11 @@ playwright install chromium
 離線測試不需啟動任何模型伺服器。在非 UTF-8 語系的 Windows 終端機執行 `pytest` 前，請先設定 `PYTHONUTF8=1`。
 
 ```bash
-# 嚴格型別與 ruff 靜態檢查（與 CI 一致）
-uv run mypy
-uvx ruff check --select F821,F401,F811,F841,F823,B023,B018,B904,B007,I001,RUF022,UP035,TID252 src/penna benchmarks
+# 統一驗證閘門入口（與 CI 一致）
+uv run python scripts/verify.py --tier fast       # Ruff（含 ANN401）、AST 護欄、codemap、mypy-core、mypy-guard-scripts
+uv run python scripts/verify.py --tier precommit  # + mypy-cli 棘輪、決定性啟動預算探針、H1-H7 harness audit
+uv run python scripts/verify.py --tier full       # + 啟動耗時探針、完整 harness audit、全量離線 pytest
+uv run python scripts/verify.py --tighten         # 重建 codemap 並單調收緊 scripts/arch_baseline.json 上限
 
 # 單元、性質測試、證明與架構分層測試
 uv run pytest -n auto -m "not e2e and not terminal and not live_llm"
@@ -53,7 +55,7 @@ CI（`.github/workflows/ci.yml`）會於 Ubuntu 與 Windows 的 Python 3.11、3.
 
 ## 驗證與架構閘門
 
-- **套件邊界與架構護欄**：`tests/test_architecture_layers.py` 檢查 `src/penna/` 十一個子套件的分層、複雜度／延遲匯入棘輪，並禁止在 `tests/e2e/test_*.py` 使用 mock。
+- **統一靜態與分層護欄**：`scripts/verify.py` 串接 `ruff`（含禁止函式裸 `Any` 的 `ANN401`）、`scripts/guard.py`（檢查十一個子套件無循環 DAG、零執行期模組循環、零容忍裸 `Any` 紅線 `quality.bare_any`、圈複雜度上限 `<= 40`、`scripts/arch_baseline.json` 單調棘輪，以及 `tests/e2e/test_*.py` 與 `tests/terminal/test_*.py` 零 mock 規則）、`mypy --strict`、`scripts/startup_probe.py` 冷啟動預算與 `scripts/harness_audit.py`（H1–H7 WAL／Trace／TUI／渲染快取／CI 與跨 OS 決定性檢查）。
 - **性質與證明測試**：Hypothesis 性質測試（`tests/test_props_*.py`）與不變量測試（`tests/test_prove_*.py`）涵蓋權限、密鑰遮罩、WAL 重播、rewind 隔離、壓縮、記憶完整性、plugins 與設定檔。
 
 ---
@@ -76,23 +78,33 @@ uv run python benchmarks/run_bench.py \
 
 ## 打包與發布
 
+Penna 採用 SemVer `0.x` 版號規則：次版本號（minor）包含新功能或相容性變更，修訂版本號（patch）包含錯誤修正。
+
 建置跨平台純 Python wheel 與原始碼套件：
 
 ```bash
 uv build --out-dir dist
 ```
 
-使用 PyInstaller 建置並冒煙測試 Windows 獨立安裝組件（`dist/release/`）：
+發布流程：
+
+1. 更新 `src/penna/__init__.py` 的 `__version__`。
+2. 在 `CHANGELOG.md` 補上本次發布紀錄。
+3. 建立附註標籤（annotated tag）並推送（例如 `git tag -a v0.10.0 -m "v0.10.0"` 後執行 `git push origin v0.10.0`）。
+
+推送版本 tag（例如 `v0.10.0`）會觸發 `.github/workflows/release.yml`，由 `packaging/penna.spec` 建置 wheel、sdist 與 Windows、Linux、macOS 獨立執行檔套件（`onedir` 壓縮檔與 `SHA256SUMS.txt`）並發布至 [GitHub Releases](https://github.com/YuMingCorn/penna/releases)。
+
+舊版僅供本機 Windows 使用的打包腳本（與 `.github/workflows/release.yml` 分離）：
 
 ```bash
 uv run --python 3.12 --no-project --with pyinstaller --with . python packaging/build_exe.py
 ```
 
-推送版本 tag（例如 `v0.8.0`）即自動觸發 `.github/workflows/release.yml`，建置 wheel、sdist 與 Windows / Linux / macOS 單檔執行檔並自動發布至 [GitHub Releases](https://github.com/YuMingCorn/penna/releases)。
+`packaging/build_exe.py` 僅用於在本機 Windows 建置與冒煙測試 `dist/release/` 套件，自動化發布流程不會呼叫它。
 
 ---
 
 ## 建議程式碼導讀路線
 
-- **由上而下：** `src/penna/cli/__init__.py::main` -> `src/penna/cli/launch.py` -> `src/penna/cli/app.py`（`build`、`run_session`）-> `src/penna/runtime/core/loop.py::TurnRunner` -> `src/penna/model/pool.py`、`src/penna/runtime/core/executor.py`、`src/penna/permission/engine.py`、`src/penna/context/`。
-- **由下而上：** `src/penna/utils/` -> `src/penna/utils/events.py` -> `src/penna/context/config.py` -> `src/penna/tools/base.py` -> `src/penna/model/client.py` -> `src/penna/permission/engine.py` -> `src/penna/runtime/core/executor.py` -> `src/penna/runtime/agent/agent.py` -> `src/penna/runtime/core/loop.py` -> `src/penna/cli/`。
+- **由上而下：** `src/penna/cli/__init__.py::main` -> `src/penna/cli/launch.py` -> `src/penna/cli/app.py` 與 `src/penna/cli/session_runner.py`（`build`、`run_session`）-> `src/penna/runtime/core/loop.py::TurnRunner` -> `src/penna/model/pool.py`、`src/penna/runtime/core/executor.py`、`src/penna/permission/engine.py`、`src/penna/context/`（`session.py`、`compact.py`、`compact_clearing.py`、`rehydration.py`）。
+- **由下而上：** `src/penna/utils/` -> `src/penna/utils/events.py` -> `src/penna/context/config.py` -> `src/penna/tools/base.py` 與 `src/penna/tools/archive.py` -> `src/penna/model/client.py` -> `src/penna/permission/engine.py` -> `src/penna/runtime/core/executor.py` -> `src/penna/runtime/agent/agent.py` -> `src/penna/runtime/core/loop.py` -> `src/penna/cli/`。

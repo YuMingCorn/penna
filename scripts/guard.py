@@ -627,6 +627,42 @@ def _is_sql_dynamic_expr(expr: ast.expr) -> bool:
     return False
 
 
+_BARE_ANY_WRAPPERS = frozenset({"Optional", "Union", "Annotated", "Final", "ClassVar"})
+
+
+def _is_bare_any_annotation(expr: ast.expr | None) -> bool:
+    """Return True when an annotation is bare Any (including Optional/Union/Final/ClassVar/Annotated wrappers)."""
+    if expr is None:
+        return False
+    if isinstance(expr, ast.Name) and expr.id == "Any":
+        return True
+    if isinstance(expr, ast.Attribute) and expr.attr == "Any":
+        return True
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        try:
+            parsed = ast.parse(expr.value, mode="eval").body
+        except SyntaxError:
+            return False
+        return _is_bare_any_annotation(parsed)
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.BitOr):
+        return _is_bare_any_annotation(expr.left) or _is_bare_any_annotation(expr.right)
+    if isinstance(expr, ast.Subscript):
+        base = expr.value
+        base_name = (
+            base.id
+            if isinstance(base, ast.Name)
+            else (base.attr if isinstance(base, ast.Attribute) else "")
+        )
+        if base_name in _BARE_ANY_WRAPPERS:
+            sl = expr.slice
+            if isinstance(sl, ast.Tuple):
+                if base_name == "Annotated":
+                    return bool(sl.elts) and _is_bare_any_annotation(sl.elts[0])
+                return any(_is_bare_any_annotation(elt) for elt in sl.elts)
+            return _is_bare_any_annotation(sl)
+    return False
+
+
 def _scan_ast_quality_and_magic(mod: ParsedModule, metrics: ScanMetrics) -> None:
     is_lazy_barrel = mod.rel_posix in LAZY_BARREL_MODULES
 
@@ -664,6 +700,25 @@ def _scan_ast_quality_and_magic(mod: ParsedModule, metrics: ScanMetrics) -> None
                 )
 
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
+                if _is_bare_any_annotation(arg.annotation):
+                    metrics.hard_violations.append(
+                        Violation(
+                            rule_id="quality.bare_any",
+                            location=f"src/penna/{mod.rel_posix}:{arg.lineno}",
+                            message=f"parameter {arg.arg!r} of {node.name!r} uses explicit bare Any",
+                            hint="Use a concrete type, Protocol, TypeVar, or object + isinstance narrowing.",
+                        )
+                    )
+            if _is_bare_any_annotation(node.returns):
+                metrics.hard_violations.append(
+                    Violation(
+                        rule_id="quality.bare_any",
+                        location=loc,
+                        message=f"return type of {node.name!r} uses explicit bare Any",
+                        hint="Use a concrete type, Protocol, TypeVar, or object instead of bare Any.",
+                    )
+                )
             if node.name == "__getattribute__" or (node.name == "__getattr__" and not is_lazy_barrel):
                 _record_bucket(metrics, "dunder_getattr", mod.rel_posix, f"{loc} {node.name}")
             for default in list(node.args.defaults) + [
@@ -678,6 +733,17 @@ def _scan_ast_quality_and_magic(mod: ParsedModule, metrics: ScanMetrics) -> None
                             hint="Default to None and allocate inside the function body.",
                         )
                     )
+
+        if isinstance(node, ast.AnnAssign) and _is_bare_any_annotation(node.annotation):
+            target_label = ast.unparse(node.target)
+            metrics.hard_violations.append(
+                Violation(
+                    rule_id="quality.bare_any",
+                    location=loc,
+                    message=f"annotated assignment {target_label!r} uses explicit bare Any",
+                    hint="Use a concrete type, Protocol, or object instead of bare Any.",
+                )
+            )
 
         if isinstance(node, ast.Assert):
             _record_bucket(metrics, "assert_in_src", mod.rel_posix, loc)

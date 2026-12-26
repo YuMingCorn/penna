@@ -20,6 +20,7 @@ from penna.cli.commands.registry import App
 from penna.cli.lifecycle import RequestInterrupter, ShutdownMode, ShutdownState, teardown_session
 from penna.cli.panels.memory import MemoryEntry, MemoryPanel, MemorySnapshot, MemoryStatusSummary
 from penna.cli.render import Renderer
+from penna.context.compact import CompactionConfig
 from penna.context.config import Config
 from penna.context.memory.extract import (
     CONSOLIDATION_SYSTEM_PROMPT,
@@ -714,7 +715,14 @@ async def test_single_slot_extraction_skips_turn_batch_runs_pre_compact_and_clea
         RoleRouting(lead="lead"),
         instances={"lead": lead_model},  # type: ignore[dict-item]
     )
-    agent = make_agent(tmp_path, pool.for_role("lead"), model_pool=pool)
+    # Keep all 3 turns in the compaction tail so compact_now stays deterministic
+    # regardless of OS tmp_path length (e.g. long macOS /private/var/folders/...).
+    agent = make_agent(
+        tmp_path,
+        pool.for_role("lead"),
+        model_pool=pool,
+        compaction=CompactionConfig(keep_recent_turns=10),
+    )
     proj = ProjectContext.load(tmp_path, memory_stores=[store])
     agent.use_project(proj)
     agent.reconfigure(memory_recall="auto", memory_extraction=True, memory_read_only=False)
@@ -731,6 +739,7 @@ async def test_single_slot_extraction_skips_turn_batch_runs_pre_compact_and_clea
     # pre_compact DOES fire on 1-slot via lead fallback
     async for _ in compact_now(agent):
         pass
+    assert len(lead_model.recorded_calls) == 4
     assert (store.root / "ci_rule.md").is_file()
     assert "[CI Rule](ci_rule.md)" in (store.root / INDEX_NAME).read_text(encoding="utf-8")
 
@@ -746,6 +755,7 @@ async def test_single_slot_extraction_skips_turn_batch_runs_pre_compact_and_clea
         asyncio.get_running_loop(), None, None, [],
         print_mode=False, interactive_tty=False, startup_notices=None,
     )
+    assert len(lead_model.recorded_calls) == 6
     assert (store.root / "release_note.md").is_file()
 
     # Forced Ctrl+C teardown skips session_end extraction completely

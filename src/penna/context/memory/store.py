@@ -10,11 +10,11 @@ import re
 import stat
 import sys
 import unicodedata
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path, PurePosixPath
-from typing import Any, Literal, Protocol, get_args
+from typing import TYPE_CHECKING, Any, Literal, Protocol, get_args
 from urllib.parse import quote, unquote
 
 from penna.config.defaults import int_constant
@@ -38,6 +38,29 @@ from penna.utils.redact import redact_secrets
 from penna.utils.temp_files import write_atomic
 
 logger = logging.getLogger(__name__)
+
+if TYPE_CHECKING:
+    from penna.model.client import ModelClient
+
+
+class ActivityRegistry(Protocol):
+    def register_activity(
+        self,
+        activity_id: str,
+        *,
+        kind: str,
+        model: str = ...,
+        summary: str = ...,
+        cancel_fn: Callable[[], None] | None = ...,
+    ) -> str: ...
+
+    def finish_activity(
+        self,
+        activity_id: str,
+        *,
+        status: str = ...,
+        summary: str = ...,
+    ) -> None: ...
 
 MemoryType = Literal["user", "feedback", "project", "reference"]
 Scope = Literal["project"]      # 單一 repository 範圍的記憶（跨 git worktree 共用）
@@ -1176,7 +1199,7 @@ def _remove_hash_unlocked(store: FileMemoryStore, rel_posix: str) -> None:
         _write_hash_manifest_unlocked(store, files)
 
 
-def _coerce_consolidation_state(data: Any) -> ConsolidationState:
+def _coerce_consolidation_state(data: object) -> ConsolidationState:
     if not isinstance(data, dict):
         return ConsolidationState()
     raw_ts = data.get("last_consolidated_at", 0.0)
@@ -1909,7 +1932,7 @@ MEMORY_SELECT_OUTPUT_SCHEMA = OutputSchema(
 )
 
 
-async def _ask_model(model: Any, headers: list[MemoryHeader], user_prompt: str, limit: int,
+async def _ask_model(model: ModelClient, headers: list[MemoryHeader], user_prompt: str, limit: int,
                      recent_tools: list[str]) -> str:
     from penna.utils import events as ev
 
@@ -1935,7 +1958,7 @@ async def _ask_model(model: Any, headers: list[MemoryHeader], user_prompt: str, 
     return await ev.stream_text(call_stream(model, messages, [], output_schema=MEMORY_SELECT_OUTPUT_SCHEMA))
 
 
-def _extract_json(text: str) -> Any:
+def _extract_json(text: str) -> object:
     try:
         return extract_structured_json(text)
     except ValueError:
@@ -1987,9 +2010,9 @@ class MemorySelection:
 _RECALL_ACTIVITY_IDS = itertools.count(1)
 
 
-async def select_relevant_memories(headers: list[MemoryHeader], user_prompt: str, model: Any = None,
+async def select_relevant_memories(headers: list[MemoryHeader], user_prompt: str, model: ModelClient | None = None,
                                    max_selected: int = 5, recent_tools: Iterable[str] = (),
-                                   *, activity_registry: Any = None) -> MemorySelection:
+                                   *, activity_registry: ActivityRegistry | None = None) -> MemorySelection:
     """recent_tools：這段對話最近用過的工具名稱（去重、保留順序），讓模型不挑只在說明這些工具用法的記憶。"""
     if max_selected <= 0 or not headers:
         return MemorySelection([], "none")

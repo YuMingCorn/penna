@@ -10,7 +10,7 @@ from enum import Enum
 from functools import partial
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Literal, TypeVar
+from typing import TYPE_CHECKING, Any, Literal, TypeVar, overload
 
 from penna.config.defaults import (
     CONSTANTS,
@@ -67,9 +67,36 @@ class Inherit(Enum):
 
 
 POLICY_KEY = "inherit"
+_PolicyT = TypeVar("_PolicyT")
 
 
-def policy(inherit_policy: Inherit, **kwargs: Any) -> Any:
+@overload
+def policy(
+    inherit_policy: Inherit,
+    *,
+    default_factory: Callable[[], _PolicyT],
+    init: bool = ...,
+    repr: bool = ...,
+    hash: bool | None = ...,
+    compare: bool = ...,
+    kw_only: bool = ...,
+) -> _PolicyT: ...
+
+
+@overload
+def policy(
+    inherit_policy: Inherit,
+    *,
+    default: _PolicyT = ...,
+    init: bool = ...,
+    repr: bool = ...,
+    hash: bool | None = ...,
+    compare: bool = ...,
+    kw_only: bool = ...,
+) -> _PolicyT: ...
+
+
+def policy(inherit_policy: Inherit, **kwargs: Any) -> object:
     return field(metadata={POLICY_KEY: inherit_policy}, **kwargs)
 
 
@@ -220,7 +247,7 @@ class BackgroundPermissionQueue:
         return len(self._pending)
 
     @staticmethod
-    def _coerce_decision(value: Any) -> BackgroundPermissionDecision | None:
+    def _coerce_decision(value: object) -> BackgroundPermissionDecision | None:
         if value is None:
             return None
         if isinstance(value, BackgroundPermissionDecision):
@@ -416,7 +443,7 @@ SCOPE_DERIVATIONS: Mapping[str, Derivation] = MappingProxyType({
 D = TypeVar("D", bound="DataclassInstance")
 
 
-def _field_default(f: Field[Any]) -> Any:
+def _field_default(f: Field[Any]) -> object:
     if f.default is not MISSING:
         return f.default
     if f.default_factory is not MISSING:

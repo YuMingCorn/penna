@@ -5,9 +5,9 @@ import shlex
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from rich.console import Console
+from rich.console import Console, RenderableType
 from rich.text import Text
 
 from penna.cli.args import validate_base_url
@@ -28,7 +28,7 @@ from penna.cli.commands.registry import (
     repetition_config,
     scope_path,
 )
-from penna.cli.panels.common import rich_lines
+from penna.cli.panels.common import Fragments, rich_lines
 from penna.cli.panels.panel import UI_SCOPE_CYCLE, ConfigRow, ConstantRow, SettingsPanel
 from penna.cli.quill import quill
 from penna.cli.render import data_table, kv_table, safe, section
@@ -88,11 +88,17 @@ from penna.context.user_file import slot_for_setting
 from penna.model.sampling import Sampling
 from penna.runtime.core.loop import install_hook_runners
 
+if TYPE_CHECKING:
+    from penna.context.config import Config
+    from penna.context.settings import Settings
+    from penna.model.client import ModelClient
+    from penna.runtime.agent.agent import Agent
+
 
 @command("/theme", "", "檢視或切換 TUI 配色主題", "config")
 async def cmd_theme(app: App, args: str) -> Result | None:
     name = args.strip().lower()
-    if not name and can_prompt(app):
+    if not name and can_prompt(app) and app.input_layer is not None:
         start = current_theme()
         choices = [Choice(th.name, th.name, th.label, value=th.name) for th in list_themes()]
 
@@ -135,9 +141,9 @@ async def cmd_theme(app: App, args: str) -> Result | None:
     app.console.print(Text(ch.message, style="dim" if ch.style == "green" else ch.style), soft_wrap=True)
     return Result()
 
-_LIVE_VALUES: dict[str, Callable[[App], Any]] = {
-    "model": lambda app: getattr(app.agent.scope.model, "name", "") or config_value(app.cfg, "model"),
-    "effort": lambda app: config_value(app.cfg, "effort"),
+_LIVE_VALUES: dict[str, Callable[[App], object]] = {
+    "model": lambda app: getattr(app.agent.scope.model, "name", "") or (config_value(app.cfg, "model") if app.cfg is not None else ""),
+    "effort": lambda app: config_value(app.cfg, "effort") if app.cfg is not None else "",
     "permission_mode": lambda app: app.agent.config.mode,
     "language": lambda app: app.agent.config.language,
     "max_turns": lambda app: app.agent.config.max_turns,
@@ -160,9 +166,11 @@ CONFIG_USAGE = ("用法：/config list | /config get <鍵> | /config set <鍵> <
                 "/config reset <鍵> [--scope user|project|local]（預設 user；寫專案檔用 --scope local|project；空字串寫 \"\"）| "
                 "/config reload（重新讀設定檔：手動改過 JSON 後用）")
 
-def live_config_value(app: App, key: str) -> Any:
+def live_config_value(app: App, key: str) -> object:
     getter = _LIVE_VALUES.get(key)
-    return getter(app) if getter is not None else config_value(app.cfg, key)
+    if getter is not None:
+        return getter(app)
+    return config_value(app.cfg, key) if app.cfg is not None else None
 
 _COMPACTION_KEYS: frozenset[str] = frozenset({
     "context_tokens",
@@ -188,14 +196,15 @@ _SPINNER_KEYS: frozenset[str] = frozenset({
 
 _MODEL_ENDPOINT_KEYS: frozenset[str] = frozenset({"model", "base_url", "api_key"})
 
-def _apply_theme(app: App, value: Any) -> str:
+def _apply_theme(app: App, value: object) -> str:
+    theme_name = str(value) if value else DEFAULT_THEME
     if app.cfg is not None:
-        app.cfg.theme = value
-    set_theme(value or DEFAULT_THEME)
+        app.cfg.theme = str(value) if value is not None else ""
+    set_theme(theme_name)
     refresh_screen(app)
     return "" if not env_str("PENNA_THEME") else "（PENNA_THEME 有設：下次啟動仍以環境變數為準）"
 
-def _apply_memory_setting(cfg: Any, agent: Any, key: str, value: Any) -> str | None:
+def _apply_memory_setting(cfg: Config, agent: Agent, key: str, value: object) -> str | None:
     if key in PROFILE_REGISTRY:
         agent.reconfigure(guards=profile_guards(cfg))
         if key == "memory_select":
@@ -213,23 +222,23 @@ def _apply_memory_setting(cfg: Any, agent: Any, key: str, value: Any) -> str | N
         agent.reconfigure(memory_extraction_skip_external=bool(value))
     return None
 
-def _apply_model_endpoint(agent: Any, model: Any, key: str, value: Any) -> None:
-    if hasattr(model, "reconfigure"):
+def _apply_model_endpoint(agent: Agent, model: ModelClient | None, key: str, value: object) -> None:
+    if model is not None and hasattr(model, "reconfigure"):
         model.reconfigure(**{key: value})
         if key == "api_key":
             agent.services.child_env.register_credential(str(value))
         if key == "base_url":
             agent.services.model_pool.wire()
     elif key == "model" and model is not None:
-        model.name = value
+        model.name = str(value)
 
-def _apply_compaction(cfg: Any, agent: Any, key: str, value: Any) -> None:
+def _apply_compaction(cfg: Config, agent: Agent, key: str, value: object) -> None:
     if key == "context_tokens":
         cfg.context_explicit = value != int_constant("DEFAULT_CONTEXT_WINDOW")
-        agent.services.model_pool.set_window_setting(value if cfg.context_explicit else None)
+        agent.services.model_pool.set_window_setting(value if isinstance(value, int) and cfg.context_explicit else None)
     agent.reconfigure(compaction=compaction_for(cfg))
 
-def _apply_llm_judges(app: App, agent: Any, value: Any) -> None:
+def _apply_llm_judges(app: App, agent: Agent, value: object) -> None:
     enabled = bool(value)
     agent.reconfigure(llm_judges_enabled=enabled)
     hooks_mgr = getattr(agent.services, "hooks", None)
@@ -242,39 +251,44 @@ def _apply_llm_judges(app: App, agent: Any, value: Any) -> None:
     if getattr(getattr(agent, "scope", None), "tools", None) is not None:
         sync_agent_models(app, "llm_judges_enabled changed")
 
-def _apply_repetition(cfg: Any, agent: Any, model: Any) -> None:
+def _apply_repetition(cfg: Config, agent: Agent, model: ModelClient | None) -> None:
     pool = agent.services.model_pool
     pool.set_repetition_config(repetition_config(cfg, pool.repetition_config))
-    if hasattr(model, "repetition_config"):
+    if model is not None and hasattr(model, "repetition_config"):
         model.repetition_config = repetition_config(cfg, model.repetition_config)
 
-def _apply_renderer_attr(app: App, cfg: Any, attr: str, value: Any) -> None:
+def _apply_renderer_attr(app: App, cfg: Config, attr: str, value: object) -> None:
     setattr(cfg, attr, value)
     if app.renderer is not None:
         setattr(app.renderer, attr, value)
 
-def _apply_spinner(app: App, cfg: Any) -> None:
+def _apply_spinner(app: App, cfg: Config) -> None:
     screen = getattr(app.input_layer, "screen", None)
     if screen is not None and hasattr(screen, "set_spinner_spec"):
         screen.set_spinner_spec(spinner_spec_from_config(cfg))
     refresh_screen(app)
 
-def apply_config(app: App, key: str, value: Any) -> str:
+def apply_config(app: App, key: str, value: object) -> str:
     cfg, agent, model = app.cfg, app.agent, app.agent.scope.model
-    if key == "base_url" and getattr(model, "provider", ""):
-        return (f"（這次對話的模型走雲端 provider {model.provider}，不會在對話中換位址，仍連 {mask_url_password(model.base_url)}："
-                "雲端金鑰只送到官方位址，或啟動時 --base-url 指定的位址）")
+    if key == "base_url" and model is not None:
+        provider = str(getattr(model, "provider", "") or "")
+        if provider:
+            cur_url = str(getattr(model, "base_url", "") or "")
+            return (f"（這次對話的模型走雲端 provider {provider}，不會在對話中換位址，仍連 {mask_url_password(cur_url)}："
+                    "雲端金鑰只送到官方位址，或啟動時 --base-url 指定的位址）")
     if key == "provider":
         return "（下次啟動生效）"
     if key == "theme":
         return _apply_theme(app, value)
+    if cfg is None:
+        raise RuntimeError("app.cfg is not initialized")
     setattr(cfg, CONFIG_FIELD.get(key, key), value)
     memory_note = _apply_memory_setting(cfg, agent, key, value)
     if memory_note is not None:
         return memory_note
     if key in _MODEL_ENDPOINT_KEYS:
         _apply_model_endpoint(agent, model, key, value)
-    elif key == "temperature" and hasattr(model, "temperature"):
+    elif key == "temperature" and model is not None and hasattr(model, "temperature"):
         model.temperature = value
     elif key in SAMPLING_ENV_KEYS:
         agent.services.model_pool.set_base_sampling(Sampling.from_config(cfg))
@@ -287,7 +301,7 @@ def apply_config(app: App, key: str, value: Any) -> str:
     elif key == "language":
         agent.reconfigure(language=value)
     elif key == "permission_mode":
-        agent.reconfigure(mode=value, **mode_changes(agent.config.mode, value))
+        agent.reconfigure(mode=value, **mode_changes(agent.config.mode, str(value)))
     elif key == "llm_judges_enabled":
         _apply_llm_judges(app, agent, value)
     elif key.startswith("repetition_"):
@@ -302,12 +316,12 @@ def apply_config(app: App, key: str, value: Any) -> str:
         return "（下次啟動生效）"
     return ""
 
-def remember_applied(app: App, key: str, value: Any) -> None:
+def remember_applied(app: App, key: str, value: object) -> None:
     """/config reload applies only the keys a settings file changed: a value written and applied here is not one of them."""
-    if isinstance(getattr(app.cfg, "resolved_values", None), dict):
+    if app.cfg is not None and isinstance(getattr(app.cfg, "resolved_values", None), dict):
         app.cfg.resolved_values[key] = value
 
-def apply_and_record(app: App, key: str, value: Any, scope: str, source: str) -> str:
+def apply_and_record(app: App, key: str, value: object, scope: str, source: str) -> str:
     old = live_config_value(app, key)
     note = apply_config(app, key, value)
     record_setting(app, scope, key, old, value, source)
@@ -340,7 +354,7 @@ def _config_key(app: App, words: list[str], usage: str) -> str | None:
         return None
     return words[0]
 
-def profile_default(app: App, key: str) -> Any:
+def profile_default(app: App, key: str) -> object:
     """A model-profile switch with no source gets its value from the running model profile, not the local default."""
     row = PROFILE_REGISTRY[key]
     return row.local if getattr(app.cfg, "model_profile", "local") == "local" else row.frontier
@@ -422,11 +436,11 @@ class ConfigChange:
     style: str
     error: bool = False
     changed: bool = False
-    value: Any = None
+    value: object = None
     head: str = ""              # 寫入結果的前半句（「已寫入 user：<路徑>」之類），舊的 /settings 用它組自己的訊息
     live: str = ""              # 套用到這次對話時的附註
 
-def change_config(app: App, key: str, raw: Any, scope: str = "user", source: str = "/config set") -> ConfigChange:
+def change_config(app: App, key: str, raw: object, scope: str = "user", source: str = "/config set") -> ConfigChange:
     if is_remote_app(app) and scope in ("project", "local"):
         return ConfigChange(REMOTE_PROJECT_SETTINGS_DISABLED_MSG, "red", error=True)
     spec = CONFIG_SPECS[key]
@@ -627,7 +641,7 @@ def constant_formatter(spec: Constant) -> Callable[[int | float], str]:
 def _raw_constant(value: int | float) -> str:
     return repr(value) if isinstance(value, float) else str(value)      # 編輯欄預填：不帶千分位，原樣能再解析
 
-def constant_resolutions(app: App) -> tuple[dict[str, Resolved], Any]:
+def constant_resolutions(app: App) -> tuple[dict[str, Resolved], Settings]:
     """Effective Source and Shadowed Values of every Operational Constant, from the settings files as they are now
     (only the three JSON layers carry constants, Q18), plus the loaded Settings (per-scope values and errors)."""
     remote = is_remote_app(app)
@@ -742,13 +756,13 @@ async def open_settings(app: App, tab: str) -> bool:
         return False
     changes: list[tuple[str, str, Any]] = []
 
-    def on_set(key: str, raw: Any, scope: str) -> tuple[bool, str, str]:
+    def on_set(key: str, raw: object, scope: str) -> tuple[bool, str, str]:
         ch = change_config(app, key, raw, scope, "settings_panel")
         if ch.changed:
             changes.append((scope, key, ch.value))
         return not ch.error, ch.message, ch.style
 
-    def view(builder):
+    def view(builder: Callable[[App, Console], list[RenderableType]]) -> Callable[[int], list[Fragments]]:
         return lambda width: rich_lines(builder(app, _measure_console(app, width)), width)
 
     constant_changes: list[tuple[str, str, Any, bool]] = []
@@ -844,12 +858,12 @@ def _config_reload(app: App, rest: str) -> Result:
         lines.append(f"{key}：{spec.format(old)} → {spec.format(new)}{note}")
     if cfg is not None:
         cfg.resolved_values = remembered
-    for name, spec in CONSTANTS.items():
+    for name, cspec in CONSTANTS.items():
         now = constant(name)
         if now != constants_before[name]:
             lines.append(f"常數 {name}：{constants_before[name]} → {now}")
-        if spec.restart_bound:
-            wanted = settings.constants.get(name, spec.default)
+        if cspec.restart_bound:
+            wanted = settings.constants.get(name, cspec.default)
             if wanted != now:
                 lines.append(f"常數 {name}：檔案裡是 {wanted}，執行中仍是 {now}（下次啟動才生效，這次沒有套用）")
 
@@ -906,14 +920,17 @@ async def cmd_settings(app: App, args: str) -> Result | None:
     if not raw and await open_settings(app, "Config"):
         return Result()
     if not raw:
+        cfg = app.cfg
+        if cfg is None:
+            return _config_list(app, show_usage=False)
         clf = app.agent.services.permissions.classifier
         clf_desc = ("self（共用主模型）" if clf is not None and app.agent.scope.model is not None and clf.model is app.agent.scope.model
                     else (getattr(clf.model, "name", "custom") if clf is not None else "未掛載"))
         rows = [
-            ("端點位址", mask_url_password(app.cfg.base_url)),
-            ("API Key", CONFIG_SPECS["api_key"].format((app.cfg.api_key or "").strip())),
-            ("模型", getattr(app.agent.scope.model, "name", "") or app.cfg.model or "(未設定)"),
-            ("上下文視窗", f"{effective_window(app.agent, app.cfg):,} tokens"),
+            ("端點位址", mask_url_password(cfg.base_url)),
+            ("API Key", CONFIG_SPECS["api_key"].format((cfg.api_key or "").strip())),
+            ("模型", getattr(app.agent.scope.model, "name", "") or cfg.model or "(未設定)"),
+            ("上下文視窗", f"{effective_window(app.agent, cfg):,} tokens"),
             ("分類器", clf_desc),
             ("寫入位置（預設 user）", str(path)),
         ]
@@ -960,3 +977,4 @@ async def cmd_settings(app: App, args: str) -> Result | None:
         app.console.print(Text(f"{key} = {shown} （{ch.head}）{ch.live}", style="yellow"), soft_wrap=True)
         return None
     app.console.print(Text(f"{_LEGACY_MESSAGES[key].format(shown)} （{ch.head}）", style="green"), soft_wrap=True)
+    return None

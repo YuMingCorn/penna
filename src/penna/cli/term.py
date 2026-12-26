@@ -3,9 +3,12 @@ from __future__ import annotations
 import re
 import sys
 from collections.abc import Iterable, Mapping
-from typing import Any
+from typing import TYPE_CHECKING
 
 from penna.config.primitives import env_copy, env_raw
+
+if TYPE_CHECKING:
+    from prompt_toolkit.output import Output
 
 BSU = "\x1b[?2026h"                 # begin synchronized update
 ESU = "\x1b[?2026l"                 # end synchronized update
@@ -30,7 +33,7 @@ def supports_sync(status: int) -> bool:
     return status in (1, 2)
 
 
-def is_vt_output(output: Any) -> bool:
+def is_vt_output(output: object) -> bool:
     from prompt_toolkit.output.vt100 import Vt100_Output
 
     if isinstance(output, Vt100_Output):
@@ -43,12 +46,12 @@ def is_vt_output(output: Any) -> bool:
 
 
 class SyncOutput:
-    def __init__(self, inner: Any) -> None:
+    def __init__(self, inner: Output) -> None:
         self.inner = inner
         self.enabled = False
         self._open = False
 
-    def begin(self, _app: Any = None) -> None:
+    def begin(self, _app: object = None) -> None:
         if self.enabled and not self._open:
             self._open = True
             self.inner.write_raw(BSU)
@@ -66,7 +69,7 @@ class SyncOutput:
         if was_active:
             self.inner.write_raw(ESU)
 
-    def __getattr__(self, name: str) -> Any:
+    def __getattr__(self, name: str) -> object:
         if name == "inner":                 # 還沒設 inner（copy／pickle 先建空物件再查屬性）：不要自己呼叫自己
             raise AttributeError(name)
         return getattr(self.inner, name)
@@ -191,8 +194,10 @@ def setup_windows_console() -> None:
         k32 = ctypes.windll.kernel32
         if not _SAVED_CODE_PAGES:
             _SAVED_CODE_PAGES.update(input=int(k32.GetConsoleCP()), output=int(k32.GetConsoleOutputCP()))
-        ctypes.windll.kernel32.SetConsoleOutputCP(65001)
-        ctypes.windll.kernel32.SetConsoleCP(65001)
+        k32.SetConsoleOutputCP(65001)
+        k32.SetConsoleCP(65001)
+        # Re-enable CTRL_C_EVENT if a parent wrapper (e.g. Git Bash / MSYS2) inherited SetConsoleCtrlHandler(NULL, TRUE).
+        k32.SetConsoleCtrlHandler(None, False)
     except (OSError, AttributeError):
         pass
     for stream in (sys.stdout, sys.stderr, sys.stdin):

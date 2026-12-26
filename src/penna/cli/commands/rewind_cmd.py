@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from rich.text import Text
 
@@ -15,7 +15,12 @@ from penna.cli.commands.registry import (
 )
 from penna.cli.render import data_table, section
 from penna.cli.tui_state import Choice
-from penna.permission.checkpoint import GIT_FAILED, NOT_GIT, CheckpointManager
+from penna.permission.checkpoint import (
+    GIT_FAILED,
+    NOT_GIT,
+    Checkpoint,
+    CheckpointManager,
+)
 from penna.utils import events as ev
 
 if TYPE_CHECKING:
@@ -33,12 +38,12 @@ class RewindPoint:
     checkpoint_files: int = 0
 
 def _active_regular_checkpoints(
-    checkpoints: Iterable[Any],
+    checkpoints: Iterable[Checkpoint],
     branch_cuts: Iterable[tuple[int, int]] = (),
-) -> list[Any]:
+) -> list[Checkpoint]:
     """過濾掉 undo 快照與已被 rewind 棄置分岔上的快照，保留目前有效分岔的規則快照。"""
     cuts = tuple(branch_cuts)
-    regular: list[Any] = []
+    regular: list[Checkpoint] = []
     for cp in checkpoints:
         if cp.undo:
             continue
@@ -48,7 +53,7 @@ def _active_regular_checkpoints(
             continue
         regular.append(cp)
 
-    kept_rev: list[Any] = []
+    kept_rev: list[Checkpoint] = []
     min_msg_index: int | None = None
     for cp in reversed(regular):
         idx = cp.msg_index
@@ -62,10 +67,10 @@ def _active_regular_checkpoints(
 
 def _match_checkpoint_for_turn(
     msg_index: int,
-    checkpoints: list[Any],
+    checkpoints: list[Checkpoint],
     *,
     branch_cuts: Iterable[tuple[int, int]] = (),
-) -> Any | None:
+) -> Checkpoint | None:
     """為使用者回合找對應的檔案快照：優先完全符合 msg_index（最新分岔優先），否則取該回合之後最近一張非 undo 快照。"""
     regular = _active_regular_checkpoints(checkpoints, branch_cuts)
     if not regular:
@@ -81,7 +86,7 @@ def _match_checkpoint_for_turn(
         return min(legacy_after, key=lambda cp: (cp.turn, -cp.id))
     return None
 
-def _build_rewind_points(session: Session, checkpoints: list[Any]) -> list[RewindPoint]:
+def _build_rewind_points(session: Session, checkpoints: list[Checkpoint]) -> list[RewindPoint]:
     turns = session.user_turn_points()
     if turns:
         cuts = session.branch_cuts
@@ -111,7 +116,7 @@ def _checkpoint_disabled_reason(mgr: object) -> str:
     return str(getattr(mgr, "disabled_reason", "") or "")
 
 
-def _restore_checkpoint(app: App, mgr: Any, target_id: int | None, raw_label: str) -> bool:
+def _restore_checkpoint(app: App, mgr: CheckpointManager, target_id: int | None, raw_label: str) -> bool:
     c = app.console
     disabled = _checkpoint_disabled_reason(mgr)
     if disabled:
@@ -184,6 +189,8 @@ async def _interactive_rewind(app: App, mgr: CheckpointManager, disabled: str) -
     c = app.console
     session = app.agent.scope.session
     layer = app.input_layer
+    if layer is None:
+        return Result()
     points = _build_rewind_points(session, mgr.list())
     if not points:
         if disabled:

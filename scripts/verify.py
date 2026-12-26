@@ -236,7 +236,7 @@ def run_tier(
         )
     )
 
-    # 4. Startup & eager-loading checks (Tier 1 deterministic, Tier 2 timing) + harness audit (H1-H6)
+    # 4. Startup & eager-loading checks (Tier 1 deterministic, Tier 2 timing) + harness audit (H1-H7)
     if tier == "precommit":
         results.append(_run_startup_step(root, mode="deterministic", runs=timing_runs))
         results.append(_run_harness_audit_step(root, fast=True))

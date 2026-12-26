@@ -123,7 +123,7 @@ def _uses_thinking_level(model: str) -> bool:
     return m is None or int(m[1]) >= 3
 
 
-def _args_object(raw: Any) -> dict[str, Any]:
+def _args_object(raw: object) -> dict[str, Any]:
     if isinstance(raw, dict):
         return raw
     try:
@@ -139,7 +139,7 @@ def _signature_of(tool_call: Mapping[str, Any]) -> str:
     return sig if isinstance(sig, str) else ""
 
 
-def _user_parts(content: Any) -> list[dict[str, Any]]:
+def _user_parts(content: object) -> list[dict[str, Any]]:
     if isinstance(content, str):
         return [{"text": content}] if content.strip() else []
     parts: list[dict[str, Any]] = []
@@ -168,7 +168,7 @@ def _image_part(p: Mapping[str, Any]) -> dict[str, Any] | None:
     return {"text": f"[圖片：{url}]"} if url else None
 
 
-def _tool_image_parts(content: Any) -> list[dict[str, Any]]:
+def _tool_image_parts(content: object) -> list[dict[str, Any]]:
     if not isinstance(content, list):
         return []
     return [part for p in content if isinstance(p, dict) and p.get("type") == "image_url"

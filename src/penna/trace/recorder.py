@@ -98,7 +98,7 @@ from contextlib import AbstractContextManager, ExitStack, contextmanager
 from contextvars import ContextVar
 from functools import partial
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, Protocol
 
 from penna import __version__ as _PENNA_VERSION
 from penna.config.primitives import mask_url_password
@@ -107,6 +107,7 @@ from penna.trace.observability import (
     OBS_TYPE,
     ObservabilityLog,
     ResourceMonitor,
+    TraceableSession,
     sample_resources,
 )
 from penna.utils import events as ev
@@ -115,14 +116,28 @@ from penna.utils.file_lock import file_lock
 from penna.utils.json_text import dumps_utf8_safe
 from penna.utils.private_files import PRIVATE_DIR_MODE
 from penna.utils.redact import scrub_error_text
-from penna.utils.stream_flags import JUDGE_WRAPPER
+from penna.utils.stream_flags import JUDGE_WRAPPER, StreamableModel
+
+
+class _EphemeralSession(Protocol):
+    id: str
+    ephemeral_bytes: int
+    ephemeral_root: Path | None
+    ephemeral_seq: int
+    ephemeral_outputs: dict[tuple[str, str], list[str]]
+
+
+class _SessionWithTrace(Protocol):
+    @property
+    def trace(self) -> Trace | None: ...
+
 
 SCHEMA = 2
 MAX_SPILL_BYTES = 500 * 1024 * 1024
 _OPEN: dict[Path, "Trace"] = {}
 _ALL_TRACES: "weakref.WeakSet[Trace]" = weakref.WeakSet()
 _SAFE = re.compile(r"[^A-Za-z0-9_.-]+")
-_JUDGE: ContextVar[tuple[Any, str] | None] = ContextVar("trace_judge", default=None)
+_JUDGE: ContextVar[tuple[_SessionWithTrace | None, str] | None] = ContextVar("trace_judge", default=None)
 
 
 def _flush_all_traces() -> None:
@@ -136,7 +151,7 @@ def _flush_all_traces() -> None:
 atexit.register(_flush_all_traces)
 
 
-def spill_ephemeral_output(session: Any, tool_call_id: str, tool: str, text: str, agent: str = "") -> Path | None:
+def spill_ephemeral_output(session: _EphemeralSession, tool_call_id: str, tool: str, text: str, agent: str = "") -> Path | None:
     """Persist oversized tool output to a session-scoped temp dir when session.persist is False."""
     raw = text.encode("utf-8", errors="surrogatepass")
     used = int(session.ephemeral_bytes or 0)
@@ -496,7 +511,7 @@ class Trace:
         return self.obs.error(exc, component=component, operation=operation, state=state, fatal=fatal)
 
     @classmethod
-    def for_session(cls, session: Any) -> "Trace | None":
+    def for_session(cls, session: TraceableSession) -> "Trace | None":
         """依對話存檔找到（或建立）它的 trace；不落盤的對話（persist=False）沒有 trace。
         同一個目錄在同一個行程裡只有一個 Trace 物件，序號不會撞。"""
         if not getattr(session, "persist", False):
@@ -509,7 +524,7 @@ class Trace:
             t._open(session)
         return t
 
-    def _open(self, session: Any) -> None:
+    def _open(self, session: TraceableSession) -> None:
         events = self._events_path
         sandbox_meta = getattr(session, "sandbox_status", None)
         source_sha = _cached_source_sha()
@@ -636,9 +651,10 @@ class Trace:
         ts: float | None = None,
     ) -> int:
         with self._write_lock:
-            lock: Any = file_lock(self._lock_path, 2)   # 每個事件都要寫：不建 ExitStack，直接進出鎖
+            raw_lock: AbstractContextManager[object] = file_lock(self._lock_path, 2)   # 每個事件都要寫：不建 ExitStack，直接進出鎖
+            lock: AbstractContextManager[object] | None = raw_lock
             try:
-                lock.__enter__()
+                raw_lock.__enter__()
             except (TimeoutError, OSError):
                 lock = None   # 拿不到鎖照樣寫（與舊行為相同）
             try:
@@ -787,7 +803,7 @@ class Trace:
             payload["details"] = details
         self.record("verifier_signal", **payload)
 
-    def event(self, event: Any) -> None:
+    def event(self, event: ev.Event) -> None:
         d = event.to_dict()
         self.record(d.pop("type", "event"), **d)
 
@@ -956,13 +972,13 @@ def _response_message(text: str, reasoning: str, calls: dict[int, dict[str, Any]
     return msg
 
 
-def repetition_label(model: Any) -> dict[str, Any]:
+def repetition_label(model: object) -> dict[str, Any]:
     """The repetition guard's runaway char cap of the model, so a trace shows why a long reply was cut."""
     cfg = getattr(model, "repetition_config", None) or getattr(_unwrap_model(model), "repetition_config", None)
     return {} if cfg is None else {"repetition_max_chars": cfg.max_channel_chars}
 
 
-def engine_label(model: Any) -> dict[str, Any]:
+def engine_label(model: object) -> dict[str, Any]:
     dialect = getattr(model, "dialect", None)
     if dialect is None:
         return {}
@@ -976,7 +992,7 @@ def _unwrap_model(model: object) -> object:
     return model if base is None else base
 
 
-def model_label(model: Any) -> dict[str, Any]:
+def model_label(model: object) -> dict[str, Any]:
     base_url = str(getattr(model, "base_url", "") or "")
     if base_url:
         base_url = mask_url_password(base_url)
@@ -988,12 +1004,12 @@ def model_label(model: Any) -> dict[str, Any]:
     return label
 
 
-async def trace_stream(trace: Trace, stream: AsyncIterator[Any], *, agent: str, role: str, model: Any,
+async def trace_stream(trace: Trace, stream: AsyncIterator[ev.Event], *, agent: str, role: str, model: object,
                        messages: list[dict[str, Any]], tools: list[dict[str, Any]], full_request: bool,
                        served: dict[str, Any] | None = None,
                        parent_agent: str = "",
                        parent_tool_call_id: str = "",
-                       tito: dict[str, Any] | None = None) -> AsyncIterator[Any]:
+                       tito: dict[str, Any] | None = None) -> AsyncIterator[ev.Event]:
     sent: dict[str, Any] = {}
     if not full_request:
         system = messages[0].get("content") if messages and messages[0].get("role") == "system" else ""
@@ -1089,26 +1105,26 @@ async def trace_stream(trace: Trace, stream: AsyncIterator[Any], *, agent: str, 
 
 
 class TracedAuxModel:
-    def __init__(self, model: Any, trace: Trace, role: str, agent: str) -> None:
+    def __init__(self, model: StreamableModel, trace: Trace, role: str, agent: str) -> None:
         self._model, self._trace, self._role, self._agent = model, trace, role, agent
 
-    def __getattr__(self, name: str) -> Any:
+    def __getattr__(self, name: str) -> object:
         return getattr(self._model, name)
 
     def stream(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], *,
-               output_schema: OutputSchema | None = None) -> AsyncIterator[Any]:
+               output_schema: OutputSchema | None = None) -> AsyncIterator[ev.Event]:
         raw_stream = call_stream(self._model, messages, tools, output_schema=output_schema)
         return trace_stream(self._trace, raw_stream, agent=self._agent, role=self._role,
                             model=self._model, messages=messages, tools=tools, full_request=True)
 
 
-def traced(model: Any, session: Any, role: str, agent: str) -> Any:
+def traced(model: StreamableModel, session: _SessionWithTrace | None, role: str, agent: str) -> StreamableModel:
     trace = getattr(session, "trace", None)
     return TracedAuxModel(model, trace, role, agent) if trace is not None and model is not None else model
 
 
 @contextmanager
-def judge_scope(session: Any, agent: str) -> Iterator[None]:
+def judge_scope(session: _SessionWithTrace | None, agent: str) -> Iterator[None]:
     """範圍內跑的權限判定與 hook，輔助模型呼叫都記進 session 的 trace，agent 欄位寫 agent。
     必須在協程裡使用（不要包在 async generator 的 yield 外面），reset 才會在同一個 context 裡跑。"""
     token = _JUDGE.set((session, agent))
@@ -1120,7 +1136,7 @@ def judge_scope(session: Any, agent: str) -> Iterator[None]:
         _JUDGE.reset(token)
 
 
-def traced_when_in_judge_scope(model: Any, role: str) -> Any:
+def traced_when_in_judge_scope(model: StreamableModel, role: str) -> StreamableModel:
     scope = _JUDGE.get()
     return traced(model, scope[0], role, scope[1]) if scope is not None else model
 

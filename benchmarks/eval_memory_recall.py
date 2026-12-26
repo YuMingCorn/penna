@@ -132,7 +132,7 @@ async def evaluate_corpus(
     corpus_dir: Path = DEFAULT_CORPUS_DIR,
     split: str = "all",
     mode: str = "keyword",
-    model_client: Any = None,
+    model_client: object = None,
     limit: int | None = None,
 ) -> dict[str, Any]:
     """Run Penna's select_relevant_memories across the memory_eval corpus."""
@@ -260,7 +260,7 @@ def render_markdown_report(result: dict[str, Any]) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
-def _build_llm_client(args: argparse.Namespace) -> Any:
+def _build_llm_client(args: argparse.Namespace) -> object:
     from penna.model.client import OpenAIModel
 
     return OpenAIModel(

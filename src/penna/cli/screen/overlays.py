@@ -23,10 +23,13 @@ from penna.config.defaults import int_constant
 from penna.config.primitives import env_present, env_raw, mask_command_secrets
 
 if TYPE_CHECKING:
+    from prompt_toolkit.buffer import Buffer
+    from prompt_toolkit.completion import Completion
     from rich.console import Console
     from rich.text import Text
 
     from penna.cli.screen.controls import Question
+    from penna.cli.tui_state import Activity
 
 
 def rich_fragments(console: Console, text: Text) -> Fragments:
@@ -39,7 +42,7 @@ def rich_fragments(console: Console, text: Text) -> Fragments:
 def activity_fragments(
     width: int,
     *,
-    activity: Any,
+    activity: Activity,
     tools: tuple[Any, ...],
     request_started: float | None,
     spin: int,
@@ -188,7 +191,7 @@ def prompt_fragments(
     return frags
 
 
-def history_tally(buf: Any) -> str:
+def history_tally(buf: Buffer) -> str:
     """Format the right-aligned history counter for the divider rule."""
     count, limit = getattr(buf.history, "count", None), getattr(buf.history, "limit", None)
     if not isinstance(count, int) or not isinstance(limit, int):
@@ -338,7 +341,7 @@ def status_prefix(mouse_enabled: bool) -> tuple[Fragments, int]:
     return prefix, prefix_cells
 
 
-def copy_response_with_notice(text: str | None, output: Any) -> tuple[bool, str]:
+def copy_response_with_notice(text: str | None, output: object) -> tuple[bool, str]:
     """Copy the last assistant response to clipboard and return (ok, user-facing notice)."""
     from penna.cli.clipboard import copy_text
 
@@ -350,7 +353,7 @@ def copy_response_with_notice(text: str | None, output: Any) -> tuple[bool, str]
     return False, f"複製失敗：{info}"
 
 
-def unambiguous_completion(buf: Any, completions: list[Any]) -> Any:
+def unambiguous_completion(buf: Buffer, completions: list[Completion]) -> Completion | None:
     """Return the first completion only when applying it won't alter typed slash command text."""
     typed = buf.document.text_before_cursor
     first = completions[0]

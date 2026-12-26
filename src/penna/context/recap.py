@@ -19,11 +19,21 @@ from collections.abc import (
     Sequence,
 )
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 from penna.config.defaults import int_constant
 from penna.context.compact import content_text as _text
 from penna.context.compact import estimate_text, estimate_tokens
+
+if TYPE_CHECKING:
+    from penna.model.client import ModelClient
+    from penna.model.pool import ModelPool
+
+
+class _TaskLike(Protocol):
+    id: str
+    subject: str
+    status: str
 
 # 讀完模型串流、回傳文字的函式（cli 層傳 runtime.events.stream_text 進來；context 層不往上 import runtime）
 ReadText = Callable[[AsyncIterator[Any]], Awaitable[str]]
@@ -73,11 +83,11 @@ def _calls(message: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
     return out
 
 
-def _task_line(task: Any) -> str:
+def _task_line(task: _TaskLike) -> str:
     return f"#{task.id} {task.subject}（{task.status}）"
 
 
-def gather(messages: Sequence[dict[str, Any]], tasks: Iterable[Any] = (), focus: str = "", *,
+def gather(messages: Sequence[dict[str, Any]], tasks: Iterable[_TaskLike] = (), focus: str = "", *,
            edit_tools: Collection[str]) -> RecapFacts:
     """從訊息與任務整理出確定性的事實；只讀，不改任何輸入。edit_tools 是改檔工具的名稱（kind == "edit"，由呼叫端從工具登錄表取得：
     context 層不往上 import tools），這些工具呼叫過的檔案才列進「改了哪些檔」。"""
@@ -174,13 +184,13 @@ def recap_request(messages: Sequence[dict[str, Any]], facts: RecapFacts, focus: 
     return [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": body}]
 
 
-def _recap_window_tokens(model: Any) -> int:
+def _recap_window_tokens(model: ModelClient) -> int:
     fact = getattr(model, "window", None)
     tokens = getattr(fact, "tokens", 0)
     return tokens if isinstance(tokens, int) and tokens > 0 else 0
 
 
-def _fit_recap_request(model: Any, messages: Sequence[dict[str, Any]], facts: RecapFacts,
+def _fit_recap_request(model: ModelClient, messages: Sequence[dict[str, Any]], facts: RecapFacts,
                        focus: str = "") -> list[dict[str, Any]]:
     window = _recap_window_tokens(model)
     if window <= 0:
@@ -200,7 +210,7 @@ def _fit_recap_request(model: Any, messages: Sequence[dict[str, Any]], facts: Re
     return req
 
 
-async def model_recap(model: Any, messages: Sequence[dict[str, Any]], facts: RecapFacts, read_text: ReadText,
+async def model_recap(model: ModelClient, messages: Sequence[dict[str, Any]], facts: RecapFacts, read_text: ReadText,
                       focus: str = "") -> str:
     req = _fit_recap_request(model, messages, facts, focus)
     text = (await read_text(model.stream(req, []))).strip()
@@ -240,9 +250,9 @@ def local_recap(facts: RecapFacts, focus: str = "") -> str:
     return "\n".join(parts).rstrip()
 
 
-def pick_models(pool: Any, current: Any) -> list[Any]:
+def pick_models(pool: ModelPool | None, current: ModelClient | None) -> list[ModelClient]:
     """依統一 summary 派發規則挑選 recap 模型（固定 compact 優先，否則自動 tier1 -> tier2）；失敗或視窗不足時退回 lead／目前模型。"""
-    out: list[Any] = []
+    out: list[ModelClient] = []
     if pool is not None and hasattr(pool, "preview_auxiliary"):
         decision = pool.preview_auxiliary("summary", deferrable=False, background=False)
         if decision is not None:
@@ -276,7 +286,7 @@ class Recap:
     fallback_reason: str = ""
 
 
-async def build_recap(messages: Sequence[dict[str, Any]], tasks: Iterable[Any], models: Sequence[Any],
+async def build_recap(messages: Sequence[dict[str, Any]], tasks: Iterable[_TaskLike], models: Sequence[ModelClient],
                       read_text: ReadText, focus: str = "", *, edit_tools: Collection[str]) -> Recap:
     facts = gather(messages, tasks, focus, edit_tools=edit_tools)
     reason = "沒有可用的模型"

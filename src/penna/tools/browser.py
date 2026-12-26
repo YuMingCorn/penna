@@ -53,6 +53,43 @@ _ELEMENTS_JS = """
 """
 
 
+class _PlaywrightLocator(Protocol):
+    @property
+    def first(self) -> _PlaywrightLocator: ...
+    async def inner_text(self) -> str: ...
+    async def click(self) -> None: ...
+    async def fill(self, value: str) -> None: ...
+    async def press(self, key: str) -> None: ...
+
+
+class _PlaywrightPage(Protocol):
+    url: str
+
+    def set_default_timeout(self, timeout: float) -> None: ...
+    async def goto(self, url: str, *, wait_until: str, timeout: int) -> object: ...
+    async def title(self) -> str: ...
+    def locator(self, selector: str) -> _PlaywrightLocator: ...
+    async def inner_text(self, selector: str) -> str: ...
+    async def evaluate(self, expression: str, arg: object = None) -> list[str]: ...
+    async def wait_for_load_state(self, state: str, *, timeout: int) -> None: ...
+    async def screenshot(self, *, path: str, full_page: bool) -> object: ...
+
+
+class _PlaywrightBrowser(Protocol):
+    async def new_page(self) -> _PlaywrightPage: ...
+    async def close(self) -> None: ...
+
+
+class _PlaywrightChromium(Protocol):
+    async def launch(self, **kwargs: Any) -> _PlaywrightBrowser: ...
+
+
+class _PlaywrightInstance(Protocol):
+    chromium: _PlaywrightChromium
+
+    async def stop(self) -> None: ...
+
+
 class BrowserBackend(Protocol):
     url: str
 
@@ -80,13 +117,13 @@ class PlaywrightBackend:
     def __init__(self, headless: bool = True, executable_path: str | None = None):
         self.headless = headless
         self.executable_path = executable_path or env_raw("PENNA_BROWSER_PATH") or None
-        self._pw: Any = None
-        self._browser: Any = None
-        self._page: Any = None
+        self._pw: _PlaywrightInstance | None = None
+        self._browser: _PlaywrightBrowser | None = None
+        self._page: _PlaywrightPage | None = None
         self._launching = asyncio.Lock()
         self.url = ""
 
-    async def _ensure(self) -> Any:
+    async def _ensure(self) -> _PlaywrightPage:
         async with self._launching:
             if self._page is not None:
                 return self._page
@@ -94,11 +131,11 @@ class PlaywrightBackend:
                 pw_api = importlib.import_module("playwright.async_api")
             except ImportError as e:
                 raise RuntimeError(INSTALL_HINT) from e
-            pw = await pw_api.async_playwright().start()
+            pw: _PlaywrightInstance = await pw_api.async_playwright().start()
             kw: dict[str, Any] = {"headless": self.headless}
             if self.executable_path:
                 kw["executable_path"] = self.executable_path
-            browser = None
+            browser: _PlaywrightBrowser | None = None
             try:
                 browser = await pw.chromium.launch(**kw)
                 page = await browser.new_page()
@@ -125,7 +162,7 @@ class PlaywrightBackend:
         return await page.title(), text, elements
 
     @staticmethod
-    async def _wait_load(page: Any) -> None:
+    async def _wait_load(page: _PlaywrightPage) -> None:
         try:
             pw_api = importlib.import_module("playwright.async_api")
             timeout_errors: tuple[type[BaseException], ...] = (pw_api.TimeoutError, TimeoutError)

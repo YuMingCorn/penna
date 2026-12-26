@@ -9,7 +9,19 @@ import logging
 import re
 import warnings
 from collections.abc import Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from prompt_toolkit.application import Application
+    from prompt_toolkit.buffer import Buffer
+    from prompt_toolkit.data_structures import Point
+    from prompt_toolkit.document import Document
+    from prompt_toolkit.filters import FilterOrBool
+    from prompt_toolkit.key_binding import KeyBindings, KeyPressEvent
+    from prompt_toolkit.keys import Keys
+    from prompt_toolkit.layout import ConditionalContainer, Window
+    from prompt_toolkit.layout.controls import UIControl
+    from prompt_toolkit.layout.screen import Screen
 
 logger = logging.getLogger(__name__)
 
@@ -89,7 +101,7 @@ def _kitty_special_code(code: int, shift: int, alt: int, ctrl: int) -> tuple[str
     return None
 
 
-def kitty_key(sequence: str) -> Any:
+def kitty_key(sequence: str) -> Keys | str | tuple[Keys, Keys | str] | None:
     """kitty 鍵盤協定的 CSI u 序列換成 prompt_toolkit 的按鍵（或按鍵組）。不是 CSI u 時回傳 None，認不得的組合回傳 Keys.Ignore。
 
     Shift+Enter 是換行（c-j），Alt+Enter 照舊是 Esc Enter；Ctrl／Alt+Backspace 是刪前一個詞（Esc c-h）；
@@ -185,7 +197,7 @@ def install_vt_parser_guard() -> bool:
             self[prefix] = result
             return result
 
-    def _get_match(self: Any, prefix: str) -> Any:
+    def _get_match(self: object, prefix: str) -> Keys | str | tuple[Keys, Keys | str] | None:
         override = _LEGACY_OVERRIDES.get(prefix)
         if override is not None:
             return Keys(override)
@@ -198,7 +210,7 @@ def install_vt_parser_guard() -> bool:
             return Keys.Ignore
         return match
 
-    def _call_handler(self: Any, key: Any, insert_text: str) -> None:
+    def _call_handler(self: object, key: Keys | str | tuple[Keys, Keys | str], insert_text: str) -> None:
         # kitty_key 把小鍵盤的數字等鍵換成一般字元；prompt_toolkit 會把整段跳脫序列當成要插入的文字，這裡改成那個字元
         if type(key) is str and len(key) == 1 and insert_text.startswith("\x1b["):
             insert_text = key
@@ -212,16 +224,16 @@ def install_vt_parser_guard() -> bool:
     return True
 
 
-def previous_word_offset(document: Any, count: int = 1) -> int:
+def previous_word_offset(document: Document, count: int = 1) -> int:
     pos = document.find_previous_word_beginning(count=count, WORD=False)
     return -document.cursor_position if pos is None else pos
 
 
-def next_word_offset(document: Any, count: int = 1) -> int:
+def next_word_offset(document: Document, count: int = 1) -> int:
     return document.find_next_word_ending(count=count, WORD=False) or 0
 
 
-def ctrl_backspace_data(app: Any) -> str:
+def ctrl_backspace_data(app: object) -> str:
     """c-h 的 event.data 等於這個字串時，使用者按的是 Ctrl+Backspace（不是 Backspace）。
 
     VT 輸入（Linux／macOS、Windows Terminal、ConPTY）：Backspace 送 \\x7f，Ctrl+Backspace 送 \\x08。
@@ -231,7 +243,7 @@ def ctrl_backspace_data(app: Any) -> str:
     return "\x7f" if type(reader).__name__ == "ConsoleInputReader" else "\x08"
 
 
-def delete_selection(buf: Any) -> bool:
+def delete_selection(buf: Buffer) -> bool:
     """有選取就剪掉選取的文字並回傳 True（Backspace、Delete、打字、貼上都先呼叫它）。"""
     if buf.selection_state is None:
         return False
@@ -239,17 +251,18 @@ def delete_selection(buf: Any) -> bool:
     return True
 
 
-def select_all(buf: Any) -> None:
+def select_all(buf: Buffer) -> None:
     """全選；進 Shift 選取模式，接著打字或貼上會取代選取，方向鍵會取消選取（prompt_toolkit 的 emacs 綁定）。"""
     if not buf.text:
         return
     buf.cursor_position = 0
     buf.start_selection()
-    buf.selection_state.enter_shift_mode()
+    if buf.selection_state is not None:
+        buf.selection_state.enter_shift_mode()
     buf.cursor_position = len(buf.text)
 
 
-def selection_span(buf: Any) -> tuple[int, int] | None:
+def selection_span(buf: Buffer) -> tuple[int, int] | None:
     """選取的範圍，和 cut_selection 剪掉的一樣；沒有選取或選取是空的時回傳 None。"""
     if buf.selection_state is None:
         return None
@@ -257,7 +270,7 @@ def selection_span(buf: Any) -> tuple[int, int] | None:
     return (start, end) if start < end else None
 
 
-def field_fragments(buf: Any, placeholder: str = "", *, dim: str = "fg:#888888",
+def field_fragments(buf: Buffer, placeholder: str = "", *, dim: str = "fg:#888888",
                     caret: bool = False) -> list[tuple[str, str]]:
     """自己畫的單行文字欄位：選取反白，沒有選取時游標所在的字反白（在結尾就畫 █），空白時接著顯示提示字。
 
@@ -301,7 +314,7 @@ def with_caret(frags: list[tuple[str, str]], index: int) -> list[tuple[str, str]
     return out
 
 
-def caret_point(lines: list[list[tuple[str, str]]]) -> Any:
+def caret_point(lines: list[list[tuple[str, str]]]) -> Point | None:
     """CURSOR_MARK 在第幾列、第幾個字元（不是第幾格；prompt_toolkit 自己換算全形字的寬度）；沒有標記時回傳 None。"""
     from prompt_toolkit.data_structures import Point
 
@@ -314,7 +327,7 @@ def caret_point(lines: list[list[tuple[str, str]]]) -> Any:
     return None
 
 
-def has_caret(control: Any) -> bool:
+def has_caret(control: object) -> bool:
     """控制項這一幀畫的內容裡有 CURSOR_MARK。自訂控制項用 has_caret 屬性回報；FormattedTextControl 看它快取的片段。"""
     flag = getattr(control, "has_caret", None)
     if flag is not None:
@@ -323,10 +336,10 @@ def has_caret(control: Any) -> bool:
     return any(CURSOR_MARK in frag[0] for frag in frags)
 
 
-_caret_window_cls: Any = None
+_caret_window_cls: Callable[..., Window] | None = None
 
 
-def caret_window(content: Any, caret_target: Callable[[], Any], **kwargs: Any) -> Any:
+def caret_window(content: UIControl, caret_target: Callable[[], Window | None], **kwargs: Any) -> Window:
     """畫得出來的 Window，把自己內容裡 CURSOR_MARK 的螢幕位置複製給 caret_target() 回傳的視窗。
 
     文字欄位真正的焦點在 hidden_field 的隱藏視窗上；它從不畫到螢幕，所以 prompt_toolkit 找不到它的游標，
@@ -339,16 +352,16 @@ def caret_window(content: Any, caret_target: Callable[[], Any], **kwargs: Any) -
         from prompt_toolkit.layout import Window
 
         class CaretWindow(Window):
-            def __init__(self, content: Any, caret_target: Callable[[], Any], **kw: Any) -> None:
+            def __init__(self, content: UIControl, caret_target: Callable[[], Window | None], **kw: Any) -> None:
                 super().__init__(content, **kw)
                 self.caret_target = caret_target
 
             # write_to_screen 遇到 z_index 會延後繪製；這個方法跑完時 render_info 一定是這一幀的
-            def _write_to_screen_at_index(self, screen: Any, *args: Any, **kw: Any) -> None:
+            def _write_to_screen_at_index(self, screen: Screen, *args: Any, **kw: Any) -> None:
                 super()._write_to_screen_at_index(screen, *args, **kw)
                 self._copy_caret(screen)
 
-            def _copy_caret(self, screen: Any) -> None:
+            def _copy_caret(self, screen: Screen) -> None:
                 target = self.caret_target()
                 info = self.render_info
                 if target is None or info is None or get_app().layout.current_window is not target:
@@ -372,13 +385,13 @@ def caret_window(content: Any, caret_target: Callable[[], Any], **kwargs: Any) -
     return _caret_window_cls(content, caret_target, **kwargs)
 
 
-def add_edit_bindings(kb: Any, *, filter: Any = True) -> None:
+def add_edit_bindings(kb: KeyBindings, *, filter: FilterOrBool = True) -> None:
     from prompt_toolkit.filters import is_read_only, to_filter
     from prompt_toolkit.key_binding.bindings.named_commands import get_by_name
 
     editable = to_filter(filter) & ~is_read_only
 
-    def kill(event: Any, offset: int) -> None:
+    def kill(event: KeyPressEvent, offset: int) -> None:
         buf = event.current_buffer
         if delete_selection(buf) or not offset:
             return
@@ -387,21 +400,21 @@ def add_edit_bindings(kb: Any, *, filter: Any = True) -> None:
             event.app.clipboard.set_text(deleted)
 
     @kb.add("c-z", filter=editable, save_before=lambda event: False)
-    def _undo(event: Any) -> None:
+    def _undo(event: KeyPressEvent) -> None:
         event.current_buffer.undo()
 
     @kb.add("c-w", filter=editable)
     @kb.add("escape", "c-h", filter=editable)       # 不少終端機的 Ctrl+Backspace 送 Esc DEL（\x1b\x7f）
-    def _delete_previous_word(event: Any) -> None:
+    def _delete_previous_word(event: KeyPressEvent) -> None:
         kill(event, previous_word_offset(event.current_buffer.document, event.arg))
 
     @kb.add("c-delete", filter=editable)
-    def _delete_next_word(event: Any) -> None:
+    def _delete_next_word(event: KeyPressEvent) -> None:
         kill(event, next_word_offset(event.current_buffer.document, event.arg))
 
     # Backspace 與 Ctrl+Backspace 在 prompt_toolkit 裡都是 c-h，只能用 event.data 分辨（見 ctrl_backspace_data）
     @kb.add("c-h", filter=editable, save_before=lambda event: not event.is_repeat)
-    def _backspace(event: Any) -> None:
+    def _backspace(event: KeyPressEvent) -> None:
         if delete_selection(event.current_buffer):
             return
         if event.data == ctrl_backspace_data(event.app):
@@ -410,24 +423,24 @@ def add_edit_bindings(kb: Any, *, filter: Any = True) -> None:
             get_by_name("backward-delete-char").call(event)
 
     @kb.add("delete", filter=editable)
-    def _delete(event: Any) -> None:
+    def _delete(event: KeyPressEvent) -> None:
         if not delete_selection(event.current_buffer):
             get_by_name("delete-char").call(event)
 
     # 全選：僅保留 Ctrl+Shift+A（kitty／modifyOtherKeys）；Ctrl+A 還原為標準 Readline 移至行首
     @kb.add(SELECT_ALL_KEY, filter=editable)
-    def _select_all(event: Any) -> None:
+    def _select_all(event: KeyPressEvent) -> None:
         select_all(event.current_buffer)
 
 
-def add_newline_bindings(kb: Any, *, filter: Any = True) -> None:
+def add_newline_bindings(kb: KeyBindings, *, filter: FilterOrBool = True) -> None:
     @kb.add("escape", "enter", filter=filter)
     @kb.add("c-j", filter=filter)
-    def _newline(event: Any) -> None:
+    def _newline(event: KeyPressEvent) -> None:
         event.current_buffer.insert_text("\n")
 
 
-def add_prompt_bindings(kb: Any, *, on_cycle_mode: Callable[[Any], None] | None = None, filter: Any = True) -> None:
+def add_prompt_bindings(kb: KeyBindings, *, on_cycle_mode: Callable[[KeyPressEvent], None] | None = None, filter: FilterOrBool = True) -> None:
     add_newline_bindings(kb, filter=filter)
     add_edit_bindings(kb, filter=filter)
     if on_cycle_mode is not None:
@@ -435,11 +448,11 @@ def add_prompt_bindings(kb: Any, *, on_cycle_mode: Callable[[Any], None] | None 
 
 
 def add_screen_action_bindings(
-    kb: Any,
+    kb: KeyBindings,
     *,
-    on_toggle_select_mode: Callable[[Any], None] | None = None,
-    on_copy_last: Callable[[Any], None] | None = None,
-    filter: Any = True,
+    on_toggle_select_mode: Callable[[KeyPressEvent], None] | None = None,
+    on_copy_last: Callable[[KeyPressEvent], None] | None = None,
+    filter: FilterOrBool = True,
 ) -> None:
     """綁定全螢幕畫面的獨立功能鍵（原生選取模式、複製回覆）。
 
@@ -455,28 +468,28 @@ def add_screen_action_bindings(
         kb.add(COPY_LAST_KEY, filter=base)(on_copy_last)
 
 
-def add_ignore_alt_chords(kb: Any, *, filter: Any = True) -> None:
+def add_ignore_alt_chords(kb: KeyBindings, *, filter: FilterOrBool = True) -> None:
     """沒有這條的話，prompt_toolkit 會把它拆成「單獨的 Esc」和「那個鍵」：Esc 在欄位裡是取消編輯、在表單裡是略過這題，
     後面的鍵又照常處理（例如設定頁的 q 關掉整頁）。Alt+B、Alt+F、Esc+Enter 等有綁定的組合不受影響（精確綁定優先於 <any>）。
     單獨按 Esc 照舊：它還是 Esc 加任意鍵的前綴，等 timeoutlen 過了才當成單獨的 Esc。"""
     from prompt_toolkit.keys import Keys
 
     @kb.add("escape", Keys.Any, filter=filter)
-    def _ignore(event: Any) -> None:
+    def _ignore(event: KeyPressEvent) -> None:
         pass
 
 
-def menu_open(buf: Any) -> bool:
+def menu_open(buf: Buffer) -> bool:
     """補全選單真的有項目。補全在背景執行緒跑的時候，complete_state 會先是一個空的狀態，那不算開著。"""
     state = buf.complete_state
     return state is not None and bool(state.completions)
 
 
-def add_single_line_paste(kb: Any, *, filter: Any = True) -> None:
+def add_single_line_paste(kb: KeyBindings, *, filter: FilterOrBool = True) -> None:
     from prompt_toolkit.keys import Keys
 
     @kb.add(Keys.BracketedPaste, filter=filter)
-    def _paste(event: Any) -> None:
+    def _paste(event: KeyPressEvent) -> None:
         text = paste_as_one_line(event.data)
         if text:
             delete_selection(event.current_buffer)
@@ -492,7 +505,7 @@ def strip_continuation(text: str) -> str | None:
     return text[:-1] if text.endswith("\\") else None
 
 
-def hidden_field(buffer: Any) -> tuple[Any, Any]:
+def hidden_field(buffer: Buffer) -> tuple[Window, ConditionalContainer]:
     from prompt_toolkit.filters import Never
     from prompt_toolkit.layout import ConditionalContainer, Window
     from prompt_toolkit.layout.controls import BufferControl
@@ -501,6 +514,6 @@ def hidden_field(buffer: Any) -> tuple[Any, Any]:
     return window, ConditionalContainer(window, filter=Never())
 
 
-def focus_window(app: Any, window: Any) -> None:
+def focus_window(app: Application[Any], window: Window) -> None:
     if app.layout.current_window is not window:
         app.layout.focus(window)

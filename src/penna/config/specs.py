@@ -7,7 +7,7 @@ import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any, Literal
+from typing import Literal, NoReturn
 
 from penna.config.modes import normalize_mode
 from penna.config.primitives import (
@@ -34,7 +34,7 @@ _MIN_PARTIALLY_SHOWN_KEY_CHARS = 16
 _SECRET_BODY_KEYS = ("key", "token", "secret", "password", "passwd", "auth", "authorization", "credential")
 
 
-def _reject_non_finite_json(obj: Any) -> None:
+def _reject_non_finite_json(obj: object) -> None:
     if isinstance(obj, float):
         if not math.isfinite(obj):
             raise ValueError(f"JSON 不可包含非有限浮點數 {obj!r}")
@@ -46,14 +46,14 @@ def _reject_non_finite_json(obj: Any) -> None:
             _reject_non_finite_json(item)
 
 
-def _strict_json_constant(token: str) -> Any:
+def _strict_json_constant(token: str) -> NoReturn:
     raise ValueError(f"JSON 不可包含非有限常數 {token!r}")
 
 
-def mask_extra_body(value: Any) -> Any:
+def mask_extra_body(value: object) -> object:
     """extra_body 裡鍵名含密鑰字樣（api_key、token、password、auth 等）的非空字串值在畫面顯示時換成遮罩。"""
     if isinstance(value, dict):
-        out: dict[str, Any] = {}
+        out: dict[str, object] = {}
         for k, v in value.items():
             kl = str(k).lower()
             if any(tok in kl for tok in _SECRET_BODY_KEYS) and isinstance(v, str) and v:
@@ -108,7 +108,7 @@ class ConfigSpec:
         if self.group not in _ALL_GROUP_IDS:
             raise ValueError(f"Unknown config group {self.group!r} for {self.key}")
 
-    def coerce(self, raw: Any) -> Any:
+    def coerce(self, raw: object) -> object:
         if self.optional and (raw is None or (isinstance(raw, str) and not raw.strip())):
             return None
         if self.kind == "json":
@@ -177,7 +177,7 @@ class ConfigSpec:
             raise ValueError(f"{self.key} 必須是 {', '.join(self.choices)} 之一，收到 {val!r}")
         return val
 
-    def format(self, value: Any) -> str:
+    def format(self, value: object) -> str:
         if self.secret:
             key = str(value or "")
             if not key or key == "local":
@@ -194,8 +194,33 @@ class ConfigSpec:
         return str(value)
 
 
-def _spec(key: str, kind: ConfigSpecKind, description: str, **kw: Any) -> tuple[str, ConfigSpec]:
-    return key, ConfigSpec(key, kind, description, **kw)
+def _spec(
+    key: str,
+    kind: ConfigSpecKind,
+    description: str,
+    *,
+    choices: tuple[str, ...] = (),
+    min_value: float | None = None,
+    max_value: float | None = None,
+    secret: bool = False,
+    allow_empty: bool = True,
+    optional: bool = False,
+    group: str = "general",
+    restart_bound: bool = False,
+) -> tuple[str, ConfigSpec]:
+    return key, ConfigSpec(
+        key,
+        kind,
+        description,
+        choices=choices,
+        min_value=min_value,
+        max_value=max_value,
+        secret=secret,
+        allow_empty=allow_empty,
+        optional=optional,
+        group=group,
+        restart_bound=restart_bound,
+    )
 
 
 CONFIG_SPECS: dict[str, ConfigSpec] = {key: spec for key, spec in [

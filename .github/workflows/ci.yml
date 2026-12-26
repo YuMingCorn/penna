@@ -4,21 +4,20 @@ on:
   push:
     branches: [master]
     paths-ignore:
-      - "README.md"
-      - "README.zh-TW.md"
-      - "GLOSSARY.md"
-      - "docs/**"
-      - "benchmarks/**/*.md"
       - "assets/**"
+      - "docs/diagrams/**"
+      - "docs/research/**"
+      - "docs/drill/**"
   pull_request:
     paths-ignore:
-      - "README.md"
-      - "README.zh-TW.md"
-      - "GLOSSARY.md"
-      - "docs/**"
-      - "benchmarks/**/*.md"
       - "assets/**"
+      - "docs/diagrams/**"
+      - "docs/research/**"
+      - "docs/drill/**"
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -83,9 +82,13 @@ jobs:
       - name: Sync workspace dependencies
         run: uv sync --python ${{ matrix.python-version }} --extra test
 
+      - name: Run unit, property, proof, and terminal tests (with coverage)
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.13'
+        run: uv run --python ${{ matrix.python-version }} pytest tests --ignore=tests/e2e -n auto -m "not live_llm" --cov=penna --cov-report=term-missing:skip-covered -q
+
       - name: Run unit, property, proof, and terminal tests
-        run: |
-          uv run --python ${{ matrix.python-version }} pytest tests --ignore=tests/e2e -n auto -m "not live_llm" -q
+        if: matrix.os != 'ubuntu-latest' || matrix.python-version != '3.13'
+        run: uv run --python ${{ matrix.python-version }} pytest tests --ignore=tests/e2e -n auto -m "not live_llm" -q
 
       - name: Build penna wheel
         run: uv build --out-dir dist
@@ -154,3 +157,43 @@ jobs:
           print(f"E2E shard {shard}/{total} ({len(selected)} files): {selected}", flush=True)
           raise SystemExit(pytest.main([*selected, "-n", "auto", "-m", "not live_llm", "-q"]))
           ' ${{ matrix.shard }} 3
+
+  macos-smoke:
+    runs-on: macos-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Install Python 3.13
+        run: uv python install 3.13
+
+      - name: Sync workspace dependencies
+        run: uv sync --python 3.13 --extra test
+
+      - name: Run unit, property, and proof tests
+        run: uv run --python 3.13 pytest tests --ignore=tests/e2e --ignore=tests/terminal -n auto -m "not live_llm" -q
+
+      - name: Build penna wheel
+        run: uv build --out-dir dist
+
+      - name: Smoke-test built wheel in clean venv
+        shell: bash
+        run: |
+          uv venv smoke-venv --python 3.13
+          uv pip install --python smoke-venv dist/penna-*.whl
+          BIN_DIR="smoke-venv/bin"
+          "$BIN_DIR/penna" --version
+          "$BIN_DIR/penna" --help > /dev/null
+          PENNA_HOME="$(mktemp -d)"
+          export PENNA_HOME
+          "$BIN_DIR/penna" --init
+          test -f "$PENNA_HOME/.env"
+          "$BIN_DIR/penna" --init
+          test -f "$PENNA_HOME/.env"
+          "$BIN_DIR/penna" setup
+          test -f "$PENNA_HOME/.env"

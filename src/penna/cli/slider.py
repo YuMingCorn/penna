@@ -32,7 +32,7 @@ class SliderSpec:
             raise ValueError("SliderSpec requires at least one stop")
 
 
-def _fmt_number(value: Any, unit: str = "") -> str:
+def _fmt_number(value: object, unit: str = "") -> str:
     if isinstance(value, float):
         text = f"{value:.6f}".rstrip("0").rstrip(".")
         if text == "-0":
@@ -113,7 +113,7 @@ def preset_slider(
     )
 
 
-def slider_index(spec: SliderSpec, current: Any) -> int:
+def slider_index(spec: SliderSpec, current: object) -> int:
     """Locate the stop index matching `current` (nearest numeric stop if in between)."""
     for idx, stop in enumerate(spec.stops):
         if stop is CUSTOM_SENTINEL:
@@ -180,7 +180,7 @@ def render_slider_bar(
 
 def slider_value_label(
     spec: SliderSpec,
-    current: Any,
+    current: object,
     *,
     format_custom: Callable[[Any], str] | None = None,
 ) -> str:

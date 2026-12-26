@@ -7,7 +7,7 @@ The `penna` package exposes the same async `query()` event stream that powers th
 ## Public top-level exports
 
 ```python
-from penna import Agent, Event, PermissionResult, query, __version__
+from penna import Agent, Event, OutputSchema, PermissionResult, query, __version__
 ```
 
 ---
@@ -124,3 +124,25 @@ async def can_use_tool(req) -> PermissionResult:
 ```
 
 If you omit `can_use_tool` in non-interactive runs, use `RunConfig(mode="plan")` or `RunConfig(mode="dontAsk", deny_asks=True)` so unapproved mutations fail closed.
+
+---
+
+## Structured JSON output (`output_schema`)
+
+Pass an `OutputSchema` to `query()` to constrain the final response to a JSON Schema:
+
+```python
+from penna import OutputSchema, query
+
+schema = OutputSchema(
+    name="summary",
+    schema={
+        "type": "object",
+        "properties": {"status": {"type": "string"}, "issues": {"type": "array", "items": {"type": "string"}}},
+        "required": ["status", "issues"],
+    },
+)
+
+async for event in query("Inspect test failures", agent, output_schema=schema):
+    ...
+```

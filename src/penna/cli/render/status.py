@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Any
+from typing import TYPE_CHECKING
 
 from rich.cells import cell_len
 from rich.console import Console
@@ -19,6 +19,9 @@ from penna.cli.render.primitives import (
     usage_bar,
 )
 from penna.cli.theme import current_theme
+
+if TYPE_CHECKING:
+    from penna.cli.theme import Theme
 
 MIN_TASK_CELLS = 8
 
@@ -74,7 +77,7 @@ def clip_text(console: Console, line: Text, width: int) -> None:
         crop_cells(line, width)
 
 
-def _status_task_seg(task_bits: list[Text] | None, theme: Any) -> Text:
+def _status_task_seg(task_bits: list[Text] | None, theme: Theme) -> Text:
     if not task_bits:
         return Text("閒置", style=theme.fg_secondary, no_wrap=True)
     task = Text(no_wrap=True)
@@ -85,7 +88,7 @@ def _status_task_seg(task_bits: list[Text] | None, theme: Any) -> Text:
     return task
 
 
-def _status_mode_seg(console: Console, mode: str | None, theme: Any) -> tuple[Text | None, Text | None]:
+def _status_mode_seg(console: Console, mode: str | None, theme: Theme) -> tuple[Text | None, Text | None]:
     if mode is None:
         return None, None
     mode_styles = {
@@ -110,7 +113,7 @@ def _status_agents_seg(
     activities: int,
     panel_rows: int,
     activity_tags: Sequence[str],
-    theme: Any,
+    theme: Theme,
 ) -> tuple[Text | None, Text | None]:
     clean_tags = [str(t).strip() for t in activity_tags if str(t).strip()]
     bg_parts: list[str] = []
@@ -146,7 +149,7 @@ def _status_agents_seg(
 def _build_status_segments(
     console: Console,
     sep: str,
-    theme: Any,
+    theme: Theme,
     *,
     task_bits: list[Text] | None,
     usage: dict,
@@ -209,7 +212,7 @@ def _status_ctx_seg(
     level: str,
     show_bar: bool,
     show_ratio: bool,
-    theme: Any,
+    theme: Theme,
 ) -> Text:
     t = Text(no_wrap=True)
     t.append("ctx ", style="dim")
@@ -225,7 +228,7 @@ def _status_ctx_seg(
 def _compose_status_line(
     console: Console,
     sep: str,
-    theme: Any,
+    theme: Theme,
     segs: dict[str, Text],
     names: list[str],
     *,
@@ -257,7 +260,7 @@ def _compose_status_line(
 def _fit_status_line(
     console: Console,
     sep: str,
-    theme: Any,
+    theme: Theme,
     segs: dict[str, Text],
     names: list[str],
     *,

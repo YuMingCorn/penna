@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable
 from pathlib import Path
-from typing import Any
+from typing import Any, overload
 
 from penna.config.primitives import (
     SECRET_NAME_PATTERN,
@@ -17,7 +17,7 @@ from penna.utils.redact import MIN_LITERAL_SECRET_CHARS, redact_secrets
 _SHA_RE = re.compile(r"^[0-9a-fA-F]{8,64}$")
 
 
-def valid_sha(raw: Any) -> str:
+def valid_sha(raw: object) -> str:
     if not isinstance(raw, str) or not _SHA_RE.fullmatch(raw):
         raise ValueError(f"invalid trace sha: {raw!r}")
     return raw
@@ -48,7 +48,15 @@ def redact_text(text: str, *, redact: bool = True, known_secrets: Iterable[str] 
     return redact_secrets(text, known_secrets)
 
 
-def redact_value(value: Any, *, redact: bool = True, known_secrets: Iterable[str] = ()) -> Any:
+@overload
+def redact_value(value: dict[str, Any], *, redact: bool = True, known_secrets: Iterable[str] = ()) -> dict[str, Any]: ...
+@overload
+def redact_value(value: list[Any], *, redact: bool = True, known_secrets: Iterable[str] = ()) -> list[Any]: ...
+@overload
+def redact_value(value: str, *, redact: bool = True, known_secrets: Iterable[str] = ()) -> str: ...
+@overload
+def redact_value(value: object, *, redact: bool = True, known_secrets: Iterable[str] = ()) -> object: ...
+def redact_value(value: object, *, redact: bool = True, known_secrets: Iterable[str] = ()) -> object:
     if not redact:
         return value
     secrets = tuple(known_secrets)
@@ -56,38 +64,40 @@ def redact_value(value: Any, *, redact: bool = True, known_secrets: Iterable[str
         return redact_secrets(value, secrets)
     if not isinstance(value, (list, tuple, dict)):
         return value
-    root: Any = [] if isinstance(value, (list, tuple)) else {}
-    stack: list[tuple[Any, Any]] = [(value, root)]
+    root: list[object] | dict[object, object] = [] if isinstance(value, (list, tuple)) else {}
+    stack: list[tuple[list[object] | tuple[object, ...] | dict[object, object], list[object] | dict[object, object]]] = [
+        (value, root)
+    ]
     while stack:
         src, dst = stack.pop()
-        if isinstance(src, (list, tuple)):
+        if isinstance(src, (list, tuple)) and isinstance(dst, list):
             append = dst.append
             for item in src:
                 if isinstance(item, str):
                     append(redact_secrets(item, secrets))
                 elif isinstance(item, (list, tuple)):
-                    out: Any = []
-                    stack.append((item, out))
-                    append(out)
+                    out_list: list[object] = []
+                    stack.append((item, out_list))
+                    append(out_list)
                 elif isinstance(item, dict):
-                    out = {}
-                    stack.append((item, out))
-                    append(out)
+                    out_dict: dict[object, object] = {}
+                    stack.append((item, out_dict))
+                    append(out_dict)
                 else:
                     append(item)
-        else:
+        elif isinstance(src, dict) and isinstance(dst, dict):
             for k, v in src.items():
                 rk = redact_secrets(k, secrets) if isinstance(k, str) else k
                 if isinstance(v, str):
                     dst[rk] = redact_secrets(v, secrets)
                 elif isinstance(v, (list, tuple)):
-                    out = []
-                    stack.append((v, out))
-                    dst[rk] = out
+                    out_list = []
+                    stack.append((v, out_list))
+                    dst[rk] = out_list
                 elif isinstance(v, dict):
-                    out = {}
-                    stack.append((v, out))
-                    dst[rk] = out
+                    out_dict = {}
+                    stack.append((v, out_dict))
+                    dst[rk] = out_dict
                 else:
                     dst[rk] = v
     return root

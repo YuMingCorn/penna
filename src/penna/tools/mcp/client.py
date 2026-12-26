@@ -133,11 +133,11 @@ class _MCPBaseClient:
         return msg
 
     @staticmethod
-    def _response_envelope(rid: Any, result: dict[str, Any]) -> dict[str, Any]:
+    def _response_envelope(rid: object, result: dict[str, Any]) -> dict[str, Any]:
         return {"jsonrpc": "2.0", "id": rid, "result": result}
 
     @staticmethod
-    def _error_envelope(rid: Any, code: int, message: str) -> dict[str, Any]:
+    def _error_envelope(rid: object, code: int, message: str) -> dict[str, Any]:
         return {"jsonrpc": "2.0", "id": rid, "error": {"code": code, "message": message}}
 
     def _client_capabilities(self) -> dict[str, Any]:

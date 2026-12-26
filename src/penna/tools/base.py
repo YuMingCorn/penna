@@ -12,10 +12,14 @@ from penna.config.primitives import ChildEnv
 from penna.utils.path_safety import resolve_path
 
 if TYPE_CHECKING:
+    from penna.context.session import Session
     from penna.runtime.agent.agent import Agent
+    from penna.runtime.core.executor import PermissionResult
     from penna.sandbox.sandbox import SandboxPolicy
+    from penna.tools.bash import JobManager
     from penna.tools.files.images import ImageAttachment
     from penna.tools.remote.backend import RemoteWorkspace
+    from penna.utils.events import Event, PermissionRequest
 
 _Args = TypeVar("_Args")
 _Ctx = TypeVar("_Ctx")
@@ -52,15 +56,15 @@ class ToolOutput:
 class ToolContext:
     workdir: Path
     agent_name: str
-    jobs: Any
-    emit: Callable[[Any], None] | None = None
-    can_use_tool: Any = None
+    jobs: JobManager
+    emit: Callable[[Event], None] | None = None
+    can_use_tool: Callable[[PermissionRequest], Awaitable[PermissionResult]] | None = None
     agent: Agent | None = None
-    session: Any = None
+    session: Session | None = None
     read_mtimes: dict[Path, float] = field(default_factory=dict)
     tool_call_id: str = ""
     tool_name: str = ""
-    aemit: Callable[[Any], Awaitable[None]] | None = None
+    aemit: Callable[[Event], Awaitable[None]] | None = None
     child_env: ChildEnv = field(default_factory=ChildEnv)
     max_background_jobs: int = field(default_factory=lambda: int_constant("MAX_BACKGROUND_JOBS"))
     on_progress: Callable[[str, float | None], None] | None = None   # 由 executor 接上，送出 ToolProgress 事件
@@ -73,12 +77,12 @@ class ToolContext:
         if self.on_progress is not None:
             self.on_progress(message, percent)
 
-    def send(self, event: Any) -> None:
+    def send(self, event: Event) -> None:
         if self.emit is not None:
             event.agent = self.agent_name
             self.emit(event)
 
-    async def forward(self, event: Any) -> None:
+    async def forward(self, event: Event) -> None:
         if self.aemit is not None:
             await self.aemit(event)
         elif self.emit is not None:

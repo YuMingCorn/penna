@@ -7,7 +7,7 @@ import logging
 import os
 import signal
 import threading
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
@@ -18,10 +18,12 @@ logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     import asyncio
+    from types import FrameType
 
     from rich.console import Console
 
     from penna.runtime.agent.agent import Agent
+    from penna.utils import events as ev
 
 
 class ShutdownMode(Enum):
@@ -110,7 +112,7 @@ def hard_exit(code: int) -> None:
     os._exit(code)
 
 
-def fsync_session_wal(session: Any) -> None:
+def fsync_session_wal(session: object) -> None:
     """確保 append-only JSONL 會話 WAL 的作業系統緩衝區已刷入磁碟。"""
     if session is None or not getattr(session, "persist", False):
         return
@@ -140,7 +142,11 @@ def fsync_session_wal(session: Any) -> None:
         pass
 
 
-async def call_aclose(services: Any, *, closer_timeout_s: float) -> None:
+class _ClosableServicesProto(Protocol):
+    def aclose(self, closer_timeout_s: float = ...) -> Awaitable[object]: ...
+
+
+async def call_aclose(services: _ClosableServicesProto, *, closer_timeout_s: float) -> None:
     import asyncio
 
     aclose = services.aclose
@@ -158,7 +164,7 @@ async def call_aclose(services: Any, *, closer_timeout_s: float) -> None:
             await aclose()
 
 
-def close_router(router: Any) -> None:
+def close_router(router: object) -> None:
     """關掉 InputRouter；它沒有 close() 時，至少收掉讀終端機用的執行緒池，免得 /exit 等它。"""
     if router is None:
         return
@@ -209,7 +215,7 @@ class RequestInterrupter:
             else:
                 main_task.cancel()
 
-        def handler(signum: int, frame: Any) -> None:
+        def handler(signum: int, frame: FrameType | None) -> None:
             try:
                 loop.call_soon_threadsafe(on_loop)
             except RuntimeError:   # 迴圈已關閉
@@ -237,11 +243,11 @@ class ShutdownState:
         self.exit_code: int = 0
         self.in_shutdown: bool = False
         self.main_cancel_sent: bool = False
-        self.normal_end_task: Any = None
+        self.normal_end_task: asyncio.Task[None] | None = None
 
 
 class _TeardownOutProto(Protocol):
-    def handle(self, event: object) -> object: ...
+    def handle(self, event: ev.Event) -> object: ...
 
 
 class _TeardownAppProto(Protocol):
@@ -249,12 +255,22 @@ class _TeardownAppProto(Protocol):
 
 
 class _TeardownTraceProto(Protocol):
+    def lifecycle(self, stage: str, **fields: object) -> object: ...
+    def sample_resources(self, active_children: int = ..., active_tasks: int = ..., **fields: object) -> object: ...
     def record_error(self, exc: BaseException, *, component: str, operation: str, fatal: bool) -> object: ...
+    def close(self) -> object: ...
 
 
 class _TeardownScreenProto(Protocol):
+    starting_up: bool
+
+    def begin_shutdown(self, notice: str) -> object: ...
     def restore_terminal_now(self, *, replay: bool) -> object: ...
     def close(self) -> object: ...
+
+
+class _StartupNoticesProto(Protocol):
+    def flush(self) -> object: ...
 
 
 async def _run_normal_end_session(
@@ -355,10 +371,22 @@ async def _finalize_teardown_ui(
 
 
 async def teardown_session(
-    state: ShutdownState, console: Console, agent: Agent, out: Any, app: Any, router: Any, screen: Any,
-    interrupter: RequestInterrupter, loop: Any, trace: Any, consolidation_task: Any,
-    unsub_ui_listeners: list[Callable[[], None]], *,
-    print_mode: bool, interactive_tty: bool, startup_notices: Any | None,
+    state: ShutdownState,
+    console: Console,
+    agent: Agent,
+    out: _TeardownOutProto,
+    app: _TeardownAppProto | None,
+    router: object,
+    screen: _TeardownScreenProto | None,
+    interrupter: RequestInterrupter,
+    loop: asyncio.AbstractEventLoop,
+    trace: _TeardownTraceProto | None,
+    consolidation_task: object,
+    unsub_ui_listeners: list[Callable[[], None]],
+    *,
+    print_mode: bool,
+    interactive_tty: bool,
+    startup_notices: _StartupNoticesProto | None,
 ) -> None:
     from rich.text import Text
 
