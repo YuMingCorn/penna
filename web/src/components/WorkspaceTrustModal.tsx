@@ -95,10 +95,12 @@ export const WorkspaceTrustModal: React.FC<WorkspaceTrustModalProps> = ({
             justifyContent: "space-between",
             gap: 10,
             padding: "9px 12px",
-            borderRadius: 9,
+            borderRadius: "var(--radius-md)",
             background: isRestricted ? "var(--amber-soft)" : "var(--emerald-soft)",
             border: `1px solid ${
-              isRestricted ? "rgba(251, 191, 36, 0.3)" : "rgba(52, 211, 153, 0.3)"
+              isRestricted
+                ? "color-mix(in srgb, var(--amber) 40%, var(--border))"
+                : "color-mix(in srgb, var(--emerald) 40%, var(--border))"
             }`,
             marginBottom: 10,
           }}
@@ -108,7 +110,7 @@ export const WorkspaceTrustModal: React.FC<WorkspaceTrustModalProps> = ({
               style={{
                 fontSize: 12.5,
                 fontWeight: 600,
-                color: isRestricted ? "#fde68a" : "#a7f3d0",
+                color: isRestricted ? "var(--amber)" : "var(--emerald)",
               }}
             >
               {trust.status === "trusted" && "已永久信任（已寫入本機 trust.json，與 TUI 同步）"}

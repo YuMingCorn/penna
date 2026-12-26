@@ -1,29 +1,21 @@
-/** Studio Chat view with Welcome Canvas, progressive-disclosure Tool Steps, Approval Bar, and Floating Composer. */
+/** Quill Transcript chat view with authentic CLI welcome banner, box-drawing tool spine, 2px rachis progress line, docked Approval Bar, and compact TUI status bar. */
 
 import React, { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
-  ArrowUp,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
-  Cpu,
-  FilePenLine,
-  FileText,
   FolderOpen,
   GitBranch,
-  Globe,
   HelpCircle,
   Loader2,
-  Search,
   Settings2,
   ShieldAlert,
   ShieldCheck,
   Square,
-  Terminal,
-  Wrench,
 } from "lucide-react";
-import { api } from "../api/client";
+import { api, type WsStatus } from "../api/client";
 import type { SessionLedgerEntry } from "../state/ledger";
 import type {
   PendingApproval,
@@ -34,6 +26,7 @@ import type {
   WebMessage,
   WebToolCall,
 } from "../types";
+import { PennaWordmark, PixelQuill } from "./PixelQuill";
 import { MarkdownContent, VirtualizedBlock } from "./VirtualizedBlock";
 
 interface ChatViewProps {
@@ -42,6 +35,7 @@ interface ChatViewProps {
   draft: string;
   approvals: PendingApproval[];
   questions: PendingQuestion[];
+  wsStatus: WsStatus;
   onDraftChange: (value: string) => void;
   onSend: (text: string) => void;
   onStop: () => void;
@@ -62,10 +56,10 @@ interface ChatViewProps {
 }
 
 const MODES: { value: PermissionMode; label: string }[] = [
-  { value: "default", label: "Default · 逐一詢問" },
-  { value: "acceptEdits", label: "Accept Edits · 編輯自動放行" },
-  { value: "auto", label: "Auto · 分類器審查" },
-  { value: "plan", label: "Plan · 唯讀規劃" },
+  { value: "default", label: "DEFAULT · 逐一詢問" },
+  { value: "acceptEdits", label: "ACCEPT EDITS · 編輯放行" },
+  { value: "auto", label: "AUTO · 分類器" },
+  { value: "plan", label: "PLAN · 唯讀" },
 ];
 
 const STARTER_PROMPTS = [
@@ -80,7 +74,10 @@ function shortStr(val: unknown, maxLen = 72): string {
   return oneLine.length > maxLen ? `${oneLine.slice(0, maxLen)}…` : oneLine;
 }
 
-function summarizeToolIntent(name: string, args: Record<string, unknown>): string {
+function summarizeToolIntent(name: string, args: Record<string, unknown>): {
+  tool: string;
+  detail: string;
+} {
   const lower = name.toLowerCase();
   const pathVal =
     shortStr(args.path) ||
@@ -92,83 +89,82 @@ function summarizeToolIntent(name: string, args: Record<string, unknown>): strin
   const urlVal = shortStr(args.url);
 
   if (lower.includes("bash") || lower.includes("shell") || lower.includes("exec")) {
-    return cmdVal ? `Bash: ${cmdVal}` : name;
+    return { tool: name, detail: cmdVal };
   }
   if (lower.includes("read") || lower.includes("view")) {
-    return pathVal ? `Read ${pathVal}` : name;
+    return { tool: name, detail: pathVal };
   }
   if (lower.includes("edit") || lower.includes("write") || lower.includes("patch")) {
-    return pathVal ? `${name} ${pathVal}` : name;
+    return { tool: name, detail: pathVal };
   }
   if (lower.includes("grep") || lower.includes("search") || lower.includes("glob")) {
-    if (patternVal && pathVal) return `${name} "${patternVal}" in ${pathVal}`;
-    if (patternVal) return `${name} "${patternVal}"`;
-    return name;
+    if (patternVal && pathVal) return { tool: name, detail: `"${patternVal}" in ${pathVal}` };
+    return { tool: name, detail: patternVal ? `"${patternVal}"` : "" };
   }
   if (lower.includes("web") || lower.includes("fetch")) {
-    return urlVal ? `${name} ${urlVal}` : name;
+    return { tool: name, detail: urlVal };
   }
-  if (pathVal) return `${name} ${pathVal}`;
+  if (pathVal) return { tool: name, detail: pathVal };
   const firstKey = Object.keys(args)[0];
   if (firstKey) {
     const snippet = shortStr(String(args[firstKey] ?? ""), 54);
-    if (snippet) return `${name} (${firstKey}: ${snippet})`;
+    if (snippet) return { tool: name, detail: `${firstKey}: ${snippet}` };
   }
-  return name;
+  return { tool: name, detail: "" };
 }
 
-function pickToolIcon(name: string, color?: string): React.ReactNode {
-  const lower = name.toLowerCase();
-  const c = color ?? "var(--accent)";
-  if (lower.includes("bash") || lower.includes("shell") || lower.includes("exec")) {
-    return <Terminal size={13} color={c} />;
-  }
-  if (lower.includes("read") || lower.includes("view")) {
-    return <FileText size={13} color={c} />;
-  }
-  if (lower.includes("edit") || lower.includes("write") || lower.includes("patch")) {
-    return <FilePenLine size={13} color={c} />;
-  }
-  if (lower.includes("grep") || lower.includes("search") || lower.includes("glob")) {
-    return <Search size={13} color={c} />;
-  }
-  if (lower.includes("web") || lower.includes("fetch")) {
-    return <Globe size={13} color={c} />;
-  }
-  return <Wrench size={13} color={c} />;
+function modeTagClass(mode: PermissionMode): string {
+  if (mode === "plan") return "tag tag-mode-plan";
+  if (mode === "auto") return "tag tag-mode-auto";
+  if (mode === "acceptEdits") return "tag tag-mode-accept";
+  return "tag";
+}
+
+function modeTagLabel(mode: PermissionMode): string {
+  if (mode === "plan") return "PLAN · 唯讀";
+  if (mode === "auto") return "AUTO · 分類器";
+  if (mode === "acceptEdits") return "ACCEPT EDITS";
+  return "DEFAULT";
 }
 
 const ToolCallStep: React.FC<{ tc: WebToolCall }> = ({ tc }) => {
   const [expanded, setExpanded] = useState(false);
   const safeArgs = tc.args ?? {};
-  const intent = summarizeToolIntent(tc.name, safeArgs);
+  const { tool, detail } = summarizeToolIntent(tc.name, safeArgs);
   const hasArgs = Object.keys(safeArgs).length > 0;
 
   return (
-    <div className="tool-step">
-      <div className="tool-step-head" onClick={() => setExpanded((v) => !v)}>
-        <div className="tool-step-left">
-          {expanded ? (
-            <ChevronDown size={13} color="var(--text-muted)" />
-          ) : (
-            <ChevronRight size={13} color="var(--text-muted)" />
+    <div className="spine-item">
+      <button
+        type="button"
+        className="spine-btn"
+        onClick={() => hasArgs && setExpanded((v) => !v)}
+        disabled={!hasArgs}
+      >
+        <span className="spine-main">
+          {hasArgs ? (
+            expanded ? (
+              <ChevronDown size={12} color="var(--text-muted)" />
+            ) : (
+              <ChevronRight size={12} color="var(--text-muted)" />
+            )
+          ) : null}
+          <strong className="spine-tool">{tool}</strong>
+          {detail && (
+            <span className="spine-arg" title={detail}>
+              {detail}
+            </span>
           )}
-          {pickToolIcon(tc.name)}
-          <span className="tool-step-intent" title={intent}>
-            {intent}
-          </span>
-        </div>
-        <div className="tool-step-meta">
-          <span>{tc.name}</span>
-        </div>
-      </div>
+        </span>
+        <span className="spine-meta">call</span>
+      </button>
       {expanded && hasArgs && (
-        <div className="tool-step-body">
+        <div className="spine-detail">
           <VirtualizedBlock
             text={JSON.stringify(safeArgs, null, 2)}
             language="json"
             maxHeight={180}
-            title="呼叫參數"
+            title="args"
           />
         </div>
       )}
@@ -202,43 +198,42 @@ const ToolMessageCard: React.FC<{ msg: WebMessage }> = ({ msg }) => {
 
   const display = fullContent ?? msg.content;
   const lineCount = display ? display.split(/\r?\n/).length : 0;
+  const statusText = msg.isError
+    ? typeof msg.exitCode === "number"
+      ? `err · exit ${msg.exitCode}`
+      : "error"
+    : typeof msg.exitCode === "number"
+      ? `exit ${msg.exitCode}`
+      : "ok";
 
   return (
-    <div className="tool-step">
-      <div className="tool-step-head" onClick={() => setExpanded((v) => !v)}>
-        <div className="tool-step-left">
+    <div className="spine-item">
+      <button type="button" className="spine-btn" onClick={() => setExpanded((v) => !v)}>
+        <span className="spine-main">
           {expanded ? (
-            <ChevronDown size={13} color="var(--text-muted)" />
+            <ChevronDown size={12} color="var(--text-muted)" />
           ) : (
-            <ChevronRight size={13} color="var(--text-muted)" />
+            <ChevronRight size={12} color="var(--text-muted)" />
           )}
-          {pickToolIcon(
-            msg.toolName || "tool",
-            msg.isError ? "var(--rose)" : "var(--emerald)"
-          )}
-          <span className="tool-step-intent">
-            {msg.toolName || "Tool Result"}
-            {msg.isError ? " · 執行失敗" : " · 完成"}
-          </span>
-          {msg.isError && <span className="badge badge-danger">錯誤</span>}
-          {typeof msg.exitCode === "number" && msg.exitCode !== 0 && (
-            <span className="badge badge-danger">exit {msg.exitCode}</span>
-          )}
-        </div>
-        <div className="tool-step-meta">
-          {typeof msg.durationS === "number" && <span>{msg.durationS.toFixed(2)}s</span>}
-          <span>{lineCount} 行</span>
-        </div>
-      </div>
+          <strong className={`spine-tool${msg.isError ? " is-error" : ""}`}>
+            {msg.toolName || "tool"}
+          </strong>
+          <span className="spine-arg">{lineCount} lines</span>
+        </span>
+        <span className={`spine-meta${msg.isError ? " is-error" : " is-ok"}`}>
+          [{statusText}
+          {typeof msg.durationS === "number" ? ` · ${msg.durationS.toFixed(2)}s` : ""}]
+        </span>
+      </button>
       {expanded && (
-        <div className="tool-step-body">
+        <div className="spine-detail">
           <VirtualizedBlock
             text={display || "(無輸出)"}
             language={msg.toolName || "output"}
             maxHeight={320}
           />
           {(msg.truncated || msg.outputPath) && !fullContent && msg.outputPath && (
-            <div style={{ marginTop: 6 }}>
+            <div style={{ padding: "6px 8px" }}>
               <button type="button" className="btn" onClick={loadFull} disabled={loadingFull}>
                 {loadingFull ? "載入中..." : "載入完整工具輸出"}
               </button>
@@ -256,52 +251,58 @@ const LiveToolStep: React.FC<{
 }> = ({ tc, res }) => {
   const [expanded, setExpanded] = useState(Boolean(res?.isError));
   const safeArgs = tc.args ?? {};
-  const intent = summarizeToolIntent(tc.name, safeArgs);
+  const { tool, detail } = summarizeToolIntent(tc.name, safeArgs);
 
   useEffect(() => {
     if (res?.isError) setExpanded(true);
   }, [res?.isError]);
 
+  const statusText = res
+    ? res.isError
+      ? "error"
+      : res.durationS !== undefined
+        ? `ok · ${res.durationS.toFixed(2)}s`
+        : "ok"
+    : "running";
+
   return (
-    <div className="tool-step">
-      <div className="tool-step-head" onClick={() => setExpanded((v) => !v)}>
-        <div className="tool-step-left">
+    <div className="spine-item">
+      <button type="button" className="spine-btn" onClick={() => setExpanded((v) => !v)}>
+        <span className="spine-main">
           {expanded ? (
-            <ChevronDown size={13} color="var(--text-muted)" />
+            <ChevronDown size={12} color="var(--text-muted)" />
           ) : (
-            <ChevronRight size={13} color="var(--text-muted)" />
+            <ChevronRight size={12} color="var(--text-muted)" />
           )}
           {res ? (
-            <CheckCircle2
-              size={13}
-              color={res.isError ? "var(--rose)" : "var(--emerald)"}
-            />
+            <CheckCircle2 size={12} color={res.isError ? "var(--rose)" : "var(--diff-add)"} />
           ) : (
-            <Loader2 size={13} className="spin" color="var(--accent)" />
+            <Loader2 size={12} className="spin" color="var(--accent)" />
           )}
-          <span className="tool-step-intent" title={intent}>
-            {intent}
-          </span>
-          {tc.progress && !res && (
-            <span style={{ color: "var(--text-muted)", fontSize: 12 }}>— {tc.progress}</span>
+          <strong className="spine-tool">{tool}</strong>
+          {detail && (
+            <span className="spine-arg" title={detail}>
+              {detail}
+            </span>
           )}
-        </div>
-        <div className="tool-step-meta">
-          {res?.durationS !== undefined ? (
-            <span>{res.durationS.toFixed(2)}s</span>
-          ) : (
-            <span>執行中</span>
-          )}
-        </div>
-      </div>
+          {tc.progress && !res && <span className="spine-progress">— {tc.progress}</span>}
+        </span>
+        <span
+          className={`spine-meta${
+            res ? (res.isError ? " is-error" : " is-ok") : " is-running"
+          }`}
+        >
+          [{statusText}]
+        </span>
+      </button>
       {expanded && (
-        <div className="tool-step-body">
+        <div className="spine-detail">
           {Object.keys(safeArgs).length > 0 && (
             <VirtualizedBlock
               text={JSON.stringify(safeArgs, null, 2)}
               language="json"
               maxHeight={140}
-              title="參數"
+              title="args"
             />
           )}
           {res && (
@@ -309,7 +310,7 @@ const LiveToolStep: React.FC<{
               text={res.content || "(無輸出)"}
               language="output"
               maxHeight={220}
-              title={res.isError ? "錯誤輸出" : "結果"}
+              title={res.isError ? "stderr" : "stdout"}
             />
           )}
         </div>
@@ -351,47 +352,40 @@ const ApprovalBar: React.FC<{
       }
     };
     return (
-      <div className={`approval-bar${activeApproval.destructive ? " destructive" : ""}`}>
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+      <div className={`approval-dock${activeApproval.destructive ? " destructive" : ""}`}>
+        <div className="approval-head">
+          <div className="approval-head-left">
             {activeApproval.destructive ? (
-              <AlertTriangle size={16} color="var(--rose)" />
+              <span className="tag tag-danger">
+                <AlertTriangle size={11} /> DESTRUCTIVE
+              </span>
             ) : (
-              <ShieldAlert size={16} color="var(--amber)" />
+              <span className="tag tag-warn">! APPROVAL REQUIRED</span>
             )}
-            <strong>
-              需要核准工具：<code>{activeApproval.tool}</code>
-            </strong>
+            <span className="approval-tool">
+              <code>{activeApproval.tool}</code>
+            </span>
             {activeApproval.agentName && activeApproval.agentName !== "lead" && (
-              <span className="badge badge-info">{activeApproval.agentName}</span>
-            )}
-            {activeApproval.destructive && (
-              <span className="badge badge-danger">破壞性指令（不允許永遠放行）</span>
+              <span className="tag">{activeApproval.agentName}</span>
             )}
           </div>
-          {approvals.length > 1 && (
-            <span className="badge badge-warn">尚有 {approvals.length} 筆待核准</span>
-          )}
+          {approvals.length > 1 && <span className="tag tag-warn">+{approvals.length - 1}</span>}
         </div>
-        {activeApproval.reason && (
-          <div style={{ fontSize: 12.5, color: "var(--text-secondary)", marginTop: 4 }}>
-            {activeApproval.reason}
-          </div>
-        )}
-        <VirtualizedBlock text={argsJson} language="json" maxHeight={160} title="參數" />
+        {activeApproval.reason && <div className="approval-reason">{activeApproval.reason}</div>}
+        <VirtualizedBlock text={argsJson} language="json" maxHeight={140} title="args" />
         <div className="approval-actions">
           <button
             type="button"
-            className="btn btn-ok"
+            className="btn-term primary"
             disabled={busy}
             onClick={() => void decide("allow_once")}
           >
-            <CheckCircle2 size={14} /> 允許這次
+            允許這次
           </button>
           {activeApproval.allowAlwaysEligible && !activeApproval.destructive && (
             <button
               type="button"
-              className="btn btn-primary"
+              className="btn-term"
               disabled={busy}
               onClick={() => void decide("allow_always")}
             >
@@ -400,7 +394,7 @@ const ApprovalBar: React.FC<{
           )}
           <button
             type="button"
-            className="btn btn-danger"
+            className="btn-term danger"
             disabled={busy}
             onClick={() => void decide("deny")}
           >
@@ -408,10 +402,10 @@ const ApprovalBar: React.FC<{
           </button>
           <input
             className="input"
-            style={{ flex: 1, minWidth: 160 }}
+            style={{ flex: 1, minWidth: 160, padding: "4px 8px", fontSize: 12 }}
             value={note}
             onChange={(e) => setNote(e.target.value)}
-            placeholder="選填拒絕理由或補充說明..."
+            placeholder="選填拒絕理由或補充說明…"
           />
         </div>
       </div>
@@ -434,12 +428,16 @@ const ApprovalBar: React.FC<{
     };
 
     return (
-      <div className="approval-bar">
-        <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 8 }}>
-          <HelpCircle size={16} color="var(--accent)" />
-          <strong>Agent 詢問需要你的決定</strong>
+      <div className="approval-dock">
+        <div className="approval-head">
+          <div className="approval-head-left">
+            <span className="tag tag-accent">
+              <HelpCircle size={11} /> QUESTION
+            </span>
+            <span className="approval-tool">Agent 詢問需要你的決定</span>
+          </div>
         </div>
-        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+        <div className="question-stack">
           {activeQuestion.questions.map((q, qIdx) => {
             const selected = questionSelections[qIdx] ?? [];
             const toggleOpt = (label: string) => {
@@ -455,8 +453,8 @@ const ApprovalBar: React.FC<{
               });
             };
             return (
-              <div key={qIdx} className="card" style={{ marginBottom: 0, padding: "10px 12px" }}>
-                <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 6 }}>
+              <div key={qIdx} className="question-card">
+                <div className="question-title">
                   [{q.header}] {q.question}
                 </div>
                 {q.options.length > 0 && (
@@ -467,7 +465,7 @@ const ApprovalBar: React.FC<{
                         <button
                           key={opt.label}
                           type="button"
-                          className={`btn${active ? " btn-primary" : ""}`}
+                          className={`btn-term${active ? " primary" : ""}`}
                           onClick={() => toggleOpt(opt.label)}
                           title={opt.description}
                         >
@@ -479,12 +477,12 @@ const ApprovalBar: React.FC<{
                 )}
                 <input
                   className="input"
-                  style={{ width: "100%" }}
+                  style={{ width: "100%", padding: "4px 8px", fontSize: 12 }}
                   value={questionTexts[qIdx] ?? ""}
                   onChange={(e) =>
                     setQuestionTexts((prev) => ({ ...prev, [qIdx]: e.target.value }))
                   }
-                  placeholder="可自行補充或輸入文字回答..."
+                  placeholder="可自行補充或輸入文字回答…"
                 />
               </div>
             );
@@ -493,11 +491,11 @@ const ApprovalBar: React.FC<{
         <div className="approval-actions">
           <button
             type="button"
-            className="btn btn-primary"
+            className="btn-term primary"
             disabled={busy}
             onClick={() => void submitAnswers()}
           >
-            送出回答
+            送出回答 ↵
           </button>
         </div>
       </div>
@@ -507,12 +505,34 @@ const ApprovalBar: React.FC<{
   return null;
 };
 
+type TranscriptBlock =
+  | { kind: "user"; msg: WebMessage }
+  | { kind: "assistant_turn"; slotId: string; messages: WebMessage[] };
+
+function groupMessages(messages: WebMessage[]): TranscriptBlock[] {
+  const blocks: TranscriptBlock[] = [];
+  for (const msg of messages) {
+    if (msg.role === "user") {
+      blocks.push({ kind: "user", msg });
+    } else {
+      const last = blocks[blocks.length - 1];
+      if (last && last.kind === "assistant_turn") {
+        last.messages.push(msg);
+      } else {
+        blocks.push({ kind: "assistant_turn", slotId: msg.slotId, messages: [msg] });
+      }
+    }
+  }
+  return blocks;
+}
+
 export const ChatView: React.FC<ChatViewProps> = ({
   project,
   entry,
   draft,
   approvals,
   questions,
+  wsStatus,
   onDraftChange,
   onSend,
   onStop,
@@ -538,7 +558,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
     const ta = textareaRef.current;
     if (ta) {
       ta.style.height = "auto";
-      ta.style.height = `${Math.min(200, Math.max(40, ta.scrollHeight))}px`;
+      ta.style.height = `${Math.min(160, Math.max(24, ta.scrollHeight))}px`;
     }
   }, [draft]);
 
@@ -551,53 +571,67 @@ export const ChatView: React.FC<ChatViewProps> = ({
     }
   };
 
-  const projectName = project?.name ?? "Penna";
+  const projectName = project?.name ?? "penna";
   const trust = project?.trust;
+  const totalTokens = entry
+    ? entry.usage.promptTokens + entry.usage.completionTokens
+    : 0;
+  const wsLabel =
+    wsStatus === "connected"
+      ? "ws:ok"
+      : wsStatus === "reconnecting"
+        ? "ws:retry"
+        : "ws:connecting";
 
   if (!entry) {
     return (
       <div className="main-pane">
         <div className="chat-scroll">
-          <div className="chat-welcome">
-            <div>
-              <h1 className="welcome-title">Penna Studio</h1>
-              <p className="welcome-sub">
-                開啟本機專案資料夾，或在左側選擇現有對話開始協作。
-              </p>
-            </div>
-            <div className="welcome-actions">
-              <button type="button" className="welcome-tile" onClick={onOpenFolder}>
-                <span className="welcome-tile-title">
-                  <FolderOpen size={15} color="var(--accent)" /> 開啟專案資料夾
-                </span>
-                <span className="welcome-tile-desc">支援原生資料夾選擇器與 Workspace Trust 檢查</span>
-              </button>
-            </div>
+          <div className="chat-col">
+            <section className="welcome-header">
+              <PixelQuill size={54} />
+              <div className="welcome-body">
+                <div className="welcome-title">
+                  <span style={{ color: "var(--hi-fg)" }}>✻</span> Welcome to <PennaWordmark />
+                </div>
+                <p className="welcome-sub">
+                  開啟本機專案資料夾，或在左側選擇現有對話開始協作。
+                </p>
+                <div className="welcome-cmds">
+                  <button type="button" className="btn-term primary" onClick={onOpenFolder}>
+                    <FolderOpen size={13} /> 開啟專案資料夾…
+                  </button>
+                </div>
+              </div>
+            </section>
           </div>
         </div>
       </div>
     );
   }
 
+  const blocks = groupMessages(entry.messages);
+  const trustText = trust
+    ? trust.restricted
+      ? "restricted（受限模式）"
+      : trust.status === "trusted"
+        ? "trusted（已永久信任）"
+        : trust.status === "session"
+          ? "session（本次信任）"
+          : "open（正常）"
+    : "—";
+
   return (
     <div className="main-pane">
-      {/* Ultra-clean Studio Topbar */}
+      {/* Ultra-slim transcript topbar */}
       <div className="topbar">
         <div className="topbar-left">
           <span className="topbar-title">{projectName}</span>
           <span className="topbar-sep">/</span>
-          <span
-            style={{
-              fontFamily: "var(--font-mono)",
-              fontSize: 12,
-              color: "var(--text-muted)",
-            }}
-          >
-            {entry.sessionId.slice(0, 12)}
-          </span>
+          <span className="topbar-sid">{entry.sessionId.slice(0, 12)}</span>
           {entry.running && (
-            <span className="badge badge-info">
-              <Loader2 size={12} className="spin" /> 執行中
+            <span className="tag tag-accent">
+              <Loader2 size={11} className="spin" /> running
             </span>
           )}
         </div>
@@ -606,133 +640,187 @@ export const ChatView: React.FC<ChatViewProps> = ({
           {project && trust && (
             <button
               type="button"
-              className={`badge ${trust.restricted ? "badge-warn" : "badge-ok"}`}
-              style={{ border: "none", cursor: "pointer" }}
+              className={`tag ${trust.restricted ? "tag-warn" : "tag-ok"}`}
+              style={{ cursor: "pointer" }}
               onClick={() => onInspectTrust(project)}
               title="點擊檢視或修改 Workspace Trust 設定"
             >
-              {trust.restricted ? <ShieldAlert size={12} /> : <ShieldCheck size={12} />}
-              {trust.restricted ? "受限模式" : trust.status === "trusted" ? "已信任工作區" : "信任正常"}
+              {trust.restricted ? <ShieldAlert size={11} /> : <ShieldCheck size={11} />}
+              {trust.restricted ? "restricted" : trust.status === "trusted" ? "trusted" : "open"}
             </button>
           )}
           <button
             type="button"
-            className="btn btn-ghost"
-            style={{ padding: "4px 9px", fontSize: 12.5 }}
+            className="btn-term"
             onClick={() => onSelectTab("files")}
             title="檢視專案檔案與 Git Diff (Alt+2)"
           >
-            <GitBranch size={13} /> 檔案 / Diff
+            <GitBranch size={12} /> files / diff
           </button>
         </div>
       </div>
 
-      {/* Chat Stream */}
+      {/* Centered 780px Quill Transcript Stream */}
       <div className="chat-scroll" ref={scrollRef}>
-        {entry.messages.length === 0 && !entry.running && (
-          <div className="chat-welcome">
-            <div>
-              <h1 className="welcome-title">{projectName}</h1>
-              <p className="welcome-sub">
-                本地工作區已就緒，與 Penna TUI 共用同一份 Session WAL、工具權限、Workspace Trust 與
-                Git Checkpoints。
-              </p>
-            </div>
-
-            <div className="welcome-actions">
-              <button type="button" className="welcome-tile" onClick={onOpenFolder}>
-                <span className="welcome-tile-title">
-                  <FolderOpen size={15} color="var(--accent)" /> 開啟資料夾
-                </span>
-                <span className="welcome-tile-desc">切換或加入本機專案並驗證 Trust</span>
-              </button>
-              <button type="button" className="welcome-tile" onClick={() => onSelectTab("files")}>
-                <span className="welcome-tile-title">
-                  <GitBranch size={15} color="var(--emerald)" /> 檔案與 Git Diff
-                </span>
-                <span className="welcome-tile-desc">直接瀏覽程式碼、編輯與即時 HTML 預覽</span>
-              </button>
-              <button type="button" className="welcome-tile" onClick={() => onSelectTab("models")}>
-                <span className="welcome-tile-title">
-                  <Settings2 size={15} color="var(--amber)" /> 模型節點與設定
-                </span>
-                <span className="welcome-tile-desc">設定 Provider、角色路由與即時 Probe 探測</span>
-              </button>
-            </div>
-
-            <div className="starter-prompts">
-              {STARTER_PROMPTS.map((prompt) => (
-                <button
-                  key={prompt}
-                  type="button"
-                  className="starter-chip"
-                  onClick={() => {
-                    onDraftChange(prompt);
-                    textareaRef.current?.focus();
-                  }}
-                >
-                  {prompt}
-                </button>
-              ))}
-            </div>
-          </div>
-        )}
-
-        {entry.messages.map((msg) => (
-          <div key={msg.slotId} className="msg-row">
-            {msg.role === "tool" ? (
-              <ToolMessageCard msg={msg} />
-            ) : msg.role === "user" ? (
-              <div className="msg-user-bubble">
-                <div style={{ whiteSpace: "pre-wrap" }}>{msg.content}</div>
-                {msg.pending && (
-                  <div style={{ fontSize: 11.5, color: "var(--text-secondary)", marginTop: 4 }}>
-                    送出中…
+        <div className="chat-col">
+          {entry.messages.length === 0 && !entry.running && (
+            <section className="welcome-wrap">
+              <div className="welcome-header">
+                <PixelQuill size={54} />
+                <div className="welcome-body">
+                  <div className="welcome-title">
+                    <span style={{ color: "var(--hi-fg)" }}>✻</span> Welcome to <PennaWordmark />{" "}
+                    <span className="welcome-ver">local web</span>
                   </div>
-                )}
-              </div>
-            ) : (
-              <div className="msg-assistant">
-                <div className="msg-role-head">
-                  <span>Penna</span>
+                  <dl className="kv-table">
+                    <dt>工作目錄</dt>
+                    <dd style={{ color: "var(--accent-text)" }}>{project?.path ?? "—"}</dd>
+                    <dt>模型</dt>
+                    <dd style={{ color: "var(--text-primary)", fontWeight: 600 }}>
+                      {entry.modelNode || "尚未設定模型"}
+                    </dd>
+                    <dt>權限模式</dt>
+                    <dd>
+                      <span className={modeTagClass(entry.mode)}>{modeTagLabel(entry.mode)}</span>
+                    </dd>
+                    <dt>信任狀態</dt>
+                    <dd style={{ color: trust?.restricted ? "var(--amber)" : "var(--diff-add)" }}>
+                      {trustText}
+                    </dd>
+                  </dl>
                 </div>
-                {msg.thinking && (
-                  <details className="thinking-box">
-                    <summary>思考過程（{msg.thinking.length.toLocaleString()} 字）</summary>
-                    <div style={{ whiteSpace: "pre-wrap", marginTop: 6 }}>{msg.thinking}</div>
-                  </details>
-                )}
-                {msg.content && <MarkdownContent text={msg.content} />}
-                {msg.toolCalls && msg.toolCalls.length > 0 && (
-                  <div style={{ marginTop: 6 }}>
-                    {msg.toolCalls.map((tc) => (
-                      <ToolCallStep key={tc.id} tc={tc} />
-                    ))}
+              </div>
+
+              <div className="welcome-section">
+                <div className="sidebar-sec-label" style={{ marginTop: 0 }}>
+                  QUICK ACTIONS
+                </div>
+                <div className="welcome-cmds">
+                  <button type="button" className="btn-term" onClick={onOpenFolder}>
+                    <FolderOpen size={12} /> 開啟資料夾
+                  </button>
+                  <button type="button" className="btn-term" onClick={() => onSelectTab("files")}>
+                    <GitBranch size={12} /> 檔案與 Git Diff
+                  </button>
+                  <button type="button" className="btn-term" onClick={() => onSelectTab("models")}>
+                    <Settings2 size={12} /> 模型節點與設定
+                  </button>
+                </div>
+              </div>
+
+              <div className="welcome-section">
+                <div className="sidebar-sec-label">STARTER PROMPTS</div>
+                <div className="starter-list">
+                  {STARTER_PROMPTS.map((prompt) => (
+                    <button
+                      key={prompt}
+                      type="button"
+                      className="starter-row"
+                      onClick={() => {
+                        onDraftChange(prompt);
+                        textareaRef.current?.focus();
+                      }}
+                    >
+                      <span className="starter-glyph">❯</span>
+                      <span>{prompt}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </section>
+          )}
+
+          {blocks.map((block) => {
+            if (block.kind === "user") {
+              const msg = block.msg;
+              return (
+                <div key={msg.slotId} className="user-band">
+                  <div className="user-band-text">
+                    <span className="user-prompt">❯</span>
+                    <span style={{ whiteSpace: "pre-wrap" }}>{msg.content}</span>
+                  </div>
+                  {msg.pending && <span className="user-band-meta">sending…</span>}
+                </div>
+              );
+            }
+
+            const hasSpineItems = block.messages.some(
+              (m) =>
+                m.role === "tool" ||
+                Boolean(m.thinking) ||
+                (m.toolCalls && m.toolCalls.length > 0)
+            );
+            const proseMessages = block.messages.filter(
+              (m) => m.role !== "tool" && Boolean(m.content)
+            );
+
+            return (
+              <article key={block.slotId} className="assistant-turn">
+                <div className="turn-head">
+                  <span>
+                    <strong style={{ color: "var(--thinking)" }}>✻ penna</strong>
+                    {entry.modelNode && (
+                      <span style={{ color: "var(--text-muted)" }}> · {entry.modelNode}</span>
+                    )}
+                  </span>
+                </div>
+
+                {hasSpineItems && (
+                  <div className="spine">
+                    {block.messages.map((m) => {
+                      if (m.role === "tool") {
+                        return <ToolMessageCard key={m.slotId} msg={m} />;
+                      }
+                      return (
+                        <React.Fragment key={m.slotId}>
+                          {m.thinking && (
+                            <div className="spine-item">
+                              <details className="thinking-line">
+                                <summary>
+                                  thought · {m.thinking.length.toLocaleString()} chars
+                                </summary>
+                                <div className="thinking-content">{m.thinking}</div>
+                              </details>
+                            </div>
+                          )}
+                          {m.toolCalls?.map((tc) => (
+                            <ToolCallStep key={tc.id} tc={tc} />
+                          ))}
+                        </React.Fragment>
+                      );
+                    })}
                   </div>
                 )}
-              </div>
-            )}
-          </div>
-        ))}
 
-        {entry.running && (
-          <div className="msg-row">
-            <div className="msg-assistant">
-              <div className="msg-role-head">
-                <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                  <Loader2 size={13} className="spin" color="var(--accent)" />
-                  Penna 正在回應…
+                {proseMessages.map((m) => (
+                  <div key={m.slotId} className="turn-prose">
+                    <MarkdownContent text={m.content} />
+                  </div>
+                ))}
+              </article>
+            );
+          })}
+
+          {entry.running && (
+            <article className="assistant-turn">
+              <div className="turn-head">
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                  <Loader2 size={12} className="spin" color="var(--accent)" />
+                  <strong style={{ color: "var(--thinking)" }}>penna</strong>
+                  <span style={{ color: "var(--text-muted)" }}>streaming…</span>
                 </span>
               </div>
-              {entry.streamThinking && (
-                <details className="thinking-box" open>
-                  <summary>思考中…</summary>
-                  <div style={{ whiteSpace: "pre-wrap", marginTop: 6 }}>{entry.streamThinking}</div>
-                </details>
-              )}
-              {entry.streamText && <MarkdownContent text={entry.streamText} />}
-              {entry.streamToolCalls.length > 0 && (
-                <div style={{ marginTop: 6 }}>
+
+              {(entry.streamThinking || entry.streamToolCalls.length > 0) && (
+                <div className="spine">
+                  {entry.streamThinking && (
+                    <div className="spine-item">
+                      <details className="thinking-line" open>
+                        <summary>thought · live</summary>
+                        <div className="thinking-content">{entry.streamThinking}</div>
+                      </details>
+                    </div>
+                  )}
                   {entry.streamToolCalls.map((tc) => (
                     <LiveToolStep
                       key={tc.id}
@@ -742,54 +830,70 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   ))}
                 </div>
               )}
-            </div>
-          </div>
-        )}
 
-        {entry.lastNotice && (
-          <div className="msg-row">
-            <div className="badge badge-info" style={{ alignSelf: "flex-start" }}>
-              {entry.lastNotice}
+              {entry.streamText && (
+                <div className="turn-prose">
+                  <MarkdownContent text={entry.streamText} />
+                </div>
+              )}
+            </article>
+          )}
+
+          {entry.lastNotice && (
+            <div className="transcript-alert notice">
+              <span>{entry.lastNotice}</span>
             </div>
-          </div>
-        )}
-        {entry.lastError && (
-          <div className="msg-row">
-            <div
-              className="card"
-              style={{
-                borderColor: "rgba(251, 113, 133, 0.45)",
-                color: "#fda4af",
-                marginBottom: 0,
-              }}
-            >
-              {entry.lastError}
+          )}
+
+          {entry.lastError && (
+            <div className="transcript-alert error">
+              <span>{entry.lastError}</span>
             </div>
-          </div>
-        )}
+          )}
+        </div>
       </div>
 
-      <ApprovalBar
-        approvals={approvals}
-        questions={questions}
-        onDecideApproval={onDecideApproval}
-        onAnswerQuestion={onAnswerQuestion}
-      />
-
-      {/* Elevated Floating Studio Composer */}
-      <div className="composer-dock">
-        <div className="composer-card">
-          <textarea
-            ref={textareaRef}
-            className="composer-input"
-            value={draft}
-            onChange={(e) => onDraftChange(e.target.value)}
-            onKeyDown={handleKeyDown}
-            placeholder="輸入指令給 Penna…（Enter 送出 · Shift+Enter 換行 · Ctrl+K 指令面板）"
-            rows={1}
+      {/* Bottom Anchored Area: 2px Rachis Line -> Docked Approval Bar -> Composer -> TUI Status Footer */}
+      <div className="bottom-wrap">
+        <div className={`rachis-line${entry.running ? " streaming" : ""}`} />
+        <div className="bottom-inner">
+          <ApprovalBar
+            approvals={approvals}
+            questions={questions}
+            onDecideApproval={onDecideApproval}
+            onAnswerQuestion={onAnswerQuestion}
           />
-          <div className="composer-footer">
-            <div className="composer-controls">
+
+          <div className="composer-strip">
+            <div className="composer-line">
+              <span className="composer-prompt">❯</span>
+              <textarea
+                ref={textareaRef}
+                className="composer-input"
+                value={draft}
+                onChange={(e) => onDraftChange(e.target.value)}
+                onKeyDown={handleKeyDown}
+                placeholder="輸入指令給 Penna…（Enter 送出 · Shift+Enter 換行 · Ctrl+K 指令面板）"
+                rows={1}
+              />
+              {entry.running ? (
+                <button type="button" className="btn-term danger" onClick={onStop}>
+                  <Square size={11} /> 停止
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn-term primary"
+                  onClick={() => draft.trim() && onSend(draft)}
+                  disabled={!draft.trim()}
+                  title="送出 (Enter)"
+                >
+                  送出 ↵
+                </button>
+              )}
+            </div>
+
+            <div className="composer-meta">
               <select
                 className="composer-select"
                 value={entry.mode}
@@ -803,52 +907,50 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 ))}
               </select>
 
-              <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-                <Cpu size={13} color="var(--text-muted)" />
-                <select
-                  className="composer-select"
-                  value={entry.modelNode}
-                  onChange={(e) => onChangeModel(e.target.value)}
-                  title="模型節點"
-                >
-                  {entry.availableModels.length === 0 ? (
-                    <option value="">尚未設定模型</option>
-                  ) : (
-                    entry.availableModels.map((node) => (
-                      <option key={node} value={node}>
-                        {node}
-                      </option>
-                    ))
-                  )}
-                </select>
-              </div>
-            </div>
-
-            <div>
-              {entry.running ? (
-                <button
-                  type="button"
-                  className="btn btn-danger"
-                  onClick={onStop}
-                  style={{ padding: "5px 12px" }}
-                >
-                  <Square size={13} /> 停止
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  onClick={() => draft.trim() && onSend(draft)}
-                  disabled={!draft.trim()}
-                  style={{ padding: "5px 12px" }}
-                  title="送出 (Enter)"
-                >
-                  <ArrowUp size={15} /> 送出
-                </button>
-              )}
+              <select
+                className="composer-select"
+                value={entry.modelNode}
+                onChange={(e) => onChangeModel(e.target.value)}
+                title="模型節點"
+              >
+                {entry.availableModels.length === 0 ? (
+                  <option value="">尚未設定模型</option>
+                ) : (
+                  entry.availableModels.map((node) => (
+                    <option key={node} value={node}>
+                      {node}
+                    </option>
+                  ))
+                )}
+              </select>
             </div>
           </div>
         </div>
+
+        <footer className="tui-statusbar">
+          <span className="tui-statusbar-left">
+            <span>model: {entry.modelNode || "unset"}</span>
+            <span>·</span>
+            <span>{entry.mode}</span>
+            {totalTokens > 0 && (
+              <>
+                <span>·</span>
+                <span title="累計 Prompt / Completion tokens">
+                  ↑{entry.usage.promptTokens.toLocaleString()} ↓
+                  {entry.usage.completionTokens.toLocaleString()}
+                </span>
+              </>
+            )}
+          </span>
+          <span className="tui-statusbar-right">
+            <span>Alt+1..7 · Ctrl+K · Ctrl+O</span>
+            <span>·</span>
+            <span className={`ws-state ${wsStatus}`}>
+              <span className={`ws-dot ${wsStatus}`} />
+              {wsLabel}
+            </span>
+          </span>
+        </footer>
       </div>
     </div>
   );

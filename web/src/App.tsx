@@ -2,14 +2,10 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  Command,
-  Cpu,
-  FolderGit2,
   FolderOpen,
   Plus,
   Shield,
   ShieldAlert,
-  ShieldCheck,
 } from "lucide-react";
 import { api, PennaWsClient, type WsStatus } from "./api/client";
 import { ChatView } from "./components/ChatView";
@@ -20,7 +16,7 @@ import { MemoryPanel } from "./components/MemoryPanel";
 import { ModelsSettingsPanel } from "./components/ModelsSettingsPanel";
 import { PluginsPanel } from "./components/PluginsPanel";
 import { RewindPanel } from "./components/RewindPanel";
-import { ActivityRail, NAV_ITEMS, Sidebar } from "./components/Sidebar";
+import { NAV_ITEMS, Sidebar } from "./components/Sidebar";
 import { SubagentsPanel } from "./components/SubagentsPanel";
 import { WorkspaceTrustModal } from "./components/WorkspaceTrustModal";
 import {
@@ -904,21 +900,9 @@ export const App: React.FC = () => {
     return cmds;
   }, [activeProject, activeProjectId, handleChangeMode, handleCreateSession]);
 
-  const totalTokens = activeEntry
-    ? activeEntry.usage.promptTokens + activeEntry.usage.completionTokens
-    : 0;
-
   return (
     <div className="ide-root">
       <div className="ide-body">
-        <ActivityRail
-          activeTab={activeTab}
-          totalPending={totalPending}
-          onSelectTab={setActiveTab}
-          onOpenFolder={() => setFolderPickerOpen(true)}
-          onOpenPalette={() => setPaletteOpen(true)}
-        />
-
         <Sidebar
           projects={projects}
           activeProjectId={activeProjectId}
@@ -926,12 +910,15 @@ export const App: React.FC = () => {
           activeTab={activeTab}
           runningSessions={runningSessions}
           pendingBySession={pendingBySession}
+          totalPending={totalPending}
+          wsStatus={wsStatus}
           onSelectTab={setActiveTab}
           onSelectProject={handleSelectProject}
           onSelectSession={handleSelectSession}
           onCreateSession={(pid) => void handleCreateSession(pid)}
           onDeleteSession={(pid, sid) => void handleDeleteSession(pid, sid)}
           onOpenFolder={() => setFolderPickerOpen(true)}
+          onOpenPalette={() => setPaletteOpen(true)}
           onInspectTrust={(proj) => setTrustModalProjectId(proj.id)}
           onRemoveProject={(pid) => void handleRemoveProject(pid)}
         />
@@ -941,7 +928,7 @@ export const App: React.FC = () => {
           {activeProject?.trust?.restricted && (
             <div className="restricted-banner">
               <div className="restricted-banner-left">
-                <ShieldAlert size={15} color="var(--amber)" style={{ flexShrink: 0 }} />
+                <ShieldAlert size={14} color="var(--amber)" style={{ flexShrink: 0 }} />
                 <span>
                   <strong>受限模式</strong>：偵測到 {activeProject.trust.risks.length}{" "}
                   項專案設定，已暫時停用 Hooks、MCP、自訂端點與自動放行規則以保護本機安全。
@@ -949,14 +936,8 @@ export const App: React.FC = () => {
               </div>
               <button
                 type="button"
-                className="btn"
-                style={{
-                  padding: "3px 10px",
-                  fontSize: 12,
-                  borderColor: "rgba(251, 191, 36, 0.45)",
-                  background: "rgba(251, 191, 36, 0.14)",
-                  color: "#fde68a",
-                }}
+                className="btn btn-warn"
+                style={{ padding: "3px 10px", fontSize: 11.5 }}
                 onClick={() => setTrustModalProjectId(activeProject.id)}
               >
                 檢視並管理信任
@@ -971,6 +952,7 @@ export const App: React.FC = () => {
               draft={draft}
               approvals={sessionApprovals}
               questions={sessionQuestions}
+              wsStatus={wsStatus}
               onDraftChange={handleDraftChange}
               onSend={(text) => void handleSend(text)}
               onStop={() => void handleStop()}
@@ -1040,89 +1022,6 @@ export const App: React.FC = () => {
           )}
         </div>
       </div>
-
-      {/* IDE Bottom Status Bar */}
-      <footer className="status-bar">
-        <div className="status-bar-left">
-          {activeProject?.trust && (
-            <button
-              type="button"
-              className={`status-item ${
-                activeProject.trust.restricted ? "restricted" : "trusted"
-              }`}
-              onClick={() => setTrustModalProjectId(activeProject.id)}
-              title="點擊管理 Workspace Trust（與 Penna TUI 共用 ~/.penna/trust.json）"
-            >
-              {activeProject.trust.restricted ? (
-                <>
-                  <ShieldAlert size={13} /> 受限模式
-                </>
-              ) : (
-                <>
-                  <ShieldCheck size={13} />
-                  {activeProject.trust.status === "trusted" ? "已信任工作區" : "工作區信任正常"}
-                </>
-              )}
-            </button>
-          )}
-
-          {activeProject && (
-            <button
-              type="button"
-              className="status-item"
-              onClick={() => setFolderPickerOpen(true)}
-              title={`${activeProject.path}（點擊切換或開啟資料夾）`}
-            >
-              <FolderGit2 size={13} />
-              <span>{activeProject.name}</span>
-            </button>
-          )}
-        </div>
-
-        <div className="status-bar-right">
-          {activeEntry && (
-            <>
-              <button
-                type="button"
-                className="status-item"
-                onClick={() => setActiveTab("models")}
-                title="點擊開啟模型與設定"
-              >
-                <Cpu size={12} />
-                <span>{activeEntry.modelNode || "未設定模型"}</span>
-              </button>
-              <span style={{ color: "var(--text-muted)" }}>{activeEntry.mode}</span>
-              {totalTokens > 0 && (
-                <span title="累計 Prompt / Completion / Cached tokens">
-                  ↑{activeEntry.usage.promptTokens.toLocaleString()} ↓
-                  {activeEntry.usage.completionTokens.toLocaleString()}
-                </span>
-              )}
-            </>
-          )}
-
-          <button
-            type="button"
-            className="status-item"
-            onClick={() => setPaletteOpen(true)}
-            title="開啟指令面板 (Ctrl+K)"
-          >
-            <Command size={12} />
-            <span>Ctrl+K</span>
-          </button>
-
-          <span className="status-item" style={{ cursor: "default" }} title={`WebSocket: ${wsStatus}`}>
-            <span className={`ws-dot ${wsStatus}`} />
-            <span>
-              {wsStatus === "connected"
-                ? "已連線"
-                : wsStatus === "reconnecting"
-                  ? "重新連線中"
-                  : "連線中"}
-            </span>
-          </span>
-        </div>
-      </footer>
 
       {/* Modals */}
       <FolderPickerModal
