@@ -12,7 +12,7 @@ from pathlib import Path
 
 PKG = Path(__file__).resolve().parents[1] / "src" / "penna"
 
-DOMAIN_SUBPKGS = ("runtime", "model", "context", "permission", "task", "tools", "trace", "sandbox", "cli")
+DOMAIN_SUBPKGS = ("runtime", "model", "context", "permission", "task", "tools", "trace", "sandbox", "web", "cli")
 
 
 def test_all_concept_subpackages_exist():
@@ -173,6 +173,15 @@ def test_subpackage_dependency_direction_guardrails():
         ("context", "permission"),
         ("sandbox", "cli"),
         ("sandbox", "runtime"),
+        ("context", "web"),
+        ("model", "web"),
+        ("tools", "web"),
+        ("permission", "web"),
+        ("runtime", "web"),
+        ("trace", "web"),
+        ("sandbox", "web"),
+        ("task", "web"),
+        ("web", "cli"),
     ]
     violations = [
         f"{src} -> {dst}: {details[(src, dst)]}"

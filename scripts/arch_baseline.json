@@ -273,7 +273,6 @@
   "missing_module_docstrings": {
     "__init__.py": 1,
     "__main__.py": 1,
-    "cli/__init__.py": 1,
     "cli/app.py": 1,
     "cli/args.py": 1,
     "cli/ask_form.py": 1,
@@ -364,7 +363,6 @@
     "utils/temp_files.py": 1
   },
   "mypy_cli_errors": {
-    "cli/__init__.py": 4,
     "cli/acp.py": 3,
     "cli/app.py": 18,
     "cli/args.py": 2,
@@ -380,7 +378,7 @@
     "cli/input_layer.py": 31,
     "cli/interactive.py": 9,
     "cli/keymap.py": 10,
-    "cli/launch.py": 8,
+    "cli/launch.py": 6,
     "cli/panels/common.py": 1,
     "cli/render/cards.py": 2,
     "cli/render/json_out.py": 1,

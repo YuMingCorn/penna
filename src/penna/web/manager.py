@@ -1,0 +1,1356 @@
+"""Multi-project, multi-session runtime manager backing the Penna Web surface."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import time
+import uuid
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Literal
+
+import httpx
+
+from penna.config.defaults import set_constant_overrides
+from penna.config.modes import normalize_mode
+from penna.config.primitives import ChildEnv
+from penna.context.config import (
+    Config,
+    apply_model_profile,
+    collect_sources,
+    compaction_for,
+    explicit_profile_fields,
+    load_env,
+    profile_guards,
+    resolve_config_settings,
+    traces_root,
+)
+from penna.context.memory.store import resolve_stores
+from penna.context.project import ProjectContext
+from penna.context.session import Session, sessions_dir
+from penna.context.settings import Settings, load_settings, local_settings_path
+from penna.model.client import ModelHTTPError
+from penna.model.pool import ModelPool, NoModelConfiguredError, default_node_config
+from penna.permission.checkpoint import Checkpoint, CheckpointManager
+from penna.permission.engine import PermissionEngine
+from penna.permission.trust import (
+    RISK_LABELS,
+    TRUST_FILE_NAME,
+    TrustStore,
+    normalize_dir,
+    scan_workspace_risks,
+)
+from penna.runtime.agent.agent import (
+    Agent,
+    BackgroundPermissionDecision,
+    BackgroundPermissionRequest,
+    RunConfig,
+    RuntimeServices,
+)
+from penna.runtime.agent.defs import load_agent_defs
+from penna.runtime.agent.wiring import (
+    attach_plan_mode,
+    attach_project,
+    attach_subagents,
+    attach_tasks,
+    attach_worktrees,
+)
+from penna.runtime.core.hooks import HookDispatcher
+from penna.runtime.core.loop import PermissionResult, query
+from penna.runtime.subagent.registry import AgentRow
+from penna.runtime.subagent.transcript import (
+    NestedAgentItem,
+    NoticeItem,
+    TextItem,
+    ThinkingItem,
+    TimelineItem,
+    TimelineSnapshot,
+    ToolItem,
+)
+from penna.sandbox.sandbox import SandboxPolicy, detect_sandbox_status
+from penna.task.store import TaskStore
+from penna.task.worktree import WorktreeManager
+from penna.tools import default_tools
+from penna.tools.bash import JobManager
+from penna.tools.plan_mode import PlanExitDecision, PlanExitRequest
+from penna.utils import events as ev
+from penna.utils.gitroot import project_trust_root
+from penna.web.approvals import ApprovalBroker
+from penna.web.hub import WsHub
+from penna.web.projects import ProjectEntry, ProjectRegistry, scan_session_summaries
+
+__all__ = [
+    "MAX_LIVE_PAYLOAD_CHARS",
+    "ManagedSession",
+    "SessionManager",
+    "cap_payload_text",
+    "project_messages_for_web",
+]
+
+MAX_LIVE_PAYLOAD_CHARS = 48_000
+IDLE_EVICT_SECONDS = 30 * 60.0
+_SUPPORTED_MODES: frozenset[str] = frozenset({"default", "acceptEdits", "auto", "plan"})
+
+
+def cap_payload_text(text: str, limit: int = MAX_LIVE_PAYLOAD_CHARS) -> tuple[str, bool]:
+    """Bound text payloads identically across live WebSocket frames and history reloads."""
+    if len(text) <= limit:
+        return text, False
+    head = int(limit * 0.72)
+    tail = limit - head
+    omitted = len(text) - limit
+    preview = f"{text[:head]}\n\n… [{omitted:,} chars omitted; load full output on demand] …\n\n{text[-tail:]}"
+    return preview, True
+
+
+def _extract_text_content(content: object) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, dict) and item.get("type") == "text":
+                raw = item.get("text")
+                if isinstance(raw, str):
+                    parts.append(raw)
+        return "\n".join(parts)
+    return ""
+
+
+def _serialize_tool_calls(raw: object) -> list[dict[str, object]]:
+    if not isinstance(raw, list):
+        return []
+    out: list[dict[str, object]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        fn = item.get("function")
+        fn_dict = fn if isinstance(fn, dict) else {}
+        args_raw = fn_dict.get("arguments")
+        if args_raw is None:
+            args_raw = item.get("args")
+        parsed_args: dict[str, object]
+        if isinstance(args_raw, dict):
+            parsed_args = {str(k): v for k, v in args_raw.items()}
+        elif isinstance(args_raw, str) and args_raw.strip():
+            try:
+                loaded = json.loads(args_raw)
+                parsed_args = (
+                    {str(k): v for k, v in loaded.items()}
+                    if isinstance(loaded, dict)
+                    else {"value": loaded}
+                )
+            except (ValueError, json.JSONDecodeError):
+                parsed_args = {"raw": args_raw}
+        else:
+            parsed_args = {}
+        out.append(
+            {
+                "id": str(item.get("id") or ""),
+                "name": str(fn_dict.get("name") or item.get("name") or ""),
+                "args": parsed_args,
+            }
+        )
+    return out
+
+
+def project_messages_for_web(
+    session_id: str,
+    messages: Sequence[Mapping[str, object]],
+    optimistic_map: Mapping[int, str] | None = None,
+) -> list[dict[str, object]]:
+    """Project Session WAL messages into stable Web UI records with slotId and bounded payloads."""
+    projected: list[dict[str, object]] = []
+    for idx, msg in enumerate(messages):
+        role = str(msg.get("role") or "")
+        if role == "system":
+            continue
+        raw_text = _extract_text_content(msg.get("content"))
+        text, truncated = cap_payload_text(raw_text)
+        item: dict[str, object] = {
+            "slotId": f"{session_id}:{idx}",
+            "index": idx,
+            "role": role,
+            "content": text,
+            "truncated": truncated,
+            "fullLength": len(raw_text),
+        }
+        if optimistic_map and idx in optimistic_map:
+            item["optimisticId"] = optimistic_map[idx]
+        reasoning = msg.get("reasoning_content")
+        if isinstance(reasoning, str) and reasoning:
+            r_text, r_trunc = cap_payload_text(reasoning, limit=24_000)
+            item["thinking"] = r_text
+            item["thinkingTruncated"] = r_trunc
+        tool_calls = _serialize_tool_calls(msg.get("tool_calls"))
+        if tool_calls:
+            item["toolCalls"] = tool_calls
+        if role == "tool":
+            item["toolCallId"] = str(msg.get("tool_call_id") or "")
+            if msg.get("name"):
+                item["toolName"] = str(msg.get("name"))
+        projected.append(item)
+    return projected
+
+
+def _serialize_timeline_item(item: TimelineItem) -> dict[str, object]:
+    if isinstance(item, ThinkingItem):
+        return {
+            "kind": "thinking",
+            "id": item.id,
+            "text": item.text,
+            "chars": item.chars,
+            "done": item.done,
+            "durationS": item.duration_s,
+        }
+    if isinstance(item, TextItem):
+        return {"kind": "text", "id": item.id, "text": item.text, "done": item.done}
+    if isinstance(item, ToolItem):
+        content, truncated = cap_payload_text(item.content, limit=12_000)
+        return {
+            "kind": "tool",
+            "id": item.id,
+            "callId": item.call_id,
+            "name": item.name,
+            "agent": item.agent,
+            "args": dict(item.args),
+            "state": item.state,
+            "content": content,
+            "truncated": truncated,
+            "isError": item.is_error,
+            "durationS": item.duration_s,
+            "coalescedTotal": item.coalesced_total,
+            "coalesced": [
+                {
+                    "id": sub.id,
+                    "callId": sub.call_id,
+                    "name": sub.name,
+                    "state": sub.state,
+                    "isError": sub.is_error,
+                    "durationS": sub.duration_s,
+                }
+                for sub in item.coalesced
+            ],
+        }
+    if isinstance(item, NestedAgentItem):
+        return {
+            "kind": "nested_agent",
+            "id": item.id,
+            "name": item.name,
+            "title": item.title,
+            "description": item.description,
+            "model": item.model,
+            "background": item.background,
+            "status": item.status,
+            "summary": item.summary,
+            "label": item.label,
+            "result": item.result,
+        }
+    if isinstance(item, NoticeItem):
+        return {
+            "kind": "notice",
+            "id": item.id,
+            "noticeKind": item.kind,
+            "text": item.text,
+            "isError": item.is_error,
+        }
+    return {"kind": "notice", "id": "unknown", "noticeKind": "status", "text": str(item), "isError": False}
+
+
+def _serialize_agent_row(row: AgentRow) -> dict[str, object]:
+    return {
+        "id": row.id,
+        "name": row.name,
+        "title": row.title or row.name,
+        "description": row.description,
+        "model": row.model,
+        "background": row.background,
+        "status": row.status,
+        "activity": row.activity,
+        "sinceWall": row.since_wall,
+        "elapsedS": round(row.elapsed_s, 2),
+        "promptTokens": row.prompt_tokens,
+        "completionTokens": row.completion_tokens,
+        "stoppable": row.stoppable,
+        "kind": row.kind,
+        "longLived": row.long_lived,
+        "blockedReason": row.blocked_reason,
+        "error": row.error,
+    }
+
+
+def _active_regular_checkpoints(
+    checkpoints: Sequence[Checkpoint],
+    branch_cuts: Sequence[tuple[int, int]],
+) -> list[Checkpoint]:
+    regular: list[Checkpoint] = []
+    for cp in checkpoints:
+        if cp.undo:
+            continue
+        pos = cp.msg_index if cp.msg_index is not None else cp.turn
+        if any(cp.epoch <= cut_ep and pos >= cut_at for cut_ep, cut_at in branch_cuts):
+            continue
+        regular.append(cp)
+    kept_rev: list[Checkpoint] = []
+    min_idx: int | None = None
+    for cp in reversed(regular):
+        if cp.msg_index is not None:
+            if min_idx is not None and min_idx <= cp.msg_index:
+                continue
+            min_idx = cp.msg_index
+        kept_rev.append(cp)
+    kept_rev.reverse()
+    return kept_rev
+
+
+def _match_checkpoint_for_turn(
+    msg_index: int,
+    checkpoints: Sequence[Checkpoint],
+    branch_cuts: Sequence[tuple[int, int]],
+) -> Checkpoint | None:
+    regular = _active_regular_checkpoints(checkpoints, branch_cuts)
+    if not regular:
+        return None
+    exact = next((cp for cp in reversed(regular) if cp.msg_index == msg_index), None)
+    if exact is not None:
+        return exact
+    indexed_after = [cp for cp in regular if cp.msg_index is not None and cp.msg_index > msg_index]
+    if indexed_after:
+        return min(indexed_after, key=lambda cp: (cp.msg_index if cp.msg_index is not None else 0, -cp.id))
+    legacy_after = [cp for cp in regular if cp.msg_index is None and cp.turn >= msg_index]
+    if legacy_after:
+        return min(legacy_after, key=lambda cp: (cp.turn, -cp.id))
+    return None
+
+
+@dataclass
+class ManagedSession:
+    """In-memory runtime controller for a single Web session (never stored globally)."""
+
+    project_id: str
+    session_id: str
+    workdir: Path
+    agent: Agent
+    settings: Settings
+    cfg: Config
+    model_node: str = ""
+    running: bool = False
+    active_task: asyncio.Task[None] | None = field(default=None, repr=False)
+    cancel_event: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
+    last_activity_at: float = field(default_factory=time.time)
+    optimistic_indices: dict[int, str] = field(default_factory=dict)
+    seen_optimistic_ids: set[str] = field(default_factory=set)
+    tool_started_at: dict[str, float] = field(default_factory=dict)
+    _remove_registry_listener: Callable[[], None] | None = field(default=None, repr=False)
+
+    def touch(self) -> None:
+        self.last_activity_at = time.time()
+
+
+class SessionManager:
+    """Coordinates shared ModelPool, multi-project Agent lifecycles, streaming, and approvals."""
+
+    def __init__(
+        self,
+        initial_workdir: Path,
+        *,
+        hub: WsHub,
+        approvals: ApprovalBroker,
+        registry: ProjectRegistry | None = None,
+        config_dir: Path | None = None,
+        model_pool_override: ModelPool | None = None,
+    ) -> None:
+        self.initial_workdir = initial_workdir.resolve()
+        self.hub = hub
+        self.approvals = approvals
+        self._config_dir = config_dir
+        self.registry = registry if registry is not None else ProjectRegistry(self.initial_workdir, config_dir=config_dir)
+        self._sessions: dict[tuple[str, str], ManagedSession] = {}
+        self._session_trusted: set[str] = set()
+        self._explicit_restricted: set[str] = set()
+        self._model_pool_override = model_pool_override
+        self._shared_pool: ModelPool | None = model_pool_override
+        self._pool_lock = asyncio.Lock()
+        self._evict_task: asyncio.Task[None] | None = None
+
+    def _trust_store(self) -> TrustStore:
+        if self._config_dir is not None:
+            return TrustStore.load(self._config_dir / TRUST_FILE_NAME)
+        return TrustStore.load()
+
+    def is_workspace_restricted(self, workdir: Path) -> bool:
+        """Return True when a workspace has risky project configs and is not yet trusted."""
+        resolved = workdir.resolve()
+        trust_root = project_trust_root(resolved)
+        norm_root = normalize_dir(trust_root)
+        if self._trust_store().is_trusted(resolved):
+            return False
+        if norm_root in self._session_trusted:
+            return False
+        risks = scan_workspace_risks(resolved, cwd=resolved)
+        return risks.has_risks
+
+    def workspace_trust_payload(self, workdir: Path) -> dict[str, object]:
+        """Return structured workspace trust status and detected risk items for the Web UI."""
+        resolved = workdir.resolve()
+        trust_root = project_trust_root(resolved)
+        norm_root = normalize_dir(trust_root)
+        store = self._trust_store()
+        risks = scan_workspace_risks(resolved, cwd=resolved)
+        remembered = store.is_trusted(resolved)
+        session_ok = norm_root in self._session_trusted
+        if remembered:
+            status = "trusted"
+        elif session_ok:
+            status = "session"
+        elif not risks.has_risks:
+            status = "open"
+        else:
+            status = "restricted"
+
+        risk_items: list[dict[str, str]] = []
+        for item in risks.items:
+            try:
+                rel_src = Path(item.source).relative_to(resolved).as_posix()
+            except ValueError:
+                rel_src = item.source
+            risk_items.append(
+                {
+                    "kind": item.kind,
+                    "label": RISK_LABELS.get(item.kind, item.kind),
+                    "detail": item.detail,
+                    "source": rel_src,
+                }
+            )
+        return {
+            "status": status,
+            "restricted": status == "restricted",
+            "trustRoot": str(trust_root),
+            "hasRisks": risks.has_risks,
+            "risks": risk_items,
+            "trustFile": str(store.path),
+        }
+
+    async def apply_workspace_trust(self, project_id: str, decision: str) -> dict[str, object]:
+        """Apply a user Workspace Trust decision (remember, session, restrict, revoke) and reload idle sessions."""
+        entry = self._require_project(project_id)
+        workdir = Path(entry.path).resolve()
+        trust_root = project_trust_root(workdir)
+        norm_root = normalize_dir(trust_root)
+        store = self._trust_store()
+
+        if decision == "remember":
+            store.trust(trust_root)
+            self._explicit_restricted.discard(norm_root)
+        elif decision == "session":
+            self._session_trusted.add(norm_root)
+            self._explicit_restricted.discard(norm_root)
+        elif decision == "restrict":
+            self._session_trusted.discard(norm_root)
+            self._explicit_restricted.add(norm_root)
+        elif decision == "revoke":
+            store.untrust(trust_root)
+            self._session_trusted.discard(norm_root)
+            self._explicit_restricted.add(norm_root)
+        else:
+            raise ValueError(f"Unsupported trust decision: {decision!r}")
+
+        # Rebuild idle sessions and shared model pool so trust enforcement takes effect immediately.
+        await self.reload_shared_pool(workdir)
+        for key, managed in list(self._sessions.items()):
+            if key[0] == project_id and not managed.running:
+                wal_exists = managed.agent.scope.session.path.is_file()
+                preserved_session = None if wal_exists else managed.agent.scope.session
+                preserved_mode = managed.agent.config.mode
+                await self._teardown_session(key, managed)
+                if preserved_session is not None:
+                    rebuilt = self._build_managed_session(
+                        project_id,
+                        managed.session_id,
+                        existing_session=preserved_session,
+                    )
+                    rebuilt.agent.reconfigure(mode=preserved_mode)
+                    self._sessions[key] = rebuilt
+
+        payload = self.workspace_trust_payload(workdir)
+        self.hub.broadcast(
+            "project_trust_updated",
+            {"projectId": project_id, "trust": payload},
+            droppable=False,
+        )
+        return payload
+
+    def start_background_tasks(self) -> None:
+        if self._evict_task is None:
+            self._evict_task = asyncio.create_task(self._idle_eviction_loop())
+
+    async def aclose(self) -> None:
+        """Stop all active runs, close agents, and tear down background tasks cleanly."""
+        if self._evict_task is not None:
+            self._evict_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._evict_task
+            self._evict_task = None
+        for key, managed in list(self._sessions.items()):
+            await self._teardown_session(key, managed)
+
+    async def _idle_eviction_loop(self) -> None:
+        while True:
+            await asyncio.sleep(120.0)
+            now = time.time()
+            for key, managed in list(self._sessions.items()):
+                if managed.running:
+                    continue
+                if self.approvals.pending_count_for_session(managed.session_id) > 0:
+                    continue
+                if now - managed.last_activity_at >= IDLE_EVICT_SECONDS:
+                    await self._teardown_session(key, managed)
+
+    async def _teardown_session(self, key: tuple[str, str], managed: ManagedSession) -> None:
+        self._sessions.pop(key, None)
+        managed.cancel_event.set()
+        self.approvals.cancel_session(managed.session_id)
+        if managed.active_task is not None and not managed.active_task.done():
+            managed.active_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await managed.active_task
+        if managed._remove_registry_listener is not None:
+            with contextlib.suppress(RuntimeError):
+                managed._remove_registry_listener()
+        with contextlib.suppress(OSError, RuntimeError):
+            managed.agent.scope.session.flush_pending_disk()
+
+    def _load_workspace_env_and_settings(self, workdir: Path) -> tuple[Config, Settings, ChildEnv, frozenset[str]]:
+        restricted = self.is_workspace_restricted(workdir)
+        loaded = load_env()
+        child_env = ChildEnv()
+        child_env.dotenv_names |= loaded.names
+        settings = load_settings(workdir, restrict_project=restricted)
+        set_constant_overrides(settings.constants)
+        inputs = collect_sources(loaded, child_env.dotenv_names, {})
+        resolved = resolve_config_settings(inputs, settings.layers, settings.generated_settings())
+        cfg = Config.from_resolved(resolved)
+        cfg.workdir = workdir
+        cfg.restrict_project = restricted
+        cfg.source_inputs = inputs
+        apply_model_profile(cfg, str(resolved["model_profile"].value), explicit_profile_fields(resolved))
+        return cfg, settings, child_env, loaded.project_dotenv_names
+
+    def get_shared_pool(self, workdir: Path | None = None) -> ModelPool:
+        """Return the process-wide shared ModelPool, building it lazily if needed."""
+        if self._shared_pool is not None:
+            return self._shared_pool
+        target = workdir if workdir is not None else self.initial_workdir
+        cfg, settings, child_env, _ = self._load_workspace_env_and_settings(target)
+        node_errors: list[str] = []
+        node_warnings: list[str] = []
+        default_node = default_node_config(settings, cfg, node_errors, node_warnings)
+        pool = ModelPool.from_settings(
+            settings,
+            cfg,
+            default_node=default_node,
+            inline_tool_calls=cfg.inline_tool_calls,
+            child_env=child_env,
+        )
+        self._shared_pool = pool
+        return pool
+
+    async def reload_shared_pool(self, workdir: Path | None = None) -> ModelPool:
+        """Reload model nodes and role routes after Settings/Model edits and push to active sessions."""
+        async with self._pool_lock:
+            if self._model_pool_override is not None:
+                return self._model_pool_override
+            target = workdir if workdir is not None else self.initial_workdir
+            cfg, settings, child_env, _ = self._load_workspace_env_and_settings(target)
+            node_errors: list[str] = []
+            node_warnings: list[str] = []
+            default_node = default_node_config(settings, cfg, node_errors, node_warnings)
+            if self._shared_pool is not None:
+                self._shared_pool.reload_from_settings(
+                    settings,
+                    global_concurrency=cfg.max_concurrent_model_calls,
+                    cfg=cfg,
+                )
+                pool = self._shared_pool
+            else:
+                pool = ModelPool.from_settings(
+                    settings,
+                    cfg,
+                    default_node=default_node,
+                    inline_tool_calls=cfg.inline_tool_calls,
+                    child_env=child_env,
+                )
+                self._shared_pool = pool
+
+            for managed in self._sessions.values():
+                if not managed.running and pool.is_configured:
+                    try:
+                        node_name = managed.model_node or pool.role_node_name("lead")
+                        if node_name in pool.models:
+                            managed.agent.scope.model = pool.models[node_name]
+                            managed.model_node = node_name
+                        else:
+                            managed.agent.scope.model = pool.for_role("lead")
+                            managed.model_node = pool.role_node_name("lead")
+                    except (NoModelConfiguredError, KeyError):
+                        pass
+            self.hub.broadcast("models_updated", {"nodes": pool.node_names()}, droppable=False)
+            return pool
+
+    def _require_project(self, project_id: str) -> ProjectEntry:
+        entry = self.registry.get(project_id)
+        if entry is None:
+            raise KeyError(f"Unknown project: {project_id}")
+        return entry
+
+    def list_sessions_payload(self, project_id: str) -> list[dict[str, object]]:
+        project = self._require_project(project_id)
+        workdir = Path(project.path)
+        summaries = scan_session_summaries(project_id, workdir)
+        by_id: dict[str, dict[str, object]] = {}
+        pending_counts = self.approvals.pending_counts_by_session()
+        for summary in summaries:
+            managed = self._sessions.get((project_id, summary.id))
+            by_id[summary.id] = summary.to_payload(
+                running=bool(managed and managed.running),
+                pending_count=pending_counts.get(summary.id, 0),
+            )
+        for (pid, sid), managed in self._sessions.items():
+            if pid != project_id or sid in by_id:
+                continue
+            first_user = next(
+                (
+                    _extract_text_content(m.get("content"))[:96]
+                    for m in managed.agent.scope.session.messages
+                    if m.get("role") == "user"
+                ),
+                "",
+            )
+            by_id[sid] = {
+                "id": sid,
+                "projectId": project_id,
+                "title": first_user or "New Chat",
+                "updatedAt": managed.last_activity_at,
+                "messageCount": len(managed.agent.scope.session.messages),
+                "sizeBytes": 0,
+                "running": managed.running,
+                "pendingCount": pending_counts.get(sid, 0),
+            }
+        items = list(by_id.values())
+        items.sort(key=lambda item: float(item["updatedAt"]) if isinstance(item["updatedAt"], (int, float)) else 0.0, reverse=True)
+        return items
+
+    def _build_managed_session(
+        self,
+        project_id: str,
+        session_id: str | None,
+        *,
+        existing_session: Session | None = None,
+    ) -> ManagedSession:
+        project = self._require_project(project_id)
+        workdir = Path(project.path)
+        cfg, settings, child_env, project_env_names = self._load_workspace_env_and_settings(workdir)
+        pool = self.get_shared_pool(workdir)
+        lead_model = pool.for_role("lead") if pool.is_configured else None
+        model_node = pool.role_node_name("lead") if pool.is_configured else ""
+
+        sandbox_policy = SandboxPolicy(workspace_root=workdir)
+        sandbox_status = detect_sandbox_status(sandbox_policy)
+        perms = PermissionEngine.from_strings(settings.allow, settings.ask, settings.deny, settings.rule_sources)
+        perms.local_settings = local_settings_path(workdir)
+        perms.sandbox_status = sandbox_status
+
+        t_root = traces_root(workdir, cfg.trace_dir)
+        if existing_session is not None:
+            session = existing_session
+        elif session_id is None:
+            session = Session.create(workdir, traces_root=t_root, trace_enabled=cfg.trace_enabled)
+        else:
+            session = Session.load(workdir, session_id, traces_root=t_root, trace_enabled=cfg.trace_enabled)
+
+        checkpoints = CheckpointManager(workdir)
+        checkpoints.adopt(session.checkpoint_records())
+
+        raw_recall = str(cfg.memory_recall or "").strip().lower()
+        memory_recall: Literal["auto", "index_only", "keyword", "llm"] | None
+        if raw_recall == "auto":
+            memory_recall = "auto"
+        elif raw_recall == "index_only":
+            memory_recall = "index_only"
+        elif raw_recall == "keyword":
+            memory_recall = "keyword"
+        elif raw_recall == "llm":
+            memory_recall = "llm"
+        else:
+            memory_recall = None
+
+        run_config = RunConfig(
+            mode=normalize_mode(cfg.mode),
+            max_turns=cfg.max_turns,
+            compaction=compaction_for(cfg),
+            language=cfg.language,
+            guards=profile_guards(cfg),
+            memory_select=cfg.memory_select,
+            memory_recall=memory_recall,
+            memory_read_only=bool(cfg.restrict_project),
+            memory_extraction_skip_external=cfg.memory_extraction_skip_external,
+            llm_judges_enabled=cfg.llm_judges_enabled,
+            default_subagent_background=True,
+            token_budget=cfg.max_query_tokens or "auto",
+        )
+        services = RuntimeServices(
+            permissions=perms,
+            hooks=HookDispatcher(workdir, child_env=child_env, sandbox_policy=sandbox_policy),
+            model_pool=pool,
+            jobs=JobManager(sandbox_policy=sandbox_policy),
+            checkpoints=checkpoints,
+            child_env=child_env,
+            sandbox_policy=sandbox_policy,
+            sandbox_status=sandbox_status,
+        )
+        agent = Agent.create(
+            workdir,
+            lead_model,
+            session,
+            config=run_config,
+            services=services,
+            tools=default_tools(edit_reindent=cfg.edit_reindent),
+        )
+        stores = (
+            resolve_stores(workdir, trusted_dir=settings.auto_memory_directory, project_env_names=project_env_names)
+            if cfg.auto_memory
+            else []
+        )
+        proj_ctx = ProjectContext.load(
+            workdir,
+            max_instruction_chars=cfg.instruction_max_chars,
+            skill_paths=settings.skill_paths,
+            memory_stores=stores,
+            trusted=not cfg.restrict_project,
+            include_bundled=True,
+            plugin_paths=settings.plugin_paths,
+            disabled_plugins=settings.disabled_plugins,
+            approved_plugin_exec=settings.approved_plugin_exec,
+            memory_read_only=bool(cfg.restrict_project),
+        )
+        attach_project(agent, proj_ctx)
+        agent_defs = load_agent_defs(workdir, plugin_discovery=proj_ctx.plugin_discovery)
+        attach_subagents(agent, max_turns=cfg.max_turns, defs=agent_defs)
+        attach_tasks(agent, TaskStore.for_workdir(workdir, session.id))
+        attach_worktrees(agent, WorktreeManager(workdir))
+        attach_plan_mode(agent)
+
+        sid = session.id
+        managed = ManagedSession(
+            project_id=project_id,
+            session_id=sid,
+            workdir=workdir,
+            agent=agent,
+            settings=settings,
+            cfg=cfg,
+            model_node=model_node,
+        )
+        self._wire_session_callbacks(managed)
+        self._sessions[(project_id, sid)] = managed
+        return managed
+
+    def _wire_session_callbacks(self, managed: ManagedSession) -> None:
+        pid = managed.project_id
+        sid = managed.session_id
+        agent = managed.agent
+
+        async def _ask_user(req: ev.UserQuestion) -> list[ev.QuestionAnswer]:
+            return await self.approvals.request_question(
+                project_id=pid,
+                session_id=sid,
+                tool_call_id=req.tool_call_id or f"ask-{uuid.uuid4().hex[:8]}",
+                questions=req.questions,
+            )
+
+        async def _approve_plan_exit(req: PlanExitRequest) -> PlanExitDecision:
+            res = await self.approvals.request_approval(
+                project_id=pid,
+                session_id=sid,
+                tool_call_id=f"plan-{uuid.uuid4().hex[:8]}",
+                tool="ExitPlanMode",
+                args={"title": req.title, "plan": req.plan[:4000]},
+                reason="Approve plan and leave read-only Plan Mode?",
+                suggestion=[],
+                source="plan_mode",
+            )
+            if res.allow:
+                return PlanExitDecision(action="approve_restore")
+            return PlanExitDecision(action="reject", feedback=res.message or "Plan rejected in Web UI.")
+
+        async def _bg_perm_handler(req: BackgroundPermissionRequest) -> BackgroundPermissionDecision:
+            res = await self.approvals.request_approval(
+                project_id=pid,
+                session_id=sid,
+                tool_call_id=req.tool_call_id,
+                tool=req.tool_name,
+                args=dict(req.args),
+                reason=req.reason,
+                suggestion=list(req.suggestion),
+                source=req.source,
+                agent_name=req.agent_name,
+            )
+            return BackgroundPermissionDecision(allow=res.allow, remember=res.remember, message=res.message)
+
+        agent.scope.ask_user = _ask_user
+        agent.scope.approve_plan_exit = _approve_plan_exit
+        agent.services.permission_queue.set_handler(_bg_perm_handler)
+
+        def _on_registry_change() -> None:
+            rows = [_serialize_agent_row(r) for r in agent.services.agent_registry.snapshot()]
+            self.hub.broadcast(
+                "subagents_updated",
+                {"projectId": pid, "sessionId": sid, "subagents": rows},
+                droppable=True,
+            )
+
+        managed._remove_registry_listener = agent.services.agent_registry.add_listener(_on_registry_change)
+
+    def create_session(self, project_id: str) -> ManagedSession:
+        self.registry.touch(project_id)
+        managed = self._build_managed_session(project_id, None)
+        self.hub.broadcast(
+            "session_created",
+            {
+                "projectId": project_id,
+                "session": {
+                    "id": managed.session_id,
+                    "projectId": project_id,
+                    "title": "New Chat",
+                    "updatedAt": managed.last_activity_at,
+                    "messageCount": 0,
+                    "sizeBytes": 0,
+                    "running": False,
+                    "pendingCount": 0,
+                },
+            },
+            droppable=False,
+        )
+        return managed
+
+    def get_or_load_session(self, project_id: str, session_id: str) -> ManagedSession:
+        key = (project_id, session_id)
+        existing = self._sessions.get(key)
+        if existing is not None:
+            existing.touch()
+            return existing
+        return self._build_managed_session(project_id, session_id)
+
+    async def delete_session(self, project_id: str, session_id: str) -> bool:
+        key = (project_id, session_id)
+        managed = self._sessions.get(key)
+        if managed is not None:
+            await self._teardown_session(key, managed)
+        project = self._require_project(project_id)
+        target = sessions_dir(Path(project.path)) / f"{session_id}.jsonl"
+        existed = managed is not None
+        if target.is_file():
+            target.unlink()
+            existed = True
+        if existed:
+            self.hub.broadcast(
+                "session_deleted",
+                {"projectId": project_id, "sessionId": session_id},
+                droppable=False,
+            )
+        return existed
+
+    def session_detail_payload(self, project_id: str, session_id: str) -> dict[str, object]:
+        managed = self.get_or_load_session(project_id, session_id)
+        session = managed.agent.scope.session
+        usage = managed.agent.scope.usage.root().total
+        rows = [_serialize_agent_row(r) for r in managed.agent.services.agent_registry.snapshot()]
+        pool = managed.agent.services.model_pool
+        return {
+            "projectId": project_id,
+            "sessionId": session_id,
+            "serverTime": time.time(),
+            "running": managed.running,
+            "mode": managed.agent.config.mode,
+            "modelNode": managed.model_node,
+            "availableModels": pool.node_names() if pool is not None else [],
+            "messages": project_messages_for_web(session_id, session.messages, managed.optimistic_indices),
+            "pendingApprovals": self.approvals.list_approvals(session_id),
+            "pendingQuestions": self.approvals.list_questions(session_id),
+            "subagents": rows,
+            "usage": {
+                "promptTokens": usage.prompt_tokens,
+                "completionTokens": usage.completion_tokens,
+                "cachedTokens": usage.cached_tokens,
+            },
+        }
+
+    def update_session_settings(
+        self,
+        project_id: str,
+        session_id: str,
+        *,
+        mode: str | None = None,
+        model_node: str | None = None,
+    ) -> dict[str, object]:
+        managed = self.get_or_load_session(project_id, session_id)
+        if mode is not None:
+            norm = normalize_mode(mode)
+            if norm not in _SUPPORTED_MODES:
+                raise ValueError(f"Unsupported permission mode: {mode!r}")
+            managed.agent.reconfigure(mode=norm)
+        if model_node is not None and model_node.strip():
+            pool = managed.agent.services.model_pool
+            if pool is None or model_node not in pool.models:
+                raise ValueError(f"Unknown model node: {model_node!r}")
+            managed.agent.scope.model = pool.models[model_node]
+            managed.model_node = model_node
+        managed.touch()
+        payload: dict[str, object] = {
+            "projectId": project_id,
+            "sessionId": session_id,
+            "mode": managed.agent.config.mode,
+            "modelNode": managed.model_node,
+        }
+        self.hub.broadcast("session_meta_updated", payload, droppable=False)
+        return payload
+
+    def running_snapshot(self) -> dict[str, object]:
+        """Single source of truth replayed on every WebSocket connect or reconnect."""
+        running_sessions: list[dict[str, object]] = []
+        subagents_by_session: dict[str, list[dict[str, object]]] = {}
+        for managed in self._sessions.values():
+            rows = [_serialize_agent_row(r) for r in managed.agent.services.agent_registry.snapshot()]
+            if rows:
+                subagents_by_session[managed.session_id] = rows
+            if managed.running:
+                running_sessions.append(
+                    {
+                        "projectId": managed.project_id,
+                        "sessionId": managed.session_id,
+                        "modelNode": managed.model_node,
+                        "mode": managed.agent.config.mode,
+                    }
+                )
+        return {
+            "serverTime": time.time(),
+            "runningSessions": running_sessions,
+            "pendingApprovals": self.approvals.list_approvals(),
+            "pendingQuestions": self.approvals.list_questions(),
+            "subagentsBySession": subagents_by_session,
+        }
+
+    def start_turn(
+        self,
+        project_id: str,
+        session_id: str,
+        *,
+        text: str,
+        optimistic_id: str = "",
+        mode: str | None = None,
+        model_node: str | None = None,
+    ) -> dict[str, object]:
+        """Atomically start a turn, echoing optimisticId and broadcasting running state + model."""
+        prompt = text.strip()
+        if not prompt:
+            raise ValueError("Message text must not be empty.")
+        managed = self.get_or_load_session(project_id, session_id)
+        if optimistic_id and optimistic_id in managed.seen_optimistic_ids:
+            return {
+                "accepted": True,
+                "duplicate": True,
+                "sessionId": session_id,
+                "optimisticId": optimistic_id,
+                "running": managed.running,
+            }
+        if managed.running:
+            raise RuntimeError("Session is already generating; wait for completion or stop it first.")
+
+        if mode is not None or model_node is not None:
+            self.update_session_settings(project_id, session_id, mode=mode, model_node=model_node)
+
+        if managed.agent.scope.model is None:
+            pool = self.get_shared_pool(managed.workdir)
+            if not pool.is_configured:
+                raise RuntimeError("No Model Node is configured yet. Open Models & Settings to add one.")
+            managed.agent.scope.model = pool.for_role("lead")
+            managed.model_node = pool.role_node_name("lead")
+
+        if optimistic_id:
+            managed.seen_optimistic_ids.add(optimistic_id)
+            expected_idx = len(managed.agent.scope.session.messages)
+            managed.optimistic_indices[expected_idx] = optimistic_id
+
+        managed.running = True
+        managed.cancel_event = asyncio.Event()
+        managed.touch()
+
+        self.hub.broadcast(
+            "session_running",
+            {
+                "projectId": project_id,
+                "sessionId": session_id,
+                "running": True,
+                "reason": "turn_start",
+                "modelNode": managed.model_node,
+                "mode": managed.agent.config.mode,
+                "optimisticId": optimistic_id,
+                "serverTime": time.time(),
+            },
+            droppable=False,
+        )
+        managed.active_task = asyncio.create_task(self._run_turn(managed, prompt, optimistic_id))
+        return {
+            "accepted": True,
+            "duplicate": False,
+            "sessionId": session_id,
+            "optimisticId": optimistic_id,
+            "modelNode": managed.model_node,
+            "mode": managed.agent.config.mode,
+            "running": True,
+        }
+
+    async def stop_session(self, project_id: str, session_id: str) -> bool:
+        """Single non-silent cancellation entry point for an active session turn."""
+        managed = self._sessions.get((project_id, session_id))
+        if managed is None:
+            self.hub.broadcast(
+                "session_running",
+                {
+                    "projectId": project_id,
+                    "sessionId": session_id,
+                    "running": False,
+                    "reason": "reset",
+                    "serverTime": time.time(),
+                },
+                droppable=False,
+            )
+            return False
+        was_running = managed.running
+        managed.cancel_event.set()
+        self.approvals.cancel_session(session_id)
+        if managed.active_task is not None and not managed.active_task.done():
+            managed.active_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await managed.active_task
+        if not was_running:
+            self.hub.broadcast(
+                "session_running",
+                {
+                    "projectId": project_id,
+                    "sessionId": session_id,
+                    "running": False,
+                    "reason": "reset",
+                    "serverTime": time.time(),
+                },
+                droppable=False,
+            )
+        return was_running
+
+    async def _run_turn(self, managed: ManagedSession, prompt: str, optimistic_id: str) -> None:
+        pid = managed.project_id
+        sid = managed.session_id
+        agent = managed.agent
+        stop_reason = "end_turn"
+
+        async def _can_use_tool(req: ev.PermissionRequest) -> PermissionResult:
+            return await self.approvals.request_approval(
+                project_id=pid,
+                session_id=sid,
+                tool_call_id=req.tool_call_id or f"tc-{uuid.uuid4().hex[:8]}",
+                tool=req.tool,
+                args=dict(req.args),
+                reason=req.reason,
+                suggestion=list(req.suggestion),
+                source=req.source,
+                agent_name="lead",
+            )
+
+        try:
+            async for event in query(
+                prompt,
+                agent=agent,
+                can_use_tool=_can_use_tool,
+            ):
+                managed.touch()
+                self._broadcast_runtime_event(managed, event)
+                if isinstance(event, ev.Done):
+                    stop_reason = event.stop_reason
+        except asyncio.CancelledError:
+            stop_reason = "interrupted"
+        except NoModelConfiguredError as exc:
+            stop_reason = "error"
+            self.hub.broadcast(
+                "turn_error",
+                {"projectId": pid, "sessionId": sid, "message": str(exc)},
+                droppable=False,
+            )
+        except (ModelHTTPError, httpx.HTTPError, OSError, RuntimeError, ValueError, LookupError, TypeError) as exc:
+            stop_reason = "error"
+            self.hub.broadcast(
+                "turn_error",
+                {"projectId": pid, "sessionId": sid, "message": f"{type(exc).__name__}: {exc}"},
+                droppable=False,
+            )
+        finally:
+            managed.running = False
+            managed.active_task = None
+            self.approvals.cancel_session(sid)
+            with contextlib.suppress(OSError):
+                agent.scope.session.flush_pending_disk()
+            reason_tag = "cancelled" if stop_reason == "interrupted" else "turn_end"
+            self.hub.broadcast(
+                "session_running",
+                {
+                    "projectId": pid,
+                    "sessionId": sid,
+                    "running": False,
+                    "reason": reason_tag,
+                    "stopReason": stop_reason,
+                    "modelNode": managed.model_node,
+                    "mode": agent.config.mode,
+                    "optimisticId": optimistic_id,
+                    "messages": project_messages_for_web(sid, agent.scope.session.messages, managed.optimistic_indices),
+                    "serverTime": time.time(),
+                },
+                droppable=False,
+            )
+
+    def _broadcast_runtime_event(self, managed: ManagedSession, event: ev.Event) -> None:
+        pid = managed.project_id
+        sid = managed.session_id
+        base: dict[str, object] = {
+            "projectId": pid,
+            "sessionId": sid,
+            "agent": event.agent,
+            "serverTime": time.time(),
+        }
+        if isinstance(event, ev.TextDelta):
+            self.hub.broadcast("text_delta", {**base, "text": event.text}, droppable=True)
+        elif isinstance(event, ev.ThinkingDelta):
+            self.hub.broadcast("thinking_delta", {**base, "text": event.text, "omitted": event.omitted}, droppable=True)
+        elif isinstance(event, ev.ToolCallStart):
+            managed.tool_started_at[event.id] = time.time()
+            self.hub.broadcast(
+                "tool_call_start",
+                {**base, "index": event.index, "id": event.id, "name": event.name, "startedAt": managed.tool_started_at[event.id]},
+                droppable=False,
+            )
+        elif isinstance(event, ev.ToolCallArgsDelta):
+            self.hub.broadcast("tool_args_delta", {**base, "index": event.index, "text": event.text}, droppable=True)
+        elif isinstance(event, ev.ToolCall):
+            started = managed.tool_started_at.setdefault(event.id, time.time())
+            self.hub.broadcast(
+                "tool_call",
+                {**base, "id": event.id, "name": event.name, "args": dict(event.args), "startedAt": started},
+                droppable=False,
+            )
+        elif isinstance(event, ev.ToolProgress):
+            self.hub.broadcast(
+                "tool_progress",
+                {**base, "toolCallId": event.tool_call_id, "name": event.name, "message": event.message, "percent": event.percent},
+                droppable=True,
+            )
+        elif isinstance(event, ev.ToolResult):
+            content, truncated = cap_payload_text(event.content)
+            self.hub.broadcast(
+                "tool_result",
+                {
+                    **base,
+                    "toolCallId": event.tool_call_id,
+                    "name": event.name,
+                    "content": content,
+                    "truncated": truncated,
+                    "fullLength": len(event.content),
+                    "isError": event.is_error,
+                    "exitCode": event.exit_code,
+                    "durationS": round(event.duration_s, 3),
+                    "outputPath": event.output_path,
+                },
+                droppable=False,
+            )
+        elif isinstance(event, ev.StreamRestart):
+            self.hub.broadcast(
+                "stream_restart",
+                {**base, "attempt": event.attempt, "node": event.node, "reason": event.reason},
+                droppable=False,
+            )
+        elif isinstance(event, ev.Usage):
+            self.hub.broadcast(
+                "usage_update",
+                {
+                    **base,
+                    "promptTokens": event.prompt_tokens,
+                    "completionTokens": event.completion_tokens,
+                    "totalTokens": event.total_tokens,
+                    "cachedTokens": event.cached_tokens,
+                },
+                droppable=True,
+            )
+        elif isinstance(event, ev.Notice):
+            self.hub.broadcast("session_notice", {**base, "text": event.text}, droppable=False)
+        elif isinstance(event, ev.Error):
+            self.hub.broadcast("turn_error", {**base, "message": event.message}, droppable=False)
+        elif isinstance(event, (ev.SubagentSpawned, ev.SubagentFinished)):
+            rows = [_serialize_agent_row(r) for r in managed.agent.services.agent_registry.snapshot()]
+            self.hub.broadcast("subagents_updated", {**base, "subagents": rows}, droppable=False)
+
+    def rewind_timeline_payload(self, project_id: str, session_id: str) -> dict[str, object]:
+        """Return visual timeline pairing user turns with Git checkpoints for a session."""
+        managed = self.get_or_load_session(project_id, session_id)
+        session = managed.agent.scope.session
+        mgr = managed.agent.services.checkpoints
+        checkpoints = mgr.list() if mgr is not None else []
+        turns = session.user_turn_points()
+        cuts = session.branch_cuts
+        points: list[dict[str, object]] = []
+        for msg_index, preview in turns:
+            cp = _match_checkpoint_for_turn(msg_index, checkpoints, cuts)
+            points.append(
+                {
+                    "msgIndex": msg_index,
+                    "label": preview,
+                    "checkpointId": cp.id if cp is not None else None,
+                    "checkpointLabel": cp.label if cp is not None else "",
+                    "checkpointTree": cp.tree_sha[:8] if cp is not None else "",
+                    "checkpointFiles": cp.file_count if cp is not None else 0,
+                    "files": list(cp.files) if cp is not None else [],
+                }
+            )
+        all_cps = [
+            {
+                "id": cp.id,
+                "treeSha": cp.tree_sha[:8],
+                "label": cp.label,
+                "turn": cp.turn,
+                "msgIndex": cp.msg_index,
+                "fileCount": cp.file_count,
+                "files": list(cp.files),
+                "undo": cp.undo,
+            }
+            for cp in checkpoints
+        ]
+        return {
+            "projectId": project_id,
+            "sessionId": session_id,
+            "isGit": bool(mgr is not None and mgr.is_git()),
+            "disabledReason": mgr.disabled_reason if mgr is not None else "",
+            "points": list(reversed(points)),
+            "checkpoints": list(reversed(all_cps)),
+        }
+
+    def execute_rewind(
+        self,
+        project_id: str,
+        session_id: str,
+        *,
+        scope: str,
+        msg_index: int | None = None,
+        checkpoint_id: int | None = None,
+    ) -> dict[str, object]:
+        """Rewind conversation history, workspace files from a Checkpoint, or both."""
+        managed = self.get_or_load_session(project_id, session_id)
+        if managed.running:
+            raise RuntimeError("Stop the active turn before rewinding.")
+        if scope not in {"both", "conversation", "files"}:
+            raise ValueError(f"Invalid rewind scope: {scope!r}")
+        session = managed.agent.scope.session
+        mgr = managed.agent.services.checkpoints
+        undo_id: int | None = None
+        restored_cp_id: int | None = None
+
+        if scope in {"both", "files"}:
+            if mgr is None or checkpoint_id is None:
+                raise ValueError("A valid checkpointId is required to rewind workspace files.")
+            res = mgr.restore(checkpoint_id, undo_label="rewind 前的狀態", undo_turn=len(session.messages))
+            if res.undo is not None:
+                session.log("checkpoint", **res.undo.record())
+                undo_id = res.undo.id
+            if res.checkpoint is None:
+                raise RuntimeError(res.detail or f"Failed to restore checkpoint #{checkpoint_id} ({res.problem}).")
+            restored_cp_id = res.checkpoint.id
+            session.record(
+                ev.WorkspaceRewound(
+                    checkpoint_id=res.checkpoint.id,
+                    label=res.checkpoint.label,
+                    tree_sha=res.checkpoint.tree_sha,
+                    turn=res.checkpoint.turn,
+                )
+            )
+
+        restored_prompt = ""
+        if scope in {"both", "conversation"}:
+            if msg_index is None:
+                raise ValueError("msgIndex is required to rewind conversation history.")
+            restored_prompt = session.rewind(msg_index)
+            managed.agent.scope.injected_memories.clear()
+            managed.agent.services.memory_extractor.reset(len(session.messages))
+            managed.agent.discard_sidecar("/rewind")
+            managed.optimistic_indices = {k: v for k, v in managed.optimistic_indices.items() if k < len(session.messages)}
+
+        managed.touch()
+        messages = project_messages_for_web(session_id, session.messages, managed.optimistic_indices)
+        self.hub.broadcast(
+            "session_rewound",
+            {
+                "projectId": project_id,
+                "sessionId": session_id,
+                "scope": scope,
+                "messages": messages,
+                "restoredPrompt": restored_prompt,
+                "undoCheckpointId": undo_id,
+                "restoredCheckpointId": restored_cp_id,
+                "serverTime": time.time(),
+            },
+            droppable=False,
+        )
+        return {
+            "ok": True,
+            "scope": scope,
+            "restoredPrompt": restored_prompt,
+            "undoCheckpointId": undo_id,
+            "restoredCheckpointId": restored_cp_id,
+            "messages": messages,
+        }
+
+    def subagent_detail_payload(self, project_id: str, session_id: str, agent_id: str) -> dict[str, object]:
+        """Return structured SubagentTimeline items and raw transcript log for History Inspector."""
+        managed = self.get_or_load_session(project_id, session_id)
+        reg = managed.agent.services.agent_registry
+        row = next((r for r in reg.snapshot(pause_eviction=True) if r.id == agent_id or r.name == agent_id), None)
+        snap: TimelineSnapshot | None = reg.timeline_snapshot(agent_id)
+        if row is None and snap is None:
+            raise KeyError(f"Unknown subagent or activity: {agent_id}")
+        timeline_payload: dict[str, object] = (
+            {
+                "version": snap.version,
+                "droppedCount": snap.dropped_count,
+                "finalStop": snap.final_stop,
+                "finalResult": snap.final_result,
+                "error": snap.error,
+                "items": [_serialize_timeline_item(it) for it in snap.items],
+            }
+            if snap is not None
+            else {"version": 0, "droppedCount": 0, "finalStop": "", "finalResult": "", "error": "", "items": []}
+        )
+        return {
+            "id": row.id if row is not None else agent_id,
+            "name": row.name if row is not None else agent_id,
+            "title": row.title if row is not None else agent_id,
+            "description": row.description if row is not None else "",
+            "model": row.model if row is not None else "",
+            "kind": row.kind if row is not None else "agent",
+            "status": row.status if row is not None else "done",
+            "activity": row.activity if row is not None else "",
+            "blockedReason": row.blocked_reason if row is not None else "",
+            "error": row.error if row is not None else "",
+            "stoppable": row.stoppable if row is not None else False,
+            "log": reg.transcript(agent_id),
+            "timeline": timeline_payload,
+        }
+
+    def stop_subagent(self, project_id: str, session_id: str, agent_id: str) -> bool:
+        managed = self.get_or_load_session(project_id, session_id)
+        return managed.agent.services.agent_registry.cancel_activity(agent_id)

@@ -1,0 +1,348 @@
+/** Plugin Packs & Marketplaces manager: install, toggle enable, approve hooks/MCP, refresh marketplaces. */
+
+import React, { useCallback, useEffect, useState } from "react";
+import {
+  Download,
+  Puzzle,
+  RefreshCw,
+  ShieldCheck,
+  Store,
+  Trash2,
+} from "lucide-react";
+import { api } from "../api/client";
+import type { PluginsPayload } from "../types";
+
+interface PluginsPanelProps {
+  projectId: string;
+  onNotify: (msg: string, isError?: boolean) => void;
+}
+
+export const PluginsPanel: React.FC<PluginsPanelProps> = ({ projectId, onNotify }) => {
+  const [data, setData] = useState<PluginsPayload | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [installSource, setInstallSource] = useState("");
+  const [marketplaceSource, setMarketplaceSource] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const load = useCallback(async () => {
+    if (!projectId) return;
+    setLoading(true);
+    try {
+      const res = await api.listPlugins(projectId);
+      setData(res);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "無法載入插件列表", true);
+    } finally {
+      setLoading(false);
+    }
+  }, [projectId, onNotify]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const handleInstall = async (source: string) => {
+    if (!source.trim() || busy) return;
+    setBusy(true);
+    try {
+      const res = await api.installPlugin(source.trim());
+      setInstallSource("");
+      onNotify(`已安裝插件套件：${res.prefix}`);
+      await load();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "安裝插件失敗", true);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleToggle = async (prefix: string, enabled: boolean) => {
+    try {
+      await api.togglePlugin(prefix, enabled);
+      onNotify(`${enabled ? "已啟用" : "已停用"} ${prefix}`);
+      await load();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "切換插件狀態失敗", true);
+    }
+  };
+
+  const handleApproveExec = async (prefix: string, approved: boolean) => {
+    try {
+      await api.approvePluginExec(prefix, approved, "both");
+      onNotify(`${approved ? "已核准" : "已撤銷"} ${prefix} 的 Hooks/MCP 執行權限`);
+      await load();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "更新執行核准失敗", true);
+    }
+  };
+
+  const handleRemovePack = async (prefix: string) => {
+    if (!window.confirm(`確定要移除插件套件「${prefix}」嗎？`)) return;
+    try {
+      await api.removePlugin(prefix);
+      onNotify(`已移除插件 ${prefix}`);
+      await load();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "移除插件失敗", true);
+    }
+  };
+
+  const handleAddMarketplace = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!marketplaceSource.trim() || busy) return;
+    setBusy(true);
+    try {
+      const res = await api.addMarketplace(marketplaceSource.trim());
+      setMarketplaceSource("");
+      onNotify(`已新增 Marketplace「${res.name}」（${res.entries} 個項目）`);
+      await load();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "新增 Marketplace 失敗", true);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRefreshMarketplaces = async () => {
+    setBusy(true);
+    try {
+      const res = await api.refreshMarketplaces();
+      onNotify(
+        res.errors.length
+          ? `已更新 ${res.refreshed.length} 個，錯誤：${res.errors.join("; ")}`
+          : `已更新 ${res.refreshed.length} 個 Marketplace`,
+        res.errors.length > 0
+      );
+      await load();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "更新 Marketplace 失敗", true);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRemoveMarketplace = async (name: string) => {
+    if (!window.confirm(`確定要移除 Marketplace「${name}」嗎？`)) return;
+    try {
+      await api.removeMarketplace(name);
+      onNotify(`已移除 Marketplace ${name}`);
+      await load();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "移除 Marketplace 失敗", true);
+    }
+  };
+
+  if (!projectId) {
+    return (
+      <div className="main-pane">
+        <div className="chat-empty">請先在左側選擇專案。</div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="main-pane">
+      <div className="topbar">
+        <div className="topbar-left">
+          <Puzzle size={16} color="var(--accent)" />
+          <strong>插件套件與 Marketplaces</strong>
+          {data && <span className="badge badge-muted">{data.packs.length} 套件</span>}
+        </div>
+        <div className="topbar-right">
+          <button
+            type="button"
+            className="btn"
+            onClick={() => void handleRefreshMarketplaces()}
+            disabled={busy}
+          >
+            <RefreshCw size={13} /> 更新 Marketplaces
+          </button>
+          <button type="button" className="btn" onClick={() => void load()} disabled={loading}>
+            重新整理
+          </button>
+        </div>
+      </div>
+
+      <div className="panel-scroll">
+        <div className="card">
+          <div className="card-head">
+            <span className="card-title">安裝插件套件</span>
+          </div>
+          <div style={{ display: "flex", gap: 8 }}>
+            <input
+              className="input"
+              style={{ flex: 1 }}
+              value={installSource}
+              onChange={(e) => setInstallSource(e.target.value)}
+              placeholder="輸入本機路徑、Git URL 或 name@marketplace..."
+            />
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={busy || !installSource.trim()}
+              onClick={() => void handleInstall(installSource)}
+            >
+              <Download size={14} /> 安裝
+            </button>
+          </div>
+        </div>
+
+        <div className="card">
+          <div className="card-head">
+            <span className="card-title">已安裝套件（{data?.packs.length ?? 0}）</span>
+          </div>
+          {!data || data.packs.length === 0 ? (
+            <div style={{ color: "var(--text-muted)", fontSize: 13 }}>目前尚未安裝任何插件套件。</div>
+          ) : (
+            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              {data.packs.map((pack) => (
+                <div
+                  key={pack.prefix}
+                  className="card"
+                  style={{ marginBottom: 0, background: "var(--bg-subtle)" }}
+                >
+                  <div className="card-head">
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                      <strong>{pack.name}</strong>
+                      <code>{pack.prefix}</code>
+                      {pack.version && <span className="badge badge-muted">v{pack.version}</span>}
+                      <span className={`badge ${pack.enabled ? "badge-ok" : "badge-muted"}`}>
+                        {pack.enabled ? "已啟用" : "已停用"}
+                      </span>
+                      <span className="badge badge-muted">{pack.scope}</span>
+                    </div>
+                    <div style={{ display: "flex", gap: 6 }}>
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => void handleToggle(pack.prefix, !pack.enabled)}
+                      >
+                        {pack.enabled ? "停用" : "啟用"}
+                      </button>
+                      {(pack.hasHooks || pack.hasMcp) && (
+                        <button
+                          type="button"
+                          className={`btn${pack.hooksApproved || pack.mcpApproved ? " btn-ok" : ""}`}
+                          onClick={() =>
+                            void handleApproveExec(
+                              pack.prefix,
+                              !(pack.hooksApproved && pack.mcpApproved)
+                            )
+                          }
+                        >
+                          <ShieldCheck size={13} />{" "}
+                          {pack.hooksApproved && pack.mcpApproved ? "已核准執行" : "核准 Hooks/MCP"}
+                        </button>
+                      )}
+                      {pack.removable && (
+                        <button
+                          type="button"
+                          className="btn btn-danger"
+                          onClick={() => void handleRemovePack(pack.prefix)}
+                        >
+                          <Trash2 size={12} />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  {pack.description && (
+                    <div style={{ fontSize: 12.5, color: "var(--text-secondary)", marginBottom: 6 }}>
+                      {pack.description}
+                    </div>
+                  )}
+                  <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                    Skills: {pack.skills.length} · Agents: {pack.agents.length} · Root: {pack.root}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        <div className="card">
+          <div className="card-head">
+            <span className="card-title">
+              <Store size={14} style={{ verticalAlign: "middle", marginRight: 6 }} />
+              Plugin Marketplaces（{data?.marketplaces.length ?? 0}）
+            </span>
+          </div>
+          <form onSubmit={handleAddMarketplace} style={{ display: "flex", gap: 8, marginBottom: 12 }}>
+            <input
+              className="input"
+              style={{ flex: 1 }}
+              value={marketplaceSource}
+              onChange={(e) => setMarketplaceSource(e.target.value)}
+              placeholder="新增 Marketplace 路徑或 Git URL..."
+            />
+            <button
+              type="submit"
+              className="btn btn-primary"
+              disabled={busy || !marketplaceSource.trim()}
+            >
+              新增 Marketplace
+            </button>
+          </form>
+
+          {data?.marketplaces.map((mp) => (
+            <div
+              key={mp.name}
+              className="card"
+              style={{ marginBottom: 8, background: "var(--bg-subtle)" }}
+            >
+              <div className="card-head">
+                <div>
+                  <strong>{mp.name}</strong>
+                  <span style={{ marginLeft: 8, fontSize: 12, color: "var(--text-muted)" }}>
+                    {mp.source}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-danger"
+                  onClick={() => void handleRemoveMarketplace(mp.name)}
+                >
+                  <Trash2 size={12} /> 移除
+                </button>
+              </div>
+              {mp.error && <div className="badge badge-danger">{mp.error}</div>}
+              {mp.entries.length > 0 && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 8 }}>
+                  {mp.entries.map((entry) => (
+                    <div
+                      key={`${mp.name}:${entry.name}`}
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 8,
+                        fontSize: 12.5,
+                      }}
+                    >
+                      <div>
+                        <strong>{entry.name}</strong>
+                        {entry.version && <span className="badge badge-muted"> v{entry.version}</span>}
+                        {entry.description && (
+                          <span style={{ marginLeft: 8, color: "var(--text-muted)" }}>
+                            {entry.description}
+                          </span>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={busy}
+                        onClick={() => void handleInstall(`${entry.name}@${mp.name}`)}
+                      >
+                        <Download size={12} /> 安裝
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+};

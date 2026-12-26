@@ -174,6 +174,14 @@ _Avoid_: Add hotkey, floating add button, draft placeholder item
 The row-local set of visible action buttons rendered beside the focused item in a **Slot-Action List** (or expanded in place on narrow viewports), whose destructive buttons transform in place into a cancel-default confirmation pair.
 _Avoid_: Bottom ActionBar, confirmation popup, hidden shortcut hint
 
+**Web Surface**:
+The local browser interface launched via `penna web` over `127.0.0.1` that provides multi-project, multi-session visual operation over the same `~/.penna/` state, **Model Nodes**, and **Permission Queue** as the terminal interface.
+_Avoid_: Remote web daemon, separate web agent core
+
+**Approval Bar**:
+The composer-anchored control strip on the **Web Surface** that renders every pending tool permission and user question from the same source as sidebar attention badges, keeping approvals reachable even when originating from a **Background Subagent** or collapsed card.
+_Avoid_: Inline-only approval button, hidden tool-card prompt
+
 ### Context and reuse
 
 **Settings Scope**:
