@@ -10,7 +10,7 @@
 
 ## 1. 安裝
 
-從原始碼安裝需要 **Python 3.11+**；預先建置的單檔執行檔不需 Python 環境。
+從原始碼安裝需要 **Python 3.11+**；預先建置的獨立執行檔不需 Python 環境。
 
 ### 一行安裝（預建執行檔，免安裝 Python）
 
@@ -55,7 +55,7 @@ pip install "penna[browser] @ git+https://github.com/YuMingCorn/penna.git" && pl
 | Linux x64 | `penna-linux-x64.tar.gz`（`penna`） |
 | macOS Apple Silicon | `penna-macos-arm64.tar.gz`（`penna`） |
 
-單檔執行檔不包含選配的 Playwright `Browser` 工具。
+獨立執行檔不包含選配的 Playwright `Browser` 工具。
 
 ---
 
@@ -127,7 +127,7 @@ penna -p "Inspect build logs" --output-format stream-json
 
 ### 常用旗標與子指令
 
-常用旗標：`--workdir`、`--mode`、`--base-url`、`--model`、`--effort`、`--api-key`、`--output-format`、`--output-schema`、`--continue`、`--resume <id>`、`--tui`、`--no-tui`、`--trust`、`--allow-memory-write`、`--trace`、`--version`。
+常用旗標：`--workdir`、`--ssh`、`--mode`、`--base-url`、`--model`、`--effort`、`--api-key`、`--output-format`、`--output-schema`、`--continue`、`--resume <id>`、`--tui`、`--no-tui`、`--trust`、`--allow-memory-write`、`--trace`、`--version`。
 
 | 子指令 | 用途 |
 |---|---|
@@ -176,3 +176,15 @@ penna trace replay ~/.penna/projects/<workdir>/traces/<run-id> --strict
 penna trace export ~/.penna/projects/<workdir>/traces/<run-id> -o out.jsonl --format sft
 penna trace export ~/.penna/projects/<workdir>/traces/<run-id> -o out.ndjson --format atif
 ```
+
+---
+
+## 6. 延伸閱讀
+
+完整指令參考與進階設定請見 `docs/guides/`：
+
+- [指令、快捷鍵與工具](guides/commands-and-tools.md)
+- [Lifecycle Hooks 與 OS 沙盒](guides/hooks-and-sandbox.md)
+- [Skills 與 Plugin Packs](guides/skills-and-plugins.md)
+- [記憶、子代理與 Worktrees](guides/memory-and-subagents.md)
+- [編輯器 ACP 整合](guides/editor-acp.md)

@@ -78,19 +78,29 @@ uv run python benchmarks/run_bench.py \
 
 ## 打包與發布
 
+Penna 採用 SemVer `0.x` 版號規則：次版本號（minor）包含新功能或相容性變更，修訂版本號（patch）包含錯誤修正。
+
 建置跨平台純 Python wheel 與原始碼套件：
 
 ```bash
 uv build --out-dir dist
 ```
 
-使用 PyInstaller 建置並冒煙測試 Windows 獨立安裝組件（`dist/release/`）：
+發布流程：
+
+1. 更新 `src/penna/__init__.py` 的 `__version__`。
+2. 在 `CHANGELOG.md` 補上本次發布紀錄。
+3. 建立附註標籤（annotated tag）並推送（例如 `git tag -a v0.10.0 -m "v0.10.0"` 後執行 `git push origin v0.10.0`）。
+
+推送版本 tag（例如 `v0.10.0`）會觸發 `.github/workflows/release.yml`，由 `packaging/penna.spec` 建置 wheel、sdist 與 Windows、Linux、macOS 獨立執行檔套件（`onedir` 壓縮檔與 `SHA256SUMS.txt`）並發布至 [GitHub Releases](https://github.com/YuMingCorn/penna/releases)。
+
+舊版僅供本機 Windows 使用的打包腳本（與 `.github/workflows/release.yml` 分離）：
 
 ```bash
 uv run --python 3.12 --no-project --with pyinstaller --with . python packaging/build_exe.py
 ```
 
-推送版本 tag（例如 `v0.8.0`）即自動觸發 `.github/workflows/release.yml`，建置 wheel、sdist 與 Windows / Linux / macOS 單檔執行檔並自動發布至 [GitHub Releases](https://github.com/YuMingCorn/penna/releases)。
+`packaging/build_exe.py` 僅用於在本機 Windows 建置與冒煙測試 `dist/release/` 套件，自動化發布流程不會呼叫它。
 
 ---
 

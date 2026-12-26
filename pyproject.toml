@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "penna"
 dynamic = ["version"]
-description = "仿 Claude Code 的本地 coding agent（OpenAI 相容模型，例如 vLLM、Ollama 或 llama.cpp 上的 Qwen）"
+description = "Local terminal coding and data-analysis agent for OpenAI-compatible servers and native Anthropic, Gemini, and OpenAI Codex APIs."
 readme = "README.md"
 license = "MIT"
 authors = [{ name = "penna Contributors" }]

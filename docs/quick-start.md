@@ -10,7 +10,7 @@ This guide covers installing **penna**, connecting your first model endpoint, an
 
 ## 1. Install
 
-penna requires **Python 3.11+** when installed from source. Prebuilt single-file executables require no Python runtime.
+penna requires **Python 3.11+** when installed from source. Prebuilt standalone executables require no Python runtime.
 
 ### One-line install (prebuilt executable, no Python required)
 
@@ -127,7 +127,7 @@ Single-shot mode denies interactive prompts and exits `0` on `end_turn` or `1` o
 
 ### CLI flags & subcommands
 
-Common flags: `--workdir`, `--mode`, `--base-url`, `--model`, `--effort`, `--api-key`, `--output-format`, `--output-schema`, `--continue`, `--resume <id>`, `--tui`, `--no-tui`, `--trust`, `--allow-memory-write`, `--trace`, `--version`.
+Common flags: `--workdir`, `--ssh`, `--mode`, `--base-url`, `--model`, `--effort`, `--api-key`, `--output-format`, `--output-schema`, `--continue`, `--resume <id>`, `--tui`, `--no-tui`, `--trust`, `--allow-memory-write`, `--trace`, `--version`.
 
 | Subcommand | Purpose |
 |---|---|
@@ -176,3 +176,15 @@ penna trace replay ~/.penna/projects/<workdir>/traces/<run-id> --strict
 penna trace export ~/.penna/projects/<workdir>/traces/<run-id> -o out.jsonl --format sft
 penna trace export ~/.penna/projects/<workdir>/traces/<run-id> -o out.ndjson --format atif
 ```
+
+---
+
+## 6. Next steps
+
+Read the feature guides under `docs/guides/` for full reference and setup details:
+
+- [Commands, shortcuts, and tools](guides/commands-and-tools.md)
+- [Hooks and OS sandboxing](guides/hooks-and-sandbox.md)
+- [Skills and plugin packs](guides/skills-and-plugins.md)
+- [Memory, subagents, and worktrees](guides/memory-and-subagents.md)
+- [Editor integration with ACP](guides/editor-acp.md)

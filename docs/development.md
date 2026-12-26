@@ -78,19 +78,29 @@ uv run python benchmarks/run_bench.py \
 
 ## Packaging & releases
 
+Penna uses SemVer `0.x` versioning: minor versions introduce features or breaking changes, and patch versions ship fixes.
+
 Build a pure-Python wheel and source distribution:
 
 ```bash
 uv build --out-dir dist
 ```
 
-Build and smoke-test the Windows standalone installer bundle (`dist/release/`) with PyInstaller:
+Release workflow:
+
+1. Update `__version__` in `src/penna/__init__.py`.
+2. Add the release entry to `CHANGELOG.md`.
+3. Create an annotated tag and push it (for example, `git tag -a v0.10.0 -m "v0.10.0"` and `git push origin v0.10.0`).
+
+Pushing a version tag (for example, `v0.10.0`) triggers `.github/workflows/release.yml`, which builds the wheel, sdist, and Windows, Linux, and macOS standalone bundles (`onedir` archives plus `SHA256SUMS.txt`) from `packaging/penna.spec` and publishes them to [GitHub Releases](https://github.com/YuMingCorn/penna/releases).
+
+Legacy local Windows-only bundler (separate from `.github/workflows/release.yml`):
 
 ```bash
 uv run --python 3.12 --no-project --with pyinstaller --with . python packaging/build_exe.py
 ```
 
-Pushing a version tag (e.g., `v0.8.0`) triggers `.github/workflows/release.yml`, which builds the wheel, sdist, and Windows / Linux / macOS single-file executables from `packaging/penna.spec` and publishes them to [GitHub Releases](https://github.com/YuMingCorn/penna/releases).
+`packaging/build_exe.py` builds and smoke-tests a local Windows bundle under `dist/release/` only and is not used by the automated release workflow.
 
 ---
 
