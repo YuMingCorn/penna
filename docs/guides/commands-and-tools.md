@@ -17,6 +17,7 @@ Type `/help` inside an interactive session to print the command list. Typing `/`
 | `/resume` | None | None | Opens a picker to resume a saved session in the current workspace. |
 | `/sessions` | `/ls-sessions` | None | Lists saved sessions for the current workspace. |
 | `/session` | None | None | Prints the current session WAL file path. |
+| `/attach` | None | `<path> [prompt]` | Attaches an image or file to the next user message. Drag-and-drop and `Ctrl+V` or `Alt+V` clipboard paste work in the fullscreen composer. |
 | `/copy` | None | None | Copies the last assistant reply or the last fenced code block to the clipboard. |
 | `/pager` | None | None | Opens the fullscreen pager for the most recently spilled long tool output file. |
 | `/select` | None | None | Toggles native terminal mouse selection mode (same as `F2`). |
@@ -33,7 +34,6 @@ Type `/help` inside an interactive session to print the command list. Typing `/`
 | `/model` | None | None | Displays or switches the active model node and opens the **Models** settings tab. |
 | `/effort` | None | None | Shows or switches reasoning effort when the active provider supports it. |
 | `/language` | None | None | Shows or switches the assistant reply language. |
-| `/theme` | None | None | Lists or switches the TUI color theme. |
 | `/settings` | `/config` | None | Opens the interactive **Settings** panel (`Config`, `Models`, and `Constants` across `user` and `project` scopes). |
 | `/usage` | `/tokens`, `/cost` | None | Opens the **Usage** tab in **Settings** showing token usage and context occupancy. |
 | `/status` | None | None | Opens the **Status** tab in **Settings** showing active model, mode, and runtime state. |

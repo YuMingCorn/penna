@@ -6,9 +6,41 @@ import type {
   PermissionMode,
   SubagentRow,
   UsageInfo,
+  WebAttachment,
   WebMessage,
   WebToolCall,
 } from "../types";
+
+export interface PendingAttachment {
+  localId: string;
+  kind: "image" | "file";
+  name: string;
+  mediaType: string;
+  byteSize: number;
+  width?: number;
+  height?: number;
+  url?: string;
+  previewUrl?: string;
+  attachmentId?: string;
+  workspacePath?: string;
+  uploading?: boolean;
+  error?: string;
+}
+
+export function toOptimisticWebAttachment(item: PendingAttachment): WebAttachment {
+  return {
+    id: item.attachmentId ?? item.localId,
+    kind: item.kind,
+    name: item.name,
+    mediaType: item.mediaType,
+    byteSize: item.byteSize,
+    width: item.width,
+    height: item.height,
+    url: item.url ?? item.previewUrl,
+    path: item.workspacePath,
+    workspacePath: item.workspacePath,
+  };
+}
 
 export interface SessionLedgerEntry {
   projectId: string;
@@ -157,6 +189,16 @@ export const draftStore = {
     return merged;
   },
 };
+
+export function giveBackAttachments(
+  current: PendingAttachment[],
+  failed: PendingAttachment[]
+): PendingAttachment[] {
+  if (failed.length === 0) return current;
+  const existingIds = new Set(current.map((a) => a.localId));
+  const restored = failed.filter((a) => !existingIds.has(a.localId));
+  return [...restored, ...current];
+}
 
 export interface ApprovalState {
   approvals: PendingApproval[];

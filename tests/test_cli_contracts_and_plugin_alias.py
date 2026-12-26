@@ -276,7 +276,7 @@ def test_early_startup_frame_restores_alt_screen_on_flush_interrupt(monkeypatch:
     monkeypatch.setattr(launch_mod, "_stdout_supports_vt", lambda: True)
     monkeypatch.setattr(launch_mod.os, "get_terminal_size", lambda _fd=1: os.terminal_size((80, 24)))
     with pytest.raises(KeyboardInterrupt):
-        launch_mod._emit_early_startup_frame("nebula")
+        launch_mod._emit_early_startup_frame()
     combined = "".join(written)
     assert "\x1b[?1049h" in combined
     assert "\x1b[?1049l" in combined
@@ -644,7 +644,7 @@ def test_launch_defers_sigint_during_asyncio_import_and_restores_handler(
     monkeypatch.setattr(launch, "wants_fullscreen", lambda _args: True)
     monkeypatch.setattr(launch, "_fast_is_trusted", lambda _wd: True)
     monkeypatch.setattr(launch, "_dotenv_may_set_agent_tui", lambda _wd, _r: False)
-    monkeypatch.setattr(launch, "_emit_early_startup_frame", lambda _theme: True)
+    monkeypatch.setattr(launch, "_emit_early_startup_frame", lambda: True)
     monkeypatch.setattr(launch, "_leave_early_startup_frame", lambda: left_frame.append(True))
     monkeypatch.setattr(launch, "setup_windows_console", lambda: None)
     monkeypatch.setattr(launch, "restore_windows_console", lambda: None)

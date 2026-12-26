@@ -22,6 +22,7 @@ from penna.cli.screen.controls import (
     CANCEL_ESCALATE_S,
     SECOND_PRESS_S,
 )
+from penna.cli.screen.overlays import read_clipboard_for_composer
 from penna.cli.tui_state import Focus
 
 if TYPE_CHECKING:
@@ -149,9 +150,35 @@ def bind_composer_keys(screen: FullScreen, kb: KeyBindings, filters: dict[str, A
     @kb.add(Keys.BracketedPaste, filter=composing)
     def _paste(event):
         text = event.data.replace("\r\n", "\n").replace("\r", "\n")
+        if screen.try_attach_dropped_paths(text):
+            return
         buf = screen.input_area.buffer
         delete_selection(buf)
         buf.insert_text(screen._collapse_paste(text))
+
+    def _paste_from_clipboard(*, explicit_alt_v: bool) -> None:
+        result = read_clipboard_for_composer()
+        if result.attachments:
+            screen.attach_items(result.attachments)
+        elif result.text:
+            buf = screen.input_area.buffer
+            delete_selection(buf)
+            buf.insert_text(screen._collapse_paste(result.text))
+        elif result.error:
+            msg = f"[剪貼簿] {result.error}"
+            screen.write(msg + "\n")
+            screen.notice = msg
+        elif explicit_alt_v:
+            screen.notice = "剪貼簿中沒有可貼上的圖片或檔案"
+        screen.app.invalidate()
+
+    @kb.add(Keys.ControlV, filter=composing)
+    def _ctrl_v_paste(event: KeyPressEvent) -> None:
+        _paste_from_clipboard(explicit_alt_v=False)
+
+    @kb.add("escape", "v", filter=composing)
+    def _alt_v_paste(event: KeyPressEvent) -> None:
+        _paste_from_clipboard(explicit_alt_v=True)
 
     @kb.add(Keys.BracketedPaste, filter=asking & ~picking & formless)
     def _paste_answer(event):
@@ -218,6 +245,11 @@ def bind_composer_keys(screen: FullScreen, kb: KeyBindings, filters: dict[str, A
             buf.cancel_completion()
         elif screen._request_running:
             interrupt()
+        elif screen._has_attachments_only():
+            removed = screen.clear_attachments()
+            screen._armed = None
+            screen._last_esc = 0.0
+            screen.notice = f"已清除 {removed} 個附件"
         elif buf.text:
             buf.reset()
             screen._armed = None

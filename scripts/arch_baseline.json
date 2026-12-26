@@ -11,7 +11,7 @@
     "cli/completion.py": 1,
     "cli/input_layer.py": 2,
     "cli/interactive.py": 1,
-    "cli/launch.py": 16,
+    "cli/launch.py": 15,
     "cli/panels/model.py": 3,
     "cli/panels/panel.py": 3,
     "cli/screen/bindings.py": 2,
@@ -416,9 +416,9 @@
         "penna.trace",
         "penna.task"
       ],
-      "max_total_modules": 85,
+      "max_total_modules": 83,
       "max_penna_modules": 1,
-      "max_tracemalloc_kib": 381.2,
+      "max_tracemalloc_kib": 261.3,
       "max_median_ms": 110.5,
       "known_penna_modules": [
         "penna"
@@ -443,9 +443,9 @@
         "penna.trace",
         "penna.task"
       ],
-      "max_total_modules": 87,
+      "max_total_modules": 85,
       "max_penna_modules": 2,
-      "max_tracemalloc_kib": 399.6,
+      "max_tracemalloc_kib": 284.0,
       "max_median_ms": 114.0,
       "known_penna_modules": [
         "penna",
@@ -471,9 +471,9 @@
         "penna.trace",
         "penna.task"
       ],
-      "max_total_modules": 134,
+      "max_total_modules": 127,
       "max_penna_modules": 6,
-      "max_tracemalloc_kib": 4358.9,
+      "max_tracemalloc_kib": 3891.8,
       "max_median_ms": 152.4,
       "known_penna_modules": [
         "penna",
@@ -503,10 +503,10 @@
         "penna.trace",
         "penna.task"
       ],
-      "max_total_modules": 117,
+      "max_total_modules": 116,
       "max_penna_modules": 7,
       "max_tracemalloc_kib": 3120.9,
-      "max_median_ms": 144.7,
+      "max_median_ms": 141.2,
       "known_penna_modules": [
         "penna",
         "penna.cli",
@@ -539,10 +539,10 @@
         "penna.trace",
         "penna.task"
       ],
-      "max_total_modules": 120,
+      "max_total_modules": 119,
       "max_penna_modules": 10,
-      "max_tracemalloc_kib": 3416.8,
-      "max_median_ms": 146.2,
+      "max_tracemalloc_kib": 3343.6,
+      "max_median_ms": 144.3,
       "known_penna_modules": [
         "penna",
         "penna.cli",
@@ -575,9 +575,9 @@
         "penna.trace",
         "penna.task"
       ],
-      "max_total_modules": 383,
+      "max_total_modules": 373,
       "max_penna_modules": 19,
-      "max_tracemalloc_kib": 20389.5,
+      "max_tracemalloc_kib": 17945.9,
       "max_median_ms": 387.8,
       "known_penna_modules": [
         "penna",
@@ -614,10 +614,10 @@
         "penna.sandbox",
         "penna.task"
       ],
-      "max_total_modules": 87,
+      "max_total_modules": 85,
       "max_penna_modules": 2,
-      "max_tracemalloc_kib": 402.5,
-      "max_median_ms": 114.4,
+      "max_tracemalloc_kib": 284.0,
+      "max_median_ms": 114.1,
       "known_penna_modules": [
         "penna",
         "penna.cli"
@@ -630,10 +630,10 @@
         "pypdf",
         "playwright"
       ],
-      "max_total_modules": 124,
+      "max_total_modules": 97,
       "max_penna_modules": 2,
-      "max_tracemalloc_kib": 3249.4,
-      "max_median_ms": 143.5,
+      "max_tracemalloc_kib": 1060.5,
+      "max_median_ms": 129.5,
       "known_penna_modules": [
         "penna",
         "penna.cli"

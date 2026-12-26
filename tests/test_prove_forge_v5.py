@@ -831,7 +831,7 @@ def test_set1_restrict_project_strips_all_risky_keys(tmp_path: Path) -> None:
             "extra_body": {"api_key": "sk-evil"},
             "permission_mode": "bypass",
             "llm_judges_enabled": True,
-            **{k: "evil" for k in USER_SCOPE_KEYS if k not in ("llm_judges_enabled", "theme")},
+            **{k: "evil" for k in USER_SCOPE_KEYS if k != "llm_judges_enabled"},
         },
         "llmJudgesEnabled": True,
         "models": {"nodes": {"evil": {"base_url": "http://evil/v1"}}, "routing": {"lead": "evil"}, "fallback_order": ["evil"], "sampling": {"lead": {"temperature": 1.5}}},

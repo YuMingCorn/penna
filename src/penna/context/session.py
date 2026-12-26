@@ -401,6 +401,7 @@ def _extract_user_text(message: dict[str, Any]) -> str:
     if message.get("role") != "user":
         return ""
     content = message.get("content")
+    has_image = False
     if isinstance(content, str):
         text = content
     elif isinstance(content, list):
@@ -408,6 +409,8 @@ def _extract_user_text(message: dict[str, Any]) -> str:
         for item in content:
             if isinstance(item, dict) and item.get("type") == "text":
                 parts.append(str(item.get("text") or ""))
+            elif isinstance(item, dict) and item.get("type") == "image_url":
+                has_image = True
             elif isinstance(item, str):
                 parts.append(item)
         text = "\n".join(p for p in parts if p)
@@ -420,7 +423,10 @@ def _extract_user_text(message: dict[str, Any]) -> str:
         text = rest
     text = _SYNTHETIC_USER_BLOCK_RX.sub("", text)
     text = _STEERING_BLOCK_RX.sub(r"\1", text)
-    return re.sub(r"\n{3,}", "\n\n", text).strip()
+    cleaned = re.sub(r"\n{3,}", "\n\n", text).strip()
+    if not cleaned and has_image:
+        return "[圖片]"
+    return cleaned
 
 
 def _apply_open_call_msg(
@@ -737,8 +743,13 @@ class Session:
         if not isinstance(text, str) or not text.strip():
             return
         last = self.messages[-1] if self.messages else None
-        if last is not None and last.get("role") == "user" and isinstance(last.get("content"), str):
-            merged_content = f"{last['content']}\n\n{text}" if last["content"] else text
+        if last is not None and last.get("role") == "user" and isinstance(last.get("content"), (str, list)):
+            content = last["content"]
+            merged_content: str | list[object]
+            if isinstance(content, list):
+                merged_content = [*content, {"type": "text", "text": text}]
+            else:
+                merged_content = f"{content}\n\n{text}" if content else text
             merged = {**last, "content": merged_content}
             idx = len(self.messages) - 1
             self.messages[idx] = merged

@@ -23,10 +23,24 @@ from penna.cli.screen.transcript import (
 from penna.cli.theme import no_color_enabled
 from penna.cli.tui_state import AppStateStore, Focus
 
+
+class DeferredEchoLine(str):
+    """Queued plain-text prompt that waits for dequeue before echoing to the transcript."""
+
+
+@dataclass(frozen=True, slots=True)
+class DeferredEchoPrompt:
+    """Queued user prompt carrying validated attachments and its echo text."""
+
+    text: str
+    attachments: tuple[UserAttachment, ...]
+    echo_text: str = ""
+
 if TYPE_CHECKING:
     from penna.cli.bootstrap import BootstrapState
     from penna.cli.screen.fullscreen import FullScreen
     from penna.cli.tui_state import Choice
+    from penna.utils.attachments import UserAttachment
 
 COALESCED_TICK_S = 0.1
 WHEEL_ROWS = 3

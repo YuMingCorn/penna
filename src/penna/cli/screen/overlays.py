@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 from prompt_toolkit.output.color_depth import ColorDepth
@@ -21,15 +22,24 @@ from penna.cli.theme import current_theme
 from penna.cli.tui_state import Focus
 from penna.config.defaults import int_constant
 from penna.config.primitives import env_present, env_raw, mask_command_secrets
+from penna.utils.humanize import fmt_bytes
 
 if TYPE_CHECKING:
+    from typing import Protocol
+
     from prompt_toolkit.buffer import Buffer
     from prompt_toolkit.completion import Completion
     from rich.console import Console
     from rich.text import Text
 
+    from penna.cli.clipboard import ClipboardReadResult
     from penna.cli.screen.controls import Question
     from penna.cli.tui_state import Activity
+    from penna.utils.attachments import UserAttachment
+
+    class _ClipboardApi(Protocol):
+        def copy_text(self, text: str, *, stream: object = None) -> tuple[bool, str]: ...
+        def read_clipboard_content(self, *, platform: str | None = None) -> ClipboardReadResult: ...
 
 
 def rich_fragments(console: Console, text: Text) -> Fragments:
@@ -147,6 +157,73 @@ def collapse_known_pastes(text: str, pastes: dict[str, str]) -> str:
         if body in text:
             text = text.replace(body, mark)
     return text
+
+
+def format_attachment_marker(attachment: UserAttachment, index: int) -> str:
+    """Format a compact Traditional Chinese composer chip marker for an image or file attachment."""
+    meta = attachment.to_meta()
+    name = str(meta.get("name") or "attachment")
+    if meta.get("type") == "image":
+        width = meta.get("width")
+        height = meta.get("height")
+        if isinstance(width, int) and isinstance(height, int) and width > 0 and height > 0:
+            return f"[圖片 #{index}: {name} {width}x{height}]"
+        return f"[圖片 #{index}: {name}]"
+    raw_size = meta.get("byte_size")
+    size = raw_size if isinstance(raw_size, int) else 0
+    return f"[檔案 #{index}: {name} {fmt_bytes(size)}]"
+
+
+def extract_attachments_from_text(
+    text: str,
+    attachments: Mapping[str, UserAttachment],
+) -> tuple[str, tuple[UserAttachment, ...]]:
+    """Extract known attachment markers in order of appearance and return (clean_text, attachments)."""
+    if not attachments or not text:
+        return text, ()
+    hits: list[tuple[int, str]] = []
+    for marker in attachments:
+        pos = text.find(marker)
+        if pos >= 0:
+            hits.append((pos, marker))
+    if not hits:
+        return text, ()
+    hits.sort(key=lambda item: (item[0], -len(item[1])))
+    collected: list[UserAttachment] = []
+    spans: list[tuple[int, int]] = []
+    for _pos, marker in hits:
+        collected.append(attachments[marker])
+        start = 0
+        while True:
+            idx = text.find(marker, start)
+            if idx < 0:
+                break
+            spans.append((idx, idx + len(marker)))
+            start = idx + len(marker)
+    spans.sort()
+    merged: list[tuple[int, int]] = []
+    for s, e in spans:
+        if merged and s < merged[-1][1]:
+            continue
+        merged.append((s, e))
+    parts: list[str] = []
+    cursor = 0
+    for s, e in merged:
+        before = text[cursor:s]
+        if before.endswith(" ") and e < len(text) and text[e] == " ":
+            before = before[:-1]
+        parts.append(before)
+        cursor = e
+    parts.append(text[cursor:])
+    clean = "".join(parts).strip()
+    return clean, tuple(collected)
+
+
+def strip_stale_attachments(text: str, attachments: dict[str, UserAttachment]) -> None:
+    """Remove attachment entries whose marker text is no longer present in the composer buffer."""
+    stale = [marker for marker in attachments if marker not in text]
+    for marker in stale:
+        del attachments[marker]
 
 
 def shortcut_fragments(width: int, shortcuts: tuple[tuple[str, str], ...]) -> Fragments:
@@ -341,13 +418,22 @@ def status_prefix(mouse_enabled: bool) -> tuple[Fragments, int]:
     return prefix, prefix_cells
 
 
+def _clipboard_module() -> _ClipboardApi:
+    import penna.cli.clipboard as clipboard_mod
+
+    return clipboard_mod
+
+
+def read_clipboard_for_composer() -> ClipboardReadResult:
+    """Read attachments or text from the host clipboard on demand without eager startup imports."""
+    return _clipboard_module().read_clipboard_content()
+
+
 def copy_response_with_notice(text: str | None, output: object) -> tuple[bool, str]:
     """Copy the last assistant response to clipboard and return (ok, user-facing notice)."""
-    from penna.cli.clipboard import copy_text
-
     if not text:
         return False, "目前對話還沒有可複製的助理回覆"
-    ok, info = copy_text(text, stream=output)
+    ok, info = _clipboard_module().copy_text(text, stream=output)
     if ok:
         return True, f"已複製最後一則助理回覆（{len(text):,} 字，{info}）"
     return False, f"複製失敗：{info}"

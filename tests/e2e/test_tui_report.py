@@ -3,7 +3,7 @@
 Each scenario runs the real penna against a scripted model server and checks what a user sees (screen cells and rows)
 and what the model server received. A scenario that finds a problem that exists today is `xfail(strict=True)`: it
 fails now, and when the problem is fixed pytest reports it, so the marker is removed. Scenarios that pass today are
-regression guards. Item numbers: 1 history counter, 2 /clear, 3 /theme, 4 copying text, 5 colors of tool calls and
+regression guards. Item numbers: 1 history counter, 2 /clear, 4 copying text, 5 colors of tool calls and
 Task markers, 6 compaction keeps the earlier summary, 7 a summary cut at the output limit.
 
 An xfail test has exactly one plain `assert`, the one that states the problem. Setup steps raise `TerminalTimeout` or
@@ -20,9 +20,7 @@ from pathlib import Path
 
 import pytest
 
-from penna.cli.theme import THEMES
-
-from ..terminal.keys import DOWN, ESC, UP
+from ..terminal.keys import UP
 from ..terminal.penna_app import prompt_text
 from .harness import RecordedRequest, Turn, message_text, say, use
 from .tui_support import (
@@ -30,16 +28,13 @@ from .tui_support import (
     ask,
     cell_fg,
     cell_style,
-    chrome_colors,
     compact,
     history_tally,
     locate,
     mouse_reporting_modes,
     open_tui,
-    rule_row,
     run_command,
     seed_history,
-    submit,
 )
 
 pytestmark = pytest.mark.terminal
@@ -123,78 +118,6 @@ def test_clear_leaves_no_old_transcript_card_or_scrollback_on_screen_or_in_the_e
             assert "Welcome to penna" in replay
             assert "Fresh start." in replay
             assert not [piece for piece in old_text if piece in replay], "the exit replay prints the cleared transcript"
-
-
-# ---- item 3: /theme ------------------------------------------------------------------------------------------------
-
-@dataclass
-class ThemeRun:
-    before: dict[str, str]
-    after: dict[str, str]
-    banner_before: str
-    banner_after: str
-    reply_color: str
-    screen: str
-
-
-@pytest.fixture(scope="module")
-def theme_run(tmp_path_factory) -> ThemeRun:
-    base = tmp_path_factory.mktemp("theme")
-    with TuiModelServer([]) as server:
-        # Force 24-bit color: POSIX Vt100_Output ignores COLORTERM and defaults to 256 colors.
-        with pytest.MonkeyPatch.context() as mp:
-            mp.setenv("PROMPT_TOOLKIT_COLOR_DEPTH", "DEPTH_24_BIT")
-            with open_tui(base / "work", server) as term:
-                before = chrome_colors(term)
-                banner = locate(term, "✻")
-                if banner is None:
-                    raise LookupError(f"no welcome banner on the screen\n{term.dump()}")
-                banner_before = cell_fg(term, *banner)
-                run_command(term, "/theme sunset", "已切換 TUI 主題為 sunset")
-                term.wait_stable(0.5)
-                banner = locate(term, "✻")
-                reply = locate(term, "已切換 TUI 主題為 sunset")
-                if banner is None or reply is None:
-                    raise LookupError(f"banner {banner} or confirmation line {reply} not on the screen\n{term.dump()}")
-                return ThemeRun(before, chrome_colors(term), banner_before, cell_fg(term, *banner), cell_fg(term, *reply),
-                                term.dump())
-
-
-def test_theme_command_recolors_the_rule_prompt_status_bar_and_new_output_at_once(theme_run):
-    nebula, sunset = THEMES["nebula"], THEMES["sunset"]
-    assert theme_run.before == {"rule": hex_of(nebula.rule), "prompt": hex_of(nebula.accent),
-                                "status": hex_of(nebula.highlight_fg)}, theme_run.screen
-    assert theme_run.after == {"rule": hex_of(sunset.rule), "prompt": hex_of(sunset.accent),
-                               "status": hex_of(sunset.highlight_fg)}, theme_run.screen
-    assert theme_run.reply_color == hex_of(sunset.accent)          # the confirmation line is drawn in the new theme
-    assert theme_run.banner_before == hex_of(nebula.highlight_fg)  # the welcome mark is read from the right cell
-
-
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="item 3 (judgment call: it asks for more than the chrome): text printed before /theme, such "
-                          "as the welcome banner, keeps the old theme's colors because it is stored as colored text")
-def test_theme_command_also_recolors_what_was_already_on_screen(theme_run):
-    assert theme_run.banner_after == hex_of(THEMES["sunset"].highlight_fg), (
-        f"banner border was {theme_run.banner_before!r}, is still {theme_run.banner_after!r} after /theme sunset")
-
-
-def test_theme_picker_previews_each_theme_while_moving_and_esc_puts_the_old_one_back(tmp_path):
-    with TuiModelServer([]) as server:
-        # Force 24-bit color: in 256-color mode both sunset.rule and forest.rule collapse to #303030.
-        with pytest.MonkeyPatch.context() as mp:
-            mp.setenv("PROMPT_TOOLKIT_COLOR_DEPTH", "DEPTH_24_BIT")
-            with open_tui(tmp_path / "work", server) as term:
-                start = chrome_colors(term)
-                submit(term, "/theme")
-                term.wait_for("選擇 TUI 主題", 10)
-                time.sleep(0.8)                                                # the choice list ignores keys for 0.5 s
-                for key, name in ((DOWN, "nebula"), (DOWN, "forest")):
-                    term.send(key)
-                    term.wait_until(lambda: cell_fg(term, rule_row(term), 3) == hex_of(THEMES[name].rule), 10,
-                                    f"the rule in the {name} color while the picker is on {name}")
-                term.send(ESC)
-                term.wait_until(lambda: prompt_text(term) == "", 10, "the prompt back after Esc")
-                assert chrome_colors(term) == start, term.dump()
 
 
 # ---- item 4: copying text from the transcript ----------------------------------------------------------------------
