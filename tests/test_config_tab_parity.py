@@ -44,8 +44,8 @@ EXPECTED_GROUPS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
     ("observability", "追蹤與觀測", "Execution Trace 錄製與每輪耗時統計", (
         "trace_enabled", "trace_dir", "show_turn_telemetry",
     )),
-    ("appearance", "外觀與動畫", "配色主題、思考區塊展開與轉輪動態效果", (
-        "theme", "thinking_display", "thinking_visual", "spinner_preset",
+    ("appearance", "外觀與動畫", "思考區塊展開與轉輪動態效果", (
+        "thinking_display", "thinking_visual", "spinner_preset",
         "spinner_custom_frames", "spinner_interval_ms", "spinner_ping_pong",
         "spinner_shimmer", "prefers_reduced_motion",
     )),
@@ -79,7 +79,7 @@ def _make_panel(rows: list[ConfigRow], constants: list[ConstantRow] | None = Non
     )
 
 
-def test_config_groups_and_restart_metadata_cover_all_39_visible_and_hidden_keys(tmp_path: Path) -> None:
+def test_config_groups_and_restart_metadata_cover_all_38_visible_and_hidden_keys(tmp_path: Path) -> None:
     assert [(g.id, g.title, g.description) for g in CONFIG_GROUPS] == [
         (gid, title, desc) for gid, title, desc, _ in EXPECTED_GROUPS
     ]
@@ -87,7 +87,7 @@ def test_config_groups_and_restart_metadata_cover_all_39_visible_and_hidden_keys
 
     app = make_app(tmp_path)
     rows = config_rows(app)
-    assert len(rows) == 39
+    assert len(rows) == 38
 
     expected_order = [k for _, _, _, keys in EXPECTED_GROUPS for k in keys]
     assert [r.key for r in rows] == expected_order
@@ -101,7 +101,6 @@ def test_config_groups_and_restart_metadata_cover_all_39_visible_and_hidden_keys
     by_key = {r.key: r for r in rows}
     assert by_key["auto_memory"].default_shown == "true"
     assert by_key["max_turns"].default_shown == "100"
-    assert by_key["theme"].default_shown == "(未設定)"
 
     for key in HIDDEN_CONFIG_UI_KEYS:
         spec = CONFIG_SPECS[key]
@@ -155,7 +154,7 @@ def test_config_live_filter_matches_key_group_and_description_and_handles_keys(t
     panel = _make_panel(config_rows(app), constants=constants)
 
     initial_text = text(panel.render(100, 20))
-    assert "共 39 項" in initial_text
+    assert "共 38 項" in initial_text
     assert "[篩選…]" in initial_text
     assert "按 / 篩選" not in initial_text
     assert "寫入範圍: user" in initial_text.splitlines()[1]
@@ -184,7 +183,7 @@ def test_config_live_filter_matches_key_group_and_description_and_handles_keys(t
     assert panel.config_filter == "執行沙盒"
     assert panel.cursor == 0
     locked_text = text(panel.render(100, 20))
-    assert "篩選：執行沙盒（顯示 5 / 39 項）" in locked_text
+    assert "篩選：執行沙盒（顯示 5 / 38 項）" in locked_text
     assert "[清除篩選]" in locked_text.splitlines()[1]
 
     # Match by section description
@@ -217,13 +216,13 @@ def test_config_live_filter_matches_key_group_and_description_and_handles_keys(t
 
     # Esc inside filter input clears filter and exits filter mode without closing panel
     _open_config_filter(panel)
-    panel.field.text = "theme"
+    panel.field.text = "spinner"
     press(panel, "escape")
     assert panel.config_filtering is False
     assert panel.editing is False
     assert panel.config_filter == ""
     assert panel.closed is False
-    assert len(panel.visible_config_rows()) == 39
+    assert len(panel.visible_config_rows()) == 38
 
     # Independent from Constants tab filter
     _open_config_filter(panel)

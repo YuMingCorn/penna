@@ -1,6 +1,6 @@
 # Commands, shortcuts, and tools
 
-This reference lists all 44 registered slash commands, interactive TUI shortcuts, and built-in, deferred, and optional tools in Penna.
+This reference lists all 43 registered slash commands, interactive TUI shortcuts, and built-in, deferred, and optional tools in Penna.
 
 ## Slash commands
 
@@ -33,7 +33,6 @@ Type `/help` inside an interactive session to print the command list. Typing `/`
 | `/model` | None | None | Displays or switches the active model node and opens the **Models** settings tab. |
 | `/effort` | None | None | Shows or switches reasoning effort when the active provider supports it. |
 | `/language` | None | None | Shows or switches the assistant reply language. |
-| `/theme` | None | None | Lists or switches the TUI color theme. |
 | `/settings` | `/config` | None | Opens the interactive **Settings** panel (`Config`, `Models`, and `Constants` across `user` and `project` scopes). |
 | `/usage` | `/tokens`, `/cost` | None | Opens the **Usage** tab in **Settings** showing token usage and context occupancy. |
 | `/status` | None | None | Opens the **Status** tab in **Settings** showing active model, mode, and runtime state. |
