@@ -99,7 +99,7 @@ uv build --out-dir dist
 
 1. 更新 `src/penna/__init__.py` 中的 `__version__`。
 2. 在 `CHANGELOG.md` 補上本次發布紀錄。
-3. 建立附註 Git 標籤並推送，例如先執行 `git tag -a v0.10.0 -m "v0.10.0"`，再執行 `git push origin v0.10.0`。
+3. 建立附註 Git 標籤並推送，例如先執行 `git tag -a v0.11.0 -m "v0.11.0"`，再執行 `git push origin v0.11.0`。
 
 推送版本標籤會觸發 `.github/workflows/release.yml`。該流程依 `packaging/penna.spec` 建置 wheel、原始碼套件與 Windows、Linux、macOS 獨立 `onedir` 壓縮檔及 `SHA256SUMS.txt`，並發布至 [GitHub Releases](https://github.com/YuMingCorn/penna/releases)。
 

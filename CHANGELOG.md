@@ -7,33 +7,39 @@ This project follows [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-26
+
 ### Added
 
+- Local Web Studio UI (`penna web`) over loopback Starlette and Uvicorn with a bundled React SPA (`src/penna/web/static/`), `OriginGuardMiddleware`, a backpressure WebSocket hub, `ApprovalBroker`, multi-project `SessionManager`, Open Folder, and Workspace Trust.
+- Multimodal user attachments (`UserAttachment`, `/attach`, drag-and-drop, clipboard image paste, and browser image preview) across the CLI, TUI, Web Studio, and Python SDK.
+- Claude Code Tier-1 tools (`NotebookEdit`, `EnterPlanMode`, `ExitPlanMode`, `EnterWorktree`, and `ExitWorktree`) with local and remote SSH parity.
 - Deferred `ReadSessionArchive` tool over the Session WAL for reading older archived turns on demand.
-- H1 through H6 audit checks in `scripts/harness_audit.py`, wired into `scripts/verify.py --tier precommit`.
+- Benchmark ecosystem updates including `MeteringProxy`, multi-trial `pass@k` and `pass^k` statistics, Harbor and Inspect bridges, a Google Colab benchmark runner notebook, ablation, subagent collaboration, tiered open-source tracks, Execution Trace v2 preservation, and one-time local model sampling config.
+- H1 through H8 audit checks in `scripts/harness_audit.py`, wired into `scripts/verify.py --tier precommit`.
 - Static AST verification of the embedded `WORKER_SOURCE` string in `scripts/guard.py`.
 - Hypothesis property tests and bounded stateful invariant proofs for v0.9 and v0.10 bug classes.
-- Benchmark ablation, subagent collaboration, tiered open-source tracks, Execution Trace v2 preservation, and one-time local model sampling config.
+- Bilingual English and Traditional Chinese documentation across `docs/` and `docs/guides/`, backed by `tests/test_docs_sync.py`.
 
 ### Changed
 
+- Unified the TUI and Web Studio on the Sunset dark palette and the Quill Transcript layout (`docs/DESIGN.md`), removing `/theme` and multi-theme switching.
 - Extracted `context/compact_clearing.py` and `context/rehydration.py` (Arch W4) and `cli/session_runner.py` (Arch W5).
-- Decomposed remaining functions with cyclomatic complexity above 40 in core and CLI modules.
-- Removed dead internal helpers and duplicate code across subpackages.
+- Decomposed remaining functions with cyclomatic complexity above 40 in core and CLI modules, removed dead internal helpers and duplicate code, and tightened `scripts/arch_baseline.json` ceilings.
 - Optimized streaming, SSE framing, WAL replay, compaction, trace diagnostics, batch trace writes, memory scans, worktree git spawns, and cold-start import chains.
 - Reduced long-session heap retention across trace buffers, transcript cards, subagents, and `/btw`.
-- Eliminated bare `Any` across the codebase and enforced Ruff `ANN401` and `quality.bare_any`.
-- Reduced `assert_in_src`, `silent_except_pass`, and `cast_usage` baselines to zero.
-- Synced public documentation with ADR 0007, ADR 0010 through 0012, `ReadSessionArchive`, and typing checks.
+- Eliminated bare `Any` across the codebase, enforced Ruff `ANN401` and `quality.bare_any`, and reduced `assert_in_src`, `silent_except_pass`, and `cast_usage` baselines to zero.
+- Hardened release and install workflows with macOS smoke tests and installer SHA-256 verification.
+- Aligned live dock `Esc`, left action strip, background subagents, and skill read policy across CLI, runtime, and permissions.
 
 ### Fixed
 
-- Flushed `pending_disk` before reloading Session WAL data from disk.
-- Isolated batch trace writer errors, aligned open-call keys, and restored `MODEL_TIERS` export.
-- Stopped modal redraw spin loops, fixed gap-free trace sequence numbers, and cached welcome `Segments`.
-- Resolved CI trace and WAL races and sharded CI jobs to stay under 5 minutes.
+- Used `asyncio.timeout` in the `WsClient` write loop on Python 3.11 and fixed the 390px narrow-viewport Web Studio layout.
+- Recorded the `MeteringProxy` ledger before flushing non-stream and 502 responses, fixed discovery-probe 404 accounting, fixed the AgentDojo `utility_under_attack` grading key, and passed `timeout_s` to `OpenAIModel` in `eval_memory_recall`.
+- Computed SHA-256 via `.NET` in `install.ps1`, restored Windows `CTRL_C_EVENT` on TUI launch, and deferred `SIGINT` during `import asyncio` in `src/penna/cli/launch.py`.
+- Flushed `pending_disk` before reloading Session WAL data from disk, isolated batch trace writer errors, aligned open-call keys, and restored `MODEL_TIERS` and lazy barrel exports.
+- Stopped modal redraw spin loops, fixed gap-free trace sequence numbers, cached welcome `Segments`, resolved CI trace and WAL races, enabled Git longpaths, and stabilized Windows and macOS CI suites.
 - Used quote-aware lexing in opaque permission checks and preserved non-interactive denial reasons.
-- Deferred `SIGINT` during `import asyncio` in `src/penna/cli/launch.py` to avoid the Windows Python 3.11 Ctrl+C import `TypeError`.
 
 ## [0.10.0] - 2026-12-23
 
@@ -137,7 +143,8 @@ This project follows [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.
 
 Initial tracked `0.3.0` release tag in git history. See `git show v0.3.0` for details.
 
-[Unreleased]: https://github.com/YuMingCorn/penna/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/YuMingCorn/penna/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/YuMingCorn/penna/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/YuMingCorn/penna/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/YuMingCorn/penna/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/YuMingCorn/penna/compare/v0.7.0...v0.8.0

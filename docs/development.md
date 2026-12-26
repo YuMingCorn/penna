@@ -99,7 +99,7 @@ Follow these steps to publish a release:
 
 1. Update `__version__` in `src/penna/__init__.py`.
 2. Add the release entry to `CHANGELOG.md`.
-3. Create an annotated Git tag and push it, for example `git tag -a v0.10.0 -m "v0.10.0"` followed by `git push origin v0.10.0`.
+3. Create an annotated Git tag and push it, for example `git tag -a v0.11.0 -m "v0.11.0"` followed by `git push origin v0.11.0`.
 
 Pushing a version tag triggers `.github/workflows/release.yml`. That workflow builds the wheel, source distribution, and Windows, Linux, and macOS standalone `onedir` archives plus `SHA256SUMS.txt` from `packaging/penna.spec`, then publishes them to [GitHub Releases](https://github.com/YuMingCorn/penna/releases).
 

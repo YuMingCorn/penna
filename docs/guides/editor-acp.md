@@ -32,7 +32,7 @@ Penna implements `ACP_PROTOCOL_VERSION = 1` in `src/penna/cli/acp.py`. In respon
 	"agentInfo": {
 		"name": "penna",
 		"title": "Penna",
-		"version": "0.10.0"
+		"version": "0.11.0"
 	},
 	"authMethods": []
 }
