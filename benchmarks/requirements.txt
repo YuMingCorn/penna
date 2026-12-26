@@ -1,5 +1,5 @@
 pytest>=8
-numpy>=1.26
+numpy>=2.4.6
 scipy>=1.11
 h5py>=3.10
 sympy>=1.12
