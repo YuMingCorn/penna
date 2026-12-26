@@ -1,5 +1,7 @@
 # Hooks and OS sandboxing
 
+[繁體中文](hooks-and-sandbox.zh-TW.md)
+
 This guide explains how to configure deterministic lifecycle hooks and OS-level process sandboxing with the loopback domain-allowlist proxy.
 
 ## Configure lifecycle hooks

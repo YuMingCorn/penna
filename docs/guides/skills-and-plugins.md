@@ -1,5 +1,7 @@
 # Skills and plugin packs
 
+[繁體中文](skills-and-plugins.zh-TW.md)
+
 This guide covers ranked skill discovery, `SKILL.md` frontmatter, plugin pack structure, marketplaces, and trust gating.
 
 ## Use ranked skills

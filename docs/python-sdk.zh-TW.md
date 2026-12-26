@@ -94,7 +94,8 @@ agent.reconfigure(mode="acceptEdits", max_turns=40)
 | `agent.use_project(project)` | 載入專案指令（`AGENTS.md`）、Skills 與分層記憶庫（`ProjectContext`）。 |
 | `agent.use_tasks(store, reminder_every=3)` | 啟用 Session 任務圖工具（`TaskCreate`、`TaskUpdate`、`TaskList`、`TaskGet`）。 |
 | `agent.enable_subagents(max_turns=50, defs=None)` | 啟用前景與背景子代理（`Agent` 工具）及內建或自訂 `AgentDefs`。 |
-| `agent.use_worktrees(manager)` | 啟用 git worktree 隔離（`WorktreeManager`）與 `MergeWorktree`。 |
+| `agent.use_worktrees(manager)` | 啟用 git worktree 隔離（`WorktreeManager`）與 `MergeWorktree`、`EnterWorktree`、`ExitWorktree`。 |
+| `attach_plan_mode(agent, ...)` | 註冊由模型發起的 `EnterPlanMode` 與 `ExitPlanMode` 工具（位於 `penna.runtime.agent.wiring`）。 |
 | `agent.use_browser(session=None)` | 掛載選配的 Playwright `Browser` 工具（需安裝 `penna[browser]`）。 |
 
 ---
@@ -124,6 +125,10 @@ async def can_use_tool(req) -> PermissionResult:
 非互動腳本若不提供 `can_use_tool`，建議使用 `RunConfig(mode="plan")` 或 `RunConfig(mode="dontAsk", deny_asks=True)`，確保未核准的寫入預設失敗關閉。
 
 ---
+
+## 多模態附件
+
+呼叫 `query(..., attachments=...)` 時，可傳入由 `penna.utils.attachments.load_file_attachment` 載入的 `UserAttachment` 清單，在單一使用者回合中附帶圖片或檔案。圖片會以 magic bytes 驗證並轉成多模態內容區塊；非圖片檔案會在 `MAX_INLINE_TEXT_CHARS` 上限內行內展開或保留磁碟安全參照。
 
 ## 結構化 JSON 輸出（`output_schema`）
 

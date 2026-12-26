@@ -76,12 +76,12 @@ tokens:
 
 不要用「modern, clean, sleek, studio」形容 Penna。Penna 的視覺世界錨定在以下單一具體參照點：
 
-> **「高解析度現代終端機（如 Ghostty / tmux / Helix）與精密活版印務帳冊（Letterpress Ledger）的交會處——像一支握在工程師手裡、筆尖精準落墨的鋼尖鵝毛筆。」**
+> **「高解析度現代終端機（如 Ghostty、tmux、Helix）與精密活版印務帳冊（Letterpress Ledger）的交會處，資訊密集且邊界清晰。」**
 
 這個參照點直接決定三件事：
-1. **介面模式為 `Operate + Read`**：Penna 是長時間連續作業的工程工作台（多專案對話、串流輸出、工具審批、虛擬化 Diff、Checkpoint Rewind、Background Subagent 監看）。它的美感來自**資訊精準度、銳利對齊、極低視覺噪訊與零延遲回應**，而不是行銷頁的戲劇化視覺效果。
-2. **紙墨與儀器的結構秩序**：用 **表面明度差（Surface Elevation）+ 1px 結構細線（`--rule`）+ 排版縮排與字重** 建立層次，而不是到處套圓角卡片、毛玻璃與大面積陰影。
-3. **品牌基因來自既有的 Penna 語彙**：延續 `assets/penna-icon.svg`（彩羽＋黃銅金筆尖）與 `src/penna/cli/quill.py`（半方塊像素鵝毛筆）、`src/penna/cli/banner.py`（`✻ Welcome to penna` + `kv_table` + `─` 細線），讓終端機與瀏覽器打開時屬於**同一個產品靈魂**。
+1. **介面模式為 `Operate + Read`。** Penna 是長時間連續作業的工程工作台（多專案對話、串流輸出、工具審批、虛擬化 Diff、Checkpoint Rewind、Background Subagent 監看）。版面重點在於資訊精準度、銳利對齊、低視覺噪訊與零延遲回應，而不是行銷頁面的視覺裝飾。
+2. **紙墨與儀器的結構秩序。** 用表面明度差（Surface Elevation）、`1px` 結構細線（`--rule`）與排版縮排建立層次，避免大面積陰影、毛玻璃與多層圓角卡片。
+3. **跨介面一致的品牌語彙。** 延續 `assets/penna-icon.svg`（彩羽與黃銅金筆尖）、`src/penna/cli/quill.py`（半方塊像素羽筆）與 `src/penna/cli/banner.py`（`✻ Welcome to penna`、`kv_table` 與 `─` 細線），讓終端機與瀏覽器呈現一致的視覺結構。
 
 ---
 
@@ -101,17 +101,17 @@ tokens:
 
 ---
 
-## 3. Penna 的唯一「簽名時刻（Signature Moment）」
+## 3. 羽片漸層（`vane_stops`）的嚴格使用位置
 
-95% 的工作台介面保持極度克制的中性墨色／冷灰紙色。Penna 獨有的 **羽片虹彩漸層（`vane_stops`）** 嚴格保留給**三個高語意位置**，絕不濫用於一般按鈕或卡片背景：
+95% 的工作台介面保持克制的中性深褐底色。Penna 的 **羽片虹彩漸層（`vane_stops`）** 只允許出現在三個高語意位置，不得套用於一般按鈕或卡片背景：
 
-1. **品牌標記**：側欄／頂欄的 `penna` 羽筆圖示（`assets/penna-icon.svg` 或 `quill.py` 半方塊像素陣列）與逐字上色 `penna` 字標（`brand_colors`）。
-2. **「正在書寫」的羽軸進度線（Writing Rachis Line）**：當目前 Session 處於 `running` 串流狀態時，Composer 上緣的 `1px` 邊框化為 `2px` 流動的 `vane_stops` 虹彩光帶——使用者餘光一掃就知道 Penna 正在書寫。
-3. **Echo Bar（使用者提示側線）**：延續 TUI 的 `echo_bar` 語意，以 `2px` 垂直實線錨定使用者發出的每一輪指令。
+1. **品牌標記。** 側欄與頂欄的 `penna` 羽筆圖示（`assets/penna-icon.svg` 或 `quill.py` 半方塊像素陣列）與逐字上色 `penna` 字標（`brand_colors`）。
+2. **串流中的羽軸進度線（Writing Rachis Line）。** 當目前 Session 處於 `running` 串流狀態時，Composer 上緣的 `1px` 邊框改為 `2px` 流動的 `vane_stops` 漸層線，直接反映執行狀態。
+3. **Echo Bar（使用者提示側線）。** 延續 TUI 的 `echo_bar` 語意，以 `2px` 垂直實線錨定使用者發出的每一輪指令。
 
 ---
 
-## 4. TUI ↔ Web 單一 Sunset 配色契約（Single Palette SSOT）
+## 4. TUI 與 Web 單一 Sunset 配色契約（Single Palette SSOT）
 
 `src/penna/cli/theme.py` 中的 `SUNSET` 常數為所有視覺語意的**權威來源（Single Source of Truth）**。Penna 不提供多主題切換或淺色模式，TUI 與 Web UI 一律共用同一套 **Sunset 暗色畫布**：
 
@@ -134,12 +134,12 @@ tokens:
 | `thinking_star` | `--penna-thinking` | `✻` 思考標記與 reasoning 折疊條 |
 | `vane_stops` | `--penna-vane-gradient` | 僅用於品牌羽筆與串流中 `2px` 羽軸進度線 |
 | `status_running/success/warn/error` | `--penna-status-*` | 任務狀態、工具回傳退出碼、錯誤提示 |
-| `diff_add` / `diff_del` | `--penna-diff-add` / `--penna-diff-del` | 統一 Diff 增刪列文字與極淡背景（8–12% alpha） |
-| `mode_plan` / `mode_auto` / `mode_accept_edits` | `--penna-mode-*` | 權限模式標籤（Plan=紫、Auto=琥珀、Accept Edits=綠） |
-| `context_colors` (7 stops) | `--penna-ctx-0` .. `--penna-ctx-6` | Context Window 組成段條（系統／記憶／工具／歷史／空餘） |
+| `diff_add` / `diff_del` | `--penna-diff-add` / `--penna-diff-del` | 統一 Diff 增刪列文字與極淡背景（8% 至 12% alpha） |
+| `mode_plan` / `mode_auto` / `mode_accept_edits` | `--penna-mode-*` | 權限模式標籤（Plan 為紫、Auto 為琥珀、Accept Edits 為綠） |
+| `context_colors` (7 stops) | `--penna-ctx-0` 至 `--penna-ctx-6` | Context Window 組成段條（系統、記憶、工具、歷史、空餘） |
 
 ### 4.3 單一色票邊界與 Web 版面
-- **Web 版面定案為 `Quill Transcript`**：以居中的閱讀軌（`72–78ch` 正文寬度、程式碼與 Diff 展開至全欄）呈現 Inline Turn Flow，左側可折疊專案／會話欄、Composer 正上方固定 Approval Bar，串流中啟用 `2px` 羽軸進度線。
+- **Web 版面定案為 `Quill Transcript`。** 以居中的閱讀軌（`72ch` 至 `78ch` 正文寬度，程式碼與 Diff 展開至全欄）呈現 Inline Turn Flow，左側為可折疊專案與會話欄，Composer 正上方固定 Approval Bar，串流中啟用 `2px` 羽軸進度線。
 - `web/src/styles/tokens.css` 集中定義 Sunset 暗色色票與變數；`web/src/styles/app.css`（及元件樣式）不得散落硬編碼 hex 色碼。
 - 設定與 CLI 不再提供 `/theme`、`PENNA_THEME` 或主題切換；舊版 `~/.penna/settings.json` 中遺留的 `config.theme` 欄位在載入時會靜默忽略。
 
@@ -148,34 +148,34 @@ tokens:
 ## 5. 關鍵介面元件的終端工藝契約
 
 1. **Inline Turn Flow（對話流）**
-   - 使用者提問以 `❯` 符號＋左側 `2px` `--penna-echo-bar` 呈現，不用右對齊彩色聊天泡泡。
-   - Assistant 回覆以 `✻ penna`（或模型節點名）標頭開始，段落行寬上限 `72–78ch`（利於長文與技術說明閱讀），程式碼與 Diff 區塊可擴展至全欄寬。
+   - 使用者提問以 `❯` 符號搭配左側 `2px` `--penna-echo-bar` 呈現，不用右對齊彩色聊天泡泡。
+   - Assistant 回覆以 `✻ penna`（或模型節點名）標頭開始，段落行寬上限 `72ch` 至 `78ch`，程式碼與 Diff 區塊可擴展至全欄寬。
 2. **工具呼叫與虛擬化 Diff**
-   - 預設以單行終端指令列收合顯示（例如 `▸ Edit  src/penna/web/server.py  +14 -3  [ok · 18ms]`），展開後直接顯示等寬 line-number gutter + `+`/`-` 色條，不額外套多層陰影卡片。
+   - 預設以單行終端指令列收合顯示（例如 `▸ Edit  src/penna/web/server.py  +14 -3  [ok · 18ms]`），展開後直接顯示等寬行號欄與 `+`、`-` 色條，不額外套多層陰影卡片。
 3. **Approval Bar（統一審批列，對齊 ADR 0013 Invariant #2）**
-   - 緊貼 Composer 正上方錨定（不彈遮罩蓋住 Diff，讓使用者能一邊看改了什麼一邊決定）。
+   - 緊貼 Composer 正上方錨定（不彈遮罩蓋住 Diff，讓使用者能對照改動內容再決定）。
    - 使用 `--penna-status-warn` `2px` 上邊框與高對比指令預覽框；若為破壞性 shell 指令（destructive command），隱藏「本次工作階段總是允許」按鈕並以明確等寬提示標記原因。
-   - 所有審批按鈕附帶單鍵提示（`Y` 允許一次 / `A` 本階段允許 / `N` 拒絕），且 `:active` 必有觸覺按壓回饋。
+   - 所有審批按鈕附帶單鍵提示（`Y` 允許一次、`A` 本階段允許、`N` 拒絕），且 `:active` 必有觸覺按壓回饋。
 4. **Live Task Dock（背景活動與 Subagent 監看，對齊 GLOSSARY.md）**
-   - 清楚標示每項 Background Activity 的類型（`Background Subagent` / `Background Shell Job`）、所屬 `Model Node` 與即時狀態；結束後遵守 5 秒保留視窗與無空白佔位直接卸載契約。
+   - 清楚標示每項 Background Activity 的類型（`Background Subagent` 或 `Background Shell Job`）、所屬 `Model Node` 與即時狀態；結束後遵守 5 秒保留視窗與無空白佔位直接卸載契約。
 5. **排版與無障礙下限（Craft Floor）**
-   - 正文與背景對比度 `≥ 7:1`（AAA 優先，次要文字至少 `≥ 4.5:1`）。
+   - 正文與背景對比度 `>= 7:1`（次要文字至少 `>= 4.5:1`）。
    - 所有數字（token 數、延遲 ms、行號、Diff 增刪數、時間）一律啟用 `font-variant-numeric: tabular-nums`。
-   - 所有可互動元素保留清晰 `:focus-visible` `1.5px` `--penna-accent` 外框（鍵盤導覽一等公民）。
+   - 所有可互動元素保留清晰 `:focus-visible` `1.5px` `--penna-accent` 外框。
 
 ---
 
-## 6. 確定性驗證護欄（Harness Over Prose）
+## 6. 確定性驗證護欄
 
-未來將選定原型正式導入 `web/` 時，搭配以下自動化檢查避免品味退化：
+`web/` 已正式導入 Sunset Quill Transcript 版面與多模態附件預覽，搭配以下檢查避免樣式退化：
 
-1. **CSS Token 靜態檢查**：驗證 `web/src/styles/app.css` 除 `tokens.css` 外無裸 hex 色碼、無 `100vh`（改 `100dvh`）、無 `transition: all`、無 `Inter` 字體宣告。
-2. **多狀態瀏覽器視覺自審**：使用無頭瀏覽器在 `1440x900`（桌面）與 `390x844`（窄視窗）截圖驗證五種狀態：Welcome 狀態、串流中（檢驗羽軸進度線）、Approval Bar 展開、長 Diff 捲動、以及 Sunset 暗色對比度與零水平溢位。
-3. **跨會話品味演進紀錄**：以下「決策紀錄」每次手動微調品味時持續追加。
+1. **CSS Token 靜態檢查。** 驗證 `web/src/styles/app.css` 除 `tokens.css` 外無裸 hex 色碼、無 `100vh`（統一 `100dvh`）、無 `transition: all`、無 `Inter` 字體宣告。
+2. **多狀態瀏覽器視覺驗證。** 使用無頭瀏覽器在 `1440x900`（桌面）與 `390x844`（窄視窗）驗證五種狀態：Welcome 畫面、串流中（羽軸進度線）、Approval Bar 展開、長 Diff 捲動、以及 Sunset 暗色對比度與零水平溢位。
+3. **跨會話決策紀錄。** 每次調整設計系統時持續追加於下方決策紀錄。
 
 ---
 
-## 7. 決策紀錄（Taste Evolution Log）
+## 7. 決策紀錄
 
-- **2026-12-26（初始提案）**：確立 Penna Web UI 走「偏終端感（Operate + Read）」方向，淘汰現行 `app.css` 的 Linear/Cursor 靛紫漸層與 `Inter` 預設；建立 3 組結構差異化交互原型於 `.scratch/penna-theme-prototypes/index.html`（`A: Tmux Pane Ledger`、`B: Quill Transcript`、`C: Command Deck`）待視覺評選後定案導入。
-- **2026-12-26（定案）**：統一全產品（TUI、`assets/penna-icon.svg`、Web UI）採用單一 **Sunset** 暗色配色（移除 nebula/forest/sakura、多主題切換、`/theme`、`PENNA_THEME` 與淺色模式要求），並選定 **Quill Transcript** 作為 Web UI 最終版面。
+- **2026-12-26（初始提案）。** 確立 Penna Web UI 採 `Operate + Read` 終端風格，淘汰 `app.css` 的靛紫漸層與 `Inter` 預設；在 `.scratch/penna-theme-prototypes/index.html` 建立 3 組原型（`A: Tmux Pane Ledger`、`B: Quill Transcript`、`C: Command Deck`）比較。
+- **2026-12-26（定案與導入，`78e8ea62`、`c14e6736`、`d90a522e`）。** 統一 TUI、`assets/penna-icon.svg` 與 Web UI 採用單一 **Sunset** 暗色配色（移除主題切換與 `/theme`），選定 **Quill Transcript** 作為 Web UI 最終版面，並補齊 TUI 與 Web UI 拖曳檔案、剪貼簿貼圖與多模態附件預覽。

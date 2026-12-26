@@ -1,5 +1,7 @@
 # Editor integration with ACP
 
+[繁體中文](editor-acp.zh-TW.md)
+
 This guide explains how to run Penna as an Agent Client Protocol (ACP) server over JSON-RPC 2.0 `stdio` and connect an editor or client.
 
 ## Start the ACP server

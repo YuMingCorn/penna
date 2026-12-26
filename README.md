@@ -10,7 +10,7 @@
   <a href="README.zh-TW.md">繁體中文</a>
 </p>
 
-`penna` runs in your terminal, over Unix pipes (`-p`), as an Agent Client Protocol server (`penna acp`), or inside Python via `query()`. Connect it to local OpenAI-compatible servers (vLLM, SGLang, Ollama, llama.cpp, LM Studio) or native Anthropic, Gemini, and OpenAI Codex endpoints. Install it on your own machine against your own model endpoints, and do not expose it as a shared multi-user service.
+`penna` runs in your terminal, in a local browser UI (`penna web`), over Unix pipes (`-p`), as an Agent Client Protocol server (`penna acp`), or inside Python via `query()`. Connect it to local OpenAI-compatible servers (vLLM, SGLang, Ollama, llama.cpp, LM Studio) or native Anthropic, Gemini, and OpenAI Codex endpoints. Install it on your own machine against your own model endpoints, and do not expose it as a shared multi-user service.
 
 ## Install
 
@@ -55,7 +55,18 @@ penna --base-url http://127.0.0.1:11434/v1 --model qwen3-coder:30b --api-key oll
 
 A fresh install starts with an empty model pool. Inside the interactive terminal, run `/model` to save an endpoint permanently, or run `penna setup` before starting.
 
-Common slash commands inside the TUI include `/model`, `/settings`, `/mode`, `/rewind`, `/agents`, `/plugins`, `/memory`, `/mcp`, `/jobs`, `/trace`, `/diff`, `/context`, `/trust`, and `/help`. Modal panels use a 6-key directional **Slot-Action List** (`↑`, `↓`, `←`, `→`, `Enter`, `Esc`) with inline row actions and cancel-default confirmations.
+Common slash commands inside the TUI include `/model`, `/settings`, `/mode`, `/attach`, `/rewind`, `/agents`, `/plugins`, `/memory`, `/mcp`, `/jobs`, `/trace`, `/diff`, `/context`, `/trust`, and `/help`. Both the TUI and Web UI share a single Sunset dark palette and support file drag-and-drop, clipboard image paste, and multimodal attachments. Modal panels use a 6-key directional **Slot-Action List** (`↑`, `↓`, `←`, `→`, `Enter`, `Esc`) with inline row actions and cancel-default confirmations.
+
+### Local Web Studio (`penna web`)
+
+Start the loopback-only browser interface to work across multiple local projects and sessions over the same `~/.penna/` state and approval queue:
+
+```bash
+penna web
+penna web --workdir /path/to/repo --port 8765 --no-browser
+```
+
+`penna web` binds strictly to `127.0.0.1` (or `localhost` and `::1`), serves the prebuilt React frontend from `src/penna/web/static/`, and requires no Node.js runtime.
 
 ### Headless pipes
 
@@ -88,7 +99,7 @@ penna trace export <run-dir> -o out.jsonl --format sft|atif
 
 | Area | Summary | Guide |
 |---|---|---|
-| Slash commands & tools | 44 slash commands, TUI shortcuts, `!cmd` escape, built-in and deferred tools, `WebSearch`. | [Commands and tools](docs/guides/commands-and-tools.md) |
+| Slash commands and tools | 44 slash commands, TUI shortcuts, `!cmd` escape, `/attach` multimodal input, built-in and deferred tools, `WebSearch`. | [Commands and tools](docs/guides/commands-and-tools.md) |
 | Lifecycle hooks & sandbox | 13 deterministic hook events, 4 handler types, OS sandboxing, domain-allowlist proxy. | [Hooks and sandbox](docs/guides/hooks-and-sandbox.md) |
 | Skills & plugin packs | Ranked skill discovery, `SKILL.md` frontmatter, marketplaces, trust-gated hooks and MCP. | [Skills and plugins](docs/guides/skills-and-plugins.md) |
 | Memory, subagents & worktrees | Repo-scoped memory with SHA-256 manifest, named agents, task DAG, Git worktree isolation. | [Memory and subagents](docs/guides/memory-and-subagents.md) |
@@ -126,6 +137,7 @@ penna trace export <run-dir> -o out.jsonl --format sft|atif
 | `penna plugin [list\|add\|install\|remove\|enable\|disable\|trust\|untrust\|marketplace]` | Manage plugin packs and marketplaces (alias `plugins`). |
 | `penna skills [name\|add\|remove]` | List, inspect, install, or remove skills. |
 | `penna trace [inspect\|cache\|diff\|replay\|export]` | Inspect, diagnose cache misses, diff, replay, and export recorded traces. |
+| `penna web [--host] [--port] [--workdir] [--no-browser]` | Start the local loopback Web Studio UI (`127.0.0.1:8765` by default). |
 | `penna acp` | Run the Agent Client Protocol `stdio` server. |
 
 ## MCP servers
@@ -220,11 +232,13 @@ src/penna/
 ├── runtime/             Agent container, turn loop, streaming executor, LoopGuard, subagents
 ├── sandbox/             OS sandboxing (Job Object, bubblewrap, seatbelt, Docker, WSL) and proxy
 ├── task/                Task DAG store, background runner, git worktree isolation
-├── tools/               Files, documents, Bash, Monitor, WebFetch, WebSearch, Browser, AST, MCP
+├── tools/               Files, notebooks, documents, Bash, Monitor, WebFetch, WebSearch, Browser, AST, MCP, SSH remote
 ├── trace/               Lossless execution trace recorder, diagnostics, redaction, SFT and ATIF export
-└── utils/               File locks, secret redaction, path safety, shell helpers, typed events
+├── utils/               File locks, attachments, secret redaction, path safety, shell helpers, typed events
+└── web/                 Loopback Starlette and Uvicorn ASGI server, WebSocket hub, ApprovalBroker, bundled static SPA
 
-docs/                    Quick start, Python SDK, architecture, development guide
+web/                     TypeScript, React, and Vite frontend source (builds into src/penna/web/static/)
+docs/                    Quick start, Python SDK, architecture, development guide, and feature guides
 tests/                   Unit, property, zero-mock E2E, and real-PTY terminal suites
 benchmarks/              Reproducible public benchmark suite for local model endpoints
 packaging/               PyInstaller spec and standalone installer build scripts
@@ -244,7 +258,7 @@ install.sh               Linux and macOS shell binary installer
 | [Memory and subagents](docs/guides/memory-and-subagents.md) | Scoped memory store, extraction, named agents, task DAG, worktrees, and `/jobs`. |
 | [Editor ACP](docs/guides/editor-acp.md) | Running `penna acp` over JSON-RPC 2.0 `stdio` with editor configuration. |
 | [Python SDK](docs/python-sdk.md) | Embedding `Agent`, `query()`, event streams, and permission callbacks. |
-| [Architecture](docs/ARCHITECTURE.md) | Eleven subpackage boundaries, turn data flow, and runtime invariants. |
+| [Architecture](docs/ARCHITECTURE.md) | Twelve subpackage boundaries, turn data flow, and runtime invariants. |
 | [Development](docs/development.md) | Running tests, `mypy`, verification gates, and packaging. |
 | [Benchmarks](benchmarks/README.md) | Six evaluation tracks (AA Public, Agentic Workspace, Harness Ablation, Open-Source Model, Security, Harbor Docker), multi-trial `pass@k`/`pass^k`, `MeteringProxy`, and 3-tier ephemeral dependencies. |
 | [Glossary](GLOSSARY.md) | Canonical domain terms used across code and documentation. |
