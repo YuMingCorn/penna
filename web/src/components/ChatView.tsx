@@ -1,21 +1,22 @@
-/** Quill Transcript chat view with authentic CLI welcome banner, box-drawing tool spine, 2px rachis progress line, docked Approval Bar, and compact TUI status bar. */
+/** AGY-proportioned Chat View with vertically centered calm welcome stage, structured tool-call spine, docked Approval Bar, and floating two-tier composer. */
 
 import React, { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
+  ArrowUp,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  FolderGit2,
   FolderOpen,
-  GitBranch,
   HelpCircle,
   Loader2,
-  Settings2,
-  ShieldAlert,
-  ShieldCheck,
+  Plus,
+  Shield,
+  Sparkles,
   Square,
 } from "lucide-react";
-import { api, type WsStatus } from "../api/client";
+import { api } from "../api/client";
 import type { SessionLedgerEntry } from "../state/ledger";
 import type {
   PendingApproval,
@@ -26,7 +27,7 @@ import type {
   WebMessage,
   WebToolCall,
 } from "../types";
-import { PennaWordmark, PixelQuill } from "./PixelQuill";
+import { PixelQuill } from "./PixelQuill";
 import { MarkdownContent, VirtualizedBlock } from "./VirtualizedBlock";
 
 interface ChatViewProps {
@@ -35,14 +36,13 @@ interface ChatViewProps {
   draft: string;
   approvals: PendingApproval[];
   questions: PendingQuestion[];
-  wsStatus: WsStatus;
   onDraftChange: (value: string) => void;
   onSend: (text: string) => void;
   onStop: () => void;
   onChangeMode: (mode: PermissionMode) => void;
   onChangeModel: (nodeName: string) => void;
   onOpenFolder: () => void;
-  onInspectTrust: (project: ProjectEntry) => void;
+  onOpenPalette: () => void;
   onSelectTab: (tab: ViewTab) => void;
   onDecideApproval: (
     requestId: string,
@@ -55,17 +55,17 @@ interface ChatViewProps {
   ) => Promise<void>;
 }
 
-const MODES: { value: PermissionMode; label: string }[] = [
-  { value: "default", label: "DEFAULT · 逐一詢問" },
-  { value: "acceptEdits", label: "ACCEPT EDITS · 編輯放行" },
-  { value: "auto", label: "AUTO · 分類器" },
-  { value: "plan", label: "PLAN · 唯讀" },
+const MODES: { value: PermissionMode; label: string; shortLabel: string; color: string }[] = [
+  { value: "default", label: "Default · 逐一詢問", shortLabel: "Default", color: "var(--text-secondary)" },
+  { value: "acceptEdits", label: "Accept Edits · 編輯放行", shortLabel: "Accept Edits", color: "var(--mode-accept)" },
+  { value: "auto", label: "Auto · 分類器", shortLabel: "Auto", color: "var(--mode-auto)" },
+  { value: "plan", label: "Plan · 唯讀規劃", shortLabel: "Plan", color: "var(--mode-plan)" },
 ];
 
 const STARTER_PROMPTS = [
   "快速導覽這個專案的架構與進入點",
-  "檢查目前 Git 變更並幫我做 Code Review",
-  "找出測試失敗的原因並提出最小修復方案",
+  "檢查目前 Git 變更並做 Code Review",
+  "找出測試失敗原因並提出最小修復方案",
 ];
 
 function shortStr(val: unknown, maxLen = 72): string {
@@ -113,20 +113,6 @@ function summarizeToolIntent(name: string, args: Record<string, unknown>): {
   return { tool: name, detail: "" };
 }
 
-function modeTagClass(mode: PermissionMode): string {
-  if (mode === "plan") return "tag tag-mode-plan";
-  if (mode === "auto") return "tag tag-mode-auto";
-  if (mode === "acceptEdits") return "tag tag-mode-accept";
-  return "tag";
-}
-
-function modeTagLabel(mode: PermissionMode): string {
-  if (mode === "plan") return "PLAN · 唯讀";
-  if (mode === "auto") return "AUTO · 分類器";
-  if (mode === "acceptEdits") return "ACCEPT EDITS";
-  return "DEFAULT";
-}
-
 const ToolCallStep: React.FC<{ tc: WebToolCall }> = ({ tc }) => {
   const [expanded, setExpanded] = useState(false);
   const safeArgs = tc.args ?? {};
@@ -144,9 +130,9 @@ const ToolCallStep: React.FC<{ tc: WebToolCall }> = ({ tc }) => {
         <span className="spine-main">
           {hasArgs ? (
             expanded ? (
-              <ChevronDown size={12} color="var(--text-muted)" />
+              <ChevronDown size={13} color="var(--text-muted)" />
             ) : (
-              <ChevronRight size={12} color="var(--text-muted)" />
+              <ChevronRight size={13} color="var(--text-muted)" />
             )
           ) : null}
           <strong className="spine-tool">{tool}</strong>
@@ -211,9 +197,9 @@ const ToolMessageCard: React.FC<{ msg: WebMessage }> = ({ msg }) => {
       <button type="button" className="spine-btn" onClick={() => setExpanded((v) => !v)}>
         <span className="spine-main">
           {expanded ? (
-            <ChevronDown size={12} color="var(--text-muted)" />
+            <ChevronDown size={13} color="var(--text-muted)" />
           ) : (
-            <ChevronRight size={12} color="var(--text-muted)" />
+            <ChevronRight size={13} color="var(--text-muted)" />
           )}
           <strong className={`spine-tool${msg.isError ? " is-error" : ""}`}>
             {msg.toolName || "tool"}
@@ -233,7 +219,7 @@ const ToolMessageCard: React.FC<{ msg: WebMessage }> = ({ msg }) => {
             maxHeight={320}
           />
           {(msg.truncated || msg.outputPath) && !fullContent && msg.outputPath && (
-            <div style={{ padding: "6px 8px" }}>
+            <div style={{ padding: "8px 10px" }}>
               <button type="button" className="btn" onClick={loadFull} disabled={loadingFull}>
                 {loadingFull ? "載入中..." : "載入完整工具輸出"}
               </button>
@@ -270,14 +256,14 @@ const LiveToolStep: React.FC<{
       <button type="button" className="spine-btn" onClick={() => setExpanded((v) => !v)}>
         <span className="spine-main">
           {expanded ? (
-            <ChevronDown size={12} color="var(--text-muted)" />
+            <ChevronDown size={13} color="var(--text-muted)" />
           ) : (
-            <ChevronRight size={12} color="var(--text-muted)" />
+            <ChevronRight size={13} color="var(--text-muted)" />
           )}
           {res ? (
-            <CheckCircle2 size={12} color={res.isError ? "var(--rose)" : "var(--diff-add)"} />
+            <CheckCircle2 size={13} color={res.isError ? "var(--rose)" : "var(--emerald)"} />
           ) : (
-            <Loader2 size={12} className="spin" color="var(--accent)" />
+            <Loader2 size={13} className="spin" color="var(--accent)" />
           )}
           <strong className="spine-tool">{tool}</strong>
           {detail && (
@@ -285,7 +271,7 @@ const LiveToolStep: React.FC<{
               {detail}
             </span>
           )}
-          {tc.progress && !res && <span className="spine-progress">— {tc.progress}</span>}
+          {tc.progress && !res && <span className="spine-progress">· {tc.progress}</span>}
         </span>
         <span
           className={`spine-meta${
@@ -360,7 +346,7 @@ const ApprovalBar: React.FC<{
                 <AlertTriangle size={11} /> DESTRUCTIVE
               </span>
             ) : (
-              <span className="tag tag-warn">! APPROVAL REQUIRED</span>
+              <span className="tag tag-warn">APPROVAL REQUIRED</span>
             )}
             <span className="approval-tool">
               <code>{activeApproval.tool}</code>
@@ -402,7 +388,7 @@ const ApprovalBar: React.FC<{
           </button>
           <input
             className="input"
-            style={{ flex: 1, minWidth: 160, padding: "4px 8px", fontSize: 12 }}
+            style={{ flex: 1, minWidth: 160 }}
             value={note}
             onChange={(e) => setNote(e.target.value)}
             placeholder="選填拒絕理由或補充說明…"
@@ -477,7 +463,7 @@ const ApprovalBar: React.FC<{
                 )}
                 <input
                   className="input"
-                  style={{ width: "100%", padding: "4px 8px", fontSize: 12 }}
+                  style={{ width: "100%" }}
                   value={questionTexts[qIdx] ?? ""}
                   onChange={(e) =>
                     setQuestionTexts((prev) => ({ ...prev, [qIdx]: e.target.value }))
@@ -495,7 +481,7 @@ const ApprovalBar: React.FC<{
             disabled={busy}
             onClick={() => void submitAnswers()}
           >
-            送出回答 ↵
+            送出回答
           </button>
         </div>
       </div>
@@ -532,14 +518,13 @@ export const ChatView: React.FC<ChatViewProps> = ({
   draft,
   approvals,
   questions,
-  wsStatus,
   onDraftChange,
   onSend,
   onStop,
   onChangeMode,
   onChangeModel,
   onOpenFolder,
-  onInspectTrust,
+  onOpenPalette,
   onSelectTab,
   onDecideApproval,
   onAnswerQuestion,
@@ -549,7 +534,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
   useEffect(() => {
     const el = scrollRef.current;
-    if (el) {
+    if (el && entry && (entry.messages.length > 0 || entry.running)) {
       el.scrollTop = el.scrollHeight;
     }
   }, [entry?.messages.length, entry?.streamText, entry?.streamToolCalls.length, approvals.length]);
@@ -558,7 +543,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
     const ta = textareaRef.current;
     if (ta) {
       ta.style.height = "auto";
-      ta.style.height = `${Math.min(160, Math.max(24, ta.scrollHeight))}px`;
+      ta.style.height = `${Math.min(180, Math.max(28, ta.scrollHeight))}px`;
     }
   }, [draft]);
 
@@ -571,37 +556,23 @@ export const ChatView: React.FC<ChatViewProps> = ({
     }
   };
 
-  const projectName = project?.name ?? "penna";
-  const trust = project?.trust;
-  const totalTokens = entry
-    ? entry.usage.promptTokens + entry.usage.completionTokens
-    : 0;
-  const wsLabel =
-    wsStatus === "connected"
-      ? "ws:ok"
-      : wsStatus === "reconnecting"
-        ? "ws:retry"
-        : "ws:connecting";
-
   if (!entry) {
     return (
       <div className="main-pane">
         <div className="chat-scroll">
           <div className="chat-col">
-            <section className="welcome-header">
-              <PixelQuill size={54} />
-              <div className="welcome-body">
-                <div className="welcome-title">
-                  <span style={{ color: "var(--hi-fg)" }}>✻</span> Welcome to <PennaWordmark />
-                </div>
-                <p className="welcome-sub">
-                  開啟本機專案資料夾，或在左側選擇現有對話開始協作。
-                </p>
-                <div className="welcome-cmds">
-                  <button type="button" className="btn-term primary" onClick={onOpenFolder}>
-                    <FolderOpen size={13} /> 開啟專案資料夾…
-                  </button>
-                </div>
+            <section className="welcome-stage">
+              <div className="welcome-emblem">
+                <PixelQuill size={56} />
+              </div>
+              <h1 className="welcome-hero">開始新的工作階段</h1>
+              <div className="welcome-meta">
+                <span>開啟本機專案資料夾，或在左側選擇現有對話。</span>
+              </div>
+              <div style={{ marginTop: 6 }}>
+                <button type="button" className="btn-primary btn" onClick={onOpenFolder}>
+                  <FolderOpen size={14} /> 開啟專案資料夾…
+                </button>
               </div>
             </section>
           </div>
@@ -611,121 +582,43 @@ export const ChatView: React.FC<ChatViewProps> = ({
   }
 
   const blocks = groupMessages(entry.messages);
-  const trustText = trust
-    ? trust.restricted
-      ? "restricted（受限模式）"
-      : trust.status === "trusted"
-        ? "trusted（已永久信任）"
-        : trust.status === "session"
-          ? "session（本次信任）"
-          : "open（正常）"
-    : "—";
+  const isEmpty = entry.messages.length === 0 && !entry.running;
+  const totalTokens = entry.usage.promptTokens + entry.usage.completionTokens;
+  const activeMode = MODES.find((m) => m.value === entry.mode) ?? MODES[0];
 
   return (
     <div className="main-pane">
-      {/* Ultra-slim transcript topbar */}
-      <div className="topbar">
-        <div className="topbar-left">
-          <span className="topbar-title">{projectName}</span>
-          <span className="topbar-sep">/</span>
-          <span className="topbar-sid">{entry.sessionId.slice(0, 12)}</span>
-          {entry.running && (
-            <span className="tag tag-accent">
-              <Loader2 size={11} className="spin" /> running
-            </span>
-          )}
-        </div>
-
-        <div className="topbar-right">
-          {project && trust && (
-            <button
-              type="button"
-              className={`tag ${trust.restricted ? "tag-warn" : "tag-ok"}`}
-              style={{ cursor: "pointer" }}
-              onClick={() => onInspectTrust(project)}
-              title="點擊檢視或修改 Workspace Trust 設定"
-            >
-              {trust.restricted ? <ShieldAlert size={11} /> : <ShieldCheck size={11} />}
-              {trust.restricted ? "restricted" : trust.status === "trusted" ? "trusted" : "open"}
-            </button>
-          )}
-          <button
-            type="button"
-            className="btn-term"
-            onClick={() => onSelectTab("files")}
-            title="檢視專案檔案與 Git Diff (Alt+2)"
-          >
-            <GitBranch size={12} /> files / diff
-          </button>
-        </div>
-      </div>
-
-      {/* Centered 780px Quill Transcript Stream */}
+      {/* Main Transcript or Vertically Centered AGY Welcome Stage */}
       <div className="chat-scroll" ref={scrollRef}>
         <div className="chat-col">
-          {entry.messages.length === 0 && !entry.running && (
-            <section className="welcome-wrap">
-              <div className="welcome-header">
-                <PixelQuill size={54} />
-                <div className="welcome-body">
-                  <div className="welcome-title">
-                    <span style={{ color: "var(--hi-fg)" }}>✻</span> Welcome to <PennaWordmark />{" "}
-                    <span className="welcome-ver">local web</span>
-                  </div>
-                  <dl className="kv-table">
-                    <dt>工作目錄</dt>
-                    <dd style={{ color: "var(--accent-text)" }}>{project?.path ?? "—"}</dd>
-                    <dt>模型</dt>
-                    <dd style={{ color: "var(--text-primary)", fontWeight: 600 }}>
-                      {entry.modelNode || "尚未設定模型"}
-                    </dd>
-                    <dt>權限模式</dt>
-                    <dd>
-                      <span className={modeTagClass(entry.mode)}>{modeTagLabel(entry.mode)}</span>
-                    </dd>
-                    <dt>信任狀態</dt>
-                    <dd style={{ color: trust?.restricted ? "var(--amber)" : "var(--diff-add)" }}>
-                      {trustText}
-                    </dd>
-                  </dl>
-                </div>
+          {isEmpty && (
+            <section className="welcome-stage">
+              <div className="welcome-emblem">
+                <PixelQuill size={56} />
+              </div>
+              <h1 className="welcome-hero">準備好繼續了，接下來要做什麼？</h1>
+              <div className="welcome-meta">
+                <span>{project?.name ?? "No Project"}</span>
+                <span className="welcome-meta-sep">·</span>
+                <span>{entry.modelNode || "尚未設定模型"}</span>
+                <span className="welcome-meta-sep">·</span>
+                <span style={{ color: activeMode.color }}>{activeMode.shortLabel}</span>
               </div>
 
-              <div className="welcome-section">
-                <div className="sidebar-sec-label" style={{ marginTop: 0 }}>
-                  QUICK ACTIONS
-                </div>
-                <div className="welcome-cmds">
-                  <button type="button" className="btn-term" onClick={onOpenFolder}>
-                    <FolderOpen size={12} /> 開啟資料夾
+              <div className="starter-chips">
+                {STARTER_PROMPTS.map((prompt) => (
+                  <button
+                    key={prompt}
+                    type="button"
+                    className="starter-chip"
+                    onClick={() => {
+                      onDraftChange(prompt);
+                      textareaRef.current?.focus();
+                    }}
+                  >
+                    <span>{prompt}</span>
                   </button>
-                  <button type="button" className="btn-term" onClick={() => onSelectTab("files")}>
-                    <GitBranch size={12} /> 檔案與 Git Diff
-                  </button>
-                  <button type="button" className="btn-term" onClick={() => onSelectTab("models")}>
-                    <Settings2 size={12} /> 模型節點與設定
-                  </button>
-                </div>
-              </div>
-
-              <div className="welcome-section">
-                <div className="sidebar-sec-label">STARTER PROMPTS</div>
-                <div className="starter-list">
-                  {STARTER_PROMPTS.map((prompt) => (
-                    <button
-                      key={prompt}
-                      type="button"
-                      className="starter-row"
-                      onClick={() => {
-                        onDraftChange(prompt);
-                        textareaRef.current?.focus();
-                      }}
-                    >
-                      <span className="starter-glyph">❯</span>
-                      <span>{prompt}</span>
-                    </button>
-                  ))}
-                </div>
+                ))}
               </div>
             </section>
           )}
@@ -758,7 +651,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
               <article key={block.slotId} className="assistant-turn">
                 <div className="turn-head">
                   <span>
-                    <strong style={{ color: "var(--thinking)" }}>✻ penna</strong>
+                    <strong style={{ color: "var(--accent-text)" }}>Penna</strong>
                     {entry.modelNode && (
                       <span style={{ color: "var(--text-muted)" }}> · {entry.modelNode}</span>
                     )}
@@ -804,10 +697,10 @@ export const ChatView: React.FC<ChatViewProps> = ({
           {entry.running && (
             <article className="assistant-turn">
               <div className="turn-head">
-                <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                  <Loader2 size={12} className="spin" color="var(--accent)" />
-                  <strong style={{ color: "var(--thinking)" }}>penna</strong>
-                  <span style={{ color: "var(--text-muted)" }}>streaming…</span>
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
+                  <Loader2 size={13} className="spin" color="var(--accent)" />
+                  <strong style={{ color: "var(--accent-text)" }}>Penna</strong>
+                  <span style={{ color: "var(--text-muted)" }}>思考與執行中…</span>
                 </span>
               </div>
 
@@ -853,9 +746,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
         </div>
       </div>
 
-      {/* Bottom Anchored Area: 2px Rachis Line -> Docked Approval Bar -> Composer -> TUI Status Footer */}
+      {/* Bottom Floating Two-Tier AGY-Style Composer Dock */}
       <div className="bottom-wrap">
-        <div className={`rachis-line${entry.running ? " streaming" : ""}`} />
         <div className="bottom-inner">
           <ApprovalBar
             approvals={approvals}
@@ -864,93 +756,138 @@ export const ChatView: React.FC<ChatViewProps> = ({
             onAnswerQuestion={onAnswerQuestion}
           />
 
-          <div className="composer-strip">
-            <div className="composer-line">
-              <span className="composer-prompt">❯</span>
-              <textarea
-                ref={textareaRef}
-                className="composer-input"
-                value={draft}
-                onChange={(e) => onDraftChange(e.target.value)}
-                onKeyDown={handleKeyDown}
-                placeholder="輸入指令給 Penna…（Enter 送出 · Shift+Enter 換行 · Ctrl+K 指令面板）"
-                rows={1}
-              />
-              {entry.running ? (
-                <button type="button" className="btn-term danger" onClick={onStop}>
-                  <Square size={11} /> 停止
-                </button>
-              ) : (
+          <div className="composer-shell">
+            <div className="composer-context-bar">
+              <div className="composer-context-left">
                 <button
                   type="button"
-                  className="btn-term primary"
-                  onClick={() => draft.trim() && onSend(draft)}
-                  disabled={!draft.trim()}
-                  title="送出 (Enter)"
+                  className="composer-project-btn"
+                  onClick={onOpenFolder}
+                  title={project?.path ?? "開啟資料夾"}
                 >
-                  送出 ↵
+                  <FolderGit2 size={13} color="var(--text-muted)" />
+                  <span>{project?.name ?? "No Project"}</span>
+                  <ChevronDown size={12} color="var(--text-muted)" />
                 </button>
-              )}
+              </div>
+
+              <div className="composer-context-right">
+                {totalTokens > 0 && (
+                  <span className="composer-usage" title="累計 Prompt / Completion tokens">
+                    ↑{entry.usage.promptTokens.toLocaleString()} ↓
+                    {entry.usage.completionTokens.toLocaleString()}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  className="composer-project-btn"
+                  onClick={() => onSelectTab("models")}
+                  title="管理模型節點與系統設定 (Alt+5)"
+                >
+                  <span>設定模型</span>
+                </button>
+              </div>
             </div>
 
-            <div className="composer-meta">
-              <select
-                className="composer-select"
-                value={entry.mode}
-                onChange={(e) => onChangeMode(e.target.value as PermissionMode)}
-                title="權限模式"
-              >
-                {MODES.map((m) => (
-                  <option key={m.value} value={m.value}>
-                    {m.label}
-                  </option>
-                ))}
-              </select>
+            <div className="composer-card">
+              <div className={`rachis-line${entry.running ? " streaming" : ""}`} />
+              <div className="composer-body">
+                <textarea
+                  ref={textareaRef}
+                  className="composer-input"
+                  value={draft}
+                  onChange={(e) => onDraftChange(e.target.value)}
+                  onKeyDown={handleKeyDown}
+                  placeholder="輸入任何問題或指令…（Enter 送出，Shift+Enter 換行，Ctrl+K 指令面板）"
+                  rows={1}
+                />
 
-              <select
-                className="composer-select"
-                value={entry.modelNode}
-                onChange={(e) => onChangeModel(e.target.value)}
-                title="模型節點"
-              >
-                {entry.availableModels.length === 0 ? (
-                  <option value="">尚未設定模型</option>
-                ) : (
-                  entry.availableModels.map((node) => (
-                    <option key={node} value={node}>
-                      {node}
-                    </option>
-                  ))
-                )}
-              </select>
+                <div className="composer-toolbar">
+                  <div className="composer-toolbar-left">
+                    <button
+                      type="button"
+                      className="composer-plus-btn"
+                      onClick={onOpenPalette}
+                      title="開啟指令面板 (Ctrl+K)"
+                      aria-label="開啟指令面板"
+                    >
+                      <Plus size={16} />
+                    </button>
+
+                    <label className="pill-select-wrap" title="切換模型節點">
+                      <span className="pill-select-icon">
+                        <Sparkles size={13} color="var(--accent)" />
+                      </span>
+                      <select
+                        className="pill-select"
+                        value={entry.modelNode}
+                        onChange={(e) => onChangeModel(e.target.value)}
+                      >
+                        {entry.availableModels.length === 0 ? (
+                          <option value="">尚未設定模型</option>
+                        ) : (
+                          entry.availableModels.map((node) => (
+                            <option key={node} value={node}>
+                              {node}
+                            </option>
+                          ))
+                        )}
+                      </select>
+                      <span className="pill-select-chevron">
+                        <ChevronDown size={12} />
+                      </span>
+                    </label>
+                  </div>
+
+                  <div className="composer-toolbar-right">
+                    <label className="pill-select-wrap" title={`切換權限模式（目前：${activeMode.label}）`}>
+                      <span className="pill-select-icon">
+                        <Shield size={13} color={activeMode.color} />
+                      </span>
+                      <select
+                        className="pill-select"
+                        value={entry.mode}
+                        onChange={(e) => onChangeMode(e.target.value as PermissionMode)}
+                      >
+                        {MODES.map((m) => (
+                          <option key={m.value} value={m.value}>
+                            {m.shortLabel}
+                          </option>
+                        ))}
+                      </select>
+                      <span className="pill-select-chevron">
+                        <ChevronDown size={12} />
+                      </span>
+                    </label>
+
+                    {entry.running ? (
+                      <button
+                        type="button"
+                        className="composer-send-btn stop"
+                        onClick={onStop}
+                        title="停止執行"
+                        aria-label="停止執行"
+                      >
+                        <Square size={12} fill="currentColor" />
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="composer-send-btn"
+                        onClick={() => draft.trim() && onSend(draft)}
+                        disabled={!draft.trim()}
+                        title="送出 (Enter)"
+                        aria-label="送出"
+                      >
+                        <ArrowUp size={16} strokeWidth={2.25} />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
             </div>
           </div>
         </div>
-
-        <footer className="tui-statusbar">
-          <span className="tui-statusbar-left">
-            <span>model: {entry.modelNode || "unset"}</span>
-            <span>·</span>
-            <span>{entry.mode}</span>
-            {totalTokens > 0 && (
-              <>
-                <span>·</span>
-                <span title="累計 Prompt / Completion tokens">
-                  ↑{entry.usage.promptTokens.toLocaleString()} ↓
-                  {entry.usage.completionTokens.toLocaleString()}
-                </span>
-              </>
-            )}
-          </span>
-          <span className="tui-statusbar-right">
-            <span>Alt+1..7 · Ctrl+K · Ctrl+O</span>
-            <span>·</span>
-            <span className={`ws-state ${wsStatus}`}>
-              <span className={`ws-dot ${wsStatus}`} />
-              {wsLabel}
-            </span>
-          </span>
-        </footer>
       </div>
     </div>
   );

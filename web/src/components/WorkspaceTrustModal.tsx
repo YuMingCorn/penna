@@ -74,7 +74,7 @@ export const WorkspaceTrustModal: React.FC<WorkspaceTrustModalProps> = ({
               <ShieldCheck size={20} color="var(--emerald)" />
             )}
             <div>
-              <h3 className="card-title" style={{ fontSize: 15.5 }}>
+              <h3 className="modal-title">
                 {isRestricted ? "你信任此工作區的作者嗎？" : "Workspace Trust 工作區信任狀態"}
               </h3>
               <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 1 }}>
@@ -173,7 +173,7 @@ export const WorkspaceTrustModal: React.FC<WorkspaceTrustModalProps> = ({
           <div
             style={{
               padding: "12px 14px",
-              borderRadius: 9,
+              borderRadius: "var(--radius-md)",
               background: "var(--bg-canvas)",
               border: "1px solid var(--border)",
               fontSize: 13,
