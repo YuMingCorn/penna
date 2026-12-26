@@ -7,7 +7,7 @@ on:
     tags: ["v*"]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   dist:
@@ -15,22 +15,61 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Verify tag matches package version
         shell: bash
         run: |
-          tag="${GITHUB_REF_NAME}"
-          base="${tag#v}"
-          base="${base%%-*}"
-          pkg_ver="$(python3 -c 'import pathlib, re; t = pathlib.Path("src/penna/__init__.py").read_text(encoding="utf-8"); print(re.search(r"^__version__\s*=\s*[\x27\"]([^\x27\"]+)[\x27\"]", t, re.M).group(1))')"
-          echo "Tag: $tag (base=$base), package __version__: $pkg_ver"
-          if [ "$base" != "$pkg_ver" ]; then
-            echo "ERROR: tag base version ($base) does not match src/penna/__init__.py (__version__=$pkg_ver)" >&2
+          python3 - "${GITHUB_REF_NAME}" <<'PY'
+          import pathlib, re, sys
+
+          tag = sys.argv[1]
+          m = re.fullmatch(r"v(\d+\.\d+\.\d+)(?:-(alpha|beta|rc)\.(\d+))?", tag)
+          if not m:
+              raise SystemExit(
+                  f"ERROR: invalid release tag format: {tag!r} "
+                  "(expected vX.Y.Z or vX.Y.Z-(alpha|beta|rc).N)"
+              )
+          base, pre_kind, pre_num = m.groups()
+          pep440_map = {"alpha": "a", "beta": "b", "rc": "rc"}
+          expected = base if pre_kind is None else f"{base}{pep440_map[pre_kind]}{pre_num}"
+
+          init_text = pathlib.Path("src/penna/__init__.py").read_text(encoding="utf-8")
+          ver_match = re.search(r'^__version__\s*=\s*[\'"]([^\'"]+)[\'"]', init_text, re.M)
+          if not ver_match:
+              raise SystemExit("ERROR: could not find __version__ in src/penna/__init__.py")
+          pkg_ver = ver_match.group(1)
+
+          print(f"Tag: {tag} (expected PEP 440: {expected}), package __version__: {pkg_ver}")
+          if expected != pkg_ver:
+              raise SystemExit(
+                  f"ERROR: tag {tag} maps to PEP 440 {expected}, "
+                  f"but src/penna/__init__.py has __version__={pkg_ver}"
+              )
+          PY
+
+      - name: Verify stable release tag is on master
+        if: "!contains(github.ref_name, '-')"
+        shell: bash
+        run: |
+          git fetch --no-tags origin master:refs/remotes/origin/master
+          if ! git merge-base --is-ancestor HEAD origin/master; then
+            echo "ERROR: stable release tag ${GITHUB_REF_NAME} is not an ancestor of origin/master" >&2
             exit 1
           fi
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v5
+
+      - name: Install Python 3.13
+        run: uv python install 3.13
+
+      - name: Sync workspace dependencies
+        run: uv sync --python 3.13 --extra test
+
+      - name: Run Tier 1 verification gate
+        run: uv run --python 3.13 python scripts/verify.py --tier precommit
 
       - name: Build the wheel and sdist
         run: uv build --out-dir dist
@@ -112,7 +151,12 @@ jobs:
   release:
     needs: [dist, executable]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Download the build outputs
         uses: actions/download-artifact@v4
         with:
@@ -134,7 +178,52 @@ jobs:
             echo "prerelease=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Create the GitHub release
+      - name: Extract release notes from CHANGELOG.md
+        id: changelog
+        shell: bash
+        run: |
+          python3 - "${GITHUB_REF_NAME}" <<'PY'
+          import os, pathlib, re, sys
+
+          tag = sys.argv[1]
+          ver = tag.removeprefix("v")
+          candidates = [ver]
+          pre_match = re.fullmatch(r"(\d+\.\d+\.\d+)-(alpha|beta|rc)\.(\d+)", ver)
+          if pre_match:
+              base, pre_kind, pre_num = pre_match.groups()
+              pep440_map = {"alpha": "a", "beta": "b", "rc": "rc"}
+              candidates.append(f"{base}{pep440_map[pre_kind]}{pre_num}")
+          changelog = pathlib.Path("CHANGELOG.md")
+          notes = ""
+          if changelog.is_file():
+              text = changelog.read_text(encoding="utf-8")
+              for cand in candidates:
+                  pattern = re.compile(rf"^##\s+\[?v?{re.escape(cand)}\]?(?:\s|-|$).*$", re.MULTILINE)
+                  m = pattern.search(text)
+                  if m:
+                      rest = text[m.end():]
+                      nxt = re.search(r"^##\s+", rest, re.MULTILINE)
+                      notes = (rest[:nxt.start()] if nxt else rest).strip()
+                      break
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              if notes:
+                  pathlib.Path("release_notes.md").write_text(notes + "\n", encoding="utf-8")
+                  fh.write("has_notes=true\n")
+              else:
+                  fh.write("has_notes=false\n")
+          PY
+
+      - name: Create the GitHub release (with CHANGELOG notes)
+        if: steps.changelog.outputs.has_notes == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release/*
+          body_path: release_notes.md
+          prerelease: ${{ steps.tag_meta.outputs.prerelease }}
+
+      - name: Create the GitHub release (generated notes fallback)
+        if: steps.changelog.outputs.has_notes != 'true'
         uses: softprops/action-gh-release@v2
         with:
           files: release/*

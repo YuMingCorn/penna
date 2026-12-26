@@ -35,35 +35,92 @@ case "$OS" in
 esac
 
 if [ "$VERSION" = "latest" ]; then
-  URL="https://github.com/$REPO/releases/latest/download/$ASSET"
+  BASE_URL="https://github.com/$REPO/releases/latest/download"
 else
-  URL="https://github.com/$REPO/releases/download/$VERSION/$ASSET"
+  BASE_URL="https://github.com/$REPO/releases/download/$VERSION"
 fi
+URL="$BASE_URL/$ASSET"
+SUMS_URL="$BASE_URL/SHA256SUMS.txt"
 
 TMP_DIR="$(mktemp -d)"
 STAGED=""
 trap 'rm -rf "$TMP_DIR"; [ -z "$STAGED" ] || rm -rf "$STAGED"' EXIT
 
-echo "Downloading $URL ..."
-download_archive() {
+download_file() {
+  src="$1"
+  dst="$2"
   if command -v curl >/dev/null 2>&1; then
-    if curl -fsSL --connect-timeout 20 --retry 3 --retry-delay 2 "$URL" -o "$TMP_DIR/$ASSET"; then
+    if curl -fsSL --connect-timeout 20 --retry 3 --retry-delay 2 "$src" -o "$dst"; then
       return 0
     fi
   fi
   if command -v wget >/dev/null 2>&1; then
-    if wget -qO "$TMP_DIR/$ASSET" --tries=3 --timeout=30 "$URL"; then
+    if wget -qO "$dst" --tries=3 --timeout=30 "$src"; then
       return 0
     fi
   fi
   return 1
 }
 
-if ! download_archive; then
+compute_sha256() {
+  target="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$target" | awk '{print tolower($1)}'
+    return 0
+  fi
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$target" | awk '{print tolower($1)}'
+    return 0
+  fi
+  return 1
+}
+
+echo "Downloading $URL ..."
+if ! download_file "$URL" "$TMP_DIR/$ASSET"; then
   echo "Failed to download $URL after retries." >&2
   echo "Check your network connection or proxy settings (HTTP_PROXY / HTTPS_PROXY), or install via:" >&2
   echo "  uv tool install git+https://github.com/$REPO.git" >&2
   exit 1
+fi
+
+if [ "${PENNA_SKIP_CHECKSUM:-0}" = "1" ]; then
+  echo "Warning: skipping SHA-256 checksum verification because PENNA_SKIP_CHECKSUM=1." >&2
+else
+  echo "Downloading $SUMS_URL ..."
+  if ! download_file "$SUMS_URL" "$TMP_DIR/SHA256SUMS.txt"; then
+    echo "Failed to download $SUMS_URL for checksum verification." >&2
+    echo "Refusing to install unverified archive. Set PENNA_SKIP_CHECKSUM=1 to bypass (not recommended)." >&2
+    exit 1
+  fi
+  EXPECTED_HASH="$(awk -v asset="$ASSET" '{ sub(/\r$/, ""); if ($2 == asset || $2 == "*" asset) { print tolower($1); exit } }' "$TMP_DIR/SHA256SUMS.txt")"
+  if [ -z "$EXPECTED_HASH" ]; then
+    echo "Checksum entry for $ASSET not found in SHA256SUMS.txt." >&2
+    echo "Refusing to install unverified archive. Set PENNA_SKIP_CHECKSUM=1 to bypass (not recommended)." >&2
+    exit 1
+  fi
+  case "$EXPECTED_HASH" in
+    *[!0-9a-f]*|"")
+      echo "Invalid SHA-256 entry for $ASSET in SHA256SUMS.txt: $EXPECTED_HASH" >&2
+      exit 1
+      ;;
+  esac
+  if [ "${#EXPECTED_HASH}" -ne 64 ]; then
+    echo "Invalid SHA-256 length for $ASSET in SHA256SUMS.txt: $EXPECTED_HASH" >&2
+    exit 1
+  fi
+  if ! ACTUAL_HASH="$(compute_sha256 "$TMP_DIR/$ASSET")"; then
+    echo "Neither sha256sum nor shasum is available to verify SHA-256 checksums." >&2
+    echo "Install coreutils/shasum or set PENNA_SKIP_CHECKSUM=1 to bypass (not recommended)." >&2
+    exit 1
+  fi
+  if [ "$ACTUAL_HASH" != "$EXPECTED_HASH" ]; then
+    echo "SHA-256 checksum mismatch for $ASSET." >&2
+    echo "  Expected: $EXPECTED_HASH" >&2
+    echo "  Actual:   $ACTUAL_HASH" >&2
+    echo "Refusing to extract or install archive." >&2
+    exit 1
+  fi
+  echo "Verified SHA-256 checksum for $ASSET."
 fi
 mkdir -p "$TMP_DIR/extract"
 tar -xzf "$TMP_DIR/$ASSET" -C "$TMP_DIR/extract"

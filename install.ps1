@@ -138,6 +138,30 @@
         }
     }
 
+    function Get-ExpectedSha256 {
+        param(
+            [Parameter(Mandatory = $true)][string]$SumsPath,
+            [Parameter(Mandatory = $true)][string]$AssetName
+        )
+        if (-not (Test-Path -LiteralPath $SumsPath)) {
+            return ""
+        }
+        foreach ($Line in (Get-Content -LiteralPath $SumsPath)) {
+            $Trimmed = $Line.Trim()
+            if (-not $Trimmed) {
+                continue
+            }
+            if ($Trimmed -match "^([0-9a-fA-F]{64})\s+\*?(.+)$") {
+                $Hash = $Matches[1].ToLowerInvariant()
+                $EntryName = $Matches[2].Trim()
+                if ($EntryName -ceq $AssetName) {
+                    return $Hash
+                }
+            }
+        }
+        return ""
+    }
+
     function Invoke-PennaVersion {
         param([Parameter(Mandatory = $true)][string]$ExePath)
         $PrevEap = $ErrorActionPreference
@@ -168,16 +192,19 @@
     }
 
     if ($Version -eq "latest") {
-        $Url = "https://github.com/$Repo/releases/latest/download/$Asset"
+        $BaseUrl = "https://github.com/$Repo/releases/latest/download"
     } else {
-        $Url = "https://github.com/$Repo/releases/download/$Version/$Asset"
+        $BaseUrl = "https://github.com/$Repo/releases/download/$Version"
     }
+    $Url = "$BaseUrl/$Asset"
+    $SumsUrl = "$BaseUrl/SHA256SUMS.txt"
 
     $TmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("penna-install-" + [System.Guid]::NewGuid().ToString("N"))
     New-Item -ItemType Directory -Path $TmpDir -Force | Out-Null
 
     try {
         $ZipPath = Join-Path $TmpDir $Asset
+        $SumsPath = Join-Path $TmpDir "SHA256SUMS.txt"
         $ExtractDir = Join-Path $TmpDir "extract"
         $MaxAttempts = 3
         $Downloaded = $false
@@ -254,6 +281,62 @@
             throw ("Failed to download $Url after $MaxAttempts attempts: $LastError`n" +
                 "Check your network connection, proxy settings (HTTP_PROXY / HTTPS_PROXY / Windows system proxy), firewall, or Windows Defender / endpoint security, or install via:`n" +
                 "  uv tool install git+https://github.com/$Repo.git")
+        }
+
+        if ($env:PENNA_SKIP_CHECKSUM -eq "1") {
+            Write-Warning "Skipping SHA-256 checksum verification because PENNA_SKIP_CHECKSUM=1."
+        } else {
+            Write-Host "Downloading $SumsUrl ..."
+            $SumsDownloaded = $false
+            $SumsError = ""
+            if ($HasCurl) {
+                Remove-Item -LiteralPath $SumsPath -Force -ErrorAction SilentlyContinue
+                $SumsCurl = Invoke-CurlDownload -DownloadUrl $SumsUrl -OutFile $SumsPath -ProxyUrl $SystemProxy
+                if ($SumsCurl.Ok -and (Test-Path -LiteralPath $SumsPath)) {
+                    $SumsDownloaded = $true
+                } else {
+                    $SumsError = if ($SumsCurl.Error) {
+                        "curl.exe exited with code $($SumsCurl.ExitCode): $($SumsCurl.Error)"
+                    } else {
+                        "curl.exe exited with code $($SumsCurl.ExitCode)"
+                    }
+                    if (-not $SumsCurl.Ok -and ($SumsCurl.ExitCode -eq 35 -or $SumsCurl.Error -match "revok|CRYPT_E_")) {
+                        Remove-Item -LiteralPath $SumsPath -Force -ErrorAction SilentlyContinue
+                        $SumsCurl = Invoke-CurlDownload -DownloadUrl $SumsUrl -OutFile $SumsPath -ProxyUrl $SystemProxy -NoRevoke
+                        if ($SumsCurl.Ok -and (Test-Path -LiteralPath $SumsPath)) {
+                            $SumsDownloaded = $true
+                        }
+                    }
+                }
+            }
+            if (-not $SumsDownloaded) {
+                try {
+                    Remove-Item -LiteralPath $SumsPath -Force -ErrorAction SilentlyContinue
+                    Invoke-WebRequest -Uri $SumsUrl -OutFile $SumsPath -UseBasicParsing -TimeoutSec 60
+                    if (Test-Path -LiteralPath $SumsPath) {
+                        $SumsDownloaded = $true
+                    }
+                } catch {
+                    $SumsError = $_.Exception.Message
+                }
+            }
+            if (-not $SumsDownloaded) {
+                throw ("Failed to download $SumsUrl for checksum verification: $SumsError`n" +
+                    "Refusing to install unverified archive. Set PENNA_SKIP_CHECKSUM=1 to bypass (not recommended).")
+            }
+            $ExpectedHash = Get-ExpectedSha256 -SumsPath $SumsPath -AssetName $Asset
+            if (-not $ExpectedHash) {
+                throw ("Checksum entry for $Asset not found in SHA256SUMS.txt.`n" +
+                    "Refusing to install unverified archive. Set PENNA_SKIP_CHECKSUM=1 to bypass (not recommended).")
+            }
+            $ActualHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $ZipPath).Hash.ToLowerInvariant()
+            if ($ActualHash -cne $ExpectedHash) {
+                throw ("SHA-256 checksum mismatch for $Asset.`n" +
+                    "  Expected: $ExpectedHash`n" +
+                    "  Actual:   $ActualHash`n" +
+                    "Refusing to extract or install archive.")
+            }
+            Write-Host "Verified SHA-256 checksum for $Asset."
         }
 
         New-Item -ItemType Directory -Path $ExtractDir -Force | Out-Null
