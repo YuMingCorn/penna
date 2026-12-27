@@ -27,6 +27,7 @@ HARD_QUEUE_FRAMES = 1024
 SOFT_QUEUE_BYTES = 1 * 1024 * 1024
 HARD_QUEUE_BYTES = 16 * 1024 * 1024
 WRITE_TIMEOUT_S = 30.0
+_FRAME_ENCODE = json.JSONEncoder(ensure_ascii=False, default=str).encode
 
 
 class WebSocketLike(Protocol):
@@ -150,6 +151,7 @@ class WsClient:
 
     async def _write_loop(self, on_disconnect: Callable[[WsClient], None]) -> None:
         loop = asyncio.get_running_loop()
+        loop_time = loop.time
         writer_task = asyncio.current_task()
         send_in_flight = False
         send_deadline = 0.0
@@ -160,7 +162,7 @@ class WsClient:
             watchdog = None
             if not send_in_flight:
                 return
-            if send_deadline - loop.time() <= 0.0:
+            if send_deadline - loop_time() <= 0.0:
                 if writer_task is not None and not writer_task.done():
                     writer_task.cancel()
                 return
@@ -180,8 +182,9 @@ class WsClient:
                             self._waiter = None
                 payload = self._frames.popleft()
                 frame_bytes = self._frame_sizes.popleft()
-                self._queued_bytes = max(0, self._queued_bytes - frame_bytes)
-                send_deadline = loop.time() + WRITE_TIMEOUT_S
+                rem_bytes = self._queued_bytes - frame_bytes
+                self._queued_bytes = rem_bytes if rem_bytes > 0 else 0
+                send_deadline = loop_time() + WRITE_TIMEOUT_S
                 send_in_flight = True
                 if watchdog is None:
                     watchdog = loop.call_at(send_deadline, _on_watchdog)
@@ -239,7 +242,7 @@ class WsHub:
         """Send a single load-bearing frame directly to one client."""
         self._seq += 1
         frame = {"type": event_type, "seq": self._seq, **payload}
-        serialized = json.dumps(frame, ensure_ascii=False, default=str)
+        serialized = _FRAME_ENCODE(frame)
         return client._enqueue_sized(serialized, _utf8_len(serialized), droppable=False)
 
     def broadcast(
@@ -259,11 +262,21 @@ class WsHub:
             self._clients_snapshot = snapshot
         self._seq += 1
         frame = {"type": event_type, "seq": self._seq, **payload}
-        serialized = json.dumps(frame, ensure_ascii=False, default=str)
+        serialized = _FRAME_ENCODE(frame)
         frame_bytes = _utf8_len(serialized)
+        cur_tid = threading.get_ident()
         sent = 0
         for client in snapshot:
-            if client._enqueue_sized(serialized, frame_bytes, droppable=droppable):
+            if client._closed:
+                continue
+            loop = client._loop
+            tid = client._loop_thread_id
+            if loop is not None and tid is not None and cur_tid != tid:
+                if loop.is_closed():
+                    continue
+                loop.call_soon_threadsafe(client._enqueue_on_loop, serialized, frame_bytes, droppable)
+                sent += 1
+            elif client._enqueue_on_loop(serialized, frame_bytes, droppable):
                 sent += 1
         return sent
 

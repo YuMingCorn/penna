@@ -153,32 +153,28 @@ def _warn_session_io(path: Path, exc: OSError) -> None:
 
 
 @contextmanager
-def _session_file_lock(session_path: Path, timeout_s: float = SESSION_LOCK_SECONDS) -> Iterator[None]:
+def _session_file_lock(session_path: Path, timeout_s: float = SESSION_LOCK_SECONDS, *,
+                       lock_path: Path | None = None, lock_key: str | None = None) -> Iterator[None]:
     """Cross-process lock (`session.lock` or legacy `<session_id>.lock`), re-entrant within the same thread."""
-    lock_path = SessionLayout.from_wal_path(session_path).lock_path
+    resolved_lock = lock_path if lock_path is not None else SessionLayout.from_wal_path(session_path).lock_path
     held: dict[str, int] | None = getattr(_SESSION_LOCK_STATE, "held", None)
     if held is None:
         held = {}
         _SESSION_LOCK_STATE.held = held
-    key = os.path.normcase(os.path.abspath(str(lock_path)))
+    key = lock_key if lock_key is not None else os.path.normcase(os.path.abspath(str(resolved_lock)))
     depth = held.get(key, 0)
     if depth > 0:
         held[key] = depth + 1
-        try:
-            yield
-        finally:
-            held[key] = depth
+        try: yield
+        finally: held[key] = depth
         return
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
     held[key] = 1
     try:
-        with file_lock(lock_path, timeout_s):
+        with file_lock(resolved_lock, timeout_s, create_parent=True):
             yield
     finally:
-        if held[key] <= 1:
-            held.pop(key, None)
-        else:
-            held[key] -= 1
+        if held[key] <= 1: held.pop(key, None)
+        else: held[key] -= 1
 
 
 def _is_session_lock_held(session_path: Path) -> bool:
@@ -387,13 +383,14 @@ def _fsync_path(path: Path) -> None:
         os.close(fd)
 
 
-def _append_batch_raw(path: Path, recs: Sequence[dict[str, object]], *, fsync: bool = True) -> None:
+def _append_batch_raw(path: Path, recs: Sequence[dict[str, object]], *,
+                      fsync: bool = True, lock_held: bool = False) -> None:
     if not recs:
         return
     payload = "".join(dumps_utf8_safe(rec) + "\n" for rec in recs)
     needs_fsync = fsync and any(rec.get("kind") in DURABLE_KINDS for rec in recs)
     flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0)
-    with _session_file_lock(path):
+    with (nullcontext() if lock_held else _session_file_lock(path)):
         with os.fdopen(os.open(path, flags, PRIVATE_FILE_MODE), "a", encoding="utf-8") as f:
             f.write(payload)
             if needs_fsync:
@@ -401,8 +398,8 @@ def _append_batch_raw(path: Path, recs: Sequence[dict[str, object]], *, fsync: b
                 os.fsync(f.fileno())
 
 
-def _append_record_raw(path: Path, rec: dict[str, Any], *, fsync: bool = True) -> None:
-    _append_batch_raw(path, (rec,), fsync=fsync)
+def _append_record_raw(path: Path, rec: dict[str, Any], *, fsync: bool = True, lock_held: bool = False) -> None:
+    _append_batch_raw(path, (rec,), fsync=fsync, lock_held=lock_held)
 
 
 def _append_record(path: Path, rec: dict[str, Any]) -> bool:
@@ -656,6 +653,8 @@ class Session:
         self._unreported: list[Orphan] = []
         self._pending_user_shell: list[str] = []
         self._folder_made: Path | None = None
+        self._lock_path: Path = self.layout.lock_path
+        self._lock_key: str = os.path.normcase(os.path.abspath(str(self._lock_path)))
         self._persist_warned: bool = False
         self._io_lock = threading.Lock()
         self._pending_disk: list[dict[str, Any]] = []
@@ -1258,10 +1257,10 @@ class Session:
                 folder.mkdir(parents=True, exist_ok=True)
                 self._folder_made = folder
             try:
-                _append_record_raw(self.path, rec, fsync=not defer_fsync)
+                _append_record_raw(self.path, rec, fsync=not defer_fsync, lock_held=True)
             except FileNotFoundError:
                 folder.mkdir(parents=True, exist_ok=True)
-                _append_record_raw(self.path, rec, fsync=not defer_fsync)
+                _append_record_raw(self.path, rec, fsync=not defer_fsync, lock_held=True)
             if defer_fsync and rec.get("kind") in DURABLE_KINDS:
                 self._schedule_bg_fsync()
             return True
@@ -1285,7 +1284,7 @@ class Session:
             return
         self.flush(timeout=5.0)
         try:
-            with _session_file_lock(self.path):
+            with _session_file_lock(self.path, lock_path=self._lock_path, lock_key=self._lock_key):
                 with self._io_lock:
                     self._flush_pending_locked(force_sync=True)
         except OSError as exc:
@@ -1296,7 +1295,7 @@ class Session:
         if self.persist:
             self.flush(timeout=5.0)
             try:
-                with _session_file_lock(self.path):
+                with _session_file_lock(self.path, lock_path=self._lock_path, lock_key=self._lock_key):
                     with self._io_lock:
                         self._flush_pending_locked()
                         if self.persist:

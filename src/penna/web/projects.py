@@ -137,13 +137,15 @@ def _scan_one_session_stat(
                 raw_line = raw_line.strip()
                 if not raw_line:
                     continue
+                if (
+                    b'"message"' not in raw_line
+                    and b'"compact"' not in raw_line
+                    and b'"rewind"' not in raw_line
+                    and b"\\u" not in raw_line
+                ):
+                    continue
                 try:
-                    rec = loads_untrusted(raw_line)
-                except UnicodeDecodeError:
-                    try:
-                        rec = loads_untrusted(raw_line.decode("utf-8", errors="replace"))
-                    except ValueError:
-                        continue
+                    rec = loads_untrusted(raw_line.decode("utf-8", errors="replace"))
                 except ValueError:
                     continue
                 if not isinstance(rec, dict):
