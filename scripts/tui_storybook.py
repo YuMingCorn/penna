@@ -1247,7 +1247,15 @@ def screenshot_frame(chromium: Path, frame: CapturedFrame, png_path: Path) -> No
             f"--screenshot={png_path.resolve()}",
             html_path.resolve().as_uri(),
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+            check=False,
+        )
         if res.returncode != 0 or not png_path.is_file() or png_path.stat().st_size == 0:
             raise RuntimeError(
                 f"Chromium screenshot failed for {frame.scene} {frame.width}x{frame.height} "

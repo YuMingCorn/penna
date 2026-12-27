@@ -364,7 +364,15 @@ def _pick_folder_native_sync() -> tuple[str, str]:
         ["kdialog", "--getexistingdirectory", str(Path.home())],
     ):
         if shutil.which(cmd[0]):
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180, check=False)
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=180,
+                check=False,
+            )
             return proc.stdout.strip(), ""
     return "", "Native folder picker is unavailable on this OS; use the built-in folder browser."
 

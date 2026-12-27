@@ -89,15 +89,38 @@ def test_h6_catches_tight_unguarded_wall_clock_and_scalar_mtime_sort(tmp_path: P
     assert any("h.mtime" in m or "x.mtime" in m for m in msgs)
 
 
+def test_h6_catches_sub_250ms_ci_wall_clock_budget_even_with_ci_env(tmp_path: Path) -> None:
+    bad_test = tmp_path / "tests" / "test_ci_wall_clock_flake.py"
+    bad_test.parent.mkdir(parents=True)
+    bad_test.write_text(
+        "import os\n"
+        "def test_150ms_ci_wall_clock():\n"
+        "    elapsed_ms = 12.0\n"
+        "    budget_ms = 150.0 if os.environ.get('CI') else 50.0\n"
+        "    assert elapsed_ms < budget_ms\n",
+        encoding="utf-8",
+    )
+    res = harness_audit.check_h6_test_determinism(tmp_path)
+    assert not res.ok
+    assert any("150ms" in f.message and "PYTEST_XDIST_WORKER" in f.message for f in res.findings)
+
+
 def test_h6_allows_ci_guarded_timer_and_tuple_mtime_tiebreaker(tmp_path: Path) -> None:
     good_test = tmp_path / "tests" / "test_clean_sample.py"
     good_test.parent.mkdir(parents=True)
     good_test.write_text(
         "import os\n"
-        "def test_guarded_timer():\n"
+        "def test_guarded_cpu_and_xdist_wall_timer():\n"
         "    elapsed_ms = 12.0\n"
-        "    budget = 150.0 if os.environ.get('CI') else 50.0\n"
-        "    assert elapsed_ms < budget\n\n"
+        "    cpu_ms = 5.0\n"
+        "    cpu_budget_ms = 250.0 if os.environ.get('CI') else 50.0\n"
+        "    assert cpu_ms < cpu_budget_ms\n"
+        "    if not os.environ.get('PYTEST_XDIST_WORKER'):\n"
+        "        assert elapsed_ms < 50.0\n\n"
+        "def test_250ms_ci_wall_clock():\n"
+        "    elapsed_ms = 12.0\n"
+        "    budget_ms = 250.0 if os.environ.get('CI') else 50.0\n"
+        "    assert elapsed_ms < budget_ms\n\n"
         "def test_deterministic_sort(items):\n"
         "    ordered = sorted(items, key=lambda h: (h.mtime, h.rel))\n"
         "    assert ordered\n",
@@ -175,6 +198,63 @@ def test_h7_passes_clean_cross_os_ci_and_installer(tmp_path: Path) -> None:
 
     res = harness_audit.check_h7_cross_os_ci_hygiene(tmp_path)
     assert res.ok, res.findings
+
+
+def test_h7_catches_subprocess_text_missing_encoding_and_allows_utf8(tmp_path: Path) -> None:
+    bad_src = tmp_path / "src" / "penna" / "sample_proc.py"
+    bad_src.parent.mkdir(parents=True)
+    bad_src.write_text(
+        "import subprocess\n"
+        "def run_cmd():\n"
+        "    return subprocess.run(['echo', 'hi'], capture_output=True, text=True)\n",
+        encoding="utf-8",
+    )
+    bad_script = tmp_path / "scripts" / "sample_tool.py"
+    bad_script.parent.mkdir(parents=True)
+    bad_script.write_text(
+        "import subprocess\n"
+        "def check():\n"
+        "    return subprocess.check_output(['git', 'status'], universal_newlines=True)\n",
+        encoding="utf-8",
+    )
+    bad_test = tmp_path / "tests" / "test_sample_proc.py"
+    bad_test.parent.mkdir(parents=True)
+    bad_test.write_text(
+        "from subprocess import Popen\n"
+        "def test_popen():\n"
+        "    return Popen(['echo'], text=True)\n",
+        encoding="utf-8",
+    )
+
+    res_bad = harness_audit.check_h7_cross_os_ci_hygiene(tmp_path)
+    assert not res_bad.ok
+    locs = {f.location.split(":")[0] for f in res_bad.findings}
+    assert "src/penna/sample_proc.py" in locs
+    assert "scripts/sample_tool.py" in locs
+    assert "tests/test_sample_proc.py" in locs
+    assert all("encoding='utf-8'" in f.message for f in res_bad.findings)
+
+    bad_src.write_text(
+        "import subprocess\n"
+        "def run_cmd():\n"
+        "    return subprocess.run(['echo', 'hi'], capture_output=True, text=True, encoding='utf-8', errors='replace')\n",
+        encoding="utf-8",
+    )
+    bad_script.write_text(
+        "import subprocess\n"
+        "def check():\n"
+        "    return subprocess.check_output(['git', 'status'], universal_newlines=True, encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    bad_test.write_text(
+        "from subprocess import Popen\n"
+        "def test_popen():\n"
+        "    return Popen(['echo'], text=True, encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+
+    res_ok = harness_audit.check_h7_cross_os_ci_hygiene(tmp_path)
+    assert res_ok.ok, res_ok.findings
 
 
 def test_h6_catches_high_example_subprocess_hypothesis_and_allows_bounded(tmp_path: Path) -> None:

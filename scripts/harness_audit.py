@@ -6,8 +6,8 @@ Checks H1-H8 turn concrete regressions caught during PR #18, PR #20, PR #30, and
   H3  tui-redraw-quiescence  FullScreen emits 0 redraws on non-live modal panels and F2 select mode.
   H4  render-cache-decouple  ActivityPanel 500KB detail render reuses cached Fragments without O(N) churn.
   H5  ci-budget-sharding     CI job count <= 20, E2E shards balanced, benchmark pytest disables heavy plugins.
-  H6  test-determinism       Tests avoid unguarded <100ms CI timers, scalar-mtime sorts, high-example subprocess Hypothesis tests, shared .mypy_cache calls, and float-subtraction TTL checks.
-  H7  cross-os-ci-hygiene    Workflow YAML valid, Windows pytest avoids Git Bash, TUI restores CTRL_C_EVENT, install.ps1 avoids Get-FileHash, CheckpointManager enables git core.longpaths.
+  H6  test-determinism       Tests avoid unguarded <100ms CI timers, <250ms unguarded CI wall-clock budgets, scalar-mtime sorts, high-example subprocess Hypothesis tests, shared .mypy_cache calls, and float-subtraction TTL checks.
+  H7  cross-os-ci-hygiene    Workflow YAML valid, Windows pytest avoids Git Bash, TUI restores CTRL_C_EVENT, install.ps1 avoids Get-FileHash, CheckpointManager enables git core.longpaths, and subprocess text=True calls pass explicit encoding=.
   H8  lazy-barrel-isolation  src/penna/tools/__init__.py stays lazy and penna.cli.completion avoids heavy tool/memory/httpx imports.
 
 Usage:
@@ -41,13 +41,16 @@ MAX_E2E_SHARD_IMBALANCE = 1.35
 MAX_SUBPROCESS_HYPOTHESIS_EXAMPLES = 15
 DEFAULT_HYPOTHESIS_EXAMPLES = 100
 TIGHT_WALL_CLOCK_MS = 100.0
-TIGHT_TIMING_VARS: tuple[str, ...] = (
+MIN_CI_WALL_CLOCK_MS = 250.0
+WALL_CLOCK_TIMING_VARS: tuple[str, ...] = (
     "elapsed_ms",
     "duration_ms",
     "latency_ms",
-    "cpu_ms",
     "ttfp_ms",
 )
+CPU_TIMING_VARS: tuple[str, ...] = ("cpu_ms",)
+TIGHT_TIMING_VARS: tuple[str, ...] = (*WALL_CLOCK_TIMING_VARS, *CPU_TIMING_VARS)
+SUBPROCESS_TEXT_FUNCS: tuple[str, ...] = ("run", "check_output", "check_call", "Popen")
 TTL_DEADLINE_CONSTS: tuple[str, ...] = (
     "DONE_VISIBLE_S",
     "DONE_FADE_S",
@@ -568,6 +571,124 @@ def _func_uses_ci_env(func: ast.AST) -> bool:
     return False
 
 
+def _expr_is_ci_check(node: ast.AST) -> bool:
+    return any(isinstance(sub, ast.Constant) and sub.value == "CI" for sub in ast.walk(node))
+
+
+def _expr_is_xdist_check(node: ast.AST) -> bool:
+    return any(
+        isinstance(sub, ast.Constant) and sub.value == "PYTEST_XDIST_WORKER"
+        for sub in ast.walk(node)
+    )
+
+
+def _is_negated_guard(test: ast.expr) -> bool:
+    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+        return True
+    if (
+        isinstance(test, ast.Compare)
+        and len(test.ops) == 1
+        and len(test.comparators) == 1
+        and isinstance(test.comparators[0], ast.Constant)
+    ):
+        op = test.ops[0]
+        val = test.comparators[0].value
+        if isinstance(op, ast.Is) and val is None:
+            return True
+        if isinstance(op, ast.Eq) and val in (None, "", False):
+            return True
+    return False
+
+
+def _numeric_const(node: ast.AST) -> float | None:
+    if (
+        isinstance(node, ast.Constant)
+        and isinstance(node.value, (int, float))
+        and not isinstance(node.value, bool)
+    ):
+        return float(node.value)
+    return None
+
+
+def _resolve_effective_ci_budget(expr: ast.expr, bindings: dict[str, float]) -> float | None:
+    const_val = _numeric_const(expr)
+    if const_val is not None:
+        return const_val
+    if isinstance(expr, ast.Name):
+        return bindings.get(expr.id)
+    if isinstance(expr, ast.IfExp):
+        body_val = _resolve_effective_ci_budget(expr.body, bindings)
+        orelse_val = _resolve_effective_ci_budget(expr.orelse, bindings)
+        if _expr_is_ci_check(expr.test):
+            return orelse_val if _is_negated_guard(expr.test) else body_val
+        if body_val is not None and orelse_val is not None:
+            return max(body_val, orelse_val)
+    return None
+
+
+def _collect_stmt_budgets(stmts: list[ast.stmt], bindings: dict[str, float]) -> None:
+    for stmt in stmts:
+        if isinstance(stmt, ast.Assign):
+            val = _resolve_effective_ci_budget(stmt.value, bindings)
+            if val is not None:
+                for target in stmt.targets:
+                    if isinstance(target, ast.Name):
+                        bindings[target.id] = val
+        elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+            val = _resolve_effective_ci_budget(stmt.value, bindings)
+            if val is not None and isinstance(stmt.target, ast.Name):
+                bindings[stmt.target.id] = val
+        elif isinstance(stmt, ast.If):
+            if _expr_is_ci_check(stmt.test):
+                if _is_negated_guard(stmt.test):
+                    _collect_stmt_budgets(stmt.body, bindings)
+                    _collect_stmt_budgets(stmt.orelse, bindings)
+                else:
+                    _collect_stmt_budgets(stmt.orelse, bindings)
+                    _collect_stmt_budgets(stmt.body, bindings)
+            else:
+                _collect_stmt_budgets(stmt.body, bindings)
+                _collect_stmt_budgets(stmt.orelse, bindings)
+        elif isinstance(stmt, (ast.With, ast.AsyncWith, ast.For, ast.AsyncFor, ast.While)):
+            _collect_stmt_budgets(stmt.body, bindings)
+            if isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
+                _collect_stmt_budgets(stmt.orelse, bindings)
+        elif isinstance(stmt, ast.Try):
+            _collect_stmt_budgets(stmt.body, bindings)
+            for handler in stmt.handlers:
+                _collect_stmt_budgets(handler.body, bindings)
+            _collect_stmt_budgets(stmt.orelse, bindings)
+            _collect_stmt_budgets(stmt.finalbody, bindings)
+
+
+def _iter_test_asserts(stmts: list[ast.stmt], *, xdist_guarded: bool = False) -> list[tuple[ast.Assert, bool]]:
+    out: list[tuple[ast.Assert, bool]] = []
+    for stmt in stmts:
+        if isinstance(stmt, ast.Assert):
+            out.append((stmt, xdist_guarded))
+        elif isinstance(stmt, ast.If):
+            body_guarded = xdist_guarded
+            else_guarded = xdist_guarded
+            if _expr_is_xdist_check(stmt.test):
+                if _is_negated_guard(stmt.test):
+                    body_guarded = True
+                else:
+                    else_guarded = True
+            out.extend(_iter_test_asserts(stmt.body, xdist_guarded=body_guarded))
+            out.extend(_iter_test_asserts(stmt.orelse, xdist_guarded=else_guarded))
+        elif isinstance(stmt, (ast.With, ast.AsyncWith, ast.For, ast.AsyncFor, ast.While)):
+            out.extend(_iter_test_asserts(stmt.body, xdist_guarded=xdist_guarded))
+            if isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
+                out.extend(_iter_test_asserts(stmt.orelse, xdist_guarded=xdist_guarded))
+        elif isinstance(stmt, ast.Try):
+            out.extend(_iter_test_asserts(stmt.body, xdist_guarded=xdist_guarded))
+            for handler in stmt.handlers:
+                out.extend(_iter_test_asserts(handler.body, xdist_guarded=xdist_guarded))
+            out.extend(_iter_test_asserts(stmt.orelse, xdist_guarded=xdist_guarded))
+            out.extend(_iter_test_asserts(stmt.finalbody, xdist_guarded=xdist_guarded))
+    return out
+
+
 def _extract_settings_max_examples(call: ast.Call, aliases: dict[str, int]) -> int | None:
     for kw in call.keywords:
         if kw.arg == "max_examples" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, int):
@@ -755,6 +876,8 @@ def check_h6_test_determinism(root: Path) -> CheckResult:
                 if not node.name.startswith("test_"):
                     continue
                 has_ci_headroom = _func_uses_ci_env(node)
+                budget_bindings: dict[str, float] = {}
+                _collect_stmt_budgets(node.body, budget_bindings)
                 if any(_decorator_is_given(d) for d in node.decorator_list) and _func_invokes_heavy_subprocess(node):
                     max_ex = _effective_hypothesis_examples(node, settings_aliases)
                     if max_ex > MAX_SUBPROCESS_HYPOTHESIS_EXAMPLES:
@@ -766,29 +889,57 @@ def check_h6_test_determinism(root: Path) -> CheckResult:
                                 f"Subprocess-heavy Hypothesis test `{node.name}` uses max_examples={max_ex} (> {MAX_SUBPROCESS_HYPOTHESIS_EXAMPLES}), risking 60s faulthandler_timeout on Windows CI.",
                             )
                         )
-                for sub in ast.walk(node):
-                    # 1. Bare tight timing assert (`<= 100ms`) without CI headroom
-                    if isinstance(sub, ast.Assert) and isinstance(sub.test, ast.Compare):
-                        left = sub.test.left
-                        if (
-                            isinstance(left, ast.Name)
-                            and left.id in TIGHT_TIMING_VARS
-                            and len(sub.test.ops) == 1
-                            and isinstance(sub.test.ops[0], (ast.Lt, ast.LtE))
-                            and len(sub.test.comparators) == 1
-                            and isinstance(sub.test.comparators[0], ast.Constant)
-                            and isinstance(sub.test.comparators[0].value, (int, float))
-                            and float(sub.test.comparators[0].value) <= TIGHT_WALL_CLOCK_MS
-                            and not has_ci_headroom
-                        ):
+                # 1. Bare tight timing asserts (`<= 100ms` without CI headroom) and unguarded CI wall-clock budgets `< 250ms`
+                for sub_assert, is_xdist_guarded in _iter_test_asserts(node.body):
+                    if not isinstance(sub_assert.test, ast.Compare):
+                        continue
+                    left = sub_assert.test.left
+                    if not (
+                        isinstance(left, ast.Name)
+                        and left.id in TIGHT_TIMING_VARS
+                        and len(sub_assert.test.ops) == 1
+                        and isinstance(sub_assert.test.ops[0], (ast.Lt, ast.LtE))
+                        and len(sub_assert.test.comparators) == 1
+                    ):
+                        continue
+                    rhs = sub_assert.test.comparators[0]
+                    ci_budget = _resolve_effective_ci_budget(rhs, budget_bindings)
+                    if ci_budget is None:
+                        continue
+                    rhs_const = _numeric_const(rhs)
+                    if left.id in WALL_CLOCK_TIMING_VARS:
+                        if is_xdist_guarded:
+                            continue
+                        if ci_budget <= TIGHT_WALL_CLOCK_MS and not has_ci_headroom:
+                            rhs_label = str(rhs.value) if isinstance(rhs, ast.Constant) else f"{ci_budget:g}"
                             findings.append(
                                 AuditFinding(
                                     "H6",
                                     "error",
-                                    f"{rel}:{sub.lineno}",
-                                    f"Bare timing assertion `{left.id} < {sub.test.comparators[0].value}` lacks CI xdist headroom.",
+                                    f"{rel}:{sub_assert.lineno}",
+                                    f"Bare timing assertion `{left.id} < {rhs_label}` lacks CI xdist headroom.",
                                 )
                             )
+                        elif ci_budget < MIN_CI_WALL_CLOCK_MS:
+                            findings.append(
+                                AuditFinding(
+                                    "H6",
+                                    "error",
+                                    f"{rel}:{sub_assert.lineno}",
+                                    f"Unguarded wall-clock assertion `{left.id} < {ci_budget:g}ms` (< {MIN_CI_WALL_CLOCK_MS:g}ms CI floor) flakes under CI xdist preemption; assert CPU time via time.thread_time() or guard with PYTEST_XDIST_WORKER.",
+                                )
+                            )
+                    elif left.id in CPU_TIMING_VARS and rhs_const is not None and ci_budget <= TIGHT_WALL_CLOCK_MS and not has_ci_headroom:
+                        rhs_label = str(rhs.value) if isinstance(rhs, ast.Constant) else f"{ci_budget:g}"
+                        findings.append(
+                            AuditFinding(
+                                "H6",
+                                "error",
+                                f"{rel}:{sub_assert.lineno}",
+                                f"Bare timing assertion `{left.id} < {rhs_label}` lacks CI xdist headroom.",
+                            )
+                        )
+                for sub in ast.walk(node):
                     # 2. `sorted(..., key=lambda x: x.mtime)` returning scalar mtime (OS coarse-mtime tie flake)
                     if (
                         isinstance(sub, ast.Call)
@@ -1055,8 +1206,64 @@ def _check_checkpoint_git_longpaths(root: Path) -> list[AuditFinding]:
     return []
 
 
+def _check_subprocess_explicit_encoding(root: Path) -> list[AuditFinding]:
+    """Require explicit encoding= on subprocess.{run,check_output,check_call,Popen}(..., text=True) calls."""
+    findings: list[AuditFinding] = []
+    scan_roots = (root / "src" / "penna", root / "tests", root / "scripts")
+    for scan_dir in scan_roots:
+        if not scan_dir.is_dir():
+            continue
+        for path in sorted(scan_dir.rglob("*.py")):
+            src = path.read_text(encoding="utf-8", errors="replace")
+            if "subprocess" not in src or ("text" not in src and "universal_newlines" not in src):
+                continue
+            try:
+                tree = ast.parse(src, filename=str(path))
+            except SyntaxError:
+                continue
+            imported_direct: dict[str, str] = {}
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom) and node.module == "subprocess":
+                    for alias in node.names:
+                        if alias.name in SUBPROCESS_TEXT_FUNCS:
+                            imported_direct[alias.asname or alias.name] = alias.name
+            rel = path.relative_to(root).as_posix()
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                method: str | None = None
+                if (
+                    isinstance(node.func, ast.Attribute)
+                    and node.func.attr in SUBPROCESS_TEXT_FUNCS
+                    and isinstance(node.func.value, ast.Name)
+                    and node.func.value.id == "subprocess"
+                ):
+                    method = node.func.attr
+                elif isinstance(node.func, ast.Name) and node.func.id in imported_direct:
+                    method = imported_direct[node.func.id]
+                if method is None:
+                    continue
+                kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg is not None}
+                text_expr = kw_map.get("text") or kw_map.get("universal_newlines")
+                if text_expr is None:
+                    continue
+                if isinstance(text_expr, ast.Constant) and text_expr.value is False:
+                    continue
+                enc_expr = kw_map.get("encoding")
+                if enc_expr is None or (isinstance(enc_expr, ast.Constant) and enc_expr.value is None):
+                    findings.append(
+                        AuditFinding(
+                            "H7",
+                            "error",
+                            f"{rel}:{node.lineno}",
+                            f"subprocess.{method}(..., text=True) omits encoding='utf-8' (crashes with UnicodeDecodeError on Windows cp1252 when child output contains UTF-8).",
+                        )
+                    )
+    return findings
+
+
 def check_h7_cross_os_ci_hygiene(root: Path) -> CheckResult:
-    """H7: Guard workflow YAML syntax, Windows ConPTY shell/SIGINT hygiene, install.ps1, and git longpaths."""
+    """H7: Guard workflow YAML syntax, Windows ConPTY shell/SIGINT hygiene, install.ps1, git longpaths, and subprocess UTF-8 encoding."""
     t0 = time.perf_counter()
     wf_findings, wf_scanned = _check_workflow_yaml_hygiene(root)
     findings: list[AuditFinding] = [
@@ -1065,6 +1272,7 @@ def check_h7_cross_os_ci_hygiene(root: Path) -> CheckResult:
         *_check_windows_console_ctrl_c_restore(root),
         *_check_install_ps1_module_free_hash(root),
         *_check_checkpoint_git_longpaths(root),
+        *_check_subprocess_explicit_encoding(root),
     ]
     dt = time.perf_counter() - t0
     ok = not any(f.severity == "error" for f in findings)
@@ -1073,7 +1281,7 @@ def check_h7_cross_os_ci_hygiene(root: Path) -> CheckResult:
         "cross-os-ci-hygiene",
         ok,
         dt,
-        f"OK ({wf_scanned} workflow(s), Windows shell/CTRL_C_EVENT, install.ps1, and git longpaths clean)"
+        f"OK ({wf_scanned} workflow(s), Windows shell/CTRL_C_EVENT, install.ps1, git longpaths, and subprocess encodings clean)"
         if ok
         else findings[0].message,
         tuple(findings),
@@ -1149,6 +1357,8 @@ def check_h8_lazy_barrel_isolation(root: Path) -> CheckResult:
             cwd=str(root),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=30,
             check=False,
         )
