@@ -182,6 +182,10 @@ _Avoid_: Remote web daemon, separate web agent core
 The composer-anchored control strip on the **Web Surface** that renders every pending tool permission and user question from the same source as sidebar attention badges, keeping approvals reachable even when originating from a **Background Subagent** or collapsed card.
 _Avoid_: Inline-only approval button, hidden tool-card prompt
 
+**Reconciliation Ledger**:
+The client-side state authority on the **Web Surface** that merges historical session snapshots with live event streams so stale fetches never overwrite active turns or discard unsent user drafts.
+_Avoid_: Naive response overwrite, client message cache, dual state store
+
 ### Context and reuse
 
 **Settings Scope**:
