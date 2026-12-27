@@ -82,8 +82,7 @@ summary:focus-visible,
 }
 
 .palette-input:focus-visible,
-.composer-input:focus-visible,
-.pill-select:focus-visible {
+.composer-input:focus-visible {
   outline: none;
 }
 
@@ -403,13 +402,6 @@ pre,
   white-space: nowrap;
 }
 
-.surface-right {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  flex-shrink: 0;
-}
-
 .pending-pill {
   font-family: var(--font-mono);
   font-size: 10.5px;
@@ -705,16 +697,6 @@ pre,
   text-overflow: ellipsis;
 }
 
-.topbar-sep {
-  color: var(--text-muted);
-}
-
-.topbar-sid {
-  font-family: var(--font-mono);
-  font-size: 11.5px;
-  color: var(--text-muted);
-}
-
 .restricted-banner {
   display: flex;
   align-items: center;
@@ -751,21 +733,6 @@ pre,
   white-space: nowrap;
 }
 
-.tag-mode-accept {
-  border-color: rgba(52, 211, 153, 0.35);
-  color: var(--mode-accept);
-}
-
-.tag-mode-plan {
-  border-color: rgba(192, 132, 252, 0.35);
-  color: var(--mode-plan);
-}
-
-.tag-mode-auto {
-  border-color: rgba(251, 191, 36, 0.35);
-  color: var(--mode-auto);
-}
-
 .tag-warn {
   border-color: rgba(251, 191, 36, 0.35);
   color: var(--amber);
@@ -776,12 +743,6 @@ pre,
   border-color: rgba(248, 113, 113, 0.4);
   color: var(--rose);
   background: var(--rose-soft);
-}
-
-.tag-ok {
-  border-color: rgba(52, 211, 153, 0.35);
-  color: var(--emerald);
-  background: var(--emerald-soft);
 }
 
 .tag-accent {
@@ -852,18 +813,6 @@ pre,
 
 .btn-warn:hover:not(:disabled) {
   background: rgba(251, 191, 36, 0.2);
-}
-
-.btn-ghost {
-  background: transparent;
-  border-color: transparent;
-  color: var(--text-secondary);
-}
-
-.btn-ghost:hover:not(:disabled) {
-  background: var(--bg-hover);
-  border-color: transparent;
-  color: var(--text-primary);
 }
 
 .btn-term.danger,
@@ -977,8 +926,7 @@ pre,
 .tag svg,
 .badge svg,
 .surface-icon svg,
-.composer-project-btn svg,
-.pill-select-icon svg {
+.composer-project-btn svg {
   flex-shrink: 0;
 }
 
@@ -1595,8 +1543,7 @@ pre,
   text-decoration: underline;
 }
 
-.code-block-wrap,
-.vblock {
+.code-block-wrap {
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
   background: #0d0c0b;
@@ -1621,8 +1568,7 @@ pre,
   margin: 8px 0;
 }
 
-.code-block-head,
-.vblock-head {
+.code-block-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1903,70 +1849,6 @@ pre,
 
 .composer-plus-btn:hover {
   background: var(--bg-hover);
-  color: var(--text-primary);
-}
-
-/* Borderless Hover Pill Selectors (Model & Mode) */
-.pill-select-wrap {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 28px;
-  padding: 0 24px 0 9px;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--text-secondary);
-  font-size: 12.5px;
-  font-weight: 500;
-  transition: background-color 120ms var(--ease-out), color 120ms var(--ease-out);
-}
-
-.pill-select-wrap:hover {
-  background: var(--bg-hover);
-  color: var(--text-primary);
-}
-
-.pill-select-wrap:focus-within {
-  outline: 1.5px solid var(--accent);
-  outline-offset: 1px;
-  background: var(--bg-hover);
-  color: var(--text-primary);
-}
-
-.pill-select-icon {
-  display: inline-flex;
-  align-items: center;
-  flex-shrink: 0;
-  pointer-events: none;
-}
-
-.pill-select-chevron {
-  position: absolute;
-  right: 7px;
-  pointer-events: none;
-  color: var(--text-muted);
-  display: inline-flex;
-}
-
-.pill-select {
-  appearance: none;
-  -webkit-appearance: none;
-  background: transparent;
-  border: none;
-  color: inherit;
-  font-size: 12.5px;
-  font-weight: 500;
-  padding: 0;
-  margin: 0;
-  cursor: pointer;
-  outline: none;
-  max-width: 180px;
-  text-overflow: ellipsis;
-}
-
-.pill-select option {
-  background: #1b1917;
   color: var(--text-primary);
 }
 
@@ -2876,25 +2758,6 @@ pre,
   border-color: var(--rose);
   color: var(--rose);
   background: var(--rose-soft);
-}
-
-.composer-tool-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  background: var(--bg-panel);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  padding: 2px 7px;
-  font-family: var(--font-mono);
-  font-size: 11px;
-  color: var(--text-secondary);
-  transition: border-color 120ms var(--ease-out), color 120ms var(--ease-out);
-}
-
-.composer-tool-btn:hover {
-  border-color: var(--accent);
-  color: var(--accent-text);
 }
 
 .mention-popover {
