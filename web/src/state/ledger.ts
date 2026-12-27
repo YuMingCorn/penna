@@ -119,7 +119,7 @@ export function reconcileSessionSnapshot(
     return null;
   }
   const base = prev ?? createEmptyEntry(incoming.projectId, incoming.sessionId);
-  if (prev && fetchRequestedAt < prev.entryFence) {
+  if (prev && prev.entryFence > 0 && fetchRequestedAt <= prev.entryFence) {
     // Metadata-only refresh is safe; do not clobber newer message list
     return {
       ...base,

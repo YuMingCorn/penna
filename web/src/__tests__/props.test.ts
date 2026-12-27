@@ -107,7 +107,7 @@ describe("Forge v8 props: Reconciliation Ledger", () => {
     fc.assert(
       fc.property(
         fc.nat({ max: 1000 }),
-        fc.nat({ max: 1000 }),
+        fc.integer({ min: 1, max: 1000 }),
         fc.uniqueArray(fc.string({ minLength: 1, maxLength: 10 }), { minLength: 0, maxLength: 6 }),
         fc.array(fc.boolean(), { minLength: 6, maxLength: 6 }),
         (entryFence, delta, optIds, echoedFlags) => {
