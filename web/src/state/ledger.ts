@@ -120,7 +120,6 @@ export function reconcileSessionSnapshot(
   }
   const base = prev ?? createEmptyEntry(incoming.projectId, incoming.sessionId);
   if (prev && prev.entryFence > 0 && fetchRequestedAt <= prev.entryFence) {
-    // Metadata-only refresh is safe; do not clobber newer message list
     return {
       ...base,
       availableModels: incoming.availableModels.length ? incoming.availableModels : base.availableModels,
@@ -129,7 +128,6 @@ export function reconcileSessionSnapshot(
     };
   }
 
-  // Keep any still-pending optimistic user messages not yet echoed in server snapshot
   let hasPending = false;
   for (let i = 0; i < base.messages.length; i++) {
     const m = base.messages[i];

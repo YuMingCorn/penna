@@ -48,6 +48,12 @@ function webSourceHashPlugin(): Plugin {
     name: "penna-web-source-hash",
     closeBundle() {
       fs.mkdirSync(OUT_DIR, { recursive: true });
+      const indexPath = path.join(OUT_DIR, "index.html");
+      if (fs.existsSync(indexPath)) {
+        const raw = fs.readFileSync(indexPath, "utf8");
+        const normalized = raw.replace(/\r+\n/g, "\n").replace(/\r/g, "\n");
+        if (normalized !== raw) fs.writeFileSync(indexPath, normalized, "utf8");
+      }
       fs.writeFileSync(path.join(OUT_DIR, "build-hash.txt"), `${computeWebSourceHash()}\n`, "utf8");
     },
   };

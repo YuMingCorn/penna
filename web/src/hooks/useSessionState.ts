@@ -56,7 +56,6 @@ export function useSessionState({
   const [activeSessionId, setActiveSessionId] = useState("");
   const [trustModalProjectId, setTrustModalProjectId] = useState<string | null>(null);
 
-  // Single Reconciliation Ledger keyed by sessionId
   const [ledger, setLedger] = useState<Record<string, SessionLedgerEntry>>({});
   const [runningSessions, setRunningSessions] = useState<Set<string>>(new Set());
   const [stoppingSessions, setStoppingSessions] = useState<Set<string>>(new Set());

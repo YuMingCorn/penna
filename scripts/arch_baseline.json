@@ -370,7 +370,7 @@
     "context/compact.py": 1676,
     "context/memory/extract.py": 1507,
     "context/memory/store.py": 2174,
-    "context/session.py": 1562,
+    "context/session.py": 1561,
     "model/pool.py": 2088,
     "permission/engine.py": 1817,
     "utils/attachments.py": 1580
@@ -385,7 +385,7 @@
   },
   "web_oversized_files": {
     "components/ModelsSettingsPanel.tsx": 807,
-    "markdown/parser.ts": 1116
+    "markdown/parser.ts": 1086
   },
   "mypy_cli_errors": {
     "cli/acp.py": 3,
@@ -567,7 +567,7 @@
       "max_total_modules": 119,
       "max_penna_modules": 10,
       "max_tracemalloc_kib": 3343.6,
-      "max_median_ms": 143.9,
+      "max_median_ms": 143.3,
       "known_penna_modules": [
         "penna",
         "penna.cli",

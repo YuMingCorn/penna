@@ -153,8 +153,7 @@ def _warn_session_io(path: Path, exc: OSError) -> None:
 
 
 @contextmanager
-def _session_file_lock(session_path: Path, timeout_s: float = SESSION_LOCK_SECONDS, *,
-                       lock_path: Path | None = None, lock_key: str | None = None) -> Iterator[None]:
+def _session_file_lock(session_path: Path, timeout_s: float = SESSION_LOCK_SECONDS, *, lock_path: Path | None = None, lock_key: str | None = None) -> Iterator[None]:
     """Cross-process lock (`session.lock` or legacy `<session_id>.lock`), re-entrant within the same thread."""
     resolved_lock = lock_path if lock_path is not None else SessionLayout.from_wal_path(session_path).lock_path
     held: dict[str, int] | None = getattr(_SESSION_LOCK_STATE, "held", None)
@@ -165,16 +164,20 @@ def _session_file_lock(session_path: Path, timeout_s: float = SESSION_LOCK_SECON
     depth = held.get(key, 0)
     if depth > 0:
         held[key] = depth + 1
-        try: yield
-        finally: held[key] = depth
+        try:
+            yield
+        finally:
+            held[key] = depth
         return
     held[key] = 1
     try:
         with file_lock(resolved_lock, timeout_s, create_parent=True):
             yield
     finally:
-        if held[key] <= 1: held.pop(key, None)
-        else: held[key] -= 1
+        if held[key] <= 1:
+            held.pop(key, None)
+        else:
+            held[key] -= 1
 
 
 def _is_session_lock_held(session_path: Path) -> bool:
@@ -383,8 +386,7 @@ def _fsync_path(path: Path) -> None:
         os.close(fd)
 
 
-def _append_batch_raw(path: Path, recs: Sequence[dict[str, object]], *,
-                      fsync: bool = True, lock_held: bool = False) -> None:
+def _append_batch_raw(path: Path, recs: Sequence[dict[str, object]], *, fsync: bool = True, lock_held: bool = False) -> None:
     if not recs:
         return
     payload = "".join(dumps_utf8_safe(rec) + "\n" for rec in recs)
@@ -1284,9 +1286,8 @@ class Session:
             return
         self.flush(timeout=5.0)
         try:
-            with _session_file_lock(self.path, lock_path=self._lock_path, lock_key=self._lock_key):
-                with self._io_lock:
-                    self._flush_pending_locked(force_sync=True)
+            with _session_file_lock(self.path, lock_path=self._lock_path, lock_key=self._lock_key), self._io_lock:
+                self._flush_pending_locked(force_sync=True)
         except OSError as exc:
             self._disable_persistence(exc)
         self._wait_bg_fsync(timeout=5.0)
@@ -1295,11 +1296,10 @@ class Session:
         if self.persist:
             self.flush(timeout=5.0)
             try:
-                with _session_file_lock(self.path, lock_path=self._lock_path, lock_key=self._lock_key):
-                    with self._io_lock:
-                        self._flush_pending_locked()
-                        if self.persist:
-                            self._write_record_locked(rec)
+                with _session_file_lock(self.path, lock_path=self._lock_path, lock_key=self._lock_key), self._io_lock:
+                    self._flush_pending_locked()
+                    if self.persist:
+                        self._write_record_locked(rec)
             except OSError as exc:
                 self._disable_persistence(exc)
         self._apply(rec)

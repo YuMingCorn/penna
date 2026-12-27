@@ -131,7 +131,6 @@ export function useWebSocketStream({
 
   clearSessionDeltaBufRef.current = clearSessionDeltaBuf;
 
-  // Flush coalesced streaming deltas on animation frames with gentle burst pacing.
   const flushDeltas = useCallback(() => {
     deltaRafRef.current = null;
     const textMap = deltaBufRef.current.text;
@@ -645,7 +644,6 @@ export function useWebSocketStream({
     ]
   );
 
-  // Initial load + WebSocket lifecycle
   useEffect(() => {
     const client = new PennaWsClient(handleWsFrame, setWsStatus);
     wsRef.current = client;
@@ -668,7 +666,6 @@ export function useWebSocketStream({
             setActiveSessionId(created.sessionId);
             await loadSessionDetail(firstProj.id, created.sessionId);
           } catch {
-            // Leave empty state
           }
         }
       }

@@ -40,6 +40,39 @@ const TAB_SHORTCUT_ORDER: ViewTab[] = [
   "plugins",
 ];
 
+class PanelErrorBoundary extends React.Component<
+  { resetKey: string; children: React.ReactNode },
+  { hasError: boolean }
+> {
+  state = { hasError: false };
+
+  static getDerivedStateFromError(): { hasError: boolean } {
+    return { hasError: true };
+  }
+
+  componentDidUpdate(prevProps: { resetKey: string }): void {
+    if (this.state.hasError && prevProps.resetKey !== this.props.resetKey) {
+      this.setState({ hasError: false });
+    }
+  }
+
+  render(): React.ReactNode {
+    if (this.state.hasError) {
+      return (
+        <div role="alert" style={{ padding: 24, display: "grid", gap: 12, justifyItems: "start" }}>
+          <p style={{ margin: 0, color: "var(--text-primary)" }}>
+            面板載入失敗，請重新載入頁面再試。
+          </p>
+          <button type="button" className="btn" onClick={() => window.location.reload()}>
+            重新載入
+          </button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 export const App: React.FC = () => {
   const [activeTab, setActiveTab] = useState<ViewTab>("chat");
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -404,7 +437,8 @@ export const App: React.FC = () => {
             />
           )}
 
-          <Suspense fallback={null}>
+          <PanelErrorBoundary resetKey={activeTab}>
+            <Suspense fallback={null}>
             {activeTab === "files" && (
               <FilesView
                 projectId={activeProjectId}
@@ -463,7 +497,8 @@ export const App: React.FC = () => {
                 onPluginsChanged={bumpSlashCatalogVersion}
               />
             )}
-          </Suspense>
+            </Suspense>
+          </PanelErrorBoundary>
         </div>
       </div>
 

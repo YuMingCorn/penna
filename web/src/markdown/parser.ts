@@ -222,7 +222,6 @@ function hasTablePipe(line: string): boolean {
 function splitTableRow(line: string): string[] {
   let s = line.trim();
   if (s.startsWith("|")) s = s.slice(1);
-  // Drop trailing unescaped pipe.
   let bsCount = 0;
   for (let i = s.length - 2; i >= 0 && s[i] === "\\"; i--) bsCount += 1;
   if (s.endsWith("|") && bsCount % 2 === 0) s = s.slice(0, -1);
@@ -399,7 +398,8 @@ function parseListBlock(
   startIdx: number,
   streaming: boolean,
   key: string,
-  first: ListItemMatch
+  first: ListItemMatch,
+  partialState?: { used: boolean }
 ): { block: MdBlock; nextIdx: number } {
   const baseIndent = first.indent;
   const ordered = first.ordered;
@@ -469,7 +469,7 @@ function parseListBlock(
         }
         const dedent = Number.isFinite(minSubIndent) ? minSubIndent : baseIndent + 2;
         const dedented = subLines.map((sl) => (isBlankLine(sl) ? "" : stripIndent(sl, dedent)));
-        children = parseBlocksInternal(dedented, streaming, `${key}-i${items.length}`);
+        children = parseBlocksInternal(dedented, streaming, `${key}-i${items.length}`, 0, undefined, partialState);
       }
     }
 
@@ -494,12 +494,14 @@ function parseBlocksInternal(
   streaming: boolean,
   keyPrefix: string,
   keyOffset = 0,
-  cp?: SafeCheckpoint
+  cp?: SafeCheckpoint,
+  partialState?: { used: boolean }
 ): MdBlock[] {
   const blocks: MdBlock[] = [];
   let i = 0;
+  let tainted = false;
   const markSafe = (tailIdx: number, guardIdx: number) => {
-    if (cp && guardIdx < lines.length) {
+    if (cp && !tainted && guardIdx < lines.length) {
       cp.blockCount = blocks.length;
       cp.tailLineIdx = tailIdx;
       cp.guardLineIdx = guardIdx;
@@ -510,7 +512,6 @@ function parseBlocksInternal(
     const line = lines[i];
     if (isBlankLine(line)) { i += 1; continue; }
 
-    // 1. Fenced code block.
     const fence = matchFenceOpen(line);
     if (fence !== null) {
       i += 1;
@@ -526,7 +527,6 @@ function parseBlocksInternal(
       continue;
     }
 
-    // 2. Heading (single line; never swallows following lines).
     const heading = matchHeading(line);
     if (heading !== null) {
       blocks.push({ kind: "heading", level: heading.level, text: heading.text, key: makeKey(keyPrefix, keyOffset + blocks.length, "heading") });
@@ -535,7 +535,6 @@ function parseBlocksInternal(
       continue;
     }
 
-    // 3. Horizontal rule.
     if (isHorizontalRule(line)) {
       blocks.push({ kind: "hr", key: makeKey(keyPrefix, keyOffset + blocks.length, "hr") });
       i += 1;
@@ -543,17 +542,17 @@ function parseBlocksInternal(
       continue;
     }
 
-    // 4. Blockquote.
     if (isBlockquoteLine(line)) {
       const inner: string[] = [];
       while (i < lines.length && isBlockquoteLine(lines[i])) { inner.push(stripBlockquotePrefix(lines[i])); i += 1; }
       const key = makeKey(keyPrefix, keyOffset + blocks.length, "blockquote");
-      blocks.push({ kind: "blockquote", blocks: parseBlocksInternal(inner, streaming, key), key });
-      markSafe(i, i + 1);
+      const innerState = streaming ? { used: false } : undefined;
+      blocks.push({ kind: "blockquote", blocks: parseBlocksInternal(inner, streaming, key, 0, undefined, innerState), key });
+      if (innerState?.used) { tainted = true; if (partialState) partialState.used = true; }
+      else markSafe(i, i + 1);
       continue;
     }
 
-    // 5. GFM Table (with streaming recovery for partial delimiter / ragged rows).
     const completeTable = matchCompleteTable(lines, i);
     if (completeTable !== null) {
       const { headers, alignments } = completeTable;
@@ -576,24 +575,26 @@ function parseBlocksInternal(
     if (streaming) {
       const partialTable = matchPartialStreamingTable(lines, i);
       if (partialTable !== null) {
+        tainted = true;
+        if (partialState) partialState.used = true;
         blocks.push({ kind: "table", headers: partialTable.headers, alignments: partialTable.alignments, rows: [], key: makeKey(keyPrefix, keyOffset + blocks.length, "table") });
         i += 2;
         continue;
       }
     }
 
-    // 6. Ordered / unordered / task lists (with nested sublists).
     const listMatch = matchListItem(line, true);
     if (listMatch !== null) {
       const key = makeKey(keyPrefix, keyOffset + blocks.length, "list");
-      const { block, nextIdx } = parseListBlock(lines, i, streaming, key, listMatch);
+      const innerState = streaming ? { used: false } : undefined;
+      const { block, nextIdx } = parseListBlock(lines, i, streaming, key, listMatch, innerState);
       blocks.push(block);
       i = nextIdx;
-      markSafe(i, i + 1);
+      if (innerState?.used) { tainted = true; if (partialState) partialState.used = true; }
+      else markSafe(i, i + 1);
       continue;
     }
 
-    // 7. Paragraph: stop as soon as the next line starts any block construct.
     const paraLines: string[] = [line];
     i += 1;
     while (i < lines.length && !isBlockStarterLine(lines, i, streaming)) { paraLines.push(lines[i]); i += 1; }
@@ -623,6 +624,7 @@ export function parseMarkdownBlocks(rawText: string, options?: { streaming?: boo
   const normalized = rawText.includes("\r") ? rawText.replace(/\r\n/g, "\n").replace(/\r/g, "\n") : rawText;
   if (isBlankLine(normalized)) return [];
   const streaming = options?.streaming ?? false;
+  if (!streaming) return parseBlocksInternal(normalized.split("\n"), false, "");
 
   let hitIdx = -1;
   let bestTail = -1;

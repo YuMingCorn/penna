@@ -1,4 +1,4 @@
-"""Pure Web Studio message, attachment, timeline, checkpoint, and controller projection helpers."""
+"""Web Studio message, attachment, timeline, checkpoint, and controller projection helpers; stores embedded data-URL images via the attachment store."""
 
 from __future__ import annotations
 

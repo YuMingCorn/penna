@@ -608,7 +608,6 @@ def _scan_imports_and_deferred(
 
     walk_runtime(mod.tree.body, False)
 
-    # Cross-module private imports and private aliasing of internal exports (including inside TYPE_CHECKING)
     for node in ast.walk(mod.tree):
         if isinstance(node, ast.ImportFrom) and (
             node.level > 0

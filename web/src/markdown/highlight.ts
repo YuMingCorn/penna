@@ -540,7 +540,6 @@ function tokenizeGeneral(line: string, lang: Exclude<LangFamily, "html" | "yaml"
     const code = ch.charCodeAt(0);
     const flags = code < 128 ? CHAR_FLAGS[code] : 0;
 
-    // Whitespace.
     if (flags & CC_WS) {
       let wsEnd = i + 1;
       while (wsEnd < len) {
@@ -553,7 +552,6 @@ function tokenizeGeneral(line: string, lang: Exclude<LangFamily, "html" | "yaml"
       continue;
     }
 
-    // Comments.
     if (allowSlashComment && code === 47 && line.charCodeAt(i + 1) === 47) {
       emit("com", line.slice(i));
       break;
@@ -580,7 +578,6 @@ function tokenizeGeneral(line: string, lang: Exclude<LangFamily, "html" | "yaml"
       break;
     }
 
-    // CSS hex colors.
     if (isCss && code === 35 && i + 1 < len && isHexDigit(line[i + 1])) {
       let end = i + 1;
       while (end < len && isHexDigit(line[end])) end += 1;
@@ -590,7 +587,6 @@ function tokenizeGeneral(line: string, lang: Exclude<LangFamily, "html" | "yaml"
       continue;
     }
 
-    // Python string prefixes (f"...", r'...', rb"...", etc.).
     if (isPy && (ch === "f" || ch === "r" || ch === "b" || ch === "u" || ch === "F" || ch === "R" || ch === "B" || ch === "U")) {
       const next = line[i + 1];
       const next2 = line[i + 2];
@@ -614,7 +610,6 @@ function tokenizeGeneral(line: string, lang: Exclude<LangFamily, "html" | "yaml"
       }
     }
 
-    // Decorators in Python / at-rules in CSS.
     if (code === 64 && (isPy || isCss)) {
       let end = i + 1;
       while (end < len && (isIdentPart(line[end]) || line[end] === "-")) end += 1;
@@ -626,7 +621,6 @@ function tokenizeGeneral(line: string, lang: Exclude<LangFamily, "html" | "yaml"
       }
     }
 
-    // Shell variables ($VAR / ${VAR}) and CLI flags (--flag).
     if (isSh && code === 36) {
       if (line.charCodeAt(i + 1) === 123) {
         const close = line.indexOf("}", i + 2);
@@ -657,7 +651,6 @@ function tokenizeGeneral(line: string, lang: Exclude<LangFamily, "html" | "yaml"
       }
     }
 
-    // Strings (JSON keys followed by ':' are highlighted as "prop").
     if (code === 34 || code === 39 || (allowBacktick && code === 96)) {
       if (lang === "rust" && code === 39) {
         let end = i + 1;
@@ -677,7 +670,6 @@ function tokenizeGeneral(line: string, lang: Exclude<LangFamily, "html" | "yaml"
       continue;
     }
 
-    // Numbers.
     if (flags & CC_DIGIT) {
       const end = scanNumber(line, i);
       emit("num", line.slice(i, end));
@@ -686,7 +678,6 @@ function tokenizeGeneral(line: string, lang: Exclude<LangFamily, "html" | "yaml"
       continue;
     }
 
-    // CSS custom / regular properties before ':'.
     if (isCss && ((code === 45 && line.charCodeAt(i + 1) === 45) || (flags & CC_IDENT_START))) {
       let end = i;
       while (end < len && (isIdentPart(line[end]) || line[end] === "-")) end += 1;
@@ -701,7 +692,6 @@ function tokenizeGeneral(line: string, lang: Exclude<LangFamily, "html" | "yaml"
       continue;
     }
 
-    // Identifiers, keywords, functions, types, properties.
     if (flags & CC_IDENT_START) {
       let end = i + 1;
       while (end < len) {
@@ -723,7 +713,6 @@ function tokenizeGeneral(line: string, lang: Exclude<LangFamily, "html" | "yaml"
       continue;
     }
 
-    // Punctuation & operators.
     if (flags & CC_PUNC) {
       emit("punc", ch);
       lastSigChar = ch;

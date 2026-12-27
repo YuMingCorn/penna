@@ -206,6 +206,60 @@ describe("Forge v8 speed equivalence: markdown streaming prefix cache", () => {
     );
   });
 
+  it("does not leak partial streaming tables from blockquote or list containers into final or later parses", () => {
+    const cases = [
+      "> a|b\n> |-\n\nnext",
+      "- item\n\n  a|b\n  |-\nnext\n\nmore",
+      "> - a|b\n>   |-\n\nnext",
+    ];
+    for (const doc of cases) {
+      const streamingActuals: MdBlock[][] = [];
+      flushStreamCache();
+      for (let len = 1; len <= doc.length; len++) {
+        streamingActuals.push(parseMarkdownBlocks(doc.slice(0, len), { streaming: true }));
+      }
+      const finalActual = parseMarkdownBlocks(doc, { streaming: false });
+      for (let len = 1; len <= doc.length; len++) {
+        expect(streamingActuals[len - 1]).toEqual(parseUncached(doc.slice(0, len), true));
+      }
+      expect(finalActual).toEqual(parseUncached(doc, false));
+    }
+    flushStreamCache();
+    parseMarkdownBlocks("> a|b\n> |-\n\nnext", { streaming: true });
+    const bqFinal = parseMarkdownBlocks("> a|b\n> |-\n\nnext", { streaming: false });
+    expect(bqFinal[0]?.kind).toBe("blockquote");
+    if (bqFinal[0]?.kind === "blockquote") {
+      expect(bqFinal[0].blocks[0]?.kind).toBe("paragraph");
+    }
+  });
+
+  it("satisfies fast-check streaming prefixes ending in streaming:false match fresh final parse", () => {
+    const containerArb = fc.constantFrom(
+      "> a|b\n> |-\n",
+      "> - a|b\n>   |-\n",
+      "- item\n\n  a|b\n  |-\n",
+      "# H\n\n",
+      "text line\n",
+      "a|b\n|-\n",
+      "next\n\n",
+      "more\n"
+    );
+
+    fc.assert(
+      fc.property(fc.array(containerArb, { minLength: 1, maxLength: 6 }), (parts) => {
+        const doc = parts.join("");
+        flushStreamCache();
+        for (let len = 1; len <= doc.length; len++) {
+          parseMarkdownBlocks(doc.slice(0, len), { streaming: true });
+        }
+        const finalActual = parseMarkdownBlocks(doc, { streaming: false });
+        const finalExpected = parseUncached(doc, false);
+        expect(finalActual).toEqual(finalExpected);
+      }),
+      { numRuns: 100 }
+    );
+  });
+
   it("preserves recoverStreamingInline behavior across plain and marker-heavy inputs", () => {
     expect(recoverStreamingInline("")).toBe("");
     expect(recoverStreamingInline("plain text with no markers 123")).toBe(

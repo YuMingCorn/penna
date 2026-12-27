@@ -233,11 +233,6 @@ def _real_path_lenient_str(candidate: str) -> str:
         return resolved
 
 
-def _real_path_lenient(candidate: Path) -> Path:
-    """Resolve symlinks along the deepest existing ancestor, then reattach non-existent tail segments."""
-    return Path(_real_path_lenient_str(str(candidate)))
-
-
 def _is_within_str(path_str: str, root_str: str) -> bool:
     if root_str and path_str.startswith(root_str):
         rlen = len(root_str)
@@ -258,10 +253,6 @@ def _is_within_str(path_str: str, root_str: str) -> bool:
     if not rel or rel == ".." or rel.startswith(".." + os.sep) or (os.altsep and rel.startswith(".." + os.altsep)):
         return False
     return not os.path.isabs(rel)
-
-
-def _is_within(path: Path, root: Path) -> bool:
-    return _is_within_str(str(path), str(root))
 
 
 def contain_path(

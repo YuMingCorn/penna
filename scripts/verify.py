@@ -382,7 +382,6 @@ def run_tier(
     if not skip_web:
         results.extend(_run_web_steps(root, tier=tier))
 
-    # 5. Tests (optional testmon in Tier 0, full offline pytest in Tier 2)
     if with_testmon and tier in ("fast", "precommit"):
         results.append(
             _run_step(
