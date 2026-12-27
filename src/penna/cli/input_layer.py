@@ -271,12 +271,6 @@ class WaitingLines(asyncio.Queue):
         self._changed()
         return line
 
-    def pop_last(self, accept: Callable[[QueueItem], bool] = lambda line: True) -> QueueItem | None:
-        found = self.peek_highest(accept)
-        if found is None:
-            return None
-        return self.pop_at(found[1])
-
 
 class InputRouter:
     def __init__(
@@ -356,10 +350,6 @@ class InputRouter:
     @property
     def steer_live(self) -> bool:
         return self._steer.live
-
-    @property
-    def steer_draft(self) -> str:
-        return self._steer.draft_text
 
     def set_commands(self, commands: list[tuple[str, str]]) -> None:
         self._commands = list(commands)

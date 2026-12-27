@@ -233,10 +233,6 @@ class BackgroundPermissionQueue:
         self._handler: Callable[[BackgroundPermissionRequest], Any] | None = None
         self._pending: dict[str, BackgroundPermissionRequest] = {}
 
-    @property
-    def has_handler(self) -> bool:
-        return self._handler is not None
-
     def set_handler(self, handler: Callable[[BackgroundPermissionRequest], Any] | None) -> None:
         self._handler = handler
         if handler is None:
@@ -244,9 +240,6 @@ class BackgroundPermissionQueue:
 
     def pending(self) -> list[BackgroundPermissionRequest]:
         return list(self._pending.values())
-
-    def pending_count(self) -> int:
-        return len(self._pending)
 
     @staticmethod
     def _coerce_decision(value: object) -> BackgroundPermissionDecision | None:

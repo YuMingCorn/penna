@@ -210,10 +210,6 @@ class SandboxAllowlistProxy:
             raise RuntimeError("SandboxAllowlistProxy is not started")
         return f"http://127.0.0.1:{self.port}"
 
-    def proxy_env(self) -> dict[str, str]:
-        """Return standard HTTP(S) proxy environment variables pointing at this loopback server."""
-        return proxy_env_for_url(self.url)
-
     async def start(self) -> str:
         if self._server is not None:
             return self.url

@@ -6,7 +6,7 @@ depends only on stdlib, `prompt_toolkit.buffer`, `common`, `slider`, and `theme`
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -25,7 +25,6 @@ from penna.cli.panels.common import (
 from penna.cli.slider import (
     SliderSpec,
     render_slider_bar,
-    slider_value_label,
     step_slider,
 )
 from penna.cli.theme import current_theme
@@ -701,9 +700,6 @@ class SliderControl:
 
     def step(self, key: str) -> tuple[KeyAction, int]:
         return step_slider_key(self.spec, self.index, key)
-
-    def value_label(self, current: object, *, format_custom: Callable[[Any], str] | None = None) -> str:
-        return slider_value_label(self.spec, current, format_custom=format_custom)
 
     def render(
         self,

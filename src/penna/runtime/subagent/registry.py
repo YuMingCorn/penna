@@ -181,20 +181,6 @@ class AgentRegistry:
         self._notify()
         return activity_id
 
-    def update_activity(self, activity_id: str, *, summary: str | None = None, model: str | None = None) -> None:
-        entry = self._entries.get(activity_id)
-        if entry is None or entry.status not in ACTIVE_STATUSES:
-            return
-        changed = False
-        if summary is not None and entry.activity != summary:
-            entry.activity = summary
-            changed = True
-        if model is not None and entry.model != model:
-            entry.model = model
-            changed = True
-        if changed:
-            self._notify()
-
     def set_status(
         self,
         name: str,

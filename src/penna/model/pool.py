@@ -1007,11 +1007,6 @@ class ModelPool:
             return target
         return self.lead_node_name()
 
-    def for_node(self, name: str) -> OpenAIModel | ModelClient:
-        if name not in self.models:
-            raise KeyError(f"Unknown model node {name!r}; available: {', '.join(self.models)}")
-        return self.models[name]
-
     def _role_model(self, role: str, node: str) -> OpenAIModel | RoleModel | ModelClient:
         overrides = self.role_sampling.get(role)
         priority = PRIORITY_LEAD if role == "lead" else None

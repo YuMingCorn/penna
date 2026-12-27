@@ -164,5 +164,4 @@ def ask_user_tools() -> list[Tool]:
         obj({"questions": {"type": "array", "items": question,
                            "description": f"1-{MAX_QUESTIONS} questions"}}, ["questions"]),
         _run, kind="other", read_only=False, auto_allow=True, needs_user=True,
-        timeout_s=float_constant("MAX_TOOL_TIMEOUT"),
-        render_call_fn=lambda args: f"AskUser({call_headers(args)})", render_result_fn=result_summary)]
+        timeout_s=float_constant("MAX_TOOL_TIMEOUT"))]
