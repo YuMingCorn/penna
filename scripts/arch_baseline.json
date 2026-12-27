@@ -86,7 +86,7 @@
     "trace/recorder.py": 1
   },
   "any_usage": {
-    "cli/acp.py": 58,
+    "cli/acp.py": 56,
     "cli/app.py": 9,
     "cli/commands/model_ops.py": 7,
     "cli/commands/registry.py": 5,
@@ -100,7 +100,7 @@
     "cli/panels/model.py": 6,
     "cli/panels/panel.py": 21,
     "cli/panels/plugins.py": 5,
-    "cli/panels/widgets.py": 3,
+    "cli/panels/widgets.py": 2,
     "cli/render/json_out.py": 2,
     "cli/render/renderer.py": 2,
     "cli/render/tools.py": 10,
@@ -162,7 +162,7 @@
     "task/runner.py": 3,
     "task/store.py": 7,
     "tools/ask_user.py": 2,
-    "tools/base.py": 22,
+    "tools/base.py": 20,
     "tools/bash.py": 6,
     "tools/browser.py": 5,
     "tools/files/edit.py": 4,
@@ -365,13 +365,13 @@
   "oversized_modules": {
     "cli/commands/session_cmd.py": 1821,
     "cli/panels/model.py": 1523,
-    "cli/panels/panel.py": 1823,
-    "cli/screen/fullscreen.py": 1904,
+    "cli/panels/panel.py": 1816,
+    "cli/screen/fullscreen.py": 1900,
     "context/compact.py": 1676,
     "context/memory/extract.py": 1507,
     "context/memory/store.py": 2174,
     "context/session.py": 1561,
-    "model/pool.py": 2088,
+    "model/pool.py": 2083,
     "permission/engine.py": 1817,
     "utils/attachments.py": 1580
   },
@@ -602,7 +602,7 @@
       ],
       "max_total_modules": 373,
       "max_penna_modules": 19,
-      "max_tracemalloc_kib": 17487.2,
+      "max_tracemalloc_kib": 17485.5,
       "max_median_ms": 366.1,
       "known_penna_modules": [
         "penna",

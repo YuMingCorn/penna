@@ -92,12 +92,6 @@ class JsonRpcError(Exception):
         self.message = message
         self.data = data
 
-    def to_payload(self) -> dict[str, Any]:
-        err: dict[str, Any] = {"code": self.code, "message": self.message}
-        if self.data is not None:
-            err["data"] = self.data
-        return err
-
 
 def jsonrpc_result(req_id: object, result: object) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "id": req_id, "result": result}

@@ -275,14 +275,6 @@ def env_present(name: str) -> bool:
     return name in os.environ
 
 
-def env_first(*names: str, default: str = "") -> str:
-    for name in names:
-        val = os.environ.get(name, "").strip()
-        if val:
-            return val
-    return default
-
-
 def env_copy(extra: Mapping[str, str] | None = None) -> dict[str, str]:
     out = dict(os.environ)
     if extra:

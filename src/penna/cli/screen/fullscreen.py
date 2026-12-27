@@ -1308,10 +1308,6 @@ class FullScreen:
         self._status_cache = (cache_at, self._writes, reserved_cells, frags)
         return frags
 
-    @property
-    def select_mode(self) -> bool:
-        return not self._mouse_enabled
-
     def toggle_select_mode(self) -> bool:
         """F2：切換終端機原生選取模式（關閉/重新開啟滑鼠擷取）。回傳目前是否處於選取模式。"""
         self._mouse_enabled = not self._mouse_enabled

@@ -984,13 +984,6 @@ class SettingsPanel:
         self.rows = self._rows_fn()
         self._cache.clear()
 
-    def probe_selected(self) -> None:
-        name = self.selected_model_node()
-        if name is None:
-            self.message = (MUTED, "請先選擇要探測的節點，或使用 [全部探測]")
-            return
-        self._start_probes([name])
-
     def probe_all(self) -> None:
         names = [n.name for n in self.models_snap.nodes]
         if not names:
