@@ -384,8 +384,6 @@
     "web/manager.py": 32
   },
   "web_oversized_files": {
-    "App.tsx": 1952,
-    "components/ChatView.tsx": 2809,
     "components/ModelsSettingsPanel.tsx": 807,
     "markdown/parser.ts": 1116
   },
@@ -660,7 +658,7 @@
       "max_total_modules": 88,
       "max_penna_modules": 2,
       "max_tracemalloc_kib": 286.7,
-      "max_median_ms": 118.6,
+      "max_median_ms": 118.5,
       "known_penna_modules": [
         "penna",
         "penna.cli"
