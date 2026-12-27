@@ -24,7 +24,7 @@ __all__ = [
 ApprovalAction = Literal["allow_once", "allow_always", "deny"]
 
 
-@dataclass
+@dataclass(slots=True)
 class PendingApproval:
     """Pending tool-approval request shared by sidebar badges and the Approval Bar."""
 
@@ -60,7 +60,7 @@ class PendingApproval:
         }
 
 
-@dataclass
+@dataclass(slots=True)
 class PendingQuestion:
     """Pending AskUser request rendered in the composer Approval Bar."""
 

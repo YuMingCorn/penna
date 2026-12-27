@@ -18,7 +18,7 @@ from penna.trace._redaction import (
     redact_value,
     safe_trace_path,
 )
-from penna.trace._redaction import valid_sha as _require_valid_sha
+from penna.trace._redaction import valid_sha as require_valid_sha
 from penna.utils.redact import redact_secrets
 
 _COMPACTION_TYPES = frozenset({
@@ -51,7 +51,7 @@ _CACHE_DROP_RATIO = 0.5
 
 def valid_sha(raw: object) -> str | None:
     try:
-        return _require_valid_sha(raw)
+        return require_valid_sha(raw)
     except ValueError:
         return None
 

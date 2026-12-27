@@ -100,7 +100,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any, NamedTuple, Protocol
 
-from penna import __version__ as _PENNA_VERSION
+from penna import __version__ as PENNA_VERSION
 from penna.config.primitives import mask_url_password
 from penna.model.structured import OutputSchema, call_stream
 from penna.trace.observability import (
@@ -111,7 +111,7 @@ from penna.trace.observability import (
     sample_resources,
 )
 from penna.utils import events as ev
-from penna.utils.async_ops import has_running_loop as _has_running_loop
+from penna.utils.async_ops import has_running_loop
 from penna.utils.file_lock import file_lock
 from penna.utils.json_text import dumps_utf8_safe
 from penna.utils.private_files import PRIVATE_DIR_MODE
@@ -375,8 +375,8 @@ def _cached_source_sha() -> str:
 
 def _harness_version() -> str:
     """執行中的原始碼版本。用 penna.__version__：可編輯安裝時，套件中繼資料停在上次安裝的版本。"""
-    if _PENNA_VERSION:
-        return str(_PENNA_VERSION)
+    if PENNA_VERSION:
+        return str(PENNA_VERSION)
     try:
         from importlib.metadata import version
         return version("penna")
@@ -687,7 +687,7 @@ class Trace:
         """寫一行紀錄；回傳它的序號。每個序號只有一行，序號嚴格遞增。
         file_template（例如 "outputs/{seq:06d}-Bash.txt"）：用拿到的序號填出這筆紀錄的 file 欄位。
         兩個行程可能接續同一個對話、寫同一個 trace：取序號與寫入都在跨行程的檔案鎖內，並先讀進別人寫的新紀錄。"""
-        if _has_running_loop():
+        if has_running_loop():
             with self._pending_cond:
                 if not self._closed:
                     self._ensure_writer_locked()
@@ -849,7 +849,7 @@ class Trace:
             return False
 
     def _enqueue_put(self, rel: str, text: str, *, only_if_missing: bool = False) -> bool:
-        if _has_running_loop():
+        if has_running_loop():
             with self._pending_cond:
                 if not self._closed:
                     self._ensure_writer_locked()
@@ -873,7 +873,7 @@ class Trace:
         with self._pending_lock:
             if rel in self._files_known_to_exist:
                 return
-        if _has_running_loop():
+        if has_running_loop():
             with self._pending_lock:
                 self._mark_file_known(rel)
             if not self._enqueue_put(rel, text, only_if_missing=True):
@@ -1161,6 +1161,6 @@ def traced_when_in_judge_scope(model: StreamableModel, role: str) -> StreamableM
     return traced(model, scope[0], role, scope[1]) if scope is not None else model
 
 
-from penna.trace.observability import register_trace_factory as _register_trace_factory  # noqa: E402
+from penna.trace.observability import register_trace_factory  # noqa: E402
 
-_register_trace_factory(Trace.for_session)
+register_trace_factory(Trace.for_session)

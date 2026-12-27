@@ -140,44 +140,51 @@ const OP_CHARS = "=+-*/%<>!&|^~?";
 const PUNC_CHARS = "()[]{},;.:";
 const PASCAL_RE = /^[A-Z][A-Za-z0-9_]*$/;
 
+const CC_WS = 1;
+const CC_DIGIT = 2;
+const CC_HEX = 4;
+const CC_IDENT_START = 8;
+const CC_OP = 16;
+const CC_PUNC = 32;
+const CHAR_FLAGS = new Uint8Array(128);
+for (const ch of " \t\r\n") CHAR_FLAGS[ch.charCodeAt(0)] |= CC_WS;
+for (let c = 48; c <= 57; c++) CHAR_FLAGS[c] |= CC_DIGIT | CC_HEX;
+for (let c = 65; c <= 90; c++) CHAR_FLAGS[c] |= CC_IDENT_START | (c <= 70 ? CC_HEX : 0);
+for (let c = 97; c <= 122; c++) CHAR_FLAGS[c] |= CC_IDENT_START | (c <= 102 ? CC_HEX : 0);
+CHAR_FLAGS[95] |= CC_IDENT_START;
+CHAR_FLAGS[36] |= CC_IDENT_START;
+for (const ch of OP_CHARS) CHAR_FLAGS[ch.charCodeAt(0)] |= CC_OP;
+for (const ch of PUNC_CHARS) CHAR_FLAGS[ch.charCodeAt(0)] |= CC_PUNC;
+
+function hasLowerAscii(word: string): boolean {
+  for (let i = 0; i < word.length; i++) {
+    const c = word.charCodeAt(i);
+    if (c >= 97 && c <= 122) return true;
+  }
+  return false;
+}
+
 function pushSpan(spans: HighlightSpan[], kind: TokenKind, text: string): void {
   if (!text) return;
   const last = spans[spans.length - 1];
-  if (last && last.kind === kind) {
-    last.text += text;
-  } else {
-    spans.push({ kind, text });
-  }
+  if (last && last.kind === kind) last.text += text;
+  else spans.push({ kind, text });
 }
 
-function isDigit(ch: string): boolean {
-  return ch >= "0" && ch <= "9";
-}
-
-function isHexDigit(ch: string): boolean {
-  return isDigit(ch) || (ch >= "a" && ch <= "f") || (ch >= "A" && ch <= "F");
-}
-
-function isIdentStart(ch: string): boolean {
-  return (
-    (ch >= "a" && ch <= "z") ||
-    (ch >= "A" && ch <= "Z") ||
-    ch === "_" ||
-    ch === "$"
-  );
-}
-
-function isIdentPart(ch: string): boolean {
-  return isIdentStart(ch) || isDigit(ch);
-}
-
-function isWs(ch: string): boolean {
-  return ch === " " || ch === "\t" || ch === "\r" || ch === "\n";
-}
+const hasFlag = (ch: string, flag: number): boolean => {
+  const c = ch.charCodeAt(0);
+  return c < 128 && (CHAR_FLAGS[c] & flag) !== 0;
+};
+const isDigit = (ch: string): boolean => hasFlag(ch, CC_DIGIT);
+const isHexDigit = (ch: string): boolean => hasFlag(ch, CC_HEX);
+const isIdentStart = (ch: string): boolean => hasFlag(ch, CC_IDENT_START);
+const isIdentPart = (ch: string): boolean => hasFlag(ch, CC_IDENT_START | CC_DIGIT);
+const isWs = (ch: string): boolean => hasFlag(ch, CC_WS);
 
 function nextNonWsChar(line: string, start: number): string {
   for (let i = start; i < line.length; i++) {
-    if (!isWs(line[i])) return line[i];
+    const c = line.charCodeAt(i);
+    if (c >= 128 || (CHAR_FLAGS[c] & CC_WS) === 0) return line[i];
   }
   return "";
 }
@@ -454,10 +461,18 @@ function tokenizeMarkdown(line: string): HighlightSpan[] {
     i = listPrefix[1].length;
   }
 
+  let plainStart = -1;
+  const flushPlain = (end: number) => {
+    if (plainStart !== -1 && end > plainStart) {
+      pushSpan(spans, "plain", line.slice(plainStart, end));
+      plainStart = -1;
+    }
+  };
   while (i < line.length) {
     if (line[i] === "`") {
       const end = line.indexOf("`", i + 1);
       if (end !== -1) {
+        flushPlain(i);
         pushSpan(spans, "str", line.slice(i, end + 1));
         i = end + 1;
         continue;
@@ -466,6 +481,7 @@ function tokenizeMarkdown(line: string): HighlightSpan[] {
     if (line.startsWith("**", i)) {
       const end = line.indexOf("**", i + 2);
       if (end !== -1) {
+        flushPlain(i);
         pushSpan(spans, "kw", line.slice(i, end + 2));
         i = end + 2;
         continue;
@@ -476,6 +492,7 @@ function tokenizeMarkdown(line: string): HighlightSpan[] {
       if (closeB !== -1) {
         const closeP = line.indexOf(")", closeB + 2);
         if (closeP !== -1) {
+          flushPlain(i);
           pushSpan(spans, "tag", line.slice(i, closeB + 1));
           pushSpan(spans, "punc", "(");
           pushSpan(spans, "str", line.slice(closeB + 2, closeP));
@@ -485,80 +502,97 @@ function tokenizeMarkdown(line: string): HighlightSpan[] {
         }
       }
     }
-    pushSpan(spans, "plain", line[i]);
+    if (plainStart === -1) plainStart = i;
     i += 1;
   }
+  flushPlain(line.length);
   return spans;
 }
 
 function tokenizeGeneral(line: string, lang: Exclude<LangFamily, "html" | "yaml" | "md">): HighlightSpan[] {
   const spans: HighlightSpan[] = [];
+  let lastSpan: HighlightSpan | undefined;
+  const emit = (kind: TokenKind, text: string) => {
+    if (!text) return;
+    if (lastSpan && lastSpan.kind === kind) {
+      lastSpan.text += text;
+    } else {
+      lastSpan = { kind, text };
+      spans.push(lastSpan);
+    }
+  };
   const kws = KEYWORDS[lang];
   const allowHashComment = HASH_COMMENT_LANGS.has(lang);
   const allowSlashComment = SLASH_COMMENT_LANGS.has(lang);
   const allowBlockComment = BLOCK_COMMENT_LANGS.has(lang);
   const allowBacktick = BACKTICK_STR_LANGS.has(lang);
   const isSql = lang === "sql";
+  const isCss = lang === "css";
+  const isSh = lang === "sh";
+  const isPy = lang === "py";
+  const isJson = lang === "json";
+  const len = line.length;
   let lastSigChar = "";
   let i = 0;
 
-  while (i < line.length) {
+  while (i < len) {
     const ch = line[i];
+    const code = ch.charCodeAt(0);
+    const flags = code < 128 ? CHAR_FLAGS[code] : 0;
 
-    // Whitespace.
-    if (isWs(ch)) {
-      let wsEnd = i;
-      while (wsEnd < line.length && isWs(line[wsEnd])) wsEnd += 1;
-      pushSpan(spans, "plain", line.slice(i, wsEnd));
+    if (flags & CC_WS) {
+      let wsEnd = i + 1;
+      while (wsEnd < len) {
+        const wc = line.charCodeAt(wsEnd);
+        if (wc >= 128 || (CHAR_FLAGS[wc] & CC_WS) === 0) break;
+        wsEnd += 1;
+      }
+      emit("plain", line.slice(i, wsEnd));
       i = wsEnd;
       continue;
     }
 
-    // Comments.
-    if (allowSlashComment && ch === "/" && line[i + 1] === "/") {
-      pushSpan(spans, "com", line.slice(i));
+    if (allowSlashComment && code === 47 && line.charCodeAt(i + 1) === 47) {
+      emit("com", line.slice(i));
       break;
     }
-    if (allowBlockComment && ch === "/" && line[i + 1] === "*") {
+    if (allowBlockComment && code === 47 && line.charCodeAt(i + 1) === 42) {
       const end = line.indexOf("*/", i + 2);
-      const stop = end === -1 ? line.length : end + 2;
-      pushSpan(spans, "com", line.slice(i, stop));
+      const stop = end === -1 ? len : end + 2;
+      emit("com", line.slice(i, stop));
       i = stop;
       continue;
     }
-    if (isSql && ch === "-" && line[i + 1] === "-") {
-      pushSpan(spans, "com", line.slice(i));
+    if (isSql && code === 45 && line.charCodeAt(i + 1) === 45) {
+      emit("com", line.slice(i));
       break;
     }
-    if (allowHashComment && ch === "#") {
-      // In shell, "$#" and "${#var}" are parameter expansions, not comments.
-      if (lang === "sh" && (lastSigChar === "$" || lastSigChar === "{")) {
-        pushSpan(spans, "op", "#");
+    if (allowHashComment && code === 35) {
+      if (isSh && (lastSigChar === "$" || lastSigChar === "{")) {
+        emit("op", "#");
         lastSigChar = "#";
         i += 1;
         continue;
       }
-      pushSpan(spans, "com", line.slice(i));
+      emit("com", line.slice(i));
       break;
     }
 
-    // CSS hex colors.
-    if (lang === "css" && ch === "#" && i + 1 < line.length && isHexDigit(line[i + 1])) {
+    if (isCss && code === 35 && i + 1 < len && isHexDigit(line[i + 1])) {
       let end = i + 1;
-      while (end < line.length && isHexDigit(line[end])) end += 1;
-      pushSpan(spans, "num", line.slice(i, end));
+      while (end < len && isHexDigit(line[end])) end += 1;
+      emit("num", line.slice(i, end));
       lastSigChar = line[end - 1];
       i = end;
       continue;
     }
 
-    // Python string prefixes (f"...", r'...', rb"...", etc.).
-    if (lang === "py" && (ch === "f" || ch === "r" || ch === "b" || ch === "u" || ch === "F" || ch === "R" || ch === "B" || ch === "U")) {
+    if (isPy && (ch === "f" || ch === "r" || ch === "b" || ch === "u" || ch === "F" || ch === "R" || ch === "B" || ch === "U")) {
       const next = line[i + 1];
       const next2 = line[i + 2];
       if (next === '"' || next === "'") {
         const end = scanQuoted(line, i + 1, next, false);
-        pushSpan(spans, "str", line.slice(i, end));
+        emit("str", line.slice(i, end));
         lastSigChar = next;
         i = end;
         continue;
@@ -569,154 +603,136 @@ function tokenizeGeneral(line: string, lang: Exclude<LangFamily, "html" | "yaml"
         (next2 === '"' || next2 === "'")
       ) {
         const end = scanQuoted(line, i + 2, next2, false);
-        pushSpan(spans, "str", line.slice(i, end));
+        emit("str", line.slice(i, end));
         lastSigChar = next2;
         i = end;
         continue;
       }
     }
 
-    // Decorators in Python / at-rules in CSS.
-    if (ch === "@" && (lang === "py" || lang === "css")) {
+    if (code === 64 && (isPy || isCss)) {
       let end = i + 1;
-      while (end < line.length && (isIdentPart(line[end]) || line[end] === "-")) end += 1;
+      while (end < len && (isIdentPart(line[end]) || line[end] === "-")) end += 1;
       if (end > i + 1) {
-        pushSpan(spans, lang === "css" ? "kw" : "attr", line.slice(i, end));
+        emit(isCss ? "kw" : "attr", line.slice(i, end));
         lastSigChar = line[end - 1];
         i = end;
         continue;
       }
     }
 
-    // Shell variables ($VAR / ${VAR}) and CLI flags (--flag).
-    if (lang === "sh" && ch === "$") {
-      if (line[i + 1] === "{") {
+    if (isSh && code === 36) {
+      if (line.charCodeAt(i + 1) === 123) {
         const close = line.indexOf("}", i + 2);
-        const end = close === -1 ? line.length : close + 1;
-        pushSpan(spans, "prop", line.slice(i, end));
+        const end = close === -1 ? len : close + 1;
+        emit("prop", line.slice(i, end));
         lastSigChar = "}";
         i = end;
         continue;
       }
       let end = i + 1;
-      while (end < line.length && isIdentPart(line[end])) end += 1;
+      while (end < len && isIdentPart(line[end])) end += 1;
       if (end > i + 1) {
-        pushSpan(spans, "prop", line.slice(i, end));
+        emit("prop", line.slice(i, end));
         lastSigChar = line[end - 1];
         i = end;
         continue;
       }
     }
-    if (lang === "sh" && ch === "-" && (i === 0 || isWs(line[i - 1]))) {
+    if (isSh && code === 45 && (i === 0 || isWs(line[i - 1]))) {
       let end = i;
-      while (end < line.length && line[end] === "-") end += 1;
-      if (end > i && end - i <= 2 && end < line.length && isIdentStart(line[end])) {
-        while (end < line.length && (isIdentPart(line[end]) || line[end] === "-")) end += 1;
-        pushSpan(spans, "attr", line.slice(i, end));
+      while (end < len && line.charCodeAt(end) === 45) end += 1;
+      if (end > i && end - i <= 2 && end < len && isIdentStart(line[end])) {
+        while (end < len && (isIdentPart(line[end]) || line[end] === "-")) end += 1;
+        emit("attr", line.slice(i, end));
         lastSigChar = line[end - 1];
         i = end;
         continue;
       }
     }
 
-    // Strings (JSON keys followed by ':' are highlighted as "prop").
-    if (ch === '"' || ch === "'" || (allowBacktick && ch === "`")) {
-      // Avoid treating Rust lifetime 'a as a string literal.
-      if (lang === "rust" && ch === "'") {
+    if (code === 34 || code === 39 || (allowBacktick && code === 96)) {
+      if (lang === "rust" && code === 39) {
         let end = i + 1;
-        while (end < line.length && isIdentPart(line[end])) end += 1;
+        while (end < len && isIdentPart(line[end])) end += 1;
         if (end > i + 1 && line[end] !== "'") {
-          pushSpan(spans, "type", line.slice(i, end));
+          emit("type", line.slice(i, end));
           lastSigChar = line[end - 1];
           i = end;
           continue;
         }
       }
-      const end = scanQuoted(line, i, ch, isSql && ch === "'");
-      const text = line.slice(i, end);
-      const isJsonKey = lang === "json" && ch === '"' && nextNonWsChar(line, end) === ":";
-      pushSpan(spans, isJsonKey ? "prop" : "str", text);
+      const end = scanQuoted(line, i, ch, isSql && code === 39);
+      const isJsonKey = isJson && code === 34 && nextNonWsChar(line, end) === ":";
+      emit(isJsonKey ? "prop" : "str", line.slice(i, end));
       lastSigChar = ch;
       i = end;
       continue;
     }
 
-    // Numbers.
-    if (isDigit(ch)) {
+    if (flags & CC_DIGIT) {
       const end = scanNumber(line, i);
-      pushSpan(spans, "num", line.slice(i, end));
+      emit("num", line.slice(i, end));
       lastSigChar = line[end - 1];
       i = end;
       continue;
     }
 
-    // CSS custom / regular properties before ':'.
-    if (lang === "css" && ((ch === "-" && line[i + 1] === "-") || isIdentStart(ch))) {
+    if (isCss && ((code === 45 && line.charCodeAt(i + 1) === 45) || (flags & CC_IDENT_START))) {
       let end = i;
-      while (end < line.length && (isIdentPart(line[end]) || line[end] === "-")) end += 1;
+      while (end < len && (isIdentPart(line[end]) || line[end] === "-")) end += 1;
       const word = line.slice(i, end);
       const next = nextNonWsChar(line, end);
-      if (next === ":" && lastSigChar !== ":") {
-        pushSpan(spans, "prop", word);
-      } else if (kws.has(word)) {
-        pushSpan(spans, "kw", word);
-      } else if (next === "(") {
-        pushSpan(spans, "fn", word);
-      } else {
-        pushSpan(spans, "plain", word);
-      }
+      if (next === ":" && lastSigChar !== ":") emit("prop", word);
+      else if (kws.has(word)) emit("kw", word);
+      else if (next === "(") emit("fn", word);
+      else emit("plain", word);
       lastSigChar = line[end - 1];
       i = end;
       continue;
     }
 
-    // Identifiers, keywords, functions, types, properties.
-    if (isIdentStart(ch)) {
-      let end = i;
-      while (end < line.length && isIdentPart(line[end])) end += 1;
+    if (flags & CC_IDENT_START) {
+      let end = i + 1;
+      while (end < len) {
+        const ic = line.charCodeAt(end);
+        if (ic >= 128 || (CHAR_FLAGS[ic] & (CC_IDENT_START | CC_DIGIT)) === 0) break;
+        end += 1;
+      }
       const word = line.slice(i, end);
       const lookup = isSql ? word.toLowerCase() : word;
       const next = nextNonWsChar(line, end);
 
-      if (kws.has(lookup)) {
-        pushSpan(spans, "kw", word);
-      } else if (next === "(") {
-        pushSpan(spans, "fn", word);
-      } else if (lastSigChar === "." && lang !== "json") {
-        pushSpan(spans, "prop", word);
-      } else if (
-        lang !== "sql" &&
-        lang !== "sh" &&
-        word.length >= 2 &&
-        PASCAL_RE.test(word) &&
-        /[a-z]/.test(word)
-      ) {
-        pushSpan(spans, "type", word);
-      } else {
-        pushSpan(spans, "plain", word);
-      }
+      if (kws.has(lookup)) emit("kw", word);
+      else if (next === "(") emit("fn", word);
+      else if (lastSigChar === "." && !isJson) emit("prop", word);
+      else if (!isSql && !isSh && word.length >= 2 && code >= 65 && code <= 90 && PASCAL_RE.test(word) && hasLowerAscii(word)) emit("type", word);
+      else emit("plain", word);
       lastSigChar = word[word.length - 1];
       i = end;
       continue;
     }
 
-    // Punctuation & operators.
-    if (PUNC_CHARS.includes(ch)) {
-      pushSpan(spans, "punc", ch);
+    if (flags & CC_PUNC) {
+      emit("punc", ch);
       lastSigChar = ch;
       i += 1;
       continue;
     }
-    if (OP_CHARS.includes(ch)) {
+    if (flags & CC_OP) {
       let end = i + 1;
-      while (end < line.length && OP_CHARS.includes(line[end])) end += 1;
-      pushSpan(spans, "op", line.slice(i, end));
+      while (end < len) {
+        const oc = line.charCodeAt(end);
+        if (oc >= 128 || (CHAR_FLAGS[oc] & CC_OP) === 0) break;
+        end += 1;
+      }
+      emit("op", line.slice(i, end));
       lastSigChar = line[end - 1];
       i = end;
       continue;
     }
 
-    pushSpan(spans, "plain", ch);
+    emit("plain", ch);
     lastSigChar = ch;
     i += 1;
   }

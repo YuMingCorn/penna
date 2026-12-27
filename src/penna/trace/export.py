@@ -22,16 +22,10 @@ from pathlib import Path
 from typing import Any, Literal
 
 from penna.trace._redaction import (
-    env_known_secrets as _env_known_secrets,
-)
-from penna.trace._redaction import (
+    env_known_secrets,
     redact_value,
-)
-from penna.trace._redaction import (
-    safe_trace_path as _safe_path,
-)
-from penna.trace._redaction import (
-    valid_sha as _valid_sha,
+    safe_trace_path,
+    valid_sha,
 )
 from penna.trace.diagnostics import load_trace_json, safe_int
 
@@ -52,7 +46,7 @@ def _subdir_ready(
     ready = cache.get(subdir)
     if ready is None:
         try:
-            ready = _safe_path(root_resolved, subdir, _root_resolved=_root_resolved).is_dir()
+            ready = safe_trace_path(root_resolved, subdir, _root_resolved=_root_resolved).is_dir()
         except (OSError, ValueError):
             ready = False
         cache[subdir] = ready
@@ -70,7 +64,7 @@ def _read_manifest_and_events(root: Path, *, _root_resolved: bool = False) -> tu
         except (OSError, ValueError, RecursionError):
             manifest = {}
     try:
-        raw_events = _safe_path(root_resolved, "events.jsonl", _root_resolved=True).read_bytes()
+        raw_events = safe_trace_path(root_resolved, "events.jsonl", _root_resolved=True).read_bytes()
     except (OSError, ValueError):
         return manifest, []
     rows: list[dict[str, Any]] = []
@@ -151,7 +145,7 @@ def samples(
 ) -> Iterator[dict[str, Any]]:
     """一個 run 目錄裡的 SFT 訓練樣本。agents：lead（只要主 agent）或 all（子 agent 也要）。"""
     root_resolved = root.resolve()
-    secrets = tuple(known_secrets) if known_secrets is not None else (_env_known_secrets() if redact else ())
+    secrets = tuple(known_secrets) if known_secrets is not None else (env_known_secrets() if redact else ())
     manifest, rows = _read_manifest_and_events(root_resolved, _root_resolved=True)
     subdir_cache: dict[str, bool] = {}
     for row in rows:
@@ -172,11 +166,11 @@ def samples(
         ):
             continue
         try:
-            prompt_sha = _valid_sha(row.get("prompt_sha"))
-            valid_msg_shas = [_valid_sha(sha) for sha in msg_shas]
-            response_sha = _valid_sha(row.get("response_sha"))
-            tools_sha = _valid_sha(row.get("tools_sha"))
-            system = _safe_path(root_resolved, f"prompts/{prompt_sha}.txt", _root_resolved=True).read_text(
+            prompt_sha = valid_sha(row.get("prompt_sha"))
+            valid_msg_shas = [valid_sha(sha) for sha in msg_shas]
+            response_sha = valid_sha(row.get("response_sha"))
+            tools_sha = valid_sha(row.get("tools_sha"))
+            system = safe_trace_path(root_resolved, f"prompts/{prompt_sha}.txt", _root_resolved=True).read_text(
                 encoding="utf-8", errors="surrogatepass"
             )
             messages: list[dict[str, Any]] = [{"role": "system", "content": system}] if system else []
@@ -284,8 +278,8 @@ def _load_system_prompt_step(
     if not _subdir_ready(root_resolved, "prompts", subdir_cache, _root_resolved=_root_resolved):
         return None
     try:
-        prompt_sha = _valid_sha(raw_prompt_sha)
-        system_text = _safe_path(root_resolved, f"prompts/{prompt_sha}.txt", _root_resolved=_root_resolved).read_text(
+        prompt_sha = valid_sha(raw_prompt_sha)
+        system_text = safe_trace_path(root_resolved, f"prompts/{prompt_sha}.txt", _root_resolved=_root_resolved).read_text(
             encoding="utf-8", errors="surrogatepass"
         )
     except (OSError, ValueError):
@@ -311,7 +305,7 @@ def _load_tools_payload(
     if not _subdir_ready(root_resolved, "tools", subdir_cache, _root_resolved=_root_resolved):
         return None
     try:
-        tools_sha = _valid_sha(raw_tools_sha)
+        tools_sha = valid_sha(raw_tools_sha)
         return load_trace_json(root_resolved, f"tools/{tools_sha}.json", _root_resolved=_root_resolved)
     except (OSError, ValueError, RecursionError):
         return None
@@ -332,7 +326,7 @@ def _append_new_user_steps(
     valid_shas: list[str] = []
     for s in raw_msg_shas:
         try:
-            valid_shas.append(_valid_sha(s))
+            valid_shas.append(valid_sha(s))
         except ValueError:
             return prev_msg_shas
     if not valid_shas:
@@ -369,7 +363,7 @@ def _load_response_message(
 ) -> dict[str, Any] | None:
     if isinstance(raw_resp_sha, str):
         try:
-            resp_sha = _valid_sha(raw_resp_sha)
+            resp_sha = valid_sha(raw_resp_sha)
         except ValueError:
             return {} if failed else None
         if not _subdir_ready(root_resolved, "messages", subdir_cache, _root_resolved=_root_resolved):
@@ -550,7 +544,7 @@ def trajectories(
 ) -> Iterator[dict[str, Any]]:
     """一個 run 目錄裡的 Harbor ATIF v2.0 trajectories。預設保留失敗步驟與重試（include_errors=True）。"""
     root_resolved = root.resolve()
-    secrets = tuple(known_secrets) if known_secrets is not None else (_env_known_secrets() if redact else ())
+    secrets = tuple(known_secrets) if known_secrets is not None else (env_known_secrets() if redact else ())
     manifest, rows = _read_manifest_and_events(root_resolved, _root_resolved=True)
     if not rows:
         return
@@ -623,7 +617,7 @@ def export_trace(
     if fmt not in _EXPORT_FORMATS:
         raise ValueError(f"unsupported trace export format: {fmt!r} (expected one of {', '.join(_EXPORT_FORMATS)})")
     effective_include_errors = (fmt == "atif") if include_errors is None else include_errors
-    secrets = _env_known_secrets() if redact else ()
+    secrets = env_known_secrets() if redact else ()
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     n = 0

@@ -246,9 +246,9 @@ def set_plugin_enabled(prefix: str, enabled: bool, *, home: Path | None = None) 
 
 def set_plugin_exec_approved(prefix: str, approved: bool, *, home: Path | None = None) -> list[str]:
     """Approve or revoke bundled hooks/MCP execution for a Plugin Pack in user settings."""
-    from penna.context.settings import set_plugin_exec_approved as _set_exec_approved
+    from penna.context import settings as settings_mod
 
-    return _set_exec_approved(prefix, approved, home=home)
+    return settings_mod.set_plugin_exec_approved(prefix, approved, home=home)
 
 
 def remove_plugin_pack(prefix: str, plugins_dir: Path, *, home: Path | None = None) -> bool:

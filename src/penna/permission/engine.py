@@ -41,23 +41,29 @@ from penna.context.settings import (
     legacy_local_settings_path,
     settings_files,
 )
-from penna.permission.bash_lex import FINE_SPLIT as _FINE_SPLIT
-from penna.permission.bash_lex import Prose as _Prose
-from penna.permission.bash_lex import UnclosedQuote as _UnclosedQuote
-from penna.permission.bash_lex import inspect_heredocs as _inspect_heredocs
-from penna.permission.bash_lex import lex_shell as _lex
-from penna.permission.bash_policy import ASSIGNMENT_RE as _ASSIGNMENT
+from penna.permission.bash_lex import (
+    FINE_SPLIT,
+    Prose,
+    UnclosedQuote,
+    inspect_heredocs,
+    lex_shell,
+)
 from penna.permission.bash_policy import (
+    ASSIGNMENT_RE,
     INPUT_REDIRECT_PREFIX,
     bash_outside_paths,
     bash_outside_posix_paths,
     bash_segments,
+    bash_spec_matches,
     command_index,
+    command_name,
     exact_only,
     exact_rule_spec,
+    file_targets_tuple,
     git_bash_path,
     is_read_only_bash,
     known_test_command,
+    looks_like_path,
     match_deny_pattern,
     plain_test_args,
     prefix_rule_covers,
@@ -66,10 +72,6 @@ from penna.permission.bash_policy import (
     shell_drive_path,
     split_words,
 )
-from penna.permission.bash_policy import bash_spec_matches as _bash_spec_matches
-from penna.permission.bash_policy import command_name as _command_name
-from penna.permission.bash_policy import file_targets_tuple as _file_targets_tuple
-from penna.permission.bash_policy import looks_like_path as _looks_like_path
 from penna.permission.read_filters import (
     build_local_read_deny_filter,
     build_remote_read_deny_filter,
@@ -329,7 +331,7 @@ def _expand_config_word_parts(word: str) -> list[str]:
 
 def _bash_writes_config_dir(cmd: str, prefixes: list[list[str]]) -> bool:
     for view, redirects in _file_deny_views_tuple(cmd):
-        for word in _file_targets_tuple(view, redirects)[1]:
+        for word in file_targets_tuple(view, redirects)[1]:
             parts = _expand_config_word_parts(word)
             if any(_is_prefix(p, parts) for p in prefixes):
                 return True
@@ -338,7 +340,7 @@ def _bash_writes_config_dir(cmd: str, prefixes: list[list[str]]) -> bool:
             start, _ = _command_start(words, strip_escape=True)
             if start >= len(words):
                 continue
-            head = _command_name(_bare(words[start]).lstrip("\\"))
+            head = command_name(_bare(words[start]).lstrip("\\"))
             if head not in _CONFIG_SKILLS_MUTATORS:
                 continue
             for word in words[start + 1:]:
@@ -516,8 +518,8 @@ def _opaque_head(head: str, words: Sequence[str]) -> bool:
 def _header_invokes_unsafe_command(line: str) -> bool:
     fragments: list[str] = []
     try:
-        _lex(line, 0, fragments, False, is_unsafe_header=lambda _: True)
-    except (RecursionError, _UnclosedQuote):
+        lex_shell(line, 0, fragments, False, is_unsafe_header=lambda _: True)
+    except (RecursionError, UnclosedQuote):
         return True
     for fragment in fragments:
         for words in _fragment_tokenizations(fragment):
@@ -525,11 +527,11 @@ def _header_invokes_unsafe_command(line: str) -> bool:
             rest = [_bare(w) for w in words[i:]]
             if not rest:
                 continue
-            head = _command_name(rest[0].lstrip("\\"))
+            head = command_name(rest[0].lstrip("\\"))
             if head in _HEREDOC_UNSAFE_COMMANDS or head == ".":
                 return True
             if wide or runs_other_commands(rest):
-                if any(_command_name(w.lstrip("\\")) in _HEREDOC_UNSAFE_COMMANDS for w in rest[1:]):
+                if any(command_name(w.lstrip("\\")) in _HEREDOC_UNSAFE_COMMANDS for w in rest[1:]):
                     return True
     return False
 
@@ -552,7 +554,7 @@ def _executed_command_views(fragment: str, depth: int, finds: bool) -> CommandVi
 def _find_views(words: Sequence[str], depth: int) -> CommandViews:
     views: list[str] = []
     opaque = False
-    arguments = words[1:] if _command_name(words[0]) == "find" else words
+    arguments = words[1:] if command_name(words[0]) == "find" else words
     for k, word in enumerate(words):
         if word == "-delete":
             views.append(" ".join([_FIND_DELETE_AS, *arguments]))
@@ -569,8 +571,8 @@ def _command_start(words: Sequence[str], *, strip_escape: bool = False) -> tuple
     wide = False
     while i < len(words):
         raw = _bare(words[i])
-        name = _command_name(raw.lstrip("\\") if strip_escape else raw)
-        if _ASSIGNMENT.match(words[i]) or name in _SHELL_KEYWORDS:
+        name = command_name(raw.lstrip("\\") if strip_escape else raw)
+        if ASSIGNMENT_RE.match(words[i]) or name in _SHELL_KEYWORDS:
             i += 1
         elif name in _LAUNCHERS:
             i += 1
@@ -587,7 +589,7 @@ def _words_views(words: Sequence[str], depth: int, finds: bool) -> CommandViews:
     rest = [_bare(w) for w in words[i:]]
     if not rest:
         return CommandViews((), False)
-    head = _command_name(rest[0])
+    head = command_name(rest[0])
     views = [" ".join([head, *rest[1:]])]
     opaque = _opaque_head(head, rest)
     if finds:
@@ -596,7 +598,7 @@ def _words_views(words: Sequence[str], depth: int, finds: bool) -> CommandViews:
         opaque = opaque or hidden
     if wide or opaque or head in _COMMAND_RUNNERS or runs_other_commands(rest):
         for j in range(1, len(rest)):
-            name = _command_name(rest[j])
+            name = command_name(rest[j])
             views.append(" ".join([name, *rest[j + 1:]]))
             opaque = opaque or _opaque_head(name, rest[j:])
             if depth < _VIEW_DEPTH and _SHELL_METACHAR.search(rest[j]):
@@ -622,7 +624,7 @@ def _match_views(command: str, depth: int, finds: bool) -> CommandViews:
     source = command
     opaque = False
     if depth == 0:
-        cleaned, unterminated = _inspect_heredocs(command, is_unsafe_header=_header_invokes_unsafe_command)
+        cleaned, unterminated = inspect_heredocs(command, is_unsafe_header=_header_invokes_unsafe_command)
         if unterminated:
             opaque = True
         elif cleaned is not None:
@@ -635,10 +637,10 @@ def _match_views(command: str, depth: int, finds: bool) -> CommandViews:
     finds = finds or bool(_FIND_WORD.search(_bare(source)))
     fragments: list[str] = []
     try:
-        _lex(source.replace("\r\n", "\n"), 0, fragments, False, is_unsafe_header=_header_invokes_unsafe_command)
-    except (RecursionError, _UnclosedQuote):
+        lex_shell(source.replace("\r\n", "\n"), 0, fragments, False, is_unsafe_header=_header_invokes_unsafe_command)
+    except (RecursionError, UnclosedQuote):
         opaque = True
-        fragments = [f for f in (part.strip() for part in _FINE_SPLIT.split(source)) if f]
+        fragments = [f for f in (part.strip() for part in FINE_SPLIT.split(source)) if f]
     for fragment in fragments:
         fragment = fragment.strip()
         if not fragment:
@@ -659,9 +661,9 @@ def _shell_c_strings(fragment: str) -> list[str]:
         rest = words[start:]
         if not rest:
             continue
-        runs_others = wide or _command_name(_bare(rest[0])) in _COMMAND_RUNNERS or runs_other_commands([_bare(w) for w in rest])
+        runs_others = wide or command_name(_bare(rest[0])) in _COMMAND_RUNNERS or runs_other_commands([_bare(w) for w in rest])
         for at in range(len(rest)) if runs_others else range(1):
-            if _command_name(_bare(rest[at])) not in _POSIX_SHELLS:
+            if command_name(_bare(rest[at])) not in _POSIX_SHELLS:
                 continue
             for k in range(at + 1, len(rest) - 1):
                 flag = rest[k]
@@ -680,12 +682,12 @@ def _file_deny_views_uncached(command: str, depth: int) -> tuple[tuple[str, bool
     finds = bool(_FIND_WORD.search(_bare(command)))
     fragments: list[str] = []
     try:
-        _lex(command.replace("\r\n", "\n"), 0, fragments, False, is_unsafe_header=_header_invokes_unsafe_command)
-    except (RecursionError, _UnclosedQuote):     # 巢狀幾百層、或雙引號沒有收尾：退回不看引號的切法，寧可多擋
-        fragments = [f for f in (part.strip() for part in _FINE_SPLIT.split(command.replace(">|", ">"))) if f]
+        lex_shell(command.replace("\r\n", "\n"), 0, fragments, False, is_unsafe_header=_header_invokes_unsafe_command)
+    except (RecursionError, UnclosedQuote):     # 巢狀幾百層、或雙引號沒有收尾：退回不看引號的切法，寧可多擋
+        fragments = [f for f in (part.strip() for part in FINE_SPLIT.split(command.replace(">|", ">"))) if f]
     views: dict[tuple[str, bool], None] = {}
     for fragment in fragments:
-        views[(fragment, not isinstance(fragment, _Prose))] = None
+        views[(fragment, not isinstance(fragment, Prose))] = None
         for view in _executed_command_views(fragment, 0, finds).strings:
             views[(view, False)] = None
         if depth < _VIEW_DEPTH:
@@ -913,7 +915,7 @@ class PermissionEngine:
         if rule.spec is None:
             return True
         if tool.kind == "bash":
-            return segment is not None and _bash_spec_matches(rule.spec, segment)
+            return segment is not None and bash_spec_matches(rule.spec, segment)
         if tool.kind in ("read", "edit"):
             if at.remote_workdir is not None:
                 target = at.remote_target(tool, args)
@@ -967,7 +969,7 @@ class PermissionEngine:
                 return None
             for seg in deny_ask_match_views(str(args.get("command", ""))).strings or [""]:
                 for r in applicable:
-                    if r.spec is None or _bash_spec_matches(r.spec, seg):
+                    if r.spec is None or bash_spec_matches(r.spec, seg):
                         return r
             return None
         if kind in ("read", "edit"):
@@ -1261,7 +1263,7 @@ class PermissionEngine:
         checked: set[tuple[str, str]] = set()      # 同一個檔案在好幾段、好幾個運算元出現，只比對一次
         is_windows = False if at.is_remote else None
         for view, redirects in _file_deny_views_tuple(command):
-            reads, writes = _file_targets_tuple(view, redirects, is_windows=is_windows)
+            reads, writes = file_targets_tuple(view, redirects, is_windows=is_windows)
             for probe, rules in probes:
                 reading = probe is READ_PROBE
                 for path in reads if reading else writes:
@@ -1400,7 +1402,7 @@ class PermissionEngine:
             return None
         git_dirs = [normalize_remote_posix(r, ".git") for r in roots]
         for view, redirects in _file_deny_views_tuple(str(args.get("command", ""))):
-            for word in _file_targets_tuple(view, redirects, is_windows=False)[1]:
+            for word in file_targets_tuple(view, redirects, is_windows=False)[1]:
                 path = _shell_write_path_remote(word, wd, at.remote_home)
                 if path is None:
                     continue
@@ -1443,7 +1445,7 @@ class PermissionEngine:
             return None
         workdir = at.resolved(at.workdir)
         for view, redirects in _file_deny_views_tuple(str(args.get("command", ""))):
-            for word in _file_targets_tuple(view, redirects)[1]:
+            for word in file_targets_tuple(view, redirects)[1]:
                 path = _shell_write_path(at, word, workdir)
                 if path is None:
                     continue
@@ -1672,10 +1674,10 @@ class PermissionEngine:
         if k and plain_test_args(cmd[:k], cmd[k:]):
             return k, k
         n = 1
-        while n < len(cmd) and _SUBCOMMAND_WORD.fullmatch(cmd[n]) and not _looks_like_path(cmd[n]):
+        while n < len(cmd) and _SUBCOMMAND_WORD.fullmatch(cmd[n]) and not looks_like_path(cmd[n]):
             n += 1
         stop = cmd[n] if n < len(cmd) else ""
-        if stop and _looks_like_path(stop) and not stop.startswith("-"):
+        if stop and looks_like_path(stop) and not stop.startswith("-"):
             n += 1
         elif stop and not stop.startswith("-"):
             n = 0
@@ -1710,7 +1712,7 @@ class PermissionEngine:
             rule = Rule(tool.name, exact_rule_spec(seg))
             if not runs_other_commands(cmd) and not exact_only(cmd) and (n >= 2 or (k and n == k)):
                 spec = " ".join(words[:start + n]) + ":*"
-                if _bash_spec_matches(spec, seg) and prefix_rule_covers(
+                if bash_spec_matches(spec, seg) and prefix_rule_covers(
                     spec, seg, is_windows=False if at.is_remote else None
                 ):
                     rule = Rule(tool.name, spec)

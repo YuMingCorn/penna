@@ -431,8 +431,8 @@ def format_skills_markdown(
     lines.append("| 指令 | 來源 | 說明 |")
     lines.append("| --- | --- | --- |")
     for sk in filtered:
-        name = str(sk.get("name") or "").replace("|", "\\|")
-        source = str(sk.get("source") or "").replace("|", "\\|")
+        name = " ".join(str(sk.get("name") or "").split()).replace("|", "\\|")
+        source = " ".join(str(sk.get("source") or "").split()).replace("|", "\\|")
         desc = " ".join(str(sk.get("description") or "").split()).replace("|", "\\|")
         raw_unmet = sk.get("unmet")
         if isinstance(raw_unmet, list) and raw_unmet:

@@ -4,3 +4,6 @@
 tests/fixtures/bench_repo/** text eol=lf
 # Shell scripts run under sh: keep LF endings on every checkout
 *.sh text eol=lf
+# Keep Vite HTML input and built static assets LF across Windows and Linux
+web/index.html text eol=lf
+src/penna/web/static/** text eol=lf

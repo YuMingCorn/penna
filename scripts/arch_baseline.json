@@ -362,6 +362,31 @@
     "utils/shell.py": 1,
     "utils/temp_files.py": 1
   },
+  "oversized_modules": {
+    "cli/commands/session_cmd.py": 1821,
+    "cli/panels/model.py": 1523,
+    "cli/panels/panel.py": 1823,
+    "cli/screen/fullscreen.py": 1904,
+    "context/compact.py": 1676,
+    "context/memory/extract.py": 1507,
+    "context/memory/store.py": 2174,
+    "context/session.py": 1561,
+    "model/pool.py": 2088,
+    "permission/engine.py": 1817,
+    "utils/attachments.py": 1580
+  },
+  "high_fanout_modules": {
+    "cli/app.py": 38,
+    "cli/commands/session_cmd.py": 36,
+    "cli/interactive.py": 22,
+    "cli/session_runner.py": 24,
+    "runtime/agent/agent.py": 27,
+    "web/manager.py": 32
+  },
+  "web_oversized_files": {
+    "components/ModelsSettingsPanel.tsx": 807,
+    "markdown/parser.ts": 1086
+  },
   "mypy_cli_errors": {
     "cli/acp.py": 3,
     "cli/app.py": 18,
@@ -542,7 +567,7 @@
       "max_total_modules": 119,
       "max_penna_modules": 10,
       "max_tracemalloc_kib": 3343.6,
-      "max_median_ms": 144.3,
+      "max_median_ms": 143.3,
       "known_penna_modules": [
         "penna",
         "penna.cli",
@@ -577,8 +602,8 @@
       ],
       "max_total_modules": 373,
       "max_penna_modules": 19,
-      "max_tracemalloc_kib": 17945.9,
-      "max_median_ms": 387.8,
+      "max_tracemalloc_kib": 17487.2,
+      "max_median_ms": 366.1,
       "known_penna_modules": [
         "penna",
         "penna.cli",
@@ -630,10 +655,10 @@
         "pypdf",
         "playwright"
       ],
-      "max_total_modules": 97,
+      "max_total_modules": 88,
       "max_penna_modules": 2,
-      "max_tracemalloc_kib": 1060.5,
-      "max_median_ms": 129.5,
+      "max_tracemalloc_kib": 286.7,
+      "max_median_ms": 118.5,
       "known_penna_modules": [
         "penna",
         "penna.cli"

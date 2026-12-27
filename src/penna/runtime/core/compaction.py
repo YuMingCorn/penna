@@ -70,7 +70,7 @@ from penna.model.client import (
 )
 from penna.model.pool import NoModelConfiguredError
 from penna.model.structured import OutputSchema, call_stream
-from penna.runtime.core.executor import workdir_relative_path as _workdir_relative_path
+from penna.runtime.core.executor import workdir_relative_path
 from penna.runtime.core.hook_origin import HookOrigin
 from penna.trace.recorder import spill_ephemeral_output, traced
 from penna.utils import events as ev
@@ -234,7 +234,7 @@ def _output_path_for(agent: Agent) -> Callable[..., str] | None:
             full = entries[occurrence] if occurrence < len(entries) else ""
         else:
             full = entries[-1]
-        return _workdir_relative_path(Path(full), workdir) if full else ""
+        return workdir_relative_path(Path(full), workdir) if full else ""
 
     return OccurrencePathResolver(path_for)
 
@@ -295,7 +295,7 @@ def _session_path_str(agent: Agent) -> str:
     session = agent.scope.session
     if not session.persist or not getattr(session, "path", None):
         return ""
-    return _workdir_relative_path(Path(session.path), agent.scope.workdir)
+    return workdir_relative_path(Path(session.path), agent.scope.workdir)
 
 
 def _record_sources(agent: Agent) -> str:
@@ -309,7 +309,7 @@ def _record_sources(agent: Agent) -> str:
     if session.trace is not None:
         parts.append(
             f"Full tool outputs and model requests are in the trace directory "
-            f"{_workdir_relative_path(Path(session.trace.root), workdir)}."
+            f"{workdir_relative_path(Path(session.trace.root), workdir)}."
         )
     return " ".join(parts)
 

@@ -19,11 +19,15 @@ def usage_path(penna_dir: Path) -> Path:
 
 
 def append_use(path: Path, name: str, via: str, ts: float | None = None) -> None:
-    line = json.dumps({"name": name, "ts": time.time() if ts is None else ts, "via": via}, ensure_ascii=False)
+    line = json.dumps({"name": name, "ts": time.time() if ts is None else ts, "via": via}, ensure_ascii=False) + "\n"
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a", encoding="utf-8") as f:
-            f.write(line + "\n")
+        try:
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(line)
+        except FileNotFoundError:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(line)
     except (OSError, ValueError):
         pass
 

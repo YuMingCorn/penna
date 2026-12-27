@@ -29,7 +29,7 @@ from penna.utils.attachments import (
 from penna.web.approvals import ApprovalAction
 from penna.web.manager import RASTER_IMAGE_MEDIA_TYPES, SessionManager
 
-__all__ = ["core_routes"]
+__all__ = ["core_routes", "read_json_body", "require_manager"]
 
 _MAX_CHUNK_BYTES = 128 * 1024
 _HEADER_SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -71,7 +71,7 @@ def _parse_str_list(raw: object, *, field: str) -> list[str]:
     return out
 
 
-async def _json_body(request: Request) -> dict[str, object]:
+async def read_json_body(request: Request) -> dict[str, object]:
     try:
         raw = await request.json()
     except (ValueError, json.JSONDecodeError) as exc:
@@ -81,7 +81,7 @@ async def _json_body(request: Request) -> dict[str, object]:
     return {str(k): v for k, v in raw.items()}
 
 
-def _get_manager(request: Request) -> SessionManager:
+def require_manager(request: Request) -> SessionManager:
     mgr = request.app.state.manager
     if not isinstance(mgr, SessionManager):
         raise RuntimeError("Web SessionManager is not initialized.")
@@ -89,7 +89,7 @@ def _get_manager(request: Request) -> SessionManager:
 
 
 async def health(request: Request) -> JSONResponse:
-    mgr = _get_manager(request)
+    mgr = require_manager(request)
     return JSONResponse(
         {
             "ok": True,
@@ -133,15 +133,15 @@ def _list_projects_sync(mgr: SessionManager) -> list[dict[str, object]]:
 
 
 async def list_projects(request: Request) -> JSONResponse:
-    mgr = _get_manager(request)
+    mgr = require_manager(request)
     projects = await asyncio.to_thread(_list_projects_sync, mgr)
     return JSONResponse({"projects": projects})
 
 
 async def add_project(request: Request) -> JSONResponse:
-    mgr = _get_manager(request)
+    mgr = require_manager(request)
     try:
-        body = await _json_body(request)
+        body = await read_json_body(request)
         raw_path = body.get("path")
         if not isinstance(raw_path, str) or not raw_path.strip():
             return JSONResponse({"error": "path is required."}, status_code=400)
@@ -156,7 +156,7 @@ async def add_project(request: Request) -> JSONResponse:
 
 
 async def get_project_trust(request: Request) -> JSONResponse:
-    mgr = _get_manager(request)
+    mgr = require_manager(request)
     pid = str(request.path_params["project_id"])
     entry = mgr.registry.get(pid)
     if entry is None:
@@ -165,10 +165,10 @@ async def get_project_trust(request: Request) -> JSONResponse:
 
 
 async def update_project_trust(request: Request) -> JSONResponse:
-    mgr = _get_manager(request)
+    mgr = require_manager(request)
     pid = str(request.path_params["project_id"])
     try:
-        body = await _json_body(request)
+        body = await read_json_body(request)
         decision = str(body.get("decision") or "").strip().lower()
         trust = await mgr.apply_workspace_trust(pid, decision)
     except KeyError as exc:
@@ -180,7 +180,7 @@ async def update_project_trust(request: Request) -> JSONResponse:
 
 async def get_slash_catalog(request: Request) -> JSONResponse:
     """Return built-in slash commands and discoverable Skills for a project/session."""
-    mgr = _get_manager(request)
+    mgr = require_manager(request)
     pid = str(request.path_params["project_id"])
     session_id = request.query_params.get("sessionId", "").strip() or None
     try:
@@ -192,11 +192,11 @@ async def get_slash_catalog(request: Request) -> JSONResponse:
 
 async def exec_slash_command(request: Request) -> JSONResponse:
     """Execute a server-side slash command (`/skills`, `/recap`, `/compact`)."""
-    mgr = _get_manager(request)
+    mgr = require_manager(request)
     pid = str(request.path_params["project_id"])
     sid = str(request.path_params["session_id"])
     try:
-        body = await _json_body(request)
+        body = await read_json_body(request)
         raw_input = body.get("input")
         if isinstance(raw_input, str) and raw_input.strip():
             parts = raw_input.strip().split(None, 1)
@@ -317,7 +317,7 @@ def _browse_system_dirs_sync(initial_workdir: Path, raw_path: str) -> tuple[int,
 
 async def browse_system_dirs(request: Request) -> JSONResponse:
     """List local directories for the IDE-style Open Folder browser modal."""
-    mgr = _get_manager(request)
+    mgr = require_manager(request)
     raw_path = request.query_params.get("path", "").strip()
     status_code, payload = await asyncio.to_thread(_browse_system_dirs_sync, mgr.initial_workdir, raw_path)
     return JSONResponse(payload, status_code=status_code)
@@ -383,7 +383,7 @@ async def pick_system_folder(_request: Request) -> JSONResponse:
 
 
 async def remove_project(request: Request) -> JSONResponse:
-    mgr = _get_manager(request)
+    mgr = require_manager(request)
     pid = str(request.path_params["project_id"])
     removed = mgr.registry.remove_project(pid)
     if not removed:
@@ -392,7 +392,7 @@ async def remove_project(request: Request) -> JSONResponse:
 
 
 async def list_sessions(request: Request) -> JSONResponse:
-    mgr = _get_manager(request)
+    mgr = require_manager(request)
     pid = str(request.path_params["project_id"])
     try:
         sessions = mgr.list_sessions_payload(pid)
@@ -402,7 +402,7 @@ async def list_sessions(request: Request) -> JSONResponse:
 
 
 async def create_session(request: Request) -> JSONResponse:
-    mgr = _get_manager(request)
+    mgr = require_manager(request)
     pid = str(request.path_params["project_id"])
     try:
         managed = mgr.create_session(pid)
@@ -412,7 +412,7 @@ async def create_session(request: Request) -> JSONResponse:
 
 
 async def get_session(request: Request) -> JSONResponse:
-    mgr = _get_manager(request)
+    mgr = require_manager(request)
     pid = str(request.path_params["project_id"])
     sid = str(request.path_params["session_id"])
     try:
@@ -444,7 +444,7 @@ def _controller_conflict_response(exc: SessionControllerError) -> JSONResponse:
 
 
 async def delete_session(request: Request) -> JSONResponse:
-    mgr = _get_manager(request)
+    mgr = require_manager(request)
     pid = str(request.path_params["project_id"])
     sid = str(request.path_params["session_id"])
     raw_wt = request.query_params.get("with_traces", "").strip().lower()
@@ -461,11 +461,11 @@ async def delete_session(request: Request) -> JSONResponse:
 
 
 async def patch_session(request: Request) -> JSONResponse:
-    mgr = _get_manager(request)
+    mgr = require_manager(request)
     pid = str(request.path_params["project_id"])
     sid = str(request.path_params["session_id"])
     try:
-        body = await _json_body(request)
+        body = await read_json_body(request)
         mode = str(body["mode"]) if isinstance(body.get("mode"), str) else None
         model_node = str(body["modelNode"]) if isinstance(body.get("modelNode"), str) else None
         payload = mgr.update_session_settings(pid, sid, mode=mode, model_node=model_node)
@@ -479,7 +479,7 @@ async def patch_session(request: Request) -> JSONResponse:
 
 
 async def takeover_session(request: Request) -> JSONResponse:
-    mgr = _get_manager(request)
+    mgr = require_manager(request)
     pid = str(request.path_params["project_id"])
     sid = str(request.path_params["session_id"])
     try:
@@ -492,7 +492,7 @@ async def takeover_session(request: Request) -> JSONResponse:
 
 
 async def takeover_session_by_id(request: Request) -> JSONResponse:
-    mgr = _get_manager(request)
+    mgr = require_manager(request)
     sid = str(request.path_params["session_id"])
     raw_pid = request.query_params.get("projectId", "").strip()
     if not raw_pid:
@@ -518,7 +518,7 @@ async def takeover_session_by_id(request: Request) -> JSONResponse:
 
 async def upload_attachment(request: Request) -> JSONResponse:
     """Accept raw binary attachment bytes via streaming request body without python-multipart."""
-    mgr = _get_manager(request)
+    mgr = require_manager(request)
     pid = str(request.path_params["project_id"])
     sid = str(request.path_params["session_id"])
     raw_name = (
@@ -553,7 +553,7 @@ async def upload_attachment(request: Request) -> JSONResponse:
 
 async def get_attachment(request: Request) -> Response:
     """Serve stored session attachment bytes safely (inline only for verified raster images)."""
-    mgr = _get_manager(request)
+    mgr = require_manager(request)
     pid = str(request.path_params["project_id"])
     sid = str(request.path_params["session_id"])
     att_id = str(request.path_params["attachment_id"])
@@ -592,11 +592,11 @@ async def get_attachment(request: Request) -> Response:
 
 
 async def send_message(request: Request) -> JSONResponse:
-    mgr = _get_manager(request)
+    mgr = require_manager(request)
     pid = str(request.path_params["project_id"])
     sid = str(request.path_params["session_id"])
     try:
-        body = await _json_body(request)
+        body = await read_json_body(request)
         raw_text = body.get("text", "")
         if not isinstance(raw_text, str):
             return JSONResponse({"error": "text must be a string."}, status_code=400)
@@ -636,7 +636,7 @@ async def send_message(request: Request) -> JSONResponse:
 
 
 async def stop_session(request: Request) -> JSONResponse:
-    mgr = _get_manager(request)
+    mgr = require_manager(request)
     pid = str(request.path_params["project_id"])
     sid = str(request.path_params["session_id"])
     stopped = await mgr.stop_session(pid, sid)
@@ -644,7 +644,7 @@ async def stop_session(request: Request) -> JSONResponse:
 
 
 async def list_approvals(request: Request) -> JSONResponse:
-    mgr = _get_manager(request)
+    mgr = require_manager(request)
     sid = request.query_params.get("sessionId")
     return JSONResponse(
         {
@@ -655,10 +655,10 @@ async def list_approvals(request: Request) -> JSONResponse:
 
 
 async def decide_approval(request: Request) -> JSONResponse:
-    mgr = _get_manager(request)
+    mgr = require_manager(request)
     req_id = str(request.path_params["request_id"])
     try:
-        body = await _json_body(request)
+        body = await read_json_body(request)
     except ValueError as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)
     raw_action = str(body.get("action") or "")
@@ -673,10 +673,10 @@ async def decide_approval(request: Request) -> JSONResponse:
 
 
 async def answer_question(request: Request) -> JSONResponse:
-    mgr = _get_manager(request)
+    mgr = require_manager(request)
     req_id = str(request.path_params["request_id"])
     try:
-        body = await _json_body(request)
+        body = await read_json_body(request)
     except ValueError as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)
     raw_answers = body.get("answers")

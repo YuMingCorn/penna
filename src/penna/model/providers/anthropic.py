@@ -30,9 +30,7 @@ from penna.model.client import (
     RetryCallback,
     RetryStatus,
     emit_retry_status,
-)
-from penna.model.client import (
-    iter_response_lines as _lines,
+    iter_response_lines,
 )
 from penna.model.json_repair import repair_tool_json
 from penna.model.providers.base import (
@@ -608,7 +606,7 @@ class AnthropicModel(ProviderModel):
 
     async def parse_stream(self, resp: httpx.Response) -> AsyncIterator[Event]:
         reader = _Reader(self._without_key)
-        async for line in _lines(resp):
+        async for line in iter_response_lines(resp):
             if not line.startswith("data:"):
                 continue
             data = line[5:].strip()

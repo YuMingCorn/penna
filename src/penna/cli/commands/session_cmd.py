@@ -477,7 +477,7 @@ async def cmd_new(app: App, args: str) -> Result:
                                                      traces_root=old.traces_root,
                                                      workspace_key=_session_workspace_key(app)))
 
-from penna.utils.async_ops import accepts_kwarg as _accepts_kwarg
+from penna.utils.async_ops import accepts_kwarg
 
 
 @command("/takeover", "", "取得目前對話的寫入控制權並重新載入最新紀錄", "session")
@@ -527,13 +527,13 @@ async def cmd_clear(app: App, args: str) -> Result | None:
             return Result(error=True)
     old_messages = list(getattr(session, "messages", ()))
 
-    if _accepts_kwarg(session.replace, "defer_disk"):
+    if accepts_kwarg(session.replace, "defer_disk"):
         session.replace([], defer_disk=True)
     else:
         session.replace([])
     app.agent.scope.injected_memories.clear()
     app.agent.services.memory_extractor.reset(0)
-    if _accepts_kwarg(app.agent.discard_sidecar, "defer_disk"):
+    if accepts_kwarg(app.agent.discard_sidecar, "defer_disk"):
         pending_sidecar_write = app.agent.discard_sidecar("/clear", defer_disk=True)   # 背景摘要寫的是剛清掉的那段
     else:
         pending_sidecar_write = app.agent.discard_sidecar("/clear")
@@ -609,7 +609,7 @@ async def cmd_clear(app: App, args: str) -> Result | None:
             flush_pending = getattr(session, "flush_pending_disk", None)
             if callable(flush_pending):
                 await asyncio.to_thread(flush_pending)
-            if _accepts_kwarg(app.agent.end_session, "snapshot_messages"):
+            if accepts_kwarg(app.agent.end_session, "snapshot_messages"):
                 end_events = await app.agent.end_session("clear", snapshot_messages=old_messages)
             else:
                 end_events = await app.agent.end_session("clear")

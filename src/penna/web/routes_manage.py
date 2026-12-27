@@ -67,13 +67,7 @@ from penna.context.settings import (
 )
 from penna.model.pool import VALID_ROLES, ModelNodeConfig, ModelPool
 from penna.web.manager import SessionManager
-
-
-async def _json_body(request: Request) -> dict[str, object]:
-    raw: object = await request.json()
-    if not isinstance(raw, dict):
-        raise ValueError("JSON body must be an object.")
-    return {str(k): v for k, v in raw.items()}
+from penna.web.routes_core import read_json_body
 
 
 def _as_scope(raw: object, default: Scope = "user") -> Scope:
@@ -384,7 +378,7 @@ def build_manage_routes(manager: SessionManager) -> list[Route]:
 
     async def put_config_setting(request: Request) -> JSONResponse:
         try:
-            body = await _json_body(request)
+            body = await read_json_body(request)
             key = str(body.get("key") or "").strip()
             scope = _as_scope(body.get("scope"), default="user")
             project_id = str(body.get("projectId") or "").strip() or None
@@ -423,7 +417,7 @@ def build_manage_routes(manager: SessionManager) -> list[Route]:
     async def put_constant_setting(request: Request) -> JSONResponse:
         name = request.path_params["name"]
         try:
-            body = await _json_body(request)
+            body = await read_json_body(request)
             scope = _as_scope(body.get("scope"), default="user")
             project_id = str(body.get("projectId") or "").strip() or None
             workdir = _resolve_workdir(manager, project_id)
@@ -456,7 +450,7 @@ def build_manage_routes(manager: SessionManager) -> list[Route]:
 
     async def upsert_model_node(request: Request) -> JSONResponse:
         try:
-            body = await _json_body(request)
+            body = await read_json_body(request)
             name = str(body.get("name") or "").strip()
             old_name = str(body.get("oldName") or "").strip()
             if not name:
@@ -507,7 +501,7 @@ def build_manage_routes(manager: SessionManager) -> list[Route]:
 
     async def put_model_routes(request: Request) -> JSONResponse:
         try:
-            body = await _json_body(request)
+            body = await read_json_body(request)
             role = str(body.get("role") or "").strip()
             node_name = str(body.get("nodeName") or "").strip()
             scope = _as_scope(body.get("scope"), default="user")
@@ -535,7 +529,7 @@ def build_manage_routes(manager: SessionManager) -> list[Route]:
 
     async def probe_models(request: Request) -> JSONResponse:
         try:
-            body = await _json_body(request) if await request.body() else {}
+            body = await read_json_body(request) if await request.body() else {}
             node_name = str(body.get("name") or "").strip()
             project_id = str(body.get("projectId") or "").strip() or None
             workdir = _resolve_workdir(manager, project_id)
@@ -590,7 +584,7 @@ def build_manage_routes(manager: SessionManager) -> list[Route]:
         project_id = request.path_params["project_id"]
         try:
             workdir = _resolve_workdir(manager, project_id)
-            body = await _json_body(request)
+            body = await read_json_body(request)
             rel = str(body.get("rel") or "").strip()
             content = body.get("content")
             if not rel or not isinstance(content, str):
@@ -693,7 +687,7 @@ def build_manage_routes(manager: SessionManager) -> list[Route]:
     async def toggle_plugin_route(request: Request) -> JSONResponse:
         prefix = request.path_params["prefix"]
         try:
-            body = await _json_body(request)
+            body = await read_json_body(request)
             enabled = bool(body.get("enabled", True))
             disabled_list = set_plugin_enabled(prefix, enabled)
         except (ValueError, OSError) as exc:
@@ -704,7 +698,7 @@ def build_manage_routes(manager: SessionManager) -> list[Route]:
     async def approve_plugin_exec_route(request: Request) -> JSONResponse:
         prefix = request.path_params["prefix"]
         try:
-            body = await _json_body(request)
+            body = await read_json_body(request)
             approved = bool(body.get("approved", True))
             scope_prefix = str(body.get("scope") or "user").strip().lower()
             key = f"project:{prefix}" if scope_prefix == "project" else prefix
@@ -716,7 +710,7 @@ def build_manage_routes(manager: SessionManager) -> list[Route]:
 
     async def install_plugin_route(request: Request) -> JSONResponse:
         try:
-            body = await _json_body(request)
+            body = await read_json_body(request)
             source = str(body.get("source") or "").strip()
             force = bool(body.get("force", False))
             if not source:
@@ -740,7 +734,7 @@ def build_manage_routes(manager: SessionManager) -> list[Route]:
 
     async def add_marketplace_route(request: Request) -> JSONResponse:
         try:
-            body = await _json_body(request)
+            body = await read_json_body(request)
             source = str(body.get("source") or "").strip()
             force = bool(body.get("force", False))
             if not source:
@@ -777,7 +771,7 @@ def build_manage_routes(manager: SessionManager) -> list[Route]:
         project_id = request.path_params["project_id"]
         session_id = request.path_params["session_id"]
         try:
-            body = await _json_body(request)
+            body = await read_json_body(request)
             scope = str(body.get("scope") or "both").strip().lower()
             raw_msg = body.get("msgIndex")
             raw_cp = body.get("checkpointId")

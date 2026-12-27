@@ -440,10 +440,10 @@ def load_image_file(
     """Load and validate an image file from disk, returning None if invalid or oversize."""
     limit = max_image_bytes() if max_bytes is None else max_bytes
     try:
-        data = path.read_bytes()
+        data = b"" if path.stat().st_size > limit else path.read_bytes()
     except OSError:
         return None
-    if len(data) > limit:
+    if not data or len(data) > limit:
         return None
     resolved_media = media_type or sniff_image_type(data[:SNIFF_BYTES])
     if resolved_media is None:

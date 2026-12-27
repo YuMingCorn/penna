@@ -75,7 +75,7 @@ _MOVES: dict[SidecarState, frozenset[SidecarState]] = {
 }
 
 
-from penna.utils.async_ops import accepts_kwarg as _accepts_kwarg
+from penna.utils.async_ops import accepts_kwarg
 
 
 @dataclass(eq=False)
@@ -112,7 +112,7 @@ class Sidecar:
             self.task.cancel()
         if self.on_change is not None:
             try:
-                if defer_disk and _accepts_kwarg(self.on_change, "defer_disk"):
+                if defer_disk and accepts_kwarg(self.on_change, "defer_disk"):
                     self.on_change(self, defer_disk=True)
                 else:
                     self.on_change(self)

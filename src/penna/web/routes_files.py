@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import json
 import mimetypes
 import shutil
 import subprocess
@@ -15,7 +14,7 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from penna.utils.temp_files import write_atomic
-from penna.web.manager import SessionManager
+from penna.web.routes_core import read_json_body, require_manager
 from penna.web.security import (
     PathContainmentError,
     contain_path,
@@ -49,29 +48,12 @@ _PREVIEW_CSP = (
 )
 
 
-def _manager(request: Request) -> SessionManager:
-    mgr = request.app.state.manager
-    if not isinstance(mgr, SessionManager):
-        raise RuntimeError("Web SessionManager is not initialized.")
-    return mgr
-
-
 def _project_root(request: Request) -> Path:
     pid = str(request.path_params["project_id"])
-    entry = _manager(request).registry.get(pid)
+    entry = require_manager(request).registry.get(pid)
     if entry is None:
         raise KeyError(f"Unknown project: {pid}")
     return Path(entry.path).resolve()
-
-
-async def _json_body(request: Request) -> dict[str, object]:
-    try:
-        raw = await request.json()
-    except (ValueError, json.JSONDecodeError) as exc:
-        raise ValueError("Invalid JSON request body.") from exc
-    if not isinstance(raw, dict):
-        raise ValueError("JSON body must be an object.")
-    return {str(k): v for k, v in raw.items()}
 
 
 def _list_file_tree_sync(project_path: str, rel: str, show_hidden: bool) -> tuple[int, dict[str, object]]:
@@ -124,7 +106,7 @@ def _list_file_tree_sync(project_path: str, rel: str, show_hidden: bool) -> tupl
 
 async def file_tree(request: Request) -> JSONResponse:
     pid = str(request.path_params["project_id"])
-    entry = _manager(request).registry.get(pid)
+    entry = require_manager(request).registry.get(pid)
     if entry is None:
         return JSONResponse({"error": f"Unknown project: {pid}"}, status_code=404)
     rel = request.query_params.get("path", "").strip()
@@ -213,7 +195,7 @@ def _read_file_sync(project_path: str, rel: str) -> tuple[int, dict[str, object]
 
 async def read_file_api(request: Request) -> JSONResponse:
     pid = str(request.path_params["project_id"])
-    entry = _manager(request).registry.get(pid)
+    entry = require_manager(request).registry.get(pid)
     if entry is None:
         return JSONResponse({"error": f"Unknown project: {pid}"}, status_code=404)
     rel = request.query_params.get("path", "").strip()
@@ -269,12 +251,12 @@ def _is_skill_or_project_config_path(rel: str) -> bool:
 async def write_file_api(request: Request) -> JSONResponse:
     """User-initiated direct file save inside the selected workspace (no AI approval gate)."""
     pid = str(request.path_params["project_id"])
-    mgr = _manager(request)
+    mgr = require_manager(request)
     entry = mgr.registry.get(pid)
     if entry is None:
         return JSONResponse({"error": f"Unknown project: {pid}"}, status_code=404)
     try:
-        body = await _json_body(request)
+        body = await read_json_body(request)
     except ValueError as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)
     rel = str(body.get("path") or "").strip()
@@ -297,7 +279,7 @@ async def create_entry_api(request: Request) -> JSONResponse:
     pid = str(request.path_params["project_id"])
     try:
         root = _project_root(request)
-        body = await _json_body(request)
+        body = await read_json_body(request)
         rel = str(body.get("path") or "").strip()
         kind = str(body.get("kind") or "file")
         target = contain_path(root, rel, mode="follow_all", allow_root=False)
@@ -316,7 +298,7 @@ async def create_entry_api(request: Request) -> JSONResponse:
         target.parent.mkdir(parents=True, exist_ok=True)
         write_atomic(target, b"")
     if _is_skill_or_project_config_path(rel):
-        await asyncio.to_thread(_manager(request).refresh_and_broadcast_skills, pid, force=True)
+        await asyncio.to_thread(require_manager(request).refresh_and_broadcast_skills, pid, force=True)
     return JSONResponse({"ok": True, "path": target.relative_to(root).as_posix(), "kind": kind}, status_code=201)
 
 
@@ -324,7 +306,7 @@ async def rename_entry_api(request: Request) -> JSONResponse:
     pid = str(request.path_params["project_id"])
     try:
         root = _project_root(request)
-        body = await _json_body(request)
+        body = await read_json_body(request)
         src_rel = str(body.get("from") or "").strip()
         dst_rel = str(body.get("to") or "").strip()
         src = contain_path(root, src_rel, mode="leaf_as_is", allow_root=False)
@@ -343,7 +325,7 @@ async def rename_entry_api(request: Request) -> JSONResponse:
     dst.parent.mkdir(parents=True, exist_ok=True)
     src.rename(dst)
     if _is_skill_or_project_config_path(src_rel) or _is_skill_or_project_config_path(dst_rel):
-        await asyncio.to_thread(_manager(request).refresh_and_broadcast_skills, pid, force=True)
+        await asyncio.to_thread(require_manager(request).refresh_and_broadcast_skills, pid, force=True)
     return JSONResponse({"ok": True, "from": src_rel, "to": dst.relative_to(root).as_posix()})
 
 
@@ -365,7 +347,7 @@ async def delete_entry_api(request: Request) -> JSONResponse:
     else:
         shutil.rmtree(target)
     if _is_skill_or_project_config_path(rel):
-        await asyncio.to_thread(_manager(request).refresh_and_broadcast_skills, pid, force=True)
+        await asyncio.to_thread(require_manager(request).refresh_and_broadcast_skills, pid, force=True)
     return JSONResponse({"ok": True, "path": rel})
 
 
@@ -432,7 +414,7 @@ def _git_diff_sync(project_path: str, target_file: str) -> tuple[int, dict[str, 
 
 async def git_diff_api(request: Request) -> JSONResponse:
     pid = str(request.path_params["project_id"])
-    entry = _manager(request).registry.get(pid)
+    entry = require_manager(request).registry.get(pid)
     if entry is None:
         return JSONResponse({"error": f"Unknown project: {pid}"}, status_code=404)
     target_file = request.query_params.get("path", "").strip()

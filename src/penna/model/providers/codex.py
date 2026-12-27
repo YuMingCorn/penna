@@ -37,8 +37,7 @@ from typing import Any
 
 import httpx
 
-from penna.model.client import ModelHTTPError, usage_event
-from penna.model.client import sse_chunks as _sse_chunks
+from penna.model.client import ModelHTTPError, sse_chunks, usage_event
 from penna.model.providers.base import (
     ProviderModel,
     content_text,
@@ -114,7 +113,7 @@ class CodexModel(ProviderModel):
 
     async def parse_stream(self, resp: httpx.Response) -> AsyncIterator[Event]:
         reader = _ResponseReader((self.api_key,))
-        async for chunk in _sse_chunks(resp, (self.api_key,)):
+        async for chunk in sse_chunks(resp, (self.api_key,)):
             for event in reader.feed(chunk):
                 yield event
             if reader.failure is not None:

@@ -30,9 +30,9 @@ import httpx
 from penna.model.client import (
     ModelHTTPError,
     safe_token_count,
+    sse_chunks,
     usage_event,
 )
-from penna.model.client import sse_chunks as _sse_chunks
 from penna.model.json_repair import repair_tool_json
 from penna.model.providers.base import (
     ProviderModel,
@@ -354,7 +354,7 @@ class GeminiModel(ProviderModel):
         calls = 0                       # 工具呼叫的序號，跨 chunk 累計
         finish = ""
         failure = ""
-        async for chunk in _sse_chunks(resp, (self.api_key,)):
+        async for chunk in sse_chunks(resp, (self.api_key,)):
             meta = chunk.get("usageMetadata")
             if isinstance(meta, dict):
                 usage = meta

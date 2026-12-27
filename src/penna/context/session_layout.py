@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import stat
 import time
 import uuid
 from collections.abc import Callable
@@ -232,38 +233,80 @@ def list_session_layouts(
     traces_root: Path | None = None,
 ) -> list[SessionLayout]:
     """List lead session layouts (bundle and legacy flat), newest-first by (mtime_ns, session_id)."""
-    if not sessions_root.is_dir():
+    try:
+        entries = os.scandir(sessions_root)
+    except OSError:
         return []
+    resolved_traces_root = traces_root if traces_root is not None else sessions_root / "traces"
+    legacy_attachments_root: Path | None = None
     discovered: dict[str, tuple[int, SessionLayout]] = {}
-    for entry in sessions_root.iterdir():
-        name = entry.name
-        if name.startswith("."):
-            continue
-        if entry.is_dir():
-            if name in RESERVED_PROJECT_DIRS or not is_valid_session_id(name):
-                continue
-            wal = entry / BUNDLE_WAL_NAME
-            if not wal.is_file():
+    with entries:
+        for entry in entries:
+            name = entry.name
+            if name.startswith("."):
                 continue
             try:
-                mtime_ns = wal.stat().st_mtime_ns
+                is_dir = entry.is_dir()
             except OSError:
                 continue
-            layout = SessionLayout.from_wal_path(wal, traces_root=traces_root)
-            discovered[layout.session_id] = (mtime_ns, layout)
-        elif entry.is_file() and entry.suffix == ".jsonl":
-            stem = entry.stem
-            if "." in stem or not is_valid_session_id(stem):
-                continue
-            if stem in discovered and discovered[stem][1].is_bundle:
-                continue
-            try:
-                mtime_ns = entry.stat().st_mtime_ns
-            except OSError:
-                continue
-            layout = SessionLayout.from_wal_path(entry, traces_root=traces_root)
-            if layout.session_id not in discovered:
-                discovered[layout.session_id] = (mtime_ns, layout)
+            if is_dir:
+                if name in RESERVED_PROJECT_DIRS or not is_valid_session_id(name):
+                    continue
+                wal_str = os.path.join(entry.path, BUNDLE_WAL_NAME)
+                try:
+                    st = os.stat(wal_str)
+                except OSError:
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                bundle_dir = Path(entry.path)
+                layout = SessionLayout(
+                    session_id=name,
+                    sessions_root=sessions_root,
+                    is_bundle=True,
+                    is_subagent=False,
+                    bundle_dir=bundle_dir,
+                    wal_path=Path(wal_str),
+                    lock_path=bundle_dir / BUNDLE_LOCK_NAME,
+                    subagents_dir=bundle_dir / SUBAGENTS_DIR_NAME,
+                    spills_dir=bundle_dir / SPILLS_DIR_NAME,
+                    attachments_dir=bundle_dir / ATTACHMENTS_DIR_NAME,
+                    traces_root=resolved_traces_root,
+                )
+                discovered[name] = (st.st_mtime_ns, layout)
+            elif name.endswith(".jsonl"):
+                try:
+                    is_file = entry.is_file()
+                except OSError:
+                    continue
+                if not is_file:
+                    continue
+                stem = name[:-6]
+                if "." in stem or not is_valid_session_id(stem):
+                    continue
+                if stem in discovered and discovered[stem][1].is_bundle:
+                    continue
+                try:
+                    st = entry.stat()
+                except OSError:
+                    continue
+                if legacy_attachments_root is None:
+                    legacy_attachments_root = penna_home() / "attachments"
+                wal_path = Path(entry.path)
+                layout = SessionLayout(
+                    session_id=stem,
+                    sessions_root=sessions_root,
+                    is_bundle=False,
+                    is_subagent=False,
+                    bundle_dir=None,
+                    wal_path=wal_path,
+                    lock_path=sessions_root / f"{stem}.lock",
+                    subagents_dir=sessions_root,
+                    spills_dir=sessions_root / f"{stem}.spills",
+                    attachments_dir=legacy_attachments_root / stem,
+                    traces_root=resolved_traces_root,
+                )
+                discovered[stem] = (st.st_mtime_ns, layout)
     ordered = sorted(
         discovered.values(),
         key=lambda item: (item[0], item[1].session_id),

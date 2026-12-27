@@ -1,0 +1,638 @@
+"""Web Studio message, attachment, timeline, checkpoint, and controller projection helpers; stores embedded data-URL images via the attachment store."""
+
+from __future__ import annotations
+
+import hashlib
+import html
+import json
+import re
+from collections.abc import Mapping, Sequence
+from urllib.parse import quote
+
+from penna.context.session import ControllerLease
+from penna.permission.checkpoint import Checkpoint
+from penna.runtime.subagent.registry import AgentRow
+from penna.runtime.subagent.transcript import (
+    NestedAgentItem,
+    NoticeItem,
+    TextItem,
+    ThinkingItem,
+    TimelineItem,
+    ToolItem,
+)
+from penna.utils.attachments import (
+    ATTACHMENT_REF_TYPE,
+    AttachmentRef,
+    ImageAttachment,
+    SessionAttachmentStore,
+    StoredAttachment,
+    UserAttachment,
+)
+from penna.web.slash import extract_loaded_skills_from_user_text
+
+__all__ = [
+    "MAX_LIVE_PAYLOAD_CHARS",
+    "RASTER_IMAGE_MEDIA_TYPES",
+    "active_regular_checkpoints",
+    "attachment_url",
+    "cap_payload_text",
+    "first_user_preview",
+    "match_checkpoint_for_turn",
+    "project_messages_for_web",
+    "serialize_agent_row",
+    "serialize_controller",
+    "serialize_stored_attachment",
+    "serialize_timeline_item",
+    "serialize_user_attachment_meta",
+]
+
+MAX_LIVE_PAYLOAD_CHARS = 48_000
+RASTER_IMAGE_MEDIA_TYPES: frozenset[str] = frozenset(
+    {"image/png", "image/jpeg", "image/webp", "image/gif", "image/bmp"}
+)
+_ATTACHED_FILE_RE = re.compile(
+    r"<attached-file\s+([^>]+)>(.*?)</attached-file>",
+    re.DOTALL,
+)
+_XML_ATTR_RE = re.compile(r'([a-zA-Z_][a-zA-Z0-9_-]*)="([^"]*)"')
+_IMAGE_SUMMARY_LINE_RE = re.compile(r"^\[Image:\s[^\n]+\]\s*$", re.MULTILINE)
+_SYNTHETIC_USER_BLOCK_RE = re.compile(
+    r"<(session-recovered|background-job-done|background-task-done|monitor-event|selected-memories|"
+    r"rehydrated-files|memory-extracted|session-start-hook|user-prompt-submit-hook|system-reminder|"
+    r"stop-hook-feedback|completion-gate-feedback|loop-guard-warning|loop-guard-strategy|"
+    r"repetition-warning|convergence-mode|task-reminder)\b[^>]*>.*?</\1>",
+    re.DOTALL,
+)
+_STEERING_BLOCK_RE = re.compile(r"<user-steering>\s*(.*?)\s*</user-steering>", re.DOTALL)
+_MULTI_NL_RE = re.compile(r"\n{3,}")
+_RECOVERY_HEADER_END = "<end-of-recovery-header/>"
+
+
+def _collapse_blank_lines(text: str) -> str:
+    return _MULTI_NL_RE.sub("\n\n", text) if "\n\n\n" in text else text
+
+
+def _strip_synthetic_user_envelopes(text: str) -> str:
+    if "<" not in text:
+        return _collapse_blank_lines(text).strip()
+    if "<conversation-summary>" in text and text.lstrip().startswith("<conversation-summary>"):
+        _, found, rest = text.partition(_RECOVERY_HEADER_END)
+        if not found:
+            return ""
+        text = rest
+        if "<" not in text:
+            return _collapse_blank_lines(text).strip()
+    text = _SYNTHETIC_USER_BLOCK_RE.sub("", text)
+    if "<user-steering>" in text:
+        text = _STEERING_BLOCK_RE.sub(r"\1", text)
+    return _collapse_blank_lines(text).strip()
+
+
+def first_user_preview(messages: Sequence[Mapping[str, object]]) -> str:
+    """Extract the first cleaned user text preview (up to 96 chars) for session titles."""
+    for msg in messages:
+        if msg.get("role") != "user":
+            continue
+        cleaned = _strip_synthetic_user_envelopes(_extract_text_content(msg.get("content")))
+        cleaned, _ = _parse_attached_file_blocks(cleaned)
+        cleaned, _ = extract_loaded_skills_from_user_text(cleaned)
+        cleaned = cleaned.strip()
+        if cleaned:
+            return cleaned[:96]
+    return ""
+
+
+def attachment_url(project_id: str, session_id: str, attachment_id: str) -> str:
+    """Build the loopback REST URL serving a stored session attachment."""
+    return (
+        f"/api/projects/{quote(project_id, safe='')}"
+        f"/sessions/{quote(session_id, safe='')}"
+        f"/attachments/{quote(attachment_id, safe='')}"
+    )
+
+
+def serialize_stored_attachment(
+    record: StoredAttachment,
+    *,
+    project_id: str,
+    session_id: str,
+    workspace_path: str = "",
+) -> dict[str, object]:
+    """Serialize a persisted StoredAttachment into a WebAttachment JSON payload."""
+    payload: dict[str, object] = {
+        "id": record.id,
+        "kind": "image" if record.kind == "image" else "file",
+        "name": record.name,
+        "mediaType": record.media_type,
+        "byteSize": record.byte_size,
+        "url": attachment_url(project_id, session_id, record.id),
+    }
+    if record.width is not None:
+        payload["width"] = record.width
+    if record.height is not None:
+        payload["height"] = record.height
+    if workspace_path:
+        payload["workspacePath"] = workspace_path
+        payload["path"] = workspace_path
+    return payload
+
+
+def serialize_user_attachment_meta(
+    att: UserAttachment,
+    *,
+    project_id: str,
+    session_id: str,
+    workspace_path: str = "",
+    url_override: str = "",
+) -> dict[str, object]:
+    """Serialize an active turn's UserAttachment into a WebAttachment metadata dict."""
+    if isinstance(att, ImageAttachment):
+        resolved_url = url_override or (
+            attachment_url(project_id, session_id, att.attachment_id)
+            if att.attachment_id and project_id and session_id
+            else ""
+        )
+        payload: dict[str, object] = {
+            "id": att.attachment_id or f"img-{hashlib.sha256(att.display_name().encode('utf-8')).hexdigest()[:12]}",
+            "kind": "image",
+            "name": att.display_name(),
+            "mediaType": att.media_type,
+            "byteSize": att.byte_size,
+        }
+        if att.width is not None:
+            payload["width"] = att.width
+        if att.height is not None:
+            payload["height"] = att.height
+        if resolved_url:
+            payload["url"] = resolved_url
+        if workspace_path:
+            payload["workspacePath"] = workspace_path
+            payload["path"] = workspace_path
+        return payload
+
+    resolved_url = url_override or (
+        attachment_url(project_id, session_id, att.attachment_id)
+        if att.attachment_id and project_id and session_id
+        else ""
+    )
+    file_payload: dict[str, object] = {
+        "id": att.attachment_id or f"file-{hashlib.sha256((workspace_path or att.path or att.name).encode('utf-8')).hexdigest()[:12]}",
+        "kind": "file",
+        "name": att.name,
+        "mediaType": att.media_type,
+        "byteSize": att.byte_size,
+    }
+    if resolved_url:
+        file_payload["url"] = resolved_url
+    if workspace_path:
+        file_payload["workspacePath"] = workspace_path
+        file_payload["path"] = workspace_path
+    elif att.path:
+        file_payload["path"] = att.path
+    return file_payload
+
+
+def _parse_attached_file_blocks(text: str) -> tuple[str, list[dict[str, object]]]:
+    if "<attached-file" not in text:
+        return text, []
+    chips: list[dict[str, object]] = []
+
+    def _replace(match: re.Match[str]) -> str:
+        raw_attrs = match.group(1)
+        attrs = {k: html.unescape(v) for k, v in _XML_ATTR_RE.findall(raw_attrs)}
+        name = attrs.get("name") or "file"
+        path = attrs.get("path") or ""
+        media_type = attrs.get("media_type") or "application/octet-stream"
+        raw_bytes = attrs.get("bytes") or "0"
+        try:
+            byte_size = max(0, int(raw_bytes))
+        except ValueError:
+            byte_size = 0
+        chip_id = f"file-{len(chips)}-{hashlib.sha256(f'{name}:{path}:{byte_size}'.encode('utf-8')).hexdigest()[:10]}"
+        chip: dict[str, object] = {
+            "id": chip_id,
+            "kind": "file",
+            "name": name,
+            "mediaType": media_type,
+            "byteSize": byte_size,
+        }
+        if path:
+            chip["path"] = path
+        if attrs.get("mode") == "workspace_ref" and path:
+            chip["workspacePath"] = path
+        chips.append(chip)
+        return ""
+
+    cleaned = _ATTACHED_FILE_RE.sub(_replace, text)
+    if chips:
+        cleaned = _collapse_blank_lines(cleaned).strip()
+    return cleaned, chips
+
+
+def _strip_image_summaries(text: str) -> str:
+    stripped = _IMAGE_SUMMARY_LINE_RE.sub("", text) if "[Image: " in text else text
+    return _collapse_blank_lines(stripped).strip()
+
+
+def cap_payload_text(text: str, limit: int = MAX_LIVE_PAYLOAD_CHARS) -> tuple[str, bool]:
+    """Bound text payloads identically across live WebSocket frames and history reloads."""
+    if len(text) <= limit:
+        return text, False
+    head = int(limit * 0.72)
+    tail = limit - head
+    omitted = len(text) - limit
+    preview = f"{text[:head]}\n\n… [{omitted:,} chars omitted; load full output on demand] …\n\n{text[-tail:]}"
+    return preview, True
+
+
+def _extract_text_content(content: object) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, dict) and item.get("type") == "text":
+                raw = item.get("text")
+                if isinstance(raw, str):
+                    parts.append(raw)
+        return "\n".join(parts)
+    return ""
+
+
+def _serialize_tool_calls(raw: object) -> list[dict[str, object]]:
+    if not isinstance(raw, list):
+        return []
+    out: list[dict[str, object]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        fn = item.get("function")
+        fn_dict = fn if isinstance(fn, dict) else {}
+        args_raw = fn_dict.get("arguments")
+        if args_raw is None:
+            args_raw = item.get("args")
+        parsed_args: dict[str, object]
+        if isinstance(args_raw, dict):
+            parsed_args = (
+                dict(args_raw)
+                if all(type(k) is str for k in args_raw)
+                else {str(k): v for k, v in args_raw.items()}
+            )
+        elif isinstance(args_raw, str) and args_raw.strip():
+            try:
+                loaded = json.loads(args_raw)
+                parsed_args = loaded if isinstance(loaded, dict) else {"value": loaded}
+            except (ValueError, json.JSONDecodeError):
+                parsed_args = {"raw": args_raw}
+        else:
+            parsed_args = {}
+        out.append(
+            {
+                "id": str(item.get("id") or ""),
+                "name": str(fn_dict.get("name") or item.get("name") or ""),
+                "args": parsed_args,
+            }
+        )
+    return out
+
+
+def _serialize_attachment_ref(
+    ref: AttachmentRef,
+    *,
+    project_id: str,
+    session_id: str,
+    attachment_store: SessionAttachmentStore | None = None,
+    fallback_attachment_store: SessionAttachmentStore | None = None,
+) -> dict[str, object]:
+    payload: dict[str, object] = {
+        "id": ref.att_id,
+        "kind": "image" if ref.media_type.startswith("image/") else "file",
+        "name": ref.filename or ref.att_id,
+        "mediaType": ref.media_type,
+        "byteSize": ref.size_bytes,
+    }
+    if ref.width is not None:
+        payload["width"] = ref.width
+    if ref.height is not None:
+        payload["height"] = ref.height
+    present = False
+    if session_id:
+        if attachment_store is not None and attachment_store.has_blob(session_id, ref.att_id):
+            present = True
+        elif fallback_attachment_store is not None and fallback_attachment_store.has_blob(session_id, ref.att_id):
+            present = True
+    if present and project_id and session_id:
+        payload["url"] = attachment_url(project_id, session_id, ref.att_id)
+    elif not present and (attachment_store is not None or fallback_attachment_store is not None):
+        payload["missing"] = True
+        payload["notice"] = ref.missing_notice()
+    return payload
+
+
+def _project_user_content_and_store_images(
+    session_id: str,
+    content: object,
+    *,
+    project_id: str = "",
+    attachment_store: SessionAttachmentStore | None = None,
+    fallback_attachment_store: SessionAttachmentStore | None = None,
+) -> tuple[str, list[dict[str, object]]]:
+    attachments: list[dict[str, object]] = []
+    has_image = False
+
+    if isinstance(content, str):
+        raw_text = content
+    elif isinstance(content, list):
+        text_parts: list[str] = []
+        image_idx = 0
+        for item in content:
+            if not isinstance(item, dict):
+                continue
+            item_type = item.get("type")
+            if item_type == "text":
+                raw = item.get("text")
+                if isinstance(raw, str):
+                    text_parts.append(raw)
+            elif item_type == ATTACHMENT_REF_TYPE:
+                ref = AttachmentRef.from_block(item)
+                if ref is not None:
+                    has_image = has_image or ref.media_type.startswith("image/")
+                    attachments.append(
+                        _serialize_attachment_ref(
+                            ref,
+                            project_id=project_id,
+                            session_id=session_id,
+                            attachment_store=attachment_store,
+                            fallback_attachment_store=fallback_attachment_store,
+                        )
+                    )
+            elif item_type == "image_url":
+                has_image = True
+                image_idx += 1
+                img_obj = item.get("image_url")
+                raw_url = img_obj.get("url") if isinstance(img_obj, dict) else None
+                if isinstance(raw_url, str) and raw_url.startswith("data:image/"):
+                    stored = (
+                        attachment_store.ensure_data_url_stored(
+                            session_id,
+                            raw_url,
+                            name=f"image-{image_idx}",
+                        )
+                        if attachment_store is not None and project_id and session_id
+                        else None
+                    )
+                    if stored is not None:
+                        attachments.append(
+                            serialize_stored_attachment(
+                                stored,
+                                project_id=project_id,
+                                session_id=session_id,
+                            )
+                        )
+                    else:
+                        head = raw_url.split(";", 1)[0]
+                        media_type = head.removeprefix("data:") or "image/png"
+                        attachments.append(
+                            {
+                                "id": f"img-{image_idx}-{hashlib.sha256(raw_url[:128].encode('utf-8')).hexdigest()[:10]}",
+                                "kind": "image",
+                                "name": f"image-{image_idx}",
+                                "mediaType": media_type,
+                                "byteSize": 0,
+                            }
+                        )
+                elif isinstance(raw_url, str) and raw_url and not raw_url.startswith("data:"):
+                    attachments.append(
+                        {
+                            "id": f"img-{image_idx}-{hashlib.sha256(raw_url.encode('utf-8')).hexdigest()[:10]}",
+                            "kind": "image",
+                            "name": f"image-{image_idx}",
+                            "mediaType": "image/*",
+                            "byteSize": 0,
+                            "url": raw_url,
+                        }
+                    )
+        raw_text = "\n".join(text_parts)
+    else:
+        return "", []
+
+    cleaned_text, file_chips = _parse_attached_file_blocks(raw_text)
+    if has_image:
+        cleaned_text = _strip_image_summaries(cleaned_text)
+    attachments.extend(file_chips)
+    return cleaned_text, attachments
+
+
+def project_messages_for_web(
+    session_id: str,
+    messages: Sequence[Mapping[str, object]],
+    optimistic_map: Mapping[int, str] | None = None,
+    *,
+    project_id: str = "",
+    attachment_store: SessionAttachmentStore | None = None,
+    fallback_attachment_store: SessionAttachmentStore | None = None,
+) -> list[dict[str, object]]:
+    """Project Session WAL messages into stable Web UI records with slotId and bounded payloads."""
+    projected: list[dict[str, object]] = []
+    for idx, msg in enumerate(messages):
+        raw_role = msg.get("role")
+        role = raw_role if type(raw_role) is str else str(raw_role or "")
+        if role == "system":
+            continue
+        if role == "user":
+            raw_text, attachments = _project_user_content_and_store_images(
+                session_id,
+                msg.get("content"),
+                project_id=project_id,
+                attachment_store=attachment_store,
+                fallback_attachment_store=fallback_attachment_store,
+            )
+            raw_text = _strip_synthetic_user_envelopes(raw_text)
+            raw_text, loaded_skills = extract_loaded_skills_from_user_text(raw_text)
+            raw_text = raw_text.strip()
+            if not raw_text and not attachments and not loaded_skills:
+                continue
+        else:
+            raw_text = _extract_text_content(msg.get("content"))
+            attachments = []
+            loaded_skills = []
+        text, truncated = cap_payload_text(raw_text)
+        item: dict[str, object] = {
+            "slotId": f"{session_id}:{idx}",
+            "index": idx,
+            "role": role,
+            "content": text,
+            "truncated": truncated,
+            "fullLength": len(raw_text),
+        }
+        if attachments:
+            item["attachments"] = attachments
+        if loaded_skills:
+            item["skills"] = loaded_skills
+        if optimistic_map and idx in optimistic_map:
+            item["optimisticId"] = optimistic_map[idx]
+        reasoning = msg.get("reasoning_content")
+        if isinstance(reasoning, str) and reasoning:
+            r_text, r_trunc = cap_payload_text(reasoning, limit=24_000)
+            item["thinking"] = r_text
+            item["thinkingTruncated"] = r_trunc
+        raw_tool_calls = msg.get("tool_calls")
+        if raw_tool_calls:
+            tool_calls = _serialize_tool_calls(raw_tool_calls)
+            if tool_calls:
+                item["toolCalls"] = tool_calls
+        if role == "tool":
+            item["toolCallId"] = str(msg.get("tool_call_id") or "")
+            if msg.get("name"):
+                item["toolName"] = str(msg.get("name"))
+        projected.append(item)
+    return projected
+
+
+def serialize_timeline_item(item: TimelineItem) -> dict[str, object]:
+    """Serialize a SubagentTimeline item for the History Inspector payload."""
+    if isinstance(item, ThinkingItem):
+        return {
+            "kind": "thinking",
+            "id": item.id,
+            "text": item.text,
+            "chars": item.chars,
+            "done": item.done,
+            "durationS": item.duration_s,
+        }
+    if isinstance(item, TextItem):
+        return {"kind": "text", "id": item.id, "text": item.text, "done": item.done}
+    if isinstance(item, ToolItem):
+        content, truncated = cap_payload_text(item.content, limit=12_000)
+        return {
+            "kind": "tool",
+            "id": item.id,
+            "callId": item.call_id,
+            "name": item.name,
+            "agent": item.agent,
+            "args": dict(item.args),
+            "state": item.state,
+            "content": content,
+            "truncated": truncated,
+            "isError": item.is_error,
+            "durationS": item.duration_s,
+            "coalescedTotal": item.coalesced_total,
+            "coalesced": [
+                {
+                    "id": sub.id,
+                    "callId": sub.call_id,
+                    "name": sub.name,
+                    "state": sub.state,
+                    "isError": sub.is_error,
+                    "durationS": sub.duration_s,
+                }
+                for sub in item.coalesced
+            ],
+        }
+    if isinstance(item, NestedAgentItem):
+        return {
+            "kind": "nested_agent",
+            "id": item.id,
+            "name": item.name,
+            "title": item.title,
+            "description": item.description,
+            "model": item.model,
+            "background": item.background,
+            "status": item.status,
+            "summary": item.summary,
+            "label": item.label,
+            "result": item.result,
+        }
+    if isinstance(item, NoticeItem):
+        return {
+            "kind": "notice",
+            "id": item.id,
+            "noticeKind": item.kind,
+            "text": item.text,
+            "isError": item.is_error,
+        }
+    return {"kind": "notice", "id": "unknown", "noticeKind": "status", "text": str(item), "isError": False}
+
+
+def serialize_agent_row(row: AgentRow) -> dict[str, object]:
+    """Serialize an AgentRegistry row for WebSocket broadcasts and snapshots."""
+    return {
+        "id": row.id,
+        "name": row.name,
+        "title": row.title or row.name,
+        "description": row.description,
+        "model": row.model,
+        "background": row.background,
+        "status": row.status,
+        "activity": row.activity,
+        "sinceWall": row.since_wall,
+        "elapsedS": round(row.elapsed_s, 2),
+        "promptTokens": row.prompt_tokens,
+        "completionTokens": row.completion_tokens,
+        "stoppable": row.stoppable,
+        "kind": row.kind,
+        "longLived": row.long_lived,
+        "blockedReason": row.blocked_reason,
+        "error": row.error,
+    }
+
+
+def active_regular_checkpoints(
+    checkpoints: Sequence[Checkpoint],
+    branch_cuts: Sequence[tuple[int, int]],
+) -> list[Checkpoint]:
+    """Filter checkpoints to active non-undo records respecting session branch cuts."""
+    regular: list[Checkpoint] = []
+    for cp in checkpoints:
+        if cp.undo:
+            continue
+        pos = cp.msg_index if cp.msg_index is not None else cp.turn
+        if any(cp.epoch <= cut_ep and pos >= cut_at for cut_ep, cut_at in branch_cuts):
+            continue
+        regular.append(cp)
+    kept_rev: list[Checkpoint] = []
+    min_idx: int | None = None
+    for cp in reversed(regular):
+        if cp.msg_index is not None:
+            if min_idx is not None and min_idx <= cp.msg_index:
+                continue
+            min_idx = cp.msg_index
+        kept_rev.append(cp)
+    kept_rev.reverse()
+    return kept_rev
+
+
+def match_checkpoint_for_turn(
+    msg_index: int,
+    checkpoints: Sequence[Checkpoint],
+    branch_cuts: Sequence[tuple[int, int]],
+) -> Checkpoint | None:
+    """Match the closest active Git checkpoint corresponding to a user turn index."""
+    regular = active_regular_checkpoints(checkpoints, branch_cuts)
+    if not regular:
+        return None
+    exact = next((cp for cp in reversed(regular) if cp.msg_index == msg_index), None)
+    if exact is not None:
+        return exact
+    indexed_after = [cp for cp in regular if cp.msg_index is not None and cp.msg_index > msg_index]
+    if indexed_after:
+        return min(indexed_after, key=lambda cp: (cp.msg_index if cp.msg_index is not None else 0, -cp.id))
+    legacy_after = [cp for cp in regular if cp.msg_index is None and cp.turn >= msg_index]
+    if legacy_after:
+        return min(legacy_after, key=lambda cp: (cp.turn, -cp.id))
+    return None
+
+
+def serialize_controller(lease: ControllerLease | None) -> dict[str, object] | None:
+    """Serialize a Session ControllerLease into a Web UI controller status payload."""
+    if lease is None:
+        return None
+    return {
+        "interface": lease.interface,
+        "pid": lease.pid,
+        "leaseId": lease.lease_id,
+        "acquiredAt": lease.acquired_at,
+        "epoch": lease.epoch,
+        "hostname": lease.hostname,
+        "label": lease.display_label(),
+    }
