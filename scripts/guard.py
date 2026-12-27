@@ -1375,6 +1375,8 @@ def measure_mypy_cli_errors(root: Path) -> dict[str, int]:
         cwd=str(root),
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
     if proc.returncode not in (0, 1):

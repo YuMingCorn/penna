@@ -68,7 +68,16 @@ def _run_step(
     env.setdefault("PYTHONUTF8", "1")
     if extra_env:
         env.update(extra_env)
-    proc = subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True, env=env, check=False)
+    proc = subprocess.run(
+        cmd,
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+        check=False,
+    )
     elapsed = time.perf_counter() - t0
     ok = proc.returncode == 0
     output = (proc.stdout + "\n" + proc.stderr).strip()
@@ -270,6 +279,8 @@ def _web_src_dirty(root: Path) -> bool:
         cwd=str(root),
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
     return proc.returncode == 0 and bool(proc.stdout.strip())
