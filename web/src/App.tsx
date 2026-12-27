@@ -1,6 +1,6 @@
 /** Root Penna Web Studio IDE workbench wiring Activity Rail, Folder Picker, Workspace Trust, Command Palette, and all views. */
 
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   FolderOpen,
   GitBranch,
@@ -13,19 +13,22 @@ import {
 } from "lucide-react";
 import { ChatView, type ChatViewHandle } from "./components/ChatView";
 import { CommandPalette, type PaletteCommand } from "./components/CommandPalette";
-import { FilesView } from "./components/FilesView";
 import { FolderPickerModal } from "./components/FolderPickerModal";
-import { MemoryPanel } from "./components/MemoryPanel";
-import { ModelsSettingsPanel } from "./components/ModelsSettingsPanel";
 import { PennaWordmark, PixelQuill } from "./components/PixelQuill";
-import { PluginsPanel } from "./components/PluginsPanel";
-import { RewindPanel } from "./components/RewindPanel";
 import { NAV_ITEMS, Sidebar } from "./components/Sidebar";
-import { SubagentsPanel } from "./components/SubagentsPanel";
 import { WorkspaceTrustModal } from "./components/WorkspaceTrustModal";
 import { useSessionState } from "./hooks/useSessionState";
 import { useWebSocketStream } from "./hooks/useWebSocketStream";
 import type { PermissionMode, ProjectEntry, ViewTab } from "./types";
+
+const FilesView = lazy(() => import("./components/FilesView").then((m) => ({ default: m.FilesView })));
+const RewindPanel = lazy(() => import("./components/RewindPanel").then((m) => ({ default: m.RewindPanel })));
+const SubagentsPanel = lazy(() => import("./components/SubagentsPanel").then((m) => ({ default: m.SubagentsPanel })));
+const ModelsSettingsPanel = lazy(() =>
+  import("./components/ModelsSettingsPanel").then((m) => ({ default: m.ModelsSettingsPanel }))
+);
+const MemoryPanel = lazy(() => import("./components/MemoryPanel").then((m) => ({ default: m.MemoryPanel })));
+const PluginsPanel = lazy(() => import("./components/PluginsPanel").then((m) => ({ default: m.PluginsPanel })));
 
 const TAB_SHORTCUT_ORDER: ViewTab[] = [
   "chat",
@@ -401,64 +404,66 @@ export const App: React.FC = () => {
             />
           )}
 
-          {activeTab === "files" && (
-            <FilesView
-              projectId={activeProjectId}
-              projectName={activeProject?.name ?? ""}
-              onNotify={notify}
-              onAttachToChat={(wp) => handleAddWorkspaceFile(wp, true)}
-            />
-          )}
+          <Suspense fallback={null}>
+            {activeTab === "files" && (
+              <FilesView
+                projectId={activeProjectId}
+                projectName={activeProject?.name ?? ""}
+                onNotify={notify}
+                onAttachToChat={(wp) => handleAddWorkspaceFile(wp, true)}
+              />
+            )}
 
-          {activeTab === "rewind" && (
-            <RewindPanel
-              projectId={activeProjectId}
-              sessionId={activeSessionId}
-              onNotify={notify}
-              onRewindCompleted={(restoredPrompt) => {
-                if (restoredPrompt && activeSessionId) {
-                  restoreRewoundDraft(activeSessionId, restoredPrompt);
-                }
-                if (activeProjectId && activeSessionId) {
-                  void loadSessionDetail(activeProjectId, activeSessionId);
-                }
-                setActiveTab("chat");
-              }}
-            />
-          )}
+            {activeTab === "rewind" && (
+              <RewindPanel
+                projectId={activeProjectId}
+                sessionId={activeSessionId}
+                onNotify={notify}
+                onRewindCompleted={(restoredPrompt) => {
+                  if (restoredPrompt && activeSessionId) {
+                    restoreRewoundDraft(activeSessionId, restoredPrompt);
+                  }
+                  if (activeProjectId && activeSessionId) {
+                    void loadSessionDetail(activeProjectId, activeSessionId);
+                  }
+                  setActiveTab("chat");
+                }}
+              />
+            )}
 
-          {activeTab === "subagents" && (
-            <SubagentsPanel
-              projectId={activeProjectId}
-              sessionId={activeSessionId}
-              liveRows={activeEntry?.subagents ?? []}
-              onNotify={notify}
-            />
-          )}
+            {activeTab === "subagents" && (
+              <SubagentsPanel
+                projectId={activeProjectId}
+                sessionId={activeSessionId}
+                liveRows={activeEntry?.subagents ?? []}
+                onNotify={notify}
+              />
+            )}
 
-          {activeTab === "models" && (
-            <ModelsSettingsPanel
-              projectId={activeProjectId}
-              onNotify={notify}
-              onModelsChanged={() => {
-                if (activeProjectId && activeSessionId) {
-                  void loadSessionDetail(activeProjectId, activeSessionId);
-                }
-              }}
-            />
-          )}
+            {activeTab === "models" && (
+              <ModelsSettingsPanel
+                projectId={activeProjectId}
+                onNotify={notify}
+                onModelsChanged={() => {
+                  if (activeProjectId && activeSessionId) {
+                    void loadSessionDetail(activeProjectId, activeSessionId);
+                  }
+                }}
+              />
+            )}
 
-          {activeTab === "memory" && (
-            <MemoryPanel projectId={activeProjectId} onNotify={notify} />
-          )}
+            {activeTab === "memory" && (
+              <MemoryPanel projectId={activeProjectId} onNotify={notify} />
+            )}
 
-          {activeTab === "plugins" && (
-            <PluginsPanel
-              projectId={activeProjectId}
-              onNotify={notify}
-              onPluginsChanged={bumpSlashCatalogVersion}
-            />
-          )}
+            {activeTab === "plugins" && (
+              <PluginsPanel
+                projectId={activeProjectId}
+                onNotify={notify}
+                onPluginsChanged={bumpSlashCatalogVersion}
+              />
+            )}
+          </Suspense>
         </div>
       </div>
 

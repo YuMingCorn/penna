@@ -130,16 +130,27 @@ export function reconcileSessionSnapshot(
   }
 
   // Keep any still-pending optimistic user messages not yet echoed in server snapshot
-  const echoedOptimisticIds = new Set(
-    incoming.messages.map((m) => m.optimisticId).filter((x): x is string => Boolean(x))
-  );
-  const stillPending = base.messages.filter(
-    (m) => m.pending && m.optimisticId && !echoedOptimisticIds.has(m.optimisticId)
-  );
+  let hasPending = false;
+  for (let i = 0; i < base.messages.length; i++) {
+    const m = base.messages[i];
+    if (m.pending && m.optimisticId) { hasPending = true; break; }
+  }
+  let messages = incoming.messages;
+  if (hasPending) {
+    const echoedOptimisticIds = new Set<string>();
+    for (let i = 0; i < incoming.messages.length; i++) {
+      const id = incoming.messages[i].optimisticId;
+      if (id) echoedOptimisticIds.add(id);
+    }
+    const stillPending = base.messages.filter(
+      (m) => m.pending && m.optimisticId && !echoedOptimisticIds.has(m.optimisticId)
+    );
+    if (stillPending.length > 0) messages = [...incoming.messages, ...stillPending];
+  }
 
   return {
     ...base,
-    messages: [...incoming.messages, ...stillPending],
+    messages,
     running: incoming.running,
     mode: incoming.mode,
     modelNode: incoming.modelNode,
