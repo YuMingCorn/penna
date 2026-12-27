@@ -26,10 +26,10 @@ from penna.model.client import (
     DEFAULT_PROBE_TIMEOUT_S,
     OpenAIModel,
     format_repetition_abort,
+    guard_event,
     probe_exception_error,
     probe_http_error,
 )
-from penna.model.client import guard_event as _guard_event
 from penna.model.dialect import EngineProbe
 from penna.model.repetition import RepetitionDetector
 from penna.model.sampling import Sampling
@@ -198,7 +198,7 @@ class ProviderModel(OpenAIModel):
         detector = RepetitionDetector(self.repetition_config)
         alert: RepetitionAlert | None = None
         async for event in events:
-            alert = _guard_event(detector, event)
+            alert = guard_event(detector, event)
             if alert is not None:
                 break
             yield event

@@ -18,6 +18,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+from penna.context import session_layout
 from penna.context.config import user_project_dir
 from penna.context.session_controller import (
     CONTROLLER_LEASE_FILENAME,
@@ -45,9 +46,6 @@ from penna.context.session_layout import (
     is_valid_session_id,
     list_session_layouts,
     resolve_session_layout,
-)
-from penna.context.session_layout import (
-    delete_session_data as _delete_session_data_impl,
 )
 from penna.trace.observability import trace_for_session
 from penna.utils.attachments import ATTACHMENT_REF_TYPE, externalize_content_blocks
@@ -249,7 +247,7 @@ def delete_session_data(
     with_traces: bool = False,
 ) -> bool:
     """Delete a Session Bundle or legacy flat session after flushing and closing live handles."""
-    return _delete_session_data_impl(
+    return session_layout.delete_session_data(
         sessions_root,
         session_id,
         with_traces=with_traces,
@@ -372,7 +370,7 @@ def _is_unneeded(line: bytes, only_prefixes: tuple[bytes, ...] | None) -> bool:
     return line.startswith(_EVENT_RECORD_PREFIX) and _DONE_EVENT_MARK not in line
 
 
-from penna.utils.async_ops import has_running_loop as _has_running_loop
+from penna.utils.async_ops import has_running_loop
 
 
 def _fsync_path(path: Path) -> None:
@@ -1107,7 +1105,7 @@ class Session:
         if not batch:
             return True
         folder = self.path.parent
-        defer_fsync = (not force_sync) and _has_running_loop()
+        defer_fsync = (not force_sync) and has_running_loop()
         try:
             if self._folder_made != folder:
                 folder.mkdir(parents=True, exist_ok=True)
@@ -1187,7 +1185,7 @@ class Session:
         if (
             self.persist
             and self._folder_made is not None
-            and _has_running_loop()
+            and has_running_loop()
             and not _is_session_lock_held(self.path)
         ):
             enqueued = False
@@ -1254,7 +1252,7 @@ class Session:
 
     def _write_record_locked(self, rec: dict[str, Any], *, force_sync: bool = False) -> bool:
         folder = self.path.parent
-        defer_fsync = (not force_sync) and _has_running_loop()
+        defer_fsync = (not force_sync) and has_running_loop()
         try:
             if self._folder_made != folder:   # 每筆紀錄都 mkdir 很慢；建過一次就只在資料夾被刪掉時再建
                 folder.mkdir(parents=True, exist_ok=True)

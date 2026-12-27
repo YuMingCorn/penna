@@ -362,6 +362,28 @@
     "utils/shell.py": 1,
     "utils/temp_files.py": 1
   },
+  "oversized_modules": {
+    "cli/commands/session_cmd.py": 1821,
+    "cli/panels/model.py": 1523,
+    "cli/panels/panel.py": 1823,
+    "cli/screen/fullscreen.py": 1904,
+    "context/compact.py": 1676,
+    "context/memory/extract.py": 1507,
+    "context/memory/store.py": 2174,
+    "context/session.py": 1562,
+    "model/pool.py": 2088,
+    "permission/engine.py": 1817,
+    "utils/attachments.py": 1580,
+    "web/manager.py": 2449
+  },
+  "high_fanout_modules": {
+    "cli/app.py": 38,
+    "cli/commands/session_cmd.py": 36,
+    "cli/interactive.py": 22,
+    "cli/session_runner.py": 24,
+    "runtime/agent/agent.py": 27,
+    "web/manager.py": 38
+  },
   "mypy_cli_errors": {
     "cli/acp.py": 3,
     "cli/app.py": 18,

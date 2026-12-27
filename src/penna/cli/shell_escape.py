@@ -31,11 +31,11 @@ from penna.utils.shell import (
     PIPE_CLOSE_GRACE_S,
     PROGRESS_INTERVAL_S,
     PROGRESS_STEP_BYTES,
+    HeadAndTail,
     decode,
     spawn,
     wait_exited,
 )
-from penna.utils.shell import HeadAndTail as _HeadAndTail
 
 if TYPE_CHECKING:
     from penna.cli.commands import App
@@ -286,7 +286,7 @@ async def run_user_shell(command: str, app: App) -> UserShellResult:
         card = ToolCard(f"shell{renderer._card_seq}", "!Shell", "lead", _cmd_summary(masked_cmd), state="running")
         renderer._set_card(card)
 
-    buf = _HeadAndTail(CAPTURE_LIMIT)
+    buf = HeadAndTail(CAPTURE_LIMIT)
     total_bytes = 0
     reported_bytes = 0
     reported_at = time.perf_counter() - PROGRESS_INTERVAL_S

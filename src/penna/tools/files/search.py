@@ -19,10 +19,10 @@ from penna.tools.remote.transport import RemoteConnectionError, RemoteRpcError
 from penna.utils.documents import MAX_TEXT_FILE_BYTES, looks_binary
 from penna.utils.path_safety import (
     is_secret_env_name,
+    rel_path,
     resolve_path,
     validate_path_input,
 )
-from penna.utils.path_safety import rel_path as _rel
 from penna.utils.remote import (
     normalize_remote_posix,
     remote_rel_path,
@@ -303,7 +303,7 @@ def glob_files(args: dict[str, Any], ctx: ToolContext) -> str:
             continue
     matches.sort(reverse=True)
     max_matches = int_constant("GLOB_MAX_MATCHES")
-    shown = [_rel(ctx.workdir, Path(m)) for _, m in matches[:max_matches]]
+    shown = [rel_path(ctx.workdir, Path(m)) for _, m in matches[:max_matches]]
     if len(matches) > max_matches:
         shown.append(f"... ({len(matches) - max_matches} more; narrow the pattern)")
     if shown:
@@ -486,7 +486,7 @@ def _py_grep(
         hits = [n for n, line in enumerate(lines) if rx.search(line)]
         if not hits:
             continue
-        rel = _rel(workdir, f)
+        rel = rel_path(workdir, f)
         if files_only:
             out.append(rel)
         elif count:

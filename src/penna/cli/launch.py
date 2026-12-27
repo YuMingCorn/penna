@@ -95,7 +95,7 @@ def _fast_is_trusted(workdir: Path) -> bool:
 
 def _dotenv_may_set_agent_tui(workdir: Path, restricted: bool) -> bool:
     """Conservatively check if any candidate .env file mentions AGENT_TUI so env loading can safely defer past Frame 1."""
-    from pathlib import Path as _Path
+    from pathlib import Path
 
     candidates: list[Path] = []
     if not restricted:
@@ -113,7 +113,7 @@ def _dotenv_may_set_agent_tui(workdir: Path, restricted: bool) -> bool:
     except (OSError, RuntimeError, ValueError):
         return True
     try:
-        candidates.append(_Path(__file__).resolve().parents[1] / ".env")
+        candidates.append(Path(__file__).resolve().parents[1] / ".env")
     except (OSError, RuntimeError, ValueError):
         return True
     for path in candidates:

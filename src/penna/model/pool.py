@@ -61,10 +61,10 @@ if TYPE_CHECKING:
     from penna.context.config import Config
     from penna.context.settings import Settings
 
-from penna.model.tiers import MODEL_TIERS as _MODEL_TIERS
+from penna.model import tiers as model_tiers
 from penna.model.tiers import normalize_tier, parse_tier_hint
 
-MODEL_TIERS = _MODEL_TIERS
+MODEL_TIERS = model_tiers.MODEL_TIERS
 
 VALID_ROLES = ("lead", "subagent", "classifier", "compact")
 _WORKLOAD_ROLES: dict[str, str] = {

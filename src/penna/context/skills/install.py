@@ -11,8 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from penna.context.frontmatter import parse_simple_frontmatter
-from penna.utils.path_safety import clear_readonly as _clear_readonly
-from penna.utils.path_safety import is_link as _is_link
+from penna.utils.path_safety import clear_readonly, is_link
 
 _NAME_RX = re.compile(r"[\w][\w.-]*")
 _GITHUB_SHORTHAND_RX = re.compile(r"[\w.-]+/[\w.-]+")
@@ -48,7 +47,7 @@ def valid_skill_name(name: str) -> bool:
 
 def find_skill_dirs(root: Path) -> list[Path]:
     root_md = root / "SKILL.md"
-    if not _is_link(root) and not _is_link(root_md) and root_md.is_file():
+    if not is_link(root) and not is_link(root_md) and root_md.is_file():
         return [root]
     try:
         root_resolved = Path(os.path.realpath(root))
@@ -59,7 +58,7 @@ def find_skill_dirs(root: Path) -> list[Path]:
     stack: list[Path] = [root]
     while stack:
         current = stack.pop()
-        if _is_link(current):
+        if is_link(current):
             continue
         try:
             it = os.scandir(current)
@@ -70,7 +69,7 @@ def find_skill_dirs(root: Path) -> list[Path]:
         with it:
             for e in it:
                 p = Path(e.path)
-                if _is_link(p):
+                if is_link(p):
                     continue
                 if e.name == "SKILL.md":
                     try:
@@ -118,7 +117,7 @@ def _clone(url: str, into: Path) -> None:
 
 
 def _remove(path: Path) -> None:
-    if _is_link(path):
+    if is_link(path):
         try:
             path.unlink()
         except OSError:
@@ -126,9 +125,9 @@ def _remove(path: Path) -> None:
     elif path.is_dir():
         try:
             if sys.version_info >= (3, 12):
-                shutil.rmtree(path, onexc=_clear_readonly)
+                shutil.rmtree(path, onexc=clear_readonly)
             else:
-                shutil.rmtree(path, onerror=_clear_readonly)
+                shutil.rmtree(path, onerror=clear_readonly)
         except OSError:
             if not path.exists():
                 raise
@@ -138,11 +137,11 @@ def _remove(path: Path) -> None:
 
 
 def _replace_tree(src: Path, target: Path) -> None:
-    if _is_link(src):
+    if is_link(src):
         raise SkillInstallError(f"來源不能是符號連結或 junction：{src}")
     src_resolved = Path(os.path.realpath(src))
     dest_resolved = Path(os.path.realpath(target.parent))
-    if _is_link(target.parent) or not target.name or target.name in (".", ".."):
+    if is_link(target.parent) or not target.name or target.name in (".", ".."):
         raise SkillInstallError(f"目標路徑不安全：{target}")
     staging = target.with_name(f".{target.name}.installing")
     retired = target.with_name(f".{target.name}.old")
@@ -152,7 +151,7 @@ def _replace_tree(src: Path, target: Path) -> None:
         ignored = set(_IGNORED_NAMES(directory, names))
         for n in names:
             p = Path(directory, n)
-            if _is_link(p):
+            if is_link(p):
                 ignored.add(n)
                 continue
             try:
@@ -166,7 +165,7 @@ def _replace_tree(src: Path, target: Path) -> None:
     if not Path(os.path.realpath(staging)).is_relative_to(dest_resolved):
         _remove(staging)
         raise SkillInstallError(f"安裝路徑超出目的地範圍：{target}")
-    if target.exists() or _is_link(target):
+    if target.exists() or is_link(target):
         _remove(retired)
         target.rename(retired)
         staging.rename(target)
@@ -195,17 +194,17 @@ def _install_from(root: Path, dest: Path, only: set[str], force: bool) -> Instal
         if not meta.get("description"):
             report.skipped.append((name, "frontmatter 缺少 description，penna 不會載入"))
             continue
-        if _is_link(d) or not Path(os.path.realpath(d)).is_relative_to(root_resolved):
+        if is_link(d) or not Path(os.path.realpath(d)).is_relative_to(root_resolved):
             report.skipped.append((name, "來源包含不安全的連結或超出來源目錄"))
             continue
         target = dest / name
-        if not _is_link(target) and target.exists() and target.resolve() == d.resolve():
+        if not is_link(target) and target.exists() and target.resolve() == d.resolve():
             report.skipped.append((name, "來源就是已安裝的位置"))
             continue
         if dest.resolve().is_relative_to(d.resolve()):
             report.skipped.append((name, f"安裝位置 {dest} 在這個 Skill 的資料夾裡面，無法複製"))
             continue
-        if (target.exists() or _is_link(target)) and not force:
+        if (target.exists() or is_link(target)) and not force:
             report.skipped.append((name, f"{target} 已存在（加 --force 覆蓋）"))
             continue
         _replace_tree(d, target)

@@ -126,6 +126,9 @@ SQL_VERB_RE = re.compile(r"\b(?:SELECT|INSERT|UPDATE|DELETE|DROP|ALTER)\b", re.I
 MYPY_ERROR_RE = re.compile(r"^([^:]+):(\d+):\s+error:")
 REQUIRED_WAIVER_KEYS: frozenset[str] = frozenset({"rule", "target", "owner", "reason", "expires_at"})
 
+OVERSIZED_MODULE_LINE_CAP: int = 1500
+HIGH_FANOUT_MODULE_CAP: int = 20
+
 RATCHET_BUCKETS: tuple[str, ...] = (
     "deferred_imports",
     "dynamic_imports",
@@ -140,6 +143,8 @@ RATCHET_BUCKETS: tuple[str, ...] = (
     "silent_except_pass",
     "assert_in_src",
     "missing_module_docstrings",
+    "oversized_modules",
+    "high_fanout_modules",
 )
 
 STRICT_STALE_BUCKETS: frozenset[str] = frozenset({"complexity_cc", "private_dyn_attr"})
@@ -601,10 +606,11 @@ def _scan_imports_and_deferred(
 
     walk_runtime(mod.tree.body, False)
 
-    # Cross-module private imports (including inside TYPE_CHECKING)
+    # Cross-module private imports and private aliasing of internal exports (including inside TYPE_CHECKING)
     for node in ast.walk(mod.tree):
         if isinstance(node, ast.ImportFrom) and (
-            node.level > 0 or (node.module is not None and node.module.startswith("penna"))
+            node.level > 0
+            or (node.module is not None and (node.module == "penna" or node.module.startswith("penna.")))
         ):
             for alias in node.names:
                 if alias.name.startswith("_") and not alias.name.startswith("__"):
@@ -614,6 +620,38 @@ def _scan_imports_and_deferred(
                             location=f"src/penna/{mod.rel_posix}:{node.lineno}",
                             message=f"imports private symbol {alias.name!r} from {node.module or '.'}",
                             hint="Promote the symbol to a public contract or move shared logic to a lower module.",
+                        )
+                    )
+                elif (
+                    alias.asname is not None
+                    and alias.asname.startswith("_")
+                    and not alias.asname.startswith("__")
+                ):
+                    metrics.hard_violations.append(
+                        Violation(
+                            rule_id="boundary.private_import_alias",
+                            location=f"src/penna/{mod.rel_posix}:{node.lineno}",
+                            message=(
+                                f"aliases internal export {alias.name!r} to private name {alias.asname!r} "
+                                f"from {node.module or '.'}"
+                            ),
+                            hint="Import the symbol under its canonical public name (or a non-private module alias on collision).",
+                        )
+                    )
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if (
+                    (alias.name == "penna" or alias.name.startswith("penna."))
+                    and alias.asname is not None
+                    and alias.asname.startswith("_")
+                    and not alias.asname.startswith("__")
+                ):
+                    metrics.hard_violations.append(
+                        Violation(
+                            rule_id="boundary.private_import_alias",
+                            location=f"src/penna/{mod.rel_posix}:{node.lineno}",
+                            message=f"aliases internal module {alias.name!r} to private name {alias.asname!r}",
+                            hint="Import the module under a canonical public alias without a leading underscore.",
                         )
                     )
 
@@ -1254,6 +1292,20 @@ def scan_repo(root: Path) -> tuple[list[ParsedModule], ScanMetrics]:
         _scan_cli_render_boundary(mod, metrics)
         _scan_imports_and_deferred(mod, all_mods, non_empty_mods, metrics)
         _scan_ast_quality_and_magic(mod, metrics)
+        line_count = len(mod.source.splitlines())
+        if line_count > OVERSIZED_MODULE_LINE_CAP:
+            metrics.buckets["oversized_modules"][mod.rel_posix] = line_count
+            metrics.bucket_locations["oversized_modules"][mod.rel_posix].append(
+                f"src/penna/{mod.rel_posix}:1 ({line_count}L > {OVERSIZED_MODULE_LINE_CAP}L)"
+            )
+
+    for mod in modules:
+        fanout = len(metrics.mod_graph.get(mod.mod_name, set()))
+        if fanout > HIGH_FANOUT_MODULE_CAP:
+            metrics.buckets["high_fanout_modules"][mod.rel_posix] = fanout
+            metrics.bucket_locations["high_fanout_modules"][mod.rel_posix].append(
+                f"src/penna/{mod.rel_posix}:1 ({fanout} internal modules > {HIGH_FANOUT_MODULE_CAP})"
+            )
 
     # Subpackage allowlist & cycle checks
     for src_sp, allowed in SUBPACKAGE_ALLOWLIST.items():

@@ -11,12 +11,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from penna.tools.base import Tool, ToolContext, obj
-from penna.tools.base import async_handler as _async
+from penna.tools.base import Tool, ToolContext, async_handler, obj
 from penna.tools.files import denied_reads
 from penna.utils.documents import MAX_TEXT_FILE_BYTES
-from penna.utils.path_safety import rel_path as _rel
-from penna.utils.path_safety import resolve_path
+from penna.utils.path_safety import rel_path, resolve_path
 
 SKIP_DIRS: frozenset[str] = frozenset({
     ".git",
@@ -321,8 +319,8 @@ def _symbol_outline(args: dict[str, Any], ctx: ToolContext) -> str:
         return f"Error: not a file: {args['file_path']}"
     syms = extract_symbols(p)
     if not syms:
-        return f"{_rel(ctx.workdir, p)}: (no symbols found)"
-    header = f"{_rel(ctx.workdir, p)} ({len(syms)} symbols):"
+        return f"{rel_path(ctx.workdir, p)}: (no symbols found)"
+    header = f"{rel_path(ctx.workdir, p)} ({len(syms)} symbols):"
     return f"{header}\n{format_symbols(syms)}"
 
 
@@ -367,7 +365,7 @@ def _repo_map(args: dict[str, Any], ctx: ToolContext) -> str:
         syms = extract_symbols(f)
         if not syms:
             continue
-        block = f"{_rel(ctx.workdir, f)}\n{format_symbols(syms)}"
+        block = f"{rel_path(ctx.workdir, f)}\n{format_symbols(syms)}"
         added_len = len(block) + (2 if blocks else 0)
         if total_chars + added_len > max_chars:
             remaining = max_chars - total_chars
@@ -394,7 +392,7 @@ SymbolOutline = Tool(
         {"file_path": {"type": "string", "description": "Path to the source file, relative to workspace or absolute."}},
         ["file_path"],
     ),
-    _async(_symbol_outline),
+    async_handler(_symbol_outline),
     kind="read",
     read_only=True,
     path_arg="file_path",
@@ -411,7 +409,7 @@ RepoMap = Tool(
         },
         [],
     ),
-    _async(_repo_map),
+    async_handler(_repo_map),
     kind="read",
     read_only=True,
     path_arg="path",

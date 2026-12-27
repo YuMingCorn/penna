@@ -35,7 +35,7 @@ from prompt_toolkit.layout.dimension import Dimension
 from prompt_toolkit.output.color_depth import ColorDepth
 from prompt_toolkit.widgets import SearchToolbar, TextArea
 
-import penna.cli.keymap as _keymap
+import penna.cli.keymap as keymap
 from penna.cli.keymap import (
     ESC_TIMEOUT_S,
     KITTY_KEYS_OFF,
@@ -1680,7 +1680,7 @@ class FullScreen:
         saved = sys.stdout, sys.stderr
         self._saved_streams = saved
         sys.stdout = sys.stderr = self.sink
-        self._prev_key_hook = _keymap._unhandled_hook
+        self._prev_key_hook = keymap._unhandled_hook
         set_unhandled_key_hook(self._on_unhandled_key)
 
         def pre_run() -> None:

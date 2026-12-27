@@ -21,8 +21,10 @@ from penna.config.defaults import float_constant, int_constant
 from penna.config.primitives import (
     DEFAULT_BASE_URL,
     DEFAULT_LANGUAGE,
+    FALSE_VALUES,
     LOCAL_PROVIDER,
     PROVIDER_NAMES,
+    TRUE_VALUES,
     USER_CONFIG_DIR_ENV,
     env_items,
     env_names,
@@ -34,13 +36,11 @@ from penna.config.primitives import (
     is_placeholder_api_key,
     normalize_base_url,
     penna_home,
+    safe_home,
     user_config_dir,
     user_env_path,
     valid_env_name,
 )
-from penna.config.primitives import FALSE_VALUES as _FALSE
-from penna.config.primitives import TRUE_VALUES as _TRUE
-from penna.config.primitives import safe_home as _safe_home
 from penna.config.sources import (
     ENV_SOURCES,
     JSON_SOURCES,
@@ -57,7 +57,7 @@ from penna.config.specs import (
     SAMPLING_ENV_KEYS,
 )
 from penna.context.session_layout import BUNDLE_WAL_NAME, RESERVED_PROJECT_DIRS
-from penna.utils import project_paths as _project_paths
+from penna.utils import project_paths
 from penna.utils.file_lock import file_lock
 from penna.utils.gitroot import git_repo_root
 from penna.utils.private_files import PRIVATE_DIR_MODE, create_private_text
@@ -89,11 +89,11 @@ def resolve_model_profile(requested: str, base_url: str, api_key: str, model: st
     return "local" if ip.is_private or ip.is_loopback or ip.is_link_local or shared else "frontier"
 
 
-PROJECT_KEY_MAX_CHARS = _project_paths.PROJECT_KEY_MAX_CHARS
-PROJECT_KEY_HASH_CHARS = _project_paths.PROJECT_KEY_HASH_CHARS
-legacy_path_key = _project_paths.legacy_path_key
-sanitize_path_key = _project_paths.sanitize_path_key
-user_project_dir = _project_paths.user_project_dir
+PROJECT_KEY_MAX_CHARS = project_paths.PROJECT_KEY_MAX_CHARS
+PROJECT_KEY_HASH_CHARS = project_paths.PROJECT_KEY_HASH_CHARS
+legacy_path_key = project_paths.legacy_path_key
+sanitize_path_key = project_paths.sanitize_path_key
+user_project_dir = project_paths.user_project_dir
 PROJECT_MIGRATION_LOCK_SECONDS = 10.0
 
 
@@ -102,7 +102,7 @@ def legacy_dirs(workdir: Path) -> list[Path]:
     設了 PENNA_HOME 就是你自己指定了位置，不再看 ~/.agent。"""
     found = [Path(workdir) / ".agent"]
     if not env_raw(USER_CONFIG_DIR_ENV):
-        home = _safe_home()
+        home = safe_home()
         if home is not None:
             found.insert(0, home / ".agent")
     return [d for d in dict.fromkeys(found) if d.is_dir()]
@@ -758,9 +758,9 @@ def _float(raw: str) -> float:
 
 def _bool(raw: str) -> bool:
     low = raw.strip().lower()
-    if low in _TRUE:
+    if low in TRUE_VALUES:
         return True
-    if low in _FALSE:
+    if low in FALSE_VALUES:
         return False
     raise ValueError(f"需要布林值（true/false、on/off、1/0），收到 {raw!r}")
 
