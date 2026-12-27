@@ -77,6 +77,7 @@ def render_subagent_detail_lines(
     console: Console,
     agent_id: str = "",
     workdir: Path | None = None,
+    spills_dir: Path | None = None,
     spill_cache: dict[tuple[str, str, int], str] | None = None,
     error: str = "",
 ) -> list[Fragments]:
@@ -108,6 +109,7 @@ def render_subagent_detail_lines(
                 item,
                 agent_id=agent_id,
                 workdir=workdir,
+                spills_dir=spills_dir,
                 spill_cache=spill_cache,
             )
             rendered = card_text(console, card, expanded)

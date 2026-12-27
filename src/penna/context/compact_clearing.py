@@ -9,18 +9,19 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
 
 from penna.config.defaults import int_constant
+from penna.utils.attachments import ATTACHMENT_REF_TYPE
 from penna.utils.json_text import loads_untrusted
 
-CLEARED = "[舊的工具輸出已清除以節省上下文；需要的話請重新執行工具取得]"
-_CLEARED_HEAD = "[舊的工具輸出已清除以節省上下文"
+CLEARED = "[Previous tool output cleared to save context; re-run the tool if needed]"
+_CLEARED_HEAD = "[Previous tool output cleared to save context"
 POINTER_HEAD = "<context-pointer"
 POINTER_END = "</context-pointer>"
 
 IMAGE_OMITTED_MARKER = "[image omitted from earlier turn]"
 KEPT_TOOLS = ("Skill", "AskUser")
 READ_CLEARED_NOTE = (
-    "已讀過並清除以節省上下文；請直接依既有資訊繼續，僅在確實需要特定片段時用 Grep 或小範圍 Read(offset/limit) 查詢，"
-    "勿重複整檔重讀"
+    "already read and cleared to save context; continue with existing information, "
+    "and use Grep or a small Read(offset/limit) only when a specific snippet is needed instead of re-reading the whole file"
 )
 OVERSIZED_TOOL_INPUT_CHARS = 4_096
 EXTERNALIZABLE_INPUT_TOOLS = frozenset({"Write", "Edit", "MultiEdit", "Bash"})
@@ -139,12 +140,12 @@ def estimate_text(text: str) -> int:
 
 
 def is_image_part(part: object) -> bool:
-    """Return True when a multimodal content block represents an image_url attachment."""
-    return isinstance(part, dict) and part.get("type") == "image_url"
+    """Return True when a multimodal content block represents an image_url or attachment_ref block."""
+    return isinstance(part, dict) and part.get("type") in ("image_url", ATTACHMENT_REF_TYPE)
 
 
 def image_count(content: object) -> int:
-    """Count image_url blocks inside a multimodal list content payload."""
+    """Count image_url and attachment_ref blocks inside a multimodal list content payload."""
     return sum(1 for p in content if is_image_part(p)) if isinstance(content, list) else 0
 
 
@@ -365,7 +366,7 @@ def read_cleared_placeholder(
     if not brief:
         room = limit - len(digest) - 3
         if room > 10 and first:
-            digest += f"：{first[:room]}"
+            digest += f": {first[:room]}"
     if file_path and file_path != "?":
         byte_len = len(content.encode("utf-8", errors="replace"))
         return context_pointer(
@@ -376,8 +377,8 @@ def read_cleared_placeholder(
             preview="" if brief else digest[:limit],
         )
     if brief:
-        return f"{_CLEARED_HEAD}；已讀過 {digest[:limit]}]"
-    return f"{_CLEARED_HEAD}；{digest[:limit]}；{READ_CLEARED_NOTE}]"
+        return f"{_CLEARED_HEAD}; already read {digest[:limit]}]"
+    return f"{_CLEARED_HEAD}; {digest[:limit]}; {READ_CLEARED_NOTE}]"
 
 
 def unread_results(messages: Sequence[Mapping[str, object]]) -> list[int]:
@@ -668,6 +669,7 @@ def clear_old_tool_outputs(
     workdir: Path | None = None,
     session_path: str = "",
     externalize_inputs: bool = True,
+    lazy_spill: Callable[[str, str, str], str] | None = None,
 ) -> list[str]:
     """Replace old tool outputs with compact context pointers and optionally externalize oversized inputs."""
     tool_idx = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
@@ -688,11 +690,13 @@ def clear_old_tool_outputs(
                 continue
             text = _list_text(content)
             if len(text) > min_chars:
-                placeholder = (
-                    read_cleared_placeholder(args, text, brief=True)
-                    if name == "Read"
-                    else cleared_placeholder(resolve_path(path_for, call_id, occ))
-                )
+                if name == "Read":
+                    placeholder = read_cleared_placeholder(args, text, brief=True)
+                else:
+                    path = resolve_path(path_for, call_id, occ)
+                    if not path and lazy_spill is not None:
+                        path = lazy_spill(call_id, name, text)
+                    placeholder = cleared_placeholder(path)
                 text = placeholder if len(placeholder) < len(text) else text
             messages[i] = {**messages[i], "content": _with_image_markers(text, images)}
             cleared.append(call_id)
@@ -707,6 +711,8 @@ def clear_old_tool_outputs(
                 placeholder = read_cleared_placeholder(args, content, brief=True)
         else:
             path = resolve_path(path_for, call_id, occ)
+            if not path and lazy_spill is not None:
+                path = lazy_spill(call_id, name, content)
             line_count = content.count("\n") + 1
             placeholder = cleared_placeholder(
                 path,

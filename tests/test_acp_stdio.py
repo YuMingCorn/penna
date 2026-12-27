@@ -165,6 +165,7 @@ def test_initialize_and_capabilities(tmp_path: Path) -> None:
             result = resp["result"]
             assert result["protocolVersion"] == ACP_PROTOCOL_VERSION
             assert result["agentCapabilities"]["loadSession"] is True
+            assert result["agentCapabilities"]["promptCapabilities"]["image"] is True
             assert result["agentInfo"]["name"] == "penna"
             assert h.server.initialized is True
 
@@ -752,3 +753,174 @@ def test_replay_history_skips_disk_reads_and_diff_for_write(
         assert not any(b["type"] == "diff" for b in upd.get("content", []))
     assert no_diff_meta.diff is None
 
+
+
+def _tiny_png_bytes() -> bytes:
+    """Return a valid 1x1 RGB PNG image encoded with stdlib struct+zlib."""
+    import struct
+    import zlib
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+    raw_scanline = b"\x00\xff\x00\x00"
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", ihdr)
+        + chunk(b"IDAT", zlib.compress(raw_scanline))
+        + chunk(b"IEND", b"")
+    )
+
+
+def test_session_set_mode_updates_agent_and_emits_notification(tmp_path: Path) -> None:
+    async def run() -> None:
+        h = AcpHarness(lambda wd, sid: _make_agent(wd, FakeModel(), resume_id=sid, mode="default"), tmp_path)
+        try:
+            await h.send({"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": {"cwd": str(tmp_path)}})
+            sid = (await h.wait_for_response(1))["result"]["sessionId"]
+            assert h.server.sessions[sid].agent.config.mode == "default"
+
+            await h.send({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/set_mode",
+                "params": {"sessionId": sid, "modeId": "plan"},
+            })
+            resp = await h.wait_for_response(2)
+            assert resp["result"] == {"modeId": "plan"}
+            assert h.server.sessions[sid].agent.config.mode == "plan"
+
+            mode_updates = [u for u in h.updates() if u["sessionUpdate"] == "current_mode_update"]
+            assert mode_updates
+            assert mode_updates[-1]["currentModeId"] == "plan"
+
+            await h.send({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/set_mode",
+                "params": {"sessionId": sid, "modeId": "bogus_mode"},
+            })
+            bad = await h.wait_for_response(3)
+            assert bad["error"]["code"] == INVALID_PARAMS
+            assert h.server.sessions[sid].agent.config.mode == "plan"
+
+            await h.send({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "session/set_mode",
+                "params": {"sessionId": "missing-session", "modeId": "auto"},
+            })
+            miss = await h.wait_for_response(4)
+            assert miss["error"]["code"] == SESSION_NOT_FOUND
+        finally:
+            await h.close()
+
+    asyncio.run(run())
+
+
+def test_session_prompt_image_blocks_valid_and_rejected(tmp_path: Path) -> None:
+    import base64
+
+    png_b64 = base64.b64encode(_tiny_png_bytes()).decode("ascii")
+    seen_messages: list[list[dict[str, Any]]] = []
+
+    class _RecordingModel:
+        name = "recording-fake"
+        base_url = "http://127.0.0.1:8080/v1"
+
+        async def stream(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]):
+            _ = tools
+            seen_messages.append(list(messages))
+            yield ev.TextDelta(text="saw image")
+
+    async def run() -> None:
+        h = AcpHarness(lambda wd, sid: _make_agent(wd, _RecordingModel(), resume_id=sid), tmp_path)
+        try:
+            await h.send({"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": {"cwd": str(tmp_path)}})
+            sid = (await h.wait_for_response(1))["result"]["sessionId"]
+
+            # Text + valid PNG image
+            await h.send({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": sid,
+                    "prompt": [
+                        {"type": "text", "text": "Describe this pixel"},
+                        {"type": "image", "data": png_b64, "mimeType": "image/png"},
+                    ],
+                },
+            })
+            resp = await h.wait_for_response(2)
+            assert resp["result"]["stopReason"] == "end_turn"
+            assert seen_messages
+            user_msg = next(m for m in reversed(seen_messages[0]) if m["role"] == "user")
+            assert isinstance(user_msg["content"], list)
+            assert any(b.get("type") == "image_url" for b in user_msg["content"])
+
+            # Image-only prompt
+            await h.send({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": sid,
+                    "prompt": [{"type": "image", "data": png_b64, "mimeType": "image/png"}],
+                },
+            })
+            resp_img_only = await h.wait_for_response(3)
+            assert resp_img_only["result"]["stopReason"] == "end_turn"
+
+            # Malformed base64
+            await h.send({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": sid,
+                    "prompt": [{"type": "image", "data": "!!!not-base64!!!", "mimeType": "image/png"}],
+                },
+            })
+            assert (await h.wait_for_response(4))["error"]["code"] == INVALID_PARAMS
+
+            # Unsupported mimeType
+            await h.send({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": sid,
+                    "prompt": [{"type": "image", "data": png_b64, "mimeType": "image/svg+xml"}],
+                },
+            })
+            assert (await h.wait_for_response(5))["error"]["code"] == INVALID_PARAMS
+
+            # MIME/magic-byte mismatch (PNG bytes declared as image/jpeg)
+            await h.send({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": sid,
+                    "prompt": [{"type": "image", "data": png_b64, "mimeType": "image/jpeg"}],
+                },
+            })
+            assert (await h.wait_for_response(6))["error"]["code"] == INVALID_PARAMS
+
+            # Empty data
+            await h.send({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": sid,
+                    "prompt": [{"type": "image", "data": "", "mimeType": "image/png"}],
+                },
+            })
+            assert (await h.wait_for_response(7))["error"]["code"] == INVALID_PARAMS
+        finally:
+            await h.close()
+
+    asyncio.run(run())

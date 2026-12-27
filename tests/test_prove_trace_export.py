@@ -87,7 +87,7 @@ _AGENT_NAME = st.sampled_from(["lead", "worker-a", "worker-b"])
 @settings(max_examples=120, deadline=None)
 @given(s=st.text(alphabet=_HEX_MIXED, min_size=8, max_size=64))
 def test_i1_valid_sha_accepts_hex_8_to_64(s: str) -> None:
-    assert te._valid_sha(s) == s
+    assert te.valid_sha(s) == s
 
 
 @settings(max_examples=120, deadline=None)
@@ -104,7 +104,7 @@ def test_i1_valid_sha_accepts_hex_8_to_64(s: str) -> None:
 )
 def test_i1_valid_sha_rejects_invalid_inputs(bad: Any) -> None:
     with pytest.raises(ValueError):
-        te._valid_sha(bad)
+        te.valid_sha(bad)
 
 
 # ---------------------------------------------------------------------------
@@ -126,11 +126,11 @@ def test_i2_safe_path_blocks_traversal(parts: list[str]) -> None:
         rel = "/".join(parts)
         expected_ok = (root_resolved / rel).resolve().is_relative_to(root_resolved)
         if expected_ok:
-            target = te._safe_path(root, rel)
+            target = te.safe_trace_path(root, rel)
             assert target.is_relative_to(root_resolved)
         else:
             with pytest.raises(ValueError):
-                te._safe_path(root, rel)
+                te.safe_trace_path(root, rel)
 
 
 def test_i2_safe_path_blocks_escaping_symlink() -> None:
@@ -146,7 +146,7 @@ def test_i2_safe_path_blocks_escaping_symlink() -> None:
         except OSError:
             pytest.skip("symlinks require elevated privileges on this Windows host")
         with pytest.raises(ValueError):
-            te._safe_path(root, "escape.txt")
+            te.safe_trace_path(root, "escape.txt")
 
 
 # ---------------------------------------------------------------------------

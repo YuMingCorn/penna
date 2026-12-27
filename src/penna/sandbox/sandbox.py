@@ -11,11 +11,13 @@ Provides:
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import posixpath
 import re
 import shutil
 import sys
+import tempfile
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import Enum
@@ -27,11 +29,92 @@ from penna.sandbox.proxy import proxy_env_for_url
 from penna.utils.shell import ProcessTree, Shell, current_shell, spawn, spawn_tree
 
 DEFAULT_PROTECTED_PATHS: tuple[str, ...] = (".git", ".penna", ".env")
-SANDBOX_BACKEND_CHOICES: tuple[str, ...] = ("auto", "bwrap", "seatbelt", "docker", "wsl", "windows_job", "none")
+SANDBOX_BACKEND_CHOICES: tuple[str, ...] = (
+    "auto",
+    "bwrap",
+    "seatbelt",
+    "docker",
+    "wsl",
+    "mxc",
+    "windows_job",
+    "none",
+)
 
 _WIN_DRIVE_RX = re.compile(r"^([A-Za-z]):[\\/](.*)$")
 _LINUX_RO_SYSTEM_DIRS: tuple[str, ...] = ("/usr", "/bin", "/lib", "/etc")
 _LINUX_RO_OPTIONAL_DIRS: tuple[str, ...] = ("/lib64", "/sbin")
+_BWRAP_UDS_BRIDGE_SCRIPT = """
+import os, socket, subprocess, sys, threading
+
+uds_path = sys.argv[1]
+child_argv = sys.argv[2:]
+if not child_argv:
+    raise SystemExit(2)
+
+def _pipe(src, dst):
+    try:
+        while data := src.recv(65536):
+            dst.sendall(data)
+    except OSError:
+        pass
+    finally:
+        try:
+            dst.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+def _handle(client):
+    upstream = None
+    try:
+        upstream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        upstream.connect(uds_path)
+    except OSError:
+        try:
+            client.sendall(b"HTTP/1.1 502 Bad Gateway\\r\\nContent-Length: 0\\r\\nConnection: close\\r\\n\\r\\n")
+        except OSError:
+            pass
+        if upstream is not None:
+            upstream.close()
+        client.close()
+        return
+    try:
+        t1 = threading.Thread(target=_pipe, args=(client, upstream), daemon=True)
+        t2 = threading.Thread(target=_pipe, args=(upstream, client), daemon=True)
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+    finally:
+        upstream.close()
+        client.close()
+
+server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+server.bind(("127.0.0.1", 0))
+server.listen(64)
+port = server.getsockname()[1]
+
+def _accept_loop():
+    while True:
+        try:
+            conn, _addr = server.accept()
+        except OSError:
+            break
+        threading.Thread(target=_handle, args=(conn,), daemon=True).start()
+
+threading.Thread(target=_accept_loop, daemon=True).start()
+proxy_url = f"http://127.0.0.1:{port}"
+env = dict(os.environ)
+for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+    env[key] = proxy_url
+env["NO_PROXY"] = ""
+env["no_proxy"] = ""
+try:
+    rc = subprocess.call(child_argv, env=env)
+finally:
+    server.close()
+raise SystemExit(rc)
+""".strip()
 
 
 class IsolationTier(str, Enum):
@@ -45,6 +128,7 @@ class SandboxBackend(str, Enum):
     SEATBELT = "seatbelt"
     DOCKER = "docker"
     WSL = "wsl"
+    MXC = "mxc"
     WINDOWS_JOB = "windows_job"
     REMOTE_SSH = "remote-ssh"
     NONE = "none"
@@ -65,6 +149,7 @@ class SandboxPolicy:
     max_processes: int | None = None
     unsandboxed: bool = False
     proxy_url: str = ""
+    proxy_uds_path: str = ""
 
     @property
     def network_isolated(self) -> bool:
@@ -490,6 +575,16 @@ def detect_sandbox_status(
                 protected_paths=policy.protected_paths,
             )
         return _fallback_status(policy, plat=plat, job_ok=job_ok, reason="seatbelt backend requested but unavailable")
+    if pref == "mxc":
+        if plat == "win32" and which("mxc"):
+            return SandboxStatus(
+                tier=IsolationTier.HARD,
+                backend=SandboxBackend.MXC,
+                reason="Windows Microsoft Execution Containers (mxc) isolation configured",
+                network_isolated=net_iso,
+                protected_paths=policy.protected_paths,
+            )
+        return _fallback_status(policy, plat=plat, job_ok=job_ok, reason="mxc backend requested but unavailable")
     if pref == "windows_job":
         if plat == "win32" and job_ok:
             return SandboxStatus(
@@ -541,13 +636,21 @@ def detect_sandbox_status(
             protected_paths=policy.protected_paths,
         )
     if plat == "win32":
+        if which("mxc"):
+            return SandboxStatus(
+                tier=IsolationTier.HARD,
+                backend=SandboxBackend.MXC,
+                reason="native Windows Microsoft Execution Containers (mxc) isolation",
+                network_isolated=net_iso,
+                protected_paths=policy.protected_paths,
+            )
         if job_ok:
             return SandboxStatus(
                 tier=IsolationTier.SOFT,
                 backend=SandboxBackend.WINDOWS_JOB,
                 reason=(
                     "Windows native Job Object provides process-tree and resource bounds only "
-                    "(configure docker or wsl backend for hard OS isolation)"
+                    "(configure mxc, docker or wsl backend for hard OS isolation)"
                 ),
                 network_isolated=False,
                 protected_paths=policy.protected_paths,
@@ -706,9 +809,19 @@ def build_bwrap_argv(
     for protected in policy.resolved_protected_paths(only_existing=only_existing):
         p_str = str(protected)
         cmd.extend(["--ro-bind", p_str, p_str])
-    if not policy.allow_network and not policy.proxy_url:
+    uds_path = policy.proxy_uds_path.strip()
+    use_uds_bridge = not policy.allow_network and bool(uds_path)
+    if use_uds_bridge:
+        uds_dir = posixpath.dirname(uds_path.replace("\\", "/"))
+        if uds_dir and uds_dir != "/":
+            cmd.extend(["--bind", uds_dir, uds_dir])
+    if not policy.allow_network:
         cmd.append("--unshare-net")
-    cmd.extend(["--chdir", ws, "--", *argv])
+    wrapped_argv: Sequence[str] = argv
+    if use_uds_bridge:
+        bridge_py = runtime_executable or sys.executable or "python3"
+        wrapped_argv = [bridge_py, "-c", _BWRAP_UDS_BRIDGE_SCRIPT, uds_path, *argv]
+    cmd.extend(["--chdir", ws, "--", *wrapped_argv])
     return cmd
 
 
@@ -800,12 +913,87 @@ def build_wsl_argv(
     return cmd
 
 
+def build_mxc_policy(
+    policy: SandboxPolicy,
+    *,
+    only_existing: bool = True,
+) -> dict[str, object]:
+    """Build a declarative Microsoft Execution Containers (mxc) policy document."""
+    ws = str(policy.workspace_root)
+    protected_entries: list[dict[str, object]] = [
+        {"path": str(protected), "access": "ro"}
+        for protected in policy.resolved_protected_paths(only_existing=only_existing)
+    ]
+    network: dict[str, object]
+    if policy.allow_network:
+        network = {"mode": "allow"}
+    elif policy.proxy_url:
+        network = {
+            "mode": "proxy",
+            "proxy_url": policy.proxy_url,
+            "allowed_domains": list(policy.allowed_domains),
+        }
+    else:
+        network = {"mode": "none"}
+
+    limits: dict[str, object] = {}
+    if policy.memory_limit_bytes is not None and policy.memory_limit_bytes > 0:
+        limits["memory_limit_bytes"] = policy.memory_limit_bytes
+    if policy.max_processes is not None and policy.max_processes > 0:
+        limits["max_processes"] = policy.max_processes
+
+    return {
+        "version": 1,
+        "workspace": ws,
+        "mounts": [
+            {"path": ws, "access": "rw"},
+            *protected_entries,
+        ],
+        "network": network,
+        "limits": limits,
+    }
+
+
+def build_mxc_argv(
+    policy: SandboxPolicy,
+    argv: Sequence[str],
+    *,
+    policy_path: Path,
+) -> list[str]:
+    """Build a Windows Microsoft Execution Containers (mxc) command wrapping argv."""
+    return [
+        "mxc",
+        "run",
+        "--policy",
+        str(policy_path),
+        "--workdir",
+        str(policy.workspace_root),
+        "--",
+        *argv,
+    ]
+
+
+def _write_mxc_policy_file(policy: SandboxPolicy, *, only_existing: bool = True) -> Path:
+    fd, raw_path = tempfile.mkstemp(prefix="penna-mxc-", suffix=".json")
+    path = Path(raw_path)
+    written = False
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(build_mxc_policy(policy, only_existing=only_existing), fh)
+        written = True
+    finally:
+        if not written:
+            path.unlink(missing_ok=True)
+    return path
+
+
 def wrap_argv(
     policy: SandboxPolicy,
     argv: Sequence[str],
     *,
     status: SandboxStatus | None = None,
     only_existing: bool = True,
+    policy_path: Path | None = None,
 ) -> list[str]:
     """Wrap argv with the selected hard-isolation backend command, or return argv unchanged."""
     active = detect_sandbox_status(policy) if status is None else status
@@ -817,6 +1005,10 @@ def wrap_argv(
         return build_docker_argv(policy, argv, only_existing=only_existing)
     if active.backend == SandboxBackend.WSL:
         return build_wsl_argv(policy, argv, only_existing=only_existing)
+    if active.backend == SandboxBackend.MXC:
+        if policy_path is None:
+            raise ValueError("policy_path is required when wrapping argv for the mxc backend")
+        return build_mxc_argv(policy, argv, policy_path=policy_path)
     return list(argv)
 
 
@@ -833,10 +1025,12 @@ class SandboxedProcessTree:
         tree: ProcessTree,
         status: SandboxStatus,
         job: WindowsJobObject | None = None,
+        cleanup_paths: Sequence[Path] = (),
     ) -> None:
         self._tree = tree
         self.status = status
         self.job = job
+        self._cleanup_paths: tuple[Path, ...] = tuple(cleanup_paths)
 
     @property
     def proc(self) -> asyncio.subprocess.Process:
@@ -847,16 +1041,28 @@ class SandboxedProcessTree:
             await self._tree.terminate(grace)
         finally:
             self._close_job()
+            self._cleanup_temp_files()
 
     def kill(self) -> None:
-        self._close_job()
-        self._tree.kill()
+        try:
+            self._close_job()
+            self._tree.kill()
+        finally:
+            self._cleanup_temp_files()
 
     def _close_job(self) -> None:
         job, self.job = self.job, None
         if job is not None:
             job.terminate()
             job.close()
+
+    def _cleanup_temp_files(self) -> None:
+        paths, self._cleanup_paths = self._cleanup_paths, ()
+        for path in paths:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def _attach_windows_job(pid: int, policy: SandboxPolicy) -> WindowsJobObject | None:
@@ -874,6 +1080,8 @@ def _attach_windows_job(pid: int, policy: SandboxPolicy) -> WindowsJobObject | N
 
 def _effective_child_env(env: dict[str, str], policy: SandboxPolicy, status: SandboxStatus) -> dict[str, str]:
     if not policy.proxy_url or policy.allow_network:
+        return env
+    if status.backend == SandboxBackend.BWRAP and policy.proxy_uds_path.strip():
         return env
     proxy_url = (
         _rewrite_proxy_host(policy.proxy_url, "host.docker.internal")
@@ -899,6 +1107,24 @@ async def spawn_sandboxed_shell(
     active_shell = shell or current_shell()
     status = detect_sandbox_status(policy)
     child_env = _effective_child_env(env, policy, status)
+    if status.backend == SandboxBackend.MXC:
+        mxc_policy_path = _write_mxc_policy_file(policy)
+        spawned = False
+        try:
+            wrapped = wrap_argv(policy, active_shell.argv(command), status=status, policy_path=mxc_policy_path)
+            proc, tree = await spawn_tree(
+                *wrapped,
+                cwd=str(cwd),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE if separate_stderr else asyncio.subprocess.STDOUT,
+                stdin=asyncio.subprocess.PIPE if stdin_pipe else asyncio.subprocess.DEVNULL,
+                env=child_env,
+            )
+            spawned = True
+        finally:
+            if not spawned:
+                mxc_policy_path.unlink(missing_ok=True)
+        return proc, SandboxedProcessTree(tree, status, cleanup_paths=(mxc_policy_path,))
     if status.backend in (SandboxBackend.BWRAP, SandboxBackend.SEATBELT, SandboxBackend.DOCKER, SandboxBackend.WSL):
         wrapped = wrap_argv(policy, active_shell.argv(command), status=status)
         proc, tree = await spawn_tree(
@@ -934,6 +1160,17 @@ async def spawn_sandboxed_argv(
         return await spawn_tree(*argv, cwd=cwd, env=env, **kwargs)
     status = detect_sandbox_status(policy)
     child_env = _effective_child_env(env, policy, status)
+    if status.backend == SandboxBackend.MXC:
+        mxc_policy_path = _write_mxc_policy_file(policy)
+        spawned = False
+        try:
+            wrapped = wrap_argv(policy, argv, status=status, policy_path=mxc_policy_path)
+            proc, tree = await spawn_tree(*wrapped, cwd=cwd, env=child_env, **kwargs)
+            spawned = True
+        finally:
+            if not spawned:
+                mxc_policy_path.unlink(missing_ok=True)
+        return proc, SandboxedProcessTree(tree, status, cleanup_paths=(mxc_policy_path,))
     if status.backend in (SandboxBackend.BWRAP, SandboxBackend.SEATBELT, SandboxBackend.DOCKER, SandboxBackend.WSL):
         wrapped = wrap_argv(policy, argv, status=status)
         proc, tree = await spawn_tree(*wrapped, cwd=cwd, env=child_env, **kwargs)

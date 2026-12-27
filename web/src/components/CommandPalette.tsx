@@ -26,6 +26,8 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   const [query, setQuery] = useState("");
   const [selectedIdx, setSelectedIdx] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const itemRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const listboxId = "command-palette-listbox";
 
   useEffect(() => {
     if (!open) return;
@@ -66,7 +68,22 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     setSelectedIdx(0);
   }, [query]);
 
+  useEffect(() => {
+    setSelectedIdx((i) =>
+      flatList.length === 0 ? 0 : Math.min(i, flatList.length - 1)
+    );
+    itemRefs.current.length = flatList.length;
+  }, [flatList.length]);
+
+  useEffect(() => {
+    if (!open || flatList.length === 0) return;
+    const clamped = Math.min(selectedIdx, flatList.length - 1);
+    itemRefs.current[clamped]?.scrollIntoView({ block: "nearest" });
+  }, [open, selectedIdx, flatList.length]);
+
   if (!open) return null;
+
+  const activeIdx = flatList.length > 0 ? Math.min(selectedIdx, flatList.length - 1) : -1;
 
   const execute = (cmd: PaletteCommand | undefined) => {
     if (!cmd) return;
@@ -75,6 +92,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (e.key === "Escape") {
       e.preventDefault();
       onClose();
@@ -94,7 +112,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     }
     if (e.key === "Enter") {
       e.preventDefault();
-      execute(flatList[selectedIdx]);
+      if (activeIdx >= 0) execute(flatList[activeIdx]);
     }
   };
 
@@ -112,6 +130,13 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           <input
             ref={inputRef}
             className="palette-input"
+            role="combobox"
+            aria-autocomplete="list"
+            aria-expanded="true"
+            aria-controls={listboxId}
+            aria-activedescendant={
+              flatList.length > 0 ? `palette-option-${activeIdx}` : undefined
+            }
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={handleKeyDown}
@@ -120,7 +145,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           <span className="kbd">Esc</span>
         </div>
 
-        <div className="palette-list">
+        <div id={listboxId} className="palette-list" role="listbox" aria-label="可用指令">
           {flatList.length === 0 ? (
             <div style={{ padding: "18px 14px", color: "var(--text-muted)", fontSize: 13 }}>
               找不到符合「{query}」的指令
@@ -132,8 +157,15 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                 {group.items.map(({ cmd, flatIdx }) => (
                   <button
                     key={cmd.id}
+                    id={`palette-option-${flatIdx}`}
+                    ref={(el) => {
+                      itemRefs.current[flatIdx] = el;
+                    }}
                     type="button"
-                    className={`palette-item${flatIdx === selectedIdx ? " selected" : ""}`}
+                    role="option"
+                    aria-selected={flatIdx === activeIdx}
+                    tabIndex={-1}
+                    className={`palette-item${flatIdx === activeIdx ? " selected" : ""}`}
                     onMouseEnter={() => setSelectedIdx(flatIdx)}
                     onClick={() => execute(cmd)}
                   >

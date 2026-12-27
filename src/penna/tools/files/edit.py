@@ -41,6 +41,7 @@ from penna.tools.files.read import (
     stale_read,
     too_large,
 )
+from penna.tools.lsp import format_lsp_diagnostics, get_active_manager
 from penna.tools.remote.transport import RemoteConnectionError, RemoteRpcError
 from penna.utils.documents import BINARY_DOCUMENTS, document_suffix
 from penna.utils.path_safety import resolve_path, validate_path_input
@@ -104,6 +105,22 @@ def _syntax_diagnostic_parts(filename: str, name: str, ext: str, parts: tuple[st
 
 def _syntax_diagnostic(p: Path, text: str) -> str:
     return _syntax_diagnostic_parts(str(p), p.name, p.suffix.lower(), p.parts, text)
+
+
+def _post_edit_lsp_diagnostic(ctx: ToolContext, p: Path, text: str) -> str:
+    """Collect bounded post-edit LSP error diagnostics from an active manager."""
+    manager = ctx.lsp if ctx.lsp is not None else get_active_manager(ctx.workdir)
+    if manager is None:
+        return ""
+    if not manager.has_warm_server(p) and not manager.auto_start_on_edit:
+        return ""
+    try:
+        diags = manager.post_edit_diagnostics_sync(p, text, timeout_s=0.3)
+    except (OSError, RuntimeError, TimeoutError, ValueError):
+        return ""
+    if not diags:
+        return ""
+    return format_lsp_diagnostics(diags, ctx.workdir)
 
 
 def _syntax_diagnostic_posix(posix_path: str, text: str) -> str:
@@ -656,6 +673,9 @@ def edit_file(args: dict[str, Any], ctx: ToolContext, *, reindent: bool = True) 
     diag = _syntax_diagnostic(p, result)
     if diag:
         out += "\n" + diag
+    lsp_diag = _post_edit_lsp_diagnostic(ctx, p, result)
+    if lsp_diag:
+        out += "\n" + lsp_diag
     return out + lint_suffix
 
 

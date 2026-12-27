@@ -262,3 +262,19 @@ def test_web_browse_dirs_and_workspace_trust_lifecycle(tmp_path: Path) -> None:
         assert revoke_res.json()["trust"]["status"] == "restricted"
         assert revoke_res.json()["trust"]["restricted"] is True
 
+
+def test_manage_route_malformed_json_returns_400(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    config_dir = tmp_path / "cfg"
+    config_dir.mkdir()
+    app = create_app(initial_workdir=repo, config_dir=config_dir)
+    with TestClient(app, base_url="http://127.0.0.1:8765") as client:
+        res = client.put(
+            "/api/settings/config",
+            content=b"{not valid json",
+            headers={"content-type": "application/json"},
+        )
+        assert res.status_code == 400
+        assert res.json() == {"error": "Invalid JSON request body."}
+

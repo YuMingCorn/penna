@@ -299,9 +299,11 @@ def test_git_merge_worktree_conflict_and_error_guards(tmp_path: Path, case: str)
     ["non_worktree_task_refused", "incomplete_worktree_task_refused", "completed_worktree_task_merges", "conflicting_task_marks_needs_attention"],
 )
 def test_git_merge_worktree_with_linked_task_status_guards(tmp_path: Path, case: str):
+    from .agent_helpers import task_dir
+
     repo = _init_git(tmp_path / "repo", {"f.txt": "base\n"})
     home = _allow_merge_home(tmp_path)
-    task_file = repo / ".penna" / "tasks" / "default" / "1.json"
+    task_file = task_dir(repo, home=home) / "1.json"
     task_file.parent.mkdir(parents=True, exist_ok=True)
 
     if case == "non_worktree_task_refused":
@@ -420,13 +422,17 @@ def test_session_wal_checkpoint_records_and_corrupted_tail_recovery(tmp_path: Pa
         )
         assert r1.ok
         sid = r1.events[-1]["session_id"]
-        sfile = next(p for p in _session_files(home) if p.stem == sid)
+        sfile = next(
+            p for p in _session_files(home) if (p.parent.name if p.name == "session.jsonl" else p.stem) == sid
+        )
         lines = [json.loads(ln) for ln in sfile.read_text(encoding="utf-8").splitlines() if ln.strip()]
         assert any(row.get("kind") == "checkpoint" for row in lines)
     elif case in ("truncated_tail_recovers", "garbage_tail_recovers"):
         r1, _ = run_script(repo, [say("Alive before crash.")], "Remember X=7", "--output-format", "json", home=home)
         sid = r1.events[-1]["session_id"]
-        sfile = next(p for p in _session_files(home) if p.stem == sid)
+        sfile = next(
+            p for p in _session_files(home) if (p.parent.name if p.name == "session.jsonl" else p.stem) == sid
+        )
         corrupt = '{"type": "message", "role": "user", "content": "half' if case == "truncated_tail_recovers" else "NOT-JSON-{{{!!"
         with sfile.open("a", encoding="utf-8") as f:
             f.write(corrupt + "\n")

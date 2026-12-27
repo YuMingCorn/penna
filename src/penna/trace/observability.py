@@ -11,6 +11,7 @@ from __future__ import annotations
 import gc
 import os
 import sys
+import threading
 import time
 import traceback
 from collections import deque
@@ -30,6 +31,8 @@ from penna.utils.redact import redact
 CATEGORIES = ("lifecycle", "path", "dataflow", "resource", "error")
 OBS_TYPE = "obs"
 _MAX_DEPTH = 6
+DEFAULT_OBS_MAX_BYTES = 10 * 1024 * 1024
+DEFAULT_OBS_MAX_FILES = 5
 
 class TraceableSession(Protocol):
     @property
@@ -82,11 +85,73 @@ def scrub(value: object, depth: int = 0) -> object:
 
 
 class ObservabilityLog:
-    def __init__(self, sink: Callable[[dict[str, Any]], Any] | None = None, path: Path | None = None) -> None:
+    def __init__(
+        self,
+        sink: Callable[[dict[str, Any]], Any] | None = None,
+        path: Path | None = None,
+        *,
+        max_bytes: int = DEFAULT_OBS_MAX_BYTES,
+        max_files: int = DEFAULT_OBS_MAX_FILES,
+    ) -> None:
+        if max_bytes < 1:
+            raise ValueError(f"max_bytes must be >= 1, got {max_bytes}")
+        if max_files < 1:
+            raise ValueError(f"max_files must be >= 1, got {max_files}")
         self._sink = sink
         self.path = Path(path) if path is not None else None
+        self.max_bytes = max_bytes
+        self.max_files = max_files
+        self._write_lock = threading.Lock()
         self._started = time.perf_counter()
         self.write_errors: list[str] = []
+
+    def _backup_path(self, index: int) -> Path:
+        if self.path is None:
+            raise RuntimeError("ObservabilityLog has no path configured for rotation")
+        return self.path.with_name(f"{self.path.name}.{index}")
+
+    def _rotate_locked(self) -> None:
+        if self.path is None:
+            return
+        max_backup = self.max_files - 1
+        if max_backup <= 0:
+            try:
+                self.path.unlink(missing_ok=True)
+            except OSError as e:
+                self.write_errors.append(f"{type(e).__name__}: {e}")
+            return
+        oldest = self._backup_path(max_backup)
+        if oldest.exists():
+            try:
+                oldest.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError as e:
+                self.write_errors.append(f"{type(e).__name__}: {e}")
+                return
+        for idx in range(max_backup - 1, 0, -1):
+            src = self._backup_path(idx)
+            if not src.exists():
+                continue
+            dst = self._backup_path(idx + 1)
+            try:
+                os.replace(src, dst)
+            except FileNotFoundError:
+                continue
+            except OSError as e:
+                self.write_errors.append(f"{type(e).__name__}: {e}")
+                return
+        if self.path.exists():
+            try:
+                os.replace(self.path, self._backup_path(1))
+            except FileNotFoundError:
+                return
+            except OSError as e:
+                self.write_errors.append(f"{type(e).__name__}: {e}")
+
+    def close(self) -> None:
+        """Release any resources held by this log (file-backed writes open per append)."""
+        return
 
     def emit(self, category: str, **fields: Any) -> dict[str, Any]:
         record: dict[str, Any] = {"category": category, **scrub(fields)}
@@ -94,12 +159,20 @@ class ObservabilityLog:
             self._sink(record)
         elif self.path is not None:
             line = dumps_utf8_safe({"ts": round(time.time(), 3), "type": OBS_TYPE, **record}, default=str)
-            try:
-                self.path.parent.mkdir(parents=True, exist_ok=True)
-                with self.path.open("ab") as f:
-                    f.write((line + "\n").encode("utf-8", errors="replace"))
-            except OSError as e:
-                self.write_errors.append(f"{type(e).__name__}: {e}")
+            line_bytes = (line + "\n").encode("utf-8", errors="replace")
+            with self._write_lock:
+                try:
+                    self.path.parent.mkdir(parents=True, exist_ok=True)
+                    try:
+                        current_size = self.path.stat().st_size
+                    except FileNotFoundError:
+                        current_size = 0
+                    if current_size > 0 and current_size + len(line_bytes) > self.max_bytes:
+                        self._rotate_locked()
+                    with self.path.open("ab") as f:
+                        f.write(line_bytes)
+                except OSError as e:
+                    self.write_errors.append(f"{type(e).__name__}: {e}")
         return record
 
     def elapsed_ms(self) -> float:

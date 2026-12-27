@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import ipaddress
 import json
 import os
@@ -22,8 +21,10 @@ from penna.config.defaults import float_constant, int_constant
 from penna.config.primitives import (
     DEFAULT_BASE_URL,
     DEFAULT_LANGUAGE,
+    FALSE_VALUES,
     LOCAL_PROVIDER,
     PROVIDER_NAMES,
+    TRUE_VALUES,
     USER_CONFIG_DIR_ENV,
     env_items,
     env_names,
@@ -35,14 +36,11 @@ from penna.config.primitives import (
     is_placeholder_api_key,
     normalize_base_url,
     penna_home,
-    project_dir,
+    safe_home,
     user_config_dir,
     user_env_path,
     valid_env_name,
 )
-from penna.config.primitives import FALSE_VALUES as _FALSE
-from penna.config.primitives import TRUE_VALUES as _TRUE
-from penna.config.primitives import safe_home as _safe_home
 from penna.config.sources import (
     ENV_SOURCES,
     JSON_SOURCES,
@@ -58,10 +56,11 @@ from penna.config.specs import (
     CONFIG_SPECS,
     SAMPLING_ENV_KEYS,
 )
+from penna.context.session_layout import BUNDLE_WAL_NAME, RESERVED_PROJECT_DIRS
+from penna.utils import project_paths
 from penna.utils.file_lock import file_lock
 from penna.utils.gitroot import git_repo_root
 from penna.utils.private_files import PRIVATE_DIR_MODE, create_private_text
-from penna.utils.remote import canonicalize_remote_uri, is_remote_uri
 from penna.utils.temp_files import sibling_temp
 
 if TYPE_CHECKING:
@@ -90,8 +89,11 @@ def resolve_model_profile(requested: str, base_url: str, api_key: str, model: st
     return "local" if ip.is_private or ip.is_loopback or ip.is_link_local or shared else "frontier"
 
 
-PROJECT_KEY_MAX_CHARS = 100     # 專案鍵的長度上限（Windows 路徑上限 260）：名字被截短，雜湊不截
-PROJECT_KEY_HASH_CHARS = 16     # 專案鍵尾端的雜湊長度（十六進位字元，64 位元）
+PROJECT_KEY_MAX_CHARS = project_paths.PROJECT_KEY_MAX_CHARS
+PROJECT_KEY_HASH_CHARS = project_paths.PROJECT_KEY_HASH_CHARS
+legacy_path_key = project_paths.legacy_path_key
+sanitize_path_key = project_paths.sanitize_path_key
+user_project_dir = project_paths.user_project_dir
 PROJECT_MIGRATION_LOCK_SECONDS = 10.0
 
 
@@ -100,37 +102,10 @@ def legacy_dirs(workdir: Path) -> list[Path]:
     設了 PENNA_HOME 就是你自己指定了位置，不再看 ~/.agent。"""
     found = [Path(workdir) / ".agent"]
     if not env_raw(USER_CONFIG_DIR_ENV):
-        home = _safe_home()
+        home = safe_home()
         if home is not None:
             found.insert(0, home / ".agent")
     return [d for d in dict.fromkeys(found) if d.is_dir()]
-
-
-def legacy_path_key(path: str) -> str:
-    """0.0.337 以前的專案鍵，只留給搬家用（migrate_legacy_project_folders）。
-    它把 / \\ : . - 都換成 -，只有出現別的字元才加雜湊，所以 foo-bar、foo/bar、foo.bar 會共用同一個資料夾。"""
-    if not path.strip() or "\0" in path:
-        raise ValueError("path key must be a non-empty string without NUL")
-    key = re.sub(r"[^A-Za-z0-9_-]", "-", path)
-    lossy = re.search(r"[^A-Za-z0-9_\-\\/:.]", path) is not None
-    if lossy or len(key) > PROJECT_KEY_MAX_CHARS:
-        digest = hashlib.sha256(path.encode("utf-8")).hexdigest()[:8]
-        key = f"{key[:PROJECT_KEY_MAX_CHARS - 9]}-{digest}"
-    return key
-
-
-def sanitize_path_key(path: str) -> str:
-    """路徑 → 一個資料夾名：<可讀的名字>-<完整路徑的雜湊>。名字只是給人看的（只留英數與底線、保留尾端、可能被截短），
-    身分全在雜湊裡：本機路徑算自 os.path.normcase 之後的整串路徑（Windows 不分大小寫、/ 與 \\ 相同）；
-    遠端 ssh:// URI 改用 canonicalize_remote_uri（保留 POSIX 大小寫與 /），確保不同遠端路徑與本機路徑絕不碰撞。
-    呼叫的人要先把本機路徑 resolve 成絕對路徑。"""
-    if not path.strip() or "\0" in path:
-        raise ValueError("path key must be a non-empty string without NUL")
-    key_src = canonicalize_remote_uri(path) if is_remote_uri(path) else os.path.normcase(path)
-    digest = hashlib.sha256(key_src.encode("utf-8", "surrogatepass")).hexdigest()[:PROJECT_KEY_HASH_CHARS]
-    name = re.sub(r"[^A-Za-z0-9_]+", "-", key_src).strip("-")
-    name = name[-(PROJECT_KEY_MAX_CHARS - PROJECT_KEY_HASH_CHARS - 1):].lstrip("-")
-    return f"{name}-{digest}" if name else digest
 
 
 def _folded_path(path: Path | str) -> str | None:
@@ -150,12 +125,21 @@ def _manifest_workdir(manifest: Path) -> str | None:
 
 
 def _owned_by(old: Path, path: Path) -> bool:
-    """舊資料夾裡的每一次執行（對話存檔 <id>.jsonl 或 <id>.<名稱>.jsonl，加上 traces/<id>/）都有 manifest.json，
-    而且它記的 workdir 全都是 path 才算數。沒有任何執行（例如只有 memory/）、少一份 manifest、或有一份指向別的路徑，
-    都不能證明歸屬。只看 ~/.penna 裡的紀錄，不信專案資料夾裡的檔案。"""
+    """舊資料夾裡的每一次執行（對話存檔 <id>.jsonl、<id>.<名稱>.jsonl、<id>/session.jsonl，加上 traces/<id>/）
+    都有 manifest.json，而且它記的 workdir 全都是 path 才算數。沒有任何執行（例如只有 memory/）、少一份 manifest、
+    或有一份指向別的路徑，都不能證明歸屬。只看 ~/.penna 裡的紀錄，不信專案資料夾裡的檔案。"""
     want = _folded_path(path)
     traces = old / "traces"
     runs = {p.name.split(".")[0] for p in old.glob("*.jsonl")}
+    if old.is_dir():
+        runs |= {
+            d.name
+            for d in old.iterdir()
+            if d.is_dir()
+            and not d.name.startswith(".")
+            and d.name not in RESERVED_PROJECT_DIRS
+            and (d / BUNDLE_WAL_NAME).is_file()
+        }
     runs |= {d.name for d in traces.iterdir() if d.is_dir()} if traces.is_dir() else set()
     return want is not None and bool(runs) and all(_manifest_workdir(traces / run / "manifest.json") == want for run in runs)
 
@@ -243,19 +227,14 @@ def migrate_legacy_project_folders(workdir: Path | str, *, config_dir: Path | No
     return [n for n in notes if n]
 
 
-def traces_root(workdir: Path | str, trace_dir: str) -> Path:
-    """trace 的上層資料夾：預設在 ~/.penna/projects/<專案>/traces，設成 project 時在 <專案>/.penna/traces。
-    遠端 ssh:// URI 一律放在 ~/.penna/projects/<專案>/traces，不落入本機工作目錄。"""
-    if is_remote_uri(workdir):
-        return user_project_dir(workdir) / "traces"
-    return project_dir(workdir) / "traces" if trace_dir == "project" else user_project_dir(workdir) / "traces"
+def traces_root(workdir: Path | str, trace_dir: str = "user") -> Path:
+    """Return ``~/.penna/projects/<project_key>/traces``.
 
-
-def user_project_dir(workdir: Path | str) -> Path:
-    """~/.penna/projects/<工作目錄的代號>/：這個工作目錄的對話存檔與預設的 trace 位置。"""
-    if isinstance(workdir, str) and is_remote_uri(workdir):
-        return user_config_dir() / "projects" / sanitize_path_key(canonicalize_remote_uri(workdir))
-    return user_config_dir() / "projects" / sanitize_path_key(str(Path(workdir).resolve()))
+    The legacy ``trace_dir="project"`` parameter is accepted for config backward
+    compatibility but no longer writes traces inside ``<workdir>/.penna/``.
+    """
+    _ = trace_dir
+    return user_project_dir(workdir) / "traces"
 
 
 USER_ENV_HEADER = (
@@ -535,6 +514,7 @@ _ENV_NAMES = {
     "memory_recall": "AGENT_MEMORY_RECALL", "memory_extraction": "AGENT_MEMORY_EXTRACTION",
     "memory_extraction_skip_external": "AGENT_MEMORY_EXTRACTION_SKIP_EXTERNAL",
     "classifier_timeout": "AGENT_CLASSIFIER_TIMEOUT", "classifier_fail_limit": "AGENT_CLASSIFIER_FAIL_LIMIT",
+    "classifier_two_stage": "AGENT_CLASSIFIER_TWO_STAGE",
     "classifier_retry_after": "AGENT_CLASSIFIER_RETRY_AFTER", "compact_keep_recent": "AGENT_COMPACT_KEEP_RECENT",
     "compact_threshold": "AGENT_COMPACT_THRESHOLD", "compact_clear_ratio": "AGENT_COMPACT_CLEAR_RATIO",
     "repetition_max_repeats": "AGENT_REPETITION_MAX_REPEATS", "repetition_max_chars": "AGENT_REPETITION_MAX_CHARS",
@@ -606,6 +586,7 @@ class Config:
     classifier_model: str = ""
     llm_judges_enabled: bool = False
     classifier_timeout: float = 60.0
+    classifier_two_stage: bool = False
     classifier_fail_limit: int = 2
     classifier_retry_after: float = 60.0
     compact_keep_recent: int = field(default_factory=lambda: int_constant("COMPACT_KEEP_RECENT_TURNS"))
@@ -779,9 +760,9 @@ def _float(raw: str) -> float:
 
 def _bool(raw: str) -> bool:
     low = raw.strip().lower()
-    if low in _TRUE:
+    if low in TRUE_VALUES:
         return True
-    if low in _FALSE:
+    if low in FALSE_VALUES:
         return False
     raise ValueError(f"需要布林值（true/false、on/off、1/0），收到 {raw!r}")
 

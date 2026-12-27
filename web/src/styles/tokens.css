@@ -69,6 +69,19 @@
   --mode-auto: #fbbf24;
   --mode-accept: #34d399;
 
+  /* Syntax Highlighting (Obsidian Chrome + Penna Sunset) */
+  --syn-kw: #fb923c;
+  --syn-str: #86efac;
+  --syn-num: #fcd34d;
+  --syn-com: #78716c;
+  --syn-fn: #fdba74;
+  --syn-type: #c4b5fd;
+  --syn-op: #d6d3d1;
+  --syn-punc: #a8a29e;
+  --syn-prop: #93c5fd;
+  --syn-tag: #fda4af;
+  --syn-attr: #fcd34d;
+
   /* Typography Families */
   --font-sans: "Inter", "Segoe UI Variable", "Noto Sans TC", "PingFang TC", "Microsoft JhengHei UI",
     system-ui, -apple-system, sans-serif;
@@ -88,6 +101,8 @@
 
   /* Motion */
   --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --dur-press: 130ms;
+  --dur-enter: 160ms;
 
   /* Elevation */
   --shadow-modal: 0 24px 64px rgba(0, 0, 0, 0.72), 0 0 0 1px var(--border-strong);

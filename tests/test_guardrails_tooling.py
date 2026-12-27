@@ -727,9 +727,9 @@ def test_guard_catches_parent_package_cycle_via_from_import(tmp_path: Path) -> N
     entry_py = cli_dir / "entry.py"
     entry_py.write_text(
         '"""CLI entry module."""\n\n'
-        "from penna.cli import helper as _helper\n\n"
+        "from penna.cli import helper as helper_mod\n\n"
         "def run() -> int:\n"
-        "    return _helper.VAL\n",
+        "    return helper_mod.VAL\n",
         encoding="utf-8",
     )
     baseline = guard.build_baseline_from_repo(repo, with_mypy_cli=False)
@@ -741,9 +741,9 @@ def test_guard_catches_parent_package_cycle_via_from_import(tmp_path: Path) -> N
 
     entry_py.write_text(
         '"""CLI entry module."""\n\n'
-        "import penna.cli.helper as _helper\n\n"
+        "import penna.cli.helper as helper_mod\n\n"
         "def run() -> int:\n"
-        "    return _helper.VAL\n",
+        "    return helper_mod.VAL\n",
         encoding="utf-8",
     )
     report_clean = guard.evaluate_guard(repo, baseline, with_mypy_cli=False)
@@ -800,6 +800,178 @@ def test_guard_catches_worker_source_syntax_security_and_undefined_names(tmp_pat
     assert "quality.bare_except" in rule_ids
     assert "security.worker_source_undefined_name" in rule_ids
     assert any("MISSING_CONST" in v.message for v in report.violations)
+
+
+def test_guard_blocks_private_import_alias_and_allows_public_short_aliases(tmp_path: Path) -> None:
+    repo = _scaffold_min_repo(tmp_path)
+    (repo / "src" / "penna" / "utils" / "good_alias.py").write_text(
+        '"""Allows non-private module aliases and stdlib disambiguations."""\n\n'
+        "from collections.abc import Set as AbstractSet\n"
+        "from penna.config import defaults as cfg_defaults\n\n"
+        "def f(x: int, seen: AbstractSet[int]) -> int:\n"
+        "    return cfg_defaults.ok_fn(x) if x not in seen else x\n",
+        encoding="utf-8",
+    )
+    baseline = guard.build_baseline_from_repo(repo, with_mypy_cli=False)
+    assert guard.evaluate_guard(repo, baseline, with_mypy_cli=False).ok
+
+    (repo / "src" / "penna" / "utils" / "bad_alias.py").write_text(
+        '"""Disallowed private aliasing of internal exports."""\n\n'
+        "import penna.config.defaults as _cfg\n"
+        "from penna.config.defaults import ok_fn as _ok_fn\n\n"
+        "def f(x: int) -> int:\n"
+        "    return _ok_fn(x) + _cfg.ok_fn(x)\n",
+        encoding="utf-8",
+    )
+    report = guard.evaluate_guard(repo, baseline, with_mypy_cli=False)
+    alias_viols = [v for v in report.violations if v.rule_id == "boundary.private_import_alias"]
+    assert len(alias_viols) == 2
+    assert any("_ok_fn" in v.message for v in alias_viols)
+    assert any("_cfg" in v.message for v in alias_viols)
+
+
+def test_guard_ratchets_oversized_and_high_fanout_modules(tmp_path: Path) -> None:
+    repo = _scaffold_min_repo(tmp_path)
+    baseline_path = repo / "scripts" / "arch_baseline.json"
+    big = repo / "src" / "penna" / "utils" / "big.py"
+    big.write_text('"""Oversized module."""\n' + ("X = 1\n" * (guard.OVERSIZED_MODULE_LINE_CAP + 5)), encoding="utf-8")
+
+    # Create 22 leaf modules in config/ and import all of them from a high-fanout module in utils/
+    for idx in range(guard.HIGH_FANOUT_MODULE_CAP + 2):
+        (repo / "src" / "penna" / "config" / f"leaf_{idx:02d}.py").write_text(
+            f'"""Leaf {idx}."""\nV = {idx}\n', encoding="utf-8"
+        )
+    hub = repo / "src" / "penna" / "utils" / "hub.py"
+    imports = "\n".join(
+        f"from penna.config import leaf_{idx:02d}" for idx in range(guard.HIGH_FANOUT_MODULE_CAP + 2)
+    )
+    hub.write_text(f'"""High-fanout module."""\n\n{imports}\n', encoding="utf-8")
+
+    guard.save_baseline(baseline_path, guard.build_baseline_from_repo(repo, with_mypy_cli=False))
+    loaded = guard.load_baseline(baseline_path)
+    assert loaded.buckets["oversized_modules"]["utils/big.py"] == guard.OVERSIZED_MODULE_LINE_CAP + 6
+    assert loaded.buckets["high_fanout_modules"]["utils/hub.py"] == guard.HIGH_FANOUT_MODULE_CAP + 2
+    assert guard.evaluate_guard(repo, loaded, with_mypy_cli=False).ok
+
+    # Growing oversized module by 1 line fails hard
+    big.write_text('"""Oversized module."""\n' + ("X = 1\n" * (guard.OVERSIZED_MODULE_LINE_CAP + 6)), encoding="utf-8")
+    regressed_size = guard.evaluate_guard(repo, loaded, with_mypy_cli=False)
+    assert any(v.rule_id == "ratchet.oversized_modules" for v in regressed_size.violations)
+
+    # New high-fanout module fails hard
+    hub2 = repo / "src" / "penna" / "utils" / "hub2.py"
+    hub2.write_text(f'"""New high-fanout."""\n\n{imports}\n', encoding="utf-8")
+    regressed_fan = guard.evaluate_guard(repo, loaded, with_mypy_cli=False)
+    assert any(
+        v.rule_id == "ratchet.high_fanout_modules" and "utils/hub2.py" in v.message
+        for v in regressed_fan.violations
+    )
+    hub2.unlink()
+
+    # Shrinking both below caps lets --tighten remove them completely
+    big.write_text('"""Slim module."""\nX = 1\n', encoding="utf-8")
+    hub.write_text('"""Slim hub."""\nfrom penna.config import leaf_00\n', encoding="utf-8")
+    changes = guard.tighten_baseline(repo, baseline_path, with_mypy_cli=False)
+    assert any("oversized_modules[utils/big.py]:" in c and "removed" in c for c in changes)
+    assert any("high_fanout_modules[utils/hub.py]:" in c and "removed" in c for c in changes)
+    tightened = guard.load_baseline(baseline_path)
+    assert "utils/big.py" not in tightened.buckets["oversized_modules"]
+    assert "utils/hub.py" not in tightened.buckets["high_fanout_modules"]
+
+
+def test_codemap_indexes_web_frontend_and_detects_staleness(tmp_path: Path) -> None:
+    repo = _codemap_repo(tmp_path)
+    web_src = repo / "web" / "src"
+    (web_src / "components").mkdir(parents=True)
+    (web_src / "__tests__").mkdir(parents=True)
+    (web_src / "components" / "Pane.tsx").write_text(
+        "export interface PaneProps { title: string }\n"
+        "export function Pane(props: PaneProps) { return props.title; }\n",
+        encoding="utf-8",
+    )
+    (web_src / "__tests__" / "pane.test.ts").write_text("export const ignored = 1;\n", encoding="utf-8")
+
+    result = codemap.build_codemap(repo, spec=_codemap_spec())
+    assert result.problems == ()
+    main_text = result.files[codemap.MAP_REL]
+    assert "## 5. Web Surface Frontend (`web/src/`)" in main_text
+    assert "`web/src/components/Pane.tsx` (2L) — exports `Pane`; types `PaneProps`" in main_text
+    assert "pane.test.ts" not in main_text
+
+    codemap.write_outputs(repo, result)
+    assert codemap.stale_outputs(repo, codemap.build_codemap(repo, spec=_codemap_spec())) == []
+
+    (web_src / "components" / "Pane.tsx").write_text(
+        "export interface PaneProps { title: string }\n"
+        "export function Pane(props: PaneProps) { return props.title; }\n"
+        "export const EXTRA = true;\n",
+        encoding="utf-8",
+    )
+    assert "STALE CODEBASE_MAP.md" in codemap.stale_outputs(repo, codemap.build_codemap(repo, spec=_codemap_spec()))
+
+
+def test_verify_web_static_freshness_detects_missing_stale_and_crlf(tmp_path: Path) -> None:
+    web_root = tmp_path / "web"
+    (web_root / "src" / "components").mkdir(parents=True)
+    (web_root / "index.html").write_text("<!doctype html><html></html>\n", encoding="utf-8")
+    (web_root / "package.json").write_text('{"name":"test"}\n', encoding="utf-8")
+    (web_root / "vite.config.ts").write_text("export default {};\n", encoding="utf-8")
+    src_file = web_root / "src" / "components" / "App.tsx"
+    src_file.write_bytes(b"export const x = 1;\n")
+
+    static_dir = tmp_path / "src" / "penna" / "web" / "static"
+    (static_dir / "assets").mkdir(parents=True)
+    (static_dir / "index.html").write_text(
+        '<!doctype html><script type="module" src="/assets/app.js"></script>\n',
+        encoding="utf-8",
+    )
+    (static_dir / "assets" / "app.js").write_text("console.log(1);\n", encoding="utf-8")
+
+    ok_missing_stamp, msg_missing_stamp = verify.check_web_static_freshness(tmp_path)
+    assert not ok_missing_stamp and "build-hash.txt" in msg_missing_stamp
+
+    h_lf = verify.compute_web_source_hash(tmp_path)
+    (static_dir / "build-hash.txt").write_text(h_lf + "\n", encoding="utf-8")
+    ok_fresh, detail_fresh = verify.check_web_static_freshness(tmp_path)
+    assert ok_fresh and h_lf[:12] in detail_fresh
+
+    # CRLF line endings must produce the exact same hash
+    src_file.write_bytes(b"export const x = 1;\r\n")
+    assert verify.compute_web_source_hash(tmp_path) == h_lf
+
+    # Modifying source invalidates the stamp
+    src_file.write_bytes(b"export const x = 2;\n")
+    ok_stale, msg_stale = verify.check_web_static_freshness(tmp_path)
+    assert not ok_stale and "STALE" in msg_stale
+
+    # Missing referenced asset fails even if stamp matches
+    (static_dir / "build-hash.txt").write_text(verify.compute_web_source_hash(tmp_path) + "\n", encoding="utf-8")
+    (static_dir / "assets" / "app.js").unlink()
+    ok_missing_asset, msg_missing_asset = verify.check_web_static_freshness(tmp_path)
+    assert not ok_missing_asset and "MISSING asset" in msg_missing_asset
+
+
+def test_guard_ratchets_web_oversized_files_and_tightens(tmp_path: Path) -> None:
+    repo = _scaffold_min_repo(tmp_path)
+    baseline_path = repo / "scripts" / "arch_baseline.json"
+    web_src = repo / "web" / "src"
+    web_src.mkdir(parents=True)
+    big_tsx = web_src / "Huge.tsx"
+    big_tsx.write_text("export const a = 1;\n" * (guard.WEB_OVERSIZED_FILE_LINE_CAP + 3), encoding="utf-8")
+
+    guard.save_baseline(baseline_path, guard.build_baseline_from_repo(repo, with_mypy_cli=False))
+    loaded = guard.load_baseline(baseline_path)
+    assert loaded.buckets["web_oversized_files"]["Huge.tsx"] == guard.WEB_OVERSIZED_FILE_LINE_CAP + 3
+    assert guard.evaluate_guard(repo, loaded, with_mypy_cli=False).ok
+
+    big_tsx.write_text("export const a = 1;\n" * (guard.WEB_OVERSIZED_FILE_LINE_CAP + 4), encoding="utf-8")
+    regressed = guard.evaluate_guard(repo, loaded, with_mypy_cli=False)
+    assert any(v.rule_id == "ratchet.web_oversized_files" for v in regressed.violations)
+
+    big_tsx.write_text("export const a = 1;\n", encoding="utf-8")
+    changes = guard.tighten_baseline(repo, baseline_path, with_mypy_cli=False)
+    assert any("web_oversized_files[Huge.tsx]:" in c and "removed" in c for c in changes)
+    assert "Huge.tsx" not in guard.load_baseline(baseline_path).buckets["web_oversized_files"]
 
 
 def test_verify_fast_step_runs_cleanly_on_repo() -> None:

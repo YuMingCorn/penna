@@ -192,10 +192,10 @@ def test_item3_hotkey_guard_for_more_than_9_choices():
 # Item #6: Merged Agent(action="spawn") card + background + promote + compaction
 # ===========================================================================
 
-def test_item6_merged_spawn_card_and_non_spawn_stays_toolcard():
+def test_item6_merged_spawn_card_and_non_spawn_stays_toolcard(tmp_path: Path):
     con = Console(file=io.StringIO(), force_terminal=False, width=100)
     blocks: dict[str, Text] = {}
-    renderer = Renderer(con)
+    renderer = Renderer(con, spills_dir=tmp_path / "spills")
     renderer.card_sink = lambda key, text: blocks.__setitem__(key, text)
 
     # 1. Foreground spawn upgrades ToolCard("Agent") in-place into one AgentCard.

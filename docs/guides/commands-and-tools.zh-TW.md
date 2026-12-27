@@ -2,7 +2,7 @@
 
 [English](commands-and-tools.md)
 
-本參考文件列出 Penna 全部 44 個已註冊斜線指令、互動式 TUI 快捷鍵，以及內建、延遲與選配工具。
+本參考文件列出 Penna 全部 45 個已註冊斜線指令、互動式 TUI 快捷鍵，以及內建、延遲與選配工具。
 
 ## 斜線指令
 
@@ -17,8 +17,9 @@
 | `/new` | 無 | 無 | 開啟新工作階段，並在磁碟保留前一份 Session WAL。 |
 | `/clear` | 無 | 無 | 清空畫面與目前對話脈絡，不重新啟動執行期服務。 |
 | `/resume` | 無 | 無 | 開啟選單以接續目前工作區的既有工作階段。 |
-| `/sessions` | `/ls-sessions` | 無 | 列出目前工作區已儲存的工作階段。 |
+| `/sessions` | `/ls-sessions` | 無 | 列出目前工作區已儲存的工作階段，或透過 `/sessions delete <id> [--with-traces]` 刪除閒置工作階段。 |
 | `/session` | 無 | 無 | 印出目前工作階段的 WAL 檔案路徑。 |
+| `/takeover` | 無 | 無 | 接管唯讀工作階段的寫入控制權，並從磁碟重新載入最新 WAL 紀錄。 |
 | `/attach` | 無 | `<路徑> [問題文字]` | 將圖片或檔案附加到下一則使用者訊息。全螢幕輸入框另支援拖曳檔案與 `Ctrl+V`、`Alt+V` 貼上剪貼簿圖片或檔案。 |
 | `/copy` | 無 | 無 | 複製最後一則助理回覆或最後一個程式碼區塊至剪貼簿。 |
 | `/pager` | 無 | 無 | 以全螢幕分頁器檢視最近一次落盤的長工具輸出。 |
@@ -125,7 +126,7 @@
 |---|---|---|
 | `Read` | 否 | 讀取文字檔、指定行範圍、Office 與 PDF 文件、Jupyter Notebook，以及圖片（依 magic bytes 驗證並編碼為 base64）。 |
 | `Write` | 否 | 建立、覆寫或刪除工作區檔案，以及已設定記憶目錄中的主題筆記。 |
-| `Edit` | 否 | 精確字串替換，具 CRLF 與 LF、尾端空白、引號折疊與選用縮排容錯。 |
+| `Edit` | 否 | 精確字串替換，具 CRLF 與 LF、尾端空白、引號折疊、選用縮排容錯，以及暖機 LSP 編輯後錯誤診斷。 |
 | `Glob` | 否 | 以 glob 樣式搜尋檔案並按最新修改時間排序，略過忽略目錄與 `.env` 檔。 |
 | `Grep` | 否 | 執行正規表達式搜尋，支援 `content`、`files_with_matches` 與 `count` 模式。 |
 | `NotebookEdit` | 是 | 於本機或遠端 SSH 目標對 Jupyter（`.ipynb`）執行儲存格層級替換、插入與刪除。 |
@@ -139,6 +140,7 @@
 | `ReadSessionArchive` | 是 | 脈絡壓縮後從 Session WAL 檢索原始歷史對話回合。 |
 | `SymbolOutline` | 是 | 於本機工作區擷取 AST 符號大綱（SSH 遠端模式省略）。 |
 | `RepoMap` | 是 | 於本機工作區產生精簡儲存庫符號地圖（SSH 遠端模式省略）。 |
+| `LspQuery` | 是 | 於本機工作區按需查詢語言伺服器（`definition`、`references`、`hover`、`diagnostics` 或 `document_symbols`，SSH 遠端模式省略）。 |
 | `WebSearch` | 是 | 選配網頁搜尋工具，僅在設定搜尋供應商時啟用。 |
 
 ### `WebSearch` 供應商設定

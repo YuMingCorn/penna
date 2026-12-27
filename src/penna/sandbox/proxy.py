@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import os
+import shutil
 import socket
+import sys
+import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
@@ -200,7 +204,10 @@ class SandboxAllowlistProxy:
     dial_timeout_s: float = 10.0
     allow_private_ips: bool = False
     _server: asyncio.AbstractServer | None = field(default=None, init=False, repr=False)
+    _unix_server: asyncio.AbstractServer | None = field(default=None, init=False, repr=False)
+    _uds_dir: str = field(default="", init=False, repr=False)
     port: int = field(default=0, init=False)
+    uds_path: str = field(default="", init=False)
     allowed_requests: list[str] = field(default_factory=list, init=False)
     denied_requests: list[str] = field(default_factory=list, init=False)
 
@@ -210,25 +217,68 @@ class SandboxAllowlistProxy:
             raise RuntimeError("SandboxAllowlistProxy is not started")
         return f"http://127.0.0.1:{self.port}"
 
-    def proxy_env(self) -> dict[str, str]:
-        """Return standard HTTP(S) proxy environment variables pointing at this loopback server."""
-        return proxy_env_for_url(self.url)
-
     async def start(self) -> str:
         if self._server is not None:
             return self.url
-        self._server = await asyncio.start_server(self._handle_client, "127.0.0.1", 0)
-        sock = self._server.sockets[0]
-        self.port = int(sock.getsockname()[1])
+        server = await asyncio.start_server(self._handle_client, "127.0.0.1", 0)
+        sock = server.sockets[0]
+        port = int(sock.getsockname()[1])
+        unix_server: asyncio.AbstractServer | None = None
+        uds_dir = ""
+        uds_path = ""
+        if sys.platform != "win32" and hasattr(socket, "AF_UNIX"):
+            uds_started = False
+            try:
+                uds_dir = tempfile.mkdtemp(prefix="penna-proxy-")
+                os.chmod(uds_dir, 0o700)
+                uds_path = os.path.join(uds_dir, "proxy.sock")
+                unix_server = await asyncio.start_unix_server(self._handle_client, path=uds_path)
+                os.chmod(uds_path, 0o600)
+                uds_started = True
+            finally:
+                if not uds_started:
+                    if unix_server is not None:
+                        unix_server.close()
+                        await unix_server.wait_closed()
+                    if uds_path:
+                        try:
+                            os.unlink(uds_path)
+                        except OSError:
+                            pass
+                    if uds_dir:
+                        shutil.rmtree(uds_dir, ignore_errors=True)
+                    server.close()
+                    await server.wait_closed()
+        self._server = server
+        self._unix_server = unix_server
+        self.port = port
+        self._uds_dir = uds_dir
+        self.uds_path = uds_path
         return self.url
 
     async def stop(self) -> None:
         server, self._server = self._server, None
+        unix_server, self._unix_server = self._unix_server, None
+        uds_dir, self._uds_dir = self._uds_dir, ""
+        uds_path, self.uds_path = self.uds_path, ""
         self.port = 0
-        if server is None:
-            return
-        server.close()
-        await server.wait_closed()
+        try:
+            if server is not None:
+                server.close()
+                await server.wait_closed()
+        finally:
+            try:
+                if unix_server is not None:
+                    unix_server.close()
+                    await unix_server.wait_closed()
+            finally:
+                if uds_path:
+                    try:
+                        os.unlink(uds_path)
+                    except OSError:
+                        pass
+                if uds_dir:
+                    shutil.rmtree(uds_dir, ignore_errors=True)
 
     async def __aenter__(self) -> SandboxAllowlistProxy:
         await self.start()

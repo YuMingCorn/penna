@@ -4,6 +4,8 @@ import type {
   PendingApproval,
   PendingQuestion,
   PermissionMode,
+  QueuedTurn,
+  SessionTaskInfo,
   SubagentRow,
   UsageInfo,
   WebAttachment,
@@ -52,6 +54,8 @@ export interface SessionLedgerEntry {
   availableModels: string[];
   usage: UsageInfo;
   subagents: SubagentRow[];
+  queuedTurns: QueuedTurn[];
+  tasks: SessionTaskInfo[];
   /** Live streaming assistant text/thinking buffer before turn completes. */
   streamText: string;
   streamThinking: string;
@@ -84,6 +88,8 @@ export function createEmptyEntry(projectId: string, sessionId: string): SessionL
     availableModels: [],
     usage: { promptTokens: 0, completionTokens: 0, cachedTokens: 0 },
     subagents: [],
+    queuedTurns: [],
+    tasks: [],
     streamText: "",
     streamThinking: "",
     streamToolCalls: [],
@@ -111,6 +117,7 @@ export function reconcileSessionSnapshot(
     availableModels: string[];
     usage: UsageInfo;
     subagents: SubagentRow[];
+    queuedTurns?: QueuedTurn[];
   },
   fetchRequestedAt: number,
   tombstones: Set<string>
@@ -119,8 +126,7 @@ export function reconcileSessionSnapshot(
     return null;
   }
   const base = prev ?? createEmptyEntry(incoming.projectId, incoming.sessionId);
-  if (prev && fetchRequestedAt < prev.entryFence) {
-    // Metadata-only refresh is safe; do not clobber newer message list
+  if (prev && prev.entryFence > 0 && fetchRequestedAt <= prev.entryFence) {
     return {
       ...base,
       availableModels: incoming.availableModels.length ? incoming.availableModels : base.availableModels,
@@ -129,23 +135,34 @@ export function reconcileSessionSnapshot(
     };
   }
 
-  // Keep any still-pending optimistic user messages not yet echoed in server snapshot
-  const echoedOptimisticIds = new Set(
-    incoming.messages.map((m) => m.optimisticId).filter((x): x is string => Boolean(x))
-  );
-  const stillPending = base.messages.filter(
-    (m) => m.pending && m.optimisticId && !echoedOptimisticIds.has(m.optimisticId)
-  );
+  let hasPending = false;
+  for (let i = 0; i < base.messages.length; i++) {
+    const m = base.messages[i];
+    if (m.pending && m.optimisticId) { hasPending = true; break; }
+  }
+  let messages = incoming.messages;
+  if (hasPending) {
+    const echoedOptimisticIds = new Set<string>();
+    for (let i = 0; i < incoming.messages.length; i++) {
+      const id = incoming.messages[i].optimisticId;
+      if (id) echoedOptimisticIds.add(id);
+    }
+    const stillPending = base.messages.filter(
+      (m) => m.pending && m.optimisticId && !echoedOptimisticIds.has(m.optimisticId)
+    );
+    if (stillPending.length > 0) messages = [...incoming.messages, ...stillPending];
+  }
 
   return {
     ...base,
-    messages: [...incoming.messages, ...stillPending],
+    messages,
     running: incoming.running,
     mode: incoming.mode,
     modelNode: incoming.modelNode,
     availableModels: incoming.availableModels,
     usage: incoming.usage,
     subagents: incoming.subagents,
+    queuedTurns: incoming.queuedTurns ?? base.queuedTurns,
     streamText: incoming.running ? base.streamText : "",
     streamThinking: incoming.running ? base.streamThinking : "",
     streamToolCalls: incoming.running ? base.streamToolCalls : [],

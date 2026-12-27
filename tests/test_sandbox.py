@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import socket
 import subprocess
 import sys
 import time
@@ -19,22 +20,31 @@ from penna.context.session import Session
 from penna.model.classifier import ClassifierFacts
 from penna.permission.engine import CheckScope, PermissionEngine
 from penna.runtime.core.hooks import HookDispatcher, HookOrigin, HookSpec
+from penna.config.specs import CONFIG_SPECS
+from penna.config.specs import SANDBOX_BACKEND_CHOICES as CONFIG_SANDBOX_BACKEND_CHOICES
 from penna.sandbox.proxy import SandboxAllowlistProxy, domain_allowed
 from penna.sandbox.sandbox import (
+    _BWRAP_UDS_BRIDGE_SCRIPT,
+    SANDBOX_BACKEND_CHOICES,
     IsolationTier,
     SandboxBackend,
     SandboxPolicy,
     SandboxStatus,
     WindowsJobObject,
+    _effective_child_env,
     build_bwrap_argv,
     build_docker_argv,
+    build_mxc_argv,
+    build_mxc_policy,
     build_seatbelt_argv,
     build_seatbelt_profile,
     build_wsl_argv,
     detect_sandbox_status,
     parse_allowed_domains,
+    spawn_sandboxed_argv,
     spawn_sandboxed_shell,
     to_wsl_path,
+    wrap_argv,
 )
 from penna.tools import default_tools
 from penna.tools.base import Tool, ToolContext
@@ -472,6 +482,8 @@ def test_windows_job_object_assigns_and_terminates_process_tree(tmp_path: Path) 
             ["tasklist", "/FI", f"PID eq {grandchild_pid}", "/NH"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         assert str(grandchild_pid) not in check.stdout
@@ -962,9 +974,13 @@ def test_sandbox_allowlist_proxy_wired_and_torn_down_via_app_lifecycle(
         assert agent.services.sandbox_proxy is proxy
         assert agent.services.sandbox_policy is not None
         assert agent.services.sandbox_policy.proxy_url == proxy.url
+        assert agent.services.sandbox_policy.proxy_uds_path == proxy.uds_path
         assert agent.services.hooks.sandbox_policy.proxy_url == proxy.url
+        assert agent.services.hooks.sandbox_policy.proxy_uds_path == proxy.uds_path
         assert agent.services.jobs.sandbox_policy.proxy_url == proxy.url
+        assert agent.services.jobs.sandbox_policy.proxy_uds_path == proxy.uds_path
         assert agent.services.mcp.sandbox_policy.proxy_url == proxy.url
+        assert agent.services.mcp.sandbox_policy.proxy_uds_path == proxy.uds_path
         port = proxy.port
 
         # Clean shutdown stops the proxy and closes its listening socket
@@ -1022,5 +1038,393 @@ def test_sandbox_allowlist_proxy_not_started_when_network_allowed_or_no_domains(
                 assert agent.services.sandbox_policy.proxy_url == ""
             finally:
                 await agent.services.aclose()
+
+    asyncio.run(run())
+
+
+# ---------------------------------------------------------------------------
+# 9. Priority 1: bwrap --unshare-net + UDS bridge & Windows mxc backend
+# ---------------------------------------------------------------------------
+
+
+def test_bwrap_argv_always_unshares_net_and_wires_uds_bridge(tmp_path: Path) -> None:
+    ws = _make_workspace(tmp_path)
+
+    # Even with proxy_url set (and no UDS), --unshare-net is NEVER dropped
+    tcp_only_policy = SandboxPolicy(
+        workspace_root=ws,
+        allow_network=False,
+        proxy_url="http://127.0.0.1:45678",
+    )
+    tcp_argv = build_bwrap_argv(tcp_only_policy, ["/bin/sh", "-c", "curl https://example.com"])
+    assert "--unshare-net" in tcp_argv
+    assert _BWRAP_UDS_BRIDGE_SCRIPT not in tcp_argv
+
+    # With proxy_uds_path set, --unshare-net stays ON, UDS dir is bound after /tmp,
+    # and argv is wrapped with the pure-stdlib bridge script
+    uds_path = "/tmp/penna-proxy-test123/proxy.sock"
+    uds_policy = SandboxPolicy(
+        workspace_root=ws,
+        allow_network=False,
+        proxy_url="http://127.0.0.1:45678",
+        proxy_uds_path=uds_path,
+    )
+    uds_argv = build_bwrap_argv(
+        uds_policy,
+        ["/bin/sh", "-c", "echo hi"],
+        runtime_executable="/usr/bin/python3",
+    )
+    assert "--unshare-net" in uds_argv
+    bind_pairs = [(uds_argv[i + 1], uds_argv[i + 2]) for i, tok in enumerate(uds_argv) if tok == "--bind"]
+    assert ("/tmp/penna-proxy-test123", "/tmp/penna-proxy-test123") in bind_pairs
+    assert uds_argv.index("--tmpfs") < uds_argv.index("/tmp/penna-proxy-test123")
+    sep_idx = uds_argv.index("--")
+    assert uds_argv[sep_idx + 1 : sep_idx + 5] == [
+        "/usr/bin/python3",
+        "-c",
+        _BWRAP_UDS_BRIDGE_SCRIPT,
+        uds_path,
+    ]
+    assert uds_argv[sep_idx + 5 :] == ["/bin/sh", "-c", "echo hi"]
+
+    # Root-level uds path must never bind "/"
+    root_uds_argv = build_bwrap_argv(
+        SandboxPolicy(workspace_root=ws, allow_network=False, proxy_uds_path="/proxy.sock"),
+        ["/bin/true"],
+        runtime_executable="/usr/bin/python3",
+    )
+    root_binds = [(root_uds_argv[i + 1], root_uds_argv[i + 2]) for i, tok in enumerate(root_uds_argv) if tok == "--bind"]
+    assert ("/", "/") not in root_binds
+
+    # allow_network=True omits both --unshare-net and the UDS bridge
+    net_open_argv = build_bwrap_argv(
+        SandboxPolicy(workspace_root=ws, allow_network=True, proxy_uds_path=uds_path),
+        ["/bin/true"],
+        runtime_executable="/usr/bin/python3",
+    )
+    assert "--unshare-net" not in net_open_argv
+    assert _BWRAP_UDS_BRIDGE_SCRIPT not in net_open_argv
+
+    # _effective_child_env skips dead host proxy_url for bwrap+UDS but preserves for others
+    bwrap_status = SandboxStatus(IsolationTier.HARD, SandboxBackend.BWRAP, "bwrap", True)
+    base_env = {"PATH": "/usr/bin"}
+    assert _effective_child_env(base_env, uds_policy, bwrap_status) == base_env
+    assert _effective_child_env(base_env, tcp_only_policy, bwrap_status)["HTTPS_PROXY"] == "http://127.0.0.1:45678"
+    mxc_status = SandboxStatus(IsolationTier.HARD, SandboxBackend.MXC, "mxc", True)
+    assert _effective_child_env(base_env, tcp_only_policy, mxc_status)["HTTPS_PROXY"] == "http://127.0.0.1:45678"
+
+    # Bridge script compiles cleanly on every platform
+    compile(_BWRAP_UDS_BRIDGE_SCRIPT, "<bwrap-uds-bridge>", "exec")
+
+
+def test_bwrap_uds_bridge_forwarding_env_and_exit_code() -> None:
+    """End-to-end test of _BWRAP_UDS_BRIDGE_SCRIPT forwarding HTTP, CONNECT, deny, 502, env, and exit code."""
+    child_code = (
+        "import json, os, socket, sys\n"
+        "from urllib.parse import urlsplit\n"
+        "up_port = int(sys.argv[1])\n"
+        "proxy_url = os.environ['HTTP_PROXY']\n"
+        "for k in ('HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy'):\n"
+        "    assert os.environ[k] == proxy_url, (k, os.environ[k], proxy_url)\n"
+        "assert os.environ['NO_PROXY'] == '' and os.environ['no_proxy'] == ''\n"
+        "p = urlsplit(proxy_url)\n"
+        "def send(raw):\n"
+        "    with socket.create_connection((p.hostname, p.port), timeout=5) as s:\n"
+        "        s.sendall(raw)\n"
+        "        chunks = []\n"
+        "        while True:\n"
+        "            d = s.recv(4096)\n"
+        "            if not d:\n"
+        "                break\n"
+        "            chunks.append(d)\n"
+        "        return b''.join(chunks)\n"
+        "http_ok = send(f'GET http://127.0.0.1:{up_port}/x HTTP/1.1\\r\\nHost: 127.0.0.1:{up_port}\\r\\nConnection: close\\r\\n\\r\\n'.encode())\n"
+        "http_deny = send(b'GET http://blocked.invalid/x HTTP/1.1\\r\\nHost: blocked.invalid\\r\\nConnection: close\\r\\n\\r\\n')\n"
+        "with socket.create_connection((p.hostname, p.port), timeout=5) as s:\n"
+        "    s.sendall(f'CONNECT 127.0.0.1:{up_port} HTTP/1.1\\r\\nHost: 127.0.0.1:{up_port}\\r\\n\\r\\n'.encode())\n"
+        "    head = b''\n"
+        "    while b'\\r\\n\\r\\n' not in head:\n"
+        "        head += s.recv(4096)\n"
+        "    s.sendall(b'PING\\r\\n\\r\\n')\n"
+        "    pong = s.recv(4096)\n"
+        "print(json.dumps({\n"
+        "    'http_ok': 'UPSTREAM_OK' in http_ok.decode('latin-1'),\n"
+        "    'http_deny': http_deny.startswith(b'HTTP/1.1 403 Forbidden'),\n"
+        "    'connect_ok': head.startswith(b'HTTP/1.1 200 Connection Established') and b'PONG' in pong,\n"
+        "}))\n"
+        "raise SystemExit(7)\n"
+    )
+
+    async def run() -> None:
+        async def handle_upstream(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            try:
+                head = await reader.readuntil(b"\r\n\r\n")
+                if head.startswith(b"PING"):
+                    writer.write(b"PONG\n")
+                else:
+                    body = b"UPSTREAM_OK"
+                    writer.write(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: "
+                        + str(len(body)).encode("ascii")
+                        + b"\r\nConnection: close\r\n\r\n"
+                        + body
+                    )
+                await writer.drain()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        upstream = await asyncio.start_server(handle_upstream, "127.0.0.1", 0)
+        up_port = int(upstream.sockets[0].getsockname()[1])
+        try:
+            async with SandboxAllowlistProxy(allowed_domains=("127.0.0.1",), allow_private_ips=True) as proxy:
+                if sys.platform != "win32" and hasattr(socket, "AF_UNIX"):
+                    assert proxy.uds_path
+                    uds_path = Path(proxy.uds_path)
+                    assert uds_path.exists()
+                    assert (uds_path.parent.stat().st_mode & 0o777) == 0o700
+                    assert (uds_path.stat().st_mode & 0o777) == 0o600
+                    proc = await asyncio.create_subprocess_exec(
+                        sys.executable,
+                        "-c",
+                        _BWRAP_UDS_BRIDGE_SCRIPT,
+                        str(uds_path),
+                        sys.executable,
+                        "-c",
+                        child_code,
+                        str(up_port),
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                    )
+                    stdout, stderr = await proc.communicate()
+                    uds_dir = uds_path.parent
+                else:
+                    # Windows Python lacks asyncio.start_unix_server; verify the exact
+                    # bridge script end-to-end by redirecting AF_UNIX to proxy's TCP port.
+                    assert proxy.uds_path == ""
+                    adapter = (
+                        "import socket, sys\n"
+                        "target_port = int(sys.argv[1])\n"
+                        "bridge_src = sys.argv[2]\n"
+                        "uds_token = sys.argv[3]\n"
+                        "child_args = sys.argv[4:]\n"
+                        "real_sock = socket.socket\n"
+                        "_AF_UNIX = 10001\n"
+                        "class _LoopbackUnixSock(real_sock):\n"
+                        "    def __init__(self, family=-1, type=-1, proto=-1, fileno=None):\n"
+                        "        if family == _AF_UNIX:\n"
+                        "            super().__init__(socket.AF_INET, type, proto, fileno)\n"
+                        "        else:\n"
+                        "            super().__init__(family, type, proto, fileno)\n"
+                        "    def connect(self, addr):\n"
+                        "        if addr == uds_token:\n"
+                        "            return super().connect(('127.0.0.1', target_port))\n"
+                        "        return super().connect(addr)\n"
+                        "socket.AF_UNIX = _AF_UNIX\n"
+                        "socket.socket = _LoopbackUnixSock\n"
+                        "sys.argv = ['<bridge>', uds_token, *child_args]\n"
+                        "exec(compile(bridge_src, '<bwrap-uds-bridge>', 'exec'), {'__name__': '__main__'})\n"
+                    )
+                    proc = await asyncio.create_subprocess_exec(
+                        sys.executable,
+                        "-c",
+                        adapter,
+                        str(proxy.port),
+                        _BWRAP_UDS_BRIDGE_SCRIPT,
+                        "/tmp/fake/proxy.sock",
+                        sys.executable,
+                        "-c",
+                        child_code,
+                        str(up_port),
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                    )
+                    stdout, stderr = await proc.communicate()
+                    uds_dir = None
+
+                assert proc.returncode == 7, stderr.decode("utf-8", errors="replace")
+                result = json.loads(stdout.decode("utf-8"))
+                assert result == {"http_ok": True, "http_deny": True, "connect_ok": True}
+                assert "blocked.invalid" in proxy.denied_requests
+
+            if uds_dir is not None:
+                assert not uds_dir.exists()
+                assert proxy.uds_path == ""
+        finally:
+            upstream.close()
+            await upstream.wait_closed()
+
+    asyncio.run(run())
+
+
+def test_mxc_detection_policy_argv_wrap_and_auto_mode(tmp_path: Path) -> None:
+    assert "mxc" in SANDBOX_BACKEND_CHOICES
+    assert "mxc" in CONFIG_SANDBOX_BACKEND_CHOICES
+    assert CONFIG_SPECS["sandbox_backend"].coerce("MXC") == "mxc"
+
+    ws = _make_workspace(tmp_path)
+    auto_policy = SandboxPolicy(workspace_root=ws, allow_network=False)
+
+    # Auto on win32 prefers mxc (HARD) when present, falls back to windows_job (SOFT) -> NONE
+    mxc_auto = detect_sandbox_status(
+        auto_policy,
+        platform="win32",
+        which=lambda n: r"C:\Windows\System32\mxc.exe" if n == "mxc" else None,
+        job_available=True,
+    )
+    assert mxc_auto.tier == IsolationTier.HARD
+    assert mxc_auto.backend == SandboxBackend.MXC
+    assert mxc_auto.network_isolated is True
+
+    win_fallback_auto = detect_sandbox_status(
+        auto_policy,
+        platform="win32",
+        which=lambda _n: None,
+        job_available=True,
+    )
+    assert win_fallback_auto.tier == IsolationTier.SOFT
+    assert win_fallback_auto.backend == SandboxBackend.WINDOWS_JOB
+    assert win_fallback_auto.network_isolated is False
+
+    # Explicit mxc preference on win32 succeeds when available, falls back when absent
+    mxc_pref = SandboxPolicy(
+        workspace_root=ws,
+        backend_preference="mxc",
+        allow_network=False,
+        allowed_domains=("pypi.org",),
+        proxy_url="http://127.0.0.1:41234",
+        memory_limit_bytes=256 * 1024 * 1024,
+        max_processes=32,
+    )
+    mxc_explicit = detect_sandbox_status(
+        mxc_pref,
+        platform="win32",
+        which=lambda n: "mxc.exe" if n == "mxc" else None,
+        job_available=True,
+    )
+    assert mxc_explicit.tier == IsolationTier.HARD
+    assert mxc_explicit.backend == SandboxBackend.MXC
+    assert mxc_explicit.network_isolated is True
+
+    mxc_missing = detect_sandbox_status(
+        mxc_pref,
+        platform="win32",
+        which=lambda _n: None,
+        job_available=True,
+    )
+    assert mxc_missing.tier == IsolationTier.SOFT
+    assert mxc_missing.backend == SandboxBackend.WINDOWS_JOB
+    assert "unavailable" in mxc_missing.reason
+
+    mxc_linux = detect_sandbox_status(
+        mxc_pref,
+        platform="linux",
+        which=lambda n: "/usr/bin/mxc" if n == "mxc" else None,
+        job_available=False,
+    )
+    assert mxc_linux.tier == IsolationTier.NONE
+    assert mxc_linux.backend == SandboxBackend.NONE
+
+    # build_mxc_policy produces declarative, JSON-serializable structure
+    doc_proxy = build_mxc_policy(mxc_pref)
+    assert json.loads(json.dumps(doc_proxy)) == doc_proxy
+    assert doc_proxy["workspace"] == str(ws)
+    assert doc_proxy["network"] == {
+        "mode": "proxy",
+        "proxy_url": "http://127.0.0.1:41234",
+        "allowed_domains": ["pypi.org"],
+    }
+    assert doc_proxy["limits"] == {"memory_limit_bytes": 256 * 1024 * 1024, "max_processes": 32}
+    mounts = doc_proxy["mounts"]
+    assert isinstance(mounts, list)
+    assert {"path": str(ws), "access": "rw"} in mounts
+    for name in (".git", ".penna", ".env", ".env.local"):
+        assert {"path": str(ws / name), "access": "ro"} in mounts
+
+    assert build_mxc_policy(SandboxPolicy(workspace_root=ws, allow_network=False))["network"] == {"mode": "none"}
+    assert build_mxc_policy(SandboxPolicy(workspace_root=ws, allow_network=True))["network"] == {"mode": "allow"}
+    assert build_mxc_policy(SandboxPolicy(workspace_root=ws, memory_limit_bytes=0, max_processes=-1))["limits"] == {}
+
+    # build_mxc_argv & wrap_argv
+    policy_path = tmp_path / "mxc-policy.json"
+    argv = build_mxc_argv(mxc_pref, ["pytest", "-q"], policy_path=policy_path)
+    assert argv == ["mxc", "run", "--policy", str(policy_path), "--workdir", str(ws), "--", "pytest", "-q"]
+    assert wrap_argv(mxc_pref, ["pytest", "-q"], status=mxc_explicit, policy_path=policy_path) == argv
+    with pytest.raises(ValueError, match="policy_path"):
+        wrap_argv(mxc_pref, ["pytest", "-q"], status=mxc_explicit)
+
+    # PermissionEngine auto-mode recognizes MXC as hard sandbox
+    bash_tool = default_tools().get("Bash")
+    clf = _RecordingClassifier("deny", "should not run under mxc")
+    engine = PermissionEngine(classifier=clf, sandbox_status=mxc_explicit)
+    assert engine.is_hard_sandbox() is True
+    scope = CheckScope("auto", ws)
+    d_fast = asyncio.run(engine.decide_async(scope, bash_tool, {"command": "pytest tests/"}))
+    assert d_fast.verdict == "allow"
+    assert d_fast.source == "sandbox"
+    assert clf.calls == []
+    d_env = asyncio.run(engine.decide_async(scope, bash_tool, {"command": "cat .env"}))
+    assert d_env.verdict == "ask"
+    d_unsandboxed = asyncio.run(
+        engine.decide_async(scope, bash_tool, {"command": "pytest tests/", "unsandboxed": True})
+    )
+    assert d_unsandboxed.verdict == "ask"
+    assert d_unsandboxed.source == "guard"
+
+
+def test_mxc_spawn_writes_and_cleans_up_temp_policy_file(tmp_path: Path) -> None:
+    ws = _make_workspace(tmp_path)
+    policy = SandboxPolicy(workspace_root=ws, backend_preference="mxc", max_processes=12)
+    mxc_status = SandboxStatus(IsolationTier.HARD, SandboxBackend.MXC, "mxc", True)
+    seen_policies: list[tuple[Path, dict[str, object]]] = []
+
+    class _FakeProc:
+        returncode = 0
+        pid = 999
+
+    class _FakeTree:
+        def __init__(self) -> None:
+            self.proc = _FakeProc()
+
+        async def terminate(self, grace: float = 2.0) -> None:
+            pass
+
+        def kill(self) -> None:
+            pass
+
+    async def fake_spawn_tree(*args: str, **kwargs: object) -> tuple[_FakeProc, _FakeTree]:
+        pol_idx = args.index("--policy") + 1
+        pol_path = Path(args[pol_idx])
+        assert pol_path.is_file()
+        data = json.loads(pol_path.read_text(encoding="utf-8"))
+        seen_policies.append((pol_path, data))
+        return _FakeProc(), _FakeTree()
+
+    async def fail_spawn_tree(*args: str, **kwargs: object) -> tuple[_FakeProc, _FakeTree]:
+        pol_idx = args.index("--policy") + 1
+        pol_path = Path(args[pol_idx])
+        seen_policies.append((pol_path, {}))
+        raise OSError("mxc failed to start")
+
+    async def run() -> None:
+        with mock.patch("penna.sandbox.sandbox.detect_sandbox_status", return_value=mxc_status):
+            with mock.patch("penna.sandbox.sandbox.spawn_tree", side_effect=fake_spawn_tree):
+                _p1, tree1 = await spawn_sandboxed_shell("echo hi", ws, env={}, policy=policy)
+                path1, data1 = seen_policies[-1]
+                assert data1["workspace"] == str(ws)
+                assert data1["limits"] == {"max_processes": 12}
+                await tree1.terminate()
+                assert not path1.exists()
+
+                _p2, tree2 = await spawn_sandboxed_argv("mcp-server", "--stdio", cwd=ws, env={}, policy=policy)
+                path2, _data2 = seen_policies[-1]
+                tree2.kill()
+                assert not path2.exists()
+
+            with mock.patch("penna.sandbox.sandbox.spawn_tree", side_effect=fail_spawn_tree):
+                with pytest.raises(OSError, match="mxc failed to start"):
+                    await spawn_sandboxed_shell("echo fail", ws, env={}, policy=policy)
+                path3, _ = seen_policies[-1]
+                assert not path3.exists()
 
     asyncio.run(run())

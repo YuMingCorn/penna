@@ -71,7 +71,7 @@ def _killed_run(tmp_path: Path) -> tuple[Path, str]:
 async def test_a_hard_killed_run_reloads_with_an_honest_recovery_report(tmp_path):
     work, session_id = _killed_run(tmp_path)
     assert (work / "made.txt").exists()
-    path = sessions_dir(work) / f"{session_id}.jsonl"
+    path = sessions_dir(work) / session_id / "session.jsonl"
     data = path.read_bytes()   # 弄壞現有的最後一行：只留前半段、沒有換行，和寫到一半就被殺一樣
     last = data.rstrip(b"\n").rfind(b"\n") + 1
     path.write_bytes(data[:last + (len(data) - last) // 2])

@@ -16,7 +16,11 @@ GLOSSARY = ROOT / "GLOSSARY.md"
 ADR_DIR = ROOT / "docs" / "adr"
 TUI_SPEC = ROOT / "docs" / "tui-interaction-spec.md"
 
-_ADR_FILES = tuple(sorted(ADR_DIR.glob("*.md"))) if ADR_DIR.is_dir() else ()
+_ADR_FILES = (
+    tuple(sorted(p for p in ADR_DIR.glob("*.md") if not p.name.startswith("README")))
+    if ADR_DIR.is_dir()
+    else ()
+)
 _SKIP_NO_ADRS = pytest.mark.skipif(
     not _ADR_FILES,
     reason="docs/adr/ is gitignored and absent in tracked-only checkouts",

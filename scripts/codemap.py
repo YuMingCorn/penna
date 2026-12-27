@@ -16,6 +16,7 @@ import ast
 import re
 import sys
 from collections import defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -39,6 +40,14 @@ MAX_LISTED_METHODS = 6
 MAX_LISTED_CONTRACTS = 8
 GLOSSARY_TERM_RE = re.compile(r"^\*\*([^*]+)\*\*:\s*$", re.MULTILINE)
 SENTENCE_END_RE = re.compile(r"(?<=[.!?])\s|(?<=[。！？])")
+TS_VALUE_EXPORT_RE = re.compile(
+    r"^\s*export\s+(?:default\s+)?(?:async\s+)?(?:function|const|let|var|class)\s+([A-Za-z_][A-Za-z0-9_]*)\b",
+    re.MULTILINE,
+)
+TS_TYPE_EXPORT_RE = re.compile(
+    r"^\s*export\s+(?:interface|type)\s+([A-Za-z_][A-Za-z0-9_]*)\b",
+    re.MULTILINE,
+)
 
 SUBPKG_ROLES: dict[str, str] = {
     "config": "Constants, defaults, layered setting specs, permission modes, env boundary",
@@ -134,6 +143,7 @@ BUSINESS_CAPABILITY_INDEX: tuple[Capability, ...] = (
         "Typed Event -> Rich inline cards, diff previews, themes, spinner, task list, responsive status line, stream-json/json output",
         (
             "cli/render/renderer.py",
+            "cli/render/markdown_stream.py",
             "cli/render/cards.py",
             "cli/render/tools.py",
             "cli/render/status.py",
@@ -176,8 +186,8 @@ BUSINESS_CAPABILITY_INDEX: tuple[Capability, ...] = (
     ),
     Capability(
         "ACP JSON-RPC 2.0 & Offline Trace CLI",
-        "Standard Agent Client Protocol stdio server and offline inspect/cache/diff/replay/export CLI",
-        ("cli/acp.py", "cli/trace_cli.py"),
+        "Standard Agent Client Protocol stdio server, offline inspect/cache/diff/replay/export CLI, and explicit session GC CLI",
+        ("cli/acp.py", "cli/trace_cli.py", "cli/gc_cli.py"),
         ("Execution Trace",),
     ),
     Capability(
@@ -191,7 +201,10 @@ BUSINESS_CAPABILITY_INDEX: tuple[Capability, ...] = (
             "web/hub.py",
             "web/approvals.py",
             "web/projects.py",
+            "web/projection.py",
+            "web/turns.py",
             "web/manager.py",
+            "web/slash.py",
             "web/routes_core.py",
             "web/routes_files.py",
             "web/routes_manage.py",
@@ -232,6 +245,9 @@ BUSINESS_CAPABILITY_INDEX: tuple[Capability, ...] = (
         "Append-only JSONL WAL + crash recovery, frozen KV-cache system prompt, layered settings.json & baseline sync",
         (
             "context/session.py",
+            "context/session_layout.py",
+            "context/session_controller.py",
+            "context/session_gc.py",
             "context/prompt.py",
             "context/config.py",
             "context/settings.py",
@@ -248,6 +264,7 @@ BUSINESS_CAPABILITY_INDEX: tuple[Capability, ...] = (
             "runtime/core/compaction.py",
             "context/compact.py",
             "context/compact_clearing.py",
+            "context/compact_incremental.py",
             "context/rehydration.py",
             "context/precompute.py",
             "context/recap.py",
@@ -355,6 +372,7 @@ BUSINESS_CAPABILITY_INDEX: tuple[Capability, ...] = (
             "tools/notebook.py",
             "tools/plan_mode.py",
             "tools/symbols.py",
+            "tools/lsp.py",
             "tools/archive.py",
             "tools/browser.py",
             "tools/ask_user.py",
@@ -408,6 +426,7 @@ BUSINESS_CAPABILITY_INDEX: tuple[Capability, ...] = (
             "utils/file_lock.py",
             "utils/redact.py",
             "utils/path_safety.py",
+            "utils/project_paths.py",
             "utils/temp_files.py",
             "utils/shell.py",
             "utils/async_ops.py",
@@ -483,6 +502,14 @@ class ModuleSummary:
     @property
     def protocols(self) -> tuple[str, ...]:
         return tuple(c.name for c in self.classes if c.kind == "Protocol")
+
+
+@dataclass(frozen=True)
+class WebModuleSummary:
+    rel_posix: str
+    line_count: int
+    value_exports: tuple[str, ...]
+    type_exports: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -800,12 +827,50 @@ def _render_module_index_line(ms: ModuleSummary) -> str:
     return line
 
 
+def _scan_web_frontend(root: Path) -> list[WebModuleSummary]:
+    web_src = root / "web" / "src"
+    if not web_src.is_dir():
+        return []
+    summaries: list[WebModuleSummary] = []
+    for path in sorted(web_src.rglob("*"), key=lambda p: p.relative_to(web_src).as_posix()):
+        if not path.is_file() or path.suffix not in (".ts", ".tsx", ".css"):
+            continue
+        rel_posix = path.relative_to(web_src).as_posix()
+        if "__tests__" in Path(rel_posix).parts or rel_posix.endswith((".test.ts", ".test.tsx")):
+            continue
+        source = path.read_text(encoding="utf-8")
+        line_count = len(source.splitlines())
+        if path.suffix == ".css":
+            summaries.append(WebModuleSummary(rel_posix=rel_posix, line_count=line_count, value_exports=(), type_exports=()))
+            continue
+        seen_vals: list[str] = []
+        for m in TS_VALUE_EXPORT_RE.finditer(source):
+            name = m.group(1)
+            if name not in seen_vals:
+                seen_vals.append(name)
+        seen_types: list[str] = []
+        for m in TS_TYPE_EXPORT_RE.finditer(source):
+            name = m.group(1)
+            if name not in seen_types:
+                seen_types.append(name)
+        summaries.append(
+            WebModuleSummary(
+                rel_posix=rel_posix,
+                line_count=line_count,
+                value_exports=tuple(seen_vals),
+                type_exports=tuple(seen_types),
+            )
+        )
+    return summaries
+
+
 def _render_main_map(
     modules: list[ParsedModule],
     metrics: ScanMetrics,
     by_subpkg: dict[str, list[ModuleSummary]],
     capabilities: list[Capability],
     entry_rows: list[tuple[str, str, str]],
+    web_modules: Sequence[WebModuleSummary] = (),
 ) -> str:
     total_lines = sum(len(m.source.splitlines()) for m in modules)
     present_subpkgs = [sp for sp in ALL_SUBPKGS if by_subpkg.get(sp)]
@@ -873,6 +938,29 @@ def _render_main_map(
         out.append(f"### {title} — [detail]({detail_dir}/{name}.md)")
         out.append("")
         out.extend(_render_module_index_line(ms) for ms in sp_mods)
+        out.append("")
+    if web_modules:
+        total_web_lines = sum(w.line_count for w in web_modules)
+        out.extend(
+            [
+                "## 5. Web Surface Frontend (`web/src/`)",
+                "",
+                f"Static inventory of production frontend sources ({len(web_modules)} files, {total_web_lines:,} lines; tests in `web/src/__tests__/`).",
+                "",
+            ]
+        )
+        for wm in web_modules:
+            line = f"- `web/src/{wm.rel_posix}` ({wm.line_count}L)"
+            parts: list[str] = []
+            if wm.value_exports:
+                parts.append(f"exports {_capped(wm.value_exports, MAX_LISTED_CONTRACTS)}")
+            if wm.type_exports and not wm.value_exports:
+                parts.append(f"types {_capped(wm.type_exports, MAX_LISTED_CONTRACTS)}")
+            elif wm.type_exports:
+                parts.append(f"types {_capped(wm.type_exports, 4)}")
+            if parts:
+                line += " — " + "; ".join(parts)
+            out.append(line)
         out.append("")
     return "\n".join(out).rstrip() + "\n"
 
@@ -953,8 +1041,9 @@ def build_codemap(
             imported_by[dst].add(src_mod)
     tested_by = _test_importers(root, set(modules_by_name))
 
+    web_modules = _scan_web_frontend(root)
     files: dict[Path, str] = {
-        MAP_REL: _render_main_map(modules, metrics, by_subpkg, capabilities, entry_rows),
+        MAP_REL: _render_main_map(modules, metrics, by_subpkg, capabilities, entry_rows, web_modules=web_modules),
     }
     for sp in ("<root>", *ALL_SUBPKGS):
         sp_mods = by_subpkg.get(sp, [])

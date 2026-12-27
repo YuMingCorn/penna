@@ -59,6 +59,35 @@ jobs:
       - name: Protocol hardening, failover invariants and mid-stream retry
         run: uv run --python 3.13 pytest -q tests/test_props_forge_v2.py tests/test_props_model_engine.py tests/test_props_model.py tests/test_prove_stream.py tests/test_runtime_protocol_and_trace_hardening.py
 
+  web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install web dependencies
+        run: npm --prefix web ci
+
+      - name: Typecheck web frontend
+        run: npm --prefix web run typecheck
+
+      - name: Run web frontend tests
+        run: npm --prefix web test
+
+      - name: Build web static bundle
+        run: npm --prefix web run build
+
+      - name: Verify committed static bundle is fresh
+        run: git diff --exit-code src/penna/web/static
+
   unit-and-package:
     strategy:
       fail-fast: false
@@ -120,7 +149,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
         python-version: ["3.11", "3.13"]
-        shard: [1, 2, 3]
+        shard: [1, 2]
 
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
@@ -138,7 +167,7 @@ jobs:
       - name: Sync workspace dependencies
         run: uv sync --python ${{ matrix.python-version }} --extra test
 
-      - name: Run E2E test shard ${{ matrix.shard }}/3
+      - name: Run E2E test shard ${{ matrix.shard }}/2
         shell: bash
         run: |
           uv run --python ${{ matrix.python-version }} python -c '
@@ -156,7 +185,7 @@ jobs:
           selected = bins[shard - 1]
           print(f"E2E shard {shard}/{total} ({len(selected)} files): {selected}", flush=True)
           raise SystemExit(pytest.main([*selected, "-n", "auto", "-m", "not live_llm", "-q"]))
-          ' ${{ matrix.shard }} 3
+          ' ${{ matrix.shard }} 2
 
   macos-smoke:
     runs-on: macos-latest

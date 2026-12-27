@@ -97,6 +97,8 @@ def test_tool_scaling_mock_mcp_server_stdio_100_tools(tmp_path: Path) -> None:
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     assert proc.stdin is not None and proc.stdout is not None
 

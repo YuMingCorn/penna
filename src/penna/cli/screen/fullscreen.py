@@ -35,7 +35,7 @@ from prompt_toolkit.layout.dimension import Dimension
 from prompt_toolkit.output.color_depth import ColorDepth
 from prompt_toolkit.widgets import SearchToolbar, TextArea
 
-import penna.cli.keymap as _keymap
+import penna.cli.keymap as keymap
 from penna.cli.keymap import (
     ESC_TIMEOUT_S,
     KITTY_KEYS_OFF,
@@ -1308,10 +1308,6 @@ class FullScreen:
         self._status_cache = (cache_at, self._writes, reserved_cells, frags)
         return frags
 
-    @property
-    def select_mode(self) -> bool:
-        return not self._mouse_enabled
-
     def toggle_select_mode(self) -> bool:
         """F2：切換終端機原生選取模式（關閉/重新開啟滑鼠擷取）。回傳目前是否處於選取模式。"""
         self._mouse_enabled = not self._mouse_enabled
@@ -1680,7 +1676,7 @@ class FullScreen:
         saved = sys.stdout, sys.stderr
         self._saved_streams = saved
         sys.stdout = sys.stderr = self.sink
-        self._prev_key_hook = _keymap._unhandled_hook
+        self._prev_key_hook = keymap._unhandled_hook
         set_unhandled_key_hook(self._on_unhandled_key)
 
         def pre_run() -> None:

@@ -16,7 +16,7 @@ import os
 import re
 import struct
 import zlib
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -50,6 +50,7 @@ _JPEG_STANDALONE = frozenset({0x01, *range(0xD0, 0xD8)})
 _MAX_DIB_DIMENSION = 16_384
 _MAX_DIB_PIXELS = 64_000_000
 _ATTACHMENT_ID_RE = re.compile(r"^[a-f0-9]{12,64}$")
+ATTACHMENT_REF_TYPE = "attachment_ref"
 _DATA_URL_IMAGE_RE = re.compile(
     r"^data:(image/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$",
     re.DOTALL,
@@ -439,10 +440,10 @@ def load_image_file(
     """Load and validate an image file from disk, returning None if invalid or oversize."""
     limit = max_image_bytes() if max_bytes is None else max_bytes
     try:
-        data = path.read_bytes()
+        data = b"" if path.stat().st_size > limit else path.read_bytes()
     except OSError:
         return None
-    if len(data) > limit:
+    if not data or len(data) > limit:
         return None
     resolved_media = media_type or sniff_image_type(data[:SNIFF_BYTES])
     if resolved_media is None:
@@ -906,8 +907,19 @@ def extract_text_from_content(content: object) -> str:
     return ""
 
 
-def build_user_content(prompt: str, attachments: Sequence[UserAttachment]) -> str | list[dict[str, object]]:
-    """Build a user message content payload combining prompt text and any attachments."""
+def build_user_content(
+    prompt: str,
+    attachments: Sequence[UserAttachment],
+    *,
+    session_id: str = "",
+    attachments_dir: Path | None = None,
+) -> str | list[dict[str, object]]:
+    """Build a user message content payload combining prompt text and any attachments.
+
+    When both ``session_id`` and ``attachments_dir`` are provided, images are stored
+    deduplicated in ``attachments_dir`` and emitted as Claim-Check ``attachment_ref`` blocks
+    preserving each image's original filename.
+    """
     if not attachments:
         return prompt
     text_parts: list[str] = []
@@ -921,7 +933,13 @@ def build_user_content(prompt: str, attachments: Sequence[UserAttachment]) -> st
             text_parts.append(att.summary())
             images.append(att)
     blocks: list[dict[str, object]] = [{"type": "text", "text": "\n\n".join(text_parts)}]
+    externalize = bool(session_id) and attachments_dir is not None
     for img in images:
+        if externalize and attachments_dir is not None:
+            ref = store_image_attachment(img, session_id=session_id, attachments_dir=attachments_dir)
+            if ref is not None:
+                blocks.append(ref.to_block())
+                continue
         blocks.append({"type": "image_url", "image_url": {"url": img.data_url()}})
     return blocks
 
@@ -1060,11 +1078,118 @@ class StoredAttachment:
         )
 
 
-class SessionAttachmentStore:
-    """Atomic, private-permission attachment store scoped per session under penna_home()."""
+@dataclass(frozen=True, slots=True)
+class AttachmentRef:
+    """Lightweight Claim-Check reference persisted in the Session WAL instead of inline base64."""
 
-    def __init__(self, base_dir: Path | None = None) -> None:
+    att_id: str
+    media_type: str
+    filename: str
+    size_bytes: int
+    key: str
+    width: int | None = None
+    height: int | None = None
+
+    def to_block(self) -> dict[str, object]:
+        """Serialize as a WAL content block carrying metadata only (zero base64 payload)."""
+        block: dict[str, object] = {
+            "type": ATTACHMENT_REF_TYPE,
+            "att_id": self.att_id,
+            "media_type": self.media_type,
+            "filename": self.filename,
+            "size_bytes": self.size_bytes,
+            "key": self.key,
+        }
+        if self.width is not None:
+            block["width"] = self.width
+        if self.height is not None:
+            block["height"] = self.height
+        return block
+
+    @classmethod
+    def from_block(cls, raw: object) -> AttachmentRef | None:
+        """Validate and parse an attachment_ref content block, returning None if malformed."""
+        if not isinstance(raw, Mapping) or raw.get("type") != ATTACHMENT_REF_TYPE:
+            return None
+        att_id = raw.get("att_id")
+        media_type = raw.get("media_type")
+        filename = raw.get("filename")
+        size_bytes = raw.get("size_bytes")
+        key = raw.get("key")
+        if not isinstance(att_id, str) or not _ATTACHMENT_ID_RE.fullmatch(att_id):
+            return None
+        if not isinstance(media_type, str) or not media_type.strip():
+            return None
+        if not isinstance(filename, str):
+            return None
+        if not isinstance(size_bytes, int) or isinstance(size_bytes, bool) or size_bytes < 0:
+            return None
+        if not isinstance(key, str) or not _is_safe_attachment_key(key):
+            return None
+        raw_w = raw.get("width")
+        raw_h = raw.get("height")
+        width = raw_w if isinstance(raw_w, int) and not isinstance(raw_w, bool) and raw_w > 0 else None
+        height = raw_h if isinstance(raw_h, int) and not isinstance(raw_h, bool) and raw_h > 0 else None
+        return cls(
+            att_id=att_id,
+            media_type=media_type,
+            filename=filename,
+            size_bytes=size_bytes,
+            key=key,
+            width=width,
+            height=height,
+        )
+
+    def missing_notice(self) -> str:
+        """Return an explicit text notice when the referenced blob is missing or unreadable."""
+        label = self.filename or self.att_id
+        return (
+            f"[Missing attachment: {label} ({self.media_type}, {self.size_bytes} bytes, "
+            f"id={self.att_id}) — attachment file is missing or unreadable on disk]"
+        )
+
+    def archive_marker(self) -> str:
+        """Return a compact metadata marker for ReadSessionArchive retrieval."""
+        label = self.filename or self.att_id
+        return f"[attachment: {label} ({self.media_type}, {self.size_bytes} bytes, id={self.att_id})]"
+
+
+def _is_safe_attachment_key(key: str) -> bool:
+    return bool(
+        key
+        and key == key.strip()
+        and not key.startswith(".")
+        and "/" not in key
+        and "\\" not in key
+        and ".." not in key
+        and "\x00" not in key
+        and ":" not in key
+    )
+
+
+def _ref_from_stored(record: StoredAttachment) -> AttachmentRef:
+    return AttachmentRef(
+        att_id=record.id,
+        media_type=record.media_type,
+        filename=record.name,
+        size_bytes=record.byte_size,
+        key=f"{record.id}.bin",
+        width=record.width,
+        height=record.height,
+    )
+
+
+class SessionAttachmentStore:
+    """Atomic, private-permission attachment store scoped per session or bundle directory."""
+
+    def __init__(self, base_dir: Path | None = None, *, direct_dir: Path | None = None) -> None:
         self._base_dir = base_dir
+        self._direct_dir = direct_dir
+
+    @classmethod
+    def for_directory(cls, attachments_dir: Path) -> SessionAttachmentStore:
+        """Return a store writing directly into a bundle's attachments/ directory."""
+        return cls(direct_dir=attachments_dir)
 
     def _root_dir(self, base_dir: Path | None = None) -> Path:
         root = base_dir if base_dir is not None else self._base_dir
@@ -1072,6 +1197,8 @@ class SessionAttachmentStore:
 
     def _session_dir(self, session_id: str, *, base_dir: Path | None = None) -> Path:
         safe_sid = _validate_session_id(session_id)
+        if base_dir is None and self._direct_dir is not None:
+            return self._direct_dir.resolve()
         root = self._root_dir(base_dir).resolve()
         folder = (root / safe_sid).resolve()
         if not folder.is_relative_to(root) or folder == root:
@@ -1082,6 +1209,20 @@ class SessionAttachmentStore:
         safe_id = _validate_attachment_id(attachment_id)
         folder = self._session_dir(session_id, base_dir=base_dir)
         return folder / f"{safe_id}.bin", folder / f"{safe_id}.json"
+
+    def has_blob(
+        self,
+        session_id: str,
+        attachment_id: str,
+        *,
+        base_dir: Path | None = None,
+    ) -> bool:
+        """Return True if the attachment blob file exists on disk."""
+        try:
+            bin_path, _meta_path = self._paths(session_id, attachment_id, base_dir=base_dir)
+            return bin_path.is_file()
+        except AttachmentError:
+            return False
 
     def save_bytes(
         self,
@@ -1095,12 +1236,17 @@ class SessionAttachmentStore:
         attachment_id: str = "",
         base_dir: Path | None = None,
     ) -> StoredAttachment:
-        """Validate raw bytes, persist `<id>.bin` and `<id>.json`, and return StoredAttachment."""
+        """Validate raw bytes, deduplicate by SHA-256 prefix, persist `<id>.bin` and `<id>.json`."""
         safe_sid = _validate_session_id(session_id)
         att_id = _validate_attachment_id(attachment_id) if attachment_id else hashlib.sha256(data).hexdigest()[:16]
         folder = self._session_dir(safe_sid, base_dir=base_dir)
         bin_path = folder / f"{att_id}.bin"
         meta_path = folder / f"{att_id}.json"
+        if bin_path.is_file() and meta_path.is_file():
+            try:
+                return self.load_meta(safe_sid, att_id, base_dir=base_dir)
+            except AttachmentError:
+                pass
         validated = load_attachment_bytes(
             data,
             name=name,
@@ -1230,7 +1376,171 @@ class SessionAttachmentStore:
             return None
 
 
+def store_image_attachment(
+    image: ImageAttachment,
+    *,
+    session_id: str,
+    attachments_dir: Path,
+) -> AttachmentRef | None:
+    """Persist an ImageAttachment into attachments_dir (dedup by SHA-256) and return its AttachmentRef."""
+    try:
+        raw = base64.b64decode("".join(image.data_b64.split()), validate=True)
+    except (binascii.Error, ValueError):
+        return None
+    if not raw:
+        return None
+    store = SessionAttachmentStore.for_directory(attachments_dir)
+    name = image.display_name()
+    ext = _MEDIA_EXT_FALLBACK.get(image.media_type.lower(), ".bin")
+    display_name = name if Path(name).suffix else f"{name}{ext}"
+    try:
+        stored = store.save_bytes(
+            session_id,
+            raw,
+            name=display_name,
+            media_type=image.media_type,
+        )
+    except AttachmentError:
+        return None
+    return _ref_from_stored(stored)
+
+
+def _has_data_image_url(blocks: Sequence[object]) -> bool:
+    for item in blocks:
+        if not isinstance(item, dict) or item.get("type") != "image_url":
+            continue
+        img_obj = item.get("image_url")
+        raw_url = img_obj.get("url") if isinstance(img_obj, dict) else None
+        if isinstance(raw_url, str) and raw_url.lstrip().startswith("data:image/"):
+            return True
+    return False
+
+
+def _has_attachment_ref(blocks: Sequence[object]) -> bool:
+    return any(isinstance(item, dict) and item.get("type") == ATTACHMENT_REF_TYPE for item in blocks)
+
+
+def externalize_content_blocks(
+    content: object,
+    *,
+    session_id: str,
+    attachments_dir: Path,
+    fallback_store: SessionAttachmentStore | None = None,
+) -> object:
+    """Replace inline base64 data:image/... blocks with SHA-256-deduplicated AttachmentRef blocks."""
+    if not isinstance(content, list) or not _has_data_image_url(content):
+        return content
+    store = SessionAttachmentStore.for_directory(attachments_dir)
+    out: list[object] = []
+    changed = False
+    for item in content:
+        if not isinstance(item, dict) or item.get("type") != "image_url":
+            out.append(item)
+            continue
+        img_obj = item.get("image_url")
+        raw_url = img_obj.get("url") if isinstance(img_obj, dict) else None
+        if not isinstance(raw_url, str) or not raw_url.lstrip().startswith("data:image/"):
+            out.append(item)
+            continue
+        stored = store.ensure_data_url_stored(session_id, raw_url, name="image")
+        if stored is None and fallback_store is not None:
+            stored = fallback_store.ensure_data_url_stored(session_id, raw_url, name="image")
+        if stored is not None:
+            out.append(_ref_from_stored(stored).to_block())
+            changed = True
+        else:
+            out.append(item)
+    return out if changed else content
+
+
+def _read_ref_bytes(
+    ref: AttachmentRef,
+    *,
+    session_id: str,
+    attachments_dir: Path | None,
+    fallback_store: SessionAttachmentStore | None,
+) -> bytes | None:
+    if attachments_dir is not None:
+        try:
+            folder = attachments_dir.resolve()
+            candidate = (folder / ref.key).resolve()
+            if candidate.is_relative_to(folder) and candidate.is_file():
+                raw = candidate.read_bytes()
+                if raw:
+                    return raw
+        except OSError:
+            pass
+    legacy_sid = session_id.split(".", 1)[0] if "." in session_id else session_id
+    if fallback_store is not None:
+        for sid in (session_id, legacy_sid) if legacy_sid != session_id else (session_id,):
+            try:
+                _meta, raw = fallback_store.load_bytes(sid, ref.att_id)
+                if raw:
+                    return raw
+            except AttachmentError:
+                continue
+    return None
+
+
+def hydrate_content_blocks(
+    content: object,
+    *,
+    session_id: str,
+    attachments_dir: Path | None = None,
+    fallback_store: SessionAttachmentStore | None = None,
+) -> object:
+    """Hydrate attachment_ref blocks into image_url data URLs, degrading missing/corrupt blobs to text."""
+    if not isinstance(content, list) or not _has_attachment_ref(content):
+        return content
+    out: list[object] = []
+    for item in content:
+        if not isinstance(item, dict) or item.get("type") != ATTACHMENT_REF_TYPE:
+            out.append(item)
+            continue
+        ref = AttachmentRef.from_block(item)
+        if ref is None:
+            out.append({"type": "text", "text": "[Missing attachment: malformed attachment reference]"})
+            continue
+        raw = _read_ref_bytes(
+            ref,
+            session_id=session_id,
+            attachments_dir=attachments_dir,
+            fallback_store=fallback_store,
+        )
+        if raw is None or (ref.media_type.startswith("image/") and not is_valid_image(raw, ref.media_type)):
+            out.append({"type": "text", "text": ref.missing_notice()})
+            continue
+        b64 = base64.b64encode(raw).decode("ascii")
+        out.append({"type": "image_url", "image_url": {"url": f"data:{ref.media_type};base64,{b64}"}})
+    return out
+
+
+def hydrate_messages(
+    messages: Sequence[Mapping[str, object]],
+    *,
+    session_id: str,
+    attachments_dir: Path | None = None,
+    fallback_store: SessionAttachmentStore | None = None,
+) -> list[dict[str, object]]:
+    """Hydrate any attachment_ref blocks in messages for model dispatch with zero copy on text-only rows."""
+    out: list[dict[str, object]] = []
+    for msg in messages:
+        content = msg.get("content")
+        if not isinstance(content, list) or not _has_attachment_ref(content):
+            out.append(msg if isinstance(msg, dict) else dict(msg))
+            continue
+        hydrated = hydrate_content_blocks(
+            content,
+            session_id=session_id,
+            attachments_dir=attachments_dir,
+            fallback_store=fallback_store,
+        )
+        out.append({**msg, "content": hydrated})
+    return out
+
+
 __all__ = [
+    "ATTACHMENT_REF_TYPE",
     "IMAGE_EXTENSIONS",
     "MAX_ATTACHMENTS_PER_MESSAGE",
     "MAX_ATTACHMENT_FILE_BYTES",
@@ -1238,6 +1548,7 @@ __all__ = [
     "SNIFF_BYTES",
     "AttachmentError",
     "AttachmentErrorCode",
+    "AttachmentRef",
     "FileAttachment",
     "FileAttachmentKind",
     "ImageAttachment",
@@ -1250,7 +1561,10 @@ __all__ = [
     "detect_dropped_paths",
     "dib_to_png",
     "extension_note",
+    "externalize_content_blocks",
     "extract_text_from_content",
+    "hydrate_content_blocks",
+    "hydrate_messages",
     "image_dimensions",
     "is_valid_image",
     "load_attachment_bytes",
@@ -1262,4 +1576,5 @@ __all__ = [
     "oversize_message",
     "sniff_image_file",
     "sniff_image_type",
+    "store_image_attachment",
 ]

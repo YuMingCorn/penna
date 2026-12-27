@@ -74,7 +74,16 @@ from penna.config.rules import parse_rule
 from penna.context.compact import content_text, estimate_text, estimate_tokens
 from penna.context.config import legacy_memory_hints
 from penna.context.recap import RECAP_TITLE, build_recap, pick_models
-from penna.context.session import Session, sessions_dir
+from penna.context.session import (
+    Session,
+    SessionControllerError,
+    SessionLayout,
+    delete_session_data,
+    inspect_controller,
+    list_session_layouts,
+    resolve_session_layout,
+    sessions_dir,
+)
 from penna.permission.engine import MODE_LABELS, mode_table
 from penna.permission.trust import TrustStore, normalize_dir, scan_workspace_risks
 from penna.runtime.core.compaction import compact_now
@@ -224,31 +233,76 @@ def _session_workspace_key(app: App) -> str | None:
     return key if isinstance(key, str) and key else None
 
 
-def _list_sessions(workdir: Path, *, workspace_key: str | None = None) -> list[Path]:
-    return sorted(
-        (p for p in sessions_dir(workdir, workspace_key=workspace_key).glob("*.jsonl") if "." not in p.stem),
-        key=lambda p: p.stat().st_mtime,
-        reverse=True,
-    )
+def _list_sessions(workdir: Path, *, workspace_key: str | None = None) -> list[SessionLayout]:
+    return list_session_layouts(sessions_dir(workdir, workspace_key=workspace_key))
 
-@command("/sessions", "", "列出這個工作目錄的對話存檔", "session", aliases=("/ls-sessions",))
+@command("/sessions", "", "列出或刪除這個工作目錄的對話存檔", "session", aliases=("/ls-sessions",))
 def cmd_sessions(app: App, args: str) -> Result | None:
     c = app.console
     ws_key = _session_workspace_key(app)
     d = sessions_dir(app.agent.scope.workdir, workspace_key=ws_key)
-    files = _list_sessions(app.agent.scope.workdir, workspace_key=ws_key)
-    if not files:
+    raw = args.strip()
+    if raw:
+        try:
+            tokens = shlex.split(raw)
+        except ValueError as exc:
+            c.print(Text(f"參數格式錯誤：{exc}", style="red"))
+            return Result(error=True)
+        if tokens[0] != "delete":
+            c.print(Text("用法：/sessions 或 /sessions delete <id> [--with-traces]", style="yellow"))
+            return Result(error=True)
+        with_traces = False
+        targets: list[str] = []
+        for tok in tokens[1:]:
+            if tok == "--with-traces":
+                with_traces = True
+            elif tok.startswith("-"):
+                c.print(Text(f"不支援的選項：{tok}。用法：/sessions delete <id> [--with-traces]", style="yellow"))
+                return Result(error=True)
+            else:
+                targets.append(tok)
+        if len(targets) != 1:
+            c.print(Text("用法：/sessions delete <id> [--with-traces]", style="yellow"))
+            return Result(error=True)
+        target_id = targets[0].removesuffix(".jsonl")
+        if target_id == app.agent.scope.session.id:
+            c.print(Text(f"無法刪除目前使用中的對話：{target_id}（請先 /new 或 /resume 切換到其他對話）", style="red"))
+            return Result(error=True)
+        layout = resolve_session_layout(d, target_id)
+        if layout is None:
+            c.print(Text(f"找不到對話存檔：{target_id}", style="red"))
+            return Result(error=True)
+        try:
+            deleted = delete_session_data(d, layout.session_id, with_traces=with_traces)
+        except SessionControllerError as exc:
+            holder = exc.holder
+            detail = holder.display_label() if holder is not None else str(exc)
+            c.print(Text(f"無法刪除對話 {layout.session_id}：正由 {detail} 控制中", style="red"), soft_wrap=True)
+            return Result(error=True)
+        except (OSError, ValueError) as exc:
+            c.print(Text(f"刪除對話 {layout.session_id} 失敗：{exc}", style="red"), soft_wrap=True)
+            return Result(error=True)
+        if not deleted:
+            c.print(Text(f"找不到對話存檔：{layout.session_id}", style="red"))
+            return Result(error=True)
+        trace_note = "（已一併刪除 traces）" if with_traces else "（traces 已保留）"
+        c.print(Text(f"已刪除對話存檔：{layout.session_id} {trace_note}", style="green"), soft_wrap=True)
+        return Result()
+    layouts = _list_sessions(app.agent.scope.workdir, workspace_key=ws_key)
+    if not layouts:
         c.print("這個工作目錄還沒有對話存檔")
         return Result()
     c.print(f"對話存檔（{d}）：")
-    for p in files[:20]:
-        mark = "← 目前" if p.stem == app.agent.scope.session.id else ""
-        when = time.strftime("%m-%d %H:%M", time.localtime(p.stat().st_mtime))
-        size = p.stat().st_size
-        c.print(f"  {p.stem:<28} {when}  {size / 1024:.0f} KB  {mark}", soft_wrap=True)
-    if len(files) > 20:
-        c.print(Text(f"  … 只列最近 20 個（共 {len(files)} 個）", style="dim"))
-    c.print(Text("輸入 /resume 可選擇並接續對話", style="dim"))
+    for layout in layouts[:20]:
+        p = layout.wal_path
+        mark = "← 目前" if layout.session_id == app.agent.scope.session.id else ""
+        st = p.stat()
+        when = time.strftime("%m-%d %H:%M", time.localtime(st.st_mtime))
+        size = st.st_size
+        c.print(f"  {layout.session_id:<28} {when}  {size / 1024:.0f} KB  {mark}", soft_wrap=True)
+    if len(layouts) > 20:
+        c.print(Text(f"  … 只列最近 20 個（共 {len(layouts)} 個）", style="dim"))
+    c.print(Text("輸入 /resume 可選擇並接續對話，或 /sessions delete <id> [--with-traces] 刪除", style="dim"))
 
 def _message_text(content: object) -> str:
     if isinstance(content, str):
@@ -368,14 +422,37 @@ def _recent_replay_messages(messages: list[dict[str, Any]], max_turns: int = 4) 
 RECAP_RESUME_HINT = "提示：輸入 /recap 可產生這段對話的完整摘要回顧。"
 
 async def _switch_session(app: App, new: Session) -> Result:
+    old = app.agent.scope.session
     for e in await app.agent.end_session("other"):      # 舊對話的 session_end 要在換掉它之前跑
         app.renderer.handle(e)
+    if old is not new:
+        release_fn = getattr(old, "release_controller", None)
+        if callable(release_fn):
+            try:
+                release_fn()
+            except OSError:
+                logger.debug("old session controller lease release failed", exc_info=True)
     app.agent.adopt_session(new)
+    if getattr(new, "persist", False) or getattr(new, "controller_read_only", False):
+        acq_fn = getattr(new, "acquire_controller", None)
+        if getattr(new, "controller_lease", None) is None and callable(acq_fn):
+            acq_fn("cli")
+    if hasattr(app.renderer, "spills_dir"):
+        new_layout = getattr(new, "layout", None)
+        raw_spills = getattr(new_layout, "spills_dir", None) if getattr(new, "persist", False) else None
+        app.renderer.spills_dir = raw_spills if isinstance(raw_spills, Path) else None
     if new.messages:
         screen = active_screen(app)
         if screen is not None and callable(getattr(screen, "clear_transcript", None)):
             screen.clear_transcript()
     app.console.print(f"目前對話：{new.id}（{len(new.messages)} 則訊息）  {new.path}", soft_wrap=True)
+    if getattr(new, "controller_read_only", False):
+        holder = getattr(new, "controller_holder", None)
+        label = holder.display_label() if holder is not None else "unknown"
+        app.console.print(
+            Text(f"[read-only: controlled by {label}] — 輸入 /takeover 取得寫入控制權", style="yellow"),
+            soft_wrap=True,
+        )
     for line in new.recovery.notices():
         app.console.print(Text(line, style="yellow"), soft_wrap=True)
     if new.messages:
@@ -400,21 +477,63 @@ async def cmd_new(app: App, args: str) -> Result:
                                                      traces_root=old.traces_root,
                                                      workspace_key=_session_workspace_key(app)))
 
-from penna.utils.async_ops import accepts_kwarg as _accepts_kwarg
+from penna.utils.async_ops import accepts_kwarg
+
+
+@command("/takeover", "", "取得目前對話的寫入控制權並重新載入最新紀錄", "session")
+def cmd_takeover(app: App, args: str) -> Result:
+    session = app.agent.scope.session
+    if not getattr(session, "persist", False) and not getattr(session, "controller_read_only", False):
+        app.console.print(Text("目前對話為暫存模式（未持久化），無需接管控制權", style="dim"))
+        return Result()
+    takeover_fn = getattr(session, "takeover_controller", None)
+    if not callable(takeover_fn):
+        app.console.print(Text("目前對話不支援接管控制權", style="yellow"))
+        return Result(error=True)
+    lease = takeover_fn("cli")
+    msg_count = len(getattr(session, "messages", ()))
+    app.console.print(
+        Text(
+            f"已取得寫入控制權：{lease.display_label()}（epoch {lease.epoch}，已載入 {msg_count} 則訊息）",
+            style="green",
+        ),
+        soft_wrap=True,
+    )
+    return Result()
 
 
 @command("/clear", "", "清空目前對話的上下文", "session")
 async def cmd_clear(app: App, args: str) -> Result | None:
     session = app.agent.scope.session
+    if getattr(session, "controller_read_only", False):
+        sess_path = getattr(session, "path", None)
+        holder = inspect_controller(sess_path) if isinstance(sess_path, Path) else getattr(session, "controller_holder", None)
+        session.controller_holder = holder
+        label = holder.display_label() if holder is not None else "unknown"
+        app.console.print(
+            Text(f"[read-only: controlled by {label}] — 輸入 /takeover 取得寫入控制權", style="yellow"),
+            soft_wrap=True,
+        )
+        return Result(error=True)
+    verify_fn = getattr(session, "verify_controller", None)
+    if getattr(session, "controller_lease", None) is not None and callable(verify_fn):
+        valid, holder = verify_fn()
+        if not valid:
+            label = holder.display_label() if holder is not None else "unknown"
+            app.console.print(
+                Text(f"[read-only: controlled by {label}] — 輸入 /takeover 取得寫入控制權", style="yellow"),
+                soft_wrap=True,
+            )
+            return Result(error=True)
     old_messages = list(getattr(session, "messages", ()))
 
-    if _accepts_kwarg(session.replace, "defer_disk"):
+    if accepts_kwarg(session.replace, "defer_disk"):
         session.replace([], defer_disk=True)
     else:
         session.replace([])
     app.agent.scope.injected_memories.clear()
     app.agent.services.memory_extractor.reset(0)
-    if _accepts_kwarg(app.agent.discard_sidecar, "defer_disk"):
+    if accepts_kwarg(app.agent.discard_sidecar, "defer_disk"):
         pending_sidecar_write = app.agent.discard_sidecar("/clear", defer_disk=True)   # 背景摘要寫的是剛清掉的那段
     else:
         pending_sidecar_write = app.agent.discard_sidecar("/clear")
@@ -490,7 +609,7 @@ async def cmd_clear(app: App, args: str) -> Result | None:
             flush_pending = getattr(session, "flush_pending_disk", None)
             if callable(flush_pending):
                 await asyncio.to_thread(flush_pending)
-            if _accepts_kwarg(app.agent.end_session, "snapshot_messages"):
+            if accepts_kwarg(app.agent.end_session, "snapshot_messages"):
                 end_events = await app.agent.end_session("clear", snapshot_messages=old_messages)
             else:
                 end_events = await app.agent.end_session("clear")
@@ -522,24 +641,28 @@ async def cmd_resume(app: App, args: str) -> Result:
         if not can_prompt(app):
             app.console.print(Text("請指定對話存檔 ID，或在互動模式直接輸入 /resume 選擇", style="red"))
             return Result()
-        files = _list_sessions(app.agent.scope.workdir, workspace_key=ws_key)[:20]
-        if not files:
+        layouts = _list_sessions(app.agent.scope.workdir, workspace_key=ws_key)[:20]
+        if not layouts:
             app.console.print("這個工作目錄還沒有對話存檔")
             return Result()
         choices = []
-        for i, p in enumerate(files, 1):
+        for i, layout in enumerate(layouts, 1):
+            p = layout.wal_path
             when = time.strftime("%m-%d %H:%M", time.localtime(p.stat().st_mtime))
             count, snippet, cleared = _session_preview(p)
             count_label = "0 則訊息（已清空）" if count == 0 and cleared else f"{count} 則訊息"
-            mark = "（目前）" if p.stem == app.agent.scope.session.id else ""
+            mark = "（目前）" if layout.session_id == app.agent.scope.session.id else ""
             parts = [when, count_label]
             if snippet:
                 parts.append(f"「{snippet}」")
             desc = " · ".join(parts) + mark
-            choices.append(Choice(str(i), p.stem, desc, value=p.stem))
+            choices.append(Choice(str(i), layout.session_id, desc, value=layout.session_id))
         target = await ask(app.input_layer.ask_choice, "選擇要接續的對話存檔：", choices)
         if not target:
             return Result()
+    if target.removesuffix(".jsonl") == app.agent.scope.session.id:
+        app.console.print(Text(f"已經在對話 {app.agent.scope.session.id} 中", style="dim"))
+        return Result()
     try:
         s = Session.load(app.agent.scope.workdir, target, app.agent.scope.session.traces_root,
                          workspace_key=ws_key)
@@ -1048,7 +1171,7 @@ def _plan_path(app: App) -> Path:
         remote_uri=remote.canonical_uri if remote is not None else "",
     )
 
-@command("/plan", "[需求]", "切到 plan 模式並請模型提出計畫（唯讀，存檔至 .penna/plans/）", "plan")
+@command("/plan", "[需求]", "切到 plan 模式並請模型提出計畫（唯讀，存檔至 ~/.penna/projects/.../plans/）", "plan")
 def cmd_plan(app: App, args: str) -> Result:
     set_mode(app, "plan", "/plan")
     plan_file = _plan_path(app)

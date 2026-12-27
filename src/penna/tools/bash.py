@@ -491,19 +491,6 @@ class JobManager:
             attached=bool(job.monitor.attached) if job.monitor is not None else False,
         )
 
-    def list_jobs(self, *, include_finished: bool = True, tail_lines: int = 20) -> list[JobSnapshot]:
-        """Return snapshots of running (and optionally recently finished) jobs for TUI inspection."""
-        ordered = sorted(
-            (j for j in self.jobs.values() if include_finished or not j.done),
-            key=lambda j: (j.done, -j.started_at if j.done else j.started_at),
-        )
-        out: list[JobSnapshot] = []
-        for job in ordered:
-            snap = self.job_snapshot(job.id, tail_lines=tail_lines)
-            if snap is not None:
-                out.append(snap)
-        return out
-
     def has_notices(self, agent: str) -> bool:
         return any(n.agent == agent for n in self.notices)
 

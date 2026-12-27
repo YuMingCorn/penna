@@ -90,10 +90,64 @@ export interface WebAttachment {
   workspacePath?: string;
 }
 
+export interface LoadedSkillRef {
+  name: string;
+  command: string;
+  source?: string;
+}
+
+export interface SlashCommandItem {
+  kind: "command";
+  name: string;
+  args: string;
+  description: string;
+  group: string;
+  aliases: string[];
+  execution: "server" | "client";
+}
+
+export interface SlashSkillItem {
+  kind: "skill";
+  name: string;
+  skillName: string;
+  description: string;
+  source: string;
+  unmet: string[];
+}
+
+export interface SlashCatalogPayload {
+  projectId: string;
+  trusted: boolean;
+  commands: SlashCommandItem[];
+  skills: SlashSkillItem[];
+  errors: string[];
+}
+
+export interface SlashExecResponse {
+  ok: boolean;
+  command: string;
+  title: string;
+  markdown: string;
+  notice?: string;
+  fallbackReason?: string;
+  refreshSession?: boolean;
+  skills?: SlashSkillItem[];
+}
+
+export interface SlashResultCardData {
+  command: string;
+  title: string;
+  markdown: string;
+  notice?: string;
+  fallbackReason?: string;
+  loading?: boolean;
+}
+
 export interface WebMessage {
   slotId: string;
   role: "user" | "assistant" | "tool" | "system";
   content: string;
+  skills?: LoadedSkillRef[];
   attachments?: WebAttachment[];
   thinking?: string;
   toolCalls?: WebToolCall[];
@@ -200,6 +254,37 @@ export interface UsageInfo {
   cachedTokens: number;
 }
 
+export interface QueuedTurn {
+  id: string;
+  prompt: string;
+  attachments: string[];
+  workspacePaths?: string[];
+  createdAt: string;
+  optimisticId?: string | null;
+}
+
+export interface BackgroundJobInfo {
+  id: string;
+  command: string;
+  status: "running" | "done";
+  pid: number | null;
+  startedAt: number;
+  finishedAt: number | null;
+  exitCode: number | null;
+  isMonitor: boolean;
+  tail: string;
+  tailLines: string[];
+}
+
+export interface SessionTaskInfo {
+  id: string;
+  subject: string;
+  status: string;
+  owner: string;
+  blockedBy: string[];
+  updatedAt: string;
+}
+
 export interface SessionDetailPayload {
   projectId: string;
   sessionId: string;
@@ -212,6 +297,7 @@ export interface SessionDetailPayload {
   pendingApprovals: PendingApproval[];
   pendingQuestions: PendingQuestion[];
   subagents: SubagentRow[];
+  queuedTurns?: QueuedTurn[];
   usage: UsageInfo;
 }
 
@@ -418,6 +504,7 @@ export interface RunningSnapshotPayload {
   pendingApprovals: PendingApproval[];
   pendingQuestions: PendingQuestion[];
   subagentsBySession: Record<string, SubagentRow[]>;
+  queuedTurnsBySession?: Record<string, QueuedTurn[]>;
 }
 
 export interface WsFrame {

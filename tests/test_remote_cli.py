@@ -181,7 +181,8 @@ def test_build_remote_isolates_local_project_and_wires_remote_invariants(
 
                 assert agent.scope.session.workspace_key == remote.canonical_uri
                 expected_proj_dir = user_project_dir(remote.canonical_uri)
-                assert agent.scope.session.path.parent == expected_proj_dir
+                assert agent.scope.session.layout.sessions_root == expected_proj_dir
+                assert agent.scope.session.path == expected_proj_dir / agent.scope.session.id / "session.jsonl"
 
                 assert agent.services.checkpoints is not None
                 assert agent.services.checkpoints.is_git() is False
@@ -215,7 +216,8 @@ def test_build_remote_isolates_local_project_and_wires_remote_invariants(
                 cmd_sessions(app, "")
                 await cmd_new(app, "")
                 assert agent.scope.session.workspace_key == remote.canonical_uri
-                assert agent.scope.session.path.parent == expected_proj_dir
+                assert agent.scope.session.layout.sessions_root == expected_proj_dir
+                assert agent.scope.session.path == expected_proj_dir / agent.scope.session.id / "session.jsonl"
 
                 status_renderables = status_view(app, console)
                 status_con = _console()

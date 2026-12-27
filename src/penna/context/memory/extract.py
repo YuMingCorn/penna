@@ -44,6 +44,7 @@ from penna.context.memory.store import (
     delete_memory,
     file_sha256,
     index_diagnostics,
+    inert_memory,
     is_safe_memory_root,
     iter_topic_files,
     load_consolidation_state,
@@ -55,7 +56,6 @@ from penna.context.memory.store import (
     validate_memory_path,
     write_memory_checked,
 )
-from penna.context.memory.store import inert_memory as _inert
 from penna.model.pool import ModelPool, NoModelConfiguredError
 from penna.utils import events as ev
 from penna.utils.file_lock import file_lock
@@ -789,7 +789,7 @@ def _format_rich_notice(written: Sequence[MemoryCandidate]) -> str:
     if not written:
         return ""
     lines = [
-        f"- {_inert(c.filename)}: {_inert(c.name)} — {_inert(c.description)}"
+        f"- {inert_memory(c.filename)}: {inert_memory(c.name)} — {inert_memory(c.description)}"
         for c in written
     ]
     return "Background memory extraction updated project memory:\n" + "\n".join(lines)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -19,8 +20,11 @@ def _run_probe(code: str) -> dict[str, object]:
     proc = subprocess.run(
         [sys.executable, "-c", code],
         cwd=str(REPO_ROOT),
+        env={**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"},
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=True,
     )
     return json.loads(proc.stdout)  # type: ignore[no-any-return]

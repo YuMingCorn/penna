@@ -929,6 +929,7 @@ class StreamingToolExecutor:
         while not self.queue.empty():
             yield Forwarded(self.queue.get_nowait())
         content = c.result.content
+        output_path = c.result.output_path
         if fb.updated_output is not None:
             if tool is not None and tool.is_mcp:
                 updated_path = ""
@@ -939,6 +940,7 @@ class StreamingToolExecutor:
                 elif len(fb.updated_output) > tool.output_limit():
                     spilled = spill_ephemeral_output(self.session, c.id, tool.name, fb.updated_output, agent=self.agent_name)
                     updated_path = spilled.as_posix() if spilled is not None else ""
+                output_path = updated_path
                 content = limit_output(fb.updated_output, tool.output_limit(), updated_path)
             elif warning := self.hooks.warn_ignored_output(c.name):
                 yield ev.Notice(text=warning)
@@ -946,7 +948,7 @@ class StreamingToolExecutor:
             content += f"\n\n<before-tool-hook>\n{c.hook_context}\n</before-tool-hook>"
         if fb.feedback:
             content += f"\n\n<after-tool-hook>\n{fb.feedback}\n</after-tool-hook>"
-        c.result = replace(c.result, content=content)
+        c.result = replace(c.result, content=content, output_path=output_path)
         if fb.stop_reason is not None:
             self.hook_stop.append(fb.stop_reason)
 
@@ -985,7 +987,7 @@ class StreamingToolExecutor:
         if trace is not None:
             full = trace.tool_output(tctx.tool_call_id, tool.name, raw, agent=tctx.agent_name)
             shown = _workdir_relative_path(full, tctx.workdir)
-        elif tctx.session is not None and len(raw) > min(tool.output_limit(), int_constant("COMPACT_MIN_CLEAR_CONTENT_CHARS")):
+        elif tctx.session is not None and len(raw) > tool.output_limit():
             spilled = spill_ephemeral_output(tctx.session, tctx.tool_call_id, tool.name, raw, agent=tctx.agent_name)
             if spilled is not None:
                 shown = spilled.as_posix()

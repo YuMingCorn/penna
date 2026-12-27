@@ -1005,7 +1005,12 @@ async def run_session_body(
         startup_window_notes = raw_window_notes
     emitted_window_notes.update(startup_window_notes)
     startup_slot_note = single_slot_notice(agent)
-    startup_hook_events = await agent.begin_session("resume" if agent.scope.session.messages else "startup")
+    session = agent.scope.session
+    if getattr(session, "persist", False) or getattr(session, "controller_read_only", False):
+        acq_ctrl = getattr(session, "acquire_controller", None)
+        if getattr(session, "controller_lease", None) is None and callable(acq_ctrl):
+            acq_ctrl("cli")
+    startup_hook_events = await agent.begin_session("resume" if session.messages else "startup")
     ctx.consolidation_task = prepare_startup_memory(
         agent,
         cfg,
@@ -1061,6 +1066,13 @@ async def run_session_body(
             startup_hook_events=startup_hook_events,
             out=out,
             attach_ui_callbacks=attach_ui_callbacks,
+        )
+    if getattr(session, "controller_read_only", False):
+        holder = getattr(session, "controller_holder", None)
+        label = holder.display_label() if holder is not None else "unknown"
+        console.print(
+            Text(f"[read-only: controlled by {label}] — 輸入 /takeover 取得寫入控制權", style="yellow"),
+            soft_wrap=True,
         )
     banner_ready.set()
     if screen is not None:

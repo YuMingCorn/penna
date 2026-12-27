@@ -88,6 +88,10 @@ _Avoid_: Polling job output
 A registered tool whose schema stays out of the model's initial action space until loaded on demand through discovery search.
 _Avoid_: Lazy plugin, hidden built-in
 
+**Live LSP**:
+An on-demand, pure-stdlib JSON-RPC 2.0 language-server manager that powers the deferred `LspQuery` tool and supplies warm post-edit error diagnostics after file edits, shutting down cleanly on exit.
+_Avoid_: Persistent IDE daemon, static-only AST outline
+
 **Plan Mode**:
 A strict read-only permission mode that blocks state-mutating actions and restricts spawned **Subagents** to the same read-only boundary.
 _Avoid_: Dry-run mode, advisory planning
@@ -182,6 +186,10 @@ _Avoid_: Remote web daemon, separate web agent core
 The composer-anchored control strip on the **Web Surface** that renders every pending tool permission and user question from the same source as sidebar attention badges, keeping approvals reachable even when originating from a **Background Subagent** or collapsed card.
 _Avoid_: Inline-only approval button, hidden tool-card prompt
 
+**Reconciliation Ledger**:
+The client-side state authority on the **Web Surface** that merges historical session snapshots with live event streams so stale fetches never overwrite active turns or discard unsent user drafts.
+_Avoid_: Naive response overwrite, client message cache, dual state store
+
 ### Context and reuse
 
 **Settings Scope**:
@@ -220,6 +228,14 @@ _Avoid_: Transcript replay
 The ordered sequence of user, assistant, and tool messages belonging to a single session.
 _Avoid_: Input history, prompt recall
 
+**Session Bundle**:
+The single per-session container that owns a session's **Conversation History**, **Subagent** logs, spilled tool outputs, attachments, and lock state as one atomic unit for archiving and deletion, separate from opt-in **Execution Trace** data.
+_Avoid_: Flat session files, scattered session artifacts
+
+**Session Controller Lock**:
+An active-owner lease bound to a **Session Bundle** that identifies which interface (terminal or **Web Surface**) holds interactive write control, defaulting secondary viewers to read-only until explicit takeover.
+_Avoid_: Write-only file lock, silent dual-writer
+
 **Execution Trace**:
 An opt-in, lossless execution log stored per user workspace that captures full prompts, tool schemas, raw tool outputs, model calls, compaction boundaries, and **Subagent** links separately from the always-on session recovery log.
 _Avoid_: Session WAL, debug log, training dataset
@@ -235,6 +251,10 @@ _Avoid_: Bare ellipsis, dead placeholder, lossy truncation notice
 **Post-Compaction File Rehydration**:
 The deterministic re-injection of current disk state for recently modified files immediately after **Conversation History** is compacted, falling back to a **Context Pointer** when a file exceeds budget.
 _Avoid_: Chronological edit log, summary-only file state
+
+**Anchored Incremental Compaction**:
+A compaction pass that preserves the prior structured summary verbatim and merges only newly dropped conversation messages into it, preserving uncleared deltas and shrinking oversized payloads before dropping turns.
+_Avoid_: Full lossy re-summarization, unbounded summary concatenation
 
 **Input History**:
 The user's cross-session record of submitted prompt lines recalled from the input box with arrow navigation or search, separate from **Conversation History**.

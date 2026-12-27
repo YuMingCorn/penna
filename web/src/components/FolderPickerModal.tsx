@@ -1,6 +1,6 @@
 /** IDE-style Open Folder dialog supporting both native OS folder picker and in-app visual filesystem browser. */
 
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowUp,
   ChevronRight,
@@ -36,6 +36,7 @@ export const FolderPickerModal: React.FC<FolderPickerModalProps> = ({
   const [pathInput, setPathInput] = useState("");
   const [filter, setFilter] = useState("");
   const [error, setError] = useState("");
+  const folderListRef = useRef<HTMLDivElement | null>(null);
 
   const loadDir = useCallback(async (targetPath: string) => {
     setLoading(true);
@@ -56,6 +57,12 @@ export const FolderPickerModal: React.FC<FolderPickerModalProps> = ({
     if (!open) return;
     void loadDir(initialPath);
   }, [open, initialPath, loadDir]);
+
+  useEffect(() => {
+    if (folderListRef.current) {
+      folderListRef.current.scrollTop = 0;
+    }
+  }, [data?.current]);
 
   useEffect(() => {
     if (!open) return;
@@ -242,7 +249,7 @@ export const FolderPickerModal: React.FC<FolderPickerModalProps> = ({
             ))}
           </div>
 
-          <div className="folder-list">
+          <div className="folder-list" ref={folderListRef}>
             {data?.current && (
               <div
                 className="tree-row"

@@ -259,9 +259,11 @@ def test_e2e_resume_rejects_path_traversal_without_touching_outside_file(tmp_pat
 
 
 def test_e2e_corrupt_task_json_types_do_not_crash_startup_or_task_tools(tmp_path: Path):
+    from .agent_helpers import task_dir
+
     work = tmp_path / "work"
     home = tmp_path / "home"
-    tdir = work / ".penna" / "tasks" / "default"
+    tdir = task_dir(work, home=home)
     tdir.mkdir(parents=True)
     (tdir / "1.json").write_text('{"id": 1, "subject": "int_id_bomb"}\n', encoding="utf-8")
     (tdir / "2.json").write_text("{}\n", encoding="utf-8")
@@ -606,7 +608,9 @@ def test_e2e_settings_config_nan_env_validation_and_user_scope_guards(tmp_path: 
     assert p_judge_user.returncode == 0, p_judge_user.stderr + p_judge_user.stdout
 
     # 3. Corrupt settings.local.json returns non-zero rc on config set and preserves file
-    local_cfg = work / ".penna" / "settings.local.json"
+    from penna.context.settings import local_settings_path
+
+    local_cfg = local_settings_path(work, home)
     local_cfg.parent.mkdir(parents=True, exist_ok=True)
     local_cfg.write_text("{broken json", encoding="utf-8")
     p_bad = subprocess.run(

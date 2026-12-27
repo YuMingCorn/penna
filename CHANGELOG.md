@@ -7,6 +7,37 @@ This project follows [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-27
+
+### Added
+
+- Session Bundles, Session Controller Lock leases, and explicit session garbage collection via `penna gc` (ADR 0014).
+- Web Studio streaming GFM rendering, slash command support, live Skills hot-reload, and the client-side Reconciliation Ledger.
+- Web Studio FIFO Turn Queue (`/api/projects/{project_id}/sessions/{session_id}/queue`), Background Jobs and Session Tasks APIs and panels, and two-stage `PermissionClassifier` wiring.
+- Windows native Microsoft Execution Containers (`mxc`) sandbox backend in `src/penna/sandbox/sandbox.py` and `sandbox_backend` config choices.
+- On-demand pure-stdlib async JSON-RPC 2.0 LSP client and manager (`src/penna/tools/lsp.py`), deferred read-only `LspQuery` tool, warm post-edit error diagnostics in `edit_file`, and `atexit` subprocess cleanup.
+- Newline-gated `StreamingMarkdownBuffer` (`src/penna/cli/render/markdown_stream.py`) wired into `Renderer` with syntax highlighting and raw pipe bypass for `-p` and non-TTY output.
+- Anchored incremental compaction (`src/penna/context/compact_incremental.py`) with summary tag sanitization, delta header splitting, uncleared delta preservation, and shrink-before-drop tightening.
+- Opt-in two-stage cached `PermissionClassifier` controlled by `classifier_two_stage` (`AGENT_CLASSIFIER_TWO_STAGE`).
+- Peer CLI benchmark runners (`opencode`, `codex`, `claude-code`, `mini-swe-agent`, `aider`), Harbor `override_cpus` and `override_memory_mb` headroom mapping (`--resource-headroom`), `--peer-arena-extended`, and infrastructure-noise detection above 1% (`INFRA_NOISE_THRESHOLD = 0.01`).
+- ACP `session/set_mode` method and validated base64 `image` content blocks in `session/prompt`, setting `promptCapabilities.image` to `true`.
+- Vitest and `fast-check` frontend test setup, Forge v8 Hypothesis and `fast-check` properties, and stateful proofs for Session Controller Lock/GC, `WsHub`, and `ApprovalBroker`.
+
+### Changed
+
+- Linux `bwrap` sandboxing now passes `--unshare-net` unconditionally and bridges domain-allowlisted proxy traffic through a `0600` `AF_UNIX` socket.
+- Decomposed `src/penna/web/manager.py` into `projection.py`, `turns.py`, and `manager.py`, and split `ChatView` and `App` into modular chat components and hooks.
+- Unified CI verification for Web typecheck, Vitest, static bundle freshness, and codemap generation, and added file-size and fan-out ratchets in `scripts/guard.py`.
+- Optimized Web hub broadcasting, session scanning, projection memory, streaming Markdown parsing, code highlighting, skills discovery, and path containment.
+- Pruned 16 zero-caller legacy public APIs, removed 43 private import aliases, deleted dead web code and unused CSS, and lowered ceilings in `scripts/arch_baseline.json`.
+
+### Fixed
+
+- Sent `Sampling(effort="none")` by default on compaction, `SidecarSummarizer`, and Stage 1 classifier calls when no explicit user effort is set, and forwarded `sampling` through `ModelPool`, `FailoverModel`, `RoleModel`, and `TracedAuxModel` to prevent 2-slot reasoning-model stalls.
+- Eliminated Web Studio streaming and typing lag, fixed folder picker scrolling, isolated streaming cache mode, added a lazy error boundary, and normalized static `index.html` line endings to LF.
+- Fixed the Reconciliation Ledger same-millisecond fence defect.
+- Guarded Win32 `ctypes` under `mypy`, enforced UTF-8 encoding in test subprocesses, and hardened a wall-clock timing test in CI.
+
 ## [0.11.0] - 2026-12-26
 
 ### Added
@@ -143,7 +174,8 @@ This project follows [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.
 
 Initial tracked `0.3.0` release tag in git history. See `git show v0.3.0` for details.
 
-[Unreleased]: https://github.com/YuMingCorn/penna/compare/v0.11.0...HEAD
+[Unreleased]: https://github.com/YuMingCorn/penna/compare/v0.12.0...HEAD
+[0.12.0]: https://github.com/YuMingCorn/penna/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/YuMingCorn/penna/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/YuMingCorn/penna/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/YuMingCorn/penna/compare/v0.8.0...v0.9.0

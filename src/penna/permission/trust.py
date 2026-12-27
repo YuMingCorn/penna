@@ -84,8 +84,11 @@ class TrustDecision:
         return self.trust is Trust.RESTRICTED
 
 
-from penna.utils.gitroot import project_scan_roots, project_trust_root
-from penna.utils.gitroot import resolved_path_key as _resolved_key
+from penna.utils.gitroot import (
+    project_scan_roots,
+    project_trust_root,
+    resolved_path_key,
+)
 
 
 def project_env_file(cwd: Path | str | None = None) -> Path | None:
@@ -93,7 +96,7 @@ def project_env_file(cwd: Path | str | None = None) -> Path | None:
     for folder in (start, *start.parents):
         candidate = folder / ".env"
         if candidate.is_file():
-            return None if _resolved_key(candidate) == _resolved_key(user_env_path()) else candidate
+            return None if resolved_path_key(candidate) == resolved_path_key(user_env_path()) else candidate
     return None
 
 
@@ -140,7 +143,7 @@ def _plugin_items(roots: Path | tuple[Path, ...], home: Path | None) -> list[Ris
     """專案的 .penna/plugins/ 包含可注入的 skill、agent、hooks 或 MCP，必須經過工作區信任閘門。"""
     scan_roots = (roots,) if isinstance(roots, Path) else roots
     try:
-        user_plugins_key = _resolved_key(penna_home(home) / "plugins")
+        user_plugins_key = resolved_path_key(penna_home(home) / "plugins")
     except OSError:
         user_plugins_key = ""
     items: list[RiskItem] = []
@@ -150,7 +153,7 @@ def _plugin_items(roots: Path | tuple[Path, ...], home: Path | None) -> list[Ris
         if not proj_plugins.is_dir():
             continue
         try:
-            key = _resolved_key(proj_plugins)
+            key = resolved_path_key(proj_plugins)
         except OSError:
             continue
         if (user_plugins_key and key == user_plugins_key) or key in seen:
@@ -173,13 +176,13 @@ def _skill_items(roots: Path | tuple[Path, ...], home: Path | None) -> list[Risk
     personal_home = Path(home) if home is not None else user_home()
     personal_roots: set[str] = set()
     try:
-        personal_roots.add(_resolved_key(penna_home(home) / "skills"))
+        personal_roots.add(resolved_path_key(penna_home(home) / "skills"))
     except OSError:
         pass
     if personal_home is not None:
         for dotdir, _, _ in EXTERNAL_SKILL_FAMILIES:
             try:
-                personal_roots.add(_resolved_key(personal_home / dotdir / "skills"))
+                personal_roots.add(resolved_path_key(personal_home / dotdir / "skills"))
             except OSError:
                 pass
     candidate_dirs = [
@@ -191,7 +194,7 @@ def _skill_items(roots: Path | tuple[Path, ...], home: Path | None) -> list[Risk
     seen: set[str] = set()
     for folder in candidate_dirs:
         try:
-            key = _resolved_key(folder)
+            key = resolved_path_key(folder)
         except OSError:
             continue
         if key in personal_roots or key in seen:
@@ -210,7 +213,7 @@ def _agent_def_items(roots: Path | tuple[Path, ...], home: Path | None) -> list[
 
     scan_roots = (roots,) if isinstance(roots, Path) else roots
     try:
-        user_agents_key = _resolved_key(penna_home(home) / "agents")
+        user_agents_key = resolved_path_key(penna_home(home) / "agents")
     except OSError:
         user_agents_key = ""
     items: list[RiskItem] = []
@@ -218,7 +221,7 @@ def _agent_def_items(roots: Path | tuple[Path, ...], home: Path | None) -> list[
     for root in scan_roots:
         folder = project_dir(root) / "agents"
         try:
-            key = _resolved_key(folder)
+            key = resolved_path_key(folder)
         except OSError:
             continue
         if (user_agents_key and key == user_agents_key) or key in seen:

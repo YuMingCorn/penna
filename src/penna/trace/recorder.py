@@ -4,7 +4,7 @@
 
 一個主對話一個目錄（子 agent 的對話存檔是 <主對話id>.<名稱>.jsonl，共用主對話的目錄）：
 
-  ~/.penna/projects/<工作目錄的代號>/traces/<run-id>/   （預設；trace_dir=project 時是 <專案>/.penna/traces/<run-id>/）
+  ~/.penna/projects/<工作目錄的代號>/traces/<run-id>/   （trace_dir=project 為舊設定相容參數，統一寫入家目錄）
     manifest.json             schema、run id、對話存檔、工作目錄、harness 版本與原始碼雜湊、Python、平台
     events.jsonl              每個非增量事件一行（扁平：type、agent、seq、ts 與事件欄位），
                               另有 process_start、request、model_call、compaction_cleared、
@@ -98,9 +98,9 @@ from contextlib import AbstractContextManager, ExitStack, contextmanager
 from contextvars import ContextVar
 from functools import partial
 from pathlib import Path
-from typing import Any, NamedTuple, Protocol
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
-from penna import __version__ as _PENNA_VERSION
+from penna import __version__ as PENNA_VERSION
 from penna.config.primitives import mask_url_password
 from penna.model.structured import OutputSchema, call_stream
 from penna.trace.observability import (
@@ -111,12 +111,15 @@ from penna.trace.observability import (
     sample_resources,
 )
 from penna.utils import events as ev
-from penna.utils.async_ops import has_running_loop as _has_running_loop
+from penna.utils.async_ops import has_running_loop
 from penna.utils.file_lock import file_lock
 from penna.utils.json_text import dumps_utf8_safe
 from penna.utils.private_files import PRIVATE_DIR_MODE
 from penna.utils.redact import scrub_error_text
 from penna.utils.stream_flags import JUDGE_WRAPPER, StreamableModel
+
+if TYPE_CHECKING:
+    from penna.model.sampling import Sampling
 
 
 class _EphemeralSession(Protocol):
@@ -151,29 +154,49 @@ def _flush_all_traces() -> None:
 atexit.register(_flush_all_traces)
 
 
-def spill_ephemeral_output(session: _EphemeralSession, tool_call_id: str, tool: str, text: str, agent: str = "") -> Path | None:
-    """Persist oversized tool output to a session-scoped temp dir when session.persist is False."""
+def _resolve_spill_root(session: _EphemeralSession) -> Path:
+    if bool(getattr(session, "persist", False)):
+        layout = getattr(session, "layout", None)
+        spills_dir = getattr(layout, "spills_dir", None)
+        if isinstance(spills_dir, Path):
+            session.ephemeral_root = spills_dir
+            return spills_dir
+    root = session.ephemeral_root
+    if isinstance(root, Path):
+        return root
+    sid = _SAFE.sub("_", str(session.id or "ephemeral"))[:48]
+    root = Path(tempfile.gettempdir()) / "penna-artifacts" / sid
+    session.ephemeral_root = root
+    return root
+
+
+def spill_ephemeral_output(
+    session: _EphemeralSession,
+    tool_call_id: str,
+    tool: str,
+    text: str,
+    agent: str = "",
+    *,
+    record_lookup: bool = True,
+) -> Path | None:
+    """Persist oversized or cleared tool output to bundle/spills/ (persistent) or temp dir (ephemeral)."""
     raw = text.encode("utf-8", errors="surrogatepass")
     used = int(session.ephemeral_bytes or 0)
     if used + len(raw) > MAX_SPILL_BYTES:
         return None
-    root = session.ephemeral_root
-    if not isinstance(root, Path):
-        sid = _SAFE.sub("_", str(session.id or "ephemeral"))[:48]
-        root = Path(tempfile.gettempdir()) / "penna-artifacts" / sid
-        session.ephemeral_root = root
+    root = _resolve_spill_root(session)
     seq = int(session.ephemeral_seq or 0) + 1
     session.ephemeral_seq = seq
     name = _SAFE.sub("_", tool)[:40]
     path = root / f"{seq:06d}-{name}.txt"
     try:
-        root.mkdir(parents=True, exist_ok=True)
+        root.mkdir(parents=True, exist_ok=True, mode=PRIVATE_DIR_MODE)
         path.write_bytes(raw)
     except OSError:
         return None
     session.ephemeral_bytes = used + len(raw)
-    store: dict[tuple[str, str], list[str]] = session.ephemeral_outputs
-    if tool_call_id:
+    if record_lookup and tool_call_id:
+        store: dict[tuple[str, str], list[str]] = session.ephemeral_outputs
         store.setdefault((agent, tool_call_id), []).append(str(path))
     return path
 
@@ -355,8 +378,8 @@ def _cached_source_sha() -> str:
 
 def _harness_version() -> str:
     """執行中的原始碼版本。用 penna.__version__：可編輯安裝時，套件中繼資料停在上次安裝的版本。"""
-    if _PENNA_VERSION:
-        return str(_PENNA_VERSION)
+    if PENNA_VERSION:
+        return str(PENNA_VERSION)
     try:
         from importlib.metadata import version
         return version("penna")
@@ -667,7 +690,7 @@ class Trace:
         """寫一行紀錄；回傳它的序號。每個序號只有一行，序號嚴格遞增。
         file_template（例如 "outputs/{seq:06d}-Bash.txt"）：用拿到的序號填出這筆紀錄的 file 欄位。
         兩個行程可能接續同一個對話、寫同一個 trace：取序號與寫入都在跨行程的檔案鎖內，並先讀進別人寫的新紀錄。"""
-        if _has_running_loop():
+        if has_running_loop():
             with self._pending_cond:
                 if not self._closed:
                     self._ensure_writer_locked()
@@ -829,7 +852,7 @@ class Trace:
             return False
 
     def _enqueue_put(self, rel: str, text: str, *, only_if_missing: bool = False) -> bool:
-        if _has_running_loop():
+        if has_running_loop():
             with self._pending_cond:
                 if not self._closed:
                     self._ensure_writer_locked()
@@ -853,7 +876,7 @@ class Trace:
         with self._pending_lock:
             if rel in self._files_known_to_exist:
                 return
-        if _has_running_loop():
+        if has_running_loop():
             with self._pending_lock:
                 self._mark_file_known(rel)
             if not self._enqueue_put(rel, text, only_if_missing=True):
@@ -1112,8 +1135,9 @@ class TracedAuxModel:
         return getattr(self._model, name)
 
     def stream(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], *,
-               output_schema: OutputSchema | None = None) -> AsyncIterator[ev.Event]:
-        raw_stream = call_stream(self._model, messages, tools, output_schema=output_schema)
+               output_schema: OutputSchema | None = None,
+               sampling: Sampling | None = None) -> AsyncIterator[ev.Event]:
+        raw_stream = call_stream(self._model, messages, tools, output_schema=output_schema, sampling=sampling)
         return trace_stream(self._trace, raw_stream, agent=self._agent, role=self._role,
                             model=self._model, messages=messages, tools=tools, full_request=True)
 
@@ -1141,6 +1165,6 @@ def traced_when_in_judge_scope(model: StreamableModel, role: str) -> StreamableM
     return traced(model, scope[0], role, scope[1]) if scope is not None else model
 
 
-from penna.trace.observability import register_trace_factory as _register_trace_factory  # noqa: E402
+from penna.trace.observability import register_trace_factory  # noqa: E402
 
-_register_trace_factory(Trace.for_session)
+register_trace_factory(Trace.for_session)

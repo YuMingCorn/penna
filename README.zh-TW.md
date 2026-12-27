@@ -55,7 +55,7 @@ penna --base-url http://127.0.0.1:11434/v1 --model qwen3-coder:30b --api-key oll
 
 首次啟動時模型池為空。進入互動終端後輸入 `/model` 儲存端點，或先執行 `penna setup`。
 
-常用斜線指令包含 `/model`、`/settings`、`/mode`、`/attach`、`/rewind`、`/agents`、`/plugins`、`/memory`、`/mcp`、`/jobs`、`/trace`、`/diff`、`/context`、`/trust` 與 `/help`。TUI 與 Web UI 共用同一套 Sunset 暗色主題，皆支援拖曳檔案、剪貼簿貼圖與多模態附件。互動面板統一使用 6 鍵方向鍵 **Slot-Action List**（`↑`、`↓`、`←`、`→`、`Enter`、`Esc`），搭配列內動作條與預設取消的就地確認。
+常用斜線指令包含 `/model`、`/settings`、`/mode`、`/attach`、`/rewind`、`/agents`、`/plugins`、`/memory`、`/mcp`、`/jobs`、`/trace`、`/diff`、`/context`、`/trust` 與 `/help`。TUI 與 Web UI 共用 Sunset 暗色主題，皆支援拖曳檔案、剪貼簿貼圖與多模態附件。TUI 透過以換行閘控的串流 Markdown 緩衝區渲染語法上色輸出，並在 `-p` 與非 TTY 管線下輸出原始文字。互動面板統一使用 6 鍵方向鍵 **Slot-Action List**（`↑`、`↓`、`←`、`→`、`Enter`、`Esc`），搭配列內動作條與預設取消的就地確認。
 
 ### 本機 Web Studio（`penna web`）
 
@@ -66,7 +66,7 @@ penna web
 penna web --workdir /path/to/repo --port 8765 --no-browser
 ```
 
-`penna web` 嚴格繫結於 `127.0.0.1`（或 `localhost` 與 `::1`），直接由 `src/penna/web/static/` 提供已編譯的 React 前端，執行期不需安裝 Node.js。
+`penna web` 嚴格繫結於 `127.0.0.1`（或 `localhost` 與 `::1`），直接由 `src/penna/web/static/` 提供已編譯的 React 前端，執行期不需安裝 Node.js。內建 FIFO 回合佇列（Turn Queue）、背景工作與工作階段任務面板與 API、串流 GFM 渲染、斜線指令、Skills 熱重載，以及選用兩階段 `PermissionClassifier`。
 
 ### 非互動管線
 
@@ -92,15 +92,15 @@ penna trace export <run-dir> -o out.jsonl --format sft|atif
 
 ### 編輯器接入與 Python SDK
 
-- 執行 `penna acp` 啟動 JSON-RPC 2.0 `stdio` 編輯器協定伺服器。
+- 執行 `penna acp` 啟動 JSON-RPC 2.0 `stdio` 編輯器協定伺服器，支援 `session/set_mode` 與經驗證的 base64 `image` 圖片輸入。
 - 在 Python 程式內以 `from penna import Agent, PermissionResult, query` 嵌入代理。詳見 [docs/python-sdk.zh-TW.md](docs/python-sdk.zh-TW.md)。
 
 ## 功能總覽
 
 | 領域 | 摘要 | 指南 |
 |---|---|---|
-| 斜線指令與工具 | 44 個斜線指令、TUI 快捷鍵、`!cmd` 跳脫、`/attach` 多模態附件、內建與延遲工具、`WebSearch`。 | [指令與工具](docs/guides/commands-and-tools.zh-TW.md) |
-| Lifecycle Hooks 與沙盒 | 13 個事件、4 種處理器類型、OS 沙盒後端、網域白名單代理。 | [Hooks 與沙盒](docs/guides/hooks-and-sandbox.zh-TW.md) |
+| 斜線指令與工具 | 45 個斜線指令、TUI 串流 Markdown、快捷鍵、`!cmd` 跳脫、`/attach`、延遲 `LspQuery` 與編輯後診斷、`WebSearch`。 | [指令與工具](docs/guides/commands-and-tools.zh-TW.md) |
+| Lifecycle Hooks 與沙盒 | 13 個事件、4 種處理器類型、`bwrap` `AF_UNIX` 代理橋接、Windows `mxc` 後端與網域白名單代理。 | [Hooks 與沙盒](docs/guides/hooks-and-sandbox.zh-TW.md) |
 | Skills 與 Plugin Packs | 排序 Skill 來源、`SKILL.md` frontmatter、Marketplace、信任閘門。 | [Skills 與外掛](docs/guides/skills-and-plugins.zh-TW.md) |
 | 記憶、子代理與 Worktrees | 儲存庫範圍記憶與 SHA-256 清單、具名代理、Task DAG、Git worktree 隔離。 | [記憶與子代理](docs/guides/memory-and-subagents.zh-TW.md) |
 | 編輯器 ACP 伺服器 | JSON-RPC 2.0 `stdio` 協定、權限選項對應、客戶端設定範例。 | [編輯器 ACP](docs/guides/editor-acp.zh-TW.md) |
@@ -226,13 +226,13 @@ src/penna/
 ├── __init__.py          Python SDK 公開入口（Agent, Event, PermissionResult, query）
 ├── cli/                 CLI 旗標、斜線指令、全螢幕 TUI、Rich 渲染器、ACP 伺服器
 ├── config/              分層設定規格、權限規則與預設常數
-├── context/             Session WAL、提示詞組裝、壓縮、記憶、Skills、Plugins
-├── model/               OpenAI、Anthropic、Gemini 與 Codex 用戶端、計價、ModelPool、結構化輸出
+├── context/             Session WAL、提示詞組裝、錨定增量壓縮、記憶、Skills、Plugins
+├── model/               OpenAI、Anthropic、Gemini 與 Codex 用戶端、ModelPool、兩階段分類器、結構化輸出
 ├── permission/          六模式規則引擎、Bash 詞法策略、信任閘門、git 檢查點
 ├── runtime/             Agent 容器、回合主迴圈、串流執行器、LoopGuard、子代理
-├── sandbox/             OS 沙盒（Job Object、bubblewrap、seatbelt、Docker、WSL）與代理
+├── sandbox/             OS 沙盒（mxc、Job Object、含 AF_UNIX 代理的 bwrap、seatbelt、Docker、WSL）與代理
 ├── task/                Task DAG 儲存、背景執行器、git worktree 隔離
-├── tools/               檔案、Notebook、文件、Bash、Monitor、WebFetch、WebSearch、Browser、AST、MCP、SSH 遠端
+├── tools/               檔案、Notebook、文件、Bash、Monitor、WebFetch、WebSearch、Browser、AST、即時 LSP、MCP、SSH 遠端
 ├── trace/               無損執行軌跡記錄器、診斷、遮罩、SFT 與 ATIF 匯出
 ├── utils/               檔案鎖、多模態附件、密鑰遮罩、路徑安全、Shell 輔助、強型別事件
 └── web/                 本機迴路 Starlette 與 Uvicorn ASGI 伺服器、WebSocket Hub、審批代理、內嵌 SPA 靜態檔
@@ -252,7 +252,7 @@ install.sh               Linux 與 macOS 獨立安裝腳本
 | 文件 | 內容 |
 |---|---|
 | [快速開始](docs/quick-start.zh-TW.md) | 安裝、模型設定、Web Studio、權限模式與 Trace。 |
-| [指令與工具](docs/guides/commands-and-tools.zh-TW.md) | 全部 44 個斜線指令、TUI 快捷鍵與內建、延遲、選配工具。 |
+| [指令與工具](docs/guides/commands-and-tools.zh-TW.md) | 全部 45 個斜線指令、TUI 快捷鍵與內建、延遲、選配工具。 |
 | [Hooks 與沙盒](docs/guides/hooks-and-sandbox.zh-TW.md) | 13 個生命週期事件、處理器類型、OS 沙盒後端與白名單代理。 |
 | [Skills 與外掛](docs/guides/skills-and-plugins.zh-TW.md) | Skill 來源優先序、`SKILL.md` 格式、Plugin Packs、Marketplace 與信任閘門。 |
 | [記憶與子代理](docs/guides/memory-and-subagents.zh-TW.md) | 專案記憶庫、背景萃取、具名代理、Task DAG、Worktrees 與 `/jobs`。 |
@@ -260,7 +260,7 @@ install.sh               Linux 與 macOS 獨立安裝腳本
 | [Python SDK](docs/python-sdk.zh-TW.md) | 嵌入 `Agent`、`query()`、事件串流與權限回呼。 |
 | [系統架構](docs/ARCHITECTURE.zh-TW.md) | 十二個子套件邊界、回合資料流與執行期不變量。 |
 | [開發與測試](docs/development.zh-TW.md) | 測試指令、`mypy`、驗證閘門與打包流程。 |
-| [評測指南](benchmarks/README.zh-TW.md) | 六大評測軌跡（AA 公開、Agentic Workspace、Harness 消融、開源模型、安全與 Harbor 容器）、多次試跑 `pass@k`/`pass^k`、`MeteringProxy` 與三層零污染依賴。 |
+| [評測指南](benchmarks/README.zh-TW.md) | 六大評測軌跡、同級 CLI 執行器（`opencode`、`codex`、`claude-code`、`mini-swe-agent`、`aider`）、Harbor 資源餘裕、多次試跑 `pass@k`/`pass^k` 與 `MeteringProxy`。 |
 | [術語表](GLOSSARY.md) | 程式碼與文件共用的領域術語定義。 |
 | [更新日誌](CHANGELOG.md) | 版本發布紀錄與變更摘要。 |
 | [貢獻指南](CONTRIBUTING.md) | 貢獻流程、驗證閘門與 PR 檢查清單。 |

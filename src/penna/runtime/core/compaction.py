@@ -32,6 +32,7 @@ from penna.context.compact import (
     extract_structured_state,
     extract_tail_file_paths,
     fit_tool_results,
+    incremental_summary_instruction,
     kept_context,
     kept_tail_note,
     merge_kept,
@@ -44,6 +45,7 @@ from penna.context.compact import (
     select_recent_tail,
     shorten_message,
     shrink_for_summary,
+    split_anchored_summary,
     strip_tail_noise,
     summarize,
     summarize_on_main_prefix,
@@ -69,10 +71,11 @@ from penna.model.client import (
     is_endpoint_failure,
 )
 from penna.model.pool import NoModelConfiguredError
+from penna.model.sampling import Sampling
 from penna.model.structured import OutputSchema, call_stream
-from penna.runtime.core.executor import workdir_relative_path as _workdir_relative_path
+from penna.runtime.core.executor import workdir_relative_path
 from penna.runtime.core.hook_origin import HookOrigin
-from penna.trace.recorder import traced
+from penna.trace.recorder import spill_ephemeral_output, traced
 from penna.utils import events as ev
 from penna.utils.attachments import extract_text_from_content
 from penna.utils.redact import MIN_LITERAL_SECRET_CHARS, redact
@@ -97,6 +100,7 @@ class _NamedTracedModel:
         self.window = getattr(base, "window", None)
         self.base_url = str(getattr(base, "base_url", "") or "")
         self.timeout_s = getattr(base, "timeout_s", None)
+        self.sampling = getattr(base, "sampling", None)
 
     def stream(
         self,
@@ -104,8 +108,15 @@ class _NamedTracedModel:
         tools: list[dict[str, Any]],
         *,
         output_schema: OutputSchema | None = None,
+        sampling: Sampling | None = None,
     ) -> AsyncIterator[ev.Event]:
-        return call_stream(self._inner, messages, tools, output_schema=output_schema)
+        return call_stream(self._inner, messages, tools, output_schema=output_schema, sampling=sampling)
+
+
+def _summary_sampling(model: object) -> Sampling | None:
+    """Return effort='none' for summary calls unless the model already has an explicit effort."""
+    current = getattr(getattr(model, "sampling", None), "effort", None)
+    return Sampling(effort="none") if current is None else None
 
 
 def adapt_traced_model(wrapped: _StreamableModelLike, base: ModelClient) -> ModelClient:
@@ -230,10 +241,31 @@ def _output_path_for(agent: Agent) -> Callable[..., str] | None:
             entries = list(ephemeral.get((name, call_id), ()))
         if not entries:
             return ""
-        full = entries[occurrence] if 0 <= occurrence < len(entries) else entries[-1]
-        return _workdir_relative_path(Path(full), workdir) if full else ""
+        if occurrence >= 0:
+            full = entries[occurrence] if occurrence < len(entries) else ""
+        else:
+            full = entries[-1]
+        return workdir_relative_path(Path(full), workdir) if full else ""
 
     return OccurrencePathResolver(path_for)
+
+
+def _lazy_spill_for(agent: Agent) -> Callable[[str, str, str], str]:
+    session = agent.scope.session
+    agent_name = agent.scope.name
+
+    def spill(call_id: str, tool_name: str, text: str) -> str:
+        spilled = spill_ephemeral_output(
+            session,
+            call_id,
+            tool_name,
+            text,
+            agent=agent_name,
+            record_lookup=False,
+        )
+        return spilled.as_posix() if spilled is not None else ""
+
+    return spill
 
 
 _SAFE_SPILL_SID = re.compile(r"[^A-Za-z0-9_.-]+")
@@ -241,9 +273,13 @@ _SAFE_SPILL_SID = re.compile(r"[^A-Za-z0-9_.-]+")
 
 def _input_spill_dir(agent: Agent) -> Path | None:
     session = agent.scope.session
-    trace = getattr(session, "trace", None)
-    if trace is not None and getattr(trace, "root", None):
-        return Path(trace.root) / "tool_inputs"
+    if bool(getattr(session, "persist", False)):
+        layout = getattr(session, "layout", None)
+        spills_dir = getattr(layout, "spills_dir", None)
+        if isinstance(spills_dir, Path):
+            if session.ephemeral_root is None:
+                session.ephemeral_root = spills_dir
+            return spills_dir / "tool_inputs"
     root = session.ephemeral_root
     if not isinstance(root, Path):
         sid = _SAFE_SPILL_SID.sub("_", str(session.id or "ephemeral"))[:48]
@@ -270,7 +306,7 @@ def _session_path_str(agent: Agent) -> str:
     session = agent.scope.session
     if not session.persist or not getattr(session, "path", None):
         return ""
-    return _workdir_relative_path(Path(session.path), agent.scope.workdir)
+    return workdir_relative_path(Path(session.path), agent.scope.workdir)
 
 
 def _record_sources(agent: Agent) -> str:
@@ -284,7 +320,7 @@ def _record_sources(agent: Agent) -> str:
     if session.trace is not None:
         parts.append(
             f"Full tool outputs and model requests are in the trace directory "
-            f"{_workdir_relative_path(Path(session.trace.root), workdir)}."
+            f"{workdir_relative_path(Path(session.trace.root), workdir)}."
         )
     return " ".join(parts)
 
@@ -603,7 +639,10 @@ async def _summary_on_main_prefix(agent: Agent, model: ModelClient, system: str,
         return None
     try:
         with bind_auxiliary_retry():
-            return await summarize_on_main_prefix(model, messages, schemas, instruction, on_usage=agent.record_model_call)
+            return await summarize_on_main_prefix(
+                model, messages, schemas, instruction, on_usage=agent.record_model_call,
+                sampling=_summary_sampling(model),
+            )
     except asyncio.CancelledError:
         raise
     except MODEL_CALL_ERRORS as exc:
@@ -621,7 +660,16 @@ def _summary_request_text(agent: Agent, messages: list[dict[str, Any]], extra: s
     """The instruction that ends every summary request, main-prefix or cold: the prompt, the note about the newest
     messages that stay after the Summary, then the user's /compact instructions."""
     note = kept_tail_note(first_kept, kept, tools_listed=tools_listed)
-    return _nine_instruction(agent, messages, extra, note) if nine else summary_instruction(extra, note)
+    if nine:
+        return _nine_instruction(agent, messages, extra, note)
+    if tools_listed and agent.effective_compaction().incremental_merge and split_anchored_summary(messages)[0]:
+        inc_note = (
+            "Preserve all verified facts, exact paths, symbols, error codes, and constraints from the earlier "
+            "<conversation-summary> verbatim unless explicitly superseded, merge only the newer messages after it, "
+            "and never fabricate absent, truncated, or cleared details."
+        )
+        note = "\n".join(x for x in (note, inc_note) if x)
+    return summary_instruction(extra, note)
 
 
 def _nine_instruction(agent: Agent, messages: list[dict[str, Any]], extra: str, kept_note: str = "") -> str:
@@ -682,7 +730,7 @@ async def _start_sidecar(agent: Agent, cfg: CompactionConfig, system: str, befor
                                     window=worker_window, cold_budget=cfg.summarize_at - estimate_text(system),
                                     explicit_cache=getattr(compact_model, "provider", "") == "anthropic",
                                     local=_is_local_model(agent), carries_previous=previous is not None,
-                                    window_matches_lead=shares)
+                                    window_matches_lead=shares, sampling=_summary_sampling(compact_model))
             text, rebuilt = carry_forward(text, previous, cfg.user_messages_budget, view[:snapshot])
             if rebuilt:   # the reply left out the tag: the code wrote section 6; _swap tells the user when it swaps
                 sidecar.user_messages_rebuilt = True
@@ -864,6 +912,7 @@ class ToolOutputClearer:
             spill_dir=_input_spill_dir(agent),
             workdir=agent.scope.workdir,
             session_path=_session_path_str(agent),
+            lazy_spill=_lazy_spill_for(agent),
         )
         if not cleared:   # 沒有可清的舊輸出：若已高於 75% 水位則直接升級摘要，否則不動作
             if window > 0 and before >= high_watermark:
@@ -1030,7 +1079,22 @@ def _prepare_summary_inputs(
         if overflow
         else max(min(2_000, max(256, cfg.summarize_at // 4)), summary_budget)
     )
-    to_summarize = shrink_for_summary(to_summarize, summary_limit, session_path=session_path)
+    if cfg.incremental_merge:
+        # Derive incremental input from uncleared originals so older tool outputs keep real head+tail content
+        # instead of being erased into [cleared] placeholders before the delta summarizer sees them.
+        inc_source = [dict(m) for m in originals[:cut_idx]]
+        inc_prior, inc_delta = split_anchored_summary(inc_source)
+        if inc_prior and inc_delta:
+            delta_limit = max(
+                min(256, summary_limit),
+                summary_limit - estimate_text(inc_prior),
+            )
+            shrunk_delta = shrink_for_summary(inc_delta, delta_limit, session_path=session_path)
+            to_summarize = [inc_source[0], *shrunk_delta]
+        else:
+            to_summarize = shrink_for_summary(to_summarize, summary_limit, session_path=session_path)
+    else:
+        to_summarize = shrink_for_summary(to_summarize, summary_limit, session_path=session_path)
     # 連空白的摘要都換不出較短的對話（尾段已涵蓋幾乎全部，例如剛壓縮完）：摘要請求只是白花，直接當作沒變短
     floor = _header_then_tail(_recovery_header(agent, "", originals, tail, cut_idx, prompt, cfg,
                                                overflow=overflow, nine=nine, rehydrated=""), tail)
@@ -1063,9 +1127,10 @@ async def _invoke_summary(
     *,
     overflow: bool,
     nine: bool,
+    instruction: str | None = None,
 ) -> str:
     text = None
-    if not overflow and dispatched.shares_for_prefix:   # 溢位時原本的內容放不進視窗，只能走截短的冷請求
+    if not overflow and dispatched.shares_for_prefix:   # 優先沿用主前綴（含既有 <conversation-summary> + 新訊息）以保留 KV 快取；失敗再退回冷增量請求
         upper = tokens.upper_bound(system, agent.scope.session.model_messages())   # 送的是清除之後的主對話：在這裡算才對得上
         text = await _summary_on_main_prefix(
             agent, dispatched.model, system, upper, extra, inputs.first_kept, inputs.kept,
@@ -1075,7 +1140,9 @@ async def _invoke_summary(
         with bind_auxiliary_retry():
             text = await summarize(
                 dispatched.model, system, to_summarize, extra,
-                on_usage=agent.record_model_call, instruction=inputs.cold_instruction,
+                on_usage=agent.record_model_call,
+                instruction=inputs.cold_instruction if instruction is None else instruction,
+                sampling=_summary_sampling(dispatched.model),
             )
     return text
 
@@ -1097,6 +1164,13 @@ async def _execute_summary_call(
     session, name = agent.scope.session, agent.scope.name
     reservation = dispatched.reservation
     to_summarize = inputs.to_summarize
+    instruction = inputs.cold_instruction
+    if cfg.incremental_merge:
+        prior_summary, delta_messages = split_anchored_summary(inputs.to_summarize)
+        if prior_summary and delta_messages:
+            to_summarize = delta_messages
+            kept_note = kept_tail_note(inputs.first_kept, inputs.kept, tools_listed=False)
+            instruction = incremental_summary_instruction(prior_summary, extra, kept_note)
     detail = ""
     try:
         if (dispatched.overflowed or not dispatched.shares_for_prefix) and dispatched.worker_window > 0:
@@ -1104,7 +1178,7 @@ async def _execute_summary_call(
             available = (
                 dispatched.worker_window
                 - estimate_tokens([{"role": "system", "content": system}])
-                - estimate_text(inputs.cold_instruction)
+                - estimate_text(instruction)
                 - output_reserve
             )
             adapted = adapt_summary_messages(to_summarize, available)
@@ -1127,7 +1201,7 @@ async def _execute_summary_call(
                     text = await asyncio.wait_for(
                         _invoke_summary(
                             agent, tokens, dispatched, system, extra, inputs, to_summarize,
-                            overflow=overflow, nine=nine,
+                            overflow=overflow, nine=nine, instruction=instruction,
                         ),
                         timeout=timeout_s,
                     )
@@ -1135,7 +1209,7 @@ async def _execute_summary_call(
                 text = await asyncio.wait_for(
                     _invoke_summary(
                         agent, tokens, dispatched, system, extra, inputs, to_summarize,
-                        overflow=overflow, nine=nine,
+                        overflow=overflow, nine=nine, instruction=instruction,
                     ),
                     timeout=timeout_s,
                 )
@@ -1228,8 +1302,16 @@ class LLMSummarizer:
         session_path = _session_path_str(agent)
         overflow = reason == "overflow"
         # protect=()：Skill、AskUser 的舊結果在摘要的輸入裡也清成佔位字（原文另外帶進標頭，摘要不必再讀一遍）
-        clear_old_tool_outputs(msgs, 0 if overflow else cfg.keep_tool_results, _output_path_for(agent),
-                               protect=(), spill_dir=spill_dir, workdir=agent.scope.workdir, session_path=session_path)
+        clear_old_tool_outputs(
+            msgs,
+            0 if overflow else cfg.keep_tool_results,
+            _output_path_for(agent),
+            protect=(),
+            spill_dir=spill_dir,
+            workdir=agent.scope.workdir,
+            session_path=session_path,
+            lazy_spill=_lazy_spill_for(agent),
+        )
         try:
             dispatched = await _dispatch_summary(agent, deferrable=False, background=False)
             if dispatched is None:

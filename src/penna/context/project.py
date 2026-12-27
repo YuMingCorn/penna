@@ -240,7 +240,6 @@ def skill_unmet(skill: Skill, platform: str | None = None, tool_names: Iterable[
     return unmet
 
 
-SKILL_SOURCES: tuple[SkillSource, ...] = ("personal", "project")
 EXTRA_SKILL_SOURCE: SkillSource = "extra"
 EXTERNAL_SKILL_FAMILIES: tuple[tuple[str, SkillSource, SkillSource], ...] = (
     (".gemini", "gemini_personal", "gemini_project"),

@@ -136,12 +136,17 @@ def _subcommand_help_text(name: str) -> str:
             "[--format sft|atif] [--no-redact]\n\n"
             "說明：離線檢視 Execution Trace、快取失效歸因、A/B 比較、決定性重播，或匯出為 SFT / ATIF JSONL。\n"
         )
+    if name == "gc":
+        return (
+            "用法：penna gc [--dry-run] [--older-than <days>] [--traces] [--all-projects] [--yes] [--workdir <path>]\n\n"
+            "說明：清理未使用的對話存檔（略過作用中 controller lock 對話，預設保留 traces）。\n"
+        )
     return ""
 
 
 def _maybe_exit_subcommand_help(raw: list[str]) -> None:
     head_tokens = _before_double_dash(raw)
-    if head_tokens and head_tokens[0].lower() in ("setup", "trace"):
+    if head_tokens and head_tokens[0].lower() in ("setup", "trace", "gc"):
         if "-h" in head_tokens[1:] or "--help" in head_tokens[1:]:
             print(_subcommand_help_text(head_tokens[0].lower()), end="", flush=True)
             raise SystemExit(0)
@@ -295,6 +300,7 @@ def parse_args(argv=None) -> argparse.Namespace:
                "penna skills [名稱|add <來源> [名稱…]|remove <名稱>]　"
                "penna plugin|plugins [list|add|install <來源>|remove <前綴>]　"
                "penna trace inspect|cache|diff|replay|export …（離線診斷、快取歸因、重播與轉訓練資料）　"
+               "penna gc [--dry-run] [--older-than <days>] [--traces] [--all-projects] [--yes]（清理舊對話存檔）　"
                "penna acp（ACP JSON-RPC 2.0 stdio 編輯器協定配接器）")
     p.set_defaults(subcommand="", _tui_conflict=False)
     p.add_argument("--version", action="version", version=f"penna {__version__}")

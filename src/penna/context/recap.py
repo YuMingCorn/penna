@@ -22,8 +22,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol
 
 from penna.config.defaults import int_constant
-from penna.context.compact import content_text as _text
-from penna.context.compact import estimate_text, estimate_tokens
+from penna.context.compact import content_text, estimate_text, estimate_tokens
 
 if TYPE_CHECKING:
     from penna.model.client import ModelClient
@@ -91,14 +90,14 @@ def gather(messages: Sequence[dict[str, Any]], tasks: Iterable[_TaskLike] = (), 
            edit_tools: Collection[str]) -> RecapFacts:
     """從訊息與任務整理出確定性的事實；只讀，不改任何輸入。edit_tools 是改檔工具的名稱（kind == "edit"，由呼叫端從工具登錄表取得：
     context 層不往上 import tools），這些工具呼叫過的檔案才列進「改了哪些檔」。"""
-    users = [t for m in messages if m.get("role") == "user" and (t := _one_line(_text(m.get("content")), 300))]
+    users = [t for m in messages if m.get("role") == "user" and (t := _one_line(content_text(m.get("content")), 300))]
     counts: Counter[str] = Counter()
     files: list[str] = []
     last_reply = ""
     for m in messages:
         if m.get("role") != "assistant":
             continue
-        reply = _one_line(_text(m.get("content")), 300)
+        reply = _one_line(content_text(m.get("content")), 300)
         if reply:
             last_reply = reply
         for name, args in _calls(m):
@@ -112,7 +111,7 @@ def gather(messages: Sequence[dict[str, Any]], tasks: Iterable[_TaskLike] = (), 
     needle = focus.strip().lower()
     if needle:
         for m in messages:
-            text = _one_line(_text(m.get("content")), 200)
+            text = _one_line(content_text(m.get("content")), 200)
             if needle in text.lower() and text not in hits:
                 hits.append(text)
     return RecapFacts(
@@ -136,7 +135,7 @@ def transcript(messages: Sequence[dict[str, Any]], budget: int | None = None) ->
     names: dict[str, str] = {}
     for m in messages:
         role = m.get("role")
-        text = _text(m.get("content")).strip()
+        text = content_text(m.get("content")).strip()
         if role == "user":
             rows.append(f"USER: {text[:4000]}")
         elif role == "assistant":

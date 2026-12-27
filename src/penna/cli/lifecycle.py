@@ -438,6 +438,12 @@ async def teardown_session(
             if trace is not None:
                 trace.record_error(exc, component="cli", operation="aclose", fatal=False)
         fsync_session_wal(agent.scope.session)
+        release_ctrl = getattr(agent.scope.session, "release_controller", None)
+        if callable(release_ctrl):
+            try:
+                release_ctrl()
+            except OSError:
+                logger.debug("Session controller lease release failed", exc_info=True)
         if trace is not None:
             trace.lifecycle("shutdown_complete", status="error" if state.exit_code else "ok", exit_code=state.exit_code)
             trace.close()

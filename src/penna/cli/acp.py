@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
+import binascii
 import json
 import sys
 import threading
@@ -24,6 +26,17 @@ from penna.runtime.agent.agent import (
 )
 from penna.runtime.core.loop import PermissionResult, query
 from penna.utils import events as ev
+from penna.utils.attachments import (
+    IMAGE_EXTENSIONS,
+    MAX_ATTACHMENTS_PER_MESSAGE,
+    SNIFF_BYTES,
+    ImageAttachment,
+    UserAttachment,
+    image_dimensions,
+    is_valid_image,
+    max_image_bytes,
+    sniff_image_type,
+)
 
 ACP_PROTOCOL_VERSION = 1
 
@@ -91,12 +104,6 @@ class JsonRpcError(Exception):
         self.code = code
         self.message = message
         self.data = data
-
-    def to_payload(self) -> dict[str, Any]:
-        err: dict[str, Any] = {"code": self.code, "message": self.message}
-        if self.data is not None:
-            err["data"] = self.data
-        return err
 
 
 def jsonrpc_result(req_id: object, result: object) -> dict[str, Any]:
@@ -254,12 +261,61 @@ def _tool_call_update_payload(
     return update
 
 
-def _extract_prompt_text(blocks: object) -> str:
+_SUPPORTED_IMAGE_MIME_TYPES: frozenset[str] = frozenset(IMAGE_EXTENSIONS.values())
+
+
+def _decode_acp_image_block(block: dict[str, object], index: int) -> ImageAttachment:
+    raw_data = block.get("data")
+    raw_mime = block.get("mimeType")
+    if not isinstance(raw_data, str) or not raw_data.strip():
+        raise JsonRpcError(INVALID_PARAMS, "image content block requires non-empty base64 string 'data'")
+    if not isinstance(raw_mime, str) or not raw_mime.strip():
+        raise JsonRpcError(INVALID_PARAMS, "image content block requires non-empty string 'mimeType'")
+    declared_mime = raw_mime.strip().lower()
+    if declared_mime not in _SUPPORTED_IMAGE_MIME_TYPES:
+        raise JsonRpcError(INVALID_PARAMS, f"Unsupported image mimeType: {declared_mime!r}")
+    try:
+        raw_bytes = base64.b64decode(raw_data.strip(), validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise JsonRpcError(INVALID_PARAMS, f"Invalid base64 image data: {exc}") from exc
+    if not raw_bytes:
+        raise JsonRpcError(INVALID_PARAMS, "Decoded image data is empty")
+    limit = max_image_bytes()
+    if len(raw_bytes) > limit:
+        raise JsonRpcError(
+            INVALID_PARAMS,
+            f"Image exceeds maximum size ({len(raw_bytes):,} > {limit:,} bytes)",
+        )
+    sniffed = sniff_image_type(raw_bytes[:SNIFF_BYTES])
+    if sniffed is None or sniffed not in _SUPPORTED_IMAGE_MIME_TYPES:
+        raise JsonRpcError(INVALID_PARAMS, "Image bytes do not match a supported image format")
+    if sniffed != declared_mime:
+        raise JsonRpcError(
+            INVALID_PARAMS,
+            f"Image mimeType mismatch: declared {declared_mime!r}, sniffed {sniffed!r}",
+        )
+    if not is_valid_image(raw_bytes, sniffed):
+        raise JsonRpcError(INVALID_PARAMS, f"Corrupted or truncated {sniffed} image data")
+    width, height = image_dimensions(raw_bytes, sniffed)
+    ext = next((e for e, m in IMAGE_EXTENSIONS.items() if m == sniffed), ".img")
+    return ImageAttachment(
+        media_type=sniffed,
+        data_b64=base64.b64encode(raw_bytes).decode("ascii"),
+        path="",
+        byte_size=len(raw_bytes),
+        width=width,
+        height=height,
+        name=f"acp-image-{index + 1}{ext}",
+    )
+
+
+def _extract_prompt_inputs(blocks: object) -> tuple[str, list[UserAttachment]]:
     if isinstance(blocks, str):
-        return blocks
+        return blocks, []
     if not isinstance(blocks, list) or not blocks:
         raise JsonRpcError(INVALID_PARAMS, "prompt must be a non-empty array of content blocks")
     parts: list[str] = []
+    attachments: list[UserAttachment] = []
     for block in blocks:
         if not isinstance(block, dict):
             raise JsonRpcError(INVALID_PARAMS, "prompt content block must be an object")
@@ -269,6 +325,13 @@ def _extract_prompt_text(blocks: object) -> str:
             if not isinstance(text, str):
                 raise JsonRpcError(INVALID_PARAMS, "text content block requires string 'text'")
             parts.append(text)
+        elif btype == "image":
+            if len(attachments) >= MAX_ATTACHMENTS_PER_MESSAGE:
+                raise JsonRpcError(
+                    INVALID_PARAMS,
+                    f"Too many image attachments (max {MAX_ATTACHMENTS_PER_MESSAGE})",
+                )
+            attachments.append(_decode_acp_image_block(block, len(attachments)))
         elif btype == "resource":
             res = block.get("resource")
             if isinstance(res, dict) and isinstance(res.get("text"), str):
@@ -282,7 +345,12 @@ def _extract_prompt_text(blocks: object) -> str:
                 parts.append(str(uri))
         else:
             raise JsonRpcError(INVALID_PARAMS, f"Unsupported prompt content block type: {btype!r}")
-    return "\n\n".join(p for p in parts if p)
+    return "\n\n".join(p for p in parts if p), attachments
+
+
+def _extract_prompt_text(blocks: object) -> str:
+    text, _attachments = _extract_prompt_inputs(blocks)
+    return text
 
 
 def _format_plan_entries(state: AcpSessionState, event: ev.TaskChanged) -> list[dict[str, str]]:
@@ -667,7 +735,7 @@ class AcpServer:
             "agentCapabilities": {
                 "loadSession": True,
                 "promptCapabilities": {
-                    "image": False,
+                    "image": True,
                     "audio": False,
                     "embeddedContext": True,
                 },
@@ -721,22 +789,33 @@ class AcpServer:
         state = self._require_session(params)
         if state.active_prompt is not None and not state.active_prompt.done():
             raise JsonRpcError(INVALID_REQUEST, f"Session {state.session_id} already has an active prompt")
-        prompt_text = _extract_prompt_text(params.get("prompt"))
+        prompt_text, attachments = _extract_prompt_inputs(params.get("prompt"))
         state.cancelled = False
         state.active_prompt_id = req_id
-        task = asyncio.create_task(self._run_prompt(req_id, state, prompt_text))
+        task = asyncio.create_task(self._run_prompt(req_id, state, prompt_text, attachments))
         state.active_prompt = task
         self._prompt_tasks.add(task)
         task.add_done_callback(self._prompt_tasks.discard)
 
-    async def _run_prompt(self, req_id: object, state: AcpSessionState, prompt_text: str) -> None:
+    async def _run_prompt(
+        self,
+        req_id: object,
+        state: AcpSessionState,
+        prompt_text: str,
+        attachments: list[UserAttachment] | tuple[UserAttachment, ...] = (),
+    ) -> None:
         done: ev.Done | None = None
         agent = state.agent
         gen = None
         try:
             if agent.lead_model is None and not agent.services.model_pool.is_configured:
                 raise JsonRpcError(INTERNAL_ERROR, "No model configured for Penna")
-            gen = query(prompt_text, agent, can_use_tool=state.permissions.request_permission)
+            gen = query(
+                prompt_text,
+                agent,
+                can_use_tool=state.permissions.request_permission,
+                attachments=attachments,
+            )
             async for event in gen:
                 for update in event_to_acp_updates(event, state):
                     self.send_update(state.session_id, update)
@@ -763,6 +842,21 @@ class AcpServer:
             if state.active_prompt_id == req_id:
                 state.active_prompt = None
                 state.active_prompt_id = None
+
+    def _handle_session_set_mode(self, params: dict[str, object]) -> dict[str, object]:
+        state = self._require_session(params)
+        raw_mode = params.get("modeId")
+        if not isinstance(raw_mode, str) or raw_mode not in AGENT_MODES:
+            raise JsonRpcError(
+                INVALID_PARAMS,
+                f"Invalid modeId: {raw_mode!r}; expected one of {', '.join(AGENT_MODES)}",
+            )
+        state.agent.reconfigure(mode=raw_mode)
+        self.send_update(
+            state.session_id,
+            {"sessionUpdate": "current_mode_update", "currentModeId": raw_mode},
+        )
+        return {"modeId": raw_mode}
 
     def _handle_session_cancel(self, params: dict[str, Any]) -> dict[str, Any]:
         state = self._require_session(params)
@@ -810,6 +904,8 @@ class AcpServer:
                 result = await self._handle_session_new(params)
             elif method == "session/load":
                 result = await self._handle_session_load(params)
+            elif method == "session/set_mode":
+                result = self._handle_session_set_mode(params)
             elif method == "session/cancel":
                 result = self._handle_session_cancel(params)
             else:

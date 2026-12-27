@@ -50,6 +50,7 @@ from penna.context.plugins import (
     set_plugin_enabled,
     set_plugin_exec_approved,
 )
+from penna.context.session_controller import SessionControllerError
 from penna.context.settings import (
     Scope,
     delete_node_across_scopes,
@@ -66,13 +67,7 @@ from penna.context.settings import (
 )
 from penna.model.pool import VALID_ROLES, ModelNodeConfig, ModelPool
 from penna.web.manager import SessionManager
-
-
-async def _json_body(request: Request) -> dict[str, object]:
-    raw: object = await request.json()
-    if not isinstance(raw, dict):
-        raise ValueError("JSON body must be an object.")
-    return {str(k): v for k, v in raw.items()}
+from penna.web.routes_core import read_json_body
 
 
 def _as_scope(raw: object, default: Scope = "user") -> Scope:
@@ -194,6 +189,181 @@ def _project_memory_store(workdir: Path) -> FileMemoryStore:
     return stores[0]
 
 
+def _build_settings_view_sync(manager: SessionManager, workdir: Path) -> dict[str, object]:
+    settings = load_settings(workdir)
+    set_constant_overrides(settings.constants)
+    pool = manager.get_shared_pool(workdir)
+
+    config_items: list[dict[str, object]] = []
+    for key, spec in CONFIG_SPECS.items():
+        if spec.group == "model":
+            continue
+        val = settings.saved_value(key)
+        config_items.append(
+            {
+                "key": key,
+                "kind": spec.kind,
+                "group": spec.group,
+                "description": spec.description,
+                "choices": list(spec.choices),
+                "minValue": spec.min_value,
+                "maxValue": spec.max_value,
+                "secret": spec.secret,
+                "optional": spec.optional,
+                "restartBound": spec.restart_bound,
+                "value": None if spec.secret else val,
+                "displayValue": spec.format(val),
+                "scope": settings.config_scopes.get(key, "default"),
+            }
+        )
+
+    constant_items: list[dict[str, object]] = []
+    for name, cspec in CONSTANTS.items():
+        cur = constant(name)
+        constant_items.append(
+            {
+                "name": name,
+                "kind": "int" if cspec.kind is int else "float",
+                "group": cspec.group,
+                "description": cspec.description,
+                "default": cspec.default,
+                "minimum": cspec.minimum,
+                "maximum": cspec.maximum,
+                "value": cur,
+                "scope": settings.constant_scopes.get(name, "default"),
+                "restartBound": cspec.restart_bound,
+            }
+        )
+
+    nodes_payload = [_serialize_node(pool, n, cfg, workdir) for n, cfg in pool.nodes.items()]
+    routing_payload = {
+        role: {
+            "assigned": pool.routing.get(role) or "",
+            "effective": pool.role_node_name(role),
+        }
+        for role in VALID_ROLES
+    }
+    return {
+        "workdir": str(workdir),
+        "providers": list(PROVIDER_NAMES),
+        "roles": list(VALID_ROLES),
+        "configGroups": [{"id": g.id, "title": g.title, "description": g.description} for g in CONFIG_GROUPS],
+        "constantGroups": [{"id": k, "title": v} for k, v in GROUPS.items()],
+        "config": config_items,
+        "constants": constant_items,
+        "nodes": nodes_payload,
+        "routing": routing_payload,
+        "fallbackOrder": list(pool.fallback_order),
+        "errors": list(settings.errors),
+        "warnings": list(pool.warnings),
+    }
+
+
+def _list_memory_sync(workdir: Path) -> dict[str, object]:
+    store = _project_memory_store(workdir)
+    headers = store.headers()
+    integrity = verify_memory_hashes(store)
+    line_count, byte_count, broken_links, orphans = index_diagnostics(store)
+    index_path = store.root / INDEX_NAME
+    index_content = index_path.read_text(encoding="utf-8-sig", errors="replace") if index_path.is_file() else ""
+    index_sha = file_sha256(index_path) if index_path.is_file() else ""
+    topics = [
+        {
+            "rel": h.rel,
+            "name": h.name,
+            "type": h.type,
+            "description": h.description,
+            "modified": memory_modified_date(h),
+            "age": memory_age_label(memory_modified_date(h)),
+            "mtime": h.mtime,
+        }
+        for h in headers
+    ]
+    # Ensure topic files without frontmatter headers are still visible
+    known = {t["rel"] for t in topics}
+    for rel, path in iter_topic_files(store):
+        if rel not in known:
+            st = path.stat()
+            topics.append(
+                {
+                    "rel": rel,
+                    "name": path.stem,
+                    "type": "project",
+                    "description": "",
+                    "modified": "",
+                    "age": "",
+                    "mtime": st.st_mtime,
+                }
+            )
+    return {
+        "root": str(store.root),
+        "source": store.source,
+        "index": {
+            "content": index_content,
+            "sha256": index_sha,
+            "lineCount": line_count,
+            "byteCount": byte_count,
+            "brokenLinks": broken_links,
+            "orphans": orphans,
+        },
+        "integrity": {
+            "modified": list(integrity.modified),
+            "untracked": list(integrity.untracked),
+            "missing": list(integrity.missing),
+        },
+        "topics": topics,
+    }
+
+
+def _list_plugins_sync(workdir: Path) -> dict[str, object]:
+    settings = load_settings(workdir)
+    discovered = discover_plugins(
+        plugin_paths=settings.plugin_paths,
+        disabled_plugins=settings.disabled_plugins,
+        workdir=workdir,
+        trusted=True,
+        approved_plugin_exec=settings.approved_plugin_exec,
+    )
+    mkts = list_marketplaces()
+    return {
+        "pluginsDir": str(default_plugins_dir()),
+        "packs": [
+            {
+                "prefix": p.prefix,
+                "name": p.name or p.prefix,
+                "version": p.version,
+                "description": p.description,
+                "root": str(p.root),
+                "source": p.source,
+                "scope": p.scope,
+                "enabled": p.enabled,
+                "removable": p.removable,
+                "hasHooks": p.has_hooks,
+                "hasMcp": p.has_mcp,
+                "hooksApproved": p.hooks_approved,
+                "mcpApproved": p.mcp_approved,
+                "skills": [{"qualifiedName": s.qualified_name, "description": s.description, "kind": s.asset_kind} for s in p.skills],
+                "agents": [{"qualifiedName": a.qualified_name, "description": a.description} for a in p.agents],
+                "notices": [{"code": n.code, "severity": n.severity, "message": n.message} for n in p.notices],
+            }
+            for p in discovered.packs
+        ],
+        "notices": [{"code": n.code, "severity": n.severity, "pack": n.pack, "message": n.message} for n in discovered.notices],
+        "marketplaces": [
+            {
+                "name": m.name,
+                "source": m.source,
+                "error": m.error,
+                "entries": [
+                    {"name": e.name, "marketplace": e.marketplace, "version": e.version, "description": e.description}
+                    for e in m.entries
+                ],
+            }
+            for m in mkts
+        ],
+    }
+
+
 def build_manage_routes(manager: SessionManager) -> list[Route]:
     """Build management, models, settings, memory, plugins, rewind, and subagents routes."""
 
@@ -203,79 +373,12 @@ def build_manage_routes(manager: SessionManager) -> list[Route]:
             workdir = _resolve_workdir(manager, project_id)
         except KeyError as exc:
             return JSONResponse({"error": str(exc)}, status_code=404)
-        settings = load_settings(workdir)
-        set_constant_overrides(settings.constants)
-        pool = manager.get_shared_pool(workdir)
-
-        config_items: list[dict[str, object]] = []
-        for key, spec in CONFIG_SPECS.items():
-            if spec.group == "model":
-                continue
-            val = settings.saved_value(key)
-            config_items.append(
-                {
-                    "key": key,
-                    "kind": spec.kind,
-                    "group": spec.group,
-                    "description": spec.description,
-                    "choices": list(spec.choices),
-                    "minValue": spec.min_value,
-                    "maxValue": spec.max_value,
-                    "secret": spec.secret,
-                    "optional": spec.optional,
-                    "restartBound": spec.restart_bound,
-                    "value": None if spec.secret else val,
-                    "displayValue": spec.format(val),
-                    "scope": settings.config_scopes.get(key, "default"),
-                }
-            )
-
-        constant_items: list[dict[str, object]] = []
-        for name, cspec in CONSTANTS.items():
-            cur = constant(name)
-            constant_items.append(
-                {
-                    "name": name,
-                    "kind": "int" if cspec.kind is int else "float",
-                    "group": cspec.group,
-                    "description": cspec.description,
-                    "default": cspec.default,
-                    "minimum": cspec.minimum,
-                    "maximum": cspec.maximum,
-                    "value": cur,
-                    "scope": settings.constant_scopes.get(name, "default"),
-                    "restartBound": cspec.restart_bound,
-                }
-            )
-
-        nodes_payload = [_serialize_node(pool, n, cfg, workdir) for n, cfg in pool.nodes.items()]
-        routing_payload = {
-            role: {
-                "assigned": pool.routing.get(role) or "",
-                "effective": pool.role_node_name(role),
-            }
-            for role in VALID_ROLES
-        }
-        return JSONResponse(
-            {
-                "workdir": str(workdir),
-                "providers": list(PROVIDER_NAMES),
-                "roles": list(VALID_ROLES),
-                "configGroups": [{"id": g.id, "title": g.title, "description": g.description} for g in CONFIG_GROUPS],
-                "constantGroups": [{"id": k, "title": v} for k, v in GROUPS.items()],
-                "config": config_items,
-                "constants": constant_items,
-                "nodes": nodes_payload,
-                "routing": routing_payload,
-                "fallbackOrder": list(pool.fallback_order),
-                "errors": list(settings.errors),
-                "warnings": list(pool.warnings),
-            }
-        )
+        payload = await asyncio.to_thread(_build_settings_view_sync, manager, workdir)
+        return JSONResponse(payload)
 
     async def put_config_setting(request: Request) -> JSONResponse:
         try:
-            body = await _json_body(request)
+            body = await read_json_body(request)
             key = str(body.get("key") or "").strip()
             scope = _as_scope(body.get("scope"), default="user")
             project_id = str(body.get("projectId") or "").strip() or None
@@ -290,6 +393,8 @@ def build_manage_routes(manager: SessionManager) -> list[Route]:
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
         await manager.reload_shared_pool(workdir)
+        if key.lower() in {"skillpaths", "skill_paths", "pluginpaths", "plugin_paths", "disabledplugins", "disabled_plugins", "approvedpluginexec", "approved_plugin_exec"}:
+            await asyncio.to_thread(manager.refresh_and_broadcast_skills, project_id, force=True)
         return JSONResponse({"ok": True, "key": key, "scope": scope})
 
     async def delete_config_setting(request: Request) -> JSONResponse:
@@ -305,12 +410,14 @@ def build_manage_routes(manager: SessionManager) -> list[Route]:
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
         await manager.reload_shared_pool(workdir)
+        if key.lower() in {"skillpaths", "skill_paths", "pluginpaths", "plugin_paths", "disabledplugins", "disabled_plugins", "approvedpluginexec", "approved_plugin_exec"}:
+            await asyncio.to_thread(manager.refresh_and_broadcast_skills, project_id, force=True)
         return JSONResponse({"ok": True, "changed": changed, "key": key, "scope": scope})
 
     async def put_constant_setting(request: Request) -> JSONResponse:
         name = request.path_params["name"]
         try:
-            body = await _json_body(request)
+            body = await read_json_body(request)
             scope = _as_scope(body.get("scope"), default="user")
             project_id = str(body.get("projectId") or "").strip() or None
             workdir = _resolve_workdir(manager, project_id)
@@ -343,7 +450,7 @@ def build_manage_routes(manager: SessionManager) -> list[Route]:
 
     async def upsert_model_node(request: Request) -> JSONResponse:
         try:
-            body = await _json_body(request)
+            body = await read_json_body(request)
             name = str(body.get("name") or "").strip()
             old_name = str(body.get("oldName") or "").strip()
             if not name:
@@ -394,7 +501,7 @@ def build_manage_routes(manager: SessionManager) -> list[Route]:
 
     async def put_model_routes(request: Request) -> JSONResponse:
         try:
-            body = await _json_body(request)
+            body = await read_json_body(request)
             role = str(body.get("role") or "").strip()
             node_name = str(body.get("nodeName") or "").strip()
             scope = _as_scope(body.get("scope"), default="user")
@@ -422,7 +529,7 @@ def build_manage_routes(manager: SessionManager) -> list[Route]:
 
     async def probe_models(request: Request) -> JSONResponse:
         try:
-            body = await _json_body(request) if await request.body() else {}
+            body = await read_json_body(request) if await request.body() else {}
             node_name = str(body.get("name") or "").strip()
             project_id = str(body.get("projectId") or "").strip() or None
             workdir = _resolve_workdir(manager, project_id)
@@ -448,61 +555,8 @@ def build_manage_routes(manager: SessionManager) -> list[Route]:
             workdir = _resolve_workdir(manager, project_id)
         except KeyError as exc:
             return JSONResponse({"error": str(exc)}, status_code=404)
-        store = _project_memory_store(workdir)
-        headers = store.headers()
-        integrity = verify_memory_hashes(store)
-        line_count, byte_count, broken_links, orphans = index_diagnostics(store)
-        index_path = store.root / INDEX_NAME
-        index_content = index_path.read_text(encoding="utf-8-sig", errors="replace") if index_path.is_file() else ""
-        index_sha = file_sha256(index_path) if index_path.is_file() else ""
-        topics = [
-            {
-                "rel": h.rel,
-                "name": h.name,
-                "type": h.type,
-                "description": h.description,
-                "modified": memory_modified_date(h),
-                "age": memory_age_label(memory_modified_date(h)),
-                "mtime": h.mtime,
-            }
-            for h in headers
-        ]
-        # Ensure topic files without frontmatter headers are still visible
-        known = {t["rel"] for t in topics}
-        for rel, path in iter_topic_files(store):
-            if rel not in known:
-                st = path.stat()
-                topics.append(
-                    {
-                        "rel": rel,
-                        "name": path.stem,
-                        "type": "project",
-                        "description": "",
-                        "modified": "",
-                        "age": "",
-                        "mtime": st.st_mtime,
-                    }
-                )
-        return JSONResponse(
-            {
-                "root": str(store.root),
-                "source": store.source,
-                "index": {
-                    "content": index_content,
-                    "sha256": index_sha,
-                    "lineCount": line_count,
-                    "byteCount": byte_count,
-                    "brokenLinks": broken_links,
-                    "orphans": orphans,
-                },
-                "integrity": {
-                    "modified": list(integrity.modified),
-                    "untracked": list(integrity.untracked),
-                    "missing": list(integrity.missing),
-                },
-                "topics": topics,
-            }
-        )
+        payload = await asyncio.to_thread(_list_memory_sync, workdir)
+        return JSONResponse(payload)
 
     async def read_memory_entry(request: Request) -> JSONResponse:
         project_id = request.path_params["project_id"]
@@ -530,7 +584,7 @@ def build_manage_routes(manager: SessionManager) -> list[Route]:
         project_id = request.path_params["project_id"]
         try:
             workdir = _resolve_workdir(manager, project_id)
-            body = await _json_body(request)
+            body = await read_json_body(request)
             rel = str(body.get("rel") or "").strip()
             content = body.get("content")
             if not rel or not isinstance(content, str):
@@ -627,80 +681,36 @@ def build_manage_routes(manager: SessionManager) -> list[Route]:
             workdir = _resolve_workdir(manager, project_id)
         except KeyError as exc:
             return JSONResponse({"error": str(exc)}, status_code=404)
-        settings = load_settings(workdir)
-        discovered = discover_plugins(
-            plugin_paths=settings.plugin_paths,
-            disabled_plugins=settings.disabled_plugins,
-            workdir=workdir,
-            trusted=True,
-            approved_plugin_exec=settings.approved_plugin_exec,
-        )
-        mkts = list_marketplaces()
-        return JSONResponse(
-            {
-                "pluginsDir": str(default_plugins_dir()),
-                "packs": [
-                    {
-                        "prefix": p.prefix,
-                        "name": p.name or p.prefix,
-                        "version": p.version,
-                        "description": p.description,
-                        "root": str(p.root),
-                        "source": p.source,
-                        "scope": p.scope,
-                        "enabled": p.enabled,
-                        "removable": p.removable,
-                        "hasHooks": p.has_hooks,
-                        "hasMcp": p.has_mcp,
-                        "hooksApproved": p.hooks_approved,
-                        "mcpApproved": p.mcp_approved,
-                        "skills": [{"qualifiedName": s.qualified_name, "description": s.description, "kind": s.asset_kind} for s in p.skills],
-                        "agents": [{"qualifiedName": a.qualified_name, "description": a.description} for a in p.agents],
-                        "notices": [{"code": n.code, "severity": n.severity, "message": n.message} for n in p.notices],
-                    }
-                    for p in discovered.packs
-                ],
-                "notices": [{"code": n.code, "severity": n.severity, "pack": n.pack, "message": n.message} for n in discovered.notices],
-                "marketplaces": [
-                    {
-                        "name": m.name,
-                        "source": m.source,
-                        "error": m.error,
-                        "entries": [
-                            {"name": e.name, "marketplace": e.marketplace, "version": e.version, "description": e.description}
-                            for e in m.entries
-                        ],
-                    }
-                    for m in mkts
-                ],
-            }
-        )
+        payload = await asyncio.to_thread(_list_plugins_sync, workdir)
+        return JSONResponse(payload)
 
     async def toggle_plugin_route(request: Request) -> JSONResponse:
         prefix = request.path_params["prefix"]
         try:
-            body = await _json_body(request)
+            body = await read_json_body(request)
             enabled = bool(body.get("enabled", True))
             disabled_list = set_plugin_enabled(prefix, enabled)
         except (ValueError, OSError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
+        await asyncio.to_thread(manager.refresh_and_broadcast_skills, None, force=True)
         return JSONResponse({"ok": True, "prefix": prefix, "enabled": enabled, "disabledPlugins": disabled_list})
 
     async def approve_plugin_exec_route(request: Request) -> JSONResponse:
         prefix = request.path_params["prefix"]
         try:
-            body = await _json_body(request)
+            body = await read_json_body(request)
             approved = bool(body.get("approved", True))
             scope_prefix = str(body.get("scope") or "user").strip().lower()
             key = f"project:{prefix}" if scope_prefix == "project" else prefix
             approved_list = set_plugin_exec_approved(key, approved)
         except (ValueError, OSError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
+        await asyncio.to_thread(manager.refresh_and_broadcast_skills, None, force=True)
         return JSONResponse({"ok": True, "prefix": prefix, "approved": approved, "approvedPluginExec": approved_list})
 
     async def install_plugin_route(request: Request) -> JSONResponse:
         try:
-            body = await _json_body(request)
+            body = await read_json_body(request)
             source = str(body.get("source") or "").strip()
             force = bool(body.get("force", False))
             if not source:
@@ -708,6 +718,7 @@ def build_manage_routes(manager: SessionManager) -> list[Route]:
             pack = await async_install_plugin_pack(source, default_plugins_dir(), force=force)
         except (PluginInstallError, ValueError, OSError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
+        await asyncio.to_thread(manager.refresh_and_broadcast_skills, None, force=True)
         return JSONResponse({"ok": True, "prefix": pack.prefix, "name": pack.name, "version": pack.version})
 
     async def remove_plugin_route(request: Request) -> JSONResponse:
@@ -718,11 +729,12 @@ def build_manage_routes(manager: SessionManager) -> list[Route]:
             return JSONResponse({"error": str(exc)}, status_code=400)
         if not removed:
             return JSONResponse({"error": f"Plugin pack {prefix!r} not found in user plugins directory."}, status_code=404)
+        await asyncio.to_thread(manager.refresh_and_broadcast_skills, None, force=True)
         return JSONResponse({"ok": True, "prefix": prefix})
 
     async def add_marketplace_route(request: Request) -> JSONResponse:
         try:
-            body = await _json_body(request)
+            body = await read_json_body(request)
             source = str(body.get("source") or "").strip()
             force = bool(body.get("force", False))
             if not source:
@@ -759,7 +771,7 @@ def build_manage_routes(manager: SessionManager) -> list[Route]:
         project_id = request.path_params["project_id"]
         session_id = request.path_params["session_id"]
         try:
-            body = await _json_body(request)
+            body = await read_json_body(request)
             scope = str(body.get("scope") or "both").strip().lower()
             raw_msg = body.get("msgIndex")
             raw_cp = body.get("checkpointId")
@@ -771,6 +783,25 @@ def build_manage_routes(manager: SessionManager) -> list[Route]:
                 scope=scope,
                 msg_index=msg_index,
                 checkpoint_id=cp_id,
+            )
+        except SessionControllerError as exc:
+            holder = exc.holder
+            ctrl_payload: dict[str, object] | None = (
+                {
+                    "interface": holder.interface,
+                    "pid": holder.pid,
+                    "leaseId": holder.lease_id,
+                    "acquiredAt": holder.acquired_at,
+                    "epoch": holder.epoch,
+                    "hostname": holder.hostname,
+                    "label": holder.display_label(),
+                }
+                if holder is not None
+                else None
+            )
+            return JSONResponse(
+                {"error": str(exc), "readOnly": True, "controller": ctrl_payload},
+                status_code=409,
             )
         except KeyError as exc:
             return JSONResponse({"error": str(exc)}, status_code=404)
@@ -835,6 +866,75 @@ def build_manage_routes(manager: SessionManager) -> list[Route]:
             return JSONResponse({"error": str(exc)}, status_code=404)
         return JSONResponse({"ok": True, "stopped": stopped})
 
+    async def list_jobs_route(request: Request) -> JSONResponse:
+        project_id = request.path_params["project_id"]
+        session_id = request.path_params["session_id"]
+        try:
+            managed = manager.get_or_load_session(project_id, session_id)
+        except (KeyError, FileNotFoundError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=404)
+        jobs_mgr = managed.agent.services.jobs
+        items: list[dict[str, object]] = []
+        if jobs_mgr is not None:
+            for job in jobs_mgr.jobs.values():
+                pid_val = int(job.proc.pid) if job.proc is not None and job.proc.pid is not None else None
+                exit_code = job.proc.returncode if (job.done and job.proc is not None) else None
+                items.append(
+                    {
+                        "id": job.id,
+                        "command": job.command,
+                        "status": "done" if job.done else "running",
+                        "pid": pid_val,
+                        "startedAt": job.started_at,
+                        "finishedAt": job.finished_at,
+                        "exitCode": exit_code,
+                        "isMonitor": job.monitor is not None,
+                        "tail": job.tail(2000),
+                        "tailLines": list(job.tail_lines(20)),
+                    }
+                )
+        items.sort(key=lambda j: float(j["startedAt"]) if isinstance(j["startedAt"], (int, float)) else 0.0, reverse=True)
+        return JSONResponse({"projectId": project_id, "sessionId": session_id, "jobs": items})
+
+    async def stop_job_route(request: Request) -> JSONResponse:
+        project_id = request.path_params["project_id"]
+        session_id = request.path_params["session_id"]
+        job_id = request.path_params["job_id"]
+        try:
+            managed = manager.get_or_load_session(project_id, session_id)
+        except (KeyError, FileNotFoundError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=404)
+        jobs_mgr = managed.agent.services.jobs
+        if jobs_mgr is None or job_id not in jobs_mgr.jobs:
+            return JSONResponse({"error": f"Background job not found: {job_id}"}, status_code=404)
+        job = jobs_mgr.jobs[job_id]
+        was_running = not job.done
+        message = jobs_mgr.kill(job_id)
+        return JSONResponse({"ok": True, "jobId": job_id, "stopped": was_running, "message": message})
+
+    async def list_tasks_route(request: Request) -> JSONResponse:
+        project_id = request.path_params["project_id"]
+        session_id = request.path_params["session_id"]
+        try:
+            managed = manager.get_or_load_session(project_id, session_id)
+        except (KeyError, FileNotFoundError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=404)
+        store = managed.agent.services.tasks
+        items: list[dict[str, object]] = []
+        if store is not None:
+            for t in store.list():
+                items.append(
+                    {
+                        "id": t.id,
+                        "subject": t.subject,
+                        "status": t.status,
+                        "owner": t.owner,
+                        "blockedBy": list(t.blockedBy),
+                        "updatedAt": t.updated_at or str(t.updatedAt),
+                    }
+                )
+        return JSONResponse({"projectId": project_id, "sessionId": session_id, "tasks": items})
+
     return [
         Route("/api/settings", get_settings_view, methods=["GET"]),
         Route("/api/settings/config", put_config_setting, methods=["PUT"]),
@@ -873,4 +973,11 @@ def build_manage_routes(manager: SessionManager) -> list[Route]:
             stop_subagent_route,
             methods=["POST"],
         ),
+        Route("/api/projects/{project_id}/sessions/{session_id}/jobs", list_jobs_route, methods=["GET"]),
+        Route(
+            "/api/projects/{project_id}/sessions/{session_id}/jobs/{job_id}/stop",
+            stop_job_route,
+            methods=["POST"],
+        ),
+        Route("/api/projects/{project_id}/sessions/{session_id}/tasks", list_tasks_route, methods=["GET"]),
     ]

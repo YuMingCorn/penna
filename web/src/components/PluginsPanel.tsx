@@ -15,9 +15,14 @@ import type { PluginsPayload } from "../types";
 interface PluginsPanelProps {
   projectId: string;
   onNotify: (msg: string, isError?: boolean) => void;
+  onPluginsChanged?: () => void;
 }
 
-export const PluginsPanel: React.FC<PluginsPanelProps> = ({ projectId, onNotify }) => {
+export const PluginsPanel: React.FC<PluginsPanelProps> = ({
+  projectId,
+  onNotify,
+  onPluginsChanged,
+}) => {
   const [data, setData] = useState<PluginsPayload | null>(null);
   const [loading, setLoading] = useState(false);
   const [installSource, setInstallSource] = useState("");
@@ -48,6 +53,7 @@ export const PluginsPanel: React.FC<PluginsPanelProps> = ({ projectId, onNotify 
       const res = await api.installPlugin(source.trim());
       setInstallSource("");
       onNotify(`已安裝插件套件：${res.prefix}`);
+      onPluginsChanged?.();
       await load();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "安裝插件失敗", true);
@@ -60,6 +66,7 @@ export const PluginsPanel: React.FC<PluginsPanelProps> = ({ projectId, onNotify 
     try {
       await api.togglePlugin(prefix, enabled);
       onNotify(`${enabled ? "已啟用" : "已停用"} ${prefix}`);
+      onPluginsChanged?.();
       await load();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "切換插件狀態失敗", true);
@@ -70,6 +77,7 @@ export const PluginsPanel: React.FC<PluginsPanelProps> = ({ projectId, onNotify 
     try {
       await api.approvePluginExec(prefix, approved, "both");
       onNotify(`${approved ? "已核准" : "已撤銷"} ${prefix} 的 Hooks/MCP 執行權限`);
+      onPluginsChanged?.();
       await load();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "更新執行核准失敗", true);
@@ -81,6 +89,7 @@ export const PluginsPanel: React.FC<PluginsPanelProps> = ({ projectId, onNotify 
     try {
       await api.removePlugin(prefix);
       onNotify(`已移除插件 ${prefix}`);
+      onPluginsChanged?.();
       await load();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "移除插件失敗", true);

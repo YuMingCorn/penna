@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import re
 import threading
 from collections.abc import Awaitable, Callable, Iterable
@@ -19,6 +18,7 @@ if TYPE_CHECKING:
     from penna.sandbox.sandbox import SandboxPolicy
     from penna.tools.bash import JobManager
     from penna.tools.files.images import ImageAttachment
+    from penna.tools.lsp import LspProvider
     from penna.tools.remote.backend import RemoteWorkspace
     from penna.utils.events import Event, PermissionRequest
 
@@ -37,9 +37,6 @@ def async_handler(fn: Callable[[_Args, _Ctx], _Res]) -> Callable[[_Args, _Ctx], 
     return run
 
 MCP_TOOL_PREFIX = "mcp__"
-RENDER_ARG_CHARS = 80
-RENDER_RESULT_CHARS = 120
-PRIMARY_ARGS = ("file_path", "path", "command", "pattern", "url", "query", "name", "description", "prompt")
 
 
 @dataclass
@@ -95,6 +92,7 @@ class ToolContext:
     remote: RemoteWorkspace | None = None
     remote_mtimes: dict[str, float] = field(default_factory=dict)
     web_search_counter: CallCounter | None = None
+    lsp: LspProvider | None = None
 
     def report_progress(self, message: str, percent: float | None = None) -> None:
         """報告執行中的進度（例如已讀了多少輸出）。沒有接收者時什麼都不做。"""
@@ -138,8 +136,6 @@ class Tool:
     needs_user: bool = False
     max_output: int = 0                       # 0 = 用 max_output_constant 指定的常數（執行時查詢）
     max_output_constant: str = "TOOL_MAX_OUTPUT"
-    render_call_fn: Callable[[dict[str, Any]], str] | None = None
-    render_result_fn: Callable[["str | ToolOutput"], str | None] | None = None
     changes_files_fn: Callable[[dict[str, Any], str], bool] | None = None
     timeout_s: float | None = None
     normalize_args: Callable[[dict[str, Any]], dict[str, Any]] | None = None
@@ -170,40 +166,6 @@ class Tool:
         if self.changes_files_fn is not None:
             return bool(self.changes_files_fn(args, mode))
         return self.kind in ("edit", "bash", "git_merge") and not self.is_read_only(args)
-
-    def render_call(self, args: dict[str, Any]) -> str:
-        if self.render_call_fn is not None:
-            return self.render_call_fn(args)
-        if not isinstance(args, dict) or not args:
-            return f"{self.name}()"
-        key = self.path_arg if self.path_arg and self.path_arg in args else \
-            next((k for k in PRIMARY_ARGS if k in args), None)
-        if key is not None:
-            shown = str(args[key])
-        else:
-            shown = ", ".join(f"{k}={json.dumps(v, ensure_ascii=False, default=str)}" for k, v in args.items())
-        shown = " ".join(shown.split())
-        if len(shown) > RENDER_ARG_CHARS:
-            shown = shown[:RENDER_ARG_CHARS - 1] + "…"
-        return f"{self.name}({shown})"
-
-    def render_result(self, output: "str | ToolOutput") -> str:
-        if self.render_result_fn is not None:
-            shown = self.render_result_fn(output)
-            if shown is not None:
-                return shown
-        is_error = isinstance(output, ToolOutput) and output.is_error
-        text = output.content if isinstance(output, ToolOutput) else str(output)
-        lines = [ln for ln in text.strip().splitlines() if ln.strip()]
-        if not lines:
-            return "Error: (no output)" if is_error else "(no output)"
-        first = lines[0].strip()
-        if len(first) > RENDER_RESULT_CHARS:
-            first = first[:RENDER_RESULT_CHARS - 1] + "…"
-        if is_error and not first.startswith("Error"):
-            first = f"Error: {first}"
-        more = f" (+{len(lines) - 1} lines)" if len(lines) > 1 else ""
-        return first + more
 
     def schema(self) -> dict[str, Any]:
         return {"type": "function", "function": {

@@ -24,7 +24,7 @@ Penna 於 `src/penna/cli/acp.py` 實作 `ACP_PROTOCOL_VERSION = 1`。回應 `ini
 	"agentCapabilities": {
 		"loadSession": true,
 		"promptCapabilities": {
-			"image": false,
+			"image": true,
 			"audio": false,
 			"embeddedContext": true
 		}
@@ -32,7 +32,7 @@ Penna 於 `src/penna/cli/acp.py` 實作 `ACP_PROTOCOL_VERSION = 1`。回應 `ini
 	"agentInfo": {
 		"name": "penna",
 		"title": "Penna",
-		"version": "0.11.0"
+		"version": "0.12.0"
 	},
 	"authMethods": []
 }
@@ -45,7 +45,8 @@ Penna 於 `src/penna/cli/acp.py` 實作 `ACP_PROTOCOL_VERSION = 1`。回應 `ini
 - `initialize` 協商協定版本與能力。
 - `session/new` 針對 `cwd`（預設為伺服器工作目錄）建立新工作階段、啟動已設定的 MCP 伺服器，並回傳 `sessionId` 與 `modes`。
 - `session/load` 依 `sessionId` 恢復既有工作階段、透過 `session/update` 重播歷史訊息，並回傳 `modes`。
-- `session/prompt` 啟動回合並持續串流更新，直到回傳 `stopReason`。
+- `session/set_mode` 切換工作階段的作用中權限模式（`default`、`acceptEdits`、`auto` 或 `plan`）。
+- `session/prompt` 以文字、內嵌脈絡或經驗證的 base64 `image` 區塊啟動回合，並持續串流更新直到回傳 `stopReason`。
 - `session/cancel` 取消目標工作階段進行中的提示。
 
 伺服器會送出以下訊息給客戶端：

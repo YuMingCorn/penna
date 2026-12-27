@@ -46,21 +46,30 @@ def py_command(script: str, *args: str) -> str:
     return " ".join([f'"{Path(sys.executable).as_posix()}"', script, *args])
 
 
+def task_dir(work: Path, *, home: Path | None = None, list_name: str = "default") -> Path:
+    from penna.utils.project_paths import user_project_dir
+
+    from .harness import _default_home
+
+    resolved_home = home if home is not None else _default_home(work)
+    return user_project_dir(work, home=resolved_home) / "tasks" / list_name
+
+
 def seed_live_task(work: Path, subject: str, *, task_id: str = "1", status: str = "in_progress",
-                   owner: str = "lead") -> Path:
+                   owner: str = "lead", home: Path | None = None) -> Path:
     """Put a task on disk as an earlier request of a still-running session would have left it.
 
     The claim names this test process (alive), so penna does not treat it as left over from a dead session
     and does not put it back to pending at start."""
-    path = work / ".penna" / "tasks" / "default" / f"{task_id}.json"
+    path = task_dir(work, home=home) / f"{task_id}.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({"id": task_id, "subject": subject, "status": status, "owner": owner,
                                 "ownerPid": os.getpid(), "ownerHost": socket.gethostname()}), encoding="utf-8")
     return path
 
 
-def read_task(work: Path, task_id: str = "1") -> dict[str, Any]:
-    data = json.loads((work / ".penna" / "tasks" / "default" / f"{task_id}.json").read_text(encoding="utf-8"))
+def read_task(work: Path, task_id: str = "1", *, home: Path | None = None) -> dict[str, Any]:
+    data = json.loads((task_dir(work, home=home) / f"{task_id}.json").read_text(encoding="utf-8"))
     assert isinstance(data, dict)
     return data
 

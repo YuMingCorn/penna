@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import secrets
-import tempfile
 from pathlib import Path
 
 from rich.console import Console
@@ -38,15 +37,18 @@ from penna.cli.tui_state import AgentCard, Card, ThinkingCard, ToolCard
 from penna.config.defaults import int_constant
 from penna.runtime.subagent.transcript import TimelineSnapshot, ToolItem
 from penna.utils import events as ev
+from penna.utils.private_files import PRIVATE_DIR_MODE
 from penna.utils.temp_files import PRIVATE_TEMP_MODE
 
 
-def spill_output(content: str) -> str:
-    """把超過展開行數上限的工具輸出寫入私密暫存檔（0600），失敗時回傳空字串。"""
+def spill_output(content: str, *, spills_dir: Path | None = None) -> str:
+    """Write oversized output into ``spills_dir`` (0600), returning empty string when unavailable."""
+    if spills_dir is None:
+        return ""
     try:
-        folder = Path(tempfile.gettempdir())
+        spills_dir.mkdir(parents=True, exist_ok=True, mode=PRIVATE_DIR_MODE)
         for _ in range(10):
-            path = folder / f"penna-out-{secrets.token_hex(8)}.txt"
+            path = spills_dir / f"card-{secrets.token_hex(8)}.txt"
             try:
                 fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0), PRIVATE_TEMP_MODE)
                 try:
@@ -67,16 +69,20 @@ def spill_if_needed(
     content: str,
     is_diff: bool = False,
     *,
+    output_path: str = "",
+    spills_dir: Path | None = None,
     cache: dict[tuple[str, str, int], str] | None = None,
     cache_key: tuple[str, str, int] | None = None,
 ) -> str:
-    """Write oversized tool/report output to a private temp file, caching per (agent_id, call_id, len)."""
+    """Reuse ``output_path`` or write oversized output into ``spills_dir``, caching per (agent_id, call_id, len)."""
     if cache is not None and cache_key is not None and cache_key in cache:
         return cache[cache_key]
     if not content or len(output_lines(content, is_diff)) <= int_constant("CARD_EXPANDED_LINES"):
         path = ""
+    elif output_path:
+        path = output_path
     else:
-        path = spill_output(content)
+        path = spill_output(content, spills_dir=spills_dir)
     if cache is not None and cache_key is not None:
         cache[cache_key] = path
     return path
@@ -145,12 +151,13 @@ def tool_item_to_card(
     *,
     agent_id: str = "",
     workdir: Path | None = None,
+    spills_dir: Path | None = None,
     spill_cache: dict[tuple[str, str, int], str] | None = None,
 ) -> ToolCard:
     """Project a runtime ToolItem (including coalesced Read sub-items) into a renderable ToolCard."""
     if item.coalesced:
         subs = tuple(
-            tool_item_to_card(sub, agent_id=agent_id, workdir=workdir, spill_cache=spill_cache)
+            tool_item_to_card(sub, agent_id=agent_id, workdir=workdir, spills_dir=spills_dir, spill_cache=spill_cache)
             for sub in item.coalesced
         )
         return ToolCard(
@@ -175,10 +182,18 @@ def tool_item_to_card(
                 content=item.content,
                 is_error=item.is_error,
                 duration_s=item.duration_s or 0.0,
+                output_path=item.output_path,
             )
         )
         key = (agent_id, item.call_id, len(content)) if agent_id or item.call_id else None
-        spill_path = spill_if_needed(content, is_diff, cache=spill_cache, cache_key=key)
+        spill_path = spill_if_needed(
+            content,
+            is_diff,
+            output_path=item.output_path,
+            spills_dir=spills_dir,
+            cache=spill_cache,
+            cache_key=key,
+        )
         sem = (semantic_summary_for(item.name, content, is_error=item.is_error, meta=meta) or "") if spill_path else ""
         preview, total_chars, total_lines = compact_spilled_preview(content, is_diff, spill_path)
     else:
@@ -205,11 +220,12 @@ def timeline_tool_cards(
     *,
     agent_id: str = "",
     workdir: Path | None = None,
+    spills_dir: Path | None = None,
     spill_cache: dict[tuple[str, str, int], str] | None = None,
 ) -> tuple[ToolCard, ...]:
     """Extract structured ToolCards from a SubagentTimeline snapshot for inline AgentCard expansion."""
     return tuple(
-        tool_item_to_card(item, agent_id=agent_id, workdir=workdir, spill_cache=spill_cache)
+        tool_item_to_card(item, agent_id=agent_id, workdir=workdir, spills_dir=spills_dir, spill_cache=spill_cache)
         for item in snapshot.items
         if isinstance(item, ToolItem)
     )

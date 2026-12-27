@@ -14,11 +14,13 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route, WebSocketRoute
 from starlette.testclient import TestClient
-from starlette.websockets import WebSocket
+from starlette.websockets import WebSocket, WebSocketDisconnect
 
+from penna.context.session import SessionLayout
 from penna.utils import events as ev
 from penna.web.approvals import ApprovalBroker
-from penna.web.hub import HARD_QUEUE_FRAMES, SOFT_QUEUE_FRAMES, WsHub
+from penna.web.hub import HARD_QUEUE_FRAMES, SOFT_QUEUE_FRAMES, WsClient, WsHub
+from penna.web.projects import _SESSION_SUMMARY_CACHE, _scan_one_session
 from penna.web.security import (
     OriginGuardMiddleware,
     PathContainmentError,
@@ -307,3 +309,85 @@ async def test_approval_broker_sibling_resolution_destructive_guard_and_question
     assert answers[0].selected == ["Python"]
 
     await hub.close_all()
+
+
+@pytest.mark.asyncio
+async def test_ws_client_close_and_write_loop_suppress_websocket_disconnect() -> None:
+    class _DisconnectSocket:
+        def __init__(self) -> None:
+            self.close_calls = 0
+
+        async def send_text(self, data: str) -> None:
+            _ = data
+            raise WebSocketDisconnect(code=1006)
+
+        async def close(self, code: int = 1000, reason: str | None = None) -> None:
+            _ = (code, reason)
+            self.close_calls += 1
+            raise WebSocketDisconnect(code=1006)
+
+    sock = _DisconnectSocket()
+    removed: list[WsClient] = []
+    client = WsClient(client_id="disc", socket=sock)
+    client.start(removed.append)
+    assert client.enqueue('{"type":"ping"}', droppable=False) is True
+    await asyncio.sleep(0.01)
+    assert client.closed is True
+    assert removed == [client]
+
+    await client.close()
+    assert sock.close_calls == 1
+
+
+def test_scan_one_session_caches_unchanged_wal_and_invalidates_on_update(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wal = tmp_path / "sess-cache-test.jsonl"
+    msg1 = json.dumps({"kind": "message", "message": {"role": "user", "content": "First question"}})
+    wal.write_text(msg1 + "\n", encoding="utf-8")
+    layout = SessionLayout.from_wal_path(wal)
+
+    real_open = Path.open
+    wal_reads = 0
+
+    def _counting_open(
+        self: Path,
+        mode: str = "r",
+        buffering: int = -1,
+        encoding: str | None = None,
+        errors: str | None = None,
+        newline: str | None = None,
+    ) -> object:
+        nonlocal wal_reads
+        if self == wal and "r" in mode:
+            wal_reads += 1
+        return real_open(self, mode, buffering, encoding, errors, newline)
+
+    _SESSION_SUMMARY_CACHE.clear()
+    monkeypatch.setattr(Path, "open", _counting_open)
+
+    first = _scan_one_session("proj-1", layout)
+    assert first is not None
+    assert first.title == "First question"
+    assert first.message_count == 1
+    assert wal_reads == 1
+
+    # Unchanged WAL hits cache without re-reading disk
+    second = _scan_one_session("proj-1", layout)
+    assert second == first
+    assert wal_reads == 1
+
+    # Appending to WAL changes size (and mtime_ns), invalidating cache entry
+    msg2 = json.dumps({"kind": "message", "message": {"role": "assistant", "content": "Reply"}})
+    wal.write_text(msg1 + "\n" + msg2 + "\n", encoding="utf-8")
+    third = _scan_one_session("proj-1", layout)
+    assert third is not None
+    assert third.message_count == 2
+    assert wal_reads == 2
+
+    # Different project_id for the same path does not return stale project_id entry
+    fourth = _scan_one_session("proj-2", layout)
+    assert fourth is not None
+    assert fourth.project_id == "proj-2"
+    assert wal_reads == 3

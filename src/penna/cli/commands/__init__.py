@@ -41,6 +41,7 @@ if TYPE_CHECKING:
         cmd_diff,
         cmd_jobs,
         cmd_mcp,
+        cmd_takeover,
         cmd_trust,
         last_assistant_text,
     )
@@ -101,6 +102,7 @@ _EXPORT_MAP: dict[str, str] = {
     "cmd_diff": "session_cmd",
     "cmd_jobs": "session_cmd",
     "cmd_mcp": "session_cmd",
+    "cmd_takeover": "session_cmd",
     "cmd_trust": "session_cmd",
     "last_assistant_text": "session_cmd",
     "HIDDEN_CONFIG_UI_KEYS": "settings_cmd",
@@ -167,6 +169,7 @@ __all__ = [
     "cmd_plugins",
     "cmd_rewind",
     "cmd_settings",
+    "cmd_takeover",
     "cmd_trust",
     "command",
     "config_rows",

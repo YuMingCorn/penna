@@ -497,6 +497,7 @@ HIDDEN_CONFIG_UI_KEYS: frozenset[str] = frozenset({
     "api_key",
     "provider",
     "classifier_model",
+    "classifier_two_stage",
     *_MOVED_MODEL_CONFIG_KEYS,
     "memory_select",
     "compact_swap_cap_tokens",

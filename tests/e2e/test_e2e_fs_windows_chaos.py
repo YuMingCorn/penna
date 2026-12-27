@@ -377,10 +377,12 @@ def test_corrupt_or_huge_memory_md_never_crashes_startup(tmp_path: Path, mem_byt
     b"\x80\xff\x00not json",
 ])
 def test_corrupt_task_json_never_crashes_startup_or_tasklist(tmp_path: Path, task_bytes: bytes):
+    from .agent_helpers import task_dir
+
     work = tmp_path / "work"
-    task_dir = work / ".penna" / "tasks" / "default"
-    task_dir.mkdir(parents=True, exist_ok=True)
-    (task_dir / "1.json").write_bytes(task_bytes)
+    tdir = task_dir(work)
+    tdir.mkdir(parents=True, exist_ok=True)
+    (tdir / "1.json").write_bytes(task_bytes)
     script = [use("TaskList", {}), say("SURVIVED_CORRUPT_TASK")]
     with ScriptedModelServer(script, strict=False) as server:
         res = run_penna(work, server, "list tasks", timeout=20.0)
@@ -414,8 +416,9 @@ def test_corrupt_session_jsonl_truncated_trailing_line_repaired_on_resume(tmp_pa
     with sfile.open("ab") as f:
         f.write(b'{"kind": "message", "message": {"role": "user", "content": "cut')
 
+    sid = sfile.parent.name if sfile.name == "session.jsonl" else sfile.stem
     with ScriptedModelServer([say("REPAIRED_TRUNC_OK")]) as server:
-        r2 = run_penna(work, server, "second prompt", "--resume", sfile.stem, home=home, timeout=20.0)
+        r2 = run_penna(work, server, "second prompt", "--resume", sid, home=home, timeout=20.0)
     assert r2.ok, r2.describe()
     _assert_no_traceback(r2)
     assert "REPAIRED_TRUNC_OK" in r2.final_text
@@ -450,8 +453,9 @@ def test_corrupt_session_jsonl_orphan_tool_call_and_truncated_line_repaired_on_r
         f.write((json.dumps(orphan_msg) + "\n").encode("utf-8"))
         f.write(b'{"kind": "message", "partial_crash')
 
+    sid = sfile.parent.name if sfile.name == "session.jsonl" else sfile.stem
     with ScriptedModelServer([say("ORPHAN_REPAIRED_OK")]) as server:
-        r2 = run_penna(work, server, "continue after crash", "--resume", sfile.stem, home=home, timeout=20.0)
+        r2 = run_penna(work, server, "continue after crash", "--resume", sid, home=home, timeout=20.0)
     assert r2.ok, r2.describe()
     _assert_no_traceback(r2)
     assert "ORPHAN_REPAIRED_OK" in r2.final_text
@@ -635,7 +639,7 @@ def _create_escape_dir_link(link_path: Path, target_dir: Path) -> bool:
         if os.name == "nt":
             r = subprocess.run(
                 ["cmd", "/c", "mklink", "/J", str(link_path), str(target_dir)],
-                capture_output=True, text=True, check=False,
+                capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
             )
             return r.returncode == 0
         return False

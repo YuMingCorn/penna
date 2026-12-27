@@ -13,9 +13,40 @@ from benchmarks.core.failure_tags import classify_failure
 from benchmarks.core.telemetry import estimate_cost_usd, parse_penna_stream_jsonl
 
 __all__ = [
+    "INFRA_NOISE_THRESHOLD",
     "HarborImportResult",
     "import_harbor_job",
 ]
+
+INFRA_NOISE_THRESHOLD = 0.01
+
+_INFRA_FAILURE_MARKERS: tuple[str, ...] = (
+    "oomkilled",
+    "out of memory",
+    "cannot allocate memory",
+    "memory limit exceeded",
+    "exit code 137",
+    "exit status 137",
+    "container crash",
+    "container died",
+    "container exited unexpectedly",
+    "containererror",
+    "dockerexception",
+    "docker error",
+    "docker daemon",
+    "failed to start container",
+    "environment setup",
+    "environment_setup",
+    "environmentsetuperror",
+    "env setup failed",
+    "failed to build image",
+    "image pull",
+    "pull access denied",
+    "builderror",
+    "no space left on device",
+)
+
+_INFRA_WORD_RX = re.compile(r"\boom\b")
 
 _DATASET_AXIS_MAP: dict[str, str] = {
     "terminal-bench-science": "terminal_bench_science",
@@ -36,6 +67,36 @@ class HarborImportResult:
     records: list[dict[str, object]]
     trials_imported: int
     warnings: tuple[str, ...]
+    infra_failure_count: int = 0
+    infra_failure_rate: float = 0.0
+    infra_noise_warning: str = ""
+
+
+def _is_infra_failure(
+    record: Mapping[str, object],
+    trial_doc: Mapping[str, object],
+) -> bool:
+    """Detect OOM, container-crash, and environment-setup failures on a failed trial."""
+    if bool(record.get("passed")):
+        return False
+    if _as_int(record.get("rc")) == 137:
+        return True
+    parts: list[str] = [
+        str(record.get("grade_reason") or ""),
+        str(record.get("stderr_tail") or ""),
+    ]
+    exc_raw = trial_doc.get("exception_info")
+    if isinstance(exc_raw, Mapping):
+        parts.append(str(exc_raw.get("exception_type") or exc_raw.get("type") or ""))
+        parts.append(str(exc_raw.get("exception_message") or exc_raw.get("message") or ""))
+    elif exc_raw:
+        parts.append(str(exc_raw))
+    haystack = " ".join(parts).lower()
+    if not haystack.strip():
+        return False
+    if _INFRA_WORD_RX.search(haystack):
+        return True
+    return any(marker in haystack for marker in _INFRA_FAILURE_MARKERS)
 
 
 def _as_int(value: object, default: int = 0) -> int:
@@ -492,6 +553,7 @@ def import_harbor_job(
     records: list[dict[str, object]] = []
     trial_names: list[str] = []
     trial_edit_failures: list[int] = []
+    trial_infra_flags: list[bool] = []
     trial_counter: dict[tuple[str, str], int] = {}
     observed_models: list[str] = []
 
@@ -689,6 +751,7 @@ def import_harbor_job(
         }
         records.append(record)
         trial_edit_failures.append(edit_failures)
+        trial_infra_flags.append(_is_infra_failure(record, trial_doc))
 
     proxy_entries = _load_proxy_log(proxy_log_path, warnings)
     proxy_reconciled = _reconcile_proxy_logs(
@@ -724,6 +787,18 @@ def import_harbor_job(
         max((_as_int(r.get("trial_idx")) + 1 for r in records), default=1),
     )
 
+    infra_failure_count = sum(1 for flag in trial_infra_flags if flag)
+    infra_failure_rate = round(infra_failure_count / len(records), 4) if records else 0.0
+    infra_noise_warning = ""
+    if infra_failure_rate > INFRA_NOISE_THRESHOLD:
+        infra_noise_warning = (
+            f"Infrastructure failure rate {infra_failure_rate * 100:.2f}% "
+            f"({infra_failure_count}/{len(records)} trials) exceeds "
+            f"{INFRA_NOISE_THRESHOLD * 100:.2f}% threshold; results may reflect "
+            "OOM, container crash, or environment setup noise."
+        )
+        warnings.append(infra_noise_warning)
+
     run_meta: dict[str, object] = {
         "source": "harbor",
         "job_name": job_name,
@@ -736,6 +811,9 @@ def import_harbor_job(
         "trials_imported": len(records),
         "n_attempts": max_attempts,
         "proxy_reconciled": proxy_reconciled,
+        "infra_failure_count": infra_failure_count,
+        "infra_failure_rate": infra_failure_rate,
+        "infra_noise_warning": infra_noise_warning,
         "imported_at_utc": datetime.now(timezone.utc).isoformat(),
     }
 
@@ -744,4 +822,7 @@ def import_harbor_job(
         records=records,
         trials_imported=len(records),
         warnings=tuple(warnings),
+        infra_failure_count=infra_failure_count,
+        infra_failure_rate=infra_failure_rate,
+        infra_noise_warning=infra_noise_warning,
     )

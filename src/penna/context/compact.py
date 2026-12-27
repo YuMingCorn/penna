@@ -50,6 +50,16 @@ from penna.context.compact_clearing import (
     unread_results,
     without_images,
 )
+from penna.context.compact_incremental import (
+    FOCUS_HINT_SLOT,
+    INCREMENTAL_SUMMARY_PROMPT,
+    SUMMARY_PROMPT,
+    incremental_summary_instruction,
+    kept_tail_note,
+    sanitize_summary_tags,
+    split_anchored_summary,
+    summary_instruction,
+)
 from penna.context.rehydration import (
     RECOVERY_HEADER_END,
     RehydratedFile,
@@ -63,6 +73,7 @@ from penna.context.rehydration import (
     render_rehydrated_files,
 )
 from penna.utils import events as ev
+from penna.utils.async_ops import accepts_kwarg
 from penna.utils.attachments import extract_text_from_content
 from penna.utils.json_text import loads_untrusted
 from penna.utils.stream_flags import without_runaway_cap
@@ -75,27 +86,6 @@ _READ_ROW = re.compile(r"^ *(\d+)\t(.*)$", re.M)
 _bounded_digest = bounded_digest
 _read_row_bounds = read_row_bounds
 _str_json_body_quarters = str_json_body_quarters
-
-FOCUS_HINT_SLOT = "{{OPTIONAL_FOCUS_HINT}}"
-SUMMARY_PROMPT = """## Context Compaction
-Produce a high-fidelity handoff state so the agent can seamlessly continue without re-asking the user.
-Do NOT execute tools or answer the user — output ONLY the structured summary below.
-{{OPTIONAL_FOCUS_HINT}}
-
-### Strict Rules
-- **Preserve verbatim**: exact file paths, symbol/function names, error codes, CLI commands, and key constraints from user messages. Never paraphrase identifiers.
-- **Final state only**: for every modified file, record its **current final state** (key behavior, interfaces, invariants). NEVER list superseded intermediate edit-by-edit history.
-- **Drop noise**: omit superseded attempts, verbose logs, and raw file contents that can be re-read.
-- **Separate facts from guesses**: mark what is verified (e.g., tests passed) vs. still hypotheses.
-
-### Required Sections
-1. **User Goal & Constraints**: Core request plus all key user corrections/preferences in chronological order.
-2. **Verified Decisions & Architecture**: Key technical choices made and why.
-3. **Touched Files & Exact Symbols**: `path:line` + symbol names + each modified file's **current final state** (key behavior, interfaces, invariants; do NOT list superseded edit-by-edit chronology; keep critical short snippets verbatim).
-4. **Errors & Resolutions**: Root causes hit and confirmed fixes (prevent repeating dead ends).
-5. **Task State**: `[x]` completed (outcomes only) / `[ ]` pending / current blocker.
-6. **Immediate Next Step**: Exact action to resume right now, grounded in the latest user intent."""
-
 
 # ---- Precompute strategy: the nine-section Summary (used only under the precompute strategy; SUMMARY_PROMPT above
 # ---- stays the synchronous strategy's prompt, word for word) --------------------------------------------------------
@@ -287,6 +277,7 @@ class CompactionConfig:
     precompute_at: int = 0          # the Precompute Point (0 under sync)
     shard_min_tokens: int = field(default_factory=lambda: int_constant("COMPACT_SHARD_MIN_TOKENS"))
     user_messages_budget: int = field(default_factory=lambda: int_constant("COMPACT_USER_MESSAGES_BUDGET"))
+    incremental_merge: bool = True
 
     def __post_init__(self) -> None:
         if self.strategy not in COMPACTION_STRATEGIES:
@@ -295,13 +286,21 @@ class CompactionConfig:
             object.__setattr__(self, "precompute_at", max(1, int(self.summarize_at * float_constant("COMPACT_PRECOMPUTE_RATIO"))))
 
     @classmethod
-    def for_window(cls, context_tokens: int, clear_cap: int = 0, summary_cap: int = 0,
-                   clear_ratio: float | None = None,
-                   summary_ratio: float | None = None,
-                   reserve_output_tokens: int | None = None, strategy: str = "sync",
-                   precompute_ratio: float | None = None, swap_cap: int | None = None,
-                   shard_min_tokens: int | None = None,
-                   user_messages_budget: int | None = None) -> "CompactionConfig":
+    def for_window(
+        cls,
+        context_tokens: int,
+        clear_cap: int = 0,
+        summary_cap: int = 0,
+        clear_ratio: float | None = None,
+        summary_ratio: float | None = None,
+        reserve_output_tokens: int | None = None,
+        strategy: str = "sync",
+        precompute_ratio: float | None = None,
+        swap_cap: int | None = None,
+        shard_min_tokens: int | None = None,
+        user_messages_budget: int | None = None,
+        incremental_merge: bool = True,
+    ) -> "CompactionConfig":
         default_clear, default_summary = float_constant("COMPACT_SOFT_RATIO"), float_constant("COMPACT_HARD_RATIO")
         eff_clear = _valid_ratio(default_clear if clear_ratio is None else clear_ratio, default_clear)
         eff_summary = _valid_ratio(default_summary if summary_ratio is None else summary_ratio, default_summary)
@@ -339,7 +338,7 @@ class CompactionConfig:
                    policy=WindowPolicy(eff_clear, eff_summary, clear_cap, summary_cap, reserve_output_tokens,
                                        eff_precompute, max(0, swap_cap)),
                    strategy=strategy, precompute_at=precompute_at, shard_min_tokens=shard_min_tokens,
-                   user_messages_budget=user_messages_budget)
+                   user_messages_budget=user_messages_budget, incremental_merge=incremental_merge)
 
     def as_sync(self, context_tokens: int) -> "CompactionConfig":
         """The same settings under the synchronous strategy. Subagents never use precompute (Q15), so they get the clear
@@ -486,15 +485,6 @@ class MessageTokenMemo:
 
 
 MAX_TAIL_TOOL_ROUNDS = 6
-_SUMMARY_CONTROL_TAG_RX = re.compile(r"</?\s*(?:conversation-summary|end-of-recovery-header)\s*/?>", re.IGNORECASE)
-
-
-def sanitize_summary_tags(text: str) -> str:
-    """Strip model-emitted summary/recovery boundary tags so wrapping never produces nested or duplicate tags."""
-    if not text:
-        return text
-    cleaned = _SUMMARY_CONTROL_TAG_RX.sub("", text)
-    return re.sub(r"\n{3,}", "\n\n", cleaned).strip()
 
 
 def is_context_overflow(exc: BaseException) -> bool:
@@ -502,16 +492,6 @@ def is_context_overflow(exc: BaseException) -> bool:
         return True
     msg = str(exc).lower()
     return any(k in msg for k in OVERFLOW_MARKERS) and ("token" in msg or "context" in msg or "length" in msg)
-
-
-_NO_TOOL_NOTE = "This request lists the same tools as the conversation only so the server can reuse its cache; call no tool."
-
-
-def summary_instruction(extra_instructions: str = "", kept_note: str = "") -> str:
-    """SUMMARY_PROMPT with its focus slot filled: the kept-tail note, then the user's /compact instructions.
-    With neither, the slot line goes away."""
-    hint = "\n".join(x for x in (kept_note, f"Focus: {extra_instructions}" if extra_instructions else "") if x)
-    return SUMMARY_PROMPT.replace(FOCUS_HINT_SLOT + "\n", f"{hint}\n" if hint else "")
 
 
 def _with_instruction(messages: list[dict[str, Any]], instruction: str) -> list[dict[str, Any]]:
@@ -525,28 +505,6 @@ def _with_instruction(messages: list[dict[str, Any]], instruction: str) -> list[
             merged["content"] = f"{content or ''}\n\n{instruction}"
         return [*messages[:-1], merged]
     return [*messages, {"role": "user", "content": instruction}]
-
-
-def _message_head(message: dict[str, Any], limit: int = 80) -> str:
-    content = message.get("content")
-    if isinstance(content, list):
-        content = " ".join(str(p.get("text") or "") for p in content if isinstance(p, dict))
-    head = " ".join(str(content or "").split())
-    if not head and message.get("tool_calls"):
-        fn = message["tool_calls"][0].get("function") or {}
-        head = f"{fn.get('name', '')} {fn.get('arguments', '')}".strip()
-    return head[:limit]
-
-
-def kept_tail_note(first_kept: dict[str, Any] | None, count: int, *, tools_listed: bool = True) -> str:
-    """摘要請求裡，告訴模型最新的幾則訊息會逐字留在摘要之後，不必摘要；引出第一則的開頭讓模型找得到起點。
-    tools_listed：請求沿用主對話的前綴、列著工具清單（只為了吃快取）時，加一句不要呼叫工具；冷請求不帶工具，不加。"""
-    kept = ""
-    if first_kept is not None and count > 0:
-        kept = (f"The newest {count} messages stay in the conversation word for word after your summary, starting at the "
-                f"{first_kept.get('role', 'user')} message that begins {json.dumps(_message_head(first_kept), ensure_ascii=False)}. "
-                "Summarize only what comes before that message. ")
-    return kept + (_NO_TOOL_NOTE if tools_listed else "")
 
 
 class SummaryCut(RuntimeError):
@@ -602,12 +560,25 @@ async def _read_stream(stream: AsyncIterator[ev.Event], on_usage: Callable[[int,
     return StreamReply("".join(parts).strip(), called, cut)
 
 
+def _open_summary_stream(
+    model: "ModelClient",
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]],
+    sampling: object | None,
+) -> AsyncIterator[ev.Event]:
+    if sampling is not None and accepts_kwarg(model.stream, "sampling"):
+        stream_fn: Callable[..., AsyncIterator[ev.Event]] = model.stream
+        return stream_fn(messages, tools, sampling=sampling)
+    return model.stream(messages, tools)
+
+
 async def summarize(model: "ModelClient", system_prompt: str, messages: list[dict[str, Any]], extra_instructions: str = "",
-                    on_usage: Callable[[int, int], None] | None = None, instruction: str | None = None) -> str:
+                    on_usage: Callable[[int, int], None] | None = None, instruction: str | None = None,
+                    *, sampling: object | None = None) -> str:
     req = [{"role": "system", "content": system_prompt},
            *_with_instruction(messages, summary_instruction(extra_instructions) if instruction is None else instruction)]
     record = None if on_usage is None else lambda p, c, _cached: on_usage(p, c)
-    reply = await _read_stream(model.stream(req, []), record)
+    reply = await _read_stream(_open_summary_stream(model, req, [], sampling), record)
     if reply.cut:
         raise SummaryCut(f"摘要被截斷：{reply.cut}")
     if not reply.text:
@@ -616,11 +587,12 @@ async def summarize(model: "ModelClient", system_prompt: str, messages: list[dic
 
 
 async def summarize_on_main_prefix(model: "ModelClient", main_messages: list[dict[str, Any]], tools: list[dict[str, Any]],
-                                   instruction: str, on_usage: Callable[[int, int, int], None] | None = None) -> str | None:
+                                   instruction: str, on_usage: Callable[[int, int, int], None] | None = None,
+                                   *, sampling: object | None = None) -> str | None:
     """摘要請求 = 主對話下一次會送的請求（含系統提示）加一段摘要指示，工具清單也一樣：伺服器的前綴快取整段都吃得到。
     最後一則是還沒送過的 user 訊息時把指示併進去（不產生連續兩則 user）。模型還是回了工具呼叫、空白，或回覆被截斷
     （重複迴圈保護中止、長度上限）就回傳 None，由呼叫端退回冷請求。"""
-    reply = await _read_stream(model.stream(_with_instruction(main_messages, instruction), tools), on_usage)
+    reply = await _read_stream(_open_summary_stream(model, _with_instruction(main_messages, instruction), tools, sampling), on_usage)
     return None if reply.called or reply.cut or not reply.text else reply.text
 
 
@@ -631,10 +603,11 @@ def join_instruction(messages: list[dict[str, Any]], instruction: str) -> list[d
 
 async def read_summary_reply(model: "ModelClient", request: list[dict[str, Any]], tools: list[dict[str, Any]],
                              on_usage: Callable[[int, int, int], None] | None = None,
-                             on_first_event: Callable[[], None] | None = None) -> tuple[str, str]:
+                             on_first_event: Callable[[], None] | None = None,
+                             *, sampling: object | None = None) -> tuple[str, str]:
     """One summary request of the precompute strategy. Returns (text, "") or ("", why the reply does not count):
     the model called a tool, wrote nothing, or the reply was cut (the repetition guard stopped it, or a length limit)."""
-    reply = await _read_stream(model.stream(request, tools), on_usage, on_first_event)
+    reply = await _read_stream(_open_summary_stream(model, request, tools, sampling), on_usage, on_first_event)
     if reply.called:
         return "", "the model called a tool"
     if reply.cut:
@@ -956,10 +929,12 @@ def shorten_message(message: dict[str, Any], head: int | None = None) -> dict[st
 def shrink_for_summary(messages: list[dict[str, Any]], max_tokens: int, *, session_path: str = "") -> list[dict[str, Any]]:
     if max_tokens <= 0 or estimate_tokens(messages) <= max_tokens:
         return messages
-    out = [shorten_message(m) for m in messages]
-    suffix = _suffix_tokens(out)
-    if suffix[0] <= max_tokens:
-        return out
+    shrink_head = int_constant("COMPACT_SHRINK_HEAD_CHARS")
+    for head in (shrink_head, shrink_head // 4, shrink_head // 20):
+        out = [shorten_message(m, head) for m in messages]
+        suffix = _suffix_tokens(out)
+        if suffix[0] <= max_tokens:
+            return out
     starts = _turn_starts(out)
     note_cost = 60
     start = next((i for i in starts if suffix[i] + note_cost <= max_tokens), starts[-1] if starts else 0)
@@ -969,13 +944,6 @@ def shrink_for_summary(messages: list[dict[str, Any]], max_tokens: int, *, sessi
     else:
         note = f"[較早的 {start} 則訊息太長，摘要時省略；完整內容在對話存檔]"
     rest = out[start:]
-    rest_tokens = suffix[start]
-    shrink_head = int_constant("COMPACT_SHRINK_HEAD_CHARS")
-    for head in (shrink_head // 4, shrink_head // 20):
-        if rest_tokens + note_cost <= max_tokens:
-            break
-        rest = [shorten_message(m, head) for m in messages[start:]]
-        rest_tokens = estimate_tokens(rest)
     if rest and rest[0].get("role") == "user":   # 不產生兩則連續的 user 訊息（嚴格的 chat template 會報錯）
         first_content = rest[0].get("content")
         if isinstance(first_content, list):
@@ -1603,6 +1571,7 @@ __all__ = [
     "EXTERNALIZABLE_INPUT_TOOLS",
     "FOCUS_HINT_SLOT",
     "IMAGE_OMITTED_MARKER",
+    "INCREMENTAL_SUMMARY_PROMPT",
     "KEPT_INTRO",
     "KEPT_TOOLS",
     "MAX_TAIL_TOOL_ROUNDS",
@@ -1643,6 +1612,7 @@ __all__ = [
     "extract_tail_file_paths",
     "fit_tool_results",
     "image_count",
+    "incremental_summary_instruction",
     "is_cleared",
     "is_context_overflow",
     "is_cut_reason",
@@ -1665,6 +1635,7 @@ __all__ = [
     "shard_instruction",
     "shorten_message",
     "shrink_for_summary",
+    "split_anchored_summary",
     "strip_tail_noise",
     "summarize",
     "summarize_on_main_prefix",

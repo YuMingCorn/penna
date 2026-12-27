@@ -29,7 +29,7 @@ from penna.cli.render import (
 from penna.cli.theme import current_theme
 from penna.config.primitives import mask_url_password
 from penna.context.compact import MessageTokenMemo, estimate_text, estimate_tokens
-from penna.context.session import Session, is_subagent_session, sessions_dir
+from penna.context.session import Session, list_session_layouts, sessions_dir
 from penna.model.dialect import WindowFact
 from penna.model.pricing import estimate_cost_usd, format_cost_usd, format_rate_per_mtok
 from penna.utils.humanize import fmt_tokens_si
@@ -265,13 +265,14 @@ def _session_day(stem: str) -> str | None:
 def collect_stats(workdir: Path, *, workspace_key: str | None = None) -> HistoryStats:
     st = HistoryStats()
     d = sessions_dir(workdir, workspace_key=workspace_key)
-    if not d.is_dir():
+    try:
+        layouts = list_session_layouts(d)
+    except OSError:
         return st
-    for path in sorted(d.glob("*.jsonl")):
-        if is_subagent_session(path):
-            continue
+    for layout in layouts:
+        path = layout.wal_path
         st.sessions += 1
-        day, requests = _session_day(path.stem), 0
+        day, requests = _session_day(layout.session_id), 0
         try:
             lines = path.read_text(encoding="utf-8", errors="replace").split("\n")
         except OSError:
@@ -304,7 +305,7 @@ def collect_stats(workdir: Path, *, workspace_key: str | None = None) -> History
         if day and requests:
             st.days[day] += requests
         if requests > st.longest.requests:
-            st.longest = LongestSession(path.stem, requests)
+            st.longest = LongestSession(layout.session_id, requests)
     return st
 
 

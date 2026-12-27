@@ -29,12 +29,12 @@ from penna.cli.panels.common import (
     clip,
     config_fingerprint,
     cursor_view,
+    cwidth,
     fit,
     probe_detail,
     probe_status,
     selected_view,
 )
-from penna.cli.panels.common import cwidth as _cwidth
 from penna.cli.panels.widgets import (
     ActionButton,
     ConfirmSpec,
@@ -984,13 +984,6 @@ class SettingsPanel:
         self.rows = self._rows_fn()
         self._cache.clear()
 
-    def probe_selected(self) -> None:
-        name = self.selected_model_node()
-        if name is None:
-            self.message = (MUTED, "請先選擇要探測的節點，或使用 [全部探測]")
-            return
-        self._start_probes([name])
-
     def probe_all(self) -> None:
         names = [n.name for n in self.models_snap.nodes]
         if not names:
@@ -1341,8 +1334,8 @@ class SettingsPanel:
         cur_kind, cur_val = self.current_model_row()
         nodes = self.models_snap.nodes
         routes = self._routes_dict()
-        role_w = max(_cwidth(r) for r in VALID_ROLES) + 2
-        name_w = min(20, max([_cwidth(n.name) for n in nodes] + [4]) + 2)
+        role_w = max(cwidth(r) for r in VALID_ROLES) + 2
+        name_w = min(20, max([cwidth(n.name) for n in nodes] + [4]) + 2)
         in_body = self.zone == "body"
         lines: list[Fragments] = [[("bold", " 節點")]]
         cursor_start = 0
@@ -1439,15 +1432,15 @@ class SettingsPanel:
         prefix_title = f"── {title} "
         if desc:
             full = f"── {title} · {desc} "
-            if _cwidth(full) <= width:
-                return [(MUTED, full + "─" * max(0, width - _cwidth(full)))]
+            if cwidth(full) <= width:
+                return [(MUTED, full + "─" * max(0, width - cwidth(full)))]
             head = f"── {title} · "
-            room = width - _cwidth(head) - 1
+            room = width - cwidth(head) - 1
             if room >= 6:
                 short_desc = fit(desc, room).rstrip()
                 line = f"{head}{short_desc} "
-                return clip([(MUTED, line + "─" * max(0, width - _cwidth(line)))], width)
-        return clip([(MUTED, prefix_title + "─" * max(0, width - _cwidth(prefix_title)))], width)
+                return clip([(MUTED, line + "─" * max(0, width - cwidth(line)))], width)
+        return clip([(MUTED, prefix_title + "─" * max(0, width - cwidth(prefix_title)))], width)
 
     def _config_footer(self, cur: ConfigRow, width: int) -> Fragments:
         facts: list[str] = []
@@ -1507,13 +1500,13 @@ class SettingsPanel:
 
     def _config_column_layout(self, width: int) -> tuple[int, int, int, int]:
         key_source = self.rows
-        key_w = min(24, max([_cwidth(MODEL_SCOPE_ROW)] + [_cwidth(r.key) for r in key_source]) + 1)
-        scope_w = min(17, max([_cwidth(READ_ONLY_USER_SCOPE)] + [_cwidth(r.scope) for r in key_source]) + 1)
+        key_w = min(24, max([cwidth(MODEL_SCOPE_ROW)] + [cwidth(r.key) for r in key_source]) + 1)
+        scope_w = min(17, max([cwidth(READ_ONLY_USER_SCOPE)] + [cwidth(r.scope) for r in key_source]) + 1)
         mark_w = 5 if any(r.restart_bound for r in key_source) else 0
         longest = max(
-            [sum(_cwidth(f" {sc} ") for sc in UI_SCOPE_CYCLE)]
+            [sum(cwidth(f" {sc} ") for sc in UI_SCOPE_CYCLE)]
             + [
-                _cwidth(slider_value_label(r.slider, r.current) if r.kind == "slider" and r.slider is not None else r.shown)
+                cwidth(slider_value_label(r.slider, r.current) if r.kind == "slider" and r.slider is not None else r.shown)
                 for r in key_source
             ],
         ) + 14
@@ -1584,7 +1577,7 @@ class SettingsPanel:
         if span is not None:
             return selected_view(self.field.text, span, self.field.cursor_position, width)
         before, at, after = cursor_view(self.field.text, self.field.cursor_position, width)
-        used = _cwidth(before) + _cwidth(at) + _cwidth(after)
+        used = cwidth(before) + cwidth(at) + cwidth(after)
         return [("underline", before), (CURSOR_MARK, ""), ("reverse", at), ("underline", after),
                 ("", " " * max(0, width - used))]
 
@@ -1598,10 +1591,10 @@ class SettingsPanel:
 
     def _constants_column_layout(self, width: int) -> tuple[int, int, int, int, int, bool, bool]:
         every = self.constant_rows                      # 欄寬依全部的常數算，篩選時欄位不會跳動
-        name_w0 = min(46, max(_cwidth(r.name) for r in every) + 1)
-        val_w = min(14, max(_cwidth(r.shown) for r in every) + 1)
-        def_w = min(15, max(_cwidth(r.default) for r in every) + 1)
-        bounds_w = min(26, max(_cwidth(r.bounds) for r in every) + 1)
+        name_w0 = min(46, max(cwidth(r.name) for r in every) + 1)
+        val_w = min(14, max(cwidth(r.shown) for r in every) + 1)
+        def_w = min(15, max(cwidth(r.default) for r in every) + 1)
+        bounds_w = min(26, max(cwidth(r.bounds) for r in every) + 1)
         src_w, mark_w = 9, 6
         show_bounds = show_default = True
         name_w = width - 2 - val_w - src_w - def_w - bounds_w - mark_w
@@ -1648,10 +1641,10 @@ class SettingsPanel:
             else:
                 rst_style = f"reverse bold fg:{raw_acc}" if self.strip.action_id == "reset" else f"bold {WARN}"
                 suffix = [("", " "), (rst_style, "[還原預設]")]
-            suffix_w = sum(_cwidth(t) for _, t in suffix)
+            suffix_w = sum(cwidth(t) for _, t in suffix)
             left_room = max(0, width - suffix_w)
             left_frags = clip(line, left_room)
-            used = sum(_cwidth(t) for _, t in left_frags)
+            used = sum(cwidth(t) for _, t in left_frags)
             if used < left_room:
                 left_frags.append(("", " " * (left_room - used)))
             return clip(left_frags + suffix, width)
@@ -1705,7 +1698,7 @@ class SettingsPanel:
         for kind, i in entries[top:top + list_h]:
             r = rows[i]
             if kind == "h":
-                out.append([(MUTED, f"── {r.group} " + "─" * max(0, width - 4 - _cwidth(r.group)))])
+                out.append([(MUTED, f"── {r.group} " + "─" * max(0, width - 4 - cwidth(r.group)))])
             else:
                 out.append(self._constant_row_line(r, in_body and i == cur_idx, layout, accent, width))
         body = [filter_line, clip(header, width)] + out

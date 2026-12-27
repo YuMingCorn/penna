@@ -74,6 +74,7 @@ _LAZY_IMPORTS: dict[str, tuple[str, str | None]] = {
     "render_approval_preview": ("penna.cli.render", "render_approval_preview"),
     "load_env": ("penna.context.config", "load_env"),
     "load_settings": ("penna.context.settings", "load_settings"),
+    "sweep_stale_temp_artifacts": ("penna.context.session_gc", "sweep_stale_temp_artifacts"),
     "ensure_workspace_trust": ("penna.cli.trust_gate", "ensure_workspace_trust"),
     "ensure_remote_workspace_trust": ("penna.cli.trust_gate", "ensure_remote_workspace_trust"),
     "ev": ("penna.utils.events", None),
@@ -151,6 +152,8 @@ def _attr(name: Literal["CLASSIFIER_DISABLED_JUDGES_REASON", "CLASSIFIER_UNAVAIL
 def _attr(name: Literal["load_env"]) -> Callable[[], LoadedEnv]: ...
 @overload
 def _attr(name: Literal["load_settings"]) -> Callable[..., Settings]: ...
+@overload
+def _attr(name: Literal["sweep_stale_temp_artifacts"]) -> Callable[[], object]: ...
 @overload
 def _attr(name: Literal["mode_changes"]) -> Callable[[str, str], dict[str, Any]]: ...
 @overload
@@ -256,7 +259,7 @@ async def _start_sandbox_proxy(agent: Agent) -> SandboxAllowlistProxy | None:
 
     proxy = SandboxAllowlistProxy(allowed_domains=policy.allowed_domains)
     proxy_url = await proxy.start()
-    updated_policy = replace(policy, proxy_url=proxy_url)
+    updated_policy = replace(policy, proxy_url=proxy_url, proxy_uds_path=proxy.uds_path)
     agent.services.sandbox_proxy = proxy
     agent.services.sandbox_policy = updated_policy
     if agent.services.hooks is not None:
@@ -419,7 +422,7 @@ def _attach_workspace_features(
     remote: RemoteWorkspace | None,
     remote_instructions: Sequence[InstructionFile],
 ) -> None:
-    from penna.context.config import legacy_dirs, user_project_dir
+    from penna.context.config import legacy_dirs
     from penna.context.memory.store import resolve_stores
     from penna.context.plugins import approved_plugin_hooks, approved_plugin_mcp
     from penna.context.project import ProjectContext
@@ -479,10 +482,9 @@ def _attach_workspace_features(
     for line in agent.scope.session.recovery.notices():
         console.print(text_cls(line, style="yellow"), soft_wrap=True)
 
-    tasks = (
-        TaskStore(user_project_dir(workspace_key) / "tasks" / cfg.task_list)
-        if workspace_key is not None
-        else TaskStore.for_workdir(cfg.workdir, cfg.task_list)
+    tasks = TaskStore.for_workdir(
+        workspace_key if workspace_key is not None else cfg.workdir,
+        cfg.task_list,
     )
     if released := tasks.release_dead_claims():
         named = "、".join(f"#{t.id} {t.subject[:30]}" for t in released[:5])
@@ -594,7 +596,12 @@ def build(
         perms.classifier = None
         perms.classifier_disabled_reason = _attr("CLASSIFIER_UNAVAILABLE_ROUTE_REASON")
     else:
-        perms.classifier = PermissionClassifier(classifier_model, timeout=cfg.classifier_timeout, pool=pool)
+        perms.classifier = PermissionClassifier(
+            classifier_model,
+            timeout=cfg.classifier_timeout,
+            pool=pool,
+            two_stage=bool(cfg.classifier_two_stage),
+        )
         perms.classifier_disabled_reason = ""
     perms.classifier_fail_limit = cfg.classifier_fail_limit
     perms.classifier_retry_after = cfg.classifier_retry_after
@@ -776,7 +783,7 @@ def make_permission_prompt(console: Console, renderer: Renderer, router: object,
             suggestion = ", ".join("修改這個資料夾裡的檔案，penna 設定、.git、.env、AGENTS.md 除外" if s == "Edit(./**)" else s
                                    for s in req.suggestion) if can_always else ""
             if can_always:
-                where = "會嘗試寫進 .penna/settings.local.json，之後都不再問" if req.persist else "本次對話有效"
+                where = "會嘗試寫進 ~/.penna/projects/.../settings.local.json，之後都不再問" if req.persist else "本次對話有效"
                 console.print(text_cls(f"  [a] 會一律允許：{suggestion}（{where}）", style="dim"), soft_wrap=True)
             choices = [
                 choice_cls("y", "允許"),

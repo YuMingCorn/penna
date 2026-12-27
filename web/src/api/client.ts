@@ -1,18 +1,24 @@
 /** Typed REST client and resilient multiplexed WebSocket client with SendWait reconnect queue. */
 
 import type {
+  BackgroundJobInfo,
   BrowseDirsPayload,
   FileEntry,
   FileReadPayload,
   GitDiffPayload,
+  LoadedSkillRef,
   MemoryStorePayload,
   PermissionMode,
   PluginsPayload,
   ProjectEntry,
+  QueuedTurn,
   RewindTimelinePayload,
   SessionDetailPayload,
   SessionSummary,
+  SessionTaskInfo,
   SettingsViewPayload,
+  SlashCatalogPayload,
+  SlashExecResponse,
   SubagentDetail,
   SubagentRow,
   WebAttachment,
@@ -37,10 +43,12 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, { ...init, headers });
   const text = await res.text();
   let parsed: unknown = {};
+  let jsonInvalid = false;
   if (text) {
     try {
       parsed = JSON.parse(text);
     } catch {
+      jsonInvalid = true;
       parsed = { error: text };
     }
   }
@@ -50,6 +58,12 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
         ? String((parsed as { error: unknown }).error)
         : `HTTP ${res.status}`;
     throw new ApiError(res.status, errMsg);
+  }
+  if (jsonInvalid) {
+    throw new ApiError(
+      res.status,
+      "後端回傳非 JSON 格式回應（可能是 penna web 版本過舊，請重新啟動 penna web）。"
+    );
   }
   return parsed as T;
 }
@@ -177,13 +191,50 @@ export const api = {
     }
   ) =>
     requestJson<{
+      status?: "queued" | "started";
       accepted: boolean;
       duplicate: boolean;
       optimisticId: string;
       attachments?: WebAttachment[];
+      skills?: LoadedSkillRef[];
+      displayContent?: string;
+      queuedTurn?: QueuedTurn;
+      queuedTurns?: QueuedTurn[];
     }>(
       `/api/projects/${encodeURIComponent(projectId)}/sessions/${encodeURIComponent(sessionId)}/messages`,
       { method: "POST", body: JSON.stringify(payload) }
+    ),
+
+  getQueue: (projectId: string, sessionId: string) =>
+    requestJson<{ projectId: string; sessionId: string; queuedTurns: QueuedTurn[] }>(
+      `/api/projects/${encodeURIComponent(projectId)}/sessions/${encodeURIComponent(sessionId)}/queue`
+    ),
+
+  removeQueuedTurn: (projectId: string, sessionId: string, turnId: string) =>
+    requestJson<{ ok: boolean; removed: boolean; turnId: string; queuedTurns: QueuedTurn[] }>(
+      `/api/projects/${encodeURIComponent(projectId)}/sessions/${encodeURIComponent(
+        sessionId
+      )}/queue/${encodeURIComponent(turnId)}`,
+      { method: "DELETE" }
+    ),
+
+  clearQueue: (projectId: string, sessionId: string) =>
+    requestJson<{ ok: boolean; cleared: number; queuedTurns: QueuedTurn[] }>(
+      `/api/projects/${encodeURIComponent(projectId)}/sessions/${encodeURIComponent(sessionId)}/queue`,
+      { method: "DELETE" }
+    ),
+
+  getSlashCatalog: (projectId: string, sessionId?: string) =>
+    requestJson<SlashCatalogPayload>(
+      `/api/projects/${encodeURIComponent(projectId)}/slash${
+        sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : ""
+      }`
+    ),
+
+  execSlashCommand: (projectId: string, sessionId: string, command: string, args = "") =>
+    requestJson<SlashExecResponse>(
+      `/api/projects/${encodeURIComponent(projectId)}/sessions/${encodeURIComponent(sessionId)}/slash`,
+      { method: "POST", body: JSON.stringify({ command, args }) }
     ),
 
   stopSession: (projectId: string, sessionId: string) =>
@@ -454,6 +505,24 @@ export const api = {
         sessionId
       )}/subagents/${encodeURIComponent(agentId)}/stop`,
       { method: "POST" }
+    ),
+
+  listJobs: (projectId: string, sessionId: string) =>
+    requestJson<{ projectId: string; sessionId: string; jobs: BackgroundJobInfo[] }>(
+      `/api/projects/${encodeURIComponent(projectId)}/sessions/${encodeURIComponent(sessionId)}/jobs`
+    ),
+
+  stopJob: (projectId: string, sessionId: string, jobId: string) =>
+    requestJson<{ ok: boolean; jobId: string; stopped: boolean; message: string }>(
+      `/api/projects/${encodeURIComponent(projectId)}/sessions/${encodeURIComponent(
+        sessionId
+      )}/jobs/${encodeURIComponent(jobId)}/stop`,
+      { method: "POST" }
+    ),
+
+  listTasks: (projectId: string, sessionId: string) =>
+    requestJson<{ projectId: string; sessionId: string; tasks: SessionTaskInfo[] }>(
+      `/api/projects/${encodeURIComponent(projectId)}/sessions/${encodeURIComponent(sessionId)}/tasks`
     ),
 };
 

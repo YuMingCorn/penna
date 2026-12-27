@@ -4,13 +4,12 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
-from typing import Any
 
 import pytest
 
 from penna.context.memory.store import FileMemoryStore, load_consolidation_state
 from penna.context.session import Session
-from penna.runtime.agent.agent import Agent, RunConfig, RuntimeServices
+from penna.runtime.agent.agent import Agent
 from penna.runtime.core.loop import _background_task_text, query
 from penna.runtime.subagent.runner import (
     build_partial_handoff,
@@ -18,7 +17,7 @@ from penna.runtime.subagent.runner import (
     next_subagent_id,
 )
 from penna.tools import default_tools
-from penna.tools.base import Tool, ToolContext, obj
+from penna.tools.base import ToolContext
 from penna.utils import events as ev
 
 from .agent_factory import make_agent
@@ -127,7 +126,7 @@ async def test_empty_wrapup_falls_back_to_deterministic_partial_handoff(tmp_path
     assert "Partial Handoff" in out.content
     assert "notes.txt" in out.content
     assert "Transcript:" in out.content
-    assert ".sub1.jsonl" in out.content
+    assert "subagents" in out.content and "sub1.jsonl" in out.content
 
 
 @pytest.mark.asyncio
@@ -227,10 +226,10 @@ async def test_subagent_output_escapes_control_tags(tmp_path: Path):
 @pytest.mark.asyncio
 async def test_monotonic_collision_free_subagent_ids_across_reload_and_existing_files(tmp_path: Path):
     session = Session.create(tmp_path, persist=True)
-    session.path.parent.mkdir(parents=True, exist_ok=True)
+    session.layout.subagents_dir.mkdir(parents=True, exist_ok=True)
     # Pre-seed sub1 and sub2 transcripts on disk (as if /resume loaded an earlier session).
-    (session.path.parent / f"{session.id}.sub1.jsonl").write_text("{}\n", encoding="utf-8")
-    (session.path.parent / f"{session.id}.sub2.jsonl").write_text("{}\n", encoding="utf-8")
+    (session.layout.subagents_dir / "sub1.jsonl").write_text("{}\n", encoding="utf-8")
+    (session.layout.subagents_dir / "sub2.jsonl").write_text("{}\n", encoding="utf-8")
 
     model = FakeModel(text("first ok"), text("second ok"))
     parent = make_agent(tmp_path, model, registry=default_tools(), mode="bypassPermissions", session=session)
@@ -252,7 +251,7 @@ async def test_monotonic_collision_free_subagent_ids_across_reload_and_existing_
         _tool_ctx(parent, events_out),
     )
     assert "[subagent sub3 finished:" in ok1.content
-    assert (session.path.parent / f"{session.id}.sub1.jsonl").read_text(encoding="utf-8") == "{}\n"
+    assert (session.layout.subagents_dir / "sub1.jsonl").read_text(encoding="utf-8") == "{}\n"
 
     # Reloading agent defs (like _reload_agent_defs) MUST NOT reset counter to sub1.
     parent.enable_subagents(max_turns=3)

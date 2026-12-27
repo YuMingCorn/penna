@@ -208,32 +208,51 @@ class OriginGuardMiddleware:
         await self._app(scope, receive, send)
 
 
-def _real_path_lenient(candidate: Path) -> Path:
-    """Resolve symlinks along the deepest existing ancestor, then reattach non-existent tail segments."""
+def _real_path_lenient_str(candidate: str) -> str:
+    """Resolve symlinks/junctions along the deepest existing ancestor, reattaching non-existent tail."""
     tail: list[str] = []
     cur = candidate
     while True:
-        if cur.exists() or cur.is_symlink():
-            resolved = Path(os.path.realpath(str(cur)))
-            for seg in reversed(tail):
-                resolved = resolved / seg
-            return resolved
-        parent = cur.parent
-        if parent == cur:
-            return cur
-        tail.append(cur.name)
-        cur = parent
+        try:
+            resolved = os.path.realpath(cur, strict=True)
+        except OSError:
+            try:
+                os.lstat(cur)
+                resolved = os.path.realpath(cur)
+            except OSError:
+                parent, name = os.path.split(cur)
+                if parent == cur:
+                    return cur
+                if name:
+                    tail.append(name)
+                cur = parent
+                continue
+        if tail:
+            tail.reverse()
+            return os.path.join(resolved, *tail)
+        return resolved
 
 
-def _is_within(path: Path, root: Path) -> bool:
+def _is_within_str(path_str: str, root_str: str) -> bool:
+    if root_str and path_str.startswith(root_str):
+        rlen = len(root_str)
+        if len(path_str) == rlen:
+            return True
+        sep = os.sep
+        nxt = path_str[rlen]
+        if nxt == sep or (os.altsep and nxt == os.altsep) or root_str[-1] == sep:
+            tail = path_str[rlen:]
+            if ".." not in tail:
+                return True
     try:
-        rel = os.path.relpath(str(path), str(root))
+        rel = os.path.relpath(path_str, root_str)
     except ValueError:
         return False
     if rel == ".":
         return True
-    parts = Path(rel).parts
-    return bool(parts) and parts[0] != ".." and not Path(rel).is_absolute()
+    if not rel or rel == ".." or rel.startswith(".." + os.sep) or (os.altsep and rel.startswith(".." + os.altsep)):
+        return False
+    return not os.path.isabs(rel)
 
 
 def contain_path(
@@ -246,27 +265,33 @@ def contain_path(
     """Resolve a user-supplied path strictly within workspace root using lenient symlink validation."""
     if "\x00" in raw_target:
         raise PathContainmentError("Path contains NUL byte.")
-    resolved_root = Path(os.path.realpath(str(root)))
+    root_str = os.path.realpath(str(root))
     cleaned = raw_target.strip()
     if not cleaned or cleaned == ".":
         if allow_root:
-            return resolved_root
+            return Path(root_str)
         raise PathContainmentError("Operation is not permitted on the workspace root directory.")
 
-    raw_path = Path(cleaned)
-    joined = raw_path if raw_path.is_absolute() else (resolved_root / raw_path)
+    joined = cleaned if os.path.isabs(cleaned) else os.path.join(root_str, cleaned)
 
     if mode == "leaf_as_is":
-        parent_resolved = _real_path_lenient(joined.parent)
-        candidate = parent_resolved / joined.name
+        joined_path = Path(joined)
+        parent_resolved = _real_path_lenient_str(str(joined_path.parent))
+        candidate_str = os.path.join(parent_resolved, joined_path.name)
     else:
-        candidate = _real_path_lenient(joined)
+        candidate_str = _real_path_lenient_str(joined)
 
-    if not _is_within(candidate, resolved_root):
+    if not _is_within_str(candidate_str, root_str):
         raise PathContainmentError(f"Path escapes workspace root: {raw_target!r}")
-    if not allow_root and os.path.normcase(str(candidate)) == os.path.normcase(str(resolved_root)):
-        raise PathContainmentError("Operation is not permitted on the workspace root directory.")
-    return candidate
+    if not allow_root:
+        if candidate_str == root_str:
+            raise PathContainmentError("Operation is not permitted on the workspace root directory.")
+        if (
+            (len(candidate_str) == len(root_str) or not candidate_str.isascii() or not root_str.isascii())
+            and os.path.normcase(candidate_str) == os.path.normcase(root_str)
+        ):
+            raise PathContainmentError("Operation is not permitted on the workspace root directory.")
+    return Path(candidate_str)
 
 
 def is_sensitive_preview_path(root: Path, candidate: Path) -> bool:

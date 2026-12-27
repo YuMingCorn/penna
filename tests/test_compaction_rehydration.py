@@ -374,7 +374,7 @@ def test_hard_security_exclusions_binary_missing_denied_and_redaction(tmp_path: 
         junc_dir = work / "escape_dir"
         made = subprocess.run(
             ["cmd", "/c", "mklink", "/J", str(junc_dir), str(outside)],
-            capture_output=True, text=True, check=False,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
         )
         assert made.returncode == 0, f"mklink /J failed: {made.stderr or made.stdout}"
         cleanup_dir = junc_dir

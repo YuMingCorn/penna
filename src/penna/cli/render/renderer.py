@@ -22,6 +22,7 @@ from penna.cli.render.cards import (
     thinking_text,
     timeline_tool_cards,
 )
+from penna.cli.render.markdown_stream import StreamingMarkdownBuffer
 from penna.cli.render.primitives import (
     STOP_LABELS,
     THINKING_PUT_INTERVAL_S,
@@ -176,11 +177,13 @@ class Renderer:
                  diff_preview_lines: int | None = None,
                  clock: Callable[[], float] = time.monotonic,
                  workdir: Path | None = None,
+                 spills_dir: Path | None = None,
                  is_remote: bool = False,
                  remote_cwd: str | None = None,
                  show_turn_telemetry: bool = False,
                  thinking_display: str = "collapsed",
-                 coalesce_consecutive_reads: bool = True):
+                 coalesce_consecutive_reads: bool = True,
+                 stream_markdown: bool | None = None):
         self.console = console or Console(highlight=False)
         self.answer_console: Console | None = None      # 有值：模型的回覆文字寫到這裡（-p 的 stdout），其餘照常寫 console
         self.thresholds_fn = thresholds_fn
@@ -190,11 +193,16 @@ class Renderer:
         self.context_fn = context_fn
         self.status_fn = status_fn
         self.workdir = Path(workdir) if workdir is not None else None
+        self.spills_dir: Path | None = Path(spills_dir) if spills_dir is not None else None
         self.is_remote = bool(is_remote)
         self.remote_cwd = remote_cwd
         self.show_turn_telemetry = bool(show_turn_telemetry)
         self.thinking_display = thinking_display
         self.coalesce_consecutive_reads = bool(coalesce_consecutive_reads)
+        self._stream_markdown = stream_markdown
+        self._md_stream = StreamingMarkdownBuffer()
+        self._md_live_key: str | None = None
+        self._md_line_seq = 0
         self.draw_status_elsewhere: Callable[[Text], bool] | None = None
         self.on_status_stale: Callable[[], None] | None = None     # 全螢幕：狀態列快取作廢、馬上重算
         self.card_sink: Callable[[str, Text], None] | None = None
@@ -309,6 +317,23 @@ class Renderer:
                                        style=context_level(cur, window, clear_at, summarize_at)))
         self.console.print(line, soft_wrap=True)
 
+    def _markdown_streaming_enabled(self) -> bool:
+        if self._stream_markdown is not None:
+            return self._stream_markdown
+        return self.answer_console is None and (self.card_sink is not None or self.console.is_terminal)
+
+    def _emit_markdown_lines(self, lines: list[Text]) -> None:
+        if not lines:
+            return
+        if self._on_status_line:
+            if self.console.is_terminal:
+                self.console.file.write("\x1b[2K\r")
+            self._on_status_line = False
+        target = self.answer_console or self.console
+        for line in lines:
+            target.print(line, end="\n", soft_wrap=True)
+        self._mid_line = False
+
     def _w(self, text: str, style: str = "") -> None:
         if self._on_status_line:
             if self.console.is_terminal:
@@ -352,6 +377,7 @@ class Renderer:
                             snap,
                             agent_id=card.name,
                             workdir=None if self.is_remote else self.workdir,
+                            spills_dir=self.spills_dir,
                             spill_cache=self._agent_spill_cache,
                         )
                         if kids:
@@ -360,6 +386,8 @@ class Renderer:
                         spill_path = spill_if_needed(
                             snap.final_result,
                             False,
+                            output_path=card.spill_path,
+                            spills_dir=self.spills_dir,
                             cache=self._agent_spill_cache,
                             cache_key=(card.name, "__final__", len(snap.final_result)),
                         )
@@ -461,7 +489,7 @@ class Renderer:
             if sub.id == sub_id:
                 matched = True
                 title = f"{self._prefix(e.agent)}{e.name}" + (f"({sub.args_summary})" if sub.args_summary else "")
-                spill_path = self.maybe_spill(title, content, is_diff)
+                spill_path = self.maybe_spill(title, content, is_diff, output_path=e.output_path)
                 sem = (semantic_summary_for(e.name, content, is_error=e.is_error, meta=sub.meta) or "") if spill_path else ""
                 preview, total_chars, total_lines = compact_spilled_preview(content, is_diff, spill_path)
                 updated_subs.append(replace(
@@ -504,10 +532,17 @@ class Renderer:
         self._set_card(replace(parent, activity=f"執行 {e.name}", children=(*parent.children, kid)))
         return True
 
-    def maybe_spill(self, title: str, content: str, is_diff: bool = False) -> str:
+    def maybe_spill(
+        self,
+        title: str,
+        content: str,
+        is_diff: bool = False,
+        *,
+        output_path: str = "",
+    ) -> str:
         if len(output_lines(content, is_diff)) <= int_constant("CARD_EXPANDED_LINES"):
             return ""
-        path = spill_output(content)
+        path = output_path or spill_output(content, spills_dir=self.spills_dir)
         if path:
             self.last_spill = (title, path)
         return path
@@ -518,7 +553,7 @@ class Renderer:
         if found is None or parent is None:
             return False
         content, is_diff = classify_result(e)
-        spill_path = self.maybe_spill(f"[{found[0]}] {e.name}", content, is_diff)
+        spill_path = self.maybe_spill(f"[{found[0]}] {e.name}", content, is_diff, output_path=e.output_path)
         preview, total_chars, total_lines = compact_spilled_preview(content, is_diff, spill_path)
         kids = tuple(
             replace(
@@ -551,6 +586,8 @@ class Renderer:
         self._thinking_parts = []
         self._thinking_started_at = None
         self._thinking_omitted = False
+        self._md_stream.reset()
+        self._md_live_key = None
 
     @staticmethod
     def _extract_agent_meta_note(content: str) -> str:
@@ -643,6 +680,16 @@ class Renderer:
         self._thinking_id, self._thinking_parts = None, []
         self._thinking_started_at = None
         self._thinking_omitted = False
+        if self._md_stream.has_pending or self._md_stream.in_fence:
+            flushed = self._md_stream.flush()
+            if flushed and self._md_live_key is not None and self.card_sink is not None:
+                self.card_sink(self._md_live_key, flushed[0])
+                self._md_live_key = None
+                self._emit_markdown_lines(flushed[1:])
+            else:
+                self._emit_markdown_lines(flushed)
+        self._md_live_key = None
+        self._md_stream.reset()
         if self._mid_line:
             (self.answer_console or self.console).print()
             self._mid_line = False
@@ -738,7 +785,26 @@ class Renderer:
             self.end_stream()
             self._kind = "text"
             self.ui_store.update(lambda s: _doing(s, "回覆中", self._clock()))
-        self._w(e.text)
+        if self._markdown_streaming_enabled():
+            lines = self._md_stream.feed(e.text)
+            if self.card_sink is not None:
+                if lines:
+                    if self._md_live_key is not None:
+                        self.card_sink(self._md_live_key, lines[0])
+                        self._md_live_key = None
+                        self._emit_markdown_lines(lines[1:])
+                    else:
+                        self._emit_markdown_lines(lines)
+                pending = self._md_stream.pending.replace("\r", "")
+                if pending:
+                    if self._md_live_key is None:
+                        self._md_line_seq += 1
+                        self._md_live_key = f"md{self._md_line_seq}"
+                    self.card_sink(self._md_live_key, Text(pending))
+            elif lines:
+                self._emit_markdown_lines(lines)
+        else:
+            self._w(e.text)
 
     def _on_tool_call(self, e: ev.ToolCall) -> None:
         if self._child_call(e):
@@ -788,7 +854,7 @@ class Renderer:
                 meta_note = self._extract_agent_meta_note(e.content) or acard.meta_note
                 if acard.background:
                     if e.is_error:
-                        spill_path = self.maybe_spill(acard.title or acard.name, e.content, False)
+                        spill_path = self.maybe_spill(acard.title or acard.name, e.content, False, output_path=e.output_path)
                         preview, r_chars, r_lines = compact_spilled_preview(e.content, False, spill_path, keep_tail=True)
                         self._set_card(replace(
                             acard, status="failed", activity="", label="失敗",
@@ -799,7 +865,9 @@ class Renderer:
                         self._set_card(replace(acard, meta_note=meta_note))
                 else:
                     full_body = self._extract_agent_report_body(e.content) or e.content
-                    spill_path = self.maybe_spill(acard.title or acard.name, full_body, False) or acard.spill_path
+                    spill_path = self.maybe_spill(
+                        acard.title or acard.name, full_body, False, output_path=e.output_path
+                    ) or acard.spill_path
                     preview, r_chars, r_lines = compact_spilled_preview(full_body, False, spill_path, keep_tail=True)
                     updates: dict[str, Any] = {
                         "result": preview, "spill_path": spill_path, "meta_note": meta_note,
@@ -823,7 +891,7 @@ class Renderer:
                 card = ToolCard(f"tool{self._card_seq}", e.name, e.agent, "")
             self._card_id_by_call_id.pop(e.tool_call_id, None)
             title = f"{self._prefix(e.agent)}{e.name}" + (f"({card.args_summary})" if card.args_summary else "")
-            spill_path = self.maybe_spill(title, content, is_diff)
+            spill_path = self.maybe_spill(title, content, is_diff, output_path=e.output_path)
             card_summary = (
                 (semantic_summary_for(e.name, content, is_error=e.is_error, meta=card.meta) or "")
                 if spill_path else ""
@@ -837,7 +905,7 @@ class Renderer:
                 self._reset_task_batch()
             self.end_stream()
             tool_meta = self._inline_meta_by_call_id.pop(e.tool_call_id, None)
-            spill_path = self.maybe_spill(f"{self._prefix(e.agent)}{e.name}", content, is_diff)
+            spill_path = self.maybe_spill(f"{self._prefix(e.agent)}{e.name}", content, is_diff, output_path=e.output_path)
             limit = self.diff_preview_lines if is_diff else self.result_preview_lines
             hint = f" · 完整輸出已存至 {spill_path}（/pager 檢視）" if spill_path else ""
             lines = output_lines(content, is_diff)
@@ -1129,6 +1197,8 @@ class Renderer:
             self.print_status(inline=True)
 
     def _on_stream_restart(self, _e: ev.StreamRestart) -> None:
+        self._md_stream.reset()
+        self._md_live_key = None
         self._line("· 上面這段回覆不完整，已作廢", "dim")
         self.ui_store.update(lambda s: _doing(s, "重送中", self._clock()))
 

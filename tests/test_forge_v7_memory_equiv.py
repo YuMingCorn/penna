@@ -34,9 +34,9 @@ def _cleanup_path(path_str: str) -> None:
         Path(path_str).unlink(missing_ok=True)
 
 
-def test_spilled_tool_card_keeps_bounded_preview_and_reads_disk_on_expand() -> None:
+def test_spilled_tool_card_keeps_bounded_preview_and_reads_disk_on_expand(tmp_path: Path) -> None:
     con = Console(file=io.StringIO(), force_terminal=False, width=120)
-    renderer = Renderer(con)
+    renderer = Renderer(con, spills_dir=tmp_path / "spills")
     renderer.card_sink = lambda _cid, _txt: None
 
     lines = [f"2026-12-25 [INFO] row={i:04d} payload={'x' * 80}" for i in range(600)]
@@ -65,9 +65,9 @@ def test_spilled_tool_card_keeps_bounded_preview_and_reads_disk_on_expand() -> N
         _cleanup_path(card.spill_path)
 
 
-def test_spilled_read_card_preserves_semantic_summary() -> None:
+def test_spilled_read_card_preserves_semantic_summary(tmp_path: Path) -> None:
     con = Console(file=io.StringIO(), force_terminal=False, width=120)
-    renderer = Renderer(con)
+    renderer = Renderer(con, spills_dir=tmp_path / "spills")
     renderer.card_sink = lambda _cid, _txt: None
 
     lines = [f"{i + 1}\tline_{i:04d} = {'a' * 60}" for i in range(500)]
@@ -87,9 +87,9 @@ def test_spilled_read_card_preserves_semantic_summary() -> None:
         _cleanup_path(card.spill_path)
 
 
-def test_spilled_agent_card_keeps_bounded_head_tail_and_evicts_stale_caches() -> None:
+def test_spilled_agent_card_keeps_bounded_head_tail_and_evicts_stale_caches(tmp_path: Path) -> None:
     con = Console(file=io.StringIO(), force_terminal=False, width=120)
-    renderer = Renderer(con)
+    renderer = Renderer(con, spills_dir=tmp_path / "spills")
     renderer.card_sink = lambda _cid, _txt: None
 
     report_lines = [f"finding line {i:04d} {'z' * 80}" for i in range(500)]

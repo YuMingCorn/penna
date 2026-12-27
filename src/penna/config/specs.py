@@ -27,7 +27,16 @@ from penna.config.spinner import (
 
 ConfigSpecKind = Literal["str", "int", "float", "bool", "json"]
 TRACE_DIR_CHOICES = ("user", "project")
-SANDBOX_BACKEND_CHOICES: tuple[str, ...] = ("auto", "bwrap", "seatbelt", "docker", "wsl", "windows_job", "none")
+SANDBOX_BACKEND_CHOICES: tuple[str, ...] = (
+    "auto",
+    "bwrap",
+    "seatbelt",
+    "docker",
+    "wsl",
+    "mxc",
+    "windows_job",
+    "none",
+)
 THINKING_DISPLAY_CHOICES: tuple[str, ...] = ("hidden", "collapsed", "summary", "full")
 _MIN_PARTIALLY_SHOWN_KEY_CHARS = 16
 _SECRET_BODY_KEYS = ("key", "token", "secret", "password", "passwd", "auth", "authorization", "credential")
@@ -250,7 +259,7 @@ CONFIG_SPECS: dict[str, ConfigSpec] = {key: spec for key, spec in [
     _spec("worktrees", "bool", "是否用 git worktree 隔離任務（下次啟動生效）", group="capabilities", restart_bound=True),
     _spec("llm_judges_enabled", "bool", "是否讓模型協助權限判斷與 prompt hook（預設關，僅使用者設定可開）", group="capabilities"),
     _spec("sandbox_backend", "str",
-          "沙盒後端：auto/bwrap/seatbelt/docker/wsl/windows_job/none",
+          "沙盒後端：auto/bwrap/seatbelt/docker/wsl/mxc/windows_job/none",
           choices=SANDBOX_BACKEND_CHOICES, allow_empty=False, group="sandbox", restart_bound=True),
     _spec("sandbox_allow_network", "bool",
           "是否允許沙盒內程序直接對外連線（預設關）", group="sandbox", restart_bound=True),
@@ -292,6 +301,7 @@ CONFIG_SPECS: dict[str, ConfigSpec] = {key: spec for key, spec in [
           choices=PROVIDER_NAMES, group="model", restart_bound=True),
     _spec("classifier_model", "str", "auto 模式的權限分類器模型（留空共用主模型，下次啟動生效）",
           group="model", restart_bound=True),
+    _spec("classifier_two_stage", "bool", "auto 模式啟用兩階段權限分類器（預設關）", group="model"),
     _spec("context_tokens", "int", "模型上下文視窗大小（token）", min_value=1024, group="model"),
     _spec("temperature", "float", "回答隨機度（0 最穩定，越高越發散）", min_value=0.0, max_value=2.0, group="model"),
     _spec("top_p", "float", "取樣累積機率門檻（留空用伺服器預設）", min_value=0.0, max_value=1.0, optional=True, group="model"),

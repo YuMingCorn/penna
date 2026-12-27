@@ -299,7 +299,7 @@ def test_ssh_print_mode_tool_loop_and_local_state_isolation(tmp_path: Path) -> N
     proj_dir = home / ".penna" / "projects" / ssh_key
     assert proj_dir.is_dir(), f"missing remote project dir {proj_dir}"
 
-    session_wals = list(proj_dir.glob("*.jsonl"))
+    session_wals = list(proj_dir.glob("*/session.jsonl"))
     assert len(session_wals) == 1, f"expected 1 local Session WAL under {proj_dir}, got {session_wals}"
     assert list((local_cwd / ".penna").glob("*.jsonl")) == []
     assert not (local_cwd / ".penna" / "traces").exists()

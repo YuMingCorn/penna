@@ -389,30 +389,30 @@ def test_s4_worktree_caching_never_caches_failures_or_dirty_state(
             timeout=timeout if isinstance(timeout, (int, float)) else None,
         )
 
-    monkeypatch.setattr(wt_mod.subprocess, "run", counting_run)
-    count = 0
-    ok, dirty = mgr.repo_status()
-    assert ok is True
-    assert dirty == []
-    assert count == 1
+    with monkeypatch.context() as mp:
+        mp.setattr(wt_mod.subprocess, "run", counting_run)
+        count = 0
+        ok, dirty = mgr.repo_status()
+        assert ok is True
+        assert dirty == []
+        assert count == 1
 
-    (repo / "untracked.txt").write_text("dirty\n", encoding="utf-8")
-    count = 0
-    ok2, dirty2 = mgr.repo_status()
-    assert ok2 is True
-    assert "untracked.txt" in dirty2
-    assert count == 1
-    (repo / "untracked.txt").unlink()
+        (repo / "untracked.txt").write_text("dirty\n", encoding="utf-8")
+        count = 0
+        ok2, dirty2 = mgr.repo_status()
+        assert ok2 is True
+        assert "untracked.txt" in dirty2
+        assert count == 1
+        (repo / "untracked.txt").unlink()
 
-    fresh = WorktreeManager(repo)
-    count = 0
-    for _ in range(5):
-        assert fresh.is_git() is True
-        assert fresh.main_dirty() == []
-        assert len(fresh.list()) == 2
-        assert fresh.get("1") is not None
-    assert count <= 16
-    monkeypatch.undo()
+        fresh = WorktreeManager(repo)
+        count = 0
+        for _ in range(5):
+            assert fresh.is_git() is True
+            assert fresh.main_dirty() == []
+            assert len(fresh.list()) == 2
+            assert fresh.get("1") is not None
+        assert count <= 16
 
     wt1 = mgr.get("1")
     assert wt1 is not None
@@ -702,7 +702,7 @@ def test_s8_cold_start_no_heavy_imports() -> None:
     }
     for mod, forbidden in checks.items():
         code = f"import sys, {mod}; bad = [x for x in {forbidden!r} if x in sys.modules]; assert not bad, bad"
-        p = subprocess.run([sys.executable, "-c", code], cwd=str(REPO_ROOT), env=env, capture_output=True, text=True)
+        p = subprocess.run([sys.executable, "-c", code], cwd=str(REPO_ROOT), env=env, capture_output=True, text=True, encoding="utf-8", errors="replace")
         assert p.returncode == 0, f"{mod} unexpectedly imported heavy module(s): {p.stderr}"
 
 

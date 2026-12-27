@@ -400,6 +400,8 @@ def warm_bytecode(root: Path = REPO_ROOT, specs: tuple[ProbeSpec, ...] = ()) -> 
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
     if proc.returncode != 0:
@@ -430,6 +432,8 @@ def measure_deterministic(
         cwd=str(root),
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
     if proc.returncode != 0:
@@ -531,6 +535,8 @@ def diagnose_import_chains(
         cwd=str(root),
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
     rows = parse_importtime(proc.stderr)

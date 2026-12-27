@@ -100,13 +100,14 @@ Penna wraps shell and `command` hook execution using `SandboxPolicy` and `detect
 
 | Backend setting | Platform | Tier | Network isolation | Notes |
 |---|---|---|---|---|
-| `bwrap` | Linux | `hard` | Yes | Native bubblewrap namespace isolation. |
+| `bwrap` | Linux | `hard` | Yes | Native bubblewrap namespace isolation with unconditional `--unshare-net` and a `0600` `AF_UNIX` proxy bridge. |
 | `seatbelt` | macOS | `hard` | Yes | Native `sandbox-exec` Seatbelt profile. |
 | `docker` | Linux, macOS, Windows | `hard` | Yes | Runs commands inside the configured Docker image. |
 | `wsl` | Windows | `hard` | Yes | Runs bubblewrap inside WSL. |
-| `windows_job` | Windows | `soft` | No | Native Windows Job Object bounds process tree and resources only. Use `docker` or `wsl` for hard isolation. |
+| `mxc` | Windows | `hard` | Yes | Native Microsoft Execution Containers isolation when `mxc` is installed. |
+| `windows_job` | Windows | `soft` | No | Native Windows Job Object bounds process tree and resources only. Use `mxc`, `docker`, or `wsl` for hard isolation. |
 | `none` | Any | `none` | No | Disables OS sandboxing. |
-| `auto` | Any | Automatic | Backend-dependent | Selects `bwrap` on Linux, `seatbelt` on macOS, or `windows_job` on Windows. |
+| `auto` | Any | Automatic | Backend-dependent | Selects `bwrap` on Linux, `seatbelt` on macOS, or `mxc` then `windows_job` on Windows. |
 
 Remote SSH sessions (`--ssh`) report `none (remote-ssh)` because Penna does not install a remote OS sandbox. Local permission rules still run.
 
@@ -118,7 +119,7 @@ Set these restart-bound keys in `~/.penna/settings.json` or with `penna config s
 
 | Key | Type | Default and choices | Behavior |
 |---|---|---|---|
-| `sandbox_backend` | `str` | `auto`, `bwrap`, `seatbelt`, `docker`, `wsl`, `windows_job`, `none` | Selects the sandbox backend. |
+| `sandbox_backend` | `str` | `auto`, `bwrap`, `seatbelt`, `docker`, `wsl`, `mxc`, `windows_job`, `none` | Selects the sandbox backend. |
 | `sandbox_allow_network` | `bool` | `false` | When `false`, blocks direct outbound network access from sandboxed commands. |
 | `sandbox_allowed_domains` | `str` | Empty | Comma-separated domain allowlist enforced by the local proxy (supports exact hosts, subdomains, and `*.example.com`). |
 | `sandbox_docker_image` | `str` | `alpine:latest` | Docker image used when `sandbox_backend` is `docker`. |

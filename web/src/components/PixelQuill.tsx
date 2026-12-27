@@ -38,35 +38,47 @@ const SUNSET_COLORS: Record<string, string> = {
 
 const SUNSET_BRAND_COLORS = ["#fde047", "#fbbf24", "#fb923c", "#f43f5e", "#d946ef"] as const;
 
+const QUILL_PIXELS: readonly { x: number; y: number; fill: string }[] = QUILL_MATRIX.flatMap(
+  (row, y) => {
+    const rowPixels: { x: number; y: number; fill: string }[] = [];
+    for (let x = 0; x < row.length; x += 1) {
+      const ch = row[x];
+      const fill = ch === "." ? "" : (SUNSET_COLORS[ch] ?? "");
+      if (fill) {
+        rowPixels.push({ x, y, fill });
+      }
+    }
+    return rowPixels;
+  }
+);
+
 interface PixelQuillProps {
   size?: number;
   className?: string;
 }
 
-export const PixelQuill: React.FC<PixelQuillProps> = ({ size = 26, className = "" }) => {
+export const PixelQuill: React.FC<PixelQuillProps> = React.memo(({ size = 26, className = "" }) => {
   return (
-    <div
+    <svg
       className={`pixel-quill${className ? ` ${className}` : ""}`}
-      style={{ width: size, height: size }}
+      width={size}
+      height={size}
+      viewBox="0 0 18 18"
+      shapeRendering="crispEdges"
       aria-hidden="true"
     >
-      {QUILL_MATRIX.flatMap((row, y) =>
-        row.split("").map((ch, x) => (
-          <span
-            key={`${y}-${x}`}
-            style={{ background: ch === "." ? "transparent" : (SUNSET_COLORS[ch] ?? "transparent") }}
-          />
-        ))
-      )}
-    </div>
+      {QUILL_PIXELS.map((px) => (
+        <rect key={`${px.y}-${px.x}`} x={px.x} y={px.y} width={1} height={1} fill={px.fill} />
+      ))}
+    </svg>
   );
-};
+});
 
 interface PennaWordmarkProps {
   className?: string;
 }
 
-export const PennaWordmark: React.FC<PennaWordmarkProps> = ({ className = "" }) => {
+export const PennaWordmark: React.FC<PennaWordmarkProps> = React.memo(({ className = "" }) => {
   return (
     <span className={`penna-wordmark${className ? ` ${className}` : ""}`} aria-label="penna">
       {"penna".split("").map((ch, idx) => (
@@ -76,4 +88,4 @@ export const PennaWordmark: React.FC<PennaWordmarkProps> = ({ className = "" }) 
       ))}
     </span>
   );
-};
+});

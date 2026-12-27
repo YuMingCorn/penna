@@ -21,7 +21,7 @@ from penna.config.defaults import (
 from penna.config.modes import never_asks
 from penna.config.primitives import DEFAULT_LANGUAGE
 from penna.context.compact import CompactionConfig
-from penna.context.session import Session
+from penna.context.session import Session, SessionLayout
 from penna.model.dialect import WindowFact
 from penna.model.endpoint import ResizableSemaphore
 from penna.model.pool import NoModelConfiguredError
@@ -233,10 +233,6 @@ class BackgroundPermissionQueue:
         self._handler: Callable[[BackgroundPermissionRequest], Any] | None = None
         self._pending: dict[str, BackgroundPermissionRequest] = {}
 
-    @property
-    def has_handler(self) -> bool:
-        return self._handler is not None
-
     def set_handler(self, handler: Callable[[BackgroundPermissionRequest], Any] | None) -> None:
         self._handler = handler
         if handler is None:
@@ -244,9 +240,6 @@ class BackgroundPermissionQueue:
 
     def pending(self) -> list[BackgroundPermissionRequest]:
         return list(self._pending.values())
-
-    def pending_count(self) -> int:
-        return len(self._pending)
 
     @staticmethod
     def _coerce_decision(value: object) -> BackgroundPermissionDecision | None:
@@ -521,6 +514,16 @@ def enforce_single_slot_memory_policy(config: RunConfig, policy_result: SlotMemo
 
 
 def child_session(parent: Session, name: str) -> Session:
+    if parent.layout.is_bundle:
+        child_layout = SessionLayout.for_bundle_subagent(parent.layout, name, traces_root=parent.traces_root)
+        return Session(
+            child_layout.wal_path,
+            persist=parent.persist,
+            workdir=parent.workdir,
+            traces_root=parent.traces_root,
+            trace_enabled=bool(parent.trace),
+            layout=child_layout,
+        )
     return Session(
         parent.path.with_name(f"{parent.id}.{name}.jsonl"),
         persist=parent.persist,

@@ -2,7 +2,7 @@
 
 [繁體中文](commands-and-tools.zh-TW.md)
 
-This reference lists all 44 registered slash commands, interactive TUI shortcuts, and built-in, deferred, and optional tools in Penna.
+This reference lists all 45 registered slash commands, interactive TUI shortcuts, and built-in, deferred, and optional tools in Penna.
 
 ## Slash commands
 
@@ -17,8 +17,9 @@ Run `/help` inside an interactive session to print the command list. Type `/` to
 | `/new` | None | None | Starts a new session and keeps the previous session WAL on disk. |
 | `/clear` | None | None | Clears the viewport and conversation context without restarting runtime services. |
 | `/resume` | None | None | Opens a picker to resume a saved session in the current workspace. |
-| `/sessions` | `/ls-sessions` | None | Lists saved sessions for the current workspace. |
+| `/sessions` | `/ls-sessions` | None | Lists saved sessions for the current workspace, or deletes an inactive session via `/sessions delete <id> [--with-traces]`. |
 | `/session` | None | None | Prints the current session WAL file path. |
+| `/takeover` | None | None | Acquires write controller ownership of a read-only session and reloads its latest WAL state from disk. |
 | `/attach` | None | `<path> [prompt]` | Attaches an image or file to the next user message. Drag-and-drop and `Ctrl+V` or `Alt+V` clipboard paste also work in the fullscreen composer. |
 | `/copy` | None | None | Copies the last assistant reply or the last fenced code block to the clipboard. |
 | `/pager` | None | None | Opens the fullscreen pager for the most recent spilled tool output file. |
@@ -125,7 +126,7 @@ Tools marked **Deferred** keep their full schemas out of the initial system prom
 |---|---|---|
 | `Read` | No | Reads text files, line ranges, Office and PDF documents, Jupyter notebooks, and images (magic-byte verified base64 attachments). |
 | `Write` | No | Creates, overwrites, or deletes workspace files and memory topic files inside configured memory directories. |
-| `Edit` | No | Performs exact string replacements with CRLF and LF, trailing-whitespace, quote-folding, and optional reindent tolerance. |
+| `Edit` | No | Performs exact string replacements with CRLF and LF, trailing-whitespace, quote-folding, optional reindent tolerance, and warm post-edit LSP error diagnostics. |
 | `Glob` | No | Finds files by glob pattern sorted newest first, skipping ignored directories and `.env` files. |
 | `Grep` | No | Runs regex content search with `content`, `files_with_matches`, and `count` modes. |
 | `NotebookEdit` | Yes | Performs cell-level replace, insert, and delete edits on Jupyter (`.ipynb`) notebooks locally and over SSH. |
@@ -139,6 +140,7 @@ Tools marked **Deferred** keep their full schemas out of the initial system prom
 | `ReadSessionArchive` | Yes | Retrieves original conversation turns from the session WAL after compaction. |
 | `SymbolOutline` | Yes | Extracts AST symbol outlines in local workspaces (omitted in SSH remote mode). |
 | `RepoMap` | Yes | Builds a compact repository symbol map in local workspaces (omitted in SSH remote mode). |
+| `LspQuery` | Yes | Queries an on-demand language server for `definition`, `references`, `hover`, `diagnostics`, or `document_symbols` in local workspaces (omitted in SSH remote mode). |
 | `WebSearch` | Yes | Optional web search tool enabled only when a search provider is configured. |
 
 ### `WebSearch` provider configuration

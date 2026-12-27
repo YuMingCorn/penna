@@ -74,9 +74,10 @@ class TestRemoteSessionAndTrace:
 
         remote_sess = Session.create(local_work, workspace_key="ssh://dev@box//srv/app/")
         assert remote_sess.workspace_key == remote_key
-        assert remote_sess.path.parent == sessions_dir(local_work, workspace_key=remote_key)
-        assert remote_sess.path.parent == user_project_dir(remote_key)
-        assert remote_sess.path.parent != local_sess.path.parent
+        assert remote_sess.layout.sessions_root == sessions_dir(local_work, workspace_key=remote_key)
+        assert remote_sess.layout.sessions_root == user_project_dir(remote_key)
+        assert remote_sess.path == user_project_dir(remote_key) / remote_sess.id / "session.jsonl"
+        assert remote_sess.layout.sessions_root != local_sess.layout.sessions_root
 
         remote_sess.append({"role": "user", "content": "remote prompt"})
         remote_sess.append({"role": "assistant", "content": "remote reply"})

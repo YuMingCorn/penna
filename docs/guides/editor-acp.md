@@ -24,7 +24,7 @@ Penna implements `ACP_PROTOCOL_VERSION = 1` in `src/penna/cli/acp.py`. In respon
 	"agentCapabilities": {
 		"loadSession": true,
 		"promptCapabilities": {
-			"image": false,
+			"image": true,
 			"audio": false,
 			"embeddedContext": true
 		}
@@ -32,7 +32,7 @@ Penna implements `ACP_PROTOCOL_VERSION = 1` in `src/penna/cli/acp.py`. In respon
 	"agentInfo": {
 		"name": "penna",
 		"title": "Penna",
-		"version": "0.11.0"
+		"version": "0.12.0"
 	},
 	"authMethods": []
 }
@@ -45,7 +45,8 @@ The server accepts these client requests and notifications:
 - `initialize` negotiates protocol version and capabilities.
 - `session/new` creates a session for `cwd` (defaulting to the server working directory), starts configured MCP servers, and returns `sessionId` and `modes`.
 - `session/load` resumes an existing session by `sessionId`, replays history as `session/update` notifications, and returns `modes`.
-- `session/prompt` starts a turn and streams updates until returning `stopReason`.
+- `session/set_mode` switches the active permission mode (`default`, `acceptEdits`, `auto`, or `plan`) for the session.
+- `session/prompt` starts a turn with text, embedded context, or validated base64 `image` blocks and streams updates until returning `stopReason`.
 - `session/cancel` cancels an active prompt in the target session.
 
 The server sends these messages to the client:
