@@ -384,6 +384,12 @@
     "runtime/agent/agent.py": 27,
     "web/manager.py": 38
   },
+  "web_oversized_files": {
+    "App.tsx": 1952,
+    "components/ChatView.tsx": 2809,
+    "components/ModelsSettingsPanel.tsx": 807,
+    "markdown/parser.ts": 1116
+  },
   "mypy_cli_errors": {
     "cli/acp.py": 3,
     "cli/app.py": 18,

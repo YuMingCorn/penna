@@ -10,7 +10,9 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -191,12 +193,144 @@ def _run_startup_step(root: Path, *, mode: str, runs: int) -> StepResult:
     )
 
 
+_ASSET_REF_RE = re.compile(r"""(?:src|href)=["'](/assets/[^"']+)["']""")
+
+
+def _resolve_npm_cmd() -> list[str] | None:
+    npm_bin = shutil.which("npm.cmd") or shutil.which("npm")
+    return [npm_bin] if npm_bin else None
+
+
+def compute_web_source_hash(root: Path) -> str:
+    """Compute a deterministic LF-normalized SHA-256 over web frontend build inputs."""
+    web_root = root / "web"
+    rel_files: list[str] = []
+    for name in ("index.html", "package.json", "vite.config.ts"):
+        if (web_root / name).is_file():
+            rel_files.append(name)
+    web_src = web_root / "src"
+    if web_src.is_dir():
+        for path in web_src.rglob("*"):
+            if not path.is_file() or path.suffix not in (".ts", ".tsx", ".css"):
+                continue
+            rel = path.relative_to(web_root).as_posix()
+            if "__tests__" in Path(rel).parts or rel.endswith((".test.ts", ".test.tsx")):
+                continue
+            rel_files.append(rel)
+    rel_files.sort()
+    hasher = hashlib.sha256()
+    for rel in rel_files:
+        raw_text = (web_root / rel).read_text(encoding="utf-8").replace("\r\n", "\n")
+        hasher.update(rel.encode("utf-8"))
+        hasher.update(b"\x00")
+        hasher.update(raw_text.encode("utf-8"))
+        hasher.update(b"\x00")
+    return hasher.hexdigest()
+
+
+def check_web_static_freshness(root: Path) -> tuple[bool, str]:
+    """Verify src/penna/web/static/ assets exist and match the current web/ source hash."""
+    web_src = root / "web" / "src"
+    if not web_src.is_dir():
+        return True, "OK (no web/src directory)"
+    static_dir = root / "src" / "penna" / "web" / "static"
+    index_html = static_dir / "index.html"
+    if not index_html.is_file():
+        return False, "MISSING src/penna/web/static/index.html (run 'npm --prefix web run build')"
+    html_text = index_html.read_text(encoding="utf-8")
+    refs = _ASSET_REF_RE.findall(html_text)
+    if not refs:
+        return False, "INVALID src/penna/web/static/index.html (no /assets/ references found)"
+    for ref in refs:
+        asset_path = static_dir / ref.lstrip("/")
+        if not asset_path.is_file() or asset_path.stat().st_size == 0:
+            return False, f"MISSING asset src/penna/web/static{ref} (run 'npm --prefix web run build')"
+    stamp_path = static_dir / "build-hash.txt"
+    expected = compute_web_source_hash(root)
+    if not stamp_path.is_file():
+        return False, "MISSING src/penna/web/static/build-hash.txt (run 'npm --prefix web run build')"
+    actual = stamp_path.read_text(encoding="utf-8").strip()
+    if actual != expected:
+        return (
+            False,
+            f"STALE src/penna/web/static/ (stamp {actual[:12]} != source {expected[:12]}; "
+            "run 'npm --prefix web run build')",
+        )
+    return True, f"OK ({len(refs)} assets, hash={expected[:12]})"
+
+
+def _web_src_dirty(root: Path) -> bool:
+    if not (root / ".git").exists():
+        return False
+    git_bin = shutil.which("git")
+    if not git_bin:
+        return False
+    proc = subprocess.run(
+        [git_bin, "status", "--porcelain", "--", "web/src"],
+        cwd=str(root),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return proc.returncode == 0 and bool(proc.stdout.strip())
+
+
+def _run_web_steps(root: Path, *, tier: str) -> list[StepResult]:
+    web_dir = root / "web"
+    if not (web_dir / "package.json").is_file():
+        return []
+    results: list[StepResult] = []
+    node_modules_ok = (web_dir / "node_modules").is_dir()
+    npm_cmd = _resolve_npm_cmd()
+
+    if node_modules_ok and npm_cmd is not None:
+        results.append(
+            _run_step("web-typecheck", [*npm_cmd, "--prefix", "web", "run", "typecheck"], cwd=root)
+        )
+        if tier in ("precommit", "full"):
+            results.append(_run_step("web-test", [*npm_cmd, "--prefix", "web", "test"], cwd=root))
+    else:
+        reason = "web/node_modules missing" if not node_modules_ok else "npm not found on PATH"
+        if _web_src_dirty(root):
+            results.append(
+                StepResult(
+                    name="web-typecheck",
+                    ok=False,
+                    elapsed_s=0.0,
+                    detail=f"FAILED ({reason} while web/src/ has uncommitted edits; run 'npm --prefix web ci' or pass --skip-web)",
+                )
+            )
+        else:
+            results.append(
+                StepResult(
+                    name="web-typecheck",
+                    ok=True,
+                    elapsed_s=0.0,
+                    detail=f"OK (skipped: {reason}; web/src clean)",
+                )
+            )
+
+    if tier in ("precommit", "full"):
+        t0 = time.perf_counter()
+        ok_static, detail_static = check_web_static_freshness(root)
+        results.append(
+            StepResult(
+                name="web-static-freshness",
+                ok=ok_static,
+                elapsed_s=time.perf_counter() - t0,
+                detail=detail_static,
+            )
+        )
+    return results
+
+
 def run_tier(
     root: Path,
     tier: str,
     *,
     with_testmon: bool = False,
     skip_pytest: bool = False,
+    skip_web: bool = False,
     timing_runs: int = 5,
 ) -> list[StepResult]:
     results: list[StepResult] = []
@@ -244,6 +378,10 @@ def run_tier(
         results.append(_run_startup_step(root, mode="timing", runs=timing_runs))
         results.append(_run_harness_audit_step(root, fast=False))
 
+    # 4.5. Web Studio frontend checks (typecheck, vitest, static bundle freshness)
+    if not skip_web:
+        results.extend(_run_web_steps(root, tier=tier))
+
     # 5. Tests (optional testmon in Tier 0, full offline pytest in Tier 2)
     if with_testmon and tier in ("fast", "precommit"):
         results.append(
@@ -284,6 +422,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--testmon", action="store_true", help="Run pytest --testmon in fast/precommit tiers")
     parser.add_argument("--skip-pytest", action="store_true", help="Skip full pytest in Tier 2")
+    parser.add_argument("--skip-web", action="store_true", help="Skip web/ frontend typecheck, tests, and static freshness checks")
     parser.add_argument("--runs", type=int, default=5, help="Interleaved runs for Tier 2 startup timing")
     parser.add_argument(
         "--tighten",
@@ -309,6 +448,7 @@ def main(argv: list[str] | None = None) -> int:
         args.tier,
         with_testmon=args.testmon,
         skip_pytest=args.skip_pytest,
+        skip_web=args.skip_web,
         timing_runs=args.runs,
     )
     total_s = time.perf_counter() - t_start

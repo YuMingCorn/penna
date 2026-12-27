@@ -128,6 +128,7 @@ REQUIRED_WAIVER_KEYS: frozenset[str] = frozenset({"rule", "target", "owner", "re
 
 OVERSIZED_MODULE_LINE_CAP: int = 1500
 HIGH_FANOUT_MODULE_CAP: int = 20
+WEB_OVERSIZED_FILE_LINE_CAP: int = 800
 
 RATCHET_BUCKETS: tuple[str, ...] = (
     "deferred_imports",
@@ -145,6 +146,7 @@ RATCHET_BUCKETS: tuple[str, ...] = (
     "missing_module_docstrings",
     "oversized_modules",
     "high_fanout_modules",
+    "web_oversized_files",
 )
 
 STRICT_STALE_BUCKETS: frozenset[str] = frozenset({"complexity_cc", "private_dyn_attr"})
@@ -1215,6 +1217,24 @@ def _scan_worker_source(modules_by_name: dict[str, ParsedModule], metrics: ScanM
         )
 
 
+def _scan_web_oversized_files(root: Path, metrics: ScanMetrics) -> None:
+    web_src = root / "web" / "src"
+    if not web_src.is_dir():
+        return
+    for path in sorted(web_src.rglob("*")):
+        if not path.is_file() or path.suffix not in (".ts", ".tsx"):
+            continue
+        rel_posix = path.relative_to(web_src).as_posix()
+        if "__tests__" in Path(rel_posix).parts or rel_posix.endswith((".test.ts", ".test.tsx")):
+            continue
+        line_count = len(path.read_text(encoding="utf-8").splitlines())
+        if line_count > WEB_OVERSIZED_FILE_LINE_CAP:
+            metrics.buckets["web_oversized_files"][rel_posix] = line_count
+            metrics.bucket_locations["web_oversized_files"][rel_posix].append(
+                f"web/src/{rel_posix}:1 ({line_count}L > {WEB_OVERSIZED_FILE_LINE_CAP}L)"
+            )
+
+
 def _scan_tests_integrity(tests_dir: Path, metrics: ScanMetrics) -> None:
     if not tests_dir.is_dir():
         return
@@ -1345,6 +1365,7 @@ def scan_repo(root: Path) -> tuple[list[ParsedModule], ScanMetrics]:
 
     _check_static_lazy_maps(modules_by_name, metrics)
     _scan_worker_source(modules_by_name, metrics)
+    _scan_web_oversized_files(root, metrics)
     _scan_tests_integrity(root / "tests", metrics)
     return modules, metrics
 

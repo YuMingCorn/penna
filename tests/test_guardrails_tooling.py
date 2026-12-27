@@ -879,6 +879,101 @@ def test_guard_ratchets_oversized_and_high_fanout_modules(tmp_path: Path) -> Non
     assert "utils/hub.py" not in tightened.buckets["high_fanout_modules"]
 
 
+def test_codemap_indexes_web_frontend_and_detects_staleness(tmp_path: Path) -> None:
+    repo = _codemap_repo(tmp_path)
+    web_src = repo / "web" / "src"
+    (web_src / "components").mkdir(parents=True)
+    (web_src / "__tests__").mkdir(parents=True)
+    (web_src / "components" / "Pane.tsx").write_text(
+        "export interface PaneProps { title: string }\n"
+        "export function Pane(props: PaneProps) { return props.title; }\n",
+        encoding="utf-8",
+    )
+    (web_src / "__tests__" / "pane.test.ts").write_text("export const ignored = 1;\n", encoding="utf-8")
+
+    result = codemap.build_codemap(repo, spec=_codemap_spec())
+    assert result.problems == ()
+    main_text = result.files[codemap.MAP_REL]
+    assert "## 5. Web Surface Frontend (`web/src/`)" in main_text
+    assert "`web/src/components/Pane.tsx` (2L) — exports `Pane`; types `PaneProps`" in main_text
+    assert "pane.test.ts" not in main_text
+
+    codemap.write_outputs(repo, result)
+    assert codemap.stale_outputs(repo, codemap.build_codemap(repo, spec=_codemap_spec())) == []
+
+    (web_src / "components" / "Pane.tsx").write_text(
+        "export interface PaneProps { title: string }\n"
+        "export function Pane(props: PaneProps) { return props.title; }\n"
+        "export const EXTRA = true;\n",
+        encoding="utf-8",
+    )
+    assert "STALE CODEBASE_MAP.md" in codemap.stale_outputs(repo, codemap.build_codemap(repo, spec=_codemap_spec()))
+
+
+def test_verify_web_static_freshness_detects_missing_stale_and_crlf(tmp_path: Path) -> None:
+    web_root = tmp_path / "web"
+    (web_root / "src" / "components").mkdir(parents=True)
+    (web_root / "index.html").write_text("<!doctype html><html></html>\n", encoding="utf-8")
+    (web_root / "package.json").write_text('{"name":"test"}\n', encoding="utf-8")
+    (web_root / "vite.config.ts").write_text("export default {};\n", encoding="utf-8")
+    src_file = web_root / "src" / "components" / "App.tsx"
+    src_file.write_bytes(b"export const x = 1;\n")
+
+    static_dir = tmp_path / "src" / "penna" / "web" / "static"
+    (static_dir / "assets").mkdir(parents=True)
+    (static_dir / "index.html").write_text(
+        '<!doctype html><script type="module" src="/assets/app.js"></script>\n',
+        encoding="utf-8",
+    )
+    (static_dir / "assets" / "app.js").write_text("console.log(1);\n", encoding="utf-8")
+
+    ok_missing_stamp, msg_missing_stamp = verify.check_web_static_freshness(tmp_path)
+    assert not ok_missing_stamp and "build-hash.txt" in msg_missing_stamp
+
+    h_lf = verify.compute_web_source_hash(tmp_path)
+    (static_dir / "build-hash.txt").write_text(h_lf + "\n", encoding="utf-8")
+    ok_fresh, detail_fresh = verify.check_web_static_freshness(tmp_path)
+    assert ok_fresh and h_lf[:12] in detail_fresh
+
+    # CRLF line endings must produce the exact same hash
+    src_file.write_bytes(b"export const x = 1;\r\n")
+    assert verify.compute_web_source_hash(tmp_path) == h_lf
+
+    # Modifying source invalidates the stamp
+    src_file.write_bytes(b"export const x = 2;\n")
+    ok_stale, msg_stale = verify.check_web_static_freshness(tmp_path)
+    assert not ok_stale and "STALE" in msg_stale
+
+    # Missing referenced asset fails even if stamp matches
+    (static_dir / "build-hash.txt").write_text(verify.compute_web_source_hash(tmp_path) + "\n", encoding="utf-8")
+    (static_dir / "assets" / "app.js").unlink()
+    ok_missing_asset, msg_missing_asset = verify.check_web_static_freshness(tmp_path)
+    assert not ok_missing_asset and "MISSING asset" in msg_missing_asset
+
+
+def test_guard_ratchets_web_oversized_files_and_tightens(tmp_path: Path) -> None:
+    repo = _scaffold_min_repo(tmp_path)
+    baseline_path = repo / "scripts" / "arch_baseline.json"
+    web_src = repo / "web" / "src"
+    web_src.mkdir(parents=True)
+    big_tsx = web_src / "Huge.tsx"
+    big_tsx.write_text("export const a = 1;\n" * (guard.WEB_OVERSIZED_FILE_LINE_CAP + 3), encoding="utf-8")
+
+    guard.save_baseline(baseline_path, guard.build_baseline_from_repo(repo, with_mypy_cli=False))
+    loaded = guard.load_baseline(baseline_path)
+    assert loaded.buckets["web_oversized_files"]["Huge.tsx"] == guard.WEB_OVERSIZED_FILE_LINE_CAP + 3
+    assert guard.evaluate_guard(repo, loaded, with_mypy_cli=False).ok
+
+    big_tsx.write_text("export const a = 1;\n" * (guard.WEB_OVERSIZED_FILE_LINE_CAP + 4), encoding="utf-8")
+    regressed = guard.evaluate_guard(repo, loaded, with_mypy_cli=False)
+    assert any(v.rule_id == "ratchet.web_oversized_files" for v in regressed.violations)
+
+    big_tsx.write_text("export const a = 1;\n", encoding="utf-8")
+    changes = guard.tighten_baseline(repo, baseline_path, with_mypy_cli=False)
+    assert any("web_oversized_files[Huge.tsx]:" in c and "removed" in c for c in changes)
+    assert "Huge.tsx" not in guard.load_baseline(baseline_path).buckets["web_oversized_files"]
+
+
 def test_verify_fast_step_runs_cleanly_on_repo() -> None:
     results = verify.run_tier(REPO_ROOT, "fast")
     failed = [r for r in results if not r.ok]
