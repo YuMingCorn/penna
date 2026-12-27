@@ -200,6 +200,8 @@ BUSINESS_CAPABILITY_INDEX: tuple[Capability, ...] = (
             "web/hub.py",
             "web/approvals.py",
             "web/projects.py",
+            "web/projection.py",
+            "web/turns.py",
             "web/manager.py",
             "web/slash.py",
             "web/routes_core.py",
