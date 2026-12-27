@@ -64,18 +64,28 @@ _SYNTHETIC_USER_BLOCK_RE = re.compile(
     re.DOTALL,
 )
 _STEERING_BLOCK_RE = re.compile(r"<user-steering>\s*(.*?)\s*</user-steering>", re.DOTALL)
+_MULTI_NL_RE = re.compile(r"\n{3,}")
 _RECOVERY_HEADER_END = "<end-of-recovery-header/>"
 
 
+def _collapse_blank_lines(text: str) -> str:
+    return _MULTI_NL_RE.sub("\n\n", text) if "\n\n\n" in text else text
+
+
 def _strip_synthetic_user_envelopes(text: str) -> str:
-    if text.lstrip().startswith("<conversation-summary>"):
+    if "<" not in text:
+        return _collapse_blank_lines(text).strip()
+    if "<conversation-summary>" in text and text.lstrip().startswith("<conversation-summary>"):
         _, found, rest = text.partition(_RECOVERY_HEADER_END)
         if not found:
             return ""
         text = rest
+        if "<" not in text:
+            return _collapse_blank_lines(text).strip()
     text = _SYNTHETIC_USER_BLOCK_RE.sub("", text)
-    text = _STEERING_BLOCK_RE.sub(r"\1", text)
-    return re.sub(r"\n{3,}", "\n\n", text).strip()
+    if "<user-steering>" in text:
+        text = _STEERING_BLOCK_RE.sub(r"\1", text)
+    return _collapse_blank_lines(text).strip()
 
 
 def first_user_preview(messages: Sequence[Mapping[str, object]]) -> str:
@@ -183,6 +193,8 @@ def serialize_user_attachment_meta(
 
 
 def _parse_attached_file_blocks(text: str) -> tuple[str, list[dict[str, object]]]:
+    if "<attached-file" not in text:
+        return text, []
     chips: list[dict[str, object]] = []
 
     def _replace(match: re.Match[str]) -> str:
@@ -213,12 +225,13 @@ def _parse_attached_file_blocks(text: str) -> tuple[str, list[dict[str, object]]
 
     cleaned = _ATTACHED_FILE_RE.sub(_replace, text)
     if chips:
-        cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+        cleaned = _collapse_blank_lines(cleaned).strip()
     return cleaned, chips
 
 
 def _strip_image_summaries(text: str) -> str:
-    return re.sub(r"\n{3,}", "\n\n", _IMAGE_SUMMARY_LINE_RE.sub("", text)).strip()
+    stripped = _IMAGE_SUMMARY_LINE_RE.sub("", text) if "[Image: " in text else text
+    return _collapse_blank_lines(stripped).strip()
 
 
 def cap_payload_text(text: str, limit: int = MAX_LIVE_PAYLOAD_CHARS) -> tuple[str, bool]:
@@ -260,15 +273,15 @@ def _serialize_tool_calls(raw: object) -> list[dict[str, object]]:
             args_raw = item.get("args")
         parsed_args: dict[str, object]
         if isinstance(args_raw, dict):
-            parsed_args = {str(k): v for k, v in args_raw.items()}
+            parsed_args = (
+                dict(args_raw)
+                if all(type(k) is str for k in args_raw)
+                else {str(k): v for k, v in args_raw.items()}
+            )
         elif isinstance(args_raw, str) and args_raw.strip():
             try:
                 loaded = json.loads(args_raw)
-                parsed_args = (
-                    {str(k): v for k, v in loaded.items()}
-                    if isinstance(loaded, dict)
-                    else {"value": loaded}
-                )
+                parsed_args = loaded if isinstance(loaded, dict) else {"value": loaded}
             except (ValueError, json.JSONDecodeError):
                 parsed_args = {"raw": args_raw}
         else:
@@ -422,11 +435,10 @@ def project_messages_for_web(
     """Project Session WAL messages into stable Web UI records with slotId and bounded payloads."""
     projected: list[dict[str, object]] = []
     for idx, msg in enumerate(messages):
-        role = str(msg.get("role") or "")
+        raw_role = msg.get("role")
+        role = raw_role if type(raw_role) is str else str(raw_role or "")
         if role == "system":
             continue
-        attachments: list[dict[str, object]] = []
-        loaded_skills: list[dict[str, object]] = []
         if role == "user":
             raw_text, attachments = _project_user_content_and_store_images(
                 session_id,
@@ -442,6 +454,8 @@ def project_messages_for_web(
                 continue
         else:
             raw_text = _extract_text_content(msg.get("content"))
+            attachments = []
+            loaded_skills = []
         text, truncated = cap_payload_text(raw_text)
         item: dict[str, object] = {
             "slotId": f"{session_id}:{idx}",
@@ -462,9 +476,11 @@ def project_messages_for_web(
             r_text, r_trunc = cap_payload_text(reasoning, limit=24_000)
             item["thinking"] = r_text
             item["thinkingTruncated"] = r_trunc
-        tool_calls = _serialize_tool_calls(msg.get("tool_calls"))
-        if tool_calls:
-            item["toolCalls"] = tool_calls
+        raw_tool_calls = msg.get("tool_calls")
+        if raw_tool_calls:
+            tool_calls = _serialize_tool_calls(raw_tool_calls)
+            if tool_calls:
+                item["toolCalls"] = tool_calls
         if role == "tool":
             item["toolCallId"] = str(msg.get("tool_call_id") or "")
             if msg.get("name"):

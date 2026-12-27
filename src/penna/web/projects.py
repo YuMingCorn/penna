@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import stat
 import threading
 import time
 from collections import OrderedDict
@@ -12,7 +13,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from penna.config.primitives import user_config_dir
-from penna.context.session import SessionLayout, list_session_layouts, sessions_dir
+from penna.context.session import SessionLayout, sessions_dir
+from penna.context.session_layout import (
+    BUNDLE_WAL_NAME,
+    RESERVED_PROJECT_DIRS,
+    is_valid_session_id,
+)
 from penna.utils.gitroot import git_repo_root
 from penna.utils.json_text import loads_untrusted
 from penna.utils.temp_files import write_atomic
@@ -101,13 +107,17 @@ def _extract_preview_text(content: object) -> str:
     return ""
 
 
-def _scan_one_session(project_id: str, layout: SessionLayout) -> SessionSummary | None:
-    path = layout.wal_path
-    try:
-        st = path.stat()
-    except OSError:
-        return None
-    cache_key = (str(path), st.st_mtime_ns, st.st_size)
+def _scan_one_session_stat(
+    project_id: str,
+    session_id: str,
+    wal_path_str: str,
+    mtime_ns: int,
+    mtime: float,
+    size_bytes: int,
+    *,
+    wal_path: Path | None = None,
+) -> SessionSummary | None:
+    cache_key = (wal_path_str, mtime_ns, size_bytes)
     with _SESSION_SUMMARY_CACHE_LOCK:
         cached = _SESSION_SUMMARY_CACHE.get(cache_key)
         if cached is not None and cached.project_id == project_id:
@@ -115,42 +125,52 @@ def _scan_one_session(project_id: str, layout: SessionLayout) -> SessionSummary 
             return cached
     title = ""
     msg_count = 0
+    bytes_read = 0
     try:
-        with path.open("rb") as fh:
-            head = fh.read(_MAX_SCAN_BYTES).decode("utf-8", errors="replace")
-        for line in head.splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                rec = loads_untrusted(line)
-            except ValueError:
-                continue
-            if not isinstance(rec, dict):
-                continue
-            kind = rec.get("kind")
-            if kind == "message":
-                msg = rec.get("message")
-                if isinstance(msg, dict):
-                    msg_count += 1
-                    if not title and msg.get("role") == "user":
-                        cand = _extract_preview_text(msg.get("content"))
-                        if cand and not cand.startswith("<system-reminder>"):
-                            title = cand
-            elif kind in {"compact", "rewind"}:
-                msgs = rec.get("messages")
-                if isinstance(msgs, list):
-                    msg_count = len(msgs)
+        fh = wal_path.open("rb") if wal_path is not None else open(wal_path_str, "rb")
+        with fh:
+            while bytes_read < _MAX_SCAN_BYTES:
+                raw_line = fh.readline(_MAX_SCAN_BYTES - bytes_read)
+                if not raw_line:
+                    break
+                bytes_read += len(raw_line)
+                raw_line = raw_line.strip()
+                if not raw_line:
+                    continue
+                try:
+                    rec = loads_untrusted(raw_line)
+                except UnicodeDecodeError:
+                    try:
+                        rec = loads_untrusted(raw_line.decode("utf-8", errors="replace"))
+                    except ValueError:
+                        continue
+                except ValueError:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                kind = rec.get("kind")
+                if kind == "message":
+                    msg = rec.get("message")
+                    if isinstance(msg, dict):
+                        msg_count += 1
+                        if not title and msg.get("role") == "user":
+                            cand = _extract_preview_text(msg.get("content"))
+                            if cand and not cand.startswith("<system-reminder>"):
+                                title = cand
+                elif kind in {"compact", "rewind"}:
+                    msgs = rec.get("messages")
+                    if isinstance(msgs, list):
+                        msg_count = len(msgs)
     except OSError:
         return None
 
     summary = SessionSummary(
-        id=layout.session_id,
+        id=session_id,
         project_id=project_id,
-        title=title or f"Session {layout.session_id[:15]}",
-        updated_at=st.st_mtime,
+        title=title or f"Session {session_id[:15]}",
+        updated_at=mtime,
         message_count=msg_count,
-        size_bytes=st.st_size,
+        size_bytes=size_bytes,
     )
     with _SESSION_SUMMARY_CACHE_LOCK:
         _SESSION_SUMMARY_CACHE[cache_key] = summary
@@ -160,16 +180,87 @@ def _scan_one_session(project_id: str, layout: SessionLayout) -> SessionSummary 
     return summary
 
 
+def _scan_one_session(project_id: str, layout: SessionLayout) -> SessionSummary | None:
+    path = layout.wal_path
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return _scan_one_session_stat(
+        project_id,
+        layout.session_id,
+        str(path),
+        st.st_mtime_ns,
+        st.st_mtime,
+        st.st_size,
+        wal_path=path,
+    )
+
+
+_BUNDLE_WAL_SUFFIX = os.sep + BUNDLE_WAL_NAME
+
+
 def scan_session_summaries(project_id: str, workdir: Path, *, limit: int = 200) -> list[SessionSummary]:
     """Scan session WAL files for a workspace ordered newest-first without loading full histories."""
     folder = sessions_dir(workdir)
     try:
-        layouts = list_session_layouts(folder)
+        entries = os.scandir(folder)
     except OSError:
         return []
+    discovered: dict[str, tuple[int, float, int, str]] = {}
+    with entries:
+        for entry in entries:
+            name = entry.name
+            if name.startswith("."):
+                continue
+            try:
+                is_dir = entry.is_dir()
+            except OSError:
+                continue
+            if is_dir:
+                if name in RESERVED_PROJECT_DIRS or not is_valid_session_id(name):
+                    continue
+                wal_str = os.path.join(entry.path, BUNDLE_WAL_NAME)
+                try:
+                    st = os.stat(wal_str)
+                except OSError:
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                discovered[name] = (st.st_mtime_ns, st.st_mtime, st.st_size, wal_str)
+            elif name.endswith(".jsonl"):
+                try:
+                    is_file = entry.is_file()
+                except OSError:
+                    continue
+                if not is_file:
+                    continue
+                stem = name[:-6]
+                if "." in stem or not is_valid_session_id(stem):
+                    continue
+                existing = discovered.get(stem)
+                if existing is not None and existing[3].endswith(_BUNDLE_WAL_SUFFIX):
+                    continue
+                try:
+                    st = entry.stat()
+                except OSError:
+                    continue
+                discovered[stem] = (st.st_mtime_ns, st.st_mtime, st.st_size, entry.path)
+    ordered = sorted(
+        discovered.items(),
+        key=lambda item: (item[1][0], item[0]),
+        reverse=True,
+    )
     summaries: list[SessionSummary] = []
-    for layout in layouts[:limit]:
-        summary = _scan_one_session(project_id, layout)
+    for session_id, (mtime_ns, mtime, size_bytes, wal_path_str) in ordered[:limit]:
+        summary = _scan_one_session_stat(
+            project_id,
+            session_id,
+            wal_path_str,
+            mtime_ns,
+            mtime,
+            size_bytes,
+        )
         if summary is not None:
             summaries.append(summary)
     return summaries

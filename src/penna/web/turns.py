@@ -74,7 +74,7 @@ __all__ = [
 ]
 
 
-@dataclass
+@dataclass(slots=True)
 class ManagedSession:
     """In-memory runtime controller for a single Web session (never stored globally)."""
 
