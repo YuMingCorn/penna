@@ -32,6 +32,21 @@ uv run python benchmarks/run_bench.py --show-deps
 - `minimal`: bare read-file + shell loop without Penna's system prompt, compaction, loop guard, or memory store.
 - `penna`: full Penna CLI with web tools disabled. `penna - minimal` isolates agent engineering lift; `penna - raw` measures end-to-end lift.
 - Ablation variants: `penna_no_memory`, `penna_no_compact`, `penna_compact_stress`, `penna_no_subagent`, `penna_no_guard`, and `penna_eager_tools` (compare against `penna` on `--axes tool_scaling` to isolate deferred tool loading lift).
+- Local peer CLI runners (`benchmarks/adapters/peer_cli.py`, `benchmarks/runners.py`): `opencode`, `codex`, `claude-code`, `mini-swe-agent`, and `aider` work with `--harnesses` alongside `raw`, `minimal`, `penna`, `mcode`, and the ablation variants above.
+  - Each runner runs in an isolated disposable home directory that redirects `HOME`, `USERPROFILE`, `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, `XDG_DATA_HOME`, `PENNA_HOME`, and tool-specific config directories (`OPENCODE_CONFIG_DIR`, `CODEX_HOME`, `CLAUDE_CONFIG_DIR`).
+  - Search API keys in `STRIPPED_SEARCH_ENV_KEYS` are removed before launch.
+  - The target CLI binary (`opencode`, `codex`, `claude`, `mini`, or `aider`) must be on `PATH`. A missing binary records as `FAIL` with `peer_binary_missing` in `grade_reason` and `stop_reason="binary_missing"`.
+  - `claude-code` expects an Anthropic Messages API endpoint (`ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY`). `opencode`, `codex`, `mini-swe-agent`, and `aider` target OpenAI-compatible endpoints (`OPENAI_BASE_URL`, `OPENAI_API_KEY`).
+
+Run a local peer comparison with wire-level metering and sampling enforcement:
+
+```bash
+uv run python benchmarks/run_bench.py \
+  --track workspace --tier 1 \
+  --harnesses penna,opencode,codex,mini-swe-agent,aider \
+  --metering-proxy --enforce-sampling \
+  --results-dir benchmarks/results/peer_compare_t1
+```
 
 ---
 
@@ -238,11 +253,14 @@ uv run python benchmarks/run_bench.py \
 uv run python benchmarks/run_bench.py --track open --profile quick --harnesses minimal,penna --results-dir benchmarks/results/quick_open
 uv run python benchmarks/run_bench.py --track security --profile quick --harnesses minimal,penna --results-dir benchmarks/results/quick_security
 
-# 5. Harbor 15-task Peer Arena (penna vs mini-swe-agent vs terminus-2)
+# 5. Harbor 15-task Peer Arena (penna vs mini-swe-agent vs terminus-2; add --peer-arena-extended to include opencode)
 uv run python benchmarks/harbor/run_harbor.py \
   --preset terminal-bench-4.1 --profile quick --peer-arena --trials 3 \
+  --resource-headroom 3.0 \
   --ephemeral-harbor --metering-log benchmarks/harbor/jobs/tb41_quick_proxy.jsonl --concurrency 2
 ```
+
+Use `--peer-arena-extended` when `--agents` is omitted to run `penna`, `opencode`, `mini-swe-agent`, and `terminus-2`. `--resource-headroom` (float >= 1.0, default `3.0`) scales the 2 CPU and 4096 MB baseline into Harbor `environment.override_cpus` and `environment.override_memory_mb` fields (`3.0` sets `6` CPUs and `12288` MB; `1.0` omits overrides). See [harbor/README.md](harbor/README.md) for details.
 
 ### Recipe C: Full dataset (release sign-off with `--resume`)
 
@@ -296,6 +314,7 @@ uv run python benchmarks/run_bench.py --diagnose-failures benchmarks/results/<ru
 
 ### Resume, baseline reuse, offline multi-file regrading, and portable bundles
 
+- Harbor import and export (`run_bench.py --import-harbor` and `run_harbor.py --export-scorecard`) detect infrastructure failures in `benchmarks/adapters/harbor_import.py`. They check exit code `137`, OOM markers, container crashes, image pull or build failures, and environment setup failures. They write `infra_failure_count`, `infra_failure_rate`, and `infra_noise_warning` to `run_meta.json`, and `infra_noise_warning` flags runs where `infra_failure_rate > 0.01` (1%).
 - Append `--resume` with the same `--results-dir` to continue an interrupted run (trial-aware when `--trials > 1`).
 - Pass `--reuse-from <prior_dir>` to import compatible baseline records fail-closed (`model`, `sampling_params`, `timeout_s`, `web_disabled` must match).
 - Every runner snapshots modified sandbox text files into `raw/<harness>__<task_id>.snapshot.json` (plus `.solution.py`). Run `--regrade <dir>` to re-evaluate offline with zero LLM calls and refresh failure taxonomy tags, or `--rebuild-report <dir>` to regenerate reports without regrading.

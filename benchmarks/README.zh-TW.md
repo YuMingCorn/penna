@@ -32,6 +32,21 @@ uv run python benchmarks/run_bench.py --show-deps
 - `minimal`：僅提供讀檔與 Shell 的極簡工具迴圈，不含 Penna 系統提示詞、上下文壓縮、迴圈守衛與記憶系統。
 - `penna`：完整 Penna CLI（關閉網頁工具以確保公平性）。`penna - minimal` 隔離代理工程增益，`penna - raw` 量測端對端總增益。
 - 消融變體：`penna_no_memory`、`penna_no_compact`、`penna_compact_stress`、`penna_no_subagent`、`penna_no_guard`、`penna_eager_tools`（與 `penna` 搭配 `--axes tool_scaling` 可量測延遲工具載入增益）。
+- 本機外部對照代理（`benchmarks/adapters/peer_cli.py`、`benchmarks/runners.py`）：`--harnesses` 可指定 `opencode`、`codex`、`claude-code`、`mini-swe-agent` 與 `aider`，與 `raw`、`minimal`、`penna`、`mcode` 及上述消融變體並列。
+  - 每個本機對照代理皆在獨立的臨時家目錄中執行，重導 `HOME`、`USERPROFILE`、`XDG_CONFIG_HOME`、`XDG_CACHE_HOME`、`XDG_DATA_HOME`、`PENNA_HOME` 以及工具專用設定目錄（`OPENCODE_CONFIG_DIR`、`CODEX_HOME`、`CLAUDE_CONFIG_DIR`）。
+  - 啟動前會移除 `STRIPPED_SEARCH_ENV_KEYS` 中的搜尋 API 金鑰。
+  - 目標 CLI 執行檔（`opencode`、`codex`、`claude`、`mini` 或 `aider`）必須位於 `PATH`。找不到執行檔時會記為 `FAIL`，`grade_reason` 包含 `peer_binary_missing`，`stop_reason` 為 `binary_missing`。
+  - `claude-code` 需要 Anthropic Messages API 端點（`ANTHROPIC_BASE_URL`、`ANTHROPIC_API_KEY`）。`opencode`、`codex`、`mini-swe-agent` 與 `aider` 連線 OpenAI 相容端點（`OPENAI_BASE_URL`、`OPENAI_API_KEY`）。
+
+搭配線路層計量與取樣參數強制鎖定執行本機對照代理比較：
+
+```bash
+uv run python benchmarks/run_bench.py \
+  --track workspace --tier 1 \
+  --harnesses penna,opencode,codex,mini-swe-agent,aider \
+  --metering-proxy --enforce-sampling \
+  --results-dir benchmarks/results/peer_compare_t1
+```
 
 ---
 
@@ -242,11 +257,14 @@ uv run python benchmarks/run_bench.py \
 uv run python benchmarks/run_bench.py --track open --profile quick --harnesses minimal,penna --results-dir benchmarks/results/quick_open
 uv run python benchmarks/run_bench.py --track security --profile quick --harnesses minimal,penna --results-dir benchmarks/results/quick_security
 
-# 5. Harbor 抽樣 15 題多代理競技場（penna vs mini-swe-agent vs terminus-2）
+# 5. Harbor 抽樣 15 題多代理競技場（penna vs mini-swe-agent vs terminus-2；改用 --peer-arena-extended 可加入 opencode）
 uv run python benchmarks/harbor/run_harbor.py \
   --preset terminal-bench-4.1 --profile quick --peer-arena --trials 3 \
+  --resource-headroom 3.0 \
   --ephemeral-harbor --metering-log benchmarks/harbor/jobs/tb41_quick_proxy.jsonl --concurrency 2
 ```
+
+未指定 `--agents` 時，`--peer-arena-extended` 會執行 `penna`、`opencode`、`mini-swe-agent` 與 `terminus-2`。`--resource-headroom`（浮點數 >= 1.0，預設 `3.0`）會依 2 CPU 與 4096 MB 基線換算並寫入 Harbor 的 `environment.override_cpus` 與 `environment.override_memory_mb` 欄位（`3.0` 產生 `6` CPU 與 `12288` MB，`1.0` 則省略覆寫）。詳見 [harbor/README.md](harbor/README.md)。
 
 ### 方案 C：完整資料集（發版前正式評測與長跑續跑）
 
@@ -303,6 +321,7 @@ uv run python benchmarks/run_bench.py \
 
 ### 中斷續跑、基線重用、多檔離線重評與可攜封包
 
+- Harbor 匯入與匯出（`run_bench.py --import-harbor` 與 `run_harbor.py --export-scorecard`）會透過 `benchmarks/adapters/harbor_import.py` 偵測基礎設施失敗，包含結束碼 `137`、OOM 標記、容器崩潰、映像拉取或建置失敗，以及環境安裝失敗。結果會將 `infra_failure_count`、`infra_failure_rate` 與 `infra_noise_warning` 寫入 `run_meta.json`。當 `infra_failure_rate > 0.01`（1%）時，`infra_noise_warning` 會標示該次執行可能受基礎設施雜訊干擾。
 - 中途停止時以相同 `--results-dir` 加上 `--resume` 續跑（支援 `--trials > 1` 逐次檢查點）。
 - 以 `--reuse-from <prior_dir>` 嚴格校驗並重用既有基線（`model`、`sampling_params`、`timeout_s`、`web_disabled` 必須一致）。
 - 每次執行會將修改過的沙盒文字檔快照至 `raw/<harness>__<task_id>.snapshot.json`（及 `.solution.py`）；執行 `--regrade <dir>` 可零算力還原多檔並重算失敗分類。
