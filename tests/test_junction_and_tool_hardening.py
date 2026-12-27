@@ -34,7 +34,7 @@ def _create_dir_link(link_path: Path, target_dir: Path) -> None:
     if os.name == "nt":
         proc = subprocess.run(
             ["cmd", "/c", "mklink", "/J", str(link_path), str(target_dir)],
-            capture_output=True, text=True, check=False,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
         )
         assert proc.returncode == 0, f"mklink /J failed: {proc.stderr or proc.stdout}"
     else:

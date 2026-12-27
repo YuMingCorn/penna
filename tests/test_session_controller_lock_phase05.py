@@ -350,7 +350,7 @@ def test_killed_subprocess_leaves_stale_lease_reclaimed_automatically(
     s.close()
 
     ready_file = tmp_path / "holder_ready.json"
-    env = dict(os.environ, PENNA_HOME=str(home))
+    env = dict(os.environ, PENNA_HOME=str(home), PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
     child_code = (
         "import json, sys, time; "
         "from pathlib import Path; "
@@ -366,6 +366,8 @@ def test_killed_subprocess_leaves_stale_lease_reclaimed_automatically(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     stale_lease: ControllerLease | None = None
     try:
@@ -509,7 +511,7 @@ def test_concurrent_turn_writes_across_two_processes_are_serialized(
 
     barrier_dir = tmp_path / "barrier"
     barrier_dir.mkdir()
-    env = dict(os.environ, PENNA_HOME=str(home))
+    env = dict(os.environ, PENNA_HOME=str(home), PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
     turns_per_proc = 20
 
     worker_code = (
@@ -537,6 +539,8 @@ def test_concurrent_turn_writes_across_two_processes_are_serialized(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     p_web = subprocess.Popen(
         [sys.executable, "-c", worker_code, "web", str(workdir), s.id, str(turns_per_proc), str(barrier_dir)],
@@ -544,6 +548,8 @@ def test_concurrent_turn_writes_across_two_processes_are_serialized(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     out_cli, err_cli = p_cli.communicate(timeout=45)
     out_web, err_web = p_web.communicate(timeout=45)

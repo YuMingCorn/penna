@@ -106,7 +106,7 @@ def test_e2e_plan_mode_denies_agent_stop_but_allows_agent_status(tmp_path):
 def test_e2e_plan_mode_denies_agent_explicit_worktree_without_creating_git_branch(tmp_path):
     work = tmp_path / "repo"
     _init_git(work)
-    branches_before = subprocess.run(["git", "branch", "--list"], cwd=work, capture_output=True, text=True, check=True).stdout
+    branches_before = subprocess.run(["git", "branch", "--list"], cwd=work, capture_output=True, text=True, encoding="utf-8", errors="replace", check=True).stdout
     script = [
         use("Agent", {"description": "wt", "prompt": "try wt", "isolation": "worktree"}),
         say("blocked"),
@@ -116,7 +116,7 @@ def test_e2e_plan_mode_denies_agent_explicit_worktree_without_creating_git_branc
     assert res.ok, res.describe()
     tr = res.tool_results("Agent")[0]
     assert tr["is_error"] and "plan 模式" in tr["content"]
-    branches_after = subprocess.run(["git", "branch", "--list"], cwd=work, capture_output=True, text=True, check=True).stdout
+    branches_after = subprocess.run(["git", "branch", "--list"], cwd=work, capture_output=True, text=True, encoding="utf-8", errors="replace", check=True).stdout
     assert branches_after == branches_before
 
 

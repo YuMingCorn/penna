@@ -79,6 +79,8 @@ def _create_dir_link_or_junction(link: Path, target: Path) -> bool:
             ["cmd", "/c", "mklink", "/J", str(link), str(target)],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         return res.returncode == 0
@@ -92,6 +94,8 @@ def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
         check=False,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=60,
     )
 

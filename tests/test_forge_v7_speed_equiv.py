@@ -702,7 +702,7 @@ def test_s8_cold_start_no_heavy_imports() -> None:
     }
     for mod, forbidden in checks.items():
         code = f"import sys, {mod}; bad = [x for x in {forbidden!r} if x in sys.modules]; assert not bad, bad"
-        p = subprocess.run([sys.executable, "-c", code], cwd=str(REPO_ROOT), env=env, capture_output=True, text=True)
+        p = subprocess.run([sys.executable, "-c", code], cwd=str(REPO_ROOT), env=env, capture_output=True, text=True, encoding="utf-8", errors="replace")
         assert p.returncode == 0, f"{mod} unexpectedly imported heavy module(s): {p.stderr}"
 
 

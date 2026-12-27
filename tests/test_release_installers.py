@@ -503,7 +503,7 @@ def test_install_sh_lf_syntax_and_fallback() -> None:
     sh_exe = _find_posix_sh()
     if sh_exe is None:
         pytest.skip("POSIX sh not available")
-    res = subprocess.run([sh_exe, "-n", str(INSTALL_SH)], capture_output=True, text=True, check=False)
+    res = subprocess.run([sh_exe, "-n", str(INSTALL_SH)], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
     assert res.returncode == 0, res.stderr
 
 

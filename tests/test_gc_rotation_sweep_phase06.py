@@ -517,6 +517,9 @@ def test_gc_help_cold_start_stays_lazy() -> None:
         [sys.executable, "-c", script],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
+        env={**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"},
         check=False,
         timeout=30,
     )

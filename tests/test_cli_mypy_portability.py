@@ -33,6 +33,8 @@ def _measure_cli_mypy_errors(platform: str, cache_dir: Path) -> tuple[dict[str, 
         cwd=str(REPO_ROOT),
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
     if proc.returncode not in (0, 1):
@@ -69,4 +71,31 @@ def test_cli_mypy_errors_within_baseline_on_platform(platform: str, tmp_path: Pa
     assert not exceeded, (
         f"CLI mypy --strict errors exceeded scripts/arch_baseline.json on --platform {platform}:\n"
         + "\n".join(exceeded)
+    )
+
+
+@pytest.mark.parametrize("platform", ("linux", "darwin"))
+def test_core_mypy_strict_clean_on_platform(platform: str, tmp_path: Path) -> None:
+    cache_dir = tmp_path / f"mypy-core-cache-{platform}"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "mypy",
+            "--platform",
+            platform,
+            "--cache-dir",
+            str(cache_dir),
+            "--no-error-summary",
+        ],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"Core mypy --strict failed on --platform {platform} (rc={proc.returncode}):\n"
+        f"{proc.stdout}{proc.stderr}"
     )

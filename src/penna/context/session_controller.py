@@ -131,33 +131,36 @@ def controller_lease_path(target: Path | SessionLayout) -> Path:
 
 
 def _is_pid_alive_win32(pid: int) -> bool:
-    windll = getattr(ctypes, "WinDLL", None)
-    if windll is None:
-        return True
-    kernel32 = windll("kernel32", use_last_error=True)
-    open_process = kernel32.OpenProcess
-    open_process.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
-    open_process.restype = ctypes.c_void_p
-    get_exit_code = kernel32.GetExitCodeProcess
-    get_exit_code.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
-    get_exit_code.restype = ctypes.c_int
-    close_handle = kernel32.CloseHandle
-    close_handle.argtypes = [ctypes.c_void_p]
-    close_handle.restype = ctypes.c_int
-
-    handle = open_process(_WIN_PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
-    if not handle:
-        err = int(ctypes.get_last_error())
-        if err == _WIN_ERROR_INVALID_PARAMETER:
-            return False
-        return True
-    try:
-        exit_code = ctypes.c_uint32(0)
-        if not get_exit_code(handle, ctypes.byref(exit_code)):
+    if sys.platform == "win32":
+        windll = getattr(ctypes, "WinDLL", None)
+        if windll is None:
             return True
-        return int(exit_code.value) == _WIN_STILL_ACTIVE
-    finally:
-        close_handle(handle)
+        kernel32 = windll("kernel32", use_last_error=True)
+        open_process = kernel32.OpenProcess
+        open_process.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        open_process.restype = ctypes.c_void_p
+        get_exit_code = kernel32.GetExitCodeProcess
+        get_exit_code.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+        get_exit_code.restype = ctypes.c_int
+        close_handle = kernel32.CloseHandle
+        close_handle.argtypes = [ctypes.c_void_p]
+        close_handle.restype = ctypes.c_int
+
+        handle = open_process(_WIN_PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+        if not handle:
+            err = int(ctypes.get_last_error())
+            if err == _WIN_ERROR_INVALID_PARAMETER:
+                return False
+            return True
+        try:
+            exit_code = ctypes.c_uint32(0)
+            if not get_exit_code(handle, ctypes.byref(exit_code)):
+                return True
+            return int(exit_code.value) == _WIN_STILL_ACTIVE
+        finally:
+            close_handle(handle)
+    else:
+        return True
 
 
 def is_controller_pid_alive(pid: int, hostname: str = "") -> bool:

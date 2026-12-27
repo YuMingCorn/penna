@@ -1494,6 +1494,8 @@ def _make_dir_link(link_path: Path, target_dir: Path) -> bool:
                 ["cmd", "/c", "mklink", "/J", str(link_path), str(target_dir)],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             return res.returncode == 0

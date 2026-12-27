@@ -1642,7 +1642,7 @@ def test_scicode_h5_key_resolution_unpacking_and_cmp_shim() -> None:
         + "assert are_dicts_close({'a': 1.0}, {'a': 2.0}) is False\n"
         + "print('CMP_SHIM_OK')\n"
     )
-    proc = subprocess.run([sys.executable, "-c", probe_code], capture_output=True, text=True, timeout=15)
+    proc = subprocess.run([sys.executable, "-c", probe_code], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
     assert proc.returncode == 0, f"cmp shim failed: {proc.stderr}"
     assert "CMP_SHIM_OK" in proc.stdout
 

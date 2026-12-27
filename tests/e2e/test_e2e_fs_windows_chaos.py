@@ -639,7 +639,7 @@ def _create_escape_dir_link(link_path: Path, target_dir: Path) -> bool:
         if os.name == "nt":
             r = subprocess.run(
                 ["cmd", "/c", "mklink", "/J", str(link_path), str(target_dir)],
-                capture_output=True, text=True, check=False,
+                capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
             )
             return r.returncode == 0
         return False

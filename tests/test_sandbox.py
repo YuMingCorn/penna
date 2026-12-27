@@ -472,6 +472,8 @@ def test_windows_job_object_assigns_and_terminates_process_tree(tmp_path: Path) 
             ["tasklist", "/FI", f"PID eq {grandchild_pid}", "/NH"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         assert str(grandchild_pid) not in check.stdout

@@ -139,7 +139,7 @@ needs_git = pytest.mark.skipif(shutil.which("git") is None, reason="需要 git")
 
 def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args], cwd=cwd, check=False,
-                          capture_output=True, text=True, timeout=60)
+                          capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
 
 
 def _real_repo(tmp_path: Path) -> Path:
